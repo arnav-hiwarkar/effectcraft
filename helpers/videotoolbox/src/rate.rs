@@ -8,14 +8,65 @@ pub const MAX_SIDE: u32 = 8192;
 pub enum VtCodec {
     H264,
     Hevc,
+    HevcMain10,
 }
 
 impl VtCodec {
+    pub const ALL: [Self; 3] = [Self::H264, Self::Hevc, Self::HevcMain10];
+
     pub fn names(self) -> (&'static str, &'static str) {
         match self {
             Self::H264 => ("h264", "high"),
             Self::Hevc => ("hevc", "main"),
+            Self::HevcMain10 => ("hevc", "main10"),
         }
+    }
+
+    pub fn depth(self) -> u8 {
+        match self {
+            Self::H264 | Self::Hevc => 8,
+            Self::HevcMain10 => 10,
+        }
+    }
+
+    /// Compare the hardware's HEVCDecoderConfigurationRecord with the offer.
+    /// The host separately parses the SPS before accepting the stream.
+    pub fn validate_hvcc(self, data: &[u8]) -> Result<(), String> {
+        let profile = match self {
+            Self::Hevc => 1,
+            Self::HevcMain10 => 2,
+            Self::H264 => return Err("unexpected HEVC configuration for H.264".into()),
+        };
+        // Ignore the tier flag, but require profile space zero, 4:2:0,
+        // both component depths and four-byte lengths.
+        if data.len() < 23 || data[0] != 1 || data[1] & 0xdf != profile
+            || data[16] & 3 != 1 || data[17] & 7 != self.depth() - 8
+            || data[18] & 7 != self.depth() - 8 || data[21] & 3 != 3 || data[22] < 3
+        {
+            return Err(format!("VideoToolbox hvcC does not confirm HEVC {} 4:2:0 at {} bits", self.names().1, self.depth()));
+        }
+        let mut rest = &data[23..];
+        let mut present = [false; 3];
+        for _ in 0..data[22] {
+            let (&[header, hi, lo], after) = rest.split_first_chunk::<3>().ok_or("truncated hvcC array")?;
+            rest = after;
+            let kind = header & 63;
+            for _ in 0..u16::from_be_bytes([hi, lo]) {
+                let (size, after) = rest.split_first_chunk::<2>().ok_or("missing hvcC NAL length")?;
+                let (nal, after) = after.split_at_checked(usize::from(u16::from_be_bytes(*size))).ok_or("truncated hvcC NAL")?;
+                if nal.len() < 3 || (nal[0] >> 1) & 63 != kind {
+                    return Err("invalid hvcC NAL header".into());
+                }
+                if (32..=34).contains(&kind) {
+                    present[usize::from(kind - 32)] = true;
+                }
+                rest = after;
+            }
+        }
+        if !rest.is_empty() || present.contains(&false) {
+            return Err("unexpected hvcC tail or missing VPS, SPS or PPS".into());
+        }
+        Ok(())
     }
 }
 
@@ -58,14 +109,12 @@ fn quality(n: u64) -> Result<u16, String> {
 
 impl VtConfig {
     fn read(r: &Value) -> Result<Self, String> {
-        // Protocol v1 omits depth and always transports 8-bit planar 4:2:0.
-        if r.get("bit_depth").is_some_and(|d| d.as_u64() != Some(8)) {
-            return Err("only 8-bit input is supported".into());
-        }
-        let codec = [VtCodec::H264, VtCodec::Hevc].into_iter().find(|c| {
+        // Only the original 8-bit open messages can omit bit_depth.
+        let depth = r.get("bit_depth").map_or(Some(8), Value::as_u64);
+        let codec = VtCodec::ALL.into_iter().find(|c| {
             let (name, profile) = c.names();
-            r["codec"] == name && r["profile"] == profile
-        }).ok_or("expected H.264 High or HEVC Main (8-bit)")?;
+            r["codec"] == name && r["profile"] == profile && depth == Some(u64::from(c.depth()))
+        }).ok_or("expected 8-bit H.264 High, 8-bit HEVC Main or 10-bit HEVC Main10")?;
         let (width, height) = (positive(r, "width")?, positive(r, "height")?);
         if [width, height].into_iter().any(|n| !(64..=MAX_SIDE).contains(&n) || !n.is_multiple_of(2)) {
             return Err(format!("unsupported 4:2:0 size {width}x{height}"));
@@ -95,7 +144,7 @@ impl VtConfig {
     pub fn receipt(self) -> Value {
         let (codec, profile) = self.codec.names();
         let mut plan = json!({
-            "codec": codec, "profile": profile, "bit_depth": 8, "width": self.width, "height": self.height,
+            "codec": codec, "profile": profile, "bit_depth": self.codec.depth(), "width": self.width, "height": self.height,
             "rate": [self.timescale, self.frame_duration], "keyint": self.keyframe_interval,
         });
         match self.target {
@@ -264,6 +313,73 @@ mod tests {
         open["codec"] = json!("h264");
         open["profile"] = json!("high");
         assert!(mode.open(&open).is_err());
+    }
+
+    #[test]
+    fn hevc_record_must_match_both_depths_profile_and_nal_layout() {
+        let mut record = vec![0u8; 23];
+        record[0] = 1;
+        record[1] = 2;
+        record[16..19].copy_from_slice(&[0xfd, 0xfa, 0xfa]);
+        record[21] = 3;
+        record[22] = 3;
+        for kind in 32u8..=34 {
+            record.extend([kind, 0, 1, 0, 3, kind << 1, 1, 0x80]);
+        }
+        let codec = VtCodec::HevcMain10;
+        assert!(codec.validate_hvcc(&record).is_ok());
+        assert!(VtCodec::Hevc.validate_hvcc(&record).is_err());
+        for (index, value) in [(1, 1), (16, 0xfe), (17, 0xf8), (18, 0xf8), (21, 1), (23, 33)] {
+            let mut bad = record.clone();
+            bad[index] = value;
+            assert!(codec.validate_hvcc(&bad).is_err());
+        }
+        for end in 0..record.len() {
+            assert!(codec.validate_hvcc(&record[..end]).is_err());
+        }
+        record[1] = 1;
+        record[17..19].fill(0xf8);
+        assert!(VtCodec::Hevc.validate_hvcc(&record).is_ok());
+    }
+
+    #[test]
+    fn main10_is_a_distinct_probe_and_requires_explicit_depth_on_open() {
+        let mut open = request();
+        open["profile"] = json!("main10");
+        open["bit_depth"] = json!(10);
+        for quality in [false, true] {
+            if quality {
+                open["bitrate_kbps"] = json!(0);
+                open["vt_quality_permille"] = json!(850);
+            }
+            let mut plan = open.clone();
+            plan["max_kbps"] = json!(24000);
+            let mode = exact(&plan).unwrap();
+            let probe = mode.probe(VtCodec::HevcMain10).unwrap();
+            assert!(mode.probe(VtCodec::Hevc).is_none());
+            assert!(mode.probe(VtCodec::H264).is_none());
+            assert_eq!(mode.open(&open).unwrap().0, probe);
+            let receipt = probe.receipt();
+            assert_eq!(receipt["profile"], open["profile"]);
+            assert_eq!(receipt["bit_depth"], open["bit_depth"]);
+            assert_eq!(receipt["data_rate_limits"], json!([24000 * 125, 1]));
+            assert!(mode.open(&request()).is_err());
+            let mut missing = open.clone();
+            missing.as_object_mut().unwrap().remove("bit_depth");
+            assert!(mode.open(&missing).is_err());
+            assert!(exact(&missing).is_err());
+        }
+        for (codec, profile, depth) in [
+            ("h264", "high", 10), ("h264", "main10", 10), ("hevc", "main", 10),
+            ("hevc", "main10", 8), ("hevc", "main10", 12),
+        ] {
+            let mut bad = request();
+            bad["codec"] = json!(codec);
+            bad["profile"] = json!(profile);
+            bad["bit_depth"] = json!(depth);
+            assert!(exact(&bad).is_err());
+            assert!(Launch::Legacy(None).open(&bad).is_err());
+        }
     }
 
     #[test]

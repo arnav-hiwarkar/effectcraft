@@ -14,6 +14,8 @@
 //! its slot is free again although VideoToolbox still works on it.
 
 #[cfg(any(target_os = "macos", test))]
+mod picture;
+#[cfg(any(target_os = "macos", test))]
 mod rate;
 #[cfg(target_os = "macos")]
 mod vt;
@@ -40,6 +42,7 @@ mod helper {
 
     use serde_json::{Value, json};
 
+    use crate::picture::Picture;
     use crate::rate::{Launch, MAX_SIDE, Match, Target, VtCodec, VtConfig};
     use crate::vt::{MAX_PENDING, ParamSets, VtEncoder, VtPacket};
 
@@ -52,13 +55,19 @@ mod helper {
         len: u64,
     }
 
+    #[derive(Clone, Copy)]
+    struct Slot {
+        input: Region,
+        out: Region,
+    }
+
     struct Job {
         id: u64,
         encoder: VtEncoder,
         config: VtConfig,
         /// The codec configuration EffectCraft was told.
         record: Vec<u8>,
-        slots: Vec<Region>,
+        slots: Vec<Slot>,
         ready: VecDeque<VtPacket>,
         guard: Option<Match>,
         frames: u64,
@@ -115,9 +124,15 @@ mod helper {
                     let id = number(&request, "job")?;
                     match open(id, &request, mode) {
                         Ok(new) => {
+                            let hardware = new.encoder.uses_hardware();
+                            if !hardware {
+                                say(&json!({"op": "error", "job": id, "code": "unsupported",
+                                    "message": "VideoToolbox lost hardware confirmation before open"}))?;
+                                continue;
+                            }
                             let mut reply = json!({
                                 "op": "encode.opened", "job": id, "codec_config": base64(&new.record),
-                                "delay": MAX_PENDING, "reorder": 0, "hardware": new.encoder.uses_hardware(),
+                                "delay": MAX_PENDING, "reorder": 0, "hardware": hardware,
                             });
                             if let Target::QualityPermille(q) = new.config.target {
                                 reply["vt_quality_permille"] = json!(q);
@@ -181,7 +196,7 @@ mod helper {
     /// Codecs that open a hardware session on this machine, not a list of what might.
     fn hello(mode: Launch) -> Value {
         let mut encode = vec![];
-        for codec in [VtCodec::H264, VtCodec::Hevc] {
+        for codec in VtCodec::ALL {
             let Some(probe) = mode.probe(codec) else { continue };
             let (name, profile) = codec.names();
             let size = [probe.width, probe.height];
@@ -189,12 +204,12 @@ mod helper {
                 Launch::Legacy(_) => ([64, 64], [MAX_SIDE, MAX_SIDE]),
                 Launch::Exact(..) => (size, size),
             };
-            match VtEncoder::new(probe) {
+            match trial_record(probe) {
                 Ok(_) => encode.push(json!({
-                    "codec": name, "profiles": [profile], "bit_depths": [8], "min_size": min,
+                    "codec": name, "profiles": [profile], "bit_depths": [codec.depth()], "min_size": min,
                     "max_size": max, "rate_control": [probe.target.mode()],
                 })),
-                Err(e) => eprintln!("no hardware {name}: {e}"),
+                Err(e) => eprintln!("no hardware {name} {profile}: {e}"),
             }
         }
         let devices = if encode.is_empty() {
@@ -216,33 +231,61 @@ mod helper {
             return Err(unsupported("unknown VideoToolbox device".into()));
         }
         let (config, guard) = mode.open(r).map_err(unsupported)?;
-        let codec = config.codec;
         let c = &r["colour"];
         if [&c["primaries"], &c["transfer"], &c["matrix"]].iter().any(|v| **v != 1) || c["range"] != "limited" {
             return Err(unsupported("only limited-range Rec. 709".into()));
         }
-        let slots = r["slots"].as_array().ok_or_else(|| unsupported("slots are missing".into()))?;
-        let slots = slots.iter().map(|s| region(&s["out"])).collect::<Result<_, _>>().map_err(unsupported)?;
-        // The configuration comes with the first compressed frame and EffectCraft needs it now: a
-        // session of its own encodes one grey picture. The real first frame is compared with it.
-        let mut trial = VtEncoder::new(config).map_err(unsupported)?;
-        let (w, h) = (config.width as usize, config.height as usize);
-        let (y, c) = (vec![126u8; w * h], vec![128u8; w * h / 4]);
-        trial.encode(0, &y, &c, &c).map_err(unsupported)?;
-        let record = record(codec, trial.parameter_sets()).map_err(unsupported)?;
-        drop(trial);
+        let slots = r["slots"].as_array().filter(|s| (1..=8).contains(&s.len()))
+            .ok_or_else(|| unsupported("expected one to eight slots".into()))?;
+        let mut regions = Vec::new();
+        let mut checked = Vec::with_capacity(slots.len());
+        for slot in slots {
+            let input = region(&slot["in"]).map_err(unsupported)?;
+            let out = region(&slot["out"]).map_err(unsupported)?;
+            if input.len != Picture::from(config).wire_bytes() as u64 || out.len == 0 {
+                return Err(unsupported("slot does not fit the requested planar format".into()));
+            }
+            for r in [input, out] {
+                let end = r.offset.checked_add(r.len).ok_or_else(|| unsupported("slot offset overflow".into()))?;
+                if regions.iter().any(|&(start, stop)| r.offset < stop && start < end) {
+                    return Err(unsupported("overlapping video slot regions".into()));
+                }
+                regions.push((r.offset, end));
+            }
+            checked.push(Slot { input, out });
+        }
+        let slots = checked;
+        let record = trial_record(config).map_err(unsupported)?;
         let encoder = VtEncoder::new(config).map_err(unsupported)?;
         Ok(Job { id, encoder, config, record, slots, ready: VecDeque::new(), guard, frames: 0, video_bytes: 0, failed: false })
+    }
+
+    // Only advertise a profile after a real hardware frame at the selected
+    // depth. The disposable session cannot consume a live frame or timestamp.
+    fn trial_record(config: VtConfig) -> Result<Vec<u8>, String> {
+        let mut trial = VtEncoder::new(config)?;
+        let mut packets = trial.encode(0, &Picture::from(config).grey())?;
+        packets.extend(trial.flush()?);
+        if !matches!(packets.as_slice(), [p] if p.key && p.pts == 0 && p.dts == 0) {
+            return Err("VideoToolbox trial did not return one initial IDR at time zero".into());
+        }
+        trial.confirm()?;
+        record(config.codec, trial.parameter_sets())
     }
 
     /// The `avcC` or `hvcC` record.
     fn record(codec: VtCodec, sets: Option<ParamSets>) -> Result<Vec<u8>, String> {
         let sets = sets.ok_or("VideoToolbox gave no parameter sets")?;
-        if codec == VtCodec::Hevc {
-            return sets.hvcc.ok_or_else(|| "VideoToolbox gave no hvcC record".into());
+        if codec != VtCodec::H264 {
+            let hvcc = sets.hvcc.ok_or("VideoToolbox gave no hvcC record")?;
+            codec.validate_hvcc(&hvcc)?;
+            return Ok(hvcc);
         }
         let ([sps], [pps]) = (&sets.sps[..], &sets.pps[..]) else { return Err("more than one parameter set".into()) };
         let &[_, profile, compatibility, level, ..] = &sps[..] else { return Err("the SPS is too short".into()) };
+        if profile != 100 {
+            return Err("VideoToolbox did not emit H.264 High".into());
+        }
         let mut out = vec![1, profile, compatibility, level, 0xff, 0xe1];
         for (i, set) in [sps, pps].into_iter().enumerate() {
             if i == 1 {
@@ -257,29 +300,18 @@ mod helper {
     }
 
     fn encode(job: &mut Job, file: &mut File, frame: u64, r: &Value) -> Result<Vec<Value>, Refusal> {
-        let (w, h) = (job.config.width as usize, job.config.height as usize);
-        if r["planes"].as_array().is_none_or(|planes| planes.len() != 3) {
-            return Err(encoder_error("expected three planar 8-bit inputs"));
-        }
-        let mut planes = [vec![], vec![], vec![]];
-        for (i, out) in planes.iter_mut().enumerate() {
-            let (pw, ph) = if i == 0 { (w, h) } else { (w / 2, h / 2) };
-            let p = &r["planes"][i];
-            let (at, stride) = (number(p, "offset").map_err(encoder_error)?, number(p, "stride").map_err(encoder_error)?);
-            if stride != pw as u64 || p["size"] != json!([pw, ph]) || p["len"].as_u64() != Some((pw * ph) as u64) {
-                return Err(encoder_error("expected tightly packed 8-bit 4:2:0 planes at the negotiated size"));
-            }
-            out.resize(pw * ph, 0);
-            file.seek(SeekFrom::Start(at)).and_then(|_| file.read_exact(out)).map_err(encoder_error)?;
-        }
-        let [y, u, v] = &planes;
-        let packets = job.encoder.encode(frame, y, u, v).map_err(encoder_error)?;
+        let slot = usize::try_from(number(r, "slot").map_err(encoder_error)?).ok()
+            .and_then(|i| job.slots.get(i)).copied().ok_or_else(|| encoder_error("no such slot"))?;
+        let picture = Picture::from(job.config);
+        picture.validate_planes(&r["planes"], slot.input.offset).map_err(encoder_error)?;
+        let mut input = vec![0; picture.wire_bytes()];
+        file.seek(SeekFrom::Start(slot.input.offset)).and_then(|_| file.read_exact(&mut input)).map_err(encoder_error)?;
+        let packets = job.encoder.encode(frame, &input).map_err(encoder_error)?;
         if frame == 0 && record(job.config.codec, job.encoder.parameter_sets()).map_err(encoder_error)? != job.record {
             return Err(encoder_error("the first frame came with another codec configuration than announced"));
         }
         job.ready.extend(packets);
-        let slot = usize::try_from(number(r, "slot").map_err(encoder_error)?).ok().and_then(|s| job.slots.get(s)).copied();
-        let written = write(job, file, slot.ok_or_else(|| encoder_error("no such slot"))?)?;
+        let written = write(job, file, slot.out)?;
         // What did not fit waits for the next slot, but never more than the flush has room for.
         if job.ready.len() as u64 + job.encoder.pending() > MAX_PENDING {
             return Err(("packet_too_large", "the compressed frames do not fit their slot".into()));
