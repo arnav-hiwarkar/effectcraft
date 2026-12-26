@@ -3,7 +3,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -40,6 +40,12 @@ impl Store {
     pub fn open(root: &Path, budget: u64) -> io::Result<Self> {
         let root = root.join("effectcraft-prores-v1");
         fs::DirBuilder::new().mode(0o700).recursive(true).create(&root)?;
+        // A checksum detects damage but does not authenticate another
+        // writer. Refuse a shared, foreign or symlinked cache directory.
+        let meta = fs::symlink_metadata(&root)?;
+        if !meta.is_dir() || meta.mode() & 0o077 != 0 || meta.uid() != fs::metadata("/proc/self")?.uid() {
+            return Err(io::Error::other("expected a private segment cache directory"));
+        }
         let lock = File::open(&root)?;
         lock.try_lock().map_err(io::Error::other)?;
         let mut entries = Vec::new();
@@ -148,6 +154,16 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contention_and_redirected_cache_directories_bypass_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let _owner = Store::open(dir.path(), MIN_CHARGE).unwrap();
+        assert!(Store::open(dir.path(), MIN_CHARGE).is_err());
+        let redirected = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(dir.path(), redirected.path().join("effectcraft-prores-v1")).unwrap();
+        assert!(Store::open(redirected.path(), MIN_CHARGE).is_err());
+    }
 
     #[test]
     fn survives_reopen_and_rejects_short_corrupt_or_misplaced_samples() {

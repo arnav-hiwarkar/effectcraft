@@ -1,6 +1,15 @@
 //! Opt-in Linux MOV sample cache. EFFECTCRAFT_SEGMENT_CACHE must name an
 //! absolute, trusted private directory. EFFECTCRAFT_SEGMENT_VERIFY=1 makes
 //! every would-be hit render and encode again, failing on a byte mismatch.
+//!
+//! Use the same local directory and executable across exports. This stores
+//! video content in effectcraft-prores-v1 (512 MiB, at most 8192 samples).
+//! No cache for sinks, MCP, or targets without the Linux build fingerprint.
+//! A strict CPU-only composition of independent solids and shapes can skip
+//! rendering. Everything else still renders and keys on final RGBA. Audio,
+//! muxing, progress, cancellation and publication stay with the movie job.
+//! Inter codecs need independent GOPs and a rate-control contract before
+//! they can participate. Never replay a P/B sample through this path.
 
 mod key;
 mod store;
@@ -56,7 +65,7 @@ impl Cache {
             return None;
         }
         let root = PathBuf::from(std::env::var_os("EFFECTCRAFT_SEGMENT_CACHE")?);
-        if !root.is_absolute() || std::env::args_os().any(|arg| arg == "mcp") {
+        if !root.is_absolute() || std::env::args_os().any(|arg| arg == "mcp" || arg.as_encoded_bytes().starts_with(b"--automation-")) {
             return None;
         }
         let verify = std::env::var("EFFECTCRAFT_SEGMENT_VERIFY").as_deref() == Ok("1");
@@ -148,10 +157,10 @@ impl Plan {
     // Drain cached samples up to the next fresh one. The MOV writer still
     // assigns every timestamp and interleaves audio on the original grid.
     fn drain(&mut self, emit: &mut impl FnMut(Vec<Packet>) -> Result<()>) -> Result<()> {
-        while matches!(self.slots.front(), Some(Slot::Hit(_))) {
-            if let Some(Slot::Hit(data)) = self.slots.pop_front() {
-                emit(vec![Packet { data, key: true, cto: 0 }])?;
-            }
+        while matches!(self.slots.front(), Some(Slot::Hit(_)))
+            && let Some(Slot::Hit(data)) = self.slots.pop_front()
+        {
+            emit(vec![Packet { data, key: true, cto: 0 }])?;
         }
         Ok(())
     }
