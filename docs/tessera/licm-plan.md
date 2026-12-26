@@ -35,6 +35,31 @@ closed effect list excludes operators that need the original source, change
 initial coverage by parameter, depend on another layer or evaluate external
 code. A clock-driven noise effect remains in the live tail.
 
+## Static backgrounds under live layers
+
+A second candidate is a bottom stack of independent, generated 2D artwork
+ending in a costly spatial adjustment, with another layer above it. Inspect
+up to 16 visible layers, stop on the first unknown dependency, and use the
+ordinary compositor through the last eligible adjustment. At each hit,
+check the exact visible sequence again. A layer entering below the blur
+invalidates the proof even if all the sampled properties are constant.
+
+Retain the adjusted canvas in blend space. An 8 bpc canvas can use a shared
+byte surface only if every pixel round-trips exactly. At 3840 × 2160 this
+holds 31.64 MiB instead of 126.56 MiB of pixel data. Planning still requires
+space for the float image. A deferred byte consumer can composite foreground
+warps over populated row pairs. Other consumers can materialize the canvas.
+
+For eligible partial exports, prepare before the damage walk. When both
+samples use the same byte artifact, bound changes in just the remaining
+layers. Seed only the affected spans from the shared bytes. Preserve global
+sampling and noise coordinates as the remaining warps draw into each span.
+For colour conversion expand only the patch to float. For direct output pack
+the patch in place. A small rectangle may still require copying the previous
+encoded input picture. If eviction intervenes, draw the complete spatial
+input before cropping. Test by patching an older frame and comparing it to
+a full render, including the last row of an odd-sized image.
+
 ## Cost and falsification
 
 There is one preparation pass, at most 256 layers and two attempts. Admission
@@ -60,7 +85,7 @@ after all added costs. No such result has been measured.
 | Title / cards | Static bundled text or shapes with a heavy blur and live wipe or grade are candidates. A fully held title already shares its final picture. |
 | Moving | Solid placement can change. Moving shape placement, animated masks, parenting, shutter motion and instance overrides decline. |
 | Footage | Decode and video layers remain live. A separate eligible overlay can still benefit. |
-| Heavy effects | Radial blur or several costly static effects before a live tail are the strongest candidates. Animated first effects, plugins and adjustments bypass. |
+| Heavy effects | Radial blur or several costly static effects before a live tail are the strongest candidates. Animated first effects and plugins bypass. Static spatial adjustments beneath moving layers are candidates. |
 | 4K | A UHD float RGBA copy is about 127 MiB before margins. Padding, memory bandwidth and cache pressure can erase the gain. |
 | Alpha / odd sizes | Preserve float premultiplied pixels and offsets. Compare complete images, including translucent edges. |
 | 10-bit | Quantization stays at project depth through effects. Compare deep pixels and final packed planes separately. No conversion or codec speedup is assumed. |

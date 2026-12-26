@@ -31,6 +31,9 @@ fn check(mut output: impl Read, picture_len: usize, compact: bool) -> Result<()>
     // control samples every 31st code across each plane.
     let step = if compact { 1 } else { 31 };
     let mut bytes = vec![0; picture_len];
+    // Drain the remaining markers even on mismatch so a broken decoder
+    // pipe cannot mask the original sample error.
+    let mut changed = false;
     for [luma, u, v] in MARKERS {
         output.read_exact(&mut bytes)?;
         let (y, uv) = bytes.split_at(picture_len / 3 * 2);
@@ -38,10 +41,11 @@ fn check(mut output: impl Read, picture_len: usize, compact: bool) -> Result<()>
             let samples = plane.iter().step_by(stride * step);
             let count = samples.len();
             let error: usize = samples.map(|&code| usize::from(code.abs_diff(expected))).sum();
-            if error > 12 * count {
-                return Err(invalid("D3D11 probe changed picture order or NV12 samples"));
-            }
+            changed |= error > 12 * count;
         }
+    }
+    if changed {
+        return Err(invalid("D3D11 probe changed picture order or NV12 samples"));
     }
     if output.read(&mut [0])? != 0 {
         return Err(invalid("extra D3D11 probe output"));
@@ -76,7 +80,7 @@ pub(super) fn verify(mut command: std::process::Command, plan: &super::Open, pac
     // Share the existing open deadline and kill the child on any early return.
     loop {
         if Instant::now() >= by {
-            return Err(invalid("D3D11 probe timed out"));
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "D3D11 probe timed out"));
         }
         if let Some(status) = child.0.try_wait()? {
             if !status.success() {

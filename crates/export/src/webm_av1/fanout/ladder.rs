@@ -1,15 +1,18 @@
 //! One cropped CPU image per clock tick. Never resize from another rendition
 //! or restart a bitrate controller at a cluster or keyframe boundary.
 
+use effectcraft_project::Comp;
 use effectcraft_project::render_queue::{RateControlMode, ResizeQuality, WebmVideoCodec};
 use effectcraft_raster::Image;
 use effectcraft_time::{FrameRate, Tick};
+use rayon::prelude::{IntoParallelIterator, IntoParallelRefMutIterator, ParallelIterator};
 
 use super::{Block, MAX_GROUP_BYTES, StagedWebm, Writer, frame_ms, same_picture, targets, video_track};
 use crate::credits::{self, Permit, Stage};
-use crate::encode::{Packet, Pixels, VideoEncoder, output_codes};
+use crate::encode::{Input, Packet, Pixels, VideoEncoder, output_codes};
 use crate::hevc_av1::Av1;
 use crate::pipeline::{Stage as Phase, resize_output};
+use crate::webm::OpusMix;
 use crate::webm_av1::Renditions;
 use crate::{Channels, Cx, ExportError, Fanout, Job, OutputFormat, OutputModule, Progress, Report, Result};
 
@@ -21,39 +24,63 @@ fn compatible(leader: &OutputModule, other: &OutputModule) -> bool {
             && output.bitrate_kbps >= 50
             && output.channels != Channels::Rgba
     };
-    if !rated(leader) || !rated(other) || leader.resize.enabled {
+    if !rated(leader) || !rated(other) {
         return false;
     }
     let projected = OutputModule { bitrate_kbps: other.bitrate_kbps, resize: other.resize, ..leader.clone() };
     same_picture(&projected, other)
 }
 
+// Admission fixes the crop, channel selection, depth, colour and AV1 input
+// layout. Only the resolved size and filter can change the packed picture.
+struct Scale {
+    size: (u32, u32),
+    quality: Option<ResizeQuality>,
+    pixels: Option<Pixels>,
+}
+
 struct Rung {
     encoder: Av1,
     writer: Writer,
     share_opus: bool,
-    size: (u32, u32),
-    quality: ResizeQuality,
+    scale: Option<usize>,
     kbps: u32,
+    packet_room: usize,
+    pending: Option<Packet>,
     group: Vec<Block>,
     mux: Vec<Permit>,
     _working_set: Option<Permit>,
 }
 
 impl Rung {
-    fn open(job: &Cx, output: &OutputModule, path: &str, rate: FrameRate, total: u64, room: &mut u64) -> Result<Self> {
+    fn open(job: &Cx, output: &OutputModule, path: &str, rate: FrameRate, total: u64, room: &mut u64, scales: &mut Vec<Scale>) -> Result<Self> {
         let comp = job.comp().ok_or(ExportError::NoComp)?;
         let (w, h) = output.output_size(comp, job.settings);
-        let (width, height) = job.output.output_size(comp, job.settings);
+        let leader = job.output.output_size(comp, job.settings);
+        let mut source = job.output.clone();
+        source.resize.enabled = false;
+        let (width, height) = source.output_size(comp, job.settings);
         // Same conservative padded working-set estimate as GOP lanes, plus
         // the scaled image and the possible 2x bicubic prefilter surface.
-        let work = 40 * u64::from(w.max(128)) * u64::from(h.max(128));
-        let scale = if (w, h) == (width, height) { 0 } else { 80 * u64::from(w) * u64::from(h) };
-        if w > width || h > height || work + scale > *room {
+        let padded = u64::from(w.max(128)) * u64::from(h.max(128));
+        let work = 40 * padded;
+        let quality = ((w, h) != (width, height)).then_some(output.resize.quality);
+        let from_leader = (w, h) == leader && quality.is_none_or(|q| q == job.output.resize.quality);
+        // The first user owns the conversion permit. Prefix truncation can
+        // never retire that user while another rung still needs the planes.
+        let shared = scales.iter().position(|s| s.size == (w, h) && s.quality == quality);
+        let surfaces = match quality {
+            None => 0,
+            Some(_) if from_leader || shared.is_some() => 0,
+            Some(ResizeQuality::High) if width > 2 * w && height > 2 * h => 5,
+            Some(_) => 1,
+        };
+        let scratch = surfaces * 16 * u64::from(w) * u64::from(h);
+        if leader.0 > width || leader.1 > height || w > width || h > height || work + scratch > *room {
             return Err(ExportError::Unsupported("AV1 ladder dimensions or encoder budget exceeded".into()));
         }
         let permit = if credits::enabled() {
-            let request = [(Stage::Encode, work as usize), (Stage::Convert, scale as usize)];
+            let request = [(Stage::Encode, work as usize), (Stage::Convert, scratch as usize)];
             Some(credits::try_acquire_set(&request).ok_or_else(|| ExportError::Unsupported("AV1 ladder credits unavailable".into()))?)
         } else {
             None
@@ -71,30 +98,86 @@ impl Rung {
             && output.audio_channels == job.output.audio_channels
             && output.opus_application == job.output.opus_application
             && output.opus_bitrate_kbps == job.output.opus_bitrate_kbps;
-        *room -= work + scale;
+        *room -= work + scratch;
+        let scale = if from_leader {
+            None
+        } else if let Some(slot) = shared {
+            Some(slot)
+        } else {
+            let slot = scales.len();
+            scales.push(Scale { size: (w, h), quality, pixels: None });
+            Some(slot)
+        };
         Ok(Self {
             encoder,
             writer,
             share_opus,
-            size: (w, h),
-            quality: output.resize.quality,
+            scale,
             kbps: output.bitrate_kbps,
+            packet_room: (4 * padded) as usize,
+            pending: None,
             group: vec![],
             mux: vec![],
             _working_set: permit,
         })
     }
 
-    fn encode(&mut self, job: &Cx, index: u64, image: &Image, pixels: &Pixels) -> Result<Vec<Packet>> {
-        let (w, h) = self.size;
-        if (w, h) == (image.width, image.height) {
-            return self.encoder.encode(pixels, index);
+    fn encode(&mut self, scales: &[Scale], pixels: &Pixels, index: u64, key: bool, limit: usize) -> Option<Packet> {
+        let input = match self.scale {
+            Some(slot) => scales.get(slot)?.pixels.as_ref()?,
+            None => pixels,
+        };
+        let mut output = self.encoder.encode(input, index).ok()?;
+        let packet = output.pop()?;
+        if !output.is_empty() || packet.key != key || packet.cto != 0 || packet.data.is_empty() || packet.data.capacity() > limit {
+            return None;
         }
-        let comp = job.comp().ok_or(ExportError::NoComp)?;
-        let scaled = resize_output(image, w, h, self.quality);
-        let input = self.encoder.input(job.project.settings.bit_depth);
-        let converted = input.pack(job, comp, &scaled, job.output.channels, w, h);
-        self.encoder.encode(&converted, index)
+        Some(packet)
+    }
+}
+
+/// Indexed results preserve the queue prefix even when an encoder fails.
+/// Reserve through the final write. A refusal leaves every track untouched.
+struct EncodedAudio {
+    packets: Vec<Option<Result<Vec<Block>>>>,
+    _grant: crate::resources::Grant,
+    _mux: Option<Permit>,
+}
+
+impl EncodedAudio {
+    fn prepare(job: &Cx, rungs: &mut [Rung], until: Tick, last: bool, mix: &mut OpusMix) -> Option<Self> {
+        let independent = |r: &Rung| !r.share_opus && r.writer.audio.enabled();
+        let count = rungs.iter().filter(|r| independent(r)).count();
+        if count < 2 || stopped(job) {
+            return None;
+        }
+        let width = count.min(rayon::current_num_threads()).min(job.cpu_cap().unwrap_or(usize::MAX));
+        if width < 2 {
+            return None;
+        }
+        // At most one second per track, including PCM, packet storage and
+        // scratch headroom. No new thread pool and no queued file writes.
+        let grant = crate::resources::try_acquire(width, count << 20, 0)?;
+        let mux = if credits::enabled() { Some(credits::try_acquire(Stage::Mux, count << 18)?) } else { None };
+        let first = rungs.iter().find(|r| independent(r))?;
+        job.timed(Phase::Audio, || first.writer.audio.seed_mix(job, until, last, mix));
+        if !mix.fits_parallel_group() || stopped(job) {
+            return None;
+        }
+        let mix = &*mix;
+        let tracks: Vec<_> = rungs.iter_mut().map(|r| independent(r).then_some(&mut r.writer.audio)).collect();
+        let packets = job.timed(Phase::Audio, || {
+            tracks
+                .into_par_iter()
+                .map(|track| {
+                    let mut sound = Vec::new();
+                    let push = |ms, data, discard_ns| sound.push(Block { ms, track: 2, key: true, data, discard_ns });
+                    let result = track?.encode_shared(mix, until, last, push)?;
+                    Some(result.map(|()| sound))
+                })
+                .collect()
+        });
+        Some(Self { packets, _grant: grant, _mux: mux })
     }
 }
 
@@ -103,10 +186,25 @@ struct Ladder<'a> {
     rate: FrameRate,
     total: u64,
     seen: u64,
+    scales: Vec<Scale>,
+    packs: u64,
+    parallel_pictures: u64,
+    workers: Option<crate::resources::Grant>,
     active: Vec<Rung>,
     ready: Vec<StagedWebm>,
     remaining: usize,
     pool: Option<&'static credits::Pool>,
+}
+
+impl Ladder<'_> {
+    fn truncate(&mut self, keep: usize) {
+        if keep == self.active.len() {
+            return;
+        }
+        let slots = self.active.iter().take(keep).filter_map(|r| r.scale).max().map_or(0, |i| i + 1);
+        self.scales.truncate(slots);
+        self.active.truncate(keep);
+    }
 }
 
 impl Renditions for Ladder<'_> {
@@ -116,7 +214,7 @@ impl Renditions for Ladder<'_> {
             if stopped(job) {
                 break;
             }
-            match Rung::open(job, output, path, self.rate, self.total, &mut room) {
+            match Rung::open(job, output, path, self.rate, self.total, &mut room, &mut self.scales) {
                 Ok(rung) => self.active.push(rung),
                 Err(error) => {
                     log::info!("AV1 ladder stopped admitting outputs: {error}");
@@ -126,56 +224,105 @@ impl Renditions for Ladder<'_> {
         }
     }
 
-    fn picture(&mut self, job: &Cx, index: u64, image: &Image, pixels: &Pixels, packets: &[Packet]) {
+    fn needs_image(&self) -> bool {
+        !self.scales.is_empty()
+    }
+
+    fn prepare(&mut self, job: &Cx, comp: &Comp, image: &Image, input: Input) {
+        for scale in &mut self.scales {
+            scale.pixels = None;
+            if stopped(job) {
+                continue;
+            }
+            let (w, h) = scale.size;
+            let scaled = scale.quality.map(|quality| resize_output(image, w, h, quality));
+            scale.pixels = Some(input.pack(job, comp, scaled.as_ref().unwrap_or(image), job.output.channels, w, h));
+            self.packs += u64::from(scaled.is_some());
+        }
+    }
+
+    fn picture(&mut self, job: &Cx, index: u64, pixels: &Pixels, packets: &[Packet]) {
         let [leader] = packets else {
-            self.active.clear();
+            self.truncate(0);
             return;
         };
         if index != self.seen || index >= self.total || leader.cto != 0 || leader.data.is_empty() || (index == 0 && !leader.key) || !job.sound() {
-            self.active.clear();
+            self.truncate(0);
             return;
         }
         self.seen += 1;
-        // Retain only a complete prefix. No retries, channel waits or lock
-        // held across an encode. The queue will render the suffix normally.
-        let mut keep = 0;
-        for rung in &mut self.active {
-            if stopped(job) {
-                break;
+        // Reserve the workers once per mux group. Encoder and conversion
+        // storage already have their own permits. Refusal keeps the serial path.
+        if self.active.len() > 1 && self.active.first().is_some_and(|r| r.group.is_empty()) {
+            let width = self.active.len().min(rayon::current_num_threads()).min(job.cpu_cap().unwrap_or(usize::MAX));
+            if width > 1 {
+                self.workers = crate::resources::try_acquire(width, 0, 0);
             }
-            let Ok(mut output) = job.timed(Phase::Encode, || rung.encode(job, index, image, pixels)) else { break };
-            let Some(packet) = output.pop() else { break };
-            let bytes = packet.data.capacity();
-            if !output.is_empty() || packet.key != leader.key || packet.cto != 0 || packet.data.is_empty() || bytes > self.remaining {
-                break;
-            }
-            if let Some(pool) = self.pool {
-                let ceiling = effectcraft_render::memory::Accountant::global().budget();
-                let Some(permit) = pool.acquire(&[(Stage::Mux, bytes)], ceiling) else { break };
-                rung.mux.push(permit);
-            }
-            self.remaining -= bytes;
-            rung.group.push(Block { ms: frame_ms(self.rate, index), track: 1, key: packet.key, data: packet.data, discard_ns: 0 });
-            keep += 1;
         }
-        self.active.truncate(keep);
+        let width = self.workers.as_ref().map_or(1, |g| g.reserved().workers);
+        let scales = &self.scales;
+        let mut keep = 0;
+        let mut parallel = false;
+        'batches: for batch in self.active.chunks_mut(width) {
+            // The codec's output size is unknown until its history advances.
+            // Split unused group space before dispatch. Near the limit, give
+            // each rung the whole remainder in turn to avoid needless refusals.
+            let limit = self.remaining / batch.len();
+            let concurrent = batch.len() > 1 && batch.iter().all(|r| r.packet_room <= limit);
+            if concurrent {
+                parallel = true;
+                job.timed(Phase::Encode, || {
+                    batch.par_iter_mut().for_each(|r| {
+                        if !stopped(job) {
+                            r.pending = r.encode(scales, pixels, index, leader.key, limit);
+                        }
+                    });
+                });
+            }
+            // Only the owner transfers packets into mux storage, in queue
+            // order. A failure drops the advanced suffix with its histories.
+            for rung in batch {
+                if stopped(job) {
+                    break 'batches;
+                }
+                let packet = if concurrent {
+                    rung.pending.take()
+                } else {
+                    job.timed(Phase::Encode, || rung.encode(scales, pixels, index, leader.key, self.remaining))
+                };
+                let Some(packet) = packet else { break 'batches };
+                let bytes = packet.data.capacity();
+                if let Some(pool) = self.pool {
+                    let ceiling = effectcraft_render::memory::Accountant::global().budget();
+                    let Some(permit) = pool.acquire(&[(Stage::Mux, bytes)], ceiling) else { break 'batches };
+                    rung.mux.push(permit);
+                }
+                self.remaining -= bytes;
+                rung.group.push(Block { ms: frame_ms(self.rate, index), track: 1, key: packet.key, data: packet.data, discard_ns: 0 });
+                keep += 1;
+            }
+        }
+        self.parallel_pictures += u64::from(parallel);
+        self.truncate(keep);
     }
 
-    fn drain(&mut self, job: &Cx, until: Tick, last: bool, leader: &[Block]) {
+    fn drain(&mut self, job: &Cx, until: Tick, last: bool, leader: &[Block], mix: &mut OpusMix) {
+        self.workers = None;
+        let mut prepared = EncodedAudio::prepare(job, &mut self.active, until, last, mix);
         let mut keep = 0;
         for rung in &mut self.active {
             if stopped(job) || rung.group.is_empty() {
                 break;
             }
-            let result = job.timed(Phase::Write, || {
-                if rung.share_opus {
-                    // The leader has already sorted its cluster. Borrow only
-                    // audio, including the one final DiscardPadding, in order.
-                    rung.writer.write_group(&rung.group, leader.iter().filter(|b| b.track == 2))
-                } else {
-                    rung.writer.group(job, &rung.group, until, last)
-                }
-            });
+            let result = if rung.share_opus {
+                // The leader has already sorted its cluster. Borrow only
+                // audio, including the one final DiscardPadding, in order.
+                job.timed(Phase::Write, || rung.writer.write_group(&rung.group, leader.iter().filter(|b| b.track == 2)))
+            } else if let Some(result) = prepared.as_mut().and_then(|batch| batch.packets.get_mut(keep)).and_then(Option::take) {
+                result.and_then(|sound| job.timed(Phase::Write, || rung.writer.write_group(&rung.group, &sound)))
+            } else {
+                rung.writer.group(job, &rung.group, until, last, mix)
+            };
             if let Err(error) = result {
                 log::info!("AV1 ladder group refused: {error}");
                 break;
@@ -184,9 +331,10 @@ impl Renditions for Ladder<'_> {
             rung.mux.clear();
             keep += 1;
         }
-        self.active.truncate(keep);
+        self.truncate(keep);
         self.remaining = MAX_GROUP_BYTES;
         if last && self.seen == self.total && job.sound() {
+            self.scales.clear();
             for mut rung in self.active.drain(..) {
                 if stopped(job) || !rung.encoder.flush().is_ok_and(|tail| tail.is_empty()) {
                     break;
@@ -209,8 +357,8 @@ fn stopped(job: &Cx) -> bool {
 }
 
 /// Render a bitrate-controlled AV1 WebM and a prefix of WebM renditions.
-/// The leader is unresized. Followers may downsize and choose their own
-/// bitrate and audio. Publish stages in order, then export any suffix normally.
+/// Each output may downsize directly from the same cropped source and choose
+/// its own bitrate and audio. Publish in order, then export any suffix normally.
 pub async fn export_av1_ladder(
     job: &Job<'_>,
     followers: &[(&OutputModule, &str)],
@@ -231,10 +379,29 @@ async fn run(
     if targets.is_empty() {
         return crate::export_continuous_async(job, progress).await.map(|report| (report, vec![]));
     }
-    let mut ladder = Ladder { targets, rate: job.settings.rate(comp), total, seen: 0, active: vec![], ready: vec![], remaining: MAX_GROUP_BYTES, pool };
+    let mut ladder = Ladder {
+        targets,
+        rate: job.settings.rate(comp),
+        total,
+        seen: 0,
+        scales: vec![],
+        packs: 0,
+        parallel_pictures: 0,
+        workers: None,
+        active: vec![],
+        ready: vec![],
+        remaining: MAX_GROUP_BYTES,
+        pool,
+    };
     let outputs = Fanout { packets: None, ladder: Some(&mut ladder) };
     let mut report = crate::export_with_setup(job, progress, crate::kept::RateReuse::Whole, false, outputs, |_| {}, |_| {}).await?;
-    report.timing.encoder.push_str(&format!(", staged {} of {} AV1 ladder outputs", ladder.ready.len(), ladder.targets.len()));
+    report.timing.encoder.push_str(&format!(
+        ", staged {} of {} AV1 ladder outputs, {} pictures dispatched in parallel, {} scaled pictures packed",
+        ladder.ready.len(),
+        ladder.targets.len(),
+        ladder.parallel_pictures,
+        ladder.packs
+    ));
     Ok((report, ladder.ready))
 }
 

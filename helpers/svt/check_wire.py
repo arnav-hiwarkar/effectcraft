@@ -22,7 +22,7 @@ def sequence(packet):
     return data[:data[1] + 2]
 
 
-def encode(exe, slots, width, height, frames, preset):
+def encode(exe, slots, width, height, frames, preset, pattern=None, reuse=False):
     pixels = width * height
     stride = pixels * 3 // 2
     hello = struct.pack("<4s9I", b"SVT1", preset, width, height, 30000, 1001, frames, 1500, 8, 1)
@@ -52,15 +52,18 @@ def encode(exe, slots, width, height, frames, preset):
             host.sendall(hello)
             assert exact(len(hello)) == hello
             header = sequence(payload(4096))
-            sent = released = 0
+            sent = released = writes = 0
             packets = []
             while True:
                 while sent < frames and sent - released < 2 and sent - len(packets) < 8:
-                    offset = sent % slots * stride
-                    for value, count in zip(sentinels(sent), [pixels, pixels // 4, pixels // 4]):
-                        if os.pwrite(ring.fileno(), bytes([value]) * count, offset) != count:
-                            raise OSError("short slot write")
-                        offset += count
+                    pose = sent if pattern is None else pattern[sent]
+                    if not reuse or sent < slots or pose != pattern[sent - slots]:
+                        offset = sent % slots * stride
+                        for value, count in zip(sentinels(pose), [pixels, pixels // 4, pixels // 4]):
+                            if os.pwrite(ring.fileno(), bytes([value]) * count, offset) != count:
+                                raise OSError("short slot write")
+                            offset += count
+                        writes += 1
                     host.sendall(struct.pack("<I", sent))
                     sent += 1
                 kind, index = struct.unpack("<II", exact(8))
@@ -80,13 +83,13 @@ def encode(exe, slots, width, height, frames, preset):
             log.seek(0)
             settings = re.findall(rb"preset / tune / pred struct\s*:\s*(\d+) / [^/]+ / low delay", log.read())
             assert settings == [str(preset).encode()] * 2, settings
-            return b"".join(packets)
+            return b"".join(packets), writes
         finally:
             proc.kill()
             proc.wait()
 
 
-def decoded(data, width, height, frames):
+def decoded(data, width, height, frames, pattern=None):
     info = subprocess.run(
         ["ffprobe", "-v", "error", "-f", "obu", "-show_entries",
          "stream=width,height,pix_fmt,color_range,color_space,color_transfer,color_primaries:frame=key_frame",
@@ -104,7 +107,8 @@ def decoded(data, width, height, frames):
     assert len(raw) == frames * n * 3 // 2
     for i in range(frames):
         start = i * n * 3 // 2
-        for value, offset in zip(sentinels(i), (0, n, n + n // 4)):
+        pose = i if pattern is None else pattern[i]
+        for value, offset in zip(sentinels(pose), (0, n, n + n // 4)):
             assert abs(raw[start + offset] - value) < 12
     return raw
 
@@ -114,7 +118,19 @@ if __name__ == "__main__":
         raise RuntimeError("the live checks require Python assertions")
     for case in [(320, 180, 18, p) for p in (4, 6, 8, 10)] + [(3840, 2160, 3, 10)]:
         w, h, count, rung = case
-        rotating = encode(sys.argv[1], 2, *case)
-        retained = encode(sys.argv[2], count, *case)
+        rotating, _ = encode(sys.argv[1], 2, *case)
+        retained, _ = encode(sys.argv[2], count, *case)
         assert decoded(rotating, w, h, count) == decoded(retained, w, h, count)
         print(f"P{rung} {w}x{h} {count} frames, headers, keys, colour and decoded planes agree", flush=True)
+
+    # Simulate the Rust producer with explicit immutable source identities.
+    # Cut on a key and return to A on the last frame after overwriting both slots.
+    for pattern in ([0] * 25, [0, 1] * 12 + [0], [0, 1] * 8 + [2] * 8 + [0]):
+        args = (sys.argv[1], 2, 320, 180, len(pattern), 8, pattern)
+        full, uploads = encode(*args)
+        reused, writes = encode(*args, reuse=True)
+        assert decoded(full, 320, 180, len(pattern), pattern) == decoded(reused, 320, 180, len(pattern), pattern)
+        assert 0 < writes < uploads
+        if 2 not in pattern:
+            assert writes * 10 <= uploads
+        print(f"P8 held input {writes}/{uploads} uploads, decoded planes agree", flush=True)
