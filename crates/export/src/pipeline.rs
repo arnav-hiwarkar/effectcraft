@@ -6277,6 +6277,13 @@ mod tests {
             let r = cx.renderer_on(crate::JobRenderer::Cpu);
             let ctx = r.eval_ctx(id, Tick::ZERO).unwrap();
             let layer = &ctx.comp.layers[0];
+            let times = [Tick::ZERO, rate.tick_of(1)];
+            let shared = r.shared_nested(id, &times);
+            assert_eq!(shared.is_empty(), external);
+            for draw in shared {
+                r.draw_nested(id, draw);
+            }
+            assert!(r.shared_nested(id, &times).is_empty());
             let first = r.content_buf(&ctx, layer).unwrap();
             let next = r.content_buf(&ctx.at(rate.tick_of(1)), layer).unwrap();
             assert_eq!(Arc::ptr_eq(&first, &next), !external);

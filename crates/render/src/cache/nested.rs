@@ -249,12 +249,15 @@ impl Renderer<'_> {
     /// drawn side by side don't wait for each other, so each would draw them.
     pub fn shared_nested(&self, comp: ItemId, times: &[Tick]) -> Vec<(Tick, LayerId)> {
         use rayon::prelude::*;
-        let (Some(_), Some(cache), Some(c)) = (self.job, self.cache, self.project.comp(comp)) else { return vec![] };
+        let (Some(_), Some(cache), Some(c)) = (self.job.or(self.generated_nested_job), self.cache, self.project.comp(comp)) else { return vec![] };
         if times.is_empty() || self.active_accel().is_some() || !c.layers.iter().any(|l| matches!(l.source, LayerSource::Comp { .. })) {
             return vec![];
         }
         // Only precomp sources can yield either nested key. Choose the
-        // candidates once, before asking any layer for animated values.
+        // candidates once, before asking any layer for animated values. The
+        // generated-only proof inspects properties and overrides without sampling
+        // them, so even the opacity of a declined candidate stays unevaluated.
+        let context = self.ctx(comp, c, Tick::ZERO);
         let any_solo = c.any_solo();
         let candidate = |l: &&Layer| {
             matches!(l.source, LayerSource::Comp { .. })
@@ -262,6 +265,7 @@ impl Renderer<'_> {
                 && !l.switches.adjustment
                 && self.quality(l) != Quality::Wireframe
                 && !crate::fx_host::has_essential_overrides(l)
+                && (self.job.is_some() || self.generated_nested(&context, l))
         };
         let candidates: Vec<_> = c.layers.iter().rev().filter(candidate).collect();
         if candidates.is_empty() {
