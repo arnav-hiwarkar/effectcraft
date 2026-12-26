@@ -7,6 +7,7 @@ use effectcraft_raster::warp::{Known, Planned, Warp};
 use super::canvas::{Canvas, Source};
 use super::frames::adaptive_samples;
 use super::opts::{LayerTiming, Through};
+use super::pointwise::Channels;
 use super::{
     Arc, BlendMode, Buf, Comp, EvalCtx, Image, IndexedParallelIterator, IntoParallelRefIterator, IntoParallelRefMutIterator, ItemKind, Layer, LayerSource,
     Mat3, MatteKind, ParallelIterator, ParallelSlice, ParallelSliceMut, Quality, Region, Renderer, Sampling, Tick, WarpOpts, cache, color,
@@ -921,7 +922,6 @@ impl<'a> Renderer<'a> {
     /// For independent channels, the whole sequence is one lookup including
     /// layer boundaries. Both blending-space conversions are curves only.
     fn adjust_by_channel(&self, ctx: &EvalCtx, run: &[(&Layer, f32)], canvas: &mut Canvas) -> bool {
-        use crate::pointwise::{Channels, independent_channels};
         if self.clip.is_some() || self.pipe.levels.is_none() {
             return false;
         }
@@ -941,15 +941,8 @@ impl<'a> Renderer<'a> {
             ) {
                 return false;
             }
-            if layer.switches.effects
-                && let Some(fx) = layer.effects()
-            {
-                for g in fx.groups().filter(|g| g.enabled) {
-                    let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { return false };
-                    if !independent_channels(effect, || effectcraft_effects::flatten_params(g, &mut |pr| ctx.value(layer, pr)).e("channel")) {
-                        return false;
-                    }
-                }
+            if !independent_grade(ctx, layer) {
+                return false;
             }
         }
         let count = (canvas.width as usize).saturating_mul(canvas.height as usize);
@@ -964,7 +957,7 @@ impl<'a> Renderer<'a> {
         let Some(table) = Channels::build(self.pipe, count, &alphas, |mut data| {
             let n = data.len();
             for &(layer, opacity) in run {
-                self.adjust_band(ctx, layer, &mut data, Band { stride: n, cols: 0..n, offset: [0.0; 2], matte: None }, opacity);
+                self.adjust_band(ctx, layer, &mut data, Band { stride: n, cols: 0..n, matte: None, grade: None }, opacity);
             }
             data
         }) else {
@@ -1004,7 +997,7 @@ impl<'a> Renderer<'a> {
         };
         // (only such layers are drawn in part, see `Renderer::damage`; a run of 3D layers is rounded
         // to the project's depth once, after its last)
-        if self.clip.is_some() || (self.active_accel().is_none() && !layer.is_3d() && cache::pointwise(layer)) {
+        if (self.clip.is_some() || self.active_accel().is_none()) && !layer.is_3d() && cache::pointwise(layer) {
             self.adjust_canvas(ctx, &[(layer, opacity)], canvas, matte.as_ref());
             return Region::Empty;
         }
@@ -1086,9 +1079,19 @@ impl<'a> Renderer<'a> {
             return;
         }
         let [x0, y0, x1, y1] = [r.x0, r.y0, r.x1, r.y1].map(|v| v as usize);
-        let origin = self.roi_offset().map_or([0.0; 2], |(x, y, _, _)| [-x, -y]);
         let stride = width as usize;
         let band = (64 * 1024 / stride).max(1);
+        // The effect result is independent of coverage even when the final
+        // blend varies at every pixel. Compile up to, but excluding, that blend.
+        let grade = match run {
+            [(layer, _)]
+                if matte.is_some() && self.pipe.levels.is_some() && !layer.props.any_prop(&mut |p| p.has_expression()) && independent_grade(ctx, layer) =>
+            {
+                let count = (x1 - x0) * (y1 - y0);
+                Channels::build(self.pipe, count, &[], |data| self.grade(ctx, layer, data))
+            }
+            _ => None,
+        };
         // The pointwise allowlist excludes effects that read mask paths.
         let anywhere = matte.is_none();
         canvas[y0 * stride..y1 * stride].par_chunks_mut(band * stride).enumerate().for_each(|(b, rows)| {
@@ -1096,34 +1099,56 @@ impl<'a> Renderer<'a> {
             if anywhere && let Some(mut colours) = Colours::of(rows, stride, x0..x1) {
                 let n = colours.each.len();
                 for &(layer, opacity) in run {
-                    self.adjust_band(ctx, layer, &mut colours.each, Band { stride: n, cols: 0..n, offset: origin, matte: None }, opacity);
+                    self.adjust_band(ctx, layer, &mut colours.each, Band { stride: n, cols: 0..n, matte: None, grade: None }, opacity);
                 }
                 colours.spread(rows, stride, x0..x1);
                 return;
             }
-            let offset = [origin[0] - x0 as f64, origin[1] - top as f64];
             for &(layer, opacity) in run {
-                self.adjust_band(ctx, layer, rows, Band { stride, cols: x0..x1, offset, matte: matte.map(|m| &m.data[top * stride..]) }, opacity);
+                self.adjust_band(
+                    ctx,
+                    layer,
+                    rows,
+                    Band { stride, cols: x0..x1, matte: matte.map(|m| &m.data[top * stride..]), grade: grade.as_ref() },
+                    opacity,
+                );
             }
         });
     }
 
-    fn adjust_band<P: Stored>(&self, ctx: &EvalCtx, layer: &Layer, rows: &mut [P], band: Band<'_>, opacity: f32) {
-        let Band { stride, cols, offset, matte } = band;
-        let mut below = Image { width: cols.len() as u32, height: (rows.len() / stride) as u32, data: Vec::with_capacity(rows.len()) };
-        for row in rows.chunks(stride) {
-            P::read(&row[cols.clone()], &mut below.data);
-        }
-        // Effects run in the working space, not the linear blending space.
+    /// Before the matte and blend. Only called for coordinate-independent effects.
+    fn grade(&self, ctx: &EvalCtx, layer: &Layer, data: Vec<effectcraft_raster::Px>) -> Vec<effectcraft_raster::Px> {
+        let mut img = Image { width: data.len() as u32, height: 1, data };
         if let Some(c) = self.pipe.from_blend() {
-            color::convert(&mut below, &c);
+            color::convert(&mut img, &c);
         }
-        let mut adjusted = self.apply_effects(ctx, layer, Buf { img: below, offset, scale: self.opts.scale }, true).img;
+        let mut adjusted = self.apply_effects(ctx, layer, Buf { img, offset: [0.0; 2], scale: self.opts.scale }, true).img;
         if let Some(c) = self.pipe.to_blend() {
             color::convert(&mut adjusted, &c);
         }
+        adjusted.data
+    }
+
+    fn adjust_band<P: Stored>(&self, ctx: &EvalCtx, layer: &Layer, rows: &mut [P], band: Band<'_>, opacity: f32) {
+        let Band { stride, cols, matte, grade } = band;
+        let n = rows.len() / stride * cols.len();
+        let mut adjusted = Vec::with_capacity(n);
+        for row in rows.chunks(stride) {
+            P::read(&row[cols.clone()], &mut adjusted);
+        }
+        let run = |data| self.grade(ctx, layer, data);
+        if let Some(table) = grade {
+            table.map_floats(&mut adjusted, |rest| crate::pointwise::by_colour(run, rest));
+        } else if matte.is_some()
+            && let Some(mut colours) = Colours::of(&adjusted, n, 0..n)
+        {
+            colours.each = run(colours.each);
+            colours.spread(&mut adjusted, n, 0..n);
+        } else {
+            adjusted = run(adjusted);
+        }
         let mut row: Vec<effectcraft_raster::Px> = Vec::with_capacity(cols.len());
-        for (j, (stored, adjusted)) in rows.chunks_mut(stride).zip(adjusted.data.chunks(cols.len())).enumerate() {
+        for (j, (stored, adjusted)) in rows.chunks_mut(stride).zip(adjusted.chunks(cols.len())).enumerate() {
             let stored = &mut stored[cols.clone()];
             row.clear();
             P::read(stored, &mut row);
@@ -1137,6 +1162,17 @@ impl<'a> Renderer<'a> {
             P::write(stored, &row, self.pipe.levels);
         }
     }
+}
+
+/// Called only for stacks already checked by `cache::pointwise`.
+fn independent_grade(ctx: &EvalCtx, layer: &Layer) -> bool {
+    !layer.switches.effects
+        || layer.effects().is_none_or(|fx| {
+            fx.groups().filter(|g| g.enabled).all(|g| {
+                let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { return false };
+                crate::pointwise::independent_channels(effect, || effectcraft_effects::flatten_params(g, &mut |pr| ctx.value(layer, pr)).e("channel"))
+            })
+        })
 }
 
 /// Normal interpolates the two images. Other modes follow Image::blend_from:
@@ -1162,8 +1198,8 @@ struct Band<'a> {
     /// Pixels to a row, and those to change.
     stride: usize,
     cols: std::ops::Range<usize>,
-    /// Of the first of them, as [`Buf::offset`].
-    offset: [f64; 2],
+    /// Optional channel table up to the layer blend.
+    grade: Option<&'a Channels>,
     /// The layer's, from the first row on.
     matte: Option<&'a [effectcraft_raster::Px]>,
 }

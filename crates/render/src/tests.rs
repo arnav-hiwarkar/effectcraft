@@ -359,6 +359,10 @@ fn masked_adjustment_modes_match_whole_frame_blending() {
                 }
                 let mut bg = solid(&mut p, &comp, [0.7, 0.35, 0.13], 160, 60);
                 bg.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(71.0);
+                if mode == BlendMode::Color {
+                    bg.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(100.0);
+                    add_effect_200(&mut p, &mut bg, "ec.color.exposure", &[("master/exposure", Value::Scalar(0.38))]);
+                }
                 p.comp_mut(cid).unwrap().layers.extend([adj, bg]);
                 render_frame(&p, cid, Tick::ZERO, 1.0)
             };
