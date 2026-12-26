@@ -8,7 +8,7 @@ use effectcraft_engine::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::{Args, Failure, usage_err};
+use super::{Args, Failure, usage_err};
 
 pub(super) fn validate(cmd: &str, args: &Args) -> Result<(), Failure> {
     if args.opt("--values").is_some() && args.opt("--template").is_none() {

@@ -58,6 +58,7 @@
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod memory;
 mod project_lock;
 mod template;
 
@@ -155,6 +156,7 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            --disk-cache: keep rendered layers and encoded frames in DIR, so
                                            the next render can reuse unchanged pictures. Bitrate-controlled
                                            video (including H.264) is reused only as a complete stream.
+                                           --peak-rss: report process peak RSS in KiB (Linux one-shot render)
                                            --progress: progress lines on stderr when it is not a terminal
                                            (progress <frames done> <total> <seconds elapsed> <seconds left|->)
                                            Counts frames per output across the queue and seconds since job start.
@@ -279,6 +281,7 @@ const FLAGS: &[&str] = &[
     "--headless",
     "--keep-going",
     "--progress",
+    "--peak-rss",
     "--allow-missing-effects",
 ];
 
@@ -361,7 +364,7 @@ fn utf8_args(raw: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Vec<St
     raw.into_iter().map(|a| a.into_string().map_err(|a| format!("argument `{}` is not valid Unicode", a.to_string_lossy()))).collect()
 }
 
-fn main() {
+pub(crate) fn main() {
     // Warnings and errors to standard error (`RUST_LOG` overrides), so a GPU that declines
     // frames or runs out of memory says so instead of silently rendering on the CPU.
     effectcraft_engine::logging::install_with("warn");
@@ -388,7 +391,9 @@ fn main() {
         std::process::exit(if raw.is_empty() { 2 } else { 0 });
     }
     #[cfg(unix)]
-    if let Some(result) = warm::dispatch(&raw) {
+    if !memory::guarded()
+        && let Some(result) = warm::dispatch(&raw)
+    {
         match result {
             Ok(()) if !stdout_broken() => return,
             Ok(()) => std::process::exit(1),
@@ -409,13 +414,15 @@ fn main() {
     }
     let cmd = args.pos.remove(0);
     let progress = cmd == "render" && piped_progress(&args);
-    match run(&cmd, &args, json_out) {
+    match memory::validate(&cmd, &args).and_then(|()| run(&cmd, &args, json_out)) {
         Ok(()) if stdout_broken() => std::process::exit(1),
         Ok(()) => {}
         Err(Failure::Usage(e)) => fail_usage(&diagnostic(e, progress)),
         Err(Failure::Error(e)) => {
+            let mut response = json!({"error": e});
+            memory::on_error(&mut response, &args);
             if json_out {
-                say!("{}", json!({"error": e}));
+                say!("{response}");
             }
             let e = diagnostic(e, progress);
             let detail = e.strip_prefix(&format!("{cmd}: ")).unwrap_or(&e);
@@ -1264,6 +1271,7 @@ fn render_job(args: &Args, disconnected: Option<&AtomicBool>) -> Result<Value, F
     }
     refuse_missing_effects(&s, args)?;
     let attempted: std::collections::HashSet<u64> = s.project.render_queue.iter().filter(|i| i.is_queued()).map(|i| i.id).collect();
+    memory::admit(&s, args)?;
     let started = std::time::Instant::now();
     s.execute("renderQueue.render", json!({"wait": false, "allowMissing": args.flag("--allow-missing")})).map_err(err)?;
     let total = wait_for_render(&mut s, &attempted, progress, started, disconnected);
@@ -1293,11 +1301,13 @@ fn render_job(args: &Args, disconnected: Option<&AtomicBool>) -> Result<Value, F
     if !failed.is_empty() {
         return Err(Failure::Error(failed.join("; ")));
     }
+    let mut receipt = json!({"rendered": results});
+    memory::finish(&mut receipt, args)?;
     // Encoding or finalizing the file can still fail after the last frame callback.
     if let Some(total) = total {
         note!("progress {total} {total} {:.1} 0.0", started.elapsed().as_secs_f64());
     }
-    Ok(json!({"rendered": results}))
+    Ok(receipt)
 }
 
 fn output_frames(s: &Session, item: &effectcraft_engine::project::render_queue::RenderQueueItem) -> Option<u64> {
@@ -1345,7 +1355,7 @@ fn wait_for_render(
     let (mut last_line, mut last_done) = (std::time::Instant::now(), None);
     while let Some(job) = s.render_job.as_ref().filter(|job| !job.is_finished()) {
         job.wait_until_poll(std::time::Duration::from_millis(100));
-        if disconnected.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+        if disconnected.is_some_and(|stop| stop.load(Ordering::Acquire)) || memory::enforce().is_err() {
             s.stop_render();
         }
         if lines

@@ -5,7 +5,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use crate::{ExportError, Result};
 
-static GUARD: OnceLock<Guard> = OnceLock::new();
+static GUARD: OnceLock<Mutex<Receipt>> = OnceLock::new();
 
 /// All values in KiB, as reported in /proc/self/status.
 #[derive(Clone, Copy, Debug)]
@@ -40,24 +40,22 @@ impl Receipt {
     }
 }
 
-struct Guard(Mutex<Receipt>);
-
 /// Arm once before opening the project. Reusing the process or resetting
 /// the baseline between jobs would misattribute the high-water mark.
 pub fn install(system_peak_kib: u64) -> Result<()> {
     let receipt = Receipt::new(system_peak_kib).ok_or_else(|| ExportError::Unsupported("invalid system allocator peak in KiB".into()))?;
-    GUARD.set(Guard(Mutex::new(receipt))).map_err(|_| ExportError::Unsupported("process peak guard already installed".into()))
+    GUARD.set(Mutex::new(receipt)).map_err(|_| ExportError::Unsupported("process peak guard already installed".into()))
 }
 
 pub fn receipt() -> Option<Receipt> {
-    GUARD.get().map(|guard| *guard.0.lock().unwrap_or_else(PoisonError::into_inner))
+    GUARD.get().map(|guard| *guard.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
 /// Sticky on both lost telemetry and excess. The CLI also calls this while
 /// waiting for long batches, and again after joining the queue worker.
 pub fn enforce() -> Result<()> {
     if let Some(guard) = GUARD.get() {
-        let mut receipt = guard.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut receipt = guard.lock().unwrap_or_else(PoisonError::into_inner);
         receipt.record(read_peak())?;
     }
     Ok(())
