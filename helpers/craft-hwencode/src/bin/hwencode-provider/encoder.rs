@@ -322,7 +322,7 @@ impl Install {
         c.args(["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]);
         match self.api {
             "mf" => c.args(["-hw_encoding", "1"]),
-            "nvenc" if trial != Trial::Off => trial.apply(&mut c, p.codec),
+            "nvenc" if trial != Trial::Off => trial.apply(&mut c, p.codec, self.trial),
             "nvenc" if self.reorder => c.args(["-gpu", "0", "-forced-idr", "1", "-delay", "3", "-rc-lookahead", "0"]),
             "nvenc" => c.args(["-gpu", "0", "-forced-idr", "1", "-delay", "0", "-zerolatency", "1", "-rc-lookahead", "0"]),
             "qsv" if p.codec == Codec::H264 => c.args(["-async_depth", self.modes.qsv_depth(), "-forced_idr", "1", "-look_ahead", "0"]),

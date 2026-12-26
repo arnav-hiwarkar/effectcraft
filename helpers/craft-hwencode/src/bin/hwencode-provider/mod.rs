@@ -406,7 +406,7 @@ impl Job {
                     nvenc_cq::texture(&mut picture.bytes, &plan);
                 }
                 if trial != Trial::Off {
-                    nvenc::paint(&mut picture.bytes, &plan, frame as usize, alternate);
+                    nvenc::paint(&mut picture.bytes, &plan, frame as usize, alternate, install.trial.prefix());
                 } else if reorder {
                     picture.probe_motion(&plan, frame);
                 }

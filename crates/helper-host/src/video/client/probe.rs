@@ -33,6 +33,8 @@ impl NvencTrial {
             "control" => (0, 1, "control_only", None),
             "spatial" | "temporal" => (0, 4, "repeatable_slice_length_change", None),
             "lookahead" => (2, 8, "repeatable_slice_length_change", Some(2)),
+            "lookahead3" => (3, 8, "repeatable_slice_length_change", Some(3)),
+            "temporal-lookahead" => (2, 10, "independent_aq_and_future_slice_changes", Some(2)),
             _ => return false,
         };
         expected == (self.requested_lookahead, self.probe_sessions, self.evidence.as_str(), self.observed_future_distance)
@@ -140,6 +142,8 @@ impl Opened {
             "spatial" => Some("spatial AQ requested, repeatable probe slice size change"),
             "temporal" => Some("temporal AQ requested, repeatable probe slice size change"),
             "lookahead" => Some("lookahead requested, repeatable response two pictures before the probe input changed"),
+            "lookahead3" => Some("lookahead requested, repeatable response three pictures before the probe input changed"),
+            "temporal-lookahead" => Some("temporal AQ and lookahead requested, independent size responses including a two-picture lead"),
             _ => None,
         }
     }
@@ -449,6 +453,21 @@ mod tests {
         assert!(opened.matches_nvenc_trial(Some("lookahead".as_ref()), &params, 10));
         assert!(!opened.matches_nvenc_trial(Some("temporal".as_ref()), &params, 10));
         assert!(!opened.matches_nvenc_trial(None, &params, 10));
+        for (name, depth, count, evidence) in [
+            ("lookahead3", 3, 8, "repeatable_slice_length_change"),
+            ("temporal-lookahead", 2, 10, "independent_aq_and_future_slice_changes"),
+        ] {
+            let mut value = receipt.clone();
+            value["nvenc_trial"]["requested"] = json!(name);
+            assert!(!session(value.clone(), 0).matches_nvenc_trial(Some(name.as_ref()), &params, 10));
+            value["nvenc_trial"]["requested_lookahead"] = json!(depth);
+            value["nvenc_trial"]["observed_future_distance"] = json!(depth);
+            value["nvenc_trial"]["probe_sessions"] = json!(count);
+            value["nvenc_trial"]["evidence"] = json!(evidence);
+            assert!(session(value.clone(), 0).matches_nvenc_trial(Some(name.as_ref()), &params, 10));
+            value["nvenc_trial"]["observed_future_distance"] = json!(1);
+            assert!(!session(value, 0).matches_nvenc_trial(Some(name.as_ref()), &params, 10));
+        }
         let mut ignored = receipt.clone();
         ignored["nvenc_trial"] = json!(null);
         ignored["probe_frames"] = json!(11);
