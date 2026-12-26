@@ -1,0 +1,32 @@
+name: Fork hardware probe tests
+on:
+  push:
+    branches: [10wh/astra20b-hw-probe-matrix]
+permissions:
+  contents: read
+jobs:
+  probe:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Standalone hardware encoder bridge
+        run: cargo test --manifest-path helpers/craft-hwencode/Cargo.toml --bin hwencode-provider
+      - name: Isolate the nested software workspace for this test checkout
+        if: always()
+        run: |
+          sed -i 's|^exclude = \["helpers/\*"\]$|exclude = ["helpers"]|' Cargo.toml
+          sudo apt-get update -q
+          sudo apt-get install -qy pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libasound2-dev
+      - name: Host protocol and live receipt checks
+        if: always()
+        run: cargo test -p effectcraft-helper-host --lib video::
+      - name: Render through the stand-in processes
+        if: always()
+        run: cargo test -p effectcraft-host --test it hardware_video::
