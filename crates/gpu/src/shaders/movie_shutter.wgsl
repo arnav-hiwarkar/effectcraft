@@ -70,7 +70,7 @@ fn canvas_pixel(pos: vec2<u32>) -> vec4<f32> {
     }
     if (!(s.a <= 0.0)) {
         s *= shutter.opacity;
-        dst = s + dst * (1.0 - s.a);
+        dst = movie_blend(dst, s);
     }
     return finish_canvas(dst, shutter.levels, shutter.inv_levels);
 }

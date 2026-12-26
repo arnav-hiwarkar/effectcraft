@@ -1,4 +1,4 @@
-//! Consume a final affine Normal layer in the movie packer. This
+//! Consume a final affine Normal or Screen layer in the movie packer. This
 //! removes the intermediate RGBA32F write and read, even with a complex
 //! backdrop. Keep the ordinary walk available on every admission failure.
 
@@ -27,22 +27,42 @@ enum Variant {
     Single,
     Translated,
     Affine,
+    ScreenTranslated,
+    ScreenAffine,
 }
 
 impl Variant {
+    fn affine(self) -> bool {
+        matches!(self, Self::Affine | Self::ScreenAffine)
+    }
+
+    // Keep the HDR division helper and its pipeline failures isolated to
+    // Screen. Ordinary translations retain their smaller shader.
+    fn blend(self) -> &'static str {
+        match self {
+            Self::Single => "",
+            Self::Translated | Self::Affine => include_str!("../../shaders/movie_over.wgsl"),
+            Self::ScreenTranslated | Self::ScreenAffine => {
+                concat!(include_str!("../../shaders/hdr_division.wgsl"), "\n", include_str!("../../shaders/movie_screen.wgsl"))
+            }
+        }
+    }
+
     fn shader(self) -> &'static str {
         match self {
             Self::Single => include_str!("../../shaders/movie_layer.wgsl"),
-            Self::Translated => concat!(include_str!("../../shaders/movie_translate.wgsl"), include_str!("../../shaders/movie_shutter.wgsl")),
-            Self::Affine => concat!(include_str!("../../shaders/movie_affine.wgsl"), include_str!("../../shaders/movie_shutter.wgsl")),
+            Self::Translated | Self::ScreenTranslated => {
+                concat!(include_str!("../../shaders/movie_translate.wgsl"), include_str!("../../shaders/movie_shutter.wgsl"))
+            }
+            Self::Affine | Self::ScreenAffine => concat!(include_str!("../../shaders/movie_affine.wgsl"), include_str!("../../shaders/movie_shutter.wgsl")),
         }
     }
 
     fn words(self) -> usize {
         match self {
             Self::Single => 8,
-            Self::Translated => SHUTTER_HEADER + 4 * MAX_SHIFTS,
-            Self::Affine => SHUTTER_HEADER + 12 * MAX_SHIFTS,
+            Self::Translated | Self::ScreenTranslated => SHUTTER_HEADER + 4 * MAX_SHIFTS,
+            Self::Affine | Self::ScreenAffine => SHUTTER_HEADER + 12 * MAX_SHIFTS,
         }
     }
 }
@@ -67,7 +87,8 @@ impl YuvPipe {
             .get_or_init(|| {
                 init_resource(device, "surface composite", || {
                     let layer = variant.shader();
-                    let source = [include_str!("../../shaders/yuv.wgsl"), include_str!("../../shaders/movie_sample.wgsl"), layer, shader].join("\n");
+                    let sources = [include_str!("../../shaders/yuv.wgsl"), include_str!("../../shaders/movie_sample.wgsl"), variant.blend(), layer, shader];
+                    let source = sources.join("\n");
                     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some("surface composite"),
                         source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -167,6 +188,11 @@ pub(in crate::yuv) fn render(e: &mut Enc, pipe: &YuvPipe, r: &Renderer, comp: It
         let pipeline = pipe.composite_pipe(&e.g.device, output, plan.variant)?;
         Some(pipeline.bind(e, &draw, &plan))
     });
+    log::trace!(
+        target: "effectcraft_gpu",
+        "movie tail {:?}, {} samples, matte={}, fused={}",
+        draw.mode, draw.at.matrices.len(), draw.matte.is_some(), composite.is_some()
+    );
     if composite.is_none() {
         // A declined plan must not request either picture twice.
         if draw.src.texture.format() == wgpu::TextureFormat::Rgba8Unorm {
@@ -185,6 +211,7 @@ struct Draw {
     at: Placement,
     src: GpuImage,
     opacity: f32,
+    mode: BlendMode,
     bounded: bool,
     matte: Option<(ops::Window, MatteKind)>,
     preserve: bool,
@@ -200,7 +227,7 @@ fn bounded_sprite(img: &Image) -> bool {
 fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, size: (u32, u32), first: bool, cover: Option<&walk::Cover>) -> Option<Draw> {
     if !matches!(layer.source, LayerSource::Footage { .. } | LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text)
         || layer.switches.adjustment
-        || layer.blend_mode != BlendMode::Normal
+        || !matches!(layer.blend_mode, BlendMode::Normal | BlendMode::Screen)
         || r.quality(layer) == Quality::Wireframe
         || (cover.is_none() && layer.switches.effects && layer.effects().is_some_and(|fx| !fx.children.is_empty()))
         || r.pipe().to_blend().is_some()
@@ -220,7 +247,8 @@ fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, size: (u32, 
     let (at, src, bounded) = if let Some(walk::Cover::Levels(frame, scale)) = verified {
         // Only a lone full-opacity layer can defer expansion to canvas_pixel.
         // The bind below also requires a single integer-aligned tap.
-        let src = if first && opacity >= 1.0 { e.g.upload_movie_texture(&frame)? } else { e.upload_levels(&frame)? };
+        let direct = first && opacity >= 1.0 && layer.blend_mode == BlendMode::Normal;
+        let src = if direct { e.g.upload_movie_texture(&frame)? } else { e.upload_levels(&frame)? };
         let shape = Buf { img: Image { width: src.width, height: src.height, data: Vec::new() }, offset: [0.0; 2], scale };
         // All four components come from bytes, so no NaN or overflow is possible.
         (r.placement(ctx, layer, &shape), src, true)
@@ -241,7 +269,7 @@ fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, size: (u32, 
         Some((m, kind)) => Some((walk::placed_matte(e, r, ctx, m, size, [0, 0])?, kind)),
         None => None,
     };
-    Some(Draw { at, src, opacity, bounded, matte, preserve: layer.preserve_transparency })
+    Some(Draw { at, src, opacity, mode: layer.blend_mode, bounded, matte, preserve: layer.preserve_transparency })
 }
 
 fn origin(m: &Mat3, sampling: Sampling, src: &GpuImage, size: (u32, u32)) -> Option<[f32; 2]> {
@@ -280,7 +308,9 @@ impl Draw {
             let [[a, b, _], [c, d, _], _] = m.0;
             [a, b, c, d] != [1.0, 0.0, 0.0, 1.0]
         }) {
-            Variant::Affine
+            if self.mode == BlendMode::Screen { Variant::ScreenAffine } else { Variant::Affine }
+        } else if self.mode == BlendMode::Screen {
+            Variant::ScreenTranslated
         } else if self.at.matrices.len() != 1 || self.matte.is_some() || self.preserve {
             Variant::Translated
         } else {
@@ -315,7 +345,7 @@ impl Draw {
 
     fn place(&self, e: &mut Enc, canvas: &GpuImage, levels: Option<f32>) -> GpuImage {
         if self.matte.is_none() && !self.preserve {
-            return walk::place_uploaded(e, canvas, &self.src, &self.at, BlendMode::Normal, self.opacity, levels);
+            return walk::place_uploaded(e, canvas, &self.src, &self.at, self.mode, self.opacity, levels);
         }
         let blank = e.zeros(canvas.width, canvas.height);
         let mut iso = walk::place_uploaded(e, &blank, &self.src, &self.at, BlendMode::Normal, 1.0, None);
@@ -325,7 +355,7 @@ impl Draw {
         if self.preserve {
             iso = ops::preserve(e, &iso, canvas);
         }
-        ops::blend_full(e, canvas, &iso, BlendMode::Normal, self.opacity, self.at.seed, levels)
+        ops::blend_full(e, canvas, &iso, self.mode, self.opacity, self.at.seed, levels)
     }
 
     fn plan(&self, size: (u32, u32), levels: Option<f32>, clear: bool, repeat: bool) -> Option<Plan> {
@@ -371,7 +401,7 @@ impl Draw {
         for (i, m) in self.at.matrices.iter().enumerate() {
             // Reject the entire sequence on a miss. Never renormalize
             // a subset of the shutter or switch sources between samples.
-            let ([left, top, right, bottom], taps) = if variant == Variant::Affine {
+            let ([left, top, right, bottom], taps) = if variant.affine() {
                 let record = self.affine(m, size)?;
                 let base = SHUTTER_HEADER + 12 * i;
                 words[base..base + 12].copy_from_slice(&record);
@@ -403,7 +433,7 @@ impl Draw {
             // Compare the device records, including filter axes or clip
             // bounds. Reuse only consecutive poses, never reorder the sum.
             if i > 0 {
-                let stride = if variant == Variant::Affine { 12 } else { 4 };
+                let stride = if variant.affine() { 12 } else { 4 };
                 let base = SHUTTER_HEADER + stride * i;
                 if words[base - stride..base] == words[base..base + stride] {
                     flags |= 1u32 << i;
@@ -492,20 +522,27 @@ mod tests {
             Mirror,
             Reduce,
         }
+        use BlendMode::{Normal, Screen};
         use Motion::*;
-        for (depth, samples, matte, preserve, motion, surface) in [
-            (BitDepth::Bpc32, 16, None, false, Pan, false),
-            (BitDepth::Bpc8, 7, Some(MatteKind::Alpha), false, Pan, true),
-            (BitDepth::Bpc16, 16, Some(MatteKind::AlphaInverted), true, Pan, false),
-            (BitDepth::Bpc32, 32, Some(MatteKind::Luma), true, Pan, true),
-            (BitDepth::Bpc32, 1, Some(MatteKind::LumaInverted), false, Pan, false),
-            (BitDepth::Bpc32, 1, None, true, Pan, false),
-            (BitDepth::Bpc32, 33, Some(MatteKind::Alpha), true, Pan, false),
-            (BitDepth::Bpc32, 16, Some(MatteKind::Luma), false, Tilt, true),
-            (BitDepth::Bpc32, 32, Some(MatteKind::AlphaInverted), true, Spin, false),
-            (BitDepth::Bpc16, 7, Some(MatteKind::Alpha), false, Spin, true),
-            (BitDepth::Bpc32, 1, None, false, Mirror, false),
-            (BitDepth::Bpc32, 16, Some(MatteKind::Luma), false, Reduce, true),
+        for (depth, samples, matte, preserve, motion, surface, blend) in [
+            (BitDepth::Bpc32, 16, None, false, Pan, false, Normal),
+            (BitDepth::Bpc8, 7, Some(MatteKind::Alpha), false, Pan, true, Normal),
+            (BitDepth::Bpc16, 16, Some(MatteKind::AlphaInverted), true, Pan, false, Normal),
+            (BitDepth::Bpc32, 32, Some(MatteKind::Luma), true, Pan, true, Normal),
+            (BitDepth::Bpc32, 1, Some(MatteKind::LumaInverted), false, Pan, false, Normal),
+            (BitDepth::Bpc32, 1, None, true, Pan, false, Normal),
+            (BitDepth::Bpc32, 33, Some(MatteKind::Alpha), true, Pan, false, Normal),
+            (BitDepth::Bpc32, 16, Some(MatteKind::Luma), false, Tilt, true, Normal),
+            (BitDepth::Bpc32, 32, Some(MatteKind::AlphaInverted), true, Spin, false, Normal),
+            (BitDepth::Bpc16, 7, Some(MatteKind::Alpha), false, Spin, true, Normal),
+            (BitDepth::Bpc32, 1, None, false, Mirror, false, Normal),
+            (BitDepth::Bpc32, 16, Some(MatteKind::Luma), false, Reduce, true, Normal),
+            (BitDepth::Bpc8, 1, Some(MatteKind::LumaInverted), false, Pan, false, Screen),
+            (BitDepth::Bpc16, 7, Some(MatteKind::Alpha), false, Spin, true, Screen),
+            (BitDepth::Bpc32, 16, Some(MatteKind::AlphaInverted), true, Tilt, false, Screen),
+            (BitDepth::Bpc32, 1, None, false, Mirror, false, Screen),
+            (BitDepth::Bpc32, 33, Some(MatteKind::Luma), false, Pan, false, Screen),
+            (BitDepth::Bpc32, 16, Some(MatteKind::Alpha), true, Reduce, true, Screen),
         ] {
             let mut s = Scene::new(depth);
             let size = if surface { (68, 34) } else { (67, 35) };
@@ -527,6 +564,7 @@ mod tests {
                 set(&mut m, "transform/opacity", Value::Scalar(71.0));
                 top.track_matte = Some(TrackMatte { layer: s.push(m), kind });
             }
+            top.blend_mode = blend;
             top.preserve_transparency = preserve;
             top.switches.motion_blur = samples > 1;
             set(&mut top, "transform/opacity", Value::Scalar(61.0));
@@ -582,7 +620,7 @@ mod tests {
             };
             let (want, old, requests) = pack(false);
             let (got, new, actual) = pack(true);
-            assert_eq!(got, want, "{depth:?} {samples} {matte:?}");
+            assert_eq!(got, want, "{depth:?} {samples} {matte:?} {blend:?}");
             assert_eq!(actual, requests, "repeated footage at {samples} {matte:?}");
             if admitted {
                 assert!(new < old, "no intermediate passes removed at {samples} {matte:?}");
@@ -611,6 +649,7 @@ mod tests {
                 at: Placement { matrices: vec![a, b], sampling: Sampling::Bilinear, seed: 0 },
                 src: src.clone(),
                 opacity: 0.77,
+                mode: BlendMode::Normal,
                 bounded: true,
                 matte: None,
                 preserve: false,
@@ -678,6 +717,7 @@ mod tests {
             at: Placement { matrices: vec![Mat3::IDENTITY, mirror, Mat3::IDENTITY], sampling: Sampling::Bilinear, seed: 0 },
             src: g.upload_image(&crate::tests::pattern(1, 16, 16)).unwrap(),
             opacity: 0.8,
+            mode: BlendMode::Normal,
             bounded: true,
             matte: None,
             preserve: false,
