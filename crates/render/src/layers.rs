@@ -13,6 +13,11 @@ use super::{
     composite_warp_changed, masks, styles, vec2,
 };
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static WINDOW_MATRICES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Bounded path probes shared by ordinary placement and paired effect-domain travel.
 const SHUTTER_PROBES: usize = 8;
 
@@ -29,6 +34,22 @@ impl SourceWindow {
         Self { size: [buf.img.width, buf.img.height], offset: buf.offset, scale: buf.scale }
     }
 }
+
+/// One CPU box blur, valid only within a single draw of an immutable composition.
+/// The same solid item and renderer imply the same dimensions, effective raster
+/// scale (including the solid pixel cap), bit depth and colour conversions.
+#[derive(PartialEq)]
+pub(super) struct SolidBlur {
+    item: effectcraft_project::ItemId,
+    quality: Quality,
+    radius: u64,
+    iterations: u64,
+    dimensions: u32,
+    repeat_edge: bool,
+}
+
+/// The last blurred solid drawn: its finished pixels, and their key in the layer cache.
+pub(super) type SharedBlur = (SolidBlur, Arc<Buf>, Option<u64>);
 
 /// Blend policy for placing a layer, including optional output-depth quantization.
 #[derive(Clone, Copy)]
@@ -181,6 +202,8 @@ impl<'a> Renderer<'a> {
     }
 
     fn window_matrix(&self, ctx: &EvalCtx, layer: &Layer, window: SourceWindow) -> Mat3 {
+        #[cfg(test)]
+        WINDOW_MATRICES.with(|n| n.set(n.get() + 1));
         let l2c = if ctx.effects_in_comp(layer) { Mat3::IDENTITY } else { self.layer_to_comp(ctx, layer).0 };
         self.place_matrix(self.outer.map_or(l2c, |o| o * l2c), window)
     }
@@ -263,7 +286,7 @@ impl<'a> Renderer<'a> {
             return None;
         }
         let sh = self.shutter(ctx);
-        if sh.angle <= 0.0 {
+        if sh.angle <= 0.0 || (self.independent_2d(ctx, layer) && cache::static_content(layer)) {
             return None;
         }
         let n = if self.opts.draft { 4 } else { (sh.samples as usize).clamp(2, 64) };
@@ -466,12 +489,28 @@ impl<'a> Renderer<'a> {
         Some(if masked && !self.mask_blur(ctx, layer).allowed { cache::derive(k, 0x6d62_6f66) } else { k })
     }
 
+    /// No inherited motion or instance-specific values outside this layer's properties.
+    pub(super) fn independent_2d(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
+        !layer.is_3d()
+            && layer.parent.is_none()
+            && layer.auto_orient == effectcraft_project::AutoOrient::Off
+            && self.outer.is_none()
+            && !self.through_lost
+            && self.links().next().is_none()
+            && ctx.property_overrides.is_empty()
+            && ctx.media_overrides.is_empty()
+    }
+
     /// Motion-blur sub-samples for a layer buffer (1 = no motion blur). As in After Effects, a 2D
     /// layer gets about one sample per output pixel its corners travel during the shutter,
     /// at least Samples Per Frame and at most the comp's Adaptive Sample Limit; a layer that
     /// does not move within the shutter is drawn once.
     fn mb_samples(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf) -> usize {
         if self.paired_effect_source_for(ctx, layer).is_some() || !self.blurred(ctx, layer) {
+            return 1;
+        }
+        // Only placement is constant. Source animation and mask blur sample independently.
+        if self.independent_2d(ctx, layer) && layer.transform().is_some_and(|tr| !tr.any_animated()) {
             return 1;
         }
         let travel = self.shutter_travel(ctx, layer, buf);
@@ -545,11 +584,18 @@ impl<'a> Renderer<'a> {
     ///
     /// A quantised buffer placed pixel-exactly (integer translation, Normal, 100%) over a blank
     /// canvas leaves exactly its own (quantised) pixels: nothing to re-quantise.
-    fn footprint(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, opacity: f32, blank: bool) -> Region {
-        if layer.blend_mode.is_stencil() || self.mb_samples(ctx, layer, buf) > 1 {
+    fn footprint(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, opacity: f32, blank: bool, placement: Option<&Placement>) -> Region {
+        if layer.blend_mode.is_stencil() {
             return Region::Full;
         }
-        let m = self.buf_matrix(ctx, layer, buf);
+        let m = match placement {
+            Some(pl) => {
+                let [matrix] = pl.matrices.as_slice() else { return Region::Full };
+                *matrix
+            }
+            None if self.mb_samples(ctx, layer, buf) > 1 => return Region::Full,
+            None => self.buf_matrix(ctx, layer, buf),
+        };
         if !m.is_affine() {
             return Region::Full;
         }
@@ -605,17 +651,12 @@ impl<'a> Renderer<'a> {
 
     /// Draw a processed layer into `target` (transform, motion blur) with `mode`/`opacity`.
     pub(crate) fn place(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, target: &mut Image, mode: BlendMode, opacity: f32) {
-        self.place_changed(ctx, layer, buf, target, PlacementBlend { mode, opacity, quantize: None });
+        self.place_changed(&self.placement(ctx, layer, buf), buf, target, PlacementBlend { mode, opacity, quantize: None });
     }
 
     /// [`Self::place`], returning the target pixels it changed when the warp tracked them (then
     /// also quantised to `quantize` levels; see [`composite_warp_changed`]).
-    fn place_changed(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, target: &mut Image, blend: PlacementBlend) -> Option<[u32; 4]> {
-        self.place_at(buf, target, &self.placement(ctx, layer, buf), blend)
-    }
-
-    /// [`Self::place_changed`] where the layer is known to land.
-    fn place_at(&self, buf: &Buf, target: &mut Image, pl: &Placement, blend: PlacementBlend) -> Option<[u32; 4]> {
+    fn place_changed(&self, pl: &Placement, buf: &Buf, target: &mut Image, blend: PlacementBlend) -> Option<[u32; 4]> {
         let PlacementBlend { mode, opacity, quantize } = blend;
         let opts = WarpOpts { sampling: pl.sampling, opacity, mode, seed: pl.seed, clip: self.clip.map(|c| c.to_rect()) };
         if let [m] = pl.matrices.as_slice() {
@@ -632,17 +673,140 @@ impl<'a> Renderer<'a> {
         None
     }
 
-    /// [`Self::draw_layer_on`] an image.
+    /// Cheap identity for the mixed-radii case: item plus resolved radius.
+    /// A mismatch against the retained buffer skips full validation (and
+    /// seeding) for this layer, bounding the overhead when radii vary and
+    /// reuse can never hit; the next layer seeds afresh.
+    fn blur_fingerprint(&self, ctx: &EvalCtx, layer: &Layer) -> Option<(effectcraft_project::ItemId, u64)> {
+        use effectcraft_keyframe::Value;
+        use effectcraft_project::Node;
+
+        let LayerSource::Solid { item } = layer.source else { return None };
+        // Expression layers are rejected by `solid_blur`; don't evaluate them here either.
+        if cache::has_expression(&layer.props) {
+            return None;
+        }
+        let [Node::Group(g)] = layer.effects()?.children.as_slice() else { return None };
+        let Value::Scalar(radius) = ctx.value(layer, g.get("radius")?) else { return None };
+        Some((item, radius.to_bits()))
+    }
+
+    fn solid_blur(&self, ctx: &EvalCtx, layer: &Layer) -> Option<SolidBlur> {
+        use effectcraft_keyframe::Value;
+        use effectcraft_project::{GroupKind, Node};
+
+        let LayerSource::Solid { item } = layer.source else { return None };
+        // A layer with an expression is never shared, so reject it before evaluating anything.
+        if cache::has_expression(&layer.props) {
+            return None;
+        }
+        if layer.switches.adjustment
+            || !layer.switches.effects
+            || layer.switches.collapse
+            || layer.track_matte.is_some()
+            || layer.preserve_transparency
+            || self.active_accel().is_some()
+            || self.profile.is_some()
+            || self.footage.called_off()
+        {
+            return None;
+        }
+        let [Node::Group(g)] = layer.effects()?.children.as_slice() else { return None };
+        if !matches!(&g.kind, GroupKind::Effect { effect } if effect == "ec.blur.fastbox")
+            || !g.enabled
+            || g.children.len() != 4
+            || !self.independent_2d(ctx, layer)
+            || layer.layer_styles().is_some()
+            || layer.masks().is_some_and(|m| !m.children.is_empty())
+        {
+            return None;
+        }
+        // Accept only the complete, flat built-in schema. Resolve keys at this
+        // layer's time before comparing, including the fractional radius.
+        let value = |name| g.get(name).map(|p| ctx.value(layer, p));
+        let Value::Scalar(radius) = value("radius")? else { return None };
+        let Value::Scalar(iterations) = value("iterations")? else { return None };
+        let Value::Enum(dimensions) = value("dimensions")? else { return None };
+        let Value::Bool(repeat_edge) = value("repeatEdge")? else { return None };
+        Some(SolidBlur { item, quality: self.quality(layer), radius: radius.to_bits(), iterations: iterations.to_bits(), dimensions, repeat_edge })
+    }
+
+    fn draw_plain(&self, ctx: &EvalCtx, layer: &Layer, (buf, key): (&Arc<Buf>, Option<u64>), canvas: &mut Canvas, opacity: f32, blank: bool) -> Region {
+        // Reuse the warp's actual samples for bounds. Preserve evaluation order
+        // for expressions, inherited transforms and isolated composites.
+        let reuse = layer.track_matte.is_none() && !layer.preserve_transparency && self.independent_2d(ctx, layer) && !cache::has_expression(&layer.props);
+        let placement = reuse.then(|| self.placement(ctx, layer, buf));
+        // Pixels the warp tracks are quantised as it blends them (nothing left to do); the
+        // footprint is still needed when it doesn't, or when no pixel needs quantising.
+        let footprint = self.footprint(ctx, layer, buf, opacity, blank, placement.as_ref());
+        let quantize = if footprint == Region::Empty { None } else { self.pipe.levels };
+        let matte = layer.track_matte.is_some_and(|tm| tm.layer != layer.id && ctx.comp.layer(tm.layer).is_some());
+        if matte || layer.preserve_transparency {
+            let canvas = canvas.image();
+            // Render in isolation, then matte / preserve transparency, then blend.
+            let mut iso = Image::new(canvas.width, canvas.height);
+            let drawn =
+                self.place_changed(&self.placement(ctx, layer, buf), buf, &mut iso, PlacementBlend { mode: BlendMode::Normal, opacity: 1.0, quantize: None });
+            if matte && layer.blend_mode == BlendMode::Normal && let Some(bounds) = drawn
+                // Zero times a nonfinite alpha can change even untouched pixels.
+                && (!layer.preserve_transparency || canvas.data.par_iter().all(|p| p[3].is_finite()))
+            {
+                let bounds = self.apply_track_matte(ctx, layer, &mut iso, None, Some(bounds));
+                zip_rect(canvas, &iso, bounds, |dst, src| {
+                    let mut sp = *src;
+                    if layer.preserve_transparency {
+                        for c in &mut sp {
+                            *c *= dst[3];
+                        }
+                    }
+                    if sp[3] <= 0.0 {
+                        return;
+                    }
+                    for c in &mut sp {
+                        *c *= opacity;
+                    }
+                    // Opacity is applied once, above. The last argument is the Dissolve noise, which
+                    // Normal ignores; `Image::blend_from` passes the same 0.5 for non-Dissolve modes.
+                    *dst = effectcraft_color::blend_pixel(BlendMode::Normal, *dst, sp, 0.5);
+                });
+            } else {
+                self.composite_iso(ctx, layer, iso, canvas, opacity);
+            }
+            return footprint;
+        }
+        let pl = placement.unwrap_or_else(|| self.placement(ctx, layer, buf));
+        let blend = PlacementBlend { mode: layer.blend_mode, opacity, quantize };
+        // (a profile times each layer's drawing)
+        if self.profile.is_none()
+            && let Some(warp) = self.later((buf, key), (canvas.width, canvas.height), &pl, blend)
+        {
+            if let Some(warp) = warp {
+                canvas.draw(*warp);
+            }
+            return Region::Empty;
+        }
+        match self.place_changed(&pl, buf, canvas.image(), blend) {
+            Some(_) if quantize.is_some() => Region::Empty,
+            drawn => narrow(footprint, drawn),
+        }
+    }
+
+    /// [`Self::draw_layer_reusing`] on an image, on its own.
     pub(crate) fn draw_layer(&self, ctx: &EvalCtx, layer: &Layer, image: &mut Image, blank: bool) -> Region {
         let mut canvas = Canvas::of(std::mem::replace(image, Image::new(0, 0)));
-        let changed = self.draw_layer_on(ctx, layer, &mut canvas, blank);
+        let changed = self.draw_layer_reusing(ctx, layer, &mut canvas, blank, &mut None);
         *image = canvas.finish();
         changed
     }
 
     /// Draw a 2D layer on `canvas`; returns the region it may have changed that is left to
     /// re-quantise.
-    pub(crate) fn draw_layer_on(&self, ctx: &EvalCtx, layer: &Layer, canvas: &mut Canvas, blank: bool) -> Region {
+    pub(super) fn draw_layer_reusing(&self, ctx: &EvalCtx, layer: &Layer, canvas: &mut Canvas, blank: bool, previous: &mut Option<SharedBlur>) -> Region {
+        let blur = match previous.as_ref() {
+            Some((key, ..)) if self.blur_fingerprint(ctx, layer) != Some((key.item, key.radius)) => None,
+            _ => self.solid_blur(ctx, layer),
+        };
+        let shared = previous.take().filter(|(key, ..)| Some(key) == blur.as_ref());
         let opacity = ctx.opacity(layer) as f32 * self.opacity_mul;
         if self.quality(layer) == Quality::Wireframe && !layer.switches.adjustment {
             self.draw_wireframe(ctx, layer, canvas.image());
@@ -674,35 +838,21 @@ impl<'a> Renderer<'a> {
             }
             return Region::Full;
         }
+        // Only the finished pixels are shared. Placement, opacity, blend and
+        // quantisation still belong to this layer. Release a miss before building.
+        if let Some((blur, body, key)) = shared {
+            let changed = self.draw_plain(ctx, layer, (&body, key), canvas, opacity, blank);
+            *previous = Some((blur, body, key));
+            return changed;
+        }
         let mut timing = self.profile.map(|_| LayerTiming { depth: self.depth, layer: layer.name.clone(), ..Default::default() });
         let t0 = web_time::Instant::now();
         let Some(st) = self.for_part(ctx, layer).styled(ctx, layer, timing.as_mut()) else { return Region::Empty };
         let st = self.styled_to_blend(st);
         let t1 = web_time::Instant::now();
         let changed = if st.plain {
-            // Pixels the warp tracks are quantised as it blends them (nothing left to do); the
-            // footprint is still needed when it doesn't, or when no pixel needs quantising.
-            let footprint = self.footprint(ctx, layer, &st.body, opacity, blank);
-            let quantize = if footprint == Region::Empty { None } else { self.pipe.levels };
-            let blend = PlacementBlend { mode: layer.blend_mode, opacity, quantize };
-            // (a profile times each layer's drawing)
-            let placed = (!self.has_matte(ctx, layer) && !layer.preserve_transparency && self.profile.is_none()).then(|| self.placement(ctx, layer, &st.body));
-            let later = placed.as_ref().and_then(|pl| self.later(&st, (canvas.width, canvas.height), pl, blend));
-            if let Some(warp) = later {
-                if let Some(warp) = warp {
-                    canvas.draw(*warp);
-                }
-                Region::Empty
-            } else {
-                let drawn = match &placed {
-                    Some(pl) => self.place_at(&st.body, canvas.image(), pl, blend),
-                    None => self.composite_layer(ctx, layer, &st.body, canvas.image(), opacity, quantize),
-                };
-                match drawn {
-                    Some(_) if quantize.is_some() => Region::Empty,
-                    drawn => narrow(footprint, drawn),
-                }
-            }
+            *previous = blur.map(|key| (key, st.body.clone(), st.key));
+            self.draw_plain(ctx, layer, (&st.body, st.key), canvas, opacity, blank)
         } else {
             self.composite_styled(ctx, layer, &st, canvas.image(), opacity);
             Region::Full
@@ -782,59 +932,19 @@ impl<'a> Renderer<'a> {
 
     /// How to place a plain layer on a canvas of `size` once more layers are ready, when that is all
     /// there is to it. `Some(None)`: there is nothing to draw.
-    fn later(&self, st: &StyledLayer, size: (u32, u32), pl: &Placement, blend: PlacementBlend) -> Option<Option<Box<Warp<Source>>>> {
+    fn later(&self, (buf, key): (&Arc<Buf>, Option<u64>), size: (u32, u32), pl: &Placement, blend: PlacementBlend) -> Option<Option<Box<Warp<Source>>>> {
         let PlacementBlend { mode, opacity, quantize } = blend;
         let [m] = pl.matrices.as_slice() else { return None };
         let opts = WarpOpts { sampling: pl.sampling, opacity, mode, seed: pl.seed, clip: self.clip.map(|c| c.to_rect()) };
         // The footprint has nothing to round where the layer's own rounded pixels are copied onto a
         // clear canvas. Rounding them again changes nothing, and a canvas of bytes takes them.
         let quantize = quantize.or(self.pipe.levels.filter(|_| Warp::<Source>::is_copy(m, &opts)));
-        let known = Known { bytes: || self.cache?.bytes_of(st.key?, &st.body), clear: || self.cache?.clear_tiles_of(st.key?, &st.body) };
-        match Warp::plan(size, Source(st.body.clone()), known, m, &opts, quantize) {
+        let known = Known { bytes: || self.cache?.bytes_of(key?, buf), clear: || self.cache?.clear_tiles_of(key?, buf) };
+        match Warp::plan(size, Source(buf.clone()), known, m, &opts, quantize) {
             Planned::Later(warp) => Some(Some(warp)),
             Planned::Nothing => Some(None),
             Planned::Now(_) => None,
         }
-    }
-
-    fn has_matte(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
-        layer.track_matte.is_some_and(|tm| tm.layer != layer.id && ctx.comp.layer(tm.layer).is_some())
-    }
-
-    /// Composite a plain layer; returns the canvas pixels it changed when they are known (then
-    /// also quantised to `quantize` levels).
-    fn composite_layer(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, canvas: &mut Image, opacity: f32, quantize: Option<f32>) -> Option<[u32; 4]> {
-        let matte = layer.track_matte.is_some_and(|tm| tm.layer != layer.id && ctx.comp.layer(tm.layer).is_some());
-        if !matte && !layer.preserve_transparency {
-            return self.place_changed(ctx, layer, buf, canvas, PlacementBlend { mode: layer.blend_mode, opacity, quantize });
-        }
-        // Render in isolation, then matte / preserve transparency, then blend.
-        let mut iso = Image::new(canvas.width, canvas.height);
-        let drawn = self.place_changed(ctx, layer, buf, &mut iso, PlacementBlend { mode: BlendMode::Normal, opacity: 1.0, quantize: None });
-        if matte && layer.blend_mode == BlendMode::Normal && let Some(bounds) = drawn
-            // Zero times a nonfinite alpha can change even untouched pixels.
-            && (!layer.preserve_transparency || canvas.data.par_iter().all(|p| p[3].is_finite()))
-        {
-            let bounds = self.apply_track_matte(ctx, layer, &mut iso, None, Some(bounds));
-            zip_rect(canvas, &iso, bounds, |dst, src| {
-                let mut sp = *src;
-                if layer.preserve_transparency {
-                    for c in &mut sp {
-                        *c *= dst[3];
-                    }
-                }
-                if sp[3] <= 0.0 {
-                    return;
-                }
-                for c in &mut sp {
-                    *c *= opacity;
-                }
-                *dst = effectcraft_color::blend_pixel(BlendMode::Normal, *dst, sp, 0.5);
-            });
-        } else {
-            self.composite_iso(ctx, layer, iso, canvas, opacity);
-        }
-        None
     }
 
     /// Apply the track matte / preserve transparency to an isolated layer render, then blend.
@@ -869,7 +979,12 @@ impl<'a> Renderer<'a> {
                         && let Some(mb) = self.layer_buf(ctx, m)
                     {
                         let mo = ctx.opacity(m) as f32;
-                        let drawn = self.place_changed(ctx, m, &mb, &mut mimg, PlacementBlend { mode: BlendMode::Normal, opacity: mo, quantize: None });
+                        let drawn = self.place_changed(
+                            &self.placement(ctx, m, &mb),
+                            &mb,
+                            &mut mimg,
+                            PlacementBlend { mode: BlendMode::Normal, opacity: mo, quantize: None },
+                        );
                         bounds = bounds.filter(|&layer| matte_bounds_safe(&mimg, drawn, layer));
                     }
                     mimg
@@ -894,6 +1009,8 @@ impl<'a> Renderer<'a> {
     /// Adjustment layer: effects applied to the comp below, limited to the layer's footprint
     /// and its track matte, and blended back in the layer's blend mode.
     fn draw_adjustment(&self, ctx: &EvalCtx, layer: &Layer, canvas: &mut Canvas, opacity: f32) -> Region {
+        #[cfg(test)]
+        super::pipeline::ADJUSTMENT_PASSES.with(|n| n.set(n.get() + 1));
         let size = (canvas.width, canvas.height);
         if size.0 == 0 || size.1 == 0 || self.clip.is_some_and(|c| c.x0 >= c.x1 || c.y0 >= c.y1) {
             return Region::Empty;

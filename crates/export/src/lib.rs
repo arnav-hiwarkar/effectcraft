@@ -3,9 +3,9 @@
 //! | Format | Container / files | Video | Alpha | Audio |
 //! |---|---|---|---|---|
 //! | H.264 | MP4 | `craft_video::h264` High, 8-bit 4:2:0 BT.709 limited, VBR | no | AAC-LC (`craft_audio::aac`), mono/stereo |
-//! | ProRes | QuickTime MOV | FilmCraft ProRes 422 Proxy/LT/422/HQ, 10-bit; 4444/4444 XQ 4:4:4 | 4444 (16-bit alpha coding) | PCM 16/24-bit or 32-bit float, mono/stereo |
+//! | ProRes | QuickTime MOV | FilmCraft ProRes 422 Proxy/LT/422/HQ, 10-bit; 4444/4444 XQ 12-bit 4:4:4 | 4444 (16-bit alpha coding) | PCM 16/24-bit or 32-bit float, mono/stereo |
 //! | Uncompressed | QuickTime MOV (`raw `) | 8-bit RGB (depth 24, rows padded to even bytes) or ARGB (depth 32) | RGB + Alpha (straight or premultiplied) | PCM 16/24-bit or 32-bit float, mono/stereo |
-//! | PNG / JPEG / TIFF sequence | one file per frame | 8-bit | PNG, TIFF | — |
+//! | PNG / JPEG / TIFF sequence | one file per frame | 8-bit, optionally 16-bit for PNG and TIFF | PNG, TIFF | — |
 //! | OpenEXR sequence | one file per frame, scan lines | 32-bit float (default) or half float, linear light, premultiplied; compression None, RLE, ZIPS, ZIP (default), PIZ, PXR24, B44, B44A, DWAA, DWAB | yes | — |
 //! | Targa sequence | one file per frame | uncompressed 8-bit: 24-bit RGB, 32-bit RGB + Alpha (8 alpha bits), 8-bit grey for Alpha; top-left origin | yes (straight or premultiplied) | — |
 //! | Animated GIF | GIF89a | 256-colour palette per frame (NeuQuant) | 1-bit | — |
@@ -22,9 +22,10 @@
 //! Overflow and a [`StorageQuota`] hook, files that don't fit go to the overflow folders. A
 //! render log (Errors Only / Plus Settings / Plus Per Frame Info) is written next to the output.
 //!
-//! Frames are rendered in parallel batches (rayon; one batch ≈ one frame per core) and handed to
+//! Frames render in batches limited by thread count and estimated memory, then go to
 //! the encoder in order. They share the job's layer cache, as viewer frames share the viewer's:
-//! static and transform-only layers render once per job. Progress is reported after each batch through a callback that can cancel
+//! static and transform-only layers render once per job. Progress is reported after each batch (and, while closed GOPs
+//! encode in parallel, after each pass over them, counting the frames encoded) through a callback that can cancel
 //! the job by returning `false`. Codecs and the MP4/MOV muxer are FilmCraft's pure-Rust crates
 //! (plan ADR 0001); nothing outside this crate touches them.
 //!
@@ -33,8 +34,11 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod admission;
+mod deep;
 mod encode;
 pub mod exr_out;
+mod gop;
 mod hevc_av1;
 mod out;
 mod pipeline;
@@ -125,7 +129,7 @@ pub struct JobOptions<'a> {
     /// required movie (footage or proxy) could not be opened or decoded.
     pub strict_footage: bool,
     /// Render Queue stop requests can arrive after the last progress callback,
-    /// while a strict export is replacing existing files. HEVC also checks it between
+    /// while an export is replacing existing files. HEVC also checks it between
     /// progress callbacks, while it re-encodes a reused group's frames.
     pub stop: Option<&'a std::sync::atomic::AtomicBool>,
     /// The render log written next to the output.
@@ -156,11 +160,15 @@ pub struct JobOptions<'a> {
     /// Settings ▸ Memory & CPU ▸ GPU Frames Rendered at Once: 1 to 3, or `None` for Auto (from
     /// the device memory a frame measured, #3335). `EFFECTCRAFT_GPU_INFLIGHT` overrides it.
     pub gpu_frames: Option<usize>,
-    /// Reads the bytes of memory the system can hand out now (`None`: unknown), for Auto's CPU
-    /// frames in flight (#1615): read at most once per job, when a job renders on the CPU after
-    /// a GPU frame measured a frame's working memory. `None`: CPU frames are capped only by
-    /// `EFFECTCRAFT_CPU_INFLIGHT`.
+    /// Available system RAM in bytes, read fresh. Read when Auto settles its CPU frames in
+    /// flight, after a GPU frame has measured its memory and the job's caches, batch and
+    /// footage have taken theirs. Unknown memory leaves CPU frames uncapped.
     pub free_memory: Option<&'a (dyn Fn() -> Option<u64> + Sync)>,
+    /// Like [`JobOptions::free_memory`], but it may answer from a reading a few seconds old, so
+    /// a job need not start a system query. Only batch admission reads it, once per job, before
+    /// the job allocates; never the CPU frames cap. Unknown memory uses a conservative batch
+    /// budget. `None`: admission reads `free_memory`.
+    pub recent_free_memory: Option<&'a (dyn Fn() -> Option<u64> + Sync)>,
     /// What each of the job's own two layer caches (one per compositor) may hold when it has no
     /// Render Queue run's caches (#3941): the session's budget for an export's caches. Both are
     /// in the memory accountant's common budget, so together with the other caches they stay
@@ -197,7 +205,7 @@ pub enum JobRenderer {
     Cpu,
 }
 
-/// Progress after a batch of frames.
+/// Progress after a batch of frames, or after a pass of parallel GOP encoding.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Progress {
     pub done: u64,
@@ -255,7 +263,9 @@ pub fn wants_audio(job: &Job) -> bool {
         }
 }
 
-/// Run the export (blocking). `progress` is called after every batch; returning `false` cancels.
+/// Run the export (blocking). `progress` is called after every batch and, while closed GOPs encode
+/// in parallel, after each pass within one: `done` then includes frames encoded ahead of the muxer.
+/// Returning `false` cancels.
 pub fn export(job: &Job, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
     effectcraft_render::passes::block_on(export_async(job, progress))
 }
@@ -281,7 +291,7 @@ pub async fn export_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> 
         r = r.and(Err(error));
     }
     if r.is_ok()
-        && job.options.strict_footage
+        && (job.sink.is_none() || job.options.strict_footage)
         && let Err(e) = cx.publish_replacements()
     {
         r = Err(e);
@@ -378,9 +388,15 @@ async fn export_with(cx: &Cx<'_>, progress: &mut dyn FnMut(&Progress) -> bool, t
     Ok(report)
 }
 
+/// A strict render fails on a movie or picture it cannot decode or draw. The message starts as the
+/// render preflight's refusal does, so a queue item can tell it apart and offer to render it anyway.
 fn check_vector_draw(failure: &std::sync::OnceLock<String>) -> Result<()> {
     match failure.get() {
-        Some(why) => Err(ExportError::Unsupported(why.clone())),
+        Some(why) => Err(ExportError::Unsupported(format!(
+            "{} {}. Relink it, or render it anyway: use Render Anyway in the Render Queue panel, or render with allowMissing (--allow-missing in the CLI).",
+            effectcraft_project::render_queue::RenderStatus::FOOTAGE_REFUSAL,
+            why.trim_end_matches('.')
+        ))),
         None => Ok(()),
     }
 }
@@ -404,11 +420,6 @@ impl State<'_> {
         let p = self.snapshot();
         if (self.progress)(&p) { Ok(()) } else { Err(ExportError::Cancelled) }
     }
-}
-
-/// Frames per parallel batch.
-pub(crate) fn batch_size() -> u64 {
-    rayon::current_num_threads().clamp(2, 16) as u64
 }
 
 /// Crop/pad 8-bit RGBA to `w`×`h` (codec rounding).
@@ -437,10 +448,11 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         Channels::Rgba if !fmt.supports_alpha() => Channels::Rgb,
         c => c,
     };
-    let batch = batch_size();
+    cx.check_replacement_room(f0, st.total)?;
+    let window = admission::admit(cx, comp, st.total);
     // All frames in a batch borrow the same previous PNG. Budget a second
     // pair until every write has succeeded and the replacement can take over.
-    let mut reuse = reuse::Reuse::<Vec<u8>>::new(cx, w, h, st.total);
+    let mut reuse = reuse::Reuse::<Vec<u8>>::new(cx, w, h, st.total, window.frames);
     let mut held: Option<(u64, Vec<u8>)> = None;
     let pictures = pipeline::Held::new();
     let mut bytes = 0u64;
@@ -448,7 +460,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     while i < st.total {
         // (finished pictures count towards the frames held at once, too; the compositor is chosen
         // by timing the first frames, which takes all of them)
-        let end = (i + cx.choice().and_then(|_| cx.cpu_cap()).map_or(batch, |cap| batch.min(cap.max(1) as u64))).min(st.total);
+        let end = (i + cx.choice().and_then(|_| cx.cpu_cap()).map_or(window.frames, |cap| window.frames.min(cap.max(1) as u64))).min(st.total);
         let ks: Vec<u64> = (i..end).filter(|k| !(cx.settings.skip_existing && cx.frame_exists(&sequence_path(cx.path, f0 + *k as i64)))).collect();
         let all = ks.clone();
         // Frames that show one picture are one file's bytes, written once per frame. (A strict
@@ -631,6 +643,10 @@ fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, img: &I
         }
         _ => {
             let channels = pixel_channels(output).ok_or_else(|| ExportError::Unsupported(format!("{} is not a still format", fmt.label())))?;
+            if cx.output.output_bits() == 16 {
+                let (data, ct) = deep::Source { img, channels, mode: cx.output.alpha_mode, bg: comp.background }.still(w, h);
+                return write_samples(file, &data, ct, output);
+            }
             write_pixels(file, cx.pixels(img, comp, channels, w, h), output)
         }
     }
@@ -663,23 +679,30 @@ fn write_pixels<W: std::io::Write + std::io::Seek>(file: &mut W, px: Vec<u8>, ou
                 Channels::Alpha => (px.as_chunks::<4>().0.iter().map(|p| p[0]).collect(), ExtendedColorType::L8),
                 Channels::Rgb => (px.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect(), ExtendedColorType::Rgb8),
             };
-            match fmt {
-                OutputFormat::PngSequence => return write_png(file, &data, w, h, ct),
-                // The shared footerless writer: uncompressed, top-left origin, the alpha bits in the
-                // image descriptor: 8 for RGB + Alpha, 0 otherwise.
-                OutputFormat::TargaSequence => {
-                    let layout = match channels {
-                        Channels::Rgba => craft_tga::Layout::Rgba,
-                        Channels::Alpha => craft_tga::Layout::Gray,
-                        Channels::Rgb => craft_tga::Layout::Rgb,
-                    };
-                    return craft_tga::write_top_left_raw(file, w, h, layout, &data).map_err(|e| ExportError::Encode(e.to_string()));
-                }
-                // (the TIFF encoder needs Seek)
-                _ => image::codecs::tiff::TiffEncoder::new(file).write_image(&data, w, h, ct),
-            }
-            .map_err(|e| ExportError::Encode(e.to_string()))
+            write_samples(file, &data, ct, output)
         }
+        f => Err(ExportError::Unsupported(format!("{} is not a still format", f.label()))),
+    }
+}
+
+/// Write one image file from samples in the order and depth of `ct`.
+fn write_samples<W: std::io::Write + std::io::Seek>(file: &mut W, data: &[u8], ct: image::ExtendedColorType, output: StillOutput) -> Result<()> {
+    let StillOutput { format: fmt, channels, size: (w, h), .. } = output;
+    use image::ImageEncoder;
+    match fmt {
+        OutputFormat::PngSequence => write_png(file, data, w, h, ct),
+        // The shared footerless writer: uncompressed, top-left origin, the alpha bits in the
+        // image descriptor: 8 for RGB + Alpha, 0 otherwise.
+        OutputFormat::TargaSequence => {
+            let layout = match channels {
+                Channels::Rgba => craft_tga::Layout::Rgba,
+                Channels::Alpha => craft_tga::Layout::Gray,
+                Channels::Rgb => craft_tga::Layout::Rgb,
+            };
+            craft_tga::write_top_left_raw(file, w, h, layout, data).map_err(|e| ExportError::Encode(e.to_string()))
+        }
+        // (the TIFF encoder needs Seek)
+        OutputFormat::TiffSequence => image::codecs::tiff::TiffEncoder::new(file).write_image(data, w, h, ct).map_err(|e| ExportError::Encode(e.to_string())),
         f => Err(ExportError::Unsupported(format!("{} is not a still format", f.label()))),
     }
 }
@@ -688,7 +711,7 @@ async fn gif_export(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_
     use craft_gif::write::{AnimationWriter, Disposal, Options, PreparedFrame};
 
     validate_gif_dimensions(w, h)?;
-    let path = job.place(job.path, 1);
+    let path = job.place_stream(w, h, st.total, job.settings.rate(comp).as_f64(), false);
     // Each write is timed before its error is passed on: a failed export's line keeps the time.
     let mut file = job.timed(pipeline::Stage::EncodeWrite, || job.create(&path))?;
     let t = Instant::now();
@@ -710,10 +733,10 @@ async fn gif_export(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_
     let cs_per_frame = 100.0 * rate.den as f64 / rate.num as f64;
     let mut clock = 0.0f64;
     let mut emitted = 0u64;
-    let batch = batch_size();
+    let window = admission::admit(job, comp, st.total);
     let mut i = 0;
     while i < st.total {
-        let end = (i + batch).min(st.total);
+        let end = (i + window.frames).min(st.total);
         let frames: Vec<std::result::Result<PreparedFrame, craft_gif::write::Error>> = job
             .frames(comp, (i..end).collect(), |_, img| craft_gif::write::prepare_frame(w, h, job.pixels_with(&img, comp, job.output.channels, w, h, false), 10))
             .await;
