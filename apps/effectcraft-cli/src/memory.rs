@@ -3,7 +3,7 @@
 use std::io::Write;
 
 #[cfg(target_os = "linux")]
-use effectcraft_host::peak;
+use effectcraft_host::{credits, peak};
 use serde_json::Value;
 #[cfg(target_os = "linux")]
 use serde_json::json;
@@ -57,6 +57,30 @@ pub(super) fn admit(session: &Session, args: &Args) -> Result<(), Failure> {
     Ok(())
 }
 
+// Keep estimates separate from measured RSS. An explicit reservation
+// (for example, the writer) can exist without automatic window metering.
+#[cfg(target_os = "linux")]
+fn credit_report() -> Value {
+    use credits::Stage;
+
+    let r = credits::receipt();
+    json!({
+        "automatic": credits::enabled(),
+        "limit_bytes": r.limit, "peak_bytes": r.peak, "live_bytes": r.live,
+        "grants": r.grants, "denied": r.denied, "busy": r.busy,
+        "fallbacks": r.fallbacks, "unfunded": r.unfunded,
+        "stage_peak_bytes": {
+            "decode": r.stage(Stage::Decode).peak,
+            "composite": r.stage(Stage::Composite).peak,
+            "convert": r.stage(Stage::Convert).peak,
+            "encode": r.stage(Stage::Encode).peak,
+            "mux": r.stage(Stage::Mux).peak,
+            "write": r.stage(Stage::Write).peak,
+            "retain": r.stage(Stage::Retain).peak,
+        },
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn report(args: &Args) -> Option<Value> {
     if let Some(r) = peak::receipt() {
@@ -69,7 +93,7 @@ fn report(args: &Args) -> Option<Value> {
         };
         return Some(json!({
             "allocator": "mimalloc", "metric": "linux_process_vm_hwm", "status": status,
-            "batch_budget_bytes": r.batch_budget_bytes,
+            "batch_budget_bytes": r.batch_budget_bytes, "credits": credit_report(),
             "peak_kib": r.peak_kib, "system_peak_kib": r.system_peak_kib, "limit_kib": r.limit_kib,
         }));
     }
@@ -77,6 +101,7 @@ fn report(args: &Args) -> Option<Value> {
         let peak = peak::read_peak();
         json!({
             "allocator": "system", "metric": "linux_process_vm_hwm", "peak_kib": peak,
+            "credits": credit_report(),
             "status": if peak.is_some() { "baseline" } else { "unavailable" },
         })
     })

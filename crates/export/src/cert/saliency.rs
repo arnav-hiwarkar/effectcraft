@@ -40,7 +40,7 @@ impl<'a> Plan<'a> {
     pub fn new(job: &'a Job<'a>) -> Option<Self> {
         let comp = job.project.comp(job.comp)?;
         let size = (comp.width, comp.height);
-        if !super::eligible(job, comp) || job.expr.is_some() || !job.output.format.is_movie() {
+        if !super::detached(job) || !super::eligible(job, comp) || job.expr.is_some() || !job.output.format.is_movie() {
             return None;
         }
         let output = ExportPlan::compile(job).ok()?;

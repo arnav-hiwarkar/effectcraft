@@ -1,72 +1,120 @@
-//! Reuse a compressed matte even when every RGB frame moves. Only frame zero
-//! can publish. Workers that get there first encode normally, without waiting
-//! for another Rayon task. Every picture is still rendered and checked.
+//! Reuse a compressed matte even when every RGB frame moves. Only a fresh
+//! render can seed it. Skipped files and disk cache hits never reach this
+//! code. Concurrent encoders can proceed without waiting for the seed.
 
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use effectcraft_render::memory::MemoryHolder;
 use rayon::prelude::*;
 
-use crate::{Channels, Cx, Image, OutputFormat, Result, reuse::Reservation};
+use crate::{Channels, Cx, ExportError, Image, OutputFormat, Result, reuse::Reservation, sequence_encode::Png};
+
+enum Coverage {
+    Gray(Vec<u8>),
+    Float(Vec<u32>),
+}
+
+pub(crate) fn coverage8(p: &[f32; 4]) -> u8 {
+    (p[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
 
 pub(crate) struct Matte {
     size: (u32, u32),
-    limit: usize,
-    seed: OnceLock<(Vec<u32>, Vec<u8>)>,
+    pixels: usize,
+    png8: Option<Png>,
+    claimed: AtomicBool,
+    seed: OnceLock<(Coverage, Vec<u8>)>,
     _reservation: Arc<dyn MemoryHolder>,
 }
 
 impl Matte {
-    pub fn new(cx: &Cx, size: (u32, u32), total: u64) -> Option<Self> {
+    pub fn new(cx: &Cx, size: (u32, u32), total: u64, png: Png) -> Option<Self> {
         if cfg!(target_arch = "wasm32")
             || total < 2
             || cx.output.channels != Channels::Alpha
             || !matches!(cx.output.format, OutputFormat::PngSequence | OutputFormat::ExrSequence)
             || cx.sink.is_some()
-            || cx.options.kept.is_some()
             || cx.options.staged_timeline
-            || std::env::var_os("EFFECTCRAFT_SEQUENCE_MATTE_REUSE").is_none_or(|v| v != "1")
+            || !crate::switch::Exact::MatteReuse.on()
         {
             return None;
         }
-        Self::admit(size, cx.options.cache_budget, cx.free_memory())
+        let png8 = (cx.output.format == OutputFormat::PngSequence && cx.output.output_bits() == 8).then_some(png);
+        Self::admit(size, png8, cx.options.cache_budget, cx.free_memory())
     }
 
-    fn admit(size: (u32, u32), budget: Option<usize>, free: Option<u64>) -> Option<Self> {
-        // Reserve at most one u32 per pixel for each of the witness and
-        // compressed file. Larger files remain ordinary one-shot encodes.
-        let limit = (size.0 as usize).checked_mul(size.1 as usize)?.checked_mul(8)?;
+    fn admit(size: (u32, u32), png8: Option<Png>, budget: Option<usize>, free: Option<u64>) -> Option<Self> {
+        // The comparison plane costs one byte for PNG8 or four for deep
+        // output. Reserve another four per pixel for the compressed file.
+        let pixels = (size.0 as usize).checked_mul(size.1 as usize)?;
+        let limit = pixels.checked_mul(if png8.is_some() { 5 } else { 8 })?;
         if limit > 64 << 20 || free.is_some_and(|bytes| limit as u64 > bytes / 2) {
             return None;
         }
         let reservation = Reservation::admit(limit, budget)?;
-        Some(Self { size, limit, seed: OnceLock::new(), _reservation: reservation })
+        Some(Self { size, pixels, png8, claimed: AtomicBool::new(false), seed: OnceLock::new(), _reservation: reservation })
     }
 
-    /// The output module, dimensions, chromaticities and PNG effort are fixed
-    /// for the job. Full float bits are sufficient for every depth, including
-    /// signed zero and sub-8-bit changes. A false miss costs one encode.
-    pub fn encode(&self, k: u64, img: Image, hits: &std::sync::atomic::AtomicU64, encode: impl FnOnce(Image) -> Result<Vec<u8>>) -> Result<Cow<'_, [u8]>> {
-        if (img.width, img.height) != self.size || img.data.len() != self.limit / 8 {
+    // Only the claimant publishes. OnceLock synchronizes readers. A file
+    // larger than the reservation remains an ordinary one-shot encode.
+    fn publish(&self, coverage: Coverage, data: Vec<u8>) -> Cow<'_, [u8]> {
+        if data.capacity() > self.pixels * 4 {
+            return Cow::Owned(data);
+        }
+        let (_, file) = self.seed.get_or_init(|| (coverage, data));
+        Cow::Borrowed(file)
+    }
+
+    /// A partial CPU draw is already packed by `Pack::Alpha` as `[v, v, v, 255]`.
+    /// Its fourth component is always opaque, even over transparent holes.
+    pub fn packed(&self, px: &[u8], hits: &AtomicU64) -> Result<Cow<'_, [u8]>> {
+        let png = self.png8.ok_or_else(|| ExportError::Encode("packed matte requires 8-bit PNG".into()))?;
+        if px.len() != self.pixels * 4 {
+            return Err(ExportError::Encode("incorrect packed matte size".into()));
+        }
+        self.gray(px.as_chunks::<4>().0, |p| p[0], png, hits)
+    }
+
+    // Full renders and partial CPU draws can alternate when Auto settles.
+    // Compare in the delivered sample domain, including the final odd pixel.
+    fn gray<T: Sync>(&self, pixels: &[T], sample: impl Fn(&T) -> u8 + Sync, png: Png, hits: &AtomicU64) -> Result<Cow<'_, [u8]>> {
+        let rows = || pixels.par_iter().with_min_len(16 * 1024);
+        if let Some((Coverage::Gray(alpha), file)) = self.seed.get()
+            && rows().zip(alpha).all(|(pixel, &value)| sample(pixel) == value)
+        {
+            hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(Cow::Borrowed(file));
+        }
+        let alpha: Vec<u8> = rows().map(&sample).collect();
+        let mut data = Vec::new();
+        png.write(&mut data, &alpha, self.size.0, self.size.1, image::ExtendedColorType::L8)?;
+        if alpha.capacity() <= self.pixels && self.seed.get().is_none() && !self.claimed.swap(true, Ordering::Relaxed) {
+            return Ok(self.publish(Coverage::Gray(alpha), data));
+        }
+        Ok(Cow::Owned(data))
+    }
+
+    /// Full float bits preserve signed zero and sub-8-bit changes for PNG16
+    /// and EXR. The output module and colour settings are fixed for this job.
+    pub fn encode(&self, img: Image, hits: &AtomicU64, encode: impl FnOnce(Image) -> Result<Vec<u8>>) -> Result<Cow<'_, [u8]>> {
+        if (img.width, img.height) != self.size || img.data.len() != self.pixels {
             return encode(img).map(Cow::Owned);
         }
-        if let Some((alpha, file)) = self.seed.get() {
+        if let Some(png) = self.png8 {
+            return self.gray(&img.data, coverage8, png, hits);
+        }
+        if let Some((Coverage::Float(alpha), file)) = self.seed.get() {
             if img.data.par_iter().with_min_len(16 * 1024).zip(alpha).all(|(pixel, bits)| pixel[3].to_bits() == *bits) {
-                hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(Cow::Borrowed(file));
             }
-        } else if k == 0 {
+        } else if !self.claimed.swap(true, Ordering::Relaxed) {
             let mut alpha = Vec::new();
-            if alpha.try_reserve_exact(img.data.len()).is_ok() && alpha.capacity() <= self.limit / 8 {
+            if alpha.try_reserve_exact(self.pixels).is_ok() && alpha.capacity() <= self.pixels {
                 alpha.extend(img.data.iter().map(|p| p[3].to_bits()));
-                let data = encode(img)?;
-                if data.capacity() <= self.limit / 2 {
-                    // Only k == 0 may initialize this cell, after successful encoding.
-                    let (_, file) = self.seed.get_or_init(|| (alpha, data));
-                    return Ok(Cow::Borrowed(file));
-                }
-                return Ok(Cow::Owned(data));
+                return Ok(self.publish(Coverage::Float(alpha), encode(img)?));
             }
         }
         encode(img).map(Cow::Owned)
@@ -76,12 +124,46 @@ impl Matte {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn png8_shares_final_gray_samples_across_full_and_partial_draws() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let size = (257, 133);
+        let mut img = Image::new(size.0, size.1);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            *p = [2.0, 0.5, 1.0, (i % 1024) as f32 / 1023.0];
+        }
+        img.data[0][3] = f32::NAN;
+        img.data[1][3] = -1.0;
+        img.data[2][3] = 2.0;
+        let packed = img.packed(effectcraft_raster::Pack::Alpha);
+        let expected: Vec<u8> = packed.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
+        // A different float with the same final gray code.
+        img.data[0][3] = 0.001;
+        for first_packed in [true, false] {
+            let cache = Matte::admit(size, Some(Png::Fast), None, None).unwrap();
+            let hits = AtomicU64::new(0);
+            let full = || cache.encode(img.clone(), &hits, |_| panic!("unexpected fallback"));
+            let part = || cache.packed(&packed, &hits);
+            let first = if first_packed { part()? } else { full()? };
+            let second = if first_packed { full()? } else { part()? };
+            assert_eq!(image::load_from_memory(&first)?.into_luma8().as_raw(), &expected);
+            assert_eq!(first, second);
+            let mut changed = packed.clone();
+            let replacement = 255 - expected.last().copied().unwrap();
+            changed.last_chunk_mut::<4>().unwrap()[..3].fill(replacement);
+            let different = cache.packed(&changed, &hits)?;
+            assert_ne!(first, different);
+            assert_eq!(image::load_from_memory(&different)?.into_luma8().as_raw().last(), Some(&replacement));
+            assert_eq!(hits.load(Ordering::Relaxed), 1);
+            assert!(cache.packed(&packed[1..], &hits).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn equal_alpha_ignores_rgb_but_checks_the_last_float_and_geometry() -> Result<()> {
         let size = (257, 133);
-        let cache = Matte::admit(size, None, None).unwrap();
+        let cache = Matte::admit(size, None, None, None).unwrap();
         let hits = AtomicU64::new(0);
         let mut img = Image::new(size.0, size.1);
         for (i, p) in img.data.iter_mut().enumerate() {
@@ -89,15 +171,15 @@ mod tests {
         }
         let original = img.clone();
         let encode = |img: Image| Ok(img.data.last().unwrap()[3].to_ne_bytes().to_vec());
-        let reference = cache.encode(0, img.clone(), &hits, encode)?;
+        let reference = cache.encode(img.clone(), &hits, encode)?;
         img.data[0][0] = 2.0;
-        assert_eq!(cache.encode(1, img.clone(), &hits, |_| panic!("encoded an identical matte"))?, reference);
+        assert_eq!(cache.encode(img.clone(), &hits, |_| panic!("encoded an identical matte"))?, reference);
         let last = &mut img.data.last_mut().unwrap()[3];
         *last = last.next_up();
-        assert_ne!(cache.encode(2, img, &hits, encode)?, reference);
+        assert_ne!(cache.encode(img, &hits, encode)?, reference);
         let mut swapped = original;
         std::mem::swap(&mut swapped.width, &mut swapped.height);
-        assert!(matches!(cache.encode(3, swapped, &hits, encode)?, Cow::Owned(_)));
+        assert!(matches!(cache.encode(swapped, &hits, encode)?, Cow::Owned(_)));
         assert_eq!(hits.load(Ordering::Relaxed), 1);
         Ok(())
     }
@@ -105,15 +187,15 @@ mod tests {
     #[test]
     fn budget_refusal_failed_seed_and_oversized_files_never_replay() -> Result<()> {
         let size = (5, 3);
-        assert!(Matte::admit(size, Some(1), None).is_none());
-        assert!(Matte::admit(size, None, Some(1)).is_none());
+        assert!(Matte::admit(size, None, Some(1), None).is_none());
+        assert!(Matte::admit(size, None, None, Some(1)).is_none());
         let hits = AtomicU64::new(0);
         let frame = || Image::new(size.0, size.1);
         for fail in [true, false] {
-            let cache = Matte::admit(size, None, None).unwrap();
-            let seed = cache.encode(0, frame(), &hits, |_| if fail { Err(crate::ExportError::Cancelled) } else { Ok(vec![1; 500]) });
+            let cache = Matte::admit(size, None, None, None).unwrap();
+            let seed = cache.encode(frame(), &hits, |_| if fail { Err(crate::ExportError::Cancelled) } else { Ok(vec![1; 500]) });
             assert_eq!(seed.is_err(), fail);
-            assert_eq!(cache.encode(1, frame(), &hits, |_| Ok(vec![2]))?.as_ref(), &[2]);
+            assert_eq!(cache.encode(frame(), &hits, |_| Ok(vec![2]))?.as_ref(), &[2]);
         }
         assert_eq!(hits.load(Ordering::Relaxed), 0);
         Ok(())

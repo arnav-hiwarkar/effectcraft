@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use effectcraft_render::memory::{Accountant, Candidate, MemoryHolder};
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::credits::{self, Permit, Pool, Stage};
 use crate::{Channels, Cx, JobRenderer, OutputFormat};
 
 const PAIR_BYTES: usize = 12 << 20;
@@ -15,15 +17,38 @@ pub static REUSE_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 
 /// Non-evictable while the encoder borrows the bytes. Reserve the peak, including
 /// any staged replacement, so other caches can give way as they grow.
-pub(crate) struct Reservation(usize);
+pub(crate) struct Reservation {
+    bytes: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    _credit: Option<Permit>,
+}
 
 impl Reservation {
+    fn new(bytes: usize) -> Self {
+        Self {
+            bytes,
+            #[cfg(not(target_arch = "wasm32"))]
+            _credit: None,
+        }
+    }
+
+    // The permit follows the shared holder, including when a replacement
+    // still borrows the old slot. Refuse before registering any cache bytes.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn fund(mut self, pool: &'static Pool, ceiling: usize) -> Option<Self> {
+        self._credit = Some(pool.acquire(&[(Stage::Retain, self.bytes)], ceiling)?);
+        Some(self)
+    }
+
     pub(crate) fn admit(bytes: usize, budget: Option<usize>) -> Option<Arc<dyn MemoryHolder>> {
         if budget.is_some_and(|limit| bytes > limit) {
             return None;
         }
         let accountant = Accountant::global();
-        let reservation: Arc<dyn MemoryHolder> = Arc::new(Self(bytes));
+        let holder = Self::new(bytes);
+        #[cfg(not(target_arch = "wasm32"))]
+        let holder = if credits::enabled() { holder.fund(&credits::SHARED, accountant.budget())? } else { holder };
+        let reservation: Arc<dyn MemoryHolder> = Arc::new(holder);
         accountant.register(&reservation);
         (accountant.total() <= accountant.budget()).then_some(reservation)
     }
@@ -35,7 +60,7 @@ impl MemoryHolder for Reservation {
     }
 
     fn bytes(&self) -> usize {
-        self.0
+        self.bytes
     }
 
     fn oldest(&self) -> Option<Candidate> {
@@ -81,8 +106,8 @@ impl HeldFile {
 }
 
 pub(crate) struct Reuse<T> {
-    reservation: Arc<dyn MemoryHolder>,
     previous: Option<(Vec<u8>, T)>,
+    reservation: Arc<dyn MemoryHolder>,
     missed: bool,
 }
 
@@ -229,9 +254,25 @@ mod tests {
         assert!(!admitted(prores, BitDepth::Bpc16));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn replacing_the_shared_slot_keeps_one_charge_until_the_last_picture_drops() {
+        static POOL: Pool = Pool::new(PAIR_BYTES);
+        let holder = Reservation::new(PAIR_BYTES).fund(&POOL, PAIR_BYTES).unwrap();
+        let empty = Reuse { reservation: Arc::new(holder), previous: None, missed: false };
+        let seed = empty.replacement(vec![1], vec![2], 1).unwrap();
+        let cut = seed.replacement(vec![3], vec![4], 1).unwrap();
+        drop(empty);
+        drop(seed);
+        assert!(Reservation::new(1).fund(&POOL, PAIR_BYTES).is_none());
+        assert_eq!(POOL.receipt().live, cut.reservation.bytes());
+        drop(cut);
+        assert!(POOL.acquire(&[(Stage::Write, PAIR_BYTES)], PAIR_BYTES).is_some());
+    }
+
     #[test]
     fn motion_stops_reuse_but_a_hold_between_cuts_resets_it() {
-        let empty = Reuse { reservation: Arc::new(Reservation(PAIR_BYTES)), previous: None, missed: false };
+        let empty = Reuse { reservation: Arc::new(Reservation::new(PAIR_BYTES)), previous: None, missed: false };
         let seed = empty.replacement(vec![1, 2, 3, 4], vec![5], 1).expect("store frame");
         assert_eq!(seed.lookup(&[1, 2, 3, 4]), Some(&vec![5]));
         // Even an isolated change in the very last alpha byte must miss.
@@ -245,7 +286,7 @@ mod tests {
 
     #[test]
     fn unused_vector_capacity_counts_towards_the_pair_limit() {
-        let empty = Reuse { reservation: Arc::new(Reservation(PAIR_BYTES)), previous: None, missed: false };
+        let empty = Reuse { reservation: Arc::new(Reservation::new(PAIR_BYTES)), previous: None, missed: false };
         let mut rgba = Vec::with_capacity(1024);
         rgba.extend([0; 4]);
         assert!(empty.replacement(rgba, (), PAIR_BYTES - 4).is_none());

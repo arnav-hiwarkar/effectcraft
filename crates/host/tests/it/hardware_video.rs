@@ -101,7 +101,7 @@ impl StandIn {
             VideoRequest::Hello { frames, .. } => self.hello(&frames),
             VideoRequest::EncodeOpen(open) => self.open(open),
             VideoRequest::EncodeFrame { job, frame, slot, planes } => self.frame(job, frame, slot, &planes),
-            VideoRequest::EncodeSurface { job, frame, .. } => {
+            VideoRequest::EncodeSurface { job, frame, .. } | VideoRequest::RepeatSurface { job, frame, .. } => {
                 say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::Unsupported, message: "only planar input was advertised".into() });
             }
             VideoRequest::EncodeFlush { job, out } => self.flush(job, out),
@@ -128,6 +128,7 @@ impl StandIn {
             max_size: if self.is("small_only") { [32, 32] } else { [8192, 8192] },
             rate_control: vec!["bitrate".into()],
             surface_formats: vec![],
+            repeat_surface: false,
         };
         let encode = vec![caps("h264", "high"), caps("hevc", "main")];
         let bridge = self.scenario.starts_with("bridge_").then(|| std::env::var("EFFECTCRAFT_HW_PROVIDER").expect("per-child API"));
@@ -209,6 +210,9 @@ impl StandIn {
                     "rate":open.rate,"keyint":open.keyint,"checked_packets":checked}
             });
             value.as_object_mut().unwrap().extend(metadata.as_object().unwrap().clone());
+            if self.is("bridge_mf") {
+                value["d3d11va_verified_frames"] = serde_json::json!(checked);
+            }
             if self.is("bridge_stale") {
                 value["live_probe"]["rate"] = serde_json::json!([30, 1]);
             }
@@ -531,6 +535,44 @@ fn a_helper_neither_seeds_nor_consumes_software_packets() {
 }
 
 #[test]
+fn only_a_declined_open_can_reuse_a_complete_software_history() {
+    alone("only_a_declined_open_can_reuse_a_complete_software_history", None, || {
+        let (dir, path) = earlier();
+        let cache = DiskCache::open(dir.path().join("cache"), 1 << 26).unwrap();
+        let (mut project, comp) = project();
+        let om = module(OutputFormat::H264);
+        let run = |project: &Project, scenario: &'static str, enabled: bool| {
+            let mut provider = helper(scenario);
+            provider.fallback_history = enabled;
+            let exporter = HardwareExporter::new(provider);
+            let result = export_with_cache(&exporter, &om, &path, None, &mut |_| true, (project, comp), Some(&cache)).unwrap();
+            cache.flush();
+            result.timing.unwrap()
+        };
+
+        let cold = run(&project, "refuses", true);
+        assert_eq!(cold.reused_frames, 0);
+        let movie = std::fs::read(&path).unwrap();
+        assert!(movie == software(&om, dir.path()));
+        assert_eq!(run(&project, "refuses", false).reused_frames, 0);
+        let warm = run(&project, "refuses", true);
+        assert_eq!(warm.reused_frames, FRAMES);
+        assert!(warm.encoder.contains("all encoder sessions are in use") && warm.encoder.contains("cached software video"), "{}", warm.encoder);
+        assert!(std::fs::read(&path).unwrap() == movie);
+
+        // The helper recovered. Its distinctive samples must win even over a complete hit.
+        assert_eq!(run(&project, "filler", true).reused_frames, 0);
+        assert!(std::fs::read(&path).unwrap().windows(FILLER.len()).any(|w| w == FILLER));
+        assert_eq!(run(&project, "refuses", true).reused_frames, FRAMES);
+        assert!(std::fs::read(&path).unwrap() == movie);
+
+        project.comp_mut(comp).unwrap().background = [0.7, 0.3, 0.2];
+        assert_eq!(run(&project, "refuses", true).reused_frames, 0);
+        assert!(std::fs::read(&path).unwrap() != movie);
+    });
+}
+
+#[test]
 fn incompatible_module_never_starts_the_helper() {
     let (dir, path) = earlier();
     let exporter = HardwareExporter::new(VideoHelperEncoder::new(|| panic!("incompatible request reached the helper")));
@@ -752,6 +794,29 @@ fn local_first_frame_refusal_restarts_only_before_dispatch() {
         let error = effectcraft_export::export(&job, &mut |p| p.done == 0).unwrap_err();
         assert!(stop.load(Ordering::Relaxed) && matches!(error, ExportError::Cancelled));
         only_the_earlier_render(dir.path(), &path, "cancelled before dispatch");
+    });
+}
+
+#[test]
+fn mf_requires_distinct_round_trip_evidence_bound_to_its_own_session() {
+    alone("mf_requires_distinct_round_trip_evidence_bound_to_its_own_session", None, || {
+        let (dir, path) = earlier();
+        let om = module(OutputFormat::Hevc);
+        let want = software(&om, dir.path());
+        let encoder = VideoHelperEncoder::from_adapters(vec![
+            bridge(VideoProvider::MediaFoundation, "bridge_ok"),
+            bridge(VideoProvider::Qsv, "bridge_mf"),
+            bridge(VideoProvider::MediaFoundation, "bridge_mf"),
+        ])
+        .expect("probe candidates");
+        let result = export(&HardwareExporter::new(encoder), &om, &path, None, &mut |_| true).expect("movie");
+        let receipt = result.timing.expect("timing").encoder;
+        for expected in
+            ["MF missing or inconsistent live probe", "QSV missing or inconsistent live probe", "helper verified D3D11VA", "hardware execution unverified"]
+        {
+            assert!(receipt.contains(expected), "{receipt}");
+        }
+        assert!(std::fs::read(&path).expect("movie") == want);
     });
 }
 

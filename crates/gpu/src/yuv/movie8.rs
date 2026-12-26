@@ -38,7 +38,7 @@ impl YuvPipe {
                 init_resource(device, "movie8", || {
                     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some("movie8"),
-                        source: wgpu::ShaderSource::Wgsl(format!("{}{}", super::YUV, include_str!("../shaders/movie8.wgsl")).into()),
+                        source: wgpu::ShaderSource::Wgsl(concat!(include_str!("../shaders/yuv.wgsl"), "\n", include_str!("../shaders/movie8.wgsl")).into()),
                     });
                     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                         label: Some("movie8"),
@@ -58,7 +58,7 @@ impl YuvPipe {
                 .ok()
             })
             .as_ref()?;
-        Some(MovieKernel { pipe, layout, params, size, active, loads, input_size: (w, h) })
+        Some(MovieKernel { pipe, layout, params, size, active, loads, input_size: (w, h), patch_codes: None })
     }
 }
 
