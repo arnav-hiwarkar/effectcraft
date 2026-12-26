@@ -16,7 +16,7 @@ use effectcraft_raster::yuv::{Codes420, Frame420, Planes, Yuv420};
 use effectcraft_time::FrameRate;
 
 use crate::encode::priors::{Priors, Region};
-use crate::encode::{Codes, Input, Packet, Pixels, VideoEncoder};
+use crate::encode::{Codes, Input, Packet, Pixels, ReplayCodec, VideoEncoder};
 use crate::{ExportError, Result};
 
 fn enc_err(e: impl std::fmt::Display) -> ExportError {
@@ -263,9 +263,9 @@ impl VideoEncoder for Hevc<'_> {
     fn input(&self, depth: BitDepth) -> Input {
         if self.bits == 10 && depth != BitDepth::Bpc8 { Input::Main10 { share_with_gop: self.gop.is_some() } } else { Input::Yuv420(planes_of(self.bits)) }
     }
-    fn repeatable_interval(&self) -> Option<u32> {
+    fn replay_codec(&self, keyint: u32) -> Option<ReplayCodec> {
         let cfg = self.enc.config();
-        (self.bits == 8 && matches!(cfg.rate, craft_video::hevc::RateControl::ConstantQp(_))).then_some(cfg.keyint)
+        (self.bits == 8 && cfg.keyint == keyint && matches!(cfg.rate, craft_video::hevc::RateControl::ConstantQp(_))).then_some(ReplayCodec::Hevc)
     }
     fn single_gop(&mut self, keyint: u64) {
         // The cache interval comes from the effective encoder configuration.
@@ -394,6 +394,21 @@ impl VideoEncoder for Av1 {
     }
     fn input(&self, depth: BitDepth) -> Input {
         if self.bits == 10 && depth != BitDepth::Bpc8 { Input::Main10 { share_with_gop: false } } else { Input::Yuv420(planes_of(self.bits)) }
+    }
+    fn replay_codec(&self, keyint: u32) -> Option<ReplayCodec> {
+        // A shown key resets references and entropy state. Bitrate feedback
+        // survives a key, and held inter pictures have their own lane clock.
+        let cfg = self.enc.config();
+        if self.hold.is_some()
+            || self.bits != 8
+            || !self.w.is_multiple_of(2)
+            || !self.h.is_multiple_of(2)
+            || cfg.keyint != keyint
+            || !matches!(cfg.rate, craft_video::av1::RateControl::ConstantQ(_))
+        {
+            return None;
+        }
+        Some(ReplayCodec::Av1(self.enc.sequence_header_obu()))
     }
     fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {
         self.encode_with_priors(pixels, index, None)

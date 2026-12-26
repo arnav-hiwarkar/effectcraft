@@ -20,7 +20,7 @@ pub(crate) enum Exact {
     EffectPlan,
     /// AAC is encoded beside the video.
     ParallelAac,
-    /// HEVC groups that repeat are written again without encoding them.
+    /// HEVC and AV1 groups that repeat are written again without encoding them.
     PeriodReplay,
     /// PNG files that repeat are written again without encoding them.
     PngCycle,

@@ -99,9 +99,9 @@ fn boundary(frame: i64, sr: u32) -> i64 {
     frame * RATE.den * i64::from(sr) / RATE.num
 }
 
-fn render(path: &Path, sr: u32, splice: bool) -> (Vec<Vec<u8>>, Vec<f32>) {
+fn render(path: &Path, sr: u32, splice: bool, format: OutputFormat) -> (Vec<Vec<u8>>, Vec<f32>) {
     let (project, id, _) = scene();
-    let mut output = OutputModule::for_format(OutputFormat::Hevc);
+    let mut output = OutputModule::for_format(format);
     output.codec.rate_control = RateControlMode::Quality;
     output.keyframe_interval = GROUP;
     output.audio = AudioOutput::On;
@@ -163,8 +163,8 @@ fn render(path: &Path, sr: u32, splice: bool) -> (Vec<Vec<u8>>, Vec<f32>) {
 fn repeated_pictures_keep_one_gapless_aac_track() {
     let dir = tempfile::tempdir().unwrap();
     for sr in [44_100, 48_000] {
-        let (reference, fresh) = render(&dir.path().join(format!("fresh-{sr}.mp4")), sr, false);
-        let (packets, pcm) = render(&dir.path().join(format!("splice-{sr}.mp4")), sr, true);
+        let (reference, fresh) = render(&dir.path().join(format!("fresh-{sr}.mp4")), sr, false, OutputFormat::Hevc);
+        let (packets, pcm) = render(&dir.path().join(format!("splice-{sr}.mp4")), sr, true, OutputFormat::Hevc);
         assert!(reference == packets, "AAC payload changed at {sr} Hz");
         assert!(fresh == pcm, "decoded waveform changed at {sr} Hz");
         for frame in (u64::from(GROUP)..FRAMES).step_by(GROUP as usize) {
@@ -180,6 +180,46 @@ fn repeated_pictures_keep_one_gapless_aac_track() {
             let energy = (seam - 256..seam + 256).map(|i| wave(i, sr).powi(2)).sum::<f32>();
             let best = (-4_i64..=4).min_by(|&a, &b| error(a).total_cmp(&error(b))).unwrap();
             assert!(best.abs() <= 1 && error(best) < energy / 4.0, "bad seam at frame {frame}, {sr} Hz, offset {best}");
+        }
+    }
+}
+
+#[test]
+fn av1_replay_preserves_fresh_samples_seeks_and_live_audio_across_a_cut() {
+    use craft_video::av1::decode::Decoder;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fresh = dir.path().join("fresh.mp4");
+    let replay = dir.path().join("replay.mp4");
+    let sound = render(&fresh, 48_000, false, OutputFormat::Av1);
+    assert!(sound == render(&replay, 48_000, true, OutputFormat::Av1));
+
+    let video = |path: &Path| {
+        let bytes = std::fs::read(path).unwrap();
+        let movie = open(bytes.as_slice()).unwrap();
+        let track = movie.tracks.iter().find(|t| t.kind == TrackKind::Video).unwrap();
+        assert_eq!(track.samples.len() as u64, FRAMES);
+        track
+            .samples
+            .iter()
+            .map(|s| {
+                let data = bytes[s.offset as usize..][..s.size as usize].to_vec();
+                (s.pts, s.duration, s.is_sync, data)
+            })
+            .collect::<Vec<_>>()
+    };
+    let packets = video(&replay);
+    assert!(packets == video(&fresh));
+    let mut continuous = Decoder::with_threads(1);
+    for group in packets.chunks(GROUP as usize) {
+        let mut seek = Decoder::with_threads(1);
+        for (i, (_, _, sync, data)) in group.iter().enumerate() {
+            assert_eq!(*sync, i == 0);
+            let decoded = continuous.decode(data).unwrap();
+            let sought = seek.decode(data).unwrap();
+            assert_eq!(decoded.len(), 1);
+            assert_eq!(sought.len(), 1);
+            assert_eq!(sought[0].planes, decoded[0].planes);
         }
     }
 }

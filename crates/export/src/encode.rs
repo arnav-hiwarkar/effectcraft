@@ -25,6 +25,7 @@ use effectcraft_time::{FrameRate, Tick};
 use rayon::prelude::*;
 use web_time::Instant;
 
+pub(crate) use period_packets::ReplayCodec;
 pub(crate) use surface::ByteSurface;
 
 use crate::kept::{Runs, Stream, StreamPlan};
@@ -324,7 +325,7 @@ pub(crate) trait VideoEncoder: Send {
     fn sample_entry(&self) -> SampleEntry;
     fn input(&self, depth: BitDepth) -> Input;
     /// Only immediate, closed groups with no rate history may be replayed in this movie.
-    fn repeatable_interval(&self) -> Option<u32> {
+    fn replay_codec(&self, _keyint: u32) -> Option<ReplayCodec> {
         None
     }
     /// This encoder will see at most one complete group on the scheduled grid.
@@ -1384,8 +1385,8 @@ fn movie_runs<'c, 'a>(job: &'c Cx<'a>, comp: &'c Comp, tracks: &MovieTracks, key
     // Keep the boundary even if storage is abandoned before reaching it.
     let mut fresh_end = total;
     let mut capture = None;
-    let splice = fmt == OutputFormat::Hevc && job.splice_replay;
-    if fmt == OutputFormat::Hevc
+    let splice = job.splice_replay;
+    if (fmt == OutputFormat::Hevc || (fmt == OutputFormat::Av1 && job.output.channels == Channels::Rgb))
         && keyint > 0
         && !cfg!(target_arch = "wasm32")
         && (splice || crate::switch::Exact::PeriodReplay.on())
@@ -1397,8 +1398,8 @@ fn movie_runs<'c, 'a>(job: &'c Cx<'a>, comp: &'c Comp, tracks: &MovieTracks, key
         && stream.is_none()
         && job.options.kept.is_none()
         && job.options.hardware.is_none()
-        && encoder.repeatable_interval() == Some(keyint)
-        && let Some(mut store) = job.timed(Stage::Render, || period_packets::PeriodPackets::new(job, comp, total, keyint, splice))
+        && let Some(codec) = encoder.replay_codec(keyint)
+        && let Some(mut store) = job.timed(Stage::Render, || period_packets::PeriodPackets::new(job, comp, total, keyint, splice, codec))
         && let Some(end) = store.next_hit()
     {
         fresh_end = end;
@@ -1432,7 +1433,7 @@ fn replay_groups(
             emit(packet, *at + 1)?;
             *at += 1;
         }
-        log::debug!(target: "effectcraft_export", "Replayed closed HEVC group {start}..{} from this export", *at);
+        log::debug!(target: "effectcraft_export", "Replayed closed {:?} group {start}..{} from this export", job.output.format, *at);
     }
     Ok(total)
 }
@@ -1713,8 +1714,8 @@ async fn movie_attempt(
             break;
         }
         if i == fresh_end {
-            // No queued pictures straddle this IDR. The software HEVC encoder emits
-            // immediately and has no delayed samples to drain at an intermediate seam.
+            // No queued pictures straddle this closed group. Admitted encoders
+            // have no delayed samples to drain at an intermediate seam.
             fresh_end = replay_groups(job, &mut i, total, &mut capture, |packet, taken| {
                 // A replay never enters the capture dictionary a second time.
                 write_video(&mut audio, &mut mux, std::slice::from_ref(packet), taken, &mut None)?;
