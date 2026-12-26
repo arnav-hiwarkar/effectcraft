@@ -88,7 +88,10 @@ impl Exporter for FileExporter {
         followers: &[PlannedOutput],
         progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> Option<Result<(ExportResult, Vec<Publication>), String>> {
-        if self.sink.is_some() || std::env::var("EFFECTCRAFT_TESSERA_EVEN_GROUPS").is_ok_and(|v| v == "1") {
+        if self.sink.is_some()
+            || effectcraft_engine::render::passes::is_deferred(job.accel)
+            || std::env::var("EFFECTCRAFT_TESSERA_EVEN_GROUPS").is_ok_and(|v| v == "1")
+        {
             return None;
         }
         let j = self.file_job(job, None, None);
