@@ -6,6 +6,7 @@ std::thread_local! {
 
 use super::accel::{Accelerator, Backend, CpuFx, FxStep, FxTarget};
 use super::canvas::Canvas;
+use super::disk_cache::Frame8;
 use super::footage::{FootageSource, RenderRead, continuously_rasterised};
 use super::frames::{blend_frames, cineon_frame, content_bounds, field_with, frame_blend_mode, frame_position, frame_size, interpretation, map_image, roi_inside};
 use super::fx_host::{FxHost, essential_overrides, has_essential_overrides, instance_controls};
@@ -25,6 +26,7 @@ pub(crate) struct EffectStack {
     /// Nonzero resumes an already aligned, quantised input in effect space.
     pub first: usize,
     pub adjustment: bool,
+    pub window: Option<effectcraft_effects::AdjustmentWindow>,
     pub limit: usize,
     pub origin: [f64; 2],
 }
@@ -1325,13 +1327,20 @@ impl<'a> Renderer<'a> {
         self.apply_effects_timed(ctx, layer, buf, adjustment, usize::MAX, None)
     }
 
+    /// A covered rectangle of the comp is already in adjustment effect space.
+    /// Keep the raster origin separate from the comp and layer transforms.
+    pub(crate) fn adjust_window(&self, ctx: &EvalCtx, layer: &Layer, buf: Buf, window: effectcraft_effects::AdjustmentWindow) -> Buf {
+        let stack = EffectStack { first: 0, adjustment: true, window: Some(window), limit: usize::MAX, origin: [0.0; 2] };
+        self.effect_space_stack(ctx, layer, buf, stack, None)
+    }
+
     /// Run the first `limit` effects of the layer's stack (by position; disabled ones count) on
     /// `buf` (layer space, or the comp below for an adjustment layer).
     fn apply_effects_timed(&self, ctx: &EvalCtx, layer: &Layer, mut buf: Buf, adjustment: bool, limit: usize, timing: Option<&mut Vec<(String, f64)>>) -> Buf {
         // The comp below an adjustment layer is not in its layer space: it stays as it is.
         let origin = if adjustment { [0.0; 2] } else { ctx.effect_bounds(layer).1 };
         buf.rebase(origin);
-        let mut out = self.effect_space_stack(ctx, layer, buf, EffectStack { first: 0, adjustment, limit, origin }, timing);
+        let mut out = self.effect_space_stack(ctx, layer, buf, EffectStack { first: 0, adjustment, window: None, limit, origin }, timing);
         out.rebase([-origin[0], -origin[1]]);
         out
     }
@@ -1356,7 +1365,7 @@ impl<'a> Renderer<'a> {
         mut timing: Option<&mut Vec<(String, f64)>>,
         target: &mut dyn FxTarget,
     ) {
-        let EffectStack { first, adjustment, limit, origin } = stack;
+        let EffectStack { first, adjustment, window, limit, origin } = stack;
         if !layer.switches.effects {
             return;
         }
@@ -1418,6 +1427,7 @@ impl<'a> Renderer<'a> {
         });
         let host = FxHost { r: self, ctx, layer, origin, index: 0, original: original.as_ref(), aux: &Default::default() };
         let env = EffectEnv {
+            adjustment_window: window,
             masks: &mask_shapes,
             host: Some(&host),
             comp_time: ctx.time.seconds(),
@@ -1653,7 +1663,7 @@ impl<'a> Renderer<'a> {
                     }
                 }
                 // 8 bpc plain footage: made from the footage's 8-bit levels, no float frame.
-                if quantized && let Some(buf) = self.footage_buf8(ctx, layer, item, self.proxy_for(item).unwrap_or(f), f, ctx.source_time(layer)) {
+                if quantized && let Some(buf) = self.footage_buf8(ctx, layer, item, f) {
                     return Some(buf);
                 }
                 let Some((img, pf)) = self.required(|| self.footage_picture_of(ctx, layer, item, f)) else {
@@ -1804,8 +1814,16 @@ impl<'a> Renderer<'a> {
     // ponytail: the media pool keeps the 8-bit and the float frame as separate entries, so a
     // movie shown by both a plain and a masked layer in one 8 bpc comp is decoded twice per
     // frame; derive one from the other in the pool if a comp like that turns out common.
-    #[allow(clippy::too_many_arguments)]
-    fn footage_buf8(&self, ctx: &EvalCtx, layer: &Layer, item: ItemId, pf: &Footage, f: &Footage, t: Tick) -> Option<Buf> {
+    fn footage_buf8(&self, ctx: &EvalCtx, layer: &Layer, item: ItemId, f: &Footage) -> Option<Buf> {
+        let (fr, scale) = self.footage_levels(ctx, layer, item, f)?;
+        use rayon::prelude::*;
+        let data = fr.rgba.as_chunks::<4>().0.par_iter().map(|&p| effectcraft_raster::expand_u8(p)).collect();
+        Some(Buf { img: Image { width: fr.width, height: fr.height, data }, offset: [0.0; 2], scale })
+    }
+
+    fn footage_levels(&self, ctx: &EvalCtx, layer: &Layer, item: ItemId, f: &Footage) -> Option<(Arc<Frame8>, f64)> {
+        let pf = self.proxy_for(item).unwrap_or(f);
+        let t = ctx.source_time(layer);
         let plain = self.pipe.levels == Some(255.0)
             && Self::prequantized_footage(layer)
             && self.pipe.media_in(pf).is_none()
@@ -1831,9 +1849,35 @@ impl<'a> Renderer<'a> {
         if px.len() != n {
             return None;
         }
-        use rayon::prelude::*;
-        let data = px.par_iter().map(|&p| effectcraft_raster::expand_u8(p)).collect();
-        Some(Buf { img: Image { width: fr.width, height: fr.height, data }, offset: [0.0; 2], scale })
+        Some((fr, scale))
+    }
+
+    /// A movie's native premultiplied levels before CPU expansion, and the
+    /// scale of its layer buffer. Leave cached, interpreted and partial inputs
+    /// to the normal layer path. The read still belongs to this frame's log.
+    pub fn movie_levels(&self, ctx: &EvalCtx, layer: &Layer) -> Option<(Arc<Frame8>, f64)> {
+        let LayerSource::Footage { item } = &layer.source else { return None };
+        if self.pipe.levels != Some(255.0)
+            || self.opts.roi.is_some()
+            || ctx.effects_in_comp(layer)
+            || !Self::prequantized_footage(layer)
+            || layer.props.get("timeRemap").is_some_and(|p| p.has_expression())
+        {
+            return None;
+        }
+        let item = ctx.media_item(layer, *item);
+        let ItemKind::Footage(f) = &self.project.item(item)?.kind else { return None };
+        if !f.has_video || f.kind != FootageKind::Video || self.proxy_for(item).is_some() || self.layer_is_static(ctx, layer) {
+            return None;
+        }
+        if let Some(cache) = self.cache {
+            let (scale, draft, blur) = (self.raster_scale(ctx, layer), self.opts.draft, self.mb_on(ctx, layer));
+            let content = self.content_key(ctx, layer, cache::layer_key(ctx, layer, scale, draft, blur));
+            if content.is_some_and(|key| cache.holds(key)) || self.whole_layer_input_key(ctx, layer, 0).is_some_and(|key| cache.holds(key)) {
+                return None;
+            }
+        }
+        self.footage_levels(ctx, layer, item, f)
     }
 
     /// The layer's source is footage that [`Renderer::source`] hands over already quantised
@@ -2405,7 +2449,7 @@ impl<'a> Renderer<'a> {
                 && let Some((input, first)) = r.planned_input(ctx, layer)
             {
                 let origin = ctx.effect_bounds(layer).1;
-                let stack = EffectStack { first, adjustment: false, limit: usize::MAX, origin };
+                let stack = EffectStack { first, adjustment: false, window: None, limit: usize::MAX, origin };
                 let mut out = r.effect_space_stack(ctx, layer, Arc::unwrap_or_clone(input), stack, None);
                 out.rebase([-origin[0], -origin[1]]);
                 return Some(out);
@@ -2505,7 +2549,7 @@ impl<'a> Renderer<'a> {
             let origin = ctx.effect_bounds(layer).1;
             buf.rebase(origin);
             if effects > 0 {
-                buf = r.effect_space_stack(ctx, layer, buf, EffectStack { first: 0, adjustment: false, limit: effects, origin }, None);
+                buf = r.effect_space_stack(ctx, layer, buf, EffectStack { first: 0, adjustment: false, window: None, limit: effects, origin }, None);
             }
             Some(buf)
         });
