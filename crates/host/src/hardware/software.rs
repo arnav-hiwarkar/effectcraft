@@ -306,24 +306,26 @@ struct Trial {
 
 impl Trial {
     fn from_packets(request: Request, packets: &[Packet], r: &HardwareRequest) -> Result<Self, String> {
+        if packets.is_empty() {
+            return Err("its trial gave no pictures".into());
+        }
         let mut samples = Samples::new(request.provider);
         let mut last_key = 0;
         for (i, packet) in packets.iter().enumerate() {
-            let (_, key) = samples.convert(&packet.bytes)?;
+            let key = if request.provider.is_hevc() {
+                samples.convert(&packet.bytes)?.1
+            } else {
+                // Borrow the trial packet. Only the live mux needs an owned sample.
+                effectcraft_export::av1_sample_is_key(av1_sample(&packet.bytes))?
+            };
             if key {
                 last_key = i;
             } else if i - last_key >= request.keyint as usize {
                 return Err("this build does not keep the requested key frame distance".into());
             }
         }
-        let first = packets.first().ok_or("its trial gave no pictures")?;
-        let (config, coded_width) = if let Provider::AomAv1Superres(d) = request.provider {
-            let data = packets.iter().map(|p| p.bytes.strip_prefix(&[0x12, 0]).unwrap_or(&p.bytes));
-            r.av1_superres_trial(data, d)?
-        } else {
-            let config = samples.configuration(&first.bytes, r).map_err(|e| format!("its trial is not the requested video: {e}"))?;
-            (config, request.width)
-        };
+        let data = packets.iter().map(|packet| packet.bytes.as_slice());
+        let (config, coded_width) = samples.configuration(data, r).map_err(|e| format!("its trial is not the requested video: {e}"))?;
         if let Some(layout) = request.hevc_parallelism() {
             let tiles = match layout {
                 HevcParallelism::Wavefront { .. } => None,
@@ -378,6 +380,11 @@ struct Samples {
     sets: [Vec<u8>; 3],
 }
 
+// MP4 omits the empty temporal delimiter at the start of an IVF packet.
+fn av1_sample(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(&[0x12, 0]).unwrap_or(bytes)
+}
+
 impl Samples {
     fn new(provider: Provider) -> Self {
         Self { provider, sets: Default::default() }
@@ -385,8 +392,7 @@ impl Samples {
 
     fn convert(&mut self, bytes: &[u8]) -> Result<(Vec<u8>, bool), String> {
         if !self.provider.is_hevc() {
-            // The one unit an MP4 sample leaves out: an empty temporal delimiter at the start.
-            let data = bytes.strip_prefix(&[0x12, 0]).unwrap_or(bytes);
+            let data = av1_sample(bytes);
             let key = effectcraft_export::av1_sample_is_key(data)?;
             return Ok((data.to_vec(), key));
         }
@@ -415,13 +421,12 @@ impl Samples {
         Ok((data, key))
     }
 
-    fn configuration(&self, first: &[u8], r: &HardwareRequest) -> Result<Vec<u8>, String> {
+    fn configuration<'a>(&self, trial: impl Iterator<Item = &'a [u8]>, r: &HardwareRequest) -> Result<(Vec<u8>, u32), String> {
         if self.provider.is_hevc() {
             let [vps, sps, pps] = &self.sets;
-            return r.hevc_configuration(vps, sps, pps);
+            return Ok((r.hevc_configuration(vps, sps, pps)?, r.width));
         }
-        let key = first.strip_prefix(&[0x12, 0]).unwrap_or(first);
-        if self.provider.requests_film_grain() { r.av1_grain_configuration(key) } else { r.av1_configuration(key) }
+        r.av1_trial(trial.map(av1_sample), self.provider.requests_film_grain(), self.provider.superres_denom())
     }
 }
 
@@ -785,9 +790,9 @@ mod tests {
                 assert!(grain.request(&bad).is_err());
             }
             for encoder in [Software::parse(plain, path).unwrap().unwrap(), parse(plain)] {
-                assert!(Samples::new(encoder.request(&av1).unwrap().provider).configuration(&key, &av1).is_ok());
+                assert!(Samples::new(encoder.request(&av1).unwrap().provider).configuration(std::iter::once(key.as_slice()), &av1).is_ok());
             }
-            assert!(Samples::new(grain.request(&av1).unwrap().provider).configuration(&key, &av1).is_err());
+            assert!(Samples::new(grain.request(&av1).unwrap().provider).configuration(std::iter::once(key.as_slice()), &av1).is_err());
         }
     }
 
@@ -947,7 +952,7 @@ mod tests {
                 first = units;
             }
         }
-        let record = samples.configuration(&first, &r).expect("configuration");
+        let (record, _) = samples.configuration(std::iter::once(first.as_slice()), &r).expect("configuration");
         // A helper that silently ignored the grid request must fail admission.
         assert!(r.validate_hevc_parallelism(&record, Some([2, 2])).is_err());
         let record = craft_media::isobmff::HevcConfig::parse(&record).expect("hvcC");

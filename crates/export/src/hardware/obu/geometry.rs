@@ -226,10 +226,10 @@ mod tests {
         let first = [sequence, key].concat();
         let predicted = inter(3);
         let trial = [first.as_slice(), predicted.as_slice()];
-        let (config, coded) = request.av1_superres_trial(trial.into_iter(), 12).unwrap();
+        let (config, coded) = request.av1_trial(trial.into_iter(), false, Some(12)).unwrap();
         assert_eq!(coded, 427);
         assert!(request.validate_configuration(&config, 0).is_err());
-        assert!(request.av1_superres_trial(trial.into_iter(), 13).is_err());
+        assert!(request.av1_trial(trial.into_iter(), false, Some(13)).is_err());
 
         let (_, headers) = crate::hardware::sample_entry(&config, &request, false, 12).unwrap();
         let mut readback = crate::hardware::Readback::default();

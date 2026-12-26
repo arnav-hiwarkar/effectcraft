@@ -198,7 +198,13 @@ mod tests {
             let geometry = geometry::Geometry::new(&config.config_obus, (w, h), 8).unwrap();
             geometry.sample(&key).unwrap();
             geometry.sample(&inter).unwrap();
-            assert!(request(w, h).av1_superres_trial([key.as_slice(), inter.as_slice()].into_iter(), 12).is_err());
+            let trial = [key.as_slice(), inter.as_slice()];
+            assert_eq!(request(w, h).av1_trial(trial.into_iter(), false, None).unwrap(), (config.to_bytes(), w));
+            assert!(request(w, h).av1_trial(trial.into_iter(), false, Some(12)).is_err());
+            // A shown inter prefix alone passes the picture-type check, but
+            // lacks the references and render size needed for admission.
+            let short = [key.as_slice(), &[0x32, 1, 0x30]];
+            assert!(request(w, h).av1_trial(short.into_iter(), false, None).is_err());
             assert!(validate(&config.config_obus, &key).is_ok() && validate(&config.config_obus, &inter).is_ok());
         }
     }

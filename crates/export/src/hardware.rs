@@ -118,14 +118,25 @@ impl HardwareRequest {
         obu::configuration(key_sample, self, false).map(|c| c.to_bytes())
     }
 
-    /// Check a fixed-scale helper trial against the post-crop output. Returns
-    /// the MP4 configuration and the actual horizontal coding grid width.
-    pub fn av1_superres_trial<'a>(&self, mut samples: impl Iterator<Item = &'a [u8]>, denom: u8) -> std::result::Result<(Vec<u8>, u32), String> {
+    /// Check all trial pictures against the requested aperture before opening
+    /// the live pipe. Only explicitly scaled recipes supply a denominator.
+    /// Returns the MP4 configuration and the horizontal coding grid width.
+    pub fn av1_trial<'a>(
+        &self,
+        mut samples: impl Iterator<Item = &'a [u8]>,
+        grain: bool,
+        fixed_denom: Option<u8>,
+    ) -> std::result::Result<(Vec<u8>, u32), String> {
         let first = samples.next().ok_or("missing AV1 trial")?;
-        if !(9..=16).contains(&denom) || !obu::picture(first)? {
-            return Err("expected a fixed-scale AV1 trial starting with a key".into());
+        if !obu::picture(first)? {
+            return Err("expected an AV1 trial starting with a key".into());
         }
-        let c = obu::configured(first, self, false, denom)?;
+        let denom = match fixed_denom {
+            None => 8,
+            Some(d @ 9..=16) => d,
+            Some(_) => return Err("expected a fixed AV1 denominator in 9..16".into()),
+        };
+        let c = obu::configured(first, self, grain, denom)?;
         let geometry = obu::geometry::Geometry::new(&c.config_obus, (self.width, self.height), denom)?;
         geometry.sample(first)?;
         for sample in samples {
