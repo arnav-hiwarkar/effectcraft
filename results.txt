@@ -1,0 +1,33 @@
+rustfmt 1.11.0-stable (20ddd01716 2026-11-25)
+test h264::decode::dpb::tests::large_picture_number_differences_do_not_overflow ... ok
+test h264::decode::dpb::tests::invalid_reference_list_differences_are_rejected ... ok
+test h264::decode::dpb::tests::short_frame_num_gap_keeps_sliding_window_semantics ... ok
+test h264::decode::inter::tests::chroma_matches_formula ... ok
+test h264::decode::dpb::tests::frame_num_gap_materialises_at_most_max_num_ref_frames ... ok
+--
+test h264::encode::tests::what_rests_is_coded_as_without_resting ... FAILED
+test h264::encode::transform::tests::quiet_blocks_quantise_to_nothing ... ok
+test h264::encode::transform::tests::roundtrip_4x4_low_qp ... ok
+test h264::encode::transform::tests::roundtrip_8x8_low_qp ... ok
+--
+thread 'h264::encode::tests::what_rests_is_coded_as_without_resting' (4828) panicked at crates/video/src/h264/encode/mod.rs:1903:17:
+EncoderConfig { width: 72, height: 58, fps_num: 30, fps_den: 1, profile: High, preset: Balanced, rate: Vbr { target_kbps: 900, max_kbps: 1350 }, keyint: 250, bframes: 2, color: ColorConfig { primaries: 1, transfer: 1, matrix: 1, full_range: false }, threads: 0, pass: Single, format: AnnexB, aq_strength: 0.6, sar: (1, 1), scenecut: true, slices: 3, aud: true, mastering_display: None, content_light: None, level: None, bit_depth: 8, intra_only: false, writer: "craft-h264enc 0.1.0" }: no picture was coded as a repeat
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--
+test result: FAILED. 113 passed; 1 failed; 1 ignored; 0 measured; 29 filtered out; finished in 2.16s
+
+error: test failed, to rerun pass `-p craft-video --lib`
+test h264::encode::tests::what_rests_is_coded_as_without_resting ... FAILED
+
+failures:
+
+--
+thread 'h264::encode::tests::what_rests_is_coded_as_without_resting' (5246) panicked at crates/video/src/h264/encode/mod.rs:1903:17:
+EncoderConfig { width: 72, height: 58, fps_num: 30, fps_den: 1, profile: High, preset: Balanced, rate: Vbr { target_kbps: 900, max_kbps: 1350 }, keyint: 250, bframes: 2, color: ColorConfig { primaries: 1, transfer: 1, matrix: 1, full_range: false }, threads: 0, pass: Single, format: AnnexB, aq_strength: 0.6, sar: (1, 1), scenecut: true, slices: 3, aud: true, mastering_display: None, content_light: None, level: None, bit_depth: 8, intra_only: false, writer: "craft-h264enc 0.1.0" }: no picture was coded as a repeat
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 144 filtered out; finished in 0.07s
+
+error: test failed, to rerun pass `-p craft-video --lib`
