@@ -62,8 +62,19 @@ impl Tune {
 /// other formats keep the ordinary encoder. The caller controls independent
 /// rate budgets exactly as in [`crate::export_even_groups_async`].
 pub async fn export(job: &Job<'_>, even_groups: bool, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<(Report, Tune)> {
+    export_with_reuse(job, even_groups, kept::RateReuse::Whole, progress).await
+}
+
+/// Like [`export`] with a continuous rate budget and the same disk-backed
+/// history permission as [`crate::export_continuous_spill_async`].
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn export_continuous_spill(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<(Report, Tune)> {
+    export_with_reuse(job, false, kept::RateReuse::Spill, progress).await
+}
+
+async fn export_with_reuse(job: &Job<'_>, even_groups: bool, policy: kept::RateReuse, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<(Report, Tune)> {
     let tune = Tune::classify(job);
     log::info!(target: "effectcraft_export", "H.264 scene tuning selected {tune:?}");
-    let report = export_with_setup(job, progress, kept::RateReuse::Whole, even_groups, Fanout::default(), |cx| cx.h264_tune = tune, |_| {}).await?;
+    let report = export_with_setup(job, progress, policy, even_groups, Fanout::default(), |cx| cx.h264_tune = tune, |_| {}).await?;
     Ok((report, tune))
 }

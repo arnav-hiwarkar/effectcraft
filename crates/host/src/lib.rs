@@ -235,6 +235,23 @@ impl FileExporter {
             let scene_tune = !cfg!(target_arch = "wasm32")
                 && j.output.format == OutputFormat::H264
                 && std::env::var("EFFECTCRAFT_H264_SCENE_TUNE").is_ok_and(|v| v == "1");
+            // The hardware hook still negotiates first. Only its explicit
+            // fallback permission can enable the software cache on refusal.
+            #[cfg(not(target_arch = "wasm32"))]
+            if !even
+                && j.options.strict_footage
+                && j.options.kept.is_some()
+                && !j.options.staged_timeline
+                && j.sink.is_none()
+                && matches!(j.output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1)
+                && std::env::var("EFFECTCRAFT_CONTINUOUS_SPILL").is_ok_and(|v| v == "1")
+            {
+                if scene_tune {
+                    let (report, _) = effectcraft_export::h264_scene::export_continuous_spill(&j, &mut report).await.map_err(export_error)?;
+                    return Ok(export_result(report));
+                }
+                return effectcraft_export::export_continuous_spill_async(&j, &mut report).await.map(export_result).map_err(export_error);
+            }
             let made = if scene_tune {
                 effectcraft_export::h264_scene::export(&j, even, &mut report).await.map(|(report, _)| report)
             } else if even {

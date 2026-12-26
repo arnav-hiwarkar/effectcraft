@@ -78,10 +78,8 @@ pub(crate) fn enable_fallback_history(cx: &Cx<'_>) {
     if cx.even_groups || cx.sink.is_some() || cx.options.staged_timeline || cx.options.log == RenderLog::PlusPerFrameInfo {
         return;
     }
-    // Install after the caller sets the job's reuse policy. Keep Kept's
-    // Whole default even for a legacy splice caller. StreamPlan::mp4 marks
-    // H.264 and all bitrate streams as placed, so only constant-quality
-    // HEVC and AV1 can restart at independent groups.
+    // The job already owns its policy, including any permission to
+    // stream complete bitrate histories from disk.
     if crate::hardware::takes(cx.output.format)
         && let Some(kept) = Kept::new(cx.job)
     {
@@ -91,7 +89,6 @@ pub(crate) fn enable_fallback_history(cx: &Cx<'_>) {
 
 /// A job's side of the cache: the source files its frames were drawn from, and counts.
 pub(crate) struct Kept<'a> {
-    pub rate_reuse: RateReuse,
     #[cfg(not(target_arch = "wasm32"))]
     idle: Option<crate::speculate::Session>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -149,7 +146,6 @@ impl<'a> Kept<'a> {
             return None;
         }
         Some(Kept {
-            rate_reuse: RateReuse::Whole,
             #[cfg(not(target_arch = "wasm32"))]
             idle,
             #[cfg(not(target_arch = "wasm32"))]
@@ -166,6 +162,12 @@ impl<'a> Kept<'a> {
             reads: Mutex::default(),
             done: Mutex::default(),
         })
+    }
+
+    /// Set only after the cursor consumed every packet and verified EOF.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn streamed_history(&self) -> bool {
+        self.replay_sources.get().is_some()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -730,7 +732,7 @@ impl<'c, 'a> Stream<'c, 'a> {
     pub fn new(cx: &'c Cx<'a>, comp: &'c Comp, plan: StreamPlan, describe: impl FnOnce() -> String) -> Option<Self> {
         let kept = cx.kept.get().filter(|_| plan.reusable())?;
         let StreamPlan { grid, placed, per_frame, total, even } = plan;
-        let whole = placed && kept.rate_reuse != RateReuse::Groups;
+        let whole = placed && cx.rate_reuse != RateReuse::Groups;
         let about = describe();
         // Where it is written and the sound beside it change no picture.
         let module = OutputModule {
@@ -820,10 +822,21 @@ impl<'c, 'a> Stream<'c, 'a> {
     #[cfg(not(target_arch = "wasm32"))]
     fn spill_enabled(&self) -> bool {
         self.whole
-            && self.kept.rate_reuse == RateReuse::Spill
+            && self.cx.rate_reuse == RateReuse::Spill
+            && self.cx.job.sink.is_none()
             && self.per_frame == 1
             && !self.cx.job.options.staged_timeline
             && matches!(self.cx.output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1)
+    }
+
+    // Only opt-in continuous streams can reduce the buffered prefix.
+    // This is a payload threshold, not a bound on a single mux sample.
+    fn buffer_limit(&self) -> usize {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.spill_enabled() {
+            return self.cx.options.cache_budget.unwrap_or(MAX_PIECE).min(MAX_PIECE);
+        }
+        MAX_PIECE
     }
 
     fn independent(&self) -> bool {
@@ -910,7 +923,7 @@ impl<'c, 'a> Stream<'c, 'a> {
                 let bytes = self.kept.cache.encoded_bytes(key)?;
                 // The envelope alone may push a short movie just above the
                 // regular payload cap. It is still safe to index that movie.
-                if bytes > MAX_PIECE as u64 {
+                if bytes > self.buffer_limit() as u64 {
                     let cursor = self.kept.cache.open_history(key, bytes, self.total as usize, self.cx.job.options.stop)?;
                     self.cx.decide_as_kept(on);
                     return Some((piece, History::File(Box::new(cursor))));
@@ -1239,6 +1252,9 @@ impl<'c, 'a> Stream<'c, 'a> {
         }
         let mut open = lock(&self.open);
         let capture = self.whole || self.independent();
+        // Only Unix has a free-space probe for private capture. Elsewhere
+        // keep the ordinary small-history writer, even for cursor readers.
+        let limit = if cfg!(unix) { self.buffer_limit() } else { MAX_PIECE };
         if capture && open.frames == 0 {
             open.history = self.capture_frames(open.start).map(|_| ReadFiles::default());
             #[cfg(not(target_arch = "wasm32"))]
@@ -1264,7 +1280,7 @@ impl<'c, 'a> Stream<'c, 'a> {
                 open.refuse_history();
                 return;
             }
-            if open.bytes > MAX_PIECE {
+            if open.bytes > limit {
                 #[cfg(not(target_arch = "wasm32"))]
                 if alpha.is_none() && open.epoch.is_some() {
                     let after = self.after(&open, taken);
@@ -1278,7 +1294,7 @@ impl<'c, 'a> Stream<'c, 'a> {
                 open.refuse_history();
             }
         }
-        if open.bytes > MAX_PIECE {
+        if open.bytes > limit {
             open.packets.clear();
         } else {
             let after = self.after(&open, taken);

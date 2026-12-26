@@ -17,7 +17,7 @@ mod planar;
 pub(crate) use obu::next as next_obu;
 
 pub use hevc_order::HevcOrder;
-pub use planar::SharedI420;
+pub use planar::{SharedI420, WeakI420};
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -258,6 +258,19 @@ pub trait HardwareVideo: Send + Sync {
         self.open(request, stop)
     }
 
+    /// A provider able to stop raw writes after a changing intro can
+    /// request the bounded final run length, including its real anchor.
+    /// Zero means no usable hint. Every movie submission still occurs.
+    fn open_with_picture_hints<'a>(
+        &'a self,
+        request: &HardwareRequest,
+        stop: Option<&'a AtomicBool>,
+        one_picture: &dyn Fn(std::time::Duration) -> bool,
+        _tail: &dyn Fn(std::time::Duration) -> u64,
+    ) -> std::result::Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+        self.open_with_hold_hint(request, stop, one_picture)
+    }
+
     /// Take the whole request or refuse it. `stop` is the export's stop request; every wait here and
     /// in the job must watch it.
     fn open<'a>(&'a self, request: &HardwareRequest, stop: Option<&'a AtomicBool>) -> std::result::Result<Box<dyn HardwareJob + 'a>, HardwareRefusal>;
@@ -298,6 +311,11 @@ pub trait HardwareJob: Send {
     /// Never infer this permission from the encoder's bytes.
     fn av1_film_grain(&self) -> bool {
         false
+    }
+    /// Denoise control requested from measured scene noise, available after
+    /// submission. Neither per-frame grain syntax nor a quality readback.
+    fn av1_scene_grain_level(&self) -> Option<u8> {
+        None
     }
     /// Explicit fixed horizontal AV1 coding scale, never inferred from output.
     fn av1_superres_denom(&self) -> Option<u8> {
@@ -575,7 +593,7 @@ impl InputTraffic {
         }
         let shared = self.shared_i420.load(Ordering::Relaxed);
         if shared != 0 {
-            summary.push_str(&format!(", {shared} shared I420 inputs ({} staging bytes avoided, pipe transfer remains)", u128::from(shared) * bytes));
+            summary.push_str(&format!(", {shared} shared I420 inputs ({} shared bytes, pipe traffic depends on replay)", u128::from(shared) * bytes));
         }
         if mapped != 0 {
             summary.push_str(&format!(", {mapped} from GPU mappings ({} bytes borrowed, helper transfer remains)", u128::from(mapped) * bytes));
@@ -619,7 +637,9 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
         };
         let hint = std::cell::OnceCell::new();
         let one_picture = |budget| *hint.get_or_init(|| cx.one_movie_picture(request.frames, budget));
-        let job = hook.open_with_hold_hint(&request, cx.job.options.stop, &one_picture)?;
+        let suffix = std::cell::OnceCell::new();
+        let tail = |budget| *suffix.get_or_init(|| cx.movie_tail(request.frames, budget));
+        let job = hook.open_with_picture_hints(&request, cx.job.options.stop, &one_picture, &tail)?;
         let hardware = Hardware::new(job, &request, codes, cx.project.settings.bit_depth).map_err(HardwareRefusal::Declined)?;
         #[cfg(not(target_arch = "wasm32"))]
         let hardware = Hardware { _grant: grant, ..hardware };
@@ -812,6 +832,11 @@ impl Hardware<'_> {
                             return Err("invalid fixed-QP IDR reuse count".into());
                         }
                         observed.push_str(&format!(", helper reported {reused} repeated IDRs served without encoding"));
+                    }
+                    if self.job.av1_film_grain()
+                        && let Some(level) = self.job.av1_scene_grain_level()
+                    {
+                        observed.push_str(&format!(", first-picture estimate requested film grain denoise level {level}"));
                     }
                     if let Some(groups) = self.job.replayed_groups() {
                         let period = self.samples.keyint as u64;
