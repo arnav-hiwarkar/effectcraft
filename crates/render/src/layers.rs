@@ -507,15 +507,18 @@ impl<'a> Renderer<'a> {
         self.independent_2d(ctx, layer) && layer.transform().is_some_and(|tr| !tr.any_animated())
     }
 
+    /// A single placement is guaranteed without probing the shutter. Source
+    /// animation and mask blur still run independently of this decision.
+    pub fn single_placement(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
+        !self.blurred(ctx, layer) || self.stationary_transform(ctx, layer)
+    }
+
     /// Motion-blur sub-samples for a layer buffer (1 = no motion blur). As in After Effects, a 2D
     /// layer gets about one sample per output pixel its corners travel during the shutter,
     /// at least Samples Per Frame and at most the comp's Adaptive Sample Limit; a layer that
     /// does not move within the shutter is drawn once.
     fn mb_samples(&self, ctx: &EvalCtx, layer: &Layer, window: SourceWindow) -> usize {
-        if self.paired_effect_source_for(ctx, layer).is_some() || !self.blurred(ctx, layer) {
-            return 1;
-        }
-        if self.stationary_transform(ctx, layer) {
+        if self.paired_effect_source_for(ctx, layer).is_some() || self.single_placement(ctx, layer) {
             return 1;
         }
         // The temporal grid belongs to the original layer. A transparent
@@ -1737,7 +1740,7 @@ impl<'a> Renderer<'a> {
         });
         // Match mb_samples without probing any animated transform ahead
         // of the layer's draw. A moving shutter still needs its footprint.
-        if masked || layer.track_matte.is_some() || (self.blurred(ctx, layer) && !self.stationary_transform(ctx, layer)) {
+        if masked || layer.track_matte.is_some() || !self.single_placement(ctx, layer) {
             return false;
         }
         let (scale, w, h) = super::pipeline::solid_size(solid.width, solid.height, self.opts.scale);
