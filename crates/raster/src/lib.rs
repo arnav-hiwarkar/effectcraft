@@ -460,9 +460,12 @@ impl Image {
         }
         ([w, h], thumb.to_rgba8())
     }
-    /// [`Image::to_rgba8`] with the colour dithered ([`dither_u8`]); alpha is rounded. `at`: where
-    /// in the frame the image's first pixel is (it may be a part of one).
-    pub fn to_rgba8_dithered(&self, at: [u32; 2]) -> Vec<u8> {
+    /// [`Image::to_rgba8`] with the colour dithered ([`dither_u8`]); alpha is rounded.
+    pub fn to_rgba8_dithered(&self) -> Vec<u8> {
+        self.to_rgba8_dithered_at([0, 0])
+    }
+    /// [`Image::to_rgba8_dithered`] for a region whose first pixel is at `at` in the frame.
+    pub fn to_rgba8_dithered_at(&self, at: [u32; 2]) -> Vec<u8> {
         self.map_rgba8(at, |o, p, x, y| {
             let a = p[3].clamp(0.0, 1.0);
             let inv = if a > 0.0 { 1.0 / p[3] } else { 0.0 };
@@ -477,7 +480,11 @@ impl Image {
         self.packed(Pack::Over(bg))
     }
     /// [`Image::to_rgba8_over`] with the colour dithered as in [`Image::to_rgba8_dithered`].
-    pub fn to_rgba8_over_dithered(&self, bg: [f32; 3], at: [u32; 2]) -> Vec<u8> {
+    pub fn to_rgba8_over_dithered(&self, bg: [f32; 3]) -> Vec<u8> {
+        self.to_rgba8_over_dithered_at(bg, [0, 0])
+    }
+    /// [`Image::to_rgba8_over_dithered`] for a region whose first pixel is at `at` in the frame.
+    pub fn to_rgba8_over_dithered_at(&self, bg: [f32; 3], at: [u32; 2]) -> Vec<u8> {
         self.map_rgba8(at, |o, p, x, y| {
             let k = 1.0 - p[3].clamp(0.0, 1.0);
             for c in 0..3 {
@@ -499,7 +506,7 @@ impl Image {
         let w = self.width.max(1) as usize;
         out.par_chunks_mut(w * 4).zip(self.data.par_chunks(w)).enumerate().for_each(|(y, (o, row))| {
             for (x, (o, p)) in o.as_chunks_mut::<4>().0.iter_mut().zip(row).enumerate() {
-                f(o, p, x0 + x as u32, y0 + y as u32);
+                f(o, p, x0.wrapping_add(x as u32), y0.wrapping_add(y as u32));
             }
         });
         out
@@ -692,8 +699,28 @@ mod tests {
     fn dithered_conversions_match_the_plain_ones_on_exact_codes() {
         let src: Vec<u8> = vec![255, 128, 0, 255, 10, 20, 30, 255, 0, 0, 0, 255, 1, 2, 3, 255];
         let img = Image::from_rgba8(2, 2, &src);
-        assert_eq!(img.to_rgba8_dithered([0; 2]), img.to_rgba8());
-        assert_eq!(img.to_rgba8_over_dithered([0.0; 3], [0; 2]), img.to_rgba8_over([0.0; 3]));
+        assert_eq!(img.to_rgba8_dithered(), img.to_rgba8());
+        assert_eq!(img.to_rgba8_over_dithered([0.0; 3]), img.to_rgba8_over([0.0; 3]));
+    }
+
+    #[test]
+    fn dithered_tiles_agree_at_frame_coordinates() {
+        let image = |w, h| Image::filled(w, h, [0.13, 0.21, 0.37, 0.5]);
+        let (full, tile) = (image(13, 11), image(5, 4));
+        let bg = [0.18, 0.27, 0.56];
+        for (whole, part) in
+            [(full.to_rgba8_dithered(), tile.to_rgba8_dithered_at([3, 2])), (full.to_rgba8_over_dithered(bg), tile.to_rgba8_over_dithered_at(bg, [3, 2]))]
+        {
+            for (y, row) in part.chunks_exact(5 * 4).enumerate() {
+                let start = ((y + 2) * 13 + 3) * 4;
+                assert_eq!(row, &whole[start..start + row.len()]);
+            }
+        }
+        // Crossing the coordinate limit starts the dither pattern at zero again.
+        let wrapped = image(6, 5).to_rgba8_dithered_at([u32::MAX; 2]);
+        for (row, expected) in wrapped.chunks_exact(6 * 4).skip(1).zip(tile.to_rgba8_dithered().chunks_exact(5 * 4)) {
+            assert_eq!(&row[4..], expected);
+        }
     }
 
     #[test]

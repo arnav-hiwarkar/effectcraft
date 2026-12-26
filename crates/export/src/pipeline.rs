@@ -1415,10 +1415,10 @@ impl<'a> Cx<'a> {
     pub fn pixels_with(&self, img: &Image, comp: &Comp, channels: Channels, at: PxRect, dither: bool) -> Vec<u8> {
         let from = [at.x0, at.y0];
         let px = match channels {
-            Channels::Rgb if dither => img.to_rgba8_over_dithered(comp.background, from),
+            Channels::Rgb if dither => img.to_rgba8_over_dithered_at(comp.background, from),
             Channels::Rgb => img.to_rgba8_over(comp.background),
             Channels::Rgba => match (self.job.output.alpha_mode, dither) {
-                (AlphaMode::Straight, true) => img.to_rgba8_dithered(from),
+                (AlphaMode::Straight, true) => img.to_rgba8_dithered_at(from),
                 (AlphaMode::Straight, false) => img.to_rgba8(),
                 (AlphaMode::Premultiplied, _) => premultiplied8(img, dither.then_some(from)),
             },
@@ -1698,7 +1698,7 @@ fn premultiplied8(img: &Image, dither: Option<[u32; 2]>) -> Vec<u8> {
             let v = p[c].clamp(0.0, a);
             // Dither may round up past the rounded alpha; premultiplied colour never exceeds it.
             out.push(match dither {
-                Some([x0, y0]) => effectcraft_raster::dither_u8(v, x0 + x, y0 + y).min(a8),
+                Some([x0, y0]) => effectcraft_raster::dither_u8(v, x0.wrapping_add(x), y0.wrapping_add(y)).min(a8),
                 None => (v * 255.0 + 0.5) as u8,
             });
         }
