@@ -32,6 +32,8 @@ pub(crate) struct Frame {
     image: GpuImage,
     #[cfg(test)]
     groups: usize,
+    #[cfg(test)]
+    warps: usize,
 }
 
 const SIDE: u32 = 16;
@@ -66,22 +68,78 @@ fn held(mut old: u32, mut now: u32, matches: &[u32]) -> bool {
     old == now
 }
 
-fn dirty(size: (u32, u32), old: &[Draw], now: &[Draw]) -> Vec<f32> {
-    if old.len() == now.len() && old.iter().zip(now).all(|(a, b)| a.same(b)) {
-        return Vec::new();
-    }
+fn dirty_tiles(size: (u32, u32), old: &[Draw], now: &[Draw], current: &[u32]) -> Vec<usize> {
     // Compare immutable sources and uniform bits once per pair, never per
     // pixel. matches[i] identifies every exact counterpart in the old stack.
     let matches: Vec<u32> = now.iter().map(|draw| old.iter().enumerate().fold(0, |bits, (i, prior)| bits | (u32::from(draw.same(prior)) << i))).collect();
-    let cols = size.0.div_ceil(SIDE);
-    let mut origins = Vec::new();
-    for (i, (a, b)) in coverage(size, old).into_iter().zip(coverage(size, now)).enumerate() {
-        if !held(a, b, &matches) {
-            let i = i as u32;
-            origins.extend([(i % cols * SIDE) as f32, (i / cols * SIDE) as f32]);
+    coverage(size, old).into_iter().zip(current).enumerate().filter_map(|(i, (a, &b))| (!held(a, b, &matches)).then_some(i)).collect()
+}
+
+fn origin(i: usize, cols: u32) -> [f32; 2] {
+    let i = i as u32;
+    [(i % cols * SIDE) as f32, (i / cols * SIDE) as f32]
+}
+
+// Per layer, one list of origins for each of two private destination textures.
+// Every tile starts with the bottom warp over transparent black (including
+// vacated tiles). Alternate only for the layers that touch it. An even number
+// of draws remaining after this one means we must write texture zero now,
+// so the last write always lands there. No read of an uninitialized tile.
+struct Routes {
+    layers: Vec<[Vec<f32>; 2]>,
+    warps: usize,
+}
+
+fn routes(cols: u32, layers: usize, current: &[u32], patch: Option<&[usize]>) -> Option<Routes> {
+    let count = patch.map_or(current.len(), <[usize]>::len);
+    let index = |i: usize| patch.map_or(i, |ids| ids[i]);
+    let mask = |i| current[index(i)] | 1u32;
+    // Bound extra dispatch and origin-upload costs. Dense overlap keeps the
+    // shared origin list (or the full-frame kernel on a cold frame).
+    let warps: usize = (0..count).map(|i| mask(i).count_ones() as usize).sum();
+    if warps * 2 >= count * layers {
+        return None;
+    }
+    let mut lists = vec![<[Vec<f32>; 2]>::default(); layers];
+    for i in 0..count {
+        let xy = origin(index(i), cols);
+        let mut bits = mask(i);
+        while bits != 0 {
+            let layer = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            lists[layer][(bits.count_ones() & 1) as usize].extend(xy);
         }
     }
-    origins
+    Some(Routes { layers: lists, warps })
+}
+
+fn replay(e: &mut Enc, stack: &[Draw], sources: Vec<Arc<Buf>>, clear: GpuImage, prior: Option<&GpuImage>, routes: Routes) -> Option<GpuImage> {
+    let (w, h) = (clear.width, clear.height);
+    let targets = [e.scratch(w, h), e.scratch(w, h)];
+    if let Some(old) = prior {
+        e.copy_into(old, &targets[0], 0, 0);
+    }
+    for (i, ((draw, body), lists)) in stack.iter().zip(sources).zip(routes.layers).enumerate() {
+        if lists.iter().all(Vec::is_empty) {
+            continue;
+        }
+        e.g.check_health().ok()?;
+        let src = e.g.upload_buf(&body)?;
+        let mut reduced = Vec::new();
+        let img = draw.plan.prefilter(e, &src, &mut reduced);
+        for (dst, origins) in lists.into_iter().enumerate() {
+            if origins.is_empty() {
+                continue;
+            }
+            let backdrop = if i == 0 { &clear } else { &targets[1 - dst] };
+            let images = KernelImages { src: img, aux: Some(backdrop), out: &targets[dst] };
+            let data = e.data(&origins);
+            e.dispatch("warp_tiles", &draw.plan.params, images, Some(&data), ((origins.len() / 2) as u32, 1));
+        }
+        e.mem_gate();
+    }
+    let [canvas, _] = targets;
+    Some(canvas)
 }
 
 /// Only replace the plain styled-buffer branch of the walk. The finished
@@ -149,52 +207,73 @@ pub(crate) fn draw<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, size: (
     }
     let levels = r.pipe().levels;
     let previous = cache.lock().ok()?.clone().filter(|f| (f.image.width, f.image.height) == size && f.image.levels == levels);
-    let total = w.div_ceil(SIDE) * h.div_ceil(SIDE);
+    let cols = w.div_ceil(SIDE);
+    let total = cols * h.div_ceil(SIDE);
+    if let Some(old) = &previous
+        && old.stack.len() == stack.len()
+        && old.stack.iter().zip(&stack).all(|(a, b)| a.same(b))
+    {
+        return Some(Some(old.image.clone()));
+    }
+    let current = coverage(size, &stack);
     let mut patch = None;
     if let Some(old) = previous {
-        let origins = dirty(size, &old.stack, &stack);
-        let count = (origins.len() / 2) as u32;
-        if count == 0 {
+        let ids = dirty_tiles(size, &old.stack, &stack, &current);
+        if ids.is_empty() {
             log::trace!(target: "effectcraft_gpu", "damage: held all {total} groups");
             return Some(Some(old.image.clone()));
         }
-        // Pay for one full texture copy only on sparse frames. Dense frames
-        // still seed the next comparison with the ordinary full warp.
-        if count * 2 < total && count <= e.g.device.limits().max_compute_workgroups_per_dimension && e.g.has_kernel("warp_tiles") {
-            patch = Some((old, e.data(&origins), count));
+        if ids.len() * 2 < total as usize {
+            patch = Some((old, ids));
         }
     }
-    let groups = patch.as_ref().map_or(total, |p| p.2);
-    log::trace!(target: "effectcraft_gpu", "damage: {groups}/{total} groups per warp, {} layers", stack.len());
+    let count = patch.as_ref().map_or(total, |(_, ids)| ids.len() as u32);
+    let can_tile = count <= e.g.device.limits().max_compute_workgroups_per_dimension;
+    let routing = if can_tile && stack.len() > 2 { routes(cols, stack.len(), &current, patch.as_ref().map(|(_, ids)| ids.as_slice())) } else { None };
+    let tiled = can_tile && (routing.is_some() || patch.is_some()) && e.g.has_kernel("warp_tiles");
+    let groups = if tiled { count } else { total };
+    #[cfg(test)]
+    let warps = routing.as_ref().filter(|_| tiled).map_or(groups as usize * stack.len(), |route| route.warps);
     let mut canvas = e.zeros(w, h);
-    for (i, (draw, body)) in stack.iter().zip(sources).enumerate() {
-        let Ok(()) = e.g.check_health() else { return Some(None) };
-        let Some(src) = e.g.upload_buf(&body) else { return Some(None) };
-        let mut reduced = Vec::new();
-        let img = draw.plan.prefilter(e, &src, &mut reduced);
-        let mut out = e.scratch(w, h);
-        if let Some((old, data, count)) = &patch {
-            // Every pass reads only the same dirty pixels of its predecessor.
-            // Only the last output needs the clean pixels. Never patch a
-            // submitted texture in place, even if its map hasn't finished.
-            if i + 1 == stack.len() {
-                e.copy_into(&old.image, &out, 0, 0);
+    if let Some(route) = routing.filter(|_| tiled) {
+        log::trace!(target: "effectcraft_gpu", "damage: {} warp groups over {groups}/{total} tiles for {} layers", route.warps, stack.len());
+        let prior = patch.as_ref().map(|(old, _)| &old.image);
+        let Some(result) = replay(e, &stack, sources, canvas, prior, route) else { return Some(None) };
+        canvas = result;
+    } else {
+        let patch = patch.filter(|_| tiled).map(|(old, ids)| {
+            let origins: Vec<_> = ids.into_iter().flat_map(|i| origin(i, cols)).collect();
+            (old, e.data(&origins))
+        });
+        log::trace!(target: "effectcraft_gpu", "damage: {groups}/{total} groups per warp, {} layers", stack.len());
+        for (i, (draw, body)) in stack.iter().zip(sources).enumerate() {
+            let Ok(()) = e.g.check_health() else { return Some(None) };
+            let Some(src) = e.g.upload_buf(&body) else { return Some(None) };
+            let mut reduced = Vec::new();
+            let img = draw.plan.prefilter(e, &src, &mut reduced);
+            let out = e.scratch(w, h);
+            if let Some((old, data)) = &patch {
+                if i + 1 == stack.len() {
+                    e.copy_into(&old.image, &out, 0, 0);
+                }
+                let images = KernelImages { src: img, aux: Some(&canvas), out: &out };
+                e.dispatch("warp_tiles", &draw.plan.params, images, Some(data), (groups, 1));
+            } else {
+                e.pixels("warp_blend", &draw.plan.params, img, Some(&canvas), &out, None);
             }
-            let images = KernelImages { src: img, aux: Some(&canvas), out: &out };
-            e.dispatch("warp_tiles", &draw.plan.params, images, Some(data), (*count, 1));
-        } else {
-            e.pixels("warp_blend", &draw.plan.params, img, Some(&canvas), &out, None);
+            canvas = out;
+            e.mem_gate();
         }
-        out.levels = levels;
-        canvas = out;
-        e.mem_gate();
     }
+    canvas.levels = levels;
     canvas.escape();
     e.damage = Some(Arc::new(Frame {
         stack,
         image: canvas.clone(),
         #[cfg(test)]
         groups: groups as usize,
+        #[cfg(test)]
+        warps,
     }));
     Some(Some(canvas))
 }
@@ -208,6 +287,10 @@ mod tests {
     use effectcraft_project::BitDepth;
     use effectcraft_render::{Accelerator, Backend, LayerCache, RenderOpts};
     use effectcraft_time::Tick;
+
+    fn dirty(size: (u32, u32), old: &[Draw], now: &[Draw]) -> Vec<f32> {
+        dirty_tiles(size, old, now, &coverage(size, now)).into_iter().flat_map(|i| origin(i, size.0.div_ceil(SIDE))).collect()
+    }
 
     fn draw_at(body: &Arc<Buf>, bounds: [u32; 4], opacity: f32) -> Draw {
         let mut params = crate::context::Params::default();
@@ -273,6 +356,71 @@ mod tests {
         assert!(dirty(size, &old, &[right(), left(), wide()]).is_empty());
         for now in [vec![right(), wide(), left()], vec![left(), left(), right(), wide()], vec![right(), wide()]] {
             assert_eq!(dirty(size, &old, &now), [0.0, 0.0], "only the left tile changed");
+        }
+    }
+
+    #[test]
+    fn uhd_route_leaves_each_card_over_its_own_backdrop_in_the_final_texture() {
+        let body = Arc::new(Buf::default());
+        let size = (3840, 2160);
+        let mut stack = vec![draw_at(&body, [0, 0, size.0, size.1], 0.75)];
+        for i in 0..31 {
+            let (x, y) = ((i % 8) * 400, (i / 8) * 300);
+            stack.push(draw_at(&body, [x, y, x + 128, y + 128], 0.5));
+        }
+        let current = coverage(size, &stack);
+        let cols = size.0.div_ceil(SIDE);
+        let plan = routes(cols, stack.len(), &current, None).unwrap();
+        eprintln!("UHD cards: {} routed warp groups vs {} dense", plan.warps, stack.len() * current.len());
+        let mut textures = [vec![None; current.len()], vec![None; current.len()]];
+        for (i, lists) in plan.layers.iter().enumerate() {
+            for (target, origins) in lists.iter().enumerate() {
+                for &[x, y] in origins.as_chunks::<2>().0 {
+                    let id = ((y as u32 / SIDE) * cols + x as u32 / SIDE) as usize;
+                    let previous = if i == 0 { 0 } else { textures[1 - target][id].expect("uninitialized tile") };
+                    textures[target][id] = Some(previous | (1u32 << i));
+                }
+            }
+        }
+        assert!(textures[0].iter().zip(current).all(|(result, mask)| *result == Some(mask)));
+        assert!(routes(cols, stack.len(), &[u32::MAX; 8], None).is_none(), "dense overlap must decline");
+    }
+
+    #[test]
+    fn routed_translucent_cards_and_title_match_dense_on_cold_move_and_erase() {
+        let Some(g) = gpu() else { return };
+        let mut ctx = g.ctx.without_kernel("pointwise");
+        ctx.damage = Some(Default::default());
+        let tiled = Gpu::from_context(ctx);
+        let full = Gpu::from_context(g.ctx.without_kernel("warp_tiles"));
+        let mut s = Scene::new(BitDepth::Bpc32);
+        for i in 0..16 {
+            let mut layer = s.solid([0.025 * i as f32, 0.15, 0.85], 7, 5);
+            set(&mut layer, "transform/opacity", Value::Scalar(42.0));
+            set(&mut layer, "transform/position", v3(8.0 + 16.0 * f64::from(i % 5), 8.0 + 16.0 * f64::from(i / 5)));
+            if i == 2 {
+                layer.props.prop_mut("transform/position").unwrap().keys =
+                    vec![Keyframe::new(Tick::ZERO, v3(96.0, 60.0)), Keyframe::new(Tick::from_seconds_f64(0.5), v3(8.5, 8.75))];
+                layer.out_point = Tick::from_seconds_f64(0.75);
+            }
+            s.push(layer);
+        }
+        let mut title = effectcraft_project::build::layer(&mut s.p, &s.comp, "Title", LayerSource::Text, (97, 61), None);
+        set(&mut title, "text/sourceText", Value::Text(Box::new(effectcraft_keyframe::TextDoc { text: "Tile".into(), size: 12.0, ..Default::default() })));
+        set(&mut title, "transform/position", v3(4.0, 13.0));
+        s.push(title);
+        let cache = LayerCache::new(8 << 20);
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, motion_blur: false, ..Default::default() });
+        r.cache = Some(&cache);
+        for time in [0.0, 0.5, 0.8, 0.0] {
+            let t = Tick::from_seconds_f64(time);
+            let got = tiled.render(&r, s.cid, t).unwrap();
+            let want = full.render(&r, s.cid, t).unwrap();
+            assert!(got == want, "route mismatch at {time}");
+            assert_eq!(got.data.last().unwrap()[3] > 0.0, time == 0.0, "vacated corner at {time}");
+            let frame = tiled.ctx.damage.as_ref().unwrap().lock().unwrap().clone().unwrap();
+            assert!(frame.warps < frame.groups * frame.stack.len(), "all layers ran at {time}");
+            eprintln!("cards and title at {time}: {} warp groups vs {} all-layer in {} tiles", frame.warps, frame.groups * frame.stack.len(), frame.groups);
         }
     }
 
