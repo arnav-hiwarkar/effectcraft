@@ -17,6 +17,19 @@ impl Window {
         if depth == BitDepth::Bpc8 && [top, left, bottom, right].iter().any(|&edge| edge < 0) {
             return None;
         }
+        let window = Self::readback((w, h), (top, left, bottom, right))?;
+        let (width, height) = window.size;
+        // Charge the padded result too. Larger draws retain the existing
+        // whole-canvas optimizations that a renderer clip disables.
+        if u64::from(width) * u64::from(height) > u64::from(w) * u64::from(h) / 4 {
+            return None;
+        }
+        Some(window)
+    }
+
+    /// A final transfer window leaves the compositor unclipped, so even large
+    /// crops can reduce the transfer without disabling whole-frame rendering.
+    pub(super) fn readback((w, h): (u32, u32), (top, left, bottom, right): (i32, i32, i32, i32)) -> Option<Self> {
         let axis = |side: u32, near: i32, far: i32| {
             let start = near.max(0) as u32;
             let end = side.checked_sub(far.max(0) as u32)?;
@@ -31,9 +44,9 @@ impl Window {
         };
         let (x0, x1, x, width) = axis(w, left, right)?;
         let (y0, y1, y, height) = axis(h, top, bottom)?;
-        // Charge the padded result too. Larger draws retain the existing
-        // whole-canvas optimizations that a renderer clip disables.
-        if u64::from(width) * u64::from(height) > u64::from(w) * u64::from(h) / 4 {
+        // Avoid materializing an enlarged padded image that the full-frame
+        // bicubic sampler may be able to skip entirely.
+        if width > i32::MAX as u32 || height > i32::MAX as u32 || u64::from(width) * u64::from(height) >= u64::from(w) * u64::from(h) {
             return None;
         }
         Some(Self { source: PxRect { x0, y0, x1, y1 }, offset: (x, y), size: (width, height) })

@@ -1071,6 +1071,29 @@ pub(crate) fn c(r: f64, g: f64, b: f64) -> Value {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn final_readback_preserves_blur_halo_and_only_transfers_the_window() {
+    let Some(g) = gpu() else { return };
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        let mut s = Scene::new(depth);
+        let mut layer = s.footage(62, 38);
+        set(&mut layer, "transform/opacity", n(65.0));
+        s.effect(&mut layer, "ec.blur.gaussian", &[("blurriness", n(4.0))]);
+        s.push(layer);
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..Default::default() });
+        r.accel = Some(g);
+        let full = g.render(&r, s.cid, Tick::ZERO).expect("native frame");
+        let rect = effectcraft_render::color::PxRect { x0: 15, y0: 11, x1: 38, y1: 28 };
+        let before = g.ctx.transfer_stats();
+        let (window, lost) = r.comp_frame_with_readback(s.cid, Tick::ZERO, Some(rect));
+        let after = g.ctx.transfer_stats();
+        assert!(!lost);
+        assert_eq!(window.data, full.crop(15, 11, 23, 17).data);
+        assert_eq!(after.frame_payload - before.frame_payload, std::mem::size_of_val(window.data.as_slice()) as u64);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn native_2d_roi_matches_cpu_and_full_crop() {
     let Some(g) = gpu() else { return };
     for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {

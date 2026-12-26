@@ -392,3 +392,93 @@ fn odd_byte_canvas_packs_moving_premultiplied_edges_and_transparent_extension_in
         assert!(cx.byte_surface_origin(comp, (size.0 + 2, size.1)).is_none());
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn short_nested_movie_reads_only_final_pixels_and_weaves_a_declined_field() {
+    use crate::encode::ByteSurface;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    struct Device {
+        calls: AtomicUsize,
+        ends: AtomicUsize,
+        lose_second: bool,
+    }
+    impl effectcraft_render::Accelerator for Device {
+        fn name(&self) -> String {
+            "window".into()
+        }
+        fn comp_frame(&self, _: &Renderer, _: ItemId, _: Tick) -> Option<Image> {
+            panic!("unexpected full transfer")
+        }
+        fn comp_frame_readback(&self, r: &Renderer, comp: ItemId, t: Tick, rect: PxRect) -> Option<Image> {
+            assert!(r.opts.roi.is_none());
+            self.calls.fetch_add(1, Relaxed);
+            if !self.available() {
+                return None;
+            }
+            let image = r.with_accel(None).comp_frame_cpu(comp, t);
+            Some(image.crop(i64::from(rect.x0), i64::from(rect.y0), rect.x1 - rect.x0, rect.y1 - rect.y0))
+        }
+        fn frame_end(&self) {
+            self.ends.fetch_add(1, Relaxed);
+        }
+        fn available(&self) -> bool {
+            !self.lose_second || self.calls.load(Relaxed) < 2
+        }
+        fn supports_effect(&self, _: &str) -> bool {
+            false
+        }
+        fn effects(&self, _: &[effectcraft_render::FxStep], _: &effectcraft_effects::Buf, _: Option<f32>) -> Option<effectcraft_effects::Buf> {
+            None
+        }
+    }
+
+    let (mut project, inner) = artwork();
+    project.settings.gpu_acceleration = true;
+    let rate = FrameRate::FPS_25;
+    let mut outer = Comp::new(97, 73, rate, rate.tick_of(6));
+    let layer = build::layer(&mut project, &outer, "Nested", LayerSource::Comp { item: inner }, (97, 73), None);
+    outer.layers.push(layer);
+    let id = project.add_item("Short", Label::Sandstone, None, ItemKind::Comp(outer.into()));
+    for (depth, field_render, lose_second, left) in [
+        (BitDepth::Bpc8, FieldRender::Off, false, 17),
+        (BitDepth::Bpc16, FieldRender::LowerFirst, false, -3),
+        (BitDepth::Bpc32, FieldRender::UpperFirst, true, 17),
+    ] {
+        project.settings.bit_depth = depth;
+        let settings = RenderSettings { field_render, ..Default::default() };
+        let crop = Crop { enabled: true, top: 13, left, right: 65 - left, bottom: 40, ..Default::default() };
+        let output = OutputModule { crop, ..OutputModule::for_format(OutputFormat::Hevc) };
+        let device = Device { calls: AtomicUsize::new(0), ends: AtomicUsize::new(0), lose_second };
+        let mut request = job(&project, id, &settings, &output);
+        request.accel = Some(&device);
+        request.options.strict_footage = true;
+        let mut cx = Cx::new(&request);
+        *cx.choice.lock().unwrap() = None;
+        cx.clip_crop = false;
+        cx.exact_holds = false;
+        cx.sparse_tiles = false;
+        let comp = cx.comp().unwrap();
+        let (w, h) = output.output_size(comp, &settings);
+        let format = if depth == BitDepth::Bpc8 { SurfaceFormat::Nv12 { dither: false } } else { SurfaceFormat::P010Le };
+        let input = Input::Surface { format, lease: true };
+        let frames = block_on(cx.movie_frames(comp, vec![3], &Held::new(), (Channels::Rgb, w, h), input));
+        assert_eq!(cx.choice().unwrap().renderer, crate::JobRenderer::Gpu);
+        assert_eq!(device.calls.load(Relaxed), if field_render == FieldRender::Off { 1 } else { 2 });
+        assert_eq!(device.ends.load(Relaxed), device.calls.load(Relaxed));
+        assert_eq!(cx.gpu_fallback_frames.load(Relaxed), u64::from(lose_second));
+
+        let reference = job(&project, id, &settings, &output);
+        let mut full = Cx::new(&reference);
+        full.clip_crop = false;
+        let image = full.frame(full.comp().unwrap(), 3);
+        let owned = if depth == BitDepth::Bpc8 { Input::ByteSurface(ByteSurface::Nv12) } else { input };
+        let expected = owned.pack(&full, full.comp().unwrap(), &image, Channels::Rgb, w, h);
+        match (frames[0].as_ref(), expected) {
+            (Pixels::ByteSurface(a, bytes), Pixels::ByteSurface(b, want)) => assert_eq!((*a, bytes), (b, &want)),
+            (Pixels::Surface(a, bytes), Pixels::Surface(b, want)) => assert_eq!((*a, bytes), (b, &want)),
+            _ => panic!("unexpected surface at {depth:?}"),
+        }
+    }
+}

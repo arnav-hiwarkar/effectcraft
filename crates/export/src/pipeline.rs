@@ -2082,8 +2082,24 @@ impl<'a> Cx<'a> {
         let log = self.kept.get().map(|k| k.log());
         let mut r = self.renderer_on(on);
         r.reads = log.as_ref();
-        let region = self.clip_output(&mut r);
-        let draw = |t| self.render_at(&r, t, region.is_some());
+        // Crop the final native GPU transfer only. Effects and nested layers
+        // still see the whole source, even on the first short Auto batch.
+        // This leaves the compositor untouched and needs no CPU clip opt-in.
+        let readback = if gpu && self.job.output.crop.enabled && !cfg!(target_arch = "wasm32") && !self.deferred() {
+            let (w, h) = self.job.settings.output_size(comp);
+            crop_window::Window::readback((w, h), self.job.output.crop.edges(w, h, r.opts.scale))
+        } else {
+            None
+        };
+        let region = readback.or_else(|| self.clip_output(&mut r));
+        let draw = async |t| {
+            if let Some(window) = readback {
+                let _end = r.accel.map(effectcraft_render::passes::FrameEnd);
+                r.comp_frame_with_readback(self.job.comp, t, Some(window.source))
+            } else {
+                self.render_at(&r, t, region.is_some()).await
+            }
+        };
         let (img, lost) = match self.job.settings.sample(comp, i) {
             FrameSample::Progressive(t) => draw(t).await,
             FrameSample::Fields { first, second, upper_first } => {

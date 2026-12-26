@@ -898,17 +898,46 @@ impl<'a> Renderer<'a> {
     /// while no longer [available](Accelerator::available). Decided when the accelerator answers:
     /// a frame it rendered never counts, whatever another frame does to the device afterwards.
     pub fn comp_frame_noting_gpu_loss(&self, comp_id: ItemId, t: Tick) -> (Image, bool) {
+        self.comp_frame_with_readback(comp_id, t, None)
+    }
+
+    /// As [`Self::comp_frame_noting_gpu_loss`] with a final readback window for synchronous
+    /// compositors. A declined frame is drawn once on CPU and cropped before field weaving.
+    /// Empty or out-of-bounds windows retain the ordinary full-frame path.
+    pub fn comp_frame_with_readback(&self, comp_id: ItemId, t: Tick, window: Option<color::PxRect>) -> (Image, bool) {
+        let window = window.filter(|rect| {
+            self.depth == 0
+                && self.opts.roi.is_none()
+                && rect.x0 < rect.x1
+                && rect.y0 < rect.y1
+                && self.project.comp(comp_id).is_some_and(|comp| {
+                    let (w, h) = frame_size(comp.width, comp.height, self.opts.scale);
+                    rect.within(w, h)
+                })
+        });
         let checks = CycleChecks::default();
         let renderer = Renderer { cycle_checks: self.cycle_checks.or(Some(&checks)), ..*self };
-        let lost = std::cell::Cell::new(false);
+        let mut lost = false;
+        let mut cropped = false;
         let img = renderer
             .comp_frame_with(comp_id, t, false, |a| {
-                let img = a.comp_frame(&renderer, comp_id, t);
-                lost.set(img.is_none() && !a.available());
+                let img = match window {
+                    Some(rect) => a.comp_frame_readback(&renderer, comp_id, t, rect).filter(|img| {
+                        img.width == rect.x1 - rect.x0
+                            && img.height == rect.y1 - rect.y0
+                            && (img.width as usize).checked_mul(img.height as usize) == Some(img.data.len())
+                    }),
+                    None => a.comp_frame(&renderer, comp_id, t),
+                };
+                lost = img.is_none() && !a.available();
+                cropped = window.is_some() && img.is_some();
                 Ok::<_, std::convert::Infallible>(img)
             })
             .unwrap_or_else(|never| match never {});
-        (img, lost.get())
+        if !cropped && let Some(rect) = window {
+            return (img.crop(i64::from(rect.x0), i64::from(rect.y0), rect.x1 - rect.x0, rect.y1 - rect.y0), lost);
+        }
+        (img, lost)
     }
 
     /// Render a frame, validating the accelerated attempt before starting any CPU fallback.

@@ -179,6 +179,18 @@ pub trait Accelerator: Send + Sync {
     /// Render a top-level comp frame (what [`Renderer::comp_frame`] returns). `None` = not
     /// handled (the CPU renders it).
     fn comp_frame(&self, r: &Renderer, comp: ItemId, t: Tick) -> Option<Image>;
+
+    /// Render the entire composition as in [`Self::comp_frame`], returning only the
+    /// requested half-open rectangle of final pixels. This is a transfer hint,
+    /// never a clip on layer sampling, nested compositions or intermediate effects.
+    fn comp_frame_readback(&self, r: &Renderer, comp: ItemId, t: Tick, rect: color::PxRect) -> Option<Image> {
+        let img = self.comp_frame(r, comp, t)?;
+        if !rect.within(img.width, img.height) || (img.width as usize).checked_mul(img.height as usize) != Some(img.data.len()) {
+            return None;
+        }
+        Some(img.crop(i64::from(rect.x0), i64::from(rect.y0), rect.x1 - rect.x0, rect.y1 - rect.y0))
+    }
+
     /// How many pending 4:2:0 frames fit in `budget` bytes of device buffers.
     /// Callers can always try a single frame and fall back if it is declined.
     /// Without memory reporting (`u64::MAX`), preserve the existing one-frame lookahead.

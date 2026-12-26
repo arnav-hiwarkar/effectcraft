@@ -101,6 +101,7 @@ use effectcraft_effects::Buf;
 use effectcraft_project::ItemId;
 use effectcraft_raster::Image;
 use effectcraft_raster::yuv::Yuv420;
+use effectcraft_render::color::PxRect;
 use effectcraft_render::{Accelerator, FxStep, MovieBytes, MoviePack, Pending420, Renderer};
 use effectcraft_time::Tick;
 pub use wgpu;
@@ -265,20 +266,49 @@ impl Gpu {
 
     /// Render a frame on the GPU and read it back (`None` = not handled).
     pub fn render(&self, r: &Renderer, comp: ItemId, t: Tick) -> Option<Image> {
+        self.render_with_readback(r, comp, t, None)
+    }
+
+    fn render_with_readback(&self, r: &Renderer, comp: ItemId, t: Tick, window: Option<PxRect>) -> Option<Image> {
         self.ctx.check_health().ok()?;
         if !self.ctx.can_readback() {
             return None;
         }
         if let Some(d) = self.ctx.deferred.clone() {
+            // Deferred pass keys describe full images only.
+            if window.is_some() {
+                return None;
+            }
             return self.render_deferred(&d, r, comp, t);
         }
         let mut e = Enc::new(&self.ctx);
         let img = walk::render(&mut e, r, comp, t)?;
-        let image = e.download(&img)?;
+        let image = match window {
+            Some(rect) => e.download_rect(&img, [rect.x0, rect.y0, rect.x1.checked_sub(rect.x0)?, rect.y1.checked_sub(rect.y0)?])?,
+            None => e.download(&img)?,
+        };
         if r.depth() == 0 {
             self.ctx.transfers.frame_downloaded(&image);
         }
         Some(image)
+    }
+
+    fn render_reporting_decline(&self, r: &Renderer, comp: ItemId, t: Tick, window: Option<PxRect>) -> Option<Image> {
+        let img = self.render_with_readback(r, comp, t, window);
+        if img.is_none() {
+            // The caller renders the frame on the CPU; say so and why, or an export that falls
+            // back frame after frame is only mysteriously slow. Once per comp and reason as a
+            // warning (the log keeps only the last few hundred, for the System Report), then at
+            // debug level.
+            let reason = self.decline_reason();
+            let first = self.declined.lock().map(|mut seen| seen.len() < 256 && seen.insert((comp.0, reason.clone()))).unwrap_or(false);
+            if first {
+                log::warn!(target: "effectcraft_gpu", "GPU declined the frame at {:.3} s, the CPU renders it: {reason}", t.seconds());
+            } else {
+                log::debug!(target: "effectcraft_gpu", "GPU declined the frame at {:.3} s: {reason}", t.seconds());
+            }
+        }
+        img
     }
 
     /// [`Gpu::render`] with deferred readbacks: the frame's readback is keyed by comp, time and
@@ -410,21 +440,11 @@ impl Accelerator for Gpu {
     }
 
     fn comp_frame(&self, r: &Renderer, comp: ItemId, t: Tick) -> Option<Image> {
-        let img = self.render(r, comp, t);
-        if img.is_none() {
-            // The caller renders the frame on the CPU; say so and why, or an export that falls
-            // back frame after frame is only mysteriously slow. Once per comp and reason as a
-            // warning (the log keeps only the last few hundred, for the System Report), then at
-            // debug level.
-            let reason = self.decline_reason();
-            let first = self.declined.lock().map(|mut seen| seen.len() < 256 && seen.insert((comp.0, reason.clone()))).unwrap_or(false);
-            if first {
-                log::warn!(target: "effectcraft_gpu", "GPU declined the frame at {:.3} s, the CPU renders it: {reason}", t.seconds());
-            } else {
-                log::debug!(target: "effectcraft_gpu", "GPU declined the frame at {:.3} s: {reason}", t.seconds());
-            }
-        }
-        img
+        self.render_reporting_decline(r, comp, t, None)
+    }
+
+    fn comp_frame_readback(&self, r: &Renderer, comp: ItemId, t: Tick, rect: PxRect) -> Option<Image> {
+        self.render_reporting_decline(r, comp, t, Some(rect))
     }
 
     fn yuv420_slots(&self, w: u32, h: u32, to: Yuv420, budget: u64) -> usize {
