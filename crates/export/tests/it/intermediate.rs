@@ -1,0 +1,170 @@
+//! Exercise the real encoder, import, provider, fallback and publication boundary.
+use std::sync::Arc;
+
+use effectcraft_color::Label;
+use effectcraft_export::render_queue::{AudioOutput, Channels, FieldRender, OutputFormat, OutputModule, ProResProfile, RenderSettings};
+use effectcraft_export::{ExportError, Job, JobOptions, ProResIntermediate};
+use effectcraft_keyframe::Value;
+use effectcraft_media::MediaPool;
+use effectcraft_project::{BitDepth, ColorSpace, Comp, ItemId, ItemKind, LayerSource, Project, build};
+use effectcraft_render::passes::block_on;
+use effectcraft_time::Tick;
+
+fn job<'a>(p: &'a Project, comp: ItemId, pool: &'a MediaPool, settings: &'a RenderSettings, output: &'a OutputModule, path: &'a str) -> Job<'a> {
+    Job {
+        project: p,
+        comp,
+        footage: pool,
+        settings,
+        output,
+        path,
+        expr: None,
+        accel: None,
+        sink: None,
+        options: JobOptions { strict_footage: true, ..Default::default() },
+        nested_switches: true,
+    }
+}
+
+fn proxy() -> OutputModule {
+    OutputModule { prores_profile: ProResProfile::Proxy, audio: AudioOutput::Off, ..OutputModule::for_format(OutputFormat::ProRes) }
+}
+
+fn make(pool: &MediaPool, output: &OutputModule) -> ProResIntermediate {
+    let (p, id) = crate::support::project(None);
+    let settings = RenderSettings::default();
+    let source = job(&p, id, pool, &settings, output, "source.mov");
+    block_on(ProResIntermediate::render(source, 1 << 20, &mut |_| true)).unwrap()
+}
+
+fn import(pool: &MediaPool, movie: &ProResIntermediate, path: &str) -> (Project, ItemId, ItemId) {
+    let (f, _) = pool.probe_and_add_bytes(path, movie.bytes(), false).unwrap();
+    let mut p = Project::default();
+    let mut c = Comp::new(f.width, f.height, f.frame_rate, f.duration);
+    let item = p.add_item("Source", Label::Aqua, None, ItemKind::Footage(f));
+    c.layers.push(build::layer(&mut p, &c, "Source", LayerSource::Footage { item }, (c.width, c.height), None));
+    let id = p.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(c.into()));
+    (p, id, item)
+}
+
+#[test]
+fn imported_proxy_keeps_every_sample_and_a_profile_change_reencodes() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("out.mov");
+    let path = dest.to_str().unwrap();
+    let pool = MediaPool::new();
+    let output = proxy();
+    let settings = RenderSettings::default();
+    let movie = make(&pool, &output);
+    let (p, id, _) = import(&pool, &movie, "clip.mov");
+    let j = job(&p, id, &pool, &settings, &output, path);
+    let report = block_on(movie.export(&j, &mut |_| true)).unwrap();
+    assert!(report.timing.encoder.contains("intermediate passthrough"));
+    let bytes = std::fs::read(&dest).unwrap();
+    assert_eq!(bytes.as_slice(), movie.bytes().as_ref());
+    let mov = craft_media::isobmff::open(bytes.as_slice()).unwrap();
+    let video = &mov.tracks[0];
+    assert_eq!(video.entries[0].format.0, *b"apco");
+    assert_eq!(video.samples.len() as u64, report.frames);
+    let decode = |i| craft_video::prores::decode_frame(&mov.read_sample(bytes.as_slice(), 0, i).unwrap()).unwrap();
+    let first = decode(0);
+    assert_eq!(first.bit_depth, 10);
+    assert_ne!(first.y, decode(video.samples.len() - 1).y);
+
+    let hq = OutputModule { prores_profile: ProResProfile::Hq, ..output.clone() };
+    let changed = job(&p, id, &pool, &settings, &hq, path);
+    let report = block_on(movie.export(&changed, &mut |_| true)).unwrap();
+    assert!(!report.timing.encoder.contains("passthrough"));
+    let bytes = std::fs::read(dest).unwrap();
+    let mov = craft_media::isobmff::open(bytes.as_slice()).unwrap();
+    assert_eq!(mov.tracks[0].entries[0].format.0, *b"apch");
+}
+
+#[test]
+fn one_changed_parameter_always_defeats_passthrough() {
+    let pool = MediaPool::new();
+    let settings = RenderSettings::default();
+    let output = proxy();
+    let movie = make(&pool, &output);
+    let (p, id, item) = import(&pool, &movie, "clip.mov");
+    let copied = |p: &Project, settings: &RenderSettings, output: &OutputModule| {
+        let mut j = job(p, id, &pool, settings, output, "deliver.mov");
+        j.sink = Some(&|_, _| {});
+        block_on(movie.export(&j, &mut |_| true)).unwrap().timing.encoder.contains("intermediate passthrough")
+    };
+    assert!(copied(&p, &settings, &output));
+    let mut crop = output.clone();
+    crop.crop.enabled = true;
+    crop.crop.left = 1;
+    crop.crop.right = -1;
+    assert!(!copied(&p, &settings, &crop));
+    assert!(!copied(&p, &settings, &OutputModule { channels: Channels::Rgba, ..output.clone() }));
+    assert!(!copied(&p, &settings, &OutputModule { audio: AudioOutput::On, ..output.clone() }));
+    assert!(!copied(&p, &RenderSettings { field_render: FieldRender::UpperFirst, ..settings.clone() }, &output));
+    assert!(!copied(&p, &RenderSettings { resolution: 0.5, ..settings.clone() }, &output));
+    // Identical frame count and coded dimensions do not establish identity.
+    let mut edited = p.clone();
+    edited.settings.bit_depth = BitDepth::Bpc16;
+    assert!(!copied(&edited, &settings, &output));
+    let mut edited = p.clone();
+    edited.settings.output_space = Some(ColorSpace::Rec709);
+    assert!(!copied(&edited, &settings, &output));
+    let mut edited = p.clone();
+    edited.comp_mut(id).unwrap().layers[0].props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(99.0);
+    assert!(!copied(&edited, &settings, &output));
+    let mut edited = p.clone();
+    edited.comp_mut(id).unwrap().layers[0].start_time = Tick(1);
+    assert!(!copied(&edited, &settings, &output));
+    let mut edited = p.clone();
+    let comp = edited.comp_mut(id).unwrap();
+    let extra = build::layer(&mut Project::default(), comp, "Extra", LayerSource::Null, (0, 0), None);
+    comp.layers.push(extra);
+    assert!(!copied(&edited, &settings, &output));
+    let mut edited = p.clone();
+    let ItemKind::Footage(f) = &mut edited.item_mut(item).unwrap().kind else { panic!("expected footage") };
+    f.loop_count = 2;
+    assert!(!copied(&edited, &settings, &output));
+}
+
+#[test]
+fn cancellation_and_late_source_replacement_leave_the_destination_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("source.mov");
+    let dest = dir.path().join("out.mov");
+    std::fs::write(&dest, b"previous").unwrap();
+    let pool = MediaPool::new();
+    let output = proxy();
+    let settings = RenderSettings::default();
+    let movie = make(&pool, &output);
+    std::fs::write(&src, movie.bytes()).unwrap();
+    let (p, id, _) = import(&pool, &movie, src.to_str().unwrap());
+    // A pool with no virtual file must verify the disk bytes.
+    let disk = MediaPool::new();
+    let j = job(&p, id, &disk, &settings, &output, dest.to_str().unwrap());
+    assert!(matches!(block_on(movie.export(&j, &mut |p| p.done < p.total)), Err(ExportError::Cancelled)));
+    assert_eq!(std::fs::read(&dest).unwrap(), b"previous");
+    let mut changed = movie.bytes().to_vec();
+    let at = changed.len() / 2;
+    changed[at] ^= 1;
+    let error = block_on(movie.export(&j, &mut |p| {
+        if p.done == p.total {
+            std::fs::write(&src, &changed).unwrap();
+        }
+        true
+    }))
+    .unwrap_err();
+    assert!(error.to_string().contains("Source changed"), "{error}");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"previous");
+
+    let j = job(&p, id, &pool, &settings, &output, dest.to_str().unwrap());
+    let changed: Arc<[u8]> = changed.into();
+    let error = block_on(movie.export(&j, &mut |p| {
+        if p.done == p.total {
+            pool.add_bytes(src.to_str().unwrap(), changed.clone());
+        }
+        true
+    }))
+    .unwrap_err();
+    assert!(error.to_string().contains("Source changed"), "{error}");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"previous");
+}
