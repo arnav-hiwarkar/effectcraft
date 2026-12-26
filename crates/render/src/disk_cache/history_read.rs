@@ -1,0 +1,163 @@
+//! A whole movie can be larger than the packet cache's in-memory read window.
+//! Validate the sealed entry first. Keep the same handle and verify every record
+//! against that pass before allowing it to reach a staged output.
+
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::history::{MAX_FILE, MAX_LIST, MAX_PACKET, MAX_PACKETS};
+use super::{CHECKSUM_SEED, DiskCache, EncodedPacket, EntryFiles, Kind, checksum, checksum_extend, encoded_read};
+
+const RECORD: usize = 13;
+
+struct Record {
+    header: [u8; RECORD],
+    sum: u64,
+}
+
+/// Retained until publication. Recheck source stamps even after the last packet.
+pub struct Sources {
+    files: EntryFiles,
+    drops: (u64, Vec<Arc<str>>),
+}
+
+impl Sources {
+    pub fn unchanged(&self, cache: &DiskCache) -> bool {
+        self.files.unchanged(None) && !cache.made_of_dropped(&self.files, &self.drops)
+    }
+}
+
+/// Verified one-packet-per-frame stream. There is no seek to a different
+/// history. A late failure requires discarding the entire staged attempt.
+pub struct HistoryReader {
+    file: BufReader<File>,
+    length: u64,
+    sum: u64,
+    records: std::vec::IntoIter<Record>,
+    packet: EncodedPacket,
+    sources: Sources,
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "cached video changed during replay")
+}
+
+fn packet_len(header: &[u8; RECORD]) -> usize {
+    u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize
+}
+
+fn index(mut reader: impl Read, bytes: usize, count: usize, stop: Option<&AtomicBool>) -> Option<Vec<Record>> {
+    let mut n = [0; 4];
+    reader.read_exact(&mut n).ok()?;
+    if count == 0 || count > MAX_PACKETS || u32::from_le_bytes(n) as usize != count {
+        return None;
+    }
+    let mut payload = bytes.checked_sub(4 + RECORD * count)?;
+    if payload.checked_add(16 * count)? as u64 > MAX_FILE {
+        return None;
+    }
+    let mut records = Vec::new();
+    records.try_reserve_exact(count).ok()?;
+    let mut chunk = super::zeroed(64 << 10, 0u8)?;
+    for i in 0..count {
+        let mut header = [0; RECORD];
+        reader.read_exact(&mut header).ok()?;
+        let mut left = packet_len(&header);
+        if !(1..=MAX_PACKET).contains(&left) || header[4] > 1 || (i == 0 && header[4] != 1) {
+            return None;
+        }
+        payload = payload.checked_sub(left)?;
+        let mut sum = CHECKSUM_SEED;
+        while left != 0 {
+            if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                return None;
+            }
+            let n = left.min(chunk.len());
+            reader.read_exact(&mut chunk[..n]).ok()?;
+            sum = checksum_extend(sum, &chunk[..n]);
+            left -= n;
+        }
+        records.push(Record { header, sum });
+    }
+    (payload == 0).then_some(records)
+}
+
+impl DiskCache {
+    /// Return a cursor only after verifying the complete entry, its embedded
+    /// key, dependencies and advertised length. A miss never deletes a file.
+    pub fn open_history(&self, key: u128, expected: u64, count: usize, stop: Option<&AtomicBool>) -> Option<HistoryReader> {
+        let open = || {
+            let drops = self.drops_now();
+            if expected > MAX_FILE || count == 0 || count > MAX_PACKETS || self.encoded_bytes(key)? != expected {
+                return None;
+            }
+            let file = File::open(self.path(Kind::Encoded, key)).ok()?;
+            let meta = file.metadata().ok()?;
+            if !meta.is_file() || meta.len() != expected {
+                return None;
+            }
+            let mut file = BufReader::new(file);
+            let ((records, body), files, sum) = encoded_read::read_entry(&mut file, usize::try_from(expected).ok()?, key, count, MAX_LIST, |reader, bytes| {
+                Some((index(reader, bytes, count, stop)?, bytes as u64))
+            })?;
+            // Body includes its count. The last eight file bytes are the checksum.
+            file.seek(SeekFrom::Start(expected.checked_sub(8 + body)?.checked_add(4)?)).ok()?;
+            self.file_checks.fetch_add(files.len() as u64, Ordering::Relaxed);
+            let sources = Sources { files, drops };
+            if !sources.unchanged(self) {
+                return None;
+            }
+            let packet = EncodedPacket { data: Vec::new(), key: false, offset: 0, after: 0 };
+            Some(HistoryReader { file, sum, length: expected, records: records.into_iter(), packet, sources })
+        };
+        let reader = open();
+        if reader.is_none() {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.hit(Kind::Encoded, key);
+        }
+        reader
+    }
+}
+
+impl HistoryReader {
+    /// Consume exactly one verified packet. A borrowed result cannot outlive
+    /// the reusable buffer or be kept across the next call.
+    pub fn packet(&mut self) -> io::Result<&EncodedPacket> {
+        let record = self.records.as_slice().first().ok_or_else(invalid)?;
+        let mut header = [0; RECORD];
+        self.file.read_exact(&mut header)?;
+        if header != record.header {
+            return Err(invalid());
+        }
+        let len = packet_len(&header);
+        let packet = &mut self.packet;
+        packet.data.clear();
+        packet.data.try_reserve_exact(len).map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        packet.data.resize(len, 0);
+        self.file.read_exact(&mut packet.data)?;
+        if checksum(&packet.data) != record.sum {
+            return Err(invalid());
+        }
+        packet.key = header[4] == 1;
+        packet.offset = i32::from_le_bytes(header[5..9].try_into().map_err(|_| invalid())?);
+        packet.after = u32::from_le_bytes(header[9..13].try_into().map_err(|_| invalid())?);
+        let _ = self.records.next();
+        Ok(packet)
+    }
+
+    /// Require every packet and a complete file before committing the replay.
+    pub fn finish(mut self, cache: &DiskCache) -> io::Result<Sources> {
+        if self.records.len() != 0 || self.file.get_ref().metadata()?.len() != self.length || !self.sources.unchanged(cache) {
+            return Err(invalid());
+        }
+        let mut footer = [0; 8];
+        self.file.read_exact(&mut footer)?;
+        if u64::from_le_bytes(footer) != self.sum || self.file.read(&mut [0])? != 0 {
+            return Err(invalid());
+        }
+        Ok(self.sources)
+    }
+}

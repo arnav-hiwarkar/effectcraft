@@ -64,7 +64,21 @@ pub(super) fn load(path: &std::path::Path, key: u128, max_file: u64, count: usiz
     Some((unit, files, len.checked_sub(16)?))
 }
 
-fn read(mut file: impl Read, len: usize, key: u128, count: usize, max_payload: usize) -> Option<(EncodedUnit, EntryFiles)> {
+fn read(file: impl Read, len: usize, key: u128, count: usize, max_payload: usize) -> Option<(EncodedUnit, EntryFiles)> {
+    read_entry(file, len, key, count, entry_files::MAX_LIST_BYTES, |body, bytes| packets(body, bytes, Some((count, max_payload))))
+        .map(|(unit, files, _)| (unit, files))
+}
+
+/// Validate the complete envelope before returning a decoded value or a replay index.
+/// The callback can only consume the keyed body, never the checksum.
+pub(super) fn read_entry<T>(
+    mut file: impl Read,
+    len: usize,
+    key: u128,
+    count: usize,
+    list_limit: usize,
+    decode: impl FnOnce(&mut dyn Read, usize) -> Option<T>,
+) -> Option<(T, EntryFiles, u64)> {
     let mut checked = Checked { input: (&mut file).take(len.checked_sub(8)? as u64), sum: CHECKSUM_SEED };
     let header = take::<8>(&mut checked)?;
     if header.get(..4)? != MAGIC || header[4] != Kind::Encoded.tag() || header[5] != FORMAT_ENCODED_FILES {
@@ -73,7 +87,7 @@ fn read(mut file: impl Read, len: usize, key: u128, count: usize, max_payload: u
     // Reuse the entry-list parser. Leave space in the size bound for all
     // mandatory packet records. Bytes read past the list are chained back without rehashing.
     let min_body = count.checked_mul(13)?.checked_add(20)?;
-    let max_list = usize::try_from(checked.input.limit()).ok()?.checked_sub(min_body)?.min(entry_files::MAX_LIST_BYTES);
+    let max_list = usize::try_from(checked.input.limit()).ok()?.checked_sub(min_body)?.min(entry_files::MAX_LIST_BYTES).min(list_limit);
     let mut head = Vec::new();
     let (files, start) = loop {
         let from = head.len();
@@ -96,11 +110,15 @@ fn read(mut file: impl Read, len: usize, key: u128, count: usize, max_payload: u
     if take::<16>(&mut body)? != key.to_le_bytes() {
         return None;
     }
-    let unit = packets(body, bytes, Some((count, max_payload)))?;
-    if checked.input.limit() != 0 || checked.sum != u64::from_le_bytes(take(&mut file)?) || file.read(&mut [0]).ok()? != 0 {
+    let unit = decode(&mut body, bytes)?;
+    if body.read(&mut [0]).ok()? != 0 || checked.input.limit() != 0 {
         return None;
     }
-    Some((unit, files))
+    let sum = checked.sum;
+    if sum != u64::from_le_bytes(take(&mut file)?) || file.read(&mut [0]).ok()? != 0 {
+        return None;
+    }
+    Some((unit, files, sum))
 }
 
 #[cfg(test)]
