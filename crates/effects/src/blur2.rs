@@ -22,6 +22,23 @@ fn plum(p: Px) -> f32 {
 
 // Bilateral / Smart Blur
 
+/// CPU adjustment input margin in buffer pixels. The sampling stride changes
+/// with radius, but every tap stays in [-ceil(r), ceil(r)] on each axis.
+/// Smart Blur can apply a 3×3 Sobel pass even when it skips the first filter.
+pub fn edge_blur_reach(id: &str, params: &crate::Params, scale: f64) -> Option<u32> {
+    let sobel = match id {
+        "ec.blur.bilateral" => false,
+        "ec.blur.smart" => params.e("mode") != 0,
+        _ => return None,
+    };
+    let radius = params.f("radius") * scale;
+    if !scale.is_finite() || scale <= 0.0 || !(0.0..=f64::from(effectcraft_raster::MAX_PADDED_SIDE)).contains(&radius) {
+        return None;
+    }
+    let support = if radius < 0.5 { 0 } else { radius.ceil() as u32 };
+    support.checked_add(u32::from(sobel))
+}
+
 /// Edge-preserving neighbourhood average. `hard` = box spatial kernel + hard luminance range test
 /// (Smart Blur); otherwise Gaussian spatial × Gaussian range weights (bilateral filter, Tomasi &
 /// Manduchi 1998). Large radii are sampled on a stride to stay fast.

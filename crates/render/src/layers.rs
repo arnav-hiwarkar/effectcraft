@@ -1282,7 +1282,7 @@ impl<'a> Renderer<'a> {
 
     /// How many pixels of the comp below, around each it changes, the adjustment layer's effects
     /// read. `None`: any, or it matters where they are. (An accelerator's blurs have their own reach.)
-    fn adjustment_reach(&self, ctx: &EvalCtx, layer: &Layer) -> Option<u32> {
+    pub(crate) fn adjustment_reach(&self, ctx: &EvalCtx, layer: &Layer) -> Option<u32> {
         if cache::pointwise(layer) {
             return Some(0);
         }
@@ -1290,6 +1290,13 @@ impl<'a> Renderer<'a> {
         if self.active_accel().is_some() || fx.any_prop(&mut |p| p.has_expression()) {
             return None;
         }
+        // A different starting point for a running box sum can move the
+        // result across a hard edge threshold. Keep those mixed stacks whole.
+        let edge_sensitive = fx.groups().any(|g| {
+            let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { return false };
+            g.enabled && matches!(effect.as_str(), "ec.blur.smart" | "ec.blur.bilateral")
+        });
+        let support = if edge_sensitive { effectcraft_effects::edge_blur_reach } else { effectcraft_effects::blur_reach };
         // Each effect reads what the one before it made.
         fx.groups().filter(|g| g.enabled).try_fold(0u32, |reach, g| {
             let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { return None };
@@ -1297,7 +1304,7 @@ impl<'a> Renderer<'a> {
                 return Some(reach);
             }
             let params = effectcraft_effects::flatten_params(g, &mut |p| ctx.value(layer, p));
-            Some(reach.saturating_add(effectcraft_effects::blur_reach(effect, &params, self.opts.scale)?))
+            reach.checked_add(support(effect, &params, self.opts.scale)?)
         })
     }
 
