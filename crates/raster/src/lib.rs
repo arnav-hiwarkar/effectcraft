@@ -633,6 +633,25 @@ impl Image {
             *dst = blend_pixel(mode, *dst, sp, n);
         }
     }
+    /// The rectangle `[x0, y0, x1, y1]` outside which every channel of this image is zero (NaN is not). An
+    /// opaque picture is known by its edges.
+    pub fn drawn_rect(&self) -> [u32; 4] {
+        let w = self.width.max(1) as usize;
+        let drawn = |p: &Px| p.iter().any(|v| *v != 0.0);
+        let mut rows = self.data.chunks_exact(w);
+        let Some(top) = rows.position(|row| row.iter().any(drawn)) else { return [0; 4] };
+        let bottom = rows.rposition(|row| row.iter().any(drawn)).map_or(top + 1, |last| top + last + 2);
+        let (mut left, mut right) = (w, 0);
+        for row in self.data.chunks_exact(w).take(bottom).skip(top) {
+            left = row[..left].iter().position(drawn).unwrap_or(left);
+            right += row[right..].iter().rposition(drawn).map_or(0, |last| last + 1);
+            if left == 0 && right == w {
+                break;
+            }
+        }
+        [left, top, right, bottom].map(|v| v as u32)
+    }
+
     /// Bounding box of non-transparent pixels (x0, y0, x1, y1), None if empty.
     pub fn alpha_bounds(&self) -> Option<(u32, u32, u32, u32)> {
         let w = self.width as usize;

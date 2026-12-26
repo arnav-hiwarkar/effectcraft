@@ -123,11 +123,11 @@ pub fn blur_reach_xy(id: &str, params: &crate::Params, scale: f64) -> Option<[u3
 
 fn directional(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let len = ctx.params.f("length") * b.scale;
-    if len < 0.5 {
+    if !len.is_finite() || len < 0.5 || !ctx.params.f("direction").is_finite() {
         return b;
     }
     if !ctx.adjustment {
-        b.pad(len.ceil() as u32 + 1);
+        b.pad((len.ceil() as u32).saturating_add(1));
     }
     b.img = effectcraft_raster::directional_blur(&b.img, ctx.params.f("direction"), len);
     b
@@ -304,7 +304,7 @@ fn glow(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let cb = ctx.params.color("colorB");
     let (kx, ky) = dims_xy(ctx.params.e("glowDimensions"));
     if !ctx.adjustment {
-        b.pad((radius * 1.5).ceil() as u32 + 2);
+        b.pad(((radius * 1.5).ceil() as u32).saturating_add(2));
     }
     // Bright pass.
     let mut bright = b.img.clone();
@@ -1122,6 +1122,20 @@ mod tests {
             for scale in [0.0, -1.0, f64::NAN, f64::INFINITY] {
                 assert!(blur_reach_xy(id, &params, scale).is_none());
             }
+        }
+    }
+
+    #[test]
+    fn huge_filter_margins_keep_the_clamped_origin_on_an_odd_strip() {
+        // Keep one side near the limit so even an unbounded margin costs a few rows.
+        let w = effectcraft_raster::MAX_PADDED_SIDE - 3;
+        let mut input = Image::new(w, 1);
+        input.set(w / 2, 0, [1.0; 4]);
+        for (id, key) in [("ec.blur.directional", "length"), ("ec.stylize.glow", "radius")] {
+            let out = run_fx(id, &[(key, num(1e30))], input.clone(), 0.0, EffectEnv::default());
+            assert!(out.img.width > w && out.img.height > 1);
+            assert_eq!(out.offset, [f64::from(out.img.width - w) / 2.0, f64::from(out.img.height - 1) / 2.0]);
+            assert!(out.img.data.iter().flatten().all(|v| v.is_finite()));
         }
     }
 
