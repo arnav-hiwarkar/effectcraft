@@ -3,6 +3,7 @@
 //! the Output Module's crop and resize, alpha handling, storage overflow and the render log.
 
 pub(crate) mod period;
+mod tiles;
 
 use std::sync::{Arc, Mutex};
 
@@ -347,11 +348,16 @@ impl Looks {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Proof {
+    Whole(u64),
+    Tiles(u64, tiles::Mode),
+}
+
 struct Last<T> {
     frame: u64,
-    /// Only a whole draw or exact carry from this loop may seed a certificate.
-    /// The ordinary key and partial redraw paths never grant this provenance.
-    certified_job: Option<u64>,
+    /// Ordinary keys and partial redraws never grant either kind of proof.
+    proof: Option<Proof>,
     /// [`Cx::held_key`]
     key: Option<u64>,
     picture: Arc<T>,
@@ -473,6 +479,7 @@ pub(crate) struct Cx<'a> {
     /// Static eligibility only. Each GOP pass still checks the renderer and its own frame keys.
     gop_holds: std::sync::OnceLock<bool>,
     exact_holds: bool,
+    sparse_tiles: bool,
     cpu_sink: bool,
     /// (output frame, seconds) of every rendered frame (Plus Per Frame Info logs).
     pub frame_times: Option<Mutex<Vec<(u64, f64)>>>,
@@ -649,6 +656,7 @@ impl<'a> Cx<'a> {
             cpu_frames: Mutex::new(None),
             free: Default::default(),
             gop_holds: Default::default(),
+            sparse_tiles: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_TILES").is_ok_and(|v| v == "1"),
             exact_holds: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_HOLDS").is_ok_and(|v| v == "1"),
             cpu_sink: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_SINK").is_ok_and(|v| v == "1"),
             frame_times,
@@ -1031,7 +1039,7 @@ impl<'a> Cx<'a> {
         }
         let first = *ks.first()?;
         let frame = *ks.last()?;
-        let carry = before.filter(|b| b.certified_job == Some(self.number));
+        let carry = before.filter(|b| b.proof == Some(Proof::Whole(self.number)));
         let reference = carry.map_or(first, |b| b.frame);
         if !crate::cert::Certifier::holds_batch(self.job, reference, ks) || !self.can_hold() {
             return None;
@@ -1051,7 +1059,7 @@ impl<'a> Cx<'a> {
         }
         let shared = ks.len() - usize::from(carry.is_none());
         log::debug!(target: "effectcraft_export", "certified CPU hold: reference={reference} first={first} last={frame} shared={shared}");
-        Some(Last { frame, certified_job: Some(self.number), key: None, picture, files: None })
+        Some(Last { frame, proof: Some(Proof::Whole(self.number)), key: None, picture, files: None })
     }
 
     /// Output frames `ks`, `w` × `h`, drawn only where they share little with the frame before
@@ -1076,7 +1084,7 @@ impl<'a> Cx<'a> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
-            .filter(|l| ks.first().is_some_and(|&first| l.frame.checked_add(1) == Some(first)));
+            .filter(|l| !matches!(l.proof, Some(Proof::Tiles(..))) && ks.first().is_some_and(|&first| l.frame.checked_add(1) == Some(first)));
         let plain = self.part_renderer(comp, w, h);
         if held.certify
             && channels == Channels::Rgb
@@ -1207,7 +1215,7 @@ impl<'a> Cx<'a> {
             out.extend(run.iter().filter_map(|_| last.clone()));
         }
         if let (Some(picture), Some(frame), Some((key, _))) = (last, ks.last(), runs.last()) {
-            *held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Last { frame: *frame, certified_job: None, key: *key, picture, files });
+            *held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Last { frame: *frame, proof: None, key: *key, picture, files });
         }
         out
     }
@@ -1768,7 +1776,7 @@ impl<'a> Cx<'a> {
                     return Ok(());
                 }
             }
-            last = Some(Last { picture, key, frame: end, files: None, certified_job: None });
+            last = Some(Last { picture, key, frame: end, files: None, proof: None });
         }
         *held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = last;
         Ok(())
@@ -1877,7 +1885,7 @@ impl<'a> Cx<'a> {
         let carry = {
             let last = held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             last.as_ref()
-                .filter(|b| b.certified_job == Some(self.number) && b.frame.checked_add(1) == Some(first))
+                .filter(|b| b.proof == Some(Proof::Whole(self.number)) && b.frame.checked_add(1) == Some(first))
                 .filter(|b| matches!(b.picture.as_ref(), Pixels::Yuv420(mode, Frame420::Bits8(p)) if *mode == to && p.fits(w, h)))
                 .map(|b| (b.frame, Arc::clone(&b.picture)))
         };
@@ -1908,7 +1916,7 @@ impl<'a> Cx<'a> {
             return None;
         }
         let out = batch.slots.iter().map(|&i| pictures.get(i).cloned()).collect::<Option<Vec<_>>>()?;
-        let last = Last { frame, certified_job: Some(self.number), key: None, picture: Arc::clone(out.last()?), files: None };
+        let last = Last { frame, proof: Some(Proof::Whole(self.number)), key: None, picture: Arc::clone(out.last()?), files: None };
         *held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(last);
         Some(out)
     }
@@ -2007,6 +2015,12 @@ impl<'a> Cx<'a> {
         {
             return pictures;
         }
+        if self.sparse_tiles
+            && !packed
+            && let Some(pictures) = self.timed(Stage::Render, || self.tile_gop(comp, &ks, (channels, w, h), input))
+        {
+            return pictures;
+        }
         if !self.exact_holds
             && !packed
             && ks.len() > 1
@@ -2056,12 +2070,24 @@ impl<'a> Cx<'a> {
         (channels, w, h): (Channels, u32, u32),
         input: Input,
     ) -> Vec<Arc<Pixels>> {
+        if self.sparse_tiles {
+            // Consume a tile reference even on refusal. Generic key-based
+            // patching cannot verify the previous uniform-cell partition.
+            let tail = held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take_if(|b| matches!(b.proof, Some(Proof::Tiles(..))));
+            if let Some((mode, out)) = self.timed(Stage::Render, || self.tile_movie(comp, &ks, tail, (channels, w, h), input)) {
+                if let Some((&frame, picture)) = ks.last().zip(out.last()) {
+                    let last = Last { frame, proof: Some(Proof::Tiles(self.number, mode)), key: None, picture: Arc::clone(picture), files: None };
+                    *held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(last);
+                }
+                return out;
+            }
+        }
         // The generic partial-draw fallback also consumes this tail. Never
         // let it patch or carry a certified reference from another conversion.
         if self.exact_holds || held.certify {
             let mut last = held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(b) = last.as_ref()
-                && let Some(job) = b.certified_job
+                && let Some(Proof::Whole(job)) = b.proof
             {
                 let compatible = match (input, b.picture.as_ref()) {
                     (Input::Yuv420(to), Pixels::Yuv420(mode, planes)) => to == *mode && planes.fits(w, h),

@@ -16,6 +16,11 @@ impl VideoAdapter {
         if !(1..=128).contains(&points.len()) {
             return Err("VT rate v1 needs 1 to 128 calibration points".into());
         }
+        // An unguarded row can match any frame count. Do not let it silently
+        // replace a calibrated offline row when the export duration changes.
+        if points.iter().any(Point::offline) && points.iter().any(|p| !p.offline()) {
+            return Err("offline VT calibration requires a maximum frame QP on every row".into());
+        }
         let mut adapter = Self::at(VideoProvider::VideoToolbox, program)?;
         adapter.vt_points = Some(points);
         Ok(adapter)
@@ -33,7 +38,15 @@ fn select<'a>(points: &'a [Point], r: &HardwareRequest) -> Result<&'a Point, Har
         HardwareCodec::Av1 => return Err(HardwareRefusal::Declined("VT rate v1 has no AV1".into())),
     };
     let mut candidates = points.iter().filter(|p| {
-        p.project_quality == r.quality && p.bit_depth == r.bit_depth && p.frames.is_none_or(|n| n == r.frames) && p.codec == codec && p.width == r.width && p.height == r.height && p.rate == r.rate && p.keyint == r.keyint && p.fallback_kbps == r.bitrate_kbps
+        p.project_quality == r.quality
+            && p.bit_depth == r.bit_depth
+            && p.frames.is_none_or(|n| n == r.frames)
+            && p.codec == codec
+            && p.width == r.width
+            && p.height == r.height
+            && p.rate == r.rate
+            && p.keyint == r.keyint
+            && p.fallback_kbps == r.bitrate_kbps
     });
     let Some(point) = candidates.next() else {
         return Err(HardwareRefusal::Declined(format!(
@@ -79,7 +92,14 @@ impl VideoHelperEncoder {
         // Only validated operator settings appear here. A guard is a request,
         // never a claim about delivered bytes before the final flush.
         let plan = argument.trim_start_matches("--vt-rate-v1=");
-        let description = format!("VideoToolbox (hardware and VT rate v1 settings reported by helper, prepared {plan})");
+        let description = if point.offline() {
+            format!(
+                "VideoToolbox (offline rate trial, project quality {:?}, fallback {} kbps, helper confirmed RealTime=false, PrioritizeEncodingSpeedOverQuality=false, prepared {plan})",
+                r.quality, r.bitrate_kbps
+            )
+        } else {
+            format!("VideoToolbox (hardware and VT rate v1 settings reported by helper, prepared {plan})")
+        };
         Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality, guard: None })
     }
 }
@@ -144,6 +164,36 @@ mod tests {
         ] {
             assert!(select(points, &changed).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn offline_average_never_replaces_a_different_project_intent() -> Result<(), String> {
+        let mut row = calibration();
+        row.as_object_mut().unwrap().remove("vt_quality_permille");
+        row["project_quality"] = json!(70);
+        row["frames"] = json!(60);
+        row["match_video_bytes"] = json!(3_003_000);
+        row["bitrate_kbps"] = json!(18000);
+        row["max_kbps"] = json!(54000);
+        row["max_frame_qp"] = json!(24);
+        assert!(adapter(json!([row, calibration()])).is_err());
+        let exact = adapter(json!([row]))?;
+        let points = exact.vt_points.as_deref().ok_or("no points")?;
+        let r = HardwareRequest { quality: Some(70), ..request() };
+        let arg = select(points, &r).map_err(|why| format!("{why:?}"))?.argument()?;
+        assert!(arg.contains("\"bitrate_kbps\":18000"));
+        assert!(!arg.contains("project_quality") && !arg.contains("fallback_kbps"));
+        for changed in [
+            HardwareRequest { frames: 59, ..r },
+            HardwareRequest { bitrate_kbps: 18000, ..r },
+            HardwareRequest { quality: Some(71), ..r },
+            HardwareRequest { quality: None, ..r },
+        ] {
+            assert!(select(points, &changed).is_err());
+        }
+        let duplicate = adapter(json!([row, row]))?;
+        assert!(select(duplicate.vt_points.as_deref().ok_or("no points")?, &r).is_err());
         Ok(())
     }
 

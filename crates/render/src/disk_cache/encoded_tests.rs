@@ -43,6 +43,35 @@ fn a_fresh_segment_replaces_a_stale_one_without_a_prior_get() {
 }
 
 #[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn buffered_proofs_follow_the_opened_sources_through_replacement_reload_and_purge() {
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path().join("cache"), 1 << 20).unwrap();
+    let file = dir.path().join("source");
+    let path = file.to_str().unwrap();
+    fs::write(path, b"old").unwrap();
+    store(&dc, 1, 1, &source(path));
+    let read = || dc.get_encoded_with_sources(1, dc.encoded_bytes(1).unwrap(), 1, 1024).unwrap();
+    let (old, proof) = read();
+    assert_eq!(old, unit(1));
+    assert!(proof.unchanged(&dc));
+    fs::write(path, b"longer").unwrap();
+    store(&dc, 1, 2, &source(path));
+    let (_, current) = read();
+    assert!(!proof.unchanged(&dc));
+    dc.drop_files(["unrelated"]);
+    assert!(current.unchanged(&dc));
+    dc.drop_files([path]);
+    assert!(!current.unchanged(&dc));
+    dc.flush();
+    store(&dc, 1, 3, &ReadFiles::default());
+    let (_, empty) = read();
+    assert!(empty.unchanged(&dc));
+    let _ = dc.clear();
+    assert!(!empty.unchanged(&dc));
+}
+
+#[test]
 fn a_valid_segment_under_another_key_is_a_miss() {
     let dir = tempfile::tempdir().unwrap();
     let dc = DiskCache::open(dir.path(), 1 << 20).unwrap();

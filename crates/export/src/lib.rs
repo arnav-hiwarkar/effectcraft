@@ -199,9 +199,8 @@ pub struct JobOptions<'a> {
     pub cache_budget: Option<usize>,
     /// Where the job keeps what it encodes, and finds what earlier jobs did: frames and groups of
     /// frames whose pictures and output settings are the same are taken from there. Used by
-    /// strict jobs that write files. [`export`] and [`export_async`] allow closed groups
-    /// to come from separate rate-control histories, so edits can change quality and size
-    /// relative to a fresh encode. Use [`export_continuous_async`] to retain a single history.
+    /// strict jobs that write files. [`export`] and [`export_async`] reuse rate-controlled
+    /// streams only as a whole. An edit that changes a picture invalidates that history.
     /// See [`RenderTiming::reused_frames`].
     pub kept: Option<&'a effectcraft_render::disk_cache::DiskCache>,
     /// Most bytes a strict job with a [`Sink`] may hold before its module succeeds, counting
@@ -308,14 +307,21 @@ pub fn export(job: &Job, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<
 /// ([`effectcraft_render::passes`]); otherwise it never waits and frames render in parallel
 /// batches as in [`export`].
 pub async fn export_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
-    export_with_policy(job, progress, kept::RateReuse::Groups, false, |_| {}).await
+    export_continuous_async(job, progress).await
 }
 
-/// As [`export_async`], with one continuous rate-control history for each movie.
+/// Explicit form of [`export_async`], with one continuous rate-control history for each movie.
 /// A rated video is taken whole or encoded from the beginning. Independently
 /// encoded frames and constant-quality groups can still be reused after edits.
 pub async fn export_continuous_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
     export_with_policy(job, progress, kept::RateReuse::Whole, false, |_| {}).await
+}
+
+/// Legacy comparison mode. Splice closed groups even across different rate-control
+/// histories. After edits this can change decoded pictures, quality and size relative
+/// to a fresh export. Use [`export`] for repeatable output.
+pub fn export_spliced(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
+    effectcraft_render::passes::block_on(export_with_policy(job, progress, kept::RateReuse::Groups, false, |_| {}))
 }
 
 /// As [`export_continuous_async`], but each keyframe interval of an H.264 or rate-controlled

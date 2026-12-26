@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::history::{MAX_FILE, MAX_LIST, MAX_PACKET, MAX_PACKETS};
-use super::{CHECKSUM_SEED, DiskCache, EncodedPacket, EntryFiles, Kind, checksum, checksum_extend, encoded_read};
+use super::{CHECKSUM_SEED, DiskCache, EncodedPacket, EncodedUnit, EntryFiles, Kind, checksum, checksum_extend, encoded_read};
 
 const RECORD: usize = 13;
 
@@ -25,6 +25,12 @@ pub struct Sources {
 }
 
 impl Sources {
+    /// Budget the entries and paths retained by a buffered replay. The caller
+    /// separately bounds the number of snapshots and their fixed overhead.
+    pub fn list_bytes(&self) -> usize {
+        self.files.files().iter().map(|file| std::mem::size_of_val(file) + file.path.len()).sum()
+    }
+
     pub fn unchanged(&self, cache: &DiskCache) -> bool {
         self.files.unchanged(None) && !cache.made_of_dropped(&self.files, &self.drops) && cache.replay_generation() == Some(self.generation)
     }
@@ -86,6 +92,17 @@ fn index(mut reader: impl Read, bytes: usize, count: usize, stop: Option<&Atomic
 }
 
 impl DiskCache {
+    /// One-pass buffered read with evidence for the final publication check.
+    /// Reopening the same key later could observe a replacement entry's files.
+    pub fn get_encoded_with_sources(&self, key: u128, max_file: u64, packets: usize, max_payload: usize) -> Option<(EncodedUnit, Sources)> {
+        let generation = self.replay_generation()?;
+        let (unit, files, since) = self.read_encoded_with_limits(key, max_file, packets, max_payload)?;
+        if self.replay_generation()? != generation {
+            return None;
+        }
+        Some((unit, Sources { files, generation, drops: (since, Vec::new()) }))
+    }
+
     // Purging invalidates the whole history even when there are no sources.
     // Coordinate the snapshot with the same queue lock used by clear().
     fn replay_generation(&self) -> Option<u64> {
@@ -131,7 +148,21 @@ impl DiskCache {
     }
 }
 
+impl Record {
+    fn timing(&self) -> (bool, i32, u32) {
+        let [_, _, _, _, key, a, b, c, d, e, f, g, h] = self.header;
+        (key == 1, i32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h]))
+    }
+}
+
 impl HistoryReader {
+    /// Sync flag, composition offset and input count for each remaining packet.
+    /// Preflight a splice without reading payloads again. Packet delivery checks
+    /// that the header still matches the one indexed here.
+    pub fn timings(&self) -> impl ExactSizeIterator<Item = (bool, i32, u32)> + '_ {
+        self.records.as_slice().iter().map(Record::timing)
+    }
+
     /// Consume exactly one verified packet. A borrowed result cannot outlive
     /// the reusable buffer or be kept across the next call.
     pub fn packet(&mut self) -> io::Result<&EncodedPacket> {
@@ -150,9 +181,7 @@ impl HistoryReader {
         if checksum(&packet.data) != record.sum {
             return Err(invalid());
         }
-        packet.key = header[4] == 1;
-        packet.offset = i32::from_le_bytes(header[5..9].try_into().map_err(|_| invalid())?);
-        packet.after = u32::from_le_bytes(header[9..13].try_into().map_err(|_| invalid())?);
+        (packet.key, packet.offset, packet.after) = record.timing();
         let _ = self.records.next();
         Ok(packet)
     }

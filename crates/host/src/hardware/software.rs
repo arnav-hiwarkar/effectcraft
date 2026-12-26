@@ -131,7 +131,7 @@ impl Software {
         let description = format!(
             "{} (installed software encoder, sha256 {} {verified}), {} kbps requested, trial of {frames} frames passed{timing}{earlier}",
             self.name(),
-            &hex(&sha256)[..16],
+            hex(&sha256),
             request.target_kbps,
         );
         Ok(Box::new(Job { stream, config, stop, description, den: i64::from(request.fps_den), samples, groups, rejected: false }))
@@ -151,9 +151,7 @@ impl Software {
             Failure::Late => HardwareRefusal::Declined("its trial timed out".into()),
             Failure::Io(e) => HardwareRefusal::Declined(format!("its trial failed: {e}")),
         };
-        let reordered = whole.provider == Provider::KvazaarHevcB8;
-        let keyint = if reordered { TRIAL_KEYINT + 1 } else { whole.keyint.min(TRIAL_KEYINT) };
-        let request = Request { frames: keyint + 2, keyint, ..whole };
+        let request = trial_request(whole);
         let limits = Limits { stop, by: Some(by) };
         let mut stream = Stream::start(request, self.program.clone(), sha256).map_err(|e| declined(format!("could not start: {e}")))?;
         let luma = (request.width * request.height) as usize;
@@ -168,49 +166,66 @@ impl Software {
             packets.extend(stream.ready().map_err(failed)?);
         }
         packets.extend(stream.finish(limits).map_err(failed)?);
-        let mut samples = Samples::new(request.provider);
-        let first = packets.first().ok_or_else(|| declined("its trial gave no pictures".into()))?;
-        samples.convert(&first.bytes).map_err(declined)?;
-        let config = samples.configuration(&first.bytes, r).map_err(|e| declined(format!("its trial is not the requested video: {e}")))?;
-        let trial = HardwareRequest { frames: u64::from(request.frames), keyint, ..*r };
-        let mut clock = reordered.then(|| HevcOrder::new(&trial, &config)).transpose().map_err(declined)?;
-        let mut last_key = 0;
-        for packet in &packets {
-            let (data, key) = samples.convert(&packet.bytes).map_err(declined)?;
-            if let Some(order) = &mut clock {
-                order.packet(data).map_err(declined)?;
-            }
-            if key {
-                last_key = packet.index;
-            } else if packet.index - last_key >= keyint {
-                return Err(declined("this build does not keep the requested key frame distance".into()));
-            }
-        }
-        let groups = if let Some(order) = clock {
-            order.complete().map_err(declined)?;
-            // A closed encoder may count the IDR separately from the predicted
-            // pictures. Require that same convention throughout the real movie.
-            let extra = last_key.checked_sub(request.period()).filter(|&n| n <= 1);
-            let Some(extra) = extra.filter(|_| order.saw_reordered_b()) else {
-                return Err(declined("the trial did not show reordered B pictures and a closed IDR boundary".into()));
-            };
-            let interval = whole.period() + extra;
-            let movie = HardwareRequest { keyint: interval, ..*r };
-            Some(BGroups { order: HevcOrder::new(&movie, &config).map_err(declined)?, interval })
-        } else {
-            None
-        };
-        // Keep the trial parameter sets so even the first real IDR must
-        // describe exactly the configuration used to create the track.
-        Ok(Trial { config, frames: packets.len(), samples, groups })
+        Trial::from_packets(request, &packets, r).map_err(declined)
     }
 }
 
+fn trial_request(whole: Request) -> Request {
+    // For a single group there is no second key deadline to probe. Keep
+    // the real period and exercise an inter picture if the movie has one.
+    if matches!(whole.provider, Provider::AomAv1Realtime8 | Provider::KvazaarHevcFast) && whole.frames <= whole.keyint {
+        return Request { frames: whole.frames.min(2), ..whole };
+    }
+    // A B trial always needs one full reordered group and the next IDR.
+    let keyint = if whole.provider == Provider::KvazaarHevcB8 { TRIAL_KEYINT + 1 } else { whole.keyint.min(TRIAL_KEYINT) };
+    Request { frames: keyint + 2, keyint, ..whole }
+}
+
+/// The live session must keep the trial's parameter sets. Kvazaar's sets are
+/// stripped before muxing, so the export cannot compare them with hvcC later.
 struct Trial {
     config: Vec<u8>,
     frames: usize,
     samples: Samples,
     groups: Option<BGroups>,
+}
+
+impl Trial {
+    fn from_packets(request: Request, packets: &[Packet], r: &HardwareRequest) -> Result<Self, String> {
+        let mut samples = Samples::new(request.provider);
+        let mut last_key = 0;
+        for (i, packet) in packets.iter().enumerate() {
+            let (_, key) = samples.convert(&packet.bytes)?;
+            if key {
+                last_key = i;
+            } else if i - last_key >= request.keyint as usize {
+                return Err("this build does not keep the requested key frame distance".into());
+            }
+        }
+        let first = packets.first().ok_or("its trial gave no pictures")?;
+        let config = samples.configuration(&first.bytes, r).map_err(|e| format!("its trial is not the requested video: {e}"))?;
+        let groups = if request.provider == Provider::KvazaarHevcB8 {
+            let trial = HardwareRequest { frames: u64::from(request.frames), keyint: request.keyint, ..*r };
+            let mut order = HevcOrder::new(&trial, &config)?;
+            for packet in packets {
+                let (data, _) = samples.convert(&packet.bytes)?;
+                order.packet(data)?;
+            }
+            order.complete()?;
+            // A closed encoder may count the IDR separately from the predicted
+            // pictures. Require that same convention throughout the real movie.
+            let extra = (last_key as u32).checked_sub(request.period()).filter(|&n| n <= 1);
+            let Some(extra) = extra.filter(|_| order.saw_reordered_b()) else {
+                return Err("the trial did not show reordered B pictures and a closed IDR boundary".into());
+            };
+            let interval = Request { keyint: r.keyint, ..request }.period() + extra;
+            let movie = HardwareRequest { keyint: interval, ..*r };
+            Some(BGroups { order: HevcOrder::new(&movie, &config)?, interval })
+        } else {
+            None
+        };
+        Ok(Self { config, frames: packets.len(), samples, groups })
+    }
 }
 
 struct BGroups {
@@ -528,6 +543,22 @@ mod tests {
     }
 
     #[test]
+    fn trial_crosses_a_second_key_only_when_the_movie_needs_it() {
+        for (api, codec) in [("aom-av1", HardwareCodec::Av1), ("kvazaar", HardwareCodec::Hevc)] {
+            let encoder = Software::parse(api, "/opt/enc").unwrap().unwrap();
+            let whole = encoder.request(&request(codec)).unwrap();
+            let single = Request { frames: 1, ..whole };
+            assert_eq!(trial_request(single), single);
+            let group = Request { frames: whole.keyint, ..whole };
+            let short = trial_request(group);
+            assert_eq!(short.keyint, whole.keyint);
+            assert!(short.frames > 1 && short.frames < group.frames);
+            let long = trial_request(Request { frames: group.frames + 1, ..whole });
+            assert!(long.frames > long.keyint && long.frames < group.frames);
+        }
+    }
+
+    #[test]
     fn what_a_recipe_cannot_say_is_declined_and_not_dropped() {
         let encoder = |api| Software::parse(api, "/opt/enc").expect("an encoder").expect("a program");
         assert!(encoder("svt-av1").request(&request(HardwareCodec::Av1)).is_ok());
@@ -581,9 +612,15 @@ mod tests {
             (config.general_profile_idc, config.general_level_idc, config.general_constraint_indicator_flags)
         );
         // A set that changes in the middle of the movie would need a second sample description.
-        let mut changed = first;
+        let mut changed = first.clone();
         let last = changed.iter().position(|&b| b == 0x44).expect("a PPS") + 2;
         changed[last] ^= 0x10;
         assert!(samples.convert(&changed).is_err());
+
+        // The very first live IDR may already disagree with the separate trial process.
+        let encoder = Software::parse("kvazaar", "/opt/kvazaar").unwrap().unwrap();
+        let packet = Packet { index: 0, grid_pts: 0, picture: effectcraft_software::Picture::HevcIdr, bytes: first };
+        let mut trial = Trial::from_packets(encoder.request(&r).unwrap(), &[packet], &r).unwrap();
+        assert!(trial.samples.convert(&changed).is_err());
     }
 }

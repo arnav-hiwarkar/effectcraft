@@ -934,6 +934,7 @@ pub(crate) fn device_descriptor(required_limits: wgpu::Limits) -> wgpu::DeviceDe
 /// ticket, even if nothing ever polls the device again.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct QueuedMap {
+    pub(crate) owner: Arc<crate::readback::Readbacks>,
     buffer: wgpu::Buffer,
     mapping: Arc<crate::readback::Mapping>,
     ticket: crate::readback::Ticket,
@@ -946,7 +947,7 @@ impl Drop for QueuedMap {
         if self.ticket.active() {
             self.ticket.clone().complete(Err("GPU readback cancelled".into()));
         }
-        self.mapping.unmap(|| self.buffer.unmap());
+        let _ = self.owner.driver_call(|| self.mapping.unmap(|| self.buffer.unmap()));
     }
 }
 
@@ -1427,17 +1428,27 @@ impl GpuContext {
             })?;
             // Install the drop guard before run_device checks for concurrent retirement.
             let mapping = map_for_read(buffer, ticket.clone(), |_, _| Ok(Vec::new()));
-            Ok(QueuedMap { buffer: buffer.clone(), mapping, ticket, rx })
+            Ok(QueuedMap { owner: self.readbacks.clone(), buffer: buffer.clone(), mapping, ticket, rx })
         })?
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn read_queued<R>(&self, map: QueuedMap, read: impl FnOnce(&[u8]) -> Result<R, String>) -> Result<R, String> {
+        let view = self.queued_view(&map)?;
+        let result = read(&view);
+        drop(view);
+        drop(map);
+        // An unmap failure retires the context before this buffer can return.
+        self.check_health()?;
+        result
+    }
+
+    /// The view must drop before its owning QueuedMap unmaps the buffer.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn queued_view(&self, map: &QueuedMap) -> Result<wgpu::BufferView, String> {
         map.ticket.begin_wait();
         self.wait_mapped(&map.rx)??;
-        self.check_health()?;
-        let view = map.buffer.get_mapped_range(..).map_err(|e| format!("GPU mapped range: {e}"))?;
-        read(&view)
+        self.readbacks.run_device(|| map.buffer.get_mapped_range(..))?.map_err(|e| format!("GPU mapped range: {e}"))
     }
 
     #[cfg(target_arch = "wasm32")]

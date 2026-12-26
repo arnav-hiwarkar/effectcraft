@@ -77,6 +77,18 @@ mod helper {
         failed: bool,
     }
 
+    impl Job {
+        // Sent only after confirm() has checked the entire prepared or drained session.
+        fn receipt(&self) -> Value {
+            let mut receipt = self.config.receipt();
+            if let Some(guard) = self.guard {
+                receipt["frames"] = json!(guard.frames);
+                receipt["match_video_bytes"] = json!(guard.bytes);
+            }
+            receipt
+        }
+    }
+
     /// The code and message of an `error` reply.
     type Refusal = (&'static str, String);
 
@@ -141,12 +153,7 @@ mod helper {
                             if let Target::QualityPermille(q) = new.config.target {
                                 reply["vt_quality_permille"] = json!(q);
                             }
-                            let mut receipt = new.config.receipt();
-                            if let Some(guard) = new.guard {
-                                receipt["frames"] = json!(guard.frames);
-                                receipt["match_video_bytes"] = json!(guard.bytes);
-                            }
-                            reply["vt_rate_v1"] = receipt;
+                            reply["vt_rate_v1"] = new.receipt();
                             say(&reply)?;
                             job = Some(new);
                         }
@@ -169,7 +176,11 @@ mod helper {
                         Ok(packets) => {
                             say(&json!({"op": "encode.packets", "job": id, "frame": frame, "packets": packets}))?;
                             if frame.is_none() {
-                                say(&json!({"op": "encode.flushed", "job": id, "vt_frames": job.frames, "vt_video_bytes": job.video_bytes}))?;
+                                let mut reply = json!({"op": "encode.flushed", "job": id, "vt_frames": job.frames, "vt_video_bytes": job.video_bytes});
+                                if job.config.max_frame_qp.is_some() {
+                                    reply["vt_rate_v1"] = job.receipt();
+                                }
+                                say(&reply)?;
                             }
                         }
                         Err((code, message)) => {
@@ -331,6 +342,9 @@ mod helper {
 
     fn flush(job: &mut Job, file: &mut File, r: &Value) -> Result<Vec<Value>, Refusal> {
         job.ready.extend(job.encoder.flush().map_err(encoder_error)?);
+        if job.config.max_frame_qp.is_some() {
+            job.encoder.confirm().map_err(encoder_error)?;
+        }
         let written = write(job, file, region(&r["out"]).map_err(encoder_error)?)?;
         if !job.ready.is_empty() {
             return Err(("packet_too_large", "the last compressed frames do not fit".into()));

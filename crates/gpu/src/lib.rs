@@ -433,6 +433,18 @@ impl Accelerator for Gpu {
         self.start_planes(r, comp, t, bg, yuv::Conversion::Main10)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn comp_frame_surface(
+        &self,
+        r: &Renderer,
+        comp: ItemId,
+        t: Tick,
+        bg: [f32; 3],
+        format: effectcraft_raster::yuv::surface::Format,
+    ) -> Option<Pending420<'_, effectcraft_render::SurfaceLease>> {
+        self.start_surface(r, comp, t, bg, format)
+    }
+
     fn supports_effect(&self, id: &str) -> bool {
         self.ctx.check_health().is_ok() && self.ctx.can_readback() && effects::supports(id)
     }

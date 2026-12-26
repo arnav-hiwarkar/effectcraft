@@ -15,6 +15,8 @@ use crate::walk;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod lease;
+#[cfg(not(target_arch = "wasm32"))]
+mod surface;
 
 mod traffic;
 use traffic::PackedTraffic;
@@ -22,7 +24,9 @@ use traffic::PackedTraffic;
 pub(crate) struct YuvPipe {
     bgl: wgpu::BindGroupLayout,
     pipe: wgpu::ComputePipeline,
-    pool: Mutex<Pool>,
+    #[cfg(not(target_arch = "wasm32"))]
+    surface: std::sync::OnceLock<Result<wgpu::ComputePipeline, String>>,
+    pool: Arc<Mutex<Pool>>,
     traffic: Mutex<PackedTraffic>,
 }
 
@@ -67,7 +71,14 @@ impl YuvPipe {
                 compilation_options: Default::default(),
                 cache: None,
             });
-            YuvPipe { bgl, pipe, pool: Mutex::default(), traffic: Mutex::default() }
+            YuvPipe {
+                bgl,
+                pipe,
+                #[cfg(not(target_arch = "wasm32"))]
+                surface: Default::default(),
+                pool: Arc::default(),
+                traffic: Mutex::default(),
+            }
         })
     }
 }
@@ -171,6 +182,8 @@ enum Target {
     Staged,
     Direct,
     #[cfg(not(target_arch = "wasm32"))]
+    Surface,
+    #[cfg(not(target_arch = "wasm32"))]
     Compute(u64),
 }
 
@@ -189,6 +202,8 @@ impl Target {
             Self::Staged => Usage::STORAGE | Usage::COPY_SRC,
             Self::Direct => Usage::STORAGE | Usage::MAP_READ,
             #[cfg(not(target_arch = "wasm32"))]
+            Self::Surface => Usage::STORAGE | Usage::MAP_READ,
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Compute(_) => Usage::STORAGE,
         }
     }
@@ -197,6 +212,8 @@ impl Target {
         let extra = match self {
             Self::Staged => size,
             Self::Direct => 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Surface => 0,
             #[cfg(not(target_arch = "wasm32"))]
             Self::Compute(result) => result,
         };
@@ -278,25 +295,31 @@ impl Pool {
     }
 }
 
-struct Slot<'a> {
-    pool: &'a Mutex<Pool>,
+struct Slot {
+    pool: Arc<Mutex<Pool>>,
     pin: Arc<()>,
     generation: u64,
     overflow: bool,
 }
 
-impl<'a> Slot<'a> {
+impl Slot {
     #[cfg(test)]
-    fn reserve(owner: &'a Mutex<Pool>, size: u64) -> Option<(Self, Option<Buffers>)> {
+    fn reserve(owner: &Arc<Mutex<Pool>>, size: u64) -> Option<(Self, Option<Buffers>)> {
         Self::reserve_for(owner, size, Target::Staged, false)
     }
 
     // Charge the private consumer result until delivery, or staging for a host read.
-    fn reserve_for(owner: &'a Mutex<Pool>, size: u64, target: Target, allow_overflow: bool) -> Option<(Self, Option<Buffers>)> {
+    fn reserve_for(owner: &Arc<Mutex<Pool>>, size: u64, target: Target, allow_overflow: bool) -> Option<(Self, Option<Buffers>)> {
         let mut pool = owner.lock().ok()?;
         pool.busy.retain(|(pin, _)| pin.strong_count() != 0);
         let bytes = target.charge(size)?;
         if bytes > POOL_BYTES - pool.busy_bytes() {
+            return None;
+        }
+        // A completed encoder mapping can outlive this batch. Leave a
+        // regular slot and the overflow available for planar fallback.
+        #[cfg(not(target_arch = "wasm32"))]
+        if target == Target::Surface && (pool.busy.len() >= SLOTS - 1 || bytes > POOL_BYTES / (SLOTS as u64 + 1)) {
             return None;
         }
         let overflow = pool.busy.len() >= SLOTS;
@@ -315,7 +338,7 @@ impl<'a> Slot<'a> {
         } else {
             pool.busy.push(charge);
         }
-        Some((Self { pool: owner, pin, generation: pool.generation, overflow }, cached))
+        Some((Self { pool: Arc::clone(owner), pin, generation: pool.generation, overflow }, cached))
     }
 
     fn recycle(self, buffers: Buffers) -> bool {
@@ -356,7 +379,7 @@ pub(crate) struct Pending<'a> {
     // buffers and reader credit. The queue holds its own completion pin.
     map: crate::context::QueuedMap,
     buffers: Buffers,
-    slot: Slot<'a>,
+    slot: Slot,
     layout: Layout,
 }
 
@@ -444,7 +467,7 @@ fn parameters(layout: Layout, bg: [f32; 3], conversion: Conversion) -> [u8; 32] 
     params
 }
 
-fn record<'e>(e: &'e mut Enc<'_>, yp: &YuvPipe, img: &GpuImage, layout: Layout, output: &Output) -> &'e mut wgpu::CommandEncoder {
+fn record<'e>(e: &'e mut Enc<'_>, yp: &YuvPipe, img: &GpuImage, layout: Layout, output: &Output, pipeline: &wgpu::ComputePipeline) -> &'e mut wgpu::CommandEncoder {
     let g = e.g;
     let view = img.texture.create_view(&Default::default());
     let group = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -459,7 +482,7 @@ fn record<'e>(e: &'e mut Enc<'_>, yp: &YuvPipe, img: &GpuImage, layout: Layout, 
     let enc = e.record_pair(img);
     {
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("yuv420"), timestamp_writes: None });
-        pass.set_pipeline(&yp.pipe);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &group, &[]);
         let (x, y) = layout.groups();
         pass.dispatch_workgroups(x, y, 1);
@@ -481,13 +504,29 @@ pub(crate) fn start<'a>(
     conversion: Conversion,
     render: impl FnOnce(&mut Enc<'a>) -> Option<GpuImage>,
 ) -> Option<Pending<'a>> {
+    let target = Target::movie(&e.g.device);
+    start_for(e, yp, (w, h), bg, conversion, (target, &yp.pipe), render)
+}
+
+fn start_for<'a>(
+    e: &mut Enc<'a>,
+    yp: &'a YuvPipe,
+    (w, h): (u32, u32),
+    bg: [f32; 3],
+    conversion: Conversion,
+    (target, pipeline): (Target, &wgpu::ComputePipeline),
+    render: impl FnOnce(&mut Enc<'a>) -> Option<GpuImage>,
+) -> Option<Pending<'a>> {
     let g = e.g;
     if !g.can_wait() {
         return None;
     }
     let layout = Layout::new(w, h, conversion.output(), &g.device.limits())?.movie();
-    let target = Target::movie(&g.device);
-    let size = layout.size();
+    let size = match target {
+        #[cfg(not(target_arch = "wasm32"))]
+        Target::Surface => layout.surface_bytes()?,
+        _ => layout.size(),
+    };
     let params = parameters(layout, bg, conversion);
     // Abandoned maps can leave the only fitting slot pinned until a poll.
     let (slot, cached) = Slot::reserve_for(&yp.pool, size, target, false).or_else(|| {
@@ -502,13 +541,13 @@ pub(crate) fn start<'a>(
     let buffers = Buffers::prepare(&g.device, size, params, cached, target)
         .map_err(|err| log::warn!(target: "effectcraft_gpu", "yuv420 buffers: {err}"))
         .ok()?;
-    let encoder = record(e, yp, &img, layout, &buffers.output);
+    let encoder = record(e, yp, &img, layout, &buffers.output, pipeline);
     if let Some(staging) = &buffers.staging {
         encoder.copy_buffer_to_buffer(&buffers.output.storage, 0, staging, 0, size);
     }
     e.submit();
     g.check_health().ok()?;
-    yp.submitted(layout, conversion, target);
+    yp.submitted(layout, conversion, target, size);
     // queue_map installs the queue pin independently of the map callback.
     // The reservation also stays live through the host reader's unmap.
     let map = g.queue_map(buffers.mapped_buffer(), Arc::clone(&slot.pin))
@@ -676,7 +715,7 @@ pub(crate) mod tests {
 
     #[test]
     fn abandoned_planes_stay_charged_until_queue_completion() {
-        let pool = std::sync::Mutex::new(super::Pool::default());
+        let pool = std::sync::Arc::new(std::sync::Mutex::new(super::Pool::default()));
         let layout = Layout::new(7680, 4320, Codes420::Ten.into(), &wgpu::Limits::default()).unwrap();
         let reserve = || super::Slot::reserve(&pool, layout.size());
         let (slot, _) = reserve().unwrap();
@@ -690,7 +729,7 @@ pub(crate) mod tests {
     #[test]
     fn overflow_cannot_escape_the_byte_cap_or_retire_on_map_cancellation() {
         use super::{POOL_BYTES, Pool, SLOTS, Slot, Target};
-        let pool = std::sync::Mutex::new(Pool::default());
+        let pool = std::sync::Arc::new(std::sync::Mutex::new(Pool::default()));
         let live: Vec<_> = (0..SLOTS).map(|_| Slot::reserve(&pool, 4096).unwrap().0).collect();
         let reserve = |size| Slot::reserve_for(&pool, size, Target::Direct, true);
         let room = POOL_BYTES - pool.lock().unwrap().bytes();

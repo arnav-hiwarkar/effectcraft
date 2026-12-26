@@ -3,7 +3,7 @@
 
 use craft_video::hevc::decode::dpb::PocState;
 
-use super::{HardwareCodec, HardwarePacket, HardwareRequest, Headers, Samples, picture};
+use super::{HardwareCodec, HardwarePacket, HardwareRequest, Headers, Readback, Samples, picture};
 
 /// One visible picture per sample, no leading pictures, POC zero at
 /// each IDR and unit increments in presentation order within each group.
@@ -50,7 +50,7 @@ impl HevcOrder {
     /// IDR, POC outside the group, or a timestamp before decoding.
     pub fn packet(&mut self, data: Vec<u8>) -> Result<HardwarePacket, String> {
         let key = picture(HardwareCodec::Hevc, &data)?;
-        let slice = self.headers.validate(&data, self.timing.taken != 0)?.ok_or("missing HEVC slice")?;
+        let slice = self.headers.parse(&data, &mut Readback::default(), None, self.timing.taken != 0)?.ok_or("missing HEVC slice")?;
         let Headers::Hevc { sps, .. } = &self.headers else { return Err("expected HEVC".into()) };
         let poc = self.poc.compute(&slice, sps.max_poc_lsb(), key);
         let ordinal = self.timing.taken;

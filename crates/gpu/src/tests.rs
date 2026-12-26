@@ -2340,6 +2340,33 @@ fn resident_effects_decline_incomplete_coverage() {
 }
 
 #[test]
+fn consecutive_cpu_effects_cross_once_and_keep_their_order() {
+    use effectcraft_render::FxTarget;
+    let Some(g) = gpu() else { return };
+    let mut e = crate::context::Enc::new(&g.ctx);
+    let src = g.ctx.upload_image(&Image::filled(17, 9, [0.25; 4])).unwrap();
+    let before = g.ctx.transfer_stats();
+    let mut fx = crate::effects::GpuFx::new(&mut e, src, [1.0, 2.0], 0.5, None);
+    fx.cpu(&mut |mut b| {
+        b.img.data[0][0] += 0.5;
+        b.offset[0] += 1.0;
+        b
+    });
+    fx.cpu(&mut |mut b| {
+        b.img.data[0][0] *= 0.5;
+        b.offset[1] += b.offset[0];
+        b
+    });
+    let (result, offset, scale) = fx.finish().unwrap();
+    let after = g.ctx.transfer_stats();
+    assert_eq!((after.readbacks - before.readbacks, after.uploads - before.uploads), (1, 1));
+    assert_eq!((offset, scale), ([2.0, 4.0], 0.5));
+    let mut want = Image::filled(17, 9, [0.25; 4]);
+    want.data[0][0] = 0.375;
+    assert_eq!(e.download(&result).unwrap(), want);
+}
+
+#[test]
 fn isolated_effects_decline_cpu_steps_without_download() {
     use effectcraft_render::FxTarget;
     let Some(g) = gpu() else { return };

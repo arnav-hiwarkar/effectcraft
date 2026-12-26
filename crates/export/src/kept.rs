@@ -123,7 +123,7 @@ impl<'a> Kept<'a> {
             return None;
         }
         Some(Kept {
-            rate_reuse: RateReuse::Groups,
+            rate_reuse: RateReuse::Whole,
             #[cfg(not(target_arch = "wasm32"))]
             revision,
             #[cfg(not(target_arch = "wasm32"))]
@@ -235,6 +235,13 @@ pub(crate) enum Grid {
     Cuts(u64),
 }
 
+/// The MP4 track has one edit for all its groups, including a singleton tail.
+#[derive(Clone, Copy)]
+struct TrackClock {
+    step: i64,
+    delay: i64,
+}
+
 /// How this encoder divides the output. The muxer's final track description can still change
 /// after encoding the first picture. This plan only describes the units we can try to reuse.
 #[derive(Clone, Copy)]
@@ -245,7 +252,7 @@ pub(crate) struct StreamPlan {
     total: u64,
     /// Each group has its own encoder and rate control ([`StreamPlan::even`]): the length of a
     /// frame in the track's timescale, to check the order of pictures by.
-    even: Option<i64>,
+    even: Option<TrackClock>,
 }
 
 impl StreamPlan {
@@ -273,8 +280,8 @@ impl StreamPlan {
 
     /// A bitrate movie whose groups each start their own rate control. What came before a group
     /// does not show in it, though it may hold reordered pictures.
-    pub fn even(keyint: u32, total: u64, step: i64) -> Self {
-        Self { grid: Grid::Every(keyint.into()), placed: false, per_frame: 1, total, even: Some(step) }
+    pub fn even(keyint: u32, total: u64, step: i64, delay: i64) -> Self {
+        Self { grid: Grid::Every(keyint.into()), placed: false, per_frame: 1, total, even: Some(TrackClock { step, delay }) }
     }
 
     fn reusable(self) -> bool {
@@ -533,7 +540,7 @@ pub(crate) struct Stream<'c, 'a> {
     placed: bool,
     whole: bool,
     /// [`StreamPlan::even`]
-    even: Option<i64>,
+    even: Option<TrackClock>,
     keys: OnceLock<StreamKeys>,
     open: Mutex<Open>,
 }
@@ -569,8 +576,10 @@ impl<'c, 'a> Stream<'c, 'a> {
                 h.write(b"single-rate-history-v1");
                 h.write_u64(total);
             }
-            if even.is_some() {
-                h.write(b"even-group-rate-v1");
+            if let Some(clock) = even {
+                h.write(b"even-group-rate-v2");
+                h.write(&clock.step.to_le_bytes());
+                h.write(&clock.delay.to_le_bytes());
             }
             // Older one-frame movies cached the sample before the track's reorder edit.
             if total == 1 && module.format == OutputFormat::H264 && module.h264_preset != H264Preset::Speed {
@@ -852,12 +861,19 @@ impl<'c, 'a> Stream<'c, 'a> {
 
     /// Recheck the size on the open handle and all dependencies on use.
     pub fn read(&self, read: Read) -> Option<EncodedUnit> {
-        let unit = self.kept.cache.get_encoded_with_limits(read.key, read.bytes, read.packets, MAX_PIECE)?;
         #[cfg(not(target_arch = "wasm32"))]
-        if self.kept.revision.as_ref().is_some_and(|r| !r.current()) {
-            return None;
+        {
+            let (unit, sources) = self.kept.cache.get_encoded_with_sources(read.key, read.bytes, read.packets, MAX_PIECE)?;
+            if !self.kept.replay_valid_revision() {
+                return None;
+            }
+            lock(&self.kept.segments).retain(sources)?;
+            Some(unit)
         }
-        Some(unit)
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.kept.cache.get_encoded_with_limits(read.key, read.bytes, read.packets, MAX_PIECE)
+        }
     }
 
     /// `n` frames were taken from an earlier export.

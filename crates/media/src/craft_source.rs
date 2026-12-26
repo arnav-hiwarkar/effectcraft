@@ -2553,6 +2553,8 @@ impl MediaSource for CraftMediaSource {
             if !want_draft
                 && let Some(frame) = state.hardware.frame(file, &*self.source, video_idx, target_idx, room, slots)?
             {
+                // A device can conceal damage that software shows, and no key on disk names it.
+                crate::reads::note_unrepeatable();
                 return Ok(frame);
             }
             // Software can use its entire cache allowance again.

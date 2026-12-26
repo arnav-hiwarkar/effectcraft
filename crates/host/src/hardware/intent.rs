@@ -51,6 +51,7 @@ impl Plan {
         let peak = match r.codec {
             HardwareCodec::H264 => average * 2,
             HardwareCodec::Hevc => (average * 5).div_ceil(2),
+            HardwareCodec::Av1 => return Err(invalid()),
         };
         Ok(Self { average, peak, vt, bytes, frames: r.frames })
     }
@@ -124,6 +125,11 @@ mod tests {
         }
         let fast = Plan::new(&HardwareRequest { rate: [60000, 1001], ..r }).unwrap();
         assert!(fast.bytes.abs_diff(base.bytes) <= 125 * 11);
+        // An installed AV1 encoder is a separate route. No hardware
+        // calibration can be inferred from its nominal bitrate.
+        for quality in [None, r.quality] {
+            assert!(Plan::new(&HardwareRequest { codec: HardwareCodec::Av1, quality, ..r }).is_err());
+        }
         let avc = HardwareRequest { codec: HardwareCodec::H264, ..r };
         assert!(Plan::new(&avc).is_err());
         let avc = HardwareRequest { quality: None, ..avc };

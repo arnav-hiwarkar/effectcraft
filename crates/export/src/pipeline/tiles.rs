@@ -1,0 +1,384 @@
+//! Exact CPU movie tiles for opaque, translated solid layers. A tile is a run
+//! of identical 2×2 cells in both axes, not an estimate from sampled pixels.
+
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use effectcraft_project::render_queue::Channels;
+use effectcraft_project::{BitDepth, Comp};
+use effectcraft_raster::Image;
+use effectcraft_raster::yuv::{Codes420, Frame420, Planes, Yuv420};
+
+use super::{Cx, Last, Proof};
+use crate::cert::{Card, cards};
+use crate::encode::{Input, Pixels};
+
+/// Byte-derived Ten and native Main10 have different rounding. Keep them
+/// separate even though both end up in low-aligned u16 planes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Bytes(Yuv420),
+    Main10(bool),
+}
+
+impl Mode {
+    fn new(depth: BitDepth, input: Input) -> Option<Self> {
+        match (depth, input) {
+            (BitDepth::Bpc8, Input::Yuv420(to)) if !to.dither => Some(Self::Bytes(to)),
+            (BitDepth::Bpc16 | BitDepth::Bpc32, Input::Main10 { share_with_gop }) => Some(Self::Main10(share_with_gop)),
+            _ => None,
+        }
+    }
+
+    fn accepts(self, pixels: &Pixels, w: u32, h: u32) -> bool {
+        match (self, pixels) {
+            (Self::Bytes(to), Pixels::Yuv420(mode, frame)) => {
+                to == *mode && (to.codes == Codes420::Ten) == matches!(frame, Frame420::Bits10(_)) && frame.fits(w, h)
+            }
+            (Self::Main10(false), Pixels::Yuv420(mode, Frame420::Bits10(p))) => *mode == Yuv420::from(Codes420::Ten) && p.fits(w, h),
+            (Self::Main10(true), Pixels::Hevc10(p)) => p.fits(w, h),
+            _ => false,
+        }
+    }
+}
+
+/// In chroma coordinates. An odd pixel edge splits one cell internally.
+/// Isolate that cell by inserting *both* neighbouring boundaries. Include
+/// the old edges too, or a vacated card could disappear inside a clean run.
+struct Grid {
+    x: Vec<usize>,
+    y: Vec<usize>,
+}
+
+impl Grid {
+    fn new(w: u32, h: u32, old: &[Card], now: &[Card]) -> Self {
+        let axis = |end: u32, edges: fn(&Card) -> [u32; 2]| {
+            let mut cuts = vec![0, end as usize / 2];
+            for edge in old.iter().chain(now).flat_map(edges) {
+                cuts.extend([(edge / 2) as usize, edge.div_ceil(2) as usize]);
+            }
+            cuts.sort_unstable();
+            cuts.dedup();
+            cuts
+        };
+        Self { x: axis(w, |c| [c.rect.x0, c.rect.x1]), y: axis(h, |c| [c.rect.y0, c.rect.y1]) }
+    }
+
+    /// Each output cell has exactly the same four layer memberships as its
+    /// representative. Keep transparent canvas pixels for the real RGB packer.
+    fn image(&self, now: &[Card]) -> Image {
+        let mut img = Image::new(2 * (self.x.len() - 1) as u32, 2 * (self.y.len() - 1) as u32);
+        for (j, row) in img.data.chunks_exact_mut(img.width as usize).enumerate() {
+            let y = (2 * self.y[j / 2] + j % 2) as u32;
+            for (i, pixel) in row.iter_mut().enumerate() {
+                let x = (2 * self.x[i / 2] + i % 2) as u32;
+                if let Some(card) = now.iter().find(|c| {
+                    let r = c.rect;
+                    r.x0 <= x && x < r.x1 && r.y0 <= y && y < r.y1
+                }) {
+                    *pixel = card.pixel;
+                }
+            }
+        }
+        img
+    }
+
+    /// Only the first differing code requires a private copy. On a complete
+    /// hit leave even the previous allocation untouched. Both pictures are
+    /// constant per cell phase throughout each tile by construction.
+    fn expand<'a, T: Copy + Eq + Default>(&self, src: &Planes<T>, previous: Option<&'a Planes<T>>) -> Option<Cow<'a, Planes<T>>> {
+        let (cw, ch) = (*self.x.last()?, *self.y.last()?);
+        let sw = self.x.len() - 1;
+        let mut out = match previous {
+            Some(p) => Cow::Borrowed(p),
+            None => Cow::Owned(Planes {
+                y: vec![T::default(); 4 * cw * ch],
+                u: vec![T::default(); cw * ch],
+                v: vec![T::default(); cw * ch],
+            }),
+        };
+        for (j, ys) in self.y.windows(2).enumerate() {
+            for (i, xs) in self.x.windows(2).enumerate() {
+                let c = j * sw + i;
+                let y = 4 * j * sw + 2 * i;
+                let top = [src.y[y], src.y[y + 1]];
+                let bottom = [src.y[y + 2 * sw], src.y[y + 2 * sw + 1]];
+                let (u, v) = (src.u[c], src.v[c]);
+                if let Some(old) = previous {
+                    let a = ys[0] * cw + xs[0];
+                    let b = 4 * ys[0] * cw + 2 * xs[0];
+                    if old.u[a] == u && old.v[a] == v && old.y[b..b + 2] == top && old.y[b + 2 * cw..][..2] == bottom {
+                        continue;
+                    }
+                }
+                let dst = out.to_mut();
+                for cy in ys[0]..ys[1] {
+                    let chroma = cy * cw + xs[0]..cy * cw + xs[1];
+                    dst.u[chroma.clone()].fill(u);
+                    dst.v[chroma].fill(v);
+                    for (dy, pair) in [top, bottom].into_iter().enumerate() {
+                        let start = (2 * cy + dy) * 2 * cw;
+                        let row = &mut dst.y[start + 2 * xs[0]..start + 2 * xs[1]];
+                        row.as_chunks_mut::<2>().0.fill(pair);
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+
+    fn picture(&self, small: Pixels, previous: Option<&Arc<Pixels>>) -> Option<Arc<Pixels>> {
+        fn finish<T: Clone>(p: Cow<'_, Planes<T>>, wrap: impl FnOnce(Planes<T>) -> Pixels) -> Option<Pixels> {
+            match p {
+                Cow::Borrowed(_) => None,
+                Cow::Owned(p) => Some(wrap(p)),
+            }
+        }
+        let old = previous.map(Arc::as_ref);
+        let next = match small {
+            Pixels::Yuv420(to, Frame420::Bits8(src)) => {
+                let prior = match old {
+                    Some(Pixels::Yuv420(_, Frame420::Bits8(p))) => Some(p),
+                    None => None,
+                    _ => return None,
+                };
+                finish(self.expand(&src, prior)?, |p| Pixels::Yuv420(to, Frame420::Bits8(p)))
+            }
+            Pixels::Yuv420(to, Frame420::Bits10(src)) => {
+                let prior = match old {
+                    Some(Pixels::Yuv420(_, Frame420::Bits10(p))) => Some(p),
+                    None => None,
+                    _ => return None,
+                };
+                finish(self.expand(&src, prior)?, |p| Pixels::Yuv420(to, Frame420::Bits10(p)))
+            }
+            Pixels::Hevc10(src) => {
+                let prior = match old {
+                    Some(Pixels::Hevc10(p)) => Some(p.as_ref()),
+                    None => None,
+                    _ => return None,
+                };
+                finish(self.expand(&src, prior)?, |p| Pixels::Hevc10(Arc::new(p)))
+            }
+            _ => return None,
+        };
+        next.map(Arc::new).or_else(|| previous.cloned())
+    }
+}
+
+impl Cx<'_> {
+    /// No tail crosses independent GOP passes. The indices can be far apart
+    /// or reordered. Each requested sample has its own certified geometry.
+    pub(super) fn tile_gop(&self, comp: &Comp, ks: &[u64], size: (Channels, u32, u32), input: Input) -> Option<Vec<Pixels>> {
+        let (_, pictures) = self.tile_movie(comp, ks, None, size, input)?;
+        let mut out = Vec::with_capacity(ks.len());
+        let mut pictures = pictures.into_iter().peekable();
+        while let Some(first) = pictures.next() {
+            let mut count = 1;
+            while pictures.next_if(|p| Arc::ptr_eq(&first, p)).is_some() {
+                count += 1;
+            }
+            // The movie path shares consecutive equal pictures. Move each
+            // allocation once, keeping one encoder input per requested index.
+            match Arc::try_unwrap(first).ok()? {
+                Pixels::Yuv420(_, frame) => {
+                    let shared = Arc::new(frame);
+                    out.extend((0..count).map(|_| Pixels::Held420(Arc::clone(&shared))));
+                }
+                Pixels::Hevc10(p) => out.extend((0..count).map(|_| Pixels::Hevc10(Arc::clone(&p)))),
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
+    pub(super) fn tile_movie(
+        &self,
+        comp: &Comp,
+        ks: &[u64],
+        tail: Option<Last<Pixels>>,
+        (channels, w, h): (Channels, u32, u32),
+        input: Input,
+    ) -> Option<(Mode, Vec<Arc<Pixels>>)> {
+        let mode = Mode::new(self.project.settings.bit_depth, input)?;
+        if !self.can_hold()
+            || !self.job.options.strict_footage
+            || self.frame_times.is_some()
+            || self.kept.is_some()
+            || self.choice()?.renderer != crate::JobRenderer::Cpu
+            || !std::ptr::eq(comp, self.comp()?)
+            || (w, h) != (comp.width, comp.height)
+            || channels != Channels::Rgb
+        {
+            return None;
+        }
+        let first = *ks.first()?;
+        let tail = tail.filter(|b| {
+            b.proof == Some(Proof::Tiles(self.number, mode)) && b.frame.checked_add(1) == Some(first) && mode.accepts(&b.picture, w, h)
+        });
+        // Validate every requested sample before allocating any full planes.
+        let poses = cards(self.job, tail.as_ref().map(|b| b.frame), ks)?;
+        let mut old = tail.as_ref().map(|_| poses[0].as_slice());
+        let mut picture = tail.map(|b| b.picture);
+        let mut out = Vec::with_capacity(ks.len());
+        for now in poses.iter().skip(usize::from(old.is_some())) {
+            if !self.can_hold() {
+                return None;
+            }
+            if old != Some(now.as_slice()) {
+                let grid = Grid::new(w, h, old.unwrap_or_default(), now);
+                let img = grid.image(now);
+                let small = input.pack(self, comp, &img, channels, img.width, img.height);
+                if !mode.accepts(&small, img.width, img.height) {
+                    return None;
+                }
+                picture = Some(grid.picture(small, picture.as_ref())?);
+            }
+            out.push(Arc::clone(picture.as_ref()?));
+            old = Some(now);
+        }
+        self.can_hold().then_some((mode, out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::Held;
+    use crate::{Job, JobOptions};
+    use effectcraft_color::Label;
+    use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+    use effectcraft_project::{ItemId, ItemKind, Keyframe, LayerSource, Project, Solid, Value, build};
+    use effectcraft_render::{NoFootage, passes::block_on};
+    use effectcraft_time::{FrameRate, Tick};
+
+    fn scene(depth: BitDepth) -> (Project, ItemId) {
+        let rate = FrameRate::FPS_25;
+        let mut project = Project::default();
+        project.settings.bit_depth = depth;
+        let mut comp = Comp::new(96, 48, rate, Tick::from_seconds_f64(1.0));
+        comp.background = [0.5001; 3];
+        // A one-pixel pulse in the last cell differs from the background by
+        // less than an RGB byte. The other mover starts under the cover.
+        for (width, height, color, positions) in [
+            (1, 1, [0.5013; 3], vec![(95.5, 47.5)]),
+            (24, 16, [0.1, 0.8, 0.2], vec![(24.0, 16.0)]),
+            (7, 5, [0.7, 0.2, 0.1], vec![(18.5, 12.5), (23.5, 16.5), (80.5, 37.5), (80.5, 37.5), (80.5, 37.5), (18.5, 12.5)]),
+        ] {
+            let solid = Solid { width, height, color, pixel_aspect: 1.0 };
+            let item = project.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
+            let mut layer = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (width, height), None);
+            if width == 1 {
+                layer.in_point = rate.tick_of(3);
+                layer.out_point = rate.tick_of(4);
+            }
+            layer.props.prop_mut("transform/position").unwrap().keys = positions
+                .into_iter()
+                .enumerate()
+                .map(|(k, (x, y))| Keyframe::new(rate.tick_of(k as i64), Value::Vec3([x, y, 0.0])))
+                .collect();
+            comp.layers.push(layer);
+        }
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        (project, id)
+    }
+
+    fn job<'a>(project: &'a Project, comp: ItemId, settings: &'a RenderSettings, output: &'a OutputModule) -> Job<'a> {
+        Job {
+            project,
+            comp,
+            settings,
+            output,
+            path: "out.mp4",
+            expr: None,
+            footage: &NoFootage,
+            accel: None,
+            nested_switches: true,
+            sink: None,
+            options: JobOptions { strict_footage: true, ..Default::default() },
+        }
+    }
+
+    #[test]
+    fn odd_edges_hidden_motion_and_sub_byte_pulse_match_uncached_draws_in_both_orders() {
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        for (depth, input) in [
+            (BitDepth::Bpc8, Input::Yuv420(Codes420::Eight.into())),
+            (BitDepth::Bpc8, Input::Yuv420(Codes420::EightMean.into())),
+            (BitDepth::Bpc8, Input::Yuv420(Codes420::Ten.into())),
+            (BitDepth::Bpc16, Input::Main10 { share_with_gop: true }),
+            (BitDepth::Bpc32, Input::Main10 { share_with_gop: false }),
+        ] {
+            let (project, id) = scene(depth);
+            let job = job(&project, id, &settings, &output);
+            let mut cx = Cx::new(&job);
+            cx.sparse_tiles = true;
+            cx.exact_holds = false;
+            let comp = cx.comp().unwrap();
+            let size = (Channels::Rgb, comp.width, comp.height);
+            let held = Held::new();
+            let batch = |ks| block_on(cx.movie_frames(comp, ks, &held, size, input));
+            let mut frames = batch(vec![0]);
+            frames.extend(batch(vec![1, 2, 3, 4, 5]));
+            assert!(Arc::ptr_eq(&frames[0], &frames[1]), "occluded motion should carry across batches");
+            assert!(!Arc::ptr_eq(&frames[1], &frames[2]));
+            assert_eq!(Arc::ptr_eq(&frames[2], &frames[3]), depth == BitDepth::Bpc8);
+            let order = [5, 0, 3, 2, 4, 1];
+            let gop = block_on(cx.gop_frames(comp, order.to_vec(), size, input, false));
+            assert_eq!(gop.len(), order.len());
+            assert!(match (&gop[0], &gop[1]) {
+                (Pixels::Held420(a), Pixels::Held420(b)) => Arc::ptr_eq(a, b),
+                (Pixels::Hevc10(a), Pixels::Hevc10(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            });
+            let mut full = cx.renderer();
+            full.cache = None;
+            for (k, got) in (0..6).zip(frames.iter().map(Arc::as_ref)).chain(order.into_iter().zip(&gop)) {
+                let img = full.comp_frame(id, comp.frame_rate.tick_of(k as i64));
+                let expected = input.pack(&cx, comp, &img, Channels::Rgb, comp.width, comp.height);
+                match (&expected, got) {
+                    (Pixels::Hevc10(a), Pixels::Hevc10(b)) => assert_eq!(a, b, "frame {k}"),
+                    (Pixels::Yuv420(_, a), Pixels::Yuv420(_, b)) => assert_eq!(a, b, "frame {k}"),
+                    (Pixels::Yuv420(_, a), Pixels::Held420(b)) => assert_eq!(a, b.as_ref(), "frame {k}"),
+                    _ => panic!("unexpected packing for frame {k}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn matching_luma_cannot_hide_a_chroma_change() {
+        let grid = Grid::new(12, 6, &[], &[]);
+        let mut cell = Planes { y: vec![501u16; 4], u: vec![512], v: vec![512] };
+        let old = grid.expand(&cell, None).unwrap().into_owned();
+        for u in [true, false] {
+            let code = if u { &mut cell.u[0] } else { &mut cell.v[0] };
+            *code += 1;
+            let patched = grid.expand(&cell, Some(&old)).unwrap();
+            assert_ne!(*patched, old);
+            assert_eq!(*patched, *grid.expand(&cell, None).unwrap());
+            cell.u[0] = 512;
+            cell.v[0] = 512;
+        }
+    }
+
+    #[test]
+    fn one_fractional_sample_or_coordinate_dependent_dither_declines_the_batch() {
+        let (mut project, id) = scene(BitDepth::Bpc32);
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let run = |project: &Project, input| {
+            let job = job(project, id, &settings, &output);
+            let cx = Cx::new(&job);
+            let comp = cx.comp().unwrap();
+            cx.tile_movie(comp, &[0, 1, 2], None, (Channels::Rgb, comp.width, comp.height), input)
+        };
+        let deep = Input::Main10 { share_with_gop: false };
+        assert!(run(&project, deep).is_some());
+        assert!(run(&project, Input::Yuv420(Yuv420::default())).is_none());
+        let card = &mut project.comp_mut(id).unwrap().layers[2];
+        card.props.prop_mut("transform/position").unwrap().keys[1].value = Value::Vec3([23.75, 16.5, 0.0]);
+        assert!(run(&project, deep).is_none());
+    }
+}

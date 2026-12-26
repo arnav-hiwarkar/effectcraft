@@ -60,15 +60,30 @@ pub struct FxStep<'x> {
 
 /// A frame of 4:2:0 planes an accelerator works on ([`Accelerator::comp_frame_yuv420`]): its
 /// commands are with the device, so the caller can start another frame before it waits for this one.
-pub struct Pending420<'a>(Box<dyn FnOnce() -> Option<Frame420> + Send + 'a>);
+pub struct Pending420<'a, T = Frame420>(Box<dyn FnOnce() -> Option<T> + Send + 'a>);
 
-impl<'a> Pending420<'a> {
+/// A completed tight hardware input. The owner keeps the mapping immutable
+/// and the producer credit pinned until the last picture reference drops.
+/// No device or platform handle crosses the renderer boundary.
+pub struct SurfaceLease {
+    pub format: effectcraft_raster::yuv::surface::Format,
+    pub size: (u32, u32),
+    pub storage: Box<dyn AsRef<[u8]> + Send + Sync>,
+}
+
+impl SurfaceLease {
+    pub fn bytes(&self) -> &[u8] {
+        self.storage.as_ref().as_ref()
+    }
+}
+
+impl<'a, T> Pending420<'a, T> {
     /// A frame that `finish` waits for.
-    pub fn new(finish: impl FnOnce() -> Option<Frame420> + Send + 'a) -> Self {
+    pub fn new(finish: impl FnOnce() -> Option<T> + Send + 'a) -> Self {
         Pending420(Box::new(finish))
     }
     /// Wait for the planes. `None`: the frame failed (render it on the CPU).
-    pub fn finish(self) -> Option<Frame420> {
+    pub fn finish(self) -> Option<T> {
         (self.0)()
     }
 }
@@ -107,6 +122,20 @@ pub trait Accelerator: Send + Sync {
     /// words (Y 64–940, U/V 64–960), within one code of the CPU float conversion. A backend
     /// supporting only the byte RGB route must decline, even if it can write ten-bit words.
     fn comp_frame_main10(&self, _r: &Renderer, _comp: ItemId, _t: Tick, _bg: [f32; 3]) -> Option<Pending420<'_>> {
+        None
+    }
+    /// Like the corresponding planar operation, but return a completed
+    /// read-only mapping of tight limited BT.709 Y then interleaved CbCr.
+    /// P010LE takes the float route with codes in the high ten bits.
+    /// Decline before rendering if a producer credit is unavailable.
+    fn comp_frame_surface(
+        &self,
+        _r: &Renderer,
+        _comp: ItemId,
+        _t: Tick,
+        _bg: [f32; 3],
+        _format: effectcraft_raster::yuv::surface::Format,
+    ) -> Option<Pending420<'_, SurfaceLease>> {
         None
     }
     /// The accelerator implements effect `id` with the CPU effect's semantics.
