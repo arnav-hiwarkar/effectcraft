@@ -10,6 +10,8 @@ use std::sync::Arc;
 use effectcraft_engine::project::render_queue::OutputFormat;
 use effectcraft_engine::{ExportJob, ExportResult, Exporter, Importer, Session};
 use effectcraft_project::Footage;
+#[cfg(target_os = "linux")]
+pub use effectcraft_export::peak;
 pub use effectcraft_script as script;
 
 pub mod app_dirs;
