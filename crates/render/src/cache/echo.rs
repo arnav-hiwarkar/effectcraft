@@ -11,11 +11,17 @@ use super::{KeyHasher, KeyState, hash_debug, has_expression};
 use crate::{EvalCtx, Renderer};
 
 impl Renderer<'_> {
-    /// Called by the effect host after mapping the requested layer time to a
-    /// composition tick. The consumer owns the pixels it resamples.
-    pub(crate) fn temporal_input(&self, ctx: &EvalCtx, layer: &Layer, effects: usize) -> Option<Buf> {
+    /// Set a number unique to this immutable export within the layer cache.
+    /// The original project reference follows nested draws, including those
+    /// where ordinary media caching has to be disabled.
+    pub fn set_generated_echo_job(&mut self, number: u64) {
+        self.echo_job = Some((number, self.project));
+    }
+
+    /// Called after mapping the requested layer time to a composition tick.
+    pub(crate) fn temporal_input(&self, ctx: &EvalCtx, layer: &Layer, effects: usize) -> Option<Arc<Buf>> {
         let Some((key, canvas)) = self.echo_prefix(ctx, layer, effects) else {
-            return self.layer_input(ctx, layer, effects).map(Arc::unwrap_or_clone);
+            return self.layer_input(ctx, layer, effects);
         };
         // Job entries only live in RAM. Do not issue a persistent lookup on
         // every new time or hold the cache lock across another effect call.
@@ -24,25 +30,31 @@ impl Renderer<'_> {
             if let Some(log) = self.reads {
                 log.note_all(&files);
             }
-            return Some(Arc::unwrap_or_clone(buf));
+            return Some(buf);
         }
         let (input, files) = self.recorded(Some(key), |r| r.layer_input(ctx, layer, effects));
         let input = input?;
         let area = input.img.data.len();
         if area > canvas / 2 || !cache.keeps(area) || !files.is_complete() || !files.is_empty() || files.object_matte_mismatch() {
-            return Some(Arc::unwrap_or_clone(input));
+            return Some(input);
         }
         self.note_unkeyed();
-        Some(Arc::unwrap_or_clone(self.keep(Some(key), input, &self.unkeyed(&files)).0))
+        Some(self.keep(Some(key), input, &self.unkeyed(&files)).0)
     }
 
     fn echo_prefix(&self, ctx: &EvalCtx, layer: &Layer, effects: usize) -> Option<(u64, usize)> {
-        let job = self.job?;
         let LayerSource::Comp { item } = layer.source else { return None };
-        // Only the direct host of an immutable top-level precomp. Deeper
-        // instances can have different substituted projects under one job.
+        // A nested Essential Properties instance can replace the project
+        // without changing the composition ID or time. Require the same
+        // snapshot at every depth. Legacy callers only certify a direct read.
+        let job = match self.echo_job {
+            Some((number, snapshot)) if std::ptr::eq(snapshot, self.project) => number,
+            None if self.depth == 1 => self.job?,
+            _ => return None,
+        };
         if effects == 0
-            || self.depth != 1
+            || !std::ptr::eq(self.project, ctx.project)
+            || self.partial.is_some_and(|p| p.load(std::sync::atomic::Ordering::Relaxed))
             || !self.compacts(ctx, layer)
             || self.cache_to_keep().is_none()
             || self.active_accel().is_some()
@@ -91,6 +103,8 @@ impl Renderer<'_> {
         layer.id.hash(&mut key);
         ctx.time.0.hash(&mut key);
         effects.hash(&mut key);
+        // Recursion limits affect how much history a deeper effect can read.
+        self.depth.hash(&mut key);
         self.nested_look().hash(&mut key);
         self.software_preview.hash(&mut key);
         hash_debug(&mut key, &self.opts);

@@ -1246,6 +1246,9 @@ impl<'a> Cx<'a> {
         r.cache = Some(self.caches.of(on));
         // (a read that fails unnoticed may make a picture a one-off)
         r.job = self.job.options.strict_footage.then_some(self.number);
+        // Generated Echo history has no media reads. Keep strict-only
+        // admission for every other job cache, including nested footage.
+        r.set_generated_echo_job(self.number);
         if on == crate::JobRenderer::Cpu {
             r.effect_plan = self.effect_plan.as_ref();
         }
@@ -6080,6 +6083,74 @@ mod tests {
         drop(live);
         assert_eq!(cx.frame(comp, 0).data, expected.data);
         assert!(stats().misses > before.misses, "a cold frame renders normally");
+    }
+
+    #[test]
+    fn short_nested_cpu_echo_keeps_generated_history_without_strict_media_caching() {
+        use effectcraft_color::Label;
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+        use effectcraft_project::{BitDepth, ItemKind, LayerSource, Solid, Value, build};
+        use effectcraft_render::{LayerCache, NoFootage};
+        use effectcraft_time::FrameRate;
+
+        let mut p = Project::default();
+        p.settings.bit_depth = BitDepth::Bpc32;
+        let rate = FrameRate::FPS_30;
+        let blank = Comp::new(513, 257, rate, rate.tick_of(6));
+        let mut inner = blank.clone();
+        let solid = Solid { width: 12, height: 8, color: [0.5, 0.3, 0.2], pixel_aspect: 1.0 };
+        let item = p.add_item("Patch", Label::Red, None, ItemKind::Solid(solid));
+        let mut patch = build::layer(&mut p, &inner, "Patch", LayerSource::Solid { item }, (12, 8), None);
+        patch.props.prop_mut("transform/position").unwrap().value = Value::Vec3([96.0, 96.0, 0.0]);
+        inner.layers.push(patch);
+        let item = p.add_item("Art", Label::Red, None, ItemKind::Comp(inner.into()));
+        let mut middle = blank.clone();
+        let mut pre = build::layer(&mut p, &middle, "Art", LayerSource::Comp { item }, (513, 257), None);
+        for id in ["ec.blur.gaussian", "ec.time.echo"] {
+            let spec = effectcraft_effects::find(id).unwrap();
+            let g = effectcraft_effects::instantiate(spec, &mut build::Ids(&mut p.next_id), spec.name, [513.0, 257.0]);
+            pre.props.sub_mut("effects").unwrap().children.push(g.into());
+        }
+        pre.props.prop_mut("effects/#1/blurriness").unwrap().value = Value::Scalar(3.0);
+        middle.layers.push(pre);
+        let item = p.add_item("Echo", Label::Red, None, ItemKind::Comp(middle.into()));
+        let mut outer = blank;
+        let parent = build::layer(&mut p, &outer, "Nested", LayerSource::Comp { item }, (513, 257), None);
+        outer.layers.push(parent);
+        let cid = p.add_item("Output", Label::Red, None, ItemKind::Comp(outer.into()));
+        let layers = LayerCache::new(32 << 20);
+        let job = Job {
+            project: &p,
+            comp: cid,
+            settings: &RenderSettings::default(),
+            output: &OutputModule::for_format(OutputFormat::PngSequence),
+            path: "nested_[#####].png",
+            expr: None,
+            footage: &NoFootage,
+            accel: Some(&NoAccel),
+            nested_switches: true,
+            sink: None,
+            options: crate::JobOptions {
+                strict_footage: false,
+                caches: Some(crate::JobCaches { cpu: &layers, gpu: &layers }),
+                ..Default::default()
+            },
+        };
+        let cx = Cx::new(&job);
+        let on = crate::JobRenderer::Cpu;
+        let comp = cx.comp().unwrap();
+        let mut reference = cx.renderer_on(on);
+        reference.cache = None;
+        for i in [2, 3, 2] {
+            let frame = cx.frame_on(comp, i, on);
+            assert!(frame.data.iter().any(|p| p[3] > 0.0));
+            assert_eq!(frame, reference.comp_frame(cid, job.settings.frame_time(comp, i)));
+        }
+        let warm = layers.stats().entries;
+        drop(cx);
+        // Ordinary nested media entries were never eligible in this non-strict
+        // job. Only the generated Echo history should age out with the job.
+        assert!(layers.stats().entries < warm);
     }
 
     #[test]

@@ -116,6 +116,9 @@ pub struct Renderer<'a> {
     /// The job this frame is one of, when its frames share the pictures of nested comps: a
     /// number no other job over the same [`Renderer::cache`] has, for an unchanged project.
     pub job: Option<u64>,
+    /// Export identity for generated Echo inputs only, including non-strict
+    /// jobs. Substituted projects must not reuse the original snapshot.
+    echo_job: Option<(u64, &'a Project)>,
     /// Optional batch plan for an immutable CPU export job.
     pub effect_plan: Option<&'a cache::EffectPlan>,
     /// Current nesting depth (precomp recursion guard).

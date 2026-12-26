@@ -356,6 +356,7 @@ impl<'a> Renderer<'a> {
             part: None,
             compact: None,
             job: None,
+            echo_job: None,
             effect_plan: None,
             depth: 0,
             pipe: color::Pipe::of(&project.settings),
