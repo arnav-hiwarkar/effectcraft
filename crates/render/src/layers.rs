@@ -1,4 +1,5 @@
 pub(crate) mod content;
+mod matte_window;
 
 use rayon::iter::IntoParallelIterator;
 use std::cell::RefCell;
@@ -964,12 +965,7 @@ impl<'a> Renderer<'a> {
     /// What [`Self::place_changed`] draws on transparent black in Normal mode, and its origin.
     fn isolated_crop(&self, size: (u32, u32), pl: &Placement, buf: &Buf, opacity: f32) -> Option<(Image, u32, u32)> {
         if pl.matrices.len() != 1 {
-            // A shutter's weighted sum is blended after it, once.
-            let sum = WarpOpts { sampling: pl.sampling, ..Default::default() };
-            let (acc, x, y) = WarpSource::new(&buf.img).isolated(size, &pl.matrices, &sum)?;
-            let mut img = Image::new(acc.width, acc.height);
-            img.blend_from(&acc, BlendMode::Normal, opacity, 0);
-            return Some((img, x, y));
+            return matte_window::shutter(size, pl, buf, opacity, None);
         }
         let opts = WarpOpts { sampling: pl.sampling, opacity, clip: self.clip.map(|c| c.to_rect()), ..Default::default() };
         WarpSource::new(&buf.img).isolated(size, &pl.matrices, &opts)
@@ -985,7 +981,14 @@ impl<'a> Renderer<'a> {
         {
             let mo = ctx.opacity(m) as f32;
             let pl = self.placement(ctx, m, &buf);
-            if let Some((img, left, top)) = self.isolated_crop(size, &pl, &buf, mo) {
+            let landing = self.isolated_crop(size, &pl, &buf, mo).or_else(|| {
+                if self.clip.is_some() {
+                    return None;
+                }
+                let body = color::PxRect { x0: x, y0: y, x1: x + iso.width, y1: y + iso.height };
+                matte_window::over_body(size, &pl, &buf, mo, body)
+            });
+            if let Some((img, left, top)) = landing {
                 (img, left, top, None)
             } else {
                 let mut img = Image::new(size.0, size.1);
