@@ -1,5 +1,7 @@
 //! Projective warps composited straight into a destination (the layer transform step).
 
+mod window;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -41,14 +43,16 @@ thread_local! {
 
 /// Box-filter halving (for minification).
 fn half(src: &Image) -> Image {
+    half_region(src, 0, 0, src.width.div_ceil(2).max(1), src.height.div_ceil(2).max(1))
+}
+
+fn half_region(src: &Image, left: u32, top: u32, w: u32, h: u32) -> Image {
     #[cfg(test)]
     HALF_CALLS.set(HALF_CALLS.get() + 1);
-    let w = src.width.div_ceil(2).max(1);
-    let h = src.height.div_ceil(2).max(1);
     let mut out = Image::new(w, h);
     out.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
-            let (sx, sy) = (2 * x as i64, 2 * y as i64);
+            let (sx, sy) = (2 * (i64::from(left) + x as i64), 2 * (i64::from(top) + y as i64));
             let mut acc = [0.0f32; 4];
             for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                 let p = src.get_clamped(sx + dx, sy + dy);
@@ -191,6 +195,7 @@ impl<'a> WarpSource<'a> {
                 (img, tiles)
             };
             let row = AffineRow {
+                window: None,
                 img,
                 clear: if *skip_clear { tiles.as_ref() } else { None },
                 inv,
@@ -503,6 +508,7 @@ struct AffineRows {
 
 /// One row at a time of an affine warp of `img`.
 struct AffineRow<'a> {
+    window: Option<window::Window>,
     img: &'a Image,
     clear: Option<&'a ClearTiles>,
     inv: &'a Mat3,
@@ -591,17 +597,16 @@ impl AffineRow<'_> {
         let m = self.inv.0;
         let p0 = self.start(y);
         let n = self.x1 - self.x0;
-        let (ax, bx) = span(p0.x, m[0][0], -1.0, self.img.width as f64 + 1.0, n);
-        let (ay, by) = span(p0.y, m[1][0], -1.0, self.img.height as f64 + 1.0, n);
+        let (w, h) = self.window.map_or((self.img.width, self.img.height), |window| window.size);
+        let (ax, bx) = span(p0.x, m[0][0], -1.0, f64::from(w) + 1.0, n);
+        let (ay, by) = span(p0.y, m[1][0], -1.0, f64::from(h) + 1.0, n);
         (ax.max(ay).max(self.cols.start - self.x0), bx.min(by).min(self.cols.end - self.x0))
     }
 
     /// Where row `y` begins in the source.
     #[inline(always)]
     fn start(&self, y: usize) -> Vec2 {
-        let m = self.inv.0;
-        let (fx, fy) = (self.x0 as f64 + 0.5, y as f64 + 0.5);
-        vec2(m[0][0] * fx + m[0][1] * fy + m[0][2], m[1][0] * fx + m[1][1] * fy + m[1][2])
+        window::start(self.inv, self.x0, y)
     }
 
     /// For a whole shift: the columns of row `y` on the source, and the index of the first one's
@@ -665,12 +670,20 @@ impl AffineRow<'_> {
     fn line(&self, y: usize) -> Line<'_> {
         let m = self.inv.0;
         let step = vec2(m[0][0], m[1][0]);
-        Line { img: self.img, clear: self.clear, sampling: self.sampling, start: self.start(y), steps: Steps { step, inv: vec2(1.0 / step.x, 1.0 / step.y) } }
+        Line {
+            img: self.img,
+            clear: self.clear,
+            sampling: self.sampling,
+            start: self.start(y),
+            steps: Steps { step, inv: vec2(1.0 / step.x, 1.0 / step.y) },
+            origin: self.window.map(|window| window.origin),
+        }
     }
 }
 
 /// Where a row of the destination falls on the source.
 struct Line<'a> {
+    origin: Option<Vec2>,
     img: &'a Image,
     clear: Option<&'a ClearTiles>,
     sampling: Sampling,
@@ -682,7 +695,8 @@ impl Line<'_> {
     /// Where sample `i` is.
     #[inline(always)]
     fn place(&self, i: usize) -> Vec2 {
-        vec2(self.start.x + self.steps.step.x * i as f64, self.start.y + self.steps.step.y * i as f64)
+        let p = window::point(self.start, self.steps.step, i);
+        self.origin.map_or(p, |origin| p - origin)
     }
 
     /// If sample `at` is in a clear tile: the next one, before `hi`, that may not be.
@@ -751,7 +765,7 @@ fn affine_rows_at(
     // Bilinear samples skip the transparent parts of the source (most of a thin shape's or a
     // glow-padded layer's buffer) without reading them.
     let clear = (sampling == Sampling::Bilinear && !is_whole_shift(inv)).then(|| &*tiles.get_or_insert_with(|| ClearTiles::new(img)));
-    let warp = AffineRow { img, clear, inv, sampling, opacity, levels, x0, x1, cols };
+    let warp = AffineRow { window: None, img, clear, inv, sampling, opacity, levels, x0, x1, cols };
     let empty = [usize::MAX, usize::MAX, 0, 0];
     dst.data
         .par_chunks_mut(w)
@@ -777,6 +791,7 @@ pub struct Warp<S> {
     bytes: Option<Arc<Bytes>>,
     /// The source at a smaller size, for a warp that shrinks it.
     reduced: Option<Image>,
+    window: Option<window::Window>,
     clear: Option<Arc<ClearTiles>>,
     inv: Mat3,
     opts: WarpOpts,
@@ -819,11 +834,18 @@ impl<S: AsRef<Image>> Warp<S> {
             return Planned::Nothing;
         }
         let Some(mut inv) = m.inverse().filter(|_| !opts.mode.is_stencil() && !img.is_empty()) else { return Planned::Now(src) };
-        let Some(Landing { x, y, cols }) = Landing::new((width, height), img, m, opts.clip) else { return Planned::Nothing };
-        let mut reduced = None;
-        for _ in 0..warp_level(m, &mut inv, img.width, img.height) {
-            reduced = Some(half(reduced.as_ref().unwrap_or(img)));
-        }
+        let Some(at) = Landing::new((width, height), img, m, opts.clip) else { return Planned::Nothing };
+        let depth = warp_level(m, &mut inv, img.width, img.height);
+        let (reduced, window) = if depth > 0 && let Some((small, window)) = window::reduce(img, std::iter::once((depth, &inv, &at))) {
+            (Some(small), Some(window))
+        } else {
+            let mut reduced = None;
+            for _ in 0..depth {
+                reduced = Some(half(reduced.as_ref().unwrap_or(img)));
+            }
+            (reduced, None)
+        };
+        let Landing { x, y, cols } = at;
         // (once the inverse is the smaller size's: an extreme one may overflow on the way)
         if !inv.is_affine() {
             return Planned::Now(src);
@@ -834,7 +856,7 @@ impl<S: AsRef<Image>> Warp<S> {
         });
         let reads = reduced.is_none() && quantize == Some(255.0) && Self::is_copy(&inv, opts) && opts.sampling != Sampling::Bicubic;
         let bytes = if reads { (known.bytes)().filter(|b| b.width == img.width && b.px.len() == img.data.len()) } else { None };
-        Planned::Later(Box::new(Warp { bytes, reduced, clear, inv, opts: *opts, quantize, x, y, cols, src }))
+        Planned::Later(Box::new(Warp { bytes, reduced, window, clear, inv, opts: *opts, quantize, x, y, cols, src }))
     }
 
     /// Whether a warp by `m` puts its source's pixels over the ones below as they are.
@@ -873,6 +895,7 @@ impl<S: AsRef<Image>> Warp<S> {
             return;
         }
         let warp = AffineRow {
+            window: self.window,
             img: self.reduced.as_ref().unwrap_or(self.src.as_ref()),
             clear: self.clear.as_deref(),
             inv: &self.inv,
@@ -1799,6 +1822,38 @@ mod tests {
         assert!(img.data.iter().all(|p| p[3] > 0.0));
         let overflow = Mat3([[1e-299, 0.0, 1e30], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
         assert!(source.isolated((103, 55), &[overflow], &opts).is_none());
+    }
+
+    #[test]
+    fn deferred_minification_keeps_the_odd_source_edge_and_original_sample_grid() {
+        let mut src = test_image(513, 259, 27);
+        // Repeat-edge halving must carry this one pixel through both levels.
+        src.set(512, 258, [1.0, 0.0, 0.5, 1.0]);
+        let size = (157, 95);
+        let known = || Known { bytes: || None, clear: || None };
+        for (anchor, scale, angle) in [
+            (vec2(508.5, 254.5), vec2(-21.0, 23.0), 31.0),
+            (vec2(252.0, 129.0), vec2(21.0, -23.0), 89.975),
+            (vec2(4.5, 5.5), vec2(24.0, 24.0), -171.0),
+        ] {
+            let m = Mat3::layer_2d(anchor, vec2(71.5, 38.5), scale, angle);
+            for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
+                let clip = Some(Rect::new(63.0, 30.0, 80.0, 47.0));
+                let opts = WarpOpts { sampling, clip, opacity: 0.81, mode: BlendMode::Screen, ..Default::default() };
+                let mut expected = test_image(size.0, size.1, 113);
+                let mut actual = expected.clone();
+                composite_warp(&mut expected, &src, &m, &opts);
+                assert_ne!(expected.data, actual.data);
+                let Planned::Later(warp) = Warp::plan(size, Borrowed(&src), known(), &m, &opts, None) else { panic!("missing warp") };
+                let grid = warp.window.unwrap();
+                assert!(warp.reduced.as_ref().unwrap().data.len() * 4 < grid.size.0 as usize * grid.size.1 as usize);
+                draw_warps(&mut actual, &[*warp]);
+                assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{angle} {sampling:?}");
+            }
+        }
+        let dense = Mat3::scale(vec2(0.24, 0.24));
+        let Planned::Later(warp) = Warp::plan(size, Borrowed(&src), known(), &dense, &WarpOpts::default(), None) else { panic!("missing dense warp") };
+        assert!(warp.window.is_none());
     }
 
     #[test]
