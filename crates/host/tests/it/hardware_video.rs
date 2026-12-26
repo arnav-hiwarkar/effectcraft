@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use craft_video::{h264, hevc};
-use effectcraft_engine::project::render_queue::{OutputFormat, OutputModule, RateControlMode, RenderLog, RenderQueueItem, RenderSettings};
+use effectcraft_engine::project::render_queue::{EncoderChoice, OutputFormat, OutputModule, RateControlMode, RenderLog, RenderQueueItem, RenderSettings};
 use effectcraft_engine::render::disk_cache::DiskCache;
 use effectcraft_engine::render_queue::CANCELLED;
 use effectcraft_engine::{ExportJob, ExportResult, Exporter};
@@ -101,7 +101,9 @@ impl StandIn {
             VideoRequest::Hello { frames, .. } => self.hello(&frames),
             VideoRequest::EncodeOpen(open) => self.open(open),
             VideoRequest::EncodeFrame { job, frame, slot, planes } => self.frame(job, frame, slot, &planes),
-            VideoRequest::EncodeSurface { job, frame, .. } | VideoRequest::RepeatSurface { job, frame, .. } => {
+            VideoRequest::EncodeSurface { job, frame, .. }
+            | VideoRequest::SurfacePatch { job, frame, .. }
+            | VideoRequest::RepeatSurface { job, frame, .. } => {
                 say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::Unsupported, message: "only planar input was advertised".into() });
             }
             VideoRequest::EncodeFlush { job, out } => self.flush(job, out),
@@ -590,6 +592,7 @@ fn only_a_declined_open_can_reuse_a_complete_software_history() {
         assert_eq!(run(&project, "refuses", false).reused_frames, 0);
         let warm = run(&project, "refuses", true);
         assert_eq!(warm.reused_frames, FRAMES);
+        assert_eq!(warm.movie.as_ref().unwrap().choice, EncoderChoice::CachedVideo);
         assert!(warm.encoder.contains("all encoder sessions are in use") && warm.encoder.contains("cached software video"), "{}", warm.encoder);
         assert!(std::fs::read(&path).unwrap() == movie);
 
@@ -602,6 +605,73 @@ fn only_a_declined_open_can_reuse_a_complete_software_history() {
         project.comp_mut(comp).unwrap().background = [0.7, 0.3, 0.2];
         assert_eq!(run(&project, "refuses", true).reused_frames, 0);
         assert!(std::fs::read(&path).unwrap() != movie);
+    });
+}
+
+#[test]
+fn quality_fallback_remakes_only_the_changed_tail_of_a_matted_movie() {
+    use effectcraft_project::render_queue::CodecProfile;
+    use effectcraft_project::{MatteKind, TrackMatte};
+
+    let name = "quality_fallback_remakes_only_the_changed_tail_of_a_matted_movie";
+    let env = [
+        ("EFFECTCRAFT_TESSERA_EVEN_GROUPS", "0"),
+        ("EFFECTCRAFT_TESSERA_REPEATS", "0"),
+        ("EFFECTCRAFT_SPLICE_REPLAY", "0"),
+        ("EFFECTCRAFT_PERIOD_REPLAY", "0"),
+    ];
+    isolated(name, None, &env, || {
+        let (dir, path) = earlier();
+        let (mut original, comp) = project();
+        let scene = original.comp_mut(comp).unwrap();
+        scene.layers[0].switches.video = false;
+        let matte = scene.layers[0].id;
+        scene.layers[1].track_matte = Some(TrackMatte { layer: matte, kind: MatteKind::Alpha });
+        // The last solid becomes visible midway through a short final group.
+        scene.layers[3].in_point = scene.frame_rate.tick_of(FRAMES as i64 - 2);
+        let LayerSource::Solid { item } = scene.layers[3].source else { panic!() };
+        let mut changed = original.clone();
+        let ItemKind::Solid(bar) = &mut changed.items.get_mut(&item).unwrap().kind else { panic!() };
+        bar.color = [0.0, 1.0, 0.0];
+
+        for (format, profile) in [(OutputFormat::Hevc, CodecProfile::Main10), (OutputFormat::Av1, CodecProfile::Main)] {
+            let cache = DiskCache::open(dir.path().join(format!("{format:?}")), 1 << 26).unwrap();
+            let mut om = module(format);
+            om.keyframe_interval = 6;
+            om.codec.rate_control = RateControlMode::Quality;
+            om.codec.profile = profile;
+            let run = |project: &Project, om: &OutputModule, enabled: bool| {
+                // The plain helper cannot negotiate either quality request.
+                let mut provider = helper("ok");
+                provider.fallback_history = enabled;
+                let exporter = HardwareExporter::new(provider);
+                let result = export_with_cache(&exporter, om, &path, None, &mut |_| true, (project, comp), Some(&cache)).unwrap();
+                cache.flush();
+                (std::fs::read(&path).unwrap(), result.timing.unwrap())
+            };
+            let fresh = |project: &Project| {
+                export_with_cache(&FileExporter::default(), &om, &path, None, &mut |_| true, (project, comp), None).unwrap();
+                std::fs::read(&path).unwrap()
+            };
+            let (seed, cold) = run(&original, &om, true);
+            assert_eq!(cold.reused_frames, 0);
+            assert!(seed == fresh(&original));
+            let reference = fresh(&changed);
+            assert!(reference != seed, "{format:?} must show the edit");
+            let (edited, partial) = run(&changed, &om, true);
+            assert!(edited == reference, "{format:?} retained stale output");
+            let interval = u64::from(om.keyframe_interval);
+            assert_eq!(partial.reused_frames, FRAMES / interval * interval);
+            assert!(partial.encoder.contains("cached software groups") && partial.encoder.contains("hardware encoding was not used"), "{}", partial.encoder);
+            let (again, warm) = run(&changed, &om, true);
+            assert!(again == reference && warm.reused_frames == FRAMES);
+            assert_eq!(run(&changed, &om, false).1.reused_frames, 0);
+
+            // The same pictures at a target bitrate require one continuous history.
+            om.codec.rate_control = RateControlMode::Bitrate;
+            assert_eq!(run(&original, &om, true).1.reused_frames, 0);
+            assert_eq!(run(&changed, &om, true).1.reused_frames, 0);
+        }
     });
 }
 
@@ -736,13 +806,19 @@ fn live_probe_rejects_false_evidence_and_never_certifies_software_packets_as_har
             }
             let encoder = VideoHelperEncoder::from_adapters(candidates).expect("probe candidates");
             let result = export(&HardwareExporter::new(encoder), &om, &path, None, &mut |_| true).expect("movie");
-            let receipt = result.timing.expect("timing").encoder;
+            let timing = result.timing.expect("timing");
+            let movie = timing.movie.unwrap();
+            let receipt = timing.encoder;
             assert!(!receipt.contains("hardware encoder:"), "{receipt}");
             assert!(receipt.contains("NVENC missing or inconsistent live probe") && receipt.contains("QSV missing or inconsistent live probe"), "{receipt}");
             assert!(receipt.contains("AMF did not confirm") && receipt.contains("VAAPI blocked"), "{receipt}");
             if success {
+                assert_eq!(movie.choice, EncoderChoice::LiveProbeAccepted);
+                assert!(movie.probe.unwrap().checked_packets.is_some());
                 assert!(receipt.contains("hardware execution unverified") && receipt.contains("VAAPI (helper reported forced IDR"), "{receipt}");
             } else {
+                assert_eq!(movie.choice, EncoderChoice::OpenDeclined);
+                assert!(movie.probe.is_none());
                 assert!(receipt.contains("software encoder (hardware encoding was not used"), "{receipt}");
             }
             assert!(std::fs::read(&path).expect("movie") == want);
@@ -831,6 +907,9 @@ fn local_first_frame_refusal_restarts_only_before_dispatch() {
         .expect("one software export");
         assert_eq!(done, FRAMES);
         assert!(std::fs::read(&path).unwrap() == want);
+        let movie = report.timing.movie.unwrap();
+        assert_eq!(movie.choice, EncoderChoice::DeclinedBeforeDispatch);
+        assert!(movie.probe.is_none());
         let encoder = report.timing.encoder;
         assert!(
             encoder.contains("built-in software encoder") && encoder.contains("before first frame dispatch") && encoder.contains("job's size"),

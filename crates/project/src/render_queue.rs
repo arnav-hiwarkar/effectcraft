@@ -1348,7 +1348,8 @@ pub enum H264Preset {
     Balanced,
     Quality,
     /// Accept a configured external encoder, or choose software effort once
-    /// from the scene, nominal rate and available slice workers.
+    /// from the scene, nominal rate and available slice workers. Independent
+    /// groups can compare both presets on recurring generated graphics.
     Auto,
 }
 
@@ -1660,7 +1661,7 @@ pub enum GroupMissStage {
     ProofBudget,
 }
 
-/// In-memory HEVC or VP9 packet replay. Only successful mux submissions count.
+/// In-memory H.264, HEVC, VP9 or ProRes packet replay. Only successful mux submissions count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PacketReplay {
     pub planned_frames: u64,
@@ -1675,6 +1676,72 @@ pub enum ReplayMiss {
     Capture,
     RenderState,
     GroupUnavailable,
+}
+
+/// Top-level composition features used to size a movie's observation window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MovieContent {
+    Graphics,
+    Text,
+    Footage,
+    Composite,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EncoderChoice {
+    BuiltInDefault,
+    BuiltInFormat,
+    OpenDeclined,
+    DeclinedBeforeDispatch,
+    ExternalAccepted,
+    LiveProbeAccepted,
+    PreparedSettingsAccepted,
+    CachedVideo,
+    IntermediateCopy,
+}
+
+impl EncoderChoice {
+    pub fn explanation(self) -> &'static str {
+        match self {
+            Self::BuiltInDefault => "The built-in encoder ran because no external encoder was requested",
+            Self::BuiltInFormat => "This format uses the built-in writer",
+            Self::OpenDeclined => "The external request was declined at open, so the built-in encoder ran",
+            Self::DeclinedBeforeDispatch => "The helper confirmed no input was sent, allowing a built-in retry",
+            Self::ExternalAccepted => "The configured provider accepted the request and its codec configuration passed validation",
+            Self::LiveProbeAccepted => "The selected API passed the requested live packet probe and codec configuration checks",
+            Self::PreparedSettingsAccepted => "The helper confirmed the requested profile and prepared rate settings",
+            Self::CachedVideo => "The complete video was available from an earlier export",
+            Self::IntermediateCopy => "A matching intermediate supplied the video samples",
+        }
+    }
+}
+
+/// Evidence from a validated helper request. Does not attest physical execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncoderProbe {
+    /// Absent for a prepared settings probe without a checked packet count.
+    pub checked_packets: Option<u32>,
+    pub delay_bound_frames: u32,
+}
+
+/// Frozen before the final frame. All durations use the exporter's active clock.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WallForecast {
+    pub frames_done: u64,
+    pub elapsed_seconds: f64,
+    pub seconds_per_frame: f64,
+    pub pending_frames: Option<u64>,
+    pub predicted_wall_seconds: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MovieReceipt {
+    pub content: MovieContent,
+    pub choice: EncoderChoice,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe: Option<EncoderProbe>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forecast: Option<WallForecast>,
 }
 
 /// Where one export's time went, and what it ran on (the render log's summary line, #3713).
@@ -1719,6 +1786,8 @@ pub struct RenderTiming {
     pub group_repeats: Option<GroupRepeats>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub packet_replay: Option<PacketReplay>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub movie: Option<Box<MovieReceipt>>,
     /// The encoder: name, software or hardware, codec settings.
     pub encoder: String,
 }
@@ -1727,7 +1796,15 @@ impl RenderTiming {
     /// The one-line summary for the render log.
     pub fn summary(&self) -> String {
         let head = format!("export took {:.2} s for {} frames ({:.2} frames/s)", self.wall_seconds, self.frames, self.frames_per_second);
-        self.line(&head)
+        let mut line = self.line(&head);
+        if let Some(movie) = &self.movie {
+            line.push_str(". ");
+            line.push_str(movie.choice.explanation());
+            if let Some(f) = movie.forecast {
+                line.push_str(&format!(". Estimated {:.2} s total at frame {} ({:?})", f.predicted_wall_seconds, f.frames_done, movie.content));
+            }
+        }
+        line
     }
 
     /// The summary of a job that was stopped or failed `how` (the frames done are not counted).
