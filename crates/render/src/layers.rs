@@ -502,16 +502,18 @@ impl<'a> Renderer<'a> {
             && ctx.media_overrides.is_empty()
     }
 
+    /// A single placement is guaranteed without probing the shutter. Source
+    /// animation and mask blur still run independently of this decision.
+    pub fn single_placement(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
+        !self.blurred(ctx, layer) || (self.independent_2d(ctx, layer) && layer.transform().is_some_and(|tr| !tr.any_animated()))
+    }
+
     /// Motion-blur sub-samples for a layer buffer (1 = no motion blur). As in After Effects, a 2D
     /// layer gets about one sample per output pixel its corners travel during the shutter,
     /// at least Samples Per Frame and at most the comp's Adaptive Sample Limit; a layer that
     /// does not move within the shutter is drawn once.
     fn mb_samples(&self, ctx: &EvalCtx, layer: &Layer, window: SourceWindow) -> usize {
-        if self.paired_effect_source_for(ctx, layer).is_some() || !self.blurred(ctx, layer) {
-            return 1;
-        }
-        // Only placement is constant. Source animation and mask blur sample independently.
-        if self.independent_2d(ctx, layer) && layer.transform().is_some_and(|tr| !tr.any_animated()) {
+        if self.paired_effect_source_for(ctx, layer).is_some() || self.single_placement(ctx, layer) {
             return 1;
         }
         // The temporal grid belongs to the original layer. A transparent
