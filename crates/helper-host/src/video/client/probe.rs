@@ -44,6 +44,13 @@ impl NvencTrial {
 pub(super) struct CompactProbe {
     inputs: u32,
     readback: [u32; 2],
+    #[serde(default, deserialize_with = "hold_frames")]
+    hold_frames: Option<u64>,
+}
+
+// Absence denotes a normal compact session. Reject explicit nulls.
+fn hold_frames<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    serde::Deserialize::deserialize(d).map(Some)
 }
 
 #[derive(serde::Deserialize)]
@@ -145,9 +152,21 @@ impl Opened {
     /// A smaller readback is valid only on the separately requested MF path.
     /// Require one raw black picture in addition to the three checked markers.
     pub fn confirmed_compact_mf(&self, p: &EncodeParams) -> Option<(&'static str, u32)> {
+        self.compact_mf(p, None)
+    }
+
+    /// A finite movie hold requires an exact count and explicit selection.
+    pub fn confirmed_held_mf(&self, p: &EncodeParams, frames: u64) -> Option<(&'static str, u32)> {
+        if !(2..=600).contains(&frames) {
+            return None;
+        }
+        self.compact_mf(p, Some(frames))
+    }
+
+    fn compact_mf(&self, p: &EncodeParams, frames: Option<u64>) -> Option<(&'static str, u32)> {
         let bridge = self.bridge.as_ref()?;
         let compact = bridge.mf_compact.as_ref()?;
-        if bridge.probe_inputs.is_some_and(|n| n != compact.inputs) {
+        if compact.hold_frames != frames || bridge.probe_inputs.is_some_and(|n| n != compact.inputs) {
             return None;
         }
         let mode = bridge.confirmed_request("mf", &p.profile, 8, p.bitrate_kbps)?;
@@ -391,6 +410,15 @@ mod tests {
         assert!(session(&receipt).confirmed_compact_mf(&params).is_none());
         receipt["mf_compact"] = json!({"inputs":4,"readback":[480,270]});
         assert!(session(&receipt).confirmed_compact_mf(&params).is_some());
+        assert!(session(&receipt).confirmed_held_mf(&params, 40).is_none());
+        let mut held = receipt.clone();
+        held["mf_compact"]["hold_frames"] = json!(40);
+        assert!(session(&held).confirmed_held_mf(&params, 40).is_some());
+        assert!(session(&held).confirmed_held_mf(&params, 39).is_none());
+        assert!(session(&held).confirmed_compact_mf(&params).is_none());
+        assert!(session(&held).confirmed_probe("MF", &params, 8).is_none());
+        held["mf_compact"]["hold_frames"] = json!(null);
+        assert!(serde_json::from_value::<super::super::BridgeReceipt>(held).is_err());
         for malformed in [json!([4, [480, 270]]), json!(null)] {
             let mut bad = receipt.clone();
             bad["mf_compact"] = malformed;
