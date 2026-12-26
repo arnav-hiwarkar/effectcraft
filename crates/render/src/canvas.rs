@@ -51,15 +51,17 @@ impl ByteRows<'_> {
         px[0]
     }
 
-    /// Fill two tightly packed rows, or return false for a background-only
-    /// pair. Scratch may still contain an earlier pair when this returns false.
-    pub fn draw_pair(&self, pair: usize, scratch: &mut Vec<[u8; 4]>) -> bool {
+    /// Two tightly packed rows covering just the returned luma columns.
+    /// The sides are even for 4:2:0. Other cells use [`Self::background`].
+    pub fn draw_pair(&self, pair: usize, scratch: &mut Vec<[u8; 4]>) -> std::ops::Range<usize> {
         let (w, h) = self.size();
-        if pair >= h as usize / 2 || !effectcraft_raster::warp::draw_byte_pair(&self.canvas.waiting, 2 * pair, w as usize, scratch) {
-            return false;
+        if pair >= h as usize / 2 || !w.is_multiple_of(2) {
+            scratch.clear();
+            return 0..0;
         }
+        let cols = effectcraft_raster::warp::draw_byte_pair(&self.canvas.waiting, 2 * pair, scratch);
         self.to.convert(scratch);
-        true
+        cols
     }
 }
 
