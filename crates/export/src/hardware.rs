@@ -891,6 +891,13 @@ impl VideoEncoder for Hardware<'_> {
         self.checked(packets, false)
     }
     fn flush(&mut self) -> Result<Vec<Packet>> {
+        // A helper could return one valid sample per input for a truncated
+        // render. Catch that upstream error before drain, without blaming
+        // the device or accepting the prefix as the requested movie.
+        let (submitted, expected) = (self.samples.submitted, self.traffic.expected);
+        if submitted != expected {
+            return Err(ExportError::Encode(format!("submitted {submitted} frames for a hardware stream of {expected} frames")));
+        }
         let rest = self.job.finish()?;
         self.checked(rest, true)
     }
@@ -1167,8 +1174,11 @@ mod tests {
             transfer: 1,
             matrix: 1,
         };
-        let job = Keeper { config };
-        let mut hw = Hardware::new(Box::new(job), &r, Codes { primaries: 1, transfer: 1, matrix: 1 }, BitDepth::Bpc8).unwrap();
+        let make = || {
+            let job = Keeper { config: config.clone() };
+            Hardware::new(Box::new(job), &r, Codes { primaries: 1, transfer: 1, matrix: 1 }, BitDepth::Bpc8).unwrap()
+        };
+        let mut hw = make();
         hw.previous = Some(Weak::new());
         let mapped = |byte: u8| {
             Arc::new(Pixels::Mapped(effectcraft_render::SurfaceLease {
@@ -1179,6 +1189,12 @@ mod tests {
         };
         let a = mapped(16);
         let b = mapped(17);
+        // Draining a prefix must fail locally, even for a delayed provider
+        // that has issued no packets. Keeper panics on finish or rejection.
+        let mut short = make();
+        short.encode_shared(&a, 0, None).unwrap();
+        assert!(matches!(short.flush(), Err(ExportError::Encode(_))));
+        drop(short);
         for (k, picture) in [&a, &a, &b, &a, &a].into_iter().enumerate() {
             hw.encode_shared(picture, k as u64, None).unwrap();
         }

@@ -31,7 +31,7 @@ use effectcraft_time::FrameRate;
 const MOCK_API: &str = "EC_STAND_IN_API";
 const SCENARIO: &str = "EC_STAND_IN";
 const ALONE: &str = "EC_ALONE";
-/// A file the stand-in writes its process id to once it hangs.
+/// Records a hang or a protocol milestone for the isolated parent test.
 const MARK: &str = "EC_STAND_IN_MARK";
 const FRAMES: u64 = 70;
 
@@ -108,7 +108,12 @@ impl StandIn {
             }
             VideoRequest::EncodeFlush { job, out } => self.flush(job, out),
             VideoRequest::Cancel { .. } if self.is("device_lost_then_crash") => std::process::exit(3),
-            VideoRequest::Cancel { job } => say(&VideoReply::Cancelled { job }),
+            VideoRequest::Cancel { job } => {
+                if self.scenario.starts_with("large_") {
+                    std::fs::write(std::env::var_os(MARK).unwrap(), "cancel").unwrap();
+                }
+                say(&VideoReply::Cancelled { job });
+            }
             VideoRequest::EncodeClose { .. } => self.encoder = None,
             VideoRequest::Shutdown => return false,
         }
@@ -244,10 +249,13 @@ impl StandIn {
             std::process::exit(3);
         }
         if frame == 40 {
+            if self.scenario.starts_with("large_") {
+                std::fs::write(std::env::var_os(MARK).unwrap(), "frame reached").unwrap();
+            }
             match self.scenario.as_str() {
                 "crash_at_frame" => std::process::exit(3),
                 "hang_at_frame" => hang(),
-                "device_lost" | "device_lost_then_crash" => {
+                "device_lost" | "device_lost_then_crash" | "large_loss" => {
                     self.failed = true;
                     return say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::DeviceLost, message: "the GPU was reset".into() });
                 }
@@ -276,6 +284,9 @@ impl StandIn {
 
     fn flush(&mut self, job: u64, out: Region) {
         match self.scenario.as_str() {
+            "large_drain" => {
+                return say(&VideoReply::Error { job, frame: None, code: ErrorCode::DeviceLost, message: "lost during drain".into() });
+            }
             "crash_at_flush" => std::process::exit(3),
             "hang_at_flush" => hang(),
             _ => {}
@@ -332,7 +343,7 @@ impl StandIn {
         if self.is("filler") {
             ready.iter_mut().for_each(|p| p.data.extend(FILLER));
         }
-        if self.is("large") {
+        if self.is("large") || self.scenario.starts_with("large_") {
             // A filler NAL unit, which a decoder skips: 200 kB a frame.
             let filler = [&(200_000u32).to_be_bytes()[..], &[12], &[0xff; 199_998], &[0x80]].concat();
             ready.iter_mut().for_each(|p| p.data.extend(&filler));
@@ -354,6 +365,10 @@ impl StandIn {
 
 /// Run `test` in a process that runs nothing else, with files of at most `kib` when given.
 fn alone(name: &str, kib: Option<u32>, test: impl FnOnce()) {
+    isolated(name, kib, &[], test);
+}
+
+fn isolated(name: &str, kib: Option<u32>, env: &[(&str, &str)], test: impl FnOnce()) {
     if std::env::var(ALONE).is_ok_and(|n| n == name) {
         return test();
     }
@@ -368,6 +383,7 @@ fn alone(name: &str, kib: Option<u32>, test: impl FnOnce()) {
             sh
         }
     };
+    child.envs(env.iter().copied());
     let config = tempfile::tempdir().expect("settings folder");
     let out = child.args(args).env(ALONE, name).env("EFFECTCRAFT_CONFIG_DIR", config.path()).output().expect("start the test again");
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -918,6 +934,90 @@ fn after_the_first_frame_every_failure_ends_the_export_and_keeps_the_earlier_ren
         let path = dir.path().join("movie.mp4");
         export(&HardwareExporter::new(helper("crash_at_frame")), &module(OutputFormat::H264), &path, None, &mut |_| true).expect_err("crash");
         assert!(!path.exists());
+    });
+}
+
+#[test]
+fn late_failure_never_publishes_or_replaces_a_warm_history() {
+    let name = "late_failure_never_publishes_or_replaces_a_warm_history";
+    isolated(name, None, &[("EFFECTCRAFT_ASYNC_IO", "1"), ("EFFECTCRAFT_TESSERA_EVEN_GROUPS", "0")], || {
+        let root = tempfile::tempdir().unwrap();
+        let cache = DiskCache::open(root.path().join("cache"), 1 << 26).unwrap();
+        let (project, comp) = project();
+        let om = module(OutputFormat::H264);
+        let mut refused = helper("refuses");
+        refused.fallback_history = true;
+        let software = HardwareExporter::new(refused);
+        let history = |path: &Path| {
+            let r = export_with_cache(&software, &om, path, None, &mut |_| true, (&project, comp), Some(&cache)).unwrap();
+            cache.flush();
+            r.timing.unwrap().reused_frames
+        };
+        let seed = root.path().join("seed.mp4");
+        assert_eq!(history(&seed), 0);
+        let movie = std::fs::read(&seed).unwrap();
+
+        for (scenario, reason, replace) in [
+            ("large_loss", "the GPU was reset", true),
+            ("large_drain", "lost during drain", false),
+            ("large_drain", "lost during drain", true),
+            ("large_cancel", CANCELLED, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("movie.mp4");
+            if replace {
+                std::fs::write(&path, &movie).unwrap();
+            }
+            let mark = root.path().join(format!("{scenario}-{replace}"));
+            let child_mark = mark.clone();
+            let adapter = VideoAdapter::new(VideoProvider::Vaapi, move || {
+                let mut cmd = Command::new(std::env::current_exe().unwrap());
+                cmd.args(["--exact", "hardware_video::stand_in", "--nocapture"]).env(SCENARIO, scenario).env(MOCK_API, "vaapi").env(MARK, &child_mark);
+                cmd
+            });
+            let never = VideoAdapter::new(VideoProvider::Amf, || panic!("retried after dispatch"));
+            let mut provider = VideoHelperEncoder::from_adapters(vec![adapter, never]).unwrap();
+            provider.fallback_history = true;
+            let exporter = HardwareExporter::new(provider);
+            let unchanged = || {
+                if replace {
+                    assert!(std::fs::read(&path).unwrap() == movie, "{scenario}");
+                } else {
+                    assert!(!path.exists(), "{scenario}");
+                }
+            };
+            let mut last = 0;
+            let mut progress = |done| {
+                unchanged();
+                assert!(done >= last);
+                last = done;
+                scenario != "large_cancel" || done < FRAMES
+            };
+            let result = export_with_cache(&exporter, &om, &path, None, &mut progress, (&project, comp), Some(&cache));
+            let error = result.expect_err(scenario);
+            assert!(error.contains(reason), "{scenario}: {error}");
+            assert!(last > 0, "{scenario}");
+            assert_eq!(last == FRAMES, scenario != "large_loss", "{scenario}: {last}");
+            assert_eq!(std::fs::read_to_string(&mark).unwrap(), "frame reached", "{scenario}");
+            unchanged();
+            let log = PathBuf::from(effectcraft_project::render_queue::log_path(&path.to_string_lossy()));
+            for entry in std::fs::read_dir(dir.path()).unwrap() {
+                let name = entry.unwrap().path();
+                assert!(name == path || name == log, "left {name:?}");
+            }
+            if scenario == "large_cancel" {
+                assert!(!log.exists());
+            } else {
+                let text = std::fs::read_to_string(log).unwrap();
+                let phase = if scenario == "large_loss" { "input frame index 40" } else { "encoder drain" };
+                assert!(text.contains("hardware encoder: VAAPI") && text.contains(reason) && text.contains(phase), "{text}");
+                assert!(!text.contains("cached software video"), "{text}");
+            }
+
+            cache.flush();
+            assert_eq!(history(&path), FRAMES, "{scenario}");
+            assert!(std::fs::read(&path).unwrap() == movie, "{scenario}");
+        }
     });
 }
 

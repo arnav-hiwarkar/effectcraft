@@ -133,6 +133,41 @@ fn is_default_depth(depth: &u8) -> bool {
     *depth == default_depth()
 }
 
+// Derived struct deserializers can also accept positional arrays. Require
+// named units for NVENC controls while preserving absent v1 extensions.
+pub(super) fn nvenc_object<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Object<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+        type Value = Option<T>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a named NVENC object")
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Some)
+        }
+    }
+    d.deserialize_any(Object(std::marker::PhantomData))
+}
+
+/// Positive NVENC HEVC target quality with a separate peak. No average
+/// bitrate is implied and zero (automatic) is never a target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NvencCq {
+    pub quality: u8,
+    pub peak_kbps: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EncodeOpen {
     pub job: u64,
@@ -145,6 +180,8 @@ pub struct EncodeOpen {
     /// HEVC fixed luma QP requires separate advertisement and probe samples.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hevc_cqp: Option<u8>,
+    #[serde(default, deserialize_with = "nvenc_object", skip_serializing_if = "Option::is_none")]
+    pub nvenc_cq: Option<NvencCq>,
     /// Experimental VT quality replaces bitrate. A quality job puts zero in bitrate_kbps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vt_quality_permille: Option<u16>,
@@ -306,9 +343,32 @@ pub fn parse_reply(line: &str) -> Option<Result<VideoReply, String>> {
     parse_with_json(line).map(|parsed| parsed.map(|(reply, _)| reply))
 }
 
+/// A bounded read can also end at EOF or the byte limit. Never treat a
+/// fragment as a complete reply or start a new record inside an oversized
+/// line. The driver can write arbitrary text before the protocol marker.
+pub(super) fn parse_stdout(bytes: &[u8]) -> Option<Result<(VideoReply, &str), String>> {
+    if bytes.len() > MAX_LINE {
+        return Some(Err("video helper reply exceeded the stdout line limit".into()));
+    }
+    let line = match std::str::from_utf8(bytes) {
+        Ok(line) => line,
+        Err(_) => {
+            let at = bytes.windows(MAGIC.len()).position(|part| part == MAGIC.as_bytes())?;
+            let Ok(line) = std::str::from_utf8(&bytes[at..]) else {
+                return Some(Err("video helper reply is not UTF-8".into()));
+            };
+            line
+        }
+    };
+    if !line.ends_with('\n') && line.contains(MAGIC) {
+        return Some(Err("video helper reply ended before its newline".into()));
+    }
+    parse_with_json(line)
+}
+
 /// Keep the original object available for opt-in provider extensions without
 /// changing the v1 message constructors or reserializing away unknown fields.
-pub(super) fn parse_with_json(line: &str) -> Option<Result<(VideoReply, &str), String>> {
+fn parse_with_json(line: &str) -> Option<Result<(VideoReply, &str), String>> {
     let at = line.find(MAGIC)?;
     if line.len() > MAX_LINE {
         return Some(Err(format!("a reply line of {} bytes is longer than the {MAX_LINE} allowed", line.len())));
@@ -377,6 +437,7 @@ mod tests {
             rate: [30, 1],
             bitrate_kbps: 15_000,
             hevc_cqp: None,
+            nvenc_cq: None,
             vt_quality_permille: None,
             profile: "high".into(),
             bit_depth: 8,
@@ -394,6 +455,29 @@ mod tests {
         assert_eq!(frame.matches(r#""stride":1920"#).count(), 3);
         // Requests round-trip.
         assert_eq!(serde_json::from_str::<VideoRequest>(line.trim_end()).unwrap(), open);
+    }
+
+    #[test]
+    fn mutated_probe_lines_cannot_repair_a_truncated_or_corrupt_reply() {
+        let json = r#"{"op":"encode.opened","job":7,"codec_config":"AQID","delay":1,"hardware":true,"extra":"text"}"#;
+        let seed = format!("{MAGIC}{json}\r\n").into_bytes();
+        let good = [b"driver \xff".as_slice(), &seed].concat();
+        assert!(matches!(parse_stdout(&good), Some(Ok((VideoReply::EncodeOpened { job: 7, .. }, _)))));
+        assert!(parse_stdout(b"driver \xff\n").is_none());
+
+        for end in MAGIC.len()..seed.len() {
+            assert!(matches!(parse_stdout(&seed[..end]), Some(Err(_))), "cut at {end}");
+        }
+        for index in MAGIC.len()..seed.len() - 2 {
+            let mut corrupt = seed.clone();
+            corrupt[index] = 0xff;
+            assert!(matches!(parse_stdout(&corrupt), Some(Err(_))), "byte {index}");
+        }
+        let mut padded = vec![b' '; MAX_LINE - seed.len()];
+        padded.extend_from_slice(&seed);
+        assert!(matches!(parse_stdout(&padded), Some(Ok(_))));
+        padded.insert(0, b' ');
+        assert!(matches!(parse_stdout(&padded), Some(Err(_))));
     }
 
     #[test]

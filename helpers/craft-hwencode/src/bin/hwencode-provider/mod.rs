@@ -7,6 +7,7 @@ mod intel;
 mod mf;
 mod modes;
 mod nvenc;
+mod nvenc_cq;
 mod packets;
 mod picture;
 mod vaapi;
@@ -134,6 +135,8 @@ struct Open {
     rate: [u32; 2],
     bitrate_kbps: u32,
     hevc_cqp: Option<u8>,
+    #[serde(default, deserialize_with = "nvenc_cq::target_object")]
+    nvenc_cq: Option<nvenc_cq::Target>,
     keyint: u32,
     colour: Colour,
     slots: Vec<Slot>,
@@ -163,10 +166,11 @@ impl Open {
 
     fn validate(&self, api: &str, len: u64) -> Result<u64> {
         let [n, d] = self.rate;
-        match (self.hevc_cqp, self.bitrate_kbps) {
-            (None, 1..=500_000) => {}
-            (Some(1..=51), 0) if self.codec == Codec::Hevc && self.keyint >= 2 => {}
-            _ => return Err(invalid("expected bitrate or HEVC fixed QP with a predicted picture")),
+        match (self.hevc_cqp, self.nvenc_cq, self.bitrate_kbps) {
+            (None, None, 1..=500_000) => {}
+            (Some(1..=51), None, 0) if self.codec == Codec::Hevc && self.keyint >= 2 => {}
+            (None, Some(target), 0) if target.supports(api, self) => {}
+            _ => return Err(invalid("expected bitrate, HEVC fixed QP or capped NVENC target quality")),
         }
         let colour = Colour { primaries: 1, transfer: 1, matrix: 1, range: Range::Limited };
         if self.device != api
@@ -307,10 +311,11 @@ struct Job {
     encoder: Encoder,
     headers: Headers,
     picture: Picture,
-    mf_hold: Option<u64>,
+    hold_frames: Option<u64>,
     scratch: Option<Picture>,
     cqp_probe: Vec<String>,
     b1_probe: Vec<(i64, i64, String)>,
+    cq_evidence: Option<nvenc_cq::Evidence>,
     sent: u64,
     // Counts probe packets too. Movie timestamps start at the next IDR.
     received: u64,
@@ -323,7 +328,9 @@ struct Job {
 impl Job {
     fn open(install: &Install, mut plan: Open, file: &File) -> Result<Self> {
         let end = plan.validate(install.api, file.metadata()?.len())?;
-        plan.vaapi_queue = vaapi::Queue::negotiate(&plan, install.reorder, std::env::var_os("EFFECTCRAFT_VAAPI_ASYNC").as_deref())?;
+        let requested = std::env::var_os("EFFECTCRAFT_VAAPI_ASYNC");
+        let default = install.vaapi_loop().then_some(std::ffi::OsStr::new("1"));
+        plan.vaapi_queue = vaapi::Queue::negotiate(&plan, install.reorder, requested.as_deref().or(default))?;
         let by = Instant::now() + Duration::from_secs(15);
         let reorder = install.reorder;
         if install.api == "mf" && reorder && plan.codec != Codec::H264 {
@@ -338,20 +345,29 @@ impl Job {
         if install.trial != Trial::Off && plan.keyint <= nvenc::CUT as u32 {
             return Err(invalid("NVENC trial needs a GOP longer than the probe cut"));
         }
+        if let Some(target) = plan.nvenc_cq {
+            if !install.supports_cq(plan.codec) {
+                return Err(invalid("NVENC target quality conflicts with provider settings"));
+            }
+            let mut recycled = None;
+            let evidence = target.reference(|point| {
+                let arm = Open { nvenc_cq: Some(point), ..plan.clone() };
+                let (job, trace) = Self::probe(install, arm, end, by, Trial::Off, false, recycled.take())?;
+                recycled = Some(job.drain_probe(file, by)?);
+                Ok(trace)
+            })?;
+            let (mut job, live) = Self::probe(install, plan, end, by, Trial::Off, false, recycled)?;
+            evidence.verify_live(live)?;
+            job.cq_evidence = Some(evidence);
+            return Ok(job);
+        }
         if matches!(install.trial, Trial::Off | Trial::Control) {
             return Self::probe(install, plan, end, by, install.trial, false, None).map(|(job, _)| job);
         }
         let mut recycled = None;
         let expected = install.trial.reference(|trial, alternate| {
-            let (mut job, trace) = Self::probe(install, plan.clone(), end, by, trial, alternate, recycled.take())?;
-            // No movie input exists. Validate the trailing preroll and exit
-            // without reserving or writing any exchange output.
-            let drain = job.encoder.close_input(by).and_then(|()| job.deliver(file, Region { offset: 0, len: 0 }, 0, by));
-            drain.map_err(|error| job.encoder.probe_error(error, by))?;
-            job.encoder.finish(by)?;
-            // No movie input or retained surface has touched this picture.
-            // Frame zero restores all luma. UV and P010 padding stay neutral.
-            recycled = Some(job.picture);
+            let (job, trace) = Self::probe(install, plan.clone(), end, by, trial, alternate, recycled.take())?;
+            recycled = Some(job.drain_probe(file, by)?);
             Ok(trace)
         })?;
         let (job, live) = Self::probe(install, plan, end, by, install.trial, false, recycled)?;
@@ -359,6 +375,15 @@ impl Job {
             return Err(invalid("live NVENC probe did not reproduce the trial"));
         }
         Ok(job)
+    }
+
+    // No movie input exists. Validate every trailing packet and the exit
+    // status before reusing just the input picture in the next session.
+    fn drain_probe(mut self, file: &File, by: Instant) -> Result<Picture> {
+        let drain = self.encoder.close_input(by).and_then(|()| self.deliver(file, Region { offset: 0, len: 0 }, 0, by));
+        let result = drain.and_then(|_| self.encoder.finish(by));
+        result.map_err(|error| self.encoder.probe_error(error, by))?;
+        Ok(self.picture)
     }
 
     fn probe(install: &Install, plan: Open, end: u64, by: Instant, trial: Trial, alternate: bool, recycled: Option<Picture>) -> Result<(Self, Trace)> {
@@ -382,7 +407,7 @@ impl Job {
         let mut annex_b = Vec::new();
         let result = encoder.preroll(
             &mut picture,
-            install.probe_inputs(),
+            install.probe_inputs(&plan),
             received,
             by,
             |picture, frame| {
@@ -391,8 +416,11 @@ impl Job {
                     mf::paint(&mut picture.bytes, frame, reorder);
                     return;
                 }
+                if plan.nvenc_cq.is_some() && frame == 0 {
+                    nvenc_cq::texture(&mut picture.bytes, &plan);
+                }
                 if trial != Trial::Off {
-                    nvenc::paint(&mut picture.bytes, &plan, frame as usize, alternate);
+                    nvenc::paint(&mut picture.bytes, &plan, frame as usize, alternate, install.trial.prefix());
                 } else if reorder {
                     picture.probe_motion(&plan, frame);
                 }
@@ -405,7 +433,7 @@ impl Job {
                 }
                 trace[index as usize] = sample.slice_len;
                 let forced = index == 0 || index == install.forced_probe();
-                if trial != Trial::Off && sample.key && !forced {
+                if (trial != Trial::Off || plan.nvenc_cq.is_some()) && sample.key && !forced {
                     return Err(invalid("unexpected IDR in NVENC comparison"));
                 }
                 order.accept(index, packet.pts, sample.key, sample.b, forced)?;
@@ -438,8 +466,25 @@ impl Job {
             mf::verify(install.program.command(), &plan, annex_b, install.mf_compact, reorder, by)?;
         }
         encoder.active(by)?;
-        let mf_hold = install.mf_hold;
-        let job = Self { plan, end, encoder, headers, picture, mf_hold, scratch: None, cqp_probe, b1_probe, sent: 0, received, preroll, reorder, order, bytes: 0 };
+        let hold_frames = install.hold_frames;
+        let job = Self {
+            plan,
+            end,
+            encoder,
+            headers,
+            picture,
+            hold_frames,
+            scratch: None,
+            cqp_probe,
+            b1_probe,
+            cq_evidence: None,
+            sent: 0,
+            received,
+            preroll,
+            reorder,
+            order,
+            bytes: 0,
+        };
         Ok((job, trace))
     }
 
@@ -448,15 +493,15 @@ impl Job {
             return Err(invalid("invalid input frame number"));
         }
         let by = Instant::now() + Duration::from_secs(20);
-        if self.mf_hold.is_some_and(|count| frame >= count) {
-            return Err(invalid("too many MF hold submissions"));
+        if self.hold_frames.is_some_and(|count| frame >= count) {
+            return Err(invalid("too many held movie submissions"));
         }
-        let out = if self.mf_hold.is_some() && frame > 0 {
+        let out = if self.hold_frames.is_some() && frame > 0 {
             self.picture.verify_hold(&mut self.scratch, file, &self.plan, slot, input)?
         } else {
             let out = self.picture.read(file, &self.plan, slot, input)?;
             self.picture.bytes = self.encoder.write(std::mem::take(&mut self.picture.bytes), by)?;
-            if self.mf_hold.is_some() {
+            if self.hold_frames.is_some() {
                 self.encoder.close_input(by)?;
             }
             out
@@ -474,8 +519,8 @@ impl Job {
     fn flush(&mut self, file: &File, out: Region) -> Result<Vec<Value>> {
         out.end(self.end, file.metadata()?.len())?;
         let by = Instant::now() + Duration::from_secs(20);
-        match self.mf_hold {
-            Some(n) if n != self.sent => return Err(invalid("incomplete MF hold submissions")),
+        match self.hold_frames {
+            Some(n) if n != self.sent => return Err(invalid("incomplete held movie submissions")),
             Some(_) => {} // EOF was sent with movie frame zero.
             None => self.encoder.close_input(by)?,
         }
@@ -499,6 +544,9 @@ impl Job {
             // Preserve the existing maximum-gap policy for zero-B jobs.
             // Reordered jobs also require every scheduled cut at its exact PTS.
             let interval = u64::from(self.plan.keyint);
+            if frame.is_none() && self.plan.nvenc_cq.is_some() && sample.key && index - self.order.last_key != interval {
+                return Err(invalid("unexpected IDR in trailing NVENC target quality probe"));
+            }
             let forced = frame.is_some_and(|n| n == 0 || index - self.order.last_key >= interval || (self.reorder && n.is_multiple_of(interval)));
             self.order.accept(index, packet.pts, sample.key, sample.b, forced)?;
             if frame.is_none() {
@@ -544,7 +592,10 @@ fn hello(install: &Install) -> Result<()> {
     let encode: Vec<_> = formats(api)
         .filter(|(codec, _, _)| api != "mf" || !install.reorder || *codec == Codec::H264)
         .filter_map(|(codec, profile, depth)| {
-            let modes = install.modes.controls(codec);
+            let mut modes = install.modes.controls(codec).to_vec();
+            if install.supports_cq(codec) {
+                modes.push("nvenc_cq");
+            }
             if modes.is_empty() {
                 return None;
             }
@@ -642,7 +693,7 @@ pub fn run() -> Result<()> {
                                 reply["surface_patch_v1"] = json!(true);
                             }
                             reply["requested_mode"] = json!(mode);
-                            reply["probe_inputs"] = json!(install.probe_inputs());
+                            reply["probe_inputs"] = json!(install.probe_inputs(&job.plan));
                         }
                         if install.api == "mf" {
                             reply["d3d11va_verified_frames"] = json!(job.received);
@@ -652,19 +703,27 @@ pub fn run() -> Result<()> {
                             #[cfg(windows)]
                             if install.mf_compact {
                                 reply["mf_compact"] = json!({
-                                    "inputs":install.probe_inputs(),
+                                    "inputs":install.probe_inputs(&job.plan),
                                     "readback":mf::readback(job.plan.width, job.plan.height)
                                 });
-                                if let Some(frames) = job.mf_hold {
+                                if let Some(frames) = job.hold_frames {
                                     reply["mf_compact"]["hold_frames"] = json!(frames);
                                 }
                             }
+                        }
+                        if let Some(evidence) = job.cq_evidence.take() {
+                            reply["probe_inputs"] = json!(install.probe_inputs(&job.plan));
+                            reply["nvenc_cq_probe"] = json!(evidence);
                         }
                         if let Some(receipt) = install.trial.receipt() {
                             reply["nvenc_trial"] = receipt;
                         }
                         if let Some(queue) = job.plan.vaapi_queue {
                             reply["requested_vaapi"] = queue.receipt(&job.plan);
+                            if let Some(frames) = job.hold_frames {
+                                reply["requested_vaapi"]["hold_frames"] = json!(frames);
+                                reply["probe_inputs"] = json!(install.probe_inputs(&job.plan));
+                            }
                         }
                         if install.modes.b1() {
                             reply["b1_probe"] = json!(std::mem::take(&mut job.b1_probe));
