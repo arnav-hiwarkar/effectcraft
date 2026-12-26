@@ -170,3 +170,20 @@ fn a_spatial_step_between_grades_never_reads_a_clipped_backdrop() {
         assert!(cx.clip_output(&mut cx.renderer_on(crate::JobRenderer::Cpu)).is_none(), "{effect}");
     }
 }
+
+#[test]
+fn zero_radius_on_the_first_field_does_not_clip_the_second_fields_blur() {
+    let (mut project, id) = graded_artwork("ec.blur.gaussian", true);
+    let settings = RenderSettings { field_render: FieldRender::LowerFirst, ..Default::default() };
+    let FrameSample::Fields { first, second, .. } = settings.sample(project.comp(id).unwrap(), 3) else { panic!() };
+    let effects = project.comp_mut(id).unwrap().layers[0].props.sub_mut("effects").unwrap();
+    let effectcraft_project::Node::Group(blur) = &mut effects.children[1] else { panic!() };
+    blur.prop_mut("blurriness").unwrap().keys = vec![Keyframe::new(first, Value::Scalar(0.0)), Keyframe::new(second, Value::Scalar(24.0))];
+    let crop = Crop { enabled: true, top: 13, left: 17, right: 47, bottom: 39, ..Default::default() };
+    let output = OutputModule { crop, ..OutputModule::for_format(OutputFormat::Hevc) };
+    let job = job(&project, id, &settings, &output);
+    let mut cx = Cx::new(&job);
+    cx.clip_crop = true;
+    let sample = block_on(cx.render_sample(cx.comp().unwrap(), 3, crate::JobRenderer::Cpu));
+    assert!(matches!(sample, Sample::Full(_)));
+}
