@@ -13,6 +13,7 @@ use super::{Block, MAX_GROUP_BYTES, StagedWebm, Writer, frame_ms, same_picture, 
 use crate::credits::{self, Permit, Stage};
 use crate::encode::{Input, Packet, Pixels, VideoEncoder, output_codes};
 use crate::hevc_av1::Av1;
+use crate::hevc_av1::ladder::{Input as LadderInput, Scaled};
 use crate::pipeline::{Stage as Phase, resize_output};
 use crate::webm::OpusMix;
 use crate::webm_av1::Renditions;
@@ -39,7 +40,7 @@ fn compatible(leader: &OutputModule, other: &OutputModule) -> bool {
 struct Scale {
     size: (u32, u32),
     quality: Option<ResizeQuality>,
-    pixels: Option<Pixels>,
+    pixels: Scaled,
 }
 
 struct Rung {
@@ -123,7 +124,7 @@ impl Video {
             Some(slot)
         } else {
             let slot = scales.len();
-            scales.push(Scale { size: (w, h), quality, pixels: None });
+            scales.push(Scale { size: (w, h), quality, pixels: Scaled::default() });
             Some(slot)
         };
         Ok(Self {
@@ -139,14 +140,13 @@ impl Video {
         })
     }
 
-    fn encode(&mut self, scales: &[Scale], pixels: &Pixels, index: u64, key: bool, limit: usize) -> Option<Packet> {
+    fn encode(&mut self, scales: &[Scale], pixels: LadderInput<'_>, index: u64, key: bool, limit: usize) -> Option<Packet> {
         let input = match self.scale {
-            Some(slot) => scales.get(slot)?.pixels.as_ref()?,
+            Some(slot) => scales.get(slot)?.pixels.input()?,
             None => pixels,
         };
-        let mut output = self.encoder.encode(input, index).ok()?;
-        let packet = output.pop()?;
-        if !output.is_empty() || packet.key != key || packet.cto != 0 || packet.data.is_empty() || packet.data.capacity() > limit {
+        let packet = self.encoder.encode_rendition(input, index)?;
+        if packet.key != key || packet.cto != 0 || packet.data.is_empty() || packet.data.capacity() > limit {
             return None;
         }
         Some(packet)
@@ -280,7 +280,7 @@ impl Renditions for Ladder<'_> {
 
     fn prepare(&mut self, job: &Cx, comp: &Comp, image: Image, input: Input, size: (u32, u32)) -> Image {
         for scale in &mut self.scales {
-            scale.pixels = None;
+            scale.pixels.clear();
             if stopped(job) {
                 continue;
             }
@@ -294,7 +294,8 @@ impl Renditions for Ladder<'_> {
                 reconstruct::refine(&image, output);
                 self.reconstructions += 1;
             }
-            scale.pixels = Some(input.pack(job, comp, scaled.as_ref().unwrap_or(&image), job.output.channels, w, h));
+            let pixels = input.pack(job, comp, scaled.as_ref().unwrap_or(&image), job.output.channels, w, h);
+            scale.pixels.set(pixels, scale.size);
             self.packs += u64::from(scaled.is_some());
         }
         if self.reconstruct_leader {
@@ -307,7 +308,7 @@ impl Renditions for Ladder<'_> {
         }
     }
 
-    fn picture(&mut self, job: &Cx, index: u64, pixels: &Pixels, packets: &[Packet]) {
+    fn picture(&mut self, job: &Cx, index: u64, encoder: &Av1, pixels: &Pixels, packets: &[Packet]) {
         let [leader] = packets else {
             self.truncate(0);
             return;
@@ -326,6 +327,7 @@ impl Renditions for Ladder<'_> {
             }
         }
         let width = self.workers.as_ref().map_or(1, |g| g.reserved().workers);
+        let pixels = encoder.ladder_input(pixels, index);
         let scales = &self.scales;
         let mut keep = 0;
         let mut parallel = false;

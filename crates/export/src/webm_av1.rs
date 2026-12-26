@@ -46,7 +46,7 @@ pub(crate) trait Renditions: Send {
     fn open(&mut self, job: &Cx, video_track: &[u8]);
     fn needs_image(&self) -> bool;
     fn prepare(&mut self, job: &Cx, comp: &Comp, image: effectcraft_raster::Image, input: Input, size: (u32, u32)) -> effectcraft_raster::Image;
-    fn picture(&mut self, job: &Cx, index: u64, pixels: &Pixels, packets: &[Packet]);
+    fn picture(&mut self, job: &Cx, index: u64, encoder: &crate::hevc_av1::Av1, pixels: &Pixels, packets: &[Packet]);
     fn drain(&mut self, job: &Cx, until: Tick, last: bool, leader: &[Block], mix: &mut OpusMix);
 }
 
@@ -137,7 +137,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
                         return Err(crate::ExportError::Cancelled);
                     }
                     let packets = job.timed(Stage::Encode, || priors::submit_av1(producer.as_ref(), gops.first(), &px, k))?;
-                    rungs.picture(job, k, &px, &packets);
+                    rungs.picture(job, k, gops.first(), &px, &packets);
                     for p in packets {
                         blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, discard_ns: 0, data: p.data });
                     }
@@ -174,7 +174,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
                     // Rate-only ladders keep the ordinary held-picture and
                     // render-ahead paths. No second conversion or image copy.
                     if let Some(rungs) = &mut ladder {
-                        rungs.picture(job, k, &px, &packets);
+                        rungs.picture(job, k, venc, &px, &packets);
                     }
                     for p in packets {
                         keep(&stream, &p);

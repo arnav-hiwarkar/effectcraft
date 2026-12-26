@@ -4,6 +4,8 @@
 
 mod changes;
 mod hold;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod ladder;
 mod still;
 
 use changes::Changes;
@@ -389,6 +391,8 @@ pub(crate) struct Av1 {
     codes: Codes,
     planes: Words,
     hold: Option<hold::Hold>,
+    #[cfg(not(target_arch = "wasm32"))]
+    widened_at: Option<u64>,
 }
 
 /// The AV1 encoder settings for an output module.
@@ -412,7 +416,17 @@ impl Av1 {
         (cfg.color_primaries, cfg.transfer_characteristics, cfg.matrix_coefficients) = (codes.primaries, codes.transfer, codes.matrix);
         let bits = cfg.bit_depth;
         let enc = craft_video::av1::Encoder::new(cfg).map_err(enc_err)?;
-        Ok(Av1 { enc, w, h, bits, codes, planes: Words::default(), hold: None })
+        Ok(Av1 {
+            enc,
+            w,
+            h,
+            bits,
+            codes,
+            planes: Words::default(),
+            hold: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            widened_at: None,
+        })
     }
 
     pub(crate) fn for_job(job: &crate::Cx<'_>, w: u32, h: u32, rate: FrameRate, codes: Codes) -> Result<Self> {
@@ -456,6 +470,10 @@ impl VideoEncoder for Av1 {
         Ok(packets)
     }
     fn encode_with_priors(&mut self, pixels: &Pixels, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.widened_at = None;
+        }
         let frame = match &mut self.hold {
             Some(hold) => match hold.decide(&mut self.enc, index, pixels, &self.planes.buf)? {
                 hold::Decision::Display(packet) => return Ok(vec![packet]),
@@ -468,6 +486,10 @@ impl VideoEncoder for Av1 {
         let p = self.planes.prepare(&frame, shared);
         let input = craft_video::av1::Frame { y: &p.y, u: &p.u, v: &p.v, y_stride: w, uv_stride: w.div_ceil(2) };
         let pk = self.enc.encode(&input).map_err(enc_err)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.bits == 8 && self.hold.is_none() {
+            self.widened_at = Some(index);
+        }
         if let Some(hold) = &mut self.hold {
             hold.observe(index, &pk, &frame, &mut self.planes.buf);
         }
