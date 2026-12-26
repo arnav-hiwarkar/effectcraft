@@ -208,7 +208,11 @@ impl Install {
         Ok(cmd)
     }
 
-    pub(super) fn decode(&self, batch: Batch, input: Vec<u8>, permit: Arc<Permit>) -> io::Result<Vec<VideoFrame>> {
+    pub(super) fn decode(&self, batch: Batch, input: Vec<u8>, permit: Arc<Permit>, stop: &AtomicBool) -> io::Result<Vec<VideoFrame>> {
+        let interrupted = || cancelled() || stop.load(Ordering::Acquire);
+        if interrupted() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let deadline = Instant::now() + Duration::from_secs(12);
         let mut child = Running { child: Some(self.command(batch)?.spawn()?), permit };
         let process = child.child.as_mut().ok_or_else(stopped)?;
@@ -227,8 +231,8 @@ impl Install {
             Ok(receipt)
         })?;
         loop {
-            if cancelled() {
-                return Err(io::Error::other("hardware read cancelled"));
+            if interrupted() {
+                return Err(io::ErrorKind::Interrupted.into());
             }
             if Instant::now() >= deadline {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "hardware decode stalled"));
