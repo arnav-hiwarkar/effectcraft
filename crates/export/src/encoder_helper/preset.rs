@@ -87,8 +87,10 @@ pub enum QualityControl {
     Kvazaar { qp: u8, vaq: u8 },
 }
 
-/// Translate only the host CRF path. Clamp at 63 and linearly rescale with nearest
-/// rounding. Kvazaar has no CRF, so use a base QP with VAQ strength 1 pending BD sweeps.
+/// Provisional lab targets, not a declaration of a particular build's capabilities.
+/// The SVT sweep assumes an integer ceiling of 70. Kvazaar uses QP plus VAQ
+/// regardless of whether a particular build advertises CRF. Verify the pinned
+/// provider and applied controls before using these targets in an encoder.
 pub fn quality_control(backend: Backend, host_crf: u8) -> QualityControl {
     let cq = host_crf.min(MAX_CRF);
     let max = u16::from(MAX_CRF);
