@@ -2,6 +2,33 @@
 
 This branch combines work for evaluation. No build, throughput, quality or peak-memory result is available for the combination. The performance goals remain 10× for first exports, 50× for unchanged and revised exports, and half the peak resident memory. Measure all three separately.
 
+## Hardware and media integration, 27 December IST
+
+The source now includes an explicit route from deep composition through 10-bit
+planar conversion and a file-backed hardware exchange. To try that route on a
+Mac with a separately installed compatible helper and a deep RGB project, use
+
+```sh
+effectcraft-cli render --project example.ecproj --comp Main --format hevc --profile main10 --rate-control quality --video-quality 70 --video-helper vt-intent=/absolute/path/to/helper --out trial.mp4 --json
+```
+
+Inspect the encoder receipt. A provider can decline before submission and
+the software encoder can complete the movie. A failure during submission,
+drain or the final byte comparison aborts publication. The quality anchors
+are hypotheses. The five percent tolerance applies to video bytes only.
+A simple title can fail the guard despite looking good. Neither a successful
+probe nor a size match establishes image quality or physical acceleration.
+
+| Surface | Included in development source | Limits |
+| --- | --- | --- |
+| [Rate intent](docs/tessera/full-intent.md) | Explicit `-intent` providers, HEVC quality mapping by cadence, pixels and depth, H.264 bitrate preservation, receipt and size guards | Uncalibrated. Native CQP, cross-provider CRF equivalence and per-picture ROI remain open. |
+| [VideoToolbox](docs/tessera/full-vt10.md) | H.264 High, HEVC Main and Main10, NV12 and P010, trial encode, property confirmation and final drain | No B frames in this route. Requires a Mac trial. |
+| [Linux](docs/tessera/full-linux10.md) and [Windows](docs/tessera/full-windows.md) | NVENC, AMF and QSV on both, VAAPI on Linux. Operator-supplied hardware encoder with CBR or VBR request and live forced IDR probe | No independent driver rate readback. Windows uses vendor APIs through the installed executable. Operators own executable trust and licensing. |
+| [Deep GPU path](docs/tessera/full-gpu10.md) and [exchange](docs/tessera/full-exchange.md) | Float RGB to limited Main10, ordered steady-state maps, host depth validation, original deep fallback and planar submission | Host readback, file transfer and provider packing remain. No external texture import. Persistent encoded cache jobs retain CPU deep packing. |
+| [Hardware decode](docs/tessera/full-decode.md) | Opt-in Linux VAAPI or CUDA, bounded batches from an IDR, independent software cursor | Restricted AVC and HEVC MP4 only. Unsupported edits, reordered video and ambiguous colour stay on software. |
+| [Queues](docs/tessera/full-fanout.md) and [spool](docs/tessera/full-splice.md) | Adjacent eligible deliveries share video under `EFFECTCRAFT_FANOUT=1`. Each delivery owns sound, mux and publication. Independent MP4 groups can spill to private disk storage | Continuous rate history remains indivisible. Spill requires Unix free-space reporting. `EFFECTCRAFT_QUEUE_BLUR_REUSE=1` is restricted to confirmed CPU layer output. Viewer pixels stay separate. |
+| [Audio timing](docs/tessera/full-sound.md) | AAC preflight, priming edits and preroll. WebM VP9 and AV1 drain Opus and discard tail samples. Long clusters split before relative timestamps overflow | Player interoperability and exact endpoint behavior remain unverified. |
+
 ## Development integration
 
 The fork branch `10wh/all` carries development source. The 26 December baseline for this wave is `cf5ad2510`. Earlier measurements in EXPORT-EVIDENCE.md and EXPORT-HOURLY.md belong to the revisions identified there. This wave has no build, test, speed or memory evidence.
@@ -166,7 +193,7 @@ The following interfaces are available for provider development. Their presence 
 
 All these paths are development source. No speed, quality or memory claim applies to this combined revision.
 
-The [native hardware selector](docs/tessera/hardware.md) accepts ordered `--video-helper API=ABSOLUTE_PATH` arguments. It can reject an invalid configuration and try the next provider before submitting pictures. After submission the movie keeps its chosen encoder. The tree contains the VideoToolbox prototype. NVENC, AMF, QSV and VAAPI can use the Linux H.264 bridge with an operator-supplied executable. Other codecs require separate adapters. The helper trust, 8-bit input and quality limitations in the provider guide still apply.
+The [native hardware selector](docs/tessera/hardware.md) accepts ordered `--video-helper API=ABSOLUTE_PATH` arguments. It can reject an invalid configuration and try the next provider before submitting pictures. After submission the movie keeps its chosen encoder. The tree contains the VideoToolbox prototype. The vendor bridge handles H.264 High and HEVC Main or Main10 subject to the platform restrictions above.
 
 The [CPU tile certifier](docs/tessera/cert.md) can inspect a bounded range of opaque translated solids and supported pointwise effects. Its exact proofs end at the composited canvas. Consumers must separately establish conversion, chroma and encoder validity. A bounded colour difference can never authorize an exact copy.
 
@@ -212,8 +239,8 @@ These are development paths. The combined revision has no build, speed, quality 
 | [Foreground registration](docs/tessera/proc-qos.md) | Public exports signal foreground activity through teardown. Shared schedulers arbitrate individual resource requests with aging. | The signal lets idle preparation yield. OS scheduling and third-party driver queues are outside this policy. |
 | [`render --warm-batch`](docs/tessera/proc-warm.md) | Amortize CLI process startup across bounded Unix jobs with inherited pipes and fresh sessions | GPU, project and helper state remain job-local. A failed acknowledgement never authorizes a retry. |
 | [`Speculator::prepare` and `Speculator::export`](docs/tessera/proc-speculate.md) | Prepare one eligible constant-quality HEVC or AV1 group while idle | A host supplies power readings and an edit generation. Report click latency separately from total work, evictions and discarded preparation. |
-| [`--video-helper vt-rate-v1=…`](docs/tessera/proc-vt-intent.md) | Select an exact per-request calibration, verify prepared properties and reconcile drained sample and byte totals | Eight-bit input. Calibration is operator supplied. A late mismatch aborts staging. Equal bytes alone cannot certify visual quality. |
-| [Linux H.264 provider](helpers/craft-hwencode/src/bin/hwencode-provider/proc-providers.md) | Probe an explicitly chosen NVENC, QSV, VAAPI or AMF route, then validate packet order, headers and drain | Operator supplies the executable and licensing. Hardware identity depends on the trusted provider. No Linux HEVC or Main 10 claim. |
+| [`--video-helper vt-rate-v1=…`](docs/tessera/proc-vt-intent.md) | Select an exact per-request calibration, verify prepared properties and reconcile drained sample and byte totals | Eight-bit or HEVC Main10 input. Calibration is operator supplied. A late mismatch aborts staging. Equal bytes alone cannot certify visual quality. |
+| [Linux H.264 and HEVC provider](helpers/craft-hwencode/src/bin/hwencode-provider/proc-providers.md) | Probe an explicitly chosen NVENC, QSV, VAAPI or AMF route, then validate packet order, headers and drain | Operator supplies the executable and licensing. Hardware identity depends on the trusted provider. Device support remains unmeasured. |
 
 The MP4 handoff starts after renderer selection on an eligible serial RGB 4:2:0 stream. The GPU produces mapped pictures in order. A one-picture channel bounds the handoff, the encode pool submits each picture with its optional priors, and the normal writer retains the track clock. Replay, shared cache provenance, deferred rendering, and parallel GOP work have separate paths. Queue fences protect abandoned maps. The CPU fallback remains available for a failed render. Once the encoder accepts input its stream cannot switch providers.
 

@@ -4,11 +4,11 @@
 measured sample-size guard may prevent unexpected underspending. No speed,
 size or decoded-quality gain has been established.
 
-The standalone VT helper already probes one exact plan and reports prepared
-properties and final totals. The host's v1 reader currently discards those
-extensions. Its hardware request carries progressive limited 8-bit planes
-and a fallback bitrate. It cannot express Main 10 or software CRF. Keep the
-existing software path for those settings. Never infer a VT point from kbps.
+The standalone VT helper probes one exact plan and reports prepared
+properties and final totals. The host now consumes these receipts and supports
+[Main10](full-vt10.md). An HEVC quality table must bind the project quality,
+peak and reference size. The separate [automatic trial](full-intent.md) uses
+the project quality setting and does not infer a VT point from kbps.
 
 A grey probe or the first GOP cannot predict a noisy tail or scrolling text.
 Even matching byte counts can hide damaged detail. Bind the operator's

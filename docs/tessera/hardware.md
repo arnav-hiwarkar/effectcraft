@@ -2,7 +2,7 @@
 
 ## Hypothesis before implementation
 
-For one requested H.264 High or HEVC Main movie, a second explicitly trusted helper
+For one requested H.264 High or HEVC Main or Main10 movie, a second explicitly trusted helper
 may be available when the first cannot open the exact job. Trying them in operator
 order before input could avoid a software fallback. The best case saves the
 difference between that software export and the accepted export, less all startup
@@ -60,14 +60,14 @@ The device API must match the following wire name, ignoring ASCII case.
 | CLI value | Device API | Implementation available here |
 | --- | --- | --- |
 | `vt` or `videotoolbox` | `VideoToolbox` | Standalone macOS prototype in `helpers/videotoolbox` |
-| `nvenc` | `nvenc` | Linux H.264 via an operator-installed encoder |
-| `amf` | `amf` | Linux H.264 via an operator-installed encoder |
-| `qsv` | `qsv` | Linux H.264 via an operator-installed encoder |
-| `vaapi` | `vaapi` | Linux H.264 via an operator-installed encoder |
+| `nvenc` | `nvenc` | Linux and Windows H.264 and HEVC via an operator-installed encoder |
+| `amf` | `amf` | Linux and Windows H.264 and HEVC via an operator-installed encoder |
+| `qsv` | `qsv` | Linux and Windows H.264 and HEVC via an operator-installed encoder |
+| `vaapi` | `vaapi` | Linux H.264 and HEVC via an operator-installed encoder |
 
-The [Linux bridge](../../helpers/craft-hwencode/src/bin/hwencode-provider/proc-providers.md)
-requires a trusted external encoder with a hardware-only implementation.
-It selects one API per launch environment. The example above requires separate
+The [Windows bridge](full-windows.md) and [Linux bridge](../../helpers/craft-hwencode/src/bin/hwencode-provider/proc-providers.md)
+require a trusted external encoder with a hardware-only implementation.
+Each selects one API per launch environment. The example above requires separate
 HEVC adapters. No provider executable ships with the application. The Mac
 [calibration table](proc-vt-intent.md) is a separate, exclusive mode.
 Adapters must speak its v1 protocol, report only actual prepared hardware
@@ -86,9 +86,10 @@ on the same helper. Invalid replies or headers discard that process. Only the
 selected job reaches the movie writer. It has no access to the list of alternatives.
 
 The host preserves codec, profile, dimensions, rational frame rate, key interval,
-bitrate and limited Rec. 709 8-bit 4:2:0 input. The existing exporter eligibility
-rules still apply, including even output sizing and software handling of HEVC
-Main 10, explicit level and constant quality. An explicit
+bitrate and limited Rec. 709 4:2:0 input. Main10 requires an explicit ten-bit
+capability. Even dimensions are required and explicit HEVC levels stay on
+software. [Guarded rate translation](full-intent.md) enables HEVC quality
+requests with a separate opt-in or an exact calibrated table. An explicit
 `--vt-quality-permille 800`, for example, skips every non-VT executable. It
 sends zero bitrate and the quality point to VT. The helper reads back the
 prepared property and the transport requires the exact point and hardware

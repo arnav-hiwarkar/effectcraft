@@ -53,7 +53,7 @@ helper answers with the usual fields plus a `video` object:
   through (`vaapi`, `nvenc`, `videotoolbox`, or later `mediafoundation`), the `driver`, and what
   it can `encode` and `decode`. Two GPUs that both offer H.264 are both listed; EffectCraft picks
   one and its render log says which. The rule for choosing is still open in RFC-0031.
-- A single `encode` entry on the chosen device must cover the codec, size, profile, 8-bit
+- A single `encode` entry on the chosen device must cover the codec, size, profile, requested
   depth and `bitrate` rate control. An omitted list advertises no support. Both frame rate
   components, the bitrate and the keyframe interval must be positive.
   The [experimental VT extension](vt-rate.md) replaces `bitrate` with
@@ -67,14 +67,20 @@ helper answers with the usual fields plus a `video` object:
 ## Pictures
 
 Video does not use the effect protocol's float RGBA image refs (16 bytes a pixel, about 133 MB at
-4K). A picture is **8-bit 4:2:0, three planes**, Y then U then V. The luma plane is `width ×
+4K). A picture is **8-bit or 10-bit 4:2:0, three planes**, Y then U then V. The luma plane is `width ×
 height`; each chroma plane is `width/2 × height/2`. Width and height are even and within the
 device's `min_size` and `max_size`; other sizes are declined before the encoder opens. Every
 `encode.frame` describes the three planes itself (see [Encoding](#encoding)). EffectCraft version 1
-always sends them tightly packed (`stride` = plane width), Y then U then V, one after the other in
+always sends them tightly packed (`stride` in bytes equals sample width times bytes per sample), Y then U then V, one after the other in
 the slot's `in` region; a later version can add padding without changing the message. Colour is
 given once per job, in `encode.open`, as [H.273](https://www.itu.int/rec/T-REC-H.273) code points.
-Only limited range is used at first.
+The hardware route uses limited range. Omitted `bit_depth` means 8.
+HEVC Main10 requires `"profile":"main10"` and `"bit_depth":10` on open.
+Each sample occupies a little-endian u16 with the top six bits clear.
+The helper interleaves chroma and left-shifts into P010 where needed.
+The host requires the profile and both component depths in hvcC and SPS
+to agree. See [rate negotiation](tessera/full-intent.md) for the optional
+guarded translation, per-provider receipt fields and failure behavior.
 
 ## Encoding
 
@@ -229,14 +235,13 @@ describes the frame format. This page follows it, with these differences and add
 
 The hook is whole-request-or-nothing, and the choice of encoder is made once, before frame 1:
 
-- **Declined in `export`, before any process starts:** codecs other than H.264/HEVC; HEVC Main10,
-  constant quality or a chosen level, non-default H.264 presets, non-RGB channels, fields,
+- **Declined in `export`, before any process starts:** codecs other than H.264/HEVC; a chosen HEVC level, non-default H.264 presets, non-RGB channels, fields,
   unsupported colour, odd or zero coded sizes, sizes over 65535, private timeline renders and
   exports to a sink (web). Output sizing may have already cropped an odd source size. RGBA
   is an error for these formats. One `encode` capability entry must cover codec,
-  profile, size, 8-bit depth and the requested rate control, or `encode.open` must answer `error`.
+  profile, size, requested depth and the requested rate control, or `encode.open` must answer `error`.
   There is no "opened, but with Main instead of High" reply: `codec_config` is parsed and its
-  SPS must show the asked profile, size, 4:2:0 and 8 bits, or the job is refused.
+  SPS must show the asked profile, size, 4:2:0 and requested depth, or the job is refused.
   The host also checks the coded padding, crop, parameter-set references and any explicit
   colour or range claims. Missing colour codes can be supplied by the container.
 - **Fallback only before frame 1.** Everything up to and including `encode.opened`, the check of
@@ -310,8 +315,7 @@ metrics null. It cannot establish hardware availability, picture quality or spee
 
 ### Encoder design
 
-Base version 1 is deliberately narrow (8-bit 4:2:0, bitrate only, H.264/HEVC, pictures through the
-exchange file). A v2 helper speaks to real vendor encoders — VideoToolbox (macOS), NVENC
+The original version 1 uses 8-bit 4:2:0 and bitrate. Negotiated extensions add HEVC Main10 and guarded rate plans. Production experiments here use the file-backed v1 route. The v2 design targets vendor encoders — VideoToolbox (macOS), NVENC
 (Windows/Linux, NVIDIA), AMF/VCN (AMD), oneVPL/QSV (Intel), VAAPI (Linux) — under these rules,
 which v1 already follows in miniature:
 
@@ -374,6 +378,6 @@ requires.
 
 - How Auto chooses between two GPUs that both offer a codec.
 - Who builds, signs and releases the helper, and where its code lives.
-- 10-bit pictures, zero-copy transfer from GPU textures and codecs other than H.264 and HEVC.
+- Zero-copy transfer from GPU textures and codecs other than H.264 and HEVC.
 
 [rfc-0031]: https://github.com/storytold/craft-contrib/blob/main/rfcs/0031-hardware-video-helper.md
