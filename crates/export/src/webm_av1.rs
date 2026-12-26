@@ -10,14 +10,13 @@ pub(crate) mod fanout;
 use std::io::Write;
 
 use effectcraft_project::Comp;
-use effectcraft_project::render_queue::Channels;
 use effectcraft_time::Tick;
 
 use crate::encode::{Packet, VideoEncoder, priors};
 use crate::kept::{Runs, Stream, StreamPlan};
 use crate::pipeline::{Beside, Stage};
 use crate::webm::cluster::{Packet as WebmPacket, write_clusters};
-use crate::webm::{OpusTrack, finish_segment, frame_ms, video_track, webm_head};
+use crate::webm::{OpusMix, OpusTrack, finish_segment, frame_ms, video_track, webm_head};
 use crate::{Cx, Report, Result, State, io};
 
 pub(crate) struct Block {
@@ -46,7 +45,7 @@ fn keep(stream: &Option<Stream<'_, '_>>, p: &Packet) {
 pub(crate) trait Renditions {
     fn open(&mut self, job: &Cx);
     fn picture(&mut self, job: &Cx, index: u64, image: &effectcraft_raster::Image, pixels: &crate::encode::Pixels, packets: &[Packet]);
-    fn drain(&mut self, job: &Cx, until: Tick, last: bool, leader: &[Block]);
+    fn drain(&mut self, job: &Cx, until: Tick, last: bool, leader: &[Block], mix: &mut OpusMix);
 }
 
 pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>, mut ladder: Option<&mut dyn Renditions>) -> Result<Report> {
@@ -73,8 +72,8 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     job.timed(Stage::Write, || file.write_all(&head).map_err(io))?;
     let mut seg_len = head.len() as u64 - seg_start;
 
-    let mut audio_until = |until: Tick, blocks: &mut Vec<Block>, finish: bool| {
-        audio.until(job, until, finish, |ms, data, discard_ns| blocks.push(Block { ms, track: 2, key: true, data, discard_ns }))
+    let mut audio_until = |until: Tick, blocks: &mut Vec<Block>, finish: bool, mix: Option<&mut OpusMix>| {
+        audio.until_mixed(job, until, finish, mix, |ms, data, discard_ns| blocks.push(Block { ms, track: 2, key: true, data, discard_ns }))
     };
 
     let window = crate::admission::admit(job, comp, st.total);
@@ -86,7 +85,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     };
     let mut blocks = vec![];
     // RGB, or the alpha matte alone (Channels: Alpha); AV1 in WebM carries no alpha track.
-    let channels = if job.output.channels == Channels::Alpha { Channels::Alpha } else { Channels::Rgb };
+    let channels = job.output.channels;
     let input = gops.first().input(job.project.settings.bit_depth);
     let producer = priors::Producer::new(job, comp, (w, h));
     let packed = gops.parallel() && job.gpu_gop_planes();
@@ -167,10 +166,12 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
         }
         if window.ends_group(end, total) {
             let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
-            job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut blocks, end >= total))?;
+            let mut mix = OpusMix::default();
+            let shared = ladder.as_ref().map(|_| &mut mix);
+            job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut blocks, end >= total, shared))?;
             job.timed(Stage::Write, || flush_blocks(&mut blocks, &mut file, &mut seg_len))?;
             if let Some(rungs) = &mut ladder {
-                rungs.drain(job, t_end, end >= total, &blocks);
+                rungs.drain(job, t_end, end >= total, &blocks, &mut mix);
             }
             blocks.clear();
         }
@@ -180,7 +181,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
         i = end;
     }
     if total == 0 {
-        job.timed_if(with_audio, Stage::Audio, || audio_until(span_end, &mut blocks, true))?;
+        job.timed_if(with_audio, Stage::Audio, || audio_until(span_end, &mut blocks, true, None))?;
         job.timed(Stage::Write, || flush_blocks(&mut blocks, &mut file, &mut seg_len))?;
     }
     let bytes = finish_segment(job, file, size_pos, seg_len)?;
