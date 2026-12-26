@@ -1,8 +1,10 @@
-//! Layers that need no drawing because nothing of them can be seen: those under a solid that hides
-//! the whole canvas, and those that land outside the frame with all their effects add around them.
+//! Layers that need no drawing because nothing of them can be seen: those under a solid or footage
+//! that hides the whole canvas, and those that land outside the frame with all their effects add
+//! around them.
 
 use effectcraft_geom::Vec2;
-use effectcraft_project::GroupKind;
+use effectcraft_project::{AlphaMode, FootageKind, GroupKind, ItemKind};
+use effectcraft_raster::Sampling;
 
 use super::{BlendMode, EvalCtx, Layer, LayerSource, Quality, Renderer, SourceWindow, styles, vec2};
 use crate::frames::content_bounds;
@@ -41,14 +43,27 @@ fn has_effects(layer: &Layer) -> bool {
 }
 
 impl Renderer<'_> {
-    /// How many of the `visible` layers (bottom first) are hidden by one above them on a canvas of
-    /// `size`. A strict export still draws the ones that must fail it when their footage is missing.
+    /// How many of the `visible` layers (bottom first) are hidden by a solid above them on a canvas of
+    /// `size`. Whoever leaves them out calls [`Self::read_hidden`] for them.
     pub fn covered_below(&self, ctx: &EvalCtx, visible: &[&Layer], size: (u32, u32)) -> usize {
+        self.topmost_cover(ctx, visible, |l| self.hides_canvas(ctx, l, size))
+    }
+
+    /// [`Self::covered_below`] for footage without transparency. That its picture is there is not known
+    /// yet: only once it is may the layers below be left out. `exact`: only where it lies so that each
+    /// pixel of the canvas is surely opaque, for a caller that cannot look at them afterwards.
+    pub fn covered_by_footage(&self, ctx: &EvalCtx, visible: &[&Layer], size: (u32, u32), exact: bool) -> usize {
+        self.topmost_cover(ctx, visible, |l| self.footage_may_hide(ctx, l, size, exact))
+    }
+
+    /// The topmost layer that `hides` those below it, and may: a strict export still draws the ones
+    /// that could fail it in another way than by footage of their own, which is read without them.
+    fn topmost_cover(&self, ctx: &EvalCtx, visible: &[&Layer], hides: impl Fn(&Layer) -> bool) -> usize {
         // (a profile lists every layer)
         if self.profile.is_some() || self.collapse3d.is_some() || !ctx.media_overrides.is_empty() {
             return 0;
         }
-        let topmost = |end: usize| visible.iter().take(end).rposition(|l| self.hides_canvas(ctx, l, size)).unwrap_or(0);
+        let topmost = |end: usize| visible.iter().take(end).rposition(|l| hides(l)).unwrap_or(0);
         let top = topmost(visible.len());
         if top == 0 || !self.must_read(ctx.comp_id) {
             return top;
@@ -59,20 +74,86 @@ impl Renderer<'_> {
         }
     }
 
+    /// Read the footage of `hidden` layers that are not drawn, in a strict export: it fails when a
+    /// movie or vector picture is missing, seen or not.
+    pub fn read_hidden(&self, ctx: &EvalCtx, hidden: &[&Layer]) {
+        if self.vector_failure.is_none() {
+            return;
+        }
+        for layer in hidden {
+            let LayerSource::Footage { item } = layer.source else { continue };
+            let Some(ItemKind::Footage(f)) = self.project.item(item).map(|i| &i.kind) else { continue };
+            let required = f.kind == FootageKind::Video || crate::is_vector_footage(f) || self.proxy_for(item).is_some();
+            if !required || self.layer_opacity(ctx, layer) <= 0.0 {
+                continue;
+            }
+            // The decoded frame is enough. Without one, the usual read tries again and notes the failure.
+            if self.movie_levels(ctx, layer).is_none() && self.footage_picture(ctx, layer).is_none() {
+                let _ = self.source(ctx, layer);
+            }
+        }
+    }
+
     /// Is `layer` an opaque solid drawn plainly over every pixel of the canvas?
     fn hides_canvas(&self, ctx: &EvalCtx, layer: &Layer, size: (u32, u32)) -> bool {
         matches!(layer.source, LayerSource::Solid { .. })
-            && !layer.switches.adjustment
+            && self.could_span(ctx, layer, size)
+            && self.drawn_plainly(ctx, layer)
+            && self.adjusts_all(ctx, layer, size)
+    }
+
+    /// Would the picture of footage `layer`, once read, hide the canvas?
+    fn footage_may_hide(&self, ctx: &EvalCtx, layer: &Layer, size: (u32, u32), exact: bool) -> bool {
+        let LayerSource::Footage { item } = layer.source else { return false };
+        let Some(ItemKind::Footage(f)) = self.project.item(item).map(|i| &i.kind) else { return false };
+        f.has_video
+            && !f.missing
+            && f.alpha == AlphaMode::Ignore
+            && !f.invert_alpha
+            && !crate::is_vector_footage(f)
+            && self.proxy_for(item).is_none()
+            && !layer.switches.collapse
+            && layer.track_matte.is_none()
+            && layer.masks().is_none_or(|m| m.children.is_empty())
+            && !self.blurred(ctx, layer)
+            && self.drawn_plainly(ctx, layer)
+            && self.spans_canvas(ctx, layer, size, exact)
+    }
+
+    /// Does the layer's rectangle reach over the whole canvas, with room for what is sampled around
+    /// each pixel?
+    fn spans_canvas(&self, ctx: &EvalCtx, layer: &Layer, size: (u32, u32), exact: bool) -> bool {
+        let (w, h) = ctx.source_size(layer);
+        let m = self.window_matrix(ctx, layer, SourceWindow { size: [w, h], offset: [0.0; 2], scale: 1.0 });
+        let Some(back) = m.is_affine().then(|| m.inverse()).flatten() else { return false };
+        let k = &m.0;
+        let straight = k[0][1] == 0.0 && k[1][0] == 0.0 && k[0][0] > 0.0 && k[1][1] > 0.0;
+        let as_is = straight && k[0][0] == 1.0 && k[1][1] == 1.0 && k[0][2].fract() == 0.0 && k[1][2].fract() == 0.0;
+        if !as_is && self.pipe.levels.is_none() {
+            // Resampled alpha may come out a rounding error below one, which stays without levels.
+            return false;
+        }
+        // Bilinear samples of a reduced picture stay inside it up to its edge.
+        let reduced = straight && k[0][0] <= 1.0 && k[1][1] <= 1.0 && self.sampling(layer) != Sampling::Bicubic;
+        let room = if as_is || reduced && !exact { 0.0 } else { 2.0 };
+        let (cw, ch) = (f64::from(size.0), f64::from(size.1));
+        bounds([(0.0, 0.0), (cw, 0.0), (0.0, ch), (cw, ch)].map(|(x, y)| back.apply(vec2(x, y)))).is_some_and(|[x0, y0, x1, y1]| {
+            let inside = |lo: f64, hi: f64, len: u32| lo >= room - 1e-6 && hi <= f64::from(len) - room + 1e-6;
+            inside(x0, x1, w) && inside(y0, y1, h)
+        })
+    }
+
+    /// Is `layer` drawn in full strength over what is below it, with nothing of its own but its picture?
+    fn drawn_plainly(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
+        !layer.switches.adjustment
             && !layer.is_3d()
             && layer.blend_mode == BlendMode::Normal
             && !layer.preserve_transparency
             && !has_effects(layer)
             && self.quality(layer) != Quality::Wireframe
-            && self.could_span(ctx, layer, size)
             && settled(ctx, layer)
             && !styles::active(ctx, layer)
             && self.layer_opacity(ctx, layer) >= 1.0
-            && self.adjusts_all(ctx, layer, size)
     }
 
     /// Is the solid as large as the canvas at all? Most are not, and need no closer look.
@@ -90,9 +171,9 @@ impl Renderer<'_> {
         }
     }
 
-    /// Could drawing `layer` read footage, its own or another layer's?
+    /// Could drawing `layer` read footage other than its own ([`Self::read_hidden`] reads that)?
     fn may_need_footage(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
-        self.reads_footage(layer)
+        matches!(layer.source, LayerSource::Comp { .. }) && self.reads_footage(layer)
             || self.track_matte(ctx, layer).is_some_and(|(m, _)| self.reads_footage(m))
             || layer.props.any_prop(&mut |p| p.has_expression())
             || has_effects(layer) && self.spread(ctx, layer).is_none()

@@ -198,6 +198,22 @@ impl Canvas {
         self.px.as_deref_mut()
     }
 
+    /// Is every pixel (of `part`, when only that is drawn) opaque?
+    pub fn is_opaque(&mut self, part: Option<PxRect>) -> bool {
+        self.draw_waiting(None);
+        let (w, h) = (self.width, self.height);
+        let r = part.unwrap_or(PxRect { x0: 0, y0: 0, x1: w, y1: h }).clamp_to(w, h);
+        if r.x0 >= r.x1 || r.y0 >= r.y1 {
+            return false;
+        }
+        let stride = w as usize;
+        let (rows, cols) = (r.y0 as usize * stride..r.y1 as usize * stride, r.x0 as usize..r.x1 as usize);
+        if let Some(px) = &self.px {
+            return px[rows].par_chunks(stride).all(|row| row[cols.clone()].iter().all(|p| p[3] == u8::MAX));
+        }
+        self.img.as_ref().is_some_and(|img| img.data[rows].par_chunks(stride).all(|row| row[cols.clone()].iter().all(|p| p[3].to_bits() == 1.0f32.to_bits())))
+    }
+
     /// The image with all that was drawn so far.
     pub fn image(&mut self) -> &mut Image {
         self.draw_waiting(None);
