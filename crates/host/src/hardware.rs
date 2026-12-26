@@ -3,6 +3,8 @@
 //! Native CLI renders can explicitly name trusted executables in preference order.
 //! Normal sessions use [`crate::FileExporter`]. Projects cannot supply programs.
 
+mod vt;
+
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::Command;
@@ -14,6 +16,7 @@ use effectcraft_engine::render_queue::LocalFuture;
 use effectcraft_engine::{ExportJob, ExportResult, Exporter};
 use effectcraft_export::{ExportError, HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo};
 use effectcraft_helper_host::video::client::{EncodeParams, EncodedPacket, Opened, Options, Picture, VideoError, VideoHelper};
+use effectcraft_helper_host::video::vt::Point;
 use effectcraft_helper_host::video::wire::{Codec, Colour, ColourRange, HELPER_ARG};
 
 use crate::FileExporter;
@@ -54,11 +57,12 @@ impl VideoProvider {
 pub struct VideoAdapter {
     provider: Option<VideoProvider>,
     command: Box<dyn Fn() -> Command + Send + Sync>,
+    vt_points: Option<Vec<Point>>,
 }
 
 impl VideoAdapter {
     pub fn new(provider: VideoProvider, command: impl Fn() -> Command + Send + Sync + 'static) -> Self {
-        Self { provider: Some(provider), command: Box::new(command) }
+        Self { provider: Some(provider), command: Box::new(command), vt_points: None }
     }
 
     /// Keep raw paths and untrusted reply text out of the selected encoder's receipt.
@@ -91,10 +95,13 @@ impl std::str::FromStr for VideoAdapter {
 
     fn from_str(spec: &str) -> Result<Self, String> {
         let (api, path) = spec.split_once('=').ok_or("expected API=ABSOLUTE_PATH for the video helper")?;
+        if api.eq_ignore_ascii_case("vt-rate-v1") {
+            return Self::calibrated_vt(path);
+        }
         let provider = if api.eq_ignore_ascii_case("vt") {
             VideoProvider::VideoToolbox
         } else {
-            VideoProvider::advertised(api).ok_or("expected vt, nvenc, amf, qsv or vaapi for the video helper")?
+            VideoProvider::advertised(api).ok_or("expected vt, vt-rate-v1, nvenc, amf, qsv or vaapi for the video helper")?
         };
         Self::at(provider, path.into())
     }
@@ -112,13 +119,16 @@ pub struct VideoHelperEncoder {
 impl VideoHelperEncoder {
     /// Single unpinned helper for the protocol example, including software stand-ins.
     pub fn new(command: impl Fn() -> Command + Send + Sync + 'static) -> Self {
-        Self::configured(vec![VideoAdapter { provider: None, command: Box::new(command) }])
+        Self::configured(vec![VideoAdapter { provider: None, command: Box::new(command), vt_points: None }])
     }
 
     /// Try one explicit path at a time, in order. Only hardware-confirmed jobs qualify.
     pub fn from_adapters(adapters: Vec<VideoAdapter>) -> Result<Self, String> {
         if !(1..=5).contains(&adapters.len()) {
             return Err("supply between one and five video helpers".into());
+        }
+        if adapters.len() > 1 && adapters.iter().any(|a| a.vt_points.is_some()) {
+            return Err("VT rate v1 needs one helper and one calibration table, with no alternate rate policies".into());
         }
         Ok(Self::configured(adapters))
     }
@@ -191,6 +201,9 @@ impl HardwareVideo for VideoHelperEncoder {
 
 impl VideoHelperEncoder {
     fn try_adapter<'a>(&self, adapter: &VideoAdapter, r: &HardwareRequest, by: Instant, stop: Option<&'a AtomicBool>) -> Result<Job<'a>, HardwareRefusal> {
+        if let Some(points) = &adapter.vt_points {
+            return self.open_calibrated_vt(adapter, points, r, by, stop);
+        }
         let mut command = (adapter.command)();
         if let Some(q) = self.vt_quality_permille {
             command.arg(format!("--vt-quality-permille={q}"));

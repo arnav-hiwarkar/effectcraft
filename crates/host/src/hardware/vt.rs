@@ -1,0 +1,180 @@
+//! Explicit VT trials are isolated from the legacy provider list. A missing
+//! calibration must leave the original request intact for software fallback.
+
+use effectcraft_helper_host::video::vt::Calibration;
+
+use super::*;
+
+impl VideoAdapter {
+    /// Parse the operator's inline JSON after `--video-helper vt-rate-v1=`.
+    /// See `docs/tessera/proc-vt-intent.md` for the table format.
+    pub fn calibrated_vt(json: &str) -> Result<Self, String> {
+        if json.len() > 64 * 1024 {
+            return Err("VT rate v1 calibration exceeds 64 KiB".into());
+        }
+        let Calibration { program, points } = serde_json::from_str(json).map_err(|e| format!("invalid VT rate v1 table at line {}, column {}", e.line(), e.column()))?;
+        if !(1..=128).contains(&points.len()) {
+            return Err("VT rate v1 needs 1 to 128 calibration points".into());
+        }
+        let mut adapter = Self::at(VideoProvider::VideoToolbox, program)?;
+        adapter.vt_points = Some(points);
+        Ok(adapter)
+    }
+}
+
+fn select<'a>(points: &'a [Point], r: &HardwareRequest) -> Result<&'a Point, HardwareRefusal> {
+    // HardwareRequest is limited-range, progressive 8-bit 4:2:0 by contract.
+    if (r.primaries, r.transfer, r.matrix) != (1, 1, 1) {
+        return Err(HardwareRefusal::Declined("VT rate v1 requires limited Rec. 709".into()));
+    }
+    let codec = match r.codec {
+        HardwareCodec::H264 => Codec::H264,
+        HardwareCodec::Hevc => Codec::Hevc,
+    };
+    let mut candidates = points.iter().filter(|p| {
+        p.codec == codec && p.width == r.width && p.height == r.height && p.rate == r.rate && p.keyint == r.keyint && p.fallback_kbps == r.bitrate_kbps
+    });
+    let Some(point) = candidates.next() else {
+        return Err(HardwareRefusal::Declined(format!(
+            "no VT rate v1 calibration for {codec:?} {}x{} at {}/{}, key interval {}, {} kbps",
+            r.width, r.height, r.rate[0], r.rate[1], r.keyint, r.bitrate_kbps
+        )));
+    };
+    if candidates.next().is_some() {
+        return Err(HardwareRefusal::Declined("ambiguous VT rate v1 calibration".into()));
+    }
+    Ok(point)
+}
+
+impl VideoHelperEncoder {
+    pub(super) fn open_calibrated_vt<'a>(
+        &self,
+        adapter: &VideoAdapter,
+        points: &[Point],
+        r: &HardwareRequest,
+        by: Instant,
+        stop: Option<&'a AtomicBool>,
+    ) -> Result<Job<'a>, HardwareRefusal> {
+        if self.vt_quality_permille.is_some() {
+            return Err(HardwareRefusal::Declined("VT rate v1 conflicts with the legacy VT quality option".into()));
+        }
+        let point = select(points, r)?;
+        let argument = point.argument().map_err(HardwareRefusal::Declined)?;
+        let mut command = (adapter.command)();
+        command.arg(&argument);
+        let mut helper = VideoHelper::start_adapter(command, self.options, by, stop).map_err(|e| adapter.refusal(e))?;
+        running(stop)?;
+        let opened = helper.open_vt_encoder_bounded(point, MAX_EXCHANGE).map_err(|error| match adapter.refusal(error) {
+            HardwareRefusal::Stopped => HardwareRefusal::Stopped,
+            HardwareRefusal::Declined(why) => HardwareRefusal::Declined(format!("VT rate v1 probe or prepared settings unconfirmed ({why})")),
+        })?;
+        if let Err(reason) = r.validate_configuration(&opened.codec_config, opened.reorder) {
+            helper.reject(&reason);
+            return Err(HardwareRefusal::Declined("invalid VT rate v1 codec configuration or reorder depth".into()));
+        }
+        if Instant::now() >= by {
+            return Err(HardwareRefusal::Declined("VT rate v1 startup timed out".into()));
+        }
+        // Only validated operator settings appear here. A guard is a request,
+        // never a claim about delivered bytes before the final flush.
+        let plan = argument.trim_start_matches("--vt-rate-v1=");
+        let description = format!("VideoToolbox (hardware and VT rate v1 settings reported by helper, prepared {plan})");
+        Ok(Job { helper, opened, description })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn request() -> HardwareRequest {
+        HardwareRequest {
+            codec: HardwareCodec::Hevc,
+            width: 3840,
+            height: 2160,
+            rate: [30000, 1001],
+            keyint: 60,
+            bitrate_kbps: 15000,
+            primaries: 1,
+            transfer: 1,
+            matrix: 1,
+        }
+    }
+
+    fn calibration() -> Value {
+        json!({
+            "codec":"hevc", "profile":"main", "bit_depth":8, "width":3840, "height":2160,
+            "rate":[30000,1001], "keyint":60, "fallback_kbps":15000,
+            "bitrate_kbps":0, "vt_quality_permille":825
+        })
+    }
+
+    fn adapter(points: Value) -> Result<VideoAdapter, String> {
+        let program = std::env::current_exe().map_err(|e| e.to_string())?;
+        let table = json!({"program":program, "points":points});
+        format!("vt-rate-v1={table}").parse()
+    }
+
+    #[test]
+    fn a_trial_never_borrows_another_export_settings_point() -> Result<(), String> {
+        let mut other = calibration();
+        other["codec"] = json!("h264");
+        other["profile"] = json!("high");
+        other["vt_quality_permille"] = json!(700);
+        let adapter = adapter(json!([other, calibration()]))?;
+        let points = adapter.vt_points.as_deref().ok_or("no points")?;
+        let r = request();
+        let selected = select(points, &r).map_err(|why| format!("{why:?}"))?;
+        assert!(selected.argument()?.contains("\"vt_quality_permille\":825"));
+        for changed in [
+            HardwareRequest { width: 1920, ..r },
+            HardwareRequest { height: 1080, ..r },
+            HardwareRequest { rate: [30, 1], ..r },
+            HardwareRequest { keyint: 120, ..r },
+            HardwareRequest { bitrate_kbps: 12000, ..r },
+            HardwareRequest { transfer: 16, ..r },
+        ] {
+            assert!(select(points, &changed).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_happens_before_start_and_cancellation_still_wins() -> Result<(), String> {
+        let mut deep = calibration();
+        deep["bit_depth"] = json!(10);
+        let mut wrong = calibration();
+        wrong["width"] = json!(1920);
+        for (points, quality) in [
+            (json!([deep]), None),
+            (json!([wrong]), None),
+            (json!([calibration(), calibration()]), None),
+            (json!([calibration()]), Some(825)),
+        ] {
+            let mut adapter = adapter(points)?;
+            let started = std::sync::Arc::new(AtomicBool::new(false));
+            let mark = started.clone();
+            adapter.command = Box::new(move || {
+                mark.store(true, Ordering::Relaxed);
+                Command::new("unused")
+            });
+            let mut encoder = VideoHelperEncoder::from_adapters(vec![adapter])?;
+            encoder.vt_quality_permille = quality;
+            assert!(matches!(encoder.open(&request(), None), Err(HardwareRefusal::Declined(_))));
+            let stop = AtomicBool::new(true);
+            assert!(matches!(encoder.open(&request(), Some(&stop)), Err(HardwareRefusal::Stopped)));
+            assert!(!started.load(Ordering::Relaxed));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exact_mode_cannot_fail_over_to_unrelated_rate_control() -> Result<(), String> {
+        let legacy = VideoAdapter::new(VideoProvider::Qsv, || Command::new("unused"));
+        let exact = adapter(json!([calibration()]))?;
+        assert!(VideoHelperEncoder::from_adapters(vec![legacy, exact]).is_err());
+        Ok(())
+    }
+}
