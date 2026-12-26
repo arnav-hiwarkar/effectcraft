@@ -160,3 +160,79 @@ impl CompositePipe {
         Some(Composite { pipeline: self.pipeline.clone(), group, loads })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{Pattern, Scene, gpu, opts, set, v3};
+    use crate::yuv::surface::conversion;
+    use crate::yuv::{Packing, Target, start_for};
+    use effectcraft_keyframe::Value;
+    use effectcraft_project::BitDepth;
+    use effectcraft_raster::yuv::surface::Format;
+    use effectcraft_render::{Backend, RenderOpts};
+
+    #[test]
+    fn compare_clipped_footage_over_translucent_card_with_two_pass_output() {
+        let Some(gpu) = gpu() else { return };
+        let g = gpu.context();
+        let pipe = g.yuv_pipe().unwrap();
+        let pipeline = pipe.surface_pipeline(&g.device, None).unwrap();
+        let bg = [0.21, 0.67, 0.45];
+        for (depth, format, w) in
+            [(BitDepth::Bpc8, Format::Nv12 { dither: false }, 68), (BitDepth::Bpc16, Format::Nv12 { dither: true }, 68), (BitDepth::Bpc32, Format::P010Le, 66)]
+        {
+            let mut s = Scene::new(depth);
+            s.comp.width = w;
+            s.comp.height = 34;
+            *s.p.comp_mut(s.cid).unwrap() = s.comp.clone();
+            let mut card = s.solid([0.17, 0.39, 0.52], w, 34);
+            set(&mut card, "transform/opacity", Value::Scalar(43.0));
+            s.push(card);
+            let mut top = s.footage(40, 24);
+            set(&mut top, "transform/opacity", Value::Scalar(73.0));
+            s.push(top);
+            for (x, admitted) in [(13.0, true), (58.0, true), (30.25, false)] {
+                set(&mut s.p.comp_mut(s.cid).unwrap().layers[0], "transform/position", v3(x, 24.0));
+                let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+                r.accel = Some(gpu);
+                let pack = |fuse| {
+                    // Exercise the same shader on adapters without direct mapping.
+                    let packing = Packing { target: Target::Staged, pipeline, resize: None };
+                    let pending = start_for(&mut Enc::new(g), pipe, (w, 34), bg, conversion(format), packing, |e| {
+                        if fuse {
+                            let input = render(e, pipe, &r, s.cid, Tick::ZERO, (w, 34))?;
+                            assert_eq!(input.composite.is_some(), admitted, "{depth:?} at {x}");
+                            Some(input)
+                        } else {
+                            walk::render(e, &r, s.cid, Tick::ZERO).map(MovieInput::from)
+                        }
+                    })
+                    .unwrap();
+                    let n = pending.layout.surface_bytes().unwrap() as usize;
+                    g.read_queued(pending.map, |view| Ok(view[..n].to_vec())).unwrap()
+                };
+                let expected = pack(false);
+                let got = pack(true);
+                assert_eq!(got, expected, "{depth:?} at {x}");
+            }
+        }
+    }
+
+    #[test]
+    fn odd_surface_is_declined_before_render_or_map() {
+        let Some(gpu) = gpu() else { return };
+        let g = gpu.context();
+        let pipe = g.yuv_pipe().unwrap();
+        let pipeline = pipe.surface_pipeline(&g.device, None).unwrap();
+        for format in [Format::Nv12 { dither: false }, Format::P010Le] {
+            for size in [(67, 34), (68, 33), (1, 1), (3840, 2159)] {
+                let packing = Packing { target: Target::Surface, pipeline, resize: None };
+                let pending = start_for(&mut Enc::new(g), pipe, size, [0.0; 3], conversion(format), packing, |_| -> Option<MovieInput> {
+                    panic!("odd surface reached the compositor")
+                });
+                assert!(pending.is_none());
+            }
+        }
+    }
+}
