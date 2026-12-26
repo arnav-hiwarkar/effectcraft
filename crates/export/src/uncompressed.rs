@@ -8,6 +8,7 @@
 //! widths needs it).
 
 use craft_media::isobmff::{CodecConfig, FourCc, SampleEntry, VideoParams};
+use rayon::prelude::*;
 
 use crate::encode::{Packet, VideoEncoder};
 use crate::{ExportError, Result};
@@ -81,17 +82,24 @@ impl VideoEncoder for Raw {
         let (w, h) = (self.w as usize, self.h as usize);
         let row = self.row_bytes();
         let size = row.checked_mul(h).ok_or_else(|| ExportError::Encode("frame too large".into()))?;
+        let pixels = rgba.as_chunks::<4>().0;
+        if pixels.len() / w < h {
+            return Err(ExportError::Encode("short frame".into()));
+        }
+        // A large MOV can be capped at one encoder. Give its rows to the
+        // pool too, leaving the odd-width RGB padding byte untouched.
         let mut data = vec![0u8; size];
-        for (y, out) in data.chunks_exact_mut(row).enumerate() {
-            let src = rgba.get(y * w * 4..(y + 1) * w * 4).ok_or_else(|| ExportError::Encode("short frame".into()))?;
-            for (p, o) in src.as_chunks::<4>().0.iter().zip(out.chunks_exact_mut(if self.alpha { 4 } else { 3 })) {
-                if self.alpha {
-                    o.copy_from_slice(&[p[3], p[0], p[1], p[2]]);
-                } else {
-                    o.copy_from_slice(&p[..3]);
+        data.par_chunks_exact_mut(row).zip(pixels.par_chunks_exact(w)).with_min_len(8).for_each(|(out, src)| {
+            if self.alpha {
+                for (o, &[r, g, b, a]) in out.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+                    *o = [a, r, g, b];
+                }
+            } else {
+                for (o, &[r, g, b, _]) in out.as_chunks_mut::<3>().0.iter_mut().zip(src) {
+                    *o = [r, g, b];
                 }
             }
-        }
+        });
         Ok(vec![Packet { data, key: true, cto: 0 }])
     }
 
@@ -121,6 +129,30 @@ mod tests {
         let CodecConfig::Unknown { raw, .. } = e.codec else { panic!("raw entry") };
         assert_eq!(raw.len(), 78);
         assert_eq!(&raw[74..76], &32u16.to_be_bytes());
+    }
+
+    #[test]
+    fn odd_width_rows_keep_order_and_reject_a_short_final_row() {
+        let (w, h) = (129, 71);
+        let input: Vec<_> = (0..w * h).map(|i| [i as u8, (i / w) as u8, (i / 11) as u8, (i * 3) as u8]).collect();
+        for alpha in [false, true] {
+            let mut raw = Raw::new(w, h, alpha).unwrap();
+            let packets = raw.encode(input.as_flattened(), 0).unwrap();
+            let mut expected = Vec::new();
+            for row in input.chunks_exact(w as usize) {
+                for p in row {
+                    if alpha {
+                        expected.push(p[3]);
+                    }
+                    expected.extend_from_slice(&p[..3]);
+                }
+                if !alpha {
+                    expected.push(0);
+                }
+            }
+            assert!(packets[0].data == expected);
+            assert!(raw.encode(&input.as_flattened()[1..], 1).is_err());
+        }
     }
 
     #[test]
