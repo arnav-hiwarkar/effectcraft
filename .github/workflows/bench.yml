@@ -14,7 +14,6 @@ jobs:
       matrix:
         include:
           - { name: all, ref: 10wh/all, flags: '-Cforce-frame-pointers=yes', patch: craft-libs-all }
-          - { name: bytes, ref: 10wh/bytes, flags: '-Cforce-frame-pointers=yes', patch: craft-libs-all }
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -68,7 +67,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { part: [fn-demo, fn-moving, fn-grid, fn-cards4k, bytes-cards4k, bytes-cards, bytes-grid, bytes-moving4k] }
+      matrix: { part: [faults-demo, faults-moving, faults-cards4k, faults-grid, faults-title, faults-moving4k] }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:

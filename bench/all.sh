@@ -36,6 +36,14 @@ all-*)
   for rep in 1 2 3; do for p in $ps; do for f in $fs; do for b in base basev2 all allv3; do $R $b cli-$b $p $f; done; done; done; done;;
 head-*)
   for rep in 1 2 3; do for f in h264 prores png; do for b in base all h264; do $R $b cli-$b ${1#head-} $f; done; done; done;;
+faults-*)
+  p=${1#*-}; S=(--project $BENCH/proj/$p.ecproj --comp Main); [ $p = demo ] && S=(--demo --comp "EffectCraft Intro")
+  mkdir -p $BENCH/out; P=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-*tools*/perf 2>/dev/null | head -1); P=${P:-perf}
+  cat /sys/kernel/mm/transparent_hugepage/enabled
+  for f in h264 png; do o=$BENCH/out/x.mp4; [ $f = png ] && o="$BENCH/out/x_[#####].png"
+    $P record -q -F 499 -g -e cpu-clock -o $BENCH/perf.data $BENCH/cli-all render "${S[@]}" --out "$o" --format $f 2>&1 | grep timing | cut -c1-90
+    echo "#### $p $f"; $P script -i $BENCH/perf.data -F ip,sym 2>/dev/null | c++filt | python3 $D/faults.py
+  done;;
 fn-*)
   p=${1#*-}; S=(--project $BENCH/proj/$p.ecproj --comp Main); [ $p = demo ] && S=(--demo --comp "EffectCraft Intro")
   mkdir -p $BENCH/out; P=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-*tools*/perf 2>/dev/null | head -1); P=${P:-perf}
