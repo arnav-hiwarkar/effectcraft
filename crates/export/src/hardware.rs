@@ -272,6 +272,7 @@ fn request(cx: &Cx, w: u32, h: u32, rate: FrameRate, codes: Codes) -> std::resul
 pub(crate) struct InputTraffic {
     planar: AtomicU64,
     surface: AtomicU64,
+    mapped: AtomicU64,
     expected: u64,
     pixels: u64,
     depth: u8,
@@ -289,6 +290,7 @@ impl InputTraffic {
     fn summary(&self) -> String {
         let planar = self.planar.load(Ordering::Relaxed);
         let surface = self.surface.load(Ordering::Relaxed);
+        let mapped = self.mapped.load(Ordering::Relaxed);
         let accepted = u128::from(planar) + u128::from(surface);
         let (layout, bpp, bytes) = if self.depth == 10 {
             ("P010LE", "3", u128::from(self.pixels) * 3)
@@ -296,8 +298,12 @@ impl InputTraffic {
             ("NV12", "1.5", u128::from(self.pixels) * 3 / 2)
         };
         let offered = if self.direct { "planar or semiplanar" } else { "planar" };
-        format!("planned {} frames at {} bits ({offered}), submitted {planar} planar and {surface} {layout}, {} input bytes ({bpp} B/px)",
-            self.expected, self.depth, accepted * bytes)
+        let mut summary = format!("planned {} frames at {} bits ({offered}), submitted {planar} planar and {surface} {layout}, {} input bytes ({bpp} B/px)",
+            self.expected, self.depth, accepted * bytes);
+        if mapped != 0 {
+            summary.push_str(&format!(", {mapped} from GPU mappings ({} bytes borrowed, helper transfer remains)", u128::from(mapped) * bytes));
+        }
+        summary
     }
 }
 
@@ -457,9 +463,10 @@ impl VideoEncoder for Hardware<'_> {
     }
     fn input(&self, depth: BitDepth) -> Input {
         if self.job.accepts_surface() {
+            let lease = self.job.on_hardware() && std::env::var("EFFECTCRAFT_GPU_SURFACE_LEASE").is_ok_and(|value| value == "1");
             match (self.bit_depth, depth) {
-                (8, _) => return Input::Surface(SurfaceFormat::Nv12 { dither: depth != BitDepth::Bpc8 }),
-                (10, BitDepth::Bpc16 | BitDepth::Bpc32) => return Input::Surface(SurfaceFormat::P010Le),
+                (8, _) => return Input::Surface { format: SurfaceFormat::Nv12 { dither: depth != BitDepth::Bpc8 }, lease },
+                (10, BitDepth::Bpc16 | BitDepth::Bpc32) => return Input::Surface { format: SurfaceFormat::P010Le, lease },
                 _ => {}
             }
         }
@@ -477,11 +484,21 @@ impl VideoEncoder for Hardware<'_> {
         if index != self.samples.submitted {
             return Err(ExportError::Encode("hardware stream skipped or repeated a frame index".into()));
         }
-        if let Pixels::Surface(layout, bytes) = pixels {
-            if !self.job.accepts_surface() || (*layout == SurfaceFormat::P010Le) != (self.bit_depth == 10) {
+        let surface = match pixels {
+            Pixels::Surface(layout, bytes) => Some((*layout, bytes.as_slice(), false)),
+            Pixels::Mapped(lease) => Some((lease.format, lease.bytes(), true)),
+            _ => None,
+        };
+        if let Some((layout, bytes, mapped)) = surface {
+            if !self.job.accepts_surface() || (layout == SurfaceFormat::P010Le) != (self.bit_depth == 10) {
                 return Err(planes_mismatch());
             }
+            // The provider must finish reading this borrow synchronously.
+            // Delayed packets own their exchange slot independently.
             self.job.submit_surface(bytes)?;
+            if mapped {
+                self.traffic.mapped.fetch_add(1, Ordering::Relaxed);
+            }
             self.traffic.surface.fetch_add(1, Ordering::Relaxed);
             self.samples.submitted += 1;
             let packets = self.job.take_packets()?;
