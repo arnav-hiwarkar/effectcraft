@@ -77,8 +77,8 @@ fn run_trial(
    through the same open descriptor, clears the environment except for
    `LC_ALL=C`, uses `/` as cwd and discards stderr. This is process isolation
    only. It cannot attest loaded libraries or contain a malicious program.
-2. Pass actual width, height, `fps_num`, `fps_den`, known `frames` and
-   decimal `target_kbps`. The admitted trial range is even 64–4096 by
+2. Pass actual width, height, `fps_num`, `fps_den`, known `frames`,
+   decimal `target_kbps`, the key frame distance `keyint` and `threads`. The admitted trial range is even 64–4096 by
    64–2160, 1–120 fps with denominator 1–1001, 1–10,000,000 pictures and
    50–100,000 kbps. A particular build can refuse a narrower range.
    Require progressive RGB source converted to limited Rec.709 8-bit I420.

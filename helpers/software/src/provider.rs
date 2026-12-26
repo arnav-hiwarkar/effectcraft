@@ -44,7 +44,7 @@ pub(super) fn pinned(
 
 impl Request {
     pub(super) fn argv(self) -> Vec<String> {
-        let Self { provider, width, height, fps_num, fps_den, frames, target_kbps } = self;
+        let Self { provider, width, height, fps_num, fps_den, frames, target_kbps, keyint, threads } = self;
         let fps = format!("{fps_num}/{fps_den}");
         let mut args = Vec::new();
         let mut pairs = |items: &[(&str, &str)]| {
@@ -69,6 +69,11 @@ impl Request {
                 ("--lookahead", "0"),
                 ("--rc", "2"),
                 ("--tbr", &target_kbps.to_string()),
+                // Closed groups, and no filtered or overlaid reference pictures.
+                ("--keyint", &keyint.to_string()),
+                ("--irefresh-type", "2"),
+                ("--enable-tf", "0"),
+                ("--enable-overlays", "0"),
                 ("--color-primaries", "1"),
                 ("--transfer-characteristics", "1"),
                 ("--matrix-coefficients", "1"),
@@ -79,7 +84,7 @@ impl Request {
                     "--codec=av1", "--ivf", "--i420", "--bit-depth=8", "--input-bit-depth=8",
                     "--passes=1", "--rt", "--cpu-used=8", "--lag-in-frames=0", "--end-usage=cbr",
                     "--color-primaries=bt709", "--transfer-characteristics=bt709",
-                    "--matrix-coefficients=bt709", "--color-range=studio",
+                    "--matrix-coefficients=bt709", "--row-mt=1",
                 ].map(String::from));
                 args.extend([
                     format!("--width={width}"),
@@ -87,6 +92,11 @@ impl Request {
                     format!("--fps={fps}"),
                     format!("--timebase={fps_den}/{fps_num}"),
                     format!("--target-bitrate={target_kbps}"),
+                    "--kf-min-dist=0".into(),
+                    format!("--kf-max-dist={keyint}"),
+                    format!("--threads={threads}"),
+                    // log2. Row threads alone cannot fill many cores at low picture heights.
+                    format!("--tile-columns={}", u32::from(width >= 1280) + u32::from(width >= 2560)),
                     "-o".into(), "-".into(), "-".into(),
                 ]);
             }
@@ -101,6 +111,9 @@ impl Request {
                     ("--gop", "0"),
                     ("--owf", "0"),
                     ("--bitrate", &(target_kbps * 1000).to_string()),
+                    ("--period", &keyint.to_string()),
+                    // Every key picture must be a start for decoding: repeat the parameter sets.
+                    ("--vps-period", "1"),
                     ("--colorprim", "bt709"),
                     ("--transfer", "bt709"),
                     ("--colormatrix", "bt709"),
