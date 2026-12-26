@@ -563,3 +563,66 @@ fn mp4_stages_reject_cancelled_changed_or_occupied_slots() {
     assert_eq!(fs::read(&paths[1]).unwrap(), b"late arrival");
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
 }
+
+#[test]
+fn webm_soundtracks_borrow_two_interleaved_video_histories_under_one_extra_encoder_budget() {
+    use effectcraft_export::export_av1_ladder;
+    use effectcraft_export::render_queue::{Resize, ResizeQuality};
+
+    let dir = tempfile::tempdir().unwrap();
+    let tone = dir.path().join("tone.wav");
+    write_tone(&tone, 1.2);
+    let (project, id) = project(Some(&tone));
+    let rate = FrameRate::FPS_29_97;
+    let settings = RenderSettings {
+        frame_rate: Some(rate),
+        time_span: TimeSpan::Custom { start: Tick::ZERO, end: rate.tick_of(18) + Tick::from_units(17, 48_000) },
+        color_depth: ColorDepth::Bpc16,
+        ..Default::default()
+    };
+    let pool = MediaPool::new();
+    let mut master = webm(&OutputModule::for_format(OutputFormat::Av1));
+    master.audio = AudioOutput::On;
+    master.keyframe_interval = 4;
+    master.codec.profile = CodecProfile::Main10;
+    master.crop.enabled = true;
+    master.crop.right = 1;
+    master.crop.bottom = 1;
+    let resized = OutputModule {
+        bitrate_kbps: 120,
+        resize: Resize { enabled: true, width: 41, height: 29, quality: ResizeQuality::High, lock_aspect: false },
+        ..master.clone()
+    };
+    let silent = OutputModule { audio: AudioOutput::Off, ..master.clone() };
+    let stereo = OutputModule { audio_channels: 2, opus_application: OpusApplication::Audio, opus_bitrate_kbps: 96, ..resized.clone() };
+    let alternate = OutputModule { opus_bitrate_kbps: 64, ..master.clone() };
+    let changed_filter = OutputModule { resize: Resize { quality: ResizeQuality::Low, ..resized.resize }, ..resized.clone() };
+    let outputs = [&silent, &resized, &alternate, &stereo, &master, &changed_filter, &silent];
+    let paths: Vec<_> = (0..outputs.len()).map(|i| dir.path().join(format!("track-{i}.webm"))).collect();
+    let targets: Vec<_> = outputs.iter().zip(&paths).map(|(&o, p)| (o, p.to_str().unwrap())).collect();
+    let path = dir.path().join("master.webm");
+    // Exactly one additional padded encoder and one output surface. Changing
+    // only the filter must still require a new video history.
+    let free = || Some(4 * (40 * 128 * 128 + 16 * 41 * 29));
+    let mut leader = job((&project, id), &pool, &settings, &master, &path);
+    leader.options.free_memory = Some(&free);
+    let workers = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    workers.install(|| {
+        let (report, stages) = block_on(export_av1_ladder(&leader, &targets, &mut |_| true)).unwrap();
+        assert_eq!(stages.len(), 5);
+        assert!(report.timing.encoder.contains("4 WebM outputs reused AV1 packets"));
+        assert!(paths.iter().all(|p| !p.exists()));
+        for (stage, (&module, target)) in stages.into_iter().zip(outputs.iter().zip(&paths)) {
+            let mut slot = job((&project, id), &pool, &settings, module, target);
+            slot.options.free_memory = Some(&free);
+            let delivered = stage.publish_for(&slot).unwrap();
+            assert_eq!(delivered.audio, module.audio == AudioOutput::On);
+            let reference = target.with_extension("solo.webm");
+            let solo = Job { path: reference.to_str().unwrap(), ..slot };
+            export(&solo, &mut |_| true).unwrap();
+            assert!(fs::read(target).unwrap() == fs::read(reference).unwrap(), "wrong interleave or history at {target:?}");
+        }
+    });
+    assert!(fs::read(&paths[4]).unwrap() == fs::read(path).unwrap());
+    assert!(!paths[5].exists() && !paths[6].exists());
+}

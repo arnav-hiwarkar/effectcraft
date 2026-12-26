@@ -164,6 +164,40 @@ pub fn rgba_to_yuv420_bits(rgba: &[u8], w: usize, h: usize, bits: u8, y: &mut Ve
     }
 }
 
+/// A title or panel may have long runs of identical row pairs. Require
+/// repeats away from the top as well, so a letterbox alone rarely changes
+/// scheduling. These probes only choose the algorithm, never the pixels.
+fn repeating_pairs(rgba: &[u8], w: usize, h: usize) -> bool {
+    if w < 128 || h < 16 || !w.is_multiple_of(2) || !h.is_multiple_of(2) || rgba.len() / 4 / w < h {
+        return false;
+    }
+    let pair = 8 * w;
+    let repeats = |i: usize| {
+        let start = i * pair;
+        rgba[start..start + pair] == rgba[start + pair..start + 2 * pair]
+    };
+    repeats(0) && (repeats(h / 6) || repeats(h / 3))
+}
+
+/// Reuse only complete, byte-identical pairs within this band. In particular
+/// a match on the top row alone cannot establish either chroma plane.
+fn convert_band<T: Copy>(rgba: &[u8], w: usize, [y, u, v]: [&mut [T]; 3], code: &impl Fn(f32) -> T) {
+    let mut cached: Option<(&[u8], [&[T]; 3])> = None;
+    let planes = y.chunks_exact_mut(2 * w).zip(u.chunks_exact_mut(w / 2)).zip(v.chunks_exact_mut(w / 2));
+    for (src, ((y, u), v)) in rgba.chunks_exact(8 * w).zip(planes) {
+        if let Some((prior, [luma, cb, cr])) = cached
+            && src == prior
+        {
+            y.copy_from_slice(luma);
+            u.copy_from_slice(cb);
+            v.copy_from_slice(cr);
+        } else {
+            yuv420_row_pair(src, y, u, v, code);
+            cached = Some((src, [y, u, v]));
+        }
+    }
+}
+
 fn convert<T: Default + Copy + Send>(rgba: &[u8], w: usize, h: usize, y: &mut Vec<T>, u: &mut Vec<T>, v: &mut Vec<T>, code: impl Fn(f32) -> T + Sync) {
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     y.resize(w * h, T::default());
@@ -171,6 +205,14 @@ fn convert<T: Default + Copy + Send>(rgba: &[u8], w: usize, h: usize, y: &mut Ve
     v.resize(cw * ch, T::default());
     if w == 0 || h == 0 {
         return;
+    }
+    if repeating_pairs(rgba, w, h) {
+        let band = (ch / rayon::current_num_threads()).min(16);
+        if band > 1 {
+            let planes = y.par_chunks_mut(2 * w * band).zip(u.par_chunks_mut(cw * band)).zip(v.par_chunks_mut(cw * band));
+            planes.zip(rgba.par_chunks(8 * w * band)).for_each(|(((y, u), v), src)| convert_band(src, w, [y, u, v], &code));
+            return;
+        }
     }
     y.par_chunks_mut(w * 2).zip(u.par_chunks_mut(cw).zip(v.par_chunks_mut(cw))).enumerate().for_each(|(cy, (yr, (ur, vr)))| {
         let src = &rgba.as_chunks::<4>().0[cy * 2 * w..][..yr.len()];

@@ -106,12 +106,14 @@ to the corresponding display indices.
 * On a clear canvas, enclose the pending layers' clipped horizontal spans
   per row pair. Round out to whole chroma cells. Preserve canvas coordinates
   for sampling and dissolve noise. Disjoint spans still include their gap.
-* An already drawn byte canvas or a shared adjustment background supplies
-  **both full rows**. Composite pending layers in order. Its first pixel
-  supplies a proposed fill colour. Compare both finished rows against this
-  colour in blocks of 16 pixels, including the final short block. A single
-  unequal byte retains the entire block. Keep dense pairs in place when
-  moving the remaining data would copy more pixels than conversion saves.
+* On a populated canvas, scan both raw premultiplied rows inward in
+  16-pixel blocks, including the short tail. A uniform pair already uses
+  the original fill beneath deferred layers. For a nonuniform pair with
+  at least 64 columns of flat margins, include all active warp footprints
+  in the retained span, then copy and composite just that interval. Fall
+  back to the whole pair for small margins. The original full-row API
+  remains available. A second comparison after flattening can still find
+  equivalent colours. Repack the interval only when at most half remains.
 * Convert a real 2×2 fill cell once per picture. The other cells still use
   the established raster-order sums. Semiplanar output uses the same byte
   matrix on its owned NV12 or P010 surface. P010 stores little-endian
@@ -119,25 +121,80 @@ to the corresponding display indices.
   RGB8 (166, 168, 0) gives Y10 of 598, while shifting Y8 gives 600. This
   route carries byte-derived codes. A deep render keeps its separate float
   conversion. Alpha delivery and odd coded sizes stay outside this path.
+* Semiplanar output fills missing cells from the two Y pairs and one
+  UV pair of the converted background. It no longer constructs templates
+  three pitches long or copies them underneath active pixels.
 
-### Traffic model and rejection criteria
+## Repeating packed input
 
-At the boundary of an existing RGBA8 canvas, expanding it to RGBA32F
-and consuming the image costs 4 + 16 + 16 bytes per pixel before output.
-Reading the byte canvas once costs 4. The difference is 32 logical bytes
-per pixel **only where the old path actually expanded**. Both paths add
-1.5 for an 8-bit 4:2:0 destination or 3 for ten-bit words. The model
-excludes zeroing, template initialization, the two-row scratch (up to
-8 × width bytes per active consumer), compaction, source layers, cache
-traffic, codec and transport. Some direct byte exports already avoided
-expansion. See the [earlier boundary audit](astra20-fused-sink.md).
+Separate from the deferred path, `Input::of_rgba8` can deliver already
+flattened pixels to the planar converter. For even pictures at least
+128×16, a repeat at the top and another near one third or two thirds of
+the height can select bands of up to 16 row pairs. Within each band,
+compare the entire current pair with the last converted one. Only exact
+equality permits copying Y, U and V. Any change triggers fresh conversion.
+This includes any position-dependent dither already present in the bytes.
+Odd geometry and VP9 mean-colour conversion retain their own edge rules.
+There is no frame history, scheduling dependency or retained allocation.
 
-For a 3840×2160 frame, 184 occupied rows and a 324-pixel covered span
-per row predict at most 59,620 converted pixels including the fill cell.
-Vertical culling alone still converts 706,560 foreground pixels. This is
-a falsifiable work-count example. Any full-frame background scan, copy,
-render, encode or mux still costs time. A tenfold reduction in conversion
-cannot by itself establish a tenfold export gain.
+## Traffic recount against integration 6e16b0b4a
+
+Count logical bytes per even coded pixel, starting with the named source.
+Let P be the 4:2:0 payload, 1.5 for eight-bit and 3 for ten-bit words.
+Include one final encoder read and one destination initialization for a
+fresh vector. Count bounded RGBA scratch writes and reads. Exclude source
+rendering, register temporaries, allocator internals, cache behavior,
+padding, codec internals and transport. These source estimates are unmeasured.
+
+| Input or operation | Formula | Eight-bit | Ten-bit |
+|---|---|---:|---:|
+| Packed RGBA8 to fresh planes, no repeat | 4 + 3P | 8.5 | 13 |
+| Matched repeat, two RGBA reads and a plane copy | 8 + 4P | 14 | 20 |
+| Float to planar through rounded byte runs | 16 + 8 + 3P | 28.5 | 33 |
+| Direct float to matching surface or native deep planes | 16 + 3P | 20.5 | 25 |
+| Clear, no pending layers, planar fill only | 2P | 3 | 6 |
+| Uniform retained base, no pending layers, planar | 4 + 2P | 7 | 10 |
+| Same base, semiplanar with old templates | 4 + 4P | 10 | 16 |
+| Same base, semiplanar with margin fills | 4 + 3P | 8.5 | 13 |
+| Held planes, conversion already done | P | 1.5 | 3 |
+
+A repeated pair spends more logical bytes to skip arithmetic. Add probe
+reads and any failed comparisons. A 2160-row invariant frame at 16 pairs
+per band requires 68 conversions for 1080 pairs, about 15.9× less matrix
+work. Additional workers may reduce the band size. A letterboxed movie
+can trigger probes but miss most reuses. Test it as a regression control.
+
+For a nonuniform base, let A be the fraction copied to scratch after the
+warp union, C the fraction converted after packed trimming, and Q and R
+the raw and packed fractions scanned. Count 4Q for raw inspection, 8A
+for copies, A for a finite-background opacity scan, up to 8A more for
+translucent block repacking, 4R for packed inspection and 4C for the
+matrix read. Add 8C if the scratch rows move. Add (2 + C)P for planar
+output or 3P for semiplanar output. Pending layer sampling and blending
+are extra. Semiplanar fill stores cover only the omitted fraction.
+The old template copy alone read and wrote 2P on each partial pair.
+
+For a 3840×2160 nonuniform base with an aligned 320-pixel strip on every
+row and no wider overlay, the copy and flatten span shrinks twelvefold.
+The earlier packed trim could already skip the same matrix work. Raw
+margin inspection and encoder work remain. With fully opaque pixels,
+budgeting Q + R = 1, no relocation and A = C = 1/12, the planar
+estimate is about 8.2 or 11.3 B/px. A full-width pending warp erases
+the copy saving. Uniform pairs were already narrow on the integration base.
+
+For comparison, a deferred clear canvas with 184 occupied rows and a
+324-pixel covered span at 3840×2160 already needed at most 59,620 matrix
+inputs including the fill cell. Vertical culling alone needed 706,560.
+This earlier saving cannot also be attributed to the new raw margin scan.
+
+The [earlier boundary audit](astra20-fused-sink.md) counted 7 B/px for
+a hypothetical 1.5-byte decoder write, 1.5-byte read and 4-byte canvas
+write. Add the packed row above and the totals become 15.5 and 20.
+Native deep rendering cannot be inferred from that byte-canvas model.
+The historical 41 to 12–16 estimate is not a general pipeline bound.
+For an odd picture, use (width × height + 2 × ceil(width/2) × ceil(height/2))
+samples per frame before storage width. Preserved alpha has its own payload.
+Count each helper exchange, extra readback or frame copy separately.
 
 Reject on changed plane codes, frame order, stale old footprints, a lost
 file dependency or missing end-of-frame calls. Compare both full and

@@ -72,6 +72,27 @@ fn box_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
+/// How many buffer pixels around a pixel a blur of an adjustment layer reads, in a buffer of
+/// `scale`. `None` for every other effect: it may read anywhere, or depend on where it is.
+pub fn blur_reach(id: &str, params: &crate::Params, scale: f64) -> Option<u32> {
+    let reach = match id {
+        "ec.blur.gaussian" => {
+            let s = blur_sigma(params.f("blurriness")) * scale;
+            if s <= 0.0 {
+                0.0
+            } else if effectcraft_raster::gaussian_is_exact(s, s) {
+                (s * 3.0).ceil()
+            } else {
+                box_radii(s, 3).into_iter().map(|r| r as f64).sum()
+            }
+        }
+        // (a fraction of a pixel blends in the next radius)
+        "ec.blur.fastbox" => (params.f("radius") * scale).max(0.0).ceil() * params.f("iterations").round().clamp(1.0, 50.0),
+        _ => return None,
+    };
+    reach.is_finite().then_some(reach as u32)
+}
+
 fn directional(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let len = ctx.params.f("length") * b.scale;
     if len < 0.5 {
