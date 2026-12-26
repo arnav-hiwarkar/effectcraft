@@ -1,5 +1,7 @@
 //! Exact input equality within one immutable export. The caller owns codec and packet eligibility.
 
+mod cycle;
+
 use std::sync::atomic::Ordering;
 
 use effectcraft_color::BlendMode;
@@ -124,6 +126,22 @@ fn storage<T>(count: usize, room: &mut usize) -> Option<Vec<T>> {
 enum Unit {
     Image,
     Gop,
+}
+
+/// Keep open-refusal replay to the original hidden alpha case. The
+/// software-only splice planner also understands shutter samples, but a
+/// declined external request has not opted into that wider regime.
+pub(super) fn fallback_sources(comp: &Comp) -> bool {
+    comp.layers.len() <= MAX_LAYERS
+        && comp.layers.iter().all(|layer| {
+            !layer.switches.motion_blur
+                && layer.track_matte.is_none_or(|matte| {
+                    let mut sources = comp.layers.iter().filter(|source| source.id == matte.layer);
+                    matte.kind == effectcraft_project::MatteKind::Alpha
+                        && sources.next().is_some_and(|source| !source.switches.video && source.track_matte.is_none())
+                        && sources.next().is_none()
+                })
+        })
 }
 
 fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: bool) -> Option<u64> {
@@ -397,6 +415,7 @@ fn splice_hits<T: Copy + PartialEq>(
     // alone lose that time as soon as an earlier group was replayed.
     let mut sources = storage::<(usize, u64)>(slots, &mut room)?;
     let mut inputs = storage::<T>((slots + 1).checked_mul(width)?, &mut room)?;
+    let mut history = cycle::History::new(comp, total, k, slots, &mut room);
     let shutter = (comp.enable_motion_blur && comp.layers.iter().any(moving_shutter)).then(|| job.renderer_on(crate::JobRenderer::Cpu));
     let mut remaining = 2 * MAX_FRAMES;
     let mut fresh = 0;
@@ -427,6 +446,9 @@ fn splice_hits<T: Copy + PartialEq>(
             inputs.truncate(start);
             continue 'groups;
         }
+        if let Some(history) = &mut history {
+            history.record(candidate);
+        }
         if sources.len() == slots {
             let slot = (fresh / k as usize) % slots;
             sources[slot] = (fresh, at);
@@ -436,6 +458,9 @@ fn splice_hits<T: Copy + PartialEq>(
             sources.push((fresh, at));
         }
         fresh += k as usize;
+    }
+    if let Some(history) = history {
+        history.replay(&mut hits);
     }
     (running(job) && !hits.is_empty()).then_some(hits)
 }

@@ -356,6 +356,13 @@ pub trait Accelerator: Send + Sync {
     /// thumbnails) don't, so they don't advance the pool's clock. Without it the pool never
     /// finds a stale size and keeps its first sizes, dropping newcomers.
     fn frame_end(&self) {}
+    /// A software frame finished without asking this accelerator for work.
+    /// Backends with a shared device can age their caches without waiting for
+    /// other users of the queue. A GPU attempt followed by CPU fallback still
+    /// calls [`Self::frame_end`].
+    fn cpu_frame_end(&self) {
+        self.frame_end();
+    }
     /// A render of many frames (an export) starts: [`Self::frame_memory`] measures its frames
     /// from here, not those the viewer or an earlier export rendered on the same device. Every
     /// job of a Render Queue run calls it.
@@ -637,7 +644,8 @@ impl<'a> Renderer<'a> {
     /// layers).
     pub fn run_effects_on(&self, ctx: &EvalCtx, layer: &Layer, adjustment: bool, target: &mut dyn FxTarget) {
         // `target` is used as it is: the comp below for adjustment layers (the callers).
-        self.run_effect_stack(ctx, layer, crate::pipeline::EffectStack { first: 0, adjustment, limit: usize::MAX, origin: [0.0; 2] }, None, target);
+        let stack = crate::pipeline::EffectStack { first: 0, adjustment, window: None, limit: usize::MAX, origin: [0.0; 2] };
+        self.run_effect_stack(ctx, layer, stack, None, target);
     }
 
     /// [`Renderer::run_effects_on`] for a (non-adjustment) layer's own pixels: `target` holds
@@ -645,7 +653,8 @@ impl<'a> Renderer<'a> {
     /// there. Returns the effect-space origin in layer coordinates (rebase by its negation).
     pub fn run_layer_effects_on(&self, ctx: &EvalCtx, layer: &Layer, target: &mut dyn FxTarget) -> [f64; 2] {
         let origin = ctx.effect_bounds(layer).1;
-        self.run_effect_stack(ctx, layer, crate::pipeline::EffectStack { first: 0, adjustment: false, limit: usize::MAX, origin }, None, target);
+        let stack = crate::pipeline::EffectStack { first: 0, adjustment: false, window: None, limit: usize::MAX, origin };
+        self.run_effect_stack(ctx, layer, stack, None, target);
         origin
     }
 
