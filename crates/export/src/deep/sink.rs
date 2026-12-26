@@ -2,7 +2,7 @@
 
 use effectcraft_project::render_queue::{OutputModule, Resize, ResizeQuality};
 use effectcraft_raster::yuv::{BLOCK, Planes};
-use effectcraft_raster::{Image, whole};
+use effectcraft_raster::{BicubicCrop, Image, whole};
 use rayon::prelude::*;
 
 use super::{limited, unit};
@@ -40,8 +40,12 @@ pub(crate) fn main10_region(
         if resize.quality != ResizeQuality::High {
             return None;
         }
-        let sample = crate::pipeline::cropped_bicubic(img, edges, (w, h))?;
-        return planes(coded, |x, y| if inside(x, y) { over(sample(x, y)) } else { [0.0; 3] });
+        let plan = crate::pipeline::cropped_bicubic(img, edges, (w, h))?;
+        let (l, u, v) = limited(over([0.0; 4]));
+        // Keep the four-sample summation and rounding of a complete 4:2:0 cell.
+        let chroma = |c: f32| code(512.0 + 896.0 * (c + c + c + c) / 4.0);
+        let margins = Margins { plan: &plan, visible: (w as usize, h as usize), background: [code(l), chroma(u), chroma(v)] };
+        return planes(coded, Some(margins), |x, y| if inside(x, y) { over(plan.sample(x, y)) } else { [0.0; 3] });
     }
     // Most pictures (including positive crops) need no bounds decisions inside a block.
     if left >= 0
@@ -53,11 +57,11 @@ pub(crate) fn main10_region(
     {
         let stride = img.width as usize;
         let start = top as usize * stride + left as usize;
-        return planes(coded, |x, y| over(img.data[start + y * stride + x]));
+        return planes(coded, None, |x, y| over(img.data[start + y * stride + x]));
     }
     // Outside the crop is codec black. Outside the source but inside the crop
     // is a transparent pixel, which must show the composition background.
-    planes(coded, |x, y| if inside(x, y) { over(img.get(x as i64 + i64::from(left), y as i64 + i64::from(top))) } else { [0.0; 3] })
+    planes(coded, None, |x, y| if inside(x, y) { over(img.get(x as i64 + i64::from(left), y as i64 + i64::from(top))) } else { [0.0; 3] })
 }
 
 // The finite unit RGB inputs give nominal Y 64..940 and Cb/Cr 64..960.
@@ -68,7 +72,13 @@ fn code(v: f32) -> u16 {
     whole(v + 0.5) as u16
 }
 
-fn planes((w, h): (u32, u32), rgb: impl Fn(usize, usize) -> [f32; 3] + Sync) -> Option<Planes<u16>> {
+struct Margins<'a> {
+    plan: &'a BicubicCrop<'a>,
+    visible: (usize, usize),
+    background: [u16; 3],
+}
+
+fn planes((w, h): (u32, u32), margins: Option<Margins<'_>>, rgb: impl Fn(usize, usize) -> [f32; 3] + Sync) -> Option<Planes<u16>> {
     let (w, h) = (w as usize, h as usize);
     let cw = w.div_ceil(2);
     let area = w.checked_mul(h)?;
@@ -81,7 +91,23 @@ fn planes((w, h): (u32, u32), rgb: impl Fn(usize, usize) -> [f32; 3] + Sync) -> 
         let row = 2 * cy;
         let (top, bottom) = ys.split_at_mut(w);
         let full = if bottom.is_empty() { 0 } else { w / BLOCK * BLOCK };
+        // A block touching either active row, an odd tail or codec padding
+        // uses the original sampler. Transparent margins show the background.
+        let clear = margins.as_ref().filter(|m| row + 1 < m.visible.1).map(|m| {
+            (m.plan.active_columns(row), m.plan.active_columns(row + 1), m.visible.0, m.background)
+        });
         for x in (0..full).step_by(BLOCK) {
+            if let Some((a, b, width, [l, u, v])) = &clear
+                && x + BLOCK <= *width
+                && (x >= a.end || x + BLOCK <= a.start)
+                && (x >= b.end || x + BLOCK <= b.start)
+            {
+                top[x..x + BLOCK].fill(*l);
+                bottom[x..x + BLOCK].fill(*l);
+                us[x / 2..(x + BLOCK) / 2].fill(*u);
+                vs[x / 2..(x + BLOCK) / 2].fill(*v);
+                continue;
+            }
             let a = line(&mut top[x..x + BLOCK], |i| rgb(x + i, row));
             let b = line(&mut bottom[x..x + BLOCK], |i| rgb(x + i, row + 1));
             for (dst, t, b) in [(&mut us[x / 2..], &a[0], &b[0]), (&mut vs[x / 2..], &a[1], &b[1])] {

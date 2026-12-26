@@ -5,6 +5,7 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod bicubic;
 pub mod blur;
 pub mod channels3d;
 pub mod cuts;
@@ -20,6 +21,7 @@ pub use over::{Bytes, Stored, over as over_pixel, quantize_row};
 use effectcraft_color::{BlendMode, blend_pixel};
 use rayon::prelude::*;
 
+pub use bicubic::BicubicCrop;
 pub use blur::{
     RADIAL_BLUR_SAMPLES, box_blur, box_blur_mask, box_radii, directional_blur, gaussian_blur, gaussian_blur_exact, gaussian_blur_mask, gaussian_blur_unbounded,
     gaussian_blur_unbounded_at, gaussian_is_exact, radial_blur, radial_blur_spin_degrees, radial_blur_zoom_scale,
@@ -345,75 +347,6 @@ impl Image {
             }
         }
         Self::normalize_bicubic(o)
-    }
-
-    /// Sample a bicubic resize of a virtual crop. Coordinates and weights
-    /// belong to the cropped image. A tap must lie inside both the crop and
-    /// the original image to contribute, including when the crop adds padding.
-    /// The caller handles large reductions requiring a prefilter.
-    pub fn bicubic_crop_sampler(
-        &self,
-        (left, top): (i32, i32),
-        (cw, ch): (u32, u32),
-        (w, h): (u32, u32),
-    ) -> Option<impl Fn(usize, usize) -> Px + Sync + '_> {
-        if [cw, ch, w, h].contains(&0) || self.data.len() != (self.width as usize).checked_mul(self.height as usize)? {
-            return None;
-        }
-        let axis = |src: u32, dst: u32, origin: i64| {
-            let scale = src as f64 / dst as f64;
-            let mut taps = Vec::new();
-            taps.try_reserve_exact(dst as usize).ok()?;
-            for i in 0..dst {
-                let (start, weights) = Self::cubic_taps(((i as f64 + 0.5) * scale).clamp(0.5, src as f64 - 0.5));
-                taps.push((start + origin, weights));
-            }
-            Some(taps)
-        };
-        let (l, t) = (i64::from(left), i64::from(top));
-        let columns = axis(cw, w, l)?;
-        let rows = axis(ch, h, t)?;
-        let xs = l.max(0)..(l + i64::from(cw)).min(i64::from(self.width));
-        let ys = t.max(0)..(t + i64::from(ch)).min(i64::from(self.height));
-        Some(move |col: usize, row: usize| {
-            let (Some(&(x, wx)), Some(&(y, wy))) = (columns.get(col), rows.get(row)) else { return [0.0; 4] };
-            let mut p = if x >= xs.start && x + 4 <= xs.end && y >= ys.start && y + 4 <= ys.end {
-                self.bicubic_inside((x, wx), (y, wy))
-            } else {
-                Self::bicubic_read(wx, wy, |i, j| {
-                    let (sx, sy) = (x + i as i64, y + j as i64);
-                    if xs.contains(&sx) && ys.contains(&sy) { self.data[self.idx(sx as u32, sy as u32)] } else { [0.0; 4] }
-                })
-            };
-            p[3] = p[3].min(1.0);
-            p
-        })
-    }
-
-    /// Bicubic resize with sample centres clamped to the image and transparent
-    /// exterior taps. The caller handles any prefilter needed for large reductions.
-    pub fn resize_bicubic(&self, w: u32, h: u32) -> Image {
-        let mut out = Image::new(w, h);
-        if self.is_empty() || out.is_empty() {
-            return out;
-        }
-        let axis = |src: u32, dst: u32| {
-            let scale = src as f64 / dst as f64;
-            (0..dst).map(move |i| Self::cubic_taps(((i as f64 + 0.5) * scale).clamp(0.5, src as f64 - 0.5)))
-        };
-        let columns: Vec<_> = axis(self.width, w).collect();
-        for ((y, wy), line) in axis(self.height, h).zip(out.data.chunks_exact_mut(w as usize)) {
-            for (&(x, wx), pixel) in columns.iter().zip(line) {
-                let mut p = if x >= 0 && x + 4 <= self.width as i64 && y >= 0 && y + 4 <= self.height as i64 {
-                    self.bicubic_inside((x, wx), (y, wy))
-                } else {
-                    self.bicubic_checked((x, wx), (y, wy))
-                };
-                p[3] = p[3].min(1.0);
-                *pixel = p;
-            }
-        }
-        out
     }
 
     fn normalize_bicubic(mut o: Px) -> Px {
