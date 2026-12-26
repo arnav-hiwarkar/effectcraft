@@ -362,7 +362,7 @@ pub(crate) struct Read {
 }
 
 impl Read {
-    // The verified file stays live while its packet buffers are filled.
+    // Keep the conservative allowance for packet buffers and source-list scratch.
     // Account for every occurrence, even if two frames have the same key.
     fn charge(self) -> u64 {
         self.bytes.saturating_mul(2).saturating_add((self.packets as u64).saturating_mul(size_of::<EncodedPacket>() as u64))
