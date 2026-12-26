@@ -780,6 +780,9 @@ impl HardwareJob for Job<'_> {
     fn accepts_surface(&self) -> bool {
         self.opened.surface
     }
+    fn prefers_surface_reuse(&self) -> bool {
+        self.video.is_some() && self.opened.surface && self.helper.supports_surface_repeat(self.opened.job)
+    }
     fn replayed_surfaces(&self) -> Option<u64> {
         self.hold.as_ref().map(hold::Hold::replayed)
     }
