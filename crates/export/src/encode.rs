@@ -521,9 +521,11 @@ impl ProRes {
             rgba_to_yuv_10(rgba, w, h, full, &mut fr.y, &mut fr.cb, &mut fr.cr);
         }
         if let Some(a) = fr.alpha.as_mut() {
-            for (d, s) in a.iter_mut().zip(rgba.as_chunks::<4>().0.iter()) {
-                *d = ((s[3] as u32 * 1023 + 127) / 255) as u16;
-            }
+            a.par_chunks_mut(w).zip(rgba.as_chunks::<4>().0.par_chunks(w)).for_each(|(row, src)| {
+                for (d, s) in row.iter_mut().zip(src) {
+                    *d = ((s[3] as u32 * 1023 + 127) / 255) as u16;
+                }
+            });
         }
         Ok(fr)
     }
@@ -570,45 +572,38 @@ fn prores_sample(code: f32) -> u16 {
     effectcraft_raster::whole((code + 0.5).clamp(4.0, 1019.0)) as u16
 }
 
-/// 10-bit luma and the chroma differences of a row, `N` pixels at a time.
-#[inline(always)]
-fn prores_row<const N: usize>(rgba: &[[u8; 4]], y: &mut [u16], u: &mut [f32], v: &mut [f32]) {
-    let out = y.as_chunks_mut::<N>().0.iter_mut().zip(u.as_chunks_mut::<N>().0.iter_mut().zip(v.as_chunks_mut::<N>().0));
-    for (src, (y, (u, v))) in rgba.as_chunks::<N>().0.iter().zip(out) {
-        [*u, *v] = luma_chroma(src, y, |l| prores_sample(64.0 + 876.0 * l));
-    }
-}
-
 /// BT.709 limited-range 10-bit 4:2:2 (horizontal chroma average) or 4:4:4 from RGBA8.
+/// The chroma differences of a block stay on the stack until its samples are made.
 fn rgba_to_yuv_10(rgba: &[u8], w: usize, h: usize, full_chroma: bool, y: &mut [u16], cb: &mut [u16], cr: &mut [u16]) {
     let cw = if full_chroma { w } else { w.div_ceil(2) };
+    let n = if full_chroma { BLOCK } else { BLOCK / 2 };
     debug_assert!(y.len() >= w * h && rgba.len() >= w * h * 4);
     y.par_chunks_mut(w).zip(cb.par_chunks_mut(cw).zip(cr.par_chunks_mut(cw))).enumerate().for_each(|(row, (yr, (cbr, crr)))| {
         let src = rgba[row * w * 4..(row + 1) * w * 4].as_chunks::<4>().0;
-        let mut us = vec![0f32; w];
-        let mut vs = vec![0f32; w];
-        let blocks = w / BLOCK * BLOCK;
-        prores_row::<BLOCK>(&src[..blocks], &mut yr[..blocks], &mut us[..blocks], &mut vs[..blocks]);
-        prores_row::<1>(&src[blocks..], &mut yr[blocks..], &mut us[blocks..], &mut vs[blocks..]);
-        if !full_chroma && w.is_multiple_of(2) {
-            let half = |c: &[f32], out: &mut [u16]| {
-                for (o, [a, b]) in out.iter_mut().zip(c.as_chunks::<2>().0) {
-                    *o = prores_sample(512.0 + 896.0 * ((a + b) * 0.5));
+        for ((px, y), (cb, cr)) in src.chunks(BLOCK).zip(yr.chunks_mut(BLOCK)).zip(cbr.chunks_mut(n).zip(crr.chunks_mut(n))) {
+            // The last pixel of an odd 4:2:2 row is averaged with itself.
+            let padded;
+            let pixels = match px.first_chunk::<BLOCK>() {
+                Some(block) => block,
+                None => {
+                    padded = std::array::from_fn(|i| px[i.min(px.len() - 1)]);
+                    &padded
                 }
             };
-            half(&us, cbr);
-            half(&vs, crr);
-            return;
-        }
-        for cx in 0..cw {
-            let (u, v) = if full_chroma {
-                (us[cx], vs[cx])
-            } else {
-                let (a, b2) = (cx * 2, (cx * 2 + 1).min(w - 1));
-                ((us[a] + us[b2]) * 0.5, (vs[a] + vs[b2]) * 0.5)
-            };
-            cbr[cx] = prores_sample(512.0 + 896.0 * u);
-            crr[cx] = prores_sample(512.0 + 896.0 * v);
+            let mut luma = [0; BLOCK];
+            let [u, v] = luma_chroma(pixels, &mut luma, |l| prores_sample(64.0 + 876.0 * l));
+            y.copy_from_slice(&luma[..px.len()]);
+            for (out, c) in [(cb, u), (cr, v)] {
+                if full_chroma {
+                    for (o, c) in out.iter_mut().zip(c) {
+                        *o = prores_sample(512.0 + 896.0 * c);
+                    }
+                } else {
+                    for (o, [a, b]) in out.iter_mut().zip(c.as_chunks::<2>().0) {
+                        *o = prores_sample(512.0 + 896.0 * ((a + b) * 0.5));
+                    }
+                }
+            }
         }
     });
 }
@@ -1917,6 +1912,15 @@ mod tests {
                 assert_eq!(prores_sample(code), code.round().clamp(4.0, 1019.0) as u16, "{code}");
             }
         }
+    }
+
+    #[test]
+    fn prores_alpha_comes_from_the_pixel_it_belongs_to() {
+        let (w, h) = (37u32, 17u32);
+        let prores = ProRes::new(w, h, ProResProfile::P4444, Channels::Rgba, ColorInfo::Nclc { primaries: 1, transfer: 1, matrix: 1 });
+        let pixels: Vec<u8> = (0..w * h).flat_map(|i| [i as u8, 0, (i / w) as u8, (i * 3) as u8]).collect();
+        let alpha = prores.pack_rgba8(&pixels, false).unwrap().alpha.unwrap();
+        assert!(alpha.iter().copied().eq(pixels.as_chunks::<4>().0.iter().map(|p| (f32::from(p[3]) * 1023.0 / 255.0).round() as u16)));
     }
 
     #[test]
