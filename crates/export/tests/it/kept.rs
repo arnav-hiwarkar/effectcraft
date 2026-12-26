@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use effectcraft_color::Label;
-use effectcraft_export::render_queue::{Channels, OutputFormat, OutputModule, RateControlMode, RenderSettings, TimeSpan, WebmVideoCodec, sequence_path};
+use effectcraft_export::render_queue::{AudioOutput, Channels, OutputFormat, OutputModule, RateControlMode, RenderSettings, TimeSpan, WebmVideoCodec, sequence_path};
 use effectcraft_export::{ExportError, Job, JobOptions, export, export_spliced};
 use effectcraft_keyframe::{Keyframe, Value};
 use effectcraft_media::MediaPool;
@@ -631,5 +631,211 @@ fn repeat_movie_will_not_substitute_eight_bit_groups_for_main10() {
             original = Some(reference.clone());
         }
         assert!(render(Some(&cache)) == (reference, FRAMES));
+    }
+}
+
+#[test]
+fn av1_fanout_interleaves_cached_and_fresh_groups_with_live_opus() {
+    use effectcraft_export::export_av1_fanout;
+    use effectcraft_render::passes::block_on;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (original, comp) = project(dir);
+    let changed = edited(&original, comp);
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    for mode in [RateControlMode::Bitrate, RateControlMode::Quality] {
+        let cache = DiskCache::open(dir.join(format!("{mode:?}-cache")), 1 << 28).unwrap();
+        let mut mp4 = OutputModule::for_format(OutputFormat::Av1);
+        mp4.keyframe_interval = KEYINT;
+        mp4.codec.rate_control = mode;
+        mp4.audio = AudioOutput::Off;
+        let webm = OutputModule {
+            format: OutputFormat::WebM,
+            webm_codec: WebmVideoCodec::Av1,
+            audio: AudioOutput::On,
+            audio_channels: 1,
+            ..mp4.clone()
+        };
+        // A warm rate-controlled stream is indivisible. On an edit only
+        // the quality path can mix hits and a newly encoded middle GOP.
+        let hits = if rated(&mp4) { 0 } else { FRAMES - u64::from(KEYINT) };
+        for (name, source, expected) in [("cold", &original, 0), ("warm", &original, FRAMES), ("edit", &changed, hits)] {
+            let master = dir.join(format!("{mode:?}-{name}.mp4"));
+            let follower = dir.join(format!("{mode:?}-{name}.webm"));
+            let job = Job {
+                project: source,
+                footage: &MediaPool::new(),
+                expr: None,
+                accel: None,
+                comp,
+                settings: &settings,
+                output: &mp4,
+                path: master.to_str().unwrap(),
+                sink: None,
+                nested_switches: true,
+                options: JobOptions { strict_footage: true, kept: Some(&cache), ..Default::default() },
+            };
+            let targets = [(&webm, follower.to_str().unwrap())];
+            if expected == FRAMES {
+                let result = block_on(export_av1_fanout(&job, &targets, &mut |p| p.done < p.total));
+                assert!(matches!(result, Err(ExportError::Cancelled)));
+                assert!(!master.exists() && !follower.exists());
+            }
+            let (report, mut stages) = block_on(export_av1_fanout(&job, &targets, &mut |_| true)).unwrap();
+            cache.flush();
+            assert_eq!(report.timing.reused_frames, expected, "{name} {mode:?}");
+            assert!(!report.audio && !follower.exists());
+            assert_eq!(stages.len(), 1);
+            assert!(stages.pop().unwrap().publish(None).unwrap().audio);
+            for (path, module) in [(&master, &mp4), (&follower, &webm)] {
+                let reference = run_with_policy(dir, (source, comp), module, None, Policy::Continuous).0;
+                assert!(std::fs::read(path).unwrap() == reference[0], "{path:?} diverged");
+            }
+        }
+    }
+}
+
+#[test]
+fn same_job_sequence_replay_preserves_irregular_poses_and_a_single_frame_edit() {
+    // Isolate the switch and make the admission windows smaller than the
+    // irregular pattern. No global process settings change in the parent.
+    if std::env::var_os("EFFECTCRAFT_SEQUENCE_REPEAT_CHILD").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "kept::same_job_sequence_replay_preserves_irregular_poses_and_a_single_frame_edit", "--nocapture"])
+            .env("EFFECTCRAFT_SEQUENCE_REPEAT_CHILD", "1")
+            .env("EFFECTCRAFT_TESSERA_SEQUENCE_REPEATS", "1")
+            .env("EFFECTCRAFT_PNG_CYCLE", "0")
+            .env("RAYON_NUM_THREADS", "2")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (mut p, comp) = project(dir);
+    let scene = p.comp_mut(comp).unwrap();
+    scene.width -= 1;
+    scene.height -= 1;
+    scene.layers[3].props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(43.0);
+    // A and B return after different gaps. A single other pose between
+    // matching neighbours must survive even when all earlier poses hit.
+    scene.layers[1].props.prop_mut("transform/position").unwrap().keys = (0..FRAMES)
+        .map(|k| {
+            let x = if k == 17 { 29.0 } else { [6.0, 53.0, 6.0, 53.0, 41.0][k as usize % 5] };
+            Keyframe::new(at(k as i64), Value::Vec3([x, 24.0, 0.0]))
+        })
+        .collect();
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    let path = dir.join("out_[#####].png");
+    let path = path.to_str().unwrap();
+    for format in [OutputFormat::PngSequence, OutputFormat::TargaSequence] {
+        let mut om = OutputModule::for_format(format);
+        om.channels = Channels::Rgba;
+        let cold = run_with_policy(dir, (&p, comp), &om, None, Policy::Default).0;
+        assert_eq!(cold[16], cold[18]);
+        assert_ne!(cold[17], cold[2]);
+        assert_eq!(cold[2], cold[12]);
+        let cache = DiskCache::open(dir.join(format!("{format:?}-cache")), 1 << 28).unwrap();
+        let job = Job {
+            project: &p,
+            footage: &MediaPool::new(),
+            expr: None,
+            accel: None,
+            comp,
+            settings: &settings,
+            output: &om,
+            path,
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { strict_footage: true, kept: Some(&cache), ..Default::default() },
+        };
+        let report = export(&job, &mut |_| {
+            // Make the asynchronous writer deterministic only in this test.
+            cache.flush();
+            true
+        })
+        .unwrap();
+        assert_eq!(report.timing.reused_frames, 0);
+        assert!(report.timing.encoder.contains("files reused within this sequence"), "{}", report.timing.encoder);
+        assert_eq!(report.bytes, cold.iter().map(|data| data.len() as u64).sum::<u64>());
+        for (k, expected) in cold.iter().enumerate() {
+            assert_eq!(&std::fs::read(sequence_path(path, k as i64)).unwrap(), expected, "{format:?} frame {k}");
+        }
+        assert!(run_with_policy(dir, (&p, comp), &om, Some(&cache), Policy::Default) == (cold, FRAMES));
+    }
+}
+
+#[test]
+fn repeat_sequence_shares_one_verified_file_across_batches_and_respects_interior_cuts() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (mut p, comp) = project(dir);
+    // Leave only the backing image, then introduce a short cut surrounded
+    // by identical addresses. A first/last comparison would lose the cut.
+    let layers = &mut p.comp_mut(comp).unwrap().layers;
+    layers.remove(1);
+    let mut card = layers.remove(0);
+    let cache = DiskCache::open(dir.join("cache"), 1 << 28).unwrap();
+    let om = OutputModule::for_format(OutputFormat::PngSequence);
+    let render = |project, kept| run_with_policy(dir, (project, comp), &om, kept, Policy::Default);
+    let cold = render(&p, None).0;
+    assert!(render(&p, Some(&cache)) == (cold.clone(), 0));
+    let before = cache.stats().hits;
+    assert!(render(&p, Some(&cache)) == (cold.clone(), FRAMES));
+    assert_eq!(cache.stats().hits - before, 1, "the full hold needs one sealed payload read");
+
+    let mut cut = p.clone();
+    (card.in_point, card.out_point) = (at(1), at(2));
+    cut.comp_mut(comp).unwrap().layers.insert(0, card);
+    let edited = render(&cut, None).0;
+    assert_ne!(edited[1], cold[1]);
+    assert_eq!(edited[2..], cold[2..]);
+    assert!(render(&cut, Some(&cache)) == (edited.clone(), FRAMES - 1));
+    assert!(render(&cut, Some(&cache)) == (edited, FRAMES));
+    assert!(render(&p, Some(&cache)) == (cold, FRAMES));
+}
+
+#[test]
+fn repeat_sequence_reload_between_batches_revokes_held_bytes_before_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (mut p, comp) = project(dir);
+    let layers = &mut p.comp_mut(comp).unwrap().layers;
+    layers.remove(1);
+    layers.remove(0);
+    let cache = DiskCache::open(dir.join("cache"), 1 << 28).unwrap();
+    let om = OutputModule::for_format(OutputFormat::PngSequence);
+    let original = run(dir, (&p, comp), &om, Some(&cache)).0;
+    let path = dir.join("out_[#####].png");
+    let path = path.to_str().unwrap();
+    let job = Job {
+        project: &p,
+        footage: &MediaPool::new(),
+        expr: None,
+        accel: None,
+        comp,
+        settings: &RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
+        output: &om,
+        path,
+        sink: None,
+        nested_switches: true,
+        options: JobOptions { strict_footage: true, kept: Some(&cache), ..Default::default() },
+    };
+    let before = cache.stats().hits;
+    let mut dropped = false;
+    let result = export(&job, &mut |progress| {
+        if !dropped && progress.done > 0 && progress.done < FRAMES {
+            assert!(cache.stats().hits > before);
+            cache.drop_files([dir.join("back.png").to_str().unwrap()]);
+            dropped = true;
+        }
+        true
+    });
+    assert!(dropped);
+    assert!(result.unwrap_err().to_string().contains("source changed while replaying"));
+    for (k, bytes) in original.iter().enumerate() {
+        assert_eq!(std::fs::read(sequence_path(path, k as i64)).unwrap(), *bytes);
     }
 }
