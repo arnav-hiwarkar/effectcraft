@@ -915,7 +915,13 @@ fn bytes_row(warp: &AffineRow<'_>, bytes: &Bytes, y: usize, left: usize, row: &m
 /// of them on all of `dst` in turn; but a row is finished before the next ones are begun, so `dst`
 /// goes through memory once instead of once for each warp.
 pub fn draw_warps<S: AsRef<Image> + Sync>(dst: &mut Image, warps: &[Warp<S>]) {
-    draw_bands(&mut dst.data, dst.width as usize, (0, 0), warps, |_| ());
+    draw_warps_region_over(dst, (0, 0), warps);
+}
+
+/// Draw onto an existing crop of a float canvas. Keep the original warp
+/// and sampling coordinates, including for seeded blends and reduced sources.
+pub fn draw_warps_region_over<S: AsRef<Image> + Sync>(dst: &mut Image, (x, y): (u32, u32), warps: &[Warp<S>]) {
+    draw_bands(&mut dst.data, dst.width as usize, (x as usize, y as usize), warps, |_| ());
 }
 
 /// [`draw_warps`] on a canvas of bytes, `width` to a row, for warps that all draw them
