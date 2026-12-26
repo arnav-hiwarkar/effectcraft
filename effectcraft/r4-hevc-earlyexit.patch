@@ -1,0 +1,137 @@
+From b66b76126e9c220a98f6380743a79ea144e9a2ce Mon Sep 17 00:00:00 2001
+From: arnav-hiwarkar <127113054+arnav-hiwarkar@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 07:16:57 +0000
+Subject: [PATCH 1/2] perf(hevc): stage craft-libs patch for exact
+ motion-search early exit
+
+Apply to craft-libs at a754ce614e68. Stop at zero distortion and minimum vector cost, retaining predictor ties. The app pin stays unchanged until the upstream change lands.
+---
+ .../craft-libs/0001-hevc-motion-search.patch  | 38 +++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+ create mode 100644 patches/craft-libs/0001-hevc-motion-search.patch
+
+diff --git a/patches/craft-libs/0001-hevc-motion-search.patch b/patches/craft-libs/0001-hevc-motion-search.patch
+new file mode 100644
+index 000000000..8fc9d4597
+--- /dev/null
++++ b/patches/craft-libs/0001-hevc-motion-search.patch
+@@ -0,0 +1,38 @@
++diff --git a/crates/video/src/hevc/encode/frame.rs b/crates/video/src/hevc/encode/frame.rs
++index 349457edc0..c7fc02434e 100644
++--- a/crates/video/src/hevc/encode/frame.rs
+++++ b/crates/video/src/hevc/encode/frame.rs
++@@ -948,6 +948,12 @@ impl<'a> FrameCoder<'a> {
++         // starting points
++         let mut best = [0i32; 2];
++         let mut best_cost = sad_cost(best);
+++        // Each MVD component costs at least one bit. At this bound the zero vector
+++        // matches both the pixels (so SATD is also zero) and a predictor. Ties keep the first.
+++        if best_cost == 2.0 * ls {
+++            let mvp = u8::from(amvp[0] != [0, 0]);
+++            return ([0, 0], mvp, best_cost as u64);
+++        }
++         for mv in amvp.iter().chain(merge.iter()) {
++             let v = clamp_i([(mv[0] as i32 + 2) >> 2, (mv[1] as i32 + 2) >> 2]);
++             let c = sad_cost(v);
++@@ -1475,6 +1481,20 @@ fn satd8(src: &[u16], ss: usize, pred: &[u16], ps: usize) -> u32 {
++ mod tests {
++     use super::*;
++
+++    #[test]
+++    fn perfect_pixel_match_still_pays_for_the_motion_vector() {
+++        let src = [vec![128; 64], vec![128; 16], vec![128; 16]];
+++        let me = MeRef::new(&src[0], 8, 8, 8);
+++        let cfg = FrameConfig { bit_depth: 8, width: 8, height: 8, kind: SliceKind::P, slice_qp: 28 };
+++        let coder = FrameCoder::new(cfg, &src, Some(&src), Some(&me));
+++        let search = |amvp| coder.motion_search(0, 0, 8, &amvp, &[[0, 0]; MAX_MERGE_CAND]);
+++        let cost = (2.0 * coder.lambda_sad) as u64;
+++        assert_eq!(search([[0, 0], [0, 0]]), ([0, 0], 0, cost));
+++        assert_eq!(search([[4, 0], [0, 0]]), ([0, 0], 1, cost));
+++        // All shifts match this flat block, but only the predictors minimize the bit cost.
+++        assert_eq!(search([[4, 0], [8, 0]]), ([4, 0], 0, cost));
+++    }
+++
++     #[test]
++     fn last_prefix_groups() {
++         assert_eq!(last_prefix(3), (3, 0, 0));
+-- 
+2.43.0
+
+
+From 8546ed93d22b826f3f211331cb703eb0cdd2e2bd Mon Sep 17 00:00:00 2001
+From: arnav-hiwarkar <127113054+arnav-hiwarkar@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 07:16:59 +0000
+Subject: [PATCH 2/2] perf(hevc): stage craft-libs patch for symmetric
+ horizontal interpolation
+
+Pair the interior half-sample filter taps in craft-video while retaining clamped row edges. Apply to craft-libs at a754ce614e68 before repinning the app.
+---
+ .../0002-hevc-horizontal-filter.patch         | 56 +++++++++++++++++++
+ 1 file changed, 56 insertions(+)
+ create mode 100644 patches/craft-libs/0002-hevc-horizontal-filter.patch
+
+diff --git a/patches/craft-libs/0002-hevc-horizontal-filter.patch b/patches/craft-libs/0002-hevc-horizontal-filter.patch
+new file mode 100644
+index 000000000..6f8a29b49
+--- /dev/null
++++ b/patches/craft-libs/0002-hevc-horizontal-filter.patch
+@@ -0,0 +1,56 @@
++diff --git a/crates/video/src/hevc/encode/me.rs b/crates/video/src/hevc/encode/me.rs
++index bd98d339c1..265bbb95f0 100644
++--- a/crates/video/src/hevc/encode/me.rs
+++++ b/crates/video/src/hevc/encode/me.rs
++@@ -35,13 +35,20 @@ impl MeRef {
++             let mut o = vec![0u16; stride * rows];
++             for r in 0..rows {
++                 let row = &p[r * stride..r * stride + stride];
++-                for x in 0..stride {
+++                let dst = &mut o[r * stride..r * stride + stride];
+++                // The half-sample filter is symmetric. Only the outer taps at the
+++                // first three and last four positions can extend beyond the row.
+++                for (d, taps) in dst[3..stride - 4].iter_mut().zip(row.array_windows::<8>()) {
+++                    let s = (0..4).map(|k| f[k] as i32 * (taps[k] as i32 + taps[7 - k] as i32)).sum::<i32>();
+++                    *d = ((s + 32) >> 6).clamp(0, max) as u16;
+++                }
+++                for x in (0..3).chain(stride - 4..stride) {
++                     let mut s = 0i32;
++                     for k in 0..8 {
++                         let xx = (x as i32 - 3 + k as i32).clamp(0, stride as i32 - 1) as usize;
++                         s += f[k] as i32 * row[xx] as i32;
++                     }
++-                    o[r * stride + x] = ((s + 32) >> 6).clamp(0, max) as u16;
+++                    dst[x] = ((s + 32) >> 6).clamp(0, max) as u16;
++                 }
++             }
++             o
++@@ -142,3 +149,28 @@ impl MeRef {
++         }
++     }
++ }
+++
+++#[cfg(test)]
+++mod tests {
+++    use super::*;
+++
+++    #[test]
+++    fn horizontal_half_samples_match_clamped_eight_tap_filter() {
+++        for bd in [8, 10] {
+++            let max = (1i32 << bd) - 1;
+++            let hi = max as u16;
+++            // Sharp transitions exercise both clipping directions. Use an odd width with nonzero edges.
+++            let y = [37, 0, 0, hi, hi, hi, 0, 0, 0, 1, hi / 3, 17, hi];
+++            let me = MeRef::new(&y, y.len(), 1, bd);
+++            let row = &me.planes[0][..me.stride];
+++            for (x, &sample) in me.planes[1][..me.stride].iter().enumerate() {
+++                let mut sum = 0;
+++                for (k, &coef) in LUMA_FILTER[2].iter().enumerate() {
+++                    let i = (x + k).saturating_sub(3).min(row.len() - 1);
+++                    sum += coef as i32 * row[i] as i32;
+++                }
+++                assert_eq!(sample, ((sum + 32) >> 6).clamp(0, max) as u16, "x={x}, depth={bd}");
+++            }
+++        }
+++    }
+++}
+-- 
+2.43.0
+

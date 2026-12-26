@@ -1,0 +1,639 @@
+From 8aaf1ff38354ebb1fceaa67afddf741e5bf6e0df Mon Sep 17 00:00:00 2001
+From: arnav-hiwarkar <127113054+arnav-hiwarkar@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:14:34 +0000
+Subject: [PATCH 1/7] perf(engine): use directory entry types for settings
+ listings
+
+---
+ crates/engine/src/settings/config.rs | 28 ++++++++++++++++++++--------
+ crates/engine/src/tests/settings.rs  | 20 ++++++++++++++++++++
+ 2 files changed, 40 insertions(+), 8 deletions(-)
+
+diff --git a/crates/engine/src/settings/config.rs b/crates/engine/src/settings/config.rs
+index 9ea5a5ff7..09290822b 100644
+--- a/crates/engine/src/settings/config.rs
++++ b/crates/engine/src/settings/config.rs
+@@ -155,6 +155,24 @@ impl DirConfig {
+     pub fn new(dir: impl Into<PathBuf>) -> DirConfig {
+         DirConfig { dir: dir.into() }
+     }
++
++    fn list_by_type(&self, dir: &str, matches: impl Fn(&std::fs::FileType) -> bool) -> Vec<String> {
++        let Ok(rd) = std::fs::read_dir(self.dir.join(dir)) else { return vec![] };
++        let mut names: Vec<_> = rd
++            .flatten()
++            .filter_map(|entry| {
++                // Directory entries describe the link itself. Follow it as Path::is_file/is_dir did,
++                // and retry by path if the filesystem couldn't supply a type.
++                let kind = match entry.file_type() {
++                    Ok(kind) if !kind.is_symlink() => kind,
++                    _ => entry.path().metadata().ok()?.file_type(),
++                };
++                matches(&kind).then(|| entry.file_name().to_string_lossy().into_owned())
++            })
++            .collect();
++        names.sort();
++        names
++    }
+ }
+ 
+ impl ConfigStore for DirConfig {
+@@ -188,17 +206,11 @@ impl ConfigStore for DirConfig {
+         atomic_write(&path, data.as_bytes())
+     }
+     fn list(&self, dir: &str) -> Vec<String> {
+-        let Ok(rd) = std::fs::read_dir(self.dir.join(dir)) else { return vec![] };
+-        let mut v: Vec<String> = rd.flatten().filter(|e| e.path().is_file()).map(|e| e.file_name().to_string_lossy().to_string()).collect();
+-        v.sort();
+-        v
++        self.list_by_type(dir, std::fs::FileType::is_file)
+     }
+     /// The folders in `dir`, following links like [`ConfigStore::list`] does for files.
+     fn list_dirs(&self, dir: &str) -> Vec<String> {
+-        let Ok(rd) = std::fs::read_dir(self.dir.join(dir)) else { return vec![] };
+-        let mut v: Vec<String> = rd.flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().to_string()).collect();
+-        v.sort();
+-        v
++        self.list_by_type(dir, std::fs::FileType::is_dir)
+     }
+     fn remove(&self, name: &str) -> std::io::Result<()> {
+         match std::fs::remove_file(self.dir.join(name)) {
+diff --git a/crates/engine/src/tests/settings.rs b/crates/engine/src/tests/settings.rs
+index 9ad8f3eb8..0b972f610 100644
+--- a/crates/engine/src/tests/settings.rs
++++ b/crates/engine/src/tests/settings.rs
+@@ -19,6 +19,26 @@ fn tmp(name: &str) -> PathBuf {
+     d
+ }
+ 
++#[cfg(unix)]
++#[test]
++fn directory_config_lists_link_targets_and_refreshes_after_removal() {
++    use std::os::unix::fs::symlink;
++    let root = tempfile::tempdir().unwrap();
++    let store = DirConfig::new(root.path());
++    let scripts = root.path().join("Scripts");
++    std::fs::create_dir_all(scripts.join("Panels")).unwrap();
++    std::fs::write(scripts.join("run.jsx"), []).unwrap();
++    symlink("run.jsx", scripts.join("alias.jsx")).unwrap();
++    symlink("Panels", scripts.join("Tools")).unwrap();
++    symlink("missing", scripts.join("gone")).unwrap();
++    assert_eq!(store.list("Scripts"), ["alias.jsx", "run.jsx"]);
++    assert_eq!(store.list_dirs("Scripts"), ["Panels", "Tools"]);
++    std::fs::remove_file(scripts.join("run.jsx")).unwrap();
++    std::fs::remove_dir(scripts.join("Panels")).unwrap();
++    assert!(store.list("Scripts").is_empty());
++    assert!(store.list_dirs("Scripts").is_empty());
++}
++
+ fn session_with_comp() -> Session {
+     let mut s = Session::default();
+     s.execute("comp.new", json!({"width": 320, "height": 180, "duration": 10})).unwrap();
+-- 
+2.43.0
+
+
+From 59b366c5e917ca27baa2149fae1b0cd6cbf5cd0d Mon Sep 17 00:00:00 2001
+From: arnav-hiwarkar <127113054+arnav-hiwarkar@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:14:34 +0000
+Subject: [PATCH 2/7] perf(text): avoid per-path directory probes during font
+ discovery
+
+---
+ crates/text/src/fonts.rs       |  7 ++++++-
+ crates/text/src/fonts/tests.rs | 28 ++++++++++++++++++++++++++++
+ 2 files changed, 34 insertions(+), 1 deletion(-)
+
+diff --git a/crates/text/src/fonts.rs b/crates/text/src/fonts.rs
+index c0eea0bd7..9a7b51f66 100644
+--- a/crates/text/src/fonts.rs
++++ b/crates/text/src/fonts.rs
+@@ -121,7 +121,12 @@ fn walk(roots: &[PathBuf], out: &mut Vec<PathBuf>) {
+         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+         for e in rd.flatten() {
+             let p = e.path();
+-            if p.is_dir() {
++            // Follow links to font folders, but avoid a separate lookup for ordinary entries.
++            let is_dir = match e.file_type() {
++                Ok(kind) if !kind.is_symlink() => kind.is_dir(),
++                _ => p.is_dir(),
++            };
++            if is_dir {
+                 // Bounded, so a symlink loop ends.
+                 if depth < 8 {
+                     queue.push_back((p, depth + 1));
+diff --git a/crates/text/src/fonts/tests.rs b/crates/text/src/fonts/tests.rs
+index ba1e33b25..23ef06bbc 100644
+--- a/crates/text/src/fonts/tests.rs
++++ b/crates/text/src/fonts/tests.rs
+@@ -626,6 +626,32 @@ fn a_folder_reached_through_many_links_is_listed_once() {
+     assert_eq!(out.len(), 1);
+ }
+ 
++#[cfg(unix)]
++#[test]
++fn walk_follows_linked_folders_even_when_named_like_fonts() {
++    use std::os::unix::fs::symlink;
++    let scratch = Scratch::new("font-links");
++    let root = scratch.0.join("root");
++    let library = scratch.0.join("library");
++    std::fs::create_dir(&root).unwrap();
++    std::fs::create_dir(&library).unwrap();
++    std::fs::write(library.join("inner.OTF"), []).unwrap();
++    symlink(&library, root.join("alias.ttf")).unwrap();
++    symlink(library.join("inner.OTF"), root.join("linked.otf")).unwrap();
++    symlink(&root, library.join("cycle")).unwrap();
++
++    let discover = || {
++        let mut paths = Vec::new();
++        walk(std::slice::from_ref(&root), &mut paths);
++        paths.sort();
++        paths
++    };
++    assert_eq!(discover(), [root.join("alias.ttf/inner.OTF"), root.join("linked.otf")]);
++    // The walk collects candidate paths. Opening them later skips broken links.
++    std::fs::remove_dir_all(&library).unwrap();
++    assert_eq!(discover(), [root.join("alias.ttf"), root.join("linked.otf")]);
++}
++
+ #[test]
+ fn a_folder_inside_another_root_keeps_its_own_depth() {
+     // root/a/b/c/d/e/f/g/h is also a root: the walk of `root` reaches it at depth 8 and could not
+@@ -636,6 +662,8 @@ fn a_folder_inside_another_root_keeps_its_own_depth() {
+     std::fs::create_dir_all(deep.join("sub")).unwrap();
+     std::fs::write(deep.join("sub/x.ttf"), b"x").unwrap();
+     let mut out = Vec::new();
++    walk(std::slice::from_ref(root), &mut out);
++    assert!(out.is_empty());
+     walk(&[root.clone(), deep.clone()], &mut out);
+     assert_eq!(out, vec![deep.join("sub/x.ttf")]);
+ }
+-- 
+2.43.0
+
+
+From 1bae38403cb108a017766357511c4195e339ebfe Mon Sep 17 00:00:00 2001
+From: arnav-hiwarkar <127113054+arnav-hiwarkar@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:15:08 +0000
+Subject: [PATCH 3/7] perf(engine): skip metadata for sidecars in Media Browser
+ media-only listings
+
+---
+ crates/engine/src/footage/media_browser.rs | 51 +++++++++++++++++++++-
+ 1 file changed, 49 insertions(+), 2 deletions(-)
+
+diff --git a/crates/engine/src/footage/media_browser.rs b/crates/engine/src/footage/media_browser.rs
+index 68e6f2a0d..c1fae3a86 100644
+--- a/crates/engine/src/footage/media_browser.rs
++++ b/crates/engine/src/footage/media_browser.rs
+@@ -342,9 +342,21 @@ pub fn list(dir: &str, importable_only: bool) -> Result<Vec<Entry>, String> {
+             if name.starts_with('.') {
+                 return None;
+             }
++            let path = e.path().to_string_lossy().into_owned();
++            let guess = if importable_only { kind_of(&path) } else { None };
++            // Like DirEntry::metadata, file_type doesn't follow links. Unknown types still
++            // need metadata so a failed hint cannot hide a folder.
++            if importable_only && guess.is_none() && e.file_type().is_ok_and(|ty| !ty.is_dir()) {
++                return None;
++            }
+             let md = e.metadata().ok()?;
+-            let path = e.path().to_string_lossy().to_string();
+-            let kind = if md.is_dir() { None } else { kind_of(&path) };
++            let kind = if md.is_dir() {
++                None
++            } else if importable_only {
++                guess
++            } else {
++                kind_of(&path)
++            };
+             if importable_only && !md.is_dir() && kind.is_none() {
+                 return None;
+             }
+@@ -562,6 +574,41 @@ mod tests {
+         std::fs::remove_dir_all(&dir).unwrap();
+     }
+ 
++    #[cfg(unix)]
++    #[test]
++    fn media_only_matches_filtering_full_rows_after_a_refresh() {
++        use std::os::unix::fs::symlink;
++        let root = tempfile::tempdir().unwrap();
++        let dir = root.path();
++        let name = dir.to_str().unwrap().to_owned();
++        let path = name.as_str();
++        std::fs::create_dir(dir.join("folder.jpg")).unwrap();
++        std::fs::write(dir.join("notes.tmp"), b"text").unwrap();
++        std::fs::write(dir.join(".hidden.png"), []).unwrap();
++        #[cfg(target_os = "linux")]
++        let audio = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"sound-\xff.WAV");
++        #[cfg(not(target_os = "linux"))]
++        let audio = std::ffi::OsStr::new("sound.WAV");
++        std::fs::write(dir.join(audio), b"audio").unwrap();
++        symlink("folder.jpg", dir.join("link")).unwrap();
++        symlink("missing", dir.join("broken.png")).unwrap();
++
++        let check = || {
++            let expected: Vec<_> = list(path, false).unwrap().into_iter().filter(|e| e.is_dir || e.kind.is_some()).collect();
++            let media = list(path, true).unwrap();
++            assert_eq!(media, expected);
++            media
++        };
++        let media = check();
++        assert_eq!(media.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["folder.jpg", "broken.png", audio.to_string_lossy().as_ref()]);
++        assert_eq!(media[0].kind, None);
++        std::fs::remove_file(dir.join("notes.tmp")).unwrap();
++        std::fs::create_dir(dir.join("notes.tmp")).unwrap();
++        assert!(check().iter().any(|e| e.name == "notes.tmp" && e.is_dir));
++        root.close().unwrap();
++        assert!(list(path, true).is_err());
++    }
++
+     /// Every movie type the importer reads lists as video, as an animated GIF does.
+     #[test]
+     fn movies_list_as_video() {
+-- 
+2.43.0
+
+
+From 47ea511ae2cb4df2d7d743a24fc25806f8d7a3ab Mon Sep 17 00:00:00 2001
+From: arnav-hiwarkar <127113054+arnav-hiwarkar@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:15:39 +0000
+Subject: [PATCH 4/7] perf(engine): skip virtual tree scans for absent folder
+ subtrees
+
+---
+ crates/engine/src/footage/media_browser.rs | 25 ++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/crates/engine/src/footage/media_browser.rs b/crates/engine/src/footage/media_browser.rs
+index c1fae3a86..0feace9d6 100644
+--- a/crates/engine/src/footage/media_browser.rs
++++ b/crates/engine/src/footage/media_browser.rs
+@@ -208,6 +208,11 @@ impl VirtualTree {
+     /// Remove `path` and everything under it.
+     pub fn remove(&mut self, path: &str) {
+         let pre = format!("{}/", path.trim_end_matches('/'));
++        // Restoring a new folder usually removes nothing. Descendants form a contiguous
++        // range, even when the parent itself is missing.
++        if !self.nodes.contains_key(path) && self.nodes.range::<String, _>(&pre..).next().is_none_or(|(key, _)| !key.starts_with(&pre)) {
++            return;
++        }
+         self.nodes.retain(|k, _| k != path && !k.starts_with(&pre));
+     }
+ 
+@@ -669,6 +674,26 @@ mod tests {
+         assert_eq!(vparent("/"), None);
+     }
+ 
++    #[test]
++    fn replacing_a_folder_clears_only_its_own_subtree() {
++        let mut tree = VirtualTree::default();
++        tree.add_file("/Folders/A/sub/old.png", "old", 1, None);
++        tree.add_file("/Folders/A-2/other.png", "other", 2, None);
++        tree.add_dir("/Folders/AB");
++        tree.remove("/Folders/A/");
++        assert!(tree.is_dir("/Folders/A"));
++        assert!(tree.list("/Folders/A", false).unwrap().is_empty());
++        tree.add_file("/Folders/A/new.png", "new", 3, None);
++        tree.nodes.remove("/Folders/A");
++        tree.remove("/Folders/A");
++        assert_eq!(tree.import_path("/Folders/A/new.png"), None);
++        assert_eq!(tree.import_path("/Folders/A-2/other.png"), Some("other"));
++        tree.remove("/Folders/AB");
++        assert!(!tree.is_dir("/Folders/AB"));
++        tree.remove("/");
++        assert!(tree.list("/", false).unwrap().is_empty());
++    }
++
+     #[test]
+     fn listings_keep_folders_first_and_stable_unicode_order() {
+         let mut tree = VirtualTree::default();
+-- 
+2.43.0
+
+
+From e54467361721caa5ced04f88e64d3f4e13d5e4c0 Mon Sep 17 00:00:00 2001
+From: arnav-hiwarkar <127113054+arnav-hiwarkar@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:16:28 +0000
+Subject: [PATCH 5/7] perf(engine): write each terminated log record in one
+ buffer per sink
+
+---
+ crates/engine/src/system/logging.rs | 29 +++++++++++++++++++----------
+ 1 file changed, 19 insertions(+), 10 deletions(-)
+
+diff --git a/crates/engine/src/system/logging.rs b/crates/engine/src/system/logging.rs
+index 1b46a5043..9f5a19047 100644
+--- a/crates/engine/src/system/logging.rs
++++ b/crates/engine/src/system/logging.rs
+@@ -60,23 +60,25 @@ impl log::Log for Logger {
+         if !self.enabled(r.metadata()) {
+             return;
+         }
+-        let line = format_line(&timestamp(unix_millis()), r.level(), &thread_name(), r.target(), &r.args().to_string());
++        let mut line = format_line(&timestamp(unix_millis()), r.level(), &thread_name(), r.target(), &r.args().to_string());
++        line.push('\n');
+         if shown(r.metadata()) {
+-            let _ = writeln!(std::io::stderr(), "{line}");
+-            SESSION.lock().unwrap_or_else(PoisonError::into_inner).write(&format!("{line}\n"));
++            let _ = std::io::stderr().write_all(line.as_bytes());
++            SESSION.lock().unwrap_or_else(PoisonError::into_inner).write(&line);
+         }
+         let Ok(mut st) = STATE.lock() else { return };
+-        if r.level() <= log::Level::Warn {
+-            st.recent.push_back(line.clone());
+-            if st.recent.len() > RECENT {
+-                st.recent.pop_front();
+-            }
+-        }
+         if ENABLED.load(Ordering::Relaxed)
+             && let Some(f) = &st.file
+             && let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(f)
+         {
+-            let _ = writeln!(out, "{line}");
++            let _ = out.write_all(line.as_bytes());
++        }
++        if r.level() <= log::Level::Warn {
++            line.pop(); // Recent warnings are displayed without the record terminator.
++            st.recent.push_back(line);
++            if st.recent.len() > RECENT {
++                st.recent.pop_front();
++            }
+         }
+     }
+     fn flush(&self) {}
+@@ -491,6 +493,13 @@ mod tests {
+         let _ = std::fs::remove_dir_all(&dir);
+     }
+ 
++    #[test]
++    fn recent_warning_keeps_continuations_without_the_record_terminator() {
++        use log::Log;
++        Logger.log(&log::Record::builder().level(log::Level::Warn).target("effectcraft_test").args(format_args!("warning record\r\nsecond line\n")).build());
++        assert!(recent().iter().any(|line| line.ends_with("effectcraft_test: warning record\n\tsecond line")));
++    }
++
+     #[test]
+     fn line_breaks_in_a_message_continue_it_on_indented_lines() {
+         let forged = "cache at /tmp/x\n2026-10-08T07:59:18.000Z ERROR [main] effectcraft_engine: forged\rend";
+-- 
+2.43.0
+
+
+From 088db98e61d91759b123c09a74bde3bec759de0c Mon Sep 17 00:00:00 2001
+From: arnav-hiwarkar <127113054+arnav-hiwarkar@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:17:25 +0000
+Subject: [PATCH 6/7] perf(web): verify project saves against shared file table
+ bytes
+
+---
+ apps/effectcraft-web/src/files.rs   |  3 +++
+ apps/effectcraft-web/src/store.rs   | 22 ++++++++++++++++++++++
+ crates/engine/src/cmd/file.rs       |  3 +--
+ crates/engine/src/services.rs       |  5 +++++
+ crates/engine/src/tests/settings.rs | 29 +++++++++++++++++++++++++++++
+ 5 files changed, 60 insertions(+), 2 deletions(-)
+
+diff --git a/apps/effectcraft-web/src/files.rs b/apps/effectcraft-web/src/files.rs
+index 642e5d8f9..e2f49b1a0 100644
+--- a/apps/effectcraft-web/src/files.rs
++++ b/apps/effectcraft-web/src/files.rs
+@@ -598,6 +598,9 @@ impl Services for WebServices {
+             .map(|d| d.to_vec())
+             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("{path}: open it with File ▸ Open (or drop it on the page)")))
+     }
++    fn file_matches(&self, path: &str, expected: &[u8]) -> bool {
++        STORE.file_matches(path, expected)
++    }
+     /// Checks the size before copying the stored bytes.
+     fn read_pcraft(&self, path: &str) -> std::io::Result<Vec<u8>> {
+         let data =
+diff --git a/apps/effectcraft-web/src/store.rs b/apps/effectcraft-web/src/store.rs
+index 3ceb67355..9cec5a5a1 100644
+--- a/apps/effectcraft-web/src/store.rs
++++ b/apps/effectcraft-web/src/store.rs
+@@ -735,6 +735,12 @@ impl Store {
+         self.lock().get(&file_key(path)).map(|e| e.data.clone())
+     }
+ 
++    /// Compare the current table entry after releasing the mirror lock. This checks the
++    /// in-memory save only, independent of the asynchronous storage flush.
++    pub fn file_matches(&self, path: &str, expected: &[u8]) -> bool {
++        self.file(path).is_some_and(|data| data.as_ref() == expected)
++    }
++
+     /// The file under `path` with its [`Entry::version`].
+     pub fn file_versioned(&self, path: &str) -> Option<(Arc<[u8]>, u64)> {
+         self.canonical_file_if_changed(&canonical_path(path), None)
+@@ -1549,6 +1555,22 @@ mod tests {
+         assert_eq!(m.list("files").len(), 1);
+     }
+ 
++    #[test]
++    fn save_verification_uses_the_latest_table_bytes_across_path_spellings() {
++        let s = store();
++        let path = "work/cut.ecproj";
++        let absolute = "/work/cut.ecproj";
++        assert!(!s.file_matches(path, b""));
++        s.put_file(path, Arc::from(&b"first"[..]), true);
++        assert!(s.file_matches(absolute, b"first"));
++        assert!(!s.file_matches(absolute, b"fir"));
++        s.put_file(absolute, Arc::from(&b"other"[..]), true);
++        assert!(!s.file_matches(path, b"first"));
++        assert!(s.file_matches(path, b"other"));
++        s.remove_file(path);
++        assert!(!s.file_matches(absolute, b"other"));
++    }
++
+     /// A file replaced by different bytes of the same size gets a new version, so workers are
+     /// sent it again (#218).
+     #[test]
+diff --git a/crates/engine/src/cmd/file.rs b/crates/engine/src/cmd/file.rs
+index e7f69e907..c33bd21ae 100644
+--- a/crates/engine/src/cmd/file.rs
++++ b/crates/engine/src/cmd/file.rs
+@@ -159,8 +159,7 @@ fn save_to(s: &mut Session, path: &str, in_place: bool) -> Result<Value> {
+     // wrote it between our write and this check, leave the stamp unset: the watcher must treat
+     // that newer file as an external edit, not as our already-loaded save.
+     let stamp = s.services.stamp(path);
+-    let ours = stamp.is_some_and(|(len, _)| len as usize == json.len())
+-        && s.services.read_file(path).map(|bytes| bytes.as_slice() == json.as_bytes()).unwrap_or(false);
++    let ours = stamp.is_some_and(|(len, _)| len == json.len() as u64) && s.services.file_matches(path, json.as_bytes());
+     s.project_stamp = ours.then_some(stamp).flatten();
+     // An unverified write never becomes a baseline. The watcher will report the first stamp it
+     // sees for this path as an external edit, so a later Save cannot silently overwrite it.
+diff --git a/crates/engine/src/services.rs b/crates/engine/src/services.rs
+index fc2271f7d..6c4d847bf 100644
+--- a/crates/engine/src/services.rs
++++ b/crates/engine/src/services.rs
+@@ -27,6 +27,11 @@ pub(crate) fn metadata_stamp(meta: &std::fs::Metadata) -> Option<crate::footage_
+ /// Host services (file access) injected by the frontend.
+ pub trait Services: Send + Sync {
+     fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>>;
++    /// Whether the current file holds exactly these bytes. Use the host's read policy by
++    /// default, treating an unreadable file as unverified.
++    fn file_matches(&self, path: &str, expected: &[u8]) -> bool {
++        self.read_file(path).is_ok_and(|bytes| bytes == expected)
++    }
+     /// Open a recovery candidate under the host's read policy. The probe
+     /// must use this handle, even if another file takes its place.
+     fn open_picture_file(&self, _path: &str) -> std::io::Result<std::fs::File> {
+diff --git a/crates/engine/src/tests/settings.rs b/crates/engine/src/tests/settings.rs
+index 0b972f610..9ac809975 100644
+--- a/crates/engine/src/tests/settings.rs
++++ b/crates/engine/src/tests/settings.rs
+@@ -874,6 +874,35 @@ fn mode(path: &std::path::Path) -> u32 {
+     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+ }
+ 
++#[cfg(not(target_arch = "wasm32"))]
++#[test]
++fn saves_cannot_trust_a_stamp_after_a_denied_read_or_same_size_edit() {
++    struct Host {
++        deny: bool,
++    }
++    impl crate::Services for Host {
++        fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
++            if self.deny {
++                return Err(std::io::ErrorKind::PermissionDenied.into());
++            }
++            let mut bytes = std::fs::read(path)?;
++            bytes[0] ^= 1;
++            Ok(bytes)
++        }
++        fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
++            std::fs::write(path, data)
++        }
++    }
++    let dir = tempfile::tempdir().unwrap();
++    let path = dir.path().join("project.ecproj");
++    for deny in [false, true] {
++        let mut s = Session { services: Arc::new(Host { deny }), ..Default::default() };
++        s.execute("file.saveAs", json!({"path": path})).unwrap();
++        assert!(s.services.stamp(path.to_str().unwrap()).is_some());
++        assert!(s.project_stamp.is_none() && s.project_stamp_unverified);
++    }
++}
++
+ /// A save through a symlink replaces the project it points to and keeps that file's mode (#2873).
+ #[cfg(unix)]
+ #[test]
+-- 
+2.43.0
+
+
+From 9bcedc0aec2e15fbb5b327de49a8d6ca09f7ebdc Mon Sep 17 00:00:00 2001
+From: arnav-hiwarkar <127113054+arnav-hiwarkar@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:19:18 +0000
+Subject: [PATCH 7/7] perf(engine): identify and verify model installs in one
+ digest pass
+
+---
+ crates/engine/src/analysis/models.rs | 55 ++++++++++++++++++++--------
+ crates/engine/src/tests/models.rs    |  2 +
+ 2 files changed, 42 insertions(+), 15 deletions(-)
+
+diff --git a/crates/engine/src/analysis/models.rs b/crates/engine/src/analysis/models.rs
+index dcfa52e15..fcb443a0f 100644
+--- a/crates/engine/src/analysis/models.rs
++++ b/crates/engine/src/analysis/models.rs
+@@ -534,17 +534,27 @@ fn notice_path(dir: &Path, m: &ModelInfo) -> PathBuf {
+     dir.join(format!("{}.NOTICE.txt", m.file_name))
+ }
+ 
+-/// Copy verified weights into the models folder (atomically), with their notice.
++/// Downloads and explicit IDs must match the requested model alone.
+ fn install_bytes(dir: &Path, m: &ModelInfo, bytes: &[u8]) -> std::result::Result<PathBuf, String> {
+-    if bytes.len() as u64 != m.size || seg::sha256::hex(bytes) != m.sha256 {
+-        return Err(format!("this is not the published {} file (size or SHA-256 differs)", m.name));
+-    }
++    install_matching(dir, std::iter::once(m), bytes, || format!("this is not the published {} file (size or SHA-256 differs)", m.name)).map(|(_, path)| path)
++}
++
++/// Identify and install from the same immutable slice. Hash once across all same-size
++/// candidates, and never write the weights or notice until both checks have passed.
++fn install_matching<'a>(
++    dir: &Path,
++    mut candidates: impl Iterator<Item = &'a ModelInfo>,
++    bytes: &[u8],
++    mismatch: impl FnOnce() -> String,
++) -> std::result::Result<(&'a ModelInfo, PathBuf), String> {
++    let digest = std::cell::LazyCell::new(|| seg::sha256::hex(bytes));
++    let m = candidates.find(|m| m.size == bytes.len() as u64 && m.sha256 == *digest).ok_or_else(mismatch)?;
+     use crate::config::FileOps;
+     let path = dir.join(m.file_name);
+     let files = crate::config::StdFiles;
+     files.write(&path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+     files.write(&notice_path(dir, m), seg::notice(m).as_bytes()).map_err(|e| format!("cannot write the notice: {e}"))?;
+-    Ok(path)
++    Ok((m, path))
+ }
+ 
+ fn models_for_platform(task: Task, wasm: bool) -> impl Iterator<Item = &'static ModelInfo> {
+@@ -678,17 +688,13 @@ fn install(s: &mut Session, p: &Value, task: Task) -> Result<Value> {
+     let path = str_p(p, "path").ok_or_else(|| bad(&cmd, "missing `path` (the downloaded weights file)"))?;
+     let dir = s.models_dir().ok_or_else(|| bad(&cmd, "no settings folder to install into"))?;
+     let bytes = std::fs::read(path).map_err(|e| EngineError::Other(format!("cannot read {path}: {e}")))?;
+-    // Which model it is: the one asked for, or the one whose checksum it has.
+-    let m = match str_p(p, "id") {
+-        Some(_) => model_p(p, &cmd, task)?,
+-        None => {
+-            let h = seg::sha256::hex(&bytes);
+-            target_models(task)
+-                .find(|m| m.sha256 == h)
+-                .ok_or_else(|| bad(&cmd, "this file is not a supported published model in the registry (SHA-256 differs)"))?
+-        }
++    let (m, dest) = if str_p(p, "id").is_some() {
++        let m = model_p(p, &cmd, task)?;
++        (m, install_bytes(&dir, m, &bytes).map_err(|e| bad(&cmd, e))?)
++    } else {
++        install_matching(&dir, target_models(task), &bytes, || "this file is not a supported published model in the registry (SHA-256 differs)".to_string())
++            .map_err(|e| bad(&cmd, e))?
+     };
+-    let dest = install_bytes(&dir, m, &bytes).map_err(|e| bad(&cmd, e))?;
+     let wait = b_p(p, "wait").unwrap_or(false);
+     s.retry_installed_model(task, m.id, wait).map_err(|error| bad(&cmd, error))?;
+     Ok(json!({"id": m.id, "path": dest.display().to_string()}))
+@@ -844,6 +850,25 @@ mod availability_tests {
+         }
+     }
+ 
++    #[cfg(not(target_arch = "wasm32"))]
++    #[test]
++    fn installation_checks_size_and_digest_before_writing_weights_or_notice() {
++        let dir = tempfile::tempdir().unwrap();
++        let model = ModelInfo { size: 3, sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", ..seg::MOBILE_SAM };
++        let wrong_digest = ModelInfo { size: 3, ..seg::MOBILE_SAM };
++        let wrong_size = ModelInfo { size: 4, ..model };
++        let install = |bytes: &[u8]| install_matching(dir.path(), [&wrong_size, &wrong_digest, &model].into_iter(), bytes, || "no match".into());
++        assert!(install(b"ab").is_err());
++        assert!(install(b"abd").is_err());
++        assert!(install_bytes(dir.path(), &wrong_digest, b"abc").is_err());
++        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
++
++        let (found, path) = install(b"abc").unwrap();
++        assert_eq!(found, &model);
++        assert_eq!(std::fs::read(path).unwrap(), b"abc");
++        assert_eq!(std::fs::read_to_string(notice_path(dir.path(), found)).unwrap(), seg::notice(&model));
++    }
++
+     /// SAM 2 cannot start a network operation; file installation still verifies the published hash.
+     #[cfg(not(target_arch = "wasm32"))]
+     #[test]
+diff --git a/crates/engine/src/tests/models.rs b/crates/engine/src/tests/models.rs
+index e1baab2d8..d25488924 100644
+--- a/crates/engine/src/tests/models.rs
++++ b/crates/engine/src/tests/models.rs
+@@ -77,6 +77,8 @@ fn models_are_listed_chosen_and_verified() {
+         let other = if task == Task::Mask { "mediapipe-face" } else { "mobilesam" };
+         for id in ["nope", other] {
+             assert!(s.execute_checked(&format!("{prefix}.model.select"), json!({"id": id})).is_err(), "{prefix} {id}");
++            let error = s.execute_checked(&format!("{prefix}.model.install"), json!({"path": bogus, "id": id})).unwrap_err();
++            assert!(error.to_string().contains("unknown model"), "{error}");
+         }
+         let path = bogus.to_string_lossy();
+         let e = s.execute_checked(&format!("{prefix}.model.install"), json!({"path": path})).unwrap_err().to_string();
+-- 
+2.43.0
+

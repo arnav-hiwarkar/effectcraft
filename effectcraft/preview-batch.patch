@@ -1,0 +1,215 @@
+From 2eeac336c07e02797824b49bd02ed2470c6fd7a6 Mon Sep 17 00:00:00 2001
+From: arnav-hiwarkar <127113054+arnav-hiwarkar@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:19:02 +0000
+Subject: [PATCH 1/2] fix(preview): budget the scaled pasteboard when planning
+ Extended Viewer frames
+
+---
+ crates/ui-egui/src/app/prefetch.rs | 62 ++++++++++++++++++++++++++++--
+ 1 file changed, 58 insertions(+), 4 deletions(-)
+
+diff --git a/crates/ui-egui/src/app/prefetch.rs b/crates/ui-egui/src/app/prefetch.rs
+index 3d22831f0..674feb110 100644
+--- a/crates/ui-egui/src/app/prefetch.rs
++++ b/crates/ui-egui/src/app/prefetch.rs
+@@ -142,7 +142,7 @@ impl EffectcraftApp {
+             return;
+         }
+         let step = plan.map_or(1, |p| p.step);
+-        let fit_ahead = self.frames.prefetch_window(self.native_preview(&c, scale), self.frame_bytes(&c, scale), self.playback.playing);
++        let fit_ahead = self.frames.prefetch_window(self.native_preview(&c, scale), self.preview_frame_bytes(&c, scale), self.playback.playing);
+         self.prefetch_playback(&PlaybackPass { cur: lead, ..pass }, fit_ahead);
+         self.wake_silent_preview();
+         self.pump_meters(ctx, now);
+@@ -665,19 +665,37 @@ impl EffectcraftApp {
+     }
+ 
+     fn frames_that_fit(&self, comp: &effectcraft_engine::project::Comp, scale: f64) -> i64 {
+-        ((self.frames.preview_budget(self.native_preview(comp, scale)) as f64 * 0.9 / self.frame_bytes(comp, scale)) as i64).max(1)
++        ((self.frames.preview_budget(self.native_preview(comp, scale)) as f64 * 0.9 / self.preview_frame_bytes(comp, scale)) as i64).max(1)
+     }
+ 
+     fn native_preview(&self, comp: &effectcraft_engine::project::Comp, scale: f64) -> bool {
+         self.gpu.is_some() && self.session.project.settings.gpu_acceleration && self.gpu_display() && self.native_window_fits(comp, scale)
+     }
+ 
++    /// Prefetch always plans for the active viewer. Include the pasteboard at the
++    /// renderer's rounded size, but keep the conservative comp estimate for crops
++    /// and the separate first-frame timeout policy.
++    fn preview_frame_bytes(&self, comp: &effectcraft_engine::project::Comp, scale: f64) -> f64 {
++        if self.session.state.region_of_interest.is_none()
++            && let Some([_, _, w, h]) = self.ui.viewer.extended
++            && w >= f64::from(comp.width)
++            && h >= f64::from(comp.height)
++        {
++            let side = |n: f64| (n * scale).round().max(1.0);
++            return side(w) * side(h) * self.viewer_pixel_bytes();
++        }
++        self.frame_bytes(comp, scale)
++    }
++
++    fn viewer_pixel_bytes(&self) -> f64 {
++        if self.f16_viewer_frames() { frames::F16_PIXEL_BYTES as f64 } else { 4.0 }
++    }
++
+     /// Bytes of one comp-sized viewer frame at `scale` (Extended Viewer frames are larger; 32 bpc
+     /// frames are half floats, twice the bytes of 8-bit ones).
+     pub(super) fn frame_bytes(&self, comp: &effectcraft_engine::project::Comp, scale: f64) -> f64 {
+         let side = |n: u32| (n as f64 * scale).ceil().max(1.0);
+-        let pixel = if self.f16_viewer_frames() { frames::F16_PIXEL_BYTES } else { 4 };
+-        side(comp.width) * side(comp.height) * pixel as f64
++        side(comp.width) * side(comp.height) * self.viewer_pixel_bytes()
+     }
+ 
+     /// Frames rendered at once by a preview or idle caching: the lanes (in the browser the frame
+@@ -749,6 +767,42 @@ mod pace_tests {
+ mod startup_tests {
+     use super::{between_picture_and_sound, startup_frames};
+ 
++    #[test]
++    fn cache_first_plan_fits_the_extended_frames_even_after_a_budget_cut() {
++        use effectcraft_engine::project::BitDepth;
++        let mut session = effectcraft_engine::Session::default();
++        session.execute("comp.new", serde_json::json!({"width": 1920, "height": 1080, "duration": 10})).unwrap();
++        let cid = session.active_comp_id().unwrap();
++        let preview = &mut session.prefs.preview;
++        let preset = preview.get_mut(preview.current);
++        preset.cache_before_playback = true;
++        preset.skip = 1;
++        let mut app = super::EffectcraftApp::new(session);
++        app.ui.viewer.extended = Some([-960.0, -544.0, 3840.0, 2168.0]);
++        let ctx = egui::Context::default();
++        for (depth, pixel) in [(BitDepth::Bpc8, 4), (BitDepth::Bpc32, 8)] {
++            std::sync::Arc::make_mut(&mut app.session.project).settings.bit_depth = depth;
++            app.play(0.0);
++            for budget in [384 << 20, 192 << 20] {
++                app.frames.set_budget(budget);
++                app.advance_playback(&ctx, 1.0, 0.0, false, cid);
++                let count = app.playback.plan.unwrap().frames().count();
++                let bytes = 3840 * 2168 * pixel;
++                let usable = budget as f64 * 0.9;
++                assert!((count * bytes) as f64 <= usable && ((count + 1) * bytes) as f64 > usable);
++            }
++        }
++        let comp = app.session.active_comp_arc().unwrap();
++        let full = app.frames_that_fit(&comp, 1.0);
++        assert!(app.frames_that_fit(&comp, 0.5) > full);
++        app.session.state.region_of_interest = Some([0.0, 0.0, 64.0, 64.0]);
++        let cropped = app.frames_that_fit(&comp, 1.0);
++        assert!(cropped > full);
++        app.ui.viewer.extended = None;
++        app.session.state.region_of_interest = None;
++        assert_eq!(app.frames_that_fit(&comp, 1.0), cropped);
++    }
++
+     /// The frames a preview behind its sound may show are only those before the sound's frame in
+     /// play order, so the picture is never ahead of the sound (#2473).
+     #[test]
+-- 
+2.43.0
+
+
+From 20e1d8c9155cb0a38780d38bc2af9715c35f507a Mon Sep 17 00:00:00 2001
+From: arnav-hiwarkar <127113054+arnav-hiwarkar@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:19:32 +0000
+Subject: [PATCH 2/2] perf(preview): stream cache checks until the request
+ queue fills
+
+---
+ crates/ui-egui/src/app/prefetch.rs | 55 +++++++++++++++++++++++-------
+ 1 file changed, 42 insertions(+), 13 deletions(-)
+
+diff --git a/crates/ui-egui/src/app/prefetch.rs b/crates/ui-egui/src/app/prefetch.rs
+index 674feb110..2a27a4332 100644
+--- a/crates/ui-egui/src/app/prefetch.rs
++++ b/crates/ui-egui/src/app/prefetch.rs
+@@ -74,6 +74,26 @@ fn lead_of(after: impl Fn(i64) -> Option<i64>, cached: &[i64], max: i64) -> (i64
+     (ahead.iter().filter(|f| cached.binary_search(f).is_ok()).count() as i64, ahead.len() as i64)
+ }
+ 
++/// Request misses in play order. Even with no free slots we must distinguish
++/// a fully cached range from one still waiting for a frame.
++fn cache_range_ready(order: impl Iterator<Item = i64>, mut slots: usize, cached: impl Fn(i64) -> bool, mut request: impl FnMut(i64)) -> bool {
++    let mut ready = true;
++    for f in order {
++        if cached(f) {
++            continue;
++        }
++        ready = false;
++        if slots > 0 {
++            request(f);
++            slots -= 1;
++        }
++        if slots == 0 {
++            return false;
++        }
++    }
++    ready
++}
++
+ impl PlaybackPass<'_> {
+     /// The frame `k` played frames after `from` (wrapping as the preview loops), `None` once a
+     /// preview that doesn't loop has reached its end.
+@@ -184,12 +204,11 @@ impl EffectcraftApp {
+     /// the RAM preview budget is cut to the frames that fit (caching more would evict the first
+     /// ones and never finish). Returns true when this pass handled the preview.
+     fn cache_preview(&mut self, pass: &PlaybackPass<'_>) -> bool {
+-        let PlaybackPass { ctx, comp, cid, scale, now, frame_rate: fr, series, plan, ahead, mut queued, .. } = *pass;
++        let PlaybackPass { ctx, comp, cid, scale, now, frame_rate: fr, series, plan, ahead, queued, .. } = *pass;
+         if !self.playback.caching {
+             return false;
+         }
+         let Some(p) = plan else { return false };
+-        let mut all = true;
+         let n = (p.end - p.start) / p.step + 1;
+         let fit = self.frames_that_fit(comp, scale);
+         if n > fit {
+@@ -201,17 +220,13 @@ impl EffectcraftApp {
+             ctx.request_repaint();
+             return true;
+         }
+-        let order: Vec<i64> = (0..n).filter_map(|k| p.frame_after(p.first, k)).collect();
+-        for f in order {
+-            if self.frames.is_cached(&FrameKey { frame: f, ..series }) {
+-                continue;
+-            }
+-            all = false;
+-            if queued < ahead as usize {
+-                self.request_frame(cid, f, scale);
+-                queued += 1;
+-            }
+-        }
++        let order = (0..n).map_while(|k| p.frame_after(p.first, k));
++        let all = cache_range_ready(
++            order,
++            (ahead as usize).saturating_sub(queued),
++            |frame| self.frames.is_cached(&FrameKey { frame, ..series }),
++            |frame| self.request_frame(cid, frame, scale),
++        );
+         self.playback.waiting = !all;
+         if all {
+             self.playback.caching = false;
+@@ -767,6 +782,20 @@ mod pace_tests {
+ mod startup_tests {
+     use super::{between_picture_and_sound, startup_frames};
+ 
++    #[test]
++    fn cache_range_stops_at_capacity_but_checks_readiness_with_a_full_queue() {
++        let order = [6, 8, 0, 2, 4];
++        let mut requested = Vec::new();
++        let mut pass = order.into_iter();
++        assert!(!super::cache_range_ready(&mut pass, 2, |f| f == 8, |f| requested.push(f)));
++        assert_eq!(requested, [6, 0]);
++        assert_eq!(pass.next(), Some(2), "no probes beyond the last request");
++        assert!(super::cache_range_ready(order.into_iter(), 0, |_| true, |_| unreachable!()));
++        assert!(!super::cache_range_ready(order.into_iter(), 0, |f| f != 4, |_| unreachable!()));
++        assert!(!super::cache_range_ready(order.into_iter(), 3, |f| f != 8, |f| requested.push(f)));
++        assert_eq!(requested.last(), Some(&8), "a pending request still blocks playback");
++    }
++
+     #[test]
+     fn cache_first_plan_fits_the_extended_frames_even_after_a_budget_cut() {
+         use effectcraft_engine::project::BitDepth;
+-- 
+2.43.0
+

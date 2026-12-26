@@ -1,0 +1,8 @@
+encode2 0c922d90bc580f1cd7a31816cc06969e7a2c64fb commits=27 2026-12-26 11:36:06 +0000 arnav-hiwarkar Lab av1: L bound counts only in-picture children,
+hint b0e26111b3243b24db1b6566b95052761a1fd789 commits=24 2026-12-26 11:07:22 +0000 arnav-hiwarkar Give up AV1 splits that already cost more than th
+lab b0e26111b3243b24db1b6566b95052761a1fd789 commits=24 2026-12-26 11:07:22 +0000 arnav-hiwarkar Give up AV1 splits that already cost more than th
+still 313fd42632581261f4e72ced15306e2de8e2295b commits=26 2026-12-26 11:59:14 +0000 arnav-hiwarkar Lab: rest only among what rests, test still pictu
+still-astra d7fe1ec7d4f3aca00c0485cba095b548b097b8fa commits=33 2026-12-26 13:05:47 +0000 arnav-hiwarkar Take both HEVC picture outputs before replacing t
+still264 e24481359531507bd82d3ab911428c8ffc360a54 commits=32 2026-12-26 12:53:12 +0000 Codex test(h264): require one reconstruction and one deep decode
+stillvpx 613b3ee3e6c87e66f4b319874a51a9ac0b68166f commits=28 2026-12-26 12:48:04 +0000 Codex Require a stable filtered reference before VP9 or AV1 skip
+tails c3d363e3ae25046f16dd9e2544c642c7b6866999 commits=25 2026-12-26 11:39:42 +0000 arnav-hiwarkar Search a ProRes frame's quantiser on the coeffici

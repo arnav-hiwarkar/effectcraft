@@ -1,0 +1,58 @@
+From b609824eb5489a0dc677877732f39c5e5300749e Mon Sep 17 00:00:00 2001
+From: arnav-hiwarkar <127113054+arnav-hiwarkar@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 13:01:24 +0000
+Subject: [PATCH] bench(tails): validate premultiplied queue and reject missing
+ exports
+
+Set the documented color parameter when adding the item. Check returned module, process status, frame counts and empty files before logging a timing. Keep the full output digest.
+---
+ bench/tails_run.py | 25 ++++++++++++++++++++-----
+ 1 file changed, 20 insertions(+), 5 deletions(-)
+
+diff --git a/bench/tails_run.py b/bench/tails_run.py
+index a05de68b4..309f00709 100644
+--- a/bench/tails_run.py
++++ b/bench/tails_run.py
+@@ -7,10 +7,19 @@ jobs = {f: (f, []) for f in ('png', 'jpeg', 'tiff', 'tga')}
+ jobs |= {'png-alpha': ('png', ['--channels', 'alpha']), 'png-premul': ('png', None), 'tiff-premul': ('tiff', None)}
+ jobs |= {f'prores-{q}': ('prores', ['--prores', q]) for q in ('proxy', 'lt', 'standard', 'hq')}
+ jobs['prores-4444'] = ('prores', ['--prores', '4444', '--channels', 'rgba'])
++frames = None
+ for f in ('png', 'tiff'):
+-    q = {'comp': comp, 'output': f'{W}/out/x_[#####].{f}', 'format': f, 'channels': 'rgba'}
+-    r = subprocess.run([f'{W}/cli-all', 'run', *src, 'renderQueue.add', json.dumps(q), 'renderQueue.setOutputModule', json.dumps({'alphaMode': 'premultiplied'}), '--save-as', f'{W}/{f}.ecproj'], capture_output=True, text=True)
+-    print('queue', f, r.returncode, (r.stdout + r.stderr)[-300:].replace('\n', ' '))
++    q = {'comp': comp, 'output': f'{W}/out/x_[#####].{f}', 'format': f, 'channels': 'rgba', 'color': 'premultiplied'}
++    project = f'{W}/{f}.ecproj'
++    r = subprocess.run([f'{W}/cli-all', 'exec', *src, 'renderQueue.add', json.dumps(q), '--save-as', project, '--json'],
++                       stdout=subprocess.PIPE, text=True, check=True)
++    item = json.loads(r.stdout)['result']
++    output = item['output']
++    if output['channels'] != 'Rgba' or output['alpha_mode'] != 'Premultiplied' or not os.path.isfile(project):
++        sys.exit(f'{p} {f}: missing project or incorrect premultiplied output module')
++    if item['frames'] <= 0 or frames not in (None, item['frames']):
++        sys.exit(f'{p} {f}: inconsistent queue frame count {item["frames"]}')
++    frames = item['frames']
+ for rep in range(3):
+     for name, (f, args) in jobs.items():
+         for b in ('all', 'tails') if rep % 2 == 0 else ('tails', 'all'):
+@@ -18,8 +27,14 @@ for rep in range(3):
+             o = f'{W}/out/x.mov' if f == 'prores' else f'{W}/out/x_[#####].{f}'
+             cmd = [*src, '--comp', comp, '--out', o, '--format', f, *args] if args is not None else ['--project', f'{W}/{f}.ecproj', '--queue']
+             pid0 = time.time(); q = subprocess.Popen([f'{W}/cli-{b}', 'render', *cmd], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+-            err = q.stderr.read()[-200:]; _, st, u = os.wait4(q.pid, 0); wall = time.time() - pid0
++            err = q.stderr.read()[-1000:]; _, st, u = os.wait4(q.pid, 0); wall = time.time() - pid0
++            q.returncode = os.waitstatus_to_exitcode(st)
++            if q.returncode:
++                sys.exit(f'{b} {p} {name} failed ({q.returncode}): {err!r}')
+             h, size, fs = hashlib.sha256(), 0, sorted(glob.glob(f'{W}/out/*'))
++            expected = 1 if f == 'prores' else frames
++            if len(fs) != expected or any(os.path.getsize(x) == 0 for x in fs):
++                sys.exit(f'{b} {p} {name}: expected {expected} nonempty files, got {len(fs)} files')
+             for x in fs:
+                 d = open(x, 'rb').read(); h.update(d); size += len(d)
+-            print(f'{b:6} {p:7} {name:16} wall {wall:7.2f} user {u.ru_utime + u.ru_stime:7.2f} rss {u.ru_maxrss // 1024:6}MB n{len(fs)} {size / 1e6:.2f}MB {h.hexdigest()[:10]} | {"" if st == 0 else err}', flush=True)
++            print(f'{b:6} {p:7} {name:16} wall {wall:7.2f} user {u.ru_utime + u.ru_stime:7.2f} rss {u.ru_maxrss // 1024:6}MB n{len(fs)} {size / 1e6:.2f}MB {h.hexdigest()} |', flush=True)
+-- 
+2.43.0
+

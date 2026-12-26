@@ -1,0 +1,199 @@
+From ce516d68765d9fa63ea50ed29fc4cde944f53e60 Mon Sep 17 00:00:00 2001
+From: arnav-hiwarkar <127113054+arnav-hiwarkar@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:56:47 +0000
+Subject: [PATCH] bench: reuse the integration CLI and compare Glow across 15
+ export scenes
+
+---
+ .github/workflows/census.yml | 57 ++++++++++++++++++++++++++++--------
+ bench/census.py              | 31 ++++++++++++++++----
+ 2 files changed, 69 insertions(+), 19 deletions(-)
+
+diff --git a/.github/workflows/census.yml b/.github/workflows/census.yml
+index d99460d6a..2869096d1 100644
+--- a/.github/workflows/census.yml
++++ b/.github/workflows/census.yml
+@@ -1,13 +1,17 @@
+-name: Export integration census
++name: Glow bright pass comparison
+ on:
+   push:
+-    branches: [10wh/census-integration]
++    branches: [10wh/census-glow-pass]
+ permissions:
+   contents: read
++  actions: read
+ env:
+   HARNESS: 486c019cdd8cf24e9835091876913c64e688c9b6
+-  BASE: 394954b1812fbcb63c06ed9d2153716b1a4284bc
+-  HEAD_REV: a6887eef57bf3ebf9c840338127b05c949f967e0
++  BASE: a6887eef57bf3ebf9c840338127b05c949f967e0
++  BASE_RUN: '51950120723'
++  BASE_ATTEMPT: '1'
++  BASE_WORKFLOW_REV: dd04a18019b75fea099bdf1ac90ba89c8a2138f3
++  HEAD_REV: e855e209c559a22abd55fe46f0dfcc3f765509e1
+   PATCH: 87dacba88e7f07c35005985f0459eb9e84a2dd470bd5890ad49f4f4f7376150c
+   LIB_REV: a754ce614e68eaa6f767c8ede383085666f89264
+ defaults:
+@@ -18,21 +22,18 @@ jobs:
+     if: github.repository == 'arnav-hiwarkar/effectcraft'
+     runs-on: ubuntu-24.04
+     timeout-minutes: 100
+-    strategy:
+-      fail-fast: false
+-      matrix:
+-        side: [base, head]
+     env:
+-      SIDE: ${{ matrix.side }}
++      SIDE: head
+     steps:
+       - uses: actions/checkout@v4
+         with:
+-          ref: ${{ matrix.side == 'base' && env.BASE || env.HEAD_REV }}
++          ref: ${{ env.HEAD_REV }}
+           persist-credentials: false
+       - run: |
+           set -euo pipefail
+           sudo apt-get update -q
+           sudo apt-get install -qy pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libasound2-dev
++          test "$(git rev-parse HEAD)" = "$HEAD_REV"
+           patch=patches/craft-libs-all.patch
+           echo "$PATCH  $patch" | sha256sum -c -
+           git init -q /tmp/lib
+@@ -56,9 +57,13 @@ jobs:
+           echo "$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT" > "dist/$SIDE.run"
+       - uses: actions/upload-artifact@v4
+         with:
+-          name: census-${{ matrix.side }}-${{ github.run_attempt }}
++          name: glow-${{ github.run_attempt }}
+           path: dist/
+           if-no-files-found: error
++      - name: Effect tests and lint on the measured revision
++        run: |
++          cargo --config /tmp/census.toml test --locked -p effectcraft-effects
++          cargo --config /tmp/census.toml clippy --locked -p effectcraft-effects --all-targets -- -D warnings
+   measure:
+     needs: build
+     runs-on: ubuntu-24.04
+@@ -77,9 +82,35 @@ jobs:
+           persist-credentials: false
+       - uses: actions/download-artifact@v4
+         with:
+-          pattern: census-*-${{ github.run_attempt }}
+-          merge-multiple: true
++          name: glow-${{ github.run_attempt }}
+           path: dist/
++      - name: Verify and import the immutable baseline from the integration census
++        env:
++          GH_TOKEN: ${{ github.token }}
++        run: |
++          set -euo pipefail
++          api="repos/$GITHUB_REPOSITORY/actions"
++          test "$(gh api "$api/runs/$BASE_RUN/attempts/$BASE_ATTEMPT" --jq .head_sha)" = "$BASE_WORKFLOW_REV"
++          gh api "$api/runs/$BASE_RUN/artifacts" |
++            jq -e --arg name "census-head-$BASE_ATTEMPT" '
++              [.artifacts[] | select(.name == $name and .expired == false)]
++              | if length != 1 then error("missing or ambiguous baseline")
++                else .[0] | {id, name, digest} end' > dist/base.artifact.json
++          artifact=$(jq -r .id dist/base.artifact.json)
++          digest=$(jq -r .digest dist/base.artifact.json)
++          gh api "$api/artifacts/$artifact/zip" > baseline.zip
++          archive_sha=$(sha256sum baseline.zip | cut -d' ' -f1)
++          test "sha256:$archive_sha" = "$digest"
++          mkdir -p previous/dist
++          unzip -q baseline.zip -d previous/dist
++          (cd previous && sha256sum -c dist/head.sha256)
++          test "$(cat previous/dist/head.run)" = "$BASE_RUN.$BASE_ATTEMPT"
++          test "$(cat previous/dist/head.rev)" = "$BASE"
++          sed 's@dist/head$@dist/base@' previous/dist/head.sha256 > dist/base.sha256
++          for suffix in '' .run .rev .tree .rustc; do
++            mv "previous/dist/head$suffix" "dist/base$suffix"
++          done
++          cmp dist/base.tree dist/head.tree
+       - run: |
+           set -euo pipefail
+           sudo apt-get update -q
+diff --git a/bench/census.py b/bench/census.py
+index e2776ceb8..a9321c1d5 100644
+--- a/bench/census.py
++++ b/bench/census.py
+@@ -3,6 +3,7 @@ import array
+ import hashlib
+ import json
+ import os
++import resource
+ import statistics
+ import subprocess
+ import sys
+@@ -80,6 +81,18 @@ def check_output(plan, path):
+     return result
+ 
+ 
++def measured_export(plan, root, side):
++    # Only /usr/bin/time and its CLI child run inside this interval. Python
++    # validation, input generation and the independent decode are excluded.
++    start = resource.getrusage(resource.RUSAGE_CHILDREN)
++    stats = export(plan, root, side)
++    end = resource.getrusage(resource.RUSAGE_CHILDREN)
++    stats["cpu_ns"] = round(((end.ru_utime - start.ru_utime) + (end.ru_stime - start.ru_stime)) * 1e9)
++    require(stats["cpu_ns"] > 0, "missing CPU timing")
++    stats["minor_faults"] = end.ru_minflt - start.ru_minflt
++    return stats
++
++
+ def run_scene(scene):
+     plan = plan_for(scene)
+     sources = inputs()
+@@ -89,7 +102,7 @@ def run_scene(scene):
+         order = SIDES if i % 2 == 0 else SIDES[::-1]
+         with tempfile.TemporaryDirectory() as tmp:
+             root = Path(tmp)
+-            row = {s: export(plan, root, s) for s in order}
++            row = {s: measured_export(plan, root, s) for s in order}
+             rows.append(row)
+             save(scene, data)
+             for s in order:
+@@ -111,9 +124,10 @@ def run_scene(scene):
+     if len(checked) != 1:
+         issues.append("different file bytes, quality review needed")
+     result = {}
+-    for metric in ("ns", "kib"):
++    for metric in ("ns", "kib", "cpu_ns"):
+         before, after = (statistics.median(r[s][metric] for r in rows) for s in SIDES)
+-        result[metric] = dict(base=before, head=after, ratio=before/after)
++        paired = statistics.median(r["base"][metric] / r["plain"][metric] for r in rows)
++        result[metric] = dict(base=before, head=after, ratio=paired, ratio_of_medians=before/after)
+     if result["ns"]["ratio"] < 1:
+         issues.append("elapsed regression")
+     result["issues"] = issues
+@@ -125,11 +139,16 @@ def main():
+     require(REPS == 5 and sorted(CORPUS) == sorted(FRAMES), "unexpected trial matrix")
+     run = os.environ["GITHUB_RUN_ID"] + "." + os.environ["GITHUB_RUN_ATTEMPT"]
+     manifest = {k: os.environ[k] for k in ("BASE", "HEAD_REV", "PATCH", "LIB_REV", "HARNESS", "GITHUB_SHA")}
+-    manifest.update(run=run, binaries={})
++    base_run = os.environ["BASE_RUN"] + "." + os.environ["BASE_ATTEMPT"]
++    manifest.update(run=run, binaries={}, build_runs={"base": base_run, "head": run},
++                    baseline_workflow=os.environ["BASE_WORKFLOW_REV"],
++                    baseline_artifact=json.loads(Path("dist/base.artifact.json").read_text()),
++                    compiler=Path("dist/head.rustc").read_text(), dependencies=sha(Path("dist/head.tree")))
+     for side, rev, binary in (("base", "BASE", BASE), ("head", "HEAD_REV", HEAD)):
+         require(Path(f"dist/{side}.rev").read_text().strip() == manifest[rev], "wrong commit")
+-        require(Path(f"dist/{side}.run").read_text().strip() == run, "mixed run or attempt")
++        require(Path(f"dist/{side}.run").read_text().strip() == manifest["build_runs"][side], "wrong run or attempt")
+         manifest["binaries"][side] = sha(binary)
++        require(manifest["binaries"][side] == Path(f"dist/{side}.sha256").read_text().split()[0], "binary digest mismatch")
+         invoke(binary, "--help")
+     save("manifest", manifest)
+     results, failures = {}, []
+@@ -144,7 +163,7 @@ def main():
+             failures.append(scene)
+     summary = dict(diagnostic_only=True, scenes=results, held=failures)
+     if len(results) == len(CORPUS):
+-        for metric in ("ns", "kib"):
++        for metric in ("ns", "kib", "cpu_ns"):
+             ratios = {k: v[metric]["ratio"] for k, v in results.items()}
+             worst = min(ratios, key=ratios.get)
+             summary[metric] = dict(geomean=statistics.geometric_mean(ratios.values()),
+-- 
+2.43.0
+

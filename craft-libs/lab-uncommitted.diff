@@ -1,0 +1,136 @@
+diff --git a/crates/video/src/av1/encode/decide.rs b/crates/video/src/av1/encode/decide.rs
+index c8c9c5d150..0ef30aae4e 100644
+--- a/crates/video/src/av1/encode/decide.rs
++++ b/crates/video/src/av1/encode/decide.rs
+@@ -195,10 +195,17 @@ pub(crate) struct Decider<'a> {
+     lambda_sad: f64,
+     /// Half-sample interpolations of the reference luma (visible area): (8, 0), (0, 8), (8, 8).
+     half: Arc<HalfPlanes>,
++    intra_limit: f64,
+     /// Transform buffers, taken out while a block is being tried (see `code_tx`).
+     scratch: Option<Box<TxScratch>>,
+ }
+ 
++/// Lab only: is the shortcut `c` on?
++fn on(c: char) -> bool {
++    static T: std::sync::OnceLock<String> = std::sync::OnceLock::new();
++    T.get_or_init(|| std::env::var("LAB").unwrap_or_default()).contains(c)
++}
++
+ const MODE_BITS_INTRA: f64 = 3.0;
+ /// Dead-zone quantiser rounding offsets (below one half) for inter and intra blocks.
+ const INTER_RND: f32 = 0.30;
+@@ -236,6 +243,7 @@ impl<'a> Decider<'a> {
+             quiet: [0, 1].map(|intra| quiet_ssd([dc_qi, ac_qi].map(|q| zero_threshold(q as f32, [INTER_RND, INTRA_RND][intra])))),
+             half: Arc::new(HalfPlanes::new(g.width, g.height, bd)),
+             scratch: None,
++            intra_limit: f64::INFINITY,
+         }
+     }
+ 
+@@ -266,6 +274,7 @@ impl<'a> Decider<'a> {
+             decoded: Box::new([[[false; 35]; 35]; 3]),
+             half: self.half.clone(),
+             scratch: None,
++            intra_limit: f64::INFINITY,
+             ..*self
+         }
+     }
+@@ -423,7 +432,14 @@ impl<'a> Decider<'a> {
+             return (Node::Leaf(Box::new(leaf)), cost_none);
+         }
+         // a cheap skip block rarely gains from splitting
+-        if leaf.skip && cost_none < self.lambda * 8.0 {
++        let enough = if on('C') {
++            64.0
++        } else if on('B') {
++            32.0
++        } else {
++            8.0
++        };
++        if on('L') && cost_none <= self.lambda * 15.9 || leaf.skip && cost_none < self.lambda * enough {
+             return (Node::Leaf(Box::new(leaf)), cost_none);
+         }
+         let after_none = self.snapshot(r, c, n4);
+@@ -446,11 +462,12 @@ impl<'a> Decider<'a> {
+     fn split(&mut self, r: usize, c: usize, sub: usize, half: usize, pm: Option<[i32; 2]>, limit: f64) -> (Node, f64) {
+         let mut cost = 0.0;
+         let mut nodes = [const { Node::Out }; 4];
+-        for (node, (dr, dc)) in nodes.iter_mut().zip([(0, 0), (0, half), (half, 0), (half, half)]) {
+-            if cost >= limit {
++        for (k, (node, (dr, dc))) in nodes.iter_mut().zip([(0, 0), (0, half), (half, 0), (half, half)]).enumerate() {
++            let rest = if on('L') && limit.is_finite() { self.lambda * 3.4 * (3 - k) as f64 } else { 0.0 };
++            if cost + rest >= limit {
+                 return (Node::Out, f64::INFINITY);
+             }
+-            let (coded, more) = self.partition(r + dr, c + dc, sub, pm, limit - cost + limit.abs() * 1e-12);
++            let (coded, more) = self.partition(r + dr, c + dc, sub, pm, limit - rest - cost + limit.abs() * 1e-12);
+             *node = coded;
+             cost += more;
+         }
+@@ -473,7 +490,9 @@ impl<'a> Decider<'a> {
+         }
+         let after_inter = self.snapshot(r, c, n4);
+         self.restore_flags(&before, r, c, n4);
++        self.intra_limit = if on('E') { cost_inter } else { f64::INFINITY };
+         let (intra, cost_intra) = self.intra_leaf(r, c, bsize);
++        self.intra_limit = f64::INFINITY;
+         if cost_intra < cost_inter {
+             self.set_mvs(r, c, n4, [0, 0]);
+             (intra, cost_intra)
+@@ -570,6 +589,12 @@ impl<'a> Decider<'a> {
+             };
+             return (leaf, f64::INFINITY);
+         };
++        let so_far = ty.dist + self.lambda * (6.0 + if ty.nonzero { ty.bits } else { 0.0 });
++        if so_far * (1.0 - 1e-12) >= self.intra_limit {
++            let leaf =
++                Leaf { bsize, is_inter: false, y_mode, uv_mode: DC_PRED, tx_type_y: DCT_DCT, mv: [0, 0], skip: true, coefs: Default::default() };
++            return (leaf, f64::INFINITY);
++        }
+         self.put(0, c * 4, r * 4, n, if has_recon { &best_recon[..n * n] } else { &best_pred[..n * n] });
+         let ty = TxResult { levels: best_levels[..n * n].to_vec(), nonzero: ty.nonzero, dist: ty.dist, bits: ty.bits };
+         let tx_type_y = if ty.nonzero { tx_type_y } else { DCT_DCT };
+diff --git a/crates/video/examples/av1_lab.rs b/crates/video/examples/av1_lab.rs
+new file mode 100644
+index 0000000000..6a04d47143
+--- /dev/null
++++ b/crates/video/examples/av1_lab.rs
+@@ -0,0 +1,37 @@
++//! Lab only: IN.yuv W H FRAMES QP -> speed, size and PSNR of the reconstruction.
++use craft_video::av1::{Encoder, EncoderConfig, Frame, RateControl};
++fn main() {
++    let a: Vec<String> = std::env::args().collect();
++    let num = |i: usize| a[i].parse::<usize>().unwrap();
++    let (w, h, qp) = (num(2), num(3), num(5));
++    let raw = std::fs::read(&a[1]).unwrap();
++    let frames: Vec<Vec<u16>> = raw.chunks_exact(w * h * 3 / 2).take(num(4)).map(|f| f.iter().map(|&v| v as u16).collect()).collect();
++    let mut cfg = EncoderConfig::new(w as u32, h as u32, 30, 1);
++    cfg.keyint = 60;
++    cfg.rate = RateControl::ConstantQ(qp as u8);
++    let mut enc = Encoder::new(cfg).unwrap();
++    let (mut bytes, mut ms, mut sq, mut worst) = (0, 0.0, [0f64; 3], 0f64);
++    for f in &frames {
++        let (y, c) = f.split_at(w * h);
++        let (u, v) = c.split_at(w * h / 4);
++        let t = std::time::Instant::now();
++        bytes += enc.encode(&Frame { y, u, v, y_stride: w, uv_stride: w / 2 }).unwrap().data.len();
++        ms += t.elapsed().as_secs_f64() * 1e3;
++        let before = sq[0];
++        for ((s, a), b) in sq.iter_mut().zip([y, u, v]).zip(&enc.last_reconstruction().unwrap()) {
++            *s += a.iter().zip(b).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum::<f64>();
++        }
++        worst = worst.max(sq[0] - before);
++    }
++    let n = frames.len() as f64;
++    let psnr = |s: f64, px: usize| 10.0 * (255.0f64.powi(2) * px as f64 * n / s.max(1e-9)).log10();
++    println!(
++        "{} {qp} {:.2} {bytes} {:.3} {:.3} {:.3} {:.3}",
++        std::env::var("LAB").unwrap_or_default() + ".",
++        ms / n,
++        psnr(sq[0], w * h),
++        psnr(sq[1], w * h / 4),
++        psnr(sq[2], w * h / 4),
++        psnr(worst * n, w * h)
++    );
++}

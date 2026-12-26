@@ -1,0 +1,58 @@
+From 98469c18b0465c62767d7d4cec6396dcd27363ff Mon Sep 17 00:00:00 2001
+From: arnav-hiwarkar <127113054+arnav-hiwarkar@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 11:21:48 +0000
+Subject: [PATCH] Bench: matted and motion-blurred layers in rows
+
+---
+ .github/workflows/bench.yml | 5 +++--
+ bench/all.sh                | 4 +++-
+ 2 files changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/.github/workflows/bench.yml b/.github/workflows/bench.yml
+index f73cc593f..a9230ed77 100644
+--- a/.github/workflows/bench.yml
++++ b/.github/workflows/bench.yml
+@@ -13,7 +13,8 @@ jobs:
+       fail-fast: false
+       matrix:
+         include:
+-          - { name: all, ref: 10wh/all, flags: '', patch: craft-libs-all }
++          - { name: all, ref: 10wh/shadow, flags: '', patch: craft-libs-all }
++          - { name: apart, ref: 10wh/apart, flags: '', patch: craft-libs-all }
+     runs-on: ubuntu-24.04
+     timeout-minutes: 120
+     steps:
+@@ -67,7 +68,7 @@ jobs:
+     needs: build
+     strategy:
+       fail-fast: false
+-      matrix: { part: [rects-corners+beside+cards+scattered, flight-demo, flight-moving, flight-fxstack, flight-mattes] }
++      matrix: { part: [apart-mattes, apart-mblur, apart-moving, apart-titlemb, apart-fxstack, apart-demo] }
+     runs-on: ubuntu-24.04
+     timeout-minutes: 60
+     steps:
+diff --git a/bench/all.sh b/bench/all.sh
+index 7041bec95..c9296b444 100644
+--- a/bench/all.sh
++++ b/bench/all.sh
+@@ -3,7 +3,7 @@
+ D=$(dirname "$0"); mkdir -p $BENCH/proj $BENCH/out; L=/usr/lib/x86_64-linux-gnu
+ R="timeout 900 python3 $D/run.py"
+ [ -e $BENCH/cli-base ] || cp $BENCH/cli-all $BENCH/cli-base
+-case $1 in draw-*|rects-*|flight-*) python3 $D/gen.py $BENCH/cli-base $(echo ${1#*-} | tr + ' ' | sed 's/demo//');; *) python3 $D/gen.py $BENCH/cli-base;; esac
++case $1 in apart-*|draw-*|rects-*|flight-*) python3 $D/gen.py $BENCH/cli-base $(echo ${1#*-} | tr + ' ' | sed 's/demo//');; *) python3 $D/gen.py $BENCH/cli-base;; esac
+ case $1 in
+ profile)
+   P=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-*tools*/perf 2>/dev/null | head -1); P=${P:-perf}
+@@ -36,6 +36,8 @@ all-*)
+   for rep in 1 2 3; do for p in $ps; do for f in $fs; do for b in base basev2 all allv3; do $R $b cli-$b $p $f; done; done; done; done;;
+ head-*)
+   for rep in 1 2 3; do for f in h264 prores png; do for b in base all h264; do $R $b cli-$b ${1#head-} $f; done; done; done;;
++apart-*)
++  for rep in 1 2 3 4 5; do for f in png h264; do for b in all apart; do $R $b cli-$b ${1#apart-} $f; done; done; done;;
+ rects-*)
+   for rep in 1 2 3 4 5; do for f in png h264; do for p in $(echo ${1#*-} | tr + ' '); do $R all cli-all $p $f; done; done; done;;
+ flight-*)
+-- 
+2.43.0
+
