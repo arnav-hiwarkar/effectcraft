@@ -22,6 +22,8 @@ use effectcraft_project::LayerId;
 /// Coordinate space and stack range shared by CPU and accelerated effect evaluation.
 #[derive(Clone, Copy)]
 pub(crate) struct EffectStack {
+    /// Nonzero resumes an already aligned, quantised input in effect space.
+    pub first: usize,
     pub adjustment: bool,
     pub limit: usize,
     pub origin: [f64; 2],
@@ -308,6 +310,7 @@ impl<'a> Renderer<'a> {
             clip: None,
             part: None,
             job: None,
+            effect_plan: None,
             depth: 0,
             pipe: color::Pipe::of(&project.settings),
             outer: None,
@@ -1196,7 +1199,7 @@ impl<'a> Renderer<'a> {
         // The comp below an adjustment layer is not in its layer space: it stays as it is.
         let origin = if adjustment { [0.0; 2] } else { ctx.effect_bounds(layer).1 };
         buf.rebase(origin);
-        let mut out = self.effect_space_stack(ctx, layer, buf, EffectStack { adjustment, limit, origin }, timing);
+        let mut out = self.effect_space_stack(ctx, layer, buf, EffectStack { first: 0, adjustment, limit, origin }, timing);
         out.rebase([-origin[0], -origin[1]]);
         out
     }
@@ -1221,7 +1224,7 @@ impl<'a> Renderer<'a> {
         mut timing: Option<&mut Vec<(String, f64)>>,
         target: &mut dyn FxTarget,
     ) {
-        let EffectStack { adjustment, limit, origin } = stack;
+        let EffectStack { first, adjustment, limit, origin } = stack;
         if !layer.switches.effects {
             return;
         }
@@ -1253,7 +1256,7 @@ impl<'a> Renderer<'a> {
                 _ => None,
             })
         };
-        if !adjustment && video().next().is_some() {
+        if first == 0 && !adjustment && video().next().is_some() {
             if video().all(|(s, g)| s.skips_cover_for(|| self.effect_params(ctx, layer, g))) {
                 target.align(layer_size);
             } else {
@@ -1302,6 +1305,7 @@ impl<'a> Renderer<'a> {
         let stack: Vec<(usize, &effectcraft_project::PropGroup, &'static effectcraft_effects::EffectSpec)> = fx
             .groups()
             .enumerate()
+            .skip(first)
             .take_while(|(i, _)| *i < limit)
             .filter(|(_, g)| g.enabled)
             .filter_map(|(i, g)| match &g.kind {
@@ -2177,6 +2181,15 @@ impl<'a> Renderer<'a> {
         let (buf, files) = self.recorded(key, |r| {
             // (what expressions read while it is made, at shutter times too, goes to its files)
             let ctx = &r.with_reads(ctx);
+            if timing.is_none()
+                && let Some((input, first)) = r.planned_input(ctx, layer)
+            {
+                let origin = ctx.effect_bounds(layer).1;
+                let stack = EffectStack { first, adjustment: false, limit: usize::MAX, origin };
+                let mut out = r.effect_space_stack(ctx, layer, Arc::unwrap_or_clone(input), stack, None);
+                out.rebase([-origin[0], -origin[1]]);
+                return Some(out);
+            }
             // (the picture a layer that holds still is made of is not wanted again)
             let source = if nested.is_some() { Renderer { job: None, part: None, ..*r } } else { Renderer { ..*r } };
             let buf = source.effect_source(ctx, layer)?;
@@ -2233,7 +2246,7 @@ impl<'a> Renderer<'a> {
             let origin = ctx.effect_bounds(layer).1;
             buf.rebase(origin);
             if effects > 0 {
-                buf = r.effect_space_stack(ctx, layer, buf, EffectStack { adjustment: false, limit: effects, origin }, None);
+                buf = r.effect_space_stack(ctx, layer, buf, EffectStack { first: 0, adjustment: false, limit: effects, origin }, None);
             }
             Some(buf)
         });

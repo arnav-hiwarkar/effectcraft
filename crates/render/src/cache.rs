@@ -40,12 +40,14 @@ mod finished;
 mod held;
 mod matte;
 mod nested;
+mod prefix;
 
 pub use across::FrameKeys;
 pub(crate) use damage::pointwise;
 pub use damage::{Damage, DrawnRects};
 #[cfg(not(target_arch = "wasm32"))]
 pub use finished::QueueBlur;
+pub use prefix::EffectPlan;
 
 /// Thread-safe, memory-budgeted cache of processed layer buffers, optionally backed by the
 /// persistent [`DiskCache`](crate::disk_cache::DiskCache): a memory miss reads the disk, and

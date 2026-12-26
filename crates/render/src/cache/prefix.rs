@@ -1,0 +1,264 @@
+//! Prepare a generated layer through its last invariant effect before CPU workers fan out.
+//! The ordinary layer key still names the final picture. Only a miss needs this intermediate.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
+
+use effectcraft_effects::Buf;
+use effectcraft_keyframe::Value;
+use effectcraft_project::{Comp, GroupKind, ItemId, ItemKind, Layer, LayerSource, Node, PropGroup, Quality, Solid};
+use effectcraft_time::Tick;
+
+use super::{derive, input_key, layer_key, time_dependent};
+use crate::reads::ReadLog;
+use crate::{Backend, EvalCtx, Renderer};
+
+/// One attempt per job, including failed admission and eviction. Other batches never
+/// wait on a render that might itself need their worker threads.
+#[derive(Default)]
+pub struct EffectPlan {
+    started: AtomicBool,
+    prepared: OnceLock<Vec<Prefix>>,
+}
+
+struct Prefix {
+    job: u64,
+    comp: ItemId,
+    snapshot: Weak<Comp>,
+    layer: Weak<Layer>,
+    solid: Option<Solid>,
+    scale: u64,
+    draft: bool,
+    motion_blur: bool,
+    pipe: u64,
+    first: usize,
+    key: u64,
+    // The cache alone owns the pixels. Also verify the object on hits so a key
+    // collision or a replacement after eviction cannot supply another picture.
+    pixels: Weak<Buf>,
+}
+
+const MAX_BYTES: usize = 160 << 20;
+const MAX_ATTEMPTS: usize = 2;
+
+// Bound the structural proof before computing keys. Never evaluate an expression to
+// decide whether to hoist it. The only allowed dynamic parameters are in the tail
+// or a solid's placement, applied after effects.
+fn properties(g: &PropGroup, depth: usize, left: &mut usize) -> Option<bool> {
+    if depth > 12 {
+        return None;
+    }
+    *left = left.checked_sub(g.children.len())?;
+    let mut animated = false;
+    for node in &g.children {
+        match node {
+            Node::Group(child) => animated |= properties(child, depth + 1, left)?,
+            Node::Prop(p) => {
+                if p.expr.is_some() || p.keys.len() > 256 || matches!(p.value, Value::Layer(_)) || p.keys.iter().any(|k| matches!(k.value, Value::Layer(_))) {
+                    return None;
+                }
+                animated |= !p.keys.is_empty();
+            }
+        }
+    }
+    Some(animated)
+}
+
+/// A closed set of pure image operations. Cover vs align is selected from the
+/// *whole* stack even for a partial input. In particular Fill can change this
+/// decision with its feather or invert parameters, and CC Composite needs the
+/// original. Neither can be admitted even after the split.
+fn split(layer: &Layer) -> Option<usize> {
+    if layer.props.children.len() > 32 || !layer.switches.effects || layer.switches.adjustment || layer.switches.motion_blur || layer.switches.collapse {
+        return None;
+    }
+    let fx = layer.effects()?;
+    if !(2..=16).contains(&fx.children.len()) || fx.props().next().is_some() {
+        return None;
+    }
+    let mut left = 512;
+    for node in &layer.props.children {
+        let Node::Group(group) = node else { return None };
+        if std::ptr::eq(group, fx) {
+            continue;
+        }
+        let placed_later = group.match_id == "transform" && matches!(layer.source, LayerSource::Solid { .. });
+        if properties(group, 0, &mut left)? && !placed_later {
+            return None;
+        }
+    }
+    if time_dependent(layer, false) {
+        return None;
+    }
+    let mut first = None;
+    let mut costly = false;
+    for (i, g) in fx.groups().enumerate() {
+        let GroupKind::Effect { effect } = &g.kind else { return None };
+        let expensive = matches!(
+            effect.as_str(),
+            "ec.blur.gaussian" | "ec.blur.fastbox" | "ec.blur.directional" | "ec.blur.radial" | "ec.blur.unsharp" | "ec.stylize.glow" | "ec.perspective.dropshadow"
+        );
+        let finishing = matches!(
+            effect.as_str(),
+            "ec.color.tint" | "ec.color.brightnesscontrast" | "ec.color.huesaturation" | "ec.color.exposure" | "ec.color.levels" | "ec.channel.invert"
+                | "ec.transition.linearwipe" | "ec.transition.radialwipe" | "ec.transition.venetian" | "ec.noise.noise"
+        );
+        if !g.enabled || !(expensive || finishing) {
+            return None;
+        }
+        if properties(g, 0, &mut left)? || effectcraft_effects::is_time_dependent(effect) {
+            first.get_or_insert(i);
+        }
+        costly |= expensive && first.is_none();
+    }
+    first.filter(|_| costly)
+}
+
+impl Renderer<'_> {
+    fn prefix_available(&self) -> bool {
+        self.job.is_some()
+            && self.opts.backend == Backend::Cpu
+            && self.depth == 0
+            && self.clip.is_none()
+            && self.part.is_none()
+            && self.opts.roi.is_none()
+            && self.paired_effect_source.is_none()
+            && self.profile.is_none()
+            && !self.partial.is_some_and(|p| p.load(Ordering::Relaxed))
+            && self.cache_to_keep().is_some_and(|cache| !cache.gated())
+    }
+
+    /// Plan from actual distinct demands after hold elimination. Only the first
+    /// multi-frame batch pays for preparation. A skipped job draws nothing here.
+    pub fn prepare_effects(&self, comp: ItemId, times: &[Tick]) {
+        let Some(plan) = self.effect_plan else { return };
+        let [a, b, ..] = times else { return };
+        if a == b || plan.started.swap(true, Ordering::Relaxed) || !self.prefix_available() {
+            return;
+        }
+        let (Some(snapshot), Some(cache)) = (self.project.comp_arc(comp), self.cache) else { return };
+        if snapshot.layers.len() > 256 {
+            return;
+        }
+        let budget = cache.budget();
+        let mut room = MAX_BYTES.min(budget / 4).min(budget.saturating_sub(cache.stats().bytes));
+        let (w, h) = crate::frame_size(snapshot.width, snapshot.height, self.opts.scale);
+        let estimate = (w as usize).saturating_mul(h as usize).saturating_mul(size_of::<effectcraft_raster::Px>());
+        if estimate > room {
+            return;
+        }
+        let Some(ctx) = self.eval_ctx(comp, *a) else { return };
+        let next = ctx.at(*b);
+        let mut prepared = Vec::new();
+        let mut attempts = 0;
+        for layer in self.visible_layers(&ctx) {
+            if attempts == MAX_ATTEMPTS || room < estimate || !self.prefix_available() {
+                break;
+            }
+            if !matches!(layer.source, LayerSource::Solid { .. } | LayerSource::Text | LayerSource::Shape)
+                || !layer.is_active_at(*b)
+                || self.quality(layer) == Quality::Wireframe
+                || !self.independent_2d(&ctx, layer)
+            {
+                continue;
+            }
+            let Some(first) = split(layer) else { continue };
+            if ctx.opacity(layer) <= 0.0 || next.opacity(layer) <= 0.0 || (matches!(layer.source, LayerSource::Text) && !crate::text::plain_bundled_text(&ctx, layer)) {
+                continue;
+            }
+            attempts += 1;
+            if let Some(prefix) = self.prepare_prefix(&ctx, &next, layer, first, &snapshot, &mut room) {
+                prepared.push(prefix);
+            }
+        }
+        let _ = plan.prepared.set(prepared);
+    }
+
+    fn prepare_prefix(&self, ctx: &EvalCtx, next: &EvalCtx, layer: &Layer, first: usize, snapshot: &Arc<Comp>, room: &mut usize) -> Option<Prefix> {
+        let job = self.job?;
+        let cache = self.cache?;
+        let owner = snapshot.layers.as_arcs().iter().find(|l| std::ptr::eq(Arc::as_ptr(l), layer))?;
+        let solid = if let LayerSource::Solid { item } = layer.source {
+            let ItemKind::Solid(s) = &self.project.item(item)?.kind else { return None };
+            let (w, h) = crate::frame_size(s.width, s.height, self.opts.scale);
+            if (w as usize).saturating_mul(h as usize).saturating_mul(size_of::<effectcraft_raster::Px>()) > *room {
+                return None;
+            }
+            Some(s.clone())
+        } else {
+            None
+        };
+        let scale = self.raster_scale(ctx, layer);
+        let draft = self.opts.draft;
+        // Equal final keys already share the entire layer. This comparison only
+        // predicts demand. The static proof above holds even between these times.
+        let final_key = |at: &EvalCtx| self.content_key(at, layer, layer_key(at, layer, scale, draft, false));
+        let (a, b) = (final_key(ctx)?, final_key(next)?);
+        if a == b || cache.holds(a) || cache.holds(b) {
+            return None;
+        }
+        let input = self.content_key(ctx, layer, input_key(ctx, layer, scale, draft, false, first))?;
+        // The normal input key omits the tail, but the tail determines whether the
+        // source is covered. Include its policy in our separate job namespace.
+        let align = layer.effects()?.groups().all(|g| {
+            matches!(&g.kind, GroupKind::Effect { effect } if effectcraft_effects::find(effect).is_some_and(|s| s.skips_cover()))
+        });
+        let key = derive(derive(input, 0x7072_6566_6978_0000 | u64::from(align)), job);
+        let started = web_time::Instant::now();
+        let log = cache.drop_generation().map_or_else(ReadLog::new, ReadLog::starting_at);
+        let r = Renderer { cache: None, reads: Some(&log), ..*self };
+        let buf = r.layer_input(&r.with_reads(ctx), layer, first)?;
+        let files = log.into_files();
+        let bytes = buf.img.data.capacity().checked_mul(size_of::<effectcraft_raster::Px>())?;
+        if bytes > *room || !files.is_empty() || !files.is_complete() || files.is_unkeyed() || files.is_partial() || !self.prefix_available() {
+            return None;
+        }
+        let pixels = Arc::downgrade(&buf);
+        let (stored, _) = cache.insert_mem(key, buf, self.unkeyed(&files), Some(started.elapsed()));
+        if !std::ptr::eq(pixels.as_ptr(), Arc::as_ptr(&stored)) {
+            return None;
+        }
+        *room -= bytes;
+        Some(Prefix {
+            job,
+            comp: ctx.comp_id,
+            snapshot: Arc::downgrade(snapshot),
+            layer: Arc::downgrade(owner),
+            solid,
+            scale: self.opts.scale.to_bits(),
+            draft,
+            motion_blur: self.opts.motion_blur,
+            pipe: self.pipe.key(),
+            first,
+            key,
+            pixels,
+        })
+    }
+
+    pub(crate) fn planned_input(&self, ctx: &EvalCtx, layer: &Layer) -> Option<(Arc<Buf>, usize)> {
+        let prefixes = self.effect_plan?.prepared.get()?;
+        let p = prefixes.iter().find(|p| std::ptr::eq(p.layer.as_ptr(), layer))?;
+        if self.job != Some(p.job)
+            || ctx.comp_id != p.comp
+            || !std::ptr::eq(p.snapshot.as_ptr(), ctx.comp)
+            || !std::ptr::eq(self.project, ctx.project)
+            || self.opts.scale.to_bits() != p.scale
+            || self.opts.draft != p.draft
+            || self.opts.motion_blur != p.motion_blur
+            || self.pipe.key() != p.pipe
+            || !self.independent_2d(ctx, layer)
+            || !self.prefix_available()
+        {
+            return None;
+        }
+        // Solids live outside the copy-on-write composition snapshot.
+        if let LayerSource::Solid { item } = layer.source {
+            let ItemKind::Solid(s) = &self.project.item(item)?.kind else { return None };
+            if p.solid.as_ref() != Some(s) {
+                return None;
+            }
+        }
+        let (buf, _) = self.cache?.kept(p.key, true)?;
+        std::ptr::eq(p.pixels.as_ptr(), Arc::as_ptr(&buf)).then_some((buf, p.first))
+    }
+}
