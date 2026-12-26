@@ -46,6 +46,23 @@ impl Picture for Crop<'_> {
     }
 }
 
+/// Keep the crop filter in premultiplied space. Source::pixel applies the
+/// requested channel policy only after coverage and colour are resampled.
+pub(crate) struct Filtered<'a> {
+    pub plan: effectcraft_raster::BicubicCrop<'a>,
+    pub visible: (u32, u32),
+}
+
+impl Picture for Filtered<'_> {
+    #[inline]
+    fn read(&self, x: usize, y: usize) -> Option<[f32; 4]> {
+        if x >= self.visible.0 as usize || y >= self.visible.1 as usize {
+            return None;
+        }
+        Some(if self.plan.active_columns(y).contains(&x) { self.plan.sample(x, y) } else { [0.0; 4] })
+    }
+}
+
 /// Clamp to 0..=1, mapping NaN to 0 (`f32::clamp` passes NaN through) so a NaN render
 /// sample is black or transparent, as on the 8-bit path.
 #[inline]

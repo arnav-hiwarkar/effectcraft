@@ -2,12 +2,14 @@
 //! output coordinates and must never participate in field selection.
 
 use craft_video::prores::ChromaFormat;
-use effectcraft_project::render_queue::{Channels, OutputFormat, Resize};
+use effectcraft_project::render_queue::{Channels, OutputFormat, Resize, ResizeQuality};
 use effectcraft_raster::yuv::{Codes420, Frame420, Planes};
 use std::sync::Arc;
 
 use super::{BitDepth, Comp, Cx, Image, Input, Pixels, PxRect, Stage};
-use crate::deep::{Crop, Source};
+use crate::deep::{Crop, Filtered, Source};
+
+type Edges = (i32, i32, i32, i32);
 
 #[derive(Clone, Copy)]
 pub(super) struct Window {
@@ -65,7 +67,7 @@ impl Window {
 
     // The renderer already removed all positive edges. Reconstruct only
     // the transparent margins for the filter, in compact image space.
-    fn margins(self, img: &Image) -> (i32, i32, i32, i32) {
+    fn margins(self, img: &Image) -> Edges {
         let (left, top) = self.origin();
         let right = img.width as i32 - left - self.size.0 as i32;
         let bottom = img.height as i32 - top - self.size.1 as i32;
@@ -90,6 +92,22 @@ impl Window {
 }
 
 impl Cx<'_> {
+    fn deep_geometry(&self, comp: &Comp, img: &Image, window: Option<Window>) -> (Edges, (u32, u32)) {
+        if let Some(window) = window {
+            (window.margins(img), self.visible_size(comp))
+        } else {
+            let scale = self.output_scale();
+            (self.output.crop.edges(img.width, img.height, scale), self.output.frame_size(img.width, img.height, scale))
+        }
+    }
+
+    fn staged_crop(&self, img: Image, window: Option<Window>, visible: (u32, u32)) -> Image {
+        match window {
+            Some(window) => self.resize_cropped(window.finish(img), visible.0, visible.1),
+            None => self.crop_resize(img),
+        }
+    }
+
     /// Count successful plane writes, never requests, holds or a failed plan.
     pub(super) fn note_deep_crop(&self) {
         if self.output.crop.enabled {
@@ -110,20 +128,12 @@ impl Cx<'_> {
     pub(super) fn cropped_mattes(&self, comp: &Comp, ks: Vec<u64>, coded: (u32, u32), share_with_gop: bool) -> Vec<Pixels> {
         let draw = |k, on| {
             let (img, window) = effectcraft_render::passes::block_on(self.render_window(comp, k, on));
-            let (edges, visible) = if let Some(window) = window {
-                (window.margins(&img), self.visible_size(comp))
-            } else {
-                let scale = self.output_scale();
-                (self.output.crop.edges(img.width, img.height, scale), self.output.frame_size(img.width, img.height, scale))
-            };
+            let (edges, visible) = self.deep_geometry(comp, &img, window);
             if let Some(p) = crate::deep::sink::matte(&img, self.output.resize, edges, visible, coded) {
                 self.note_deep_crop();
                 return if share_with_gop { Pixels::Hevc10(Arc::new(p)) } else { Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p)) };
             }
-            let img = match window {
-                Some(window) => self.resize_cropped(window.finish(img), visible.0, visible.1),
-                None => self.crop_resize(img),
-            };
+            let img = self.staged_crop(img, window, visible);
             Input::Main10 { share_with_gop }.pack(self, comp, &img, Channels::Alpha, coded.0, coded.1)
         };
         self.timed(Stage::Render, || {
@@ -136,7 +146,7 @@ impl Cx<'_> {
         (self.cpu_sink || self.deep_crop_sink)
             && self.output.format == OutputFormat::ProRes
             && self.output.crop.enabled
-            && !self.output.resize.enabled
+            && (!self.output.resize.enabled || self.output.resize.quality == ResizeQuality::High)
             && self.project.settings.bit_depth != BitDepth::Bpc8
             && self.frame_times.is_none()
             && !self.deferred()
@@ -148,22 +158,22 @@ impl Cx<'_> {
     pub(super) fn cropped_masters(&self, comp: &Comp, ks: Vec<u64>, (channels, w, h): (Channels, u32, u32), chroma: ChromaFormat) -> Vec<Pixels> {
         let draw = |k, on| {
             let (img, window) = effectcraft_render::passes::block_on(self.render_window(comp, k, on));
-            let (origin, visible) = match window {
-                Some(window) => (window.origin(), window.size),
-                None => {
-                    // A full draw can include adjustments, effects and footage.
-                    // Crop only after the renderer has resolved those inputs.
-                    let scale = self.output_scale();
-                    let (top, left, _, _) = self.output.crop.edges(img.width, img.height, scale);
-                    ((left, top), self.output.frame_size(img.width, img.height, scale))
-                }
-            };
-            if origin == (0, 0) && visible == (img.width, img.height) {
+            let (edges, visible) = self.deep_geometry(comp, &img, window);
+            let (top, left, _, _) = edges;
+            let (mode, bg) = (self.output.alpha_mode, comp.background);
+            let frame = if visible != super::crop_extent(&img, edges) {
+                let Some(plan) = super::cropped_bicubic(&img, edges, visible) else {
+                    let staged = self.staged_crop(img, window, visible);
+                    return Input::ProRes(chroma).pack(self, comp, &staged, channels, w, h);
+                };
+                let filtered = Filtered { plan, visible };
+                Source { img: &filtered, channels, mode, bg }.prores(w, h, chroma)
+            } else if (left, top) == (0, 0) && visible == (img.width, img.height) {
                 return Input::ProRes(chroma).pack(self, comp, &img, channels, w, h);
-            }
-            let crop = Crop { img: &img, origin, visible };
-            let source = Source { img: &crop, channels, mode: self.output.alpha_mode, bg: comp.background };
-            let frame = source.prores(w, h, chroma);
+            } else {
+                let crop = Crop { img: &img, origin: (left, top), visible };
+                Source { img: &crop, channels, mode, bg }.prores(w, h, chroma)
+            };
             if frame.is_ok() {
                 self.note_deep_crop();
             }

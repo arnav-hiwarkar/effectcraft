@@ -493,3 +493,43 @@ fn cropped_main10_mattes_preserve_reordered_fields_and_never_flatten_over_the_ba
         }
     }
 }
+
+#[test]
+fn filtered_master_keeps_the_channel_boundary_after_the_last_tap() {
+    use craft_video::prores::ChromaFormat::{Yuv422, Yuv444};
+    use std::sync::atomic::Ordering;
+
+    let (mut project, id) = graded_artwork("ec.stylize.glow", false);
+    project.settings.bit_depth = BitDepth::Bpc32;
+    let settings = RenderSettings { field_render: FieldRender::UpperFirst, ..Default::default() };
+    let crop = Crop { enabled: true, top: 13, left: -1, bottom: 39, right: 55, ..Default::default() };
+    let high = Resize { enabled: true, width: 35, height: 19, lock_aspect: false, quality: ResizeQuality::High };
+    for (channels, alpha_mode, grid) in [
+        (Channels::Rgba, AlphaMode::Straight, Yuv444),
+        (Channels::Rgba, AlphaMode::Premultiplied, Yuv444),
+        (Channels::Rgb, AlphaMode::Straight, Yuv422),
+        (Channels::Alpha, AlphaMode::Straight, Yuv422),
+    ] {
+        for (resize, fused) in [(high, true), (Resize { width: 7, height: 5, ..high }, false)] {
+            let output = OutputModule { crop, channels, alpha_mode, resize, ..OutputModule::for_format(OutputFormat::ProRes) };
+            let job = job(&project, id, &settings, &output);
+            let mut full = Cx::new(&job);
+            full.clip_crop = false;
+            let comp = full.comp().unwrap();
+            let (w, h) = output.output_size(comp, &settings);
+            let staged = full.ladder_source(comp, 3).unwrap();
+            let image = full.resize_cropped(staged, w, h);
+            let input = Input::ProRes(grid);
+            let Pixels::ProRes(Ok(expected)) = input.pack(&full, comp, &image, channels, w, h) else { panic!("staged master") };
+            for clip in [false, true] {
+                let mut direct = Cx::new(&job);
+                direct.deep_crop_sink = true;
+                direct.clip_crop = clip;
+                let frames = block_on(direct.movie_frames(direct.comp().unwrap(), vec![3], &Held::new(), (channels, w, h), input));
+                let Pixels::ProRes(Ok(actual)) = frames[0].as_ref() else { panic!("missing master") };
+                assert_eq!(direct.deep_crop_pictures.load(Ordering::Relaxed) != 0, fused);
+                assert_eq!((&actual.y, &actual.cb, &actual.cr, &actual.alpha), (&expected.y, &expected.cb, &expected.cr, &expected.alpha));
+            }
+        }
+    }
+}
