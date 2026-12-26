@@ -1247,6 +1247,7 @@ impl<'a> Cx<'a> {
         // (a read that fails unnoticed may make a picture a one-off)
         r.job = self.job.options.strict_footage.then_some(self.number);
         if on == crate::JobRenderer::Cpu {
+            r.generated_nested_job = (!self.job.options.strict_footage).then_some(self.number);
             r.effect_plan = self.effect_plan.as_ref();
         }
         r.object_matte_warning = self.job.options.object_matte_warning.or(Some(&self.object_matte_warning));
@@ -6080,6 +6081,60 @@ mod tests {
         drop(live);
         assert_eq!(cx.frame(comp, 0).data, expected.data);
         assert!(stats().misses > before.misses, "a cold frame renders normally");
+    }
+
+    #[test]
+    fn allow_missing_reuses_only_generated_precomps() {
+        use effectcraft_color::Label;
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+        use effectcraft_project::{Footage, FootageKind, ItemKind, LayerSource, Solid, build};
+        use effectcraft_render::NoFootage;
+        use effectcraft_time::FrameRate;
+
+        for external in [false, true] {
+            let mut p = Project::default();
+            let rate = FrameRate::FPS_25;
+            let mut inner = Comp::new(65, 49, rate, Tick::from_seconds_f64(1.0));
+            let solid = Solid { color: [1.0, 0.0, 0.0], width: 16, height: 16, pixel_aspect: 1.0 };
+            let item = p.add_item("Dot", Label::Red, None, ItemKind::Solid(solid));
+            let dot = build::layer(&mut p, &inner, "Dot", LayerSource::Solid { item }, (16, 16), None);
+            inner.layers.push(dot);
+            if external {
+                let f = Footage { path: "missing.png".into(), kind: FootageKind::Still, width: 16, height: 16, has_video: true, ..Default::default() };
+                let item = p.add_item("File", Label::Red, None, ItemKind::Footage(f));
+                let mut file = build::layer(&mut p, &inner, "File", LayerSource::Footage { item }, (16, 16), None);
+                file.switches.video = false;
+                inner.layers.push(file);
+            }
+            let item = p.add_item("Card", Label::Sandstone, None, ItemKind::Comp(inner.into()));
+            let mut outer = Comp::new(65, 49, rate, Tick::from_seconds_f64(1.0));
+            let card = build::layer(&mut p, &outer, "Card", LayerSource::Comp { item }, (65, 49), None);
+            outer.layers.push(card);
+            let id = p.add_item("Outer", Label::Sandstone, None, ItemKind::Comp(outer.into()));
+            let job = Job {
+                project: &p,
+                footage: &NoFootage,
+                expr: None,
+                accel: None,
+                comp: id,
+                settings: &RenderSettings::default(),
+                output: &OutputModule::for_format(OutputFormat::PngSequence),
+                path: "/c/f_[#####].png",
+                sink: None,
+                nested_switches: true,
+                options: crate::JobOptions { strict_footage: false, ..Default::default() },
+            };
+            let cx = Cx::new(&job);
+            let r = cx.renderer_on(crate::JobRenderer::Cpu);
+            let ctx = r.eval_ctx(id, Tick::ZERO).unwrap();
+            let layer = &ctx.comp.layers[0];
+            let first = r.content_buf(&ctx, layer).unwrap();
+            let next = r.content_buf(&ctx.at(rate.tick_of(1)), layer).unwrap();
+            assert_eq!(Arc::ptr_eq(&first, &next), !external);
+            let mut cold = cx.renderer_on(crate::JobRenderer::Cpu);
+            cold.cache = None;
+            assert_eq!(r.comp_frame(id, rate.tick_of(1)).data, cold.comp_frame(id, rate.tick_of(1)).data);
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use effectcraft_effects::Buf;
-use effectcraft_project::{FrameBlend, GroupKind, ItemId, Layer, LayerId, LayerSource, Quality};
+use effectcraft_project::{FrameBlend, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, Quality};
 use effectcraft_time::Tick;
 
 use super::held::may_read_time;
@@ -87,6 +87,39 @@ impl<'a> Renderer<'a> {
 }
 
 impl Renderer<'_> {
+    // A tolerated read failure must be retried. Inspect even hidden children:
+    // a remap, shutter or Echo tap can expose a different set of layers.
+    // Keep this bounded and reject further nesting rather than walking a graph.
+    fn generated_nested(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
+        let LayerSource::Comp { item } = layer.source else { return false };
+        let Some(c) = self.project.comp(item) else { return false };
+        let local = |l: &Layer| {
+            !l.is_3d()
+                && !l.switches.collapse
+                && !l.switches.adjustment
+                && l.layer_styles().is_none()
+                && !l.props.any_prop(&mut |p| p.has_expression())
+                && l.effects().is_none_or(|fx| {
+                    fx.groups().all(|g| {
+                        matches!(&g.kind, GroupKind::Effect { effect } if matches!(effect.as_str(), "ec.blur.gaussian" | "ec.blur.fastbox" | "ec.time.echo"))
+                    })
+                })
+        };
+        self.independent_2d(ctx, layer)
+            && c.essential.is_none()
+            && c.layers.len() <= 128
+            && self.project.item(item).is_some_and(|i| i.proxy.is_none())
+            && local(layer)
+            && c.layers.iter().all(|l| {
+                local(l)
+                    && match l.source {
+                        LayerSource::Solid { item } => self.project.item(item).is_some_and(|i| i.proxy.is_none() && matches!(i.kind, ItemKind::Solid(_))),
+                        LayerSource::Shape | LayerSource::Null => true,
+                        _ => false,
+                    }
+            })
+    }
+
     /// The key of the picture precomp layer `layer` takes from its comp, whether or not it is
     /// worth keeping. `None`: not known, or an accelerator draws nested comps its own way.
     fn nested_picture(&self, ctx: &EvalCtx, layer: &Layer) -> Option<u64> {
@@ -96,7 +129,10 @@ impl Renderer<'_> {
     // Only compact inputs and processed remaps can retain a blended result.
     // Other users (including direct placement) require a single picture.
     fn picture_key(&self, ctx: &EvalCtx, layer: &Layer, usage: PictureUse) -> Option<u64> {
-        let job = self.job?;
+        let job = self.job.or_else(|| {
+            let job = self.generated_nested_job?;
+            self.generated_nested(ctx, layer).then_some(job)
+        })?;
         if self.cache.is_none() || self.active_accel().is_some() || layer.props.get("timeRemap").is_some_and(|p| p.has_expression()) {
             return None;
         }
@@ -142,7 +178,9 @@ impl Renderer<'_> {
         let key = self.nested_picture(ctx, layer)?;
         let time = ctx.nested_time(layer);
         let twin = |l: &&Layer| l.id != layer.id && l.source == layer.source && l.is_active_at(ctx.time);
-        let twins = ctx.comp.layers.iter().filter(twin).take(MAX_TWINS).filter(|l| ctx.nested_time(l) == time);
+        let twins = ctx.comp.layers.iter().filter(twin).take(MAX_TWINS).filter(|l| {
+            (self.job.is_some() || !l.props.get("timeRemap").is_some_and(|p| p.has_expression())) && ctx.nested_time(l) == time
+        });
         let again = reads_other_times(layer, None)
             || self.stays(ctx, layer, key, |at| self.nested_picture(at, layer))
             || twins.into_iter().any(|l| self.nested_picture(ctx, l) == Some(key));
@@ -173,7 +211,7 @@ impl Renderer<'_> {
         if let Some(key) = self.nested_content_key(ctx, layer) {
             return Some(key);
         }
-        self.job?;
+        self.job.or(self.generated_nested_job)?;
         if !matches!(layer.source, LayerSource::Comp { .. })
             || !layer.switches.effects
             || layer.switches.collapse

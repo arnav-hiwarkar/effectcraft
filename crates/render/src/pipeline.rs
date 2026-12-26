@@ -356,6 +356,7 @@ impl<'a> Renderer<'a> {
             part: None,
             compact: None,
             job: None,
+            generated_nested_job: None,
             effect_plan: None,
             depth: 0,
             pipe: color::Pipe::of(&project.settings),
@@ -2492,7 +2493,7 @@ impl<'a> Renderer<'a> {
                 return Some(out);
             }
             // (the picture a layer that holds still is made of is not wanted again)
-            let source = if nested.is_some() { Renderer { job: None, part: None, ..*r } } else { Renderer { ..*r } };
+            let source = if nested.is_some() { Renderer { job: None, generated_nested_job: None, part: None, ..*r } } else { Renderer { ..*r } };
             let source = Renderer { compact: r.compact_for(ctx, layer), ..source };
             let mut buf = source.effect_source(ctx, layer)?;
             if r.trims(ctx, layer) {
