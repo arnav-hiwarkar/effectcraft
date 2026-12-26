@@ -1245,10 +1245,9 @@ impl<'a> Cx<'a> {
     /// Output frames `ks` as an encoder's 4:2:0 planes: the accelerator's ([`Cx::start_yuv420`])
     /// where it can, otherwise `fallback` of the frame rendered as usual. `fallback` (the
     /// conversion to 4:2:0) runs as part of rendering the frame, so no more than the frames being
-    /// rendered are held as RGBA. A job that measures its compositor ([`Cx::probe`]) times the
-    /// CPU's frames with their conversion when the accelerator's planes included theirs (#3725);
-    /// when it gave none, both would pay for the same conversion, which would only hide which
-    /// compositor is faster.
+    /// rendered are held as RGBA, and a job that measures its compositor ([`Cx::probe`]) times the
+    /// CPU's frames with their conversion, as the accelerator's planes already include theirs
+    /// (#3725).
     pub(crate) fn yuv420_frames<T: Send>(
         &self,
         comp: &Comp,
@@ -1262,23 +1261,14 @@ impl<'a> Cx<'a> {
         let t = Instant::now();
         self.draw_nested(comp, &ks);
         let start = |k, on| (Instant::now(), self.start_yuv420(comp, k, size, to, on));
-        let gave_planes = std::sync::atomic::AtomicBool::new(false);
         let finish = |k, on, (t0, started): (Instant, Option<Pending420>)| match started.and_then(|p| self.finish_yuv420(k, size, to, t0, p)) {
-            Some(p) => {
-                gave_planes.store(true, std::sync::atomic::Ordering::Relaxed);
-                Ok(planes(p))
-            }
-            None => {
-                let img = self.frame_on(comp, k, on);
-                let measuring = self.choice().is_none();
-                if measuring && !gave_planes.load(std::sync::atomic::Ordering::Relaxed) { Err(img) } else { Ok(fallback(k, img)) }
-            }
+            Some(p) => planes(p),
+            None => fallback(k, self.frame_on(comp, k, on)),
         };
-        let convert = |k, frame: Result<T, Image>| frame.unwrap_or_else(|img| fallback(k, img));
         let out = self.render_frames_by(
             ks,
             |k, on| finish(k, on, start(k, on)),
-            convert,
+            |_, frame| frame,
             |mut ks, on, whole| {
                 let ahead = || self.frame_times.is_none() && self.takes_planes(comp, size) && self.room_ahead(size, to);
                 if !ahead() {
@@ -1299,7 +1289,7 @@ impl<'a> Cx<'a> {
                 // the device runs them in order. Only its planes are held twice.)
                 let mut wait = |(k, frame): (u64, (Instant, Option<Pending420>))| {
                     let t0 = frame.0;
-                    out.push(convert(k, finish(k, on, frame)));
+                    out.push(finish(k, on, frame));
                     t0.elapsed() > AHEAD_MAX_FRAME
                 };
                 let mut pending = None;
@@ -1334,8 +1324,9 @@ impl<'a> Cx<'a> {
     fn room_ahead(&self, (w, h): (u32, u32), to: Yuv420) -> bool {
         let caps = self.inflight();
         let sample = if to.codes == Codes420::Ten { 2 } else { 1 };
-        // (more than the planes' 1.5 samples a pixel; the device pads the rows)
-        let planes = 2 * 2 * sample * u64::from(w).next_multiple_of(8) * u64::from(h.next_multiple_of(2));
+        // (two frames' buffers, in case the peak was sampled without the first one's; the device pads
+        // the rows)
+        let planes = 2 * 2 * 2 * sample * u64::from(w).next_multiple_of(8) * u64::from(h.next_multiple_of(2));
         caps.gpu == Some(1)
             && caps.cpu.is_none_or(|n| n > 1)
             && self
@@ -2270,21 +2261,6 @@ mod tests {
         // Every frame is encoded once: the CPU's measured frames are dropped, the GPU's kept.
         assert_eq!(out.len(), 12);
         assert!(out.iter().all(|planes| *planes), "{out:?}");
-    }
-
-    /// An accelerator that gives no planes leaves the conversion to the CPU whichever compositor
-    /// renders: timing it with both would hide a clearly faster CPU behind Auto's margin.
-    #[test]
-    fn auto_leaves_out_a_conversion_both_compositors_need() {
-        if overridden(&[RENDERER_ENV]) {
-            return;
-        }
-        let timed = AtomicUsize::new(0);
-        let (_, out) = measured_h264(&NoAccel, |cx| {
-            timed.fetch_add(usize::from(cx.choice().is_none()), Ordering::SeqCst);
-        });
-        assert_eq!(timed.load(Ordering::SeqCst), 0, "frames converted while the compositors were timed");
-        assert_eq!(out, vec![false; 12]);
     }
 
     #[test]

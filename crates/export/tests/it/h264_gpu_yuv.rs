@@ -206,7 +206,8 @@ fn every_420_encoder_takes_the_accelerators_planes() {
         om
     };
     use {CodecProfile as P, OutputFormat as F, WebmVideoCodec as W};
-    // Enough threads for batches of more than two frames wherever the machine runs it.
+    // Enough threads for batches of more than two frames wherever the machine runs it, and the same
+    // WebM clusters for both files.
     let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
     for (name, om, codes) in [
         ("hevc8.mp4", of(F::Hevc, P::Main, W::Vp9, Channels::Rgb), Some(Codes420::Eight)),
@@ -221,7 +222,7 @@ fn every_420_encoder_takes_the_accelerators_planes() {
         p.comp_mut(cid).unwrap().width = side;
         let yuv = Fake::new(true, false, usize::MAX);
         let a = pool.install(|| run_as(&p, cid, Some(&yuv), &s, &om, &d.join(name)));
-        let c = run_as(&p, cid, None, &s, &om, &d.join(format!("cpu-{name}")));
+        let c = pool.install(|| run_as(&p, cid, None, &s, &om, &d.join(format!("cpu-{name}"))));
         assert!(a == c, "{name}: the files differ");
         assert_eq!(*yuv.asked.lock().unwrap(), codes.map(Yuv420::from), "{name}");
         assert_eq!(yuv.frame_ends.load(Ordering::SeqCst), 6, "{name}: every frame ends once");
