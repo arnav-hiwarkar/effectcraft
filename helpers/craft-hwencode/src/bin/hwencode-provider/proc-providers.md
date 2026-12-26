@@ -149,7 +149,12 @@ It cannot establish the driver's internal queue depth. All opens and disposable 
 existing 15-second deadline. The live encoder still owes an IDR at movie zero.
 
 Read the optional `nvenc_trial` object in the provider's `encode.opened`
-response. The ordinary CLI summary does not expose this extension.
+response. The host matches it to the launch setting before accepting input.
+An ignored, unsolicited or different trial declines without charging a
+device crash. A legacy six-session lookahead cannot pass this check.
+The job description reports the requested experiment and its limited
+observation. The ordinary three-packet and reordered four-packet paths
+remain separate.
 The observation is limited to a repeatable response on probe input. The
 driver can still substitute another setting or behave differently later.
 Equal-length output can reject a real effect. Record refusals separately
