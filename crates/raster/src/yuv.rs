@@ -365,6 +365,25 @@ impl Yuv420 {
     }
 }
 
+// Probe the ends to reject busy runs cheaply. Acceptance requires identical
+// RGBA bits throughout and, for deep renders, identical bytes at both ends
+// of the monotone dither threshold range.
+#[inline]
+fn constant_over(row: &[crate::Px], bg: [f32; 3], dither: bool) -> bool {
+    let first = row[0];
+    if first != row[row.len() - 1] || (dither && !crate::uniform_dither_over(first, bg)) {
+        return false;
+    }
+    let bits = first.map(f32::to_bits);
+    let mut diff = 0;
+    for p in row {
+        for c in 0..4 {
+            diff |= bits[c] ^ p[c].to_bits();
+        }
+    }
+    diff == 0
+}
+
 fn over_pairs<T: Default + Copy + Send>(
     img: &crate::Image,
     bg: [f32; 3],
@@ -383,9 +402,20 @@ fn over_pairs<T: Default + Copy + Send>(
         let mut bytes = [0; 8 * RUN];
         for x in (0..w).step_by(RUN) {
             let len = RUN.min(w - x);
-            let rgba = &mut bytes[..4 * rows * len];
-            let visible = len.min(iw.saturating_sub(x));
-            for (dy, dst) in rgba.chunks_exact_mut(4 * len).enumerate() {
+            // Horizontal repetition only. The rows can have different luma.
+            // Keep mixed padding and incomplete right cells on the full path.
+            let repeat = len >= 2 * BLOCK
+                && len.is_multiple_of(2)
+                && x + len <= iw
+                && 2 * cy + rows <= img.height as usize
+                && (0..rows).all(|dy| {
+                    let start = (2 * cy + dy) * iw + x;
+                    constant_over(&img.data[start..start + len], bg, dither)
+                });
+            let take = if repeat { 2 } else { len };
+            let rgba = &mut bytes[..4 * rows * take];
+            let visible = take.min(iw.saturating_sub(x));
+            for (dy, dst) in rgba.chunks_exact_mut(4 * take).enumerate() {
                 let y = 2 * cy + dy;
                 if y >= img.height as usize || visible == 0 {
                     dst.fill(0);
@@ -403,9 +433,19 @@ fn over_pairs<T: Default + Copy + Send>(
                     crate::Pack::Over(bg).write(src, active);
                 }
             }
-            let end = (x + len).div_ceil(2);
+            let end = (x + take).div_ceil(2);
             let planes = [&mut ys[x..], &mut us[x / 2..end], &mut vs[x / 2..end]];
-            packed_rows(rgba.as_chunks::<4>().0, len, w, planes, &quantize);
+            packed_rows(rgba.as_chunks::<4>().0, take, w, planes, &quantize);
+            if repeat {
+                for row in ys.chunks_exact_mut(w) {
+                    let sample = row[x];
+                    row[x + 2..x + len].fill(sample);
+                }
+                for plane in [&mut *us, &mut *vs] {
+                    let sample = plane[x / 2];
+                    plane[end..(x + len) / 2].fill(sample);
+                }
+            }
         }
     });
     p
