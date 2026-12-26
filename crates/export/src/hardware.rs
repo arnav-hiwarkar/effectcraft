@@ -649,6 +649,11 @@ impl Samples {
         if n == 0 && !(key && frame == 0) {
             return Err(wrong("the movie must start with frame 0 as a key frame".into()));
         }
+        // A complete permutation at drain can still straddle a sync sample.
+        // Starting there would lose a picture or show one from the old group.
+        if key && (frame != n || self.whole_to != n) {
+            return Err(wrong("presentation order crosses a key frame".into()));
+        }
         while self.ahead.remove(&self.whole_to) {
             self.whole_to += 1;
         }
@@ -754,17 +759,32 @@ mod tests {
 
     /// H.264 samples `(pts, dts)` in frames, the first a key frame.
     fn check(reorder: u32, submitted: u64, times: &[(i64, i64)]) -> std::result::Result<Vec<i32>, String> {
+        check_keys(reorder, submitted, times, &[0])
+    }
+
+    fn check_keys(reorder: u32, submitted: u64, times: &[(i64, i64)], keys: &[usize]) -> std::result::Result<Vec<i32>, String> {
         let codec = HardwareCodec::H264;
         let r = HardwareRequest { codec, bit_depth: 8, quality: None, frames: 4, width: 64, height: 48, rate: [30_000, 1001], bitrate_kbps: 1000, keyint: 4, primaries: 1, transfer: 1, matrix: 1 };
         let mut s = Samples::new(&r, reorder);
         s.submitted = submitted;
         let packets = times.iter().enumerate().map(|(i, &(pts, dts))| {
-            let nal = if i == 0 { 0x65 } else { 0x41 };
-            HardwarePacket { data: sample(&[&[nal, 0x80, 1]]), pts: pts * 1001, dts: dts * 1001, key: i == 0 }
+            let key = keys.contains(&i);
+            let nal = if key { 0x65 } else { 0x41 };
+            HardwarePacket { data: sample(&[&[nal, 0x80, 1]]), pts: pts * 1001, dts: dts * 1001, key }
         });
         let out = s.check(packets.collect())?;
         s.complete()?;
         Ok(out.iter().map(|p| p.cto).collect())
+    }
+
+    #[test]
+    fn a_complete_permutation_cannot_cross_an_idr_even_when_the_idr_itself_is_on_time() {
+        let valid = [(0, -2), (2, -1), (1, 0), (3, 1), (4, 2)];
+        assert!(check_keys(2, 5, &valid, &[0, 3]).is_ok());
+        for pts in [[0, 1, 2, 4, 3], [0, 1, 4, 3, 2]] {
+            let times = std::array::from_fn::<_, 5, _>(|i| (pts[i], valid[i].1));
+            assert!(check_keys(2, 5, &times, &[0, 3]).unwrap_err().contains("crosses a key frame"));
+        }
     }
 
     #[test]
