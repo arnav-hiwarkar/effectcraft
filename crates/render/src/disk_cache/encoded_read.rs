@@ -2,6 +2,7 @@
 //! Only a fully verified unit may leave this module.
 
 use std::io::{BufReader, Read, Take};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{CHECKSUM_SEED, EncodedPacket, EncodedUnit, EntryFiles, FORMAT_ENCODED_FILES, Kind, MAGIC, checksum_extend, entry_files};
 
@@ -26,7 +27,7 @@ fn take<const N: usize>(reader: &mut impl Read) -> Option<[u8; N]> {
 
 /// The generic cache API accepts any nonempty unit. Export also knows the
 /// expected packet count, requires an initial sync sample and caps payloads.
-pub(super) fn packets(mut reader: impl Read, bytes: usize, limits: Option<(usize, usize)>) -> Option<EncodedUnit> {
+pub(super) fn packets(mut reader: impl Read, bytes: usize, limits: Option<(usize, usize)>, stop: Option<&AtomicBool>) -> Option<EncodedUnit> {
     let count = u32::from_le_bytes(take(&mut reader)?) as usize;
     let mut payload = bytes.checked_sub(4)?.checked_sub(count.checked_mul(13)?)?;
     if count == 0 || limits.is_some_and(|(n, cap)| count != n || payload > cap) {
@@ -46,8 +47,19 @@ pub(super) fn packets(mut reader: impl Read, bytes: usize, limits: Option<(usize
         let after = u32::from_le_bytes(take(&mut reader)?);
         let mut data = Vec::new();
         data.try_reserve_exact(len).ok()?;
-        data.resize(len, 0);
-        reader.read_exact(&mut data).ok()?;
+        if let Some(stop) = stop {
+            while data.len() < len {
+                if stop.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let from = data.len();
+                data.resize(len.min(from + (64 << 10)), 0);
+                reader.read_exact(&mut data[from..]).ok()?;
+            }
+        } else {
+            data.resize(len, 0);
+            reader.read_exact(&mut data).ok()?;
+        }
         packets.push(EncodedPacket { data, key, offset, after });
     }
     (payload == 0).then_some(EncodedUnit { packets })
@@ -65,7 +77,7 @@ pub(super) fn load(path: &std::path::Path, key: u128, max_file: u64, count: usiz
 }
 
 fn read(file: impl Read, len: usize, key: u128, count: usize, max_payload: usize) -> Option<(EncodedUnit, EntryFiles)> {
-    read_entry(file, len, key, count, entry_files::MAX_LIST_BYTES, |body, bytes| packets(body, bytes, Some((count, max_payload))))
+    read_entry(file, len, key, count, entry_files::MAX_LIST_BYTES, |body, bytes| packets(body, bytes, Some((count, max_payload)), None))
         .map(|(unit, files, _)| (unit, files))
 }
 

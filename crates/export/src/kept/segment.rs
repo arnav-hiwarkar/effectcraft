@@ -2,7 +2,7 @@
 //! dependencies. Keep each source snapshot until the job commits, even if
 //! another export replaces the cache entry under the same picture address.
 
-use super::{EncodedPacket, EncodedUnit, HistoryReader, Kept, MAX_FILE, MAX_PIECE, Ordering, Piece, Sources, Stream, history, lock};
+use super::{EncodedPacket, EncodedUnit, HistoryReader, Kept, MAX_FILE, MAX_PIECE, Ordering, Piece, Read, Sources, Stream, history, lock};
 
 /// Charge streamed lists by their serialized size and buffered ones by their
 /// entries and paths. Bound the number of snapshots separately.
@@ -83,12 +83,17 @@ impl Order {
         let place = usize::try_from(i as i64 + moved / *step).ok().and_then(|at| seen.get_mut(at));
         place.is_some_and(|seen| !std::mem::replace(seen, true))
     }
+
+    fn valid_packet(&mut self, i: usize, per_frame: usize, p: &EncodedPacket) -> bool {
+        let picture = i / per_frame;
+        p.key == (picture == 0) && self.takes(picture, p)
+    }
 }
 
 impl Stream<'_, '_> {
     /// No positive planner result is authority to replay. Effects can observe
     /// LUT stamps in the frame walk itself, including inside nested comps.
-    pub(super) fn segment(&self, piece: Piece) -> Option<Box<Segment>> {
+    pub(super) fn group_read(&self, piece: Piece) -> Option<Read> {
         let Piece::Kept { start, end, key } = piece else { return None };
         let frames = end.checked_sub(start)?;
         if self.capture_frames(start)? != frames || !self.cx.sound() || !self.kept.replay_valid_revision() {
@@ -98,12 +103,36 @@ impl Stream<'_, '_> {
         if self.cx.choice()?.renderer != plan.on || (plan.actions.is_none() && self.piece_key(start..end, &plan.frames, plan.on)? != key) {
             return None;
         }
+        let packets = usize::try_from(frames).ok()?.checked_mul(self.per_frame)?;
+        let bytes = self.kept.cache.encoded_bytes(key)?;
+        (bytes <= MAX_FILE || self.segment_spill()).then_some(Read { key, bytes, packets })
+    }
+
+    /// All samples are owned before submission, so validate them in one pass.
+    pub(super) fn buffered_group(&self, read: Read) -> Option<EncodedUnit> {
         let cache = self.kept.cache;
-        let count = usize::try_from(frames).ok()?.checked_mul(self.per_frame)?;
-        let bytes = cache.encoded_bytes(key)?;
+        let generation = cache.drop_generation();
+        if cache.is_dropping() {
+            return None;
+        }
+        let (unit, sources) = cache.read_group(read.key, read.bytes, read.packets, MAX_PIECE, self.cx.job.options.stop)?;
+        let mut order = Order::new(self.even, read.packets / self.per_frame)?;
+        if !unit.packets.iter().enumerate().all(|(i, p)| order.valid_packet(i, self.per_frame, p))
+            || cache.drop_generation() != generation
+            || cache.is_dropping()
+            || !self.kept.replay_valid_revision()
+        {
+            return None;
+        }
+        lock(&self.kept.segments).retain(sources)?;
+        Some(unit)
+    }
+
+    pub(super) fn segment(&self, Read { key, bytes, packets: count }: Read) -> Option<Box<Segment>> {
+        let cache = self.kept.cache;
         // Only one movie cursor advances at a time. Reserve its worst list
         // before submitting a packet and settle its charge on completion.
-        if (bytes > MAX_FILE && !self.segment_spill()) || !lock(&self.kept.segments).reserve(history::MAX_LIST as u64) {
+        if !lock(&self.kept.segments).reserve(history::MAX_LIST as u64) {
             return None;
         }
         // Avoid retaining snapshots of in-flight drop lists for every group.
@@ -120,36 +149,13 @@ impl Stream<'_, '_> {
 }
 
 impl Segment {
-    pub(super) fn large(&self) -> bool {
-        self.bytes > MAX_PIECE as u64
-    }
-
-    /// Small groups and WebM need an owned unit. Complete all validation
-    /// before handing anything to the muxer, so failure is an ordinary miss.
-    pub(super) fn buffered(self, kept: &Kept) -> Option<EncodedUnit> {
-        let mut packets = Vec::new();
-        packets.try_reserve_exact(self.count).ok()?;
-        let mut room = MAX_PIECE;
-        self.consume(kept, |_, p| {
-            room = room.checked_sub(p.data.len()).ok_or_else(|| crate::io("cached segment exceeds memory limit"))?;
-            let mut data = Vec::new();
-            data.try_reserve_exact(p.data.len()).map_err(crate::io)?;
-            data.extend_from_slice(&p.data);
-            packets.push(EncodedPacket { data, key: p.key, offset: p.offset, after: p.after });
-            Ok(())
-        })
-        .ok()?;
-        Some(EncodedUnit { packets })
-    }
-
     /// Direct MP4 replay has already committed to this group. Propagate any
     /// read, dependency or mux failure to the staged export without retry.
     fn consume(mut self, kept: &Kept, mut write: impl FnMut(u64, &EncodedPacket) -> crate::Result<()>) -> crate::Result<()> {
         let mut payload = 0u64;
         for i in 0..self.count {
             let p = self.cursor.packet().map_err(crate::io)?;
-            let picture = i / self.per_frame;
-            if p.key != (picture == 0) || !self.order.takes(picture, p) {
+            if !self.order.valid_packet(i, self.per_frame, p) {
                 return Err(crate::io("invalid closed group sample order"));
             }
             payload += p.data.len() as u64;
@@ -339,7 +345,7 @@ mod tests {
         with_stream(|stream, _| {
             capture(stream, Some(ReadFiles::default()));
             let mut runs = Runs::new(Some(stream), 5, 1);
-            runs.segment = Some(stream.segment(runs.pieces[0]).unwrap());
+            runs.segment = Some(stream.segment(stream.group_read(runs.pieces[0]).unwrap()).unwrap());
             assert!(runs.next(0).replay());
             let mut samples = Vec::new();
             for start in [0, 3] {
@@ -366,7 +372,7 @@ mod tests {
             let mut runs = Runs::new(Some(stream), 5, 1);
             // Drive the file path with a small real sealed entry, avoiding
             // the need for a 64 MiB test payload.
-            runs.segment = Some(stream.segment(runs.pieces[0]).unwrap());
+            runs.segment = Some(stream.segment(stream.group_read(runs.pieces[0]).unwrap()).unwrap());
             assert!(runs.next(0).replay());
             let mut written = Vec::new();
             let failure = runs.next(0).write_packets(|i, packet| {
