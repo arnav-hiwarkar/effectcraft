@@ -339,13 +339,16 @@ fn detached(job: &Job<'_>) -> bool {
 }
 
 fn generated_canvas(job: &Job<'_>, comp: &Comp) -> bool {
+    !job.output.resize.enabled && generated_source(job, comp)
+}
+
+fn generated_source(job: &Job<'_>, comp: &Comp) -> bool {
     let settings = job.settings;
     let color = &job.project.settings;
     let rate = comp.frame_rate;
     job.options.hardware.is_none()
         && job.project.item(job.comp).is_some_and(|i| i.proxy.is_none())
         && !job.output.crop.enabled
-        && !job.output.resize.enabled
         && job.output.channels == Channels::Rgb
         && !job.output.format.is_audio_only()
         && settings.quality == RenderQuality::Best
@@ -528,7 +531,23 @@ impl ExactBatch {
             return None;
         }
         let comp = job.project.comp(job.comp)?;
-        Self::classify(job, comp, movie_plan(job, comp)?, previous, frames, splice)
+        // Only complete equal canvases survive the same fixed output resize.
+        // Never scale an affine footprint, a hidden region or a splice proof.
+        let plan = if !splice && job.output.resize.enabled {
+            if cx.deferred()
+                || cx.frame_times.is_some()
+                || !(1..=MAX_LAYERS).contains(&comp.layers.len())
+                || job.project.settings.bit_depth != BitDepth::Bpc8
+                || !generated_source(job, comp)
+            {
+                return None;
+            }
+            let plan = ExportPlan::compile(job).ok()?;
+            (plan.render_depth() == BitDepth::Bpc8).then_some(plan)?
+        } else {
+            movie_plan(job, comp)?
+        };
+        Self::classify(job, comp, plan, previous, frames, splice)
     }
 
     fn classify(job: &Job<'_>, comp: &Comp, plan: ExportPlan<'_>, previous: Option<u64>, frames: &[u64], splice: bool) -> Option<Self> {
