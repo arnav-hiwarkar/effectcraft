@@ -2,7 +2,8 @@
 //! output coordinates and must never participate in field selection.
 
 use craft_video::prores::ChromaFormat;
-use effectcraft_project::render_queue::{Channels, OutputFormat};
+use effectcraft_project::render_queue::{Channels, OutputFormat, Resize};
+use effectcraft_raster::yuv::Planes;
 
 use super::{BitDepth, Comp, Cx, Image, Input, Pixels, PxRect, Stage};
 use crate::deep::{Crop, Source};
@@ -54,8 +55,16 @@ impl Window {
 
     /// Place the source directly in the visible grid. Chroma phase is
     /// anchored to the output, including an odd left or top pad.
-    pub(super) fn main10(self, img: &Image, bg: [f32; 3], coded: (u32, u32)) -> Option<effectcraft_raster::yuv::Planes<u16>> {
-        crate::deep::sink::unscaled(img, bg, self.origin(), self.size, coded)
+    pub(super) fn main10(self, img: &Image, bg: [f32; 3], resize: Resize, visible: (u32, u32), coded: (u32, u32)) -> Option<Planes<u16>> {
+        if visible == self.size {
+            return crate::deep::sink::unscaled(img, bg, self.origin(), self.size, coded);
+        }
+        // The renderer already removed all positive edges. Reconstruct only
+        // the transparent margins for the filter, in compact image space.
+        let (left, top) = self.origin();
+        let right = img.width as i32 - left - self.size.0 as i32;
+        let bottom = img.height as i32 - top - self.size.1 as i32;
+        crate::deep::sink::main10_region(img, bg, resize, (top, left, bottom, right), visible, coded)
     }
 
     pub(super) fn finish(self, img: Image) -> Image {

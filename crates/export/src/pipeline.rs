@@ -2042,13 +2042,17 @@ impl<'a> Cx<'a> {
         img
     }
 
+    /// Aspect lock uses the padded crop on the original render grid.
+    fn visible_size(&self, comp: &Comp) -> (u32, u32) {
+        let (w, h) = self.job.settings.output_size(comp);
+        self.job.output.frame_size(w, h, self.output_scale())
+    }
+
     /// Keep field weaving and dependency accounting common to both output paths.
     async fn render_sample(&self, comp: &Comp, i: u64, on: crate::JobRenderer) -> Sample {
         let (img, clipped) = self.render_region(comp, i, on).await;
         if clipped {
-            let (w, h) = self.job.settings.output_size(comp);
-            let visible = self.job.output.frame_size(w, h, self.output_scale());
-            Sample::Cropped { img, visible }
+            Sample::Cropped { img, visible: self.visible_size(comp) }
         } else {
             Sample::Full(img)
         }
@@ -2823,14 +2827,14 @@ impl<'a> Cx<'a> {
         let (w, h) = size;
         if on == crate::JobRenderer::Cpu
             && self.clip_crop
-            && !self.job.output.resize.enabled
+            && (!self.job.output.resize.enabled || self.job.output.resize.quality == ResizeQuality::High)
             && let Input::Main10 { share_with_gop } = input
         {
             let (img, window) = effectcraft_render::passes::block_on(self.render_window(comp, k, on));
             let Some(window) = window else { return Err(Sample::Full(img)) };
-            let Some(p) = window.main10(&img, comp.background, size) else {
-                let img = window.finish(img);
-                return Err(Sample::Cropped { visible: (img.width, img.height), img });
+            let visible = self.visible_size(comp);
+            let Some(p) = window.main10(&img, comp.background, self.job.output.resize, visible, size) else {
+                return Err(Sample::Cropped { visible, img: window.finish(img) });
             };
             return Ok(if share_with_gop { Pixels::Hevc10(Arc::new(p)) } else { Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p)) });
         }

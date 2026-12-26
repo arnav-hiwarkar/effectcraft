@@ -149,7 +149,7 @@ fn signed_deep_crop_weaves_source_rows_before_padding_and_packing() {
             let reference = input.pack(&full, comp, &expected, Channels::Rgb, cw, ch);
             let packed = clipped.cpu_sink_frames(comp, vec![3], (cw, ch), input);
             assert_eq!(packed[0].planes(10, cw, ch).unwrap(), reference.planes(10, cw, ch).unwrap(), "{edges:?}");
-            if !resize.enabled {
+            if !resize.enabled || resize.quality == ResizeQuality::High {
                 let shared = Input::Main10 { share_with_gop: true };
                 let Ok(Pixels::Hevc10(planes)) = clipped.cpu_sink_sample(comp, 3, crate::JobRenderer::Cpu, (cw, ch), shared) else {
                     panic!("clipped Main10 fell back to float placement {edges:?}");
@@ -230,7 +230,7 @@ fn odd_padding_keeps_hdr_and_tiny_alpha_until_background_composition() {
     let bg = [0.23, 0.67, 0.11];
     let source = Source { img: &reference, channels: Channels::Rgb, mode: AlphaMode::Straight, bg };
     for (w, h) in [(37usize, 21usize), (38, 22)] {
-        let actual = window.main10(&compact, bg, (w as u32, h as u32)).unwrap();
+        let actual = window.main10(&compact, bg, Resize::default(), (37, 21), (w as u32, h as u32)).unwrap();
         let chroma = w.div_ceil(2) * h.div_ceil(2);
         let (mut y, mut u, mut v) = (vec![0; w * h], vec![0; chroma], vec![0; chroma]);
         source.pack::<2, 2>(w, &mut y, &mut u, &mut v);
@@ -366,5 +366,39 @@ fn deep_master_crop_matches_materialized_fields_for_clipped_and_full_draws() {
             let Pixels::ProRes(Ok(actual)) = frames[0].as_ref() else { panic!("lost deep master") };
             assert_eq!((&actual.y, &actual.cb, &actual.cr, &actual.alpha), (&reference.y, &reference.cb, &reference.cr, &reference.alpha));
         }
+    }
+}
+
+#[test]
+fn signed_grade_filters_virtual_margins_and_preserves_the_box_fallback() {
+    let (mut project, id) = graded_artwork("ec.stylize.glow", false);
+    project.settings.bit_depth = BitDepth::Bpc32;
+    let settings = RenderSettings { field_render: FieldRender::UpperFirst, ..Default::default() };
+    let crop = Crop { enabled: true, top: -1, left: -1, bottom: 39, right: 54, ..Default::default() };
+    for (width, direct) in [(35, true), (9, false)] {
+        let resize = Resize { enabled: true, width, lock_aspect: true, quality: ResizeQuality::High, ..Default::default() };
+        let output = OutputModule { crop, resize, ..OutputModule::for_format(OutputFormat::Hevc) };
+        let job = job(&project, id, &settings, &output);
+        let mut full = Cx::new(&job);
+        full.clip_crop = false;
+        let mut clipped = Cx::new(&job);
+        clipped.clip_crop = true;
+        let comp = clipped.comp().unwrap();
+        let (w, h) = output.output_size(comp, &settings);
+        let visible = output.frame_size(comp.width, comp.height, 1.0);
+        let staged = full.ladder_source(full.comp().unwrap(), 3).unwrap();
+        let image = full.resize_cropped(staged, visible.0, visible.1);
+        let input = Input::Main10 { share_with_gop: false };
+        let expected = input.pack(&full, comp, &image, Channels::Rgb, w, h);
+        let actual = match clipped.cpu_sink_sample(comp, 3, crate::JobRenderer::Cpu, (w, h), input) {
+            Ok(pixels) if direct => pixels,
+            Err(sample @ Sample::Cropped { .. }) if !direct => {
+                let fallback = sample.finish(&clipped);
+                assert!(fallback == image);
+                input.pack(&clipped, comp, &fallback, Channels::Rgb, w, h)
+            }
+            _ => panic!("unexpected Main10 crop admission at {width}"),
+        };
+        assert_eq!(actual.planes(10, w, h).unwrap(), expected.planes(10, w, h).unwrap());
     }
 }
