@@ -10,19 +10,42 @@ from corpus_report import read, require
 EXPRESSION_SCENES = {"rig": (30, "expressions/50 tiles + motion blur"),
                      "rigkeys": (30, "control/50 keyed tiles + motion blur"),
                      "bounds4k": (30, "4k/expressions/text and shape bounds")}
-SCENES = EXPRESSION_SCENES | {"rigsharp": (30, "control/50 keyed tiles"),
-                              "rigmatte": (30, "alpha matte/50 keyed tiles"),
-                              "rigmattemb": (30, "alpha matte/50 keyed tiles + motion blur")}
-RIGS = ("rig", "rigkeys", "rigsharp", "rigmatte", "rigmattemb")
+MATTE_SCENES = {"rigsharp": (30, "control/50 keyed tiles"),
+                "rigmatte": (30, "alpha matte/50 keyed tiles"),
+                "rigmattemb": (30, "alpha matte/50 keyed tiles + motion blur")}
+ADJUSTMENTS = {"rigsmall": (30, "adjustment/5 small layers"),
+               "rigmasked": (30, "adjustment/5 masked layers"),
+               "rigunion": (30, "adjustment/1 layer with 5 masks")}
+SCENES = EXPRESSION_SCENES | MATTE_SCENES | ADJUSTMENTS
+RIGS = ("rig", "rigkeys", *MATTE_SCENES, *ADJUSTMENTS)
 MATTED = ("rigmatte", "rigmattemb")
 BLURRED = ("rig", "rigkeys", "rigmattemb")
 SAMPLES = (3, 9, 15, 27)
 TILE_ROWS = tuple(range(108, 1080, 216))
+PATCH_ROWS = tuple(y + dy for y in TILE_ROWS for dy in (-80, -64, 0, 64, 80))
+REVERSE = bytes(reversed(range(256)))
 TITLE_ROWS = range(930, 1271)
 
 
 def expression(layer, path, text):
     return "prop.setExpression", dict(layer=layer, path=path, expression=text)
+
+
+def adjustments(scene):
+    # Disjoint integer rectangles over an opaque background. A pointwise
+    # invert inside each region should be equivalent to inverting their union.
+    for row, y in enumerate(TILE_ROWS):
+        x = 192 * (2 * row + 1)
+        name = "Union" if scene == "rigunion" else f"Patch {row}"
+        if scene == "rigsmall":
+            yield "layer.newAdjustment", dict(name=name, width=192, height=144)
+            yield "prop.set", dict(layer=name, path="transform/position", value=[x + 96, y, 0])
+        elif scene != "rigunion" or row == 0:
+            yield "layer.newAdjustment", dict(name=name)
+        if scene != "rigunion" or row == 0:
+            yield "effect.apply", dict(layer=name, effect="ec.channel.invert")
+        if scene != "rigsmall":
+            yield "layer.addMask", dict(layer=name, shape="rect", rect=[x, y - 72, 192, 144], mode="Add")
 
 
 def rig(scene):
@@ -69,6 +92,8 @@ def rig(scene):
             commands.append(("layer.setSwitch", dict(layer=name, switch="motionBlur", value=scene in BLURRED)))
             if scene in MATTED:
                 commands.append(("layer.setTrackMatte", dict(layer="Fill " + name, matte=name, kind="alpha")))
+    if scene in ADJUSTMENTS:
+        commands.extend(adjustments(scene))
     return commands + [("comp.setSwitch", dict(switch="motionBlur", value=True))]
 
 
@@ -121,6 +146,24 @@ def verify_rig(scene, item):
                     fill["track_matte"] == {"layer": tile["id"], "kind": "Alpha"}, "wrong tile matte")
 
 
+def verify_adjustments(scene, item, items):
+    layers = [layer for layer in item["layers"] if layer["switches"]["adjustment"]]
+    count, masks = {"rigsmall": (5, 0), "rigmasked": (5, 1), "rigunion": (1, 5)}[scene]
+    size = (192, 144) if scene == "rigsmall" else (1920, 1080)
+    require(len(layers) == count, "wrong adjustment count")
+    for layer in layers:
+        source = items[str(layer["source"]["item"])]["kind"]
+        require((source["width"], source["height"]) == size, "wrong adjustment extent")
+        groups = {g["match"]: g for g in layer["props"]["children"]}
+        shapes = groups["masks"]["children"]
+        require(len(shapes) == masks and all(m["kind"]["mode"] == "Add" and not m["kind"]["inverted"]
+                                            for m in shapes), "wrong adjustment masks")
+        effect, = groups["effects"]["children"]
+        require(effect["kind"]["effect"] == "ec.channel.invert", "wrong adjustment effect")
+        require(layer["switches"]["video"] and layer["switches"]["effects"] and effect["enabled"],
+                "inactive adjustment")
+
+
 def generate(census, scene):
     plan = expected_plan(scene)
     commands = rig(scene) if scene in RIGS else bounds()
@@ -128,7 +171,8 @@ def generate(census, scene):
     args.write_text("".join(f"{cmd}\n{json.dumps(params)}\n" for cmd, params in commands))
     project = census.PROJ / f"{scene}.ecproj"
     census.invoke(census.BASE, "--empty", "run", "--args-file", args, "--save-as", project)
-    item, = [v["kind"] for v in read(project)["items"].values() if v["name"] == plan["comp"]]
+    items = read(project)["items"]
+    item, = [v["kind"] for v in items.values() if v["name"] == plan["comp"]]
     rate = item["frame_rate"]
     fps = Fraction(rate["num"], rate["den"])
     require([item["width"], item["height"]] == plan["requested"] and fps == Fraction(plan["fps"])
@@ -138,6 +182,8 @@ def generate(census, scene):
     require(actual == expected, "missing, disabled or misplaced expression")
     if scene in RIGS:
         verify_rig(scene, item)
+    if scene in ADJUSTMENTS:
+        verify_adjustments(scene, item, items)
     return plan
 
 
@@ -165,7 +211,22 @@ def layout(scene, frame, luma, width, rows=None):
     if scene in RIGS:
         delta, size = {3: (-32, 60), 9: (0, 90), 15: (32, 120), 27: (-32, 60)}[frame]
         for row, y in enumerate(TILE_ROWS):
-            cells = scan(y)
+            band = bytes(line(y))
+            if scene in ADJUSTMENTS:
+                # At ±64 no tile is present. Probe both sides of each
+                # 144px rectangle and reject an empty or leaking mask.
+                x = 192 * (2 * row + 1)
+                for dy in (-80, -64, 64, 80):
+                    expected = [(x, x + 192)] if abs(dy) < 72 else []
+                    actual = scan(y + dy)
+                    require(len(actual) == len(expected) and
+                            all(abs(a - b) < 6 for pair, target in zip(actual, expected)
+                                for a, b in zip(pair, target)),
+                            f"wrong adjustment coverage at frame {frame}, row {row}, offset {dy}")
+                # Restore only the threshold polarity for the moving tile
+                # check. Full movie equality uses the untouched decode.
+                band = band[:x] + band[x:x+192].translate(REVERSE) + band[x+192:]
+            cells = list(spans(band))
             require(len(cells) == 10, f"missing tiles at frame {frame}, row {row}")
             shift = delta * (-1 if row % 2 else 1)
             for col, (left, right) in enumerate(cells):
@@ -190,8 +251,14 @@ def layout(scene, frame, luma, width, rows=None):
     return plate[1] - plate[0]
 
 
+def sample_rows(scene):
+    if scene in ADJUSTMENTS:
+        return PATCH_ROWS
+    return TILE_ROWS if scene in RIGS else TITLE_ROWS
+
+
 def sampled_widths(scene, width, raw):
-    rows = TILE_ROWS if scene in RIGS else TITLE_ROWS
+    rows = sample_rows(scene)
     stride = width * len(rows)
     require(len(raw) == stride * len(SAMPLES), "wrong decoded layout byte count")
     data = memoryview(raw)
@@ -206,9 +273,10 @@ def read_layout(plan, movie):
     select = "+".join(f"eq(n,{frame})" for frame in SAMPLES)
     graph = f"[0:v:0]select='{select}',extractplanes=y,"
     if plan["scene"] in RIGS:
-        count = len(TILE_ROWS)
+        rows = sample_rows(plan["scene"])
+        count = len(rows)
         graph += f"split={count}" + "".join(f"[in{i}]" for i in range(count))
-        graph += "".join(f";[in{i}]crop=iw:1:0:{y}[row{i}]" for i, y in enumerate(TILE_ROWS))
+        graph += "".join(f";[in{i}]crop=iw:1:0:{y}[row{i}]" for i, y in enumerate(rows))
         graph += ";" + "".join(f"[row{i}]" for i in range(count)) + f"vstack=inputs={count}"
     else:
         graph += f"crop=iw:{len(TITLE_ROWS)}:0:{TITLE_ROWS.start}"

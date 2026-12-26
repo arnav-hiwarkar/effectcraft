@@ -295,6 +295,31 @@ class GateTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "wrong rig scale"):
             expression_scenes.layout("rig", 15, plane, 1920)
 
+    def test_adjustment_layout_rejects_missing_regions_spill_and_untouched_tiles(self):
+        rows = expression_scenes.PATCH_ROWS
+        packed = bytearray()
+        for row in range(5):
+            left = 192 + row * 384
+            mask = bytearray(1920)
+            mask[left:left + 192] = bytes([255]) * 192
+            tiles = bytearray(mask)
+            for col in range(10):
+                x = 96 + col * 192
+                tiles[x-45:x+45] = bytes([0 if left < x < left + 192 else 255]) * 90
+            packed.extend(bytes(1920) + mask + tiles + mask + bytes(1920))
+
+        def inspect(scene, data):
+            return expression_scenes.layout(scene, 9, data, 1920, rows)
+
+        for scene in expression_scenes.ADJUSTMENTS:
+            self.assertGreater(inspect(scene, packed), 0)
+            for y, x, length, value in ((604, 960, 192, 0), (620, 960, 192, 255), (540, 1011, 90, 255)):
+                broken = packed.copy()
+                start = rows.index(y) * 1920 + x
+                broken[start:start + length] = bytes([value]) * length
+                with self.assertRaises(ValueError):
+                    inspect(scene, broken)
+
     def test_packed_layout_matches_full_planes_and_refuses_wrong_rows(self):
         packed, expected = bytearray(), []
         for frame, shift, radius in ((3, -32, 30), (9, 0, 45), (15, 32, 60), (27, -32, 30)):
