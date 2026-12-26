@@ -187,9 +187,11 @@ fn pump(
             Event::Written(frame) => {
                 receipt.frames_written += 1;
                 receipt.input_bytes += (frame.y.len() + frame.u.len() + frame.v.len()) as u64;
-                // Owned callers supply a new allocation. Release the
-                // previous one before invoking their source again.
-                free.push_back(if receipt.ring.is_some() { frame } else { I420::default() });
+                // Only the completed pipe write returns ownership. The
+                // picture window still advances exclusively on packets.
+                if sent < request.frames {
+                    free.push_back(frame);
+                }
             }
             Event::InputClosed => {
                 if receipt.frames_written != request.frames {

@@ -193,11 +193,18 @@ impl Software {
         let mut packets = Vec::new();
         for i in 0..request.frames {
             // A bar that moves over grey: enough for predicted frames to hold something.
-            let mut y = vec![96; luma];
-            for row in y.chunks_exact_mut(request.width as usize) {
-                row[(i as usize * 4) % 48..][..8].fill(200);
-            }
-            stream.submit(I420 { pts: 0, y, u: vec![128; luma / 4], v: vec![128; luma / 4] }, limits).map_err(failed)?;
+            stream
+                .submit(limits, |frame| {
+                    frame.y.clear();
+                    frame.y.resize(luma, 96);
+                    for row in frame.y.chunks_exact_mut(request.width as usize) {
+                        row[(i as usize * 4) % 48..][..8].fill(200);
+                    }
+                    // Trial chroma is constant, even when a slot returns.
+                    frame.u.resize(luma / 4, 128);
+                    frame.v.resize(luma / 4, 128);
+                })
+                .map_err(failed)?;
             packets.extend(stream.ready().map_err(failed)?);
         }
         packets.extend(stream.finish(limits).map_err(failed)?);
@@ -394,6 +401,7 @@ impl Limits<'_> {
 /// around for an export, which gives frames and takes packets.
 struct Stream {
     frames: Option<SyncSender<I420>>,
+    idle: Receiver<I420>,
     packets: Receiver<Packet>,
     worker: Option<JoinHandle<io::Result<()>>>,
     cancel: Arc<AtomicBool>,
@@ -401,26 +409,35 @@ struct Stream {
 
 impl Stream {
     fn start(request: Request, program: PathBuf, sha256: [u8; 32]) -> io::Result<Self> {
-        // One frame waits while the adapter writes another. The adapter bounds what is in flight, so
-        // the packet queue holds no more than that.
-        let (frames, next) = sync_channel::<I420>(1);
+        // One producer slot plus the adapter's single writer slot. Both
+        // can be queued during startup. No extra storage for a blocked submit.
+        let (frames, next) = sync_channel::<I420>(2);
+        let (recycle, idle) = sync_channel(2);
+        recycle.try_send(I420::default()).map_err(|_| io::Error::other("could not seed input buffer"))?;
         let (done, packets) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&cancel);
         let worker = std::thread::Builder::new().name("software-encoder".into()).spawn(move || {
             let install = Install { executable: &program, expected_sha256: sha256 };
-            let source = |index: u32| loop {
-                match next.recv_timeout(POLL) {
-                    Ok(frame) => return Ok(I420 { pts: u64::from(index) * u64::from(request.fps_den), ..frame }),
-                    Err(RecvTimeoutError::Disconnected) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the export gave too few frames")),
-                    Err(RecvTimeoutError::Timeout) if cancelled.load(Ordering::Relaxed) => return Err(io::ErrorKind::Interrupted.into()),
-                    Err(RecvTimeoutError::Timeout) => {}
+            let source = |index: u32, previous: I420| {
+                // The producer already has one credit. Return another
+                // only if there is a subsequent picture to prepare.
+                if index + 1 < request.frames {
+                    recycle.try_send(previous).map_err(|_| io::Error::other("could not return software encoder input buffer"))?;
+                }
+                loop {
+                    match next.recv_timeout(POLL) {
+                        Ok(frame) => return Ok(I420 { pts: u64::from(index) * u64::from(request.fps_den), ..frame }),
+                        Err(RecvTimeoutError::Disconnected) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the export gave too few frames")),
+                        Err(RecvTimeoutError::Timeout) if cancelled.load(Ordering::Relaxed) => return Err(io::ErrorKind::Interrupted.into()),
+                        Err(RecvTimeoutError::Timeout) => {}
+                    }
                 }
             };
             let stage = |packet| done.send(packet).map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe));
-            effectcraft_software::encode(request, install, digest, &cancelled, source, stage).map(drop)
+            effectcraft_software::encode_recycling(request, install, digest, &cancelled, source, stage).map(drop)
         })?;
-        Ok(Self { frames: Some(frames), packets, worker: Some(worker), cancel })
+        Ok(Self { frames: Some(frames), idle, packets, worker: Some(worker), cancel })
     }
 
     /// Why the encoder takes no more frames.
@@ -428,16 +445,24 @@ impl Stream {
         self.end().err().unwrap_or_else(|| Failure::Io(io::Error::other("it ended early")))
     }
 
-    fn submit(&mut self, mut frame: I420, limits: Limits<'_>) -> Result<(), Failure> {
-        loop {
+    fn submit(&mut self, limits: Limits<'_>, fill: impl FnOnce(&mut I420)) -> Result<(), Failure> {
+        let Some(frames) = &self.frames else { return Err(Failure::Io(io::Error::other("a frame came after the last one"))) };
+        let mut frame = loop {
             limits.check()?;
-            let Some(frames) = &self.frames else { return Err(Failure::Io(io::Error::other("a frame came after the last one"))) };
-            match frames.try_send(frame) {
-                Ok(()) => return Ok(()),
-                Err(TrySendError::Disconnected(_)) => return Err(self.outcome()),
-                Err(TrySendError::Full(back)) => frame = back,
+            let wait = limits.by.map_or(POLL, |by| POLL.min(by.saturating_duration_since(Instant::now())));
+            match self.idle.recv_timeout(wait) {
+                Ok(frame) => break frame,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(self.outcome()),
             }
-            std::thread::sleep(Duration::from_millis(1));
+        };
+        limits.check()?;
+        fill(&mut frame);
+        limits.check()?;
+        match frames.try_send(frame) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Disconnected(_)) => Err(self.outcome()),
+            Err(TrySendError::Full(_)) => Err(Failure::Io(io::Error::other("software encoder input credit lost"))),
         }
     }
 
@@ -543,7 +568,12 @@ impl HardwareJob for Job<'_> {
     fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<(), ExportError> {
         self.usable()?;
         let limits = Limits { stop: self.stop, by: None };
-        Ok(self.stream.submit(I420 { pts: 0, y: y.to_vec(), u: u.to_vec(), v: v.to_vec() }, limits)?)
+        self.stream.submit(limits, |frame| {
+            y.clone_into(&mut frame.y);
+            u.clone_into(&mut frame.u);
+            v.clone_into(&mut frame.v);
+        })?;
+        Ok(())
     }
     fn take_packets(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
         self.usable()?;
@@ -571,6 +601,22 @@ mod tests {
     use craft_video::hevc;
 
     use super::*;
+
+    #[test]
+    fn a_blocked_producer_does_not_copy_after_cancellation_deadline_or_disconnect() {
+        let (frames, _next) = sync_channel(2);
+        let (recycle, idle) = sync_channel(2);
+        let (_done, packets) = channel();
+        let mut stream = Stream { frames: Some(frames), idle, packets, worker: None, cancel: Arc::new(AtomicBool::new(false)) };
+        let stopped = AtomicBool::new(true);
+        let limits = Limits { stop: Some(&stopped), by: None };
+        assert!(matches!(stream.submit(limits, |_| panic!("cancelled")), Err(Failure::Stopped)));
+        let late = Limits { stop: None, by: Some(Instant::now()) };
+        assert!(matches!(stream.submit(late, |_| panic!("expired")), Err(Failure::Late)));
+        drop(recycle);
+        let open = Limits { stop: None, by: None };
+        assert!(matches!(stream.submit(open, |_| panic!("disconnected")), Err(Failure::Io(_))));
+    }
 
     #[test]
     fn shared_input_requires_a_pin_and_preserves_the_av1_refusals() {
