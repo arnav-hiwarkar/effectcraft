@@ -10,7 +10,7 @@ use effectcraft_project::Comp;
 use effectcraft_project::render_queue::Channels;
 use effectcraft_time::Tick;
 
-use crate::encode::{Packet, VideoEncoder, encode_gop_frame};
+use crate::encode::{Packet, VideoEncoder, priors};
 use crate::kept::{Runs, Stream, StreamPlan};
 use crate::pipeline::{Beside, Stage};
 use crate::webm::cluster::{Packet as WebmPacket, write_cluster};
@@ -76,6 +76,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     // RGB, or the alpha matte alone (Channels: Alpha); AV1 in WebM carries no alpha track.
     let channels = if job.output.channels == Channels::Alpha { Channels::Alpha } else { Channels::Rgb };
     let input = gops.first().input(job.project.settings.bit_depth);
+    let producer = priors::Producer::new(job, comp, (w, h));
     let packed = gops.parallel() && job.gpu_gop_planes();
     let render = |ks| job.gop_frames(comp, ks, (channels, w, h), input, packed);
     let held = crate::pipeline::Held::new();
@@ -100,7 +101,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
             }
             st.advance(end - i)?;
         } else if parallel {
-            let packets = gops.batch(job, i..end, render, |enc, px, k| encode_gop_frame(enc, px, k), |n| st.advance(n)).await?;
+            let packets = gops.batch(job, i..end, render, |enc, px, k| priors::submit_av1_gop(producer.as_ref(), enc, px, k), |n| st.advance(n)).await?;
             for (k, ps) in (i..end).zip(packets) {
                 for p in ps {
                     keep(&stream, &p);
@@ -118,7 +119,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
             let encode = || -> Result<()> {
                 for (j, px) in ready.into_iter().enumerate() {
                     let k = i + j as u64;
-                    for p in job.timed(Stage::Encode, || venc.encode(&px, k))? {
+                    for p in job.timed(Stage::Encode, || priors::submit_av1(producer.as_ref(), venc, &px, k))? {
                         keep(&stream, &p);
                         blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, data: p.data });
                     }
