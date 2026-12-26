@@ -14,9 +14,9 @@ experiments opt-in. The numbers below count potential work, never wall time.
   retain. Slot numbers are local to one proof. An all-hit pass returns the
   original planes without calling the frame scheduler.
 * Also set `EFFECTCRAFT_SPLICE_REPLAY=1` for [closed-group replay](m5-loop.md).
-  On the exact-pose path compare against the last two **fresh** groups.
-  A mismatch becomes a new candidate. Compare every position in paired
-  chunks of up to 32, including the last partial chunk. A timeout or an
+  The integrated exact-pose path compares up to eight **fresh** groups.
+  A mismatch becomes a new candidate. Compare corresponding positions jointly
+  in batches of up to 64 samples, including the last partial chunk. A timeout or an
   unknown leaves the remainder fresh. In Intro, A, A, Pulse, A, Pulse
   the last Pulse starts at output group 5 and reads fresh group 2.
   Only the existing immediate Main HEVC constant-QP route with verified

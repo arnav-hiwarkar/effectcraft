@@ -141,9 +141,8 @@ pub(crate) fn image_period(job: &Cx<'_>, comp: &Comp, total: u64, mut room: usiz
     running(job).then_some(period)
 }
 
-/// Compare with the last two fresh groups. A moving intro need not repeat,
-/// and a one-group interruption can return to the preceding hold. Only a
-/// fresh group can be a source, so there are no chains of replay decisions.
+/// A loop can begin after an intro or return after an interruption. Only
+/// fresh groups can be sources, so there are no chains of replay decisions.
 fn certified_runs(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, mut room: usize) -> Option<Vec<Hit>> {
     let k = u64::from(keyint);
     if !job.exact_holds || k == 0 || k > MAX_SEED.min(total / 2) || total > MAX_FRAMES
@@ -156,44 +155,55 @@ fn certified_runs(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, mut room: 
     }
     let started = web_time::Instant::now();
     let mut hits = storage::<Hit>((total / k - 1) as usize, &mut room)?;
-    let mut pair = [0_u64; 64];
-    // Slot ids are local to one proof. Compare the two sides together,
-    // including a final short chunk when the interval exceeds 32.
-    let mut matches = |reference: u64, at: u64| -> Option<bool> {
-        for offset in (0..k).step_by(32) {
-            if !running(job) || started.elapsed() >= std::time::Duration::from_millis(50) {
-                return None;
-            }
-            let count = (k - offset).min(32) as usize;
-            for i in 0..count {
-                pair[i] = reference + offset + i as u64;
-                pair[count + i] = at + offset + i as u64;
-            }
-            let batch = crate::cert::ExactBatch::for_splice(job, &pair[..2 * count])?;
-            if batch.slots.len() != 2 * count || batch.slots[..count] != batch.slots[count..] {
-                return Some(false);
-            }
-        }
-        Some(true)
-    };
-    // Each pair is (output index for comparison, offset in fresh packets).
-    // A replay advances the former clock only.
-    let mut sources = [Some((0, 0)), None];
+    // Each entry names a timeline start and its absolute fresh packet offset.
+    // Eviction affects discovery only. It cannot invalidate an earlier hit.
+    let mut sources = [(0_u64, 0_usize); 8];
+    let mut used = 1;
     let mut captured = k as usize;
+    let mut indices = [0_u64; 64];
+    let expired = || !running(job) || started.elapsed() >= std::time::Duration::from_millis(50);
     'group: for group in 1..total / k {
         let at = group * k;
-        for (reference, source) in sources.into_iter().flatten() {
-            match matches(reference, at) {
-                Some(true) => {
-                    hits.push(Hit { at, source, captured });
-                    continue 'group;
-                }
-                Some(false) => {}
-                None => break 'group,
+        let mut candidates = sources;
+        let mut remaining = used;
+        let mut offset = 0;
+        while remaining > 0 && offset < k {
+            if expired() {
+                break 'group;
             }
+            // Slots are meaningful only inside one classification. Include
+            // the destination and every survivor together. As references
+            // drop out we can prove longer runs in the same scratch space.
+            let count = (indices.len() / (remaining + 1)).min((k - offset) as usize);
+            let frames = &mut indices[..count * (remaining + 1)];
+            for (row, chunk) in frames.chunks_exact_mut(count).enumerate() {
+                let start = if row == 0 { at } else { candidates[row - 1].0 };
+                for (i, frame) in chunk.iter_mut().enumerate() {
+                    *frame = start + offset + i as u64;
+                }
+            }
+            let Some(batch) = crate::cert::ExactBatch::for_splice(job, frames) else { break 'group };
+            if expired() || batch.slots.len() != frames.len() {
+                break 'group;
+            }
+            let (destination, references) = batch.slots.split_at(count);
+            remaining = 0;
+            for (i, slots) in references.chunks_exact(count).enumerate() {
+                if slots == destination {
+                    candidates[remaining] = candidates[i];
+                    remaining += 1;
+                }
+            }
+            offset += count as u64;
         }
-        sources = [Some((at, captured)), sources[0]];
-        captured += k as usize;
+        if remaining > 0 {
+            hits.push(Hit { at, source: candidates[0].1, captured });
+        } else {
+            sources.rotate_right(1);
+            sources[0] = (at, captured);
+            used = (used + 1).min(sources.len());
+            captured += k as usize;
+        }
     }
     (running(job) && !hits.is_empty()).then_some(hits)
 }
@@ -325,6 +335,52 @@ mod tests {
         let offsets: Vec<_> = hits.iter().map(|h| (h.at as usize, h.source, h.captured)).collect();
         let k = k as usize;
         assert_eq!(offsets, [(2 * k, k, 2 * k), (4 * k, k, 3 * k), (5 * k, 2 * k, 3 * k)]);
+    }
+
+    #[test]
+    fn a_returning_group_needs_every_sample_and_an_unexpired_fresh_source() {
+        let rate = FrameRate::FPS_25;
+        let mut project = Project::default();
+        let k = 17;
+        let total = 14 * k + 2;
+        let mut comp = Comp::new(32, 16, rate, rate.tick_of(total));
+        let mut layer = build::layer(&mut project, &comp, "Card", LayerSource::Shape, (32, 16), None);
+        let ids = &mut build::Ids(&mut project.next_id);
+        let contents = layer.props.sub_mut("contents").unwrap();
+        contents.children.push(build::shape_rect(ids, [13.0, 7.0], [0.0; 2], 0.0).into());
+        contents.children.push(build::shape_fill(ids, [1.0, 0.0, 0.0, 1.0]).into());
+        layer.props.prop_mut("transform/opacity").unwrap().keys = (0..total)
+            .map(|i| {
+                // All groups agree until the last sample. A is still
+                // available at group 8, but evicted after the fresh I.
+                let id = b"ABCDEFGHAIABIAZ"[(i / k) as usize] - b'A';
+                let opacity = if i % k == k - 1 { f64::from(id) * 10.0 } else { 100.0 };
+                Keyframe::new(rate.tick_of(i), Value::Scalar(opacity))
+            })
+            .collect();
+        comp.layers.push(layer);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let job = crate::Job {
+            project: &project,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &OutputModule::for_format(OutputFormat::Hevc),
+            path: "hold.mp4",
+            sink: None,
+            nested_switches: true,
+            options: crate::JobOptions { strict_footage: true, ..Default::default() },
+        };
+        let mut cx = Cx::new(&job);
+        cx.exact_holds = true;
+        let hits = plan(&cx, cx.comp().unwrap(), total as u64, k as u32, true, 1 << 20).unwrap();
+        let offsets: Vec<_> = hits.iter().map(|h| (h.at as usize, h.source, h.captured)).collect();
+        let k = k as usize;
+        // I evicts A. Re-encoding A evicts B. Final I and A must
+        // reference fresh offsets 8 and 9, never their output positions.
+        assert_eq!(offsets, [(8 * k, 0, 8 * k), (12 * k, 8 * k, 11 * k), (13 * k, 9 * k, 11 * k)]);
     }
 
     #[test]

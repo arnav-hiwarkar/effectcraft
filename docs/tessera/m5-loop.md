@@ -13,11 +13,23 @@ The existing solid dictionary retains its own restrictions. On a miss in
 eligibility, try a second rule when both EFFECTCRAFT_SPLICE_REPLAY=1 and
 EFFECTCRAFT_TESSERA_HOLDS=1 are set. Use only constant-QP, immediate,
 closed Main HEVC, native strict CPU rendering and exact pose dependencies.
-Pair each candidate sample with the corresponding sample of group zero in
-the same proof call. Local class numbers have no meaning across calls.
-The first mismatching or uncertain group and all subsequent frames return
-to fresh encoding, including a short tail. Limit proof effort by elapsed
-time between small calls and by frame count. A timeout grants no hit.
+Keep the eight most recent freshly encoded groups. Compare the destination
+with all surviving sources in one classification per chunk of at most 64
+samples total. Slot numbers are local to that call. Discard a source on
+the first disagreement. Only a complete agreement can replay packets.
+A miss enters the window with its absolute fresh packet offset. Hits
+advance output time only. A short tail stays fresh. An uncertain proof
+or the 50 ms planning limit ends discovery. The current classification
+may finish after that limit, in which case its result is discarded.
+
+For example, repeating A B C D twenty times could require four group
+encodes instead of eighty. This assumes aligned groups, identical inputs,
+enough packet memory and timely proofs. Retaining more source packets
+can exhaust the budget earlier, including in a sequence where a smaller
+window would have replayed a nearer match. Compare memory and time on
+unique motion, nearly equal groups, long intros and late interruptions.
+A plain audio-only layer can qualify when it has no visual dependencies.
+The destination audio encoder continues through each splice.
 
 A one-frame opacity pulse between matching endpoints must keep the group
 fresh. Audio is independent and advances on the destination timeline in
