@@ -821,16 +821,15 @@ pub fn draw_byte_pair<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, width: usi
     true
 }
 
-/// Composite deferred byte warps onto two already populated rows, starting
-/// at canvas row `top`. As for [`draw_byte_pair`], all warps must draw bytes
-/// and each row must span the original canvas width.
-pub fn draw_byte_pair_over<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, pair: &mut [[u8; 4]]) {
-    let width = pair.len() / 2;
-    if width == 0 || !pair.len().is_multiple_of(2) {
+/// Composite deferred byte warps onto populated rows starting at canvas
+/// row `top`. All warps must draw bytes and be planned for this width.
+pub fn draw_byte_band_over<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, width: usize, band: &mut [[u8; 4]]) {
+    if width == 0 || !band.len().is_multiple_of(width) {
         return;
     }
-    for warp in warps.iter().filter(|warp| warp.y.start < top.saturating_add(2) && top < warp.y.end) {
-        warp.band(top, pair, width);
+    let bottom = top.saturating_add(band.len() / width);
+    for warp in warps.iter().filter(|warp| warp.y.start < bottom && top < warp.y.end) {
+        warp.band(top, band, width);
     }
 }
 

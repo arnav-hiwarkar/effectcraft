@@ -65,7 +65,7 @@ impl ByteRows<'_> {
             let stride = 2 * w as usize;
             scratch.clear();
             scratch.extend_from_slice(&base[pair * stride..(pair + 1) * stride]);
-            effectcraft_raster::warp::draw_byte_pair_over(&self.canvas.waiting, 2 * pair, scratch);
+            effectcraft_raster::warp::draw_byte_band_over(&self.canvas.waiting, 2 * pair, w as usize, scratch);
         } else if !effectcraft_raster::warp::draw_byte_pair(&self.canvas.waiting, 2 * pair, w as usize, scratch) {
             return false;
         }
@@ -176,6 +176,26 @@ impl Canvas {
 
     /// The bytes of [`Canvas::finish_part`].
     pub fn pack_part(mut self, r: PxRect, to: Pack) -> Vec<u8> {
+        if let Some(base) = &self.shared
+            && self.waiting.iter().all(Warp::draws_bytes)
+            && r.within(self.width, self.height)
+            && r.x0 < r.x1
+        {
+            // Draw only dirty rows, retaining their original x coordinates
+            // for affine sampling. Convert just the span the encoder needs.
+            let stride = self.width as usize;
+            let width = (r.x1 - r.x0) as usize;
+            let mut part = vec![[0; 4]; width * (r.y1 - r.y0) as usize];
+            part.par_chunks_exact_mut(width).enumerate().for_each_init(Vec::new, |scratch, (i, dst)| {
+                let y = r.y0 as usize + i;
+                scratch.clear();
+                scratch.extend_from_slice(&base[y * stride..(y + 1) * stride]);
+                effectcraft_raster::warp::draw_byte_band_over(&self.waiting, y, stride, scratch);
+                dst.copy_from_slice(&scratch[r.x0 as usize..r.x1 as usize]);
+                to.convert(dst);
+            });
+            return part.into_flattened();
+        }
         self.draw_waiting(None);
         let Some(px) = self.px.take() else { return self.finish_part(r).packed(to) };
         let (from, width) = (self.width.max(1) as usize, (r.x1 - r.x0) as usize);
