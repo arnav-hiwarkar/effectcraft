@@ -50,6 +50,11 @@ const POINTWISE: &[&str] = &[
     "ec.color.vibrance",
 ];
 
+/// Does the effect make each pixel of that pixel alone?
+pub fn pointwise_effect(id: &str) -> bool {
+    POINTWISE.contains(&id)
+}
+
 /// Does the adjustment layer change each pixel by that pixel alone? (Not with expressions: each
 /// part of the picture would run them again, and they may keep state.)
 pub fn pointwise(layer: &Layer) -> bool {
@@ -57,7 +62,7 @@ pub fn pointwise(layer: &Layer) -> bool {
         && layer.effects().is_none_or(|fx| {
             !layer.switches.effects
                 || !fx.any_prop(&mut |p| p.has_expression())
-                    && fx.groups().all(|g| !g.enabled || matches!(&g.kind, GroupKind::Effect { effect } if POINTWISE.contains(&effect.as_str())))
+                    && fx.groups().all(|g| !g.enabled || matches!(&g.kind, GroupKind::Effect { effect } if pointwise_effect(effect)))
         })
 }
 
