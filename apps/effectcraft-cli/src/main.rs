@@ -1317,7 +1317,7 @@ fn render_job(args: &Args, disconnected: Option<&AtomicBool>) -> Result<Value, F
                 if let Some(t) = &it.last_timing {
                     note!("timing: {}", diagnostic(t.summary(), progress));
                 }
-                results.push(json!({"comp": name, "output": it.last_output, "seconds": it.render_time, "timing": it.last_timing, "timingSummary": it.last_timing.as_ref().map(|t| t.summary())}));
+                results.push(rendered_item(&name, it));
             }
             RenderStatus::Failed(e) => failed.push(format!("{name}: {e}")),
             other => failed.push(format!("{name}: {}", other.label())),
@@ -1333,6 +1333,55 @@ fn render_job(args: &Args, disconnected: Option<&AtomicBool>) -> Result<Value, F
         note!("progress {total} {total} {:.1} 0.0", started.elapsed().as_secs_f64());
     }
     Ok(receipt)
+}
+
+fn rendered_item(name: &str, item: &effectcraft_engine::project::render_queue::RenderQueueItem) -> Value {
+    let mut row = json!({
+        "comp": name, "output": item.last_output, "seconds": item.render_time,
+        "timing": item.last_timing, "timingSummary": item.last_timing.as_ref().map(|t| t.summary()),
+    });
+    // Preserve the first-output contract of timing. Include later segments
+    // without copying output paths, encoder strings or a list of misses.
+    if item.last_outputs.len() > 1 {
+        let timings = item.last_outputs.iter().filter_map(|o| Some((o.module, o.segment, o.receipt.as_ref()?.timing.as_ref()?)));
+        if let Some(summary) = repeat_summary(timings) {
+            row["repeatSummary"] = summary;
+        }
+    }
+    row
+}
+
+fn repeat_summary<'a>(timings: impl Iterator<Item = (usize, usize, &'a effectcraft_engine::project::render_queue::RenderTiming)>) -> Option<Value> {
+    let (mut groups, mut loaded, mut packets, mut muxed) = (0_u64, 0_u64, 0_u64, 0_u64);
+    let mut group_miss = None;
+    let mut packet_miss = None;
+    for (module, segment, timing) in timings {
+        if let Some(plan) = timing.group_repeats {
+            groups = groups.saturating_add(plan.planned_frames);
+            loaded = loaded.saturating_add(plan.loaded_frames);
+            if let Some(miss) = plan.first_miss {
+                group_miss.get_or_insert_with(|| json!({"module": module, "segment": segment, "frame": miss.frame, "stage": miss.stage}));
+            }
+        }
+        if let Some(plan) = timing.packet_replay {
+            packets = packets.saturating_add(plan.planned_frames);
+            muxed = muxed.saturating_add(plan.muxed_frames);
+            if let Some(stage) = plan.first_miss {
+                packet_miss.get_or_insert_with(|| json!({"module": module, "segment": segment, "stage": stage}));
+            }
+        }
+    }
+    if groups == 0 && packets == 0 {
+        return None;
+    }
+    let mut summary = json!({});
+    if groups > 0 {
+        summary["group_repeats"] = json!({"planned_frames": groups, "loaded_frames": loaded, "first_miss": group_miss});
+    }
+    if packets > 0 {
+        summary["packet_replay"] = json!({"planned_frames": packets, "muxed_frames": muxed, "first_miss": packet_miss});
+    }
+    Some(summary)
 }
 
 fn output_frames(s: &Session, item: &effectcraft_engine::project::render_queue::RenderQueueItem) -> Option<u64> {
@@ -2062,6 +2111,28 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Args, String> {
         Args::parse(args.iter().map(|a| a.to_string()).collect())
+    }
+
+    #[test]
+    fn repeat_summary_keeps_the_first_miss_and_separates_loads_from_mux_submissions() {
+        use effectcraft_engine::project::render_queue::{GroupMiss, GroupMissStage, GroupRepeats, PacketReplay, RenderTiming};
+
+        let cache = RenderTiming { reused_frames: 8, ..Default::default() };
+        assert!(repeat_summary([(1, 1, &cache)].into_iter()).is_none());
+        let groups = RenderTiming {
+            group_repeats: Some(GroupRepeats {
+                planned_frames: 9,
+                loaded_frames: 3,
+                first_miss: Some(GroupMiss { frame: 6, stage: GroupMissStage::NotReady }),
+            }),
+            ..Default::default()
+        };
+        let packets = RenderTiming { packet_replay: Some(PacketReplay { planned_frames: 4, muxed_frames: 4, first_miss: None }), ..Default::default() };
+        let summary = repeat_summary([(1, 1, &cache), (2, 1, &groups), (2, 2, &groups), (3, 1, &packets)].into_iter()).unwrap();
+        assert_eq!(summary["group_repeats"]["first_miss"], json!({"module":2, "segment":1, "frame":6, "stage":"NotReady"}));
+        assert_eq!(summary["group_repeats"]["loaded_frames"], 6);
+        assert_eq!(summary["packet_replay"]["muxed_frames"], 4);
+        assert!(summary["packet_replay"]["first_miss"].is_null());
     }
 
     #[test]
