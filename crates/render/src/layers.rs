@@ -1,6 +1,5 @@
 pub(crate) mod content;
 
-use rayon::iter::IntoParallelIterator;
 use std::cell::RefCell;
 
 use effectcraft_raster::Stored;
@@ -1856,5 +1855,28 @@ fn narrow(footprint: Region, drawn: Option<[u32; 4]>) -> Region {
             let q = color::PxRect { x0: r.x0.max(f.x0), y0: r.y0.max(f.y0), x1: r.x1.min(f.x1), y1: r.y1.min(f.y1) };
             if q.x0 >= q.x1 || q.y0 >= q.y1 { Region::Empty } else { Region::Rect(q) }
         }
+    }
+}
+
+#[test]
+fn empty_positive_matte_must_still_multiply_nonfinite_source_alpha() {
+    use effectcraft_project::{ItemId, Project, build};
+    use effectcraft_time::FrameRate;
+
+    let mut project = Project::default();
+    let comp = Comp::new(41, 23, FrameRate::FPS_30, Tick::from_seconds_f64(1.0));
+    let mut provider = build::layer(&mut project, &comp, "Inactive", LayerSource::Shape, (0, 0), None);
+    provider.in_point = comp.frame_duration();
+    let ctx = EvalCtx::new(&project, ItemId(1), &comp, Tick::ZERO);
+    let renderer = Renderer::new(&project, &crate::NoFootage, Default::default());
+    let pl = Placement { matrices: vec![Mat3::IDENTITY], sampling: effectcraft_raster::Sampling::Bilinear, seed: 0 };
+    let mut source = Buf { img: Image::filled(41, 23, [0.25, 0.5, 0.75, 1.0]), offset: [0.0; 2], scale: 1.0 };
+    for kind in [MatteKind::Alpha, MatteKind::Luma] {
+        let draw = |buf: &Buf| renderer.matte_crop(&ctx, (&provider, kind), &pl, buf, (41, 23));
+        assert!(draw(&source).0.is_empty());
+        source.img.set(38, 19, [0.0, 0.0, 0.0, f32::NAN]);
+        let (img, x, y) = draw(&source);
+        assert!(img.get(38 - i64::from(x), 19 - i64::from(y))[3].is_nan());
+        source.img.set(38, 19, [1.0; 4]);
     }
 }
