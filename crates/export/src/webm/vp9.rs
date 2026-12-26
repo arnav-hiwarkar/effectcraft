@@ -18,10 +18,11 @@ use crate::{ExportError, Result};
 pub(super) struct Tracks {
     pub color: EncoderConfig,
     pub alpha: Option<EncoderConfig>,
+    pub screen: bool,
 }
 
 impl Tracks {
-    pub(super) fn new(color: EncoderConfig, alpha: bool, lossless_alpha: bool) -> Self {
+    pub(super) fn new(color: EncoderConfig, alpha: bool, lossless_alpha: bool, screen: bool) -> Self {
         let alpha = alpha.then(|| {
             let mut cfg = color.clone();
             if lossless_alpha {
@@ -30,7 +31,8 @@ impl Tracks {
             }
             cfg
         });
-        Self { color, alpha }
+        let screen = screen && (can_display(&color) || alpha.as_ref().is_some_and(can_display));
+        Self { color, alpha, screen }
     }
 
     pub(super) fn description(&self, codes: &impl std::fmt::Debug) -> String {
@@ -40,7 +42,19 @@ impl Tracks {
         {
             description.push_str("|lossless-alpha-v1");
         }
+        if self.screen {
+            description.push_str("|screen-last-v1");
+        }
         description
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn scratch(&self, reuse: bool) -> usize {
+        std::iter::once(&self.color)
+            .chain(&self.alpha)
+            .filter(|cfg| reuse || (self.screen && can_display(cfg)))
+            .filter_map(Lane::scratch)
+            .sum()
     }
 
     pub(super) fn validate(&self, index: u64, color: &EncodedFrame, alpha: Option<&EncodedFrame>) -> Result<()> {
@@ -57,6 +71,10 @@ impl Tracks {
         }
         Ok(())
     }
+}
+
+fn can_display(cfg: &EncoderConfig) -> bool {
+    cfg.quality == 100 && cfg.target_kbps.is_none() && cfg.keyframe_interval > 1
 }
 
 const PACKET_LIMIT: usize = 64 << 10;
@@ -80,6 +98,7 @@ enum Sample {
 pub(super) struct Lane {
     encoder: Vp9Encoder,
     enabled: bool,
+    screen: bool,
     remaining: u32,
     previous_len: usize,
     sample: Option<Sample>,
@@ -92,7 +111,7 @@ pub(super) struct Lane {
 
 impl Lane {
     /// Two reconstructions while checking LAST, one source and bounded packets.
-    pub(super) fn scratch(cfg: &EncoderConfig) -> Option<usize> {
+    fn scratch(cfg: &EncoderConfig) -> Option<usize> {
         let (w, h) = (cfg.width as usize, cfg.height as usize);
         let pixels = w.checked_mul(h)?;
         if pixels == 0 || pixels > 4096 * 2160 || cfg.target_kbps.is_some() || cfg.keyframe_interval == 0 {
@@ -103,10 +122,12 @@ impl Lane {
         Some(5 * picture + (PREFIX_LIMIT + 1) * PACKET_LIMIT)
     }
 
-    pub(super) fn new(cfg: &EncoderConfig, enabled: bool) -> Self {
+    pub(super) fn new(cfg: &EncoderConfig, reuse: bool, screen: bool) -> Self {
+        let screen = screen && can_display(cfg) && Self::scratch(cfg).is_some();
         Self {
             encoder: Vp9Encoder::new(cfg.clone()),
-            enabled: enabled && Self::scratch(cfg).is_some(),
+            enabled: screen || (reuse && Self::scratch(cfg).is_some()),
+            screen,
             remaining: 0,
             previous_len: 0,
             sample: None,
@@ -124,7 +145,8 @@ impl Lane {
         if self.enabled && (self.submitted != 0 || self.hits != 0) {
             log::debug!(
                 target: "effectcraft_export",
-                "VP9 worker retired track={track} direct={} replayed={} replayed_keys={} rebuilt={}",
+                "VP9 worker retired track={track} screen={} direct={} replayed={} replayed_keys={} rebuilt={}",
+                self.screen,
                 self.submitted,
                 self.hits,
                 self.key_hits,
@@ -172,11 +194,36 @@ impl Lane {
             if frame.is_empty() {
                 return Ok(frame);
             }
-            self.record(input, &frame);
+            if self.screen {
+                self.observe_screen(&frame);
+            } else {
+                self.record(input, &frame);
+            }
             frame
         };
         self.remaining = if offset == 0 { interval - 1 } else { self.remaining - 1 };
         Ok(frame)
+    }
+
+    /// VP9 §6.2. The pinned profile-0 key refreshes every slot. A shown
+    /// error-resilient inter must refresh slot zero. Forget the previous
+    /// candidate even if a future encoder emits a different header.
+    fn observe_screen(&mut self, frame: &EncodedFrame) {
+        self.sample = None;
+        let refreshes_last = if frame.key { frame.data.starts_with(&[0x82, 0x49, 0x83, 0x42]) } else { frame.data.starts_with(&[0x87, 0x01]) };
+        if self.remaining <= 1 && !frame.key {
+            return;
+        }
+        if refreshes_last
+            && frame.q_idx == 0
+            && frame.filter_level == 0
+            && let Some(last) = self.encoder.reconstruction()
+        {
+            // frame_marker 10, profile 00, show_existing_frame 1, slot 000.
+            // Display leaves both the decoder and encoder references intact.
+            let packet = EncodedFrame { data: vec![0x88], key: false, q_idx: 0, filter_level: 0 };
+            self.sample = Some(Sample::Stable { packet, source: Arc::new(last) });
+        }
     }
 
     fn replay(&mut self, input: [&[u8]; 3], offset: usize) -> Result<Option<EncodedFrame>> {
@@ -275,8 +322,8 @@ mod tests {
         for target_kbps in [None, Some(50)] {
             let cfg = EncoderConfig { width: 17, height: 9, quality: 38, target_kbps, keyframe_interval: 4, ..Default::default() };
             let mut baseline = Vp9Encoder::new(cfg.clone());
-            let regular = Tracks::new(cfg.clone(), true, false);
-            let tracks = Tracks::new(cfg, true, true);
+            let regular = Tracks::new(cfg.clone(), true, false, false);
+            let tracks = Tracks::new(cfg, true, true, false);
             assert_ne!(regular.description(&()), tracks.description(&()));
             let mut pair = super::super::Vp9Pair::new(&tracks, false);
             let mut decoder = Decoder::with_threads(1);
@@ -300,6 +347,84 @@ mod tests {
         }
     }
 
+    fn screen_source(index: usize) -> Picture {
+        let mut y = vec![40; 17 * 9];
+        let mut u = vec![128; 9 * 5];
+        let mut v = vec![128; 9 * 5];
+        // A changing last sample on either side of a key, a hold across
+        // the second seam, and a later edit on the returning worker.
+        if (2..7).contains(&index) {
+            u[44] = 181;
+        }
+        if (5..10).contains(&index) {
+            v[44] = 199;
+        }
+        if (6..16).contains(&index) {
+            y[152] = 255;
+        }
+        [y, u, v]
+    }
+
+    #[test]
+    fn screen_holds_decode_exactly_across_parallel_seams_and_seeks() {
+        let cfg = EncoderConfig { width: 17, height: 9, quality: 100, keyframe_interval: 7, ..Default::default() };
+        let tracks = Tracks::new(cfg.clone(), false, false, true);
+        assert_ne!(tracks.description(&()), Tracks::new(cfg.clone(), false, false, false).description(&()));
+        let mut workers = [(); 2].map(|_| Lane::new(&cfg, true, true));
+        let mut continuous = Decoder::with_threads(1);
+        let mut seeking = Decoder::with_threads(1);
+        let mut shown = 0;
+        for wave in 0..2 {
+            let groups: Vec<_> = workers
+                .par_iter_mut()
+                .enumerate()
+                .map(|(worker, lane)| {
+                    let start = (wave * 2 + worker) * 7;
+                    (start..(start + 7).min(18))
+                        .map(|index| {
+                            let [y, u, v] = screen_source(index);
+                            (index, lane.encode(&y, &u, &v).unwrap())
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            for (index, packet) in groups.into_iter().flatten() {
+                tracks.validate(index as u64, &packet, None).unwrap();
+                if index % 7 == 0 {
+                    seeking = Decoder::with_threads(1);
+                } else if screen_source(index) == screen_source(index - 1) {
+                    shown += 1;
+                }
+                let [y, u, v] = screen_source(index);
+                for decoder in [&mut continuous, &mut seeking] {
+                    let pts = index as i64 * 33;
+                    let pictures = decoder.decode(&packet.data, pts).unwrap();
+                    let [pic] = pictures.as_slice() else { panic!("expected one timed picture") };
+                    assert_eq!(pic.pts, pts);
+                    assert_eq!(decoded_plane(&pic.y, pic.y_stride, 17, 9), y);
+                    assert_eq!(decoded_plane(&pic.u, pic.uv_stride, 9, 5), u);
+                    assert_eq!(decoded_plane(&pic.v, pic.uv_stride, 9, 5), v);
+                }
+            }
+        }
+        assert!(shown > 0);
+        assert_eq!(continuous.stats().show_existing, shown);
+        assert_eq!(workers.iter().map(|lane| lane.hits).sum::<u64>(), shown);
+    }
+
+    #[test]
+    fn lossy_and_rate_controlled_tracks_never_display_a_reference_instead_of_encoding() {
+        for (quality, target_kbps) in [(90, None), (100, Some(50))] {
+            let cfg = EncoderConfig { width: 16, height: 16, quality, target_kbps, keyframe_interval: 4, ..Default::default() };
+            let mut lane = Lane::new(&cfg, false, true);
+            let mut baseline = Vp9Encoder::new(cfg);
+            for _ in 0..9 {
+                let (y, c) = ([251; 256], [128; 64]);
+                assert_eq!(lane.encode(&y, &c, &c).unwrap().data, baseline.encode_frame(&y, &c, &c, false).data);
+            }
+        }
+    }
+
     #[test]
     fn parallel_holds_match_serial_bytes_reconstruction_and_random_access() {
         // A partial final group, worker reuse, odd chroma edges, and motion
@@ -310,7 +435,7 @@ mod tests {
         for quality in [100, 80] {
             let cfg = EncoderConfig { width: w as u32, height: h as u32, quality, keyframe_interval: interval, ..Default::default() };
             let mut serial = [Vp9Encoder::new(cfg.clone()), Vp9Encoder::new(cfg.clone())];
-            let mut workers = [[(); 2]; 2].map(|pair| pair.map(|_| Lane::new(&cfg, true)));
+            let mut workers = [[(); 2]; 2].map(|pair| pair.map(|_| Lane::new(&cfg, true, false)));
             let mut decoders = [(); 2].map(|_| Decoder::with_threads(1));
             for wave in 0..2 {
                 let groups: Vec<_> = workers
@@ -370,7 +495,7 @@ mod tests {
             for cut in 0..interval {
                 let cfg = EncoderConfig { width: 17, height: 9, quality: 100, keyframe_interval: interval, ..Default::default() };
                 let mut serial = Vp9Encoder::new(cfg.clone());
-                let mut lane = Lane::new(&cfg, true);
+                let mut lane = Lane::new(&cfg, true, false);
                 let mut decoder = Decoder::with_threads(1);
                 for group in 0..4 {
                     let before = lane.hits;
@@ -410,7 +535,7 @@ mod tests {
     #[test]
     fn refuses_to_continue_if_a_rebuilt_key_differs_from_the_emitted_packet() {
         let cfg = EncoderConfig { width: 16, height: 16, keyframe_interval: 4, ..Default::default() };
-        let mut lane = Lane::new(&cfg, true);
+        let mut lane = Lane::new(&cfg, true, false);
         let c = [128; 64];
         let y = [128; 256];
         for _ in 0..5 {
@@ -424,7 +549,7 @@ mod tests {
     fn varying_rgb_and_last_pixel_coverage_follow_the_reference_alpha_stream() {
         let cfg = EncoderConfig { width: 17, height: 9, quality: 100, keyframe_interval: 6, ..Default::default() };
         let mut serial = Vp9Encoder::new(cfg.clone());
-        let mut lane = Lane::new(&cfg, true);
+        let mut lane = Lane::new(&cfg, true, false);
         let mut rgba = [255; 17 * 9 * 4];
         for i in 0..14 {
             for p in rgba.as_chunks_mut::<4>().0 {
@@ -445,7 +570,7 @@ mod tests {
     fn rate_debt_survives_holds_and_key_boundaries() {
         let cfg = EncoderConfig { width: 16, height: 16, quality: 80, target_kbps: Some(50), keyframe_interval: 6, ..Default::default() };
         let mut serial = Vp9Encoder::new(cfg.clone());
-        let mut lane = Lane::new(&cfg, true);
+        let mut lane = Lane::new(&cfg, true, false);
         for i in 0..15 {
             let mut y = [128; 256];
             if i > 9 {

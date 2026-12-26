@@ -52,12 +52,14 @@ impl Drop for Vp9Pair {
 impl Vp9Pair {
     fn new(tracks: &vp9::Tracks, reuse: bool) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
-        let permit = vp9::Lane::scratch(&tracks.color)
-            .filter(|_| reuse)
-            .and_then(|bytes| crate::credits::try_acquire(crate::credits::Stage::Encode, bytes * (1 + usize::from(tracks.alpha.is_some()))));
+        let bytes = tracks.scratch(reuse);
         #[cfg(not(target_arch = "wasm32"))]
-        let reuse = permit.is_some();
-        let make = |cfg| vp9::Lane::new(cfg, reuse);
+        let permit = if bytes == 0 { None } else { crate::credits::try_acquire(crate::credits::Stage::Encode, bytes) };
+        #[cfg(not(target_arch = "wasm32"))]
+        let admitted = permit.is_some();
+        #[cfg(target_arch = "wasm32")]
+        let admitted = false;
+        let make = |cfg| vp9::Lane::new(cfg, admitted && reuse, admitted && tracks.screen);
         Self {
             color: make(&tracks.color),
             alpha: tracks.alpha.as_ref().map(make),
@@ -482,13 +484,15 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         loop_filter: true,
     };
     let lossless_alpha = alpha && std::env::var("EFFECTCRAFT_VP9_LOSSLESS_ALPHA").is_ok_and(|v| v == "1");
-    let tracks = vp9::Tracks::new(cfg, alpha, lossless_alpha);
+    let window = crate::admission::admit(job, comp, st.total);
+    let can_retain = !cfg!(target_arch = "wasm32") && !window.limited();
+    let screen = can_retain && std::env::var("EFFECTCRAFT_VP9_SCREEN").is_ok_and(|v| v == "1");
+    let tracks = vp9::Tracks::new(cfg, alpha, lossless_alpha, screen);
     let cfg = &tracks.color;
     if lossless_alpha {
         log::debug!(target: "effectcraft_export", "WebM VP9 lossless alpha outside colour bitrate target");
     }
-    let window = crate::admission::admit(job, comp, st.total);
-    let reuse = !cfg!(target_arch = "wasm32") && !window.limited() && std::env::var("EFFECTCRAFT_VP9_HOLDS").is_ok_and(|v| v == "1");
+    let reuse = can_retain && std::env::var("EFFECTCRAFT_VP9_HOLDS").is_ok_and(|v| v == "1");
     let new_gops = |frames| crate::gop::Gops::new(job, cfg.keyframe_interval, w, h, frames, || Ok(Vp9Pair::new(&tracks, reuse)));
     let mut gops = new_gops(0..st.total)?;
     let (span_start, span_end) = job.settings.span(comp);
