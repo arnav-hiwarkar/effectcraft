@@ -118,7 +118,6 @@ impl Layout {
 pub(crate) struct Pending {
     staging: wgpu::Buffer,
     layout: Layout,
-    submission: Option<wgpu::SubmissionIndex>,
 }
 
 impl Pending {
@@ -126,7 +125,7 @@ impl Pending {
     pub(crate) fn finish(self, g: &crate::GpuContext) -> Option<Frame420> {
         let l = self.layout;
         g.transfers.count(false, l.size() as usize);
-        g.read_mapped(&self.staging, self.submission, |view| Ok(if l.sample == 2 { Frame420::Bits10(l.read(view)?) } else { Frame420::Bits8(l.read(view)?) }))
+        g.read_mapped(&self.staging, |view| Ok(if l.sample == 2 { Frame420::Bits10(l.read(view)?) } else { Frame420::Bits8(l.read(view)?) }))
             .map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 readback: {err}"))
             .ok()
     }
@@ -201,9 +200,8 @@ pub(crate) fn start(e: &mut Enc, yp: &YuvPipe, img: &GpuImage, bg: [f32; 3], to:
         enc.copy_buffer_to_buffer(&out, 0, &stg, 0, size);
     }
     e.submit();
-    let submission = e.last_submission();
-    *g.ahead.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = submission.clone().map(|s| (std::thread::current().id(), s));
-    Some(Pending { staging: stg, layout, submission })
+    *g.ahead.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = g.work_done();
+    Some(Pending { staging: stg, layout })
 }
 
 #[cfg(test)]
