@@ -1,4 +1,5 @@
 //! Only a strict, one-shot native queue render can request a deadline.
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
