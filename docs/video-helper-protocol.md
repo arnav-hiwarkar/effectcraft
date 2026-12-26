@@ -443,7 +443,8 @@ least 1 MiB screen for sparse writes by default. Set
 scan without screening. Unset and `auto` sample sixteen 64-byte regions.
 Five nonperiodic samples trigger a full write and discard that slot's
 record. Passing the screen only permits a full comparison. The helper
-still receives a complete picture at every `encode.surface`.
+still receives a complete picture at every `encode.surface`. Automatic
+mode uses full writes for a movie no longer than the number of slots.
 
 The first upload fills the entire slot. For each 16 KiB block, the host
 records a four-byte pattern only if it repeats through the last byte.
@@ -457,8 +458,9 @@ scanning requires 25%. Otherwise use one full write. A planar overwrite or
 write failure clears that slot's record. A retained repeat leaves it
 alone. Records last one job and rely on v1's output-only helper writes.
 
-With a queue receipt, slot tracking adds host bytes written, bytes reused in
-slots and input time including pattern comparisons. The two byte counts
+With a VT queue receipt, the host reports the upload policy, bytes written,
+bytes reused in slots and input time including pattern comparisons, even
+for the full-write control. The two byte counts
 sum to the size of submitted uploads including planar frames. Retained
 repeats contribute to neither. The host debug log also carries the counts.
 The file reservation, full helper reads and CoreVideo allocation remain.

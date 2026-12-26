@@ -576,7 +576,7 @@ impl VideoHelperEncoder {
             job.description.push_str(&format!(", one raw movie input requested for {} matching frames", r.frames));
         }
         job.description.push_str(earlier);
-        job.helper.dedicate_to_export(job.opened.job);
+        job.helper.dedicate_to_movie(job.opened.job, r.frames);
         Ok(Box::new(job))
     }
 

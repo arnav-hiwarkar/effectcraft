@@ -689,7 +689,7 @@ fn sparse_frame(frame: usize) -> Vec<u8> {
     picture
 }
 
-fn sparse_vt(exe: &Path, setting: Option<&str>) -> Result<bool, VideoError> {
+fn sparse_vt(exe: &Path, setting: Option<&str>, frames: usize) -> Result<bool, VideoError> {
     blocklist::clear();
     let mut cmd = command(exe, "vt_sparse");
     if let Some(value) = setting {
@@ -700,7 +700,8 @@ fn sparse_vt(exe: &Path, setting: Option<&str>) -> Result<bool, VideoError> {
     let mut h = VideoHelper::start_with(cmd, options(5_000)).map_err(VideoError::Helper)?;
     let p = EncodeParams { device: "videotoolbox:0".into(), width: 1024, height: 768, ..params() };
     let job = h.open_encoder_bounded(&p, 8 << 20)?.job;
-    for frame in 0..8 {
+    h.dedicate_to_movie(job, frames as u64);
+    for frame in 0..frames {
         match frame {
             3 => {
                 if !h.repeat_surface(job)? {
@@ -716,14 +717,19 @@ fn sparse_vt(exe: &Path, setting: Option<&str>) -> Result<bool, VideoError> {
         }
     }
     let packets = h.finish(job)?;
-    let written = h.backpressure(job).and_then(|line| line.split_once("host input ")?.1.split_whitespace().next()?.parse::<usize>().ok());
-    let volume_ok = if setting == Some("0") {
-        written.is_none() && h.backpressure(job).is_some()
-    } else {
-        written.is_some_and(|n| n > 0 && n < 7 * SPARSE_PIXELS * 3 / 2)
-    };
-    Ok(volume_ok
-        && packets.len() == 8
+    let Some(receipt) = h.backpressure(job) else { return Ok(false) };
+    let Some((_, detail)) = receipt.split_once("host input ") else { return Ok(false) };
+    let Some((written, rest)) = detail.split_once(" B written, ") else { return Ok(false) };
+    let Some((reused, _)) = rest.split_once(" B reused in slots") else { return Ok(false) };
+    let (Ok(written), Ok(reused)) = (written.parse::<usize>(), reused.parse::<usize>()) else { return Ok(false) };
+    // Frame three is a retained repeat. Frame four replaces a slot with planar input.
+    let uploads = frames - usize::from(frames > 3);
+    let policy = if setting == Some("0") || frames <= 2 { "full" } else if setting == Some("1") { "scan" } else { "auto" };
+    Ok(written > 0
+        && written + reused == uploads * SPARSE_PIXELS * 3 / 2
+        && (reused == 0) == (policy == "full")
+        && detail.ends_with(&format!(", {policy})"))
+        && packets.len() == frames
         && packets.iter().enumerate().all(|(i, p)| {
             let marker = match i {
                 3 => 2,
@@ -1126,9 +1132,9 @@ pub fn run_checks(exe: &Path) -> bool {
     all &= check("video: opened gives the codec config and the delay", matches!(opened, Some(Ok((c, 1))) if c == [1, 2, 3]), "");
     drop(h);
 
-    for setting in [None, Some("1"), Some("0")] {
-        let sparse = sparse_vt(exe, setting);
-        all &= check("video: VT upload policy preserves paired slots across repeat, planar and drain", matches!(sparse, Ok(true)), (setting, &sparse));
+    for (setting, frames) in [(None, 8), (Some("1"), 8), (Some("0"), 8), (None, 2)] {
+        let sparse = sparse_vt(exe, setting, frames);
+        all &= check("video: VT upload policy preserves paired slots across repeat, planar and drain", matches!(sparse, Ok(true)), (setting, frames, &sparse));
     }
 
     let bounded = start(exe, "bounded", 5_000).map(|mut h| bounded_jobs(&mut h));

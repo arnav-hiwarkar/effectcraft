@@ -68,6 +68,10 @@ impl Observed {
         Self { amf_qsv_dependencies: Some(0), ..Self::default() }
     }
 
+    pub(super) fn is_vt(&self) -> bool {
+        self.amf_qsv_dependencies.is_none()
+    }
+
     pub(super) fn dependent_input(&mut self) {
         if let Some(count) = &mut self.amf_qsv_dependencies {
             *count += 1;

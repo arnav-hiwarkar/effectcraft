@@ -16,8 +16,8 @@ mod patch;
 mod pressure;
 mod probe;
 mod reservation;
-mod vt_layout;
 mod sparse;
+mod vt_layout;
 
 use super::check_hello;
 use super::jobs::{Jobs, MAX_BYTES_IN_FLIGHT, MAX_FRAMES_IN_FLIGHT, SendError, Verdict};
@@ -793,6 +793,19 @@ impl<'a> VideoHelper<'a> {
         self.dedicated_export = Some(job);
     }
 
+    /// A short movie can end before even one slot cycles. Avoid learning
+    /// patterns for a single window of inputs unless scanning was forced.
+    /// The hint affects write policy only, never frame or flush validation.
+    pub fn dedicate_to_movie(&mut self, job: u64, frames: u64) {
+        self.dedicate_to_export(job);
+        if matches!(self.vt_sparse_input, sparse::Mode::Auto)
+            && let Some(state) = self.state.get_mut(&job)
+            && frames <= state.slots.len() as u64
+        {
+            state.sparse.clear();
+        }
+    }
+
     /// After a failed submit, the caller can discard this session and restart
     /// only if no input request could have reached the helper. A failed pipe
     /// write is ambiguous, even if no acknowledgement or packet arrived.
@@ -1202,9 +1215,16 @@ impl<'a> VideoHelper<'a> {
                     {
                         self.last_pressure = match observed.summary(&receipt, st.delay, st.picture.len) {
                             Ok(summary) => summary.map(|mut text| {
-                                if !st.sparse.is_empty() {
+                                if observed.is_vt() {
+                                    let policy = if st.sparse.is_empty() {
+                                        "full"
+                                    } else if matches!(self.vt_sparse_input, sparse::Mode::Auto) {
+                                        "auto"
+                                    } else {
+                                        "scan"
+                                    };
                                     text.push_str(&format!(
-                                        ", host input {} B written, {} B reused in slots ({} ns)",
+                                        ", host input {} B written, {} B reused in slots ({} ns, {policy})",
                                         st.input_bytes,
                                         st.elided_bytes,
                                         st.input_write_time.as_nanos()

@@ -933,6 +933,9 @@ fn vt_backpressure_follows_the_validated_tail_into_the_export_receipt() {
             } else {
                 let receipt = result.expect("complete delayed stream").timing.expect("timing").encoder;
                 assert!(receipt.contains("VT helper reported") && receipt.contains("peak pending 1") && receipt.contains("tail 1"), "{receipt}");
+                // This stand-in receives one complete 8-bit planar picture per display tick.
+                let bytes = FRAMES * 128 * 80 * 3 / 2;
+                assert!(receipt.contains(&format!("host input {bytes} B written, 0 B reused in slots")), "{receipt}");
             }
         }
     });
