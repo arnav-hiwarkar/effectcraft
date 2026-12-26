@@ -1,0 +1,118 @@
+4
+flush 23.1 ms
+h264 20000 [] 751 ms, 3252611 bytes, 60 pictures
+    changed <=20%:   19 pictures   12.59 ms each  31.8% of the time    45471 bytes each
+    changed <=50%:   40 pictures   12.37 ms each  65.9% of the time    56563 bytes each
+    changed  more:    1 pictures   17.31 ms each   2.3% of the time        0 bytes each
+hevc 20000 [] 3622 ms, 3472510 bytes, 60 pictures
+    changed <=20%:   19 pictures   44.84 ms each  23.5% of the time    41442 bytes each
+    changed <=50%:   40 pictures   68.16 ms each  75.3% of the time    66416 bytes each
+    changed  more:    1 pictures   43.66 ms each   1.2% of the time    28380 bytes each
+    PSNR 70.811 69.894 69.979 worst 63.949 digest be762a61689d5099
+vp9 20000 [] 1860 ms, 3460478 bytes, 60 pictures
+    changed <=20%:   19 pictures   23.94 ms each  24.5% of the time    42935 bytes each
+    changed <=50%:   40 pictures   34.32 ms each  73.8% of the time    65198 bytes each
+    changed  more:    1 pictures   31.84 ms each   1.7% of the time    36789 bytes each
+av1 20000 [] 4159 ms, 2580702 bytes, 60 pictures
+    changed <=20%:   19 pictures   53.46 ms each  24.4% of the time    32289 bytes each
+    changed <=50%:   40 pictures   76.02 ms each  73.1% of the time    47646 bytes each
+    changed  more:    1 pictures  102.59 ms each   2.5% of the time    61390 bytes each
+hevc 20000 [] 3556 ms, 3472510 bytes, 60 pictures
+    changed <=20%:   19 pictures   40.99 ms each  21.9% of the time    41442 bytes each
+    changed <=50%:   40 pictures   68.33 ms each  76.9% of the time    66416 bytes each
+    changed  more:    1 pictures   43.48 ms each   1.2% of the time    28380 bytes each
+    PSNR 70.811 69.894 69.979 worst 63.949 digest be762a61689d5099
+hevc 20000 [S] 3626 ms, 3473752 bytes, 60 pictures
+    changed <=20%:   19 pictures   42.06 ms each  22.0% of the time    41459 bytes each
+    changed <=50%:   40 pictures   69.59 ms each  76.8% of the time    66439 bytes each
+    changed  more:    1 pictures   43.26 ms each   1.2% of the time    28380 bytes each
+    PSNR 70.822 69.867 69.962 worst 63.949 digest d63efa4b24f29790
+hevc 20000 [NS] 3585 ms, 3470144 bytes, 60 pictures
+    changed <=20%:   19 pictures   41.89 ms each  22.2% of the time    41406 bytes each
+    changed <=50%:   40 pictures   68.65 ms each  76.6% of the time    66374 bytes each
+    changed  more:    1 pictures   42.62 ms each   1.2% of the time    28380 bytes each
+    PSNR 70.813 69.894 69.974 worst 63.949 digest 0723379aa42e5c72
+hevc 20000 [BS] 3604 ms, 3473752 bytes, 60 pictures
+    changed <=20%:   19 pictures   42.38 ms each  22.3% of the time    41459 bytes each
+    changed <=50%:   40 pictures   68.87 ms each  76.4% of the time    66439 bytes each
+    changed  more:    1 pictures   44.08 ms each   1.2% of the time    28380 bytes each
+    PSNR 70.822 69.867 69.962 worst 63.949 digest d63efa4b24f29790
+hevc 20000 [] 3503 ms, 3472510 bytes, 60 pictures
+    changed <=20%:   19 pictures   40.83 ms each  22.1% of the time    41442 bytes each
+    changed <=50%:   40 pictures   67.03 ms each  76.5% of the time    66416 bytes each
+    changed  more:    1 pictures   45.75 ms each   1.3% of the time    28380 bytes each
+    PSNR 70.811 69.894 69.979 worst 63.949 digest be762a61689d5099
+hevc 20000 [S] 3567 ms, 3473752 bytes, 60 pictures
+    changed <=20%:   19 pictures   43.02 ms each  22.9% of the time    41459 bytes each
+    changed <=50%:   40 pictures   67.73 ms each  75.9% of the time    66439 bytes each
+    changed  more:    1 pictures   41.00 ms each   1.1% of the time    28380 bytes each
+    PSNR 70.822 69.867 69.962 worst 63.949 digest d63efa4b24f29790
+ffmpeg 20000 [] errors: 0 PSNR y:70.810710 u:69.894104 v:69.978874 average:70.499258 min:63.540978 max:77.534718
+ffmpeg 20000 [S] errors: 0 PSNR y:70.821613 u:69.866927 v:69.961877 average:70.497592 min:63.540978 max:77.528636
+ffmpeg 20000 [NS] errors: 0 PSNR y:70.812923 u:69.893581 v:69.973877 average:70.499591 min:63.540978 max:77.501977
+hevc 22 [] 2403 ms, 454838 bytes, 60 pictures
+    changed <=20%:   19 pictures   29.52 ms each  23.3% of the time     5931 bytes each
+    changed <=50%:   40 pictures   45.10 ms each  75.1% of the time     8162 bytes each
+    changed  more:    1 pictures   38.66 ms each   1.6% of the time    15601 bytes each
+    PSNR 55.431 54.290 54.852 worst 54.053 digest b59869704d54cb7a
+hevc 22 [S] 2424 ms, 453229 bytes, 60 pictures
+    changed <=20%:   19 pictures   29.16 ms each  22.9% of the time     5883 bytes each
+    changed <=50%:   40 pictures   45.86 ms each  75.7% of the time     8144 bytes each
+    changed  more:    1 pictures   35.45 ms each   1.5% of the time    15601 bytes each
+    PSNR 55.437 54.292 54.891 worst 53.955 digest 4ea5e68ae19e1798
+hevc 22 [NS] 2484 ms, 454590 bytes, 60 pictures
+    changed <=20%:   19 pictures   29.98 ms each  22.9% of the time     5871 bytes each
+    changed <=50%:   40 pictures   46.73 ms each  75.3% of the time     8184 bytes each
+    changed  more:    1 pictures   44.91 ms each   1.8% of the time    15601 bytes each
+    PSNR 55.437 54.301 54.908 worst 54.029 digest 2ff9cf6473ba1d5f
+hevc 22 [BS] 2536 ms, 453229 bytes, 60 pictures
+    changed <=20%:   19 pictures   29.62 ms each  22.2% of the time     5883 bytes each
+    changed <=50%:   40 pictures   48.37 ms each  76.3% of the time     8144 bytes each
+    changed  more:    1 pictures   38.14 ms each   1.5% of the time    15601 bytes each
+    PSNR 55.437 54.292 54.891 worst 53.955 digest 4ea5e68ae19e1798
+hevc 22 [] 2395 ms, 454838 bytes, 60 pictures
+    changed <=20%:   19 pictures   28.92 ms each  22.9% of the time     5931 bytes each
+    changed <=50%:   40 pictures   45.20 ms each  75.5% of the time     8162 bytes each
+    changed  more:    1 pictures   37.75 ms each   1.6% of the time    15601 bytes each
+    PSNR 55.431 54.290 54.852 worst 54.053 digest b59869704d54cb7a
+hevc 22 [S] 2434 ms, 453229 bytes, 60 pictures
+    changed <=20%:   19 pictures   29.91 ms each  23.3% of the time     5883 bytes each
+    changed <=50%:   40 pictures   45.75 ms each  75.2% of the time     8144 bytes each
+    changed  more:    1 pictures   35.61 ms each   1.5% of the time    15601 bytes each
+    PSNR 55.437 54.292 54.891 worst 53.955 digest 4ea5e68ae19e1798
+ffmpeg 22 [] errors: 0 PSNR y:55.430843 u:54.290459 v:54.852124 average:55.121592 min:53.812876 max:59.913405
+ffmpeg 22 [S] errors: 0 PSNR y:55.437490 u:54.292127 v:54.890949 average:55.132921 min:53.780814 max:59.926602
+ffmpeg 22 [NS] errors: 0 PSNR y:55.437068 u:54.301487 v:54.908027 average:55.137556 min:53.849488 max:59.899556
+hevc 32 [] 1901 ms, 142130 bytes, 60 pictures
+    changed <=20%:   19 pictures   25.58 ms each  25.6% of the time     2109 bytes each
+    changed <=50%:   40 pictures   34.59 ms each  72.8% of the time     2371 bytes each
+    changed  more:    1 pictures   31.21 ms each   1.6% of the time     7157 bytes each
+    PSNR 49.265 47.195 47.797 worst 47.764 digest 3d14f8f4406e6e7a
+hevc 32 [S] 1938 ms, 142529 bytes, 60 pictures
+    changed <=20%:   19 pictures   24.00 ms each  23.5% of the time     2115 bytes each
+    changed <=50%:   40 pictures   36.16 ms each  74.6% of the time     2377 bytes each
+    changed  more:    1 pictures   36.16 ms each   1.9% of the time     7157 bytes each
+    PSNR 49.271 47.202 47.957 worst 47.715 digest 4fe244c5363c4a25
+hevc 32 [NS] 1900 ms, 142562 bytes, 60 pictures
+    changed <=20%:   19 pictures   24.30 ms each  24.3% of the time     2089 bytes each
+    changed <=50%:   40 pictures   35.17 ms each  74.0% of the time     2390 bytes each
+    changed  more:    1 pictures   31.52 ms each   1.7% of the time     7157 bytes each
+    PSNR 49.271 47.164 47.917 worst 47.708 digest 9d1df2480c8033ff
+hevc 32 [BS] 1871 ms, 142529 bytes, 60 pictures
+    changed <=20%:   19 pictures   23.60 ms each  24.0% of the time     2115 bytes each
+    changed <=50%:   40 pictures   34.81 ms each  74.4% of the time     2377 bytes each
+    changed  more:    1 pictures   30.74 ms each   1.6% of the time     7157 bytes each
+    PSNR 49.271 47.202 47.957 worst 47.715 digest 4fe244c5363c4a25
+hevc 32 [] 1946 ms, 142130 bytes, 60 pictures
+    changed <=20%:   19 pictures   25.30 ms each  24.7% of the time     2109 bytes each
+    changed <=50%:   40 pictures   35.85 ms each  73.7% of the time     2371 bytes each
+    changed  more:    1 pictures   31.68 ms each   1.6% of the time     7157 bytes each
+    PSNR 49.265 47.195 47.797 worst 47.764 digest 3d14f8f4406e6e7a
+hevc 32 [S] 1896 ms, 142529 bytes, 60 pictures
+    changed <=20%:   19 pictures   24.21 ms each  24.3% of the time     2115 bytes each
+    changed <=50%:   40 pictures   35.15 ms each  74.1% of the time     2377 bytes each
+    changed  more:    1 pictures   30.29 ms each   1.6% of the time     7157 bytes each
+    PSNR 49.271 47.202 47.957 worst 47.715 digest 4fe244c5363c4a25
+ffmpeg 32 [] errors: 0 PSNR y:49.265453 u:47.194698 v:47.797349 average:48.587848 min:47.468882 max:52.473867
+ffmpeg 32 [S] errors: 0 PSNR y:49.271214 u:47.202202 v:47.956656 average:48.624281 min:47.439431 max:52.949978
+ffmpeg 32 [NS] errors: 0 PSNR y:49.270790 u:47.163814 v:47.916873 average:48.607387 min:47.454353 max:52.789321
