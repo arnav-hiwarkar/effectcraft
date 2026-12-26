@@ -223,7 +223,7 @@ impl Cx<'_> {
         let first = *ks.first()?;
         let tail = tail.filter(|b| b.proof == Some(Proof::Tiles(self.number, mode)) && b.frame.checked_add(1) == Some(first) && mode.accepts(&b.picture, w, h));
         // Validate every requested sample before allocating any full planes.
-        let poses = cards(self.job, tail.as_ref().map(|b| b.frame), ks)?;
+        let poses = cards(self, tail.as_ref().map(|b| b.frame), ks)?;
         let pipe = Pipe::of(&self.project.settings);
         let mut old = if tail.is_some() { Some(poses.first()?.as_slice()) } else { None };
         let mut picture = tail.map(|b| b.picture);
