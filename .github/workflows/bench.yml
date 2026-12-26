@@ -13,7 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: all, ref: 10wh/skip, flags: '-Cforce-frame-pointers=yes', patch: craft-libs-all }
+          - { name: all, ref: 10wh/all, flags: '-Cdebuginfo=line-tables-only -Cstrip=none', patch: craft-libs-all }
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -67,7 +67,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { part: [callers-demo, callers-moving, callers-title] }
+      matrix: { part: [lines-demo, lines-title, lines-moving] }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -76,7 +76,7 @@ jobs:
         with: { path: b, merge-multiple: true }
       - run: |
           sudo apt-get update -q
-          sudo apt-get install -qy libfontconfig1 libasound2t64 libjemalloc2 libmimalloc2.0 libtcmalloc-minimal4t64
+          sudo apt-get install -qy libfontconfig1 libasound2t64 libjemalloc2 libmimalloc2.0 libtcmalloc-minimal4t64 llvm
           sudo apt-get install -qy linux-tools-$(uname -r) || sudo apt-get install -qy linux-tools-azure
           sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
           chmod +x b/cli-*

@@ -36,6 +36,15 @@ all-*)
   for rep in 1 2 3; do for p in $ps; do for f in $fs; do for b in base basev2 all allv3; do $R $b cli-$b $p $f; done; done; done; done;;
 head-*)
   for rep in 1 2 3; do for f in h264 prores png; do for b in base all h264; do $R $b cli-$b ${1#head-} $f; done; done; done;;
+lines-*)
+  p=${1#*-}; S=(--project $BENCH/proj/$p.ecproj --comp Main); [ $p = demo ] && S=(--demo --comp "EffectCraft Intro")
+  mkdir -p $BENCH/out; P=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-*tools*/perf 2>/dev/null | head -1); P=${P:-perf}
+  export PATH=$PATH:$(ls -d /usr/lib/llvm-*/bin | tail -1)
+  $P record -q -F 999 -e cpu-clock -o $BENCH/perf.data setarch -R $BENCH/cli-all render "${S[@]}" --out $BENCH/out/x.mp4 --format h264 2>&1 | grep timing | cut -c1-90
+  B=$($P script -i $BENCH/perf.data --show-mmap-events 2>/dev/null | grep 'r-xp.*cli-all' | head -1 | grep -oE '\[0x[0-9a-f]+\(0x[0-9a-f]+\) @ (0x)?[0-9a-f]+' | tr -d '[' | sed -E 's/\(.*@ (0x)?/ 0x/')
+  read -r at off <<<"$B"; va=$(readelf -lW $BENCH/cli-all | awk '/LOAD/ && / R E / {print $2, $3}' | head -1); read -r fo vo <<<"$va"
+  echo "map $B, segment $va"; base=$(printf '0x%x' $((at - off + fo - vo)))
+  $P script -i $BENCH/perf.data -F ip 2>/dev/null | sed 's/$/\n/' | python3 $D/lines.py $BENCH/cli-all $base;;
 faults-*|callers-*)
   p=${1#*-}; S=(--project $BENCH/proj/$p.ecproj --comp Main); [ $p = demo ] && S=(--demo --comp "EffectCraft Intro")
   mkdir -p $BENCH/out; P=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-*tools*/perf 2>/dev/null | head -1); P=${P:-perf}
