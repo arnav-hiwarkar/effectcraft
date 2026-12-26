@@ -420,3 +420,47 @@ fn measured_profiles_stay_private_and_cannot_cross_rate_or_expiry() -> std::io::
     assert!(measured.iter().all(|p| (p.estimated_distortion, p.estimated_gop_bits[0]) >= (actual.loss, actual.video_bits)));
     Ok(())
 }
+
+#[test]
+fn unsupported_content_and_insufficient_uhd_memory_never_start_trials() -> std::io::Result<()> {
+    use super::ranked::calibration::calibrate_async;
+    use crate::render_queue::{AudioOutput, Channels, CodecProfile, OutputFormat, Resize, VideoCodecOptions};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("declined.mp4").to_string_lossy().into_owned();
+    let mut project = Project::default();
+    let rate = FrameRate::FPS_25;
+    let comp = Comp::new(64, 64, rate, rate.tick_of(2));
+    let id = project.add_item("Movie", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    let resize = |width, height| Resize { enabled: true, width, height, lock_aspect: false, ..Default::default() };
+    let deep = VideoCodecOptions { profile: CodecProfile::Main10, ..Default::default() };
+    let cases = [
+        (OutputModule::default(), Class::Text),
+        (OutputModule::default(), Class::Unknown),
+        (OutputModule { channels: Channels::Rgba, ..Default::default() }, Class::Background),
+        (OutputModule { audio: AudioOutput::On, ..Default::default() }, Class::Background),
+        (OutputModule { format: OutputFormat::Hevc, codec: deep, ..Default::default() }, Class::Background),
+        (OutputModule { resize: resize(63, 64), ..Default::default() }, Class::Background),
+        (OutputModule { resize: resize(3840, 2160), ..Default::default() }, Class::Background),
+    ];
+    for (output, class) in cases {
+        let job = Job {
+            project: &project,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: id,
+            settings: &settings,
+            output: &output,
+            path: &path,
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { strict_footage: true, ..Default::default() },
+        };
+        let result = block_on(calibrate_async(&job, class, 1 << 20, WINDOW, &Cancellation::default()));
+        assert!(matches!(result, Err(Status::Failed(crate::ExportError::Unsupported(_)))));
+        assert!(dir.path().read_dir()?.next().is_none());
+    }
+    Ok(())
+}
