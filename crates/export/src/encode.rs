@@ -22,6 +22,8 @@ use effectcraft_time::{FrameRate, Tick};
 use rayon::prelude::*;
 use web_time::Instant;
 
+pub(crate) use surface::ByteSurface;
+
 use crate::kept::{Runs, Stream, StreamPlan};
 use crate::pipeline::{Beside, Stage};
 use crate::reuse::Reuse;
@@ -91,7 +93,9 @@ pub(crate) enum Input {
     Main10 {
         share_with_gop: bool,
     },
-    Surface(SurfaceFormat),
+    /// Only 8-bpc renders may enter through the packed CPU compositor.
+    ByteSurface(ByteSurface),
+    Surface { format: SurfaceFormat, lease: bool },
     ProRes(ChromaFormat),
 }
 
@@ -107,7 +111,9 @@ fn gop_packets(packets: Vec<Packet>) -> (Vec<Packet>, usize) {
 /// A frame for the movie encoder.
 pub(crate) enum Pixels {
     Rgba(Vec<u8>),
+    ByteSurface(ByteSurface, Vec<u8>),
     Surface(SurfaceFormat, Vec<u8>),
+    Mapped(effectcraft_render::SurfaceLease),
     Yuv420(Yuv420, Frame420),
     /// One packed picture shared by independent encoders in the same GOP scheduler pass.
     Held420(Arc<Frame420>),
@@ -121,8 +127,9 @@ impl Input {
     /// retry must retain the original float conversion for deep sources.
     pub(crate) fn planar(self) -> Self {
         match self {
-            Self::Surface(SurfaceFormat::Nv12 { .. }) => Self::Yuv420(Yuv420::default()),
-            Self::Surface(SurfaceFormat::P010Le) => Self::Main10 { share_with_gop: false },
+            Self::ByteSurface(layout) => Self::Yuv420(layout.codes().into()),
+            Self::Surface { format: SurfaceFormat::Nv12 { .. }, .. } => Self::Yuv420(Yuv420::default()),
+            Self::Surface { format: SurfaceFormat::P010Le, .. } => Self::Main10 { share_with_gop: false },
             other => other,
         }
     }
@@ -142,7 +149,16 @@ impl Input {
                     Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p))
                 }
             }
-            Self::Surface(format) => {
+            Self::ByteSurface(layout) => {
+                // Auto and GPU retries can return floats even at 8 bpc. Keep the
+                // byte rounding and a patchable result across the next window.
+                if channels == Channels::Rgb && let Some(bytes) = layout.pack_over(img, comp.background, w, h) {
+                    Pixels::ByteSurface(layout, bytes)
+                } else {
+                    self.of_rgba8(job.pixels(img, comp, channels, w, h), w, h)
+                }
+            }
+            Self::Surface { format, .. } => {
                 if channels == Channels::Rgb && let Some(bytes) = surface::pack(img, comp.background, format, w, h) {
                     Pixels::Surface(format, bytes)
                 } else {
@@ -156,6 +172,10 @@ impl Input {
     /// The input made from finished 8-bit pixels.
     pub(crate) fn of_rgba8(self, px: Vec<u8>, w: u32, h: u32) -> Pixels {
         match self {
+            Self::ByteSurface(layout) => match layout.pack(&px, w, h) {
+                Some(bytes) => Pixels::ByteSurface(layout, bytes),
+                None => self.planar().of_rgba8(px, w, h),
+            },
             Self::Yuv420(to) => Pixels::Yuv420(to, to.convert(&px, w as usize, h as usize)),
             _ => Pixels::Rgba(px),
         }
@@ -184,7 +204,7 @@ impl Pixels {
                 let to = Yuv420::from(if bits > 8 { Codes420::Ten } else { Codes420::Eight });
                 Cow::Owned(to.convert(rgba, w as usize, h as usize))
             }
-            Pixels::Surface(..) | Pixels::Hevc10(_) | Pixels::ProRes(_) => return Err(planes_mismatch()),
+            Pixels::ByteSurface(..) | Pixels::Surface(..) | Pixels::Mapped(_) | Pixels::Hevc10(_) | Pixels::ProRes(_) => return Err(planes_mismatch()),
         };
         if matches!(*frame, Frame420::Bits10(_)) == (bits > 8) { Ok(frame) } else { Err(planes_mismatch()) }
     }
@@ -241,6 +261,7 @@ impl crate::pipeline::Picture for Pixels {
         }
         match self {
             Pixels::Rgba(rgba) => rgba.patched(part, rect, w).map(Pixels::Rgba),
+            Pixels::ByteSurface(layout, old) => layout.patch(old, part, rect, w).map(|bytes| Pixels::ByteSurface(*layout, bytes)),
             Pixels::Yuv420(to, frame) => {
                 if let (Codes420::Eight, Frame420::Bits8(old)) = (to.codes, frame)
                     && let Some(out) = patch_420_8(old, part, rect, w)
@@ -256,7 +277,7 @@ impl crate::pipeline::Picture for Pixels {
                 };
                 Some(Pixels::Yuv420(*to, patched))
             }
-            Pixels::Held420(_) | Pixels::Surface(..) | Pixels::Hevc10(_) | Pixels::ProRes(_) => None,
+            Pixels::Held420(_) | Pixels::Surface(..) | Pixels::Mapped(_) | Pixels::Hevc10(_) | Pixels::ProRes(_) => None,
         }
     }
 }
@@ -1273,7 +1294,20 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let packed = gops.parallel() && job.gpu_gop_planes();
     let render = |ks| job.gop_frames(comp, ks, (channels, w, h), input, packed);
     let held = crate::pipeline::Held::new();
-    let batch_frames = async |ks: Vec<u64>| job.movie_frames(comp, ks, &held, (channels, w, h), input).await;
+    let batch_frames = async |ks: Vec<u64>| {
+        #[cfg(not(target_arch = "wasm32"))]
+        let cache = job.frontier_pictures.as_ref().filter(|p| p.accepts(input, (w, h)));
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pictures) = cache {
+            if let Some(hit) = pictures.batch(&ks) {
+                return hit;
+            }
+            let batch = job.movie_frames(comp, ks.clone(), &held, (channels, w, h), input).await;
+            pictures.capture(&ks, &batch);
+            return batch;
+        }
+        job.movie_frames(comp, ks, &held, (channels, w, h), input).await
+    };
     // Read as each batch is encoded: Auto's CPU cap settles only once frames have rendered.
     let encode_cap = || if workers > 1 { window_cap(workers, window.frames as usize, job.cpu_cap()) } else { None };
     let encoded = |t| job.add_time(Stage::Encode, t);

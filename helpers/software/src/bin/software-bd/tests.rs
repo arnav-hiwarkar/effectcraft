@@ -1,0 +1,69 @@
+use super::*;
+
+fn experiment(helper: &str, with_controls: bool) -> Corpus {
+    let args = [helper.to_owned(), "a".repeat(40), "b".repeat(64)];
+    let run = Run::parse(&args).unwrap();
+    let mut corpus = Corpus::default();
+    for (i, scene) in SCENES.into_iter().enumerate() {
+        let prefix = format!("{}\t{}\t{scene}\t{i:064x}", run.head, run.manifest);
+        for level in (0..5).rev() {
+            let kbps = 100 << level;
+            let q = 30 + level;
+            for (name, bytes, us) in [(run.baseline, 2000 << level, 400), (helper, 1000 << level, 100)] {
+                // Two outliers must not move the median of the five cold runs.
+                let row = format!("{prefix}\t{name}\tverified\t{kbps}\t{bytes}\t{q}\t{q}\t{q}\t{us}\t900\t{us}\t10\t{us}");
+                corpus.add(&run, &row).unwrap();
+            }
+        }
+    }
+    if with_controls {
+        for (i, scene) in REFUSALS.into_iter().enumerate() {
+            corpus.add(&run, &format!("{}\t{}\t{scene}\t{:064x}\t{helper}\tdeclined", run.head, run.manifest, 20 + i)).unwrap();
+        }
+    }
+    corpus
+}
+
+#[test]
+fn a_full_win_needs_negative_controls_and_an_eligible_curve_for_every_plane() {
+    assert_eq!(evaluate(experiment("aom-av1", true)), Verdict::Pass);
+    assert_eq!(evaluate(experiment("aom-av1", false)), Verdict::Hold);
+    let mut reused = experiment("aom-av1", true);
+    reused.refused.insert("alpha".into(), reused.scenes["title"].case.clone());
+    assert_eq!(evaluate(reused), Verdict::Hold);
+    let mut corpus = experiment("kvazaar", true);
+    let scene = corpus.scenes.get_mut("title").unwrap();
+    for point in &mut scene.candidate {
+        point.quality[1] -= 10.0;
+    }
+    assert_eq!(evaluate(corpus), Verdict::Hold);
+}
+
+#[test]
+fn one_dominated_scene_survives_a_strong_geometric_mean() {
+    let mut corpus = experiment("kvazaar", true);
+    let scene = corpus.scenes.get_mut("heavy").unwrap();
+    for point in &mut scene.candidate {
+        point.micros *= 5;
+        point.bytes *= 3;
+    }
+    assert_eq!(evaluate(corpus), Verdict::Kill);
+}
+
+#[test]
+fn fallback_and_unpaired_measurements_cannot_enter_a_curve() {
+    let args = ["aom-av1".into(), "a".repeat(40), "b".repeat(64)];
+    let run = Run::parse(&args).unwrap();
+    let mut corpus = Corpus::default();
+    let row = format!("{}\t{}\tdemo\t{}\taom-av1\tverified\t100\t400\t30\t31\t32\t1\t2\t3\t4\t5", run.head, run.manifest, "c".repeat(64));
+    corpus.add(&run, &row).unwrap();
+    for bad in [
+        row.replace("verified", "fallback"),
+        row.replace("aom-av1", "craft-hevc"),
+        row.replace(run.head, &"d".repeat(40)),
+        row.replace(run.manifest, &"e".repeat(64)),
+        row.replace(&"c".repeat(64), &"f".repeat(64)),
+    ] {
+        assert!(corpus.add(&run, &bad).is_err());
+    }
+}

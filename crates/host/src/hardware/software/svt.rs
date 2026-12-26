@@ -1,0 +1,266 @@
+//! Linux lab sidecar. Only command words and compressed packets cross the
+//! socket. File descriptor 0 gives the child a read-only view of the slots.
+
+mod ring;
+
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use effectcraft_export::{ExportError, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, av1_sample_is_key};
+use effectcraft_software::{Install, Request, pinned_svt_sidecar};
+
+use super::{POLL, digest, hex};
+use ring::Ring;
+
+const STALL: Duration = Duration::from_secs(30);
+const MAX_PACKET: usize = 16 << 20;
+
+fn bad(why: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, why)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Preset {
+    P4 = 4,
+    P6 = 6,
+    P8 = 8,
+    P10 = 10,
+}
+
+impl Preset {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "svt-shm-p4" => Some(Self::P4),
+            "svt-shm-p6" => Some(Self::P6),
+            "svt-shm-p8" => Some(Self::P8),
+            "svt-shm-p10" => Some(Self::P10),
+            _ => None,
+        }
+    }
+}
+
+struct Peer<'a> {
+    child: Child,
+    wire: UnixStream,
+    stop: Option<&'a AtomicBool>,
+}
+
+impl Drop for Peer<'_> {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+impl<'a> Peer<'a> {
+    fn start(binary: File, ring: &Ring, stop: Option<&'a AtomicBool>) -> io::Result<Self> {
+        let slots = File::open(format!("/proc/self/fd/{}", ring.file.as_raw_fd()))?;
+        let (wire, sidecar) = UnixStream::pair()?;
+        wire.set_read_timeout(Some(POLL))?;
+        wire.set_write_timeout(Some(POLL))?;
+        let child = Command::new(format!("/proc/self/fd/{}", binary.as_raw_fd()))
+            .current_dir("/")
+            .env_clear()
+            .stdin(slots)
+            .stdout(Stdio::from(OwnedFd::from(sidecar)))
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(Self { child, wire, stop })
+    }
+
+    fn check(&self, by: Instant) -> io::Result<()> {
+        if self.stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if Instant::now() >= by {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
+    }
+
+    // Preserve partial reads across poll timeouts. Even a trickle of bytes
+    // cannot extend the absolute deadline for a complete message.
+    fn read(&mut self, buf: &mut [u8], by: Instant) -> io::Result<usize> {
+        loop {
+            self.check(by)?;
+            match self.wire.read(buf) {
+                Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                result => return result,
+            }
+        }
+    }
+
+    fn exact(&mut self, mut buf: &mut [u8], by: Instant) -> io::Result<()> {
+        while !buf.is_empty() {
+            let n = self.read(buf, by)?;
+            if n == 0 {
+                return Err(bad("SVT helper closed its socket early"));
+            }
+            buf = &mut buf[n..];
+        }
+        Ok(())
+    }
+
+    fn word(&mut self, by: Instant) -> io::Result<u32> {
+        let mut bytes = [0; 4];
+        self.exact(&mut bytes, by)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn payload(&mut self, max: usize, by: Instant) -> io::Result<Vec<u8>> {
+        let len = self.word(by)? as usize;
+        if !(1..=max).contains(&len) {
+            return Err(bad("invalid SVT payload length"));
+        }
+        let mut bytes = vec![0; len];
+        self.exact(&mut bytes, by)?;
+        Ok(bytes)
+    }
+
+    fn end(&mut self, by: Instant) -> io::Result<()> {
+        if self.read(&mut [0], by)? != 0 {
+            return Err(bad("trailing SVT output"));
+        }
+        loop {
+            self.check(by)?;
+            if let Some(status) = self.child.try_wait()? {
+                return if status.success() { Ok(()) } else { Err(bad("SVT helper failed at exit")) };
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+}
+
+pub(super) fn open<'a>(
+    preset: Preset,
+    install: Install<'_>,
+    request: Request,
+    r: &HardwareRequest,
+    by: Instant,
+    stop: Option<&'a AtomicBool>,
+    earlier: &str,
+) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+    let declined = |e: io::Error| HardwareRefusal::Declined(format!("SVT shared input failed to open: {e}"));
+    let binary = pinned_svt_sidecar(&install, digest).map_err(declined)?;
+    let ring = Ring::new(request.width, request.height, request.frames).map_err(declined)?;
+    let mut peer = Peer::start(binary, &ring, stop).map_err(declined)?;
+    // SVT 4's level of parallelism is a level, not a thread count.
+    let level = if request.threads >= 8 && request.width >= 1920 { 2 } else { 1 };
+    let words = [
+        u32::from_le_bytes(*b"SVT1"), preset as u32, request.width, request.height, request.fps_num,
+        request.fps_den, request.frames, request.target_kbps, request.keyint, level,
+    ];
+    let hello = words.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+    peer.check(by).map_err(declined)?;
+    peer.wire.write_all(&hello).map_err(declined)?;
+    let mut accepted = [0; 40];
+    peer.exact(&mut accepted, by).map_err(declined)?;
+    if accepted.as_slice() != hello {
+        return Err(declined(bad("SVT open receipt mismatch")));
+    }
+    let header = peer.payload(4096, by).map_err(declined)?;
+    let config = r.av1_configuration(&header).map_err(HardwareRefusal::Declined)?;
+    let description = format!(
+        "SVT-AV1 4.0.0 shared input (experimental, sha256 {}), P{}, parallelism {level}, {} kbps CBR requested{earlier}",
+        hex(&install.expected_sha256), preset as u32, request.target_kbps,
+    );
+    Ok(Box::new(Job { peer, ring, config, description, den: i64::from(request.fps_den), ready: Vec::new(), ended: false }))
+}
+
+struct Job<'a> {
+    peer: Peer<'a>,
+    ring: Ring,
+    config: Vec<u8>,
+    description: String,
+    den: i64,
+    ready: Vec<HardwarePacket>,
+    ended: bool,
+}
+
+impl Job<'_> {
+    fn event(&mut self, draining: bool) -> io::Result<()> {
+        let by = Instant::now() + STALL;
+        let kind = self.peer.word(by)?;
+        let index = self.peer.word(by)?;
+        match kind {
+            0 => self.ring.release(index)?,
+            1 => {
+                self.ring.packet(index)?;
+                let mut data = self.peer.payload(MAX_PACKET, by)?;
+                if data.starts_with(&[0x12, 0]) {
+                    data.drain(..2);
+                }
+                let key = av1_sample_is_key(&data).map_err(io::Error::other)?;
+                let pts = i64::from(index) * self.den;
+                self.ready.push(HardwarePacket { data, pts, dts: pts, key });
+            }
+            2 if draining && self.ring.drained(index) => {
+                self.peer.end(by)?;
+                self.ended = true;
+            }
+            _ => return Err(bad("invalid SVT message or premature end")),
+        }
+        Ok(())
+    }
+
+    fn failure(&mut self, error: io::Error) -> ExportError {
+        self.ended = true;
+        let _ = self.peer.child.kill();
+        if self.peer.stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            ExportError::Cancelled
+        } else {
+            ExportError::Encode(format!("SVT shared input failed: {error}"))
+        }
+    }
+
+    fn active(&self) -> Result<(), ExportError> {
+        if self.ended { Err(ExportError::Encode("SVT stream ended".into())) } else { Ok(()) }
+    }
+}
+
+impl HardwareJob for Job<'_> {
+    fn description(&self) -> String {
+        self.description.clone()
+    }
+    fn on_hardware(&self) -> bool {
+        false
+    }
+    fn codec_config(&self) -> &[u8] {
+        &self.config
+    }
+    fn reorder(&self) -> u32 {
+        0
+    }
+    fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<(), ExportError> {
+        self.active()?;
+        while self.ring.full() {
+            self.event(false).map_err(|e| self.failure(e))?;
+        }
+        self.peer.check(Instant::now() + STALL).map_err(|e| self.failure(e))?;
+        let index = self.ring.write(y, u, v).map_err(|e| self.failure(e))?;
+        self.peer.wire.write_all(&index.to_le_bytes()).map_err(|e| self.failure(e))
+    }
+    fn take_packets(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
+        self.active()?;
+        Ok(std::mem::take(&mut self.ready))
+    }
+    fn finish(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
+        self.active()?;
+        self.peer.wire.shutdown(std::net::Shutdown::Write).map_err(|e| self.failure(e))?;
+        while !self.ended {
+            self.event(true).map_err(|e| self.failure(e))?;
+        }
+        Ok(std::mem::take(&mut self.ready))
+    }
+    fn reject(&mut self, _: &str) {
+        self.ended = true;
+        let _ = self.peer.child.kill();
+    }
+}

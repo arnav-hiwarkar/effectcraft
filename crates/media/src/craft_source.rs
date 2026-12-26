@@ -61,7 +61,7 @@ use raw_avi::RawAvi;
 
 mod standalone_flac;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod hardware;
 
 /// Maximum worker threads per `TrackDecoder` instance.
@@ -2182,7 +2182,7 @@ impl VideoState {
     fn packet(decoder: TrackDecoder) -> Mutex<Self> {
         Mutex::new(Self::Packet(Box::new(PacketVideoState {
             decoder,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             hardware: hardware::Route::default(),
             next_decode_idx: 0,
             gop_start_idx: 0,
@@ -2200,7 +2200,7 @@ impl VideoState {
 
 struct PacketVideoState {
     decoder: TrackDecoder,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     hardware: hardware::Route,
     next_decode_idx: usize,
     gop_start_idx: usize,
@@ -2546,7 +2546,7 @@ impl MediaSource for CraftMediaSource {
         }
         // Hardware reads are independent IDR runs. Never put their output in the
         // software feed window, where a later picture could terminate a seek early.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let ContainerFile::Isobmff(file) = &self.file {
             let room = MAX_CACHED_BYTES.saturating_sub(state.cached_bytes).saturating_sub(state.warm.bytes);
             let slots = MAX_CACHED_FRAMES.saturating_sub(state.decoded.len() + state.warm.frames.len());

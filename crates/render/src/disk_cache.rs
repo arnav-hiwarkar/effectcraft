@@ -2667,7 +2667,7 @@ fn encode_unit(out: &mut Vec<u8>, unit: EncodedUnit) {
 
 /// Decode all packet records, refusing incomplete or trailing data.
 fn decode_unit(p: &[u8]) -> Option<EncodedUnit> {
-    encoded_read::packets(p, p.len(), None)
+    encoded_read::packets(p, p.len(), None, None)
 }
 
 /// The disk key of a segmentation: its chain key and scale.

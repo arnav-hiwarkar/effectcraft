@@ -141,9 +141,10 @@ pub(crate) fn image_period(job: &Cx<'_>, comp: &Comp, total: u64, mut room: usiz
     running(job).then_some(period)
 }
 
-/// Compare a complete group against the first group. Slot ids are local
-/// to one proof, so both sides of each comparison must be in that call.
-fn certified_prefix(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, mut room: usize) -> Option<Vec<Hit>> {
+/// Compare with the last two fresh groups. A moving intro need not repeat,
+/// and a one-group interruption can return to the preceding hold. Only a
+/// fresh group can be a source, so there are no chains of replay decisions.
+fn certified_runs(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, mut room: usize) -> Option<Vec<Hit>> {
     let k = u64::from(keyint);
     if !job.exact_holds || k == 0 || k > MAX_SEED.min(total / 2) || total > MAX_FRAMES
         || !running(job) || job.settings.frame_count(comp) != total
@@ -156,25 +157,43 @@ fn certified_prefix(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, mut room
     let started = web_time::Instant::now();
     let mut hits = storage::<Hit>((total / k - 1) as usize, &mut room)?;
     let mut pair = [0_u64; 64];
-    'group: for group in 1..total / k {
-        let at = group * k;
+    // Slot ids are local to one proof. Compare the two sides together,
+    // including a final short chunk when the interval exceeds 32.
+    let mut matches = |reference: u64, at: u64| -> Option<bool> {
         for offset in (0..k).step_by(32) {
             if !running(job) || started.elapsed() >= std::time::Duration::from_millis(50) {
-                break 'group;
+                return None;
             }
             let count = (k - offset).min(32) as usize;
             for i in 0..count {
-                pair[i] = offset + i as u64;
-                pair[count + i] = at + pair[i];
+                pair[i] = reference + offset + i as u64;
+                pair[count + i] = at + offset + i as u64;
             }
-            let Some(batch) = crate::cert::ExactBatch::new(job.job, None, &pair[..2 * count]) else {
-                break 'group;
-            };
+            let batch = crate::cert::ExactBatch::for_pass(job, None, &pair[..2 * count])?;
             if batch.slots.len() != 2 * count || batch.slots[..count] != batch.slots[count..] {
-                break 'group;
+                return Some(false);
             }
         }
-        hits.push(Hit { at, source: 0, captured: k as usize });
+        Some(true)
+    };
+    // Each pair is (output index for comparison, offset in fresh packets).
+    // A replay advances the former clock only.
+    let mut sources = [Some((0, 0)), None];
+    let mut captured = k as usize;
+    'group: for group in 1..total / k {
+        let at = group * k;
+        for (reference, source) in sources.into_iter().flatten() {
+            match matches(reference, at) {
+                Some(true) => {
+                    hits.push(Hit { at, source, captured });
+                    continue 'group;
+                }
+                Some(false) => {}
+                None => break 'group,
+            }
+        }
+        sources = [Some((at, captured)), sources[0]];
+        captured += k as usize;
     }
     (running(job) && !hits.is_empty()).then_some(hits)
 }
@@ -183,7 +202,7 @@ fn certified_prefix(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, mut room
 /// are made normally. No entry can name a picture in a future fresh run.
 pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: bool, mut room: usize) -> Option<Vec<Hit>> {
     let Some(k) = eligible_interval(job, comp, total, keyint) else {
-        return if splice { certified_prefix(job, comp, total, keyint, room) } else { None };
+        return if splice { certified_runs(job, comp, total, keyint, room) } else { None };
     };
     let mut hits = storage::<Hit>((total / k) as usize, &mut room)?;
     if splice {
@@ -260,6 +279,53 @@ mod tests {
     use effectcraft_project::{Project, Solid, build};
     use effectcraft_render::NoFootage;
     use effectcraft_time::FrameRate;
+
+    #[test]
+    fn held_groups_after_an_intro_skip_a_late_pulse_and_keep_fresh_offsets() {
+        // Intro | Hold | Hold | Pulse | Hold | Pulse | short tail. The two
+        // pulse groups differ from Hold only in the second proof chunk.
+        let rate = FrameRate::FPS_25;
+        let mut project = Project::default();
+        let k = 35;
+        let total = 6 * k + 2;
+        let mut comp = Comp::new(32, 16, rate, rate.tick_of(total));
+        let mut layer = build::layer(&mut project, &comp, "Card", LayerSource::Shape, (32, 16), None);
+        let ids = &mut build::Ids(&mut project.next_id);
+        let contents = layer.props.sub_mut("contents").unwrap();
+        contents.children.push(build::shape_rect(ids, [13.0, 7.0], [0.0; 2], 0.0).into());
+        contents.children.push(build::shape_fill(ids, [1.0, 0.0, 0.0, 1.0]).into());
+        layer.props.prop_mut("transform/opacity").unwrap().keys = (0..total)
+            .map(|i| {
+                let opacity = match (i / k, i % k) {
+                    (0, _) => i as f64,
+                    (3 | 5, 33) => 0.0,
+                    _ => 100.0,
+                };
+                Keyframe::new(rate.tick_of(i), Value::Scalar(opacity))
+            })
+            .collect();
+        comp.layers.push(layer);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let job = crate::Job {
+            project: &project,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &OutputModule::for_format(OutputFormat::Hevc),
+            path: "hold.mp4",
+            sink: None,
+            nested_switches: true,
+            options: crate::JobOptions { strict_footage: true, ..Default::default() },
+        };
+        let mut cx = Cx::new(&job);
+        cx.exact_holds = true;
+        let hits = plan(&cx, cx.comp().unwrap(), total as u64, k as u32, true, 1 << 20).unwrap();
+        let offsets: Vec<_> = hits.iter().map(|h| (h.at as usize, h.source, h.captured)).collect();
+        let k = k as usize;
+        assert_eq!(offsets, [(2 * k, k, 2 * k), (4 * k, k, 3 * k), (5 * k, 2 * k, 3 * k)]);
+    }
 
     #[test]
     fn an_interior_pulse_ends_shape_replay_before_the_changed_group() {

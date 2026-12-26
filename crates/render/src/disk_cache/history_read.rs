@@ -17,6 +17,13 @@ struct Record {
     sum: u64,
 }
 
+struct Verified<T> {
+    body: T,
+    sources: Sources,
+    file: BufReader<File>,
+    sum: u64,
+}
+
 /// Retained until publication. Recheck source stamps even after the last packet.
 pub struct Sources {
     files: EntryFiles,
@@ -113,6 +120,25 @@ impl DiskCache {
     /// Return a cursor only after verifying the complete entry, its embedded
     /// key, dependencies and advertised length. A miss never deletes a file.
     pub fn open_history(&self, key: u128, expected: u64, count: usize, stop: Option<&AtomicBool>) -> Option<HistoryReader> {
+        let verified = self.read_history(key, expected, count, |reader, bytes| Some((index(reader, bytes, count, stop)?, bytes as u64)))?;
+        let Verified { body: (records, body), sources, mut file, sum } = verified;
+        // Body includes its count. The last eight file bytes are the checksum.
+        file.seek(SeekFrom::Start(expected.checked_sub(8 + body)?.checked_add(4)?)).ok()?;
+        let packet = EncodedPacket { data: Vec::new(), key: false, offset: 0, after: 0 };
+        Some(HistoryReader { file, sum, length: expected, records: records.into_iter(), packet, sources })
+    }
+
+    /// Read a bounded group straight into the muxer's owned packet buffers.
+    /// Nothing escapes until the same envelope as a streamed history verifies.
+    pub fn read_group(&self, key: u128, expected: u64, count: usize, max_payload: usize, stop: Option<&AtomicBool>) -> Option<(EncodedUnit, Sources)> {
+        let verified = self.read_history(key, expected, count, |reader, bytes| {
+            let unit = encoded_read::packets(reader, bytes, Some((count, max_payload.min(MAX_PACKET))), stop)?;
+            unit.packets.iter().all(|p| !p.data.is_empty()).then_some(unit)
+        })?;
+        Some((verified.body, verified.sources))
+    }
+
+    fn read_history<T>(&self, key: u128, expected: u64, count: usize, decode: impl FnOnce(&mut dyn Read, usize) -> Option<T>) -> Option<Verified<T>> {
         let open = || {
             let generation = self.replay_generation()?;
             let drops = self.drops_now();
@@ -125,18 +151,16 @@ impl DiskCache {
                 return None;
             }
             let mut file = BufReader::new(file);
-            let ((records, body), files, sum) = encoded_read::read_entry(&mut file, usize::try_from(expected).ok()?, key, count, MAX_LIST, |reader, bytes| {
-                Some((index(reader, bytes, count, stop)?, bytes as u64))
-            })?;
-            // Body includes its count. The last eight file bytes are the checksum.
-            file.seek(SeekFrom::Start(expected.checked_sub(8 + body)?.checked_add(4)?)).ok()?;
+            let (body, files, sum) = encoded_read::read_entry(&mut file, usize::try_from(expected).ok()?, key, count, MAX_LIST, decode)?;
             self.file_checks.fetch_add(files.len() as u64, Ordering::Relaxed);
-            let sources = Sources { files, generation, drops };
+            let mut sources = Sources { files, generation, drops };
             if !sources.unchanged(self) {
                 return None;
             }
-            let packet = EncodedPacket { data: Vec::new(), key: false, offset: 0, after: 0 };
-            Some(HistoryReader { file, sum, length: expected, records: records.into_iter(), packet, sources })
+            // Pending paths already passed against this immutable list.
+            // Keep the generation for reloads during delivery.
+            sources.drops.1 = Vec::new();
+            Some(Verified { body, sources, file, sum })
         };
         let reader = open();
         if reader.is_none() {
@@ -156,6 +180,14 @@ impl Record {
 }
 
 impl HistoryReader {
+    /// A direct splice cannot rely on length and modification time alone.
+    /// Even a valid replacement entry may name a source changed after an
+    /// earlier group in this export was drawn.
+    pub fn settled_before(&self, started: std::time::SystemTime) -> bool {
+        let before = crate::reads::epoch_nanos(started);
+        self.sources.files.files().iter().all(|file| matches!(file.stamp, super::EntryStamp::Settled { changed, .. } if changed <= before))
+    }
+
     /// Sync flag, composition offset and input count for each remaining packet.
     /// Preflight a splice without reading payloads again. Packet delivery checks
     /// that the header still matches the one indexed here.

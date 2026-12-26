@@ -1,0 +1,172 @@
+//! Finished, opaque RGB bytes from the 8-bpc compositor. The input has already
+//! been flattened over the background. No deep picture may use this path.
+use effectcraft_raster::whole;
+use effectcraft_raster::yuv::{BLOCK, Codes420, luma_chroma};
+use effectcraft_render::color::PxRect;
+use rayon::prelude::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ByteSurface {
+    Nv12,
+    P010Le,
+}
+
+impl ByteSurface {
+    pub(crate) fn codes(self) -> Codes420 {
+        match self {
+            Self::Nv12 => Codes420::Eight,
+            Self::P010Le => Codes420::Ten,
+        }
+    }
+
+    fn stride(self, w: u32) -> Option<usize> {
+        if w == 0 || !w.is_multiple_of(2) {
+            return None;
+        }
+        (w as usize).checked_mul(if self == Self::Nv12 { 1 } else { 2 })
+    }
+
+    pub(crate) fn byte_len(self, w: u32, h: u32) -> Option<usize> {
+        if h == 0 || !h.is_multiple_of(2) {
+            return None;
+        }
+        let y = self.stride(w)?.checked_mul(h as usize)?;
+        y.checked_add(y / 2)
+    }
+
+    pub(in crate::encode) fn pack(self, rgba: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
+        let len = self.byte_len(w, h)?;
+        let mut dst = Vec::new();
+        dst.try_reserve_exact(len).ok()?;
+        dst.resize(len, 0);
+        self.write(&mut dst, rgba, PxRect { x0: 0, y0: 0, x1: w, y1: h }, w)?;
+        Some(dst)
+    }
+
+    pub(in crate::encode) fn patch(self, old: &[u8], rgba: &[u8], rect: PxRect, w: u32) -> Option<Vec<u8>> {
+        // Earlier held frames may still be queued for submission.
+        let mut dst = old.to_vec();
+        self.write(&mut dst, rgba, rect, w)?;
+        Some(dst)
+    }
+
+    fn write(self, dst: &mut [u8], rgba: &[u8], rect: PxRect, w: u32) -> Option<()> {
+        let PxRect { x0, y0, x1, y1 } = rect;
+        if x0 >= x1 || y0 >= y1 || x1 > w || [x0, y0, x1, y1].iter().any(|n| !n.is_multiple_of(2)) {
+            return None;
+        }
+        let stride = self.stride(w)?;
+        // Each two luma rows and their UV row occupy three equal pitches.
+        let group = stride.checked_mul(3)?;
+        if !dst.len().is_multiple_of(group) || y1 as usize / 2 > dst.len() / group {
+            return None;
+        }
+        let (x, width) = (x0 as usize, (x1 - x0) as usize);
+        let (top, end) = (y0 as usize, y1 as usize);
+        let pair = width.checked_mul(8)?;
+        if rgba.len() != pair.checked_mul((end - top) / 2)? {
+            return None;
+        }
+        let (y, uv) = dst.split_at_mut(dst.len() / 3 * 2);
+        let y = y[top * stride..end * stride].par_chunks_exact_mut(2 * stride);
+        let uv = uv[top / 2 * stride..end / 2 * stride].par_chunks_exact_mut(stride);
+        y.zip(uv).zip(rgba.par_chunks_exact(pair)).for_each(|((y, uv), src)| {
+            let rows = src.as_chunks::<4>().0.split_at(width);
+            match self {
+                Self::Nv12 => write_pair(rows, y, uv, x, |v| [whole(v + 0.5) as u8]),
+                // Scale before rounding. Widening a rounded YUV8 code loses information.
+                Self::P010Le => write_pair(rows, y, uv, x, |v| ((whole(4.0 * v + 0.5) as u16) << 6).to_le_bytes()),
+            }
+        });
+        Some(())
+    }
+}
+
+#[inline]
+fn write_pair<const N: usize>(rows: (&[[u8; 4]], &[[u8; 4]]), y: &mut [u8], uv: &mut [u8], x: usize, code: impl Fn(f32) -> [u8; N]) {
+    let (a, b) = rows;
+    let end = x + a.len();
+    let (yt, yb) = y.split_at_mut(uv.len());
+    let yt = &mut yt.as_chunks_mut::<N>().0[x..end];
+    let yb = &mut yb.as_chunks_mut::<N>().0[x..end];
+    let uv = &mut uv.as_chunks_mut::<N>().0[x..end];
+    let full = a.len() / BLOCK * BLOCK;
+    blocks::<BLOCK, N>(&a[..full], &b[..full], &mut yt[..full], &mut yb[..full], &mut uv[..full], &code);
+    blocks::<2, N>(&a[full..], &b[full..], &mut yt[full..], &mut yb[full..], &mut uv[full..], &code);
+}
+
+#[inline]
+fn blocks<const B: usize, const N: usize>(
+    top: &[[u8; 4]],
+    bottom: &[[u8; 4]],
+    yt: &mut [[u8; N]],
+    yb: &mut [[u8; N]],
+    uv: &mut [[u8; N]],
+    code: &impl Fn(f32) -> [u8; N],
+) {
+    let rgb = top.as_chunks::<B>().0.iter().zip(bottom.as_chunks::<B>().0);
+    let luma = yt.as_chunks_mut::<B>().0.iter_mut().zip(yb.as_chunks_mut::<B>().0);
+    for (((a, b), (ya, yb)), pairs) in rgb.zip(luma).zip(uv.chunks_exact_mut(B)) {
+        let y = |l| code(16.0 + 219.0 * l);
+        let a = luma_chroma(a, ya, y);
+        let b = luma_chroma(b, yb, y);
+        for (i, pair) in pairs.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let j = 2 * i;
+            *pair = [0, 1].map(|c| code(128.0 + 224.0 * (a[c][j] + a[c][j + 1] + b[c][j] + b[c][j + 1]) / 4.0));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encode::{Input, Pixels};
+    use crate::pipeline::Picture;
+    use effectcraft_raster::yuv::{Frame420, Yuv420};
+
+    fn reference(layout: ByteSurface, rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
+        let to = Yuv420::from(layout.codes());
+        match to.convert(rgba, w as usize, h as usize) {
+            Frame420::Bits8(p) => p.y.into_iter().chain(p.u.into_iter().zip(p.v).flat_map(|(u, v)| [u, v])).collect(),
+            Frame420::Bits10(p) => p
+                .y
+                .into_iter()
+                .chain(p.u.into_iter().zip(p.v).flat_map(|(u, v)| [u, v]))
+                .flat_map(|word| (word << 6).to_le_bytes())
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn byte_movie_patches_match_whole_planar_conversion_and_leave_holds_untouched() {
+        let (w, h) = (38, 8);
+        let rect = PxRect { x0: 4, y0: 2, x1: w, y1: 6 };
+        let rgba: Vec<_> = (0..w * h).flat_map(|i| [i as u8, (i * 7) as u8, (i * 13) as u8, 255]).collect();
+        let patch: Vec<_> = (0..(rect.x1 - rect.x0) * (rect.y1 - rect.y0))
+            .flat_map(|i| if i % 3 == 0 { [166, 168, 0, 255] } else { [0, i as u8, 255, 255] })
+            .collect();
+        let mut full = rgba.clone();
+        crate::pipeline::patch(&mut full, &patch, rect, w, 4);
+        for layout in [ByteSurface::Nv12, ByteSurface::P010Le] {
+            let input = Input::ByteSurface(layout);
+            let held = input.of_rgba8(rgba.clone(), w, h);
+            let Some(Pixels::ByteSurface(actual, bytes)) = held.patched(&patch, rect, w) else { panic!("lost surface on partial redraw") };
+            assert_eq!(actual, layout);
+            assert_eq!(bytes, reference(layout, &full, w, h));
+            assert!(held.patched(&patch[1..], rect, w).is_none());
+            assert!(held.patched(&patch, PxRect { x0: 3, x1: w - 1, ..rect }, w).is_none());
+            let Pixels::ByteSurface(_, old) = held else { panic!("missing held surface") };
+            assert_eq!(old, reference(layout, &rgba, w, h));
+            assert_ne!(bytes, old);
+        }
+    }
+
+    #[test]
+    fn odd_byte_picture_retains_requested_planar_depth() {
+        let rgba = [166, 168, 0, 255].repeat(9);
+        for layout in [ByteSurface::Nv12, ByteSurface::P010Le] {
+            let Pixels::Yuv420(_, frame) = Input::ByteSurface(layout).of_rgba8(rgba.clone(), 3, 3) else { panic!("expected planar retry") };
+            assert_eq!(frame, Yuv420::from(layout.codes()).convert(&rgba, 3, 3));
+        }
+    }
+}

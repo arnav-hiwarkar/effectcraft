@@ -1,5 +1,5 @@
 //! The raw video and framecrc pipes are independent. Pair them only after
-//! complete drain, including the pictures before the requested sample.
+//! complete drain. A trimmed run keeps the original fragment ordinals.
 use std::io::{self, Read};
 use std::sync::Arc;
 
@@ -12,6 +12,7 @@ use super::{Batch, CLOCK, Format};
 pub(super) struct Output {
     pub frames: Vec<VideoFrame>,
     sums: Vec<u32>,
+    first_ordinal: usize,
 }
 
 fn invalid() -> io::Error {
@@ -25,8 +26,8 @@ fn buffer<T>(len: usize) -> io::Result<Vec<T>> {
 }
 
 // framecrc's Adler checksum starts both accumulators at zero.
-fn checksum(bytes: &[u8]) -> u32 {
-    let (mut a, mut b) = (0u32, 0u32);
+fn checksum(previous: u32, bytes: &[u8]) -> u32 {
+    let (mut a, mut b) = (previous & 0xffff, previous >> 16);
     for chunk in bytes.chunks(4096) {
         for &value in chunk {
             a += u32::from(value);
@@ -38,61 +39,100 @@ fn checksum(bytes: &[u8]) -> u32 {
     (b << 16) | a
 }
 
-fn planes(format: Format, mut raw: Vec<u8>) -> io::Result<PixelData> {
-    let pixels = format.width as usize * format.height as usize;
-    if format.ten {
-        // P010 is high-aligned little endian. Never mask off unexpected precision.
-        let mut y = buffer(pixels)?;
-        let (mut u, mut v) = (buffer(pixels / 4)?, buffer(pixels / 4)?);
-        let code = |pair: &[u8]| {
-            let word = u16::from_le_bytes([pair[0], pair[1]]);
-            (word & 63 == 0).then_some(word >> 6).ok_or_else(invalid)
-        };
-        let (luma, uv) = raw.split_at(pixels * 2);
-        for pair in luma.chunks_exact(2) {
-            y.push(code(pair)?);
+// Read NV12 luma into its final allocation. Everything that needs unpacking
+// passes through one reusable block, with each checksum taken in wire order.
+// Block boundaries never split a P010 chroma pair.
+const BLOCK: usize = 64 * 1024;
+
+struct Download<R> {
+    pipe: R,
+    scratch: Vec<u8>,
+    sum: u32,
+}
+
+impl<R: Read> Download<R> {
+    fn blocks(&mut self, mut bytes: usize, mut unpack: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+        while bytes != 0 {
+            let block = &mut self.scratch[..bytes.min(BLOCK)];
+            self.pipe.read_exact(block)?;
+            self.sum = checksum(self.sum, block);
+            unpack(block)?;
+            bytes -= block.len();
         }
-        for pair in uv.chunks_exact(4) {
-            u.push(code(pair)?);
-            v.push(code(&pair[2..])?);
+        Ok(())
+    }
+
+    fn planes(&mut self, format: Format) -> io::Result<PixelData> {
+        let pixels = format.width as usize * format.height as usize;
+        if format.ten {
+            // P010 is high-aligned little endian. Never mask off unexpected precision.
+            let mut y = buffer(pixels)?;
+            let (mut u, mut v) = (buffer(pixels / 4)?, buffer(pixels / 4)?);
+            let code = |pair: &[u8]| {
+                let word = u16::from_le_bytes([pair[0], pair[1]]);
+                (word & 63 == 0).then_some(word >> 6).ok_or_else(invalid)
+            };
+            self.blocks(pixels * 2, |luma| {
+                for pair in luma.chunks_exact(2) {
+                    y.push(code(pair)?);
+                }
+                Ok(())
+            })?;
+            self.blocks(pixels, |uv| {
+                for pair in uv.chunks_exact(4) {
+                    u.push(code(pair)?);
+                    v.push(code(&pair[2..])?);
+                }
+                Ok(())
+            })?;
+            Ok(PixelData::Yuv16 { planes: [Arc::new(y), Arc::new(u), Arc::new(v)], chroma: Chroma::C420, bits: 10, alpha: None })
+        } else {
+            let mut y = buffer(pixels)?;
+            y.resize(pixels, 0);
+            for block in y.chunks_mut(BLOCK) {
+                self.pipe.read_exact(block)?;
+                self.sum = checksum(self.sum, block);
+            }
+            let (mut cb, mut cr) = (buffer(pixels / 4)?, buffer(pixels / 4)?);
+            self.blocks(pixels / 2, |uv| {
+                for pair in uv.chunks_exact(2) {
+                    cb.push(pair[0]);
+                    cr.push(pair[1]);
+                }
+                Ok(())
+            })?;
+            Ok(PixelData::Yuv8 { planes: [Arc::new(y), Arc::new(cb), Arc::new(cr)], chroma: Chroma::C420, alpha: None })
         }
-        Ok(PixelData::Yuv16 { planes: [Arc::new(y), Arc::new(u), Arc::new(v)], chroma: Chroma::C420, bits: 10, alpha: None })
-    } else {
-        let (mut cb, mut cr) = (buffer(pixels / 4)?, buffer(pixels / 4)?);
-        for pair in raw[pixels..].chunks_exact(2) {
-            cb.push(pair[0]);
-            cr.push(pair[1]);
-        }
-        raw.truncate(pixels);
-        raw.shrink_to_fit();
-        Ok(PixelData::Yuv8 { planes: [Arc::new(raw), Arc::new(cb), Arc::new(cr)], chroma: Chroma::C420, alpha: None })
     }
 }
 
-pub(super) fn read(batch: Batch, mut pipe: impl Read) -> io::Result<Output> {
+pub(super) fn read(batch: Batch, pipe: impl Read) -> io::Result<Output> {
     let format = batch.format;
     let mut frames = buffer(batch.end - batch.target)?;
-    let mut sums = buffer(batch.end - batch.start)?;
-    for index in batch.start..batch.end {
-        let mut raw = buffer(format.bytes())?;
-        raw.resize(format.bytes(), 0);
-        pipe.read_exact(&mut raw)?;
-        sums.push(checksum(&raw));
-        if index >= batch.target {
+    let mut sums = buffer(batch.end - batch.download)?;
+    let mut scratch = buffer(BLOCK)?;
+    scratch.resize(BLOCK, 0);
+    let mut download = Download { pipe, scratch, sum: 0 };
+    for index in batch.download..batch.end {
+        download.sum = 0;
+        if index < batch.target {
+            download.blocks(format.bytes(), |_| Ok(()))?;
+        } else {
             frames.push(VideoFrame {
                 width: format.width,
                 height: format.height,
-                data: planes(format, raw)?,
+                data: download.planes(format)?,
                 color: ColorInfo::REC709,
                 par: (1, 1),
                 pts: Tick::ZERO,
             });
         }
+        sums.push(download.sum);
     }
-    if pipe.read(&mut [0])? != 0 {
+    if download.pipe.read(&mut [0])? != 0 {
         return Err(invalid());
     }
-    Ok(Output { frames, sums })
+    Ok(Output { frames, sums, first_ordinal: batch.download - batch.start })
 }
 
 impl Output {
@@ -118,7 +158,7 @@ impl Output {
         if !headers.into_iter().all(|seen| seen) || !text.ends_with('\n') {
             return Err(invalid());
         }
-        for (ordinal, sum) in self.sums.into_iter().enumerate() {
+        for (ordinal, sum) in (self.first_ordinal..).zip(self.sums) {
             let mut fields = lines.next().ok_or_else(invalid)?.split(',').map(str::trim);
             for expected in [0, ordinal, ordinal, 1, format.bytes()] {
                 if fields.next().and_then(|s| s.parse::<usize>().ok()) != Some(expected) {
@@ -145,7 +185,7 @@ mod tests {
     use crate::craft_source::hardware::Codec;
 
     fn batch(ten: bool) -> Batch {
-        Batch { format: Format { width: 2, height: 2, codec: Codec::Hevc, ten }, start: 3, target: 4, end: 5 }
+        Batch { format: Format { width: 2, height: 2, codec: Codec::Hevc, ten }, start: 3, download: 3, target: 4, end: 5 }
     }
 
     // Two synthetic NV12 frames, including the preroll. Adler sums calculated
@@ -175,6 +215,38 @@ mod tests {
         }
         assert!(read(batch, &raw[..11]).is_err());
         assert!(read(batch, &[0; 13][..]).is_err());
+    }
+
+    #[test]
+    fn surface_trim_refuses_rebased_time_and_untrimmed_pixels() {
+        let batch = Batch { download: 4, ..batch(false) };
+        let raw: Vec<_> = (1..=12).collect();
+        let trimmed = RECEIPT.replace("0,0,0,1,6,0x00380015\n", "");
+        let decode = |text: &str| read(batch, &raw[6..])?.verify(batch.format, text.as_bytes());
+        assert_eq!(decode(&trimmed).unwrap().len(), 1);
+        assert!(decode(&trimmed.replace("0,1,1,", "0,0,0,")).is_err());
+        assert!(decode(RECEIPT).is_err());
+        assert!(read(batch, &raw[..]).is_err());
+    }
+
+    #[test]
+    fn partial_final_blocks_preserve_p010_chroma_and_checksum_each_frame_independently() {
+        let format = Format { width: 514, height: 258, ..batch(true).format };
+        let batch = Batch { format, target: 3, ..batch(true) };
+        let pixels = (format.width * format.height) as usize;
+        let codes = (0..format.bytes()).map(|i| (i % 1024) as u16);
+        let raw: Vec<_> = codes.flat_map(|code| (code << 6).to_le_bytes()).collect();
+        let output = read(batch, &raw[..]).unwrap();
+        let expected: Vec<_> = raw.chunks_exact(format.bytes()).map(|bytes| super::checksum(0, bytes)).collect();
+        assert_eq!(output.sums, expected);
+        for (i, frame) in output.frames.iter().enumerate() {
+            let PixelData::Yuv16 { planes: [y, cb, cr], .. } = &frame.data else { panic!("expected P010") };
+            let offset = i * format.bytes() / 2;
+            assert!(y.iter().copied().eq((0..pixels).map(|j| ((offset + j) % 1024) as u16)));
+            for (channel, plane) in [cb, cr].into_iter().enumerate() {
+                assert!(plane.iter().copied().eq((0..pixels / 4).map(|j| ((offset + pixels + 2 * j + channel) % 1024) as u16)));
+            }
+        }
     }
 
     #[test]

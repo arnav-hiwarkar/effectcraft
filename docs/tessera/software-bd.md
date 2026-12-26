@@ -1,0 +1,121 @@
+# Comparing installed libaom and Kvazaar with the built-in encoders
+
+**Unmeasured.** This offline gate reads measurements supplied by the experimenter.
+It does not run the encoders, verify a decoder or select a default.
+See [installed software encoders](opus-software.md) for the Linux CLI routes.
+
+## Hypothesis and disproof
+
+Dense 4K AV1 may leave enough work in the encoder for realtime libaom to
+save whole-export time. Test fast Kvazaar separately against current HEVC
+including its existing shortcuts. Count both processes, the trial, conversion,
+transfer, rendering, audio, drain, mux and publication. Compare actual video
+payload at equal decoded quality. A candidate that is slower and larger on
+the same scene and plane loses that regime.
+
+For a quick upper bound, time the same pipeline with a free video encoder,
+preserving all other work and dependencies. If the remaining critical path
+exceeds 10% of today's time, even a free encoder cannot deliver 10× there.
+A short trial alone cannot do it either. On a single-group movie of at least
+two frames the old trial cost at most ten pictures. Even if each picture
+cost the same and everything else were free, replacing ten trial pictures
+with two gives at most (10 + 2) / (2 + 2) = 3× for that case. A one-frame
+movie under that model tops out at (10 + 1) / (1 + 1) = 5.5×. The actual
+startup and key picture costs need measurement.
+
+A movie ending before its second key deadline tests only the first one or
+two pictures at the requested period. Longer jobs still test two keys at a
+shortened period. The live key spacing and sequence checks stay active.
+Kvazaar must supply the same VPS, SPS and PPS as the trial on its first IDR
+and every later IDR. Disagreement ends the job before a mismatched sample
+can reach the MP4 track. A build that changes sets with the period can
+therefore fail after opening. Retain the old destination and record the
+failure, even if an independent decoder tolerates the mismatch.
+
+## Evidence for each experiment
+
+Use a single export build and machine. Run once per provider with a separate
+manifest. The baseline runs without a helper and uses the current built-in
+encoder of the same codec. Pin the helper and record the actual receipt,
+runtime libraries, effective controls, thread budget, system, build flags,
+input versions, decoder, measurement method and complete scene list in the
+paired experiment manifest. Keep rate control in bitrate mode. Record the
+actual video sample bytes excluding the container and audio. Keep total file
+size, bitrate compliance and peak process-tree memory as separate evidence.
+
+Use the same pre-encode I420 frames, dimensions, timebase, frame count, key
+period, colour, audio, render path and cache policy on both sides of a case.
+Hash the case manifest containing these invariants, excluding encoder choice
+and sweep target. Require fresh cold exports with no retained result hits.
+Alternate baseline and candidate, five times per point. Use the same
+repeatable video payload and quality for the five timings or hold the point
+and investigate variability. Include every planned point, including failed
+attempts in the experiment record. Do not cherry-pick successful exports.
+
+The producer may mark a row `verified` only after independent decode and
+verification of actual provider, picture order and count, duration, seek at
+keys, colour and range, bit depth, metadata, audio sync and rate intent. A
+fallback, crash, timeout, wrong input or failed control invalidates that
+sweep. Measure per-plane PSNR from pooled squared error against the common
+8-bit reference in the same code range. Check worst frames, temporal dips,
+text edges, structural quality and fault preservation separately. These
+conditions and the hashes are attestations by the experimenter. The tool
+checks identity consistency and arithmetic only.
+
+| Case labels | Regime and way to disprove the gain |
+| --- | --- |
+| `demo`, `title`, `cards` | Mixed and static graphics. Include cuts, coloured text and held backgrounds. Small files can expose overhead and chroma loss. |
+| `moving`, `footage` | Sustained motion and noisy camera detail. Look for rate overshoot, temporal dips and CPU contention. |
+| `heavy` | Effect-heavy composition. The remaining render path can rule out an encoder-only gain. |
+| `cards4k`, `moving4k`, `footage4k` | Separate UHD static, motion and footage runs. Include pipe traffic, memory pressure and tail latency. |
+| `short` | A single group. Charge startup and the full trial. Also exercise one-frame and key-period boundaries separately. |
+| `alpha`, `10-bit`, `odd` | Distinct negative controls. Require explicit refusal before submission with no conversion to fit the helper. Never count fallback as helper throughput. |
+
+## Offline input
+
+The binary lives in the standalone `helpers/software` package. Supply one
+headerless TSV on stdin. Commit and SHA-256 fields use full lowercase hex.
+
+```text
+software-bd aom-av1 HEAD MANIFEST_SHA256 < av1.tsv
+software-bd kvazaar HEAD MANIFEST_SHA256 < hevc.tsv
+```
+
+Each positive row has 16 tab-separated fields in this order.
+
+```text
+head  manifest_sha256  scene  case_sha256  encoder  verified  kbps  video_bytes  psnr_y  psnr_u  psnr_v  us1  us2  us3  us4  us5
+```
+
+Use `craft-av1` and `aom-av1` together, or `craft-hevc` and `kvazaar`.
+Times are integer microseconds for whole exports. Negative rows contain
+only the first six fields, with the selected helper in field five and
+`declined` in field six. Every case needs its own digest. A positive case
+must keep its digest across both encoders and all rate points.
+
+## Decision
+
+For each scene and each of Y, U and V, order each encoder's points by
+requested kbps. Require strictly increasing actual bytes and PSNR. Flat,
+infinite, non-monotone and undersampled curves hold. Plan enough sweep
+points for at least four on **each** side inside the common quality range.
+A small overlap can still be unrepresentative. Inspect the printed dB
+intervals against the intended delivery range.
+
+Integrate shape-preserving cubic Hermite curves for log video bytes and log
+median time over that interval, without extrapolation. BD-rate is the
+exponentiated mean log byte difference (candidate minus baseline), minus
+one, expressed as a percentage. Speed is the exponentiated mean log time
+difference (baseline minus candidate). Equal duration makes the byte ratio
+the rate ratio. Weight scenes equally within each plane and report both the
+geometric mean and worst case. No aggregate is issued for partial coverage.
+
+* **KILL** (exit 2) flags a slower and larger matched-quality scene on any
+  one plane. Inspect the scene rows to identify that regime.
+* **HOLD** (exit 1) covers invalid input, incomplete evidence and tradeoffs
+  outside the numerical budget.
+* **PASS** (exit 0) uses the stricter [software trial](software.md) budget
+  for these supported cases. Every plane needs geometric mean speed at
+  least 3×, no scene slower than baseline and no positive scene BD-rate.
+  The three refusals are required and excluded from the means. This result
+  alone cannot qualify a provider for release or general format coverage.

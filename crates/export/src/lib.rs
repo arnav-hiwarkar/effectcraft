@@ -52,6 +52,8 @@ pub mod jnd;
 mod kept;
 pub mod lattice;
 mod out;
+#[cfg(target_os = "linux")]
+pub mod peak;
 mod pipeline;
 pub mod plan;
 mod png_cycle;
@@ -366,6 +368,17 @@ async fn export_with_policy(
     even_groups: bool,
     delivered: impl FnOnce(&Cx<'_>),
 ) -> Result<Report> {
+    export_with_setup(job, progress, policy, even_groups, |_| {}, delivered).await
+}
+
+async fn export_with_setup(
+    job: &Job<'_>,
+    progress: &mut dyn FnMut(&Progress) -> bool,
+    policy: kept::RateReuse,
+    even_groups: bool,
+    prepare: impl FnOnce(&mut Cx<'_>),
+    delivered: impl FnOnce(&Cx<'_>),
+) -> Result<Report> {
     // Idle preparation calls export_with directly. A public export holds
     // foreground priority through finalization, cancellation and teardown.
     #[cfg(not(target_arch = "wasm32"))]
@@ -373,6 +386,7 @@ async fn export_with_policy(
     let t0 = Instant::now();
     let mut cx = Cx::new(job);
     cx.even_groups = even_groups;
+    prepare(&mut cx);
     if let Some(kept) = &mut cx.kept {
         kept.rate_reuse = policy;
     }
@@ -521,6 +535,8 @@ impl State<'_> {
     /// Count `n` more frames; `Err(Cancelled)` when the callback says stop.
     pub(crate) fn advance(&mut self, n: u64) -> Result<()> {
         check_vector_draw(self.vector_failure)?;
+        #[cfg(target_os = "linux")]
+        peak::enforce()?;
         self.done += n;
         let p = self.snapshot();
         if (self.progress)(&p) { Ok(()) } else { Err(ExportError::Cancelled) }

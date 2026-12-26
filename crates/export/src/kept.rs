@@ -1215,12 +1215,12 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
     fn take(&mut self, stream: &Stream, piece: &Piece) -> Option<EncodedUnit> {
         #[cfg(not(target_arch = "wasm32"))]
         if stream.independent() && !stream.cx.job.options.staged_timeline {
-            let segment = stream.segment(*piece)?;
-            if segment.large() && stream.segment_spill() {
-                self.segment = Some(segment);
+            let read = stream.group_read(*piece)?;
+            if read.bytes > MAX_PIECE as u64 && stream.segment_spill() {
+                self.segment = Some(stream.segment(read)?);
                 return None;
             }
-            return segment.buffered(stream.kept);
+            return stream.buffered_group(read);
         }
         if self.read.is_empty() {
             let next = self.pieces.iter().take_while(|p| matches!(p, Piece::Kept { .. })).take(self.ahead - 1);

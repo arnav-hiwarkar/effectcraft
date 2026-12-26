@@ -194,6 +194,8 @@ pub(crate) fn admit(job: &crate::Cx<'_>, comp: &Comp, total: u64) -> Window<'sta
     // and unmeasured allocations. Respect a smaller session budget too.
     let budget = effectcraft_render::memory::Accountant::global().budget() as u64;
     let limit = free.map_or(crate::CACHE_BUDGET as u64, |n| n / 2).min(budget);
+    #[cfg(target_os = "linux")]
+    let limit = crate::peak::batch_budget(limit);
     let window = reserve(&RESERVED, limit, frame, requested, job.output.format.is_movie());
     #[cfg(not(target_arch = "wasm32"))]
     let window = if credits::enabled() {

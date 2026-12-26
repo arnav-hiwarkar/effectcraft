@@ -107,6 +107,8 @@ pub struct Renderer<'a> {
     /// The job this frame is one of, when its frames share the pictures of nested comps: a
     /// number no other job over the same [`Renderer::cache`] has, for an unchanged project.
     pub job: Option<u64>,
+    /// Optional batch plan for an immutable CPU export job.
+    pub effect_plan: Option<&'a cache::EffectPlan>,
     /// Current nesting depth (precomp recursion guard).
     depth: usize,
     /// The project's colour pipeline (bit depth, working space, linear blending).

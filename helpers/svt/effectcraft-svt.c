@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Operator-built Linux sidecar only. No codec objects in the app or its build.
+// Protocol and resource limits are mirrored in host/hardware/software/svt.rs.
+#define _POSIX_C_SOURCE 200809L
+#include <EbSvtAv1Enc.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#if SVT_AV1_VERSION_MAJOR != 4 || SVT_AV1_VERSION_MINOR != 0 || SVT_AV1_VERSION_PATCHLEVEL != 0
+#error This experiment targets the SVT-AV1 4.0.0 API
+#endif
+
+enum { MAGIC, PRESET, WIDTH, HEIGHT, NUM, DEN, FRAMES, KBPS, KEYINT, LEVEL, WORDS };
+enum { CONSUMED, PACKET, END };
+static uint32_t plan[WORDS];
+static int wire;
+static EbComponentType *encoder;
+
+// A failed peer must never report a clean drain. Process exit also cancels a
+// sibling blocked in a codec call. The host owns all publication decisions.
+static void require(int condition) {
+    if (!condition) _exit(1);
+}
+
+static void send_bytes(const uint8_t *p, size_t n) {
+    while (n) {
+        ssize_t k = write(wire, p, n);
+        if (k < 0 && errno == EINTR) continue;
+        require(k > 0);
+        p += k;
+        n -= (size_t)k;
+    }
+}
+
+static void send_word(uint32_t v) {
+    uint8_t bytes[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) };
+    send_bytes(bytes, sizeof bytes);
+}
+
+static uint32_t receive_word(void) {
+    uint8_t bytes[4];
+    size_t n = 0;
+    while (n < sizeof bytes) {
+        ssize_t k = read(wire, bytes + n, sizeof bytes - n);
+        if (k < 0 && errno == EINTR) continue;
+        require(k > 0);
+        n += (size_t)k;
+    }
+    uint32_t value = 0;
+    for (unsigned i = 0; i < 4; ++i) value |= (uint32_t)bytes[i] << (8 * i);
+    return value;
+}
+
+static void open_stream(void) {
+    const char *version = svt_av1_get_version();
+    require(version && (!strcmp(version, "v4.0.0") || !strcmp(version, "4.0.0")));
+    EbSvtAv1EncConfiguration cfg = {0};
+    require(svt_av1_enc_init_handle(&encoder, &cfg) == EB_ErrorNone);
+    cfg.source_width = plan[WIDTH];
+    cfg.source_height = plan[HEIGHT];
+    cfg.frame_rate_numerator = plan[NUM];
+    cfg.frame_rate_denominator = plan[DEN];
+    cfg.encoder_bit_depth = 8;
+    cfg.encoder_color_format = EB_YUV420;
+    cfg.color_primaries = 1;
+    cfg.transfer_characteristics = 1;
+    cfg.matrix_coefficients = 1;
+    cfg.color_range = 0;
+    cfg.enc_mode = (int8_t)plan[PRESET];
+    cfg.level_of_parallelism = plan[LEVEL];
+    cfg.rate_control_mode = SVT_AV1_RC_MODE_CBR;
+    cfg.target_bit_rate = plan[KBPS] * 1000;
+    cfg.pred_structure = 1; // low delay
+    cfg.intra_refresh_type = SVT_AV1_KF_REFRESH;
+    cfg.intra_period_length = (int32_t)plan[KEYINT] - 1;
+    cfg.enable_overlays = false;
+    cfg.enable_tf = 0;
+    cfg.look_ahead_distance = 0;
+    require(svt_av1_enc_set_parameter(encoder, &cfg) == EB_ErrorNone);
+    require(svt_av1_enc_init(encoder) == EB_ErrorNone);
+    EbBufferHeaderType *header = NULL;
+    require(svt_av1_enc_stream_header(encoder, &header) == EB_ErrorNone);
+    require(header && header->p_buffer && header->n_filled_len && header->n_filled_len <= 4096);
+    // Echo the accepted request. This is not an effective-settings readback.
+    for (unsigned i = 0; i < WORDS; ++i) send_word(plan[i]);
+    send_word(header->n_filled_len);
+    send_bytes(header->p_buffer, header->n_filled_len);
+    require(svt_av1_enc_stream_header_release(header) == EB_ErrorNone);
+}
+
+// The low-delay receive API may block. Keep input moving while it does.
+// Serialize each complete reply, including its payload. An output that races
+// ahead of send_picture returning must wait for the corresponding release.
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t released = PTHREAD_COND_INITIALIZER;
+static uint32_t consumed;
+
+static void *drain(void *unused) {
+    (void)unused;
+    uint32_t count = 0;
+    int eos = 0;
+    while (!eos) {
+        EbBufferHeaderType *out = NULL;
+        EbErrorType result = svt_av1_enc_get_packet(encoder, &out, count == plan[FRAMES]);
+        require(result == EB_ErrorNone && out);
+        require(!(out->flags & (EB_BUFFERFLAG_ERROR_MASK | EB_BUFFERFLAG_SHOW_EXT | EB_BUFFERFLAG_IS_ALT_REF)));
+        eos = (out->flags & EB_BUFFERFLAG_EOS) != 0;
+        if (out->n_filled_len) {
+            require(count < plan[FRAMES] && out->pts == (int64_t)count);
+            require(out->p_buffer && out->n_filled_len <= (16u << 20));
+            require(!pthread_mutex_lock(&lock));
+            while (consumed <= count) require(!pthread_cond_wait(&released, &lock));
+            send_word(PACKET);
+            send_word(count++);
+            send_word(out->n_filled_len);
+            send_bytes(out->p_buffer, out->n_filled_len);
+            require(!pthread_mutex_unlock(&lock));
+        } else {
+            require(eos);
+        }
+        svt_av1_enc_release_out_buffer(&out);
+    }
+    require(count == plan[FRAMES]);
+    return NULL;
+}
+
+int main(void) {
+    // The duplex socket arrives on fd 1. Keep library diagnostics off it.
+    wire = dup(STDOUT_FILENO);
+    require(wire >= 0 && dup2(STDERR_FILENO, STDOUT_FILENO) == STDOUT_FILENO);
+    for (unsigned i = 0; i < WORDS; ++i) plan[i] = receive_word();
+    require(plan[MAGIC] == 0x31545653u);
+    uint32_t w = plan[WIDTH], h = plan[HEIGHT], p = plan[PRESET];
+    require(p == 4 || p == 6 || p == 8 || p == 10);
+    require(w >= 64 && w <= 4096 && h >= 64 && h <= 2160 && !((w | h) & 1));
+    require(plan[DEN] && plan[DEN] <= 1001 && plan[NUM] >= plan[DEN] && plan[NUM] <= 120 * plan[DEN]);
+    require(plan[FRAMES] && plan[FRAMES] <= 10000000 && plan[KEYINT] && plan[KEYINT] <= 100000);
+    require(plan[KBPS] >= 50 && plan[KBPS] <= 100000 && (plan[LEVEL] == 1 || plan[LEVEL] == 2));
+    uint32_t y = w * h, stride = y + y / 2;
+    struct stat st;
+    require(!fstat(STDIN_FILENO, &st) && S_ISREG(st.st_mode) && st.st_size == 2 * stride);
+    uint8_t *slots = mmap(NULL, 2 * stride, PROT_READ, MAP_SHARED, STDIN_FILENO, 0);
+    require(slots != MAP_FAILED);
+    open_stream();
+    pthread_t reader;
+    require(!pthread_create(&reader, NULL, drain, NULL));
+    for (uint32_t i = 0; i < plan[FRAMES]; ++i) {
+        require(receive_word() == i);
+        uint8_t *base = slots + (i % 2) * stride;
+        EbSvtIOFormat image = {
+            .luma = base, .cb = base + y, .cr = base + y + y / 4,
+            .y_stride = w, .cb_stride = w / 2, .cr_stride = w / 2
+        };
+        EbBufferHeaderType input = {
+            .size = sizeof input, .p_buffer = (uint8_t *)&image,
+            .n_filled_len = stride, .n_alloc_len = stride,
+            .pts = i, .pic_type = EB_AV1_INVALID_PICTURE
+        };
+        // The pinned API imports the picture during this call. A backend
+        // retaining the source pointers would need a separate release hook.
+        require(svt_av1_enc_send_picture(encoder, &input) == EB_ErrorNone);
+        require(!pthread_mutex_lock(&lock));
+        send_word(CONSUMED);
+        send_word(consumed++);
+        require(!pthread_cond_signal(&released));
+        require(!pthread_mutex_unlock(&lock));
+    }
+    EbBufferHeaderType eos = { .size = sizeof eos, .flags = EB_BUFFERFLAG_EOS };
+    require(svt_av1_enc_send_picture(encoder, &eos) == EB_ErrorNone);
+    require(!pthread_join(reader, NULL));
+    require(svt_av1_enc_deinit(encoder) == EB_ErrorNone);
+    require(svt_av1_enc_deinit_handle(encoder) == EB_ErrorNone);
+    require(!munmap(slots, 2 * stride));
+    send_word(END);
+    send_word(consumed);
+    return 0;
+}

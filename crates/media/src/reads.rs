@@ -53,7 +53,7 @@ pub(crate) fn note_all(files: &ReadFiles) {
 /// What is read here depends on more than its files (another decoder than usual made it):
 /// nothing made of it may be kept past this session. Entries in memory pass that on with
 /// their list.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(crate) fn note_unrepeatable() {
     let mut files = ReadFiles::default();
     files.mark_incomplete();

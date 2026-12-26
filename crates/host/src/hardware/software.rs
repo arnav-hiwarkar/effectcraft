@@ -5,6 +5,10 @@
 //! frame: it shows that this build takes them, gives the codec configuration, and checks where the
 //! key frames land, so a program that does not fit leaves the built-in encoder to do the work.
 
+// The explicitly pinned SVT shared-memory helper instead provides its
+// sequence header at open, before receiving real pictures.
+mod svt;
+
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,6 +28,7 @@ const TRIAL_KEYINT: u32 = 8;
 /// One explicitly named encoder program.
 pub(super) struct Software {
     provider: Provider,
+    shared: Option<svt::Preset>,
     program: PathBuf,
     /// The program must have this SHA-256. Without one the export states what it ran.
     pin: Option<[u8; 32]>,
@@ -54,7 +59,14 @@ impl Software {
     /// `api` is `svt-av1`, `aom-av1`, `kvazaar` or `kvazaar-b8`, then optionally `@sha256:HEX`. `None`: another API.
     pub fn parse(api: &str, program: &str) -> Option<Result<Self, String>> {
         let (name, digest) = api.split_once('@').map_or((api, None), |(name, digest)| (name, Some(digest)));
-        let provider = match name.to_ascii_lowercase().as_str() {
+        let name = name.to_ascii_lowercase();
+        let shared = svt::Preset::parse(&name);
+        if shared.is_some() && digest.is_none() {
+            return Some(Err("the experimental SVT helper requires @sha256:HEX".into()));
+        }
+        let provider = match name.as_str() {
+            // Share the existing SVT input validation. Only the CLI uses its argv.
+            _ if shared.is_some() => Provider::SvtAv1P10,
             "svt-av1" => Provider::SvtAv1P10,
             "aom-av1" => Provider::AomAv1Realtime8,
             "kvazaar" => Provider::KvazaarHevcFast,
@@ -65,10 +77,13 @@ impl Software {
         if !program.is_absolute() {
             return Some(Err("a software encoder needs an absolute executable path".into()));
         }
-        Some(digest.map(pin).transpose().map(|pin| Self { provider, program, pin }))
+        Some(digest.map(pin).transpose().map(|pin| Self { provider, program, pin, shared }))
     }
 
     pub fn name(&self) -> &'static str {
+        if self.shared.is_some() {
+            return "SVT-AV1 shared input";
+        }
         match self.provider {
             Provider::SvtAv1P10 => "SVT-AV1",
             Provider::AomAv1Realtime8 => "libaom",
@@ -117,6 +132,11 @@ impl Software {
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         let declined = HardwareRefusal::Declined;
         let request = self.request(r).map_err(declined)?;
+        if let Some(preset) = self.shared {
+            let expected_sha256 = self.pin.ok_or_else(|| declined("missing SVT helper pin".into()))?;
+            let install = Install { executable: &self.program, expected_sha256 };
+            return svt::open(preset, install, request, r, by, stop, earlier);
+        }
         let sha256 = match self.pin {
             Some(pin) => pin,
             // The adapter hashes the file it runs once more and compares.
@@ -569,6 +589,25 @@ mod tests {
             let trial = trial_request(whole);
             assert!(trial.validate().is_ok());
             assert!(trial.frames > trial.period() + 1 && trial.frames > whole.frames);
+        }
+    }
+
+    #[test]
+    fn shared_input_requires_a_pin_and_preserves_the_av1_refusals() {
+        let parse = |api| Software::parse(api, "/opt/effectcraft-svt");
+        assert!(parse("svt-shm-p8").is_some_and(|r| r.is_err()));
+        assert!(parse("svt-shm-p12").is_none());
+        let av1 = request(HardwareCodec::Av1);
+        let api = format!("svt-shm-p8@sha256:{}", "fe".repeat(32));
+        let enc = parse(&api).expect("shared helper").expect("pin");
+        assert!(enc.request(&av1).is_ok());
+        for bad in [
+            HardwareRequest { bit_depth: 10, ..av1 },
+            HardwareRequest { quality: Some(60), ..av1 },
+            HardwareRequest { width: 127, ..av1 },
+            HardwareRequest { codec: HardwareCodec::Hevc, ..av1 },
+        ] {
+            assert!(enc.request(&bad).is_err());
         }
     }
 
