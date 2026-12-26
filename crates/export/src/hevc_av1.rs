@@ -398,13 +398,21 @@ impl VideoEncoder for Av1 {
     fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {
         self.encode_with_priors(pixels, index, None)
     }
-    fn encode_with_priors(&mut self, pixels: &Pixels, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
-        let frame = pixels.planes(self.bits, self.w, self.h)?;
-        if let Some(hold) = &mut self.hold
-            && let Some(packet) = hold.display(&mut self.enc, index, &frame, &self.planes.buf)?
-        {
-            return Ok(vec![packet]);
+    fn encode_shared(&mut self, pixels: &Arc<Pixels>, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
+        let packets = self.encode_with_priors(pixels, index, hints)?;
+        if let Some(hold) = &mut self.hold {
+            hold.bind(pixels);
         }
+        Ok(packets)
+    }
+    fn encode_with_priors(&mut self, pixels: &Pixels, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
+        let frame = match &mut self.hold {
+            Some(hold) => match hold.decide(&mut self.enc, index, pixels, &self.planes.buf)? {
+                hold::Decision::Display(packet) => return Ok(vec![packet]),
+                hold::Decision::Encode(frame) => frame,
+            },
+            None => pixels.planes(self.bits, self.w, self.h)?,
+        };
         let w = self.w as usize;
         let shared = hints.and_then(|h| h.shared(pixels, index, (self.w, self.h)));
         let p = self.planes.prepare(&frame, shared);

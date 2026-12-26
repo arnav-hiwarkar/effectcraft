@@ -149,7 +149,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
             let encode = || -> Result<()> {
                 for (j, px) in ready.into_iter().enumerate() {
                     let k = i + j as u64;
-                    for p in job.timed(Stage::Encode, || priors::submit_av1(producer.as_ref(), venc, &px, k))? {
+                    for p in job.timed(Stage::Encode, || priors::submit_av1_shared(producer.as_ref(), venc, &px, k))? {
                         keep(&stream, &p);
                         blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, discard_ns: 0, data: p.data });
                     }

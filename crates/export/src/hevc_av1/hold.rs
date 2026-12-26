@@ -2,19 +2,27 @@
 //! saved CDFs. A shown key cannot. See AV1 §§5.9, 6.8 and 7. No packet from
 //! the previous inter is copied and every output still gets a timed sample.
 
-use std::sync::Arc;
+use std::borrow::Cow;
+use std::sync::{Arc, Weak};
 
 use craft_video::av1::{Encoder, RateControl, decode::SequenceHeader};
 use effectcraft_raster::yuv::{Frame420, Planes};
 use effectcraft_render::memory::MemoryHolder;
 
-use super::{Packet, Result, enc_err};
+use super::{Packet, Pixels, Result, enc_err};
 use crate::hardware::next_obu;
+
+pub(super) enum Decision<'a> {
+    Encode(Cow<'a, Frame420>),
+    Display(Packet),
+}
 
 pub(super) struct Hold {
     position: u32,
     skipped: bool,
     showable: Option<u64>,
+    serial: Option<Weak<Pixels>>,
+    parallel: Option<Weak<Frame420>>,
     _deep: Option<Arc<dyn MemoryHolder>>,
 }
 
@@ -48,10 +56,25 @@ impl Hold {
         } else {
             None
         };
-        Some(Self { position: 0, skipped: false, showable: None, _deep: deep })
+        Some(Self { position: 0, skipped: false, showable: None, serial: None, parallel: None, _deep: deep })
     }
 
-    pub(super) fn display(&mut self, enc: &mut Encoder, index: u64, frame: &Frame420, previous: &Planes<u16>) -> Result<Option<Packet>> {
+    pub(super) fn bind(&mut self, pixels: &Arc<Pixels>) {
+        self.serial = self.showable.map(|_| Arc::downgrade(pixels));
+    }
+
+    // The weak observer prevents address recycling without keeping the
+    // planes alive. Arc::make_mut must detach it before writing. Consume
+    // the old serial binding even on a transition to an unshared submission.
+    fn shared(&mut self, pixels: &Pixels) -> bool {
+        let serial = self.serial.take().is_some_and(|p| std::ptr::eq(p.as_ptr(), pixels));
+        let last = self.parallel.take();
+        let Pixels::Held420(frame) = pixels else { return serial };
+        self.parallel = Some(Arc::downgrade(frame));
+        serial || last.is_some_and(|p| p.as_ptr() == Arc::as_ptr(frame))
+    }
+
+    pub(super) fn decide<'a>(&mut self, enc: &mut Encoder, index: u64, pixels: &'a Pixels, previous: &Planes<u16>) -> Result<Decision<'a>> {
         // Count submissions on this lane. Neighbouring groups may have been
         // assigned to other workers. A skipped encode leaves the codec's
         // internal key counter behind until the next closed group.
@@ -64,14 +87,20 @@ impl Hold {
             self.showable = None;
         }
         self.position += 1;
-        if self.showable.take().and_then(|i| i.checked_add(1)) != Some(index) || !same(frame, previous) {
-            return Ok(None);
+        let shared = self.shared(pixels);
+        let adjacent = self.showable.take().and_then(|i| i.checked_add(1)) == Some(index);
+        if !adjacent || !shared {
+            let cfg = enc.config();
+            let frame = pixels.planes(cfg.bit_depth, cfg.width, cfg.height)?;
+            if !adjacent || !same(&frame, previous) {
+                return Ok(Decision::Encode(frame));
+            }
         }
         self.skipped = true;
         self.showable = Some(index);
         log::debug!(target: "effectcraft_export", "AV1 display held inter index={index} slot=0");
         // OBU_FRAME_HEADER, size 1, show_existing_frame=1, map_idx=0, trailing_one_bit.
-        Ok(Some(Packet { data: vec![0x1a, 1, 0x88], key: false, cto: 0 }))
+        Ok(Decision::Display(Packet { data: vec![0x1a, 1, 0x88], key: false, cto: 0 }))
     }
 
     pub(super) fn observe(&mut self, index: u64, packet: &craft_video::av1::Packet, frame: &Frame420, previous: &mut Planes<u16>) {
@@ -110,7 +139,7 @@ mod tests {
     use effectcraft_time::FrameRate;
 
     use super::*;
-    use crate::encode::{Codes, Pixels, VideoEncoder};
+    use crate::encode::{Codes, VideoEncoder};
     use crate::hevc_av1::Av1;
 
     #[test]
@@ -154,6 +183,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mixed_submissions_and_copy_on_write_do_not_revive_an_earlier_picture() {
+        let mut om = OutputModule::for_format(OutputFormat::Av1);
+        om.codec.profile = CodecProfile::Main;
+        om.codec.rate_control = RateControlMode::Quality;
+        om.keyframe_interval = 12;
+        let codes = Codes { primaries: 1, transfer: 1, matrix: 1 };
+        let mut encoder = Av1::new(16, 16, FrameRate::FPS_25, &om, codes).unwrap();
+        encoder.hold = Some(Hold::new(&encoder.enc, None).unwrap());
+        let serial = Arc::new(Pixels::Rgba(vec![255; 16 * 16 * 4]));
+        let observer = Arc::downgrade(&serial);
+        let mut parallel = Pixels::Held420(Arc::new(Frame420::Bits8(Planes { y: vec![16; 256], u: vec![128; 64], v: vec![128; 64] })));
+        let displayed = |packets: Vec<Packet>| {
+            let [packet] = packets.as_slice() else { panic!("one packet per frame") };
+            next_obu(&mut packet.data.as_slice()).unwrap().0 == 3
+        };
+        let mut submit = |k| displayed(encoder.encode_shared(&serial, k, None).unwrap());
+        assert!(!submit(0));
+        assert!(!submit(1));
+        assert!(submit(2));
+        assert!(!displayed(encoder.encode(&parallel, 3).unwrap()));
+        assert!(!displayed(encoder.encode_shared(&serial, 4, None).unwrap()));
+        drop(serial);
+        assert!(observer.upgrade().is_none());
+        assert!(!displayed(encoder.encode(&parallel, 5).unwrap()));
+        assert!(displayed(encoder.encode(&parallel, 6).unwrap()));
+        let Pixels::Held420(frame) = &mut parallel else { unreachable!() };
+        let Frame420::Bits8(p) = Arc::make_mut(frame) else { unreachable!() };
+        p.v[63] += 1;
+        assert!(!displayed(encoder.encode(&parallel, 7).unwrap()));
+        assert!(displayed(encoder.encode(&parallel, 8).unwrap()));
     }
 
     #[test]
