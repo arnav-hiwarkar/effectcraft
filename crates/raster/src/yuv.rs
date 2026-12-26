@@ -349,13 +349,27 @@ pub fn rgba_to_yuv420_mean(rgba: &[u8], w: usize, h: usize) -> Planes<u8> {
     let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
     // (limited-range codes are in 16..=240, where adding half and truncating rounds)
     let code = |x: f32| crate::whole(x + 0.5) as u8;
-    p.y.par_chunks_mut(w * 2).zip(p.u.par_chunks_mut(cw).zip(p.v.par_chunks_mut(cw))).zip(px.par_chunks(w * 2)).for_each(|((yr, (ur, vr)), src)| {
+    // Each Rayon job can borrow its last converted pair. Output chunks are
+    // disjoint. The borrows end with the job. A single trailing row must
+    // form its own chroma even when it matches the preceding top row.
+    type Pair<'a> = (&'a [[u8; 4]], &'a [u8], &'a [u8], &'a [u8]);
+    let pairs = p.y.par_chunks_mut(w * 2).zip(p.u.par_chunks_mut(cw).zip(p.v.par_chunks_mut(cw))).zip(px.par_chunks(w * 2));
+    pairs.for_each_init(Option::<Pair<'_>>::default, |previous, ((yr, (ur, vr)), src)| {
+        if let Some((last, y, u, v)) = *previous
+            && yr.len() == y.len()
+            && src == last
+        {
+            yr.copy_from_slice(y);
+            ur.copy_from_slice(u);
+            vr.copy_from_slice(v);
+            return;
+        }
         for (y, p) in yr.iter_mut().zip(src) {
             *y = code(16.0 + 219.0 * luma(colour(p)));
         }
         let (top, bottom) = src.split_at(w);
         let bottom = if bottom.is_empty() { top } else { bottom };
-        for ((a, b), (u, v)) in top.chunks(2).zip(bottom.chunks(2)).zip(ur.iter_mut().zip(vr)) {
+        for ((a, b), (u, v)) in top.chunks(2).zip(bottom.chunks(2)).zip(ur.iter_mut().zip(vr.iter_mut())) {
             let mut mean = [0f32; 3];
             for p in [a.first(), a.last(), b.first(), b.last()].into_iter().flatten() {
                 for (m, c) in mean.iter_mut().zip(colour(p)) {
@@ -366,6 +380,7 @@ pub fn rgba_to_yuv420_mean(rgba: &[u8], w: usize, h: usize) -> Planes<u8> {
             *u = code(128.0 + 224.0 * ((mean[2] - l) / 1.8556));
             *v = code(128.0 + 224.0 * ((mean[0] - l) / 1.5748));
         }
+        *previous = Some((src, yr, ur, vr));
     });
     p
 }

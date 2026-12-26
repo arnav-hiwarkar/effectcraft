@@ -56,15 +56,29 @@ impl Budget {
         let remaining = count.checked_sub(frames).ok_or("VT quality delivered extra pictures")?;
         let reference = u128::from(reference);
         let bytes = u128::from(bytes);
-        if bytes * 20 > reference * 21 {
-            return Err("VT quality has already exceeded the matched video byte budget");
+        // jobs::place rejects empty packets. Debit one byte per owed
+        // picture, including pictures delayed until the flush batch.
+        let minimum = bytes + u128::from(remaining);
+        if minimum * 20 > reference * 21 {
+            return Err("VT quality cannot fit the remaining pictures in the matched video byte budget");
+        }
+        if remaining == 0 && bytes * 20 < reference * 19 {
+            return Err("VT quality finished below the matched video byte budget");
         }
         if let Some(peak) = &self.peak {
-            // Partition the remaining samples into disjoint groups. Each
-            // group fits inside one second. Even the partial last group
-            // gets a full peak, so this is an upper bound, not a forecast.
-            let groups = remaining.div_ceil(u64::from(peak.samples));
-            let possible = bytes + u128::from(groups) * u128::from(peak.limit);
+            let window = count.min(u64::from(peak.samples));
+            let limit = u64::from(peak.limit);
+            // The first IDR may use almost the entire peak. Its window
+            // must still have room for the other pictures. Once full, each
+            // new picture displaces at least one byte from the old window.
+            if peak.bytes + window.saturating_sub(frames) > limit {
+                return Err("VT quality cannot fit the first window under the one-second limit");
+            }
+            // After the one-byte floor, every group of up to 'window'
+            // pictures has at most (limit - window) excess bytes. Even a
+            // partial tail is contained in a full window ending at EOF.
+            let groups = remaining.div_ceil(window);
+            let possible = minimum + u128::from(groups) * u128::from(limit - window);
             if possible * 20 < reference * 19 {
                 return Err("VT quality cannot reach the matched video byte budget under the one-second limit");
             }
@@ -109,6 +123,53 @@ mod tests {
             assert!(run(10).is_ok());
             // Still inside the total guard. Only the shifted second fails.
             assert!(matches!(run(11), Err(Rejection::Budget(_))));
+        }
+    }
+
+    #[test]
+    fn first_key_and_peak_follow_delivery_after_an_empty_reply() {
+        let run = |key, tail| {
+            let mut trial = Trial::new(&scalar([3, 1], 2, 1000));
+            trial.observe(&Verdict::Packets { job: 1, frame: Some(0), slot: Some(0), packets: vec![] }, "")?;
+            let packets = vec![
+                Packet { offset: 0, len: 900, pts: 0, dts: 0, key },
+                Packet { offset: 900, len: tail, pts: 1, dts: 1, key: false },
+            ];
+            trial.observe(&Verdict::Packets { job: 1, frame: None, slot: None, packets }, "")
+        };
+        assert!(run(true, 100).is_ok());
+        assert!(matches!(run(false, 100), Err(Rejection::Protocol(_))));
+        assert!(matches!(run(true, 101), Err(Rejection::Budget(_))));
+    }
+
+    #[test]
+    fn a_burst_must_leave_space_for_delayed_nonempty_pictures() {
+        let rate = [3, 1];
+        let p = scalar(rate, 4, 2103);
+        p.argument().unwrap();
+        // The last partial window shares two pictures with the first.
+        // 1998 bytes are attainable. A reference of 2104 requires 1999.
+        assert!(scalar(rate, 4, 2104).argument().is_err());
+        let mut trial = Trial::new(&p);
+        deliver(&mut trial, Some(0), 0, 998).unwrap();
+        deliver(&mut trial, None, 1, 1).unwrap();
+        deliver(&mut trial, None, 2, 1).unwrap();
+        deliver(&mut trial, None, 3, 998).unwrap();
+        assert!(matches!(deliver(&mut Trial::new(&p), Some(0), 0, 999), Err(Rejection::Budget(_))));
+        let short = scalar(rate, 2, 1000);
+        assert!(deliver(&mut Trial::new(&short), Some(0), 0, 999).is_ok());
+    }
+
+    #[test]
+    fn uncapped_guard_counts_the_delayed_tail_before_the_receipt() {
+        let mut p = scalar([30, 1], 2, 1000);
+        p.max_kbps = None;
+        let mut trial = Trial::new(&p);
+        assert!(matches!(deliver(&mut trial, Some(0), 0, 1050), Err(Rejection::Budget(_))));
+        for (idr, tail, fits) in [(1049, 1, true), (900, 50, true), (900, 49, false)] {
+            let mut trial = Trial::new(&p);
+            deliver(&mut trial, Some(0), 0, idr).unwrap();
+            assert_eq!(deliver(&mut trial, None, 1, tail).is_ok(), fits);
         }
     }
 
