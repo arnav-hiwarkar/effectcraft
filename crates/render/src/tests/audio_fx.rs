@@ -312,6 +312,53 @@ fn extreme_stretches_read_bounded_source() {
 }
 
 #[test]
+fn long_delay_reads_only_reachable_echoes_and_matches_contiguous_input() {
+    struct Counted {
+        windows: bool,
+        frames: AtomicUsize,
+    }
+    impl Counted {
+        fn read(&self, first: i64, len: usize) -> Vec<f32> {
+            self.frames.fetch_add(len, Ordering::Relaxed);
+            (first..first + len as i64).flat_map(|i| [((i % 127) - 50) as f32 / 128.0, -((i % 97) as f32) / 111.0]).collect()
+        }
+    }
+    impl FootageSource for Counted {
+        fn frame(&self, _: ItemId, _: &Footage, _: Tick) -> Option<Arc<Image>> {
+            None
+        }
+        fn audio(&self, _: ItemId, _: &Footage, t: Tick, n: usize, rate: u32) -> Option<Vec<f32>> {
+            Some(self.read(t.to_units_floor(i64::from(rate)), n))
+        }
+        fn audio_windows(&self, _: ItemId, _: &Footage, t: Tick, rate: u32, ranges: &[std::ops::Range<usize>]) -> Option<Vec<Vec<f32>>> {
+            let first = t.to_units_floor(i64::from(rate));
+            self.windows.then(|| ranges.iter().map(|r| self.read(first + r.start as i64, r.len())).collect())
+        }
+    }
+    let (mut p, cid) = comp_with(Some("ec.audio.delay"), &[], false);
+    let comp = p.comp_mut(cid).unwrap();
+    comp.duration = Tick::from_seconds_f64(8.0);
+    comp.layers[0].out_point = comp.duration;
+    comp.layers[0].start_time = Tick(-1);
+    for (start, stretch, sparse) in [(6.0, 100.0, true), (0.99, 100.0, true), (6.0, 80.0, false)] {
+        p.comp_mut(cid).unwrap().layers[0].stretch = stretch;
+        let run = |windows| {
+            let src = Counted { windows, frames: AtomicUsize::new(0) };
+            (mix(&p, &src, cid, start, 256), src.frames.load(Ordering::Relaxed))
+        };
+        let (dense, all) = run(false);
+        let (actual, read) = run(true);
+        assert!(actual.iter().map(|v| v.to_bits()).eq(dense.iter().map(|v| v.to_bits())));
+        assert!(read > 0);
+        if sparse {
+            assert!(read * 10 < all, "read {read} of {all} frames");
+        } else {
+            assert_eq!(read, all);
+        }
+    }
+}
+
+#[test]
 fn delay_offsets_across_blocks() {
     fn click(t: f64) -> (f32, f32) {
         if (t * SR as f64).round() as i64 == 2000 { (1.0, 1.0) } else { (0.0, 0.0) }

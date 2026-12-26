@@ -311,6 +311,46 @@ impl MixEnv<'_, '_> {
         p
     }
 
+    /// A lone delay over random-access stereo can omit the samples between
+    /// echoes. Unit stretch and an integral tick step keep every source piece
+    /// on the same sample grid as layer_raw, even for a fractional start time.
+    fn delay_windows(&self, l: &Layer, params: &Params, i0: i64, n: usize, pre: usize) -> Option<Vec<f32>> {
+        let LayerSource::Footage { item } = l.source else { return None };
+        let ItemKind::Footage(f) = &self.sources.project.item(item)?.kind else { return None };
+        let rate = i64::from(self.rate);
+        if !f.has_audio || f.missing || l.effective_stretch() != 100.0 || TICKS_PER_SECOND % rate != 0 {
+            return None;
+        }
+        // The delay's state stays zero over silence before the layer in point.
+        let active = usize::try_from(i0.checked_sub(units_ceil(l.in_point, self.rate))?).unwrap_or(usize::MAX);
+        let history = pre.min(active);
+        if history / 4 < n {
+            return None;
+        }
+        let tail = audio_fx::DelayTail::new(params, self.rate, history, n)?;
+        let requested: usize = tail.windows().iter().map(|r| r.len()).sum();
+        if requested > MAX_READ {
+            return None;
+        }
+        let step = TICKS_PER_SECOND / rate;
+        let origin = |i: i64| i.checked_mul(step)?.checked_sub(l.start_time.0);
+        let first = origin(i0.checked_sub(history as i64)?)?;
+        origin(i0.checked_add(n as i64)?)?;
+        let t = sample_tick(Tick(first).to_units_floor(rate), self.rate);
+        let mut blocks = self.sources.footage.audio_windows(item, f, t, self.rate, tail.windows())?;
+        for x in blocks.iter_mut().flatten() {
+            // At speed one source_run adds a zero interpolation term, so
+            // negative zero becomes positive. Keep non-finite inputs on it.
+            if !x.is_finite() {
+                return None;
+            }
+            if *x == 0.0 {
+                *x = 0.0;
+            }
+        }
+        tail.render(blocks.iter().map(Vec::as_slice))
+    }
+
     /// The layer's processed audio (effects applied, levels not) for comp sample indices
     /// `i0 .. i0 + n`.
     fn layer_audio(&mut self, l: &Layer, i0: i64, n: usize) -> Vec<f32> {
@@ -322,6 +362,11 @@ impl MixEnv<'_, '_> {
         let reversed = plays_backwards(l);
         let pre_s: f64 = fx.iter().map(|(id, _, p)| audio_fx::preroll(id, p)).sum::<f64>().clamp(0.0, MAX_PREROLL_SECONDS);
         let mut pre = (pre_s * self.rate as f64).ceil() as usize;
+        if let [("ec.audio.delay", _, params)] = fx.as_slice()
+            && let Some(output) = self.delay_windows(l, params, i0, n, pre)
+        {
+            return output;
+        }
         // Before the in point layer_raw supplies silence. Only trim it for a lone
         // compressor: an earlier effect could generate sound or depend on its start time.
         if let [("ec.audio.compressor", _, params)] = fx.as_slice()
