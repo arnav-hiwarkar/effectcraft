@@ -77,22 +77,25 @@ impl ByteSurface {
         self.pair((&blank, &blank), bg_y.as_flattened_mut(), &mut bg_uv, 0)?;
         let pairs = y.par_chunks_exact_mut(2 * stride).zip(uv.par_chunks_exact_mut(stride));
         pairs.enumerate().try_for_each_init(Vec::new, |scratch, (i, (y, uv))| {
-            let cols = rows.draw_pair_compact(i, scratch);
-            let cols = crate::encode::rows::trim_pair(scratch, cols, fill);
-            if cols.len() != w as usize {
-                let margins = |line: &mut [u8], cell: [u8; CELL]| {
-                    let cells = line.as_chunks_mut::<CELL>().0;
-                    cells[..cols.start / 2].fill(cell);
-                    cells[cols.end / 2..].fill(cell);
-                };
+            // Only write uncovered cells. A second span must not refill
+            // the first one's luma or chroma when it writes its left margin.
+            let gap = |y: &mut [u8], uv: &mut [u8], start: usize, end: usize| {
+                if start == end {
+                    return;
+                }
+                let cells = start / 2..end / 2;
                 let (top, bottom) = y.split_at_mut(stride);
-                margins(top, bg_y[0]);
-                margins(bottom, bg_y[1]);
-                margins(uv, bg_uv);
+                top.as_chunks_mut::<CELL>().0[cells.clone()].fill(bg_y[0]);
+                bottom.as_chunks_mut::<CELL>().0[cells.clone()].fill(bg_y[1]);
+                uv.as_chunks_mut::<CELL>().0[cells].fill(bg_uv);
+            };
+            let mut cursor = 0;
+            for (cols, pixels) in crate::encode::rows::packed_runs(rows, i, scratch, fill) {
+                gap(y, uv, cursor, cols.start);
+                self.pair(pixels.split_at_checked(cols.len())?, y, uv, cols.start)?;
+                cursor = cols.end;
             }
-            if !cols.is_empty() {
-                self.pair(scratch.split_at_checked(cols.len())?, y, uv, cols.start)?;
-            }
+            gap(y, uv, cursor, w as usize);
             Some(())
         })?;
         Some(dst)

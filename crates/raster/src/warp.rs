@@ -996,6 +996,42 @@ pub fn draw_byte_pair_on<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, fill: [
     cells
 }
 
+/// Draw a clear byte pair as up to two consecutive pairs of tightly packed
+/// rows. Group by landing start so no warp is split or drawn twice. A warp
+/// crossing the midpoint can close the gap. The canvas width must be even.
+pub fn draw_byte_pair_runs<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, width: usize, scratch: &mut Vec<[u8; 4]>) -> [std::ops::Range<usize>; 2] {
+    let active = warps.iter().filter(|warp| warp.y.start < top.saturating_add(2) && top < warp.y.end && !warp.cols.is_empty());
+    let mut runs = [0usize..0, 0..0];
+    for warp in active.clone() {
+        let cols = &mut runs[usize::from(warp.cols.start >= width / 2)];
+        let start = warp.cols.start & !1;
+        cols.start = if cols.is_empty() { start } else { cols.start.min(start) };
+        cols.end = cols.end.max(warp.cols.end.next_multiple_of(2));
+    }
+    scratch.clear();
+    let [mut left, mut right] = runs;
+    if left.is_empty() && right.is_empty() {
+        return [left, right];
+    }
+    if left.is_empty() {
+        std::mem::swap(&mut left, &mut right);
+    } else if right.start.saturating_sub(left.end) < 128 {
+        // A second matrix dispatch buys little for a short gap.
+        left.end = left.end.max(right.end);
+        right = 0..0;
+    }
+    scratch.resize(2 * (left.len() + right.len()), [0; 4]);
+    let (a, b) = scratch.split_at_mut(2 * left.len());
+    for warp in active {
+        if !right.is_empty() && warp.cols.start >= right.start {
+            warp.band(top, right.start, b, right.len());
+        } else {
+            warp.band(top, left.start, a, left.len());
+        }
+    }
+    [left, right]
+}
+
 /// Enclose all pixels that differ from `fill` in two equal length rows.
 /// Stop at the first occupied block on each side. Every skipped block
 /// must match on both rows, including a short tail.
@@ -1578,6 +1614,46 @@ mod tests {
         }
         let part = draw_warps_region(later, (43, 19), (117, 91));
         assert_eq!(part, want.crop(43, 19, 117, 91));
+    }
+
+    #[test]
+    fn separated_copy_and_dissolve_keep_global_coordinates_and_layer_order() {
+        let mut src = sparse_image(37, 17);
+        src.quantize(255.0);
+        let mut scratch = Vec::new();
+        // Opposite edges, overlapping the midpoint, and a short clear gap.
+        for (x, other, split) in [(-3.0, 463.25, true), (241.0, 261.25, false), (188.0, 296.25, false)] {
+            let mut layers = Vec::new();
+            for (x, y, mode) in [(other, 1.5, BlendMode::Dissolve), (x, 7.0, BlendMode::Normal), (other + 9.0, 6.0, BlendMode::Screen)] {
+                let matrix = Mat3::translate(vec2(x, y));
+                let opts = WarpOpts { mode, seed: 47, ..Default::default() };
+                let known = Known { bytes: || Bytes::new(&src).map(Arc::new), clear: || None };
+                let Planned::Later(warp) = Warp::plan((514, 32), Borrowed(&src), known, &matrix, &opts, Some(255.0)) else {
+                    panic!("expected deferred placement")
+                };
+                layers.push(*warp);
+            }
+            let mut reference = vec![[0; 4]; 514 * 32];
+            draw_warps_bytes(&mut reference, 514, &layers, None);
+            let mut separated = false;
+            for (pair, expected) in reference.chunks_exact(1028).enumerate() {
+                let [a, b] = draw_byte_pair_runs(&layers, 2 * pair, 514, &mut scratch);
+                if !b.is_empty() {
+                    assert!(a.end < b.start);
+                    separated = true;
+                }
+                let (left, right) = scratch.split_at(2 * a.len());
+                let mut restored = [[0; 4]; 1028];
+                for (cols, pixels) in [(a, left), (b, right)] {
+                    assert_eq!(pixels.len(), 2 * cols.len());
+                    for (dst, row) in restored.chunks_exact_mut(514).zip(pixels.chunks_exact(cols.len().max(1))) {
+                        dst[cols.clone()].copy_from_slice(row);
+                    }
+                }
+                assert_eq!(restored.as_slice(), expected);
+            }
+            assert_eq!(separated, split);
+        }
     }
 
     #[test]
