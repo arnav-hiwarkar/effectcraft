@@ -1,7 +1,6 @@
-//! JPEG files of a sequence: byte for byte those of the `image` crate's encoder (baseline, 4:4:4,
-//! the standard Huffman tables), which spends most of such an export. Headers and tables are taken
-//! from that encoder. Here the arithmetic runs on whole rows of eight, and a block of one colour,
-//! most of a graphic, is not transformed at all.
+//! Baseline 4:4:4 JPEG sequences. The header and tables come from the image encoder.
+//! Large scans restart on block-row boundaries so workers can code separate bands.
+//! A repeated solid block needs only its DC differences and end-of-block codes.
 
 use std::io::Write;
 
@@ -14,15 +13,46 @@ type Block = [[i32; SIDE]; SIDE];
 
 /// Write the RGB of `px` (RGBA, `w` × `h`) as a JPEG file of `quality` (1-100).
 pub fn write(mut file: impl Write, px: &[u8], w: u32, h: u32, quality: u8) -> Result<(), ImageError> {
-    let px = px.as_chunks::<4>().0;
+    use rayon::prelude::*;
+    let (px, tail) = px.as_chunks::<4>();
     let sides = u16::try_from(w).ok().zip(u16::try_from(h).ok()).filter(|(w, h)| *w > 0 && *h > 0);
-    let whole = px.len() == w as usize * h as usize;
-    if let Some((start, tables)) = sides.filter(|_| whole).and_then(|size| Tables::new(size, quality)) {
-        file.write_all(&start)?;
-        file.write_all(&tables.scan(px, w as usize))?;
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid JPEG dimensions");
+    let size = sides.ok_or_else(invalid)?;
+    if !tail.is_empty() || px.len() != w as usize * h as usize {
+        return Err(invalid().into());
+    }
+    if let Some((start, tables)) = Tables::new(size, quality) {
+        let width = w as usize;
+        let columns = width.div_ceil(SIDE);
+        // At most one very wide block row or about 128K pixels. DRI counts
+        // 8x8 MCUs, including the padded rightmost one, and fits in u16.
+        let rows = (2048 / columns).max(1);
+        let band = width * SIDE * rows;
+        if px.len() > band {
+            let [hi, lo] = ((columns * rows) as u16).to_be_bytes();
+            file.write_all(&start[..tables.sos])?;
+            file.write_all(&[0xff, 0xdd, 0, 4, hi, lo])?;
+            file.write_all(&start[tables.sos..])?;
+        } else {
+            file.write_all(&start)?;
+        }
+        // Bound scratch even for the strict in-memory sink. A restart resets
+        // all three predictors and starts the next scan segment byte-aligned.
+        let mut segment = 0usize;
+        for group in px.chunks(band * rayon::current_num_threads().min(4)) {
+            let scans: Vec<_> = group.par_chunks(band).map(|part| tables.scan(part, width)).collect();
+            for scan in scans {
+                if segment != 0 {
+                    file.write_all(&[0xff, 0xd0 + ((segment - 1) % 8) as u8])?;
+                }
+                file.write_all(&scan)?;
+                segment += 1;
+            }
+        }
+        file.write_all(&[0xff, 0xd9])?;
         return Ok(());
     }
-    // (sizes that a JPEG cannot have, and their error)
+    // Fall back if the reference encoder changes its table layout.
     let rgb: Vec<u8> = px.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
     JpegEncoder::new_with_quality(file, quality).encode(&rgb, w, h, ExtendedColorType::Rgb8)
 }
@@ -44,6 +74,7 @@ struct ComponentTables {
 }
 
 struct Tables {
+    sos: usize,
     luma: ComponentTables,
     chroma: ComponentTables,
 }
@@ -76,7 +107,7 @@ impl Tables {
         let none = ComponentTables { inverse: [[0.0; SIDE]; SIDE], dc: [Code::default(); 256], ac: [Code::default(); 256] };
         let mut tables = [none.clone(), none];
         let mut at = 2;
-        loop {
+        let sos = loop {
             let [0xff, marker, a, b] = *start.get(at..)?.first_chunk::<4>()? else { return None };
             let end = at + 2 + usize::from(u16::from_be_bytes([a, b]));
             let body = start.get_mut(at + 4..end)?;
@@ -112,17 +143,17 @@ impl Tables {
                 }
                 _ => {}
             }
-            at = end;
             if marker == 0xda {
-                break;
+                start.truncate(end);
+                break at;
             }
-        }
-        start.truncate(at);
+            at = end;
+        };
         let [luma, chroma] = tables;
-        Some((start, Tables { luma, chroma }))
+        Some((start, Tables { sos, luma, chroma }))
     }
 
-    /// The coded blocks of the picture and the end marker.
+    /// The coded blocks between two markers.
     fn scan(&self, px: &[[u8; 4]], w: usize) -> Vec<u8> {
         let h = px.len() / w;
         let mut bits = Bits { out: Vec::with_capacity(px.len() / 8), acc: 0, n: 0 };
@@ -309,12 +340,11 @@ impl Bits {
         coded == 0
     }
 
-    /// The bytes, the last filled up with ones, and the end marker.
+    /// The bytes, the last filled up with ones.
     fn finish(mut self) -> Vec<u8> {
         let fill = self.n.next_multiple_of(8) - self.n;
         let last = ((self.acc << fill) as u32 | ((1 << fill) - 1)).to_be_bytes();
         self.stuffed(&last[4 - (self.n + fill) as usize / 8..]);
-        self.out.extend_from_slice(&[0xff, 0xd9]);
         self.out
     }
 }
@@ -343,7 +373,7 @@ mod tests {
                         0 => noise().to_le_bytes(),
                         // black and white, the largest coefficients
                         1 => [if noise() % 2 == 0 { 0 } else { 255 }; 4],
-                        2 => [x as u8 * 3, y as u8 * 5, (x + y) as u8, 255],
+                        2 => [(x * 3) as u8, (y * 5) as u8, (x + y) as u8, 255],
                         // areas of one colour
                         3 => {
                             if edge {
@@ -365,6 +395,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn restarted_bands_decode_like_one_continuous_scan() {
+        let (w, h) = (1025, 1131);
+        let px: Vec<_> = (0..w * h).map(|i| [(i / w) as u8, (i % w) as u8, (i / 17) as u8, 255]).collect();
+        let (mut single, tables) = Tables::new((w as u16, h as u16), 86).unwrap();
+        single.extend(tables.scan(&px, w));
+        single.extend([0xff, 0xd9]);
+        let mut restarted = Vec::new();
+        write(&mut restarted, px.as_flattened(), w as u32, h as u32, 86).unwrap();
+        assert!(restarted.windows(2).filter(|m| *m == [0xff, 0xd0]).count() > 1, "exercise restart wraparound");
+        let decode = |data: &[u8]| image::load_from_memory(data).unwrap().to_rgb8();
+        assert!(decode(&restarted) == decode(&single));
     }
 
     /// The short way to divide rounds as `f32::round` does, for all coefficients and steps.
