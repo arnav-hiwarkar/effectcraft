@@ -36,6 +36,12 @@ pub(crate) struct Canvas {
     bytes: usize,
 }
 
+/// Writable rows of the current backing store, after pending draws.
+pub(super) enum PointPixels<'a> {
+    Bytes(&'a mut [[u8; 4]]),
+    Floats(&'a mut [[f32; 4]]),
+}
+
 /// A byte canvas and any deferred layers above it. Consumers can finish
 /// row pairs without expanding to float. Valid only during the render call.
 pub struct ByteRows<'a> {
@@ -243,31 +249,26 @@ impl Canvas {
         })
     }
 
+    /// A pointwise operation reads exactly the pixels it will replace.
+    /// Retain the tile only when the caller uses the same canvas clip.
+    pub(super) fn point_pixels(&mut self, clip: Option<PxRect>) -> (Option<PxRect>, PointPixels<'_>) {
+        if self.window != clip {
+            self.expand_window();
+        }
+        self.draw_waiting(None);
+        let window = self.window;
+        let pixels = match self {
+            Self { px: Some(px), .. } => PointPixels::Bytes(px),
+            other => PointPixels::Floats(&mut other.as_image().data),
+        };
+        (window, pixels)
+    }
+
     /// All that was drawn so far, if it is kept in bytes.
     pub fn bytes(&mut self) -> Option<&mut [[u8; 4]]> {
         self.expand_window();
         self.draw_waiting(None);
         self.px.as_deref_mut()
-    }
-
-    /// A pixel-local operation may keep a matching clip in its compact
-    /// backing. Flush queued warps at their original canvas coordinates.
-    /// Unlike finish_window, leave the canvas ready for more placements.
-    pub(crate) fn with_pointwise(
-        &mut self,
-        clip: Option<PxRect>,
-        bytes: impl FnOnce(&mut [[u8; 4]], PxRect),
-        floats: impl FnOnce(&mut [effectcraft_raster::Px], PxRect),
-    ) {
-        if self.window != clip {
-            self.expand_window();
-        }
-        self.draw_waiting(None);
-        let storage = self.window.unwrap_or(PxRect { x0: 0, y0: 0, x1: self.width, y1: self.height });
-        match self.px.as_deref_mut() {
-            Some(px) => bytes(px, storage),
-            None => floats(&mut self.as_image().data, storage),
-        }
     }
 
     /// Is every pixel (of `part`, when only that is drawn) opaque?

@@ -152,14 +152,20 @@ fn tex_get_clamped(t: texture_2d<f32>, x: i32, y: i32) -> vec4<f32> {
 
 // Image::sample_bilinear (pixel centres at +0.5; transparent outside).
 fn sample_bilinear(t: texture_2d<f32>, x: f32, y: f32) -> vec4<f32> {
+    return sample_bilinear_at_origin(t, x, y, vec2<i32>(0));
+}
+
+// Virtual transparent padding. Compute weights in the original coordinate
+// system so translating a fractional position cannot change the rounding.
+fn sample_bilinear_at_origin(t: texture_2d<f32>, x: f32, y: f32, origin: vec2<i32>) -> vec4<f32> {
     let fx = x - 0.5;
     let fy = y - 0.5;
     let x0 = floor(fx);
     let y0 = floor(fy);
     let tx = fx - x0;
     let ty = fy - y0;
-    let xi = i32(x0);
-    let yi = i32(y0);
+    let xi = i32(x0) - origin.x;
+    let yi = i32(y0) - origin.y;
     let a = tex_get(t, xi, yi);
     let b = tex_get(t, xi + 1, yi);
     let c = tex_get(t, xi, yi + 1);
