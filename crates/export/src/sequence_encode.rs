@@ -76,9 +76,93 @@ pub(crate) fn linear_pixels(img: crate::Image, (w, h): (u32, u32), parallel: boo
     pixels
 }
 
+/// One admitted window. Only rendering consumes GPU slots. Each finished group
+/// can compress while the next group renders. Separate output slots keep errors
+/// and bytes in input order even when later encoders finish first.
+pub(crate) fn overlap<I: Send, T: Send>(
+    indices: &[u64],
+    cap: usize,
+    live: impl Fn() -> bool + Sync,
+    render: impl Fn(u64) -> I + Sync,
+    encode: impl Fn(u64, I) -> T + Sync,
+) -> Vec<T> {
+    use rayon::prelude::*;
+    let cap = cap.max(1);
+    let mut groups: Vec<Vec<T>> = (0..indices.len().div_ceil(cap)).map(|_| Vec::new()).collect();
+    let encode = &encode;
+    rayon::scope(|scope| {
+        let mut remaining = indices;
+        for slot in &mut groups {
+            if remaining.is_empty() {
+                break;
+            }
+            // Losing the device releases its cap. The caller has already
+            // restricted the entire window to the CPU and host memory limits.
+            let count = if live() { remaining.len().min(cap) } else { remaining.len() };
+            let (chunk, rest) = remaining.split_at(count);
+            remaining = rest;
+            let ready: Vec<_> = chunk.par_iter().map(|&k| (k, render(k))).collect();
+            scope.spawn(move |_| {
+                *slot = ready.into_par_iter().map(|(k, img)| encode(k, img)).collect();
+            });
+        }
+    });
+    groups.into_iter().flatten().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_frames_keep_their_names_and_errors_when_the_device_stops() -> std::result::Result<(), rayon::ThreadPoolBuildError> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let indices = [0, 3, 8, 9, 12, 20, 22];
+        for workers in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build()?;
+            for lose_gpu in [false, true] {
+                let active = AtomicUsize::new(0);
+                let available = AtomicBool::new(true);
+                let actual = pool.install(|| {
+                    overlap(
+                        &indices,
+                        2,
+                        || available.load(Ordering::SeqCst),
+                        |k| {
+                            let n = active.fetch_add(1, Ordering::SeqCst) + 1;
+                            if available.load(Ordering::SeqCst) {
+                                assert!(n <= 2);
+                            }
+                            if k == 3 && lose_gpu {
+                                available.store(false, Ordering::SeqCst);
+                            }
+                            active.fetch_sub(1, Ordering::SeqCst);
+                            k + 40
+                        },
+                        |k, pixel| {
+                            if k == 8 {
+                                return Err(k);
+                            }
+                            Ok((crate::sequence_path("out_[###].png", k as i64 - 1), pixel))
+                        },
+                    )
+                });
+                assert_eq!(
+                    actual,
+                    [
+                        Ok(("out_-01.png".into(), 40)),
+                        Ok(("out_002.png".into(), 43)),
+                        Err(8),
+                        Ok(("out_008.png".into(), 49)),
+                        Ok(("out_011.png".into(), 52)),
+                        Ok(("out_019.png".into(), 60)),
+                        Ok(("out_021.png".into(), 62)),
+                    ]
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn parallel_exr_keeps_sample_order_and_reuses_the_render_only_at_matching_size() -> std::result::Result<(), rayon::ThreadPoolBuildError> {

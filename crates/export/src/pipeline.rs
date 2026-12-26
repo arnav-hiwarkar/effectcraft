@@ -510,6 +510,7 @@ pub(crate) struct Cx<'a> {
     pub even_groups: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) frontier_pictures: Option<Arc<crate::frontier::Pictures>>,
+    sequence_overlap: std::sync::atomic::AtomicU64,
     pub png: std::sync::OnceLock<crate::sequence_encode::Png>,
     pub vector_failure: std::sync::OnceLock<String>,
     /// [`Renderer::partial`]
@@ -705,6 +706,7 @@ impl<'a> Cx<'a> {
             caches.of(r).set_gate(job.accel.and_then(|a| a.miss_gate()));
         }
         let cx = Cx {
+            sequence_overlap: Default::default(),
             png: Default::default(),
             vector_failure: Default::default(),
             partial: Default::default(),
@@ -812,6 +814,10 @@ impl<'a> Cx<'a> {
                 let mut label = describe_encoder(self.job.output, self.hardware.get());
                 if let Some(png @ crate::sequence_encode::Png::Level(_)) = self.png.get() {
                     label.push_str(&format!(", {}", png.description()));
+                }
+                let scheduled = self.sequence_overlap.load(std::sync::atomic::Ordering::Relaxed);
+                if scheduled > 0 {
+                    label.push_str(&format!(", {scheduled} pictures scheduled for overlapping compression"));
                 }
                 if let Some(planned) = self.replay_plan.get() {
                     let written = self.replay_written.load(std::sync::atomic::Ordering::Relaxed);
@@ -1023,6 +1029,24 @@ impl<'a> Cx<'a> {
         };
         self.phases.add(Stage::Render, t);
         out
+    }
+
+    /// Bypass the render/encode barrier only for an already settled GPU
+    /// compositor. Auto probing and deferred readbacks stay in `frames`.
+    pub(crate) fn overlap_stills<T: Send>(&self, comp: &Comp, ks: &[u64], encode: impl Fn(u64, Image) -> T + Sync) -> Option<Vec<T>> {
+        let accel = self.job.accel?;
+        if self.sink.is_some() || self.deferred() || self.choice()?.renderer != crate::JobRenderer::Gpu || !accel.available() {
+            return None;
+        }
+        let caps = self.inflight();
+        let cap = caps.renders(true)?;
+        if ks.len() <= cap || ks.len() > caps.window(cap) || rayon::current_num_threads() <= 1 {
+            return None;
+        }
+        self.draw_nested(comp, ks);
+        let files = crate::sequence_encode::overlap(ks, cap, || accel.available(), |k| self.frame_on(comp, k, crate::JobRenderer::Gpu), encode);
+        self.sequence_overlap.fetch_add(ks.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        Some(files)
     }
 
     /// Draw once the nested comps that several of the frames `ks`, about to render side by side,
