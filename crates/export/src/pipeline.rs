@@ -399,7 +399,7 @@ impl<T> Held<T> {
     }
 
     pub fn new() -> Held<T> {
-        let certify = !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_AFFINE").is_ok_and(|v| v == "1");
+        let certify = crate::switch::Exact::Affine.on();
         Held { last: Mutex::new(None), rects: DrawnRects::default(), looks: Mutex::default(), certify }
     }
 }
@@ -743,11 +743,8 @@ impl<'a> Cx<'a> {
             project,
             object_matte_warning: std::sync::Once::new(),
             caches,
-            effect_plan: (!cfg!(target_arch = "wasm32")
-                && job.options.strict_footage
-                && frame_times.is_none()
-                && std::env::var("EFFECTCRAFT_TESSERA_LICM").is_ok_and(|v| v == "1"))
-            .then(EffectPlan::default),
+            effect_plan: (!cfg!(target_arch = "wasm32") && job.options.strict_footage && frame_times.is_none() && crate::switch::Exact::EffectPlan.on())
+                .then(EffectPlan::default),
             number: JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             choice: Mutex::new(None),
             gpu_frames: Mutex::new(None),
@@ -757,11 +754,11 @@ impl<'a> Cx<'a> {
             cpu_frames: Mutex::new(None),
             free: Default::default(),
             gop_holds: Default::default(),
-            sparse_tiles: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_TILES").is_ok_and(|v| v == "1"),
+            sparse_tiles: crate::switch::Exact::Tiles.on(),
             retained_gop_picture: Mutex::default(),
             card_movers: Default::default(),
             splice_replay: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_SPLICE_REPLAY").is_ok_and(|v| v == "1"),
-            exact_holds: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_HOLDS").is_ok_and(|v| v == "1"),
+            exact_holds: crate::switch::Exact::Holds.on(),
             gpu_fused_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_FUSED_RESIZE").is_ok_and(|v| v == "1"),
             cpu_sink: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_SINK").is_ok_and(|v| v == "1"),
             frame_times,
@@ -2208,13 +2205,9 @@ impl<'a> Cx<'a> {
 
         if to.codes == Codes420::Eight
             && !self.cpu_sink
-            && let Some(movers) = self.card_movers.get_or_init(|| {
-                if std::env::var("EFFECTCRAFT_TESSERA_CARD_HOLDS").is_ok_and(|v| v == "1") {
-                    self.timed(Stage::Render, || crate::cert::card_movers(self.job))
-                } else {
-                    None
-                }
-            })
+            && let Some(movers) = self
+                .card_movers
+                .get_or_init(|| if crate::switch::Exact::CardHolds.on() { self.timed(Stage::Render, || crate::cert::card_movers(self.job)) } else { None })
         {
             return self.timed(Stage::Render, || self.card_frames(comp, ks, to, movers));
         }
