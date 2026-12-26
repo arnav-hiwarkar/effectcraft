@@ -379,7 +379,7 @@ fn image_sequence_capped_windows_preserve_files_across_resume_and_a_short_tail()
         }
         files
     };
-    for format in [OutputFormat::PngSequence, OutputFormat::ExrSequence] {
+    for format in [OutputFormat::PngSequence, OutputFormat::ExrSequence, OutputFormat::TargaSequence] {
         let mut output = OutputModule { channels: Channels::Rgba, ..OutputModule::for_format(format) };
         for _ in 0..2 {
             let reference = run(&output, 4);

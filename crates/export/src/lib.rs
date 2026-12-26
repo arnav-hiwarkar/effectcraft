@@ -593,7 +593,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     // PNG16 already packs rows in parallel. Overlapping its compression
     // with more renders regressed all five matched-size probe pairs.
     let parallel = !cfg!(target_arch = "wasm32")
-        && (fmt == OutputFormat::ExrSequence || (fmt == OutputFormat::PngSequence && cx.output.output_bits() == 8))
+        && (matches!(fmt, OutputFormat::ExrSequence | OutputFormat::TargaSequence) || (fmt == OutputFormat::PngSequence && cx.output.output_bits() == 8))
         && std::env::var_os("EFFECTCRAFT_SEQUENCE_PARALLEL").is_some_and(|v| v == "1");
     let png = sequence_encode::Png::for_format(fmt)?;
     let _ = cx.png.set(png);
@@ -897,11 +897,15 @@ fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, img: Im
                 let (data, ct) = deep::Source { img: &img, channels, mode: cx.output.alpha_mode, bg: comp.background }.still(w, h);
                 return write_samples(file, &data, ct, output);
             }
-            if fmt == OutputFormat::PngSequence && output.parallel && channels == Channels::Alpha && (img.width, img.height) == (w, h) {
-                // A full PNG matte needs one coverage byte, not an intermediate RGBA image.
+            if matches!(fmt, OutputFormat::PngSequence | OutputFormat::TargaSequence)
+                && output.parallel
+                && channels == Channels::Alpha
+                && (img.width, img.height) == (w, h)
+            {
+                // A full matte needs one coverage byte. Keep the format-specific writer and header.
                 use rayon::prelude::*;
                 let matte: Vec<u8> = img.data.par_iter().with_min_len(16 * 1024).map(|p| (p[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect();
-                return output.png.write(file, &matte, w, h, image::ExtendedColorType::L8);
+                return write_samples(file, &matte, image::ExtendedColorType::L8, output);
             }
             write_pixels(file, cx.pixels(&img, comp, channels, w, h), output)
         }
