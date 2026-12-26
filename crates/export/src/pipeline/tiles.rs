@@ -167,6 +167,31 @@ impl Grid {
 }
 
 impl Cx<'_> {
+    /// No tail crosses independent GOP passes. The indices can be far apart
+    /// or reordered. Each requested sample has its own certified geometry.
+    pub(super) fn tile_gop(&self, comp: &Comp, ks: &[u64], size: (Channels, u32, u32), input: Input) -> Option<Vec<Pixels>> {
+        let (_, pictures) = self.tile_movie(comp, ks, None, size, input)?;
+        let mut out = Vec::with_capacity(ks.len());
+        let mut pictures = pictures.into_iter().peekable();
+        while let Some(first) = pictures.next() {
+            let mut count = 1;
+            while pictures.next_if(|p| Arc::ptr_eq(&first, p)).is_some() {
+                count += 1;
+            }
+            // The movie path shares consecutive equal pictures. Move each
+            // allocation once, keeping one encoder input per requested index.
+            match Arc::try_unwrap(first).ok()? {
+                Pixels::Yuv420(_, frame) => {
+                    let shared = Arc::new(frame);
+                    out.extend((0..count).map(|_| Pixels::Held420(Arc::clone(&shared))));
+                }
+                Pixels::Hevc10(p) => out.extend((0..count).map(|_| Pixels::Hevc10(Arc::clone(&p)))),
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
     pub(super) fn tile_movie(
         &self,
         comp: &Comp,
@@ -213,5 +238,147 @@ impl Cx<'_> {
             old = Some(now);
         }
         self.can_hold().then_some((mode, out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::Held;
+    use crate::{Job, JobOptions};
+    use effectcraft_color::Label;
+    use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+    use effectcraft_project::{ItemId, ItemKind, Keyframe, LayerSource, Project, Solid, Value, build};
+    use effectcraft_render::{NoFootage, passes::block_on};
+    use effectcraft_time::{FrameRate, Tick};
+
+    fn scene(depth: BitDepth) -> (Project, ItemId) {
+        let rate = FrameRate::FPS_25;
+        let mut project = Project::default();
+        project.settings.bit_depth = depth;
+        let mut comp = Comp::new(96, 48, rate, Tick::from_seconds_f64(1.0));
+        comp.background = [0.5001; 3];
+        // A one-pixel pulse in the last cell differs from the background by
+        // less than an RGB byte. The other mover starts under the cover.
+        for (width, height, color, positions) in [
+            (1, 1, [0.5013; 3], vec![(95.5, 47.5)]),
+            (24, 16, [0.1, 0.8, 0.2], vec![(24.0, 16.0)]),
+            (7, 5, [0.7, 0.2, 0.1], vec![(18.5, 12.5), (23.5, 16.5), (80.5, 37.5), (80.5, 37.5), (80.5, 37.5), (18.5, 12.5)]),
+        ] {
+            let solid = Solid { width, height, color, pixel_aspect: 1.0 };
+            let item = project.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
+            let mut layer = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (width, height), None);
+            if width == 1 {
+                layer.in_point = rate.tick_of(3);
+                layer.out_point = rate.tick_of(4);
+            }
+            layer.props.prop_mut("transform/position").unwrap().keys = positions
+                .into_iter()
+                .enumerate()
+                .map(|(k, (x, y))| Keyframe::new(rate.tick_of(k as i64), Value::Vec3([x, y, 0.0])))
+                .collect();
+            comp.layers.push(layer);
+        }
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        (project, id)
+    }
+
+    fn job<'a>(project: &'a Project, comp: ItemId, settings: &'a RenderSettings, output: &'a OutputModule) -> Job<'a> {
+        Job {
+            project,
+            comp,
+            settings,
+            output,
+            path: "out.mp4",
+            expr: None,
+            footage: &NoFootage,
+            accel: None,
+            nested_switches: true,
+            sink: None,
+            options: JobOptions { strict_footage: true, ..Default::default() },
+        }
+    }
+
+    #[test]
+    fn odd_edges_hidden_motion_and_sub_byte_pulse_match_uncached_draws_in_both_orders() {
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        for (depth, input) in [
+            (BitDepth::Bpc8, Input::Yuv420(Codes420::Eight.into())),
+            (BitDepth::Bpc8, Input::Yuv420(Codes420::EightMean.into())),
+            (BitDepth::Bpc8, Input::Yuv420(Codes420::Ten.into())),
+            (BitDepth::Bpc16, Input::Main10 { share_with_gop: true }),
+            (BitDepth::Bpc32, Input::Main10 { share_with_gop: false }),
+        ] {
+            let (project, id) = scene(depth);
+            let job = job(&project, id, &settings, &output);
+            let mut cx = Cx::new(&job);
+            cx.sparse_tiles = true;
+            cx.exact_holds = false;
+            let comp = cx.comp().unwrap();
+            let size = (Channels::Rgb, comp.width, comp.height);
+            let held = Held::new();
+            let batch = |ks| block_on(cx.movie_frames(comp, ks, &held, size, input));
+            let mut frames = batch(vec![0]);
+            frames.extend(batch(vec![1, 2, 3, 4, 5]));
+            assert!(Arc::ptr_eq(&frames[0], &frames[1]), "occluded motion should carry across batches");
+            assert!(!Arc::ptr_eq(&frames[1], &frames[2]));
+            assert_eq!(Arc::ptr_eq(&frames[2], &frames[3]), depth == BitDepth::Bpc8);
+            let order = [5, 0, 3, 2, 4, 1];
+            let gop = block_on(cx.gop_frames(comp, order.to_vec(), size, input, false));
+            assert_eq!(gop.len(), order.len());
+            assert!(match (&gop[0], &gop[1]) {
+                (Pixels::Held420(a), Pixels::Held420(b)) => Arc::ptr_eq(a, b),
+                (Pixels::Hevc10(a), Pixels::Hevc10(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            });
+            let mut full = cx.renderer();
+            full.cache = None;
+            for (k, got) in (0..6).zip(frames.iter().map(Arc::as_ref)).chain(order.into_iter().zip(&gop)) {
+                let img = full.comp_frame(id, comp.frame_rate.tick_of(k as i64));
+                let expected = input.pack(&cx, comp, &img, Channels::Rgb, comp.width, comp.height);
+                match (&expected, got) {
+                    (Pixels::Hevc10(a), Pixels::Hevc10(b)) => assert_eq!(a, b, "frame {k}"),
+                    (Pixels::Yuv420(_, a), Pixels::Yuv420(_, b)) => assert_eq!(a, b, "frame {k}"),
+                    (Pixels::Yuv420(_, a), Pixels::Held420(b)) => assert_eq!(a, b.as_ref(), "frame {k}"),
+                    _ => panic!("unexpected packing for frame {k}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn matching_luma_cannot_hide_a_chroma_change() {
+        let grid = Grid::new(12, 6, &[], &[]);
+        let mut cell = Planes { y: vec![501u16; 4], u: vec![512], v: vec![512] };
+        let old = grid.expand(&cell, None).unwrap().into_owned();
+        for u in [true, false] {
+            let code = if u { &mut cell.u[0] } else { &mut cell.v[0] };
+            *code += 1;
+            let patched = grid.expand(&cell, Some(&old)).unwrap();
+            assert_ne!(*patched, old);
+            assert_eq!(*patched, *grid.expand(&cell, None).unwrap());
+            cell.u[0] = 512;
+            cell.v[0] = 512;
+        }
+    }
+
+    #[test]
+    fn one_fractional_sample_or_coordinate_dependent_dither_declines_the_batch() {
+        let (mut project, id) = scene(BitDepth::Bpc32);
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let run = |project: &Project, input| {
+            let job = job(project, id, &settings, &output);
+            let cx = Cx::new(&job);
+            let comp = cx.comp().unwrap();
+            cx.tile_movie(comp, &[0, 1, 2], None, (Channels::Rgb, comp.width, comp.height), input)
+        };
+        let deep = Input::Main10 { share_with_gop: false };
+        assert!(run(&project, deep).is_some());
+        assert!(run(&project, Input::Yuv420(Yuv420::default())).is_none());
+        let card = &mut project.comp_mut(id).unwrap().layers[2];
+        card.props.prop_mut("transform/position").unwrap().keys[1].value = Value::Vec3([23.75, 16.5, 0.0]);
+        assert!(run(&project, deep).is_none());
     }
 }

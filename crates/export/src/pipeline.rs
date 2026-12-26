@@ -2015,6 +2015,12 @@ impl<'a> Cx<'a> {
         {
             return pictures;
         }
+        if self.sparse_tiles
+            && !packed
+            && let Some(pictures) = self.timed(Stage::Render, || self.tile_gop(comp, &ks, (channels, w, h), input))
+        {
+            return pictures;
+        }
         if !self.exact_holds
             && !packed
             && ks.len() > 1
