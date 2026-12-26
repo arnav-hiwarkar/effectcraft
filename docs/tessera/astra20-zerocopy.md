@@ -83,15 +83,33 @@ interleaves U and V and uses the high ten bits for P010. Both layouts
 can occupy the same number of bytes, so a reused allocation alone
 cannot identify the packing.
 
-Odd planar frames and mean-colour chroma keep the original conversion.
-Odd hardware surfaces are still refused. Software GPU adapters keep the
+Odd planar frames use the one, two or four pixels present in each
+chroma cell. Mean-colour chroma keeps the original planar conversion.
+Odd hardware output is refused before shader creation. An odd input may
+still resize to a supported even output. Software GPU adapters keep the
 ordinary renderer. Both layouts admit integer translations and bilinear
-pans. Each fractional axis adds one pixel to the filter footprint before
-clipping. The shader samples one texel for an aligned draw, two for a
-one-axis pan and four for diagonal motion. Exterior taps are transparent.
+pans. Bilinear filtering keeps all four taps, including neighbours
+with zero weight that can still produce NaNs. For small source buffers
+(up to 4096 pixels) with a verified safe channel range, aligned axes
+skip the second tap. Exterior taps are transparent.
 Bicubic sampling, fractional nearest-neighbour placement, scaling,
 rotation, multiple shutter samples and an unavailable fused pipeline
 use the prepared layer in the original warp.
+
+## Byte movies and coverage
+
+The same final draw can feed the existing byte movie converter on
+native hardware GPUs. Uncompressed and ProRes byte inputs keep the
+selected background, straight RGBA, premultiplied RGBA or matte mode.
+VP9 alpha keeps a separate full-resolution coverage plane. Its chroma
+mean repeats the last column or row at odd edges. Luma and coverage
+are written once per real pixel. Colour can be dithered and coverage
+keeps its original undithered rounding.
+
+This route requires the exporter's existing progressive, uncropped,
+unscaled byte input admission. Deep encoder inputs retain their existing
+paths. A missing fused pipeline reuses the prepared layer in the normal
+warp before byte conversion. NV12 and P010 carry no alpha plane.
 
 ## Byte ledger
 

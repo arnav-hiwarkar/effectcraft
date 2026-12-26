@@ -25,7 +25,7 @@ pub use traffic::PackedTraffic;
 
 pub(crate) struct YuvPipe {
     #[cfg(not(target_arch = "wasm32"))]
-    composite: [std::sync::OnceLock<Option<surface::CompositePipe>>; 2],
+    composite: [std::sync::OnceLock<Option<surface::CompositePipe>>; 3],
     bgl: wgpu::BindGroupLayout,
     pipe: wgpu::ComputePipeline,
     movie8: std::sync::OnceLock<Option<wgpu::ComputePipeline>>,
