@@ -371,3 +371,29 @@ fn straight_cuts_follow_timeline_order_even_when_the_output_has_the_original_len
     assert!(run(&p).contains("original MOV bytes"));
     assert_eq!(std::fs::read(path).unwrap(), original.as_ref());
 }
+
+#[test]
+fn replacing_registered_bytes_requires_a_fresh_native_interpretation() {
+    use effectcraft_render::FootageSource;
+
+    let pool = MediaPool::new();
+    let output = proxy();
+    let clip = make(&pool, &output);
+    let (p, id, item) = import(&pool, &clip, "same.mov");
+    let ItemKind::Footage(f) = &p.item(item).unwrap().kind else { panic!("expected footage") };
+    assert!(pool.matches_movie(item, f, &clip.bytes()));
+
+    // Same path and codec, but a different duration. The old interpretation
+    // must not vouch for these new bytes even when their Arc is shared.
+    let settings = RenderSettings { time_span: TimeSpan::Custom { start: Tick::ZERO, end: f.frame_rate.tick_of(3) }, ..Default::default() };
+    let j = job(&p, id, &pool, &settings, &output, "short.mov");
+    let short = block_on(ProResIntermediate::render(j, 1 << 20, &mut |_| true)).unwrap();
+    pool.add_bytes(&f.path, short.bytes());
+    assert!(!pool.matches_movie(item, f, &short.bytes()));
+    let native = effectcraft_media::probe_bytes(&f.path, short.bytes()).unwrap();
+    assert!(pool.matches_movie(item, &native, &short.bytes()));
+    assert!(!pool.matches_movie(item, f, &clip.bytes()));
+    // A byte-identical independent allocation is also a valid match.
+    let copy: Arc<[u8]> = short.bytes().to_vec().into();
+    assert!(pool.matches_movie(item, &native, &copy));
+}
