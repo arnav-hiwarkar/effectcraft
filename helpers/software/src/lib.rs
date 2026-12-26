@@ -197,6 +197,12 @@ pub fn pinned_svt_sidecar(install: &Install<'_>, sha256: impl FnOnce(&mut File) 
     provider::pinned_program("effectcraft-svt", install, sha256)
 }
 
+/// Pin the operator's separate FFmpeg installation for the Vulkan compute
+/// trial. This does not register a provider with the live video protocol.
+pub fn pinned_ffmpeg(install: &Install<'_>, sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>) -> io::Result<File> {
+    provider::pinned_program("ffmpeg", install, sha256)
+}
+
 /// One owned, tightly packed 8-bit frame. PTS units are 1/fps_num seconds.
 #[derive(Default)]
 pub struct I420 {
