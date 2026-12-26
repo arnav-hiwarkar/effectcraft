@@ -3,7 +3,7 @@
 use effectcraft_color::luminance;
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
-use effectcraft_raster::{Image, Mask, box_radii, gaussian_blur, gaussian_blur_mask, gaussian_blur_unbounded_at, hash_noise};
+use effectcraft_raster::{Image, Mask, box_radii, gaussian_blur, gaussian_blur_mask, gaussian_blur_unbounded_at, gaussian_blur_unbounded_at_mask, hash_noise};
 use rayon::prelude::*;
 
 use crate::keying::spec;
@@ -324,12 +324,15 @@ pub fn drop_shadow_pad(dist: f64, soft: f64) -> u32 {
     ((dist + soft * 1.5).ceil() as u32).saturating_add(2)
 }
 
-/// The alpha of a black shadow of `src`: `faded`, moved by `by` and blurred. Its colour is nothing, and
-/// blurred with the alpha it stays so. `None`: only the blur of the whole image gives its pixels (one
-/// that blurs nothing keeps a negative zero; what is not finite spreads to the colour).
-fn black_shadow(src: &Image, by: (f64, f64), sigma: f64, faded: impl Fn(f32) -> f32 + Sync) -> Option<Mask> {
+/// The alpha of a solid-colour shadow of `src`, in a `width` x `height` picture: `faded`, moved
+/// by `by`, not yet blurred. The shadow's colour is that alpha times the colour, and a blur is
+/// linear, so blurring this one plane and multiplying after gives the same shadow (to the
+/// rounding of the blur's sums) as blurring four. `None`: only the blur of the whole image gives
+/// its pixels (what is not finite spreads to the colour).
+fn shadow_alpha(src: &Image, width: u32, height: u32, by: (f64, f64), faded: impl Fn(f32) -> f32 + Sync) -> Option<Mask> {
     let (w, h) = (src.width as usize, src.height as usize);
-    if !box_radii(sigma, 3).iter().any(|&r| r > 0) || !by.0.is_finite() || !by.1.is_finite() || w == 0 {
+    let ow = width as usize;
+    if !by.0.is_finite() || !by.1.is_finite() || w == 0 || ow == 0 {
         return None;
     }
     // [`Image::sample_bilinear`] at each pixel: the two source pixels beside it (counted from 1, 0 is
@@ -340,9 +343,9 @@ fn black_shadow(src: &Image, by: (f64, f64), sigma: f64, faded: impl Fn(f32) -> 
         let pixel = |i: i64| usize::try_from(i).ok().filter(|i| *i < size).map_or(0, |i| i + 1);
         (pixel(first as i64), pixel((first as i64).saturating_add(1)), (at - first) as f32)
     };
-    let across: Vec<_> = (0..w).map(|x| taps(x, by.0, w)).collect();
-    let mut shadow = Mask::new(src.width, src.height, 0.0);
-    let finite = shadow.data.par_chunks_mut(w).enumerate().map_init(
+    let across: Vec<_> = (0..ow).map(|x| taps(x, by.0, w)).collect();
+    let mut shadow = Mask::new(width, height, 0.0);
+    let finite = shadow.data.par_chunks_mut(ow).enumerate().map_init(
         || (vec![0.0f32; w + 1], vec![0.0f32; w + 1]),
         |(above, below), (y, out)| {
             let (first, second, ty) = taps(y, by.1, h);
@@ -362,7 +365,7 @@ fn black_shadow(src: &Image, by: (f64, f64), sigma: f64, faded: impl Fn(f32) -> 
             finite
         },
     );
-    finite.reduce(|| true, |a, b| a & b).then(|| gaussian_blur_mask(&shadow, sigma, sigma))
+    finite.reduce(|| true, |a, b| a & b).then_some(shadow)
 }
 
 fn drop_shadow(ctx: &EffectCtx, mut b: Buf) -> Buf {
@@ -387,15 +390,32 @@ fn drop_shadow(ctx: &EffectCtx, mut b: Buf) -> Buf {
     }
     let (dx, dy) = (dir.sin() * dist, -dir.cos() * dist);
     let black = [color[0], color[1], color[2]] == [0.0; 3];
-    if black
-        && holds_blur
-        && let Some(shadow) = black_shadow(&b.img, (dx, dy), soft / 2.0, |a| a * opacity * color[3])
-    {
-        b.img.data.par_iter_mut().zip(&shadow.data).with_min_len(4096).for_each(|(o, &s)| {
-            let k = 1.0 - o[3];
-            *o = if only { [0.0, 0.0, 0.0, s] } else { [o[0] + 0.0 * k, o[1] + 0.0 * k, o[2] + 0.0 * k, o[3] + s * k] };
-        });
-        return b;
+    // A black shadow that blurs nothing keeps a negative zero in its colour, which the one
+    // plane cannot tell from a zero; any other colour is exact there too.
+    let blurs = box_radii(soft / 2.0, 3).iter().any(|&r| r > 0);
+    if color.iter().all(|c| c.is_finite()) && (!black || blurs) {
+        let (w, h) = (b.img.width, b.img.height);
+        let faded = |a: f32| a * opacity * color[3];
+        let shadow = if soft > 0.0 && !holds_blur {
+            let (ix, iy) = (dx.floor(), dy.floor());
+            shadow_alpha(&b.img, w.saturating_add(1), h.saturating_add(1), (dx - ix, dy - iy), faded)
+                .map(|near| gaussian_blur_unbounded_at_mask(&near, soft / 2.0, soft / 2.0, [ix as i64, iy as i64], w, h))
+        } else {
+            shadow_alpha(&b.img, w, h, (dx, dy), faded).map(|a| if soft > 0.0 { gaussian_blur_mask(&a, soft / 2.0, soft / 2.0) } else { a })
+        };
+        if let Some(shadow) = shadow {
+            b.img.data.par_iter_mut().zip(&shadow.data).with_min_len(4096).for_each(|(o, &s)| {
+                let k = 1.0 - o[3];
+                *o = if only {
+                    if black { [0.0, 0.0, 0.0, s] } else { [color[0] * s, color[1] * s, color[2] * s, s] }
+                } else if black {
+                    [o[0] + 0.0 * k, o[1] + 0.0 * k, o[2] + 0.0 * k, o[3] + s * k]
+                } else {
+                    [o[0] + color[0] * s * k, o[1] + color[1] * s * k, o[2] + color[2] * s * k, o[3] + s * k]
+                };
+            });
+            return b;
+        }
     }
     let src = &b.img;
     let shadow = |sh: &mut Image, (dx, dy): (f64, f64)| {
@@ -1148,6 +1168,43 @@ mod tests {
         assert_ne!(row(1.2), row(1.6));
         assert_ne!(row(1.6), row(2.0));
         assert_ne!(row(2.0), row(2.4));
+    }
+
+    /// A coloured shadow is its colour times the black shadow's alpha: blurring one plane and
+    /// multiplying after, not four planes. Exact with no blur; with one, to the blur's rounding.
+    #[test]
+    fn a_coloured_shadow_is_its_colour_times_the_alpha() {
+        let mut layer = effectcraft_raster::Image::new(61, 47);
+        for (i, p) in layer.data.iter_mut().enumerate() {
+            let a = (i * 37 % 256) as f32 / 255.0;
+            *p = [a * 0.25, a * 0.5, a, a];
+        }
+        for softness in [0.0, 7.5, 40.0] {
+            for only in [false, true] {
+                let run = |color: [f64; 4]| {
+                    let vals = [
+                        ("color", Value::Color(color)),
+                        ("softness", num(softness)),
+                        ("distance", num(12.4)),
+                        ("direction", num(135.0)),
+                        ("shadowOnly", Value::Bool(only)),
+                    ];
+                    run_fx("ec.perspective.dropshadow", &vals, layer.clone(), 0.0, EffectEnv::default())
+                };
+                let (tinted, black) = (run([0.25, 0.5, 1.0, 0.8]), run([0.0, 0.0, 0.0, 0.8]));
+                assert_eq!(tinted.offset, black.offset);
+                for (t, b) in tinted.img.data.iter().zip(&black.img.data) {
+                    if only {
+                        for (c, k) in [0.25f32, 0.5, 1.0].iter().enumerate() {
+                            assert!((t[c] - k * t[3]).abs() <= 2e-6, "softness {softness} only {only}: {t:?}");
+                        }
+                        assert!((t[3] - b[3]).abs() <= 2e-6);
+                    } else {
+                        assert!((t[3] - b[3]).abs() <= 2e-6, "softness {softness}: {t:?} {b:?}");
+                    }
+                }
+            }
+        }
     }
 
     /// #3464: Softness takes After Effects' valid range, 0..30000; the slider still shows 0..250.

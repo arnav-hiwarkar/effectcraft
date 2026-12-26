@@ -83,28 +83,47 @@ pub fn gaussian_blur_unbounded(img: &Image, sigma_x: f64, sigma_y: f64) -> Image
 /// `(x − shift[0], y − shift[1])`. Nothing is cut before the blur, so the tails of content
 /// that lands outside the window still reach into it.
 pub fn gaussian_blur_unbounded_at(img: &Image, sigma_x: f64, sigma_y: f64, shift: [i64; 2], width: u32, height: u32) -> Image {
-    let (w, h, ow, oh) = (img.width as usize, img.height as usize, width as usize, height as usize);
+    Image { width, height, data: unbounded_at(&img.data, img.width, img.height, sigma_x, sigma_y, shift, width, height) }
+}
+
+/// [`gaussian_blur_unbounded_at`] for a mask: what that gives each channel of an image.
+pub fn gaussian_blur_unbounded_at_mask(mask: &Mask, sigma_x: f64, sigma_y: f64, shift: [i64; 2], width: u32, height: u32) -> Mask {
+    let data = unbounded_at(mask.data.as_chunks::<1>().0, mask.width, mask.height, sigma_x, sigma_y, shift, width, height);
+    Mask { width, height, data: data.into_flattened() }
+}
+
+fn unbounded_at<const N: usize>(
+    data: &[[f32; N]],
+    img_w: u32,
+    img_h: u32,
+    sigma_x: f64,
+    sigma_y: f64,
+    shift: [i64; 2],
+    width: u32,
+    height: u32,
+) -> Vec<[f32; N]> {
+    let (w, h, ow, oh) = (img_w as usize, img_h as usize, width as usize, height as usize);
     if w == 0 || h == 0 || ow == 0 || oh == 0 {
-        return Image::new(width, height);
+        return vec![[0.0; N]; ow.saturating_mul(oh)];
     }
     let (rx, ry) = (unbounded_radii(sigma_x).unwrap_or_default(), unbounded_radii(sigma_y).unwrap_or_default());
     // Horizontal: each source row into a row of the window's width.
-    let mut rows = vec![[0.0f32; 4]; ow.saturating_mul(h)];
-    rows.par_chunks_mut(ow).zip(img.data.par_chunks(w)).for_each(|(o, src)| boxes_unbounded(src, &rx, shift[0], o));
+    let mut rows = vec![[0.0f32; N]; ow.saturating_mul(h)];
+    rows.par_chunks_mut(ow).zip(data.par_chunks(w)).for_each(|(o, src)| boxes_unbounded(src, &rx, shift[0], o));
     // Vertical: each of those columns into a column of the window's height.
-    let cols: Vec<Vec<Px>> = (0..ow)
+    let cols: Vec<Vec<[f32; N]>> = (0..ow)
         .into_par_iter()
         .map(|x| {
-            let col: Vec<Px> = rows.iter().skip(x).step_by(ow).copied().collect();
-            let mut o = vec![[0.0f32; 4]; oh];
+            let col: Vec<[f32; N]> = rows.iter().skip(x).step_by(ow).copied().collect();
+            let mut o = vec![[0.0f32; N]; oh];
             boxes_unbounded(&col, &ry, shift[1], &mut o);
             o
         })
         .collect();
     // At most three buffers at once: the rows go before the output comes.
     drop(rows);
-    let mut out = Image::new(width, height);
-    out.data.par_chunks_mut(ow).enumerate().for_each(|(y, row)| {
+    let mut out = vec![[0.0f32; N]; ow.saturating_mul(oh)];
+    out.par_chunks_mut(ow).enumerate().for_each(|(y, row)| {
         for (o, col) in row.iter_mut().zip(&cols) {
             if let Some(v) = col.get(y) {
                 *o = *v;
@@ -140,18 +159,18 @@ fn unbounded_radii(sigma: f64) -> Option<Vec<i64>> {
 /// `S3(m) = S3(n − 1) + j·S2(n − 1) + T·j(j + 1)/2`. The sums are `f64`. `Sk` grows like `n^k`,
 /// so the cancelling terms leave a rounding error near `ε·n^k / (2r + 1)^k` of the values:
 /// under 1e-8 for any line a blur too wide for its buffer runs on.
-fn boxes_unbounded(line: &[Px], r: &[i64], shift: i64, out: &mut [Px]) {
+fn boxes_unbounded<const N: usize>(line: &[[f32; N]], r: &[i64], shift: i64, out: &mut [[f32; N]]) {
     let (n, k) = (line.len(), r.len());
     let Ok(n_i) = i64::try_from(n) else { return };
     if n == 0 || k > 3 {
         return;
     }
     // sums[o] = the (o + 1)-th prefix sum so far.
-    let mut sums = [[0.0f64; 4]; 3];
+    let mut sums = [[0.0f64; N]; 3];
     let mut sk = Vec::with_capacity(n);
     for p in line {
         let v = p.map(f64::from);
-        for c in 0..4 {
+        for c in 0..N {
             sums[0][c] += v[c];
             sums[1][c] += sums[0][c];
             sums[2][c] += sums[1][c];
@@ -161,9 +180,9 @@ fn boxes_unbounded(line: &[Px], r: &[i64], shift: i64, out: &mut [Px]) {
             _ => sums[k - 1],
         });
     }
-    let at = |m: i64| -> [f64; 4] {
+    let at = |m: i64| -> [f64; N] {
         if m < 0 {
-            return [0.0; 4];
+            return [0.0; N];
         }
         if let Some(v) = usize::try_from(m).ok().and_then(|i| sk.get(i)) {
             return *v;
@@ -191,13 +210,13 @@ fn boxes_unbounded(line: &[Px], r: &[i64], shift: i64, out: &mut [Px]) {
     for (x, o) in (0i64..).zip(out.iter_mut()) {
         let c = x.saturating_sub(shift);
         if c.saturating_add(reach) < 0 || c.saturating_sub(reach) >= n_i {
-            *o = [0.0; 4];
+            *o = [0.0; N];
             continue;
         }
-        let mut v = [0.0f64; 4];
+        let mut v = [0.0f64; N];
         for &(offset, sign) in &terms {
             let s = at(x.saturating_add(offset));
-            for c in 0..4 {
+            for c in 0..N {
                 v[c] += sign * s[c];
             }
         }
@@ -473,7 +492,7 @@ mod tests {
         let src: Vec<Px> = (0..w * h).map(|i| [i as f32, (i % 3) as f32, 1.0, 0.5]).collect();
         let at = |x: isize, y: isize, repeat: bool| -> Px {
             if !repeat && (x < 0 || y < 0 || x >= w as isize || y >= h as isize) {
-                return [0.0; 4];
+                return [0.0; N];
             }
             src[y.clamp(0, h as isize - 1) as usize * w + x.clamp(0, w as isize - 1) as usize]
         };

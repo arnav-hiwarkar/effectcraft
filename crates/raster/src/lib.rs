@@ -22,7 +22,7 @@ use rayon::prelude::*;
 
 pub use blur::{
     RADIAL_BLUR_SAMPLES, box_blur, box_blur_mask, box_radii, directional_blur, gaussian_blur, gaussian_blur_exact, gaussian_blur_mask, gaussian_blur_unbounded,
-    gaussian_blur_unbounded_at, gaussian_is_exact, radial_blur, radial_blur_spin_degrees, radial_blur_zoom_scale,
+    gaussian_blur_unbounded_at, gaussian_blur_unbounded_at_mask, gaussian_is_exact, radial_blur, radial_blur_spin_degrees, radial_blur_zoom_scale,
 };
 pub use channels3d::AuxChannels;
 pub use warp::{Sampling, WarpOpts, accumulate_warp, composite_warp, composite_warp_changed, composite_warp_reference, resample};
