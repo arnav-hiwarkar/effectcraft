@@ -23,6 +23,11 @@ impl Proofs {
     /// Parallel readers must book their proof before releasing the packets.
     /// Failure here is still an ordinary miss.
     pub(super) fn retain(&mut self, sources: Sources) -> Option<()> {
+        // Even different pictures can depend on the same footage. Compare
+        // every stamp and both generations, never just a path or cache key.
+        if self.snapshots.last() == Some(&sources) {
+            return Some(());
+        }
         let bytes = sources.list_bytes() as u64;
         if !self.reserve(bytes) {
             return None;
@@ -33,7 +38,7 @@ impl Proofs {
     }
 
     pub(super) fn valid(&self, cache: &super::DiskCache) -> bool {
-        self.snapshots.iter().all(|sources| sources.unchanged(cache))
+        Sources::all_unchanged(&self.snapshots, cache)
     }
 }
 
@@ -173,8 +178,10 @@ impl Segment {
         // The smaller of two upper bounds on the serialized source list.
         // Overcharging for packet headers can only turn later hits cold.
         let mut proofs = lock(&kept.segments);
-        proofs.charged += (self.bytes - payload).min(history::MAX_LIST as u64);
-        proofs.snapshots.push(sources);
+        if proofs.snapshots.last() != Some(&sources) {
+            proofs.charged += (self.bytes - payload).min(history::MAX_LIST as u64);
+            proofs.snapshots.push(sources);
+        }
         Ok(())
     }
 }
@@ -289,6 +296,36 @@ mod tests {
     }
 
     #[test]
+    fn retry_at_a_mux_failure_replays_only_a_complete_group_without_the_next_keyframe() {
+        for submitted in [2, 3] {
+            with_stream(|stream, _| {
+                stream.begin(0);
+                for k in 0..submitted {
+                    stream.kept.note(k, ReadFiles::default());
+                    stream.add(&[k as u8 + 1], None, k == 0, 0, k + 1);
+                }
+                // The mux failed before another packet or an encoder flush.
+                stream.kept.cache.flush();
+                let mut retry = Runs::new(Some(stream), 5, 1);
+                let mut first = retry.next(0);
+                if submitted < 3 {
+                    assert!(first.fresh);
+                    return;
+                }
+                let mut received = Vec::new();
+                first
+                    .write_packets(|_, packet| {
+                        received.extend_from_slice(&packet.data);
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(received, [1, 2, 3]);
+                assert!(retry.next(3).fresh);
+            });
+        }
+    }
+
+    #[test]
     fn an_unknown_interior_frame_retires_just_its_group() {
         let mut unkeyed = ReadFiles::default();
         unkeyed.mark_unkeyed();
@@ -343,6 +380,41 @@ mod tests {
             assert!(cache.holds_encoded(key));
             assert!(runs.next(3).replay());
             assert!(!stream.kept.replay_valid());
+        });
+    }
+
+    #[test]
+    fn repeated_sources_share_a_charge_but_replacement_cannot_erase_the_old_stamp() {
+        with_stream(|stream, source| {
+            let files = || [ReadFile::new(source, FileStamp::native(source).unwrap())].into_iter().collect();
+            capture(stream, Some(files()));
+            let Piece::Kept { key, .. } = stream.pieces()[0] else { panic!() };
+            let cache = stream.kept.cache;
+            let read = || cache.get_encoded_with_sources(key, MAX_FILE, 3, MAX_PIECE).unwrap();
+            let mut proofs = Proofs::default();
+            let (unit, original) = read();
+            proofs.retain(original).unwrap();
+            let charge = proofs.charged;
+            assert!(charge > 0);
+            for _ in 0..31 {
+                proofs.retain(read().1).unwrap();
+            }
+            assert_eq!(proofs.charged, charge);
+            assert_eq!(proofs.snapshots.len(), 1);
+            cache.drop_files(["unrelated"]);
+            cache.flush();
+            assert!(proofs.valid(cache));
+            proofs.retain(read().1).unwrap();
+            assert_eq!(proofs.snapshots.len(), 2, "reload generation changed");
+
+            fs::write(source, b"a new version").unwrap();
+            assert!(cache.put_encoded(key, unit, &files(), cache.drop_generation(), std::time::SystemTime::now()));
+            cache.flush();
+            let replacement = read().1;
+            assert!(replacement.unchanged(cache));
+            proofs.retain(replacement).unwrap();
+            assert_eq!(proofs.snapshots.len(), 3, "same path, different stamp");
+            assert!(!proofs.valid(cache));
         });
     }
 

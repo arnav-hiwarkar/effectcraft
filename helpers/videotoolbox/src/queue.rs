@@ -39,14 +39,59 @@ impl Queue {
     }
 }
 
+pub fn ticks(index: u64, step: u32) -> Result<i64, String> {
+    i64::try_from(index).ok().and_then(|i| i.checked_mul(i64::from(step))).ok_or_else(|| "frame index out of range".into())
+}
+
+/// Reordering is disabled. Validate the entire callback batch before
+/// advancing the cursor or publishing any of it, including the flush tail.
+pub fn validate_batch(
+    mut outstanding: std::ops::Range<u64>,
+    step: u32,
+    packets: impl IntoIterator<Item = (i64, i64, bool)>,
+    final_batch: bool,
+) -> Result<u64, String> {
+    for (pts, dts, key) in packets {
+        let index = outstanding.next().ok_or("VideoToolbox returned an extra frame")?;
+        let expected = ticks(index, step)?;
+        if pts != expected || dts != expected {
+            return Err(format!("VideoToolbox frame {index} expected time {expected}, got PTS {pts} DTS {dts}"));
+        }
+        if index == 0 && !key {
+            return Err("VideoToolbox did not start with an IDR".into());
+        }
+    }
+    if final_batch && !outstanding.is_empty() {
+        return Err(format!("VideoToolbox returned {} samples for {} pictures after drain", outstanding.start, outstanding.end));
+    }
+    Ok(outstanding.start)
+}
+
 /// Only a threshold refusal is recoverable (Ok(None)). Never spin waiting for
 /// a buffer that the driver might retain until the next frame or a flush.
-pub fn acquire<T>(pending: u64, mut take: impl FnMut() -> Result<Option<T>, String>, complete: impl FnOnce() -> Result<(), String>) -> Result<T, String> {
+pub fn acquire<T>(
+    outstanding: std::ops::Range<u64>,
+    mut take: impl FnMut() -> Result<Option<T>, String>,
+    ready: impl FnOnce() -> u64,
+    mut complete: impl FnMut(Option<u64>) -> Result<(), String>,
+) -> Result<T, String> {
     if let Some(buffer) = take()? {
         return Ok(buffer);
     }
-    if pending != 0 {
-        complete()?;
+    if !outstanding.is_empty() {
+        // Skip callbacks already queued since the last reply. Only make a
+        // prefix call if there is younger work to keep in flight.
+        let oldest =
+            outstanding.start.checked_add(ready()).filter(|&i| i <= outstanding.end).ok_or("VideoToolbox returned more callbacks than submitted pictures")?;
+        if outstanding.end - oldest > 1 {
+            complete(Some(oldest))?;
+            if let Some(buffer) = take()? {
+                return Ok(buffer);
+            }
+        }
+        // A callback need not release its source. Preserve the full drain
+        // fallback, even if all callbacks have arrived already.
+        complete(None)?;
         if let Some(buffer) = take()? {
             return Ok(buffer);
         }
@@ -60,19 +105,130 @@ mod tests {
     use std::collections::VecDeque;
 
     #[test]
-    fn only_retry_pressure_once_and_only_when_completion_can_help() {
+    fn batches_and_delayed_tails_must_partition_the_original_timeline() {
+        let step = 1001;
+        let packet = |i: u64| (i as i64 * 1001, i as i64 * 1001, i == 0);
+        for count in 0..=12 {
+            for split in 0..=count {
+                let returned = validate_batch(0..count, step, (0..split).map(packet), false).unwrap();
+                assert_eq!(returned, split);
+                assert_eq!(validate_batch(returned..count, step, (split..count).map(packet), true).unwrap(), count);
+                if split < count {
+                    assert!(validate_batch(returned..count, step, (split + 1..count).map(packet), true).is_err());
+                }
+            }
+        }
+        assert!(validate_batch(0..1, step, [(0, 0, false)], false).is_err());
+        assert!(validate_batch(2..4, step, [packet(2), packet(2)], true).is_err());
+        assert!(validate_batch(2..4, step, [packet(3), packet(2)], true).is_err());
+        assert!(validate_batch(2..4, step, [packet(2), packet(3), packet(4)], false).is_err());
+        assert!(validate_batch(2..3, step, [(2002, 1001, false)], true).is_err());
+        assert!(validate_batch(u64::MAX - 1..u64::MAX, step, [packet(1)], true).is_err());
+    }
+
+    #[test]
+    fn only_retry_once_without_a_useful_prefix() {
         let mut attempts = 0;
         let mut take = || {
             attempts += 1;
             Ok::<Option<()>, String>(None)
         };
-        assert!(acquire(0, &mut take, || panic!("no work")).is_err());
-        assert!(acquire(2, &mut take, || Ok(())).is_err());
+        assert!(acquire(0..0, &mut take, || unreachable!(), |_| panic!("no work")).is_err());
+        assert!(acquire(0..2, &mut take, || 1, |_| Ok(())).is_err());
         assert_eq!(attempts, 3);
         let mut order = [None, Some(42)].into_iter();
-        assert_eq!(acquire(1, || Ok(order.next().unwrap()), || Ok(())).unwrap(), 42);
-        assert_eq!(acquire(1, || Ok(None::<()>), || Err("driver".into())).unwrap_err(), "driver");
-        assert_eq!(acquire::<()>(1, || Err("allocation".into()), || panic!("fatal")).unwrap_err(), "allocation");
+        assert_eq!(acquire(0..1, || Ok(order.next().unwrap()), || 0, |_| Ok(())).unwrap(), 42);
+        assert_eq!(acquire(0..1, || Ok(None::<()>), || 0, |_| Err("driver".into())).unwrap_err(), "driver");
+        assert_eq!(acquire::<()>(0..1, || Err("allocation".into()), || unreachable!(), |_| panic!("fatal")).unwrap_err(), "allocation");
+    }
+
+    #[test]
+    fn pressure_preserves_younger_work_unless_the_driver_holds_sources() {
+        for ready in 0..=8 {
+            for release in [2, 3, 4] {
+                let mut attempts = 0;
+                let mut calls = Vec::new();
+                let result = acquire(
+                    19..27,
+                    || {
+                        attempts += 1;
+                        Ok((attempts == release).then_some(()))
+                    },
+                    || ready,
+                    |until| {
+                        calls.push(until);
+                        Ok(())
+                    },
+                );
+                let prefix = ready < 7;
+                let mut expected = Vec::new();
+                if prefix {
+                    expected.push(Some(19 + ready));
+                }
+                if !prefix || release > 2 {
+                    expected.push(None);
+                }
+                assert_eq!(calls, expected);
+                assert_eq!(attempts, calls.len() + 1);
+                assert_eq!(result.is_ok(), attempts == release);
+            }
+        }
+        let err = acquire::<()>(
+            19..27,
+            || Ok(None),
+            || 0,
+            |until| {
+                assert!(until.is_some(), "driver errors must not trigger a full retry");
+                Err("driver".into())
+            },
+        );
+        assert_eq!(err.unwrap_err(), "driver");
+        assert!(acquire::<()>(19..27, || Ok(None), || 9, |_| unreachable!()).is_err());
+    }
+
+    // One of D+1 surfaces stays retained. Model a pipelined device that
+    // accepts one input per tick and releases sources at callback time.
+    fn pressure_wall(prefix: bool, produce: u64, latency: u64) -> u64 {
+        use std::cell::Cell;
+        let now = Cell::new(0);
+        let mut due = VecDeque::<u64>::new();
+        let mut returned = 0;
+        for index in 0..240 {
+            now.set(now.get() + produce);
+            acquire(
+                returned..index,
+                || Ok((due.len() < 8 || due[0] <= now.get()).then_some(())),
+                || 0,
+                |until| {
+                    // The old policy always completed through the newest input.
+                    let last = if prefix { until.unwrap_or(index - 1) } else { index - 1 };
+                    now.set(now.get().max(due[(last - returned) as usize]));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            due.push_back(now.get() + latency);
+            if index == 0 {
+                now.set(due[0]);
+            }
+            while due.pop_front_if(|t| *t <= now.get()).is_some() {
+                returned += 1;
+            }
+            assert!(due.len() <= 8);
+        }
+        due.back().copied().unwrap_or(now.get())
+    }
+
+    #[test]
+    fn partial_completion_only_helps_when_pool_pressure_exposes_latency() {
+        let full = pressure_wall(false, 1, 12);
+        let prefix = pressure_wall(true, 1, 12);
+        eprintln!("depth 8, one retained surface, 240 pictures, latency 12 including tail: full {full}, prefix {prefix} ticks");
+        assert!(prefix < full);
+        for latency in [0, 1, 4, 8] {
+            assert_eq!(pressure_wall(false, 1, latency), pressure_wall(true, 1, latency));
+        }
+        assert_eq!(pressure_wall(false, 12, 12), pressure_wall(true, 12, 12));
     }
 
     #[test]

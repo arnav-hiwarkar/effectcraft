@@ -1,0 +1,85 @@
+name: AV1 matched-quality recheck
+on:
+  push:
+    branches: [10wh/astra50-rav1e-recheck]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  recheck:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      BENCH: ${{ github.workspace }}/inputs
+      RAYON_NUM_THREADS: '4'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 1779e46d6fddf82f738fd235a331a627dae6bde8
+          sparse-checkout: bench
+          path: corpus
+          persist-credentials: false
+      - name: Build and test the pinned codec pair
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          rustc -vV
+          python3 bench/build_rav1e.py ./compare
+      - name: Install independent decoder and render dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy ffmpeg libfontconfig1 libasound2t64
+          ffmpeg -version
+      - name: Retrieve the same scene generator binary used by AV1c
+        uses: actions/download-artifact@v4
+        with:
+          name: cli-fast
+          run-id: 51916407397
+          github-token: ${{ github.token }}
+          path: inputs
+      - name: Compare independent decodes and report unavailable planes
+        run: |
+          set -euo pipefail
+          mkdir results inputs/proj
+          chmod +x inputs/cli-fast
+          sha256sum inputs/cli-fast compare
+          python3 corpus/bench/gen.py inputs/cli-fast title cards moving cards4k grid
+          for scene in demo title cards moving footage heavy cards4k; do
+            size=640x360
+            frames=20
+            speeds=(10 8 6)
+            if [[ "$scene" = cards4k ]]; then
+              size=3840x2160
+              frames=4
+              speeds=(10)
+            fi
+            if [[ "$scene" = heavy ]]; then
+              source=(-f lavfi -i mandelbrot=size=640x360:rate=30)
+            else
+              project=$scene
+              if [[ "$scene" = footage ]]; then project=grid; fi
+              args=(--project "inputs/proj/$project.ecproj" --comp Main)
+              offset=0
+              if [[ "$scene" = demo ]]; then
+                args=(--demo --comp "EffectCraft Intro")
+                offset=3
+              fi
+              inputs/cli-fast render "${args[@]}" --out "inputs/$scene.mov" --format prores | tail -1
+              source=(-ss "$offset" -i "inputs/$scene.mov")
+            fi
+            ffmpeg -v error "${source[@]}" -vf "scale=$size:out_color_matrix=bt709,format=yuv420p" -r 30 -frames:v "$frames" "$scene.y4m"
+            sha256sum "$scene.y4m" | tee -a results/inputs.txt
+            echo "=== $scene ==="
+            ./compare "$scene.y4m" "${speeds[@]}" | tee "results/$scene.txt"
+            grep -q " frames=$frames " "results/$scene.txt"
+            rm -f "inputs/$scene.mov" "$scene.y4m"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rav1e-recheck
+          path: results
+          if-no-files-found: warn
