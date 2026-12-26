@@ -10,7 +10,7 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::Image;
 use rayon::prelude::*;
 
-use crate::util::{Plane, fit_buffer, fit_layer, gauss_plane, lerp4, smoothstep, unpremul};
+use crate::util::{Plane, fit_buffer, fit_layer, fitted_layer_sampler, gauss_plane, lerp4, smoothstep, unpremul};
 use crate::{Buf, EffectCtx, ParamSpec, num, p, pct, popup, slider};
 
 /// Application ▸ Channel Balance: per channel (red, green, blue) multipliers of the Shadows,
@@ -310,35 +310,49 @@ pub(crate) fn blend_weights(ctx: &EffectCtx, b: &Buf, orig: &Image) -> Option<Or
             if invert { 1.0 - hit } else { hit }
         })
     });
-    let mask = ctx.layer_param(MASK_LAYER, true).map(|o| {
+    let blur = val("blendWithOriginal/blurMatte", 0.0).max(0.0) * b.scale;
+    let needs_blur = blur > 0.05;
+    let finish = |v: f32| v.clamp(0.0, 1.0) * amount;
+    let mut matte = if let Some(layer) = ctx.layer_param(MASK_LAYER, true) {
         let stretch = pr.get("blendWithOriginal/maskingLayer/ifMaskSizeDiffers").map(Value::as_enum) == Some(1);
-        let img = fit_layer(ctx, b, &o, stretch);
+        let sample = fitted_layer_sampler(ctx.layer_size, b, &layer, stretch);
         let mode = pr.get("blendWithOriginal/maskingLayer/maskingMode").map(Value::as_enum).unwrap_or(0);
-        Plane::from_image(&img, move |px| {
-            // Premultiplied luminance: transparent mask pixels are black.
-            let v = match mode {
-                0 | 1 => luminance(px[0], px[1], px[2]),
-                _ => px[3],
+        let multiply = pr.get("blendWithOriginal/combineMatchAndMaskUsing").map(Value::as_enum) == Some(1);
+        // Reuse the colour selection plane. Only the scalar after interpolation
+        // is needed, even for a stretched or partially transparent layer.
+        let combine = color.is_some();
+        let mut out = color.unwrap_or_else(|| Plane::new(b.img.width as usize, b.img.height as usize));
+        out.data.par_chunks_mut(out.w.max(1)).enumerate().for_each(|(y, row)| {
+            for (x, dst) in row.iter_mut().enumerate() {
+                let px = sample(x, y);
+                let v = match mode {
+                    0 | 1 => luminance(px[0], px[1], px[2]),
+                    _ => px[3],
+                }
+                .clamp(0.0, 1.0);
+                let mask = if mode % 2 == 1 { 1.0 - v } else { v };
+                let weight = match (combine, multiply) {
+                    (false, _) => mask,
+                    (true, true) => *dst * mask,
+                    (true, false) => (*dst + mask).min(1.0),
+                };
+                *dst = if needs_blur { weight } else { finish(weight) };
             }
-            .clamp(0.0, 1.0);
-            if mode % 2 == 1 { 1.0 - v } else { v }
-        })
-    });
-    let matte = match (color, mask) {
-        (Some(c), Some(m)) => {
-            let multiply = pr.get("blendWithOriginal/combineMatchAndMaskUsing").map(Value::as_enum) == Some(1);
-            Some(c.zip_map(&m, |a, b| if multiply { a * b } else { (a + b).min(1.0) }))
+        });
+        if !needs_blur {
+            return Some(OriginalWeight::Matte(out));
         }
-        (c, m) => c.or(m),
-    };
-    let Some(mut matte) = matte else {
+        out
+    } else if let Some(color) = color {
+        color
+    } else {
         return Some(OriginalWeight::Uniform(amount));
     };
-    let blur = val("blendWithOriginal/blurMatte", 0.0).max(0.0) * b.scale;
-    if blur > 0.05 {
+    if needs_blur {
         matte = gauss_plane(&matte, blur, blur);
     }
-    Some(OriginalWeight::Matte(matte.map(|v| v.clamp(0.0, 1.0) * amount)))
+    matte.data.par_iter_mut().for_each(|v| *v = finish(*v));
+    Some(OriginalWeight::Matte(matte))
 }
 
 /// Blend `orig` back into `b` by the [`original_weight`] `k` (nothing when `None`).
@@ -647,6 +661,52 @@ mod tests {
         assert!(max_diff(&a, &b) < 1e-3);
         let c = run("ec.noise.addgrain", &[grain, (CHANNEL_BALANCE_IDS[0][0], num(0.0))], dark, 0.0, env);
         assert!(max_diff(&a, &c) > 1e-3);
+    }
+
+    #[test]
+    fn projected_grain_masks_match_materialized_rgba_before_blur() {
+        let mut mask = Image::new(13, 7);
+        for (i, px) in mask.data.iter_mut().enumerate() {
+            let a = ((i * 37) % 1024) as f32 / 1023.0;
+            *px = [1.6 * a, a * a, -0.25 * a, a];
+        }
+        let h = host(mask);
+        let mut b = Buf { img: Image::filled(17, 9, [1.0; 4]), offset: [1.25, -0.375], scale: 0.75 };
+        for px in b.img.data.iter_mut().step_by(3) {
+            *px = [0.0; 4];
+        }
+        for (mode, stretch, combine, blur) in [(0, false, None, 0.0), (1, true, Some(1), 2.0), (2, true, Some(0), 0.0), (3, false, None, 1.5)] {
+            let values = [
+                (MASK_LAYER, Value::Layer(Some(7))),
+                ("blendWithOriginal/amount", num(61.0)),
+                ("blendWithOriginal/maskingLayer/maskingMode", Value::Enum(mode)),
+                ("blendWithOriginal/maskingLayer/ifMaskSizeDiffers", Value::Enum(u32::from(stretch))),
+                ("blendWithOriginal/colorMatching/matchingTolerance", num(if combine.is_some() { 1.0 } else { 0.0 })),
+                ("blendWithOriginal/combineMatchAndMaskUsing", Value::Enum(combine.unwrap_or(0))),
+                ("blendWithOriginal/blurMatte", num(blur)),
+            ];
+            let params = Params { values: values.into_iter().map(|(k, v)| (k.to_owned(), v)).collect() };
+            let env = EffectEnv { host: Some(&h), ..Default::default() };
+            let ctx = EffectCtx { params: &params, time: 0.17, layer_size: [19.0, 11.0], seed: 1, adjustment: true, env };
+            let actual = original_weight(&ctx, &b, &b.img).unwrap();
+            let fitted = fit_layer(&ctx, &b, &h.layer(7, true).unwrap(), stretch);
+            let mut expected = Plane::from_image(&fitted, |px| {
+                let v = if mode < 2 { luminance(px[0], px[1], px[2]) } else { px[3] }.clamp(0.0, 1.0);
+                if mode % 2 == 1 { 1.0 - v } else { v }
+            });
+            if let Some(op) = combine {
+                let white = Plane::alpha(&b.img);
+                expected = white.zip_map(&expected, |a, m| if op == 1 { a * m } else { (a + m).min(1.0) });
+            }
+            if blur > 0.0 {
+                expected = gauss_plane(&expected, blur * b.scale, blur * b.scale);
+            }
+            let expected = expected.map(|v| v.clamp(0.0, 1.0) * 0.61);
+            assert_eq!(actual.data.len(), expected.data.len());
+            for (got, want) in actual.data.iter().zip(expected.data) {
+                assert_eq!(got.to_bits(), want.to_bits(), "mask mode {mode}, stretch {stretch}, blur {blur}");
+            }
+        }
     }
 
     #[test]
