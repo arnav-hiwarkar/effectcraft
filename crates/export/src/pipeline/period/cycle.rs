@@ -2,18 +2,18 @@
 //! dictionary can retain. Keep the exact center samples of ordinary misses
 //! and find a repeating suffix after the final hit without sampling again.
 
-use super::{Comp, Hit, Sample, storage};
+use super::{Comp, Hit, storage};
 
-pub(super) struct History {
+pub(super) struct History<T> {
     keyint: usize,
     width: usize,
     groups: usize,
     slots: usize,
-    inputs: Vec<Sample>,
+    inputs: Vec<T>,
     borders: Vec<usize>,
 }
 
-impl History {
+impl<T: Copy + PartialEq> History<T> {
     pub(super) fn new(comp: &Comp, total: u64, keyint: u64, slots: usize, room: &mut usize) -> Option<Self> {
         let groups = (total / keyint) as usize;
         // Two entire cycles must fit outside the window. Center samples
@@ -32,7 +32,7 @@ impl History {
         Some(Self { keyint, width, groups, slots, inputs, borders })
     }
 
-    pub(super) fn record(&mut self, group: &[Sample]) {
+    pub(super) fn record(&mut self, group: &[T]) {
         self.inputs.extend_from_slice(group);
     }
 
@@ -63,7 +63,7 @@ impl History {
 // of n reversed groups means the last b forward groups equal their neighbors
 // n-b groups earlier. The induction over this overlap also proves a partial
 // last pass. An arbitrary intro can precede the selected suffix.
-fn suffix(inputs: &[Sample], width: usize, slots: usize, borders: &mut Vec<usize>) -> Option<(usize, usize)> {
+fn suffix<T: PartialEq>(inputs: &[T], width: usize, slots: usize, borders: &mut Vec<usize>) -> Option<(usize, usize)> {
     let groups = inputs.len() / width;
     let group = |i: usize| {
         let end = (groups - i) * width;

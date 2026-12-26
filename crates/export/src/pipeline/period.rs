@@ -4,6 +4,7 @@ mod cycle;
 
 use std::sync::atomic::Ordering;
 
+use effectcraft_color::BlendMode;
 use effectcraft_project::render_queue::FrameSample;
 use effectcraft_project::{Comp, GroupKind, ItemKind, Layer, LayerSource, Property, Renderer, Value};
 use effectcraft_render::EvalCtx;
@@ -14,7 +15,7 @@ const MAX_FRAMES: u64 = 4096;
 const MAX_SEED: u64 = 256;
 const MAX_LAYERS: usize = 8;
 
-fn transform_input(p: &Property, pos: &Property) -> bool {
+fn transform_input(p: &Property, pos: &Property, opacity: Option<&Property>) -> bool {
     if p.expr.is_some() {
         return false;
     }
@@ -22,6 +23,11 @@ fn transform_input(p: &Property, pos: &Property) -> bool {
         return matches!(p.value, Value::Vec3(_))
             && p.keys.len() <= MAX_FRAMES as usize
             && p.keys.iter().all(|k| !k.muted && matches!(k.value, Value::Vec3(_)));
+    }
+    if opacity.is_some_and(|alpha| std::ptr::eq(p, alpha)) {
+        return matches!(p.value, Value::Scalar(_))
+            && p.keys.len() <= MAX_FRAMES as usize
+            && p.keys.iter().all(|k| !k.muted && matches!(k.value, Value::Scalar(_)));
     }
     if p.is_animated() {
         return false;
@@ -36,10 +42,11 @@ fn transform_input(p: &Property, pos: &Property) -> bool {
 
 /// Accept only the plain groups of a newly built solid. In particular no styles, remap,
 /// Essential Properties, separated dimensions or alternate animated property with the same id.
-fn position(layer: &Layer) -> Option<&Property> {
+fn position(layer: &Layer, allow_opacity: bool) -> Option<&Property> {
     let tr = layer.transform()?;
     let pos = tr.get("position")?;
-    if !matches!(layer.props.kind, GroupKind::Plain) || layer.props.children.len() > 4 || tr.get("opacity").is_none() {
+    let opacity = tr.get("opacity")?;
+    if !matches!(layer.props.kind, GroupKind::Plain) || layer.props.children.len() > 4 {
         return None;
     }
     for node in &layer.props.children {
@@ -50,7 +57,11 @@ fn position(layer: &Layer) -> Option<&Property> {
         let plain = match g.match_id.as_str() {
             "masks" | "effects" => g.children.is_empty(),
             "materialOptions" => g.children.len() <= 9 && g.children.iter().all(|n| n.as_prop().is_some_and(|p| p.expr.is_none() && !p.is_animated())),
-            "transform" => std::ptr::eq(g, tr) && g.children.len() <= 8 && g.children.iter().all(|n| n.as_prop().is_some_and(|p| transform_input(p, pos))),
+            "transform" => {
+                std::ptr::eq(g, tr)
+                    && g.children.len() <= 8
+                    && g.children.iter().all(|n| n.as_prop().is_some_and(|p| transform_input(p, pos, allow_opacity.then_some(opacity))))
+            }
             _ => false,
         };
         if !plain {
@@ -60,7 +71,7 @@ fn position(layer: &Layer) -> Option<&Property> {
     Some(pos)
 }
 
-fn solid(job: &Cx<'_>, layer: &Layer) -> bool {
+fn solid(job: &Cx<'_>, layer: &Layer, splice: bool) -> bool {
     let LayerSource::Solid { item } = layer.source else { return false };
     let Some(ItemKind::Solid(s)) = job.project.item(item).map(|i| &i.kind) else { return false };
     s.width > 0
@@ -68,8 +79,8 @@ fn solid(job: &Cx<'_>, layer: &Layer) -> bool {
         && s.pixel_aspect.is_finite()
         && s.pixel_aspect > 0.0
         && s.color.iter().all(|c| (0.0..=1.0).contains(c))
-        && layer.blend_mode == Default::default() // Normal, excluding time-dependent dissolve.
-        && !layer.preserve_transparency
+        && (layer.blend_mode == BlendMode::Normal || (splice && layer.blend_mode == BlendMode::Screen))
+        && (splice || !layer.preserve_transparency)
         && !layer.switches.collapse
         && !layer.environment
         && !layer.environment_background
@@ -117,7 +128,7 @@ enum Unit {
     Gop,
 }
 
-fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32) -> Option<u64> {
+fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: bool) -> Option<u64> {
     let k = u64::from(keyint);
     if k == 0 || k > MAX_SEED.min(total / 2) || total > MAX_FRAMES || !running(job) {
         return None;
@@ -128,8 +139,9 @@ fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32) -> Opti
         || comp.renderer != Renderer::Classic3D
         || comp.essential.is_some()
         || !(1..=MAX_LAYERS).contains(&comp.layers.len())
-        || !comp.layers.iter().all(|layer| solid(job, layer) && position(layer).is_some())
-        || !job.gop_hold_source(comp)
+        || !comp.layers.iter().all(|layer| solid(job, layer, splice) && position(layer, false).is_some())
+        || job.project.settings.bit_depth != effectcraft_project::BitDepth::Bpc8
+        || !job.generated_gop_source(comp, splice)
     {
         return None;
     }
@@ -140,19 +152,60 @@ fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32) -> Opti
 /// Independent images need just the shortest period, without a packet index.
 /// Scratch space belongs to the caller's reservation and is freed before capture.
 pub(crate) fn image_period(job: &Cx<'_>, comp: &Comp, total: u64, mut room: usize) -> Option<u64> {
-    let interval = eligible_interval(job, comp, total, 1)?;
+    let interval = eligible_interval(job, comp, total, 1, false)?;
     let period = seed_frames(job, comp, total, interval, Unit::Image, &mut room)?;
     running(job).then_some(period)
 }
 
+/// Long title and card holds need one change boundary per fresh group.
+/// Compare the last actual sample with the exclusive end of the source
+/// interval. A mixed source already reaches its boundary, so it cannot
+/// supply even the immediately following group.
+fn still_runs(job: &Cx<'_>, comp: &Comp, total: u64, k: u64, mut room: usize) -> Option<Vec<Hit>> {
+    let groups = total.checked_div(k)?;
+    if !(2..=65_536).contains(&groups) || k > MAX_FRAMES {
+        return None;
+    }
+    let spans = crate::cert::still::StillSpans::new(job.job, comp)?;
+    let mut hits = storage::<Hit>(usize::try_from(groups - 1).ok()?, &mut room)?;
+    let mut end = effectcraft_time::Tick::ZERO;
+    let mut captured = 0_usize;
+    let step = usize::try_from(k).ok()?;
+    for group in 0..groups {
+        if !running(job) {
+            return None;
+        }
+        let at = group * k;
+        let last = job.settings.frame_time(comp, at + k - 1);
+        if last < end {
+            hits.push(Hit { at, source: captured.checked_sub(step)?, captured });
+        } else {
+            // Bound the work on uninterrupted motion. Preserve any earlier
+            // complete proofs and send the rest down the ordinary path.
+            if captured / step >= MAX_FRAMES as usize {
+                break;
+            }
+            end = spans.until(job.settings.frame_time(comp, at))?;
+            captured = captured.checked_add(step)?;
+        }
+    }
+    (running(job) && !hits.is_empty()).then_some(hits)
+}
+
 /// A loop can begin after an intro or return after an interruption. Only
 /// fresh groups can be sources, so there are no chains of replay decisions.
-fn certified_runs(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, mut room: usize) -> Option<Vec<Hit>> {
+/// The caller selects the proof appropriate to its own storage policy.
+pub(crate) fn certified_runs(
+    job: &Cx<'_>,
+    comp: &Comp,
+    total: u64,
+    keyint: u32,
+    mut room: usize,
+    classify: impl Fn(&[u64]) -> Option<crate::cert::ExactBatch>,
+) -> Option<Vec<Hit>> {
     let k = u64::from(keyint);
-    if !job.exact_holds
-        || k == 0
-        || k > MAX_SEED.min(total / 2)
-        || total > MAX_FRAMES
+    if k == 0
+        || k > total / 2
         || !running(job)
         || job.settings.frame_count(comp) != total
         || job.options.staged_timeline
@@ -162,6 +215,14 @@ fn certified_runs(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, mut room: 
         || job.choice()?.renderer != crate::JobRenderer::Cpu
     {
         return None;
+    }
+    if total > MAX_FRAMES || k > MAX_SEED || comp.layers.len() > crate::cert::MAX_LAYERS {
+        // Private AVC trials use an independent proof and packet policy.
+        // Do not substitute the HEVC still-span certificate for that proof.
+        if !job.exact_holds || job.output.format != crate::OutputFormat::Hevc {
+            return None;
+        }
+        return still_runs(job, comp, total, k, room);
     }
     let started = web_time::Instant::now();
     let mut hits = storage::<Hit>((total / k - 1) as usize, &mut room)?;
@@ -192,7 +253,7 @@ fn certified_runs(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, mut room: 
                     *frame = start + offset + i as u64;
                 }
             }
-            let Some(batch) = crate::cert::ExactBatch::for_splice(job, frames) else { break 'group };
+            let Some(batch) = classify(frames) else { break 'group };
             if expired() || batch.slots.len() != frames.len() {
                 break 'group;
             }
@@ -218,64 +279,171 @@ fn certified_runs(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, mut room: 
     (running(job) && !hits.is_empty()).then_some(hits)
 }
 
+// Eligibility has already ruled out every other animated property.
+fn moving_shutter(layer: &Layer) -> bool {
+    layer.switches.motion_blur && layer.transform().and_then(|tr| tr.get("position")).is_some_and(Property::is_animated)
+}
+
+/// Frame centers have already matched across the entire stack. Only the animated
+/// solid transforms can change during exposure. Include hidden matte providers.
+/// A stream of unequal shutters with identical centers can otherwise make this
+/// search quadratic. Stop discovering hits when the comparison budget runs out.
+fn same_shutters(
+    job: &Cx<'_>,
+    comp: &Comp,
+    renderer: &effectcraft_render::Renderer<'_>,
+    source: u64,
+    at: u64,
+    k: u64,
+    remaining: &mut u64,
+) -> Option<bool> {
+    for offset in 0..k {
+        if !running(job) {
+            return None;
+        }
+        let FrameSample::Progressive(a) = job.settings.sample(comp, source + offset) else { return None };
+        let FrameSample::Progressive(b) = job.settings.sample(comp, at + offset) else { return None };
+        let ctx = EvalCtx::new(&job.project, job.job.comp, comp, a);
+        for layer in &comp.layers {
+            if moving_shutter(layer) {
+                *remaining = remaining.checked_sub(1)?;
+                if !renderer.same_solid_placement(&ctx, layer, b) {
+                    return Some(false);
+                }
+            }
+        }
+    }
+    Some(true)
+}
+
 /// An ordered list of complete groups to replay. Gaps (including any short tail)
 /// are made normally. No entry can name a picture in a future fresh run.
 pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: bool, mut room: usize) -> Option<Vec<Hit>> {
-    let Some(k) = eligible_interval(job, comp, total, keyint) else {
-        return if splice { certified_runs(job, comp, total, keyint, room) } else { None };
+    let Some(k) = eligible_interval(job, comp, total, keyint, splice) else {
+        if !splice || !job.exact_holds {
+            return None;
+        }
+        return certified_runs(job, comp, total, keyint, room, |frames| crate::cert::ExactBatch::for_splice(job, frames));
     };
-    let mut hits = storage::<Hit>((total / k) as usize, &mut room)?;
     if splice {
-        // Compare entire groups, frame-major then layer-major, including inactive layers.
-        // Append a candidate after the dictionary. Only a miss advances the window.
-        let layers = comp.layers.len();
-        let width = (k as usize).checked_mul(layers)?;
-        // The proof window can wrap independently of the packet dictionary.
-        // A hit recorded before eviction must still name the original fresh
-        // mux offset. Replaying a group neither advances nor refreshes a slot.
-        let slots = (MAX_SEED / k) as usize;
-        let mut sources = storage::<usize>(slots, &mut room)?;
-        let mut inputs = storage::<Sample>((slots + 1).checked_mul(width)?, &mut room)?;
-        let mut history = cycle::History::new(comp, total, k, slots, &mut room);
-        let mut fresh = 0;
-        for group in 0..total / k {
-            let at = group * k;
-            let start = inputs.len();
-            for i in at..at + k {
-                if !running(job) {
-                    return None;
-                }
-                for layer in &comp.layers {
-                    inputs.push(sample(job, comp, layer, i)?);
-                }
+        return splice_hits(job, comp, total, k, room, |layer, i| sample(job, comp, layer, i));
+    }
+    let mut hits = storage::<Hit>((total / k) as usize, &mut room)?;
+    let period = seed_frames(job, comp, total, k, Unit::Gop, &mut room)?;
+    for at in (period..total).step_by(k as usize) {
+        hits.push(Hit { at, source: (at % period) as usize, captured: period as usize });
+    }
+    (running(job) && !hits.is_empty()).then_some(hits)
+}
+
+/// Unlike the 8-bit GOP proof, a solid master may animate opacity. Compare
+/// its actual scalar bits alongside position and visibility before packing.
+/// Depth and alpha interpretation stay fixed for the entire MOV.
+pub(crate) fn master_candidate(job: &Cx<'_>, comp: &Comp, total: u64) -> bool {
+    if !(3..=MAX_FRAMES).contains(&total)
+        || !job.comp().is_some_and(|c| std::ptr::eq(c, comp))
+        || job.settings.frame_count(comp) != total
+        || job.choice().is_none_or(|c| c.renderer != crate::JobRenderer::Cpu)
+        || comp.renderer != Renderer::Classic3D
+        || comp.essential.is_some()
+        || !(1..=MAX_LAYERS).contains(&comp.layers.len())
+        || !comp.layers.iter().all(|layer| solid(job, layer, false) && position(layer, true).is_some())
+        || !job.generated_gop_source(comp, false)
+    {
+        return false;
+    }
+    comp.layers.iter().any(|layer| layer.props.any_prop(&mut |p| p.is_animated()) || layer.in_point > effectcraft_time::Tick::ZERO || layer.out_point < comp.duration)
+}
+
+pub(crate) fn master_hits(job: &Cx<'_>, comp: &Comp, total: u64, room: usize) -> Option<Vec<Hit>> {
+    let started = web_time::Instant::now();
+    let hits = splice_hits(job, comp, total, 1, room, |layer, i| {
+        if started.elapsed() >= std::time::Duration::from_millis(50) {
+            return None;
+        }
+        let FrameSample::Progressive(t) = job.settings.sample(comp, i) else { return None };
+        let ctx = EvalCtx::new(&job.project, job.job.comp, comp, t);
+        let tr = layer.transform()?;
+        let Value::Vec3(pos) = ctx.value(layer, tr.get("position")?) else { return None };
+        let Value::Scalar(alpha) = ctx.value(layer, tr.get("opacity")?) else { return None };
+        (alpha.is_finite() && pos.iter().all(|x| x.is_finite())).then(|| (layer.is_active_at(t), pos.map(f64::to_bits), alpha.to_bits()))
+    })?;
+    // Ordinary adjacent holds already share a packet. Avoid splitting the
+    // render window for a handful of hits or for a single static picture.
+    (hits.len() * 2 >= total as usize && hits.iter().any(|h| h.source + 1 < h.captured)).then_some(hits)
+}
+
+fn splice_hits<T: Copy + PartialEq>(
+    job: &Cx<'_>,
+    comp: &Comp,
+    total: u64,
+    k: u64,
+    mut room: usize,
+    read: impl Fn(&Layer, u64) -> Option<T>,
+) -> Option<Vec<Hit>> {
+    let mut hits = storage::<Hit>((total / k) as usize, &mut room)?;
+    // Compare entire groups, frame-major then layer-major, including inactive layers.
+    // Append a candidate after the dictionary. Only a miss advances the window.
+    let layers = comp.layers.len();
+    let width = (k as usize).checked_mul(layers)?;
+    // The proof window can wrap independently of the packet dictionary.
+    // A hit recorded before eviction must still name the original fresh
+    // mux offset. Replaying a group neither advances nor refreshes a slot.
+    let slots = (MAX_SEED / k) as usize;
+    // A shutter must be evaluated on the source timeline. Packet offsets
+    // alone lose that time as soon as an earlier group was replayed.
+    let mut sources = storage::<(usize, u64)>(slots, &mut room)?;
+    let mut inputs = storage::<T>((slots + 1).checked_mul(width)?, &mut room)?;
+    let mut history = if job.output.format == effectcraft_project::render_queue::OutputFormat::Hevc {
+        cycle::History::new(comp, total, k, slots, &mut room)
+    } else {
+        None
+    };
+    let shutter = (comp.enable_motion_blur && comp.layers.iter().any(moving_shutter)).then(|| job.renderer_on(crate::JobRenderer::Cpu));
+    let mut remaining = 2 * MAX_FRAMES;
+    let mut fresh = 0;
+    'groups: for group in 0..total / k {
+        let at = group * k;
+        let start = inputs.len();
+        for i in at..at + k {
+            if !running(job) {
+                return None;
             }
-            let (dictionary, candidate) = inputs.split_at(start);
-            if let Some(slot) = dictionary.chunks_exact(width).position(|prior| prior == candidate) {
-                hits.push(Hit { at, source: sources[slot], captured: fresh });
-                inputs.truncate(start);
+            for layer in &comp.layers {
+                inputs.push(read(layer, i)?);
+            }
+        }
+        let (dictionary, candidate) = inputs.split_at(start);
+        for (&(source, time), prior) in sources.iter().zip(dictionary.chunks_exact(width)) {
+            if prior != candidate {
                 continue;
             }
-            if let Some(history) = &mut history {
-                history.record(candidate);
+            if let Some(renderer) = &shutter {
+                match same_shutters(job, comp, renderer, time, at, k, &mut remaining) {
+                    Some(true) => {}
+                    Some(false) => continue,
+                    None => break 'groups,
+                }
             }
-            if sources.len() == slots {
-                let slot = (fresh / k as usize) % slots;
-                sources[slot] = fresh;
-                inputs.copy_within(start.., slot * width);
-                inputs.truncate(start);
-            } else {
-                sources.push(fresh);
-            }
-            fresh += k as usize;
+            hits.push(Hit { at, source, captured: fresh });
+            inputs.truncate(start);
+            continue 'groups;
         }
-        if let Some(history) = history {
-            history.replay(&mut hits);
+        if let Some(history) = &mut history {
+            history.record(candidate);
         }
-    } else {
-        let period = seed_frames(job, comp, total, k, Unit::Gop, &mut room)?;
-        for at in (period..total).step_by(k as usize) {
-            hits.push(Hit { at, source: (at % period) as usize, captured: period as usize });
+        if sources.len() == slots {
+            let slot = (fresh / k as usize) % slots;
+            sources[slot] = (fresh, at);
+            inputs.copy_within(start.., slot * width);
+            inputs.truncate(start);
+        } else {
+            sources.push((fresh, at));
         }
+        fresh += k as usize;
+    }
+    if let Some(history) = history {
+        history.replay(&mut hits);
     }
     (running(job) && !hits.is_empty()).then_some(hits)
 }
