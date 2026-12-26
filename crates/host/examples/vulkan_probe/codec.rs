@@ -220,3 +220,42 @@ impl Clip {
         Ok(worst)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lossless_comparison_includes_low_chroma_bits() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let mut clip = Clip::new(Codec::Ffv1, 128, 64, None)?;
+        let movie = scratch.path().join("one.mkv");
+        clip.native(&movie)?;
+        clip.verify(&movie, 1)?;
+        let cr = clip.bytes.len() * 3 / 4;
+        clip.bytes[cr] ^= 1;
+        assert!(clip.verify(&movie, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn raw_input_rejects_wrong_extent_and_depth() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let raw = scratch.path().join("in.yuv");
+        let mut plate = Clip::new(Codec::ProRes, 128, 64, None)?;
+        std::fs::write(&raw, &plate.bytes)?;
+        let load = |frames| Clip::new(Codec::ProRes, 128, 64, Some((frames, &raw)));
+        assert_eq!(load(1)?.bytes, plate.bytes);
+        assert!(load(2).is_err());
+        assert!(Clip::new(Codec::ProRes, 127, 64, None).is_err());
+        assert!(Clip::new(Codec::Ffv1, 128, 65, None).is_err());
+        plate.bytes[1] |= 4;
+        std::fs::write(&raw, &plate.bytes)?;
+        assert!(load(1).is_err());
+        plate.bytes[1] &= !4;
+        plate.bytes.extend_from_within(..128 * 64 * 2);
+        std::fs::write(&raw, &plate.bytes)?;
+        assert!(load(1).is_err());
+        Ok(())
+    }
+}

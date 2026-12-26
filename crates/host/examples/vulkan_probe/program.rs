@@ -61,10 +61,10 @@ impl Program {
 
     pub fn encode(&self, dir: &Path, clip: &Clip, frames: usize, name: &str) -> Result<()> {
         let mut cmd = self.command(dir);
-        cmd.args(["-xerror", "-n", "-init_hw_device", &format!("vulkan=vk:{}", self.device), "-filter_hw_device", "vk"]);
+        cmd.args(["-xerror", "-n", "-noauto_conversion_filters", "-init_hw_device", &format!("vulkan=vk:{}", self.device), "-filter_hw_device", "vk"]);
         cmd.args(["-f", "rawvideo", "-pixel_format", "yuv422p10le", "-video_size", &format!("{}x{}", clip.width, clip.height)]);
         cmd.args(["-framerate", "25", "-i", "input.yuv", "-map", "0:v:0", "-frames:v", &frames.to_string(), "-an"]);
-        cmd.args(["-vf", "hwupload", "-c:v", clip.codec.encoder(), "-color_range", "tv", "-colorspace", "bt709"]);
+        cmd.args(["-vf", "hwupload,format=vulkan", "-c:v", clip.codec.encoder(), "-color_range", "tv", "-colorspace", "bt709"]);
         cmd.args(["-color_primaries", "bt709", "-color_trc", "bt709"]);
         match clip.codec {
             Codec::ProRes => cmd.args(["-profile:v", "2", "-use_editlist", "0", "-f", "mov"]),

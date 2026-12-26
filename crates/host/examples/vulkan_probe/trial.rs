@@ -12,6 +12,7 @@ use crate::codec::{Clip, Codec};
 use crate::program::{Program, listed};
 
 const USAGE: &str = "usage: vulkan_probe prores|ffv1 WIDTH HEIGHT [FRAMES INPUT.yuv [NEW_OUTPUT]]";
+const MAX_PLANE_MAE: f64 = 32.0;
 
 struct Movie {
     name: &'static str,
@@ -27,6 +28,9 @@ fn measure(dir: &Path, clip: &Clip, count: usize, name: &'static str, encode: im
     let bytes = path.metadata()?.len();
     let start = Instant::now();
     let worst = clip.verify(&path, count)?;
+    if worst > MAX_PLANE_MAE {
+        return Err("ProRes reconstruction exceeded the absolute error guard".into());
+    }
     let receipt = json!({
         "frames": count,
         "file_bytes": bytes,
@@ -66,7 +70,7 @@ fn candidate(dir: &Path, clip: &Clip, baseline: &Movie, report: &mut Value) -> R
     report["helper_stage"] = json!("one_frame");
     let probe = attempt("probe.bin", 1)?;
     report["probe"] = probe.receipt.clone();
-    let limit = (baseline.worst + 2.0).min(32.0);
+    let limit = baseline.worst + 2.0;
     if probe.worst > limit {
         return Err("one-picture ProRes reconstruction exceeded the error guard".into());
     }
@@ -84,11 +88,16 @@ fn candidate(dir: &Path, clip: &Clip, baseline: &Movie, report: &mut Value) -> R
     Ok(movie)
 }
 
-fn select(dir: &Path, clip: &Clip, report: &mut Value) -> Result<Movie> {
+fn select(
+    dir: &Path,
+    clip: &Clip,
+    report: &mut Value,
+    try_helper: impl FnOnce(&Path, &Clip, &Movie, &mut Value) -> Result<Movie>,
+) -> Result<Movie> {
     let cpu = measure(dir, clip, clip.frames(), "native.bin", || clip.native(&dir.join("native.bin")))?;
     report["native"] = cpu.receipt.clone();
     let start = Instant::now();
-    let result = candidate(dir, clip, &cpu, report);
+    let result = try_helper(dir, clip, &cpu, report);
     report["helper_trial_seconds"] = json!(start.elapsed().as_secs_f64());
     match result {
         Ok(movie) => {
@@ -140,7 +149,7 @@ pub fn run() -> Result<()> {
         "resident": false, "physical_gpu_confirmed": false,
     });
     report["prepare_seconds"] = json!(start.elapsed().as_secs_f64());
-    let movie = select(dir, &clip, &mut report)?;
+    let movie = select(dir, &clip, &mut report, candidate)?;
     if let Some(path) = output {
         // Same filesystem, atomic creation and no overwrite. Private stages
         // disappear with the directory, including all partial helper outputs.
@@ -149,5 +158,27 @@ pub fn run() -> Result<()> {
     report["published"] = json!(output.is_some());
     report["experiment_seconds"] = json!(start.elapsed().as_secs_f64());
     println!("{report}");
+    Ok(())
+}
+
+#[test]
+fn short_helper_movie_leaves_complete_native_fallback() -> Result<()> {
+    for codec in [Codec::ProRes, Codec::Ffv1] {
+        let scratch = tempfile::tempdir()?;
+        let mut clip = Clip::new(codec, 128, 64, None)?;
+        clip.bytes.extend_from_within(..);
+        // A distinguishable second picture catches a duplicated first sample.
+        let second = clip.bytes.len() / 2;
+        clip.bytes[second..second + 128 * 64 * 2].fill(0);
+        let mut report = json!({});
+        let selected = select(scratch.path(), &clip, &mut report, |dir, source, _, _| {
+            let short = Clip::new(codec, 128, 64, None)?;
+            measure(dir, source, source.frames(), "partial.bin", || short.native(&dir.join("partial.bin")))
+        })?;
+        assert_eq!(report["selected"], "native_cpu");
+        assert!(report["fallback_reason"].is_string());
+        let decoded = clip.verify(&scratch.path().join(selected.name), clip.frames())?;
+        assert!(decoded < 32.0);
+    }
     Ok(())
 }
