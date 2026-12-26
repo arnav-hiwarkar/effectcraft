@@ -194,3 +194,48 @@ fn late_kernel_decline_keeps_the_completed_prefix() {
         }
     }
 }
+
+/// A second composite still needs the input from before inversion and padding.
+/// A missing explicit Top Layer forces the CPU route, which must see that same image.
+#[test]
+fn original_survives_padding_reuse_and_cpu_fallback() {
+    use crate::tests::{diff, tolerance};
+    let Some(g) = gpu() else { return };
+    for fallback in [false, true] {
+        for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
+            let mut s = Scene::new(depth);
+            let mut layer = s.footage(77, 43);
+            s.effect(&mut layer, "ec.channel.invert", &[]);
+            s.effect(&mut layer, "ec.channel.cccomposite", &[("opacity", n(35.0))]);
+            s.effect(&mut layer, "ec.utility.growbounds", &[("pixels", n(4.0))]);
+            let top = Value::Layer(fallback.then_some(u64::MAX));
+            s.effect(&mut layer, "ec.channel.cccomposite", &[("topLayer", top), ("opacity", n(60.0))]);
+            s.push(layer);
+            let r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() }).with_accel(Some(g));
+            let ctx = r.eval_ctx(s.cid, Tick::ZERO).unwrap();
+            let layer = ctx.comp.layers.iter().next().unwrap();
+            let cpu = r.with_accel(None).layer_input(&ctx, layer, usize::MAX).unwrap();
+            let input = r.layer_input(&ctx, layer, 0).unwrap();
+            let src = g.ctx.upload_image(&input.img).unwrap();
+            let mut e = crate::context::Enc::new(&g.ctx);
+            let mut fx = crate::effects::GpuFx::new(&mut e, src, input.offset, input.scale, r.pipe().levels);
+            let kernels = g.ctx.has_kernel("pointwise") && g.ctx.has_kernel("fp2_point");
+            if kernels && !fallback {
+                fx.require_resident();
+            }
+            let before = g.ctx.transfer_stats();
+            r.run_layer_effects_on(&ctx, layer, &mut fx);
+            let (out, offset, scale) = fx.finish().unwrap();
+            let after = g.ctx.transfer_stats();
+            if kernels {
+                // The fallback reads the original and current images and uploads the result.
+                let expected = if fallback { (2, 1) } else { (0, 0) };
+                assert_eq!((after.readbacks - before.readbacks, after.uploads - before.uploads), expected);
+            }
+            assert_eq!((out.width, out.height, offset, scale), (cpu.img.width, cpu.img.height, cpu.offset, cpu.scale));
+            let mut d = diff(&cpu.img, &e.download(&out).unwrap(), tolerance(depth));
+            d.quantized = depth != BitDepth::Bpc32;
+            check(&format!("original after padding {depth:?} fallback={fallback}"), Some(d), 0.0);
+        }
+    }
+}

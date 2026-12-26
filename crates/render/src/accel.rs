@@ -296,6 +296,21 @@ pub trait FxTarget {
     }
     /// Run one CPU effect: `f` maps the buffer.
     fn cpu(&mut self, f: &mut dyn FnMut(Buf) -> Buf);
+    /// Snapshot the aligned stack input for effects that composite the original.
+    /// A resident target may keep its own image and return None until a CPU fallback.
+    fn capture_original(&mut self) -> Option<Buf> {
+        let mut original = None;
+        self.cpu(&mut |buf| {
+            original = Some(buf.clone());
+            buf
+        });
+        original
+    }
+    /// Materialise a deferred snapshot. A target that cannot do so must decline
+    /// the stack so the caller can restart with the correct source.
+    fn read_original(&mut self) -> Option<Buf> {
+        None
+    }
     /// Grow the buffer to cover its whole layer rectangle (`size` layer pixels from its own
     /// corner, the `layer_size` handed to effects), as [`effectcraft_effects::Buf::cover`].
     /// Authored buffers (text, shapes) only span their painted content; this gives the stack
