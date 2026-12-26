@@ -570,8 +570,10 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         Channels::Rgba if !fmt.supports_alpha() => Channels::Rgb,
         c => c,
     };
+    // PNG16 already packs rows in parallel. Overlapping its compression
+    // with more renders regressed all five matched-size probe pairs.
     let parallel = !cfg!(target_arch = "wasm32")
-        && matches!(fmt, OutputFormat::PngSequence | OutputFormat::ExrSequence)
+        && (fmt == OutputFormat::ExrSequence || (fmt == OutputFormat::PngSequence && cx.output.output_bits() == 8))
         && std::env::var_os("EFFECTCRAFT_SEQUENCE_PARALLEL").is_some_and(|v| v == "1");
     let png = sequence_encode::Png::for_format(fmt)?;
     let _ = cx.png.set(png);
