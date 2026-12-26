@@ -21,24 +21,32 @@ impl Renderer<'_> {
             && !cache::has_expression(&layer.props)
     }
 
-    /// A single whole-pixel translation must cover even the padding added for
-    /// chroma. Otherwise a copied source pixel would replace a sampled edge.
-    pub(crate) fn covering_pixel(&self, ctx: &EvalCtx, layer: &Layer, grid: crate::SolidGrid, rect: PxRect) -> Option<[f32; 4]> {
+    /// Only the single-pose integer copy has a sharp half-open edge. Compute
+    /// both edges before saturating to canvas coordinates for negative shifts.
+    fn solid_span(&self, ctx: &EvalCtx, layer: &Layer, grid: crate::SolidGrid, rect: PxRect) -> Option<PxRect> {
         let placement = self.solid_grid_placement(ctx, layer, grid);
         let [m] = placement.matrices.as_slice() else { return None };
-        let spans = |at: f64, length: u32, lo: u32, hi: u32| at <= f64::from(lo) && at + f64::from(length) >= f64::from(hi);
-        (m.is_affine()
-            && whole_pixel_shift(m)
-            && spans(m.0[0][2], grid.width, rect.x0, rect.x1)
-            && spans(m.0[1][2], grid.height, rect.y0, rect.y1)
-            && grid.pixel.iter().all(|v| v.is_finite()))
-        .then_some(grid.pixel)
+        if m.0[2] != [0.0, 0.0, 1.0] || !whole_pixel_shift(m) || !grid.pixel.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let (x, y) = (m.0[0][2], m.0[1][2]);
+        Some(rect.intersect(PxRect {
+            x0: x as u32,
+            y0: y as u32,
+            x1: (x + f64::from(grid.width)) as u32,
+            y1: (y + f64::from(grid.height)) as u32,
+        }))
+    }
+
+    /// A copied foreground must cover even the padding added for chroma.
+    pub(crate) fn covering_pixel(&self, ctx: &EvalCtx, layer: &Layer, grid: crate::SolidGrid, rect: PxRect) -> Option<[f32; 4]> {
+        (self.solid_span(ctx, layer, grid, rect)? == rect).then_some(grid.pixel)
     }
 
     /// Normal placement over transparent black applies opacity to all
     /// four channels before the matte takes alpha or computes luminance.
     /// Require the same quantized source as a materialized layer buffer.
-    pub(crate) fn uniform_matte_pixel(&self, ctx: &EvalCtx, matte: &Layer, area: PxRect) -> Option<[f32; 4]> {
+    pub(crate) fn solid_matte_span(&self, ctx: &EvalCtx, matte: &Layer, area: PxRect) -> Option<(PxRect, [f32; 4])> {
         if self.profile.is_some()
             || self.depth != 0
             || self.pipe.levels.is_none()
@@ -49,7 +57,6 @@ impl Renderer<'_> {
             || !matte.is_active_at(ctx.time)
             || matte.track_matte.is_some()
             || !self.plain_matte_solid(ctx, matte)
-            || matte.props.any_animated()
         {
             return None;
         }
@@ -57,7 +64,8 @@ impl Renderer<'_> {
         if !(0.0..=1.0).contains(&opacity) {
             return None;
         }
-        let pixel = self.covering_pixel(ctx, matte, self.solid_grid(matte)?, area)?;
-        Some(pixel.map(|v| v * opacity))
+        let grid = self.solid_grid(matte)?;
+        let span = self.solid_span(ctx, matte, grid, area)?;
+        Some((span, grid.pixel.map(|v| v * opacity)))
     }
 }

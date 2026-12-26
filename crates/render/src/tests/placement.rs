@@ -1728,7 +1728,9 @@ fn constant_matte_covers_the_whole_crop_or_uses_the_sampled_edge() {
         let ctx = r.ctx(id, p.comp(id).unwrap(), Tick::ZERO);
         let provider = &ctx.comp.layers[0];
         let area = crate::color::PxRect { x0: 0, y0: 40, x1: 20, y1: 58 };
-        assert_eq!(r.uniform_matte_pixel(&ctx, provider, area).is_some(), x == 100.0);
+        let span = r.solid_matte_span(&ctx, provider, area).map(|(bounds, _)| bounds);
+        assert_eq!(span == Some(area), x == 100.0);
+        assert_eq!(span.is_some(), x != 100.25);
         let mut layer = ctx.comp.layers[1].clone();
         for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
             layer.track_matte = Some(TrackMatte { layer: provider.id, kind });
@@ -1741,6 +1743,48 @@ fn constant_matte_covers_the_whole_crop_or_uses_the_sampled_edge() {
             r.composite_iso(&ctx, &layer, iso, &mut expected, 1.0);
             r.draw_layer(&ctx, &layer, &mut actual, false);
             assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{kind:?} at {x}");
+        }
+    }
+}
+
+#[test]
+fn animated_integer_wipe_keeps_both_edges_and_the_inverted_exterior() {
+    use crate::color::PxRect;
+
+    let (mut p, id, mut comp) = setup();
+    p.settings.bit_depth = effectcraft_project::BitDepth::Bpc8;
+    let at = |k| FrameRate::FPS_30.tick_of(k);
+    let mut matte = solid(&mut p, &comp, [0.27, 0.82, 0.4], 200, 100);
+    matte.switches.video = false;
+    matte.props.prop_mut("transform/position").unwrap().keys = [(110.0, 58.0), (-87.0, -39.0), (122.0, 50.0)]
+        .into_iter()
+        .enumerate()
+        .map(|(k, (x, y))| Keyframe::new(at(k as i64), Value::Vec3([x, y, 0.0])))
+        .collect();
+    matte.props.prop_mut("transform/opacity").unwrap().keys = vec![Keyframe::new(at(0), Value::Scalar(37.0)), Keyframe::new(at(2), Value::Scalar(93.0))];
+    let fill = solid(&mut p, &comp, [0.2, 0.6, 0.95], 200, 100);
+    let layer = matte.id;
+    comp.layers.extend([matte, fill]);
+    *p.comp_mut(id).unwrap() = comp;
+    let area = PxRect { x0: 3, y0: 5, x1: 22, y1: 18 };
+    for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
+        p.comp_mut(id).unwrap().layers[1].track_matte = Some(TrackMatte { layer, kind });
+        let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        for k in 0..3 {
+            let ctx = r.ctx(id, p.comp(id).unwrap(), at(k));
+            let (provider, body) = (&ctx.comp.layers[0], &ctx.comp.layers[1]);
+            let (span, _) = r.solid_matte_span(&ctx, provider, area).expect("single integer placement");
+            assert_eq!(span.x0 == span.x1, k == 2);
+            // Materialize the entire provider independently of both crop paths.
+            let mut mask = crate::Image::new(200, 100);
+            let buf = r.layer_buf(&ctx, provider).unwrap();
+            r.place(&ctx, provider, &buf, &mut mask, BlendMode::Normal, ctx.opacity(provider) as f32);
+            let mut full = crate::Image::new(200, 100);
+            let iso = r.layer_buf(&ctx, body).unwrap().img.clone();
+            r.composite_iso_with(&ctx, body, iso, &mut full, 1.0, Some(mask));
+            r.pipe.quantize(&mut full);
+            let cut = r.solid_matte_tile(id, at(k), area).unwrap();
+            assert_eq!(cut, full.crop(3, 5, 19, 13), "{kind:?} pose {k}");
         }
     }
 }

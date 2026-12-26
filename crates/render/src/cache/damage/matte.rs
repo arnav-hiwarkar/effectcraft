@@ -162,10 +162,13 @@ impl Renderer<'_> {
             && grid.height >= rect.y1 - rect.y0
             && let Some(fill) = self.covering_pixel(ctx, layer, grid, rect)
         {
-            if let Some(q) = self.uniform_matte_pixel(ctx, matte, rect) {
+            if let Some((span, q)) = self.solid_matte_span(ctx, matte, rect) {
+                if span.x0 == span.x1 || span.y0 == span.y1 {
+                    return Some((Image::new(0, 0), 0, 0));
+                }
                 let mut pixel = fill;
                 apply_matte_pixel(&mut pixel, q, kind);
-                return Some((Image::filled(rect.x1 - rect.x0, rect.y1 - rect.y0, pixel), rect.x0, rect.y0));
+                return Some((Image::filled(span.x1 - span.x0, span.y1 - span.y0, pixel), span.x0, span.y0));
             }
             let buf = self.layer_buf(ctx, matte)?;
             let pl = self.placement(ctx, matte, &buf);

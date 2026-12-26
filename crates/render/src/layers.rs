@@ -1271,9 +1271,35 @@ impl<'a> Renderer<'a> {
         let area = color::PxRect { x0: x, y0: y, x1: x.saturating_add(iso.width), y1: y.saturating_add(iso.height) };
         // A large constant provider does not need a source plane or a
         // finite-pixel scan. Keep the consumer's original canvas origin.
-        if let Some(q) = self.uniform_matte_pixel(ctx, m, area) {
+        if let Some((span, q)) = self.solid_matte_span(ctx, m, area) {
             let (mut iso, x, y) = crop;
-            iso.data.par_iter_mut().with_min_len(4096).for_each(|p| apply_matte_pixel(p, q, kind));
+            let inside = matte_factor(q, kind);
+            let outside = matte_factor([0.0; 4], kind);
+            let scale = |pixels: &mut [effectcraft_raster::Px], factor: f32| {
+                // A zero multiplier still matters for signed zeros and NaNs.
+                if factor != 1.0 {
+                    for p in pixels {
+                        for v in p {
+                            *v *= factor;
+                        }
+                    }
+                }
+            };
+            if span == area {
+                iso.data.par_chunks_mut(4096).for_each(|pixels| scale(pixels, inside));
+            } else {
+                let left = span.x0.saturating_sub(x) as usize;
+                let right = span.x1.saturating_sub(x) as usize;
+                iso.rows_mut().for_each(|(j, row)| {
+                    if (span.y0..span.y1).contains(&(y + j as u32)) {
+                        scale(&mut row[..left], outside);
+                        scale(&mut row[left..right], inside);
+                        scale(&mut row[right..], outside);
+                    } else {
+                        scale(row, outside);
+                    }
+                });
+            }
             return (iso, x, y);
         }
         let (matte, mx, my, drawn) = if m.is_active_at(ctx.time)
