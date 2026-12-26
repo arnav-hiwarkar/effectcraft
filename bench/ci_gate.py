@@ -1,12 +1,26 @@
 """Cold process regression screen using the fork's pinned census and verifier."""
 import os
+import sys
 import traceback
 from pathlib import Path
 
-import census
 from corpus import FRAMES, aggregate, comparison
 from corpus_report import read, require, score_scene
 
+
+def load_census():
+    # The pinned generator reads argv[1] even when imported by repeat.py.
+    # Keep its CLI arguments local to the import, including on a no-arg run.
+    args = sys.argv
+    try:
+        sys.argv = ["gen.py", str(Path(os.environ["BENCH"]) / "cli-base")]
+        import census
+        return census
+    finally:
+        sys.argv = args
+
+
+census = load_census()
 REGIMES = {
     "demo": "demo", "title": "text", "cards": "sparse", "moving": "motion",
     "grid": "nested", "footage": "decode+audio", "fractal": "heavy/noise",
@@ -81,7 +95,8 @@ def run():
 def main():
     census.REPORT.mkdir()
     run_id = f"{os.environ['GITHUB_RUN_ID']}.{os.environ['GITHUB_RUN_ATTEMPT']}"
-    manifest = dict(run=run_id, generator=os.environ["GENERATOR"], census=os.environ["CENSUS"])
+    manifest = dict(run=run_id, gate=Path("bench/gate.rev").read_text().strip(),
+                    generator=os.environ["GENERATOR"], census=os.environ["CENSUS"])
     for side, binary, ref in (("base", census.BASE, "BASE_SHA"), ("head", census.HEAD, "GITHUB_SHA")):
         prefix = Path("dist") / side
         require(prefix.with_suffix(".rev").read_text().strip() == os.environ[ref], "wrong revision")

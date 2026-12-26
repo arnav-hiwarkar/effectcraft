@@ -7,8 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import census
 import ci_gate
+from ci_gate import census
 from corpus import FRAMES, expected_plan
 from corpus_report import read
 
@@ -18,7 +18,7 @@ def digest(value):
 
 
 class GateTest(unittest.TestCase):
-    def trial(self, change):
+    def trial(self, change, *, plan_for=expected_plan, receipt_for=None):
         # Use the pinned producer, substituting only the expensive subprocesses.
         sources = {name + ".ecproj": digest(name) for name in FRAMES}
         sources.update({"scene.mp4": digest("audio"), "photo.png": digest("photo")})
@@ -38,9 +38,9 @@ class GateTest(unittest.TestCase):
         receipt = dict(decoded=digest("decoded"), pcm_sha256=digest("audio"),
                        alpha_range=[0, 120], first_frame_luma_levels=512)
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
-            stack.enter_context(patch.multiple(census, REPORT=Path(tmp), plan_for=expected_plan,
+            stack.enter_context(patch.multiple(census, REPORT=Path(tmp), plan_for=plan_for,
                                                inputs=lambda: sources, export=export,
-                                               check_output=lambda *_: receipt))
+                                               check_output=receipt_for or (lambda *_: receipt)))
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
             code = ci_gate.run()
@@ -98,6 +98,24 @@ class GateTest(unittest.TestCase):
         self.assertEqual(set(report["errors"]), {"title", "moving", "deep"})
         self.assertNotIn("including_held", report)
 
+    def test_incorrect_plan_and_unverified_output_have_no_score(self):
+        def wrong_plan(scene):
+            plan = expected_plan(scene)
+            if scene == "odd":
+                plan["requested"] = [1920, 1080]
+            return plan
+
+        def check(plan, path):
+            if plan["scene"] == "deep":
+                raise ValueError("bad 10-bit decode")
+            return dict(decoded=digest("decoded"), pcm_sha256=digest("audio"),
+                        alpha_range=[0, 120], first_frame_luma_levels=512)
+
+        code, report = self.trial(lambda *_: None, plan_for=wrong_plan, receipt_for=check)
+        self.assertEqual(code, 2)
+        self.assertEqual(set(report["errors"]), {"odd", "deep"})
+        self.assertIn("bad 10-bit decode", report["errors"]["deep"])
+
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(verbosity=2)

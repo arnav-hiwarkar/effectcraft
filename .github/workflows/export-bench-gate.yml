@@ -7,6 +7,10 @@ on:
       base_sha:
         type: string
         required: true
+      gate_sha:
+        description: Fork commit containing bench/ci_gate.py if absent on the caller
+        type: string
+        required: false
   workflow_dispatch:
     inputs:
       base_sha:
@@ -16,6 +20,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: export-gate-${{ github.ref }}-${{ inputs.base_sha }}
+  cancel-in-progress: true
 
 env:
   BASE_SHA: ${{ inputs.base_sha || 'a7e813c8e87c8aa0e01f90034e86f9f78b7de3ec' }}
@@ -33,6 +41,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.gate_sha || github.sha }}
           sparse-checkout: bench
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -50,14 +59,16 @@ jobs:
       - name: Require a specific HOLD for the masked 4K slowdown and a clean control PASS
         run: |
           [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git rev-parse HEAD > bench/gate.rev
           test "$(git -C tools rev-parse HEAD)" = "$GENERATOR"
           test "$(git -C census rev-parse HEAD)" = "$CENSUS"
-          python3 bench/test_ci_gate.py -v
+          python3 bench/test_ci_gate.py
       - uses: actions/upload-artifact@v4
         with:
           name: harness-${{ github.run_attempt }}
           path: |
             bench/*.py
+            bench/gate.rev
             census/bench/*.py
             tools/bench/*.py
           if-no-files-found: error
