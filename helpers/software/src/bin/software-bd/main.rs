@@ -201,6 +201,7 @@ fn evaluate(mut corpus: Corpus, mode: Mode) -> Verdict {
     let mut kill = false;
     let mut excessive_rate = false;
     let mut complete = true;
+    let mut local_regression = false;
     let mut cases = BTreeSet::new();
     let mut rate_sum = [0.0; 5];
     let mut speed_sum = [0.0; 5];
@@ -238,7 +239,14 @@ fn evaluate(mut corpus: Corpus, mode: Mode) -> Verdict {
                     continue;
                 }
             };
-            let curve::Delta { low, high, log_rate, log_speed } = delta;
+            let curve::Delta { low, high, rate, time } = delta;
+            let log_rate = rate.mean_log;
+            let penalty = rate.peak_log.exp_m1() * 100.0;
+            println!("{scene} {plane} peak fitted rate {penalty:+.6}% at quality {:.6}", rate.peak_quality);
+            if rate.peak_log > EPS && log_rate <= EPS {
+                eprintln!("HOLD {scene} {plane} local rate penalty despite nonpositive BD-rate, sample near {:.6}", rate.peak_quality);
+                local_regression = true;
+            }
             rate_sum[i] += log_rate;
             worst_rate[i] = worst_rate[i].max(log_rate);
             let rate = log_rate.exp_m1() * 100.0;
@@ -247,7 +255,14 @@ fn evaluate(mut corpus: Corpus, mode: Mode) -> Verdict {
                 kill |= regressed;
                 let label = if regressed { "KILL" } else { "measured" };
                 println!("{scene} {plane} {low:.3}..{high:.3} BD-rate {rate:+.6}% {label}");
-            } else if let Some(speed) = log_speed {
+            } else if let Some(time) = time {
+                let speed = -time.mean_log;
+                let floor = (-time.peak_log).exp();
+                println!("{scene} {plane} minimum fitted speed {floor:.6}x at {:.6} dB", time.peak_quality);
+                if time.peak_log > EPS && speed >= -EPS {
+                    eprintln!("HOLD {scene} {plane} local slowdown despite mean speed, sample near {:.6} dB", time.peak_quality);
+                    local_regression = true;
+                }
                 let dominated = log_rate > EPS && speed < -EPS;
                 let excessive = mode == Mode::Intra && rate > 10.0 + EPS;
                 excessive_rate |= excessive;
@@ -261,7 +276,7 @@ fn evaluate(mut corpus: Corpus, mode: Mode) -> Verdict {
             }
         }
     }
-    let mut pass = complete;
+    let mut pass = complete && !local_regression;
     if complete {
         let n = SCENES.len() as f64;
         for (i, plane) in metrics[..count].iter().enumerate() {

@@ -29,6 +29,10 @@ For screen graphics, match `--keyint` to the segment length. Read the
 [screen segment constraints and measurements](software-bd.md#screen-graphics-and-closed-segments)
 before trying loop reuse. The loop recipe can restart bitrate control.
 
+For a new display texture on a clean master, see the separate
+[pinned luma grain recipe](grain.md#adding-output-texture-to-a-clean-master).
+It changes displayed pixels and must be requested explicitly.
+
 See [parallel HEVC](hevc-parallel.md) for the opt-in wavefront and tile recipes and their decode checks.
 
 The file must have the encoder's own name, be a native executable, and not be writable by a group or

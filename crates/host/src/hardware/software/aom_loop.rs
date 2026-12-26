@@ -37,6 +37,7 @@ pub(super) fn reserve(r: Request) -> std::result::Result<Option<Grant>, Hardware
 
 pub(super) fn wrap<'a>(job: Job<'a>, request: Request, program: PathBuf, sha256: [u8; 32], grant: Option<Grant>) -> Encoder<'a> {
     let stop = job.stop;
+    let quality = job.quality;
     let config = job.config.clone();
     let description = job.description.clone();
     // A process restart cannot change the track's out-of-band hvcC.
@@ -52,8 +53,8 @@ pub(super) fn wrap<'a>(job: Job<'a>, request: Request, program: PathBuf, sha256:
             den: i64::from(request.fps_den),
             samples,
             groups: None,
+            quality,
             probe: None,
-            quality: None,
             rejected: false,
         }))
     });

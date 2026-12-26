@@ -6,9 +6,9 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::{Image, Px};
 use rayon::prelude::*;
 
-use crate::generate::value_noise;
-use crate::grain_shared::sampling_boxes;
-use crate::util::{Plane, gauss_plane, guided_filter, hash1, join, lerp, premul, smoothstep, split, unpremul};
+use crate::generate::{fade, lattice, lattice_coordinate, value_noise};
+use crate::grain_shared::{OriginalWeight, blend_weights, sampling_boxes};
+use crate::util::{Plane, gauss_plane, guided_filter, hash1, join, lerp, lerp4, premul, smoothstep, split, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, num, p, pct, popup, slider};
 
 pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
@@ -127,6 +127,38 @@ impl GrainLook {
         let amp = self.intensity * 0.25;
         let o = [0, 1, 2].map(|k| self.blend(c[k], g[k] * amp * self.channel_intensity[k] * weight[k]));
         *px = premul(o, a);
+    }
+
+    /// With no spatial filter each sample is consumed once. Finish the matte
+    /// before mutating any pixels, then retain just the current original.
+    fn add_unfiltered(&self, ctx: &EffectCtx, b: &mut Buf, size: f32) {
+        let weights = blend_weights(ctx, b, &b.img);
+        if matches!(weights, Some(OriginalWeight::Uniform(t)) if t >= 1.0) {
+            return;
+        }
+        let len = b.img.data.len();
+        let grid = GrainGrid::new(self, size);
+        let w = b.img.width as usize;
+        b.img.data.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, row)| {
+            for (x, px) in row.iter_mut().enumerate() {
+                let keep = match &weights {
+                    Some(OriginalWeight::Uniform(t)) => Some(*t),
+                    Some(OriginalWeight::Matte(p)) if p.data.len() == len => Some(p.data[y * w + x]),
+                    _ => None,
+                };
+                if keep.is_some_and(|t| t >= 1.0) {
+                    continue;
+                }
+                let original = *px;
+                self.add_pixel(px, |k| match grid {
+                    Some(grid) => grid.sample(x, y, self.seed.wrapping_add(k as u32 * 101)),
+                    None => self.noise_at(k, size, 101, x, y),
+                });
+                if let Some(t) = keep {
+                    *px = lerp4(*px, original, t);
+                }
+            }
+        });
     }
 
     /// Zero-mean noise planes (one, or one per channel) of grain `size` pixels (times each
@@ -374,6 +406,37 @@ pub(crate) fn draw_boxes(img: &mut Image, boxes: &[(usize, usize, usize)], c: [f
     }
 }
 
+/// At whole spatial lattice coordinates both fades are zero. Only one
+/// corner per time slice contributes. Preserve the original z interpolation
+/// order, including for negative time and non-integral frame rates.
+#[derive(Clone, Copy)]
+struct GrainGrid {
+    step: f32,
+    z: i32,
+    mix: f32,
+}
+
+impl GrainGrid {
+    fn new(look: &GrainLook, size: f32) -> Option<Self> {
+        // Reciprocals of these sizes are exact powers of two. Do not round
+        // nearly integral coordinates or bypass noise_at's 0.05 size floor.
+        if look.aspect != 1.0 || (!look.mono && look.channel_size != [1.0; 3]) || ![1.0, 0.5, 0.25, 0.125, 0.0625].contains(&size) {
+            return None;
+        }
+        let z = lattice_coordinate(look.frame);
+        Some(Self { step: size.recip(), z: z.floor() as i32, mix: fade(z - z.floor()) })
+    }
+
+    #[inline]
+    fn sample(self, x: usize, y: usize, seed: u32) -> f32 {
+        let x = lattice_coordinate(x as f32 * self.step) as i32;
+        let y = lattice_coordinate(y as f32 * self.step) as i32;
+        let a = lattice(x, y, self.z, seed);
+        let value = if self.mix == 0.0 { a } else { lerp(a, lattice(x, y, self.z.wrapping_add(1), seed), self.mix) };
+        value - 0.5
+    }
+}
+
 fn add_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let look = GrainLook::from_params(ctx);
     // Viewing Mode (Final Output for projects saved before it existed).
@@ -386,6 +449,11 @@ fn add_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
         return b;
     }
     let size = look.size * b.scale as f32;
+    let (w, h) = (b.img.width as usize, b.img.height as usize);
+    if view == 2 && look.softness * b.scale <= 0.05 && w.checked_mul(h) == Some(b.img.data.len()) {
+        look.add_unfiltered(ctx, &mut b, size);
+        return b;
+    }
     // Softened grain needs neighbours outside the box. Blending may need
     // the original image and a fitted layer mask.
     if view == 0 && look.softness == 0.0 && ctx.params.f("blendWithOriginal/amount") == 0.0 {
@@ -393,7 +461,6 @@ fn add_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
         return b;
     }
     let orig = b.img.clone();
-    let (w, h) = (b.img.width as usize, b.img.height as usize);
     let planes = look.planes(w, h, size, b.scale, 101);
     let back = crate::grain_shared::original_weight(ctx, &b, &orig);
     b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
@@ -1196,6 +1263,53 @@ mod tests {
         );
         assert!(tinted.img.data.iter().all(|p| (p[1] - 0.4).abs() < 1e-6));
         assert!(tinted.img.data.iter().any(|p| (p[0] - 0.4).abs() > 1e-3));
+    }
+
+    #[test]
+    fn final_grain_matches_full_noise_planes_and_separate_original_blend() {
+        let spec = crate::find("ec.noise.addgrain").unwrap();
+        let mut img = gray(31, 17, 0.4);
+        for (i, px) in img.data.iter_mut().enumerate() {
+            *px = match i % 5 {
+                0 => [0.0; 4],
+                1 => [0.1, 0.2, 0.05, 0.25],
+                2 => [1.7, 0.0, -0.25, 1.0],
+                3 => [1.0; 4],
+                _ => *px,
+            };
+        }
+        for (scale, time, mono, green_size, blend, tolerance) in [
+            (1.0, 0.0, false, 1.0, 0.0, 0.0),
+            (1.0, 0.17, false, 1.0, 100.0, 0.0),
+            (0.5, -0.13, false, 1.0, 100.0, 12.0),
+            (0.25, 0.07, true, 2.0, 35.0, 0.0),
+            (1.0, 0.125, false, 1.001, 43.0, 0.0),
+            (0.7, 0.17, false, 1.0, 75.0, 35.0),
+        ] {
+            let mut params = Params { values: spec.params.iter().map(|p| (p.id.to_string(), p.default.clone())).collect() };
+            for (id, v) in [
+                ("viewingMode", Value::Enum(2)),
+                ("color/monochromatic", Value::Bool(mono)),
+                ("tweaking/channelSize/greenSize", num(green_size)),
+                ("blendWithOriginal/amount", num(blend)),
+                ("blendWithOriginal/colorMatching/matchingTolerance", num(tolerance)),
+            ] {
+                params.values.insert(id.into(), v);
+            }
+            let ctx = EffectCtx { params: &params, time, layer_size: [31.0, 17.0], seed: u32::MAX, adjustment: false, env: Default::default() };
+            let mut reference = Buf { img: img.clone(), offset: [0.0; 2], scale };
+            let actual = add_grain(&ctx, reference.clone());
+            let look = GrainLook::from_params(&ctx);
+            let planes = look.planes(31, 17, look.size * scale as f32, scale, 101);
+            let back = crate::grain_shared::original_weight(&ctx, &reference, &img);
+            for (i, px) in reference.img.data.iter_mut().enumerate() {
+                look.add_pixel(px, |k| planes[k].data[i]);
+            }
+            crate::grain_shared::blend_back(&mut reference, &img, back.as_ref());
+            for (a, b) in actual.img.data.iter().zip(&reference.img.data) {
+                assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "scale {scale}, time {time}");
+            }
+        }
     }
 
     #[test]

@@ -22,16 +22,14 @@ pub(super) struct Holds {
     pending: bool,
 }
 
-fn frame([y, u, v]: [&[u8]; 3]) -> I420 {
-    I420 { pts: 0, y: y.to_vec(), u: u.to_vec(), v: v.to_vec() }
+fn fill([y, u, v]: [&[u8]; 3], picture: &mut I420) {
+    y.clone_into(&mut picture.y);
+    u.clone_into(&mut picture.u);
+    v.clone_into(&mut picture.v);
 }
 
-fn submit_frame(stream: &mut Stream, [y, u, v]: [&[u8]; 3], limits: Limits<'_>) -> Result<(), Failure> {
-    stream.submit(limits, |frame| {
-        y.clone_into(&mut frame.y);
-        u.clone_into(&mut frame.u);
-        v.clone_into(&mut frame.v);
-    })
+fn frame([y, u, v]: [&[u8]; 3]) -> I420 {
+    I420 { pts: 0, y: y.to_vec(), u: u.to_vec(), v: v.to_vec() }
 }
 
 fn invalid(why: &'static str) -> Failure {
@@ -61,7 +59,7 @@ impl Session {
             *self = Self::pipe(tail, held.program.clone(), held.pin, held.next, held.reused).map_err(Failure::Io)?;
         }
         let Self::Pipe { stream, .. } = self else { return Err(invalid("missing HEVC tail session")) };
-        submit_frame(stream, input, limits)
+        stream.submit(limits, |picture| fill(input, picture))
     }
 
     pub(super) fn drain(&mut self, finish: Option<Limits<'_>>) -> Result<Vec<Packet>, Failure> {
@@ -108,7 +106,7 @@ impl Holds {
     fn encode_one(&self, input: [&[u8]; 3], limits: Limits<'_>) -> Result<Vec<u8>, Failure> {
         let one = Request { frames: 1, ..self.request };
         let mut stream = Stream::start(one, self.program.clone(), self.pin).map_err(Failure::Io)?;
-        submit_frame(&mut stream, input, limits)?;
+        stream.submit(limits, |picture| fill(input, picture))?;
         let mut packets = stream.finish(limits)?;
         let packet = packets.pop().filter(|p| p.picture == Picture::HevcIdr && p.index == 0 && packets.is_empty());
         let packet = packet.ok_or_else(|| invalid("expected one independent HEVC picture"))?;

@@ -8,7 +8,7 @@ use crate::{HevcParallelism, Install, Provider, Request, invalid};
 pub(super) fn pinned(provider: Provider, install: &Install<'_>, sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>) -> io::Result<File> {
     let name = match provider {
         Provider::SvtAv1P10 | Provider::SvtAv1P10Grain8 => "SvtAv1EncApp",
-        Provider::AomAv1Realtime8 | Provider::AomAv1Realtime10 | Provider::AomAv1Good6 => "aomenc",
+        Provider::AomAv1Realtime8 | Provider::AomAv1LumaGrain | Provider::AomAv1Realtime10 | Provider::AomAv1Good6 => "aomenc",
         Provider::KvazaarHevcFast
         | Provider::KvazaarHevcScreen
         | Provider::KvazaarHevcIntra
@@ -85,7 +85,7 @@ impl Request {
                 ("--matrix-coefficients", "1"),
                 ("--color-range", "0"),
             ]),
-            Provider::AomAv1Realtime8 | Provider::AomAv1Realtime10 | Provider::AomAv1Good6 => {
+            Provider::AomAv1Realtime8 | Provider::AomAv1LumaGrain | Provider::AomAv1Realtime10 | Provider::AomAv1Good6 => {
                 args.extend(
                     [
                         "--codec=av1",
