@@ -1683,8 +1683,10 @@ impl<'a> Cx<'a> {
         planes.map(PendingPicture::Planar)
     }
 
-    /// Wait for the planes [`Cx::start_yuv420`] started at `t0`.
-    fn finish_yuv420(&self, i: u64, (w, h): (u32, u32), source: PlaneSource, t0: Instant, planes: PendingPicture) -> Option<Pixels> {
+    /// Charge recording and the exposed map wait to this picture. The encoder
+    /// can block the producer for many frames between submission and dequeue.
+    fn finish_yuv420(&self, i: u64, (w, h): (u32, u32), source: PlaneSource, recorded: std::time::Duration, planes: PendingPicture) -> Option<Pixels> {
+        let wait = Instant::now();
         let planes = match planes {
             PendingPicture::Planar(pending) => {
                 let p = pending.finish().filter(|p| p.fits(w, h) && source.accepts(p))?;
@@ -1704,10 +1706,11 @@ impl<'a> Cx<'a> {
             a.frame_end();
         }
         self.gpu_rendered.store(true, std::sync::atomic::Ordering::Relaxed);
+        let elapsed = recorded + wait.elapsed();
         if let Some(ft) = &self.frame_times {
-            ft.lock().unwrap_or_else(|e| e.into_inner()).push((i, t0.elapsed().as_secs_f64()));
+            ft.lock().unwrap_or_else(|e| e.into_inner()).push((i, elapsed.as_secs_f64()));
         }
-        self.slow_planes.store(t0.elapsed() > AHEAD_MAX_FRAME, std::sync::atomic::Ordering::Relaxed);
+        self.slow_planes.store(elapsed > AHEAD_MAX_FRAME, std::sync::atomic::Ordering::Relaxed);
         Some(planes)
     }
 
@@ -1732,7 +1735,7 @@ impl<'a> Cx<'a> {
         self.draw_nested(comp, &ks);
         let start = |k, on| (Instant::now(), self.start_yuv420(comp, k, size, source, on));
         let gave_planes = std::sync::atomic::AtomicBool::new(false);
-        let finish = |k, on, (t0, started): (Instant, Option<PendingPicture>)| match started.and_then(|p| self.finish_yuv420(k, size, source, t0, p)) {
+        let finish = |k, on, (t0, started): (Instant, Option<PendingPicture>)| match started.and_then(|p| self.finish_yuv420(k, size, source, t0.elapsed(), p)) {
             Some(p) => {
                 gave_planes.store(true, std::sync::atomic::Ordering::Relaxed);
                 Ok(planes(p))
@@ -1791,7 +1794,11 @@ impl<'a> Cx<'a> {
         // Leave room for a planar pair without waiting for that batch.
         let depth = if matches!(source, PlaneSource::Surface(_)) { depth.min(2) } else { depth };
         let mut pending = std::collections::VecDeque::with_capacity(depth);
-        let submit = move |&k: &u64| (k, Instant::now(), self.start_yuv420(comp, k, size, source, crate::JobRenderer::Gpu));
+        let submit = move |&k: &u64| {
+            let start = Instant::now();
+            let planes = self.start_yuv420(comp, k, size, source, crate::JobRenderer::Gpu);
+            (k, start.elapsed(), planes)
+        };
         std::iter::from_fn(move || {
             while !rest.is_empty() && self.job.accel.is_some_and(|a| a.available()) {
                 let slow = self.slow_planes.load(std::sync::atomic::Ordering::Relaxed);
@@ -1808,8 +1815,8 @@ impl<'a> Cx<'a> {
                 }
                 rest = tail;
             }
-            let (k, t0, started) = pending.pop_front()?;
-            Some((k, started.and_then(|p| self.finish_yuv420(k, size, source, t0, p))))
+            let (k, recorded, started) = pending.pop_front()?;
+            Some((k, started.and_then(|p| self.finish_yuv420(k, size, source, recorded, p))))
         })
     }
 
@@ -2279,7 +2286,7 @@ impl<'a> Cx<'a> {
             let draw = |k, on| {
                 let start = Instant::now();
                 self.start_yuv420(comp, k, (w, h), source, on)
-                    .and_then(|p| self.finish_yuv420(k, (w, h), source, start, p))
+                    .and_then(|p| self.finish_yuv420(k, (w, h), source, start.elapsed(), p))
                     .unwrap_or_else(|| render(k, self.frame_on(comp, k, on)))
             };
             let frames = self.render_frames(ks, draw, |_, pixels| pixels);
