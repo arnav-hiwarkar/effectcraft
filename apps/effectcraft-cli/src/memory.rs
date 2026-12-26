@@ -76,6 +76,7 @@ fn credit_report() -> Value {
             "encode": r.stage(Stage::Encode).peak,
             "mux": r.stage(Stage::Mux).peak,
             "write": r.stage(Stage::Write).peak,
+            "retain": r.stage(Stage::Retain).peak,
         },
     })
 }
