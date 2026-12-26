@@ -2562,7 +2562,7 @@ impl<'a> Cx<'a> {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if policy == out::Policy::Strict && self.output.format.is_movie() {
-            return self.written().movie(path);
+            return self.written().movie(path, self.output.format == OutputFormat::Uncompressed);
         }
         self.written().stream(path, policy)
     }

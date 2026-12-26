@@ -1006,24 +1006,27 @@ impl Written {
     pub(crate) fn fresh_stream(&mut self, path: &str) -> Result<Out<'static>> {
         let out = self.open(path, Policy::Strict)?.ok_or_else(|| export_io("output already exists"))?;
         let out = self.movie_writer(path, out);
-        Ok(self.guard_movie(out))
+        Ok(self.guard_movie(out, false))
     }
 
     /// Use the output format for the publication barrier, even when the
     /// caller chose an unusual filename or the worker had no write credits.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn movie(&mut self, path: &str) -> Result<Out<'static>> {
+    pub(crate) fn movie(&mut self, path: &str, raw: bool) -> Result<Out<'static>> {
         let out = self.stream(path, Policy::Strict)?;
-        Ok(self.guard_movie(out))
+        // Movies are single-file modules. A replacement shares its handle
+        // with the undo journal and must never skip writes into that file.
+        let sparse = cfg!(target_os = "linux") && raw && self.replacements.is_empty();
+        Ok(self.guard_movie(out, sparse))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn guard_movie(&mut self, out: Out<'static>) -> Out<'static> {
+    fn guard_movie(&mut self, out: Out<'static>, sparse: bool) -> Out<'static> {
         // A worker already registered its own completion when it started.
         let Out::File(file) = out else { return out };
         let completion = std::sync::Arc::default();
         self.streams.push(std::sync::Arc::clone(&completion));
-        Out::Movie(super::movie::Movie::new(file, completion))
+        Out::Movie(super::movie::Movie::new(file, completion, sparse))
     }
 
     pub fn stream(&mut self, path: &str, policy: impl Into<Policy>) -> Result<Out<'static>> {
@@ -2446,7 +2449,7 @@ mod tests {
             let path = dir.path().join("movie");
             let mut files = Written::default();
             let file = files.open_with(path.to_str().unwrap(), true, reserve_without_exclusive_rename, Identity::capture).unwrap().unwrap();
-            let mut out = files.guard_movie(file);
+            let mut out = files.guard_movie(file, false);
             out.write_all(b"complete").unwrap();
             out.finish().unwrap();
             assert!(!path.exists());
@@ -3043,7 +3046,7 @@ mod async_movies {
         let path = dir.path().join("movie");
         fs::write(&path, b"original").unwrap();
         let mut files = Written::default();
-        let mut out = files.movie(path.to_str().unwrap()).unwrap();
+        let mut out = files.movie(path.to_str().unwrap(), false).unwrap();
         out.write_all(b"unfinished").unwrap();
         let failure = out.seek(SeekFrom::Current(-100)).unwrap_err().to_string();
         assert_eq!(out.write_all(b"trailer").unwrap_err().to_string(), failure);
