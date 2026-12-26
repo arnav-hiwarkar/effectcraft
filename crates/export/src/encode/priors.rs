@@ -2,11 +2,12 @@
 
 mod search;
 
-use effectcraft_project::render_queue::{Channels, FieldRender, OutputFormat, RenderSettings};
+use effectcraft_project::render_queue::{Channels, FieldRender, OutputFormat, RenderSettings, WebmVideoCodec};
 use effectcraft_project::{AutoOrient, Comp, FrameBlend, GroupKind, ItemKind, Layer, LayerSource, Property, Renderer, Value};
 pub(crate) use search::Region;
 
 use super::{Arc, Cx, Frame420, Packet, Pixels, PxRect, Result, VideoEncoder};
+use crate::content::{Classes, Timeline};
 
 /// One source observation and a bounded set of optional search regions.
 /// The evidence for the spatial probe is independent of the timeline model.
@@ -210,6 +211,7 @@ impl<'a> Translation<'a> {
 
 pub(crate) struct Producer<'a> {
     size: (u32, u32),
+    pair_content: Option<Timeline>,
     translation: Option<Translation<'a>>,
     search_job: Option<&'a crate::Job<'a>>,
     saliency: Option<crate::cert::saliency::Plan<'a>>,
@@ -230,13 +232,20 @@ impl<'a> Producer<'a> {
             log::debug!(target: "effectcraft_export", "HEVC search priors declined=unsupported qp=unchanged");
         }
         let saliency = search_job.filter(|_| std::env::var("EFFECTCRAFT_SALIENCY_ROI").as_deref() == Ok("1")).and_then(crate::cert::saliency::Plan::new);
-        Some(Self { size, translation: Translation::new(job, comp, size), search_job, saliency })
+        // Only VP9 alpha takes RGBA input through the two-row verifier.
+        let pairs = job.output.format == OutputFormat::WebM
+            && job.output.webm_codec == WebmVideoCodec::Vp9
+            && job.output.channels == Channels::Rgba
+            && size.1 >= 4
+            && size.1.is_multiple_of(2);
+        let pair_content = if pairs { Timeline::compile(job.job) } else { None };
+        Some(Self { size, pair_content, translation: Translation::new(job, comp, size), search_job, saliency })
     }
 
     pub(crate) fn for_frame(&self, pixels: &Pixels, index: u64) -> Option<Priors> {
         let (source, before) = self.translation.as_ref().and_then(|model| model.prior(index)).unzip();
         let repeated_rows = match pixels {
-            Pixels::Rgba(bytes) if probe(bytes, self.size) => Some(Confidence::Sampled),
+            Pixels::Rgba(bytes) if probe(bytes, self.size, self.pair_content.as_ref().and_then(|timeline| timeline.at(index))) => Some(Confidence::Sampled),
             _ => None,
         };
         let mut search = search::plane(self, index, source.zip(before.flatten()));
@@ -299,9 +308,21 @@ fn stride(bytes: &[u8], (w, h): (u32, u32)) -> Option<usize> {
     (row != 0 && h > 1 && row.checked_mul(h as usize)? == bytes.len()).then_some(row)
 }
 
-fn probe(bytes: &[u8], size: (u32, u32)) -> bool {
+fn probe(bytes: &[u8], size: (u32, u32), pairs: Option<Classes>) -> bool {
     let Some(row) = stride(bytes, size) else { return false };
     let n = row.min(64);
+    if let Some(classes) = pairs {
+        if size.1 < 4 || !size.1.is_multiple_of(2) {
+            return false;
+        }
+        // Screen graphics often have long blank margins. Try a central pair
+        // first. For texture, try the adjacent pair while the rows are hot.
+        // A and B may differ in ABAB. The consumer still compares every byte.
+        let other = if classes.screen_only() { size.1 as usize / 4 } else { 1 };
+        let offset = 2 * other * row;
+        let x = (row - n) / 2;
+        return [x, x + row].into_iter().all(|i| bytes[i..i + n] == bytes[offset + i..offset + i + n]);
+    }
     let first = &bytes[..n];
     first == &bytes[row..row + n] || first == &bytes[bytes.len() - row..][..n]
 }
