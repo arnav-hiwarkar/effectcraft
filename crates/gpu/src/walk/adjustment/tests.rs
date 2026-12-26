@@ -1,0 +1,117 @@
+use effectcraft_keyframe::{Keyframe, Value};
+use effectcraft_project::{BitDepth, ColorSpace, MatteKind, TrackMatte};
+use effectcraft_render::{Backend, RenderOpts};
+use effectcraft_time::Tick;
+
+use super::*;
+use crate::tests::{Pattern, Scene, check, diff, gpu, n, opts, pattern, set, tolerance, v3};
+
+fn scene(depth: BitDepth, mode: BlendMode, kind: MatteKind) -> Scene {
+    let mut scene = Scene::new(depth);
+    scene.p.settings.working_space = Some(ColorSpace::Rec709);
+    scene.p.settings.blend_linear = true;
+    scene.p.comp_mut(scene.cid).unwrap().enable_motion_blur = true;
+    let mut m = scene.solid([0.9, 0.4, 0.1], 12, 13);
+    m.switches.video = false;
+    set(&mut m, "transform/position", v3(45.25, 30.5));
+    set(&mut m, "transform/opacity", n(70.0));
+    let matte = scene.push(m);
+    let mut layer = scene.solid([1.0; 3], 19, 15);
+    layer.switches.adjustment = true;
+    layer.switches.motion_blur = true;
+    layer.track_matte = Some(TrackMatte { layer: matte, kind });
+    layer.blend_mode = mode;
+    layer.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, v3(21.5, 29.5)), Keyframe::new(Tick::from_seconds_f64(0.5), v3(75.5, 32.5))];
+    set(&mut layer, "transform/rotation", n(8.0));
+    set(&mut layer, "transform/opacity", n(65.0));
+    scene.effect(&mut layer, "ec.blur.gaussian", &[("blurriness", n(3.0))]);
+    scene.effect(&mut layer, "ec.channel.invert", &[]);
+    scene.effect(&mut layer, "ec.blur.fastbox", &[("radius", n(2.0)), ("iterations", n(2.0))]);
+    scene.push(layer);
+    scene
+}
+
+fn window(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option<(Image, PxRect, PxRect)> {
+    let foot = r.adjustment_footprint(ctx, layer)?;
+    let at = r.placement(ctx, layer, &foot);
+    r.adjustment_window(ctx, layer, (ctx.comp.width, ctx.comp.height), &foot, &at)
+}
+
+#[test]
+fn chained_halos_include_both_blurs_at_an_odd_canvas_edge() {
+    let mut scene = Scene::new(BitDepth::Bpc32);
+    let mut layer = scene.solid([1.0; 3], 13, 11);
+    layer.switches.adjustment = true;
+    set(&mut layer, "transform/position", v3(95.5, 1.5));
+    scene.effect(&mut layer, "ec.blur.gaussian", &[("blurriness", n(4.0))]);
+    scene.effect(&mut layer, "ec.blur.fastbox", &[("radius", n(2.0)), ("iterations", n(2.0))]);
+    scene.push(layer);
+    let r = Renderer::new(&scene.p, &Pattern, opts());
+    let ctx = r.eval_ctx(scene.cid, Tick::ZERO).unwrap();
+    let (mask, cover, input) = window(&r, &ctx, &ctx.comp.layers[0]).unwrap();
+    assert!(!mask.is_empty());
+    assert_eq!((input.x1, input.y0), (ctx.comp.width, 0));
+    assert_eq!((cover.x0 - input.x0, input.y1 - cover.y1), (10, 10));
+}
+
+#[test]
+fn unsupported_spatial_pass_or_destination_dependent_mode_keeps_the_full_canvas() {
+    for (effect, values, mode) in [
+        ("ec.stylize.glow", vec![], BlendMode::Normal),
+        ("ec.blur.fastbox", vec![("radius", n(1.5))], BlendMode::Screen),
+        ("ec.blur.gaussian", vec![("dimensions", Value::Enum(1))], BlendMode::Normal),
+        ("ec.channel.invert", vec![], BlendMode::StencilAlpha),
+        ("ec.channel.invert", vec![], BlendMode::Dissolve),
+    ] {
+        let mut scene = Scene::new(BitDepth::Bpc32);
+        let mut layer = scene.solid([1.0; 3], 8, 9);
+        layer.switches.adjustment = true;
+        layer.blend_mode = mode;
+        scene.effect(&mut layer, effect, &values);
+        scene.push(layer);
+        let r = Renderer::new(&scene.p, &Pattern, opts());
+        let ctx = r.eval_ctx(scene.cid, Tick::ZERO).unwrap();
+        assert!(window(&r, &ctx, &ctx.comp.layers[0]).is_none(), "{effect} {mode:?}");
+    }
+}
+
+#[test]
+fn device_adjustment_matches_cpu_shutter_and_matte_and_keeps_the_shared_backdrop() {
+    let Some(g) = gpu() else { return };
+    let t = Tick::from_seconds_f64(0.25);
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        for (kind, mode) in [
+            (MatteKind::Alpha, BlendMode::Normal),
+            (MatteKind::Luma, BlendMode::Screen),
+            (MatteKind::AlphaInverted, BlendMode::Screen),
+            (MatteKind::LumaInverted, BlendMode::Normal),
+        ] {
+            let scene = scene(depth, mode, kind);
+            let cpu = Renderer::new(&scene.p, &Pattern, RenderOpts { backend: Backend::Cpu, ..opts() });
+            let mut r = Renderer::new(&scene.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+            r.accel = Some(g);
+            let ctx = r.eval_ctx(scene.cid, t).unwrap();
+            let layer = &ctx.comp.layers[0];
+            let win = window(&r, &ctx, layer).expect("small moving adjustment admitted");
+            assert!(!win.0.is_empty() && win.2.x0 > 0 && win.2.y0 > 0);
+            let mut before = pattern(3, ctx.comp.width, ctx.comp.height);
+            cpu.pipe().quantize(&mut before);
+            let mut expected = before.clone();
+            cpu.draw_layer_cpu(&cpu.eval_ctx(scene.cid, t).unwrap(), layer, &mut expected);
+            cpu.pipe().quantize(&mut expected);
+            assert!(expected.data != before.data);
+            let mut e = Enc::new(&g.ctx);
+            let mut original = g.ctx.upload_image(&before).unwrap();
+            original.levels = cpu.pipe().levels;
+            let mut result = original.clone();
+            draw(&mut e, &r, &ctx, layer, &mut result, r.layer_opacity(&ctx, layer), win).unwrap();
+            assert_eq!(result.levels, original.levels);
+            let actual = e.download(&result).unwrap();
+            assert!(e.download(&original).unwrap().data == before.data);
+            let mut d = diff(&expected, &actual, tolerance(depth));
+            d.quantized = depth != BitDepth::Bpc32;
+            check(&format!("cropped adjustment {depth:?} {kind:?} {mode:?}"), Some(d), 0.0);
+        }
+    }
+}

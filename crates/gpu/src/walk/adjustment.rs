@@ -80,3 +80,6 @@ pub(super) fn draw(
     *canvas = out;
     Some(())
 }
+
+#[cfg(test)]
+mod tests;
