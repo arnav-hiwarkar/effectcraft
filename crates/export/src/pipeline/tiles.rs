@@ -323,7 +323,9 @@ impl Cx<'_> {
     ) -> Option<(Mode, Vec<Arc<Pixels>>)> {
         let mode = Mode::new(self.project.settings.bit_depth, input)?;
         if !self.can_hold()
-            || !self.job.options.strict_footage
+            // Cropped tiles certify every source as an independent generated
+            // solid in cards(), including inactive layers. No media can fail.
+            || (!self.job.options.strict_footage && !self.clip_crop)
             || self.frame_times.is_some()
             || self.choice()?.renderer != crate::JobRenderer::Cpu
             || !std::ptr::eq(comp, self.comp()?)

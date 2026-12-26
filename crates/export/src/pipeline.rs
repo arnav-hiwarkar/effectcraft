@@ -821,6 +821,7 @@ impl<'a> Cx<'a> {
         for r in [crate::JobRenderer::Gpu, crate::JobRenderer::Cpu] {
             caches.of(r).set_gate(job.accel.and_then(|a| a.miss_gate()));
         }
+        let clip_crop = job.output.crop.enabled && crate::switch::Exact::Crop.on_or(true);
         let cx = Cx {
             sequence_overlap: Default::default(),
             sequence_repeats: Default::default(),
@@ -847,8 +848,8 @@ impl<'a> Cx<'a> {
             cpu_frames: Mutex::new(None),
             free: Default::default(),
             gop_holds: Default::default(),
-            sparse_tiles: crate::switch::Exact::Tiles.on(),
-            clip_crop: job.output.crop.enabled && crate::switch::Exact::Crop.on(),
+            sparse_tiles: crate::switch::Exact::Tiles.on_or(clip_crop),
+            clip_crop,
             retained_gop_picture: Mutex::default(),
             card_movers: Default::default(),
             av1_displays: (!cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_AV1_HOLDS").is_ok_and(|v| v == "1")).then(Default::default),
@@ -1459,8 +1460,7 @@ impl<'a> Cx<'a> {
         let om = self.job.output;
         let scale = self.job.settings.effective_scale(comp);
         let on = self.choice()?.renderer;
-        if !self.job.options.strict_footage
-            || self.frame_times.is_some()
+        if self.frame_times.is_some()
             || self.deferred()
             || (on == crate::JobRenderer::Gpu && self.job.accel.is_some())
             || self.project.settings.bit_depth != BitDepth::Bpc8
@@ -1471,7 +1471,7 @@ impl<'a> Cx<'a> {
         }
         let canvas = effectcraft_render::frame_size(comp.width, comp.height, scale);
         if canvas == (w, h) && om.crop.edges(w, h, scale) == (0, 0, 0, 0) {
-            return Some((self.renderer_on(on), None));
+            return self.job.options.strict_footage.then(|| (self.renderer_on(on), None));
         }
         if !crops || !self.clip_crop || on != crate::JobRenderer::Cpu || self.settings.field_render != FieldRender::Off || !self.can_hold() {
             return None;
@@ -1480,8 +1480,8 @@ impl<'a> Cx<'a> {
         if view.size() != (w, h) || canvas != self.settings.output_size(comp) {
             return None;
         }
-        // The same admission as a cold crop excludes external reads,
-        // expressions and cross-layer effects before dismissing off-crop motion.
+        // Even in allow-missing mode this independent crop proof excludes
+        // file inputs, expressions and spatial backdrop effects.
         self.clip_output(&mut self.renderer_on(on))?;
         Some((self.renderer_on(on), Some(view)))
     }

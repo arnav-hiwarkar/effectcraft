@@ -4,6 +4,8 @@
 //! too, which wins when it is set: `1` turns that feature on, anything else turns it off. Every one
 //! of them is meant to leave the exported file as it would be without it. Features that change the
 //! file, the quality or the memory limits are not here and keep their own variables.
+//! Native output crops opt into clipping and cropped tiles by default. Either
+//! explicit switch still takes precedence over the caller's default.
 
 /// Features that must not change what is exported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,13 +58,17 @@ impl Exact {
     }
 
     pub fn on(self) -> bool {
+        self.on_or(false)
+    }
+
+    pub fn on_or(self, default: bool) -> bool {
         let read = |name| std::env::var_os(name).map(|v| v == "1");
-        !cfg!(target_arch = "wasm32") && decide(read(self.variable()), read("EFFECTCRAFT_TESSERA"))
+        !cfg!(target_arch = "wasm32") && decide(read(self.variable()), read("EFFECTCRAFT_TESSERA"), default)
     }
 }
 
-fn decide(own: Option<bool>, all: Option<bool>) -> bool {
-    own.or(all).unwrap_or(false)
+fn decide(own: Option<bool>, all: Option<bool>, default: bool) -> bool {
+    own.or(all).unwrap_or(default)
 }
 
 #[cfg(test)]
@@ -71,9 +77,13 @@ mod tests {
 
     #[test]
     fn a_features_own_variable_wins_over_the_switch_for_all() {
-        assert!(!decide(None, None));
-        assert!(decide(None, Some(true)));
-        assert!(!decide(Some(false), Some(true)));
-        assert!(decide(Some(true), Some(false)));
+        assert!(!decide(None, None, false));
+        assert!(decide(None, None, true));
+        for default in [false, true] {
+            assert!(decide(None, Some(true), default));
+            assert!(!decide(None, Some(false), default));
+            assert!(!decide(Some(false), Some(true), default));
+            assert!(decide(Some(true), Some(false), default));
+        }
     }
 }

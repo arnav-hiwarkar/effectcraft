@@ -437,3 +437,33 @@ fn signed_grade_filters_virtual_margins_and_preserves_the_box_fallback() {
         assert_eq!(actual.planes(10, w, h).unwrap(), expected.planes(10, w, h).unwrap());
     }
 }
+
+#[test]
+fn allow_missing_reuses_generated_cpu_crops_with_a_device_attached_but_keeps_file_guards() {
+    let (mut project, id) = artwork();
+    project.settings.bit_depth = BitDepth::Bpc8;
+    project.settings.gpu_acceleration = false;
+    let settings = RenderSettings::default();
+    let crop = Crop { enabled: true, top: 13, left: 65, right: 7, bottom: 43, ..Default::default() };
+    let output = OutputModule { crop, ..OutputModule::for_format(OutputFormat::Hevc) };
+    let device = super::tests::NoAccel;
+    for external in [false, true] {
+        if external {
+            project.comp_mut(id).unwrap().layers[0].source = LayerSource::Footage { item: id };
+        }
+        let job = Job { accel: Some(&device), ..job(&project, id, &settings, &output) };
+        let mut cx = Cx::new(&job);
+        cx.clip_crop = true;
+        cx.sparse_tiles = false;
+        let comp = cx.comp().unwrap();
+        let (w, h) = output.output_size(comp, &settings);
+        assert_eq!(cx.draws_parts(comp, w, h), !external);
+        if !external {
+            let held = Held::new();
+            let frames = block_on(cx.movie_frames(comp, vec![0, 1], &held, (Channels::Rgb, w, h), Input::Yuv420(Codes420::Eight.into())));
+            assert_eq!(frames.len(), 2);
+            assert!(Arc::ptr_eq(&frames[0], &frames[1]));
+            assert!(cx.renderer().job.is_none());
+        }
+    }
+}

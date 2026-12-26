@@ -765,8 +765,9 @@ impl<'a> Renderer<'a> {
     /// under the clip. Do not populate a whole-layer cache entry with a piece.
     fn draw_clipped_solid(&self, ctx: &EvalCtx, layer: &Layer, canvas: &mut Canvas, opacity: f32, blank: bool) -> Option<Region> {
         let r = self.clip?;
-        if self.job.is_none()
-            || self.depth != 0
+        // This piece carries no cache key and cannot read footage, even
+        // when an allow-missing export has no strict job identity.
+        if self.depth != 0
             || self.profile.is_some()
             || self.opts.backend != crate::Backend::Cpu
             || self.whole_raster
