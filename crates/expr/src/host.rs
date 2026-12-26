@@ -179,7 +179,7 @@ pub enum Resp {
 }
 
 impl Resp {
-    fn nums(v: impl IntoIterator<Item = f64>) -> Resp {
+    pub(crate) fn nums(v: impl IntoIterator<Item = f64>) -> Resp {
         Resp::List(v.into_iter().map(Resp::Num).collect())
     }
 }
@@ -325,9 +325,7 @@ pub(crate) fn property_value(ctx: &EvalCtx<'_>, layer: &Layer, prop: &Property, 
     value_resp(&v, prop_dims(layer, prop))
 }
 
-pub(crate) fn transform(ctx: &EvalCtx<'_>, layer: &Layer) -> Resp {
-    let (m3, _) = ctx.layer_to_comp(layer);
-    let m4 = ctx.world_matrix(layer);
+pub(crate) fn transform((m3, m4): (Mat3, Mat4)) -> Resp {
     Resp::List(vec![mat3(&m3), mat3(&m3.inverse().unwrap_or_default()), mat4(&m4), mat4(&m4.inverse().unwrap_or_default())])
 }
 
@@ -637,7 +635,9 @@ impl<'a> Resolver<'a> {
             Req::Xform { comp, layer, t } => {
                 let l = self.layer(*comp, *layer)?;
                 let ctx = self.ctx_at(*comp, f64::from_bits(*t))?;
-                transform(&ctx, l)
+                // Preserve the evaluation order and budget for transforms
+                // that can invoke other expressions.
+                transform((ctx.layer_to_comp(l).0, ctx.world_matrix(l)))
             }
             Req::SourceTime { comp, layer, t } => {
                 let l = self.layer(*comp, *layer)?;

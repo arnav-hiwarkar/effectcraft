@@ -298,12 +298,19 @@ fn evaluate_out(
             }
             Run::Pending => {
                 missed = true;
-                let misses = FRAMES.with(|f| f.borrow_mut().get_mut(depth).map(|fr| std::mem::take(&mut fr.misses)).unwrap_or_default());
+                let (misses, saved) = FRAMES.with(|f| {
+                    f.borrow_mut().get_mut(depth).map(|fr| (std::mem::take(&mut fr.misses), fr.foreseen)).unwrap_or_default()
+                });
                 for m in misses {
                     // May evaluate other expressions (nested frames above ours).
                     let (resp, keys) = resolver.for_frame(&m);
                     let answer = runtime::Answer { resp, keys, asked: true, foreseen: false };
                     FRAMES.with(|f| f.borrow_mut().get_mut(depth).map(|fr| fr.memo.insert(m, answer)));
+                }
+                // A late miss must not restart a script whose earlier direct
+                // reads already spent its remaining logical passes.
+                if pass + saved + 1 >= MAX_PASSES {
+                    break;
                 }
             }
         }
