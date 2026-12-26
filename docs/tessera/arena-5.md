@@ -45,18 +45,19 @@ Any partial publication or retry after input kills the path.
 - **INCORRECT** — treating a quality scalar or byte count as visual parity.
 - **INSUFFICIENT** — previous proxy results and a grey configuration picture.
 - **NOT DONE** — Mac measurements, calibrated quality mapping, Main 10
-  transport, distribution and host integration for new controls.
+  transport and distribution.
 
-Only the standalone helper changes. Keep the existing 8-bit limited Rec. 709
+The initial change targeted the standalone helper. Keep the existing 8-bit limited Rec. 709
 progressive path, bounded queues, one continuous job and explicit quality
 protocol. Refusal may increase software fallback before input. After input
 the host must discard staging on failure. No speed or quality gain measured.
 
 ## Operator choices and host contract
 
-This is a standalone helper extension. The current CLI can still request
-ordinary bitrate or the old explicit quality point. It does not construct the
-new argument or verify the new receipt. No other provider inherits this scale.
+The [native host](proc-vt-intent.md) now builds the new argument from
+operator-supplied calibration points and validates the replies. The older
+explicit quality and bitrate modes remain independent. No other provider
+inherits this scale.
 
 | Intent | Launch | Prepared rate properties required |
 |---|---|---|

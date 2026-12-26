@@ -60,15 +60,17 @@ The device API must match the following wire name, ignoring ASCII case.
 | CLI value | Device API | Implementation available here |
 | --- | --- | --- |
 | `vt` or `videotoolbox` | `VideoToolbox` | Standalone macOS prototype in `helpers/videotoolbox` |
-| `nvenc` | `nvenc` | External adapter required |
-| `amf` | `amf` | External adapter required |
-| `qsv` | `qsv` | External adapter required |
-| `vaapi` | `vaapi` | External adapter required |
+| `nvenc` | `nvenc` | Linux H.264 via an operator-installed encoder |
+| `amf` | `amf` | Linux H.264 via an operator-installed encoder |
+| `qsv` | `qsv` | Linux H.264 via an operator-installed encoder |
+| `vaapi` | `vaapi` | Linux H.264 via an operator-installed encoder |
 
-These are host routes. Neither driver libraries nor the policy models in
-`helpers/craft-hwencode` are executable video adapters. No adapter is bundled.
-The earlier [protocol proposal](../video-helper-protocol.md) predates this CLI
-opt-in. Adapters must speak its v1 protocol, report only actual prepared hardware
+The [Linux bridge](../../helpers/craft-hwencode/src/bin/hwencode-provider/proc-providers.md)
+requires a trusted external encoder with a hardware-only implementation.
+It selects one API per launch environment. The example above requires separate
+HEVC adapters. No provider executable ships with the application. The Mac
+[calibration table](proc-vt-intent.md) is a separate, exclusive mode.
+Adapters must speak its v1 protocol, report only actual prepared hardware
 sessions, and refuse settings they cannot apply exactly. They receive a private
 exchange file and video requests. The protocol does not send the project or
 destination paths. The helper's statement of hardware use is trusted. V1 cannot

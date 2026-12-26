@@ -52,8 +52,11 @@ grant releases the vector together. The limits are available parallelism,
 the smaller of the current render accountant budget and 512 MiB of
 estimated encoder memory, and one session by default. Override the latter
 with `EFFECTCRAFT_PROCESS_SESSIONS`, including zero to decline all sessions.
-Hardware open and its session ownership belong to the host integration.
-This lane adds only the optional overlapping render charge for that path.
+The hardware hook acquires one session, one submitting worker and two
+8-bit exchange pictures before opening the provider. The grant outlives
+the helper job. A separate optional grant covers overlapping render work.
+The helper bounds packet and drain storage separately. Driver allocations
+and external process threads remain outside the estimates.
 
 The movie owns its reservation before software encoder creation through
 final destruction. It tries narrower H.264 pools or MOV windows, then
