@@ -14,6 +14,7 @@ use effectcraft_time::Tick;
 use super::held::may_read_time;
 use super::{EffectScope, Sources, derive, history_unkeyable, key_any, reads_other_times};
 use crate::Renderer;
+use crate::color::PxRect;
 use crate::eval::EvalCtx;
 
 /// Other layers of the same comp looked at for one that shows the same time of it.
@@ -28,6 +29,14 @@ pub(super) struct Plain<'a> {
     /// Where the picture's corner lands (canvas pixels), and its size.
     pub at: (i64, i64),
     size: (u32, u32),
+}
+
+impl Plain<'_> {
+    pub(super) fn intersection(&self, clip: PxRect) -> PxRect {
+        let x = |v| (i64::from(v) - self.at.0).clamp(0, i64::from(self.size.0)) as u32;
+        let y = |v| (i64::from(v) - self.at.1).clamp(0, i64::from(self.size.1)) as u32;
+        PxRect { x0: x(clip.x0), y0: y(clip.y0), x1: x(clip.x1), y1: y(clip.y1) }
+    }
 }
 
 impl<'a> Renderer<'a> {
@@ -64,12 +73,43 @@ impl<'a> Renderer<'a> {
             if !p.sub.visible_layers(&inside).iter().all(|l| p.sub.bounded(l)) {
                 return None;
             }
-            let on = |v: u32, by: i64, most: u32| (i64::from(v) - by).clamp(0, i64::from(most)) as u32;
-            let (x0, x1) = (on(clip.x0, p.at.0, p.size.0), on(clip.x1, p.at.0, p.size.0));
-            let (y0, y1) = (on(clip.y0, p.at.1, p.size.1), on(clip.y1, p.at.1, p.size.1));
-            Some((layer.id, crate::color::PxRect { x0, y0, x1, y1 }))
+            Some((layer.id, p.intersection(clip)))
         });
         Renderer { part, ..*self }
+    }
+
+    /// A translated precomp needs exactly these pixels, with no filter halo.
+    /// Keep holds and twins on their shared source path. Never install the
+    /// temporary piece under a key that describes the complete nested picture.
+    pub(crate) fn nested_piece(&self, ctx: &EvalCtx, layer: &Layer) -> Option<Buf> {
+        let clip = self.clip?;
+        if self.depth != 0
+            || !self.top
+            || self.opts.backend != crate::Backend::Cpu
+            || self.opts.roi.is_some()
+            || self.opts.scale != 1.0
+            || self.profile.is_some()
+            || self.pipe.to_blend().is_some()
+            || self.pipe.from_blend().is_some()
+            || layer.blend_mode != effectcraft_color::BlendMode::Normal
+            || !self.independent_2d(ctx, layer)
+            || !self.local_precomp(layer)
+            || self.mb_on(ctx, layer)
+        {
+            return None;
+        }
+        let p = self.plain_nested(ctx, layer)?;
+        let rect = p.intersection(clip);
+        let pixels = u64::from(rect.x1 - rect.x0) * u64::from(rect.y1 - rect.y0);
+        if pixels == 0 || pixels * 4 > u64::from(p.size.0) * u64::from(p.size.1) || self.nested_source_key(ctx, layer).is_some() {
+            return None;
+        }
+        let sub = Renderer { clip: Some(rect), ..p.sub };
+        let child = self.project.comp(p.item)?;
+        let mut img = sub.drawn_with_window(p.item, child, p.time, p.size, true).finish_part(rect);
+        // The normal masked_source path quantizes the child once as a layer.
+        self.pipe.quantize(&mut img);
+        Some(Buf { img, offset: [-f64::from(rect.x0), -f64::from(rect.y0)], scale: 1.0 })
     }
 }
 

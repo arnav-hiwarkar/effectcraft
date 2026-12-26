@@ -217,7 +217,7 @@ impl<'a> Renderer<'a> {
             }
             if old.is_some()
                 && !moving
-                && let Some(r) = self.changed_inside(&then, &now, l, rects)
+                && let Some(r) = self.changed_inside(&then, &now, l, rects, crop)
             {
                 add(r)?;
                 continue;
@@ -297,12 +297,13 @@ impl<'a> Renderer<'a> {
 
     /// The canvas pixels that change with the comp shown by a precomp layer that is otherwise the
     /// same and plainly placed at both times.
-    fn changed_inside(&self, then: &EvalCtx<'a>, now: &EvalCtx<'a>, layer: &'a Layer, rects: &DrawnRects) -> Option<PxRect> {
+    fn changed_inside(&self, then: &EvalCtx<'a>, now: &EvalCtx<'a>, layer: &'a Layer, rects: &DrawnRects, crop: Option<PxRect>) -> Option<PxRect> {
         let (a, b) = (self.plain_nested(then, layer)?, self.plain_nested(now, layer)?);
         if a.item != b.item || a.at != b.at || then.opacity(layer) != now.opacity(layer) {
             return None;
         }
-        let r = match b.sub.find_damage(b.item, a.time, b.time, rects, None)? {
+        let part = crop.map(|c| b.intersection(c)).filter(|c| area(*c) > 0);
+        let r = match b.sub.find_damage(b.item, a.time, b.time, rects, part)? {
             Damage::Nothing => PxRect { x0: 0, y0: 0, x1: 0, y1: 0 },
             Damage::Rect(r) => r,
             Damage::Whole => return None,
@@ -441,28 +442,46 @@ impl<'a> Renderer<'a> {
         }
         // Inspect the whole stack without evaluating it. Stay away from external
         // reads, cross-layer sampling and adjustments that need their neighbours.
-        let local = |l: &Layer| {
-            let active = l.switches.effects && l.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled));
-            // Only the adjustment band path consumes a clipped backdrop. It has
-            // no halo, even for a finite kernel. Require an unconditional proof
-            // across both fields, never a radius sampled at the first time.
-            let effects_ok = if l.switches.adjustment {
-                active && matches!(l.source, LayerSource::Solid { .. }) && pointwise(l)
-            } else {
-                !active
-            };
-            matches!(l.source, LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text | LayerSource::Null)
-                && effects_ok
-                && l.track_matte.is_none()
-                && !l.preserve_transparency
-                && self.bounded(l)
-                && !cache::has_expression(&l.props)
-        };
-        if !comp.layers.iter().all(local) {
+        if !comp.layers.iter().all(|l| self.local_artwork(l) || self.local_precomp(l)) {
             return false;
         }
         self.clip = Some(rect);
         true
+    }
+
+    fn local_artwork(&self, l: &Layer) -> bool {
+        let active = l.switches.effects && l.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled));
+        // Only a pointwise adjustment can consume the clipped backdrop across both fields.
+        let effects_ok = if l.switches.adjustment {
+            active && matches!(l.source, LayerSource::Solid { .. }) && pointwise(l)
+        } else {
+            !active
+        };
+        matches!(l.source, LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text | LayerSource::Null)
+            && effects_ok
+            && l.track_matte.is_none()
+            && !l.preserve_transparency
+            && self.bounded(l)
+            && !cache::has_expression(&l.props)
+    }
+
+    /// One level only, including inactive layers. A proxy or an instance
+    /// override could replace the inspected artwork with an external input.
+    pub(super) fn local_precomp(&self, l: &Layer) -> bool {
+        let LayerSource::Comp { item } = l.source else { return false };
+        self.bounded(l)
+            && !l.switches.adjustment
+            && l.parent.is_none()
+            && l.track_matte.is_none()
+            && !l.preserve_transparency
+            && l.layer_styles().is_none()
+            && l.switches.frame_blend == effectcraft_project::FrameBlend::Off
+            && l.masks().is_none_or(|m| m.children.is_empty())
+            && l.effects().is_none_or(|fx| fx.children.is_empty())
+            && !cache::has_expression(&l.props)
+            && !crate::fx_host::has_essential_overrides(l)
+            && self.project.item(item).is_some_and(|i| i.proxy.is_none())
+            && self.project.comp(item).is_some_and(|c| c.essential.is_none() && c.layers.iter().all(|child| self.local_artwork(child)))
     }
 
     /// The pixels of `rect` of `comp`'s frame at `t`, as [`Renderer::comp_frame`] renders them.

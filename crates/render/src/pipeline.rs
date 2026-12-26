@@ -1028,7 +1028,13 @@ impl<'a> Renderer<'a> {
     }
 
     /// All layers of `comp`, on a canvas of their own.
-    fn drawn(&self, comp_id: ItemId, comp: &'a Comp, t: Tick, (w, h): (u32, u32)) -> Canvas {
+    fn drawn(&self, comp_id: ItemId, comp: &'a Comp, t: Tick, size: (u32, u32)) -> Canvas {
+        self.drawn_with_window(comp_id, comp, t, size, self.depth == 0)
+    }
+
+    /// Keep nested semantics (guide visibility, switches and colour) even
+    /// when a plain wrapper consumes only a window of the nested picture.
+    pub(crate) fn drawn_with_window(&self, comp_id: ItemId, comp: &'a Comp, t: Tick, (w, h): (u32, u32), compact: bool) -> Canvas {
         let ctx = self.ctx(comp_id, comp, t);
         let checks = CycleChecks::default();
         // A backdrop proved fixed during damage analysis can be evicted
@@ -1036,7 +1042,7 @@ impl<'a> Renderer<'a> {
         // caller still crops the final canvas to the requested rectangle.
         let clip = self.clip.filter(|_| self.depth != 0 || !comp.layers.iter().any(|l| l.switches.adjustment && !cache::pointwise(l)));
         let mut canvas = match clip {
-            Some(rect) if self.depth == 0 => Canvas::clipped(w, h, rect),
+            Some(rect) if compact => Canvas::clipped(w, h, rect),
             _ => Canvas::new(w, h),
         };
         Renderer { clip, cycle_checks: self.cycle_checks.or(Some(&checks)), ..*self }.draw_comp(&ctx, &mut canvas, true);

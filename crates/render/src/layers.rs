@@ -918,6 +918,12 @@ impl<'a> Renderer<'a> {
         {
             return changed;
         }
+        if self.clip.is_some()
+            && matches!(layer.source, LayerSource::Comp { .. })
+            && let Some(piece) = self.nested_piece(ctx, layer)
+        {
+            return self.draw_plain(ctx, layer, (&Arc::new(piece), None), canvas, opacity, blank);
+        }
         // Only the finished pixels are shared. Placement, opacity, blend and
         // quantisation still belong to this layer. Release a miss before building.
         if let Some((blur, body, key)) = shared {

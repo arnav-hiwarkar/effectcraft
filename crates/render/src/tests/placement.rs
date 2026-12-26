@@ -1084,3 +1084,56 @@ fn a_layer_out_of_sight_is_left_out_unless_its_effects_or_motion_reach_the_frame
         assert_eq!(draw(layer, near, by), (false, true));
     }
 }
+
+#[test]
+fn translated_generated_precomp_draws_a_piece_without_changing_nested_visibility_or_later_frames() {
+    use crate::cache::{Damage, DrawnRects};
+    use crate::color::PxRect;
+    use effectcraft_project::BitDepth;
+
+    let (mut p, cid, comp) = setup();
+    p.settings.working_space = None;
+    p.settings.blend_linear = false;
+    let mut inner = comp.clone();
+    let mut dot = solid(&mut p, &inner, [0.8, 0.15, 0.4], 11, 9);
+    let at = |k| FrameRate::FPS_30.tick_of(k);
+    super::held::position(&mut dot, &[(at(0), 8.0), (at(1), 175.0), (at(2), 52.0)]);
+    let mut guide = solid(&mut p, &inner, [1.0; 3], 200, 100);
+    guide.switches.guide = true;
+    inner.layers.extend([guide, dot]);
+    let item = p.add_item("Child", Label::Red, None, ItemKind::Comp(inner.into()));
+    let mut wrapper = build::layer(&mut p, &comp, "Child", LayerSource::Comp { item }, (200, 100), None);
+    wrapper.switches.motion_blur = false;
+    wrapper.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(62.0);
+    p.comp_mut(cid).unwrap().layers.push(wrapper);
+    let clip = PxRect { x0: 41, y0: 41, x1: 74, y1: 58 };
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        p.settings.bit_depth = depth;
+        for x in [107.0, 107.25] {
+            p.comp_mut(cid).unwrap().layers[0].props.prop_mut("transform/position").unwrap().value = Value::Vec3([x, 47.0, 0.0]);
+            let full = Renderer::new(&p, &NoFootage, RenderOpts::default());
+            let mut small = Renderer::new(&p, &NoFootage, RenderOpts::default());
+            assert!(small.clip_output(cid, clip));
+            let ctx = small.eval_ctx(cid, at(2)).unwrap();
+            let piece = small.nested_piece(&ctx, &ctx.comp.layers[0]);
+            if x == 107.0 {
+                let piece = piece.unwrap();
+                assert_eq!(piece.img, full.comp_frame_cpu(item, at(2)).crop(34, 44, 33, 17));
+                let rects = DrawnRects::default();
+                assert_eq!(full.crop_damage(cid, at(0), at(1), &rects, clip), Damage::Nothing);
+                assert_ne!(full.crop_damage(cid, at(1), at(2), &rects, clip), Damage::Nothing);
+            } else {
+                assert!(piece.is_none());
+            }
+            for k in [2, 0, 1, 2] {
+                let actual = small.comp_frame_cpu(cid, at(k));
+                let expected = full.comp_frame_cpu(cid, at(k)).crop(41, 41, 33, 17);
+                assert!(actual == expected, "{depth:?} x={x} frame {k}");
+                assert_eq!(actual.data.iter().any(|p| p[3] > 0.0), k == 2);
+            }
+        }
+    }
+    p.comp_mut(item).unwrap().layers[1].source = LayerSource::Footage { item };
+    let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    assert!(!r.clip_output(cid, clip));
+}
