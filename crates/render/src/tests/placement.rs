@@ -384,6 +384,77 @@ fn a_small_matted_or_preserving_layer_matches_the_whole_canvas_bit_for_bit() {
     }
 }
 
+/// The last chroma cell on each axis has just one column or row. Always
+/// composite on the canvas first, including neighbours outside the crop.
+#[test]
+fn a_moving_matte_windows_a_full_layer_without_changing_alpha_or_p010_edges() {
+    use crate::color::Region;
+    use effectcraft_raster::yuv::surface::{Colour, Format, Plane, Surface};
+
+    fn p010(img: &crate::Image) -> (Vec<u8>, Vec<u8>) {
+        let (w, h) = (img.width as usize, img.height as usize);
+        let (ys, uvs) = (w * 2, w.div_ceil(2) * 4);
+        let mut y = vec![0; ys * h];
+        let mut uv = vec![0; uvs * h.div_ceil(2)];
+        let mut surface = Surface {
+            format: Format::P010Le,
+            colour: Colour::BT709_LIMITED,
+            width: img.width,
+            height: img.height,
+            y: Plane { bytes: &mut y, stride: ys },
+            uv: Plane { bytes: &mut uv, stride: uvs },
+        };
+        surface.write_over(img, [0.125, 0.31, 0.71]).unwrap();
+        (y, uv)
+    }
+
+    let mut p = Project::default();
+    p.settings.bit_depth = effectcraft_project::BitDepth::Bpc32;
+    let mut comp = Comp::new(101, 67, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+    comp.enable_motion_blur = true;
+    let mut matte = solid(&mut p, &comp, [0.17, 0.81, 0.33], 9, 7);
+    matte.switches.motion_blur = true;
+    matte.props.prop_mut("transform/position").unwrap().keys = vec![
+        Keyframe::new(Tick::ZERO, Value::Vec3([78.25, 53.25, 0.0])),
+        Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([118.25, 77.25, 0.0])),
+    ];
+    matte.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(63.0);
+    let id = matte.id;
+    let mut layer = solid(&mut p, &comp, [0.85, 0.24, 0.56], 101, 67);
+    layer.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(71.0);
+    comp.layers.extend([matte, layer.clone()]);
+    let cid = p.add_item("Odd", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(0.5));
+    let below = crate::Image::filled(101, 67, [0.04, 0.13, 0.21, 0.36]);
+    for (kind, mode, preserve) in [
+        (MatteKind::Alpha, BlendMode::Normal, false),
+        (MatteKind::Luma, BlendMode::Screen, true),
+        (MatteKind::Alpha, BlendMode::Dissolve, true),
+        (MatteKind::AlphaInverted, BlendMode::Normal, false),
+    ] {
+        layer.track_matte = Some(TrackMatte { layer: id, kind });
+        layer.blend_mode = mode;
+        layer.preserve_transparency = preserve;
+        let (mut actual, mut full) = (below.clone(), below.clone());
+        let mut iso = crate::Image::new(101, 67);
+        let st = r.styled_to_blend(r.styled(&ctx, &layer, None).unwrap());
+        r.place(&ctx, &layer, &st.body, &mut iso, BlendMode::Normal, 1.0);
+        r.composite_iso(&ctx, &layer, iso, &mut full, ctx.opacity(&layer) as f32);
+        let region = r.draw_layer(&ctx, &layer, &mut actual, false);
+        if kind != MatteKind::AlphaInverted {
+            let Region::Rect(rect) = region else { panic!("expected a small matte window") };
+            assert!(rect.x0 > 101 / 2 && rect.y0 > 67 / 2);
+            if mode == BlendMode::Normal {
+                assert!(full.get(100, 66)[3] > below.get(100, 66)[3]);
+                assert_ne!(p010(&full), p010(&below));
+            }
+        }
+        assert!(actual.data.iter().zip(&full.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{kind:?}, {mode:?}");
+        assert_eq!(p010(&actual), p010(&full), "{kind:?}, {mode:?}");
+    }
+}
+
 /// Only what an adjustment layer covers, and what its blur reads around that, is worked out.
 #[test]
 fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
