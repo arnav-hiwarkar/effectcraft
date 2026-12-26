@@ -117,8 +117,6 @@ fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32) -> Opti
     if !std::ptr::eq(job.comp()?, comp)
         || job.settings.frame_count(comp) != total
         || job.choice()?.renderer != crate::JobRenderer::Cpu
-        || job.kept.is_some()
-        || job.options.caches.is_some()
         || comp.renderer != Renderer::Classic3D
         || comp.essential.is_some()
         || !(1..=MAX_LAYERS).contains(&comp.layers.len())
@@ -134,6 +132,11 @@ fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32) -> Opti
 /// Independent images need just the shortest period, without a packet index.
 /// Scratch space belongs to the caller's reservation and is freed before capture.
 pub(crate) fn image_period(job: &Cx<'_>, comp: &Comp, total: u64, mut room: usize) -> Option<u64> {
+    // The HEVC muxer can suspend disk capture around a repeated group.
+    // Independent image writers do not participate in that protocol.
+    if job.kept.is_some() || job.options.caches.is_some() {
+        return None;
+    }
     let interval = eligible_interval(job, comp, total, 1)?;
     let period = seed_frames(job, comp, total, interval, &mut room)?;
     running(job).then_some(period)
