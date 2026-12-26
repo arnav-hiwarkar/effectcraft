@@ -38,6 +38,38 @@ picture positions at the requested period. Kvazaar's live parameter sets must ma
 before the host removes them from MP4 samples. The [offline BD-rate gate](software-bd.md) compares
 these two providers with their same-build baselines using the stricter software trial budget.
 
+## Repeating one keyframe group with libaom
+
+The experimental Linux route below targets exact loops or long holds.
+Set the interval to the repeat length in frames, or a multiple of it.
+
+    --video-helper aom-av1-rt10-loop@sha256:HEX=/usr/bin/aomenc --keyint 30
+
+The executable pin is mandatory. The route requires at least two complete
+groups, an interval of 2 to 300 frames and the normal 8-bit bitrate input.
+It runs the same realtime 10 trial and ends its first live process at one
+interval. The first sample carries a sequence header and a shown key, as
+required for [AV1 random access in MP4](https://aomediacodec.github.io/av1-isobmff/).
+The normal stream and mux checks apply to every emitted packet.
+
+The host keeps at most 24 MiB of source samples and 8 MiB of encoded
+payload per job. These bounds exclude packet metadata, live transport
+buffers and mux output. Adjacent identical inputs share storage. Two
+distinct UHD pictures fit, three do not. Each complete candidate group
+must match all three planes of every frame before the host retimes and
+replays the packets. That can delay output by one interval. Rendering,
+input comparison, audio and writing the samples still cost time.
+
+A first group larger than its requested bitrate times its duration is
+ineligible for replay. On a budget miss, changed picture or incomplete
+last group, one new pinned process encodes from the beginning of that
+group to the end of the movie. It receives any already matched prefix
+again. No further groups are replayed. A failed restart or excess buffered
+output during a prefix rebuild ends the export. The requested bitrate
+stays the same, but restarting rate control can change the bytes, file
+size and quality even when there are no hits. Check the host log for
+the number of pictures replayed. The trial alone cannot predict it.
+
 ## Installed CLI input and drain
 
 The trial and the movie each own at most two tight I420 input buffers in
