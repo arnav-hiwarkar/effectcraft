@@ -1,6 +1,8 @@
 use super::raster::{Seg, mask_px, over, poly_segs, raster_segs};
 use super::{Buf, EffectCtx, IndexedParallelIterator, IntoParallelRefMutIterator, PI, ParallelIterator, poly_length, premul};
 
+mod scan;
+
 // ---------------------------------------------------------------- Audio Spectrum / Waveform
 
 /// In-place iterative radix-2 FFT (`re`, `im` lengths a power of two).
@@ -109,10 +111,17 @@ impl Baseline {
 }
 
 /// Draw line/dot marks with core (inside colour) and soft halo (outside colour).
-fn draw_marks(b: &mut Buf, segs_core: &[Seg], thickness: f64, softness: f64, inside: [f32; 4], outside: [f32; 4], composite: bool) {
+fn draw_marks(b: &mut Buf, plan: &MarksPlan) {
+    if !scan::draw(b, plan) {
+        draw_planes(b, plan);
+    }
+}
+
+fn draw_planes(b: &mut Buf, plan: &MarksPlan) {
+    let MarksPlan { ref segs, thickness, softness, inside, outside, composite } = *plan;
     let (w, h) = (b.img.width as usize, b.img.height as usize);
-    let core = raster_segs(w, h, segs_core, 1.0);
-    let halo_segs: Vec<Seg> = segs_core.iter().map(|s| Seg { r: s.r + thickness * softness.max(0.0) + 0.5, ..*s }).collect();
+    let core = raster_segs(w, h, segs, 1.0);
+    let halo_segs: Vec<Seg> = segs.iter().map(|s| Seg { r: s.r + thickness * softness.max(0.0) + 0.5, ..*s }).collect();
     let halo = if softness > 0.0 { raster_segs(w, h, &halo_segs, 0.0) } else { core.clone() };
     b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
         let (c, hl) = (core.data[i], halo.data[i]);
@@ -164,14 +173,14 @@ fn marks(ctx: &EffectCtx, segs: Vec<Seg>, thick: f64, soft: f64) -> MarksPlan {
 
 pub(super) fn audio_spectrum(ctx: &EffectCtx, mut b: Buf) -> Buf {
     if let Some(m) = spectrum_plan(ctx, &b) {
-        draw_marks(&mut b, &m.segs, m.thickness, m.softness, m.inside, m.outside, m.composite);
+        draw_marks(&mut b, &m);
     }
     b
 }
 
 pub(super) fn audio_waveform(ctx: &EffectCtx, mut b: Buf) -> Buf {
     if let Some(m) = waveform_plan(ctx, &b) {
-        draw_marks(&mut b, &m.segs, m.thickness, m.softness, m.inside, m.outside, m.composite);
+        draw_marks(&mut b, &m);
     }
     b
 }

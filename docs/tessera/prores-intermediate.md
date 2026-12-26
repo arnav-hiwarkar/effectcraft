@@ -92,3 +92,34 @@ trim, compare the selected packets, sample description and relative
 timestamps and decode the transitions. Repeat with a single changed
 parameter and require normal rendering. This path cannot accelerate the
 first render of a new scene.
+
+## Reading a fresh master export
+
+Look at `Report.timing.encoder` or the corresponding queue receipt. It gives
+the effective profile, chroma grid, nominal colour depth, alpha coding and
+encoder input precision. RGB + Alpha promotes a saved 422 profile to 4444.
+A matte stores coverage as grey video with no separate alpha channel.
+
+For 4444 and 4444 XQ, 16-bit alpha coding describes the stream. A byte
+render has 8-bit coverage before expansion to the encoder's 10-bit input.
+A deep render supplies 12-bit colour and coverage. Deep 422 uses 10-bit
+colour and averages each horizontal pair independently on every row.
+Before muxing a fresh or cached sample, the exporter checks its declared
+size, dimensions, chroma and alpha against the export. The frame header
+cannot establish source precision or straight versus premultiplied colour.
+Those details come from the render and packing settings.
+
+On GPU renders, including Vulkan, eligible deep jobs can pack those planes
+on the compositor device. Compression still uses the built-in software
+encoder. This path requires progressive frames at the requested dimensions
+with no crop or resize, synchronous readback and no active persistent
+packet cache. A refused or invalid picture goes back through the float
+path at the same time. The receipt counts accepted GPU pictures and float
+retries separately. A held picture can supply multiple samples, so these
+counts can differ from the number of sample headers checked.
+
+Set `EFFECTCRAFT_GPU_MASTER=0` to compare with float readback on the same
+device. Compare decoded coverage and colour as well as total export time.
+GPU rounding can change an individual colour code and the compressed bytes.
+An intermediate passthrough preserves the source packets and reports its
+copy method separately.
