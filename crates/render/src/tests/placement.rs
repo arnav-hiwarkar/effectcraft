@@ -612,3 +612,57 @@ fn clipped_shutters_keep_the_full_sampling_grid_and_leave_the_rest_untouched() {
         }
     }
 }
+
+/// Export must still be able to consume byte rows after a small matte.
+#[test]
+fn deferred_matte_shutters_match_immediate_blends_in_movie_rows_and_damage_tiles() {
+    use effectcraft_raster::Pack;
+
+    let (mut p, cid, comp) = setup();
+    p.settings.bit_depth = effectcraft_project::BitDepth::Bpc8;
+    p.settings.working_space = None;
+    p.settings.blend_linear = false;
+    let mut matte = solid(&mut p, &comp, [0.3, 0.8, 0.4], 19, 23);
+    matte.switches.video = false;
+    matte.switches.motion_blur = true;
+    let mut fill = solid(&mut p, &comp, [0.9, 0.2, 0.5], 31, 17);
+    fill.switches.motion_blur = true;
+    fill.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(71.0);
+    let at = |k| FrameRate::FPS_30.tick_of(k);
+    held::position(&mut matte, &[(at(0), 41.25), (at(2), 111.75)]);
+    held::position(&mut fill, &[(at(0), 60.5), (at(2), 93.25)]);
+    let mut back = solid(&mut p, &comp, [0.7, 0.2, 0.5], 200, 100);
+    back.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(41.0);
+    let matte_id = matte.id;
+    let c = p.comp_mut(cid).unwrap();
+    c.enable_motion_blur = true;
+    c.layers.extend([fill, matte, back]);
+    let tile = crate::color::PxRect { x0: 73, y0: 43, x1: 91, y1: 61 };
+    for (mode, kind) in [(BlendMode::Normal, MatteKind::Alpha), (BlendMode::Screen, MatteKind::Luma), (BlendMode::Dissolve, MatteKind::AlphaInverted)] {
+        let fill = &mut p.comp_mut(cid).unwrap().layers[0];
+        fill.blend_mode = mode;
+        fill.track_matte = Some(TrackMatte { layer: matte_id, kind });
+        let profile = std::sync::Mutex::new(Vec::new());
+        let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        r.profile = Some(&profile);
+        let expected = r.comp_frame_cpu(cid, at(1));
+        r.profile = None;
+        let actual = r.comp_frame_cpu(cid, at(1));
+        assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{mode:?}");
+        assert_eq!(r.comp_region(cid, at(1), tile), expected.crop(73, 43, 18, 18));
+        let to = Pack::Over([0.2, 0.3, 0.7]);
+        let result = r.comp_frame_cpu_packed_with(cid, at(1), to, |rows| {
+            let mut pixels = vec![rows.background(); 200 * 100];
+            let mut scratch = Vec::new();
+            for (pair, dst) in pixels.chunks_exact_mut(400).enumerate() {
+                let cols = rows.draw_pair(pair, &mut scratch);
+                for (out, span) in dst.chunks_exact_mut(200).zip(scratch.chunks_exact(cols.len().max(1))) {
+                    out[cols.clone()].copy_from_slice(span);
+                }
+            }
+            Some(pixels.into_flattened())
+        });
+        let Ok(packed) = result else { panic!("lost byte rows for {mode:?}") };
+        assert_eq!(packed, expected.packed(to));
+    }
+}

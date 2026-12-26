@@ -770,19 +770,21 @@ impl<'a> Renderer<'a> {
         let quantize = if footprint == Region::Empty { None } else { self.pipe.levels };
         let matte = self.track_matte(ctx, layer);
         if matte.is_some() || layer.preserve_transparency {
-            let canvas = canvas.image();
             let size = (canvas.width, canvas.height);
             // Zero times a nonfinite alpha can change even untouched pixels.
-            let finite = !layer.preserve_transparency || canvas.data.par_iter().all(|p| p[3].is_finite());
+            let finite = !layer.preserve_transparency || canvas.image().data.par_iter().all(|p| p[3].is_finite());
             // (a stencil's transparent pixels act on the canvas too)
             if finite
                 && !layer.blend_mode.is_stencil()
                 && let Some(crop) = self.isolated_crop(size, &pl, buf, 1.0)
             {
-                self.blend_matted_crop(ctx, layer, matte, crop, canvas, opacity);
+                if self.blend_matted_crop(ctx, layer, matte, crop, canvas, opacity) {
+                    return Region::Empty;
+                }
                 return footprint;
             }
             // Render in isolation, then matte / preserve transparency, then blend.
+            let canvas = canvas.image();
             let mut iso = Image::new(canvas.width, canvas.height);
             let drawn = self.place_changed(&pl, buf, &mut iso, PlacementBlend { mode: BlendMode::Normal, opacity: 1.0, quantize: None });
             if matte.is_some()
@@ -1037,14 +1039,22 @@ impl<'a> Renderer<'a> {
         (iso, x, y)
     }
 
-    /// [`Self::composite_iso`] on the crop; with Preserve Transparency the canvas alpha is finite.
-    fn blend_matted_crop(&self, ctx: &EvalCtx, layer: &Layer, matte: Option<(&Layer, MatteKind)>, crop: (Image, u32, u32), canvas: &mut Image, opacity: f32) {
+    /// Composite the crop. Return true if the deferred warp owns rounding.
+    fn blend_matted_crop(
+        &self,
+        ctx: &EvalCtx,
+        layer: &Layer,
+        matte: Option<(&Layer, MatteKind)>,
+        crop: (Image, u32, u32),
+        canvas: &mut Canvas,
+        opacity: f32,
+    ) -> bool {
         let (mut iso, x, y) = match matte {
             Some(matte) => self.matte_crop(ctx, matte, crop, (canvas.width, canvas.height)),
             None => crop,
         };
         if layer.preserve_transparency {
-            let below = &*canvas;
+            let below = &*canvas.image();
             iso.rows_mut().for_each(|(j, row)| {
                 for (i, p) in row.iter_mut().enumerate() {
                     let alpha = below.get(i64::from(x) + i as i64, i64::from(y) + j as i64)[3];
@@ -1053,8 +1063,32 @@ impl<'a> Renderer<'a> {
                     }
                 }
             });
+        } else if self.profile.is_none()
+            && self.pipe.levels == Some(255.0)
+            && (0.0..=1.0).contains(&opacity)
+            && iso.data.len() < (canvas.width as usize).saturating_mul(canvas.height as usize) / 4
+            && canvas.draws_bytes()
+        {
+            // The matte and all shutter samples have already been applied.
+            // An integral shift reads those pixels verbatim. Defer just the
+            // final blend so a byte backdrop need not expand into floats.
+            if iso.is_empty() {
+                return true;
+            }
+            let buf = Arc::new(Buf { img: iso, offset: [0.0; 2], scale: 1.0 });
+            let shift = Mat3::translate(vec2(f64::from(x), f64::from(y)));
+            let pl = Placement { matrices: vec![shift], sampling: effectcraft_raster::Sampling::Nearest, seed: layer.id.0 as u32 };
+            let blend = PlacementBlend { mode: layer.blend_mode, opacity, quantize: self.pipe.levels };
+            if let Some(warp) = self.later((&buf, None), (canvas.width, canvas.height), &pl, blend) {
+                if let Some(warp) = warp {
+                    canvas.draw(*warp);
+                }
+                return true;
+            }
+            iso = Arc::unwrap_or_clone(buf).img;
         }
-        canvas.blend_from_at(&iso, x, y, layer.blend_mode, opacity, layer.id.0 as u32);
+        canvas.image().blend_from_at(&iso, x, y, layer.blend_mode, opacity, layer.id.0 as u32);
+        false
     }
 
     /// Apply the track matte / preserve transparency to an isolated layer render, then blend.

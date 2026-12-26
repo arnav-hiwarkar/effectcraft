@@ -198,8 +198,12 @@ impl Canvas {
         self.as_image()
     }
 
+    pub fn draws_bytes(&self) -> bool {
+        self.img.is_none() && self.waiting.iter().all(Warp::draws_bytes)
+    }
+
     pub fn byte_rows(&self, to: Pack) -> Option<ByteRows<'_>> {
-        (self.img.is_none() && self.waiting.iter().all(Warp::draws_bytes)).then_some(ByteRows {
+        self.draws_bytes().then_some(ByteRows {
             size: (self.width, self.height),
             base: self.shared.as_deref().or(self.px.as_ref()).map(Vec::as_slice),
             waiting: &self.waiting,
@@ -224,7 +228,7 @@ impl Canvas {
     /// Seed a dirty span from transparent black or either byte backing.
     /// Keep the original coordinates for interpolation and seeded blends.
     fn byte_part(&self, r: PxRect, to: Option<Pack>) -> Option<Vec<[u8; 4]>> {
-        if self.img.is_some() || !r.within(self.width, self.height) || r.x0 == r.x1 || !self.waiting.iter().all(Warp::draws_bytes) {
+        if !r.within(self.width, self.height) || r.x0 == r.x1 || !self.draws_bytes() {
             return None;
         }
         let base = self.shared.as_deref().or(self.px.as_ref());
