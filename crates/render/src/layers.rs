@@ -963,11 +963,9 @@ impl<'a> Renderer<'a> {
 
     /// What [`Self::place_changed`] draws on transparent black in Normal mode, and its origin.
     fn isolated_crop(&self, size: (u32, u32), pl: &Placement, buf: &Buf, opacity: f32) -> Option<(Image, u32, u32)> {
-        if pl.matrices.len() != 1 {
-            return shutter_crop(size, pl, &buf.img, opacity, None);
-        }
-        let opts = WarpOpts { sampling: pl.sampling, opacity, clip: self.clip.map(|c| c.to_rect()), ..Default::default() };
-        WarpSource::new(&buf.img).isolated(size, &pl.matrices, &opts)
+        // Match place_changed: the whole shutter accumulator is unclipped.
+        let clip = if pl.matrices.len() == 1 { self.clip } else { None };
+        isolated_placement(size, pl, &buf.img, opacity, clip)
     }
 
     /// [`Self::apply_track_matte`] on a layer drawn alone at an origin of a canvas of `size`.
@@ -983,7 +981,7 @@ impl<'a> Renderer<'a> {
             // Only restrict the final warp. Both buffers already include masks and
             // effect reach, and both placements include the full parent motion.
             let window = color::PxRect { x0: x, y0: y, x1: x + iso.width, y1: y + iso.height };
-            let isolated = self.isolated_crop(size, &pl, &buf, mo).or_else(|| matte_shutter_crop(size, &pl, &buf.img, mo, window));
+            let isolated = self.isolated_crop(size, &pl, &buf, mo).or_else(|| matte_window_crop(size, &pl, &buf.img, mo, window, self.clip));
             if let Some((img, left, top)) = isolated {
                 (img, left, top, None)
             } else {
@@ -1633,10 +1631,13 @@ fn warp_stack(
 
 /// Keep the original sampling origin and denominator, even for shutter
 /// samples missing the window entirely. Apply opacity once after averaging.
-fn shutter_crop(size: (u32, u32), pl: &Placement, src: &Image, opacity: f32, window: Option<color::PxRect>) -> Option<(Image, u32, u32)> {
-    let sum = WarpOpts { sampling: pl.sampling, clip: window.map(color::PxRect::to_rect), ..Default::default() };
-    let (mut acc, x, y) = WarpSource::new(src).isolated(size, &pl.matrices, &sum)?;
-    finish_shutter_crop(&mut acc, opacity);
+fn isolated_placement(size: (u32, u32), pl: &Placement, src: &Image, opacity: f32, window: Option<color::PxRect>) -> Option<(Image, u32, u32)> {
+    let shutter = pl.matrices.len() > 1;
+    let opts = WarpOpts { sampling: pl.sampling, opacity: if shutter { 1.0 } else { opacity }, clip: window.map(color::PxRect::to_rect), ..Default::default() };
+    let (mut acc, x, y) = WarpSource::new(src).isolated(size, &pl.matrices, &opts)?;
+    if shutter {
+        finish_shutter_crop(&mut acc, opacity);
+    }
     Some((acc, x, y))
 }
 
@@ -1652,13 +1653,22 @@ fn finish_shutter_crop(acc: &mut Image, opacity: f32) {
     });
 }
 
-/// A large matte shutter refused ordinary isolation. A small foreground only
+/// A large matte refused ordinary isolation. A small foreground only
 /// needs the matte within its own landing, provided the omitted pixels cannot
 /// turn transparent black into NaNs (see `matte_bounds_safe`).
-fn matte_shutter_crop(size: (u32, u32), pl: &Placement, src: &Image, opacity: f32, window: color::PxRect) -> Option<(Image, u32, u32)> {
+fn matte_window_crop(
+    size: (u32, u32),
+    pl: &Placement,
+    src: &Image,
+    opacity: f32,
+    window: color::PxRect,
+    clip: Option<color::PxRect>,
+) -> Option<(Image, u32, u32)> {
+    // A moving foreground can extend past the clip of a single-sample matte.
+    let window = if pl.matrices.len() == 1 { clip.map_or(window, |c| c.intersect(window)) } else { window };
     let area = u64::from(size.0) * u64::from(size.1);
-    if pl.matrices.len() < 2
-        || !(0.0..=1.0).contains(&opacity)
+    if !(0.0..=1.0).contains(&opacity)
+        || opacity == 0.0
         || !window.within(size.0, size.1)
         || u64::from(window.x1 - window.x0) * u64::from(window.y1 - window.y0) > area / 4
         || u64::from(src.width) * u64::from(src.height) > area.saturating_mul(2)
@@ -1675,7 +1685,7 @@ fn matte_shutter_crop(size: (u32, u32), pl: &Placement, src: &Image, opacity: f3
     {
         return None;
     }
-    shutter_crop(size, pl, src, opacity, Some(window))
+    isolated_placement(size, pl, src, opacity, Some(window))
 }
 
 fn apply_matte_pixel(p: &mut [f32; 4], q: [f32; 4], kind: MatteKind) {
@@ -1888,6 +1898,31 @@ mod matte_shutter_tests {
     }
 
     #[test]
+    fn a_static_matte_respects_its_own_clip_inside_a_larger_foreground() {
+        let mut src = Image::filled(101, 57, [0.1, 0.25, 0.4, 0.5]);
+        for (i, p) in src.data.iter_mut().enumerate() {
+            p[0] = (i % 17) as f32 / 40.0;
+        }
+        let m = Mat3::translate(vec2(-0.37, 0.13));
+        let pl = Placement { matrices: vec![m], sampling: effectcraft_raster::Sampling::Bilinear, seed: 0 };
+        let window = color::PxRect { x0: 8, y0: 3, x1: 22, y1: 17 };
+        let clip = color::PxRect { x0: 13, y0: 5, x1: src.width, y1: src.height };
+        let size = (src.width, src.height);
+        assert!(isolated_placement(size, &pl, &src, 0.73, Some(clip)).is_none());
+        let (small, x, y) = matte_window_crop(size, &pl, &src, 0.73, window, Some(clip)).unwrap();
+        let mut full = Image::new(size.0, size.1);
+        let opts = WarpOpts { sampling: pl.sampling, opacity: 0.73, clip: Some(clip.to_rect()), ..Default::default() };
+        let _ = composite_warp_changed(&mut full, &src, &m, &opts, None);
+        assert!(!small.is_empty() && x >= clip.x0 && y >= clip.y0);
+        for j in window.y0..window.y1 {
+            for i in window.x0..window.x1 {
+                let (i, j) = (i64::from(i), i64::from(j));
+                assert_eq!(small.get(i - i64::from(x), j - i64::from(y)).map(f32::to_bits), full.get(i, j).map(f32::to_bits));
+            }
+        }
+    }
+
+    #[test]
     fn missed_samples_still_count_and_unsafe_pixels_outside_the_window_force_full_placement() {
         let mut src = Image::filled(101, 57, [0.3, 0.5, 0.7, 1.0]);
         let mut pl = Placement {
@@ -1897,17 +1932,17 @@ mod matte_shutter_tests {
         };
         let size = (src.width, src.height);
         let window = color::PxRect { x0: 34, y0: 13, x1: 48, y1: 22 };
-        assert!(shutter_crop(size, &pl, &src, 0.75, None).is_none());
-        let (small, x, y) = matte_shutter_crop(size, &pl, &src, 0.75, window).unwrap();
+        assert!(isolated_placement(size, &pl, &src, 0.75, None).is_none());
+        let (small, x, y) = matte_window_crop(size, &pl, &src, 0.75, window, None).unwrap();
         assert!(x >= window.x0 && y >= window.y0 && x + small.width <= window.x1 && y + small.height <= window.y1);
         assert!(!small.is_empty());
         assert!(small.data.iter().all(|p| p[3] == 0.75 * 0.5));
         for bad in [f32::NAN, f32::INFINITY, f32::MAX] {
             src.data[0][1] = bad;
-            assert!(matte_shutter_crop(size, &pl, &src, 0.75, window).is_none());
+            assert!(matte_window_crop(size, &pl, &src, 0.75, window, None).is_none());
         }
         src.data[0][1] = 0.5;
         pl.matrices.push(Mat3::scale(vec2(0.0, 1.0)));
-        assert!(matte_shutter_crop(size, &pl, &src, 0.75, window).is_none());
+        assert!(matte_window_crop(size, &pl, &src, 0.75, window, None).is_none());
     }
 }
