@@ -44,6 +44,13 @@ impl NvencTrial {
 pub(super) struct CompactProbe {
     inputs: u32,
     readback: [u32; 2],
+    #[serde(default, deserialize_with = "hold_frames")]
+    hold_frames: Option<u64>,
+}
+
+// Absence denotes a normal compact session. Reject explicit nulls.
+fn hold_frames<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    serde::Deserialize::deserialize(d).map(Some)
 }
 
 // Require named units for the compact probe. Deserializing the struct
@@ -68,7 +75,7 @@ pub(super) fn compact_object<'de, D: serde::Deserializer<'de>>(d: D) -> Result<O
 // receipt first with typed deserialization so duplicate fields also fail.
 pub(super) fn claims_bridge(json: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(json).is_ok_and(|v| {
-        ["requested_rate", "probe_frames", "probe_inputs", "live_probe", "requested_mode", "nvenc_trial", "d3d11va_verified_frames", "mf_compact"]
+        ["requested_rate", "probe_frames", "probe_inputs", "b1_probe", "live_probe", "requested_mode", "nvenc_trial", "d3d11va_verified_frames", "mf_compact"]
             .iter()
             .any(|key| v.get(key).is_some())
     })
@@ -102,7 +109,7 @@ impl Opened {
     pub fn confirmed_probe(&self, api: &str, p: &EncodeParams, depth: u8) -> Option<(&'static str, u32)> {
         let bridge = self.bridge.as_ref()?;
         // Compact and cloned probes have separate input contracts.
-        if bridge.mf_compact.is_some() || bridge.probe_inputs.is_some_and(|n| n != bridge.probe_frames) {
+        if bridge.b1_probe.is_some() || bridge.mf_compact.is_some() || bridge.probe_inputs.is_some_and(|n| n != bridge.probe_frames) {
             return None;
         }
         let mode = bridge.confirmed_request(api, &p.profile, depth, p.bitrate_kbps)?;
@@ -112,9 +119,21 @@ impl Opened {
     /// A smaller readback is valid only on the separately requested MF path.
     /// Require one raw black picture in addition to the three checked markers.
     pub fn confirmed_compact_mf(&self, p: &EncodeParams) -> Option<(&'static str, u32)> {
+        self.compact_mf(p, None)
+    }
+
+    /// A finite movie hold requires an exact count and explicit selection.
+    pub fn confirmed_held_mf(&self, p: &EncodeParams, frames: u64) -> Option<(&'static str, u32)> {
+        if !(2..=600).contains(&frames) {
+            return None;
+        }
+        self.compact_mf(p, Some(frames))
+    }
+
+    fn compact_mf(&self, p: &EncodeParams, frames: Option<u64>) -> Option<(&'static str, u32)> {
         let bridge = self.bridge.as_ref()?;
         let compact = bridge.mf_compact.as_ref()?;
-        if bridge.probe_inputs.is_some_and(|n| n != compact.inputs) {
+        if compact.hold_frames != frames || bridge.probe_inputs.is_some_and(|n| n != compact.inputs) {
             return None;
         }
         let mode = bridge.confirmed_request("mf", &p.profile, 8, p.bitrate_kbps)?;
@@ -127,7 +146,12 @@ impl Opened {
     /// also use open_cqp_encoder_bounded to verify the three actual samples.
     pub fn confirmed_mode(&self, api: &str, p: &EncodeParams, depth: u8, mode: &str, qp: Option<u8>) -> bool {
         let Some(bridge) = &self.bridge else { return false };
-        if self.reorder != 0 || self.live_packets(api, p) != Some(3) || bridge.requested_intel.is_some() || bridge.requested_mode.as_deref() != Some(mode) {
+        if self.reorder != 0
+            || self.live_packets(api, p) != Some(3)
+            || bridge.b1_probe.is_some()
+            || bridge.requested_intel.is_some()
+            || bridge.requested_mode.as_deref() != Some(mode)
+        {
             return false;
         }
         // Older direct trials predate probe_inputs. A cloned session
@@ -143,6 +167,43 @@ impl Opened {
             Some(qp) => mode.ends_with("-cqp") && p.codec == Codec::Hevc && p.bitrate_kbps == 0 && bridge.matches_cqp(api, &p.profile, depth, qp),
             None => mode.ends_with("-vbr") && bridge.confirmed_request(api, &p.profile, depth, p.bitrate_kbps) == Some("VBR"),
         }
+    }
+
+    /// Identify the trial even after the bounded probe payload is released.
+    pub fn b1_requested(&self) -> bool {
+        self.bridge.as_ref().is_some_and(|bridge| bridge.b1_probe.is_some() || bridge.requested_mode.as_deref().is_some_and(|m| m.starts_with("b1-")))
+    }
+
+    /// Release all four samples after binding the signed framecrc clock to
+    /// the selected session. The caller must verify the slice types and
+    /// configuration before it submits a movie frame.
+    pub fn take_b1_probe(&mut self, api: &str, p: &EncodeParams, depth: u8, mode: &str) -> Option<[Vec<u8>; 4]> {
+        let bridge = self.bridge.as_ref()?;
+        if !(api.eq_ignore_ascii_case("qsv") || api.eq_ignore_ascii_case("amf"))
+            || !mode.starts_with("b1-")
+            || !mode.ends_with("-vbr")
+            || p.keyint < 3
+            || self.reorder != 1
+            || self.delay != 8
+            || self.live_packets(api, p) != Some(4)
+            || bridge.probe_inputs != Some(bridge.probe_frames)
+            || bridge.requested_intel.is_some()
+            || bridge.requested_mode.as_deref() != Some(mode)
+            || bridge.confirmed_request(api, &p.profile, depth, p.bitrate_kbps) != Some("VBR")
+        {
+            return None;
+        }
+        let packets = self.bridge.as_mut()?.b1_probe.take()?;
+        let mut samples = [const { Vec::new() }; 4];
+        let mut remaining = 512 * 1024usize;
+        for ((out, (pts, dts, data)), expected) in samples.iter_mut().zip(packets).zip([(0, -1), (2, 0), (1, 1), (3, 2)]) {
+            if (pts, dts) != expected || data.len() > remaining.div_ceil(3) * 4 {
+                return None;
+            }
+            *out = super::base64_decode(&data).filter(|s| !s.is_empty())?;
+            remaining = remaining.checked_sub(out.len())?;
+        }
+        Some(samples)
     }
 
     fn live_packets(&self, api: &str, p: &EncodeParams) -> Option<u32> {
@@ -255,6 +316,59 @@ mod tests {
     }
 
     #[test]
+    fn b1_requires_complete_timed_evidence_and_the_exact_vbr_envelope() {
+        let p = EncodeParams {
+            device: "amf".into(),
+            codec: Codec::H264,
+            width: 1280,
+            height: 720,
+            rate: [30000, 1001],
+            bitrate_kbps: 4000,
+            vt_quality_permille: None,
+            profile: "high".into(),
+            keyint: 60,
+            colour: Colour { primaries: 1, transfer: 1, matrix: 1, range: ColourRange::Limited },
+        };
+        let receipt = json!({
+            "provider":"amf","profile":"high","bit_depth":8,"probe_frames":12,"probe_inputs":12,"requested_mode":"b1-speed-vbr",
+            "requested_rate":{"mode":"vbr","average_kbps":4000,"peak_kbps":8000,"buffer_kbits":8000,"driver_readback":false},
+            "live_probe":{"kind":"forced_idr","codec":"h264","width":1280,"height":720,"rate":[30000,1001],"keyint":60,"checked_packets":4},
+            "b1_probe":[[0,-1,"AQ=="],[2,0,"Ag=="],[1,1,"Aw=="],[3,2,"BA=="]]
+        });
+        let take = |value| {
+            let mut session = Opened {
+                bridge: Some(serde_json::from_value(value).ok()?),
+                job: 1,
+                surface: true,
+                codec_config: vec![],
+                delay: 8,
+                reorder: 1,
+                hardware: true,
+                vt_quality_permille: None,
+            };
+            session.take_b1_probe("AMF", &p, 8, "b1-speed-vbr")
+        };
+        assert!(take(receipt.clone()).is_some());
+        for (path, bad) in [
+            ("/b1_probe", json!(null)),
+            ("/b1_probe/0/1", json!(0)),
+            ("/b1_probe/1/0", json!(1)),
+            ("/b1_probe/2/2", json!("")),
+            ("/b1_probe/3/1", json!(3)),
+            ("/probe_inputs", json!(1)),
+            ("/requested_mode", json!("speed-vbr")),
+            ("/requested_rate/peak_kbps", json!(4000)),
+            ("/requested_rate/buffer_kbits", json!(4000)),
+            ("/requested_rate/driver_readback", json!(true)),
+            ("/live_probe/checked_packets", json!(3)),
+        ] {
+            let mut altered = receipt.clone();
+            *altered.pointer_mut(path).unwrap() = bad;
+            assert!(take(altered).is_none(), "{path}");
+        }
+    }
+
+    #[test]
     fn reduced_mf_readback_must_match_the_opt_in_and_the_movie_extent() {
         let params = EncodeParams {
             device: "mf".into(),
@@ -286,6 +400,15 @@ mod tests {
         assert!(session(&receipt).confirmed_compact_mf(&params).is_none());
         receipt["mf_compact"] = json!({"inputs":4,"readback":[480,270]});
         assert!(session(&receipt).confirmed_compact_mf(&params).is_some());
+        assert!(session(&receipt).confirmed_held_mf(&params, 40).is_none());
+        let mut held = receipt.clone();
+        held["mf_compact"]["hold_frames"] = json!(40);
+        assert!(session(&held).confirmed_held_mf(&params, 40).is_some());
+        assert!(session(&held).confirmed_held_mf(&params, 39).is_none());
+        assert!(session(&held).confirmed_compact_mf(&params).is_none());
+        assert!(session(&held).confirmed_probe("MF", &params, 8).is_none());
+        held["mf_compact"]["hold_frames"] = json!(null);
+        assert!(serde_json::from_value::<super::super::BridgeReceipt>(held).is_err());
         for malformed in [json!([4, [480, 270]]), json!(null)] {
             let mut bad = receipt.clone();
             bad["mf_compact"] = malformed;

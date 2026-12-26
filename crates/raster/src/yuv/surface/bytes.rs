@@ -30,16 +30,8 @@ pub fn rgba8_pair<const N: usize>(
         return Err(WriteError::InvalidChromaPlane);
     }
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if a.len() >= native::WIDTH
-        && let Some(cpu) = native::Cpu::try_new()
-    {
-        let rgb = |[r, g, b, _]: [u8; 4], _, _| {
-            #[cfg(target_arch = "x86_64")]
-            let unit = crate::yuv::unit;
-            #[cfg(target_arch = "aarch64")]
-            let unit = |x: u8| crate::yuv::UNIT8[x as usize];
-            [r, g, b].map(unit)
-        };
+    if let Some(cpu) = crate::yuv::dispatch::detect(width) {
+        let rgb = |[r, g, b, _]: [u8; 4], _, _| [r, g, b].map(crate::yuv::dispatch::normalize);
         native::run(cpu, [a, b], [&mut *yt, &mut *yb], uv, None, &rgb, &code);
         let end = a.len() / native::WIDTH * native::WIDTH;
         blocks::<2, N>(&a[end..], &b[end..], &mut yt[end..], &mut yb[end..], &mut uv[end..], &code);

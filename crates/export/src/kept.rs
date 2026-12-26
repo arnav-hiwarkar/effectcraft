@@ -17,7 +17,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::SystemTime;
 
 use effectcraft_project::Comp;
-use effectcraft_project::render_queue::{FrameSample, H264Preset, OutputFormat, OutputModule, RateControlMode};
+use effectcraft_project::render_queue::{FrameSample, GroupMiss, GroupMissStage, H264Preset, OutputFormat, OutputModule, RateControlMode};
 use effectcraft_render::cache::FrameKeys;
 #[cfg(not(target_arch = "wasm32"))]
 use effectcraft_render::disk_cache::history;
@@ -93,7 +93,7 @@ pub(crate) fn enable_fallback_history(cx: &Cx<'_>) {
 pub(crate) struct Kept<'a> {
     pub rate_reuse: RateReuse,
     #[cfg(not(target_arch = "wasm32"))]
-    revision: Option<crate::speculate::Revision>,
+    idle: Option<crate::speculate::Session>,
     #[cfg(not(target_arch = "wasm32"))]
     replay_sources: OnceLock<Sources>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -140,9 +140,9 @@ impl<'a> Kept<'a> {
         // Only the idle writer's private, bounded sink may capture packets.
         // Its foreground reader must never populate the spool with misses.
         #[cfg(not(target_arch = "wasm32"))]
-        let revision = crate::speculate::revision(cache);
+        let idle = crate::speculate::session(cache);
         #[cfg(not(target_arch = "wasm32"))]
-        let private = revision.is_some();
+        let private = idle.is_some();
         #[cfg(target_arch = "wasm32")]
         let private = false;
         if job.sink.is_some() && !private {
@@ -151,7 +151,7 @@ impl<'a> Kept<'a> {
         Some(Kept {
             rate_reuse: RateReuse::Whole,
             #[cfg(not(target_arch = "wasm32"))]
-            revision,
+            idle,
             #[cfg(not(target_arch = "wasm32"))]
             replay_sources: OnceLock::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -170,12 +170,26 @@ impl<'a> Kept<'a> {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn replay_valid_revision(&self) -> bool {
-        self.revision.as_ref().is_none_or(crate::speculate::Revision::current)
+        self.idle.as_ref().is_none_or(crate::speculate::Session::current)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn replay_valid(&self) -> bool {
         self.replay_sources.get().is_none_or(|sources| sources.unchanged(self.cache)) && lock(&self.segments).valid(self.cache) && self.replay_valid_revision()
+    }
+
+    /// An accepted write alone cannot authorize replay. Avoid waiting for
+    /// the writer or opening a payload when no usable proof was retained.
+    fn repeatable(&self, key: u128) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            lock(&self.segments).remembers(key)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = key;
+            false
+        }
     }
 
     /// Where a frame notes the files it reads.
@@ -713,6 +727,9 @@ impl<'c, 'a> Stream<'c, 'a> {
             audio_format: Default::default(),
             opus_bitrate_kbps: 0,
             opus_application: Default::default(),
+            // Auto may resolve differently under another worker grant. Match
+            // the concrete preset, including its frame reordering contract.
+            h264_preset: cx.h264_preset(),
             ..cx.output.clone()
         };
         let key = hash(|h| {
@@ -902,7 +919,12 @@ impl<'c, 'a> Stream<'c, 'a> {
         // Fixed grids make one membership probe per output unit. Avoid
         // copying the entire cache, even for a one-picture export. Variable
         // cuts can make millions of overlapping probes, so snapshot once.
-        let cuts = matches!(self.grid, Grid::Cuts(_)).then(|| cache.keys(Kind::Encoded).into_iter().collect::<HashSet<_>>());
+        // Idle jobs may consume only the groups admitted by their session.
+        #[cfg(not(target_arch = "wasm32"))]
+        let admitted = self.kept.idle.as_ref().map(|idle| idle.actions().collect::<HashSet<_>>());
+        #[cfg(target_arch = "wasm32")]
+        let admitted: Option<HashSet<u128>> = None;
+        let cuts = admitted.or_else(|| matches!(self.grid, Grid::Cuts(_)).then(|| cache.keys(Kind::Encoded).into_iter().collect()));
         let have = |key| match &cuts {
             Some(keys) => keys.contains(&key),
             None => cache.contains(Kind::Encoded, key),
@@ -981,12 +1003,20 @@ impl<'c, 'a> Stream<'c, 'a> {
     }
 
     /// The piece an earlier group of this output left for `frames`, if it is stored by now.
-    fn again(&self, frames: Range<u64>) -> Option<Piece> {
-        let on = self.cx.choice()?.renderer;
-        let keys = self.keys.get().filter(|keys| keys.on == on)?;
-        let key = self.piece_key(frames.clone(), &keys.frames, on)?;
-        let stored = lock(&self.kept.done).contains(&key);
-        (stored && self.kept.cache.settle_encoded(key, WRITE_WAIT)).then_some(Piece::Kept { start: frames.start, end: frames.end, key })
+    fn again(&self, frames: Range<u64>) -> Result<Piece, GroupMissStage> {
+        let on = self.cx.choice().ok_or(GroupMissStage::KeyUnavailable)?.renderer;
+        let keys = self.keys.get().filter(|keys| keys.on == on).ok_or(GroupMissStage::KeyUnavailable)?;
+        let key = self.piece_key(frames.clone(), &keys.frames, on).ok_or(GroupMissStage::KeyUnavailable)?;
+        if !lock(&self.kept.done).contains(&key) {
+            return Err(GroupMissStage::NotStored);
+        }
+        if !self.kept.repeatable(key) {
+            return Err(GroupMissStage::OriginalMissing);
+        }
+        if !self.kept.cache.settle_encoded(key, WRITE_WAIT) {
+            return Err(GroupMissStage::NotReady);
+        }
+        Ok(Piece::Kept { start: frames.start, end: frames.end, key })
     }
 
     /// The output cut into the pieces of `have` and the rest.
@@ -1104,7 +1134,7 @@ impl<'c, 'a> Stream<'c, 'a> {
             }
             let end = start + 1;
             if let Some(key) = self.piece_key(start..end, &plan.frames, plan.on)
-                && lock(&self.kept.done).contains(&key)
+                && self.kept.repeatable(key)
             {
                 recent.insert(start, Piece::Kept { start, end, key });
             }
@@ -1120,7 +1150,7 @@ impl<'c, 'a> Stream<'c, 'a> {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let unit = self.buffered_group(read, true)?;
+            let unit = self.buffered_group(read, true).ok()?;
             self.can_repeat_files().then_some(unit)
         }
         #[cfg(target_arch = "wasm32")]
@@ -1306,7 +1336,7 @@ impl<'c, 'a> Stream<'c, 'a> {
     fn store(&self, frames: Range<u64>, bytes: u64, files: &ReadFiles, enqueue: impl FnOnce(u128) -> bool) {
         let kept = self.kept;
         #[cfg(not(target_arch = "wasm32"))]
-        if kept.revision.as_ref().is_some_and(|revision| !revision.current() || !files.is_empty()) {
+        if kept.idle.as_ref().is_some_and(|idle| !idle.current() || !files.is_empty()) {
             return;
         }
         if !self.cx.sound() || kept.room.load(Ordering::Relaxed) < bytes || !files.is_complete() || files.is_partial() || files.is_unkeyed() {
@@ -1332,7 +1362,7 @@ impl<'c, 'a> Stream<'c, 'a> {
                 if (self.cx.repeats_planned() || (self.sequence_generation.is_some() && on == JobRenderer::Cpu && keys.frames.stable_inputs()))
                     && let Some(original) = effectcraft_render::disk_cache::EntryFiles::of(files, None).and_then(|f| f.settled(kept.started))
                 {
-                    lock(&kept.segments).remember(key, original);
+                    lock(&kept.segments).remember(key, original, kept.started);
                 }
                 true
             });
@@ -1497,7 +1527,7 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
     pub(crate) fn allows_local_splice(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.stream.is_some_and(|stream| stream.segment_spill() && stream.even.is_none() && stream.kept.revision.is_none())
+            self.stream.is_some_and(|stream| stream.segment_spill() && stream.even.is_none() && stream.kept.idle.is_none())
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -1587,28 +1617,47 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
 
     fn take(&mut self, stream: &Stream, piece: &Piece) -> Option<EncodedUnit> {
         let again = matches!(piece, Piece::Again { .. });
+        // One refusal can collapse many future repeats into a single fresh
+        // run. Only attribute the group that actually attempted the read.
+        let miss = |stage| {
+            if let Piece::Again { start, .. } = *piece {
+                let _ = stream.cx.repeat_miss.set(GroupMiss { frame: start, stage });
+            }
+        };
         let piece = &match *piece {
-            Piece::Again { start, end } => stream.again(start..end)?,
+            Piece::Again { start, end } => stream.again(start..end).map_err(miss).ok()?,
             piece => piece,
         };
         #[cfg(not(target_arch = "wasm32"))]
         if stream.independent() && !stream.cx.job.options.staged_timeline {
-            let read = stream.group_read(*piece)?;
+            let Some(read) = stream.group_read(*piece) else {
+                miss(GroupMissStage::Admission);
+                return None;
+            };
             if again && read.bytes > MAX_PIECE as u64 {
+                miss(GroupMissStage::BufferLimit);
                 return None;
             }
             if read.bytes > MAX_PIECE as u64 && stream.segment_spill() {
                 self.segment = Some(stream.segment(read)?);
                 return None;
             }
-            return stream.buffered_group(read, again);
+            let unit = stream.buffered_group(read, again).map_err(miss).ok()?;
+            if let Some(idle) = &stream.kept.idle {
+                idle.replay(read.key);
+            }
+            return Some(unit);
         }
         if self.read.is_empty() {
             let next = self.pieces.iter().take_while(|p| matches!(p, Piece::Kept { .. })).take(self.ahead - 1);
             let batch = stream.schedule(std::iter::once(piece).chain(next).copied().map(Some));
             self.read = batch.into_par_iter().map(|r| stream.read(r?)).collect::<Vec<_>>().into();
         }
-        self.read.pop_front().flatten()
+        let unit = self.read.pop_front().flatten();
+        if unit.is_none() {
+            miss(GroupMissStage::Read);
+        }
+        unit
     }
 
     /// Whether the run being made ends before frame `i`, told once. One that ends with an IDR

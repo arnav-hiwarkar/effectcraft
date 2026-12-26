@@ -41,6 +41,22 @@ fn explicit_profiles_and_alpha_follow_the_final_writer() {
 }
 
 #[test]
+fn queue_reports_the_written_chroma_without_losing_the_saved_profile() {
+    let mut s = session();
+    let rgb = s.execute("renderQueue.add", json!({"format":"prores","proresProfile":"hq","channels":"rgb"})).unwrap();
+    let set = "renderQueue.setOutputModule";
+    let rgba = s.execute(set, json!({"item":rgb["item"],"channels":"rgba"})).unwrap();
+    assert_eq!(rgba["output"]["prores_profile"], rgb["output"]["prores_profile"]);
+    assert_eq!(rgba["output"]["effective_prores_profile"], "P4444");
+    assert_eq!(rgba["output"]["chroma_subsampling"], "4:4:4");
+    let restored = s.execute(set, json!({"item":rgb["item"],"channels":"rgb"})).unwrap();
+    assert_eq!(restored["output"]["effective_prores_profile"], rgb["output"]["prores_profile"]);
+    assert_eq!(restored["output"]["chroma_subsampling"], "4:2:2");
+    let xq = s.execute("render.addOutputModule", json!({"item":rgb["item"],"format":"prores","channels":"rgba","proresProfile":"4444xq"})).unwrap();
+    assert_eq!(xq["extra_outputs"][0]["effective_prores_profile"], "P4444Xq");
+}
+
+#[test]
 fn h264_preset_checks_the_final_output_format() {
     use effectcraft_project::render_queue::H264Preset;
     let mut s = session();
@@ -68,6 +84,9 @@ fn h264_preset_survives_edits_and_rejects_invalid_options() {
     let set = "renderQueue.setOutputModule";
     s.execute(set, json!({"item":id, "bitrate":5000})).unwrap();
     assert_eq!(s.project.render_queue[0].output.h264_preset, H264Preset::Speed);
+    s.execute(set, json!({"item":id, "h264Preset":"auto"})).unwrap();
+    s.execute(set, json!({"item":id, "bitrate":8000})).unwrap();
+    assert_eq!(s.project.render_queue[0].output.h264_preset, H264Preset::Auto);
     for bad in [json!("fastest"), json!(42), json!({})] {
         assert!(s.execute(set, json!({"item":id, "h264Preset":bad})).is_err());
     }

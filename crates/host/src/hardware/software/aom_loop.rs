@@ -35,10 +35,11 @@ pub(super) fn reserve(r: Request) -> std::result::Result<Option<Grant>, Hardware
 
 pub(super) fn wrap<'a>(job: Job<'a>, request: Request, program: PathBuf, sha256: [u8; 32], grant: Option<Grant>) -> Encoder<'a> {
     let stop = job.stop;
+    let quality = job.quality;
     let config = job.config.clone();
     let description = job.description.clone();
     let restart: Restart<'a> = Box::new(move |frames| {
-        let stream = Stream::start(Request { frames, ..request }, program, sha256).map_err(Failure::Io)?;
+        let stream = holds::Session::start(Request { frames, ..request }, program, sha256).map_err(Failure::Io)?;
         Ok(Box::new(Job {
             stream,
             config,
@@ -47,6 +48,8 @@ pub(super) fn wrap<'a>(job: Job<'a>, request: Request, program: PathBuf, sha256:
             den: i64::from(request.fps_den),
             samples: Samples::new(request.provider),
             groups: None,
+            quality,
+            probe: None,
             rejected: false,
         }))
     });
