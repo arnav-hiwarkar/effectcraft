@@ -26,6 +26,8 @@ use crate::{Event, Session};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod fanout;
+#[cfg(not(target_arch = "wasm32"))]
+mod finished;
 
 /// Stack size of the render-queue worker. A template render that evaluates expressions looking up
 /// compositions by name needs a little over the 2 MiB default in a debug build, which aborted the process (#4982).
@@ -603,6 +605,8 @@ struct Work {
     cache_budget: usize,
     /// The session's disk cache ([`ExportJob::kept`]).
     disk_cache: Option<std::sync::Arc<effectcraft_render::disk_cache::DiskCache>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    blur: Option<finished::SessionSlot>,
 }
 
 /// Where a relative render output goes when there is no default folder and the project is unsaved:
@@ -647,6 +651,8 @@ pub(crate) async fn run_items(
         gpu_frames: s.prefs.memory.gpu_frames(),
         cache_budget: s.export_cache_budget(),
         disk_cache: s.disk_cache.clone(),
+        #[cfg(not(target_arch = "wasm32"))]
+        blur: None,
     };
     run_work(work, shared, notify).await;
 }
@@ -765,6 +771,8 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
             }
             // Send the active segment even if the exporter never calls progress.
             notify(shared);
+            #[cfg(not(target_arch = "wasm32"))]
+            let blur = w.blur.as_ref().and_then(|slot| slot.prepare(&w, planned, &caches.cpu, &shared.cancel));
             let kept = w.disk_cache.as_deref();
             #[cfg(not(target_arch = "wasm32"))]
             let kept = kept.or_else(|| history.as_ref().map(fanout::History::cache));
@@ -812,6 +820,13 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 .await;
             #[cfg(not(target_arch = "wasm32"))]
             fanout::finish(&mut history, planned, rr.as_ref().ok());
+            #[cfg(not(target_arch = "wasm32"))]
+            if let (Some(attempt), Ok(result)) = (blur, &rr)
+                && !shared.cancel.load(Ordering::Acquire)
+                && renderer.lock().is_ok_and(|r| *r == Some(effectcraft_render::Backend::Cpu))
+            {
+                attempt.finish(result, &caches.cpu);
+            }
             // Active time, as the progress figures count it: the pauses are not part of it.
             outcome.seconds = active_seconds(&output_start, paused);
             outcome.state = match &rr {
@@ -1355,6 +1370,8 @@ impl Session {
             gpu_frames: self.prefs.memory.gpu_frames(),
             cache_budget: self.export_cache_budget(),
             disk_cache: self.disk_cache.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            blur: finished::SessionSlot::enabled(self),
         };
         let shared = Arc::new(JobShared::default());
         if wait {
