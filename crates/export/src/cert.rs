@@ -343,6 +343,10 @@ fn generated_canvas(job: &Job<'_>, comp: &Comp) -> bool {
 }
 
 fn generated_source(job: &Job<'_>, comp: &Comp) -> bool {
+    job.settings.resolution == 1.0 && job.settings.effective_scale(comp) == 1.0 && generated_settings(job, comp)
+}
+
+fn generated_settings(job: &Job<'_>, comp: &Comp) -> bool {
     let settings = job.settings;
     let color = &job.project.settings;
     let rate = comp.frame_rate;
@@ -354,8 +358,6 @@ fn generated_source(job: &Job<'_>, comp: &Comp) -> bool {
         && settings.quality == RenderQuality::Best
         && settings.field_render == FieldRender::Off
         && settings.effects == EffectsMode::Current
-        && settings.resolution == 1.0
-        && settings.effective_scale(comp) == 1.0
         && color.working_space.is_none()
         && color.output_space.is_none()
         && !color.blend_linear
@@ -517,10 +519,38 @@ pub(crate) struct ExactBatch {
     pub slots: Vec<usize>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BatchKind {
+    Canvas,
+    Splice,
+    Proxy,
+}
+
 impl ExactBatch {
     pub fn new(job: &Job<'_>, previous: Option<u64>, frames: &[u64]) -> Option<Self> {
         let comp = job.project.comp(job.comp)?;
-        Self::classify(job, comp, native_plan(job, comp)?, previous, frames, false)
+        Self::classify(job, comp, native_plan(job, comp)?, previous, frames, BatchKind::Canvas)
+    }
+
+    /// Only for comparing whole frames within one reduced-scale CPU movie.
+    /// Geometry proofs in full-resolution pixels cannot survive rasterization
+    /// on another grid. Compare all inputs instead, even behind opaque layers.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn for_proxy(job: &Job<'_>, frames: &[u64]) -> Option<Self> {
+        let comp = job.project.comp(job.comp)?;
+        if !(1..=MAX_LAYERS).contains(&comp.layers.len())
+            || !(0.01..1.0).contains(&job.settings.resolution)
+            || job.output.resize.enabled
+            || job.project.settings.bit_depth != BitDepth::Bpc8
+            || !generated_settings(job, comp)
+        {
+            return None;
+        }
+        let plan = ExportPlan::compile(job).ok()?;
+        if plan.render_depth() != BitDepth::Bpc8 {
+            return None;
+        }
+        Self::classify(job, comp, plan, None, frames, BatchKind::Proxy)
     }
 
     /// A queue attaches layer caches and an expression host even to generated
@@ -572,10 +602,10 @@ impl ExactBatch {
         } else {
             movie_plan(job, comp)?
         };
-        Self::classify(job, comp, plan, previous, frames, splice)
+        Self::classify(job, comp, plan, previous, frames, if splice { BatchKind::Splice } else { BatchKind::Canvas })
     }
 
-    fn classify(job: &Job<'_>, comp: &Comp, plan: ExportPlan<'_>, previous: Option<u64>, frames: &[u64], splice: bool) -> Option<Self> {
+    fn classify(job: &Job<'_>, comp: &Comp, plan: ExportPlan<'_>, previous: Option<u64>, frames: &[u64], kind: BatchKind) -> Option<Self> {
         if frames.is_empty() || frames.len() > MAX_FRAMES as usize || !job.output.format.is_movie() {
             return None;
         }
@@ -585,10 +615,11 @@ impl ExactBatch {
             if cancelled(job.options.stop) || comp.layers.iter().take(i).any(|l| l.id == layer.id) {
                 return None;
             }
-            if splice && soundtrack(job, layer) {
+            if kind == BatchKind::Splice && soundtrack(job, layer) {
                 continue;
             }
-            if !independent(layer) || !plain_properties(layer, true) {
+            let supported = if kind == BatchKind::Proxy { proxy_layer(comp, layer) } else { independent(layer) };
+            if !supported || !plain_properties(layer, true) {
                 return None;
             }
             let tint = match layer.source {
@@ -624,7 +655,7 @@ impl ExactBatch {
             }
             times.push(t);
         }
-        let hidden = visibility::hidden_positions(job, comp, &times)?;
+        let hidden = if kind == BatchKind::Proxy { vec![0; times.len()] } else { visibility::hidden_positions(job, comp, &times)? };
         let mut slots = vec![0; times.len()];
         let mut distinct = Vec::with_capacity(times.len());
         for (bit, layer, position, opacity, tint) in inputs {
@@ -651,7 +682,7 @@ impl ExactBatch {
                     // A fully hidden or zero-opacity layer cannot contribute
                     // its position. Keep activity, opacity and tint distinct.
                     let alpha = percent(opacity)?;
-                    let visible = covered & bit == 0 && alpha != 0.0f64.to_bits();
+                    let visible = kind == BatchKind::Proxy || (covered & bit == 0 && alpha != 0.0f64.to_bits());
                     Some((visible.then(|| p.map(f64::to_bits)), alpha, amount))
                 } else {
                     None
@@ -824,6 +855,18 @@ fn independent(layer: &Layer) -> bool {
 }
 
 fn independent_settings(layer: &Layer) -> bool {
+    layer.track_matte.is_none() && standalone_settings(layer)
+}
+
+// A matte can be sampled with its video switch off. Require its own
+// independently evaluated pose in the same tuple and refuse chains.
+fn proxy_layer(comp: &Comp, layer: &Layer) -> bool {
+    standalone_settings(layer)
+        && (layer.has_video() || comp.layers.iter().any(|l| l.track_matte.is_some_and(|m| m.layer == layer.id)))
+        && layer.track_matte.is_none_or(|m| m.layer != layer.id && comp.layer(m.layer).is_some_and(|source| source.track_matte.is_none()))
+}
+
+fn standalone_settings(layer: &Layer) -> bool {
     let sw = &layer.switches;
     !sw.solo
         && !sw.guide
@@ -835,7 +878,6 @@ fn independent_settings(layer: &Layer) -> bool {
         && sw.sampling == Sampling::Bilinear
         && !layer.is_3d()
         && layer.parent.is_none()
-        && layer.track_matte.is_none()
         && layer.auto_orient == AutoOrient::Off
         && layer.blend_mode == WarpOpts::default().mode
         && !layer.preserve_transparency

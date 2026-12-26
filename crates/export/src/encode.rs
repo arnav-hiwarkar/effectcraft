@@ -1733,6 +1733,12 @@ async fn movie_attempt<'a>(
     let held = crate::pipeline::Held::new();
     let batch_frames = async |ks: Vec<u64>| {
         #[cfg(not(target_arch = "wasm32"))]
+        if let Some(cycle) = &job.frontier_cycle
+            && let Some(batch) = cycle.batch(job, &ks, (channels, w, h), input).await
+        {
+            return batch;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         let cache = job.frontier_pictures.as_ref().filter(|p| p.accepts(input, (w, h)));
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(pictures) = cache {

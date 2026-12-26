@@ -103,7 +103,8 @@ impl Run<'_> {
         loop {
             let Level { index, pass, destination, samples } = levels.remove(0);
             let started = self.start.elapsed();
-            let receipt = self.export(index, pass, &destination, None, None, None).await?;
+            let sharing = (!levels.is_empty()).then_some(super::Sharing::Proxy);
+            let receipt = self.export(index, pass, &destination, None, sharing, None).await?;
             let cost = receipt.elapsed.saturating_sub(started);
             let delivered = levels.is_empty();
             self.record(receipt, published, delivered)?;

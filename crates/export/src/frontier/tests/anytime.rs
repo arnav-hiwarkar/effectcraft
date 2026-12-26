@@ -134,7 +134,7 @@ fn preflight_checks_even_the_names_a_large_budget_would_skip() {
 
 #[test]
 fn late_link_does_not_displace_the_movie_available_at_the_deadline() {
-    let receipt = |index, elapsed| Publication { index, elapsed, report: Report::default(), shared_frames: 0, observations: Vec::new() };
+    let receipt = |index, elapsed| Publication { index, elapsed, report: Report::default(), shared_frames: 0, cycle_frames: 0, observations: Vec::new() };
     let published = vec![receipt(0, WINDOW / 2), receipt(1, WINDOW)];
     let outcome = Outcome { status: Status::Deadline, delivery_index: 1, published, elapsed: WINDOW, deadline_missed: true };
     assert!(outcome.available_before(WINDOW / 2).is_none());
