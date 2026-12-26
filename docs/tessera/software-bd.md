@@ -218,20 +218,37 @@ sequences at one sweep point, especially for UHD.
   BT.709 to sRGB conversion on both sides. Average the signed frame
   scores. Neither perceptual metric substitutes for the chroma checks.
 
+The line `spatial PNG pairs scored M/N` counts actual SSIMULACRA2 calls
+for N displayed frames. During the PSNR read, the tool compares adjacent
+reference **and** decoded I420 frames byte for byte. An exact pair shares
+its per-plane squared errors and its spatial score with the preceding
+pair. The score still contributes once per displayed frame, in order.
+Only the PNG branches skip duplicates. VMAF always sees the full timeline,
+including changes on either side of a hold. Keep both files immutable
+throughout the measurement, including the second read by FFmpeg.
+
+Two alternating pairs take at most 48 MiB before FFmpeg starts. Larger
+frames or allocation refusal use the ordinary streaming scan. After 32
+separate holds the tool emits all further runs individually to bound the
+filter expression. Budget for the full PNG sequences on moving footage.
+The count measures work avoided in offline scoring, not export throughput.
+
 The report prints the five scores per point, then the shared interval
 and BD-rate per scene and metric. Use raw quality axes and the same
 overlap and monotonicity requirements as above. **KILL** (2) flags any
 positive BD-rate beyond 1e-10 in mean log ratio, even if other scenes
 win. **HOLD** (1) covers local rate penalties, insufficient evidence,
-tool failures or invalid input. **PASS** (0) needs complete coverage with no regression. Check
-temporal outliers separately before promoting a route.
+tool failures or invalid input. **PASS** (0) needs complete coverage with
+no regression. Check temporal outliers separately before promoting a route.
 
 For a live reference check, build the binary with `cargo build --manifest-path
 helpers/software/Cargo.toml --bin software-bd`, then run
-`python3 helpers/software/tests/quality_reference.py`. It generates three
-small frames and compares the point against direct PSNR arithmetic,
-libvmaf JSON and separate per-frame SSIMULACRA2 calls. The incomplete
-single-point experiment must hold.
+`python3 helpers/software/tests/quality_reference.py`. It compares the
+original three-frame signal and a 30-frame sequence with a one-frame
+change between two holds against direct PSNR arithmetic, libvmaf JSON
+and separate SSIMULACRA2 calls for every frame. The second sequence
+must use only three spatial pairs and retain all 30 temporal scores.
+Each incomplete single-point experiment must hold.
 
 ## Pinned all-intra HEVC proxies
 
