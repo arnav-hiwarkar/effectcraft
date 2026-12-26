@@ -338,7 +338,7 @@ impl Job {
             // No movie input exists. Validate the trailing preroll and exit
             // without reserving or writing any exchange output.
             let drain = job.encoder.close_input(by).and_then(|()| job.deliver(file, Region { offset: 0, len: 0 }, 0, by));
-            drain.map_err(|error| job.encoder.probe_error(error))?;
+            drain.map_err(|error| job.encoder.probe_error(error, by))?;
             job.encoder.finish(by)?;
             // No movie input or retained surface has touched this picture.
             // Frame zero restores all luma. UV and P010 padding stay neutral.
@@ -408,7 +408,7 @@ impl Job {
                 Ok(())
             },
         );
-        result.map_err(|error| encoder.probe_error(error))?;
+        result.map_err(|error| encoder.probe_error(error, by))?;
         if reorder && !order.saw_b {
             return Err(invalid("no reordered B picture in the live probe"));
         }
@@ -416,7 +416,7 @@ impl Job {
         if install.api == "mf" {
             mf::verify(install.program.command(), &plan, annex_b, install.mf_compact, by)?;
         }
-        encoder.active()?;
+        encoder.active(by)?;
         Ok((Self { plan, end, encoder, headers, picture, cqp_probe, sent: 0, received, preroll, reorder, order, bytes: 0 }, trace))
     }
 

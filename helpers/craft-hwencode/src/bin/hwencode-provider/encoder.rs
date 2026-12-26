@@ -10,9 +10,9 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -354,6 +354,32 @@ pub(super) struct Encoder {
     input: Option<SyncSender<Vec<u8>>>,
     written: Receiver<Output<Vec<u8>>>,
     output: Receiver<Output<Packet>>,
+    terminal: Arc<ReaderEnd>,
+}
+
+// Publish a terminal observation before queueing it behind any valid
+// delayed packets. The FIFO remains the sole owner of every packet.
+// EOF is expected during drain, so only probe code consults this signal.
+#[derive(Default)]
+struct ReaderEnd(OnceLock<io::Error>);
+
+impl ReaderEnd {
+    fn observe(&self, next: &Output<Packet>) -> bool {
+        let error = match next {
+            Ok(Some(_)) => return false,
+            Ok(None) => io::Error::new(io::ErrorKind::UnexpectedEof, "encoder closed its probe output"),
+            Err(error) => io::Error::new(error.kind(), error.to_string()),
+        };
+        let _ = self.0.set(error);
+        true
+    }
+
+    fn check(&self) -> Result<()> {
+        match self.0.get() {
+            Some(error) => Err(io::Error::new(error.kind(), error.to_string())),
+            None => Ok(()),
+        }
+    }
 }
 
 fn receive<T>(rx: &Receiver<Output<T>>, by: Instant) -> Output<T> {
@@ -369,6 +395,7 @@ fn receive<T>(rx: &Receiver<Output<T>>, by: Instant) -> Output<T> {
 fn probe_write(
     written: &Receiver<Output<Vec<u8>>>,
     output: &Receiver<Output<Packet>>,
+    terminal: &ReaderEnd,
     by: Instant,
     pending: &mut std::ops::Range<u64>,
     mut check: impl FnMut(u64, Packet) -> Result<()>,
@@ -384,8 +411,9 @@ fn probe_write(
             check(pending.start, packet)?;
             pending.start += 1;
         }
-        // Recheck packets queued during the write before sending another
-        // picture. Leave all later packets in order for movie delivery.
+        // Keep watching for a parser failure or EOF even after the last
+        // required IDR, without removing any of the unverified tail.
+        terminal.check()?;
         if let Some(bytes) = picture {
             return Ok(bytes);
         }
@@ -393,9 +421,8 @@ fn probe_write(
         if left.is_zero() {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "encoder probe stalled"));
         }
-        let wait = if pending.is_empty() { left } else { left.min(Duration::from_millis(10)) };
-        match written.recv_timeout(wait) {
-            Ok(ack) => picture = Some(ack?.ok_or_else(|| invalid("picture pipe closed early"))?),
+        match written.recv_timeout(left.min(Duration::from_millis(10))) {
+            Ok(ack) => picture = Some(ack?.ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "picture pipe closed early"))?),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "picture writer stopped")),
         }
@@ -443,6 +470,8 @@ impl Encoder {
         })?;
         let reorder = install.reorder;
         let (size, rate, codec) = ([p.width, p.height], p.rate, p.codec_name());
+        let terminal = Arc::new(ReaderEnd::default());
+        let reader = terminal.clone();
         thread::Builder::new().spawn(move || {
             let mut stream = Packets::new(BufReader::new(stderr), stdout, reorder);
             let mut count = 0;
@@ -455,29 +484,44 @@ impl Encoder {
                         next = Err(invalid("unrequested encoder packet"));
                     }
                 }
-                let end = !matches!(next, Ok(Some(_)));
+                let end = reader.observe(&next);
                 if send.send(next).is_err() || end {
                     break;
                 }
             }
         })?;
-        Ok(Self { child, input: Some(input), written, output })
+        Ok(Self { child, input: Some(input), written, output, terminal })
     }
 
     // Check before Guard kills the process. A pipe failure alone does not
     // prove that the encoder crashed, and our own cleanup must never count.
-    pub fn probe_error(&mut self, error: io::Error) -> io::Error {
-        match self.child.0.try_wait() {
-            Ok(Some(status)) => exit_error(status, error),
-            _ => error,
+    pub fn probe_error(&mut self, error: io::Error, by: Instant) -> io::Error {
+        // A closed pipe can precede the process becoming waitable. Spend
+        // only a small part of the existing deadline resolving that race.
+        // A normal EOF during intentional drain is not a probe failure.
+        let lost = matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof);
+        let until = by.min(Instant::now() + Duration::from_millis(10));
+        let mut delay = Duration::from_micros(100);
+        loop {
+            match self.child.0.try_wait() {
+                Ok(Some(status)) => return exit_error(status, error),
+                Ok(None) if lost => {}
+                _ => return error,
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return error;
+            }
+            thread::sleep(delay.min(left));
+            delay = (delay * 2).min(Duration::from_millis(2));
         }
     }
 
-    pub fn active(&mut self) -> Result<()> {
+    pub fn active(&mut self, by: Instant) -> Result<()> {
         if let Some(status) = self.child.0.try_wait()? {
             return Err(exit_error(status, io::Error::new(io::ErrorKind::UnexpectedEof, "encoder exited during probe")));
         }
-        Ok(())
+        self.terminal.check().map_err(|error| self.probe_error(error, by))
     }
 
     fn submit(&self, frame: Vec<u8>) -> Result<()> {
@@ -501,6 +545,7 @@ impl Encoder {
     ) -> Result<()> {
         let mut pending = 0..checks;
         for frame in 0..frames {
+            self.terminal.check()?;
             paint(picture, frame);
             // Time spent painting or on earlier trial sessions is not a
             // stalled pipe. Do not submit another frame after the deadline.
@@ -508,12 +553,12 @@ impl Encoder {
                 return Err(io::Error::new(io::ErrorKind::WouldBlock, "no probe time left"));
             }
             self.submit(std::mem::take(&mut picture.bytes))?;
-            picture.bytes = probe_write(&self.written, &self.output, by, &mut pending, &mut check)?;
+            picture.bytes = probe_write(&self.written, &self.output, &self.terminal, by, &mut pending, &mut check)?;
         }
         for index in pending {
             check(index, self.packet(by)?)?;
         }
-        Ok(())
+        self.terminal.check()
     }
 
     pub fn packet(&self, by: Instant) -> Result<Packet> {
@@ -563,7 +608,7 @@ mod tests {
         reader.send(Ok(Some(Packet { bytes: vec![1], pts: 0, dts: 0 }))).unwrap();
         let mut pending = 0..3;
         let by = Instant::now() + Duration::from_secs(1);
-        let error = probe_write(&written, &output, by, &mut pending, |_, _| Err(invalid("not an IDR"))).unwrap_err();
+        let error = probe_write(&written, &output, &ReaderEnd::default(), by, &mut pending, |_, _| Err(invalid("not an IDR"))).unwrap_err();
         assert_eq!(error.to_string(), "not an IDR");
     }
 
@@ -579,7 +624,7 @@ mod tests {
                 reader.send(Ok(Some(Packet { bytes: vec![1], pts, dts: pts }))).unwrap();
             }
             writer.send(Ok(Some(vec![4, 5]))).unwrap();
-            let returned = probe_write(&written, &output, by, &mut pending, |index, packet| {
+            let returned = probe_write(&written, &output, &ReaderEnd::default(), by, &mut pending, |index, packet| {
                 seen.push((index, packet.pts));
                 Ok(())
             })
