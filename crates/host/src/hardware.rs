@@ -70,6 +70,7 @@ enum RatePolicy {
 pub struct VideoAdapter {
     probe: bool,
     mf_compact: bool,
+    mf_hold: bool,
     provider: Option<VideoProvider>,
     command: Box<dyn Fn() -> Command + Send + Sync>,
     intel: Option<intel::Trial>,
@@ -96,6 +97,7 @@ impl VideoAdapter {
         Self {
             probe: false,
             mf_compact: false,
+            mf_hold: false,
             provider: None,
             command: Box::new(command),
             intel: None,
@@ -190,18 +192,19 @@ impl std::str::FromStr for VideoAdapter {
     fn from_str(spec: &str) -> Result<Self, String> {
         let (api, path) = spec.split_once('=').ok_or("expected API=ABSOLUTE_PATH for the video helper")?;
         if let Some(name) = api.strip_suffix("-probe") {
-            let mf_compact = name.eq_ignore_ascii_case("mf-compact");
+            let mf_hold = name.eq_ignore_ascii_case("mf-hold");
+            let mf_compact = mf_hold || name.eq_ignore_ascii_case("mf-compact");
             let provider = if mf_compact {
                 VideoProvider::MediaFoundation
             } else if name.eq_ignore_ascii_case("vt") {
                 VideoProvider::VideoToolbox
             } else {
-                VideoProvider::advertised(name).ok_or("expected vt, nvenc, amf, qsv, vaapi, mf or mf-compact for a live video probe")?
+                VideoProvider::advertised(name).ok_or("expected vt, nvenc, amf, qsv, vaapi, mf, mf-compact or mf-hold for a live video probe")?
             };
             if provider == VideoProvider::MediaFoundation && !cfg!(windows) {
                 return Err("MF probes require Windows".into());
             }
-            return Ok(Self { probe: true, mf_compact, ..Self::at(provider, path.into())? });
+            return Ok(Self { probe: true, mf_compact, mf_hold, ..Self::at(provider, path.into())? });
         }
         if api.eq_ignore_ascii_case("vt-rate-v1") {
             return Self::calibrated_vt(path);
@@ -325,6 +328,15 @@ impl HardwareVideo for VideoHelperEncoder {
     }
 
     fn open<'a>(&'a self, r: &HardwareRequest, stop: Option<&'a AtomicBool>) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+        self.open_with_hold_hint(r, stop, &|_| false)
+    }
+
+    fn open_with_hold_hint<'a>(
+        &'a self,
+        r: &HardwareRequest,
+        stop: Option<&'a AtomicBool>,
+        one_picture: &dyn Fn(Duration) -> bool,
+    ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         running(stop)?;
         if self.vt_quality_permille.is_some_and(|q| !(1..=1000).contains(&q)) {
             return Err(HardwareRefusal::Declined("VT quality must be from 1 to 1000".into()));
@@ -350,6 +362,21 @@ impl HardwareVideo for VideoHelperEncoder {
                 break;
             }
             let by = now + budget;
+            if adapter.mf_hold {
+                if r.bit_depth != 8 || r.quality.is_some() || !matches!(r.codec, HardwareCodec::H264 | HardwareCodec::Hevc) || !(2..=600).contains(&r.frames) {
+                    declined.push("MF hold requires 2 to 600 8-bit H.264 or HEVC bitrate frames".into());
+                    continue;
+                }
+                if !one_picture(by.saturating_duration_since(Instant::now())) {
+                    declined.push("MF hold could not establish one static CPU picture".into());
+                    continue;
+                }
+                running(stop)?;
+                if Instant::now() >= by {
+                    declined.push("MF hold preflight timed out".into());
+                    continue;
+                }
+            }
             let earlier = if declined.is_empty() { String::new() } else { format!(", earlier attempts declined ({})", declined.join(", ")) };
             let result = self.try_any(adapter, r, by, stop, &earlier);
             running(stop)?;
@@ -394,6 +421,9 @@ impl VideoHelperEncoder {
             job.description.push_str(", helper verified D3D11VA NV12 round trip");
             if adapter.mf_compact {
                 job.description.push_str(", four probe inputs with looped black padding and scaled marker readback");
+            }
+            if adapter.mf_hold {
+                job.description.push_str(&format!(", one raw movie input requested for {} matching frames", r.frames));
             }
         }
         job.description.push_str(earlier);
@@ -457,7 +487,9 @@ impl VideoHelperEncoder {
         if let Some(trial) = adapter.intel {
             command.arg(trial.argument());
         }
-        if adapter.mf_compact {
+        if adapter.mf_hold {
+            command.arg(format!("--mf-hold={}", r.frames));
+        } else if adapter.mf_compact {
             command.arg("--mf-compact");
         }
         if let Some(mode) = &adapter.mode {
@@ -549,7 +581,9 @@ impl VideoHelperEncoder {
                     }
                     format!("{} (device #{}, {mode} requested, three probe packets checked, bytes may change)", provider.name(), index + 1)
                 } else if adapter.probe {
-                    let evidence = if adapter.mf_compact {
+                    let evidence = if adapter.mf_hold {
+                        opened.confirmed_held_mf(&params, r.frames)
+                    } else if adapter.mf_compact {
                         opened.confirmed_compact_mf(&params)
                     } else {
                         opened.confirmed_probe(provider.name(), &params, r.bit_depth)

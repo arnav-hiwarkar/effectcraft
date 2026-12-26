@@ -1170,6 +1170,19 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// A bounded preflight hint for an encoder that independently checks
+    /// the final packed pixels. Stop as soon as one sample is uncertain.
+    pub(crate) fn one_movie_picture(&self, frames: u64, budget: std::time::Duration) -> bool {
+        let start = Instant::now();
+        let ready = || self.can_hold() && start.elapsed() < budget;
+        if !(2..=600).contains(&frames) || self.choice().is_none_or(|c| c.renderer != crate::JobRenderer::Cpu) || !ready() {
+            return false;
+        }
+        let Some(comp) = self.comp() else { return false };
+        let Some(key) = self.held_key(comp, 0) else { return false };
+        (1..frames).all(|i| ready() && self.held_key(comp, i) == Some(key)) && ready()
+    }
+
     /// The runs of consecutive frames of `ks` that show one picture, with its key.
     pub fn runs(&self, comp: &Comp, ks: &[u64]) -> Vec<(Option<u64>, Vec<u64>)> {
         use rayon::prelude::*;
@@ -5166,6 +5179,11 @@ mod tests {
             cx
         };
         let cx = settled(crate::JobRenderer::Cpu);
+        // The first and last keys agree across this pulse. Preflight must
+        // also inspect the intervening frames before offering a movie hold.
+        assert!(cx.one_movie_picture(4, std::time::Duration::MAX));
+        assert!(!cx.one_movie_picture(7, std::time::Duration::MAX));
+        assert!(!cx.one_movie_picture(4, std::time::Duration::ZERO));
         let comp = cx.comp().unwrap();
         let size = (Channels::Rgb, comp.width, comp.height);
         let to = Yuv420::default();
