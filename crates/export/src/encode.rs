@@ -318,7 +318,7 @@ impl crate::pipeline::Picture for Pixels {
 /// observe samples in MP4 write order, never in parallel GOP completion order.
 pub(crate) trait Av1Muxes: Send {
     fn open(&mut self, job: &Cx, av1c: &[u8]);
-    fn sample(&mut self, job: &Cx, packet: &Packet, window: &crate::admission::Window<'_>);
+    fn sample(&mut self, job: &Cx, packet: WriteSample<'_>, window: &crate::admission::Window<'_>);
 }
 
 pub(crate) trait VideoEncoder: Send {
@@ -1729,27 +1729,38 @@ async fn movie_attempt<'a>(
     {
         outputs.open(job, &private);
     }
-    // `taken`: the frames given to the encoder by then ([`Stream::add`]).
-    let mut write_video =
-        |audio: &mut MovieAudio, mux: &mut Writer, ps: &[Packet], taken: u64, recording: &mut Option<period_packets::PeriodPackets>| -> Result<()> {
-            audio.drain(job, mux)?;
-            job.timed(Stage::Write, || {
-                for p in ps {
-                    if let Some(stream) = &stream {
-                        stream.add(&p.data, None, p.key, p.cto, taken);
-                    }
-                    mux.write_sample(vt, WriteSample { data: &p.data, duration: rate.den as u32, composition_offset: p.cto, is_sync: p.key })
-                        .map_err(mux_err)?;
-                    if let Some(outputs) = companions.as_deref_mut() {
-                        outputs.sample(job, p, &window);
-                    }
-                }
-                if let Some(store) = recording {
-                    store.capture(ps);
+    // Both paths must feed the same successful MP4 samples to WebM. Only
+    // packets from the encoder can extend the history or period capture.
+    enum Video<'a> {
+        Encoded(&'a [Packet], u64), // frames taken so far (Stream::add)
+        Cached(WriteSample<'a>),
+    }
+    let mut write_video = |audio: &mut MovieAudio, mux: &mut Writer, video: Video<'_>, recording: &mut Option<period_packets::PeriodPackets>| -> Result<()> {
+        audio.drain(job, mux)?;
+        job.timed(Stage::Write, || {
+            let mut emit = |sample: WriteSample<'_>| -> Result<()> {
+                mux.write_sample(vt, sample).map_err(mux_err)?;
+                if let Some(outputs) = companions.as_deref_mut() {
+                    outputs.sample(job, sample, &window);
                 }
                 Ok(())
-            })
-        };
+            };
+            let (ps, taken) = match video {
+                Video::Cached(sample) => return emit(sample),
+                Video::Encoded(ps, taken) => (ps, taken),
+            };
+            for p in ps {
+                if let Some(stream) = &stream {
+                    stream.add(&p.data, None, p.key, p.cto, taken);
+                }
+                emit(WriteSample { data: &p.data, duration: rate.den as u32, composition_offset: p.cto, is_sync: p.key })?;
+            }
+            if let Some(store) = recording {
+                store.capture(ps);
+            }
+            Ok(())
+        })
+    };
     // The sound up to each boundary not yet reached by `end`.
     let mut heard = 0;
     let mut audio_after = |audio: &mut MovieAudio, mux: &mut Writer, end: u64, cursor: &mut i64| -> Result<()> {
@@ -1761,7 +1772,7 @@ async fn movie_attempt<'a>(
         Ok(())
     };
     for ps in pending.iter().flat_map(PacketRun::samples) {
-        write_video(&mut audio, &mut mux, ps, first_end, &mut capture)?;
+        write_video(&mut audio, &mut mux, Video::Encoded(ps, first_end), &mut capture)?;
     }
     reuse = reuse.zip(seed).and_then(|(slot, rgba)| {
         let packet = pending.pop()?.into_last()?;
@@ -1774,7 +1785,7 @@ async fn movie_attempt<'a>(
     loop {
         if runs.ended(i) {
             let tail = job.timed(Stage::Encode, || gops.first().flush())?;
-            write_video(&mut audio, &mut mux, &tail, if i == total { u64::MAX } else { i + 1 }, &mut capture)?;
+            write_video(&mut audio, &mut mux, Video::Encoded(&tail, if i == total { u64::MAX } else { i + 1 }), &mut capture)?;
             if let Some(stream) = &stream {
                 stream.finish();
             }
@@ -1787,7 +1798,7 @@ async fn movie_attempt<'a>(
             // immediately and has no delayed samples to drain at an intermediate seam.
             fresh_end = replay_groups(job, &mut i, total, &mut capture, |packet, taken| {
                 // A replay never enters the capture dictionary a second time.
-                write_video(&mut audio, &mut mux, std::slice::from_ref(packet), taken, &mut None)?;
+                write_video(&mut audio, &mut mux, Video::Encoded(std::slice::from_ref(packet), taken), &mut None)?;
                 job.wrote_replay(1);
                 audio_after(&mut audio, &mut mux, taken, &mut cursor)?;
                 st.advance(1)
@@ -1813,11 +1824,8 @@ async fn movie_attempt<'a>(
                 // last in a shorter output need not be last in this one.)
                 let taken = if p.after == u32::MAX { end } else { (start + u64::from(p.after)).saturating_sub(1) };
                 audio_after(&mut audio, &mut mux, taken.min(total), &mut cursor)?;
-                audio.drain(job, &mut mux)?;
-                job.timed(Stage::Write, || {
-                    let sample = WriteSample { data: &p.data, duration: rate.den as u32, composition_offset: p.offset, is_sync: p.key };
-                    mux.write_sample(vt, sample).map_err(mux_err)
-                })?;
+                let sample = WriteSample { data: &p.data, duration: rate.den as u32, composition_offset: p.offset, is_sync: p.key };
+                write_video(&mut audio, &mut mux, Video::Cached(sample), &mut None)?;
                 // A complete cached stream may be much longer than a GOP.
                 let written = index + 1;
                 if written - advanced == 64 && i + written < end {
@@ -1840,7 +1848,7 @@ async fn movie_attempt<'a>(
         if gops.parallel() {
             let packets = gops.batch(job, i..end, render, cq, |n| st.advance(n)).await?;
             for ps in packets {
-                write_video(&mut audio, &mut mux, &ps, end, &mut capture)?;
+                write_video(&mut audio, &mut mux, Video::Encoded(&ps, end), &mut capture)?;
             }
             audio_after(&mut audio, &mut mux, end, &mut cursor)?;
         } else if ready.is_empty()
@@ -1863,7 +1871,7 @@ async fn movie_attempt<'a>(
                         }
                         let packets = job.timed(Stage::Encode, || priors::submit_shared(producer.as_ref(), gops.first().as_mut(), &picture, k))?;
                         next += 1;
-                        write_video(&mut audio, &mut mux, &packets, next, &mut capture)?;
+                        write_video(&mut audio, &mut mux, Video::Encoded(&packets, next), &mut capture)?;
                     }
                     Ok(next)
                 })
@@ -1886,11 +1894,11 @@ async fn movie_attempt<'a>(
                 .beside(beside, next_frames((end..next_end).collect()), || -> Result<()> {
                     if reuse.is_some() {
                         encode_reusing(job, producer.as_ref(), gops.first().as_mut(), &mut reuse, frames, i, |ps| {
-                            write_video(&mut audio, &mut mux, ps, end, &mut capture)
+                            write_video(&mut audio, &mut mux, Video::Encoded(ps, end), &mut capture)
                         })?;
                     } else {
                         repeats.encode(gops.encoders(), &frames, i, cap, encoded, |run| {
-                            run.samples().try_for_each(|ps| write_video(&mut audio, &mut mux, ps, end, &mut capture))
+                            run.samples().try_for_each(|ps| write_video(&mut audio, &mut mux, Video::Encoded(ps, end), &mut capture))
                         })?;
                     }
                     audio_after(&mut audio, &mut mux, end, &mut cursor)
