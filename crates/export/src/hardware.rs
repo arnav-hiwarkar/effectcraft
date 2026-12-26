@@ -120,6 +120,35 @@ impl HardwareRequest {
         obu::configuration(key_sample, self, false).map(|c| c.to_bytes())
     }
 
+    /// Check all trial pictures against the requested aperture before opening
+    /// the live pipe. Only explicitly scaled recipes supply a denominator.
+    /// Returns the MP4 configuration and the horizontal coding grid width.
+    pub fn av1_trial<'a>(
+        &self,
+        mut samples: impl Iterator<Item = &'a [u8]>,
+        grain: bool,
+        fixed_denom: Option<u8>,
+    ) -> std::result::Result<(Vec<u8>, u32), String> {
+        let first = samples.next().ok_or("missing AV1 trial")?;
+        if !obu::picture(first)? {
+            return Err("expected an AV1 trial starting with a key".into());
+        }
+        let denom = match fixed_denom {
+            None => 8,
+            Some(d @ 9..=16) => d,
+            Some(_) => return Err("expected a fixed AV1 denominator in 9..16".into()),
+        };
+        let c = obu::configured(first, self, grain, denom)?;
+        let geometry = obu::geometry::Geometry::new(&c.config_obus, (self.width, self.height), denom)?;
+        geometry.sample(first)?;
+        for sample in samples {
+            obu::picture(sample)?;
+            obu::validate(&c.config_obus, sample)?;
+            geometry.sample(sample)?;
+        }
+        Ok((c.to_bytes(), obu::geometry::coded_width(self.width, denom)?))
+    }
+
     /// For an explicitly selected software denoise and synthesis trial only.
     /// Require the sequence flag. Individual frames may still omit grain.
     pub fn av1_grain_configuration(&self, key_sample: &[u8]) -> std::result::Result<Vec<u8>, String> {
@@ -183,7 +212,7 @@ impl HardwareRequest {
         if grain && (self.codec != HardwareCodec::Av1 || reorder != 0) {
             return Err("film grain requires a low-delay AV1 stream".into());
         }
-        sample_entry(config, self, grain)
+        sample_entry(config, self, grain, 8)
     }
 }
 
@@ -205,6 +234,11 @@ pub enum HardwareRefusal {
 }
 
 pub trait HardwareVideo: Send + Sync {
+    /// Only planar AV1 adapters with independent ceil-sized chroma strides.
+    fn accepts_odd_av1(&self) -> bool {
+        false
+    }
+
     /// Permit strict file exports to retain and reuse whole built-in bitrate
     /// streams after open declines. An accepted session stays isolated.
     fn fallback_history(&self) -> bool {
@@ -257,6 +291,10 @@ pub trait HardwareJob: Send {
     /// Never infer this permission from the encoder's bytes.
     fn av1_film_grain(&self) -> bool {
         false
+    }
+    /// Explicit fixed horizontal AV1 coding scale, never inferred from output.
+    fn av1_superres_denom(&self) -> Option<u8> {
+        None
     }
     /// A provider-specific scale label and a confirmed control value in thousandths.
     /// This is a requested control, not a measure of reconstructed quality.
@@ -419,7 +457,9 @@ fn request(cx: &Cx, w: u32, h: u32, rate: FrameRate, codes: Codes) -> std::resul
     if codes != (Codes { primaries: 1, transfer: 1, matrix: 1 }) {
         return Err("hardware encoding is for Rec. 709 colour only".into());
     }
-    if w == 0 || h == 0 || !w.is_multiple_of(2) || !h.is_multiple_of(2) || w > u32::from(u16::MAX) || h > u32::from(u16::MAX) {
+    let odd = !w.is_multiple_of(2) || !h.is_multiple_of(2);
+    let supported = codec == HardwareCodec::Av1 && cx.job.options.hardware.is_some_and(|hook| hook.accepts_odd_av1());
+    if w == 0 || h == 0 || (odd && !supported) || w > u32::from(u16::MAX) || h > u32::from(u16::MAX) {
         return Err(format!("hardware encoding cannot take a {w}×{h} picture"));
     }
     let (Ok(num), Ok(den)) = (u32::try_from(rate.num), u32::try_from(rate.den)) else {
@@ -449,6 +489,7 @@ pub(crate) struct InputTraffic {
     patch_saved: AtomicU64,
     expected: u64,
     pixels: u64,
+    samples: u64,
     depth: u8,
     direct: bool,
     output: OnceLock<String>,
@@ -458,7 +499,9 @@ pub(crate) struct InputTraffic {
 
 impl InputTraffic {
     fn new(r: &HardwareRequest, direct: bool, render: BitDepth) -> Self {
-        Self { expected: r.frames, pixels: u64::from(r.width) * u64::from(r.height), depth: r.bit_depth, direct, render, ..Self::default() }
+        let pixels = u64::from(r.width) * u64::from(r.height);
+        let samples = pixels + 2 * u64::from(r.width.div_ceil(2)) * u64::from(r.height.div_ceil(2));
+        Self { expected: r.frames, pixels, samples, depth: r.bit_depth, direct, render, ..Self::default() }
     }
 
     fn summary(&self) -> String {
@@ -468,18 +511,18 @@ impl InputTraffic {
         let repeated = self.repeated.load(Ordering::Relaxed);
         let saved = self.patch_saved.load(Ordering::Relaxed);
         let accepted = u128::from(planar) + u128::from(surface);
-        let (layout, bpp, bytes) =
-            if self.depth == 10 { ("P010LE", "3", u128::from(self.pixels) * 3) } else { ("NV12", "1.5", u128::from(self.pixels) * 3 / 2) };
+        let (layout, bpp, bytes) = if self.depth == 10 { ("P010LE", "3", u128::from(self.samples) * 2) } else { ("NV12", "1.5", u128::from(self.samples)) };
+        let density = if self.samples * 2 == self.pixels * 3 { format!("{bpp} B/px") } else { "ceil-sized chroma".into() };
         let offered = if self.direct { "planar or semiplanar" } else { "planar" };
         let source = if self.depth == 10 && self.render == BitDepth::Bpc8 { "8 bpc render, byte-derived 10-bit codes" } else { self.render.label() };
         let transferred = (accepted * bytes).saturating_sub(u128::from(saved));
         let density = if saved == 0 {
-            bpp.to_owned()
+            density
         } else {
-            format!("{:.3}", transferred as f64 / (accepted * u128::from(self.pixels)) as f64)
+            format!("{:.3} B/px", transferred as f64 / (accepted * u128::from(self.pixels)) as f64)
         };
         let mut summary = format!(
-            "planned {} frames at {} bits ({offered}, source {source}), submitted {planar} planar and {surface} {layout}, {transferred} input bytes ({density} B/px)",
+            "planned {} frames at {} bits ({offered}, source {source}), submitted {planar} planar and {surface} {layout}, {transferred} input bytes ({density})",
             self.expected,
             self.depth
         );
@@ -531,7 +574,8 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
         // separately bounds packet and drain space. Driver memory is external.
         #[cfg(not(target_arch = "wasm32"))]
         let grant = if crate::resources::enabled() {
-            let bytes = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(if request.bit_depth == 10 { 6 } else { 3 }));
+            let samples = u64::from(w) * u64::from(h) + 2 * u64::from(w.div_ceil(2)) * u64::from(h.div_ceil(2));
+            let bytes = usize::try_from(samples * if request.bit_depth == 10 { 4 } else { 2 }).ok();
             let reserved = bytes.and_then(|n| crate::resources::try_acquire(1, n, 1));
             Some(reserved.ok_or_else(|| HardwareRefusal::Declined("hardware session or exchange budget unavailable".into()))?)
         } else {
@@ -621,7 +665,15 @@ impl<'a> Hardware<'a> {
             job.reject(why);
             return Err(why.into());
         }
-        let (mut entry, headers) = match r.configuration(job.codec_config(), reorder, grain) {
+        let config = match job.av1_superres_denom() {
+            Some(d @ 9..=16) if !job.uses_hardware_api() && !job.accepts_surface() && r.codec == HardwareCodec::Av1 && reorder == 0 && !grain => {
+                sample_entry(job.codec_config(), r, false, d)
+            }
+            Some(_) => Err("fixed AV1 super-resolution requires a low-delay planar software recipe".into()),
+            None if !r.width.is_multiple_of(2) || !r.height.is_multiple_of(2) => Err("odd input requires the planar super-resolution recipe".into()),
+            None => r.configuration(job.codec_config(), reorder, grain),
+        };
+        let (mut entry, headers) = match config {
             Ok(entry) => entry,
             Err(e) => {
                 let why = format!("the hardware encoder's codec configuration is not usable: {e}");
@@ -921,19 +973,20 @@ impl VideoEncoder for Hardware<'_> {
 }
 
 /// The sample entry of a configuration that shows the picture asked for.
-fn sample_entry(config: &[u8], r: &HardwareRequest, grain: bool) -> std::result::Result<(SampleEntry, Headers), String> {
+fn sample_entry(config: &[u8], r: &HardwareRequest, grain: bool, denom: u8) -> std::result::Result<(SampleEntry, Headers), String> {
     if !matches!((r.codec, r.bit_depth), (_, 8) | (HardwareCodec::Hevc | HardwareCodec::Av1, 10)) {
         return Err("unsupported hardware profile depth".into());
     }
     if r.codec == HardwareCodec::Av1 {
         let c = Av1Config::parse(config).map_err(|e| e.to_string())?;
-        let own = obu::configuration(&c.config_obus, r, grain)?;
+        let own = obu::configured(&c.config_obus, r, grain, denom)?;
         if c != own {
             return Err("av1C and its sequence header disagree".into());
         }
         let sequence = c.config_obus.clone();
+        let geometry = obu::geometry::Geometry::new(&sequence, (r.width, r.height), denom)?;
         let entry = SampleEntry::video(FourCc(*b"av01"), CodecConfig::Av1(c), r.width as u16, r.height as u16);
-        return Ok((entry, Headers::Av1 { sequence }));
+        return Ok((entry, Headers::Av1 { sequence, geometry }));
     }
     if config.first() != Some(&1) {
         return Err("unknown codec configuration version".into());

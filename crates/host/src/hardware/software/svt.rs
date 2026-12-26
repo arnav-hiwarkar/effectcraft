@@ -180,7 +180,7 @@ pub(super) fn open<'a>(
     if !av1_sample_is_key(sample).map_err(HardwareRefusal::Declined)? {
         return Err(declined(bad("expected an SVT probe key frame")));
     }
-    let config = r.av1_configuration(sample).map_err(HardwareRefusal::Declined)?;
+    let (config, _) = r.av1_trial(std::iter::once(sample), false, None).map_err(HardwareRefusal::Declined)?;
     let description = format!(
         "SVT-AV1 4.0.0 shared input (experimental, one probe frame), svt-shm-p{}@sha256:{}, parallelism {level}, {} kbps CBR requested{earlier}",
         preset as u32,
