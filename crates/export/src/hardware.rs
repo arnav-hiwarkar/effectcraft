@@ -11,6 +11,7 @@
 mod headers;
 mod hevc_order;
 mod obu;
+pub(crate) use obu::next as next_obu;
 
 pub use hevc_order::HevcOrder;
 
