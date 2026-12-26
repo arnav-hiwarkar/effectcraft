@@ -46,7 +46,7 @@ fn key(resolver: &Resolver) -> Key {
 }
 
 /// Whether reading `p` evaluates no expression. A separated Position reads its X, Y and Z.
-fn plain(l: &Layer, p: &Property) -> bool {
+pub(crate) fn plain(l: &Layer, p: &Property) -> bool {
     let axes = ["positionX", "positionY", "positionZ"];
     !p.has_expression()
         && (p.match_id != "position" || l.transform().is_none_or(|tr| axes.iter().all(|axis| tr.get(axis).is_none_or(|p| !p.has_expression()))))
@@ -87,8 +87,8 @@ pub fn answer(resolver: &Resolver, text: &str, now: Secs, frame: &mut Frame) {
             *t = now;
         }
         if !frame.memo.contains_key(req) && safe(resolver, req, now) {
-            let resp = resolver.resolve(req);
-            frame.memo.insert(req.clone(), Answer { resp, asked: false, foreseen: true });
+            let (resp, keys) = resolver.for_frame(req);
+            frame.memo.insert(req.clone(), Answer { resp, keys, asked: false, foreseen: true });
         }
     }
     asked.now = now;

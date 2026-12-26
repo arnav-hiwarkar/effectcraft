@@ -63,6 +63,23 @@ pub struct FxStep<'x> {
 /// commands are with the device, so the caller can start another frame before it waits for this one.
 pub struct Pending420<'a, T = Frame420>(Box<dyn FnOnce() -> Option<T> + Send + 'a>);
 
+/// Ten-bit output can take either byte or floating-point RGB. Only the former
+/// has an RGB quantisation step that can be dithered.
+#[derive(Clone, Copy)]
+pub enum Conversion420 {
+    Rgb8(Yuv420),
+    Main10,
+}
+
+impl Conversion420 {
+    pub fn output(self) -> Yuv420 {
+        match self {
+            Self::Rgb8(to) => to,
+            Self::Main10 => effectcraft_raster::yuv::Codes420::Ten.into(),
+        }
+    }
+}
+
 /// Output-module filtering of a complete premultiplied render before surface packing.
 #[derive(Clone, Copy, Debug)]
 pub struct SurfaceResize {
@@ -155,6 +172,20 @@ pub trait Accelerator: Send + Sync {
     /// words (Y 64–940, U/V 64–960), within one code of the CPU float conversion. A backend
     /// supporting only the byte RGB route must decline, even if it can write ten-bit words.
     fn comp_frame_main10(&self, _r: &Renderer, _comp: ItemId, _t: Tick, _bg: [f32; 3]) -> Option<Pending420<'_>> {
+        None
+    }
+    /// Resize the premultiplied render before planar conversion. Preserve
+    /// the distinct byte and float rounding contracts above, even when both
+    /// produce ten-bit output. Decline unsupported filters or sizes.
+    fn comp_frame_resized_yuv420(
+        &self,
+        _r: &Renderer,
+        _comp: ItemId,
+        _t: Tick,
+        _bg: [f32; 3],
+        _conversion: Conversion420,
+        _resize: SurfaceResize,
+    ) -> Option<Pending420<'_>> {
         None
     }
     /// Like the corresponding planar operation, but return a completed
