@@ -360,7 +360,7 @@ impl Trial {
         let mut last_key = 0;
         for (i, packet) in packets.iter().enumerate() {
             let key = if request.provider.is_hevc() {
-                samples.convert(&packet.bytes)?.1
+                samples.convert_hevc(&packet.bytes)?.1
             } else {
                 // Borrow the trial packet. Only the live mux needs an owned sample.
                 effectcraft_export::av1_sample_is_key(av1_sample(&packet.bytes))?
@@ -384,7 +384,7 @@ impl Trial {
             let trial = HardwareRequest { frames: u64::from(request.frames), keyint: request.keyint, ..*r };
             let mut order = HevcOrder::new(&trial, &config)?;
             for packet in packets {
-                let (data, _) = samples.convert(&packet.bytes)?;
+                let (data, _) = samples.convert_hevc(&packet.bytes)?;
                 order.packet(data)?;
             }
             order.complete()?;
@@ -403,7 +403,7 @@ impl Trial {
         let probe = if request.provider.fixed_qp().is_some() {
             let mut first_idr = None;
             for packet in packets {
-                let (data, _) = samples.convert(&packet.bytes)?;
+                let (data, _) = samples.convert_hevc(&packet.bytes)?;
                 r.validate_intra_qp(&config, &data)?;
                 first_idr.get_or_insert(data);
             }
@@ -438,12 +438,20 @@ impl Samples {
         Self { provider, sets: Default::default() }
     }
 
-    fn convert(&mut self, bytes: &[u8]) -> Result<(Vec<u8>, bool), String> {
-        if !self.provider.is_hevc() {
-            let data = av1_sample(bytes);
-            let key = effectcraft_export::av1_sample_is_key(data)?;
-            return Ok((data.to_vec(), key));
+    fn live(&mut self, mut bytes: Vec<u8>) -> Result<(Vec<u8>, bool), String> {
+        if self.provider.is_hevc() {
+            return self.convert_hevc(&bytes);
         }
+        let body = av1_sample(&bytes);
+        let key = effectcraft_export::av1_sample_is_key(body)?;
+        let skip = bytes.len() - body.len();
+        if skip != 0 {
+            drop(bytes.drain(..skip));
+        }
+        Ok((bytes, key))
+    }
+
+    fn convert_hevc(&mut self, bytes: &[u8]) -> Result<(Vec<u8>, bool), String> {
         let mut data = Vec::with_capacity(bytes.len() + 16);
         let mut key = false;
         for nal in nals(bytes) {
@@ -715,7 +723,7 @@ impl Job<'_> {
         let mut out = Vec::with_capacity(from.len());
         for packet in from {
             let (data, key) =
-                self.samples.convert(&packet.bytes).map_err(|why| ExportError::Encode(format!("the software encoder's picture {}: {why}", packet.index)))?;
+                self.samples.live(packet.bytes).map_err(|why| ExportError::Encode(format!("the software encoder's picture {}: {why}", packet.index)))?;
             if let Some(groups) = &mut self.groups {
                 if key != packet.index.is_multiple_of(groups.interval) {
                     return Err(ExportError::Encode("the HEVC encoder changed its forced IDR cadence".into()));
@@ -767,7 +775,11 @@ impl HardwareJob for Job<'_> {
         self.groups.as_ref().map_or(0, |g| g.order.reorder())
     }
     fn accepts_shared_i420(&self) -> bool {
+        // Held HEVC compares the immutable input itself. AV1 lending
+        // requires the ordinary pipe, outside loop and SVT transports.
         self.samples.provider.is_hevc()
+            || (!matches!(self.samples.provider, Provider::SvtAv1P10 | Provider::SvtAv1P10Grain8)
+                && matches!(self.stream, holds::Session::Pipe { .. }))
     }
     fn submit_shared_i420(&mut self, picture: SharedI420) -> Result<(), ExportError> {
         self.usable()?;
@@ -1070,6 +1082,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn live_av1_keeps_the_packet_allocation_and_rejects_extra_delimiters() {
+        use craft_video::av1;
+
+        let mut encoder = av1::Encoder::new(av1::EncoderConfig::new(64, 64, 30, 1)).unwrap();
+        let mut samples = Samples::new(Provider::AomAv1Realtime10);
+        for level in [40, 90] {
+            let picture = av1::Frame { y: &[level; 4096], u: &[128; 1024], v: &[128; 1024], y_stride: 64, uv_stride: 32 };
+            let encoded = encoder.encode(&picture).unwrap();
+            for prefix in [&[][..], &[0x12, 0][..]] {
+                let input = [prefix, &encoded.data].concat();
+                let allocation = input.as_ptr();
+                let (converted, key) = samples.live(input).unwrap();
+                assert_eq!(converted.as_ptr(), allocation);
+                assert_eq!(converted, encoded.data);
+                assert_eq!(key, encoded.keyframe);
+            }
+            assert!(samples.live([&[0x12, 0, 0x12, 0][..], &encoded.data].concat()).is_err());
+        }
+        assert!(samples.live(vec![0x12, 0, 0x32, 2, 0x30]).is_err());
+    }
+
     /// The parameter sets of a real stream come out as the configuration, and its samples unchanged.
     #[test]
     fn annex_b_becomes_the_samples_and_configuration_of_the_same_movie() {
@@ -1094,7 +1128,7 @@ mod tests {
                 units.extend_from_slice(nal);
                 rest = tail;
             }
-            assert_eq!(samples.convert(&units), Ok((sample.data, sample.keyframe)), "picture {i}");
+            assert_eq!(samples.convert_hevc(&units), Ok((sample.data, sample.keyframe)), "picture {i}");
             if i == 0 {
                 first = units;
             }
@@ -1112,12 +1146,12 @@ mod tests {
         let mut changed = first.clone();
         let last = changed.iter().position(|&b| b == 0x44).expect("a PPS") + 2;
         changed[last] ^= 0x10;
-        assert!(samples.convert(&changed).is_err());
+        assert!(samples.convert_hevc(&changed).is_err());
 
         // The very first live IDR may already disagree with the separate trial process.
         let encoder = Software::parse("kvazaar", "/opt/kvazaar").unwrap().unwrap();
         let packet = Packet { index: 0, grid_pts: 0, picture: effectcraft_software::Picture::HevcIdr, bytes: first };
         let mut trial = Trial::from_packets(encoder.request(&r).unwrap(), &[packet], &r).unwrap();
-        assert!(trial.samples.convert(&changed).is_err());
+        assert!(trial.samples.convert_hevc(&changed).is_err());
     }
 }

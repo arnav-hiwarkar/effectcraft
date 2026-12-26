@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufReader, Write};
 use std::os::fd::AsRawFd;
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::thread;
@@ -76,7 +76,7 @@ fn write_picture(out: &mut impl Write, frame: &impl InputPicture, request: Reque
 }
 
 fn write_frames<F: InputPicture>(
-    mut stdin: ChildStdin,
+    mut stdin: impl Write,
     frames: mpsc::Receiver<F>,
     events: &Events<F>,
     started: &AtomicU32,

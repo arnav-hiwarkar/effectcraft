@@ -207,6 +207,13 @@ impl<'a> Replay<'a> {
             log::debug!(target: "effectcraft_host", "loop seed outside input, packet or bitrate budget, encoding the rest fresh");
             self.seed = None;
         }
+        if last
+            && let Some(seed) = &self.seed
+            && matches!(&seed.pictures, Pictures::Av1(_))
+        {
+            let bytes = INPUT_BYTES - seed.raw_left;
+            log::debug!(target: "effectcraft_host", "libaom loop admitted {} pictures with {bytes} input proof bytes", seed.packets.len());
+        }
         self.ready.extend(fresh);
         Ok(())
     }

@@ -142,7 +142,12 @@ pub(super) struct Movie<'a> {
 
 impl<'a> Movie<'a> {
     pub fn new(encoder: &'a VideoHelperEncoder, job: &ExportJob, _auto_screen: bool) -> Self {
-        let scene = job.project.comp(job.item.comp).map_or(Scene::Unknown, |c| Scene::classify(job.project, c, &job.item.settings));
+        // A libaom-only automatic recipe never needs the NVENC property walk.
+        let scene = if encoder.adapters.iter().any(|adapter| adapter.nvenc_auto) {
+            job.project.comp(job.item.comp).map_or(Scene::Unknown, |c| Scene::classify(job.project, c, &job.item.settings))
+        } else {
+            Scene::Unknown
+        };
         #[cfg(target_os = "linux")]
         let graphics = _auto_screen && job.project.comp(job.item.comp).is_some_and(|c| software::graphics(c, &job.item.settings));
         #[cfg(not(target_os = "linux"))]
