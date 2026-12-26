@@ -304,6 +304,8 @@ struct Job {
     encoder: Encoder,
     headers: Headers,
     picture: Picture,
+    mf_hold: Option<u64>,
+    scratch: Option<Picture>,
     cqp_probe: Vec<String>,
     sent: u64,
     // Counts probe packets too. Movie timestamps start at the next IDR.
@@ -337,8 +339,8 @@ impl Job {
             let (mut job, trace) = Self::probe(install, plan.clone(), end, by, trial, alternate, recycled.take())?;
             // No movie input exists. Validate the trailing preroll and exit
             // without reserving or writing any exchange output.
-            job.encoder.close_input(by)?;
-            job.deliver(file, Region { offset: 0, len: 0 }, 0, by)?;
+            let drain = job.encoder.close_input(by).and_then(|()| job.deliver(file, Region { offset: 0, len: 0 }, 0, by));
+            drain.map_err(|error| job.encoder.probe_error(error, by))?;
             job.encoder.finish(by)?;
             // No movie input or retained surface has touched this picture.
             // Frame zero restores all luma. UV and P010 padding stay neutral.
@@ -354,24 +356,12 @@ impl Job {
 
     fn probe(install: &Install, plan: Open, end: u64, by: Instant, trial: Trial, alternate: bool, recycled: Option<Picture>) -> Result<(Self, Trace)> {
         if Instant::now() >= by {
-            return Err(invalid("encoder probe deadline exceeded"));
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "encoder probe deadline exceeded"));
         }
         let reorder = install.reorder;
         let preroll = install.preroll();
         let mut encoder = Encoder::start(install, &plan, trial)?;
         let mut picture = recycled.unwrap_or_else(|| Picture::black(&plan));
-        for frame in 0..install.probe_inputs() {
-            #[cfg(windows)]
-            if install.api == "mf" {
-                mf::paint(&mut picture.bytes, frame);
-            }
-            if trial != Trial::Off {
-                nvenc::paint(&mut picture.bytes, &plan, frame as usize, alternate);
-            } else if reorder {
-                picture.probe_motion(&plan, frame);
-            }
-            picture.bytes = encoder.write(picture.bytes, by)?;
-        }
         let mut headers = if plan.codec == Codec::Hevc { Headers::Hevc(hevc::Headers::new(reorder)) } else { Headers::Avc(avc::Headers::new(reorder)) };
         // Probe a second, forced IDR before accepting user input. A driver
         // that emits an ordinary I picture or CRA cannot start this movie.
@@ -381,37 +371,57 @@ impl Job {
         let mut trace = Trace::default();
         #[cfg(windows)]
         let mut annex_b = Vec::new();
-        for index in 0..received {
-            let packet = encoder.packet(by)?;
-            let sample = headers.sample(&packet.bytes, &plan)?;
-            #[cfg(windows)]
-            if install.api == "mf" {
-                annex_b.extend_from_slice(&packet.bytes);
-            }
-            trace[index as usize] = sample.slice_len;
-            let forced = index == 0 || index == install.forced_probe();
-            if trial != Trial::Off && sample.key && !forced {
-                return Err(invalid("unexpected IDR in NVENC comparison"));
-            }
-            order.accept(index, packet.pts, sample.key, sample.b, forced)?;
-            if plan.hevc_cqp.is_some() {
-                // Fit three complete black samples plus config in one v1
-                // reply. Never truncate a sample to make a probe pass.
-                if sample.data.len() > 192 * 1024 || (index == 1 && sample.key) {
-                    return Err(invalid("fixed-QP probe too large or missing predicted picture"));
+        let result = encoder.preroll(
+            &mut picture,
+            install.probe_inputs(),
+            received,
+            by,
+            |picture, frame| {
+                #[cfg(windows)]
+                if install.api == "mf" {
+                    mf::paint(&mut picture.bytes, frame);
                 }
-                cqp_probe.push(base64(&sample.data));
-            }
-        }
+                if trial != Trial::Off {
+                    nvenc::paint(&mut picture.bytes, &plan, frame as usize, alternate);
+                } else if reorder {
+                    picture.probe_motion(&plan, frame);
+                }
+            },
+            |index, packet| {
+                let sample = headers.sample(&packet.bytes, &plan)?;
+                #[cfg(windows)]
+                if install.api == "mf" {
+                    annex_b.extend_from_slice(&packet.bytes);
+                }
+                trace[index as usize] = sample.slice_len;
+                let forced = index == 0 || index == install.forced_probe();
+                if trial != Trial::Off && sample.key && !forced {
+                    return Err(invalid("unexpected IDR in NVENC comparison"));
+                }
+                order.accept(index, packet.pts, sample.key, sample.b, forced)?;
+                if plan.hevc_cqp.is_some() {
+                    // Fit three complete black samples plus config in one v1
+                    // reply. Never truncate a sample to make a probe pass.
+                    if sample.data.len() > 192 * 1024 || (index == 1 && sample.key) {
+                        return Err(invalid("fixed-QP probe too large or missing predicted picture"));
+                    }
+                    cqp_probe.push(base64(&sample.data));
+                }
+                Ok(())
+            },
+        );
+        result.map_err(|error| encoder.probe_error(error, by))?;
         if reorder && !order.saw_b {
             return Err(invalid("no reordered B picture in the live probe"));
         }
         #[cfg(windows)]
         if install.api == "mf" {
-            mf::verify(install.program.command(), &plan, annex_b, by)?;
+            mf::verify(install.program.command(), &plan, annex_b, install.mf_compact, by)?;
         }
-        encoder.active()?;
-        Ok((Self { plan, end, encoder, headers, picture, cqp_probe, sent: 0, received, preroll, reorder, order, bytes: 0 }, trace))
+        encoder.active(by)?;
+        let mf_hold = install.mf_hold;
+        let job = Self { plan, end, encoder, headers, picture, mf_hold, scratch: None, cqp_probe, sent: 0, received, preroll, reorder, order, bytes: 0 };
+        Ok((job, trace))
     }
 
     fn frame(&mut self, file: &File, frame: u64, slot: usize, input: Input<'_>) -> Result<Vec<Value>> {
@@ -419,8 +429,19 @@ impl Job {
             return Err(invalid("invalid input frame number"));
         }
         let by = Instant::now() + Duration::from_secs(20);
-        let out = self.picture.read(file, &self.plan, slot, input)?;
-        self.picture.bytes = self.encoder.write(std::mem::take(&mut self.picture.bytes), by)?;
+        if self.mf_hold.is_some_and(|count| frame >= count) {
+            return Err(invalid("too many MF hold submissions"));
+        }
+        let out = if self.mf_hold.is_some() && frame > 0 {
+            self.picture.verify_hold(&mut self.scratch, file, &self.plan, slot, input)?
+        } else {
+            let out = self.picture.read(file, &self.plan, slot, input)?;
+            self.picture.bytes = self.encoder.write(std::mem::take(&mut self.picture.bytes), by)?;
+            if self.mf_hold.is_some() {
+                self.encoder.close_input(by)?;
+            }
+            out
+        };
         self.sent += 1;
         // A write acknowledgement frees the host slot. Do not wait for a
         // packet until the declared delay would otherwise be exceeded.
@@ -434,7 +455,11 @@ impl Job {
     fn flush(&mut self, file: &File, out: Region) -> Result<Vec<Value>> {
         out.end(self.end, file.metadata()?.len())?;
         let by = Instant::now() + Duration::from_secs(20);
-        self.encoder.close_input(by)?;
+        match self.mf_hold {
+            Some(n) if n != self.sent => return Err(invalid("incomplete MF hold submissions")),
+            Some(_) => {} // EOF was sent with movie frame zero.
+            None => self.encoder.close_input(by)?,
+        }
         let batch = self.deliver(file, out, self.sent, by)?;
         if self.order.missing.is_some() {
             return Err(invalid("unfinished B picture pair at drain"));
@@ -533,6 +558,19 @@ fn request(input: &mut impl BufRead) -> Result<Option<Request>> {
     serde_json::from_slice(&buf).map(Some).map_err(|_| invalid("invalid video request"))
 }
 
+// A failed nested process used to look like a clean capability refusal.
+// End this one-job bridge on a confirmed crash or stall so the host charges
+// the selected device. Transient I/O errors must not seed the plan cache.
+fn open_error(job: u64, error: io::Error) -> Result<Value> {
+    let code = match error.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::ConnectionAborted => return Err(error),
+        io::ErrorKind::InvalidData => "unsupported",
+        io::ErrorKind::OutOfMemory => "out_of_memory",
+        _ => "encoder",
+    };
+    Ok(json!({"op":"error","job":job,"code":code,"message":error.to_string()}))
+}
+
 pub fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() != Some(std::ffi::OsStr::new("--effectcraft-helper")) {
@@ -585,6 +623,16 @@ pub fn run() -> Result<()> {
                         }
                         if install.api == "mf" {
                             reply["d3d11va_verified_frames"] = json!(job.received);
+                            #[cfg(windows)]
+                            if install.mf_compact {
+                                reply["mf_compact"] = json!({
+                                    "inputs":install.probe_inputs(),
+                                    "readback":mf::readback(job.plan.width, job.plan.height)
+                                });
+                                if let Some(frames) = job.mf_hold {
+                                    reply["mf_compact"]["hold_frames"] = json!(frames);
+                                }
+                            }
                         }
                         if let Some(receipt) = install.trial.receipt() {
                             reply["nvenc_trial"] = receipt;
@@ -598,7 +646,7 @@ pub fn run() -> Result<()> {
                         say(reply)?;
                         active = Some(job);
                     }
-                    Err(e) => say(json!({"op":"error","job":id,"code":"unsupported","message":e.to_string()}))?,
+                    Err(e) => say(open_error(id, e)?)?,
                 }
             }
             Request::Cancel { job } if job == id && id != 0 && !ended => {
@@ -648,6 +696,17 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_probe_crashes_and_stalls_cannot_turn_into_cacheable_refusals() {
+        for kind in [io::ErrorKind::TimedOut, io::ErrorKind::ConnectionAborted] {
+            assert_eq!(open_error(1, kind.into()).unwrap_err().kind(), kind);
+        }
+        for kind in [io::ErrorKind::BrokenPipe, io::ErrorKind::OutOfMemory, io::ErrorKind::WouldBlock] {
+            assert_ne!(open_error(1, kind.into()).unwrap()["code"], "unsupported");
+        }
+        assert_eq!(open_error(1, invalid("unsupported profile")).unwrap()["code"], "unsupported");
+    }
 
     #[test]
     fn a_forced_cut_requires_the_previous_pair_to_close_before_the_idr() {

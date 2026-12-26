@@ -4,7 +4,7 @@
 
 use std::sync::PoisonError;
 
-use super::{Target, YuvPipe};
+use super::YuvPipe;
 
 /// Cumulative byte counts for packed movie conversions on one context.
 /// Command bytes reflect submitted work, not measured memory bus traffic.
@@ -12,6 +12,7 @@ use super::{Target, YuvPipe};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PackedTraffic {
     pub submissions: u64,
+    /// Full output pixels of submitted frames, including their clean regions.
     pub submitted_pixels: u64,
     /// Pixels mapped again without a packing dispatch or staging copy.
     pub held_pixels: u64,
@@ -36,6 +37,10 @@ pub struct PackedTraffic {
     /// plane copy. A held picture may be submitted more than once.
     pub leased_bytes: u64,
     pub leased_frames: u64,
+    /// Completed semiplanar copies from temporary slots. These bytes
+    /// are already included in both host_reads and host_writes.
+    pub copied_surface_bytes: u64,
+    pub copied_surface_frames: u64,
 }
 
 impl PackedTraffic {
@@ -62,17 +67,15 @@ impl crate::GpuContext {
 }
 
 impl YuvPipe {
-    pub(super) fn submitted(&self, size: u64, active: u64, loads: u64, pixels: u64, target: Target) {
+    pub(super) fn submitted(&self, size: u64, active: u64, loads: u64, pixels: u64, staged: u64) {
         let mut t = self.traffic.lock().unwrap_or_else(PoisonError::into_inner);
         t.submissions = t.submissions.saturating_add(1);
         t.submitted_pixels = t.submitted_pixels.saturating_add(pixels);
         t.texture_reads = t.texture_reads.saturating_add(loads * 16);
         t.storage_writes = t.storage_writes.saturating_add(size);
         t.padding = t.padding.saturating_add(size - active);
-        if target.staged() {
-            t.staging_reads = t.staging_reads.saturating_add(size);
-            t.staging_writes = t.staging_writes.saturating_add(size);
-        }
+        t.staging_reads = t.staging_reads.saturating_add(staged);
+        t.staging_writes = t.staging_writes.saturating_add(staged);
     }
 
     pub(super) fn held(&self, pixels: u64) {
@@ -90,6 +93,13 @@ impl YuvPipe {
         let mut t = self.traffic.lock().unwrap_or_else(PoisonError::into_inner);
         t.leased_bytes = t.leased_bytes.saturating_add(size);
         t.leased_frames = t.leased_frames.saturating_add(1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn copied_surface(&self, size: u64) {
+        let mut t = self.traffic.lock().unwrap_or_else(PoisonError::into_inner);
+        t.copied_surface_bytes = t.copied_surface_bytes.saturating_add(size);
+        t.copied_surface_frames = t.copied_surface_frames.saturating_add(1);
     }
 
     pub(super) fn copied(&self, size: u64, elapsed: std::time::Duration) {

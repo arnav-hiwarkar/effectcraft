@@ -3,16 +3,16 @@ use std::env;
 use std::fs::File;
 #[cfg(unix)]
 use std::io::Read;
-use std::io::{BufReader, Write};
+use std::io::{self, BufReader, Write};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -98,6 +98,8 @@ pub(super) struct Install {
     pub reorder: bool,
     pub trial: Trial,
     pub modes: Modes,
+    pub mf_compact: bool,
+    pub mf_hold: Option<u64>,
     #[cfg(unix)]
     file: File,
     #[cfg(unix)]
@@ -170,7 +172,13 @@ impl Install {
         };
         let trial = Trial::parse(env::var_os("EFFECTCRAFT_NVENC_TRIAL").as_deref(), api, rate, reorder)?;
         let explicit_rate = env::var_os("EFFECTCRAFT_HW_RATE").is_some();
+        let mf_hold = match tuning.and_then(|s| s.strip_prefix("--mf-hold=")) {
+            Some(n) if api == "mf" => Some(n.parse::<u64>().ok().filter(|n| (2..=600).contains(n)).ok_or_else(|| invalid("invalid MF hold length"))?),
+            _ => None,
+        };
+        let mf_compact = api == "mf" && (tuning == Some("--mf-compact") || mf_hold.is_some());
         let (intel_trial, modes) = match tuning {
+            Some(_) if mf_compact => (None, Modes::Bitrate),
             Some(arg) => {
                 if let Some(value) = arg.strip_prefix("--intel-tune=") {
                     (Some(super::intel::Trial::parse(value, api, intel, reorder)?), Modes::Bitrate)
@@ -189,6 +197,8 @@ impl Install {
             reorder,
             rate,
             modes,
+            mf_compact,
+            mf_hold,
             #[cfg(unix)]
             file,
             #[cfg(unix)]
@@ -212,14 +222,20 @@ impl Install {
         self.forced_probe() + 1 + DELAY
     }
 
-    // Only the first, all-black picture can be expanded. All movie
-    // writes still correspond to exactly one packet each.
     fn probe_copies(&self) -> u64 {
-        if self.modes.clone_probe() { self.preroll() - 1 } else { 0 }
+        self.preroll() - self.probe_inputs()
     }
 
+    // Compact MF sends the coloured markers before looping black.
+    // Clone modes instead duplicate their first (black) input.
     pub fn probe_inputs(&self) -> u64 {
-        self.preroll() - self.probe_copies()
+        if self.mf_compact {
+            self.forced_probe() + 2
+        } else if self.modes.clone_probe() {
+            1
+        } else {
+            self.preroll()
+        }
     }
 
     fn command(&self, p: &Open, trial: Trial) -> Result<Command> {
@@ -263,9 +279,17 @@ impl Install {
         c.args(["-noauto_conversion_filters", "-probesize", "32", "-analyzeduration", "1", "-f", "rawvideo", "-pixel_format", pixels]);
         c.args(["-video_size", &format!("{}x{}", p.width, p.height), "-framerate", &format!("{}/{}", p.rate[0], p.rate[1])]);
         c.args(["-i", "pipe:0", "-map", "0:v:0", "-fps_mode", "passthrough"]);
-        if self.modes.clone_probe() {
-            // Expand the exact black input before QSV upload, with no
-            // colour conversion or time-base rounding in the helper.
+        if self.mf_compact {
+            let start = self.probe_inputs() - 1;
+            let copies = self.probe_copies();
+            let mut filter = format!("hwupload,format=d3d11,loop=loop={copies}:size=1:start={start}");
+            if let Some(frames) = self.mf_hold {
+                // EOF follows the first movie picture. Clone only that final
+                // uploaded surface, never the last black probe picture.
+                filter.push_str(&format!(",tpad=start_mode=clone:stop_mode=clone:stop={}", frames - 1));
+            }
+            c.arg("-vf").arg(filter);
+        } else if self.modes.clone_probe() {
             let mut filter = format!("tpad=start={}:start_mode=clone:stop_mode=clone", self.probe_copies());
             if upload {
                 filter.push_str(",hwupload=extra_hw_frames=16");
@@ -342,10 +366,85 @@ pub(super) struct Encoder {
     input: Option<SyncSender<Vec<u8>>>,
     written: Receiver<Output<Vec<u8>>>,
     output: Receiver<Output<Packet>>,
+    terminal: Arc<ReaderEnd>,
+}
+
+// Publish a terminal observation before queueing it behind any valid
+// delayed packets. The FIFO remains the sole owner of every packet.
+// EOF is expected during drain, so only probe code consults this signal.
+#[derive(Default)]
+struct ReaderEnd(OnceLock<io::Error>);
+
+impl ReaderEnd {
+    fn observe(&self, next: &Output<Packet>) -> bool {
+        let error = match next {
+            Ok(Some(_)) => return false,
+            Ok(None) => io::Error::new(io::ErrorKind::UnexpectedEof, "encoder closed its probe output"),
+            Err(error) => io::Error::new(error.kind(), error.to_string()),
+        };
+        let _ = self.0.set(error);
+        true
+    }
+
+    fn check(&self) -> Result<()> {
+        match self.0.get() {
+            Some(error) => Err(io::Error::new(error.kind(), error.to_string())),
+            None => Ok(()),
+        }
+    }
 }
 
 fn receive<T>(rx: &Receiver<Output<T>>, by: Instant) -> Output<T> {
-    rx.recv_timeout(by.saturating_duration_since(Instant::now())).map_err(|_| invalid("encoder stopped or stalled"))?
+    rx.recv_timeout(by.saturating_duration_since(Instant::now())).map_err(|e| match e {
+        mpsc::RecvTimeoutError::Timeout => io::Error::new(io::ErrorKind::TimedOut, "encoder stalled"),
+        mpsc::RecvTimeoutError::Disconnected => io::Error::new(io::ErrorKind::BrokenPipe, "encoder stopped"),
+    })?
+}
+
+// The reader can already know the probe failed while the writer is
+// blocked on the next picture. Check both without waiting for a packet
+// the driver may legitimately delay until the end of preroll.
+fn probe_write(
+    written: &Receiver<Output<Vec<u8>>>,
+    output: &Receiver<Output<Packet>>,
+    terminal: &ReaderEnd,
+    by: Instant,
+    pending: &mut std::ops::Range<u64>,
+    mut check: impl FnMut(u64, Packet) -> Result<()>,
+) -> Result<Vec<u8>> {
+    let mut picture = None;
+    loop {
+        while !pending.is_empty() {
+            let packet = match output.try_recv() {
+                Ok(packet) => packet?.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "encoder lost probe pictures"))?,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "encoder stopped during probe")),
+            };
+            check(pending.start, packet)?;
+            pending.start += 1;
+        }
+        // Keep watching for a parser failure or EOF even after the last
+        // required IDR, without removing any of the unverified tail.
+        terminal.check()?;
+        if let Some(bytes) = picture {
+            return Ok(bytes);
+        }
+        let left = by.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "encoder probe stalled"));
+        }
+        match written.recv_timeout(left.min(Duration::from_millis(10))) {
+            Ok(ack) => picture = Some(ack?.ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "picture pipe closed early"))?),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "picture writer stopped")),
+        }
+    }
+}
+
+// Never infer a crash from an ordinary nonzero exit (including negative
+// encoder return codes on Windows). On Unix, signal death has no exit code.
+fn exit_error(status: ExitStatus, otherwise: io::Error) -> io::Error {
+    if status.code().is_none() { io::Error::new(io::ErrorKind::ConnectionAborted, "encoder killed by signal") } else { otherwise }
 }
 
 impl Encoder {
@@ -362,15 +461,24 @@ impl Encoder {
         let (send, output) = mpsc::sync_channel(install.preroll().max(outstanding) as usize);
         let started = Arc::new(AtomicU64::new(0));
         let writes = started.clone();
-        // No credit before the first write. The clone filter may return
-        // its whole prefix before write_all returns, never a movie frame.
-        let mut copies = install.probe_copies();
+        let inputs = install.probe_inputs();
+        let copies = install.probe_copies();
+        let held = install.mf_hold;
         thread::Builder::new().spawn(move || {
-            for frame in frames {
-                writes.fetch_add(1 + std::mem::take(&mut copies), Ordering::Release);
+            for (ordinal, frame) in (1u64..).zip(frames) {
+                // Permit the loop's output only when its source write starts.
+                // The first movie write still earns only its own packet here.
+                let credit = if ordinal == inputs { 1 + copies } else { 1 };
+                writes.fetch_add(credit, Ordering::Release);
                 if let Err(e) = stdin.write_all(&frame) {
                     let _ = ack.send(Err(e));
                     return;
+                }
+                // tpad cannot release clones until stdin closes. Grant them
+                // only after the sole movie write succeeds. The bounded
+                // output channel can backpressure the child after EOF.
+                if let Some(frames) = held.filter(|_| ordinal == inputs + 1) {
+                    writes.fetch_add(frames - 1, Ordering::Release);
                 }
                 if ack.send(Ok(Some(frame))).is_err() {
                     return;
@@ -381,6 +489,8 @@ impl Encoder {
         })?;
         let reorder = install.reorder;
         let (size, rate, codec) = ([p.width, p.height], p.rate, p.codec_name());
+        let terminal = Arc::new(ReaderEnd::default());
+        let reader = terminal.clone();
         thread::Builder::new().spawn(move || {
             let mut stream = Packets::new(BufReader::new(stderr), stdout, reorder);
             let mut count = 0;
@@ -393,29 +503,85 @@ impl Encoder {
                         next = Err(invalid("unrequested encoder packet"));
                     }
                 }
-                let end = !matches!(next, Ok(Some(_)));
+                let end = reader.observe(&next);
                 if send.send(next).is_err() || end {
                     break;
                 }
             }
         })?;
-        Ok(Self { child, input: Some(input), written, output })
+        Ok(Self { child, input: Some(input), written, output, terminal })
     }
 
-    pub fn active(&mut self) -> Result<()> {
-        if self.child.0.try_wait()?.is_some() {
-            return Err(invalid("encoder exited during probe"));
+    // Check before Guard kills the process. A pipe failure alone does not
+    // prove that the encoder crashed, and our own cleanup must never count.
+    pub fn probe_error(&mut self, error: io::Error, by: Instant) -> io::Error {
+        // A closed pipe can precede the process becoming waitable. Spend
+        // only a small part of the existing deadline resolving that race.
+        // A normal EOF during intentional drain is not a probe failure.
+        let lost = matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof);
+        let until = by.min(Instant::now() + Duration::from_millis(10));
+        let mut delay = Duration::from_micros(100);
+        loop {
+            match self.child.0.try_wait() {
+                Ok(Some(status)) => return exit_error(status, error),
+                Ok(None) if lost => {}
+                _ => return error,
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return error;
+            }
+            thread::sleep(delay.min(left));
+            delay = (delay * 2).min(Duration::from_millis(2));
         }
-        Ok(())
+    }
+
+    pub fn active(&mut self, by: Instant) -> Result<()> {
+        if let Some(status) = self.child.0.try_wait()? {
+            return Err(exit_error(status, io::Error::new(io::ErrorKind::UnexpectedEof, "encoder exited during probe")));
+        }
+        self.terminal.check().map_err(|error| self.probe_error(error, by))
+    }
+
+    fn submit(&self, frame: Vec<u8>) -> Result<()> {
+        let input = self.input.as_ref().ok_or_else(|| invalid("input already closed"))?;
+        input.try_send(frame).map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "picture writer unavailable"))
     }
 
     pub fn write(&self, frame: Vec<u8>, by: Instant) -> Result<Vec<u8>> {
-        self.input.as_ref().ok_or_else(|| invalid("input already closed"))?.try_send(frame).map_err(|_| invalid("picture writer unavailable"))?;
+        self.submit(frame)?;
         receive(&self.written, by)?.ok_or_else(|| invalid("picture pipe closed early"))
     }
 
+    pub fn preroll(
+        &self,
+        picture: &mut super::Picture,
+        frames: u64,
+        checks: u64,
+        by: Instant,
+        mut paint: impl FnMut(&mut super::Picture, u64),
+        mut check: impl FnMut(u64, Packet) -> Result<()>,
+    ) -> Result<()> {
+        let mut pending = 0..checks;
+        for frame in 0..frames {
+            self.terminal.check()?;
+            paint(picture, frame);
+            // Time spent painting or on earlier trial sessions is not a
+            // stalled pipe. Do not submit another frame after the deadline.
+            if Instant::now() >= by {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "no probe time left"));
+            }
+            self.submit(std::mem::take(&mut picture.bytes))?;
+            picture.bytes = probe_write(&self.written, &self.output, &self.terminal, by, &mut pending, &mut check)?;
+        }
+        for index in pending {
+            check(index, self.packet(by)?)?;
+        }
+        self.terminal.check()
+    }
+
     pub fn packet(&self, by: Instant) -> Result<Packet> {
-        receive(&self.output, by)?.ok_or_else(|| invalid("encoder lost pictures"))
+        receive(&self.output, by)?.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "encoder lost pictures"))
     }
 
     pub fn close_input(&mut self, by: Instant) -> Result<()> {
@@ -433,8 +599,8 @@ impl Encoder {
         loop {
             match self.child.0.try_wait()? {
                 Some(status) if status.success() => return Ok(()),
-                Some(_) => return Err(invalid("encoder failed on drain")),
-                None if Instant::now() >= by => return Err(invalid("encoder did not exit")),
+                Some(status) => return Err(exit_error(status, invalid("encoder failed on drain"))),
+                None if Instant::now() >= by => return Err(io::Error::new(io::ErrorKind::TimedOut, "encoder did not exit")),
                 None => thread::sleep(Duration::from_millis(5)),
             }
         }
@@ -444,6 +610,49 @@ impl Encoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn only_signal_death_upgrades_a_pipe_error_to_a_crash() {
+        use std::os::unix::process::ExitStatusExt;
+        let classify = |raw| exit_error(ExitStatus::from_raw(raw), io::ErrorKind::BrokenPipe.into()).kind();
+        assert_eq!(classify(1 << 8), io::ErrorKind::BrokenPipe);
+        assert_eq!(classify(9), io::ErrorKind::ConnectionAborted);
+    }
+
+    #[test]
+    fn a_rejected_packet_ends_preroll_even_if_the_picture_writer_is_stuck() {
+        let (_writer, written) = mpsc::channel();
+        let (reader, output) = mpsc::channel();
+        reader.send(Ok(Some(Packet { bytes: vec![1], pts: 0, dts: 0 }))).unwrap();
+        let mut pending = 0..3;
+        let by = Instant::now() + Duration::from_secs(1);
+        let error = probe_write(&written, &output, &ReaderEnd::default(), by, &mut pending, |_, _| Err(invalid("not an IDR"))).unwrap_err();
+        assert_eq!(error.to_string(), "not an IDR");
+    }
+
+    #[test]
+    fn delayed_probe_checks_resume_in_order_and_leave_the_drain_tail_queued() {
+        let (writer, written) = mpsc::channel();
+        let (reader, output) = mpsc::channel();
+        let by = Instant::now() + Duration::from_secs(5);
+        let mut pending = 0..3;
+        let mut seen = Vec::new();
+        for batch in [0..0, 0..1, 1..4] {
+            for pts in batch {
+                reader.send(Ok(Some(Packet { bytes: vec![1], pts, dts: pts }))).unwrap();
+            }
+            writer.send(Ok(Some(vec![4, 5]))).unwrap();
+            let returned = probe_write(&written, &output, &ReaderEnd::default(), by, &mut pending, |index, packet| {
+                seen.push((index, packet.pts));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(returned, [4, 5]);
+        }
+        assert_eq!(seen, [(0, 0), (1, 1), (2, 2)]);
+        assert_eq!(output.try_recv().unwrap().unwrap().unwrap().pts, 3);
+    }
 
     #[test]
     fn vbr_preserves_average_and_cbr_removes_peak_headroom() {
@@ -491,6 +700,8 @@ mod matrix_tests {
                 let modes = Modes::parse(&name, api, api == "qsv", false, Rate::Vbr, false).unwrap();
                 let install = Install {
                     modes,
+                    mf_compact: false,
+                    mf_hold: None,
                     api,
                     rate: Rate::Vbr,
                     trial: Trial::Off,

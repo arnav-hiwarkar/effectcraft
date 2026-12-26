@@ -190,6 +190,21 @@ pub trait Accelerator: Send + Sync {
     ) -> Option<Pending420<'_, SurfaceLease>> {
         None
     }
+    /// When a resized surface cannot stay mapped, a temporary readback
+    /// slot can still deliver the same tight NV12 or P010LE bytes. Return
+    /// the slot before publishing the owned picture.
+    fn comp_frame_resized_surface_copy(
+        &self,
+        _r: &Renderer,
+        _comp: ItemId,
+        _t: Tick,
+        _bg: [f32; 3],
+        _format: effectcraft_raster::yuv::surface::Format,
+        _resize: SurfaceResize,
+    ) -> Option<Pending420<'_, Vec<u8>>> {
+        None
+    }
+
     /// The accelerator implements effect `id` with the CPU effect's semantics.
     fn supports_effect(&self, id: &str) -> bool;
     /// Run a chain of supported effects on `buf`, clamping and quantising to `levels` after
@@ -263,6 +278,10 @@ pub trait Accelerator: Send + Sync {
     /// thumbnails) don't, so they don't advance the pool's clock. Without it the pool never
     /// finds a stale size and keeps its first sizes, dropping newcomers.
     fn frame_end(&self) {}
+    /// A render of many frames (an export) starts: [`Self::frame_memory`] measures its frames
+    /// from here, not those the viewer or an earlier export rendered on the same device. Every
+    /// job of a Render Queue run calls it.
+    fn render_begin(&self) {}
     /// A render of many frames (an export) is done: drop what is kept only to speed up the
     /// next frame (pooled working textures). Exports call it, even when they fail, panic or
     /// are dropped; other multi-frame paths (preview, remote frames) don't, so there the pool

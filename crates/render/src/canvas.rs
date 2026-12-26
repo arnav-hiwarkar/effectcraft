@@ -33,8 +33,8 @@ pub(crate) struct Canvas {
     bytes: usize,
 }
 
-/// A still-deferred byte canvas. Consumers can finish complete row pairs
-/// without materializing the canvas. Valid only during the render call.
+/// A byte canvas and any deferred layers above it. Consumers can finish
+/// row pairs without expanding to float. Valid only during the render call.
 pub struct ByteRows<'a> {
     canvas: &'a Canvas,
     to: Pack,
@@ -45,9 +45,12 @@ impl ByteRows<'_> {
         (self.canvas.width, self.canvas.height)
     }
 
-    /// The packed colour outside every layer's bounds.
+    /// Fill colour for omitted columns. With a populated base draw_pair
+    /// supplies every column. Its first pixel is only a candidate for
+    /// consumers that verify constant margins after drawing.
     pub fn background(&self) -> [u8; 4] {
-        let mut px = [[0; 4]];
+        let base = self.canvas.shared.as_deref().or(self.canvas.px.as_ref());
+        let mut px = [base.and_then(|pixels| pixels.first().copied()).unwrap_or_default()];
         self.to.convert(&mut px);
         px[0]
     }
@@ -60,8 +63,8 @@ impl ByteRows<'_> {
             scratch.clear();
             return 0..0;
         }
-        let cols = if let Some(base) = &self.canvas.shared {
-            // Even pixels outside all live warps contain the adjusted background.
+        let cols = if let Some(base) = self.canvas.shared.as_deref().or(self.canvas.px.as_ref()) {
+            // A retained adjustment or earlier byte flush can populate every column.
             // Composite into both complete rows and pack only after blending.
             let stride = 2 * w as usize;
             scratch.clear();
@@ -159,7 +162,7 @@ impl Canvas {
     }
 
     pub fn byte_rows(&self, to: Pack) -> Option<ByteRows<'_>> {
-        (self.px.is_none() && self.img.is_none() && self.waiting.iter().all(Warp::draws_bytes)).then_some(ByteRows { canvas: self, to })
+        (self.img.is_none() && self.waiting.iter().all(Warp::draws_bytes)).then_some(ByteRows { canvas: self, to })
     }
 
     /// The bytes of [`Canvas::finish`]. The image need not exist for them, if all layers of an 8 bpc
@@ -176,8 +179,34 @@ impl Canvas {
         }
     }
 
+    /// Seed a dirty span directly from the backdrop. Keep the original
+    /// coordinates for interpolation and seeded blends.
+    fn shared_part(&self, r: PxRect, to: Option<Pack>) -> Option<Vec<[u8; 4]>> {
+        let base = self.shared.as_ref()?;
+        if !r.within(self.width, self.height) || r.x0 == r.x1 || !self.waiting.iter().all(Warp::draws_bytes) {
+            return None;
+        }
+        let stride = self.width as usize;
+        let left = r.x0 as usize;
+        let width = (r.x1 - r.x0) as usize;
+        let mut part = vec![[0; 4]; width * (r.y1 - r.y0) as usize];
+        part.par_chunks_exact_mut(width).enumerate().for_each(|(i, dst)| {
+            let y = r.y0 as usize + i;
+            let start = y * stride + left;
+            dst.copy_from_slice(&base[start..start + width]);
+            effectcraft_raster::warp::draw_byte_span_over(&self.waiting, y, left, dst);
+            if let Some(to) = to {
+                to.convert(dst);
+            }
+        });
+        Some(part)
+    }
+
     /// The bytes of [`Canvas::finish_part`].
     pub fn pack_part(mut self, r: PxRect, to: Pack) -> Vec<u8> {
+        if let Some(part) = self.shared_part(r, Some(to)) {
+            return part.into_flattened();
+        }
         self.draw_waiting(None);
         let Some(px) = self.px.take() else { return self.finish_part(r).packed(to) };
         let (from, width) = (self.width.max(1) as usize, (r.x1 - r.x0) as usize);
@@ -201,6 +230,15 @@ impl Canvas {
 
     /// [`Canvas::finish`], only the pixels of `r`.
     pub fn finish_part(mut self, r: PxRect) -> Image {
+        if let Some(part) = self.shared_part(r, None) {
+            let data = part.into_par_iter().with_min_len(4096).map(expand_u8).collect();
+            return Image { width: r.x1 - r.x0, height: r.y1 - r.y0, data };
+        }
+        // Without a backing store the deferred stack is the entire picture.
+        // Materialize only the requested rows and columns, even at odd origins.
+        if self.img.is_none() && self.px.is_none() && self.shared.is_none() {
+            return effectcraft_raster::warp::draw_warps_region(self.waiting, (r.x0, r.y0), (r.x1 - r.x0, r.y1 - r.y0));
+        }
         self.draw_waiting(None);
         let Some(px) = self.px.take() else {
             return self.finish().crop(i64::from(r.x0), i64::from(r.y0), r.x1 - r.x0, r.y1 - r.y0);

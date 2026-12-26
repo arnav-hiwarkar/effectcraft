@@ -86,15 +86,31 @@ candidate caps lookahead at 31 and below the group length, with spatial
 AQ alone at higher effort. These candidates do not configure this process
 provider or establish driver support.
 
-By default startup writes eleven black frames and checks the first three, including
-a forced IDR on the third. Remaining probe packets are validated and discarded
-as output arrives. Require another IDR at movie frame zero, a single I-IDR or
+A successful default startup writes eleven black frames and checks the first
+three packets, including a forced IDR on the third. The helper examines ready
+packets between writes and during blocked writes. Invalid early output can
+stop the probe before the remaining pictures cross the pipe. Empty queues
+during startup are normal. After the last write, the helper waits for any
+outstanding checks under the same deadline. The reader also reports a
+parser failure or premature EOF independently of the packet queue. This
+can stop a blocked write even after the last required check. Remaining
+packets stay in order for validation and discard as output arrives.
+Require another IDR at movie frame zero, a single I-IDR or
 P slice per picture, matching frame timing and stable in-band parameter sets.
 For HEVC the helper extracts the profile, compatibility, constraints, tier,
 level and depth from the SPS and puts VPS/SPS/PPS in hvcC. It accepts one
 layer and one temporal level with no reordering. The host validates the full
 configuration before input. An open refusal permits host fallback. Failures
 after submission abort the export. The helper never selects software.
+
+During open, a nested encoder I/O timeout or an observed Unix signal exit
+ends the one-job helper so the host counts the failure against that device.
+The exit check happens before cleanup. If a pipe closes first, the helper
+rechecks exit status for up to 10 ms within the same deadline. An ordinary
+exit code, including a
+negative Windows return code, cannot establish a crash. A broken pipe or
+resource error is retryable. Invalid settings and rejected packet evidence
+still use the short-lived unsupported result.
 
 For the opt-in VBR experiment, set `EFFECTCRAFT_HW_BFRAMES=1`. A moving
 probe must demonstrate a reordered pair before a second forced IDR.

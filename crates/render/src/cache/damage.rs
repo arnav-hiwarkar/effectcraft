@@ -165,7 +165,11 @@ impl<'a> Renderer<'a> {
         let (w, h) = crate::frame_size(now.comp.width, now.comp.height, self.opts.scale);
         let blurred = self.opts.motion_blur && self.comp_motion_blur(&now);
         let (above, below) = (self.visible_layers(&now), self.visible_layers(&then));
-        if self.opts.roi.is_some() || !above.iter().chain(&below).all(|l| self.bounded(l)) {
+        // Changes above a fixed backdrop cannot feed back through its blur.
+        // A miss at either time leaves the full stack subject to bounded().
+        let start = self.shared_backdrop_end(&now, &then, &above, &below).unwrap_or(0);
+        let (above, below) = (&above[start..], &below[start..]);
+        if self.opts.roi.is_some() || !above.iter().chain(below).all(|l| self.bounded(l)) {
             return None;
         }
         // (a layer is found by its id)
@@ -182,7 +186,7 @@ impl<'a> Renderer<'a> {
             // Copying the rest costs about as much as drawing it.
             all.is_none_or(|a| area(a) * 4 < u64::from(w) * u64::from(h) * 3).then_some(())
         };
-        for l in &above {
+        for l in above {
             let key = walk_now.alone(&now, l, blurred)?;
             let old = if below.iter().any(|b| b.id == l.id) { Some(walk_then.alone(&then, l, blurred)?) } else { None };
             // A blurred layer shows its motion around the time, which its key does not hold.
@@ -341,6 +345,36 @@ impl<'a> Renderer<'a> {
             kept.insert(key, r);
         }
         Some(r)
+    }
+
+    /// Limit CPU composition to a fixed output crop, keeping the original canvas
+    /// coordinates for placement and sampling. Unlike damage, this has to hold
+    /// even on the first frame, and across both times of a field render.
+    pub fn clip_output(&mut self, comp: effectcraft_project::ItemId, rect: PxRect) -> bool {
+        if self.opts.backend != crate::Backend::Cpu || self.opts.roi.is_some() || self.clip.is_some() || self.depth != 0 {
+            return false;
+        }
+        let Some(comp) = self.project.comp(comp) else { return false };
+        let (w, h) = crate::frame_size(comp.width, comp.height, self.opts.scale);
+        if !rect.within(w, h) || area(rect) == 0 {
+            return false;
+        }
+        // Inspect the whole stack without evaluating it. Stay away from external
+        // reads, cross-layer sampling and adjustments that need their neighbours.
+        let local = |l: &Layer| {
+            matches!(l.source, LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text | LayerSource::Null)
+                && !l.switches.adjustment
+                && l.track_matte.is_none()
+                && !l.preserve_transparency
+                && self.bounded(l)
+                && !cache::has_expression(&l.props)
+                && (!l.switches.effects || l.effects().is_none_or(|fx| fx.groups().all(|g| !g.enabled)))
+        };
+        if !comp.layers.iter().all(local) {
+            return false;
+        }
+        self.clip = Some(rect);
+        true
     }
 
     /// The pixels of `rect` of `comp`'s frame at `t`, as [`Renderer::comp_frame`] renders them.

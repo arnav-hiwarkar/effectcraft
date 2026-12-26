@@ -39,9 +39,9 @@ impl<'a> Run<'a> {
             [helper, head, manifest] if helper == "kvazaar-intra" => (Mode::Intra, "craft-hevc-intra", helper, head, manifest),
             [helper, head, manifest] => {
                 let baseline = match helper.as_str() {
-                    "aom-av1" | "aom-av1-rt10" | "aom-av1-good6" => "craft-av1",
+                    "aom-av1" | "aom-av1-rt10" | "aom-av1-rt10-loop" | "aom-av1-good6" => "craft-av1",
                     "kvazaar" => "craft-hevc",
-                    _ => return Err("expected aom-av1, aom-av1-rt10, aom-av1-good6, kvazaar or kvazaar-intra"),
+                    _ => return Err("expected aom-av1, aom-av1-rt10, aom-av1-rt10-loop, aom-av1-good6, kvazaar or kvazaar-intra"),
                 };
                 (Mode::Promotion, baseline, helper, head, manifest)
             }
@@ -53,7 +53,7 @@ impl<'a> Run<'a> {
             }
             _ => {
                 return Err(
-                    "usage: software-bd (aom-av1|aom-av1-rt10|aom-av1-good6|kvazaar|kvazaar-intra|--quality BASE CANDIDATE) HEAD MANIFEST_SHA256 < results.tsv",
+                    "usage: software-bd (AV1_RECIPE|kvazaar|kvazaar-intra|--quality BASE CANDIDATE) HEAD MANIFEST_SHA256 < results.tsv",
                 );
             }
         };

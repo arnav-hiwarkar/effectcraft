@@ -305,6 +305,7 @@ impl<'a> Renderer<'a> {
     pub fn new(project: &'a Project, footage: &'a dyn FootageSource, opts: RenderOpts) -> Renderer<'a> {
         Renderer {
             frame_lookup: None,
+            software_preview: false,
             project,
             cycle_checks: None,
             footage,
@@ -996,8 +997,44 @@ impl<'a> Renderer<'a> {
         let mut canvas = Canvas::new(w, h);
         let ctx = self.ctx(comp_id, comp, t);
         let checks = CycleChecks::default();
-        Renderer { cycle_checks: self.cycle_checks.or(Some(&checks)), ..*self }.draw_comp(&ctx, &mut canvas, true);
+        // A backdrop proved fixed during damage analysis can be evicted
+        // before drawing. Rebuild spatial inputs in full on a miss. The
+        // caller still crops the final canvas to the requested rectangle.
+        let clip = self.clip.filter(|_| self.depth != 0 || !comp.layers.iter().any(|l| l.switches.adjustment && !cache::pointwise(l)));
+        Renderer { clip, cycle_checks: self.cycle_checks.or(Some(&checks)), ..*self }.draw_comp(&ctx, &mut canvas, true);
         canvas
+    }
+
+    fn output_as_drawn(&self) -> bool {
+        let out = self.output_pipe();
+        self.depth == 0 && self.opts.roi.is_none() && self.pipe.from_blend().is_none() && out.output().is_none() && out.output_hdr().is_none()
+    }
+
+    /// Like [`Self::comp_frame_cpu_packed_with`], but a declined draw
+    /// stays in float for the movie sink. A float canvas never has to
+    /// round-trip through a full RGBA8 image just to try the byte path.
+    pub fn comp_frame_cpu_over_with<T>(
+        &self,
+        comp_id: ItemId,
+        t: Tick,
+        bg: [f32; 3],
+        consume: impl FnOnce(&crate::ByteRows<'_>) -> Option<T>,
+    ) -> Result<T, Image> {
+        if self.clip.is_none()
+            && self.pipe.levels == Some(255.0)
+            && self.output_as_drawn()
+            && let Some(comp) = self.project.comp(comp_id)
+        {
+            let size = frame_size(comp.width, comp.height, self.opts.scale);
+            let canvas = self.drawn(comp_id, comp, t, size);
+            if let Some(result) = canvas.byte_rows(effectcraft_raster::Pack::Over(bg)).and_then(consume) {
+                return Ok(result);
+            }
+            let mut image = canvas.finish();
+            self.pipe.quantize_region(&mut image, Region::Empty, None);
+            return Err(image);
+        }
+        Err(self.comp_frame_cpu(comp_id, t))
     }
 
     /// The bytes of [`Self::comp_frame_cpu`]'s image. Where nothing is done to the whole frame once
@@ -1016,15 +1053,15 @@ impl<'a> Renderer<'a> {
         to: effectcraft_raster::Pack,
         consume: impl FnOnce(&crate::ByteRows<'_>) -> Option<T>,
     ) -> Result<T, Vec<u8>> {
-        let out = self.output_pipe();
-        let as_drawn = self.depth == 0 && self.opts.roi.is_none() && self.pipe.from_blend().is_none() && out.output().is_none() && out.output_hdr().is_none();
         Err(match self.project.comp(comp_id) {
-            Some(comp) if as_drawn => {
+            Some(comp) if self.output_as_drawn() => {
                 let (w, h) = frame_size(comp.width, comp.height, self.opts.scale);
                 match self.clip {
                     None => {
                         let canvas = self.drawn(comp_id, comp, t, (w, h));
-                        if let Some(result) = canvas.byte_rows(to).and_then(consume) {
+                        if self.pipe.levels == Some(255.0)
+                            && let Some(result) = canvas.byte_rows(to).and_then(consume)
+                        {
                             return Ok(result);
                         }
                         canvas.pack(to)

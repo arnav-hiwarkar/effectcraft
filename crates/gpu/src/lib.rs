@@ -460,6 +460,19 @@ impl Accelerator for Gpu {
         self.start_surface(r, comp, t, bg, format, Some(resize))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn comp_frame_resized_surface_copy(
+        &self,
+        r: &Renderer,
+        comp: ItemId,
+        t: Tick,
+        bg: [f32; 3],
+        format: effectcraft_raster::yuv::surface::Format,
+        resize: effectcraft_render::SurfaceResize,
+    ) -> Option<Pending420<'_, Vec<u8>>> {
+        self.start_resized_surface_copy(r, comp, t, bg, format, resize)
+    }
+
     fn comp_frame_movie8(&self, r: &Renderer, comp: ItemId, t: Tick, to: MoviePack, dither: bool) -> Option<MovieBytes> {
         self.render_movie8(r, comp, t, to, dither)
     }
@@ -511,6 +524,10 @@ impl Accelerator for Gpu {
     fn frame_memory(&self) -> Option<effectcraft_render::FrameMemory> {
         self.ctx.check_health().ok()?;
         self.ctx.frame_memory()
+    }
+
+    fn render_begin(&self) {
+        self.ctx.restart_frame_memory();
     }
 
     fn render_end(&self) {
