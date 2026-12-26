@@ -1,4 +1,4 @@
-//! Consume a final affine Normal layer in the movie packer. This
+//! Consume a final affine Normal or Screen layer in the movie packer. This
 //! removes the intermediate RGBA32F write and read, even with a complex
 //! backdrop. Keep the ordinary walk available on every admission failure.
 
@@ -27,22 +27,39 @@ enum Variant {
     Single,
     Translated,
     Affine,
+    ScreenTranslated,
+    ScreenAffine,
 }
 
 impl Variant {
-    fn shader(self) -> &'static str {
-        match self {
-            Self::Single => include_str!("../../shaders/movie_layer.wgsl"),
-            Self::Translated => concat!(include_str!("../../shaders/movie_translate.wgsl"), include_str!("../../shaders/movie_shutter.wgsl")),
-            Self::Affine => concat!(include_str!("../../shaders/movie_affine.wgsl"), include_str!("../../shaders/movie_shutter.wgsl")),
+    fn affine(self) -> bool {
+        matches!(self, Self::Affine | Self::ScreenAffine)
+    }
+
+    fn shader(self) -> String {
+        if self == Self::Single {
+            return include_str!("../../shaders/movie_layer.wgsl").to_owned();
         }
+        // Keep the HDR quotient helper out of the Normal pipelines. A
+        // compiler rejection or a cold Screen build cannot disable them.
+        let blend = if matches!(self, Self::ScreenTranslated | Self::ScreenAffine) {
+            concat!(include_str!("../../shaders/hdr_division.wgsl"), "\n", include_str!("../../shaders/movie_screen.wgsl"))
+        } else {
+            "fn movie_blend(dst: vec4<f32>, s: vec4<f32>) -> vec4<f32> { return s + dst * (1.0 - s.a); }"
+        };
+        let sample = if self.affine() {
+            include_str!("../../shaders/movie_affine.wgsl")
+        } else {
+            include_str!("../../shaders/movie_translate.wgsl")
+        };
+        [sample, blend, include_str!("../../shaders/movie_shutter.wgsl")].join("\n")
     }
 
     fn words(self) -> usize {
         match self {
             Self::Single => 8,
-            Self::Translated => HEADER_WORDS + 4 * MAX_SHIFTS,
-            Self::Affine => HEADER_WORDS + 12 * MAX_SHIFTS,
+            Self::Translated | Self::ScreenTranslated => HEADER_WORDS + 4 * MAX_SHIFTS,
+            Self::Affine | Self::ScreenAffine => HEADER_WORDS + 12 * MAX_SHIFTS,
         }
     }
 }
@@ -67,7 +84,7 @@ impl YuvPipe {
             .get_or_init(|| {
                 init_resource(device, "surface composite", || {
                     let layer = variant.shader();
-                    let source = [include_str!("../../shaders/yuv.wgsl"), include_str!("../../shaders/movie_sample.wgsl"), layer, shader].join("\n");
+                    let source = [include_str!("../../shaders/yuv.wgsl"), include_str!("../../shaders/movie_sample.wgsl"), &layer, shader].join("\n");
                     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some("surface composite"),
                         source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -182,6 +199,7 @@ pub(in crate::yuv) fn render(e: &mut Enc, pipe: &YuvPipe, r: &Renderer, comp: It
 }
 
 struct Draw {
+    mode: BlendMode,
     at: Placement,
     src: GpuImage,
     opacity: f32,
@@ -200,7 +218,7 @@ fn bounded_sprite(img: &Image) -> bool {
 fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, size: (u32, u32), first: bool) -> Option<Draw> {
     if !matches!(layer.source, LayerSource::Footage { .. } | LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text)
         || layer.switches.adjustment
-        || layer.blend_mode != BlendMode::Normal
+        || !matches!(layer.blend_mode, BlendMode::Normal | BlendMode::Screen)
         || r.quality(layer) == Quality::Wireframe
         || (layer.switches.effects && layer.effects().is_some_and(|fx| !fx.children.is_empty()))
         || r.pipe().to_blend().is_some()
@@ -243,7 +261,7 @@ fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, size: (u32, 
         }
         None => None,
     };
-    Some(Draw { at, src, opacity, bounded, matte, preserve: layer.preserve_transparency })
+    Some(Draw { mode: layer.blend_mode, at, src, opacity, bounded, matte, preserve: layer.preserve_transparency })
 }
 
 fn origin(m: &Mat3, sampling: Sampling, src: &GpuImage, size: (u32, u32)) -> Option<[f32; 2]> {
@@ -282,7 +300,9 @@ impl Draw {
             let [[a, b, _], [c, d, _], _] = m.0;
             [a, b, c, d] != [1.0, 0.0, 0.0, 1.0]
         }) {
-            Variant::Affine
+            if self.mode == BlendMode::Screen { Variant::ScreenAffine } else { Variant::Affine }
+        } else if self.mode == BlendMode::Screen {
+            Variant::ScreenTranslated
         } else if self.at.matrices.len() != 1 || self.matte.is_some() || self.preserve {
             Variant::Translated
         } else {
@@ -317,7 +337,7 @@ impl Draw {
 
     fn place(&self, e: &mut Enc, canvas: &GpuImage, levels: Option<f32>) -> GpuImage {
         if self.matte.is_none() && !self.preserve {
-            return walk::place_uploaded(e, canvas, &self.src, &self.at, BlendMode::Normal, self.opacity, levels);
+            return walk::place_uploaded(e, canvas, &self.src, &self.at, self.mode, self.opacity, levels);
         }
         let size = (canvas.width, canvas.height);
         let (mut iso, mut origin) = match ops::Isolation::new(size, &self.src, &self.at, 1.0) {
@@ -330,7 +350,7 @@ impl Draw {
         if let Some((img, offset, kind)) = &self.matte {
             (iso, origin) = ops::matte_at(e, (&iso, origin), (img, *offset), *kind);
         }
-        ops::blend_at(e, canvas, (&iso, origin), (BlendMode::Normal, self.preserve), self.opacity, self.at.seed, levels)
+        ops::blend_at(e, canvas, (&iso, origin), (self.mode, self.preserve), self.opacity, self.at.seed, levels)
     }
 
     fn plan(&self, size: (u32, u32), levels: Option<f32>, clear: bool, repeat: bool) -> Option<Plan> {
@@ -376,7 +396,7 @@ impl Draw {
         for (i, m) in self.at.matrices.iter().enumerate() {
             // Reject the entire sequence on a miss. Never renormalize
             // a subset of the shutter or switch sources between samples.
-            let ([left, top, right, bottom], taps) = if variant == Variant::Affine {
+            let ([left, top, right, bottom], taps) = if variant.affine() {
                 let record = self.affine(m, size)?;
                 let base = HEADER_WORDS + 12 * i;
                 words[base..base + 12].copy_from_slice(&record);
@@ -408,7 +428,7 @@ impl Draw {
             // Compare the device records, including filter axes or clip
             // bounds. Reuse only consecutive poses, never reorder the sum.
             if i > 0 {
-                let stride = if variant == Variant::Affine { 12 } else { 4 };
+                let stride = if variant.affine() { 12 } else { 4 };
                 let base = HEADER_WORDS + stride * i;
                 if words[base - stride..base] == words[base..base + stride] {
                     flags |= 1u32 << i;
@@ -596,6 +616,91 @@ mod tests {
     }
 
     #[test]
+    fn screen_export_matches_materialized_surfaces_with_job_observers_and_fallback() {
+        let Some(gpu) = gpu() else { return };
+        let g = gpu.context();
+        let pipe = g.yuv_pipe().unwrap();
+        let pipeline = pipe.surface_pipeline(&g.device, None).unwrap();
+        let size = (100, 62);
+        let bg = [0.12, 0.43, 0.23];
+        let t = Tick::from_seconds_f64(0.25);
+        for (depth, kind, rotation, samples, preserve, strict, bicubic) in [
+            (BitDepth::Bpc8, None, 0.0, 1, false, false, false),
+            (BitDepth::Bpc16, Some(MatteKind::Alpha), 0.0, 8, true, true, false),
+            (BitDepth::Bpc32, Some(MatteKind::AlphaInverted), 17.0, 1, false, true, false),
+            (BitDepth::Bpc32, Some(MatteKind::Luma), -11.0, 8, true, false, false),
+            (BitDepth::Bpc32, Some(MatteKind::LumaInverted), 0.0, 8, false, true, false),
+            (BitDepth::Bpc16, Some(MatteKind::AlphaInverted), 0.0, 1, false, true, true),
+        ] {
+            let mut s = Scene::new(depth);
+            s.comp.width = size.0;
+            s.comp.height = size.1;
+            s.comp.enable_motion_blur = samples > 1;
+            s.comp.motion_blur_samples = samples;
+            *s.p.comp_mut(s.cid).unwrap() = s.comp.clone();
+            let mut base = s.solid([0.24, 0.41, 0.73], size.0, size.1);
+            set(&mut base, "transform/opacity", Value::Scalar(47.0));
+            s.push(base);
+            let mut top = s.footage(54, 32);
+            top.blend_mode = BlendMode::Screen;
+            top.preserve_transparency = preserve;
+            top.switches.motion_blur = samples > 1;
+            if bicubic {
+                top.switches.sampling = effectcraft_project::Sampling::Bicubic;
+            }
+            set(&mut top, "transform/opacity", Value::Scalar(71.0));
+            set(&mut top, "transform/rotation", Value::Scalar(rotation));
+            top.props.prop_mut("transform/position").unwrap().keys = vec![
+                Keyframe::new(Tick::ZERO, v3(42.0, 26.0)),
+                Keyframe::new(Tick::from_seconds_f64(0.5), v3(92.5, 47.25)),
+            ];
+            if let Some(kind) = kind {
+                let mut m = s.solid([0.31, 0.54, 0.17], 13, 15);
+                m.switches.video = false;
+                set(&mut m, "transform/position", v3(69.75, 35.5));
+                set(&mut m, "transform/opacity", Value::Scalar(68.0));
+                top.track_matte = Some(TrackMatte { layer: s.push(m), kind });
+            }
+            s.push(top);
+            let format = if depth == BitDepth::Bpc32 { Format::P010Le } else { Format::Nv12 { dither: depth != BitDepth::Bpc8 } };
+            let source = Counted::default();
+            let draw = |fuse: bool, device_lease: bool| {
+                let cache = effectcraft_render::LayerCache::new(8 << 20);
+                let partial = std::sync::atomic::AtomicBool::new(false);
+                let failure = std::sync::OnceLock::new();
+                let mut r = Renderer::new(&s.p, &source, RenderOpts { backend: Backend::Gpu, ..opts() });
+                r.accel = Some(gpu);
+                r.cache = Some(&cache);
+                r.partial = Some(&partial);
+                r.job = strict.then_some(31);
+                r.vector_failure = strict.then_some(&failure);
+                let lease = if device_lease {
+                    r.active_accel().unwrap().comp_frame_surface(&r, s.cid, t, bg, format).unwrap().finish().unwrap()
+                } else {
+                    let packing = Packing { target: Target::StagedSurface, pipeline, resize: None };
+                    let pending = start_for(&mut Enc::new(g), pipe, size, bg, conversion(format), packing, |e| {
+                        if !fuse {
+                            return walk::render(e, &r, s.cid, t).map(MovieInput::from);
+                        }
+                        let input = render(e, pipe, &r, s.cid, t, size, Output::Surface)?;
+                        assert_eq!(input.composite.is_some(), !bicubic, "{depth:?} {kind:?}");
+                        Some(input)
+                    })
+                    .unwrap();
+                    pending.lease(format).unwrap()
+                };
+                assert!(!partial.load(Ordering::Relaxed) && failure.get().is_none());
+                (lease.bytes().to_vec(), source.0.swap(0, Ordering::Relaxed))
+            };
+            let reference = draw(false, false);
+            assert_eq!(draw(true, false), reference, "{depth:?} {kind:?} {bicubic}");
+            if !g.software {
+                assert_eq!(draw(true, true), reference, "device lease {depth:?} {kind:?}");
+            }
+        }
+    }
+
+    #[test]
     fn cropped_movie_matte_keeps_main10_codes_and_counts_only_covered_edge_repeats() {
         let Some(gpu) = gpu() else { return };
         let g = gpu.context();
@@ -623,6 +728,7 @@ mod tests {
             let full = crop.crop(-i64::from(pos[0]), -i64::from(pos[1]), size.0, size.1);
             let padded = g.upload_image(&full).unwrap();
             let mut draw = Draw {
+                mode: BlendMode::Normal,
                 at: Placement { matrices: vec![transform; 2], sampling: Sampling::Bilinear, seed: 0 },
                 src: src.clone(),
                 opacity: 0.81,
@@ -669,6 +775,7 @@ mod tests {
                 b.0[0][2] += 16.0;
             }
             let mut draw = Draw {
+                mode: BlendMode::Normal,
                 at: Placement { matrices: vec![a, b], sampling: Sampling::Bilinear, seed: 0 },
                 src: src.clone(),
                 opacity: 0.77,
@@ -712,6 +819,7 @@ mod tests {
         let g = gpu.context();
         let mirror = Mat3([[-1.0, 0.0, 16.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
         let mut draw = Draw {
+            mode: BlendMode::Normal,
             at: Placement { matrices: vec![Mat3::IDENTITY, mirror, Mat3::IDENTITY], sampling: Sampling::Bilinear, seed: 0 },
             src: g.upload_image(&crate::tests::pattern(1, 16, 16)).unwrap(),
             opacity: 0.8,
