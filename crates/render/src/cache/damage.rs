@@ -296,7 +296,11 @@ mod tests {
                 effectcraft_effects::apply(spec, &ctx, Buf { img, offset, scale: 1.0 }).img
             };
             let part = run(img.crop(8, 10, 24, 16), [-8.0, -10.0]);
-            assert!(part == run(img.clone(), [0.0; 2]).crop(8, 10, 24, 16), "{id}");
+            let whole = run(img.clone(), [0.0; 2]);
+            assert!(part == whole.crop(8, 10, 24, 16), "{id}");
+            // Nor does it matter which pixels are beside it.
+            let line = Image { width: 48 * 40, height: 1, data: img.data.iter().rev().copied().collect() };
+            assert!(run(line, [5.0, 3.0]).data.iter().rev().eq(&whole.data), "{id} in another order");
         }
     }
 }

@@ -171,6 +171,8 @@ pub trait Stored: Copy + Send + Sync {
     fn read(row: &[Self], to: &mut Vec<Px>);
     /// Rounded to `levels`; bytes are always rounded to their own.
     fn write(row: &mut [Self], px: &[Px], levels: Option<f32>);
+    /// Bit for bit.
+    fn same(self, other: Self) -> bool;
 }
 
 impl Stored for Px {
@@ -182,6 +184,10 @@ impl Stored for Px {
         if let Some(levels) = levels {
             quantize_row(row, levels);
         }
+    }
+    #[inline(always)]
+    fn same(self, other: Px) -> bool {
+        self.map(f32::to_bits) == other.map(f32::to_bits)
     }
 }
 
@@ -198,6 +204,10 @@ impl Stored for [u8; 4] {
         for (to, p) in rest.iter_mut().zip(from_rest) {
             *to = quantize_px_u8(*p);
         }
+    }
+    #[inline(always)]
+    fn same(self, other: [u8; 4]) -> bool {
+        self == other
     }
 }
 

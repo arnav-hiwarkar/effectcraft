@@ -988,41 +988,99 @@ impl<'a> Renderer<'a> {
         let origin = self.roi_offset().map_or([0.0; 2], |(x, y, _, _)| [-x, -y]);
         let stride = width as usize;
         let band = (y1 - y0).div_ceil(4 * rayon::current_num_threads()).max(32);
+        // (an effect may be kept to a mask of the layer, so the place matters)
+        let anywhere = matte.is_none() && layer.masks().is_none_or(|m| m.groups().next().is_none());
         canvas[y0 * stride..y1 * stride].par_chunks_mut(band * stride).enumerate().for_each(|(b, rows)| {
             let top = y0 + b * band;
-            let mut below = Image { width: r.x1 - r.x0, height: (rows.len() / stride) as u32, data: Vec::with_capacity(rows.len()) };
-            for row in rows.chunks(stride) {
-                P::read(&row[x0..x1], &mut below.data);
+            if anywhere && let Some(runs) = Runs::of(rows, stride, x0..x1) {
+                // Equal pixels side by side become equal ones: one of them is enough.
+                let mut px = runs.0.clone();
+                let part = Band { stride: px.len(), cols: 0..px.len(), offset: origin, matte: None };
+                self.adjust_band(ctx, layer, &mut px, part, opacity);
+                runs.spread(&px, rows, stride, x0..x1);
+                return;
             }
-            // Effects run in the working space, not the linear blending space.
-            if let Some(c) = self.pipe.from_blend() {
-                color::convert(&mut below, &c);
-            }
-            let below = Buf { img: below, offset: [origin[0] - x0 as f64, origin[1] - top as f64], scale: self.opts.scale };
-            let mut adjusted = self.apply_effects(ctx, layer, below, true).img;
-            if let Some(c) = self.pipe.to_blend() {
-                color::convert(&mut adjusted, &c);
-            }
-            let mut row: Vec<effectcraft_raster::Px> = Vec::with_capacity(x1 - x0);
-            for (j, (stored, adjusted)) in rows.chunks_mut(stride).zip(adjusted.data.chunks(x1 - x0)).enumerate() {
-                let stored = &mut stored[x0..x1];
-                row.clear();
-                P::read(stored, &mut row);
-                let mix = |p: &mut [f32; 4], a: &[f32; 4], k: f32| {
-                    for i in 0..4 {
-                        p[i] += (a[i] - p[i]) * k;
-                    }
-                };
-                match matte {
-                    None => row.iter_mut().zip(adjusted).for_each(|(p, a)| mix(p, a, opacity)),
-                    Some(m) => {
-                        let at = (top + j) * stride;
-                        row.iter_mut().zip(adjusted).zip(&m.data[at + x0..at + x1]).for_each(|((p, a), m)| mix(p, a, m[3] * opacity));
-                    }
-                }
-                P::write(stored, &row, self.pipe.levels);
-            }
+            let offset = [origin[0] - x0 as f64, origin[1] - top as f64];
+            self.adjust_band(ctx, layer, rows, Band { stride, cols: x0..x1, offset, matte: matte.map(|m| &m.data[top * stride..]) }, opacity);
         });
+    }
+
+    fn adjust_band<P: Stored>(&self, ctx: &EvalCtx, layer: &Layer, rows: &mut [P], band: Band<'_>, opacity: f32) {
+        let Band { stride, cols, offset, matte } = band;
+        let mut below = Image { width: cols.len() as u32, height: (rows.len() / stride) as u32, data: Vec::with_capacity(rows.len()) };
+        for row in rows.chunks(stride) {
+            P::read(&row[cols.clone()], &mut below.data);
+        }
+        // Effects run in the working space, not the linear blending space.
+        if let Some(c) = self.pipe.from_blend() {
+            color::convert(&mut below, &c);
+        }
+        let mut adjusted = self.apply_effects(ctx, layer, Buf { img: below, offset, scale: self.opts.scale }, true).img;
+        if let Some(c) = self.pipe.to_blend() {
+            color::convert(&mut adjusted, &c);
+        }
+        let mut row: Vec<effectcraft_raster::Px> = Vec::with_capacity(cols.len());
+        for (j, (stored, adjusted)) in rows.chunks_mut(stride).zip(adjusted.data.chunks(cols.len())).enumerate() {
+            let stored = &mut stored[cols.clone()];
+            row.clear();
+            P::read(stored, &mut row);
+            let mix = |p: &mut [f32; 4], a: &[f32; 4], k: f32| {
+                for i in 0..4 {
+                    p[i] += (a[i] - p[i]) * k;
+                }
+            };
+            match matte {
+                None => row.iter_mut().zip(adjusted).for_each(|(p, a)| mix(p, a, opacity)),
+                Some(m) => row.iter_mut().zip(adjusted).zip(&m[j * stride..][cols.clone()]).for_each(|((p, a), m)| mix(p, a, m[3] * opacity)),
+            }
+            P::write(stored, &row, self.pipe.levels);
+        }
+    }
+}
+
+/// Rows of a canvas to adjust.
+struct Band<'a> {
+    /// Pixels to a row, and those to change.
+    stride: usize,
+    cols: std::ops::Range<usize>,
+    /// Of the first of them, as [`Buf::offset`].
+    offset: [f64; 2],
+    /// The layer's, from the first row on.
+    matte: Option<&'a [effectcraft_raster::Px]>,
+}
+
+/// The runs of equal pixels of some rows, one after the other: a pixel of each.
+struct Runs<P>(Vec<P>);
+
+impl<P: Stored> Runs<P> {
+    /// `None`: they are too short to gain by it.
+    fn of(rows: &[P], stride: usize, cols: std::ops::Range<usize>) -> Option<Runs<P>> {
+        let most = rows.len() / stride * cols.len() / 2;
+        let mut runs = Vec::new();
+        for row in rows.chunks(stride) {
+            for p in &row[cols.clone()] {
+                if runs.last().is_none_or(|last: &P| !last.same(*p)) {
+                    runs.push(*p);
+                }
+            }
+            if runs.len() > most {
+                return None;
+            }
+        }
+        (!runs.is_empty()).then_some(Runs(runs))
+    }
+
+    /// Put `new`, a pixel for each run, in the place of the rows' own.
+    fn spread(&self, new: &[P], rows: &mut [P], stride: usize, cols: std::ops::Range<usize>) {
+        let mut run = 0;
+        for row in rows.chunks_mut(stride) {
+            for p in &mut row[cols.clone()] {
+                if !self.0[run].same(*p) {
+                    run += 1;
+                }
+                *p = new[run];
+            }
+        }
     }
 }
 
