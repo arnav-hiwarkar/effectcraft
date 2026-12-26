@@ -2149,6 +2149,21 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// Cold references may use row conversion even when later frames
+    /// will patch the resulting planes. Return ordinary RGBA on refusal
+    /// so the caller retains its usual conversion scheduling.
+    fn reference_420(&self, renderer: &Renderer<'_>, comp: &Comp, t: Tick, to: Yuv420) -> Result<Frame420, Vec<u8>> {
+        renderer.comp_frame_cpu_packed_with(self.job.comp, t, Pack::Over(comp.background), |rows| {
+            if !self.cpu_sink {
+                return None;
+            }
+            match Pixels::from_rows(Input::Yuv420(to), rows, (comp.width, comp.height))? {
+                Pixels::Yuv420(_, planes) => Some(planes),
+                _ => None,
+            }
+        })
+    }
+
     /// Draw whole references through the same packed CPU path as shared().
     /// Only the previous completed movie tail can occupy slot zero without a draw.
     fn exact_movie(&self, comp: &Comp, ks: &[u64], held: &Held<Pixels>, to: Yuv420) -> Option<Vec<Arc<Pixels>>> {
@@ -2172,7 +2187,7 @@ impl<'a> Cx<'a> {
         let draw = |k, _| {
             let FrameSample::Progressive(t) = self.job.settings.sample(comp, k) else { return None };
             let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
-            Some(self.drawn_noting(k, &renderer, |r| r.comp_frame_cpu_packed(self.job.comp, t, Pack::Over(comp.background))))
+            Some(self.drawn_noting(k, &renderer, |r| self.reference_420(r, comp, t, to)))
         };
         let drawn = batch.draw.clone();
         let mut pictures = Vec::with_capacity(batch.draw.len() + usize::from(carry.is_some()));
@@ -2181,9 +2196,8 @@ impl<'a> Cx<'a> {
             pictures.push(picture);
             carried = Some(files);
         }
-        let made = self.render_frames(batch.draw, draw, |_, rgba| {
-            let rgba = rgba?;
-            let planes = to.convert(&rgba, w as usize, h as usize);
+        let made = self.render_frames(batch.draw, draw, |_, picture| {
+            let planes = picture?.unwrap_or_else(|rgba| to.convert(&rgba, w as usize, h as usize));
             planes.fits(w, h).then(|| Arc::new(Pixels::Yuv420(to, planes)))
         });
         for picture in made {
@@ -2207,7 +2221,6 @@ impl<'a> Cx<'a> {
         use crate::cert::ExactBatch;
 
         if to.codes == Codes420::Eight
-            && !self.cpu_sink
             && let Some(movers) = self
                 .card_movers
                 .get_or_init(|| if crate::switch::Exact::CardHolds.on() { self.timed(Stage::Render, || crate::cert::card_movers(self.job)) } else { None })
@@ -2309,16 +2322,12 @@ impl<'a> Cx<'a> {
             && w.is_multiple_of(2)
             && h.is_multiple_of(2)
             && let FrameSample::Progressive(t) = self.job.settings.sample(comp, k)
-            && let Some(mut renderer) = self.part_renderer(comp, w, h)
+            && let Some(renderer) = self.part_renderer(comp, w, h)
         {
-            let log = self.kept.as_ref().map(|kept| kept.log());
-            let result = {
-                let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
-                renderer.reads = log.as_ref();
-                renderer.comp_frame_cpu_over_with(self.job.comp, t, comp.background, |rows| Pixels::from_rows(input, rows, size))
-            };
-            self.note_reads(k, log);
-            return result;
+            let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
+            return self.drawn_noting(k, &renderer, |r| {
+                r.comp_frame_cpu_over_with(self.job.comp, t, comp.background, |rows| Pixels::from_rows(input, rows, size))
+            });
         }
         Err(effectcraft_render::passes::block_on(self.render_sample(comp, k, on)))
     }

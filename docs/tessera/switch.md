@@ -10,7 +10,7 @@ HEVC period replay, PNG cycles and matte reuse. A feature's own variable wins ov
 
 Not in it, on purpose:
 
-* the CPU sink (`EFFECTCRAFT_TESSERA_SINK`), because card holds stand aside when it is on
+* the CPU sink (`EFFECTCRAFT_TESSERA_SINK`), which can run alongside card holds but still needs paired measurements
 * parallel image sequences, which lost on 16-bit PNG and have no wide measurement
 * splice replay, even groups, encoder priors, saliency, AV1 holds and PNG levels, which change the file
 * GPU switches and the memory and process budgets, which need their own trials
