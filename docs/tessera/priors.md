@@ -1,5 +1,10 @@
 # Optional movie input priors
 
+The [HEVC search and held input experiment](hint-oracle.md) extends this
+original design. It adds a guarded codec delta, verified shared-plane reuse
+for HEVC and AV1, and a sparse search plane. The original ProRes scope and
+kill criteria below describe the first experiment.
+
 ## Hypothesis
 
 A small, frame-local hint plane can carry source information to a movie encoder
