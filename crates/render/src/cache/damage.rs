@@ -320,7 +320,7 @@ impl<'a> Renderer<'a> {
         let r = match layer.source {
             // A movie's or sequence's picture has the size its file gives it.
             LayerSource::Footage { .. } if cache::layer_key(ctx, layer, 1.0, false, false).is_none() => return None,
-            // Drawn at its comp's size: placed as its picture is, without drawing that.
+            // Normally the original grid bounds the placement without drawing it.
             LayerSource::Comp { item } if !dressed => {
                 let nc = self.project.comp(item)?;
                 if !nc.covers(ctx.nested_time(layer)) {
@@ -329,8 +329,20 @@ impl<'a> Renderer<'a> {
                 // (a proxy, frame blending, Essential Properties: another picture than the comp's)
                 let (_, _, _, scale) = self.precomp_source(ctx, layer)?;
                 let (width, height) = crate::frame_size(nc.width, nc.height, scale);
-                let buf = Buf { img: Image { width, height, data: vec![] }, offset: [0.0; 2], scale };
-                let r = crate::layers::land_rect(&self.placement(ctx, layer, &buf), &buf, w, h);
+                let grid = Buf { img: Image { width, height, data: vec![] }, offset: [0.0; 2], scale };
+                // Trimming can change the adaptive shutter count. Even a
+                // larger source rectangle can miss a short excursion between
+                // its sample times. Use the actual cached picture for motion,
+                // or redraw the frame if it would be rendered just for this.
+                let may_trim = width.max(height) > effectcraft_effects::GRID_ALIGN && self.mb_on(ctx, layer) && self.trims(ctx, layer);
+                let picture = if may_trim && animated(ctx, layer) {
+                    self.nested_content_key(ctx, layer)?;
+                    Some(self.content_buf(ctx, layer)?)
+                } else {
+                    None
+                };
+                let buf = picture.as_deref().unwrap_or(&grid);
+                let r = crate::layers::land_rect(&self.placement(ctx, layer, buf), buf, w, h);
                 if area(r) == 0 && self.must_read(item) {
                     return None;
                 }

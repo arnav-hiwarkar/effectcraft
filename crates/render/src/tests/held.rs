@@ -240,6 +240,48 @@ fn frames_patched_from_the_frame_before_match_frames_drawn_whole() {
 }
 
 #[test]
+fn trimmed_precomp_damage_includes_motion_between_the_untrimmed_shutter_samples() {
+    let (mut p, cid, mut comp) = setup();
+    let mut inner = Comp::new(192, 64, FrameRate::FPS_30, comp.duration);
+    let dot = solid(&mut p, &inner, [1.0, 0.5, 0.0], 12, 12);
+    inner.layers.push(dot);
+    let item = p.add_item("Strip", effectcraft_color::Label::Red, None, effectcraft_project::ItemKind::Comp(inner.into()));
+    let mut pre = build::layer(&mut p, &comp, "Strip", LayerSource::Comp { item }, (192, 64), None);
+    pre.switches.motion_blur = true;
+    comp.enable_motion_blur = true;
+    comp.shutter_angle = 360.0;
+    comp.shutter_phase = 0.0;
+    comp.motion_blur_samples = 2;
+    let at = |n| FrameRate::FPS_30.tick_of(n);
+    let t = |hundredths: i64| Tick(at(12).0 + at(1).0 * hundredths / 100);
+    // Scaling the centered strip by ten percentage points gives eleven
+    // shutter samples before trim and five after. Only the latter hits 1/4.
+    position(&mut pre, &[(t(24), 35.0), (t(25), 158.0), (t(26), 35.0)]);
+    pre.props.prop_mut("transform/scale").unwrap().keys =
+        [30.0, 40.0].into_iter().zip([at(12), at(13)]).map(|(s, time)| Keyframe::new(time, Value::Vec3([s, s, 100.0]))).collect();
+    comp.layers.push(pre);
+    *p.comp_mut(cid).unwrap() = comp;
+    let cache = crate::LayerCache::default();
+    let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let whole = r.comp_frame(cid, at(12));
+    assert!(whole.get(158, 50)[3] > 0.0);
+    for cached in [false, true] {
+        if cached {
+            (r.cache, r.job) = (Some(&cache), Some(1));
+        }
+        match r.damage(cid, at(11), at(12), &DrawnRects::default()) {
+            Damage::Nothing => panic!("shutter excursion was lost"),
+            Damage::Whole => {}
+            Damage::Rect(c) => {
+                assert!(c.x0 <= 158 && c.x1 > 158);
+                let part = r.comp_region(cid, at(12), c);
+                assert!(part == whole.crop(i64::from(c.x0), i64::from(c.y0), part.width, part.height));
+            }
+        }
+    }
+}
+
+#[test]
 fn moving_pointwise_adjustment_repairs_both_footprints_across_tile_and_odd_canvas_edges() {
     use effectcraft_color::BlendMode;
     use effectcraft_project::BitDepth;
