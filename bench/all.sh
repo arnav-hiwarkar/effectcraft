@@ -2,7 +2,7 @@
 # One part of the measurements: exports with each build or allocator interleaved, or profiles.
 D=$(dirname "$0"); mkdir -p $BENCH/proj $BENCH/out; L=/usr/lib/x86_64-linux-gnu
 R="timeout 900 python3 $D/run.py"
-[ -e $BENCH/cli-base ] || cp $BENCH/cli-fast $BENCH/cli-base
+[ -e $BENCH/cli-base ] || cp $BENCH/cli-short $BENCH/cli-base
 python3 $D/gen.py $BENCH/cli-base
 case $1 in
 profile)
@@ -61,6 +61,13 @@ short-*)
   S="--project $BENCH/proj/$p.ecproj --comp Main"; [ $p = demo ] && S=(--demo --comp "EffectCraft Intro") || S=($S)
   $BENCH/cli-fast render "${S[@]}" --out $BENCH/ref.mov --format prores | tail -1
   for b in wave short wave short wave short; do $R $b cli-$b $p $f REF=$BENCH/ref.mov; done;;
+serial-*)
+  IFS=- read -r _ p f <<<$1; P=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-*tools*/perf 2>/dev/null | head -1)
+  S=(--project $BENCH/proj/$p.ecproj --comp Main); [ $p = demo ] && S=(--demo --comp "EffectCraft Intro")
+  e=mp4; [ $f = webm ] && e=webm; [ $f = prores ] && e=mov
+  $R short cli-short $p $f
+  $P record -q -F 997 -e cpu-clock -o $BENCH/perf.data $BENCH/cli-short render "${S[@]}" --out $BENCH/out/s.$e --format $f 2>&1 | tail -1 | cut -c1-600
+  $P script -i $BENCH/perf.data -F tid,cpu,time,ip,sym 2>/dev/null | python3 $D/serial.py;;
 gnow-*)
   IFS=- read -r _ p f <<<$1
   S="--project $BENCH/proj/$p.ecproj --comp Main"; [ $p = demo ] && S=(--demo --comp "EffectCraft Intro") || S=($S)
