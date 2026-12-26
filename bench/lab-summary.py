@@ -6,7 +6,8 @@ from pathlib import Path
 from statistics import geometric_mean, median
 
 RATES = (20000, 22, 32)
-SCENES = {"title", "hold", "cards", "demo", "moving", "dense", "ramp10"}
+ORIGINALS = {"title", "cards", "demo", "moving"}
+SCENES = ORIGINALS | {"hold", "dense", "ramp10"}
 
 
 def read_runs(files):
@@ -28,6 +29,13 @@ def read_runs(files):
     return runs
 
 
+def report_group(label, speed):
+    worst = min(speed, key=speed.get)
+    regression = max(0, 1 / speed[worst] - 1)
+    print(f"{label}   Geomean {geometric_mean(speed.values()):.3f}x   "
+          f"worst {worst}   max regression {regression:.2%}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", type=Path, nargs="+")
@@ -36,24 +44,29 @@ def main():
     missing = [(r, s) for r in RATES for s in sorted(scenes) if (r, s) not in runs]
     if missing:
         raise SystemExit(f"Missing verified pairs {missing}")
-    print("Encoder time only. Each input counts once per rate. Hold is a title subset.")
-    failed = False
+    print("Encoder time only. Times are medians. Speed is the median of five paired ratios.")
+    print("Each input counts once per rate. Original scenes are " + ", ".join(sorted(ORIGINALS)) + ".")
+    print("Hold is part of title. Dense derives from moving. Ramp10 is synthetic.")
+    failures = []
     for r in RATES:
         print(f"\nRate {r}   scene        base ms    rest ms    paired speed   paired time change")
         speed = {}
         for scene in sorted(scenes):
             base, rest, ratio = runs[r, scene]
             speed[scene] = ratio
-            target = 2 if scene in {"title", "hold"} else 1 / 1.01
-            flag = " HOLD" if ratio < target else ""
-            failed |= bool(flag)
+            needs_double = scene in {"title", "hold"}
+            target = 2 if needs_double else 1 / 1.01
+            flag = ""
+            if ratio < target:
+                flag = " HOLD"
+                reason = "speed below 2x" if needs_double else "elapsed time increased over 1%"
+                failures.append(f"rate {r} {scene} ({reason})")
             print(f"{scene:18} {base:10.3f} {rest:10.3f} {ratio:7.3f}x {1 / ratio - 1:+9.2%}{flag}")
-        worst = min(speed, key=speed.get)
-        regression = max(0, 1 / speed[worst] - 1)
-        print(f"Geomean {geometric_mean(speed.values()):.3f}x   worst {worst}   max regression {regression:.2%}")
-    print("Partial corpus only. No whole-export, alpha or metadata verdict.")
-    if failed:
-        raise SystemExit("Hold for performance review")
+        report_group("Original scenes", {s: speed[s] for s in sorted(ORIGINALS)})
+        report_group("All inputs", speed)
+    print("Partial corpus only. No whole-export, alpha or metadata verdict.", flush=True)
+    if failures:
+        raise SystemExit("Hold for performance review\n" + "\n".join(failures))
 
 
 if __name__ == "__main__":
