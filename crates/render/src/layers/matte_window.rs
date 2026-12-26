@@ -63,6 +63,37 @@ mod tests {
     use effectcraft_raster::Sampling;
 
     #[test]
+    fn sparse_adjustment_shutter_keeps_subthreshold_edges_across_misses() {
+        let size = (131, 73);
+        let mut src = Image::new(size.0, size.1);
+        src.data[31 * 131 + 22] = [1e-12; 4];
+        src.data[34 * 131 + 41] = [0.8; 4];
+        let poses = vec![Mat3::translate(vec2(-2.75, 0.125)), Mat3::translate(vec2(11.5, -5.5)), Mat3::translate(vec2(200.0, 0.0))];
+        let mut pl = Placement { matrices: poses, sampling: Sampling::Nearest, seed: 0 };
+        for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
+            pl.sampling = sampling;
+            let rect = masked_window(size, &pl, &src).unwrap();
+            let mut source = WarpSource::new(&src);
+            let (crop, x, y) = source.isolated_shutter_window(size, &pl.matrices, sampling, 1.0, Some(rect.to_rect())).unwrap();
+            let mut full = Image::new(size.0, size.1);
+            assert!(source.blend_shutter(&mut full, &pl.matrices, &WarpOpts { sampling, ..Default::default() }));
+            let expanded = crop.crop(-i64::from(x), -i64::from(y), size.0, size.1);
+            assert!(crop.data.len() < full.data.len() / 4);
+            assert!(full.data.iter().any(|p| p[3] > 0.0 && p[3] < 1e-8));
+            assert!(expanded.data.iter().zip(&full.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{sampling:?}");
+        }
+        // A late parent scale invalidates the support proof even if earlier
+        // poses were translations. A minified sample can read a different mip.
+        pl.matrices.push(Mat3::scale(vec2(0.25, 0.25)));
+        assert!(masked_window(size, &pl, &src).is_none());
+        pl.matrices = vec![Mat3::IDENTITY];
+        src.data[31 * 131 + 5][3] = f32::NAN;
+        assert!(masked_window(size, &pl, &src).unwrap().x0 <= 5);
+        src.data.fill([1.0; 4]);
+        assert!(masked_window(size, &pl, &src).is_none());
+    }
+
+    #[test]
     fn clipped_shutter_keeps_the_weight_of_misses_and_refuses_unsafe_exteriors() {
         let size = (127, 79);
         let mut buf = Buf { img: Image::new(size.0, size.1), offset: [0.0; 2], scale: 1.0 };

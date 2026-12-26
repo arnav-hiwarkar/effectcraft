@@ -979,7 +979,16 @@ fn compare_matte_window(moving: bool) {
 
 #[test]
 fn masked_canvas_adjustment_reduces_the_moving_provider_before_trimming_final_coverage() {
+    for parent_motion in [false, true] {
+        compare_masked_adjustment(parent_motion);
+    }
+}
+
+fn compare_masked_adjustment(parent_motion: bool) {
     let (mut p, cid, comp) = setup();
+    let mut parent = solid(&mut p, &comp, [1.0; 3], 200, 100);
+    parent.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([180.0, 40.0, 0.0])), Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([20.0, 60.0, 0.0]))];
     let mut matte = solid(&mut p, &comp, [0.8, 0.2, 0.4], 200, 100);
     matte.switches.motion_blur = true;
     matte.props.prop_mut("transform/position").unwrap().keys =
@@ -987,13 +996,18 @@ fn masked_canvas_adjustment_reduces_the_moving_provider_before_trimming_final_co
     let mut layer = solid(&mut p, &comp, [1.0; 3], 200, 100);
     layer.switches.adjustment = true;
     layer.props.prop_mut("transform/position").unwrap().value = Value::Vec3([100.25, 50.5, 0.0]);
-    let mask = build::mask(&mut Ids(&mut p.next_id), "Patch", ShapePath::rect([173.0, 42.0], 34.0, 21.0), MaskMode::Add, [0; 3]);
+    let mut mask = build::mask(&mut Ids(&mut p.next_id), "Patch", ShapePath::rect([173.0, 42.0], 34.0, 21.0), MaskMode::Add, [0; 3]);
+    if parent_motion {
+        layer.parent = Some(parent.id);
+        layer.switches.motion_blur = true;
+        mask.get_mut("feather").unwrap().value = Value::Vec2([3.0, 6.0]);
+    }
     layer.props.sub_mut("masks").unwrap().children.push(mask.into());
     add_effect_200(&mut p, &mut layer, "ec.blur.gaussian", &[("blurriness", Value::Scalar(4.0))]);
     let c = p.comp_mut(cid).unwrap();
     c.enable_motion_blur = true;
     let id = matte.id;
-    c.layers.extend([matte, layer]);
+    c.layers.extend([matte, layer, parent]);
     let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
     let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(0.5));
     let mut layer = ctx.comp.layers[1].clone();
@@ -1005,6 +1019,7 @@ fn masked_canvas_adjustment_reduces_the_moving_provider_before_trimming_final_co
         layer.track_matte = Some(TrackMatte { layer: id, kind });
         let mut foot = r.layer_source(&ctx, &layer).unwrap();
         crate::masks::apply(&ctx, &layer, &mut foot, r.mask_blur(&ctx, &layer));
+        assert_eq!(r.placement(&ctx, &layer, &foot).matrices.len() > 1, parent_motion);
         let mut placed = crate::Image::new(200, 100);
         let mut coverage = crate::Image::new(200, 100);
         r.place(&ctx, &layer, &foot, &mut placed, BlendMode::Normal, 1.0);
@@ -1018,13 +1033,16 @@ fn masked_canvas_adjustment_reduces_the_moving_provider_before_trimming_final_co
         }
         let mut actual = backdrop.clone();
         crate::layers::MATTE_WINDOW_PIXELS.set(0);
+        crate::layers::MASKED_FOOT_PIXELS.set(0);
         let crate::color::Region::Rect(covered) = r.draw_layer(&ctx, &layer, &mut actual, false) else { panic!("expected cropped adjustment") };
-        let mut bounds = [200, 100, 0, 0];
+        let mut bounds = [200u32, 100, 0, 0];
         for (i, _) in coverage.data.iter().enumerate().filter(|(_, p)| p[3] != 0.0) {
             let (x, y) = (i as u32 % 200, i as u32 / 200);
             bounds = [bounds[0].min(x), bounds[1].min(y), bounds[2].max(x + 1), bounds[3].max(y + 1)];
         }
         assert_eq!([covered.x0, covered.y0, covered.x1, covered.y1], bounds);
+        let foot_pixels = crate::layers::MASKED_FOOT_PIXELS.get();
+        assert!(foot_pixels > 0 && foot_pixels < coverage.data.len() / 4);
         let pixels = crate::layers::MATTE_WINDOW_PIXELS.get();
         assert!(pixels > 0 && pixels < coverage.data.len() / 4);
         assert_ne!(expected.data, backdrop.data);
