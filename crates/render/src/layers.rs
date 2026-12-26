@@ -832,17 +832,18 @@ impl<'a> Renderer<'a> {
         }
         if self.paired_effect_motion(ctx, layer) {
             let canvas = canvas.image();
-            let backdrop = canvas.clone();
+            // The original canvas remains the immutable backdrop until every
+            // sample succeeds. Initialize the scratch image on its first use.
             let mut accumulated = Image::new(canvas.width, canvas.height);
-            let mut sample_canvas = backdrop.clone();
+            let mut sample_canvas = Image { width: canvas.width, height: canvas.height, data: Vec::new() };
             let sampled = self.sample_paired_effect_motion(ctx, layer, |sample, at, weight| {
-                sample_canvas.data.clone_from(&backdrop.data);
+                sample_canvas.data.clone_from(&canvas.data);
                 sample.draw_layer(at, layer, &mut sample_canvas, blank);
-                for (dst, src) in accumulated.data.iter_mut().zip(&sample_canvas.data) {
+                accumulated.data.par_iter_mut().zip(&sample_canvas.data).with_min_len(4096).for_each(|(dst, src)| {
                     for channel in 0..4 {
                         dst[channel] += src[channel] * weight;
                     }
-                }
+                });
                 Some(())
             });
             if sampled.is_some() {
