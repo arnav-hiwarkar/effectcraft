@@ -1319,6 +1319,80 @@ impl<'a> Renderer<'a> {
         if covered.x0 >= covered.x1 || covered.y0 >= covered.y1 {
             return Region::Empty;
         }
+        let canvas = canvas.image();
+        let Some((mut adjusted, seen)) = self.adjusted_backdrop(ctx, layer, canvas, covered) else { return Region::Full };
+        // The adjusted pixel of the first covered one.
+        let (left, top) = (covered.x0 - seen.x0, covered.y0 - seen.y0);
+        if let Some(c) = self.pipe.to_blend() {
+            // The return transform is pixel-local even when the stack was
+            // unbounded. Its coordinates are relative to the effect input.
+            let output = color::PxRect { x0: left, y0: top, x1: covered.x1 - seen.x0, y1: covered.y1 - seen.y0 };
+            color::convert_rect(&mut adjusted, output, &c);
+        }
+        if layer.blend_mode != BlendMode::Normal {
+            // The adjusted comp is a layer in that mode over the comp below, as in After Effects:
+            // an adjustment layer with no effects in Screen screens the comp with itself (#2618).
+            let mut iso = adjusted;
+            if covered != seen {
+                iso = iso.crop(i64::from(left), i64::from(top), covered.x1 - covered.x0, covered.y1 - covered.y0);
+            }
+            if let Some(matte) = &matte {
+                iso.data.par_iter_mut().zip(matte.image.data.par_iter()).for_each(|(p, m)| {
+                    for c in p.iter_mut() {
+                        *c *= m[3];
+                    }
+                });
+            }
+            canvas.blend_from_at(&iso, covered.x0, covered.y0, layer.blend_mode, opacity, layer.id.0 as u32);
+            return Region::Rect(covered);
+        }
+        let (stride, from) = (size.0 as usize, adjusted.width as usize);
+        let cols = covered.x0 as usize..covered.x1 as usize;
+        canvas.data[covered.y0 as usize * stride..covered.y1 as usize * stride].par_chunks_mut(stride).enumerate().for_each(|(j, row)| {
+            let adjusted = &adjusted.data[(top as usize + j) * from + left as usize..];
+            let matte = matte.as_ref().map(|m| &m.image.data[j * m.image.width as usize..]);
+            for (x, (c, a)) in row[cols.clone()].iter_mut().zip(adjusted).enumerate() {
+                let k = matte.map_or(1.0, |m| m[x][3]) * opacity;
+                for i in 0..4 {
+                    c[i] += (a[i] - c[i]) * k;
+                }
+            }
+        });
+        Region::Rect(covered)
+    }
+
+    /// One directional kernel reads the unchanged backdrop. Without a
+    /// colour conversion it can borrow even a whole-canvas input.
+    fn directional_backdrop(&self, ctx: &EvalCtx, layer: &Layer, canvas: &Image, covered: color::PxRect) -> Option<Image> {
+        let fx = layer.effects().filter(|_| layer.switches.effects)?;
+        let mut enabled = fx.groups().filter(|g| g.enabled);
+        let g = enabled.next()?;
+        if !matches!(&g.kind, effectcraft_project::GroupKind::Effect { effect } if effect == "ec.blur.directional")
+            || enabled.next().is_some()
+            || self.active_accel().is_some()
+            || self.pipe.from_blend().is_some()
+            || !self.opts.scale.is_finite()
+            || self.opts.scale <= 0.0
+            || fx.any_prop(&mut |p| p.has_expression())
+        {
+            return None;
+        }
+        let params = effectcraft_effects::flatten_params(g, &mut |p| ctx.value(layer, p));
+        let output = [covered.x0, covered.y0, covered.x1, covered.y1];
+        let length = params.f("length") * self.opts.scale;
+        let mut img = effectcraft_raster::directional_blur_region(canvas, params.f("direction"), length, [0; 2], output)?;
+        // Match run_effect_stack before opacity, matte and blend.
+        self.pipe.quantize(&mut img);
+        Some(img)
+    }
+
+    /// Return working-space pixels and the exact rectangle they occupy in the canvas.
+    fn adjusted_backdrop(&self, ctx: &EvalCtx, layer: &Layer, canvas: &Image, covered: color::PxRect) -> Option<(Image, color::PxRect)> {
+        if let Some(img) = self.directional_backdrop(ctx, layer, canvas, covered) {
+            return Some((img, covered));
+        }
+        let size = (canvas.width, canvas.height);
+        let whole = color::PxRect { x0: 0, y0: 0, x1: size.0, y1: size.1 };
         // Effects that read around a pixel need the comp below beyond the layer as well.
         let reach = self.adjustment_reach(ctx, layer);
         let seen = reach.map_or(whole, |[rx, ry]| {
@@ -1326,7 +1400,6 @@ impl<'a> Renderer<'a> {
             color::PxRect { x0: covered.x0.saturating_sub(rx), y0: covered.y0.saturating_sub(ry), x1, y1 }.clamp_to(size.0, size.1)
         });
         let (width, height) = (seen.x1 - seen.x0, seen.y1 - seen.y0);
-        let canvas = canvas.image();
         let (ox, oy) = self.out_offset();
         let o = [-ox - f64::from(seen.x0), -oy - f64::from(seen.y0)];
         let img = if seen == whole { canvas.clone() } else { canvas.crop(i64::from(seen.x0), i64::from(seen.y0), width, height) };
@@ -1349,12 +1422,9 @@ impl<'a> Renderer<'a> {
         // other effects keep the usual frame-change and crop handling.
         let compact_offset = [o[0] - f64::from(left), o[1] - f64::from(top)];
         let compact_size = (covered.x1 - covered.x0, covered.y1 - covered.y0);
-        let compact = output.is_some() && adjusted.offset == compact_offset && (adjusted.img.width, adjusted.img.height) == compact_size;
-        let (seen, o, (width, height)) = if compact {
-            (covered, compact_offset, compact_size)
-        } else {
-            (seen, o, (width, height))
-        };
+        if output.is_some() && adjusted.offset == compact_offset && (adjusted.img.width, adjusted.img.height) == compact_size {
+            return Some((adjusted.img, covered));
+        }
         // An effect that changed the frame (Motion Tile's Output size): back onto the canvas.
         if let Some((dx, dy)) =
             effectcraft_effects::adjustment_crop(adjusted.offset, o, (adjusted.img.width, adjusted.img.height), (width, height))
@@ -1362,46 +1432,9 @@ impl<'a> Renderer<'a> {
             adjusted.img = adjusted.img.crop(dx, dy, width, height);
         }
         if adjusted.img.width != width || adjusted.img.height != height {
-            return Region::Full;
+            return None;
         }
-        // The adjusted pixel of the first covered one.
-        let (left, top) = (covered.x0 - seen.x0, covered.y0 - seen.y0);
-        if let Some(c) = self.pipe.to_blend() {
-            // The return transform is pixel-local even when the stack was
-            // unbounded. Its coordinates are relative to the effect input.
-            let output = color::PxRect { x0: left, y0: top, x1: covered.x1 - seen.x0, y1: covered.y1 - seen.y0 };
-            color::convert_rect(&mut adjusted.img, output, &c);
-        }
-        if layer.blend_mode != BlendMode::Normal {
-            // The adjusted comp is a layer in that mode over the comp below, as in After Effects:
-            // an adjustment layer with no effects in Screen screens the comp with itself (#2618).
-            let mut iso = adjusted.img;
-            if covered != seen {
-                iso = iso.crop(i64::from(left), i64::from(top), covered.x1 - covered.x0, covered.y1 - covered.y0);
-            }
-            if let Some(matte) = &matte {
-                iso.data.par_iter_mut().zip(matte.image.data.par_iter()).for_each(|(p, m)| {
-                    for c in p.iter_mut() {
-                        *c *= m[3];
-                    }
-                });
-            }
-            canvas.blend_from_at(&iso, covered.x0, covered.y0, layer.blend_mode, opacity, layer.id.0 as u32);
-            return Region::Rect(covered);
-        }
-        let (stride, from) = (size.0 as usize, width as usize);
-        let cols = covered.x0 as usize..covered.x1 as usize;
-        canvas.data[covered.y0 as usize * stride..covered.y1 as usize * stride].par_chunks_mut(stride).enumerate().for_each(|(j, row)| {
-            let adjusted = &adjusted.img.data[(top as usize + j) * from + left as usize..];
-            let matte = matte.as_ref().map(|m| &m.image.data[j * m.image.width as usize..]);
-            for (x, (c, a)) in row[cols.clone()].iter_mut().zip(adjusted).enumerate() {
-                let k = matte.map_or(1.0, |m| m[x][3]) * opacity;
-                for i in 0..4 {
-                    c[i] += (a[i] - c[i]) * k;
-                }
-            }
-        });
-        Region::Rect(covered)
+        Some((adjusted.img, seen))
     }
 
     /// How many pixels of the comp below, around each it changes, the adjustment layer's effects

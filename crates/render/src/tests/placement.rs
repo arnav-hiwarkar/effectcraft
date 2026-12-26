@@ -539,7 +539,7 @@ fn linear_blend_converts_the_covered_output_of_local_and_full_input_stacks() {
         let v = ((i * 37 + i / 200) % 1024) as f32 / 1023.0;
         *px = [0.4 * v, 0.17 * v, 0.08, 0.5];
     }
-    for glow in [false, true] {
+    for (glow, directional) in [(false, false), (true, false), (false, true)] {
         let mut small = solid(&mut p, &comp, [1.0; 3], 32, 10);
         small.props.prop_mut("transform/position").unwrap().value = Value::Vec3([168.0, 74.0, 0.0]);
         let mut whole = solid(&mut p, &comp, [1.0; 3], 200, 100);
@@ -547,6 +547,8 @@ fn linear_blend_converts_the_covered_output_of_local_and_full_input_stacks() {
             layer.switches.adjustment = true;
             if glow {
                 add_effect_200(&mut p, layer, "ec.stylize.glow", &[("threshold", Value::Scalar(12.0))]);
+            } else if directional {
+                add_effect_200(&mut p, layer, "ec.blur.directional", &[("direction", Value::Scalar(42.5)), ("length", Value::Scalar(25.25))]);
             } else {
                 for (dim, radius) in [(1, 4.0), (2, 2.0)] {
                     add_effect_200(&mut p, layer, "ec.blur.gaussian", &[("dimensions", Value::Enum(dim)), ("blurriness", Value::Scalar(radius))]);
@@ -567,7 +569,7 @@ fn linear_blend_converts_the_covered_output_of_local_and_full_input_stacks() {
             for (i, &pixel) in actual.data.iter().enumerate() {
                 let (x, y) = (i % 200, i / 200);
                 let expected = if (152..184).contains(&x) && (69..79).contains(&y) { reference.data[i] } else { backdrop.data[i] };
-                assert_eq!(pixel, expected, "glow {glow}, {mode:?}, ({x},{y})");
+                assert_eq!(pixel, expected, "glow {glow}, directional {directional}, {mode:?}, ({x},{y})");
             }
         }
     }
@@ -612,6 +614,7 @@ fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
             ],
             0.0,
         ),
+        (vec![("ec.blur.directional", vec![("direction", Value::Scalar(-48.5)), ("length", Value::Scalar(31.5))])], 0.0),
         (vec![("ec.blur.gaussian", vec![("blurriness", Value::Scalar(4.0)), ("dimensions", Value::Enum(2))])], 0.0),
         (vec![("ec.blur.fastbox", vec![("radius", Value::Scalar(1.75)), ("dimensions", Value::Enum(1))])], 1e-5),
         (vec![blur(4.0), ("ec.channel.invert", vec![]), blur(5.0)], 0.0),
