@@ -437,24 +437,48 @@ fn paired_samples_restart_from_the_same_translucent_backdrop() {
     let (nested, at) = renderer.collapse_into(&ctx, precomp, &collapsed, 1.0).unwrap();
     let layer = &at.comp.layers[0];
     assert!(nested.paired_effect_motion(&at, layer));
-    let base = Image::filled(ctx.comp.width, ctx.comp.height, [0.17, 0.24, 0.35, 0.47]);
-    let mut expected = Image::new(base.width, base.height);
-    nested
-        .sample_paired_effect_motion(&at, layer, |sample, when, weight| {
-            let mut fresh = base.clone();
-            sample.draw_layer(when, layer, &mut fresh, false);
-            for (dst, src) in expected.data.iter_mut().zip(fresh.data) {
-                for c in 0..4 {
-                    dst[c] += src[c] * weight;
+    for (pixel, tail, blank) in [
+        ([0.17, 0.24, 0.35, 0.47], None, false),
+        ([0.0; 4], None, true),
+        ([0.0; 4], Some([0.25, 0.0, 0.0, 0.0]), false),
+        ([0.17, 0.24, 0.35, 0.47], Some([0.17, 0.24, 0.35, 1.0]), false),
+    ] {
+        let mut base = Image::filled(ctx.comp.width, ctx.comp.height, pixel);
+        if let Some(last) = tail {
+            *base.data.last_mut().unwrap() = last;
+        }
+        assert_eq!(crate::layers::uniform_backdrop(&base).is_some(), tail.is_none());
+        let mut expected = Image::new(base.width, base.height);
+        nested
+            .sample_paired_effect_motion(&at, layer, |sample, when, weight| {
+                let mut fresh = base.clone();
+                sample.draw_layer(when, layer, &mut fresh, blank);
+                for (dst, src) in expected.data.iter_mut().zip(fresh.data) {
+                    for c in 0..4 {
+                        dst[c] += src[c] * weight;
+                    }
                 }
-            }
-            Some(())
-        })
-        .unwrap();
-    let mut actual = base;
-    nested.draw_layer(&at, layer, &mut actual, false);
-    assert!(expected.get(100, 50)[3] > expected.get(0, 0)[3]);
-    assert_eq!(actual, expected);
+                Some(())
+            })
+            .unwrap();
+        let mut actual = base;
+        nested.draw_layer(&at, layer, &mut actual, blank);
+        assert!(expected.get(100, 50)[3] > expected.get(0, 0)[3]);
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn flat_shutter_backdrop_requires_identical_float_bits() {
+    let pixel = [-0.0, f32::from_bits(0x7fc0_0011), 0.0, 0.0];
+    let mut base = Image::filled(77, 61, pixel);
+    let flat = crate::layers::uniform_backdrop(&base).unwrap();
+    assert_eq!(flat.map(f32::to_bits), pixel.map(f32::to_bits));
+    base.data[9][0] = 0.0;
+    assert!(crate::layers::uniform_backdrop(&base).is_none());
+    base.data[9] = pixel;
+    base.data[9][1] = f32::from_bits(0x7fc0_0012);
+    assert!(crate::layers::uniform_backdrop(&base).is_none());
 }
 
 /// Original adaptive-density fixture: the child crosses 100 pixels; the parent barely moves, or cancels its

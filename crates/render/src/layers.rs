@@ -833,16 +833,27 @@ impl<'a> Renderer<'a> {
         }
         if self.paired_effect_motion(ctx, layer) {
             let canvas = canvas.image();
-            // The original canvas remains the immutable backdrop until every
-            // sample succeeds. Initialize the scratch image on its first use.
+            // A flat backdrop fits in one pixel. Restore it during reduction
+            // so even an aborted sample sequence leaves the original canvas.
+            // Otherwise keep the original immutable and draw into scratch.
+            let flat = uniform_backdrop(canvas);
             let mut accumulated = Image::new(canvas.width, canvas.height);
             let mut sample_canvas = Image { width: canvas.width, height: canvas.height, data: Vec::new() };
             let sampled = self.sample_paired_effect_motion(ctx, layer, |sample, at, weight| {
-                sample_canvas.data.clone_from(&canvas.data);
-                sample.draw_layer(at, layer, &mut sample_canvas, blank);
-                accumulated.data.par_iter_mut().zip(&sample_canvas.data).with_min_len(4096).for_each(|(dst, src)| {
+                let target = if flat.is_some() {
+                    &mut *canvas
+                } else {
+                    sample_canvas.data.clone_from(&canvas.data);
+                    &mut sample_canvas
+                };
+                sample.draw_layer(at, layer, target, blank);
+                accumulated.data.par_iter_mut().zip(&mut target.data).with_min_len(4096).for_each(|(dst, src)| {
+                    let value = match flat {
+                        Some(pixel) => std::mem::replace(src, pixel),
+                        None => *src,
+                    };
                     for channel in 0..4 {
-                        dst[channel] += src[channel] * weight;
+                        dst[channel] += value[channel] * weight;
                     }
                 });
                 Some(())
@@ -1633,6 +1644,14 @@ fn warp_stack(
         }
         None => warp_sample(target, &st.body, &pl.body, sample, body_mode),
     }
+}
+
+/// Reconstructing a paired shutter's backdrop also has to preserve hidden
+/// colour, signed zero and NaN payloads, even on a nominally blank canvas.
+pub(super) fn uniform_backdrop(canvas: &Image) -> Option<[f32; 4]> {
+    let first = *canvas.data.first()?;
+    let bits = first.map(f32::to_bits);
+    canvas.data.par_iter().with_min_len(4096).all(|px| px.map(f32::to_bits) == bits).then_some(first)
 }
 
 /// Finish a weighted sum on transparent black in its own storage. Match
