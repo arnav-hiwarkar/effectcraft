@@ -1569,6 +1569,22 @@ fn movie_runs(job: &Cx, comp: &Comp, tracks: &MovieTracks, keyint: u32, encoder:
     let mut fresh_end = total;
     let mut capture = None;
     let splice = fmt == OutputFormat::Hevc && job.splice_replay;
+    // One independently decodable sample per frame. Never mix this
+    // in-job packet index with the persistent history's source records.
+    if fmt == OutputFormat::ProRes
+        && !cfg!(target_arch = "wasm32")
+        && first == Some(total)
+        && job.kept.get().is_none()
+        && !job.options.staged_timeline
+        && job.options.hardware.is_none()
+        && !job.output.resize.enabled
+        && std::env::var_os("EFFECTCRAFT_PRORES_REPLAY").is_none_or(|v| v != "0")
+        && let Some(mut store) = job.timed(Stage::Render, || period_packets::PeriodPackets::new(job, comp, total, 1, true))
+        && let Some(end) = store.next_hit()
+    {
+        fresh_end = end;
+        capture = Some(store);
+    }
     if fmt == OutputFormat::Hevc
         && keyint > 0
         && !cfg!(target_arch = "wasm32")
@@ -1634,7 +1650,7 @@ fn replay_groups(
             emit(packet, *at + 1)?;
             *at += 1;
         }
-        log::debug!(target: "effectcraft_export", "Replayed closed HEVC group {start}..{} from this export", *at);
+        log::debug!(target: "effectcraft_export", "Replayed {:?} samples {start}..{} from this export", job.output.format, *at);
     }
     if let Some(stream) = stream {
         stream.begin(*at);
@@ -1982,8 +1998,8 @@ async fn movie_attempt<'a>(
             break;
         }
         if i == fresh_end {
-            // No queued pictures straddle this IDR. The software HEVC encoder emits
-            // immediately and has no delayed samples to drain at an intermediate seam.
+            // Both eligible encoders emit immediately. No queued pictures
+            // straddle this boundary, and no delayed samples need draining.
             fresh_end = replay_groups(job, &mut i, total, &mut capture, stream.as_ref(), |packet, taken| {
                 // Replayed packets already have a source and must never re-enter either capture.
                 let sample = WriteSample { data: &packet.data, duration: rate.den as u32, composition_offset: packet.cto, is_sync: packet.key };
@@ -1999,9 +2015,13 @@ async fn movie_attempt<'a>(
             }
             // Invalid packets restart fresh through EOF. Both types of
             // prefetch must stop at the next hit, even after a multi-batch miss.
-            drop(gops);
-            gops = encoders.groups(job, i..fresh_end)?;
-            trim_gop_caches(fmt, gops.encoders(), i..fresh_end, keyint);
+            // ProRes has no inter-picture state. Retain every admitted
+            // independent worker and resume at the real display index.
+            if brand == Brand::Mp4 {
+                drop(gops);
+                gops = encoders.groups(job, i..fresh_end)?;
+                trim_gop_caches(fmt, gops.encoders(), i..fresh_end, keyint);
+            }
         }
         let mut part = runs.next(i);
         if part.replay() {
