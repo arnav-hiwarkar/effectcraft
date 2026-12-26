@@ -39,6 +39,8 @@ struct Vp9Pair {
     color: vp9::Lane,
     alpha: Option<vp9::Lane>,
     #[cfg(not(target_arch = "wasm32"))]
+    shared: Option<vp9::shared::Shared>,
+    #[cfg(not(target_arch = "wasm32"))]
     _permit: Option<crate::credits::Permit>,
 }
 
@@ -52,7 +54,7 @@ impl Drop for Vp9Pair {
 }
 
 impl Vp9Pair {
-    fn new(tracks: &vp9::Tracks, reuse: bool) -> Self {
+    fn new(tracks: &vp9::Tracks, reuse: bool, _shared: bool) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         let bytes = tracks.scratch(reuse);
         #[cfg(not(target_arch = "wasm32"))]
@@ -65,6 +67,8 @@ impl Vp9Pair {
         Self {
             color: make(&tracks.color),
             alpha: tracks.alpha.as_ref().map(make),
+            #[cfg(not(target_arch = "wasm32"))]
+            shared: if _shared && !reuse { vp9::shared::Shared::new(tracks) } else { None },
             #[cfg(not(target_arch = "wasm32"))]
             _permit: permit,
         }
@@ -135,6 +139,7 @@ pub(crate) fn el_str(out: &mut Vec<u8>, id: u32, s: &str) {
     el(out, id, s.as_bytes());
 }
 
+#[derive(Clone)]
 struct Frame {
     ms: i64,
     track: u64,
@@ -469,6 +474,42 @@ fn repeated_vp9_pair(rgba: &[u8], size: (u32, u32), index: u64, hints: &priors::
     Some(Planes { y: p.y.repeat(count), u: p.u.repeat(count), v: p.v.repeat(count) })
 }
 
+/// Consume only complete colour/coverage pairs on the original key grid.
+/// Never credit a batch truncated by a missing cached packet.
+fn cached_vp9(
+    tracks: &vp9::Tracks,
+    rate: FrameRate,
+    packets: &mut [effectcraft_render::disk_cache::EncodedPacket],
+    start: u64,
+    range: std::ops::Range<u64>,
+) -> Result<Vec<Frame>> {
+    let count = 1 + usize::from(tracks.alpha.is_some());
+    let invalid = || ExportError::Encode("incomplete or unsynchronised cached VP9 group".into());
+    let position = |k: u64| usize::try_from(k.checked_sub(start)?).ok()?.checked_mul(count);
+    let from = position(range.start).ok_or_else(invalid)?;
+    let to = position(range.end).ok_or_else(invalid)?;
+    let batch = packets.get_mut(from..to).ok_or_else(invalid)?;
+    range
+        .zip(batch.chunks_exact_mut(count))
+        .map(|(k, pair)| {
+            let key = k.is_multiple_of(u64::from(tracks.color.keyframe_interval));
+            if pair.iter().any(|packet| packet.key != key || packet.data.is_empty()) {
+                return Err(invalid());
+            }
+            let (color, rest) = pair.split_first_mut().ok_or_else(invalid)?;
+            Ok(Frame {
+                ms: frame_ms(rate, k),
+                track: 1,
+                key,
+                prev_ms: (k > 0).then(|| frame_ms(rate, k - 1)),
+                data: std::mem::take(&mut color.data),
+                alpha: rest.first_mut().map(|a| std::mem::take(&mut a.data)),
+                discard_ns: 0,
+            })
+        })
+        .collect()
+}
+
 pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) -> Result<Report> {
     let rate = job.settings.rate(comp);
     let alpha = job.output.channels == Channels::Rgba;
@@ -495,7 +536,8 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         log::debug!(target: "effectcraft_export", "WebM VP9 lossless alpha outside colour bitrate target");
     }
     let reuse = can_retain && std::env::var("EFFECTCRAFT_VP9_HOLDS").is_ok_and(|v| v == "1");
-    let new_gops = |frames| crate::gop::Gops::new(job, cfg.keyframe_interval, w, h, frames, || Ok(Vp9Pair::new(&tracks, reuse)));
+    let shared = can_retain && crate::switch::Exact::Vp9Shared.on();
+    let new_gops = |frames| crate::gop::Gops::new(job, cfg.keyframe_interval, w, h, frames, || Ok(Vp9Pair::new(&tracks, reuse, shared)));
     let mut gops = new_gops(0..st.total)?;
     let (span_start, span_end) = job.settings.span(comp);
     let mut audio = OpusTrack::new(job, span_start, span_end)?;
@@ -534,7 +576,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     // Under pressure keep VP9 scratch on the calling thread: no colour/alpha join.
     let limited = window.limited();
     let producer = priors::Producer::new(job, comp, (w, h));
-    let encode_frame = |Vp9Pair { color: color_enc, alpha: alpha_enc, .. }: &mut Vp9Pair, px: &Pixels, k: u64| -> Result<Frame> {
+    let submit = |color_enc: &mut vp9::Lane, alpha_enc: &mut Option<vp9::Lane>, px: &Pixels, k: u64| -> Result<Frame> {
         let hints = producer.as_ref().and_then(|producer| producer.for_frame(px, k));
         if hints.as_ref().is_some_and(|h| h.source.is_some()) {
             log::debug!(target: "effectcraft_export", "WebM VP9 scene prior index={k} declined=unsupported");
@@ -574,38 +616,47 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         let a = coverage.map(|packet| packet.data);
         Ok(Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a, discard_ns: 0 })
     };
+    let encode_frame = |pair: &mut Vp9Pair, px: &Pixels, _serial: Option<&std::sync::Arc<Pixels>>, k: u64| {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(shared) = &mut pair.shared {
+            return shared.encode((&mut pair.color, &mut pair.alpha), (px, _serial), k, rate, |color, alpha| submit(color, alpha, px, k));
+        }
+        submit(&mut pair.color, &mut pair.alpha, px, k)
+    };
     let beside = Beside::shared();
     let plan = StreamPlan::vp9(cfg, alpha, total);
     let stream = Stream::new(job, comp, plan, || tracks.description(&codes));
     let mut runs = Runs::new(stream.as_ref(), total, 1);
     runs.repeat(gops.encoders().len());
+    let mut cycles = if can_retain && stream.is_none() && job.splice_replay {
+        job.timed(Stage::Render, || vp9::cycles::Cycles::new(job, comp, total, &tracks))
+    } else {
+        None
+    };
+    let mut pending_replay = 0;
     let mut i = 0;
     let mut pixels = Vec::new();
     while i < total {
-        let part = runs.next(i);
+        let mut part = runs.next(i);
+        let mut replay = None;
+        if let Some(store) = &mut cycles
+            && store.section(job, i, &mut part)?
+        {
+            replay = Some(store.replay(rate, i..window.movie_end(i, part.end))?);
+        }
         let end = window.movie_end(i, part.end);
         if part.fresh && (part.start, part.end) != (0, total) {
             gops = new_gops(part.start..part.end)?;
         }
         // Parallel GOPs render their own frames; a single stream renders one batch ahead.
-        let parallel = gops.parallel() || part.unit.is_some();
-        let kept = part.unit.is_some();
-        let encoded = if let Some(unit) = part.unit {
-            let per_frame = 1 + usize::from(alpha);
-            let packets = unit.packets.chunks_exact_mut(per_frame).skip((i - part.start) as usize);
-            let frames = (i..end).zip(packets).filter_map(|(k, ps)| {
-                let (color, rest) = ps.split_first_mut()?;
-                Some(Frame {
-                    ms: frame_ms(k),
-                    track: 1,
-                    key: color.key,
-                    prev_ms: (k > 0).then(|| frame_ms(k - 1)),
-                    data: std::mem::take(&mut color.data),
-                    alpha: rest.first_mut().map(|a| std::mem::take(&mut a.data)),
-                    discard_ns: 0,
-                })
-            });
-            let frames = frames.collect();
+        let kept = part.unit.is_some() || replay.is_some();
+        let parallel = gops.parallel() || kept;
+        let encoded = if let Some(frames) = replay {
+            pending_replay += end - i;
+            st.advance(end - i)?;
+            frames
+        } else if let Some(unit) = part.unit {
+            let frames = cached_vp9(&tracks, rate, &mut unit.packets, part.start, i..end)?;
             st.advance(end - i)?;
             frames
         } else if parallel {
@@ -614,7 +665,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
                 i..end,
                 render,
                 |encoders, px, k| {
-                    let frame = encode_frame(encoders, px, k)?;
+                    let frame = encode_frame(encoders, px, None, k)?;
                     let bytes = frame.data.capacity() + frame.alpha.as_ref().map_or(0, Vec::capacity);
                     Ok((frame, bytes))
                 },
@@ -630,12 +681,17 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
             let encoders = gops.first();
             let ready = std::mem::take(&mut pixels);
             let encode = || {
-                job.timed(Stage::Encode, || ready.into_iter().enumerate().map(|(j, px)| encode_frame(encoders, &px, i + j as u64)).collect::<Result<Vec<_>>>())
+                job.timed(Stage::Encode, || {
+                    ready.into_iter().enumerate().map(|(j, px)| encode_frame(encoders, &px, Some(&px), i + j as u64)).collect::<Result<Vec<_>>>()
+                })
             };
             let (encoded, next) = job.beside(beside, batch_frames((end..next_end).collect()), encode).await?;
             pixels = next;
             encoded?
         };
+        if let Some(store) = cycles.as_mut().filter(|_| !kept) {
+            store.capture(job, i, &encoded);
+        }
         if let Some(stream) = stream.as_ref().filter(|_| !kept) {
             for f in &encoded {
                 stream.add(&f.data, f.alpha.as_deref(), f.key, 0, 0);
@@ -649,6 +705,9 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
             let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
             job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut frames, end >= total))?;
             job.timed(Stage::Write, || write_clusters(&mut file, &mut seg_len, &mut frames, Frame::packet))?;
+            if pending_replay != 0 {
+                job.wrote_replay(std::mem::take(&mut pending_replay));
+            }
             frames.clear();
         }
         if !parallel {
@@ -957,6 +1016,60 @@ mod tests {
                 assert!((movie.info.duration.unwrap() - expected_ms).abs() < 1e-9);
             }
         }
+    }
+
+    #[test]
+    fn cached_alpha_holds_survive_cluster_and_key_boundaries() {
+        use craft_video::vp9::{EncoderConfig, decode::Decoder};
+        use effectcraft_render::disk_cache::EncodedPacket;
+
+        let cfg = EncoderConfig { width: 16, height: 16, quality: 70, keyframe_interval: 4, ..Default::default() };
+        let tracks = vp9::Tracks::new(cfg, true, true, true);
+        let mut color = vp9::Lane::new(&tracks.color, false, true);
+        let mut alpha = vp9::Lane::new(tracks.alpha.as_ref().unwrap(), false, true);
+        let rate = FrameRate::FPS_29_97;
+        let matte = |k| if k < 3 { 255 } else { 37 };
+        let mut packets = Vec::new();
+        for k in 0..7 {
+            let c = [128; 64];
+            let rgb = color.encode(&[40 + k as u8; 256], &c, &c).unwrap();
+            let a = alpha.encode(&[matte(k); 256], &c, &c).unwrap();
+            tracks.validate(k, &rgb, Some(&a)).unwrap();
+            for frame in [rgb, a] {
+                packets.push(EncodedPacket { key: frame.key, data: frame.data, offset: 0, after: 0 });
+            }
+        }
+        assert!(cached_vp9(&tracks, rate, &mut packets[..13], 0, 0..7).is_err());
+        packets[9].key = false;
+        assert!(cached_vp9(&tracks, rate, &mut packets, 0, 4..7).is_err());
+        packets[9].key = true;
+        let audio = OpusTrack { enc: None, cursor: 0, end: 0, pcm: vec![], packets: 0 };
+        let video = video_track("V_VP9", None, rate, 16, 16, true, Codes { matrix: 1, transfer: 1, primaries: 1 });
+        let (mut bytes, patch, start) = webm_head(frame_ms(rate, 7) as f64, &video, &audio);
+        let mut len = bytes.len() as u64 - start;
+        for range in [0..2, 2..5, 5..7] {
+            let mut frames = cached_vp9(&tracks, rate, &mut packets, 0, range).unwrap();
+            write_clusters(&mut bytes, &mut len, &mut frames, Frame::packet).unwrap();
+        }
+        bytes[patch as usize..start as usize].copy_from_slice(&cluster::segment_size(len).unwrap());
+        let movie = craft_media::matroska::open(bytes.as_slice()).unwrap();
+        let samples = &movie.tracks[0].samples;
+        assert_eq!(samples.len(), 7);
+        let mut decoder = Decoder::with_threads(1);
+        for (i, sample) in samples.iter().enumerate() {
+            assert_eq!(sample.pts, frame_ms(rate, i as u64));
+            assert_eq!(sample.keyframe, i % 4 == 0);
+            if sample.keyframe {
+                decoder = Decoder::with_threads(1);
+            }
+            let (offset, size) = sample.addition.unwrap();
+            let data = &bytes[offset as usize..offset as usize + size as usize];
+            let pictures = decoder.decode(data, sample.pts).unwrap();
+            let [picture] = pictures.as_slice() else { panic!("expected one timed matte") };
+            assert_eq!(picture.pts, sample.pts);
+            assert!(picture.y.as_u8().unwrap().chunks(picture.y_stride).take(16).all(|row| row[..16] == [matte(i as u64); 16]));
+        }
+        assert!(decoder.stats().show_existing > 0);
     }
 
     #[test]

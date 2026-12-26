@@ -961,6 +961,9 @@ fn cropped_style_stacks_match_full_backdrops_and_isolation_bitwise() {
         (true, BlendMode::Multiply, false, false, true),
         (false, BlendMode::Screen, true, true, true),
         (false, BlendMode::Dissolve, false, false, false),
+        (true, BlendMode::Dissolve, false, false, true),
+        (true, BlendMode::DancingDissolve, false, false, false),
+        (true, BlendMode::DancingDissolve, true, true, true),
         (false, BlendMode::StencilAlpha, false, false, false),
     ] {
         let mut layer = ctx.comp.layers[1].clone();
@@ -979,7 +982,7 @@ fn cropped_style_stacks_match_full_backdrops_and_isolation_bitwise() {
         let (mut actual, mut full) = (backdrop.clone(), backdrop.clone());
         let changed = r.composite_styled(&ctx, &layer, &st, &mut actual, 0.61, true);
         r.composite_styled(&ctx, &layer, &st, &mut full, 0.61, false);
-        if matches!(mode, BlendMode::Dissolve | BlendMode::StencilAlpha) {
+        if mode == BlendMode::StencilAlpha {
             assert_eq!(changed, Region::Full);
         } else {
             let Region::Rect(rect) = changed else { panic!("expected a compact style stack") };

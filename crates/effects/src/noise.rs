@@ -1304,7 +1304,7 @@ mod tests {
             let full = render(source.clone(), [-3.25, -2.5], None);
             assert_ne!(full, source, "{id}");
             for (x, y) in [(0, 0), (11, 7), (24, 14)] {
-                let window = crate::AdjustmentWindow { x, y, canvas_width: source.width };
+                let window = crate::AdjustmentWindow { x, y, canvas_width: source.width, output: None };
                 let crop = |img: &Image| img.crop(i64::from(x), i64::from(y), 13, 9);
                 let got = render(crop(&source), [-3.25 - f64::from(x), -2.5 - f64::from(y)], Some(window));
                 let expected = crop(&full);
