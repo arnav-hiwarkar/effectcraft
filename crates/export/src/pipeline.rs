@@ -508,6 +508,8 @@ impl PlaneSource {
 pub(crate) struct Cx<'a> {
     /// Each closed group gets an even share of the bitrate ([`crate::export_even_groups_async`]).
     pub even_groups: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) frontier_pictures: Option<Arc<crate::frontier::Pictures>>,
     pub vector_failure: std::sync::OnceLock<String>,
     /// [`Renderer::partial`]
     partial: std::sync::atomic::AtomicBool,
@@ -735,6 +737,8 @@ impl<'a> Cx<'a> {
             pending: out::Pending::new(job.options.strict_sink_budget),
             phases: Phases::default(),
             even_groups: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            frontier_pictures: None,
             // (a log of every frame's time wants every frame rendered)
             // A helper owns all predictions and rate history. Never inspect or publish
             // cached software packets on that request, even when open declines it.

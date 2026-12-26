@@ -176,7 +176,7 @@ fn cancelling_upgrade_at_final_progress_keeps_the_first_movie() -> std::io::Resu
 fn a_late_link_retains_its_receipt_without_fulfilling_delivery() {
     let mut published = Vec::new();
     let mut run = Run { start: Instant::now(), budget: WINDOW, cancel: &Cancellation::default(), notify: &mut |_| true };
-    let receipt = Publication { index: 0, report: Report::default(), elapsed: WINDOW };
+    let receipt = Publication { index: 0, report: Report::default(), shared_frames: 0, elapsed: WINDOW };
     assert!(matches!(run.record(receipt, &mut published, true), Err(Status::Deadline)));
     assert!(!published.is_empty());
 }
@@ -186,4 +186,46 @@ fn a_failure_cannot_mask_an_elapsed_deadline() {
     let run = Run { start: Instant::now(), budget: Duration::ZERO, cancel: &Cancellation::default(), notify: &mut |_| true };
     let outcome = run.finish(Status::Failed(crate::io("link failed")), 0, Vec::new());
     assert!(outcome.deadline_missed && matches!(outcome.status, Status::Failed(_)));
+}
+
+#[test]
+fn only_compatible_full_span_previews_supply_delivery_inputs() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut project = Project::default();
+    let rate = FrameRate::FPS_25;
+    let comp = Comp::new(64, 64, rate, rate.tick_of(3));
+    let id = project.add_item("Movie", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    let footage = NoFootage;
+    let delivery = OutputModule::default();
+    let preview = OutputModule { bitrate_kbps: delivery.bitrate_kbps / 2, h264_preset: H264Preset::Speed, ..delivery.clone() };
+    let mut changed = preview.clone();
+    changed.crop.enabled = true;
+    let mut baseline = None;
+    for (i, (output, room, reuse)) in [(&preview, 1, false), (&preview, 1 << 20, true), (&changed, 1 << 20, false)].into_iter().enumerate() {
+        let paths = ["preview", "delivery"].map(|name| dir.path().join(format!("{name}-{i}.mp4")).to_string_lossy().into_owned());
+        let pass = |output, index: usize| Pass {
+            estimate: Duration::from_secs(1),
+            job: Job {
+                project: &project,
+                footage: &footage,
+                expr: None,
+                accel: None,
+                comp: id,
+                settings: &settings,
+                output,
+                path: &paths[index],
+                sink: None,
+                nested_switches: true,
+                options: JobOptions { strict_footage: true, ..Default::default() },
+            },
+        };
+        let result = block_on(super::export_shared_async(vec![pass(output, 0)], pass(&delivery, 1), room, WINDOW, &Cancellation::default(), &mut |_| true));
+        assert!(result.delivery_fulfilled());
+        let final_movie = &result.published[1];
+        assert_eq!(final_movie.shared_frames, if reuse { final_movie.report.frames } else { 0 });
+        let bytes = std::fs::read(&paths[1])?;
+        assert_eq!(baseline.get_or_insert_with(|| bytes.clone()), &bytes);
+    }
+    Ok(())
 }
