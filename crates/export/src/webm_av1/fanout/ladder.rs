@@ -97,7 +97,7 @@ impl Rung {
 struct Video {
     first: usize,
     track: Vec<u8>,
-    encoder: Av1,
+    encoder: Av1<'static>,
     scale: Option<usize>,
     packet_room: usize,
     pending: Option<Packet>,
