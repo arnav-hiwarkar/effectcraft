@@ -187,3 +187,132 @@ pub(crate) fn draw<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, size: (
     }));
     Some(Some(canvas))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Gpu;
+    use crate::tests::{Pattern, Scene, gpu, set, v3};
+    use effectcraft_keyframe::{Keyframe, Value};
+    use effectcraft_project::BitDepth;
+    use effectcraft_render::{Accelerator, Backend, LayerCache, RenderOpts};
+    use effectcraft_time::Tick;
+
+    fn draw_at(body: &Arc<Buf>, bounds: [u32; 4], opacity: f32) -> Draw {
+        let mut params = crate::context::Params::default();
+        params.f[3][0] = opacity;
+        params.f[4] = bounds.map(|n| n as f32);
+        Draw { source: Arc::downgrade(body), plan: WarpPlan { params, depth: 0 } }
+    }
+
+    #[test]
+    fn every_changed_pixel_is_covered_once_even_for_reorder_and_one_bit_changes() {
+        let (a, b) = (Arc::new(Buf::default()), Arc::new(Buf::default()));
+        let size = (97, 61);
+        let left = [11, 14, 34, 33];
+        let right = [27, 28, 97, 61];
+        let old = [draw_at(&a, left, 0.5), draw_at(&b, right, 1.0)];
+        let step = f32::from_bits(0.5f32.to_bits() + 1);
+        for now in [
+            vec![draw_at(&a, left, step), draw_at(&b, right, 1.0)],
+            vec![draw_at(&b, left, 0.5), draw_at(&b, right, 1.0)],
+            vec![draw_at(&b, right, 1.0), draw_at(&a, left, 0.5)],
+            vec![draw_at(&b, right, 1.0)],
+            vec![draw_at(&a, [96, 60, 97, 61], 0.5)],
+            vec![],
+        ] {
+            let origins = dirty(size, &old, &now);
+            assert!(!origins.is_empty());
+            for y in 0..size.1 {
+                for x in 0..size.0 {
+                    // Independent oracle: compare the ordered inputs at every pixel.
+                    let inputs = |stack: &[Draw]| {
+                        stack
+                            .iter()
+                            .filter_map(|d| {
+                                let [l, t, r, b] = d.plan.params.f[4].map(|v| v as u32);
+                                (l <= x && x < r && t <= y && y < b).then_some((d.source.as_ptr(), d.plan.params.f[3][0].to_bits()))
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    let hits = origins
+                        .chunks_exact(2)
+                        .filter(|o| {
+                            let (l, t) = (o[0] as u32, o[1] as u32);
+                            l <= x && x < l + SIDE && t <= y && y < t + SIDE
+                        })
+                        .count();
+                    assert!(hits <= 1 && (hits == 1 || inputs(&old) == inputs(&now)), "pixel {x},{y}");
+                }
+            }
+        }
+        assert!(dirty(size, &old, &old).is_empty());
+    }
+
+    fn scene(depth: BitDepth) -> Scene {
+        let mut s = Scene::new(depth);
+        let mut base = s.solid([0.21, 0.51, 0.71], 97, 61);
+        set(&mut base, "transform/opacity", Value::Scalar(55.0));
+        s.push(base);
+        let mut card = s.solid([0.5003, 0.101, 0.904], 9, 7);
+        card.props.prop_mut("transform/position").unwrap().keys =
+            vec![Keyframe::new(Tick::ZERO, v3(15.75, 16.25)), Keyframe::new(Tick::from_seconds_f64(0.5), v3(96.5, 60.5))];
+        card.out_point = Tick::from_seconds_f64(0.75);
+        set(&mut card, "transform/opacity", Value::Scalar(63.0));
+        s.push(card);
+        let mut cover = s.solid([0.91, 0.25, 0.11], 11, 13);
+        set(&mut cover, "transform/position", v3(14.5, 13.5));
+        s.push(cover);
+        s
+    }
+
+    #[test]
+    fn gpu_matches_full_warp_across_seams_trims_and_abandoned_frames() {
+        let Some(g) = gpu() else { return };
+        let mut ctx = g.ctx.without_kernel("pointwise");
+        ctx.damage = Some(Default::default());
+        let tiled = Gpu::from_context(ctx);
+        let full = Gpu::from_context(g.ctx.without_kernel("warp_tiles"));
+        for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+            let s = scene(depth);
+            let cache = LayerCache::new(8 << 20);
+            let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, motion_blur: false, ..Default::default() });
+            r.cache = Some(&cache);
+            let history = || tiled.ctx.damage.as_ref().unwrap().lock().unwrap().clone().unwrap();
+            let first = tiled.render(&r, s.cid, Tick::ZERO).unwrap();
+            assert_eq!(first, full.render(&r, s.cid, Tick::ZERO).unwrap());
+            let seed = history();
+            {
+                let mut e = Enc::new(&tiled.ctx);
+                crate::walk::render(&mut e, &r, s.cid, Tick::from_seconds_f64(0.5)).unwrap();
+                assert!(e.damage.as_ref().unwrap().groups < seed.groups);
+            }
+            assert!(Arc::ptr_eq(&seed, &history()), "unsubmitted image was published");
+            for time in [0.5, 0.8, 0.25, 0.0] {
+                let t = Tick::from_seconds_f64(time);
+                let got = tiled.render(&r, s.cid, t).unwrap();
+                let want = full.render(&r, s.cid, t).unwrap();
+                assert!(got == want, "{depth:?} at {time}, first mismatch {:?}", got.data.iter().zip(&want.data).position(|(a, b)| a != b));
+                assert!(history().groups < seed.groups, "sparse dispatch did not run");
+                if time == 0.5 {
+                    assert_ne!(got.data.last(), first.data.last(), "odd corner never changed");
+                }
+            }
+            let mut hold = Enc::new(&tiled.ctx);
+            let held = crate::walk::render(&mut hold, &r, s.cid, Tick::ZERO).unwrap();
+            assert_eq!(hold.pending_dispatches(), 0);
+            assert_eq!(hold.download(&held).unwrap(), first);
+            if depth == BitDepth::Bpc32 {
+                let bg = [0.2, 0.4, 0.9];
+                let times = [0.5, 0.8].map(Tick::from_seconds_f64);
+                let pending = times.map(|t| tiled.comp_frame_main10(&r, s.cid, t, bg).unwrap());
+                for (p, t) in pending.into_iter().zip(times) {
+                    let want = full.comp_frame_main10(&r, s.cid, t, bg).unwrap().finish().unwrap();
+                    assert_eq!(p.finish().unwrap(), want);
+                }
+            }
+            tiled.ctx.clear_uploads();
+            assert!(tiled.ctx.damage.as_ref().unwrap().lock().unwrap().is_none());
+        }
+    }
+}
