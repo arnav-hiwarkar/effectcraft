@@ -8,7 +8,6 @@ use std::io::Write;
 
 use effectcraft_project::Comp;
 use effectcraft_project::render_queue::{Channels, RateControlMode};
-use effectcraft_render::disk_cache::EncodedPacket;
 use effectcraft_time::Tick;
 
 use crate::encode::{Packet, VideoEncoder, encode_gop_frame};
@@ -45,7 +44,7 @@ fn cluster(blocks: &mut [Block]) -> Vec<u8> {
 /// Keep the next frame for a later export.
 fn keep(stream: &Option<Stream<'_, '_>>, p: &Packet) {
     if let Some(stream) = stream {
-        stream.add(&[EncodedPacket { data: p.data.clone(), key: p.key, offset: 0, after: 0 }], 0);
+        stream.add(&p.data, None, p.key, 0, 0);
     }
 }
 

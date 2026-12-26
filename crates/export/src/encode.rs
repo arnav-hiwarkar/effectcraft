@@ -14,7 +14,6 @@ use effectcraft_project::render_queue::{
 use effectcraft_project::{BitDepth, Comp, ProjectSettings};
 use effectcraft_raster::yuv::{BLOCK, Codes420, Frame420, Planes, Yuv420, luma_chroma};
 use effectcraft_render::color::PxRect;
-use effectcraft_render::disk_cache::EncodedPacket;
 use effectcraft_time::{FrameRate, Tick};
 use rayon::prelude::*;
 use web_time::Instant;
@@ -915,7 +914,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let write_video = |mux: &mut Writer, ps: &[Packet], taken: u64| -> Result<()> {
         for p in ps {
             if let Some(stream) = &stream {
-                stream.add(&[EncodedPacket { data: p.data.clone(), key: p.key, offset: p.cto, after: 0 }], taken);
+                stream.add(&p.data, None, p.key, p.cto, taken);
             }
             mux.write_sample(vt, WriteSample { data: &p.data, duration: rate.den as u32, composition_offset: p.cto, is_sync: p.key }).map_err(mux_err)?;
         }

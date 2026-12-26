@@ -20,7 +20,6 @@ use craft_audio::pcm_export;
 use effectcraft_project::Comp;
 use effectcraft_project::render_queue::{AudioFormat, Channels, OPUS_RATE};
 use effectcraft_raster::yuv::{Codes420, Frame420, Planes, rgba_to_yuv420_mean};
-use effectcraft_render::disk_cache::EncodedPacket;
 use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 
 use crate::encode::{Codes, Input, Pixels, mix, output_codes, pcm_bytes, planes_mismatch};
@@ -430,9 +429,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         };
         if let Some(stream) = stream.as_ref().filter(|_| !kept) {
             for f in &encoded {
-                let packet = |data: &Vec<u8>| EncodedPacket { data: data.clone(), key: f.key, offset: 0, after: 0 };
-                let packets: Vec<_> = std::iter::once(&f.data).chain(&f.alpha).map(packet).collect();
-                stream.add(&packets, 0);
+                stream.add(&f.data, f.alpha.as_deref(), f.key, 0, 0);
             }
             if end == part.end {
                 stream.finish();
