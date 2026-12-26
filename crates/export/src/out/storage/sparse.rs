@@ -89,3 +89,140 @@ pub(super) fn install(dst: &mut File, spool: &mut File, changes: Vec<Range<u64>>
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::super::{Written, install as publish};
+    use super::*;
+
+    fn stage(path: &Path, old: &[u8], new: &[u8]) -> Written {
+        fs::write(path, old).unwrap();
+        let mut files = Written::default();
+        let mut movie = files.stage_movie(path.to_str().unwrap(), true, true).unwrap();
+        movie.write_all(new).unwrap();
+        // Exercise the muxer's final size fixup after a sparse append.
+        movie.rewind().unwrap();
+        movie.write_all(&new[..4]).unwrap();
+        assert_eq!(movie.finish().unwrap(), new.len() as u64);
+        assert!(fs::read(path).unwrap() == old);
+        files
+    }
+
+    fn images() -> (Vec<u8>, Vec<u8>) {
+        let n = ZERO.len();
+        let mut old = vec![0; 64 * n + 13];
+        old[..4].copy_from_slice(b"head");
+        old[n - 1] = 1;
+        old[2 * n] = 2;
+        old[18 * n] = 3;
+        let mut new = old.clone();
+        new[2 * n] = 0;
+        new[3 * n] = 4;
+        new[50 * n + 1] = 5;
+        (old, new)
+    }
+
+    #[test]
+    fn writes_only_changed_blocks_and_keeps_both_complete_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("retry.mov");
+        let (old, new) = images();
+        let mut files = stage(&path, &old, &new);
+        let inode = fs::metadata(&path).unwrap().ino();
+        files
+            .publish_using(
+                None,
+                |_| {},
+                |dst, spool, plan| {
+                    let Install::Changes(ranges) = &plan else { panic!("expected a patch") };
+                    assert!(ranges.len() > 1);
+                    assert!(ranges.iter().map(|r| r.end - r.start).sum::<u64>() < new.len() as u64 / 10);
+                    let mut journal = Vec::new();
+                    spool.rewind()?;
+                    spool.read_to_end(&mut journal)?;
+                    assert!(journal[..new.len()] == new && journal[new.len()..] == old);
+                    publish(dst, spool, plan)
+                },
+            )
+            .unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        assert!(fs::read(&path).unwrap() == new);
+    }
+
+    #[test]
+    fn a_short_patch_or_late_stop_restores_the_full_sparse_original() {
+        for stop_after_copy in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("retry.mov");
+            let (old, new) = images();
+            let mut files = stage(&path, &old, &new);
+            let stop = AtomicBool::new(false);
+            let result = files.publish_using(
+                Some(&stop),
+                |_| {},
+                |dst, spool, plan| {
+                    let Install::Changes(mut ranges) = plan else { panic!("expected a patch") };
+                    if stop_after_copy {
+                        install(dst, spool, ranges)?;
+                        stop.store(true, Ordering::Relaxed);
+                        Ok(())
+                    } else {
+                        ranges.truncate(1);
+                        install(dst, spool, ranges)?;
+                        assert!(fs::read(&path)? != old);
+                        Err(io::ErrorKind::StorageFull.into())
+                    }
+                },
+            );
+            if stop_after_copy {
+                assert!(matches!(result, Err(crate::ExportError::Cancelled)));
+            } else {
+                assert!(matches!(result, Err(crate::ExportError::Io(_))));
+            }
+            assert!(fs::read(path).unwrap() == old);
+        }
+    }
+
+    #[test]
+    fn no_change_does_not_rewrite_and_a_late_same_length_edit_is_preserved() {
+        for edit in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("retry.mov");
+            let (old, new) = images();
+            let mut files = stage(&path, &old, &old);
+            if edit {
+                let stamp = fs::metadata(&path).unwrap().modified().unwrap();
+                fs::write(&path, &new).unwrap();
+                File::options().write(true).open(&path).unwrap().set_modified(stamp).unwrap();
+            }
+            let result = files.publish_using(
+                None,
+                |_| {},
+                |dst, spool, plan| {
+                    assert!(!edit);
+                    assert!(matches!(&plan, Install::Changes(ranges) if ranges.is_empty()));
+                    publish(dst, spool, plan)
+                },
+            );
+            assert_eq!(result.is_err(), edit);
+            assert!(fs::read(path).unwrap() == if edit { new } else { old });
+        }
+    }
+
+    #[test]
+    fn length_changes_fall_back_to_truncating_or_extending_the_movie() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("retry.mov");
+        let (old, mut new) = images();
+        new.truncate(new.len() / 2);
+        for (from, to) in [(&old, &new), (&new, &old)] {
+            stage(&path, from, to).publish(None).unwrap();
+            assert!(fs::read(&path).unwrap() == *to);
+        }
+    }
+}
