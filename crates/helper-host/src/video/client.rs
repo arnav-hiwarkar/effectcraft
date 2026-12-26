@@ -184,6 +184,7 @@ pub struct BridgeReceipt {
     probe_inputs: Option<u32>,
     requested_rate: BridgeRate,
     cqp_probe: Option<[String; 3]>,
+    b1_probe: Option<[(i64, i64, String); 4]>,
 }
 
 #[derive(serde::Deserialize)]
@@ -209,6 +210,7 @@ impl BridgeReceipt {
     fn matches_cqp(&self, api: &str, profile: &str, depth: u8, qp: u8) -> bool {
         let rate = &self.requested_rate;
         self.matches_session(api, profile, depth)
+            && self.b1_probe.is_none()
             && matches!((profile, depth), ("main", 8) | ("main10", 10))
             && (1..=51).contains(&qp)
             && rate.mode == "cqp"
