@@ -320,10 +320,7 @@ impl Draw {
         if let Some((img, kind)) = &self.matte {
             iso = ops::matte(e, &iso, img, *kind);
         }
-        if self.preserve {
-            iso = ops::preserve(e, &iso, canvas);
-        }
-        ops::blend_full(e, canvas, &iso, BlendMode::Normal, self.opacity, self.at.seed, levels)
+        ops::blend_at(e, canvas, (&iso, [0, 0]), (BlendMode::Normal, self.preserve), self.opacity, self.at.seed, levels)
     }
 
     fn plan(&self, size: (u32, u32), levels: Option<f32>, clear: bool, repeat: bool) -> Option<Plan> {
