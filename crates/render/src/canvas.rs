@@ -354,6 +354,28 @@ impl Canvas {
         self.grow_window(next);
     }
 
+    /// Flush preceding children in paint order, then expose a target that
+    /// also covers a moving child's complete shutter. An unrestricted
+    /// caller can still recover the full image, including the clear margins.
+    pub(super) fn isolation_target(&mut self, landing: PxRect) -> Option<(&mut Image, (u32, u32))> {
+        if !self.isolation || !landing.within(self.width, self.height) {
+            return None;
+        }
+        let rect = super::layers::join_rect(self.deferred_crop()?, landing);
+        if rect.x0 == rect.x1 || rect.y0 == rect.y1 || !self.small_window(rect) {
+            return None;
+        }
+        self.grow_window(Some(rect));
+        self.draw_waiting(None);
+        Some((self.as_image(), (rect.x0, rect.y0)))
+    }
+
+    fn small_window(&self, rect: PxRect) -> bool {
+        let area = u64::from(self.width) * u64::from(self.height);
+        let covered = u64::from(rect.x1 - rect.x0) * u64::from(rect.y1 - rect.y0);
+        covered <= area - area / 4
+    }
+
     /// Include previously flushed coverage, if known. An unrestricted
     /// backing store can contain pixels anywhere in the logical frame.
     pub(super) fn deferred_crop(&self) -> Option<PxRect> {
@@ -362,16 +384,9 @@ impl Canvas {
             return None;
         }
         let [x0, y0, x1, y1] = effectcraft_raster::warp::warp_bounds(&self.waiting);
-        let mut rect = PxRect { x0, y0, x1, y1 };
-        if let Some(old) = self.window.filter(|_| self.isolation) {
-            if x0 == x1 || y0 == y1 {
-                return Some(old);
-            }
-            rect = PxRect { x0: x0.min(old.x0), y0: y0.min(old.y0), x1: x1.max(old.x1), y1: y1.max(old.y1) };
-        }
-        let area = u64::from(self.width) * u64::from(self.height);
-        let covered = u64::from(rect.x1 - rect.x0) * u64::from(rect.y1 - rect.y0);
-        (covered <= area - area / 4).then_some(rect)
+        let pending = PxRect { x0, y0, x1, y1 };
+        let rect = self.window.filter(|_| self.isolation).map_or(pending, |old| super::layers::join_rect(old, pending));
+        self.small_window(rect).then_some(rect)
     }
 
     /// [`Canvas::finish`], only the pixels of `r`.

@@ -845,6 +845,18 @@ impl<'a> Renderer<'a> {
             }
             return Region::Empty;
         }
+        let size = (canvas.width, canvas.height);
+        if pl.matrices.len() > 1
+            && self.clip.is_none()
+            && let Region::Rect(bounds) = footprint
+            && let Some((target, origin)) = canvas.isolation_target(bounds)
+        {
+            let opts = WarpOpts { sampling: pl.sampling, opacity, mode: layer.blend_mode, seed: pl.seed, clip: None };
+            if WarpSource::new(&buf.img).blend_shutter_at(target, origin, size, &pl.matrices, &opts, quantize).is_some() {
+                // Each changed span already received the layer's rounding.
+                return Region::Empty;
+            }
+        }
         match self.place_changed(&pl, buf, canvas.image(), blend) {
             Some(_) if quantize.is_some() => Region::Empty,
             drawn => narrow(footprint, drawn),

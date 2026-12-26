@@ -174,11 +174,32 @@ impl<'a> WarpSource<'a> {
     /// of writes. When the canvas is already quantised to `levels`, restore that
     /// invariant after blending each row. Never quantise the individual samples.
     pub fn blend_shutter_changed(&mut self, dst: &mut Image, matrices: &[Mat3], opts: &WarpOpts, levels: Option<f32>) -> Option<[u32; 4]> {
+        let size = (dst.width, dst.height);
+        self.blend_shutter_at(dst, (0, 0), size, matrices, opts, levels)
+    }
+
+    /// As in [`Self::blend_shutter_changed`] on a window of the original
+    /// canvas. Plan on the global grid and refuse before drawing if any
+    /// landing would be lost. Do not change interpolation or dissolve seeds.
+    pub fn blend_shutter_at(
+        &mut self,
+        dst: &mut Image,
+        origin: (u32, u32),
+        size: (u32, u32),
+        matrices: &[Mat3],
+        opts: &WarpOpts,
+        levels: Option<f32>,
+    ) -> Option<[u32; 4]> {
         if opts.mode.is_stencil() || opts.clip.is_some() {
             return None;
         }
-        let plan = self.plan_shutter((dst.width, dst.height), matrices, opts.sampling, None)?;
-        Some(self.draw_shutter(dst, (0, 0), plan, opts, levels))
+        let plan = self.plan_shutter(size, matrices, opts.sampling, None)?;
+        let (x, y) = (origin.0 as usize, origin.1 as usize);
+        let [left, top, right, bottom] = plan.bounds;
+        if !plan.poses.is_empty() && (left < x || top < y || right - x > dst.width as usize || bottom - y > dst.height as usize) {
+            return None;
+        }
+        Some(self.draw_shutter(dst, (x, y), plan, opts, levels))
     }
 
     /// Render a moving layer or matte over transparent black. Keep only the
@@ -2304,6 +2325,23 @@ mod tests {
                 assert!(actual.data.iter().zip(&expected.data).all(|(p, q)| p.map(f32::to_bits) == q.map(f32::to_bits)), "{sampling:?} {mode:?}");
             }
         }
+    }
+
+    #[test]
+    fn shutter_window_refuses_a_late_pose_outside_the_target_before_writing() {
+        let src = test_image(9, 7, 18);
+        let mut source = WarpSource::new(&src);
+        let poses = [Mat3::translate(vec2(51.5, 17.25)), Mat3::translate(vec2(110.0, 21.0))];
+        let opts = WarpOpts { mode: BlendMode::Dissolve, opacity: 0.74, seed: 37, ..Default::default() };
+        let mut full = test_image(159, 79, 13);
+        let mut small = full.crop(43, 11, 41, 29);
+        let before = small.clone();
+        assert!(source.blend_shutter_at(&mut small, (43, 11), (159, 79), &poses, &opts, None).is_none());
+        assert_eq!(small, before);
+        let mut bounded = full.crop(43, 11, 83, 29);
+        let writes = source.blend_shutter_at(&mut bounded, (43, 11), (159, 79), &poses, &opts, None).unwrap();
+        assert_eq!(source.blend_shutter_changed(&mut full, &poses, &opts, None), Some(writes));
+        assert_eq!(bounded, full.crop(43, 11, 83, 29));
     }
 
     #[test]

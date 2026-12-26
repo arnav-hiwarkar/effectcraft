@@ -131,17 +131,35 @@ fn cropped_collapsed_children_match_full_isolation_under_a_parented_shutter_matt
     let cid = p.add_item("Outer", Label::Sandstone, None, ItemKind::Comp(outer.into()));
     for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
         p.settings.bit_depth = depth;
-        for (mode, kind) in [
-            (BlendMode::Normal, MatteKind::Alpha),
-            (BlendMode::Screen, MatteKind::LumaInverted),
-            (BlendMode::Dissolve, MatteKind::AlphaInverted),
-            (BlendMode::StencilAlpha, MatteKind::Alpha),
+        for (mode, kind, moving) in [
+            (BlendMode::Normal, MatteKind::Alpha, false),
+            (BlendMode::Screen, MatteKind::LumaInverted, false),
+            (BlendMode::Dissolve, MatteKind::AlphaInverted, false),
+            (BlendMode::StencilAlpha, MatteKind::Alpha, false),
+            (BlendMode::Screen, MatteKind::AlphaInverted, true),
+            (BlendMode::Normal, MatteKind::Alpha, true),
         ] {
+            let child = p.comp_mut(iid).unwrap();
+            child.enable_motion_blur = true;
+            let edge = &mut child.layers[0];
+            edge.switches.motion_blur = moving;
+            edge.props.prop_mut("transform/position").unwrap().keys = if moving {
+                vec![
+                    Keyframe::new(Tick::ZERO, Value::Vec3([90.0, 109.0, 0.0])),
+                    Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([310.0, 109.0, 0.0])),
+                ]
+            } else {
+                Vec::new()
+            };
             let layer = &mut p.comp_mut(cid).unwrap().layers[0];
             layer.blend_mode = mode;
             layer.preserve_transparency = mode == BlendMode::Screen;
             layer.track_matte = Some(TrackMatte { layer: provider, kind });
-            let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+            let probe = super::ProbeAccel(Default::default());
+            let reads = crate::reads::ReadLog::new();
+            let mut r = Renderer::new(&p, &NoFootage, RenderOpts { backend: crate::Backend::Cpu, motion_blur: true, ..Default::default() });
+            r.accel = Some(&probe);
+            r.reads = Some(&reads);
             let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(0.5));
             let layer = &ctx.comp.layers[0];
             let m = &ctx.comp.layers[1];
@@ -150,7 +168,16 @@ fn cropped_collapsed_children_match_full_isolation_under_a_parented_shutter_matt
             let (sub, at) = r.collapse_into(&ctx, layer, &collapsed, 1.0).unwrap();
             let mut iso = Canvas::new(w, h);
             sub.draw_comp(&at, &mut iso, true);
-            let rect = iso.deferred_crop().unwrap();
+            let rect = if moving {
+                // An ordinary full-image canvas materializes on the first
+                // shutter. The isolated group must keep the compact target.
+                assert!(iso.deferred_crop().is_none());
+                let mut compact = Canvas::isolation(w, h);
+                sub.draw_comp(&at, &mut compact, true);
+                compact.deferred_crop().unwrap()
+            } else {
+                iso.deferred_crop().unwrap()
+            };
             assert!(rect.x0 > 0 && rect.y0 > 0 && (rect.x1 - rect.x0) * (rect.y1 - rect.y0) < w * h / 10);
             // Flush the same children into the full reference. Once the
             // pixels leave the queue, its empty extent must not hide them.
