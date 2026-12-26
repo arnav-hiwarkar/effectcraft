@@ -136,7 +136,7 @@ impl Cycle {
             }
             let path = sequence_path(cx.path, f0 + i as i64);
             bytes += cx.timed(pipeline::Stage::Render, || {
-                if let (Some(stream), Some(kept), Some(reads)) = (stream, &cx.kept, frame.reads) {
+                if let (Some(stream), Some(kept), Some(reads)) = (stream, cx.kept.get(), frame.reads) {
                     kept.note(i, reads.clone());
                     stream.put_file(&[i], frame.data);
                 }
