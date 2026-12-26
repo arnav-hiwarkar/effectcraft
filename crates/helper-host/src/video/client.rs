@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 mod isolation;
 mod pressure;
 mod probe;
+mod vt_layout;
 
 use super::check_hello;
 use super::jobs::{Jobs, MAX_BYTES_IN_FLIGHT, MAX_FRAMES_IN_FLIGHT, SendError, Verdict};
@@ -382,6 +383,7 @@ pub struct VideoHelper<'a> {
     undispatched: Option<u64>,
     dedicated_export: Option<u64>,
     vt: Option<vt::Trial>,
+    vt_depth: vt_layout::Depth,
     last_pressure: Option<(u64, String)>,
     bridge: Option<BridgeReceipt>,
     nvenc_trial: Option<std::ffi::OsString>,
@@ -449,6 +451,7 @@ impl<'a> VideoHelper<'a> {
             return Err(VideoError::Request("no time left to start the video helper".into()));
         }
         let nvenc_trial = isolation::setting(&cmd, "EFFECTCRAFT_NVENC_TRIAL");
+        let vt_depth = vt_layout::Depth::from_command(&cmd);
         let conn = spawn(&mut cmd).map_err(VideoError::Request)?;
         let first = NEXT_JOB.load(std::sync::atomic::Ordering::Relaxed);
         let shared = Some(Shared { exchange, file });
@@ -462,6 +465,7 @@ impl<'a> VideoHelper<'a> {
             undispatched: None,
             dedicated_export: None,
             vt: None,
+            vt_depth,
             last_pressure: None,
             bridge: None,
             nvenc_trial,
@@ -584,14 +588,26 @@ impl<'a> VideoHelper<'a> {
             let message = format!("a {}×{} picture is larger than {} MiB", p.width, p.height, MAX_BYTES_IN_FLIGHT >> 20);
             return Err(VideoError::Job { code: ErrorCode::Unsupported, message });
         }
-        let out_len = (in_len / 4).max(1 << 20);
-        let count = (MAX_BYTES_IN_FLIGHT / in_len).clamp(1, max_slots as u64);
-        let (slots, end) = layout(0, in_len, out_len, count);
         let (hevc_cqp, nvenc_cq) = match hevc {
             Some(HevcRate::Fixed(qp)) => (Some(qp), None),
             Some(HevcRate::Target(target)) => (None, Some(target)),
             None => (None, None),
         };
+        self.check_stop()?;
+        let (device, surface, repeat_surface) = self.negotiate_input(p, picture, hevc)?;
+        let nvenc = device.api.eq_ignore_ascii_case("nvenc");
+        let videotoolbox = device.api.eq_ignore_ascii_case("VideoToolbox");
+        let mut out_len = (in_len / 4).max(1 << 20);
+        let mut count = (MAX_BYTES_IN_FLIGHT / in_len).clamp(1, max_slots as u64);
+        if videotoolbox && max_slots == 2 {
+            if let Some(limit) = vt.as_ref().and_then(vt::Trial::packet_limit) {
+                out_len = out_len.min(limit);
+            }
+            if count == 2 && !self.vt_depth.fits_pair(in_len, out_len, max_exchange_bytes) {
+                count = 1;
+            }
+        }
+        let (slots, end) = layout(0, in_len, out_len, count);
         let build = |job| EncodeOpen {
             job,
             device: p.device.clone(),
@@ -611,10 +627,6 @@ impl<'a> VideoHelper<'a> {
         };
         // A request that can't be written is found before the job, the ids and the regions exist.
         request_line(&VideoRequest::EncodeOpen(build(self.jobs.next_id()))).map_err(VideoError::Request)?;
-        self.check_stop()?;
-        let (device, surface, repeat_surface) = self.negotiate_input(p, picture, hevc)?;
-        let nvenc = device.api.eq_ignore_ascii_case("nvenc");
-        let videotoolbox = device.api.eq_ignore_ascii_case("VideoToolbox");
         let probe = self.adapter.as_ref().map(|a| a.check(&self.version, device, &build(0), self.start_wait())).transpose()?;
         let over_budget =
             || VideoError::Job { code: ErrorCode::Unsupported, message: format!("the video job needs more than {max_exchange_bytes} bytes of exchange space") };
@@ -667,6 +679,13 @@ impl<'a> VideoHelper<'a> {
                 let _ = self.cancel(job);
             }
             return Err(e);
+        }
+        if videotoolbox {
+            log::debug!(
+                target: "effectcraft_helper_host",
+                "VT exchange job {job}: {count} slots, {in_len} input and {out_len} output bytes each, delay {delay}, {} drain bytes",
+                flush.len
+            );
         }
         self.start_by = None;
         self.state.insert(

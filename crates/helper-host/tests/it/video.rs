@@ -124,7 +124,8 @@ impl Fake {
             _ => vec![caps],
         };
         let driver = if self.is("new_driver") { "2.0" } else { "1.0" };
-        let device = Device { id: "nvenc:0".into(), name: "Fake GPU".into(), api: "nvenc".into(), driver: driver.into(), encode, decode: vec![] };
+        let (id, api) = if self.is("vt_single") { ("vt:0", "VideoToolbox") } else { ("nvenc:0", "nvenc") };
+        let device = Device { id: id.into(), name: "Fake GPU".into(), api: api.into(), driver: driver.into(), encode, decode: vec![] };
         let mut devices = vec![device.clone()];
         if self.is("two_devices") {
             devices.push(Device { id: "nvenc:1".into(), ..device });
@@ -300,6 +301,9 @@ impl Fake {
             VideoRequest::EncodeOpen(open) if self.paired() && (open.slots.len() != 2 || !self.slots.is_empty()) => {
                 say(&VideoReply::Error { job: open.job, frame: None, code: ErrorCode::Encoder, message: "wrong slot count or previous job still open".into() });
             }
+            VideoRequest::EncodeOpen(open) if self.is("vt_single") && (open.slots.len() != 1 || !self.slots.is_empty()) => {
+                say(&VideoReply::Error { job: open.job, frame: None, code: ErrorCode::Encoder, message: "expected one fresh VT slot".into() });
+            }
             VideoRequest::EncodeOpen(open) => {
                 self.slots = open.slots;
                 self.held = None;
@@ -309,7 +313,7 @@ impl Fake {
                     codec_config: "AQID".into(),
                     delay: 1,
                     reorder: Some(0),
-                    hardware: self.is("vt_quality"),
+                    hardware: self.is("vt_quality") || self.is("vt_single"),
                     vt_quality_permille: open.vt_quality_permille,
                 });
             }
@@ -426,6 +430,24 @@ fn encode(h: &mut VideoHelper, frames: u8) -> Result<Vec<EncodedPacket>, VideoEr
 
 fn expected(frame: u8) -> Vec<u8> {
     vec![0, 0, 0, 4, frame, 10 + frame, 20 + frame, 30 + frame]
+}
+
+fn vt_single_slot(h: &mut VideoHelper) -> Result<bool, VideoError> {
+    let p = EncodeParams { device: "vt:0".into(), ..params() };
+    // The stand-in reports delay one regardless of the launch estimate.
+    // One slot, two drain outputs. Even one byte less must close the job.
+    let budget = u64::from(WIDTH * HEIGHT * 3 / 2) + (3 << 20);
+    if !matches!(h.open_encoder_bounded(&p, budget - 1), Err(VideoError::Job { code: ErrorCode::Unsupported, .. })) {
+        return Ok(false);
+    }
+    let job = h.open_encoder_bounded(&p, budget)?.job;
+    for frame in 0..6 {
+        let (y, u, v) = picture(frame);
+        h.submit(job, &Picture { y: &y, u: &u, v: &v })?;
+    }
+    let packets = h.finish(job)?;
+    Ok(packets.len() == 6
+        && packets.iter().enumerate().all(|(i, p)| p.pts == i as i64 && p.dts == p.pts && p.key == (i == 0) && p.data == expected(i as u8)))
 }
 
 fn bounded_jobs(h: &mut VideoHelper) -> Result<bool, VideoError> {
@@ -812,6 +834,9 @@ pub fn run_checks(exe: &Path) -> bool {
 
     let bounded = start(exe, "bounded", 5_000).map(|mut h| bounded_jobs(&mut h));
     all &= check("video: the exchange budget includes alignment and delayed output, and a refusal closes the job", matches!(bounded, Ok(Ok(true))), &bounded);
+
+    let single = start(exe, "vt_single", 5_000).map(|mut h| vt_single_slot(&mut h));
+    all &= check("video: one VT slot preserves ordered bytes and reserves the complete live drain", matches!(single, Ok(Ok(true))), &single);
 
     let main10 = start(exe, "main10", 5_000).map(|mut h| main10_job(&mut h));
     all &= check("video: bounded Main10 preserves every Y, U and V word through slot reuse and drain", matches!(main10, Ok(Ok(true))), &main10);
