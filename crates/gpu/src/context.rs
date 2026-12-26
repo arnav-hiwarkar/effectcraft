@@ -1558,7 +1558,22 @@ impl GpuContext {
             max_buffer_size: limits.max_buffer_size,
             ..wgpu::Limits::default()
         };
-        let (device, queue) = adapter.request_device(&device_descriptor(required_limits)).await.map_err(|e| match by_name {
+        let descriptor = device_descriptor(required_limits);
+        #[cfg(not(target_arch = "wasm32"))]
+        let descriptor = {
+            let mut requested = descriptor;
+            let direct = wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
+            if std::env::var("EFFECTCRAFT_GPU_DIRECT_MAP").is_ok_and(|v| v == "1") {
+                if adapter.features().contains(direct) {
+                    requested.required_features |= direct;
+                    log::info!("gpu: requesting directly mappable packed movie buffers");
+                } else {
+                    log::info!("gpu: packed movie buffers require staging on this adapter");
+                }
+            }
+            requested
+        };
+        let (device, queue) = adapter.request_device(&descriptor).await.map_err(|e| match by_name {
             true => format!("no device on {} (picked by WGPU_ADAPTER_NAME): {e}", adapter.get_info().name),
             false => format!("no device: {e}"),
         })?;

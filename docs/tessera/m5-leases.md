@@ -76,3 +76,13 @@ protocol copies and helper repacking are outside these pixel counters.
 At 3840 × 2160 the explicit staging pair accounts for 24,883,200 bytes
 at eight bits and 49,766,400 bytes at ten bits per picture. These numbers
 are derived from layout alone. Regression cases are authored only.
+
+## Device selection
+
+The native headless device previously never requested the feature. Set
+`EFFECTCRAFT_GPU_DIRECT_MAP=1` before creating the context to request
+mappable primary buffers on an adapter advertising that capability. An
+unsupported adapter keeps staging. An externally supplied device keeps its
+original features. A discrete GPU may pay more for storage placement than
+it saves on the explicit copy. Compare submitted and cancelled jobs on
+both memory architectures before changing defaults. Bus cost is unknown.
