@@ -42,7 +42,29 @@ fn check_packets(path: &Path, expected: &[String]) {
     let probe = probe.unwrap();
     assert!(probe.status.success(), "{}", String::from_utf8_lossy(&probe.stderr));
     let packets = String::from_utf8(probe.stdout).unwrap();
-    assert_eq!(packets.lines().collect::<Vec<_>>(), expected);
+    assert!(packets.lines().eq(expected.iter().map(String::as_str)), "{packets} vs {expected:?}");
+}
+
+/// A second decoder and presentation clock where installed. Sample the
+/// result back onto the original frame grid, including the last frame.
+fn check_playback(path: &Path) {
+    let Ok(list) = Command::new("ffmpeg").args(["-hide_banner", "-decoders"]).output() else { return };
+    if !String::from_utf8_lossy(&list.stdout).lines().any(|line| line.split_whitespace().nth(1) == Some("hevc")) {
+        return;
+    }
+    let playback = Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-threads", "1", "-i"])
+        .arg(path)
+        .args(["-an", "-vf", &format!("fps={}/{}", RATE.num, RATE.den), "-threads", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+        .output()
+        .unwrap();
+    assert!(playback.status.success(), "{}", String::from_utf8_lossy(&playback.stderr));
+    let bytes = 64 * 48 * 3;
+    assert_eq!(playback.stdout.len(), FRAMES as usize * bytes);
+    for (k, image) in playback.stdout.chunks_exact(bytes).enumerate() {
+        let center = (24 * 64 + 32) * 3;
+        assert_eq!(image[center] > image[center + 2], k as i64 == RED, "external playback at {k}");
+    }
 }
 
 #[test]
@@ -89,6 +111,7 @@ fn variable_holds_preserve_fractional_timing_audio_and_backward_seeks() {
         ))
         .unwrap();
         let (encodes, written) = counts.expect("VFR admitted");
+        assert_eq!(encodes, 3, "blue, one red exposure, then blue across another proof boundary");
         assert!(report.audio && encodes < written && written < report.frames);
         assert_eq!((done, report.frames), (FRAMES as u64, FRAMES as u64));
         assert_eq!(report.timing.reused_frames, 0);
@@ -112,6 +135,7 @@ fn variable_holds_preserve_fractional_timing_audio_and_backward_seeks() {
         assert_eq!(end, FRAMES * RATE.den);
         assert_eq!(i64::from(video.samples.last().unwrap().duration), RATE.den);
         check_packets(&path, &packets);
+        check_playback(&path);
         let footage = effectcraft_media::probe(&path).unwrap();
         assert_eq!(footage.frame_rate, RATE);
         let pool = MediaPool::new();

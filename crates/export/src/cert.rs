@@ -541,8 +541,8 @@ impl ExactBatch {
 
     /// The duration writer never captures or consumes CFR packets. Like a
     /// splice, it mixes independent audio layers on the original clock.
-    pub(crate) fn for_durations(cx: &crate::Cx<'_>, frames: &[u64]) -> Option<Self> {
-        Self::for_movie(cx, None, frames, MovieProof::Durations)
+    pub(crate) fn for_durations(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64]) -> Option<Self> {
+        Self::for_movie(cx, previous, frames, MovieProof::Durations)
     }
 
     pub(crate) fn for_splice(cx: &crate::Cx<'_>, frames: &[u64]) -> Option<Self> {

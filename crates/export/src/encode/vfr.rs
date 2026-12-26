@@ -8,8 +8,9 @@ use effectcraft_project::render_queue::RateControlMode;
 pub(super) struct Holds<'a> {
     encoder: Hevc<'a>,
     entry: SampleEntry,
-    // Contiguous lengths in source frames. One byte per encoder call.
-    lengths: Vec<u8>,
+    // One encoder call per contiguous pose, independent of seek spacing.
+    lengths: Vec<u32>,
+    group: u32,
 }
 
 pub(super) fn plan<'a>(job: &Cx<'a>, setup: &MovieSetup<'_>) -> Option<Holds<'a>> {
@@ -36,23 +37,30 @@ pub(super) fn plan<'a>(job: &Cx<'a>, setup: &MovieSetup<'_>) -> Option<Holds<'a>
     // Even an all-intra request remains all-intra. Key intervals bound
     // coded pictures between random access points, and every sample is one.
     let limit = (rate.num / rate.den).min(64) as u32;
-    let group = u64::from(limit.min(u32::MAX / tick));
+    let group = limit.min(u32::MAX / tick);
     if group < 8 {
         return None;
     }
-    let mut lengths = Vec::new();
-    let mut start = 0;
+    let mut lengths = Vec::<u32>::new();
+    let mut start = 0u64;
     while start < total {
-        let end = (start + group).min(total);
+        let end = (start + u64::from(group)).min(total);
         let frames: Vec<_> = (start..end).collect();
-        let proof = crate::cert::ExactBatch::for_durations(job, &frames)?;
+        let previous = start.checked_sub(1);
+        let proof = crate::cert::ExactBatch::for_durations(job, previous, &frames)?;
         if proof.slots.len() != frames.len() {
             return None;
         }
         // Equal non-neighbours cannot extend a sample past a pulse or cut.
-        // Slot numbers are local to this proof and never cross boundaries.
-        for run in proof.slots.chunk_by(|a, b| a == b) {
-            lengths.push(u8::try_from(run.len()).ok()?);
+        // Reclassify the preceding instant in this proof. Only the first
+        // run can join it, even when another run also maps to slot zero.
+        for (i, run) in proof.slots.chunk_by(|a, b| a == b).enumerate() {
+            let length = u32::try_from(run.len()).ok()?;
+            if i == 0 && previous.is_some() && run.first() == Some(&0) {
+                *lengths.last_mut()? += length;
+            } else {
+                lengths.push(length);
+            }
         }
         if lengths.len() as u64 * 8 > total {
             return None;
@@ -68,13 +76,13 @@ pub(super) fn plan<'a>(job: &Cx<'a>, setup: &MovieSetup<'_>) -> Option<Holds<'a>
     // Every submission must independently reset the decoder.
     let encoder = Hevc::new(w, h, rate, &output, setup.codes, 1, job.options.stop).ok()?;
     let entry = encoder.variable_entry()?;
-    Some(Holds { encoder, entry, lengths })
+    Some(Holds { encoder, entry, lengths, group })
 }
 
 /// Preserve the native grid for readers that estimate it from the median
 /// sample duration. Both edges are one frame, including the final sample.
 /// The centre carries all the remaining time in one stts delta.
-fn spans(length: u8) -> [u8; 3] {
+fn spans(length: u32) -> [u32; 3] {
     match length {
         0 | 1 => [length, 0, 0],
         2 => [1, 1, 0],
@@ -94,7 +102,10 @@ impl Holds<'_> {
         let mut file = Broadcast { first, copies: Vec::new() };
         let mut options = WriterOptions::new(brand);
         options.movie_timescale = movie_ts;
-        let mut mux: Writer = job.timed(Stage::Write, || Mp4Writer::new(&mut file, options).map_err(mux_err))?;
+        let started = Instant::now();
+        let mux = Mp4Writer::new(&mut file, options).map_err(mux_err);
+        job.add_time(Stage::Write, started);
+        let mut mux: Writer = mux?;
         let (video, mut audio) = tracks.add(job, comp, self.entry, None, &mut mux)?;
         let input = self.encoder.input(job.project.settings.bit_depth);
         let mut index = 0;
@@ -121,24 +132,30 @@ impl Holds<'_> {
                 return Err(enc("HEVC hold requires an independent IDR without reordering"));
             }
             drop(frames);
-            audio.drain(job, &mut mux)?;
-            job.timed(Stage::Write, || -> Result<()> {
-                for count in spans(length).into_iter().filter(|&n| n != 0) {
-                    let duration = u32::from(count).checked_mul(rate.den as u32).ok_or_else(|| enc("HEVC hold duration overflow"))?;
-                    let sample = WriteSample { data: &packet.data, duration, composition_offset: 0, is_sync: true };
-                    mux.write_sample(video, sample).map_err(mux_err)?;
-                    written += 1;
+            let mut remaining = length;
+            while remaining != 0 {
+                check_movie_stop(job)?;
+                let shown = remaining.min(self.group);
+                audio.drain(job, &mut mux)?;
+                job.timed(Stage::Write, || -> Result<()> {
+                    for count in spans(shown).into_iter().filter(|&n| n != 0) {
+                        let duration = count.checked_mul(rate.den as u32).ok_or_else(|| enc("HEVC hold duration overflow"))?;
+                        let sample = WriteSample { data: &packet.data, duration, composition_offset: 0, is_sync: true };
+                        mux.write_sample(video, sample).map_err(mux_err)?;
+                        written += 1;
+                    }
+                    Ok(())
+                })?;
+                remaining -= shown;
+                index += u64::from(shown);
+                // Preserve the CFR mix boundaries, including a partial last frame.
+                while let Some(next) = window.next_end(heard, total).filter(|next| *next <= index) {
+                    let until = if next == total { span_end } else { job.settings.frame_time(comp, next) };
+                    audio.until(job, &mut mux, until, &mut cursor)?;
+                    heard = next;
                 }
-                Ok(())
-            })?;
-            index += u64::from(length);
-            // Preserve the CFR mix boundaries, including a partial last frame.
-            while let Some(next) = window.next_end(heard, total).filter(|next| *next <= index) {
-                let until = if next == total { span_end } else { job.settings.frame_time(comp, next) };
-                audio.until(job, &mut mux, until, &mut cursor)?;
-                heard = next;
+                st.advance(u64::from(shown))?;
             }
-            st.advance(u64::from(length))?;
         }
         check_movie_stop(job)?;
         if index != total || !self.encoder.flush()?.is_empty() {
