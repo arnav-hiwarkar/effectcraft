@@ -20,17 +20,30 @@ chunk offsets or safely recover from an oversized header. It must never guess a
 reservation and patch over payload.
 
 **Limits.** Only native strict streams named with an MP4, MOV or WebM extension
-participate. The writer reserves 768 KiB for three 256 KiB blocks per stream.
+use the worker. It reserves 768 KiB for three 256 KiB blocks per stream.
 A debug log records worker start or synchronous fallback. The reported length
 comes from file metadata after drain and sync. Stage timings include producer
 waits and finalization, without separately measuring concurrent worker time.
-New names require exclusive rename on Unix, so an unsupported volume fails
-publication instead of exposing the usual empty placeholder. Sinks, sequences, private
-timeline outputs and the default path stay synchronous. Existing-file publication
+Synchronous movie writers also require explicit completion, including fallback
+after a failed credit reservation and queue followers. On Unix new movie names
+require exclusive rename or an exclusive hard link. Publication fails when
+neither is available. Sinks, sequences, private timeline outputs and the default
+path stay synchronous. Existing-file publication
 still copies in place with rollback. It is neither atomic to concurrent readers nor
 crash-atomic during that copy. New names retain exclusive publication. No directory
 durability, interruption of a blocked filesystem call or elimination of mux copies
 is promised.
+
+**Sparse raw movies on Linux.** While appending to a new private stage, both
+writers check full 64 KiB runs for exact zeroes. A gap advances the file
+cursor and writes its last byte so even a trailing gap extends the file.
+The worker queues a gap after earlier bytes, avoiding an extra payload copy.
+A positioning seek permanently disables this path before the first header
+patch. Replacement journals, compressed formats and memory sinks stay dense.
+The file's reported length includes all holes. Space savings depend on the
+filesystem. Check allocated blocks separately from producer bytes, queue
+traffic and wall time. Dither and hidden RGB can make transparent pixels
+ineligible. Alternating gaps and data can increase the system call count.
 
 **Reject in later proof** if any movie differs from synchronous mux bytes or reported
 length, a partial new name appears, a late arrival is overwritten, a failed drain

@@ -17,16 +17,19 @@ pub(crate) struct Movie {
 const BLOCK: usize = 64 * 1024;
 static ZERO: [u8; BLOCK] = [0; BLOCK];
 
-enum Run {
+pub(super) enum Run {
     Data(usize),
     Hole(usize),
 }
 
-/// Return the longest leading run of one kind so dense frames keep a
-/// single write. Leave a short tail attached to its preceding data.
-fn leading_run(bytes: &[u8]) -> Run {
+/// Stop looking for the first zero block beyond what a short writer
+/// can accept. Once found at the start, coalesce the whole gap in one
+/// command. A dense frame must take a linear scan even with short writes.
+pub(super) fn leading_run(bytes: &[u8], capacity: usize) -> Run {
     let mut blocks = bytes.chunks_exact(BLOCK);
-    match blocks.position(|block| block == ZERO.as_slice()) {
+    let limit = capacity.div_ceil(BLOCK);
+    let first = blocks.by_ref().take(limit).position(|block| block == ZERO.as_slice());
+    match first {
         None => Run::Data(bytes.len()),
         Some(0) => Run::Hole((1 + blocks.take_while(|block| *block == ZERO.as_slice()).count()) * BLOCK),
         Some(index) => Run::Data(index * BLOCK),
@@ -46,7 +49,7 @@ impl Movie {
 
 impl Write for Movie {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let run = if self.sparse_append && bytes.len() >= BLOCK { leading_run(bytes) } else { Run::Data(bytes.len()) };
+        let run = if self.sparse_append && bytes.len() >= BLOCK { leading_run(bytes, bytes.len()) } else { Run::Data(bytes.len()) };
         let bytes = match run {
             Run::Data(n) => &bytes[..n],
             Run::Hole(n) => {
@@ -91,12 +94,12 @@ mod tests {
     #[test]
     fn a_dense_sample_stays_whole_and_a_single_nonzero_byte_splits_a_hole() {
         let mut sample = vec![7; 5 * BLOCK + 1];
-        assert!(matches!(leading_run(&sample), Run::Data(n) if n == sample.len()));
+        assert!(matches!(leading_run(&sample, sample.len()), Run::Data(n) if n == sample.len()));
         sample[BLOCK..].fill(0);
         sample[4 * BLOCK - 1] = 1;
-        assert!(matches!(leading_run(&sample), Run::Data(n) if n == BLOCK));
-        assert!(matches!(leading_run(&sample[BLOCK..]), Run::Hole(n) if n == 2 * BLOCK));
-        assert!(matches!(leading_run(&sample[3 * BLOCK..]), Run::Data(n) if n == BLOCK));
+        assert!(matches!(leading_run(&sample, sample.len()), Run::Data(n) if n == BLOCK));
+        assert!(matches!(leading_run(&sample[BLOCK..], BLOCK), Run::Hole(n) if n == 2 * BLOCK));
+        assert!(matches!(leading_run(&sample[3 * BLOCK..], sample.len()), Run::Data(n) if n == BLOCK));
     }
 
     #[test]

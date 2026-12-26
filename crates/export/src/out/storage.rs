@@ -1023,7 +1023,14 @@ impl Written {
     #[cfg(not(target_arch = "wasm32"))]
     fn guard_movie(&mut self, out: Out<'static>, sparse: bool) -> Out<'static> {
         // A worker already registered its own completion when it started.
-        let Out::File(file) = out else { return out };
+        let file = match out {
+            Out::Async(mut writer) => {
+                writer.sparse_append = sparse;
+                return Out::Async(writer);
+            }
+            Out::File(file) => file,
+            other => return other,
+        };
         let completion = std::sync::Arc::default();
         self.streams.push(std::sync::Arc::clone(&completion));
         Out::Movie(super::movie::Movie::new(file, completion, sparse))
@@ -3054,6 +3061,33 @@ mod async_movies {
         assert!(files.publish(None).unwrap_err().to_string().contains(&failure));
         assert_eq!(files.remove(), None);
         assert_eq!(fs::read(path).unwrap(), b"original");
+    }
+
+    #[test]
+    fn a_queued_hole_follows_pending_data_and_a_zero_patch_overwrites_it() {
+        static POOL: Pool = Pool::new(usize::MAX);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("movie");
+        let mut files = Written::default();
+        let out = movie(&mut files, &path, &POOL);
+        let mut out = files.guard_movie(out, true);
+        let dense = vec![0xa5; 128 * 1024];
+        let gap = vec![0; 2 * POOL.receipt().live];
+        out.write_all(b"head").unwrap();
+        out.write_all(&dense).unwrap();
+        out.write_all(&gap).unwrap();
+        out.write_all(b"end").unwrap();
+        out.seek(SeekFrom::Start(4)).unwrap();
+        out.write_all(&gap[..dense.len()]).unwrap();
+        let length = out.finish().unwrap();
+        assert_eq!(POOL.receipt().live, 0);
+        assert!(!path.exists());
+        files.publish(None).unwrap();
+        let bytes = fs::read(path).unwrap();
+        assert_eq!(bytes.len() as u64, length);
+        assert_eq!(bytes.len(), dense.len() + gap.len() + 7);
+        assert!(bytes.starts_with(b"head") && bytes.ends_with(b"end"));
+        assert!(bytes[4..bytes.len() - 3].iter().all(|&byte| byte == 0));
     }
 
     #[test]
