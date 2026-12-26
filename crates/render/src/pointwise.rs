@@ -321,19 +321,30 @@ fn run_stages(pipe: Pipe, stages: &[Stage], pixels: &mut [Px]) {
     if let [only] = stages {
         return only.run(pipe, pixels);
     }
-    by_colour(
-        |mut data| {
-            for stage in stages {
-                if stage.table.is_some() {
-                    stage.run(pipe, &mut data);
-                } else {
-                    data = evaluate(pipe, stage.steps, data);
-                }
-            }
-            data
-        },
-        pixels,
-    );
+    by_colour(|data| evaluate_stages(pipe, stages, data), pixels);
+}
+
+fn evaluate_stages(pipe: Pipe, stages: &[Stage], mut data: Vec<Px>) -> Vec<Px> {
+    for stage in stages {
+        if stage.table.is_some() {
+            stage.run(pipe, &mut data);
+        } else {
+            data = evaluate(pipe, stage.steps, data);
+        }
+    }
+    data
+}
+
+/// An adjustment band has already tried the palette and owns its buffer.
+/// Compile independent subruns even if some other effect or blend prevented
+/// a single table for the entire canvas. Avoid copying or re-indexing the band.
+pub(crate) fn apply_band(pipe: Pipe, steps: &[FxStep], mut buf: Buf) -> Buf {
+    if pipe.levels != Some(255.0) || buf.img.data.len() < 4096 {
+        return evaluate_buf(pipe, steps, buf);
+    }
+    let plan = stages(pipe, steps, &buf.img.data);
+    buf.img.data = evaluate_stages(pipe, &plan, buf.img.data);
+    buf
 }
 
 pub(crate) fn apply(pipe: Pipe, steps: &[FxStep], mut buf: Buf) -> Buf {

@@ -593,6 +593,7 @@ fn pointwise_effects_of_a_layer_together_match_one_after_the_other() {
         ids.to_vec(),
         vec!["levels", "curves", "huesaturation"],
         vec!["tint", "tint", "exposure", "levels"],
+        vec!["exposure", "brightnesscontrast", "vibrance", "curves", "levelsic", "channelmixer"],
         vec!["curves", "brightnesscontrast", "huesaturation", "exposure", "levels", "tint", "vibrance", "levelsic", "channelmixer"],
     ]);
     for (depth, stack) in stacks.flat_map(|s| [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32].map(|d| (d, s.clone()))) {
@@ -625,6 +626,10 @@ fn pointwise_effects_of_a_layer_together_match_one_after_the_other() {
             let r = Renderer::new(&p, &crate::NoFootage, RenderOpts::default());
             let input = effectcraft_effects::Buf { img: img.clone(), scale: 1.0, offset: [0.0; 2] };
             let got = r.apply_effects(&ctx, &layer, input.clone(), false);
+            if asked == 0 && stack.len() > 1 {
+                let adjustment = r.apply_effects(&ctx, &layer, input.clone(), true);
+                assert!(adjustment.img == got.img, "pre-indexed adjustment band {depth:?} {stack:?}");
+            }
             assert_eq!(host.0.load(std::sync::atomic::Ordering::Relaxed), asked, "{stack:?}: expressions asked");
             let want = layer.effects().unwrap().groups().fold(input, |buf, g| {
                 let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { panic!() };
