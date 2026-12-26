@@ -145,18 +145,17 @@ impl Input {
     }
 
     pub(crate) fn pack(self, job: &Cx, comp: &Comp, img: &effectcraft_raster::Image, channels: Channels, w: u32, h: u32) -> Pixels {
-        // A compositor fallback already has the final float picture. With
-        // identity fit, flatten RGB in the 4:2:0 writer instead of allocating
-        // a frame of RGBA8. Match Cx::pixels' resolved render depth while
+        // A compositor fallback already has the final float picture. Flatten
+        // RGB and fit to codec dimensions in the same bounded runs.
+        // Match Cx::pixels' resolved render depth while
         // retaining the negotiated mode for later holds and patches.
         let depth = job.project.settings.bit_depth;
         if let Self::Yuv420(to) = self
             && channels == Channels::Rgb
-            && (img.width, img.height) == (w, h)
             && (to.codes != Codes420::Ten || depth == BitDepth::Bpc8)
         {
             let from_float = Yuv420 { dither: depth != BitDepth::Bpc8, ..to };
-            if let Some(frame) = from_float.over_pairs(img, comp.background) {
+            if let Some(frame) = from_float.over_pairs_fitted(img, comp.background, w, h) {
                 return Pixels::Yuv420(to, frame);
             }
         }
@@ -2588,7 +2587,15 @@ mod tests {
             };
             let cx = Cx::new(&job);
             let to = Yuv420::from(codes);
-            for (channels, w, h) in [(Channels::Rgb, 258, 6), (Channels::Rgb, 256, 8), (Channels::Alpha, 258, 6)] {
+            for (channels, w, h) in [
+                (Channels::Rgb, 258, 6),
+                (Channels::Rgb, 256, 8),
+                (Channels::Rgb, 257, 5),
+                (Channels::Rgb, 260, 7),
+                (Channels::Rgb, 1, 1),
+                (Channels::Alpha, 258, 6),
+                (Channels::Alpha, 257, 7),
+            ] {
                 let rgba = cx.pixels(&img, &comp, channels, w, h);
                 let Pixels::Yuv420(mode, frame) = Input::Yuv420(to).pack(&cx, &comp, &img, channels, w, h) else { panic!("expected planes") };
                 assert_eq!(mode, to);

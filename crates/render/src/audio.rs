@@ -123,6 +123,21 @@ fn units_ceil(t: Tick, rate: u32) -> i64 {
     (n.div_euclid(d) + i128::from(n.rem_euclid(d) != 0)) as i64
 }
 
+/// True only when the mixer has no layer to visit in this sample interval.
+/// Ignore solo filtering here: including extra layers can only refuse a skip.
+/// Unlike comp_has_audio, this must include missing footage and every precomp
+/// (including one with a levels expression on an otherwise empty source).
+pub fn empty_audio_span(project: &Project, comp: ItemId, start: Tick, frames: usize, rate: u32) -> bool {
+    if rate == 0 || frames == 0 {
+        return true;
+    }
+    let first = start.to_units_floor(i64::from(rate));
+    let end = first.saturating_add_unsigned(frames as u64);
+    project.comp(comp).is_none_or(|c| {
+        !c.layers.iter().any(|l| l.switches.audio && units_ceil(l.in_point, rate) < end && units_ceil(l.out_point, rate) > first && audible(project, l))
+    })
+}
+
 /// Samples between evaluations of animated levels and per-sample effects: one millisecond, on
 /// a grid of comp sample indices so the result does not depend on where a block starts.
 fn param_step(rate: u32) -> i64 {
@@ -230,6 +245,7 @@ impl MixEnv<'_, '_> {
     /// `m` sample frames of the layer's source audio from layer time `lt` on, played at `speed`
     /// (≥ 0) source samples per comp sample: blended linearly between source samples, or copied
     /// as they are at speed 1. `None` when the layer has no source audio.
+    /// An empty run leaves this piece zero-filled and continues to the next.
     ///
     /// Sources deliver samples on their sample grid (from the sample at or before the time asked
     /// for), so a resampled run reads from that grid sample and starts `x` at `lt`'s exact
@@ -250,6 +266,11 @@ impl MixEnv<'_, '_> {
                 _ => return None,
             },
             LayerSource::Comp { item } => {
+                // Use the full source interval, including the interpolation
+                // sample. The parent still processes its effects and levels.
+                if empty_audio_span(self.sources.project, *item, from, src_n, rate) {
+                    return Some(Vec::new());
+                }
                 if self.sources.project.comp_contains(*item, self.comp_id) {
                     return None;
                 }
@@ -676,6 +697,29 @@ mod tests {
 
     thread_local! {
         pub(super) static CHILD_MIXES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn a_fast_precomp_skips_an_empty_piece_but_keeps_the_later_clip() {
+        let mut p = Project::default();
+        let base = Comp::new(8, 8, FrameRate::new(25, 1), Tick::from_seconds_f64(100.0));
+        let mut leaf = base.clone();
+        let f = Footage { kind: FootageKind::Audio, has_audio: true, ..Default::default() };
+        let item = p.add_item("Sound", effectcraft_color::Label::Red, None, ItemKind::Footage(f));
+        let mut layer = build::layer(&mut p, &base, "Sound", LayerSource::Footage { item }, (0, 0), None);
+        layer.in_point = Tick::from_seconds_f64(40.0);
+        layer.out_point = Tick::from_seconds_f64(50.0);
+        leaf.layers.push(layer);
+        let child = p.add_item("Leaf", effectcraft_color::Label::Red, None, ItemKind::Comp(leaf.into()));
+        let root = nest(&mut p, &base, child, 1);
+        p.comp_mut(root).unwrap().layers[0].stretch = 1.0;
+
+        CHILD_MIXES.set(0);
+        let mixed = mix_comp(&p, &Dc, None, root, Tick::ZERO, 8000, 8000);
+        assert!(mixed[..3200 * 2].iter().all(|&s| s == 0.0));
+        assert!(mixed[3200 * 2..4000 * 2].chunks_exact(2).all(|f| f[0] > 0.0 && f[1] < 0.0));
+        assert!(mixed[4000 * 2..].iter().all(|&s| s == 0.0));
+        assert_eq!(CHILD_MIXES.get(), 1);
     }
 
     #[test]
