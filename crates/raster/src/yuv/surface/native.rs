@@ -11,12 +11,12 @@ const LANES: usize = Cpu::F32_LANES;
 pub(super) const WIDTH: usize = 2 * LANES;
 
 #[inline(always)]
-fn row<const N: usize>(
+fn row<P: Copy, const N: usize>(
     cpu: Cpu,
-    pixels: &[Px; WIDTH],
+    pixels: &[P; WIDTH],
     dst: &mut [[u8; N]; WIDTH],
     origin: [u32; 2],
-    rgb: &impl Fn(Px, u32, u32) -> [f32; 3],
+    rgb: &impl Fn(P, u32, u32) -> [f32; 3],
     code: &impl Fn(f32) -> [u8; N],
 ) -> [[f32; WIDTH]; 2] {
     let mut cb = [cpu.splat_f32s(0.0); 2];
@@ -39,22 +39,39 @@ fn row<const N: usize>(
     [cast(cb), cast(cr)]
 }
 
-#[inline(always)]
-fn identical(a: &[Px; WIDTH], b: &[Px; WIDTH]) -> bool {
-    // Compare all bits, including signed zeros and NaN payloads.
-    let words = |row: &[Px; WIDTH]| -> [u32; WIDTH * 4] { cast(*row) };
-    a[0][0].to_bits() == b[0][0].to_bits() && words(a) == words(b)
+pub(super) trait BlockPixel: Copy {
+    fn identical(a: &[Self; WIDTH], b: &[Self; WIDTH]) -> bool;
 }
 
-type Previous<'a, const N: usize> = (&'a [Px; WIDTH], &'a [Px; WIDTH], &'a [[u8; N]; WIDTH], &'a [[u8; N]; WIDTH], &'a [[u8; N]; WIDTH]);
+impl BlockPixel for Px {
+    #[inline(always)]
+    fn identical(a: &[Self; WIDTH], b: &[Self; WIDTH]) -> bool {
+        // Compare all bits, including signed zeros and NaN payloads.
+        let words = |row: &[Px; WIDTH]| -> [u32; WIDTH * 4] { cast(*row) };
+        a[0][0].to_bits() == b[0][0].to_bits() && words(a) == words(b)
+    }
+}
 
-pub(super) fn run<const N: usize>(
+impl BlockPixel for [u8; 4] {
+    #[inline(always)]
+    fn identical(a: &[Self; WIDTH], b: &[Self; WIDTH]) -> bool {
+        a == b
+    }
+}
+
+struct Previous<'a, P, const N: usize> {
+    pixels: [&'a [P; WIDTH]; 2],
+    luma: [&'a [[u8; N]; WIDTH]; 2],
+    uv: &'a [[u8; N]; WIDTH],
+}
+
+pub(super) fn run<P: BlockPixel, const N: usize>(
     cpu: Cpu,
-    [top, bottom]: [&[Px]; 2],
+    [top, bottom]: [&[P]; 2],
     [yt, yb]: [&mut [[u8; N]]; 2],
     uv: &mut [[u8; N]],
     dither_y: Option<u32>,
-    rgb: &impl Fn(Px, u32, u32) -> [f32; 3],
+    rgb: &impl Fn(P, u32, u32) -> [f32; 3],
     code: &impl Fn(f32) -> [u8; N],
 ) {
     cpu.vectorize(
@@ -63,21 +80,21 @@ pub(super) fn run<const N: usize>(
             let src = top.as_chunks::<WIDTH>().0.iter().zip(bottom.as_chunks::<WIDTH>().0);
             let dst = yt.as_chunks_mut::<WIDTH>().0.iter_mut().zip(yb.as_chunks_mut::<WIDTH>().0);
             let y = dither_y.unwrap_or(0);
-            let mut previous: Option<Previous<'_, N>> = None;
+            let mut previous: Option<Previous<'_, P, N>> = None;
             for (block, (((a, b), (ya, yb)), out)) in src.zip(dst).zip(uv.as_chunks_mut::<WIDTH>().0).enumerate() {
                 let x = (block * WIDTH) as u32;
                 // Equal neighbouring blocks have identical codes only when
                 // RGB rounding is independent of the pixel coordinates.
-                if let Some((pa, pb, py, qy, puv)) = previous
-                    && identical(a, pa)
-                    && identical(b, pb)
+                if let Some(prev) = &previous
+                    && P::identical(a, prev.pixels[0])
+                    && P::identical(b, prev.pixels[1])
                 {
-                    *ya = *py;
-                    *yb = *qy;
-                    *out = *puv;
+                    *ya = *prev.luma[0];
+                    *yb = *prev.luma[1];
+                    *out = *prev.uv;
                     continue;
                 }
-                let pixels = (a, b);
+                let pixels = [a, b];
                 let a = row(cpu, a, ya, [x, y], rgb, code);
                 let b = row(cpu, b, yb, [x, y + 1], rgb, code);
                 let mut u = [[0; N]; LANES];
@@ -88,7 +105,7 @@ pub(super) fn run<const N: usize>(
                     *pair = [u, v];
                 }
                 if dither_y.is_none() {
-                    previous = Some((pixels.0, pixels.1, &*ya, &*yb, &*out));
+                    previous = Some(Previous { pixels, luma: [ya, yb], uv: out });
                 }
             }
         },

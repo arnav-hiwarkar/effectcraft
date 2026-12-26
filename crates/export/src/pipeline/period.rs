@@ -109,6 +109,12 @@ fn storage<T>(count: usize, room: &mut usize) -> Option<Vec<T>> {
     Some(v)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Unit {
+    Image,
+    Gop,
+}
+
 fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32) -> Option<u64> {
     let k = u64::from(keyint);
     if k == 0 || k > MAX_SEED.min(total / 2) || total > MAX_FRAMES || !running(job) {
@@ -117,8 +123,6 @@ fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32) -> Opti
     if !std::ptr::eq(job.comp()?, comp)
         || job.settings.frame_count(comp) != total
         || job.choice()?.renderer != crate::JobRenderer::Cpu
-        || job.kept.get().is_some()
-        || job.options.caches.is_some()
         || comp.renderer != Renderer::Classic3D
         || comp.essential.is_some()
         || !(1..=MAX_LAYERS).contains(&comp.layers.len())
@@ -135,7 +139,7 @@ fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32) -> Opti
 /// Scratch space belongs to the caller's reservation and is freed before capture.
 pub(crate) fn image_period(job: &Cx<'_>, comp: &Comp, total: u64, mut room: usize) -> Option<u64> {
     let interval = eligible_interval(job, comp, total, 1)?;
-    let period = seed_frames(job, comp, total, interval, &mut room)?;
+    let period = seed_frames(job, comp, total, interval, Unit::Image, &mut room)?;
     running(job).then_some(period)
 }
 
@@ -153,7 +157,6 @@ fn certified_runs(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, mut room: 
         || !std::ptr::eq(job.comp()?, comp)
         || !job.options.strict_footage
         || job.frame_times.is_some()
-        || job.kept.get().is_some()
         || job.choice()?.renderer != crate::JobRenderer::Cpu
     {
         return None;
@@ -260,7 +263,7 @@ pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: b
             fresh += k as usize;
         }
     } else {
-        let period = seed_frames(job, comp, total, k, &mut room)?;
+        let period = seed_frames(job, comp, total, k, Unit::Gop, &mut room)?;
         for at in (period..total).step_by(k as usize) {
             hits.push(Hit { at, source: (at % period) as usize, captured: period as usize });
         }
@@ -268,14 +271,15 @@ pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: b
     (running(job) && !hits.is_empty()).then_some(hits)
 }
 
-/// Preserve the original experiment's shortest whole-GOP divisor requirement.
-fn seed_frames(job: &Cx<'_>, comp: &Comp, total: u64, k: u64, room: &mut usize) -> Option<u64> {
+/// Movies still require a whole-GOP divisor. An image sequence can stop
+/// mid-loop, but every frame of that suffix must match the prefix too.
+fn seed_frames(job: &Cx<'_>, comp: &Comp, total: u64, k: u64, unit: Unit, room: &mut usize) -> Option<u64> {
     if !total.is_multiple_of(k) {
         return None;
     }
     let limit = MAX_SEED.min(total / 2);
     let mut periods = storage::<u64>((limit / k) as usize, room)?;
-    periods.extend((1..=limit / k).map(|n| n * k).filter(|&p| total.is_multiple_of(p)));
+    periods.extend((1..=limit / k).map(|n| n * k).filter(|&p| unit == Unit::Image || total.is_multiple_of(p)));
 
     let mut prefix = storage::<Sample>(limit as usize, room)?;
     for layer in &comp.layers {
@@ -435,7 +439,7 @@ mod tests {
         assert!(plan(&cx, comp, 11, 3, false, 1 << 20).is_none());
         // Simulate an interrupted mux. Neither planning nor replay is a disk hit.
         cx.plan_replay(3);
-        cx.wrote_replay();
+        cx.wrote_replay(1);
         let receipt = cx.timing(1.0, 4);
         assert!(receipt.encoder.contains("planned 3 frames, muxed 1"));
         assert_eq!(receipt.reused_frames, 0);
