@@ -3052,14 +3052,14 @@ index ce63d316dc..d630752a18 100644
              }
          }
 diff --git a/crates/video/src/hevc/encode/frame.rs b/crates/video/src/hevc/encode/frame.rs
-index 349457edc0..fcaaf2f1af 100644
+index 349457edc0..9c39ce9274 100644
 --- a/crates/video/src/hevc/encode/frame.rs
 +++ b/crates/video/src/hevc/encode/frame.rs
 @@ -2,6 +2,8 @@
  //! slice_segment_data() syntax (7.3.8): coding quadtree, coding unit, prediction unit, transform tree
  //! and residual coding. Reconstruction mirrors the decoding process exactly (no in-loop filters).
  
-+use std::ops::{Range, RangeInclusive};
++use std::ops::Range;
 +
  use crate::hevc::encode::cabac::{BIT, CabacEncoder, Estimator, Sink};
  use crate::hevc::encode::inter::{self, PlaneRef};
@@ -3091,7 +3091,7 @@ index 349457edc0..fcaaf2f1af 100644
      w4: usize,
      wctb: usize,
      hctb: usize,
-@@ -131,15 +144,51 @@ pub struct FrameCoder<'a> {
+@@ -131,15 +144,49 @@ pub struct FrameCoder<'a> {
      qp_c: i32,
      lambda: f64,
      lambda_sad: f64,
@@ -3108,8 +3108,8 @@ index 349457edc0..fcaaf2f1af 100644
 -    blk: Vec<Blk>,
 +    /// Block state of the picture before.
 +    before: Option<&'a [Blk]>,
-+    /// The depths a CTU's blocks are looked for at: [`Self::likely_depths`].
-+    depths: RangeInclusive<u8>,
++    /// The depth from which a CTU's blocks are looked for: [`Self::least_depth`].
++    least_depth: u8,
 +    /// Where the last motion search at each depth was, and what it found.
 +    found: [Option<Found>; 4],
 +    pub blk: Vec<Blk>,
@@ -3120,8 +3120,6 @@ index 349457edc0..fcaaf2f1af 100644
 +    /// [`transform::quiet`] of the slice's QPs by component (luma, chroma), log2 size - 2 and
 +    /// whether the block is intra.
 +    quiet: [[[u64; 2]; 4]; 2],
-+    /// [`transform::still_column`] likewise.
-+    still: [[[u32; 2]; 4]; 2],
 +}
 +
 +/// The vector a motion search found for the n x n block at (x, y).
@@ -3145,14 +3143,7 @@ index 349457edc0..fcaaf2f1af 100644
  }
  
  #[inline]
-@@ -152,11 +201,20 @@ fn morton(x: u32, y: u32) -> u32 {
-     r
- }
- 
-+/// Depths of the coding quadtree: 64x64 to 8x8.
-+const ALL_DEPTHS: RangeInclusive<u8> = 0..=(LOG2_CTB - LOG2_MIN_CB) as u8;
-+
- /// Intra modes tried in the coarse pass of the SATD search.
+@@ -156,7 +203,13 @@ fn morton(x: u32, y: u32) -> u32 {
  const COARSE_MODES: [u32; 11] = [0, 1, 2, 6, 10, 14, 18, 22, 26, 30, 34];
  
  impl<'a> FrameCoder<'a> {
@@ -3167,7 +3158,7 @@ index 349457edc0..fcaaf2f1af 100644
          let FrameConfig { bit_depth: bd, width: w, height: h, kind, slice_qp } = config;
          let off = 6 * (bd as i32 - 8);
          let qpi = slice_qp.clamp(-off, 57);
-@@ -169,7 +227,6 @@ impl<'a> FrameCoder<'a> {
+@@ -169,7 +222,6 @@ impl<'a> FrameCoder<'a> {
              w,
              h,
              cw: w / 2,
@@ -3175,7 +3166,7 @@ index 349457edc0..fcaaf2f1af 100644
              w4: w / 4,
              wctb: w.div_ceil(ctb),
              hctb: h.div_ceil(ctb),
-@@ -179,16 +236,71 @@ impl<'a> FrameCoder<'a> {
+@@ -179,16 +231,69 @@ impl<'a> FrameCoder<'a> {
              qp_c,
              lambda,
              lambda_sad: lambda.sqrt(),
@@ -3188,15 +3179,13 @@ index 349457edc0..fcaaf2f1af 100644
              refp,
              me,
 +            before,
-+            depths: ALL_DEPTHS,
++            least_depth: 0,
 +            found: [None; 4],
 +            blk: Vec::new(),
 +            tbs: Vec::with_capacity(16),
 +            coefs: Vec::with_capacity(64 * 64 * 2),
 +            pred: vec![0; 64 * 64],
 +            scratch: [vec![0; 32 * 32], vec![0; 32 * 32]],
-+            still: [slice_qp + off, qp_c]
-+                .map(|qp| std::array::from_fn(|size| [false, true].map(|intra| transform::still_column(4 << size, qp, intra, bd)))),
 +            quiet: [slice_qp + off, qp_c].map(|qp| std::array::from_fn(|size| [false, true].map(|intra| transform::quiet(4 << size, qp, intra, bd)))),
 +        }
 +    }
@@ -3217,7 +3206,7 @@ index 349457edc0..fcaaf2f1af 100644
              coefs: Vec::with_capacity(64 * 64 * 2),
              pred: vec![0; 64 * 64],
              scratch: [vec![0; 32 * 32], vec![0; 32 * 32]],
-+            depths: ALL_DEPTHS,
++            least_depth: 0,
 +            ..*self
 +        }
 +    }
@@ -3249,7 +3238,7 @@ index 349457edc0..fcaaf2f1af 100644
      }
  
      // ---------------------------------------------------------------------------------------
-@@ -279,21 +391,64 @@ impl<'a> FrameCoder<'a> {
+@@ -279,21 +384,63 @@ impl<'a> FrameCoder<'a> {
      // ---------------------------------------------------------------------------------------
      // picture loop
  
@@ -3272,24 +3261,23 @@ index 349457edc0..fcaaf2f1af 100644
 +        (self.hctb, self.wctb)
 +    }
 +
-+    /// From the least to the greatest depth next to the CTU at (x, y), to its left and above, and in
-+    /// its place in the picture before: blocks of other sizes rarely win.
-+    fn likely_depths(&self, x: usize, y: usize) -> RangeInclusive<u8> {
-+        let Some(before) = self.before.filter(|_| self.kind == SliceKind::P && x > 0 && y > 0) else { return ALL_DEPTHS };
++    /// The least depth next to the CTU at (x, y), to its left and above, and in its place in the
++    /// picture before: larger blocks rarely win. (Smaller ones do, where something new appears.)
++    fn least_depth(&self, x: usize, y: usize) -> u8 {
++        let Some(before) = self.before.filter(|_| self.kind == SliceKind::P && x > 0 && y > 0) else { return 0 };
 +        let n = 1usize << (LOG2_CTB - 2);
 +        let (bx, by, top) = (x / 4, y / 4, self.top / 4);
 +        let (cols, rows) = (n.min(self.w4 - bx), n.min(self.h / 4 - by));
 +        let left = (by..by + rows).map(|r| &self.blk[r * self.w4 + bx - 1]);
 +        let above = &self.blk[(by - 1) * self.w4 + bx..][..cols];
 +        let then = (top + by..top + by + rows).flat_map(|r| &before[r * self.w4 + bx..][..cols]);
-+        let (least, most) = left.chain(above).chain(then).fold((u8::MAX, 0), |(lo, hi), b| (lo.min(b.depth), hi.max(b.depth)));
-+        least..=most
++        left.chain(above).chain(then).map(|b| b.depth).min().unwrap_or(0)
 +    }
 +
 +    /// Codes the CTU at column `c` of the last row here into `enc`, without what ends it.
 +    pub fn code_ctu(&mut self, c: usize, enc: &mut CabacEncoder) {
 +        let node = TreeNode { x: c << LOG2_CTB, y: (self.hctb - 1) << LOG2_CTB, log2: LOG2_CTB, depth: 0 };
-+        self.depths = self.likely_depths(node.x, node.y);
++        self.least_depth = self.least_depth(node.x, node.y);
 +        self.found = [None; 4];
 +        let mut est = Estimator::new(enc.ctx);
 +        let mut decs = Vec::with_capacity(64);
@@ -3328,7 +3316,7 @@ index 349457edc0..fcaaf2f1af 100644
      }
  
      fn write_split<S: Sink>(&self, s: &mut S, x: usize, y: usize, depth: u32, split: bool) {
-@@ -325,8 +480,14 @@ impl<'a> FrameCoder<'a> {
+@@ -325,8 +472,14 @@ impl<'a> FrameCoder<'a> {
          }
          if leaf {
              *idx += 1;
@@ -3345,7 +3333,7 @@ index 349457edc0..fcaaf2f1af 100644
          } else {
              for child in node.children() {
                  self.write_cq(enc, child, decs, idx);
-@@ -336,12 +497,14 @@ impl<'a> FrameCoder<'a> {
+@@ -336,12 +489,14 @@ impl<'a> FrameCoder<'a> {
  
      #[inline]
      fn cost(&self, dist: u64, bits: u64) -> f64 {
@@ -3364,13 +3352,13 @@ index 349457edc0..fcaaf2f1af 100644
          if x >= self.w || y >= self.h {
              return 0.0;
          }
-@@ -349,60 +512,66 @@ impl<'a> FrameCoder<'a> {
+@@ -349,60 +504,66 @@ impl<'a> FrameCoder<'a> {
          let inside = x + n <= self.w && y + n <= self.h;
          let can_split = log2 > LOG2_MIN_CB;
          let base = est.bits;
 -        let leaf_ok = inside && (self.kind == SliceKind::P || log2 <= LOG2_MAX_TB);
 -        let mut best: Option<(f64, Estimator, Snap, CuMode)> = None;
-+        let too_large = can_split && (depth as u8) < *self.depths.start();
++        let too_large = can_split && (depth as u8) < self.least_depth;
 +        let leaf_ok = inside && !too_large && (self.kind == SliceKind::P || log2 <= LOG2_MAX_TB);
 +        let mut best: Option<Best> = None;
          if leaf_ok {
@@ -3438,8 +3426,8 @@ index 349457edc0..fcaaf2f1af 100644
 -            }
          }
 -        let early = matches!(best, Some((_, _, _, CuMode::Skip { .. })));
-+        // Nothing is left to code, so smaller blocks would only cost more syntax; or they are unlikely.
-+        let early = best.as_ref().is_some_and(|b| b.bare || depth as u8 >= *self.depths.end());
++        // Nothing is left to code: smaller blocks would only cost more syntax.
++        let early = best.as_ref().is_some_and(|b| b.bare);
          if can_split && (!leaf_ok || !early) {
 +            self.keep(x, y, n, &mut best);
              let mut e = est.clone();
@@ -3460,7 +3448,7 @@ index 349457edc0..fcaaf2f1af 100644
                  if cost >= limit {
                      break;
                  }
-@@ -413,13 +582,82 @@ impl<'a> FrameCoder<'a> {
+@@ -413,13 +574,82 @@ impl<'a> FrameCoder<'a> {
                  return cost;
              }
          }
@@ -3550,7 +3538,7 @@ index 349457edc0..fcaaf2f1af 100644
      }
  
      // ---------------------------------------------------------------------------------------
-@@ -439,7 +677,8 @@ impl<'a> FrameCoder<'a> {
+@@ -439,7 +669,8 @@ impl<'a> FrameCoder<'a> {
  
      /// Predict, transform, quantise and reconstruct one CU and write its syntax into `s`.
      /// Returns the effective mode (a residual-free merge becomes a skip) and the SSE.
@@ -3560,7 +3548,7 @@ index 349457edc0..fcaaf2f1af 100644
          let n = 1usize << log2;
          self.tbs.clear();
          self.coefs.clear();
-@@ -454,6 +693,7 @@ impl<'a> FrameCoder<'a> {
+@@ -454,6 +685,7 @@ impl<'a> FrameCoder<'a> {
                      b.ipm = modes[0];
                  });
                  self.mark_edges(x, y, log2);
@@ -3568,7 +3556,7 @@ index 349457edc0..fcaaf2f1af 100644
                  if nxn {
                      let h = n / 2;
                      for k in 1..4 {
-@@ -462,13 +702,16 @@ impl<'a> FrameCoder<'a> {
+@@ -462,13 +694,16 @@ impl<'a> FrameCoder<'a> {
                      }
                      for k in 0..4 {
                          let (px, py) = (x + (k & 1) * h, y + (k >> 1) * h);
@@ -3588,7 +3576,7 @@ index 349457edc0..fcaaf2f1af 100644
                  }
                  if p_slice {
                      s.decision(CU_SKIP + skip_ctx, 0);
-@@ -481,7 +724,7 @@ impl<'a> FrameCoder<'a> {
+@@ -481,7 +716,7 @@ impl<'a> FrameCoder<'a> {
                  s.decision(INTRA_CHROMA, 0); // intra_chroma_pred_mode 4 (DM)
                  let mut ti = 0;
                  self.write_tt(s, TreeNode { x, y, log2, depth: 0 }, TransformState { blk_idx: 0, parent: [true, true], intra: true, nxn }, &mut ti);
@@ -3597,7 +3585,7 @@ index 349457edc0..fcaaf2f1af 100644
              }
              _ => {
                  let mv = match mode {
-@@ -502,8 +745,8 @@ impl<'a> FrameCoder<'a> {
+@@ -502,8 +737,8 @@ impl<'a> FrameCoder<'a> {
                  self.predict_inter(x, y, n, mv);
                  let mut eff = mode;
                  let mut root = false;
@@ -3607,7 +3595,7 @@ index 349457edc0..fcaaf2f1af 100644
                      root = self.tbs.iter().any(|t| t.nz);
                      if !root && let CuMode::Merge { idx } = mode {
                          // rqt_root_cbf would be inferred: code a skipped CU instead
-@@ -552,42 +795,38 @@ impl<'a> FrameCoder<'a> {
+@@ -552,42 +787,38 @@ impl<'a> FrameCoder<'a> {
                      // Handled by the arm above.
                      CuMode::Intra { .. } => {}
                  }
@@ -3664,7 +3652,7 @@ index 349457edc0..fcaaf2f1af 100644
          let n = 1usize << log2;
          let stride = if c == 0 { self.w } else { self.cw };
          if let Some(m) = intra_mode {
-@@ -595,17 +834,24 @@ impl<'a> FrameCoder<'a> {
+@@ -595,15 +826,21 @@ impl<'a> FrameCoder<'a> {
              let bd = self.bd;
              predict_from_refs(&refs, c, m, n, bd, &mut self.rec[c][y * stride + x..], stride);
          }
@@ -3688,13 +3676,9 @@ index 349457edc0..fcaaf2f1af 100644
          }
 -        let intra = intra_mode.is_some();
          let dst = intra && c == 0 && n == 4;
--        transform::forward(&r[..n * n], &mut coef[..n * n], n, dst, self.bd);
-+        let still = self.still[(c > 0) as usize][log2 as usize - 2][intra as usize];
-+        transform::forward(&r[..n * n], &mut coef[..n * n], n, dst, self.bd, still);
+         transform::forward(&r[..n * n], &mut coef[..n * n], n, dst, self.bd);
          let qp = if c == 0 { self.qp_y } else { self.qp_c };
-         let off = self.coefs.len();
-         self.coefs.resize(off + n * n, 0);
-@@ -623,11 +869,10 @@ impl<'a> FrameCoder<'a> {
+@@ -623,11 +860,10 @@ impl<'a> FrameCoder<'a> {
              transform::dequantize(lv, d, n, qp, self.bd);
              transform::inverse(d, n, dst, self.bd);
              let max = (1i32 << self.bd) - 1;
@@ -3709,7 +3693,7 @@ index 349457edc0..fcaaf2f1af 100644
                  }
              }
          }
-@@ -636,6 +881,7 @@ impl<'a> FrameCoder<'a> {
+@@ -636,6 +872,7 @@ impl<'a> FrameCoder<'a> {
              self.fill(x, y, n, |b| b.flags |= F_CBF);
          }
          self.tbs.push(Tb { c: c as u8, lx: lpos.0 as u32, ly: lpos.1 as u32, log2, nz, off, scan });
@@ -3717,7 +3701,7 @@ index 349457edc0..fcaaf2f1af 100644
      }
  
      /// Reference samples (substituted, unfiltered) of an intra block, as in 8.4.4.2.1 / 8.4.4.2.2.
-@@ -901,12 +1147,20 @@ impl<'a> FrameCoder<'a> {
+@@ -901,12 +1138,20 @@ impl<'a> FrameCoder<'a> {
          // Inter modes are only tried in P slices, which have a reference picture.
          let Some(refp) = self.refp else { return };
          for c in 0..3 {
@@ -3741,7 +3725,7 @@ index 349457edc0..fcaaf2f1af 100644
              }
              inter::put_uni(&self.pred, pn, pn, self.bd, &mut self.rec[c][py * pw + px..], pw);
          }
-@@ -924,11 +1178,9 @@ impl<'a> FrameCoder<'a> {
+@@ -924,11 +1169,9 @@ impl<'a> FrameCoder<'a> {
              if list[..i].contains(&mv) {
                  continue;
              }
@@ -3756,7 +3740,7 @@ index 349457edc0..fcaaf2f1af 100644
              }
          }
          best
-@@ -937,28 +1189,46 @@ impl<'a> FrameCoder<'a> {
+@@ -937,28 +1180,50 @@ impl<'a> FrameCoder<'a> {
      /// Integer then fractional motion search. Returns (mv, mvp index, SATD cost).
      fn motion_search(&self, x: usize, y: usize, n: usize, amvp: &[[i16; 2]; 2], merge: &[[i16; 2]; MAX_MERGE_CAND]) -> ([i16; 2], u8, u64) {
          let Some(me) = self.me else { return (amvp[0], 0, u64::MAX / 4) };
@@ -3804,12 +3788,16 @@ index 349457edc0..fcaaf2f1af 100644
 +            if let Some(c) = sad_cost(v, best_cost) {
 +                (best, best_cost) = (v, c);
 +            }
++            // Unless nothing there fits: this block may move on its own.
++            if best_cost > 2.0 * ls * (n * n) as f64 {
++                step = 16;
++            }
 +        }
 +        while step >= 1 && best_cost > least {
              let mut moved = true;
              let mut iters = 0;
              while moved && iters < 4 {
-@@ -970,8 +1240,7 @@ impl<'a> FrameCoder<'a> {
+@@ -970,8 +1235,7 @@ impl<'a> FrameCoder<'a> {
                      if v == center {
                          continue;
                      }
@@ -3819,7 +3807,7 @@ index 349457edc0..fcaaf2f1af 100644
                          best_cost = c;
                          best = v;
                          moved = true;
-@@ -982,18 +1251,21 @@ impl<'a> FrameCoder<'a> {
+@@ -982,18 +1246,21 @@ impl<'a> FrameCoder<'a> {
          }
          // fractional refinement with SATD on the approximate interpolated planes
          let mut buf = vec![0u16; n * n];
@@ -3847,7 +3835,7 @@ index 349457edc0..fcaaf2f1af 100644
                      bc = c;
                      bq = v;
                  }
-@@ -1012,22 +1284,27 @@ impl<'a> FrameCoder<'a> {
+@@ -1012,22 +1279,27 @@ impl<'a> FrameCoder<'a> {
          let mpm = self.mpm(x, y);
          let mut buf = vec![0u16; n * n];
          let src = &self.src[0][y * self.w + x..];
@@ -3880,7 +3868,7 @@ index 349457edc0..fcaaf2f1af 100644
                      best = (m, c);
                  }
              }
-@@ -1038,8 +1315,7 @@ impl<'a> FrameCoder<'a> {
+@@ -1038,8 +1310,7 @@ impl<'a> FrameCoder<'a> {
                  for m in [center - d, center + d] {
                      if (2..=34).contains(&m) && !tried[m as usize] {
                          tried[m as usize] = true;
@@ -3890,7 +3878,7 @@ index 349457edc0..fcaaf2f1af 100644
                              best = (m as u32, c);
                          }
                      }
-@@ -1092,6 +1368,11 @@ fn scan_idx_for_mode(m: u32) -> u8 {
+@@ -1092,6 +1363,11 @@ fn scan_idx_for_mode(m: u32) -> u8 {
      }
  }
  
@@ -3902,7 +3890,7 @@ index 349457edc0..fcaaf2f1af 100644
  /// Approximate bits of one motion vector difference component.
  fn mvd_bits(v: i32) -> f64 {
      if v == 0 { 1.0 } else { (2 * (32 - (v.unsigned_abs()).leading_zeros()) + 1) as f64 }
-@@ -1184,8 +1465,29 @@ fn last_prefix(v: u32) -> (u32, u32, u32) {
+@@ -1184,8 +1460,29 @@ fn last_prefix(v: u32) -> (u32, u32, u32) {
      }
  }
  
@@ -3933,7 +3921,7 @@ index 349457edc0..fcaaf2f1af 100644
      let (xs, ys) = group;
      let (xp, yp) = pos;
      let (xc, yc) = (xs * 4 + xp, ys * 4 + yp);
-@@ -1236,9 +1538,10 @@ fn significance_context(group: (usize, usize), pos: (usize, usize), log2: u32, p
+@@ -1236,9 +1533,10 @@ fn significance_context(group: (usize, usize), pos: (usize, usize), log2: u32, p
      }
  }
  
@@ -3946,7 +3934,7 @@ index 349457edc0..fcaaf2f1af 100644
      let abs_at = |k: usize| at(sig[k] as usize).unsigned_abs();
      let mut ctx_set = if i == 0 || c > 0 { 0 } else { 2 };
      if *prev_g1 == Some(0) {
-@@ -1303,18 +1606,16 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
+@@ -1303,18 +1601,16 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
      let sb_w = 1usize << log2sb;
      let sb_scan = scan_order(log2sb, scan_idx);
      let pos_scan = &SCAN_4[scan_idx];
@@ -3974,7 +3962,7 @@ index 349457edc0..fcaaf2f1af 100644
      // Callers only code blocks with a nonzero level (coded_block_flag = 1).
      let Some((last_sb, last_pos)) = last else { return };
      let lx = sb_scan[last_sb].0 as u32 * 4 + pos_scan[last_pos].0 as u32;
-@@ -1346,8 +1647,9 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
+@@ -1346,8 +1642,9 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
          let right = if xs + 1 < sb_w { csbf[ys * 8 + xs + 1] } else { 0 };
          let below = if ys + 1 < sb_w { csbf[(ys + 1) * 8 + xs] } else { 0 };
          let mut infer_dc = false;
@@ -3985,7 +3973,7 @@ index 349457edc0..fcaaf2f1af 100644
              let inc = (right | below).min(1) as usize + if c > 0 { 2 } else { 0 };
              s.decision(CODED_SUB_BLOCK + inc, has as u32);
              csbf[ys * 8 + xs] = has as u8;
-@@ -1368,15 +1670,13 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
+@@ -1368,15 +1665,13 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
              15
          };
          let prev_csbf = right + (below << 1);
@@ -4004,7 +3992,7 @@ index 349457edc0..fcaaf2f1af 100644
                  if v {
                      sig[nsig] = p as u8;
                      nsig += 1;
-@@ -1392,22 +1692,32 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
+@@ -1392,22 +1687,32 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
          if nsig == 0 {
              continue;
          }
@@ -4044,7 +4032,7 @@ index 349457edc0..fcaaf2f1af 100644
  }
  
  fn satd4(src: &[u16], ss: usize, pred: &[u16], ps: usize) -> u32 {
-@@ -1435,46 +1745,74 @@ fn satd4(src: &[u16], ss: usize, pred: &[u16], ps: usize) -> u32 {
+@@ -1435,46 +1740,74 @@ fn satd4(src: &[u16], ss: usize, pred: &[u16], ps: usize) -> u32 {
      ((sum + 1) >> 1) as u32
  }
  
@@ -4802,10 +4790,10 @@ index cfd490f2d3..a393cd8de8 100644
      w.write_bits(1, 1); // deblocking_filter_control_present_flag
      w.write_bits(0, 1); // deblocking_filter_override_enabled_flag
 diff --git a/crates/video/src/hevc/encode/transform.rs b/crates/video/src/hevc/encode/transform.rs
-index 6f50ee3729..d37f393cf7 100644
+index 6f50ee3729..7b6a678bf5 100644
 --- a/crates/video/src/hevc/encode/transform.rs
 +++ b/crates/video/src/hevc/encode/transform.rs
-@@ -5,121 +5,171 @@
+@@ -5,88 +5,136 @@
  
  use crate::hevc::encode::tables::{DST_MATRIX, LEVEL_SCALE, TRANS_MATRIX};
  
@@ -4866,7 +4854,7 @@ index 6f50ee3729..d37f393cf7 100644
 +
 +/// [`forward`] for the DCT sizes `N` from 8. What the first pass makes fits 16 bits: that is what
 +/// its shift is for.
-+fn forward_dct<const N: usize>(r: &[i32], c: &mut [i32], shift1: u32, shift2: u32, still: u32) {
++fn forward_dct<const N: usize>(r: &[i32], c: &mut [i32], shift1: u32, shift2: u32) {
 +    let basis = &BASIS[N.trailing_zeros() as usize - 3];
 +    let (r1, r2) = (1i32 << (shift1 - 1), 1i32 << (shift2 - 1));
 +    let mut tmp = [[0i16; 32]; 32];
@@ -4890,15 +4878,9 @@ index 6f50ee3729..d37f393cf7 100644
 -        let mut s = 0;
 -        for i in 0..h {
 -            s += m(n, kk, i) * o[i];
-+    let mut codes = [false; 32];
-+    for (codes, column) in codes.iter_mut().zip(&tmp[..N]) {
-+        // (32 squares of 13 bits fit; anything larger is far over `still`)
-+        let square = |v: &i16| i32::from((*v).clamp(-8191, 8191)).pow(2) as u32;
-+        *codes = column[..N].iter().map(square).sum::<u32>() > still;
-+    }
 +    for (c, basis) in c.chunks_mut(N).zip(&basis[..N]) {
-+        for ((c, column), &codes) in c.iter_mut().zip(&tmp[..N]).zip(&codes) {
-+            *c = if codes { (dot(&basis[..N], &column[..N]) + r2) >> shift2 } else { 0 };
++        for (c, column) in c.iter_mut().zip(&tmp[..N]) {
++            *c = (dot(&basis[..N], &column[..N]) + r2) >> shift2;
          }
 -        out[kk] = s;
      }
@@ -4984,19 +4966,6 @@ index 6f50ee3729..d37f393cf7 100644
 -    for i in 0..4 {
 -        out[i] = (0..4).map(|k| DST_MATRIX[k][i] as i32 * c[k]).sum();
 -    }
-+/// The largest sum of squares of a column between the two passes of [`forward`] (sizes from 8) that
-+/// [`quantize`] is sure to make nothing but zero levels of, as [`quiet`] is for the residual.
-+pub fn still_column(n: usize, qp: i32, intra: bool, bit_depth: u32) -> u32 {
-+    let log2 = n.trailing_zeros();
-+    let (qbits, scale, offset) = quantizer(log2, qp, intra, bit_depth);
-+    let first = ((1u64 << qbits) - offset as u64).div_ceil(scale as u64);
-+    let norm2 = |row: &[i8]| row.iter().map(|&v| (v as f64).powi(2)).sum::<f64>();
-+    let norm2 = (0..n).map(|k| norm2(&TRANS_MATRIX[k * (32 / n)][..n])).fold(0.0, f64::max);
-+    let most = first.saturating_sub(1) as f64 * f64::from(1u32 << (log2 + 6));
-+    // (below the square of what `forward_dct` clamps to)
-+    (most * most / norm2 * 0.999).min(8191.0 * 8190.0) as u32
-+}
-+
 +/// The basis of the 4-point DCT or DST.
 +fn basis4(dst: bool) -> [[i32; 4]; 4] {
 +    std::array::from_fn(|k| std::array::from_fn(|i| if dst { DST_MATRIX[k][i] as i32 } else { TRANS_MATRIX[k * 8][i] as i32 }))
@@ -5014,21 +4983,18 @@ index 6f50ee3729..d37f393cf7 100644
 +        }
 +        row.map(|v| v >> shift)
 +    })
- }
- 
--/// Forward 2-D transform of the n x n residual `r` (row-major) into `c`.
--pub fn forward(r: &[i32], c: &mut [i32], n: usize, dst: bool, bit_depth: u32) {
++}
++
 +fn transpose4(m: [[i32; 4]; 4]) -> [[i32; 4]; 4] {
 +    std::array::from_fn(|y| std::array::from_fn(|x| m[x][y]))
 +}
 +
 +fn load4(v: &[i32]) -> [[i32; 4]; 4] {
 +    std::array::from_fn(|y| std::array::from_fn(|x| v[y * 4 + x]))
-+}
-+
-+/// Forward 2-D transform of the n x n residual `r` (row-major) into `c`. Columns that [`still_column`]
-+/// says give no levels may be left at zero (`still` 0: none that is not zero).
-+pub fn forward(r: &[i32], c: &mut [i32], n: usize, dst: bool, bit_depth: u32, still: u32) {
+ }
+ 
+ /// Forward 2-D transform of the n x n residual `r` (row-major) into `c`.
+@@ -94,32 +142,14 @@ pub fn forward(r: &[i32], c: &mut [i32], n: usize, dst: bool, bit_depth: u32) {
      let log2 = n.trailing_zeros();
      let shift1 = log2 + bit_depth - 9;
      let shift2 = log2 + 6;
@@ -5059,9 +5025,9 @@ index 6f50ee3729..d37f393cf7 100644
 -        for ky in 0..n {
 -            c[ky * n + kx] = (out[ky] + r2) >> shift2;
 +    match n {
-+        8 => forward_dct::<8>(r, c, shift1, shift2, still),
-+        16 => forward_dct::<16>(r, c, shift1, shift2, still),
-+        32 => forward_dct::<32>(r, c, shift1, shift2, still),
++        8 => forward_dct::<8>(r, c, shift1, shift2),
++        16 => forward_dct::<16>(r, c, shift1, shift2),
++        32 => forward_dct::<32>(r, c, shift1, shift2),
 +        _ => {
 +            let basis = basis4(dst);
 +            let rows = product4(load4(r), transpose4(basis), shift1);
@@ -5069,7 +5035,7 @@ index 6f50ee3729..d37f393cf7 100644
          }
      }
  }
-@@ -127,70 +177,38 @@ pub fn forward(r: &[i32], c: &mut [i32], n: usize, dst: bool, bit_depth: u32) {
+@@ -127,70 +157,38 @@ pub fn forward(r: &[i32], c: &mut [i32], n: usize, dst: bool, bit_depth: u32) {
  /// Inverse 2-D transform (8.6.4.2) of scaled coefficients `d` in place, producing residuals.
  pub fn inverse(d: &mut [i32], n: usize, dst: bool, bit_depth: u32) {
      let bd_shift = 20 - bit_depth;
@@ -5164,7 +5130,7 @@ index 6f50ee3729..d37f393cf7 100644
  }
  
  /// Sign data hiding (7.3.8.11 signHidden): in every 4x4 sub-block whose first and last non-zero
-@@ -207,26 +225,31 @@ pub fn sign_hiding(c: &[i32], l: &mut [i32], log2: u32, scan_idx: usize, qp: i32
+@@ -207,26 +205,31 @@ pub fn sign_hiding(c: &[i32], l: &mut [i32], log2: u32, scan_idx: usize, qp: i32
      let sb_scan = scan_order(log2 - 2, scan_idx);
      let pos = &SCAN_4[scan_idx];
      for &(xs, ys) in sb_scan {
@@ -5204,7 +5170,7 @@ index 6f50ee3729..d37f393cf7 100644
                  }
              };
              if a < 32767 && (a > 0 || (p > first && p < last)) {
-@@ -236,9 +259,9 @@ pub fn sign_hiding(c: &[i32], l: &mut [i32], log2: u32, scan_idx: usize, qp: i32
+@@ -236,9 +239,9 @@ pub fn sign_hiding(c: &[i32], l: &mut [i32], log2: u32, scan_idx: usize, qp: i32
                  consider(err(a - 1) - err(a), -1);
              }
          }
@@ -5217,7 +5183,7 @@ index 6f50ee3729..d37f393cf7 100644
          }
      }
  }
-@@ -249,6 +272,15 @@ pub fn dequantize(l: &[i32], d: &mut [i32], n: usize, qp: i32, bit_depth: u32) {
+@@ -249,6 +252,15 @@ pub fn dequantize(l: &[i32], d: &mut [i32], n: usize, qp: i32, bit_depth: u32) {
      let bd_shift = bit_depth + log2 - 5;
      let round = 1i64 << (bd_shift - 1);
      let scale = (LEVEL_SCALE[(qp % 6) as usize] as i64) << (qp / 6);
@@ -5233,7 +5199,7 @@ index 6f50ee3729..d37f393cf7 100644
      for i in 0..n * n {
          let v = l[i];
          d[i] = if v == 0 { 0 } else { ((v as i64 * 16 * scale + round) >> bd_shift).clamp(-32768, 32767) as i32 };
-@@ -259,6 +291,44 @@ pub fn dequantize(l: &[i32], d: &mut [i32], n: usize, qp: i32, bit_depth: u32) {
+@@ -259,6 +271,44 @@ pub fn dequantize(l: &[i32], d: &mut [i32], n: usize, qp: i32, bit_depth: u32) {
  mod tests {
      use super::*;
  
@@ -5278,7 +5244,7 @@ index 6f50ee3729..d37f393cf7 100644
      /// Direct matrix form of the inverse transform, as written in the specification.
      fn inverse_ref(c: &mut [i32], n: usize, dst: bool, bd: u32) {
          let mut tmp = vec![0i32; n * n];
-@@ -307,13 +377,116 @@ mod tests {
+@@ -307,6 +357,82 @@ mod tests {
          }
      }
  
@@ -5306,7 +5272,7 @@ index 6f50ee3729..d37f393cf7 100644
 +                        })
 +                        .collect();
 +                    let mut got = vec![0; n * n];
-+                    forward(&r, &mut got, n, false, bd, 0);
++                    forward(&r, &mut got, n, false, bd);
 +                    let (mut tmp, mut want, mut out) = (vec![0; n * n], vec![0; n * n], [0; 32]);
 +                    for y in 0..n {
 +                        fdct1d(&r[y * n..][..n], &mut out, n);
@@ -5324,33 +5290,6 @@ index 6f50ee3729..d37f393cf7 100644
 +
 +    /// Residuals at the quiet limits have no levels, also those shaped like a basis function, which
 +    /// come closest to the bound; well above the limits there are some.
-+    /// Leaving out still columns changes no level.
-+    #[test]
-+    fn still_columns_have_no_levels() {
-+        let mut seed = 7u32;
-+        let mut left_out = 0;
-+        for (n, qp) in [(8usize, 12), (16, 20), (32, 28), (32, 40)] {
-+            for size in 0..40 {
-+                // (smooth from row to row: most of it is in few columns)
-+                let mut r = vec![0i32; n * n];
-+                for (i, r) in r.iter_mut().enumerate() {
-+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-+                    *r = ((i % n) as i32 * size / n as i32) + (seed >> 24) as i32 % (size / 8 + 1);
-+                }
-+                let levels = |still: u32| {
-+                    let (mut c, mut l) = (vec![0; n * n], vec![0; n * n]);
-+                    forward(&r, &mut c, n, false, 8, still);
-+                    quantize(&c, &mut l, n, qp, false, 8);
-+                    (l, c.iter().filter(|&&c| c == 0).count())
-+                };
-+                let (all, some) = (levels(0), levels(still_column(n, qp, false, 8)));
-+                assert!(all.0 == some.0, "{n} at QP {qp}, size {size}");
-+                left_out += some.1 - all.1;
-+            }
-+        }
-+        assert!(left_out > 0);
-+    }
-+
 +    #[test]
 +    fn quiet_residuals_have_no_levels() {
 +        for bd in [8u32, 10] {
@@ -5369,7 +5308,7 @@ index 6f50ee3729..d37f393cf7 100644
 +                                    let r: Vec<i32> = shape.iter().map(|v| (v * f).round() as i32).collect();
 +                                    if r.iter().map(|&v| (v as i64 * v as i64) as u64).sum::<u64>() <= limit {
 +                                        let (mut c, mut l) = (vec![0; n * n], vec![0; n * n]);
-+                                        forward(&r, &mut c, n, dst, bd, 0);
++                                        forward(&r, &mut c, n, dst, bd);
 +                                        return quantize(&c, &mut l, n, qp, intra, bd);
 +                                    }
 +                                    f *= 0.98;
@@ -5388,14 +5327,6 @@ index 6f50ee3729..d37f393cf7 100644
      #[test]
      fn round_trip_is_close() {
          for &(n, dst) in &[(4usize, true), (8, false), (32, false)] {
-             for bd in [8u32, 10] {
-                 let r: Vec<i32> = (0..n * n).map(|i| ((i * 37 + i / n * 11) % 61) as i32 - 30).collect();
-                 let mut c = vec![0; n * n];
--                forward(&r, &mut c, n, dst, bd);
-+                forward(&r, &mut c, n, dst, bd, 0);
-                 let mut l = vec![0; n * n];
-                 let qp = 4;
-                 quantize(&c, &mut l, n, qp, true, bd);
 diff --git a/crates/video/src/hevc/encode/wavefront.rs b/crates/video/src/hevc/encode/wavefront.rs
 new file mode 100644
 index 0000000000..131f14e66d
@@ -7177,10 +7108,10 @@ index 20996d60b5..8b23016763 100644
      fn forward_transforms_invert_the_decoder() {
          for ty in 0..4u8 {
 diff --git a/crates/video/tests/it/hevc/main.rs b/crates/video/tests/it/hevc/main.rs
-index 499b989865..e9dd2cf1ca 100644
+index 499b989865..6834c6370f 100644
 --- a/crates/video/tests/it/hevc/main.rs
 +++ b/crates/video/tests/it/hevc/main.rs
-@@ -2,7 +2,75 @@
+@@ -2,7 +2,115 @@
  
  use std::process::Command;
  
@@ -7254,10 +7185,50 @@ index 499b989865..e9dd2cf1ca 100644
 +    let on = |threads: usize| rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| encode(w, h, &frames));
 +    assert!(on(1) == on(4));
 +}
++
++/// Luma with detail that is nowhere the same, at the place `shows` gives for a sample; flat grey
++/// where it gives none.
++fn patches(w: usize, h: usize, shows: impl Fn(usize, usize) -> Option<(usize, usize)>) -> Vec<u16> {
++    let detail = |x: usize, y: usize| ((y / 3 * 641 + x / 3) as u32).wrapping_mul(0x9e37_79b9).rotate_left(13).wrapping_mul(0x85eb_ca6b) >> 25;
++    let luma = (0..w * h).map(|i| shows(i % w, i / w).map_or(90, |(x, y)| 40 + (detail(x, y) & 127) as u16));
++    luma.chain(vec![128; w * h / 2]).collect()
++}
++
++/// The bytes of the last of `frames` as coded after the others, and as coded alone.
++fn last_after_and_alone(w: usize, h: usize, frames: &[Vec<u16>]) -> (usize, usize) {
++    let bytes = |frames: &[Vec<u16>]| encode(w, h, frames).0.len();
++    let (before, last) = frames.split_at(frames.len() - 1);
++    (bytes(frames) - bytes(before), bytes(last))
++}
++
++/// Something detailed that appears where all was flat is not coded worse for its flat surroundings.
++#[test]
++fn what_appears_costs_no_more_than_alone() {
++    let (w, h) = (320, 256);
++    let flat = patches(w, h, |_, _| None);
++    let shown = patches(w, h, |x, y| ((140..180).contains(&x) && (140..180).contains(&y)).then_some((x, y)));
++    let (after, alone) = last_after_and_alone(w, h, &[flat.clone(), flat, shown]);
++    assert!(after <= alone + alone / 20, "{after} bytes, {alone} alone");
++}
++
++/// Small parts of a still picture that each move another way are found where they were.
++#[test]
++fn parts_that_move_apart_are_found() {
++    let (w, h) = (320, 256);
++    let still = patches(w, h, |x, y| Some((x, y)));
++    // (one 16x16 block in each 64x64, from a place 16 samples away in one of four directions)
++    let moved = patches(w, h, |x, y| {
++        let part = (16..32).contains(&(x % 64)) && (16..32).contains(&(y % 64));
++        let (dx, dy) = [(0, 16), (32, 16), (16, 0), (16, 32)][(x / 64 + y / 64) % 4];
++        Some(if part { (x + dx - 16, y + dy - 16) } else { (x, y) })
++    });
++    let (after, alone) = last_after_and_alone(w, h, &[still, moved]);
++    assert!(after * 20 < alone, "{after} bytes, {alone} alone");
++}
  
  /// The VUI carries the configured colour description, and BT.709 when none is set.
  #[test]
-@@ -16,20 +84,9 @@ fn colour_description_reaches_the_vui() {
+@@ -16,20 +124,9 @@ fn colour_description_reaches_the_vui() {
              (cfg.colour_primaries, cfg.transfer_characteristics, cfg.matrix_coeffs) = (p, t, m);
          }
          let mut enc = Encoder::new(cfg).unwrap();
