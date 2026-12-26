@@ -93,7 +93,7 @@ fn is_classic(mode: BlendMode) -> bool {
 /// result moves toward each share blending at full strength over its fraction of the pixel,
 /// by how much of the body's gap the ring fills, so a pixel the ring does not touch keeps the
 /// plain classic blend.
-fn blend_beside_pixel(body_mode: BlendMode, ring_mode: BlendMode, d: [f32; 4], body: [f32; 4], ring: [f32; 4], noise: f32) -> [f32; 4] {
+pub(crate) fn blend_beside_pixel(body_mode: BlendMode, ring_mode: BlendMode, d: [f32; 4], body: [f32; 4], ring: [f32; 4], noise: f32) -> [f32; 4] {
     if is_dissolve(body_mode) {
         // The ring's noise is the complement of the body's, so at a half-covered seam exactly
         // one of the two picks the pixel.
