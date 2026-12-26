@@ -7,6 +7,8 @@
 //! A R G B / R G B order, and each row is padded to an even number of bytes (only depth 24 at odd
 //! widths needs it).
 
+use std::sync::Arc;
+
 use craft_media::isobmff::{CodecConfig, FourCc, SampleEntry, VideoParams};
 use rayon::prelude::*;
 
@@ -17,6 +19,23 @@ pub(crate) struct Raw {
     w: u32,
     h: u32,
     alpha: bool,
+}
+
+/// Skip clear margins both in place and in a freshly zeroed destination.
+/// Inspect all four channels. Straight RGB can survive zero alpha.
+fn argb_span(row: &[[u8; 4]]) -> std::ops::Range<usize> {
+    const CLEAR: [[u8; 4]; 16] = [[0; 4]; 16];
+    let (blocks, tail) = row.as_chunks::<16>();
+    let first = blocks.iter().position(|b| b != &CLEAR).unwrap_or(blocks.len());
+    let start = first * 16;
+    if tail.iter().any(|p| *p != [0; 4]) {
+        return start..row.len();
+    }
+    if first == blocks.len() {
+        return 0..0;
+    }
+    let skip = blocks[first + 1..].iter().rev().take_while(|b| **b == CLEAR).count();
+    start..(blocks.len() - skip) * 16
 }
 
 impl Raw {
@@ -82,6 +101,30 @@ impl VideoEncoder for Raw {
         Input::Rgba8
     }
 
+    fn take_sample(&self, pixels: &mut Arc<Pixels>) -> Option<Packet> {
+        // ARGB has exactly the RGBA allocation's stride. Do not keep spare
+        // capacity alive in the mux, or disturb a held or cached picture.
+        if !self.alpha {
+            return None;
+        }
+        let row = self.row_bytes();
+        let size = row.checked_mul(self.h as usize)?;
+        let Pixels::Rgba(rgba) = Arc::get_mut(pixels)? else { return None };
+        if rgba.len() != size || rgba.capacity() != size {
+            return None;
+        }
+        let mut data = std::mem::take(rgba);
+        data.par_chunks_exact_mut(row).with_min_len(8).for_each(|line| {
+            let pixels = line.as_chunks_mut::<4>().0;
+            let span = argb_span(pixels);
+            for pixel in &mut pixels[span] {
+                let [r, g, b, a] = *pixel;
+                *pixel = [a, r, g, b];
+            }
+        });
+        Some(Packet { data, key: true, cto: 0 })
+    }
+
     fn encode(&mut self, pixels: &Pixels, _index: u64) -> Result<Vec<Packet>> {
         let Pixels::Rgba(rgba) = pixels else {
             return Err(ExportError::Encode("uncompressed video requires RGBA".into()));
@@ -98,7 +141,9 @@ impl VideoEncoder for Raw {
         let mut data = vec![0u8; size];
         data.par_chunks_exact_mut(row).zip(pixels.par_chunks_exact(w)).with_min_len(8).for_each(|(out, src)| {
             if self.alpha {
-                for (o, &[r, g, b, a]) in out.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+                let span = argb_span(src);
+                let dst = &mut out.as_chunks_mut::<4>().0[span.clone()];
+                for (o, &[r, g, b, a]) in dst.iter_mut().zip(&src[span]) {
                     *o = [a, r, g, b];
                 }
             } else {
@@ -136,6 +181,47 @@ mod tests {
         let CodecConfig::Unknown { raw, .. } = e.codec else { panic!("raw entry") };
         assert_eq!(raw.len(), 78);
         assert_eq!(&raw[74..76], &32u16.to_be_bytes());
+    }
+
+    #[test]
+    fn declining_a_raw_transfer_leaves_the_original_input_for_the_borrowed_encoder() {
+        let raw = Raw::new(3, 1, true).unwrap();
+        let rgb = Raw::new(3, 1, false).unwrap();
+        let mut exact = Arc::new(Pixels::Rgba((0..12).collect()));
+        assert!(rgb.take_sample(&mut exact).is_none());
+        let observer = Arc::downgrade(&exact);
+        assert!(raw.take_sample(&mut exact).is_none());
+        assert!(matches!(&*observer.upgrade().unwrap(), Pixels::Rgba(bytes) if bytes.iter().copied().eq(0u8..12)));
+        for (len, capacity) in [(11, 11), (13, 13), (12, 24)] {
+            let mut bytes = Vec::with_capacity(capacity);
+            bytes.resize(len, 17);
+            let mut input = Arc::new(Pixels::Rgba(bytes));
+            assert!(raw.take_sample(&mut input).is_none());
+            assert!(matches!(&*input, Pixels::Rgba(bytes) if bytes.len() == len && bytes.iter().all(|&v| v == 17)));
+        }
+    }
+
+    #[test]
+    fn sparse_argb_keeps_isolated_edge_pixels_and_hidden_colour_on_both_paths() {
+        for w in [1, 15, 16, 17, 33, 257] {
+            let mut raw = Raw::new(w, 1, true).unwrap();
+            let w = w as usize;
+            for x in 0..w {
+                let mut input = vec![0; 4 * w];
+                let mut expected = vec![0; 4 * w];
+                input[4 * x..4 * x + 4].copy_from_slice(&[9, 19, 29, 0]);
+                expected[4 * x..4 * x + 4].copy_from_slice(&[0, 9, 19, 29]);
+                // A second island across the clear interior.
+                let other = 4 * (w - x - 1);
+                if other != 4 * x {
+                    input[other + 3] = 127;
+                    expected[other] = 127;
+                }
+                let mut frame = Arc::new(Pixels::Rgba(input));
+                assert_eq!(raw.encode(&frame, 0).unwrap()[0].data, expected);
+                assert_eq!(raw.take_sample(&mut frame).unwrap().data, expected);
+            }
+        }
     }
 
     #[test]

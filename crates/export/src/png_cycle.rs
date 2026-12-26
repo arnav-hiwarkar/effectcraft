@@ -307,7 +307,8 @@ mod tests {
             assert!(cycle.complete().is_none(), "an empty incomplete log is insufficient");
             kept.note(1, kept.log().into_files());
             cycle.note_reads(&cx, &[1]);
-            let mut state = State { vector_failure: &cx.vector_failure, t0: web_time::Instant::now(), total: 8, done: cycle.end(), progress: &mut |_| true };
+            let mut state =
+                State { vector_failure: &cx.vector_failure, t0: web_time::Instant::now(), total: 8, done: cycle.end(), progress: &mut |_| true, movie: None };
             let stream = kept::Stream::new(&cx, cx.comp().unwrap(), kept::StreamPlan::independent(8), String::new).unwrap();
             let bytes = cycle.replay(&cx, Some(&stream), &mut state, -2).unwrap();
             assert_eq!(state.done, state.total);

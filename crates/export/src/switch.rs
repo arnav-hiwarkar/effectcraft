@@ -34,6 +34,8 @@ pub(crate) enum Exact {
     SequencePoses,
     /// An alpha matte that does not change is encoded once.
     MatteReuse,
+    /// Repeated ProRes slices share conversion and compression within a picture.
+    ProResSlices,
 }
 
 impl Exact {
@@ -52,6 +54,7 @@ impl Exact {
             Self::PngCycle => "EFFECTCRAFT_PNG_CYCLE",
             Self::SequencePoses => "EFFECTCRAFT_SEQUENCE_POSES",
             Self::MatteReuse => "EFFECTCRAFT_SEQUENCE_MATTE_REUSE",
+            Self::ProResSlices => "EFFECTCRAFT_PRORES_SLICES",
         }
     }
 
