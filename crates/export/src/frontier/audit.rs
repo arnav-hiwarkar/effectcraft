@@ -1,0 +1,214 @@
+//! Reopen a finalized private preview. Only actual compressed sample sizes
+//! and decoded, displayed pictures can satisfy the publication limits.
+use std::fs::File;
+
+use craft_media::isobmff::{CodecConfig, ColorInfo, TrackKind, open};
+use craft_video::h264::decode::{Decoder, Picture};
+use effectcraft_raster::yuv::Planes;
+
+use super::ranked::Floor;
+use super::{Pictures, Run, Status, invalid};
+use crate::plan::ExportPlan;
+use crate::shot::{Budget, GopCap};
+use crate::{Job, Report};
+
+/// Additional requirements for ranked previews. The caller must establish
+/// the permissible peak from viewing tests. A code difference is not a JND.
+#[derive(Clone, Copy)]
+pub struct Audit<'a> {
+    /// Upper bound for the exact input cache. An incomplete cache vetoes a preview.
+    pub cache_bytes: usize,
+    /// One absolute code-value ceiling per shot, applied to every Y, Cb and Cr
+    /// sample. Zero demands exact reproduction. No implicit masking credit.
+    pub max_error: &'a [u8],
+}
+
+/// Measurements in the same order as the caller's shot floors.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Observation {
+    pub video_bits: u64,
+    /// Unweighted sum of squared differences over all three 8-bit planes.
+    pub loss: u64,
+    pub peak_error: u8,
+}
+
+pub(super) struct Review<'a> {
+    pub floors: &'a [Floor],
+    pub groups: &'a [GopCap],
+    pub budget: Budget,
+    pub limits: &'a [u8],
+    pub previous: Option<&'a [Observation]>,
+}
+
+fn reject(reason: &str) -> Status {
+    Status::Failed(invalid(reason))
+}
+
+fn failed(error: impl std::fmt::Display) -> Status {
+    Status::Failed(crate::io(error))
+}
+
+impl Observation {
+    fn plane(&mut self, source: &[u8], decoded: &[u8], width: usize, stride: usize, limit: u8) -> Result<(), Status> {
+        if width == 0 || stride < width || source.is_empty() || !source.len().is_multiple_of(width) {
+            return Err(reject("invalid preview plane geometry"));
+        }
+        for (row, original) in source.chunks_exact(width).enumerate() {
+            let actual = row.checked_mul(stride).and_then(|offset| decoded.get(offset..)?.get(..width)).ok_or_else(|| reject("short decoded preview plane"))?;
+            for (&a, &b) in original.iter().zip(actual) {
+                let error = a.abs_diff(b);
+                if error > limit {
+                    return Err(reject("preview exceeds the shot's peak sample error"));
+                }
+                self.peak_error = self.peak_error.max(error);
+                // At most 256 MiB of reference samples in the entire request.
+                self.loss += u64::from(error).pow(2);
+            }
+        }
+        Ok(())
+    }
+
+    fn compare(&mut self, source: &Planes<u8>, actual: &Picture, limit: u8) -> Result<(), Status> {
+        let w = actual.width as usize;
+        self.plane(&source.y, &actual.y, w, actual.y_stride, limit)?;
+        self.plane(&source.u, &actual.u, w.div_ceil(2), actual.uv_stride, limit)?;
+        self.plane(&source.v, &actual.v, w.div_ceil(2), actual.uv_stride, limit)
+    }
+}
+
+impl Review<'_> {
+    fn accept(&self, observations: &[Observation]) -> Result<(), Status> {
+        if observations.len() != self.floors.len() || self.previous.is_some_and(|old| old.len() != observations.len()) {
+            return Err(reject("missing shot measurements"));
+        }
+        let mut better = false;
+        for (index, (shot, actual)) in self.floors.iter().zip(observations).enumerate() {
+            let previous = self.previous.and_then(|p| p.get(index));
+            let baseline = previous.map_or(shot.missing_loss, |p| p.loss);
+            if actual.loss > shot.max_loss || actual.loss > baseline || previous.is_some_and(|p| actual.peak_error > p.peak_error) {
+                return Err(reject("decoded preview regresses a shot or exceeds its floor"));
+            }
+            better |= actual.loss < baseline;
+        }
+        if !better {
+            return Err(reject("decoded preview has no measured improvement"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn inspect(&self, run: &Run<'_>, job: &Job<'_>, report: &Report, pictures: &Pictures) -> Result<Vec<Observation>, Status> {
+        if !pictures.ready() || report.audio || self.limits.len() != self.floors.len() {
+            return Err(reject("preview requires complete reference pictures, shot limits and video only"));
+        }
+        let encode_us = report.timing.encode_seconds.map(|s| (s * 1_000_000.0).ceil());
+        if !encode_us.is_some_and(|us| us.is_finite() && us >= 0.0 && us <= self.budget.max_encode_us as f64) {
+            return Err(reject("missing or over-budget preview encode time"));
+        }
+        let rate = ExportPlan::compile(job).map_err(Status::Failed)?.rate();
+        let file = File::open(job.path).map_err(failed)?;
+        let movie = open(&file).map_err(failed)?;
+        let [track] = movie.tracks.as_slice() else { return Err(reject("expected one preview track")) };
+        let [entry] = track.entries.as_slice() else { return Err(reject("expected one preview description")) };
+        let CodecConfig::Avc(config) = &entry.codec else { return Err(reject("expected H.264 preview")) };
+        let (w, h) = (report.width, report.height);
+        let codes = crate::encode::output_codes(&job.project.settings, job.output.channels);
+        let color = ColorInfo::Nclx { primaries: codes.primaries.into(), transfer: codes.transfer.into(), matrix: codes.matrix.into(), full_range: false };
+        if track.kind != TrackKind::Video
+            || track.samples.len() as u64 != report.frames
+            || (track.width, track.height) != (w, h)
+            || !entry.video.as_ref().is_some_and(|v| (u32::from(v.width), u32::from(v.height)) == (w, h) && v.color.as_ref() == Some(&color))
+            || i64::from(track.timescale) != rate.num
+            || movie.timescale != track.timescale
+            || movie.duration != report.frames * rate.den as u64
+            || track.tkhd_duration != movie.duration
+        {
+            return Err(reject("preview track does not match the output plan"));
+        }
+
+        let edits_ok = match track.edits.as_slice() {
+            [] => track.edit_offset == 0,
+            [edit] => edit.media_rate == 0x10000 && edit.media_time >= 0 && edit.segment_duration == movie.duration && track.edit_offset == -edit.media_time,
+            _ => false,
+        };
+        if !edits_ok {
+            return Err(reject("unexpected preview edit list"));
+        }
+
+        let mut decoder = Decoder::with_threads(1);
+        decoder.configure_avcc(&config.to_bytes()).map_err(failed)?;
+        let mut observations = vec![Observation::default(); self.floors.len()];
+        let mut displayed = 0_u64;
+        let mut display_shot = 0_usize;
+        let mut consume = |picture: Picture| -> Result<(), Status> {
+            run.remaining(job)?;
+            let source = pictures.reference(displayed).ok_or_else(|| reject("missing preview reference"))?;
+            if picture.pts != displayed as i64 * rate.den
+                || picture.draft
+                || (picture.width, picture.height) != (w, h)
+                || (picture.chroma_width, picture.chroma_height) != (w.div_ceil(2), h.div_ceil(2))
+                || picture.color.full_range
+                || (picture.color.primaries, picture.color.transfer, picture.color.matrix) != (codes.primaries, codes.transfer, codes.matrix)
+                || picture.key != (displayed == 0 || self.groups.binary_search_by_key(&displayed, |cap| cap.end).is_ok())
+            {
+                return Err(reject("unexpected decoded preview order, format or keyframe"));
+            }
+            let shot = observations.get_mut(display_shot).ok_or_else(|| reject("extra decoded picture"))?;
+            shot.compare(source, &picture, self.limits[display_shot])?;
+            displayed += 1;
+            if displayed == self.floors[display_shot].frames.end {
+                display_shot += 1;
+            }
+            Ok(())
+        };
+
+        let mut payloads = vec![0_u64; self.floors.len()];
+        let mut total = 0_u64;
+        let mut start = 0_u64;
+        let mut shot = 0_usize;
+        for group in self.groups {
+            let mut bits = 0_u64;
+            for i in start..group.end {
+                run.remaining(job)?;
+                let sample = &track.samples[i as usize];
+                let pts = sample.pts.checked_add(track.edit_offset).ok_or_else(|| reject("invalid preview timestamp"))?;
+                if sample.size == 0
+                    || sample.description_index != 1
+                    || sample.is_sync != (i == start)
+                    || sample.dts != i as i64 * rate.den
+                    || i64::from(sample.duration) != rate.den
+                    || !(start as i64 * rate.den..group.end as i64 * rate.den).contains(&pts)
+                {
+                    return Err(reject("preview samples diverge from the planned GOPs"));
+                }
+                bits += u64::from(sample.size) * 8;
+                if bits > group.max_bits || total + bits > self.budget.max_bits {
+                    return Err(reject("staged preview exceeds the group or movie bit budget"));
+                }
+                let bytes = movie.read_sample(&file, 0, i as usize).map_err(failed)?;
+                for picture in decoder.decode(&bytes, pts).map_err(failed)? {
+                    consume(picture)?;
+                }
+            }
+            payloads[shot] += bits;
+            total += bits;
+            start = group.end;
+            if start == self.floors[shot].frames.end {
+                shot += 1;
+            }
+        }
+        for picture in decoder.flush() {
+            consume(picture)?;
+        }
+        if let Some(error) = decoder.take_error() {
+            return Err(failed(error));
+        }
+        if displayed != report.frames || display_shot != self.floors.len() || shot != self.floors.len() {
+            return Err(reject("incomplete preview decode"));
+        }
+        for (observation, bits) in observations.iter_mut().zip(payloads) {
+            observation.video_bits = bits;
+        }
+        self.accept(&observations)?;
+        Ok(observations)
+    }
+}

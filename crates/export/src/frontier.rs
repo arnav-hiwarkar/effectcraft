@@ -11,9 +11,11 @@ use std::time::{Duration, Instant};
 
 use crate::{Channels, Comp, ExportError, Job, Progress, RenderLog, Report, io, wants_audio};
 
+mod audit;
 mod pictures;
 pub mod ranked;
 
+pub use audit::{Audit, Observation};
 pub(crate) use pictures::Pictures;
 
 /// A caller-selected complete export with a positive estimate including finalization.
@@ -46,6 +48,8 @@ pub struct Publication {
     /// Exact encoder inputs borrowed from a previous pass in this request.
     /// Separate from disk packet hits and in-movie replay.
     pub shared_frames: u64,
+    /// Only audited previews carry measured data, in shot order.
+    pub observations: Vec<Observation>,
     /// Elapsed since the entire request began, sampled after publication.
     pub elapsed: Duration,
 }
@@ -152,6 +156,7 @@ impl Run<'_> {
         destination: &Path,
         expires: Option<Instant>,
         pictures: Option<&Arc<Pictures>>,
+        review: Option<audit::Review<'_>>,
     ) -> Result<Publication, Status> {
         self.admit(&pass.job, pass.estimate, expires)?;
         let stage = Stage::new(destination).map_err(Status::Failed)?;
@@ -192,6 +197,15 @@ impl Run<'_> {
         }
         self.remaining(&job)?;
         stage.validate(&job, &report).map_err(Status::Failed)?;
+        let observations = if let Some(review) = review {
+            let references = pictures.ok_or_else(|| Status::Failed(invalid("missing preview cache")))?;
+            let measured = review.inspect(self, &job, &report, references)?;
+            self.remaining(&job)?;
+            stage.validate(&job, &report).map_err(Status::Failed)?;
+            measured
+        } else {
+            Vec::new()
+        };
         if fresh_path(requested).map_err(Status::Failed)? != destination {
             return Err(Status::Failed(io("movie destination changed during export")));
         }
@@ -204,7 +218,7 @@ impl Run<'_> {
         fs::hard_link(&stage.movie, destination).map_err(|e| Status::Failed(io(e)))?;
         let elapsed = self.start.elapsed();
         let shared_frames = pictures.map_or(0, |p| p.hits().saturating_sub(before));
-        Ok(Publication { index, report, shared_frames, elapsed })
+        Ok(Publication { index, report, shared_frames, observations, elapsed })
     }
 
     fn record(&mut self, publication: Publication, published: &mut Vec<Publication>, delivery: bool) -> Result<(), Status> {
@@ -250,7 +264,7 @@ impl Run<'_> {
             None
         };
         for (index, (pass, destination)) in passes.into_iter().zip(destinations).enumerate() {
-            let publication = match self.export(index, pass, &destination, None, pictures.as_ref()).await {
+            let publication = match self.export(index, pass, &destination, None, pictures.as_ref(), None).await {
                 Ok(p) => p,
                 Err(reason) => return reason,
             };
