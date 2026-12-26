@@ -352,6 +352,35 @@ fn caster_shadows_receiver() {
 }
 
 #[test]
+fn indexed_shadows_match_a_full_scan_through_overlapping_coloured_edges() {
+    let (mut p, cid, comp) = setup();
+    let mut key = light(&mut p, &comp, LightKind::Point, [70.0, 40.0, -130.0]);
+    set(&mut key, "lightOptions/castsShadows", Value::Bool(true));
+    set(&mut key, "lightOptions/shadowDiffusion", Value::Scalar(3.0));
+    push(&mut p, cid, key);
+    for (i, x) in [32.0, 76.0, 85.0, 93.0, 137.0, 174.0].into_iter().enumerate() {
+        let mut caster = solid3(&mut p, &comp, [0.9, 0.2, 0.1], 24, 36, [x, 50.0, 8.0 * i as f64]);
+        set(&mut caster, "materialOptions/castsShadows", Value::Enum(2));
+        set(&mut caster, "materialOptions/lightTransmission", Value::Scalar(65.0));
+        set(&mut caster, "transform/rotationY", Value::Scalar(18.0 * i as f64 - 45.0));
+        set(&mut caster, "transform/opacity", Value::Scalar(63.0));
+        push(&mut p, cid, caster);
+    }
+    let recv = solid3(&mut p, &comp, [1.0; 3], 400, 200, [100.0, 50.0, 120.0]);
+    push(&mut p, cid, recv);
+    let indexed = render(&p, cid);
+    assert!(indexed.data.iter().any(|p| p[0] > p[2]));
+
+    // Move the same light beyond the table budget without changing illumination.
+    for _ in 0..16 {
+        let mut fill = light(&mut p, &comp, LightKind::Ambient, [0.0; 3]);
+        set(&mut fill, "lightOptions/intensity", Value::Scalar(0.0));
+        p.comp_mut(cid).unwrap().layers.insert(0, fill);
+    }
+    assert_eq!(indexed, render(&p, cid));
+}
+
+#[test]
 fn shadow_darkness_and_accepts_off() {
     let (mut p, cid, comp) = setup();
     let mut recv = solid3(&mut p, &comp, [1.0, 1.0, 1.0], 400, 200, [100.0, 50.0, 100.0]);
