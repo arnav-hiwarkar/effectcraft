@@ -104,8 +104,27 @@ as `amf-speed-vbr` or `qsv-std4-cqp`. Compare with the same selector and
 the switch unset. The [helper extension](../video-helper-protocol.md)
 requires both retained surfaces and negotiated patch support. Earlier
 helpers continue to receive full uploads. The held-GOP experiment stays
-separate. Planar input, mapped GPU leases and unshared submissions never
-participate in this comparison.
+separate. Unshared submissions interrupt the comparison.
+
+The shared movie submission path accepts both CPU and GPU pictures, even
+for a two-frame export. It compares the finished output after compositing
+and any resize. Nested content uses the same boundary. A renderer may
+return three planes despite a request for a packed hardware surface.
+In this case the exporter performs the helper's packing step on the
+existing codes, preserving the original 8-bit or deep render conversion.
+NV12 has luma followed by U/V pairs. P010LE shifts each validated
+ten-bit code left six places and stores little-endian words. The helper
+receives a surface request. A planar request on the wire still breaks
+the chain.
+
+The exporter recognizes the same immutable planar allocation by weak
+identity. Fresh planes are compared directly against the previous
+surface before packing. Equal planes need no second buffer. A changed
+planar picture can require a second, temporarily budgeted surface.
+If the exporter cannot reserve that memory, it sends the original planes.
+Mapped GPU input and oversized vectors are compared in place. Only a new
+baseline needs a tight copy, after releasing the previous surface.
+The comparison never retains a GPU mapping.
 
 The exporter keeps one immutable owned surface, subject to a 32 MiB cap
 and active memory credits. It compares consecutive packed NV12 or P010LE
@@ -121,9 +140,10 @@ returned by the pipe writer. The rest of the current slot is ignored.
 Every display tick still sends one complete input to the encoder.
 No pixel conversion, quantization, timestamps or encoder settings change.
 The log counts actual input-slot payload and saved bytes from partial
-uploads. Count retained submissions separately. The byte figures exclude
-metadata, compares, pipe writes, uploads to the device and compressed
-output.
+uploads. Count retained submissions separately. The receipt also reports
+planar packings, baseline copies and declined pictures when they occur.
+The byte figures exclude that staging work, metadata, compares, pipe
+writes, uploads to the device and compressed output.
 
 For a hypothetical 60-picture UHD NV12 sequence with 128 changed blocks
 in each picture after the first, the original exchange payload is
