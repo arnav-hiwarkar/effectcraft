@@ -177,6 +177,26 @@ fn save_frame_as_png_preserves_alpha_channel() {
 }
 
 #[test]
+fn scaled_stills_match_rendered_coverage_and_background() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Matte", "width": 51, "height": 29, "frameRate": 24, "duration": 1})).unwrap();
+    let red = s.execute("layer.newSolid", json!({"name": "Red", "color": "#ff0000", "width": 12, "height": 14})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("prop.set", json!({"layer": red, "path": "transform/opacity", "value": 40})).unwrap();
+    let id = s.active_comp_id().unwrap();
+    let scale = 27.0 / 51.0;
+    let image = s.render(id, s.time(), effectcraft_render::RenderOpts { scale, ..Default::default() });
+    for transparent in [false, true] {
+        let (w, h, pixels) = s.render_rgba8_alpha(id, s.time(), 27, transparent).unwrap();
+        assert_eq!((w, h), (image.width, image.height));
+        let bg = s.project.comp(id).unwrap().background;
+        assert_eq!(pixels, if transparent { image.to_rgba8() } else { image.to_rgba8_over(bg) });
+        if transparent {
+            assert!(pixels.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255));
+        }
+    }
+}
+
+#[test]
 fn save_frame_as_queued_respects_frame_default_template() {
     let mut s = Session::default();
     s.execute("comp.new", json!({"name": "Comp", "width": 32, "height": 32, "frameRate": 24, "duration": 1})).unwrap();
