@@ -107,8 +107,8 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
         // Parallel GOPs render their own frames; a single stream renders one batch ahead.
         let parallel = gops.parallel() || part.unit.is_some();
         if let Some(unit) = part.unit {
-            for (k, p) in (i..end).zip(unit.packets.iter().skip((i - part.start) as usize)) {
-                blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, data: p.data.clone() });
+            for (k, p) in (i..end).zip(unit.packets.iter_mut().skip((i - part.start) as usize)) {
+                blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, data: std::mem::take(&mut p.data) });
             }
             st.advance(end - i)?;
         } else if parallel {
