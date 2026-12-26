@@ -356,18 +356,6 @@ impl Job {
         let preroll = install.preroll();
         let mut encoder = Encoder::start(install, &plan, trial)?;
         let mut picture = Picture::black(&plan);
-        for frame in 0..preroll {
-            #[cfg(windows)]
-            if install.api == "mf" {
-                mf::paint(&mut picture.bytes, frame);
-            }
-            if trial != Trial::Off {
-                nvenc::paint(&mut picture.bytes, &plan, frame as usize, alternate);
-            } else if reorder {
-                picture.probe_motion(&plan, frame);
-            }
-            picture.bytes = encoder.write(picture.bytes, by)?;
-        }
         let mut headers = if plan.codec == Codec::Hevc { Headers::Hevc(hevc::Headers::new(reorder)) } else { Headers::Avc(avc::Headers::new(reorder)) };
         // Probe a second, forced IDR before accepting user input. A driver
         // that emits an ordinary I picture or CRA cannot start this movie.
@@ -377,28 +365,45 @@ impl Job {
         let mut trace = Trace::default();
         #[cfg(windows)]
         let mut annex_b = Vec::new();
-        for index in 0..received {
-            let packet = encoder.packet(by)?;
-            let sample = headers.sample(&packet.bytes, &plan)?;
-            #[cfg(windows)]
-            if install.api == "mf" {
-                annex_b.extend_from_slice(&packet.bytes);
-            }
-            trace[index as usize] = sample.slice_len;
-            let forced = index == 0 || index == install.forced_probe();
-            if trial != Trial::Off && sample.key && !forced {
-                return Err(invalid("unexpected IDR in NVENC comparison"));
-            }
-            order.accept(index, packet.pts, sample.key, sample.b, forced)?;
-            if plan.hevc_cqp.is_some() {
-                // Fit three complete black samples plus config in one v1
-                // reply. Never truncate a sample to make a probe pass.
-                if sample.data.len() > 192 * 1024 || (index == 1 && sample.key) {
-                    return Err(invalid("fixed-QP probe too large or missing predicted picture"));
+        encoder.preroll(
+            &mut picture,
+            preroll,
+            received,
+            by,
+            |picture, frame| {
+                #[cfg(windows)]
+                if install.api == "mf" {
+                    mf::paint(&mut picture.bytes, frame);
                 }
-                cqp_probe.push(base64(&sample.data));
-            }
-        }
+                if trial != Trial::Off {
+                    nvenc::paint(&mut picture.bytes, &plan, frame as usize, alternate);
+                } else if reorder {
+                    picture.probe_motion(&plan, frame);
+                }
+            },
+            |index, packet| {
+                let sample = headers.sample(&packet.bytes, &plan)?;
+                #[cfg(windows)]
+                if install.api == "mf" {
+                    annex_b.extend_from_slice(&packet.bytes);
+                }
+                trace[index as usize] = sample.slice_len;
+                let forced = index == 0 || index == install.forced_probe();
+                if trial != Trial::Off && sample.key && !forced {
+                    return Err(invalid("unexpected IDR in NVENC comparison"));
+                }
+                order.accept(index, packet.pts, sample.key, sample.b, forced)?;
+                if plan.hevc_cqp.is_some() {
+                    // Fit three complete black samples plus config in one v1
+                    // reply. Never truncate a sample to make a probe pass.
+                    if sample.data.len() > 192 * 1024 || (index == 1 && sample.key) {
+                        return Err(invalid("fixed-QP probe too large or missing predicted picture"));
+                    }
+                    cqp_probe.push(base64(&sample.data));
+                }
+                Ok(())
+            },
+        )?;
         if reorder && !order.saw_b {
             return Err(invalid("no reordered B picture in the live probe"));
         }
