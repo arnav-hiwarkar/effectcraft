@@ -1,7 +1,8 @@
 //! Finished, opaque RGB bytes from the 8-bpc compositor. The input has already
 //! been flattened over the background. No deep picture may use this path.
 use effectcraft_raster::whole;
-use effectcraft_raster::yuv::{BLOCK, Codes420, luma_chroma};
+use effectcraft_raster::yuv::Codes420;
+use effectcraft_raster::yuv::surface::rgba8_pair;
 use effectcraft_render::color::PxRect;
 use rayon::prelude::*;
 
@@ -120,31 +121,7 @@ fn write_pair<const N: usize>(rows: (&[[u8; 4]], &[[u8; 4]]), y: &mut [u8], uv: 
     let yt = &mut yt.as_chunks_mut::<N>().0[x..end];
     let yb = &mut yb.as_chunks_mut::<N>().0[x..end];
     let uv = &mut uv.as_chunks_mut::<N>().0[x..end];
-    let full = a.len() / BLOCK * BLOCK;
-    blocks::<BLOCK, N>(&a[..full], &b[..full], &mut yt[..full], &mut yb[..full], &mut uv[..full], &code);
-    blocks::<2, N>(&a[full..], &b[full..], &mut yt[full..], &mut yb[full..], &mut uv[full..], &code);
-}
-
-#[inline]
-fn blocks<const B: usize, const N: usize>(
-    top: &[[u8; 4]],
-    bottom: &[[u8; 4]],
-    yt: &mut [[u8; N]],
-    yb: &mut [[u8; N]],
-    uv: &mut [[u8; N]],
-    code: &impl Fn(f32) -> [u8; N],
-) {
-    let rgb = top.as_chunks::<B>().0.iter().zip(bottom.as_chunks::<B>().0);
-    let luma = yt.as_chunks_mut::<B>().0.iter_mut().zip(yb.as_chunks_mut::<B>().0);
-    for (((a, b), (ya, yb)), pairs) in rgb.zip(luma).zip(uv.as_chunks_mut::<B>().0) {
-        let y = |l| code(16.0 + 219.0 * l);
-        let a = luma_chroma(a, ya, y);
-        let b = luma_chroma(b, yb, y);
-        for (i, pair) in pairs.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-            let j = 2 * i;
-            *pair = [0, 1].map(|c| code(128.0 + 224.0 * (a[c][j] + a[c][j + 1] + b[c][j] + b[c][j + 1]) / 4.0));
-        }
-    }
+    rgba8_pair([a, b], [yt, yb], uv, code);
 }
 
 #[cfg(test)]
