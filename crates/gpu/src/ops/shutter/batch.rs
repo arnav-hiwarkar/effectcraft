@@ -25,7 +25,7 @@ fn parameters(plans: &[WarpPlan], origin: [u32; 2], (w, h): (u32, u32)) -> Optio
         2 => 16,
         _ => return None,
     };
-    if area < 1024 || area * plans.len() as u64 * taps > 1 << 30 || !weight.is_finite() || weight <= 0.0 {
+    if area < 1024 || !weight.is_finite() || weight <= 0.0 {
         return None;
     }
     let mut visits = 0u64;
@@ -49,8 +49,21 @@ fn parameters(plans: &[WarpPlan], origin: [u32; 2], (w, h): (u32, u32)) -> Optio
     if visits * 4 < area * plans.len() as u64 {
         return None;
     }
+    // Reuse a fetch, never its addition. Compare the exact rows and
+    // clipping bounds seen by the shader, including signed zeros.
+    let mut held = 0u32;
+    for (i, pair) in plans.windows(2).enumerate() {
+        if [0usize, 1, 4].into_iter().all(|j| pair[0].params.f[j].map(f32::to_bits) == pair[1].params.f[j].map(f32::to_bits)) {
+            held |= 1 << (i + 1);
+        }
+    }
+    let reads = plans.len() as u64 - u64::from(held.count_ones());
+    if area * reads * taps > 1 << 30 || area * plans.len() as u64 > 1 << 28 {
+        return None;
+    }
     let mut p = Params::default();
     p.u[0] = [origin[0], origin[1], plans.len() as u32, sampling];
+    p.u[1][0] = held;
     p.f[0][0] = weight;
     Some(p)
 }
@@ -115,6 +128,8 @@ mod tests {
         assert!(local.plans.len() < path.matrices.len());
         let params = parameters(&local.plans, local.origin, local.size).unwrap();
         assert_eq!(params.f[0][0], 1.0 / path.matrices.len() as f32);
+        // First two active poses match, the last is a nonadjacent revisit.
+        assert_eq!(params.u[1][0], 1 << 1);
         path.matrices[2] = Mat3::translate(vec2(30.0, 15.0)) * Mat3::scale(vec2(0.125, 0.125));
         let mixed = plan(&path);
         assert!(mixed.plans.iter().any(|p| p.depth != 0));
@@ -122,6 +137,21 @@ mod tests {
         path.matrices = (0..8).map(|i| Mat3::translate(vec2(f64::from(i * 30), 15.0))).collect();
         let sparse = plan_warps((257, 143), (15, 11), &path, 1.0, false).unwrap();
         assert!(parameters(&sparse.plans, sparse.origin, sparse.size).is_none());
+    }
+
+    #[test]
+    fn held_bicubic_pose_can_reach_the_high_bit_without_exceeding_the_fetch_budget() {
+        let mut path = motion(0.0, 0.0, Sampling::Bicubic);
+        path.matrices = vec![Mat3::IDENTITY; MAX_POSES];
+        let size = (3840, 2160);
+        let dense = plan_warps(size, size, &path, 1.0, false).unwrap();
+        let p = parameters(&dense.plans, dense.origin, dense.size).unwrap();
+        assert_eq!(p.u[1][0], u32::MAX - 1);
+        for (i, m) in path.matrices.iter_mut().enumerate() {
+            *m = Mat3::translate(vec2(i as f64, 0.0));
+        }
+        let moving = plan_warps(size, size, &path, 1.0, false).unwrap();
+        assert!(parameters(&moving.plans, moving.origin, moving.size).is_none());
     }
 
     #[test]
@@ -139,7 +169,10 @@ mod tests {
             let canvas = g.upload_image(&crate::tests::pattern(3, w, h)).unwrap();
             let clear = e.zeros(w, h);
             for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
-                let path = motion(x, y, sampling);
+                let mut path = motion(x, y, sampling);
+                // A non-power-of-two denominator makes replacing repeated
+                // additions by a multiplied weight observable.
+                path.matrices.push(path.matrices[1]);
                 let plan = plan_warps((w, h), (photo.width, photo.height), &path, 1.0, false).unwrap();
                 let raw = sum(&mut e, &src, &plan.plans, plan.origin, plan.size);
                 assert_eq!(raw.is_some(), available);
