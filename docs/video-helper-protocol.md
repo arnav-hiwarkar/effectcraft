@@ -1,9 +1,13 @@
 # Video helper protocol (proposed)
 
-**Status: proposed.** This page specifies how EffectCraft talks to a hardware video helper, as
-decided in [RFC-0031][rfc-0031] (hardware video in a helper process). The host side is in
-`crates/helper-host` (`video`), tested against a stand-in helper; there is no real helper yet and
-export does not use it. Phase 1 covers **encoding**; decoding is reserved for phase 2
+**Source prototype, uncompiled on this revision.** See the [integration boundaries](hardware-media-engine.md). This page specifies how EffectCraft talks to a hardware
+video helper, as decided in [RFC-0031][rfc-0031] (hardware video in a helper process). The host
+side is in `crates/helper-host` (`video`), and export has the hook for it
+(`crates/export/src/hardware.rs`, `JobOptions::hardware`, `crates/host/src/hardware.rs`), with test source
+for a stand-in helper. It is **off by default**: no setting, environment variable, command or
+project field reaches the hook; only tests and an example given the helper's path by hand build
+it. The standalone Mac prototype also supports an opt-in [quality experiment](vt-rate.md). Phase 1
+covers **encoding**; decoding is reserved for phase 2
 ([decoding](#decoding-phase-2)). Where this page is more specific than the RFC or differs from it,
 [Differences from RFC-0031](#differences-from-rfc-0031) lists it.
 
@@ -13,7 +17,9 @@ requests and replies are JSON lines, pixels and packets go through the frame exc
 helper that crashes, hangs or breaks the protocol is stopped, and one that does so 3 times is
 turned off. This page covers only what is different for video.
 
-## Starting and finding it
+## Proposed installation and consent
+
+These rules describe the intended product. Only the explicit test host and example supply a command today.
 
 - **The user decides.** Starting a video helper needs the same consent as an effect helper (see
   [Using helpers](external-helpers.md#using-helpers)). Opening a project whose output module says
@@ -50,6 +56,9 @@ helper answers with the usual fields plus a `video` object:
 - A single `encode` entry on the chosen device must cover the codec, size, profile, 8-bit
   depth and `bitrate` rate control. An omitted list advertises no support. Both frame rate
   components, the bitrate and the keyframe interval must be positive.
+  The [experimental VT extension](vt-rate.md) replaces `bitrate` with
+  `vt_quality_permille` in that entry. Only this mode sends zero bitrate alongside
+  a quality point and requires the same point and hardware confirmation in the reply.
 - The helper answers `describe` with no effects.
 - **Start-up order.** The helper starts its hardware APIs (CUDA, VA-API and others) on one thread,
   in a fixed order, before it answers `hello`. Starting NVENC and VA-API on two threads at once
@@ -76,7 +85,7 @@ encode.open → encode.opened → (encode.frame → encode.packets)… → encod
 
 | Request | Reply | |
 |---|---|---|
-| `{"op":"encode.open","job":1,"device":"nvenc:0","codec":"h264","width":1920,"height":1080,"rate":[30,1],"bitrate_kbps":15000,"profile":"high","keyint":60,"colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},"slots":[{"in":{"offset":0,"len":3110400},"out":{"offset":3110400,"len":1048576}},…]}` | `{"op":"encode.opened","job":1,"codec_config":"<base64 avcC>","delay":2}` | `job` is chosen by EffectCraft and is never reused. `slots` is the memory the helper may use, decided by EffectCraft. `codec_config` is the `avcC` (H.264) or `hvcC` (HEVC) record for the MP4 sample entry. `delay` is the number of frames the encoder holds back (B-frames), at most 64; a larger `delay` is a protocol break. |
+| `{"op":"encode.open","job":1,"device":"nvenc:0","codec":"h264","width":1920,"height":1080,"rate":[30,1],"bitrate_kbps":15000,"profile":"high","keyint":60,"colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},"slots":[{"in":{"offset":0,"len":3110400},"out":{"offset":3110400,"len":1048576}},…]}` | `{"op":"encode.opened","job":1,"codec_config":"<base64 avcC>","delay":2}` | `job` is chosen by EffectCraft and is never reused. `slots` is the memory the helper may use, decided by EffectCraft. `codec_config` is the `avcC` (H.264) or `hvcC` (HEVC) record for the MP4 sample entry. `delay` is the number of frames the encoder holds back (B-frames), at most 64; a larger `delay` is a protocol break. The optional `reorder` (default: `delay`, and never more) is how many frames early every `dts` is; an encoder that only buffers and never reorders says 0. `hardware` (default false) is true only when the encoder's own API reports, for this job, that it runs on hardware; the render log says "hardware encoder" only then. |
 | `{"op":"encode.frame","job":1,"frame":0,"slot":0,"planes":[{"offset":0,"stride":1920,"size":[1920,1080],"len":2073600},{"offset":2073600,"stride":960,"size":[960,540],"len":518400},{"offset":2592000,"stride":960,"size":[960,540],"len":518400}]}` | `{"op":"encode.packets","job":1,"frame":0,"packets":[{"offset":0,"len":41230,"pts":0,"dts":-2,"key":true}]}` | The picture is in `slots[0].in`. `planes` lists Y, U and V: `offset` is from the start of the file, `size` is in samples, `len` is `stride × height` bytes. EffectCraft sets them, and the helper reads only them. The reply means the slot may be reused and says where the packets are, inside `slots[0].out`. It may hold no packets (the encoder is still holding frames) or several. |
 | `{"op":"encode.flush","job":1,"out":{"offset":…,"len":…}}` | `{"op":"encode.packets","job":1,"frame":null,"packets":[…]}` then `{"op":"encode.flushed","job":1}` | EffectCraft sends it only after every `encode.frame` has been answered, and after it sends only `cancel` or `encode.close`. The helper answers with exactly one `encode.packets` with `"frame":null` (its `packets` may be empty), then exactly one `encode.flushed`. The packets are the rest of the stream, inside `out`, and their offsets are counted from it. EffectCraft sizes `out` for the frames the encoder still holds: at least `(delay + 1)` times the length of a slot's `out` region. If the encoder's output still does not fit, the helper answers `error` with code `packet_too_large`. |
 | `{"op":"encode.close","job":1}` | none | Free everything for the job. EffectCraft sends it after `encode.flushed` or `cancelled`, and frees or reuses the job's regions only then. If the helper was stopped first, there is no reply to wait for: the exchange file is dropped and its regions are never reused (see [stopping](#timeouts-and-errors)). |
@@ -92,11 +101,15 @@ encode.open → encode.opened → (encode.frame → encode.packets)… → encod
   region's length. Within each reply, every packet must occupy a nonempty, disjoint range.
   Ranges may be adjacent or in any order. EffectCraft reads packets in reply order.
 - **Timestamps** are in units of 1 / `rate[0]` seconds, so frame `i` has `pts = i × rate[1]`.
-  `dts` may be earlier than `pts`.
+  Packets come in decoding order, and packet `n` has
+  `dts = (n - reorder) × rate[1]`.
 - **Who owns what.** EffectCraft decides every offset. The helper reads only the slot it is told
   to and writes only that slot's `out` region (or the `out` region of `encode.flush`). EffectCraft
   checks every offset and length it gets back with checked arithmetic against the regions it gave
   out.
+- **A reply frees the slot, not the picture's packets.** The helper answers `encode.frame` as soon as
+  it has copied the picture, also while the encoder still works on it; the packets come in a later
+  reply. It must never hold back more than `delay` frames.
 - **Backpressure.** At most 8 frames, and at most 256 MiB, are queued plus in flight together. When
   the budget is used up EffectCraft waits for a reply before sending the next frame, so a slow GPU
   slows the export and does not use more memory. For helpers that acknowledge inputs promptly
@@ -211,6 +224,106 @@ describes the frame format. This page follows it, with these differences and add
 - **Replies for a cancelled or old job** are ignored, as D3 says, but only for ids EffectCraft has
   issued. A reply for a job id it never issued is a protocol break.
 - **Limits** D3 leaves open ("a few frames", "a cap on the bytes") are 8 frames and 256 MiB.
+
+## The negotiated plan (what export checks today)
+
+The hook is whole-request-or-nothing, and the choice of encoder is made once, before frame 1:
+
+- **Declined in `export`, before any process starts:** codecs other than H.264/HEVC; HEVC Main10,
+  constant quality or a chosen level, non-default H.264 presets, non-RGB channels, fields,
+  unsupported colour, odd or zero coded sizes, sizes over 65535, private timeline renders and
+  exports to a sink (web). Output sizing may have already cropped an odd source size. RGBA
+  is an error for these formats. One `encode` capability entry must cover codec,
+  profile, size, 8-bit depth and the requested rate control, or `encode.open` must answer `error`.
+  There is no "opened, but with Main instead of High" reply: `codec_config` is parsed and its
+  SPS must show the asked profile, size, 4:2:0 and 8 bits, or the job is refused.
+  The host also checks the coded padding, crop, parameter-set references and any explicit
+  colour or range claims. Missing colour codes can be supplied by the container.
+- **Fallback only before frame 1.** Everything up to and including `encode.opened`, the check of
+  its configuration and the reservation (and filling) of all exchange memory happens before the
+  first frame is submitted. Any failure there (no helper, wrong version, crash, hang, refusal,
+  no memory) runs the built-in encoder, with the reason in the render log and in the result's
+  `encoder` text. A user's stop during open is a stop, not a fallback. From the first submit on
+  there is no path back to software, and hardware and software packets never share a file.
+- **Packets are checked, not believed.** Each sample: whole length-prefixed NAL units, none
+  empty, only NAL types allowed in a sample, no parameter sets differing from the configuration,
+  no parameter sets in samples at all, `key` exactly when the sample holds an IDR slice (a CRA picture is
+  refused: its leading pictures would not decode after a cut),
+  the first sample a key, one whole picture per sample, frame 0 first, `dts` up by exactly one
+  frame, each `pts` belonging to a submitted frame and arriving exactly once, the key interval
+  honoured, and at the end samples = frames. The slice header parser uses a bounded prefix.
+  Dependent HEVC segments require an earlier independent segment. Unsupported slice layouts
+  fail closed. Header checks cannot establish reconstruction quality or achieved bitrate.
+- **Bounded memory.** At most 2 pictures in the exchange file (31 MiB at 4K, plus flush space of
+  `(delay + 1) × 3 MiB`), hard limit 256 MiB per job, refused before frame 1 if over. The file is
+  filled when reserved, so a full `/dev/shm` is a refusal, not a failure at frame 40.
+- **No hang.** Waits (hello, open, frame, flush) watch the stop flag every 50 ms; a stop kills
+  the helper. Frame timeout 30 s; the whole of start-up shares one 30 s deadline for an export
+  (not the 600 s load timeout: nobody waits 10 minutes before the first frame).
+- **One helper process per export**, killed at the end. Publishing goes through the existing
+  strict replacement (folder lock, identity check, journal, one commit after all checks), also
+  when the built-in encoder had to step in, so a failed export leaves any existing destination
+  file as it was.
+- **Open, for VideoToolbox:** it only gives a configuration with the first frame, so the helper
+  encodes one throw-away picture in a second session with the same settings to answer
+  `encode.opened`, and checks the real first frame gives the same configuration (else `error`
+  for frame 0, which is after frame 1 was submitted, so the export fails rather than falling
+  back; that is the price of the check and it is stated here, not hidden).
+
+## Protocol v2 (design only, not implemented)
+
+Base version 1 is deliberately narrow (8-bit 4:2:0, bitrate only, H.264/HEVC, pictures through the
+exchange file). A v2 helper speaks to real vendor encoders — VideoToolbox (macOS), NVENC
+(Windows/Linux, NVIDIA), AMF/VCN (AMD), oneVPL/QSV (Intel), VAAPI (Linux) — under these rules,
+which v1 already follows in miniature:
+
+- **Probe, don't trust lists.** Capability means: a probe process started the vendor API, opened
+  a real session with the exact settings, and encoded one probe frame whose packets parsed.
+  Drivers list codecs they cannot encode and crash on session creation, so `hello` capabilities
+  are a claim the probe then verifies, cached by (device, driver, helper version), with a
+  blacklist for device/driver pairs that crashed. A probe crash is a refusal with a reason,
+  never a host crash.
+- **Negotiate the whole plan or refuse with a stated reason, before frame 1.** The plan carries
+  intent (codec, profile, bit depth, chroma, alpha, size, rate, rate-control intent, key
+  interval, colour, HDR metadata); the helper answers accepted-with-actual-settings or refused
+  with one reason (`no_device`, `driver_too_old`, `codec_unsupported`, `profile_unsupported`,
+  `bit_depth_unsupported`, `chroma_unsupported`, `alpha_unsupported`, `rate_mode_unsupported`,
+  `resolution_unsupported`, `session_limit`, `probe_crashed`, `blacklisted`, `helper_missing`,
+  `version_mismatch`, `surface_import_failed`, `quality_policy`). Auto then falls back to the
+  built-in encoder and says why, in the log and the result; Required refuses the job up front.
+  Nothing is silently downgraded: not depth, chroma, alpha, rate mode or profile, and the
+  actual vendor settings are echoed in `encode.opened` and the render log.
+- **Rate control is intent, mapped per vendor, never by number.** Bitrate+peak, CBR, constant
+  quality and quality-with-cap map differently on each API (VideoToolbox quality is Apple
+  Silicon only; AMF constant quality is a CQP approximation and must be labelled approximate;
+  VAAPI must say whether it used ICQ or CQP). A mapping that cannot honour the intent is a
+  refusal, not an approximation. Preset names are vendor-local; the plan carries
+  Draft/Balanced/Quality/Archive intent plus explicit overrides.
+- **Unsafe code lives only in the helper.** The app workspace keeps `unsafe_code = "forbid"`.
+  The helper is a separate program whose only unsafe modules are the named vendor FFI/session
+  modules, each block with a `// SAFETY:` invariant, RAII ownership of sessions and surfaces,
+  callbacks under `catch_unwind`, vendor libraries loaded at run time from explicit system paths
+  (never the current folder or `PATH`), hand-written ABI declarations so no vendor SDK headers
+  are redistributed, and every byte from the host validated as untrusted. A driver crash then
+  kills the helper, not the project.
+- **Pictures: shared memory first, surfaces only if measured.** V1's exchange file (packed
+  NV12/P010 with explicit strides in v2, credit-bounded slots) comes first; what
+  the copies cost per frame has to be measured. Zero-copy surface pools (IOSurface,
+  D3D11 shared handles, DMA-BUF) are per-platform v2 work, adopted only if they beat the
+  exchange file by more than 5% end-to-end at 4K on named hardware. A slot or surface is
+  retained until the encoder acknowledges it; recycling early corrupts frames.
+- **Small and big machines are different plans, both stated.** On a small machine (laptop iGPU)
+  hardware encoding is the biggest relative win but shares memory bandwidth and thermals with
+  compositing: bounded pool bytes, shallow async depth, a low-power entrypoint when offered,
+  one helper reused across queue jobs, and sustained (not burst) frame rate as the gate. On a
+  big machine, multi-session or segmented parallel encoding and deeper lookahead are negotiated
+  modes with a stated quality cost at segment boundaries, off until measured; encoding on a
+  different GPU than the one compositing is a measured choice, never an accidental cross-GPU
+  copy. Which GPU Auto picks is still open (below); the render log always says which ran.
+- **Quality is labelled from measurements, not assumed.** Hardware presets are compared against
+  the built-in encoders on the demo scenes at matched size (PSNR reported) before any preset is
+  offered as equivalent; a preset that needs the built-in encoder for quality says so
+  (`quality_policy`) instead of quietly running slower or worse.
 
 ## Decoding (phase 2)
 
