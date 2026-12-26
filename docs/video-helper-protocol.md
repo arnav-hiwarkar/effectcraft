@@ -80,7 +80,7 @@ encode.open → encode.opened → (encode.frame → encode.packets)… → encod
 
 | Request | Reply | |
 |---|---|---|
-| `{"op":"encode.open","job":1,"device":"nvenc:0","codec":"h264","width":1920,"height":1080,"rate":[30,1],"bitrate_kbps":15000,"profile":"high","keyint":60,"colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},"slots":[{"in":{"offset":0,"len":3110400},"out":{"offset":3110400,"len":1048576}},…]}` | `{"op":"encode.opened","job":1,"codec_config":"<base64 avcC>","delay":2}` | `job` is chosen by EffectCraft and is never reused. `slots` is the memory the helper may use, decided by EffectCraft. `codec_config` is the `avcC` (H.264) or `hvcC` (HEVC) record for the MP4 sample entry. `delay` is the number of frames the encoder holds back (B-frames), at most 64; a larger `delay` is a protocol break. |
+| `{"op":"encode.open","job":1,"device":"nvenc:0","codec":"h264","width":1920,"height":1080,"rate":[30,1],"bitrate_kbps":15000,"profile":"high","keyint":60,"colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},"slots":[{"in":{"offset":0,"len":3110400},"out":{"offset":3110400,"len":1048576}},…]}` | `{"op":"encode.opened","job":1,"codec_config":"<base64 avcC>","delay":2}` | `job` is chosen by EffectCraft and is never reused. `slots` is the memory the helper may use, decided by EffectCraft. `codec_config` is the `avcC` (H.264) or `hvcC` (HEVC) record for the MP4 sample entry. `delay` is the number of frames the encoder holds back (B-frames), at most 64; a larger `delay` is a protocol break. The optional `reorder` (default: `delay`, and never more) is how many frames early every `dts` is; an encoder that only buffers and never reorders says 0. |
 | `{"op":"encode.frame","job":1,"frame":0,"slot":0,"planes":[{"offset":0,"stride":1920,"size":[1920,1080],"len":2073600},{"offset":2073600,"stride":960,"size":[960,540],"len":518400},{"offset":2592000,"stride":960,"size":[960,540],"len":518400}]}` | `{"op":"encode.packets","job":1,"frame":0,"packets":[{"offset":0,"len":41230,"pts":0,"dts":-2,"key":true}]}` | The picture is in `slots[0].in`. `planes` lists Y, U and V: `offset` is from the start of the file, `size` is in samples, `len` is `stride × height` bytes. EffectCraft sets them, and the helper reads only them. The reply means the slot may be reused and says where the packets are, inside `slots[0].out`. It may hold no packets (the encoder is still holding frames) or several. |
 | `{"op":"encode.flush","job":1,"out":{"offset":…,"len":…}}` | `{"op":"encode.packets","job":1,"frame":null,"packets":[…]}` then `{"op":"encode.flushed","job":1}` | EffectCraft sends it only after every `encode.frame` has been answered, and after it sends only `cancel` or `encode.close`. The helper answers with exactly one `encode.packets` with `"frame":null` (its `packets` may be empty), then exactly one `encode.flushed`. The packets are the rest of the stream, inside `out`, and their offsets are counted from it. EffectCraft sizes `out` for the frames the encoder still holds: at least `(delay + 1)` times the length of a slot's `out` region. If the encoder's output still does not fit, the helper answers `error` with code `packet_too_large`. |
 | `{"op":"encode.close","job":1}` | none | Free everything for the job. EffectCraft sends it after `encode.flushed` or `cancelled`, and frees or reuses the job's regions only then. If the helper was stopped first, there is no reply to wait for: the exchange file is dropped and its regions are never reused (see [stopping](#timeouts-and-errors)). |
@@ -96,11 +96,15 @@ encode.open → encode.opened → (encode.frame → encode.packets)… → encod
   region's length. Within each reply, every packet must occupy a nonempty, disjoint range.
   Ranges may be adjacent or in any order. EffectCraft reads packets in reply order.
 - **Timestamps** are in units of 1 / `rate[0]` seconds, so frame `i` has `pts = i × rate[1]`.
-  `dts` may be earlier than `pts`.
+  Packets come in decoding order, and packet `n` has
+  `dts = (n - reorder) × rate[1]`.
 - **Who owns what.** EffectCraft decides every offset. The helper reads only the slot it is told
   to and writes only that slot's `out` region (or the `out` region of `encode.flush`). EffectCraft
   checks every offset and length it gets back with checked arithmetic against the regions it gave
   out.
+- **A reply frees the slot, not the picture's packets.** The helper answers `encode.frame` as soon as
+  it has copied the picture, also while the encoder still works on it; the packets come in a later
+  reply. It must never hold back more than `delay` frames.
 - **Backpressure.** At most 8 frames, and at most 256 MiB, are queued plus in flight together. When
   the budget is used up EffectCraft waits for a reply before sending the next frame, so a slow GPU
   slows the export and does not use more memory. For helpers that acknowledge inputs promptly
@@ -221,8 +225,8 @@ describes the frame format. This page follows it, with these differences and add
 The hook is whole-request-or-nothing, and the choice of encoder is made once, before frame 1:
 
 - **Declined in `export`, before any process starts:** codecs other than H.264/HEVC; HEVC Main10,
-  constant quality or a chosen level; colour other than what this page states; odd, zero or
-  over-16384 sizes; exports to a sink (web). One `encode` capability entry must cover codec,
+  constant quality or a chosen level; colour other than what this page states; odd or zero
+  sizes and sizes over 65535; exports to a sink (web). One `encode` capability entry must cover codec,
   profile, size, 8-bit depth and bitrate rate control, or `encode.open` must answer `error`.
   There is no "opened, but with Main instead of High" reply: `codec_config` is parsed and its
   SPS must show the asked profile, size, 4:2:0 and 8 bits, or the job is refused.
@@ -234,7 +238,8 @@ The hook is whole-request-or-nothing, and the choice of encoder is made once, be
   there is no path back to software, and hardware and software packets never share a file.
 - **Packets are checked, not believed.** Each sample: whole length-prefixed NAL units, none
   empty, only NAL types allowed in a sample, no parameter sets differing from the configuration,
-  no parameter sets in samples at all, `key` exactly when the sample holds an IDR/IRAP slice,
+  no parameter sets in samples at all, `key` exactly when the sample holds an IDR slice (a CRA picture is
+  refused: its leading pictures would not decode after a cut),
   the first sample a key, one whole picture per sample, frame 0 first, `dts` up by exactly one
   frame, each `pts` belonging to a submitted frame and arriving exactly once, the key interval
   honoured, and at the end samples = frames. What checks cannot prove: that a sample decodes to
@@ -292,8 +297,8 @@ which v1 already follows in miniature:
   are redistributed, and every byte from the host validated as untrusted. A driver crash then
   kills the helper, not the project.
 - **Pictures: shared memory first, surfaces only if measured.** V1's exchange file (packed
-  NV12/P010 with explicit strides in v2, credit-bounded slots) costs roughly half a millisecond
-  of copy per 4K frame, small against any encoder. Zero-copy surface pools (IOSurface,
+  NV12/P010 with explicit strides in v2, credit-bounded slots) comes first; what
+  the copies cost per frame has to be measured. Zero-copy surface pools (IOSurface,
   D3D11 shared handles, DMA-BUF) are per-platform v2 work, adopted only if they beat the
   exchange file by more than 5% end-to-end at 4K on named hardware. A slot or surface is
   retained until the encoder acknowledges it; recycling early corrupts frames.
