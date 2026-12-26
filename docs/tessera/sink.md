@@ -1,7 +1,10 @@
 # CPU movie output in row pairs
 
-The deferred compositor and geometry optimizations are opt-in on native CPU
-exports with `EFFECTCRAFT_TESSERA_SINK=1`. The common planar encoder input
+Native CPU exports can pack deep cropped Main10 and ProRes directly by
+default. RGB Main10 can also resize without a crop. Use
+`EFFECTCRAFT_TESSERA_SINK=0` to compare with staged conversion or
+`EFFECTCRAFT_TESSERA_SINK=1` to include the broader compositor experiment.
+The common planar encoder input
 also uses bounded row pairs independently of that switch when it receives
 a float image for opaque RGB output, including VP9 mean-colour chroma.
 Both are unmeasured.
@@ -68,17 +71,26 @@ benefit, or if controls regress materially or the memory bound is exceeded.
 ## Implemented scope
 
 The job reads the switch once. Both GOP batches and whole movie frames
-require a settled CPU renderer, RGB channels, synchronous rendering and no
+require a settled CPU renderer, synchronous rendering and no
 per-frame timings. The movie path still resolves holds and partial redraws
 first. The opt-in GOP hold path also takes precedence. Neither a retained
 packet nor a shared picture proves that a conversion ran.
 
-* Deep Main10 accepts 16/32-bpc renders. It handles crop without resize,
-  unchanged geometry and uncropped bicubic resize without a box prefilter.
+* Deep RGB Main10 accepts 16/32-bpc renders. It handles crop without resize,
+  unchanged geometry and bicubic resize with or without a signed crop.
   It computes chroma differences in float and rounds in ten-bit units.
   It handles odd coded dimensions, clips oversized input and writes black
-  beyond the output module's image. Crop plus resize, bilinear resize and
-  prefiltered reductions use the original geometry and packer.
+  beyond the output module's image. Bilinear resize, prefiltered reductions
+  and zooms that need the smaller crop for memory use staged conversion.
+* A cropped Main10 alpha-only movie stores coverage as grey video. The
+  writer keeps the original three luma products and fills neutral chroma.
+  Only this matte sampler can ignore hidden colour when finding active
+  bicubic taps. Any nonzero alpha, including negative values, keeps its
+  filter neighbourhood. Compare staged luma at half-code boundaries and
+  compare complete exports with odd padding and reversed field order.
+* [Deep ProRes](prores-intermediate.md) applies its RGB, RGBA or matte
+  policy after the last tap. A transparent crop margin and black codec
+  padding have distinct meanings even when they occupy the same row.
 * Opaque WebM VP9 requests mean-colour chroma. Its dedicated writer adds
   four quarter-scaled RGB samples in raster order before computing chroma.
   The last coded row or column repeats at an odd edge. Black encoder padding
