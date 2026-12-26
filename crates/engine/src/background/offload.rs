@@ -951,7 +951,7 @@ impl Session {
                     // Items run in job order and each ends with one Finished reply, so the
                     // failing item is the first without one. Throttled progress snapshots can
                     // still name the previous item.
-                    if let Some(&id) = remote.ids.iter().find(|id| !shared.ended(**id)) {
+                    if let Some(id) = shared.first_unfinished(&remote.ids) {
                         crate::render_queue::lock(&shared.updates).push(ItemUpdate::Finished {
                             id,
                             status: RenderStatus::Failed(error),
