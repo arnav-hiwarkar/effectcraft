@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - name: Test the software adapter
@@ -27,13 +27,33 @@ jobs:
             kvazaar --version
             mkdir /tmp/movies
             /work/target/debug/examples/hevc_parallel /usr/bin/kvazaar /tmp/movies
-            bash /work/examples/check-hevc-parallel.sh /tmp/movies'
+            bash /work/examples/check-hevc-parallel.sh /tmp/movies
+            cd /tmp/movies
+            workers=$(nproc)
+            if ((workers > 16)); then workers=16; fi
+            if ((workers >= 8)); then grid=(--threads 8 --tiles 4x2 --no-wpp)
+            elif ((workers >= 4)); then grid=(--threads 4 --tiles 2x2 --no-wpp)
+            else grid=(--threads 2 --tiles 2x1 --no-wpp); fi
+            echo "Available workers $workers"
+            # A same-input CLI screen only. Rotate order to expose warm-up noise.
+            for mode in auto wpp tiles tiles auto wpp wpp tiles auto; do
+              case "$mode" in
+                auto) options=() ;;
+                wpp) options=(--threads "$workers" --wpp) ;;
+                tiles) options=("${grid[@]}") ;;
+              esac
+              start=$(date +%s%N)
+              kvazaar --input - --output - --input-res 3840x2160 --input-fps 30000/1001 --input-bitdepth 8 --preset fast --gop 0 --owf 0 --bitrate 8000000 --period 4 --vps-period 1 --colorprim bt709 --transfer bt709 --colormatrix bt709 --range tv --no-open-gop --aud "${options[@]}" <uhd.yuv >bench.hevc 2>bench.log
+              echo "UHD six-frame CLI $mode $((($(date +%s%N) - start)/1000000))ms $(stat -c %s bench.hevc) bytes"
+              grep -i "Average PSNR" bench.log || true
+              ffmpeg -v error -xerror -err_detect explode -i bench.hevc -f null -
+            done'
   host:
     if: github.repository == 'arnav-hiwarkar/effectcraft'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - name: Test admission and parameter sets
