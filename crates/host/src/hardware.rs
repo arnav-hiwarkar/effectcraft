@@ -95,7 +95,7 @@ impl VideoAdapter {
     #[cfg(not(target_os = "linux"))]
     fn software(api: &str, _: &str) -> Option<Result<Self, String>> {
         let name = api.split('@').next().unwrap_or(api);
-        let known = ["svt-av1", "aom-av1", "kvazaar"].iter().any(|n| n.eq_ignore_ascii_case(name));
+        let known = ["svt-av1", "aom-av1", "kvazaar", "svt-shm-p4", "svt-shm-p6", "svt-shm-p8", "svt-shm-p10"].iter().any(|n| n.eq_ignore_ascii_case(name));
         known.then(|| Err("installed software encoders run on Linux only".into()))
     }
 

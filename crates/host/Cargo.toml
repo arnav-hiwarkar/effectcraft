@@ -30,6 +30,7 @@ effectcraft-helper-host = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 effectcraft-software = { path = "../../helpers/software" }
 sha2 = "0.10"
+tempfile = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

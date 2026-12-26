@@ -74,6 +74,15 @@ pub struct Install<'a> {
     pub expected_sha256: [u8; 32],
 }
 
+/// Verify the separately installed shared-memory sidecar just like the CLI
+/// encoders. The caller launches the returned descriptor, never the pathname.
+pub fn pinned_svt_sidecar(
+    install: &Install<'_>,
+    sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>,
+) -> io::Result<File> {
+    provider::pinned_program("effectcraft-svt", install, sha256)
+}
+
 /// One owned, tightly packed 8-bit frame. PTS units are 1/fps_num seconds.
 #[derive(Default)]
 pub struct I420 {
