@@ -30,36 +30,40 @@ impl Layout {
 
 impl YuvPipe {
     fn surface_pipeline(&self, device: &wgpu::Device, resize: Option<SurfaceResize>) -> Option<&wgpu::ComputePipeline> {
+        self.packing_pipeline(device, resize, true)
+    }
+
+    fn packing_pipeline(&self, device: &wgpu::Device, resize: Option<SurfaceResize>, semiplanar: bool) -> Option<&wgpu::ComputePipeline> {
         let filter = match resize.map(|r| r.quality) {
             None => 0,
             Some(ResizeQuality::Low) => 1,
             Some(ResizeQuality::High) => 2,
         };
-        self.surface[filter]
+        self.surface[usize::from(semiplanar)][filter]
             .get_or_init(|| {
-                crate::context::init_resource(device, "semiplanar export", || {
+                crate::context::init_resource(device, "packed 4:2:0 export", || {
                     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("semiplanar export"),
+                        label: Some("packed 4:2:0 export"),
                         source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/yuv.wgsl").into()),
                     });
                     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                        label: Some("semiplanar export"),
+                        label: Some("packed 4:2:0 export"),
                         bind_group_layouts: &[Some(&self.bgl)],
                         immediate_size: 0,
                     });
                     device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                        label: Some("semiplanar export"),
+                        label: Some("packed 4:2:0 export"),
                         layout: Some(&layout),
                         module: &module,
                         entry_point: Some("yuv420"),
                         compilation_options: wgpu::PipelineCompilationOptions {
-                            constants: &[("SEMIPLANAR", 1.0), ("RESIZE", filter as f64)],
+                            constants: &[("SEMIPLANAR", f64::from(u8::from(semiplanar))), ("RESIZE", filter as f64)],
                             ..Default::default()
                         },
                         cache: None,
                     })
                 })
-                .inspect_err(|e| log::warn!(target: "effectcraft_gpu", "semiplanar export unavailable: {e}"))
+                .inspect_err(|e| log::warn!(target: "effectcraft_gpu", "packed 4:2:0 export unavailable: {e}"))
             })
             .as_ref()
             .ok()
@@ -138,6 +142,24 @@ fn conversion(format: Format) -> Conversion {
 }
 
 impl crate::Gpu {
+    pub(crate) fn start_resized_planes(
+        &self,
+        r: &Renderer,
+        comp: ItemId,
+        t: Tick,
+        bg: [f32; 3],
+        conversion: Conversion,
+        resize: SurfaceResize,
+    ) -> Option<Pending420<'_>> {
+        let g = &self.ctx;
+        let size = self.surface_source(r, comp, t, bg, Some(resize))?;
+        let pipe = g.yuv_pipe()?;
+        let pipeline = pipe.packing_pipeline(&g.device, Some(resize), false)?;
+        let packing = Packing { target: Target::movie(&g.device), pipeline, resize: Some(resize) };
+        let pending = super::start_for(&mut Enc::new(g), pipe, size, bg, conversion, packing, |e| crate::walk::render(e, r, comp, t))?;
+        Some(Pending420::new(move || pending.finish()))
+    }
+
     pub(crate) fn start_resized_surface_copy(
         &self,
         r: &Renderer,
@@ -153,7 +175,7 @@ impl crate::Gpu {
         let pipeline = pipe.surface_pipeline(&g.device, Some(resize))?;
         let mode = conversion(format);
         let layout = Layout::new(resize.size.0, resize.size.1, mode.output(), &g.device.limits())?.movie();
-        let target = Target::movie(&g.device);
+        let target = Target::TemporarySurface { staged: Target::movie(&g.device).staged() };
         // Only retry a pressure decline. A failed compositor walk should
         // not be repeated just to change how we deliver its bytes.
         let charge = target.charge(layout.surface_bytes()?)?;
@@ -186,6 +208,9 @@ impl crate::Gpu {
     ) -> Option<Pending420<'_, SurfaceLease>> {
         let g = &self.ctx;
         let size = self.surface_source(r, comp, t, bg, resize)?;
+        // An odd source may still resize to a legal even surface.
+        let (w, h) = resize.map_or(size, |r| r.size);
+        Layout::new(w, h, conversion(format).output(), &g.device.limits())?.movie().surface_bytes()?;
         let pipe = g.yuv_pipe()?;
         let pipeline = pipe.surface_pipeline(&g.device, resize)?;
         // Devices without primary mapping keep their GPU copy. Borrow the
@@ -195,7 +220,7 @@ impl crate::Gpu {
             if resize.is_some() {
                 return crate::walk::render(e, r, comp, t).map(Into::into);
             }
-            composite::render(e, pipe, r, comp, t, size, true)
+            composite::render(e, pipe, r, comp, t, size, composite::Output::Surface)
         })?;
         Some(Pending420::new(move || pending.lease(format)))
     }
@@ -303,6 +328,9 @@ mod tests {
             let copied = after.staging_writes - before.staging_writes;
             assert_eq!(after.padding, before.padding, "tight semiplanar patches have no planar word padding");
             assert!(copied > 0 && copied < after.map_bytes - before.map_bytes);
+            assert_eq!(after.surface.staging_payload - before.surface.staging_payload, copied);
+            assert_eq!(after.surface.host_payload, before.surface.host_payload);
+            assert_eq!(after.surface.copy_bytes() - before.surface.copy_bytes(), 2 * u128::from(copied));
         }
     }
 

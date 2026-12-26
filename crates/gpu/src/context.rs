@@ -1,5 +1,7 @@
 //! Device, pipelines, textures, uploads and readback.
 
+mod metal;
+
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, Weak};
@@ -79,6 +81,7 @@ const FAMILIES: &[(&str, &[&str], &[&str])] = &[
     ("fx_pixel2", &[include_str!("shaders/fx_stylize.wgsl"), include_str!("shaders/fx_pixel2.wgsl")], crate::fx_pixel2::KERNELS),
     ("fx_gen2", &[include_str!("shaders/fx_gen2.wgsl")], crate::fx_gen2::KERNELS),
     ("inpaint", &[include_str!("shaders/inpaint.wgsl")], crate::inpaint::KERNELS),
+    ("grade_chain", &[include_str!("shaders/grade_chain.wgsl")], &["grade_chain"]),
 ];
 
 /// Module `label`: `BASE_WGSL` followed by `files`.
@@ -276,6 +279,7 @@ impl Drop for Lease {
 /// it was released has been submitted (or dropped).
 #[derive(Default)]
 pub(crate) struct Pool {
+    metal: Option<metal::WorkingSet>,
     /// Free textures by size, each with the [`Pool::stamp`] at which it was freed (oldest first).
     free: HashMap<(u32, u32), std::collections::VecDeque<(wgpu::Texture, u64)>>,
     /// Counts frees, so the free list evicts the oldest texture first.
@@ -333,6 +337,9 @@ pub(crate) struct Transfers {
     up_bytes: std::sync::atomic::AtomicU64,
     downs: std::sync::atomic::AtomicU64,
     down_bytes: std::sync::atomic::AtomicU64,
+    float_payload: std::sync::atomic::AtomicU64,
+    float_map_bytes: std::sync::atomic::AtomicU64,
+    frame_payload: std::sync::atomic::AtomicU64,
 }
 
 /// A snapshot of [`GpuContext::transfer_stats`].
@@ -342,6 +349,13 @@ pub struct TransferStats {
     pub upload_bytes: u64,
     pub readbacks: u64,
     pub readback_bytes: u64,
+    /// Completed synchronous RGBA32F image downloads, including intermediate
+    /// layers. Each payload is copied to staging and then into an owned Image.
+    pub float_payload: u64,
+    /// Pitched address span of those maps, including row padding.
+    pub float_map_bytes: u64,
+    /// Active subset returned by top-level synchronous Gpu::render calls.
+    pub frame_payload: u64,
 }
 
 /// `WGPU_ADAPTER_NAME` trimmed; empty or whitespace-only counts as unset (an empty
@@ -413,6 +427,10 @@ async fn adapter_by_name(_: &wgpu::Instance) -> Option<Result<wgpu::Adapter, Str
 }
 
 impl Transfers {
+    pub(crate) fn frame_downloaded(&self, image: &Image) {
+        self.frame_payload.fetch_add(std::mem::size_of_val(image.data.as_slice()) as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub(crate) fn count(&self, up: bool, bytes: usize) {
         use std::sync::atomic::Ordering::Relaxed;
         let (n, b) = if up { (&self.ups, &self.up_bytes) } else { (&self.downs, &self.down_bytes) };
@@ -502,6 +520,9 @@ impl Pool {
     /// Returns the evicted bytes the caller should wait for: 0 when none still count, or when a
     /// previous wait cleared none and none has been freed since.
     fn frame_end(&mut self) -> usize {
+        if let Some(work) = &mut self.metal {
+            work.finish();
+        }
         self.frame += 1;
         let (frame, free) = (self.frame, &self.free);
         self.asked.retain(|k, f| frame - *f < STALE_FRAMES || free.contains_key(k));
@@ -1158,7 +1179,8 @@ impl GpuContext {
         let max_dim = device.limits().max_texture_dimension_2d;
         let memcap = crate::memcap::MemCap::new(&info);
         let pool_budget = if memcap.cap() > 0 { POOL_BUDGET.min((memcap.cap() / 4) as usize) } else { 0 };
-        let pool = Arc::new(Mutex::new(Pool { queue: Some(queue.clone()), budget: pool_budget, ..Default::default() }));
+        let metal = metal::WorkingSet::for_adapter(&info, memcap.cap());
+        let pool = Arc::new(Mutex::new(Pool { metal, queue: Some(queue.clone()), budget: pool_budget, ..Default::default() }));
         Ok(GpuContext {
             device,
             queue,
@@ -1335,6 +1357,11 @@ impl GpuContext {
     /// Forget what earlier renders on this device needed, for [`Self::frame_memory`].
     pub(crate) fn restart_frame_memory(&self) {
         self.memcap.restart(self.allocated_bytes());
+        if let Ok(mut pool) = self.pool.lock()
+            && let Some(work) = &mut pool.metal
+        {
+            work.restart();
+        }
     }
 
     /// Bytes held by wgpu's device allocator (`0` on backends that do not report).
@@ -1351,10 +1378,14 @@ impl GpuContext {
     fn kept_bytes(&self, owner: u64, closing_enc: Option<u64>) -> u64 {
         // (uploaded layer and footage textures are pooled: the pool's leases count them)
         let pool = self.pool.lock().map(|p| p.kept_after_flush(owner, closing_enc) as u64).unwrap_or(0);
+        pool.saturating_add(self.auxiliary_bytes())
+    }
+
+    fn auxiliary_bytes(&self) -> u64 {
         let staging: u64 = self.staging.lock().map(|s| s.iter().map(|(k, v)| k * v.len() as u64).sum()).unwrap_or(0);
         let zeros: u64 = self.zeros.lock().map(|z| z.keys().map(|&(w, h)| w as u64 * h as u64 * 16).sum()).unwrap_or(0);
         let luts = self.lut_tables.lock().map(|t| t.bytes()).unwrap_or_default();
-        pool + staging + self.packed_bytes() + self.upload_staging.bytes() + zeros + luts
+        staging + self.packed_bytes() + self.upload_staging.bytes() + zeros + luts
     }
 
     #[cfg(test)]
@@ -1826,7 +1857,14 @@ impl GpuContext {
             .pool
             .lock()
             .map(|mut p| {
-                let t = p.take_owned(owner, w, h).or_else(|| p.take(w, h));
+                let t = p.take_owned(owner, w, h).or_else(|| {
+                    if owner != UPLOAD_OWNER
+                        && let Some(work) = &mut p.metal
+                    {
+                        work.take(bytes);
+                    }
+                    p.take(w, h)
+                });
                 p.leased += bytes;
                 (t, p.generation)
             })
@@ -1868,6 +1906,9 @@ impl GpuContext {
             upload_bytes: t.up_bytes.load(Relaxed),
             readbacks: t.downs.load(Relaxed),
             readback_bytes: t.down_bytes.load(Relaxed),
+            float_payload: t.float_payload.load(Relaxed),
+            float_map_bytes: t.float_map_bytes.load(Relaxed),
+            frame_payload: t.frame_payload.load(Relaxed),
         }
     }
 
@@ -2552,6 +2593,9 @@ impl<'g> Enc<'g> {
             log::error!("gpu image readback size mismatch");
             return None;
         }
+        let transfers = &self.g.transfers;
+        transfers.float_payload.fetch_add(layout.len as u64, std::sync::atomic::Ordering::Relaxed);
+        transfers.float_map_bytes.fetch_add(layout.size, std::sync::atomic::Ordering::Relaxed);
         Some(Image { width, height, data })
     }
 

@@ -15,6 +15,17 @@ impl Trial {
         if !intel || !matches!(api, "qsv" | "vaapi") || reorder {
             return Err(invalid("encoder trial needs Intel QSV or VAAPI and zero B-frames"));
         }
+        Self::preset(value)
+    }
+
+    pub fn qsv_preset(value: &str, intel: bool) -> Result<Self> {
+        if !intel {
+            return Err(invalid("QSV mode requires an Intel device"));
+        }
+        Self::preset(value)
+    }
+
+    fn preset(value: &str) -> Result<Self> {
         let (low_power, level) = match value.as_bytes() {
             [b'l', b'p', digit @ b'1'..=b'7'] => (true, digit - b'0'),
             [b's', b't', b'd', digit @ b'1'..=b'7'] => (false, digit - b'0'),
