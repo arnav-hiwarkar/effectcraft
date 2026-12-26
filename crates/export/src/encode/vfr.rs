@@ -86,12 +86,18 @@ pub(super) fn plan<'a>(job: &Cx<'a>, setup: &MovieSetup<'_>) -> Option<Holds<'a>
 /// Preserve the native grid for readers that estimate it from the median
 /// sample duration. Both edges are one frame, including the final sample.
 /// The centre carries all the remaining time in one stts delta.
-fn spans(length: u32) -> [u32; 3] {
+pub(super) fn spans(length: u8) -> [u8; 3] {
     match length {
         0 | 1 => [length, 0, 0],
         2 => [1, 1, 0],
         n => [1, n - 2, 1],
     }
+}
+
+// Shared by the fragmented writer's announced sample count and emission.
+// The planner limits each interval to 8..=64 frames, except a short tail.
+fn intervals(length: u32, group: u32) -> impl Iterator<Item = u8> {
+    (0..length).step_by(group as usize).map(move |start| (length - start).min(group) as u8)
 }
 
 fn check_renderer(job: &Cx<'_>) -> Result<()> {
@@ -133,10 +139,10 @@ impl Holds<'_> {
         let mut file = Broadcast { first, copies: Vec::new() };
         let mut options = WriterOptions::new(brand);
         options.movie_timescale = movie_ts;
-        let started = Instant::now();
-        let mux = Mp4Writer::new(&mut file, options).map_err(mux_err);
-        job.add_time(Stage::Write, started);
-        let mut mux: Writer = mux?;
+        // A fragment checkpoint counts coded samples, not presentation
+        // ticks. Use precisely the spans that will be handed to the muxer.
+        let expected = self.lengths.iter().flat_map(|&n| intervals(n, self.group)).flat_map(spans).filter(|&n| n != 0).count() as u64;
+        let mut mux: Writer = job.timed(Stage::Write, || fragment::Mux::new(&mut file, options, job.options.fragmented_mp4, expected).map_err(mux_err))?;
         let (video, mut audio) = tracks.add(job, comp, self.entry, None, &mut mux)?;
         let input = self.encoder.input(job.project.settings.bit_depth);
         let mut index = 0;
@@ -153,21 +159,18 @@ impl Holds<'_> {
                     fresh.insert(encode_pose(&mut self.encoder, job, comp, index, (w, h), input).await?)
                 }
             };
-            let mut remaining = length;
-            while remaining != 0 {
+            for shown in intervals(length, self.group) {
                 check_renderer(job)?;
-                let shown = remaining.min(self.group);
                 audio.drain(job, &mut mux)?;
                 job.timed(Stage::Write, || -> Result<()> {
                     for count in spans(shown).into_iter().filter(|&n| n != 0) {
-                        let duration = count.checked_mul(rate.den as u32).ok_or_else(|| enc("HEVC hold duration overflow"))?;
+                        let duration = u32::from(count).checked_mul(rate.den as u32).ok_or_else(|| enc("HEVC hold duration overflow"))?;
                         let sample = WriteSample { data: &packet.data, duration, composition_offset: 0, is_sync: true };
                         mux.write_sample(video, sample).map_err(mux_err)?;
                         written += 1;
                     }
                     Ok(())
                 })?;
-                remaining -= shown;
                 index += u64::from(shown);
                 // Preserve the CFR mix boundaries, including a partial last frame.
                 while let Some(next) = window.next_end(heard, total).filter(|next| *next <= index) {
