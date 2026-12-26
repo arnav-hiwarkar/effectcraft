@@ -3164,16 +3164,9 @@ impl<'a> Cx<'a> {
         if om.crop.enabled
             && om.resize.enabled
             && om.resize.quality == ResizeQuality::High
-            && let Some(sample) = cropped_bicubic(&img, om.crop.edges(img.width, img.height, scale), (w, h))
+            && let Some(plan) = cropped_bicubic(&img, om.crop.edges(img.width, img.height, scale), (w, h))
         {
-            use rayon::prelude::*;
-            let mut out = Image::new(w, h);
-            out.rows_mut().for_each(|(y, row)| {
-                for (x, pixel) in row.iter_mut().enumerate() {
-                    *pixel = sample(x, y);
-                }
-            });
-            return out;
+            return plan.render();
         }
         self.resize_cropped(self.crop_output(img, scale), w, h)
     }
@@ -3555,21 +3548,7 @@ pub(crate) fn interleave(first: Image, second: &Image, upper_first: bool) -> Ima
 pub(crate) fn crop(img: &Image, t: i32, l: i32, b: i32, r: i32) -> Image {
     let w = (img.width as i32 - l - r).max(1) as u32;
     let h = (img.height as i32 - t - b).max(1) as u32;
-    let mut out = Image::new(w, h);
-    for y in 0..h as i32 {
-        let sy = y + t;
-        if sy < 0 || sy >= img.height as i32 {
-            continue;
-        }
-        for x in 0..w as i32 {
-            let sx = x + l;
-            if sx >= 0 && sx < img.width as i32 {
-                let o = out.idx(x as u32, y as u32);
-                out.data[o] = img.data[img.idx(sx as u32, sy as u32)];
-            }
-        }
-    }
-    out
+    img.crop(i64::from(l), i64::from(t), w, h)
 }
 
 /// The crop's extent controls the prefilter and the interpolation phase.
@@ -3579,7 +3558,7 @@ pub(crate) fn cropped_bicubic(
     img: &Image,
     edges: (i32, i32, i32, i32),
     (w, h): (u32, u32),
-) -> Option<impl Fn(usize, usize) -> [f32; 4] + Sync + '_> {
+) -> Option<effectcraft_raster::BicubicCrop<'_>> {
     let (t, l, b, r) = edges;
     let extent = |side: u32, a: i32, z: i32| u32::try_from((i64::from(side) - i64::from(a) - i64::from(z)).max(1)).ok();
     let (cw, ch) = (extent(img.width, l, r)?, extent(img.height, t, b)?);

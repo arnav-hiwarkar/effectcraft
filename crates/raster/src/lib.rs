@@ -5,6 +5,7 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod bicubic;
 pub mod blur;
 pub mod channels3d;
 pub mod cuts;
@@ -20,6 +21,7 @@ pub use over::{Bytes, Stored, over as over_pixel, quantize_row};
 use effectcraft_color::{BlendMode, blend_pixel};
 use rayon::prelude::*;
 
+pub use bicubic::BicubicCrop;
 pub use blur::{
     RADIAL_BLUR_SAMPLES, box_blur, box_blur_mask, box_radii, directional_blur, gaussian_blur, gaussian_blur_exact, gaussian_blur_mask, gaussian_blur_unbounded,
     gaussian_blur_unbounded_at, gaussian_is_exact, radial_blur, radial_blur_spin_degrees, radial_blur_zoom_scale,
@@ -347,75 +349,6 @@ impl Image {
         Self::normalize_bicubic(o)
     }
 
-    /// Sample a bicubic resize of a virtual crop. Coordinates and weights
-    /// belong to the cropped image. A tap must lie inside both the crop and
-    /// the original image to contribute, including when the crop adds padding.
-    /// The caller handles large reductions requiring a prefilter.
-    pub fn bicubic_crop_sampler(
-        &self,
-        (left, top): (i32, i32),
-        (cw, ch): (u32, u32),
-        (w, h): (u32, u32),
-    ) -> Option<impl Fn(usize, usize) -> Px + Sync + '_> {
-        if [cw, ch, w, h].contains(&0) || self.data.len() != (self.width as usize).checked_mul(self.height as usize)? {
-            return None;
-        }
-        let axis = |src: u32, dst: u32, origin: i64| {
-            let scale = src as f64 / dst as f64;
-            let mut taps = Vec::new();
-            taps.try_reserve_exact(dst as usize).ok()?;
-            for i in 0..dst {
-                let (start, weights) = Self::cubic_taps(((i as f64 + 0.5) * scale).clamp(0.5, src as f64 - 0.5));
-                taps.push((start + origin, weights));
-            }
-            Some(taps)
-        };
-        let (l, t) = (i64::from(left), i64::from(top));
-        let columns = axis(cw, w, l)?;
-        let rows = axis(ch, h, t)?;
-        let xs = l.max(0)..(l + i64::from(cw)).min(i64::from(self.width));
-        let ys = t.max(0)..(t + i64::from(ch)).min(i64::from(self.height));
-        Some(move |col: usize, row: usize| {
-            let (Some(&(x, wx)), Some(&(y, wy))) = (columns.get(col), rows.get(row)) else { return [0.0; 4] };
-            let mut p = if x >= xs.start && x + 4 <= xs.end && y >= ys.start && y + 4 <= ys.end {
-                self.bicubic_inside((x, wx), (y, wy))
-            } else {
-                Self::bicubic_read(wx, wy, |i, j| {
-                    let (sx, sy) = (x + i as i64, y + j as i64);
-                    if xs.contains(&sx) && ys.contains(&sy) { self.data[self.idx(sx as u32, sy as u32)] } else { [0.0; 4] }
-                })
-            };
-            p[3] = p[3].min(1.0);
-            p
-        })
-    }
-
-    /// Bicubic resize with sample centres clamped to the image and transparent
-    /// exterior taps. The caller handles any prefilter needed for large reductions.
-    pub fn resize_bicubic(&self, w: u32, h: u32) -> Image {
-        let mut out = Image::new(w, h);
-        if self.is_empty() || out.is_empty() {
-            return out;
-        }
-        let axis = |src: u32, dst: u32| {
-            let scale = src as f64 / dst as f64;
-            (0..dst).map(move |i| Self::cubic_taps(((i as f64 + 0.5) * scale).clamp(0.5, src as f64 - 0.5)))
-        };
-        let columns: Vec<_> = axis(self.width, w).collect();
-        for ((y, wy), line) in axis(self.height, h).zip(out.data.chunks_exact_mut(w as usize)) {
-            for (&(x, wx), pixel) in columns.iter().zip(line) {
-                let mut p = if x >= 0 && x + 4 <= self.width as i64 && y >= 0 && y + 4 <= self.height as i64 {
-                    self.bicubic_inside((x, wx), (y, wy))
-                } else {
-                    self.bicubic_checked((x, wx), (y, wy))
-                };
-                p[3] = p[3].min(1.0);
-                *pixel = p;
-            }
-        }
-        out
-    }
-
     fn normalize_bicubic(mut o: Px) -> Px {
         // Ringing can push coverage above 1 at a hard edge (body and ring shares resampled
         // apart would then cover more than the pixel). Scale the whole pixel back to full
@@ -458,13 +391,36 @@ impl Image {
         }
         out
     }
-    /// Sub-rectangle copy (clipped).
+    /// Copy the intersection verbatim, leaving any exterior transparent.
     pub fn crop(&self, x: i64, y: i64, w: u32, h: u32) -> Image {
-        let mut out = Image::new(w, h);
-        out.rows_mut().for_each(|(oy, row)| {
-            for (ox, px) in row.iter_mut().enumerate() {
-                *px = self.get(x + ox as i64, y + oy as i64);
+        let axis = |origin: i64, src: u32, dst: u32| {
+            let start = origin.clamp(0, i64::from(src)) as u32;
+            let pad = origin.saturating_neg().clamp(0, i64::from(dst)) as u32;
+            (start as usize, pad as usize, (src - start).min(dst - pad) as usize)
+        };
+        let (sx, dx, cols) = axis(x, self.width, w);
+        let (sy, dy, rows) = axis(y, self.height, h);
+        if cols == 0 || rows == 0 {
+            return Image::new(w, h);
+        }
+        let stride = self.width as usize;
+        let src = &self.data[sy * stride..(sy + rows) * stride];
+        if cols == w as usize && rows == h as usize {
+            // Dense matte and adjustment crops need no zero fill.
+            let mut data = Vec::with_capacity(cols * rows);
+            if cols == stride {
+                data.extend_from_slice(src);
+            } else {
+                for row in src.chunks_exact(stride) {
+                    data.extend_from_slice(&row[sx..sx + cols]);
+                }
             }
+            return Image { width: w, height: h, data };
+        }
+        let mut out = Image::new(w, h);
+        let dst = &mut out.data[dy * w as usize..(dy + rows) * w as usize];
+        dst.par_chunks_exact_mut(w as usize).zip(src.par_chunks_exact(stride)).for_each(|(to, from)| {
+            to[dx..dx + cols].copy_from_slice(&from[sx..sx + cols]);
         });
         out
     }
@@ -760,6 +716,32 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn crop_keeps_pixel_bits_and_transparent_padding_on_each_side() {
+        let mut img = Image::new(7, 5);
+        for (i, pixel) in img.data.iter_mut().enumerate() {
+            *pixel = [i as f32 - 1.0, -0.0, f32::from_bits(0x7fc00003), (i % 3) as f32 * 0.5];
+        }
+        for (x, y, w, h) in [
+            (0, 1, 7, 3),
+            (3, 1, 3, 4),
+            (-2, 3, 11, 3),
+            (5, -1, 4, 8),
+            (i64::MAX, i64::MIN, 3, 2),
+            (1, 1, 0, 3),
+            (0, 0, 5, 0),
+        ] {
+            let result = img.crop(x, y, w, h);
+            assert_eq!((result.width, result.height), (w, h));
+            for j in 0..h {
+                for i in 0..w {
+                    let expected = img.get(x.saturating_add(i64::from(i)), y.saturating_add(i64::from(j)));
+                    assert_eq!(result.data[result.idx(i, j)].map(f32::to_bits), expected.map(f32::to_bits));
+                }
+            }
+        }
+    }
 
     #[test]
     fn thumbnail_matches_sampling_straight_alpha_bytes() {
