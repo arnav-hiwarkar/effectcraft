@@ -252,6 +252,9 @@ fn eligible(r: &Renderer, ctx: &EvalCtx, l: &Layer) -> bool {
         && !l.preserve_transparency
         && l.track_matte.is_none()
         && (!l.switches.effects || l.effects().is_none_or(|fx| fx.children.is_empty()))
+        // A budget miss can restart the walk. Avoid a speculative second
+        // evaluation of an expression on this layer or one of its parents.
+        && (r.expr.is_none() || (l.parent.is_none() && !l.props.any_prop(&mut |p| p.has_expression())))
         && r.single_placement(ctx, l)
         && r.quality(l) != Quality::Wireframe
         && !styles::active(ctx, l)
@@ -680,6 +683,50 @@ mod tests {
             assert_eq!(before.held_pixels, tiled.ctx.packed_movie_traffic().held_pixels);
             assert_eq!(start, render(0.1));
         }
+    }
+
+    #[test]
+    fn nested_export_cards_cannot_replace_the_submitted_root_backdrop() {
+        use effectcraft_color::Label;
+        use effectcraft_project::{Comp, ItemKind, build};
+        use effectcraft_time::FrameRate;
+
+        let Some(g) = gpu() else { return };
+        let mut ctx = g.ctx.without_kernel("pointwise");
+        ctx.damage = Some(Default::default());
+        ctx.damage_export_only = true;
+        let tiled = Gpu::from_context(ctx);
+        let dense = Gpu::from_context(g.ctx.without_kernel("warp_tiles"));
+        let mut s = scene(BitDepth::Bpc32);
+        let child = Comp::new(63, 47, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+        let item = s.p.add_item("Cards", Label::Sandstone, None, ItemKind::Comp(child.into()));
+        for i in 0..8 {
+            let mut card = s.solid([0.1, 0.2, 0.7], 5, 3);
+            set(&mut card, "transform/position", v3(7.5 + 16.0 * f64::from(i % 4), 8.5 + 16.0 * f64::from(i / 4)));
+            s.p.comp_mut(item).unwrap().layers.push(card);
+        }
+        let pre = build::layer(&mut s.p, &s.comp, "Nested", LayerSource::Comp { item }, (63, 47), None);
+        let id = s.push(pre);
+        let cache = LayerCache::new(8 << 20);
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..Default::default() });
+        r.cache = Some(&cache);
+        r.gpu_export = true;
+        let t = Tick::ZERO;
+        let image = tiled.render(&r, s.cid, t).unwrap();
+        assert_eq!(image, dense.render(&r, s.cid, t).unwrap());
+        let history = || tiled.ctx.damage.as_ref().unwrap().lock().unwrap().clone().unwrap();
+        let root = history();
+        assert_eq!((root.image.width, root.image.height), (image.width, image.height));
+        let outer = r.eval_ctx(s.cid, t).unwrap();
+        let (sub, cid, at, _) = r.precomp_source(&outer, outer.comp.layer(id).unwrap()).unwrap();
+        let inner = sub.eval_ctx(cid, at).unwrap();
+        let visible = sub.visible_layers(&inner);
+        let mut e = Enc::new(tiled.context());
+        let (count, child) = draw(&mut e, &sub, &inner, (63, 47), &visible).unwrap();
+        assert_eq!(count, visible.len());
+        let child = e.download(&child.unwrap()).unwrap();
+        assert_eq!(child, dense.render(&sub, cid, at).unwrap());
+        assert!(Arc::ptr_eq(&root, &history()));
     }
 
     #[test]
