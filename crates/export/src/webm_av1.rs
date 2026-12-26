@@ -8,6 +8,7 @@
 pub(crate) mod fanout;
 
 use std::io::Write;
+use std::sync::Arc;
 
 use effectcraft_project::Comp;
 use effectcraft_time::Tick;
@@ -45,7 +46,7 @@ fn keep(stream: &Option<Stream<'_, '_>>, p: &Packet) {
 pub(crate) trait Renditions: Send {
     fn open(&mut self, job: &Cx, video_track: &[u8]);
     fn needs_image(&self) -> bool;
-    fn prepare(&mut self, job: &Cx, comp: &Comp, image: effectcraft_raster::Image, input: Input, size: (u32, u32)) -> effectcraft_raster::Image;
+    fn prepare(&mut self, job: &Cx, comp: &Comp, first: u64, input: Input, size: (u32, u32)) -> Result<Arc<Pixels>>;
     fn picture(&mut self, job: &Cx, index: u64, pixels: &Pixels, packets: &[Packet]);
     fn drain(&mut self, job: &Cx, until: Tick, last: bool, leader: &[Block], mix: &mut OpusMix);
 }
@@ -104,7 +105,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     }
     let mut i = 0;
     let mut pixels = Vec::new();
-    let mut previous: Option<(u64, Pixels)> = None;
+    let mut previous: Option<(u64, Arc<Pixels>)> = None;
     while i < total {
         let part = runs.next(i);
         let end = window.movie_end(i, part.end);
@@ -125,11 +126,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
                     if job.options.stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
                         return Err(crate::ExportError::Cancelled);
                     }
-                    let image = job.ladder_source(comp, first).ok_or_else(|| io("missing ladder source frame"))?;
-                    job.timed(Stage::Render, || {
-                        let leader = rungs.prepare(job, comp, image, input, (w, h));
-                        input.pack(job, comp, &leader, channels, w, h)
-                    })
+                    rungs.prepare(job, comp, first, input, (w, h))?
                 };
                 // Every presentation tick still advances every bitrate history.
                 for k in run {

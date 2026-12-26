@@ -1,7 +1,10 @@
 //! One cropped CPU image per clock tick. Never resize from another rendition
 //! or restart a bitrate controller at a cluster or keyframe boundary.
 
+mod poses;
 mod reconstruct;
+
+use std::sync::Arc;
 
 use effectcraft_project::Comp;
 use effectcraft_project::render_queue::{RateControlMode, ResizeQuality, WebmVideoCodec};
@@ -39,7 +42,7 @@ fn compatible(leader: &OutputModule, other: &OutputModule) -> bool {
 struct Scale {
     size: (u32, u32),
     quality: Option<ResizeQuality>,
-    pixels: Option<Pixels>,
+    pixels: Option<Arc<Pixels>>,
 }
 
 struct Rung {
@@ -141,7 +144,7 @@ impl Video {
 
     fn encode(&mut self, scales: &[Scale], pixels: &Pixels, index: u64, key: bool, limit: usize) -> Option<Packet> {
         let input = match self.scale {
-            Some(slot) => scales.get(slot)?.pixels.as_ref()?,
+            Some(slot) => scales.get(slot)?.pixels.as_deref()?,
             None => pixels,
         };
         let mut output = self.encoder.encode(input, index).ok()?;
@@ -207,6 +210,8 @@ struct Ladder<'a> {
     total: u64,
     seen: u64,
     scales: Vec<Scale>,
+    poses: poses::Poses,
+    draws: u64,
     packs: u64,
     parallel_pictures: u64,
     superres: bool,
@@ -224,6 +229,9 @@ impl Ladder<'_> {
     fn truncate(&mut self, keep: usize) {
         let videos = self.videos.partition_point(|v| v.first < keep);
         let slots = self.videos[..videos].iter().filter_map(|v| v.scale).max().map_or(0, |i| i + 1);
+        if slots < self.scales.len() {
+            self.poses.clear();
+        }
         self.scales.truncate(slots);
         self.videos.truncate(videos);
         self.active.truncate(keep);
@@ -234,6 +242,35 @@ impl Ladder<'_> {
             // Later files may depend on an earlier, still valid encoder.
             // They must nevertheless retry after the first failed file.
             self.truncate(failed.first);
+        }
+    }
+
+    fn resize(&mut self, job: &Cx, comp: &Comp, image: Image, input: Input, size: (u32, u32)) -> Image {
+        for scale in &mut self.scales {
+            scale.pixels = None;
+            if stopped(job) {
+                continue;
+            }
+            let (w, h) = scale.size;
+            let mut scaled = scale.quality.map(|quality| resize_output(&image, w, h, quality));
+            if self.superres
+                && scale.quality == Some(ResizeQuality::High)
+                && reconstruct::enlargement((image.width, image.height), scale.size)
+                && let Some(output) = &mut scaled
+            {
+                reconstruct::refine(&image, output);
+                self.reconstructions += 1;
+            }
+            scale.pixels = Some(Arc::new(input.pack(job, comp, scaled.as_ref().unwrap_or(&image), job.output.channels, w, h)));
+            self.packs += u64::from(scaled.is_some());
+        }
+        if self.reconstruct_leader {
+            let mut output = resize_output(&image, size.0, size.1, ResizeQuality::High);
+            reconstruct::refine(&image, &mut output);
+            self.reconstructions += 1;
+            output
+        } else {
+            job.resize_cropped(image, size.0, size.1)
         }
     }
 
@@ -272,39 +309,33 @@ impl Renditions for Ladder<'_> {
                 }
             }
         }
+        self.poses.limit(room);
     }
 
     fn needs_image(&self) -> bool {
         self.reconstruct_leader || !self.scales.is_empty()
     }
 
-    fn prepare(&mut self, job: &Cx, comp: &Comp, image: Image, input: Input, size: (u32, u32)) -> Image {
-        for scale in &mut self.scales {
-            scale.pixels = None;
-            if stopped(job) {
-                continue;
-            }
-            let (w, h) = scale.size;
-            let mut scaled = scale.quality.map(|quality| resize_output(&image, w, h, quality));
-            if self.superres
-                && scale.quality == Some(ResizeQuality::High)
-                && reconstruct::enlargement((image.width, image.height), scale.size)
-                && let Some(output) = &mut scaled
-            {
-                reconstruct::refine(&image, output);
-                self.reconstructions += 1;
-            }
-            scale.pixels = Some(input.pack(job, comp, scaled.as_ref().unwrap_or(&image), job.output.channels, w, h));
-            self.packs += u64::from(scaled.is_some());
+    fn prepare(&mut self, job: &Cx, comp: &Comp, first: u64, input: Input, size: (u32, u32)) -> Result<Arc<Pixels>> {
+        let pose = self.poses.representative(job, first, self.total);
+        if let Some(owner) = pose
+            && let Some(leader) = self.poses.restore(owner, &mut self.scales)
+        {
+            return Ok(leader);
         }
-        if self.reconstruct_leader {
-            let mut output = resize_output(&image, size.0, size.1, ResizeQuality::High);
-            reconstruct::refine(&image, &mut output);
-            self.reconstructions += 1;
-            output
-        } else {
-            job.resize_cropped(image, size.0, size.1)
+        let image = job.ladder_source(comp, first).ok_or_else(|| crate::io("missing ladder source frame"))?;
+        self.draws += 1;
+        let leader = job.timed(Phase::Render, || {
+            let leader = self.resize(job, comp, image, input, size);
+            Arc::new(input.pack(job, comp, &leader, job.output.channels, size.0, size.1))
+        });
+        if let Some(owner) = pose
+            && job.sound()
+            && !stopped(job)
+        {
+            self.poses.save(owner, first, &leader, &self.scales);
         }
+        Ok(leader)
     }
 
     fn picture(&mut self, job: &Cx, index: u64, pixels: &Pixels, packets: &[Packet]) {
@@ -360,7 +391,11 @@ impl Renditions for Ladder<'_> {
                 let bytes = packet.data.capacity();
                 if let Some(pool) = self.pool {
                     let ceiling = effectcraft_render::memory::Accountant::global().budget();
-                    let Some(permit) = pool.acquire(&[(Stage::Mux, bytes)], ceiling) else { break 'batches };
+                    let acquire = || pool.acquire(&[(Stage::Mux, bytes)], ceiling);
+                    // Drop optional retention before abandoning an advanced
+                    // encoder. Retry once without waiting for other owners.
+                    let permit = acquire().or_else(|| if self.poses.yield_to_mux() { acquire() } else { None });
+                    let Some(permit) = permit else { break 'batches };
                     video.mux.push(permit);
                 }
                 self.remaining -= bytes;
@@ -407,6 +442,7 @@ impl Renditions for Ladder<'_> {
         }
         self.remaining = MAX_GROUP_BYTES;
         if last && self.seen == self.total && job.sound() {
+            self.poses.clear();
             self.scales.clear();
             if let Some(failed) = self.videos.iter_mut().position(|v| stopped(job) || !v.encoder.flush().is_ok_and(|tail| tail.is_empty())) {
                 self.keep_videos(failed);
@@ -442,7 +478,7 @@ pub async fn export_av1_ladder(
     followers: &[(&OutputModule, &str)],
     progress: &mut dyn FnMut(&Progress) -> bool,
 ) -> Result<(Report, Vec<StagedWebm>)> {
-    run(job, followers, progress, credits::enabled().then_some(&credits::SHARED), false).await
+    run(job, followers, progress, credits::enabled().then_some(&credits::SHARED), false, crate::switch::Exact::Holds.on()).await
 }
 
 /// Like [`export_av1_ladder`], with one pre-encode back-projection pass for
@@ -453,7 +489,7 @@ pub async fn export_av1_superres_ladder(
     followers: &[(&OutputModule, &str)],
     progress: &mut dyn FnMut(&Progress) -> bool,
 ) -> Result<(Report, Vec<StagedWebm>)> {
-    run(job, followers, progress, credits::enabled().then_some(&credits::SHARED), true).await
+    run(job, followers, progress, credits::enabled().then_some(&credits::SHARED), true, crate::switch::Exact::Holds.on()).await
 }
 
 async fn run(
@@ -462,6 +498,7 @@ async fn run(
     progress: &mut dyn FnMut(&Progress) -> bool,
     pool: Option<&'static credits::Pool>,
     superres: bool,
+    holds: bool,
 ) -> Result<(Report, Vec<StagedWebm>)> {
     let comp = job.project.comp(job.comp).ok_or(ExportError::NoComp)?;
     let total = job.settings.frame_count(comp);
@@ -494,6 +531,8 @@ async fn run(
         total,
         seen: 0,
         scales: vec![],
+        poses: poses::Poses::new(holds, job.options.cache_budget),
+        draws: 0,
         packs: 0,
         parallel_pictures: 0,
         superres,
@@ -511,6 +550,9 @@ async fn run(
     let shared = ladder.ready.len().saturating_sub(ladder.videos.iter().take_while(|v| v.first < ladder.ready.len()).count());
     if shared > 0 {
         report.timing.encoder.push_str(&format!(", {shared} WebM outputs reused AV1 packets"));
+    }
+    if ladder.draws > 0 {
+        report.timing.encoder.push_str(&format!(", {} ladder source draws, {} certified ladder returns", ladder.draws, ladder.poses.hits));
     }
     if ladder.reconstructions > 0 {
         report.timing.encoder.push_str(&format!(", {} pre-encode back-projections", ladder.reconstructions));
@@ -572,7 +614,7 @@ mod tests {
         };
         let workers = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
         workers.install(|| {
-            let (_, stages) = block_on(run(&job, &targets, &mut |_| true, Some(&POOL), false)).unwrap();
+            let (_, stages) = block_on(run(&job, &targets, &mut |_| true, Some(&POOL), false, false)).unwrap();
             assert!(POOL.receipt().denied > 0);
             assert_eq!(stages.len(), 11);
             let reference = fs::read(&master).unwrap();
@@ -633,7 +675,7 @@ mod tests {
             }
             true
         };
-        let (_, stages) = block_on(run(&job, &targets, &mut pressure, Some(&POOL), false)).unwrap();
+        let (_, stages) = block_on(run(&job, &targets, &mut pressure, Some(&POOL), false, false)).unwrap();
         assert!(held.is_some() && POOL.receipt().denied > 0);
         assert!(stages.is_empty() && !first.exists());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
