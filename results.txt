@@ -1,0 +1,14 @@
+Model name:                              Intel(R) Xeon(R) 6975P-C
+cp: cannot stat '/home/runner/work/effectcraft/effectcraft/b/cli-all': No such file or directory
+dither equal
+dither old                   9.120 ns/px
+dither new 4                 4.962 ns/px
+dither new 8                 5.026 ns/px
+dither new 16                3.343 ns/px
+rgb equal for all 2^24 codes
+yuv to rgba8 old             4.807 ns/px
+yuv to rgba8 new 8           1.124 ns/px
+yuv to rgba8 new 16          1.153 ns/px
+yuv to rgba8 new 32          1.678 ns/px
+yuv to f32 old               0.958 ns/px
+yuv to f32 new 16            1.011 ns/px
