@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use effectcraft_color::{ColorSpace, Conversion};
 use effectcraft_raster::Image;
 
-use crate::context::GpuImage;
+use crate::context::{Enc, GpuImage};
 
 /// Bytes of picture textures kept after their frame (a sequence's next frame takes the oldest
 /// one's texture back from the pool), at most a quarter of the context's upload budget. The
@@ -21,6 +21,45 @@ const STAGING_MIN: u64 = 1 << 20;
 
 /// Bytes of staging buffers that may exist at once (mapped and ready, or in flight).
 const STAGING_BUDGET: u64 = 192 << 20;
+
+impl Enc<'_> {
+    /// Upload the media pool's premultiplied levels without materialising
+    /// an RGBA32F frame on the host. The existing 8 bpc shader recovers
+    /// integer codes from UNORM and multiplies by the same rounded reciprocal
+    /// as expand_u8. An sRGB texture would decode the colour a second time.
+    pub(crate) fn upload_levels(&mut self, frame: &Arc<effectcraft_render::disk_cache::Frame8>) -> Option<GpuImage> {
+        if let Some((key, texture)) = &self.byte_source
+            && key.upgrade().is_some_and(|cached| Arc::ptr_eq(&cached, frame))
+        {
+            return Some(texture.clone());
+        }
+        let (width, height) = (frame.width, frame.height);
+        let row = width.checked_mul(4)?;
+        if !self.g.fits(width, height) || (row as usize).checked_mul(height as usize)? != frame.rgba.len() || !self.g.has_kernel("quantize") {
+            return None;
+        }
+        self.byte_source = None;
+        let texture = self.g.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("decoded movie levels"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.g.write_texture(&texture, &frame.rgba, row);
+        self.g.transfers.count(true, frame.rgba.len());
+        let img = crate::ops::quantize(self, &GpuImage::new(texture, width, height), 255.0);
+        // A private source cannot be requested again. Bound the one retained
+        // texture as for shared float pictures, charging its expanded size.
+        if Arc::strong_count(frame) > 1 && frame.rgba.len().saturating_mul(4) <= PICTURE_BUDGET.min(self.g.upload_budget() / 4) {
+            self.byte_source = Some((Arc::downgrade(frame), img.clone()));
+        }
+        Some(img)
+    }
+}
 
 struct Picture {
     img: Weak<Image>,

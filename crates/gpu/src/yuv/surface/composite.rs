@@ -169,7 +169,11 @@ fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option<Dr
     }
 
     // Use the same source selection as draw_picture / composite_layer.
-    let (at, src, bounded) = if let Some(p) = walk::picture(r, ctx, layer) {
+    let (at, src, bounded) = if let Some((src, scale)) = walk::byte_picture(e, r, ctx, layer) {
+        let shape = Buf { img: Image { width: src.width, height: src.height, data: Vec::new() }, offset: [0.0; 2], scale };
+        // All four components come from bytes, so no NaN or overflow is possible.
+        (r.placement(ctx, layer, &shape), src, true)
+    } else if let Some(p) = walk::picture(r, ctx, layer) {
         if p.img.is_empty() {
             return None;
         }
