@@ -1518,6 +1518,41 @@ impl<'a> Cx<'a> {
                 .is_none_or(|m| m.frame < m.budget && m.budget.saturating_sub(m.peak).saturating_sub(m.reserve) >= planes)
     }
 
+    /// Decide before Auto can measure any frames. Its retained RGBA samples must not become a
+    /// prefix of a packed run.
+    pub(crate) fn gpu_gop_planes(&self) -> bool {
+        self.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Gpu) && std::env::var("EFFECTCRAFT_GPU_GOP_PLANES").is_ok_and(|v| v == "1")
+    }
+
+    /// The parallel GOP scheduler supplies independent indices and already owns the lookahead.
+    /// Finish each request in its render slot, without a second queue or cross-frame reuse.
+    /// GPU rounding may differ, so leave jobs configured to keep encoded pictures on their
+    /// original path. The cache key does not distinguish the two conversions.
+    pub(crate) async fn gop_frames(&self, comp: &Comp, ks: Vec<u64>, (channels, w, h): (Channels, u32, u32), input: Input, packed: bool) -> Vec<Pixels> {
+        let render = |_: u64, img: Image| input.pack(self, comp, &img, channels, w, h);
+        if packed
+            && self.job.options.kept.is_none()
+            && let Input::Yuv420(to) = input
+            && channels == Channels::Rgb
+            && self.takes_planes(comp, (w, h))
+            && self.job.accel.is_some_and(|a| a.available())
+        {
+            let t = Instant::now();
+            self.draw_nested(comp, &ks);
+            let draw = |k, on| {
+                let start = Instant::now();
+                self.start_yuv420(comp, k, (w, h), to, on)
+                    .and_then(|p| self.finish_yuv420(k, (w, h), to, start, p))
+                    .map_or_else(|| render(k, self.frame_on(comp, k, on)), |p| Pixels::Yuv420(to, p))
+            };
+            let frames = self.render_frames(ks, draw, |_, pixels| pixels);
+            self.phases.add(Stage::Render, t);
+            frames
+        } else {
+            self.frames(comp, ks, render).await
+        }
+    }
+
     /// Output frames `ks` as a movie encoder takes them (`input`). `held` has the
     /// frames before `ks` ([`Cx::shared`]).
     pub(crate) async fn movie_frames(
@@ -2614,6 +2649,91 @@ mod tests {
         }
         fn available(&self) -> bool {
             false
+        }
+    }
+
+    /// A GPU identifies a picture by its luma. It returns a failed map for frame 4 and
+    /// malformed planes for frame 8. Both must fall back at their own times.
+    #[test]
+    fn gop_planes_follow_nonadjacent_times_and_end_each_picture_once() {
+        use effectcraft_project::render_queue::{OutputModule, RenderSettings};
+        use effectcraft_raster::yuv::Planes;
+        use effectcraft_render::{Accelerator, NoFootage, disk_cache::DiskCache, passes::block_on};
+        use effectcraft_time::FrameRate;
+
+        #[derive(Default)]
+        struct Device {
+            ended: AtomicUsize,
+            requests: AtomicUsize,
+        }
+
+        impl Accelerator for Device {
+            fn name(&self) -> String {
+                "indexed".into()
+            }
+            fn comp_frame(&self, _: &Renderer, _: effectcraft_project::ItemId, t: Tick) -> Option<Image> {
+                Some(Image::filled(16, 8, if t == FrameRate::FPS_25.tick_of(4) { [1.0; 4] } else { [0.0, 0.0, 0.0, 1.0] }))
+            }
+            fn comp_frame_yuv420(&self, _: &Renderer, _: effectcraft_project::ItemId, t: Tick, _: [f32; 3], _: Yuv420) -> Option<Pending420<'_>> {
+                self.requests.fetch_add(1, Ordering::Relaxed);
+                let index = FrameRate::FPS_25.frame_at(t);
+                Some(Pending420::new(move || match index {
+                    4 => None,
+                    8 => Some(Frame420::Bits8(Planes::default())),
+                    _ => Some(Frame420::Bits8(Planes { y: vec![64 + index as u8; 128], u: vec![128; 32], v: vec![128; 32] })),
+                }))
+            }
+            fn frame_end(&self) {
+                self.ended.fetch_add(1, Ordering::Relaxed);
+            }
+            fn supports_effect(&self, _: &str) -> bool {
+                false
+            }
+            fn effects(&self, _: &[effectcraft_render::FxStep], _: &effectcraft_effects::Buf, _: Option<f32>) -> Option<effectcraft_effects::Buf> {
+                None
+            }
+        }
+
+        let mut project = Project::default();
+        project.settings.gpu_acceleration = true;
+        let comp = Comp::new(16, 8, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let id = project.add_item("Comp", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskCache::open(dir.path(), 1 << 20).unwrap();
+        for kept in [None, Some(cache.as_ref())] {
+            let device = Device::default();
+            let gpu = Mutex::new(Some(Backend::Gpu));
+            let job = Job {
+                project: &project,
+                comp: id,
+                settings: &RenderSettings::default(),
+                output: &OutputModule::for_format(OutputFormat::Hevc),
+                path: "out.mp4",
+                expr: None,
+                footage: &NoFootage,
+                accel: Some(&device),
+                nested_switches: true,
+                sink: None,
+                options: crate::JobOptions { renderer: Some(&gpu), kept, strict_footage: true, ..Default::default() },
+            };
+            let cx = Cx::new(&job);
+            let input = Input::Yuv420(Yuv420::default());
+            let pictures = block_on(cx.gop_frames(cx.comp().unwrap(), vec![0, 4, 8, 12], (Channels::Rgb, 16, 8), input, true));
+            let y: Vec<_> = pictures
+                .into_iter()
+                .map(|p| match p {
+                    Pixels::Yuv420(_, Frame420::Bits8(p)) => p.y[0],
+                    _ => panic!("expected eight-bit planes"),
+                })
+                .collect();
+            assert_eq!(device.ended.load(Ordering::Relaxed), 4);
+            if kept.is_some() {
+                assert_eq!(device.requests.load(Ordering::Relaxed), 0);
+                assert_eq!(y, [16, 235, 16, 16]);
+            } else {
+                assert_eq!(device.requests.load(Ordering::Relaxed), 4);
+                assert_eq!(y, [64, 235, 16, 76]);
+            }
         }
     }
 
