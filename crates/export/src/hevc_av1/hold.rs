@@ -125,7 +125,7 @@ impl Hold {
     }
 }
 
-fn same(frame: &Frame420, previous: &Planes<u16>) -> bool {
+pub(super) fn same(frame: &Frame420, previous: &Planes<u16>) -> bool {
     match frame {
         Frame420::Bits10(p) => p == previous,
         Frame420::Bits8(p) => [(&p.y, &previous.y), (&p.u, &previous.u), (&p.v, &previous.v)]

@@ -115,3 +115,67 @@ time even with zero guard cost. These paths retain rendering and most codec
 work. There is no evidence for that regime here.
 
 See [text and artwork protection](saliency-roi.md) for the optional contrast-checked fallback when the analytic search plane is empty.
+
+## Segment features for encoder forecasts
+
+Call `effectcraft_export::content::Timeline::compile(job)` once for the same
+immutable job used to build the shot layout. This public query works without
+an encoder, an environment switch or access to the source pictures. Keep the
+ordinary predictor if it returns `None`. Discard the result after edits,
+clock changes or changes to render overrides.
+
+```rust
+use effectcraft_export::content::{Class, Timeline};
+
+let timeline = Timeline::compile(job)?;
+for shot in layout.shots() {
+    let coverage = timeline.coverage(shot.frames.clone())?;
+    let captions = coverage.frames_with(Class::Text);
+    let plates = coverage.frames_with(Class::Footage);
+    let gradients = coverage.frames_with(Class::Gradient);
+    let grain = coverage.frames_with(Class::Noise);
+    let graphics = coverage.frames_with(Class::Flat);
+    let uncertain = coverage.frames_with(Class::Unknown);
+    // Use the six counts as features alongside measured per-GOP observations.
+}
+```
+
+Each count is in output pictures. A caption over a plate counts toward both
+classes. Two overlapping captions count once. To find simultaneous classes,
+iterate `timeline.segments()` or call `timeline.at(index)`. Segments use
+half-open picture ranges. They coalesce even when the source changes if the
+set of classes stays the same. They cannot establish cuts, holds, reference
+identity, perceptual floors or permission to change a quantizer.
+
+The walk follows active video layers, solo, guides, enabled effects, proxies,
+nested trims and unit-speed precomps. The export clock maps each boundary
+by binary search, separately for the two field streams including pulldown.
+An event sweep tracks how many contributors remain in each class. Storage
+depends on graph size. Traversal stops beyond 4,096 expanded layers, 65,536
+inspected child entries, precomp depth 16 or shape depth 32. Cancellation,
+overflow, exhausted limits and audio-only jobs return no timeline.
+
+A flat label includes an empty canvas or ordinary vector work. Gradients
+include gradient fills, strokes, overlays and known ramp generators. Noise
+covers known procedural generators. Imported stills and sequences count as
+footage. Retimed precomps, matte dependencies, unfamiliar effects and 3D
+contributors can produce Unknown. The model does not evaluate occlusion,
+opacity, expressions, off-screen geometry or shutter support. A logo drawn
+as a path is still a graphic. Keep semantic assessments independent.
+
+With native encoder priors enabled, debug logging on `effectcraft_export`
+emits `prior content` records with start, exclusive end and class set for
+each run. Capture these separately from timing trials. VP9 alpha probes
+alternating RGBA row pairs near the centre for screen graphics and adjacent
+pairs for other classes. Full byte verification precedes reuse. The optional
+HEVC search extension avoids repeatedly validating the stack when a segment
+contains footage or generated noise. This veto depends on the present
+whole-stack restrictions of both analytic walkers. Revisit it if either
+learns to handle those inputs. The normal encode path stays available.
+
+No speed or quality result has been measured for these changes. Compare
+classification plus all range queries against a per-sample graph walk.
+Measure full export separately, including startup and the cost of declined
+probes. For VP9 compare converted planes and decoded alpha, including an
+odd-width final pixel differing outside the sampled window. For HEVC compare
+search proposals and packets with and without the veto on mixed stacks.
