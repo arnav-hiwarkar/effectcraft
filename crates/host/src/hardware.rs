@@ -277,7 +277,8 @@ pub struct VideoHelperEncoder {
     pub options: Options,
     /// Opt in to the VT helper experiment. The original bitrate remains the software fallback.
     pub vt_quality_permille: Option<u16>,
-    /// Allow complete cached software video after a pre-render open refusal.
+    /// Allow cached software video after a pre-render open refusal, including
+    /// independent HEVC and AV1 groups in constant-quality mode.
     pub fallback_history: bool,
     /// Shared across every startup attempt for this movie.
     pub start_timeout: Duration,

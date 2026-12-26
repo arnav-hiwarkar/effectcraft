@@ -952,8 +952,12 @@ impl<'a> Cx<'a> {
                 } else {
                     describe_encoder(self.job.output, self.hardware.get())
                 };
-                if frames > 0 && reused_frames == frames && matches!(self.hardware.get(), Some(Err(_))) && crate::hardware::takes(self.job.output.format) {
-                    label.push_str(", complete cached software video reused");
+                if reused_frames > 0 && matches!(self.hardware.get(), Some(Err(_))) && crate::hardware::takes(self.job.output.format) {
+                    if reused_frames == frames {
+                        label.push_str(", complete cached software video reused");
+                    } else if reused_frames < frames {
+                        label.push_str(&format!(", cached software groups reused for {reused_frames} of {frames} frames"));
+                    }
                 }
                 if let Some(choice) = self.h264_auto.get() {
                     label.push_str(&choice.summary());
