@@ -1,0 +1,538 @@
+//! AV1 and HEVC through a software encoder the operator installed: SVT-AV1, libaom or Kvazaar.
+//!
+//! The encoder's own command line program is the child process ([`effectcraft_software`]). Nothing is
+//! bundled, found or downloaded. A short trial on the same settings runs before the export's first
+//! frame: it shows that this build takes them, gives the codec configuration, and checks where the
+//! key frames land, so a program that does not fit leaves the built-in encoder to do the work.
+
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, channel, sync_channel};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use effectcraft_export::{ExportError, HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest};
+use effectcraft_software::{I420, Install, Packet, Provider, Request};
+use sha2::{Digest, Sha256};
+
+const POLL: Duration = Duration::from_millis(20);
+/// The key frame distance of the trial: short, so that the trial reaches the second key frame.
+const TRIAL_KEYINT: u32 = 8;
+
+/// One explicitly named encoder program.
+pub(super) struct Software {
+    provider: Provider,
+    program: PathBuf,
+    /// The program must have this SHA-256. Without one the export states what it ran.
+    pin: Option<[u8; 32]>,
+}
+
+fn hex(digest: &[u8; 32]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn digest(file: &mut std::fs::File) -> io::Result<[u8; 32]> {
+    let mut sha = Sha256::new();
+    io::copy(file, &mut sha)?;
+    Ok(sha.finalize().into())
+}
+
+/// `sha256:` and 64 hex digits.
+fn pin(text: &str) -> Result<[u8; 32], String> {
+    let wrong = || "expected sha256: and 64 hex digits after @".to_string();
+    let digits = text.strip_prefix("sha256:").filter(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit())).ok_or_else(wrong)?;
+    let mut out = [0; 32];
+    for (byte, pair) in out.iter_mut().zip(digits.as_bytes().chunks(2)) {
+        *byte = std::str::from_utf8(pair).ok().and_then(|p| u8::from_str_radix(p, 16).ok()).ok_or_else(wrong)?;
+    }
+    Ok(out)
+}
+
+impl Software {
+    /// `api` is `svt-av1`, `aom-av1` or `kvazaar`, then optionally `@sha256:HEX`. `None`: another API.
+    pub fn parse(api: &str, program: &str) -> Option<Result<Self, String>> {
+        let (name, digest) = api.split_once('@').map_or((api, None), |(name, digest)| (name, Some(digest)));
+        let provider = match name.to_ascii_lowercase().as_str() {
+            "svt-av1" => Provider::SvtAv1P10,
+            "aom-av1" => Provider::AomAv1Realtime8,
+            "kvazaar" => Provider::KvazaarHevcFast,
+            _ => return None,
+        };
+        let program = PathBuf::from(program);
+        if !program.is_absolute() {
+            return Some(Err("a software encoder needs an absolute executable path".into()));
+        }
+        Some(digest.map(pin).transpose().map(|pin| Self { provider, program, pin }))
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self.provider {
+            Provider::SvtAv1P10 => "SVT-AV1",
+            Provider::AomAv1Realtime8 => "libaom",
+            Provider::KvazaarHevcFast => "Kvazaar",
+        }
+    }
+
+    fn request(&self, r: &HardwareRequest) -> Result<Request, String> {
+        let codec = match self.provider {
+            Provider::SvtAv1P10 | Provider::AomAv1Realtime8 => HardwareCodec::Av1,
+            Provider::KvazaarHevcFast => HardwareCodec::Hevc,
+        };
+        if r.codec != codec {
+            return Err("does not make this format".into());
+        }
+        if r.bit_depth != 8 || r.quality.is_some() {
+            return Err("takes 8-bit pictures and a bitrate only".into());
+        }
+        if (r.primaries, r.transfer, r.matrix) != (1, 1, 1) {
+            return Err("takes Rec. 709 pictures only".into());
+        }
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16) as u32;
+        let request = Request {
+            provider: self.provider,
+            width: r.width,
+            height: r.height,
+            fps_num: r.rate[0],
+            fps_den: r.rate[1],
+            frames: u32::try_from(r.frames).map_err(|_| "cannot take so many frames".to_string())?,
+            target_kbps: r.bitrate_kbps,
+            keyint: r.keyint,
+            threads,
+        };
+        request.validate().map_err(|e| e.to_string())?;
+        Ok(request)
+    }
+
+    /// Run the trial and start the encoder for the whole movie.
+    pub fn open<'a>(
+        &self,
+        r: &HardwareRequest,
+        by: Instant,
+        stop: Option<&'a AtomicBool>,
+        earlier: &str,
+    ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+        let declined = HardwareRefusal::Declined;
+        let request = self.request(r).map_err(declined)?;
+        let sha256 = match self.pin {
+            Some(pin) => pin,
+            // The adapter hashes the file it runs once more and compares.
+            None => std::fs::File::open(&self.program).and_then(|mut f| digest(&mut f)).map_err(|_| declined("its program cannot be read".into()))?,
+        };
+        let (config, samples) = self.trial(request, sha256, r, by, stop)?;
+        let stream = Stream::start(request, self.program.clone(), sha256).map_err(|e| declined(format!("could not start: {e}")))?;
+        let verified = if self.pin.is_some() { "pinned" } else { "not pinned" };
+        let description = format!(
+            "{} (installed software encoder, sha256 {} {verified}), {} kbps requested, trial of {samples} frames passed{earlier}",
+            self.name(),
+            &hex(&sha256)[..16],
+            request.target_kbps,
+        );
+        Ok(Box::new(Job { stream, config, stop, description, den: i64::from(request.fps_den), samples: Samples::new(request.provider), rejected: false }))
+    }
+
+    fn trial(
+        &self,
+        whole: Request,
+        sha256: [u8; 32],
+        r: &HardwareRequest,
+        by: Instant,
+        stop: Option<&AtomicBool>,
+    ) -> Result<(Vec<u8>, usize), HardwareRefusal> {
+        let declined = |why: String| HardwareRefusal::Declined(why);
+        let failed = |e: Failure| match e {
+            Failure::Stopped => HardwareRefusal::Stopped,
+            Failure::Late => HardwareRefusal::Declined("its trial timed out".into()),
+            Failure::Io(e) => HardwareRefusal::Declined(format!("its trial failed: {e}")),
+        };
+        let keyint = whole.keyint.min(TRIAL_KEYINT);
+        let request = Request { frames: keyint + 2, keyint, ..whole };
+        let limits = Limits { stop, by: Some(by) };
+        let mut stream = Stream::start(request, self.program.clone(), sha256).map_err(|e| declined(format!("could not start: {e}")))?;
+        let luma = (request.width * request.height) as usize;
+        let mut packets = Vec::new();
+        for i in 0..request.frames {
+            // A bar that moves over grey: enough for predicted frames to hold something.
+            let mut y = vec![96; luma];
+            for row in y.chunks_exact_mut(request.width as usize) {
+                row[(i as usize * 4) % 48..][..8].fill(200);
+            }
+            stream.submit(I420 { pts: 0, y, u: vec![128; luma / 4], v: vec![128; luma / 4] }, limits).map_err(failed)?;
+            packets.extend(stream.ready().map_err(failed)?);
+        }
+        packets.extend(stream.finish(limits).map_err(failed)?);
+        let mut samples = Samples::new(request.provider);
+        let mut last_key = 0;
+        for (i, packet) in packets.iter().enumerate() {
+            let (_, key) = samples.convert(&packet.bytes).map_err(declined)?;
+            if key {
+                last_key = i;
+            } else if i - last_key >= keyint as usize {
+                return Err(declined("this build does not keep the requested key frame distance".into()));
+            }
+        }
+        let first = packets.first().ok_or_else(|| declined("its trial gave no pictures".into()))?;
+        let config = samples.configuration(&first.bytes, r).map_err(|e| declined(format!("its trial is not the requested video: {e}")))?;
+        Ok((config, packets.len()))
+    }
+}
+
+/// Annex B or IVF units to MP4 samples.
+struct Samples {
+    provider: Provider,
+    /// VPS, SPS and PPS, which MP4 keeps outside the samples.
+    sets: [Vec<u8>; 3],
+}
+
+impl Samples {
+    fn new(provider: Provider) -> Self {
+        Self { provider, sets: Default::default() }
+    }
+
+    fn convert(&mut self, bytes: &[u8]) -> Result<(Vec<u8>, bool), String> {
+        if self.provider != Provider::KvazaarHevcFast {
+            // The one unit an MP4 sample leaves out: an empty temporal delimiter at the start.
+            let data = bytes.strip_prefix(&[0x12, 0]).unwrap_or(bytes);
+            let key = effectcraft_export::av1_sample_is_key(data)?;
+            return Ok((data.to_vec(), key));
+        }
+        let mut data = Vec::with_capacity(bytes.len() + 16);
+        let mut key = false;
+        for nal in nals(bytes) {
+            let kind = nal.first().ok_or("it has an empty NAL unit")? >> 1 & 0x3f;
+            match kind {
+                32..=34 => {
+                    let set = &mut self.sets[usize::from(kind - 32)];
+                    if set.is_empty() {
+                        set.extend_from_slice(nal);
+                    } else if set.as_slice() != nal {
+                        return Err("its parameter sets changed".into());
+                    }
+                    continue;
+                }
+                35 => continue,
+                19 | 20 => key = true,
+                _ => {}
+            }
+            let len = u32::try_from(nal.len()).map_err(|_| "it has an oversized NAL unit")?;
+            data.extend_from_slice(&len.to_be_bytes());
+            data.extend_from_slice(nal);
+        }
+        Ok((data, key))
+    }
+
+    fn configuration(&self, first: &[u8], r: &HardwareRequest) -> Result<Vec<u8>, String> {
+        if self.provider == Provider::KvazaarHevcFast {
+            let [vps, sps, pps] = &self.sets;
+            return r.hevc_configuration(vps, sps, pps);
+        }
+        r.av1_configuration(first.strip_prefix(&[0x12, 0]).unwrap_or(first))
+    }
+}
+
+/// The NAL units of an Annex B access unit, without start codes and the zeros around them.
+fn nals(mut rest: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let start = |b: &[u8]| b.windows(3).position(|w| w == [0, 0, 1]);
+    rest = start(rest).map_or(&[][..], |at| &rest[at + 3..]);
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let end = start(rest);
+        let nal = &rest[..end.unwrap_or(rest.len())];
+        rest = end.map_or(&[][..], |at| &rest[at + 3..]);
+        // (a NAL unit never ends in a zero byte)
+        Some(&nal[..nal.iter().rposition(|&b| b != 0).map_or(0, |last| last + 1)])
+    })
+}
+
+enum Failure {
+    Stopped,
+    Late,
+    Io(io::Error),
+}
+
+impl From<Failure> for ExportError {
+    fn from(e: Failure) -> Self {
+        match e {
+            Failure::Stopped => ExportError::Cancelled,
+            Failure::Late => ExportError::Encode("the software encoder took too long".into()),
+            Failure::Io(e) => ExportError::Encode(format!("the software encoder failed: {e}")),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Limits<'a> {
+    stop: Option<&'a AtomicBool>,
+    by: Option<Instant>,
+}
+
+impl Limits<'_> {
+    fn check(self) -> Result<(), Failure> {
+        if self.stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return Err(Failure::Stopped);
+        }
+        if self.by.is_some_and(|by| Instant::now() >= by) { Err(Failure::Late) } else { Ok(()) }
+    }
+}
+
+/// A running encoder. The adapter asks for frames and hands out packets; its thread turns that
+/// around for an export, which gives frames and takes packets.
+struct Stream {
+    frames: Option<SyncSender<I420>>,
+    packets: Receiver<Packet>,
+    worker: Option<JoinHandle<io::Result<()>>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Stream {
+    fn start(request: Request, program: PathBuf, sha256: [u8; 32]) -> io::Result<Self> {
+        // One frame waits while the adapter writes another. The adapter bounds what is in flight, so
+        // the packet queue holds no more than that.
+        let (frames, next) = sync_channel::<I420>(1);
+        let (done, packets) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::clone(&cancel);
+        let worker = std::thread::Builder::new().name("software-encoder".into()).spawn(move || {
+            let install = Install { executable: &program, expected_sha256: sha256 };
+            let source = |index: u32| loop {
+                match next.recv_timeout(POLL) {
+                    Ok(frame) => return Ok(I420 { pts: u64::from(index) * u64::from(request.fps_den), ..frame }),
+                    Err(RecvTimeoutError::Disconnected) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the export gave too few frames")),
+                    Err(RecvTimeoutError::Timeout) if cancelled.load(Ordering::Relaxed) => return Err(io::ErrorKind::Interrupted.into()),
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+            };
+            let stage = |packet| done.send(packet).map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe));
+            effectcraft_software::encode(request, install, digest, &cancelled, source, stage).map(drop)
+        })?;
+        Ok(Self { frames: Some(frames), packets, worker: Some(worker), cancel })
+    }
+
+    /// Why the encoder takes no more frames.
+    fn outcome(&mut self) -> Failure {
+        self.end().err().unwrap_or_else(|| Failure::Io(io::Error::other("it ended early")))
+    }
+
+    fn submit(&mut self, mut frame: I420, limits: Limits<'_>) -> Result<(), Failure> {
+        loop {
+            limits.check()?;
+            let Some(frames) = &self.frames else { return Err(Failure::Io(io::Error::other("a frame came after the last one"))) };
+            match frames.try_send(frame) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Disconnected(_)) => return Err(self.outcome()),
+                Err(TrySendError::Full(back)) => frame = back,
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The packets that are there, without waiting.
+    fn ready(&mut self) -> Result<Vec<Packet>, Failure> {
+        let mut out = Vec::new();
+        loop {
+            match self.packets.try_recv() {
+                Ok(packet) => out.push(packet),
+                Err(TryRecvError::Empty) => return Ok(out),
+                // It can end well only after the last frame, and then these are its last packets.
+                Err(TryRecvError::Disconnected) if self.worker.as_ref().is_some_and(|w| !w.is_finished()) => return Ok(out),
+                Err(TryRecvError::Disconnected) => return self.end().map(|()| out),
+            }
+        }
+    }
+
+    fn end(&mut self) -> Result<(), Failure> {
+        match self.worker.take().map(JoinHandle::join) {
+            Some(Ok(Ok(()))) | None => Ok(()),
+            Some(Ok(Err(e))) => Err(Failure::Io(e)),
+            Some(Err(_)) => Err(Failure::Io(io::Error::other("its worker stopped unexpectedly"))),
+        }
+    }
+
+    /// Close the input and wait for the rest.
+    fn finish(&mut self, limits: Limits<'_>) -> Result<Vec<Packet>, Failure> {
+        self.frames = None;
+        let mut out = Vec::new();
+        loop {
+            limits.check()?;
+            match self.packets.recv_timeout(POLL) {
+                Ok(packet) => out.push(packet),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return self.end().map(|()| out),
+            }
+        }
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.frames = None;
+        // The adapter watches the flag and ends its child, so this wait is short.
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+struct Job<'a> {
+    stream: Stream,
+    config: Vec<u8>,
+    stop: Option<&'a AtomicBool>,
+    description: String,
+    den: i64,
+    samples: Samples,
+    rejected: bool,
+}
+
+impl Job<'_> {
+    fn packets(&mut self, from: Vec<Packet>) -> Result<Vec<HardwarePacket>, ExportError> {
+        let mut out = Vec::with_capacity(from.len());
+        for packet in from {
+            let (data, key) =
+                self.samples.convert(&packet.bytes).map_err(|why| ExportError::Encode(format!("the software encoder's picture {}: {why}", packet.index)))?;
+            // No recipe reorders pictures.
+            let at = i64::from(packet.index) * self.den;
+            out.push(HardwarePacket { data, pts: at, dts: at, key });
+        }
+        Ok(out)
+    }
+
+    fn usable(&self) -> Result<(), ExportError> {
+        if self.rejected { Err(ExportError::Encode("the software encoder was stopped after an unusable picture".into())) } else { Ok(()) }
+    }
+}
+
+impl HardwareJob for Job<'_> {
+    fn description(&self) -> String {
+        self.description.clone()
+    }
+    fn on_hardware(&self) -> bool {
+        false
+    }
+    fn codec_config(&self) -> &[u8] {
+        &self.config
+    }
+    fn reorder(&self) -> u32 {
+        0
+    }
+    fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<(), ExportError> {
+        self.usable()?;
+        let limits = Limits { stop: self.stop, by: None };
+        Ok(self.stream.submit(I420 { pts: 0, y: y.to_vec(), u: u.to_vec(), v: v.to_vec() }, limits)?)
+    }
+    fn take_packets(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
+        self.usable()?;
+        let ready = self.stream.ready()?;
+        self.packets(ready)
+    }
+    fn finish(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
+        self.usable()?;
+        let rest = self.stream.finish(Limits { stop: self.stop, by: None })?;
+        self.packets(rest)
+    }
+    fn reject(&mut self, why: &str) {
+        log::warn!(target: "effectcraft_host", "stopped the software encoder: {why}");
+        self.rejected = true;
+        self.stream.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_video::hevc;
+
+    use super::*;
+
+    fn request(codec: HardwareCodec) -> HardwareRequest {
+        HardwareRequest {
+            codec,
+            bit_depth: 8,
+            quality: None,
+            frames: 3,
+            width: 128,
+            height: 80,
+            rate: [30, 1],
+            bitrate_kbps: 1000,
+            keyint: 60,
+            primaries: 1,
+            transfer: 1,
+            matrix: 1,
+        }
+    }
+
+    #[test]
+    fn a_pin_and_an_absolute_program_are_checked_before_an_export() {
+        let name = |spec: &str| Software::parse(spec, "/opt/enc").map(|s| s.map(|s| (s.name(), s.pin)));
+        assert!(name("nvenc").is_none());
+        assert_eq!(name("SVT-AV1"), Some(Ok(("SVT-AV1", None))));
+        let digits = "0f".repeat(32);
+        assert_eq!(name(&format!("kvazaar@sha256:{digits}")), Some(Ok(("Kvazaar", Some([15; 32])))));
+        for bad in ["sha256:", "sha256:zz", &digits, &format!("sha256:{digits}00")] {
+            assert!(name(&format!("aom-av1@{bad}")).is_some_and(|r| r.is_err()), "{bad}");
+        }
+        assert!(Software::parse("svt-av1", "SvtAv1EncApp").is_some_and(|r| r.is_err()));
+    }
+
+    #[test]
+    fn what_a_recipe_cannot_say_is_declined_and_not_dropped() {
+        let encoder = |api| Software::parse(api, "/opt/enc").expect("an encoder").expect("a program");
+        assert!(encoder("svt-av1").request(&request(HardwareCodec::Av1)).is_ok());
+        assert!(encoder("svt-av1").request(&request(HardwareCodec::Hevc)).is_err());
+        assert!(encoder("kvazaar").request(&request(HardwareCodec::Av1)).is_err());
+        let av1 = request(HardwareCodec::Av1);
+        for r in [
+            HardwareRequest { bit_depth: 10, ..av1 },
+            HardwareRequest { quality: Some(70), ..av1 },
+            HardwareRequest { matrix: 9, ..av1 },
+            HardwareRequest { height: 82, width: 32, ..av1 },
+        ] {
+            assert!(encoder("aom-av1").request(&r).is_err(), "{r:?}");
+        }
+    }
+
+    /// The parameter sets of a real stream come out as the configuration, and its samples unchanged.
+    #[test]
+    fn annex_b_becomes_the_samples_and_configuration_of_the_same_movie() {
+        let r = request(HardwareCodec::Hevc);
+        let mut enc = hevc::Encoder::new(hevc::EncoderConfig::new(r.width, r.height, 30, 1)).expect("encoder");
+        let config = craft_media::isobmff::HevcConfig::parse(&enc.hvcc()).expect("hvcC");
+        let mut samples = Samples::new(Provider::KvazaarHevcFast);
+        let mut first = Vec::new();
+        for (i, v) in [40u16, 90, 200].into_iter().enumerate() {
+            let (y, c) = (vec![v; 128 * 80], vec![128u16; 64 * 40]);
+            let sample = enc.encode(&hevc::Frame { y: &y, u: &c, v: &c, y_stride: 128, uv_stride: 64 }).expect("picture");
+            let mut units = vec![0, 0, 0, 1, 0x46, 1, 0x50];
+            let sets = [config.vps(), config.sps(), config.pps()].concat();
+            for set in if i == 0 { &sets[..] } else { &[] } {
+                units.extend_from_slice(&[0, 0, 0, 1]);
+                units.extend_from_slice(set);
+            }
+            let mut rest = &sample.data[..];
+            while let Some((len, tail)) = rest.split_first_chunk::<4>() {
+                let (nal, tail) = tail.split_at(u32::from_be_bytes(*len) as usize);
+                units.extend_from_slice(&[0, 0, 1]);
+                units.extend_from_slice(nal);
+                rest = tail;
+            }
+            assert_eq!(samples.convert(&units), Ok((sample.data, sample.keyframe)), "picture {i}");
+            if i == 0 {
+                first = units;
+            }
+        }
+        let record = samples.configuration(&first, &r).expect("configuration");
+        let record = craft_media::isobmff::HevcConfig::parse(&record).expect("hvcC");
+        assert_eq!((record.vps(), record.sps(), record.pps()), (config.vps(), config.sps(), config.pps()));
+        assert_eq!(
+            (record.general_profile_idc, record.general_level_idc, record.general_constraint_indicator_flags),
+            (config.general_profile_idc, config.general_level_idc, config.general_constraint_indicator_flags)
+        );
+        // A set that changes in the middle of the movie would need a second sample description.
+        let mut changed = first;
+        let last = changed.iter().position(|&b| b == 0x44).expect("a PPS") + 2;
+        changed[last] ^= 0x10;
+        assert!(samples.convert(&changed).is_err());
+    }
+}

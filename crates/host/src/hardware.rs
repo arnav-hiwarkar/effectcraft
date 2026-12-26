@@ -1,9 +1,12 @@
-//! Exports through a hardware video helper (`docs/video-helper-protocol.md`).
+//! Exports through a hardware video helper (`docs/video-helper-protocol.md`) or, on Linux, through a
+//! software encoder the operator installed (`hardware/software.rs`).
 //!
 //! Native CLI renders can explicitly name trusted executables in preference order.
 //! Normal sessions use [`crate::FileExporter`]. Projects cannot supply programs.
 
 mod intent;
+#[cfg(target_os = "linux")]
+mod software;
 mod vt;
 
 use std::collections::HashSet;
@@ -60,11 +63,57 @@ pub struct VideoAdapter {
     command: Box<dyn Fn() -> Command + Send + Sync>,
     vt_points: Option<Vec<Point>>,
     translate: bool,
+    /// Run this encoder program itself instead of a helper.
+    #[cfg(target_os = "linux")]
+    software: Option<software::Software>,
 }
 
 impl VideoAdapter {
     pub fn new(provider: VideoProvider, command: impl Fn() -> Command + Send + Sync + 'static) -> Self {
-        Self { provider: Some(provider), command: Box::new(command), vt_points: None, translate: false }
+        Self { provider: Some(provider), ..Self::unnamed(command) }
+    }
+
+    fn unnamed(command: impl Fn() -> Command + Send + Sync + 'static) -> Self {
+        Self {
+            provider: None,
+            command: Box::new(command),
+            vt_points: None,
+            translate: false,
+            #[cfg(target_os = "linux")]
+            software: None,
+        }
+    }
+
+    /// `None`: `api` does not name a software encoder.
+    #[cfg(target_os = "linux")]
+    fn software(api: &str, program: &str) -> Option<Result<Self, String>> {
+        let path = PathBuf::from(program);
+        let adapter = |software| Self { software: Some(software), ..Self::unnamed(move || Command::new(&path)) };
+        Some(software::Software::parse(api, program)?.map(adapter))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn software(api: &str, _: &str) -> Option<Result<Self, String>> {
+        let name = api.split('@').next().unwrap_or(api);
+        let known = ["svt-av1", "aom-av1", "kvazaar"].iter().any(|n| n.eq_ignore_ascii_case(name));
+        known.then(|| Err("installed software encoders run on Linux only".into()))
+    }
+
+    /// What the log calls it. `None` for the protocol example's helper, which has no name.
+    fn label(&self) -> Option<&'static str> {
+        #[cfg(target_os = "linux")]
+        if let Some(software) = &self.software {
+            return Some(software.name());
+        }
+        self.provider.map(VideoProvider::name)
+    }
+
+    /// Whether it can be asked for a raw VideoToolbox quality point.
+    fn takes_vt_quality(&self) -> bool {
+        match self.provider {
+            Some(provider) => provider == VideoProvider::VideoToolbox,
+            None => self.label().is_none(),
+        }
     }
 
     /// Keep raw paths and untrusted reply text out of the selected encoder's receipt.
@@ -100,12 +149,15 @@ impl std::str::FromStr for VideoAdapter {
         if api.eq_ignore_ascii_case("vt-rate-v1") {
             return Self::calibrated_vt(path);
         }
+        if let Some(adapter) = Self::software(api, path) {
+            return adapter;
+        }
         let base = api.strip_suffix("-intent");
         let api = base.unwrap_or(api);
         let provider = if api.eq_ignore_ascii_case("vt") {
             VideoProvider::VideoToolbox
         } else {
-            VideoProvider::advertised(api).ok_or("expected vt, vt-rate-v1, nvenc, amf, qsv or vaapi for the video helper")?
+            VideoProvider::advertised(api).ok_or("expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, aom-av1 or kvazaar for the video helper")?
         };
         let mut adapter = Self::at(provider, path.into())?;
         adapter.translate = base.is_some();
@@ -125,10 +177,11 @@ pub struct VideoHelperEncoder {
 impl VideoHelperEncoder {
     /// Single unpinned helper for the protocol example, including software stand-ins.
     pub fn new(command: impl Fn() -> Command + Send + Sync + 'static) -> Self {
-        Self::configured(vec![VideoAdapter { provider: None, command: Box::new(command), vt_points: None, translate: false }])
+        Self::configured(vec![VideoAdapter::unnamed(command)])
     }
 
-    /// Try one explicit path at a time, in order. Only hardware-confirmed jobs qualify.
+    /// Try one explicit path at a time, in order. Only hardware-confirmed jobs and the software
+    /// encoders named as such qualify.
     pub fn from_adapters(adapters: Vec<VideoAdapter>) -> Result<Self, String> {
         if !(1..=5).contains(&adapters.len()) {
             return Err("supply between one and five video helpers".into());
@@ -166,7 +219,7 @@ impl HardwareVideo for VideoHelperEncoder {
             return Err(HardwareRefusal::Declined("invalid video helper startup timeout".into()));
         };
         let mut declined = Vec::new();
-        let eligible = self.adapters.iter().filter(|a| self.vt_quality_permille.is_none() || a.provider.is_none_or(|api| api == VideoProvider::VideoToolbox));
+        let eligible = self.adapters.iter().filter(|a| self.vt_quality_permille.is_none() || a.takes_vt_quality());
         let mut left = eligible.clone().count() as u32;
         if left == 0 {
             return Err(HardwareRefusal::Declined("VT quality requires a VideoToolbox helper".into()));
@@ -183,20 +236,16 @@ impl HardwareVideo for VideoHelperEncoder {
                 break;
             }
             let by = now + budget;
-            let result = self.try_adapter(adapter, r, by, stop);
+            let earlier = if declined.is_empty() { String::new() } else { format!(", earlier attempts declined ({})", declined.join(", ")) };
+            let result = self.try_any(adapter, r, by, stop, &earlier);
             running(stop)?;
             match result {
-                Ok(mut job) => {
-                    if !declined.is_empty() {
-                        job.description.push_str(&format!(", earlier attempts declined ({})", declined.join(", ")));
-                    }
-                    return Ok(Box::new(job));
-                }
+                Ok(job) => return Ok(job),
                 Err(HardwareRefusal::Stopped) => return Err(HardwareRefusal::Stopped),
                 Err(HardwareRefusal::Declined(why)) => {
-                    let Some(api) = adapter.provider else { return Err(HardwareRefusal::Declined(why)) };
+                    let Some(name) = adapter.label() else { return Err(HardwareRefusal::Declined(why)) };
                     let reason = if Instant::now() >= by { "startup timed out" } else { &why };
-                    declined.push(format!("{} {reason}", api.name()));
+                    declined.push(format!("{name} {reason}"));
                 }
             }
         }
@@ -206,7 +255,30 @@ impl HardwareVideo for VideoHelperEncoder {
 }
 
 impl VideoHelperEncoder {
+    fn try_any<'a>(
+        &self,
+        adapter: &VideoAdapter,
+        r: &HardwareRequest,
+        by: Instant,
+        stop: Option<&'a AtomicBool>,
+        earlier: &str,
+    ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+        #[cfg(target_os = "linux")]
+        if let Some(software) = &adapter.software {
+            return software.open(r, by, stop, earlier);
+        }
+        let mut job = self.try_adapter(adapter, r, by, stop)?;
+        job.description.push_str(earlier);
+        Ok(Box::new(job))
+    }
+
     fn try_adapter<'a>(&self, adapter: &VideoAdapter, r: &HardwareRequest, by: Instant, stop: Option<&'a AtomicBool>) -> Result<Job<'a>, HardwareRefusal> {
+        let (codec, profile) = match (r.codec, r.bit_depth) {
+            (HardwareCodec::H264, _) => (Codec::H264, "high"),
+            (HardwareCodec::Hevc, 10) => (Codec::Hevc, "main10"),
+            (HardwareCodec::Hevc, _) => (Codec::Hevc, "main"),
+            (HardwareCodec::Av1, _) => return Err(HardwareRefusal::Declined("the video helper protocol has no AV1".into())),
+        };
         if adapter.provider.is_none() && r.bit_depth != 8 {
             return Err(HardwareRefusal::Declined("the unpinned example helper is 8-bit only".into()));
         }
@@ -255,11 +327,6 @@ impl VideoHelperEncoder {
             if (adapter.provider.is_some() && adapter.provider != api) || (self.vt_quality_permille.is_some() && api != Some(VideoProvider::VideoToolbox)) {
                 continue;
             }
-            let (codec, profile) = match r.codec {
-                HardwareCodec::H264 => (Codec::H264, "high"),
-                HardwareCodec::Hevc if r.bit_depth == 10 => (Codec::Hevc, "main10"),
-                HardwareCodec::Hevc => (Codec::Hevc, "main"),
-            };
             let params = EncodeParams {
                 device: device.id,
                 codec,
@@ -378,7 +445,7 @@ impl HardwareJob for Job<'_> {
     }
 }
 
-/// [`FileExporter`] with H.264 and HEVC through `hardware` where it takes the whole request.
+/// [`FileExporter`] with H.264, HEVC and AV1 through `hardware` where it takes the whole request.
 pub struct HardwareExporter {
     files: FileExporter,
     hardware: VideoHelperEncoder,

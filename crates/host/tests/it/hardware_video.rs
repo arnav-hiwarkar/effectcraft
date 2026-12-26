@@ -754,3 +754,26 @@ fn no_room_for_the_exchange_file_gives_the_software_movie() {
         assert!(std::fs::read(&path).expect("the movie") == want);
     });
 }
+
+/// A program that is not the encoder, or not the pinned one, is found out before the first frame.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unusable_software_encoder_leaves_the_built_in_one_to_make_the_movie() {
+    let tools = tempfile::tempdir().expect("a folder");
+    let program = tools.path().join("SvtAv1EncApp");
+    std::fs::copy("/bin/true", &program).expect("a program that encodes nothing");
+    let om = module(OutputFormat::Av1);
+    let unpinned = format!("svt-av1={}", program.display());
+    let pinned = format!("svt-av1@sha256:{}={}", "00".repeat(32), program.display());
+    let missing = format!("aom-av1={}", tools.path().join("aomenc").display());
+    for (specs, why) in [(vec![&unpinned], "its trial failed"), (vec![&pinned], "pin mismatch"), (vec![&missing, &unpinned], "libaom")] {
+        let (dir, path) = earlier();
+        let want = software(&om, dir.path());
+        let adapters = specs.iter().map(|s| s.parse::<VideoAdapter>().expect("an adapter")).collect();
+        let encoder = VideoHelperEncoder::from_adapters(adapters).expect("adapters");
+        let r = export(&HardwareExporter::new(encoder), &om, &path, None, &mut |_| true).expect("the built-in encoder");
+        let encoder = r.timing.expect("timing").encoder;
+        assert!(encoder.contains("hardware encoding was not used") && encoder.contains(why), "{encoder}");
+        assert!(std::fs::read(&path).expect("the movie") == want, "{why}: not the built-in encoder's movie");
+    }
+}

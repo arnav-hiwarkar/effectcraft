@@ -30,6 +30,7 @@ fn select<'a>(points: &'a [Point], r: &HardwareRequest) -> Result<&'a Point, Har
     let codec = match r.codec {
         HardwareCodec::H264 => Codec::H264,
         HardwareCodec::Hevc => Codec::Hevc,
+        HardwareCodec::Av1 => return Err(HardwareRefusal::Declined("VT rate v1 has no AV1".into())),
     };
     let mut candidates = points.iter().filter(|p| {
         p.project_quality == r.quality && p.bit_depth == r.bit_depth && p.frames.is_none_or(|n| n == r.frames) && p.codec == codec && p.width == r.width && p.height == r.height && p.rate == r.rate && p.keyint == r.keyint && p.fallback_kbps == r.bitrate_kbps

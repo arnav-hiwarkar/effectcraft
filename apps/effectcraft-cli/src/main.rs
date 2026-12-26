@@ -140,9 +140,12 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            a relative --out is relative to the working directory
                                            --allow-missing: render an item whose footage is missing or unreadable
                                            anyway (it fails with exit 1 otherwise)
-                                           --video-helper: run trusted executables in order for one H.264 or HEVC
-                                           output (up to five). vt uses the separate macOS prototype. nvenc, amf,
-                                           qsv and vaapi need external video protocol adapters. Software fallback
+                                           --video-helper: run trusted executables in order for one H.264, HEVC or
+                                           AV1 output (up to five). vt uses the separate macOS prototype. nvenc, amf,
+                                           qsv and vaapi need external video protocol adapters. On Linux, svt-av1,
+                                           aom-av1 (AV1) and kvazaar (HEVC) run an installed SvtAv1EncApp, aomenc
+                                           or kvazaar at the --bitrate, 8-bit; add @sha256:HEX to the name to pin
+                                           the program. Their speed and quality are unmeasured. Software fallback
                                            is possible only before input. Check timing.encoder for the actual choice.
                                            Add -intent to the API name (e.g. vt-intent) to try an uncalibrated
                                            HEVC quality mapping or a guarded bitrate. A video size miss over
@@ -1096,8 +1099,8 @@ fn video_helpers(args: &Args, s: &mut Session) -> Result<(), Failure> {
         Some(f) => OutputFormat::from_name(f),
         None => args.opt("--out").and_then(OutputFormat::from_path),
     };
-    if !matches!(format, Some(OutputFormat::H264 | OutputFormat::Hevc)) {
-        return usage_err("--video-helper requires H.264 or HEVC output");
+    if !matches!(format, Some(OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1)) {
+        return usage_err("--video-helper requires H.264, HEVC or AV1 output");
     }
     // Refuse settings the general queue parser would clamp or ignore.
     if args.opt("--bitrate").is_some_and(|s| !matches!(s.parse::<u32>(), Ok(50..=500_000))) {

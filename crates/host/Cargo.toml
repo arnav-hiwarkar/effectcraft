@@ -26,6 +26,11 @@ effectcraft-plugin = { workspace = true, features = ["wasm"] }
 # External effect helpers: separate processes, so their native code can't take the app down.
 effectcraft-helper-host = { workspace = true }
 
+# Runs encoder programs the operator installed and named. Outside the workspace, like the other helpers.
+[target.'cfg(target_os = "linux")'.dependencies]
+effectcraft-software = { path = "../../helpers/software" }
+sha2 = "0.10"
+
 [dev-dependencies]
 serde_json = { workspace = true }
 tempfile = { workspace = true }
