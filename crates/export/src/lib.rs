@@ -519,6 +519,9 @@ async fn export_with(cx: &Cx<'_>, progress: &mut dyn FnMut(&Progress) -> bool, t
     let comp = cx.comp().ok_or(ExportError::NoComp)?;
     let plan = ExportPlan::resolve(comp, cx.settings, cx.output, cx.project.settings.bit_depth);
     plan.validate_channels()?;
+    if let Some(host) = cx.job.expr {
+        cx.planned_expr.get_or_init(|| plan.expression_graph(&cx.project, cx.job.comp, host));
+    }
     let total = plan.frames();
     let mut st = State { t0, total, done: 0, progress, vector_failure: &cx.vector_failure };
     st.advance(0)?;

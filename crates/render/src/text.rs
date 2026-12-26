@@ -1404,8 +1404,13 @@ pub fn render(ctx: &EvalCtx, layer: &Layer, s: f64) -> Buf {
 /// [`render`], only the part of the layer inside `clip` (layer space; the part the output shows,
 /// see `Renderer::raster_clip`).
 pub fn render_in(ctx: &EvalCtx, layer: &Layer, s: f64, clip: Option<kurbo::Rect>) -> Buf {
-    let empty = || Buf { img: Image::new(1, 1), offset: [0.0; 2], scale: s };
-    let Some(geom) = text_geom(ctx, layer) else { return empty() };
+    prepare_in(ctx, layer, s, clip).render()
+}
+
+pub(crate) fn prepare_in(ctx: &EvalCtx, layer: &Layer, s: f64, clip: Option<kurbo::Rect>) -> crate::layers::content::Plan<TextGeom> {
+    use crate::layers::content::Plan;
+
+    let Some(geom) = text_geom(ctx, layer) else { return Plan::empty(s) };
     let mut bounds: Option<kurbo::Rect> = None;
     for g in &geom.glyphs {
         if let Some(b) = effectcraft_path::bounds(&[g.path()]) {
@@ -1415,13 +1420,32 @@ pub fn render_in(ctx: &EvalCtx, layer: &Layer, s: f64, clip: Option<kurbo::Rect>
             bounds = Some(bounds.map_or(b, |a| a.union(b)));
         }
     }
-    let Some(b) = bounds else { return empty() };
+    let Some(b) = bounds else { return Plan::empty(s) };
     let b = b.intersect(kurbo::Rect::new(-20000.0, -20000.0, 20000.0, 20000.0));
-    let Some((w, h, offset)) = raster_window(b, s, clip) else { return empty() };
-    let mut img = Image::new(w, h);
-    let base = Mat3::translate(vec2(offset[0], offset[1])) * Mat3::scale(vec2(s, s));
-    draw_glyphs(&geom, &mut img, &base, s, None);
-    Buf { img, offset, scale: s }
+    let Some(window) = raster_window(b, s, clip) else { return Plan::empty(s) };
+    Plan::new(geom, window, s)
+}
+
+impl crate::layers::content::Artwork for TextGeom {
+    fn paint(self, [w, h]: [u32; 2], offset: [f64; 2], s: f64) -> Image {
+        let mut img = Image::new(w, h);
+        let base = Mat3::translate(vec2(offset[0], offset[1])) * Mat3::scale(vec2(s, s));
+        draw_glyphs(&self, &mut img, &base, s, None);
+        img
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        use std::mem::size_of_val;
+
+        // Styled documents may own further per-run fonts and axes.
+        if !self.doc.runs.is_empty() || !self.doc.variations.is_empty() {
+            return usize::MAX;
+        }
+        let doc = &self.doc;
+        let bytes = size_of::<Self>() + doc.text.capacity() + doc.font.capacity() + doc.style.capacity() + size_of_val(doc.paragraphs.as_slice());
+        let bytes = bytes.saturating_add(self.glyphs.capacity().saturating_mul(size_of::<PlacedGlyph>()));
+        self.glyphs.iter().fold(bytes, |n, g| n.saturating_add(size_of_val(g.local.elements())))
+    }
 }
 
 /// Per-character 3D: each character as its own plane — (buffer in character space, character

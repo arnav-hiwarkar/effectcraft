@@ -8,6 +8,9 @@ use effectcraft_raster::Sampling;
 
 use crate::context::{Enc, GpuImage, Params};
 
+mod shutter;
+pub(crate) use shutter::blend as blend_shutter;
+
 /// Index of a blend mode in `BlendMode::ALL` (the kernels' mode numbers).
 pub fn mode_id(m: BlendMode) -> u32 {
     BlendMode::ALL.iter().position(|x| *x == m).unwrap_or(0) as u32
@@ -130,8 +133,15 @@ pub(crate) fn warp_plan(dst: (u32, u32), src: (u32, u32), m: &Mat3, opts: WarpOp
 /// `Image::blend_from`: blend `src` (same size) onto `dst`, clamping and quantising the result
 /// to `levels` when set (see [`warp_q`]).
 pub fn blend_full(e: &mut Enc, dst: &GpuImage, src: &GpuImage, mode: BlendMode, opacity: f32, seed: u32, levels: Option<f32>) -> GpuImage {
+    blend_at(e, dst, (src, [0, 0]), mode, opacity, seed, levels)
+}
+
+fn blend_at(e: &mut Enc, dst: &GpuImage, (src, origin): (&GpuImage, [u32; 2]), mode: BlendMode, opacity: f32, seed: u32, levels: Option<f32>) -> GpuImage {
     let mut p = Params::default();
     p.u[0] = [mode_id(mode), 0, seed, 0];
+    if (src.width, src.height) != (dst.width, dst.height) {
+        p.u[1] = [origin[0], origin[1], src.width, src.height];
+    }
     p.f[0] = [opacity, levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v), 0.0];
     let mut out = e.scratch(dst.width, dst.height);
     e.pixels("blend_full", &p, src, Some(dst), &out, None);

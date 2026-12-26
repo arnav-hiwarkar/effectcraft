@@ -80,6 +80,7 @@ macro_rules! note {
     }};
 }
 
+mod deadline;
 #[cfg(unix)]
 mod warm;
 
@@ -128,6 +129,7 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
   render [--comp C] --out FILE [--format F] [--start S] [--end S] [--work-area] [--fps N]
          [--resolution full|half|third|quarter|K] [--quality best|draft] [--channels rgb|rgba|alpha] [--still-depth 8|16]
          [--video-helper API=ABSOLUTE_PATH]... [--vt-quality-permille 1..1000]
+         [--deadline-ms N --proxy-out FILE ... [--proxy-half-rate] [--proxy-estimate-ms N] [--delivery-estimate-ms N]]
          [--jpeg-quality N] [--bitrate KBPS] [--prores PROFILE] [--audio auto|on|off]
          [--profile main|main10] [--level auto|4.1] [--rate-control bitrate|quality] [--video-quality N]
          [--keyint FRAMES] [--webm-codec vp9|av1] [--audio-bitrate KBPS] [--opus-app audio|voice]
@@ -140,6 +142,10 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            --exr-depth (default float): OpenEXR,
                                            --still-depth (default 8): PNG, JPEG XL and TIFF)
                                            a relative --out is relative to the working directory
+                                           --deadline-ms: cooperative export budget from first worker poll. Give 1-4 fresh
+                                           --proxy-out paths in increasing size (two = quarter, half). Fresh --out required.
+                                           --proxy-half-rate drops odd pictures on the first proxy only. Estimates are
+                                           optional positive floors. Preview-only exits 1. Inspect --json deadline.
                                            --allow-missing: render an item whose footage is missing or unreadable
                                            anyway (it fails with exit 1 otherwise)
                                            --video-helper: run trusted executables in order for one H.264, HEVC or
@@ -169,6 +175,11 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            5% aborts publication. This does not establish equal image quality.
                                            For HEVC quality, nvenc-cqp, amf-cqp, qsv-cqp and vaapi-cqp try fixed
                                            luma QP with probe and movie slice checks and the same 5% size guard.
+                                           nvenc-auto uses composition metadata to try temporal AQ and up to three
+                                           lookahead frames for bitrate jobs. Requires VBR, no B frames, keyint >= 7
+                                           and no manual NVENC trial. Quality and speed are unmeasured.
+                                           nvenc-cq tries HEVC target quality under a peak bitrate with the same
+                                           size guard. Probe size changes do not certify visual quality.
                                            ROI is off. Native driver settings remain unverified.
                                            --vt-quality-permille: try only vt at this point, keeping the original
                                            bitrate for software fallback. No other helper uses this quality scale.
@@ -181,7 +192,18 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            suffixes. VBR needs a bitrate. CQP needs HEVC quality. Both keep
                                            the 5% guard and require a live probe. Insert clone- before the
                                            preset (qsv-clone-lp7-cqp or amf-clone-speed-vbr) to send one
-                                           black frame for preroll. See docs/tessera/amf-qsv.md.
+                                           black frame for preroll. For HEVC CQP, hold- before the preset
+                                           (qsv-hold-lp7-cqp or amf-hold-speed-cqp) enables encoded replay
+                                           of repeated surfaces. For VBR, qsv-b1-lp7-vbr or amf-b1-speed-vbr
+                                           requests one B picture and checks the live reordered probe.
+                                           See docs/tessera/amf-qsv.md.
+                                           On Linux, vaapi-surface-lp4-vbr or vaapi-surface-std4-cqp
+                                           repeats one uploaded probe surface. Intel levels 1..7, no B
+                                           frames. VBR needs bitrate and CQP needs HEVC quality. See
+                                           docs/tessera/intel-low-power.md.
+                                           Linux vaapi-hold-probe requests one movie upload for a static
+                                           CPU picture over 2..600 bitrate frames. No B frames. A changed
+                                           submission ends the export. See docs/tessera/hardware.md.
                                            --disk-cache: keep rendered layers and encoded frames in DIR, so
                                            the next render can reuse unchanged pictures. Bitrate-controlled
                                            video (including H.264) is reused only as a complete stream.
@@ -254,6 +276,10 @@ const VALUED: &[&str] = &[
     "--args-file",
     "--commands",
     // render
+    "--deadline-ms",
+    "--proxy-out",
+    "--proxy-estimate-ms",
+    "--delivery-estimate-ms",
     "--template",
     "--values",
     "--format",
@@ -312,6 +338,7 @@ const FLAGS: &[&str] = &[
     "--keep-going",
     "--progress",
     "--peak-rss",
+    "--proxy-half-rate",
     "--allow-missing-effects",
 ];
 
@@ -428,8 +455,8 @@ pub(crate) fn main() {
             Ok(()) if !stdout_broken() => return,
             Ok(()) => std::process::exit(1),
             Err(Failure::Usage(e)) => fail_usage(&e),
-            Err(Failure::Error(e)) => {
-                note!("effectcraft-cli render: {}", diagnostic(e, true));
+            Err(error) => {
+                note!("effectcraft-cli render: {}", diagnostic(error.message(), true));
                 std::process::exit(1);
             }
         }
@@ -448,8 +475,13 @@ pub(crate) fn main() {
         Ok(()) if stdout_broken() => std::process::exit(1),
         Ok(()) => {}
         Err(Failure::Usage(e)) => fail_usage(&diagnostic(e, progress)),
-        Err(Failure::Error(e)) => {
-            let mut response = json!({"error": e});
+        Err(error) => {
+            let mut response = match &error {
+                Failure::Deadline(_, receipt) => json!({"deadline": receipt}),
+                _ => json!({}),
+            };
+            let e = error.message();
+            response["error"] = json!(e);
             memory::on_error(&mut response, &args);
             if json_out {
                 say!("{response}");
@@ -470,12 +502,13 @@ fn fail_usage(e: &str) -> ! {
 enum Failure {
     Usage(String),
     Error(String),
+    Deadline(String, Value),
 }
 impl Failure {
     /// The message, without the usage hint.
     fn message(self) -> String {
         match self {
-            Failure::Usage(m) | Failure::Error(m) => m,
+            Failure::Usage(m) | Failure::Error(m) | Failure::Deadline(m, _) => m,
         }
     }
 }
@@ -771,6 +804,7 @@ fn run(cmd: &str, args: &Args, json_out: bool) -> Result<(), Failure> {
         return usage_err("video helpers require a single headless render with --out");
     }
     template::validate(cmd, args)?;
+    deadline::validate(cmd, args)?;
     match cmd {
         "render" => render(args, json_out)?,
         "bench" => bench_cmd(args)?,
@@ -1184,7 +1218,7 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
 /// Return only after drain and final queue status. A private worker also observes
 /// its parent's pipe closing while the normal render loop owns the session.
 fn render_job(args: &Args, disconnected: Option<&AtomicBool>) -> Result<Value, Failure> {
-    use effectcraft_engine::project::render_queue::{OutputFormat, RenderStatus};
+    use effectcraft_engine::project::render_queue::OutputFormat;
     let progress = piped_progress(args);
     if args.opt("--bridge").is_some() {
         return usage_err("render runs headless; use `exec renderQueue.add` / `renderQueue.render` with --bridge");
@@ -1302,6 +1336,7 @@ fn render_job(args: &Args, disconnected: Option<&AtomicBool>) -> Result<Value, F
     refuse_missing_effects(&s, args)?;
     let attempted: std::collections::HashSet<u64> = s.project.render_queue.iter().filter(|i| i.is_queued()).map(|i| i.id).collect();
     memory::admit(&s, args)?;
+    let exporter = deadline::install(args, &mut s)?;
     let started = std::time::Instant::now();
     s.execute("renderQueue.render", json!({"wait": false, "allowMissing": args.flag("--allow-missing")})).map_err(err)?;
     let total = wait_for_render(&mut s, &attempted, progress, started, disconnected);
@@ -1309,6 +1344,19 @@ fn render_job(args: &Args, disconnected: Option<&AtomicBool>) -> Result<Value, F
         // (what is still queued would be lost with the process)
         cache.flush();
     }
+    let result = render_receipt(&s, args, &attempted, progress, started, total);
+    deadline::attach(result, exporter.as_deref())
+}
+
+fn render_receipt(
+    s: &Session,
+    args: &Args,
+    attempted: &std::collections::HashSet<u64>,
+    progress: bool,
+    started: std::time::Instant,
+    total: Option<u64>,
+) -> Result<Value, Failure> {
+    use effectcraft_engine::project::render_queue::RenderStatus;
     let mut results = vec![];
     let mut failed = vec![];
     for it in s.project.render_queue.iter().filter(|i| attempted.contains(&i.id)) {

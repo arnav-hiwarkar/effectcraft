@@ -208,7 +208,7 @@ pub(crate) fn admit(job: &crate::Cx<'_>, comp: &Comp, total: u64) -> Window<'sta
     // Only the private idle writer can have both a sink and a Kept
     // stream. Its foreground reader retains ordinary mux boundaries.
     #[cfg(not(target_arch = "wasm32"))]
-    let requested = if job.sink.is_some() && job.kept.is_some() {
+    let requested = if job.sink.is_some() && job.kept.get().is_some() {
         crate::speculate::render_window(job.settings.output_size(comp), total, requested)
     } else {
         requested

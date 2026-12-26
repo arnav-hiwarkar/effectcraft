@@ -1916,3 +1916,57 @@ fn guarded_export_requires_a_baseline_and_preserves_the_destination_on_refusal()
     assert_eq!(std::fs::read(&out).unwrap(), original);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn deadline_reports_a_usable_proxy_on_failure_and_reserves_success_for_delivery() {
+    let dir = tmp("deadline-output");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let project = dir.join("source.ecproj");
+    let project = project.to_str().unwrap();
+    ok_json(&[
+        "run",
+        "comp.new",
+        r#"{"name":"Card","width":128,"height":96,"duration":1,"frameRate":10}"#,
+        "layer.newSolid",
+        r#"{"width":32,"height":32}"#,
+        "--empty",
+        "--save-as",
+        project,
+    ]);
+    for (stem, estimate, expect_delivery) in [("short", "1200000", false), ("long", "1", true)] {
+        let proxy = dir.join(format!("{stem}-proxy.mov"));
+        let target = dir.join(format!("{stem}.mov"));
+        let out = bin()
+            .args(["render", "--project", project, "--format", "uncompressed", "--fps", "10", "--proxy-half-rate", "--deadline-ms", "600000"])
+            .args(["--delivery-estimate-ms", estimate, "--out"])
+            .arg(&target)
+            .arg("--proxy-out")
+            .arg(&proxy)
+            .args(["--json", "--progress"])
+            .output()
+            .unwrap();
+        let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let deadline = &receipt["deadline"];
+        assert_eq!(out.status.success(), expect_delivery, "{receipt}");
+        assert_eq!(deadline["deliveryFulfilled"], expect_delivery);
+        assert!(proxy.is_file());
+        assert_eq!(target.exists(), expect_delivery);
+        let best = if expect_delivery { &target } else { &proxy };
+        assert_eq!(deadline["availableBeforeDeadline"], best.to_str().unwrap());
+        let published = deadline["publications"].as_array().unwrap();
+        assert_eq!(published[0]["path"], proxy.to_str().unwrap());
+        assert_eq!(published[0]["halfRate"], true);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(stderr.lines().filter(|s| s.starts_with("published ")).count(), published.len());
+        if expect_delivery {
+            assert_eq!(published[0]["frames"].as_u64().unwrap() * 2, published.last().unwrap()["frames"].as_u64().unwrap());
+            assert_eq!(published.last().unwrap()["proxy"], false);
+        } else {
+            assert!(receipt["error"].is_string());
+            assert_eq!(deadline["status"], "notAdmitted");
+            assert!(!stderr.lines().any(|s| s.starts_with("progress 10 10 ")));
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
