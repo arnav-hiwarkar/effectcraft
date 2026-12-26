@@ -19,7 +19,7 @@ the display slot of sample i is
 
 Require an exact division, the sync picture at slot zero, and N distinct
 slots in [0, N). The input counts used to interleave audio cannot decrease,
-precede the sample count or exceed N. Ordinary closed groups stay in coded
+precede the sample count, omit the displayed input or exceed N. Ordinary closed groups stay in coded
 order, including both streams of an alpha pair. Validate indexed headers
 before writing the first sample. Each directly delivered packet must still
 match that index. A late failure aborts the staged export.

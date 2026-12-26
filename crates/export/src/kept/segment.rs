@@ -68,7 +68,9 @@ impl Order {
         if moved % clock.step != 0 {
             return false;
         }
-        let place = usize::try_from(i as i64 + moved / clock.step).ok().and_then(|at| seen.get_mut(at));
+        // A future reference picture can be coded early, but cannot be
+        // emitted before its input has reached the encoder.
+        let place = usize::try_from(i as i64 + moved / clock.step).ok().filter(|&at| at < after).and_then(|at| seen.get_mut(at));
         place.is_some_and(|seen| !std::mem::replace(seen, true))
     }
 }
@@ -216,6 +218,12 @@ mod tests {
         let mut order = Order::new(Some(TrackClock { step: 1, delay: 1 }), 3).unwrap();
         assert!(order.takes(0, 1, 3));
         assert!(!order.takes(1, 1, 2));
+
+        let mut order = Order::new(Some(TrackClock { step: 1, delay: 1 }), 4).unwrap();
+        assert!(order.takes(0, 1, 1));
+        // The second coded picture occupies display slot three, but only
+        // three pictures have been submitted. Its input is still missing.
+        assert!(!order.takes(1, 3, 3));
     }
 
     // Original synthetic packets exercise the cache and mux boundary only.
