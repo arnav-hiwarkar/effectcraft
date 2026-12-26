@@ -44,6 +44,7 @@ mod deep;
 mod egraph;
 mod encode;
 pub mod exr_out;
+mod forecast;
 pub mod frontier;
 mod gop;
 pub mod grain;
@@ -101,6 +102,7 @@ use effectcraft_render::{ExprHost, FootageSource};
 
 pub use effectcraft_project::render_queue;
 pub use effectcraft_project::render_queue::StorageQuota;
+pub use encode::fragment::{FragmentStream, FragmentedMp4, ResumingStream};
 pub use hardware::{HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo, HevcOrder, SharedI420, av1_sample_is_key};
 pub use intermediate::ProResIntermediate;
 pub use out::{Sink, SinkBudget};
@@ -168,6 +170,9 @@ pub struct Job<'a> {
 /// Job options beyond the Render Settings and Output Module.
 #[derive(Default)]
 pub struct JobOptions<'a> {
+    /// Opt in to bounded, forward-only video MP4 fragments with optional
+    /// early delivery. The default remains a progressive, seekable movie.
+    pub fragmented_mp4: Option<FragmentedMp4<'a>>,
     /// Stop when neither the continuous vector nor its fallback produced a frame, or a
     /// required movie (footage or proxy) could not be opened or decoded.
     pub strict_footage: bool,
@@ -353,8 +358,10 @@ pub fn export_spliced(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool
 /// As [`export_continuous_async`], but each keyframe interval of an H.264 or rate-controlled
 /// AV1 MP4 is encoded alone, at the movie's bitrate. After an edit the other groups are
 /// taken from the cache and the file is still the one a new export writes. A group cannot spend
-/// what a quieter one saved, so quality and size differ from a continuous encode. Other
-/// outputs are made as by [`export_continuous_async`].
+/// what a quieter one saved, so quality and size differ from a continuous encode.
+/// Native H.264 Auto can instead measure a bounded set of recurring graphics
+/// groups and reuse their packets privately. The timed choice can change across runs.
+/// Other outputs are made as by [`export_continuous_async`].
 pub async fn export_even_groups_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
     export_with_policy(job, progress, kept::RateReuse::Whole, true, None, |_| {}).await
 }
@@ -464,7 +471,17 @@ async fn export_with_setup(
     if cancelled {
         return r;
     }
-    let timing = r.as_ref().ok().map(|rep| cx.timing(wall, rep.frames));
+    let timing = r.as_mut().ok().map(|rep| {
+        let mut timing = cx.timing(wall, rep.frames);
+        timing.movie = rep.timing.movie.take();
+        if timing.frames > 0
+            && timing.reused_frames == timing.frames
+            && let Some(movie) = &mut timing.movie
+        {
+            movie.choice = render_queue::EncoderChoice::CachedVideo;
+        }
+        timing
+    });
     if let Some(t) = &timing {
         log::info!(target: "effectcraft_export", "{}: {}", cx.job.options.label, t.summary());
     }
@@ -522,7 +539,9 @@ async fn export_with(cx: &Cx<'_>, progress: &mut dyn FnMut(&Progress) -> bool, t
         cx.planned_expr.get_or_init(|| plan.expression_graph(&cx.project, cx.job.comp, host));
     }
     let total = plan.frames();
-    let mut st = State { t0, total, done: 0, progress, vector_failure: &cx.vector_failure };
+    encode::fragment::validate(cx.job, total)?;
+    let movie = cx.output.format.is_movie().then(|| forecast::Movie::new(cx, comp));
+    let mut st = State { t0, total, done: 0, progress, vector_failure: &cx.vector_failure, movie };
     st.advance(0)?;
     let (w, h) = plan.coded_size();
     hardware::note_format(cx);
@@ -539,6 +558,7 @@ async fn export_with(cx: &Cx<'_>, progress: &mut dyn FnMut(&Progress) -> bool, t
         Writer::Sequence => sequence(cx, comp, w, h, &mut st).await?,
     };
     report.seconds = t0.elapsed().as_secs_f64();
+    report.timing.movie = st.movie.map(|movie| movie.finish(cx.passed_through.get().is_some()));
     report.frames = total;
     (report.width, report.height) = (w, h);
     Ok(report)
@@ -558,6 +578,7 @@ fn check_vector_draw(failure: &std::sync::OnceLock<String>) -> Result<()> {
 }
 
 pub(crate) struct State<'p> {
+    movie: Option<forecast::Movie>,
     vector_failure: &'p std::sync::OnceLock<String>,
     t0: Instant,
     total: u64,
@@ -576,7 +597,13 @@ impl State<'_> {
         peak::enforce()?;
         self.done += n;
         let p = self.snapshot();
-        if (self.progress)(&p) { Ok(()) } else { Err(ExportError::Cancelled) }
+        if !(self.progress)(&p) {
+            return Err(ExportError::Cancelled);
+        }
+        if let Some(movie) = self.movie.as_mut().filter(|movie| movie.observing()) {
+            movie.observe(&p, self.t0.elapsed().as_secs_f64());
+        }
+        Ok(())
     }
 }
 
@@ -663,8 +690,8 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                     Some(cx.write_frame(&place, data))
                 };
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Some(files) = replay.batch(stream, &ks, &earlier) {
-                    return ks.par_iter().zip(files.into_par_iter()).map(|(&k, data)| write(k, data)).collect();
+                if let Some(files) = replay.batch(stream, &ks, &earlier, &recent) {
+                    return ks.par_iter().zip(files.into_par_iter()).map(|(&k, data)| write(k, data?)).collect();
                 }
                 let mut pending = ks.as_slice();
                 let mut results = Vec::with_capacity(ks.len());

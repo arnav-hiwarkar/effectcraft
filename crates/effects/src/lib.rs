@@ -370,6 +370,28 @@ impl Buf {
             self.grow_left_top(l, t);
         }
     }
+    /// Drop transparent margins, when that saves a quarter of the pixels or more. What is left keeps
+    /// its place and its pixel-grid phase (see [`Buf::align`]), with transparent pixels around the
+    /// picture except where the buffer ended: it resamples and blurs as before.
+    pub fn trim(&mut self) {
+        let (w, h) = (self.img.width, self.img.height);
+        let [x0, y0, x1, y1] = drawn_rect(&self.img);
+        let from = |v: u32| v.saturating_sub(2) / GRID_ALIGN * GRID_ALIGN;
+        let to = |v: u32, end: u32| v.saturating_add(2).div_ceil(GRID_ALIGN).saturating_mul(GRID_ALIGN).min(end);
+        let (x0, y0, x1, y1) = (from(x0), from(y0), to(x1, w), to(y1, h));
+        let area = self.img.data.len();
+        let (nw, nh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+        if nw == 0 || nh == 0 || nw as usize * nh as usize > area - area / 4 {
+            return;
+        }
+        let mut data = Vec::with_capacity(nw as usize * nh as usize);
+        for row in self.img.data.chunks_exact(w as usize).take(y1 as usize).skip(y0 as usize) {
+            data.extend_from_slice(&row[x0 as usize..x1 as usize]);
+        }
+        self.img = Image { width: nw, height: nh, data };
+        self.offset[0] -= f64::from(x0);
+        self.offset[1] -= f64::from(y0);
+    }
     /// Grow by `pad` transparent pixels on every side, within [`pad_within_budget`] and as
     /// clamped by [`Image::effective_pad`].
     pub fn pad(&mut self, pad: u32) {
@@ -381,6 +403,25 @@ impl Buf {
         self.offset[0] += eff as f64;
         self.offset[1] += eff as f64;
     }
+}
+
+/// The rectangle `[x0, y0, x1, y1]` outside which every channel of `img` is zero (NaN is not). An
+/// opaque picture is known by its edges.
+fn drawn_rect(img: &Image) -> [u32; 4] {
+    let w = img.width.max(1) as usize;
+    let drawn = |p: &effectcraft_raster::Px| p.iter().any(|v| *v != 0.0);
+    let mut rows = img.data.chunks_exact(w);
+    let Some(top) = rows.position(|row| row.iter().any(drawn)) else { return [0; 4] };
+    let bottom = rows.rposition(|row| row.iter().any(drawn)).map_or(top + 1, |last| top + last + 2);
+    let (mut left, mut right) = (w, 0);
+    for row in img.data.chunks_exact(w).take(bottom).skip(top) {
+        left = row[..left].iter().position(drawn).unwrap_or(left);
+        right += row[right..].iter().rposition(drawn).map_or(0, |last| last + 1);
+        if left == 0 && right == w {
+            break;
+        }
+    }
+    [left, top, right, bottom].map(|v| v as u32)
 }
 
 /// The most pixels a `w` × `h` effect buffer may grow to: 16 Mpx (256 MiB of f32 RGBA) or four
