@@ -273,7 +273,8 @@ impl<'a> Renderer<'a> {
         (outer, t.unwrap_or(ctx.time + shift))
     }
 
-    /// Placement at `dt` seconds into the shutter, including any blurred enclosing precomps.
+    /// [`Self::window_matrix`] for the motion-blur sub-sample `dt` seconds into the shutter: the
+    /// layer moves if it is motion blurred, the collapsed precomps above it if theirs are.
     fn window_matrix_at(&self, ctx: &EvalCtx, layer: &Layer, window: SourceWindow, dt: f64) -> Mat3 {
         if self.through_lost || self.links().next().is_none() {
             return self.window_matrix(&ctx.at(ctx.time + Tick::from_seconds_f64(dt)), layer, window);
@@ -486,11 +487,7 @@ impl<'a> Renderer<'a> {
     /// layer gets about one sample per output pixel its corners travel during the shutter,
     /// at least Samples Per Frame and at most the comp's Adaptive Sample Limit; a layer that
     /// does not move within the shutter is drawn once.
-    fn mb_samples(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf) -> usize {
-        self.window_samples(ctx, layer, SourceWindow::of(buf))
-    }
-
-    fn window_samples(&self, ctx: &EvalCtx, layer: &Layer, window: SourceWindow) -> usize {
+    fn mb_samples(&self, ctx: &EvalCtx, layer: &Layer, window: SourceWindow) -> usize {
         if self.paired_effect_source_for(ctx, layer).is_some() || !self.blurred(ctx, layer) {
             return 1;
         }
@@ -596,21 +593,42 @@ impl<'a> Renderer<'a> {
     /// How a processed layer buffer lands in the output: one buffer → output matrix, or one per
     /// motion-blur sub-sample (averaged), with the layer's sampling filter and dissolve seed.
     pub fn placement(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf) -> Placement {
-        self.placement_at(ctx, layer, buf, self.mb_samples(ctx, layer, buf))
+        self.window_placement(ctx, layer, SourceWindow::of(buf))
+    }
+
+    /// The same placement as drawing a plain solid, without allocating its
+    /// pixel buffer. This describes placement only, including every adaptive
+    /// shutter sample. Opacity, matte input and compositing remain separate.
+    pub fn plain_solid_placement(&self, ctx: &EvalCtx, layer: &Layer) -> Option<Placement> {
+        if !self.independent_2d(ctx, layer)
+            || layer.switches.adjustment
+            || layer.layer_styles().is_some()
+            || !layer.masks()?.children.is_empty()
+            || !layer.effects()?.children.is_empty()
+        {
+            return None;
+        }
+        let grid = self.solid_grid(layer)?;
+        let window = SourceWindow { size: [grid.width, grid.height], offset: [0.0; 2], scale: grid.scale };
+        Some(self.window_placement(ctx, layer, window))
+    }
+
+    fn window_placement(&self, ctx: &EvalCtx, layer: &Layer, window: SourceWindow) -> Placement {
+        self.placement_at(ctx, layer, window, self.mb_samples(ctx, layer, window))
     }
 
     /// Where each buffer of a styled layer lands, all at the same motion-blur sub-samples, so
     /// the whole stack can be composited one sub-sample at a time.
     pub fn styled_placement(&self, ctx: &EvalCtx, layer: &Layer, st: &StyledLayer) -> StyledPlacement {
         let bufs = std::iter::once(&st.content).chain(st.passes.iter().map(|(b, _)| b)).chain(std::iter::once(&st.body));
-        let samples = bufs.map(|b| self.mb_samples(ctx, layer, b)).max().unwrap_or(1);
-        let at = |b: &Buf| self.placement_at(ctx, layer, b, samples);
+        let samples = bufs.map(|b| self.mb_samples(ctx, layer, SourceWindow::of(b))).max().unwrap_or(1);
+        let at = |b: &Buf| self.placement_at(ctx, layer, SourceWindow::of(b), samples);
         StyledPlacement { content: at(&st.content), passes: st.passes.iter().map(|(b, _)| at(b)).collect(), body: at(&st.body), samples }
     }
 
-    fn placement_at(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, samples: usize) -> Placement {
+    fn placement_at(&self, ctx: &EvalCtx, layer: &Layer, window: SourceWindow, samples: usize) -> Placement {
         let (sampling, seed) = (self.sampling(layer), layer.id.0 as u32);
-        let matrices = self.placement_matrices(ctx, layer, SourceWindow::of(buf), samples).collect();
+        let matrices = self.placement_matrices(ctx, layer, window, samples).collect();
         Placement { matrices, sampling, seed }
     }
 
@@ -637,8 +655,8 @@ impl<'a> Renderer<'a> {
         let (scale, w, h) = super::pipeline::solid_size(solid.width, solid.height, self.opts.scale);
         let window = SourceWindow { size: [w, h], offset: [0.0; 2], scale };
         let other = ctx.at(other);
-        let samples = self.window_samples(ctx, layer, window);
-        if samples == 0 || samples != self.window_samples(&other, layer, window) {
+        let samples = self.mb_samples(ctx, layer, window);
+        if samples == 0 || samples != self.mb_samples(&other, layer, window) {
             return false;
         }
         let first = self.placement_matrices(ctx, layer, window, samples);
