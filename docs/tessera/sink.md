@@ -1,7 +1,8 @@
 # CPU movie output in row pairs
 
-The deferred compositor and geometry optimizations are opt-in on native CPU
-exports with `EFFECTCRAFT_TESSERA_SINK=1`. The common planar encoder input
+On native CPU exports, progressive 8-bpc RGB VP9 defaults to deferred rows
+without output crop or resize. Set `EFFECTCRAFT_TESSERA_SINK=0` for a baseline.
+Other outputs and geometry optimizations opt in with `EFFECTCRAFT_TESSERA_SINK=1`. The common planar encoder input
 also uses bounded row pairs independently of that switch when it receives
 a float image for opaque RGB output, including VP9 mean-colour chroma.
 Both are unmeasured.
@@ -124,7 +125,7 @@ conclusions about export time.
 
 ## Byte canvases and sparse coverage
 
-The later byte path shares the same opt-in switch. Settled CPU jobs can
+The byte path shares the same switch. Settled CPU jobs can
 finish fresh progressive draws directly when the 8-bpc canvas already has
 the even output geometry and transfer. Non-strict draws still render each
 request separately. Only strict jobs can use preview hits, held pictures

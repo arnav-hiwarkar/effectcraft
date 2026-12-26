@@ -837,6 +837,16 @@ impl<'a> Cx<'a> {
         for r in [crate::JobRenderer::Gpu, crate::JobRenderer::Cpu] {
             caches.of(r).set_gate(job.accel.and_then(|a| a.miss_gate()));
         }
+        // Opaque VP9 has its own mean-colour row kernel. Other formats
+        // retain their experimental policy. Selection, geometry and
+        // preview checks still happen on the actual draw.
+        let vp9_rows = job.output.format == OutputFormat::WebM
+            && job.output.webm_codec == effectcraft_project::render_queue::WebmVideoCodec::Vp9
+            && job.output.channels == Channels::Rgb
+            && project.settings.bit_depth == BitDepth::Bpc8
+            && job.settings.field_render == FieldRender::Off
+            && !job.output.crop.enabled
+            && !job.output.resize.enabled;
         let cx = Cx {
             sequence_overlap: Default::default(),
             sequence_repeats: Default::default(),
@@ -874,7 +884,7 @@ impl<'a> Cx<'a> {
             exact_holds: crate::switch::Exact::Holds.on(),
             gpu_planar_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_PLANAR_RESIZE").is_ok_and(|v| v == "1"),
             gpu_fused_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_FUSED_RESIZE").is_ok_and(|v| v == "1"),
-            cpu_sink: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_SINK").is_ok_and(|v| v == "1"),
+            cpu_sink: !cfg!(target_arch = "wasm32") && std::env::var_os("EFFECTCRAFT_TESSERA_SINK").map_or(vp9_rows, |v| v == "1"),
             frame_times,
             overflowed: Mutex::new(vec![]),
             written: Mutex::default(),
@@ -5882,6 +5892,11 @@ mod tests {
             options: crate::JobOptions { strict_footage: true, ..Default::default() },
             ..job
         };
+        let mut baseline = Cx::new(&web);
+        baseline.exact_holds = false;
+        baseline.sparse_tiles = false;
+        baseline.cpu_sink = false;
+        baseline.gop_holds.set(false).unwrap();
         let mut vp9 = Cx::new(&web);
         vp9.exact_holds = false;
         vp9.sparse_tiles = false;
@@ -5894,9 +5909,12 @@ mod tests {
         assert!(Arc::ptr_eq(left, right) && Arc::ptr_eq(right, same));
         assert_ne!(edit, same);
         for (k, held) in [(4, edit), (9, same)] {
-            let direct = wave(vec![k], false);
+            let direct = block_on(baseline.gop_frames(baseline.comp().unwrap(), vec![k], size, Input::Yuv420(mean), false));
+            let unshared = wave(vec![k], false);
+            let [Pixels::Yuv420(_, rows)] = unshared.as_slice() else { panic!("VP9 opt-out ignored") };
             let [Pixels::Yuv420(_, frame)] = direct.as_slice() else { panic!("unexpected VP9 reuse") };
             assert_eq!(held.as_ref(), frame);
+            assert_eq!(rows, frame);
         }
 
         // The ordinary generated-art path also sees A B A in one scheduler
