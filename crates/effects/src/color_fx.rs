@@ -4,6 +4,7 @@ use effectcraft_color::{hsl_to_rgb, luminance, rgb_to_hsl};
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 
+use crate::util::by_step;
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
 pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
@@ -95,7 +96,8 @@ fn brightness_contrast(ctx: &EffectCtx, mut b: Buf) -> Buf {
         let k = if ct >= 0.0 { 1.0 / (1.0 - ct * 0.99) } else { 1.0 + ct };
         b.img.map_straight(|c| c.map(|v| ((v + br - 0.5) * k + 0.5).max(0.0)));
     } else {
-        b.img.map_straight(|c| c.map(|v| bc_modern(v, br, ct)));
+        let map = by_step(&b.img, |v| bc_modern(v, br, ct));
+        b.img.map_straight(|c| c.map(&map));
     }
     b
 }
@@ -313,7 +315,8 @@ fn levels(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let ob = ctx.params.f("outBlack") as f32;
     let ow = ctx.params.f("outWhite") as f32;
     let clip = levels_clip(ctx);
-    b.img.map_straight(|c| c.map(|v| level(v, [ib, iw, g, ob, ow], clip)));
+    let map = by_step(&b.img, |v| level(v, [ib, iw, g, ob, ow], clip));
+    b.img.map_straight(|c| c.map(&map));
     let chans = levels_channel_settings(ctx);
     let ident = |l: &([f32; 5], (bool, bool))| l.0 == LEVELS_IDENTITY;
     if chans.iter().all(ident) {

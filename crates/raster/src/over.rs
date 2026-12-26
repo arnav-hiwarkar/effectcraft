@@ -166,6 +166,41 @@ fn quantize_part(row: &mut [Px], levels: f32) {
     }
 }
 
+/// Whether a pixel is kept as floats or in bytes, a row of a canvas gives and takes [`Px`].
+pub trait Stored: Copy + Send + Sync {
+    fn read(row: &[Self], to: &mut Vec<Px>);
+    /// Rounded to `levels`; bytes are always rounded to their own.
+    fn write(row: &mut [Self], px: &[Px], levels: Option<f32>);
+}
+
+impl Stored for Px {
+    fn read(row: &[Px], to: &mut Vec<Px>) {
+        to.extend_from_slice(row);
+    }
+    fn write(row: &mut [Px], px: &[Px], levels: Option<f32>) {
+        row.copy_from_slice(px);
+        if let Some(levels) = levels {
+            quantize_row(row, levels);
+        }
+    }
+}
+
+impl Stored for [u8; 4] {
+    fn read(row: &[[u8; 4]], to: &mut Vec<Px>) {
+        to.extend(row.iter().map(|p| expand_u8(*p)));
+    }
+    fn write(row: &mut [[u8; 4]], px: &[Px], _: Option<f32>) {
+        let (blocks, rest) = row.as_chunks_mut::<4>();
+        let (from, from_rest) = px.as_chunks::<4>();
+        for (to, p) in blocks.iter_mut().zip(from) {
+            Dot::put(to, &channels(p), &[1.0; 4], None);
+        }
+        for (to, p) in rest.iter_mut().zip(from_rest) {
+            *to = quantize_px_u8(*p);
+        }
+    }
+}
+
 /// (a NaN alpha is drawn)
 #[inline(always)]
 pub(crate) fn is_clear(p: &Px) -> bool {
