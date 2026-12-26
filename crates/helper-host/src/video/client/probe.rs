@@ -328,6 +328,15 @@ impl Opened {
         self.compact_mf(p, None)
     }
 
+    /// Identify the VAAPI transport after the caller has checked the
+    /// selected probe contract. Repeat support is negotiated separately.
+    pub fn probed_vaapi_surface(&self) -> bool {
+        self.hardware
+            && self.surface
+            && self.reorder == 0
+            && self.bridge.as_ref().is_some_and(|bridge| bridge.provider.eq_ignore_ascii_case("vaapi") && bridge.live_probe.is_some())
+    }
+
     /// Only use this after the held MF open has been confirmed. Surface
     /// repeats also need their own negotiated capability on the live job.
     pub fn held_mf_surface(&self) -> bool {
@@ -568,11 +577,18 @@ mod tests {
         };
         let mut opened = session(receipt.clone());
         assert!(opened.confirmed_held_vaapi(&p, 10, 120).is_some());
+        assert!(opened.probed_vaapi_surface());
         assert!(opened.confirmed_held_vaapi(&p, 8, 120).is_none());
         assert!(opened.confirmed_held_vaapi(&p, 10, 119).is_none());
         assert!(opened.confirmed_probe("VAAPI", &p, 10).is_none());
         opened.surface = false;
+        assert!(!opened.probed_vaapi_surface());
         assert!(opened.confirmed_held_vaapi(&p, 10, 120).is_none());
+        for (field, value) in [("provider", json!("qsv")), ("live_probe", json!(null))] {
+            let mut changed = receipt.clone();
+            changed[field] = value;
+            assert!(!session(changed).probed_vaapi_surface());
+        }
         for count in [json!(null), json!(0), json!(601), json!("120")] {
             let mut bad = receipt.clone();
             bad["requested_vaapi"]["hold_frames"] = count;
@@ -588,6 +604,7 @@ mod tests {
         ordinary["probe_inputs"] = json!(11);
         let ordinary = session(ordinary);
         assert!(ordinary.confirmed_probe("vaapi", &p, 10).is_some());
+        assert!(ordinary.probed_vaapi_surface());
         assert!(ordinary.confirmed_held_vaapi(&p, 10, 120).is_none());
     }
 

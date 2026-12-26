@@ -363,7 +363,8 @@ pub trait HardwareJob: Send {
         false
     }
     /// The provider negotiated immutable surface retention and can avoid
-    /// a second device upload even when equal bytes were rendered anew.
+    /// writing equal bytes to the exchange again. Device uploads depend
+    /// on the provider and its selected encoding mode.
     fn prefers_surface_reuse(&self) -> bool {
         false
     }

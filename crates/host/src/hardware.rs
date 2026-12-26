@@ -984,7 +984,8 @@ impl HardwareJob for Job<'_> {
         self.opened.surface
     }
     fn prefers_surface_reuse(&self) -> bool {
-        (self.video.is_some() || self.opened.held_mf_surface()) && self.opened.surface && self.helper.supports_surface_repeat(self.opened.job)
+        let vaapi = self.probe.is_some() && self.opened.probed_vaapi_surface();
+        (self.video.is_some() || self.opened.held_mf_surface() || vaapi) && self.opened.surface && self.helper.supports_surface_repeat(self.opened.job)
     }
     fn accepts_surface_changes(&self) -> bool {
         self.hold.is_none() && self.helper.supports_surface_patch(self.opened.job) && std::env::var("EFFECTCRAFT_AMF_QSV_PATCH").is_ok_and(|v| v == "1")

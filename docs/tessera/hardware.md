@@ -168,10 +168,17 @@ After the first real picture, the helper closes the encoder pipe. The
 of the last uploaded picture for the remaining movie frames. The host still
 submits each frame. Fresh NV12 and P010 LE surfaces must match the first
 picture byte for byte, including the low bits of each ten-bit sample. The
-comparison reads up to 64 KiB at a time. Planar submissions use a second
-packed picture. With `EFFECTCRAFT_RETAIN_SURFACE=1`, a valid reference to the
-same immutable surface also avoids the exchange write and comparison.
+comparison reads up to 64 KiB at a time. Planar submissions compare bounded
+blocks against the packed picture.
 A changed submission, wrong frame count or failed drain ends the export.
+
+When a live VAAPI probe confirms a zero-reorder surface session and the
+helper advertises repeats, Export reuses the previous packed input by
+default. The same immutable allocation or a complete match of live owned
+bytes in the same layout avoids the exchange write. Mapped surfaces need
+allocation identity. Set `EFFECTCRAFT_RETAIN_SURFACE=0` to force fresh
+submissions. Ordinary VAAPI probes can still write every frame to the
+encoder pipe even when they avoid exchange writes.
 
 For 120 UHD Main 10 frames the modeled raw movie pipe input falls from
 2,985,984,000 bytes to 24,883,200 bytes. Probe inputs are counted separately.
