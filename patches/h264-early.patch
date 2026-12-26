@@ -222,3 +222,139 @@ index 5fbe54b294d78519274445b5a9608509eb49484d..dbaaaf7cf3f22a2b74605f0f88b56025
                          if k < bs {
                              bs = k;
                              best = m;
+diff --git a/crates/video/src/h264/encode/lookahead.rs b/crates/video/src/h264/encode/lookahead.rs
+--- a/crates/video/src/h264/encode/lookahead.rs
++++ b/crates/video/src/h264/encode/lookahead.rs
+@@ -1,6 +1,6 @@
+ //! Cheap half-resolution analysis used for rate control, scene-cut detection and adaptive quantisation.
+
+-use crate::h264::encode::dsp::{block_var, sad, satd};
++use crate::h264::encode::dsp::{block_var, satd, search_sad};
+ use crate::h264::encode::picture::Frame;
+ use crate::h264::encode::pixel::Pixel;
+
+@@ -59,6 +59,36 @@
+     {
+         (0..rows).map(f).collect()
+     }
++}
++
++/// The lookahead scores distortion alone. Keep the first minimum, even
++/// when two equal positive SADs would give different final SATDs. A trial
++/// at or above the supplied limit may return a partial sum.
++#[inline]
++fn diamond(mut cost_at: impl FnMut(i32, i32, u32) -> u32) -> ((i32, i32), u32) {
++    let mut best = (0, 0);
++    let mut cost = cost_at(0, 0, u32::MAX);
++    if cost == 0 {
++        return (best, cost);
++    }
++    for _ in 0..8 {
++        let c = best;
++        for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-2, 0), (2, 0), (0, -2), (0, 2)] {
++            let mv = (c.0 + dx, c.1 + dy);
++            let trial = cost_at(mv.0, mv.1, cost);
++            if trial < cost {
++                if trial == 0 {
++                    return (mv, 0);
++                }
++                best = mv;
++                cost = trial;
++            }
++        }
++        if best == c {
++            break;
++        }
++    }
++    (best, cost)
+ }
+
+ pub fn complexity(cur: &mut LowRes, prev: Option<&LowRes>) -> Complexity {
+@@ -106,33 +136,19 @@
+             ci += intra_c;
+             if let Some(p) = prev {
+                 // small diamond search on SAD, then SATD of the best
+-                let mut bmv = (0i32, 0i32);
+-                let cost_at = |mx: i32, my: i32| -> u32 {
++                let (bmv, cost) = diamond(|mx, my, limit| {
+                     let x = x0 as i32 + mx;
+                     let y = y0 as i32 + my;
+                     if x < 0 || y < 0 || x + 8 > p.w as i32 || y + 8 > p.h as i32 {
+                         return u32::MAX;
+                     }
+-                    sad(&cur.data[base..], cur.w, &p.data[y as usize * p.w + x as usize..], p.w, 8, 8)
+-                };
+-                let mut bc = cost_at(0, 0);
+-                if bc == 0 {
+-                    // The block did not change: nothing costs less.
++                    search_sad(&cur.data[base..], cur.w, &p.data[y as usize * p.w + x as usize..], p.w, 8, 8, limit)
++                });
++                if cost == 0 {
++                    // An exact displaced block also has zero SATD. The intra
++                    // cost includes at least 16, so UNCHANGED always wins.
+                     cp += UNCHANGED;
+                     continue;
+-                }
+-                for _ in 0..8 {
+-                    let c = bmv;
+-                    for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-2, 0), (2, 0), (0, -2), (0, 2)] {
+-                        let k = cost_at(c.0 + dx, c.1 + dy);
+-                        if k < bc {
+-                            bc = k;
+-                            bmv = (c.0 + dx, c.1 + dy);
+-                        }
+-                    }
+-                    if bmv == c {
+-                        break;
+-                    }
+                 }
+                 let x = (x0 as i32 + bmv.0) as usize;
+                 let y = (y0 as i32 + bmv.1) as usize;
+@@ -181,6 +197,47 @@
+ mod tests {
+     use super::*;
+
++    #[test]
++    fn shifted_crop_stops_on_the_first_exact_match_in_any_round() {
++        for shift in [-1_i32, 3] {
++            let mut matched = false;
++            let (mv, cost) = diamond(|x, y, _| {
++                assert!(!matched, "probed another displacement after reaching zero");
++                // A horizontal ramp shifted by one or three samples.
++                let sad = 64 * (x.abs_diff(shift) + y.unsigned_abs());
++                matched = sad == 0;
++                sad
++            });
++            assert_eq!((mv, cost), ((shift, 0), 0));
++        }
++    }
++
++    #[test]
++    fn repeated_crop_keeps_the_first_equal_sad_even_when_satds_differ() {
++        let cur: [u8; 64] = std::array::from_fn(|i| if i % 2 == 0 { 0 } else { 128 });
++        let mut prev = [64u8; 24 * 8];
++        for line in prev.chunks_exact_mut(24) {
++            line[7..15].copy_from_slice(&cur[..8]);
++            line[9..17].copy_from_slice(&cur[..8]);
++        }
++        // Left has four unit errors and right has one error of four.
++        for y in 0..4 {
++            prev[y * 24 + 7] = 1;
++        }
++        prev[16] -= 4;
++        let left = &prev[7..];
++        let right = &prev[9..];
++        assert_ne!(satd(&cur, 8, left, 24, 8, 8), satd(&cur, 8, right, 24, 8, 8));
++        let (mv, cost) = diamond(|x, y, limit| {
++            if y != 0 || !(-8..=8).contains(&x) {
++                return u32::MAX;
++            }
++            search_sad(&cur, 8, &prev[(8 + x) as usize..], 24, 8, 8, limit)
++        });
++        assert_eq!(mv, (-1, 0));
++        assert_eq!(cost, super::super::dsp::sad(&cur, 8, right, 24, 8, 8));
++    }
++
+     /// Rows of blocks taken over from the frame before cost what they would cost worked out.
+     #[test]
+     fn unchanged_rows_cost_the_same() {
