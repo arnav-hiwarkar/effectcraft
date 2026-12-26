@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use effectcraft_color::Label;
-use effectcraft_export::render_queue::{OutputFormat, OutputModule, RenderLog, RenderSettings, TimeSpan};
+use effectcraft_export::render_queue::{EncoderChoice, MovieContent, OutputFormat, OutputModule, RenderLog, RenderSettings, TimeSpan};
 use effectcraft_export::{Job, JobOptions, Sink, export};
 use effectcraft_project::{Comp, ItemId, ItemKind, LayerSource, Project, Solid, build};
 use effectcraft_render::NoFootage;
@@ -57,6 +57,11 @@ fn a_movie_export_reports_where_the_time_went() {
     assert!(t.encoder.contains("H.264") && t.encoder.contains("software"), "{}", t.encoder);
 
     let line = t.summary();
+    let movie = t.movie.as_ref().expect("movie receipt");
+    assert_eq!(movie.content, MovieContent::Graphics);
+    assert_eq!(movie.choice, EncoderChoice::BuiltInDefault);
+    assert!(movie.probe.is_none());
+    assert!(line.contains(movie.choice.explanation()));
     for part in [
         "export took",
         "30 frames",
@@ -100,6 +105,7 @@ fn an_image_sequence_says_the_stages_are_measured_together() {
     let sink: &Sink = &|_: &str, _: Vec<u8>| {};
     let r = export(&job_of(&p, cid, &settings, &om, "/out/timing_[#####].png", sink), &mut |_| true).expect("export");
     let t = &r.timing;
+    assert!(t.movie.is_none());
     assert_eq!((t.encode_seconds, t.write_seconds, t.encode_write_seconds), (None, None, None));
     assert!(t.render_seconds <= t.wall_seconds);
     assert!(t.summary().contains("rendering, encoding and writing measured together"), "{}", t.summary());
@@ -119,6 +125,7 @@ fn gif_and_webm_time_the_stages_they_have() {
 
     let webm = OutputModule::for_format(OutputFormat::WebM);
     let t = export(&job_of(&p, cid, &settings, &webm, "/out/timing.webm", sink), &mut |_| true).expect("webm").timing;
+    assert_eq!(t.movie.as_ref().unwrap().choice, EncoderChoice::BuiltInFormat);
     let (e, w) = (t.encode_seconds.expect("encode"), t.write_seconds.expect("write"));
     assert!(e <= t.wall_seconds && w <= t.wall_seconds && t.render_seconds <= t.wall_seconds, "{t:?}");
 }
