@@ -9,7 +9,7 @@ pub(super) fn pinned(provider: Provider, install: &Install<'_>, sha256: impl FnO
     let name = match provider {
         Provider::SvtAv1P10 | Provider::SvtAv1P10Grain8 => "SvtAv1EncApp",
         Provider::AomAv1Realtime8 => "aomenc",
-        Provider::KvazaarHevcFast | Provider::KvazaarHevcB8 | Provider::KvazaarHevcWpp | Provider::KvazaarHevcTiles => "kvazaar",
+        Provider::KvazaarHevcFast | Provider::KvazaarHevcIntra | Provider::KvazaarHevcB8 | Provider::KvazaarHevcWpp | Provider::KvazaarHevcTiles => "kvazaar",
     };
     pinned_program(name, install, sha256)
 }
@@ -115,16 +115,20 @@ impl Request {
                     "-".into(),
                 ]);
             }
-            Provider::KvazaarHevcFast | Provider::KvazaarHevcB8 | Provider::KvazaarHevcWpp | Provider::KvazaarHevcTiles => {
+            Provider::KvazaarHevcFast | Provider::KvazaarHevcIntra | Provider::KvazaarHevcB8 | Provider::KvazaarHevcWpp | Provider::KvazaarHevcTiles => {
+                let intra = provider == Provider::KvazaarHevcIntra;
+                // Only independent pictures may overlap in this recipe. Keep
+                // the same window for the trial and the actual movie.
+                let overlap = intra && threads > 1 && frames > 1;
                 pairs(&[
                     ("--input", "-"),
                     ("--output", "-"),
                     ("--input-res", &format!("{width}x{height}")),
                     ("--input-fps", &fps),
                     ("--input-bitdepth", "8"),
-                    ("--preset", "fast"),
+                    ("--preset", if intra { "ultrafast" } else { "fast" }),
                     ("--gop", if provider == Provider::KvazaarHevcB8 { "8" } else { "0" }),
-                    ("--owf", "0"),
+                    ("--owf", if overlap { "1" } else { "0" }),
                     ("--bitrate", &(target_kbps * 1000).to_string()),
                     ("--period", &self.period().to_string()),
                     // Every key picture must be a start for decoding: repeat the parameter sets.
@@ -135,6 +139,10 @@ impl Request {
                     ("--range", "tv"),
                 ]);
                 args.extend(["--no-open-gop", "--aud"].map(String::from));
+                if intra {
+                    // The offline gate measures quality after independent decode.
+                    args.extend(["--threads".into(), threads.to_string(), "--no-psnr".into()]);
+                }
                 if let Some(layout) = self.hevc_parallelism() {
                     args.extend(["--threads".into(), layout.workers().to_string()]);
                     match layout {
