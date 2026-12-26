@@ -27,7 +27,7 @@ jobs:
         with: { ref: '${{ matrix.ref }}', fetch-depth: 0 }
       - run: |
           sudo apt-get update -q
-          sudo apt-get install -qy pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libasound2-dev mesa-vulkan-drivers
+          sudo apt-get install -qy pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libasound2-dev mesa-vulkan-drivers libgl1-mesa-dev libegl1
       - uses: Swatinem/rust-cache@v2
       - if: matrix.patch
         run: |
