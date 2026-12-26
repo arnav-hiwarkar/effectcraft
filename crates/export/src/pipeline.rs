@@ -23,7 +23,7 @@ use effectcraft_render::cache::{Damage, DrawnRects, EffectPlan};
 use effectcraft_render::color::PxRect;
 use effectcraft_render::disk_cache::{PreviewCache, PreviewFrame};
 use effectcraft_render::reads::{ReadFiles, ReadLog};
-use effectcraft_render::{Backend, FrameMemory, LayerCache, MovieBytes, MoviePack, Pending420, RenderOpts, Renderer, SurfaceResize};
+use effectcraft_render::{Backend, Conversion420, FrameMemory, LayerCache, MovieBytes, MoviePack, Pending420, RenderOpts, Renderer, SurfaceResize};
 use effectcraft_time::Tick;
 use web_time::Instant;
 
@@ -590,7 +590,8 @@ pub(crate) struct Cx<'a> {
     /// [`Renderer::partial`]
     partial: std::sync::atomic::AtomicBool,
     pub job: &'a Job<'a>,
-    pub project: Project,
+    pub project: Arc<Project>,
+    pub(crate) planned_expr: std::sync::OnceLock<Option<Box<dyn effectcraft_render::ExprHost>>>,
     object_matte_warning: std::sync::Once,
     /// Processed layer buffers shared by the job's frames, as the viewer's layer cache: static
     /// and transform-only layers render once per job (the GPU compositor then uploads them
@@ -627,6 +628,7 @@ pub(crate) struct Cx<'a> {
     clip_crop: bool,
     cpu_sink: bool,
     gpu_fused_resize: bool,
+    gpu_planar_resize: bool,
     /// (output frame, seconds) of every rendered frame (Plus Per Frame Info logs).
     pub frame_times: Option<Mutex<Vec<(u64, f64)>>>,
     /// Files written to an overflow folder.
@@ -808,7 +810,8 @@ impl<'a> Cx<'a> {
             vector_failure: Default::default(),
             partial: Default::default(),
             job,
-            project,
+            project: Arc::new(project),
+            planned_expr: Default::default(),
             object_matte_warning: std::sync::Once::new(),
             caches,
             previews: job.options.kept.and_then(|cache| cache.previews.as_ref()),
@@ -830,6 +833,7 @@ impl<'a> Cx<'a> {
             av1_displays: (!cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_AV1_HOLDS").is_ok_and(|v| v == "1")).then(Default::default),
             splice_replay: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_SPLICE_REPLAY").is_ok_and(|v| v == "1"),
             exact_holds: crate::switch::Exact::Holds.on(),
+            gpu_planar_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_PLANAR_RESIZE").is_ok_and(|v| v == "1"),
             gpu_fused_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_FUSED_RESIZE").is_ok_and(|v| v == "1"),
             cpu_sink: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_SINK").is_ok_and(|v| v == "1"),
             frame_times,
@@ -1173,7 +1177,10 @@ impl<'a> Cx<'a> {
             r.vector_failure = Some(&self.vector_failure);
         }
         r.partial = Some(&self.partial);
-        r.expr = self.job.expr;
+        r.expr = match self.planned_expr.get() {
+            Some(Some(host)) => Some(host.as_ref()),
+            _ => self.job.expr,
+        };
         r.accel = self.job.accel;
         r.cache = Some(self.caches.of(on));
         // (a read that fails unnoticed may make a picture a one-off)
@@ -2000,20 +2007,24 @@ impl<'a> Cx<'a> {
             && om.crop.edges(w, h, scale) == (0, 0, 0, 0)
     }
 
-    /// A resized lease must match the visible frame exactly. A codec-rounded
+    /// A resized picture must match the visible frame exactly. A codec-rounded
     /// size is padding, not an instruction to stretch the image.
-    fn surface_resize(&self, comp: &Comp, size: (u32, u32), source: PlaneSource) -> Option<SurfaceResize> {
-        let PlaneSource::Surface(format) = source else { return None };
+    fn packed_resize(&self, comp: &Comp, size: (u32, u32), source: PlaneSource) -> Option<SurfaceResize> {
         let om = self.job.output;
-        if !self.gpu_fused_resize
-            || !om.resize.enabled
-            || self.deferred()
-            || self.job.settings.field_render != FieldRender::Off
-            || om.channels != Channels::Rgb
-            || !size.1.is_multiple_of(2)
-            || !size.0.is_multiple_of(if format == SurfaceFormat::P010Le { 2 } else { 4 })
-        {
+        if !om.resize.enabled || self.deferred() || self.job.settings.field_render != FieldRender::Off || om.channels != Channels::Rgb {
             return None;
+        }
+        match source {
+            PlaneSource::Surface(format) => {
+                let alignment = if format == SurfaceFormat::P010Le { 2 } else { 4 };
+                if !self.gpu_fused_resize || !size.1.is_multiple_of(2) || !size.0.is_multiple_of(alignment) {
+                    return None;
+                }
+            }
+            // Separate chroma planes pad the final word independently.
+            // A persisted frame key does not record the GPU filter.
+            _ if !self.gpu_planar_resize || self.job.accel.is_none() || self.kept.get().is_some() => return None,
+            _ => {}
         }
         let scale = self.job.settings.effective_scale(comp);
         let (w, h) = effectcraft_render::frame_size(comp.width, comp.height, scale);
@@ -2022,7 +2033,7 @@ impl<'a> Cx<'a> {
     }
 
     fn takes_picture(&self, comp: &Comp, size: (u32, u32), source: PlaneSource) -> bool {
-        self.takes_planes(comp, size) || self.surface_resize(comp, size, source).is_some()
+        self.takes_planes(comp, size) || self.packed_resize(comp, size, source).is_some()
     }
 
     /// Keep persistent Main10 encodes on the existing CPU conversion. Their key
@@ -2051,10 +2062,20 @@ impl<'a> Cx<'a> {
         if !self.takes_planes(comp, size) {
             // Retry only at the requested output size. A transient slot can
             // keep the filter on the device even when both leases are pinned.
-            let resize = self.surface_resize(comp, size, source)?;
-            let PlaneSource::Surface(format) = source else { return None };
+            let resize = self.packed_resize(comp, size, source)?;
             let r = self.renderer_on(on);
             let accel = r.active_accel()?;
+            let format = match source {
+                PlaneSource::Surface(format) => format,
+                planar => {
+                    let conversion = if let PlaneSource::Rgb8(to) = planar {
+                        Conversion420::Rgb8(Yuv420 { dither: self.project.settings.bit_depth != BitDepth::Bpc8, ..to })
+                    } else {
+                        Conversion420::Main10
+                    };
+                    return accel.comp_frame_resized_yuv420(&r, self.job.comp, t, comp.background, conversion, resize).map(PendingPicture::Planar);
+                }
+            };
             if let Some(surface) = accel.comp_frame_resized_surface(&r, self.job.comp, t, comp.background, format, resize) {
                 return Some(PendingPicture::Mapped(surface));
             }
@@ -4440,6 +4461,26 @@ mod tests {
                 let bytes = (size.0 * size.1 * 3 / 2) as usize;
                 (k != 7 && k != 9).then(|| Pending420::new(move || Some(effectcraft_render::SurfaceLease { format, size, storage: Box::new(vec![k; bytes]) })))
             }
+            fn comp_frame_resized_yuv420(
+                &self,
+                _: &Renderer,
+                _: effectcraft_project::ItemId,
+                t: Tick,
+                _: [f32; 3],
+                conversion: Conversion420,
+                resize: SurfaceResize,
+            ) -> Option<Pending420<'_>> {
+                assert!(matches!(conversion, Conversion420::Rgb8(Yuv420 { codes: Codes420::EightMean, dither: false })));
+                let k = FrameRate::FPS_25.frame_at(t) as u8;
+                let (w, h) = resize.size;
+                let y = (w * h) as usize;
+                let c = (w.div_ceil(2) * h.div_ceil(2)) as usize;
+                Some(Pending420::new(move || {
+                    // Malformed middle map must retry that frame alone.
+                    let len = if k == 7 { y - 1 } else { y };
+                    Some(Frame420::Bits8(effectcraft_raster::yuv::Planes { y: vec![k; len], u: vec![128; c], v: vec![128; c] }))
+                }))
+            }
             fn comp_frame_resized_surface_copy(
                 &self,
                 _: &Renderer,
@@ -4550,6 +4591,7 @@ mod tests {
         let format = SurfaceFormat::Nv12 { dither: false };
         let input = Input::Surface { format, lease: true };
         let source = cx.plane_source(input).unwrap();
+        cx.gpu_planar_resize = false;
         cx.gpu_fused_resize = false;
         assert!(!cx.takes_picture(cx.comp().unwrap(), (8, 4), source));
         cx.gpu_fused_resize = true;
@@ -4578,6 +4620,29 @@ mod tests {
             true
         })
         .unwrap();
+
+        cx.gpu_fused_resize = false;
+        cx.gpu_planar_resize = true;
+        let comp = cx.comp().unwrap();
+        let input = Input::Yuv420(Codes420::EightMean.into());
+        let source = cx.plane_source(input).unwrap();
+        assert!(cx.takes_picture(comp, (8, 4), source));
+        assert!(!cx.takes_picture(comp, (8, 6), source));
+        let mut seen = Vec::new();
+        cx.send_planes(comp, &[6, 7, 8], &Held::new(), (8, 4), input, |k, px| {
+            let Pixels::Yuv420(to, Frame420::Bits8(p)) = px.as_ref() else { panic!("lost resized planes") };
+            assert_eq!(to.codes, Codes420::EightMean);
+            assert_eq!((p.y.len(), p.u.len(), p.v.len()), (32, 8, 8));
+            if k == 7 {
+                assert!(p.y.iter().all(|&v| v >= 16));
+            } else {
+                assert_eq!(p.y.as_slice(), &[k as u8; 32]);
+            }
+            seen.push(k);
+            true
+        })
+        .unwrap();
+        assert_eq!(seen, [6, 7, 8]);
     }
 
     /// An accelerator whose planes come back converted to 4:2:0 after a short wait (the GPU).

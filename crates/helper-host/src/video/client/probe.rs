@@ -1,7 +1,7 @@
 //! Bind the bridge's live forced-IDR trial to the accepted open. An installed
 //! encoder can report which route it ran, but cannot attest physical execution.
 
-use super::{Codec, EncodeParams, Opened};
+use super::{Codec, EncodeParams, NvencCq, Opened};
 
 #[derive(serde::Deserialize)]
 #[serde(tag = "kind", deny_unknown_fields)]
@@ -33,9 +33,31 @@ impl NvencTrial {
             "control" => (0, 1, "control_only", None),
             "spatial" | "temporal" => (0, 4, "repeatable_slice_length_change", None),
             "lookahead" => (2, 8, "repeatable_slice_length_change", Some(2)),
+            "lookahead3" => (3, 8, "repeatable_slice_length_change", Some(3)),
+            "temporal-lookahead" => (2, 10, "independent_aq_and_future_slice_changes", Some(2)),
             _ => return false,
         };
         expected == (self.requested_lookahead, self.probe_sessions, self.evidence.as_str(), self.observed_future_distance)
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CqEvidence {
+    comparison_quality: u8,
+    comparison: [u32; 3],
+    requested: [u32; 3],
+}
+
+impl CqEvidence {
+    fn responds_to(&self, target: u8) -> bool {
+        if self.comparison_quality != (if target < 26 { 49 } else { 4 })
+            || !self.requested.iter().chain(&self.comparison).all(|n| (3..=4_194_304).contains(n))
+        {
+            return false;
+        }
+        let bytes = |lengths: [u32; 3]| lengths.into_iter().map(u64::from).sum::<u64>();
+        bytes(self.requested).cmp(&bytes(self.comparison)) == self.comparison_quality.cmp(&target)
     }
 }
 
@@ -83,6 +105,7 @@ pub(super) fn claims_bridge(json: &str) -> bool {
             "live_probe",
             "requested_mode",
             "nvenc_trial",
+            "nvenc_cq_probe",
             "d3d11va_verified_frames",
             "mf_compact",
             "flush_reuse_bytes",
@@ -103,6 +126,34 @@ impl Opened {
         Some(bytes)
     }
 
+    pub(super) fn matches_nvenc_cq(&self, target: Option<NvencCq>, p: &EncodeParams, depth: u8) -> bool {
+        let Some(bridge) = &self.bridge else { return target.is_none() };
+        let rate = &bridge.requested_rate;
+        let Some(target) = target else {
+            return rate.nvenc_cq.is_none() && bridge.nvenc_cq_probe.is_none() && rate.mode != "vbr_cq";
+        };
+        p.codec == Codec::Hevc
+            && matches!((p.profile.as_str(), depth), ("main", 8) | ("main10", 10))
+            && p.bitrate_kbps == 0
+            && p.keyint >= 2
+            && self.delay == 8
+            && self.reorder == 0
+            && self.live_packets("nvenc", p) == Some(3)
+            && bridge.matches_session("nvenc", &p.profile, depth)
+            && bridge.probe_inputs == Some(1)
+            && bridge.requested_mode.is_none()
+            && bridge.requested_intel.is_none()
+            && bridge.nvenc_trial.is_none()
+            && bridge.cqp_probe.is_none()
+            && rate.mode == "vbr_cq"
+            && rate.hevc_cqp.is_none()
+            && rate.nvenc_cq == Some(target)
+            && rate.average_kbps == 0
+            && rate.peak_kbps == target.peak_kbps
+            && rate.buffer_kbits == target.peak_kbps
+            && bridge.nvenc_cq_probe.as_ref().is_some_and(|probe| probe.responds_to(target.quality))
+    }
+
     pub(super) fn matches_nvenc_trial(&self, requested: Option<&std::ffi::OsStr>, p: &EncodeParams, depth: u8) -> bool {
         let reported = self.bridge.as_ref().and_then(|bridge| bridge.nvenc_trial.as_ref());
         match (requested, reported) {
@@ -120,6 +171,8 @@ impl Opened {
             "spatial" => Some("spatial AQ requested, repeatable probe slice size change"),
             "temporal" => Some("temporal AQ requested, repeatable probe slice size change"),
             "lookahead" => Some("lookahead requested, repeatable response two pictures before the probe input changed"),
+            "lookahead3" => Some("lookahead requested, repeatable response three pictures before the probe input changed"),
+            "temporal-lookahead" => Some("temporal AQ and lookahead requested, independent size responses including a two-picture lead"),
             _ => None,
         }
     }
@@ -273,6 +326,70 @@ mod tests {
     use super::*;
     use crate::video::wire::{Colour, ColourRange};
     use serde_json::json;
+
+    #[test]
+    fn capped_quality_binds_the_peak_and_the_direction_of_live_probe_lengths() {
+        let p = EncodeParams {
+            device: "nvenc".into(),
+            codec: Codec::Hevc,
+            width: 3840,
+            height: 2160,
+            rate: [30000, 1001],
+            bitrate_kbps: 0,
+            vt_quality_permille: None,
+            profile: "main10".into(),
+            keyint: 60,
+            colour: Colour { primaries: 1, transfer: 1, matrix: 1, range: ColourRange::Limited },
+        };
+        let target = NvencCq { quality: 18, peak_kbps: 30000 };
+        let receipt = json!({
+            "provider":"nvenc","profile":"main10","bit_depth":10,"probe_frames":11,"probe_inputs":1,
+            "requested_rate":{"mode":"vbr_cq","nvenc_cq":target,"average_kbps":0,"peak_kbps":30000,"buffer_kbits":30000,"driver_readback":false},
+            "live_probe":{"kind":"forced_idr","codec":"hevc","width":3840,"height":2160,"rate":[30000,1001],"keyint":60,"checked_packets":3},
+            "nvenc_cq_probe":{"comparison_quality":49,"comparison":[101,15,100],"requested":[450,21,443]}
+        });
+        let session = |value| Opened {
+            bridge: Some(serde_json::from_value(value).unwrap()),
+            job: 1,
+            surface: true,
+            codec_config: vec![],
+            delay: 8,
+            reorder: 0,
+            hardware: true,
+            vt_quality_permille: None,
+        };
+        for (path, array) in [
+            ("/requested_rate/nvenc_cq", json!([18,30000])),
+            ("/nvenc_cq_probe", json!([49,[101,15,100],[450,21,443]])),
+        ] {
+            let mut changed = receipt.clone();
+            *changed.pointer_mut(path).unwrap() = array;
+            assert!(serde_json::from_value::<super::super::BridgeReceipt>(changed).is_err());
+        }
+        let opened = session(receipt.clone());
+        assert!(opened.matches_nvenc_cq(Some(target), &p, 10));
+        assert!(!opened.matches_nvenc_cq(None, &p, 10));
+        assert!(!opened.matches_nvenc_cq(Some(NvencCq { quality: 19, ..target }), &p, 10));
+        assert!(!opened.matches_nvenc_cq(Some(target), &p, 8));
+        for (path, value) in [
+            ("/requested_rate/mode", json!("cqp")),
+            ("/requested_rate/peak_kbps", json!(20000)),
+            ("/requested_rate/average_kbps", json!(12000)),
+            ("/requested_rate/driver_readback", json!(true)),
+            ("/live_probe/height", json!(1080)),
+            ("/probe_inputs", json!(11)),
+            ("/probe_inputs", json!(null)),
+            ("/nvenc_cq_probe", json!(null)),
+            ("/nvenc_cq_probe/comparison_quality", json!(4)),
+            ("/nvenc_cq_probe/requested", json!([101,15,100])),
+            ("/nvenc_cq_probe/requested", json!([60,10,50])),
+            ("/nvenc_cq_probe/requested", json!([500,0,500])),
+        ] {
+            let mut changed = receipt.clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            assert!(!session(changed).matches_nvenc_cq(Some(target), &p, 10), "{path}");
+        }
+    }
 
     #[test]
     fn tuned_mode_requires_the_live_tuple_and_exact_rate_even_after_cqp_samples_are_released() {
@@ -481,6 +598,21 @@ mod tests {
         assert!(opened.matches_nvenc_trial(Some("lookahead".as_ref()), &params, 10));
         assert!(!opened.matches_nvenc_trial(Some("temporal".as_ref()), &params, 10));
         assert!(!opened.matches_nvenc_trial(None, &params, 10));
+        for (name, depth, count, evidence) in [
+            ("lookahead3", 3, 8, "repeatable_slice_length_change"),
+            ("temporal-lookahead", 2, 10, "independent_aq_and_future_slice_changes"),
+        ] {
+            let mut value = receipt.clone();
+            value["nvenc_trial"]["requested"] = json!(name);
+            assert!(!session(value.clone(), 0).matches_nvenc_trial(Some(name.as_ref()), &params, 10));
+            value["nvenc_trial"]["requested_lookahead"] = json!(depth);
+            value["nvenc_trial"]["observed_future_distance"] = json!(depth);
+            value["nvenc_trial"]["probe_sessions"] = json!(count);
+            value["nvenc_trial"]["evidence"] = json!(evidence);
+            assert!(session(value.clone(), 0).matches_nvenc_trial(Some(name.as_ref()), &params, 10));
+            value["nvenc_trial"]["observed_future_distance"] = json!(1);
+            assert!(!session(value, 0).matches_nvenc_trial(Some(name.as_ref()), &params, 10));
+        }
         let mut ignored = receipt.clone();
         ignored["nvenc_trial"] = json!(null);
         ignored["probe_frames"] = json!(11);
@@ -491,6 +623,9 @@ mod tests {
         let confirm = |value, reorder| session(value, reorder).confirmed_probe("NVENC", &params, 10);
         assert_eq!(confirm(receipt.clone(), 0), Some(("VBR", 7)));
         assert!(confirm(receipt.clone(), 1).is_none());
+        let mut combined = receipt.clone();
+        combined["requested_mode"] = json!("lp7-vbr");
+        assert!(confirm(combined, 0).is_none());
         let mut contradictory = receipt.clone();
         contradictory["probe_inputs"] = json!(1);
         assert!(confirm(contradictory, 0).is_none());

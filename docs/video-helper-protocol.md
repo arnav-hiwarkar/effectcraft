@@ -66,6 +66,18 @@ helper answers with the usual fields plus a `video` object:
   Only this extension includes `cqp_probe`, three base64 strings holding complete disposable
   length-prefixed IDR/P/IDR samples, each at most 192 KiB decoded. Movie packets stay in the
   exchange file. The host parses both probe and movie headers against the returned hvcC.
+- The experimental `nvenc_cq` control requires its own HEVC entry, Main or Main10, key interval
+  at least two, zero `bitrate_kbps` and an `nvenc_cq` object with integer `quality` from 1 to 51
+  and `peak_kbps` from 1 to 1,250,000. Omit `hevc_cqp` and `vt_quality_permille`. The bridge
+  echoes the object in `requested_rate`, with mode `vbr_cq`, zero `average_kbps`, matching
+  `peak_kbps`, one second of `buffer_kbits` and false `driver_readback`. Require hardware,
+  matching session and forced-IDR parameters, zero reorder, delay eight, `probe_inputs` one,
+  `probe_frames` eleven and three checked packets at open. The `nvenc_cq_probe` object holds
+  `comparison_quality` (49 for targets below 26, otherwise 4), plus `comparison` and `requested`
+  arrays of three IDR/P/IDR slice byte lengths each. The bridge repeats each trial, retaining
+  the last requested session. The host requires a higher total for the lower target number.
+  This evidence describes a size response. It cannot establish visual quality or read back
+  the device's rate controls.
 - The helper answers `describe` with no effects.
 - **Start-up order.** The helper starts its hardware APIs (CUDA, VA-API and others) on one thread,
   in a fixed order, before it answers `hello`. Starting NVENC and VA-API on two threads at once
@@ -191,7 +203,8 @@ it stays ended. An id EffectCraft has not sent is **never issued**.
 ### What EffectCraft does with each reply
 
 A **protocol break** stops the helper and counts towards the 3 stops. A **job error** ends one job
-and the helper carries on; it does not count.
+without counting as a crash. A reusable helper carries on. After input dispatch a helper
+dedicated to that export can instead be stopped immediately, dropping the whole exchange.
 
 | Reply | EffectCraft |
 |---|---|
@@ -204,7 +217,7 @@ and the helper carries on; it does not count.
 | `encode.packets` or `error` for an open job with a `frame` that was never sent, already answered, or not the oldest outstanding; or `error` without `frame` when no `encode.open` or `encode.flush` is outstanding | Protocol break. |
 | `encode.packets` with an empty packet, overlapping packets or a packet outside its region | Protocol break. |
 | `encode.opened` with a `delay` over 64 | Protocol break. |
-| `error` without `frame` while an `encode.open` or `encode.flush` is outstanding (for a flush, instead of the batch or of `encode.flushed`) | Job error: EffectCraft sends `cancel`, then `encode.close`. |
+| `error` without `frame` while an `encode.open` or `encode.flush` is outstanding (for a flush, instead of the batch or of `encode.flushed`) | Job error. A surviving helper receives `cancel`, then `encode.close`. |
 | `error` with `packet_too_large`: the helper says the encoder's output does not fit the `out` region it was given, and it did not write past it | Job error. |
 | `cancelled` for a job EffectCraft sent `cancel` for | Accepts it; the job's frames are over. |
 | `cancelled` for an open job | Protocol break. |
@@ -226,7 +239,8 @@ and the helper carries on; it does not count.
   timeout; `cancelled` is due within the same 30 s, or EffectCraft stops the helper.
 - **`{"op":"error","job":1,"frame":3,"code":"…","message":"…"}`** answers one request. `frame` is
   there when it answers an `encode.frame` (it ends that frame's timeout) and absent for
-  `encode.open` and `encode.flush`. The helper process carries on, but the job is over: EffectCraft
+  `encode.open` and `encode.flush`. The job is over. For a dedicated export after input dispatch,
+  EffectCraft stops the process without waiting for a cancellation acknowledgement. Otherwise it
   sends `cancel`, then `encode.close` once `cancelled` arrives. Frames sent before the error are not
   answered; a late reply for one is dropped. Codes: `unsupported` (the settings are declined),
   `device_lost`, `out_of_memory`, `packet_too_large` (the encoder's output for a frame does not fit
