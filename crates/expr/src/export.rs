@@ -182,7 +182,7 @@ impl Graph {
 impl ExprHost for Planned {
     fn eval(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, value: &Value) -> Result<Value, String> {
         let Some(e) = &prop.expr else { return Ok(value.clone()) };
-        let out = evaluate_out(self, ctx, layer, prop, value, &e.text, Input::Export(&self.graph))?;
+        let out = evaluate_out(self, ctx, layer, prop, value, &e.text, Input::property(Some(&self.graph)))?;
         runtime::to_value(&out, value)
     }
 
@@ -191,6 +191,6 @@ impl ExprHost for Planned {
     }
 
     fn eval_text_selector(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, index: usize, total: usize, selector: [f64; 3]) -> Result<[f64; 3], String> {
-        text_selector(self, ctx, layer, prop, [index as f64 + 1.0, total as f64], selector)
+        text_selector(self, ctx, layer, prop, Input::selector(index, total, selector, Some(&self.graph)))
     }
 }

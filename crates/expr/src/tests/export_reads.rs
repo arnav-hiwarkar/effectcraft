@@ -132,6 +132,49 @@ fn retimed_source_rect_reads_inline_keys_but_keep_scripted_remaps() {
 }
 
 #[test]
+fn selector_keeps_unit_inputs_and_respects_instance_media() {
+    use super::{SELECTOR_AMOUNT, opacity_selector, replacement_clip};
+    use effectcraft_render::MediaOverride;
+
+    let mut f = fx();
+    let main = f.p.comp(f.cid).unwrap().clone();
+    let (clip, replacement) = replacement_clip(&mut f.p, &main);
+    let media = [MediaOverride::new(clip.id, replacement)];
+    f.p.comp_mut(f.cid).unwrap().layers.push(clip);
+    opacity_selector(
+        &mut f,
+        "var a = thisComp.layer('A'), sum = 0;
+         for (var i = 1; i <= 12; i++) sum += a.transform.rotation.valueAtTime(time - i * textIndex / 1000);
+         [sum / 12, selectorValue[1] * textIndex / textTotal, thisComp.layer('Clip').sourceRectAtTime(time).width]",
+    );
+    let p = Arc::new(f.p);
+    let planned = Expressions.for_export(&p, f.cid).unwrap();
+    let comp = p.comp(f.cid).unwrap();
+    let title = comp.layer(f.title).unwrap();
+    let amount = title.props.prop(SELECTOR_AMOUNT).unwrap();
+    let ctx = EvalCtx::new(&p, f.cid, comp, secs(0.5));
+    let swapped = EvalCtx { media_overrides: &media, ..ctx };
+    let read = |host: &dyn ExprHost, ctx: &EvalCtx, index| {
+        let before = SCRIPT_RUNS.with(|n| n.get());
+        let result = host.eval_text_selector(ctx, title, amount, index, 5, [20.0, 45.0, 90.0]).unwrap();
+        (result, SCRIPT_RUNS.with(|n| n.get()) - before, RUNS.with(|n| n.get()))
+    };
+    let first = read(planned.as_ref(), &ctx, 0);
+    let expected = read(&Expressions, &ctx, 3);
+    let actual = read(planned.as_ref(), &ctx, 3);
+    assert_ne!(first.0[0], actual.0[0]);
+    assert_ne!(first.0[1], actual.0[1]);
+    assert_eq!(actual.0, expected.0);
+    assert_eq!(actual.2, expected.2);
+    assert_eq!(actual.1, 1);
+    assert!(actual.1 < expected.1);
+    let replaced = read(planned.as_ref(), &swapped, 3);
+    assert_eq!(replaced.0, read(&Expressions, &swapped, 3).0);
+    assert_ne!(replaced.0[2], actual.0[2]);
+    assert!(replaced.1 > actual.1);
+}
+
+#[test]
 fn pre_expression_self_reads_use_the_current_snapshot_only() {
     let mut f = fx();
     f.set_expr(f.a, ROT, "valueAtTime(time - 0.125) + valueAtTime(time + 0.25)");
