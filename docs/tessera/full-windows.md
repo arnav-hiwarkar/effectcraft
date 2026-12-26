@@ -85,3 +85,37 @@ of 16. The model excludes all other traffic, startup latency and GPU work.
 No speed measurement. Compare first-frame delay and wall through drain,
 check every decoded frame and seek, and discard the experiment if driver
 compatibility, colour, ordering or end-to-end performance suffers.
+
+### One raw movie picture for a static clip
+
+Select `--video-helper "mf-hold-probe=C:\Tools\hwencode-provider.exe"` on
+Windows to try reducing movie input traffic. Put the ordinary compact or full
+probe next in the helper list for other clips. Use a matching host and helper.
+This trial requires the compact probe above and
+[tpad](https://ffmpeg.org/ffmpeg-filters.html#tpad) with D3D11 surfaces.
+Support on real Windows installations and end-to-end performance are unmeasured.
+
+The host checks all 2–600 progressive samples within the startup budget. It
+requires strict footage handling, a settled CPU compositor, no individual
+frame timing log and one known picture key across the entire span. A moving
+layer, an uncertain key or an undecided compositor can decline before launch.
+The restrictions on depth, colour and bitrate above still apply. An accepted
+session echoes the requested count in `mf_compact.hold_frames`.
+
+The helper sends one movie picture after the four probe inputs, then closes
+the raw pipe. The filter clones the final uploaded surface a finite number
+of times. The host still submits every display frame. Fresh planar or surface
+inputs must match the first packed NV12 picture byte for byte. Comparing fresh
+inputs needs one extra reusable picture and may require planar chroma storage.
+With `EFFECTCRAFT_RETAIN_SURFACE=1`, consecutive references to the same
+immutable surface can also avoid exchange writes and the second picture.
+Any mismatch after submission ends the export. Packet delivery stays bounded
+by actual submissions and keeps the existing IDR, timestamp and drain checks.
+
+For a static 120-frame UHD clip this models 1,492,992,000 → 12,441,600 raw
+movie bytes into the encoder. Both arms still pay the compact startup cost.
+The model excludes exchange files, frame comparisons, driver copies, encoding
+and muxing. Compare cold elapsed time against `mf-compact-probe` with the
+same renderer and retention settings. Check colour, frame count, duration,
+audio sync and seeks across GOP cuts. Reject the trial on stalls, changed
+pictures, incomplete drain or worse elapsed time at matched quality.
