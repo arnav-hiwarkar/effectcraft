@@ -61,6 +61,35 @@ fn a_hold_has_one_key_and_moving_frames_have_their_own() {
 }
 
 #[test]
+fn a_viewer_device_does_not_split_the_start_of_a_software_hold() {
+    let (mut project, id, comp) = setup();
+    let at = |k| comp.frame_rate.tick_of(k);
+    let mut layer = build::layer(&mut project, &comp, "Card", LayerSource::Shape, (comp.width, comp.height), None);
+    let mut ids = build::Ids(&mut project.next_id);
+    let rect = build::shape_rect(&mut ids, [60.0, 40.0], [0.0; 2], 0.0);
+    let mut fill = build::shape_fill(&mut ids, [1.0; 4]);
+    fill.prop_mut("opacity").unwrap().keys = vec![Keyframe::new(at(0), Value::Scalar(0.0)), Keyframe::new(at(1), Value::Scalar(100.0))];
+    let group = build::shape_group(&mut ids, "Rectangle", vec![rect, fill]);
+    layer.props.sub_mut("contents").unwrap().children.push(group.into());
+    project.comp_mut(id).unwrap().layers.push(layer);
+
+    let device = super::ProbeAccel(false.into());
+    let cache = crate::LayerCache::new(1 << 20);
+    let mut r = Renderer::new(&project, &NoFootage, RenderOpts::default());
+    let pixels = |k| r.comp_frame(id, at(k)).data;
+    assert_ne!(pixels(0), pixels(1));
+    assert_eq!(pixels(1), pixels(2));
+    let held = r.held_key(id, at(1)).unwrap();
+    r.cache = Some(&cache);
+    r.accel = Some(&device);
+    assert_ne!(r.held_key(id, at(0)), Some(held));
+    assert_eq!(r.held_key(id, at(1)), Some(held));
+    assert_eq!(r.held_key(id, at(2)), Some(held));
+    r.opts.backend = crate::Backend::Gpu;
+    assert_ne!(r.held_key(id, at(1)), r.held_key(id, at(2)), "GPU layer reuse still depends on the preceding frame");
+}
+
+#[test]
 fn motion_blur_counts_the_motion_its_shutter_sees() {
     let blur = |_: &mut Project, c: &mut Comp, l: &mut Layer| {
         c.enable_motion_blur = true;

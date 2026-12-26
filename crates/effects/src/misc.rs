@@ -695,14 +695,17 @@ fn noise(ctx: &EffectCtx, mut b: Buf) -> Buf {
     // Old saves lack the switch: clipping was always on.
     let clip = ctx.params.get("clip").is_none_or(|v| v.as_bool());
     let frame_seed = (ctx.time * 1000.0) as u32 ^ ctx.seed;
-    let w = b.img.width;
+    // Colour channels hash distinct strips of the *original* raster.
+    let (left, top, w) = ctx.env.adjustment_window.map_or((0, 0, b.img.width), |r| (r.x, r.y, r.canvas_width));
     b.img.rows_mut().for_each(|(y, row)| {
+        let y = top + y as u32;
         for (x, px) in row.iter_mut().enumerate() {
+            let x = left + x as u32;
             let a = px[3];
             if a <= 0.0 {
                 continue;
             }
-            let n = |k: u32| (hash_noise(x as u32 + k * w, y as u32, frame_seed) - 0.5) * amt;
+            let n = |k: u32| (hash_noise(x + k * w, y, frame_seed) - 0.5) * amt;
             let (r, g, bl) = if color {
                 (n(0), n(1), n(2))
             } else {

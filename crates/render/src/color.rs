@@ -219,19 +219,21 @@ impl Pipe {
     /// frame is 33 MB, and these passes are limited by memory speed). The same pixels as
     /// [`convert`] then [`Pipe::quantize`].
     pub fn copy_converted(&self, src: &Image, c: Option<&Conversion>) -> Image {
-        let levels = self.levels;
-        let data = src
-            .data
-            .par_iter()
-            .map(|&p| {
-                let mut p = c.map_or(p, |c| convert_px(p, c));
-                if let Some(l) = levels {
-                    quantize_px(&mut p, l, 1.0 / l);
-                }
-                p
-            })
-            .collect();
+        let data = src.data.par_iter().map(|&p| self.quantize_px(c.map_or(p, |c| convert_px(p, c)))).collect();
         Image { width: src.width, height: src.height, data }
+    }
+
+    /// Field reconstruction, log conversion and temporal blending can hand us
+    /// the sole reference. Keep that allocation across native-size conversion.
+    pub(crate) fn native_footage(&self, src: std::sync::Arc<Image>, c: Option<&Conversion>, quantized: bool) -> Image {
+        let quantize = quantized && self.levels.is_some();
+        if c.is_none() && !quantize {
+            return std::sync::Arc::unwrap_or_clone(src);
+        }
+        super::frames::map_image(src, |p| {
+            let p = c.map_or(p, |c| convert_px(p, c));
+            if quantize { self.quantize_px(p) } else { p }
+        })
     }
 
     /// Clamp and quantise to the bit depth (no-op in 32 bpc).
@@ -564,6 +566,24 @@ mod tests {
                 let got = pipe.copy_converted(&img, c.as_ref());
                 let bits = |i: &Image| i.data.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>();
                 assert_eq!(bits(&got), bits(&want), "{depth:?} conversion {}", c.is_some());
+                for quantized in [false, true] {
+                    let mut expected = img.clone();
+                    if let Some(c) = &c {
+                        convert(&mut expected, c);
+                    }
+                    if quantized {
+                        pipe.quantize(&mut expected);
+                    }
+                    let private = std::sync::Arc::new(img.clone());
+                    let original = private.data.as_ptr();
+                    let moved = pipe.native_footage(private, c.as_ref(), quantized);
+                    assert_eq!(moved.data.as_ptr(), original);
+                    assert_eq!(bits(&moved), bits(&expected));
+                    let shared = std::sync::Arc::new(img.clone());
+                    let isolated = pipe.native_footage(shared.clone(), c.as_ref(), quantized);
+                    assert_eq!(bits(&isolated), bits(&expected));
+                    assert_eq!(bits(&shared), bits(&img));
+                }
             }
         }
     }

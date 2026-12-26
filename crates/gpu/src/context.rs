@@ -286,6 +286,8 @@ pub(crate) struct Pool {
     free: HashMap<(u32, u32), std::collections::VecDeque<(wgpu::Texture, u64)>>,
     /// Counts frees, so the free list evicts the oldest texture first.
     stamp: u64,
+    /// Last free before the render began. Zero keeps the whole pool in the frame estimate.
+    render_stamp: u64,
     /// Bytes the free list may hold (0 = [`POOL_BUDGET`]); tests lower it per context.
     budget: usize,
     /// (texture, newest encoder open at its release).
@@ -473,6 +475,11 @@ impl Pool {
         use std::sync::atomic::Ordering::Relaxed;
         let b = tex_bytes(&t);
         let budget = self.budget();
+        if b > budget.saturating_sub(self.bytes) {
+            // Some of this render's working set might be evicted or not fit.
+            // Do not estimate it from just the surviving textures.
+            self.render_stamp = 0;
+        }
         if b > budget {
             return;
         }
@@ -518,16 +525,20 @@ impl Pool {
         self.free.entry((t.width(), t.height())).or_default().push_back((t, self.stamp));
     }
 
-    /// An output frame is done: sizes not asked for since age towards [`STALE_FRAMES`].
+    /// Age unused sizes even when this frame had no work on the device.
+    fn age(&mut self) {
+        self.frame += 1;
+        let (frame, free) = (self.frame, &self.free);
+        self.asked.retain(|k, f| frame - *f < STALE_FRAMES || free.contains_key(k));
+    }
+
     /// Returns the evicted bytes the caller should wait for: 0 when none still count, or when a
     /// previous wait cleared none and none has been freed since.
     fn frame_end(&mut self) -> usize {
         if let Some(work) = &mut self.metal {
             work.finish();
         }
-        self.frame += 1;
-        let (frame, free) = (self.frame, &self.free);
-        self.asked.retain(|k, f| frame - *f < STALE_FRAMES || free.contains_key(k));
+        self.age();
         let d = self.dying.load(std::sync::atomic::Ordering::Relaxed);
         if d == 0 {
             self.stalled = 0;
@@ -672,6 +683,26 @@ impl Pool {
         self.released.iter().map(|(t, _)| t).chain(owned).map(tex_bytes).fold(self.bytes, usize::saturating_add)
     }
 
+    /// Additional working textures another frame might need. The allocator peak already
+    /// includes every idle texture inherited from the viewer or the preceding queue job.
+    /// Every checkout that returns to the free list has a fresh stamp, even a warm hit.
+    /// Count those returns across the entire render, including simultaneous viewer work.
+    fn frame_retained(&self) -> usize {
+        if self.render_stamp == 0 || self.leased != 0 || !self.open.is_empty() || !self.owned.is_empty() || !self.released.is_empty() {
+            return self.retained();
+        }
+        // At rest the free list is the whole pool. Its queues are oldest first.
+        let mut touched = 0;
+        for q in self.free.values() {
+            let old = q.partition_point(|(_, stamp)| *stamp <= self.render_stamp);
+            if let Some((t, _)) = q.get(old) {
+                touched += (q.len() - old) * tex_bytes(t);
+            }
+        }
+        // No evidence from this job yet. Keep the old bound instead of reporting zero.
+        if touched == 0 { self.bytes } else { touched }
+    }
+
     fn take_owned(&mut self, owner: u64, w: u32, h: u32) -> Option<wgpu::Texture> {
         let t = self.owned.get_mut(&owner)?.get_mut(&(w, h))?.pop()?;
         self.asked.insert((w, h), self.frame);
@@ -698,6 +729,7 @@ impl Pool {
 
     fn clear(&mut self) {
         self.free.clear();
+        self.render_stamp = 0;
         self.bytes = 0;
     }
 
@@ -1358,7 +1390,7 @@ impl GpuContext {
         let peak = self.memcap.peak();
         // The packed buffers are retained in `now`. Each additional concurrent frame
         // needs its own pair, just as it needs its own working textures.
-        let retained = self.pool_retained_bytes() as u64 + self.packed_bytes();
+        let retained = self.pool_frame_bytes() as u64 + self.packed_bytes();
         let frame = if self.memcap.pressed() { budget } else { peak.saturating_sub(now).max(retained) };
         // The upload cache may still fill up to its budget.
         let uploads = self.uploads.lock().map(|u| u.resident_bytes()).unwrap_or(0);
@@ -1368,12 +1400,13 @@ impl GpuContext {
 
     /// Forget what earlier renders on this device needed, for [`Self::frame_memory`].
     pub(crate) fn restart_frame_memory(&self) {
-        self.memcap.restart(self.allocated_bytes());
-        if let Ok(mut pool) = self.pool.lock()
-            && let Some(work) = &mut pool.metal
-        {
-            work.restart();
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.render_stamp = pool.stamp;
+            if let Some(work) = &mut pool.metal {
+                work.restart();
+            }
         }
+        self.memcap.restart(self.allocated_bytes());
     }
 
     /// Bytes held by wgpu's device allocator (`0` on backends that do not report).
@@ -1929,6 +1962,11 @@ impl GpuContext {
         }
     }
 
+    /// The pool's contribution to the per-frame estimate, separate from its total residency.
+    pub(crate) fn pool_frame_bytes(&self) -> usize {
+        self.pool.lock().map(|p| p.frame_retained()).unwrap_or_default()
+    }
+
     /// Bytes of working textures the pool keeps for reuse (see [`GpuContext::trim_pool`]).
     pub fn pool_retained_bytes(&self) -> usize {
         self.pool.lock().map(|p| p.retained()).unwrap_or_default()
@@ -1944,6 +1982,14 @@ impl GpuContext {
     pub fn trim_pool(&self) {
         if let Ok(mut p) = self.pool.lock() {
             p.clear();
+        }
+    }
+
+    /// A CPU-only frame added no work or evictions. Leave pending callbacks
+    /// and the wait decision to the next GPU user, even during Auto timing.
+    pub(crate) fn pool_cpu_frame_end(&self) {
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.age();
         }
     }
 
@@ -2217,6 +2263,9 @@ pub(crate) struct Enc<'g> {
     /// Last source-resolution Z texture used in this render. The weak key identifies its
     /// decoded frame without keeping the host's channels alive.
     pub(crate) depth_source: Option<(Weak<AuxChannels>, GpuImage)>,
+    /// Last decoded byte picture expanded by this encoder. Never publish
+    /// a texture a different encoder could read before we submit its writes.
+    pub(crate) byte_source: Option<(Weak<effectcraft_render::disk_cache::Frame8>, GpuImage)>,
     /// A candidate for reuse only after the queue accepted its writes.
     pub(crate) damage: Option<Arc<crate::damage::Frame>>,
     pub(crate) atlas: Option<Arc<crate::classic3d::Atlas>>,
@@ -2264,19 +2313,7 @@ impl<'g> Enc<'g> {
 
     pub fn new(g: &'g GpuContext) -> Enc<'g> {
         let owner = g.pool.lock().map(|mut p| p.register()).unwrap_or(0);
-        Enc {
-            g,
-            depth_source: None,
-            damage: None,
-            atlas: None,
-            enc: None,
-            last_submit: None,
-            pending: 0,
-            missing: false,
-            resident_only: false,
-            owner,
-            lent: false,
-        }
+        Self::with_owner(g, owner, false)
     }
 
     /// An `Enc` for self-contained work (an effect chain): once it is dropped, its working
@@ -2288,9 +2325,14 @@ impl<'g> Enc<'g> {
     /// effect's intermediates stayed allocated until the frame ended.
     pub(crate) fn lent(g: &'g GpuContext) -> Enc<'g> {
         let owner = g.pool.lock().map(|mut p| p.lend()).unwrap_or(0);
+        Self::with_owner(g, owner, true)
+    }
+
+    fn with_owner(g: &'g GpuContext, owner: u64, lent: bool) -> Enc<'g> {
         Enc {
             g,
             depth_source: None,
+            byte_source: None,
             damage: None,
             atlas: None,
             enc: None,
@@ -2299,7 +2341,7 @@ impl<'g> Enc<'g> {
             missing: false,
             resident_only: false,
             owner,
-            lent: true,
+            lent,
         }
     }
 
@@ -2571,8 +2613,9 @@ impl<'g> Enc<'g> {
             let _ = self.g.memcap.should_wait(allocated, 0);
             return;
         }
-        // Release the reusable Z texture so the next submission can reclaim it too.
+        // Release reusable source textures so the next submission can reclaim them too.
         self.depth_source = None;
+        self.byte_source = None;
         let closing = self.enc.as_ref().map(|(_, id)| *id);
         let kept = self.g.kept_bytes(self.owner, closing);
         if !self.g.memcap.should_wait(allocated, kept) {
