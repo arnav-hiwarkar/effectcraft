@@ -1,6 +1,7 @@
 use std::env;
 use std::fs::File;
 use std::io::{self, Read, Write};
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
@@ -36,11 +37,15 @@ impl Drop for Permit {
 pub(super) struct Install {
     executable: File,
     api: &'static str,
+    #[cfg(target_os = "linux")]
     device: String,
+    #[cfg(target_os = "macos")]
+    path: PathBuf,
 }
 
 impl Install {
     pub(super) fn load() -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
         let (api, device) = match env::var("EFFECTCRAFT_HW_DECODE").as_deref() {
             Ok("cuda") => ("cuda", "0".to_owned()),
             Ok("vaapi") => {
@@ -53,6 +58,11 @@ impl Install {
             }
             _ => return Err(io::Error::other("select vaapi or cuda")),
         };
+        #[cfg(target_os = "macos")]
+        let api = match env::var("EFFECTCRAFT_HW_DECODE").as_deref() {
+            Ok("videotoolbox") => "videotoolbox",
+            _ => return Err(io::Error::other("select videotoolbox")),
+        };
         let path = PathBuf::from(env::var_os("EFFECTCRAFT_HW_FFMPEG").ok_or_else(|| io::Error::other("missing decoder executable"))?);
         if !path.is_absolute() || path.file_name().is_none_or(|name| name != "ffmpeg") {
             return Err(io::Error::other("expected an absolute path to ffmpeg"));
@@ -61,17 +71,46 @@ impl Install {
         if !before.is_file() || before.mode() & 0o6022 != 0 || before.mode() & 0o111 == 0 {
             return Err(io::Error::other("expected a protected regular executable"));
         }
-        let mut executable = File::open(path)?;
+        let mut executable = File::open(&path)?;
         let after = executable.metadata()?;
         let mut magic = [0; 4];
         executable.read_exact(&mut magic)?;
-        if magic != *b"\x7fELF" || (before.dev(), before.ino(), before.mode()) != (after.dev(), after.ino(), after.mode()) {
+        #[cfg(target_os = "linux")]
+        let native = magic == *b"\x7fELF";
+        // Little-endian 64-bit Mach-O or a universal binary.
+        #[cfg(target_os = "macos")]
+        let native = matches!(u32::from_be_bytes(magic), 0xcffa_edfe | 0xcafe_babe | 0xcafe_babf);
+        if !native || (before.dev(), before.ino(), before.mode()) != (after.dev(), after.ino(), after.mode()) {
             return Err(io::Error::other("expected an unchanged native executable"));
         }
-        Ok(Self { executable, api, device })
+        Ok(Self {
+            executable,
+            api,
+            #[cfg(target_os = "linux")]
+            device,
+            #[cfg(target_os = "macos")]
+            path,
+        })
     }
 
-    fn command(&self, batch: Batch) -> Command {
+    #[cfg(target_os = "macos")]
+    fn program(&self) -> io::Result<Command> {
+        // macOS lacks the Linux proc-fd launch path. Detect replacement
+        // between batches. As with its libraries, the operator must protect
+        // the executable and all parent directories through spawn.
+        let pinned = self.executable.metadata()?;
+        let current = self.path.symlink_metadata()?;
+        if !current.is_file()
+            || current.mode() & 0o6022 != 0
+            || current.mode() & 0o111 == 0
+            || (current.dev(), current.ino()) != (pinned.dev(), pinned.ino())
+        {
+            return Err(io::Error::other("hardware decoder installation changed"));
+        }
+        Ok(Command::new(&self.path))
+    }
+
+    fn command(&self, batch: Batch) -> io::Result<Command> {
         let format = batch.format;
         // Require a hardware surface as the *input* to hwdownload. No upload
         // filter or implicit conversion can paper over a software decode.
@@ -80,10 +119,16 @@ impl Install {
             Codec::Hevc => "hevc",
         };
         let pixel = if format.ten { "p010le" } else { "nv12" };
+        #[cfg(target_os = "linux")]
         let mut cmd = Command::new(format!("/proc/self/fd/{}", self.executable.as_raw_fd()));
+        #[cfg(target_os = "macos")]
+        let mut cmd = self.program()?;
         cmd.env_clear().env("LC_ALL", "C").current_dir("/");
         cmd.args(["-nostdin", "-v", "quiet", "-nostats", "-xerror", "-max_alloc", "67108864", "-filter_threads", "1", "-noauto_conversion_filters"]);
+        #[cfg(target_os = "linux")]
         cmd.args(["-hwaccel", self.api, "-hwaccel_device", &self.device, "-hwaccel_output_format", self.api]);
+        #[cfg(target_os = "macos")]
+        cmd.args(["-hwaccel", self.api, "-hwaccel_output_format", "videotoolbox_vld"]);
         cmd.args(["-threads:v", "1", "-err_detect", "explode", "-c:v", codec, "-protocol_whitelist", "pipe", "-f", "mov", "-i", "pipe:0"]);
         // Count decoded pictures, preserving PTS. Missing preroll then also
         // drops a wanted frame and fails the count or ordinal check.
@@ -93,12 +138,12 @@ impl Install {
         cmd.args(["-c:v", "rawvideo", "-threads:v", "1", "-pix_fmt", pixel, "-enc_time_base", &format!("1:{CLOCK}")]);
         cmd.args(["-f", "tee", "[f=framecrc:flush_packets=1]pipe:2|[f=rawvideo:flush_packets=1]pipe:1"]);
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        cmd
+        Ok(cmd)
     }
 
     pub(super) fn decode(&self, batch: Batch, input: Vec<u8>, permit: Arc<Permit>) -> io::Result<Vec<VideoFrame>> {
         let deadline = Instant::now() + Duration::from_secs(12);
-        let mut child = Running { child: Some(self.command(batch).spawn()?), permit };
+        let mut child = Running { child: Some(self.command(batch)?.spawn()?), permit };
         let process = child.child.as_mut().ok_or_else(stopped)?;
         let mut stdin = process.stdin.take().ok_or_else(stopped)?;
         let stdout = process.stdout.take().ok_or_else(stopped)?;
