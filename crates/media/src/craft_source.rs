@@ -6074,6 +6074,30 @@ mod tests {
     }
 
     #[test]
+    fn full_size_levels_after_a_float_movie_read_skip_the_decoder() {
+        use effectcraft_project::ItemId;
+        use effectcraft_render::{FloatCurve, FootageSource};
+
+        let movie = generated_h264_movie(8, 8, 0);
+        let pool = crate::MediaPool::new();
+        pool.set_read_ahead(false);
+        let (f, _) = pool.probe_and_add_bytes("mixed.mp4", movie.bytes.clone(), false).unwrap();
+        let t = f.frame_rate.tick_of(4);
+        let float = pool.frame_at(&f, t).unwrap();
+        let before = pool.stats().decodes;
+        let levels = |p: &crate::MediaPool| p.frame8(ItemId(1), &f, t, None, FloatCurve::Srgb).unwrap();
+        let packed = levels(&pool);
+        assert_eq!(pool.stats().decodes, before);
+        assert!(Arc::ptr_eq(&packed, &levels(&pool)));
+        assert!(Arc::ptr_eq(&float, &pool.frame_at(&f, t).unwrap()));
+        let cold = crate::MediaPool::new();
+        cold.add_bytes("mixed.mp4", movie.bytes);
+        assert_eq!(packed.rgba, levels(&cold).rgba);
+        let direct = cold.frame_at(&f, t).unwrap();
+        assert_eq!(float.data, direct.data, "a levels hit cannot substitute for float pixels");
+    }
+
+    #[test]
     fn same_movie_ordinal_on_two_native_clocks_keeps_both_pictures() {
         let movie = generated_h264_movie(24, 24, 0);
         let pool = crate::MediaPool::new();

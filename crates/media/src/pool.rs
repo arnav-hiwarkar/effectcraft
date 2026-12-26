@@ -25,6 +25,9 @@ use crate::{MediaError, Result};
 /// Default frame-cache budget: 1 GiB of decoded frames.
 pub const DEFAULT_BUDGET: usize = 1 << 30;
 
+/// Estimated non-pixel storage charged to each frame in the LRU.
+const ENTRY_OVERHEAD: usize = 64;
+
 /// The cache path of a missing image-sequence frame (no file can have this name).
 const PLACEHOLDER: &str = "\0missing frame";
 
@@ -73,6 +76,9 @@ struct Key {
 #[derive(Clone)]
 enum Pixels {
     F32(Arc<Image>),
+    /// Float pixels of an unturned, full-size RGBA8 or YUV8 frame. They can
+    /// supply exactly the same levels as a direct frame_to_rgba8 request.
+    Packable(Arc<Image>),
     Q8(Arc<Frame8>),
 }
 
@@ -83,7 +89,7 @@ impl Pixels {
     /// asked for reduced and then whole is one picture in both), and those are not other holders.
     fn unshared(&self, own: impl FnOnce(*const ()) -> usize) -> bool {
         let holders = match self {
-            Pixels::F32(img) => Arc::strong_count(img),
+            Pixels::F32(img) | Pixels::Packable(img) => Arc::strong_count(img),
             Pixels::Q8(f) => Arc::strong_count(f),
         };
         holders <= 1 || holders <= own(self.addr())
@@ -92,14 +98,14 @@ impl Pixels {
     /// Where the pixels are (the same for every reference to them).
     fn addr(&self) -> *const () {
         match self {
-            Pixels::F32(img) => Arc::as_ptr(img).cast(),
+            Pixels::F32(img) | Pixels::Packable(img) => Arc::as_ptr(img).cast(),
             Pixels::Q8(f) => Arc::as_ptr(f).cast(),
         }
     }
 
     fn bytes(&self) -> usize {
         match self {
-            Pixels::F32(img) => img.data.len() * std::mem::size_of::<Px>(),
+            Pixels::F32(img) | Pixels::Packable(img) => img.data.len() * std::mem::size_of::<Px>(),
             Pixels::Q8(f) => f.rgba.len(),
         }
     }
@@ -107,7 +113,7 @@ impl Pixels {
     /// The float picture (`None` for 8-bit levels).
     fn f32(self) -> Option<Arc<Image>> {
         match self {
-            Pixels::F32(img) => Some(img),
+            Pixels::F32(img) | Pixels::Packable(img) => Some(img),
             Pixels::Q8(_) => None,
         }
     }
@@ -195,7 +201,7 @@ impl Lru {
     /// [`Lru::insert`] with what decoding the frame took in microseconds (`None`: not timed, a
     /// typical cost).
     fn insert_took(&mut self, k: Key, img: Pixels, files: Arc<ReadFiles>, budget: usize, took: Option<u64>) {
-        let bytes = img.bytes() + 64;
+        let bytes = img.bytes() + ENTRY_OVERHEAD;
         let cost_us = took.map_or_else(|| effectcraft_render::memory::default_cost(bytes, effectcraft_render::memory::DEFAULT_FRAME_US_PER_MB), |t| t.max(1));
         self.clock += 1;
         let used = effectcraft_render::memory::tick();
@@ -221,7 +227,7 @@ impl Lru {
                 self.bytes -= e.bytes;
                 // ponytail: float buffers only; add 8-bit spares if their allocation shows up in a profile
                 if self.spare.len() < MAX_SPARE
-                    && let Pixels::F32(img) = e.img
+                    && let Some(img) = e.img.f32()
                     && let Ok(img) = Arc::try_unwrap(img)
                 {
                     self.spare.push(img.data);
@@ -1856,7 +1862,7 @@ impl Inner {
         rows: Option<(i64, i64)>,
     ) -> Result<Arc<Image>> {
         match Self::frame_px(self, footage, t, playback, size, float, false, rows, None)? {
-            Pixels::F32(img) => Ok(img),
+            Pixels::F32(img) | Pixels::Packable(img) => Ok(img),
             // (a float request's key never holds 8-bit levels)
             Pixels::Q8(_) => Err(MediaError::Decode(format!("{}: 8-bit frame for a float request", footage.path))),
         }
@@ -1942,17 +1948,15 @@ impl Inner {
                 reads::note_all(&files);
                 return Ok(img);
             }
-            // A movie frame at a reduced size kept as float (one that isn't 8-bit levels at that
-            // size, #4782): the float frame, not decoded again.
-            if loc.key.q8
-                && movie
-                && loc.key.size != (0, 0)
-                && let Some((img, files)) = c.lru.get(&Key { q8: false, ..loc.key.clone() })
-            {
+            // A mask, blend neighbour or deep render may already have decoded this
+            // exact frame. A reduced or wide float hit goes through the renderer's
+            // float fallback. Full-size 8-bit inputs can still use packed uploads.
+            let float_key = (loc.key.q8 && movie).then(|| Key { q8: false, ..loc.key.clone() });
+            if let Some((img, files)) = float_key.as_ref().and_then(|key| c.lru.get(key)) {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 drop(c);
                 reads::note_all(&files);
-                return Ok(img);
+                return Ok(self.levels_from_float(&loc.key, img, files, generation));
             }
             // A still decoded already for another size: resampled from its whole picture.
             if !movie {
@@ -1967,8 +1971,10 @@ impl Inner {
                     return Ok(self.keep(&loc.key, shape(whole), files, generation));
                 }
             }
-            // (one started before the file was forgotten is left to its own requests)
-            let Some(flight) = c.inflight.get(&source.key).filter(|f| !c.stale(&source.key.path, f.generation)).cloned() else { break };
+            // Levels may join a float decode already underway. Never go the other
+            // way: quantised levels cannot recover the original float samples.
+            let pending = |key: &Key| c.inflight.get(key).filter(|f| !c.stale(&key.path, f.generation)).cloned();
+            let Some(flight) = pending(&source.key).or_else(|| float_key.as_ref().and_then(pending)) else { break };
             let selection = vector.then(|| Arc::new(VectorSelection::new(footage, false)));
             if let Some(key) = &selection {
                 lock(&flight.vector_waiters).push(Arc::downgrade(key));
@@ -1983,9 +1989,8 @@ impl Inner {
                 // another size is not in the frame cache)
                 Waited::Got((Ok(whole), files)) => {
                     reads::note_all(&files);
-                    // (not 8-bit levels: the decoding request kept it under the float key)
-                    if loc.key.q8 && matches!(whole, Pixels::F32(_)) {
-                        return Ok(whole);
+                    if loc.key.q8 && !matches!(whole, Pixels::Q8(_)) {
+                        return Ok(self.levels_from_float(&loc.key, whole, files, generation));
                     }
                     return Ok(self.keep(&loc.key, shape(whole), files, generation));
                 }
@@ -2029,6 +2034,20 @@ impl Inner {
         Ok(if as_asked { whole } else { self.keep(&loc.key, shape(whole), files, generation) })
     }
 
+    /// Pack outside the cache lock. Keep both representations only if the
+    /// budget can hold the pair, so a single probe cannot evict its own source.
+    fn levels_from_float(&self, key: &Key, pixels: Pixels, files: Arc<ReadFiles>, generation: u64) -> Pixels {
+        use rayon::prelude::*;
+
+        let Pixels::Packable(img) = &pixels else { return pixels };
+        let levels: Vec<[u8; 4]> = img.data.par_iter().copied().map(effectcraft_raster::quantize_px_u8).collect();
+        let packed = Pixels::Q8(Arc::new(Frame8 { width: img.width, height: img.height, rgba: levels.into_flattened() }));
+        if pixels.bytes().saturating_add(packed.bytes()).saturating_add(2 * ENTRY_OVERHEAD) > self.budget() {
+            return packed;
+        }
+        self.keep(key, packed, files, generation)
+    }
+
     /// [`Inner::frame_at_rows`] of a request for rows (`loc.key.rows`): the whole frame at that
     /// size or the whole still from the frame cache, else the rows decoded now.
     fn frame_rows_of(self: &Arc<Self>, loc: &Loc, footage: &Footage) -> Result<Arc<Image>> {
@@ -2053,7 +2072,7 @@ impl Inner {
         let (img, files) = self.run_decode(&source, footage);
         reads::note_all(&files);
         match img? {
-            Pixels::F32(img) => Ok(Self::sized_still(img, loc, footage)),
+            Pixels::F32(img) | Pixels::Packable(img) => Ok(Self::sized_still(img, loc, footage)),
             Pixels::Q8(_) => Err(MediaError::Decode(format!("{}: 8-bit frame for a still", loc.key.path))),
         }
     }
@@ -2127,8 +2146,12 @@ impl Inner {
             let mut next = Self::locate(footage, next_t, float);
             next.key.size = loc.key.size;
             next.key.q8 = loc.key.q8;
-            // A sized 8-bit frame kept as float is a hit for `frame_px` too (#4782).
-            let float_hit = next.key.q8 && next.key.size != (0, 0) && c.lru.map.contains_key(&Key { q8: false, ..next.key.clone() });
+            // A float hit already supplies the next levels request. Leave packing
+            // to demand and avoid competing with an outstanding float decode.
+            let float_hit = next.key.q8 && {
+                let key = Key { q8: false, ..next.key.clone() };
+                c.lru.map.contains_key(&key) || c.inflight.contains_key(&key)
+            };
             if next.key != loc.key && !float_hit && !c.lru.map.contains_key(&next.key) && !c.inflight.contains_key(&next.key) {
                 self.prefetch(footage, next_t, size, float, loc.key.q8, c.forgets);
             }
@@ -2356,6 +2379,14 @@ impl Inner {
                 // a frame whose pixels cannot be made is as much a problem with the movie as one that cannot be decoded
                 let img = frame_to_image_in(&vf, op, buf)
                     .inspect_err(|e| self.note_problem(path, &slot, Work::Decode, footage.mpeg_picture_clock, &footage.codec, e))?;
+                use crate::convert::{FrameView, PixelsRef};
+                if !loc.key.q8
+                    && w == 0
+                    && turn == Orientation::NoTransforms
+                    && matches!(FrameView::from(&vf).data, PixelsRef::Rgba8(_) | PixelsRef::Yuv8 { .. })
+                {
+                    return Ok(Pixels::Packable(Arc::new(img)));
+                }
                 Ok(f32(turned(img, turn)))
             }
         }
