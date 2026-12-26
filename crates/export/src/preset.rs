@@ -4,7 +4,7 @@
 use effectcraft_project::{BitDepth, Comp};
 use effectcraft_time::FrameRate;
 
-use crate::render_queue::{Channels, FieldRender, H264Preset};
+use crate::render_queue::{Channels, FieldRender, H264Preset, OutputFormat};
 use crate::{Cx, Job};
 
 pub(crate) struct Decision {
@@ -20,7 +20,7 @@ impl Decision {
     pub fn summary(&self) -> String {
         let reorder = if self.preset == H264Preset::Speed { ", no B-frames" } else { "" };
         format!(
-            ", Auto chose {:?}{reorder} ({}, {}, {} slice workers, {:.1} MP/s per worker, target {:.3} bits/pixel, heuristic)",
+            ", Auto chose {:?}{reorder} ({}, {}, slice worker limit {}, {:.1} MP/s per worker, target {:.3} bits/pixel, heuristic)",
             self.preset,
             self.scene,
             self.reason,
@@ -44,13 +44,29 @@ fn scene(job: &Job<'_>, comp: &Comp, size: (u32, u32)) -> Result<bool, &'static 
     crate::cert::solid_motion(job, comp).ok_or("mixed or unclassified layers")
 }
 
-pub(crate) fn decide(cx: &Cx<'_>, comp: &Comp, size: (u32, u32), rate: FrameRate, total: u64, threads: Option<usize>) -> Decision {
-    // Mirror the private pool's slice layout. Additional cores cannot
-    // increase parallelism past the number of independent slices.
+impl Cx<'_> {
+    /// Keep the cache key and every encoder restart on the same concrete setting.
+    pub(crate) fn h264_preset(&self) -> H264Preset {
+        self.h264_auto.get().map_or(self.output.h264_preset, |choice| choice.preset)
+    }
+}
+
+pub(crate) fn slices(height: u32) -> usize {
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
-    let workers = threads.unwrap_or(cores).min(cores).min(size.1.div_ceil(64) as usize).max(1);
-    let pixels = f64::from(size.0) * f64::from(size.1) * rate.as_f64();
-    choose(scene(cx.job, comp, size), pixels, workers, cx.output.bitrate_kbps.max(100), total)
+    cores.min(height.div_ceil(64) as usize).max(1)
+}
+
+pub(crate) fn admit(cx: &Cx<'_>, comp: &Comp, size: (u32, u32), rate: FrameRate, total: u64, threads: Option<usize>, external: bool) {
+    // A helper may still decline before its first submission. Wait for
+    // readmission so software sees its own worker limit, never the helper's.
+    if external || cx.output.format != OutputFormat::H264 || cx.output.h264_preset != H264Preset::Auto {
+        return;
+    }
+    cx.h264_auto.get_or_init(|| {
+        let workers = slices(size.1).min(threads.unwrap_or(usize::MAX)).max(1);
+        let pixels = f64::from(size.0) * f64::from(size.1) * rate.as_f64();
+        choose(scene(cx.job, comp, size), pixels, workers, cx.output.bitrate_kbps.max(100), total)
+    });
 }
 
 fn choose(motion: Result<bool, &'static str>, pixels: f64, workers: usize, kbps: u32, total: u64) -> Decision {

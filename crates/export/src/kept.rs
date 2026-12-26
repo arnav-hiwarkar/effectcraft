@@ -613,7 +613,7 @@ impl<'c, 'a> Stream<'c, 'a> {
             opus_application: Default::default(),
             // Auto may resolve differently under another worker grant. Match
             // the concrete preset, including its frame reordering contract.
-            h264_preset: cx.h264_auto.get().map_or(cx.output.h264_preset, |choice| choice.preset),
+            h264_preset: cx.h264_preset(),
             ..cx.output.clone()
         };
         let key = hash(|h| {
