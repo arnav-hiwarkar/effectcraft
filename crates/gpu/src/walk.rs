@@ -630,20 +630,25 @@ fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canv
     let opacity = r.layer_opacity(ctx, layer);
     let Some(foot) = r.adjustment_footprint(ctx, layer) else { return Some(()) };
     let (w, h) = (canvas.width, canvas.height);
-    let matte = if foot.img.is_empty() {
-        e.zeros(w, h)
-    } else {
+    let crop = !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_ADJUST_CROP").is_ok_and(|v| v == "1");
+    let matte = if crop && !foot.img.is_empty() && opacity.is_finite() {
         // Keep one placement even on refusal. A transform may read an expression.
         let at = r.placement(ctx, layer, &foot);
-        if !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_ADJUST_CROP").is_ok_and(|v| v == "1") {
-            if let Some(window) = r.adjustment_window(ctx, layer, (w, h), &foot, &at) {
-                return adjustment::draw(e, r, ctx, layer, canvas, opacity, window);
+        match r.adjustment_window(ctx, layer, (w, h), &foot, &at) {
+            Ok(window) => {
+                let result = adjustment::draw(e, r, ctx, layer, canvas, opacity, window);
+                if result.is_none() {
+                    log::trace!(target: "effectcraft_gpu", "adjustment crop failed, retrying layer on CPU");
+                }
+                return result;
             }
-            log::trace!(target: "effectcraft_gpu", "adjustment crop declined, using full canvas");
+            Err(reason) => log::trace!(target: "effectcraft_gpu", "adjustment crop declined ({reason}), using full canvas"),
         }
         let src = e.g.upload_buf(&foot)?;
         let clear = e.zeros(w, h);
         place_uploaded(e, &clear, &src, &at, BlendMode::Normal, 1.0, None)
+    } else {
+        place(e, r, ctx, layer, &foot, &e.zeros(w, h), BlendMode::Normal, 1.0, None)?
     };
     let matte = track_matte(e, r, ctx, layer, matte, None)?;
     let (mut adjusted, offset, _) = adjustment::effects(e, r, ctx, layer, canvas, [0.0; 2])?;

@@ -7,7 +7,8 @@ use super::{BlendMode, Buf, Coverage, EvalCtx, Image, Layer, LayerSource, Mat3, 
 impl Renderer<'_> {
     /// The trimmed coverage image, its absolute rectangle, and the rectangle
     /// of backdrop pixels needed by the GPU effect stack. An empty image means
-    /// that no pixel is covered. None requests ordinary whole-canvas rendering.
+    /// that no pixel is covered. A refusal names the reason for keeping the
+    /// whole canvas, for the compositor's trace.
     pub fn adjustment_window(
         &self,
         ctx: &EvalCtx,
@@ -15,7 +16,7 @@ impl Renderer<'_> {
         size: (u32, u32),
         foot: &Buf,
         placement: &Placement,
-    ) -> Option<(Image, PxRect, PxRect)> {
+    ) -> Result<(Image, PxRect, PxRect), &'static str> {
         let independent = |l: &Layer| {
             matches!(l.source, LayerSource::Solid { .. }) && self.independent_2d(ctx, l) && !l.props.any_prop(&mut |p| p.has_expression())
         };
@@ -29,18 +30,18 @@ impl Renderer<'_> {
             || !self.opts.scale.is_finite()
             || self.opts.scale <= 0.0
         {
-            return None;
+            return Err("requires independent 2D Normal or Screen adjustment on the root canvas");
         }
         // A provider with its own effects could trigger another device pass
         // while preparing the coverage. Leave those on the existing route.
         if let Some((m, _)) = self.track_matte(ctx, layer)
             && (!independent(m) || m.switches.adjustment || (m.switches.effects && m.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled))))
         {
-            return None;
+            return Err("track matte requires ordinary placement");
         }
-        let reach = self.device_adjustment_reach(ctx, layer)?;
+        let reach = self.device_adjustment_reach(ctx, layer).ok_or("unproved effect support")?;
         if reach >= size.0.max(size.1) {
-            return None;
+            return Err("effect support spans the canvas");
         }
         // The normal isolation limit rejects a comp-sized source even if
         // its masks leave a tiny footprint. At identity the source alpha
@@ -53,10 +54,11 @@ impl Renderer<'_> {
         {
             let [x0, y0, x1, y1] = Coverage::support(&foot.img).unwrap_or_default();
             let clipped = Renderer { clip: Some(PxRect { x0, y0, x1, y1 }), ..*self };
-            clipped.isolated_crop(size, placement, foot, 1.0)?
+            clipped.isolated_crop(size, placement, foot, 1.0)
         } else {
-            self.isolated_crop(size, placement, foot, 1.0)?
-        };
+            self.isolated_crop(size, placement, foot, 1.0)
+        }
+        .ok_or("unbounded or large placement")?;
         let matte = self.trim_adjustment(ctx, layer, crop, size);
         let covered = matte.rect();
         let input = PxRect {
@@ -69,9 +71,9 @@ impl Renderer<'_> {
         // under 8 MiB and leave large sweeps on resident device placement.
         let pixels = u64::from(input.x1 - input.x0) * u64::from(input.y1 - input.y0);
         if pixels > u64::from(size.0) * u64::from(size.1) / 2 || matte.image.data.len() > 512 * 1024 {
-            return None;
+            return Err("input exceeds half the canvas or coverage upload exceeds 8 MiB");
         }
-        Some((matte.image, covered, input))
+        Ok((matte.image, covered, input))
     }
 
     /// The GPU uses the same sampled Gaussian and three box radii as

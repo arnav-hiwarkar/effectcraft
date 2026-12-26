@@ -35,7 +35,7 @@ fn scene(depth: BitDepth, mode: BlendMode, kind: MatteKind) -> Scene {
 fn window(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option<(Image, PxRect, PxRect)> {
     let foot = r.adjustment_footprint(ctx, layer)?;
     let at = r.placement(ctx, layer, &foot);
-    r.adjustment_window(ctx, layer, (ctx.comp.width, ctx.comp.height), &foot, &at)
+    r.adjustment_window(ctx, layer, (ctx.comp.width, ctx.comp.height), &foot, &at).ok()
 }
 
 #[test]
