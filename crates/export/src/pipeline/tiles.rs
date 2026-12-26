@@ -182,68 +182,70 @@ impl Grid {
         mode.accepts(&small, img.width, img.height).then_some((grid, small))
     }
 
-    /// Only the first differing code requires a private copy. On a complete
-    /// hit leave even the previous allocation untouched. Both pictures are
-    /// constant per cell phase throughout each tile by construction.
-    fn expand<'a, T: Copy + Eq + Default>(&self, src: &Planes<T>, previous: Option<&'a Planes<T>>) -> Option<Cow<'a, Planes<T>>> {
+    /// In both poses every cell of a tile has the same four phases. Check
+    /// all six codes at the origin, including both rows of a mixed cell.
+    fn matches_cell<T: Eq>(&self, src: &Planes<T>, old: &Planes<T>, i: usize, j: usize, cw: usize) -> bool {
+        let sw = self.x.len() - 1;
+        let c = j * sw + i;
+        let y = 4 * j * sw + 2 * i;
+        let a = self.y[j] * cw + self.x[i];
+        let b = 4 * self.y[j] * cw + 2 * self.x[i];
+        old.u[a] == src.u[c]
+            && old.v[a] == src.v[c]
+            && old.y[b..b + 2] == src.y[y..y + 2]
+            && old.y[b + 2 * cw..][..2] == src.y[y + 2 * sw..][..2]
+    }
+
+    /// Expand one plane in scan order. A unit is a horizontal pair for
+    /// luma and a single code for chroma. Repeat whole bands so the second
+    /// luma row never takes on the first row's phase.
+    fn plane<T: Copy>(&self, src: &[T], rows: usize, cw: usize, ch: usize) -> Vec<T> {
+        let sw = self.x.len() - 1;
+        if sw == cw && self.y.len() == 2 {
+            return src.repeat(ch);
+        }
+        let mut dst = Vec::with_capacity(rows * cw * ch);
+        for (ys, band) in self.y.windows(2).zip(src.chunks_exact(rows * sw)) {
+            let start = dst.len();
+            if sw == cw {
+                dst.extend_from_slice(band);
+            } else {
+                for row in band.chunks_exact(sw) {
+                    for (xs, &code) in self.x.windows(2).zip(row) {
+                        dst.resize(dst.len() + xs[1] - xs[0], code);
+                    }
+                }
+            }
+            let end = rows * cw * ys[1];
+            while dst.len() < end {
+                let n = (dst.len() - start).min(end - dst.len());
+                dst.extend_from_within(start..start + n);
+            }
+        }
+        dst
+    }
+
+    /// A shared predecessor cannot be patched. On a miss, write each
+    /// output code once from the compact picture or its expanded rows.
+    fn expand<'a, T: Copy + Eq>(&self, src: &Planes<T>, previous: Option<&'a Planes<T>>) -> Option<Cow<'a, Planes<T>>> {
         let (cw, ch) = (*self.x.last()?, *self.y.last()?);
         let sw = self.x.len() - 1;
-        // A full-width horizontal ramp produces one complete row pair.
-        // Both poses have the same row pattern throughout the frame or
-        // their joint grid would have more Y cuts. Compare every column,
-        // then expand contiguously instead of walking the frame by column.
-        if sw == cw && self.y.len() == 2 {
-            if let Some(old) = previous
-                && old.y.starts_with(&src.y)
-                && old.u.starts_with(&src.u)
-                && old.v.starts_with(&src.v)
-            {
+        if let Some(old) = previous {
+            let same = if sw == cw && self.y.len() == 2 {
+                old.y.starts_with(&src.y) && old.u.starts_with(&src.u) && old.v.starts_with(&src.v)
+            } else {
+                (0..self.y.len() - 1).all(|j| (0..sw).all(|i| self.matches_cell(src, old, i, j, cw)))
+            };
+            if same {
                 return Some(Cow::Borrowed(old));
             }
-            log::trace!(target: "effectcraft_export", "tiles420 cells={} converted={cw} written={} copied=false", cw * ch, cw * ch);
-            return Some(Cow::Owned(Planes { y: src.y.repeat(ch), u: src.u.repeat(ch), v: src.v.repeat(ch) }));
         }
-        let mut out = match previous {
-            Some(p) => Cow::Borrowed(p),
-            None => Cow::Owned(Planes { y: vec![T::default(); 4 * cw * ch], u: vec![T::default(); cw * ch], v: vec![T::default(); cw * ch] }),
-        };
-        let mut written = 0;
-        for (j, ys) in self.y.windows(2).enumerate() {
-            for (i, xs) in self.x.windows(2).enumerate() {
-                let c = j * sw + i;
-                let y = 4 * j * sw + 2 * i;
-                let top = [src.y[y], src.y[y + 1]];
-                let bottom = [src.y[y + 2 * sw], src.y[y + 2 * sw + 1]];
-                let (u, v) = (src.u[c], src.v[c]);
-                if let Some(old) = previous {
-                    let a = ys[0] * cw + xs[0];
-                    let b = 4 * ys[0] * cw + 2 * xs[0];
-                    if old.u[a] == u && old.v[a] == v && old.y[b..b + 2] == top && old.y[b + 2 * cw..][..2] == bottom {
-                        continue;
-                    }
-                }
-                written += (xs[1] - xs[0]) * (ys[1] - ys[0]);
-                let dst = out.to_mut();
-                for cy in ys[0]..ys[1] {
-                    let chroma = cy * cw + xs[0]..cy * cw + xs[1];
-                    dst.u[chroma.clone()].fill(u);
-                    dst.v[chroma].fill(v);
-                    for (dy, pair) in [top, bottom].into_iter().enumerate() {
-                        let start = (2 * cy + dy) * 2 * cw;
-                        let row = &mut dst.y[start + 2 * xs[0]..start + 2 * xs[1]];
-                        row.as_chunks_mut::<2>().0.fill(pair);
-                    }
-                }
-            }
-        }
-        log::trace!(
-            target: "effectcraft_export",
-            "tiles420 cells={} converted={} written={written} copied={}",
-            cw * ch,
-            src.u.len(),
-            previous.is_some() && written != 0,
-        );
-        Some(out)
+        log::trace!(target: "effectcraft_export", "tiles420 cells={} converted={} written={} copied=false", cw * ch, src.u.len(), cw * ch);
+        Some(Cow::Owned(Planes {
+            y: self.plane(src.y.as_chunks::<2>().0, 2, cw, ch).into_flattened(),
+            u: self.plane(&src.u, 1, cw, ch),
+            v: self.plane(&src.v, 1, cw, ch),
+        }))
     }
 
     fn picture(&self, small: Pixels, previous: Option<&Arc<Pixels>>) -> Option<Arc<Pixels>> {
@@ -659,6 +661,32 @@ mod tests {
         other.sparse_tiles = true;
         let fresh = render(&other, 7, Codes420::Ten);
         assert!(!Arc::ptr_eq(&words[0], &fresh[0]));
+    }
+
+    #[test]
+    fn unequal_bands_repeat_complete_row_pairs_and_replace_every_phase() {
+        let grid = Grid { x: vec![0, 1, 5, 7], y: vec![0, 3, 4, 9] };
+        let mut src = Planes { y: (400u16..436).collect(), u: (500..509).collect(), v: (600..609).collect() };
+        let old = grid.expand(&src, None).unwrap().into_owned();
+        // Last mixed cell, bottom right only. A top-row probe would hold.
+        *src.y.last_mut().unwrap() += 1;
+        let out = grid.expand(&src, Some(&old)).unwrap();
+        assert_ne!(*out, old);
+        let mut expected = Planes { y: Vec::new(), u: Vec::new(), v: Vec::new() };
+        for j in [0, 0, 0, 1, 2, 2, 2, 2, 2] {
+            for dy in 0..2 {
+                for i in [0, 1, 1, 1, 1, 2, 2] {
+                    let y = (2 * j + dy) * 6 + 2 * i;
+                    expected.y.extend_from_slice(&src.y[y..y + 2]);
+                    if dy == 0 {
+                        expected.u.push(src.u[3 * j + i]);
+                        expected.v.push(src.v[3 * j + i]);
+                    }
+                }
+            }
+        }
+        assert_eq!(*out, expected);
+        assert!(matches!(grid.expand(&src, Some(&expected)), Some(Cow::Borrowed(_))));
     }
 
     #[test]

@@ -37,6 +37,7 @@ mod damage;
 mod dependencies;
 #[cfg(not(target_arch = "wasm32"))]
 mod finished;
+mod glyph;
 mod held;
 mod matte;
 mod nested;
@@ -76,13 +77,14 @@ pub struct LayerCache {
 enum CachedPixels {
     Layer(Arc<Buf>),
     Backdrop(Arc<Vec<[u8; 4]>>),
+    Glyph(Arc<glyph::Glyph>),
 }
 
 impl CachedPixels {
     fn layer(&self) -> Option<&Arc<Buf>> {
         match self {
             Self::Layer(buf) => Some(buf),
-            Self::Backdrop(_) => None,
+            Self::Backdrop(_) | Self::Glyph(_) => None,
         }
     }
 
@@ -90,6 +92,7 @@ impl CachedPixels {
         match self {
             Self::Layer(buf) => Arc::strong_count(buf) == 1,
             Self::Backdrop(px) => Arc::strong_count(px) == 1,
+            Self::Glyph(glyph) => Arc::strong_count(glyph) == 1 && glyph.free(),
         }
     }
 }
@@ -664,6 +667,7 @@ impl LayerCache {
     ) -> Option<(CachedPixels, Arc<ReadFiles>)> {
         let bytes = match &pixels {
             CachedPixels::Layer(buf) => buf_bytes(buf),
+            CachedPixels::Glyph(glyph) => glyph.bytes(),
             CachedPixels::Backdrop(px) => px.capacity().checked_mul(size_of::<[u8; 4]>())?,
         };
         let cost_us = took.map_or_else(
