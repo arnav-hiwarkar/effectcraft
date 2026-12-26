@@ -87,13 +87,9 @@ impl Fake {
         let encode = match self.scenario.as_str() {
             "nv12" => vec![caps, nv12],
             "surface_refused" => vec![nv12],
-            "p010le" => vec![EncodeCaps {
-                codec: "hevc".into(),
-                profiles: vec!["main10".into()],
-                bit_depths: vec![10],
-                surface_formats: vec!["p010le".into()],
-                ..caps
-            }],
+            "p010le" => {
+                vec![EncodeCaps { codec: "hevc".into(), profiles: vec!["main10".into()], bit_depths: vec![10], surface_formats: vec!["p010le".into()], ..caps }]
+            }
             "split_surface" => vec![
                 EncodeCaps { codec: "hevc".into(), ..nv12.clone() },
                 EncodeCaps { profiles: vec!["main".into()], ..nv12.clone() },
@@ -108,9 +104,7 @@ impl Fake {
                 EncodeCaps { codec: "hevc".into(), profiles: vec!["main".into()], bit_depths: vec![10], ..caps.clone() },
                 EncodeCaps { profiles: vec!["main10".into()], bit_depths: vec![8, 10], ..caps },
             ],
-            "cqp" => vec![EncodeCaps {
-                codec: "hevc".into(), profiles: vec!["main".into()], rate_control: vec!["hevc_cqp".into()], ..caps
-            }],
+            "cqp" => vec![EncodeCaps { codec: "hevc".into(), profiles: vec!["main".into()], rate_control: vec!["hevc_cqp".into()], ..caps }],
             "vt_quality" => vec![EncodeCaps { rate_control: vec!["vt_quality_permille".into()], ..caps }],
             "split_caps" => vec![
                 EncodeCaps { bit_depths: vec![10], ..caps.clone() },
@@ -516,9 +510,12 @@ fn mixed_surfaces(h: &mut VideoHelper, ten: bool) -> Result<bool, VideoError> {
         }
     }
     let packets = h.finish(job)?;
-    Ok(packets.len() == want.len() && packets.iter().zip(want).enumerate().all(|(i, (packet, bytes))| {
-        packet.pts == i as i64 && packet.dts == packet.pts && packet.key == (i == 0) && packet.data == bytes
-    }))
+    Ok(packets.len() == want.len()
+        && packets
+            .iter()
+            .zip(want)
+            .enumerate()
+            .all(|(i, (packet, bytes))| packet.pts == i as i64 && packet.dts == packet.pts && packet.key == (i == 0) && packet.data == bytes))
 }
 
 fn planar_only(h: &mut VideoHelper) -> Result<bool, VideoError> {
@@ -602,7 +599,8 @@ fn check_capabilities(exe: &Path) -> bool {
             h.open_cqp_encoder_bounded(&point, 22, 16 << 20, |config, samples| {
                 seen = config == [1, 2, 3] && samples == &[vec![1], vec![2], vec![3]];
                 accept
-            }).map(|job| job.hardware)
+            })
+            .map(|job| job.hardware)
         });
         let outcome = match accept {
             true => matches!(result, Some(Ok(true))),

@@ -11,9 +11,9 @@ use effectcraft_engine::project::render_queue::OutputFormat;
 #[cfg(not(target_arch = "wasm32"))]
 use effectcraft_engine::render_queue::{PlannedOutput, Publication};
 use effectcraft_engine::{ExportJob, ExportResult, Exporter, Importer, Session};
-use effectcraft_project::Footage;
 #[cfg(target_os = "linux")]
 pub use effectcraft_export::peak;
+use effectcraft_project::Footage;
 pub use effectcraft_script as script;
 
 pub mod app_dirs;

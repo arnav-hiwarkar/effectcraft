@@ -73,11 +73,7 @@ impl<'g> Owner<'g> {
                 std::thread::sleep(POLL_INTERVAL);
                 continue;
             }
-            let next = if pending.is_empty() {
-                requests.recv().map_err(|_| RecvTimeoutError::Disconnected)
-            } else {
-                requests.recv_timeout(POLL_INTERVAL)
-            };
+            let next = if pending.is_empty() { requests.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { requests.recv_timeout(POLL_INTERVAL) };
             match next {
                 Ok(request) => self.dispatch(request, pending)?,
                 Err(RecvTimeoutError::Timeout) => (),

@@ -6,8 +6,8 @@
 mod aac_worker;
 mod even;
 mod period_packets;
-mod surface;
 pub(crate) mod priors;
+mod surface;
 
 use std::borrow::Cow;
 use std::io::Write;
@@ -97,7 +97,10 @@ pub(crate) enum Input {
     },
     /// Only 8-bpc renders may enter through the packed CPU compositor.
     ByteSurface(ByteSurface),
-    Surface { format: SurfaceFormat, lease: bool },
+    Surface {
+        format: SurfaceFormat,
+        lease: bool,
+    },
     ProRes(ChromaFormat),
 }
 
@@ -156,14 +159,18 @@ impl Input {
             Self::ByteSurface(layout) => {
                 // Auto and GPU retries can return floats even at 8 bpc. Keep the
                 // byte rounding and a patchable result across the next window.
-                if channels == Channels::Rgb && let Some(bytes) = layout.pack_over(img, comp.background, w, h) {
+                if channels == Channels::Rgb
+                    && let Some(bytes) = layout.pack_over(img, comp.background, w, h)
+                {
                     Pixels::ByteSurface(layout, bytes)
                 } else {
                     self.of_rgba8(job.pixels(img, comp, channels, w, h), w, h)
                 }
             }
             Self::Surface { format, .. } => {
-                if channels == Channels::Rgb && let Some(bytes) = surface::pack(img, comp.background, format, w, h) {
+                if channels == Channels::Rgb
+                    && let Some(bytes) = surface::pack(img, comp.background, format, w, h)
+                {
                     Pixels::Surface(format, bytes)
                 } else {
                     self.planar().pack(job, comp, img, channels, w, h)
@@ -662,8 +669,8 @@ fn prepare_audio(brand: Brand, output: &OutputModule, samples: u64, movie_ts: u3
     }
     let kbps = output.aac_target_kbps();
     let config = craft_audio::aac::EncoderConfig::cbr(sr, chans as usize, kbps * 1000);
-    let encoder = craft_audio::aac::Encoder::new(config)
-        .map_err(|e| ExportError::Unsupported(format!("AAC at {sr} Hz, {chans} channels and {kbps} kbps: {e}")))?;
+    let encoder =
+        craft_audio::aac::Encoder::new(config).map_err(|e| ExportError::Unsupported(format!("AAC at {sr} Hz, {chans} channels and {kbps} kbps: {e}")))?;
     let entry = SampleEntry::aac(encoder.audio_specific_config(), chans, sr);
     if !matches!(&entry.codec, CodecConfig::Aac(c) if c.object_type == 2 && c.sample_rate == sr && c.channels() == chans) {
         return Err(enc("AAC-LC decoder configuration disagrees with the requested audio track"));
@@ -860,11 +867,8 @@ impl MovieWorkers {
             // Bound every fresh run, including restarts after replay. Don't
             // assume a transient per-job frame cap will still apply later.
             let independent = (job.even_groups && format == OutputFormat::Av1) || job.output.codec.rate_control == RateControlMode::Quality;
-            let groups = if keyint > 0 && independent && !job.deferred() && !job.draws_movies() {
-                total.div_ceil(u64::from(keyint)).min(16) as usize
-            } else {
-                1
-            };
+            let groups =
+                if keyint > 0 && independent && !job.deferred() && !job.draws_movies() { total.div_ceil(u64::from(keyint)).min(16) as usize } else { 1 };
             let width = groups.min((320 << 20) / picture).min(rayon::current_num_threads()).max(1);
             (EncoderWork::ClosedGroups, width, picture)
         };
@@ -1031,20 +1035,27 @@ impl Repeats<'_> {
             })
             .collect();
         let mut done = 0;
-        encode_batch(encoders, &runs, |v, (index, run), _| priors::submit(producer, v, &run[0], *index), cap, encoded, |packets| {
-            let run = runs[done].1;
-            done += 1;
-            if run.len() > 1 && !independent_sample(&packets) {
-                return Err(enc("cannot repeat a dependent movie sample"));
-            }
-            if done == runs.len() && independent_sample(&packets) {
-                self.last = continuing_picture(frames).map(|p| (p, packets[0].clone()));
-            }
-            for _ in 1..run.len() {
-                emit(packets.clone())?;
-            }
-            emit(packets)
-        })
+        encode_batch(
+            encoders,
+            &runs,
+            |v, (index, run), _| priors::submit(producer, v, &run[0], *index),
+            cap,
+            encoded,
+            |packets| {
+                let run = runs[done].1;
+                done += 1;
+                if run.len() > 1 && !independent_sample(&packets) {
+                    return Err(enc("cannot repeat a dependent movie sample"));
+                }
+                if done == runs.len() && independent_sample(&packets) {
+                    self.last = continuing_picture(frames).map(|p| (p, packets[0].clone()));
+                }
+                for _ in 1..run.len() {
+                    emit(packets.clone())?;
+                }
+                emit(packets)
+            },
+        )
     }
 }
 
@@ -1211,14 +1222,7 @@ fn encode_reusing(
     Ok(())
 }
 
-pub(crate) async fn movie(
-    job: &Cx<'_>,
-    comp: &Comp,
-    w: u32,
-    h: u32,
-    st: &mut State<'_>,
-    mut companions: Option<&mut dyn Av1Muxes>,
-) -> Result<Report> {
+pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>, mut companions: Option<&mut dyn Av1Muxes>) -> Result<Report> {
     let rate = job.settings.rate(comp);
     let fmt = job.output.format;
     let channels = match job.output.channels {
@@ -1405,8 +1409,14 @@ pub(crate) async fn movie(
     // boundary, or use this handoff for a job that must retain input read logs.
     let streaming = || match input.planar() {
         Input::Yuv420(_) | Input::Main10 { .. }
-            if brand == Brand::Mp4 && channels == Channels::Rgb && job.options.kept.is_none()
-                && window.frames > 1 && job.stream_planes(beside, comp, (w, h), input) => Some(input),
+            if brand == Brand::Mp4
+                && channels == Channels::Rgb
+                && job.options.kept.is_none()
+                && window.frames > 1
+                && job.stream_planes(beside, comp, (w, h), input) =>
+        {
+            Some(input)
+        }
         _ => None,
     };
     // Single-stream encoders overlap each batch with the next render.
@@ -1606,7 +1616,9 @@ pub(crate) async fn movie(
                 write_video(&mut audio, &mut mux, &ps, end, &mut capture)?;
             }
             audio_after(&mut audio, &mut mux, end, &mut cursor)?;
-        } else if ready.is_empty() && let Some(source) = streaming() {
+        } else if ready.is_empty()
+            && let Some(source) = streaming()
+        {
             // A one-picture handoff releases each CPU copy as soon as the encoder
             // accepts it. Dropping either endpoint releases its blocked peer.
             let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Arc<Pixels>)>(1);
@@ -1615,18 +1627,20 @@ pub(crate) async fn movie(
                 let frames = (i..end).collect::<Vec<_>>();
                 job.send_planes(comp, &frames, held, (w, h), source, |k, picture| tx.send((k, picture)).is_ok())
             };
-            let (encoded_end, rendered) = job.beside(beside, produce, || -> Result<u64> {
-                let mut next = i;
-                for (k, picture) in rx {
-                    if k != next || k >= end {
-                        return Err(enc("out-of-order packed frame"));
+            let (encoded_end, rendered) = job
+                .beside(beside, produce, || -> Result<u64> {
+                    let mut next = i;
+                    for (k, picture) in rx {
+                        if k != next || k >= end {
+                            return Err(enc("out-of-order packed frame"));
+                        }
+                        let packets = job.timed(Stage::Encode, || priors::submit(producer.as_ref(), gops.first().as_mut(), &picture, k))?;
+                        next += 1;
+                        write_video(&mut audio, &mut mux, &packets, next, &mut capture)?;
                     }
-                    let packets = job.timed(Stage::Encode, || priors::submit(producer.as_ref(), gops.first().as_mut(), &picture, k))?;
-                    next += 1;
-                    write_video(&mut audio, &mut mux, &packets, next, &mut capture)?;
-                }
-                Ok(next)
-            }).await?;
+                    Ok(next)
+                })
+                .await?;
             let written = encoded_end?;
             rendered?;
             if written != end {

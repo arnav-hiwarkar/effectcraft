@@ -84,14 +84,10 @@ mod tests {
             let contents = star.props.sub_mut("contents").unwrap();
             contents.children.push(build::shape_star(ids, true, 5.0, [0.0; 2], 8.0, 4.0).into());
             contents.children.push(build::shape_fill(ids, [1.0, 0.3, 0.1, 1.0]).into());
-            star.props.prop_mut("transform/position").unwrap().keys = vec![
-                Keyframe::new(Tick::ZERO, Value::Vec3([48.0, y, 0.0])),
-                Keyframe::new(rate.tick_of(15), Value::Vec3([137.0, y, 0.0])),
-            ];
-            star.props.prop_mut("transform/rotation").unwrap().keys = vec![
-                Keyframe::new(Tick::ZERO, Value::Scalar(0.0)),
-                Keyframe::new(rate.tick_of(15), Value::Scalar(90.0)),
-            ];
+            star.props.prop_mut("transform/position").unwrap().keys =
+                vec![Keyframe::new(Tick::ZERO, Value::Vec3([48.0, y, 0.0])), Keyframe::new(rate.tick_of(15), Value::Vec3([137.0, y, 0.0]))];
+            star.props.prop_mut("transform/rotation").unwrap().keys =
+                vec![Keyframe::new(Tick::ZERO, Value::Scalar(0.0)), Keyframe::new(rate.tick_of(15), Value::Scalar(90.0))];
             comp.layers.push(star);
         }
         let mut panel = build::layer(&mut project, &comp, "Panel", LayerSource::Shape, (w, h), None);

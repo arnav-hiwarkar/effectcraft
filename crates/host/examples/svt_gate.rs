@@ -6,8 +6,18 @@ use std::process::ExitCode;
 use serde_json::Value;
 
 const SCENES: [(&str, u64); 12] = [
-    ("demo", 300), ("title", 180), ("cards", 90), ("moving", 60), ("grid", 60), ("footage", 60),
-    ("fractal", 30), ("three", 30), ("mattes", 30), ("mblur", 30), ("moving4k", 30), ("cards4k", 30),
+    ("demo", 300),
+    ("title", 180),
+    ("cards", 90),
+    ("moving", 60),
+    ("grid", 60),
+    ("footage", 60),
+    ("fractal", 30),
+    ("three", 30),
+    ("mattes", 30),
+    ("mblur", 30),
+    ("moving4k", 30),
+    ("cards4k", 30),
 ];
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -42,12 +52,7 @@ fn point(v: &Value, backend: &str, source: &str) -> Result<Point> {
     for (out, key) in db.iter_mut().zip(["y", "u", "v"]) {
         *out = v[key].as_f64().filter(|&x| x > 0. && x <= 200.).ok_or("expected finite pooled plane PSNR")?;
     }
-    Ok(Point {
-        kbps: positive(&v["kbps"])?,
-        log_bytes: (positive(&v["video_bytes"])? as f64).ln(),
-        log_wall: median(&v["wall_ns"])?.ln(),
-        db,
-    })
+    Ok(Point { kbps: positive(&v["kbps"])?, log_bytes: (positive(&v["video_bytes"])? as f64).ln(), log_wall: median(&v["wall_ns"])?.ln(), db })
 }
 
 fn curve(v: &Value, backend: &str, source: &str) -> Result<Vec<Point>> {
@@ -154,9 +159,7 @@ fn gate(input: &Value) -> Result<bool> {
     report("geomean", total);
     report("worst", worst);
     // Tolerance only for roundoff in log differences at inclusive boundaries.
-    let meets = |row: [f64; 4], speed: f64, rate: f64| {
-        row[0] >= speed.ln() - 1e-12 && row[1..].iter().all(|&x| x <= rate.ln() + 1e-12)
-    };
+    let meets = |row: [f64; 4], speed: f64, rate: f64| row[0] >= speed.ln() - 1e-12 && row[1..].iter().all(|&x| x <= rate.ln() + 1e-12);
     Ok(meets(total, 1.5, 1.02) && meets(worst, 0.9, 1.05))
 }
 
@@ -194,10 +197,16 @@ mod tests {
         for (index, (name, frames)) in SCENES.into_iter().enumerate() {
             let uhd = name.ends_with("4k");
             let source = format!("{index:064x}");
-            let points = |provider: &str, ns: u64, size: u64| (1u64..=4).map(|i| json!({
-                "source":source,"backend":provider,"verified":true,"kbps":i*1000,"video_bytes":size*i,
-                "wall_ns":[ns,ns,ns,ns,ns],"y":30+i,"u":31+i,"v":32+i
-            })).collect::<Vec<_>>();
+            let points = |provider: &str, ns: u64, size: u64| {
+                (1u64..=4)
+                    .map(|i| {
+                        json!({
+                            "source":source,"backend":provider,"verified":true,"kbps":i*1000,"video_bytes":size*i,
+                            "wall_ns":[ns,ns,ns,ns,ns],"y":30+i,"u":31+i,"v":32+i
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            };
             input["scenes"][name] = json!({
                 "frames":frames, "width":if uhd {3840} else {1920}, "height":if uhd {2160} else {1080},
                 "source":source, "native":points("native",150,1000), "svt":points(&backend,100,1020),
@@ -212,7 +221,7 @@ mod tests {
         let mut input = evidence();
         assert_eq!(gate(&input), Ok(true));
         for point in input["scenes"]["demo"]["svt"].as_array_mut().unwrap() {
-            point["wall_ns"] = json!([200,200,200,200,200]);
+            point["wall_ns"] = json!([200, 200, 200, 200, 200]);
         }
         assert_eq!(gate(&input), Ok(false));
         let mut input = evidence();

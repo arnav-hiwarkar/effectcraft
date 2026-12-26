@@ -7,7 +7,9 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use effectcraft_project::render_queue::{Channels, EffectsMode, FieldRender, FrameSample, RenderQuality};
-use effectcraft_project::{AutoOrient, BitDepth, Comp, FrameBlend, GroupKind, ItemKind, Layer, LayerSource, PropGroup, Property, Quality, Renderer, Sampling, Value};
+use effectcraft_project::{
+    AutoOrient, BitDepth, Comp, FrameBlend, GroupKind, ItemKind, Layer, LayerSource, PropGroup, Property, Quality, Renderer, Sampling, Value,
+};
 use effectcraft_raster::{Image, WarpOpts, warp::Warp};
 use effectcraft_render::{
     EvalCtx,
@@ -236,9 +238,7 @@ impl<'a> Certifier<'a> {
             Damage::Nothing => true,
             // Outside the union no footprint or input changed. Inside, require
             // the same opaque owner over both vacated and newly occupied pixels.
-            Damage::Rect(r) => proof.tile(r).is_some_and(|tile| {
-                tile.kind() == Kind::Identical && frames.iter().all(|&k| tile.exact_source(k) == Some(r))
-            }),
+            Damage::Rect(r) => proof.tile(r).is_some_and(|tile| tile.kind() == Kind::Identical && frames.iter().all(|&k| tile.exact_source(k) == Some(r))),
         }
     }
 
@@ -364,7 +364,13 @@ pub(crate) struct Card {
 /// since this path substitutes the actual solid colour for the rendered source.
 pub(crate) fn cards(job: &Job<'_>, previous: Option<u64>, frames: &[u64]) -> Option<Vec<Vec<Card>>> {
     let comp = job.project.comp(job.comp)?;
-    if job.expr.is_some() || job.options.caches.is_some() || !eligible(job, comp) || frames.is_empty() || frames.len() > MAX_FRAMES as usize || !job.output.format.is_movie() {
+    if job.expr.is_some()
+        || job.options.caches.is_some()
+        || !eligible(job, comp)
+        || frames.is_empty()
+        || frames.len() > MAX_FRAMES as usize
+        || !job.output.format.is_movie()
+    {
         return None;
     }
     let plan = ExportPlan::compile(job).ok()?;
@@ -548,8 +554,7 @@ fn fixed_filters(fx: &PropGroup) -> bool {
     fx.children.len() <= MAX_EFFECTS
         && fx.children.iter().all(|n| {
             n.as_group().is_some_and(|g| {
-                matches!(&g.kind, GroupKind::Effect { effect } if matches!(effect.as_str(), "ec.perspective.dropshadow" | "ec.stylize.glow"))
-                    && flat_fixed(g)
+                matches!(&g.kind, GroupKind::Effect { effect } if matches!(effect.as_str(), "ec.perspective.dropshadow" | "ec.stylize.glow")) && flat_fixed(g)
             })
         })
 }
@@ -676,11 +681,10 @@ fn soundtrack(job: &Job<'_>, layer: &Layer) -> bool {
         && independent_settings(layer)
         && plain_properties(layer, true)
         && layer.effects().is_some_and(|fx| fx.children.is_empty())
-        && layer.props.sub("audio").is_some_and(|audio| {
-            matches!(audio.kind, GroupKind::Plain)
-                && audio.children.len() == 1
-                && audio.get("levels").is_some_and(|p| p.expr.is_none())
-        })
+        && layer
+            .props
+            .sub("audio")
+            .is_some_and(|audio| matches!(audio.kind, GroupKind::Plain) && audio.children.len() == 1 && audio.get("levels").is_some_and(|p| p.expr.is_none()))
 }
 
 fn independent(layer: &Layer) -> bool {
@@ -947,21 +951,15 @@ mod tests {
                 accel: None,
                 nested_switches: true,
                 sink: None,
-                options: crate::JobOptions {
-                    strict_footage: true,
-                    caches: Some(crate::JobCaches { cpu: &cache, gpu: &cache }),
-                    ..Default::default()
-                },
+                options: crate::JobOptions { strict_footage: true, caches: Some(crate::JobCaches { cpu: &cache, gpu: &cache }), ..Default::default() },
             };
             ExactBatch::for_pass(&crate::Cx::new(&job), Some(1), &[3, 4, 5])
         };
         assert!(plan(&project).unwrap().draw.is_empty());
         let mut changed = project.clone();
         let props = &mut changed.comp_mut(id).unwrap().layers[0].props;
-        props.prop_mut("effects/#1/softness").unwrap().keys = [(3, 0.0), (4, 10.0), (5, 0.0)]
-            .into_iter()
-            .map(|(i, v)| Keyframe::new(rate.tick_of(i), Value::Scalar(v)))
-            .collect();
+        props.prop_mut("effects/#1/softness").unwrap().keys =
+            [(3, 0.0), (4, 10.0), (5, 0.0)].into_iter().map(|(i, v)| Keyframe::new(rate.tick_of(i), Value::Scalar(v))).collect();
         assert!(plan(&changed).is_none());
         let mut changed = project.clone();
         let animator = build::text_animator(&mut build::Ids(&mut changed.next_id), "Animator", vec![]);
@@ -1041,10 +1039,7 @@ mod tests {
         let mut card = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (16, 8), None);
         let spec = effectcraft_effects::find("ec.color.tint").unwrap();
         let mut tint = effectcraft_effects::instantiate(spec, &mut build::Ids(&mut project.next_id), "Tint", [16.0, 8.0]);
-        tint.get_mut("amount").unwrap().keys = vec![
-            Keyframe::new(rate.tick_of(5), Value::Scalar(0.0)),
-            Keyframe::new(rate.tick_of(6), Value::Scalar(100.0)),
-        ];
+        tint.get_mut("amount").unwrap().keys = vec![Keyframe::new(rate.tick_of(5), Value::Scalar(0.0)), Keyframe::new(rate.tick_of(6), Value::Scalar(100.0))];
         card.props.sub_mut("effects").unwrap().children.push(tint.into());
         comp.layers.push(card);
         let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));

@@ -153,9 +153,7 @@ impl Software {
         let Trial { config, frames, samples, groups } = self.trial(request, sha256, r, by, stop)?;
         let stream = Stream::start(request, self.program.clone(), sha256).map_err(|e| declined(format!("could not start: {e}")))?;
         let verified = if self.pin.is_some() { "pinned" } else { "not pinned" };
-        let timing = groups.as_ref().map_or_else(String::new, |g| {
-            format!(", decode lead {} frames, IDR every {} frames", g.order.reorder(), g.interval)
-        });
+        let timing = groups.as_ref().map_or_else(String::new, |g| format!(", decode lead {} frames, IDR every {} frames", g.order.reorder(), g.interval));
         let parallel = request.hevc_parallelism().map_or_else(String::new, |layout| {
             let mode = match layout {
                 HevcParallelism::Wavefront { .. } => "WPP".to_owned(),
@@ -172,14 +170,7 @@ impl Software {
         Ok(Box::new(Job { stream, config, stop, description, den: i64::from(request.fps_den), samples, groups, rejected: false }))
     }
 
-    fn trial(
-        &self,
-        whole: Request,
-        sha256: [u8; 32],
-        r: &HardwareRequest,
-        by: Instant,
-        stop: Option<&AtomicBool>,
-    ) -> Result<Trial, HardwareRefusal> {
+    fn trial(&self, whole: Request, sha256: [u8; 32], r: &HardwareRequest, by: Instant, stop: Option<&AtomicBool>) -> Result<Trial, HardwareRefusal> {
         let declined = |why: String| HardwareRefusal::Declined(why);
         let failed = |e: Failure| match e {
             Failure::Stopped => HardwareRefusal::Stopped,

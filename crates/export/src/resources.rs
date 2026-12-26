@@ -100,12 +100,9 @@ mod tests {
         let first = Resources { workers: 3, bytes: 10, sessions: 1 };
         let held = first.reserve(&POOL, limits).unwrap();
         let rest = Resources { workers: 1, bytes: 90, sessions: 1 };
-        for request in [
-            Resources { workers: 2, ..rest },
-            Resources { bytes: 91, ..rest },
-            Resources { sessions: 2, ..rest },
-            Resources { bytes: usize::MAX, ..rest },
-        ] {
+        for request in
+            [Resources { workers: 2, ..rest }, Resources { bytes: 91, ..rest }, Resources { sessions: 2, ..rest }, Resources { bytes: usize::MAX, ..rest }]
+        {
             assert!(request.reserve(&POOL, limits).is_none());
         }
         let other = rest.reserve(&POOL, limits).unwrap();

@@ -123,11 +123,9 @@ fn matching_samples_are_insufficient_proof_and_dynamic_cover_is_refused() {
         let layer = &mut p.comp_mut(id).unwrap().layers[0];
         if tail == "ec.noise.noise" {
             // Both planned samples see the same blur. A third frame changes it.
-            layer.props.prop_mut("effects/#1/blurriness").unwrap().keys =
-                vec![Keyframe::new(t, Value::Scalar(8.0)), Keyframe::new(t + t, Value::Scalar(0.0))];
+            layer.props.prop_mut("effects/#1/blurriness").unwrap().keys = vec![Keyframe::new(t, Value::Scalar(8.0)), Keyframe::new(t + t, Value::Scalar(0.0))];
         } else {
-            layer.props.prop_mut("effects/#2/invert").unwrap().keys =
-                vec![Keyframe::new(Tick::ZERO, Value::Bool(false)), Keyframe::new(t, Value::Bool(true))];
+            layer.props.prop_mut("effects/#2/invert").unwrap().keys = vec![Keyframe::new(Tick::ZERO, Value::Bool(false)), Keyframe::new(t, Value::Bool(true))];
         }
         let (cache, plan) = (LayerCache::default(), EffectPlan::default());
         let r = renderer(&p, &cache, &plan);

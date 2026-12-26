@@ -60,9 +60,13 @@ fn grid(t: &Track, scale: u32, reordered: bool) -> Result<u64> {
     }
     match t.edits.as_slice() {
         [] if !reordered && t.edit_offset == 0 => {}
-        [edit] if edit.media_rate == 65536 && u128::from(edit.segment_duration) == expected
-            && edit.media_time >= 0 && edit.media_time % step == 0 && (edit.media_time != 0) == reordered
-            && t.edit_offset == -edit.media_time => {}
+        [edit]
+            if edit.media_rate == 65536
+                && u128::from(edit.segment_duration) == expected
+                && edit.media_time >= 0
+                && edit.media_time % step == 0
+                && (edit.media_time != 0) == reordered
+                && t.edit_offset == -edit.media_time => {}
         _ => return Err("missing or inconsistent reorder edit".into()),
     }
     let mut seen = vec![false; length];
@@ -70,8 +74,14 @@ fn grid(t: &Track, scale: u32, reordered: bool) -> Result<u64> {
     for (i, s) in t.samples.iter().enumerate() {
         let time = s.pts.checked_add(t.edit_offset).ok_or("PTS overflow")?;
         let frame = usize::try_from(time / step)?;
-        if i64::from(s.duration) != step || s.dts != i as i64 * step || s.pts < s.dts
-            || time % step != 0 || frame >= length || seen[frame] || s.size == 0 || s.description_index != 1
+        if i64::from(s.duration) != step
+            || s.dts != i as i64 * step
+            || s.pts < s.dts
+            || time % step != 0
+            || frame >= length
+            || seen[frame]
+            || s.size == 0
+            || s.description_index != 1
         {
             return Err(format!("invalid sample or presentation permutation at {i}").into());
         }
@@ -124,7 +134,10 @@ fn main() -> Result<()> {
         }
         _ => false,
     };
-    if !compatible || a.timescale != b.timescale || x.timescale != y.timescale || x.samples.len() != y.samples.len()
+    if !compatible
+        || a.timescale != b.timescale
+        || x.timescale != y.timescale
+        || x.samples.len() != y.samples.len()
         || x.decoded_entry().and_then(|e| e.video.as_ref()) != y.decoded_entry().and_then(|e| e.video.as_ref())
         || x.samples.iter().zip(&y.samples).any(|(p, q)| (p.is_sync, p.duration) != (q.is_sync, q.duration))
     {

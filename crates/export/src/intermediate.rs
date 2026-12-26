@@ -70,7 +70,16 @@ impl ProResIntermediate {
     /// Any miss uses the ordinary export pipeline. The timing receipt identifies
     /// passthrough separately from an encode or a disk-cache hit.
     pub async fn export(&self, job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
-        crate::export_with_setup(job, progress, crate::kept::RateReuse::Whole, false, Default::default(), |cx| cx.intermediate = Some(Box::new(self.clone())), |_| {}).await
+        crate::export_with_setup(
+            job,
+            progress,
+            crate::kept::RateReuse::Whole,
+            false,
+            Default::default(),
+            |cx| cx.intermediate = Some(Box::new(self.clone())),
+            |_| {},
+        )
+        .await
     }
 
     fn matches(&self, job: &Job<'_>, comp: &Comp) -> bool {

@@ -81,16 +81,12 @@ impl Plan {
         // Budget one packed tile plus its planes at the widest sample depth.
         // Assume a clone for both paths until all converted samples match.
         let dense = Price { work: area(band), scratch_bytes: u64::MAX, output_bits: 0, distortion: 0 };
-        let sparse = Price {
-            work: dirty_px * 3 + dirty.len() as u64 * 64,
-            scratch_bytes: u64::from(WIDTH * HEIGHT * 7),
-            ..dense
-        };
+        let sparse = Price { work: dirty_px * 3 + dirty.len() as u64 * 64, scratch_bytes: u64::from(WIDTH * HEIGHT * 7), ..dense };
         let patch = (!dirty.is_empty()).then_some(Self { dirty, dirty_px });
-        cheapest(dense, [
-            Candidate { certificate: Some(None), price: dense, confidence: 0 },
-            Candidate { certificate: patch.map(Some), price: sparse, confidence: 0 },
-        ])?
+        cheapest(
+            dense,
+            [Candidate { certificate: Some(None), price: dense, confidence: 0 }, Candidate { certificate: patch.map(Some), price: sparse, confidence: 0 }],
+        )?
     }
 
     /// All clean cells are already in place. Until the first differing code,

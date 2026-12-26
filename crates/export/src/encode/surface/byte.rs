@@ -128,12 +128,9 @@ mod tests {
         let to = Yuv420::from(layout.codes());
         match to.convert(rgba, w as usize, h as usize) {
             Frame420::Bits8(p) => p.y.into_iter().chain(p.u.into_iter().zip(p.v).flat_map(|(u, v)| [u, v])).collect(),
-            Frame420::Bits10(p) => p
-                .y
-                .into_iter()
-                .chain(p.u.into_iter().zip(p.v).flat_map(|(u, v)| [u, v]))
-                .flat_map(|word| (word << 6).to_le_bytes())
-                .collect(),
+            Frame420::Bits10(p) => {
+                p.y.into_iter().chain(p.u.into_iter().zip(p.v).flat_map(|(u, v)| [u, v])).flat_map(|word| (word << 6).to_le_bytes()).collect()
+            }
         }
     }
 
@@ -142,9 +139,8 @@ mod tests {
         let (w, h) = (38, 8);
         let rect = PxRect { x0: 4, y0: 2, x1: w, y1: 6 };
         let rgba: Vec<_> = (0..w * h).flat_map(|i| [i as u8, (i * 7) as u8, (i * 13) as u8, 255]).collect();
-        let patch: Vec<_> = (0..(rect.x1 - rect.x0) * (rect.y1 - rect.y0))
-            .flat_map(|i| if i % 3 == 0 { [166, 168, 0, 255] } else { [0, i as u8, 255, 255] })
-            .collect();
+        let patch: Vec<_> =
+            (0..(rect.x1 - rect.x0) * (rect.y1 - rect.y0)).flat_map(|i| if i % 3 == 0 { [166, 168, 0, 255] } else { [0, i as u8, 255, 255] }).collect();
         let mut full = rgba.clone();
         crate::pipeline::patch(&mut full, &patch, rect, w, 4);
         for layout in [ByteSurface::Nv12, ByteSurface::P010Le] {

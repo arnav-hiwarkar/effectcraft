@@ -4,30 +4,12 @@ use std::cell::Cell;
 use std::collections::HashSet;
 
 fn request(frames: u32) -> Request {
-    Request {
-        provider: Provider::AomAv1Realtime8,
-        width: 64,
-        height: 64,
-        fps_num: 30_000,
-        fps_den: 1001,
-        frames,
-        target_kbps: 1000,
-        keyint: 60,
-        threads: 1,
-    }
+    Request { provider: Provider::AomAv1Realtime8, width: 64, height: 64, fps_num: 30_000, fps_den: 1001, frames, target_kbps: 1000, keyint: 60, threads: 1 }
 }
 
 fn packet(index: u32, started: u32) -> Event {
     let picture = if index == 0 { Picture::Av1ShownKey } else { Picture::Av1ShownInter };
-    Event::Packet(
-        Packet {
-            index,
-            grid_pts: u64::from(index) * 1001,
-            picture,
-            bytes: vec![1],
-        },
-        started,
-    )
+    Event::Packet(Packet { index, grid_pts: u64::from(index) * 1001, picture, bytes: vec![1] }, started)
 }
 
 #[test]

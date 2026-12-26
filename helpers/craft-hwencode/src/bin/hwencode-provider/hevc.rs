@@ -43,8 +43,11 @@ impl Config {
         }
         let (cw, ch) = (s.ue()?, s.ue()?);
         let crop = if s.get(1)? != 0 { [s.ue()?, s.ue()?, s.ue()?, s.ue()?] } else { [0; 4] };
-        if !(w..=w.next_multiple_of(64)).contains(&cw) || !(h..=h.next_multiple_of(64)).contains(&ch)
-            || !cw.is_multiple_of(2) || !ch.is_multiple_of(2) || crop != [0, (cw - w) / 2, 0, (ch - h) / 2]
+        if !(w..=w.next_multiple_of(64)).contains(&cw)
+            || !(h..=h.next_multiple_of(64)).contains(&ch)
+            || !cw.is_multiple_of(2)
+            || !ch.is_multiple_of(2)
+            || crop != [0, (cw - w) / 2, 0, (ch - h) / 2]
         {
             return Err(invalid("wrong HEVC coded size or crop"));
         }
@@ -173,10 +176,7 @@ mod tests {
     }
 
     fn with_order(profile: u8, depth: u8, limit: &str) -> Vec<u8> {
-        let mut bytes = vec![
-            0, 0, 1, 0x40, 1, 0x0c, 1, 0xff, 0xff,
-            0, 0, 1, 0x42, 1, 1, profile, 0x20, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 120,
-        ];
+        let mut bytes = vec![0, 0, 1, 0x40, 1, 0x0c, 1, 0xff, 0xff, 0, 0, 1, 0x42, 1, 1, profile, 0x20, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 120];
         // id=0, chroma=1, width=height=128, no crop. Then both
         // depths, POC width, one ordering entry and the supplied reorder limit.
         let code = if depth == 10 { "011" } else { "1" };
@@ -253,7 +253,7 @@ mod tests {
         h.sample(&packet, SIZE, 10).unwrap();
         for bad in [
             vec![0, 0, 1, 0x2a, 1, 0xae], // CRA
-            vec![0, 0, 1, 2, 1, 0xf0], // B
+            vec![0, 0, 1, 2, 1, 0xf0],    // B
             vec![0, 0, 1, 2, 1, 0xd4].repeat(2),
             vec![0, 0, 1, 0x44, 1, 0xc3, 0, 0, 1, 2, 1, 0xd4],
         ] {

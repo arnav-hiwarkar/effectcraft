@@ -113,9 +113,21 @@ impl VideoAdapter {
     #[cfg(not(target_os = "linux"))]
     fn software(api: &str, _: &str) -> Option<Result<Self, String>> {
         let name = api.split('@').next().unwrap_or(api);
-        let known = ["svt-av1", "svt-av1-grain8", "aom-av1", "kvazaar", "kvazaar-b8", "kvazaar-wpp", "kvazaar-tiles", "svt-shm-p4", "svt-shm-p6", "svt-shm-p8", "svt-shm-p10"]
-            .iter()
-            .any(|n| n.eq_ignore_ascii_case(name));
+        let known = [
+            "svt-av1",
+            "svt-av1-grain8",
+            "aom-av1",
+            "kvazaar",
+            "kvazaar-b8",
+            "kvazaar-wpp",
+            "kvazaar-tiles",
+            "svt-shm-p4",
+            "svt-shm-p6",
+            "svt-shm-p8",
+            "svt-shm-p10",
+        ]
+        .iter()
+        .any(|n| n.eq_ignore_ascii_case(name));
         known.then(|| Err("installed software encoders run on Linux only".into()))
     }
 
@@ -424,9 +436,7 @@ impl VideoHelperEncoder {
                 colour: Colour { primaries: r.primaries.into(), transfer: r.transfer.into(), matrix: r.matrix.into(), range: ColourRange::Limited },
             };
             let result = match cqp {
-                Some(qp) => helper.open_cqp_encoder_bounded(&params, qp, MAX_EXCHANGE, |config, samples| {
-                    r.validate_cqp_probe(config, samples).is_ok()
-                }),
+                Some(qp) => helper.open_cqp_encoder_bounded(&params, qp, MAX_EXCHANGE, |config, samples| r.validate_cqp_probe(config, samples).is_ok()),
                 None => helper.open_encoder_bounded(&params, MAX_EXCHANGE),
             };
             let opened = match result {
@@ -452,7 +462,9 @@ impl VideoHelperEncoder {
                 return Err(HardwareRefusal::Declined(reason));
             }
             let description = if let Some(provider) = adapter.provider {
-                if cqp.is_none() && let Err(reason) = r.validate_configuration(&opened.codec_config, opened.reorder) {
+                if cqp.is_none()
+                    && let Err(reason) = r.validate_configuration(&opened.codec_config, opened.reorder)
+                {
                     helper.reject(&reason);
                     return Err(HardwareRefusal::Declined("invalid codec configuration or reorder depth".into()));
                 }
@@ -492,12 +504,19 @@ impl VideoHelperEncoder {
                 return Err(HardwareRefusal::Declined("the video helper did not open in time".into()));
             }
             let description = if let (Some(p), Some(qp)) = (plan, cqp) {
-                format!("{description}, fixed luma QP {qp} requested and observed in probe, 5% size guard around {} estimated video bytes, no ROI requested, driver controls unverified", p.bytes)
+                format!(
+                    "{description}, fixed luma QP {qp} requested and observed in probe, 5% size guard around {} estimated video bytes, no ROI requested, driver controls unverified",
+                    p.bytes
+                )
             } else if let Some(p) = plan {
-                let mode = adapter.provider.and_then(|provider| {
-                    opened.bridge.as_ref()?.confirmed_request(provider.name(), profile, r.bit_depth, p.average)
-                }).ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent provider rate receipt".into()))?;
-                format!("{description}, {}-bit, {mode} request {} kbps, 5% video size guard, no ROI requested, driver controls unverified", r.bit_depth, p.average)
+                let mode = adapter
+                    .provider
+                    .and_then(|provider| opened.bridge.as_ref()?.confirmed_request(provider.name(), profile, r.bit_depth, p.average))
+                    .ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent provider rate receipt".into()))?;
+                format!(
+                    "{description}, {}-bit, {mode} request {} kbps, 5% video size guard, no ROI requested, driver controls unverified",
+                    r.bit_depth, p.average
+                )
             } else if let Some(provider) = adapter.provider.filter(|p| *p != VideoProvider::VideoToolbox) {
                 let mode = opened.bridge.as_ref().and_then(|receipt| receipt.confirmed_request(provider.name(), profile, r.bit_depth, r.bitrate_kbps));
                 let control = mode.unwrap_or("bitrate");

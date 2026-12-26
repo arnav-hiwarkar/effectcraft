@@ -106,7 +106,12 @@ pub(crate) enum Out<'a> {
     File(BufWriter<std::fs::File>),
     #[cfg(not(target_arch = "wasm32"))]
     Async(Box<worker::Writer>),
-    Mem { path: String, cur: Cursor<Vec<u8>>, delivery: Delivery<'a>, budget: Option<&'a SinkBudget> },
+    Mem {
+        path: String,
+        cur: Cursor<Vec<u8>>,
+        delivery: Delivery<'a>,
+        budget: Option<&'a SinkBudget>,
+    },
 }
 
 /// Create an in-memory file for immediate delivery. Native writers must go through `Written`.

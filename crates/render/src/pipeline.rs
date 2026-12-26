@@ -1137,9 +1137,7 @@ impl<'a> Renderer<'a> {
         let mut skip_adjustments = None;
         let mut previous_blur = None;
         let mut i = 0;
-        if blank
-            && let Some(mut writers) = self.required_solids(ctx, &visible, canvas)
-        {
+        if blank && let Some(mut writers) = self.required_solids(ctx, &visible, canvas) {
             // Only the original bottom layer may skip first-layer rounding.
             blank = writers & 1 != 0;
             visible.retain(|_| {

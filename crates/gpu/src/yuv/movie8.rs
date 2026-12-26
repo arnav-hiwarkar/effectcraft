@@ -18,11 +18,7 @@ impl YuvPipe {
         let pixels = u64::from(w) * u64::from(h);
         let cells = u64::from(w.div_ceil(2)) * u64::from(h.div_ceil(2));
         let alpha = matches!(to, MoviePack::Vp9Alpha(_));
-        let (size, active, loads) = if alpha {
-            (layout.size() + layout.planes().0, 2 * (pixels + cells), 4 * cells)
-        } else {
-            (4 * pixels, 4 * pixels, pixels)
-        };
+        let (size, active, loads) = if alpha { (layout.size() + layout.planes().0, 2 * (pixels + cells), 4 * cells) } else { (4 * pixels, 4 * pixels, pixels) };
         if size > limits.max_storage_buffer_binding_size || size > limits.max_buffer_size || size / 4 > u64::from(u32::MAX) {
             return None;
         }
@@ -36,29 +32,32 @@ impl YuvPipe {
         let mut params = parameters(layout, bg, Conversion::Rgb8(Yuv420 { dither, ..Default::default() }));
         // Low byte of the little-endian flags word, shared with yuv.wgsl.
         params[12] |= mode | (u8::from(alpha) << 4);
-        let pipe = self.movie8.get_or_init(|| {
-            init_resource(device, "movie8", || {
-                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("movie8"),
-                    source: wgpu::ShaderSource::Wgsl(concat!(include_str!("../shaders/yuv.wgsl"), "\n", include_str!("../shaders/movie8.wgsl")).into()),
-                });
-                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("movie8"),
-                    bind_group_layouts: &[Some(&self.bgl)],
-                    immediate_size: 0,
-                });
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("movie8"),
-                    layout: Some(&layout),
-                    module: &module,
-                    entry_point: Some("movie8"),
-                    compilation_options: Default::default(),
-                    cache: None,
+        let pipe = self
+            .movie8
+            .get_or_init(|| {
+                init_resource(device, "movie8", || {
+                    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("movie8"),
+                        source: wgpu::ShaderSource::Wgsl(concat!(include_str!("../shaders/yuv.wgsl"), "\n", include_str!("../shaders/movie8.wgsl")).into()),
+                    });
+                    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("movie8"),
+                        bind_group_layouts: &[Some(&self.bgl)],
+                        immediate_size: 0,
+                    });
+                    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some("movie8"),
+                        layout: Some(&layout),
+                        module: &module,
+                        entry_point: Some("movie8"),
+                        compilation_options: Default::default(),
+                        cache: None,
+                    })
                 })
+                .map_err(|e| log::warn!(target: "effectcraft_gpu", "movie byte pack unavailable: {e}"))
+                .ok()
             })
-            .map_err(|e| log::warn!(target: "effectcraft_gpu", "movie byte pack unavailable: {e}"))
-            .ok()
-        }).as_ref()?;
+            .as_ref()?;
         Some(MovieKernel { pipe, layout, params, size, active, loads, input_size: (w, h) })
     }
 }

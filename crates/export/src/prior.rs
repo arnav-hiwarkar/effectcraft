@@ -120,11 +120,7 @@ impl Probe {
         } else {
             // Misses and residual bands both go through the ordinary patcher,
             // including direct placement into the cloned picture for Eight.
-            let mut next = if rows == 0 {
-                Pixels::Yuv420(*to, frame.clone())
-            } else {
-                picture.patched(band, middle, w)?
-            };
+            let mut next = if rows == 0 { Pixels::Yuv420(*to, frame.clone()) } else { picture.patched(band, middle, w)? };
             if let Ok(e) = &edges
                 && moved
             {
@@ -145,11 +141,7 @@ impl Probe {
         let tile_px = band_px - converted;
         let reused = u64::from(width) * u64::from(height - rows) + tile_px;
         let (still, translated) = if moved { (0, reused) } else { (reused, 0) };
-        let result = if tiles.is_some() && Arc::ptr_eq(picture, &out) {
-            "equal_planes"
-        } else {
-            edges.as_ref().err().copied().unwrap_or("verified")
-        };
+        let result = if tiles.is_some() && Arc::ptr_eq(picture, &out) { "equal_planes" } else { edges.as_ref().err().copied().unwrap_or("verified") };
         log::debug!(target: "effectcraft_export",
             "prior420 rect={rect:?} result={result} still_px={still} translated_px={translated} converted_px={converted} retained={retain} tile_px={tile_px}");
         Some(out)

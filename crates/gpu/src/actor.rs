@@ -46,7 +46,9 @@ impl HistogramSource {
         let actor = GpuActor::start(self.clone(), limit)?;
         let mut queued = VecDeque::<Ticket>::with_capacity(limit);
         for (time, background) in frames {
-            if queued.len() == limit && let Some(ticket) = queued.pop_front() {
+            if queued.len() == limit
+                && let Some(ticket) = queued.pop_front()
+            {
                 visit(&ticket.wait()?)?;
             }
             queued.push_back(actor.try_histogram(time, background)?);
@@ -218,13 +220,8 @@ impl GpuActor {
         if !(1..=3).contains(&limit) {
             return Err(PackedError::Unsupported);
         }
-        let mut actor = Self {
-            source,
-            limit,
-            used: Arc::default(),
-            generation: Arc::new(Generation { id: 1, status: Mutex::new(Status::Drained) }),
-            worker: None,
-        };
+        let mut actor =
+            Self { source, limit, used: Arc::default(), generation: Arc::new(Generation { id: 1, status: Mutex::new(Status::Drained) }), worker: None };
         actor.launch()?;
         Ok(actor)
     }

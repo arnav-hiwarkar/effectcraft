@@ -64,14 +64,7 @@ impl Pictures {
         let mut frames = Vec::new();
         frames.try_reserve_exact(count).ok()?;
         frames.resize_with(count, OnceLock::new);
-        Some(Arc::new(Self {
-            frames,
-            size: (w, h),
-            ready: OnceLock::new(),
-            hits: AtomicU64::new(0),
-            remaining: AtomicUsize::new(slots),
-            _charge: charge,
-        }))
+        Some(Arc::new(Self { frames, size: (w, h), ready: OnceLock::new(), hits: AtomicU64::new(0), remaining: AtomicUsize::new(slots), _charge: charge }))
     }
 
     /// Called only after preflight required the same project, comp and span.

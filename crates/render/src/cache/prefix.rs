@@ -118,14 +118,24 @@ fn split(layer: &Layer) -> Option<usize> {
             "ec.blur.directional" => Some("length"),
             "ec.blur.radial" => Some("amount"),
             "ec.perspective.dropshadow" => Some("softness"),
-            "ec.color.tint" | "ec.color.brightnesscontrast" | "ec.color.huesaturation" | "ec.color.exposure" | "ec.color.levels" | "ec.channel.invert"
-            | "ec.transition.linearwipe" | "ec.transition.radialwipe" | "ec.transition.venetian" | "ec.noise.noise" => None,
+            "ec.color.tint"
+            | "ec.color.brightnesscontrast"
+            | "ec.color.huesaturation"
+            | "ec.color.exposure"
+            | "ec.color.levels"
+            | "ec.channel.invert"
+            | "ec.transition.linearwipe"
+            | "ec.transition.radialwipe"
+            | "ec.transition.venetian"
+            | "ec.noise.noise" => None,
             _ => return None,
         };
         if properties(g, 0, &mut left)? || effectcraft_effects::is_time_dependent(effect) {
             first.get_or_insert(i);
         }
-        if first.is_none() && let Some(driver) = cost_driver {
+        if first.is_none()
+            && let Some(driver) = cost_driver
+        {
             costly |= matches!(g.get(driver)?.value, Value::Scalar(v) if v.is_finite() && v >= 1.0);
         }
     }
@@ -225,9 +235,10 @@ impl Renderer<'_> {
         let input = self.content_key(ctx, layer, input_key(ctx, layer, scale, draft, false, first))?;
         // The normal input key omits the tail, but the tail determines whether the
         // source is covered. Include its policy in our separate job namespace.
-        let align = layer.effects()?.groups().all(|g| {
-            matches!(&g.kind, GroupKind::Effect { effect } if effectcraft_effects::find(effect).is_some_and(|s| s.skips_cover()))
-        });
+        let align = layer
+            .effects()?
+            .groups()
+            .all(|g| matches!(&g.kind, GroupKind::Effect { effect } if effectcraft_effects::find(effect).is_some_and(|s| s.skips_cover())));
         let key = derive(derive(input, 0x7072_6566_6978_0000 | u64::from(align)), job);
         let started = web_time::Instant::now();
         let log = cache.drop_generation().map_or_else(ReadLog::new, ReadLog::starting_at);

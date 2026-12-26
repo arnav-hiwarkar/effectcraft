@@ -235,13 +235,7 @@ mod tests {
     fn better_average_cannot_buy_a_local_regression() {
         let floors = [0, 1].map(|start| Floor { frames: start..start + 1, class: Class::Background, max_loss: 90, missing_loss: 100 });
         let previous = [Observation { loss: 30, peak_error: 3, video_bits: 64 }; 2];
-        let review = Review {
-            floors: &floors,
-            groups: &[],
-            budget: Budget { max_bits: 256, max_encode_us: 1000 },
-            limits: &[8, 8],
-            previous: Some(&previous),
-        };
+        let review = Review { floors: &floors, groups: &[], budget: Budget { max_bits: 256, max_encode_us: 1000 }, limits: &[8, 8], previous: Some(&previous) };
         let mut candidate = previous;
         candidate[0].loss /= 2;
         assert!(review.accept(&candidate).is_ok());
