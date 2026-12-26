@@ -1,0 +1,138 @@
+//! Reuse only a completed slot's own pixels. Repack whole 64×16 groups:
+//! no chroma cell, packed word or dither coordinate straddles the boundary.
+
+use std::sync::{Arc, Weak};
+
+use effectcraft_raster::yuv::Codes420;
+
+use super::{Buffers, Layout, MovieKernel, Target};
+use crate::damage::Frame;
+
+// The stamp follows this allocation through the pool. It is visible only
+// after successful completion, view release and unmap. A Weak does not keep
+// the old canvas (or a texture pool lease) alive.
+pub(super) struct Packed {
+    frame: Weak<Frame>,
+    pipeline: wgpu::ComputePipeline,
+    // Canonical parameters, excluding the transient dispatch offset.
+    params: [u8; 32],
+}
+
+pub(super) enum Work {
+    Full,
+    Hold,
+    Patch(Patch),
+}
+
+pub(super) struct Patch {
+    pub extent: Layout,
+    pub params: [u8; 32],
+    pub writes: u64,
+    pub active: u64,
+    pub loads: u64,
+}
+
+pub(super) fn plan(frame: Option<Arc<Frame>>, cached: Option<&Buffers>, kernel: &MovieKernel, target: Target) -> (Option<Packed>, Work) {
+    let Some(frame) = frame else { return (None, Work::Full) };
+    let stamp = Packed { frame: Arc::downgrade(&frame), pipeline: kernel.pipe.clone(), params: kernel.params };
+    // Direct planar and semiplanar buffers can share a size, usage and
+    // uniforms but have entirely different word layouts.
+    let prior = cached.and_then(|b| b.packed.as_ref()).filter(|p| p.pipeline == stamp.pipeline && p.params == stamp.params);
+    let work = match prior {
+        Some(p) if p.frame.ptr_eq(&stamp.frame) => Work::Hold,
+        Some(p) => frame.changed_since(&p.frame).and_then(|rect| patch(kernel, target, rect)).map_or(Work::Full, Work::Patch),
+        None => Work::Full,
+    };
+    (Some(stamp), work)
+}
+
+fn patch(kernel: &MovieKernel, target: Target, [left, top, right, bottom]: [u32; 4]) -> Option<Patch> {
+    let codes = kernel.patch_codes?;
+    let l = kernel.layout;
+    let (x, y) = (left / 64, top / 16);
+    // The original flags occupy the low byte. Two 12-bit group offsets
+    // leave the output dimensions, strides and background untouched.
+    if x >= 4096 || y >= 4096 || kernel.params[13..16] != [0; 3] {
+        return None;
+    }
+    let w = right.next_multiple_of(64).min(l.w).checked_sub(x * 64)?;
+    let h = bottom.next_multiple_of(16).min(l.h).checked_sub(y * 16)?;
+    let pixels = u64::from(w) * u64::from(h);
+    if pixels == 0 || pixels * 2 >= u64::from(l.w) * u64::from(l.h) {
+        return None;
+    }
+    let mut params = kernel.params;
+    params[13..16].copy_from_slice(&(x | (y << 12)).to_le_bytes()[..3]);
+    // All interior edges are whole workgroups. At the right or bottom
+    // edge the partial extent has exactly the full image's row padding.
+    let extent = Layout { w, h, ..l }.movie();
+    let writes = match target {
+        #[cfg(not(target_arch = "wasm32"))]
+        Target::Surface => extent.surface_bytes()?,
+        _ => extent.size(),
+    };
+    let cells = u64::from(w.div_ceil(2)) * u64::from(h.div_ceil(2));
+    let active = (pixels + 2 * cells) * u64::from(l.sample);
+    let loads = if codes == Codes420::EightMean { 4 * cells } else { pixels };
+    Some(Patch { extent, params, writes, active, loads })
+}
+
+#[cfg(test)]
+mod tests {
+    use effectcraft_keyframe::Keyframe;
+    use effectcraft_project::BitDepth;
+    use effectcraft_raster::yuv::{Codes420, Yuv420};
+    use effectcraft_render::{Accelerator, Backend, LayerCache, RenderOpts, Renderer};
+    use effectcraft_time::Tick;
+
+    use crate::Gpu;
+    use crate::tests::{Pattern, Scene, gpu, v3};
+
+    #[test]
+    fn rotated_slot_includes_intervening_damage_at_odd_and_dithered_edges() {
+        let Some(g) = gpu() else { return };
+        let full = Gpu::from_context(g.ctx.without_kernel("warp_tiles"));
+        let mut s = Scene::new(BitDepth::Bpc32);
+        let base = s.solid([0.19, 0.51, 0.72], 97, 61);
+        s.push(base);
+        let mut card = s.solid([0.95, 0.21, 0.49], 5, 5);
+        let times = [0.0, 0.25, 0.5].map(Tick::from_seconds_f64);
+        card.props.prop_mut("transform/position").unwrap().keys = vec![
+            Keyframe::new(times[0], v3(10.5, 55.5)),
+            Keyframe::new(times[1], v3(72.5, 55.5)),
+            Keyframe::new(times[2], v3(96.5, 60.5)),
+        ];
+        s.push(card);
+        let cache = LayerCache::new(8 << 20);
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, motion_blur: false, ..Default::default() });
+        r.cache = Some(&cache);
+        let bg = [0.1, 0.5, 0.3];
+        for codes in [Codes420::EightMean, Codes420::Ten] {
+            let mut ctx = g.ctx.without_kernel("pointwise");
+            ctx.damage = Some(Default::default());
+            let tiled = Gpu::from_context(ctx);
+            let to = Yuv420 { codes, dither: true };
+            let submit = |t| tiled.comp_frame_yuv420(&r, s.cid, t, bg, to).unwrap();
+            let want = times.map(|t| full.comp_frame_yuv420(&r, s.cid, t, bg, to).unwrap().finish().unwrap());
+            assert_ne!(want[0], want[1]);
+            let a = submit(times[0]);
+            let b = submit(times[1]);
+            assert_eq!(a.finish().unwrap(), want[0]);
+            // Only A is free. Repacking B→C alone leaves A's card at the left.
+            let before = tiled.ctx.packed_movie_traffic();
+            let c = submit(times[2]);
+            assert_eq!(c.finish().unwrap(), want[2]);
+            let after = tiled.ctx.packed_movie_traffic();
+            let writes = after.storage_writes - before.storage_writes;
+            assert!(writes > 0 && writes < after.map_bytes - before.map_bytes);
+            // C→B has a nonzero origin in both axes. B's original mapping
+            // must stay immutable throughout both partial dispatches.
+            assert_eq!(submit(times[1]).finish().unwrap(), want[1]);
+            let cropped = tiled.ctx.packed_movie_traffic();
+            assert!(cropped.texture_reads - after.texture_reads < after.texture_reads - before.texture_reads);
+            assert_eq!(submit(times[1]).finish().unwrap(), want[1]);
+            assert!(tiled.ctx.packed_movie_traffic().held_pixels > cropped.held_pixels);
+            assert_eq!(b.finish().unwrap(), want[1]);
+        }
+    }
+}

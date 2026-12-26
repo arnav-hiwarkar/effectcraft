@@ -58,7 +58,7 @@ impl YuvPipe {
                 .ok()
             })
             .as_ref()?;
-        Some(MovieKernel { pipe, layout, params, size, active, loads, input_size: (w, h) })
+        Some(MovieKernel { pipe, layout, params, size, active, loads, input_size: (w, h), patch_codes: None })
     }
 }
 

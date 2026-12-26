@@ -18,6 +18,7 @@ pub(crate) mod lease;
 #[cfg(not(target_arch = "wasm32"))]
 mod surface;
 
+mod damage;
 mod movie8;
 mod traffic;
 pub use traffic::PackedTraffic;
@@ -235,16 +236,8 @@ struct Output {
     params: [u8; 32],
 }
 
-// The stamp follows this allocation through the pool. It is visible only
-// after successful completion, view release and unmap. A Weak does not keep
-// the old canvas (or a texture pool lease) alive.
-struct Packed {
-    frame: Weak<crate::damage::Frame>,
-    pipeline: wgpu::ComputePipeline,
-}
-
 struct Buffers {
-    packed: Option<Packed>,
+    packed: Option<damage::Packed>,
     output: Output,
     staging: Option<wgpu::Buffer>,
 }
@@ -568,6 +561,7 @@ fn start_for<'a, I: Into<MovieInput>>(
     });
     let kernel = MovieKernel {
         pipe: pipeline,
+        patch_codes: resize.is_none().then_some(conversion.output().codes),
         input_size: (w, h),
         layout,
         params: parameters(layout, bg, conversion),
@@ -596,6 +590,8 @@ impl From<GpuImage> for MovieInput {
 }
 
 struct MovieKernel<'a> {
+    // Only unfiltered 4:2:0 has the same footprint as the compositor.
+    patch_codes: Option<Codes420>,
     input_size: (u32, u32),
     pipe: &'a wgpu::ComputePipeline,
     layout: Layout,
@@ -613,7 +609,7 @@ fn submit<'a, I: Into<MovieInput>>(
     render: impl FnOnce(&mut Enc<'a>) -> Option<I>,
 ) -> Option<Pending<'a>> {
     let g = e.g;
-    let MovieKernel { pipe, layout, params, size, active, loads, input_size } = kernel;
+    let MovieKernel { pipe, layout, params, size, active, loads, input_size, .. } = kernel;
     let (w, h) = (layout.w, layout.h);
     // Abandoned maps can leave the only fitting slot pinned until a poll.
     let (slot, cached) = Slot::reserve_for(&yp.pool, size, target, false).or_else(|| {
@@ -633,33 +629,38 @@ fn submit<'a, I: Into<MovieInput>>(
         }
     }
     let reused = cached.is_some();
-    let mut buffers =
-        Buffers::prepare(&g.device, size, params, cached, target).map_err(|err| log::warn!(target: "effectcraft_gpu", "yuv420 buffers: {err}")).ok()?;
     let (pipe, extra, loads) = match &composite {
         Some(c) => (&c.pipeline, Some(&c.group), loads + c.loads),
         None => (pipe, None, loads),
     };
     // A fused layer contributes more than the canvas. Never stamp it.
-    // prepare discarded the stamp if any uniform bit changed. Check the
-    // pipeline too: direct planar and semiplanar buffers can share a size,
-    // usage and uniforms but have entirely different word layouts.
     let frame = if extra.is_none() { crate::damage::Frame::for_canvas(e, &img) } else { None };
-    let packed = frame.as_ref().map(|f| Packed { frame: Arc::downgrade(f), pipeline: pipe.clone() });
-    let held = matches!((&buffers.packed, &packed), (Some(old), Some(new)) if old.pipeline == new.pipeline && old.frame.ptr_eq(&new.frame));
-    buffers.packed = packed;
-    if !held {
-        let encoder = record(e, yp, &img, layout, &buffers.output, pipe, extra);
+    let (packed, work) = damage::plan(frame, cached.as_ref(), &kernel, target);
+    let mut buffers = if let damage::Work::Hold = work {
+        cached?
+    } else {
+        let (extent, params) = match &work {
+            damage::Work::Patch(p) => (p.extent, p.params),
+            _ => (layout, params),
+        };
+        let buffers = Buffers::prepare(&g.device, size, params, cached, target)
+            .map_err(|err| log::warn!(target: "effectcraft_gpu", "yuv420 buffers: {err}"))
+            .ok()?;
+        let encoder = record(e, yp, &img, extent, &buffers.output, pipe, extra);
         if let Some(staging) = &buffers.staging {
             encoder.copy_buffer_to_buffer(&buffers.output.storage, 0, staging, 0, size);
         }
-    }
+        buffers
+    };
+    buffers.packed = packed;
     e.submit();
     g.check_health().ok()?;
     let pixels = u64::from(w) * u64::from(h);
-    if held {
-        yp.held(pixels);
-    } else {
-        yp.submitted(size, active, loads, pixels, target);
+    let staged = if buffers.staging.is_some() { size } else { 0 };
+    match work {
+        damage::Work::Hold => yp.held(pixels),
+        damage::Work::Patch(p) => yp.submitted(p.writes, p.active, p.loads, pixels, staged),
+        damage::Work::Full => yp.submitted(size, active, loads, pixels, staged),
     }
     // queue_map installs the queue pin independently of the map callback.
     // The reservation also stays live through the host reader's unmap.
