@@ -396,7 +396,15 @@ struct H264 {
     taken: u64,
 }
 
-fn h264_config(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes, threads: Option<usize>) -> craft_video::h264::EncoderConfig {
+fn h264_config(
+    w: u32,
+    h: u32,
+    rate: FrameRate,
+    om: &OutputModule,
+    codes: Codes,
+    threads: Option<usize>,
+    preset: H264Preset,
+) -> craft_video::h264::EncoderConfig {
     let mut cfg = craft_video::h264::EncoderConfig::new(w, h, rate.num as u32, rate.den as u32);
     cfg.format = craft_video::h264::PacketFormat::LengthPrefixed;
     cfg.aud = false;
@@ -405,36 +413,25 @@ fn h264_config(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes,
     cfg.rate = craft_video::h264::RateControl::Vbr { target_kbps: kbps, max_kbps: kbps.saturating_add(kbps / 2) };
     cfg.color = craft_video::h264::ColorConfig { primaries: codes.primaries, transfer: codes.transfer, matrix: codes.matrix, full_range: false };
     use craft_video::h264::Preset;
-    cfg.preset = match om.h264_preset {
+    cfg.preset = match preset {
         H264Preset::Speed => {
             cfg.bframes = 0;
             Preset::Speed
         }
-        H264Preset::Balanced => Preset::Balanced,
+        H264Preset::Balanced | H264Preset::Auto => Preset::Balanced,
         H264Preset::Quality => Preset::Quality,
     };
     if let Some(threads) = threads {
         // craft-video uses a private pool. Pin its old automatic slice layout
         // (one per four macroblock rows, capped at available cores) since
         // changing slice boundaries also changes prediction and deblocking.
-        let cores = std::thread::available_parallelism().map_or(1, usize::from);
-        cfg.slices = cores.min(h.div_ceil(64) as usize).max(1);
+        cfg.slices = crate::preset::slices(h);
         cfg.threads = threads;
     }
     cfg
 }
 
 impl H264 {
-    fn new(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes, threads: Option<usize>) -> Result<H264> {
-        Self::open(h264_config(w, h, rate, om, codes, threads), rate, codes)
-    }
-    /// The encoder of one group ([`even`]). Its only IDR picture is the first: another at a
-    /// cut could end the group and meet the next one's under the same id.
-    fn one_group(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes, threads: Option<usize>) -> Result<H264> {
-        let mut cfg = h264_config(w, h, rate, om, codes, threads);
-        cfg.scenecut = false;
-        Self::open(cfg, rate, codes)
-    }
     fn open(cfg: craft_video::h264::EncoderConfig, rate: FrameRate, codes: Codes) -> Result<H264> {
         let (w, h) = (cfg.width, cfg.height);
         let enc = craft_video::h264::Encoder::new(cfg).map_err(enc)?;
@@ -1588,18 +1585,28 @@ impl MovieEncoders {
     fn make<'a>(&self, job: &Cx<'a>, end: u64) -> Result<Box<dyn VideoEncoder + 'a>> {
         let Self { w, h, rate, codes, channels, keyint, even, threads, .. } = *self;
         let om = job.job.output;
+        let preset = job.h264_preset();
+        let h264 = move || {
+            let mut cfg = h264_config(w, h, rate, om, codes, threads, preset);
+            // Each independent group needs one IDR. A second IDR at a
+            // cut could meet the next group's under the same id.
+            if even {
+                cfg.scenecut = false;
+            }
+            H264::open(cfg, rate, codes)
+        };
         let fmt = om.format;
         if even {
             let make: even::Make<'_> = Box::new(move || -> Result<Box<dyn VideoEncoder + '_>> {
                 Ok(match fmt {
-                    OutputFormat::H264 => Box::new(H264::one_group(w, h, rate, om, codes, threads)?),
+                    OutputFormat::H264 => Box::new(h264()?),
                     _ => Box::new(crate::hevc_av1::Av1::new(w, h, rate, om, codes)?),
                 })
             });
             return Ok(Box::new(even::EvenGroups::new(make, keyint, end)?));
         }
         Ok(match fmt {
-            OutputFormat::H264 => Box::new(H264::new(w, h, rate, om, codes, threads)?),
+            OutputFormat::H264 => Box::new(h264()?),
             OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::for_job(job, w, h, rate, codes, end)?),
             OutputFormat::Av1 => Box::new(crate::hevc_av1::Av1::for_job(job, w, h, rate, codes)?),
             OutputFormat::Uncompressed => Box::new(crate::uncompressed::Raw::new(w, h, channels == Channels::Rgba)?),
@@ -1683,6 +1690,7 @@ async fn movie_attempt<'a>(
     let MovieSetup { tracks, channels, codes, span_end, mut cursor, samples, keyint, external, mut reuse, even, beside, limits, window } = setup;
     let MovieTracks { rate, brand, movie_ts, total, w, h, .. } = tracks;
     let using_external = external.is_some();
+    crate::preset::admit(job, comp, (w, h), rate, total, limits.h264, using_external);
     let with_audio = tracks.audio.is_some();
     let workers = limits.mov;
     let encoders = MovieEncoders { w, h, rate, codes, channels, keyint, even, threads: limits.h264, gop_pool: limits.gop_pool };
@@ -1806,6 +1814,7 @@ async fn movie_attempt<'a>(
         audio.drain(job, mux)?;
         job.timed(Stage::Write, || {
             let mut emit = |sample: WriteSample<'_>| -> Result<()> {
+                job.verify_master(sample.data, (w, h))?;
                 mux.write_sample(vt, sample).map_err(mux_err)?;
                 if let Some(outputs) = companions.as_deref_mut() {
                     outputs.sample(job, sample, &window);
@@ -2059,7 +2068,8 @@ mod tests {
         use craft_video::h264::{EncoderConfig, Preset};
         let defaults = EncoderConfig::new(640, 360, 30, 1);
         let mut om = OutputModule::default();
-        let config = |om: &OutputModule| h264_config(640, 360, FrameRate::new(30, 1), om, Codes { primaries: 1, transfer: 1, matrix: 1 }, None);
+        let codes = Codes { primaries: 1, transfer: 1, matrix: 1 };
+        let config = |om: &OutputModule| h264_config(640, 360, FrameRate::new(30, 1), om, codes, None, om.h264_preset);
         let balanced = config(&om);
         assert_eq!((balanced.preset, balanced.bframes), (defaults.preset, defaults.bframes));
         om.h264_preset = H264Preset::Speed;
@@ -2075,7 +2085,7 @@ mod tests {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         let codes = Codes { primaries: 1, transfer: 1, matrix: 1 };
         for height in [2, 64, 66, 1080, u32::MAX] {
-            let cfg = h264_config(640, height, FrameRate::new(30, 1), &OutputModule::default(), codes, Some(1));
+            let cfg = h264_config(640, height, FrameRate::new(30, 1), &OutputModule::default(), codes, Some(1), H264Preset::Balanced);
             assert_eq!(cfg.threads, 1);
             let rows = height.div_ceil(16) as usize;
             assert_eq!(cfg.slices, cores.min(rows.div_ceil(4)));
@@ -2098,7 +2108,7 @@ mod tests {
             })
             .collect();
         let encode = |threads: Option<usize>| {
-            let cfg = h264_config(w as u32, h as u32, FrameRate::new(30, 1), &OutputModule::default(), codes, threads);
+            let cfg = h264_config(w as u32, h as u32, FrameRate::new(30, 1), &OutputModule::default(), codes, threads, H264Preset::Balanced);
             let mut enc = craft_video::h264::Encoder::new(cfg).expect("encoder");
             let mut packets = vec![];
             for (k, (y, u, v)) in frames.iter().enumerate() {

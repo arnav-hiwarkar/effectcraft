@@ -800,6 +800,23 @@ fn independent_settings(layer: &Layer) -> bool {
         && layer.stretch == 100.0
 }
 
+/// Structural hint only. Never use this to reuse pixels. Unlike the exact
+/// canvas tests, a GPU, a disk cache or a declined helper is harmless here.
+pub(crate) fn solid_motion(job: &Job<'_>, comp: &Comp) -> Option<bool> {
+    if !(1..=MAX_LAYERS).contains(&comp.layers.len()) || job.project.item(job.comp)?.proxy.is_some() || comp.essential.is_some() {
+        return None;
+    }
+    let mut moving = false;
+    for layer in &comp.layers {
+        if !layer.effects()?.children.is_empty() {
+            return None;
+        }
+        Source::solid(job, layer, false)?;
+        moving |= layer.transform()?.get("position")?.is_animated();
+    }
+    Some(moving)
+}
+
 struct Source<'a> {
     layer: &'a Layer,
     size: (u32, u32),
