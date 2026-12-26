@@ -37,6 +37,16 @@ The cache writer calculates the sealed length, reserves once and appends each pa
 
 The budget applies per refill. Header preflight, source lists, allocator overhead, concurrent exports and other application allocations can raise RSS above it. None of these limits changes the disk format or authorizes deletion on a failed read.
 
+## Repeated ProRes pictures within a batch
+
+On a native 8 bpc ProRes export with strict footage and multiple Rayon workers, two different sample times can produce the same final RGBA bytes in separate allocations. The exporter first checks shared allocation identity. For distinct allocations in the same batch it compares all the final bytes, including alpha, before sharing a compression. The ProRes encoder at the pinned revision uses a fixed configuration, ignores the frame index and returns one independent sample with no composition offset. Each presentation still passes through the normal packet writer with its own source records. Audio, frame count and the parallel encode window stay in place. The previous batch's packet can continue only through the actual last allocation by pointer identity.
+
+For buffers of at least 512 bytes, five 64-byte probes can reject a mismatch early. A difference outside those probes still fails the full comparison. After such a miss the exporter skips the next seven distinct comparisons, even across batch boundaries. This bounds repeated expensive misses at the cost of some missed reuse. Full equality reads up to 8,294,400 bytes per side at 1920×1080 and 33,177,600 at 3840×2160. No extra raw frame is retained for comparison.
+
+For example, at exactly 30 input pictures per second sampled at 60 without interpolation, an aligned batch of four can contain A A B B. With separate allocations this needs two compressions instead of four. Shifting the start by one output sample gives A B B C and three compressions. At a batch size of one there is no new saving. These are conditional work counts. Existing held pictures may already share allocations, and compression can overlap rendering.
+
+Measure fresh exports with repeated and changing footage, shifted spans, fractional rates, single-pixel changes near the end of the buffer and moving overlays. Compare actual compressions, complete MOV bytes, timeline and PCM against fresh independent encodes for 4:2:2 and 4:4:4:4. Include deep renders and raw MOV as controls. The disk reuse counter does not measure this optimization. No timing, memory or correctness result is available for this change.
+
 ## What would establish a result
 
 Use fresh processes and alternate baseline and candidate order on the same runner. Record the exact app, patch, resolved codec, hardware, input and output identities. Keep the cache empty for cold runs. Include cache setup, flush, close and publication in elapsed time. Compare each revision with a fresh export of the revised project. Record actual reused frames and input changes. Measure plain repeats, localized edits straddling a group boundary and audio-only edits separately.
