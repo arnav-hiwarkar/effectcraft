@@ -23,6 +23,8 @@ pub(crate) struct Window<'a> {
     group: u64,
     #[cfg(not(target_arch = "wasm32"))]
     permit: Option<Permit>,
+    #[cfg(not(target_arch = "wasm32"))]
+    unfunded: Option<credits::Unfunded>,
 }
 
 impl Window<'_> {
@@ -62,7 +64,7 @@ impl Window<'_> {
             if frames == 1 {
                 // No full vector fits. Keep the soft one-frame exception
                 // charged to RESERVED, never report it as a credit grant.
-                pool.fallback();
+                self.unfunded = Some(pool.fallback());
                 break;
             }
             frames = batch_size(self.group, frames - 1, cost.output.format.is_movie());
@@ -99,6 +101,8 @@ fn reserve(reserved: &Mutex<u128>, limit: u64, frame: u64, requested: u64, movie
         group: requested,
         #[cfg(not(target_arch = "wasm32"))]
         permit: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        unfunded: None,
     }
 }
 
@@ -272,6 +276,30 @@ mod tests {
         assert!(receipt.fallbacks > 0 && receipt.grants == 0);
         drop(window);
         assert_eq!(used.into_inner().unwrap(), 0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn nested_unfunded_windows_do_not_leave_illusory_room_for_lookahead() {
+        static POOL: Pool = Pool::new(1 << 20);
+        let used = Mutex::new(0);
+        let comp = Comp::new(3840, 2160, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let cost = frame_cost(&comp, &RenderSettings::default(), &output);
+        let window = || reserve(&used, u64::MAX, cost.legacy(), 4, true).with_credits(&POOL, &cost, usize::MAX);
+        let extra = || POOL.acquire(&[(Stage::Mux, 1024)], usize::MAX);
+        let held = extra().unwrap();
+        let outer = window();
+        let nested = window();
+        assert!(extra().is_none());
+        drop(outer);
+        assert!(extra().is_none());
+        assert_eq!(POOL.receipt().live, held.bytes(Stage::Mux));
+        drop(nested);
+        assert!(extra().is_some());
+        drop(held);
+        assert_eq!(POOL.receipt().live, 0);
+        assert_eq!(POOL.receipt().unfunded, 0);
     }
 
     #[test]

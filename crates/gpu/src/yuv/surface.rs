@@ -1,4 +1,4 @@
-//! Directly mapped encoder input. The mapping is local to this process.
+//! Borrow the completed storage or staging mapping in this process.
 //! The helper still reads from its negotiated exchange slot.
 
 use std::sync::Mutex;
@@ -129,13 +129,7 @@ impl crate::Gpu {
         resize: Option<SurfaceResize>,
     ) -> Option<Pending420<'_, SurfaceLease>> {
         let g = &self.ctx;
-        if g.software
-            || Target::movie(&g.device) != Target::Direct
-            || !g.can_readback()
-            || g.deferred.is_some()
-            || r.opts.roi.is_some()
-            || !bg.into_iter().all(f32::is_finite)
-        {
+        if g.software || !g.can_readback() || g.deferred.is_some() || r.opts.roi.is_some() || !bg.into_iter().all(f32::is_finite) {
             return None;
         }
         g.check_health().ok()?;
@@ -145,7 +139,10 @@ impl crate::Gpu {
         }
         let pipe = g.yuv_pipe()?;
         let pipeline = pipe.surface_pipeline(&g.device, resize)?;
-        let pending = super::start_for(&mut Enc::new(g), pipe, size, bg, conversion(format), Packing { target: Target::Surface, pipeline, resize }, |e| {
+        // Devices without primary mapping keep their GPU copy. Borrow the
+        // readback itself instead of allocating and filling three host planes.
+        let target = if Target::movie(&g.device).staged() { Target::StagedSurface } else { Target::Surface };
+        let pending = super::start_for(&mut Enc::new(g), pipe, size, bg, conversion(format), Packing { target, pipeline, resize }, |e| {
             if resize.is_some() {
                 return crate::walk::render(e, r, comp, t).map(Into::into);
             }
@@ -172,6 +169,38 @@ mod tests {
         assert!(bytes(65, 34, Codes420::Ten).is_none());
         assert_eq!(bytes(66, 34, Codes420::Ten), Some(66 * 34 * 3));
         assert_eq!(bytes(68, 34, Codes420::Eight), Some(68 * 34 * 3 / 2));
+    }
+
+    #[test]
+    fn staged_leases_charge_both_buffers_and_keep_the_mapped_copy_pinned() {
+        let Some(gpu) = crate::tests::gpu() else { return };
+        let g = gpu.context();
+        let pipe = YuvPipe::new(&g.device).unwrap();
+        let pipeline = pipe.surface_pipeline(&g.device, None).unwrap();
+        let format = Format::P010Le;
+        let size = (66, 34);
+        let src = g.upload_image(&noise(size.0, size.1, 63)).unwrap();
+        let submit = || {
+            let packing = Packing { target: Target::StagedSurface, pipeline, resize: None };
+            start_for(&mut Enc::new(g), &pipe, size, [0.0; 3], conversion(format), packing, |_| Some(src.clone()))
+        };
+        let first = submit().unwrap();
+        let mapped = first.buffers.staging.clone().unwrap();
+        let bytes = mapped.size();
+        assert_eq!(first.buffers.bytes(), pipe.bytes());
+        assert!(pipe.bytes() >= 2 * bytes);
+        let held = first.lease(format).unwrap();
+        let next = submit().unwrap().lease(format).unwrap();
+        assert_eq!(held.bytes(), next.bytes());
+        assert!(submit().is_none());
+        let traffic = *pipe.traffic.lock().unwrap();
+        assert_eq!(traffic.staging_reads, 2 * bytes);
+        assert_eq!(traffic.staging_writes, traffic.leased_bytes);
+        assert_eq!(traffic.host_reads + traffic.host_writes, 0);
+        drop(held);
+        let recycled = submit().unwrap();
+        assert_eq!(recycled.buffers.mapped_buffer(), &mapped);
+        assert_eq!(recycled.lease(format).unwrap().bytes(), next.bytes());
     }
 
     #[test]
