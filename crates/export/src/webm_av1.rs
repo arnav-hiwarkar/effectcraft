@@ -43,7 +43,7 @@ fn keep(stream: &Option<Stream<'_, '_>>, p: &Packet) {
 /// A native ladder borrows each source image only until the next picture.
 /// Packet sharing in the MP4 path is separate and never sees these pixels.
 pub(crate) trait Renditions: Send {
-    fn open(&mut self, job: &Cx);
+    fn open(&mut self, job: &Cx, video_track: &[u8]);
     fn needs_image(&self) -> bool;
     fn prepare(&mut self, job: &Cx, comp: &Comp, image: effectcraft_raster::Image, input: Input, size: (u32, u32)) -> effectcraft_raster::Image;
     fn picture(&mut self, job: &Cx, index: u64, pixels: &Pixels, packets: &[Packet]);
@@ -100,7 +100,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     let mut runs = Runs::new(stream.as_ref(), total, 1);
     runs.repeat(gops.encoders().len());
     if let Some(rungs) = &mut ladder {
-        rungs.open(job);
+        rungs.open(job, &v);
     }
     let mut i = 0;
     let mut pixels = Vec::new();
