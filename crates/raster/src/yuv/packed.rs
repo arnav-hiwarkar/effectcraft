@@ -49,7 +49,8 @@ fn matrix<T>(cpu: Cpu, rgba: &[[u8; 4]; BLOCK], y: &mut [T; BLOCK], code: &impl 
 pub(super) fn run<T>(cpu: Cpu, [top, bottom]: [&[[u8; 4]]; 2], [yt, yb]: [&mut [T]; 2], [u, v]: [&mut [T]; 2], code: &impl Fn(f32) -> T) {
     let src = top.as_chunks::<BLOCK>().0.iter().zip(bottom.as_chunks::<BLOCK>().0);
     let y = yt.as_chunks_mut::<BLOCK>().0.iter_mut().zip(yb.as_chunks_mut::<BLOCK>().0);
-    for (((a, b), (ya, yb)), (u, v)) in src.zip(y).zip(u.chunks_exact_mut(BLOCK / 2).zip(v.chunks_exact_mut(BLOCK / 2))) {
+    let uv = u.as_chunks_mut::<{ BLOCK / 2 }>().0.iter_mut().zip(v.as_chunks_mut::<{ BLOCK / 2 }>().0);
+    for (((a, b), (ya, yb)), (u, v)) in src.zip(y).zip(uv) {
         let a = matrix(cpu, a, ya, code);
         let b = matrix(cpu, b, yb, code);
         chroma(&a[0], &b[0], u, code);
