@@ -6,7 +6,7 @@ use std::sync::{Arc, Weak};
 
 use effectcraft_color::BlendMode;
 use effectcraft_effects::Buf;
-use effectcraft_project::{LayerSource, Quality};
+use effectcraft_project::{Layer, LayerSource, Quality};
 use effectcraft_render::{EvalCtx, Renderer, styles};
 
 use crate::context::{Enc, GpuImage, KernelImages};
@@ -243,33 +243,27 @@ fn replay(e: &mut Enc, stack: &[Draw], sources: Vec<Arc<Buf>>, clear: GpuImage, 
     Some(canvas)
 }
 
-/// Only replace the plain styled-buffer branch of the walk. The finished
-/// body includes masks and working-space conversion. Keep sources alive
-/// during planning only, subject to the existing upload budget.
-fn prepare<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, size: (u32, u32), mut budget: usize, automatic: bool) -> Option<(Vec<Draw>, Vec<Arc<Buf>>)> {
-    let layers = r.visible_layers(ctx);
-    // Keep the movie sink's single-layer fusion on automatic exports.
-    if (automatic && layers.len() < 2)
-        || layers.len() > u32::BITS as usize
-        || layers.iter().any(|l| {
-            !matches!(l.source, LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text)
-                || l.is_3d()
-                || l.switches.adjustment
-                || l.blend_mode != BlendMode::Normal
-                || l.preserve_transparency
-                || l.track_matte.is_some()
-                || r.quality(l) == Quality::Wireframe
-                || (l.switches.effects && l.effects().is_some_and(|fx| !fx.children.is_empty()))
-                || (r.opts.motion_blur && ctx.comp.enable_motion_blur && l.switches.motion_blur)
-                || styles::active(ctx, l)
-                || r.paired_effect_motion(ctx, l)
-        })
-    {
-        return None;
-    }
+/// Only replace the plain styled-buffer branch of the walk.
+fn eligible(r: &Renderer, ctx: &EvalCtx, l: &Layer) -> bool {
+    matches!(l.source, LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text)
+        && !l.is_3d()
+        && !l.switches.adjustment
+        && l.blend_mode == BlendMode::Normal
+        && !l.preserve_transparency
+        && l.track_matte.is_none()
+        && (!l.switches.effects || l.effects().is_none_or(|fx| fx.children.is_empty()))
+        && r.single_placement(ctx, l)
+        && r.quality(l) != Quality::Wireframe
+        && !styles::active(ctx, l)
+        && !r.paired_effect_motion(ctx, l)
+}
+
+/// The finished body includes masks and working-space conversion. Keep
+/// sources alive during planning only, subject to the upload budget.
+fn prepare(r: &Renderer, ctx: &EvalCtx, size: (u32, u32), mut budget: usize, layers: &[&Layer]) -> Option<(Vec<Draw>, Vec<Arc<Buf>>)> {
     let mut stack = Vec::new();
     let mut sources = Vec::new();
-    for layer in layers {
+    for &layer in layers {
         let opacity = r.layer_opacity(ctx, layer);
         if opacity <= 0.0 {
             continue;
@@ -290,13 +284,12 @@ fn prepare<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, size: (u32, u32), mut budget
     Some((stack, sources))
 }
 
-/// None declines to the ordinary walk. A failed GPU operation after admission
-/// is a frame failure, just as in draw_layer.
-pub(crate) fn draw<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, size: (u32, u32)) -> Option<Option<GpuImage>> {
-    let cache = e.g.damage.as_ref()?;
+/// Return the number of visible layers consumed, including empty or offscreen
+/// ones. A failed GPU operation after admission still fails the whole frame.
+pub(crate) fn draw(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, size: (u32, u32), visible: &[&Layer]) -> Option<(usize, Option<GpuImage>)> {
+    e.g.damage.as_ref()?;
     let (w, h) = size;
-    if (e.g.damage_export_only && !r.gpu_export)
-        || r.depth() != 0
+    if (!r.gpu_export && (e.g.damage_export_only || r.depth() != 0))
         || r.opts.roi.is_some()
         || r.cache.is_none()
         || r.profile.is_some()
@@ -305,13 +298,33 @@ pub(crate) fn draw<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, size: (
     {
         return None;
     }
-    let (stack, sources) = prepare(r, ctx, size, e.g.upload_budget(), e.g.damage_export_only)?;
+    // Stop before an unsupported draw. Never skip across a matte, adjustment,
+    // 3D run or precomp. The movie sink can still fuse the final layer.
+    let count = visible.iter().take(u32::BITS as usize).take_while(|l| eligible(r, ctx, l)).count();
+    let partial = count != visible.len();
+    // Preserve single-layer movie fusion and the opt-in preview policy.
+    // Nested scheduling only pays off when routing can skip some layers.
+    if (partial && !r.gpu_export) || ((partial || e.g.damage_export_only) && count < 2) || (r.depth() != 0 && count < 3) {
+        return None;
+    }
+    let (stack, sources) = prepare(r, ctx, size, e.g.upload_budget(), &visible[..count])?;
+    let image = draw_stack(e, r, size, stack, sources)?;
+    Some((count, image))
+}
+
+fn draw_stack(e: &mut Enc, r: &Renderer, size: (u32, u32), stack: Vec<Draw>, sources: Vec<Arc<Buf>>) -> Option<Option<GpuImage>> {
+    let cache = e.g.damage.as_ref()?;
+    let (w, h) = size;
+    let root = r.depth() == 0;
     let levels = r.pipe().levels;
     if stack.is_empty() {
         // The shared transparent image is already exact at every bit depth.
         // Stamp it for this encoder even if no GPU work needs submitting.
         let mut image = e.zeros(w, h);
         image.levels = levels;
+        if !root {
+            return Some(Some(image));
+        }
         e.damage = Some(Arc::new(Frame {
             stack: stack.into(),
             image: image.clone(),
@@ -323,7 +336,10 @@ pub(crate) fn draw<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, size: (
         }));
         return Some(Some(image));
     }
-    let previous = cache.lock().ok()?.clone().filter(|f| (f.image.width, f.image.height) == size && f.image.levels == levels);
+    // A flattened child can route its own sparse stack, but cannot consume
+    // or publish the root's history or stamp a movie slot.
+    let previous = if root { cache.lock().ok()?.clone() } else { None };
+    let previous = previous.filter(|f| (f.image.width, f.image.height) == size && f.image.levels == levels);
     let cols = w.div_ceil(SIDE);
     let total = cols * h.div_ceil(SIDE);
     if let Some(old) = &previous
@@ -384,6 +400,9 @@ pub(crate) fn draw<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, size: (
         }
     }
     canvas.levels = levels;
+    if !root {
+        return Some(Some(canvas));
+    }
     canvas.escape();
     e.damage = Some(Arc::new(Frame {
         stack: stack.into(),
