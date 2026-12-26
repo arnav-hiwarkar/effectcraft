@@ -619,8 +619,8 @@ fn soft_shape(alpha: &Plane, d: &Lazy, size: f64, spread: f64, inverse: bool) ->
 
 /// Bilinear read of `p` displaced by `off` pixels (the plane moves by `off`).
 #[inline]
-fn shifted(p: &Plane, x: usize, y: usize, off: [f64; 2]) -> f32 {
-    p.sample(x as f64 + 0.5 - off[0], y as f64 + 0.5 - off[1])
+fn shifted(p: &Plane, x: usize, y: usize, off: [f64; 2], [ox, oy]: [usize; 2]) -> f32 {
+    p.sample((x + ox) as f64 + 0.5 - off[0] - ox as f64, (y + oy) as f64 + 0.5 - off[1] - oy as f64)
 }
 
 struct Lazy(std::sync::OnceLock<Plane>);
@@ -680,7 +680,7 @@ fn blend_beside_ring(body: &mut Image, ring: Option<&mut Image>, mode: BlendMode
 /// alpha and an anti-aliased edge pixel mixes the style with the layer's colour in the
 /// proportion the style covers it, instead of letting the layer's own colour show through
 /// around a blended edge (#416).
-fn blend_clipped(img: &mut Image, clip: &Plane, mode: BlendMode, seed: u32, f: impl Fn(usize, usize) -> ([f32; 3], f32) + Sync) {
+fn blend_clipped(img: &mut Image, clip: &Plane, mode: BlendMode, seed: u32, [ox, oy]: [usize; 2], f: impl Fn(usize, usize) -> ([f32; 3], f32) + Sync) {
     let w = img.width as usize;
     img.data.par_chunks_mut(w.max(1)).zip(clip.data.par_chunks(w.max(1))).enumerate().for_each(|(y, (row, cov))| {
         for (x, (d, &k)) in row.iter_mut().zip(cov).enumerate() {
@@ -688,7 +688,7 @@ fn blend_clipped(img: &mut Image, clip: &Plane, mode: BlendMode, seed: u32, f: i
                 && let (c, a) = f(x, y)
                 && a > 0.0
             {
-                *d = blend_style(mode, seed, x, y, d.map(|v| v / k), c, a).map(|v| v * k);
+                *d = blend_style(mode, seed, x + ox, y + oy, d.map(|v| v / k), c, a).map(|v| v * k);
             }
         }
     });
@@ -744,15 +744,75 @@ pub fn render(ctx: &EvalCtx, layer: &Layer, content: &Buf, layer_size: [f64; 2])
     let styles = evaluate(ctx, layer, g);
     let bl = blending(ctx, layer);
     let s = content.scale.max(1e-6);
-    let pad = ((reach(&styles) * s).ceil() + 2.0).min(MAX_PAD) as u32;
+    let wanted = (reach(&styles) * s).ceil() + 2.0;
     if content.img.is_empty() {
         return Styled { passes: vec![], body: content.clone() };
     }
-    let buf = content.padded(pad);
+    let pad = wanted.min(MAX_PAD) as u32;
+    let seed = layer.id.0 as u32;
+    if wanted <= MAX_PAD
+        && let Some(styled) = render_sparse(&styles, bl, seed, layer_size, content, pad)
+    {
+        return styled;
+    }
+    render_window(&styles, bl, seed, layer_size, content.padded(pad), [0, 0])
+}
+
+/// Bound expensive style planes after masks and effects. Only scratch shrinks.
+/// In particular, the shutter sampler measures travel at the original corners,
+/// and independently cached body and stroke passes must still line up.
+fn render_sparse(styles: &Styles, bl: Blending, seed: u32, layer_size: [f64; 2], content: &Buf, pad: u32) -> Option<Styled> {
+    // Bevel smooths a height field and differentiates it beyond the painted
+    // region. A clipped pad also gives no proof of a clear edge.
+    if styles.bevel.is_some() || content.img.data.len() < 256 * 256 || content.effective_pad(pad) != pad {
+        return None;
+    }
+    let [left, top, right, bottom] = content.trim_rect()?;
+    let (width, height) = (content.img.width + 2 * pad, content.img.height + 2 * pad);
+    // The three boxes reach at most 3 * (sigma + 1), with sigma at most
+    // half the unspread size. Keep four extra pixels for rounding and the
+    // displaced bilinear read on top of the style reach and trim guard.
+    let (x, y) = (left.saturating_sub(4), top.saturating_sub(4));
+    let w = (right + 2 * pad + 4).min(width) - x;
+    let h = (bottom + 2 * pad + 4).min(height) - y;
+    if u64::from(w) * u64::from(h) > u64::from(width) * u64::from(height) / 2 {
+        return None;
+    }
+    // Keep the full padded coordinate frame for layer-aligned gradients,
+    // noise and dissolve. Only the storage indices start at zero.
+    let buf = Buf {
+        img: content.img.crop(i64::from(x) - i64::from(pad), i64::from(y) - i64::from(pad), w, h),
+        offset: content.offset.map(|v| v + f64::from(pad)),
+        scale: content.scale,
+    };
+    let mut out = render_window(styles, bl, seed, layer_size, buf, [x as usize, y as usize]);
+    // A running box sum can retain a residue after the last covered
+    // sample (especially with HDR alpha). Never drop such a tail.
+    for (b, _) in &out.passes {
+        let mut rows = b.img.data.chunks_exact(w as usize);
+        if (x + w < width && rows.any(|row| row[w as usize - 1] != [0.0; 4]))
+            || (y + h < height && b.img.data[b.img.idx(0, h - 1)..].iter().any(|p| *p != [0.0; 4]))
+        {
+            return None;
+        }
+    }
+    for b in std::iter::once(&mut out.body).chain(out.passes.iter_mut().map(|(b, _)| b)) {
+        let mut full = Image::new(width, height);
+        for (i, row) in b.img.data.chunks_exact(w as usize).enumerate() {
+            let at = full.idx(x, y + i as u32);
+            full.data[at..at + row.len()].copy_from_slice(row);
+        }
+        b.img = full;
+    }
+    Some(out)
+}
+
+fn render_window(styles: &Styles, bl: Blending, seed: u32, layer_size: [f64; 2], buf: Buf, origin: [usize; 2]) -> Styled {
+    let [ox, oy] = origin;
+    let s = buf.scale.max(1e-6);
     let (w, h) = (buf.img.width as usize, buf.img.height as usize);
     let alpha = Plane::alpha(&buf.img);
     let d = Lazy(std::sync::OnceLock::new());
-    let seed = layer.id.0 as u32;
 
     // exterior passes
     let mut passes = vec![];
@@ -760,11 +820,11 @@ pub fn render(ctx: &EvalCtx, layer: &Layer, content: &Buf, layer_size: [f64; 2])
         let shape = soft_shape(&alpha, &d, ds.size * s, ds.spread, false);
         let off = [ds.offset[0] * s, ds.offset[1] * s];
         let img = pass_image(w, h, |x, y| {
-            let mut a = shifted(&shape, x, y, off) * ds.opacity;
+            let mut a = shifted(&shape, x, y, off, origin) * ds.opacity;
             if ds.knocks_out {
                 a *= 1.0 - alpha.data[y * w + x];
             }
-            (ds.color, noisy(a, ds.noise, x, y, seed))
+            (ds.color, noisy(a, ds.noise, x + ox, y + oy, seed))
         });
         passes.push((Buf { img, offset: buf.offset, scale: buf.scale }, PassBlend::own(ds.mode)));
     }
@@ -772,16 +832,16 @@ pub fn render(ctx: &EvalCtx, layer: &Layer, content: &Buf, layer_size: [f64; 2])
         let v = glow_intensity(&alpha, &d, gl, s, false);
         let img = pass_image(w, h, |x, y| {
             let i = y * w + x;
-            let (c, a) = glow_color(gl, v.data[i], x, y);
+            let (c, a) = glow_color(gl, v.data[i], x + ox, y + oy);
             // The glow sits outside the content (knocked out under it).
-            (c, noisy(a * gl.opacity * (1.0 - alpha.data[i]), gl.noise, x, y, seed ^ 0x5a5a))
+            (c, noisy(a * gl.opacity * (1.0 - alpha.data[i]), gl.noise, x + ox, y + oy, seed ^ 0x5a5a))
         });
         passes.push((Buf { img, offset: buf.offset, scale: buf.scale }, PassBlend::own(gl.mode)));
     }
 
     // Measure the original coverage before Fill Opacity can change it. The
     // exterior passes own their pixels, so the padded source can become the body.
-    let gradient = styles.gradient.as_ref().map(|go| (go, gradient_frame(go, &buf, layer_size)));
+    let gradient = styles.gradient.as_ref().map(|go| (go, gradient_frame(go, &buf, layer_size, origin)));
     let mut body = buf.img;
     if !bl.interior_group && bl.fill < 1.0 {
         body.scale_alpha(bl.fill);
@@ -790,8 +850,8 @@ pub fn render(ctx: &EvalCtx, layer: &Layer, content: &Buf, layer_size: [f64; 2])
         let (ux, uy) = (go.angle.to_radians().cos(), -go.angle.to_radians().sin());
         let ext = ((hw * ux).abs() + (hh * uy).abs()).max(1e-3) * go.scale;
         let radius = hw.max(hh).max(1e-3) * go.scale;
-        blend_clipped(&mut body, &alpha, go.mode, seed, |x, y| {
-            let (px, py) = (x as f64 + 0.5 - cx, y as f64 + 0.5 - cy);
+        blend_clipped(&mut body, &alpha, go.mode, seed, origin, |x, y| {
+            let (px, py) = ((x + ox) as f64 + 0.5 - cx, (y + oy) as f64 + 0.5 - cy);
             let along = px * ux + py * uy;
             let across = -px * uy + py * ux;
             let mut t = match go.style {
@@ -812,32 +872,32 @@ pub fn render(ctx: &EvalCtx, layer: &Layer, content: &Buf, layer_size: [f64; 2])
         });
     }
     if let Some(co) = &styles.color {
-        blend_clipped(&mut body, &alpha, co.mode, seed, |_, _| (co.color, co.opacity));
+        blend_clipped(&mut body, &alpha, co.mode, seed, origin, |_, _| (co.color, co.opacity));
     }
     if let Some(sa) = &styles.satin {
         let b = gauss_plane(&alpha, sa.size * s / 2.0, sa.size * s / 2.0);
         let off = [sa.offset[0] * s, sa.offset[1] * s];
-        blend_clipped(&mut body, &alpha, sa.mode, seed, |x, y| {
-            let v = (shifted(&b, x, y, off) - shifted(&b, x, y, [-off[0], -off[1]])).abs().min(1.0);
+        blend_clipped(&mut body, &alpha, sa.mode, seed, origin, |x, y| {
+            let v = (shifted(&b, x, y, off, origin) - shifted(&b, x, y, [-off[0], -off[1]], origin)).abs().min(1.0);
             let v = if sa.invert { 1.0 - v } else { v };
             (sa.color, v * sa.opacity)
         });
     }
     if let Some(gl) = &styles.inner_glow {
         let v = glow_intensity(&alpha, &d, gl, s, true);
-        blend_clipped(&mut body, &alpha, gl.mode, seed, |x, y| {
+        blend_clipped(&mut body, &alpha, gl.mode, seed, origin, |x, y| {
             let i = y * w + x;
             let e = if gl.center { 1.0 - v.data[i] } else { v.data[i] };
-            let (c, a) = glow_color(gl, e, x, y);
-            (c, noisy(a * gl.opacity, gl.noise, x, y, seed ^ 0x3c3c))
+            let (c, a) = glow_color(gl, e, x + ox, y + oy);
+            (c, noisy(a * gl.opacity, gl.noise, x + ox, y + oy, seed ^ 0x3c3c))
         });
     }
     if let Some(is) = &styles.inner_shadow {
         let shape = soft_shape(&alpha, &d, is.size * s, is.spread, true);
         let off = [is.offset[0] * s, is.offset[1] * s];
-        blend_clipped(&mut body, &alpha, is.mode, seed, |x, y| {
-            let a = shifted(&shape, x, y, off).min(1.0) * is.opacity;
-            (is.color, noisy(a, is.noise, x, y, seed ^ 0x1234))
+        blend_clipped(&mut body, &alpha, is.mode, seed, origin, |x, y| {
+            let a = shifted(&shape, x, y, off, origin).min(1.0) * is.opacity;
+            (is.color, noisy(a, is.noise, x + ox, y + oy, seed ^ 0x1234))
         });
     }
     if bl.interior_group && bl.fill < 1.0 {
@@ -850,7 +910,7 @@ pub fn render(ctx: &EvalCtx, layer: &Layer, content: &Buf, layer_size: [f64; 2])
         // Inside part: blended over the body within the content, over the share of each
         // pixel's coverage the ring takes.
         if r_in > 0.0 {
-            blend_clipped(&mut body, &alpha, sk.mode, seed, |x, y| {
+            blend_clipped(&mut body, &alpha, sk.mode, seed, origin, |x, y| {
                 let i = y * w + x;
                 let a = alpha.data[i];
                 let ring = ((a - grown(sd.data[i], -r_in)) / a.max(1e-6)).clamp(0.0, 1.0);
@@ -883,11 +943,11 @@ pub fn render(ctx: &EvalCtx, layer: &Layer, content: &Buf, layer_size: [f64; 2])
 }
 
 /// Gradient Overlay frame in buffer pixels: centre and half extents.
-fn gradient_frame(go: &GradOverlay, buf: &Buf, layer_size: [f64; 2]) -> (f64, f64, f64, f64) {
+fn gradient_frame(go: &GradOverlay, buf: &Buf, layer_size: [f64; 2], [ox, oy]: [usize; 2]) -> (f64, f64, f64, f64) {
     let s = buf.scale;
     let (x0, y0, x1, y1) = if go.align {
         match buf.img.alpha_bounds() {
-            Some((a, b, c, d)) => (a as f64, b as f64, c as f64, d as f64),
+            Some((a, b, c, d)) => (a as f64 + ox as f64, b as f64 + oy as f64, c as f64 + ox as f64, d as f64 + oy as f64),
             None => (0.0, 0.0, 1.0, 1.0),
         }
     } else {
@@ -957,4 +1017,94 @@ fn bevel(body: &mut Image, mut ring: Option<&mut Image>, alpha: &Plane, d: &Lazy
         let (hl, _) = shade(x, y);
         (bv.hl.1, hl * bv.hl.2 * region(y * w + x))
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn same_buffer(a: &Buf, b: &Buf) {
+        assert_eq!((a.offset, a.scale, a.img.width, a.img.height), (b.offset, b.scale, b.img.width, b.img.height));
+        for (i, (a, b)) in a.img.data.iter().zip(&b.img.data).enumerate() {
+            assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6), "pixel {i}: {a:?} != {b:?}");
+        }
+    }
+
+    #[test]
+    fn sparse_styles_match_full_planes_and_flatten_at_both_gradient_origins() {
+        let mut content = Buf { img: Image::new(385, 257), offset: [-3.25, 7.5], scale: 0.75 };
+        for y in 163..176 {
+            for x in 231..250 {
+                let a = if x == 231 { 0.375 } else { 1.0 };
+                content.img.set(x, y, [1.5 * a, 0.0, 0.25 * a, a]);
+            }
+        }
+        let size = [513.0, 343.0];
+        let bl = Blending { fill: 0.63, ..Blending::default() };
+        for align in [false, true] {
+            let styles = Styles {
+                drop: Some(Shadow {
+                    mode: BlendMode::Multiply,
+                    color: [0.2; 3],
+                    opacity: 0.8,
+                    offset: [-7.5, 4.25],
+                    spread: 0.0,
+                    size: 8.0,
+                    noise: 0.4,
+                    knocks_out: true,
+                }),
+                outer_glow: Some(Glow {
+                    mode: BlendMode::Screen,
+                    opacity: 0.7,
+                    noise: 0.5,
+                    gradient: Some(Gradient::default()),
+                    color: [1.0; 3],
+                    precise: align,
+                    center: false,
+                    spread: 0.25,
+                    size: 9.0,
+                    range: 0.5,
+                    jitter: 0.25,
+                }),
+                gradient: Some(GradOverlay {
+                    mode: BlendMode::Normal,
+                    opacity: 0.9,
+                    gradient: Gradient::default(),
+                    angle: 27.0,
+                    style: 0,
+                    reverse: false,
+                    align,
+                    scale: 1.0,
+                    offset: [0.5, -0.75],
+                }),
+                color: Some(Overlay { mode: BlendMode::Dissolve, color: [0.0, 1.0, 0.0], opacity: 0.3 }),
+                stroke: Some(Stroke { mode: BlendMode::Multiply, color: [0.25; 3], size: 4.0, opacity: 0.7, position: 2 }),
+                ..Styles::default()
+            };
+            let pad = (reach(&styles) * content.scale).ceil() as u32 + 2;
+            let sparse = render_sparse(&styles, bl, 37, size, &content, pad).unwrap();
+            let full = render_window(&styles, bl, 37, size, content.padded(pad), [0, 0]);
+            same_buffer(&sparse.body, &full.body);
+            assert_eq!(sparse.passes.len(), full.passes.len());
+            for ((a, ma), (b, mb)) in sparse.passes.iter().zip(&full.passes) {
+                assert_eq!(ma, mb);
+                same_buffer(a, b);
+            }
+            same_buffer(&sparse.flatten(), &full.flatten());
+        }
+    }
+
+    #[test]
+    fn sparse_styles_keep_subthreshold_alpha_and_rgb_at_the_source_edge() {
+        let mut content = Buf { img: Image::new(401, 181), offset: [0.0; 2], scale: 1.0 };
+        content.img.set(400, 180, [0.25, 0.0, 0.0, 0.0]);
+        content.img.set(320, 110, [0.0, 0.0, 0.0, 1e-8]);
+        let styles = Styles { color: Some(Overlay { mode: BlendMode::Normal, color: [1.0; 3], opacity: 0.75 }), ..Styles::default() };
+        let render = |buf| render_sparse(&styles, Blending::default(), 9, [401.0, 181.0], buf, 2);
+        let out = render(&content).unwrap();
+        assert!(out.body.img.get(402, 182)[0] > 0.0);
+        assert!(out.body.img.get(322, 112)[3] > 0.0);
+        content.img.set(0, 0, [1.0; 4]);
+        assert!(render(&content).is_none(), "the two corners require the full extent");
+    }
 }

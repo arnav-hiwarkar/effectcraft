@@ -374,6 +374,19 @@ impl Buf {
     /// its place and its pixel-grid phase (see [`Buf::align`]), with transparent pixels around the
     /// picture except where the buffer ended: it resamples and blurs as before.
     pub fn trim(&mut self) {
+        let Some([x0, y0, x1, y1]) = self.trim_rect() else { return };
+        let (nw, nh) = (x1 - x0, y1 - y0);
+        let mut data = Vec::with_capacity(nw as usize * nh as usize);
+        for row in self.img.data.chunks_exact(self.img.width as usize).take(y1 as usize).skip(y0 as usize) {
+            data.extend_from_slice(&row[x0 as usize..x1 as usize]);
+        }
+        self.img = Image { width: nw, height: nh, data };
+        self.offset[0] -= f64::from(x0);
+        self.offset[1] -= f64::from(y0);
+    }
+    /// Half-open source rectangle [`Self::trim`] would retain, for consumers
+    /// that need to pad or translate the result without copying it twice.
+    pub fn trim_rect(&self) -> Option<[u32; 4]> {
         let (w, h) = (self.img.width, self.img.height);
         let [x0, y0, x1, y1] = drawn_rect(&self.img);
         let from = |v: u32| v.saturating_sub(2) / GRID_ALIGN * GRID_ALIGN;
@@ -382,15 +395,9 @@ impl Buf {
         let area = self.img.data.len();
         let (nw, nh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
         if nw == 0 || nh == 0 || nw as usize * nh as usize > area - area / 4 {
-            return;
+            return None;
         }
-        let mut data = Vec::with_capacity(nw as usize * nh as usize);
-        for row in self.img.data.chunks_exact(w as usize).take(y1 as usize).skip(y0 as usize) {
-            data.extend_from_slice(&row[x0 as usize..x1 as usize]);
-        }
-        self.img = Image { width: nw, height: nh, data };
-        self.offset[0] -= f64::from(x0);
-        self.offset[1] -= f64::from(y0);
+        Some([x0, y0, x1, y1])
     }
     /// Grow by `pad` transparent pixels on every side, within [`pad_within_budget`] and as
     /// clamped by [`Image::effective_pad`].
@@ -403,8 +410,12 @@ impl Buf {
     pub fn padded(&self, pad: u32) -> Self {
         self.grown(pad).unwrap_or_else(|| self.clone())
     }
+    /// Number of pixels actually added on each side by [`Self::pad`].
+    pub fn effective_pad(&self, pad: u32) -> u32 {
+        self.img.effective_pad(pad_within_budget(self.img.width, self.img.height, pad))
+    }
     fn grown(&self, pad: u32) -> Option<Self> {
-        let eff = self.img.effective_pad(pad_within_budget(self.img.width, self.img.height, pad));
+        let eff = self.effective_pad(pad);
         if eff == 0 {
             return None;
         }
