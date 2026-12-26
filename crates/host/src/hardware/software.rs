@@ -36,6 +36,7 @@ pub(super) struct Software {
     provider: Provider,
     shared: Option<svt::Preset>,
     loop_seed: bool,
+    scene_grain: bool,
     pub(super) auto_screen: bool,
     holds: bool,
     program: PathBuf,
@@ -75,7 +76,8 @@ impl Software {
         if loop_seed && digest.is_none() {
             return Some(Err("the experimental loop helper requires @sha256:HEX".into()));
         }
-        if (shared.is_some() || name == "svt-av1-grain8") && digest.is_none() {
+        let scene_grain = name == "svt-av1-scene-grain";
+        if (shared.is_some() || scene_grain || name == "svt-av1-grain8") && digest.is_none() {
             return Some(Err("the experimental SVT helper requires @sha256:HEX".into()));
         }
         if name == "kvazaar-screen" && digest.is_none() {
@@ -101,7 +103,9 @@ impl Software {
             // Share the existing SVT input validation. Only the CLI uses its argv.
             _ if shared.is_some() => Provider::SvtAv1P10,
             "svt-av1" => Provider::SvtAv1P10,
-            "svt-av1-grain8" => Provider::SvtAv1P10Grain8,
+            // Prove grain signalling on a synthetic trial at level 8. The
+            // scene recipe must reselect its live level from actual input.
+            "svt-av1-grain8" | "svt-av1-scene-grain" => Provider::SvtAv1P10Grain8,
             "aom-av1" => Provider::AomAv1Realtime8,
             "aom-av1-luma-grain" => Provider::AomAv1LumaGrain,
             "aom-av1-rt10" | "aom-av1-rt10-loop" | "aom-av1-rt10-auto" => Provider::AomAv1Realtime10,
@@ -125,7 +129,7 @@ impl Software {
         if !program.is_absolute() {
             return Some(Err("a software encoder needs an absolute executable path".into()));
         }
-        Some(digest.map(pin).transpose().map(|pin| Self { provider, program, pin, shared, loop_seed, auto_screen, holds }))
+        Some(digest.map(pin).transpose().map(|pin| Self { provider, program, pin, shared, loop_seed, scene_grain, auto_screen, holds }))
     }
 
     pub(super) fn fixed_denom(&self) -> Option<u8> {
@@ -139,6 +143,9 @@ impl Software {
         if self.shared.is_some() {
             return "SVT-AV1 shared input";
         }
+        if self.scene_grain {
+            return "SVT-AV1 P10 (experimental scene grain, level 8 trial, first-picture denoise estimate, changes pixels)";
+        }
         if self.loop_seed && self.provider == Provider::KvazaarHevcScreen {
             return "Kvazaar (experimental screen loop, bitrate history may restart, bytes may change)";
         }
@@ -151,6 +158,7 @@ impl Software {
         match self.provider {
             Provider::SvtAv1P10 => "SVT-AV1",
             Provider::SvtAv1P10Grain8 => "SVT-AV1 P10 (experimental denoise + film grain 8 requested, changes pixels)",
+            Provider::SvtAv1SceneGrain(_) => "SVT-AV1 P10 (experimental scene grain, changes pixels)",
             Provider::AomAv1Realtime8 => "libaom (realtime 8 requested)",
             Provider::AomAv1LumaGrain => "libaom (realtime 8, experimental added luma grain requested, changes pixels)",
             Provider::AomAv1Realtime10 => "libaom (realtime 10 requested)",
@@ -261,7 +269,11 @@ impl Software {
         let replay_grant = if self.loop_seed { aom_loop::reserve(request)? } else { None };
         let Trial { config, coded_width, frames, samples, groups, probe } = self.trial(request, sha256, r, by, stop)?;
         let first = if self.loop_seed { Request { frames: request.keyint, ..request } } else { request };
-        let stream = holds::Session::start(first, self.program.clone(), sha256).map_err(|e| declined(format!("could not start: {e}")))?;
+        let stream = if self.scene_grain {
+            Session::AwaitingScene { request, program: self.program.clone(), sha256 }
+        } else {
+            Session::Running(holds::Session::start(first, self.program.clone(), sha256).map_err(|e| declined(format!("could not start: {e}")))?)
+        };
         let verified = if self.pin.is_some() { "pinned" } else { "not pinned" };
         let timing = if request.provider == Provider::KvazaarHevcScreen {
             format!(", full IDR refresh every {} frames", request.keyint)
@@ -719,8 +731,24 @@ impl Drop for Stream {
     }
 }
 
+/// A scene trial never launches the live encoder until real luma is
+/// available. No producer slot or input is held during estimation.
+enum Session {
+    AwaitingScene { request: Request, program: PathBuf, sha256: [u8; 32] },
+    Running(holds::Session),
+}
+
+impl Session {
+    fn active(&mut self) -> Result<&mut holds::Session, ExportError> {
+        match self {
+            Self::Running(stream) => Ok(stream),
+            Self::AwaitingScene { .. } => Err(ExportError::Encode("scene grain needs a first picture".into())),
+        }
+    }
+}
+
 struct Job<'a> {
-    stream: holds::Session,
+    stream: Session,
     quality: Option<u8>,
     config: Vec<u8>,
     stop: Option<&'a AtomicBool>,
@@ -767,6 +795,9 @@ impl HardwareJob for Job<'_> {
     fn on_hardware(&self) -> bool {
         false
     }
+    fn no_input_dispatched(&self) -> bool {
+        matches!(self.stream, Session::AwaitingScene { .. })
+    }
     fn av1_superres_denom(&self) -> Option<u8> {
         self.samples.provider.superres_denom()
     }
@@ -781,10 +812,17 @@ impl HardwareJob for Job<'_> {
         self.quality
     }
     fn reused_idrs(&self) -> Option<u32> {
-        self.fixed_luma_qp().map(|_| self.stream.reused())
+        let Session::Running(stream) = &self.stream else { return None };
+        self.fixed_luma_qp().map(|_| stream.reused())
     }
     fn av1_film_grain(&self) -> bool {
         self.samples.provider.requests_film_grain()
+    }
+    fn av1_scene_grain_level(&self) -> Option<u8> {
+        match self.samples.provider {
+            Provider::SvtAv1SceneGrain(noise) => Some(noise.strength()),
+            _ => None,
+        }
     }
     fn codec_config(&self) -> &[u8] {
         &self.config
@@ -795,28 +833,39 @@ impl HardwareJob for Job<'_> {
     fn accepts_shared_i420(&self) -> bool {
         // Held HEVC compares the immutable input itself. AV1 lending
         // requires the ordinary pipe, outside loop and SVT transports.
-        self.samples.provider.is_hevc()
-            || (!matches!(self.samples.provider, Provider::SvtAv1P10 | Provider::SvtAv1P10Grain8)
-                && matches!(self.stream, holds::Session::Pipe { .. }))
+        matches!(self.stream, Session::Running(_)) && (self.samples.provider.is_hevc()
+            || (!matches!(self.samples.provider, Provider::SvtAv1P10 | Provider::SvtAv1P10Grain8 | Provider::SvtAv1SceneGrain(_))
+                && matches!(self.stream, Session::Running(holds::Session::Pipe { .. }))))
     }
     fn submit_shared_i420(&mut self, picture: SharedI420) -> Result<(), ExportError> {
         self.usable()?;
-        self.stream.submit(holds::Input::Shared(&picture), Limits { stop: self.stop, by: None }, &mut self.samples)?;
+        self.stream.active()?.submit(holds::Input::Shared(&picture), Limits { stop: self.stop, by: None }, &mut self.samples)?;
         Ok(())
     }
     fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<(), ExportError> {
         self.usable()?;
         let limits = Limits { stop: self.stop, by: None };
-        Ok(self.stream.submit(holds::Input::Planes([y, u, v]), limits, &mut self.samples)?)
+        if let Session::AwaitingScene { request, program, sha256 } = &self.stream {
+            limits.check()?;
+            let noise = effectcraft_software::SceneNoise::estimate(request.width, request.height, y)
+                .ok_or_else(|| ExportError::Encode("scene grain declined: no consistent noise in flat areas of the first frame".into()))?;
+            let provider = Provider::SvtAv1SceneGrain(noise);
+            limits.check()?;
+            let stream = holds::Session::start(Request { provider, ..*request }, program.clone(), *sha256).map_err(Failure::Io)?;
+            // From here onward even an uncertain submission is terminal.
+            self.stream = Session::Running(stream);
+            self.samples.provider = provider;
+        }
+        Ok(self.stream.active()?.submit(holds::Input::Planes([y, u, v]), limits, &mut self.samples)?)
     }
     fn take_packets(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
         self.usable()?;
-        let ready = self.stream.drain(None)?;
+        let ready = self.stream.active()?.drain(None)?;
         self.packets(ready)
     }
     fn finish(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
         self.usable()?;
-        let rest = self.stream.drain(Some(Limits { stop: self.stop, by: None }))?;
+        let rest = self.stream.active()?.drain(Some(Limits { stop: self.stop, by: None }))?;
         let packets = self.packets(rest)?;
         if let Some(groups) = &self.groups {
             groups.order.complete().map_err(ExportError::Encode)?;
@@ -826,7 +875,9 @@ impl HardwareJob for Job<'_> {
     fn reject(&mut self, why: &str) {
         log::warn!(target: "effectcraft_host", "stopped the software encoder: {why}");
         self.rejected = true;
-        self.stream.cancel();
+        if let Session::Running(stream) = &self.stream {
+            stream.cancel();
+        }
     }
 }
 
@@ -938,7 +989,11 @@ mod tests {
         let mut enc = craft_video::av1::Encoder::new(cfg).unwrap();
         let frame = craft_video::av1::Frame { y: &[96; 128 * 80], u: &[128; 64 * 40], v: &[128; 64 * 40], y_stride: 128, uv_stride: 64 };
         let key = enc.encode(&frame).unwrap().data;
-        for (plain, grain, path) in [("svt-av1", "svt-av1-grain8", "/opt/SvtAv1EncApp"), ("aom-av1", "aom-av1-luma-grain", "/opt/aomenc")] {
+        for (plain, grain, path) in [
+            ("svt-av1", "svt-av1-grain8", "/opt/SvtAv1EncApp"),
+            ("svt-av1", "svt-av1-scene-grain", "/opt/SvtAv1EncApp"),
+            ("aom-av1", "aom-av1-luma-grain", "/opt/aomenc"),
+        ] {
             assert!(Software::parse(grain, path).unwrap().is_err());
             let pin = "ab".repeat(32);
             let parse = |api: &str| Software::parse(&format!("{api}@sha256:{pin}"), path).unwrap().unwrap();
@@ -957,6 +1012,30 @@ mod tests {
             }
             assert!(Samples::new(grain.request(&av1).unwrap().provider).configuration(std::iter::once(key.as_slice()), &av1).is_err());
         }
+    }
+
+    #[test]
+    fn a_clean_scene_declines_before_a_live_encoder_can_receive_input() {
+        let spec = format!("svt-av1-scene-grain@sha256:{}", "ab".repeat(32));
+        let software = Software::parse(&spec, "/opt/SvtAv1EncApp").unwrap().unwrap();
+        let request = software.request(&request(HardwareCodec::Av1)).unwrap();
+        let mut job = Job {
+            stream: Session::AwaitingScene { request, program: software.program, sha256: [0; 32] },
+            config: Vec::new(),
+            stop: None,
+            description: String::new(),
+            den: 1,
+            samples: Samples::new(request.provider),
+            groups: None,
+            quality: None,
+            probe: None,
+            rejected: false,
+        };
+        let chroma = [128; 64 * 40];
+        let result = job.submit(&[96; 128 * 80], &chroma, &chroma);
+        assert!(matches!(result, Err(ExportError::Encode(reason)) if reason.contains("scene grain declined")));
+        assert!(job.no_input_dispatched());
+        assert!(job.av1_scene_grain_level().is_none());
     }
 
     #[test]

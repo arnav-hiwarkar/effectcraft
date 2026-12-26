@@ -26,6 +26,7 @@ pub(crate) struct EffectStack {
     /// Nonzero resumes an already aligned, quantised input in effect space.
     pub first: usize,
     pub adjustment: bool,
+    pub window: Option<effectcraft_effects::AdjustmentWindow>,
     pub limit: usize,
     pub origin: [f64; 2],
 }
@@ -1326,13 +1327,20 @@ impl<'a> Renderer<'a> {
         self.apply_effects_timed(ctx, layer, buf, adjustment, usize::MAX, None)
     }
 
+    /// A covered rectangle of the comp is already in adjustment effect space.
+    /// Keep the raster origin separate from the comp and layer transforms.
+    pub(crate) fn adjust_window(&self, ctx: &EvalCtx, layer: &Layer, buf: Buf, window: effectcraft_effects::AdjustmentWindow) -> Buf {
+        let stack = EffectStack { first: 0, adjustment: true, window: Some(window), limit: usize::MAX, origin: [0.0; 2] };
+        self.effect_space_stack(ctx, layer, buf, stack, None)
+    }
+
     /// Run the first `limit` effects of the layer's stack (by position; disabled ones count) on
     /// `buf` (layer space, or the comp below for an adjustment layer).
     fn apply_effects_timed(&self, ctx: &EvalCtx, layer: &Layer, mut buf: Buf, adjustment: bool, limit: usize, timing: Option<&mut Vec<(String, f64)>>) -> Buf {
         // The comp below an adjustment layer is not in its layer space: it stays as it is.
         let origin = if adjustment { [0.0; 2] } else { ctx.effect_bounds(layer).1 };
         buf.rebase(origin);
-        let mut out = self.effect_space_stack(ctx, layer, buf, EffectStack { first: 0, adjustment, limit, origin }, timing);
+        let mut out = self.effect_space_stack(ctx, layer, buf, EffectStack { first: 0, adjustment, window: None, limit, origin }, timing);
         out.rebase([-origin[0], -origin[1]]);
         out
     }
@@ -1357,7 +1365,7 @@ impl<'a> Renderer<'a> {
         mut timing: Option<&mut Vec<(String, f64)>>,
         target: &mut dyn FxTarget,
     ) {
-        let EffectStack { first, adjustment, limit, origin } = stack;
+        let EffectStack { first, adjustment, window, limit, origin } = stack;
         if !layer.switches.effects {
             return;
         }
@@ -1419,6 +1427,7 @@ impl<'a> Renderer<'a> {
         });
         let host = FxHost { r: self, ctx, layer, origin, index: 0, original: original.as_ref(), aux: &Default::default() };
         let env = EffectEnv {
+            adjustment_window: window,
             masks: &mask_shapes,
             host: Some(&host),
             comp_time: ctx.time.seconds(),
@@ -2440,7 +2449,7 @@ impl<'a> Renderer<'a> {
                 && let Some((input, first)) = r.planned_input(ctx, layer)
             {
                 let origin = ctx.effect_bounds(layer).1;
-                let stack = EffectStack { first, adjustment: false, limit: usize::MAX, origin };
+                let stack = EffectStack { first, adjustment: false, window: None, limit: usize::MAX, origin };
                 let mut out = r.effect_space_stack(ctx, layer, Arc::unwrap_or_clone(input), stack, None);
                 out.rebase([-origin[0], -origin[1]]);
                 return Some(out);
@@ -2540,7 +2549,7 @@ impl<'a> Renderer<'a> {
             let origin = ctx.effect_bounds(layer).1;
             buf.rebase(origin);
             if effects > 0 {
-                buf = r.effect_space_stack(ctx, layer, buf, EffectStack { first: 0, adjustment: false, limit: effects, origin }, None);
+                buf = r.effect_space_stack(ctx, layer, buf, EffectStack { first: 0, adjustment: false, window: None, limit: effects, origin }, None);
             }
             Some(buf)
         });

@@ -25,6 +25,8 @@ within the same low-delay contract. Realtime 10 tests whether faster
 search saves time after charging the pipes and trial. Neither is a default.
 The log identifies the requested mode. See the [separate BD comparisons](software-bd.md).
 
+For an existing noisy shot, see the [pinned scene estimate](grain.md#estimating-grain-on-a-noisy-shot).
+
 For screen graphics, match `--keyint` to the segment length. Read the
 [screen segment constraints and measurements](software-bd.md#screen-graphics-and-closed-segments)
 before trying loop reuse. The loop recipe can restart bitrate control.
