@@ -260,6 +260,7 @@ fn an_in_point_below_the_adjustment_invalidates_the_visible_prefix() {
     ADJUSTMENT_PASSES.set(0);
     r.comp_frame(id, t);
     assert_eq!(ADJUSTMENT_PASSES.get(), 0);
+    assert_eq!(r.damage(id, t, t + t, &crate::cache::DrawnRects::default()), crate::cache::Damage::Whole);
     let frame = r.comp_frame(id, t + t);
     assert!(ADJUSTMENT_PASSES.get() > 0);
     assert_eq!(frame, Renderer::new(&p, &NoFootage, r.opts).comp_frame(id, t + t));
@@ -377,4 +378,47 @@ fn a_borrowed_background_survives_eviction_only_for_the_current_draw() {
     let mut after = Vec::new();
     assert_eq!(rows.draw_pair(10, &mut after), 0..rows.size().0 as usize);
     assert_eq!(after, first);
+}
+
+#[test]
+fn a_mover_over_a_fixed_blur_only_replaces_its_old_and_new_footprints() {
+    use crate::cache::{Damage, DrawnRects};
+    use crate::pipeline::ADJUSTMENT_PASSES;
+    use effectcraft_raster::Pack;
+
+    let (mut p, id) = adjusted("ec.channel.invert");
+    p.settings.bit_depth = BitDepth::Bpc8;
+    let comp = p.comp_mut(id).unwrap();
+    let t = comp.frame_duration();
+    comp.layers[0].props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([27.5, 34.25, 0.0])), Keyframe::new(t, Value::Vec3([36.25, 47.5, 0.0]))];
+    let (cache, plan, rects) = (LayerCache::default(), EffectPlan::default(), DrawnRects::default());
+    let r = renderer(&p, &cache, &plan);
+    let reference = Renderer::new(&p, &NoFootage, r.opts);
+    let mut rebuilt = reference.comp_frame(id, Tick::ZERO);
+    let target = reference.comp_frame(id, t);
+    assert_eq!(r.damage(id, Tick::ZERO, t, &rects), Damage::Whole);
+    r.prepare_effects(id, &[Tick::ZERO, t]);
+    let Damage::Rect(rect) = r.damage(id, Tick::ZERO, t, &rects) else { panic!("expected a local change above the blur") };
+    assert!(rect.x0 > 0 && rect.y0 > 0 && rect.y1 == target.height);
+    let want = target.crop(i64::from(rect.x0), i64::from(rect.y0), rect.x1 - rect.x0, rect.y1 - rect.y0);
+    ADJUSTMENT_PASSES.set(0);
+    let patch = r.comp_region(id, t, rect);
+    assert_eq!(patch, want);
+    for y in 0..patch.height {
+        for x in 0..patch.width {
+            rebuilt.set(rect.x0 + x, rect.y0 + y, patch.get(i64::from(x), i64::from(y)));
+        }
+    }
+    assert_eq!(rebuilt, target);
+    for to in [Pack::Straight, Pack::Alpha, Pack::Premultiplied, Pack::Over([0.3, 0.2, 0.1])] {
+        assert_eq!(r.comp_region_packed(id, t, rect, to), want.packed(to));
+    }
+    assert_eq!(ADJUSTMENT_PASSES.get(), 0);
+
+    // The rectangle has already been scheduled when the cache is cleared.
+    cache.clear();
+    assert_eq!(r.comp_region_packed(id, t, rect, Pack::Straight), want.packed(Pack::Straight));
+    assert!(ADJUSTMENT_PASSES.get() > 0);
+    assert_eq!(r.damage(id, Tick::ZERO, t, &rects), Damage::Whole);
 }

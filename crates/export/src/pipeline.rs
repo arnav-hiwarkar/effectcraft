@@ -1284,6 +1284,15 @@ impl<'a> Cx<'a> {
             FrameSample::Progressive(t) => Some(t),
             FrameSample::Fields { .. } => None,
         };
+        // A shared spatial adjustment can make the remaining damage local.
+        // Plan before the damage walk, using the first two distinct demands.
+        if let Some(r) = renderer.filter(|r| r.effect_plan.is_some())
+            && let [(_, first), (_, second), ..] = runs.as_slice()
+            && comp.layers.iter().any(|l| l.switches.adjustment)
+            && let (Some(a), Some(b)) = (first.first().copied().and_then(time), second.first().copied().and_then(time))
+        {
+            r.prepare_effects(self.job.comp, &[a, b]);
+        }
         let damage = |i: usize| -> Damage {
             let (Some((key, run)), Some(r)) = (runs.get(i), renderer) else { return Damage::Whole };
             let Some(first) = run.first() else { return Damage::Nothing };

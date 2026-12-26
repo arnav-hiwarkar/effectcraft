@@ -996,7 +996,11 @@ impl<'a> Renderer<'a> {
         let mut canvas = Canvas::new(w, h);
         let ctx = self.ctx(comp_id, comp, t);
         let checks = CycleChecks::default();
-        Renderer { cycle_checks: self.cycle_checks.or(Some(&checks)), ..*self }.draw_comp(&ctx, &mut canvas, true);
+        // A backdrop proved fixed during damage analysis can be evicted
+        // before drawing. Rebuild spatial inputs in full on a miss. The
+        // caller still crops the final canvas to the requested rectangle.
+        let clip = self.clip.filter(|_| self.depth != 0 || !comp.layers.iter().any(|l| l.switches.adjustment && !cache::pointwise(l)));
+        Renderer { clip, cycle_checks: self.cycle_checks.or(Some(&checks)), ..*self }.draw_comp(&ctx, &mut canvas, true);
         canvas
     }
 
