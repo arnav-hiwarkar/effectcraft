@@ -589,7 +589,12 @@ fn pointwise_effects_of_a_layer_together_match_one_after_the_other() {
         ("photofilter", "density", Value::Scalar(60.0)),
         ("vibrance", "vibrance", Value::Scalar(50.0)),
     ];
-    let stacks = ids.iter().map(|id| vec![*id]).chain([ids.to_vec(), vec!["levels", "curves", "huesaturation"], vec!["tint", "tint", "exposure", "levels"]]);
+    let stacks = ids.iter().map(|id| vec![*id]).chain([
+        ids.to_vec(),
+        vec!["levels", "curves", "huesaturation"],
+        vec!["tint", "tint", "exposure", "levels"],
+        vec!["curves", "brightnesscontrast", "huesaturation", "exposure", "levels", "tint", "vibrance", "levelsic", "channelmixer"],
+    ]);
     for (depth, stack) in stacks.flat_map(|s| [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32].map(|d| (d, s.clone()))) {
         let (mut p, cid, comp) = setup(depth);
         add_solid(&mut p, cid, [0.0; 3], BlendMode::Normal, 100.0);
