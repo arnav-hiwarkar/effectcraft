@@ -750,9 +750,7 @@ impl<'a> VideoHelper<'a> {
             );
         }
         self.start_by = None;
-        let tuned_amf_qsv = hardware
-            && patch_api
-            && opened.bridge.as_ref().is_some_and(|b| b.requested_mode.is_some() && b.provider.eq_ignore_ascii_case(&p.device));
+        let amf_qsv = opened.bridge.as_ref().filter(|b| hardware && patch_api && b.provider.eq_ignore_ascii_case(&p.device));
         let sparse = if self.vt_sparse_input && videotoolbox && hardware && surface && in_len >= 1 << 20 {
             slots.iter().map(|_| sparse::Slot::default()).collect()
         } else {
@@ -763,7 +761,7 @@ impl<'a> VideoHelper<'a> {
             JobState {
                 sparse,
                 elided_bytes: 0,
-                pressure: if tuned_amf_qsv {
+                pressure: if amf_qsv.is_some_and(|b| b.requested_mode.is_some()) {
                     Some(pressure::Observed::amf_qsv())
                 } else {
                     (videotoolbox && hardware && reorder == 0).then(pressure::Observed::default)
@@ -771,7 +769,7 @@ impl<'a> VideoHelper<'a> {
                 picture,
                 surface,
                 repeat_surface,
-                surface_patch: repeat_surface && tuned_amf_qsv && opened.bridge.as_ref().is_some_and(|b| b.surface_patch_v1),
+                surface_patch: repeat_surface && amf_qsv.is_some_and(|b| b.surface_patch_v1),
                 previous_surface: None,
                 slots,
                 flush,

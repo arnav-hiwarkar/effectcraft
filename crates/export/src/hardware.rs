@@ -376,9 +376,13 @@ pub trait HardwareJob: Send {
     fn accepts_surface(&self) -> bool {
         false
     }
-    /// The provider negotiated immutable surface retention and can avoid
-    /// a second device upload even when equal bytes were rendered anew.
+    /// The provider can skip sending identical input over the exchange.
+    /// The encoder may still upload a full picture to its device.
     fn prefers_surface_reuse(&self) -> bool {
+        false
+    }
+    /// Compare existing live surfaces without retaining an extra picture.
+    fn prefers_borrowed_patches(&self) -> bool {
         false
     }
     fn submit_surface(&mut self, _bytes: &[u8]) -> Result<()> {
@@ -701,6 +705,7 @@ pub(crate) struct Hardware<'a> {
     // Weak identity prevents address reuse without pinning the GPU slot.
     previous: Option<Weak<Pixels>>,
     compare: Option<PackedComparison>,
+    borrowed_patches: bool,
     planar: Option<planar::Pair>,
     baseline: Option<patch::Baseline>,
     traffic: Arc<InputTraffic>,
@@ -789,6 +794,7 @@ impl<'a> Hardware<'a> {
             b1: job.b1_vbr().then(b1::Output::default),
             previous: (surfaces && (compare || enabled || job.replayed_surfaces().is_some())).then(Weak::new),
             compare: compare.then(PackedComparison::default),
+            borrowed_patches: compare && !changes && job.prefers_borrowed_patches(),
             baseline,
             planar: (r.bit_depth == 8 && !job.accepts_surface() && job.retains_planar_pair()).then(planar::Pair::default),
             traffic: Arc::new(traffic),
@@ -824,12 +830,31 @@ impl Hardware<'_> {
         let mut description = format!("{what}: {}", self.job.description());
         if self.baseline.is_some() {
             description.push_str(", exact surface patch comparison enabled");
+        } else if self.borrowed_patches {
+            description.push_str(", live surface patch comparison enabled");
         }
         Receipt { description, traffic: self.traffic.clone(), quality_point: self.job.quality_point() }
     }
 
     fn retained(&mut self) -> Result<Vec<Packet>> {
         self.traffic.repeated.fetch_add(1, Ordering::Relaxed);
+        self.samples.submitted += 1;
+        let packets = self.job.take_packets()?;
+        self.checked(packets, false)
+    }
+
+    fn changed_surface(&mut self, written: u64, compared: bool) -> Result<Vec<Packet>> {
+        if written == 0 {
+            if compared {
+                self.traffic.equal_surfaces.fetch_add(1, Ordering::Relaxed);
+            }
+            return self.retained();
+        }
+        let bytes = self.traffic.pixels * 3 / if self.bit_depth == 10 { 1 } else { 2 };
+        let saved = bytes.checked_sub(written).ok_or_else(|| ExportError::Encode("invalid surface patch byte count".into()))?;
+        self.traffic.surface.fetch_add(1, Ordering::Relaxed);
+        self.traffic.patches.fetch_add(1, Ordering::Relaxed);
+        self.traffic.surface_saved.fetch_add(saved, Ordering::Relaxed);
         self.samples.submitted += 1;
         let packets = self.job.take_packets()?;
         self.checked(packets, false)
@@ -984,22 +1009,7 @@ impl VideoEncoder for Hardware<'_> {
             };
             let packets = match written {
                 None => self.encode_with_priors(&current.picture, index, hints)?,
-                Some(0) => {
-                    if current.packing == patch::Packing::EqualCodes {
-                        self.traffic.equal_surfaces.fetch_add(1, Ordering::Relaxed);
-                    }
-                    self.retained()?
-                }
-                Some(n) => {
-                    let bytes = self.traffic.pixels * 3 / if self.bit_depth == 10 { 1 } else { 2 };
-                    let saved = bytes.checked_sub(n).ok_or_else(|| ExportError::Encode("invalid surface patch byte count".into()))?;
-                    self.traffic.surface.fetch_add(1, Ordering::Relaxed);
-                    self.traffic.patches.fetch_add(1, Ordering::Relaxed);
-                    self.traffic.surface_saved.fetch_add(saved, Ordering::Relaxed);
-                    self.samples.submitted += 1;
-                    let packets = self.job.take_packets()?;
-                    self.checked(packets, false)?
-                }
+                Some(n) => self.changed_surface(n, current.packing == patch::Packing::EqualCodes)?,
             };
             if let Some(state) = &mut self.baseline {
                 match state.record(current, index, written == Some(0)) {
@@ -1042,8 +1052,22 @@ impl VideoEncoder for Hardware<'_> {
             let current = Arc::downgrade(pixels);
             if index == self.samples.submitted {
                 let same = previous.ptr_eq(&current);
-                let equal = !same
-                    && self.compare.as_mut().is_some_and(|compare| previous.upgrade().is_some_and(|old| compare.equal_surface(&old, pixels)));
+                let mut equal = false;
+                if !same && let Some(compare) = &mut self.compare && let Some(old) = previous.upgrade() {
+                    if self.borrowed_patches {
+                        if let Some(source) = index.checked_sub(1)
+                            && let Some((prior, bytes)) = compare.surface_candidate(&old, pixels)
+                        {
+                            if let Some(n) = self.job.submit_surface_changes(source, prior, bytes)? {
+                                self.previous = Some(current);
+                                return self.changed_surface(n, true);
+                            }
+                            compare.decline_dense();
+                        }
+                    } else {
+                        equal = compare.equal_surface(&old, pixels);
+                    }
+                }
                 if (same || equal) && self.job.repeat_surface()? {
                     // A freshly rendered equal frame may outlive the old
                     // allocation. Track the last accepted display tick.
@@ -1525,6 +1549,33 @@ mod tests {
         let weak = Arc::downgrade(&a);
         drop(a);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn borrowed_patches_follow_live_inputs_and_do_not_keep_a_window_alive() {
+        let (mut hw, request) = delayed_surface_job(6, true);
+        hw.borrowed_patches = true;
+        let fresh = |value| {
+            let mut bytes = vec![16; 6144];
+            bytes[5001] = value; // Between the five cheap rejection samples.
+            Arc::new(Pixels::ByteSurface(ByteSurface::Nv12, bytes))
+        };
+        let base = fresh(128);
+        let pulse = fresh(129);
+        let restored = fresh(128);
+        let next = fresh(128);
+        for (k, picture) in [&base, &pulse, &restored, &next, &next].into_iter().enumerate() {
+            hw.encode_shared(picture, k as u64, None).unwrap();
+        }
+        let weak = Arc::downgrade(&next);
+        drop(next);
+        assert!(weak.upgrade().is_none());
+        hw.encode_shared(&base, 5, None).unwrap();
+        assert_eq!(hw.samples.submitted, request.frames);
+        assert_eq!(hw.traffic.repeated.load(Ordering::Relaxed), 2);
+        assert_eq!(hw.traffic.patches.load(Ordering::Relaxed), 2);
+        assert_eq!(hw.traffic.surface.load(Ordering::Relaxed), 4);
+        assert_eq!(hw.traffic.patch_copied.load(Ordering::Relaxed), 0);
     }
 
     #[test]

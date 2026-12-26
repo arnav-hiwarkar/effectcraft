@@ -933,7 +933,19 @@ impl VideoHelperEncoder {
                 (description, None)
             };
             let probe = checked_packets.map(|n| EncoderProbe { checked_packets: Some(n), delay_bound_frames: opened.delay });
-            return Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality, guard: plan.map(intent::Plan::guard), probe, hold, video });
+            let amf_qsv = matches!(api, Some(VideoProvider::Amf | VideoProvider::Qsv));
+            return Ok(Job {
+                helper,
+                opened,
+                description,
+                bit_depth: r.bit_depth,
+                quality: r.quality,
+                guard: plan.map(intent::Plan::guard),
+                probe,
+                hold,
+                amf_qsv,
+                video,
+            });
         }
         Err(why)
     }
@@ -949,6 +961,7 @@ struct Job<'a> {
     guard: Option<intent::Guard>,
     probe: Option<EncoderProbe>,
     hold: Option<hold::Hold>,
+    amf_qsv: bool,
     // Drop after the helper, including on failed open and cancellation.
     video: Option<vt::VideoPermit>,
 }
@@ -1003,7 +1016,12 @@ impl HardwareJob for Job<'_> {
         self.opened.surface
     }
     fn prefers_surface_reuse(&self) -> bool {
-        (self.video.is_some() || self.opened.held_mf_surface()) && self.opened.surface && self.helper.supports_surface_repeat(self.opened.job)
+        (self.video.is_some() || self.opened.held_mf_surface() || (self.amf_qsv && self.hold.is_none()))
+            && self.opened.surface
+            && self.helper.supports_surface_repeat(self.opened.job)
+    }
+    fn prefers_borrowed_patches(&self) -> bool {
+        self.amf_qsv && self.hold.is_none() && self.helper.supports_surface_patch(self.opened.job) && std::env::var_os("EFFECTCRAFT_AMF_QSV_PATCH").is_none()
     }
     fn accepts_surface_changes(&self) -> bool {
         self.hold.is_none() && self.helper.supports_surface_patch(self.opened.job) && std::env::var("EFFECTCRAFT_AMF_QSV_PATCH").is_ok_and(|v| v == "1")
