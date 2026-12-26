@@ -529,7 +529,7 @@ fn quant(v: f32) -> u16 {
 /// keeping the window's pixel count well inside `u32` / `i32` on the GPU).
 pub const MEDIAN_MAX_RADIUS: usize = 512;
 
-pub(crate) fn median_radius(radius: f64) -> usize {
+fn median_radius(radius: f64) -> usize {
     (radius.round().max(0.0) as usize).min(MEDIAN_MAX_RADIUS)
 }
 
@@ -543,19 +543,49 @@ pub fn median_reach(id: &str, params: &crate::Params, scale: f64) -> Option<u32>
     (scale.is_finite() && scale > 0.0 && radius.is_finite() && radius >= 0.0).then(|| median_radius(radius) as u32)
 }
 
-/// Per-channel median over a (2r+1)² window of the premultiplied channels (values quantised to
-/// 512 levels in 0..1, edges repeated).
+fn median_samples(img: &Image, straight: bool) -> Vec<[u16; 4]> {
+    img.data
+        .par_iter()
+        .map(|&p| {
+            if straight {
+                let (rgb, _) = unpremul(p);
+                [rgb[0], rgb[1], rgb[2], 1.0].map(quant)
+            } else {
+                p.map(quant)
+            }
+        })
+        .collect()
+}
+
+/// Raw premultiplied median for callers that borrow their source (VR).
 pub(crate) fn median_image(img: &Image, r: usize) -> Image {
-    let r = r.min(MEDIAN_MAX_RADIUS);
-    let (w, h) = (img.width as usize, img.height as usize);
-    if r == 0 || w == 0 || h == 0 {
+    if r == 0 || img.is_empty() {
         return img.clone();
     }
-    let q: Vec<[u16; 4]> = img.data.par_iter().map(|p| [quant(p[0]), quant(p[1]), quant(p[2]), quant(p[3])]).collect();
+    let q = median_samples(img, false);
+    let mut out = Image::new(img.width, img.height);
+    median_rows(&mut out, &q, r.min(MEDIAN_MAX_RADIUS), |_, m| m);
+    out
+}
+
+/// Only the center's original pixel is needed after quantization. All
+/// neighboring reads use the immutable samples, even across row workers.
+pub(crate) fn median_in_place(ctx: &EffectCtx, b: &mut Buf, straight: bool, emit: impl Fn(Px, Px) -> Px + Sync) {
+    let r = median_radius(ctx.params.f("radius") * b.scale);
+    if r == 0 || b.img.is_empty() {
+        return;
+    }
+    let q = median_samples(&b.img, straight);
+    median_rows(&mut b.img, &q, r, emit);
+}
+
+/// Per-channel median over a (2r+1)² window, quantized to 512 levels in
+/// 0..1 with repeated edges. Emit the final pixel while the row is hot.
+fn median_rows(out: &mut Image, q: &[[u16; 4]], r: usize, emit: impl Fn(Px, Px) -> Px + Sync) {
+    let (w, h) = (out.width as usize, out.height as usize);
     let n = (2 * r + 1) * (2 * r + 1);
     let half = n / 2;
     let ri = r as i64;
-    let mut out = Image::new(img.width, img.height);
     out.rows_mut().for_each(|(y, row)| {
         let mut hist = vec![0u32; NB * 4];
         let mut med = [0usize; 4];
@@ -588,7 +618,7 @@ pub(crate) fn median_image(img: &Image, r: usize) -> Image {
         };
         rebalance(&hist, &mut med, &mut lt);
         for x in 0..w {
-            row[x] = med.map(|m| m as f32 / (NB - 1) as f32);
+            row[x] = emit(row[x], med.map(|m| m as f32 / (NB - 1) as f32));
             if x + 1 == w {
                 break;
             }
@@ -611,7 +641,6 @@ pub(crate) fn median_image(img: &Image, r: usize) -> Image {
             rebalance(&hist, &mut med, &mut lt);
         }
     });
-    out
 }
 
 /// Median result honouring "operate on alpha": otherwise keep the original alpha and take the
@@ -629,30 +658,18 @@ fn median_px(orig: Px, m: Px, on_alpha: bool) -> Px {
 }
 
 fn median(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let r = median_radius(ctx.params.f("radius") * b.scale);
-    if r == 0 {
-        return b;
-    }
     let on_alpha = ctx.params.b("operateOnAlpha");
-    let m = median_image(&b.img, r);
-    b.img.data.par_iter_mut().zip(m.data.par_iter()).for_each(|(o, &mv)| *o = median_px(*o, mv, on_alpha));
+    median_in_place(ctx, &mut b, false, |orig, m| median_px(orig, m, on_alpha));
     b
 }
 
 fn dust_scratches(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let r = median_radius(ctx.params.f("radius") * b.scale);
-    if r == 0 {
-        return b;
-    }
     let thr = ctx.params.f("threshold") as f32 / 255.0;
     let on_alpha = ctx.params.b("operateOnAlpha");
-    let m = median_image(&b.img, r);
-    b.img.data.par_iter_mut().zip(m.data.par_iter()).for_each(|(o, &mv)| {
-        let cand = median_px(*o, mv, on_alpha);
-        let diff = (0..4).map(|c| (cand[c] - o[c]).abs()).fold(0.0f32, f32::max);
-        if diff > thr {
-            *o = cand;
-        }
+    median_in_place(ctx, &mut b, false, |orig, m| {
+        let cand = median_px(orig, m, on_alpha);
+        let diff = (0..4).map(|c| (cand[c] - orig[c]).abs()).fold(0.0f32, f32::max);
+        if diff > thr { cand } else { orig }
     });
     b
 }
@@ -1150,6 +1167,40 @@ mod tests {
                         assert!((want - got).abs() < 1e-4, "r={r} ({x},{y}) c={c}: {want} vs {got}");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn in_place_medians_match_separate_color_and_alpha_passes() {
+        let mut img = Image::new(11, 7);
+        for (i, px) in img.data.iter_mut().enumerate() {
+            let v = |k: usize| (i * k % 67) as f32 / 66.0;
+            let a = [0.0, 1e-7, 0.25, 0.75, 1.0][i % 5];
+            *px = premul([v(19) * 1.5, v(7) - 0.2, v(29)], a);
+        }
+        let mut straight = img.clone();
+        for px in &mut straight.data {
+            let (c, _) = unpremul(*px);
+            *px = [c[0], c[1], c[2], 1.0];
+        }
+        let color = median_image(&straight, 2);
+        let raw = median_image(&img, 2);
+        for alpha in [false, true] {
+            let args = [("radius", num(1.5)), ("operateOnAlpha", Value::Bool(alpha))];
+            let modern = run("ec.noise.median", &args, img.clone(), 0.0).img;
+            let mut dust_args = args.to_vec();
+            dust_args.push(("threshold", num(29.0)));
+            let dust = run("ec.noise.dustscratches", &dust_args, img.clone(), 0.0).img;
+            let legacy_args = [("radius", num(1.5)), ("operateOnAlphaChannel", Value::Bool(alpha))];
+            let legacy = run("ec.noise.medianlegacy", &legacy_args, img.clone(), 0.0).img;
+            for (i, &orig) in img.data.iter().enumerate() {
+                let candidate = median_px(orig, raw.data[i], alpha);
+                let changed = (0..4).any(|c| (candidate[c] - orig[c]).abs() > 29.0 / 255.0);
+                let c = color.data[i];
+                assert_eq!(modern.data[i], candidate);
+                assert_eq!(dust.data[i], if changed { candidate } else { orig });
+                assert_eq!(legacy.data[i], if alpha { raw.data[i] } else { premul([c[0], c[1], c[2]], orig[3]) });
             }
         }
     }

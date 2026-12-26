@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use crate::grain_shared::{
     blend_back, blend_params, layer_sample_frame, original_weight, own_sample_frame, sample_intensities, sampling, sampling_boxes, sampling_params,
 };
-use crate::noise::{GrainLook, draw_boxes, fbm, grain_params, median_image, median_radius, preview_params, spec};
+use crate::noise::{GrainLook, draw_boxes, fbm, grain_params, median_in_place, preview_params, spec};
 use crate::util::{Plane, gauss_plane, layer_or_self, premul, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, num, p, pct, popup, slider};
 
@@ -286,24 +286,9 @@ fn weighted_stats(img: &Image, boxes: &[(usize, usize, usize)], weights: &[f32])
 }
 
 fn median_legacy(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let r = median_radius(ctx.params.f("radius") * b.scale);
-    if r == 0 {
-        return b;
-    }
-    if ctx.params.b("operateOnAlphaChannel") {
-        b.img = median_image(&b.img, r);
-        return b;
-    }
-    // Colour only: median of straight colour, alpha kept.
-    let mut straight = b.img.clone();
-    straight.data.par_iter_mut().for_each(|px| {
-        let (c, _) = unpremul(*px);
-        *px = [c[0], c[1], c[2], 1.0];
-    });
-    let m = median_image(&straight, r);
-    b.img.data.par_iter_mut().zip(m.data.par_iter()).for_each(|(px, q)| {
-        *px = premul([q[0], q[1], q[2]], px[3]);
-    });
+    let on_alpha = ctx.params.b("operateOnAlphaChannel");
+    // Colour-only mode ranks straight samples and keeps the center alpha.
+    median_in_place(ctx, &mut b, !on_alpha, |orig, m| if on_alpha { m } else { premul([m[0], m[1], m[2]], orig[3]) });
     b
 }
 
