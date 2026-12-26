@@ -891,6 +891,33 @@ impl<'a> Renderer<'a> {
         bounds
     }
 
+    /// Consecutive full-canvas adjustments can share the same colour index.
+    /// Keep each layer's opacity, working-space round trip and final rounding.
+    /// Don't probe stateful expressions or their parent transforms ahead of time.
+    pub(crate) fn draw_adjustment_run(&self, ctx: &EvalCtx, layers: &[&Layer], canvas: &mut Canvas) -> usize {
+        if self.active_accel().is_some() || canvas.width == 0 || canvas.height == 0 {
+            return 0;
+        }
+        let size = (canvas.width, canvas.height);
+        let run: Vec<_> = layers
+            .iter()
+            .copied()
+            .take_while(|l| {
+                l.switches.adjustment
+                    && !l.is_3d()
+                    && l.parent.is_none()
+                    && !l.props.any_prop(&mut |p| p.has_expression())
+                    && cache::pointwise(l)
+                    && self.adjusts_all(ctx, l, size)
+            })
+            .map(|l| (l, ctx.opacity(l) as f32 * self.opacity_mul))
+            .collect();
+        if !run.is_empty() {
+            self.adjust_canvas(ctx, &run, canvas, None);
+        }
+        run.len()
+    }
+
     /// Adjustment layer: effects applied to the comp below, limited to the layer's footprint
     /// and its track matte, and blended back in the layer's blend mode.
     fn draw_adjustment(&self, ctx: &EvalCtx, layer: &Layer, canvas: &mut Canvas, opacity: f32) -> Region {
@@ -911,10 +938,7 @@ impl<'a> Renderer<'a> {
         // (only such layers are drawn in part, see `Renderer::damage`; a run of 3D layers is rounded
         // to the project's depth once, after its last)
         if self.clip.is_some() || (self.active_accel().is_none() && !layer.is_3d() && cache::pointwise(layer)) {
-            match canvas.bytes() {
-                Some(px) => self.adjust_in_bands(ctx, layer, (px, size), matte.as_ref(), opacity),
-                None => self.adjust_in_bands(ctx, layer, (&mut canvas.image().data, size), matte.as_ref(), opacity),
-            }
+            self.adjust_canvas(ctx, &[(layer, opacity)], canvas, matte.as_ref());
             return Region::Empty;
         }
         let canvas = canvas.image();
@@ -979,10 +1003,17 @@ impl<'a> Renderer<'a> {
         m.is_affine() && [k[0][0], k[0][1], k[1][0], k[1][1]] == [1.0, 0.0, 0.0, 1.0] && spans(k[0][2], w, width) && spans(k[1][2], h, height)
     }
 
-    /// An adjustment layer whose effects make each pixel of that pixel alone (`cache::pointwise`),
-    /// over the drawn part of `canvas`, rounded to the project's depth: a band of rows at a time,
-    /// from the copy of what is below to the rounding, so that it all stays in the cache.
-    fn adjust_in_bands<P: Stored>(&self, ctx: &EvalCtx, layer: &Layer, (canvas, (width, height)): (&mut [P], (u32, u32)), matte: Option<&Image>, opacity: f32) {
+    fn adjust_canvas(&self, ctx: &EvalCtx, run: &[(&Layer, f32)], canvas: &mut Canvas, matte: Option<&Image>) {
+        let size = (canvas.width, canvas.height);
+        match canvas.bytes() {
+            Some(px) => self.adjust_in_bands(ctx, run, (px, size), matte),
+            None => self.adjust_in_bands(ctx, run, (&mut canvas.image().data, size), matte),
+        }
+    }
+
+    /// Pointwise adjustments over the drawn part of the canvas. A matte
+    /// belongs to a single adjustment and always ends a full-coverage run.
+    fn adjust_in_bands<P: Stored>(&self, ctx: &EvalCtx, run: &[(&Layer, f32)], (canvas, (width, height)): (&mut [P], (u32, u32)), matte: Option<&Image>) {
         let r = self.clip.unwrap_or(color::PxRect { x0: 0, y0: 0, x1: width, y1: height }).clamp_to(width, height);
         if r.x0 >= r.x1 || r.y0 >= r.y1 {
             return;
@@ -990,19 +1021,23 @@ impl<'a> Renderer<'a> {
         let [x0, y0, x1, y1] = [r.x0, r.y0, r.x1, r.y1].map(|v| v as usize);
         let origin = self.roi_offset().map_or([0.0; 2], |(x, y, _, _)| [-x, -y]);
         let stride = width as usize;
-        let band = (y1 - y0).div_ceil(4 * rayon::current_num_threads()).max(32);
+        let band = (64 * 1024 / stride).max(1);
         // The pointwise allowlist excludes effects that read mask paths.
         let anywhere = matte.is_none();
         canvas[y0 * stride..y1 * stride].par_chunks_mut(band * stride).enumerate().for_each(|(b, rows)| {
             let top = y0 + b * band;
             if anywhere && let Some(mut colours) = Colours::of(rows, stride, x0..x1) {
                 let n = colours.each.len();
-                self.adjust_band(ctx, layer, &mut colours.each, Band { stride: n, cols: 0..n, offset: origin, matte: None }, opacity);
+                for &(layer, opacity) in run {
+                    self.adjust_band(ctx, layer, &mut colours.each, Band { stride: n, cols: 0..n, offset: origin, matte: None }, opacity);
+                }
                 colours.spread(rows, stride, x0..x1);
                 return;
             }
             let offset = [origin[0] - x0 as f64, origin[1] - top as f64];
-            self.adjust_band(ctx, layer, rows, Band { stride, cols: x0..x1, offset, matte: matte.map(|m| &m.data[top * stride..]) }, opacity);
+            for &(layer, opacity) in run {
+                self.adjust_band(ctx, layer, rows, Band { stride, cols: x0..x1, offset, matte: matte.map(|m| &m.data[top * stride..]) }, opacity);
+            }
         });
     }
 

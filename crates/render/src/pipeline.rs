@@ -987,6 +987,14 @@ impl<'a> Renderer<'a> {
         let visible = self.visible_layers(ctx);
         let mut i = 0;
         while i < visible.len() {
+            if visible[i].switches.adjustment {
+                let count = self.draw_adjustment_run(ctx, &visible[i..], canvas);
+                if count > 0 {
+                    i += count;
+                    blank = false;
+                    continue;
+                }
+            }
             if visible[i].is_3d() {
                 let mut j = i;
                 while j < visible.len() && visible[j].is_3d() {
