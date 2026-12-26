@@ -121,6 +121,14 @@ pub fn blur_reach(id: &str, params: &crate::Params, scale: f64) -> Option<u32> {
     reach.is_finite().then_some(reach as u32)
 }
 
+/// Adjustment blurs run on canvas axes, even under a rotated layer matte.
+/// Match the active kernel directions without growing the unused axis.
+pub fn blur_reach_axes(id: &str, params: &crate::Params, scale: f64) -> Option<[u32; 2]> {
+    let reach = blur_reach(id, params, scale)?;
+    let (x, y) = dims_xy(params.e("dimensions"));
+    Some([x, y].map(|axis| if axis == 0.0 { 0 } else { reach }))
+}
+
 fn directional(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let len = ctx.params.f("length") * b.scale;
     if len < 0.5 {

@@ -400,16 +400,29 @@ fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
     masked.props.sub_mut("masks").unwrap().children.push(mask.into());
     let matte_id = matte.id;
     let blur = |v| ("ec.blur.gaussian", vec![("blurriness", Value::Scalar(v))]);
+    let mut angled = small.clone();
+    angled.props.prop_mut("transform/rotation").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Scalar(-140.0)), Keyframe::new(end, Value::Scalar(210.0))];
+    angled.props.prop_mut("transform/scale").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([60.0, 150.0, 100.0])), Keyframe::new(end, Value::Vec3([240.0, 10.0, 100.0]))];
     // The sampled kernel is exact. A running sum rounds differently from another start.
     let stacks = [
         (vec![], 0.0),
         (vec![("ec.channel.invert", vec![])], 0.0),
         (vec![blur(4.0), ("ec.channel.invert", vec![]), blur(5.0)], 0.0),
         (vec![blur(14.0), ("ec.blur.fastbox", vec![("radius", Value::Scalar(2.5)), ("iterations", Value::Scalar(3.0))])], 1e-5),
+        (vec![("ec.blur.gaussian", vec![("blurriness", Value::Scalar(4.5)), ("dimensions", Value::Enum(2))])], 0.0),
+        (
+            vec![
+                ("ec.blur.gaussian", vec![("blurriness", Value::Scalar(14.0)), ("dimensions", Value::Enum(1))]),
+                ("ec.blur.fastbox", vec![("radius", Value::Scalar(2.5)), ("dimensions", Value::Enum(2))]),
+            ],
+            1e-5,
+        ),
     ];
     let mut layers = Vec::new();
     for (stack, tolerance) in &stacks {
-        for base in [&small, &masked] {
+        for base in [&small, &masked, &angled] {
             let mut layer = base.clone();
             layer.switches.adjustment = true;
             for (id, params) in stack {
@@ -426,7 +439,8 @@ fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
     let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(0.5));
     let mut backdrop = crate::Image::new(200, 100);
     for (i, px) in backdrop.data.iter_mut().enumerate() {
-        let v = (i * 37 % 200) as f32 / 200.0;
+        // A row-invariant backdrop would hide too little vertical support.
+        let v = ((i * 37 + i / 200 * 13) % 200) as f32 / 200.0;
         *px = [v * 0.5, v * 0.25, 0.1 * v, v];
     }
     for (n, (layer, tolerance)) in layers.iter_mut().enumerate() {
