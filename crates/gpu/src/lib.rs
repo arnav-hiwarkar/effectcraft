@@ -613,6 +613,15 @@ impl Accelerator for Gpu {
         self.ctx.pool_frame_end();
     }
 
+    fn cpu_frame_end(&self) {
+        if self.ctx.deferred().is_some() {
+            // Deferred devices still need their normal callback servicing.
+            self.ctx.pool_frame_end();
+        } else {
+            self.ctx.pool_cpu_frame_end();
+        }
+    }
+
     fn pass_begin(&self) {
         if let Some(d) = self.ctx.deferred() {
             d.pass_begin();

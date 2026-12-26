@@ -151,3 +151,56 @@ static cards, moving edges, clean and noisy footage, render-heavy effects
 and full 4K independently. Treat alpha, Main10 and odd coded dimensions
 as refusal controls. No whole-export speed or matched-quality savings
 have been established.
+
+## Estimating grain on a noisy shot
+
+On Linux, use a separately installed, trusted `SvtAv1EncApp`. Replace
+`HEX` with the executable's SHA-256. This changes displayed pixels and
+encoded bytes. Leave it off to preserve the standard encoder selection.
+
+```
+--format av1 --rate-control bitrate --bitrate 4000 --keyint 60
+--video-helper svt-av1-scene-grain@sha256:HEX=/usr/bin/SvtAv1EncApp
+```
+
+Use a single noisy shot with a representative first picture. The usual
+progressive RGB, 8-bit limited Rec. 709, even-size and bitrate restrictions
+apply. A synthetic level-8 trial establishes the encoder's grain signalling
+capability. The live session waits for the first rendered luma plane. No
+additional render or retained full picture is needed for the estimate.
+
+The estimator samples up to 16 by 12 evenly spaced 8×8 blocks. Diagonal
+differences of disjoint 2×2 cells cancel a planar ramp. For independent
+equal-variance samples, dividing their mean squared diagonal difference by
+four estimates noise variance. The estimator rejects clipped blocks, strong
+gradients, directional detail, repeating patterns and inconsistent strengths.
+A majority of all sampled locations must support the median level. Mapping
+rounded luma deviation to a denoise level between 2 and 16 is experimental.
+
+Weak evidence declines the live job before dispatch so the movie writer can
+use its existing fallback. Once dispatch begins, errors remain terminal.
+The level in `timing.encoder` after drain is a **requested** SVT control.
+SVT denoises and fits the [per-picture AV1 noise model](https://github.com/AOMediaCodec/SVT-AV1/blob/main/Docs/Appendix-Film-Grain-Synthesis.md).
+The denoising control stays fixed through cuts. Fine textures can be mistaken
+for grain, and an opening slate can prevent selection for a noisy movie.
+No changes are made to authored effects or either fixed grain recipe.
+
+### Independent comparison
+
+Use the built Linux probe and the same decoder as the clean-master test.
+An optional last argument accepts the same 18-frame 640×360 I420 layout,
+this time with a representative noisy opening. The default input adds
+independent noise to the moving edge.
+
+```
+python3 helpers/software/tests/scene_grain.py /path/to/grain_probe /usr/bin/SvtAv1EncApp HEX 4000
+```
+
+Compare plain SVT, fixed level 8 and scene estimation at several bitrates.
+The script requires clean-chart refusal, independent restart equivalence
+and visible synthesis on the noisy candidate. Inspect active-frame counts
+and RMS ranges for intermittency. A sequence flag alone does not establish
+that grain was applied. The synthetic chart also reports base error against
+the clean edge. Reject smearing, noise stacking, unstable texture or higher
+bitrate at matched appearance. These diagnostics cannot establish visual
+parity or whole-export speed.
