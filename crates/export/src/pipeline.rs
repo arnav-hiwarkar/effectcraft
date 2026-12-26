@@ -260,6 +260,29 @@ impl Beside {
     }
 }
 
+/// What `rx` receives, for an encoder on [`Beside`]'s threads: while nothing is there, the thread
+/// takes other work of its pool. Blocked, it could hold up another export whose batch waits for
+/// this pool on the very thread that is to send the next frame.
+pub(crate) fn arriving<T>(rx: std::sync::mpsc::Receiver<T>) -> impl Iterator<Item = T> {
+    use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+    std::iter::from_fn(move || {
+        loop {
+            match rx.try_recv() {
+                Ok(item) => return Some(item),
+                Err(TryRecvError::Disconnected) => return None,
+                Err(TryRecvError::Empty) => {}
+            }
+            if rayon::yield_now() != Some(rayon::Yield::Executed) {
+                match rx.recv_timeout(std::time::Duration::from_millis(5)) {
+                    Ok(item) => return Some(item),
+                    Err(RecvTimeoutError::Disconnected) => return None,
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+            }
+        }
+    })
+}
+
 /// The last picture a frame loop made, for the frames after it: a held pose needs no new one, and
 /// a frame that differs only in a part is that one with the part drawn anew.
 pub(crate) struct Held<T> {

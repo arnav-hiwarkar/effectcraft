@@ -755,7 +755,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
             let (encoded, rendered) = job
                 .beside(beside, produce, || -> Result<u64> {
                     let mut k = i;
-                    for px in first.into_iter().chain(rx) {
+                    for px in first.into_iter().chain(crate::pipeline::arriving(rx)) {
                         let packets = job.timed(Stage::Encode, || encode_pixels(encoders[0].as_mut(), &px, k))?;
                         job.timed(Stage::Write, || write_video(&mut mux, &packets))?;
                         k += 1;
