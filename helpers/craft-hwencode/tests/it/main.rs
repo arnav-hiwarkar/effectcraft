@@ -1,3 +1,5 @@
+mod fleet;
+
 use craft_hwencode::*;
 
 fn plan() -> Plan {
