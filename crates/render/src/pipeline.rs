@@ -1734,7 +1734,11 @@ impl<'a> Renderer<'a> {
             if w > 1e-6 {
                 let a = sub.comp_frame(item, nc.frame_rate.tick_of(i));
                 let b = sub.comp_frame(item, nc.frame_rate.tick_of(i + 1));
-                return Some(Buf { img: blend_frames(mode, &a, &b, w as f32), offset: [0.0; 2], scale: bs });
+                let img = match mode {
+                    FrameBlend::FrameMix => effectcraft_raster::flow::mix_owned(a, b, w as f32),
+                    _ => blend_frames(mode, &a, &b, w as f32),
+                };
+                return Some(Buf { img, offset: [0.0; 2], scale: bs });
             }
         }
         Some(Buf { img: sub.comp_frame(item, lt), offset: [0.0; 2], scale: bs })

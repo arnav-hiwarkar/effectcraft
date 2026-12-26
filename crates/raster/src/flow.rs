@@ -319,12 +319,38 @@ pub fn mix(a: &Image, b: &Image, w: f32) -> Image {
         return if w < 0.5 { a.clone() } else { b.clone() };
     }
     let mut out = a.clone();
-    out.data.par_iter_mut().zip(b.data.par_iter()).for_each(|(p, q)| {
-        for c in 0..4 {
-            p[c] += (q[c] - p[c]) * w;
+    out.data.par_iter_mut().zip(b.data.par_iter()).for_each(|(p, q)| mix_pixel(p, q, w));
+    out
+}
+
+fn mix_pixel(p: &mut crate::Px, q: &crate::Px, w: f32) {
+    for c in 0..4 {
+        p[c] += (q[c] - p[c]) * w;
+    }
+}
+
+/// Frame Mix for two freshly rendered pictures. Reuse the earlier canvas while
+/// leaving both source renders (including any required media reads) intact.
+pub fn mix_owned(mut a: Image, b: Image, w: f32) -> Image {
+    if a.width != b.width || a.height != b.height {
+        return if w < 0.5 { a } else { b };
+    }
+    // A remap can put the two pictures arbitrarily far apart. Prove each
+    // clear block on both current inputs, including RGB under zero alpha.
+    // Probe the first pixel before scanning the rest on dense material.
+    const BLOCK: usize = 128;
+    let clear = |pixels: &[crate::Px]| {
+        pixels.first().is_some_and(|p| *p == [0.0; 4]) && pixels.iter().flatten().fold(0u32, |bits, v| bits | v.to_bits()) == 0
+    };
+    a.data.par_chunks_mut(BLOCK).zip(b.data.par_chunks(BLOCK)).for_each(|(left, right)| {
+        if w.is_finite() && clear(left) && clear(right) {
+            return;
+        }
+        for (p, q) in left.iter_mut().zip(right) {
+            mix_pixel(p, q, w);
         }
     });
-    out
+    a
 }
 
 /// Motion-compensated frame at fraction `w` (0 = `a`, 1 = `b`) between two frames (Pixel Motion).
@@ -354,6 +380,27 @@ pub fn interpolate(a: &Image, b: &Image, w: f32) -> Image {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_mix_matches_dense_across_empty_blocks_and_disjoint_endpoints() {
+        let mut a = Image::new(517, 3);
+        let mut b = a.clone();
+        a.data[4] = [-0.5, 2.5, 1.0, 0.75];
+        a.data[200] = [-0.0; 4];
+        b.data[511] = [0.125, -1.0, 1.5, 0.0];
+        b.data[1023] = [f32::INFINITY, 0.0, 0.0, 0.0];
+        b.data[1550] = [0.5; 4];
+        for w in [0.0, 0.125, 0.75, 1.0, f32::NAN] {
+            let expected = mix(&a, &b, w);
+            let input = a.clone();
+            let pixels = input.data.as_ptr();
+            let actual = mix_owned(input, b.clone(), w);
+            assert_eq!(actual.data.as_ptr(), pixels);
+            for (x, y) in actual.data.iter().flatten().zip(expected.data.iter().flatten()) {
+                assert!(x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()));
+            }
+        }
+    }
 
     /// A textured image shifted right by `dx` pixels.
     fn texture(w: u32, h: u32, dx: f64) -> Image {
