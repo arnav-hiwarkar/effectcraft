@@ -1,5 +1,7 @@
 # Repeating closed groups in a first export
 
+The [later hold experiment](astra20-hold-elision.md) extends the original scope below.
+
 The renderer can recognize A B A without drawing A twice. Encoding every
 picture still spends work on identical closed groups. The hypothesis is
 that a repeated animated card can pay once for its initial full group and

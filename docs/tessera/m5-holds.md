@@ -1,5 +1,7 @@
 # M5 certified movie holds
 
+The [later hold experiment](astra20-hold-elision.md) extends the original scope below.
+
 ## Hypothesis and source finding
 
 A short cycle of generated cards can return to the same pose after an intervening
