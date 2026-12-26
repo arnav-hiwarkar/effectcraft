@@ -31,6 +31,23 @@ with quadratic work independent of canvas area. Recompute after visibility
 filtering at every sample. Draw the surviving layers in their original order,
 preserving which one, if any, had first-layer rounding.
 
+## Full-canvas covers above blur
+
+An independent case runs under the same strict CPU guards without requiring
+the rectangle-union switch. A single unfiltered front solid at the canvas
+origin must have exactly the canvas dimensions and full opacity. Lower solids
+may carry only static Gaussian Blur and Fast Box Blur with known parameters.
+Those operations read their own pixels. Their padded results can extend past
+the original rectangles, so the rectangle-union algorithm cannot certify them.
+A full cover hides the padding as well. Other effects can evaluate expressions
+or read footage that must report an error even when the final image hides it.
+
+For twenty eligible blurred solids below the cover, the model reduces 21
+source draws to one. Compare the same stack with a one-pixel reveal, an
+opacity change, a filtered cover and a footage-reading effect. Reject on
+any changed pixel or missing error. Count cold builds and time complete
+exports separately. The work model is unmeasured.
+
 ## Counterexamples
 
 A one-pixel gap between two panels exposes the background even when their

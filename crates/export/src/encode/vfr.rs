@@ -74,7 +74,7 @@ pub(super) fn plan<'a>(job: &Cx<'a>, setup: &MovieSetup<'_>) -> Option<Holds<'a>
 /// Preserve the native grid for readers that estimate it from the median
 /// sample duration. Both edges are one frame, including the final sample.
 /// The centre carries all the remaining time in one stts delta.
-fn spans(length: u8) -> [u8; 3] {
+pub(super) fn spans(length: u8) -> [u8; 3] {
     match length {
         0 | 1 => [length, 0, 0],
         2 => [1, 1, 0],
@@ -94,7 +94,10 @@ impl Holds<'_> {
         let mut file = Broadcast { first, copies: Vec::new() };
         let mut options = WriterOptions::new(brand);
         options.movie_timescale = movie_ts;
-        let mut mux: Writer = job.timed(Stage::Write, || Mp4Writer::new(&mut file, options).map_err(mux_err))?;
+        // A fragment checkpoint counts coded samples, not presentation
+        // ticks. Use precisely the spans that will be handed to the muxer.
+        let expected = self.lengths.iter().flat_map(|&n| spans(n)).filter(|&n| n != 0).count() as u64;
+        let mut mux: Writer = job.timed(Stage::Write, || fragment::Mux::new(&mut file, options, job.options.fragmented_mp4, expected).map_err(mux_err))?;
         let (video, mut audio) = tracks.add(job, comp, self.entry, None, &mut mux)?;
         let input = self.encoder.input(job.project.settings.bit_depth);
         let mut index = 0;
