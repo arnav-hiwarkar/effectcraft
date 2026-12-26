@@ -551,6 +551,49 @@ mod tests {
     }
 
     #[test]
+    fn compact_export_expands_a_returning_transparent_picture_into_independent_files() -> io::Result<()> {
+        let mut project = Project::default();
+        let rate = FrameRate::FPS_29_97;
+        let mut comp = Comp::new(17, 13, rate, rate.tick_of(9));
+        comp.enable_motion_blur = false;
+        let solid = Solid { width: 17, height: 13, color: [1.0, 0.0, 0.0], pixel_aspect: 1.0 };
+        let item = project.add_item("Card", Label::Red, None, ItemKind::Solid(solid));
+        let mut layer = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (17, 13), None);
+        layer.in_point = rate.tick_of(2);
+        layer.out_point = rate.tick_of(5);
+        comp.layers.push(layer);
+        let id = project.add_item("Main", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?;
+        let root = std::env::temp_dir().join(format!("ec-compact-{}-{}", std::process::id(), now.as_nanos()));
+        fs::create_dir(&root)?;
+        let input = root.join("card.ecproj");
+        fs::write(&input, project.to_json())?;
+        let export_to = |cmd: &str| -> io::Result<Value> {
+            let args = Args::parse(vec![
+                input.to_string_lossy().into_owned(),
+                "--out".into(),
+                root.join(cmd).to_string_lossy().into_owned(),
+                "--comp".into(),
+                id.0.to_string(),
+            ])
+            .map_err(io::Error::other)?;
+            run(cmd, &args)?;
+            let bytes = fs::read(root.join(cmd).join("complete.json"))?;
+            serde_json::from_slice(&bytes).map_err(io::Error::other)
+        };
+        let serial = export_to("farm-local")?;
+        let compact = export_to("farm-compact")?;
+        assert_eq!(compact["pngSha256"], serial["pngSha256"]);
+        assert_ne!(compact["pngSha256"][0], compact["pngSha256"][3]);
+        assert_eq!(compact["pngSha256"][0], compact["pngSha256"][8]);
+        assert!(compact["plannedPictures"].as_u64().is_some_and(|n| n < 3));
+        let out = root.join("farm-compact");
+        fs::write(out.join("frame-000000.png"), b"changed after export")?;
+        assert_eq!(fs::read(out.join("frame-000008.png"))?, fs::read(root.join("farm-local/frame-000008.png"))?);
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
     fn leases_cannot_cross_jobs_or_outlive_their_deadlines() -> io::Result<()> {
         let packet = json!(["a", 20, 12]);
         assert!(lease_start(&packet, "a", 20).is_ok());
@@ -572,6 +615,7 @@ mod tests {
         let rate = FrameRate::FPS_29_97;
         let mut project = Project::default();
         let mut comp = Comp::new(17, 13, rate, rate.tick_of(18));
+        comp.enable_motion_blur = false;
         let solid = Solid { width: 17, height: 13, color: [1.0, 0.0, 0.0], pixel_aspect: 1.0 };
         let item = project.add_item("Card", Label::Red, None, ItemKind::Solid(solid));
         let mut layer = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (17, 13), None);
