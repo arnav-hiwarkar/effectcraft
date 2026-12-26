@@ -5,6 +5,7 @@
 //! [`crate::FileExporter`]. Tests and the `hardware_export` example build a [`HardwareExporter`]
 //! themselves and name the program it runs.
 
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -21,6 +22,36 @@ use crate::FileExporter;
 /// The most an export's exchange file may take: two pictures with room for their packets, and the
 /// packets of the frames the encoder holds back.
 const MAX_EXCHANGE: u64 = 256 << 20;
+
+/// Where the installed video helper lives, relative to the executable's
+/// folder: `Contents/Helpers` in a macOS bundle (the executable is in
+/// `Contents/MacOS`), `helpers/` beside it elsewhere. Never `PATH`, the
+/// current folder, or a settings folder (`docs/video-helper-protocol.md`).
+/// `None` when no helper is installed there; the built-in encoder then
+/// runs and the render log says why. Discovery only: starting the helper
+/// still needs the user's consent and a setting that reaches this hook,
+/// neither of which exists yet.
+pub fn installed_helper_path(exe_dir: &Path) -> Option<PathBuf> {
+    let relative = if cfg!(target_os = "macos") {
+        Path::new("../Helpers/effectcraft-helper-video")
+    } else if cfg!(target_os = "windows") {
+        Path::new("helpers/effectcraft-helper-video.exe")
+    } else {
+        Path::new("helpers/effectcraft-helper-video")
+    };
+    let path = exe_dir.join(relative);
+    path.is_file().then_some(path)
+}
+
+/// A [`VideoHelperEncoder`] for the installed helper, if there is one.
+pub fn installed_video_helper(exe_dir: &Path) -> Option<VideoHelperEncoder> {
+    let program = installed_helper_path(exe_dir)?;
+    Some(VideoHelperEncoder::new(move || {
+        let mut c = Command::new(&program);
+        c.arg("--effectcraft-helper");
+        c
+    }))
+}
 
 /// Runs one helper process per export.
 pub struct VideoHelperEncoder {

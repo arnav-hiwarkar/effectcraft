@@ -31,7 +31,7 @@ use objc2_video_toolbox::{
     VTCompressionSession, VTEncodeInfoFlags, VTSessionCopyProperty, VTSessionSetProperty, kVTCompressionPropertyKey_AllowFrameReordering,
     kVTCompressionPropertyKey_AllowOpenGOP, kVTCompressionPropertyKey_AverageBitRate, kVTCompressionPropertyKey_ColorPrimaries,
     kVTCompressionPropertyKey_DataRateLimits, kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_MaxKeyFrameInterval,
-    kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_TransferFunction,
+    kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_Quality, kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_TransferFunction,
     kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, kVTCompressionPropertyKey_YCbCrMatrix, kVTProfileLevel_H264_High_AutoLevel,
     kVTProfileLevel_HEVC_Main_AutoLevel, kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
 };
@@ -62,7 +62,23 @@ pub struct VtConfig {
     pub timescale: u32,
     pub frame_duration: u32,
     pub keyframe_interval: u32,
-    pub kbps: u32,
+    pub rate: VtRate,
+}
+
+/// Rate control as intent, mapped the VideoToolbox way. Quality intent sets
+/// the `Quality` property (0.0..=1.0, Apple silicon) and deliberately does
+/// not also set `AverageBitRate`: an estimated average bitrate starves
+/// quality mode (measured -1.17..-4.59 dB at 10.7-17.2x speed when HEVC
+/// quality intent was squeezed through a bitrate guess; quality mode stays
+/// off by default until calibrated on named hardware).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VtRate {
+    /// Average bitrate with data-rate limits at 1.5x over one second.
+    Bitrate { kbps: u32 },
+    /// Constant quality, no bitrate property at all.
+    Quality { level: f32 },
+    /// Constant quality with a peak data-rate limit over one second.
+    QualityCapped { level: f32, peak_kbps: u32 },
 }
 
 /// One compressed frame in decoding order, which is presentation order (times in the config's timescale).
@@ -496,12 +512,35 @@ impl VtEncoder {
         let _ = set_value(session, fps_key, CFNumber::new_f64(fps).as_ref());
 
         // SAFETY: reading immutable framework constants.
-        let (avg_key, limits_key) = unsafe { (kVTCompressionPropertyKey_AverageBitRate, kVTCompressionPropertyKey_DataRateLimits) };
-        let bps = i32::try_from(u64::from(c.kbps) * 1000).map_err(|_| "the bitrate is too high")?;
-        require(set_value(session, avg_key, CFNumber::new_i32(bps).as_ref()), "the bitrate")?;
-        // At most one and a half times the average over a second, as the built-in H.264 encoder.
-        let limits = CFArray::<CFType>::from_objects(&[CFNumber::new_i32(bps / 16 * 3).as_ref(), CFNumber::new_f64(1.0).as_ref()]);
-        let _ = set_value(session, limits_key, limits.as_ref());
+        let (avg_key, limits_key, quality_key) =
+            unsafe { (kVTCompressionPropertyKey_AverageBitRate, kVTCompressionPropertyKey_DataRateLimits, kVTCompressionPropertyKey_Quality) };
+        // DataRateLimits is a byte budget over a window in seconds.
+        let limit = |peak_kbps: u32| -> Result<CFRetained<CFArray<CFType>>, String> {
+            let bytes = i32::try_from(u64::from(peak_kbps) * 1000 / 8).map_err(|_| "the bitrate is too high")?;
+            Ok(CFArray::<CFType>::from_objects(&[CFNumber::new_i32(bytes).as_ref(), CFNumber::new_f64(1.0).as_ref()]))
+        };
+        match c.rate {
+            VtRate::Bitrate { kbps } => {
+                let bps = i32::try_from(u64::from(kbps) * 1000).map_err(|_| "the bitrate is too high")?;
+                require(set_value(session, avg_key, CFNumber::new_i32(bps).as_ref()), "the bitrate")?;
+                // At most one and a half times the average over a second, as the built-in encoder.
+                let limits = limit(kbps.saturating_mul(3) / 2)?;
+                let _ = set_value(session, limits_key, limits.as_ref());
+            }
+            VtRate::Quality { level } | VtRate::QualityCapped { level, .. } => {
+                if !(0.0..=1.0).contains(&level) {
+                    return Err(format!("quality level {level} is outside 0.0..=1.0"));
+                }
+                // Quality only: no AverageBitRate (see VtRate). A session
+                // that refuses Quality (Intel Macs) fails here, before
+                // frame 1, instead of silently encoding at a guessed rate.
+                require(set_value(session, quality_key, CFNumber::new_f64(f64::from(level)).as_ref()), "constant quality")?;
+                if let VtRate::QualityCapped { peak_kbps, .. } = c.rate {
+                    let limits = limit(peak_kbps)?;
+                    require(set_value(session, limits_key, limits.as_ref()), "the data-rate limit")?;
+                }
+            }
+        }
 
         // BT.709, like the pictures we convert: written to the stream's VUI
         // SAFETY: reading immutable framework constants.

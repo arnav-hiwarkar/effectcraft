@@ -38,7 +38,7 @@ mod helper {
 
     use serde_json::{Value, json};
 
-    use crate::vt::{MAX_PENDING, MAX_SIDE, ParamSets, VtCodec, VtConfig, VtEncoder, VtPacket};
+    use crate::vt::{MAX_PENDING, MAX_SIDE, ParamSets, VtCodec, VtConfig, VtEncoder, VtPacket, VtRate};
 
     /// What every protocol line starts with.
     const MAGIC: &str = "@ec-helper ";
@@ -157,7 +157,8 @@ mod helper {
     fn hello() -> Value {
         let mut encode = vec![];
         for (codec, name, profile) in [(VtCodec::H264, "h264", "high"), (VtCodec::Hevc, "hevc", "main")] {
-            let probe = VtConfig { codec, width: 1920, height: 1080, timescale: 30, frame_duration: 1, keyframe_interval: 60, kbps: 10_000 };
+            let probe =
+                VtConfig { codec, width: 1920, height: 1080, timescale: 30, frame_duration: 1, keyframe_interval: 60, rate: VtRate::Bitrate { kbps: 10_000 } };
             match VtEncoder::new(probe) {
                 Ok(_) => encode.push(json!({
                     "codec": name, "profiles": [profile], "bit_depths": [8], "min_size": [64, 64],
@@ -199,7 +200,9 @@ mod helper {
                 timescale: rate(0)?,
                 frame_duration: rate(1)?,
                 keyframe_interval: small(r, "keyint")?,
-                kbps: small(r, "bitrate_kbps")?,
+                // Protocol v1 is bitrate-only; quality intent arrives with
+                // v2 negotiation (helpers/craft-hwencode map_rate).
+                rate: VtRate::Bitrate { kbps: small(r, "bitrate_kbps")? },
             };
             let slots = r["slots"].as_array().ok_or("slots are missing")?;
             Ok((config, slots.iter().map(|s| region(&s["out"])).collect::<Result<_, _>>()?))

@@ -260,7 +260,13 @@ The hook is whole-request-or-nothing, and the choice of encoder is made once, be
   for frame 0, which is after frame 1 was submitted, so the export fails rather than falling
   back; that is the price of the check and it is stated here, not hidden).
 
-## Protocol v2 (design only, not implemented)
+## Protocol v2 (safe logic implemented, wire not yet)
+
+The negotiation, rate-mapping, probe, session and transport logic below
+exists as safe code in `helpers/craft-hwencode` (see
+[hardware-media-engine.md](hardware-media-engine.md)); the wire is still
+version 1 and VideoToolbox is the only vendor FFI. Nothing here is
+reachable from a user setting yet.
 
 Version 1 is deliberately narrow (8-bit 4:2:0, bitrate only, H.264/HEVC, pictures through the
 exchange file). A v2 helper speaks to real vendor encoders — VideoToolbox (macOS), NVENC
