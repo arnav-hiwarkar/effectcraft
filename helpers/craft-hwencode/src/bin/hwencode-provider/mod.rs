@@ -304,7 +304,7 @@ struct Job {
     encoder: Encoder,
     headers: Headers,
     picture: Picture,
-    mf_hold: Option<u64>,
+    hold_frames: Option<u64>,
     scratch: Option<Picture>,
     cqp_probe: Vec<String>,
     sent: u64,
@@ -320,7 +320,7 @@ impl Job {
     fn open(install: &Install, mut plan: Open, file: &File) -> Result<Self> {
         let end = plan.validate(install.api, file.metadata()?.len())?;
         let requested = std::env::var_os("EFFECTCRAFT_VAAPI_ASYNC");
-        let default = install.modes.surface_probe().then_some(std::ffi::OsStr::new("1"));
+        let default = install.vaapi_loop().then_some(std::ffi::OsStr::new("1"));
         plan.vaapi_queue = vaapi::Queue::negotiate(&plan, install.reorder, requested.as_deref().or(default))?;
         let by = Instant::now() + Duration::from_secs(15);
         let reorder = install.reorder;
@@ -425,8 +425,8 @@ impl Job {
             mf::verify(install.program.command(), &plan, annex_b, install.mf_compact, reorder, by)?;
         }
         encoder.active(by)?;
-        let mf_hold = install.mf_hold;
-        let job = Self { plan, end, encoder, headers, picture, mf_hold, scratch: None, cqp_probe, sent: 0, received, preroll, reorder, order, bytes: 0 };
+        let hold_frames = install.hold_frames;
+        let job = Self { plan, end, encoder, headers, picture, hold_frames, scratch: None, cqp_probe, sent: 0, received, preroll, reorder, order, bytes: 0 };
         Ok((job, trace))
     }
 
@@ -435,15 +435,15 @@ impl Job {
             return Err(invalid("invalid input frame number"));
         }
         let by = Instant::now() + Duration::from_secs(20);
-        if self.mf_hold.is_some_and(|count| frame >= count) {
-            return Err(invalid("too many MF hold submissions"));
+        if self.hold_frames.is_some_and(|count| frame >= count) {
+            return Err(invalid("too many held movie submissions"));
         }
-        let out = if self.mf_hold.is_some() && frame > 0 {
+        let out = if self.hold_frames.is_some() && frame > 0 {
             self.picture.verify_hold(&mut self.scratch, file, &self.plan, slot, input)?
         } else {
             let out = self.picture.read(file, &self.plan, slot, input)?;
             self.picture.bytes = self.encoder.write(std::mem::take(&mut self.picture.bytes), by)?;
-            if self.mf_hold.is_some() {
+            if self.hold_frames.is_some() {
                 self.encoder.close_input(by)?;
             }
             out
@@ -461,8 +461,8 @@ impl Job {
     fn flush(&mut self, file: &File, out: Region) -> Result<Vec<Value>> {
         out.end(self.end, file.metadata()?.len())?;
         let by = Instant::now() + Duration::from_secs(20);
-        match self.mf_hold {
-            Some(n) if n != self.sent => return Err(invalid("incomplete MF hold submissions")),
+        match self.hold_frames {
+            Some(n) if n != self.sent => return Err(invalid("incomplete held movie submissions")),
             Some(_) => {} // EOF was sent with movie frame zero.
             None => self.encoder.close_input(by)?,
         }
@@ -639,7 +639,7 @@ pub fn run() -> Result<()> {
                                     "inputs":install.probe_inputs(),
                                     "readback":mf::readback(job.plan.width, job.plan.height)
                                 });
-                                if let Some(frames) = job.mf_hold {
+                                if let Some(frames) = job.hold_frames {
                                     reply["mf_compact"]["hold_frames"] = json!(frames);
                                 }
                             }
@@ -649,6 +649,10 @@ pub fn run() -> Result<()> {
                         }
                         if let Some(queue) = job.plan.vaapi_queue {
                             reply["requested_vaapi"] = queue.receipt(&job.plan);
+                            if let Some(frames) = job.hold_frames {
+                                reply["requested_vaapi"]["hold_frames"] = json!(frames);
+                                reply["probe_inputs"] = json!(install.probe_inputs());
+                            }
                         }
                         if job.plan.hevc_cqp.is_some() {
                             reply["cqp_probe"] = json!(std::mem::take(&mut job.cqp_probe));

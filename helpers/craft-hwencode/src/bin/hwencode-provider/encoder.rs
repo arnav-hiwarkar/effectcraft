@@ -99,13 +99,24 @@ pub(super) struct Install {
     pub trial: Trial,
     pub modes: Modes,
     pub mf_compact: bool,
-    pub mf_hold: Option<u64>,
+    pub hold_frames: Option<u64>,
     #[cfg(unix)]
     file: File,
     #[cfg(unix)]
     node: Option<String>,
     #[cfg(windows)]
     pub(super) program: super::windows::Program,
+}
+
+fn hold_length(api: &str, tuning: Option<&str>, reorder: bool) -> Result<Option<u64>> {
+    let Some((option, count)) = tuning.and_then(|s| s.split_once('=')) else { return Ok(None) };
+    match (api, option) {
+        ("mf", "--mf-hold") | ("vaapi", "--vaapi-hold") if !reorder => {}
+        (_, "--mf-hold" | "--vaapi-hold") => return Err(invalid("held movies require the selected API and zero B pictures")),
+        _ => return Ok(None),
+    }
+    let frames = count.parse::<u64>().ok().filter(|n| (2..=600).contains(n)).ok_or_else(|| invalid("invalid held movie length"))?;
+    Ok(Some(frames))
 }
 
 impl Install {
@@ -174,13 +185,10 @@ impl Install {
         };
         let trial = Trial::parse(env::var_os("EFFECTCRAFT_NVENC_TRIAL").as_deref(), api, rate, reorder)?;
         let explicit_rate = env::var_os("EFFECTCRAFT_HW_RATE").is_some();
-        let mf_hold = match tuning.and_then(|s| s.strip_prefix("--mf-hold=")) {
-            Some(n) if api == "mf" => Some(n.parse::<u64>().ok().filter(|n| (2..=600).contains(n)).ok_or_else(|| invalid("invalid MF hold length"))?),
-            _ => None,
-        };
-        let mf_compact = api == "mf" && (tuning == Some("--mf-compact") || mf_hold.is_some());
+        let hold_frames = hold_length(api, tuning, reorder)?;
+        let mf_compact = api == "mf" && (tuning == Some("--mf-compact") || hold_frames.is_some());
         let (intel_trial, modes) = match tuning {
-            Some(_) if mf_compact || mf_b1 => (None, Modes::Bitrate),
+            Some(_) if mf_compact || mf_b1 || hold_frames.is_some() => (None, Modes::Bitrate),
             Some(arg) => {
                 if let Some(value) = arg.strip_prefix("--intel-tune=") {
                     (Some(super::intel::Trial::parse(value, api, intel, reorder)?), Modes::Bitrate)
@@ -200,7 +208,7 @@ impl Install {
             rate,
             modes,
             mf_compact,
-            mf_hold,
+            hold_frames,
             #[cfg(unix)]
             file,
             #[cfg(unix)]
@@ -224,6 +232,10 @@ impl Install {
         self.forced_probe() + 1 + DELAY
     }
 
+    pub fn vaapi_loop(&self) -> bool {
+        self.modes.surface_probe() || (self.api == "vaapi" && self.hold_frames.is_some())
+    }
+
     fn probe_copies(&self) -> u64 {
         self.preroll() - self.probe_inputs()
     }
@@ -233,7 +245,7 @@ impl Install {
     pub fn probe_inputs(&self) -> u64 {
         if self.mf_compact {
             self.forced_probe() + 2
-        } else if self.modes.clone_probe() || self.modes.surface_probe() {
+        } else if self.modes.clone_probe() || self.vaapi_loop() {
             1
         } else {
             self.preroll()
@@ -281,22 +293,22 @@ impl Install {
         c.args(["-noauto_conversion_filters", "-probesize", "32", "-analyzeduration", "1", "-f", "rawvideo", "-pixel_format", pixels]);
         c.args(["-video_size", &format!("{}x{}", p.width, p.height), "-framerate", &format!("{}/{}", p.rate[0], p.rate[1])]);
         c.args(["-i", "pipe:0", "-map", "0:v:0", "-fps_mode", "passthrough"]);
-        if self.mf_compact {
+        if self.mf_compact || self.vaapi_loop() {
             let start = self.probe_inputs() - 1;
             let copies = self.probe_copies();
-            let mut filter = format!("hwupload,format=d3d11,loop=loop={copies}:size=1:start={start}");
-            if let Some(frames) = self.mf_hold {
+            let upload = if self.mf_compact {
+                "hwupload,format=d3d11".to_string()
+            } else {
+                let queue = p.vaapi_queue.ok_or_else(|| invalid("missing VAAPI upload queue"))?;
+                format!("hwupload=extra_hw_frames={}", queue.extra)
+            };
+            let mut filter = format!("{upload},loop=loop={copies}:size=1:start={start}");
+            if let Some(frames) = self.hold_frames {
                 // EOF follows the first movie picture. Clone only that final
                 // uploaded surface, never the last black probe picture.
                 filter.push_str(&format!(",tpad=start_mode=clone:stop_mode=clone:stop={}", frames - 1));
             }
             c.arg("-vf").arg(filter);
-        } else if self.modes.surface_probe() {
-            let queue = p.vaapi_queue.ok_or_else(|| invalid("missing VAAPI upload queue"))?;
-            // Repeat only the disposable black picture. Keep real movie input
-            // outside the loop and retain the original forced-IDR timeline.
-            let copies = self.probe_copies();
-            c.args(["-vf", &format!("hwupload=extra_hw_frames={},loop=loop={copies}:size=1:start=0", queue.extra)]);
         } else if self.modes.clone_probe() {
             let mut filter = format!("tpad=start={}:start_mode=clone:stop_mode=clone", self.probe_copies());
             if upload {
@@ -471,7 +483,7 @@ impl Encoder {
         let writes = started.clone();
         let inputs = install.probe_inputs();
         let copies = install.probe_copies();
-        let held = install.mf_hold;
+        let held = install.hold_frames;
         thread::Builder::new().spawn(move || {
             for (ordinal, frame) in (1u64..).zip(frames) {
                 // Permit the loop's output only when its source write starts.
@@ -695,6 +707,51 @@ mod matrix_tests {
     use crate::provider::{FORMATS, Surface};
 
     #[test]
+    fn vaapi_hold_expands_only_the_final_uploaded_picture_and_requires_an_exact_count() {
+        for count in ["0", "1", "601", "-1", "2,scale=1", "999999999999999999999"] {
+            assert!(hold_length("vaapi", Some(&format!("--vaapi-hold={count}")), false).is_err());
+        }
+        let arg = Some("--vaapi-hold=120");
+        assert!(hold_length("mf", arg, false).is_err());
+        assert!(hold_length("vaapi", arg, true).is_err());
+        assert!(hold_length("vaapi", Some("--mf-hold=120"), false).is_err());
+        for count in [2, 120, 600] {
+            let selector = format!("--vaapi-hold={count}");
+            let install = Install {
+                modes: Modes::Bitrate,
+                mf_compact: false,
+                hold_frames: hold_length("vaapi", Some(&selector), false).unwrap(),
+                api: "vaapi",
+                rate: Rate::Vbr,
+                trial: Trial::Off,
+                intel_trial: None,
+                reorder: false,
+                file: File::open(std::env::current_exe().unwrap()).unwrap(),
+                node: Some("/dev/dri/renderD128".into()),
+            };
+            for (codec, profile, depth) in FORMATS {
+                let mut plan: Open = serde_json::from_value(json!({
+                    "job":1,"device":"vaapi","codec":codec,"profile":profile,"bit_depth":depth,
+                    "width":3840,"height":2160,"rate":[30000,1001],"bitrate_kbps":12000,"keyint":60,
+                    "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},"slots":[]
+                }))
+                .unwrap();
+                assert!(install.command(&plan, Trial::Off).is_err());
+                plan.vaapi_queue = crate::provider::vaapi::Queue::negotiate(&plan, false, Some(std::ffi::OsStr::new("2"))).unwrap();
+                let command = install.command(&plan, Trial::Off).unwrap();
+                let args: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
+                let filter = args.windows(2).find(|p| p[0] == "-vf").unwrap()[1];
+                let mut stages = filter.split(',');
+                assert!(stages.next().unwrap().starts_with("hwupload="));
+                assert_eq!(install.probe_inputs(), 1);
+                assert_eq!(stages.next().unwrap(), format!("loop=loop={}:size=1:start=0", install.preroll() - 1));
+                assert_eq!(stages.next().unwrap(), format!("tpad=start_mode=clone:stop_mode=clone:stop={}", count - 1));
+                assert!(stages.next().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn vaapi_surface_modes_loop_one_upload_and_bind_rate_to_profile() {
         use crate::provider::vaapi::Queue;
         for (preset, power) in [("lp1", "1"), ("std7", "0")] {
@@ -704,7 +761,7 @@ mod matrix_tests {
                 let install = Install {
                     modes,
                     mf_compact: false,
-                    mf_hold: None,
+                    hold_frames: None,
                     api: "vaapi",
                     rate: Rate::Vbr,
                     trial: Trial::Off,
@@ -766,7 +823,7 @@ mod matrix_tests {
                 let install = Install {
                     modes,
                     mf_compact: false,
-                    mf_hold: None,
+                    hold_frames: None,
                     api,
                     rate: Rate::Vbr,
                     trial: Trial::Off,
