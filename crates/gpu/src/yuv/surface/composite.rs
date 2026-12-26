@@ -1,4 +1,4 @@
-//! Consume a final translated Normal layer in the 4:2:0 packer. This
+//! Consume a final translated Normal layer in the movie packer. This
 //! removes the intermediate RGBA32F write and read, even with a complex
 //! backdrop. Keep the ordinary walk available on every admission failure.
 
@@ -7,12 +7,19 @@ use effectcraft_effects::Buf;
 use effectcraft_project::{ItemId, Layer, LayerSource, Quality};
 use effectcraft_raster::yuv::Codes420;
 use effectcraft_raster::{Image, Sampling};
-use effectcraft_render::{EvalCtx, Placement, Renderer, styles};
+use effectcraft_render::{EvalCtx, MoviePack, Placement, Renderer, styles};
 use effectcraft_time::Tick;
 
 use crate::context::{Enc, GpuImage, init_resource};
 use crate::walk;
 use crate::yuv::{Composite, Conversion, MovieInput, YuvPipe};
+
+#[derive(Clone, Copy)]
+pub(in crate::yuv) enum Output {
+    Planar,
+    Surface,
+    Bytes(MoviePack),
+}
 
 pub(in crate::yuv) struct CompositePipe {
     semiplanar: bool,
@@ -21,15 +28,20 @@ pub(in crate::yuv) struct CompositePipe {
 }
 
 impl YuvPipe {
-    fn composite_pipe(&self, device: &wgpu::Device, semiplanar: bool) -> Option<&CompositePipe> {
-        self.composite[usize::from(semiplanar)]
+    fn composite_pipe(&self, device: &wgpu::Device, output: Output) -> Option<&CompositePipe> {
+        let (index, entry, shader) = match output {
+            Output::Planar => (0, "composite420", include_str!("../../shaders/yuv_composite.wgsl")),
+            Output::Surface => (1, "composite420", include_str!("../../shaders/yuv_composite.wgsl")),
+            Output::Bytes(_) => (2, "movie8", include_str!("../../shaders/movie8.wgsl")),
+        };
+        let semiplanar = matches!(output, Output::Surface);
+        self.composite[index]
             .get_or_init(|| {
                 init_resource(device, "surface composite", || {
+                    let source = [include_str!("../../shaders/yuv.wgsl"), include_str!("../../shaders/movie_layer.wgsl"), shader].join("\n");
                     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some("surface composite"),
-                        source: wgpu::ShaderSource::Wgsl(
-                            concat!(include_str!("../../shaders/yuv.wgsl"), "\n", include_str!("../../shaders/yuv_composite.wgsl")).into(),
-                        ),
+                        source: wgpu::ShaderSource::Wgsl(source.into()),
                     });
                     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                         label: Some("surface layer"),
@@ -61,7 +73,7 @@ impl YuvPipe {
                         label: Some("surface composite"),
                         layout: Some(&bindings),
                         module: &module,
-                        entry_point: Some("composite420"),
+                        entry_point: Some(entry),
                         compilation_options: wgpu::PipelineCompilationOptions {
                             constants: &[("SEMIPLANAR", if semiplanar { 1.0 } else { 0.0 })],
                             ..Default::default()
@@ -93,10 +105,10 @@ pub(in crate::yuv) fn planar(
     if codes == Codes420::EightMean || w.div_ceil(columns) > e.g.device.limits().max_compute_workgroups_per_dimension {
         return walk::render(e, r, comp, t).map(MovieInput::from);
     }
-    render(e, pipe, r, comp, t, (w, h), false)
+    render(e, pipe, r, comp, t, (w, h), Output::Planar)
 }
 
-pub(super) fn render(e: &mut Enc, pipe: &YuvPipe, r: &Renderer, comp: ItemId, t: Tick, size: (u32, u32), semiplanar: bool) -> Option<MovieInput> {
+pub(in crate::yuv) fn render(e: &mut Enc, pipe: &YuvPipe, r: &Renderer, comp: ItemId, t: Tick, size: (u32, u32), output: Output) -> Option<MovieInput> {
     let mut tail = None;
     let mut canvas = walk::render_with_tail(e, r, comp, t, |e, ctx, layer, first| {
         tail = prepare(e, r, ctx, layer).map(|draw| (draw, first));
@@ -107,7 +119,8 @@ pub(super) fn render(e: &mut Enc, pipe: &YuvPipe, r: &Renderer, comp: ItemId, t:
     let composite = origin(&at, &src, size).and_then(|origin| {
         let full_filter = matches!(at.sampling, Sampling::Bilinear) && !bounded;
         let layer = LayerInput { origin, opacity: opacity.min(1.0), levels, clear, full_filter };
-        pipe.composite_pipe(&e.g.device, semiplanar)?.bind(e, &src, size, layer)
+        let repeat = matches!(output, Output::Bytes(MoviePack::Vp9Alpha(_)));
+        pipe.composite_pipe(&e.g.device, output)?.bind(e, &src, size, layer, repeat)
     });
     if composite.is_none() {
         // An unsupported transform or unavailable pipeline must not cause
@@ -201,7 +214,7 @@ struct LayerInput {
 }
 
 impl CompositePipe {
-    fn bind(&self, e: &Enc, src: &GpuImage, size: (u32, u32), layer: LayerInput) -> Option<Composite> {
+    fn bind(&self, e: &Enc, src: &GpuImage, size: (u32, u32), layer: LayerInput, repeat: bool) -> Option<Composite> {
         let LayerInput { origin: [x, y], opacity, levels, clear, full_filter } = layer;
         let extent = src.texture.size();
         if (extent.width, extent.height) != (src.width, src.height) {
@@ -235,9 +248,12 @@ impl CompositePipe {
         let span = |start: f32, len: u32, bound: u32, extra: u32| {
             let first = start.ceil() as i64;
             let end = first + i64::from(len);
-            (i64::from(bound).min(end) - (first - i64::from(extra)).max(0)).max(0) as u64
+            let visible = (i64::from(bound).min(end) - (first - i64::from(extra)).max(0)).max(0) as u64;
+            // VP9 colour repeats the last column and row for the mean.
+            visible + u64::from(repeat && !bound.is_multiple_of(2) && visible > 0 && end >= i64::from(bound))
         };
-        let backdrop = if clear { 0 } else { u64::from(size.0) * u64::from(size.1) };
+        let samples = |n: u32| u64::from(n) + u64::from(repeat && !n.is_multiple_of(2));
+        let backdrop = if clear { 0 } else { samples(size.0) * samples(size.1) };
         let taps = u64::from((1 + dx) * (1 + dy));
         let loads = backdrop + taps * span(x, src.width, size.0, dx) * span(y, src.height, size.1, dy);
         Some(Composite { semiplanar: self.semiplanar, pipeline: self.pipeline.clone(), group, loads })
@@ -374,7 +390,7 @@ mod tests {
                     let packing = Packing { target: Target::StagedSurface, pipeline, resize: None };
                     let pending = start_for(&mut Enc::new(g), pipe, (w, 34), bg, conversion(format), packing, |e| {
                         if fuse {
-                            let input = render(e, pipe, &r, s.cid, Tick::ZERO, (w, 34), true)?;
+                            let input = render(e, pipe, &r, s.cid, Tick::ZERO, (w, 34), Output::Surface)?;
                             assert_eq!(input.composite.is_some(), taps.is_some(), "{depth:?} at {x},{y}");
                             Some(input)
                         } else {
@@ -483,7 +499,8 @@ mod tests {
             let (target, pipeline) = if uv { (Target::StagedSurface, surface) } else { (Target::Staged, &pipe.pipe) };
             let packing = Packing { target, pipeline, resize: None };
             start_for(&mut Enc::new(g), pipe, size, [0.11, 0.25, 0.74], Conversion::Main10, packing, |e| {
-                let input = render(e, pipe, &r, s.cid, Tick::ZERO, size, uv)?;
+                let output = if uv { Output::Surface } else { Output::Planar };
+                let input = render(e, pipe, &r, s.cid, Tick::ZERO, size, output)?;
                 assert!(input.composite.is_some());
                 Some(input)
             })

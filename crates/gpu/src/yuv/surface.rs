@@ -150,7 +150,7 @@ impl crate::Gpu {
             if resize.is_some() {
                 return crate::walk::render(e, r, comp, t).map(Into::into);
             }
-            composite::render(e, pipe, r, comp, t, size, true)
+            composite::render(e, pipe, r, comp, t, size, composite::Output::Surface)
         })?;
         Some(Pending420::new(move || pending.lease(format)))
     }

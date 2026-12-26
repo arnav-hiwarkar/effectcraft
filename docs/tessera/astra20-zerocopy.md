@@ -78,6 +78,21 @@ Bicubic sampling, fractional nearest-neighbour placement, scaling,
 rotation, multiple shutter samples and an unavailable fused pipeline
 use the prepared layer in the original warp.
 
+## Byte movies and coverage
+
+The same final draw can feed the existing byte movie converter on
+native hardware GPUs. Uncompressed and ProRes byte inputs keep the
+selected background, straight RGBA, premultiplied RGBA or matte mode.
+VP9 alpha keeps a separate full-resolution coverage plane. Its chroma
+mean repeats the last column or row at odd edges. Luma and coverage
+are written once per real pixel. Colour can be dithered and coverage
+keeps its original undithered rounding.
+
+This route requires the exporter's existing progressive, uncropped,
+unscaled byte input admission. Deep encoder inputs retain their existing
+paths. A missing fused pipeline reuses the prepared layer in the normal
+warp before byte conversion. NV12 and P010 carry no alpha plane.
+
 ## Byte ledger
 
 For one fresh aligned picture, count reads and writes separately. Let A
