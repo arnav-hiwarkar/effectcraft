@@ -1168,22 +1168,37 @@ impl<'a> Renderer<'a> {
             iso.data.par_iter_mut().zip(matte.data.par_iter()).for_each(|(p, q)| apply_matte_pixel(p, *q, kind));
             return;
         }
-        let (dx, dy) = (i64::from(x) - i64::from(mx), i64::from(y) - i64::from(my));
-        // Outside the matte an inverted factor is exactly one. Do not
-        // drop that area from the later preserve or blend operations.
-        let [x0, y0, x1, y1] = if inverted {
-            [mx.saturating_sub(x), my.saturating_sub(y), (mx + matte.width).saturating_sub(x), (my + matte.height).saturating_sub(y)]
-        } else {
-            [0, 0, iso.width, iso.height]
-        };
-        let (x1, y1) = (x1.min(iso.width), y1.min(iso.height));
-        if x0 < x1 && y0 < y1 {
-            iso.rows_mut().skip(y0 as usize).take((y1 - y0) as usize).for_each(|(j, row)| {
-                for (i, p) in row[x0 as usize..x1 as usize].iter_mut().enumerate() {
-                    apply_matte_pixel(p, matte.get(i64::from(x0) + i as i64 + dx, j as i64 + dy), kind);
-                }
-            });
+        // Pair contiguous spans once per row. An inverted matte leaves
+        // the exterior unchanged. Positive coverage there is exactly +0,
+        // but multiplication still matters for signed zeros and NaNs.
+        let left = mx.saturating_sub(x).min(iso.width) as usize;
+        let right = (mx + matte.width).saturating_sub(x).min(iso.width) as usize;
+        let top = my.saturating_sub(y).min(iso.height) as usize;
+        let bottom = (my + matte.height).saturating_sub(y).min(iso.height) as usize;
+        if inverted && (left == right || top == bottom) {
+            return;
         }
+        let exterior = |span: &mut [effectcraft_raster::Px]| {
+            for p in span {
+                for v in p {
+                    *v *= 0.0;
+                }
+            }
+        };
+        let (first, end) = if inverted { (top, bottom) } else { (0, iso.height as usize) };
+        iso.rows_mut().skip(first).take(end - first).for_each(|(j, row)| {
+            if left == right || !(top..bottom).contains(&j) {
+                exterior(row);
+                return;
+            }
+            if !inverted {
+                exterior(&mut row[..left]);
+                exterior(&mut row[right..]);
+            }
+            let start = (y as usize + j - my as usize) * matte.width as usize + (x as usize + left - mx as usize);
+            let span = &matte.data[start..start + (right - left)];
+            row[left..right].iter_mut().zip(span).for_each(|(p, q)| apply_matte_pixel(p, *q, kind));
+        });
     }
 
     /// With Preserve Transparency the canvas alpha has already been checked.
@@ -2095,6 +2110,38 @@ fn narrow(footprint: Region, drawn: Option<[u32; 4]>) -> Region {
         Region::Rect(f) => {
             let q = color::PxRect { x0: r.x0.max(f.x0), y0: r.y0.max(f.y0), x1: r.x1.min(f.x1), y1: r.y1.min(f.y1) };
             if q.x0 >= q.x1 || q.y0 >= q.y1 { Region::Empty } else { Region::Rect(q) }
+        }
+    }
+}
+
+#[test]
+fn offset_matte_spans_match_transparent_exterior_sampling() {
+    let empty = Image::new(0, 0);
+    let mut provider = Image::filled(7, 5, [0.13, 0.35, 0.29, 0.43]);
+    provider.set(2, 1, [0.7, 0.24, 0.0, 0.0]);
+    provider.set(4, 3, [0.0, f32::NAN, 0.0, 0.8]);
+    let mut source = Image::filled(9, 7, [-0.5, -0.0, 0.2, 0.7]);
+    source.set(0, 0, [f32::INFINITY, -0.25, 0.0, f32::NAN]);
+    for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
+        for (mx, my, matte) in [
+            (0, 0, &provider),
+            (3, 4, &provider),
+            (6, 5, &provider),
+            (11, 0, &provider),
+            (0, 10, &provider),
+            (4, 4, &empty),
+        ] {
+            let mut actual = source.clone();
+            Renderer::apply_landed_matte(&mut actual, (2, 3), (matte.clone(), mx, my), kind);
+            for (i, (&p, &got)) in source.data.iter().zip(&actual.data).enumerate() {
+                let x = (i % 9) as i64 + 2 - i64::from(mx);
+                let y = (i / 9) as i64 + 3 - i64::from(my);
+                let mut expected = p;
+                apply_matte_pixel(&mut expected, matte.get(x, y), kind);
+                for (a, b) in got.into_iter().zip(expected) {
+                    assert!(a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()), "{kind:?}, matte at {mx},{my}, pixel {i}");
+                }
+            }
         }
     }
 }
