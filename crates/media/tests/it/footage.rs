@@ -431,8 +431,8 @@ fn settle(pool: &MediaPool) {
 }
 
 /// #4782: a 10-bit 4:2:0 movie's frames (VP9 here) at Half are scaled by the pool as an 8-bit
-/// movie's are, but they are not 8-bit levels at that size (nor at full size): its float frames
-/// keep the extra bits.
+/// movie's are, but they are not 8-bit levels at that size. At full size they are, the levels of
+/// its float frame, which keeps the extra bits.
 #[test]
 fn ten_bit_frames_at_reduced_sizes_are_not_8_bit_levels() {
     let args = ["-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25:duration=1", "-c:v", "libvpx-vp9", "-profile:v", "2", "-pix_fmt", "yuv420p10le"];
@@ -447,8 +447,10 @@ fn ten_bit_frames_at_reduced_sizes_are_not_8_bit_levels() {
     assert_eq!((float.width, float.height), half, "the pool scales 10-bit 4:2:0 frames itself");
     let q8 = pool.frame8(ItemId(1), &f, t_of(f.frame_rate, 1), Some(half), FloatCurve::Srgb);
     assert_eq!(q8.map(|q| (q.width, q.height)), None, "8-bit levels of a 10-bit movie at Half");
-    let full = pool.frame8(ItemId(1), &f, t_of(f.frame_rate, 2), None, FloatCurve::Srgb);
-    assert_eq!(full.map(|q| (q.width, q.height)), None, "8-bit levels of a 10-bit movie at full size");
+    let t = t_of(f.frame_rate, 2);
+    let full = pool.frame8(ItemId(1), &f, t, None, FloatCurve::Srgb).expect("8-bit levels at full size");
+    let float = pool.frame_with(ItemId(1), &f, t, None, FloatCurve::Srgb).expect("frame");
+    assert!(full.rgba.as_chunks::<4>().0.iter().copied().eq(float.data.iter().map(|p| effectcraft_raster::quantize_px_u8(*p))));
 }
 
 #[test]

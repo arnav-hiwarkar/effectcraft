@@ -1219,8 +1219,8 @@ impl MediaPool {
     }
 
     /// [`FootageSource::frame8`]: `None` (the renderer then asks for the float frame) for
-    /// anything but an 8-bit movie frame shown as decoded or, at a `size`, one the pool scales
-    /// itself (opaque 4:2:0), and on errors.
+    /// anything but a movie frame of integer samples shown as decoded or, at a `size`, an 8-bit one
+    /// the pool scales itself (opaque 4:2:0), and on errors.
     fn frame8_of(&self, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<Frame8>> {
         if footage.missing || footage.kind != FootageKind::Video || gif_anim::is_animated(footage) {
             return None;
@@ -1853,7 +1853,7 @@ impl Inner {
         }
     }
 
-    /// [`Self::frame_at`], kept as 8-bit levels when `q8` is set and the frame has 8 bits (a
+    /// [`Self::frame_at`], kept as 8-bit levels when `q8` is set and the frame has them (a
     /// float frame under the float key otherwise, and the movie is remembered as `wide`).
     /// `since`: the [`CacheState::forgets`] count the read was asked at (a read-ahead's, when it
     /// was queued); a read that missed is not decoded once a forget came after it, and a frame

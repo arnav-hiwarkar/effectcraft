@@ -217,10 +217,10 @@ pub(crate) fn frame_to_image_in<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp, mu
     Ok(img)
 }
 
-/// An 8-bit frame as [`frame_to_image_in`] converts it and an 8 bpc render then quantises it
+/// A frame as [`frame_to_image_in`] converts it and an 8 bpc render then quantises it
 /// ([`effectcraft_raster::quantize_px`]), kept as the 8-bit levels: expanded with
 /// [`effectcraft_raster::expand_u8`] it is that quantised image to the bit, in a quarter of
-/// the memory. `None` for frames with more than 8 bits (10/12-bit Y'CbCr, float).
+/// the memory. `None` for float frames and those not in memory.
 pub(crate) fn frame_to_rgba8<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp) -> Option<Frame8> {
     let f = f.into();
     let (w, h) = (f.width as usize, f.height as usize);
@@ -231,7 +231,11 @@ pub(crate) fn frame_to_rgba8<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp) -> Op
             PixelsRef::Yuv8 { planes, chroma, alpha } => {
                 convert_yuv(&mut px, YuvSource { size: (w, h), chroma, planes, alpha, amax: 255.0 }, &Yuv::new(f.matrix, f.range, 8), op, quantize_px_u8)
             }
-            PixelsRef::Nv12(_) | PixelsRef::RgbaF32 { .. } | PixelsRef::Yuv16 { .. } => return None,
+            PixelsRef::Yuv16 { planes, chroma, bits, alpha } => {
+                let amax = ((1u32 << bits) - 1) as f32;
+                convert_yuv(&mut px, YuvSource { size: (w, h), chroma, planes, alpha, amax }, &Yuv::new(f.matrix, f.range, bits), op, quantize_px_u8)
+            }
+            PixelsRef::Nv12(_) | PixelsRef::RgbaF32 { .. } => return None,
         }
     }
     Some(Frame8 { width: f.width, height: f.height, rgba: px.into_flattened() })
@@ -749,12 +753,25 @@ mod tests {
             let n = w.div_ceil(1 << chroma.shifts().0) * h.div_ceil(1 << chroma.shifts().1);
             frame(PixelData::Yuv8 { planes: [noise(w * h, 1), noise(n, 2), noise(n, 3)], chroma, alpha: alpha.then(|| noise(w * h, 4)) })
         };
-        let frames =
-            [yuv(Chroma::C420, false), yuv(Chroma::C420, true), yuv(Chroma::C422, true), yuv(Chroma::C444, true), frame(PixelData::Rgba8(noise(w * h * 4, 5)))];
+        let deep = |chroma: Chroma, bits: u32, alpha: bool| {
+            let n = w.div_ceil(1 << chroma.shifts().0) * h.div_ceil(1 << chroma.shifts().1);
+            let noise = |n: usize, seed: usize| Arc::new((0..n).map(|i| ((i * 7919 + seed * 104_729) % (1 << bits)) as u16).collect::<Vec<u16>>());
+            frame(PixelData::Yuv16 { planes: [noise(w * h, 1), noise(n, 2), noise(n, 3)], chroma, bits, alpha: alpha.then(|| noise(w * h, 4)) })
+        };
+        let frames = [
+            yuv(Chroma::C420, false),
+            yuv(Chroma::C420, true),
+            yuv(Chroma::C422, true),
+            yuv(Chroma::C444, true),
+            frame(PixelData::Rgba8(noise(w * h * 4, 5))),
+            deep(Chroma::C420, 10, false),
+            deep(Chroma::C422, 10, true),
+            deep(Chroma::C444, 12, true),
+        ];
         for f in &frames {
             for mode in [AlphaMode::Straight, AlphaMode::Premultiplied, AlphaMode::Ignore] {
                 let op = AlphaOp::new(mode, [0.2, 0.5, 0.9]);
-                let q8 = frame_to_rgba8(f, op).expect("8-bit");
+                let q8 = frame_to_rgba8(f, op).expect("integer samples");
                 let mut want = frame_to_image(f, op);
                 for p in &mut want.data {
                     effectcraft_raster::quantize_px(p, 255.0, 1.0 / 255.0);
