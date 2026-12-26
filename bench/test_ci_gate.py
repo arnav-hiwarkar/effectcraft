@@ -68,6 +68,37 @@ class GateTest(unittest.TestCase):
         self.assertEqual(code, 0, report)
         self.assertEqual(report["scenes"].keys(), FRAMES.keys())
 
+    def test_added_slowdown_is_not_diluted_by_the_original_corpus(self):
+        def seed(scene, side, i, row):
+            if side == "plain" and scene == "zoom4k":
+                row["ns"] *= 2
+
+        code, report = self.trial(seed)
+        self.assertEqual(code, 1)
+        self.assertEqual(list(report["held"]), ["zoom4k"])
+        self.assertEqual(report["including_held"]["ns"]["worst"], "zoom4k")
+        self.assertLess(report["including_held"]["ns"]["geomean"],
+                        report["original_including_held"]["ns"]["geomean"])
+        self.assertIn("zoom4k", ci_gate.summary(report))
+
+    def test_order_bias_and_changed_outputs_cannot_claim_tenfold(self):
+        def seed(scene, side, i, row):
+            if side != "plain":
+                return
+            if scene in ("titlemb", "movinglong") or (scene == "title4k" and i % 2):
+                row["ns"] //= 12
+            if scene == "movinglong":
+                row["digest"] = digest("different bytes")
+
+        code, report = self.trial(seed)
+        self.assertEqual(code, 1)
+        self.assertEqual(report["tenfold_scenes"], ["titlemb"])
+        title = report["scenes"]["title4k"]["ns"]
+        self.assertGreater(title["ratio"], 10)
+        self.assertLess(title["by_first"]["plain"], 10)
+        self.assertIn("movinglong", report["held"])
+        self.assertEqual(report["scenes"]["movinglong"]["output"], "identical decode")
+
     def test_memory_majority_and_correctness_holds(self):
         def corrupt(scene, side, i, row):
             if side == "plain":
@@ -97,6 +128,9 @@ class GateTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(set(report["errors"]), {"title", "moving", "deep"})
         self.assertNotIn("including_held", report)
+        self.assertNotIn("original_including_held", report)
+        self.assertNotIn("tenfold_scenes", report)
+        self.assertNotIn("Geomean", ci_gate.summary(report))
 
     def test_incorrect_plan_and_unverified_output_have_no_score(self):
         def wrong_plan(scene):

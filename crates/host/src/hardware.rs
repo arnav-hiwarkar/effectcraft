@@ -604,7 +604,10 @@ fn packets(from: Vec<EncodedPacket>) -> Vec<HardwarePacket> {
 
 impl HardwareJob for Job<'_> {
     fn description(&self) -> String {
-        self.description.clone()
+        match self.opened.nvenc_observation() {
+            Some(observation) => format!("{}, {observation}, quality unverified", self.description),
+            None => self.description.clone(),
+        }
     }
     fn on_hardware(&self) -> bool {
         self.opened.hardware && self.opened.bridge.is_none()

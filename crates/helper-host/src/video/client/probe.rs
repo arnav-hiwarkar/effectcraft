@@ -50,6 +50,27 @@ pub(super) fn claims_bridge(json: &str) -> bool {
 }
 
 impl Opened {
+    pub(super) fn matches_nvenc_trial(&self, requested: Option<&std::ffi::OsStr>, p: &EncodeParams, depth: u8) -> bool {
+        let reported = self.bridge.as_ref().and_then(|bridge| bridge.nvenc_trial.as_ref());
+        match (requested, reported) {
+            (None, None) => true,
+            (Some(name), Some(trial)) => name == trial.requested.as_str() && self.confirmed_probe("nvenc", p, depth).is_some(),
+            _ => false,
+        }
+    }
+
+    /// Only fixed descriptions of validated observations reach the job log.
+    pub fn nvenc_observation(&self) -> Option<&'static str> {
+        let trial = self.bridge.as_ref()?.nvenc_trial.as_ref()?;
+        match trial.requested.as_str() {
+            "control" => Some("NVENC control only"),
+            "spatial" => Some("spatial AQ requested, repeatable probe slice size change"),
+            "temporal" => Some("temporal AQ requested, repeatable probe slice size change"),
+            "lookahead" => Some("lookahead requested, repeatable response two pictures before the probe input changed"),
+            _ => None,
+        }
+    }
+
     /// Return the requested rate mode and number of validated probe packets.
     /// The v1 bridge buffers exactly its delay beyond the second IDR. One
     /// reordered picture needs a fourth packet to exercise the B picture too.
@@ -210,19 +231,28 @@ mod tests {
             "nvenc_trial":{"requested":"lookahead","requested_lookahead":2,"probe_sessions":8,"observed_future_distance":2,
                 "evidence":"repeatable_slice_length_change","driver_readback":false,"quality_verified":false}
         });
-        let confirm = |value, reorder| {
-            let opened = Opened {
-                bridge: Some(serde_json::from_value(value).unwrap()),
-                job: 1,
-                surface: true,
-                codec_config: vec![],
-                delay: 8,
-                reorder,
-                hardware: true,
-                vt_quality_permille: None,
-            };
-            opened.confirmed_probe("NVENC", &params, 10)
+        let session = |value, reorder| Opened {
+            bridge: Some(serde_json::from_value(value).unwrap()),
+            job: 1,
+            surface: true,
+            codec_config: vec![],
+            delay: 8,
+            reorder,
+            hardware: true,
+            vt_quality_permille: None,
         };
+        let opened = session(receipt.clone(), 0);
+        assert!(opened.matches_nvenc_trial(Some("lookahead".as_ref()), &params, 10));
+        assert!(!opened.matches_nvenc_trial(Some("temporal".as_ref()), &params, 10));
+        assert!(!opened.matches_nvenc_trial(None, &params, 10));
+        let mut ignored = receipt.clone();
+        ignored["nvenc_trial"] = json!(null);
+        ignored["probe_frames"] = json!(11);
+        ignored["live_probe"]["checked_packets"] = json!(3);
+        let ordinary = session(ignored, 0);
+        assert!(ordinary.matches_nvenc_trial(None, &params, 10));
+        assert!(!ordinary.matches_nvenc_trial(Some("lookahead".as_ref()), &params, 10));
+        let confirm = |value, reorder| session(value, reorder).confirmed_probe("NVENC", &params, 10);
         assert_eq!(confirm(receipt.clone(), 0), Some(("VBR", 7)));
         assert!(confirm(receipt.clone(), 1).is_none());
         for (path, value) in [
