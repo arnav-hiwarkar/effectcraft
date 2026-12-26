@@ -1,0 +1,63 @@
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+always [madvise] never
+timing: export took 2.67 s for 180 frames (67.47 frames/s). Busy time per stage (the stage
+#### title h264
+samples 4272 {'new': '2.6%', 'wp': '0.6%'}
+## read first, then written
+  0.4%  effectcraft_raster::over::over_part::< < effectcraft_raster::warp::Over>::{closure#0} < effectcraft_raster::warp::draw_warps_bytes<effectcraft_render::canvas::Source>::{closure#0}>::{closure#0}>> < effectcraft_raster::warp::draw_warps_bytes<effectcraft_render::canvas::Source>::{closure#0}>::{closure#0}>>::{closure#1}
+  0.1%  effectcraft_render::text::draw_glyphs < effectcraft_render::text::render_in < <effectcraft_render::Renderer>::source_with < <effectcraft_render::Renderer>::masked_source
+  0.0%  effectcraft_effects::misc::glow::{closure#2}>> < effectcraft_effects::misc::glow::{closure#2}>>::{closure#1} < effectcraft_effects::misc::glow < <effectcraft_render::Renderer>::run_effect_stack
+  0.0%  effectcraft_effects::misc::glow::{closure#2}>> < effectcraft_effects::misc::glow::{closure#2}>>::{closure#1} < effectcraft_effects::misc::glow::{closure#2}>>::{closure#1}>::{closure#0} < effectcraft_raster::blur::strips::cols<4
+  0.0%  effectcraft_effects::misc::glow::{closure#2}>> < effectcraft_effects::misc::glow::{closure#2}>>::{closure#1} < effectcraft_effects::misc::glow::{closure#2}>>::{closure#1}>::{closure#0} < effectcraft_render::cache::damage::Damage>>::{closure#0}
+## first touch
+  0.7%  <effectcraft_render::Renderer>::source_with < <effectcraft_render::Renderer>::masked_source < <effectcraft_render::Renderer>::content_buf_timed < <effectcraft_render::Renderer>::styled
+  0.3%  <effectcraft_render::Renderer>::comp_frame_cpu < <effectcraft_render::Renderer>::comp_region < effectcraft_export::webm::webm::{closure#0}::{closure#6}::{closure#1}>::{closure#0}::{closure#15} < effectcraft_export::encode::movie::{closure#0}::{closure#4}::{closure#0}::{closure#0}>::{closure#0}::{closure#16}>::{closure#0}>>
+  0.2%  effectcraft_raster::over::over_part::< < effectcraft_raster::warp::Over>::{closure#0} < effectcraft_raster::warp::draw_warps_bytes<effectcraft_render::canvas::Source>::{closure#0}>::{closure#0}>> < effectcraft_raster::warp::draw_warps_bytes<effectcraft_render::canvas::Source>::{closure#0}>::{closure#0}>>::{closure#1}
+  0.1%  effectcraft_render::text::draw_glyphs < effectcraft_render::text::render_in < <effectcraft_render::Renderer>::source_with < <effectcraft_render::Renderer>::masked_source
+  0.1%  effectcraft_raster::blur::strips::cols<4 < effectcraft_raster::blur::box_passes < effectcraft_raster::blur::gaussian_blur < effectcraft_effects::misc::drop_shadow
+  0.1%  <effectcraft_effects::Buf>::pad < effectcraft_effects::misc::glow < <effectcraft_render::Renderer>::run_effect_stack < <effectcraft_render::accel::CpuFx as effectcraft_render::accel::FxTarget>::cpu
+  0.1%  <effectcraft_render::Renderer>::run_effect_stack < <effectcraft_render::accel::CpuFx as effectcraft_render::accel::FxTarget>::cpu < <effectcraft_render::Renderer>::effect_space_stack < <effectcraft_render::Renderer>::content_buf_timed
+  0.1%  craft_video::h264::encode::picture::build_hpel<u8>::{closure#3}>> < craft_video::h264::encode::picture::build_hpel<u8>::{closure#3}>>::{closure#1} < craft_video::h264::encode::Core<u8>>::finalise_job::{closure#1} < craft_video::h264::encode::picture::Plane<u8>
+  0.1%  effectcraft_export::encode::movie::{closure#0}::{closure#4}::{closure#0}::{closure#0}>::{closure#0} < effectcraft_export::encode::movie::{closure#0}::{closure#4}::{closure#0}::<i16> < effectcraft_render::passes::block_on::<effectcraft_export::encode::movie::{closure#0}::{closure#4}::{closure#0}<i16>> < effectcraft_export::encode
+  0.1%  effectcraft_raster::blur::strips::rows<4>::{closure#1}>> < effectcraft_raster::blur::strips::rows<4>::{closure#1}>>::{closure#1} < effectcraft_raster::blur::box_passes < effectcraft_raster::blur::gaussian_blur
+  0.1%  effectcraft_raster::blur::strips::cols<4 < effectcraft_raster::blur::box_passes < effectcraft_raster::blur::gaussian_blur < effectcraft_effects::misc::glow
+  0.1%  craft_video::h264::encode::picture::build_hpel<u8>::{closure#3}>> < craft_video::h264::encode::picture::build_hpel<u8>::{closure#3}>>::{closure#1} < craft_video::h264::encode::picture::build_hpel<u8>::{closure#3}>>::{closure#1}>::{closure#0}
+  0.1%  <effectcraft_raster::over::Bytes>::new
+  0.1%  craft_video::h264::encode::slice::SliceEnc<u8>>::encode_mb < craft_video::h264::encode::Core<u8>>::encode_slices::{closure#7} < craft_video::h264::encode::Core<u8>>::encode_slices::{closure#7}>> < craft_video::h264::encode::slice::SliceOut
+  0.0%  effectcraft_raster::blur::strips::rows<4>::{closure#1}>> < effectcraft_raster::blur::strips::rows<4>::{closure#1}>>::{closure#1} < effectcraft_raster::blur::strips::rows<4>::{closure#1}>>::{closure#1}>::{closure#0}
+  0.0%  effectcraft_export::encode::movie::{closure#0}::{closure#4}::{closure#0}::{closure#0}>::{closure#0} < effectcraft_export::encode::movie::{closure#0}::{closure#4}::{closure#0}::<i16> < effectcraft_export::encode::movie::{closure#0} < effectcraft_export::export_with::{closure#0}
+timing: export took 0.57 s for 180 frames (317.10 frames/s). Busy time per stage (the stag
+#### title png
+samples 919 {'new': '8.5%', 'wp': '3.0%'}
+## read first, then written
+  2.0%  effectcraft_raster::over::over_part::< < effectcraft_raster::warp::Over>::{closure#0} < effectcraft_raster::warp::draw_warps_bytes<effectcraft_render::canvas::Source>::{closure#0}>::{closure#0}>> < effectcraft_raster::warp::draw_warps_bytes<effectcraft_render::canvas::Source>::{closure#0}>::{closure#0}>>::{closure#1}
+  0.7%  effectcraft_render::text::draw_glyphs < effectcraft_render::text::render_in < <effectcraft_render::Renderer>::source_with < <effectcraft_render::Renderer>::masked_source
+  0.2%  effectcraft_effects::misc::glow::{closure#2}>> < effectcraft_effects::misc::glow::{closure#2}>>::{closure#1} < effectcraft_effects::misc::glow < <effectcraft_render::Renderer>::run_effect_stack
+  0.1%  effectcraft_effects::misc::glow::{closure#2}>> < effectcraft_effects::misc::glow::{closure#2}>>::{closure#1} < effectcraft_effects::misc::glow::{closure#2}>>::{closure#1}>::{closure#0} < effectcraft_render::cache::damage::Damage>>::{closure#0}
+  0.1%  effectcraft_effects::misc::glow::{closure#2}>> < effectcraft_effects::misc::glow::{closure#2}>>::{closure#1} < effectcraft_effects::misc::glow::{closure#2}>>::{closure#1}>::{closure#0} < effectcraft_effects::misc::glow
+## first touch
+  3.2%  <effectcraft_render::Renderer>::source_with < <effectcraft_render::Renderer>::masked_source < <effectcraft_render::Renderer>::content_buf_timed < <effectcraft_render::Renderer>::styled
+  1.4%  <effectcraft_render::Renderer>::comp_frame_cpu < <effectcraft_render::Renderer>::comp_region < effectcraft_export::webm::webm::{closure#0}::{closure#6}::{closure#1}>::{closure#0}::{closure#15} < effectcraft_export::sequence::{closure#0}::{closure#16}>::{closure#0}::{closure#16}>::{closure#0}>>
+  1.1%  effectcraft_export::sequence::{closure#0}::{closure#16}>::{closure#0} < effectcraft_export::export_with::{closure#0} < <effectcraft_host::FileExporter>::export_with < effectcraft_engine::render_queue::run_work::{closure#0}
+  0.3%  effectcraft_render::text::draw_glyphs < effectcraft_render::text::render_in < <effectcraft_render::Renderer>::source_with < <effectcraft_render::Renderer>::masked_source
+  0.3%  <effectcraft_effects::Buf>::pad < effectcraft_effects::misc::glow < <effectcraft_render::Renderer>::run_effect_stack < <effectcraft_render::accel::CpuFx as effectcraft_render::accel::FxTarget>::cpu
+  0.3%  effectcraft_export::write_pixels::<core::io::cursor::Cursor<alloc::vec::Vec<u8>>> < effectcraft_export::sequence::{closure#0}::{closure#17}>> < effectcraft_export::ExportError>>>>::{closure#0} < effectcraft_export::ExportError>>>
+  0.2%  <effectcraft_effects::Buf>::pad < effectcraft_effects::misc::drop_shadow < <effectcraft_render::Renderer>::run_effect_stack < <effectcraft_render::accel::CpuFx as effectcraft_render::accel::FxTarget>::cpu
+  0.2%  <effectcraft_render::Renderer>::run_effect_stack < <effectcraft_render::accel::CpuFx as effectcraft_render::accel::FxTarget>::cpu < <effectcraft_render::Renderer>::effect_space_stack < <effectcraft_render::Renderer>::content_buf_timed
+  0.2%  <effectcraft_render::canvas::Canvas>::draw < <effectcraft_render::Renderer>::draw_layer_on < <effectcraft_render::Renderer>::draw_comp < <effectcraft_render::Renderer>::drawn
+  0.1%  <effectcraft_effects::Buf>::align < <effectcraft_render::accel::CpuFx as effectcraft_render::accel::FxTarget>::align < <effectcraft_render::Renderer>::run_effect_stack < <effectcraft_render::Renderer>::effect_space_stack
+  0.1%  effectcraft_effects::misc::drop_shadow::{closure#0}::{closure#0}>> < effectcraft_effects::misc::drop_shadow::{closure#0}::{closure#0}>>::{closure#1} < effectcraft_effects::misc::drop_shadow::{closure#0}::{closure#0}>>::{closure#1}>::{closure#0} < effectcraft_effects::misc::drop_shadow
+  0.1%  effectcraft_raster::blur::strips::rows<4>::{closure#1}>> < effectcraft_raster::blur::strips::rows<4>::{closure#1}>>::{closure#1} < effectcraft_raster::blur::box_passes < effectcraft_raster::blur::gaussian_blur
+  0.1%  effectcraft_raster::blur::strips::cols<4 < effectcraft_raster::blur::box_passes < effectcraft_raster::blur::gaussian_blur < effectcraft_effects::misc::drop_shadow
+  0.1%  effectcraft_raster::blur::strips::rows<4>::{closure#1}>> < effectcraft_raster::blur::strips::rows<4>::{closure#1}>>::{closure#1}>::{closure#0} < effectcraft_raster::blur::strips::cols<4 < effectcraft_raster::blur::box_passes
+  0.1%  effectcraft_raster::blur::strips::cols<4 < effectcraft_raster::blur::box_passes < effectcraft_raster::blur::gaussian_blur < effectcraft_effects::misc::glow
+  0.1%  effectcraft_raster::blur::strips::cols<4 < effectcraft_render::cache::damage::Damage>>::{closure#0} < effectcraft_export::sequence::{closure#0}::{closure#16}>::{closure#0}::{closure#7}>::{closure#0}>> < effectcraft_render::cache::damage::Damage>
