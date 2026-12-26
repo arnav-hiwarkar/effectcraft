@@ -279,6 +279,20 @@ the host's v2 encode loop remain future work.
   `delay` and `reorder`. A changed plan or approximate mapping is refused.
   Structural checks alone cannot certify a bitstream.
 
+### Mock harness
+
+The app workspace excludes helpers. Fork CI needs to select this manifest explicitly.
+
+```sh
+cargo test --manifest-path helpers/craft-hwencode/Cargo.toml
+cargo run --manifest-path helpers/craft-hwencode/Cargo.toml --bin hwencode-probe -- --backend mock
+```
+
+The harness writes JSON to stdout or a new file selected by `--json PATH`, and a
+summary to stderr. Each case submits one synthetic picture to a throwaway mock
+session. The report marks `hardware_verified` false and leaves unmeasured
+metrics null. It cannot establish hardware availability, picture quality or speed.
+
 ### Encoder design
 
 Version 1 is deliberately narrow (8-bit 4:2:0, bitrate only, H.264/HEVC, pictures through the

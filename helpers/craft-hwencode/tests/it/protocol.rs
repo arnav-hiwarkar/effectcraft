@@ -39,3 +39,27 @@ fn fallback_is_explicit_and_cancellation_is_final() {
     assert_eq!(Policy::Auto.start(|| Err::<(), _>(Refusal::Cancelled)), Err(Refusal::Cancelled));
     assert_eq!(Policy::Off.start::<()>(|| panic!("disabled probe ran")), Ok(Selection::Software(Refusal::Disabled)));
 }
+
+#[test]
+fn smoke_report_never_claims_hardware_measurements() {
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_hwencode-probe")).args(["--backend", "mock"]).output().unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(report["hardware_verified"], false);
+    for name in ["machine", "os", "gpu", "driver", "backend_version", "helper_version", "transport"] {
+        assert!(report.get(name).is_some(), "missing {name}");
+    }
+    let results = report["results"].as_array().unwrap();
+    assert!(!results.is_empty());
+    for row in results {
+        let requested: Plan = serde_json::from_value(row["requested"].clone()).unwrap();
+        let opened: Opened = serde_json::from_value(row["opened"].clone()).unwrap();
+        opened.check(&requested).unwrap();
+        assert_eq!(row["probe_key"]["backend"], "mock");
+        assert_eq!(row["adapter_match"], true);
+        assert_eq!(row["blacklisted"], false);
+        for field in ["reason", "sustained_fps_60s", "bytes_per_frame_crossing_cpu", "output_bytes", "psnr_db"] {
+            assert_eq!(row.get(field), Some(&serde_json::Value::Null), "misleading or missing {field}");
+        }
+    }
+}
