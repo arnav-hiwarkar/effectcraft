@@ -9,6 +9,7 @@ pub(crate) mod visibility_tests;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use effectcraft_color::BlendMode;
 use effectcraft_project::render_queue::{Channels, EffectsMode, FieldRender, FrameSample, RenderQuality};
 use effectcraft_project::{
     AutoOrient, BitDepth, Comp, FrameBlend, GroupKind, ItemKind, Layer, LayerId, LayerSource, PropGroup, Property, Quality, Renderer, Sampling, TrackMatte, Value,
@@ -409,6 +410,7 @@ pub(crate) struct Card {
 /// Isolated cards apply it only after the matte and backdrop coverage.
 #[derive(PartialEq)]
 pub(crate) struct Isolation {
+    pub mode: BlendMode,
     pub matte: Option<TrackMatte>,
     pub preserve: bool,
     pub opacity: f32,
@@ -507,7 +509,8 @@ pub(crate) fn cards(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64], r
         has_ramp |= ramp;
         // One level only. Validate even inactive and video-disabled inputs
         // before a missing sample can be interpreted as transparent black.
-        if !card_settings(layer) {
+        let isolated_screen = layer.blend_mode == BlendMode::Screen && (layer.track_matte.is_some() || layer.preserve_transparency);
+        if !card_settings(layer) || (layer.blend_mode != BlendMode::Normal && !isolated_screen) {
             return None;
         }
         if let Some(tm) = layer.track_matte {
@@ -541,6 +544,7 @@ pub(crate) fn cards(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64], r
                 if opacity > 0.0 && inside(rect, canvas) {
                     let layer = source.layer;
                     let isolation = (layer.track_matte.is_some() || layer.preserve_transparency).then_some(Isolation {
+                        mode: layer.blend_mode,
                         matte: layer.track_matte,
                         preserve: layer.preserve_transparency,
                         opacity,
@@ -870,7 +874,7 @@ fn independent(layer: &Layer) -> bool {
 }
 
 fn independent_settings(layer: &Layer) -> bool {
-    layer.track_matte.is_none() && !layer.preserve_transparency && card_settings(layer)
+    layer.track_matte.is_none() && !layer.preserve_transparency && layer.blend_mode == WarpOpts::default().mode && card_settings(layer)
 }
 
 fn card_settings(layer: &Layer) -> bool {
@@ -886,7 +890,6 @@ fn card_settings(layer: &Layer) -> bool {
         && !layer.is_3d()
         && layer.parent.is_none()
         && layer.auto_orient == AutoOrient::Off
-        && layer.blend_mode == WarpOpts::default().mode
         && !layer.environment
         && !layer.environment_background
         && layer.stretch == 100.0

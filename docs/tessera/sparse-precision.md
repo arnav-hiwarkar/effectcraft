@@ -23,8 +23,9 @@ submission order, audio or timestamps.
 
 1. Validate *every* layer, even outside its trims, in an immutable strict
    CPU job. Require unmanaged native RGB, even coded and visible dimensions
-   equal to the canvas, progressive samples, ordinary Normal blending,
-   unit-scale solids, whole translations and finite unit colours. Validate
+   equal to the canvas, progressive samples, unit-scale solids, whole
+   translations and finite unit colours. Require Normal blending except
+   for isolated Screen described below. Validate
    keyed position and opacity. Exclude dependencies such as parents, masks,
    neighbourhood effects, fields, shutter reads, expressions, proxies and external
    media. A queue may have an accelerator attached if it settled on CPU.
@@ -55,10 +56,21 @@ submission order, audio or timestamps.
    already covers its domain, so the representative needs no buffer growth.
    Reject a final pixel outside finite opaque unit RGBA. A parameter change
    alone can invalidate a tile even if all footprints stay fixed.
-   Multiply by layer opacity, composite bottom to top with the normal
-   raster operation, and round after each blend at that same depth. An opaque
-   source replaces its finite backdrop. Composite the background through the
-   negotiated packer. A byte project keeps its normal RGBA8 conversion even
+   For ordinary cards, multiply by layer opacity before Normal blending.
+   For track mattes, resolve all links before sampling. Require a different
+   solid with no matte or Preserve Transparency of its own. Include both
+   poses of the matte in the grid, even with its video switch off. Only
+   visible cards contribute independently to the backdrop. A missing
+   reference declines the job. An inactive, transparent or out-of-bounds
+   matte sample supplies transparent black, which still admits the fill
+   for an inverted matte. Use the renderer's alpha or luminance operation
+   on that sample including matte opacity. Next apply Preserve Transparency
+   using the current backdrop alpha if requested, then the fill opacity.
+   Perform the same isolated Normal or Screen blend as the renderer.
+   Screen reads the backdrop even at full coverage. At each step the
+   backdrop has identical values per cell phase by induction, so neither
+   dependency needs a full image. Round after each layer at render depth.
+   Composite the background through the negotiated packer. A byte project keeps its normal RGBA8 conversion even
    for ten-bit delivery. A 16 or 32 bpc project stays in float through the
    native Main10 packer.
 4. For a deep render going through byte RGB, evaluate the actual dither
@@ -103,6 +115,7 @@ submission order, audio or timestamps.
 | Moving | Separate old and new edges handle large jumps and partly clipped slides. Fractional placement or a source beyond the admitted bounds declines. |
 | Footage and heavy effects | Decline media, spatial and temporal dependencies. Flat pointwise grades on solids can qualify. |
 | 4K | Fewer colour calculations can matter. A shared predecessor requires a full write on a change. An owned movie tail can keep clean cells in place. |
+| Mattes | One-level solid alpha and luma mattes, inversions and Preserve Transparency can qualify. Motion blur, chained mattes, Dissolve and adjustment layers decline. |
 | Alpha | Layer opacity participates in the RGB composite. Alpha and RGBA outputs retain their existing routes. |
 | 10-bit | Native Main10 and byte-derived Ten take separate paths. One changed low bit must survive. |
 | Odd | Odd layer edges are represented explicitly. Odd canvases and codec padding or cropping decline. |
@@ -139,6 +152,9 @@ through motion, a direction change and cuts. A full-canvas version must
 decline dense byte dither even when native rows can repeat. Uneven band
 heights and a bottom-right-only change challenge row repetition. Consecutive
 movie batches exercise weak picture observers and a live inner HEVC owner.
+Moving matte tests compare cuts in both orders at three render depths.
+An opaque fill over a translucent backdrop challenges Screen, and missing,
+cyclic and chained links must decline even outside the matte trim.
 These tests do not time a complete export.
 
 For a later paired comparison, use `RUST_LOG=effectcraft_export=debug`

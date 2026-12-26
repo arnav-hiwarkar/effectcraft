@@ -97,7 +97,7 @@ impl Grid {
             let y = (2 * self.y[j / 2] + j % 2) as u32;
             for (i, pixel) in row.iter_mut().enumerate() {
                 let x = (2 * self.x[i / 2] + i % 2) as u32;
-                // Normal over must round after each layer, even if the
+                // Round after each layer, even if the
                 // encoder ultimately wants fewer bits than the project.
                 for &(card, matte) in &layers {
                     let Some(mut src) = card.sample(x, y) else { continue };
@@ -115,8 +115,12 @@ impl Grid {
                             continue;
                         }
                         src = src.map(|c| c * iso.opacity);
+                        // Screen still reads the backdrop at full coverage.
+                        // Neither admitted mode uses the noise argument.
+                        *pixel = pipe.quantize_px(effectcraft_color::blend_pixel(iso.mode, *pixel, src, 0.5));
+                    } else {
+                        *pixel = if src[3] == 1.0 { src } else { pipe.quantize_px(over_pixel(*pixel, src)) };
                     }
-                    *pixel = if src[3] == 1.0 { src } else { pipe.quantize_px(over_pixel(*pixel, src)) };
                 }
             }
         }
@@ -442,7 +446,7 @@ mod tests {
     use super::*;
     use crate::pipeline::Held;
     use crate::{Job, JobOptions};
-    use effectcraft_color::Label;
+    use effectcraft_color::{BlendMode, Label};
     use effectcraft_project::render_queue::{ColorDepth, OutputFormat, OutputModule, RenderSettings};
     use effectcraft_project::{ItemId, ItemKind, Keyframe, LayerSource, MatteKind, Project, Solid, TrackMatte, Value, build};
     use effectcraft_render::{NoFootage, passes::block_on};
@@ -985,6 +989,34 @@ mod tests {
     }
 
     #[test]
+    fn screen_keeps_the_backdrop_under_an_opaque_matte_and_under_preserved_alpha() {
+        let settings = RenderSettings { color_depth: ColorDepth::Bpc32, ..Default::default() };
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let input = Input::Main10 { share_with_gop: false };
+        for preserve in [false, true] {
+            let (mut project, id) = matte_scene(MatteKind::Alpha, false, preserve);
+            let comp = project.comp_mut(id).unwrap();
+            comp.layers[0].blend_mode = BlendMode::Screen;
+            comp.layers[0].props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(100.0);
+            if preserve {
+                comp.layers[0].track_matte = None;
+                comp.layers.remove(1);
+            }
+            let job = job(&project, id, &settings, &output);
+            let cx = Cx::new(&job);
+            let comp = cx.comp().unwrap();
+            let size = (Channels::Rgb, comp.width, comp.height);
+            let (_, pictures) = cx.tile_movie(comp, &[0], None, size, input).unwrap();
+            let mut full = cx.renderer();
+            full.cache = None;
+            let image = full.comp_frame(id, Tick::ZERO);
+            let expected = input.pack(&cx, comp, &image, Channels::Rgb, comp.width, comp.height);
+            let (Pixels::Yuv420(_, got), Pixels::Yuv420(_, want)) = (pictures[0].as_ref(), expected) else { panic!() };
+            assert_eq!(got, &want, "preserve {preserve}");
+        }
+    }
+
+    #[test]
     fn a_hidden_matte_must_be_certified_even_when_outside_its_trim() {
         let (mut project, id) = matte_scene(MatteKind::AlphaInverted, false, false);
         let settings = RenderSettings::default();
@@ -997,6 +1029,9 @@ mod tests {
             cx.tile_movie(comp, &[2], None, size, Input::Yuv420(Codes420::Eight.into())).is_some()
         };
         assert!(admits(&project));
+        project.comp_mut(id).unwrap().layers[0].blend_mode = BlendMode::Dissolve;
+        assert!(!admits(&project));
+        project.comp_mut(id).unwrap().layers[0].blend_mode = BlendMode::Normal;
         let fill = project.comp(id).unwrap().layers[0].id;
         let background = project.comp(id).unwrap().layers[2].id;
         for layer in [background, fill] {
