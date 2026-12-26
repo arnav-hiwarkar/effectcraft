@@ -2907,11 +2907,205 @@ index 032d2b3c79..fb009843a2 100644
      #[test]
      fn quant4_matches_i64() {
          let qt = QuantTables::new();
+diff --git a/crates/video/src/hevc/encode/deblock.rs b/crates/video/src/hevc/encode/deblock.rs
+index ce63d316dc..d630752a18 100644
+--- a/crates/video/src/hevc/encode/deblock.rs
++++ b/crates/video/src/hevc/encode/deblock.rs
+@@ -4,6 +4,7 @@
+ 
+ use crate::hevc::encode::frame::{Blk, E_EDGE_H, E_EDGE_V, F_CBF, F_INTRA};
+ use crate::hevc::encode::tables::{BETA_TABLE, TC_TABLE, qpc_420};
++use crate::par;
+ 
+ #[inline]
+ fn tc_beta(q: i32, bs: i32, bd: u32) -> (i32, i32) {
+@@ -24,52 +25,93 @@ fn boundary_strength(p: &Blk, q: &Blk) -> i32 {
+     far as i32
+ }
+ 
++/// What the edges of a picture are filtered with.
++struct Filter<'a> {
++    blk: &'a [Blk],
++    /// Samples and 4x4 blocks in a row of the picture.
++    w: usize,
++    w4: usize,
++    qp: i32,
++    bd: u32,
++    /// Of the chroma edges (bS 2 only; QpC from the averaged luma QP, no offsets).
++    tc_c: i32,
++}
++
++/// Some rows of the luma and chroma planes.
++type Rows<'a> = (&'a mut [u16], (&'a mut [u16], &'a mut [u16]));
++
++/// Luma rows filtered at a time.
++const BAND: usize = 64;
++
+ /// Deblock the planes in place. `qp` is the slice QpY (without QpBdOffset).
+ pub fn deblock(planes: &mut [Vec<u16>; 3], blk: &[Blk], w: usize, h: usize, qp: i32, bd: u32) {
+-    let (w4, h4) = (w / 4, h / 4);
+     let cw = w / 2;
+-    // chroma tc (bS 2 only; QpC from the averaged luma QP, no offsets)
+     let qt = (qpc_420(qp) + 2).clamp(0, 53);
+-    let tc_c = (TC_TABLE[qt as usize] as i32) << (bd - 8);
+-    // vertical edges
+-    for by in 0..h4 {
+-        for bx in (2..w4).step_by(2) {
+-            let qi = by * w4 + bx;
+-            if blk[qi].flags & E_EDGE_V == 0 {
+-                continue;
+-            }
+-            let bs = boundary_strength(&blk[qi - 1], &blk[qi]);
+-            if bs == 0 {
+-                continue;
+-            }
+-            let (x, y) = (bx * 4, by * 4);
+-            let (tc, beta) = tc_beta(qp, bs, bd);
+-            filter_luma(&mut planes[0], y * w + x, 1, w, tc, beta, bd);
+-            // chroma: 8x8 chroma grid (16 luma samples), one 4-sample chroma segment per 8 luma rows
+-            if bs == 2 && bx % 4 == 0 && by % 2 == 0 {
+-                for c in 1..3 {
+-                    filter_chroma(&mut planes[c], (y / 2) * cw + x / 2, 1, cw, tc_c, bd);
++    let filter = Filter { blk, w, w4: w / 4, qp, bd, tc_c: (TC_TABLE[qt as usize] as i32) << (bd - 8) };
++    let [y, u, v] = planes;
++    par::map(bands([y, u, v], w), |(i, rows)| filter.vertical(i * BAND, rows));
++    // A horizontal edge changes three rows on either side and looks at four (one and two of chroma):
++    // bands that end four rows before an edge have all of that.
++    let (first, first_c) = ((BAND - 4).min(h), (BAND / 2 - 2).min(h / 2));
++    let ((y0, y), (u0, u), (v0, v)) = (y.split_at_mut(first * w), u.split_at_mut(first_c * cw), v.split_at_mut(first_c * cw));
++    let mut all: Vec<(usize, Rows<'_>)> = vec![(0, (y0, (u0, v0)))];
++    all.extend(bands([y, u, v], w).into_iter().map(|(i, rows)| (i * BAND + BAND - 4, rows)));
++    par::map(all, |(top, rows)| filter.horizontal(top, rows));
++}
++
++/// The planes (`w` luma samples wide) in bands of [`BAND`] luma rows, numbered.
++fn bands<'a>([y, u, v]: [&'a mut [u16]; 3], w: usize) -> Vec<(usize, Rows<'a>)> {
++    let chroma = u.chunks_mut(BAND / 2 * (w / 2)).zip(v.chunks_mut(BAND / 2 * (w / 2)));
++    y.chunks_mut(BAND * w).zip(chroma).enumerate().collect()
++}
++
++impl Filter<'_> {
++    /// The vertical edges of `rows`, which begin at row `top`.
++    fn vertical(&self, top: usize, (luma, (u, v)): Rows<'_>) {
++        let (w, w4, cw) = (self.w, self.w4, self.w / 2);
++        for by in top / 4..(top + luma.len() / w) / 4 {
++            for bx in (2..w4).step_by(2) {
++                let qi = by * w4 + bx;
++                if self.blk[qi].flags & E_EDGE_V == 0 {
++                    continue;
++                }
++                let bs = boundary_strength(&self.blk[qi - 1], &self.blk[qi]);
++                if bs == 0 {
++                    continue;
++                }
++                let (x, y) = (bx * 4, by * 4 - top);
++                let (tc, beta) = tc_beta(self.qp, bs, self.bd);
++                filter_luma(luma, y * w + x, 1, w, tc, beta, self.bd);
++                // chroma: 8x8 chroma grid (16 luma samples), one 4-sample chroma segment per 8 luma rows
++                if bs == 2 && bx % 4 == 0 && by % 2 == 0 {
++                    for c in [&mut *u, &mut *v] {
++                        filter_chroma(c, (y / 2) * cw + x / 2, 1, cw, self.tc_c, self.bd);
++                    }
+                 }
+             }
+         }
+     }
+-    // horizontal edges
+-    for by in (2..h4).step_by(2) {
+-        for bx in 0..w4 {
+-            let qi = by * w4 + bx;
+-            if blk[qi].flags & E_EDGE_H == 0 {
+-                continue;
+-            }
+-            let bs = boundary_strength(&blk[qi - w4], &blk[qi]);
+-            if bs == 0 {
+-                continue;
+-            }
+-            let (x, y) = (bx * 4, by * 4);
+-            let (tc, beta) = tc_beta(qp, bs, bd);
+-            filter_luma(&mut planes[0], y * w + x, w, 1, tc, beta, bd);
+-            if bs == 2 && by % 4 == 0 && bx % 2 == 0 {
+-                for c in 1..3 {
+-                    filter_chroma(&mut planes[c], (y / 2) * cw + x / 2, cw, 1, tc_c, bd);
++
++    /// The horizontal edges whose lower side begins in `rows`, which begin at row `top`.
++    fn horizontal(&self, top: usize, (luma, (u, v)): Rows<'_>) {
++        let (w, w4, cw) = (self.w, self.w4, self.w / 2);
++        for by in ((top / 4).max(1).next_multiple_of(2)..(top + luma.len() / w) / 4).step_by(2) {
++            for bx in 0..w4 {
++                let qi = by * w4 + bx;
++                if self.blk[qi].flags & E_EDGE_H == 0 {
++                    continue;
++                }
++                let bs = boundary_strength(&self.blk[qi - w4], &self.blk[qi]);
++                if bs == 0 {
++                    continue;
++                }
++                let (x, y) = (bx * 4, by * 4 - top);
++                let (tc, beta) = tc_beta(self.qp, bs, self.bd);
++                filter_luma(luma, y * w + x, w, 1, tc, beta, self.bd);
++                if bs == 2 && by % 4 == 0 && bx % 2 == 0 {
++                    for c in [&mut *u, &mut *v] {
++                        filter_chroma(c, (y / 2) * cw + x / 2, cw, 1, self.tc_c, self.bd);
++                    }
+                 }
+             }
+         }
 diff --git a/crates/video/src/hevc/encode/frame.rs b/crates/video/src/hevc/encode/frame.rs
-index 349457edc0..c3b07f9f6b 100644
+index 349457edc0..902b9e2e8d 100644
 --- a/crates/video/src/hevc/encode/frame.rs
 +++ b/crates/video/src/hevc/encode/frame.rs
-@@ -140,6 +140,18 @@ pub struct FrameCoder<'a> {
+@@ -2,6 +2,8 @@
+ //! slice_segment_data() syntax (7.3.8): coding quadtree, coding unit, prediction unit, transform tree
+ //! and residual coding. Reconstruction mirrors the decoding process exactly (no in-loop filters).
+ 
++use std::ops::Range;
++
+ use crate::hevc::encode::cabac::{BIT, CabacEncoder, Estimator, Sink};
+ use crate::hevc::encode::inter::{self, PlaneRef};
+ use crate::hevc::encode::intra::{self, Refs};
+@@ -61,6 +63,18 @@ struct Tb {
+     scan: u8,
+ }
+ 
++/// The last row of samples and block state of a CTU.
++pub struct LastLine {
++    rec: [Vec<u16>; 3],
++    blk: Vec<Blk>,
++}
++
++/// Where a CTU row goes in the picture.
++pub struct Place<'p> {
++    rec: [&'p mut [u16]; 3],
++    blk: &'p mut [Blk],
++}
++
+ /// Saved samples and block state of a square region.
+ struct Snap {
+     x: usize,
+@@ -120,7 +134,6 @@ pub struct FrameCoder<'a> {
+     pub w: usize,
+     pub h: usize,
+     pub cw: usize,
+-    pub ch: usize,
+     w4: usize,
+     wctb: usize,
+     hctb: usize,
+@@ -131,7 +144,12 @@ pub struct FrameCoder<'a> {
+     qp_c: i32,
+     lambda: f64,
+     lambda_sad: f64,
+-    src: &'a [Vec<u16>; 3],
++    /// The source from row `top` on.
++    src: [&'a [u16]; 3],
++    /// The row of the picture that row 0 here is, and the height of the picture. A coder of one row
++    /// of CTUs has just those and, for all but the first, the row above.
++    top: usize,
++    pic_h: usize,
+     pub rec: [Vec<u16>; 3],
+     refp: Option<&'a [Vec<u16>; 3]>,
+     me: Option<&'a MeRef>,
+@@ -140,6 +158,18 @@ pub struct FrameCoder<'a> {
      coefs: Vec<i32>,
      pred: Vec<i16>,
      scratch: [Vec<i32>; 2],
@@ -2930,24 +3124,146 @@ index 349457edc0..c3b07f9f6b 100644
  }
  
  #[inline]
-@@ -188,6 +200,7 @@ impl<'a> FrameCoder<'a> {
+@@ -169,7 +199,6 @@ impl<'a> FrameCoder<'a> {
+             w,
+             h,
+             cw: w / 2,
+-            ch: h / 2,
+             w4: w / 4,
+             wctb: w.div_ceil(ctb),
+             hctb: h.div_ceil(ctb),
+@@ -179,16 +208,65 @@ impl<'a> FrameCoder<'a> {
+             qp_c,
+             lambda,
+             lambda_sad: lambda.sqrt(),
+-            src,
+-            rec: [vec![0; w * h], vec![0; w * h / 4], vec![0; w * h / 4]],
++            src: std::array::from_fn(|c| &src[c][..]),
++            top: 0,
++            pic_h: h,
++            rec: Default::default(),
+             refp,
+             me,
++            blk: Vec::new(),
++            tbs: Vec::with_capacity(16),
++            coefs: Vec::with_capacity(64 * 64 * 2),
++            pred: vec![0; 64 * 64],
++            scratch: [vec![0; 32 * 32], vec![0; 32 * 32]],
++            quiet: [slice_qp + off, qp_c].map(|qp| std::array::from_fn(|size| [false, true].map(|intra| transform::quiet(4 << size, qp, intra, bd)))),
++        }
++    }
++
++    /// A coder of the CTU row `r` of this picture.
++    pub fn row(&self, r: usize) -> FrameCoder<'a> {
++        let (ctb, w) = (1usize << LOG2_CTB, self.w);
++        let top = r.saturating_sub(1) * ctb;
++        let h = ((r + 1) * ctb).min(self.h) - top;
++        FrameCoder {
++            h,
++            hctb: h.div_ceil(ctb),
++            src: [&self.src[0][top * w..], &self.src[1][top / 2 * self.cw..], &self.src[2][top / 2 * self.cw..]],
++            top,
++            rec: [vec![0; w * h], vec![0; w * h / 4], vec![0; w * h / 4]],
+             blk: vec![Blk::default(); (w / 4) * (h / 4)],
+             tbs: Vec::with_capacity(16),
              coefs: Vec::with_capacity(64 * 64 * 2),
              pred: vec![0; 64 * 64],
              scratch: [vec![0; 32 * 32], vec![0; 32 * 32]],
-+            quiet: [slice_qp + off, qp_c].map(|qp| std::array::from_fn(|size| [false, true].map(|intra| transform::quiet(4 << size, qp, intra, bd)))),
++            ..*self
++        }
++    }
++
++    /// The columns of the CTU at column `c`: in luma, in chroma and in 4x4 blocks.
++    fn columns(&self, c: usize) -> [Range<usize>; 3] {
++        [LOG2_CTB, LOG2_CTB - 1, LOG2_CTB - 2].map(|log2| c << log2..((c + 1) << log2).min(self.w >> (LOG2_CTB - log2)))
++    }
++
++    /// What the CTUs below the one at column `c` see of it.
++    pub fn last_line(&self, c: usize) -> LastLine {
++        let [luma, chroma, blk] = self.columns(c);
++        let part = |p: &[u16], stride: usize, x: &Range<usize>| p[p.len() - stride..][x.clone()].to_vec();
++        LastLine {
++            rec: [part(&self.rec[0], self.w, &luma), part(&self.rec[1], self.cw, &chroma), part(&self.rec[2], self.cw, &chroma)],
++            blk: self.blk[self.blk.len() - self.w4..][blk].to_vec(),
++        }
++    }
++
++    /// Sets what the row above ([`Self::row`]) ends with at column `c`.
++    pub fn set_above(&mut self, c: usize, line: &LastLine) {
++        let ctb = 1usize << LOG2_CTB;
++        let [luma, chroma, blk] = self.columns(c);
++        self.rec[0][(ctb - 1) * self.w..][luma].copy_from_slice(&line.rec[0]);
++        for (rec, line) in self.rec[1..].iter_mut().zip(&line.rec[1..]) {
++            rec[(ctb / 2 - 1) * self.cw..][chroma.clone()].copy_from_slice(line);
          }
++        self.blk[(ctb / 4 - 1) * self.w4..][blk].copy_from_slice(&line.blk);
      }
  
-@@ -287,7 +300,7 @@ impl<'a> FrameCoder<'a> {
-             let (x, y) = ((i % self.wctb) * ctb, (i / self.wctb) * ctb);
-             let mut est = Estimator::new(enc.ctx);
-             let mut decs = Vec::with_capacity(64);
+     // ---------------------------------------------------------------------------------------
+@@ -279,21 +357,48 @@ impl<'a> FrameCoder<'a> {
+     // ---------------------------------------------------------------------------------------
+     // picture loop
+ 
+-    /// Code all CTUs of the picture into `enc` (one slice); the caller flushes the encoder.
+-    pub fn encode(&mut self, enc: &mut CabacEncoder) {
+-        let ctb = 1usize << LOG2_CTB;
+-        let total = self.wctb * self.hctb;
+-        for i in 0..total {
+-            let (x, y) = ((i % self.wctb) * ctb, (i / self.wctb) * ctb);
+-            let mut est = Estimator::new(enc.ctx);
+-            let mut decs = Vec::with_capacity(64);
 -            self.decide(x, y, LOG2_CTB, 0, &mut est, &mut decs);
-+            self.decide(TreeNode { x, y, log2: LOG2_CTB, depth: 0 }, f64::INFINITY, &mut est, &mut decs);
-             let mut idx = 0;
-             self.write_cq(enc, TreeNode { x, y, log2: LOG2_CTB, depth: 0 }, &decs, &mut idx);
-             debug_assert_eq!(idx, decs.len());
-@@ -325,8 +338,14 @@ impl<'a> FrameCoder<'a> {
+-            let mut idx = 0;
+-            self.write_cq(enc, TreeNode { x, y, log2: LOG2_CTB, depth: 0 }, &decs, &mut idx);
+-            debug_assert_eq!(idx, decs.len());
+-            debug_assert_eq!(est.ctx, enc.ctx);
+-            enc.terminate((i + 1 == total) as u32); // end_of_slice_segment_flag
++    /// The size in CTUs.
++    pub fn ctbs(&self) -> (usize, usize) {
++        (self.hctb, self.wctb)
++    }
++
++    /// Codes the CTU at column `c` of the last row here into `enc`, without what ends it.
++    pub fn code_ctu(&mut self, c: usize, enc: &mut CabacEncoder) {
++        let node = TreeNode { x: c << LOG2_CTB, y: (self.hctb - 1) << LOG2_CTB, log2: LOG2_CTB, depth: 0 };
++        let mut est = Estimator::new(enc.ctx);
++        let mut decs = Vec::with_capacity(64);
++        self.decide(node, f64::INFINITY, &mut est, &mut decs);
++        let mut idx = 0;
++        self.write_cq(enc, node, &decs, &mut idx);
++        debug_assert_eq!(idx, decs.len());
++        debug_assert_eq!(est.ctx, enc.ctx);
++    }
++
++    /// The samples and block state of a picture yet to be coded.
++    pub fn picture(&self) -> ([Vec<u16>; 3], Vec<Blk>) {
++        let luma = self.w * self.h;
++        ([luma, luma / 4, luma / 4].map(|n| vec![0; n]), vec![Blk::default(); luma / 16])
++    }
++
++    /// The parts of `rec` and `blk` ([`Self::picture`]) that its CTU rows are.
++    pub fn places<'p>(&self, rec: &'p mut [Vec<u16>; 3], blk: &'p mut [Blk]) -> impl Iterator<Item = Place<'p>> {
++        let luma = self.w << LOG2_CTB;
++        let [y, u, v] = rec;
++        let chroma = u.chunks_mut(luma / 4).zip(v.chunks_mut(luma / 4));
++        y.chunks_mut(luma).zip(chroma).zip(blk.chunks_mut(luma / 16)).map(|((y, (u, v)), blk)| Place { rec: [y, u, v], blk })
++    }
++
++    /// Copies the last CTU row here, all of it coded, to its place in the picture.
++    pub fn put(&self, place: Place) {
++        for (to, from) in place.rec.into_iter().zip(&self.rec) {
++            to.copy_from_slice(&from[from.len() - to.len()..]);
+         }
++        place.blk.copy_from_slice(&self.blk[self.blk.len() - place.blk.len()..]);
++    }
++
++    /// Takes the coded picture.
++    pub fn set_picture(&mut self, rec: [Vec<u16>; 3], blk: Vec<Blk>) {
++        (self.rec, self.blk) = (rec, blk);
+     }
+ 
+     fn write_split<S: Sink>(&self, s: &mut S, x: usize, y: usize, depth: u32, split: bool) {
+@@ -325,8 +430,14 @@ impl<'a> FrameCoder<'a> {
          }
          if leaf {
              *idx += 1;
@@ -2964,7 +3280,7 @@ index 349457edc0..c3b07f9f6b 100644
          } else {
              for child in node.children() {
                  self.write_cq(enc, child, decs, idx);
-@@ -336,12 +355,14 @@ impl<'a> FrameCoder<'a> {
+@@ -336,12 +447,14 @@ impl<'a> FrameCoder<'a> {
  
      #[inline]
      fn cost(&self, dist: u64, bits: u64) -> f64 {
@@ -2983,7 +3299,7 @@ index 349457edc0..c3b07f9f6b 100644
          if x >= self.w || y >= self.h {
              return 0.0;
          }
-@@ -350,59 +371,55 @@ impl<'a> FrameCoder<'a> {
+@@ -350,59 +463,55 @@ impl<'a> FrameCoder<'a> {
          let can_split = log2 > LOG2_MIN_CB;
          let base = est.bits;
          let leaf_ok = inside && (self.kind == SliceKind::P || log2 <= LOG2_MAX_TB);
@@ -3062,7 +3378,7 @@ index 349457edc0..c3b07f9f6b 100644
                  if cost >= limit {
                      break;
                  }
-@@ -413,13 +430,81 @@ impl<'a> FrameCoder<'a> {
+@@ -413,13 +522,81 @@ impl<'a> FrameCoder<'a> {
                  return cost;
              }
          }
@@ -3128,7 +3444,7 @@ index 349457edc0..c3b07f9f6b 100644
 +        let src = &self.src[0][at.1 * self.w + at.0..];
 +        let mut total = 0;
 +        for y in (0..n).step_by(8) {
-+            me.approx_pred(at.0 as i32, at.1 as i32, n, mv, y..y + 8, buf);
++            me.approx_pred(at.0 as i32, (at.1 + self.top) as i32, n, mv, y..y + 8, buf);
 +            total += satd_strip(&src[y * self.w..], self.w, buf, n, n);
 +            if enough(total) {
 +                return None;
@@ -3143,7 +3459,7 @@ index 349457edc0..c3b07f9f6b 100644
 +        let rows = |p: &'_ [u16], r: usize| (y + r) * stride + x..((y + r) * stride + x + n).min(p.len());
 +        (0..n)
 +            .map(|r| {
-+                let (a, b) = (&self.src[c][rows(&self.src[c], r)], &self.rec[c][rows(&self.rec[c], r)]);
++                let (a, b) = (&self.src[c][rows(self.src[c], r)], &self.rec[c][rows(&self.rec[c], r)]);
 +                // (a row of 64 squares of 16-bit differences fits 32 bits up to 12 bits a sample)
 +                a.iter().zip(b).map(|(&p, &q)| (p as i16 as i32 - q as i16 as i32).pow(2) as u32).sum::<u32>() as u64
 +            })
@@ -3151,7 +3467,7 @@ index 349457edc0..c3b07f9f6b 100644
      }
  
      // ---------------------------------------------------------------------------------------
-@@ -439,7 +524,8 @@ impl<'a> FrameCoder<'a> {
+@@ -439,7 +616,8 @@ impl<'a> FrameCoder<'a> {
  
      /// Predict, transform, quantise and reconstruct one CU and write its syntax into `s`.
      /// Returns the effective mode (a residual-free merge becomes a skip) and the SSE.
@@ -3161,7 +3477,7 @@ index 349457edc0..c3b07f9f6b 100644
          let n = 1usize << log2;
          self.tbs.clear();
          self.coefs.clear();
-@@ -454,6 +540,7 @@ impl<'a> FrameCoder<'a> {
+@@ -454,6 +632,7 @@ impl<'a> FrameCoder<'a> {
                      b.ipm = modes[0];
                  });
                  self.mark_edges(x, y, log2);
@@ -3169,7 +3485,7 @@ index 349457edc0..c3b07f9f6b 100644
                  if nxn {
                      let h = n / 2;
                      for k in 1..4 {
-@@ -462,13 +549,16 @@ impl<'a> FrameCoder<'a> {
+@@ -462,13 +641,16 @@ impl<'a> FrameCoder<'a> {
                      }
                      for k in 0..4 {
                          let (px, py) = (x + (k & 1) * h, y + (k >> 1) * h);
@@ -3189,7 +3505,7 @@ index 349457edc0..c3b07f9f6b 100644
                  }
                  if p_slice {
                      s.decision(CU_SKIP + skip_ctx, 0);
-@@ -481,7 +571,7 @@ impl<'a> FrameCoder<'a> {
+@@ -481,7 +663,7 @@ impl<'a> FrameCoder<'a> {
                  s.decision(INTRA_CHROMA, 0); // intra_chroma_pred_mode 4 (DM)
                  let mut ti = 0;
                  self.write_tt(s, TreeNode { x, y, log2, depth: 0 }, TransformState { blk_idx: 0, parent: [true, true], intra: true, nxn }, &mut ti);
@@ -3198,7 +3514,7 @@ index 349457edc0..c3b07f9f6b 100644
              }
              _ => {
                  let mv = match mode {
-@@ -502,8 +592,8 @@ impl<'a> FrameCoder<'a> {
+@@ -502,8 +684,8 @@ impl<'a> FrameCoder<'a> {
                  self.predict_inter(x, y, n, mv);
                  let mut eff = mode;
                  let mut root = false;
@@ -3208,7 +3524,7 @@ index 349457edc0..c3b07f9f6b 100644
                      root = self.tbs.iter().any(|t| t.nz);
                      if !root && let CuMode::Merge { idx } = mode {
                          // rqt_root_cbf would be inferred: code a skipped CU instead
-@@ -552,42 +642,38 @@ impl<'a> FrameCoder<'a> {
+@@ -552,42 +734,38 @@ impl<'a> FrameCoder<'a> {
                      // Handled by the arm above.
                      CuMode::Intra { .. } => {}
                  }
@@ -3265,7 +3581,7 @@ index 349457edc0..c3b07f9f6b 100644
          let n = 1usize << log2;
          let stride = if c == 0 { self.w } else { self.cw };
          if let Some(m) = intra_mode {
-@@ -595,15 +681,21 @@ impl<'a> FrameCoder<'a> {
+@@ -595,15 +773,21 @@ impl<'a> FrameCoder<'a> {
              let bd = self.bd;
              predict_from_refs(&refs, c, m, n, bd, &mut self.rec[c][y * stride + x..], stride);
          }
@@ -3291,7 +3607,7 @@ index 349457edc0..c3b07f9f6b 100644
          let dst = intra && c == 0 && n == 4;
          transform::forward(&r[..n * n], &mut coef[..n * n], n, dst, self.bd);
          let qp = if c == 0 { self.qp_y } else { self.qp_c };
-@@ -623,11 +715,10 @@ impl<'a> FrameCoder<'a> {
+@@ -623,11 +807,10 @@ impl<'a> FrameCoder<'a> {
              transform::dequantize(lv, d, n, qp, self.bd);
              transform::inverse(d, n, dst, self.bd);
              let max = (1i32 << self.bd) - 1;
@@ -3306,7 +3622,7 @@ index 349457edc0..c3b07f9f6b 100644
                  }
              }
          }
-@@ -636,6 +727,7 @@ impl<'a> FrameCoder<'a> {
+@@ -636,6 +819,7 @@ impl<'a> FrameCoder<'a> {
              self.fill(x, y, n, |b| b.flags |= F_CBF);
          }
          self.tbs.push(Tb { c: c as u8, lx: lpos.0 as u32, ly: lpos.1 as u32, log2, nz, off, scan });
@@ -3314,20 +3630,31 @@ index 349457edc0..c3b07f9f6b 100644
      }
  
      /// Reference samples (substituted, unfiltered) of an intra block, as in 8.4.4.2.1 / 8.4.4.2.2.
-@@ -903,6 +995,12 @@ impl<'a> FrameCoder<'a> {
+@@ -901,12 +1085,20 @@ impl<'a> FrameCoder<'a> {
+         // Inter modes are only tried in P slices, which have a reference picture.
+         let Some(refp) = self.refp else { return };
          for c in 0..3 {
-             let (px, py, pn, pw, ph) = if c == 0 { (x, y, n, self.w, self.h) } else { (x / 2, y / 2, n / 2, self.cw, self.ch) };
+-            let (px, py, pn, pw, ph) = if c == 0 { (x, y, n, self.w, self.h) } else { (x / 2, y / 2, n / 2, self.cw, self.ch) };
++            let (px, py, pn, pw, ph) = if c == 0 { (x, y, n, self.w, self.pic_h) } else { (x / 2, y / 2, n / 2, self.cw, self.pic_h / 2) };
              let pr = PlaneRef { data: &refp[c], w: pw, h: ph };
++            // (where it is in the picture)
++            let at = (px as i32, (py + if c == 0 { self.top } else { self.top / 2 }) as i32);
 +            // Whole-sample motion is a copy.
 +            let bits = if c == 0 { 2 } else { 3 };
 +            let whole = mv.iter().all(|v| v & ((1 << bits) - 1) == 0);
-+            if whole && pr.copy(px as i32 + (mv[0] >> bits) as i32, py as i32 + (mv[1] >> bits) as i32, pn, &mut self.rec[c][py * pw + px..], pw) {
++            if whole && pr.copy(at.0 + (mv[0] >> bits) as i32, at.1 + (mv[1] >> bits) as i32, pn, &mut self.rec[c][py * pw + px..], pw) {
 +                continue;
 +            }
              if c == 0 {
-                 inter::mc_luma(pr, self.bd, px as i32, py as i32, mv, (pn, pn), &mut self.pred);
+-                inter::mc_luma(pr, self.bd, px as i32, py as i32, mv, (pn, pn), &mut self.pred);
++                inter::mc_luma(pr, self.bd, at.0, at.1, mv, (pn, pn), &mut self.pred);
              } else {
-@@ -924,11 +1022,9 @@ impl<'a> FrameCoder<'a> {
+-                inter::mc_chroma(pr, self.bd, px as i32, py as i32, mv, (pn, pn), &mut self.pred);
++                inter::mc_chroma(pr, self.bd, at.0, at.1, mv, (pn, pn), &mut self.pred);
+             }
+             inter::put_uni(&self.pred, pn, pn, self.bd, &mut self.rec[c][py * pw + px..], pw);
+         }
+@@ -924,11 +1116,9 @@ impl<'a> FrameCoder<'a> {
              if list[..i].contains(&mv) {
                  continue;
              }
@@ -3342,7 +3669,15 @@ index 349457edc0..c3b07f9f6b 100644
              }
          }
          best
-@@ -944,21 +1040,30 @@ impl<'a> FrameCoder<'a> {
+@@ -937,28 +1127,37 @@ impl<'a> FrameCoder<'a> {
+     /// Integer then fractional motion search. Returns (mv, mvp index, SATD cost).
+     fn motion_search(&self, x: usize, y: usize, n: usize, amvp: &[[i16; 2]; 2], merge: &[[i16; 2]; MAX_MERGE_CAND]) -> ([i16; 2], u8, u64) {
+         let Some(me) = self.me else { return (amvp[0], 0, u64::MAX / 4) };
+-        let (xi, yi) = (x as i32, y as i32);
++        let (xi, yi) = (x as i32, (y + self.top) as i32);
+         let src = &self.src[0][y * self.w + x..];
+         let ls = self.lambda_sad;
+         let mv_bits =
              |mv: [i32; 2]| -> f64 { amvp.iter().map(|p| mvd_bits(mv[0] - p[0] as i32) + mvd_bits(mv[1] - p[1] as i32)).fold(f64::MAX, f64::min) };
          let (lo_x, hi_x, lo_y, hi_y) = me.int_range(xi, yi, n);
          let clamp_i = |v: [i32; 2]| [v[0].clamp(lo_x, hi_x), v[1].clamp(lo_y, hi_y)];
@@ -3378,7 +3713,7 @@ index 349457edc0..c3b07f9f6b 100644
              let mut moved = true;
              let mut iters = 0;
              while moved && iters < 4 {
-@@ -970,8 +1075,7 @@ impl<'a> FrameCoder<'a> {
+@@ -970,8 +1169,7 @@ impl<'a> FrameCoder<'a> {
                      if v == center {
                          continue;
                      }
@@ -3388,7 +3723,7 @@ index 349457edc0..c3b07f9f6b 100644
                          best_cost = c;
                          best = v;
                          moved = true;
-@@ -982,18 +1086,21 @@ impl<'a> FrameCoder<'a> {
+@@ -982,18 +1180,21 @@ impl<'a> FrameCoder<'a> {
          }
          // fractional refinement with SATD on the approximate interpolated planes
          let mut buf = vec![0u16; n * n];
@@ -3416,7 +3751,7 @@ index 349457edc0..c3b07f9f6b 100644
                      bc = c;
                      bq = v;
                  }
-@@ -1012,22 +1119,27 @@ impl<'a> FrameCoder<'a> {
+@@ -1012,22 +1213,27 @@ impl<'a> FrameCoder<'a> {
          let mpm = self.mpm(x, y);
          let mut buf = vec![0u16; n * n];
          let src = &self.src[0][y * self.w + x..];
@@ -3449,7 +3784,7 @@ index 349457edc0..c3b07f9f6b 100644
                      best = (m, c);
                  }
              }
-@@ -1038,8 +1150,7 @@ impl<'a> FrameCoder<'a> {
+@@ -1038,8 +1244,7 @@ impl<'a> FrameCoder<'a> {
                  for m in [center - d, center + d] {
                      if (2..=34).contains(&m) && !tried[m as usize] {
                          tried[m as usize] = true;
@@ -3459,7 +3794,7 @@ index 349457edc0..c3b07f9f6b 100644
                              best = (m as u32, c);
                          }
                      }
-@@ -1092,6 +1203,11 @@ fn scan_idx_for_mode(m: u32) -> u8 {
+@@ -1092,6 +1297,11 @@ fn scan_idx_for_mode(m: u32) -> u8 {
      }
  }
  
@@ -3471,7 +3806,7 @@ index 349457edc0..c3b07f9f6b 100644
  /// Approximate bits of one motion vector difference component.
  fn mvd_bits(v: i32) -> f64 {
      if v == 0 { 1.0 } else { (2 * (32 - (v.unsigned_abs()).leading_zeros()) + 1) as f64 }
-@@ -1184,8 +1300,29 @@ fn last_prefix(v: u32) -> (u32, u32, u32) {
+@@ -1184,8 +1394,29 @@ fn last_prefix(v: u32) -> (u32, u32, u32) {
      }
  }
  
@@ -3502,7 +3837,7 @@ index 349457edc0..c3b07f9f6b 100644
      let (xs, ys) = group;
      let (xp, yp) = pos;
      let (xc, yc) = (xs * 4 + xp, ys * 4 + yp);
-@@ -1236,9 +1373,10 @@ fn significance_context(group: (usize, usize), pos: (usize, usize), log2: u32, p
+@@ -1236,9 +1467,10 @@ fn significance_context(group: (usize, usize), pos: (usize, usize), log2: u32, p
      }
  }
  
@@ -3515,7 +3850,7 @@ index 349457edc0..c3b07f9f6b 100644
      let abs_at = |k: usize| at(sig[k] as usize).unsigned_abs();
      let mut ctx_set = if i == 0 || c > 0 { 0 } else { 2 };
      if *prev_g1 == Some(0) {
-@@ -1303,18 +1441,16 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
+@@ -1303,18 +1535,16 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
      let sb_w = 1usize << log2sb;
      let sb_scan = scan_order(log2sb, scan_idx);
      let pos_scan = &SCAN_4[scan_idx];
@@ -3543,7 +3878,7 @@ index 349457edc0..c3b07f9f6b 100644
      // Callers only code blocks with a nonzero level (coded_block_flag = 1).
      let Some((last_sb, last_pos)) = last else { return };
      let lx = sb_scan[last_sb].0 as u32 * 4 + pos_scan[last_pos].0 as u32;
-@@ -1346,8 +1482,9 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
+@@ -1346,8 +1576,9 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
          let right = if xs + 1 < sb_w { csbf[ys * 8 + xs + 1] } else { 0 };
          let below = if ys + 1 < sb_w { csbf[(ys + 1) * 8 + xs] } else { 0 };
          let mut infer_dc = false;
@@ -3554,7 +3889,7 @@ index 349457edc0..c3b07f9f6b 100644
              let inc = (right | below).min(1) as usize + if c > 0 { 2 } else { 0 };
              s.decision(CODED_SUB_BLOCK + inc, has as u32);
              csbf[ys * 8 + xs] = has as u8;
-@@ -1368,15 +1505,13 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
+@@ -1368,15 +1599,13 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
              15
          };
          let prev_csbf = right + (below << 1);
@@ -3573,7 +3908,7 @@ index 349457edc0..c3b07f9f6b 100644
                  if v {
                      sig[nsig] = p as u8;
                      nsig += 1;
-@@ -1392,22 +1527,32 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
+@@ -1392,22 +1621,32 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
          if nsig == 0 {
              continue;
          }
@@ -3613,7 +3948,7 @@ index 349457edc0..c3b07f9f6b 100644
  }
  
  fn satd4(src: &[u16], ss: usize, pred: &[u16], ps: usize) -> u32 {
-@@ -1435,46 +1580,74 @@ fn satd4(src: &[u16], ss: usize, pred: &[u16], ps: usize) -> u32 {
+@@ -1435,46 +1674,74 @@ fn satd4(src: &[u16], ss: usize, pred: &[u16], ps: usize) -> u32 {
      ((sum + 1) >> 1) as u32
  }
  
@@ -4204,10 +4539,51 @@ index bd98d339c1..004bfd377c 100644
 +    }
 +}
 diff --git a/crates/video/src/hevc/encode/mod.rs b/crates/video/src/hevc/encode/mod.rs
-index bdbc9cdb50..c2bc7c970e 100644
+index bdbc9cdb50..757458bf3c 100644
 --- a/crates/video/src/hevc/encode/mod.rs
 +++ b/crates/video/src/hevc/encode/mod.rs
-@@ -220,7 +220,8 @@ pub struct Encoder {
+@@ -3,7 +3,7 @@
+ //! Main and Main 10 profiles, 4:2:0, one slice per picture: IDR pictures and single-reference P
+ //! pictures (no reordering), 64x64 CTUs with rate-distortion coding-unit decisions (8x8 .. 64x64),
+ //! intra (35 modes, NxN at 8x8), merge / skip and AMVP inter prediction with quarter-sample motion,
+-//! DCT / DST transforms and CABAC. The deblocking filter is on; SAO is not used.
++//! DCT / DST transforms and CABAC, each CTU row in its own substream (wavefront). The deblocking filter is on; SAO is not used.
+ //!
+ //! ```
+ //! use craft_video::hevc::{Encoder, EncoderConfig, Frame};
+@@ -26,8 +26,9 @@ mod params;
+ #[rustfmt::skip]
+ mod tables;
+ mod transform;
++mod wavefront;
+ 
+-use craft_media::bitstream::BitWriter;
++use craft_media::bitstream::{BitWriter, escape_rbsp};
+ use craft_media::{CodecId, CodecParams};
+ use frame::{FrameCoder, SliceKind};
+ use params::{LOG2_MAX_POC_LSB, LOG2_MIN_CB, MAX_MERGE_CAND, SeqParams};
+@@ -209,6 +210,20 @@ impl RateCtl {
+     }
+ }
+ 
++/// num_entry_point_offsets and the sizes of all `substreams` (escaped) but the last (7.3.6.1).
++fn write_entry_points(w: &mut BitWriter, substreams: &[Vec<u8>]) {
++    let sizes = substreams.split_last().map_or(&[][..], |(_, sizes)| sizes);
++    w.write_ue(sizes.len() as u32);
++    let minus1 = |bytes: &Vec<u8>| (bytes.len() as u32).saturating_sub(1);
++    if let Some(most) = sizes.iter().map(minus1).max() {
++        let bits = (32 - most.leading_zeros()).max(1);
++        w.write_ue(bits - 1); // offset_len_minus1
++        for bytes in sizes {
++            w.write_bits(minus1(bytes), bits); // entry_point_offset_minus1
++        }
++    }
++}
++
+ /// HEVC encoder. Pictures come out in input order (no reordering: I and P only).
+ pub struct Encoder {
+     cfg: EncoderConfig,
+@@ -220,7 +235,8 @@ pub struct Encoder {
      /// `pts` of the previous picture.
      last_pts: Option<i64>,
      reference: Option<[Vec<u16>; 3]>,
@@ -4217,7 +4593,7 @@ index bdbc9cdb50..c2bc7c970e 100644
      rc: Option<RateCtl>,
  }
  
-@@ -279,7 +280,7 @@ impl Encoder {
+@@ -279,13 +295,22 @@ impl Encoder {
          };
          let sets = [params::vps(&seq), params::sps(&seq), params::pps()];
          let rc = kbps.map(|k| RateCtl::new(k, &cfg));
@@ -4226,7 +4602,22 @@ index bdbc9cdb50..c2bc7c970e 100644
      }
  
      pub fn config(&self) -> &EncoderConfig {
-@@ -311,7 +312,13 @@ impl Encoder {
+         &self.cfg
+     }
+ 
++    /// The quantiser of the pictures to come, with [`RateControl::ConstantQp`].
++    pub fn set_qp(&mut self, qp: u8) -> Result<(), Error> {
++        if qp > 51 || self.rc.is_some() {
++            return Err(Error::InvalidConfig(format!("QP {qp} cannot be set")));
++        }
++        self.cfg.rate = RateControl::ConstantQp(qp);
++        Ok(())
++    }
++
+     /// VPS, SPS, PPS NAL units (2-byte NAL header, emulation prevention, no start codes or length
+     /// prefixes).
+     pub fn parameter_sets(&self) -> [Vec<u8>; 3] {
+@@ -311,7 +336,13 @@ impl Encoder {
      /// `[Y, Cb, Cr]` with strides `width` and `width / 2`. For tests.
      #[doc(hidden)]
      pub fn last_reconstruction(&self) -> Option<&[Vec<u16>; 3]> {
@@ -4241,7 +4632,46 @@ index bdbc9cdb50..c2bc7c970e 100644
      }
  
      /// Copy the input into coded-size planes, replicating the right / bottom edges.
-@@ -406,13 +413,8 @@ impl Encoder {
+@@ -374,6 +405,10 @@ impl Encoder {
+         let refp = if idr { None } else { self.reference.as_ref() };
+         let mut fc = FrameCoder::new(frame::FrameConfig { bit_depth: bd, width: w, height: h, kind, slice_qp: qp }, &src, refp, me.as_ref());
+ 
++        let substreams: Vec<_> =
++            wavefront::picture(&mut fc, cabac::init_contexts(qp, if idr { 0 } else { 1 })).iter().map(|bytes| escape_rbsp(bytes)).collect();
++        fc.deblock();
++
+         // slice_segment_header() (7.3.6.1)
+         let mut bw = BitWriter::new();
+         bw.write_bits(1, 1); // first_slice_segment_in_pic_flag
+@@ -389,30 +424,26 @@ impl Encoder {
+             bw.write_ue(5 - MAX_MERGE_CAND as u32); // five_minus_max_num_merge_cand
+         }
+         bw.write_se(qp - 26); // slice_qp_delta (init_qp = 26)
++        write_entry_points(&mut bw, &substreams);
+         // byte_alignment()
+         bw.write_bits(1, 1);
+         bw.align_zero();
+-
+-        let ctx = cabac::init_contexts(qp, if idr { 0 } else { 1 });
+-        let mut enc = cabac::CabacEncoder::new(bw, ctx);
+-        fc.encode(&mut enc);
+-        fc.deblock();
+-        let rbsp = enc.finish().finish();
+-        let nal = nal_unit(if idr { NAL_IDR_N_LP } else { NAL_TRAIL_R }, &rbsp);
+-        let mut data = Vec::with_capacity(nal.len() + 4);
+-        data.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+-        data.extend_from_slice(&nal);
++        // (the header and every substream end in a byte that is not zero, so none of them changes
++        // how the next one is escaped)
++        let header = nal_unit(if idr { NAL_IDR_N_LP } else { NAL_TRAIL_R }, &bw.finish());
++        let size = header.len() + substreams.iter().map(Vec::len).sum::<usize>();
++        let mut data = Vec::with_capacity(size + 4);
++        data.extend_from_slice(&(size as u32).to_be_bytes());
++        data.extend_from_slice(&header);
++        for bytes in &substreams {
++            data.extend_from_slice(bytes);
++        }
+ 
          if let Some(rc) = &mut self.rc {
              rc.update(idr, qp, data.len() as f64 * 8.0);
          }
@@ -4256,6 +4686,19 @@ index bdbc9cdb50..c2bc7c970e 100644
          self.reference = Some(rec);
          self.frames += 1;
          self.last_pts = Some(pts);
+diff --git a/crates/video/src/hevc/encode/params.rs b/crates/video/src/hevc/encode/params.rs
+index cfd490f2d3..a393cd8de8 100644
+--- a/crates/video/src/hevc/encode/params.rs
++++ b/crates/video/src/hevc/encode/params.rs
+@@ -226,7 +226,7 @@ pub fn pps() -> Vec<u8> {
+     w.write_bits(0, 1); // weighted_bipred_flag
+     w.write_bits(0, 1); // transquant_bypass_enabled_flag
+     w.write_bits(0, 1); // tiles_enabled_flag
+-    w.write_bits(0, 1); // entropy_coding_sync_enabled_flag
++    w.write_bits(1, 1); // entropy_coding_sync_enabled_flag
+     w.write_bits(0, 1); // pps_loop_filter_across_slices_enabled_flag
+     w.write_bits(1, 1); // deblocking_filter_control_present_flag
+     w.write_bits(0, 1); // deblocking_filter_override_enabled_flag
 diff --git a/crates/video/src/hevc/encode/transform.rs b/crates/video/src/hevc/encode/transform.rs
 index 6f50ee3729..7b6a678bf5 100644
 --- a/crates/video/src/hevc/encode/transform.rs
@@ -4794,15 +5237,98 @@ index 6f50ee3729..7b6a678bf5 100644
      #[test]
      fn round_trip_is_close() {
          for &(n, dst) in &[(4usize, true), (8, false), (32, false)] {
+diff --git a/crates/video/src/hevc/encode/wavefront.rs b/crates/video/src/hevc/encode/wavefront.rs
+new file mode 100644
+index 0000000000..131f14e66d
+--- /dev/null
++++ b/crates/video/src/hevc/encode/wavefront.rs
+@@ -0,0 +1,77 @@
++//! The CTU rows of a picture coded side by side (entropy_coding_sync_enabled_flag): each row starts
++//! from the context states after the second CTU of the row above, and is a substream of its own. A
++//! CTU sees what is coded to its left, above and above to the right, so a row can follow two CTUs
++//! behind the one above it, and the result doesn't depend on the number of threads.
++
++use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
++
++use crate::hevc::encode::cabac::{CabacEncoder, Contexts, Sink};
++use crate::hevc::encode::frame::{FrameCoder, LastLine, Place};
++use crate::par;
++use craft_media::bitstream::BitWriter;
++
++struct Row<'a, 'p> {
++    /// From its first CTU to its last: only the rows in work take memory.
++    coder: Option<FrameCoder<'a>>,
++    /// Where it goes in the picture.
++    place: Option<Place<'p>>,
++    enc: Option<CabacEncoder>,
++    /// The finished substream.
++    bytes: Vec<u8>,
++}
++
++fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
++    m.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++/// Codes `whole`'s picture, one slice whose contexts begin as `init`: its substreams.
++pub fn picture(whole: &mut FrameCoder, init: Contexts) -> Vec<Vec<u8>> {
++    let (rows, cols) = whole.ctbs();
++    let (mut rec, mut blk) = whole.picture();
++    let row = |place| Mutex::new(Row { coder: None, place: Some(place), enc: None, bytes: Vec::new() });
++    let ctu_rows: Vec<_> = whole.places(&mut rec, &mut blk).map(row).collect();
++    let last_lines: Vec<OnceLock<LastLine>> = (0..rows * cols).map(|_| OnceLock::new()).collect();
++    // The contexts after the second CTU of each row (none in a picture one CTU wide).
++    let second: Vec<OnceLock<Contexts>> = (0..rows).map(|_| OnceLock::new()).collect();
++    let ctu = |r: usize, c: usize| {
++        // (never contended: a row's CTUs wait for each other)
++        let mut row = lock(&ctu_rows[r]);
++        let Row { coder: held, place, enc, bytes } = &mut *row;
++        let mut coder = held.take().unwrap_or_else(|| whole.row(r));
++        if r > 0 {
++            for c in if c == 0 { 0 } else { c + 1 }..(c + 2).min(cols) {
++                if let Some(line) = last_lines[(r - 1) * cols + c].get() {
++                    coder.set_above(c, line);
++                }
++            }
++        }
++        let mut e = enc.take().unwrap_or_else(|| {
++            let above = r.checked_sub(1).and_then(|r| second[r].get());
++            CabacEncoder::new(BitWriter::new(), above.copied().unwrap_or(init))
++        });
++        coder.code_ctu(c, &mut e);
++        if c == 1 {
++            second[r].get_or_init(|| e.ctx);
++        }
++        if r + 1 < rows {
++            last_lines[r * cols + c].get_or_init(|| coder.last_line(c));
++        }
++        let last = c + 1 == cols;
++        e.terminate((last && r + 1 == rows) as u32); // end_of_slice_segment_flag
++        if !last {
++            (*enc, *held) = (Some(e), Some(coder));
++            return;
++        }
++        if r + 1 < rows {
++            e.terminate(1); // end_of_subset_one_bit
++        }
++        *bytes = e.finish().finish();
++        if let Some(place) = place.take() {
++            coder.put(place);
++        }
++    };
++    par::wave(rows, cols, true, ctu, |_| ());
++    let substreams = ctu_rows.into_iter().map(|row| row.into_inner().unwrap_or_else(PoisonError::into_inner).bytes).collect();
++    whole.set_picture(rec, blk);
++    substreams
++}
 diff --git a/crates/video/src/lib.rs b/crates/video/src/lib.rs
-index 50f4fcdcda..50ffee5e29 100644
+index 50f4fcdcda..1ac023da6e 100644
 --- a/crates/video/src/lib.rs
 +++ b/crates/video/src/lib.rs
 @@ -41,6 +41,8 @@
  pub mod budget;
  mod error;
  pub mod frame;
-+#[cfg(any(feature = "vp9-encode", feature = "av1-encode"))]
++#[cfg(any(feature = "hevc-encode", feature = "vp9-encode", feature = "av1-encode"))]
 +mod par;
  
  pub use error::VideoError;
@@ -6491,3 +7017,107 @@ index 20996d60b5..8b23016763 100644
      #[test]
      fn forward_transforms_invert_the_decoder() {
          for ty in 0..4u8 {
+diff --git a/crates/video/tests/it/hevc/main.rs b/crates/video/tests/it/hevc/main.rs
+index 499b989865..e9dd2cf1ca 100644
+--- a/crates/video/tests/it/hevc/main.rs
++++ b/crates/video/tests/it/hevc/main.rs
+@@ -2,7 +2,75 @@
+ 
+ use std::process::Command;
+ 
+-use craft_video::hevc::{Encoder, EncoderConfig, Frame};
++use craft_video::hevc::{Encoder, EncoderConfig, Frame, RateControl};
++
++fn annexb(nals: &[Vec<u8>]) -> Vec<u8> {
++    nals.iter().flat_map(|nal| [&[0, 0, 0, 1], &nal[..]].concat()).collect()
++}
++
++/// The NAL units of a packet, which have their lengths before them.
++fn nals(mut data: &[u8]) -> Vec<Vec<u8>> {
++    let mut nals = Vec::new();
++    while let Some((len, tail)) = data.split_first_chunk::<4>() {
++        let (nal, tail) = tail.split_at(u32::from_be_bytes(*len) as usize);
++        nals.push(nal.to_vec());
++        data = tail;
++    }
++    nals
++}
++
++/// Moving shapes and noise: 4:2:0 planes one after the other.
++fn picture(w: usize, h: usize, t: usize) -> Vec<u16> {
++    let noise = |i: usize| (i as u32).wrapping_mul(0x9e37_79b9).rotate_left(11).wrapping_mul(0x85eb_ca6b) >> 28;
++    let sample = |x: usize, y: usize| (((x + 3 * t) / 9 * 31 + (y + t) / 13 * 57) % 200) as u16 + noise((x + 3 * t) * 991 + y + t) as u16;
++    let plane = |w: usize, h: usize| (0..w * h).map(move |i| sample(i % w, i / w));
++    plane(w, h).chain(plane(w / 2, h / 2)).chain(plane(w / 2, h / 2)).collect()
++}
++
++/// The stream of `frames`, and all the encoder's reconstructions.
++fn encode(w: usize, h: usize, frames: &[Vec<u16>]) -> (Vec<u8>, Vec<u8>) {
++    let mut cfg = EncoderConfig::new(w as u32, h as u32, 30, 1);
++    cfg.rate = RateControl::ConstantQp(24);
++    let mut enc = Encoder::new(cfg).unwrap();
++    let (mut stream, mut shown) = (annexb(&enc.parameter_sets()), Vec::new());
++    for frame in frames {
++        let (y, c) = frame.split_at(w * h);
++        let (u, v) = c.split_at(w * h / 4);
++        let packet = enc.encode(&Frame { y, u, v, y_stride: w, uv_stride: w / 2 }).unwrap();
++        stream.extend(annexb(&nals(&packet.data)));
++        shown.extend(enc.last_reconstruction().unwrap().iter().flatten().map(|&v| v as u8));
++    }
++    (stream, shown)
++}
++
++/// ffmpeg finds the rows of CTUs by the slice header's entry points, and decodes what the encoder
++/// holds. The sizes are one, two and more CTUs wide, whole and in part, and one row high.
++#[test]
++fn ctu_rows_decode_as_reconstructed() {
++    let Some(ffmpeg) = craft_media_testkit::ffmpeg() else { return };
++    for (w, h) in [(64usize, 200usize), (128, 136), (72, 192), (330, 270), (200, 48)] {
++        let frames: Vec<_> = (0..3).map(|t| picture(w, h, t)).collect();
++        let (stream, shown) = encode(w, h, &frames);
++        let path = craft_media_testkit::fixture_subdir("hevc").join(format!("rows-{}-{w}x{h}.hevc", std::process::id()));
++        std::fs::write(&path, stream).unwrap();
++        let mut decode = Command::new(&ffmpeg);
++        decode.args(["-v", "error", "-xerror", "-threads", "4", "-thread_type", "slice", "-i"]).arg(&path);
++        let out = decode.args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-"]).output().unwrap();
++        let _ = std::fs::remove_file(&path);
++        assert!(out.status.success() && out.stderr.is_empty(), "{w}x{h}: {}", String::from_utf8_lossy(&out.stderr));
++        assert!(out.stdout == shown, "{w}x{h} decodes to something else");
++    }
++}
++
++/// The same bytes on any number of threads.
++#[cfg(feature = "threads")]
++#[test]
++fn ctu_rows_do_not_depend_on_the_threads() {
++    let (w, h) = (330, 270);
++    let frames: Vec<_> = (0..3).map(|t| picture(w, h, t)).collect();
++    let on = |threads: usize| rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| encode(w, h, &frames));
++    assert!(on(1) == on(4));
++}
+ 
+ /// The VUI carries the configured colour description, and BT.709 when none is set.
+ #[test]
+@@ -16,20 +84,9 @@ fn colour_description_reaches_the_vui() {
+             (cfg.colour_primaries, cfg.transfer_characteristics, cfg.matrix_coeffs) = (p, t, m);
+         }
+         let mut enc = Encoder::new(cfg).unwrap();
+-        // Annex B: the parameter sets, then the picture's length-prefixed NAL units.
+-        let mut stream = Vec::new();
+-        for set in enc.parameter_sets() {
+-            stream.extend_from_slice(&[0, 0, 0, 1]);
+-            stream.extend_from_slice(&set);
+-        }
++        let mut stream = annexb(&enc.parameter_sets());
+         let packet = enc.encode(&Frame { y: &y, u: &c, v: &c, y_stride: w, uv_stride: w / 2 }).unwrap();
+-        let mut rest = packet.data.as_slice();
+-        while let Some((len, tail)) = rest.split_first_chunk::<4>() {
+-            let (nal, tail) = tail.split_at(u32::from_be_bytes(*len) as usize);
+-            stream.extend_from_slice(&[0, 0, 0, 1]);
+-            stream.extend_from_slice(nal);
+-            rest = tail;
+-        }
++        stream.extend(annexb(&nals(&packet.data)));
+         let path = craft_media_testkit::fixture_subdir("hevc").join(format!("colour-{}-{}.hevc", std::process::id(), codes.is_some()));
+         std::fs::write(&path, stream).unwrap();
+         let out = Command::new(&ffprobe).args(["-v", "error", "-show_streams", "-of", "flat"]).arg(&path).output().unwrap();
