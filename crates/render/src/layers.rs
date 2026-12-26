@@ -1467,6 +1467,12 @@ impl<'a> Renderer<'a> {
         if self.active_accel().is_some() || fx.any_prop(&mut |p| p.has_expression()) {
             return None;
         }
+        // A different starting point for a running box sum can move the
+        // result across a hard edge threshold. Keep those mixed stacks whole.
+        let edge_sensitive = fx.groups().any(|g| {
+            let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { return false };
+            g.enabled && matches!(effect.as_str(), "ec.blur.smart" | "ec.blur.bilateral")
+        });
         // Each effect reads what the one before it made. Noise needs the
         // canvas coordinates even though it reads no neighbouring pixels.
         let mut noise = false;
@@ -1480,7 +1486,11 @@ impl<'a> Renderer<'a> {
                 noise = true;
                 return Some(reach);
             }
-            let [x, y] = effectcraft_effects::blur_reach_xy(effect, &params, self.opts.scale)?;
+            let [x, y] = if edge_sensitive {
+                [effectcraft_effects::edge_blur_reach(effect, &params, self.opts.scale)?; 2]
+            } else {
+                effectcraft_effects::blur_reach_xy(effect, &params, self.opts.scale)?
+            };
             Some([reach[0].checked_add(x)?, reach[1].checked_add(y)?])
         })?;
         // Do not introduce a different running-sum start into a formerly
