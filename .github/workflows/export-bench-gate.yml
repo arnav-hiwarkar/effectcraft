@@ -1,0 +1,139 @@
+name: Export regression gate
+on:
+  push:
+    branches: [10wh/astra20b-process-ci-bench-gate]
+  workflow_call:
+    inputs:
+      base_sha:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      base_sha:
+        description: Full fork commit to compare against
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  BASE_SHA: ${{ inputs.base_sha || 'a7e813c8e87c8aa0e01f90034e86f9f78b7de3ec' }}
+  GENERATOR: 486c019cdd8cf24e9835091876913c64e688c9b6
+  CENSUS: b37afe02cf29146e8a8a12b7387a45f8f9a58d0e
+  BENCH: ${{ github.workspace }}/dist
+  PYTHONPATH: ${{ github.workspace }}/census/bench:${{ github.workspace }}/tools/bench
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  controls:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: bench
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: tools
+          ref: ${{ env.GENERATOR }}
+          sparse-checkout: bench
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: census
+          ref: ${{ env.CENSUS }}
+          sparse-checkout: bench
+          persist-credentials: false
+      - name: Require a specific HOLD for the masked 4K slowdown and a clean control PASS
+        run: |
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git -C tools rev-parse HEAD)" = "$GENERATOR"
+          test "$(git -C census rev-parse HEAD)" = "$CENSUS"
+          python3 bench/test_ci_gate.py -v
+      - uses: actions/upload-artifact@v4
+        with:
+          name: harness-${{ github.run_attempt }}
+          path: |
+            bench/*.py
+            census/bench/*.py
+            tools/bench/*.py
+          if-no-files-found: error
+
+  build:
+    needs: controls
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [base, head]
+    env:
+      SIDE: ${{ matrix.side }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.side == 'base' && env.BASE_SHA || github.sha }}
+          persist-credentials: false
+      - name: Record build inputs and isolate the standalone software helper
+        run: |
+          mkdir dist
+          git rev-parse HEAD > "dist/$SIDE.rev"
+          echo "$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT" > "dist/$SIDE.run"
+          rustc -vV > "dist/$SIDE.rustc"
+          # Earlier fork revisions used a glob that leaves a nested workspace root.
+          sed -i 's|^exclude = \["helpers/\*"\]$|exclude = ["helpers"]|' Cargo.toml
+          git diff -- Cargo.toml | tee "dist/$SIDE.manifest.diff"
+          cargo metadata --locked --no-deps --format-version 1 > /dev/null
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libasound2-dev
+      - name: Build the locked CLI with its default features
+        run: |
+          cargo build --release --locked -p effectcraft-cli
+          cp target/release/effectcraft-cli "dist/$SIDE"
+          sha256sum "dist/$SIDE" > "dist/$SIDE.sha256"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cli-${{ matrix.side }}-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+
+  measure:
+    needs: [controls, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      RAYON_NUM_THREADS: '4'
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: harness-${{ github.run_attempt }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cli-*-${{ github.run_attempt }}
+          merge-multiple: true
+          path: dist/
+      - name: Verify both builds and run all fresh-process pairs on one runner
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy ffmpeg time libfontconfig1 libasound2t64
+          sha256sum -c dist/base.sha256 dist/head.sha256
+          cmp dist/base.rustc dist/head.rustc
+          chmod +x dist/base dist/head
+          ln -s base dist/cli-base
+          ln -s head dist/cli-repeat
+          lscpu > dist/cpu.txt
+          ffmpeg -version > dist/decoder.txt
+          python3 -u bench/ci_gate.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: export-report-${{ github.run_attempt }}
+          path: |
+            report/
+            dist/*.*
+          if-no-files-found: error
