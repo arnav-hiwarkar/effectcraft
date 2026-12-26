@@ -2021,8 +2021,7 @@ impl<'a> Renderer<'a> {
                 });
                 if let (Some(a), Some(b)) = (&a, &b) {
                     let img = blend_frames(mode, a, b, w as f32);
-                    let _kept = self.keep(key, Arc::new(Buf { img: img.clone(), offset: [0.0; 2], scale: 1.0 }), &files);
-                    return Some(Arc::new(img));
+                    return Some(self.retain_blend(key, img, &files));
                 }
                 // Preview can use either neighbour, but never cache it as a complete blend, nor
                 // anything made from it (the layer's input, its buffers, a nested comp's): a
@@ -2035,6 +2034,16 @@ impl<'a> Renderer<'a> {
             }
         }
         self.read(|| self.footage.frame_with(item, f, t, size, float)).map(|img| cineon_frame(img, f))
+    }
+
+    /// Offer the original pixels to the cache. Take them back when storage
+    /// was refused or another worker won the race. In that race the current
+    /// render still uses its own pixels, with the usual combined read log.
+    pub(crate) fn retain_blend(&self, key: Option<u64>, img: Image, files: &Arc<ReadFiles>) -> Arc<Image> {
+        let Some(key) = key else { return Arc::new(img) };
+        let own = Arc::new(Buf { img, offset: [0.0; 2], scale: 1.0 });
+        drop(self.keep(Some(key), own.clone(), files));
+        Arc::new(Arc::unwrap_or_clone(own).img)
     }
 
     /// Is footage layer `layer` read in part ([`Renderer::footage_rows`]).
@@ -2117,10 +2126,9 @@ impl<'a> Renderer<'a> {
         // A later render (a strict one too) must retry every sample omitted from a preview: not
         // kept here, nor in the buffers made from it.
         if complete {
-            let _kept = self.keep(key, Arc::new(Buf { img: img.clone(), offset: [0.0; 2], scale: 1.0 }), &files);
-        } else {
-            self.note_partial();
+            return Some(self.retain_blend(key, img, &files));
         }
+        self.note_partial();
         Some(Arc::new(img))
     }
 

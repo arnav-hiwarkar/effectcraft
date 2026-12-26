@@ -30,6 +30,33 @@ fn frame_mix_weights_for_24_to_30_conform() {
 }
 
 #[test]
+fn rejected_blends_keep_their_allocation_and_races_keep_their_pixels() {
+    use crate::{LayerCache, NoFootage};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let project = Project::default();
+    let cache = LayerCache::new(1 << 20);
+    let gate = Arc::new(AtomicBool::new(true));
+    cache.set_gate(Some(gate.clone()));
+    let mut renderer = Renderer::new(&project, &NoFootage, RenderOpts::default());
+    renderer.cache = Some(&cache);
+    let files = Arc::default();
+    let offer = |v| {
+        let img = Image::filled(13, 7, [v; 4]);
+        let before = img.data.as_ptr();
+        let returned = renderer.retain_blend(Some(17), img, &files);
+        assert_eq!(returned.get(0, 0), [v; 4]);
+        returned.data.as_ptr() == before
+    };
+    assert!(offer(0.1), "readback gate refused storage");
+    assert!(!cache.holds(17));
+    gate.store(false, Ordering::Relaxed);
+    assert!(!offer(0.2), "the cache and caller now need independent pixels");
+    assert!(offer(0.3), "another producer already supplied the cache");
+    assert_eq!(renderer.cached(Some(17)).unwrap().0.img.get(0, 0), [0.2; 4]);
+}
+
+#[test]
 fn field_interpretation_follows_interpolation_in_premultiplied_space() {
     use crate::frames::{field_with, interpretation};
     use effectcraft_color::ColorSpace;
