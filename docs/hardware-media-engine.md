@@ -27,8 +27,8 @@ software fallback only.
 
 The application submits the same immutable 8-bit planes used by the frame pipeline.
 A held frame still receives a separate timestamp and submission. One serial encoder handles
-the full movie. An explicit H.264 or HEVC request bypasses disk packet storage for the entire
-export, including fallback. No external packet can seed a software export. The software
+the full movie. By default, an external encoder request bypasses disk packet storage for
+the entire export, including fallback. No external packet can seed a software export. The software
 exporter keeps its continuous rate history. The host handles AAC, MP4 presentation edits,
 drain and publication through the existing staged replacement path. Once submission starts,
 a failure stops the movie. Cancellation never retries in software.
@@ -39,6 +39,21 @@ It does not reconstruct slices or prove fidelity. A coarse quality readback, uns
 header, unexpected packet order, parameter drift, missing frames or a changed color
 description disqualifies a run. See [the comparison procedure](vt-rate.md) for the
 historical quality deficit and the unperformed equal-size screen.
+
+## Repeated software fallback
+
+Set `EFFECTCRAFT_FALLBACK_HISTORY=1` before creating a native helper exporter to opt in.
+The exporter still negotiates the requested session on every job. Only an open refusal
+before rendering can enable the existing software video cache. A provider that opens
+successfully cannot read or populate it, even if the first frame fails locally before
+dispatch. Cancellation and uncertain writes never trigger cache replay.
+
+This applies to strict file exports with a configured disk cache, H.264 or bitrate-controlled
+HEVC or AV1. Even groups, staged timelines, deferred readbacks and per-frame logs stay out.
+A complete, matching built-in video history can skip rendering and encoding on a repeat.
+The host still handles audio, track setup and staged publication. A miss encodes the entire
+video in software. The receipt retains the refusal and reports a complete cache hit separately
+from encoder throughput. Warm and cold wall time remain unmeasured.
 
 ## Standalone fleet policy
 

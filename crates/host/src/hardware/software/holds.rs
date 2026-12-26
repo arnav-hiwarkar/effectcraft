@@ -26,6 +26,14 @@ fn frame([y, u, v]: [&[u8]; 3]) -> I420 {
     I420 { pts: 0, y: y.to_vec(), u: u.to_vec(), v: v.to_vec() }
 }
 
+fn submit_frame(stream: &mut Stream, [y, u, v]: [&[u8]; 3], limits: Limits<'_>) -> Result<(), Failure> {
+    stream.submit(limits, |frame| {
+        y.clone_into(&mut frame.y);
+        u.clone_into(&mut frame.u);
+        v.clone_into(&mut frame.v);
+    })
+}
+
 fn invalid(why: &'static str) -> Failure {
     Failure::Io(io::Error::new(io::ErrorKind::InvalidData, why))
 }
@@ -53,7 +61,7 @@ impl Session {
             *self = Self::pipe(tail, held.program.clone(), held.pin, held.next, held.reused).map_err(Failure::Io)?;
         }
         let Self::Pipe { stream, .. } = self else { return Err(invalid("missing HEVC tail session")) };
-        stream.submit(frame(input), limits)
+        submit_frame(stream, input, limits)
     }
 
     pub(super) fn drain(&mut self, finish: Option<Limits<'_>>) -> Result<Vec<Packet>, Failure> {
@@ -100,7 +108,7 @@ impl Holds {
     fn encode_one(&self, input: [&[u8]; 3], limits: Limits<'_>) -> Result<Vec<u8>, Failure> {
         let one = Request { frames: 1, ..self.request };
         let mut stream = Stream::start(one, self.program.clone(), self.pin).map_err(Failure::Io)?;
-        stream.submit(frame(input), limits)?;
+        submit_frame(&mut stream, input, limits)?;
         let mut packets = stream.finish(limits)?;
         let packet = packets.pop().filter(|p| p.picture == Picture::HevcIdr && p.index == 0 && packets.is_empty());
         let packet = packet.ok_or_else(|| invalid("expected one independent HEVC picture"))?;

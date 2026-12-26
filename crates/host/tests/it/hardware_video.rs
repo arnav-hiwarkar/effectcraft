@@ -535,6 +535,44 @@ fn a_helper_neither_seeds_nor_consumes_software_packets() {
 }
 
 #[test]
+fn only_a_declined_open_can_reuse_a_complete_software_history() {
+    alone("only_a_declined_open_can_reuse_a_complete_software_history", None, || {
+        let (dir, path) = earlier();
+        let cache = DiskCache::open(dir.path().join("cache"), 1 << 26).unwrap();
+        let (mut project, comp) = project();
+        let om = module(OutputFormat::H264);
+        let run = |project: &Project, scenario: &'static str, enabled: bool| {
+            let mut provider = helper(scenario);
+            provider.fallback_history = enabled;
+            let exporter = HardwareExporter::new(provider);
+            let result = export_with_cache(&exporter, &om, &path, None, &mut |_| true, (project, comp), Some(&cache)).unwrap();
+            cache.flush();
+            result.timing.unwrap()
+        };
+
+        let cold = run(&project, "refuses", true);
+        assert_eq!(cold.reused_frames, 0);
+        let movie = std::fs::read(&path).unwrap();
+        assert!(movie == software(&om, dir.path()));
+        assert_eq!(run(&project, "refuses", false).reused_frames, 0);
+        let warm = run(&project, "refuses", true);
+        assert_eq!(warm.reused_frames, FRAMES);
+        assert!(warm.encoder.contains("all encoder sessions are in use") && warm.encoder.contains("cached software video"), "{}", warm.encoder);
+        assert!(std::fs::read(&path).unwrap() == movie);
+
+        // The helper recovered. Its distinctive samples must win even over a complete hit.
+        assert_eq!(run(&project, "filler", true).reused_frames, 0);
+        assert!(std::fs::read(&path).unwrap().windows(FILLER.len()).any(|w| w == FILLER));
+        assert_eq!(run(&project, "refuses", true).reused_frames, FRAMES);
+        assert!(std::fs::read(&path).unwrap() == movie);
+
+        project.comp_mut(comp).unwrap().background = [0.7, 0.3, 0.2];
+        assert_eq!(run(&project, "refuses", true).reused_frames, 0);
+        assert!(std::fs::read(&path).unwrap() != movie);
+    });
+}
+
+#[test]
 fn incompatible_module_never_starts_the_helper() {
     let (dir, path) = earlier();
     let exporter = HardwareExporter::new(VideoHelperEncoder::new(|| panic!("incompatible request reached the helper")));

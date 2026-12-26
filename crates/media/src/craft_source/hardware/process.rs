@@ -37,8 +37,8 @@ impl Drop for Permit {
 
 pub(super) struct Install {
     executable: File,
-    api: &'static str,
-    pub(super) prefetch: bool,
+    pub(super) api: &'static str,
+    pub(super) pool: bool,
     #[cfg(target_os = "linux")]
     device: String,
     #[cfg(any(target_os = "macos", windows))]
@@ -85,8 +85,14 @@ fn windows_executable(path: &std::path::Path) -> io::Result<File> {
 }
 
 impl Install {
+    // VideoToolbox retains its larger synchronous forward windows. Reusing
+    // verified host planes there needs neither a worker nor extra surfaces.
+    pub(super) fn prefetch(&self) -> bool {
+        self.pool && !cfg!(target_os = "macos")
+    }
+
     pub(super) fn load() -> io::Result<Self> {
-        let prefetch = !cfg!(target_os = "macos") && env::var("EFFECTCRAFT_HW_PREFETCH").as_deref() == Ok("1");
+        let pool = env::var("EFFECTCRAFT_HW_PREFETCH").as_deref() == Ok("1");
         #[cfg(windows)]
         let api = match env::var("EFFECTCRAFT_HW_DECODE").as_deref() {
             Ok("d3d11va") => "d3d11va",
@@ -139,7 +145,7 @@ impl Install {
         Ok(Self {
             executable,
             api,
-            prefetch,
+            pool,
             #[cfg(target_os = "linux")]
             device,
             #[cfg(any(target_os = "macos", windows))]
@@ -193,7 +199,7 @@ impl Install {
         cmd.args(["-hwaccel", self.api, "-hwaccel_output_format", "videotoolbox_vld"]);
         #[cfg(windows)]
         cmd.args(["-hwaccel", self.api, "-hwaccel_output_format", "d3d11"]);
-        if self.prefetch && extra_surfaces(batch) != 0 {
+        if self.prefetch() && extra_surfaces(batch) != 0 {
             cmd.arg("-extra_hw_frames").arg(extra_surfaces(batch).to_string());
         }
         cmd.args(["-threads:v", "1", "-err_detect", "explode", "-c:v", codec, "-protocol_whitelist", "pipe", "-f", "mov", "-i", "pipe:0"]);

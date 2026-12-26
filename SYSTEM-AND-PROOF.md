@@ -2,6 +2,17 @@
 
 This branch combines work for evaluation. Fork CI and the export regression workflow report on specific revisions. Match their head SHAs to the build before interpreting any result. The performance goals remain 10× for first exports, 50× for unchanged and revised exports, and half the peak resident memory. Measure all three separately.
 
+## Trying the engine
+
+Set `EFFECTCRAFT_TESSERA=1` for a native export to enable the [exact reuse paths](docs/tessera/switch.md).
+Use a fresh disk cache for each cold comparison. For constant quality HEVC, AV1 or VP9,
+try an animation repeated at whole closed-group boundaries, then repeat the comparison
+with a one-frame shift and continuously changing footage. Look for `repeated groups planned`
+and `loaded` in the encoder label. A high hit count alone cannot establish a wall-time win.
+To isolate this path, use only `EFFECTCRAFT_TESSERA_REPEATS=1`. Bitrate histories, H.264,
+ProRes and unkeyable scenes provide negative controls. Measure quality, size, audio sync,
+frame count, seekability, decode time and peak memory independently.
+
 ## Verifying a revision
 
 Run the fork CI workflow on `10wh/all`. A push to that branch also starts
