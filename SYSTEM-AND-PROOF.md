@@ -1,6 +1,14 @@
-# Export development snapshot
+# TESSERA export development snapshot
 
 This branch combines work for evaluation. No build, throughput, quality or peak-memory result is available for the combination. The performance goals remain 10× for first exports, 50× for unchanged and revised exports, and half the peak resident memory. Measure all three separately.
+
+## Development integration
+
+The fork branch `10wh/all` carries development source. The 26 December baseline for this wave is `cf5ad2510`. Earlier measurements in EXPORT-EVIDENCE.md and EXPORT-HOURLY.md belong to the revisions identified there. This wave has no build, test, speed or memory evidence.
+
+The [immutable output plan](docs/tessera/plan.md) now drives real writer selection and progress for the existing entry points. Rust callers can use `effectcraft_export::plan::ExportPlan::compile(&job)` to inspect the requested and coded geometry, render and storage depth, rate, span and field sample at an index. Call `plan.require(requirements)?` before submitting that job to refuse codec rounding, missing continuous alpha or insufficient stored bits when the caller explicitly requires them. These are output constraints. An encoder or hardware provider can still decline the request at open.
+
+The planner is deliberately split by when each fact becomes available. The timeline resolves first. The stream planner derives ordered groups from codec configuration and content keys. Cache entries must validate on read. Each miss can still use cached composition work, partial conversion or the full renderer. The muxer owns final track timing, and a successful writer still has to publish. Direct source-file packet copying, a universal zero-copy hardware bridge, a unified preview cache and a provider-independent quality guarantee remain open.
 
 ## Running the development paths
 

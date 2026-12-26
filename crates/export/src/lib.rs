@@ -45,6 +45,7 @@ mod hevc_av1;
 mod kept;
 mod out;
 mod pipeline;
+pub mod plan;
 mod prior;
 mod reuse;
 #[doc(hidden)]
@@ -407,22 +408,22 @@ impl Drop for RemoveOutputs<'_, '_> {
 }
 
 async fn export_with(cx: &Cx<'_>, progress: &mut dyn FnMut(&Progress) -> bool, t0: Instant) -> Result<Report> {
+    use plan::{ExportPlan, Writer};
+
     let comp = cx.comp().ok_or(ExportError::NoComp)?;
-    let total = cx.settings.frame_count(comp);
+    let plan = ExportPlan::resolve(comp, cx.settings, cx.output, cx.project.settings.bit_depth);
+    let total = plan.frames();
     let mut st = State { t0, total, done: 0, progress, vector_failure: &cx.vector_failure };
     st.advance(0)?;
-    let (w, h) = output_size(comp, cx.settings, cx.output);
+    let (w, h) = plan.coded_size();
     hardware::note_format(cx);
-    let mut report = match cx.output.format {
-        OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::ProRes | OutputFormat::Uncompressed => {
-            encode::movie(cx, comp, w, h, &mut st).await?
-        }
-        OutputFormat::Gif => gif_export(cx, comp, w, h, &mut st).await?,
-        OutputFormat::WebM => webm::webm(cx, comp, w, h, &mut st).await?,
-        OutputFormat::Wav => webm::audio_file(cx, comp, false, &mut st)?,
-        OutputFormat::Aiff => webm::audio_file(cx, comp, true, &mut st)?,
-        f if f.is_sequence() => sequence(cx, comp, w, h, &mut st).await?,
-        f => return Err(ExportError::Unsupported(f.label().into())),
+    let mut report = match plan.writer() {
+        Writer::IsoMovie => encode::movie(cx, comp, w, h, &mut st).await?,
+        Writer::Gif => gif_export(cx, comp, w, h, &mut st).await?,
+        Writer::WebM => webm::webm(cx, comp, w, h, &mut st).await?,
+        Writer::Wav => webm::audio_file(cx, comp, false, &mut st)?,
+        Writer::Aiff => webm::audio_file(cx, comp, true, &mut st)?,
+        Writer::Sequence => sequence(cx, comp, w, h, &mut st).await?,
     };
     report.seconds = t0.elapsed().as_secs_f64();
     report.frames = total;
