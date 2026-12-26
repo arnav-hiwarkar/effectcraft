@@ -312,10 +312,14 @@ impl Image {
     }
 
     fn bicubic_checked(&self, (x, wx): (i64, [f32; 4]), (y, wy): (i64, [f32; 4])) -> Px {
+        Self::bicubic_read(wx, wy, |i, j| self.get(x + i as i64, y + j as i64))
+    }
+
+    fn bicubic_read(wx: [f32; 4], wy: [f32; 4], read: impl Fn(usize, usize) -> Px) -> Px {
         let mut o = [0.0f32; 4];
         for j in 0..4 {
             for i in 0..4 {
-                let p = self.get(x + i as i64, y + j as i64);
+                let p = read(i, j);
                 let k = wx[i] * wy[j];
                 for c in 0..4 {
                     o[c] += p[c] * k;
@@ -323,6 +327,67 @@ impl Image {
             }
         }
         Self::normalize_bicubic(o)
+    }
+
+    #[inline]
+    fn bicubic_inside(&self, (x, wx): (i64, [f32; 4]), (y, wy): (i64, [f32; 4])) -> Px {
+        // Read contiguous rows but keep the scalar sampler's tap order.
+        // A separable pass would round the intermediate sums differently.
+        let mut o = [0.0; 4];
+        for (j, weight) in wy.iter().enumerate() {
+            let start = (y as usize + j) * self.width as usize + x as usize;
+            let row = &self.data[start..start + 4];
+            for i in 0..4 {
+                let k = wx[i] * weight;
+                for c in 0..4 {
+                    o[c] += row[i][c] * k;
+                }
+            }
+        }
+        Self::normalize_bicubic(o)
+    }
+
+    /// Sample a bicubic resize of a virtual crop. Coordinates and weights
+    /// belong to the cropped image. A tap must lie inside both the crop and
+    /// the original image to contribute, including when the crop adds padding.
+    /// The caller handles large reductions requiring a prefilter.
+    pub fn bicubic_crop_sampler(
+        &self,
+        (left, top): (i32, i32),
+        (cw, ch): (u32, u32),
+        (w, h): (u32, u32),
+    ) -> Option<impl Fn(usize, usize) -> Px + Sync + '_> {
+        if [cw, ch, w, h].contains(&0) || self.data.len() != (self.width as usize).checked_mul(self.height as usize)? {
+            return None;
+        }
+        let axis = |src: u32, dst: u32, origin: i64| {
+            let scale = src as f64 / dst as f64;
+            let mut taps = Vec::new();
+            taps.try_reserve_exact(dst as usize).ok()?;
+            for i in 0..dst {
+                let (start, weights) = Self::cubic_taps(((i as f64 + 0.5) * scale).clamp(0.5, src as f64 - 0.5));
+                taps.push((start + origin, weights));
+            }
+            Some(taps)
+        };
+        let (l, t) = (i64::from(left), i64::from(top));
+        let columns = axis(cw, w, l)?;
+        let rows = axis(ch, h, t)?;
+        let xs = l.max(0)..(l + i64::from(cw)).min(i64::from(self.width));
+        let ys = t.max(0)..(t + i64::from(ch)).min(i64::from(self.height));
+        Some(move |col: usize, row: usize| {
+            let (Some(&(x, wx)), Some(&(y, wy))) = (columns.get(col), rows.get(row)) else { return [0.0; 4] };
+            let mut p = if x >= xs.start && x + 4 <= xs.end && y >= ys.start && y + 4 <= ys.end {
+                self.bicubic_inside((x, wx), (y, wy))
+            } else {
+                Self::bicubic_read(wx, wy, |i, j| {
+                    let (sx, sy) = (x + i as i64, y + j as i64);
+                    if xs.contains(&sx) && ys.contains(&sy) { self.data[self.idx(sx as u32, sy as u32)] } else { [0.0; 4] }
+                })
+            };
+            p[3] = p[3].min(1.0);
+            p
+        })
     }
 
     /// Bicubic resize with sample centres clamped to the image and transparent
@@ -340,20 +405,7 @@ impl Image {
         for ((y, wy), line) in axis(self.height, h).zip(out.data.chunks_exact_mut(w as usize)) {
             for (&(x, wx), pixel) in columns.iter().zip(line) {
                 let mut p = if x >= 0 && x + 4 <= self.width as i64 && y >= 0 && y + 4 <= self.height as i64 {
-                    // Read contiguous rows but keep the scalar sampler's tap order.
-                    // A separable pass would round the intermediate sums differently.
-                    let mut o = [0.0; 4];
-                    for (j, weight) in wy.iter().enumerate() {
-                        let start = (y as usize + j) * self.width as usize + x as usize;
-                        let row = &self.data[start..start + 4];
-                        for i in 0..4 {
-                            let k = wx[i] * weight;
-                            for c in 0..4 {
-                                o[c] += row[i][c] * k;
-                            }
-                        }
-                    }
-                    Self::normalize_bicubic(o)
+                    self.bicubic_inside((x, wx), (y, wy))
                 } else {
                     self.bicubic_checked((x, wx), (y, wy))
                 };
@@ -581,6 +633,34 @@ impl Image {
             *dst = blend_pixel(mode, *dst, sp, n);
         }
     }
+    /// The rectangle `[x0, y0, x1, y1]` outside which every channel of this image is zero (NaN is not). An
+    /// opaque picture is known by its edges.
+    pub fn drawn_rect(&self) -> [u32; 4] {
+        Self::drawn_rows(self.width, &self.data, |p| p.iter().any(|v| *v != 0.0))
+    }
+
+    /// The same support as [`Image::drawn_rect`] before expanding RGBA8.
+    /// Include nonzero RGB even when the alpha byte is zero.
+    pub fn drawn_rect_u8(width: u32, pixels: &[[u8; 4]]) -> [u32; 4] {
+        Self::drawn_rows(width, pixels, |p| *p != [0; 4])
+    }
+
+    fn drawn_rows<T>(width: u32, pixels: &[T], drawn: impl Fn(&T) -> bool + Copy) -> [u32; 4] {
+        let w = width.max(1) as usize;
+        let mut rows = pixels.chunks_exact(w);
+        let Some(top) = rows.position(|row| row.iter().any(drawn)) else { return [0; 4] };
+        let bottom = rows.rposition(|row| row.iter().any(drawn)).map_or(top + 1, |last| top + last + 2);
+        let (mut left, mut right) = (w, 0);
+        for row in pixels.chunks_exact(w).take(bottom).skip(top) {
+            left = row[..left].iter().position(drawn).unwrap_or(left);
+            right += row[right..].iter().rposition(drawn).map_or(0, |last| last + 1);
+            if left == 0 && right == w {
+                break;
+            }
+        }
+        [left, top, right, bottom].map(|v| v as u32)
+    }
+
     /// Bounding box of non-transparent pixels (x0, y0, x1, y1), None if empty.
     pub fn alpha_bounds(&self) -> Option<(u32, u32, u32, u32)> {
         let w = self.width as usize;

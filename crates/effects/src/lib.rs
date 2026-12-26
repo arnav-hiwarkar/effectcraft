@@ -110,7 +110,7 @@ pub use sim::particle_state;
 pub use sim3::{PgBlit, PgPlan, playground_plan, playground_state};
 pub use stylize2::{strobe_on, strobe_seed};
 // CPU helpers the GPU kernels share (effectcraft-gpu).
-pub use blur2::{CAMERA_LENS_MAX_RADIUS, camera_lens_plain, camera_lens_radius, camera_lens_spans, radial_fast_pad};
+pub use blur2::{CAMERA_LENS_MAX_RADIUS, camera_lens_plain, camera_lens_radius, camera_lens_spans, edge_blur_reach, radial_fast_pad};
 pub use generate::{cell_size, four_color_jitter, four_color_softening, gen_mode};
 pub use generate2::pattern_kind as cell_pattern_kind;
 pub use generate2::{BoltSeg, Contour, Ghost, RadioPlan, Wave, flare_ghosts, flare_style, lightning_segments, radio_plan};
@@ -370,11 +370,6 @@ impl Buf {
             self.grow_left_top(l, t);
         }
     }
-    /// The same support as [`Buf::trim`], before expanding an RGBA8 canvas.
-    /// Inspect RGB too, even where alpha is zero.
-    pub fn byte_bounds(width: u32, pixels: &[[u8; 4]]) -> [u32; 4] {
-        drawn_rows(width, pixels, |p| *p != [0; 4])
-    }
     /// Window for [`Buf::trim`] given the half-open bounds of all nonzero channels.
     /// A renderer that knows the bounds before drawing can allocate just this window.
     pub fn trim_window((w, h): (u32, u32), [x0, y0, x1, y1]: [u32; 4]) -> Option<[u32; 4]> {
@@ -390,7 +385,7 @@ impl Buf {
     /// inputs may leave less support than predicted. Apply the same savings
     /// threshold as the full draw and anchor an empty result at frame zero.
     pub fn from_trim_window(img: Image, (left, top): (u32, u32), frame: (u32, u32), scale: f64) -> Self {
-        let bounds = match drawn_rect(&img) {
+        let bounds = match img.drawn_rect() {
             [0, 0, 0, 0] => [0; 4],
             [x, y, r, b] => [left.saturating_add(x), top.saturating_add(y), left.saturating_add(r), top.saturating_add(b)],
         };
@@ -410,7 +405,7 @@ impl Buf {
         if u64::from(w) * u64::from(h) != self.img.data.len() as u64 {
             return;
         }
-        let Some([x0, y0, x1, y1]) = Self::trim_window((w, h), drawn_rect(&self.img)) else { return };
+        let Some([x0, y0, x1, y1]) = Self::trim_window((w, h), self.img.drawn_rect()) else { return };
         let (nw, nh) = (x1 - x0, y1 - y0);
         let mut data = Vec::with_capacity(nw as usize * nh as usize);
         for row in self.img.data.chunks_exact(w as usize).take(y1 as usize).skip(y0 as usize) {
@@ -431,28 +426,6 @@ impl Buf {
         self.offset[0] += eff as f64;
         self.offset[1] += eff as f64;
     }
-}
-
-/// The rectangle `[x0, y0, x1, y1]` outside which every channel of `img` is zero (NaN is not). An
-/// opaque picture is known by its edges.
-fn drawn_rect(img: &Image) -> [u32; 4] {
-    drawn_rows(img.width, &img.data, |p| p.iter().any(|v| *v != 0.0))
-}
-
-fn drawn_rows<T>(width: u32, pixels: &[T], drawn: impl Fn(&T) -> bool + Copy) -> [u32; 4] {
-    let w = width.max(1) as usize;
-    let mut rows = pixels.chunks_exact(w);
-    let Some(top) = rows.position(|row| row.iter().any(drawn)) else { return [0; 4] };
-    let bottom = rows.rposition(|row| row.iter().any(drawn)).map_or(top + 1, |last| top + last + 2);
-    let (mut left, mut right) = (w, 0);
-    for row in pixels.chunks_exact(w).take(bottom).skip(top) {
-        left = row[..left].iter().position(drawn).unwrap_or(left);
-        right += row[right..].iter().rposition(drawn).map_or(0, |last| last + 1);
-        if left == 0 && right == w {
-            break;
-        }
-    }
-    [left, top, right, bottom].map(|v| v as u32)
 }
 
 /// The most pixels a `w` × `h` effect buffer may grow to: 16 Mpx (256 MiB of f32 RGBA) or four
