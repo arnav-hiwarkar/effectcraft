@@ -287,7 +287,9 @@ impl<'a> Renderer<'a> {
         let times: Vec<Tick> = (0..n).map(|i| self.outer_at(ctx, sh.offset(i, n)).1).collect();
         let key = |t: Tick| cache::layer_key(&ctx.at(t), layer, 1.0, false, false);
         let k0 = key(*times.first()?)?;
-        let moves = [times.get(n / 2), times.last()].into_iter().flatten().any(|t| key(*t) != Some(k0));
+        // A matte can flash at just one interior sample. A shifted shutter can also
+        // hold a different value throughout than the frame-time source we'd reuse.
+        let moves = times[1..].iter().any(|&t| key(t) != Some(k0)) || (!times.contains(&ctx.time) && key(ctx.time) != Some(k0));
         moves.then_some(times)
     }
 

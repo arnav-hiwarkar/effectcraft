@@ -73,6 +73,47 @@ fn shutter_distinguishes_placement_from_animated_or_clock_driven_content() {
 }
 
 #[test]
+fn shape_matte_sees_an_interior_shutter_flash_even_after_a_cached_hold() {
+    let (mut p, cid, comp) = setup();
+    let mut matte = build::layer(&mut p, &comp, "Flash", LayerSource::Shape, (200, 100), None);
+    matte.switches.motion_blur = true;
+    let mut ids = Ids(&mut p.next_id);
+    let rect = build::shape_rect(&mut ids, [32.0, 24.0], [0.0; 2], 0.0);
+    let mut paint = build::shape_fill(&mut ids, [1.0; 4]);
+    let frame = comp.frame_duration();
+    let sample = |i: u32| frame + Tick::from_seconds_f64(frame.seconds() * (i as f64 / 7.0));
+    let key = |i, opacity| Keyframe::new(sample(i), Value::Scalar(opacity));
+    paint.prop_mut("opacity").unwrap().keys = vec![key(0, 0.0), key(1, 100.0), key(2, 0.0)];
+    let group = build::shape_group(&mut ids, "Flash", vec![rect, paint]);
+    matte.props.sub_mut("contents").unwrap().children.push(group.into());
+    let mut fill = solid(&mut p, &comp, [1.0; 3], 21, 17);
+    fill.track_matte = Some(TrackMatte { layer: matte.id, kind: MatteKind::Alpha });
+    let c = p.comp_mut(cid).unwrap();
+    c.enable_motion_blur = true;
+    c.shutter_angle = 360.0;
+    c.shutter_phase = 0.0;
+    c.motion_blur_samples = 8;
+    c.layers.extend([matte, fill]);
+
+    let cache = crate::LayerCache::default();
+    let mut r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    r.cache = Some(&cache);
+    let draw = |comp: &Comp, t| {
+        let ctx = EvalCtx::new(&p, cid, comp, t);
+        let mut out = crate::Image::new(200, 100);
+        r.draw_layer(&ctx, &comp.layers[1], &mut out, true);
+        out.get(100, 50)[3]
+    };
+    let c = p.comp(cid).unwrap();
+    assert_eq!(draw(c, comp.frame_rate.tick_of(3)), 0.0);
+    let alpha = draw(c, frame);
+    assert!(alpha > 0.0 && alpha < 1.0, "only the second sample is visible: {alpha}");
+    let mut shifted = c.clone();
+    shifted.shutter_phase = 180.0;
+    assert_eq!(draw(&shifted, sample(1)), 0.0, "the flash precedes the entire shifted shutter");
+}
+
+#[test]
 fn only_coincident_opaque_solids_skip_sources_during_a_strict_export() {
     use crate::pipeline::MASKED_SOURCE_BUILDS;
     use effectcraft_raster::Pack;
