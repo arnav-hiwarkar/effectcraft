@@ -22,20 +22,17 @@ fn planes_of(bits: u8) -> Yuv420 {
     if bits > 8 { Codes420::Ten.into() } else { Codes420::Eight.into() }
 }
 
-/// `frame` in the 16-bit words both encoders read, in `p`'s buffers.
-fn words(frame: &Frame420, p: &mut Planes<u16>) {
+/// `frame` in the 16-bit words both encoders read: 8-bit codes are widened into `buf`.
+fn words<'a>(frame: &'a Frame420, buf: &'a mut Planes<u16>) -> &'a Planes<u16> {
     match frame {
         Frame420::Bits8(f) => {
-            for (to, from) in [(&mut p.y, &f.y), (&mut p.u, &f.u), (&mut p.v, &f.v)] {
+            for (to, from) in [(&mut buf.y, &f.y), (&mut buf.u, &f.u), (&mut buf.v, &f.v)] {
                 to.clear();
                 to.extend(from.iter().map(|&c| u16::from(c)));
             }
+            buf
         }
-        Frame420::Bits10(f) => {
-            p.y.clone_from(&f.y);
-            p.u.clone_from(&f.u);
-            p.v.clone_from(&f.v);
-        }
+        Frame420::Bits10(f) => f,
     }
 }
 
@@ -80,7 +77,7 @@ impl GopCache {
         Some(Self { frames: Vec::new(), interval, end: total - total % interval, misses: 0 })
     }
 
-    fn remember(&mut self, p: &mut Planes<u16>, packet: &Packet, budget: usize) -> bool {
+    fn remember(&mut self, p: &Planes<u16>, packet: &Packet, budget: usize) -> bool {
         if packet.key != self.frames.is_empty() {
             return false;
         }
@@ -93,7 +90,7 @@ impl GopCache {
         if bytes > budget {
             return false;
         }
-        let input = held.map_or_else(|| Arc::new(std::mem::take(p)), |f| Arc::clone(&f.input));
+        let input = held.map_or_else(|| Arc::new(p.clone()), |f| Arc::clone(&f.input));
         self.frames.push(CachedFrame { input, packet: packet.clone(), bytes });
         true
     }
@@ -158,8 +155,7 @@ impl VideoEncoder for Hevc<'_> {
             return Err(planes_mismatch());
         }
         let w = self.w as usize;
-        let p = &mut self.planes;
-        words(frame, p);
+        let p = words(frame, &mut self.planes);
         // CQ IDRs reset picture order and references. With no lookahead, an exact
         // prefix can go straight to the mux on its usual schedule. Only a whole GOP
         // may be skipped: on divergence rebuild the prefix in the same encoder.
@@ -257,8 +253,7 @@ impl VideoEncoder for Av1 {
             return Err(planes_mismatch());
         }
         let w = self.w as usize;
-        let p = &mut self.planes;
-        words(frame, p);
+        let p = words(frame, &mut self.planes);
         let frame = craft_video::av1::Frame { y: &p.y, u: &p.u, v: &p.v, y_stride: w, uv_stride: w.div_ceil(2) };
         let pk = self.enc.encode(&frame).map_err(enc_err)?;
         Ok(vec![Packet { data: pk.data, key: pk.keyframe, cto: 0 }])
@@ -344,10 +339,10 @@ mod tests {
         let input = || Planes { y: vec![16; 256], u: vec![128; 64], v: vec![128; 64] };
         let mut packet = Packet { data: vec![0; 10], key: true, cto: 0 };
         let budget = 16 * 16 * 3 + 2 * packet.data.len();
-        assert!(cache.remember(&mut input(), &packet, budget));
+        assert!(cache.remember(&input(), &packet, budget));
         packet.key = false;
-        assert!(cache.remember(&mut input(), &packet, budget));
-        assert!(!cache.remember(&mut input(), &packet, budget));
+        assert!(cache.remember(&input(), &packet, budget));
+        assert!(!cache.remember(&input(), &packet, budget));
     }
 
     #[test]
