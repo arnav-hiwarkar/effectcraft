@@ -296,6 +296,15 @@ struct Last<T> {
     picture: Arc<T>,
 }
 
+/// A frame whose planes the accelerator was asked for ([`Cx::record_yuv420`]).
+struct Recorded<'a> {
+    at: Instant,
+    /// Time spent recording it.
+    took: std::time::Duration,
+    /// `None`: declined.
+    planes: Option<Pending420<'a>>,
+}
+
 impl<T> Held<T> {
     pub(crate) fn last_picture(&self, frame: u64) -> Option<Arc<T>> {
         let last = self.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -357,6 +366,9 @@ pub(crate) struct Cx<'a> {
     gpu_frames: Mutex<Option<(usize, String)>>,
     /// A frame has rendered on the GPU compositor: its memory can be measured.
     gpu_rendered: std::sync::atomic::AtomicBool,
+    /// The packed frames the accelerator can hold at once at this job's size: with more rendering
+    /// at once, the others would be declined and come back as RGBA f32.
+    plane_slots: std::sync::atomic::AtomicUsize,
     /// A slow pack or readback reduces lookahead until a single frame is fast again.
     slow_planes: std::sync::atomic::AtomicBool,
     /// Frames asked of the GPU compositor that ended with the GPU unavailable: they fell back
@@ -523,6 +535,7 @@ impl<'a> Cx<'a> {
             choice: Mutex::new(None),
             gpu_frames: Mutex::new(None),
             gpu_rendered: Default::default(),
+            plane_slots: std::sync::atomic::AtomicUsize::new(usize::MAX),
             slow_planes: std::sync::atomic::AtomicBool::new(true),
             gpu_fallback_frames: Default::default(),
             cpu_frames: Mutex::new(None),
@@ -1012,7 +1025,9 @@ impl<'a> Cx<'a> {
             // The CPU's frames are held to what the job would render at once on it, from the
             // GPU frames just measured (#1615): uncapped, they could exhaust RAM here already.
             let caps = match on {
-                crate::JobRenderer::Gpu => Inflight { gpu: Some(self.gpu_inflight()), cpu: cpu_cap },
+                crate::JobRenderer::Gpu => {
+                    Inflight { gpu: Some(self.gpu_inflight().min(self.plane_slots.load(std::sync::atomic::Ordering::Relaxed))), cpu: cpu_cap }
+                }
                 crate::JobRenderer::Cpu => Inflight { gpu: None, cpu: cpu_cap.or_else(|| self.auto_cpu_frames()) },
             };
             let t0 = Instant::now();
@@ -1092,7 +1107,8 @@ impl<'a> Cx<'a> {
     /// frames render on the CPU: no accelerator, a Software Only project, or a job that chose
     /// the CPU's compositor (#3335), whose frames render in parallel.
     fn gpu_cap(&self) -> Option<usize> {
-        (self.job.accel.is_some() && self.backend() == crate::JobRenderer::Gpu).then(|| self.gpu_inflight())
+        (self.job.accel.is_some() && self.backend() == crate::JobRenderer::Gpu)
+            .then(|| self.gpu_inflight().min(self.plane_slots.load(std::sync::atomic::Ordering::Relaxed)))
     }
 
     /// GPU frames in flight ([`resolve_gpu_frames`]): [`GPU_INFLIGHT_DEFAULT`] until settled,
@@ -1236,18 +1252,27 @@ impl<'a> Cx<'a> {
         r.active_accel()?.comp_frame_yuv420(&r, self.job.comp, t, comp.background, to)
     }
 
-    /// Wait for the planes [`Cx::start_yuv420`] started at `t0`.
-    fn finish_yuv420(&self, i: u64, (w, h): (u32, u32), to: Yuv420, t0: Instant, planes: Pending420) -> Option<Frame420> {
-        let planes = planes.finish().filter(|p| p.fits(w, h) && matches!(p, Frame420::Bits10(_)) == (to.codes == Codes420::Ten))?;
+    /// [`Cx::start_yuv420`], timed.
+    fn record_yuv420(&self, comp: &Comp, i: u64, size: (u32, u32), to: Yuv420, on: crate::JobRenderer) -> Recorded<'_> {
+        let at = Instant::now();
+        let planes = self.start_yuv420(comp, i, size, to, on);
+        Recorded { at, took: at.elapsed(), planes }
+    }
+
+    /// Wait for the planes [`Cx::record_yuv420`] started.
+    fn finish_yuv420(&self, i: u64, (w, h): (u32, u32), to: Yuv420, frame: Recorded) -> Option<Frame420> {
+        let waiting = Instant::now();
+        let planes = frame.planes?.finish().filter(|p| p.fits(w, h) && matches!(p, Frame420::Bits10(_)) == (to.codes == Codes420::Ten))?;
         // A frame rendered off `passes::comp_frame` ends here; on a `None` the fallback renders and ends it.
         if let Some(a) = self.job.accel {
             a.frame_end();
         }
         self.gpu_rendered.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(ft) = &self.frame_times {
-            ft.lock().unwrap_or_else(|e| e.into_inner()).push((i, t0.elapsed().as_secs_f64()));
+            ft.lock().unwrap_or_else(|e| e.into_inner()).push((i, frame.at.elapsed().as_secs_f64()));
         }
-        self.slow_planes.store(t0.elapsed() > AHEAD_MAX_FRAME, std::sync::atomic::Ordering::Relaxed);
+        // (not the frame's age: it may have waited for the encoder to take the frames before it)
+        self.slow_planes.store(frame.took + waiting.elapsed() > AHEAD_MAX_FRAME, std::sync::atomic::Ordering::Relaxed);
         Some(planes)
     }
 
@@ -1269,14 +1294,16 @@ impl<'a> Cx<'a> {
         // As in `frames`: once the GPU has stopped for good, the rest render in parallel.
         let t = Instant::now();
         self.draw_nested(comp, &ks);
-        let start = |k, on| (Instant::now(), self.start_yuv420(comp, k, size, to, on));
-        let finish = |k, on, (t0, started): (Instant, Option<Pending420>)| match started.and_then(|p| self.finish_yuv420(k, size, to, t0, p)) {
-            Some(p) => planes(p),
-            None => fallback(k, self.frame_on(comp, k, on)),
-        };
+        if self.takes_planes(comp, size) {
+            let slots = self.job.accel.map_or(0, |a| a.yuv420_slots(size.0, size.1, to, u64::MAX));
+            self.plane_slots.store(if slots == 0 { usize::MAX } else { slots }, std::sync::atomic::Ordering::Relaxed);
+        }
         let out = self.render_frames_by(
             ks,
-            |k, on| finish(k, on, start(k, on)),
+            |k, on| match self.finish_yuv420(k, size, to, self.record_yuv420(comp, k, size, to, on)) {
+                Some(p) => planes(p),
+                None => fallback(k, self.frame_on(comp, k, on)),
+            },
             |_, frame| frame,
             |mut ks, on, whole| {
                 if on != crate::JobRenderer::Gpu || self.frame_times.is_some() || !self.takes_planes(comp, size) {
@@ -1312,7 +1339,7 @@ impl<'a> Cx<'a> {
     fn queued_planes<'s>(&'s self, comp: &'s Comp, mut rest: &'s [u64], size: (u32, u32), to: Yuv420) -> impl Iterator<Item = (u64, Option<Frame420>)> + 's {
         let (depth, workers) = self.plane_window(size, to);
         let mut pending = std::collections::VecDeque::with_capacity(depth);
-        let submit = move |&k: &u64| (k, Instant::now(), self.start_yuv420(comp, k, size, to, crate::JobRenderer::Gpu));
+        let submit = move |&k: &u64| (k, self.record_yuv420(comp, k, size, to, crate::JobRenderer::Gpu));
         std::iter::from_fn(move || {
             while !rest.is_empty() && self.job.accel.is_some_and(|a| a.available()) {
                 let slow = self.slow_planes.load(std::sync::atomic::Ordering::Relaxed);
@@ -1329,8 +1356,8 @@ impl<'a> Cx<'a> {
                 }
                 rest = tail;
             }
-            let (k, t0, started) = pending.pop_front()?;
-            Some((k, started.and_then(|p| self.finish_yuv420(k, size, to, t0, p))))
+            let (k, frame) = pending.pop_front()?;
+            Some((k, self.finish_yuv420(k, size, to, frame)))
         })
     }
 

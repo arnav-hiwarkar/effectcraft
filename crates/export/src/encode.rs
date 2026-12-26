@@ -760,6 +760,9 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
                         job.timed(Stage::Write, || write_video(&mut mux, &packets))?;
                         k += 1;
                     }
+                    if k == end {
+                        audio_until(&mut mux, frame_end_time(end), &mut cursor)?;
+                    }
                     Ok(k)
                 })
                 .await?;
@@ -771,7 +774,6 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
             if end < total {
                 ready.push(held.last_picture(end).ok_or_else(|| enc("missing next packed frame"))?);
             }
-            audio_until(&mut mux, frame_end_time(end), &mut cursor)?;
             st.advance(end - i)?;
             i = end;
             continue;
