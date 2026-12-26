@@ -880,7 +880,14 @@ fn bytes_row(warp: &AffineRow<'_>, bytes: &Bytes, y: usize, left: usize, row: &m
 /// of them on all of `dst` in turn; but a row is finished before the next ones are begun, so `dst`
 /// goes through memory once instead of once for each warp.
 pub fn draw_warps<S: AsRef<Image> + Sync>(dst: &mut Image, warps: &[Warp<S>]) {
-    draw_bands(&mut dst.data, dst.width as usize, (0, 0), warps, |_| ());
+    draw_warps_over_region(dst, (0, 0), warps);
+}
+
+/// Draw onto an existing crop of the canvas the warps were planned for.
+/// The destination's upper left pixel corresponds to `origin` on that canvas.
+/// Warp::rows clips the write range while keeping sampling and seeds global.
+pub fn draw_warps_over_region<S: AsRef<Image> + Sync>(dst: &mut Image, origin: (u32, u32), warps: &[Warp<S>]) {
+    draw_bands(&mut dst.data, dst.width as usize, (origin.0 as usize, origin.1 as usize), warps, |_| ());
 }
 
 /// [`draw_warps`] on a canvas of bytes, `width` to a row, for warps that all draw them
