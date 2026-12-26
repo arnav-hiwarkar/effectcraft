@@ -1,18 +1,19 @@
-//! Native, explicit idle preparation of one independent video group.
+//! Native, explicit idle preparation of independent video groups.
 //!
 //! The host chooses the likely dirty group and supplies the generation of the
 //! immutable job snapshot. Increment the shared counter on edits and reloads,
-//! without recycling values. Call [Speculator::prepare] on an idle worker,
+//! without recycling values. Call [Speculator::prepare] or [Speculator::prepare_ahead] on an idle worker,
 //! then [Speculator::export] on click or [Speculator::discard] on invalidation.
 //! Ordinary exports never search for speculative work.
 
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use effectcraft_render::disk_cache::DiskCache;
 
+use crate::credits::{self, Pool, Stage};
 use crate::encode::{VideoEncoder, output_codes};
 use crate::hevc_av1::{Av1, Hevc};
 use crate::kept::{Stream, StreamPlan};
@@ -21,6 +22,8 @@ use crate::{Cx, ExportError, Job, JobOptions, Progress, Report, Result};
 
 const SPOOL: u64 = 64 << 20;
 const MOVIE: u64 = 16 << 20;
+const MAX_GROUPS: usize = 16;
+const WINDOW_PIXELS: u64 = 8 << 20;
 const MAX_AGE: Duration = Duration::from_secs(120);
 
 #[derive(Clone)]
@@ -60,10 +63,45 @@ impl Conditions {
     }
 }
 
+fn grants(allow_battery: bool, mut sample: impl FnMut() -> Conditions) -> impl FnMut(bool) -> bool {
+    move |admit| {
+        let state = sample();
+        state.permits(allow_battery) && (!admit || (state.spare_memory >= 512 << 20 && state.spare_disk >= SPOOL)) && !crate::qos::foreground_active()
+    }
+}
+
+// A longer group may spend more idle time, but it must not raise the
+// number of pictures in memory between progress checks.
+pub(crate) fn render_window((w, h): (u32, u32), total: u64, requested: u64) -> u64 {
+    let pixels = u64::from(w) * u64::from(h);
+    if pixels.saturating_mul(total) > WINDOW_PIXELS { 1 } else { requested }
+}
+
+struct Plan {
+    groups: usize,
+    pixels: u64,
+}
+
+impl Plan {
+    const ONE: Self = Self { groups: 1, pixels: WINDOW_PIXELS };
+
+    fn ahead(groups: usize) -> Self {
+        Self { groups: groups.min(MAX_GROUPS), pixels: WINDOW_PIXELS * MAX_GROUPS as u64 }
+    }
+
+    // The horizon bounds work across all groups. A partial final group
+    // is eligible only if it is also the movie's real final tail.
+    fn horizon(&self, (w, h): (u32, u32), start: u64, total: u64) -> u64 {
+        let pixels = u64::from(w) * u64::from(h);
+        total.min(start.saturating_add(self.pixels / pixels.max(1)))
+    }
+}
+
 /// Cumulative work, including unsuccessful attempts. Times are wall durations
 /// on the idle worker. Progress counts exclude any work the codec never reported.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Receipt {
+    /// Distinct groups sealed for handoff. A repeated action counts once.
     pub prepared: u64,
     pub interrupted: u64,
     pub hits: u64,
@@ -74,15 +112,46 @@ pub struct Receipt {
     pub wasted_frames: u64,
 }
 
+struct Group {
+    frames: Range<u64>,
+    action: u128,
+    cost: Duration,
+    used: AtomicBool,
+}
+
+/// A cancelled writer can have enqueued a complete cache entry before
+/// reporting cancellation. Only expose actions verified after writer drain.
+#[derive(Clone)]
+pub(crate) struct Session {
+    revision: Revision,
+    groups: Arc<[Group]>,
+}
+
+impl Session {
+    pub(crate) fn current(&self) -> bool {
+        self.revision.current()
+    }
+
+    pub(crate) fn actions(&self) -> impl Iterator<Item = u128> + '_ {
+        self.groups.iter().map(|g| g.action)
+    }
+
+    pub(crate) fn replay(&self, action: u128) {
+        if let Some(group) = self.groups.iter().find(|g| g.action == action) {
+            group.used.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 // One slot through writer drain, ticket retention and foreground consumption.
 // Identify the private cache by allocation, never by a path or a job label.
 // No lock survives a disk operation, callback or export.
-static SLOT: Mutex<Option<(Weak<DiskCache>, Revision)>> = Mutex::new(None);
+static SLOT: Mutex<Option<(Weak<DiskCache>, Session)>> = Mutex::new(None);
 
-pub(crate) fn revision(cache: &DiskCache) -> Option<Revision> {
+pub(crate) fn session(cache: &DiskCache) -> Option<Session> {
     let slot = SLOT.lock().unwrap_or_else(PoisonError::into_inner);
-    let (owner, revision) = slot.as_ref()?;
-    std::ptr::eq(owner.as_ptr(), cache).then(|| revision.clone())
+    let (owner, session) = slot.as_ref()?;
+    std::ptr::eq(owner.as_ptr(), cache).then(|| session.clone())
 }
 
 struct Permit;
@@ -101,18 +170,51 @@ struct Spool {
 
 impl Spool {
     fn open(revision: &Revision) -> Result<Option<Self>> {
+        let session = Session { revision: revision.clone(), groups: Arc::default() };
         {
             let mut slot = SLOT.lock().unwrap_or_else(PoisonError::into_inner);
             if slot.is_some() {
                 return Ok(None);
             }
-            *slot = Some((Weak::new(), revision.clone()));
+            *slot = Some((Weak::new(), session.clone()));
         }
         let permit = Permit;
         let dir = tempfile::tempdir().map_err(crate::io)?;
         let cache = DiskCache::open(dir.path(), SPOOL).map_err(crate::io)?;
-        *SLOT.lock().unwrap_or_else(PoisonError::into_inner) = Some((Arc::downgrade(&cache), revision.clone()));
+        *SLOT.lock().unwrap_or_else(PoisonError::into_inner) = Some((Arc::downgrade(&cache), session));
         Ok(Some(Self { cache, _dir: dir, _permit: permit }))
+    }
+
+    fn write(
+        &self,
+        job: &Job<'_>,
+        frames: &Range<u64>,
+        key: u128,
+        pool: &'static Pool,
+        permitted: &mut dyn FnMut(bool) -> bool,
+        done: &mut u64,
+    ) -> Result<bool> {
+        // Leave room for a full new movie and its entry envelope.
+        let stats = self.cache.stats();
+        if stats.limit_bytes.saturating_sub(stats.bytes) < MOVIE + (1 << 20) {
+            return Ok(false);
+        }
+        // Extra private strict sink, separate from the ordinary render
+        // window. A refusal ends lookahead without a one-frame exception.
+        let ceiling = effectcraft_render::memory::Accountant::global().budget();
+        let Some(_sink) = pool.acquire(&[(Stage::Write, MOVIE as usize)], ceiling) else { return Ok(false) };
+        let result = capture(job, self, frames, key, permitted, done);
+        self.cache.flush();
+        if self.cache.stats().failed != 0 {
+            return Err(crate::io("could not write the idle export cache"));
+        }
+        if !result? || !permitted(false) {
+            return Ok(false);
+        }
+        // A queued write can be refused. Verify the sealed entry, packet
+        // count and first sync sample before admitting this action.
+        let count = (frames.end - frames.start) as usize;
+        Ok(self.cache.get_encoded_with_limits(key, SPOOL, count, MOVIE as usize).is_some_and(|u| u.packets.first().is_some_and(|p| p.key)))
     }
 }
 
@@ -125,11 +227,31 @@ impl Drop for Spool {
 
 struct Prepared {
     spool: Spool,
-    revision: Revision,
-    frames: Range<u64>,
-    action: u128,
+    session: Session,
     started: Instant,
-    cost: Duration,
+}
+
+impl Prepared {
+    fn valid(&self, job: &Job<'_>) -> bool {
+        // Check the first action before attaching the private cache. The
+        // movie planner independently derives every candidate from this job.
+        let Some(first) = self.session.groups.first() else { return false };
+        self.session.current()
+            && self.started.elapsed() <= MAX_AGE
+            && eligible(job, first.frames.start).as_ref() == Some(&first.frames)
+            && action(job, &self.spool.cache, first.frames.clone()).ok().flatten() == Some(first.action)
+            && self.spool.cache.holds_encoded(first.action)
+            && self.session.current()
+    }
+
+    fn settle(&self, receipt: &mut Receipt, published: bool) {
+        for group in self.session.groups.iter() {
+            if !published || !group.used.load(Ordering::Relaxed) {
+                receipt.wasted += group.cost;
+                receipt.wasted_frames += group.frames.end - group.frames.start;
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -146,47 +268,73 @@ impl Speculator {
     /// Charge an unused prediction, including replacement by a newer guess.
     pub fn discard(&mut self) {
         if let Some(old) = self.ready.take() {
-            self.receipt.wasted += old.cost;
-            self.receipt.wasted_frames += old.frames.end - old.frames.start;
+            old.settle(&mut self.receipt, false);
         }
     }
 
-    /// Try one aligned group beginning at output frame `start`. A refusal or
-    /// preemption returns Ok(false). A codec or I/O failure is returned to the
-    /// caller. Either way the foreground export is still available.
-    pub fn prepare(&mut self, job: &Job<'_>, start: u64, revision: Revision, allow_battery: bool, mut sample: impl FnMut() -> Conditions) -> Result<bool> {
-        self.try_prepare(job, start, revision, |admit| {
-            let state = sample();
-            state.permits(allow_battery) && (!admit || (state.spare_memory >= 512 << 20 && state.spare_disk >= SPOOL)) && !crate::qos::foreground_active()
-        })
+    /// Try one aligned group beginning at output frame `start`.
+    pub fn prepare(&mut self, job: &Job<'_>, start: u64, revision: Revision, allow_battery: bool, sample: impl FnMut() -> Conditions) -> Result<bool> {
+        self.try_prepare(job, start, Plan::ONE, revision, &credits::SHARED, grants(allow_battery, sample))
     }
 
-    fn try_prepare(&mut self, job: &Job<'_>, start: u64, revision: Revision, mut granted: impl FnMut(bool) -> bool) -> Result<bool> {
+    /// Visit at most `groups` consecutive aligned groups (capped at 16).
+    /// The total allowance is 128 Mi pixels across all visits. Groups
+    /// larger than the single-call allowance use one-frame render batches.
+    /// Returns true if any verified work is ready, even if the next group
+    /// was preempted. A revision change, stop or error retires the whole
+    /// prediction. Every call replaces the previous prediction.
+    pub fn prepare_ahead(
+        &mut self,
+        job: &Job<'_>,
+        start: u64,
+        groups: usize,
+        revision: Revision,
+        allow_battery: bool,
+        sample: impl FnMut() -> Conditions,
+    ) -> Result<bool> {
+        self.try_prepare(job, start, Plan::ahead(groups), revision, &credits::SHARED, grants(allow_battery, sample))
+    }
+
+    fn try_prepare(
+        &mut self,
+        job: &Job<'_>,
+        start: u64,
+        plan: Plan,
+        revision: Revision,
+        pool: &'static Pool,
+        mut granted: impl FnMut(bool) -> bool,
+    ) -> Result<bool> {
         self.discard();
         let started = Instant::now();
-        let mut done = 0;
+        let current = || !job.options.stop.is_some_and(|stop| stop.load(Ordering::Acquire)) && revision.current() && started.elapsed() <= MAX_AGE;
         let mut interrupted = false;
         let mut permitted = |admit: bool| {
-            let ok = granted(admit) && !job.options.stop.is_some_and(|stop| stop.load(Ordering::Acquire)) && revision.current();
+            let ok = granted(admit) && current();
             interrupted |= !ok;
             ok
         };
-        let result = capture(job, start, &revision, &mut permitted, &mut done);
+        let mut batch = Batch::default();
+        let result = batch.run(job, start, plan, &revision, pool, &mut permitted);
         let cost = started.elapsed();
         self.receipt.idle += cost;
         self.receipt.interrupted += u64::from(interrupted);
-        match result {
-            Ok(Some((spool, frames, action))) if revision.current() => {
-                self.ready = Some(Prepared { spool, revision, frames, action, started, cost });
-                self.receipt.prepared += 1;
-                Ok(true)
-            }
-            other => {
-                self.receipt.wasted += cost;
-                self.receipt.wasted_frames += done;
-                other.map(|_| false)
-            }
+        // Include refused work and incomplete groups in waste immediately.
+        // Completed groups are settled separately at publication or discard.
+        if current()
+            && !batch.groups.is_empty()
+            && let Ok(Some(spool)) = result
+        {
+            self.receipt.prepared += batch.groups.len() as u64;
+            self.receipt.wasted += cost.saturating_sub(batch.groups.iter().map(|g| g.cost).sum());
+            self.receipt.wasted_frames += batch.pending;
+            let session = Session { revision, groups: batch.groups.into() };
+            *SLOT.lock().unwrap_or_else(PoisonError::into_inner) = Some((Arc::downgrade(&spool.cache), session.clone()));
+            self.ready = Some(Prepared { spool, session, started });
+            return Ok(true);
         }
+        self.receipt.wasted += cost;
+        self.receipt.wasted_frames += batch.pending + batch.groups.iter().map(|g| g.frames.end - g.frames.start).sum::<u64>();
+        result.map(|_| false)
     }
 
     /// Consume the ticket once. A miss runs the original job unchanged.
@@ -196,28 +344,88 @@ impl Speculator {
             self.receipt.misses += 1;
             return crate::export(&job, progress);
         };
-        let valid = ticket.revision.current()
-            && ticket.started.elapsed() <= MAX_AGE
-            && eligible(&job, ticket.frames.start).as_ref() == Some(&ticket.frames)
-            && action(&job, &ticket.spool.cache, ticket.frames.clone()).ok().flatten() == Some(ticket.action)
-            && ticket.spool.cache.holds_encoded(ticket.action)
-            && ticket.revision.current();
+        let _foreground = crate::qos::foreground();
+        let valid = ticket.valid(&job);
         let result = if valid {
             let reader = Job { options: JobOptions { kept: Some(&ticket.spool.cache), ..job.options }, ..job };
-            crate::export(&reader, &mut |p| ticket.revision.current() && progress(p) && ticket.revision.current())
+            crate::export(&reader, &mut |p| ticket.session.current() && progress(p) && ticket.session.current())
         } else {
             crate::export(&job, progress)
         };
         let replayed = if valid { result.as_ref().map_or(0, |r| r.timing.reused_frames) } else { 0 };
+        ticket.settle(&mut self.receipt, replayed > 0);
         if replayed > 0 {
             self.receipt.hits += 1;
             self.receipt.replayed_frames += replayed;
         } else {
             self.receipt.misses += 1;
-            self.receipt.wasted += ticket.cost;
-            self.receipt.wasted_frames += ticket.frames.end - ticket.frames.start;
         }
         result
+    }
+}
+
+#[derive(Default)]
+struct Batch {
+    groups: Vec<Group>,
+    pending: u64,
+}
+
+impl Batch {
+    fn run(
+        &mut self,
+        job: &Job<'_>,
+        mut start: u64,
+        plan: Plan,
+        revision: &Revision,
+        pool: &'static Pool,
+        permitted: &mut dyn FnMut(bool) -> bool,
+    ) -> Result<Option<Spool>> {
+        let mut began = Instant::now();
+        if plan.groups == 0 || !permitted(true) {
+            return Ok(None);
+        }
+        let Some(first) = eligible(job, start) else { return Ok(None) };
+        let comp = job.project.comp(job.comp).ok_or(ExportError::NoComp)?;
+        let total = job.settings.frame_count(comp);
+        let horizon = plan.horizon(job.settings.output_size(comp), start, total);
+        if first.end > horizon {
+            return Ok(None);
+        }
+        let Some(spool) = Spool::open(revision)? else { return Ok(None) };
+        // Later groups have the same geometry and at most the admitted
+        // length. A short first group is already the final tail.
+        let width = first.end - first.start;
+        {
+            // A probe clones the project and constructs a codec description.
+            // Share only that immutable description across this prediction.
+            // Each action still walks the ordered frame keys before and after.
+            let probe = private(job, &spool.cache, job.settings, job.output);
+            let cx = Cx::new(&probe);
+            let Some(stream) = descriptor(&cx)? else { return Ok(None) };
+            for i in 0..plan.groups {
+                if i != 0 {
+                    if start == total || (start + width).min(total) > horizon || !permitted(true) {
+                        break;
+                    }
+                    began = Instant::now();
+                }
+                let frames = start..(start + width).min(total);
+                let Some(key) = stream.independent_action(frames.clone()) else { break };
+                start = frames.end;
+                if self.groups.iter().any(|g| g.action == key) {
+                    continue;
+                }
+                if !spool.write(job, &frames, key, pool, permitted, &mut self.pending)?
+                    || stream.independent_action(frames.clone()) != Some(key)
+                    || !permitted(false)
+                {
+                    break;
+                }
+                self.groups.push(Group { frames, action: key, cost: began.elapsed(), used: AtomicBool::new(false) });
+                self.pending = 0;
+            }
+        }
+        Ok(Some(spool))
     }
 }
 
@@ -246,7 +454,7 @@ fn eligible(job: &Job<'_>, start: u64) -> Option<Range<u64>> {
     }
     let end = start.saturating_add(interval).min(total);
     let (w, h) = job.settings.output_size(comp);
-    if end - start > 64 || u64::from(w).saturating_mul(h.into()).saturating_mul(end - start) > 8 << 20 {
+    if end - start > 64 || u64::from(w) * u64::from(h) > WINDOW_PIXELS {
         return None;
     }
     // LUT dependencies may appear only in the frame-key walk, including
@@ -281,10 +489,11 @@ fn private<'a>(job: &Job<'a>, cache: &'a DiskCache, settings: &'a RenderSettings
 
 fn action(job: &Job<'_>, cache: &DiskCache, frames: Range<u64>) -> Result<Option<u128>> {
     let probe = private(job, cache, job.settings, job.output);
-    address(&Cx::new(&probe), frames)
+    let cx = Cx::new(&probe);
+    Ok(descriptor(&cx)?.and_then(|s| s.independent_action(frames)))
 }
 
-fn address(cx: &Cx<'_>, frames: Range<u64>) -> Result<Option<u128>> {
+fn descriptor<'c, 'a>(cx: &'c Cx<'a>) -> Result<Option<Stream<'c, 'a>>> {
     let comp = cx.comp().ok_or(ExportError::NoComp)?;
     let rate = cx.settings.rate(comp);
     let total = cx.settings.frame_count(comp);
@@ -296,22 +505,11 @@ fn address(cx: &Cx<'_>, frames: Range<u64>) -> Result<Option<u128>> {
         _ => return Ok(None),
     };
     let plan = StreamPlan::mp4(cx.output, cx.output.keyint(rate.as_f64()), total);
-    Ok(Stream::new(cx, comp, plan, || format!("{entry:?}")).and_then(|s| s.independent_action(frames)))
+    Ok(Stream::new(cx, comp, plan, || format!("{entry:?}")))
 }
 
-fn capture(
-    job: &Job<'_>,
-    start: u64,
-    revision: &Revision,
-    permitted: &mut dyn FnMut(bool) -> bool,
-    done: &mut u64,
-) -> Result<Option<(Spool, Range<u64>, u128)>> {
-    if !permitted(true) {
-        return Ok(None);
-    }
-    let Some(frames) = eligible(job, start) else { return Ok(None) };
-    let Some(spool) = Spool::open(revision)? else { return Ok(None) };
-    let Some(key) = action(job, &spool.cache, frames.clone())? else { return Ok(None) };
+fn capture(job: &Job<'_>, spool: &Spool, frames: &Range<u64>, key: u128, permitted: &mut dyn FnMut(bool) -> bool, done: &mut u64) -> Result<bool> {
+    let start = frames.start;
     let comp = job.project.comp(job.comp).ok_or(ExportError::NoComp)?;
     let mut settings = job.settings.clone();
     let count = frames.end - start;
@@ -319,49 +517,34 @@ fn capture(
     settings.pulldown_origin = Some((origin, offset.saturating_add(start)));
     settings.time_span = TimeSpan::Custom { start: job.settings.frame_time(comp, start), end: job.settings.frame_time(comp, frames.end) };
     if settings.frame_count(comp) != count || (0..count).any(|i| settings.sample(comp, i) != job.settings.sample(comp, start + i)) {
-        return Ok(None);
+        return Ok(false);
     }
 
     let mut output = job.output.clone();
     output.audio = AudioOutput::Off;
-    {
-        let writer = private(job, &spool.cache, &settings, &output);
-        let cx = Cx::new(&writer);
-        if !permitted(false) || address(&cx, 0..count)? != Some(key) {
-            return Ok(None);
-        }
-        let mut preempted = false;
-        let mut progress = |p: &Progress| {
-            *done = p.done;
-            preempted = !permitted(false);
-            !preempted
-        };
-        // Bypass public foreground registration. The strict sink's pending
-        // movie dies with this Cx. Never publish or log a speculative file.
-        let result = effectcraft_render::passes::block_on(crate::export_with(&cx, &mut progress, web_time::Instant::now(), Default::default()));
-        if preempted && matches!(result, Err(ExportError::Cancelled)) {
-            return Ok(None);
-        }
-        result?;
-        crate::check_vector_draw(&cx.vector_failure)?;
-        if !cx.sound() {
-            return Ok(None);
-        }
+    let writer = private(job, &spool.cache, &settings, &output);
+    let cx = Cx::new(&writer);
+    if !permitted(false) || descriptor(&cx)?.and_then(|s| s.independent_action(0..count)) != Some(key) {
+        return Ok(false);
     }
-    spool.cache.flush();
-    if spool.cache.stats().failed != 0 {
-        return Err(crate::io("could not write the idle export cache"));
+    let mut preempted = false;
+    let mut progress = |p: &Progress| {
+        *done = p.done;
+        preempted = !permitted(false);
+        !preempted
+    };
+    // Bypass public foreground registration. The strict sink's pending
+    // movie dies with this Cx. Never publish or log a speculative file.
+    let result = effectcraft_render::passes::block_on(crate::export_with(&cx, &mut progress, web_time::Instant::now(), Default::default()));
+    if preempted && matches!(result, Err(ExportError::Cancelled)) {
+        return Ok(false);
     }
-    // A queued write can be refused. Check the sealed entry, expected
-    // packet count and first sync sample before the ticket becomes visible.
-    if !permitted(false)
-        || !spool.cache.get_encoded_with_limits(key, SPOOL, count as usize, MOVIE as usize).is_some_and(|u| u.packets.first().is_some_and(|p| p.key))
-        || action(job, &spool.cache, frames.clone())? != Some(key)
-        || !permitted(false)
-    {
-        return Ok(None);
+    result?;
+    crate::check_vector_draw(&cx.vector_failure)?;
+    if !cx.sound() {
+        return Ok(false);
     }
-    Ok(Some((spool, frames, key)))
+    Ok(true)
 }
 
 #[cfg(test)]

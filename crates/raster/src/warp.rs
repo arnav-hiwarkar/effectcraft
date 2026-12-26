@@ -736,6 +736,12 @@ impl<S: AsRef<Image>> Warp<S> {
     }
 
     fn rows<D: Dot>(&self, top: usize, left: usize, band: &mut [D], width: usize, mix: &impl Mix) {
+        // A damage span may cut through a warp. Clip the writable columns
+        // only, leaving x0 unchanged for interpolation and seeded blends.
+        let cols = self.cols.start.max(left)..self.cols.end.min(left.saturating_add(width));
+        if cols.is_empty() {
+            return;
+        }
         let warp = AffineRow {
             img: self.reduced.as_ref().unwrap_or(self.src.as_ref()),
             clear: self.clear.as_deref(),
@@ -745,7 +751,7 @@ impl<S: AsRef<Image>> Warp<S> {
             levels: self.quantize.map(|l| (l, 1.0 / l)),
             x0: self.x.start,
             x1: self.x.end,
-            cols: self.cols.clone(),
+            cols,
         };
         let first = self.y.start.saturating_sub(top);
         let rows = self.y.end.saturating_sub(top).saturating_sub(first);
@@ -808,26 +814,21 @@ pub fn draw_warps_bytes<S: AsRef<Image> + Sync>(dst: &mut [[u8; 4]], width: u32,
 /// Finish a deferred stack on transparent black directly into a crop. The
 /// sampling origin (warp.x) and dissolve coordinates stay in canvas space.
 /// Only the writable columns and the destination addresses change.
-pub fn draw_warps_region<S: AsRef<Image> + Sync>(mut warps: Vec<Warp<S>>, (x, y): (u32, u32), (width, height): (u32, u32)) -> Image {
+pub fn draw_warps_region<S: AsRef<Image> + Sync>(warps: &[Warp<S>], (x, y): (u32, u32), (width, height): (u32, u32)) -> Image {
     let (left, top) = (x as usize, y as usize);
-    let right = left.saturating_add(width as usize);
+    // Warp::rows intersects each planned span with the destination band.
     let bytes = warps.iter().all(Warp::draws_bytes);
-    warps.retain_mut(|warp| {
-        warp.cols.start = warp.cols.start.max(left);
-        warp.cols.end = warp.cols.end.min(right);
-        !warp.cols.is_empty() && warp.y.start < top.saturating_add(height as usize) && top < warp.y.end
-    });
     if warps.is_empty() {
         return Image::new(width, height);
     }
     if bytes {
         let mut px = vec![[0; 4]; width as usize * height as usize];
-        draw_bands(&mut px, width as usize, (left, top), &warps, |_| ());
+        draw_bands(&mut px, width as usize, (left, top), warps, |_| ());
         let data = px.into_par_iter().with_min_len(4096).map(crate::expand_u8).collect();
         Image { width, height, data }
     } else {
         let mut out = Image::new(width, height);
-        draw_bands(&mut out.data, width as usize, (left, top), &warps, |_| ());
+        draw_bands(&mut out.data, width as usize, (left, top), warps, |_| ());
         out
     }
 }
@@ -863,6 +864,18 @@ pub fn draw_byte_pair_over<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, pair:
     }
     for warp in warps.iter().filter(|warp| warp.y.start < top.saturating_add(2) && top < warp.y.end) {
         warp.band(top, 0, pair, width);
+    }
+}
+
+/// Draw deferred byte warps on just the populated span starting at
+/// (`left`, `y`). The warp keeps its original canvas sampling coordinates.
+pub fn draw_byte_span_over<S: AsRef<Image>>(warps: &[Warp<S>], y: usize, left: usize, span: &mut [[u8; 4]]) {
+    let width = span.len();
+    if width == 0 {
+        return;
+    }
+    for warp in warps.iter().filter(|warp| warp.y.contains(&y)) {
+        warp.band(y, left, span, width);
     }
 }
 
@@ -1270,7 +1283,7 @@ mod tests {
         draw_warps(&mut got, &later);
         let bits = |img: &Image| img.data.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>();
         assert!(bits(&got) == bits(&want));
-        let part = draw_warps_region(later, (13, 7), (89, 57));
+        let part = draw_warps_region(&later, (13, 7), (89, 57));
         assert_eq!(bits(&part), bits(&want.crop(13, 7, 89, 57)));
         // What can't wait says so.
         let stencil = WarpOpts { mode: BlendMode::StencilAlpha, ..Default::default() };
@@ -1317,6 +1330,11 @@ mod tests {
         draw_warps_bytes(&mut got, 160, &later[..3], None);
         draw_warps_bytes(&mut got, 160, &later[3..], None);
         assert!(got.iter().map(|p| crate::expand_u8(*p)).eq(want.data.iter().copied()));
+        for (y, row) in got.chunks_exact(160).enumerate() {
+            let mut span = [[0; 4]; 57];
+            draw_byte_span_over(&later, y, 39, &mut span);
+            assert_eq!(span.as_slice(), &row[39..96]);
+        }
         let mut scratch = Vec::new();
         for (pair, expected) in got.chunks_exact(320).enumerate() {
             let cols = draw_byte_pair(&later, pair * 2, &mut scratch);
@@ -1331,7 +1349,7 @@ mod tests {
             draw_warps_bytes(&mut packed, 160, &later, Some(to));
             assert!(packed.as_flattened() == want.packed(to));
         }
-        let part = draw_warps_region(later, (43, 19), (117, 91));
+        let part = draw_warps_region(&later, (43, 19), (117, 91));
         assert_eq!(part, want.crop(43, 19, 117, 91));
     }
 
@@ -1348,6 +1366,18 @@ mod tests {
                 panic!("expected deferred placement")
             };
             layers.push(*warp);
+        }
+        // Patch boundaries can bisect both a cached copy and a seeded
+        // blend. Include untouched background on both sides of the artwork.
+        let base = [37, 61, 80, 119];
+        let mut over = vec![base; 160 * 32];
+        draw_warps_bytes(&mut over, 160, &layers, None);
+        for (y, row) in over.chunks_exact(160).enumerate() {
+            for cols in [0..10, 53..79, 77..82, 86..131, 139..160] {
+                let mut span = vec![base; cols.len()];
+                draw_byte_span_over(&layers, y, cols.start, &mut span);
+                assert_eq!(span, &row[cols]);
+            }
         }
         let mut reference = vec![[0; 4]; 160 * 32];
         draw_warps_bytes(&mut reference, 160, &layers, None);

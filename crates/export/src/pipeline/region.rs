@@ -65,7 +65,10 @@ fn rotated_odd_crop_agrees_with_full_canvas_before_and_after_packing() {
         let comp = clipped.comp().unwrap();
         let (w, h) = output.output_size(comp, &settings);
         let expected = full.frame(full.comp().unwrap(), 3);
-        let Sample::Output(actual) = block_on(clipped.render_sample(comp, 3, crate::JobRenderer::Cpu)) else { panic!("crop declined") };
+        let sample = block_on(clipped.render_sample(comp, 3, crate::JobRenderer::Cpu));
+        assert!(matches!(sample, Sample::Cropped(..)), "crop declined");
+        let actual = sample.finish(&clipped);
+        assert_eq!(clipped.ladder_source(comp, 3), full.ladder_source(full.comp().unwrap(), 3));
         assert!(expected.data.iter().any(|p| p[3] > 0.0 && p[3] < 1.0));
         assert!(actual == expected, "{depth:?} {field_render:?} {resize:?}");
         let (input, bits) = if depth == BitDepth::Bpc8 { (Input::Yuv420(Yuv420::default()), 8) } else { (Input::Main10 { share_with_gop: false }, 10) };

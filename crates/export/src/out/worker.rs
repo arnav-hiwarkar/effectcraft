@@ -8,6 +8,7 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 
+use super::movie::{Run, leading_run};
 use crate::credits::{self, Permit, Stage};
 
 const BLOCK: usize = 256 * 1024;
@@ -16,6 +17,7 @@ const CAPACITY: usize = BLOCK * BLOCKS;
 
 enum Command {
     Data(Vec<u8>),
+    Hole(usize),
     Flush,
     Seek(SeekFrom),
 }
@@ -38,6 +40,32 @@ impl Completion {
         }
     }
 
+    pub(super) fn attempt<T>(&self, mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        if self.error.get().is_some() {
+            return Err(self.failure());
+        }
+        loop {
+            match operation() {
+                Ok(value) => return Ok(value),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    let _ = self.error.set(error);
+                    return Err(self.failure());
+                }
+            }
+        }
+    }
+
+    pub(super) fn finish(&self, file: File) -> io::Result<u64> {
+        let metadata = file.sync_data().and_then(|()| file.metadata()).map_err(|error| {
+            let _ = self.error.set(error);
+            self.failure()
+        })?;
+        drop(file);
+        self.finished.store(true, Ordering::Release);
+        Ok(metadata.len())
+    }
+
     pub(super) fn ready(&self) -> io::Result<()> {
         if self.finished.load(Ordering::Acquire) {
             Ok(())
@@ -50,6 +78,8 @@ impl Completion {
 }
 
 pub(crate) struct Writer {
+    // Set only at creation on a new, empty raw movie stage.
+    pub(super) sparse_append: bool,
     commands: Option<SyncSender<Command>>,
     free: Receiver<Vec<u8>>,
     replies: Receiver<u64>,
@@ -96,7 +126,7 @@ impl Writer {
             }
             file
         })?;
-        Ok(Self { commands: Some(commands), free, replies, pending: None, worker: Some(worker), completion, _credit: credit })
+        Ok(Self { sparse_append: false, commands: Some(commands), free, replies, pending: None, worker: Some(worker), completion, _credit: credit })
     }
 
     pub(super) fn completion(&self) -> Arc<Completion> {
@@ -130,13 +160,7 @@ impl Writer {
     pub(super) fn finish(mut self) -> io::Result<u64> {
         self.flush()?;
         let file = self.join()?;
-        let metadata = file.sync_data().and_then(|()| file.metadata()).map_err(|error| {
-            let _ = self.completion.error.set(error);
-            self.completion.failure()
-        })?;
-        drop(file);
-        self.completion.finished.store(true, Ordering::Release);
-        Ok(metadata.len())
+        self.completion.finish(file)
     }
 }
 
@@ -158,6 +182,22 @@ impl Write for Writer {
         if bytes.is_empty() {
             return Ok(0);
         }
+        let bytes = if self.sparse_append {
+            let capacity = BLOCK - self.pending.as_ref().map_or(0, Vec::len);
+            match leading_run(bytes, capacity) {
+                Run::Hole(n) => {
+                    // Queue after the header and any preceding dense bytes.
+                    // The worker alone moves the file cursor. No producer
+                    // fence, payload allocation or credit is needed here.
+                    self.submit()?;
+                    self.send(Command::Hole(n))?;
+                    return Ok(n);
+                }
+                Run::Data(n) => &bytes[..n],
+            }
+        } else {
+            bytes
+        };
         let block = match &mut self.pending {
             Some(block) => block,
             slot @ None => slot.insert(self.free.recv().map_err(|_| self.completion.failure())?),
@@ -177,6 +217,9 @@ impl Write for Writer {
 
 impl Seek for Writer {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        if !matches!(pos, SeekFrom::Current(0)) {
+            self.sparse_append = false;
+        }
         self.fence(Command::Seek(pos))
     }
 }
@@ -188,6 +231,10 @@ fn drain(file: &mut File, queue: &Receiver<Command>, free: &SyncSender<Vec<u8>>,
                 file.write_all(&block)?;
                 block.clear();
                 free.send(block).map_err(|_| io::Error::other("output buffer pool closed"))?;
+            }
+            Command::Hole(n) => {
+                file.seek(SeekFrom::Current((n - 1) as i64))?;
+                file.write_all(&[0])?;
             }
             Command::Flush => {
                 file.flush()?;

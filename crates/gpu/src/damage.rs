@@ -30,10 +30,47 @@ impl Draw {
 pub(crate) struct Frame {
     stack: Vec<Draw>,
     image: GpuImage,
+    // Cumulative bounds back to a few recent canvases. The movie pool may
+    // return its slots in a different order from the rendering submissions.
+    changes: Vec<(Weak<Frame>, [u32; 4])>,
     #[cfg(test)]
     groups: usize,
     #[cfg(test)]
     warps: usize,
+}
+
+impl Frame {
+    pub(crate) fn changed_since(&self, prior: &Weak<Self>) -> Option<[u32; 4]> {
+        self.changes.iter().find(|(frame, _)| frame.ptr_eq(prior)).map(|(_, bounds)| *bounds)
+    }
+
+    // Half-open pixel bounds. Only a sparse copy establishes ancestry.
+    // A full redraw breaks the chain, even if some layers matched.
+    fn changes_from(old: &Arc<Self>, ids: &[usize], cols: u32) -> Vec<(Weak<Self>, [u32; 4])> {
+        let mut bounds = [u32::MAX, u32::MAX, 0, 0];
+        for &id in ids {
+            let (x, y) = (id as u32 % cols * SIDE, id as u32 / cols * SIDE);
+            bounds = union(bounds, [x, y, x + SIDE, y + SIDE]);
+        }
+        let mut changes = vec![(Arc::downgrade(old), bounds)];
+        changes.extend(old.changes.iter().take(2).map(|(frame, rect)| (frame.clone(), union(bounds, *rect))));
+        changes
+    }
+
+    /// A packer can reuse our proof only if it consumes the very same
+    /// texture. Colour transforms and HDR readback replace that texture.
+    /// A different worker may already have displaced a hold from history.
+    pub(crate) fn for_canvas(e: &Enc, canvas: &GpuImage) -> Option<Arc<Self>> {
+        let frame = match &e.damage {
+            Some(pending) => Arc::clone(pending),
+            None => e.g.damage.as_ref()?.lock().ok()?.clone()?,
+        };
+        (frame.image.texture == canvas.texture).then_some(frame)
+    }
+}
+
+fn union(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
 }
 
 const SIDE: u32 = 16;
@@ -232,6 +269,7 @@ pub(crate) fn draw<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, size: (
     let routing = if can_tile && stack.len() > 2 { routes(cols, stack.len(), &current, patch.as_ref().map(|(_, ids)| ids.as_slice())) } else { None };
     let tiled = can_tile && (routing.is_some() || patch.is_some()) && e.g.has_kernel("warp_tiles");
     let groups = if tiled { count } else { total };
+    let changes = patch.as_ref().filter(|_| tiled).map_or_else(Vec::new, |(old, ids)| Frame::changes_from(old, ids, cols));
     #[cfg(test)]
     let warps = routing.as_ref().filter(|_| tiled).map_or(groups as usize * stack.len(), |route| route.warps);
     let mut canvas = e.zeros(w, h);
@@ -269,6 +307,7 @@ pub(crate) fn draw<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, size: (
     canvas.escape();
     e.damage = Some(Arc::new(Frame {
         stack,
+        changes,
         image: canvas.clone(),
         #[cfg(test)]
         groups: groups as usize,
@@ -439,6 +478,38 @@ mod tests {
         set(&mut cover, "transform/position", v3(14.5, 13.5));
         s.push(cover);
         s
+    }
+
+    #[test]
+    fn returned_movie_slot_holds_only_the_identical_pack() {
+        let Some(g) = gpu() else { return };
+        let mut ctx = g.ctx.without_kernel("pointwise");
+        ctx.damage = Some(Default::default());
+        let tiled = Gpu::from_context(ctx);
+        let s = scene(BitDepth::Bpc32);
+        let cache = LayerCache::new(8 << 20);
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, motion_blur: false, ..Default::default() });
+        r.cache = Some(&cache);
+        let bg = [0.2, 0.4, 0.9];
+        let deep = |bg| tiled.comp_frame_main10(&r, s.cid, Tick::ZERO, bg).unwrap().finish().unwrap();
+        let first = deep(bg);
+        let before = tiled.ctx.packed_movie_traffic();
+        assert_eq!(deep(bg), first);
+        let held = tiled.ctx.packed_movie_traffic();
+        assert!(held.held_pixels > before.held_pixels && held.map_bytes > before.map_bytes);
+        assert_eq!(held.submissions, before.submissions);
+        assert_eq!(held.staging_writes, before.staging_writes);
+        assert_ne!(deep([0.8, 0.4, 0.9]), first, "background leaked through a hold");
+        assert_eq!(deep(bg), first);
+        // Same sample width and storage size, different RGB quantization.
+        let byte = effectcraft_raster::yuv::Codes420::Ten.into();
+        let got = tiled.comp_frame_yuv420(&r, s.cid, Tick::ZERO, bg, byte).unwrap().finish().unwrap();
+        let want = g.comp_frame_yuv420(&r, s.cid, Tick::ZERO, bg, byte).unwrap().finish().unwrap();
+        assert_eq!(got, want);
+        assert_eq!(tiled.ctx.packed_movie_traffic().held_pixels, held.held_pixels);
+        tiled.ctx.clear_uploads();
+        assert_eq!(deep(bg), first);
+        assert_eq!(tiled.ctx.packed_movie_traffic().held_pixels, held.held_pixels);
     }
 
     #[test]
