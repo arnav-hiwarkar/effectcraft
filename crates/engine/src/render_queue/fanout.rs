@@ -1,7 +1,7 @@
 //! Adjacent deliveries can share video packets, even with different soundtracks. Only the
 //! exporter writes the files and handles audio, progress and publication.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -9,7 +9,7 @@ use effectcraft_project::render_queue::{Channels, OutputFormat, OutputModule, Re
 use effectcraft_project::{FootageKind, GroupKind, ItemId, ItemKind, LayerSource, Node, Project};
 use effectcraft_render::disk_cache::{DiskCache, disk_reserve};
 
-use super::{ExportResult, PlannedOutput, Work};
+use super::{CANCELLED, ExportJob, ExportResult, PlannedOutput, Publication, Work};
 
 // The continuous exporter admits a quarter of the cache, up to 64 MiB of
 // packet payload per export. Bound the plan to 65,536 packets as well.
@@ -23,6 +23,84 @@ pub(super) fn enabled(work: &Work) -> bool {
         && work.storage.is_none()
         && work.project.render_prefs.overflow_folders.is_empty()
         && work.items.iter().any(|outputs| outputs.len() > 1)
+}
+
+/// A separate opt-in from disk history. A single live draw supplies every
+/// video track, so no later read is accepted as proof of an earlier picture.
+pub(super) struct Stages {
+    enabled: bool,
+    pending: VecDeque<Publication>,
+}
+
+impl Stages {
+    pub(super) fn new() -> Self {
+        Self { enabled: std::env::var("EFFECTCRAFT_AV1_FANOUT").is_ok_and(|v| v == "1"), pending: VecDeque::new() }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    pub(super) fn run(
+        &mut self,
+        work: &Work,
+        job: &ExportJob,
+        remaining: &[PlannedOutput],
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Option<Result<ExportResult, String>> {
+        if !self.enabled {
+            return None;
+        }
+        if let Some(publish) = self.pending.pop_front() {
+            let total = job.item.settings.frame_count(job.project.comp(job.item.comp)?);
+            if !progress(0, total) || !progress(total, total) {
+                return Some(Err(CANCELLED.into()));
+            }
+            let result = publish(job);
+            if let Ok(output) = &result {
+                log::info!("queue fanout published {} shared AV1 frames", output.frames);
+            }
+            return Some(result);
+        }
+        if !job.strict_footage || job.kept.is_some() || job.accel.is_some() || job.storage.is_some() || !job.project.render_prefs.overflow_folders.is_empty() {
+            return None;
+        }
+        let followers = companions(remaining);
+        if followers.is_empty() {
+            return None;
+        }
+        let result = work.exporter.export_fanout(job, followers, progress)?;
+        Some(result.map(|(leader, stages)| {
+            self.pending = stages.into();
+            leader
+        }))
+    }
+}
+
+// Segment 1 alone is insufficient: the next entry can be its continuation.
+fn companions(outputs: &[PlannedOutput]) -> &[PlannedOutput] {
+    let Some((first, rest)) = outputs.split_first() else { return &[] };
+    let item = &first.item;
+    if first.segment != 1 || item.output.format != OutputFormat::Av1 || item.settings.skip_existing || item.log != RenderLog::ErrorsOnly {
+        return &[];
+    }
+    let mut count = 0;
+    for (index, next) in rest.iter().enumerate() {
+        if first.module.checked_add(index + 1) != Some(next.module)
+            || next.segment != 1
+            || rest.get(index + 1).is_some_and(|after| after.module == next.module)
+            || next.item.id != item.id
+            || next.item.comp != item.comp
+            || next.item.settings != item.settings
+            || next.item.log != RenderLog::ErrorsOnly
+            || next.item.output.format != OutputFormat::WebM
+            || next.item.output.webm_codec != WebmVideoCodec::Av1
+        {
+            break;
+        }
+        count += 1;
+    }
+    &rest[..count]
 }
 
 // A file can change without changing length or mtime. Walk all reachable
@@ -224,6 +302,23 @@ mod tests {
         item.output.output = path.into();
         item.output.audio = AudioOutput::Off;
         PlannedOutput { item, path: path.into(), module, segment: 1 }
+    }
+
+    #[test]
+    fn a_streaming_batch_stops_before_a_split_or_retimed_companion() {
+        let mut outputs = [delivery(1, "a.mp4"), delivery(2, "b.webm"), delivery(3, "c.webm")];
+        outputs[0].item.output.format = OutputFormat::Av1;
+        for planned in &mut outputs[1..] {
+            planned.item.output.webm_codec = WebmVideoCodec::Av1;
+        }
+        assert_eq!(companions(&outputs).len(), 2);
+        let mut tail = outputs[2].clone();
+        tail.segment = 2;
+        let mut split = outputs.to_vec();
+        split.push(tail);
+        assert_eq!(companions(&split).len(), 1);
+        outputs[1].item.settings.frame_rate = Some(FrameRate::FPS_29_97);
+        assert!(companions(&outputs).is_empty());
     }
 
     #[test]

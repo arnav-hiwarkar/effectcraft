@@ -987,6 +987,13 @@ impl Written {
         self.free_space = Some(free);
     }
 
+    /// A speculative queue follower may only stage a fresh name. Even if a
+    /// destination appeared after planning, never take a replacement spool.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn fresh_stream(&mut self, path: &str) -> Result<Out<'static>> {
+        self.open(path, Policy::Strict)?.ok_or_else(|| export_io("output already exists"))
+    }
+
     pub fn stream(&mut self, path: &str, policy: impl Into<Policy>) -> Result<Out<'static>> {
         let policy = policy.into();
         let out = match self.open(path, policy)? {

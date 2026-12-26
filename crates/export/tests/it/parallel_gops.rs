@@ -137,3 +137,41 @@ fn parallel_gops_report_every_pass_and_stop_on_cancel() {
         assert_eq!(asked.0.into_inner().unwrap().len() as u64, THREADS, "one pass, {format:?} {codec:?}");
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_refused_opus_track_keeps_the_first_webm_and_one_pass_over_movie_footage() {
+    use effectcraft_export::{JobOptions, export_av1_fanout};
+    use effectcraft_render::passes::block_on;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (p, comp) = project(FootageKind::Video, Shape::Layer);
+    let output = module(OutputFormat::Av1, WebmVideoCodec::Av1);
+    let good = module(OutputFormat::WebM, WebmVideoCodec::Av1);
+    let bad = OutputModule { audio: AudioOutput::On, audio_channels: 3, ..good.clone() };
+    let [master, first, invalid, later] = ["master.mp4", "first.webm", "invalid.webm", "later.webm"].map(|file| dir.path().join(file));
+    let asked = Asked::default();
+    let job = Job {
+        project: &p,
+        footage: &asked,
+        expr: None,
+        accel: None,
+        comp,
+        settings: &RenderSettings::default(),
+        output: &output,
+        path: master.to_str().unwrap(),
+        sink: None,
+        nested_switches: true,
+        options: JobOptions { strict_footage: true, ..Default::default() },
+    };
+    let targets = [(&good, first.to_str().unwrap()), (&bad, invalid.to_str().unwrap()), (&good, later.to_str().unwrap())];
+    let (report, stages) = block_on(export_av1_fanout(&job, &targets, &mut |_| true)).unwrap();
+    assert_eq!(stages.len(), 1);
+    for stage in stages {
+        stage.publish(None).unwrap();
+    }
+    assert!(master.exists() && first.exists() && !invalid.exists() && !later.exists());
+    let mut reads = asked.0.into_inner().unwrap();
+    reads.sort_unstable();
+    assert_eq!(reads, (0..report.frames).collect::<Vec<_>>());
+}

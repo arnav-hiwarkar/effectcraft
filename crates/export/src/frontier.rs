@@ -178,6 +178,7 @@ impl Run<'_> {
             },
             crate::kept::RateReuse::Whole,
             false,
+            None,
             |cx| cx.frontier_pictures = pictures.cloned(),
             |cx| {
                 if let Some(pictures) = pictures {

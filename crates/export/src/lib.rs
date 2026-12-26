@@ -72,6 +72,8 @@ pub mod speculate;
 mod uncompressed;
 mod webm;
 mod webm_av1;
+#[cfg(not(target_arch = "wasm32"))]
+pub use webm_av1::fanout::{StagedWebm, export_av1_fanout};
 
 use web_time::Instant;
 
@@ -289,8 +291,12 @@ pub fn output_size(comp: &Comp, settings: &RenderSettings, output: &OutputModule
 /// Whether the format and audio settings request an audio track. MP4 omits
 /// the track if the selected time span contains no complete audio sample.
 pub fn wants_audio(job: &Job) -> bool {
-    job.output.format.supports_audio()
-        && match job.output.audio {
+    wants_audio_for(job, job.output)
+}
+
+fn wants_audio_for(job: &Job, output: &OutputModule) -> bool {
+    output.format.supports_audio()
+        && match output.audio {
             AudioOutput::On => true,
             AudioOutput::Off => false,
             AudioOutput::Auto => effectcraft_render::audio::comp_has_audio(job.project, job.comp),
@@ -316,14 +322,14 @@ pub async fn export_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> 
 /// A rated video is taken whole or encoded from the beginning. Independently
 /// encoded frames and constant-quality groups can still be reused after edits.
 pub async fn export_continuous_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
-    export_with_policy(job, progress, kept::RateReuse::Whole, false, |_| {}).await
+    export_with_policy(job, progress, kept::RateReuse::Whole, false, None, |_| {}).await
 }
 
 /// Legacy comparison mode. Splice closed groups even across different rate-control
 /// histories. After edits this can change decoded pictures, quality and size relative
 /// to a fresh export. Use [`export`] for repeatable output.
 pub fn export_spliced(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
-    effectcraft_render::passes::block_on(export_with_policy(job, progress, kept::RateReuse::Groups, false, |_| {}))
+    effectcraft_render::passes::block_on(export_with_policy(job, progress, kept::RateReuse::Groups, false, None, |_| {}))
 }
 
 /// As [`export_continuous_async`], but each keyframe interval of an H.264 or rate-controlled
@@ -332,7 +338,7 @@ pub fn export_spliced(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool
 /// what a quieter one saved, so quality and size differ from a continuous encode. Other
 /// outputs are made as by [`export_continuous_async`].
 pub async fn export_even_groups_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
-    export_with_policy(job, progress, kept::RateReuse::Whole, true, |_| {}).await
+    export_with_policy(job, progress, kept::RateReuse::Whole, true, None, |_| {}).await
 }
 
 /// Like [`export_continuous_async`], opting into disk-backed complete histories for
@@ -340,7 +346,7 @@ pub async fn export_even_groups_async(job: &Job<'_>, progress: &mut dyn FnMut(&P
 /// prevent reuse. Other formats and independent groups keep their usual limits.
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn export_continuous_spill_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
-    export_with_policy(job, progress, kept::RateReuse::Spill, false, |_| {}).await
+    export_with_policy(job, progress, kept::RateReuse::Spill, false, None, |_| {}).await
 }
 
 /// Export normally, then offer metadata for one explicitly selected output
@@ -353,7 +359,7 @@ pub async fn export_grain_sample_async(
     receiver: &mut dyn grain::Receiver,
 ) -> Result<(Report, grain::RetentionReceipt)> {
     let mut metadata = Err(grain::Unavailable::NoPicture);
-    let report = export_with_policy(job, progress, kept::RateReuse::Whole, false, |cx| {
+    let report = export_with_policy(job, progress, kept::RateReuse::Whole, false, None, |cx| {
         let on = cx.choice().map_or(JobRenderer::Cpu, |choice| choice.renderer);
         metadata = grain::extract(&cx.renderer_on(on), cx.job, frame);
     })
@@ -366,9 +372,10 @@ async fn export_with_policy(
     progress: &mut dyn FnMut(&Progress) -> bool,
     policy: kept::RateReuse,
     even_groups: bool,
+    companions: Option<&mut dyn encode::Av1Muxes>,
     delivered: impl FnOnce(&Cx<'_>),
 ) -> Result<Report> {
-    export_with_setup(job, progress, policy, even_groups, |_| {}, delivered).await
+    export_with_setup(job, progress, policy, even_groups, companions, |_| {}, delivered).await
 }
 
 async fn export_with_setup(
@@ -376,6 +383,7 @@ async fn export_with_setup(
     progress: &mut dyn FnMut(&Progress) -> bool,
     policy: kept::RateReuse,
     even_groups: bool,
+    companions: Option<&mut dyn encode::Av1Muxes>,
     prepare: impl FnOnce(&mut Cx<'_>),
     delivered: impl FnOnce(&Cx<'_>),
 ) -> Result<Report> {
@@ -394,7 +402,7 @@ async fn export_with_setup(
     let render = RenderEnd(job.accel.filter(|_| job.options.caches.is_none()));
     // (dropped before `render`: an export that panics leaves none of the files it opened)
     let mut outputs = RemoveOutputs(Some(&cx));
-    let mut r = export_with(&cx, progress, t0).await;
+    let mut r = export_with(&cx, progress, t0, companions).await;
     if let Err(error) = check_vector_draw(&cx.vector_failure) {
         // A parent composition or effect may have cached a partial frame.
         if let Some(caches) = &job.options.caches {
@@ -483,7 +491,12 @@ impl Drop for RemoveOutputs<'_, '_> {
     }
 }
 
-async fn export_with(cx: &Cx<'_>, progress: &mut dyn FnMut(&Progress) -> bool, t0: Instant) -> Result<Report> {
+async fn export_with(
+    cx: &Cx<'_>,
+    progress: &mut dyn FnMut(&Progress) -> bool,
+    t0: Instant,
+    companions: Option<&mut dyn encode::Av1Muxes>,
+) -> Result<Report> {
     use plan::{ExportPlan, Writer};
 
     let comp = cx.comp().ok_or(ExportError::NoComp)?;
@@ -494,7 +507,7 @@ async fn export_with(cx: &Cx<'_>, progress: &mut dyn FnMut(&Progress) -> bool, t
     let (w, h) = plan.coded_size();
     hardware::note_format(cx);
     let mut report = match plan.writer() {
-        Writer::IsoMovie => encode::movie(cx, comp, w, h, &mut st).await?,
+        Writer::IsoMovie => encode::movie(cx, comp, w, h, &mut st, companions).await?,
         Writer::Gif => gif_export(cx, comp, w, h, &mut st).await?,
         Writer::WebM => webm::webm(cx, comp, w, h, &mut st).await?,
         Writer::Wav => webm::audio_file(cx, comp, false, &mut st)?,
