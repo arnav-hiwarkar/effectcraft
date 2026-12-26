@@ -4854,6 +4854,81 @@ mod tests {
     }
 
     #[test]
+    fn shared_memory_after_warmup_prices_the_uncropped_frame_and_all_pending_pairs() {
+        use effectcraft_project::render_queue::RenderSettings;
+        if overridden(&[GPU_INFLIGHT_ENV, CPU_INFLIGHT_ENV, RENDERER_ENV]) {
+            return;
+        }
+        struct Shared;
+        impl effectcraft_render::Accelerator for Shared {
+            fn name(&self) -> String {
+                "shared".into()
+            }
+            fn comp_frame(&self, _: &Renderer, _: effectcraft_project::ItemId, _: Tick) -> Option<Image> {
+                Some(Image::filled(65, 37, [0.0; 4]))
+            }
+            fn supports_effect(&self, _: &str) -> bool {
+                false
+            }
+            fn effects(&self, _: &[effectcraft_render::FxStep], _: &effectcraft_effects::Buf, _: Option<f32>) -> Option<effectcraft_effects::Buf> {
+                None
+            }
+            fn shared_frame_estimate(&self, canvas: (u32, u32)) -> Option<FrameMemory> {
+                assert_eq!(canvas, (65, 37));
+                Some(FrameMemory { budget: 2048, peak: 256, frame: 256, reserve: 128 })
+            }
+            fn yuv420_slots(&self, w: u32, h: u32, _: Yuv420, room: u64) -> usize {
+                assert_eq!((w, h), (16, 8));
+                (room / 64).min(3) as usize
+            }
+        }
+        let mut p = Project::default();
+        p.settings.gpu_acceleration = true;
+        let comp = Comp::new(65, 37, effectcraft_time::FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let cid = p.add_item("Comp", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
+        let mut output = OutputModule::for_format(OutputFormat::H264);
+        output.crop.enabled = true;
+        output.crop.right = 49;
+        output.crop.bottom = 29;
+        let free = AtomicUsize::new(4096);
+        let read = || Some(free.load(Ordering::Relaxed) as u64).filter(|&n| n != 0);
+        let renderer = Mutex::new(Some(Backend::Gpu));
+        let job = Job {
+            project: &p,
+            footage: &effectcraft_render::NoFootage,
+            expr: None,
+            accel: Some(&Shared),
+            comp: cid,
+            settings: &RenderSettings::default(),
+            output: &output,
+            path: "/h/f.mp4",
+            sink: None,
+            nested_switches: true,
+            options: crate::JobOptions { renderer: Some(&renderer), recent_free_memory: Some(&read), ..Default::default() },
+        };
+        let cx = Cx::new(&job);
+        let comp = cx.comp().unwrap();
+        let size = output.output_size(comp, job.settings);
+        let window = || cx.plane_window(size, Yuv420::default());
+        assert_eq!(cx.gpu_cap(), Some(1));
+        assert_eq!(window(), (1, 1));
+        cx.frame_on(comp, 0, crate::JobRenderer::Gpu);
+        assert!(cx.gpu_cap().unwrap() > 1);
+        assert!(window().1 > 1);
+        // Half the free memory covers cache growth, one extra frame and two pairs.
+        let pair_room = 2 * (128 + 256 + 2 * 64);
+        free.store(pair_room, Ordering::Relaxed);
+        assert_eq!(window(), (2, 1));
+        free.store(pair_room - 1, Ordering::Relaxed);
+        assert_eq!(window(), (1, 1));
+        free.store(0, Ordering::Relaxed);
+        assert_eq!(cx.gpu_cap(), Some(1), "lost host telemetry");
+        assert_eq!(window(), (1, 1));
+        free.store(4096, Ordering::Relaxed);
+        assert!(window().1 > 1, "the next batch can recover");
+    }
+
+    #[test]
     fn auto_gpu_frames_settle_after_the_first_gpu_frame() {
         // #3335: one GPU frame at a time until a frame measured the memory, then Auto's count
         // for the rest of the job; the setting skips the measurement.
