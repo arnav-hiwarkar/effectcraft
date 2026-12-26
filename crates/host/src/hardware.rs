@@ -203,7 +203,7 @@ impl std::str::FromStr for VideoAdapter {
         // A mode fixes both the speed control and the rate policy. Keep
         // older, bitrate-only Intel selectors and generic CQP independent.
         if let Some((name, mode)) = api.split_once('-')
-            && let Some((preset, control)) = mode.split_once('-')
+            && let Some((preset, control)) = mode.strip_prefix("clone-").unwrap_or(mode).split_once('-')
             && let Some(provider @ (VideoProvider::Qsv | VideoProvider::Amf)) = VideoProvider::advertised(name)
         {
             let valid = match provider {
@@ -604,7 +604,10 @@ fn packets(from: Vec<EncodedPacket>) -> Vec<HardwarePacket> {
 
 impl HardwareJob for Job<'_> {
     fn description(&self) -> String {
-        self.description.clone()
+        match self.opened.nvenc_observation() {
+            Some(observation) => format!("{}, {observation}, quality unverified", self.description),
+            None => self.description.clone(),
+        }
     }
     fn on_hardware(&self) -> bool {
         self.opened.hardware && self.opened.bridge.is_none()
@@ -744,7 +747,7 @@ fn tuned_sessions_decline_incompatible_rate_or_format_before_launch() {
         transfer: 1,
         matrix: 1,
     };
-    for preset in ["qsv-lp7", "qsv-std1", "amf-speed", "amf-balanced", "amf-quality"] {
+    for preset in ["qsv-lp7", "qsv-std1", "amf-speed", "amf-balanced", "amf-quality", "qsv-clone-lp7", "amf-clone-speed"] {
         for (mode, request) in [
             ("vbr", base),
             ("cqp", HardwareRequest { quality: None, ..base }),
