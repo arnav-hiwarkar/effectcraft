@@ -11,6 +11,9 @@ use super::{Open, Result, invalid};
 
 pub(super) const CUT: usize = 6;
 const PREFIX: usize = 3;
+// Keep enough headroom for pipelining in the eight-picture delivery window.
+// A one-picture response alone cannot substantiate this request.
+const DEPTH: usize = 2;
 pub(super) type Trace = [usize; CUT + 1];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,24 +34,30 @@ impl Trial {
             return Err(invalid("NVENC trials require VBR without B pictures"));
         }
         match value.and_then(OsStr::to_str) {
+            Some("control") => Ok(Self::Control),
             Some("lookahead") => Ok(Self::Lookahead),
             Some("spatial") => Ok(Self::Spatial),
             Some("temporal") => Ok(Self::Temporal),
             Some("split") => Err(invalid("cannot verify split encoding with a single-slice provider")),
-            _ => Err(invalid("expected lookahead, spatial or temporal for the NVENC trial")),
+            _ => Err(invalid("expected control, lookahead, spatial or temporal for the NVENC trial")),
         }
     }
 
-    pub fn apply(self, command: &mut Command, codec: Codec) {
+    fn depth(self) -> usize {
+        if self == Self::Lookahead { DEPTH } else { 0 }
+    }
+
+    pub fn apply(self, command: &mut Command, codec: Codec) -> &mut Command {
         // Identical queuing, preset, GOP and scene policy in both arms.
         // Leave room for lookahead plus pipeline latency within DELAY.
         command.args(["-gpu", "0", "-forced-idr", "1", "-preset", "p4", "-delay", "7", "-surfaces", "12", "-no-scenecut", "1"]);
-        command.args(["-rc-lookahead", if self == Self::Lookahead { "4" } else { "0" }]);
+        command.arg("-rc-lookahead").arg(self.depth().to_string());
         command.args(["-spatial-aq", if self == Self::Spatial { "1" } else { "0" }]);
         command.args(["-temporal-aq", if self == Self::Temporal { "1" } else { "0" }]);
         if codec == Codec::Hevc {
             command.args(["-split_encode_mode", "disabled"]);
         }
+        command
     }
 
     // Run disposable sessions sequentially before starting the retained one.
@@ -56,17 +65,20 @@ impl Trial {
     // on identical earlier pictures for lookahead, only in the tuned arm.
     pub fn reference(self, mut run: impl FnMut(Self, bool) -> Result<Trace>) -> Result<Trace> {
         let control = run(Self::Control, false)?;
+        // Interleave the arms so a change after the first pair of opens
+        // cannot masquerade as a repeatable difference.
+        let tuned = run(self, false)?;
         if run(Self::Control, false)? != control {
             return Err(invalid("unstable NVENC control probe"));
         }
-        let tuned = run(self, false)?;
         if control == tuned {
             return Err(invalid("no observable NVENC trial effect"));
         }
         if self == Self::Lookahead {
             let a = run(Self::Control, true)?;
             let b = run(self, true)?;
-            if a[..PREFIX] != control[..PREFIX] || b[..PREFIX] == tuned[..PREFIX] {
+            let last = PREFIX - DEPTH;
+            if a[..PREFIX] != control[..PREFIX] || b[..=last] == tuned[..=last] {
                 return Err(invalid("NVENC lookahead did not isolate a future-frame effect"));
             }
         }
@@ -75,16 +87,17 @@ impl Trial {
 
     pub fn receipt(self) -> Option<Value> {
         let requested = match self {
+            Self::Control => "control",
             Self::Lookahead => "lookahead",
             Self::Spatial => "spatial",
             Self::Temporal => "temporal",
-            _ => return None,
+            Self::Off => return None,
         };
         Some(json!({
             "requested": requested,
-            "requested_lookahead": if self == Self::Lookahead { 4 } else { 0 },
-            "probe_sessions": if self == Self::Lookahead { 6 } else { 4 },
-            "evidence": "repeatable_slice_length_change",
+            "requested_lookahead": self.depth(),
+            "probe_sessions": match self { Self::Control => 1, Self::Lookahead => 6, _ => 4 },
+            "evidence": if self == Self::Control { "control_only" } else { "repeatable_slice_length_change" },
             "driver_readback": false,
             "quality_verified": false
         }))
@@ -121,7 +134,7 @@ mod tests {
 
     #[test]
     fn refuses_ambiguous_or_unobservable_trials_without_changing_other_providers() {
-        for name in ["", "spatial,temporal", "split", "control", "auto"] {
+        for name in ["", "spatial,temporal", "split", "auto"] {
             assert!(Trial::parse(Some(name.as_ref()), "nvenc", Rate::Vbr, false).is_err());
         }
         let value = Some(OsStr::new("temporal"));
@@ -174,23 +187,25 @@ mod tests {
 
     #[test]
     fn lookahead_requires_a_future_effect_unique_to_the_treatment() {
-        let run = |control_sensitive, tuned_sensitive| {
+        let run = |control_sensitive, lead: usize| {
             Trial::Lookahead.reference(|arm, alternate| {
                 let tuned = arm == Trial::Lookahead;
                 let mut lengths = [100 + usize::from(tuned); CUT + 1];
                 if alternate {
                     lengths[PREFIX] += 7;
-                    let sensitive = if tuned { tuned_sensitive } else { control_sensitive };
-                    if sensitive {
+                    if tuned {
+                        lengths[PREFIX - lead] += 1;
+                    } else if control_sensitive {
                         lengths[PREFIX - 1] += 1;
                     }
                 }
                 Ok(lengths)
             })
         };
-        assert!(run(false, false).is_err());
-        assert!(run(true, true).is_err());
-        assert!(run(false, true).is_ok());
+        assert!(run(false, 0).is_err());
+        assert!(run(false, DEPTH - 1).is_err());
+        assert!(run(true, DEPTH).is_err());
+        assert!(run(false, DEPTH).is_ok());
     }
 
     #[test]

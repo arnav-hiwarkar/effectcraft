@@ -292,11 +292,11 @@ impl Job {
         if reorder && plan.keyint < 3 {
             return Err(invalid("a reordered group needs at least three pictures"));
         }
-        if install.trial == Trial::Off {
-            return Self::probe(install, plan, end, by, Trial::Off, false).map(|(job, _)| job);
-        }
-        if plan.keyint <= nvenc::CUT as u32 {
+        if install.trial != Trial::Off && plan.keyint <= nvenc::CUT as u32 {
             return Err(invalid("NVENC trial needs a GOP longer than the probe cut"));
+        }
+        if matches!(install.trial, Trial::Off | Trial::Control) {
+            return Self::probe(install, plan, end, by, install.trial, false).map(|(job, _)| job);
         }
         let expected = install.trial.reference(|trial, alternate| {
             let (mut job, trace) = Self::probe(install, plan.clone(), end, by, trial, alternate)?;
