@@ -225,6 +225,26 @@ mod tests {
     }
 
     #[test]
+    fn a_small_card_on_an_odd_uhd_grid_does_not_visit_the_whole_spin() {
+        // Count the exact sample ranges without allocating a UHD picture.
+        let (w, h) = (3841, 2161);
+        let grid = Grid { center: (1920.5, 1080.5), max: (w as f64 - 0.5, h as f64 - 0.5) };
+        let bounds = [1860, 1035, 1980, 1125];
+        let mut visited = 0;
+        for i in 0..RADIAL_BLUR_SAMPLES {
+            let (s, c) = radial_blur_spin_degrees(i, 360.0).to_radians().sin_cos();
+            for y in 0..h {
+                let cols = grid.columns(Pose::Spin(s, c), y, w, bounds);
+                if y == 1080 {
+                    assert!(cols.contains(&1920));
+                }
+                visited += cols.len();
+            }
+        }
+        assert!(visited < w * h * RADIAL_BLUR_SAMPLES / 10);
+    }
+
+    #[test]
     fn odd_dense_spins_and_zooms_keep_the_original_sample_order() {
         let mut img = Image::new(33, 17);
         for (i, p) in img.data.iter_mut().enumerate() {
