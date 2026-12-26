@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use craft_frame::VideoFrame;
 use craft_media_source::cancel::cancelled;
 
-use super::{Batch, CLOCK, Codec, Format, output};
+use super::{Batch, CLOCK, Codec, output};
 
 static BUSY: AtomicBool = AtomicBool::new(false);
 
@@ -71,7 +71,8 @@ impl Install {
         Ok(Self { executable, api, device })
     }
 
-    fn command(&self, format: Format) -> Command {
+    fn command(&self, batch: Batch) -> Command {
+        let format = batch.format;
         // Require a hardware surface as the *input* to hwdownload. No upload
         // filter or implicit conversion can paper over a software decode.
         let codec = match format.codec {
@@ -84,7 +85,11 @@ impl Install {
         cmd.args(["-nostdin", "-v", "quiet", "-nostats", "-xerror", "-max_alloc", "67108864", "-filter_threads", "1", "-noauto_conversion_filters"]);
         cmd.args(["-hwaccel", self.api, "-hwaccel_device", &self.device, "-hwaccel_output_format", self.api]);
         cmd.args(["-threads:v", "1", "-err_detect", "explode", "-c:v", codec, "-protocol_whitelist", "pipe", "-f", "mov", "-i", "pipe:0"]);
-        cmd.args(["-map", "0:v:0", "-copyts", "-fps_mode", "passthrough", "-vf", &format!("hwdownload,format={pixel}")]);
+        // Count decoded pictures, preserving PTS. Missing preroll then also
+        // drops a wanted frame and fails the count or ordinal check.
+        let skip = batch.download - batch.start;
+        let filter = if skip == 0 { format!("hwdownload,format={pixel}") } else { format!("trim=start_frame={skip},hwdownload,format={pixel}") };
+        cmd.args(["-map", "0:v:0", "-copyts", "-fps_mode", "passthrough", "-vf", &filter]);
         cmd.args(["-c:v", "rawvideo", "-threads:v", "1", "-pix_fmt", pixel, "-enc_time_base", &format!("1:{CLOCK}")]);
         cmd.args(["-f", "tee", "[f=framecrc:flush_packets=1]pipe:2|[f=rawvideo:flush_packets=1]pipe:1"]);
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -93,7 +98,7 @@ impl Install {
 
     pub(super) fn decode(&self, batch: Batch, input: Vec<u8>, permit: Arc<Permit>) -> io::Result<Vec<VideoFrame>> {
         let deadline = Instant::now() + Duration::from_secs(12);
-        let mut child = Running { child: Some(self.command(batch.format).spawn()?), permit };
+        let mut child = Running { child: Some(self.command(batch).spawn()?), permit };
         let process = child.child.as_mut().ok_or_else(stopped)?;
         let mut stdin = process.stdin.take().ok_or_else(stopped)?;
         let stdout = process.stdout.take().ok_or_else(stopped)?;

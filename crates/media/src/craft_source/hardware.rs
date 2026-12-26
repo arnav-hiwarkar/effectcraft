@@ -1,4 +1,4 @@
-//! Optional Linux hardware reads. One private, seek-independent video fragment per
+//! Optional hardware reads. One private, seek-independent video fragment per
 //! batch. A failed batch has no effect on the software decoder or its cache.
 mod output;
 mod process;
@@ -173,27 +173,33 @@ fn picture(codec: Codec, mut data: &[u8], sync: bool) -> bool {
 struct Batch {
     format: Format,
     start: usize,
+    // First frame on the raw and framecrc pipes. Earlier pictures only
+    // establish decoder references on backends that can trim on the device.
+    download: usize,
     target: usize,
     end: usize,
 }
 
 impl Batch {
-    fn plan(format: Format, track: &Track, target: usize, room: usize, slots: usize) -> Option<Self> {
+    fn plan(format: Format, track: &Track, target: usize, room: usize, slots: usize, surface_trim: bool) -> Option<Self> {
         let start = track.sync_sample_before(target);
+        if start > target || !track.samples.get(start)?.is_sync {
+            return None;
+        }
+        let download = if surface_trim { target } else { start };
         let keep = slots.min(16).min(room.min(WINDOW_LIMIT) / format.bytes());
-        let cap = MAX_FRAMES.min(OUTPUT_LIMIT / format.bytes());
-        let limit = (target + keep).min(start + cap).min(track.samples.len());
+        let limit = (target + keep).min(start + MAX_FRAMES).min(download + OUTPUT_LIMIT / format.bytes()).min(track.samples.len());
         let mut bytes = 0;
         let mut end = start;
         while end < limit {
             let sample = &track.samples[end];
-            if sample.is_sync != (end == start) || sample.size as usize > INPUT_LIMIT - bytes {
+            if (!surface_trim && sample.is_sync && end != start) || sample.size as usize > INPUT_LIMIT - bytes {
                 break;
             }
             bytes += sample.size as usize;
             end += 1;
         }
-        (start <= target && target < end).then_some(Self { format, start, target, end })
+        (target < end).then_some(Self { format, start, download, target, end })
     }
 
     fn fragment(self, file: &Mp4File, source: &dyn ByteSource, index: usize) -> Option<Vec<u8>> {
@@ -212,7 +218,7 @@ impl Batch {
                 return None;
             }
             let data = file.read_sample(source, index, i).ok()?;
-            let is_sync = i == self.start;
+            let is_sync = track.samples[i].is_sync;
             if !picture(self.format.codec, &data, is_sync) {
                 return None;
             }
@@ -271,7 +277,7 @@ impl Route {
         }
         self.clear();
         let Some((format, install)) = &self.ready else { return Ok(None) };
-        let Some(batch) = Batch::plan(*format, track, target, room, slots) else { return Ok(None) };
+        let Some(batch) = Batch::plan(*format, track, target, room, slots, cfg!(target_os = "macos")) else { return Ok(None) };
         let Some(permit) = process::Permit::acquire() else { return Ok(None) };
         let Some(input) = batch.fragment(file, source, index) else {
             if cancelled() {
@@ -320,20 +326,41 @@ mod tests {
         assert!(regular(track));
         let format = Format { width: track.width, height: track.height, codec: Codec::Avc, ten: false };
         for target in [10, 5, 0, 7, 2, 9] {
-            let run = Batch::plan(format, track, target, WINDOW_LIMIT, 16).unwrap();
+            let run = Batch::plan(format, track, target, WINDOW_LIMIT, 16, false).unwrap();
             assert_eq!(run.start, track.sync_sample_before(target));
             assert!(run.start <= target && target < run.end);
             assert!(track.samples[run.start].is_sync);
             assert!(track.samples[run.start + 1..run.end].iter().all(|s| !s.is_sync));
             assert!(run.end == track.samples.len() || track.samples[run.end].is_sync);
-            assert!(Batch::plan(format, track, target, format.bytes() - 1, 16).is_none());
-            assert!(Batch::plan(format, track, target, WINDOW_LIMIT, 0).is_none());
-            let one = Batch::plan(format, track, target, format.bytes(), 16).unwrap();
+            assert!(Batch::plan(format, track, target, format.bytes() - 1, 16, false).is_none());
+            assert!(Batch::plan(format, track, target, WINDOW_LIMIT, 0, false).is_none());
+            let one = Batch::plan(format, track, target, format.bytes(), 16, false).unwrap();
             assert_eq!(one.end, target + 1);
         }
         let reordered = generated_h264_movie(12, 12, 2);
         let file = isobmff::open(reordered.bytes.as_ref()).unwrap();
         assert!(!regular(&file.tracks[0]));
+    }
+
+    #[test]
+    fn surface_window_keeps_sync_points_but_only_downloads_requested_suffix() {
+        let movie = generated_h264_movie(11, 4, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: track.width, height: track.height, codec: Codec::Avc, ten: false };
+        let target = 3;
+        let run = Batch::plan(format, track, target, format.bytes() * 3, 16, true).unwrap();
+        assert!(run.start < run.download);
+        assert_eq!(run.download, target);
+        assert_eq!(run.end - run.download, 3);
+        assert!(track.samples[run.download + 1..run.end].iter().any(|s| s.is_sync));
+        let deep = Format { width: 3840, height: 2160, codec: Codec::Hevc, ten: true };
+        let movie = generated_h264_movie(60, 60, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let tail = Batch::plan(deep, track, 59, WINDOW_LIMIT, 16, true).unwrap();
+        assert!((tail.end - tail.start) * deep.bytes() > super::OUTPUT_LIMIT);
+        assert_eq!(tail.end - tail.download, 1);
     }
 
     #[test]
