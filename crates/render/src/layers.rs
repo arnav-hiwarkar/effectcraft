@@ -672,8 +672,8 @@ impl<'a> Renderer<'a> {
         }
         // Sub-samples sum straight into one buffer (each warp is row-parallel).
         let mut source = WarpSource::new(&buf.img);
-        if source.blend_shutter(target, &pl.matrices, &opts) {
-            return None;
+        if let Some(drawn) = source.blend_shutter_changed(target, &pl.matrices, &opts, quantize) {
+            return Some(drawn);
         }
         // Like the whole shutter below, average all samples before applying opacity,
         // blend mode and the caller's eventual quantisation.
@@ -987,13 +987,9 @@ impl<'a> Renderer<'a> {
         window: Option<color::PxRect>,
     ) -> Option<(Image, u32, u32)> {
         if pl.matrices.len() != 1 {
-            // The same consumer reads each shutter sample. Keep the full
-            // sample count as the denominator, even for clipped-away poses.
-            let sum = WarpOpts { sampling: pl.sampling, clip: window.map(|r| r.to_rect()), ..Default::default() };
-            let (acc, x, y) = WarpSource::new(&buf.img).isolated(size, &pl.matrices, &sum)?;
-            let mut img = Image::new(acc.width, acc.height);
-            img.blend_from(&acc, BlendMode::Normal, opacity, 0);
-            return Some((img, x, y));
+            return WarpSource::new(&buf.img).isolated_shutter_window(
+                size, &pl.matrices, pl.sampling, opacity, window.map(|r| r.to_rect()),
+            );
         }
         let clip = match (window, self.clip) {
             (Some(a), Some(b)) => Some(a.intersect(b)),
