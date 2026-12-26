@@ -600,6 +600,15 @@ impl<'a> Renderer<'a> {
     /// pixel buffer. This describes placement only, including every adaptive
     /// shutter sample. Opacity, matte input and compositing remain separate.
     pub fn plain_solid_placement(&self, ctx: &EvalCtx, layer: &Layer) -> Option<Placement> {
+        self.plain_solid_window(ctx, layer).map(|window| self.window_placement(ctx, layer, window))
+    }
+
+    pub(crate) fn plain_solid_rect(&self, ctx: &EvalCtx, layer: &Layer, w: u32, h: u32) -> Option<color::PxRect> {
+        let window = self.plain_solid_window(ctx, layer)?;
+        Some(land_size(&self.window_placement(ctx, layer, window), window.size, w, h))
+    }
+
+    fn plain_solid_window(&self, ctx: &EvalCtx, layer: &Layer) -> Option<SourceWindow> {
         if !self.independent_2d(ctx, layer)
             || layer.switches.adjustment
             || layer.layer_styles().is_some()
@@ -609,8 +618,7 @@ impl<'a> Renderer<'a> {
             return None;
         }
         let grid = self.solid_grid(layer)?;
-        let window = SourceWindow { size: [grid.width, grid.height], offset: [0.0; 2], scale: grid.scale };
-        Some(self.window_placement(ctx, layer, window))
+        Some(SourceWindow { size: [grid.width, grid.height], offset: [0.0; 2], scale: grid.scale })
     }
 
     fn window_placement(&self, ctx: &EvalCtx, layer: &Layer, window: SourceWindow) -> Placement {
@@ -1820,8 +1828,12 @@ pub(crate) fn styled_rect(layer: &Layer, st: &StyledLayer, pl: &StyledPlacement,
 
 /// Canvas pixels (of `w` × `h`) that `buf` may cover at any of `at`'s sub-samples.
 pub(crate) fn land_rect(at: &Placement, buf: &Buf, w: u32, h: u32) -> color::PxRect {
+    land_size(at, [buf.img.width, buf.img.height], w, h)
+}
+
+fn land_size(at: &Placement, size: [u32; 2], w: u32, h: u32) -> color::PxRect {
     let empty = color::PxRect { x0: 0, y0: 0, x1: 0, y1: 0 };
-    let (bw, bh) = (buf.img.width as f64, buf.img.height as f64);
+    let [bw, bh] = size.map(f64::from);
     let mut r = empty;
     for m in &at.matrices {
         let c = [(0.0, 0.0), (bw, 0.0), (0.0, bh), (bw, bh)].map(|(x, y)| m.apply(vec2(x, y)));

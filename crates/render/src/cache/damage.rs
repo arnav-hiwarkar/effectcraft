@@ -326,13 +326,20 @@ impl<'a> Renderer<'a> {
             }
             // (not kept, it would be drawn for this alone)
             LayerSource::Comp { .. } if self.nested_content_key(ctx, layer).is_none() => return None,
-            _ => match self.styled(ctx, layer, None) {
-                None => nothing,
-                Some(st) => {
+            _ => {
+                // A changed solid can miss the output crop at both times. Bound it
+                // with the actual shutter matrices before allocating any pixels.
+                if matches!(layer.source, LayerSource::Solid { .. })
+                    && let Some(rect) = self.plain_solid_rect(ctx, layer, w, h)
+                {
+                    rect
+                } else if let Some(st) = self.styled(ctx, layer, None) {
                     let at = self.styled_placement(ctx, layer, &st);
                     crate::layers::styled_rect(layer, &st, &at, styles::blending(ctx, layer).knockout > 0, w, h)
+                } else {
+                    nothing
                 }
-            },
+            }
         };
         if !self.stays_inside(ctx, layer, r) {
             return None;

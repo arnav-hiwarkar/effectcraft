@@ -268,6 +268,34 @@ fn frames_patched_from_the_frame_before_match_frames_drawn_whole() {
     }
 }
 
+#[test]
+fn solid_damage_covers_the_shutter_without_materializing_either_pose() {
+    use crate::pipeline::MASKED_SOURCE_BUILDS;
+
+    let (mut p, cid, mut comp) = setup();
+    let at = |k| FrameRate::FPS_30.tick_of(k);
+    let mut layer = solid(&mut p, &comp, [0.8, 0.3, 0.1], 201, 101);
+    position(&mut layer, &[(at(0), -99.0), (at(3), -63.0)]);
+    layer.props.prop_mut("transform/rotation").unwrap().value = Value::Scalar(7.0);
+    layer.switches.motion_blur = true;
+    comp.enable_motion_blur = true;
+    comp.layers.push(layer);
+    *p.comp_mut(cid).unwrap() = comp;
+    let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    MASKED_SOURCE_BUILDS.set(0);
+    let Damage::Rect(rect) = r.damage(cid, at(1), at(2), &DrawnRects::default()) else { panic!("expected a partial repaint") };
+    assert_eq!(MASKED_SOURCE_BUILDS.get(), 0);
+    let mut old = r.comp_frame(cid, at(1));
+    let new = r.comp_frame(cid, at(2));
+    assert!(old != new);
+    let patch = r.comp_region(cid, at(2), rect);
+    for (y, row) in patch.data.chunks(patch.width as usize).enumerate() {
+        let start = (rect.y0 as usize + y) * old.width as usize + rect.x0 as usize;
+        old.data[start..start + row.len()].copy_from_slice(row);
+    }
+    assert!(old == new);
+}
+
 /// A frame drawn without a picture that may be there by now, or through a file that may have been
 /// edited since, is not what the next one is patched from.
 #[test]
