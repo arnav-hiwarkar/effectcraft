@@ -1664,15 +1664,16 @@ mod tests {
         let fill = [21, 31, 41, 111];
         let mut scratch = Vec::new();
         for (sampling, angle, scale, mode) in [
-            (Sampling::Nearest, 31.0, 1.0, BlendMode::Normal),
+            (Sampling::Nearest, 31.0, 1.0_f64, BlendMode::Normal),
             (Sampling::Bilinear, -31.0, -1.0, BlendMode::Dissolve),
             (Sampling::Bicubic, 44.0, 0.375, BlendMode::Screen),
+            (Sampling::Bilinear, 40.0, 1.0, BlendMode::Normal),
         ] {
             let matrix = Mat3::translate(vec2(257.25, 159.5))
                 * Mat3::rotate_deg(angle)
                 * Mat3::scale(vec2(scale, scale.abs()))
                 * Mat3::translate(vec2(-256.5, -3.5));
-            let opts = WarpOpts { sampling, mode, clip: Some(Rect::new(13.0, 7.0, 491.0, 309.0)), seed: 53, opacity: 0.87 };
+            let opts = WarpOpts { sampling, mode, clip: Some(Rect::new(13.0, 7.0, 491.0, 319.0)), seed: 53, opacity: 0.87 };
             let known = Known { bytes: || None, clear: || None };
             let Planned::Later(warp) = Warp::plan((512, 319), Borrowed(&src), known, &matrix, &opts, Some(255.0)) else {
                 panic!("expected deferred placement")
@@ -1688,6 +1689,10 @@ mod tests {
                 let mut expected = base.clone();
                 draw_warps_bytes(&mut expected, 512, &layers, None);
                 assert!(expected != base);
+                if angle == 40.0 {
+                    // Exercise a real last scan line with no partner.
+                    assert_ne!(&expected[318 * 512..], &base[318 * 512..]);
+                }
                 // The synthetic last row is clear padding for the odd canvas.
                 base.resize(512 * 320, fill);
                 expected.resize(512 * 320, fill);
