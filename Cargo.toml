@@ -82,6 +82,8 @@ memory-stats = "1.2"
 # All date/time conversion goes through chrono (no hand-rolled calendar code beyond the 400-year range extension; AGENTS.md).
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 rayon = "1"
+# Safe run-time choice of AVX2 (MIT; exr and gemm use it too).
+pulp = { version = "0.22.3", default-features = false, features = ["std", "x86-v3"] }
 # std::time::Instant/SystemTime on native; the browser clock on wasm32 (std's panic there).
 web-time = "1"
 gif = "0.14"

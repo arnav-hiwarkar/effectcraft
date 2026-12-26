@@ -3,6 +3,8 @@
 
 use rayon::prelude::*;
 
+use crate::wide::wide;
+
 /// `v / 255` for every 8-bit `v` (the same values as dividing).
 pub const UNIT8: [f32; 256] = {
     let mut t = [0.0; 256];
@@ -57,6 +59,14 @@ fn chroma<T, const N: usize>(top: &[f32; N], bottom: &[f32; N], out: &mut [T], q
 /// Each chroma cell is summed in raster order. Regrouping the sums
 /// can change which way a half-step rounds.
 pub fn yuv420_row_pair<T>(rgba: &[u8], y: &mut [T], u: &mut [T], v: &mut [T], quantize: impl Fn(f32) -> T) {
+    wide(
+        #[inline(always)]
+        || row_pair_loops(rgba, y, u, v, quantize),
+    )
+}
+
+#[inline(always)]
+fn row_pair_loops<T>(rgba: &[u8], y: &mut [T], u: &mut [T], v: &mut [T], quantize: impl Fn(f32) -> T) {
     let pixels = rgba.as_chunks::<4>().0;
     let w = pixels.len() / 2;
     let (top, bottom) = pixels.split_at(w);

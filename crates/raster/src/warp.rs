@@ -688,7 +688,10 @@ impl<S: AsRef<Image>> Warp<S> {
             match (&self.bytes, D::bytes(row)) {
                 (Some(bytes), Some(row)) => bytes_row(&warp, bytes, top + i, row),
                 _ => {
-                    warp.draw(top + i, row, mix);
+                    crate::wide::wide(
+                        #[inline(always)]
+                        || warp.draw(top + i, row, mix),
+                    );
                 }
             }
         }

@@ -5,6 +5,7 @@
 
 use rayon::prelude::*;
 
+use crate::wide::wide;
 use crate::{Image, Px, expand_u8, quantize_px_u8, round_half_up, whole};
 
 /// What a canvas is made of.
@@ -125,6 +126,14 @@ pub(crate) fn over_row<D: Dot>(row: &mut [D], src: &[Px], opacity: f32, levels: 
 /// (not inlined, for the same reason)
 #[inline(never)]
 fn over_part<D: Dot, const FADE: bool>(row: &mut [D], src: &[Px], opacity: f32, levels: Option<(f32, f32)>) {
+    wide(
+        #[inline(always)]
+        || over_loops::<D, FADE>(row, src, opacity, levels),
+    )
+}
+
+#[inline(always)]
+fn over_loops<D: Dot, const FADE: bool>(row: &mut [D], src: &[Px], opacity: f32, levels: Option<(f32, f32)>) {
     let (blocks, rest) = row.as_chunks_mut::<4>();
     let (src_blocks, src_rest) = src.as_chunks::<4>();
     for (d, s) in blocks.iter_mut().zip(src_blocks) {
@@ -156,6 +165,14 @@ pub fn quantize_row(row: &mut [Px], levels: f32) {
 /// (not inlined, as [`over_part`])
 #[inline(never)]
 fn quantize_part(row: &mut [Px], levels: f32) {
+    wide(
+        #[inline(always)]
+        || quantize_loops(row, levels),
+    )
+}
+
+#[inline(always)]
+fn quantize_loops(row: &mut [Px], levels: f32) {
     let inv = 1.0 / levels;
     let (blocks, rest) = row.as_chunks_mut::<4>();
     for p in blocks {
@@ -279,6 +296,14 @@ impl Bytes {
 /// that shows, `d * (255 - a) / 255` steps, is never halfway between two of them (255 is odd), and
 /// nearest to halfway it is 1/510 off, far more than a float's error. So it rounds the same here.
 pub(crate) fn over_bytes(row: &mut [[u8; 4]], src: &[[u8; 4]]) {
+    wide(
+        #[inline(always)]
+        || over_bytes_loops(row, src),
+    )
+}
+
+#[inline(always)]
+fn over_bytes_loops(row: &mut [[u8; 4]], src: &[[u8; 4]]) {
     const N: usize = 16;
     let (blocks, rest) = row.as_chunks_mut::<N>();
     let (src_blocks, src_rest) = src.as_chunks::<N>();

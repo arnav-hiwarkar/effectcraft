@@ -4,6 +4,8 @@
 
 use rayon::prelude::*;
 
+use crate::wide::wide;
+
 /// Values worked on side by side along a row: four rows of pixels, or sixteen of a mask.
 const ROWS: usize = 16;
 /// Values worked on side by side along a column of all but the narrowest pictures: eight columns
@@ -13,6 +15,14 @@ const COLS: usize = 32;
 /// One box pass of radius `r` (window 2r + 1) along `src` into `out`: a running sum, started
 /// afresh every `block` steps. `repeat` = the ends extend, otherwise zero.
 fn pass<const M: usize>(src: &[[f32; M]], out: &mut [[f32; M]], r: usize, block: usize, repeat: bool) {
+    wide(
+        #[inline(always)]
+        || pass_loops(src, out, r, block, repeat),
+    )
+}
+
+#[inline(always)]
+fn pass_loops<const M: usize>(src: &[[f32; M]], out: &mut [[f32; M]], r: usize, block: usize, repeat: bool) {
     let (Some(&first), Some(&last)) = (src.first(), src.last()) else { return };
     let end = src.len() - 1;
     let norm = 1.0 / r.saturating_mul(2).saturating_add(1) as f32;

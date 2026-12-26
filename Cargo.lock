@@ -3403,6 +3403,7 @@ dependencies = [
  "craft-exr",
  "effectcraft-color",
  "effectcraft-geom",
+ "pulp",
  "rayon",
  "tempfile",
 ]

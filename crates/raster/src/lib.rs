@@ -13,12 +13,15 @@ pub mod inpaint;
 mod over;
 pub mod scopes;
 pub mod warp;
+mod wide;
 pub mod yuv;
 
 pub use over::{Bytes, Stored, quantize_row};
 
 use effectcraft_color::{BlendMode, blend_pixel};
 use rayon::prelude::*;
+
+use crate::wide::wide;
 
 pub use blur::{
     RADIAL_BLUR_SAMPLES, box_blur, box_blur_mask, directional_blur, gaussian_blur, gaussian_blur_exact, gaussian_blur_unbounded, gaussian_blur_unbounded_at,
@@ -118,6 +121,14 @@ pub enum Pack {
 impl Pack {
     /// Write the bytes of `px` to `out`.
     pub(crate) fn write(self, px: &[Px], out: &mut [u8]) {
+        wide(
+            #[inline(always)]
+            || self.write_loops(px, out),
+        )
+    }
+
+    #[inline(always)]
+    fn write_loops(self, px: &[Px], out: &mut [u8]) {
         match self {
             Pack::Straight => pack(px, out, |p| {
                 let inv = if p[3] > 0.0 { 1.0 / p[3] } else { 0.0 };
