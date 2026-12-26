@@ -22,11 +22,11 @@
 //!   buffers (format 7, their source files first) as `f32` RGBA with the bytes shuffled into
 //!   planes (exact, so cached and fresh renders are bit-identical), Roto Brush / Object Matte segmentations as
 //!   `FrameSeg::to_bytes` (keyed by their content-keyed chain key and scale, so they are
-//!   reused whenever the same frames, settings and prompt come back, also after a restart). Every file ends in a checksum; damaged files read as misses and
-//!   are deleted.
+//!   reused whenever the same frames, settings and prompt come back, also after a restart).
+//!   Every file ends in a checksum. Damaged files read as misses.
 //! * What an export encoded ([`EncodedUnit`]: a picture's file or packet, a closed group of a
-//!   movie's packets) is kept too, as it is, with its source files (format 8), so the next export
-//!   takes unchanged ones from here.
+//!   movie's packets) is kept with its source files and key. A fresh piece can replace a
+//!   stale one without a prior lookup. Only a successful rename displaces the old file.
 //! * Size limit with least-recently-used eviction, down to 90% of the limit so the eviction scan
 //!   runs once per tenth of the limit written, not on every write. The limit shrinks to keep
 //!   free space on the cache's disk ([`DiskCache::set_disk_space`]). The in-memory index is
@@ -423,10 +423,15 @@ impl Payload {
                     return;
                 }
                 let piece = encode_unit(&unit);
-                let mut payload = Vec::with_capacity(piece.len() + 80);
+                drop(unit);
+                let mut payload = Vec::new();
                 files.encode(&mut payload);
                 payload.extend_from_slice(&key.to_le_bytes());
+                // Reserve after the variable-length list, and release the
+                // temporary piece before sealing another full-size buffer.
+                payload.reserve_exact(piece.len());
                 payload.extend_from_slice(&piece);
+                drop(piece);
                 cache.write_format(kind, key, format, &payload);
             }
             Payload::Lz4(raw) => one(key, &|| lz4_flex::compress_prepend_size(&raw)),
@@ -1823,7 +1828,8 @@ impl DiskCache {
         // Stage an encoded piece without evicting good entries for a write that
         // may still fail. Skip it if staging would eat into the disk reserve.
         if kind == Kind::Encoded {
-            if self.stats().bytes.saturating_add(data.len() as u64) > self.disk_cap.load(Ordering::Relaxed) {
+            let cap = self.disk_cap.load(Ordering::Relaxed);
+            if cap != u64::MAX && self.stats().bytes.saturating_add(data.len() as u64) > cap {
                 return;
             }
         } else {
@@ -2220,7 +2226,8 @@ impl DiskCache {
     /// Queue a piece of an exported stream for writing with the source files its pictures were
     /// made of, whose reads started at drop generation `since`. `false`: not stored (a file that
     /// was dropped since, a list that can't be checked later, a picture made without a file it
-    /// needs, no room).
+    /// needs, no room). `true` means queued. The writer rechecks source stamps and
+    /// staging space before replacing any existing piece.
     pub fn put_encoded(&self, key: u128, unit: EncodedUnit, files: &ReadFiles, since: u64) -> bool {
         if files.is_partial() || files.files().iter().any(|f| f.stamp == crate::reads::FileStamp::Missing) || !unit_fits(&unit) {
             return false;
