@@ -15,9 +15,11 @@ pub enum Stage {
     Encode,
     Mux,
     Write,
+    /// Pictures and compressed output held across render windows.
+    Retain,
 }
 
-const COUNT: usize = 6;
+const COUNT: usize = Stage::Retain as usize + 1;
 
 #[derive(Clone, Copy, Debug)]
 pub struct StageReceipt {

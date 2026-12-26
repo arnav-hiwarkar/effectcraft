@@ -834,7 +834,7 @@ impl<'a> VideoHelper<'a> {
 
     // Only cache an actual open refusal after cancel and close succeeded.
     // Local budget, resource and protocol failures must be retried live.
-    fn open_reply_error(&mut self, job: u64, verdict: Verdict, plan: Option<u64>) -> Result<(), VideoError> {
+    fn open_reply_error(&mut self, job: u64, verdict: Verdict, plan: Option<blocklist::ProbeTicket>) -> Result<(), VideoError> {
         let result = self.unexpected(job, verdict);
         if let Some(plan) = plan
             && matches!(result, Err(VideoError::Job { code: ErrorCode::Unsupported, .. }))
