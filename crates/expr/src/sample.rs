@@ -3,18 +3,16 @@
 //! The layer is rendered at full resolution through the renderer that is evaluating the
 //! expression (its footage source; [`EvalCtx::footage`]): source → masks → effects for
 //! `postEffect = true`, the bare source otherwise. Points and radii use layer space. Post-effect
-//! shape queries map to the placed composition pixels. Buffers
-//! are cached per thread for the frame, so many expressions sampling the same layer at the same
-//! time render it once. The source files a sampled render reads are kept with its buffer and
+//! shape queries map to the placed composition pixels. Different points in a single expression
+//! evaluation share a render. The source files a sampled render reads are kept with its buffer and
 //! noted in the evaluating render's log ([`EvalCtx::reads`]) on every use, so a frame whose
 //! expressions sample footage lists that footage too (#3184).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use effectcraft_geom::{Mat3, vec2};
-use effectcraft_project::{ItemId, Layer};
+use effectcraft_project::{ItemId, Layer, LayerId};
 use effectcraft_render::reads::{ReadFiles, ReadLog};
 use effectcraft_render::{EvalCtx, NoFootage, RenderOpts, Renderer, SolidGrid};
 use effectcraft_time::Tick;
@@ -31,101 +29,122 @@ struct Sampled {
     mapping: Mat3,
 }
 
-type Key = (usize, u64, u64, u64, bool, u64);
+type Key = (ItemId, LayerId, Tick, bool);
+
+/// One script evaluation, including its re-runs for pending reads. Only that scope fixes
+/// the project, host, footage source and collapsed instance. Even the same layer at the
+/// same address and time can depend on an edited sibling in the next evaluation.
+#[derive(Default)]
+pub(crate) struct Samples {
+    kept: Vec<(Key, Sampled, ReadFiles)>,
+    pixels: usize,
+}
 
 thread_local! {
-    /// The sampled buffers and the source files each was made of.
-    static CACHE: RefCell<HashMap<Key, (Option<Sampled>, Arc<ReadFiles>)>> = RefCell::new(HashMap::new());
     /// Nested sampleImage renders (a sampled layer whose expressions sample again).
     static DEPTH: RefCell<usize> = const { RefCell::new(0) };
 }
 
-/// Run `f` with no sampled buffers from before, and forget those it makes: for a project that may
-/// be taken back, whose address the one that is put in its place can get.
-pub fn apart<T>(f: impl FnOnce() -> T) -> T {
-    let kept = CACHE.take();
-    let out = f();
-    CACHE.replace(kept);
-    out
-}
-
 const MAX_CACHE: usize = 32;
+// One 4096 × 2304 float RGBA buffer, or several smaller ones, per active evaluation.
+const MAX_PIXELS: usize = 4096 * 2304;
 const MAX_DEPTH: usize = 2;
 
-/// A fingerprint of the layer's definition (so edits never reuse stale pixels).
-fn fingerprint(ctx: EvalCtx, comp: ItemId, layer: &Layer, post: bool) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    format!("{layer:?}").hash(&mut h);
-    if post && ctx.effects_in_comp(layer) {
-        ctx.project.comp(comp).map(|comp| (comp.width, comp.height, comp.pixel_aspect.to_bits())).hash(&mut h);
-        let mut parent = layer.parent;
-        for _ in 0..64 {
-            let Some(ancestor) = parent.and_then(|id| ctx.project.comp(comp)?.layer(id)) else { break };
-            format!("{:?}", ancestor.transform()).hash(&mut h);
-            parent = ancestor.parent;
+impl Samples {
+    fn render(&mut self, ctx: EvalCtx, comp: ItemId, layer: &Layer, post: bool, t: Tick) -> Option<Sampled> {
+        let depth = DEPTH.with(|d| *d.borrow());
+        if depth >= MAX_DEPTH {
+            return None;
         }
-    }
-    h.finish()
-}
-
-/// Renders `layer` of `comp` at time `t` for an expression sample, before or after effects as `post` says.
-/// Returns `None` once the nesting depth limit is reached.
-fn render(ctx: EvalCtx, comp: ItemId, layer: &Layer, post: bool, t: f64) -> Option<Sampled> {
-    let depth = DEPTH.with(|d| *d.borrow());
-    if depth >= MAX_DEPTH {
-        return None;
-    }
-    let key: Key = (ctx.project as *const _ as usize, comp.0, layer.id.0, t.to_bits(), post, fingerprint(ctx, comp, layer, post));
-    let note = |files: &ReadFiles| {
-        if let Some(log) = ctx.reads {
-            log.note_all(files);
+        let key = (comp, layer.id, t, post);
+        let note = |files: &ReadFiles| {
+            if let Some(log) = ctx.reads {
+                log.note_all(files);
+            }
+        };
+        if let Some((_, hit, files)) = self.kept.iter().rev().find(|(k, _, _)| *k == key) {
+            note(files);
+            return Some(hit.clone());
         }
-    };
-    if let Some((hit, files)) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        DEPTH.with(|d| *d.borrow_mut() += 1);
+        struct Pop;
+        impl Drop for Pop {
+            fn drop(&mut self) {
+                DEPTH.with(|d| *d.borrow_mut() -= 1);
+            }
+        }
+        let _pop = Pop;
+        let footage: &dyn effectcraft_render::FootageSource = ctx.footage.unwrap_or(&NoFootage);
+        let log = ReadLog::new();
+        let mut r = Renderer::new(ctx.project, footage, RenderOpts { motion_blur: false, ..Default::default() });
+        r.expr = ctx.expr;
+        r.reads = Some(&log);
+        let mut ectx = r.eval_ctx(comp, t)?;
+        // Match Resolver::ctx_at. Overrides apply only inside their own composition.
+        if comp == ctx.comp_id {
+            ectx.property_overrides = ctx.property_overrides;
+            ectx.media_overrides = ctx.media_overrides;
+        }
+        let out = if post {
+            r.layer_content(&ectx, layer).map(|b| {
+                let mapping = if ectx.effects_in_comp(layer) {
+                    Mat3::translate(vec2(b.offset[0], b.offset[1]))
+                        * Mat3::scale(vec2(b.scale, b.scale))
+                        * ectx.layer_to_comp(layer).0
+                        * Mat3::scale(vec2(1.0 / b.scale, 1.0 / b.scale))
+                        * Mat3::translate(vec2(-b.offset[0], -b.offset[1]))
+                } else {
+                    Mat3::IDENTITY
+                };
+                Sampled { buf: b, mapping }
+            })
+        } else {
+            r.layer_source(&ectx, layer).map(|b| Sampled { buf: Arc::new(b), mapping: Mat3::IDENTITY })
+        };
+        let files = log.into_files();
         note(&files);
-        return hit;
-    }
-    DEPTH.with(|d| *d.borrow_mut() += 1);
-    struct Pop;
-    impl Drop for Pop {
-        fn drop(&mut self) {
-            DEPTH.with(|d| *d.borrow_mut() -= 1);
+        let out = out?;
+        let pixels = out.buf.img.data.capacity();
+        if pixels <= MAX_PIXELS && files.is_complete() && !files.is_partial() {
+            if self.kept.len() >= MAX_CACHE || self.pixels > MAX_PIXELS - pixels {
+                self.kept.clear();
+                self.pixels = 0;
+            }
+            self.pixels += pixels;
+            self.kept.push((key, out.clone(), files));
         }
+        Some(out)
     }
-    let _pop = Pop;
-    let footage: &dyn effectcraft_render::FootageSource = ctx.footage.unwrap_or(&NoFootage);
-    let log = ReadLog::new();
-    let mut r = Renderer::new(ctx.project, footage, RenderOpts { motion_blur: false, ..Default::default() });
-    r.expr = ctx.expr;
-    r.reads = Some(&log);
-    let ectx = r.eval_ctx(comp, Tick::from_seconds_f64(t))?;
-    let out = if post {
-        r.layer_content(&ectx, layer).map(|b| {
-            let mapping = if ectx.effects_in_comp(layer) {
-                Mat3::translate(vec2(b.offset[0], b.offset[1]))
-                    * Mat3::scale(vec2(b.scale, b.scale))
-                    * ectx.layer_to_comp(layer).0
-                    * Mat3::scale(vec2(1.0 / b.scale, 1.0 / b.scale))
-                    * Mat3::translate(vec2(-b.offset[0], -b.offset[1]))
-            } else {
-                Mat3::IDENTITY
-            };
-            Sampled { buf: b, mapping }
-        })
-    } else {
-        r.layer_source(&ectx, layer).map(|b| Sampled { buf: Arc::new(b), mapping: Mat3::IDENTITY })
-    };
-    let files = Arc::new(log.into_files());
-    note(&files);
-    CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        if c.len() >= MAX_CACHE {
-            c.clear();
+
+    /// The average straight RGBA of a box in layer pixels. Transparent outside the layer.
+    pub(crate) fn sample_image(
+        &mut self,
+        ctx: EvalCtx,
+        comp: ItemId,
+        layer: &Layer,
+        (point, radius): ([f64; 2], [f64; 2]),
+        post: bool,
+        t: f64,
+    ) -> Option<[f32; 4]> {
+        if !layer.source.is_av() {
+            return Some([0.0; 4]);
         }
-        c.insert(key, (out.clone(), files));
-    });
-    out
+        let Some(b) = self.render(ctx, comp, layer, post, Tick::from_seconds_f64(t)) else { return Some([0.0; 4]) };
+        let [x0, x1, y0, y1] = bounds(b.buf.to_px(point), radius, b.buf.scale);
+        let mut acc = [0.0f64; 4];
+        let mut n = 0.0;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let mapped = b.mapping.apply(vec2(x as f64 + 0.5, y as f64 + 0.5));
+                let p = b.buf.img.get(mapped.x.floor() as i64, mapped.y.floor() as i64);
+                for k in 0..4 {
+                    acc[k] += p[k] as f64;
+                }
+                n += 1.0;
+            }
+        }
+        Some(straight(acc, n))
+    }
 }
 
 /// Inclusive sample bounds. Apply the work cap before clipping to the grid:
@@ -173,28 +192,5 @@ pub(super) fn uniform(grid: &SolidGrid, layer: &Layer, point: [f64; 2], radius: 
     // Every partial sum of one f32 repeated at most 4097² times fits in
     // 24 + 25 bits of precision. Preserve the accumulator's positive zero.
     let acc = grid.pixel.map(|v| if v == 0.0 { 0.0 } else { f64::from(v) * covered });
-    Some(straight(acc, n))
-}
-
-/// The average colour (straight RGBA, 0..1) of `layer`'s pixels in the box `point ± radius`
-/// (layer pixels) at comp time `t`. Transparent outside the layer.
-pub fn sample_image(ctx: EvalCtx, comp: ItemId, layer: &Layer, point: [f64; 2], radius: [f64; 2], post: bool, t: f64) -> Option<[f32; 4]> {
-    if !layer.source.is_av() {
-        return Some([0.0; 4]);
-    }
-    let Some(b) = render(ctx, comp, layer, post, t) else { return Some([0.0; 4]) };
-    let [x0, x1, y0, y1] = bounds(b.buf.to_px(point), radius, b.buf.scale);
-    let mut acc = [0.0f64; 4];
-    let mut n = 0.0;
-    for y in y0..=y1 {
-        for x in x0..=x1 {
-            let mapped = b.mapping.apply(vec2(x as f64 + 0.5, y as f64 + 0.5));
-            let p = b.buf.img.get(mapped.x.floor() as i64, mapped.y.floor() as i64);
-            for k in 0..4 {
-                acc[k] += p[k] as f64;
-            }
-            n += 1.0;
-        }
-    }
     Some(straight(acc, n))
 }

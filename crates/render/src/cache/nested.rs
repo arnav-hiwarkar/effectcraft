@@ -175,9 +175,35 @@ impl Renderer<'_> {
             if self.nested_content_key(&ctx, l).is_some() {
                 self.content_buf(&ctx, l);
             } else if let LayerSource::Comp { item } = l.source {
-                self.shared_for_job(self.nested_source_key(&ctx, l), |r| r.nested_source(&ctx, l, item));
+                let r = Renderer { compact: self.compact_for(&ctx, l), ..*self };
+                r.shared_for_job(r.nested_buf_key(&ctx, l), |r| r.nested_buf(&ctx, l, item));
             }
         }
+    }
+
+    /// A layer whose effects read it at other times has a picture for each of them: they are made
+    /// without transparent margins where its effects allow it ([`Renderer::trims`]).
+    pub(crate) fn compact_for(&self, ctx: &EvalCtx, layer: &Layer) -> Option<(ItemId, LayerId)> {
+        (reads_other_times(layer, None) && self.trims(ctx, layer)).then_some((ctx.comp_id, layer.id))
+    }
+
+    pub(crate) fn compacts(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
+        self.compact == Some((ctx.comp_id, layer.id))
+    }
+
+    /// The key to keep [`Self::nested_buf`] under.
+    pub(crate) fn nested_buf_key(&self, ctx: &EvalCtx, layer: &Layer) -> Option<u64> {
+        let key = self.nested_source_key(ctx, layer)?;
+        Some(if self.compacts(ctx, layer) { super::derive(key, 0x7219) } else { key })
+    }
+
+    /// [`Renderer::nested_source`], as [`Renderer::compact`] says.
+    pub(crate) fn nested_buf(&self, ctx: &EvalCtx, layer: &Layer, item: ItemId) -> Option<Buf> {
+        let mut buf = self.nested_source(ctx, layer, item)?;
+        if self.compacts(ctx, layer) {
+            buf.trim();
+        }
+        Some(buf)
     }
 
     /// `make`'s buffer, kept under `key` ([`Renderer::nested_source_key`]) for the job.

@@ -369,3 +369,34 @@ one eighth of the frames. Compare `forecast.predicted_seconds` with
 `seconds` through delivery. The forecast also records `frames_done` and
 `elapsed_seconds` at prediction time. Staged publications omit frame times.
 Earlier successful receipts survive a later failure in the same item.
+
+### Movie timing and encoder choice
+
+For MP4, MOV and WebM exports, read `last_outputs[].receipt.timing.movie`
+on each completed segment. The CLI also returns the first output’s movie
+data in `rendered[].timing.movie` and explains the choice in
+`timingSummary`. The render log includes the same explanation.
+
+`choice` records the route that supplied the video. It distinguishes the
+default built-in encoder, a format with its own writer, an external request
+declined at open, a retry after confirmed refusal before input dispatch,
+an accepted provider, a full cache hit and a matching intermediate.
+`timing.encoder` carries provider details and any reported refusal reasons.
+For a validated live probe, `probe.checked_packets` gives the packet count.
+A settings-only probe leaves this count null. The delay bound is in frames.
+Neither probe establishes physical hardware execution or sustained speed.
+
+`movie.forecast.predicted_wall_seconds` estimates total active export time
+from a checkpoint during the run. It appears in the completed receipt.
+The exporter excludes time inside progress callbacks and counts startup
+once. Starting after the first progress sample beyond the probe delay, it
+observes at least one eighth of the frames for graphics and text, or one
+quarter for footage and composite work. The content class is a top-level
+hint. Nested compositions, effects, 3D and more than 64 layers select the
+longer window. Short or single-batch jobs can finish without a forecast.
+
+The estimate adds `seconds_per_frame` times the remaining frames and any
+observed pending provider frames to `elapsed_seconds` at `frames_done`.
+Compare it with `timing.wall_seconds` for that output. Late cuts, cache
+misses, final audio, muxing and slow delivery can change the result.
+The separate queue-level `receipt.forecast` predicts frame completion.

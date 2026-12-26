@@ -11,7 +11,62 @@ software attempt uses its own CPU allocation. A failure after submission
 still follows the ordinary failure rules. The export report and render
 log give the provider or the software choice in `timing.encoder`.
 
-## Software decision
+## Independent groups on native hosts
+
+Use the queue with `EFFECTCRAFT_TESSERA_EVEN_GROUPS=1` or call
+`export_even_groups_async` with H.264 Auto. Independent groups restart
+rate control at each keyframe interval. The reference for this mode is
+an independent Balanced encode at the same bitrate and worker limits.
+Continuous encoding can spend the bitrate differently across shots.
+
+The exporter looks for recurring cards, titles and motion graphics.
+It compares generated inputs at **every** display position before reusing
+a group. If only one interior picture changes, that group needs a new
+encode. Groups can recur in any order. For example, in A A B A C B the
+last B takes its packets from the second fresh encode. Only strict, settled CPU
+jobs with supported generated layers, progressive 8-bit RGB and native
+unpadded geometry qualify. A job can also carry an independent
+audio-only layer. Video footage, per-frame logging and a configured
+hardware encoder exclude the trial.
+
+All groups must be complete and 2–64 frames long. At most eight distinct
+groups qualify, with at least eight occurrences per group on average.
+One-off edits count towards this limit. The movie must have at most
+4,096 frames and at most 3,840 × 2,160 pixels by area. Each preset gets
+16 MiB of packet capacity across all its groups. The exporter reserves
+at most 384 MiB for the additional work. Cache and free-memory limits can
+reduce that further. Failure to prove a repeat or reserve space keeps the
+ordinary Balanced path. Fixed presets bypass the comparison.
+
+For each new group the exporter renders its distinct poses once and
+times the presets on those same planes. A losing Speed trial ends the
+search for the whole track. Remaining groups use Balanced. Speed can
+win only when all three conditions hold.
+
+1. Speed uses no more video payload or encode time than Balanced and is
+   at least 1.3× faster or produces at least 10% fewer video bytes in
+   every distinct group.
+2. The built-in decoder produces identical active Y, Cb and Cr samples
+   at every display time across every distinct ordered transition. It
+   checks A to B and B to A separately if both occur. Timing, keyframes, colour and dimensions
+   must agree. This checks equality to Balanced on that decoder. It does
+   not establish source fidelity or a perceptual score.
+3. Proof, Speed and comparison time fit within 15% of estimated avoided
+   work. Each replay contributes its own measured Balanced group time.
+   This serial estimate ignores parallelism, cache hits and I/O. The
+   trial cost is already incurred when a late comparison rejects Speed.
+
+One preset supplies every video sample. Its groups must agree on the
+AVC configuration and reorder delay. Balanced can also reuse packets.
+The muxer keeps the full frame count and mixes audio on the original
+timeline. This path bypasses disk packet history, so measure warm cache
+runs separately. The receipt gives the class, group count, worker limit,
+trial sizes and timings, decision reason and total selection time. Trial
+totals cover only the groups actually encoded for each preset.
+`timing.packet_replay` counts planned frames and successful mux writes
+for repeat occurrences. These frames do not count as disk reuse.
+
+## Continuous software decision
 
 The exporter scans at most 16 layers, with no probe render. It takes one
 decision before opening the encoder and looking up compressed packets.
@@ -41,7 +96,7 @@ Balanced. With eight workers both retain Balanced.
 These experimental thresholds predict pressure. Speed disables B-frames
 and can change payload, quality and frame ordering. VBR settings, frame
 count, audio and requested timing stay the same. The automatic policy
-does no quality audit. The separate ranked forecast API needs concrete
+does no quality audit in continuous mode. The separate ranked forecast API needs concrete
 presets for its rate and distortion points.
 
 ## How to challenge it
@@ -53,7 +108,11 @@ especially chroma and edges around cuts. Compare actual video payload,
 presentation times, audio alignment, stage times and whole-export wall.
 A faster encode can leave wall time unchanged when rendering dominates.
 
-Include generated cards and motion at HD and 4K. Use a mixed demo, titles,
-footage, deep renders, heavy effects and odd dimensions as Balanced
-controls. Use alpha-preserving formats and Main10 as separate controls
-outside H.264. No throughput, fidelity or compression gain is established.
+Include generated cards, fixed titles and motion at HD and 4K. For the
+independent path try 60 identical groups of 30 frames, then change only
+one interior pose in the last group. Check that only 58 groups replay
+and the edit survives. Compare the complete file against fresh independent
+Balanced, including audio and cold seeks across joins. Use a mixed demo,
+footage, deep renders, heavy effects and odd dimensions as controls.
+Keep alpha-preserving formats and Main10 outside H.264. No throughput,
+fidelity or compression gain is established.
