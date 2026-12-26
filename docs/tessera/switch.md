@@ -155,7 +155,12 @@ can contain solids, fixed shapes or plain bundled titles. Actual footage,
 motion blur, expressions, skipped destinations, per-frame logs, memory
 sinks and a new pose after the first eight frames disable this path.
 RGBA and alpha-only files compare every active layer's position, including
-covered artwork. The desktop queue's attached movie provider never encodes
+covered artwork. A generated track matte or Preserve Transparency makes
+the classifier compare the entire stack for RGB too. This includes hidden
+solid or fixed-shape providers and the backdrop for Screen. A provider
+with its own track matte disables replay.
+
+The desktop queue's attached movie provider never encodes
 these stills and does not veto their reuse.
 
 The classifier compares each window with the same eight prefix frames.

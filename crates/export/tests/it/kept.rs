@@ -1208,7 +1208,9 @@ fn cold_artwork_returns_across_classification_windows_and_vetoes_a_new_final_pos
 fn queue_stills_replay_by_default_with_an_unused_movie_provider() {
     use std::sync::{Mutex, atomic::AtomicBool};
 
+    use effectcraft_color::BlendMode;
     use effectcraft_export::{HardwareJob, HardwareRefusal, HardwareRequest, HardwareVideo, JobCaches};
+    use effectcraft_project::{MatteKind, TrackMatte};
     use effectcraft_render::{Backend, LayerCache};
 
     if std::env::var_os("EFFECTCRAFT_QUEUE_STILLS_CHILD").is_none() {
@@ -1235,8 +1237,16 @@ fn queue_stills_replay_by_default_with_an_unused_movie_provider() {
     }
 
     let rate = FrameRate::FPS_25;
-    let cases = [(Channels::Rgb, false, false), (Channels::Rgba, true, false), (Channels::Alpha, true, false), (Channels::Alpha, true, true)];
-    for (channels, shuffled, novel) in cases {
+    let cases = [
+        (Channels::Rgb, false, false, None),
+        (Channels::Rgba, true, false, None),
+        (Channels::Alpha, true, false, None),
+        (Channels::Alpha, true, true, None),
+        (Channels::Rgb, true, false, Some(MatteKind::Alpha)),
+        (Channels::Alpha, true, false, Some(MatteKind::LumaInverted)),
+        (Channels::Alpha, true, true, Some(MatteKind::LumaInverted)),
+    ];
+    for (channels, shuffled, novel, mask) in cases {
         let mut project = Project::default();
         let mut comp = Comp::new(33, 17, rate, rate.tick_of(40));
         let solid = Solid { color: [0.5, 0.2, 0.1], width: 8, height: 8, pixel_aspect: 1.0 };
@@ -1249,7 +1259,19 @@ fn queue_stills_replay_by_default_with_an_unused_movie_provider() {
                 Keyframe::new(rate.tick_of(k), Value::Vec3([x, 8.0, 0.0]))
             })
             .collect();
-        comp.layers.push(layer);
+        if let Some(kind) = mask {
+            // Only the hidden input moves. In the negative case its last
+            // position is new even though the visible paint never changes.
+            layer.switches.video = false;
+            let ink = Solid { color: [1.0, 0.4, 0.2], width: 33, height: 17, pixel_aspect: 1.0 };
+            let item = project.add_item("Ink", Label::Sandstone, None, ItemKind::Solid(ink));
+            let mut paint = build::layer(&mut project, &comp, "Ink", LayerSource::Solid { item }, (33, 17), None);
+            paint.track_matte = Some(TrackMatte { layer: layer.id, kind });
+            paint.blend_mode = BlendMode::Screen;
+            comp.layers.extend([layer, paint]);
+        } else {
+            comp.layers.push(layer);
+        }
         let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
         let render = |budget| {
             let dir = tempfile::tempdir().unwrap();

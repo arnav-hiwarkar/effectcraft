@@ -700,7 +700,8 @@ impl ExactBatch {
             return None;
         }
         // A matte needs the complete stack, including a hidden provider.
-        let linked = matches!(kind, MovieProof::Splice | MovieProof::Durations) && comp.layers.iter().any(|l| l.track_matte.is_some() || l.preserve_transparency);
+        let linked = (sequence || matches!(kind, MovieProof::Splice | MovieProof::Durations))
+            && comp.layers.iter().any(|l| l.track_matte.is_some() || l.preserve_transparency);
         let mut inputs = Vec::new();
         inputs.try_reserve_exact(comp.layers.len()).ok()?;
         for (i, layer) in comp.layers.iter().enumerate() {
