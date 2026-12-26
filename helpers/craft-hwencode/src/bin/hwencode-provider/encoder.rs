@@ -80,7 +80,7 @@ fn apply_cqp(c: &mut Command, api: &str, qp: u8) -> Result<()> {
     let q = qp.to_string();
     c.args(["-b:v", "0", "-i_qfactor", "1", "-i_qoffset", "0"]);
     match api {
-        "nvenc" => c.args(["-rc", "constqp", "-qp:v", &q]),
+        "nvenc" => c.args(["-rc", "constqp", "-qp:v", &q, "-spatial-aq", "0", "-temporal-aq", "0"]),
         "amf" => c.args(["-rc", "cqp", "-qp_i", &q, "-qp_p", &q]),
         "qsv" => c.args(["-q:v", &q]),
         "vaapi" => c.args(["-rc_mode", "CQP", "-qp:v", &q]),
