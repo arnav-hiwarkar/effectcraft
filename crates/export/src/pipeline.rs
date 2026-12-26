@@ -590,8 +590,11 @@ struct Phases {
 
 impl Phases {
     fn add(&self, stage: Stage, since: Instant) {
+        self.record(stage, since.elapsed());
+    }
+    fn record(&self, stage: Stage, elapsed: std::time::Duration) {
         self.used.fetch_or(1 << stage as u8, std::sync::atomic::Ordering::Relaxed);
-        let n = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let n = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
         if let Some(slot) = self.nanos.get(stage as usize) {
             slot.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
         }
@@ -791,6 +794,11 @@ impl<'a> Cx<'a> {
     /// Add the time since `since` to `stage`'s busy time (where a closure cannot wrap the work).
     pub(crate) fn add_time(&self, stage: Stage, since: Instant) {
         self.phases.add(stage, since);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn audio_work(&self, elapsed: std::time::Duration) {
+        self.phases.record(Stage::Audio, elapsed);
     }
 
     pub(crate) fn plan_replay(&self, frames: u64) {

@@ -2,6 +2,8 @@
 //! → MP4 (+ AAC), ProRes and uncompressed `raw ` → MOV (+ PCM), muxed by
 //! craft-media's ISO BMFF / QuickTime writer.
 
+#[cfg(not(target_arch = "wasm32"))]
+mod aac_worker;
 mod even;
 mod period_packets;
 mod surface;
@@ -624,6 +626,8 @@ fn rgba_to_yuv_10(rgba: &[u8], w: usize, h: usize, full_chroma: bool, y: &mut [u
 
 enum Audio {
     Aac(Box<craft_audio::aac::Encoder>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Pending,
     Pcm,
 }
 
@@ -685,8 +689,12 @@ type AudioSample = (Vec<u8>, u32);
 /// writing, so a slow destination shows up as writing. Each part keeps its time on an error.
 fn audio_step<W: Write + std::io::Seek>(job: &Cx, mux: &mut Mp4Writer<W>, track: usize, encode: impl FnOnce() -> Result<Vec<AudioSample>>) -> Result<()> {
     let samples = job.timed(Stage::Audio, encode)?;
+    write_audio(job, mux, track, &samples)
+}
+
+fn write_audio<W: Write + std::io::Seek>(job: &Cx, mux: &mut Mp4Writer<W>, track: usize, samples: &[AudioSample]) -> Result<()> {
     job.timed(Stage::Write, || -> Result<()> {
-        for (data, duration) in &samples {
+        for (data, duration) in samples {
             mux.write_sample(track, WriteSample { data, duration: *duration, composition_offset: 0, is_sync: true }).map_err(mux_err)?;
         }
         Ok(())
@@ -1052,7 +1060,15 @@ struct MovieTracks {
     audio: Option<(Audio, TrackConfig)>,
 }
 
+fn encode_aac(encoder: &mut craft_audio::aac::Encoder, pcm: &[f32], channels: usize) -> Vec<AudioSample> {
+    let planar = deinterleave(pcm, channels);
+    let refs: Vec<&[f32]> = planar.iter().map(Vec::as_slice).collect();
+    encoder.encode(&refs).into_iter().map(|au| (au, AAC_FRAME)).collect()
+}
+
 struct MovieAudio {
+    #[cfg(not(target_arch = "wasm32"))]
+    worker: Option<aac_worker::Worker>,
     track: Option<(Audio, usize)>,
     sr: u32,
     chans: u32,
@@ -1090,32 +1106,74 @@ impl MovieTracks {
             Some((encoder, config)) => Some((encoder, mux.add_track(config).map_err(mux_err)?)),
             None => None,
         };
-        Ok((vt, MovieAudio { track, sr: job.output.audio_sample_rate, chans: u32::from(job.output.audio_channels), afmt: job.output.audio_format }))
+        #[cfg(not(target_arch = "wasm32"))]
+        let worker = if matches!(track, Some((Audio::Aac(_), _)))
+            && std::env::var("EFFECTCRAFT_PARALLEL_AAC").is_ok_and(|v| v == "1")
+            && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+        {
+            aac_worker::Worker::start(usize::from(job.output.audio_channels))
+        } else {
+            None
+        };
+        Ok((
+            vt,
+            MovieAudio {
+                #[cfg(not(target_arch = "wasm32"))]
+                worker,
+                track,
+                sr: job.output.audio_sample_rate,
+                chans: u32::from(job.output.audio_channels),
+                afmt: job.output.audio_format,
+            },
+        ))
     }
 }
 
 impl MovieAudio {
+    // Every video path, including replay and delayed packets, crosses this
+    // barrier before writing. Waiting for AAC is neither mux nor codec work.
+    fn drain(&mut self, _job: &Cx, _mux: &mut Writer) -> Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((audio @ Audio::Pending, track)) = self.track.as_mut() {
+            let worker = self.worker.as_ref().ok_or_else(|| enc("Missing pending AAC worker"))?;
+            let (encoder, packets, elapsed) = worker.receive()?;
+            _job.audio_work(elapsed);
+            *audio = Audio::Aac(encoder);
+            write_audio(_job, _mux, *track, &packets)?;
+        }
+        Ok(())
+    }
+
     fn until(&mut self, job: &Cx, mux: &mut Writer, until: Tick, cursor: &mut i64) -> Result<()> {
         let (sr, chans, afmt) = (self.sr, self.chans, self.afmt);
-        let Some((a, at)) = self.track.as_mut() else { return Ok(()) };
-        let end = until.to_units_floor(sr as i64);
+        if self.track.is_none() {
+            return Ok(());
+        }
+        let end = until.to_units_floor(i64::from(sr));
         if end <= *cursor {
             return Ok(());
         }
-        audio_step(job, mux, *at, || {
-            let n = (end - *cursor) as usize;
-            let start = Tick::from_units(*cursor, i64::from(sr));
-            let start = if start.to_units_floor(i64::from(sr)) < *cursor { Tick(start.0.saturating_add(1)) } else { start };
-            let buf = mix(job, start, n, sr);
-            *cursor = end;
-            Ok(match a {
-                Audio::Aac(e) => {
-                    let planar = deinterleave(&buf, chans as usize);
-                    let refs: Vec<&[f32]> = planar.iter().map(Vec::as_slice).collect();
-                    e.encode(&refs).into_iter().map(|au| (au, AAC_FRAME)).collect()
-                }
-                Audio::Pcm => vec![(pcm_bytes(&buf, afmt, false), n as u32)],
-            })
+        self.drain(job, mux)?;
+        let Some((a, at)) = self.track.as_mut() else { return Ok(()) };
+        let n = (end - *cursor) as usize;
+        let start = Tick::from_units(*cursor, i64::from(sr));
+        let start = if start.to_units_floor(i64::from(sr)) < *cursor { Tick(start.0.saturating_add(1)) } else { start };
+        let buf = job.timed(Stage::Audio, || mix(job, start, n, sr));
+        *cursor = end;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(worker) = &self.worker
+            && std::mem::size_of_val(buf.as_slice()) <= 2 << 20
+        {
+            let Audio::Aac(encoder) = std::mem::replace(a, Audio::Pending) else {
+                return Err(enc("AAC worker requires a ready encoder"));
+            };
+            return worker.submit(encoder, buf);
+        }
+        audio_step(job, mux, *at, || match a {
+            Audio::Aac(e) => Ok(encode_aac(e, &buf, chans as usize)),
+            Audio::Pcm => Ok(vec![(pcm_bytes(&buf, afmt, false), n as u32)]),
+            #[cfg(not(target_arch = "wasm32"))]
+            Audio::Pending => Err(enc("AAC submission before preceding packets were written")),
         })
     }
 }
@@ -1134,12 +1192,12 @@ fn encode_reusing(
         if let (Some(slot), Pixels::Rgba(rgba)) = (&mut *reuse, &*px)
             && let Some(packet) = job.timed(Stage::Encode, || slot.lookup(rgba))
         {
-            job.timed(Stage::Write, || write_video(std::slice::from_ref(packet)))?;
+            write_video(std::slice::from_ref(packet))?;
             slot.hit();
             continue;
         }
         let mut ps = job.timed(Stage::Encode, || priors::submit(producer, encoder, &px, i + k as u64))?;
-        job.timed(Stage::Write, || write_video(&ps))?;
+        write_video(&ps)?;
         if let Some(slot) = &*reuse {
             *reuse = match ps.as_slice() {
                 [packet] if independent_sample(&ps) => {
@@ -1407,24 +1465,29 @@ pub(crate) async fn movie(
         outputs.open(job, &private);
     }
     // `taken`: the frames given to the encoder by then ([`Stream::add`]).
-    let mut write_video = |mux: &mut Writer, ps: &[Packet], taken: u64, recording: &mut Option<period_packets::PeriodPackets>| -> Result<()> {
-        for p in ps {
-            if let Some(stream) = &stream {
-                stream.add(&p.data, None, p.key, p.cto, taken);
-            }
-            mux.write_sample(vt, WriteSample { data: &p.data, duration: rate.den as u32, composition_offset: p.cto, is_sync: p.key }).map_err(mux_err)?;
-            if let Some(outputs) = &mut companions {
-                outputs.sample(job, p, &window);
-            }
-        }
-        if let Some(store) = recording {
-            store.capture(ps);
-        }
-        Ok(())
-    };
+    let mut write_video =
+        |audio: &mut MovieAudio, mux: &mut Writer, ps: &[Packet], taken: u64, recording: &mut Option<period_packets::PeriodPackets>| -> Result<()> {
+            audio.drain(job, mux)?;
+            job.timed(Stage::Write, || {
+                for p in ps {
+                    if let Some(stream) = &stream {
+                        stream.add(&p.data, None, p.key, p.cto, taken);
+                    }
+                    mux.write_sample(vt, WriteSample { data: &p.data, duration: rate.den as u32, composition_offset: p.cto, is_sync: p.key })
+                        .map_err(mux_err)?;
+                    if let Some(outputs) = &mut companions {
+                        outputs.sample(job, p, &window);
+                    }
+                }
+                if let Some(store) = recording {
+                    store.capture(ps);
+                }
+                Ok(())
+            })
+        };
     // The sound up to each boundary not yet reached by `end`.
     let mut heard = 0;
-    let mut audio_after = |mux: &mut Writer, end: u64, cursor: &mut i64| -> Result<()> {
+    let mut audio_after = |audio: &mut MovieAudio, mux: &mut Writer, end: u64, cursor: &mut i64| -> Result<()> {
         while let Some(next) = window.next_end(heard, total).filter(|next| *next <= end) {
             let until = if next == total { span_end } else { job.settings.frame_time(comp, next) };
             audio.until(job, mux, until, cursor)?;
@@ -1432,7 +1495,7 @@ pub(crate) async fn movie(
         }
         Ok(())
     };
-    job.timed(Stage::Write, || write_video(&mut mux, &pending, first_end, &mut capture))?;
+    write_video(&mut audio, &mut mux, &pending, first_end, &mut capture)?;
     reuse = match (reuse, seed) {
         (Some(slot), Some(rgba)) => pending.pop().and_then(|packet| {
             let capacity = packet.data.capacity();
@@ -1441,12 +1504,12 @@ pub(crate) async fn movie(
         _ => None,
     };
     drop(pending);
-    audio_after(&mut mux, first_end, &mut cursor)?;
+    audio_after(&mut audio, &mut mux, first_end, &mut cursor)?;
     let mut i = first_end;
     loop {
         if runs.ended(i) {
             let tail = job.timed(Stage::Encode, || gops.first().flush())?;
-            job.timed(Stage::Write, || write_video(&mut mux, &tail, if i == total { u64::MAX } else { i + 1 }, &mut capture))?;
+            write_video(&mut audio, &mut mux, &tail, if i == total { u64::MAX } else { i + 1 }, &mut capture)?;
             if let Some(stream) = &stream {
                 stream.finish();
             }
@@ -1477,12 +1540,12 @@ pub(crate) async fn movie(
                         if job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
                             return Err(ExportError::Cancelled);
                         }
-                        job.timed(Stage::Write, || write_video(&mut mux, std::slice::from_ref(packet), i + 1, &mut capture))?;
+                        write_video(&mut audio, &mut mux, std::slice::from_ref(packet), i + 1, &mut capture)?;
                         job.wrote_replay();
                         i += 1;
                         // Sound is never replayed. Use the same destination
                         // boundaries as fresh pictures, including the final tail.
-                        audio_after(&mut mux, i, &mut cursor)?;
+                        audio_after(&mut audio, &mut mux, i, &mut cursor)?;
                         st.advance(1)?;
                     }
                     log::debug!(target: "effectcraft_export", "Replayed closed HEVC group {start}..{i} from this export");
@@ -1512,7 +1575,8 @@ pub(crate) async fn movie(
                 // The sound that came before it when it was made comes before it now. (What was
                 // last in a shorter output need not be last in this one.)
                 let taken = if p.after == u32::MAX { end } else { (start + u64::from(p.after)).saturating_sub(1) };
-                audio_after(&mut mux, taken.min(total), &mut cursor)?;
+                audio_after(&mut audio, &mut mux, taken.min(total), &mut cursor)?;
+                audio.drain(job, &mut mux)?;
                 job.timed(Stage::Write, || {
                     let sample = WriteSample { data: &p.data, duration: rate.den as u32, composition_offset: p.offset, is_sync: p.key };
                     mux.write_sample(vt, sample).map_err(mux_err)
@@ -1539,9 +1603,9 @@ pub(crate) async fn movie(
         if gops.parallel() {
             let packets = gops.batch(job, i..end, render, cq, |n| st.advance(n)).await?;
             for ps in packets {
-                job.timed(Stage::Write, || write_video(&mut mux, &ps, end, &mut capture))?;
+                write_video(&mut audio, &mut mux, &ps, end, &mut capture)?;
             }
-            audio_after(&mut mux, end, &mut cursor)?;
+            audio_after(&mut audio, &mut mux, end, &mut cursor)?;
         } else if ready.is_empty() && let Some(source) = streaming() {
             // A one-picture handoff releases each CPU copy as soon as the encoder
             // accepts it. Dropping either endpoint releases its blocked peer.
@@ -1559,7 +1623,7 @@ pub(crate) async fn movie(
                     }
                     let packets = job.timed(Stage::Encode, || priors::submit(producer.as_ref(), gops.first().as_mut(), &picture, k))?;
                     next += 1;
-                    job.timed(Stage::Write, || write_video(&mut mux, &packets, next, &mut capture))?;
+                    write_video(&mut audio, &mut mux, &packets, next, &mut capture)?;
                 }
                 Ok(next)
             }).await?;
@@ -1568,7 +1632,7 @@ pub(crate) async fn movie(
             if written != end {
                 return Err(enc("incomplete packed frame batch"));
             }
-            audio_after(&mut mux, end, &mut cursor)?;
+            audio_after(&mut audio, &mut mux, end, &mut cursor)?;
             st.advance(end - i)?;
         } else {
             let next_end = if streaming().is_some() { end } else { window.movie_end(end, run_end) };
@@ -1580,11 +1644,13 @@ pub(crate) async fn movie(
             let (done, next) = job
                 .beside(beside, next_frames((end..next_end).collect()), || -> Result<()> {
                     if reuse.is_some() {
-                        encode_reusing(job, producer.as_ref(), gops.first().as_mut(), &mut reuse, frames, i, |ps| write_video(&mut mux, ps, end, &mut capture))?;
+                        encode_reusing(job, producer.as_ref(), gops.first().as_mut(), &mut reuse, frames, i, |ps| {
+                            write_video(&mut audio, &mut mux, ps, end, &mut capture)
+                        })?;
                     } else {
-                        repeats.encode(gops.encoders(), &frames, i, cap, encoded, |ps| job.timed(Stage::Write, || write_video(&mut mux, &ps, end, &mut capture)))?;
+                        repeats.encode(gops.encoders(), &frames, i, cap, encoded, |ps| write_video(&mut audio, &mut mux, &ps, end, &mut capture))?;
                     }
-                    audio_after(&mut mux, end, &mut cursor)
+                    audio_after(&mut audio, &mut mux, end, &mut cursor)
                 })
                 .await?;
             done?;
@@ -1593,8 +1659,9 @@ pub(crate) async fn movie(
         }
         i = end;
     }
-    audio_after(&mut mux, total, &mut cursor)?;
+    audio_after(&mut audio, &mut mux, total, &mut cursor)?;
     audio.until(job, &mut mux, span_end, &mut cursor)?;
+    audio.drain(job, &mut mux)?;
     // Each write is timed before its error is passed on: a failed export's line keeps the time.
     if let Some((Audio::Aac(e), at)) = audio.track.as_mut() {
         audio_step(job, &mut mux, *at, || {

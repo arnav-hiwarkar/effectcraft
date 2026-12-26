@@ -729,6 +729,64 @@ fn check_aac_edit(name: &str, fmt: OutputFormat, sr: u32, rate: FrameRate, frame
     }
 }
 
+/// Separate processes keep the opt-in local to this test, even under libtest's
+/// parallel harness. Match the whole file to catch a reordered mdat as well as
+/// a changed bitstream, then locate two markers on the decoded presentation clock.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn mp4_aac_parallel_preserves_interleave_and_sample_positions() {
+    use craft_media::isobmff::{TrackKind, open};
+
+    const CHILD: &str = "EFFECTCRAFT_TEST_AAC_OUTPUT";
+    let rate = FrameRate::FPS_29_97;
+    let sr = 48_000;
+    let frames = 25;
+    let boundary = |k| k * rate.den * i64::from(sr) / rate.num;
+    let (start, end) = (boundary(1), boundary(1 + frames));
+    let samples = (end - start) as usize;
+    if let Some(path) = std::env::var_os(CHILD) {
+        let path = PathBuf::from(path);
+        let (project, cid) = project(Some(&path.with_extension("wav")));
+        let om = OutputModule { audio: AudioOutput::On, audio_sample_rate: sr, ..OutputModule::for_format(OutputFormat::H264) };
+        let time_span = TimeSpan::Custom { start: rate.tick_of(1), end: rate.tick_of(1 + frames) };
+        let settings = RenderSettings { time_span, frame_rate: Some(rate), ..settings() };
+        assert!(run_span(&project, cid, &MediaPool::new(), &om, &path, frames as u64, &settings).audio);
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let export = |flag: &str| {
+        let path = dir.path().join(format!("{flag}.mp4"));
+        std::fs::write(path.with_extension("wav"), crate::support::native_wav(sr, start + 512, end - 513, true)).unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "roundtrip::mp4_aac_parallel_preserves_interleave_and_sample_positions"])
+            .env(CHILD, &path)
+            .env("RAYON_NUM_THREADS", "2")
+            .env("EFFECTCRAFT_PARALLEL_AAC", flag)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        path
+    };
+    let reference = std::fs::read(export("0")).unwrap();
+    let path = export("1");
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(reference == bytes, "packet order, timing or payload changed");
+
+    let movie = open(bytes.as_slice()).unwrap();
+    let audio = movie.tracks.iter().find(|t| t.kind == TrackKind::Audio).unwrap();
+    let video = movie.tracks.iter().find(|t| t.kind == TrackKind::Video).unwrap();
+    assert_eq!(audio.edits[0].segment_duration * u64::from(sr), samples as u64 * u64::from(movie.timescale));
+    assert_eq!(video.samples.len() as i64, frames);
+    let footage = effectcraft_media::probe(&path).unwrap();
+    let pcm = MediaPool::new().audio_samples(&footage, Tick::ZERO, samples, sr);
+    let peak = |range: std::ops::Range<usize>| range.map(|k| (k, pcm[2 * k].abs())).max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+    let first = peak(0..samples / 2);
+    let last = peak(samples / 2..samples);
+    assert_eq!((first.0, last.0), (512, samples - 513), "priming or accumulated drift");
+    assert!(first.1 > last.1 && last.1 > 0.0, "preserve the quieter tail marker");
+}
+
 #[test]
 fn mp4_aac_partial_packet_edit() {
     check_aac_edit("aac-partial", OutputFormat::H264, 48_000, FrameRate::FPS_29_97, 6);
