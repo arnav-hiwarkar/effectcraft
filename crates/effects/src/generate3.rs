@@ -33,7 +33,7 @@ pub use fill::{EyedropperSample, eyedropper_color, paint_bucket_region};
 use paths::contours;
 pub use paths::{Coverage, PaintPlan, paint_plan, plan_reads_pixels, scribble_style};
 pub use raster::{Seg, poly_segs};
-pub(crate) use raster::{mask_px, raster_segs};
+pub(crate) use raster::{mask_px, raster_segs, raster_segs_at};
 #[cfg(test)]
 pub(crate) use raster::{raster_convex, stroke_outline};
 pub use registry::specs;
