@@ -559,6 +559,20 @@ mod tests {
     }
 
     #[test]
+    fn b_trial_must_observe_a_full_pair_of_idrs_even_for_a_short_movie() {
+        let encoder = Software::parse("kvazaar-b8", "/opt/kvazaar").unwrap().unwrap();
+        let r = request(HardwareCodec::Hevc);
+        assert!(encoder.request(&HardwareRequest { keyint: 8, ..r }).is_err());
+        for keyint in [9, 16, 17, 60, 100_000] {
+            let whole = encoder.request(&HardwareRequest { keyint, ..r }).unwrap();
+            assert!(whole.period() < keyint && whole.period().is_multiple_of(8));
+            let trial = trial_request(whole);
+            assert!(trial.validate().is_ok());
+            assert!(trial.frames > trial.period() + 1 && trial.frames > whole.frames);
+        }
+    }
+
+    #[test]
     fn what_a_recipe_cannot_say_is_declined_and_not_dropped() {
         let encoder = |api| Software::parse(api, "/opt/enc").expect("an encoder").expect("a program");
         assert!(encoder("svt-av1").request(&request(HardwareCodec::Av1)).is_ok());

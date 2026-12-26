@@ -167,15 +167,19 @@ mod tests {
     // Original, hand-assembled syntax prefixes for this parser only.
     // One layer, VPS/SPS/PPS zero, escaped PTL, one IDR slice.
     fn probe(profile: u8, depth: u8) -> Vec<u8> {
+        with_order(profile, depth, "1")
+    }
+
+    fn with_order(profile: u8, depth: u8, limit: &str) -> Vec<u8> {
         let mut bytes = vec![
             0, 0, 1, 0x40, 1, 0x0c, 1, 0xff, 0xff,
             0, 0, 1, 0x42, 1, 1, profile, 0x20, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 120,
         ];
         // id=0, chroma=1, width=height=128, no crop. Then both
-        // depths, POC width, one ordering entry and zero reorder.
+        // depths, POC width, one ordering entry and the supplied reorder limit.
         let code = if depth == 10 { "011" } else { "1" };
         let edge = "000000010000001";
-        let syntax = format!("1010{edge}{edge}0{code}{code}1101011");
+        let syntax = format!("1010{edge}{edge}0{code}{code}11010{limit}1");
         for chunk in syntax.as_bytes().chunks(8) {
             let mut byte = 0;
             for (i, bit) in chunk.iter().enumerate() {
@@ -209,6 +213,19 @@ mod tests {
             }
             assert!(arrays.is_empty());
             assert!(!h.sample(&[0, 0, 1, 2, 1, 0xd4], SIZE, depth).unwrap().key);
+        }
+    }
+
+    #[test]
+    fn main_and_main10_b_slices_need_a_matching_sps_reorder_limit() {
+        for (profile, depth) in [(1, 8), (2, 10)] {
+            let idr = with_order(profile, depth, "010");
+            assert!(Headers::default().sample(&idr, SIZE, depth).is_err());
+            assert!(Headers::new(true).sample(&probe(profile, depth), SIZE, depth).is_err());
+            let mut h = Headers::new(true);
+            assert!(h.sample(&idr, SIZE, depth).unwrap().key);
+            let b = h.sample(&[0, 0, 1, 0, 1, 0xf0], SIZE, depth).unwrap();
+            assert!(b.b && !b.key);
         }
     }
 
