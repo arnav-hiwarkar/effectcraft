@@ -632,7 +632,7 @@ impl HardwareJob for Job<'_> {
         if let Session::AwaitingScene { request, program, sha256 } = &self.stream {
             limits.check()?;
             let noise = effectcraft_software::SceneNoise::estimate(request.width, request.height, y)
-                .ok_or_else(|| ExportError::Encode("scene grain declined: no consistent noise in flat midtones of the first frame".into()))?;
+                .ok_or_else(|| ExportError::Encode("scene grain declined: no consistent noise in flat areas of the first frame".into()))?;
             let provider = Provider::SvtAv1SceneGrain(noise);
             limits.check()?;
             let stream = Stream::start(Request { provider, ..*request }, program.clone(), *sha256).map_err(Failure::Io)?;
@@ -736,7 +736,11 @@ mod tests {
         let mut enc = craft_video::av1::Encoder::new(cfg).unwrap();
         let frame = craft_video::av1::Frame { y: &[96; 128 * 80], u: &[128; 64 * 40], v: &[128; 64 * 40], y_stride: 128, uv_stride: 64 };
         let key = enc.encode(&frame).unwrap().data;
-        for (plain, grain, path) in [("svt-av1", "svt-av1-grain8", "/opt/SvtAv1EncApp"), ("aom-av1", "aom-av1-luma-grain", "/opt/aomenc")] {
+        for (plain, grain, path) in [
+            ("svt-av1", "svt-av1-grain8", "/opt/SvtAv1EncApp"),
+            ("svt-av1", "svt-av1-scene-grain", "/opt/SvtAv1EncApp"),
+            ("aom-av1", "aom-av1-luma-grain", "/opt/aomenc"),
+        ] {
             assert!(Software::parse(grain, path).unwrap().is_err());
             let pin = "ab".repeat(32);
             let parse = |api: &str| Software::parse(&format!("{api}@sha256:{pin}"), path).unwrap().unwrap();
@@ -755,6 +759,28 @@ mod tests {
             }
             assert!(Samples::new(grain.request(&av1).unwrap().provider).configuration(&key, &av1).is_err());
         }
+    }
+
+    #[test]
+    fn a_clean_scene_declines_before_a_live_encoder_can_receive_input() {
+        let spec = format!("svt-av1-scene-grain@sha256:{}", "ab".repeat(32));
+        let software = Software::parse(&spec, "/opt/SvtAv1EncApp").unwrap().unwrap();
+        let request = software.request(&request(HardwareCodec::Av1)).unwrap();
+        let mut job = Job {
+            stream: Session::AwaitingScene { request, program: software.program, sha256: [0; 32] },
+            config: Vec::new(),
+            stop: None,
+            description: String::new(),
+            den: 1,
+            samples: Samples::new(request.provider),
+            groups: None,
+            rejected: false,
+        };
+        let chroma = [128; 64 * 40];
+        let result = job.submit(&[96; 128 * 80], &chroma, &chroma);
+        assert!(matches!(result, Err(ExportError::Encode(reason)) if reason.contains("scene grain declined")));
+        assert!(job.no_input_dispatched());
+        assert!(job.av1_scene_grain_level().is_none());
     }
 
     #[test]
