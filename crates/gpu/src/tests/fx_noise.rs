@@ -276,6 +276,43 @@ fn echo_and_posterize_time() {
 }
 
 #[test]
+fn echo_window_keeps_interior_visits_and_zero_alpha_colour() {
+    use crate::fx_noise::echo_window;
+    use effectcraft_raster::Image;
+
+    let mut frames = vec![Image::new(97, 61); 3];
+    assert_eq!(echo_window(&frames, 1.0, 0.5), Some([0; 4]));
+    frames[0].set(15, 11, [1.0; 4]);
+    frames[1].set(48, 24, [0.25, 0.0, 0.0, 0.0]);
+    frames[2].set(14, 10, [0.0, 0.0, 0.0, 1e-9]);
+    assert_eq!(echo_window(&frames, 1.0, 0.5), Some([14, 10, 35, 15]));
+    assert!(echo_window(&frames, 1.0, f32::NAN).is_none());
+    frames[1].set(96, 60, [f32::NAN; 4]);
+    assert!(echo_window(&frames, 1.0, 0.5).is_none());
+}
+
+#[test]
+fn sparse_echo_places_an_out_and_back_visit_on_the_original_grid() {
+    let rate = FrameRate::FPS_30;
+    for operator in 0..7 {
+        let mut s = Scene::new(BitDepth::Bpc32);
+        let mut inner = Comp::new(97, 61, rate, Tick::from_seconds_f64(2.0));
+        let mut patch = s.solid([0.8, 0.4, 0.1], 6, 4);
+        patch.props.prop_mut("transform/position").unwrap().keys = vec![
+            Keyframe::new(rate.tick_of(0), crate::tests::v3(20.0, 22.0)).hold(),
+            Keyframe::new(rate.tick_of(1), crate::tests::v3(66.0, 31.0)).hold(),
+            Keyframe::new(rate.tick_of(2), crate::tests::v3(20.0, 22.0)).hold(),
+        ];
+        inner.layers.push(patch);
+        let item = s.p.add_item("Inner", Label::Sandstone, None, ItemKind::Comp(inner.into()));
+        let mut pre = build::layer(&mut s.p, &s.comp, "Inner", LayerSource::Comp { item }, (97, 61), None);
+        s.effect(&mut pre, "ec.time.echo", &[("numberOfEchoes", n(2.0)), ("echoTime", n(-1.0 / 30.0)), ("echoOperator", e(operator))]);
+        s.push(pre);
+        check(&format!("Sparse Echo {operator}"), compare_at(&s, opts(), rate.tick_of(2)), 0.0);
+    }
+}
+
+#[test]
 fn echo_after_star_burst_preserves_the_stars() {
     for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
         for operator in 0..7 {

@@ -570,6 +570,36 @@ fn minimax(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
 
 // Echo / Posterize Time (time_fx.rs)
 
+/// All Echo operators are pointwise. With finite weights their result is
+/// transparent wherever every aligned sample is zero, including Minimum.
+/// Remapping can put an interior sample far outside both endpoint pictures.
+pub(crate) fn echo_window(frames: &[effectcraft_raster::Image], start: f32, decay: f32) -> Option<[u32; 4]> {
+    if !start.is_finite() || !decay.is_finite() {
+        return None;
+    }
+    let first = frames.first()?;
+    let (w, h) = (first.width, first.height);
+    let area = (w as usize).checked_mul(h as usize)?;
+    let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
+    for frame in frames {
+        if frame.width != w || frame.height != h || frame.data.len() != area {
+            return None;
+        }
+        let [x0, y0, x1, y1] = frame.drawn_rect();
+        if x1 > x0 && y1 > y0 {
+            left = left.min(x0);
+            top = top.min(y0);
+            right = right.max(x1);
+            bottom = bottom.max(y1);
+            // Avoid the crop copies and final placement on a dense grid.
+            if (right - left) as usize * (bottom - top) as usize > area / 2 {
+                return None;
+            }
+        }
+    }
+    if right == 0 { Some([0; 4]) } else { Some([left, top, right - left, bottom - top]) }
+}
+
 /// Echo on the GPU (`time_fx::echo`): the frames fetched on the CPU, folded in order by
 /// `fxn_echo` into two ping-pong images, then `fxn_echo_fin` clamps the result.
 fn echo(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -581,10 +611,27 @@ fn echo(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let times: Vec<f64> = (0..=n).map(|i| ctx.time + i as f64 * dt).collect();
     // Without the effect host (or the frames) the layer passes through, as on the CPU.
     let Some((grid, imgs)) = effectcraft_effects::time_frames(ctx, &times) else { return Some(b) };
-    let (w, h) = (grid.img.width, grid.img.height);
-    let mut acc = [e.image(w, h), e.image(w, h)];
-    for (i, img) in imgs.iter().enumerate() {
-        let frame = e.g.upload_image(img)?;
+    let (width, height) = (grid.img.width, grid.img.height);
+    if !e.g.fits(width, height) {
+        return None;
+    }
+    let (offset, scale) = (grid.offset, grid.scale);
+    drop(grid);
+    drop(b);
+    let window = echo_window(&imgs, start, decay);
+    let [x, y, w, h] = window.unwrap_or([0, 0, width, height]);
+    if w == 0 || h == 0 {
+        return Some(GBuf { img: e.image(width, height), offset, scale });
+    }
+    // The first pass initializes the accumulator and each pass writes its
+    // whole output. Keep the original tap order and all zero contributions.
+    let mut acc = [e.image(w, h), e.scratch(w, h)];
+    for (i, img) in imgs.into_iter().enumerate() {
+        let frame = if window.is_some() {
+            e.g.upload_image(&img.crop(i64::from(x), i64::from(y), w, h))?
+        } else {
+            e.g.upload_image(&img)?
+        };
         let mut p = with_u0([op, (i == 0) as u32, 0, 0]);
         p.f[0][0] = start * decay.powi(i as i32);
         let [a, o] = &acc;
@@ -593,7 +640,16 @@ fn echo(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     }
     let p = with_u0([op, 0, 0, 0]);
     let img = kernel(e, "fxn_echo_fin", &p, &acc[0], None, None);
-    Some(GBuf { img, offset: grid.offset, scale: grid.scale })
+    // Preserve the original layer grid for every later effect, transform and
+    // shutter probe. A pooled output must have a cleared exterior.
+    let img = if window.is_some() {
+        let full = e.image(width, height);
+        e.copy_into(&img, &full, x, y);
+        full
+    } else {
+        img
+    };
+    Some(GBuf { img, offset, scale })
 }
 
 fn posterize_time(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
