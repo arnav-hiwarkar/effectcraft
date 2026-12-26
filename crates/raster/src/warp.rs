@@ -236,7 +236,9 @@ impl ClearTiles {
     fn look(img: &Image, tx: usize, ty: usize, tile: &AtomicU8) -> bool {
         let (w, h) = (img.width as usize, img.height as usize);
         let xs = tx * TILE..(tx * TILE + TILE + 1).min(w);
-        let clear = (ty * TILE..(ty * TILE + TILE + 1).min(h)).all(|y| img.data[y * w..][xs.clone()].iter().all(|p| p[3] == 0.0));
+        // (of a zero's bits only the sign may be set; a row at once, without a branch for each pixel)
+        let clear_row = |y: usize| img.data[y * w..][xs.clone()].iter().fold(0, |bits, p| bits | p[3].to_bits() << 1) == 0;
+        let clear = (ty * TILE..(ty * TILE + TILE + 1).min(h)).all(clear_row);
         tile.store(if clear { CLEAR } else { DRAWN }, Ordering::Relaxed);
         clear
     }
@@ -275,31 +277,6 @@ impl Steps {
         let inside = |p: f64, tap: usize, size: u32| p >= 0.0 && p as usize / side == tap / side && p as usize + 1 < size as usize;
         if inside(end.x, x, size.0) && inside(end.y, y, size.1) { n } else { 0 }
     }
-}
-
-/// Bilinear sample with an unchecked interior fast path; `None` when every interior tap is in a
-/// [`ClearTiles`] tile (the sample would have zero alpha).
-#[inline(always)]
-fn sample_bilinear_fast(img: &Image, clear: &ClearTiles, x: f64, y: f64) -> Option<Px> {
-    let fx = x - 0.5;
-    let fy = y - 0.5;
-    let (w, h) = (img.width as usize, img.height as usize);
-    // (from 0 up the conversion rounds down; x86-64's baseline has no instruction for `floor`)
-    if fx >= 0.0 && fy >= 0.0 {
-        let (xi, yi) = (fx as usize, fy as usize);
-        if xi + 1 < w && yi + 1 < h {
-            if clear.is_clear(img, xi, yi) {
-                return None;
-            }
-            let tx = (fx - xi as f64) as f32;
-            let ty = (fy - yi as f64) as f32;
-            let i = yi * w + xi;
-            let row0 = &img.data[i..i + 2];
-            let row1 = &img.data[i + w..i + w + 2];
-            return Some(bilerp(row0[0], row0[1], row1[0], row1[1], tx, ty));
-        }
-    }
-    Some(img.sample_bilinear(x, y))
 }
 
 /// Index range `[lo, hi)` of `i` in `0..n` for which `p0 + i·s` may lie in `[min, max]`
@@ -505,23 +482,35 @@ impl Line<'_> {
         vec2(self.start.x + self.steps.step.x * i as f64, self.start.y + self.steps.step.y * i as f64)
     }
 
+    /// Where the top-left tap of sample `i` is, before its floor.
+    #[inline(always)]
+    fn tap(&self, i: usize) -> Vec2 {
+        self.place(i) - vec2(0.5, 0.5)
+    }
+
+    /// The top-left tap of sample `i`, if all four are on the source.
+    #[inline(always)]
+    fn interior(&self, i: usize) -> Option<(usize, usize)> {
+        let p = self.tap(i);
+        // (a stretched layer's rows may run far off the source: compared before they are whole)
+        let (right, bottom) = (f64::from(self.img.width) - 1.0, f64::from(self.img.height) - 1.0);
+        // (from 0 up the conversion rounds down; x86-64's baseline has no instruction for `floor`)
+        (p.x >= 0.0 && p.y >= 0.0 && p.x < right && p.y < bottom).then_some((p.x as usize, p.y as usize))
+    }
+
+    /// The samples from `at` on, with this one's top-left tap at `(x, y)`, that are surely in the same
+    /// square of `side`; at most `max`.
+    #[inline(always)]
+    fn same_square(&self, at: usize, (x, y): (usize, usize), side: usize, max: usize) -> usize {
+        1 + self.steps.same_square((self.img.width, self.img.height), (x, y), side, max - 1, |n| self.tap(at + n))
+    }
+
     /// If sample `at` is in a clear tile: the next one, before `hi`, that may not be.
     #[inline(always)]
     fn after_clear(&self, at: usize, hi: usize) -> Option<usize> {
         let clear = self.clear?;
-        let tap = |n: usize| self.place(at + n) - vec2(0.5, 0.5);
-        let (p, size) = (tap(0), (self.img.width, self.img.height));
-        // (a stretched layer's rows may run far off the source: compared before they are whole)
-        let (right, bottom) = (f64::from(size.0) - 1.0, f64::from(size.1) - 1.0);
-        if !(p.x >= 0.0 && p.y >= 0.0 && p.x < right && p.y < bottom) {
-            return None;
-        }
-        let (x, y) = (p.x as usize, p.y as usize);
-        if !clear.is_clear(self.img, x, y) {
-            return None;
-        }
-        let side = clear.clear_side(self.img, x, y);
-        Some(at + 1 + self.steps.same_square(size, (x, y), side, hi - at - 1, tap))
+        let (x, y) = self.interior(at)?;
+        clear.is_clear(self.img, x, y).then(|| at + self.same_square(at, (x, y), clear.clear_side(self.img, x, y), hi - at))
     }
 
     /// The samples from `at` on, up to one in a clear tile; how many. Those off the source are left
@@ -530,22 +519,43 @@ impl Line<'_> {
     fn sample(&self, at: usize, samples: &mut [Px]) -> usize {
         let img = self.img;
         let (iw, ih) = (img.width as f64, img.height as f64);
-        for (i, to) in samples.iter_mut().enumerate() {
-            let p = self.place(at + i);
-            if p.x < -1.0 || p.y < -1.0 || p.x > iw + 1.0 || p.y > ih + 1.0 {
+        let mut i = 0;
+        while i < samples.len() {
+            if let Some(clear) = self.clear
+                && let Some((x, y)) = self.interior(at + i)
+            {
+                if clear.is_clear(img, x, y) {
+                    return i;
+                }
+                let n = self.same_square(at + i, (x, y), TILE, samples.len() - i);
+                for (j, to) in samples[i..i + n].iter_mut().enumerate() {
+                    *to = self.inside(at + i + j);
+                }
+                i += n;
                 continue;
             }
-            *to = match (self.sampling, self.clear) {
-                (Sampling::Nearest, _) => img.get(p.x.floor() as i64, p.y.floor() as i64),
-                (Sampling::Bilinear, Some(clear)) => match sample_bilinear_fast(img, clear, p.x, p.y) {
-                    Some(s) => s,
-                    None => return i,
-                },
-                (Sampling::Bilinear, None) => img.sample_bilinear(p.x, p.y),
-                (Sampling::Bicubic, _) => img.sample_bicubic(p.x, p.y),
-            };
+            let p = self.place(at + i);
+            if !(p.x < -1.0 || p.y < -1.0 || p.x > iw + 1.0 || p.y > ih + 1.0) {
+                samples[i] = match self.sampling {
+                    Sampling::Nearest => img.get(p.x.floor() as i64, p.y.floor() as i64),
+                    Sampling::Bilinear => img.sample_bilinear(p.x, p.y),
+                    Sampling::Bicubic => img.sample_bicubic(p.x, p.y),
+                };
+            }
+            i += 1;
         }
         samples.len()
+    }
+
+    /// Bilinear sample `i`, whose taps are all on the source.
+    #[inline(always)]
+    fn inside(&self, i: usize) -> Px {
+        let (p, w) = (self.tap(i), self.img.width as usize);
+        let (x, y) = (p.x as usize, p.y as usize);
+        let (tx, ty) = ((p.x - x as f64) as f32, (p.y - y as f64) as f32);
+        let at = y * w + x;
+        let (row0, row1) = (&self.img.data[at..at + 2], &self.img.data[at + w..at + w + 2]);
+        bilerp(row0[0], row0[1], row1[0], row1[1], tx, ty)
     }
 }
 
