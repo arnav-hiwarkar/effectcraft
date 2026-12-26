@@ -965,11 +965,9 @@ impl<'a> Renderer<'a> {
 
     /// What [`Self::place_changed`] draws on transparent black in Normal mode, and its origin.
     fn isolated_crop(&self, size: (u32, u32), pl: &Placement, buf: &Buf, opacity: f32) -> Option<(Image, u32, u32)> {
-        if pl.matrices.len() != 1 {
-            return matte_window::shutter(size, pl, buf, opacity, None);
-        }
-        let opts = WarpOpts { sampling: pl.sampling, opacity, clip: self.clip.map(|c| c.to_rect()), ..Default::default() };
-        WarpSource::new(&buf.img).isolated(size, &pl.matrices, &opts)
+        // As in place_changed, only the single warp takes the ambient clip.
+        let clip = if pl.matrices.len() == 1 { self.clip } else { None };
+        matte_window::isolate(size, pl, buf, opacity, clip)
     }
 
     /// [`Self::apply_track_matte`] on a layer drawn alone at an origin of a canvas of `size`.

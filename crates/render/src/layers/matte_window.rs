@@ -1,10 +1,14 @@
-//! Isolate a shutter without changing its sampling grid or its sample count.
+//! Isolate a placement without changing its sampling grid or its sample count.
 
 use super::{BlendMode, Buf, Image, IntoParallelRefIterator, Mat3, ParallelIterator, Placement, WarpOpts, WarpSource, color::PxRect};
 
-pub(super) fn shutter(size: (u32, u32), pl: &Placement, buf: &Buf, opacity: f32, clip: Option<PxRect>) -> Option<(Image, u32, u32)> {
-    let sum = WarpOpts { sampling: pl.sampling, clip: clip.map(PxRect::to_rect), ..Default::default() };
-    let (acc, x, y) = WarpSource::new(&buf.img).isolated(size, &pl.matrices, &sum)?;
+pub(super) fn isolate(size: (u32, u32), pl: &Placement, buf: &Buf, opacity: f32, clip: Option<PxRect>) -> Option<(Image, u32, u32)> {
+    let opts = WarpOpts { sampling: pl.sampling, clip: clip.map(PxRect::to_rect), ..Default::default() };
+    let mut source = WarpSource::new(&buf.img);
+    if pl.matrices.len() == 1 {
+        return source.isolated(size, &pl.matrices, &WarpOpts { opacity, ..opts });
+    }
+    let (acc, x, y) = source.isolated(size, &pl.matrices, &opts)?;
     // Apply opacity once, after averaging, just as in place_changed.
     let mut img = Image::new(acc.width, acc.height);
     img.blend_from(&acc, BlendMode::Normal, opacity, 0);
@@ -15,7 +19,7 @@ pub(super) fn shutter(size: (u32, u32), pl: &Placement, buf: &Buf, opacity: f32,
 /// foreground. Only clip the destination of the final warp. Both inputs have
 /// already evaluated masks, effects and parented motion, including their reach.
 pub(super) fn over_body(size: (u32, u32), pl: &Placement, buf: &Buf, opacity: f32, body: PxRect) -> Option<(Image, u32, u32)> {
-    if pl.matrices.len() < 2 || !body.within(size.0, size.1) || !(0.0..=1.0).contains(&opacity) {
+    if pl.matrices.is_empty() || !body.within(size.0, size.1) || !(opacity > 0.0 && opacity <= 1.0) {
         return None;
     }
     // Bound the cost of proving the skipped exterior safe. Keep the row-wise
@@ -35,7 +39,7 @@ pub(super) fn over_body(size: (u32, u32), pl: &Placement, buf: &Buf, opacity: f3
     {
         return None;
     }
-    let window = shutter(size, pl, buf, opacity, Some(body))?;
+    let window = isolate(size, pl, buf, opacity, Some(body))?;
     #[cfg(test)]
     super::MATTE_WINDOW_PIXELS.set(window.0.data.len());
     Some(window)
@@ -66,13 +70,15 @@ mod tests {
             let opts = WarpOpts { sampling, opacity: 0.73, ..Default::default() };
             let mut full = Image::new(size.0, size.1);
             assert!(WarpSource::new(&buf.img).blend_shutter(&mut full, &pl.matrices, &opts));
-            assert!(shutter(size, &pl, &buf, opts.opacity, None).is_none());
+            assert!(isolate(size, &pl, &buf, opts.opacity, None).is_none());
             let (crop, x, y) = over_body(size, &pl, &buf, opts.opacity, body).unwrap();
             assert_eq!((x, y, x + crop.width, y + crop.height), (body.x0, body.y0, body.x1, body.y1));
             let reference = full.crop(i64::from(x), i64::from(y), crop.width, crop.height);
             assert!(reference.data.iter().any(|p| p[3] > 0.0));
             assert!(crop.data.iter().zip(&reference.data).all(|(p, q)| p.map(f32::to_bits) == q.map(f32::to_bits)));
         }
+        let dense = PxRect { x0: 0, y0: 0, x1: size.0, y1: size.1 };
+        assert!(over_body(size, &pl, &buf, 1.0, dense).is_none());
         assert!(over_body(size, &pl, &buf, f32::NAN, body).is_none());
         buf.img.data[0][1] = f32::NAN;
         assert!(over_body(size, &pl, &buf, 1.0, body).is_none());

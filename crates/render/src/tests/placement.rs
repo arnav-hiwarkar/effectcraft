@@ -546,6 +546,12 @@ fn echoes_of_a_mostly_empty_precomp_match_and_take_less_memory() {
 
 #[test]
 fn moving_foreground_crossing_a_parented_blurred_matte_hole_matches_full_placement() {
+    for moving in [false, true] {
+        compare_matte_window(moving);
+    }
+}
+
+fn compare_matte_window(moving: bool) {
     let (mut p, cid, comp) = setup();
     let travel = |from, to| {
         vec![
@@ -557,7 +563,8 @@ fn moving_foreground_crossing_a_parented_blurred_matte_hole_matches_full_placeme
     parent.props.prop_mut("transform/position").unwrap().keys = travel(10.0, 190.0);
     let mut matte = solid(&mut p, &comp, [0.1, 0.8, 0.6], 200, 100);
     matte.parent = Some(parent.id);
-    matte.switches.motion_blur = true;
+    matte.switches.motion_blur = moving;
+    matte.props.prop_mut("transform/position").unwrap().value = Value::Vec3([100.25, 50.5, 0.0]);
     matte.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(84.0);
     // Keep all four corners visible so trimming cannot remove the large placement.
     let hole = build::mask(&mut Ids(&mut p.next_id), "Hole", ShapePath::rect([80.0, 50.0], 40.0, 52.0), MaskMode::Subtract, [255, 0, 0]);
@@ -575,10 +582,10 @@ fn moving_foreground_crossing_a_parented_blurred_matte_hole_matches_full_placeme
     let matte = &ctx.comp.layers[1];
     let mut layer = ctx.comp.layers[2].clone();
     let mb = r.layer_buf(&ctx, matte).unwrap();
-    assert!(r.placement(&ctx, matte, &mb).matrices.len() > 1);
+    assert_eq!(r.placement(&ctx, matte, &mb).matrices.len() > 1, moving);
     let mut backdrop = crate::Image::new(200, 100);
     backdrop.data.fill([0.2, 0.15, 0.1, 0.75]);
-    for kind in [MatteKind::Alpha, MatteKind::AlphaInverted, MatteKind::Luma, MatteKind::LumaInverted] {
+    for kind in MatteKind::ALL {
         layer.track_matte = Some(TrackMatte { layer: matte.id, kind });
         for mode in [BlendMode::Normal, BlendMode::Screen] {
             layer.blend_mode = mode;
@@ -594,7 +601,7 @@ fn moving_foreground_crossing_a_parented_blurred_matte_hole_matches_full_placeme
             let placed = crate::layers::MATTE_WINDOW_PIXELS.get();
             assert!(placed > 0 && placed < full.data.len(), "expected a smaller matte placement");
             assert_ne!(full.data, backdrop.data);
-            assert!(actual.data.iter().zip(&full.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{kind:?} {mode:?}");
+            assert!(actual.data.iter().zip(&full.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{kind:?} {mode:?} moving matte {moving}");
         }
     }
 }
