@@ -8,7 +8,7 @@ use super::accel::{Accelerator, Backend, CpuFx, FxStep, FxTarget};
 use super::canvas::Canvas;
 use super::footage::{FootageSource, RenderRead, continuously_rasterised};
 use super::frames::{blend_frames, cineon_frame, content_bounds, field_frame, frame_blend_mode, frame_position, frame_size, interpret_pixels, roi_inside};
-use super::fx_host::{FxHost, essential_overrides};
+use super::fx_host::{FxHost, essential_overrides, has_essential_overrides, instance_controls};
 use super::opts::{Collapse3d, LayerTiming, MAX_THROUGH, RenderOpts, Through};
 use super::reads::{ReadFiles, ReadLog};
 use super::{
@@ -247,11 +247,9 @@ fn blended_frames_distinguish_mpeg_picture_clocks() {
 /// preserves the old behaviour).
 fn collapsed_instance(ctx: &EvalCtx, layer: &Layer, item: ItemId) -> Option<(Vec<PropertyOverride>, Vec<MediaOverride>)> {
     use effectcraft_project::essential::{self, ControlType, EgKind};
-    let over = essential::overridden(layer);
-    if over.is_empty() {
+    if instance_controls(layer).is_none() {
         return Some((vec![], vec![]));
     }
-    essential::group(layer)?;
     let nc = ctx.project.comp(item)?;
     let eg = nc.essential.as_ref()?;
     let mut property = vec![];
@@ -542,7 +540,7 @@ impl<'a> Renderer<'a> {
         if self.content_times(ctx, layer).is_some() {
             return None;
         }
-        if !nc.covers(lt) || self.proxy_for(item).is_some() || !essential_overrides(ctx, layer).is_empty() || frame_blend_mode(ctx, layer) != FrameBlend::Off {
+        if !nc.covers(lt) || self.proxy_for(item).is_some() || has_essential_overrides(layer) || frame_blend_mode(ctx, layer) != FrameBlend::Off {
             return None;
         }
         let s = self.opts.scale;

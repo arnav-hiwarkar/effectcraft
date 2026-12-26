@@ -464,3 +464,66 @@ fn nested_pictures_follow_what_the_project_does_not_tell() {
     let sum = |k: usize, c: usize| frames[k].data.iter().map(|p| p[c]).sum::<f32>();
     assert!(sum(4, 2) > sum(2, 2) && sum(8, 1) > sum(6, 1) && sum(1, 0) > sum(0, 0), "all three show");
 }
+
+#[derive(Default)]
+struct CountValues(std::sync::atomic::AtomicUsize);
+
+impl crate::ExprHost for CountValues {
+    fn eval(&self, _: &crate::EvalCtx, _: &Layer, _: &effectcraft_project::Property, value: &Value) -> Result<Value, String> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(value.clone())
+    }
+}
+
+impl CountValues {
+    fn take(&self) -> usize {
+        self.0.swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[test]
+fn checking_precomp_holds_does_not_materialize_instance_values() {
+    use effectcraft_project::{Expression, GroupKind, ItemKind, essential};
+
+    let (mut p, inner, mut outer) = setup();
+    let mut layer = build::layer(&mut p, &outer, "Instance", LayerSource::Comp { item: inner }, (200, 100), None);
+    let mut ids = build::Ids(&mut p.next_id);
+    let mut live = ids.prop(&essential::match_id(1), "Live", Value::Scalar(50.0));
+    live.expr = Some(Expression { text: "value".into(), enabled: true });
+    let mut animated = ids.prop(&essential::match_id(2), "Animated", Value::Scalar(0.0));
+    let t = outer.frame_duration();
+    animated.keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(10.0)), Keyframe::new(t, Value::Scalar(80.0))];
+    let malformed = ids.prop("eg-invalid", "Stale", Value::Scalar(1.0));
+    let (bad, marked) = (malformed.uid, vec![live.uid, animated.uid]);
+    let folder = ids.group("folder", "Folder").with(live).with(animated);
+    let mut group = ids.group(essential::GROUP, "Controls").with(malformed).with(folder);
+    group.kind = GroupKind::Essential { overridden: marked };
+    layer.props.children.push(group.into());
+    outer.layers.push(layer);
+    let comp = p.add_item("Outer", effectcraft_color::Label::Red, None, ItemKind::Comp(outer.into()));
+    let calls = CountValues::default();
+    let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    r.expr = Some(&calls);
+    let ctx = r.eval_ctx(comp, t).unwrap();
+    let layer = &ctx.comp.layers[0];
+    assert!(r.precomp_source(&ctx, layer).is_none());
+    assert_eq!(calls.take(), 0, "source eligibility needs no expression result");
+
+    let values = crate::essential_overrides(&ctx, layer);
+    let evaluated = calls.take();
+    assert!(evaluated > 0);
+    assert_eq!(values[1].value, Value::Scalar(80.0));
+    assert!(!values[1].keys.is_empty());
+    assert!(r.held_key(comp, t).is_some());
+    assert_eq!(calls.take(), evaluated, "hash the live value without evaluating it again to detect overrides");
+
+    // A marked but malformed property and a missing UID must not hide a
+    // shareable source. The well-formed controls are now unmarked.
+    let group = p.comp_mut(comp).unwrap().layers[0].props.sub_mut(essential::GROUP).unwrap();
+    group.kind = GroupKind::Essential { overridden: vec![bad, u64::MAX] };
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let ctx = r.eval_ctx(comp, t).unwrap();
+    let layer = &ctx.comp.layers[0];
+    assert!(crate::essential_overrides(&ctx, layer).is_empty());
+    assert!(r.precomp_source(&ctx, layer).is_some());
+}
