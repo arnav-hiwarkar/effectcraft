@@ -86,6 +86,7 @@ mod memcap;
 mod ops;
 mod particles;
 mod readback;
+mod regions;
 mod upload;
 mod walk;
 mod yuv;
@@ -494,6 +495,7 @@ impl Accelerator for Gpu {
             "gpu transfers: {} uploads ({} bytes), {} readbacks ({} bytes) so far",
             t.uploads, t.upload_bytes, t.readbacks, t.readback_bytes
         );
+        log::debug!(target: "effectcraft_gpu", "gpu regions: {}", self.ctx.regions.report());
         self.ctx.trim_uploads();
         self.ctx.trim_pool();
     }

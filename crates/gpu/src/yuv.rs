@@ -125,9 +125,12 @@ impl Pending {
     pub(crate) fn finish(self, g: &crate::GpuContext) -> Option<Frame420> {
         let l = self.layout;
         g.transfers.count(false, l.size() as usize);
-        g.read_mapped(&self.staging, |view| Ok(if l.sample == 2 { Frame420::Bits10(l.read(view)?) } else { Frame420::Bits8(l.read(view)?) }))
-            .map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 readback: {err}"))
-            .ok()
+        g.read_mapped(&self.staging, |view| {
+            g.regions.see(1, l.w, l.h, view, (l.stride * l.sample) as usize, l.sample as usize, 4);
+            Ok(if l.sample == 2 { Frame420::Bits10(l.read(view)?) } else { Frame420::Bits8(l.read(view)?) })
+        })
+        .map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 readback: {err}"))
+        .ok()
     }
 }
 

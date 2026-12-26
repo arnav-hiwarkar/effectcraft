@@ -741,6 +741,7 @@ pub struct GpuContext {
     pool: Arc<Mutex<Pool>>,
     /// CPU ↔ GPU traffic (diagnostics: `bench --gpu`).
     pub(crate) transfers: Transfers,
+    pub(crate) regions: crate::regions::Regions,
     /// Whether the planes last started are made ([`GpuContext::drain_ahead`]).
     pub(crate) ahead: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     /// Readback staging buffers by size.
@@ -1089,6 +1090,7 @@ impl GpuContext {
             pool,
             staging: Default::default(),
             transfers: Default::default(),
+            regions: Default::default(),
             ahead: Default::default(),
             zeros: Default::default(),
             adv3d: std::sync::OnceLock::new(),
@@ -1608,6 +1610,7 @@ impl GpuContext {
             pool: self.pool.clone(),
             staging: Default::default(),
             transfers: Default::default(),
+            regions: Default::default(),
             ahead: Default::default(),
             zeros: Default::default(),
             adv3d: std::sync::OnceLock::new(),
@@ -1802,6 +1805,7 @@ impl GpuContext {
             return None;
         }
         self.transfers.count(true, img.data.len() * 16);
+        self.regions.see(0, img.width, img.height, bytemuck::cast_slice(&img.data), img.width as usize * 16, 16, usize::MAX);
         // A texture from the pool's shared free list: no open encoder can still read it, and the
         // copy below runs before anything recorded after this call.
         let (g, _) = self.pooled(img.width, img.height, UPLOAD_OWNER);
