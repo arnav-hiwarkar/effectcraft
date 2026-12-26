@@ -177,6 +177,10 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            the 5% guard and require a live probe. Insert clone- before the
                                            preset (qsv-clone-lp7-cqp or amf-clone-speed-vbr) to send one
                                            black frame for preroll. See docs/tessera/amf-qsv.md.
+                                           On Linux, vaapi-surface-lp4-vbr or vaapi-surface-std4-cqp
+                                           repeats one uploaded probe surface. Intel levels 1..7, no B
+                                           frames. VBR needs bitrate and CQP needs HEVC quality. See
+                                           docs/tessera/intel-low-power.md.
                                            --disk-cache: keep rendered layers and encoded frames in DIR, so
                                            the next render can reuse unchanged pictures. Bitrate-controlled
                                            video (including H.264) is reused only as a complete stream.
