@@ -1,0 +1,40 @@
+name: Lab
+on: { push: { branches: ['10wh/lab-*'] } }
+permissions: { contents: write, actions: read }
+defaults: { run: { shell: 'bash -eo pipefail {0}' } }
+jobs:
+  lab:
+    strategy: { fail-fast: false, matrix: { scene: [demo, moving, title, cards, texture] } }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: yuv
+        with: { path: '*.yuv', key: 'yuv-1-${{ matrix.scene }}' }
+      - run: sudo apt-get update -q && sudo apt-get install -qy ffmpeg libfontconfig1 libasound2t64 linux-tools-azure pkg-config
+      - if: steps.yuv.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@v4
+        with: { name: cli-fast, path: b, run-id: 51916407397, github-token: '${{ github.token }}' }
+      - if: steps.yuv.outputs.cache-hit != 'true'
+        env: { P: '${{ matrix.scene }}', BENCH: '${{ github.workspace }}/b' }
+        run: |
+          if [ $P = texture ]; then
+            ffmpeg -v error -f lavfi -i mandelbrot=s=1920x1080:r=30:start_scale=0.3:end_scale=0.05:end_pts=300 -vf noise=alls=6:allf=t,format=yuv420p -frames:v 40 -f rawvideo texture.yuv
+          else
+            chmod +x b/cli-fast; mkdir -p b/proj; python3 bench/gen.py b/cli-fast
+            S=(--project b/proj/$P.ecproj --comp Main); [ $P = demo ] && S=(--demo --comp "EffectCraft Intro")
+            b/cli-fast render "${S[@]}" --out b/r.mov --format prores | tail -1
+            SS=0; [ $P = demo ] && SS=3
+            ffmpeg -v error -ss $SS -i b/r.mov -frames:v 40 -pix_fmt yuv420p -f rawvideo $P.yuv
+          fi
+          ls -l *.yuv
+      - run: |
+          mkdir /tmp/lib && cd /tmp/lib && git init -q && git remote add origin https://github.com/storytold/craft-libs
+          git fetch -q --depth 1 origin a754ce614e68eaa6f767c8ede383085666f89264 && git checkout -q FETCH_HEAD && git apply $GITHUB_WORKSPACE/patches/lab.patch
+          CARGO_PROFILE_RELEASE_DEBUG=1 cargo build --release -p craft-video --features hevc-encode,threads --example hevc_lab
+          cp target/release/examples/hevc_lab $GITHUB_WORKSPACE/lab
+      - run: bash bench/lab.sh ${{ matrix.scene }} 2>&1 | tee results.txt
+      - run: bash bench/publish.sh lab-${{ matrix.scene }} results.txt prof*.txt
+        if: always()
+        env: { GH_TOKEN: '${{ github.token }}' }
