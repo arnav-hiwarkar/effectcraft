@@ -154,24 +154,14 @@ pub(in crate::yuv) fn render(e: &mut Enc, pipe: &YuvPipe, r: &Renderer, comp: It
     };
     let levels = r.pipe().levels;
     let repeat = matches!(output, Output::PlanarMean | Output::Bytes(MoviePack::Vp9Alpha(_)));
-    // Raw UNORM must be expanded before any interpolation, matte,
-    // accumulation or blend. Only a lone integer translation can carry
-    // the original codes straight to the final packer.
+    // Interpolation must see recovered 8 bpc levels. A single movie on
+    // clear can expand at its taps. Repeated passes and isolated mattes
+    // still share one expanded texture.
     let mut draw = draw;
-    let mut eligible = true;
-    if draw.src.texture.format() == wgpu::TextureFormat::Rgba8Unorm {
-        let shift = match draw.at.matrices.as_slice() {
-            [m] => origin(m, draw.at.sampling, &draw.src, size),
-            _ => None,
-        };
-        eligible = draw.at.matrices.len() != 1 || shift.is_some();
-        let direct = clear && draw.opacity == 1.0 && levels == Some(255.0)
-            && draw.variant() == Variant::Single && shift.is_some_and(|xy| xy.iter().all(|v| v.fract() == 0.0));
-        if !direct {
-            draw.src = ops::quantize(e, &draw.src, 255.0);
-        }
+    if draw.src.texture.format() == wgpu::TextureFormat::Rgba8Unorm && !draw.can_sample_bytes(levels, clear) {
+        draw.src = ops::quantize(e, &draw.src, 255.0);
     }
-    let composite = eligible.then(|| draw.plan(size, levels, clear, repeat)).flatten().and_then(|plan| {
+    let composite = draw.plan(size, levels, clear, repeat).and_then(|plan| {
         let pipeline = pipe.composite_pipe(&e.g.device, output, plan.variant)?;
         Some(pipeline.bind(e, &draw, &plan))
     });
@@ -337,6 +327,10 @@ struct Plan {
 }
 
 impl Draw {
+    fn can_sample_bytes(&self, levels: Option<f32>, clear: bool) -> bool {
+        clear && levels == Some(255.0) && self.opacity == 1.0 && self.at.matrices.len() == 1 && self.matte.is_none() && !self.preserve
+    }
+
     fn variant(&self) -> Variant {
         if self.at.matrices.iter().any(|m| {
             let [[a, b, _], [c, d, _], _] = m.0;
@@ -396,6 +390,10 @@ impl Draw {
         if !(1..=MAX_SHIFTS).contains(&n) || (extent.width, extent.height) != (self.src.width, self.src.height) {
             return None;
         }
+        let bytes = self.src.texture.format() == wgpu::TextureFormat::Rgba8Unorm;
+        if bytes && !self.can_sample_bytes(levels, clear) {
+            return None;
+        }
         let samples = |len: u32| u64::from(len) + u64::from(repeat && !len.is_multiple_of(2));
         let canvas = samples(size.0) * samples(size.1);
         let mut loads = if clear { 0 } else { canvas };
@@ -435,7 +433,8 @@ impl Draw {
                 let dx = u32::from(full || x.fract() != 0.0);
                 let dy = u32::from(full || y.fract() != 0.0);
                 if variant == Variant::Single {
-                    words[..8].copy_from_slice(&[x.to_bits(), y.to_bits(), self.opacity.min(1.0).to_bits(), q, inv, u32::from(clear), dx, dy]);
+                    let layer_flags = u32::from(clear) | (u32::from(bytes) << 1);
+                    words[..8].copy_from_slice(&[x.to_bits(), y.to_bits(), self.opacity.min(1.0).to_bits(), q, inv, layer_flags, dx, dy]);
                 } else {
                     let base = 12 + 4 * i;
                     words[base..base + 4].copy_from_slice(&[x.to_bits(), y.to_bits(), dx, dy]);
@@ -481,6 +480,7 @@ impl Draw {
         words[8..12].copy_from_slice(&bounds);
         let end = variant.words();
         words[end - BIN_WORDS..end].copy_from_slice(&shutter_bins(bounds, &poses[..n], self.bounded));
+        words[end - BIN_WORDS + 3] = u32::from(bytes);
         Some(Plan { variant, words, loads })
     }
 }
@@ -1069,7 +1069,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_unmixed_movie_can_feed_unorm_taps_directly_to_the_packer() {
+    fn movie_levels_expand_before_filtering_including_affine_taps() {
         use effectcraft_project::{Footage, FootageKind, ItemKind};
         let Some(gpu) = gpu() else { return };
         let g = gpu.context();
@@ -1086,20 +1086,22 @@ mod tests {
         s.push(top);
         let rgba = crate::tests::pattern(7, width, height).data.into_iter().flat_map(effectcraft_raster::quantize_px_u8).collect();
         let source = Levels(Arc::new(Frame8 { width, height, rgba }), AtomicUsize::new(0));
-        for (dx, opacity, angle, bytes) in [
-            (0.0, 100.0, 0.0, Some(4)),
-            (-3.0, 100.0, 0.0, Some(4)),
-            (0.25, 100.0, 0.0, Some(16)),
-            (0.0, 57.0, 0.0, Some(16)),
-            (0.0, 100.0, 17.0, None),
+        for (dx, opacity, angle, scale, bytes) in [
+            (0.0, 100.0, 0.0, 100.0, Some(4)),
+            (-3.0, 100.0, 0.0, 100.0, Some(4)),
+            (0.25, 100.0, 0.0, 100.0, Some(4)),
+            (0.0, 57.0, 0.0, 100.0, Some(16)),
+            (0.0, 100.0, 17.0, 100.0, Some(4)),
+            (0.0, 100.0, 17.0, 25.0, None),
         ] {
             let layer = &mut s.p.comp_mut(s.cid).unwrap().layers[0];
             set(layer, "transform/position", v3(f64::from(width) * 0.5 + dx, f64::from(height) * 0.5));
             set(layer, "transform/opacity", Value::Scalar(opacity));
             set(layer, "transform/rotation", Value::Scalar(angle));
+            set(layer, "transform/scale", v3(scale, scale));
             let mut r = Renderer::new(&s.p, &source, RenderOpts { backend: Backend::Gpu, ..opts() });
             r.accel = Some(gpu);
-            for mode in [Conversion::Rgb8(Codes420::Eight.into()), Conversion::Rgb8(Codes420::Ten.into())] {
+            for mode in [Conversion::Rgb8(Codes420::Eight.into()), Conversion::Rgb8(Codes420::Ten.into()), Conversion::Rgb8(Codes420::EightMean.into())] {
                 let pack = |fuse: bool| {
                     crate::yuv::start(&mut Enc::new(g), pipe, (width, height), [0.13, 0.45, 0.71], mode, |e| {
                         if !fuse {
@@ -1119,8 +1121,12 @@ mod tests {
                 assert_eq!(pack(true), expected, "offset {dx}, opacity {opacity}, angle {angle}");
                 assert_eq!(source.1.load(Ordering::Relaxed) - reads, 1);
                 if bytes == Some(4) {
-                    let visible = u64::from(width - dx.abs() as u32) * u64::from(height);
-                    assert_eq!(g.packed_movie_traffic().texture_reads - before.texture_reads, visible * 4);
+                    let taps = if angle != 0.0 { 4 } else if dx.fract() != 0.0 { 2 } else { 1 };
+                    let repeat = mode.output().codes == Codes420::EightMean;
+                    let cols = width - dx.abs() as u32 + u32::from(repeat && dx >= 0.0 && !width.is_multiple_of(2));
+                    let rows = height + u32::from(repeat && !height.is_multiple_of(2));
+                    let visible = u64::from(cols) * u64::from(rows);
+                    assert_eq!(g.packed_movie_traffic().texture_reads - before.texture_reads, visible * taps * 4);
                 }
             }
         }
