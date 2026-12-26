@@ -1912,6 +1912,9 @@ async fn movie_attempt<'a>(
     let MovieSetup { tracks, channels, codes, span_end, mut cursor, samples, keyint, external, mut reuse, even, beside, limits, window } = setup;
     let MovieTracks { rate, brand, movie_ts, total, w, h, .. } = tracks;
     let using_external = external.is_some();
+    // This selection lives only for the current attempt. A pre-dispatch
+    // refusal can reopen with different input and renderer requirements.
+    let software_rows = external.as_ref().map_or(!job.options.strict_footage, crate::hardware::Hardware::software_i420);
     crate::preset::admit(job, comp, (w, h), rate, total, limits.h264, using_external);
     let prime = beside.render_pool().is_some() && external.as_ref().is_some_and(crate::hardware::Hardware::prefers_early_submit);
     let with_audio = tracks.audio.is_some();
@@ -1936,7 +1939,10 @@ async fn movie_attempt<'a>(
     // Preserve the original packing choice for a later fresh run after replay.
     let packed = (replay_parallel || gops.parallel()) && job.gpu_gop_planes();
     let render = |ks| job.gop_frames(comp, ks, (channels, w, h), input, packed);
-    let held = crate::pipeline::Held::new();
+    let default_rows = software_rows
+        && std::env::var_os("EFFECTCRAFT_TESSERA_SINK").is_none()
+        && std::env::var_os("EFFECTCRAFT_TESSERA").is_none_or(|v| v == "1");
+    let held = job.movie_held(comp, (channels, w, h), input, default_rows);
     let batch_frames = async |ks: Vec<u64>| {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(cycle) = &job.frontier_cycle

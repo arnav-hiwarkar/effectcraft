@@ -334,6 +334,8 @@ pub(crate) struct Held<T> {
     rects: DrawnRects,
     looks: Mutex<Looks>,
     certify: bool,
+    /// Bound to one negotiated serial HEVC attempt. Never authorizes reuse.
+    hevc_rows: bool,
 }
 
 /// Batches looked at for frames that change in part. After some in which none did, only now and
@@ -407,7 +409,7 @@ impl<T> Held<T> {
 
     pub fn new() -> Held<T> {
         let certify = crate::switch::Exact::Affine.on();
-        Held { last: Mutex::new(None), rects: DrawnRects::default(), looks: Mutex::default(), certify }
+        Held { last: Mutex::new(None), rects: DrawnRects::default(), looks: Mutex::default(), certify, hevc_rows: false }
     }
 }
 
@@ -1514,7 +1516,15 @@ impl<'a> Cx<'a> {
 
     /// One immutable picture for the entire interval. Both shared callers keep
     /// their packer fixed for the life of Held. No converted sample changes place.
-    fn certified_picture<T: Picture>(&self, comp: &Comp, ks: &[u64], before: Option<&Last<T>>, renderer: &Renderer<'_>, input: T::Packing) -> Option<Last<T>> {
+    fn certified_picture<T: Picture>(
+        &self,
+        comp: &Comp,
+        ks: &[u64],
+        before: Option<&Last<T>>,
+        renderer: &Renderer<'_>,
+        input: T::Packing,
+        rows_enabled: bool,
+    ) -> Option<Last<T>> {
         if !self.can_hold() || !std::ptr::eq(comp, self.comp()?) || self.choice()?.renderer != crate::JobRenderer::Cpu {
             return None;
         }
@@ -1536,7 +1546,7 @@ impl<'a> Cx<'a> {
             let draw = |k, _| {
                 let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
                 self.drawn_noting(k, renderer, |r| {
-                    self.packed_with(r, t, to, |rows| if self.cpu_sink { T::from_rows(input, rows, size) } else { None })
+                    self.packed_with(r, t, to, |rows| if rows_enabled { T::from_rows(input, rows, size) } else { None })
                 })
             };
             let px = self.render_frames(vec![first], draw, |_, px| px.unwrap_or_else(|bytes| T::from_bytes(input, bytes, size))).pop()?;
@@ -1581,12 +1591,13 @@ impl<'a> Cx<'a> {
             .filter(|l| !matches!(l.proof, Some(Proof::Tiles(..))) && ks.first().is_some_and(|&first| l.frame.checked_add(1) == Some(first)));
         let (plain, crop) = self.shared_renderer(comp, w, h, T::crop_patches(input)).unzip();
         let crop = crop.flatten();
+        let rows_enabled = self.cpu_sink || held.hevc_rows;
         if crop.is_none()
             && held.certify
             && channels == Channels::Rgb
             && (w, h) == (comp.width, comp.height)
             && let Some(r) = &plain
-            && let Some(last) = self.certified_picture(comp, &ks, before.as_ref(), r, input)
+            && let Some(last) = self.certified_picture(comp, &ks, before.as_ref(), r, input, rows_enabled)
         {
             let out = vec![Arc::clone(&last.picture); ks.len()];
             *held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(last);
@@ -1669,7 +1680,7 @@ impl<'a> Cx<'a> {
                                 return Err(self.packed_region(r, t, view.source, self.pack(comp, channels)));
                             }
                             self.packed_with(r, t, self.pack(comp, channels), |rows| {
-                                if self.cpu_sink && channels == Channels::Rgb && on == crate::JobRenderer::Cpu {
+                                if rows_enabled && channels == Channels::Rgb && on == crate::JobRenderer::Cpu {
                                     T::from_rows(input, rows, (w, h))
                                 } else {
                                     None
@@ -3097,6 +3108,22 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// Admission is independent of the eventual Auto decision. Check CPU
+    /// choice at each draw so the first timed batch still uses both paths.
+    pub(crate) fn movie_held(&self, comp: &Comp, (channels, w, h): (Channels, u32, u32), input: Input, default_rows: bool) -> Held<Pixels> {
+        let hevc_rows = default_rows
+            && !cfg!(target_arch = "wasm32")
+            && self.output.format == OutputFormat::Hevc
+            && channels == Channels::Rgb
+            && self.project.settings.bit_depth == BitDepth::Bpc8
+            && self.frame_times.is_none()
+            && matches!(input, Input::Yuv420(Yuv420 { codes: Codes420::Eight, dither: false }))
+            && w.is_multiple_of(2)
+            && h.is_multiple_of(2)
+            && self.takes_planes(comp, (w, h));
+        Held { hevc_rows, ..Held::new() }
+    }
+
     /// Output frames `ks` as a movie encoder takes them (`input`). `held` has the
     /// frames before `ks` ([`Cx::shared`]).
     pub(crate) async fn movie_frames(
@@ -3157,7 +3184,9 @@ impl<'a> Cx<'a> {
         }
         let render = |_: u64, img: Image| cpu_input.pack(self, comp, &img, channels, w, h);
         self.shared(comp, ks, held, (channels, w, h), cpu_input, async |ks| match (self.plane_source(input), input) {
-            _ if self.use_cpu_sink(channels, cpu_input) => self.cpu_sink_frames(comp, ks, (w, h), cpu_input),
+            _ if self.use_cpu_sink(channels, cpu_input) || (held.hevc_rows && self.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu)) => {
+                self.cpu_sink_frames(comp, ks, (w, h), cpu_input)
+            }
             // Frames the accelerator can convert itself come back as planes (12 MB, 25 at 10 bits,
             // instead of 133 MB of RGBA f32 read back at 4K); everything else renders and converts.
             // Deferred readbacks (a browser worker) keep their pass-based path: no blocking there.
@@ -5650,6 +5679,24 @@ mod tests {
         }
         assert_ne!(pictures[0].planes(8, 128, 72).unwrap(), pictures[1].planes(8, 128, 72).unwrap());
         assert!(!cx.sound());
+
+        let mut ordinary = Cx::new(&job);
+        ordinary.cpu_sink = false;
+        let comp = ordinary.comp().unwrap();
+        let size = (Channels::Rgb, 128, 72);
+        let held = ordinary.movie_held(comp, size, input, true);
+        assert_eq!(held.hevc_rows, !cfg!(target_arch = "wasm32"));
+        assert!(!ordinary.movie_held(comp, size, input, false).hevc_rows);
+        assert!(!ordinary.movie_held(comp, (Channels::Rgba, 128, 72), input, true).hevc_rows);
+        assert!(!ordinary.movie_held(comp, (Channels::Rgb, 126, 72), input, true).hevc_rows);
+        assert!(!ordinary.movie_held(comp, size, Input::Yuv420(Codes420::Ten.into()), true).hevc_rows);
+        assert!(!ordinary.movie_held(comp, size, Input::Yuv420(Yuv420 { dither: true, ..to }), true).hevc_rows);
+        let fresh = block_on(ordinary.movie_frames(comp, vec![0, 1, 2], &held, size, input));
+        assert_eq!(fresh.len(), pictures.len());
+        for (actual, expected) in fresh.iter().zip(pictures) {
+            assert_eq!(actual.planes(8, 128, 72).unwrap(), expected.planes(8, 128, 72).unwrap());
+        }
+        assert!(!ordinary.draws_parts(comp, 128, 72));
     }
 
     #[test]

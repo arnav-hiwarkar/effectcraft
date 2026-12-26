@@ -809,6 +809,12 @@ impl<'a> Hardware<'a> {
 }
 
 impl Hardware<'_> {
+    /// Query the opened job, since a list of adapters can mix GPU and
+    /// software providers. The movie attempt still verifies its input mode.
+    pub(crate) fn software_i420(&self) -> bool {
+        self.bit_depth == 8 && !self.job.uses_hardware_api() && !self.job.accepts_surface() && self.job.accepts_shared_i420()
+    }
+
     pub(crate) fn prefers_early_submit(&self) -> bool {
         self.job.prefers_early_submit()
     }

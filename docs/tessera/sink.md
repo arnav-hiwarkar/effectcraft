@@ -1,7 +1,13 @@
 # CPU movie output in row pairs
 
-The deferred compositor and geometry optimizations are opt-in on native CPU
-exports with `EFFECTCRAFT_TESSERA_SINK=1`. The common planar encoder input
+Native serial HEVC exports use byte rows by default for an opened software
+helper that accepts shared I420, and for non-strict built-in rendering. This
+requires settled CPU rendering, progressive RGB, 8-bit undithered planar
+input, even dimensions, no per-frame timing, no crop or resize and an eligible
+byte canvas. A fresh draw never grants permission to reuse a previous frame.
+Explicit `EFFECTCRAFT_TESSERA_SINK=0` or a global disable suppresses this
+default. `EFFECTCRAFT_TESSERA_SINK=1` still opts into the broader experiment
+and takes precedence over the global setting. The common planar encoder input
 also uses bounded row pairs independently of that switch when it receives
 a float image for opaque RGB output, including VP9 mean-colour chroma.
 Both are unmeasured.
