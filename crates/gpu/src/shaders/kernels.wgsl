@@ -432,13 +432,16 @@ fn box_v(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // Directional blur (raster::directional_blur). f[0] = (dx, dy, length, samples).
+// u[0].xy = symmetric dispatch inset, u[0].z = virtual source padding.
 @compute @workgroup_size(16, 16)
 fn directional(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = out_dims();
-    let p = vec2<i32>(gid.xy);
-    if (p.x >= dims.x || p.y >= dims.y) {
+    let inset = vec2<i32>(P.u[0].xy);
+    let p = vec2<i32>(gid.xy) + inset;
+    if (any(p >= dims - inset)) {
         return;
     }
+    let origin = vec2<i32>(i32(P.u[0].z));
     let dx = P.f[0].x;
     let dy = P.f[0].y;
     let len = P.f[0].z;
@@ -446,7 +449,7 @@ fn directional(@builtin(global_invocation_id) gid: vec3<u32>) {
     var acc = vec4<f32>(0.0);
     for (var i = 0; i < n; i++) {
         let t = (f32(i) / f32(n - 1) - 0.5) * len;
-        acc += sample_bilinear(src, f32(p.x) + 0.5 + dx * t, f32(p.y) + 0.5 + dy * t);
+        acc += sample_bilinear_at_origin(src, f32(p.x) + 0.5 + dx * t, f32(p.y) + 0.5 + dy * t, origin);
     }
     textureStore(out, p, acc / f32(n));
 }
