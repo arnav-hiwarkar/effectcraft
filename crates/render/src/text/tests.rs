@@ -771,6 +771,30 @@ fn fill_stroke_modes_order_layers() {
 }
 
 #[test]
+fn per_character_motion_keeps_plane_pixels_but_repainting_replaces_them() {
+    let (mut p, cid, comp) = setup(401, 201);
+    let mut doc = TextDoc { text: "M".into(), size: 68.0, fill: [1.0, 0.0, 0.0, 1.0], ..Default::default() };
+    let mut l = text_layer(&mut p, &comp, doc.clone());
+    l.switches.three_d = true;
+    set(&mut l, "text/perChar3d", Value::Bool(true));
+    animator(&mut p, &mut l, &["position"], &["range"]);
+    p.comp_mut(cid).unwrap().layers.push(l);
+    let cache = crate::LayerCache::new(4 << 20);
+    let render = |p: &Project| cached_planes(&ctx(p, cid, 0.0), &p.comp(cid).unwrap().layers[0], 1.0, Some(&cache)).remove(0);
+    let (start, a) = render(&p);
+    set(&mut p.comp_mut(cid).unwrap().layers[0], "text/animators/#1/properties/position", Value::Vec3([3.5, 6.0, -50.0]));
+    let (moved, b) = render(&p);
+    assert_ne!(a, b);
+    assert!(Arc::ptr_eq(&start, &moved));
+    doc.fill = [0.0, 0.5, 1.0, 0.625];
+    set(&mut p.comp_mut(cid).unwrap().layers[0], "text/sourceText", Value::Text(Box::new(doc)));
+    let (painted, _) = render(&p);
+    let (cold, _) = per_char_planes(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0], 1.0).remove(0);
+    assert_ne!(painted.img.data, moved.img.data);
+    assert_eq!(painted.img.data, cold.img.data);
+}
+
+#[test]
 fn per_character_3d_projects_characters() {
     let (mut p, cid, comp) = setup(400, 200);
     let mut l = text_layer(&mut p, &comp, TextDoc { text: "MM".into(), size: 80.0, justify: effectcraft_keyframe::Justify::Center, ..Default::default() });

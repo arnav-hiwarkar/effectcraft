@@ -5,6 +5,7 @@
 //! separate planes (see [`per_char_planes`]).
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use effectcraft_color::BlendMode;
 use effectcraft_effects::Buf;
@@ -1183,8 +1184,20 @@ fn path_join(j: effectcraft_keyframe::LineJoin) -> effectcraft_path::Join {
 /// One paint pass of a glyph: fill (false) or stroke (true).
 type Pass = (usize, bool);
 
+/// One isolated character uses the same relative order as its passes in the full run.
+/// Avoid constructing every other character's passes for each plane.
+fn character_passes(geom: &TextGeom, i: usize) -> [Option<Pass>; 2] {
+    let fill = geom.glyphs[i].apply_fill.then_some((i, false));
+    let stroke = (geom.glyphs[i].stroke_width > 0.0).then_some((i, true));
+    match geom.fill_stroke {
+        1 => [stroke, fill],
+        2 => [fill, stroke],
+        _ if geom.doc.stroke_over_fill => [fill, stroke],
+        _ => [stroke, fill],
+    }
+}
+
 fn passes(geom: &TextGeom) -> Vec<Pass> {
-    let doc = &geom.doc;
     let n = geom.glyphs.len();
     let fill_on = |i: usize| geom.glyphs[i].apply_fill;
     let has_stroke = |i: usize| geom.glyphs[i].stroke_width > 0.0;
@@ -1200,15 +1213,7 @@ fn passes(geom: &TextGeom) -> Vec<Pass> {
         }
         _ => {
             for i in 0..n {
-                let f = fill_on(i).then_some((i, false));
-                let s = has_stroke(i).then_some((i, true));
-                if doc.stroke_over_fill {
-                    v.extend(f);
-                    v.extend(s);
-                } else {
-                    v.extend(s);
-                    v.extend(f);
-                }
+                v.extend(character_passes(geom, i).into_iter().flatten());
             }
         }
     }
@@ -1309,7 +1314,7 @@ fn runs(geom: &TextGeom) -> Vec<(Vec<usize>, bool)> {
 fn draw_glyphs(geom: &TextGeom, img: &mut Image, to_px: &Mat3, s: f64, only: Option<usize>, cache: Option<&crate::LayerCache>) {
     let (w, h) = (img.width as i64, img.height as i64);
     let runs = match only {
-        Some(o) => passes(geom).into_iter().filter(|(gi, _)| *gi == o && geom.glyphs[*gi].xf.opacity > 0.0).map(|(gi, st)| (vec![gi], st)).collect(),
+        Some(o) => character_passes(geom, o).into_iter().flatten().map(|(gi, st)| (vec![gi], st)).collect(),
         None => runs(geom),
     };
     for (run, stroke) in runs {
@@ -1421,6 +1426,10 @@ pub(crate) fn render_cached(ctx: &EvalCtx, layer: &Layer, s: f64, clip: Option<k
 /// Per-character 3D: each character as its own plane — (buffer in character space, character
 /// space → layer space matrix).
 pub fn per_char_planes(ctx: &EvalCtx, layer: &Layer, s: f64) -> Vec<(Buf, Mat4)> {
+    cached_planes(ctx, layer, s, None).into_iter().map(|(buf, m)| (Arc::unwrap_or_clone(buf), m)).collect()
+}
+
+pub(crate) fn cached_planes(ctx: &EvalCtx, layer: &Layer, s: f64, cache: Option<&crate::LayerCache>) -> Vec<(Arc<Buf>, Mat4)> {
     let Some(geom) = text_geom(ctx, layer) else { return vec![] };
     let mut out = Vec::with_capacity(geom.glyphs.len());
     for (gi, g) in geom.glyphs.iter().enumerate() {
@@ -1433,10 +1442,20 @@ pub fn per_char_planes(ctx: &EvalCtx, layer: &Layer, s: f64) -> Vec<(Buf, Mat4)>
         let w = ((b.width() * s).ceil() as u32 + 4).clamp(1, 4096);
         let h = ((b.height() * s).ceil() as u32 + 4).clamp(1, 4096);
         let offset = [-b.x0 * s + 2.0, -b.y0 * s + 2.0];
-        let mut img = Image::new(w, h);
         let base = Mat3::translate(vec2(offset[0], offset[1])) * Mat3::scale(vec2(s, s));
-        draw_glyphs(&geom, &mut img, &base, s, Some(gi), None);
-        out.push((Buf { img, offset, scale: s }, g.m));
+        let draw = || {
+            let mut img = Image::new(w, h);
+            draw_glyphs(&geom, &mut img, &base, s, Some(gi), cache);
+            Buf { img, offset, scale: s }
+        };
+        let buf = if let Some(cache) = cache
+            && let Some(proof) = coverage::plane_proof(&geom, g, base, [w, h], offset, s)
+        {
+            cache.glyph_plane(proof, draw)
+        } else {
+            Arc::new(draw())
+        };
+        out.push((buf, g.m));
     }
     out
 }

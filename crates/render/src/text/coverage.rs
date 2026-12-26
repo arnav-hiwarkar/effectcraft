@@ -8,7 +8,7 @@ use effectcraft_path::{BezPath, Join, StrokeStyle};
 use effectcraft_raster::Mask;
 use kurbo::PathEl;
 
-use super::grown_coverage;
+use super::{PlacedGlyph, TextGeom, grown_coverage};
 use crate::LayerCache;
 
 #[derive(Clone, Copy)]
@@ -79,6 +79,21 @@ impl Raster<'_> {
         }
         Arc::new(self.draw())
     }
+}
+
+/// A character plane is painted in local space. Its independent 3D transform is applied
+/// later, so motion alone preserves both the pixels and the GPU upload identity.
+pub(super) fn plane_proof(geom: &TextGeom, g: &PlacedGlyph, matrix: Mat3, size: [u32; 2], offset: [f64; 2], scale: f64) -> Option<Vec<u64>> {
+    if u64::from(size[0]) * u64::from(size[1]) > 1 << 19 {
+        return None;
+    }
+    let raster = Raster { paths: std::slice::from_ref(&g.local), matrix, size, bold: g.bold, stroke: Some((g.stroke_width, g.join)) };
+    let mut bits = raster.proof()?;
+    bits.extend(offset.map(f64::to_bits));
+    bits.extend([scale.to_bits(), u64::from(geom.fill_stroke), u64::from(geom.doc.stroke_over_fill), u64::from(g.apply_fill), g.xf.opacity.to_bits()]);
+    bits.extend(g.xf.blur.map(f64::to_bits));
+    bits.extend(g.fill.into_iter().chain(g.stroke).map(|v| u64::from(v.to_bits())));
+    Some(bits)
 }
 
 #[cfg(test)]
