@@ -460,6 +460,37 @@ impl<'a> SceneHints<'a> {
             screen_graphics: _screen_graphics,
         }
     }
+
+    fn movie_hold(&self, adapter: &VideoAdapter, r: &HardwareRequest, by: Instant) -> Result<Option<u64>, HardwareRefusal> {
+        if !adapter.movie_hold {
+            return Ok(None);
+        }
+        let vaapi = adapter.provider == Some(VideoProvider::Vaapi);
+        let api = if vaapi { "VAAPI" } else { "MF" };
+        let format = match (r.codec, r.bit_depth) {
+            (HardwareCodec::H264 | HardwareCodec::Hevc, 8) => true,
+            (HardwareCodec::Hevc, 10) => vaapi,
+            _ => false,
+        };
+        let max_frames = if vaapi { u64::from(u32::MAX) } else { 600 };
+        if !format || r.quality.is_some() || !(2..=max_frames).contains(&r.frames) {
+            return Err(HardwareRefusal::Declined(format!("{api} hold requires 2 to {max_frames} supported H.264 or HEVC bitrate frames")));
+        }
+        let remaining = || by.saturating_duration_since(Instant::now());
+        let mut held = if vaapi { (self.tail)(remaining()) } else { 0 };
+        // Older callers only supply a whole-picture predicate. Never use
+        // that fallback to rescue an invalid nonzero suffix or scan a long movie.
+        if held == 0 && r.frames <= 600 && !remaining().is_zero() && (self.one_picture)(remaining()) {
+            held = r.frames;
+        }
+        if remaining().is_zero() {
+            return Err(HardwareRefusal::Declined(format!("{api} hold preflight timed out")));
+        }
+        if !(2..=r.frames.min(600)).contains(&held) {
+            return Err(HardwareRefusal::Declined(format!("{api} hold could not establish one static CPU picture for the held span")));
+        }
+        Ok(Some(held))
+    }
 }
 
 impl VideoHelperEncoder {
@@ -500,28 +531,6 @@ impl VideoHelperEncoder {
                 break;
             }
             let by = now + budget;
-            if adapter.movie_hold {
-                let vaapi = adapter.provider == Some(VideoProvider::Vaapi);
-                let api = if vaapi { "VAAPI" } else { "MF" };
-                let format = match (r.codec, r.bit_depth) {
-                    (HardwareCodec::H264 | HardwareCodec::Hevc, 8) => true,
-                    (HardwareCodec::Hevc, 10) => vaapi,
-                    _ => false,
-                };
-                if !format || r.quality.is_some() || !(2..=600).contains(&r.frames) {
-                    declined.push(format!("{api} hold requires 2 to 600 supported H.264 or HEVC bitrate frames"));
-                    continue;
-                }
-                if !(hints.one_picture)(by.saturating_duration_since(Instant::now())) {
-                    declined.push(format!("{api} hold could not establish one static CPU picture"));
-                    continue;
-                }
-                running(stop)?;
-                if Instant::now() >= by {
-                    declined.push(format!("{api} hold preflight timed out"));
-                    continue;
-                }
-            }
             let earlier = if declined.is_empty() { String::new() } else { format!(", earlier attempts declined ({})", declined.join(", ")) };
             let result = self.try_any(adapter, r, by, stop, &earlier, hints);
             running(stop)?;
@@ -552,9 +561,10 @@ impl VideoHelperEncoder {
         if let Some(software) = &adapter.software {
             return software.open(r, by, stop, earlier, hints);
         }
+        let held = hints.movie_hold(adapter, r, by)?;
         let launch = nvenc::Launch::choose(adapter, r, hints.nvenc, hints.tail, by)?;
         running(stop)?;
-        let mut job = self.try_adapter(adapter, r, by, stop, launch)?;
+        let mut job = self.try_adapter(adapter, r, by, stop, launch, held)?;
         if let Some(trial) = adapter.intel {
             let receipt = job.opened.bridge.as_ref().and_then(|b| b.requested_intel.as_deref());
             let detail = trial
@@ -572,7 +582,10 @@ impl VideoHelperEncoder {
                 job.description.push_str(", four probe inputs with looped black padding and scaled marker readback");
             }
         }
-        if adapter.movie_hold {
+        if let Some(span) = held.filter(|&n| n < r.frames) {
+            let inputs = r.frames - span + 1;
+            job.description.push_str(&format!(", {inputs} raw movie inputs requested for {} frames, final {span} held", r.frames));
+        } else if adapter.movie_hold {
             job.description.push_str(&format!(", one raw movie input requested for {} matching frames", r.frames));
         }
         job.description.push_str(earlier);
@@ -587,6 +600,7 @@ impl VideoHelperEncoder {
         by: Instant,
         stop: Option<&'a AtomicBool>,
         launch: nvenc::Launch,
+        held: Option<u64>,
     ) -> Result<Job<'a>, HardwareRefusal> {
         use VideoError::{CachedTimeout, CachedUnsupported, DeviceBlocked};
 
@@ -688,6 +702,8 @@ impl VideoHelperEncoder {
         }
         if adapter.mf_b1 {
             command.arg("--mf-b1");
+        } else if let Some(span) = held.filter(|&n| n < r.frames) {
+            command.arg(format!("--vaapi-tail={}:{span}", r.frames));
         } else if adapter.movie_hold {
             let api = if adapter.mf_compact { "mf" } else { "vaapi" };
             command.arg(format!("--{api}-hold={}", r.frames));
@@ -780,7 +796,7 @@ impl VideoHelperEncoder {
                 if Instant::now() >= by {
                     return Err(HardwareRefusal::Declined("no startup time remaining for the NVENC control".into()));
                 }
-                return self.try_adapter(adapter, r, by, stop, nvenc::Launch::Auto(control));
+                return self.try_adapter(adapter, r, by, stop, nvenc::Launch::Auto(control), None);
             }
             let mut opened = match result {
                 Ok(opened) => opened,
@@ -841,7 +857,7 @@ impl VideoHelperEncoder {
                         r.validate_b1_probe(&opened.codec_config, &samples).map_err(HardwareRefusal::Declined)?;
                         Some(("VBR", 4))
                     } else if adapter.movie_hold && provider == VideoProvider::Vaapi {
-                        opened.confirmed_held_vaapi(&params, r.bit_depth, r.frames)
+                        held.and_then(|span| opened.confirmed_vaapi_tail(&params, r.bit_depth, r.frames, span))
                     } else if adapter.movie_hold {
                         opened.confirmed_held_mf(&params, r.frames)
                     } else if adapter.mf_compact {
@@ -1179,6 +1195,19 @@ fn vaapi_hold_requires_a_static_hint_before_launch_and_refuses_incompatible_prof
         transfer: 1,
         matrix: 1,
     };
+    let by = Instant::now() + Duration::from_secs(30);
+    let no_scan = |_: Duration| -> bool { panic!("a supplied suffix must not rescan the whole movie") };
+    for (frames, span) in [(300, 282), (610, 600), (120, 120)] {
+        let request = HardwareRequest { frames, ..base };
+        let hint = |_: Duration| span;
+        let hints = SceneHints::new(nvenc::Scene::Unknown, false, &no_scan, &hint, &|| false);
+        assert!(matches!(hints.movie_hold(&encoder.adapters[0], &request, by), Ok(Some(n)) if n == span));
+    }
+    for (frames, span) in [(120, 1), (120, 121), (610, 601), (610, 0)] {
+        let request = HardwareRequest { frames, ..base };
+        let result = encoder.open_with_picture_hints(&request, None, &no_scan, &|_| span);
+        assert!(matches!(result, Err(HardwareRefusal::Declined(_))));
+    }
     for request in [
         HardwareRequest { frames: 1, ..base },
         HardwareRequest { frames: 601, ..base },
