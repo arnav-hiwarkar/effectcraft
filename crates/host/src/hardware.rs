@@ -6,6 +6,7 @@
 
 mod intel;
 mod intent;
+mod nvenc;
 #[cfg(target_os = "linux")]
 mod software;
 mod vt;
@@ -71,6 +72,7 @@ enum RatePolicy {
 pub struct VideoAdapter {
     probe: bool,
     mf_compact: bool,
+    nvenc_auto: bool,
     provider: Option<VideoProvider>,
     command: Box<dyn Fn() -> Command + Send + Sync>,
     intel: Option<intel::Trial>,
@@ -97,6 +99,7 @@ impl VideoAdapter {
         Self {
             probe: false,
             mf_compact: false,
+            nvenc_auto: false,
             provider: None,
             command: Box::new(command),
             intel: None,
@@ -203,6 +206,9 @@ impl std::str::FromStr for VideoAdapter {
                 return Err("MF probes require Windows".into());
             }
             return Ok(Self { probe: true, mf_compact, ..Self::at(provider, path.into())? });
+        }
+        if api.eq_ignore_ascii_case("nvenc-auto") {
+            return Ok(Self { nvenc_auto: true, probe: true, ..Self::at(VideoProvider::Nvenc, path.into())? });
         }
         if api.eq_ignore_ascii_case("nvenc-cq") {
             return Ok(Self { policy: RatePolicy::NvencTarget, ..Self::at(VideoProvider::Nvenc, path.into())? });
@@ -329,6 +335,17 @@ impl HardwareVideo for VideoHelperEncoder {
     }
 
     fn open<'a>(&'a self, r: &HardwareRequest, stop: Option<&'a AtomicBool>) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+        self.open_scene(r, stop, nvenc::Scene::Unknown)
+    }
+}
+
+impl VideoHelperEncoder {
+    fn open_scene<'a>(
+        &'a self,
+        r: &HardwareRequest,
+        stop: Option<&'a AtomicBool>,
+        scene: nvenc::Scene,
+    ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         running(stop)?;
         if self.vt_quality_permille.is_some_and(|q| !(1..=1000).contains(&q)) {
             return Err(HardwareRefusal::Declined("VT quality must be from 1 to 1000".into()));
@@ -355,7 +372,7 @@ impl HardwareVideo for VideoHelperEncoder {
             }
             let by = now + budget;
             let earlier = if declined.is_empty() { String::new() } else { format!(", earlier attempts declined ({})", declined.join(", ")) };
-            let result = self.try_any(adapter, r, by, stop, &earlier);
+            let result = self.try_any(adapter, r, by, stop, &earlier, scene);
             running(stop)?;
             match result {
                 Ok(job) => return Ok(job),
@@ -370,9 +387,7 @@ impl HardwareVideo for VideoHelperEncoder {
         running(stop)?;
         Err(HardwareRefusal::Declined(declined.join(", ")))
     }
-}
 
-impl VideoHelperEncoder {
     fn try_any<'a>(
         &self,
         adapter: &VideoAdapter,
@@ -380,12 +395,17 @@ impl VideoHelperEncoder {
         by: Instant,
         stop: Option<&'a AtomicBool>,
         earlier: &str,
+        scene: nvenc::Scene,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         #[cfg(target_os = "linux")]
         if let Some(software) = &adapter.software {
             return software.open(r, by, stop, earlier);
         }
-        let mut job = self.try_adapter(adapter, r, by, stop)?;
+        let selection = if adapter.nvenc_auto { Some(scene.select(r)?) } else { None };
+        let mut job = self.try_adapter(adapter, r, by, stop, selection)?;
+        if let Some(selection) = selection {
+            job.description.push_str(&selection.describe());
+        }
         if let Some(trial) = adapter.intel {
             let receipt = job.opened.bridge.as_ref().and_then(|b| b.requested_intel.as_deref());
             let detail = trial
@@ -404,7 +424,14 @@ impl VideoHelperEncoder {
         Ok(Box::new(job))
     }
 
-    fn try_adapter<'a>(&self, adapter: &VideoAdapter, r: &HardwareRequest, by: Instant, stop: Option<&'a AtomicBool>) -> Result<Job<'a>, HardwareRefusal> {
+    fn try_adapter<'a>(
+        &self,
+        adapter: &VideoAdapter,
+        r: &HardwareRequest,
+        by: Instant,
+        stop: Option<&'a AtomicBool>,
+        selection: Option<nvenc::Selection>,
+    ) -> Result<Job<'a>, HardwareRefusal> {
         let (codec, profile) = match (r.codec, r.bit_depth) {
             (HardwareCodec::H264, _) => (Codec::H264, "high"),
             (HardwareCodec::Hevc, 10) => (Codec::Hevc, "main10"),
@@ -461,7 +488,19 @@ impl VideoHelperEncoder {
             (RatePolicy::NvencTarget, Some(p)) => Some(p.nvenc_target(r)?),
             _ => None,
         };
+        if selection.is_some()
+            && (std::env::var_os("EFFECTCRAFT_NVENC_TRIAL").is_some()
+                || std::env::var_os("EFFECTCRAFT_HW_RATE").is_some_and(|rate| rate != "vbr")
+                || std::env::var_os("EFFECTCRAFT_HW_BFRAMES").is_some_and(|count| count != "0"))
+        {
+            return Err(HardwareRefusal::Declined("scene tuning requires VBR without B pictures or a manual NVENC trial".into()));
+        }
         let mut command = (adapter.command)();
+        if let Some(selection) = selection {
+            // The helper client snapshots this child setting for the probe
+            // cache key and checks its exact receipt before returning a job.
+            command.env("EFFECTCRAFT_NVENC_TRIAL", selection.trial).env("EFFECTCRAFT_HW_RATE", "vbr").env("EFFECTCRAFT_HW_BFRAMES", "0");
+        }
         if let Some(trial) = adapter.intel {
             command.arg(trial.argument());
         }
@@ -736,7 +775,13 @@ impl Exporter for HardwareExporter {
         effectcraft_engine::render::passes::block_on(self.export_async(job, progress))
     }
     fn export_async<'a>(&'a self, job: &'a ExportJob<'a>, progress: &'a mut dyn FnMut(u64, u64) -> bool) -> LocalFuture<'a, Result<ExportResult, String>> {
-        self.files.export_with(job, None, Some(&self.hardware), progress)
+        if !self.hardware.adapters.iter().any(|adapter| adapter.nvenc_auto) {
+            return self.files.export_with(job, None, Some(&self.hardware), progress);
+        }
+        Box::pin(async move {
+            let movie = nvenc::Movie::new(&self.hardware, job);
+            self.files.export_with(job, None, Some(&movie), progress).await
+        })
     }
 }
 
@@ -790,6 +835,12 @@ fn tuned_sessions_decline_incompatible_rate_or_format_before_launch() {
         transfer: 1,
         matrix: 1,
     };
+    for request in [base, HardwareRequest { quality: None, keyint: 6, ..base }] {
+        let mut trial = adapter("nvenc-auto").unwrap();
+        trial.command = Box::new(|| panic!("ineligible scene tuning started a helper"));
+        let encoder = VideoHelperEncoder::from_adapters(vec![trial]).unwrap();
+        assert!(matches!(encoder.open(&request, None), Err(HardwareRefusal::Declined(_))));
+    }
     for request in [
         HardwareRequest { quality: None, ..base },
         HardwareRequest { keyint: 1, ..base },
