@@ -168,6 +168,11 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            5% aborts publication. This does not establish equal image quality.
                                            For HEVC quality, nvenc-cqp, amf-cqp, qsv-cqp and vaapi-cqp try fixed
                                            luma QP with probe and movie slice checks and the same 5% size guard.
+                                           nvenc-auto uses composition metadata to try temporal AQ and up to three
+                                           lookahead frames for bitrate jobs. Requires VBR, no B frames, keyint >= 7
+                                           and no manual NVENC trial. Quality and speed are unmeasured.
+                                           nvenc-cq tries HEVC target quality under a peak bitrate with the same
+                                           size guard. Probe size changes do not certify visual quality.
                                            ROI is off. Native driver settings remain unverified.
                                            --vt-quality-permille: try only vt at this point, keeping the original
                                            bitrate for software fallback. No other helper uses this quality scale.
