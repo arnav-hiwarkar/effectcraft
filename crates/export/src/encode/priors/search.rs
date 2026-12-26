@@ -52,19 +52,23 @@ fn solid(out: &mut Vec<Region>, size: (u32, u32), source: SolidPrior, before: Px
     };
     // On a 4:2:0 grid a protected candidate must land on whole chroma.
     // Nonintegral motion can still leave useful stationary background.
-    if mv.iter().all(|v| v % 8 == 0) {
+    let [dx, dy] = mv.map(|v| i32::from(v) / 4);
+    if mv.iter().all(|v| v % 8 == 0)
+        && r.x0.checked_add_signed(dx) == Some(before.x0)
+        && r.x1.checked_add_signed(dx) == Some(before.x1)
+        && r.y0.checked_add_signed(dy) == Some(before.y0)
+        && r.y1.checked_add_signed(dy) == Some(before.y1)
+    {
         push(out, r, mv, -1);
     }
     surround(out, size, PxRect { x0: r.x0.min(before.x0), y0: r.y0.min(before.y0), x1: r.x1.max(before.x1), y1: r.y1.max(before.y1) });
 }
 
-pub(super) fn plane(producer: &super::Producer<'_>, index: u64, source: Option<SolidPrior>) -> Vec<Region> {
+pub(super) fn plane(producer: &super::Producer<'_>, index: u64, pair: Option<(SolidPrior, PxRect)>) -> Vec<Region> {
     let mut out = Vec::new();
     let (Some(job), Some(previous), Some(end)) = (producer.search_job, index.checked_sub(1), index.checked_add(1)) else { return out };
-    if let Some(model) = &producer.translation {
-        if let Some(source) = source
-            && let Some(before) = model.prior(previous).and_then(|p| p.region)
-        {
+    if producer.translation.is_some() {
+        if let Some((source, before)) = pair {
             solid(&mut out, producer.size, source, before);
         }
         return out;
@@ -101,4 +105,59 @@ pub(super) fn plane(producer: &super::Producer<'_>, index: u64, source: Option<S
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn motion_avoids_vacated_pixels_and_does_not_cross_a_lane_gap() {
+        let size = (128, 96);
+        let before = PxRect { x0: 16, y0: 16, x1: 48, y1: 64 };
+        let now = PxRect { x0: 32, y0: 16, x1: 64, y1: 64 };
+        let source = SolidPrior {
+            layer: effectcraft_project::LayerId(1),
+            region: Some(now),
+            transition: Transition::between([16.0, 16.0], [32.0, 16.0]),
+            qp_delta: Some(-1),
+            confidence: Confidence::Analytic,
+        };
+        let mut search = Vec::new();
+        solid(&mut search, size, source, before);
+        let hints = Priors { index: 7, size, source: Some(source), repeated_rows: None, search };
+        let valid = hints.regions(size, 7, Some(6), 12);
+        assert!(valid.iter().any(|&([x, ..], [dx, _], q)| x as i32 + i32::from(dx) / 4 == before.x0 as i32 && dx < 0 && q < 0));
+        assert!(valid.iter().any(|&(_, mv, _)| mv == [0, 0]));
+        for &([l, t, r, b], mv, _) in valid {
+            if mv == [0, 0] {
+                assert!(r <= before.x0 as usize || l >= now.x1 as usize || b <= now.y0 as usize || t >= now.y1 as usize);
+            }
+        }
+        for previous in [None, Some(5), Some(7), Some(u64::MAX)] {
+            assert!(hints.regions(size, 7, previous, 12).is_empty());
+        }
+        assert!(hints.regions(size, 7, Some(6), 7).is_empty());
+        assert!(hints.regions(size, 8, Some(7), 12).is_empty());
+        assert!(hints.regions((128, 94), 7, Some(6), 12).is_empty());
+    }
+
+    #[test]
+    fn cuts_and_misaligned_chroma_cannot_authorize_foreground_search() {
+        let size = (96, 64);
+        let before = PxRect { x0: 16, y0: 8, x1: 48, y1: 32 };
+        let source = SolidPrior {
+            layer: effectcraft_project::LayerId(1),
+            region: Some(PxRect { x0: 17, x1: 49, ..before }),
+            transition: Some(Transition::PossibleCut),
+            qp_delta: Some(-1),
+            confidence: Confidence::Analytic,
+        };
+        let mut out = Vec::new();
+        solid(&mut out, size, source, before);
+        assert!(out.is_empty());
+        let moving = SolidPrior { transition: Transition::between([16.0, 8.0], [17.0, 8.0]), ..source };
+        solid(&mut out, size, moving, before);
+        assert!(!out.is_empty() && out.iter().all(|&(_, mv, q)| mv == [0, 0] && q == 0));
+    }
 }
