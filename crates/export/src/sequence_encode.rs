@@ -115,7 +115,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parallel_pack_matches_ordinary_files_for_deep_odd_alpha_and_rgb() -> Result<()> {
+    fn parallel_pack_matches_ordinary_files_for_deep_odd_alpha_and_rgb() -> std::result::Result<(), Box<dyn std::error::Error>> {
         use crate::{Channels, Comp, Cx, Job, OutputModule, Project, StillOutput, write_still};
         use effectcraft_time::{FrameRate, Tick};
 

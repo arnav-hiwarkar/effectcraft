@@ -47,13 +47,7 @@ impl Matte {
     /// The output module, dimensions, chromaticities and PNG effort are fixed
     /// for the job. Full float bits are sufficient for every depth, including
     /// signed zero and sub-8-bit changes. A false miss costs one encode.
-    pub fn encode<'a>(
-        &'a self,
-        k: u64,
-        img: Image,
-        hits: &std::sync::atomic::AtomicU64,
-        encode: impl FnOnce(Image) -> Result<Vec<u8>>,
-    ) -> Result<Cow<'a, [u8]>> {
+    pub fn encode(&self, k: u64, img: Image, hits: &std::sync::atomic::AtomicU64, encode: impl FnOnce(Image) -> Result<Vec<u8>>) -> Result<Cow<'_, [u8]>> {
         if (img.width, img.height) != self.size || img.data.len() != self.limit / 8 {
             return encode(img).map(Cow::Owned);
         }
