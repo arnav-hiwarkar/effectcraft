@@ -1,6 +1,6 @@
 //! Color Correction effects.
 
-use effectcraft_color::{hsl_to_rgb, luminance, rgb_to_hsl};
+use effectcraft_color::{hsl_to_rgb, luminance, rgb_to_hsl, wrap_turn};
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 
@@ -206,7 +206,7 @@ fn hue_saturation(ctx: &EffectCtx, mut b: Buf) -> Buf {
                     l2 = adjust_light(l2, r.light * w);
                 }
             }
-            (h2.rem_euclid(1.0), s2.clamp(0.0, 1.0), l2)
+            (wrap_turn(h2), s2.clamp(0.0, 1.0), l2)
         };
         let (r, g, bl) = hsl_to_rgb(h, s, l);
         [r, g, bl]

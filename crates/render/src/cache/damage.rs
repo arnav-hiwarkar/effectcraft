@@ -34,30 +34,80 @@ pub struct DrawnRects(Mutex<HashMap<u64, PxRect>>);
 
 const MAX_RECTS: usize = 1 << 14;
 
-/// Colour effects that make each pixel of that pixel alone.
+/// Unconditional for every parameter setting. No host, mask, coordinate,
+/// scale or neighbouring pixel reads. Time and seed are fixed for each run.
+/// Keep spatial variants (e.g. feathered keys) and file readers out.
 const POINTWISE: &[&str] = &[
+    "ec.channel.arithmetic",
+    "ec.channel.invert",
+    "ec.channel.removecolormatting",
+    "ec.channel.shiftchannels",
+    "ec.channel.solidcomposite",
+    "ec.color.blackwhite",
     "ec.color.brightnesscontrast",
+    "ec.color.broadcast",
+    "ec.color.cccolorneutralizer",
+    "ec.color.cccoloroffset",
+    "ec.color.cctoner",
+    "ec.color.changecolor",
+    "ec.color.changetocolor",
     "ec.color.channelmixer",
     "ec.color.colorbalance",
+    "ec.color.colorbalancehls",
     "ec.color.curves",
     "ec.color.exposure",
+    "ec.color.gammapedestalgain",
     "ec.color.huesaturation",
+    "ec.color.leavecolor",
     "ec.color.levels",
     "ec.color.levelsic",
     "ec.color.photofilter",
+    "ec.color.psarbitrarymap",
+    "ec.color.selectivecolor",
     "ec.color.tint",
     "ec.color.tritone",
     "ec.color.vibrance",
+    "ec.color.videolimiter",
+    "ec.control.angle",
+    "ec.control.checkbox",
+    "ec.control.color",
+    "ec.control.dropdown",
+    "ec.control.layer",
+    "ec.control.point",
+    "ec.control.point3d",
+    "ec.control.slider",
+    "ec.control.stereo3d",
+    "ec.key.colorrange",
+    "ec.key.extract",
+    "ec.key.linearcolor",
+    "ec.key.spill",
+    "ec.key.unmult",
+    "ec.stylize.ccthreshold",
+    "ec.stylize.ccthresholdrgb",
+    "ec.stylize.posterize",
+    "ec.stylize.strobe",
+    "ec.stylize.threshold",
+    "ec.utility.ccoverbrights",
+    "ec.utility.cineon",
+    "ec.utility.hdrcompander",
+    "ec.utility.hdrcompression",
 ];
+
+/// Does the effect make each pixel of that pixel alone?
+pub fn pointwise_effect(id: &str) -> bool {
+    POINTWISE.contains(&id)
+}
 
 /// Does the adjustment layer change each pixel by that pixel alone? (Not with expressions: each
 /// part of the picture would run them again, and they may keep state.)
 pub fn pointwise(layer: &Layer) -> bool {
-    layer.blend_mode == effectcraft_color::BlendMode::Normal
+    // Only Dissolve needs the canvas coordinates for its noise.
+    use effectcraft_color::BlendMode;
+    !matches!(layer.blend_mode, BlendMode::Dissolve | BlendMode::DancingDissolve)
         && layer.effects().is_none_or(|fx| {
             !layer.switches.effects
                 || !fx.any_prop(&mut |p| p.has_expression())
-                    && fx.groups().all(|g| !g.enabled || matches!(&g.kind, GroupKind::Effect { effect } if POINTWISE.contains(&effect.as_str())))
+                    && fx.groups().all(|g| !g.enabled || matches!(&g.kind, GroupKind::Effect { effect } if pointwise_effect(effect)))
         })
 }
 

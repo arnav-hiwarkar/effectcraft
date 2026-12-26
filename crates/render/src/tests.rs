@@ -297,6 +297,82 @@ fn an_adjustment_in_bands_matches_the_whole_frame() {
     }
 }
 
+/// A zero-radius blur at the end of each stack forces whole-frame
+/// adjustment, with no change to already rounded effect results.
+#[test]
+fn consecutive_adjustments_keep_layer_order_opacity_and_rounding() {
+    use effectcraft_project::BitDepth;
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        for linear in [false, true] {
+            for mixed in [false, true] {
+                let render = |whole: bool, reverse: bool| {
+                    let (mut p, cid, comp) = setup();
+                    p.settings.bit_depth = depth;
+                    p.settings.blend_linear = linear;
+                    let mut top = solid(&mut p, &comp, [1.0; 3], 200, 100);
+                    let mut bottom = solid(&mut p, &comp, [1.0; 3], 200, 100);
+                    top.blend_mode = BlendMode::Screen;
+                    add_effect_200(&mut p, &mut top, "ec.channel.invert", &[]);
+                    add_effect_200(&mut p, &mut bottom, "ec.color.exposure", &[("master/exposure", Value::Scalar(-1.3))]);
+                    if mixed {
+                        add_effect_200(&mut p, &mut bottom, "ec.color.huesaturation", &[("hue", Value::Scalar(67.0))]);
+                    }
+                    for (layer, opacity) in [(&mut top, 41.0), (&mut bottom, 83.0)] {
+                        layer.switches.adjustment = true;
+                        layer.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(opacity);
+                        if whole {
+                            add_effect_200(&mut p, layer, "ec.blur.gaussian", &[("blurriness", Value::Scalar(0.0))]);
+                        }
+                    }
+                    let bg = solid(&mut p, &comp, [0.27, 0.58, 0.91], 200, 100);
+                    let mut patch = solid(&mut p, &comp, [0.63, 0.14, 0.38], 81, 49);
+                    patch.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(61.0);
+                    let layers = &mut p.comp_mut(cid).unwrap().layers;
+                    layers.extend(if reverse { [bottom, top] } else { [top, bottom] });
+                    layers.extend([patch, bg]);
+                    render_frame(&p, cid, Tick::ZERO, 1.0)
+                };
+                let want = render(true, false);
+                assert!(want != render(true, true), "stack order should matter");
+                assert!(want == render(false, false), "{depth:?} linear={linear} mixed={mixed}");
+            }
+        }
+    }
+}
+
+#[test]
+fn masked_adjustment_modes_match_whole_frame_blending() {
+    use effectcraft_project::BitDepth;
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        for mode in [BlendMode::Screen, BlendMode::Color, BlendMode::StencilAlpha, BlendMode::AlphaAdd] {
+            let render = |whole: bool| {
+                let (mut p, cid, comp) = setup();
+                p.settings.bit_depth = depth;
+                p.settings.blend_linear = true;
+                let mut adj = solid(&mut p, &comp, [1.0; 3], 200, 100);
+                adj.switches.adjustment = true;
+                adj.blend_mode = mode;
+                adj.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(47.0);
+                let mask = build::mask(&mut Ids(&mut p.next_id), "Mask", ShapePath::rect([100.0, 50.0], 93.5, 73.5), MaskMode::Add, [0; 3]);
+                adj.props.sub_mut("masks").unwrap().children.push(mask.into());
+                add_effect_200(&mut p, &mut adj, "ec.channel.invert", &[]);
+                if whole {
+                    add_effect_200(&mut p, &mut adj, "ec.blur.gaussian", &[("blurriness", Value::Scalar(0.0))]);
+                }
+                let mut bg = solid(&mut p, &comp, [0.7, 0.35, 0.13], 160, 60);
+                bg.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(71.0);
+                if mode == BlendMode::Color {
+                    bg.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(100.0);
+                    add_effect_200(&mut p, &mut bg, "ec.color.exposure", &[("master/exposure", Value::Scalar(0.38))]);
+                }
+                p.comp_mut(cid).unwrap().layers.extend([adj, bg]);
+                render_frame(&p, cid, Tick::ZERO, 1.0)
+            };
+            assert!(render(false) == render(true), "{depth:?} {mode:?}");
+        }
+    }
+}
+
 /// A run of 3D layers is rounded to the project's depth once, also with an adjustment layer in it.
 #[test]
 fn an_adjustment_between_3d_layers_does_not_round_them() {

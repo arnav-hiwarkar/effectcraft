@@ -7,6 +7,7 @@ use effectcraft_raster::warp::{Known, Planned, Warp};
 use super::canvas::{Canvas, Source};
 use super::frames::adaptive_samples;
 use super::opts::{LayerTiming, Through};
+use super::pointwise::Channels;
 use super::{
     Arc, BlendMode, Buf, Comp, EvalCtx, Image, IndexedParallelIterator, IntoParallelRefIterator, IntoParallelRefMutIterator, ItemKind, Layer, LayerSource,
     Mat3, MatteKind, ParallelIterator, ParallelSlice, ParallelSliceMut, Quality, Region, Renderer, Sampling, Tick, WarpOpts, cache, color,
@@ -1016,6 +1017,94 @@ impl<'a> Renderer<'a> {
         Some(matte)
     }
 
+    /// Consecutive full-canvas adjustments can share the same colour index.
+    /// Keep each layer's opacity, working-space round trip and final rounding.
+    /// Don't probe stateful expressions or their parent transforms ahead of time.
+    pub(crate) fn draw_adjustment_run(&self, ctx: &EvalCtx, layers: &[&Layer], canvas: &mut Canvas) -> usize {
+        if self.active_accel().is_some() || canvas.width == 0 || canvas.height == 0 {
+            return 0;
+        }
+        let size = (canvas.width, canvas.height);
+        let run: Vec<_> = layers
+            .iter()
+            .copied()
+            .take_while(|l| {
+                l.switches.adjustment
+                    && !l.is_3d()
+                    && l.parent.is_none()
+                    && !l.props.any_prop(&mut |p| p.has_expression())
+                    && cache::pointwise(l)
+                    && self.adjusts_all(ctx, l, size)
+            })
+            .map(|l| (l, ctx.opacity(l) as f32 * self.opacity_mul))
+            .collect();
+        #[cfg(test)]
+        super::pipeline::ADJUSTMENT_PASSES.with(|n| n.set(n.get() + run.len()));
+        if !run.is_empty() && !self.adjust_by_channel(ctx, &run, canvas) {
+            self.adjust_canvas(ctx, &run, canvas, None);
+        }
+        run.len()
+    }
+
+    /// For independent channels, the whole sequence is one lookup including
+    /// layer boundaries. Both blending-space conversions are curves only.
+    fn adjust_by_channel(&self, ctx: &EvalCtx, run: &[(&Layer, f32)], canvas: &mut Canvas) -> bool {
+        if self.clip.is_some() || self.pipe.levels.is_none() {
+            return false;
+        }
+        for &(layer, _) in run {
+            if !matches!(
+                layer.blend_mode,
+                BlendMode::Normal
+                    | BlendMode::Screen
+                    | BlendMode::Multiply
+                    | BlendMode::Add
+                    | BlendMode::Overlay
+                    | BlendMode::SoftLight
+                    | BlendMode::HardLight
+                    | BlendMode::Lighten
+                    | BlendMode::Darken
+                    | BlendMode::Difference
+            ) {
+                return false;
+            }
+            if !independent_grade(ctx, layer) {
+                return false;
+            }
+        }
+        let count = (canvas.width as usize).saturating_mul(canvas.height as usize);
+        let alphas = if self.pipe.levels == Some(255.0) && count >= 4096 {
+            match canvas.bytes() {
+                Some(px) => Channels::alphas(px, |p| p[3]),
+                None => Channels::alphas(&canvas.image().data, |p| (p[3] * 255.0 + 0.5) as u8),
+            }
+        } else {
+            Vec::new()
+        };
+        let Some(table) = Channels::build(self.pipe, count, &alphas, |mut data| {
+            let n = data.len();
+            for &(layer, opacity) in run {
+                self.adjust_band(ctx, layer, &mut data, Band { stride: n, cols: 0..n, matte: None, grade: None }, opacity);
+            }
+            data
+        }) else {
+            return false;
+        };
+        // A miss is a compact row of original pixels. With full coverage the
+        // adjustment has no spatial inputs, including at the layer boundaries.
+        match canvas.bytes() {
+            Some(px) => table.map_bytes(px, |row| {
+                let size = (row.len() as u32, 1);
+                self.adjust_in_bands(ctx, run, (row, size), None);
+            }),
+            None => table.map_floats(&mut canvas.image().data, |row| {
+                let size = (row.len() as u32, 1);
+                self.adjust_in_bands(ctx, run, (row, size), None);
+            }),
+        }
+        true
+    }
+
     /// Adjustment layer: effects applied to the comp below, limited to the layer's footprint
     /// and its track matte, and blended back in the layer's blend mode.
     fn draw_adjustment(&self, ctx: &EvalCtx, layer: &Layer, canvas: &mut Canvas, opacity: f32) -> Region {
@@ -1033,11 +1122,8 @@ impl<'a> Renderer<'a> {
         };
         // (only such layers are drawn in part, see `Renderer::damage`; a run of 3D layers is rounded
         // to the project's depth once, after its last)
-        if self.clip.is_some() || (self.active_accel().is_none() && !layer.is_3d() && cache::pointwise(layer)) {
-            match canvas.bytes() {
-                Some(px) => self.adjust_in_bands(ctx, layer, (px, size), matte.as_deref(), opacity),
-                None => self.adjust_in_bands(ctx, layer, (&mut canvas.image().data, size), matte.as_deref(), opacity),
-            }
+        if (self.clip.is_some() || self.active_accel().is_none()) && !layer.is_3d() && cache::pointwise(layer) {
+            self.adjust_canvas(ctx, &[(layer, opacity)], canvas, matte.as_deref());
             return Region::Empty;
         }
         let canvas = canvas.image();
@@ -1089,7 +1175,10 @@ impl<'a> Renderer<'a> {
     fn adjusts_all(&self, ctx: &EvalCtx, layer: &Layer, (width, height): (u32, u32)) -> bool {
         let LayerSource::Solid { item } = &layer.source else { return false };
         let Some(ItemKind::Solid(solid)) = self.project.item(*item).map(|i| &i.kind) else { return false };
-        if layer.masks().is_some_and(|m| m.groups().any(|g| g.enabled)) || layer.track_matte.is_some() || self.blurred(ctx, layer) {
+        let masked = layer.masks().is_some_and(|m| {
+            m.groups().any(|g| g.enabled && !matches!(g.kind, effectcraft_project::GroupKind::Mask { mode: effectcraft_project::MaskMode::None, .. }))
+        });
+        if masked || layer.track_matte.is_some() || self.blurred(ctx, layer) {
             return false;
         }
         let (scale, w, h) = super::pipeline::solid_size(solid.width, solid.height, self.opts.scale);
@@ -1099,66 +1188,134 @@ impl<'a> Renderer<'a> {
         m.is_affine() && [k[0][0], k[0][1], k[1][0], k[1][1]] == [1.0, 0.0, 0.0, 1.0] && spans(k[0][2], w, width) && spans(k[1][2], h, height)
     }
 
-    /// An adjustment layer whose effects make each pixel of that pixel alone (`cache::pointwise`),
-    /// over the drawn part of `canvas`, rounded to the project's depth: a band of rows at a time,
-    /// from the copy of what is below to the rounding, so that it all stays in the cache.
-    fn adjust_in_bands<P: Stored>(&self, ctx: &EvalCtx, layer: &Layer, (canvas, (width, height)): (&mut [P], (u32, u32)), matte: Option<&Image>, opacity: f32) {
+    fn adjust_canvas(&self, ctx: &EvalCtx, run: &[(&Layer, f32)], canvas: &mut Canvas, matte: Option<&Image>) {
+        let size = (canvas.width, canvas.height);
+        match canvas.bytes() {
+            Some(px) => self.adjust_in_bands(ctx, run, (px, size), matte),
+            None => self.adjust_in_bands(ctx, run, (&mut canvas.image().data, size), matte),
+        }
+    }
+
+    /// Pointwise adjustments over the drawn part of the canvas. A matte
+    /// belongs to a single adjustment and always ends a full-coverage run.
+    fn adjust_in_bands<P: Stored>(&self, ctx: &EvalCtx, run: &[(&Layer, f32)], (canvas, (width, height)): (&mut [P], (u32, u32)), matte: Option<&Image>) {
         let r = self.clip.unwrap_or(color::PxRect { x0: 0, y0: 0, x1: width, y1: height }).clamp_to(width, height);
         if r.x0 >= r.x1 || r.y0 >= r.y1 {
             return;
         }
         let [x0, y0, x1, y1] = [r.x0, r.y0, r.x1, r.y1].map(|v| v as usize);
-        let origin = self.roi_offset().map_or([0.0; 2], |(x, y, _, _)| [-x, -y]);
         let stride = width as usize;
-        let band = (y1 - y0).div_ceil(4 * rayon::current_num_threads()).max(32);
-        // (an effect may be kept to a mask of the layer, so the place matters)
-        let anywhere = matte.is_none() && layer.masks().is_none_or(|m| m.groups().next().is_none());
+        let band = (64 * 1024 / stride).max(1);
+        // The effect result is independent of coverage even when the final
+        // blend varies at every pixel. Compile up to, but excluding, that blend.
+        let grade = match run {
+            [(layer, _)]
+                if matte.is_some() && self.pipe.levels.is_some() && !layer.props.any_prop(&mut |p| p.has_expression()) && independent_grade(ctx, layer) =>
+            {
+                let count = (x1 - x0) * (y1 - y0);
+                Channels::build(self.pipe, count, &[], |data| self.grade(ctx, layer, data))
+            }
+            _ => None,
+        };
+        // The pointwise allowlist excludes effects that read mask paths.
+        let anywhere = matte.is_none();
         canvas[y0 * stride..y1 * stride].par_chunks_mut(band * stride).enumerate().for_each(|(b, rows)| {
             let top = y0 + b * band;
-            if anywhere && let Some(runs) = Runs::of(rows, stride, x0..x1) {
-                // Equal pixels side by side become equal ones: one of them is enough.
-                let mut px = runs.0.clone();
-                let part = Band { stride: px.len(), cols: 0..px.len(), offset: origin, matte: None };
-                self.adjust_band(ctx, layer, &mut px, part, opacity);
-                runs.spread(&px, rows, stride, x0..x1);
+            if anywhere && let Some(mut colours) = Colours::of(rows, stride, x0..x1) {
+                let n = colours.each.len();
+                for &(layer, opacity) in run {
+                    self.adjust_band(ctx, layer, &mut colours.each, Band { stride: n, cols: 0..n, matte: None, grade: None }, opacity);
+                }
+                colours.spread(rows, stride, x0..x1);
                 return;
             }
-            let offset = [origin[0] - x0 as f64, origin[1] - top as f64];
-            self.adjust_band(ctx, layer, rows, Band { stride, cols: x0..x1, offset, matte: matte.map(|m| &m.data[top * stride..]) }, opacity);
+            for &(layer, opacity) in run {
+                self.adjust_band(
+                    ctx,
+                    layer,
+                    rows,
+                    Band { stride, cols: x0..x1, matte: matte.map(|m| &m.data[top * stride..]), grade: grade.as_ref() },
+                    opacity,
+                );
+            }
         });
     }
 
-    fn adjust_band<P: Stored>(&self, ctx: &EvalCtx, layer: &Layer, rows: &mut [P], band: Band<'_>, opacity: f32) {
-        let Band { stride, cols, offset, matte } = band;
-        let mut below = Image { width: cols.len() as u32, height: (rows.len() / stride) as u32, data: Vec::with_capacity(rows.len()) };
-        for row in rows.chunks(stride) {
-            P::read(&row[cols.clone()], &mut below.data);
-        }
-        // Effects run in the working space, not the linear blending space.
+    /// Before the matte and blend. Only called for coordinate-independent effects.
+    fn grade(&self, ctx: &EvalCtx, layer: &Layer, data: Vec<effectcraft_raster::Px>) -> Vec<effectcraft_raster::Px> {
+        let mut img = Image { width: data.len() as u32, height: 1, data };
         if let Some(c) = self.pipe.from_blend() {
-            color::convert(&mut below, &c);
+            color::convert(&mut img, &c);
         }
-        let mut adjusted = self.apply_effects(ctx, layer, Buf { img: below, offset, scale: self.opts.scale }, true).img;
+        let mut adjusted = self.apply_effects(ctx, layer, Buf { img, offset: [0.0; 2], scale: self.opts.scale }, true).img;
         if let Some(c) = self.pipe.to_blend() {
             color::convert(&mut adjusted, &c);
         }
+        adjusted.data
+    }
+
+    fn adjust_band<P: Stored>(&self, ctx: &EvalCtx, layer: &Layer, rows: &mut [P], band: Band<'_>, opacity: f32) {
+        let Band { stride, cols, matte, grade } = band;
+        let n = rows.len() / stride * cols.len();
+        let mut adjusted = Vec::with_capacity(n);
+        for row in rows.chunks(stride) {
+            P::read(&row[cols.clone()], &mut adjusted);
+        }
+        let run = |data| self.grade(ctx, layer, data);
+        if let Some(table) = grade {
+            table.map_floats(&mut adjusted, |rest| crate::pointwise::by_colour(run, rest));
+        } else if matte.is_some()
+            && let Some(mut colours) = Colours::of(&adjusted, n, 0..n)
+        {
+            colours.each = run(colours.each);
+            colours.spread(&mut adjusted, n, 0..n);
+        } else {
+            adjusted = run(adjusted);
+        }
         let mut row: Vec<effectcraft_raster::Px> = Vec::with_capacity(cols.len());
-        for (j, (stored, adjusted)) in rows.chunks_mut(stride).zip(adjusted.data.chunks(cols.len())).enumerate() {
+        for (j, (stored, adjusted)) in rows.chunks_mut(stride).zip(adjusted.chunks(cols.len())).enumerate() {
             let stored = &mut stored[cols.clone()];
             row.clear();
             P::read(stored, &mut row);
-            let mix = |p: &mut [f32; 4], a: &[f32; 4], k: f32| {
-                for i in 0..4 {
-                    p[i] += (a[i] - p[i]) * k;
-                }
+            let mix = |p: &mut [f32; 4], a: &[f32; 4], coverage: f32| {
+                *p = mix_adjustment(*p, *a, layer.blend_mode, opacity, coverage);
             };
             match matte {
-                None => row.iter_mut().zip(adjusted).for_each(|(p, a)| mix(p, a, opacity)),
-                Some(m) => row.iter_mut().zip(adjusted).zip(&m[j * stride..][cols.clone()]).for_each(|((p, a), m)| mix(p, a, m[3] * opacity)),
+                None => row.iter_mut().zip(adjusted).for_each(|(p, a)| mix(p, a, 1.0)),
+                Some(m) => row.iter_mut().zip(adjusted).zip(&m[j * stride..][cols.clone()]).for_each(|((p, a), m)| mix(p, a, m[3])),
             }
             P::write(stored, &row, self.pipe.levels);
         }
     }
+}
+
+/// Called only for stacks already checked by `cache::pointwise`.
+fn independent_grade(ctx: &EvalCtx, layer: &Layer) -> bool {
+    !layer.switches.effects
+        || layer.effects().is_none_or(|fx| {
+            fx.groups().filter(|g| g.enabled).all(|g| {
+                let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { return false };
+                crate::pointwise::independent_channels(effect, || effectcraft_effects::flatten_params(g, &mut |pr| ctx.value(layer, pr)).e("channel"))
+            })
+        })
+}
+
+/// Normal interpolates the two images. Other modes follow Image::blend_from:
+/// apply the matte before testing alpha, and opacity afterwards. The two
+/// Dissolve modes, which would need coordinates, stay on the whole frame.
+fn mix_adjustment(mut below: [f32; 4], adjusted: [f32; 4], mode: BlendMode, opacity: f32, coverage: f32) -> [f32; 4] {
+    if mode == BlendMode::Normal {
+        let k = coverage * opacity;
+        for i in 0..4 {
+            below[i] += (adjusted[i] - below[i]) * k;
+        }
+        return below;
+    }
+    let source = adjusted.map(|v| v * coverage);
+    if source[3] <= 0.0 && !mode.is_stencil() {
+        return below;
+    }
+    effectcraft_color::blend_pixel(mode, below, source.map(|v| v * opacity), 0.5)
 }
 
 /// Rows of a canvas to adjust.
@@ -1166,42 +1323,62 @@ struct Band<'a> {
     /// Pixels to a row, and those to change.
     stride: usize,
     cols: std::ops::Range<usize>,
-    /// Of the first of them, as [`Buf::offset`].
-    offset: [f64; 2],
+    /// Optional channel table up to the layer blend.
+    grade: Option<&'a Channels>,
     /// The layer's, from the first row on.
     matte: Option<&'a [effectcraft_raster::Px]>,
 }
 
-/// The runs of equal pixels of some rows, one after the other: a pixel of each.
-struct Runs<P>(Vec<P>);
+/// The colours of some rows. Where a pixel is made of that pixel alone, equal ones become equal
+/// ones, and each colour has to be worked out once: photos too have few to a band of rows.
+pub(crate) struct Colours<P> {
+    /// (some more than once: the places to look for one are few)
+    pub(crate) each: Vec<P>,
+    /// Which of them each pixel has.
+    of: Vec<u32>,
+}
 
-impl<P: Stored> Runs<P> {
-    /// `None`: they are too short to gain by it.
-    fn of(rows: &[P], stride: usize, cols: std::ops::Range<usize>) -> Option<Runs<P>> {
-        let most = rows.len() / stride * cols.len() / 2;
-        let mut runs = Vec::new();
-        for row in rows.chunks(stride) {
-            for p in &row[cols.clone()] {
-                if runs.last().is_none_or(|last: &P| !last.same(*p)) {
-                    runs.push(*p);
+/// Places to look for a colour.
+const PLACES: usize = 1 << 14;
+
+impl<P: Stored> Colours<P> {
+    /// `None`: there are too many to gain by it.
+    pub(crate) fn of(rows: &[P], stride: usize, cols: std::ops::Range<usize>) -> Option<Colours<P>> {
+        let all = rows.len() / stride * cols.len();
+        let first = *rows.get(cols.start)?;
+        let bits = all.clamp(2, PLACES).next_power_of_two().ilog2();
+        // (each names a colour; the first one until it is used)
+        let mut places = vec![0u32; 1 << bits];
+        let (mut each, mut of) = (vec![first], Vec::with_capacity(all));
+        let (mut last, mut at) = (first, 0);
+        for part in rows.chunks(stride).flat_map(|row| row[cols.clone()].chunks(1024)) {
+            for p in part {
+                if !last.same(*p) {
+                    last = *p;
+                    let place = &mut places[(p.mixed() >> (32 - bits)) as usize];
+                    if !each[*place as usize].same(*p) {
+                        *place = each.len() as u32;
+                        each.push(*p);
+                    }
+                    at = *place;
                 }
+                of.push(at);
             }
-            if runs.len() > most {
+            // Don't fill an eighth of a large band on noise. Keep the
+            // longer trial for images already showing some repetition.
+            let tried = of.len();
+            if (tried >= 1024 && each.len() > tried - tried / 64) || (tried >= all / 8 && each.len() > tried / 4 * 3) {
                 return None;
             }
         }
-        (!runs.is_empty()).then_some(Runs(runs))
+        Some(Colours { each, of })
     }
 
-    /// Put `new`, a pixel for each run, in the place of the rows' own.
-    fn spread(&self, new: &[P], rows: &mut [P], stride: usize, cols: std::ops::Range<usize>) {
-        let mut run = 0;
-        for row in rows.chunks_mut(stride) {
-            for p in &mut row[cols.clone()] {
-                if !self.0[run].same(*p) {
-                    run += 1;
-                }
-                *p = new[run];
+    /// Give the rows what `each` has become.
+    pub(crate) fn spread(&self, rows: &mut [P], stride: usize, cols: std::ops::Range<usize>) {
+        for (row, of) in rows.chunks_mut(stride).zip(self.of.chunks(cols.len())) {
+            for (p, at) in row[cols.clone()].iter_mut().zip(of) {
+                *p = self.each[*at as usize];
             }
         }
     }

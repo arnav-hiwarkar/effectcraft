@@ -1154,6 +1154,15 @@ impl<'a> Renderer<'a> {
                 i += 1;
                 continue;
             }
+            if visible[i].switches.adjustment {
+                let count = self.draw_adjustment_run(ctx, &visible[i..], canvas);
+                if count > 0 {
+                    previous_blur = None;
+                    i += count;
+                    blank = false;
+                    continue;
+                }
+            }
             if visible[i].is_3d() {
                 previous_blur = None;
                 let mut j = i;
@@ -1317,6 +1326,9 @@ impl<'a> Renderer<'a> {
         let accel = self.active_accel();
         let mut k = 0;
         let mut previous_control = false;
+        let mut pending = None;
+        let fuse = accel.is_none() && timing.is_none();
+        let band = fuse && adjustment && cache::pointwise(layer);
         while k < stack.len() {
             let (i, g, spec) = stack[k];
             // A run of GPU effects goes to the accelerator in one go.
@@ -1354,8 +1366,56 @@ impl<'a> Renderer<'a> {
                     continue;
                 }
             }
+            // Scan until the first barrier, including runs either side of spatial
+            // adjustment effects. Evaluate conditional settings only
+            // once, even when a stateful expression makes a step spatial.
+            let mut params = Vec::new();
+            if fuse && pending.is_none() {
+                for (_, group, s) in &stack[k..] {
+                    if cache::pointwise_effect(s.id) {
+                        params.push(self.effect_params(ctx, layer, group));
+                    } else if let Some(accept) = crate::pointwise::conditional(s.id, !mask_shapes.is_empty()) {
+                        let values = self.effect_params(ctx, layer, group);
+                        if !accept(&values) {
+                            pending = Some(values);
+                            break;
+                        }
+                        params.push(values);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if !params.is_empty() {
+                let run = &stack[k..k + params.len()];
+                let steps: Vec<FxStep> = run
+                    .iter()
+                    .zip(&params)
+                    // Controls pass through. Keep a leading one to round off-grid inputs.
+                    .enumerate()
+                    .filter(|(index, ((_, _, spec), _))| *index == 0 || !spec.id.starts_with("ec.control."))
+                    .map(|(_, ((i, g, s), params))| FxStep {
+                        spec: s,
+                        ctx: EffectCtx {
+                            params,
+                            time: lt.seconds(),
+                            layer_size,
+                            seed: g.uid as u32,
+                            adjustment,
+                            // (none of them asks the host for anything)
+                            env: EffectEnv { host: None, effect_index: *i, ..env },
+                        },
+                    })
+                    .collect();
+                target.cpu(&mut |buf| {
+                    if band { crate::pointwise::apply_band(self.pipe, &steps, buf) } else { crate::pointwise::apply(self.pipe, &steps, buf) }
+                });
+                previous_control = false;
+                k += run.len();
+                continue;
+            }
             k += 1;
-            let params = self.effect_params(ctx, layer, g);
+            let params = pending.take().unwrap_or_else(|| self.effect_params(ctx, layer, g));
             let host = FxHost { index: i, ..host };
             let env = EffectEnv { host: Some(&host), effect_index: i, ..env };
             let ectx = EffectCtx { params: &params, time: lt.seconds(), layer_size, seed: g.uid as u32, adjustment, env };
