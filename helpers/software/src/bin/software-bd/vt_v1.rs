@@ -43,13 +43,15 @@ fn summarize(values: &[f64]) -> (Scores, Vec<usize>) {
 fn report(route: &str, movie: &Movie) -> Scores {
     let (scores, worst) = summarize(&movie.scores);
     println!("{route} bytes={} mean={:.6} worst5_mean={:.6} worst5_indices={worst:?}", movie.payload, scores.mean, scores.tail);
+    for i in worst {
+        println!("{route} worst5 frame={i} score={:.6}", movie.scores[i]);
+    }
     scores
 }
 
 fn eligible(cpu: Scores, vt: Scores, cpu_bytes: u64, vt_bytes: u64, target: f64) -> bool {
-    u128::from(cpu_bytes.abs_diff(vt_bytes)) * 20 <= u128::from(cpu_bytes)
-        && vt.mean >= cpu.mean.max(target)
-        && vt.tail >= cpu.tail.max(target)
+    let matched = u128::from(cpu_bytes.abs_diff(vt_bytes)) * 20 <= u128::from(cpu_bytes);
+    matched && vt.mean >= cpu.mean.max(target) && vt.tail >= cpu.tail.max(target)
 }
 
 struct Trial {
@@ -68,11 +70,20 @@ impl Trial {
     }
 }
 
+struct Prediction {
+    key: String,
+    frames: u32,
+    trial: Trial,
+    // The sample trials are serial. Even before scoring, their total is a
+    // lower bound on the end-to-end search cost the producer must supply.
+    trial_us: u64,
+}
+
 struct Screen<'a> {
     models: &'a Path,
     target: Option<f64>,
     // A sample row and its full validation must be adjacent and name the same case.
-    selected: Option<(String, Trial)>,
+    selected: Option<Prediction>,
 }
 
 impl Screen<'_> {
@@ -89,25 +100,27 @@ impl Screen<'_> {
             return Err("expected h264/hevc, case SHA-256 and original or proxy I420".into());
         }
         let key = format!("{scene}/{codec}/{case}/{fps}");
+        let clip = Clip { scene, codec, fps, frames: frames.parse()?, reference };
         match (stage, self.target, &self.selected) {
             ("retro", None, None) if trials.len() == 3 && cpu_us == "-" && search_us == "-" => {}
             ("sample", Some(_), None) if trials.len() >= 6 && trials.len().is_multiple_of(3) && cpu_us == "-" && search_us == "-" => {}
-            ("full", Some(_), Some((prior, _))) if key == *prior && trials.len() == 3 => {}
+            ("full", Some(_), Some(prior)) if key == prior.key && clip.frames > prior.frames && trials.len() == 3 => {}
             _ => return Err("expected a retro pair or a sample ladder followed by its matching full pair".into()),
         }
-        let clip = Clip { scene, codec, fps, frames: frames.parse()?, reference };
         let session = Session::new(self.models, &clip)?;
         let cpu = session.score(&clip, Path::new(cpu_path))?;
         let baseline = report("cpu", &cpu);
         let mut recipes = BTreeSet::new();
         let mut files = BTreeSet::from([Path::new(cpu_path).canonicalize()?]);
         let mut best: Option<Trial> = None;
+        let mut trial_us = 0_u64;
         for point in trials.chunks_exact(3) {
             let [recipe, micros, path] = point else { return Err("incomplete VT trial".into()) };
             if recipe.is_empty() || !recipes.insert(*recipe) || !files.insert(Path::new(path).canonicalize()?) {
                 return Err("empty or repeated recipe, or reused movie".into());
             }
             let micros = if stage == "retro" && *micros == "-" { 0 } else { super::positive(micros)? };
+            trial_us = trial_us.checked_add(micros).ok_or("trial time overflow")?;
             let vt = session.score(&clip, Path::new(path))?;
             let scores = report(&format!("vt/{recipe}"), &vt);
             let deltas: Vec<_> = vt.scores.iter().zip(&cpu.scores).map(|(v, c)| v - c).collect();
@@ -135,14 +148,14 @@ impl Screen<'_> {
         match stage {
             "sample" => {
                 println!("sample choice={} sample_us={} pending full verification", best.recipe, best.micros);
-                self.selected = Some((key, best));
+                self.selected = Some(Prediction { key, frames: clip.frames, trial: best, trial_us });
             }
             "full" => {
-                let (_, prior) = self.selected.take().ok_or("missing sample prediction")?;
+                let prior = self.selected.take().ok_or("missing sample prediction")?;
                 let cpu_us = super::positive(cpu_us)?;
                 let search_us = super::positive(search_us)?;
-                if !prior.confirmed(&best, cpu_us, search_us) {
-                    eprintln!("HOLD mismatched recipe, prediction miss, no saving or search cost above budget");
+                if search_us < prior.trial_us || !prior.trial.confirmed(&best, cpu_us, search_us) {
+                    eprintln!("HOLD mismatched recipe, prediction miss, no saving or invalid search budget");
                     return Ok(false);
                 }
                 let speed = cpu_us as f64 / (best.micros as f64 + search_us as f64);
@@ -155,7 +168,9 @@ impl Screen<'_> {
 }
 
 fn run(args: &[String]) -> Result<bool> {
-    let [models, head, manifest, mode] = args else { return Err("usage: software-bd --vt-v1 MODEL_DIR HEAD MANIFEST_SHA256 retro|93|95 < pairs.tsv".into()) };
+    let [models, head, manifest, mode] = args else {
+        return Err("usage: software-bd --vt-v1 MODEL_DIR HEAD MANIFEST_SHA256 retro|93|95 < pairs.tsv".into());
+    };
     if !super::digest(head, 40) || !super::digest(manifest, 64) {
         return Err("expected full application SHA and evidence manifest SHA-256".into());
     }
@@ -199,5 +214,35 @@ pub(super) fn main(args: &[String]) -> ExitCode {
             eprintln!("HOLD incomplete or unmatched VT evidence");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_bad_frame_vetoes_an_improved_average_and_a_matched_payload() {
+        let (cpu, _) = summarize(&[95.0; 21]);
+        let mut values = [99.0; 21];
+        values[18] = 40.0;
+        let (vt, indices) = summarize(&values);
+        assert_eq!(indices, [18, 0]);
+        assert!(vt.mean > cpu.mean && vt.tail < cpu.tail);
+        assert!(!eligible(cpu, vt, 1000, 1000, 93.0));
+        assert!(eligible(cpu, cpu, 1000, 1050, 95.0));
+        assert!(!eligible(cpu, cpu, 1000, 104, 95.0));
+        assert_eq!(summarize(&[98.0, 51.0]).0.tail, 51.0);
+    }
+
+    #[test]
+    fn a_sample_win_needs_the_same_recipe_full_tail_and_affordable_search() {
+        let trial = |id: &str, tail| Trial { recipe: id.to_owned(), micros: 100, scores: Scores { mean: 99.0, tail } };
+        let sample = trial("q820", 98.0);
+        assert!(sample.confirmed(&trial("q820", 97.0), 1100, 150));
+        assert!(!sample.confirmed(&trial("q820", 96.0), 1100, 100));
+        assert!(!sample.confirmed(&trial("q830", 98.0), 1100, 100));
+        assert!(!sample.confirmed(&trial("q820", 98.0), 1100, 151));
+        assert!(!sample.confirmed(&trial("q820", 98.0), 99, 1));
     }
 }

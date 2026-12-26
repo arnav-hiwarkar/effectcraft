@@ -42,7 +42,7 @@ fn payload(clip: &Clip<'_>, text: &str) -> Result<u64> {
     for i in 0..clip.frames {
         let line = frames.next().ok_or("short decode")?;
         let pts = field(line, "pts")?.parse::<i64>()?;
-        let duration = field(line, "duration")?.parse::<u32>()?;
+        let duration = field(line, "duration").or_else(|_| field(line, "pkt_duration"))?.parse::<u32>()?;
         let size = field(line, "pkt_size")?.parse::<u64>()?;
         if (field(line, "width")?.parse::<u32>()?, field(line, "height")?.parse::<u32>()?) != clip.geometry()
             || field(line, "pix_fmt")? != "yuv420p"
@@ -105,7 +105,10 @@ impl Session {
         if !path.is_file() || path == self.reference {
             return Err("expected a separate regular movie file".into());
         }
-        let entries = "stream=codec_name,time_base,avg_frame_rate:frame=pts,duration,pkt_size,width,height,pix_fmt,color_range,color_space,color_transfer,color_primaries";
+        let entries = concat!(
+            "stream=codec_name,time_base,avg_frame_rate:",
+            "frame=pts,duration,pkt_duration,pkt_size,width,height,pix_fmt,color_range,color_space,color_transfer,color_primaries"
+        );
         let probe = Command::new("ffprobe")
             .args(["-v", "error", "-select_streams", "v", "-show_entries", entries, "-of", "compact=p=1:nk=0"])
             .arg(&path)
@@ -143,5 +146,43 @@ impl Session {
         fs::remove_file(csv)?;
         fs::remove_file(raw)?;
         Ok(Movie { payload, scores })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packet_sizes_require_a_complete_native_presentation_timeline() {
+        let clip = Clip { scene: "title4k", codec: "hevc", frames: 2, fps: "30000/1001", reference: "r.yuv" };
+        let frame = "duration=1001|width=3840|height=2160|pix_fmt=yuv420p|color_range=tv|color_space=bt709|color_transfer=bt709|color_primaries=bt709";
+        let log = format!(
+            "frame|pts=0|pkt_size=500|{frame}\nframe|pts=1001|pkt_size=250|{frame}\nstream|codec_name=hevc|avg_frame_rate=30000/1001|time_base=1/30000\n"
+        );
+        assert_eq!(payload(&clip, &log).unwrap(), 750);
+        for bad in [
+            log.replace("pts=1001", "pts=0"),
+            log.replace("1001|width", "1000|width"),
+            log.replace("3840", "1920"),
+            log.replace("yuv420p", "yuv420p10le"),
+            log.replace("tv", "pc"),
+            log.replace("hevc", "h264"),
+            log.replacen("frame|", "missing|", 1),
+            format!("{log}frame|pts=2002|pkt_size=300|{frame}"),
+        ] {
+            assert!(payload(&clip, &bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn absent_or_duplicate_model_alias_cannot_substitute_a_default_score() {
+        let read = |csv: &str| {
+            let mut scores = Vec::new();
+            read_vmaf(csv.as_bytes(), 1, "vt_v1", |v| scores.push(v)).map(|()| scores)
+        };
+        assert_eq!(read("Frame,vmaf,vt_v1,\n0,99,70,\n").unwrap(), [70.0]);
+        assert!(read("Frame,vmaf,\n0,99,\n").is_err());
+        assert!(read("Frame,vt_v1,vt_v1,\n0,99,70,\n").is_err());
     }
 }
