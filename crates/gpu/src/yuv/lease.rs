@@ -185,7 +185,7 @@ impl Gpu {
                 consumer.validate(pipe, cancel)?;
                 let params = super::parameters(layout, bg, super::Conversion::Rgb8(consumer.conversion));
                 let buffers = Buffers::prepare(&g.device, layout.size(), params, cached, target).map_err(PackedError::Device)?;
-                let enc = super::record(&mut e, pipe, &img, layout, &buffers.output);
+                let enc = super::record(&mut e, pipe, &img, layout, &buffers.output, &pipe.pipe);
                 let result = consumer.record(enc, &buffers);
                 let done = Arc::new(AtomicBool::new(false));
                 let signal = Arc::clone(&done);
@@ -240,9 +240,9 @@ impl PackedConsumer<'_> {
     }
 }
 
-struct Flight<'a> {
+struct Flight {
     buffers: Buffers,
-    slot: Slot<'a>,
+    slot: Slot,
     result: wgpu::Buffer,
     done: Arc<AtomicBool>,
 }
@@ -254,7 +254,7 @@ struct Flight<'a> {
 pub struct PackedSubmission<'a> {
     context: &'a GpuContext,
     cancel: &'a AtomicBool,
-    flight: Option<Flight<'a>>,
+    flight: Option<Flight>,
     waiting_since: Option<Instant>,
 }
 

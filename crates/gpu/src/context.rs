@@ -934,7 +934,7 @@ pub(crate) fn device_descriptor(required_limits: wgpu::Limits) -> wgpu::DeviceDe
 /// ticket, even if nothing ever polls the device again.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct QueuedMap {
-    owner: Arc<crate::readback::Readbacks>,
+    pub(crate) owner: Arc<crate::readback::Readbacks>,
     buffer: wgpu::Buffer,
     mapping: Arc<crate::readback::Mapping>,
     ticket: crate::readback::Ticket,
@@ -1434,15 +1434,21 @@ impl GpuContext {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn read_queued<R>(&self, map: QueuedMap, read: impl FnOnce(&[u8]) -> Result<R, String>) -> Result<R, String> {
-        map.ticket.begin_wait();
-        self.wait_mapped(&map.rx)??;
-        let view = self.readbacks.run_device(|| map.buffer.get_mapped_range(..))?.map_err(|e| format!("GPU mapped range: {e}"))?;
+        let view = self.queued_view(&map)?;
         let result = read(&view);
         drop(view);
         drop(map);
-        // A failed unmap retires the context. Never return this buffer for reuse.
+        // An unmap failure retires the context before this buffer can return.
         self.check_health()?;
         result
+    }
+
+    /// The view must drop before its owning QueuedMap unmaps the buffer.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn queued_view(&self, map: &QueuedMap) -> Result<wgpu::BufferView, String> {
+        map.ticket.begin_wait();
+        self.wait_mapped(&map.rx)??;
+        self.readbacks.run_device(|| map.buffer.get_mapped_range(..))?.map_err(|e| format!("GPU mapped range: {e}"))
     }
 
     #[cfg(target_arch = "wasm32")]
