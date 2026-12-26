@@ -26,6 +26,8 @@ use rayon::prelude::*;
 
 use crate::{Cx, Job, JobRenderer};
 
+mod merkle;
+
 /// Changes with how pieces are cut and put together.
 const VERSION: &str = "export-1";
 /// The most frames looked up before an export starts.
@@ -491,8 +493,14 @@ pub(crate) struct Stream<'c, 'a> {
     /// its place.
     placed: bool,
     whole: bool,
-    keys: OnceLock<(JobRenderer, FrameKeys)>,
+    keys: OnceLock<StreamKeys>,
     open: Mutex<Open>,
+}
+
+struct StreamKeys {
+    on: JobRenderer,
+    frames: FrameKeys,
+    actions: Option<merkle::Memo>,
 }
 
 impl<'c, 'a> Stream<'c, 'a> {
@@ -578,9 +586,17 @@ impl<'c, 'a> Stream<'c, 'a> {
     }
 
     fn piece_key(&self, frames: Range<u64>, keys: &FrameKeys, on: JobRenderer) -> Option<u128> {
+        let fixed = merkle::Fixed::new(self, on);
+        if let Some(fixed) = fixed {
+            fixed.index(&frames)?;
+        }
         let count = frames.end - frames.start;
-        let mut h = self.started(frames.start);
+        let start = frames.start;
         let known: Option<Vec<u128>> = frames.into_par_iter().map(|k| self.frame_key(keys, on, k)).collect();
+        if let Some(fixed) = fixed {
+            return fixed.action(known?.into_iter().map(Some));
+        }
+        let mut h = self.started(start);
         for key in known? {
             h.write(&key.to_le_bytes());
         }
@@ -630,21 +646,31 @@ impl<'c, 'a> Stream<'c, 'a> {
         if have.is_empty() {
             return all;
         }
+        let choice = self.cx.choice();
         let on = |on: JobRenderer| {
             let keys = FrameKeys::new(&self.cx.renderer_on(on), self.cx.job.comp);
+            let fixed = merkle::Fixed::new(self, on);
+            let mut actions = fixed.and_then(|f| f.memo(self));
             let frames: Vec<Option<u128>> = (0..self.total).into_par_iter().map(|k| self.frame_key(&keys, on, k)).collect();
-            let pieces = self.checked(self.cut(&frames, &have));
+            let candidates = match fixed {
+                Some(f) => f.cut(&frames, &have, actions.as_mut()),
+                None => self.cut(&frames, &have),
+            };
+            let pieces = self.checked(candidates);
             let kept: u64 = pieces.iter().filter(|p| matches!(p, Piece::Kept { .. })).map(|p| p.range().end - p.range().start).sum();
-            (kept, on, keys, pieces)
+            (kept, StreamKeys { on, frames: keys, actions }, pieces)
         };
-        let choices = match self.cx.choice() {
+        let choices = match choice {
             Some(c) => vec![c.renderer],
             None => vec![JobRenderer::Gpu, JobRenderer::Cpu],
         };
         match choices.into_iter().map(on).max_by_key(|(kept, ..)| *kept) {
-            Some((kept, on, keys, pieces)) if kept > 0 => {
-                self.cx.decide_as_kept(on);
-                let _ = self.keys.set((on, keys));
+            Some((kept, keys, pieces)) if kept > 0 || (choice.is_some() && keys.actions.is_some()) => {
+                // A miss can still save the writer a second walk. Never settle Auto on a miss.
+                if kept > 0 {
+                    self.cx.decide_as_kept(keys.on);
+                }
+                let _ = self.keys.set(keys);
                 pieces
             }
             _ => all,
@@ -657,8 +683,11 @@ impl<'c, 'a> Stream<'c, 'a> {
         Self::cut_with_budget(self.grid, frames, have, 8 * MAX_FRAMES, |start| self.started(start))
     }
 
-    fn cut_with_budget(grid: Grid, frames: &[Option<u128>], have: &HashSet<u128>, mut budget: u64, mut started: impl FnMut(u64) -> Hash128) -> Vec<Piece> {
-        let total = frames.len() as u64;
+    fn cut_with_budget(grid: Grid, frames: &[Option<u128>], have: &HashSet<u128>, budget: u64, mut started: impl FnMut(u64) -> Hash128) -> Vec<Piece> {
+        Self::cut_by(grid, frames.len() as u64, budget, |start| Self::piece_at(grid, start, frames, have, started(start)))
+    }
+
+    fn cut_by(grid: Grid, total: u64, mut budget: u64, mut at: impl FnMut(u64) -> Option<(u64, u128)>) -> Vec<Piece> {
         let mut pieces = Vec::new();
         let (mut start, mut make) = (0, 0);
         while start < total {
@@ -669,7 +698,7 @@ impl<'c, 'a> Stream<'c, 'a> {
                 let Some(left) = budget.checked_sub(n.min(total - start)) else { break };
                 budget = left;
             }
-            if let Some((end, key)) = Self::piece_at(grid, start, frames, have, started(start)) {
+            if let Some((end, key)) = at(start) {
                 if make < start {
                     pieces.push(Piece::Make { start: make, end: start });
                 }
@@ -831,7 +860,7 @@ impl<'c, 'a> Stream<'c, 'a> {
                 && let Some(files) = files
                 && let Some(history) = capture.finish(self.kept.cache, &files, self.kept.started)
             {
-                self.store(frames, history.bytes(), |key| history.enqueue(self.kept.cache, key));
+                self.store(frames, history.bytes(), &files, |key| history.enqueue(self.kept.cache, key));
             }
             return;
         }
@@ -850,20 +879,21 @@ impl<'c, 'a> Stream<'c, 'a> {
 
     fn put(&self, frames: Range<u64>, bytes: u64, files: &ReadFiles, unit: impl FnOnce() -> EncodedUnit) {
         let kept = self.kept;
-        self.store(frames, bytes, |key| kept.cache.put_encoded_with_limit(key, unit(), files, kept.cache.drop_generation(), kept.started, MAX_FILE));
+        self.store(frames, bytes, files, |key| kept.cache.put_encoded_with_limit(key, unit(), files, kept.cache.drop_generation(), kept.started, MAX_FILE));
     }
 
-    fn store(&self, frames: Range<u64>, bytes: u64, enqueue: impl FnOnce(u128) -> bool) {
+    fn store(&self, frames: Range<u64>, bytes: u64, files: &ReadFiles, enqueue: impl FnOnce(u128) -> bool) {
         let kept = self.kept;
         if !self.cx.sound() || kept.room.load(Ordering::Relaxed) < bytes {
             return;
         }
         let Some(on) = self.cx.choice().map(|c| c.renderer) else { return };
-        let (made_on, keys) = self.keys.get_or_init(|| (on, FrameKeys::new(&self.cx.renderer_on(on), self.cx.job.comp)));
-        if *made_on != on {
+        let keys = self.keys.get_or_init(|| StreamKeys { on, frames: FrameKeys::new(&self.cx.renderer_on(on), self.cx.job.comp), actions: None });
+        if keys.on != on {
             return;
         }
-        if let Some(key) = self.piece_key(frames, keys, on) {
+        let planned = keys.actions.as_ref().and_then(|memo| memo.lookup(&frames, files, kept.cache));
+        if let Some(key) = planned.unwrap_or_else(|| self.piece_key(frames, &keys.frames, on)) {
             try_keep(&kept.room, &kept.done, key, bytes, || enqueue(key));
         }
     }
