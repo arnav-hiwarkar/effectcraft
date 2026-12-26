@@ -108,9 +108,23 @@ jobs:
       - run: |
           sudo apt-get update -q
           sudo apt-get install -qy pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libasound2-dev
+      # Share dependencies across integration pushes. Each side still compiles its own
+      # workspace and links the CLI after applying and recording any baseline repairs.
+      - name: Restore release dependencies
+        id: deps
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: export-cli-release-v1
+          cache-bin: false
+          cache-workspace-crates: false
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/10wh/all' }}
       - name: Build the locked CLI with its default features
+        env:
+          CACHE_HIT: ${{ steps.deps.outputs.cache-hit }}
         run: |
+          SECONDS=0
           cargo build --release --locked -p effectcraft-cli
+          printf 'dependency_cache_exact_hit=%s\nbuild_seconds=%s\n' "$CACHE_HIT" "$SECONDS" | tee "dist/$SIDE.build.txt"
           cp target/release/effectcraft-cli "dist/$SIDE"
           sha256sum "dist/$SIDE" > "dist/$SIDE.sha256"
       - uses: actions/upload-artifact@v4
