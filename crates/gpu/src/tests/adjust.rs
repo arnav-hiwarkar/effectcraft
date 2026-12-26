@@ -359,6 +359,18 @@ fn original_survives_padding_reuse_and_cpu_fallback() {
 }
 
 #[test]
+fn reused_adjustment_windows_preserve_padding_at_every_edge() {
+    let Some(device) = gpu() else { return };
+    let mut e = crate::context::Enc::new(device.context());
+    let image = crate::tests::pattern(3, 47, 35);
+    let input = device.context().upload_image(&image).unwrap();
+    for (x, y) in [(15, 10), (-3, 10), (31, 10), (15, -5), (15, 24), (47, 35)] {
+        let got = e.crop(&input, x, y, 17, 13);
+        assert_eq!(e.download(&got).unwrap(), image.crop(x, y, 17, 13));
+    }
+}
+
+#[test]
 fn adjustment_finish_rounds_like_a_separate_depth_pass() {
     use crate::{context::Enc, ops};
     use effectcraft_raster::Image;
