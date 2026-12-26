@@ -87,6 +87,7 @@ enum RatePolicy {
 pub struct VideoAdapter {
     probe: bool,
     mf_compact: bool,
+    mf_b1: bool,
     nvenc_auto: bool,
     nvenc_tail: bool,
     movie_hold: bool,
@@ -116,6 +117,7 @@ impl VideoAdapter {
         Self {
             probe: false,
             mf_compact: false,
+            mf_b1: false,
             nvenc_auto: false,
             nvenc_tail: false,
             movie_hold: false,
@@ -234,23 +236,24 @@ impl std::str::FromStr for VideoAdapter {
             }
             let mf_hold = name.eq_ignore_ascii_case("mf-hold");
             let mf_compact = mf_hold || name.eq_ignore_ascii_case("mf-compact");
+            let mf_b1 = name.eq_ignore_ascii_case("mf-b1");
             let vaapi_hold = name.eq_ignore_ascii_case("vaapi-hold");
             let provider = if vaapi_hold {
                 if !cfg!(target_os = "linux") {
                     return Err("VAAPI hold requires Linux".into());
                 }
                 VideoProvider::Vaapi
-            } else if mf_compact {
+            } else if mf_compact || mf_b1 {
                 VideoProvider::MediaFoundation
             } else if name.eq_ignore_ascii_case("vt") {
                 VideoProvider::VideoToolbox
             } else {
-                VideoProvider::advertised(name).ok_or("expected vt, nvenc, amf, qsv, vaapi, vaapi-hold, mf, mf-compact or mf-hold for a live video probe")?
+                VideoProvider::advertised(name).ok_or("expected vt, nvenc, amf, qsv, vaapi, vaapi-hold, mf, mf-b1, mf-compact or mf-hold for a live video probe")?
             };
             if provider == VideoProvider::MediaFoundation && !cfg!(windows) {
                 return Err("MF probes require Windows".into());
             }
-            return Ok(Self { probe: true, mf_compact, movie_hold: mf_hold || vaapi_hold, ..Self::at(provider, path.into())? });
+            return Ok(Self { probe: true, mf_compact, mf_b1, movie_hold: mf_hold || vaapi_hold, ..Self::at(provider, path.into())? });
         }
         if api.eq_ignore_ascii_case("nvenc-auto") {
             return Ok(Self { nvenc_auto: true, probe: true, ..Self::at(VideoProvider::Nvenc, path.into())? });
@@ -543,6 +546,9 @@ impl VideoHelperEncoder {
         }
         if adapter.provider == Some(VideoProvider::MediaFoundation) {
             job.description.push_str(", helper verified D3D11VA NV12 round trip");
+            if adapter.mf_b1 {
+                job.description.push_str(", host checked four signed probe timestamps and IDR/P/B/IDR headers");
+            }
             if adapter.mf_compact {
                 job.description.push_str(", four probe inputs with looped black padding and scaled marker readback");
             }
@@ -579,6 +585,14 @@ impl VideoHelperEncoder {
         if adapter.provider == Some(VideoProvider::MediaFoundation) && (!adapter.probe || r.bit_depth != 8) {
             return Err(HardwareRefusal::Declined("MF requires an 8-bit live probe".into()));
         }
+        if adapter.mf_b1 {
+            if r.codec != HardwareCodec::H264 || r.keyint < 3 {
+                return Err(HardwareRefusal::Declined("MF B trial requires H.264 and a key interval of at least three".into()));
+            }
+            if std::env::var_os("EFFECTCRAFT_HW_RATE").is_some_and(|v| v != "vbr") || std::env::var_os("EFFECTCRAFT_HW_BFRAMES").is_some_and(|v| v != "1") {
+                return Err(HardwareRefusal::Declined("MF B trial conflicts with the requested rate or B-picture setting".into()));
+            }
+        }
         if adapter.probe {
             if r.quality.is_some() || self.vt_quality_permille.is_some() {
                 return Err(HardwareRefusal::Declined("live probe requires bitrate control".into()));
@@ -601,7 +615,7 @@ impl VideoHelperEncoder {
         if adapter.mode.is_some() && adapter.policy == RatePolicy::Intent && r.quality.is_some() {
             return Err(HardwareRefusal::Declined("VBR trials require an explicit bitrate".into()));
         }
-        let b1 = adapter.mode.as_deref().is_some_and(|mode| mode.starts_with("b1-"));
+        let b1 = adapter.mf_b1 || adapter.mode.as_deref().is_some_and(|mode| mode.starts_with("b1-"));
         if b1 && r.keyint < 3 {
             return Err(HardwareRefusal::Declined("B1 trials require a key interval of at least three".into()));
         }
@@ -653,7 +667,9 @@ impl VideoHelperEncoder {
         if let Some(trial) = adapter.intel {
             command.arg(trial.argument());
         }
-        if adapter.movie_hold {
+        if adapter.mf_b1 {
+            command.arg("--mf-b1");
+        } else if adapter.movie_hold {
             let api = if adapter.mf_compact { "mf" } else { "vaapi" };
             command.arg(format!("--{api}-hold={}", r.frames));
         } else if adapter.mf_compact {
@@ -799,6 +815,12 @@ impl VideoHelperEncoder {
                 } else if adapter.probe {
                     let evidence = if adapter.nvenc_tail {
                         opened.confirmed_nvenc_tail(&params, r.bit_depth)
+                    } else if adapter.mf_b1 {
+                        let samples = opened
+                            .take_mf_b1_probe(&params)
+                            .ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent MF B probe samples".into()))?;
+                        r.validate_b1_probe(&opened.codec_config, &samples).map_err(HardwareRefusal::Declined)?;
+                        Some(("VBR", 4))
                     } else if adapter.movie_hold && provider == VideoProvider::Vaapi {
                         opened.confirmed_held_vaapi(&params, r.bit_depth, r.frames)
                     } else if adapter.movie_hold {
@@ -962,7 +984,7 @@ impl HardwareJob for Job<'_> {
         self.opened.surface
     }
     fn prefers_surface_reuse(&self) -> bool {
-        self.video.is_some() && self.opened.surface && self.helper.supports_surface_repeat(self.opened.job)
+        (self.video.is_some() || self.opened.held_mf_surface()) && self.opened.surface && self.helper.supports_surface_repeat(self.opened.job)
     }
     fn accepts_surface_changes(&self) -> bool {
         self.hold.is_none() && self.helper.supports_surface_patch(self.opened.job) && std::env::var("EFFECTCRAFT_AMF_QSV_PATCH").is_ok_and(|v| v == "1")
