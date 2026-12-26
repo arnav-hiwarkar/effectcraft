@@ -1570,7 +1570,9 @@ impl<'a> Cx<'a> {
         let runs = self.runs(comp, &ks);
         // Each run's first frame, with what of it is new since the frame before.
         let looks = || held.looks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let renderer = plain.as_ref().filter(|_| looks().due());
+        let compare = if plain.is_none() { self.crop_comparison(comp) } else { None };
+        let probe = (plain.is_some() || compare.is_some()) && looks().due();
+        let renderer = plain.as_ref().filter(|_| probe);
         let time = |k: u64| match self.job.settings.sample(comp, k) {
             FrameSample::Progressive(t) => Some(t),
             FrameSample::Fields { .. } => None,
@@ -1585,7 +1587,7 @@ impl<'a> Cx<'a> {
             r.prepare_effects(self.job.comp, &[a, b]);
         }
         let damage = |i: usize| -> Damage {
-            let (Some((key, run)), Some(r)) = (runs.get(i), renderer) else { return Damage::Whole };
+            let Some((key, run)) = runs.get(i) else { return Damage::Whole };
             let Some(first) = run.first() else { return Damage::Nothing };
             if i == 0 && before.is_none() {
                 return Damage::Whole;
@@ -1597,19 +1599,23 @@ impl<'a> Cx<'a> {
             if i > 0 && runs[i - 1].1.last().is_none_or(|k| k + 1 != *first) {
                 return Damage::Whole;
             }
-            let (Some(then), Some(now)) = (time(first - 1), time(*first)) else { return Damage::Whole };
+            if let Some(compare) = &compare {
+                let sample = |k| self.settings.sample(comp, k);
+                return if compare.same(sample(first - 1), sample(*first), &held.rects) { Damage::Nothing } else { Damage::Whole };
+            }
+            let (Some(r), Some(then), Some(now)) = (renderer, time(first - 1), time(*first)) else { return Damage::Whole };
             match crop {
                 Some(view) => view.damage(r.crop_damage(self.job.comp, then, now, &held.rects, view.source)),
                 None => r.damage(self.job.comp, then, now, &held.rects),
             }
         };
-        let new: Vec<Damage> = if renderer.is_some() {
+        let new: Vec<Damage> = if probe {
             self.render_frames((0..runs.len() as u64).collect(), |i, _| damage(i as usize), |_, d| d)
         } else {
             let goes_on = |i: usize| i == 0 && runs[0].0.is_some() && before.as_ref().is_some_and(|b| b.key == runs[0].0);
             (0..runs.len()).map(|i| if goes_on(i) { Damage::Nothing } else { Damage::Whole }).collect()
         };
-        if renderer.is_some() && runs.len() > 1 {
+        if probe && runs.len() > 1 {
             looks().found(new.iter().any(|d| *d != Damage::Whole));
         }
         // What to draw: each run's first frame, or the part of it that is new.
@@ -2984,7 +2990,7 @@ impl<'a> Cx<'a> {
         {
             return pictures;
         }
-        if self.exact_holds
+        if (self.exact_holds || self.clip_crop)
             && let Some(pictures) = self.keyed_gop(comp, &ks, (channels, w, h), input, packed).await
         {
             return pictures;
@@ -3001,14 +3007,31 @@ impl<'a> Cx<'a> {
         if ks.len() < 2 || !matches!(input, Input::Yuv420(_) | Input::Main10 { .. }) || !self.can_hold() {
             return None;
         }
-        let keys: Vec<Option<u64>> = self.timed(Stage::Render, || ks.par_iter().map(|k| self.held_key(comp, *k)).collect());
+        let compare = self.crop_comparison(comp);
+        if !self.exact_holds && compare.is_none() {
+            return None;
+        }
+        // A pass may be sparse or reordered. Compare the actual neighbouring
+        // requests, never k - 1 or a frame from a previous encoder pass.
+        let rects = DrawnRects::default();
+        let keys: Vec<_> = self.timed(Stage::Render, || {
+            ks.par_iter()
+                .enumerate()
+                .map(|(i, &k)| {
+                    let key = if self.exact_holds { self.held_key(comp, k) } else { None };
+                    let same = i > 0 && compare.as_ref().is_some_and(|c| c.same(self.settings.sample(comp, ks[i - 1]), self.settings.sample(comp, k), &rects));
+                    (key, same)
+                })
+                .collect()
+        });
         let mut seen = std::collections::HashMap::new();
         let mut firsts = Vec::with_capacity(ks.len());
         let mut slots = Vec::with_capacity(ks.len());
-        for (&k, key) in ks.iter().zip(keys) {
+        for (&k, (key, same)) in ks.iter().zip(keys) {
+            let candidate = if same { *slots.last()? } else { firsts.len() };
             let slot = match key {
-                Some(key) => *seen.entry(key).or_insert(firsts.len()),
-                None => firsts.len(),
+                Some(key) => *seen.entry(key).or_insert(candidate),
+                None => candidate,
             };
             if slot == firsts.len() {
                 firsts.push(k);

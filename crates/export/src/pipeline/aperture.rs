@@ -76,3 +76,41 @@ impl Aperture {
         PxRect { x0: x + local.x0, y0: y + local.y0, x1: x + local.x1, y1: y + local.y1 }
     }
 }
+
+/// For packers that cannot accept an RGBA8 patch, prove only equality.
+/// A single changed pixel sends the requested picture to its usual renderer.
+/// Compare before resize or padding, so no resampling kernel is truncated.
+pub(super) struct CropComparison<'a> {
+    renderer: super::Renderer<'a>,
+    comp: effectcraft_project::ItemId,
+    source: PxRect,
+}
+
+impl Cx<'_> {
+    pub(super) fn crop_comparison(&self, comp: &Comp) -> Option<CropComparison<'_>> {
+        if !self.clip_crop
+            || self.frame_times.is_some()
+            || self.choice()?.renderer != crate::JobRenderer::Cpu
+            || !std::ptr::eq(comp, self.comp()?)
+            || !self.can_hold()
+        {
+            return None;
+        }
+        let renderer = self.renderer_on(crate::JobRenderer::Cpu);
+        let window = self.clip_output(&mut self.renderer_on(crate::JobRenderer::Cpu))?;
+        Some(CropComparison { renderer, comp: self.job.comp, source: window.source })
+    }
+}
+
+impl CropComparison<'_> {
+    pub(super) fn same(&self, a: super::FrameSample, b: super::FrameSample, rects: &super::DrawnRects) -> bool {
+        use super::FrameSample::{Fields, Progressive};
+
+        let same = |s, t| s == t || self.renderer.crop_damage(self.comp, s, t, rects, self.source) == super::Damage::Nothing;
+        match (a, b) {
+            (Progressive(s), Progressive(t)) => same(s, t),
+            (Fields { first: a, second: b, upper_first: u }, Fields { first: c, second: d, upper_first: v }) => u == v && same(a, c) && same(b, d),
+            _ => false,
+        }
+    }
+}

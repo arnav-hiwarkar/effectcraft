@@ -467,3 +467,58 @@ fn allow_missing_reuses_generated_cpu_crops_with_a_device_attached_but_keeps_fil
         }
     }
 }
+
+#[test]
+fn deep_crops_share_misses_in_request_order_and_preserve_a_second_field_only_pulse() {
+    let (mut project, id) = artwork();
+    project.settings.gpu_acceleration = false;
+    let layer = &mut project.comp_mut(id).unwrap().layers[0];
+    let rate = FrameRate::FPS_25;
+    // Only the second field of frame 2 touches the source window.
+    layer.props.prop_mut("transform/position").unwrap().keys = [(0, 0.0), (4, 3.0), (5, 45.0), (6, 1.0), (10, 5.0)]
+        .into_iter()
+        .map(|(half, x)| Keyframe::new(Tick(rate.tick_of(half).0 / 2), Value::Vec3([x, 26.5, 0.0])))
+        .collect();
+    let crop = Crop { enabled: true, top: 13, left: 33, right: 31, bottom: 43, ..Default::default() };
+    let output = OutputModule { crop, ..OutputModule::for_format(OutputFormat::Hevc) };
+    for (depth, field_render) in [(BitDepth::Bpc16, FieldRender::UpperFirst), (BitDepth::Bpc32, FieldRender::LowerFirst)] {
+        project.settings.bit_depth = depth;
+        let settings = RenderSettings { field_render, ..Default::default() };
+        let job = job(&project, id, &settings, &output);
+        let mut full = Cx::new(&job);
+        full.clip_crop = false;
+        let mut cx = Cx::new(&job);
+        cx.clip_crop = true;
+        cx.sparse_tiles = false;
+        cx.exact_holds = false;
+        let comp = cx.comp().unwrap();
+        let (w, h) = output.output_size(comp, &settings);
+        let size = (Channels::Rgb, w, h);
+        let input = Input::Main10 { share_with_gop: false };
+        let held = Held::new();
+        let mut serial = block_on(cx.movie_frames(comp, vec![0], &held, size, input));
+        serial.extend(block_on(cx.movie_frames(comp, vec![1, 2, 3, 4], &held, size, input)));
+        assert_eq!(serial.len(), 5);
+        assert!(Arc::ptr_eq(&serial[0], &serial[1]));
+        assert!(!Arc::ptr_eq(&serial[1], &serial[2]));
+        assert!(Arc::ptr_eq(&serial[3], &serial[4]));
+        let order = [4, 0, 2, 3, 1];
+        let pass = || block_on(cx.gop_frames(comp, order.to_vec(), size, input, false));
+        let group = pass();
+        let next = pass();
+        let (Pixels::Held420(first), Pixels::Held420(second), Pixels::Held420(fresh)) = (&group[0], &group[1], &next[0]) else {
+            panic!("expected independently retained GOP pictures");
+        };
+        assert!(Arc::ptr_eq(first, second));
+        assert!(!Arc::ptr_eq(first, fresh));
+        for (i, k) in order.into_iter().enumerate() {
+            let image = full.frame(full.comp().unwrap(), k);
+            let expected = input.pack(&full, comp, &image, Channels::Rgb, w, h);
+            let reference = expected.planes(10, w, h).unwrap();
+            assert_eq!(serial[k as usize].planes(10, w, h).unwrap(), reference);
+            assert_eq!(group[i].planes(10, w, h).unwrap(), reference);
+            assert_eq!(next[i].planes(10, w, h).unwrap(), reference);
+        }
+        assert_ne!(serial[1].planes(10, w, h).unwrap(), serial[2].planes(10, w, h).unwrap());
+    }
+}
