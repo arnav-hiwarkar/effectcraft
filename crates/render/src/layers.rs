@@ -981,7 +981,7 @@ impl<'a> Renderer<'a> {
     }
 
     /// What [`Self::place_changed`] draws on transparent black in Normal mode, and its origin.
-    fn isolated_crop(&self, size: (u32, u32), pl: &Placement, buf: &Buf, opacity: f32) -> Option<(Image, u32, u32)> {
+    pub(crate) fn isolated_crop(&self, size: (u32, u32), pl: &Placement, buf: &Buf, opacity: f32) -> Option<(Image, u32, u32)> {
         if pl.matrices.len() != 1 {
             // A shutter's weighted sum is blended after it, once.
             // Landing keeps the unclipped sampling origin. Samples outside
@@ -1653,7 +1653,7 @@ fn warp_stack(
     }
 }
 
-fn apply_matte_pixel(p: &mut [f32; 4], q: [f32; 4], kind: MatteKind) {
+pub(crate) fn apply_matte_pixel(p: &mut [f32; 4], q: [f32; 4], kind: MatteKind) {
     let k = match kind {
         MatteKind::Alpha => q[3],
         MatteKind::AlphaInverted => 1.0 - q[3],
@@ -1818,7 +1818,7 @@ fn average_samples(backdrop: &Image, samples: usize, rect: color::PxRect, draw: 
 }
 
 /// A move by whole pixels and nothing else.
-fn whole_pixel_shift(m: &Mat3) -> bool {
+pub(crate) fn whole_pixel_shift(m: &Mat3) -> bool {
     let k = &m.0;
     let whole = |v: f64| v == v.round();
     k[0][0] == 1.0 && k[1][1] == 1.0 && k[0][1] == 0.0 && k[1][0] == 0.0 && whole(k[0][2]) && whole(k[1][2])

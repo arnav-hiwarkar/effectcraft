@@ -2,11 +2,12 @@
 //! source can blend. Inversion and stencils invalidate that argument.
 //! Keep this separate from drawn-rectangle keys, which omit shutter paths.
 use effectcraft_color::BlendMode;
-use effectcraft_project::{Layer, LayerSource, MatteKind, Quality};
+use effectcraft_project::{ItemId, Layer, LayerSource, MatteKind, Quality};
+use effectcraft_time::Tick;
 
 use crate::color::PxRect;
-use crate::layers::{join_rect, placement_rect};
-use crate::{EvalCtx, Placement, Renderer, cache};
+use crate::layers::{apply_matte_pixel, join_rect, placement_rect, whole_pixel_shift};
+use crate::{EvalCtx, Image, Placement, Renderer, cache};
 
 const EMPTY: PxRect = PxRect { x0: 0, y0: 0, x1: 0, y1: 0 };
 
@@ -80,10 +81,14 @@ impl Renderer<'_> {
     pub(super) fn matte_damage(&self, then: &EvalCtx, now: &EvalCtx, layer: &Layer, size: (u32, u32)) -> Option<PxRect> {
         let (matte, _) = self.positive_pair(now, layer)?;
         let evaluate = |ctx: &EvalCtx| {
-            if !matte.is_active_at(ctx.time) || !layer.is_active_at(ctx.time) {
+            if !layer.is_active_at(ctx.time) {
                 return Some(None);
             }
-            Some(Some((self.solid_landing(ctx, layer, size)?, self.solid_landing(ctx, matte, size)?)))
+            let fill = self.solid_landing(ctx, layer, size)?;
+            if !matte.is_active_at(ctx.time) {
+                return Some(None);
+            }
+            Some(Some((fill, self.solid_landing(ctx, matte, size)?)))
         };
         let old = evaluate(then)?;
         let new = evaluate(now)?;
@@ -95,5 +100,94 @@ impl Renderer<'_> {
         }
         let support = |(a, b): (Landing, Landing)| a.rect.intersect(b.rect);
         Some(join_rect(old.map_or(EMPTY, support), new.map_or(EMPTY, support)))
+    }
+
+    /// A single whole-pixel translation must cover even the padding added for
+    /// chroma. Otherwise a copied source pixel would replace a sampled edge.
+    fn covering_pixel(&self, ctx: &EvalCtx, layer: &Layer, rect: PxRect) -> Option<[f32; 4]> {
+        let grid = self.solid_grid(layer)?;
+        let placement = self.plain_solid_placement(ctx, layer)?;
+        let [m] = placement.matrices.as_slice() else { return None };
+        let spans = |at: f64, length: u32, lo: u32, hi: u32| at <= f64::from(lo) && at + f64::from(length) >= f64::from(hi);
+        (m.is_affine()
+            && whole_pixel_shift(m)
+            && spans(m.0[0][2], grid.width, rect.x0, rect.x1)
+            && spans(m.0[1][2], grid.height, rect.y0, rect.y1)
+            && grid.pixel.iter().all(|v| v.is_finite()))
+        .then_some(grid.pixel)
+    }
+
+    /// Avoid expanding the canvas or generating an entire fill for a small
+    /// patch. The provider still uses canvas-space warping, including the
+    /// full shutter. Only the final coordinate-independent blend moves.
+    pub(crate) fn solid_matte_tile(&self, id: ItemId, t: Tick, rect: PxRect) -> Option<Image> {
+        let comp = self.project.comp(id)?;
+        if !(2..=3).contains(&comp.layers.len())
+            || !comp.layers.iter().any(|l| l.track_matte.is_some())
+            || self.clip.is_some()
+            || self.part.is_some()
+            || self.profile.is_some()
+            || self.pipe.space.is_some()
+            || !self.output_as_drawn()
+            || comp.layers.iter().enumerate().any(|(i, l)| comp.layers.iter().take(i).any(|other| other.id == l.id))
+        {
+            return None;
+        }
+        let size = crate::frame_size(comp.width, comp.height, self.opts.scale);
+        let pixels = u128::from(super::area(rect));
+        if !rect.within(size.0, size.1) || pixels == 0 || pixels * 4 >= u128::from(size.0) * u128::from(size.1) * 3 {
+            return None;
+        }
+        let ctx = self.ctx(id, comp, t);
+        let visible = self.visible_layers(&ctx);
+        let (layer, base) = match visible.as_slice() {
+            [fill] => (*fill, None),
+            [back, fill] => (*fill, Some(*back)),
+            _ => return None,
+        };
+        let (matte, kind) = self.positive_pair(&ctx, layer)?;
+        let fill = self.covering_pixel(&ctx, layer, rect)?;
+        let opacity = self.layer_opacity(&ctx, layer);
+        if !(0.0..=1.0).contains(&opacity) {
+            return None;
+        }
+        let background = if let Some(back) = base {
+            if back.track_matte.is_some() || back.blend_mode != BlendMode::Normal || !self.plain_input(&ctx, back) || self.layer_opacity(&ctx, back) != 1.0 {
+                return None;
+            }
+            self.covering_pixel(&ctx, back, rect)?
+        } else {
+            [0.0; 4]
+        };
+        let mut tile = Image::filled(rect.x1 - rect.x0, rect.y1 - rect.y0, background);
+        if opacity == 0.0 || !matte.is_active_at(t) {
+            return Some(tile);
+        }
+        let mo = ctx.opacity(matte) as f32;
+        if !(0.0..=1.0).contains(&mo) || !self.solid_grid(matte)?.pixel.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        if mo == 0.0 {
+            return Some(tile);
+        }
+        let buf = self.layer_buf(&ctx, matte)?;
+        let pl = self.placement(&ctx, matte, &buf);
+        let clipped = Renderer { clip: Some(rect), ..*self };
+        let (mut mask, x, y) = clipped.isolated_crop(size, &pl, &buf, mo)?;
+        if mask.is_empty() {
+            return Some(tile);
+        }
+        let (dx, dy) = (x.checked_sub(rect.x0)?, y.checked_sub(rect.y0)?);
+        if dx.checked_add(mask.width)? > tile.width || dy.checked_add(mask.height)? > tile.height {
+            return None;
+        }
+        for q in &mut mask.data {
+            let mut p = fill;
+            apply_matte_pixel(&mut p, *q, kind);
+            *q = p;
+        }
+        tile.blend_from_at(&mask, dx, dy, layer.blend_mode, opacity, layer.id.0 as u32);
+        self.pipe.quantize(&mut tile);
+        Some(tile)
     }
 }

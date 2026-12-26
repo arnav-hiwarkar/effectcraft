@@ -1038,7 +1038,7 @@ impl<'a> Renderer<'a> {
         canvas
     }
 
-    fn output_as_drawn(&self) -> bool {
+    pub(crate) fn output_as_drawn(&self) -> bool {
         let out = self.output_pipe();
         self.depth == 0 && self.opts.roi.is_none() && self.pipe.from_blend().is_none() && out.output().is_none() && out.output_hdr().is_none()
     }

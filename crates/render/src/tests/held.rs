@@ -604,7 +604,8 @@ fn a_hidden_shutter_matte_damages_both_landings_even_at_an_odd_edge() {
             assert!(last != whole);
             let Damage::Rect(c) = r.damage(id, at(k - 1), at(k), &rects) else { panic!("missed matte damage at {k}") };
             assert!(c.x0 > 0 && c.x0 % 2 == 0 && c.x1 == whole.width && c.y0 > 0 && c.y1 < whole.height);
-            let part = r.comp_region(id, at(k), c);
+            let part = r.solid_matte_tile(id, at(k), c).expect("integer fill must take the tile path");
+            assert_eq!(r.comp_region(id, at(k), c), part);
             for to in [Pack::Straight, Pack::Premultiplied, Pack::Alpha, Pack::Over([0.2, 0.5, 0.7])] {
                 assert_eq!(r.comp_region_packed(id, at(k), c, to), part.packed(to));
             }
@@ -616,6 +617,18 @@ fn a_hidden_shutter_matte_damages_both_landings_even_at_an_odd_edge() {
         }
         assert_eq!(r.damage(id, at(3), at(4), &rects), Damage::Nothing);
         assert_eq!(r.damage(id, at(2), at(2), &rects), Damage::Nothing);
+        // A fractional fill edge must actually be sampled. Its old pixels
+        // still have to be erased if the fill itself leaves first.
+        let fill = &mut p.comp_mut(id).unwrap().layers[1];
+        fill.props.prop_mut("transform/position").unwrap().value = Value::Vec3([100.25, 50.5, 0.0]);
+        fill.out_point = at(2);
+        let shifted = Renderer::new(&p, &NoFootage, opts);
+        for k in 1..=2 {
+            let Damage::Rect(c) = shifted.damage(id, at(k - 1), at(k), &rects) else { panic!("lost fill edge") };
+            assert!(shifted.solid_matte_tile(id, at(k), c).is_none());
+            let full = shifted.comp_frame(id, at(k));
+            assert_eq!(shifted.comp_region(id, at(k), c), full.crop(i64::from(c.x0), i64::from(c.y0), c.x1 - c.x0, c.y1 - c.y0));
+        }
         // A blurred provider has no safe generic center key. Inversion
         // must not reuse the positive-support shortcut.
         p.comp_mut(id).unwrap().layers[1].track_matte.as_mut().unwrap().kind = MatteKind::AlphaInverted;

@@ -396,11 +396,17 @@ impl<'a> Renderer<'a> {
     /// The pixels of `rect` of `comp`'s frame at `t`, as [`Renderer::comp_frame`] renders them.
     /// For a rectangle [`Renderer::damage`] gave.
     pub fn comp_region(&self, comp: effectcraft_project::ItemId, t: Tick, rect: PxRect) -> Image {
+        if let Some(tile) = self.solid_matte_tile(comp, t, rect) {
+            return tile;
+        }
         Renderer { clip: Some(rect), ..*self }.comp_frame_cpu(comp, t)
     }
 
     /// The bytes of [`Self::comp_region`]'s image.
     pub fn comp_region_packed(&self, comp: effectcraft_project::ItemId, t: Tick, rect: PxRect, to: effectcraft_raster::Pack) -> Vec<u8> {
+        if let Some(tile) = self.solid_matte_tile(comp, t, rect) {
+            return tile.packed(to);
+        }
         Renderer { clip: Some(rect), ..*self }.comp_frame_cpu_packed(comp, t, to)
     }
 }
