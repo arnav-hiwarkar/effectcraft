@@ -1,6 +1,7 @@
 //! Compressed samples of fresh, closed groups in mux order. The movie loop
 //! owns codec eligibility, scheduling and the destination clock.
 
+use std::cmp::Reverse;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -45,7 +46,10 @@ struct Seed {
 /// Count *all* fresh packets, including unretained intros and gaps, to keep
 /// offsets in the planner's coordinate system.
 struct Dictionary {
-    sources: Vec<usize>,
+    // Fresh start and last destination. Packet slots stay stable even
+    // after their payloads have been released.
+    sources: Vec<(usize, u64)>,
+    retired: Option<usize>,
     keyint: usize,
     fresh: usize,
     remaining: usize,
@@ -113,12 +117,12 @@ fn closed_sample(packet: &Packet, ordinal: usize) -> bool {
 
 impl Dictionary {
     fn new(hits: &[Hit], keyint: usize, room: usize) -> Option<Self> {
-        if keyint == 0 || hits.is_empty() || hits.len().checked_mul(size_of::<usize>())? > room {
+        if keyint == 0 || hits.is_empty() || hits.len().checked_mul(size_of::<(usize, u64)>())? > room {
             return None;
         }
         let mut sources = Vec::new();
         sources.try_reserve_exact(hits.len()).ok()?;
-        let room = room.checked_sub(sources.capacity().checked_mul(size_of::<usize>())?)?;
+        let room = room.checked_sub(sources.capacity().checked_mul(size_of::<(usize, u64)>())?)?;
         for (i, hit) in hits.iter().enumerate() {
             // A hit at output index N must follow exactly N minus the
             // previously replayed pictures in fresh mux order.
@@ -129,10 +133,10 @@ impl Dictionary {
             {
                 return None;
             }
-            sources.push(hit.source);
+            sources.push((hit.source, hit.at));
         }
-        sources.sort_unstable();
-        sources.dedup();
+        sources.sort_unstable_by_key(|&(source, at)| (source, Reverse(at)));
+        sources.dedup_by_key(|entry| entry.0);
         let frames = sources.len().checked_mul(keyint)?;
         if frames.checked_mul(size_of::<Packet>())? > room {
             return None;
@@ -140,18 +144,40 @@ impl Dictionary {
         let mut packets = Vec::new();
         packets.try_reserve_exact(frames).ok()?;
         let remaining = room.checked_sub(packets.capacity().checked_mul(size_of::<Packet>())?)?;
-        Some(Self { sources, keyint, fresh: 0, remaining, packets })
+        Some(Self { sources, retired: None, keyint, fresh: 0, remaining, packets })
     }
 
-    fn group(&self, hit: &Hit) -> Option<&[Packet]> {
+    // The caller borrows the group until muxing finishes. Only the next
+    // mutable access can return those payload bytes to the dictionary.
+    fn release(&mut self) -> Option<()> {
+        if let Some(start) = self.retired.take() {
+            for packet in self.packets.get_mut(start..start.checked_add(self.keyint)?)? {
+                self.remaining = self.remaining.checked_add(packet.data.capacity())?;
+                packet.data = Vec::new();
+            }
+        }
+        Some(())
+    }
+
+    fn group(&mut self, hit: &Hit) -> Option<&[Packet]> {
+        self.release()?;
         if self.fresh != hit.captured {
             return None;
         }
-        let start = self.sources.binary_search(&hit.source).ok()?.checked_mul(self.keyint)?;
-        self.packets.get(start..start.checked_add(self.keyint)?)
+        let slot = self.sources.binary_search_by_key(&hit.source, |s| s.0).ok()?;
+        let start = slot.checked_mul(self.keyint)?;
+        let group = self.packets.get(start..start.checked_add(self.keyint)?)?;
+        if group.iter().any(|p| p.data.is_empty()) {
+            return None;
+        }
+        if self.sources[slot].1 == hit.at {
+            self.retired = Some(start);
+        }
+        Some(group)
     }
 
     fn append(&mut self, packets: &[Packet], expected: usize) -> Option<()> {
+        self.release()?;
         if packets.len() > expected.checked_sub(self.fresh)? {
             return None;
         }
@@ -162,7 +188,7 @@ impl Dictionary {
             }
             let source = self.fresh - ordinal;
             self.fresh += 1;
-            if self.sources.binary_search(&source).is_err() {
+            if self.sources.binary_search_by_key(&source, |s| s.0).is_err() {
                 continue;
             }
             if packet.data.len() > self.remaining {
@@ -182,17 +208,38 @@ impl Dictionary {
 mod tests {
     use super::*;
 
+    // Original synthetic length-prefixed slice headers, used only at the
+    // dictionary boundary. The encoder test below checks actual packets.
+    fn idr(byte: u8, size: usize) -> Packet {
+        let mut data = vec![byte; size];
+        data[..4].copy_from_slice(&((size - 4) as u32).to_be_bytes());
+        data[4..7].copy_from_slice(&[40, 1, 0b10101100]);
+        Packet { data, key: true, cto: 0 }
+    }
+
+    #[test]
+    fn disjoint_loops_share_payload_room_only_after_the_final_borrow() {
+        let hits = [Hit { at: 1, source: 0, captured: 1 }, Hit { at: 3, source: 1, captured: 2 }, Hit { at: 4, source: 0, captured: 2 }];
+        for again in [false, true] {
+            let mut dict = Dictionary::new(&hits[..if again { 3 } else { 2 }], 1, 1024).unwrap();
+            dict.append(&[idr(b'A', 640)], 1).unwrap();
+            assert_eq!(dict.group(&hits[0]).unwrap()[0].data[7], b'A');
+            let second = dict.append(&[idr(b'B', 640)], 2);
+            if again {
+                // A is still due after the next hit. Refuse instead of evicting it.
+                assert!(second.is_none());
+            } else {
+                second.unwrap();
+                assert_eq!(dict.group(&hits[1]).unwrap()[0].data[7], b'B');
+            }
+        }
+    }
+
     #[test]
     fn a_large_intro_and_gap_do_not_displace_later_replayed_groups() {
         // Fresh X A, replay A, fresh Y B, replay B A. Only A and B fit.
         let hits = [Hit { at: 2, source: 1, captured: 2 }, Hit { at: 5, source: 3, captured: 4 }, Hit { at: 6, source: 1, captured: 4 }];
         let mut dict = Dictionary::new(&hits, 1, 1024).unwrap();
-        let idr = |byte, size: usize| {
-            let mut data = vec![byte; size];
-            data[..4].copy_from_slice(&((size - 4) as u32).to_be_bytes());
-            data[4..7].copy_from_slice(&[40, 1, 0b10101100]);
-            Packet { data, key: true, cto: 0 }
-        };
         dict.append(&[idr(b'X', 2048)], 2).unwrap();
         assert!(dict.group(&hits[0]).is_none());
         dict.append(&[idr(b'A', 8)], 2).unwrap();
