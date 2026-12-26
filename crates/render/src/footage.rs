@@ -37,6 +37,12 @@ pub enum RenderRead {
 
 /// Supplies decoded footage frames (implemented by the media layer).
 pub trait FootageSource: Send + Sync {
+    /// Confirm both the exact current movie contents and the original, unmodified
+    /// interpretation of those bytes. Sources that cannot establish both decline.
+    fn matches_movie(&self, _item: ItemId, _footage: &Footage, _movie: &Arc<[u8]>) -> bool {
+        false
+    }
+
     /// The frame of `item` at source time `t`, straight from the file (any size).
     fn frame(&self, item: ItemId, footage: &Footage, t: Tick) -> Option<Arc<Image>>;
     /// [`FootageSource::frame`] for a render that shows it at `width` × `height`, at most half its
