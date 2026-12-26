@@ -56,6 +56,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 mod project_lock;
 mod template;
@@ -77,6 +78,9 @@ macro_rules! note {
         let _ = writeln!(std::io::stderr(), $($t)*);
     }};
 }
+
+#[cfg(unix)]
+mod warm;
 
 /// Why stdout stopped taking output, once it has.
 static STDOUT_FAILED: std::sync::OnceLock<std::io::ErrorKind> = std::sync::OnceLock::new();
@@ -376,6 +380,18 @@ fn main() {
     if raw.is_empty() || raw.iter().any(|a| a == "-h" || a == "--help") {
         say!("{USAGE}");
         std::process::exit(if raw.is_empty() { 2 } else { 0 });
+    }
+    #[cfg(unix)]
+    if let Some(result) = warm::dispatch(&raw) {
+        match result {
+            Ok(()) if !stdout_broken() => return,
+            Ok(()) => std::process::exit(1),
+            Err(Failure::Usage(e)) => fail_usage(&e),
+            Err(Failure::Error(e)) => {
+                note!("effectcraft-cli render: {}", diagnostic(e, true));
+                std::process::exit(1);
+            }
+        }
     }
     let mut args = match Args::parse(raw) {
         Ok(a) => a,
@@ -1115,6 +1131,16 @@ fn video_helpers(args: &Args, s: &mut Session) -> Result<(), Failure> {
 /// `render`: queue `--comp` (or the active comp) with the given settings unless `--queue`, then
 /// render the queue with a progress line on stderr. Fails if any item fails.
 fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
+    let receipt = render_job(args, None)?;
+    if json_out {
+        emit(&receipt, true);
+    }
+    Ok(())
+}
+
+/// Return only after drain and final queue status. A private worker also observes
+/// its parent's pipe closing while the normal render loop owns the session.
+fn render_job(args: &Args, disconnected: Option<&AtomicBool>) -> Result<Value, Failure> {
     use effectcraft_engine::project::render_queue::{OutputFormat, RenderStatus};
     let progress = piped_progress(args);
     if args.opt("--bridge").is_some() {
@@ -1211,6 +1237,10 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
             let _ = s.execute("renderQueue.setRender", json!({"index": k + 1, "render": false}));
         }
         let r = s.execute("renderQueue.add", p).map_err(err)?;
+        #[cfg(unix)]
+        if let Some(stop) = disconnected {
+            warm::admit(&s, stop)?;
+        }
         let description = format!(
             "{} → {} ({}×{}, {} frames, {})",
             r["compName"].as_str().unwrap_or("?"),
@@ -1230,7 +1260,7 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
     let attempted: std::collections::HashSet<u64> = s.project.render_queue.iter().filter(|i| i.is_queued()).map(|i| i.id).collect();
     let started = std::time::Instant::now();
     s.execute("renderQueue.render", json!({"wait": false, "allowMissing": args.flag("--allow-missing")})).map_err(err)?;
-    let total = wait_for_render(&mut s, &attempted, progress, started);
+    let total = wait_for_render(&mut s, &attempted, progress, started, disconnected);
     if let Some(cache) = &s.disk_cache {
         // (what is still queued would be lost with the process)
         cache.flush();
@@ -1261,10 +1291,7 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
     if let Some(total) = total {
         note!("progress {total} {total} {:.1} 0.0", started.elapsed().as_secs_f64());
     }
-    if json_out {
-        emit(&json!({"rendered": results}), true);
-    }
-    Ok(())
+    Ok(json!({"rendered": results}))
 }
 
 fn output_frames(s: &Session, item: &effectcraft_engine::project::render_queue::RenderQueueItem) -> Option<u64> {
@@ -1292,7 +1319,13 @@ fn queue_remaining(p: &effectcraft_engine::JobState, total: u64) -> Option<f64> 
 
 /// Poll the queue and return the count for a final piped update. The caller
 /// emits that update only after checking all item outcomes.
-fn wait_for_render(s: &mut Session, attempted: &std::collections::HashSet<u64>, lines: bool, started: std::time::Instant) -> Option<u64> {
+fn wait_for_render(
+    s: &mut Session,
+    attempted: &std::collections::HashSet<u64>,
+    lines: bool,
+    started: std::time::Instant,
+    disconnected: Option<&AtomicBool>,
+) -> Option<u64> {
     let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
     // `--progress`: one line per update for a program reading stderr (a terminal gets the live line).
     let mut total = 0u64;
@@ -1306,6 +1339,9 @@ fn wait_for_render(s: &mut Session, attempted: &std::collections::HashSet<u64>, 
     let (mut last_line, mut last_done) = (std::time::Instant::now(), None);
     while let Some(job) = s.render_job.as_ref().filter(|job| !job.is_finished()) {
         job.wait_until_poll(std::time::Duration::from_millis(100));
+        if disconnected.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+            s.stop_render();
+        }
         if lines
             && last_line.elapsed() >= std::time::Duration::from_millis(250)
             && let Some(p) = s.render_progress()
