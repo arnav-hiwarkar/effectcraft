@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use effectcraft_project::render_queue::{Channels, EffectsMode, FieldRender, FrameSample, RenderQuality};
-use effectcraft_project::{AutoOrient, BitDepth, Comp, FrameBlend, GroupKind, ItemKind, Layer, LayerSource, Property, Quality, Renderer, Sampling, Value};
+use effectcraft_project::{AutoOrient, BitDepth, Comp, FrameBlend, GroupKind, ItemKind, Layer, LayerSource, PropGroup, Property, Quality, Renderer, Sampling, Value};
 use effectcraft_raster::{Image, WarpOpts, warp::Warp};
 use effectcraft_render::{
     EvalCtx,
@@ -145,14 +145,11 @@ impl<'a> Certifier<'a> {
     pub fn new(job: &'a Job<'_>, reference: u64, valid_frames: Range<u64>) -> Option<Self> {
         let count = valid_frames.end.checked_sub(valid_frames.start)?;
         let comp = job.project.comp(job.comp)?;
-        if !(1..=MAX_FRAMES).contains(&count) || !eligible(job, comp) {
+        if !(1..=MAX_FRAMES).contains(&count) {
             return None;
         }
-        let plan = ExportPlan::compile(job).ok()?;
+        let plan = native_plan(job, comp)?;
         let size = (comp.width, comp.height);
-        if plan.requested_size() != size || plan.coded_size() != size || plan.render_depth() != BitDepth::Bpc8 {
-            return None;
-        }
         let canvas = PxRect { x0: 0, y0: 0, x1: size.0, y1: size.1 };
         let mut hash = Hash128::default();
         hash.write(b"opaque-canvas-v1");
@@ -331,6 +328,161 @@ fn eligible(job: &Job<'_>, comp: &Comp) -> bool {
         && (1..=MAX_LAYERS).contains(&comp.layers.len())
 }
 
+fn native_plan<'a>(job: &'a Job<'_>, comp: &Comp) -> Option<ExportPlan<'a>> {
+    if !eligible(job, comp) {
+        return None;
+    }
+    let plan = ExportPlan::compile(job).ok()?;
+    let size = (comp.width, comp.height);
+    (plan.requested_size() == size && plan.coded_size() == size && plan.render_depth() == BitDepth::Bpc8).then_some(plan)
+}
+
+/// A slot names one complete picture, never a coded sample. When supplied, the
+/// preceding movie picture occupies slot zero and needs no draw. GOP calls
+/// supply no predecessor and can request sparse indices in any order.
+pub(crate) struct ExactBatch {
+    pub draw: Vec<u64>,
+    pub slots: Vec<usize>,
+}
+
+impl ExactBatch {
+    pub fn new(job: &Job<'_>, previous: Option<u64>, frames: &[u64]) -> Option<Self> {
+        let comp = job.project.comp(job.comp)?;
+        if frames.is_empty() || frames.len() > MAX_FRAMES as usize || !job.output.format.is_movie() {
+            return None;
+        }
+        let plan = native_plan(job, comp)?;
+        let mut inputs = Vec::new();
+        inputs.try_reserve_exact(comp.layers.len()).ok()?;
+        for (i, layer) in comp.layers.iter().enumerate() {
+            if cancelled(job.options.stop) || comp.layers.iter().take(i).any(|l| l.id == layer.id) || !independent(layer) || !plain_properties(layer, true) {
+                return None;
+            }
+            match layer.source {
+                LayerSource::Solid { item } => {
+                    let source = job.project.item(item)?;
+                    let ItemKind::Solid(s) = &source.kind else { return None };
+                    if source.proxy.is_some() || s.width == 0 || s.height == 0 || s.pixel_aspect != 1.0 || !s.color.iter().all(|v| (0.0..=1.0).contains(v)) {
+                        return None;
+                    }
+                }
+                LayerSource::Shape if fixed_shape(layer.props.sub("contents")?, 8, &mut 256) => {}
+                _ => return None,
+            }
+            // The same flat, history-free colour kernels as the tile proof.
+            // Only the last Tint control may vary. The hash is never compared.
+            let tint = pointwise_stack(layer, &mut Hash128::default())?;
+            let tr = layer.transform()?;
+            inputs.push((layer, tr.get("position")?, tr.get("opacity")?, tint));
+        }
+
+        // Refine the sample equivalence classes one layer at a time. Keep only
+        // the current layer's values and the previous class for each sample.
+        let mut times = Vec::new();
+        times.try_reserve_exact(frames.len() + 1).ok()?;
+        for index in previous.into_iter().chain(frames.iter().copied()) {
+            let FrameSample::Progressive(t) = plan.sample(index)? else { return None };
+            if t < Tick::ZERO || t >= comp.duration {
+                return None;
+            }
+            times.push(t);
+        }
+        let mut slots = vec![0; times.len()];
+        let mut distinct = Vec::with_capacity(times.len());
+        for (layer, position, opacity, tint) in inputs {
+            distinct.clear();
+            for (&t, slot) in times.iter().zip(&mut slots) {
+                if cancelled(job.options.stop) {
+                    return None;
+                }
+                let sample = if layer.is_active_at(t) {
+                    t.0.checked_sub(layer.start_time.0)?;
+                    let ctx = EvalCtx::new(job.project, job.comp, comp, t);
+                    let Value::Vec3(p) = ctx.value(layer, position) else { return None };
+                    if !p.iter().all(|v| v.is_finite()) {
+                        return None;
+                    }
+                    let percent = |prop| match ctx.value(layer, prop) {
+                        Value::Scalar(v) if (0.0..=100.0).contains(&v) => Some(v.to_bits()),
+                        _ => None,
+                    };
+                    let amount = match tint {
+                        Some(prop) => percent(prop)?,
+                        None => 0,
+                    };
+                    Some((p.map(f64::to_bits), percent(opacity)?, amount))
+                } else {
+                    None
+                };
+                let input = (*slot, sample);
+                *slot = match distinct.iter().position(|other| *other == input) {
+                    Some(i) => i,
+                    None => {
+                        distinct.push(input);
+                        distinct.len() - 1
+                    }
+                };
+            }
+        }
+        let base = usize::from(previous.is_some());
+        if previous.is_some() {
+            slots.remove(0);
+        }
+        let mut draw = Vec::with_capacity(distinct.len().checked_sub(base)?);
+        for (&slot, &index) in slots.iter().zip(frames) {
+            if slot == base + draw.len() {
+                draw.push(index);
+            }
+        }
+        Some(Self { draw, slots })
+    }
+}
+
+/// Allow only known geometric primitives and paints. A negative list of
+/// animated properties would miss Wiggle Paths and Wiggle Transform.
+fn fixed_shape(group: &PropGroup, depth: usize, remaining: &mut usize) -> bool {
+    if depth == 0 || group.children.len() > *remaining || !matches!(group.kind, GroupKind::Plain | GroupKind::Indexed) {
+        return false;
+    }
+    *remaining -= group.children.len();
+    group.children.iter().all(|node| match node {
+        effectcraft_project::Node::Prop(p) => {
+            p.expr.is_none()
+                && !p.is_animated()
+                && !matches!(p.value, Value::Layer(_) | Value::Text(_) | Value::Str(_))
+                && (p.match_id != "blend" || matches!(p.value, Value::Enum(0)))
+        }
+        effectcraft_project::Node::Group(g) => {
+            matches!(
+                g.match_id.as_str(),
+                "contents" | "group" | "transform" | "rect" | "ellipse" | "star" | "path" | "fill" | "stroke" | "dashes" | "taper" | "wave"
+            ) && fixed_shape(g, depth - 1, remaining)
+        }
+    })
+}
+
+fn independent(layer: &Layer) -> bool {
+    let sw = &layer.switches;
+    layer.has_video()
+        && !sw.solo
+        && !sw.guide
+        && !sw.collapse
+        && !sw.adjustment
+        && !sw.motion_blur
+        && sw.frame_blend == FrameBlend::Off
+        && sw.quality == Quality::Best
+        && sw.sampling == Sampling::Bilinear
+        && !layer.is_3d()
+        && layer.parent.is_none()
+        && layer.track_matte.is_none()
+        && layer.auto_orient == AutoOrient::Off
+        && layer.blend_mode == WarpOpts::default().mode
+        && !layer.preserve_transparency
+        && !layer.environment
+        && !layer.environment_background
+        && layer.stretch == 100.0
+}
+
 struct Source<'a> {
     layer: &'a Layer,
     size: (u32, u32),
@@ -342,7 +494,6 @@ impl<'a> Source<'a> {
         let LayerSource::Solid { item } = layer.source else { return None };
         let source = job.project.item(item)?;
         let ItemKind::Solid(solid) = &source.kind else { return None };
-        let sw = &layer.switches;
         if source.proxy.is_some()
             || solid.pixel_aspect != 1.0
             || solid.width == 0
@@ -350,25 +501,8 @@ impl<'a> Source<'a> {
             // Stay below the renderer's solid_size downscaling threshold.
             || u64::from(solid.width) * u64::from(solid.height) > 16_000_000
             || !solid.color.iter().all(|c| c.to_bits() <= 1.0_f32.to_bits())
-            || !layer.has_video()
-            || sw.solo
-            || sw.guide
-            || sw.collapse
-            || sw.adjustment
-            || sw.motion_blur
-            || sw.frame_blend != FrameBlend::Off
-            || sw.quality != Quality::Best
-            || sw.sampling != Sampling::Bilinear
-            || layer.is_3d()
-            || layer.parent.is_some()
-            || layer.track_matte.is_some()
-            || layer.auto_orient != AutoOrient::Off
-            || layer.blend_mode != WarpOpts::default().mode
-            || layer.preserve_transparency
-            || layer.environment
-            || layer.environment_background
-            || layer.stretch != 100.0
-            || !plain_properties(layer)
+            || !independent(layer)
+            || !plain_properties(layer, false)
         {
             return None;
         }
@@ -435,9 +569,10 @@ fn keys(p: &Property, valid: impl Fn(&Value) -> bool) -> bool {
         })
 }
 
-fn plain_properties(layer: &Layer) -> bool {
+fn plain_properties(layer: &Layer, sample_opacity: bool) -> bool {
     let root = &layer.props;
-    if !matches!(root.kind, GroupKind::Plain) || root.children.len() != 4 {
+    let shape = matches!(layer.source, LayerSource::Shape);
+    if !matches!(root.kind, GroupKind::Plain) || root.children.len() != 4 + usize::from(shape) {
         return false;
     }
     // Require all four groups exactly once. No styles, remap, masks,
@@ -460,6 +595,9 @@ fn plain_properties(layer: &Layer) -> bool {
         }
         if p.match_id == "position" {
             return keys(p, |v| matches!(v, Value::Vec3(x) if x.iter().all(|c| c.is_finite())));
+        }
+        if sample_opacity && p.match_id == "opacity" {
+            return keys(p, |v| matches!(v, Value::Scalar(x) if (0.0..=100.0).contains(x)));
         }
         !p.is_animated()
             && match (p.match_id.as_str(), &p.value) {
@@ -529,9 +667,62 @@ fn pointwise_stack<'a>(layer: &'a Layer, hash: &mut Hash128) -> Option<Option<&'
 mod tests {
     use super::*;
     use effectcraft_color::Label;
-    use effectcraft_project::render_queue::{OutputModule, RenderSettings};
+    use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
     use effectcraft_project::{Keyframe, Project, Solid, build};
     use effectcraft_time::FrameRate;
+
+    #[test]
+    fn exact_batch_checks_every_layer_even_when_trimmed_and_rejects_untracked_reads() {
+        let rate = FrameRate::FPS_25;
+        let mut project = Project::default();
+        let mut comp = Comp::new(16, 8, rate, Tick::from_seconds_f64(1.0));
+        let solid = Solid { color: [1.0, 0.0, 0.0], width: 16, height: 8, pixel_aspect: 1.0 };
+        let item = project.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
+        let mut pulse = build::layer(&mut project, &comp, "Pulse", LayerSource::Solid { item }, (16, 8), None);
+        pulse.in_point = rate.tick_of(4);
+        pulse.out_point = rate.tick_of(5);
+        comp.layers.push(pulse);
+        let shape = build::layer(&mut project, &comp, "Artwork", LayerSource::Shape, (16, 8), None);
+        comp.layers.push(shape);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let cache = effectcraft_render::LayerCache::new(1024);
+        let plan = |project: &Project, fields, shared| {
+            let job = Job {
+                project,
+                comp: id,
+                settings: &RenderSettings { field_render: fields, ..Default::default() },
+                output: &OutputModule::for_format(OutputFormat::H264),
+                path: "out.mp4",
+                expr: None,
+                footage: &effectcraft_render::NoFootage,
+                accel: None,
+                nested_switches: true,
+                sink: None,
+                options: crate::JobOptions {
+                    strict_footage: true,
+                    caches: if shared { Some(crate::JobCaches { cpu: &cache, gpu: &cache }) } else { None },
+                    ..Default::default()
+                },
+            };
+            ExactBatch::new(&job, None, &[0, 4, 8])
+        };
+        let batch = plan(&project, FieldRender::Off, false).unwrap();
+        assert_eq!(batch.slots[0], batch.slots[2]);
+        assert_ne!(batch.slots[0], batch.slots[1], "the second layer cannot merge classes split by the first");
+        assert!(plan(&project, FieldRender::UpperFirst, false).is_none());
+        assert!(plan(&project, FieldRender::Off, true).is_none());
+        project.comp_mut(id).unwrap().layers[0].switches.motion_blur = true;
+        assert!(plan(&project, FieldRender::Off, false).is_none());
+        project.comp_mut(id).unwrap().layers[0].switches.motion_blur = false;
+        project.comp_mut(id).unwrap().layers[1].props.prop_mut("transform/opacity").unwrap().expr =
+            Some(effectcraft_project::Expression { text: "time < 0.1 ? 100 : 0".into(), enabled: true });
+        assert!(plan(&project, FieldRender::Off, false).is_none(), "an expression is not a static value");
+        project.comp_mut(id).unwrap().layers[1].props.prop_mut("transform/opacity").unwrap().expr = None;
+        let wiggle = build::shape_simple_op(&mut build::Ids(&mut project.next_id), "wiggle").unwrap();
+        let group = build::shape_group(&mut build::Ids(&mut project.next_id), "Nested", vec![wiggle]);
+        project.comp_mut(id).unwrap().layers[1].props.sub_mut("contents").unwrap().children.push(group.into());
+        assert!(plan(&project, FieldRender::Off, false).is_none(), "unkeyed clock read");
+    }
 
     #[test]
     fn inactive_layers_still_veto_holds_and_changed_tint_cannot_authorize_one() {
