@@ -152,6 +152,9 @@ impl crate::Gpu {
 }
 
 #[cfg(test)]
+mod resize;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::yuv::{start_for, start_image, tests::noise};
