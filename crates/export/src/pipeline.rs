@@ -13,6 +13,7 @@ use effectcraft_raster::yuv::{Codes420, Frame420, Yuv420};
 use effectcraft_raster::{Image, Pack};
 use effectcraft_render::cache::{Damage, DrawnRects};
 use effectcraft_render::color::PxRect;
+use effectcraft_render::packed::{PackedFrame, Request, RgbaMode, Sink};
 use effectcraft_render::{Backend, LayerCache, Pending420, RenderOpts, Renderer};
 use effectcraft_time::Tick;
 use web_time::Instant;
@@ -319,13 +320,13 @@ struct Last<T> {
     picture: Arc<T>,
 }
 
-/// A frame whose planes the accelerator was asked for ([`Cx::record_yuv420`]).
+/// A frame whose planes the accelerator was asked for ([`Cx::record_packed`]).
 struct Recorded<'a> {
     at: Instant,
     /// Time spent recording it.
     took: std::time::Duration,
     /// `None`: declined.
-    planes: Option<Pending420<'a>>,
+    planes: Option<Pending420<'a, PackedFrame>>,
 }
 
 impl<T> Held<T> {
@@ -1260,32 +1261,38 @@ impl<'a> Cx<'a> {
             && om.crop.edges(w, h, scale) == (0, 0, 0, 0)
     }
 
-    /// Start output frame `i` as the encoder's 4:2:0 planes at `size`, rendered and converted by
-    /// the accelerator ([`effectcraft_render::Accelerator::comp_frame_yuv420`]). `None`: render it
+    /// Start output frame `i` as the encoder's packed pixels at `size`, rendered and converted by
+    /// the accelerator ([`effectcraft_render::Accelerator::comp_frame_packed`]). `None`: render it
     /// with [`Cx::frame`].
-    fn start_yuv420(&self, comp: &Comp, i: u64, size: (u32, u32), to: Yuv420, on: crate::JobRenderer) -> Option<Pending420<'_>> {
+    fn start_packed(&self, comp: &Comp, i: u64, size: (u32, u32), to: Request, on: crate::JobRenderer) -> Option<Pending420<'_, PackedFrame>> {
         let FrameSample::Progressive(t) = self.job.settings.sample(comp, i) else { return None };
         if !self.takes_planes(comp, size) {
             return None;
         }
-        // Above 8 bpc the colour is dithered on its way to 8 bits, as in `Cx::pixels` (#2022). The
-        // project's depth already includes Render Settings ▸ Color Depth.
-        let to = Yuv420 { dither: self.project.settings.bit_depth != BitDepth::Bpc8, ..to };
         let r = self.renderer_on(on);
-        r.active_accel()?.comp_frame_yuv420(&r, self.job.comp, t, comp.background, to)
+        r.active_accel()?.comp_frame_packed(&r, self.job.comp, t, comp.background, to)
     }
 
-    /// [`Cx::start_yuv420`], timed.
-    fn record_yuv420(&self, comp: &Comp, i: u64, size: (u32, u32), to: Yuv420, on: crate::JobRenderer) -> Recorded<'_> {
+    /// [`Cx::start_packed`], timed.
+    fn record_packed(&self, comp: &Comp, i: u64, size: (u32, u32), to: Request, on: crate::JobRenderer) -> Recorded<'_> {
         let at = Instant::now();
-        let planes = self.start_yuv420(comp, i, size, to, on);
+        let planes = self.start_packed(comp, i, size, to, on);
         Recorded { at, took: at.elapsed(), planes }
     }
 
-    /// Wait for the planes [`Cx::record_yuv420`] started.
-    fn finish_yuv420(&self, i: u64, (w, h): (u32, u32), to: Yuv420, frame: Recorded) -> Option<Frame420> {
+    /// Wait for the planes [`Cx::record_packed`] started.
+    fn finish_packed(&self, i: u64, (w, h): (u32, u32), to: Request, frame: Recorded) -> Option<Pixels> {
         let waiting = Instant::now();
-        let planes = frame.planes?.finish().filter(|p| p.fits(w, h) && matches!(p, Frame420::Bits10(_)) == (to.codes == Codes420::Ten))?;
+        let planes = match (to.sink, frame.planes?.finish()?) {
+            (Sink::I420(codes), PackedFrame::I420(p)) if p.fits(w, h) && matches!(p, Frame420::Bits10(_)) == (codes == Codes420::Ten) => {
+                Pixels::Yuv420(Yuv420 { codes, dither: to.dither }, p)
+            }
+            (Sink::Vp9Alpha { .. }, PackedFrame::Vp9Alpha { colour, alpha }) if colour.fits(w, h) && alpha.len() == colour.y.len() => {
+                Pixels::Vp9Alpha(colour, alpha)
+            }
+            (Sink::Rgba8(_), PackedFrame::Rgba8(px)) if (w as usize).checked_mul(h as usize)?.checked_mul(4)? == px.len() => Pixels::Rgba(px),
+            _ => return None,
+        };
         // A frame rendered off `passes::comp_frame` ends here; on a `None` the fallback renders and ends it.
         if let Some(a) = self.job.accel {
             a.frame_end();
@@ -1299,31 +1306,31 @@ impl<'a> Cx<'a> {
         Some(planes)
     }
 
-    /// Output frames `ks` as an encoder's 4:2:0 planes: the accelerator's ([`Cx::start_yuv420`])
+    /// Output frames `ks` as an encoder's packed pixels: the accelerator's ([`Cx::start_packed`])
     /// where it can, otherwise `fallback` of the frame rendered as usual. `fallback` (the
-    /// conversion to 4:2:0) runs as part of rendering the frame, so no more than the frames being
+    /// conversion to encoder pixels) runs as part of rendering the frame, so no more than the frames being
     /// rendered are held as RGBA, and a job that measures its compositor ([`Cx::probe`]) times the
     /// CPU's frames with their conversion, as the accelerator's planes already include theirs
     /// (#3725).
-    pub(crate) fn yuv420_frames<T: Send>(
+    fn packed_frames<T: Send>(
         &self,
         comp: &Comp,
         ks: Vec<u64>,
         size: (u32, u32),
-        to: Yuv420,
-        planes: impl Fn(Frame420) -> T + Sync + Send,
+        to: Request,
+        planes: impl Fn(Pixels) -> T + Sync + Send,
         fallback: impl Fn(u64, Image) -> T + Sync + Send,
     ) -> Vec<T> {
         // As in `frames`: once the GPU has stopped for good, the rest render in parallel.
         let t = Instant::now();
         self.draw_nested(comp, &ks);
         if self.takes_planes(comp, size) {
-            let slots = self.job.accel.map_or(0, |a| a.yuv420_slots(size.0, size.1, to, u64::MAX));
+            let slots = self.job.accel.map_or(0, |a| a.packed_slots(size.0, size.1, to, u64::MAX));
             self.plane_slots.store(if slots == 0 { usize::MAX } else { slots }, std::sync::atomic::Ordering::Relaxed);
         }
         let out = self.render_frames_by(
             ks,
-            |k, on| match self.finish_yuv420(k, size, to, self.record_yuv420(comp, k, size, to, on)) {
+            |k, on| match self.finish_packed(k, size, to, self.record_packed(comp, k, size, to, on)) {
                 Some(p) => planes(p),
                 None => fallback(k, self.frame_on(comp, k, on)),
             },
@@ -1359,10 +1366,10 @@ impl<'a> Cx<'a> {
 
     /// Fill before returning the oldest frame. The producer never needs an acknowledgement
     /// from the encoder to finish a map. Dropping the iterator cancels outstanding maps.
-    fn queued_planes<'s>(&'s self, comp: &'s Comp, mut rest: &'s [u64], size: (u32, u32), to: Yuv420) -> impl Iterator<Item = (u64, Option<Frame420>)> + 's {
+    fn queued_planes<'s>(&'s self, comp: &'s Comp, mut rest: &'s [u64], size: (u32, u32), to: Request) -> impl Iterator<Item = (u64, Option<Pixels>)> + 's {
         let (depth, workers) = self.plane_window(size, to);
         let mut pending = std::collections::VecDeque::with_capacity(depth);
-        let submit = move |&k: &u64| (k, self.record_yuv420(comp, k, size, to, crate::JobRenderer::Gpu));
+        let submit = move |&k: &u64| (k, self.record_packed(comp, k, size, to, crate::JobRenderer::Gpu));
         std::iter::from_fn(move || {
             while !rest.is_empty() && self.job.accel.is_some_and(|a| a.available()) {
                 let slow = self.slow_planes.load(std::sync::atomic::Ordering::Relaxed);
@@ -1380,23 +1387,23 @@ impl<'a> Cx<'a> {
                 rest = tail;
             }
             let (k, frame) = pending.pop_front()?;
-            Some((k, self.finish_yuv420(k, size, to, frame)))
+            Some((k, self.finish_packed(k, size, to, frame)))
         })
     }
 
     /// Pending packed frames and simultaneous compositor recordings. Reserve space for
     /// cache growth and all pairs, even if the allocator sampled a peak between packs.
     /// Without an allocator report use at most double buffering.
-    fn plane_window(&self, (w, h): (u32, u32), to: Yuv420) -> (usize, usize) {
+    fn plane_window(&self, (w, h): (u32, u32), to: Request) -> (usize, usize) {
         let Some(accel) = self.job.accel else { return (1, 1) };
         let caps = self.inflight();
         let memory = accel.frame_memory();
         let room = memory.map_or(u64::MAX, |m| if m.frame >= m.budget { 0 } else { m.budget.saturating_sub(m.peak).saturating_sub(m.reserve) });
         let max = if memory.is_some() { GPU_INFLIGHT_MAX } else { 2 };
-        let depth = accel.yuv420_slots(w, h, to, room).min(max).min(caps.cpu.unwrap_or(max)).max(1);
+        let depth = accel.packed_slots(w, h, to, room).min(max).min(caps.cpu.unwrap_or(max)).max(1);
         // Leave one slot submitted while parallel workers record the next group. Count
         // their additional working textures against the same room as the ring.
-        let parallel = memory.is_some_and(|m| accel.yuv420_slots(w, h, to, room.saturating_sub(m.frame)) >= depth);
+        let parallel = memory.is_some_and(|m| accel.packed_slots(w, h, to, room.saturating_sub(m.frame)) >= depth);
         let workers = if parallel && depth > 2 && caps.gpu.is_some_and(|n| n > 1) { 2 } else { 1 };
         (depth, workers)
     }
@@ -1434,7 +1441,7 @@ impl<'a> Cx<'a> {
             .map(|l| l.picture.clone());
         let draw: Vec<_> = runs.iter().skip(usize::from(continued.is_some())).filter_map(|(_, run)| run.first().copied()).collect();
         self.draw_nested(comp, &draw);
-        let mut queue = self.queued_planes(comp, &draw, (w, h), to);
+        let mut queue = self.queued_planes(comp, &draw, (w, h), self.pack_request(Sink::I420(to.codes)));
         self.add_time(Stage::Render, t);
         for (key, run) in runs {
             if self.job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
@@ -1446,7 +1453,7 @@ impl<'a> Cx<'a> {
             } else {
                 self.timed(Stage::Render, || {
                     let frame = match queue.next() {
-                        Some((_, Some(p))) => Pixels::Yuv420(to, p),
+                        Some((_, Some(p))) => p,
                         _ => Pixels::of(self.pixels(&self.frame_on(comp, first, on), comp, Channels::Rgb, w, h), w, h, Some(to)),
                     };
                     Arc::new(frame)
@@ -1476,14 +1483,35 @@ impl<'a> Cx<'a> {
     ) -> Vec<Arc<Pixels>> {
         let make = |_: u64, px: Vec<u8>| Pixels::of(px, w, h, yuv);
         let render = |k: u64, img: Image| make(k, self.pixels(&img, comp, channels, w, h));
-        self.shared(comp, ks, held, (channels, w, h), make, async |ks| match yuv {
-            // Frames the accelerator can convert itself come back as planes (12 MB, 25 at 10 bits,
-            // instead of 133 MB of RGBA f32 read back at 4K); everything else renders and converts.
-            // Deferred readbacks (a browser worker) keep their pass-based path: no blocking there.
-            Some(to) if channels == Channels::Rgb && !self.deferred() => self.yuv420_frames(comp, ks, (w, h), to, |p| Pixels::Yuv420(to, p), render),
+        let mode = self.rgba_mode(channels);
+        let sink = match (yuv, channels, self.job.output.format) {
+            (Some(to), Channels::Rgb, _) => Some(Sink::I420(to.codes)),
+            (None, Channels::Rgba, OutputFormat::WebM) if self.job.output.webm_codec == effectcraft_project::render_queue::WebmVideoCodec::Vp9 => {
+                Some(Sink::Vp9Alpha { premultiplied: mode == RgbaMode::Premultiplied })
+            }
+            (None, _, OutputFormat::Uncompressed | OutputFormat::ProRes) => Some(Sink::Rgba8(mode)),
+            _ => None,
+        };
+        self.shared(comp, ks, held, (channels, w, h), make, async |ks| match sink {
+            // Deferred readbacks keep their pass-based path. A declined pack uses
+            // the ordinary frame and the exact same CPU conversion as before.
+            Some(sink) if !self.deferred() => self.packed_frames(comp, ks, (w, h), self.pack_request(sink), |p| p, render),
             _ => self.frames(comp, ks, render).await,
         })
         .await
+    }
+
+    fn pack_request(&self, sink: Sink) -> Request {
+        Request { sink, dither: self.project.settings.bit_depth != BitDepth::Bpc8 }
+    }
+
+    fn rgba_mode(&self, channels: Channels) -> RgbaMode {
+        match channels {
+            Channels::Rgb => RgbaMode::Over,
+            Channels::Rgba if self.job.output.alpha_mode == AlphaMode::Straight => RgbaMode::Straight,
+            Channels::Rgba => RgbaMode::Premultiplied,
+            Channels::Alpha => RgbaMode::Matte,
+        }
     }
 
     /// Output Module ▸ Crop, then Resize.
@@ -1528,23 +1556,7 @@ impl<'a> Cx<'a> {
 
     /// [`Cx::pixels`], dithering the colour or not (a GIF palette gains nothing from dither noise).
     pub fn pixels_with(&self, img: &Image, comp: &Comp, channels: Channels, w: u32, h: u32, dither: bool) -> Vec<u8> {
-        let px = match channels {
-            Channels::Rgb if dither => img.to_rgba8_over_dithered(comp.background),
-            Channels::Rgb => img.to_rgba8_over(comp.background),
-            Channels::Rgba => match (self.job.output.alpha_mode, dither) {
-                (AlphaMode::Straight, true) => img.to_rgba8_dithered(),
-                (AlphaMode::Straight, false) => img.to_rgba8(),
-                (AlphaMode::Premultiplied, _) => premultiplied8(img, dither),
-            },
-            Channels::Alpha => img
-                .data
-                .iter()
-                .flat_map(|p| {
-                    let a = (p[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                    [a, a, a, 255]
-                })
-                .collect(),
-        };
+        let px = self.rgba_mode(channels).convert(img, comp.background, dither);
         crate::fit(px, img.width, img.height, w, h)
     }
 
@@ -1800,24 +1812,6 @@ fn bicubic(src: &Image, w: u32, h: u32) -> Image {
     src.resize_bicubic(w, h)
 }
 
-/// Premultiplied 8-bit RGBA (colour matted with black), the colour dithered when `dither`.
-fn premultiplied8(img: &Image, dither: bool) -> Vec<u8> {
-    let w = img.width.max(1) as usize;
-    let mut out = Vec::with_capacity(img.data.len() * 4);
-    for (i, p) in img.data.iter().enumerate() {
-        let a = p[3].clamp(0.0, 1.0);
-        let a8 = (a * 255.0 + 0.5) as u8;
-        let (x, y) = ((i % w) as u32, (i / w) as u32);
-        for c in 0..3 {
-            let v = p[c].clamp(0.0, a);
-            // Dither may round up past the rounded alpha; premultiplied colour never exceeds it.
-            out.push(if dither { effectcraft_raster::dither_u8(v, x, y).min(a8) } else { (v * 255.0 + 0.5) as u8 });
-        }
-        out.push(a8);
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1900,16 +1894,24 @@ mod tests {
         assert!(vp9.starts_with("WebM (VP9 + Opus)") && !vp9.contains("AV1"), "{vp9}");
     }
 
+    #[test]
+    fn nan_alpha_is_transparent_black_when_premultiplied() {
+        let img = Image::filled(1, 1, [0.25, 1.0, f32::NAN, f32::NAN]);
+        for dither in [false, true] {
+            assert_eq!(RgbaMode::Premultiplied.convert(&img, [0.0; 3], dither), [0; 4]);
+        }
+    }
+
     /// Dither may round a colour up while alpha rounds down; premultiplied colour stays at or
     /// below the written alpha at every pixel.
     #[test]
     fn dithered_premultiplied_colour_never_exceeds_alpha() {
         let v = 100.25 / 255.0;
         let img = Image::filled(64, 64, [v, v, v, v]);
-        let px = premultiplied8(&img, true);
+        let px = RgbaMode::Premultiplied.convert(&img, [0.0; 3], true);
         assert!(px.as_chunks::<4>().0.iter().all(|p| p[..3].iter().all(|c| *c <= p[3])), "a colour byte is above its alpha");
         assert!(px.as_chunks::<4>().0.iter().all(|p| p[3] == 100));
-        let plain = premultiplied8(&img, false);
+        let plain = RgbaMode::Premultiplied.convert(&img, [0.0; 3], false);
         assert!(plain.as_chunks::<4>().0.iter().all(|p| *p == [100, 100, 100, 100]));
     }
 
@@ -2342,8 +2344,15 @@ mod tests {
             fn comp_frame_yuv420(&self, _: &Renderer, _: effectcraft_project::ItemId, t: Tick, _: [f32; 3], _: Yuv420) -> Option<Pending420<'_>> {
                 let active = self.busy.fetch_add(1, Ordering::Relaxed) + 1;
                 self.high.fetch_max(active, Ordering::Relaxed);
+                struct Lease<'a>(&'a AtomicUsize);
+                impl Drop for Lease<'_> {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::Relaxed);
+                    }
+                }
+                let lease = Lease(&self.busy);
                 Some(Pending420::new(move || {
-                    self.busy.fetch_sub(1, Ordering::Relaxed);
+                    drop(lease);
                     let k = (t.seconds() * 25.0).round() as u8;
                     if k == 4 {
                         return None;
@@ -2380,15 +2389,22 @@ mod tests {
         };
         let cx = Cx::new(&job);
         let comp = cx.comp().unwrap();
+        // A missing coverage byte must fall back before either VP9 stream
+        // advances, even if the colour planes by themselves look valid.
+        let colour = effectcraft_raster::yuv::Planes { y: vec![0; 128], u: vec![128; 32], v: vec![128; 32] };
+        let request = cx.pack_request(Sink::Vp9Alpha { premultiplied: false });
+        let pending = Pending420::new(move || Some(PackedFrame::Vp9Alpha { colour, alpha: vec![0; 127] }));
+        let recorded = Recorded { at: Instant::now(), took: Default::default(), planes: Some(pending) };
+        assert!(cx.finish_packed(0, (16, 8), request, recorded).is_none());
         for pressed in [false, true] {
             maps.pressed.store(pressed, Ordering::Relaxed);
-            let out = cx.yuv420_frames(
+            let out = cx.packed_frames(
                 comp,
                 (0..12).collect(),
                 (16, 8),
-                Yuv420::default(),
+                Yuv420::default().into(),
                 |p| {
-                    let Frame420::Bits8(p) = p else { panic!("wrong depth") };
+                    let Pixels::Yuv420(_, Frame420::Bits8(p)) = p else { panic!("wrong depth") };
                     p.y[0]
                 },
                 |k, _| {
@@ -2398,7 +2414,7 @@ mod tests {
             );
             assert_eq!(out, (0..12).map(|k| if k == 4 { 255 } else { k }).collect::<Vec<_>>());
             assert_eq!(maps.busy.load(Ordering::Relaxed), 0);
-            let depth = cx.plane_window((16, 8), Yuv420::default()).0;
+            let depth = cx.plane_window((16, 8), Yuv420::default().into()).0;
             assert_eq!(maps.high.swap(0, Ordering::Relaxed), depth);
             if pressed {
                 assert_eq!(depth, 1);
@@ -2421,6 +2437,30 @@ mod tests {
             .unwrap();
             assert_eq!(sent, [6, 7, 8, 9]);
             assert!(held.last_picture(9).is_some());
+            // Closing the channel while lookahead is full drops the remaining
+            // maps. A new producer can immediately fill the same window.
+            cx.send_planes(comp, &[10, 11, 12], &held, (16, 8), Yuv420::default(), |_, _| false).unwrap();
+            assert_eq!(maps.busy.load(Ordering::Relaxed), 0);
+            #[cfg(not(target_arch = "wasm32"))]
+            std::thread::scope(|scope| {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                let (release, wait) = std::sync::mpsc::channel();
+                let consumer = scope.spawn(move || {
+                    wait.recv().unwrap();
+                    arriving(rx).collect::<Vec<_>>()
+                });
+                cx.send_planes(comp, &[13, 14, 15, 16], &held, (16, 8), Yuv420::default(), |k, _| {
+                    if k == 14 {
+                        assert!(matches!(tx.try_send(k), Err(std::sync::mpsc::TrySendError::Full(_))));
+                        release.send(()).unwrap();
+                    }
+                    tx.send(k).is_ok()
+                })
+                .unwrap();
+                drop((tx, release));
+                assert_eq!(consumer.join().unwrap(), [13, 14, 15, 16]);
+            });
+            assert_eq!(maps.busy.load(Ordering::Relaxed), 0);
             maps.high.store(0, Ordering::Relaxed);
         }
     }
@@ -2480,7 +2520,7 @@ mod tests {
             convert(&cx);
             false
         };
-        let out = cx.yuv420_frames(&comp, (0..12).collect(), (16, 8), Yuv420::default(), |_| true, fallback);
+        let out = cx.packed_frames(&comp, (0..12).collect(), (16, 8), Yuv420::default().into(), |_| true, fallback);
         (cx.choice().expect("measured"), out)
     }
 

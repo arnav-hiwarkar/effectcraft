@@ -77,6 +77,7 @@ pub(crate) struct Packet {
 pub(crate) enum Pixels {
     Rgba(Vec<u8>),
     Yuv420(Yuv420, Frame420),
+    Vp9Alpha(Planes<u8>, Vec<u8>),
 }
 
 impl Pixels {
@@ -86,9 +87,9 @@ impl Pixels {
             Ok(Pixels::Rgba(rgba)) => Some(rgba),
             Err(shared) => match &*shared {
                 Pixels::Rgba(rgba) => Some(rgba.clone()),
-                Pixels::Yuv420(..) => None,
+                Pixels::Yuv420(..) | Pixels::Vp9Alpha(..) => None,
             },
-            Ok(Pixels::Yuv420(..)) => None,
+            Ok(Pixels::Yuv420(..) | Pixels::Vp9Alpha(..)) => None,
         }
     }
 
@@ -116,6 +117,13 @@ impl crate::pipeline::Picture for Pixels {
         }
         match self {
             Pixels::Rgba(rgba) => Pixels::Rgba(rgba.patched(part, rect, w)),
+            Pixels::Vp9Alpha(colour, alpha) => {
+                let new = effectcraft_raster::yuv::rgba_to_yuv420_mean(part, (rect.x1 - rect.x0) as usize, (rect.y1 - rect.y0) as usize);
+                let mut a = alpha.clone();
+                let patch: Vec<_> = part.chunks_exact(4).map(|p| p[3]).collect();
+                crate::pipeline::patch(&mut a, &patch, rect, w, 1);
+                Pixels::Vp9Alpha(planes(colour, &new, rect, w), a)
+            }
             Pixels::Yuv420(to, frame) => {
                 let new = to.convert(part, (rect.x1 - rect.x0) as usize, (rect.y1 - rect.y0) as usize);
                 let patched = match (frame, &new) {
@@ -457,6 +465,7 @@ pub(crate) fn encode_pixels(venc: &mut dyn VideoEncoder, px: &Pixels, index: u64
     match px {
         Pixels::Rgba(rgba) => venc.encode(rgba, index),
         Pixels::Yuv420(_, planes) => venc.encode_yuv420(planes, index),
+        Pixels::Vp9Alpha(..) => Err(planes_mismatch()),
     }
 }
 
