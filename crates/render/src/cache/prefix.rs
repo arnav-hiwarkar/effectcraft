@@ -264,8 +264,16 @@ impl Renderer<'_> {
             .effects()?
             .groups()
             .all(|g| matches!(&g.kind, GroupKind::Effect { effect } if effectcraft_effects::find(effect).is_some_and(|s| s.skips_cover())));
-        let key = derive(derive(input, 0x7072_6566_6978_0000 | u64::from(align)), job);
-        let artifact = self.make_artifact(ctx, snapshot, key, room, false, |r| r.layer_input(&r.with_reads(ctx), layer, first))?;
+        // Match content_buf_timed: trim after the mask, before the first
+        // filter. Trimming the already filtered result could change edge taps
+        // and grid phase. Workers only clone this compact intermediate.
+        let trim = align && self.trims(ctx, layer);
+        let policy = u64::from(align) | (u64::from(trim) << 1);
+        let key = derive(derive(input, 0x7072_6566_6978_0000 | policy), job);
+        let artifact = self.make_artifact(ctx, snapshot, key, room, false, |r| {
+            let source = Renderer { compact: trim.then_some((ctx.comp_id, layer.id)), ..*r };
+            source.layer_input(&source.with_reads(ctx), layer, first)
+        })?;
         Some(Prefix { artifact, layer: Arc::downgrade(owner), solid, first })
     }
 

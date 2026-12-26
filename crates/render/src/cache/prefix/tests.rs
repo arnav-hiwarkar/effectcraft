@@ -72,6 +72,45 @@ fn planned_blur_is_shared_but_wipe_and_clock_noise_still_move() {
     }
 }
 
+fn sparse_blur() -> (Project, ItemId) {
+    let (mut p, id) = scene("ec.blur.fastbox");
+    let item = p.comp(id).unwrap().layers[0].source.item().unwrap();
+    let ItemKind::Solid(solid) = &mut p.item_mut(item).unwrap().kind else { panic!("solid") };
+    (solid.width, solid.height) = (513, 257);
+    let comp = p.comp_mut(id).unwrap();
+    let t = comp.frame_duration();
+    let layer = &mut comp.layers[0];
+    layer.props.prop_mut("transform/anchor").unwrap().value = Value::Vec3([277.5, 149.0, 0.0]);
+    layer.props.prop_mut("masks/#1/path").unwrap().value = Value::Path(ShapePath::rect([277.5, 149.0], 25.0, 13.0));
+    for path in ["effects/#1/repeatEdge", "effects/#2/repeatEdge"] {
+        layer.props.prop_mut(path).unwrap().value = Value::Bool(false);
+    }
+    layer.props.prop_mut("effects/#2/radius").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Scalar(0.5)), Keyframe::new(t, Value::Scalar(4.25))];
+    (p, id)
+}
+
+#[test]
+fn prepared_blur_keeps_only_the_mask_window_and_the_static_filter_margin() {
+    let (p, id) = sparse_blur();
+    let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+    let r = renderer(&p, &cache, &plan);
+    let ctx = r.eval_ctx(id, Tick::ZERO).unwrap();
+    let layer = &ctx.comp.layers[0];
+    let times = [ctx.time, ctx.comp.frame_duration()];
+    r.prepare_effects(id, &times);
+    let (buf, first) = r.planned_input(&ctx, layer).unwrap();
+    let reference = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let complete = reference.layer_input(&ctx, layer, first).unwrap();
+    assert!(buf.img.data.len() * 4 < complete.img.data.len());
+    assert!(buf.offset[0] < complete.offset[0] && buf.offset[1] < complete.offset[1]);
+    let frames = times.map(|at| r.comp_frame_cpu(id, at));
+    assert_ne!(frames[0], frames[1]);
+    for (frame, at) in frames.iter().zip(times) {
+        assert_eq!(frame, &reference.comp_frame_cpu(id, at));
+    }
+}
+
 #[test]
 fn eviction_never_pins_or_rebuilds_a_speculative_input() {
     let (p, id) = scene("ec.noise.noise");
