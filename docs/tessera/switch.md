@@ -1,6 +1,8 @@
 # One switch for the exact features
 
-**Unmeasured. No speed claim.** Off by default.
+**Unmeasured. No speed claim.** Native ProRes slice sharing probes by default.
+The other features here require opt-in. Set `EFFECTCRAFT_TESSERA=0` to disable
+the group, subject to the individual overrides below.
 
 `EFFECTCRAFT_TESSERA=1` turns on, for one process, the export features that are meant to leave the
 file unchanged: exact holds, card holds, tiles, affine holds, the effect plan, the AAC worker,

@@ -35,6 +35,7 @@ pub(crate) enum Exact {
     /// A shared VP9 input can replay a stationary colour and coverage pair.
     Vp9Shared,
     /// Repeated ProRes slices share conversion and compression within a picture.
+    /// Native jobs probe by default. Either switch can still turn it off.
     ProResSlices,
 }
 
@@ -60,7 +61,11 @@ impl Exact {
 
     pub fn on(self) -> bool {
         let read = |name| std::env::var_os(name).map(|v| v == "1");
-        !cfg!(target_arch = "wasm32") && decide(read(self.variable()), read("EFFECTCRAFT_TESSERA"))
+        !cfg!(target_arch = "wasm32") && self.enabled(read(self.variable()), read("EFFECTCRAFT_TESSERA"))
+    }
+
+    fn enabled(self, own: Option<bool>, all: Option<bool>) -> bool {
+        decide(own, all.or_else(|| (self == Self::ProResSlices).then_some(true)))
     }
 }
 
@@ -70,7 +75,17 @@ fn decide(own: Option<bool>, all: Option<bool>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::decide;
+    use super::{Exact, decide};
+
+    #[test]
+    fn native_slice_sharing_does_not_require_a_process_opt_in() {
+        let slices = Exact::ProResSlices;
+        assert!(slices.enabled(None, None));
+        assert!(!slices.enabled(None, Some(false)));
+        assert!(!slices.enabled(Some(false), Some(true)));
+        assert!(slices.enabled(Some(true), Some(false)));
+        assert!(!Exact::GroupRepeats.enabled(None, None));
+    }
 
     #[test]
     fn a_features_own_variable_wins_over_the_switch_for_all() {

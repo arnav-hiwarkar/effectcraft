@@ -1,6 +1,6 @@
 # Sharing ProRes slices within one picture
 
-**Opt-in and unmeasured.** Set `EFFECTCRAFT_PRORES_SLICES=1` for the native MOV encoder or use the [exact switch](switch.md). Set the individual switch to 0 for the control arm. No new binary, persistent cache or renderer is required.
+**Enabled by default on native MOV exports and unmeasured.** Set `EFFECTCRAFT_PRORES_SLICES=0` for the control arm. The [exact switch](switch.md) also disables probing when set to 0, unless the individual switch is set to 1. No new binary, persistent cache or renderer is required.
 
 A title can move every frame while most of its background repeats within each frame. [SMPTE RDD 36:2015, pages 6–7](https://pub.smpte.org/doc/rdd36/20151026-pub/rdd36-2015.pdf) describes how independent slices cover macroblock rows. The [export implementation](../../crates/export/src/encode/prores_slices.rs) uses a single native encode of a narrow picture containing representative slices. The normal mux still receives one complete sample per submitted picture.
 
