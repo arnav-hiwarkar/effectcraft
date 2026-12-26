@@ -18,6 +18,7 @@ mod reason;
 pub mod session;
 pub mod transport;
 pub mod vendor;
+pub mod v2;
 
 pub use caps::*;
 pub use manifest::*;

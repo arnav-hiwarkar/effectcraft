@@ -83,3 +83,6 @@ fn malformed_or_excessive_rates_do_not_wrap_or_downgrade() {
     let p = Plan { rate_control: RateIntent::Cbr { kbps: 100 }, ..plan() };
     assert_eq!(caps.check(&p), Err(Refusal::RateModeUnsupported));
 }
+
+mod lifecycle;
+mod protocol;

@@ -270,7 +270,45 @@ The hook is whole-request-or-nothing, and the choice of encoder is made once, be
   for frame 0, which is after frame 1 was submitted, so the export fails rather than falling
   back; that is the price of the check and it is stated here, not hidden).
 
-## Protocol v2 (design only, not implemented)
+## Protocol v2
+
+### Probe messages
+
+The standalone [craft-hwencode workspace](../helpers/craft-hwencode) defines the v2
+probe types under `craft_hwencode::v2`. The independent `hwencode-probe` command retains the fleet policy interface. The app still speaks v1. Probe transport, hardware verification and
+the host's v2 encode loop remain future work.
+
+- The video section of `hello` carries `version`, `app_min` and `devices` (an array
+  of `DeviceCaps`). A single codec entry must satisfy the complete plan. Rates
+  are positive rational pairs. Quality intent uses a normalized level from 0 to 1.
+- On the dedicated probe channel, send one `ProbeRequest` with `version: 2`, a
+  positive `id`, the full `plan` and a `key` containing `adapter`, `backend`,
+  `driver` and `helper_version`. IDs are unique within a connection.
+- A `ProbeResponse` echoes the version and id. Its `result` has either
+  `status: "accepted"` with the key and `opened`, or `status: "refused"` with a
+  snake_case `reason`. For example, a busy encoder replies
+  `{"version":2,"id":1,"result":{"status":"refused","reason":"session_limit"}}`.
+  A crash has no reply. The host records `probe_crashed`.
+- `opened` carries `actual` (applied plan, vendor preset, vendor rate and
+  approximation flag), `codec_config` (a byte array in this probe message),
+  `delay` and `reorder`. A changed plan or approximate mapping is refused.
+  Structural checks alone cannot certify a bitstream.
+
+### Mock harness
+
+The app workspace excludes helpers. Fork CI needs to select this manifest explicitly.
+
+```sh
+cargo test --manifest-path helpers/craft-hwencode/Cargo.toml
+cargo run --manifest-path helpers/craft-hwencode/Cargo.toml --bin hwencode-probe-v2 -- --backend mock
+```
+
+The harness writes JSON to stdout or a new file selected by `--json PATH`, and a
+summary to stderr. Each case submits one synthetic picture to a throwaway mock
+session. The report marks `hardware_verified` false and leaves unmeasured
+metrics null. It cannot establish hardware availability, picture quality or speed.
+
+### Encoder design
 
 Base version 1 is deliberately narrow (8-bit 4:2:0, bitrate only, H.264/HEVC, pictures through the
 exchange file). A v2 helper speaks to real vendor encoders — VideoToolbox (macOS), NVENC
