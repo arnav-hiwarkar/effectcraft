@@ -5,6 +5,8 @@
 
 mod budget;
 #[cfg(not(target_arch = "wasm32"))]
+mod dispatch;
+#[cfg(not(target_arch = "wasm32"))]
 mod shards;
 
 use std::collections::VecDeque;
@@ -47,7 +49,7 @@ pub(crate) struct Gops<E, P> {
     start: u64,
     total: u64,
     buffered: budget::Queued,
-    /// Whether the encoders take whole GOPs in turn ([`Gops::batch`]).
+    /// Whether the encoders take whole closed GOPs ([`Gops::batch`]).
     closed: bool,
     #[cfg(not(target_arch = "wasm32"))]
     shards: Option<shards::Shards<P>>,
