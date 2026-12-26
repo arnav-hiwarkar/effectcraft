@@ -1,0 +1,157 @@
+//! Direct, synchronous conversion to caller-owned semi-planar 4:2:0 host memory.
+//! No codec padding or field conversion. The caller owns negotiation and submission.
+
+use crate::{Image, Px};
+use rayon::prelude::*;
+
+#[cfg(test)]
+mod tests;
+
+/// Destination layout and the corresponding RGB precision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    /// Match [`super::Codes420::Eight`], including RGB8 rounding before the matrix.
+    Nv12 { dither: bool },
+    /// Float RGB to ten-bit codes, high-aligned in little-endian words. No RGB8 step.
+    P010Le,
+}
+
+/// H.273 code points and range from the destination request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Colour {
+    pub primaries: u32,
+    pub transfer: u32,
+    pub matrix: u32,
+    pub full_range: bool,
+}
+
+impl Colour {
+    pub const BT709_LIMITED: Self = Self { primaries: 1, transfer: 1, matrix: 1, full_range: false };
+}
+
+/// A plane starting at its first visible sample. Stride is in bytes, including padding.
+pub struct Plane<'a> {
+    pub bytes: &'a mut [u8],
+    pub stride: usize,
+}
+
+impl Plane<'_> {
+    // Last-row padding need not be mapped. Restrict parallel iteration to this picture
+    // even if the caller has supplied additional rows of backing storage.
+    fn rows(&mut self, samples: usize, rows: usize, sample_bytes: usize) -> Option<&mut [u8]> {
+        let active = samples.checked_mul(sample_bytes)?;
+        if self.stride < active || !self.stride.is_multiple_of(sample_bytes) || self.stride > isize::MAX as usize {
+            return None;
+        }
+        let end = (rows - 1).checked_mul(self.stride)?.checked_add(active)?;
+        self.bytes.get_mut(..end)
+    }
+}
+
+/// Separate Y and CbCr mappings, both top to bottom. Width and height are in luma pixels.
+pub struct Surface<'a> {
+    pub format: Format,
+    pub colour: Colour,
+    pub width: u32,
+    pub height: u32,
+    pub y: Plane<'a>,
+    pub uv: Plane<'a>,
+}
+
+/// A refusal leaves both plane mappings untouched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteError {
+    UnsupportedColour,
+    InvalidDimensions,
+    InvalidSourceLength,
+    InvalidLumaPlane,
+    InvalidChromaPlane,
+}
+
+impl Surface<'_> {
+    /// Composite premultiplied `img` over opaque `bg`, both already in Rec. 709
+    /// output transfer space. Only [`Colour::BT709_LIMITED`] is supported.
+    ///
+    /// Dimensions must match exactly and be nonzero. Odd sides count only real
+    /// pixels in the last cell. Provide `width` Y samples per row and
+    /// `2 * ceil(width / 2)` UV samples for each of `ceil(height / 2)` chroma rows.
+    /// P010 strides must be even. Padding and trailing bytes are never written.
+    pub fn write_over(&mut self, img: &Image, bg: [f32; 3]) -> Result<(), WriteError> {
+        if self.colour != Colour::BT709_LIMITED {
+            return Err(WriteError::UnsupportedColour);
+        }
+        if img.is_empty() || (self.width, self.height) != (img.width, img.height) {
+            return Err(WriteError::InvalidDimensions);
+        }
+        if (self.width as usize).checked_mul(self.height as usize) != Some(img.data.len()) {
+            return Err(WriteError::InvalidSourceLength);
+        }
+
+        match self.format {
+            Format::Nv12 { dither } => self.write(
+                img,
+                |p, x, y| {
+                    // As in Image::to_rgba8_over, NaN alpha makes all three bytes zero.
+                    let k = 1.0 - p[3].clamp(0.0, 1.0);
+                    [0, 1, 2].map(|i| {
+                        let v = p[i] + bg[i] * k;
+                        let byte = if dither { crate::dither_u8(v, x, y) } else { crate::byte(v) as u8 };
+                        super::UNIT8[byte as usize]
+                    })
+                },
+                |v| [crate::whole(v + 0.5) as u8],
+            ),
+            Format::P010Le => self.write(
+                img,
+                |p, _, _| {
+                    // Deep RGB treats NaN alpha as transparent and NaN colour as black.
+                    let unit = |v: f32| if v > 0.0 { v.min(1.0) } else { 0.0 };
+                    let k = 1.0 - unit(p[3]);
+                    [0, 1, 2].map(|i| unit(p[i] + bg[i] * k))
+                },
+                // Scale the unrounded float code. Multiplication by four is exact
+                // and gives the Main10 offsets 64/512 and spans 876/896.
+                |v| ((crate::whole(4.0 * v + 0.5) as u16) << 6).to_le_bytes(),
+            ),
+        }
+    }
+
+    fn write<const N: usize>(
+        &mut self,
+        img: &Image,
+        rgb: impl Fn(Px, u32, u32) -> [f32; 3] + Sync,
+        code: impl Fn(f32) -> [u8; N] + Sync,
+    ) -> Result<(), WriteError> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let (ys, uvs) = (self.y.stride, self.uv.stride);
+        let uv_samples = w.div_ceil(2) * 2;
+        let y = self.y.rows(w, h, N).ok_or(WriteError::InvalidLumaPlane)?;
+        let uv = self.uv.rows(uv_samples, h.div_ceil(2), N).ok_or(WriteError::InvalidChromaPlane)?;
+
+        // Checked source length bounds 2*w. Plane pitches fit isize, so 2*ys fits usize.
+        let pairs = img.data.par_chunks(2 * w).zip(y.par_chunks_mut(2 * ys)).zip(uv.par_chunks_mut(uvs));
+        pairs.enumerate().for_each(|(cy, ((src, luma), chroma))| {
+            let rows = if src.len() == w { 1 } else { 2 };
+            let uv = &mut chroma.as_chunks_mut::<N>().0[..uv_samples];
+            for (cx, pair) in uv.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let x = cx * 2;
+                let cols = (w - x).min(2);
+                let (mut cb, mut cr) = (0.0, 0.0);
+                // Keep TL, TR, BL, BR addition order even on half-code ties.
+                for (dy, (row, dst)) in src.chunks_exact(w).zip(luma.chunks_mut(ys)).enumerate() {
+                    let out = &mut dst.as_chunks_mut::<N>().0[x..x + cols];
+                    for (dx, sample) in out.iter_mut().enumerate() {
+                        let [r, g, b] = rgb(row[x + dx], (x + dx) as u32, (2 * cy + dy) as u32);
+                        let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                        *sample = code(16.0 + 219.0 * l);
+                        cb += (b - l) / 1.8556;
+                        cr += (r - l) / 1.5748;
+                    }
+                }
+                let count = (cols * rows) as f32;
+                *pair = [code(128.0 + 224.0 * cb / count), code(128.0 + 224.0 * cr / count)];
+            }
+        });
+        Ok(())
+    }
+}

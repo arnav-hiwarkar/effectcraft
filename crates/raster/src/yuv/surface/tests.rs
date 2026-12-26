@@ -1,0 +1,158 @@
+use super::{Colour, Format, Plane, Surface, WriteError};
+use crate::Image;
+use crate::yuv::{Codes420, Frame420, Planes, UNIT8, Yuv420, rgba_to_yuv420_bits};
+
+const POISON: u8 = 0xa5;
+
+fn active(bytes: &[u8], stride: usize, width: usize, rows: usize) -> Vec<u8> {
+    let (picture, extra) = bytes.split_at(stride * rows);
+    assert!(extra.iter().all(|&b| b == POISON));
+    let mut samples = Vec::new();
+    for row in picture.chunks_exact(stride) {
+        assert!(row[width..].iter().all(|&b| b == POISON));
+        samples.extend_from_slice(&row[..width]);
+    }
+    samples
+}
+
+fn padded(img: &Image, bg: [f32; 3], format: Format) -> Result<(Vec<u8>, Vec<u8>), WriteError> {
+    let n = if format == Format::P010Le { 2 } else { 1 };
+    let (w, h) = (img.width as usize, img.height as usize);
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let (ys, uvs) = ((w + 3) * n, (2 * cw + 7) * n);
+    let mut y = vec![POISON; ys * (h + 1)];
+    let mut uv = vec![POISON; uvs * (ch + 1)];
+    let mut dst = Surface {
+        format,
+        colour: Colour::BT709_LIMITED,
+        width: img.width,
+        height: img.height,
+        y: Plane { bytes: &mut y, stride: ys },
+        uv: Plane { bytes: &mut uv, stride: uvs },
+    };
+    dst.write_over(img, bg)?;
+    Ok((active(&y, ys, w * n, h), active(&uv, uvs, 2 * cw * n, ch)))
+}
+
+#[test]
+fn nv12_matches_planar_over_at_edges_and_dither_coordinates() -> Result<(), WriteError> {
+    let bg = [0.19, 0.7, 0.37];
+    for (w, h) in [(1, 1), (9, 3), (130, 4), (1, 7)] {
+        let mut img = Image::new(w, h);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            *p = match i % 7 {
+                0 => [UNIT8[166], UNIT8[168], 0.0, 1.0],
+                1 => [1.0, 0.0, 0.0, 1.0],
+                2 => [0.0, 0.0, 1.0, 1.0],
+                3 => [0.0; 4],
+                4 => [0.01, 0.11, 0.137, 0.235],
+                5 => [0.2, 0.4, 0.5, f32::NAN],
+                _ => [-0.4, f32::NAN, 2.0, 1.1],
+            };
+        }
+        for dither in [false, true] {
+            let (y, uv) = padded(&img, bg, Format::Nv12 { dither })?;
+            let (u, v) = uv.as_chunks::<2>().0.iter().map(|&[u, v]| (u, v)).unzip();
+            let reference = Yuv420 { codes: Codes420::Eight, dither }.over(&img, bg);
+            assert_eq!(Frame420::Bits8(Planes { y, u, v }), reference);
+        }
+    }
+    Ok(())
+}
+
+fn unpack(bytes: &[u8]) -> Vec<u16> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| {
+            let word = u16::from_le_bytes(pair);
+            assert_eq!(word & 63, 0);
+            word >> 6
+        })
+        .collect()
+}
+
+#[test]
+fn p010_matches_ten_bit_planes_on_the_byte_grid() -> Result<(), WriteError> {
+    let mut img = Image::new(9, 3);
+    let mut rgba = Vec::new();
+    for (i, p) in img.data.iter_mut().enumerate() {
+        let [r, g, b] = [[166u8, 168, 0], [0, 0, 255], [255, 0, 0], [0, 255, 0]][i % 4];
+        *p = [UNIT8[r as usize], UNIT8[g as usize], UNIT8[b as usize], 1.0];
+        rgba.extend_from_slice(&[r, g, b, 255]);
+    }
+    let (y, uv) = padded(&img, [0.0; 3], Format::P010Le)?;
+    let (mut luma, mut u, mut v) = (vec![], vec![], vec![]);
+    rgba_to_yuv420_bits(&rgba, 9, 3, 10, &mut luma, &mut u, &mut v);
+    assert_eq!(unpack(&y), luma);
+    assert_eq!(unpack(&uv), u.into_iter().zip(v).flat_map(|(u, v)| [u, v]).collect::<Vec<_>>());
+    Ok(())
+}
+
+#[test]
+fn p010_composites_before_quantizing_and_keeps_sub_byte_steps() -> Result<(), WriteError> {
+    let mut img = Image::new(2, 2);
+    // The first two greys both round to 128 on the byte path.
+    img.data[0] = [0.0002, 0.0002, 0.0002, 0.5];
+    img.data[1] = [0.0036, 0.0036, 0.0036, 0.5];
+    img.data[2] = [0.0, 0.0, 0.0, f32::NAN];
+    img.data[3] = [f32::NAN, -1.0, 0.0, 1.0];
+    let (y, uv) = padded(&img, [1.0; 3], Format::P010Le)?;
+    let grey = |v: f32| (64.0 + 876.0 * v).round() as u16;
+    assert_eq!(unpack(&y), [grey(0.5002), grey(0.5036), grey(1.0), grey(0.0)]);
+    assert_eq!(unpack(&uv), [512, 512]);
+
+    // A single translucent red pixel over blue also exercises deep chroma.
+    let a = 0.5002_f32;
+    let img = Image::filled(1, 1, [a, 0.0, 0.0, a]);
+    let (y, uv) = padded(&img, [0.0, 0.0, 1.0], Format::P010Le)?;
+    let l = 0.2126 * a + 0.0722 * (1.0 - a);
+    let chroma = |delta: f32| (512.0 + 896.0 * delta).round() as u16;
+    assert_eq!(unpack(&y), [grey(l)]);
+    assert_eq!(unpack(&uv), [chroma((1.0 - a - l) / 1.8556), chroma((a - l) / 1.5748)]);
+    Ok(())
+}
+
+#[test]
+fn refuse_before_touching_either_plane_and_allow_unpadded_last_rows() -> Result<(), WriteError> {
+    let mut img = Image::new(3, 3);
+    let bg = [0.0, 0.0, 1.0];
+    let mut dst = Surface {
+        format: Format::P010Le,
+        colour: Colour::BT709_LIMITED,
+        width: 3,
+        height: 3,
+        y: Plane { bytes: &mut [POISON; 22], stride: 8 },
+        uv: Plane { bytes: &mut [POISON; 18], stride: 10 },
+    };
+    for colour in [
+        Colour { full_range: true, ..Colour::BT709_LIMITED },
+        Colour { matrix: 6, ..Colour::BT709_LIMITED },
+        Colour { transfer: 16, ..Colour::BT709_LIMITED },
+        Colour { primaries: 9, ..Colour::BT709_LIMITED },
+    ] {
+        dst.colour = colour;
+        assert_eq!(dst.write_over(&img, bg), Err(WriteError::UnsupportedColour));
+    }
+    dst.colour = Colour::BT709_LIMITED;
+    for stride in [0, 4, 7, 10, isize::MAX as usize - 1, usize::MAX] {
+        dst.y.stride = stride;
+        assert_eq!(dst.write_over(&img, bg), Err(WriteError::InvalidLumaPlane));
+    }
+    dst.y.stride = 8;
+    for stride in [6, 9, 12, usize::MAX] {
+        dst.uv.stride = stride;
+        assert_eq!(dst.write_over(&img, bg), Err(WriteError::InvalidChromaPlane));
+    }
+    dst.uv.stride = 10;
+    dst.width = 2;
+    assert_eq!(dst.write_over(&img, bg), Err(WriteError::InvalidDimensions));
+    dst.width = 3;
+    img.data.clear();
+    assert_eq!(dst.write_over(&img, bg), Err(WriteError::InvalidSourceLength));
+    assert!(dst.y.bytes.iter().chain(dst.uv.bytes.iter()).all(|&b| b == POISON));
+    dst.write_over(&Image::new(3, 3), bg)?;
+    assert_eq!(unpack(&dst.uv.bytes[14..]), [960, 471]);
+    Ok(())
+}
