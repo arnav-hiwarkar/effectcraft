@@ -90,7 +90,7 @@ fn cold_hevc_seeks_cross_replayed_groups_and_the_fresh_tail() {
         .map(|(i, &x)| Keyframe::new(RATE.tick_of(i as i64 + 1), Value::Vec3([f64::from(x), 24.0, 0.0])))
         .collect();
 
-    assert_seeks(&project, id, centers.len(), |i, image| {
+    assert_seeks(&project, id, centers.len(), false, |i, image| {
         let center = centers[i];
         // Check both edges against the authored pose, away from compression noise.
         for x in (4..64).step_by(8) {
@@ -140,7 +140,7 @@ fn hidden_matte_shutter_changes_only_between_centers_and_replays_from_the_right_
     matte.props.prop_mut("transform/position").unwrap().keys = keys;
     comp.layers.extend([matte, ink, base]);
     let id = project.add_item("Exposure", Default::default(), None, ItemKind::Comp(comp.into()));
-    assert_seeks(&project, id, FRAMES as usize, |i, image| {
+    assert_seeks(&project, id, FRAMES as usize, false, |i, image| {
         if i % GROUP as usize == 1 {
             let left = image.data[image.idx(16, 24)][0];
             let right = image.data[image.idx(48, 24)][0];
@@ -168,7 +168,79 @@ fn hidden_matte_shutter_changes_only_between_centers_and_replays_from_the_right_
     assert!(destinations(&project).is_empty());
 }
 
-fn assert_seeks(project: &Project, id: ItemId, frames: usize, verify: impl Fn(usize, &Image)) {
+#[test]
+fn deep_card_stack_seeks_keep_the_cut_and_the_fresh_singleton() {
+    let mut project = Project::default();
+    project.settings.gpu_acceleration = false;
+    let mut comp = Comp::new(64, 48, RATE, RATE.tick_of(1 + FRAMES as i64));
+    comp.work_area = (RATE.tick_of(1), comp.duration);
+    let cut = 3 * u64::from(GROUP);
+    // A A A B B | tail. Switch the top card on for B only.
+    for i in 0..32 {
+        let color = if i == 0 { [0.9, 0.1, 0.1] } else { [0.1, 0.1, 0.9] };
+        let solid = Solid { color, width: 32, height: 32, pixel_aspect: 1.0 };
+        let item = project.add_item("Card", Default::default(), None, ItemKind::Solid(solid));
+        let mut card = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (32, 32), None);
+        if i == 0 {
+            card.in_point = RATE.tick_of(1 + cut as i64);
+            card.out_point = RATE.tick_of(FRAMES as i64);
+        }
+        comp.layers.push(card);
+    }
+    let id = project.add_item("Cards", Default::default(), None, ItemKind::Comp(comp.into()));
+    assert_seeks(&project, id, FRAMES as usize, true, |i, image| {
+        let px = image.data[image.idx(32, 24)];
+        assert_eq!(px[0] > px[2], (cut..FRAMES - 1).contains(&(i as u64)), "card at frame {i}");
+    });
+}
+
+#[test]
+fn long_holds_stop_at_a_last_sample_pulse_a_returning_ramp_and_a_trim() {
+    use effectcraft_project::{Keyframe, Value};
+
+    let (mut project, id, _) = scene();
+    let k = 60_u64;
+    let total = 100 * k + 2;
+    let time = |i: u64| RATE.tick_of(11 + i as i64);
+    let comp = project.comp_mut(id).unwrap();
+    comp.duration = time(total);
+    comp.work_area = (time(0), comp.duration);
+    let layer = &mut comp.layers[0];
+    layer.in_point = time(0);
+    layer.out_point = time(90 * k + 1);
+    let start = RATE.tick_of(7);
+    layer.start_time = start;
+    let opacity = |i, percent| Keyframe::new(time(i) - start, Value::Scalar(percent)).hold();
+    layer.props.prop_mut("transform/opacity").unwrap().keys = vec![opacity(0, 100.0), opacity(71 * k - 1, 0.0), opacity(71 * k, 100.0)];
+    let pose = |i, x| Keyframe::new(time(i) - start, Value::Vec3([x, 24.0, 0.0]));
+    layer.props.prop_mut("transform/position").unwrap().keys =
+        vec![pose(0, 32.0).hold(), pose(80 * k, 32.0), pose(80 * k + k / 2, 52.0), pose(81 * k - 1, 32.0)];
+
+    let settings = RenderSettings::default();
+    let output = OutputModule::for_format(OutputFormat::Hevc);
+    let job = job(&project, id, &settings, &output, "spans.mp4");
+    let mut cx = Cx::new(&job);
+    let plan = |cx: &Cx<'_>, room| super::plan(cx, cx.comp().unwrap(), total, k as u32, true, room);
+    cx.exact_holds = false;
+    assert!(plan(&cx, 1 << 20).is_none());
+    cx.exact_holds = true;
+    assert!(plan(&cx, 1).is_none());
+    let hits = plan(&cx, 1 << 20).unwrap();
+    let fresh = [0, 70, 71, 80, 81, 90, 91];
+    let mut actual = hits.iter();
+    for group in 0..100 {
+        if fresh.contains(&group) {
+            continue;
+        }
+        let hit = actual.next().unwrap();
+        assert_eq!(hit.at, group * k);
+        let captured = fresh.partition_point(|&g| g < group) * k as usize;
+        assert_eq!((hit.source, hit.captured), (captured - k as usize, captured));
+    }
+    assert!(actual.next().is_none(), "tail cannot supply or consume a full group");
+}
+
+fn assert_seeks(project: &Project, id: ItemId, frames: usize, exact_holds: bool, verify: impl Fn(usize, &Image)) {
     let dir = tempfile::tempdir().unwrap();
     let mut output = OutputModule::for_format(OutputFormat::Hevc);
     output.codec.rate_control = RateControlMode::Quality;
@@ -185,7 +257,7 @@ fn assert_seeks(project: &Project, id: ItemId, frames: usize, verify: impl Fn(us
             false,
             Default::default(),
             |cx| {
-                cx.exact_holds = false;
+                cx.exact_holds = exact_holds;
                 cx.splice_replay = splice;
             },
             |cx| {
