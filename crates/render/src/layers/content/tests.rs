@@ -81,9 +81,15 @@ fn glyph_shutter_keeps_empty_samples_in_the_denominator() {
 }
 
 #[test]
-fn incompatible_scales_and_distant_origins_render_only_the_center_result() {
+fn distant_origins_decline_the_union_before_allocating_it() {
+    let a = SourceWindow { size: [139, 87], offset: [-0.25, 3.75], scale: 1.0 };
+    let b = SourceWindow { offset: [12000.0, -12000.0], ..a };
+    assert!(SourceWindow::union([a, b].into_iter()).is_none());
+}
+
+#[test]
+fn incompatible_scales_render_only_the_center_result() {
     let (mut project, id, comp) = scene();
-    let distant = rect(&mut project, &comp, [12000.0, -12000.0]);
     let mut scaled = rect(&mut project, &comp, [12.0, 8.0]);
     let times = [Tick::ZERO, Tick::from_seconds_f64(1.0)];
     scaled.props.prop_mut("transform/scale").unwrap().keys =
@@ -91,7 +97,5 @@ fn incompatible_scales_and_distant_origins_render_only_the_center_result() {
     let r = Renderer::new(&project, &NoFootage, RenderOpts::default());
     let ctx = EvalCtx::new(&project, id, &comp, Tick::from_seconds_f64(0.5));
     assert_ne!(r.raster_scale(&ctx.at(times[0]), &scaled), r.raster_scale(&ctx.at(times[1]), &scaled));
-    for layer in [&scaled, &distant] {
-        identical(r.blurred_source(&ctx, layer, &times).unwrap(), r.source(&ctx, layer).unwrap());
-    }
+    identical(r.blurred_source(&ctx, &scaled, &times).unwrap(), r.source(&ctx, &scaled).unwrap());
 }
