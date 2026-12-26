@@ -531,10 +531,23 @@ impl Image {
     }
     /// Blend `src` (same size) onto self with a mode and opacity.
     pub fn blend_from(&mut self, src: &Image, mode: BlendMode, opacity: f32, seed: u32) {
-        let w = self.width as usize;
-        self.data.par_chunks_mut(w.max(1)).zip(src.data.par_chunks(w.max(1))).enumerate().for_each(|(y, (d, s))| {
-            for x in 0..d.len() {
-                let mut sp = s[x];
+        self.blend_from_at(src, 0, 0, mode, opacity, seed);
+    }
+    /// [`Image::blend_from`] of a `src` that covers only the part of self at `(x0, y0)`:
+    /// pixels outside it are untouched (a stencil mode, which acts there, is the caller's
+    /// to keep to the whole image). The dissolve grain is at self's coordinates.
+    pub fn blend_from_at(&mut self, src: &Image, x0: u32, y0: u32, mode: BlendMode, opacity: f32, seed: u32) {
+        let (w, sw) = (self.width as usize, src.width as usize);
+        if w == 0 || sw == 0 {
+            return;
+        }
+        let (x0, y0) = (x0 as usize, y0 as usize);
+        self.data.par_chunks_mut(w).skip(y0).take(src.height as usize).zip(src.data.par_chunks(sw)).enumerate().for_each(|(j, (d, s))| {
+            let y = y0 + j;
+            for (i, &px) in s.iter().enumerate() {
+                let x = x0 + i;
+                let Some(dst) = d.get_mut(x) else { continue };
+                let mut sp = px;
                 if sp[3] <= 0.0 && !mode.is_stencil() {
                     continue;
                 }
@@ -542,7 +555,7 @@ impl Image {
                     *c *= opacity;
                 }
                 let n = if matches!(mode, BlendMode::Dissolve | BlendMode::DancingDissolve) { hash_noise(x as u32, y as u32, seed) } else { 0.5 };
-                d[x] = blend_pixel(mode, d[x], sp, n);
+                *dst = blend_pixel(mode, *dst, sp, n);
             }
         });
     }

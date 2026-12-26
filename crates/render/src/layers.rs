@@ -540,42 +540,37 @@ impl<'a> Renderer<'a> {
     }
 
     /// Canvas pixels that compositing `buf` for `layer` can change: the transformed buffer's
-    /// bounds plus the resampling footprint. Stencil/silhouette modes, motion blur and
-    /// perspective fall back to the whole canvas.
+    /// bounds (at every motion-blur sub-sample) plus the resampling footprint. A track matte
+    /// or Preserve Transparency only narrows that. Stencil/silhouette modes and perspective
+    /// fall back to the whole canvas.
     ///
     /// A quantised buffer placed pixel-exactly (integer translation, Normal, 100%) over a blank
     /// canvas leaves exactly its own (quantised) pixels: nothing to re-quantise.
-    fn footprint(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, opacity: f32, blank: bool) -> Region {
-        if layer.blend_mode.is_stencil() || self.mb_samples(ctx, layer, buf) > 1 {
+    fn footprint(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, opacity: f32, blank: bool, size: (u32, u32)) -> Region {
+        if layer.blend_mode.is_stencil() {
             return Region::Full;
         }
-        let m = self.buf_matrix(ctx, layer, buf);
-        if !m.is_affine() {
+        let pl = self.placement(ctx, layer, buf);
+        if pl.matrices.iter().any(|m| !m.is_affine()) {
             return Region::Full;
         }
         let matte = layer.track_matte.is_some_and(|tm| tm.layer != layer.id && ctx.comp.layer(tm.layer).is_some());
-        let k = &m.0;
-        let integral = |v: f64| v == v.round();
         if blank
+            && pl.matrices.len() == 1
             && layer.blend_mode == BlendMode::Normal
             && opacity == 1.0
             && !matte
             && !layer.preserve_transparency
             && self.pipe.to_blend().is_none()
-            && k[0][0] == 1.0
-            && k[1][1] == 1.0
-            && k[0][1] == 0.0
-            && k[1][0] == 0.0
-            && integral(k[0][2])
-            && integral(k[1][2])
         {
-            return Region::Empty;
+            let k = &pl.matrices[0].0;
+            let integral = |v: f64| v == v.round();
+            if k[0][0] == 1.0 && k[1][1] == 1.0 && k[0][1] == 0.0 && k[1][0] == 0.0 && integral(k[0][2]) && integral(k[1][2]) {
+                return Region::Empty;
+            }
         }
-        let (w, h) = (buf.img.width as f64, buf.img.height as f64);
-        let c = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(x, y)| m.apply(vec2(x, y)));
-        let (x0, x1) = (c.iter().map(|p| p.x).fold(f64::INFINITY, f64::min), c.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max));
-        let (y0, y1) = (c.iter().map(|p| p.y).fold(f64::INFINITY, f64::min), c.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max));
-        color::PxRect::covering(x0, y0, x1, y1, 3.0).map_or(Region::Full, Region::Rect)
+        let r = land_rect(&pl, buf, size.0, size.1);
+        if r.x0 >= r.x1 || r.y0 >= r.y1 { Region::Empty } else { Region::Rect(r) }
     }
 
     /// How a processed layer buffer lands in the output: one buffer → output matrix, or one per
@@ -621,14 +616,26 @@ impl<'a> Renderer<'a> {
         if let [m] = pl.matrices.as_slice() {
             return composite_warp_changed(target, &buf.img, m, &opts, quantize);
         }
-        // Sub-samples sum straight into one buffer (each warp is row-parallel).
-        let mut acc = Image::new(target.width, target.height);
+        // Sub-samples sum straight into one buffer (each warp is row-parallel), only as big
+        // as where they land: outside that the sum is transparent and blends to nothing.
+        // A stencil mode acts outside the layer too, so it keeps the whole canvas.
+        let rect = if mode.is_stencil() {
+            color::PxRect { x0: 0, y0: 0, x1: target.width, y1: target.height }
+        } else {
+            let r = land_rect(pl, buf, target.width, target.height);
+            self.clip.map_or(r, |c| r.intersect(c.clamp_to(target.width, target.height)))
+        };
+        if rect.x0 >= rect.x1 || rect.y0 >= rect.y1 {
+            return None;
+        }
+        let mut acc = Image::new(rect.x1 - rect.x0, rect.y1 - rect.y0);
         let k = 1.0 / pl.matrices.len() as f32;
         let mut source = effectcraft_raster::warp::WarpSource::new(&buf.img);
+        let shift = Mat3::translate(vec2(-f64::from(rect.x0), -f64::from(rect.y0)));
         for m in &pl.matrices {
-            source.accumulate(&mut acc, m, opts.sampling, k);
+            source.accumulate(&mut acc, &(shift * *m), opts.sampling, k);
         }
-        target.blend_from(&acc, mode, opacity, pl.seed);
+        target.blend_from_at(&acc, rect.x0, rect.y0, mode, opacity, pl.seed);
         None
     }
 
@@ -682,7 +689,7 @@ impl<'a> Renderer<'a> {
         let changed = if st.plain {
             // Pixels the warp tracks are quantised as it blends them (nothing left to do); the
             // footprint is still needed when it doesn't, or when no pixel needs quantising.
-            let footprint = self.footprint(ctx, layer, &st.body, opacity, blank);
+            let footprint = self.footprint(ctx, layer, &st.body, opacity, blank, (canvas.width, canvas.height));
             let quantize = if footprint == Region::Empty { None } else { self.pipe.levels };
             let blend = PlacementBlend { mode: layer.blend_mode, opacity, quantize };
             // (a profile times each layer's drawing)
