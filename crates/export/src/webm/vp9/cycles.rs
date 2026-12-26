@@ -23,7 +23,7 @@ const LIMIT: usize = 16 << 20;
 struct Group {
     source: Option<usize>,
     last_use: usize,
-    packets: Vec<Frame>,
+    packets: Vec<Option<Frame>>,
 }
 
 pub(in crate::webm) struct Cycles {
@@ -118,10 +118,18 @@ impl Cycles {
         let group = &mut self.groups[source];
         let final_use = group.last_use == range.start as usize / self.keyint;
         let finished = range.end == self.end;
-        let mut frames = Vec::new();
+        let mut frames = Vec::with_capacity((range.end - range.start) as usize);
         for i in range {
-            let packet = group.packets.get(i as usize % self.keyint).ok_or_else(invalid)?;
-            let mut frame = packet.clone();
+            let packet = group.packets.get_mut(i as usize % self.keyint).ok_or_else(invalid)?;
+            // Transfer the final occurrence to the ordinary cluster window.
+            // Keep slot indices stable until all its batches have been read.
+            let mut frame = if final_use {
+                let owned = packet.take().ok_or_else(invalid)?;
+                self.room += payload(&owned);
+                owned
+            } else {
+                packet.clone().ok_or_else(invalid)?
+            };
             frame.ms = frame_ms(rate, i);
             frame.prev_ms = Some(frame_ms(rate, i - 1));
             frames.push(frame);
@@ -131,6 +139,10 @@ impl Cycles {
         }
         Ok(frames)
     }
+}
+
+fn payload(frame: &Frame) -> usize {
+    frame.data.len().saturating_add(frame.alpha.as_ref().map_or(0, Vec::len))
 }
 
 impl Group {
@@ -147,15 +159,14 @@ impl Group {
         {
             return Err(ReplayMiss::Capture);
         }
-        let bytes = frame.data.len().saturating_add(frame.alpha.as_ref().map_or(0, Vec::len));
-        *room = room.checked_sub(bytes).ok_or(ReplayMiss::Storage)?;
-        self.packets.push(frame.clone());
+        *room = room.checked_sub(payload(frame)).ok_or(ReplayMiss::Storage)?;
+        self.packets.push(Some(frame.clone()));
         Ok(())
     }
 
     fn release(&mut self, room: &mut usize) {
-        for frame in self.packets.drain(..) {
-            *room += frame.data.len() + frame.alpha.as_ref().map_or(0, Vec::len);
+        for frame in self.packets.drain(..).flatten() {
+            *room += payload(&frame);
         }
     }
 }
@@ -188,11 +199,11 @@ fn schedule(hits: &[Hit], keyint: usize, count: usize, mut room: usize) -> Optio
         return None;
     }
     for group in groups.iter_mut().filter(|g| g.last_use != 0) {
-        if keyint.checked_mul(size_of::<Frame>())? > room {
+        if keyint.checked_mul(size_of::<Option<Frame>>())? > room {
             return None;
         }
         group.packets.try_reserve_exact(keyint).ok()?;
-        room = room.checked_sub(group.packets.capacity() * size_of::<Frame>())?;
+        room = room.checked_sub(group.packets.capacity() * size_of::<Option<Frame>>())?;
     }
     Some((groups, room))
 }
