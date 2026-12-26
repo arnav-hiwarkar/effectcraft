@@ -810,15 +810,23 @@ pub fn draw_warps_bytes<S: AsRef<Image> + Sync>(dst: &mut [[u8; 4]], width: u32,
 /// and dissolve seed coordinates global. Only destination addresses move.
 /// Return the enclosing 4:2:0 cells as luma columns, with two tightly
 /// packed rows in scratch. An empty range means both rows are clear.
-pub fn draw_byte_pair<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, scratch: &mut Vec<[u8; 4]>) -> std::ops::Range<usize> {
+/// If earlier layers have already been drawn, pass both full rows as
+/// `base`. No part of those rows can be assumed clear.
+pub fn draw_byte_pair<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, base: Option<&[[u8; 4]]>, scratch: &mut Vec<[u8; 4]>) -> std::ops::Range<usize> {
     let active = warps.iter().filter(|warp| warp.y.start < top.saturating_add(2) && top < warp.y.end);
     scratch.clear();
-    let Some(cols) = active.clone().map(|warp| warp.cols.clone()).reduce(|a, b| a.start.min(b.start)..a.end.max(b.end)) else {
-        return 0..0;
-    };
-    let cells = (cols.start & !1)..cols.end.next_multiple_of(2);
-    if !cells.is_empty() {
+    let cells = if let Some(px) = base {
+        scratch.extend_from_slice(px);
+        0..px.len() / 2
+    } else {
+        let Some(cols) = active.clone().map(|warp| warp.cols.clone()).reduce(|a, b| a.start.min(b.start)..a.end.max(b.end)) else {
+            return 0..0;
+        };
+        let cells = (cols.start & !1)..cols.end.next_multiple_of(2);
         scratch.resize(2 * cells.len(), [0; 4]);
+        cells
+    };
+    if !cells.is_empty() {
         for warp in active {
             warp.band(top, cells.start, scratch, cells.len());
         }
@@ -1277,7 +1285,7 @@ mod tests {
         assert!(got.iter().map(|p| crate::expand_u8(*p)).eq(want.data.iter().copied()));
         let mut scratch = Vec::new();
         for (pair, expected) in got.chunks_exact(320).enumerate() {
-            let cols = draw_byte_pair(&later, pair * 2, &mut scratch);
+            let cols = draw_byte_pair(&later, pair * 2, None, &mut scratch);
             let mut pair_pixels = [[0; 4]; 320];
             for (dst, src) in pair_pixels.chunks_exact_mut(160).zip(scratch.chunks_exact(cols.len().max(1))) {
                 dst[cols.clone()].copy_from_slice(src);
@@ -1309,7 +1317,7 @@ mod tests {
         draw_warps_bytes(&mut reference, 160, &layers, None);
         let mut scratch = Vec::new();
         for (pair, rows) in reference.chunks_exact(320).enumerate() {
-            let cols = draw_byte_pair(&layers, pair * 2, &mut scratch);
+            let cols = draw_byte_pair(&layers, pair * 2, None, &mut scratch);
             assert_eq!(scratch.len(), 2 * cols.len());
             if cols.is_empty() {
                 assert!(rows.iter().all(|px| *px == [0; 4]));

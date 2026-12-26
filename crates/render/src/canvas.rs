@@ -32,8 +32,8 @@ pub(crate) struct Canvas {
     bytes: usize,
 }
 
-/// A still-deferred byte canvas. Consumers can finish complete row pairs
-/// without materializing the canvas. Valid only during the render call.
+/// A byte canvas and any deferred layers above it. Consumers can finish
+/// row pairs without expanding to float. Valid only during the render call.
 pub struct ByteRows<'a> {
     canvas: &'a Canvas,
     to: Pack,
@@ -59,7 +59,9 @@ impl ByteRows<'_> {
             scratch.clear();
             return 0..0;
         }
-        let cols = effectcraft_raster::warp::draw_byte_pair(&self.canvas.waiting, 2 * pair, scratch);
+        let len = 2 * w as usize;
+        let base = self.canvas.px.as_ref().map(|px| &px[pair * len..][..len]);
+        let cols = effectcraft_raster::warp::draw_byte_pair(&self.canvas.waiting, 2 * pair, base, scratch);
         self.to.convert(scratch);
         cols
     }
@@ -135,7 +137,7 @@ impl Canvas {
     }
 
     pub fn byte_rows(&self, to: Pack) -> Option<ByteRows<'_>> {
-        (self.px.is_none() && self.img.is_none() && self.waiting.iter().all(Warp::draws_bytes)).then_some(ByteRows { canvas: self, to })
+        (self.img.is_none() && self.waiting.iter().all(Warp::draws_bytes)).then_some(ByteRows { canvas: self, to })
     }
 
     /// The bytes of [`Canvas::finish`]. The image need not exist for them, if all layers of an 8 bpc
