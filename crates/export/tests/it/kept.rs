@@ -789,6 +789,68 @@ fn av1_fanout_interleaves_cached_and_fresh_groups_with_live_opus() {
 }
 
 #[test]
+fn cold_generated_sequence_groups_returns_before_the_first_progress_callback() {
+    const CHILD: &str = "EFFECTCRAFT_COLD_SEQUENCE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        for off in ["", "EFFECTCRAFT_TESSERA", "EFFECTCRAFT_TESSERA_SEQUENCE_REPEATS"] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", "kept::cold_generated_sequence_groups_returns_before_the_first_progress_callback", "--nocapture"])
+                .env(CHILD, off)
+                .env_remove("EFFECTCRAFT_TESSERA")
+                .env_remove("EFFECTCRAFT_TESSERA_SEQUENCE_REPEATS")
+                .env_remove("EFFECTCRAFT_SEQUENCE_PARALLEL")
+                .env("EFFECTCRAFT_PNG_CYCLE", "0")
+                .env("EFFECTCRAFT_CPU_INFLIGHT", "6")
+                .env("RAYON_NUM_THREADS", "6");
+            if !off.is_empty() {
+                child.env(off, "0");
+            }
+            assert!(child.status().unwrap().success());
+        }
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (mut p, comp) = project(dir.path());
+    let c = p.comp_mut(comp).unwrap();
+    c.layers.truncate(2);
+    c.duration = at(6);
+    c.layers[1].props.prop_mut("transform/position").unwrap().keys = [6.0, 51.0, 6.0, 23.0, 51.0, 6.0]
+        .into_iter()
+        .enumerate()
+        .map(|(i, x)| Keyframe::new(at(i as i64), Value::Vec3([x, 24.0, 0.0])))
+        .collect();
+    let path = dir.path().join("batch_[#####].tga");
+    let path = path.to_str().unwrap();
+    let cache = DiskCache::open(dir.path().join("cold-cache"), 1 << 26).unwrap();
+    let run = |keep: bool| {
+        let job = Job {
+            project: &p,
+            footage: &MediaPool::new(),
+            expr: None,
+            accel: None,
+            comp,
+            settings: &RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
+            output: &OutputModule::for_format(OutputFormat::TargaSequence),
+            path,
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { strict_footage: true, kept: keep.then_some(cache.as_ref()), ..Default::default() },
+        };
+        let report = export(&job, &mut |_| true).unwrap();
+        let files: Vec<_> = (0..6).map(|k| std::fs::read(sequence_path(path, k)).unwrap()).collect();
+        assert_eq!(report.bytes, files.iter().map(|f| f.len() as u64).sum::<u64>());
+        (files, report.timing.encoder)
+    };
+    let (fresh, _) = run(false);
+    assert_eq!(fresh[0], fresh[5]);
+    assert_ne!(fresh[2], fresh[3]);
+    let (actual, label) = run(true);
+    assert_eq!(actual, fresh);
+    assert_eq!(label.contains("3 files reused within this sequence"), std::env::var_os(CHILD).unwrap().is_empty(), "{label}");
+}
+
+#[test]
 fn same_job_sequence_replay_preserves_irregular_poses_and_a_single_frame_edit() {
     // Isolate the switch and make the admission windows smaller than the
     // irregular pattern. No global process settings change in the parent.

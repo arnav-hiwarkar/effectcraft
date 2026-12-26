@@ -1124,6 +1124,64 @@ impl<'c, 'a> Stream<'c, 'a> {
         self.sequence_generation.is_some_and(|generation| self.kept.cache.drop_generation() == generation)
     }
 
+    /// A cold writer cannot supply a file from the batch still being drawn.
+    /// For self-contained artwork, attach returning runs to the first draw
+    /// only when both the renderer and the independent file key agree.
+    pub fn group_sequence(&self, runs: &mut Vec<(Option<u64>, Vec<u64>)>) -> u64 {
+        use effectcraft_project::LayerSource;
+
+        // Admission caps a batch at sixteen. Don't walk the project on
+        // continuous motion, an adjacent hold or an undecided compositor.
+        if !(3..=16).contains(&runs.len())
+            || !self.can_repeat_files()
+            || !self.cx.sound()
+            || self.cx.choice().is_none_or(|c| c.renderer != JobRenderer::Cpu)
+            || (self.cx.settings.storage_overflow && self.cx.options.storage.is_some() && !self.cx.options.overflow.is_empty())
+            || !runs.iter().enumerate().any(|(i, (key, _))| key.is_some() && runs[..i].iter().any(|(old, _)| old == key))
+        {
+            return 0;
+        }
+        let unproxied = |id| self.cx.project.item(id).is_some_and(|item| item.proxy.is_none());
+        if !unproxied(self.cx.job.comp)
+            || self.comp.essential.is_some()
+            || !self.comp.layers.iter().all(|l| {
+                l.effects().is_none_or(|g| g.children.is_empty())
+                    && match l.source {
+                        LayerSource::Solid { item } => unproxied(item),
+                        LayerSource::Shape | LayerSource::Null => true,
+                        _ => false,
+                    }
+            })
+        {
+            return 0;
+        }
+        let on = JobRenderer::Cpu;
+        let plan = self.keys.get_or_init(|| StreamKeys {
+            on,
+            frames: FrameKeys::new(&self.cx.renderer_on(on), self.cx.job.comp),
+            actions: None,
+            recurring_files: false,
+        });
+        if plan.on != on || !plan.frames.stable_inputs() {
+            return 0;
+        }
+        let mut first = HashMap::new();
+        let mut joined = 0;
+        for i in 0..runs.len() {
+            let (before, rest) = runs.split_at_mut(i);
+            let (Some(held), frames) = &mut rest[0] else { continue };
+            let Some(&k) = frames.first() else { continue };
+            let Some(key) = self.piece_key(k..k + 1, &plan.frames, on) else { continue };
+            let slot = *first.entry((*held, key)).or_insert(i);
+            if let Some((_, previous)) = before.get_mut(slot) {
+                joined += frames.len() as u64;
+                previous.append(frames);
+            }
+        }
+        runs.retain(|(_, run)| !run.is_empty());
+        joined
+    }
+
     /// Revisit only misses in this admission window. A previous batch may
     /// have queued a matching file since planning. The writer never waits
     /// for us and we never flush it. Membership is only a hint, so these

@@ -24,7 +24,7 @@ The app attaches a GPU, layer caches and, by default, a disk cache to every expo
 |Exact holds, one stream|Yes, once the job has settled on the CPU. Each reused picture passes on the record of the files it was drawn from.|
 |Exact holds, parallel groups|Yes, on the CPU and on the GPU, for any comp. The frames that one pass asks for are grouped by the renderer's picture key and each picture is drawn once. 4:2:0 encoder input only, so not ProRes or VP9 with alpha.|
 |Tiles, card holds|Yes, on the same terms.|
-|Sequence repeats|Yes, for strict CPU image sequences with a disk cache. Each hit needs a file already stored in an earlier batch of this job.|
+|Sequence repeats|Yes, for strict CPU image sequences with a disk cache. Generated art can share a draw in the current batch. Later batches can read a verified file.|
 |Group repeats|Yes, and only there: they need the disk cache. With a settled CPU renderer or a single GPU encoding lane.|
 |Affine holds|Yes for movies settled on the CPU. The held picture carries its file record across batches.|
 |HEVC and AV1 MP4 period and splice replay|Eligible generated artwork on a settled CPU when the disk schedule leaves the entire movie fresh. AV1 requires 8-bit Main and no held-inter mode.|
@@ -75,6 +75,11 @@ TIFF, JPEG and EXR. It runs after renderer selection on eligible CPU jobs.
 It leaves in-memory holds, active PNG cycles and per-frame logging alone.
 Set `EFFECTCRAFT_TESSERA_SEQUENCE_REPEATS=0` to disable it. The feature switch
 takes precedence over `EFFECTCRAFT_TESSERA`, including an explicit global opt-out.
+
+Within one batch, returning solids and shapes without effects or proxies can
+share their first draw and encode when the renderer and file keys both match.
+Each requested destination still receives its own file. This path leaves
+parallel still encoding and storage overflow alone.
 
 At each batch, earlier exports keep priority. For a remaining picture, the
 writer's full frame and output key must match a previous capture in this job.

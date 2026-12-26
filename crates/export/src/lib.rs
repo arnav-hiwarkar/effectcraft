@@ -728,11 +728,26 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
             }
             ks = rest;
         }
-        let all = ks.clone();
+        let mut all = ks.clone();
         // Frames that show one picture are one file's bytes, written once per frame. (A strict
         // job into memory writes as it encodes, each file on its own budget.)
         let streamed = cx.sink.is_some() && cx.options.strict_footage;
-        let runs = if streamed { ks.iter().map(|k| (None, vec![*k])).collect() } else { cx.timed(pipeline::Stage::Render, || cx.runs(comp, &ks)) };
+        let mut runs = if streamed { ks.iter().map(|k| (None, vec![*k])).collect() } else { cx.timed(pipeline::Stage::Render, || cx.runs(comp, &ks)) };
+        if !parallel
+            && held.is_none()
+            && cycle.is_none()
+            && reuse.is_none()
+            && matte.is_none()
+            && let Some(stream) = &stream
+        {
+            let joined = cx.timed(pipeline::Stage::Render, || stream.group_sequence(&mut runs));
+            if joined > 0 {
+                cx.sequence_repeats.fetch_add(joined, std::sync::atomic::Ordering::Relaxed);
+                // Only representatives enter the damage walk. It already
+                // handles gaps between requests (e.g. Skip Existing Files).
+                all = runs.iter().filter_map(|(_, run)| run.first().copied()).collect();
+            }
+        }
         // A cache hit between two equal poses can make them neighbours
         // in runs. Keep neither encoded bytes nor pixels across a callback
         // without a self-contained final draw. Inspect before put_file
