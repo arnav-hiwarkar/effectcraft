@@ -1,0 +1,17 @@
+name: Movie verifier controls
+on:
+  push:
+    branches: [10wh/gates]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update -q && sudo apt-get install -qy ffmpeg
+      - run: python3 bench/test_gates.py -v
