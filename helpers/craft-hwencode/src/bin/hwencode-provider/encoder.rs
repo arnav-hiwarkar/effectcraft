@@ -1,3 +1,5 @@
+mod overlap;
+
 use std::env;
 #[cfg(unix)]
 use std::fs::File;
@@ -22,6 +24,7 @@ use serde_json::{Value, json};
 use super::modes::Modes;
 use super::nvenc::{self, Trial};
 use super::packets::{Packet, Packets};
+use super::tail::Tail;
 use super::{DELAY, Open, Result, invalid};
 
 #[derive(Clone, Copy)]
@@ -105,7 +108,7 @@ pub(super) struct Install {
     pub trial: Trial,
     pub modes: Modes,
     pub mf_compact: bool,
-    pub hold_frames: Option<u64>,
+    pub tail: Option<Tail>,
     #[cfg(unix)]
     file: File,
     #[cfg(unix)]
@@ -193,10 +196,18 @@ impl Install {
         };
         let trial = Trial::parse(env::var_os("EFFECTCRAFT_NVENC_TRIAL").as_deref(), api, rate, reorder)?;
         let explicit_rate = env::var_os("EFFECTCRAFT_HW_RATE").is_some();
-        let hold_frames = hold_length(api, tuning, reorder)?;
-        let mf_compact = api == "mf" && (tuning == Some("--mf-compact") || hold_frames.is_some());
+        let tail = match (api, tuning) {
+            ("nvenc", Some(arg)) if arg.starts_with("--nvenc-tail=") => {
+                if reorder || trial != Trial::Off || !matches!(rate, Rate::Vbr) {
+                    return Err(invalid("NVENC tail requires VBR without B pictures or tuning"));
+                }
+                Some(Tail::parse(&arg["--nvenc-tail=".len()..])?)
+            }
+            _ => hold_length(api, tuning, reorder)?.map(|n| Tail::new(n, n)).transpose()?,
+        };
+        let mf_compact = api == "mf" && (tuning == Some("--mf-compact") || tail.is_some());
         let (intel_trial, modes) = match tuning {
-            Some(_) if mf_compact || mf_b1 || hold_frames.is_some() => (None, Modes::Bitrate),
+            Some(_) if mf_compact || mf_b1 || tail.is_some() => (None, Modes::Bitrate),
             Some(arg) => {
                 if let Some(value) = arg.strip_prefix("--intel-tune=") {
                     (Some(super::intel::Trial::parse(value, api, intel, reorder)?), Modes::Bitrate)
@@ -216,7 +227,7 @@ impl Install {
             rate,
             modes,
             mf_compact,
-            hold_frames,
+            tail,
             #[cfg(unix)]
             file,
             #[cfg(unix)]
@@ -245,7 +256,7 @@ impl Install {
     }
 
     pub fn vaapi_loop(&self) -> bool {
-        self.modes.surface_probe() || (self.api == "vaapi" && self.hold_frames.is_some())
+        self.modes.surface_probe() || (self.api == "vaapi" && self.tail.is_some())
     }
 
     fn probe_copies(&self, p: &Open) -> u64 {
@@ -257,7 +268,7 @@ impl Install {
     pub fn probe_inputs(&self, p: &Open) -> u64 {
         if self.mf_compact {
             self.forced_probe() + 2
-        } else if self.modes.clone_probe() || self.vaapi_loop() || p.nvenc_cq.is_some() {
+        } else if self.modes.clone_probe() || self.vaapi_loop() || p.nvenc_cq.is_some() || self.tail.is_some() {
             1
         } else {
             self.preroll()
@@ -321,11 +332,20 @@ impl Install {
                 format!("hwupload=extra_hw_frames={}", queue.extra)
             };
             let mut filter = format!("{upload},loop=loop={copies}:size=1:start={start}");
-            if let Some(frames) = self.hold_frames {
+            if let Some(tail) = self.tail {
                 // EOF follows the first movie picture. Clone only that final
                 // uploaded surface, never the last black probe picture.
-                filter.push_str(&format!(",tpad=start_mode=clone:stop_mode=clone:stop={}", frames - 1));
+                filter.push_str(&format!(",tpad=start_mode=clone:stop_mode=clone:stop={}", tail.held - 1));
             }
+            c.arg("-vf").arg(filter);
+        } else if let Some(tail) = self.tail {
+            // Clone on the CUDA side of upload. The first raw input is
+            // black, the last is the actual final movie picture.
+            let filter = format!(
+                "hwupload_cuda=device=0,tpad=start={}:start_mode=clone:stop={}:stop_mode=clone",
+                self.probe_copies(p),
+                tail.held - 1
+            );
             c.arg("-vf").arg(filter);
         } else if self.modes.clone_probe() || p.nvenc_cq.is_some() {
             let mut filter = format!("tpad=start={}:start_mode=clone:stop_mode=clone", self.probe_copies(p));
@@ -405,6 +425,7 @@ pub(super) struct Encoder {
     child: Guard,
     input: Option<SyncSender<Vec<u8>>>,
     written: Receiver<Output<Vec<u8>>>,
+    overlap: Option<overlap::Overlap>,
     output: Receiver<Output<Packet>>,
     terminal: Arc<ReaderEnd>,
 }
@@ -503,7 +524,7 @@ impl Encoder {
         let writes = started.clone();
         let inputs = install.probe_inputs(p);
         let copies = install.probe_copies(p);
-        let held = install.hold_frames;
+        let tail = install.tail;
         thread::Builder::new().spawn(move || {
             for (ordinal, frame) in (1u64..).zip(frames) {
                 // Permit the loop's output only when its source write starts.
@@ -515,10 +536,12 @@ impl Encoder {
                     return;
                 }
                 // tpad cannot release clones until stdin closes. Grant them
-                // only after the sole movie write succeeds. The bounded
-                // output channel can backpressure the child after EOF.
-                if let Some(frames) = held.filter(|_| ordinal == inputs + 1) {
-                    writes.fetch_add(frames - 1, Ordering::Release);
+                // only once the final raw movie input has been written.
+                if let Some(tail) = tail {
+                    let extra = tail.extra_credit(ordinal, inputs);
+                    if extra > 0 {
+                        writes.fetch_add(extra, Ordering::Release);
+                    }
                 }
                 if ack.send(Ok(Some(frame))).is_err() {
                     return;
@@ -549,7 +572,7 @@ impl Encoder {
                 }
             }
         })?;
-        Ok(Self { child, input: Some(input), written, output, terminal })
+        Ok(Self { child, input: Some(input), written, output, terminal, overlap: overlap::Overlap::trial(install, p) })
     }
 
     // Check before Guard kills the process. A pipe failure alone does not
@@ -588,11 +611,6 @@ impl Encoder {
         input.try_send(frame).map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "picture writer unavailable"))
     }
 
-    pub fn write(&self, frame: Vec<u8>, by: Instant) -> Result<Vec<u8>> {
-        self.submit(frame)?;
-        receive(&self.written, by)?.ok_or_else(|| invalid("picture pipe closed early"))
-    }
-
     pub fn preroll(
         &self,
         picture: &mut super::Picture,
@@ -625,6 +643,9 @@ impl Encoder {
     }
 
     pub fn close_input(&mut self, by: Instant) -> Result<()> {
+        if let Some(queue) = &mut self.overlap {
+            queue.join(&self.written)?;
+        }
         self.input.take();
         if receive(&self.written, by)?.is_some() {
             return Err(invalid("unexpected write acknowledgement"));
@@ -772,6 +793,41 @@ mod matrix_tests {
     use crate::provider::{FORMATS, Surface};
 
     #[test]
+    fn nvenc_clones_the_last_uploaded_movie_frame_after_the_unmodified_intro() {
+        let tail = Tail::new(300, 282).unwrap();
+        let install = Install {
+            modes: Modes::Bitrate,
+            mf_compact: false,
+            tail: Some(tail),
+            api: "nvenc",
+            rate: Rate::Vbr,
+            trial: Trial::Off,
+            intel_trial: None,
+            reorder: false,
+            file: File::open(std::env::current_exe().unwrap()).unwrap(),
+            node: None,
+        };
+        for (codec, profile, depth) in FORMATS {
+            let plan: Open = serde_json::from_value(json!({
+                "job":1,"device":"nvenc","codec":codec,"profile":profile,"bit_depth":depth,
+                "width":3840,"height":2160,"rate":[30000,1001],"bitrate_kbps":18000,"keyint":60,
+                "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},"slots":[]
+            }))
+            .unwrap();
+            let cmd = install.command(&plan, Trial::Off).unwrap();
+            let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+            let filter = args.windows(2).find(|pair| pair[0] == "-vf").unwrap()[1];
+            let (upload, pad) = filter.split_once(',').unwrap();
+            assert!(upload.starts_with("hwupload_cuda="));
+            assert!(pad.contains("start_mode=clone") && pad.contains("stop_mode=clone"));
+            let count = |prefix: &str| pad.split(':').find_map(|s| s.strip_prefix(prefix)).unwrap().parse::<u64>().unwrap();
+            assert_eq!(count("tpad=start=") + install.probe_inputs(&plan), install.preroll());
+            assert_eq!(count("stop=") + tail.inputs(), tail.frames);
+            assert!(install.probe_inputs(&plan) + tail.inputs() < (install.preroll() + tail.frames) / 10);
+        }
+    }
+
+    #[test]
     fn vaapi_hold_expands_only_the_final_uploaded_picture_and_requires_an_exact_count() {
         for count in ["0", "1", "601", "-1", "2,scale=1", "999999999999999999999"] {
             assert!(hold_length("vaapi", Some(&format!("--vaapi-hold={count}")), false).is_err());
@@ -785,7 +841,7 @@ mod matrix_tests {
             let install = Install {
                 modes: Modes::Bitrate,
                 mf_compact: false,
-                hold_frames: hold_length("vaapi", Some(&selector), false).unwrap(),
+                tail: hold_length("vaapi", Some(&selector), false).unwrap().map(|n| Tail::new(n, n).unwrap()),
                 api: "vaapi",
                 rate: Rate::Vbr,
                 trial: Trial::Off,
@@ -826,7 +882,7 @@ mod matrix_tests {
                 let install = Install {
                     modes,
                     mf_compact: false,
-                    hold_frames: None,
+                    tail: None,
                     api: "vaapi",
                     rate: Rate::Vbr,
                     trial: Trial::Off,
@@ -878,7 +934,7 @@ mod matrix_tests {
         let install = Install {
             modes: Modes::Default,
             mf_compact: false,
-            hold_frames: None,
+            tail: None,
             api: "nvenc",
             rate: Rate::Vbr,
             trial: Trial::Off,
@@ -929,7 +985,7 @@ mod matrix_tests {
                 let install = Install {
                     modes,
                     mf_compact: false,
-                    hold_frames: None,
+                    tail: None,
                     api,
                     rate: Rate::Vbr,
                     trial: Trial::Off,
