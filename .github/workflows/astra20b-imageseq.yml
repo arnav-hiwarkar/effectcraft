@@ -50,12 +50,16 @@ jobs:
                           print(pair, flag, line, flush=True)
                           _, frames, size, seconds, encoder = line.split(maxsplit=4)
                           assert int(frames) == 8 and int(size) > 0
-                          assert ("overlapping compression" in encoder) == (flag == "1")
+                          assert ("overlapping compression" in encoder) == (flag == "1" and mode != "deep")
                           names = sorted(out.iterdir())
                           assert len(names) == int(frames) and sum(f.stat().st_size for f in names) == int(size)
                           assert names[0].read_bytes() != names[-1].read_bytes()
                           times[flag] = float(seconds)
                       subprocess.run(["diff", "-qr", temp + "/0", temp + "/1"], check=True)
                       ratios.append(times["0"] / times["1"])
+              if mode == "deep":
+                  print("PNG16 control, overlap declined in both arms")
+              elif median(ratios) < 1:
+                  print(f"::warning::Hold {mode} for slower median at equal size")
               print("CPU model, dev profile", mode, "median speed ratio", median(ratios), "pairs", ratios)
           PY
