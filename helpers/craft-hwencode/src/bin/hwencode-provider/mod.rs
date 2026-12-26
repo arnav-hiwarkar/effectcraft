@@ -3,6 +3,8 @@ mod avc;
 mod encoder;
 mod hevc;
 mod intel;
+#[cfg(any(windows, test))]
+mod mf;
 mod modes;
 mod nvenc;
 mod packets;
@@ -114,6 +116,7 @@ impl Surface {
 enum Input<'a> {
     Planar(&'a [Plane; 3]),
     Surface(Surface),
+    Repeat { previous: u64, frame: u64 },
 }
 
 #[derive(Clone, Deserialize)]
@@ -144,6 +147,10 @@ fn eight() -> u8 {
 
 const FORMATS: [(Codec, Profile, u8); 3] = [(Codec::H264, Profile::High, 8), (Codec::Hevc, Profile::Main, 8), (Codec::Hevc, Profile::Main10, 10)];
 
+fn formats(api: &str) -> impl Iterator<Item = (Codec, Profile, u8)> {
+    FORMATS.into_iter().filter(move |&(_, _, depth)| api != "mf" || depth == 8)
+}
+
 impl Open {
     fn codec_name(&self) -> &'static str {
         if self.codec == Codec::Hevc { "hevc" } else { "h264" }
@@ -162,7 +169,8 @@ impl Open {
         }
         let colour = Colour { primaries: 1, transfer: 1, matrix: 1, range: Range::Limited };
         if self.device != api
-            || !FORMATS.contains(&(self.codec, self.profile, self.bit_depth))
+            || !formats(api).any(|f| f == (self.codec, self.profile, self.bit_depth))
+            || (api == "mf" && self.hevc_cqp.is_some())
             || self.colour != colour
             || !(128..=4096).contains(&self.width)
             || !(128..=2160).contains(&self.height)
@@ -218,6 +226,8 @@ enum Request {
     Frame { job: u64, frame: u64, slot: usize, planes: [Plane; 3] },
     #[serde(rename = "encode.surface")]
     Surface { job: u64, frame: u64, slot: usize, layout: Surface },
+    #[serde(rename = "encode.repeat_surface")]
+    Repeat { job: u64, frame: u64, slot: usize, previous: u64 },
     #[serde(rename = "encode.flush")]
     Flush { job: u64, out: Region },
     #[serde(rename = "cancel")]
@@ -347,6 +357,10 @@ impl Job {
         let mut encoder = Encoder::start(install, &plan, trial)?;
         let mut picture = Picture::black(&plan);
         for frame in 0..preroll {
+            #[cfg(windows)]
+            if install.api == "mf" {
+                mf::paint(&mut picture.bytes, frame);
+            }
             if trial != Trial::Off {
                 nvenc::paint(&mut picture.bytes, &plan, frame as usize, alternate);
             } else if reorder {
@@ -361,9 +375,15 @@ impl Job {
         let mut order = Order::default();
         let received = install.forced_probe() + 1;
         let mut trace = Trace::default();
+        #[cfg(windows)]
+        let mut annex_b = Vec::new();
         for index in 0..received {
             let packet = encoder.packet(by)?;
             let sample = headers.sample(&packet.bytes, &plan)?;
+            #[cfg(windows)]
+            if install.api == "mf" {
+                annex_b.extend_from_slice(&packet.bytes);
+            }
             trace[index as usize] = sample.slice_len;
             let forced = index == 0 || index == install.forced_probe();
             if trial != Trial::Off && sample.key && !forced {
@@ -381,6 +401,10 @@ impl Job {
         }
         if reorder && !order.saw_b {
             return Err(invalid("no reordered B picture in the live probe"));
+        }
+        #[cfg(windows)]
+        if install.api == "mf" {
+            mf::verify(install.program.command(), &plan, annex_b, by)?;
         }
         encoder.active()?;
         Ok((Self { plan, end, encoder, headers, picture, cqp_probe, sent: 0, received, preroll, reorder, order, bytes: 0 }, trace))
@@ -469,8 +493,7 @@ fn say(reply: Value) -> Result<()> {
 
 fn hello(install: &Install) -> Result<()> {
     let api = install.api;
-    let encode: Vec<_> = FORMATS
-        .into_iter()
+    let encode: Vec<_> = formats(api)
         .filter_map(|(codec, profile, depth)| {
             let modes = install.modes.controls(codec);
             if modes.is_empty() {
@@ -478,7 +501,7 @@ fn hello(install: &Install) -> Result<()> {
             }
             Some(json!({
                 "codec":codec, "profiles":[profile], "bit_depths":[depth],
-                "surface_formats":[Surface::for_depth(depth)],
+                "surface_formats":[Surface::for_depth(depth)], "repeat_surface":true,
                 "min_size":[128,128], "max_size":[4096,2160], "rate_control":modes
             }))
         })
@@ -555,6 +578,9 @@ pub fn run() -> Result<()> {
                         if let Some(mode) = install.modes.label() {
                             reply["requested_mode"] = json!(mode);
                         }
+                        if install.api == "mf" {
+                            reply["d3d11va_verified_frames"] = json!(job.received);
+                        }
                         if let Some(receipt) = install.trial.receipt() {
                             reply["nvenc_trial"] = receipt;
                         }
@@ -577,11 +603,14 @@ pub fn run() -> Result<()> {
             }
             Request::Close { job } if job == id && ended => break,
             Request::Shutdown => break,
-            Request::Frame { job, .. } | Request::Surface { job, .. } | Request::Flush { job, .. } if job == id && id != 0 && !ended => {
+            Request::Frame { job, .. } | Request::Surface { job, .. } | Request::Repeat { job, .. } | Request::Flush { job, .. }
+                if job == id && id != 0 && !ended =>
+            {
                 let Some(j) = active.as_mut() else { continue };
                 let (frame, result) = match req {
                     Request::Frame { frame, slot, planes, .. } => (Some(frame), j.frame(&file, frame, slot, Input::Planar(&planes))),
                     Request::Surface { frame, slot, layout, .. } => (Some(frame), j.frame(&file, frame, slot, Input::Surface(layout))),
+                    Request::Repeat { frame, slot, previous, .. } => (Some(frame), j.frame(&file, frame, slot, Input::Repeat { previous, frame })),
                     Request::Flush { out, .. } => (None, j.flush(&file, out)),
                     _ => return Err(invalid("unexpected video operation")),
                 };
@@ -656,6 +685,34 @@ mod tests {
         let mut quality = raw;
         quality["vt_quality_permille"] = json!(800);
         assert!(serde_json::from_value::<Request>(quality).is_err());
+    }
+
+    #[test]
+    fn mf_never_downgrades_deep_or_fixed_qp_and_accepts_even_uhd() {
+        let mut plan: Open = serde_json::from_value(json!({
+            "job":1,"device":"mf","codec":"hevc","profile":"main",
+            "width":3840,"height":2160,"rate":[30000,1001],"bitrate_kbps":25000,"keyint":60,
+            "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},
+            "slots":[{"in":{"offset":0,"len":12441600},"out":{"offset":12441600,"len":4096}}]
+        }))
+        .unwrap();
+        assert!(plan.validate("mf", MAX_FILE).is_ok());
+        plan.bitrate_kbps = 0;
+        plan.hevc_cqp = Some(24);
+        assert!(plan.validate("mf", MAX_FILE).is_err());
+        plan.hevc_cqp = None;
+        plan.bitrate_kbps = 25000;
+        plan.width -= 1;
+        plan.slots[0].input.len = plan.picture_len();
+        assert!(plan.validate("mf", MAX_FILE).is_err());
+        plan.width += 1;
+        plan.profile = Profile::Main10;
+        plan.bit_depth = 10;
+        plan.slots[0].input.len = plan.picture_len();
+        plan.slots[0].out.offset = plan.picture_len();
+        assert!(plan.validate("mf", MAX_FILE).is_err());
+        plan.device = "qsv".into();
+        assert!(plan.validate("qsv", MAX_FILE).is_ok());
     }
 
     #[test]

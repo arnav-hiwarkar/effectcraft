@@ -9,7 +9,17 @@ named, never found or downloaded:
 
     --video-helper svt-av1=/opt/svt/bin/SvtAv1EncApp            AV1 in MP4
     --video-helper aom-av1@sha256:HEX=/usr/bin/aomenc           AV1 in MP4, pinned program
+    --video-helper aom-av1-rt10@sha256:HEX=/usr/bin/aomenc      AV1 in MP4, realtime 10
+    --video-helper aom-av1-good6@sha256:HEX=/usr/bin/aomenc     AV1 in MP4, good 6
     --video-helper kvazaar=/usr/bin/kvazaar                     HEVC in MP4
+
+The original `aom-av1` requests realtime 8. The two additional recipes change
+only the [usage and speed](https://manpages.debian.org/trixie/aom-tools/aomenc.1.en.html).
+All three request one-pass CBR with zero lag, row threading and the same
+tile layout. Good 6 trades search time for potential coding efficiency
+within the same low-delay contract. Realtime 10 tests whether faster
+search saves time after charging the pipes and trial. Neither is a default.
+The log identifies the requested mode. See the [separate BD comparisons](software-bd.md).
 
 See [parallel HEVC](hevc-parallel.md) for the opt-in wavefront and tile recipes and their decode checks.
 
