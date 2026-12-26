@@ -196,6 +196,30 @@ fn worth_it(base: (usize, Duration), fast: (usize, Duration)) -> bool {
         && (candidate * 10 <= bytes * 9 || elapsed.as_nanos() * 13 <= time.as_nanos() * 10)
 }
 
+// Bound the extra search against a serial estimate, never a claimed
+// wall saving. Concurrent group encoding can make the real saving smaller.
+fn search_fits(baseline: Duration, extra: Duration, skipped: u64) -> bool {
+    extra.as_nanos() * 20 <= baseline.as_nanos() * 3 * u128::from(skipped)
+}
+
+fn compare(job: &Cx, setup: &MovieSetup, base: &Trial, fast: &Trial, proof: Duration, skipped: u64) -> (bool, &'static str) {
+    if !worth_it((base.bytes, base.elapsed), (fast.bytes, fast.elapsed)) {
+        return (false, "Speed missed the time or payload threshold");
+    }
+    let extra = proof + fast.elapsed;
+    let over_budget = (false, "search exceeded 15% of estimated skipped serial encode time");
+    if !search_fits(base.elapsed, extra, skipped) {
+        return over_budget;
+    }
+    let start = Instant::now();
+    match job.timed(Stage::Encode, || identical(job, setup, base, fast)) {
+        Some(true) if !search_fits(base.elapsed, extra + start.elapsed(), skipped) => over_budget,
+        Some(true) => (true, "identical decoded YUV including the IDR seam"),
+        Some(false) => (false, "decoded pictures differ"),
+        None => (false, "could not verify the decoded match"),
+    }
+}
+
 pub(super) struct Winner {
     trial: Trial,
     _charge: Arc<dyn MemoryHolder>,
@@ -248,6 +272,7 @@ pub(super) async fn select(job: &Cx<'_>, comp: &Comp, setup: &MovieSetup<'_>) ->
     let start = Instant::now();
     let k = u64::from(setup.keyint);
     let proof = job.timed(Stage::Render, || repeated(job, total, k))?;
+    let proof_time = start.elapsed();
     let class = if comp.layers.iter().any(|layer| matches!(layer.source, LayerSource::Text)) {
         "title loop"
     } else if proof.draw.len() > 1 {
@@ -258,29 +283,25 @@ pub(super) async fn select(job: &Cx<'_>, comp: &Comp, setup: &MovieSetup<'_>) ->
     let charge = reserve(job, &setup.tracks, proof.draw.len())?;
     let frames = pictures(job, comp, setup, proof).await?;
     let balanced = job.timed(Stage::Encode, || Trial::encode(job, setup, &frames, H264Preset::Balanced))?;
-    let speed = job.timed(Stage::Encode, || Trial::encode(job, setup, &frames, H264Preset::Speed))?;
+    let speed = job.timed(Stage::Encode, || Trial::encode(job, setup, &frames, H264Preset::Speed));
     drop(frames);
     check_movie_stop(job).ok()?;
-    let (promote, reason) = if !worth_it((balanced.bytes, balanced.elapsed), (speed.bytes, speed.elapsed)) {
-        (false, "Speed missed the time or payload threshold")
-    } else {
-        match job.timed(Stage::Encode, || identical(job, setup, &balanced, &speed)) {
-            Some(true) => (true, "identical decoded YUV including the IDR seam"),
-            Some(false) => (false, "decoded pictures differ"),
-            None => (false, "could not verify the decoded match"),
-        }
-    };
-    check_movie_stop(job).ok()?;
+    let groups = total / k;
+    let workers = crate::preset::slices(setup.tracks.h).min(setup.limits.h264.unwrap_or(usize::MAX)).max(1);
     let detail = format!(
-        "{class}, {} groups of {k}, Balanced {} bytes/{:.2} ms, Speed {} bytes/{:.2} ms, {reason}, selection including render {:.2} ms",
-        total / k,
+        "{class}, {groups} groups of {k}, slice worker limit {workers}, Balanced {} bytes/{:.2} ms",
         balanced.bytes,
         balanced.elapsed.as_secs_f64() * 1000.0,
-        speed.bytes,
-        speed.elapsed.as_secs_f64() * 1000.0,
-        start.elapsed().as_secs_f64() * 1000.0
     );
-    let trial = if promote { speed } else { balanced };
+    let (trial, result) = if let Some(speed) = speed {
+        let (promote, reason) = compare(job, setup, &balanced, &speed, proof_time, groups - 1);
+        let result = format!("Speed {} bytes/{:.2} ms, {reason}", speed.bytes, speed.elapsed.as_secs_f64() * 1000.0);
+        (if promote { speed } else { balanced }, result)
+    } else {
+        (balanced, "Speed trial unavailable or over limit".to_owned())
+    };
+    check_movie_stop(job).ok()?;
+    let detail = format!("{detail}, {result}, selection including render {:.2} ms", start.elapsed().as_secs_f64() * 1000.0);
     job.h264_auto.set(crate::preset::Decision { preset: trial.preset, detail }).ok()?;
     job.plan_replay(total - k);
     Some(Winner { trial, _charge: charge })

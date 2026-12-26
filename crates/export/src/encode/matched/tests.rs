@@ -179,3 +179,12 @@ fn neither_a_bigger_fast_group_nor_a_smaller_slow_group_can_win() {
     assert!(!candidate(999, 9));
     assert!(!candidate(800, 0));
 }
+
+#[test]
+fn search_budget_depends_on_the_number_of_groups_actually_avoided() {
+    let base = Duration::from_millis(100);
+    let extra = Duration::from_millis(140);
+    assert!(!search_fits(base, extra, 7));
+    assert!(search_fits(base, extra, 15));
+    assert!(!search_fits(base, extra * 2, 15));
+}
