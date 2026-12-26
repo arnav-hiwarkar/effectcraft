@@ -330,7 +330,7 @@ pub(crate) trait VideoEncoder: Send {
     /// This encoder will see at most one complete group on the scheduled grid.
     fn single_gop(&mut self, _keyint: u64) {}
     fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>>;
-    /// Preserve allocation identity through serial hardware submissions.
+    /// Preserve allocation identity through serial submissions.
     fn encode_shared(&mut self, pixels: &Arc<Pixels>, index: u64, hints: Option<&priors::Priors>) -> Result<Vec<Packet>> {
         match hints {
             Some(_) => self.encode_with_priors(pixels, index, hints),
@@ -1481,7 +1481,7 @@ impl MovieEncoders {
         }
         Ok(match fmt {
             OutputFormat::H264 => Box::new(H264::new(w, h, rate, om, codes, threads)?),
-            OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::new(w, h, rate, om, codes, end, job.job.options.stop)?),
+            OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::for_job(job, w, h, rate, codes, end)?),
             OutputFormat::Av1 => Box::new(crate::hevc_av1::Av1::for_job(job, w, h, rate, codes)?),
             OutputFormat::Uncompressed => Box::new(crate::uncompressed::Raw::new(w, h, channels == Channels::Rgba)?),
             _ => Box::new(ProRes::new(w, h, om.effective_prores_profile(), channels, prores_colr(codes))),
