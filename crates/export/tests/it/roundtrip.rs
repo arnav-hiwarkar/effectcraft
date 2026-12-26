@@ -246,12 +246,14 @@ fn prores_mov_roundtrip() {
 #[test]
 fn prores_4444_with_alpha() {
     let d = out_dir("prores4444");
-    let (p, cid) = project(None);
+    let (mut p, cid) = project(None);
+    p.settings.bit_depth = effectcraft_project::BitDepth::Bpc8;
     let om = OutputModule { channels: Channels::Rgba, prores_profile: ProResProfile::Hq, ..OutputModule::for_format(OutputFormat::ProRes) };
     let path = d.join("alpha.mov");
     let report = run(&p, cid, &NoFootage, &om, &path);
     let receipt = &report.timing.encoder;
     assert!(receipt.contains("4:4:4, 12-bit colour, 16-bit alpha coding"), "{receipt}");
+    assert!(receipt.contains("8-bit coverage before coding"), "{receipt}");
     assert!(receipt.contains(&format!("{} sample headers checked", report.frames)), "{receipt}");
     let f = effectcraft_media::probe(&path).expect("probe");
     let img = MediaPool::new().frame_at(&f, f.frame_rate.tick_of(7)).expect("decode");
@@ -275,7 +277,8 @@ fn prores_promoted_to_4444_retains_fine_coverage() {
         let layer = &mut p.comp_mut(cid).unwrap().layers[0];
         layer.props.prop_mut("transform/opacity").unwrap().value = effectcraft_keyframe::Value::Scalar(opacity);
         let path = d.join(format!("alpha-{opacity}.mov"));
-        run(&p, cid, &NoFootage, &om, &path);
+        let report = run(&p, cid, &NoFootage, &om, &path);
+        assert!(report.timing.encoder.contains("12-bit coverage before coding"));
         let f = effectcraft_media::probe(&path).unwrap();
         let img = MediaPool::new().frame_at(&f, f.frame_rate.tick_of(7)).unwrap();
         px(&img, W / 2, H / 2)[3]

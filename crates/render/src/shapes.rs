@@ -769,7 +769,7 @@ pub fn render_size(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, s: f64) -
 /// [`render`], only the part of the layer inside `clip` (layer space; the part the output shows,
 /// see `Renderer::raster_clip`).
 pub fn render_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, s: f64, clip: Option<kurbo::Rect>) -> Buf {
-    prepare_in(ctx, layer, contents, s, clip).render()
+    prepare_in(ctx, layer, contents, s, clip).render(None)
 }
 
 pub(crate) struct Resolved(Vec<(Draw, Vec<BezPath>, kurbo::Rect)>);
@@ -826,7 +826,7 @@ impl crate::layers::content::Artwork for Resolved {
         bytes
     }
 
-    fn paint(self, [w, h]: [u32; 2], offset: [f64; 2], s: f64) -> Image {
+    fn paint(self, [w, h]: [u32; 2], offset: [f64; 2], s: f64, _cache: Option<&crate::LayerCache>) -> Image {
         let m = Mat3::translate(vec2(offset[0], offset[1])) * Mat3::scale(vec2(s, s));
         let px_rect = |r: kurbo::Rect| -> Option<PxRect> {
             let x0 = (r.x0 * s + offset[0]).floor().max(0.0);
