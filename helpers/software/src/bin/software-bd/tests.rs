@@ -180,7 +180,15 @@ fn intra_screen_cannot_mix_delivery_or_inter_baselines() {
 
 #[test]
 fn av1_recipes_cannot_share_points_or_lose_a_target() {
-    for helper in ["aom-av1-rt10", "aom-av1-rt10-loop", "aom-av1-good6"] {
+    for helper in [
+        "aom-av1-rt10",
+        "aom-av1-rt10-loop",
+        "aom-av1-good6",
+        "aom-av1-rt8-screen",
+        "aom-av1-rt10-screen",
+        "aom-av1-rt10-auto",
+        "aom-av1-good6-screen",
+    ] {
         assert_eq!(evaluate(experiment(helper, true), Mode::Promotion), Verdict::Pass);
         let args = [helper.into(), "a".repeat(40), "b".repeat(64)];
         let run = Run::parse(&args).unwrap();
@@ -202,6 +210,56 @@ fn crowded_av1_points_cannot_hide_a_chroma_tail() {
 }
 
 #[test]
+fn screen_control_requires_the_matching_speed_reference_and_cold_times() {
+    for (helper, base) in [
+        ("aom-av1-rt8-screen", "aom-av1"),
+        ("aom-av1-rt10-screen", "aom-av1-rt10"),
+        ("aom-av1-rt10-auto", "aom-av1-rt10"),
+        ("aom-av1-good6-screen", "aom-av1-good6"),
+    ] {
+        let args = ["--screen-control".into(), helper.into(), "a".repeat(40), "b".repeat(64)];
+        let run = Run::parse(&args).unwrap();
+        let mut corpus = Corpus::new(&run);
+        let row = format!("{}\t{}\ttitle\t{}\t{base}\tverified\t100\t400\t128\t128\t2\tref\tdecoded", run.head, run.manifest, "c".repeat(64));
+        assert!(corpus.add_with(&run, &row, |_, _| panic!("missing timings admitted")).is_err());
+        let timed = format!("{row}\t100\t101\t1\t900\t102");
+        let wrong = timed.replace(base, "aom-av1-rt10-loop");
+        assert!(corpus.add_with(&run, &wrong, |_, _| panic!("loop admitted as control")).is_err());
+        corpus.add_with(&run, &timed, |_, _| Ok(vec![32.0, 34.0, 36.0, 80.0, 50.0])).unwrap();
+        assert_eq!(corpus.scenes["title"].base[0].micros, Some(101));
+    }
+}
+
+#[test]
+fn faster_footage_cannot_substitute_for_matched_vmaf_graphics_evidence() {
+    let mut corpus = experiment("aom-av1-rt10-screen", true);
+    for pair in corpus.scenes.values_mut() {
+        for p in pair.base.iter_mut().chain(&mut pair.candidate) {
+            let q = p.quality[0];
+            p.quality.extend([q + 50.0, q + 20.0]);
+        }
+    }
+    for name in ["title", "cards"] {
+        let pair = corpus.scenes.get_mut(name).unwrap();
+        pair.candidate.clone_from(&pair.base);
+    }
+    let mode = Mode::ScreenControl;
+    assert_eq!(evaluate(corpus.clone(), mode), Verdict::ScreenMiss);
+    for p in &mut corpus.scenes.get_mut("title").unwrap().candidate {
+        p.bytes = p.bytes * 9 / 10;
+    }
+    assert_eq!(evaluate(corpus.clone(), mode), Verdict::Hold);
+    for p in &mut corpus.scenes.get_mut("cards").unwrap().candidate {
+        p.micros = Some(300);
+    }
+    assert_eq!(evaluate(corpus.clone(), mode), Verdict::ScreenSignal);
+    for p in &mut corpus.scenes.get_mut("title").unwrap().candidate {
+        p.quality[3] -= 1.0;
+    }
+    assert_eq!(evaluate(corpus, mode), Verdict::Hold);
+}
+
+#[test]
 fn held_proxy_sweeps_use_quality_targets_and_require_shared_delivery_coverage() {
     let mut corpus = experiment("kvazaar-holds", true);
     assert_eq!(evaluate(corpus.clone(), Mode::Intra), Verdict::Pass);
@@ -211,4 +269,18 @@ fn held_proxy_sweeps_use_quality_targets_and_require_shared_delivery_coverage() 
     let run = Run::parse(&args).unwrap();
     let row = format!("{}\t{}\tdemo\t{}\tkvazaar-holds\tverified\t8000\t400\t30\t31\t32\t1\t2\t3\t4\t5", run.head, run.manifest, "c".repeat(64));
     assert!(Corpus::new(&run).add(&run, &row).is_err());
+}
+
+#[test]
+fn screen_comparisons_require_the_same_targets_and_the_actual_recipe() {
+    for helper in ["kvazaar-screen", "kvazaar-screen-loop"] {
+        let args = [helper.into(), "a".repeat(40), "b".repeat(64)];
+        let run = Run::parse(&args).unwrap();
+        let mut corpus = experiment(helper, true);
+        let row = format!("{}\t{}\tdemo\t{}\tkvazaar\tverified\t8000\t400\t30\t31\t32\t1\t2\t3\t4\t5", run.head, run.manifest, "0".repeat(64));
+        assert!(corpus.add(&run, &row).is_err());
+        assert_eq!(evaluate(corpus.clone(), run.mode), Verdict::Pass);
+        corpus.scenes.get_mut("cards4k").unwrap().candidate[2].target += 1;
+        assert_eq!(evaluate(corpus, run.mode), Verdict::Hold);
+    }
 }

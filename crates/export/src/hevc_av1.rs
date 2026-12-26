@@ -124,6 +124,8 @@ impl HevcPlanes<'_> {
 }
 
 struct CachedFrame {
+    // Bound only after encoding or exact comparison against this slot.
+    source: Option<still::Source>,
     // Either the complete input or the first picture that changes refer to.
     input: Arc<Planes<u16>>,
     changes: Option<Arc<Changes>>,
@@ -133,6 +135,21 @@ struct CachedFrame {
 }
 
 impl CachedFrame {
+    fn bound_to(&self, source: &still::Source) -> bool {
+        self.source.as_ref().is_some_and(|s| s.same(source))
+    }
+
+    // A patch is part of the identity. Different pictures often use the
+    // same base. Sharing the base alone cannot prove equality.
+    fn same_picture(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.input, &other.input)
+            && match (&self.changes, &other.changes) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+
     fn matches(&self, p: &Planes<u16>) -> bool {
         match &self.changes {
             Some(changes) => changes.matches(&self.input, p),
@@ -140,12 +157,10 @@ impl CachedFrame {
         }
     }
 
-    fn reconstruct<'a>(&'a self, scratch: &'a mut Planes<u16>) -> &'a Planes<u16> {
-        if let Some(changes) = &self.changes {
-            changes.restore(&self.input, scratch);
-            scratch
-        } else {
-            &self.input
+    fn reconstruct<'a, 's>(&'a self, scratch: &'s mut changes::Scratch<'a>) -> &'s Planes<u16> {
+        match &self.changes {
+            Some(changes) => scratch.picture(&self.input, changes),
+            None => &self.input,
         }
     }
 }
@@ -178,7 +193,36 @@ impl GopCache {
         Some(Self { frames: Vec::new(), interval, end: total - total % interval, misses: 0 })
     }
 
-    fn remember(&mut self, picture: HevcPlanes<'_>, packet: &Packet, budget: usize) -> bool {
+    fn hit(&mut self, pos: usize, source: Option<still::Source>) -> Packet {
+        if pos + 1 == self.frames.len() {
+            self.misses = 0;
+        }
+        if source.is_some() {
+            self.frames[pos].source = source;
+        }
+        self.frames[pos].packet.clone()
+    }
+
+    // Rebinding a fresh owner at the beginning of a run also verifies the
+    // next identical cached picture. Always return the requested slot's
+    // own packet, even when every input in the group is the same.
+    fn known_hit(&mut self, index: u64, source: &still::Source) -> Option<Packet> {
+        if self.frames.len() != self.interval as usize {
+            return None;
+        }
+        let pos = (index % self.interval) as usize;
+        let slot = &self.frames[pos];
+        let prior = &self.frames[if pos == 0 { self.frames.len() - 1 } else { pos - 1 }];
+        if slot.bound_to(source) {
+            Some(self.hit(pos, None))
+        } else if prior.bound_to(source) && prior.same_picture(slot) {
+            Some(self.hit(pos, Some(source.clone())))
+        } else {
+            None
+        }
+    }
+
+    fn remember(&mut self, picture: HevcPlanes<'_>, packet: &Packet, budget: usize, source: Option<still::Source>) -> bool {
         if packet.key != self.frames.is_empty() {
             return false;
         }
@@ -189,7 +233,7 @@ impl GopCache {
         let full = (p.y.len() + p.u.len() + p.v.len()) * size_of::<u16>();
         // Reserve a single reusable catch-up picture with the first patch.
         let reserve = if self.frames.iter().any(|f| f.changes.is_some()) { 0 } else { full };
-        let (input, changes) = if let Some(held) = last.filter(|f| f.matches(p)) {
+        let (input, changes) = if let Some(held) = last.filter(|f| source.as_ref().is_some_and(|s| f.bound_to(s)) || f.matches(p)) {
             (Arc::clone(&held.input), held.changes.clone())
         } else if let Some(first) = self.frames.first()
             // Avoid scanning small groups that fit already. Give up quickly
@@ -206,7 +250,7 @@ impl GopCache {
         } else {
             return false;
         };
-        self.frames.push(CachedFrame { input, changes, packet: packet.clone(), bytes });
+        self.frames.push(CachedFrame { source, input, changes, packet: packet.clone(), bytes });
         true
     }
 }
@@ -269,6 +313,24 @@ impl<'a> Hevc<'a> {
         }
         Ok(movie)
     }
+
+    /// ISO/IEC 14496-15 HEVCDecoderConfigurationRecord. Sample durations
+    /// are authoritative here. Leave avgFrameRate and constantFrameRate
+    /// unspecified, preserving temporal layers and the NAL length field.
+    pub(crate) fn variable_entry(&self) -> Option<SampleEntry> {
+        let mut record = self.enc.hvcc();
+        if self.enc.config().keyint != 1 || record.first() != Some(&1) {
+            return None;
+        }
+        let [hi, lo, flags] = record.get_mut(19..22)? else { return None };
+        *hi = 0;
+        *lo = 0;
+        *flags &= 0x3f;
+        let cfg = HevcConfig::parse(&record).ok()?;
+        let mut entry = SampleEntry::hevc(cfg, self.w.try_into().ok()?, self.h.try_into().ok()?);
+        crate::encode::tag_nclx_limited(&mut entry, self.codes);
+        Some(entry)
+    }
 }
 
 impl VideoEncoder for Hevc<'_> {
@@ -320,7 +382,15 @@ impl Hevc<'_> {
         // A whole-group cache hit leaves a gap in this lane. A fixed-point
         // replay instead preserves the live filtered reference for the next P.
         let previous = self.previous.take();
-        let source = self.still.as_ref().and_then(|_| still::Source::new(pixels, serial));
+        if self.gop.as_ref().is_some_and(|gop| index >= gop.end) {
+            self.gop = None;
+        }
+        let source = if self.still.is_some() || self.gop.is_some() { still::Source::new(pixels, serial) } else { None };
+        if let (Some(gop), Some(owner)) = (&mut self.gop, &source)
+            && let Some(packet) = gop.known_hit(index, owner)
+        {
+            return Ok(vec![packet]);
+        }
         let adjacent = previous.and_then(|i| i.checked_add(1)) == Some(index);
         if adjacent
             && self.gop.is_none()
@@ -330,12 +400,30 @@ impl Hevc<'_> {
             self.previous = Some(index);
             return Ok(vec![packet]);
         }
+        // While filling a group, an unchanged owner can borrow its already
+        // widened full picture. A delta's base is never the ready picture.
+        let retained = self.gop.as_ref().and_then(|gop| {
+            let last = gop.frames.last()?;
+            (gop.frames.len() < gop.interval as usize && last.changes.is_none() && last.bound_to(source.as_ref()?)).then(|| Arc::clone(&last.input))
+        });
         let frame;
-        let picture = match pixels {
-            Pixels::Hevc10(p) if self.bits == 10 => HevcPlanes::Shared(p),
+        let picture = match (pixels, &retained) {
+            (_, Some(p)) => HevcPlanes::Shared(p),
+            (Pixels::Hevc10(p), _) if self.bits == 10 => HevcPlanes::Shared(p),
             _ => {
                 frame = pixels.planes(self.bits, self.w, self.h)?;
                 let shared = hints.and_then(|h| h.shared(pixels, index, (self.w, self.h)));
+                if self.bits == 8
+                    && self.gop.is_none()
+                    && let Some(still) = &mut self.still
+                    && still.repacked(&frame, &self.planes.buf, index, self.enc.config().keyint)
+                    && adjacent
+                {
+                    let regions = hints.map_or(&[][..], |h| h.regions((self.w, self.h), index, previous, self.enc.config().keyint));
+                    let packet = still.encode(&mut self.enc, &self.planes.buf, regions, source, true)?;
+                    self.previous = Some(index);
+                    return Ok(vec![packet]);
+                }
                 HevcPlanes::Borrowed(self.planes.prepare(&frame, shared))
             }
         };
@@ -343,37 +431,33 @@ impl Hevc<'_> {
         // CQ IDRs reset picture order and references. With no lookahead, an exact
         // prefix can go straight to the mux on its usual schedule. Only a whole GOP
         // may be skipped: on divergence rebuild the prefix in the same encoder.
-        if let Some(gop) = &mut self.gop {
-            if index >= gop.end {
+        if let Some(gop) = &mut self.gop
+            && gop.frames.len() == gop.interval as usize
+        {
+            let pos = (index % gop.interval) as usize;
+            if gop.frames[pos].matches(p) {
+                return Ok(vec![gop.hit(pos, source)]);
+            }
+            // No progress call can interrupt this catch-up, so it watches the stop request.
+            let mut scratch = changes::Scratch::default();
+            for f in &gop.frames[..pos] {
+                if self.stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+                    return Err(ExportError::Cancelled);
+                }
+                still::submit(self.still.as_mut(), &mut self.enc, f.reconstruct(&mut scratch), &[], None, false)?;
+            }
+            gop.frames.truncate(pos);
+            gop.misses += 1;
+            if gop.misses >= 3 {
                 self.gop = None;
-            } else if gop.frames.len() == gop.interval as usize {
-                let pos = (index % gop.interval) as usize;
-                if gop.frames[pos].matches(p) {
-                    if pos + 1 == gop.frames.len() {
-                        gop.misses = 0;
-                    }
-                    return Ok(vec![gop.frames[pos].packet.clone()]);
-                }
-                // No progress call can interrupt this catch-up, so it watches the stop request.
-                let mut scratch = Planes::default();
-                for f in &gop.frames[..pos] {
-                    if self.stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
-                        return Err(ExportError::Cancelled);
-                    }
-                    still::submit(self.still.as_mut(), &mut self.enc, f.reconstruct(&mut scratch), &[], None, false)?;
-                }
-                gop.frames.truncate(pos);
-                gop.misses += 1;
-                if gop.misses >= 3 {
-                    self.gop = None;
-                }
             }
         }
         let regions = hints.map_or(&[][..], |h| h.regions((self.w, self.h), index, previous, self.enc.config().keyint));
-        let packet = still::submit(self.still.as_mut(), &mut self.enc, p, regions, source, adjacent)?;
+        let still_source = if self.still.is_some() { source.clone() } else { None };
+        let packet = still::submit(self.still.as_mut(), &mut self.enc, p, regions, still_source, adjacent)?;
         self.previous = Some(index);
         if let Some(gop) = &mut self.gop
-            && !gop.remember(picture, &packet, GopCache::MAX_BYTES)
+            && !gop.remember(picture, &packet, GopCache::MAX_BYTES, source)
         {
             self.gop = None;
         }
@@ -700,10 +784,36 @@ mod tests {
         let input = || Planes { y: vec![16; 256], u: vec![128; 64], v: vec![128; 64] };
         let mut packet = Packet { data: vec![0; 10], key: true, cto: 0 };
         let budget = 16 * 16 * 3 + 2 * packet.data.len();
-        assert!(cache.remember(HevcPlanes::Borrowed(&input()), &packet, budget));
+        assert!(cache.remember(HevcPlanes::Borrowed(&input()), &packet, budget, None));
         packet.key = false;
-        assert!(cache.remember(HevcPlanes::Borrowed(&input()), &packet, budget));
-        assert!(!cache.remember(HevcPlanes::Borrowed(&input()), &packet, budget));
+        assert!(cache.remember(HevcPlanes::Borrowed(&input()), &packet, budget, None));
+        assert!(!cache.remember(HevcPlanes::Borrowed(&input()), &packet, budget, None));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn group_owners_distinguish_sparse_patches_on_the_same_base() {
+        let mut cfg = craft_video::hevc::EncoderConfig::new(64, 32, 30, 1);
+        cfg.rate = craft_video::hevc::RateControl::ConstantQp(20);
+        cfg.keyint = 4;
+        let mut cache = GopCache::new(&cfg, 8).unwrap();
+        let picture = |v| {
+            let mut p = Planes { y: vec![16; 64 * 32], u: vec![128; 32 * 16], v: vec![128; 32 * 16] };
+            p.v[511] = v;
+            Arc::new(p)
+        };
+        let (a, b, c) = (picture(128), picture(129), picture(130));
+        let owner = |p: &Arc<Planes<u16>>| still::Source::Deep(Arc::downgrade(p));
+        for (i, p) in [&a, &b, &b, &c].into_iter().enumerate() {
+            let packet = Packet { data: vec![i as u8], key: i == 0, cto: 0 };
+            assert!(cache.remember(HevcPlanes::Shared(p), &packet, 3 * 64 * 32 * 3, Some(owner(p))));
+        }
+        assert!(cache.frames[1..].iter().all(|slot| slot.changes.is_some() && Arc::ptr_eq(&slot.input, &a)));
+        assert!(cache.known_hit(4, &owner(&c)).is_none());
+        assert!(cache.known_hit(5, &owner(&a)).is_none());
+        assert_eq!(cache.known_hit(6, &owner(&b)).unwrap().data, cache.frames[2].packet.data);
+        assert!(cache.known_hit(7, &owner(&b)).is_none());
+        assert!(cache.known_hit(7, &owner(&c)).is_some());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -733,7 +843,7 @@ mod tests {
             let actual = &packets[0];
             assert_eq!((&actual.data, actual.key, actual.cto), (&expected.data, expected.keyframe, 0), "picture {i}");
             if i < 6 {
-                assert!(cache.remember(HevcPlanes::Shared(&p), actual, budget));
+                assert!(cache.remember(HevcPlanes::Shared(&p), actual, budget, None));
                 if i == 5 {
                     std::mem::swap(movie.gop.as_mut().unwrap(), &mut cache);
                 }

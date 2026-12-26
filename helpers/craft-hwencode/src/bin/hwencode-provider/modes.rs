@@ -31,7 +31,8 @@ impl Tune {
 impl Modes {
     pub fn parse(value: &str, api: &str, intel: bool, reorder: bool, rate: Rate, explicit_rate: bool) -> Result<Self> {
         let (value, clone_probe, b1) = if api == "vaapi" {
-            (value.strip_prefix("surface-").ok_or_else(|| invalid("expected a VAAPI surface trial"))?, false, false)
+            let mode = value.strip_prefix("surface-").ok_or_else(|| invalid("expected a VAAPI surface trial"))?;
+            (mode, false, false)
         } else if let Some(mode) = value.strip_prefix("b1-") {
             (mode, false, true)
         } else if let Some(mode) = value.strip_prefix("clone-") {
@@ -154,15 +155,13 @@ mod tests {
             assert!(parse(api, name, true, false, None).is_err());
         }
         assert!(parse("qsv", "lp7-cqp", false, false, None).is_err());
-        for (api, preset) in [("amf", "balanced"), ("qsv", "std4")] {
+        assert!(parse("vaapi", "surface-lp7-cqp", false, false, None).is_err());
+        for (api, preset) in [("amf", "balanced"), ("qsv", "std4"), ("vaapi", "surface-std4")] {
             let b1 = format!("b1-{preset}-vbr");
             assert!(parse(api, &b1, true, false, None).is_err());
             assert!(parse(api, &b1, true, true, Some(Rate::Cbr)).is_err());
             assert!(parse(api, &format!("b1-{preset}-cqp"), true, true, None).is_err());
             assert!(parse(api, &format!("b1-clone-{preset}-vbr"), true, true, None).is_err());
-        }
-        assert!(parse("vaapi", "surface-lp7-cqp", false, false, None).is_err());
-        for (api, preset) in [("amf", "balanced"), ("qsv", "std4"), ("vaapi", "surface-std4")] {
             for mode in ["vbr", "cqp"] {
                 let name = format!("{preset}-{mode}");
                 assert!(parse(api, &name, true, true, None).is_err());
