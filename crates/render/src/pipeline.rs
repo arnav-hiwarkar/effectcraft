@@ -137,6 +137,16 @@ pub struct MediaOverride {
 // One bit per writer and two column bits per writer (its left and right edges).
 const MAX_SOLID_LAYERS: usize = u64::BITS as usize;
 
+/// Bit i is set when rectangle i owns at least one pixel after all later
+/// rectangles overwrite it. Supply up to 64 nonempty, opaque rectangles in
+/// bottom-to-top order. The caller establishes opacity and pixel alignment.
+pub fn opaque_writers(rects: &[color::PxRect]) -> Option<u64> {
+    if rects.len() > MAX_SOLID_LAYERS || rects.iter().any(|r| r.x0 >= r.x1 || r.y0 >= r.y1) {
+        return None;
+    }
+    Some(solid_writers(rects))
+}
+
 /// Final writers in a bottom-to-top stack of opaque pixel rectangles. Every
 /// region of constant membership starts at a pair of rectangle edges, including
 /// gaps starting at an exclusive end. Visit those coordinates in any order,
