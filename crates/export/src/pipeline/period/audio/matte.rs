@@ -101,3 +101,28 @@ fn matte_proof_stays_out_of_plane_reuse_and_refuses_untracked_dependencies() {
     reject(|c| c.layers[2].switches.adjustment = true);
     reject(|c| c.layers[1].blend_mode = BlendMode::Dissolve);
 }
+
+#[test]
+fn foreground_equality_cannot_hide_a_rotating_matte_or_a_moving_backdrop() {
+    let output = OutputModule::for_format(OutputFormat::Av1);
+    let settings = RenderSettings::default();
+    for backdrop in [false, true] {
+        let (mut project, id) = artwork(MatteKind::Alpha);
+        let comp = project.comp_mut(id).unwrap();
+        comp.layers[0].props.prop_mut("transform/opacity").unwrap().keys.clear();
+        if backdrop {
+            comp.layers[2].props.prop_mut("transform/position").unwrap().keys = [(9, 32.0), (10, 96.0), (11, 32.0)]
+                .into_iter()
+                .map(|(k, x)| Keyframe::new(RATE.tick_of(k), Value::Vec3([x, 24.0, 0.0])))
+                .collect();
+        } else {
+            comp.layers[0].props.prop_mut("transform/rotation").unwrap().keys =
+                [(9, 0.0), (10, 90.0), (11, 0.0)].into_iter().map(|(k, r)| Keyframe::new(RATE.tick_of(k), Value::Scalar(r))).collect();
+        }
+        let job = job(&project, id, &settings, &output, "pose.mp4");
+        let cx = Cx::new(&job);
+        let batch = crate::cert::ExactBatch::for_splice(&cx, &[9, 10, 11]).unwrap();
+        assert_eq!(batch.slots[0], batch.slots[2]);
+        assert_ne!(batch.slots[0], batch.slots[1]);
+    }
+}

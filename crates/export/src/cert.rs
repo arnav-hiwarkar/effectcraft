@@ -605,7 +605,7 @@ impl ExactBatch {
                 continue;
             }
             let supported = if linked { linked_layer(comp, layer) } else { independent(layer) };
-            if !supported || !plain_properties(layer, true) {
+            if !supported || !transform_properties(layer, true, linked) {
                 return None;
             }
             let tint = match layer.source {
@@ -624,7 +624,8 @@ impl ExactBatch {
             let tr = layer.transform()?;
             // Use the original stack index even if splice omitted an audio layer.
             let bit = 1u64 << (comp.layers.len() - 1 - i);
-            inputs.push((bit, layer, tr.get("position")?, tr.get("opacity")?, tint));
+            let rotation = tr.get("rotation").filter(|p| linked && p.is_animated());
+            inputs.push((bit, layer, tr.get("position")?, tr.get("opacity")?, tint, rotation));
         }
 
         if inputs.is_empty() {
@@ -646,7 +647,7 @@ impl ExactBatch {
         let hidden = if linked { vec![0; times.len()] } else { visibility::hidden_positions(job, comp, &times)? };
         let mut slots = vec![0; times.len()];
         let mut distinct = Vec::with_capacity(times.len());
-        for (bit, layer, position, opacity, tint) in inputs {
+        for (bit, layer, position, opacity, tint, rotation) in inputs {
             distinct.clear();
             for ((&t, slot), &covered) in times.iter().zip(&mut slots).zip(&hidden) {
                 if cancelled(job.options.stop) {
@@ -667,9 +668,16 @@ impl ExactBatch {
                         Some(prop) => percent(prop)?,
                         None => 0,
                     };
+                    let angle = match rotation {
+                        Some(prop) => match ctx.value(layer, prop) {
+                            Value::Scalar(v) if v.is_finite() => v.to_bits(),
+                            _ => return None,
+                        },
+                        None => 0,
+                    };
                     let alpha = percent(opacity)?;
                     let keep_position = linked || (covered & bit == 0 && alpha != 0.0f64.to_bits());
-                    Some((keep_position.then(|| p.map(f64::to_bits)), alpha, amount))
+                    Some((keep_position.then(|| p.map(f64::to_bits)), alpha, amount, angle))
                 } else {
                     None
                 };
