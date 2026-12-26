@@ -88,14 +88,21 @@ impl Exporter for FileExporter {
         followers: &[PlannedOutput],
         progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> Option<Result<(ExportResult, Vec<Publication>), String>> {
-        if self.sink.is_some() || std::env::var("EFFECTCRAFT_TESSERA_EVEN_GROUPS").is_ok_and(|v| v == "1") {
+        if self.sink.is_some()
+            || effectcraft_engine::render::passes::is_deferred(job.accel)
+            || std::env::var("EFFECTCRAFT_TESSERA_EVEN_GROUPS").is_ok_and(|v| v == "1")
+        {
             return None;
         }
         let j = self.file_job(job, None, None);
         let targets: Vec<_> = followers.iter().map(|entry| (&entry.item.output, entry.path.as_str())).collect();
         let mut report = |p: &effectcraft_export::Progress| progress(p.done, p.total);
-        let result = if j.output.format == OutputFormat::WebM {
+        let result = if j.output.format.is_audio_only() {
+            effectcraft_engine::render::passes::block_on(effectcraft_export::export_pcm_fanout(&j, &targets, &mut report))
+        } else if j.output.format == OutputFormat::WebM {
             effectcraft_engine::render::passes::block_on(effectcraft_export::export_av1_ladder(&j, &targets, &mut report))
+        } else if targets.first().is_some_and(|(output, _)| output.format == OutputFormat::Av1) {
+            effectcraft_engine::render::passes::block_on(effectcraft_export::export_av1_copies(&j, &targets, &mut report))
         } else {
             effectcraft_engine::render::passes::block_on(effectcraft_export::export_av1_fanout(&j, &targets, &mut report))
         };

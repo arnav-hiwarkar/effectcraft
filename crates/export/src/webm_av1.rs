@@ -171,7 +171,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
             let encode = || -> Result<()> {
                 for (j, px) in ready.into_iter().enumerate() {
                     let k = i + j as u64;
-                    let packets = job.timed(Stage::Encode, || priors::submit_av1(producer.as_ref(), venc, &px, k))?;
+                    let packets = job.timed(Stage::Encode, || priors::submit_av1_shared(producer.as_ref(), venc, &px, k))?;
                     // Rate-only ladders keep the ordinary held-picture and
                     // render-ahead paths. No second conversion or image copy.
                     if let Some(rungs) = &mut ladder {
