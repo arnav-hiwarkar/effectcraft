@@ -1308,7 +1308,6 @@ impl MediaPool {
     /// Samples from a conformed file: `Some` when it exists and covers the request.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn read_conformed(file: &std::path::Path, s0: usize, frames: usize, conform: usize) -> Option<Vec<f32>> {
-        use std::io::{Read, Seek, SeekFrom};
         let mut f = std::fs::File::open(file).ok()?;
         let len = usize::try_from(f.metadata().ok()?.len() / 8).ok()?;
         // A different reader can expose a longer span for unchanged bytes (sparse MPEG-PS).
@@ -1316,6 +1315,11 @@ impl MediaPool {
         if len < conform {
             return None;
         }
+        Self::read_conformed_window(&mut f, len, s0, frames)
+    }
+
+    fn read_conformed_window(f: &mut std::fs::File, len: usize, s0: usize, frames: usize) -> Option<Vec<f32>> {
+        use std::io::{Read, Seek, SeekFrom};
         let mut out = vec![0.0f32; frames * 2];
         if s0 >= len {
             return Some(out);
@@ -2728,6 +2732,41 @@ impl FootageSource for MediaPool {
         }
         Some(self.audio_samples(footage, t, frames, rate))
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn audio_windows(&self, _item: ItemId, footage: &Footage, t: Tick, rate: u32, windows: &[std::ops::Range<usize>]) -> Option<Vec<Vec<f32>>> {
+        if !footage.has_audio || footage.missing || rate == 0 || windows.len() > 33 {
+            return None;
+        }
+        let frames = windows.iter().try_fold(0usize, |sum, r| sum.checked_add(r.end.checked_sub(r.start)?))?;
+        if frames > 1 << 18 {
+            return None;
+        }
+        let first = usize::try_from(t.to_units_floor(i64::from(rate))).ok()?;
+        let conform = conform_frames(footage, rate)?;
+        let clock = footage.mpeg_picture_clock;
+        let (path, stamp) = self.conform_file(CONFORM_VERSION, &footage.path, rate, clock)?;
+        // Never cause a speculative open or retry. A cold source must take
+        // the ordinary route, including its diagnostic and conform handling.
+        let slot = {
+            let sources = lock(&self.inner.sources);
+            if sources.conforming.contains(&path) {
+                return None;
+            }
+            sources.map.get(footage.path.as_str())?.0.clone()
+        };
+        let cell = lock(&slot.opened[usize::from(clock)]).clone();
+        let (Some(_), read, false) = cell.get()? else { return None };
+        if read.stamp != stamp {
+            return None;
+        }
+        reads::note(read.clone());
+        let mut file = std::fs::File::open(path).ok()?;
+        let len = usize::try_from(file.metadata().ok()?.len() / 8).ok()?;
+        if len < conform {
+            return None;
+        }
+        windows.iter().map(|r| Self::read_conformed_window(&mut file, len, first.checked_add(r.start)?, r.len())).collect()
+    }
     fn try_audio(&self, _item: ItemId, footage: &Footage, t: Tick, frames: usize, rate: u32) -> std::result::Result<Option<Vec<f32>>, String> {
         if !footage.has_audio || footage.missing {
             return Ok(None);
@@ -3142,6 +3181,37 @@ mod tests {
         sound(&pool, &over);
         conforms_finish(&pool);
         refused_without_sound(&session(), &over, "conformed from the earlier movie");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn audio_windows_require_a_warm_source_and_complete_matching_conform() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sound.mkv");
+        let bytes = movie(8, 4);
+        std::fs::write(&path, &bytes).unwrap();
+        let footage = crate::probe::probe(&path).unwrap();
+        let pool = MediaPool::new();
+        pool.set_conform_folder(Some(dir.path().into()));
+        let file = pool.conformed_path_for(&footage, 48_000).unwrap();
+        let n = conform_frames(&footage, 48_000).unwrap().max(1000);
+        let pcm: Vec<_> = (0..2 * n).flat_map(|i| ((i % 43) as f32 / 64.0).to_le_bytes()).collect();
+        std::fs::write(&file, &pcm).unwrap();
+        let start = Tick::from_units(17, 48_000);
+        let ranges = [0..31, 225..260, n - 25..n];
+        let read = || pool.audio_windows(ItemId(1), &footage, start, 48_000, &ranges);
+        assert!(read().is_none());
+        let contiguous = pool.try_audio_samples(&footage, start, n, 48_000).unwrap();
+        let slices = read().unwrap();
+        for (slice, r) in slices.iter().zip(&ranges) {
+            assert_eq!(slice.as_slice(), &contiguous[2 * r.start..2 * r.end]);
+        }
+        std::fs::write(&file, &pcm[..8]).unwrap();
+        assert!(read().is_none());
+        save_over(&path, &bytes);
+        let replacement = pool.conformed_path_for(&footage, 48_000).unwrap();
+        std::fs::write(replacement, &pcm).unwrap();
+        assert!(read().is_none());
     }
 
     /// A file saved over one the pool has open conforms once its path is forgotten, as the footage

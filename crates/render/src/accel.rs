@@ -586,6 +586,12 @@ impl<'a> Renderer<'a> {
         three_d::compose::gpu_run(self, ctx, run, out)
     }
 
+    /// Like [`Self::prepare_3d_run`], retaining absolute track matte windows
+    /// for accelerators that can sample a constant outside each rectangle.
+    pub fn prepare_3d_run_windowed(&self, ctx: &EvalCtx<'a>, run: &[&Layer], out: (u32, u32)) -> Option<three_d::Run3d<three_d::Matte3d>> {
+        three_d::compose::gpu_run_windowed(self, ctx, run, out)
+    }
+
     /// A run of consecutive 3D layers of an Advanced 3D comp prepared for an accelerator's
     /// compositor ([`three_d::adv::Prepared`]): rendered as one scene and composited (Normal,
     /// premultiplied over) onto the canvas. `None` = not an Advanced 3D comp, or a layer needs the
