@@ -243,6 +243,43 @@ fn the_gpu_draws_classic_3d_runs_itself() {
 }
 
 #[test]
+fn packed_matte_windows_match_dense_gpu_planes_including_empty_and_inverted() {
+    let Some(g) = gpu() else { return };
+    if !g.context().has_kernel("classic3d") {
+        return;
+    }
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        let mut s = scene(depth);
+        for (i, kind) in [MatteKind::Alpha, MatteKind::LumaInverted, MatteKind::AlphaInverted, MatteKind::Luma].into_iter().enumerate() {
+            let x = 20.0 + 40.0 * i as f64;
+            let mut mask = s.solid([0.2, 0.7, 0.3], 11 + i as u32, 17);
+            mask.switches.video = false;
+            mask.switches.three_d = i % 2 == 0;
+            let mx = if i == 2 { -70.0 } else { x + 2.25 };
+            set(&mut mask, "transform/position", Value::Vec3([mx, 48.5, 0.0]));
+            let mut fill = three_d(s.solid([0.8, 0.2, 0.4], 36, 65), [x, 50.0, 0.0], 0.0);
+            fill.track_matte = Some(TrackMatte { layer: s.push(mask), kind });
+            s.push(fill);
+        }
+        let r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+        let ctx = r.eval_ctx(s.cid, Tick::ZERO).unwrap();
+        let run = r.visible_layers(&ctx);
+        let compact = r.prepare_3d_run_windowed(&ctx, &run, (W, H)).unwrap();
+        let dense = r.prepare_3d_run(&ctx, &run, (W, H)).unwrap();
+        let stored = compact.planes.iter().map(|p| p.matte.as_ref().unwrap().values.len()).sum::<usize>();
+        assert!(stored > 0 && stored < (W * H) as usize);
+        let mut e = crate::context::Enc::new(g.context());
+        let canvas = e.image(W, H);
+        let actual = crate::classic3d::draw_run(&mut e, &compact, &canvas).expect("compact run fits the GPU");
+        let reference = crate::classic3d::draw_run(&mut e, &dense, &canvas).expect("dense run fits the GPU");
+        let a = e.download(&actual).unwrap();
+        let b = e.download(&reference).unwrap();
+        assert!(b.data.iter().any(|p| p[3] > 0.0));
+        assert_eq!(a.data, b.data, "{depth:?}");
+    }
+}
+
+#[test]
 fn moving_text_reuses_only_submitted_atlases_and_repaints_changed_ink() {
     let Some(g) = gpu() else { return };
     let device = g.context().without_kernel("pointwise");
@@ -366,6 +403,21 @@ fn bokeh_refuses_a_padding_the_device_cannot_hold() {
     assert!(!blurred((4, 4), 1 << 31), "a padding of 2³¹ is refused");
     assert!(!blurred((max - 2, 1), 1), "a padded width of {max} is refused: its row sums need {} columns", max + 1);
     assert!(!blurred((1, max - 1), 1), "a padded height of {} is refused", max + 1);
+}
+
+#[test]
+fn bokeh_declines_missing_passes_only_when_needed() {
+    let Some(g) = gpu() else { return };
+    for missing in ["bokeh_prefix", "bokeh_gather", "bokeh_boost"] {
+        let ctx = g.context().without_kernel(missing);
+        let mut e = crate::context::Enc::new(&ctx);
+        let src = e.image(4, 4);
+        let mut d = PlaneDof { pad: 0, iris: Default::default(), highlight: Default::default(), radius: Arc::new(vec![1.0; 16]), levels: vec![1.0] };
+        d.highlight.gain = 0.0;
+        assert_eq!(crate::bokeh::apply(&mut e, &src, &d).is_some(), missing == "bokeh_boost");
+        d.highlight.gain = 1.0;
+        assert!(crate::bokeh::apply(&mut e, &src, &d).is_none());
+    }
 }
 
 /// A 2D layer whose track matte is a 3D layer: the matte is drawn through the camera on the
