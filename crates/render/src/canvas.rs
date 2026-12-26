@@ -19,7 +19,7 @@ impl AsRef<Image> for Source {
 }
 
 /// An image that layers are drawn on, from the bottom up. Those that only have to be placed wait
-/// until something needs the pixels, and are then all drawn together: see [`draw_warps`].
+/// until something needs the pixels, and are then all drawn together: see [`draw_warps_at`].
 pub(crate) struct Canvas {
     pub width: u32,
     pub height: u32,
@@ -385,6 +385,78 @@ fn compact_rows_require_the_entire_raw_pair_to_match_the_background() {
         } else {
             assert_eq!(cols, 0..width);
             assert_eq!(compact, full);
+        }
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    use effectcraft_color::BlendMode;
+    use effectcraft_geom::{Mat3, vec2};
+    use effectcraft_raster::warp::{Known, Planned, WarpOpts};
+
+    const SIZE: (u32, u32) = (159, 107);
+    const WINDOW: PxRect = PxRect { x0: 37, y0: 19, x1: 100, y1: 68 };
+
+    fn draw(canvas: &mut Canvas, clip: Option<PxRect>, levels: Option<f32>, dissolve: bool) {
+        // Each source independently exceeds the waiting budget. Use a gradient
+        // so a local-coordinate sampling error cannot pass on uniform colour.
+        let mut img = Image::new(SIZE.0, SIZE.1);
+        for (i, pixel) in img.data.iter_mut().enumerate() {
+            *pixel = [(i % 101) as f32 / 200.0, (i % 71) as f32 / 128.0, 0.2, 0.6];
+        }
+        let source = Source(Arc::new(Buf { img, offset: [0.0; 2], scale: 1.0 }));
+        let known = Known { bytes: || None, clear: || None };
+        let mode = if dissolve { BlendMode::DancingDissolve } else { BlendMode::Normal };
+        let opts = WarpOpts { mode, seed: 83, opacity: 0.72, clip: clip.map(PxRect::to_rect), ..Default::default() };
+        let m = Mat3::translate(vec2(7.25, -6.75)) * Mat3::rotate_deg(11.0) * Mat3::scale(vec2(0.83, 1.32));
+        let Planned::Later(warp) = Warp::plan(SIZE, source, known, &m, &opts, levels) else { panic!("expected affine draw") };
+        canvas.draw(*warp);
+    }
+
+    #[test]
+    fn early_draws_reuse_only_the_odd_window_and_keep_global_sampling() {
+        for levels in [Some(255.0), Some(32768.0), None] {
+            let render = |small| {
+                let mut canvas = if small { Canvas::clipped(SIZE.0, SIZE.1, WINDOW) } else { Canvas::new(SIZE.0, SIZE.1) };
+                let clip = small.then_some(WINDOW);
+                draw(&mut canvas, clip, Some(255.0), false);
+                if small {
+                    assert_eq!(canvas.px.as_ref().unwrap().len(), 63 * 49);
+                }
+                draw(&mut canvas, clip, levels, true);
+                if small {
+                    let count = canvas.img.as_ref().map_or_else(|| canvas.px.as_ref().unwrap().len(), |img| img.data.len());
+                    assert_eq!(count, 63 * 49);
+                }
+                canvas
+            };
+            let reference = render(false).finish().crop(37, 19, 63, 49);
+            let actual = render(true).finish_part(WINDOW);
+            assert!(actual == reference);
+            for to in [Pack::Straight, Pack::Over([0.1, 0.3, 0.4]), Pack::Alpha] {
+                assert_eq!(render(true).pack_part(WINDOW, to), reference.packed(to));
+            }
+        }
+    }
+
+    #[test]
+    fn full_access_recovers_the_transparent_exterior_before_unclipped_writes() {
+        for levels in [Some(255.0), None] {
+            let mut small = Canvas::clipped(SIZE.0, SIZE.1, WINDOW);
+            let mut full = Canvas::new(SIZE.0, SIZE.1);
+            for canvas in [&mut small, &mut full] {
+                draw(canvas, Some(WINDOW), levels, false);
+            }
+            assert!(small.byte_rows(Pack::Straight).is_none());
+            if levels.is_some() {
+                assert_eq!(small.bytes().unwrap(), full.bytes().unwrap());
+            }
+            for canvas in [&mut small, &mut full] {
+                draw(canvas, None, levels, true);
+            }
+            assert!(small.finish() == full.finish());
         }
     }
 }
