@@ -5,13 +5,16 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::{Channels, Comp, ExportError, Job, Progress, RenderLog, Report, export_continuous_async, io, wants_audio};
+use crate::{Channels, Comp, ExportError, Job, Progress, RenderLog, Report, io, wants_audio};
 
+mod pictures;
 pub mod ranked;
+
+pub(crate) use pictures::Pictures;
 
 /// A caller-selected complete export with a positive estimate including finalization.
 /// Estimates decide admission only. They never change the render or codec settings.
@@ -40,6 +43,9 @@ pub struct Publication {
     /// Zero-based, in caller order. The delivery index is the number of previews.
     pub index: usize,
     pub report: Report,
+    /// Exact encoder inputs borrowed from a previous pass in this request.
+    /// Separate from disk packet hits and in-movie replay.
+    pub shared_frames: u64,
     /// Elapsed since the entire request began, sampled after publication.
     pub elapsed: Duration,
 }
@@ -139,7 +145,14 @@ impl Run<'_> {
         Ok(())
     }
 
-    async fn export(&mut self, index: usize, pass: Pass<'_>, destination: &Path, expires: Option<Instant>) -> Result<Publication, Status> {
+    async fn export(
+        &mut self,
+        index: usize,
+        pass: Pass<'_>,
+        destination: &Path,
+        expires: Option<Instant>,
+        pictures: Option<&Arc<Pictures>>,
+    ) -> Result<Publication, Status> {
         self.admit(&pass.job, pass.estimate, expires)?;
         let stage = Stage::new(destination).map_err(Status::Failed)?;
         let requested = pass.job.path;
@@ -149,12 +162,24 @@ impl Run<'_> {
         // Opening the staging directory can itself consume the available slack.
         self.admit(&job, pass.estimate, expires)?;
         let mut interrupted = None;
-        let result = export_continuous_async(&job, &mut |progress| {
-            if interrupted.is_none() {
-                interrupted = self.progress(&job, index, progress).err();
-            }
-            interrupted.is_none()
-        })
+        let before = pictures.map_or(0, |p| p.hits());
+        let result = crate::export_with_setup(
+            &job,
+            &mut |progress| {
+                if interrupted.is_none() {
+                    interrupted = self.progress(&job, index, progress).err();
+                }
+                interrupted.is_none()
+            },
+            crate::kept::RateReuse::Whole,
+            false,
+            |cx| cx.frontier_pictures = pictures.cloned(),
+            |cx| {
+                if let Some(pictures) = pictures {
+                    pictures.finish(cx);
+                }
+            },
+        )
         .await;
         // Preserve real errors, including failures to clean up after a stop.
         let mut report = match result {
@@ -177,7 +202,9 @@ impl Run<'_> {
         let _gate = self.cancel.commit.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         self.remaining(&job)?;
         fs::hard_link(&stage.movie, destination).map_err(|e| Status::Failed(io(e)))?;
-        Ok(Publication { index, report, elapsed: self.start.elapsed() })
+        let elapsed = self.start.elapsed();
+        let shared_frames = pictures.map_or(0, |p| p.hits().saturating_sub(before));
+        Ok(Publication { index, report, shared_frames, elapsed })
     }
 
     fn record(&mut self, publication: Publication, published: &mut Vec<Publication>, delivery: bool) -> Result<(), Status> {
@@ -193,7 +220,7 @@ impl Run<'_> {
         Ok(())
     }
 
-    async fn execute(&mut self, passes: Vec<Pass<'_>>, published: &mut Vec<Publication>) -> Status {
+    async fn execute(&mut self, passes: Vec<Pass<'_>>, cache_bytes: usize, published: &mut Vec<Publication>) -> Status {
         let Some(delivery) = passes.last() else {
             return Status::Invalid { index: 0, error: invalid("missing delivery") };
         };
@@ -216,8 +243,14 @@ impl Run<'_> {
         }
 
         let count = passes.len();
+        let pictures = if count > 1 && cache_bytes > 0 && passes.iter().all(|p| Pictures::compatible(&p.job, &delivery.job)) {
+            let limit = passes.iter().filter_map(|p| p.job.options.cache_budget).fold(cache_bytes, usize::min);
+            Pictures::new(&delivery.job, limit)
+        } else {
+            None
+        };
         for (index, (pass, destination)) in passes.into_iter().zip(destinations).enumerate() {
-            let publication = match self.export(index, pass, &destination, None).await {
+            let publication = match self.export(index, pass, &destination, None, pictures.as_ref()).await {
                 Ok(p) => p,
                 Err(reason) => return reason,
             };
@@ -241,8 +274,23 @@ impl Run<'_> {
 /// work can run over. A job's own stop flag remains cooperative. Use
 /// [`Cancellation::cancel`] to synchronize a cross-thread stop with commit.
 pub async fn export_frontier_async<'a>(
+    previews: Vec<Pass<'a>>,
+    delivery: Pass<'a>,
+    budget: Duration,
+    cancel: &Cancellation,
+    notify: &mut dyn FnMut(Event<'_>) -> bool,
+) -> Outcome {
+    export_shared_async(previews, delivery, 0, budget, cancel, notify).await
+}
+
+/// Ordered deadline export with a request-local cache of complete encoder
+/// inputs. Supply an upper bound in bytes. Incompatible passes or insufficient
+/// memory fall back to ordinary rendering. Only generated CPU H.264 movies
+/// with matching render settings and full-span storage are eligible.
+pub async fn export_shared_async<'a>(
     mut previews: Vec<Pass<'a>>,
     delivery: Pass<'a>,
+    cache_bytes: usize,
     budget: Duration,
     cancel: &Cancellation,
     notify: &mut dyn FnMut(Event<'_>) -> bool,
@@ -251,7 +299,7 @@ pub async fn export_frontier_async<'a>(
     let delivery_index = previews.len();
     previews.push(delivery);
     let mut published = Vec::new();
-    let status = run.execute(previews, &mut published).await;
+    let status = run.execute(previews, cache_bytes, &mut published).await;
     run.finish(status, delivery_index, published)
 }
 

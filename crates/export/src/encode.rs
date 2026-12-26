@@ -1273,7 +1273,20 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let packed = gops.parallel() && job.gpu_gop_planes();
     let render = |ks| job.gop_frames(comp, ks, (channels, w, h), input, packed);
     let held = crate::pipeline::Held::new();
-    let batch_frames = async |ks: Vec<u64>| job.movie_frames(comp, ks, &held, (channels, w, h), input).await;
+    let batch_frames = async |ks: Vec<u64>| {
+        #[cfg(not(target_arch = "wasm32"))]
+        let cache = job.frontier_pictures.as_ref().filter(|p| p.accepts(input, (w, h)));
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pictures) = cache {
+            if let Some(hit) = pictures.batch(&ks) {
+                return hit;
+            }
+            let batch = job.movie_frames(comp, ks.clone(), &held, (channels, w, h), input).await;
+            pictures.capture(&ks, &batch);
+            return batch;
+        }
+        job.movie_frames(comp, ks, &held, (channels, w, h), input).await
+    };
     // Read as each batch is encoded: Auto's CPU cap settles only once frames have rendered.
     let encode_cap = || if workers > 1 { window_cap(workers, window.frames as usize, job.cpu_cap()) } else { None };
     let encoded = |t| job.add_time(Stage::Encode, t);

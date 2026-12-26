@@ -296,7 +296,7 @@ impl Run<'_> {
         let remaining = self.remaining(&delivery.job)?;
         if delivery.estimate <= remaining {
             // No preview planning, callbacks or directory probes on this path.
-            let receipt = self.export(index, delivery, &target, None).await?;
+            let receipt = self.export(index, delivery, &target, None, None).await?;
             return self.record(receipt, published, true);
         }
 
@@ -328,7 +328,7 @@ impl Run<'_> {
             let Candidate { index, setting, mut pass, destination } = candidates.remove(score.slot);
             pass.estimate = score.cost();
             let expires = current.expires.map_or(score.expires, |limit| limit.min(score.expires));
-            let receipt = self.export(index, pass, &destination, Some(expires)).await?;
+            let receipt = self.export(index, pass, &destination, Some(expires), None).await?;
             self.record(receipt, published, false)?;
             current = Reference { losses: score.losses, expires: Some(score.expires) };
             // The same effective compressor under another name cannot improve
