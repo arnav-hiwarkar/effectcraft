@@ -1,7 +1,6 @@
 name: AMF and QSV export lane
 on:
-  push:
-    branches: ['10wh/astra50-amf-qsv']
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
@@ -9,7 +8,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   provider:
-    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    if: github.repository == 'arnav-hiwarkar/effectcraft' && github.ref == 'refs/heads/10wh/astra50-amf-qsv'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -19,7 +18,7 @@ jobs:
       - run: cargo test --manifest-path helpers/craft-hwencode/Cargo.toml --all-targets
       - run: cargo clippy --manifest-path helpers/craft-hwencode/Cargo.toml --all-targets
   host:
-    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    if: github.repository == 'arnav-hiwarkar/effectcraft' && github.ref == 'refs/heads/10wh/astra50-amf-qsv'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
