@@ -1,0 +1,230 @@
+diff --git a/crates/video/src/hevc/encode/frame.rs b/crates/video/src/hevc/encode/frame.rs
+--- a/crates/video/src/hevc/encode/frame.rs
++++ b/crates/video/src/hevc/encode/frame.rs
+@@ -145,7 +145,8 @@
+     lambda: f64,
+     lambda_sad: f64,
+     /// The source from row `top` on.
+     src: [&'a [u16]; 3],
++    pub(super) hints: Option<&'a super::RenderHints>,
+     /// The row of the picture that row 0 here is, and the height of the picture. A coder of one row
+     /// of CTUs has just those and, for all but the first, the row above.
+     top: usize,
+@@ -209,7 +210,8 @@
+             lambda,
+             lambda_sad: lambda.sqrt(),
+             src: std::array::from_fn(|c| &src[c][..]),
+             top: 0,
++            hints: None,
+             pic_h: h,
+             rec: Default::default(),
+             refp,
+@@ -472,7 +474,10 @@
+             let mut inter_satd = u64::MAX;
+             if self.kind == SliceKind::P {
+                 let merge = self.merge_list(x, y, n);
+-                let (midx, msatd) = self.best_merge(x, y, n, &merge);
++                let proof = self.hints.filter(|h| self.matches_hint(h, x, y, n, merge[0]));
++                // Zero SATD at the first merge candidate reaches its least bit cost.
++                // Equal costs keep the first candidate.
++                let (midx, msatd) = if proof.is_some() { (0, self.lambda_sad as u64) } else { self.best_merge(x, y, n, &merge) };
+                 // (always to the end: what is tried next depends on whether a skip is the best)
+                 self.try_mode(node, CuMode::Skip { idx: midx as u8 }, &e0, base, f64::INFINITY, &mut best);
+                 // (with no levels at all, a merge is that skip again)
+@@ -480,7 +485,20 @@
+                     self.try_mode(node, CuMode::Merge { idx: midx as u8 }, &e0, base, f64::INFINITY, &mut best);
+                 }
+                 let amvp = self.amvp(x, y, n);
+-                let (mv, mvp, asatd) = self.motion_search(x, y, n, &amvp, &merge);
++                // Zero is tried first, then the rounded AMVP vectors. A moving
++                // first predictor is unique against zero only when neither
++                // predictor is zero. Keep ordinary search on an ambiguous tie.
++                let mv = merge[0];
++                let first = super::first_minimum(mv, &amvp);
++                let (mv, mvp, asatd) = if let Some(h) = proof.filter(|_| first) {
++                    h.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                    // SAD and SATD are both zero. The original integer and
++                    // fractional searches stop at this same lower bound.
++                    // No MVP is signalled when the vector equals merge[midx].
++                    (mv, 0, (self.lambda_sad * (2.0 * mvd_bits(0))) as u64)
++                } else {
++                    self.motion_search(x, y, n, &amvp, &merge)
++                };
+                 if mv != merge[midx] {
+                     self.try_mode(node, CuMode::Amvp { mv, mvp }, &e0, base, f64::INFINITY, &mut best);
+                 }
+@@ -533,7 +551,42 @@
+         best.cost
+     }
+ 
++    /// Compare the actual filtered reference, never an earlier source picture.
++    /// Row coders borrow a suffix of the source and the whole reference.
++    fn matches_hint(&self, hints: &super::RenderHints, x: usize, y: usize, n: usize, mv: [i16; 2]) -> bool {
++        let (Some(reference), Some(me)) = (self.refp, self.me) else { return false };
++        let py = y + self.top;
++        let Some(&(_, _, delta)) = hints.regions.iter().find(|&&([l, t, r, b], v, _)| {
++            v == mv && l <= x && t <= py && x + n <= r && py + n <= b
++        }) else { return false };
++        // A protected region also requires exact chroma. Never change the
++        // slice QP or omit the live residual and mode tests in either case.
++        let planes = if delta == -1 { 3 } else { 1 };
++        let step = if planes == 3 { 8 } else { 4 };
++        if mv.iter().any(|v| v % step != 0) {
++            return false;
++        }
++        let [dx, dy] = mv.map(|v| i32::from(v) / 4);
++        let (lx, hx, ly, hy) = me.int_range(x as i32, py as i32, n);
++        if !(lx..=hx).contains(&dx) || !(ly..=hy).contains(&dy) {
++            return false;
++        }
++        let (Some(rx), Some(ry)) = (x.checked_add_signed(dx as isize), py.checked_add_signed(dy as isize)) else { return false };
++        if rx + n > hints.width || ry + n > hints.height {
++            return false;
++        }
++        (0..planes).all(|c| {
++            let shift = usize::from(c != 0);
++            let (stride, side) = (self.w >> shift, n >> shift);
++            (0..side).all(|row| {
++                let a = ((y >> shift) + row) * stride + (x >> shift);
++                let b = ((ry >> shift) + row) * stride + (rx >> shift);
++                self.src[c][a..a + side] == reference[c][b..b + side]
++            })
++        })
++    }
++
+     /// Before the node at (x, y) is coded another way: save the best coding's samples, if the
+     /// picture is all that holds them.
+     fn keep(&self, x: usize, y: usize, n: usize, best: &mut Option<Best>) {
+         if let Some(b) = best.as_mut().filter(|b| b.snap.is_none()) {
+diff --git a/crates/video/src/hevc/encode/mod.rs b/crates/video/src/hevc/encode/mod.rs
+--- a/crates/video/src/hevc/encode/mod.rs
++++ b/crates/video/src/hevc/encode/mod.rs
+@@ -225,5 +225,27 @@
+ }
+ 
++type RenderRegion = ([usize; 4], [i16; 2], i8);
++
++fn first_minimum(mv: [i16; 2], amvp: &[[i16; 2]; 2]) -> bool {
++    if mv == [0, 0] { amvp.contains(&mv) } else { amvp[0] == mv && amvp[1] != [0, 0] }
++}
++
++#[test]
++fn motion_cannot_displace_an_earlier_equal_minimum() {
++    let (zero, moved, other) = ([0, 0], [-8, 0], [0, 8]);
++    assert!(!first_minimum(moved, &[moved, zero]));
++    assert!(!first_minimum(moved, &[other, moved]));
++    assert!(first_minimum(zero, &[moved, zero]));
++    assert!(first_minimum(moved, &[moved, other]));
++}
++
++struct RenderHints {
++    width: usize,
++    height: usize,
++    regions: Vec<RenderRegion>,
++    hits: std::sync::atomic::AtomicUsize,
++}
++
+ /// HEVC encoder. Pictures come out in input order (no reordering: I and P only).
+ pub struct Encoder {
+     cfg: EncoderConfig,
+@@ -237,5 +259,6 @@
+     reference: Option<[Vec<u16>; 3]>,
+     /// `reference` without its padding, made when asked for.
+     recon: std::sync::OnceLock<[Vec<u16>; 3]>,
++    hints: Option<RenderHints>,
+     rc: Option<RateCtl>,
+ }
+@@ -295,7 +318,7 @@
+         };
+         let sets = [params::vps(&seq), params::sps(&seq), params::pps()];
+         let rc = kbps.map(|k| RateCtl::new(k, &cfg));
+-        Ok(Encoder { cfg, seq, sets, frames: 0, poc: 0, last_pts: None, reference: None, recon: Default::default(), rc })
++        Ok(Encoder { cfg, seq, sets, frames: 0, poc: 0, last_pts: None, reference: None, hints: None, recon: Default::default(), rc })
+     }
+ 
+     pub fn config(&self) -> &EncoderConfig {
+@@ -302,7 +325,25 @@
+         &self.cfg
+     }
+ 
++    /// One call, one picture. Each tuple holds half-open visible bounds,
++    /// backward quarter-pixel displacement and a protection request (-1 or 0).
++    /// The return count measures verified motion searches, including trials
++    /// later discarded by RDO. No change to quantization or references.
++    #[doc(hidden)]
++    pub fn encode_with_render_hints(&mut self, frame: &Frame, regions: &[RenderRegion]) -> Result<(Vec<u8>, bool, Option<usize>), Error> {
++        let (width, height) = (self.seq.width as usize, self.seq.height as usize);
++        let valid = |&([l, t, r, b], mv, delta): &RenderRegion| {
++            l < r && t < b && r <= width && b <= height && mv.iter().all(|v| v.unsigned_abs() <= 256) && matches!(delta, -1 | 0)
++        };
++        if (1..=20).contains(&regions.len()) && regions.iter().all(valid) {
++            self.hints = Some(RenderHints { width, height, regions: regions.to_vec(), hits: Default::default() });
++        }
++        let packet = self.encode(frame);
++        let count = self.hints.take().map(|h| h.hits.into_inner());
++        packet.map(|p| (p.data, p.keyframe, count))
++    }
++
+     /// The quantiser of the pictures to come, with [`RateControl::ConstantQp`].
+     pub fn set_qp(&mut self, qp: u8) -> Result<(), Error> {
+         if qp > 51 || self.rc.is_some() {
+             return Err(Error::InvalidConfig(format!("QP {qp} cannot be set")));
+@@ -405,3 +446,6 @@
+         let refp = if idr { None } else { self.reference.as_ref() };
+         let mut fc = FrameCoder::new(frame::FrameConfig { bit_depth: bd, width: w, height: h, kind, slice_qp: qp }, &src, refp, me.as_ref());
++        if !idr {
++            fc.hints = self.hints.as_ref();
++        }
+ 
+diff --git a/crates/video/tests/it/hevc/main.rs b/crates/video/tests/it/hevc/main.rs
+--- a/crates/video/tests/it/hevc/main.rs
++++ b/crates/video/tests/it/hevc/main.rs
+@@ -27,7 +27,48 @@
+     plane(w, h).chain(plane(w / 2, h / 2)).chain(plane(w / 2, h / 2)).collect()
+ }
+ 
++#[test]
++fn render_hints_preserve_packets_and_filtered_references() {
++    use craft_video::hevc::Profile;
++    let (w, h) = (72, 136);
++    for profile in [Profile::Main, Profile::Main10] {
++        for rate in [RateControl::ConstantQp(24), RateControl::Bitrate { kbps: 100 }] {
++            let mut cfg = EncoderConfig::new(w as u32, h as u32, 30, 1);
++            cfg.profile = profile;
++            cfg.rate = rate;
++            cfg.keyint = 6;
++            let mut plain = Encoder::new(cfg.clone()).unwrap();
++            let mut trial = Encoder::new(cfg).unwrap();
++            let mid = 1u16 << (profile.bit_depth() - 1);
++            let mut src = [vec![mid; w * h], vec![mid; w * h / 4], vec![mid; w * h / 4]];
++            for i in 0..10 {
++                if i == 2 {
++                    for v in &mut src[2] {
++                        *v ^= 1;
++                    }
++                } else if i >= 3 {
++                    let noise = picture(w, h, i);
++                    src[0].copy_from_slice(&noise[..w * h]);
++                }
++                let frame = Frame { y: &src[0], u: &src[1], v: &src[2], y_stride: w, uv_stride: w / 2 };
++                let region = ([0, 0, w, h], if i == 4 { [-8, 0] } else { [0, 0] }, if i == 5 { 1 } else { -1 });
++                let expected = plain.encode(&frame).unwrap();
++                let (bytes, key, hits) = trial.encode_with_render_hints(&frame, &[region]).unwrap();
++                assert_eq!((bytes, key), (expected.data, expected.keyframe));
++                assert_eq!(trial.last_reconstruction(), plain.last_reconstruction());
++                match i {
++                    0 | 2 | 6 => assert_eq!(hits, Some(0)),
++                    1 => assert!(hits.is_some_and(|n| n > 0)),
++                    5 => assert!(hits.is_none()),
++                    _ => {}
++                }
++                src = plain.last_reconstruction().unwrap().clone();
++            }
++        }
++    }
++}
++
+ /// The stream of `frames`, and all the encoder's reconstructions.
+ fn encode(w: usize, h: usize, frames: &[Vec<u16>]) -> (Vec<u8>, Vec<u8>) {
+     let mut cfg = EncoderConfig::new(w as u32, h as u32, 30, 1);
+     cfg.rate = RateControl::ConstantQp(24);
