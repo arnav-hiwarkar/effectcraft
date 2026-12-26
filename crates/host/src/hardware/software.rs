@@ -644,6 +644,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn parallel_modes_keep_hevc_refusals() {
+        let r = request(HardwareCodec::Hevc);
+        for api in ["kvazaar-wpp", "kvazaar-tiles"] {
+            let encoder = Software::parse(api, "/opt/kvazaar").unwrap().unwrap();
+            for bad in [
+                HardwareRequest { bit_depth: 10, ..r },
+                HardwareRequest { width: 1025, ..r },
+                HardwareRequest { codec: HardwareCodec::Av1, ..r },
+                HardwareRequest { quality: Some(80), ..r },
+            ] {
+                assert!(encoder.request(&bad).is_err());
+            }
+        }
+    }
+
     /// The parameter sets of a real stream come out as the configuration, and its samples unchanged.
     #[test]
     fn annex_b_becomes_the_samples_and_configuration_of_the_same_movie() {
@@ -674,6 +690,8 @@ mod tests {
             }
         }
         let record = samples.configuration(&first, &r).expect("configuration");
+        // A helper that silently ignored the grid request must fail admission.
+        assert!(r.validate_hevc_parallelism(&record, Some([2, 2])).is_err());
         let record = craft_media::isobmff::HevcConfig::parse(&record).expect("hvcC");
         assert_eq!((record.vps(), record.sps(), record.pps()), (config.vps(), config.sps(), config.pps()));
         assert_eq!(
