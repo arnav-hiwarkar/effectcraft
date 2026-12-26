@@ -93,13 +93,18 @@ The helper resubmits its last immutable CoreVideo buffer with the new
 timestamp. Each tick still consumes a slot, reaches VT and participates in
 the normal packet, keyframe, rate and drain checks.
 
-The host keeps only a weak reference to the last accepted picture. The
-same allocation can repeat immediately, including a GPU lease. For distinct
-owned CPU buffers the packing and all bytes must match. Five small probes
-can reject motion. A change missed by the probes forces a fresh upload and
-pauses full comparisons for seven pairs. The host never scans a GPU mapping
-to detect a hold. Expired references, a switch to planar input or a declined
-repeat require fresh input. There is no retained copy across batch boundaries.
+The host can keep one owned packed input alive across streamed submissions
+and batch boundaries by sharing its allocation. This requires a picture of
+at most 32 MiB, exact storage capacity and available memory credits. A
+reservation refusal leaves ordinary uploads and weak identity available.
+The receipt reports whether the host budgeted a comparison picture.
+The host never pins or scans a GPU mapping to detect a hold. A live lease
+can repeat by allocation identity.
+
+For distinct owned inputs the packing and all bytes must match. Five small
+probes and the last changed 16 KiB block can reject motion early. A hold
+can start on the very next tick after an edit. A switch to planar input,
+an expired weak identity or a declined repeat requires fresh input.
 
 The receipt counts repeats and identifies those requiring a full comparison.
 Ten consecutive equal pictures with a live predecessor at every step need one

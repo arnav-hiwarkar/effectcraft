@@ -1023,10 +1023,10 @@ fn encode_batch<T: Send>(
 }
 
 /// Distinct output ticks can sample the same source picture. Compare the final, packed
-/// inputs within a batch, without retaining any of the borrowed bytes.
+/// inputs without retaining any of the borrowed bytes.
 #[derive(Default)]
 pub(crate) struct PackedComparison {
-    skip: u8,
+    changed_block: usize,
 }
 
 impl PackedComparison {
@@ -1041,19 +1041,40 @@ impl PackedComparison {
     }
 
     fn equal_bytes(&mut self, a: &[u8], b: &[u8]) -> bool {
-        if self.skip > 0 {
-            self.skip -= 1;
-            return false;
-        }
         if !probes_match(a, b, 64) {
             return false;
         }
-        if a == b {
-            return true;
+        // A small moving caption often changes the same band repeatedly.
+        // Visit it first, but allow a hold immediately after the last edit.
+        const BLOCK_BYTES: usize = 16 << 10;
+        let pairs = a.chunks(BLOCK_BYTES).zip(b.chunks(BLOCK_BYTES));
+        if pairs.clone().nth(self.changed_block).is_some_and(|(x, y)| x != y) {
+            return false;
         }
-        self.skip = 7;
-        false
+        for (i, (x, y)) in pairs.enumerate() {
+            if i != self.changed_block && x != y {
+                self.changed_block = i;
+                return false;
+            }
+        }
+        true
     }
+}
+
+#[test]
+fn packed_comparison_finds_the_first_hold_after_each_sparse_edit() {
+    let mut compare = PackedComparison::default();
+    let mut picture = vec![16; 100_003];
+    for index in [86_215, 86_216, 16_383, 16_384, 7_103, 99_750] {
+        let mut next = picture.clone();
+        next[index] += 1;
+        assert!(!compare.equal_bytes(&picture, &next));
+        let still = next.clone();
+        assert!(compare.equal_bytes(&next, &still));
+        picture = next;
+    }
+    assert!(!compare.equal_bytes(&picture, &picture[..1024]));
+    assert!(compare.equal_bytes(&picture[..1024], &picture[..1024]));
 }
 
 /// Cheap rejection only. Matching probes never authorize packet reuse.
