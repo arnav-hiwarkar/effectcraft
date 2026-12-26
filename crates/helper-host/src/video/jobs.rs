@@ -70,7 +70,7 @@ pub enum Verdict {
     Flushed {
         job: u64,
     },
-    /// The job is over: send `cancel`, then `encode.close`. The helper keeps running; not a crash.
+    /// Job over. Cancel and close before reuse, or retire the helper without a crash strike.
     JobError {
         job: u64,
         frame: Option<u64>,
@@ -431,6 +431,7 @@ mod tests {
             rate: [30, 1],
             bitrate_kbps: 15_000,
             hevc_cqp: None,
+            nvenc_cq: None,
             vt_quality_permille: None,
             profile: "high".into(),
             bit_depth: 8,

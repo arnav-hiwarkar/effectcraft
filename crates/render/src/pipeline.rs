@@ -1452,8 +1452,27 @@ impl<'a> Renderer<'a> {
                 // Keep the quantised prefix, then use the already evaluated parameters for
                 // exactly the declined effect before trying the remainder.
                 let mut rest = steps.as_slice();
+                // This run is maximal, so any preceding step ran on the CPU.
+                // The same holds after a decline inside the run.
+                let mut follows_cpu = k != 0;
                 while !rest.is_empty() {
                     let t0 = web_time::Instant::now();
+                    if follows_cpu {
+                        let count = crate::pointwise::host_prefix(rest, k + run.len() < stack.len());
+                        if count > 0 {
+                            let (local, tail) = rest.split_at(count);
+                            // The preceding CPU callback already rounded the pixels.
+                            for part in local.split(|s| s.spec.id.starts_with("ec.control.")).filter(|p| !p.is_empty()) {
+                                target.cpu(&mut |buf| crate::pointwise::apply(self.pipe, part, buf));
+                            }
+                            if let Some(v) = timing.as_deref_mut() {
+                                let ms = t0.elapsed().as_secs_f64() * 1e3 / count as f64;
+                                v.extend(local.iter().map(|s| (s.spec.id.to_string(), ms)));
+                            }
+                            rest = tail;
+                            continue;
+                        }
+                    }
                     let original_input = needs_original && k == 0 && rest.len() == steps.len();
                     let done = target.gpu_prefix(rest, original_input).min(rest.len());
                     if done > 0 {
@@ -1466,6 +1485,7 @@ impl<'a> Renderer<'a> {
                     }
                     let Some((step, tail)) = rest.split_first() else { break };
                     previous_control = run_cpu(target, step, previous_control, timing.as_deref_mut());
+                    follows_cpu = true;
                     rest = tail;
                 }
                 k += run.len();

@@ -30,6 +30,7 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod export;
 mod foresee;
 pub mod host;
 mod noise;
@@ -84,6 +85,10 @@ fn budget_left() -> Result<(), String> {
 pub struct Expressions;
 
 impl ExprHost for Expressions {
+    fn for_export(&self, project: &std::sync::Arc<Project>, comp: ItemId) -> Option<Box<dyn ExprHost>> {
+        export::plan(project, comp)
+    }
+
     fn eval(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, value: &Value) -> Result<Value, String> {
         match &prop.expr {
             Some(e) => evaluate(self, ctx, layer, prop, value, &e.text),
@@ -112,7 +117,7 @@ fn text_selector(host: &dyn ExprHost, ctx: &EvalCtx, layer: &Layer, prop: &Prope
         return Ok([v.first().copied().unwrap_or(100.0), v.get(1).copied().unwrap_or(100.0), v.get(2).copied().unwrap_or(100.0)]);
     };
     let value = prop.value_at(layer.layer_time(ctx.time));
-    let out = evaluate_out(host, ctx, layer, prop, &value, &e.text, TextSelector { index_total, value: selector })?;
+    let out = evaluate_out(host, ctx, layer, prop, &value, &e.text, Input::Selector { index_total, value: selector })?;
     let num = |o: &runtime::Out| match o {
         runtime::Out::Num(x) => Some(*x),
         runtime::Out::Bool(b) => Some(if *b { 100.0 } else { 0.0 }),
@@ -183,14 +188,14 @@ impl Drop for FrameGuard {
 /// Evaluate `text` as the expression of `prop` on `layer` at `ctx.time`, given its keyframed
 /// `value`. Other properties' expressions are evaluated through `host`.
 pub fn evaluate(host: &dyn ExprHost, ctx: &EvalCtx, layer: &Layer, prop: &Property, value: &Value, text: &str) -> Result<Value, String> {
-    let out = evaluate_out(host, ctx, layer, prop, value, text, TextSelector { index_total: [1.0, 1.0], value: [100.0; 3] })?;
+    let out = evaluate_out(host, ctx, layer, prop, value, text, Input::Property)?;
     runtime::to_value(&out, value)
 }
 
-/// Expression Selector state: `[textIndex, textTotal]` and `selectorValue`.
-struct TextSelector {
-    index_total: [f64; 2],
-    value: [f64; 3],
+enum Input<'a> {
+    Property,
+    Export(&'a std::sync::Arc<export::Graph>),
+    Selector { index_total: [f64; 2], value: [f64; 3] },
 }
 
 /// Run an expression and return the raw script result.
@@ -201,9 +206,12 @@ fn evaluate_out(
     prop: &Property,
     value: &Value,
     text: &str,
-    text_selector: TextSelector,
+    input: Input<'_>,
 ) -> Result<runtime::Out, String> {
-    let TextSelector { index_total: text_sel, value: selector } = text_selector;
+    let (text_sel, selector) = match &input {
+        Input::Selector { index_total, value } => (*index_total, *value),
+        _ => ([1.0, 1.0], [100.0; 3]),
+    };
     let owner = Owner { comp: ctx.comp_id.0, layer: layer.id.0, uid: prop.uid, time: ctx.time, text: text.to_string() };
     let (depth, cycle) = FRAMES.with(|f| {
         let f = f.borrow();
@@ -254,6 +262,11 @@ fn evaluate_out(
     };
     // Answer the requests nearly every expression makes up front.
     let mut frame = Frame { owner: Some(owner), ..Frame::default() };
+    if let Input::Export(graph) = input
+        && graph.matches(&resolver)
+    {
+        frame.graph = Some(std::sync::Arc::clone(graph));
+    }
     for req in [Req::CompInfo { comp }, Req::LayerInfo { comp, layer: layer.id.0 }, Req::PropInfo { comp, layer: layer.id.0, path: path.clone() }] {
         let resp = resolver.resolve(&req);
         frame.memo.insert(req, runtime::Answer { resp, asked: false, foreseen: false });

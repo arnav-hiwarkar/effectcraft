@@ -68,7 +68,7 @@ impl Adapter {
         let mut key = DefaultHasher::new();
         (&self.installation, version, &device.api, &device.id, &device.driver).hash(&mut key);
         let block_id = format!("{BLOCK_ID}-device-{:016x}", key.finish());
-        if blocklist::is_blocked(&block_id) {
+        if blocklist::video_blocked(&block_id) {
             return Err(VideoError::DeviceBlocked);
         }
         // Include advertised capabilities and the entire wire plan, including

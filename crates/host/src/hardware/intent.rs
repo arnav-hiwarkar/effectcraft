@@ -71,6 +71,16 @@ impl Plan {
         Ok(Self { cqp: Some(qp), vt: None, ..Self::new(r)? })
     }
 
+    // The project HEVC curve is a monotone starting point for CQ. Only
+    // fixed() tells the exporter to require that QP on every slice.
+    pub(super) fn nvenc_target(self, r: &HardwareRequest) -> Result<NvencCq, HardwareRefusal> {
+        let quality = r
+            .hevc_cqp()
+            .filter(|_| r.keyint >= 2 && self.cqp.is_none())
+            .ok_or_else(|| HardwareRefusal::Declined("NVENC target quality requires HEVC quality and a predicted picture".into()))?;
+        Ok(NvencCq { quality, peak_kbps: self.peak })
+    }
+
     pub(super) fn point(self, r: &HardwareRequest) -> Result<Point, HardwareRefusal> {
         let (codec, profile) = match (r.codec, r.bit_depth) {
             (HardwareCodec::H264, _) => ("h264", "high"),
@@ -171,6 +181,22 @@ mod tests {
         assert_eq!(Plan::new(&avc).unwrap().average, r.bitrate_kbps);
         assert!(Plan::new(&HardwareRequest { bit_depth: 10, ..avc }).is_err());
         assert!(Plan::new(&HardwareRequest { frames: u64::MAX, rate: [1, u32::MAX], ..avc }).is_err());
+    }
+
+    #[test]
+    fn higher_nvenc_quality_lowers_target_and_raises_the_cap_without_enforcing_fixed_qp() {
+        for bit_depth in [8, 10] {
+            let r = HardwareRequest { bit_depth, ..request() };
+            let plan = Plan::new(&r).unwrap();
+            let target = plan.nvenc_target(&r).unwrap();
+            let better = HardwareRequest { quality: Some(95), ..r };
+            let raised = Plan::new(&better).unwrap().nvenc_target(&better).unwrap();
+            assert!(raised.quality < target.quality && raised.peak_kbps > target.peak_kbps);
+            assert!(plan.guard().fixed_luma_qp().is_none());
+            assert!(Plan::fixed(&r).unwrap().nvenc_target(&r).is_err());
+            assert!(plan.nvenc_target(&HardwareRequest { quality: None, ..r }).is_err());
+            assert!(plan.nvenc_target(&HardwareRequest { keyint: 1, ..r }).is_err());
+        }
     }
 
     #[test]
