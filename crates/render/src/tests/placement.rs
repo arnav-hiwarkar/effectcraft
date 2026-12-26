@@ -468,6 +468,7 @@ fn a_mostly_empty_precomp_draws_the_same_without_its_margins() {
 /// Echo keeps a precomp's picture for each time it reads, without the margins too.
 #[test]
 fn echoes_of_a_mostly_empty_precomp_match_and_take_less_memory() {
+    use crate::memory::MemoryHolder;
     let (mut p, cid, comp) = setup();
     let mut inner = Comp::new(200, 100, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
     let mut dot = solid(&mut p, &comp, [0.9, 0.6, 0.2], 13, 9);
