@@ -203,8 +203,8 @@ fn picture(codec: Codec, mut data: &[u8], sync: bool) -> bool {
 #[derive(Clone, Copy)]
 enum Transfer {
     Full,
-    // Synchronous VAAPI can discard device preroll without asking for
-    // prediction or decoding into the next independent GOP.
+    // Synchronous VAAPI trims device preroll. Only a proven scan of
+    // consecutive IDRs can group independent pictures in one request.
     SingleGopSurface,
     Surface,
     PooledSurface,

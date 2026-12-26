@@ -116,11 +116,54 @@ impl Route {
             && self.parked.iter().all(|window| window.used == 1 && target != window.first + 1)
     }
 
+    // A one-picture GOP otherwise costs one helper process per request.
+    // Group only adjacent IDRs after consuming the previous window. A reverse
+    // scan still feeds the decoder in source order and returns the last frame.
+    fn adjacent_idrs(&self, format: Format, track: &Track, target: usize, room: usize, slots: usize) -> Option<Batch> {
+        let len = self.frames.len();
+        if len == 0 || self.used.count_ones() as usize != len {
+            return None;
+        }
+        let backwards = target + 1 == self.first;
+        let previous = if backwards && (len == 1 || self.descending) {
+            self.first
+        } else if self.forward && target == self.first + len {
+            target - 1
+        } else {
+            return None;
+        };
+        if !track.samples.get(previous)?.is_sync {
+            return None;
+        }
+
+        // The fragment builder independently checks every access unit against
+        // the container's sync flags before a helper can see any of them.
+        let count = slots.min(INITIAL_FRAMES).min(room.min(WINDOW_LIMIT) / format.bytes());
+        let mut remaining = INPUT_LIMIT;
+        let mut kept = 0;
+        for offset in 0..count {
+            let i = if backwards { target.checked_sub(offset) } else { target.checked_add(offset) };
+            let Some(sample) = i.and_then(|index| track.samples.get(index)) else { break };
+            if !sample.is_sync || sample.size as usize > remaining {
+                break;
+            }
+            remaining -= sample.size as usize;
+            kept += 1;
+        }
+        if kept < 2 {
+            return None;
+        }
+        let start = if backwards { target + 1 - kept } else { target };
+        Some(Batch { format, start, download: start, target: start, end: start + kept })
+    }
+
     // Called on a demand miss after the old prediction has been retired.
     pub(super) fn demand(&mut self, format: Format, track: &Track, target: usize, room: usize, slots: usize, transfer: Transfer) -> Option<Batch> {
         let pool = matches!(transfer, Transfer::PooledSurface);
         let reverse = pool && !self.frames.is_empty() && target + 1 == self.first;
-        let batch = if reverse {
+        let batch = if matches!(transfer, Transfer::SingleGopSurface) {
+            self.adjacent_idrs(format, track, target, room, slots).or_else(|| Batch::plan(format, track, target, room, slots, transfer))?
+        } else if reverse {
             let sustained = self.descending && self.used.count_ones() as usize == self.frames.len();
             Batch::reverse(format, track, target, room, slots, sustained)?
         } else {
@@ -142,7 +185,7 @@ impl Route {
             self.fit_parked(batch, room, slots);
         }
         self.clear_active();
-        self.descending = reverse;
+        self.descending = reverse || batch.target < target;
         Some(batch)
     }
 
@@ -182,6 +225,51 @@ mod tests {
         assert_eq!(frame.pts, Tick::from_units(track.samples[target].pts, i64::from(track.timescale)));
         let PixelData::Yuv8 { planes, .. } = &frame.data else { panic!("expected NV12") };
         assert!(planes.iter().flat_map(|plane| plane.iter()).all(|&code| usize::from(code) == target));
+    }
+
+    #[test]
+    fn synchronous_idr_scans_amortize_launches_in_both_directions_without_reordering_source_time() {
+        let movie = generated_h264_movie(64, 1, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let count = track.samples.len();
+        for backwards in [false, true] {
+            let mut route = Route::default();
+            let mut starts = 0;
+            for n in 0..count {
+                let target = if backwards { count - 1 - n } else { n };
+                let frame = if let Some((hit, _)) = route.cached(target) {
+                    hit
+                } else {
+                    let run = route.demand(format, track, target, WINDOW_LIMIT, 64, Transfer::SingleGopSurface).unwrap();
+                    starts += 1;
+                    publish(&mut route, track, run, target)
+                };
+                check(track, target, &frame);
+            }
+            assert!(starts * 10 <= count, "scan required {starts} starts");
+        }
+    }
+
+    #[test]
+    fn synchronous_idr_groups_respect_jumps_slot_pressure_and_predicted_neighbors() {
+        let movie = generated_h264_movie(12, 1, 0);
+        let mut file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &mut file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let mut route = Route::default();
+        let run = route.demand(format, track, 0, WINDOW_LIMIT, 16, Transfer::SingleGopSurface).unwrap();
+        publish(&mut route, track, run, 0);
+        assert!(route.adjacent_idrs(format, track, 3, WINDOW_LIMIT, 16).is_none());
+        assert!(route.adjacent_idrs(format, track, 1, WINDOW_LIMIT, 1).is_none());
+        let pair = route.adjacent_idrs(format, track, 1, 2 * format.bytes(), 16).unwrap();
+        assert_eq!(pair.end - pair.start, 2);
+        track.samples[3].is_sync = false;
+        let limited = route.adjacent_idrs(format, track, 1, WINDOW_LIMIT, 16).unwrap();
+        assert_eq!(limited.end, 3);
+        track.samples[2].size = INPUT_LIMIT as u32;
+        assert!(route.adjacent_idrs(format, track, 1, WINDOW_LIMIT, 16).is_none());
     }
 
     #[test]
