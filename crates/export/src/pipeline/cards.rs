@@ -18,9 +18,8 @@ impl Cx<'_> {
         let (w, h) = (comp.width, comp.height);
         let pixels = (w as usize).checked_mul(h as usize)?;
         let sample_bytes = match to.codes {
-            Codes420::Eight => 1,
+            Codes420::Eight | Codes420::EightMean => 1,
             Codes420::Ten => 2,
-            Codes420::EightMean => return None,
         };
         if pixels.checked_add(pixels / 2)?.checked_mul(sample_bytes)? > GopHold::limit(self.options.cache_budget) {
             return None;
@@ -162,6 +161,16 @@ mod tests {
             let expected = to.over(&fused.renderer().comp_frame_cpu(id, rate.tick_of(k as i64)), comp.background);
             assert_eq!(held.as_ref(), &expected);
             assert!(fused.retained_gop_picture.lock().unwrap().as_ref().is_some_and(|p| p.index == k && Arc::ptr_eq(held, &p.picture)));
+        }
+        // VP9 also has byte planes, but uses a different chroma rule.
+        let mean = Yuv420::from(Codes420::EightMean);
+        for k in [4, 6] {
+            let pass = fused.gop_frames(comp, vec![k], (Channels::Rgb, w, h), crate::encode::Input::Yuv420(mean), false);
+            let pictures = effectcraft_render::passes::block_on(pass);
+            let [Pixels::Held420(held)] = pictures.as_slice() else { panic!("expected mean-colour card") };
+            let expected = mean.over(&fused.renderer().comp_frame_cpu(id, rate.tick_of(k as i64)), comp.background);
+            assert_eq!(held.as_ref(), &expected);
+            assert!(fused.retained_gop_picture.lock().unwrap().as_ref().is_some_and(|p| p.to == mean && Arc::ptr_eq(held, &p.picture)));
         }
         // Changing the output profile discards the byte reference. The
         // following nonadjacent pass can then patch the new word planes.

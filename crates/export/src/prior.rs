@@ -119,7 +119,7 @@ impl Probe {
             }
         } else {
             // Misses and residual bands both go through the ordinary patcher,
-            // including direct placement into the cloned picture for Eight and Ten.
+            // including direct placement of complete cells into the cloned picture.
             let mut next = if rows == 0 { Pixels::Yuv420(*to, frame.clone()) } else { picture.patched(band, middle, w)? };
             if let Ok(e) = &edges
                 && moved

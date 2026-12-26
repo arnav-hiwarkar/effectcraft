@@ -2785,7 +2785,6 @@ impl<'a> Cx<'a> {
         use crate::cert::ExactBatch;
 
         if !self.output.resize.enabled
-            && matches!(to.codes, Codes420::Eight | Codes420::Ten)
             && let Some(movers) = self
                 .card_movers
                 .get_or_init(|| if crate::switch::Exact::CardHolds.on() { self.timed(Stage::Render, || crate::cert::card_movers(self.job)) } else { None })
@@ -5778,7 +5777,7 @@ mod tests {
         let r = cx.part_renderer(comp, size.0, size.1).unwrap();
         let pack = Pack::Over(comp.background);
         let rgba = r.comp_frame_cpu(id, Tick::ZERO).packed(pack);
-        for codes in [Codes420::Eight, Codes420::Ten] {
+        for codes in [Codes420::Eight, Codes420::EightMean, Codes420::Ten] {
             let mode = Yuv420::from(codes);
             let input = Input::Yuv420(mode);
             let expected = mode.convert(&rgba, size.0 as usize, size.1 as usize);

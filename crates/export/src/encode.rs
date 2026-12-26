@@ -260,19 +260,31 @@ impl Pixels {
 pub(crate) fn patch_420(to: Yuv420, old: &Frame420, part: &[u8], rect: PxRect, w: u32) -> Option<Frame420> {
     match (to.codes, old) {
         (Codes420::Eight, Frame420::Bits8(p)) => patch_420_8(p, part, rect, w).map(Frame420::Bits8),
+        (Codes420::EightMean, Frame420::Bits8(p)) => patch_pairs(p, part, rect, w, effectcraft_raster::yuv::mean_rows).map(Frame420::Bits8),
         (Codes420::Ten, Frame420::Bits10(p)) => {
             // Scale before rounding, exactly as rgba_to_yuv420_bits.
-            patch_pairs(p, part, rect, w, |x| effectcraft_raster::whole(4.0 * x + 0.5) as u16).map(Frame420::Bits10)
+            patch_pairs(p, part, rect, w, |src, _, stride, [y, u, v]| {
+                effectcraft_raster::yuv::yuv420_row_pair_strided(src.as_flattened(), y, stride, u, v, |x| effectcraft_raster::whole(4.0 * x + 0.5) as u16);
+            })
+            .map(Frame420::Bits10)
         }
         _ => None,
     }
 }
 
 fn patch_420_8(old: &Planes<u8>, part: &[u8], rect: PxRect, w: u32) -> Option<Planes<u8>> {
-    patch_pairs(old, part, rect, w, |x| effectcraft_raster::whole(x + 0.5) as u8)
+    patch_pairs(old, part, rect, w, |src, _, stride, [y, u, v]| {
+        effectcraft_raster::yuv::rgba_to_yuv420_pair(src.as_flattened(), y, stride, u, v);
+    })
 }
 
-fn patch_pairs<T: Copy + Send>(old: &Planes<T>, part: &[u8], rect: PxRect, w: u32, code: impl Fn(f32) -> T + Sync) -> Option<Planes<T>> {
+fn patch_pairs<T: Copy + Send>(
+    old: &Planes<T>,
+    part: &[u8],
+    rect: PxRect,
+    w: u32,
+    write: impl Fn(&[[u8; 4]], usize, usize, [&mut [T]; 3]) + Sync,
+) -> Option<Planes<T>> {
     let PxRect { x0, y0, x1, y1 } = rect;
     if [x0, y0, x1, y1].iter().any(|n| !n.is_multiple_of(2)) || x0 >= x1 || y0 >= y1 || x1 > w {
         return None;
@@ -291,7 +303,7 @@ fn patch_pairs<T: Copy + Send>(old: &Planes<T>, part: &[u8], rect: PxRect, w: u3
     let v = out.v.get_mut(chroma)?.par_chunks_exact_mut(cw);
     y.zip(u.zip(v)).zip(part.par_chunks_exact(bytes)).for_each(|((y, (u, v)), rgba)| {
         let uv = x / 2..(x + pw) / 2;
-        effectcraft_raster::yuv::yuv420_row_pair_strided(rgba, &mut y[x..], w, &mut u[uv.clone()], &mut v[uv], &code);
+        write(rgba.as_chunks::<4>().0, pw, w, [&mut y[x..], &mut u[uv.clone()], &mut v[uv]]);
     });
     Some(out)
 }
@@ -323,7 +335,7 @@ impl crate::pipeline::Picture for Pixels {
         // Match the undithered 8-bpc packed path even for a Main 10
         // encoder. Deep renders and alpha must keep their own packing.
         match input {
-            Input::Yuv420(mode) if !mode.dither => Some(Self::Yuv420(mode, mode.over_pairs(img, bg)?)),
+            Input::Yuv420(mode) if !mode.dither => Some(Self::Yuv420(mode, mode.over_movie_fitted(img, bg, size.0, size.1)?)),
             Input::ByteSurface(layout) => Some(Self::ByteSurface(layout, layout.pack_over(img, bg, size.0, size.1)?)),
             _ => None,
         }
@@ -3080,6 +3092,9 @@ mod tests {
                     } else {
                         assert!(direct.is_none());
                     }
+                }
+                if codes == Codes420::EightMean && x1.is_multiple_of(2) && y1.is_multiple_of(2) {
+                    assert_eq!(patch_420(to, &before, &part, rect, w as u32).unwrap(), expected);
                 }
                 let picture = Pixels::Yuv420(to, before);
                 let Some(Pixels::Yuv420(mode, patched)) = picture.patched(&part, rect, w as u32) else { panic!("missing patch") };
