@@ -158,3 +158,47 @@ pub(super) fn average(canvas: &mut Image, rect: PxRect, st: &StyledLayer, pl: &S
     }
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layers::{Backdrop, average_samples};
+
+    #[test]
+    fn shutter_fallback_restores_each_pose_but_ignores_writes_outside_damage() {
+        let canvas = Image::filled(29, 17, [0.13, -0.0, 0.87, 0.0]);
+        let clear = Image::new(29, 17);
+        let clip = PxRect { x0: 7, y0: 3, x1: 23, y1: 11 };
+        let paint = |i: usize, img: &mut Image| {
+            // Like a moving warp, this extends outside the requested clip.
+            // The overlapping poses read and modify their own backdrops.
+            for y in 1..15 {
+                for x in 3 * i..3 * i + 15 {
+                    let p = &mut img.data[y * 29 + x];
+                    p[0] += (i + 1) as f32 * 0.125;
+                    p[2] *= 0.74;
+                }
+            }
+        };
+        for (base, image) in [(Backdrop::Canvas(&canvas), &canvas), (Backdrop::Clear(29, 17), &clear)] {
+            let mut expected = image.clone();
+            super::super::clear_rect(&mut expected, clip);
+            for i in 0..5 {
+                let mut pose = image.clone();
+                paint(i, &mut pose);
+                for y in clip.y0..clip.y1 {
+                    for x in clip.x0..clip.x1 {
+                        let at = (y * 29 + x) as usize;
+                        for c in 0..4 {
+                            expected.data[at][c] += pose.data[at][c] * (1.0 / 5.0);
+                        }
+                    }
+                }
+            }
+            let actual = average_samples(base, 5, clip, paint);
+            for (a, b) in actual.data.iter().zip(&expected.data) {
+                assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+            }
+        }
+    }
+}
