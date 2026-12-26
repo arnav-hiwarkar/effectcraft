@@ -17,7 +17,7 @@ mod tests;
 mod tests_orient;
 
 pub use camera::{CameraState, Dof, Rig, View3D, ViewCam, ViewChoice, Views3D, active_camera, default_camera, default_view_cam, view_choices};
-pub use compose::{Geo as PlaneGeo, Plane3d, PlaneDof, Run3d, SkyDraw};
+pub use compose::{Geo as PlaneGeo, Matte3d, Plane3d, PlaneDof, Run3d, SkyDraw};
 pub use light::{LightState, Material, lights_at};
 
 use effectcraft_geom::Mat3;
