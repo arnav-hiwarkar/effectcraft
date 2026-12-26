@@ -1,17 +1,30 @@
 # VideoToolbox surface input
 
-**Hypothesis.** When the producer already has tight NV12 or P010LE, reading
-its bytes into the locked CoreVideo planes can avoid one picture-sized
-allocation, chroma interleaving and, for Main10, a shift of every sample.
+**Hypothesis.** When the producer already has tight NV12 or P010LE,
+reading its bytes into the locked CoreVideo planes can avoid chroma
+interleaving and, for Main10, a shift of every sample.
 The exchange file still transfers 1.5 or 3 bytes per pixel into CoreVideo.
 P010 validation reads the active words on the CPU. Driver traffic is unknown.
 There are no measurements or claims of zero-copy transfer.
 
-**Existing path.** The helper's `main.rs` reads a complete planar slot into a
-vector. In `vt.rs`, `fill` locks a video-range buffer and validates its format,
-dimensions and each plane's pitch. Then `picture.rs` copies Y and combines U
-and V, converting low-aligned ten-bit codes to high-aligned words. The trial
-picture and ordinary `encode.frame` requests still need this path.
+**Planar input.** The helper validates all three slot descriptors before
+seeking. After pool acquisition it locks a video-range buffer, checks the
+mapping of each plane and reads Y directly into active rows. It reads U
+into the first half of every active chroma row and V into the second.
+One row of scratch protects unread samples during interleaving. For
+Main10 the helper combines the original sample bits with a bitwise OR
+before shifting each word. Any high bit outside the ten-bit field rejects
+the row before submission. A disposable trial fills the mapped planes
+directly with the same grey codes. Only negotiated surfaces can be retained
+for a repeat request.
+
+At 3840×2160 the former whole-picture pixel scratch was 12,441,600 bytes
+for 8-bit planar and 24,883,200 bytes for Main10. The corresponding row
+sizes are 3,840 and 7,680 bytes. These are allocation sizes calculated
+from geometry. They exclude vectored read descriptors, the pool, exchange
+file, compressed packets and driver storage. Planar chroma now needs two
+passes of vectored reads under the lock, which may cost more than one
+contiguous read. Neither throughput nor peak resident memory is measured.
 
 **Counterexample.** A width that fits Y exactly can leave padding after each
 UV row. Reading the whole mapping would consume the following slot, and
@@ -31,11 +44,11 @@ while locked and fragmented reads on padded buffers may increase latency.
 The slot can be reused after the normal packet reply because the encoder
 retains its own buffer. A failed picture ends the job.
 
-**Read strategy.** A tight plane gets one exact read. A padded plane uses
-up to 64 row descriptors per vectored read and resumes at the first unread
-byte after a short read. Only descriptors use scratch space. The file borrow
-ends before submission, and the existing buffer lock covers both reads and
-the alignment scan. Planar and surface requests share the encoder's frame
+**Read strategy.** A full tight plane gets one exact read. Padded planes
+and planar chroma halves use up to 64 row descriptors per vectored read
+and resume at the first unread byte after a short read. Surface input
+only needs descriptors for scratch space. The file borrow ends before
+submission, and the buffer lock covers reads and the alignment scan. Planar and surface requests share the encoder's frame
 counter, first-frame configuration comparison, packet queue and flush.
 
 **Kill criteria.** Compare active bytes with the planar path using asymmetric
