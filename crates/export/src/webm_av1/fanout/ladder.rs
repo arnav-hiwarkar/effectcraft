@@ -209,3 +209,72 @@ async fn run(
     report.timing.encoder.push_str(&format!(", staged {} of {} AV1 ladder outputs", ladder.ready.len(), ladder.targets.len()));
     Ok((report, ladder.ready))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use effectcraft_project::render_queue::{AudioOutput, RenderSettings};
+    use effectcraft_project::{Comp, ItemKind, Project};
+    use effectcraft_render::passes::block_on;
+
+    use super::*;
+
+    #[test]
+    fn single_worker_mux_refusal_after_a_complete_group_abandons_private_files() {
+        // The worker owns the permit until export returns. Waiting for space
+        // instead of declining would deadlock. Bound that failure in CI.
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let workers = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+            workers.install(refuse_next_group);
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(90)).expect("one worker must finish without waiting for a mux permit");
+    }
+
+    fn refuse_next_group() {
+        const LIMIT: usize = 1 << 20;
+        static POOL: credits::Pool = credits::Pool::new(LIMIT);
+        let dir = tempfile::tempdir().unwrap();
+        let rate = FrameRate::FPS_30;
+        let mut project = Project::default();
+        let comp = Comp::new(32, 24, rate, rate.tick_of(7));
+        let id = project.add_item("Ladder", Default::default(), None, ItemKind::Comp(comp.into()));
+        let output = OutputModule { webm_codec: WebmVideoCodec::Av1, audio: AudioOutput::Off, ..OutputModule::for_format(OutputFormat::WebM) };
+        let low = OutputModule { bitrate_kbps: 100, ..output.clone() };
+        let [master, first, reference] = ["master.webm", "low.webm", "reference.webm"].map(|p| dir.path().join(p));
+        let job = Job {
+            project: &project,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &output,
+            path: master.to_str().unwrap(),
+            footage: &effectcraft_render::NoFootage,
+            expr: None,
+            accel: None,
+            sink: None,
+            nested_switches: true,
+            options: crate::JobOptions { strict_footage: true, ..Default::default() },
+        };
+        let targets = [(&low, first.to_str().unwrap())];
+        let mut held = None;
+        let mut pressure = |p: &Progress| {
+            if p.done > 0 && p.done < p.total && held.is_none() {
+                assert!(POOL.receipt().stage(Stage::Mux).peak > 0);
+                held = Some(POOL.acquire(&[(Stage::Mux, LIMIT)], LIMIT).unwrap());
+            }
+            true
+        };
+        let (_, stages) = block_on(run(&job, &targets, &mut pressure, Some(&POOL))).unwrap();
+        assert!(held.is_some() && POOL.receipt().denied > 0);
+        assert!(stages.is_empty() && !first.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        drop(held);
+        assert_eq!(POOL.receipt().live, 0);
+        crate::export(&Job { path: reference.to_str().unwrap(), ..job }, &mut |_| true).unwrap();
+        assert!(fs::read(master).unwrap() == fs::read(reference).unwrap());
+    }
+}
