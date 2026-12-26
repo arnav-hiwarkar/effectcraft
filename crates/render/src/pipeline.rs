@@ -17,7 +17,6 @@ use super::{
 };
 use effectcraft_keyframe::{Keyframe, Value};
 use effectcraft_project::LayerId;
-use rayon::prelude::*;
 
 /// Coordinate space and stack range shared by CPU and accelerated effect evaluation.
 #[derive(Clone, Copy)]
