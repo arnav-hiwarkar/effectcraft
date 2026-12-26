@@ -12,7 +12,7 @@ mod headers;
 mod obu;
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use craft_media::bitstream::unescape_rbsp;
@@ -24,7 +24,7 @@ use effectcraft_raster::yuv::{Codes420, Frame420, Yuv420};
 use effectcraft_render::color::PxRect;
 use effectcraft_time::FrameRate;
 
-use self::headers::Headers;
+use self::headers::{Headers, Readback};
 use crate::encode::priors::{Confidence, Priors, SolidPrior, Transition};
 use crate::encode::{Codes, Input, Packet, Pixels, VideoEncoder, planes_mismatch, tag_nclx_limited};
 use crate::{Cx, ExportError, Result};
@@ -72,6 +72,29 @@ impl HardwareRequest {
     /// has alternatives. Export independently validates the selected job at the boundary.
     pub fn validate_configuration(&self, config: &[u8], reorder: u32) -> std::result::Result<(), String> {
         self.configuration(config, reorder).map(drop)
+    }
+
+    /// Use the same HEVC luma QP as the built-in encoder. A bitrate
+    /// request has no such target, even if a quality slider is populated.
+    pub fn hevc_cqp(&self) -> Option<u8> {
+        use effectcraft_project::render_queue::VideoCodecOptions;
+        let quality = self.quality.filter(|q| (1..=100).contains(q))?;
+        (self.codec == HardwareCodec::Hevc).then(|| VideoCodecOptions { quality, ..Default::default() }.hevc_qp())
+    }
+
+    /// Check the actual disposable IDR, P and forced IDR from this session
+    /// against the same configuration and QP policy as the movie.
+    pub fn validate_cqp_probe(&self, config: &[u8], probe: &[Vec<u8>; 3]) -> std::result::Result<(), String> {
+        let qp = self.hevc_cqp().ok_or("expected an HEVC quality request")?;
+        let (_, headers) = self.configuration(config, 0)?;
+        let mut readback = Readback::default();
+        for (sample, idr) in probe.iter().zip([true, false, true]) {
+            if picture(self.codec, sample)? != idr {
+                return Err("missing IDR or P picture in fixed-QP probe".into());
+            }
+            headers.validate(sample, &mut readback, Some(qp))?;
+        }
+        Ok(())
     }
 
     /// The `av1C` record of a stream that starts with `key_sample`, checked against this request.
@@ -155,6 +178,11 @@ pub trait HardwareJob: Send {
         8
     }
     fn quality_intent(&self) -> Option<u8> {
+        None
+    }
+    /// If present, every HEVC slice must carry this luma QP and the
+    /// parameter sets must exclude local QP changes.
+    fn fixed_luma_qp(&self) -> Option<u8> {
         None
     }
     /// Tight NV12 or P010LE at the negotiated depth. A job accepting
@@ -276,6 +304,7 @@ pub(crate) struct InputTraffic {
     pixels: u64,
     depth: u8,
     direct: bool,
+    output: OnceLock<String>,
 }
 
 impl InputTraffic {
@@ -309,7 +338,12 @@ pub(crate) struct Receipt {
 
 impl Receipt {
     pub fn summary(&self) -> String {
-        format!("{}, {}", self.description, self.traffic.summary())
+        let mut text = format!("{}, {}", self.description, self.traffic.summary());
+        if let Some(observed) = self.traffic.output.get() {
+            text.push_str(", ");
+            text.push_str(observed);
+        }
+        text
     }
 }
 
@@ -365,6 +399,9 @@ pub(crate) struct Hardware<'a> {
     height: u32,
     entry: SampleEntry,
     headers: Headers,
+    readback: Readback,
+    cqp: Option<u8>,
+    rate: [u32; 2],
     samples: Samples,
     // Fields drop in order. Close the provider before returning its credits.
     #[cfg(not(target_arch = "wasm32"))]
@@ -382,6 +419,12 @@ impl<'a> Hardware<'a> {
             && (!job.on_hardware() || scale.trim().is_empty() || !(1..=1000).contains(&q))
         {
             let why = "unconfirmed hardware quality point";
+            job.reject(why);
+            return Err(why.into());
+        }
+        let cqp = job.fixed_luma_qp();
+        if cqp.is_some() && (cqp != r.hevc_cqp() || job.reorder() != 0 || job.quality_point().is_some()) {
+            let why = "conflicting fixed-QP hardware request";
             job.reject(why);
             return Err(why.into());
         }
@@ -404,6 +447,9 @@ impl<'a> Hardware<'a> {
             height: r.height,
             entry,
             headers,
+            readback: Readback::default(),
+            cqp,
+            rate: r.rate,
             samples,
             #[cfg(not(target_arch = "wasm32"))]
             _grant: None,
@@ -415,10 +461,13 @@ impl Hardware<'_> {
     fn checked(&mut self, packets: Vec<HardwarePacket>, last: bool) -> Result<Vec<Packet>> {
         let checked = self.samples.check(packets).and_then(|packets| {
             for packet in &packets {
-                self.headers.validate(&packet.data).map_err(|why| format!("invalid video slice header: {why}"))?;
+                self.headers.validate(&packet.data, &mut self.readback, self.cqp).map_err(|why| format!("invalid video slice header: {why}"))?;
             }
             if last {
                 self.samples.complete()?;
+                if let Some(observed) = self.readback.summary(self.samples.submitted, self.rate) {
+                    let _ = self.traffic.output.set(observed);
+                }
             }
             Ok(packets)
         });
@@ -750,6 +799,43 @@ mod tests {
             SolidPrior { confidence: Confidence::Sampled, ..solid },
         ] {
             assert!(analytic_prior(&prior(invalid, 8), 8, size).is_none());
+        }
+    }
+
+    #[test]
+    fn fixed_qp_reads_the_predicted_slice_even_when_both_idrs_match() {
+        use craft_video::hevc::{Encoder, EncoderConfig, Frame, Profile, RateControl};
+
+        for (bit_depth, profile) in [(8, Profile::Main), (10, Profile::Main10)] {
+            let request = HardwareRequest {
+                codec: HardwareCodec::Hevc, bit_depth, quality: Some(70), frames: 3, width: 64, height: 64,
+                rate: [30, 1], bitrate_kbps: 1000, keyint: 2, primaries: 1, transfer: 1, matrix: 1,
+            };
+            let encode = |qp| {
+                let mut cfg = EncoderConfig::new(64, 64, 30, 1);
+                cfg.profile = profile;
+                cfg.keyint = 2;
+                cfg.rate = RateControl::ConstantQp(qp);
+                (cfg.colour_primaries, cfg.transfer_characteristics, cfg.matrix_coeffs) = (1, 1, 1);
+                let mut enc = Encoder::new(cfg).unwrap();
+                let frame = Frame { y: &[64; 4096], u: &[128; 1024], v: &[128; 1024], y_stride: 64, uv_stride: 32 };
+                (enc.hvcc(), std::array::from_fn::<_, 3, _>(|_| enc.encode(&frame).unwrap().data))
+            };
+            let qp = request.hevc_cqp().unwrap();
+            let (config, mut probe) = encode(qp);
+            request.validate_cqp_probe(&config, &probe).unwrap();
+            let (_, [_, wrong, _]) = encode(qp + 1);
+            probe[1] = wrong;
+            assert!(request.validate_cqp_probe(&config, &probe).unwrap_err().contains("slice luma QP"));
+            let (_, headers) = request.configuration(&config, 0).unwrap();
+            let mut observed = Readback::default();
+            for packet in &probe {
+                headers.validate(packet, &mut observed, None).unwrap();
+            }
+            let summary = observed.summary(3, request.rate).unwrap();
+            assert!(summary.contains(&format!("{qp}..{}", qp + 1)));
+            let bytes: usize = probe.iter().map(Vec::len).sum();
+            assert!(summary.contains(&format!("{} bit/s", bytes * 8 * 10)));
         }
     }
 

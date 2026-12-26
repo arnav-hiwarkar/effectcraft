@@ -10,6 +10,31 @@ use craft_video::{h264::decode as avc, hevc::decode as hevc};
 
 use super::{HardwareRequest, next_nal, obu};
 
+/// SliceQpY is visible without decoding residuals. This is deliberately
+/// silent about macroblock QP, regional maps and native driver properties.
+#[derive(Default)]
+pub(super) struct Readback {
+    bytes: u64,
+    range: Option<(i32, i32)>,
+}
+
+impl Readback {
+    fn slice(&mut self, qp: i32) {
+        let (min, max) = self.range.unwrap_or((qp, qp));
+        self.range = Some((min.min(qp), max.max(qp)));
+    }
+
+    pub(super) fn summary(&self, frames: u64, [num, den]: [u32; 2]) -> Option<String> {
+        let duration = u128::from(frames) * u128::from(den);
+        let bps = (u128::from(self.bytes) * 8 * u128::from(num)).checked_div(duration)?;
+        let mut text = format!("observed {} video sample bytes over {frames} frames ({bps} bit/s average)", self.bytes);
+        if let Some((min, max)) = self.range {
+            text.push_str(&format!(", slice luma QP {min}..{max}"));
+        }
+        Some(text)
+    }
+}
+
 pub(super) enum Headers {
     Avc {
         sps: Box<avc::params::Sps>,
@@ -106,7 +131,11 @@ impl Headers {
     }
 
     /// Called after the structural check has established one start and valid NAL lengths.
-    pub(super) fn validate(&self, mut rest: &[u8]) -> Result<(), String> {
+    pub(super) fn validate(&self, mut rest: &[u8], output: &mut Readback, cqp: Option<u8>) -> Result<(), String> {
+        if cqp.is_some() && !matches!(self, Self::Hevc { .. }) {
+            return Err("fixed luma QP requires HEVC".into());
+        }
+        output.bytes = output.bytes.checked_add(rest.len() as u64).ok_or("video sample size overflow")?;
         if let Self::Av1 { sequence } = self {
             return obu::validate(sequence, rest);
         }
@@ -127,7 +156,7 @@ impl Headers {
                     }
                     let lookup = |id| sets.get(&id).map(|p| (p, sps.as_ref())).ok_or_else(|| avc::Error::MissingParameterSet(format!("PPS {id}")));
                     let body = prefix(data);
-                    let (slice, _, _) = avc::slice::SliceHeader::parse(&body, header, lookup).map_err(|e| e.to_string())?;
+                    let (slice, pps, _) = avc::slice::SliceHeader::parse(&body, header, lookup).map_err(|e| e.to_string())?;
                     if slice.header_bits >= body.len() * 8
                         || slice.first_mb_in_slice >= sps.pic_width_in_mbs * sps.frame_height_in_mbs()
                         || (slice.idr && (slice.nal_ref_idc == 0 || !slice.slice_type.is_intra()))
@@ -137,6 +166,7 @@ impl Headers {
                     {
                         return Err("inconsistent or incomplete H.264 slices".into());
                     }
+                    output.slice(slice.qp(pps));
                     avc_prev = Some(slice);
                 }
                 Self::Hevc { sps, sets } => {
@@ -147,7 +177,7 @@ impl Headers {
                     let lookup =
                         |id| sets.get(&id).map(|p| (Arc::clone(p), Arc::clone(sps))).ok_or_else(|| hevc::Error::MissingParameterSet(format!("PPS {id}")));
                     let body = prefix(&nal[2..]);
-                    let (slice, _, _) = hevc::slice::SliceHeader::parse(&body, header, lookup, hevc_prev.as_ref()).map_err(|e| e.to_string())?;
+                    let (slice, pps, _) = hevc::slice::SliceHeader::parse(&body, header, lookup, hevc_prev.as_ref()).map_err(|e| e.to_string())?;
                     if slice.data_offset >= body.len()
                         || !slice.pic_output
                         || (header.is_irap() && !slice.is_intra())
@@ -157,6 +187,20 @@ impl Headers {
                     {
                         return Err("inconsistent or incomplete HEVC slices".into());
                     }
+                    let qp = pps.init_qp.checked_add(slice.qp_delta).ok_or("invalid HEVC slice QP")?;
+                    if let Some(wanted) = cqp {
+                        // A matching slice base can conceal arbitrary local QP
+                        // changes. Require the syntax to rule those out.
+                        if pps.cu_qp_delta_enabled || pps.transquant_bypass || sps.pcm || slice.dependent
+                            || slice.is_b() || slice.is_intra() != matches!(header.nal_type, 19 | 20)
+                        {
+                            return Err("cannot verify fixed luma QP for this HEVC stream".into());
+                        }
+                        if qp != i32::from(wanted) {
+                            return Err(format!("HEVC slice luma QP {qp} differs from requested {wanted}"));
+                        }
+                    }
+                    output.slice(qp);
                     // Only monotonically addressed segment layouts are supported here.
                     last_segment = Some(slice.segment_address);
                     if !slice.dependent {
