@@ -4,6 +4,8 @@
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+use crate::credits::{self, Permit, Pool, Stage};
+
 static USED: AtomicU64 = AtomicU64::new(0);
 
 /// Opt-in for movie callers. Explicit requests to [`try_acquire`] always
@@ -15,7 +17,7 @@ pub fn enabled() -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Resources {
     pub workers: usize,
-    /// Estimated encoder working set, separate from render batch admission.
+    /// Encoder working set in addition to the frame window and its input buffers.
     pub bytes: usize,
     pub sessions: usize,
 }
@@ -55,7 +57,20 @@ impl Resources {
         }
         let charge = self.packed()?;
         used.compare_exchange(before, after.packed()?, Relaxed, Relaxed).ok()?;
-        Some(Grant { used, charge })
+        Some(Grant { used, charge, _credit: None })
+    }
+
+    // Reserve the worker vector first. If stage capacity is unavailable,
+    // dropping the provisional grant restores every slot before returning.
+    // No request holds one ledger while waiting to enter the other.
+    fn admit(self, used: &'static AtomicU64, limits: Self, pool: Option<&'static Pool>) -> Option<Grant> {
+        let mut grant = self.reserve(used, limits)?;
+        if self.bytes != 0
+            && let Some(pool) = pool
+        {
+            grant._credit = Some(pool.acquire(&[(Stage::Encode, self.bytes)], limits.bytes)?);
+        }
+        Some(grant)
     }
 }
 
@@ -66,6 +81,7 @@ impl Resources {
 pub struct Grant {
     used: &'static AtomicU64,
     charge: u64,
+    _credit: Option<Permit>,
 }
 
 impl Grant {
@@ -77,7 +93,7 @@ impl Grant {
 impl Drop for Grant {
     fn drop(&mut self) {
         // Each field still contains our own contribution, so subtraction
-        // cannot borrow from the next field. No admission lock on teardown.
+        // cannot borrow from the next field. The stage permit drops last.
         self.used.fetch_sub(self.charge, Relaxed);
     }
 }
@@ -86,7 +102,8 @@ impl Drop for Grant {
 /// A concurrent change or insufficient room returns `None` without a charge.
 /// A smaller accountant budget affects subsequent requests only.
 pub fn try_acquire(workers: usize, bytes: usize, sessions: usize) -> Option<Grant> {
-    Resources { workers, bytes, sessions }.reserve(&USED, Resources::limits())
+    let pool = credits::enabled().then_some(&credits::SHARED);
+    Resources { workers, bytes, sessions }.admit(&USED, Resources::limits(), pool)
 }
 
 #[cfg(test)]
@@ -111,6 +128,27 @@ mod tests {
         assert!(first.reserve(&POOL, Resources { bytes: 50, ..limits }).is_none());
         drop(other);
         assert!(limits.reserve(&POOL, limits).is_some());
+    }
+
+    #[test]
+    fn refused_exchange_releases_the_session_and_success_holds_both_until_drop() {
+        static USED: AtomicU64 = AtomicU64::new(0);
+        static BYTES: Pool = Pool::new(100);
+        let limits = Resources { workers: 4, bytes: 100, sessions: 1 };
+        let exchange = Resources { workers: 1, bytes: 40, sessions: 1 };
+        let mut render = BYTES.acquire(&[(Stage::Composite, 80)], limits.bytes).unwrap();
+        assert!(exchange.admit(&USED, limits, Some(&BYTES)).is_none());
+        assert_eq!(USED.load(Relaxed), 0);
+        render.shrink_to(Stage::Composite, 60);
+        let session = exchange.admit(&USED, limits, Some(&BYTES)).unwrap();
+        assert!(BYTES.acquire(&[(Stage::Mux, 1)], limits.bytes).is_none());
+        assert!(exchange.admit(&USED, limits, Some(&BYTES)).is_none());
+        drop(session);
+        assert_eq!(BYTES.receipt().live, render.bytes(Stage::Composite));
+        assert_eq!(USED.load(Relaxed), 0);
+        drop(render);
+        assert!(limits.admit(&USED, limits, Some(&BYTES)).is_some());
+        assert_eq!(BYTES.receipt().live, 0);
     }
 
     #[test]

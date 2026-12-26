@@ -242,6 +242,18 @@ impl Job<'_> {
     fn active(&self) -> Result<(), ExportError> {
         if self.ended { Err(ExportError::Encode("SVT stream ended".into())) } else { Ok(()) }
     }
+
+    // Reusing slot contents saves only the three positioned writes. Keep
+    // backpressure, cancellation, ordinal submission and drain identical.
+    fn send(&mut self, prepare: impl FnOnce(&mut Ring) -> io::Result<u32>) -> Result<(), ExportError> {
+        self.active()?;
+        while self.ring.full() {
+            self.event(false).map_err(|e| self.failure(e))?;
+        }
+        self.peer.check(Instant::now() + STALL).map_err(|e| self.failure(e))?;
+        let index = prepare(&mut self.ring).map_err(|e| self.failure(e))?;
+        self.peer.wire.write_all(&index.to_le_bytes()).map_err(|e| self.failure(e))
+    }
 }
 
 impl HardwareJob for Job<'_> {
@@ -258,13 +270,14 @@ impl HardwareJob for Job<'_> {
         0
     }
     fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<(), ExportError> {
-        self.active()?;
-        while self.ring.full() {
-            self.event(false).map_err(|e| self.failure(e))?;
-        }
-        self.peer.check(Instant::now() + STALL).map_err(|e| self.failure(e))?;
-        let index = self.ring.write(y, u, v).map_err(|e| self.failure(e))?;
-        self.peer.wire.write_all(&index.to_le_bytes()).map_err(|e| self.failure(e))
+        self.send(|ring| ring.write(y, u, v))
+    }
+    fn retains_planar_pair(&self) -> bool {
+        true
+    }
+    fn repeat_planar(&mut self, source: u64) -> Result<bool, ExportError> {
+        self.send(|ring| ring.reuse(source))?;
+        Ok(true)
     }
     fn take_packets(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
         self.active()?;
@@ -294,13 +307,38 @@ mod tests {
 
     // Simulate replies left in the socket by a helper that exited cleanly.
     // A successful process exit by itself must never publish a partial movie.
-    fn session() -> io::Result<(Job<'static>, UnixStream)> {
+    fn session(frames: u32) -> io::Result<(Job<'static>, UnixStream)> {
         let (wire, other) = UnixStream::pair()?;
         wire.set_read_timeout(Some(POLL))?;
         let child = Command::new("/bin/true").spawn()?;
         let peer = Peer { child, wire, stop: None };
-        let ring = Ring::new(64, 64, 1)?;
+        let ring = Ring::new(64, 64, frames)?;
         Ok((Job { peer, ring, config: Vec::new(), description: String::new(), den: 1001, ready: Vec::new(), ended: false }, other))
+    }
+
+    #[test]
+    fn retained_input_sends_new_ordinals_and_still_requires_packets() -> io::Result<()> {
+        let (mut job, mut wire) = session(4)?;
+        wire.set_read_timeout(Some(STALL))?;
+        for i in 0u32..4 {
+            if i < 2 {
+                job.submit(&[32 + i as u8; 4096], &[128; 1024], &[128; 1024]).unwrap();
+            } else {
+                wire.write_all(&0u32.to_le_bytes())?;
+                wire.write_all(&(i - 2).to_le_bytes())?;
+                assert!(job.repeat_planar(u64::from(i - 2)).unwrap());
+            }
+            let mut command = [0; 4];
+            wire.read_exact(&mut command)?;
+            assert_eq!(u32::from_le_bytes(command), i);
+        }
+        // All slots released and a clean exit, but no encoded pictures.
+        for word in [0u32, 2, 0, 3, 2, 4] {
+            wire.write_all(&word.to_le_bytes())?;
+        }
+        drop(wire);
+        assert!(job.finish().is_err());
+        Ok(())
     }
 
     #[test]
@@ -312,7 +350,7 @@ mod tests {
             &[0, 0, 1, 0, 8],  // truncated packet
             &[0, 0, 1, 0, u32::MAX],
         ] {
-            let (mut job, mut wire) = session()?;
+            let (mut job, mut wire) = session(1)?;
             job.submit(&[16; 4096], &[128; 1024], &[128; 1024]).unwrap();
             let mut command = [0; 4];
             wire.read_exact(&mut command)?;
