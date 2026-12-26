@@ -745,11 +745,10 @@ pub fn render(ctx: &EvalCtx, layer: &Layer, content: &Buf, layer_size: [f64; 2])
     let bl = blending(ctx, layer);
     let s = content.scale.max(1e-6);
     let pad = ((reach(&styles) * s).ceil() + 2.0).min(MAX_PAD) as u32;
-    let mut buf = content.clone();
     if content.img.is_empty() {
-        return Styled { passes: vec![], body: buf };
+        return Styled { passes: vec![], body: content.clone() };
     }
-    buf.pad(pad);
+    let buf = content.padded(pad);
     let (w, h) = (buf.img.width as usize, buf.img.height as usize);
     let alpha = Plane::alpha(&buf.img);
     let d = Lazy(std::sync::OnceLock::new());
@@ -780,12 +779,14 @@ pub fn render(ctx: &EvalCtx, layer: &Layer, content: &Buf, layer_size: [f64; 2])
         passes.push((Buf { img, offset: buf.offset, scale: buf.scale }, PassBlend::own(gl.mode)));
     }
 
-    let mut body = buf.img.clone();
+    // Measure the original coverage before Fill Opacity can change it. The
+    // exterior passes own their pixels, so the padded source can become the body.
+    let gradient = styles.gradient.as_ref().map(|go| (go, gradient_frame(go, &buf, layer_size)));
+    let mut body = buf.img;
     if !bl.interior_group && bl.fill < 1.0 {
         body.scale_alpha(bl.fill);
     }
-    if let Some(go) = &styles.gradient {
-        let (cx, cy, hw, hh) = gradient_frame(go, &buf, &alpha, layer_size);
+    if let Some((go, (cx, cy, hw, hh))) = gradient {
         let (ux, uy) = (go.angle.to_radians().cos(), -go.angle.to_radians().sin());
         let ext = ((hw * ux).abs() + (hh * uy).abs()).max(1e-3) * go.scale;
         let radius = hw.max(hh).max(1e-3) * go.scale;
@@ -882,11 +883,10 @@ pub fn render(ctx: &EvalCtx, layer: &Layer, content: &Buf, layer_size: [f64; 2])
 }
 
 /// Gradient Overlay frame in buffer pixels: centre and half extents.
-fn gradient_frame(go: &GradOverlay, buf: &Buf, alpha: &Plane, layer_size: [f64; 2]) -> (f64, f64, f64, f64) {
+fn gradient_frame(go: &GradOverlay, buf: &Buf, layer_size: [f64; 2]) -> (f64, f64, f64, f64) {
     let s = buf.scale;
     let (x0, y0, x1, y1) = if go.align {
-        let img = Image { width: alpha.w as u32, height: alpha.h as u32, data: alpha.data.iter().map(|&a| [0.0, 0.0, 0.0, a]).collect() };
-        match img.alpha_bounds() {
+        match buf.img.alpha_bounds() {
             Some((a, b, c, d)) => (a as f64, b as f64, c as f64, d as f64),
             None => (0.0, 0.0, 1.0, 1.0),
         }
