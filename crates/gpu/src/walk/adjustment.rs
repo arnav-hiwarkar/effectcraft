@@ -1,6 +1,6 @@
 //! Bound an adjustment's working textures without moving the sampling grid.
 //! The placed footprint and the input of its effect stack are different
-//! rectangles. Only the former is written back over the immutable canvas.
+//! rectangles. Only the former is committed after the full stack succeeds.
 
 use effectcraft_color::BlendMode;
 use effectcraft_project::{GroupKind, Layer, LayerSource};
@@ -95,10 +95,10 @@ pub(super) fn cropped(
     r: &Renderer,
     ctx: &EvalCtx,
     layer: &Layer,
-    canvas: &GpuImage,
+    canvas: &mut GpuImage,
     footprint: ops::Isolation<'_>,
     opacity: f32,
-) -> Option<Option<GpuImage>> {
+) -> Option<Option<()>> {
     if !opacity.is_finite() || r.active_accel().is_none() {
         return None;
     }
@@ -128,11 +128,8 @@ pub(super) fn cropped(
         Some(levels) => ops::quantize(e, &local, levels),
         None => local,
     };
-    let mut result = e.scratch(canvas.width, canvas.height);
-    e.copy_into(canvas, &result, 0, 0);
-    e.copy_into(&local, &result, x, y);
-    result.levels = rounded;
-    Some(Some(result))
+    e.patch_canvas(canvas, &local, x, y);
+    Some(Some(()))
 }
 
 #[cfg(test)]
@@ -258,7 +255,7 @@ mod tests {
             let mut e = Enc::new(g.context());
             let raw = g.context().upload_image(&pattern(13, 97, 61)).unwrap();
             let levels = r.pipe().levels.unwrap();
-            let canvas = ops::quantize(&mut e, &raw, levels);
+            let mut canvas = ops::quantize(&mut e, &raw, levels);
             let foot = r.adjustment_footprint(&ctx, layer).unwrap();
             let src = g.context().upload_buf(&foot).unwrap();
             let at = r.placement(&ctx, layer, &foot);
@@ -269,9 +266,9 @@ mod tests {
             let full = walk::mix(&mut e, layer, &canvas, &adjusted, &matte, opacity);
             let full = ops::quantize(&mut e, &full, levels);
             let window = ops::Isolation::new(&canvas, &src, &at, 1.0).unwrap();
-            let local = cropped(&mut e, &r, &ctx, layer, &canvas, window, opacity).expect("must take the crop").unwrap();
+            cropped(&mut e, &r, &ctx, layer, &mut canvas, window, opacity).expect("must take the crop").unwrap();
             let expected = e.download(&full).unwrap();
-            let actual = e.download(&local).unwrap();
+            let actual = e.download(&canvas).unwrap();
             assert_eq!(actual.data.len(), expected.data.len());
             for (i, (a, b)) in actual.data.iter().zip(&expected.data).enumerate() {
                 assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "{effect} at pixel {i}");

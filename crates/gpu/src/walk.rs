@@ -640,8 +640,7 @@ fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canv
         if let Some(window) = ops::Isolation::new(canvas, &src, &at, 1.0)
             && let Some(result) = adjustment::cropped(e, r, ctx, layer, canvas, window, opacity)
         {
-            *canvas = result?;
-            return Some(());
+            return result;
         }
         let clear = e.zeros(w, h);
         place_uploaded(e, &clear, &src, &at, BlendMode::Normal, 1.0, None)

@@ -197,7 +197,7 @@ fn staging_counts_concurrent_returns_of_the_same_size() {
     assert_eq!(pool[&small].len() as u64 * small, STAGING_BUDGET);
 }
 
-/// A GPU image: premultiplied RGBA f32 in a texture (cheap to clone; immutable once written).
+/// A GPU image: premultiplied RGBA f32 in a texture (cheap to clone; shared images are immutable).
 /// Working images come from the context's texture pool and go back to it when the last clone
 /// is dropped.
 #[derive(Clone, Debug)]
@@ -2511,7 +2511,30 @@ impl<'g> Enc<'g> {
         self.dispatch_ext(entry, p, KernelImages { src, aux: None, out }, Some(data), groups, Some([tables.unwrap_or(dummy), dummy, dummy, dummy]));
     }
 
-    /// Copy `src` into a larger zeroed image at (`x`, `y`) (Buf::pad).
+    /// Commit a completed adjustment to the walk's private working canvas.
+    /// All earlier reads by this encoder precede the copy. An outstanding
+    /// clone, an upload, or even a past use by a different encoder rules out
+    /// overwriting it. The shared transparent canvas has no lease at all.
+    pub(crate) fn patch_canvas(&mut self, canvas: &mut GpuImage, patch: &GpuImage, x: u32, y: u32) {
+        let private = self.owner != UPLOAD_OWNER
+            && canvas.texture != patch.texture
+            && canvas._lease.as_mut().and_then(Arc::get_mut).is_some_and(|lease| {
+                lease.owner == self.owner
+                    && lease.texture == canvas.texture
+                    && lease.pool.as_ptr() == Arc::as_ptr(&self.g.pool)
+                    && !*lease.escaped.get_mut()
+            });
+        let levels = canvas.levels.filter(|&l| Some(l) == patch.levels);
+        if !private {
+            let copy = self.scratch(canvas.width, canvas.height);
+            self.copy_into(canvas, &copy, 0, 0);
+            *canvas = copy;
+        }
+        self.copy_into(patch, canvas, x, y);
+        canvas.levels = levels;
+    }
+
+    /// Copy `src` into a destination at (`x`, `y`) (Buf::pad or a completed patch).
     pub fn copy_into(&mut self, src: &GpuImage, dst: &GpuImage, x: u32, y: u32) {
         let enc = self.record(&[src, dst]);
         enc.copy_texture_to_texture(
@@ -2871,6 +2894,45 @@ fn map_for_read(
         crate::readback::finish_map(r, &callback_mapping, ticket, || b.unmap(), || on_mapped(&b, &callback_mapping));
     });
     mapping
+}
+
+#[cfg(test)]
+#[test]
+fn adjustment_writes_only_reuse_private_canvas_storage() {
+    let Some(g) = crate::tests::gpu() else { return };
+    let mut e = Enc::new(g.context());
+    let pixels = crate::tests::pattern(3, 7, 5);
+    let patch = g.context().upload_image(&pixels).unwrap();
+    let zero = e.zeros(19, 13);
+    let mut canvas = zero.clone();
+    e.patch_canvas(&mut canvas, &patch, 1, 2);
+    assert_ne!(canvas.texture, zero.texture);
+    let private = canvas.texture.clone();
+    e.patch_canvas(&mut canvas, &patch, 11, 7);
+    assert_eq!(canvas.texture, private);
+    let mut expected = Image::new(19, 13);
+    for (x, y) in [(1, 2), (11, 7)] {
+        for row in 0..pixels.height {
+            for col in 0..pixels.width {
+                expected.set(x + col, y + row, pixels.get(i64::from(col), i64::from(row)));
+            }
+        }
+    }
+    let kept = canvas.clone();
+    e.patch_canvas(&mut canvas, &patch, 5, 4);
+    assert_ne!(canvas.texture, kept.texture);
+    assert_eq!(e.download(&kept).unwrap().data, expected.data);
+    assert_eq!(e.download(&zero).unwrap().data, Image::new(19, 13).data);
+
+    let escaped = canvas.texture.clone();
+    let mut other = Enc::new(g.context());
+    other.uses(&canvas);
+    e.patch_canvas(&mut canvas, &patch, 0, 0);
+    assert_ne!(canvas.texture, escaped);
+    e.submit();
+    let foreign = canvas.texture.clone();
+    other.patch_canvas(&mut canvas, &patch, 3, 3);
+    assert_ne!(canvas.texture, foreign);
 }
 
 #[cfg(test)]
