@@ -1,6 +1,7 @@
 name: AV1 matched-quality recheck
 on:
-  workflow_dispatch:
+  push:
+    branches: [10wh/astra50-rav1e-recheck]
 permissions:
   contents: read
   actions: read

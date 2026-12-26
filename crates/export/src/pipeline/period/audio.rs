@@ -686,8 +686,6 @@ fn cold_replay(format: OutputFormat) {
     assert!(!second.encoder.contains("in-movie replay"), "{}", second.encoder);
 }
 
-mod matte;
-
 #[test]
 fn eleven_pose_loop_replays_after_a_full_phase_rotation_and_seeks_into_the_tail() {
     use effectcraft_project::{Keyframe, Value};
@@ -764,3 +762,5 @@ fn eleven_pose_loop_replays_after_a_full_phase_rotation_and_seeks_into_the_tail(
         assert!(MediaPool::new().frame_at(&reference, t).unwrap() == MediaPool::new().frame_at(&replay, t).unwrap(), "seek at {i}");
     }
 }
+
+mod matte;

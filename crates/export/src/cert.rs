@@ -1,6 +1,8 @@
 //! Job-local proofs about opaque CPU canvas pixels, before packing or encoding.
 //! Missing proof means render. Never use the closure hash as evidence of equality.
 
+#[cfg(not(target_arch = "wasm32"))]
+mod exposure;
 pub mod saliency;
 pub(crate) mod still;
 mod visibility;
@@ -344,6 +346,10 @@ fn generated_canvas(job: &Job<'_>, comp: &Comp) -> bool {
 }
 
 fn generated_source(job: &Job<'_>, comp: &Comp) -> bool {
+    job.settings.resolution == 1.0 && job.settings.effective_scale(comp) == 1.0 && generated_settings(job, comp)
+}
+
+fn generated_settings(job: &Job<'_>, comp: &Comp) -> bool {
     let settings = job.settings;
     let color = &job.project.settings;
     let rate = comp.frame_rate;
@@ -355,8 +361,6 @@ fn generated_source(job: &Job<'_>, comp: &Comp) -> bool {
         && settings.quality == RenderQuality::Best
         && settings.field_render == FieldRender::Off
         && settings.effects == EffectsMode::Current
-        && settings.resolution == 1.0
-        && settings.effective_scale(comp) == 1.0
         && color.working_space.is_none()
         && color.output_space.is_none()
         && !color.blend_linear
@@ -523,6 +527,8 @@ enum MovieProof {
     Planes,
     Splice,
     PrivateTrack,
+    // Incomplete until exposure::for_cycle refines every shutter.
+    CycleCenters,
 }
 
 impl ExactBatch {
@@ -612,7 +618,7 @@ impl ExactBatch {
             if matches!(kind, MovieProof::Splice | MovieProof::PrivateTrack) && soundtrack(job, layer) {
                 continue;
             }
-            let supported = if linked { linked_layer(comp, layer) } else { independent(layer) };
+            let supported = if kind == MovieProof::CycleCenters { cycle_layer(comp, layer) } else if linked { linked_layer(comp, layer) } else { independent(layer) };
             if !supported || !transform_properties(layer, true, linked) {
                 return None;
             }
@@ -652,7 +658,7 @@ impl ExactBatch {
         }
         // A hidden provider still determines the consumer's mask. Preserve
         // Transparency and Screen also depend on the accumulated backdrop.
-        let hidden = if linked { vec![0; times.len()] } else { visibility::hidden_positions(job, comp, &times)? };
+        let hidden = if linked || kind == MovieProof::CycleCenters { vec![0; times.len()] } else { visibility::hidden_positions(job, comp, &times)? };
         let mut slots = vec![0; times.len()];
         let mut distinct = Vec::with_capacity(times.len());
         for (bit, layer, position, opacity, tint, rotation) in inputs {
@@ -684,7 +690,7 @@ impl ExactBatch {
                         None => 0,
                     };
                     let alpha = percent(opacity)?;
-                    let keep_position = linked || (covered & bit == 0 && alpha != 0.0f64.to_bits());
+                    let keep_position = linked || kind == MovieProof::CycleCenters || (covered & bit == 0 && alpha != 0.0f64.to_bits());
                     Some((keep_position.then(|| p.map(f64::to_bits)), alpha, amount, angle))
                 } else {
                     None
@@ -857,7 +863,28 @@ fn independent(layer: &Layer) -> bool {
 }
 
 fn independent_settings(layer: &Layer) -> bool {
-    layer.track_matte.is_none() && layer.blend_mode == WarpOpts::default().mode && !layer.preserve_transparency && simple_2d(layer)
+    layer.track_matte.is_none() && !layer.switches.motion_blur && standalone_settings(layer)
+}
+
+// A matte can be sampled with its video switch off. Require its own
+// independently evaluated pose in the same tuple and refuse chains.
+fn cycle_layer(comp: &Comp, layer: &Layer) -> bool {
+    // A blurred layer must have a constant, unfiltered source. A hidden
+    // matte provider still needs a separate proof for its own shutter.
+    let can_sample = || {
+        layer.has_video()
+            && matches!(layer.source, LayerSource::Solid { .. })
+            && layer.effects().is_some_and(|fx| fx.children.is_empty())
+            && layer.transform().and_then(|tr| tr.get("opacity")).is_some_and(fixed)
+    };
+    standalone_settings(layer)
+        && (!layer.switches.motion_blur || can_sample())
+        && (layer.has_video() || comp.layers.iter().any(|l| l.track_matte.is_some_and(|m| m.layer == layer.id)))
+        && layer.track_matte.is_none_or(|m| m.layer != layer.id && comp.layer(m.layer).is_some_and(|source| source.track_matte.is_none()))
+}
+
+fn standalone_settings(layer: &Layer) -> bool {
+    layer.blend_mode == WarpOpts::default().mode && !layer.preserve_transparency && simple_2d(layer)
 }
 
 /// Every provider is classified in the same pass as its consumers, even
@@ -866,7 +893,8 @@ fn independent_settings(layer: &Layer) -> bool {
 fn linked_layer(comp: &Comp, layer: &Layer) -> bool {
     use effectcraft_color::BlendMode;
 
-    simple_2d(layer)
+    !layer.switches.motion_blur
+        && simple_2d(layer)
         && matches!(layer.blend_mode, BlendMode::Normal | BlendMode::Screen)
         && (layer.has_video() || comp.layers.iter().any(|l| l.track_matte.is_some_and(|m| m.layer == layer.id)))
         && layer.track_matte.is_none_or(|m| {
@@ -883,7 +911,6 @@ fn simple_2d(layer: &Layer) -> bool {
         && !sw.guide
         && !sw.collapse
         && !sw.adjustment
-        && !sw.motion_blur
         && sw.frame_blend == FrameBlend::Off
         && sw.quality == Quality::Best
         && sw.sampling == Sampling::Bilinear
