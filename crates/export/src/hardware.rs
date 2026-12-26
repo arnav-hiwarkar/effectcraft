@@ -405,11 +405,6 @@ impl Receipt {
 /// The hardware encoder of this movie, or `None`: the built-in one runs, and the log says why.
 pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Codes) -> Result<Option<Hardware<'a>>> {
     let Some(hook) = cx.job.options.hardware.filter(|_| takes(cx.output.format)) else { return Ok(None) };
-    // The queue normally rejects RGBA. A direct API caller must not fall through to
-    // the legacy RGB coercion in the software movie writer either.
-    if cx.output.channels == Channels::Rgba {
-        return Err(ExportError::Unsupported("H.264, HEVC and AV1 cannot preserve an alpha channel".into()));
-    }
     let opened = request(cx, w, h, rate, codes).map_err(HardwareRefusal::Declined).and_then(|request| {
         // Reserve the submission worker, the two planar exchange slots
         // and one session as a unit before opening a provider. The helper
