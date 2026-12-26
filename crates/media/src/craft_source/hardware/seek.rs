@@ -106,6 +106,16 @@ impl Route {
         Some((hit, false))
     }
 
+    // Four untouched suffixes suggest isolated seeks. Keep only the next
+    // requested picture until an adjacent request or a reused suffix proves
+    // otherwise. A single-picture probe must not suppress a resumed scan.
+    fn scattered(&self, target: usize) -> bool {
+        self.used == 1
+            && target != self.first + 1
+            && self.parked.len() == MAX_PARKED
+            && self.parked.iter().all(|window| window.used == 1 && target != window.first + 1)
+    }
+
     // Called on a demand miss after the old prediction has been retired.
     pub(super) fn demand(&mut self, format: Format, track: &Track, target: usize, room: usize, slots: usize, transfer: Transfer) -> Option<Batch> {
         let pool = matches!(transfer, Transfer::PooledSurface);
@@ -114,7 +124,8 @@ impl Route {
             let sustained = self.descending && self.used.count_ones() as usize == self.frames.len();
             Batch::reverse(format, track, target, room, slots, sustained)?
         } else {
-            Batch::plan(format, track, target, room, slots, transfer)?
+            let keep = if pool && self.scattered(target) { slots.min(1) } else { slots };
+            Batch::plan(format, track, target, room, keep, transfer)?
         };
 
         // Bypass the recency list on a continuous scan. Do not let a
@@ -278,6 +289,28 @@ mod tests {
         drop(route);
         assert!(released.upgrade().is_none());
         check(track, 0, &first);
+    }
+
+    #[test]
+    fn scattered_seeks_stop_downloading_unused_tails_and_recover_on_the_next_step() {
+        let movie = generated_h264_movie(80, 16, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let mut route = Route::default();
+        let mut request = |target| {
+            assert!(route.cached(target).is_none());
+            let batch = route.demand(format, track, target, WINDOW_LIMIT, 64, Transfer::PooledSurface).unwrap();
+            check(track, target, &publish(&mut route, track, batch, target));
+            batch.end - batch.download
+        };
+        for target in [0, 32, 64, 16] {
+            assert!(request(target) > 1);
+        }
+        assert_eq!(request(48), 1);
+        assert_eq!(request(3), 1);
+        assert!(request(4) > 1);
+        check(track, 5, &route.cached(5).unwrap().0);
     }
 
     #[test]
