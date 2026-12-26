@@ -1,42 +1,22 @@
 name: Unit
 on:
   push:
-    branches: ['10wh/unit*']
+    branches: ['10wh/unit-hw-vt*']
 permissions:
   contents: write
 defaults:
   run: { shell: 'bash -eo pipefail {0}' }
 jobs:
-  test:
+  vt:
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - { name: flat-raster, ref: 10wh/flat, cmd: 'cargo test --no-fail-fast -p effectcraft-raster' }
-          - { name: flat-render, ref: 10wh/flat, cmd: 'cargo test --no-fail-fast -p effectcraft-render' }
-          - { name: flat-export, ref: 10wh/flat, cmd: 'cargo test --no-fail-fast -p effectcraft-export' }
-          - { name: flat-clippy, ref: 10wh/flat, cmd: 'cargo fmt --all --check && cargo clippy -p effectcraft-raster -p effectcraft-render -p effectcraft-effects -p effectcraft-export --all-targets -- -D warnings' }
-          - { name: flat-wasm, ref: 10wh/flat, cmd: 'rustup target add wasm32-unknown-unknown && cargo check -p effectcraft-export --target wasm32-unknown-unknown' }
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    env: { CARGO_PROFILE_DEV_DEBUG: '0' }
+      matrix: { os: [macos-14, macos-15, macos-26, macos-15-intel] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-        with: { ref: '${{ matrix.ref }}', fetch-depth: 0 }
       - run: |
-          sudo apt-get update -q
-          sudo apt-get install -qy pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libasound2-dev
-      - uses: Swatinem/rust-cache@v2
-      - if: matrix.patch
-        run: |
-          git fetch -q origin ${{ github.sha }}
-          git show ${{ github.sha }}:patches/${{ matrix.patch }}.patch > /tmp/lib.patch
-          mkdir /tmp/lib && cd /tmp/lib && git init -q && git remote add origin https://github.com/storytold/craft-libs
-          git fetch -q --depth 1 origin a754ce614e68eaa6f767c8ede383085666f89264 && git checkout -q FETCH_HEAD && git apply /tmp/lib.patch
-          mkdir -p ~/.cargo && echo 'paths = ["/tmp/lib/crates/video"]' >> ~/.cargo/config.toml
-      - run: (${{ matrix.cmd }}) 2>&1 | tee -a test.txt
-      - run: |
-          git fetch -q origin 10wh/unit && git show FETCH_HEAD:bench/publish.sh > publish.sh
-          bash publish.sh unit-${{ matrix.name }} test.txt
-        if: always()
+          (sw_vers; clang -O2 hw/vtprobe.c -o vtprobe -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation && ./vtprobe) 2>&1 | tee out.txt
+      - if: always()
+        run: bash bench/publish.sh hw-vt-${{ matrix.os }} out.txt
         env: { GH_TOKEN: '${{ github.token }}' }
