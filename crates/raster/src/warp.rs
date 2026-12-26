@@ -844,6 +844,12 @@ pub fn draw_warps_region<S: AsRef<Image> + Sync>(mut warps: Vec<Warp<S>>, (x, y)
 /// Return the enclosing 4:2:0 cells as luma columns, with two tightly
 /// packed rows in scratch. An empty range means both rows are clear.
 pub fn draw_byte_pair<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, scratch: &mut Vec<[u8; 4]>) -> std::ops::Range<usize> {
+    draw_byte_pair_on(warps, top, [0; 4], scratch)
+}
+
+/// Like [`draw_byte_pair`], over a uniform premultiplied byte background.
+/// Both rows outside the returned columns retain `fill`.
+pub fn draw_byte_pair_on<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, fill: [u8; 4], scratch: &mut Vec<[u8; 4]>) -> std::ops::Range<usize> {
     let active = warps.iter().filter(|warp| warp.y.start < top.saturating_add(2) && top < warp.y.end);
     scratch.clear();
     let Some(cols) = active.clone().map(|warp| warp.cols.clone()).reduce(|a, b| a.start.min(b.start)..a.end.max(b.end)) else {
@@ -851,7 +857,7 @@ pub fn draw_byte_pair<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, scratch: &
     };
     let cells = (cols.start & !1)..cols.end.next_multiple_of(2);
     if !cells.is_empty() {
-        scratch.resize(2 * cells.len(), [0; 4]);
+        scratch.resize(2 * cells.len(), fill);
         for warp in active {
             warp.band(top, cells.start, scratch, cells.len());
         }
@@ -1384,9 +1390,17 @@ mod tests {
                 assert_eq!(span, &row[cols]);
             }
         }
+        let mut scratch = Vec::new();
+        for (pair, rows) in over.chunks_exact(320).enumerate() {
+            let cols = draw_byte_pair_on(&layers, pair * 2, base, &mut scratch);
+            let mut rebuilt = [base; 320];
+            for (dst, src) in rebuilt.chunks_exact_mut(160).zip(scratch.chunks_exact(cols.len().max(1))) {
+                dst[cols.clone()].copy_from_slice(src);
+            }
+            assert_eq!(rebuilt.as_slice(), rows);
+        }
         let mut reference = vec![[0; 4]; 160 * 32];
         draw_warps_bytes(&mut reference, 160, &layers, None);
-        let mut scratch = Vec::new();
         for (pair, rows) in reference.chunks_exact(320).enumerate() {
             let cols = draw_byte_pair(&layers, pair * 2, &mut scratch);
             assert_eq!(scratch.len(), 2 * cols.len());
