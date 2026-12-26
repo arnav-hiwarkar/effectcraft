@@ -1,0 +1,13 @@
+Diff in /home/runner/work/effectcraft/effectcraft/crates/effects/src/noise3.rs:777:
+                         assert_eq!(got.to_bits(), fr.raw(x as f32 + 0.5, y as f32 + 0.5).to_bits(), "type {noise_type} kind {kind} at ({x}, {y})");
+                         for g in &grids {
+                             let (rows, first) = g.band_rows(y / 32 * 32, (y / 32 * 32 + 32).min(180), noise_type);
+-                            assert_eq!(g.at_band(&rows, first, x, y, noise_type).to_bits(), g.at(x, y, noise_type).to_bits(), "band type {noise_type} at ({x}, {y})");
++                            assert_eq!(
++                                g.at_band(&rows, first, x, y, noise_type).to_bits(),
++                                g.at(x, y, noise_type).to_bits(),
++                                "band type {noise_type} at ({x}, {y})"
++                            );
+                         }
+                     }
+                 }
