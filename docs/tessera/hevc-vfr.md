@@ -8,6 +8,12 @@ The planner visits each frame in the selected span. It can prove equality for a 
 
 Planning needs at least eight frames per second, 8–65,536 timeline frames and an average of at least eight frames per pose. A refused plan uses the normal movie export. An admitted plan bypasses the constant-rate packet cache and checks each fresh picture's retained read record when present. An invalid access unit or lost render proof during writing fails the staged export.
 
+### Returning pictures
+
+A blinking title may alternate between two poses for unequal lengths of time. For at least 20 runs, the planner compares the start of each run with earlier representative frames. It evaluates the representatives again in every comparison batch. Reuse requires at most eight distinct poses and at least ten runs per distinct pose on average.
+
+The writer retains verified independent IDRs within the smaller of 8 MiB and the job's cache budget. Each packet requires a memory reservation and is released after its last planned use. A refused reservation causes a fresh draw and encode on the next return. Each transition still has its own position and duration, including a single-frame interruption. To check this, the returning-pose regression compares all compressed samples and timestamps with retention admitted and refused.
+
 ## Playback contract
 
 Each change starts an independently decodable IDR. A continued pose can reuse that access unit across multiple seek points. Each interval of at most one second starts and ends with a one-frame sample. A middle sample covers the remaining time. For example, a 24-frame hold at 24 fps uses three samples lasting 1, 22 and 1 ticks. Shorter intervals of one or two frames keep their original durations. Fractional rates use the rate numerator as the track clock and its denominator as the frame duration.

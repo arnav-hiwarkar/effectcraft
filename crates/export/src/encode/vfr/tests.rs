@@ -228,3 +228,74 @@ fn admission_requires_a_sparse_proved_timeline_and_quality_rate_control() {
         (0..FRAMES).map(|i| Keyframe::new(RATE.tick_of(i), Value::Scalar(if i % 2 == 0 { 100.0 } else { 0.0 }))).collect();
     assert!(!fits(&project, RateControlMode::Quality, RenderLog::ErrorsOnly), "alternating single-frame exposures are not holds");
 }
+
+#[test]
+fn irregular_returns_keep_every_transition_and_match_a_refused_packet_budget() {
+    use effectcraft_project::{Keyframe, Value};
+
+    // The first run of the second comparison batch is a new, one-frame
+    // exposure. Its neighbours must still find the earlier blue and red.
+    let (mut project, comp) = pulse();
+    let c = project.comp_mut(comp).unwrap();
+    let mut keys = Vec::new();
+    let mut frames = 0;
+    for run in 0..64 {
+        let opacity = if run == 56 { 50.0 } else if run % 2 == 0 { 0.0 } else { 100.0 };
+        keys.push(Keyframe::new(RATE.tick_of(frames), Value::Scalar(opacity)).hold());
+        frames += if run == 56 { 1 } else { 9 + run % 5 };
+    }
+    c.duration = RATE.tick_of(frames);
+    let layer = &mut c.layers[0];
+    (layer.in_point, layer.out_point) = (RATE.tick_of(0), c.duration);
+    layer.props.prop_mut("transform/opacity").unwrap().keys = keys;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = DiskCache::open(dir.path().join("cache"), 1 << 24).unwrap();
+    let mut output = OutputModule::for_format(OutputFormat::Hevc);
+    output.codec.rate_control = RateControlMode::Quality;
+    output.audio = AudioOutput::Off;
+    let render = |budget, name: &str| {
+        let path = dir.path().join(name);
+        let job = Job {
+            project: &project,
+            comp,
+            settings: &RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
+            output: &output,
+            path: path.to_str().unwrap(),
+            expr: None,
+            footage: &NoFootage,
+            accel: None,
+            nested_switches: true,
+            sink: None,
+            options: JobOptions { strict_footage: true, kept: Some(&cache), cache_budget: Some(budget), ..Default::default() },
+        };
+        let mut counts = None;
+        let report = block_on(export_with_setup(
+            &job,
+            &mut |_| true,
+            RateReuse::Whole,
+            false,
+            Fanout::default(),
+            |cx| cx.hevc_vfr = Some(Default::default()),
+            |cx| counts = cx.hevc_vfr.as_ref().unwrap().get().copied(),
+        ))
+        .unwrap();
+        let (encoded, written) = counts.unwrap();
+        assert_eq!(report.frames, frames as u64);
+        let file = File::open(&path).unwrap();
+        let movie = open(&file).unwrap();
+        let [video] = movie.tracks.as_slice() else { panic!("expected video only") };
+        assert_eq!(written, video.samples.len() as u64);
+        let bytes = std::fs::read(&path).unwrap();
+        let samples = video.samples.iter().map(|s| {
+            let start = s.offset as usize;
+            assert!(s.is_sync && s.dts == s.pts);
+            (s.pts, s.duration, bytes[start..start + s.size as usize].to_vec())
+        });
+        (encoded, samples.collect::<Vec<_>>())
+    };
+    let (fresh, expected) = render(1, "fresh.mp4");
+    let (reused, actual) = render(1 << 20, "returns.mp4");
+    assert_eq!(fresh, 64, "each run must encode again when the packet cannot fit");
+    assert_eq!(reused, 3, "one fresh encode per distinct pose");
+    assert_eq!(actual, expected);
+}
