@@ -85,9 +85,7 @@ impl HardwareRequest {
 #[derive(Default)]
 pub(super) struct Output {
     b_pictures: u64,
-    sizes: VecDeque<usize>,
-    bytes: u128,
-    peak: Option<u128>,
+    rate: RateWindow,
 }
 
 impl Output {
@@ -100,14 +98,30 @@ impl Output {
             Kind::B if offset == 0 => self.b_pictures += 1,
             _ => return Err("B1 movie slice disagrees with its presentation time".into()),
         }
-        self.window(packet.data.len(), rate);
+        self.rate.window(packet.data.len(), rate);
         Ok(())
     }
 
+    pub(super) fn append(&self, text: &mut String) {
+        text.push_str(&format!(", {} reordered B pictures in movie", self.b_pictures));
+        if let Some((peak, span)) = self.rate.peak() {
+            text.push_str(&format!(", {peak} bit/s highest {span}-sample decode window"));
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct RateWindow {
+    sizes: VecDeque<usize>,
+    bytes: u128,
+    peak: Option<u128>,
+}
+
+impl RateWindow {
     // At fractional rates use the true duration of ceil(fps) samples.
     // A short movie has no complete window. This is a decode-order
     // payload measurement, independent of the requested VBV envelope.
-    fn window(&mut self, size: usize, [num, den]: [u32; 2]) {
+    pub(super) fn window(&mut self, size: usize, [num, den]: [u32; 2]) {
         if den == 0 {
             return;
         }
@@ -126,17 +140,14 @@ impl Output {
         }
     }
 
-    pub(super) fn append(&self, text: &mut String) {
-        text.push_str(&format!(", {} reordered B pictures in movie", self.b_pictures));
-        if let Some(peak) = self.peak {
-            text.push_str(&format!(", {peak} bit/s highest {}-sample decode window", self.sizes.len()));
-        }
+    pub(super) fn peak(&self) -> Option<(u128, usize)> {
+        self.peak.map(|bps| (bps, self.sizes.len()))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, Output, Packet, avc_prediction};
+    use super::{Kind, Output, Packet, RateWindow, avc_prediction};
 
     #[test]
     fn reordered_movie_requires_the_b_slice_on_the_early_display_tick() {
@@ -166,7 +177,7 @@ mod tests {
 
     #[test]
     fn fractional_rate_peak_slides_across_windows_and_excludes_partial_tails() {
-        let mut output = Output::default();
+        let mut output = RateWindow::default();
         for _ in 0..29 {
             output.window(1001, [30000, 1001]);
         }
