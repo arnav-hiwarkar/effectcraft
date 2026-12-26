@@ -25,7 +25,59 @@ pub(super) struct Hold {
     showable: Option<u64>,
     serial: Option<Weak<Pixels>>,
     parallel: Option<Weak<Frame420>>,
-    _deep: Option<Arc<dyn MemoryHolder>>,
+    deep: Option<Deep>,
+}
+
+// A 10-bit lane reserves one previous input. It lives either in the
+// encoder's scratch or in an immutable producer allocation, never both.
+struct Deep {
+    size: (u32, u32),
+    owner: Option<Owner>,
+    _reservation: Arc<dyn MemoryHolder>,
+}
+
+enum Owner {
+    Serial(Arc<Pixels>),
+    Parallel(Arc<Frame420>),
+}
+
+impl Owner {
+    fn frame(&self) -> Option<&Frame420> {
+        match self {
+            Self::Serial(pixels) => match pixels.as_ref() {
+                Pixels::Yuv420(_, frame) => Some(frame),
+                _ => None,
+            },
+            Self::Parallel(frame) => Some(frame),
+        }
+    }
+}
+
+impl Deep {
+    fn save(&mut self, frame: Cow<'_, Frame420>, scratch: &mut Planes<u16>, serial: Option<&Arc<Pixels>>, parallel: Option<&Weak<Frame420>>) -> bool {
+        let Frame420::Bits10(p) = frame.as_ref() else { return false };
+        if !p.fits(self.size.0, self.size.1) {
+            return false;
+        }
+        // The reservation covers active samples only. Never pin a producer's
+        // spare capacity, an RGBA source, or an external surface lease.
+        if [&p.y, &p.u, &p.v].iter().all(|v| v.capacity() == v.len()) {
+            if let Cow::Owned(Frame420::Bits10(planes)) = frame {
+                *scratch = planes;
+                return true;
+            }
+            let owner = parallel.and_then(Weak::upgrade).map(Owner::Parallel).or_else(|| serial.cloned().map(Owner::Serial));
+            if let Some(owner) = owner.filter(|o| o.frame().is_some_and(|f| std::ptr::eq(f, frame.as_ref()))) {
+                *scratch = Planes::default();
+                self.owner = Some(owner);
+                return true;
+            }
+        }
+        scratch.y.clone_from(&p.y);
+        scratch.u.clone_from(&p.u);
+        scratch.v.clone_from(&p.v);
+        true
+    }
 }
 
 impl Hold {
@@ -54,20 +106,20 @@ impl Hold {
         let deep = if cfg.bit_depth == 10 {
             let (w, h) = (cfg.width as usize, cfg.height as usize);
             let bytes = (w * h + 2 * w.div_ceil(2) * h.div_ceil(2)) * size_of::<u16>();
-            Some(crate::reuse::Reservation::admit(bytes, budget)?)
+            Some(Deep { size: (cfg.width, cfg.height), owner: None, _reservation: crate::reuse::Reservation::admit(bytes, budget)? })
         } else {
             None
         };
-        Some(Self { displays, position: 0, skipped: false, showable: None, serial: None, parallel: None, _deep: deep })
+        Some(Self { displays, position: 0, skipped: false, showable: None, serial: None, parallel: None, deep })
     }
 
     pub(super) fn bind(&mut self, pixels: &Arc<Pixels>) {
         self.serial = self.showable.map(|_| Arc::downgrade(pixels));
     }
 
-    // The weak observer prevents address recycling without keeping the
-    // planes alive. Arc::make_mut must detach it before writing. Consume
-    // the old serial binding even on a transition to an unshared submission.
+    // Weak identity prevents address recycling even when the deep snapshot
+    // uses separate storage. Arc::make_mut must detach before writing.
+    // Consume the serial binding even on a switch to an unshared input.
     fn shared(&mut self, pixels: &Pixels) -> bool {
         let serial = self.serial.take().is_some_and(|p| std::ptr::eq(p.as_ptr(), pixels));
         let last = self.parallel.take();
@@ -94,7 +146,12 @@ impl Hold {
         if !adjacent || !shared {
             let cfg = enc.config();
             let frame = pixels.planes(cfg.bit_depth, cfg.width, cfg.height)?;
-            if !adjacent || !same(&frame, previous) {
+            let owner = self.deep.as_ref().and_then(|d| d.owner.as_ref());
+            let equal = || owner.map_or_else(|| same(&frame, previous), |o| o.frame() == Some(frame.as_ref()));
+            if !adjacent || !equal() {
+                if let Some(deep) = &mut self.deep {
+                    deep.owner = None;
+                }
                 return Ok(Decision::Encode(frame));
             }
         }
@@ -105,7 +162,14 @@ impl Hold {
         Ok(Decision::Display(Packet { data: vec![0x1a, 1, 0x88], key: false, cto: 0 }))
     }
 
-    pub(super) fn observe(&mut self, index: u64, packet: &craft_video::av1::Packet, frame: &Frame420, previous: &mut Planes<u16>) {
+    pub(super) fn observe(
+        &mut self,
+        index: u64,
+        packet: &craft_video::av1::Packet,
+        frame: Cow<'_, Frame420>,
+        previous: &mut Planes<u16>,
+        owner: Option<&Arc<Pixels>>,
+    ) {
         let mut rest = packet.data.as_slice();
         if packet.keyframe {
             return;
@@ -116,10 +180,10 @@ impl Hold {
         if !rest.is_empty() || !matches!(payload, [0x30, 0, flags, ..] if flags >> 6 == 1) {
             return;
         }
-        if let Frame420::Bits10(p) = frame {
-            previous.y.clone_from(&p.y);
-            previous.u.clone_from(&p.u);
-            previous.v.clone_from(&p.v);
+        if let Some(deep) = &mut self.deep
+            && !deep.save(frame, previous, owner, self.parallel.as_ref())
+        {
+            return;
         }
         self.showable = Some(index);
     }
@@ -218,6 +282,70 @@ mod tests {
         p.v[63] += 1;
         assert!(!displayed(encoder.encode(&parallel, 7).unwrap()));
         assert!(displayed(encoder.encode(&parallel, 8).unwrap()));
+    }
+
+    #[test]
+    fn main10_shared_and_borrowed_witnesses_emit_identical_samples_across_owner_changes() {
+        use effectcraft_raster::yuv::Codes420;
+
+        let mut om = OutputModule::for_format(OutputFormat::Av1);
+        om.codec.profile = CodecProfile::Main10;
+        om.codec.rate_control = RateControlMode::Quality;
+        om.keyframe_interval = 8;
+        let lane = || {
+            let codes = Codes { primaries: 1, transfer: 1, matrix: 1 };
+            let mut enc = Av1::new(17, 15, FrameRate::FPS_25, &om, codes).unwrap();
+            enc.hold = Some(Hold::new(&enc.enc, None, Default::default()).unwrap());
+            enc
+        };
+        let frame = |last| {
+            let mut p = Planes { y: vec![312; 17 * 15], u: vec![512; 9 * 8], v: vec![480; 9 * 8] };
+            *p.v.last_mut().unwrap() = last;
+            Frame420::Bits10(p)
+        };
+        let plain = |last| Pixels::Yuv420(Codes420::Ten.into(), frame(last));
+        let mut reference = lane();
+        let mut compare = |i, last, actual: Vec<Packet>| {
+            let expected = reference.encode(&plain(last), i).unwrap();
+            let ([a], [b]) = (actual.as_slice(), expected.as_slice()) else { panic!("expected one picture") };
+            assert_eq!((&a.data, a.key, a.cto), (&b.data, b.key, b.cto), "picture {i}");
+        };
+        let mut enc = lane();
+        let serial = Arc::new(plain(480));
+        let prior = Arc::downgrade(&serial);
+        compare(0, 480, enc.encode_shared(&serial, 0, None).unwrap());
+        compare(1, 480, enc.encode_shared(&serial, 1, None).unwrap());
+        drop(serial);
+        assert!(prior.upgrade().is_some() && enc.planes.buf.y.capacity() == 0);
+        compare(2, 480, enc.encode(&plain(480), 2).unwrap());
+
+        let mut parallel = Arc::new(frame(481));
+        compare(3, 481, enc.encode(&Pixels::Held420(parallel.clone()), 3).unwrap());
+        assert!(prior.upgrade().is_none());
+        let before = Arc::downgrade(&parallel);
+        let Frame420::Bits10(p) = Arc::make_mut(&mut parallel) else { unreachable!() };
+        *p.v.last_mut().unwrap() = 482;
+        assert!(before.upgrade().is_some());
+        compare(4, 482, enc.encode(&Pixels::Held420(parallel), 4).unwrap());
+        assert!(before.upgrade().is_none());
+
+        // Spare capacity must not outlive the submission on the lane budget.
+        let mut oversized = plain(483);
+        let Pixels::Yuv420(_, Frame420::Bits10(p)) = &mut oversized else { unreachable!() };
+        p.v.reserve(1024);
+        let oversized = Arc::new(oversized);
+        let slack = Arc::downgrade(&oversized);
+        compare(5, 483, enc.encode_shared(&oversized, 5, None).unwrap());
+        drop(oversized);
+        assert!(slack.upgrade().is_none());
+        compare(6, 483, enc.encode(&plain(483), 6).unwrap());
+        let last = Arc::new(plain(484));
+        let tail = Arc::downgrade(&last);
+        compare(7, 484, enc.encode_shared(&last, 7, None).unwrap());
+        drop(last);
+        assert!(tail.upgrade().is_some() && enc.planes.buf.v.capacity() == 0);
+        compare(8, 484, enc.encode(&plain(484), 8).unwrap());
+        assert!(tail.upgrade().is_none());
     }
 
     #[test]

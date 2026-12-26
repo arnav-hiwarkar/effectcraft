@@ -465,13 +465,22 @@ impl VideoEncoder for Av1 {
         self.encode_with_priors(pixels, index, None)
     }
     fn encode_shared(&mut self, pixels: &Arc<Pixels>, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
-        let packets = self.encode_with_priors(pixels, index, hints)?;
+        let packets = self.picture(pixels, index, hints, Some(pixels))?;
         if let Some(hold) = &mut self.hold {
             hold.bind(pixels);
         }
         Ok(packets)
     }
     fn encode_with_priors(&mut self, pixels: &Pixels, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
+        self.picture(pixels, index, hints, None)
+    }
+    fn flush(&mut self) -> Result<Vec<Packet>> {
+        Ok(vec![])
+    }
+}
+
+impl Av1 {
+    fn picture(&mut self, pixels: &Pixels, index: u64, hints: Option<&Priors>, owner: Option<&Arc<Pixels>>) -> Result<Vec<Packet>> {
         let frame = match &mut self.hold {
             Some(hold) => match hold.decide(&mut self.enc, index, pixels, &self.planes.buf)? {
                 hold::Decision::Display(packet) => return Ok(vec![packet]),
@@ -485,12 +494,9 @@ impl VideoEncoder for Av1 {
         let input = craft_video::av1::Frame { y: &p.y, u: &p.u, v: &p.v, y_stride: w, uv_stride: w.div_ceil(2) };
         let pk = self.enc.encode(&input).map_err(enc_err)?;
         if let Some(hold) = &mut self.hold {
-            hold.observe(index, &pk, &frame, &mut self.planes.buf);
+            hold.observe(index, &pk, frame, &mut self.planes.buf, owner);
         }
         Ok(vec![Packet { data: pk.data, key: pk.keyframe, cto: 0 }])
-    }
-    fn flush(&mut self) -> Result<Vec<Packet>> {
-        Ok(vec![])
     }
 }
 
