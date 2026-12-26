@@ -33,7 +33,7 @@ fn scene(depth: BitDepth, mode: BlendMode, kind: MatteKind) -> Scene {
 }
 
 fn window(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option<(Image, PxRect, PxRect)> {
-    r.adjustment_window(ctx, layer, (ctx.comp.width, ctx.comp.height)).ok()
+    r.adjustment_window(ctx, layer, (ctx.comp.width, ctx.comp.height), false).ok()
 }
 
 #[test]
@@ -307,4 +307,52 @@ fn screen_overshoot_returns_the_unmodified_canvas_for_cpu_retry() {
         assert!(draw(&mut enc, &r, &ctx, layer, &mut canvas, 0.5, (mask, area, area)).is_none());
     }
     assert!(enc.download(&canvas).unwrap().data == before.data);
+}
+
+#[test]
+fn export_walk_bounds_a_full_adjustment_by_its_matte_without_an_opt_in() {
+    let Some(g) = gpu() else { return };
+    let mut s = Scene::new(BitDepth::Bpc32);
+    let backdrop = s.solid([0.0; 3], 97, 61);
+    s.push(backdrop);
+    let mut m = s.solid([1.0; 3], 13, 11);
+    m.switches.video = false;
+    set(&mut m, "transform/position", v3(42.5, 29.5));
+    let provider = s.push(m);
+    let mut layer = s.solid([1.0; 3], 97, 61);
+    layer.switches.adjustment = true;
+    layer.track_matte = Some(TrackMatte { layer: provider, kind: MatteKind::Alpha });
+    s.effect(&mut layer, "ec.blur.gaussian", &[("blurriness", n(2.0))]);
+    s.effect(&mut layer, "ec.channel.invert", &[]);
+    s.push(layer);
+    let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+    r.accel = Some(g);
+    r.job = Some(1);
+    let expected = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Cpu, ..opts() }).comp_frame_cpu(s.cid, Tick::ZERO);
+    let prior = ops::MATTE_PIXELS.with(std::cell::Cell::get);
+    let result = g.render(&r, s.cid, Tick::ZERO).unwrap();
+    let matte_pixels = ops::MATTE_PIXELS.with(std::cell::Cell::get) - prior;
+    assert!(result.get(42, 29)[0] > result.get(0, 0)[0]);
+    check("automatic adjustment", Some(diff(&expected, &result, tolerance(BitDepth::Bpc32))), 0.0);
+    if std::env::var_os("EFFECTCRAFT_GPU_ADJUST_CROP").is_none() {
+        assert!(matte_pixels < result.data.len() as u64);
+    }
+}
+
+#[test]
+fn automatic_admission_avoids_running_sums_and_large_footprints() {
+    for (size, effect, key, amount) in [
+        ((13, 11), "ec.blur.gaussian", "blurriness", 8.0),
+        ((13, 11), "ec.blur.fastbox", "radius", 2.0),
+        ((97, 61), "ec.blur.gaussian", "blurriness", 2.0),
+    ] {
+        let mut s = Scene::new(BitDepth::Bpc32);
+        let mut layer = s.solid([1.0; 3], size.0, size.1);
+        layer.switches.adjustment = true;
+        s.effect(&mut layer, effect, &[(key, n(amount))]);
+        s.push(layer);
+        let r = Renderer::new(&s.p, &Pattern, opts());
+        let ctx = r.eval_ctx(s.cid, Tick::ZERO).unwrap();
+        assert!(r.adjustment_window(&ctx, &ctx.comp.layers[0], (97, 61), true).is_err());
+    }
 }

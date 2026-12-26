@@ -1,7 +1,9 @@
 # GPU adjustment crops
 
-Set `EFFECTCRAFT_GPU_ADJUST_CROP=1` on a native GPU render to try bounded
-adjustments. The experiment is off by default. Enable trace logging for
+Native strict GPU exports automatically consider small pointwise and
+sampled Gaussian adjustments. Set `EFFECTCRAFT_GPU_ADJUST_CROP=0` to disable
+the hybrid path or `1` to include the wider experimental cases below.
+Deferred readback and browser renders keep ordinary placement. Enable trace logging for
 `effectcraft_gpu` to see the coverage and input rectangles, whole-canvas
 refusal reasons and CPU retries. An admitted crop uses CPU coverage and a
 GPU backdrop. The usual effect dispatcher still handles unsupported GPU
@@ -28,8 +30,10 @@ stack, clipped to the canvas. Eligible stacks contain known pointwise
 effects, two-axis Gaussian blur or two-axis Fast Box blur with an integral
 scaled radius. Expressions, nested or clipped renders, other spatial passes,
 directional or fractional box settings, large sweeps and unsupported
-providers keep ordinary compositing. The input may cover at most half the
-canvas. The trimmed host coverage may use at most 8 MiB. Computing the
+providers keep ordinary compositing. Automatic mode excludes running
+box sums. The input and rasterized solid sources must each fit a quarter of
+the canvas and 524,288 pixels. The white coverage proof can skip a larger
+source entirely. Experimental mode admits inputs up to half the canvas. The trimmed host coverage may use at most 8 MiB. Computing the
 bounds can itself allocate a larger host image. Out-of-range or nonfinite
 Screen coverage requires a CPU redraw because the resident GPU matte
 clamps coverage and CPU Screen uses the original values.

@@ -641,8 +641,12 @@ fn draw_precomp(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas:
 /// the layer's blend mode when that isn't Normal. `None` = draw it on the CPU.
 fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas: &mut GpuImage) -> Option<()> {
     let opacity = r.layer_opacity(ctx, layer);
-    if !cfg!(target_arch = "wasm32") && opacity.is_finite() && std::env::var("EFFECTCRAFT_GPU_ADJUST_CROP").is_ok_and(|v| v == "1") {
-        match r.adjustment_window(ctx, layer, (canvas.width, canvas.height)) {
+    // Cx::renderer_on tags strict export frames with a job number.
+    // Preview and deferred readback keep their existing device route.
+    let mode = std::env::var("EFFECTCRAFT_GPU_ADJUST_CROP").ok();
+    let automatic = mode.is_none() && r.job.is_some();
+    if !cfg!(target_arch = "wasm32") && e.g.deferred.is_none() && opacity.is_finite() && (automatic || mode.as_deref() == Some("1")) {
+        match r.adjustment_window(ctx, layer, (canvas.width, canvas.height), automatic) {
             Ok(window) => {
                 let result = hybrid_adjustment::draw(e, r, ctx, layer, canvas, opacity, window);
                 if result.is_none() {
