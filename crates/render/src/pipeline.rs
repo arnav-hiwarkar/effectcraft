@@ -694,7 +694,7 @@ impl<'a> Renderer<'a> {
             return Region::Empty;
         }
         let Some((sub, nctx)) = self.collapse_into(ctx, layer, collapsed, 1.0) else { return Region::Empty };
-        let mut iso = Canvas::new(canvas.width, canvas.height);
+        let mut iso = if layer.blend_mode.is_stencil() { Canvas::new(canvas.width, canvas.height) } else { Canvas::isolation(canvas.width, canvas.height) };
         sub.draw_comp(&nctx, &mut iso, true);
         self.composite_collapsed(ctx, layer, iso, canvas, opacity)
     }

@@ -26,6 +26,9 @@ pub(crate) struct Canvas {
     /// Logical dimensions never change during placement. A clear canvas can
     /// back only the clipped writes, even when the waiting budget forces a draw.
     window: Option<PxRect>,
+    /// Only a transparent isolated group can choose its storage from the
+    /// actual draws. A caller-supplied output clip is a fixed window.
+    isolation: bool,
     /// Exactly one backing store, or none on a clear canvas. Keep an immutable
     /// 8 bpc background shared until a draw actually needs a writable image.
     shared: Option<Arc<Vec<[u8; 4]>>>,
@@ -127,7 +130,11 @@ const WAITING_LAYERS: usize = 512;
 impl Canvas {
     /// A clear one.
     pub fn new(width: u32, height: u32) -> Canvas {
-        Canvas { width, height, window: None, shared: None, px: None, img: None, waiting: Vec::new(), bytes: 0 }
+        Canvas { width, height, window: None, isolation: false, shared: None, px: None, img: None, waiting: Vec::new(), bytes: 0 }
+    }
+
+    pub(super) fn isolation(width: u32, height: u32) -> Canvas {
+        Canvas { isolation: true, ..Self::new(width, height) }
     }
 
     pub fn clipped(width: u32, height: u32, rect: PxRect) -> Canvas {
@@ -151,19 +158,32 @@ impl Canvas {
     /// A caller needs unrestricted writes or a different output rectangle.
     /// Only completed draws need moving. Pending layers still use global coordinates.
     fn expand_window(&mut self) {
-        let Some(r) = self.window.take() else { return };
-        let stride = self.width as usize;
+        self.grow_window(None);
+    }
+
+    /// Move only the pixels already drawn. Pending warps stay in global
+    /// coordinates. The new bounds contain the entire old window.
+    fn grow_window(&mut self, next: Option<PxRect>) {
+        if self.window == next {
+            return;
+        }
+        let Some(old) = std::mem::replace(&mut self.window, next) else { return };
+        let (width, height, (x, y)) = self.storage();
+        let r = PxRect { x0: old.x0 - x, y0: old.y0 - y, x1: old.x1 - x, y1: old.y1 - y };
         if let Some(part) = self.px.take() {
-            self.px = Some(expanded(&part, r, stride, self.height as usize));
+            self.px = Some(expanded(&part, r, width as usize, height as usize));
         } else if let Some(part) = self.img.take() {
-            let data = expanded(&part.data, r, stride, self.height as usize);
-            self.img = Some(Image { width: self.width, height: self.height, data });
+            let data = expanded(&part.data, r, width as usize, height as usize);
+            self.img = Some(Image { width, height, data });
         }
     }
 
     /// Finish outstanding draws at their original coordinates before treating
     /// the window as a standalone image.
     fn finish_window(&mut self, rect: PxRect) -> bool {
+        if self.isolation && self.window.is_some() {
+            self.fit_isolation();
+        }
         if self.window != Some(rect) {
             self.expand_window();
             return false;
@@ -192,13 +212,16 @@ impl Canvas {
 
     /// Draw a layer on top, now or later.
     pub fn draw(&mut self, warp: Warp<Source>) {
-        if self.window.is_some_and(|r| !warp.writes_inside([r.x0, r.y0, r.x1, r.y1])) {
+        if !self.isolation && self.window.is_some_and(|r| !warp.writes_inside([r.x0, r.y0, r.x1, r.y1])) {
             self.expand_window();
         }
         self.bytes = self.bytes.saturating_add(warp.bytes());
         self.waiting.push(warp);
         let canvas = self.pixels().saturating_mul(size_of::<effectcraft_raster::Px>());
         if self.bytes >= canvas / WAITING_PART || self.waiting.len() >= WAITING_LAYERS {
+            if self.isolation {
+                self.fit_isolation();
+            }
             self.draw_waiting(None);
         }
     }
@@ -324,17 +347,31 @@ impl Canvas {
         }
     }
 
-    /// A cleared isolation can be finished at the union of the pending
-    /// destinations. Once any pixels have been materialized, the pending
-    /// draws alone no longer describe all the coverage.
+    /// The byte limit counts source pixels. Even one minified source can
+    /// force a flush while covering only a few destination pixels.
+    fn fit_isolation(&mut self) {
+        let next = self.deferred_crop().filter(|r| r.x0 < r.x1 && r.y0 < r.y1);
+        self.grow_window(next);
+    }
+
+    /// Include previously flushed coverage, if known. An unrestricted
+    /// backing store can contain pixels anywhere in the logical frame.
     pub(super) fn deferred_crop(&self) -> Option<PxRect> {
-        if self.img.is_some() || self.px.is_some() || self.shared.is_some() {
+        let bounded = self.isolation && self.window.is_some();
+        if self.shared.is_some() || (!bounded && (self.img.is_some() || self.px.is_some())) {
             return None;
         }
         let [x0, y0, x1, y1] = effectcraft_raster::warp::warp_bounds(&self.waiting);
+        let mut rect = PxRect { x0, y0, x1, y1 };
+        if let Some(old) = self.window.filter(|_| self.isolation) {
+            if x0 == x1 || y0 == y1 {
+                return Some(old);
+            }
+            rect = PxRect { x0: x0.min(old.x0), y0: y0.min(old.y0), x1: x1.max(old.x1), y1: y1.max(old.y1) };
+        }
         let area = u64::from(self.width) * u64::from(self.height);
-        let covered = u64::from(x1 - x0) * u64::from(y1 - y0);
-        (covered <= area - area / 4).then_some(PxRect { x0, y0, x1, y1 })
+        let covered = u64::from(rect.x1 - rect.x0) * u64::from(rect.y1 - rect.y0);
+        (covered <= area - area / 4).then_some(rect)
     }
 
     /// [`Canvas::finish`], only the pixels of `r`.
@@ -534,6 +571,33 @@ mod window_tests {
         let m = Mat3::translate(vec2(7.25, -6.75)) * Mat3::rotate_deg(11.0) * Mat3::scale(vec2(0.83, 1.32));
         let Planned::Later(warp) = Warp::plan(SIZE, source, known, &m, &opts, levels) else { panic!("expected affine draw") };
         canvas.draw(*warp);
+    }
+
+    #[test]
+    fn isolated_flushes_grow_the_previous_landing_without_losing_pixels() {
+        let second = PxRect { x0: 21, y0: 9, x1: 69, y1: 45 };
+        for levels in [Some(255.0), Some(32768.0), None] {
+            let render = |mut canvas: Canvas| {
+                draw(&mut canvas, Some(WINDOW), Some(255.0), false);
+                if canvas.isolation {
+                    assert_eq!(canvas.window, Some(WINDOW));
+                    assert_eq!(canvas.px.as_ref().unwrap().len(), 63 * 49);
+                }
+                draw(&mut canvas, Some(second), levels, true);
+                canvas
+            };
+            let reference = render(Canvas::new(SIZE.0, SIZE.1)).finish();
+            let small = render(Canvas::isolation(SIZE.0, SIZE.1));
+            let r = small.deferred_crop().unwrap();
+            assert!(r.x0 < WINDOW.x0 && r.y0 < WINDOW.y0 && r.x1 >= WINDOW.x1 && r.y1 >= WINDOW.y1);
+            let count = small.img.as_ref().map_or_else(|| small.px.as_ref().unwrap().len(), |img| img.data.len());
+            assert!(count < reference.data.len() / 2);
+            let part = small.finish_part(r);
+            assert_eq!(part.crop(-i64::from(r.x0), -i64::from(r.y0), SIZE.0, SIZE.1), reference);
+            let mut restored = render(Canvas::isolation(SIZE.0, SIZE.1));
+            assert_eq!(restored.image(), &reference);
+            assert!(restored.deferred_crop().is_none());
+        }
     }
 
     #[test]
