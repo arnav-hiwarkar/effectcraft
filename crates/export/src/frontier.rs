@@ -12,13 +12,14 @@ use std::time::{Duration, Instant};
 use crate::{Channels, Comp, ExportError, Job, Progress, RenderLog, Report, io, wants_audio};
 
 mod adaptive;
-pub use adaptive::export_adaptive_async;
-
 mod audit;
+mod held;
 mod pictures;
 pub mod ranked;
 
+pub use adaptive::export_adaptive_async;
 pub use audit::{Audit, Observation};
+pub use held::{HeldPreview, export_held_async};
 pub(crate) use pictures::Pictures;
 
 /// A caller-selected complete export with a positive estimate including finalization.
