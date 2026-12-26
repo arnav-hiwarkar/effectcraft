@@ -7,7 +7,7 @@ use effectcraft_project::{AutoOrient, Comp, FrameBlend, GroupKind, ItemKind, Lay
 pub(crate) use search::Region;
 
 use super::{Arc, Cx, Frame420, Packet, Pixels, PxRect, Result, VideoEncoder};
-use crate::content::{Classes, Timeline};
+use crate::content::{Class, Classes, Timeline};
 
 /// One source observation and a bounded set of optional search regions.
 /// The evidence for the spatial probe is independent of the timeline model.
@@ -231,15 +231,39 @@ impl<'a> Producer<'a> {
         if search && search_job.is_none() {
             log::debug!(target: "effectcraft_export", "HEVC search priors declined=unsupported qp=unchanged");
         }
-        let saliency = search_job.filter(|_| std::env::var("EFFECTCRAFT_SALIENCY_ROI").as_deref() == Ok("1")).and_then(crate::cert::saliency::Plan::new);
         // Only VP9 alpha takes RGBA input through the two-row verifier.
         let pairs = job.output.format == OutputFormat::WebM
             && job.output.webm_codec == WebmVideoCodec::Vp9
             && job.output.channels == Channels::Rgba
             && size.1 >= 4
             && size.1.is_multiple_of(2);
-        let pair_content = if pairs { Timeline::compile(job.job) } else { None };
-        Some(Self { size, pair_content, translation: Translation::new(job, comp, size), search_job, saliency })
+        let translation = Translation::new(job, comp, size);
+        let report = log::log_enabled!(target: "effectcraft_export", log::Level::Debug);
+        let analyze = pairs || report || (search_job.is_some() && translation.is_none());
+        let content = if analyze { Timeline::compile(job.job) } else { None };
+        if report {
+            if let Some(timeline) = &content {
+                for segment in timeline.segments() {
+                    log::debug!(target: "effectcraft_export", "prior content start={} end={} classes={:?}",
+                        segment.frames.start, segment.frames.end, segment.classes);
+                }
+            } else {
+                log::debug!(target: "effectcraft_export", "prior content unavailable");
+            }
+        }
+        // Both analytic walkers validate the entire layer stack, including
+        // trimmed layers. Neither accepts footage or a noise generator. A
+        // single such segment saves retrying both walks on every picture.
+        // Missing evidence keeps the ordinary checks and the solid fast path.
+        let search_job = search_job.filter(|_| {
+            translation.is_some()
+                || content.as_ref().is_none_or(|timeline| {
+                    !timeline.segments().iter().any(|s| s.classes.contains(Class::Footage) || s.classes.contains(Class::Noise))
+                })
+        });
+        let saliency = search_job.filter(|_| std::env::var("EFFECTCRAFT_SALIENCY_ROI").as_deref() == Ok("1")).and_then(crate::cert::saliency::Plan::new);
+        let pair_content = content.filter(|_| pairs);
+        Some(Self { size, pair_content, translation, search_job, saliency })
     }
 
     pub(crate) fn for_frame(&self, pixels: &Pixels, index: u64) -> Option<Priors> {
