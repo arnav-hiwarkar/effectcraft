@@ -617,7 +617,7 @@ impl<'c, 'a> Stream<'c, 'a> {
             h.write(&kept.build.to_le_bytes());
             // Displaying LAST freezes the inter reconstruction and its CDFs.
             // The sample entry alone cannot distinguish these two encodes.
-            if cx.av1_holds() {
+            if cx.av1_holds().is_some() {
                 h.write(b"av1-display-last-v1");
             }
             if whole {

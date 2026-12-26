@@ -371,8 +371,8 @@ impl Av1 {
 
     pub(crate) fn for_job(job: &crate::Cx<'_>, w: u32, h: u32, rate: FrameRate, codes: Codes) -> Result<Self> {
         let mut av1 = Self::new(w, h, rate, job.output, codes)?;
-        if job.av1_holds() {
-            av1.hold = hold::Hold::new(&av1.enc, job.options.cache_budget);
+        if let Some(displays) = job.av1_holds() {
+            av1.hold = hold::Hold::new(&av1.enc, job.options.cache_budget, Arc::clone(displays));
         }
         Ok(av1)
     }

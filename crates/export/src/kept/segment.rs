@@ -312,9 +312,9 @@ mod tests {
                     ..*original.cx.job
                 };
                 let plan = StreamPlan::closed(output.codec.rate_control, 3, 5);
-                let retry = |enabled, seed| {
+                let retry = |enabled: bool, seed| {
                     let mut cx = Cx::new(&job);
-                    cx.av1_hold_requested = enabled;
+                    cx.av1_displays = enabled.then(Default::default);
                     let stream = Stream::new(&cx, cx.comp().unwrap(), plan, || "same sequence header".into()).unwrap();
                     if seed {
                         capture(&stream, Some(ReadFiles::default()));
