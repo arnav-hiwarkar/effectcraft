@@ -26,6 +26,9 @@ use rayon::prelude::*;
 
 use crate::{Cx, Job, JobRenderer};
 
+mod probe;
+use probe::Probe;
+
 /// Changes with how pieces are cut and put together.
 const VERSION: &str = "export-1";
 /// The most frames looked up before an export starts.
@@ -589,8 +592,13 @@ impl<'c, 'a> Stream<'c, 'a> {
 
     /// Read once, before choosing a renderer or sending any samples to the muxer.
     /// A full set of hits from different encodes could still splice rate histories.
-    fn history(&self) -> Option<(Piece, History)> {
-        if !self.history_fits() || !self.kept.cache.has_encoded() {
+    fn history(&self, mut probe: Option<&mut Probe>) -> Option<(Piece, History)> {
+        let fits = self.history_fits();
+        if !fits || !self.kept.cache.has_encoded() {
+            if let Some(p) = probe {
+                p.limited = !fits;
+                p.empty = fits;
+            }
             return None;
         }
         let choices = match self.cx.choice() {
@@ -599,7 +607,12 @@ impl<'c, 'a> Stream<'c, 'a> {
         };
         choices.into_iter().find_map(|on| {
             let keys = FrameKeys::new(&self.cx.renderer_on(on), self.cx.job.comp);
-            let key = self.piece_key(0..self.total, &keys, on)?;
+            let key = self.piece_key(0..self.total, &keys, on);
+            if let Some(p) = probe.as_deref_mut() {
+                p.trial(&keys);
+                p.unknown_histories += u64::from(key.is_none());
+            }
+            let key = key?;
             let piece = Piece::Kept { start: 0, end: self.total, key };
             #[cfg(not(target_arch = "wasm32"))]
             if self.spill_enabled() {
@@ -607,13 +620,21 @@ impl<'c, 'a> Stream<'c, 'a> {
                 // The envelope alone may push a short movie just above the
                 // regular payload cap. It is still safe to index that movie.
                 if bytes > MAX_PIECE as u64 {
-                    let cursor = self.kept.cache.open_history(key, bytes, self.total as usize, self.cx.job.options.stop)?;
+                    let cursor = self.kept.cache.open_history(key, bytes, self.total as usize, self.cx.job.options.stop);
+                    if let Some(p) = probe.as_deref_mut() {
+                        p.history_read(cursor.is_some());
+                    }
+                    let cursor = cursor?;
                     self.cx.decide_as_kept(on);
                     return Some((piece, History::File(Box::new(cursor))));
                 }
             }
             let read = self.schedule(std::iter::once(Some(piece))).pop()??;
-            let unit = self.read(read)?;
+            let unit = self.read(read);
+            if let Some(p) = probe.as_deref_mut() {
+                p.history_read(unit.is_some());
+            }
+            let unit = unit?;
             self.cx.decide_as_kept(on);
             Some((piece, History::Memory(unit)))
         })
@@ -622,19 +643,37 @@ impl<'c, 'a> Stream<'c, 'a> {
     /// The pieces the output is made of: those an earlier export kept, and what is still to make.
     /// A job yet to choose its compositor takes the one most of them were drawn on.
     pub fn pieces(&self) -> Vec<Piece> {
+        self.plan_pieces(None)
+    }
+
+    fn plan_pieces(&self, mut probe: Option<&mut Probe>) -> Vec<Piece> {
         let all = vec![Piece::Make { start: 0, end: self.total }];
         if self.total == 0 || self.total > MAX_FRAMES {
+            if let Some(p) = probe {
+                p.limited = true;
+            }
             return all;
         }
         let have: HashSet<u128> = self.kept.cache.keys(Kind::Encoded).into_iter().collect();
         if have.is_empty() {
+            if let Some(p) = probe {
+                p.empty = true;
+            }
             return all;
         }
         let on = |on: JobRenderer| {
             let keys = FrameKeys::new(&self.cx.renderer_on(on), self.cx.job.comp);
             let frames: Vec<Option<u128>> = (0..self.total).into_par_iter().map(|k| self.frame_key(&keys, on, k)).collect();
-            let pieces = self.checked(self.cut(&frames, &have));
+            let pieces = self.cut(&frames, &have);
+            if let Some(p) = probe.as_deref_mut() {
+                p.trial(&keys);
+                p.cut(&frames, &pieces);
+            }
+            let pieces = self.checked(pieces);
             let kept: u64 = pieces.iter().filter(|p| matches!(p, Piece::Kept { .. })).map(|p| p.range().end - p.range().start).sum();
+            if let Some(p) = probe.as_deref_mut() {
+                p.accepted += kept;
+            }
             (kept, on, keys, pieces)
         };
         let choices = match self.cx.choice() {
@@ -944,16 +983,18 @@ pub(crate) struct Runs<'s, 'c, 'a> {
     file: Option<Box<HistoryReader>>,
     /// Frames of the run at `now` are still to make.
     making: bool,
+    probe: Option<Box<Probe>>,
 }
 
 impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
     pub fn new(stream: Option<&'s Stream<'c, 'a>>, total: u64, ahead: usize) -> Self {
+        let mut probe = Probe::new(stream, total);
         let mut read = VecDeque::new();
         #[cfg(not(target_arch = "wasm32"))]
         let mut file = None;
         let make = || vec![Piece::Make { start: 0, end: total }];
         let pieces = match stream {
-            Some(s) if s.whole => match s.history() {
+            Some(s) if s.whole => match s.history(probe.as_deref_mut()) {
                 Some((piece, unit)) => {
                     match unit {
                         History::Memory(unit) => read.push_back(Some(unit)),
@@ -964,7 +1005,7 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
                 }
                 None => make(),
             },
-            Some(s) => s.pieces(),
+            Some(s) => s.plan_pieces(probe.as_deref_mut()),
             None => make(),
         }
         .into();
@@ -978,6 +1019,7 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
             #[cfg(not(target_arch = "wasm32"))]
             file,
             making: false,
+            probe,
         }
     }
 
@@ -1017,6 +1059,9 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
             }
             fresh = self.unit.is_none() && !self.uses_file();
             self.making = fresh;
+            if let Some(p) = &mut self.probe {
+                p.select(piece, fresh);
+            }
             match (self.stream, fresh) {
                 (Some(stream), true) => stream.begin(self.now.start),
                 (Some(stream), false) if !self.uses_file() => stream.reused(self.now.end - self.now.start),
@@ -1052,6 +1097,9 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
             && let Some(piece) = self.pieces.pop_front()
         {
             self.read.pop_front();
+            if let Some(p) = &mut self.probe {
+                p.absorbed += piece.range().end - piece.range().start;
+            }
             self.now.end = piece.range().end;
             return false;
         }

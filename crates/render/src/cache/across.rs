@@ -101,6 +101,12 @@ impl FrameKeys {
         FrameKeys { comp, base, comps, whole: OnceLock::new(), parts: RwLock::default() }
     }
 
+    /// Whether any frame key computed so far needed the entire composition
+    /// because it depends on other times. For diagnostics only.
+    pub fn used_whole_comp(&self) -> bool {
+        self.whole.get().is_some()
+    }
+
     /// Check the source graph once. The time-specific walk can stop at a blended
     /// precomp, proxy or override and never see what draws its other samples.
     fn base(r: &Renderer, comp: ItemId) -> Option<(u128, BTreeSet<ItemId>)> {
