@@ -1,12 +1,15 @@
 //! Explicit generated-scene PNG export. Uses no media loaders, queue actions or plug-ins.
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use effectcraft_engine::project::render_queue::{RenderSettings, TimeSpan};
 use effectcraft_engine::project::{BitDepth, ItemId, ItemKind, LayerSource, Project, Renderer};
+use effectcraft_render::cache::FrameKeys;
 use effectcraft_render::{NoFootage, RenderOpts};
 use effectcraft_segment::sha256;
 use effectcraft_time::FrameRate;
@@ -45,6 +48,8 @@ struct Scene {
     id: ItemId,
     rate: FrameRate,
     frames: usize,
+    // In order of first occurrence. Each timeline index belongs to exactly one picture.
+    pictures: Option<Vec<Vec<usize>>>,
     width: u32,
     height: u32,
 }
@@ -83,16 +88,42 @@ impl Scene {
         if !(1..=4096).contains(&frames) || !(1..=3840 * 2160).contains(&(u64::from(width) * u64::from(height))) {
             return Err(io::Error::other("sequence exceeds 4096 frames or 3840 × 2160 pixels per frame"));
         }
-        Ok(Self { id, rate: comp.frame_rate, frames: frames as usize, width, height, project })
+        Ok(Self { id, rate: comp.frame_rate, frames: frames as usize, width, height, project, pictures: None })
+    }
+
+    fn compact(&mut self) {
+        let renderer = effectcraft_render::Renderer::new(&self.project, &NoFootage, RenderOpts::default());
+        let keys = FrameKeys::new(&renderer, self.id);
+        let visits = (0..self.frames).map(|i| renderer.frame_key(self.id, self.rate.tick_of(i as i64), &keys));
+        self.pictures = Some(group_pictures(visits));
+    }
+
+    fn count(&self) -> usize {
+        self.pictures.as_ref().map_or(self.frames, Vec::len)
+    }
+
+    fn render_picture(&self, ordinal: usize) -> io::Result<Frame> {
+        match &self.pictures {
+            Some(groups) => {
+                let first = groups.get(ordinal).and_then(|g| g.first()).ok_or_else(|| io::Error::other("unknown farm picture"))?;
+                self.render(*first)
+            }
+            None => self.render(ordinal),
+        }
     }
 
     fn render(&self, index: usize) -> io::Result<Frame> {
         let failure = OnceLock::new();
+        let partial = AtomicBool::new(false);
         let mut renderer = effectcraft_render::Renderer::new(&self.project, &NoFootage, RenderOpts::default());
         renderer.vector_failure = Some(&failure);
+        renderer.partial = Some(&partial);
         let image = renderer.comp_frame(self.id, self.rate.tick_of(index as i64));
         if let Some(reason) = failure.get() {
             return Err(io::Error::other(reason.clone()));
+        }
+        if partial.load(Ordering::Relaxed) {
+            return Err(io::Error::other("incomplete farm picture"));
         }
         if (image.width, image.height) != (self.width, self.height) {
             return Err(io::Error::other("unexpected render size"));
@@ -105,16 +136,45 @@ impl Scene {
     }
 }
 
+// Group by the renderer's proof, never by a predicted period or a sampled image.
+// Missing proofs must stay separate even when several consecutive walks decline.
+fn group_pictures(keys: impl Iterator<Item = Option<u128>>) -> Vec<Vec<usize>> {
+    let mut known = HashMap::new();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (index, key) in keys.enumerate() {
+        let next = groups.len();
+        let ordinal = key.map_or(next, |k| *known.entry(k).or_insert(next));
+        if let Some(group) = groups.get_mut(ordinal) {
+            group.push(index);
+        } else {
+            groups.push(vec![index]);
+        }
+    }
+    groups
+}
+
 struct Sequence<'a> {
     out: &'a Path,
     hashes: Vec<Option<String>>,
 }
 
 impl Sequence<'_> {
-    fn write(&mut self, index: usize, frame: Frame) -> io::Result<()> {
+    fn write_picture(&mut self, scene: &Scene, ordinal: usize, frame: Frame) -> io::Result<()> {
+        if let Some(groups) = &scene.pictures {
+            let indices = groups.get(ordinal).ok_or_else(|| io::Error::other("unknown farm picture"))?;
+            for &index in indices {
+                self.write(index, &frame)?;
+            }
+            Ok(())
+        } else {
+            self.write(ordinal, &frame)
+        }
+    }
+
+    fn write(&mut self, index: usize, frame: &Frame) -> io::Result<()> {
         let slot = self.hashes.get_mut(index).filter(|s| s.is_none()).ok_or_else(|| io::Error::other("duplicate or invalid frame"))?;
         publish(self.out, &format!("frame-{index:06}.png"), &frame.png)?;
-        *slot = Some(frame.digest);
+        *slot = Some(frame.digest.clone());
         Ok(())
     }
 
@@ -122,8 +182,15 @@ impl Sequence<'_> {
         if self.hashes.iter().any(Option::is_none) {
             return Err(io::Error::other("incomplete sequence"));
         }
+        let mode = match (peer.is_some(), scene.pictures.is_some()) {
+            (true, _) => "host",
+            (false, true) => "compact",
+            (false, false) => "local",
+        };
         let report = json!({
-            "mode": if peer.is_some() { "host" } else { "local" },
+            "mode": mode,
+            "plannedPictures": scene.count(),
+            "groupedFrames": scene.frames - scene.count(),
             "workerFrames": peer.map_or(0, |p| p.accepted),
             "segmentSamples": peer.map_or(0, |p| p.samples),
             "workerPngBytes": peer.map_or(0, |p| p.bytes),
@@ -394,7 +461,7 @@ fn export(scene: &Scene, sequence: &mut Sequence<'_>, peer: &mut Peer<'_>) -> io
             match peer.poll(scene, next, end) {
                 Ok(Some(frame)) => {
                     end -= 1;
-                    sequence.write(end, frame)?;
+                    sequence.write_picture(scene, end, frame)?;
                     continue;
                 }
                 Ok(None) => {}
@@ -406,7 +473,7 @@ fn export(scene: &Scene, sequence: &mut Sequence<'_>, peer: &mut Peer<'_>) -> io
                 }
             }
         }
-        sequence.write(next, scene.render(next)?)?;
+        sequence.write_picture(scene, next, scene.render_picture(next)?)?;
         next += 1;
     }
     Ok(())
@@ -436,7 +503,10 @@ pub(super) fn run(cmd: &str, args: &Args) -> io::Result<Value> {
     let out = Path::new(args.opt("--out").ok_or_else(|| io::Error::other("missing --out"))?);
     let id = args.opt("--comp").and_then(|s| s.parse().ok()).ok_or_else(|| io::Error::other("expected numeric --comp"))?;
     let bundle = read_file(Path::new(project), MAX_PROJECT)?;
-    let scene = Scene::open(&bundle, ItemId(id))?;
+    let mut scene = Scene::open(&bundle, ItemId(id))?;
+    if cmd == "farm-compact" {
+        scene.compact();
+    }
     fs::create_dir(out)?;
     let mut sequence = Sequence { out, hashes: vec![None; scene.frames] };
     if let Some(dir) = args.pos.first() {
@@ -444,12 +514,12 @@ pub(super) fn run(cmd: &str, args: &Args) -> io::Result<Value> {
         let start = Instant::now();
         let first = scene.render(0).inspect_err(|_| job.stop())?;
         let mut peer = Peer::new(job, first.digest.clone(), start.elapsed().as_micros());
-        sequence.write(0, first)?;
+        sequence.write_picture(&scene, 0, first)?;
         export(&scene, &mut sequence, &mut peer)?;
         sequence.finish(&scene, started, Some(&peer))
     } else {
-        for index in 0..scene.frames {
-            sequence.write(index, scene.render(index)?)?;
+        for ordinal in 0..scene.count() {
+            sequence.write_picture(&scene, ordinal, scene.render_picture(ordinal)?)?;
         }
         sequence.finish(&scene, started, None)
     }
@@ -461,6 +531,12 @@ mod tests {
     use effectcraft_engine::project::{Comp, Solid, build};
 
     use super::*;
+
+    #[test]
+    fn unknown_pictures_stay_unique_between_returning_poses() {
+        let groups = group_pictures([Some(4), None, None, Some(8), Some(4), Some(8), Some(8)].into_iter());
+        assert_eq!(groups, [vec![0, 4], vec![1], vec![2], vec![3, 5, 6]]);
+    }
 
     #[test]
     fn leases_cannot_cross_jobs_or_outlive_their_deadlines() -> io::Result<()> {
@@ -511,7 +587,7 @@ mod tests {
         assert!(!share.join(format!("data-{}", end - 1)).try_exists()?);
         fs::write(share.join(format!("data-{}", end - 3)), b"truncated")?;
         let mut sequence = Sequence { out: &root, hashes: vec![None; end] };
-        sequence.write(0, first)?;
+        sequence.write_picture(&scene, 0, first)?;
         export(&scene, &mut sequence, &mut peer)?;
         assert!(peer.accepted > 0 && peer.fallback.is_some() && worker.stopped()?);
         assert_ne!(sequence.hashes.first(), sequence.hashes.last());

@@ -129,6 +129,7 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
   render-frame [--comp C] [--time S | --frame N] [--max-side PX | --scale K] [--out F.png] [--transparent]
   farm-host NEW_JOB_DIR F.ecproj --comp ID --out NEW_DIR   copy the whole project to a private LAN share
   farm-worker JOB_DIR DIGEST   join one trusted farm-host job using its out-of-band digest
+  farm-compact F.ecproj --comp ID --out NEW_DIR   render equivalent pictures once on this machine
   farm-local F.ecproj --comp ID --out NEW_DIR   serial CPU RGBA8 PNG sequence for generated scenes
   render [--comp C] --out FILE [--format F] [--start S] [--end S] [--work-area] [--fps N]
          [--resolution full|half|third|quarter|K] [--quality best|draft] [--channels rgb|rgba]
@@ -808,7 +809,7 @@ fn run(cmd: &str, args: &Args, json_out: bool) -> Result<(), Failure> {
     template::validate(cmd, args)?;
     deadline::validate(cmd, args)?;
     match cmd {
-        "farm-local" | "farm-host" | "farm-worker" => {
+        "farm-local" | "farm-compact" | "farm-host" | "farm-worker" => {
             let report = farm::run(cmd, args).map_err(|e| Failure::Error(e.to_string()))?;
             emit(&report, json_out);
         }
