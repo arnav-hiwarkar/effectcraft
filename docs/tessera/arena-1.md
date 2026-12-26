@@ -1,5 +1,8 @@
 # Arena 1 • advisory priors at submission
 
+For the later software codec consumer and stock AV1 input reuse, see
+[HEVC search and held input advice](hint-oracle.md).
+
 ## Hypothesis and finding before implementation
 
 On base `0b0298e95`, a display-indexed solid prior could help an encoder
