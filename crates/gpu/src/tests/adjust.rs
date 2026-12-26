@@ -72,6 +72,59 @@ fn mixed_adjustment_chains_fall_back_per_effect() {
     }
 }
 
+#[test]
+fn clipped_adjustment_rows_match_zero_padded_coverage_bitwise() {
+    let Some(gpu) = gpu() else { return };
+    let g = gpu.context();
+    let mut e = crate::context::Enc::new(g);
+    let canvas = g.upload_image(&crate::tests::pattern(2, 97, 61)).unwrap();
+    let adjusted = g.upload_image(&crate::tests::pattern(3, 97, 61)).unwrap();
+    // The 17-pixel row is padded to 32 pixels on the way to the buffer.
+    // Place it against the odd right and bottom edges, and in the interior.
+    let coverage = crate::tests::pattern(4, 17, 13);
+    let patch = g.upload_image(&coverage).unwrap();
+    for origin in [[80, 48], [16, 32]] {
+        let padded = coverage.crop(-i64::from(origin[0]), -i64::from(origin[1]), canvas.width, canvas.height);
+        let dense = g.upload_image(&padded).unwrap();
+        let reference = crate::ops::adjust_mix(&mut e, &canvas, &adjusted, (&dense, [0, 0]), 0.77);
+        let local = crate::ops::adjust_mix(&mut e, &canvas, &adjusted, (&patch, origin), 0.77);
+        let want = e.download(&reference).unwrap();
+        let got = e.download(&local).unwrap();
+        assert_eq!(want.data.len(), got.data.len());
+        for (i, (p, q)) in want.data.iter().zip(&got.data).enumerate() {
+            assert_eq!(p.map(f32::to_bits), q.map(f32::to_bits), "pixel {i}, origin {origin:?}");
+        }
+    }
+}
+
+#[test]
+fn small_adjustment_mattes_keep_blur_context_at_the_frame_edge() {
+    use crate::tests::v3;
+    use effectcraft_color::BlendMode;
+
+    for (kind, mode) in [
+        (MatteKind::Alpha, BlendMode::Normal),
+        (MatteKind::AlphaInverted, BlendMode::Screen),
+        (MatteKind::Luma, BlendMode::Screen),
+        (MatteKind::LumaInverted, BlendMode::Normal),
+    ] {
+        let mut s = Scene::new(BitDepth::Bpc32);
+        let bg = s.footage(97, 61);
+        s.push(bg);
+        let mut mask = s.solid([0.3, 0.7, 0.15], 9, 11);
+        mask.switches.video = false;
+        set(&mut mask, "transform/position", v3(82.5, 43.5));
+        let mut adj = s.solid([1.0; 3], 18, 16);
+        adj.switches.adjustment = true;
+        adj.track_matte = Some(TrackMatte { layer: s.push(mask), kind });
+        adj.blend_mode = mode;
+        set(&mut adj, "transform/position", v3(89.0, 49.0));
+        s.effect(&mut adj, "ec.blur.gaussian", &[("blurriness", n(4.0))]);
+        s.push(adj);
+        check(&format!("clipped adjustment {kind:?} {mode:?}"), compare_at(&s, opts(), Tick::ZERO), 0.0);
+    }
+}
+
 /// A track matte limits where the adjustment shows, as on the CPU (#1201).
 #[test]
 fn track_mattes_limit_gpu_adjustments_like_the_cpu() {

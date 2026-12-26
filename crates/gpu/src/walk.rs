@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use effectcraft_color::BlendMode;
 use effectcraft_effects::Buf;
-use effectcraft_project::{ItemId, Layer, LayerSource, Quality};
+use effectcraft_project::{ItemId, Layer, LayerSource, MatteKind, Quality};
 use effectcraft_raster::Image;
 use effectcraft_render::{EvalCtx, Renderer, styles};
 use effectcraft_time::Tick;
@@ -539,26 +539,7 @@ fn composite_src(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, shape:
     // Plan before acquiring the mask so dense bodies can release their
     // input first. Evaluate a stateful placement only once on either path.
     if let Some(body) = ops::Isolation::new((canvas.width, canvas.height), &src, &at, 1.0) {
-        let (iso, origin) = match track {
-            None => body.local(e),
-            Some((m, kind)) => match MatteSource::prepare(e, r, ctx, m)? {
-                Some(mask) => match mask.crop((canvas.width, canvas.height)) {
-                    Some(crop) => body.masked(e, canvas, crop, kind),
-                    None => {
-                        let (img, origin) = body.local(e);
-                        let full = mask.full(e, (canvas.width, canvas.height));
-                        ops::matte_at(e, (&img, origin), (&full, [0, 0]), kind)
-                    }
-                },
-                None => {
-                    // Missing coverage is black before inversion. Keep the
-                    // multiply for zero-alpha colour and nonfinite values.
-                    let (img, origin) = body.local(e);
-                    let black = e.zeros(1, 1);
-                    ops::matte_at(e, (&img, origin), (&black, origin), kind)
-                }
-            },
-        };
+        let (iso, origin) = isolated_window(e, r, ctx, canvas, body, track)?;
         let blend = (layer.blend_mode, layer.preserve_transparency);
         *canvas = ops::blend_at(e, canvas, (&iso, origin), blend, opacity, layer.id.0 as u32, levels);
         return Some(());
@@ -567,6 +548,33 @@ fn composite_src(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, shape:
     let iso = place_uploaded(e, &clear, &src, &at, BlendMode::Normal, 1.0, None);
     drop(src);
     composite_iso(e, r, ctx, layer, iso, canvas, opacity)
+}
+
+/// A cropped body and optional 2D matte, shared by layers and adjustment
+/// coverage. The returned origin belongs to the product, not either input.
+fn isolated_window(
+    e: &mut Enc,
+    r: &Renderer,
+    ctx: &EvalCtx,
+    canvas: &GpuImage,
+    body: ops::Isolation<'_>,
+    track: Option<(&Layer, MatteKind)>,
+) -> Option<(GpuImage, [u32; 2])> {
+    let Some((m, kind)) = track else { return Some(body.local(e)) };
+    let size = (canvas.width, canvas.height);
+    let Some(mask) = MatteSource::prepare(e, r, ctx, m)? else {
+        // Missing coverage is black before inversion. Keep the multiply
+        // for zero-alpha colour and nonfinite values.
+        let (img, origin) = body.local(e);
+        let black = e.zeros(1, 1);
+        return Some(ops::matte_at(e, (&img, origin), (&black, origin), kind));
+    };
+    if let Some(crop) = mask.crop(size) {
+        return Some(body.masked(e, canvas, crop, kind));
+    }
+    let (img, origin) = body.local(e);
+    let full = mask.full(e, size);
+    Some(ops::matte_at(e, (&img, origin), (&full, [0, 0]), kind))
 }
 
 /// A 2D precomp layer, its nested comp rendered resident on the GPU (`walk::render` one level
@@ -620,8 +628,7 @@ fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canv
     let opacity = r.layer_opacity(ctx, layer);
     let Some(foot) = r.adjustment_footprint(ctx, layer) else { return Some(()) };
     let (w, h) = (canvas.width, canvas.height);
-    let matte = place(e, r, ctx, layer, &foot, &e.zeros(w, h), BlendMode::Normal, 1.0, None)?;
-    let matte = track_matte(e, r, ctx, layer, matte, None)?;
+    let (matte, origin) = adjustment_matte(e, r, ctx, layer, &foot, canvas)?;
     let pipe = r.pipe();
     // Effects run in the working space, not the linear blending space.
     let below = match pipe.from_blend() {
@@ -642,10 +649,10 @@ fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canv
         adjusted = ops::convert(e, &adjusted, &c);
     }
     *canvas = if layer.blend_mode == BlendMode::Normal {
-        ops::adjust_mix(e, canvas, &adjusted, &matte, opacity)
+        ops::adjust_mix(e, canvas, &adjusted, (&matte, origin), opacity)
     } else {
         // The adjusted comp is a layer in that mode over the comp below (#2618).
-        let iso = ops::matte(e, &adjusted, &matte, effectcraft_project::MatteKind::Alpha);
+        let (iso, _) = ops::matte_at(e, (&adjusted, [0, 0]), (&matte, origin), MatteKind::Alpha);
         ops::blend_full(e, canvas, &iso, layer.blend_mode, opacity, layer.id.0 as u32, None)
     };
     Some(())
@@ -812,25 +819,29 @@ fn average_samples(e: &mut Enc, backdrop: &GpuImage, samples: usize, draw: impl 
     acc
 }
 
-/// Draw a processed layer buffer onto `target` (transform, motion blur sub-samples), quantising
-/// the result to `levels` when set.
-#[allow(clippy::too_many_arguments)]
-fn place(
+/// Only the coverage is local. Neighbourhood effects must still see the
+/// entire backdrop, even when only a few adjusted pixels will be visible.
+fn adjustment_matte(
     e: &mut Enc,
     r: &Renderer,
     ctx: &EvalCtx,
     layer: &Layer,
     buf: &Arc<Buf>,
-    target: &GpuImage,
-    mode: BlendMode,
-    opacity: f32,
-    levels: Option<f32>,
-) -> Option<GpuImage> {
-    if buf.img.is_empty() || opacity <= 0.0 {
-        return Some(target.clone());
-    }
-    let src = e.g.upload_buf(buf)?;
-    Some(place_uploaded(e, target, &src, &r.placement(ctx, layer, buf), mode, opacity, levels))
+    canvas: &GpuImage,
+) -> Option<(GpuImage, [u32; 2])> {
+    let size = (canvas.width, canvas.height);
+    let image = if buf.img.is_empty() {
+        e.zeros(size.0, size.1)
+    } else {
+        let src = e.g.upload_buf(buf)?;
+        let at = r.placement(ctx, layer, buf);
+        if let Some(body) = ops::Isolation::new(size, &src, &at, 1.0) {
+            return isolated_window(e, r, ctx, canvas, body, r.track_matte(ctx, layer));
+        }
+        let clear = e.zeros(size.0, size.1);
+        place_uploaded(e, &clear, &src, &at, BlendMode::Normal, 1.0, None)
+    };
+    Some((track_matte(e, r, ctx, layer, image, None)?, [0, 0]))
 }
 
 pub(crate) fn place_uploaded(
