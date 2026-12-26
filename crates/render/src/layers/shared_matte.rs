@@ -29,18 +29,20 @@ struct Entry {
     source: Weak<Buf>,
     size: (u32, u32),
     clip: Option<color::PxRect>,
+    window: Option<color::PxRect>,
     placement: Placement,
     opacity: f32,
     landing: Landing,
 }
 
 impl Entry {
-    fn matches(&self, buf: &Arc<Buf>, size: (u32, u32), clip: Option<color::PxRect>, pl: &Placement, opacity: f32) -> bool {
+    fn matches(&self, buf: &Arc<Buf>, size: (u32, u32), clip: Option<color::PxRect>, window: Option<color::PxRect>, pl: &Placement, opacity: f32) -> bool {
         let old = &self.placement;
         let bits = |m: &Mat3| m.0.map(|row| row.map(f64::to_bits));
         self.source.ptr_eq(&Arc::downgrade(buf))
             && self.size == size
             && self.clip == clip
+            && self.window == window
             && self.opacity.to_bits() == opacity.to_bits()
             && old.sampling == pl.sampling
             && old.seed == pl.seed
@@ -51,19 +53,28 @@ impl Entry {
 impl Renderer<'_> {
     /// Always resolve the source (including read tracking), opacity and every
     /// transform first. Only the warp depends solely on these evaluated inputs.
-    /// Keep its complete landing, before any consumer's intersection or inversion.
-    pub(crate) fn placed_matte(&self, ctx: &EvalCtx, id: LayerId, size: (u32, u32), buf: &Arc<Buf>, pl: Placement, opacity: f32) -> Landing {
+    /// Key the receiver's window separately from the renderer clip. A declined
+    /// isolation uses just the renderer clip. Alpha or luma is applied later.
+    pub(crate) fn placed_matte(
+        &self,
+        ctx: &EvalCtx,
+        (id, buf): (LayerId, &Arc<Buf>),
+        size: (u32, u32),
+        pl: Placement,
+        opacity: f32,
+        window: Option<color::PxRect>,
+    ) -> Landing {
         let slot = self
             .lookup_for(ctx)
             .filter(|_| self.cache.is_some() && pl.matrices.len() > 1)
             .map(|lookup| &lookup.matte)
             .filter(|s| s.accepts(ctx.comp, id));
         if let Some(saved) = slot.and_then(|s| s.entry.get())
-            && saved.matches(buf, size, self.clip, &pl, opacity)
+            && saved.matches(buf, size, self.clip, window, &pl, opacity)
         {
             return saved.landing.clone();
         }
-        let landing = if let Some((img, x, y)) = self.isolated_crop(size, &pl, buf, opacity) {
+        let landing = if let Some((img, x, y)) = self.isolated_crop(size, &pl, buf, opacity, window) {
             (Arc::new(img), x, y, None)
         } else {
             let mut img = Image::new(size.0, size.1);
@@ -81,6 +92,7 @@ impl Renderer<'_> {
                 source: Arc::downgrade(buf),
                 size,
                 clip: self.clip,
+                window,
                 placement: pl,
                 opacity,
                 landing: landing.clone(),
