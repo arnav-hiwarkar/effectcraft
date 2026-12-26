@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Picture, Provider, Request, ring::Slots};
+use crate::{I420, Picture, Provider, ring::Slots};
 use std::cell::Cell;
 use std::collections::HashSet;
 
@@ -7,7 +7,7 @@ fn request(frames: u32) -> Request {
     Request { provider: Provider::AomAv1Realtime8, width: 64, height: 64, fps_num: 30_000, fps_den: 1001, frames, target_kbps: 1000, keyint: 60, threads: 1 }
 }
 
-fn packet(index: u32, started: u32) -> Event {
+fn packet(index: u32, started: u32) -> Event<I420> {
     let picture = if index == 0 { Picture::Av1ShownKey } else { Picture::Av1ShownInter };
     Event::Packet(Packet { index, grid_pts: u64::from(index) * 1001, picture, bytes: vec![1] }, started)
 }
@@ -173,16 +173,64 @@ fn only_clean_master_synthesis_supplies_a_reopenable_private_table() -> io::Resu
 }
 
 #[test]
+fn shared_writer_uses_original_planes_even_on_short_writes_and_rejects_invalid_views_before_credit() -> io::Result<()> {
+    use std::sync::Arc;
+
+    struct Shared(Arc<I420>);
+    impl InputPicture for Shared {
+        fn view(&self) -> io::Result<crate::InputView<'_>> {
+            self.0.view()
+        }
+    }
+
+    struct Short<'a> {
+        original: [&'a [u8]; 3],
+        plane: usize,
+        offset: usize,
+        output: Vec<u8>,
+    }
+    impl Write for Short<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let remaining = &self.original[self.plane][self.offset..];
+            assert!(std::ptr::eq(bytes, remaining));
+            let count = bytes.len().min(73);
+            self.output.extend_from_slice(&bytes[..count]);
+            self.offset += count;
+            if self.offset == self.original[self.plane].len() {
+                self.plane += 1;
+                self.offset = 0;
+            }
+            Ok(count)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let r = request(2);
+    let frame = Arc::new(I420 { pts: 1001, y: vec![41; 4096], u: vec![88; 1024], v: vec![210; 1024] });
+    let mut sink = Short { original: frame.view()?.planes, plane: 0, offset: 0, output: Vec::new() };
+    let started = AtomicU32::new(0);
+    let picture = Shared(Arc::clone(&frame));
+    assert!(write_picture(&mut sink, &picture, r, 0, &started).is_err());
+    let short = Shared(Arc::new(I420 { pts: 1001, y: vec![41; 4096], u: vec![88; 1024], v: vec![210; 1023] }));
+    assert!(write_picture(&mut sink, &short, r, 1, &started).is_err());
+    assert_eq!(started.load(Ordering::Relaxed), 0);
+    assert!(sink.output.is_empty());
+    write_picture(&mut sink, &picture, r, 1, &started)?;
+    assert_eq!(started.load(Ordering::Relaxed), 1);
+    assert_eq!(sink.output, sink.original.concat());
+    Ok(())
+}
+
+#[test]
 fn shared_picture_survives_short_writes_and_returns_only_after_chroma() -> io::Result<()> {
     use std::sync::Arc;
 
     struct Shared(Arc<I420>);
-    impl PipeFrame for Shared {
-        fn pts(&self) -> u64 {
-            self.0.pts
-        }
-        fn planes(&self) -> io::Result<[&[u8]; 3]> {
-            self.0.planes()
+    impl InputPicture for Shared {
+        fn view(&self) -> io::Result<crate::InputView<'_>> {
+            self.0.view()
         }
     }
 
@@ -210,7 +258,7 @@ fn shared_picture_survives_short_writes_and_returns_only_after_chroma() -> io::R
     drop(send);
     let mut sink = Short { bytes: Vec::new(), done: &done };
     assert!(matches!(write_frames(&mut sink, frames, &events, &started, request(1))?, Event::InputClosed));
-    assert_eq!(sink.bytes, original.planes()?.concat());
+    assert_eq!(sink.bytes, original.view()?.planes.concat());
     let Event::Written(Shared(returned)) = done.try_recv().unwrap()? else { panic!("missing writer credit") };
     assert!(Arc::ptr_eq(&original, &returned));
     Ok(())

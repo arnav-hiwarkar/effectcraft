@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::{DrainReceipt, I420, Packet, PipeFrame, Request, checked_planes, packets};
+use crate::{DrainReceipt, InputPicture, Packet, Request, packets};
 
 mod grain;
 
@@ -49,7 +49,7 @@ fn poll(start: Instant, cancel: &AtomicBool) -> io::Result<()> {
     Ok(())
 }
 
-enum Event<F = I420> {
+enum Event<F> {
     Written(F),
     InputClosed,
     Packet(Packet, u32),
@@ -62,28 +62,35 @@ fn disconnected<T>(_: mpsc::SendError<T>) -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "encoder worker disconnected")
 }
 
-fn write_frames<F: PipeFrame>(
+fn write_picture(out: &mut impl Write, frame: &impl InputPicture, request: Request, index: u32, started: &AtomicU32) -> io::Result<()> {
+    // Validate the exact slices being written, even for an external owner.
+    let view = frame.view()?;
+    view.validate(request, index)?;
+    // A packet may arrive before write_all returns. A frame still being
+    // filled or parked in the channel never grants output credit.
+    started.fetch_add(1, Ordering::Release);
+    for plane in view.planes {
+        out.write_all(plane)?;
+    }
+    Ok(())
+}
+
+fn write_frames<F: InputPicture>(
     mut stdin: impl Write,
     frames: mpsc::Receiver<F>,
     events: &Events<F>,
     started: &AtomicU32,
     request: Request,
 ) -> io::Result<Event<F>> {
-    for frame in frames {
-        // Validate the actual borrowed slices here too, before granting
-        // output credit. The reader can see a packet before write_all ends.
-        let planes = checked_planes(&frame, request, started.load(Ordering::Relaxed))?;
-        started.fetch_add(1, Ordering::Release);
-        for plane in planes {
-            stdin.write_all(plane)?;
-        }
+    for (index, frame) in (0..).zip(frames) {
+        write_picture(&mut stdin, &frame, request, index, started)?;
         events.send(Ok(Event::Written(frame))).map_err(disconnected)?;
     }
     drop(stdin);
     Ok(Event::InputClosed)
 }
 
-pub(super) fn stream<F: PipeFrame>(
+pub(super) fn stream<F: InputPicture>(
     binary: &File,
     receipt: &mut DrainReceipt,
     cancel: &AtomicBool,
@@ -141,7 +148,7 @@ pub(super) fn stream<F: PipeFrame>(
     })
 }
 
-fn pump<F: PipeFrame>(
+fn pump<F: InputPicture>(
     input: SyncSender<F>,
     mut receive: impl FnMut() -> io::Result<Event<F>>,
     receipt: &mut DrainReceipt,
@@ -167,7 +174,7 @@ fn pump<F: PipeFrame>(
         {
             fill(sent, &mut frame)?;
             check_cancel(cancel)?;
-            checked_planes(&frame, request, sent)?;
+            frame.view()?.validate(request, sent)?;
             prepared = Some(frame);
         }
 

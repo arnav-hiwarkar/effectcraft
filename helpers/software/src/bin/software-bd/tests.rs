@@ -270,3 +270,17 @@ fn held_proxy_sweeps_use_quality_targets_and_require_shared_delivery_coverage() 
     let row = format!("{}\t{}\tdemo\t{}\tkvazaar-holds\tverified\t8000\t400\t30\t31\t32\t1\t2\t3\t4\t5", run.head, run.manifest, "c".repeat(64));
     assert!(Corpus::new(&run).add(&run, &row).is_err());
 }
+
+#[test]
+fn screen_comparisons_require_the_same_targets_and_the_actual_recipe() {
+    for helper in ["kvazaar-screen", "kvazaar-screen-loop"] {
+        let args = [helper.into(), "a".repeat(40), "b".repeat(64)];
+        let run = Run::parse(&args).unwrap();
+        let mut corpus = experiment(helper, true);
+        let row = format!("{}\t{}\tdemo\t{}\tkvazaar\tverified\t8000\t400\t30\t31\t32\t1\t2\t3\t4\t5", run.head, run.manifest, "0".repeat(64));
+        assert!(corpus.add(&run, &row).is_err());
+        assert_eq!(evaluate(corpus.clone(), run.mode), Verdict::Pass);
+        corpus.scenes.get_mut("cards4k").unwrap().candidate[2].target += 1;
+        assert_eq!(evaluate(corpus, run.mode), Verdict::Hold);
+    }
+}

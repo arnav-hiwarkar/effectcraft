@@ -1,14 +1,29 @@
 //! A retained planar slot is useful only while we can prove what it contains.
-//! Repeat detection uses weak identities. A pipe submission independently
-//! keeps the exact packed allocation alive through its last write.
+//! Retained slots use weak identities. An in-flight pipe write instead
+//! owns the immutable source until the writer gives back its credit.
 
 use super::{Arc, Frame420, Pixels, Weak};
 
-/// A tight, immutable 8-bit planar picture. Only the packed CPU variants
-/// can cross a writer thread boundary. No renderer or device lease escapes.
+/// A packed, immutable I420 picture for an asynchronous software encoder.
+/// Only the exporter can construct one. It never retains a GPU mapping.
+#[derive(Clone)]
 pub struct SharedI420(Arc<Pixels>);
 
 impl SharedI420 {
+    pub(super) fn new(pixels: &Arc<Pixels>, width: u32, height: u32) -> Option<Self> {
+        let planes = Self::packed(pixels)?;
+        // An oversized recycled allocation must not exceed the staging
+        // budget when it outlives the producer.
+        if !width.is_multiple_of(2)
+            || !height.is_multiple_of(2)
+            || !planes.fits(width, height)
+            || [&planes.y, &planes.u, &planes.v].iter().any(|p| p.capacity() != p.len())
+        {
+            return None;
+        }
+        Some(Self(Arc::clone(pixels)))
+    }
+
     fn packed(pixels: &Pixels) -> Option<&effectcraft_raster::yuv::Planes<u8>> {
         let frame = match pixels {
             Pixels::Yuv420(_, frame) => frame,
@@ -19,16 +34,7 @@ impl SharedI420 {
         Some(planes)
     }
 
-    pub(super) fn new(pixels: &Arc<Pixels>, width: u32, height: u32) -> Option<Self> {
-        let p = Self::packed(pixels)?;
-        // A small crop must not pin a larger recycled allocation outside
-        // the original pipe slot budget. Use the copy path in that case.
-        if !p.fits(width, height) || [&p.y, &p.u, &p.v].iter().any(|v| v.capacity() != v.len()) {
-            return None;
-        }
-        Some(Self(Arc::clone(pixels)))
-    }
-
+    /// Y, U and V in display row order, with no row padding.
     pub fn planes(&self) -> Option<[&[u8]; 3]> {
         let p = Self::packed(&self.0)?;
         Some([&p.y, &p.u, &p.v])
@@ -61,12 +67,75 @@ impl Identity {
 #[derive(Default)]
 pub(super) struct Pair([Option<(u64, Identity)>; 2]);
 
+pub(super) struct Patch<'a> {
+    pub source: u64,
+    pub planes: [(usize, &'a [u8]); 3],
+    pub saved: u64,
+}
+
+fn packed(pixels: &Pixels) -> Option<&Frame420> {
+    match pixels {
+        Pixels::Yuv420(_, frame) => Some(frame),
+        Pixels::Held420(frame) => Some(frame.as_ref()),
+        _ => None,
+    }
+}
+
+// Bound the number of writes even for highly fragmented edits. Dense motion
+// with both ends changed costs just two block comparisons per large plane.
+fn middle<'a>(old: &[u8], new: &'a [u8]) -> (usize, &'a [u8]) {
+    const BLOCK: usize = 4096;
+    let mut start = 0;
+    let mut end = new.len();
+    while start < end {
+        let next = (start + BLOCK).min(end);
+        if old[start..next] != new[start..next] {
+            break;
+        }
+        start = next;
+    }
+    while end - start > BLOCK && old[end - BLOCK..end] == new[end - BLOCK..end] {
+        end -= BLOCK;
+    }
+    (start, &new[start..end])
+}
+
 impl Pair {
-    pub(super) fn source(&self, input: &Identity, index: u64) -> Option<u64> {
+    fn occupant(&self, index: u64) -> Option<(u64, &Identity)> {
         let (source, prior) = self.0[(index % 2) as usize].as_ref()?;
-        // Unshared or unsupported inputs can overwrite a slot without
-        // recording an identity. Require the immediately preceding generation.
-        (*source == index.checked_sub(2)? && prior.same(input)).then_some(*source)
+        // Unshared submissions may have overwritten a slot without recording
+        // an identity. Never compare against an earlier rotation.
+        (*source == index.checked_sub(2)?).then_some((*source, prior))
+    }
+
+    pub(super) fn source(&self, input: &Identity, index: u64) -> Option<u64> {
+        let (source, prior) = self.occupant(index)?;
+        prior.same(input).then_some(source)
+    }
+
+    // Return only slices of the new picture. An old lease is never kept
+    // alive across a blocking wait for the helper's slot or packet credit.
+    pub(super) fn patch<'a>(&self, pixels: &'a Pixels, index: u64, w: u32, h: u32) -> Option<Patch<'a>> {
+        let (source, prior) = self.occupant(index)?;
+        let (old_pixels, old_frame);
+        let old = match prior {
+            Identity::Packed(p) => {
+                old_pixels = p.upgrade()?;
+                packed(&old_pixels)?
+            }
+            Identity::Held(p) => {
+                old_frame = p.upgrade()?;
+                old_frame.as_ref()
+            }
+        };
+        let new = packed(pixels)?;
+        if (w | h) & 1 != 0 || !old.fits(w, h) || !new.fits(w, h) {
+            return None;
+        }
+        let (Frame420::Bits8(a), Frame420::Bits8(b)) = (old, new) else { return None };
+        let planes = [middle(&a.y, &b.y), middle(&a.u, &b.u), middle(&a.v, &b.v)];
+        let saved = b.y.len() + b.u.len() + b.v.len() - planes.iter().map(|(_, bytes)| bytes.len()).sum::<usize>();
+        (saved > 0).then_some(Patch { source, planes, saved: saved as u64 })
     }
 
     pub(super) fn record(&mut self, input: Identity, index: u64) {
@@ -80,19 +149,101 @@ mod tests {
     use effectcraft_raster::yuv::{Planes, Yuv420};
 
     #[test]
-    fn lending_keeps_the_original_planes_alive_and_isolates_later_mutations() {
-        let mut frame = Arc::new(Frame420::Bits8(Planes { y: vec![16; 4], u: vec![81], v: vec![152] }));
-        let picture = Arc::new(Pixels::Held420(Arc::clone(&frame)));
-        let lease = SharedI420::new(&picture, 2, 2).unwrap();
-        let Frame420::Bits8(original) = frame.as_ref() else { unreachable!() };
-        let [y, u, v] = lease.planes().unwrap();
-        assert_eq!([y.as_ptr(), u.as_ptr(), v.as_ptr()], [original.y.as_ptr(), original.u.as_ptr(), original.v.as_ptr()]);
-        let weak = Arc::downgrade(&picture);
-        drop(picture);
-        let Frame420::Bits8(changed) = Arc::make_mut(&mut frame) else { unreachable!() };
-        changed.v[0] ^= 1;
-        assert_ne!(lease.planes().unwrap()[2], changed.v.as_slice());
+    fn pending_pipe_write_keeps_exact_planes_when_the_producer_changes_its_last_chroma_sample() {
+        let mut frame = Arc::new(Frame420::Bits8(Planes { y: vec![32; 4096], u: vec![90; 1024], v: vec![150; 1024] }));
+        let original = Arc::downgrade(&frame);
+        let held = Arc::new(Pixels::Held420(Arc::clone(&frame)));
+        let lease = SharedI420::new(&held, 64, 64).unwrap();
+        let Frame420::Bits8(planes) = frame.as_ref() else { unreachable!() };
+        for (actual, expected) in lease.planes().unwrap().into_iter().zip([&planes.y, &planes.u, &planes.v]) {
+            assert!(std::ptr::eq(actual, expected.as_slice()));
+        }
+        drop(held);
+        let Frame420::Bits8(now) = Arc::make_mut(&mut frame) else { unreachable!() };
+        now.v[1023] += 1;
+        assert_ne!(lease.planes().unwrap()[2][1023], now.v[1023]);
+        assert!(original.upgrade().is_some());
         drop(lease);
+        assert!(original.upgrade().is_none());
+    }
+
+    #[test]
+    fn pipe_requires_tight_eight_bit_input_inside_the_slot_budget() {
+        let lease = |frame| SharedI420::new(&Arc::new(Pixels::Yuv420(Yuv420::default(), frame)), 64, 64);
+        let mut planes = Planes { y: vec![32; 4096], u: vec![90; 1024], v: vec![150; 1024] };
+        assert!(lease(Frame420::Bits8(planes.clone())).is_some());
+        planes.u.pop();
+        assert!(lease(Frame420::Bits8(planes.clone())).is_none());
+        planes.u.push(90);
+        planes.v.reserve(1);
+        assert!(lease(Frame420::Bits8(planes)).is_none());
+        assert!(lease(Frame420::Bits10(Planes { y: vec![128; 4096], u: vec![360; 1024], v: vec![600; 1024] })).is_none());
+        assert!(SharedI420::new(&Arc::new(Pixels::Rgba(vec![0; 16384])), 64, 64).is_none());
+    }
+
+    #[test]
+    fn sparse_planes_reconstruct_disjoint_edits_and_release_the_old_picture() {
+        let n = 258 * 130;
+        let base = Planes { y: vec![32; n], u: vec![120; n / 4], v: vec![130; n / 4] };
+        let old = Arc::new(Pixels::Yuv420(Yuv420::default(), Frame420::Bits8(base.clone())));
+        let mut pair = Pair::default();
+        pair.record(Identity::new(&old).unwrap(), 1);
+        let mut expected = base.clone();
+        expected.y[n / 3] += 1;
+        expected.y[n / 2] -= 1;
+        expected.v[n / 4 - 1] += 1;
+        let new = Pixels::Held420(Arc::new(Frame420::Bits8(expected.clone())));
+        assert!(pair.patch(&new, 5, 258, 130).is_none());
+        assert!(pair.patch(&new, 3, 256, 130).is_none());
+        let patch = pair.patch(&new, 3, 258, 130).unwrap();
+        assert_eq!(patch.source, 1);
+        assert!(patch.planes[1].1.is_empty());
+        drop(old);
+        assert!(pair.patch(&new, 3, 258, 130).is_none());
+        let mut got = base;
+        let mut sent = 0;
+        for (plane, (offset, bytes)) in [&mut got.y, &mut got.u, &mut got.v].into_iter().zip(patch.planes) {
+            plane[offset..offset + bytes.len()].copy_from_slice(bytes);
+            sent += bytes.len();
+        }
+        assert_eq!(patch.saved + sent as u64, (n * 3 / 2) as u64);
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn changed_allocation_needs_byte_evidence_for_every_omitted_span() {
+        let picture = |value| {
+            let p = Planes { y: vec![value; 4096], u: vec![value; 1024], v: vec![value; 1024] };
+            Arc::new(Pixels::Held420(Arc::new(Frame420::Bits8(p))))
+        };
+        let mut pair = Pair::default();
+        let old = picture(42);
+        pair.record(Identity::new(&old).unwrap(), 0);
+        assert!(pair.patch(&picture(43), 2, 64, 64).is_none());
+        let equal = picture(42);
+        assert!(pair.source(&Identity::new(&equal).unwrap(), 2).is_none());
+        let patch = pair.patch(&equal, 2, 64, 64).unwrap();
+        assert!(patch.planes.iter().all(|(_, bytes)| bytes.is_empty()));
+    }
+
+    #[test]
+    fn overlapping_submissions_keep_the_packed_owner_until_both_writes_finish() {
+        // Two concurrent submissions may refer to the very same packed
+        // picture. Returning the first credit must not release the second.
+        let frame = Frame420::Bits8(Planes { y: vec![16; 4], u: vec![81], v: vec![152] });
+        let picture = Arc::new(Pixels::Yuv420(Yuv420::default(), frame));
+        let first = SharedI420::new(&picture, 2, 2).unwrap();
+        let next = SharedI420::new(&picture, 2, 2).unwrap();
+        let weak = Arc::downgrade(&picture);
+        let original = first.planes().unwrap();
+        for (a, b) in original.into_iter().zip(next.planes().unwrap()) {
+            assert!(std::ptr::eq(a, b));
+        }
+        drop(picture);
+        drop(first);
+        assert!(weak.upgrade().is_some());
+        assert_eq!(next.planes().unwrap()[2], &[152]);
+        drop(next);
         assert!(weak.upgrade().is_none());
     }
 
@@ -103,6 +254,8 @@ mod tests {
         let valid = packed(Frame420::Bits8(p.clone()));
         assert!(SharedI420::new(&valid, 2, 2).is_some());
         assert!(SharedI420::new(&valid, 4, 2).is_none());
+        let odd = packed(Frame420::Bits8(Planes { y: vec![16; 6], u: vec![81; 2], v: vec![152; 2] }));
+        assert!(SharedI420::new(&odd, 3, 2).is_none());
         p.v.reserve(256);
         assert!(SharedI420::new(&packed(Frame420::Bits8(p)), 2, 2).is_none());
         let deep = packed(Frame420::Bits10(Planes { y: vec![64; 4], u: vec![324], v: vec![608] }));

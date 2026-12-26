@@ -136,28 +136,31 @@ impl Selection {
 // encoder, which can serve concurrent exports with different compositions.
 pub(super) struct Movie<'a> {
     encoder: &'a VideoHelperEncoder,
-    scene: SceneHints,
+    scene: Scene,
+    graphics: bool,
 }
 
 impl<'a> Movie<'a> {
-    pub fn new(encoder: &'a VideoHelperEncoder, job: &ExportJob, nvenc: bool, _screen: bool) -> Self {
-        // Screen tuning excludes gradients and proxies. NVENC has its own
-        // motion/detail policy. A mixed adapter list needs both decisions.
-        let mut scene = SceneHints::default();
-        if let Some(comp) = job.project.comp(job.item.comp) {
-            if nvenc {
-                scene.nvenc = Scene::classify(job.project, comp, &job.item.settings);
-            }
-            #[cfg(target_os = "linux")]
-            if _screen {
-                scene.graphics = software::graphics(comp, &job.item.settings);
-            }
-        }
-        Self { encoder, scene }
+    pub fn new(encoder: &'a VideoHelperEncoder, job: &ExportJob, _auto_screen: bool) -> Self {
+        // A libaom-only automatic recipe never needs the NVENC property walk.
+        let scene = if encoder.adapters.iter().any(|adapter| adapter.nvenc_auto) {
+            job.project.comp(job.item.comp).map_or(Scene::Unknown, |c| Scene::classify(job.project, c, &job.item.settings))
+        } else {
+            Scene::Unknown
+        };
+        #[cfg(target_os = "linux")]
+        let graphics = _auto_screen && job.project.comp(job.item.comp).is_some_and(|c| software::graphics(c, &job.item.settings));
+        #[cfg(not(target_os = "linux"))]
+        let graphics = false;
+        Self { encoder, scene, graphics }
     }
 }
 
 impl HardwareVideo for Movie<'_> {
+    fn accepts_odd_av1(&self) -> bool {
+        self.encoder.accepts_odd_av1()
+    }
+
     fn fallback_history(&self) -> bool {
         self.encoder.fallback_history()
     }
@@ -172,7 +175,7 @@ impl HardwareVideo for Movie<'_> {
         stop: Option<&'a AtomicBool>,
         one_picture: &dyn Fn(Duration) -> bool,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
-        self.encoder.open_scene(r, stop, self.scene, one_picture)
+        self.encoder.open_scene(r, stop, self.scene, self.graphics, one_picture)
     }
 }
 

@@ -37,6 +37,7 @@
 
 mod admission;
 pub mod cert;
+pub mod content;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod credits;
 mod deep;

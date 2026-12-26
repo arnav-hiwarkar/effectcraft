@@ -54,7 +54,7 @@ impl<'a> Run<'a> {
                 let baseline = match helper.as_str() {
                     "aom-av1" | "aom-av1-rt10" | "aom-av1-rt10-loop" | "aom-av1-good6" => "craft-av1",
                     name if screen_control(name).is_some() => "craft-av1",
-                    "kvazaar" => "craft-hevc",
+                    "kvazaar" | "kvazaar-screen" | "kvazaar-screen-loop" => "craft-hevc",
                     _ => return Err("expected a supported libaom or Kvazaar recipe"),
                 };
                 (Mode::Promotion, baseline, helper, head, manifest)
@@ -126,8 +126,9 @@ fn positive(s: &str) -> Result<u64, &'static str> {
 
 impl Corpus {
     fn new(run: &Run<'_>) -> Self {
-        let paired =
-            (run.mode == Mode::Promotion && run.baseline == "craft-av1") || matches!(run.mode, Mode::Intra | Mode::ScreenControl) || run.helper == "kvazaar-holds";
+        let paired = (run.mode == Mode::Promotion && run.baseline == "craft-av1")
+            || matches!(run.mode, Mode::Intra | Mode::ScreenControl)
+            || matches!(run.helper, "kvazaar-holds" | "kvazaar-screen" | "kvazaar-screen-loop");
         Self { paired, ..Self::default() }
     }
 
