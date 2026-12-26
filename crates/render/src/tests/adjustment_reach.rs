@@ -71,12 +71,7 @@ fn one_unsupported_step_invalidates_the_entire_adjustment_crop() {
     let (mut p, cid, comp) = setup();
     let mut base = solid(&mut p, &comp, [1.0; 3], 11, 7);
     base.switches.adjustment = true;
-    add_effect_200(&mut p, &mut base, "ec.blur.smart", &[]);
-    add_effect_200(&mut p, &mut base, "ec.channel.invert", &[]);
-    add_effect_200(&mut p, &mut base, "ec.blur.bilateral", &[]);
-    let renderer = Renderer::new(&p, &NoFootage, RenderOpts::default());
-    let ctx = renderer.ctx(cid, &comp, Tick::ZERO);
-    assert!(renderer.adjustment_reach(&ctx, &base).is_some());
+    let mut cases = Vec::new();
     for id in [
         "ec.blur.radial",
         "ec.blur.compound",
@@ -85,12 +80,32 @@ fn one_unsupported_step_invalidates_the_entire_adjustment_crop() {
         "ec.distort.displacementmap",
         "ec.distort.turbulentdisplace",
         "ec.time.timedisplacement",
-        "ec.blur.fastbox",
-        "ec.blur.gaussian",
-        "unknown.neighborhood",
+        "ec.noise.noise",
     ] {
+        for edge in [true, false] {
+            let mut layer = base.clone();
+            if edge {
+                add_effect_200(&mut p, &mut layer, "ec.blur.smart", &[]);
+            } else {
+                add_effect_200(&mut p, &mut layer, "ec.blur.gaussian", &[("blurriness", Value::Scalar(4.0))]);
+            }
+            add_effect_200(&mut p, &mut layer, id, &[]);
+            add_effect_200(&mut p, &mut layer, "ec.channel.invert", &[]);
+            cases.push((id, layer));
+        }
+    }
+    add_effect_200(&mut p, &mut base, "ec.blur.smart", &[]);
+    add_effect_200(&mut p, &mut base, "ec.channel.invert", &[]);
+    add_effect_200(&mut p, &mut base, "ec.blur.bilateral", &[]);
+    let renderer = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let ctx = renderer.ctx(cid, &comp, Tick::ZERO);
+    assert!(renderer.adjustment_reach(&ctx, &base).is_some());
+    for id in ["ec.blur.fastbox", "ec.blur.gaussian", "unknown.neighborhood"] {
         let mut layer = base.clone();
         layer.props.group_mut("effects/#2").unwrap().kind = effectcraft_project::GroupKind::Effect { effect: id.into() };
+        cases.push((id, layer));
+    }
+    for (id, mut layer) in cases {
         assert!(renderer.adjustment_reach(&ctx, &layer).is_none(), "{id}");
         layer.props.group_mut("effects/#2").unwrap().enabled = false;
         assert!(renderer.adjustment_reach(&ctx, &layer).is_some(), "disabled {id}");
