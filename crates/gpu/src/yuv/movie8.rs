@@ -183,8 +183,11 @@ mod tests {
                         // final five columns and four rows. Only VP9 repeats.
                         let repeat = matches!(to, MoviePack::Vp9Alpha(_));
                         let columns = |n: u32, limit: u32| u64::from(n.min(limit)) + u64::from(repeat && !n.is_multiple_of(2));
-                        let full = (u64::from(card) + u64::from(matte)) * columns(w, w) * columns(h, h);
-                        assert_eq!(input.composite.as_ref()?.loads, full + 4 * columns(w, 5) * columns(h, 4));
+                        let background = u64::from(card) * columns(w, w) * columns(h, h);
+                        // The 7x7 matte at (w-1, h-1) in these two odd
+                        // fixtures reaches the workgroup at (48, 0).
+                        let mask = if matte { columns(w - 48, w - 48) * columns(h, h) } else { 0 };
+                        assert_eq!(input.composite.as_ref()?.loads, background + mask + 4 * columns(w, 5) * columns(h, 4));
                         Some(input)
                     })
                     .unwrap()
