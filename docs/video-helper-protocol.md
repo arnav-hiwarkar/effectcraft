@@ -450,7 +450,8 @@ records a four-byte pattern only if it repeats through the last byte.
 A subsequent upload to that same free slot can skip a block only after
 proving it has the same pattern throughout. This covers interleaved
 ten-bit UV pairs as well as luma. Unknown blocks always get written.
-Adjacent writes coalesce. More than eight runs trigger a full write.
+Adjacent writes coalesce. To stay within eight writes the host bridges
+the shortest clean gaps and counts those bytes as written.
 Automatic mode requires at least 75% of the picture saved and forced
 scanning requires 25%. Otherwise use one full write. A planar overwrite or
 write failure clears that slot's record. A retained repeat leaves it

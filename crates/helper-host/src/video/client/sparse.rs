@@ -86,10 +86,8 @@ impl Slot {
             self.len = bytes.len();
         }
 
-        let mut runs = [(0, 0); MAX_RUNS];
+        let mut runs = [(0, 0); MAX_RUNS + 1];
         let mut count = 0usize;
-        let mut fragmented = false;
-        let mut dirty = 0;
         for (i, (block, old)) in bytes.chunks(BLOCK).zip(&mut self.patterns).enumerate() {
             let new = pattern(block);
             let unchanged = new.is_some() && *old == new;
@@ -99,20 +97,31 @@ impl Slot {
             }
             let start = i * BLOCK;
             let end = start + block.len();
-            dirty += block.len();
             if count > 0 && runs[count - 1].1 == start {
                 runs[count - 1].1 = end;
-            } else if count < MAX_RUNS {
-                runs[count] = (start, end);
-                count += 1;
-            } else {
-                // Too fragmented. Still learn every pattern for the next use.
-                fragmented = true;
+                continue;
+            }
+            runs[count] = (start, end);
+            count += 1;
+            if count > MAX_RUNS {
+                // The seven largest clean gaps save the most bytes for
+                // eight writes. Bridge the smallest gap, including its
+                // unchanged bytes in both the write and the receipt.
+                let mut join = 0;
+                for j in 1..MAX_RUNS {
+                    if runs[j + 1].0 - runs[j].1 < runs[join + 1].0 - runs[join].1 {
+                        join = j;
+                    }
+                }
+                runs[join].1 = runs[join + 1].1;
+                runs.copy_within(join + 2..count, join + 1);
+                count -= 1;
             }
         }
+        let mut dirty: usize = runs[..count].iter().map(|&(start, end)| end - start).sum();
         // Require a larger saving before splitting an ordinary export.
         let limit = if self.screen { bytes.len() / 4 } else { bytes.len() - bytes.len() / 4 };
-        if fragmented || dirty > limit {
+        if dirty > limit {
             runs[0] = (0, bytes.len());
             count = 1;
             dirty = bytes.len();
@@ -191,6 +200,27 @@ mod tests {
             upload(&mut slots[0], &mut files[0], &frame);
             assert!(upload(&mut slots[1], &mut files[1], &frame).1 < frame.len());
         }
+    }
+
+    #[test]
+    fn isolated_marks_bridge_only_the_smallest_gaps_and_charge_the_extra_bytes() {
+        let mut slots = Mode::Auto.slots(1);
+        let slot = &mut slots[0];
+        let mut frame = vec![16; 256 * BLOCK + 2];
+        let mut file = vec![0; frame.len()];
+        upload(slot, &mut file, &frame);
+        // Bridge one clean block near the start and two near the end.
+        // The last mark also exercises a partial, unprovable final block.
+        for block in [0, 2, 25, 50, 75, 100, 160, 200, 253, 256] {
+            frame[block * BLOCK] = 88;
+        }
+        let (writes, volume) = upload(slot, &mut file, &frame);
+        assert!(writes <= MAX_RUNS);
+        assert_eq!(volume, (9 + 1 + 2) * BLOCK + 2);
+        assert!(volume * 10 < frame.len());
+        // Replacing all marks must also restore the untouched gaps.
+        frame.fill(16);
+        assert_eq!(upload(slot, &mut file, &frame), (writes, volume));
     }
 
     #[test]
