@@ -84,7 +84,7 @@ fn patch(kernel: &MovieKernel, target: Target, [left, top, right, bottom]: [u32;
     let extent = Layout { w, h, ..l }.movie();
     let writes = match target {
         #[cfg(not(target_arch = "wasm32"))]
-        Target::Surface => extent.surface_bytes()?,
+        Target::Surface | Target::StagedSurface => extent.surface_bytes()?,
         _ => extent.size(),
     };
     let cells = u64::from(w.div_ceil(2)) * u64::from(h.div_ceil(2));

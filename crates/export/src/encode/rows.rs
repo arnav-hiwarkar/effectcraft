@@ -1,7 +1,7 @@
 //! Only for complete 8-bpc CPU canvases. Wait until the shape and input
 //! are known before drawing even one row or allocating the destination.
 use effectcraft_raster::whole;
-use effectcraft_raster::yuv::{Codes420, Frame420, Planes, yuv420_row_pair};
+use effectcraft_raster::yuv::{Codes420, Frame420, Planes, yuv420_row_pair, yuv420_row_pair_strided};
 use effectcraft_render::ByteRows;
 use rayon::prelude::*;
 
@@ -29,18 +29,17 @@ fn planar<T: Default + Copy + Send + Sync>(rows: &ByteRows<'_>, code: impl Fn(f3
     let (w, h) = rows.size();
     let w = w as usize;
     let n = w.checked_mul(h as usize)?;
-    let mut p = Planes { y: vec![T::default(); n], u: vec![T::default(); n / 4], v: vec![T::default(); n / 4] };
     // Convert one actual 2×2 cell, including the four chroma additions.
     let (mut luma, mut cb, mut cr) = ([T::default(); 4], [T::default()], [T::default()]);
     yuv420_row_pair([rows.background(); 4].as_flattened(), &mut luma, &mut cb, &mut cr, &code);
+    // Initialize untouched margins directly to their final codes.
+    let mut p = Planes { y: vec![luma[0]; n], u: vec![cb[0]; n / 4], v: vec![cr[0]; n / 4] };
     let pairs = p.y.par_chunks_exact_mut(2 * w).zip(p.u.par_chunks_exact_mut(w / 2)).zip(p.v.par_chunks_exact_mut(w / 2));
     pairs.enumerate().for_each_init(Vec::new, |scratch, (i, ((y, u), v))| {
-        if rows.draw_pair(i, scratch) {
-            yuv420_row_pair(scratch.as_flattened(), y, u, v, &code);
-        } else {
-            y.fill(luma[0]);
-            u.fill(cb[0]);
-            v.fill(cr[0]);
+        let cols = rows.draw_pair(i, scratch);
+        if !cols.is_empty() {
+            let uv = cols.start / 2..cols.end / 2;
+            yuv420_row_pair_strided(scratch.as_flattened(), &mut y[cols.start..], w, &mut u[uv.clone()], &mut v[uv], &code);
         }
     });
     Some(p)

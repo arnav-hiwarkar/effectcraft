@@ -187,6 +187,8 @@ enum Target {
     #[cfg(not(target_arch = "wasm32"))]
     Surface,
     #[cfg(not(target_arch = "wasm32"))]
+    StagedSurface,
+    #[cfg(not(target_arch = "wasm32"))]
     Compute(u64),
 }
 
@@ -195,10 +197,20 @@ impl Target {
         if device.features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS) { Self::Direct } else { Self::Staged }
     }
 
+    fn staged(self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self == Self::StagedSurface {
+            return true;
+        }
+        self == Self::Staged
+    }
+
     fn usage(self) -> wgpu::BufferUsages {
         use wgpu::BufferUsages as Usage;
         match self {
             Self::Staged => Usage::STORAGE | Usage::COPY_SRC,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::StagedSurface => Self::Staged.usage(),
             Self::Direct => Usage::STORAGE | Usage::MAP_READ,
             #[cfg(not(target_arch = "wasm32"))]
             Self::Surface => Usage::STORAGE | Usage::MAP_READ,
@@ -209,12 +221,10 @@ impl Target {
 
     fn charge(self, size: u64) -> Option<u64> {
         let extra = match self {
-            Self::Staged => size,
-            Self::Direct => 0,
-            #[cfg(not(target_arch = "wasm32"))]
-            Self::Surface => 0,
             #[cfg(not(target_arch = "wasm32"))]
             Self::Compute(result) => result,
+            _ if self.staged() => size,
+            _ => 0,
         };
         size.checked_add(32)?.checked_add(extra)
     }
@@ -257,7 +267,7 @@ impl Buffers {
                 return Self { packed: None, output: Output { storage, uniform, params }, staging };
             }
             let storage = device.create_buffer(&wgpu::BufferDescriptor { label: Some("yuv420 out"), size, usage: target.usage(), mapped_at_creation: false });
-            let staging = (target == Target::Staged).then(|| {
+            let staging = target.staged().then(|| {
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("yuv420 staging"),
                     size,
@@ -314,7 +324,7 @@ impl Slot {
         // A completed encoder mapping can outlive this batch. Leave a
         // regular slot and the overflow available for planar fallback.
         #[cfg(not(target_arch = "wasm32"))]
-        if target == Target::Surface && (pool.busy.len() >= SLOTS - 1 || bytes > POOL_BYTES / (SLOTS as u64 + 1)) {
+        if matches!(target, Target::Surface | Target::StagedSurface) && (pool.busy.len() >= SLOTS - 1 || bytes > POOL_BYTES / (SLOTS as u64 + 1)) {
             return None;
         }
         let overflow = pool.busy.len() >= SLOTS;
@@ -545,7 +555,7 @@ fn start_for<'a, I: Into<MovieInput>>(
     let layout = Layout::new(ow, oh, conversion.output(), &g.device.limits())?.movie();
     let size = match target {
         #[cfg(not(target_arch = "wasm32"))]
-        Target::Surface => layout.surface_bytes()?,
+        Target::Surface | Target::StagedSurface => layout.surface_bytes()?,
         _ => layout.size(),
     };
     let pixels = u64::from(ow) * u64::from(oh);
