@@ -77,9 +77,14 @@ impl Trial {
         if self == Self::Lookahead {
             let a = run(Self::Control, true)?;
             let b = run(self, true)?;
-            let last = PREFIX - DEPTH;
-            if a[..PREFIX] != control[..PREFIX] || b[..=last] == tuned[..=last] {
+            // A one-picture response is insufficient. An even earlier
+            // response could be a deeper preset or unrelated noise.
+            let boundary = PREFIX - DEPTH;
+            if a[..PREFIX] != control[..PREFIX] || b[..boundary] != tuned[..boundary] || b[boundary] == tuned[boundary] {
                 return Err(invalid("NVENC lookahead did not isolate a future-frame effect"));
+            }
+            if run(Self::Control, true)? != a || run(self, true)? != b {
+                return Err(invalid("unstable NVENC alternate probe"));
             }
         }
         Ok(tuned)
@@ -96,8 +101,9 @@ impl Trial {
         Some(json!({
             "requested": requested,
             "requested_lookahead": self.depth(),
-            "probe_sessions": match self { Self::Control => 1, Self::Lookahead => 6, _ => 4 },
+            "probe_sessions": match self { Self::Control => 1, Self::Lookahead => 8, _ => 4 },
             "evidence": if self == Self::Control { "control_only" } else { "repeatable_slice_length_change" },
+            "observed_future_distance": (self == Self::Lookahead).then_some(DEPTH),
             "driver_readback": false,
             "quality_verified": false
         }))
@@ -205,7 +211,27 @@ mod tests {
         assert!(run(false, 0).is_err());
         assert!(run(false, DEPTH - 1).is_err());
         assert!(run(true, DEPTH).is_err());
+        assert!(run(false, DEPTH + 1).is_err());
         assert!(run(false, DEPTH).is_ok());
+    }
+
+    #[test]
+    fn alternate_control_and_treatment_must_both_repeat() {
+        for noisy in [Trial::Control, Trial::Lookahead] {
+            let mut seen = false;
+            let result = Trial::Lookahead.reference(|arm, alternate| {
+                let tuned = arm == Trial::Lookahead;
+                let mut lengths = [100 + usize::from(tuned); CUT + 1];
+                if alternate {
+                    lengths[PREFIX - DEPTH] += usize::from(tuned);
+                    if arm == noisy && std::mem::replace(&mut seen, true) {
+                        lengths[PREFIX] += 1;
+                    }
+                }
+                Ok(lengths)
+            });
+            assert!(result.is_err());
+        }
     }
 
     #[test]

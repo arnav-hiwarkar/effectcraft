@@ -360,7 +360,11 @@ impl Job {
             let packet = encoder.packet(by)?;
             let sample = headers.sample(&packet.bytes, &plan)?;
             trace[index as usize] = sample.slice_len;
-            order.accept(index, packet.pts, sample.key, sample.b, index == 0 || index == install.forced_probe())?;
+            let forced = index == 0 || index == install.forced_probe();
+            if trial != Trial::Off && sample.key && !forced {
+                return Err(invalid("unexpected IDR in NVENC comparison"));
+            }
+            order.accept(index, packet.pts, sample.key, sample.b, forced)?;
             if plan.hevc_cqp.is_some() {
                 // Fit three complete black samples plus config in one v1
                 // reply. Never truncate a sample to make a probe pass.
