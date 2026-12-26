@@ -52,7 +52,7 @@ impl Aperture {
 
 impl Aperture {
     /// The renderer bounds both poses on the original canvas. Expand to
-    /// chroma cells again after translation, since the crop can change phase.
+    /// chroma cells after translation, since the crop can change phase.
     pub(super) fn damage(self, damage: super::Damage) -> super::Damage {
         use super::Damage;
 

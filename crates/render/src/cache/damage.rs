@@ -152,10 +152,17 @@ impl<'a> Renderer<'a> {
     /// What of `comp`'s frame at `t` differs from its frame at `before`, in canvas pixels grown
     /// to even ones. Only for the CPU compositor.
     pub fn damage(&self, comp: effectcraft_project::ItemId, before: Tick, t: Tick, rects: &DrawnRects) -> Damage {
-        self.find_damage(comp, before, t, rects).unwrap_or(Damage::Whole)
+        self.find_damage(comp, before, t, rects, None).unwrap_or(Damage::Whole)
     }
 
-    fn find_damage(&self, comp: effectcraft_project::ItemId, before: Tick, t: Tick, rects: &DrawnRects) -> Option<Damage> {
+    /// CPU damage inside a fixed, independently renderable output crop.
+    /// Rectangles stay in canvas coordinates without chroma rounding. The
+    /// caller must align them on the delivered picture's grid after translation.
+    pub fn crop_damage(&self, comp: effectcraft_project::ItemId, before: Tick, t: Tick, rects: &DrawnRects, crop: PxRect) -> Damage {
+        self.find_damage(comp, before, t, rects, Some(crop)).unwrap_or(Damage::Whole)
+    }
+
+    fn find_damage(&self, comp: effectcraft_project::ItemId, before: Tick, t: Tick, rects: &DrawnRects, crop: Option<PxRect>) -> Option<Damage> {
         // (the frame before may lack a picture that can be read by now)
         if self.partial.is_some_and(|p| p.load(std::sync::atomic::Ordering::Relaxed)) {
             return None;
@@ -163,6 +170,9 @@ impl<'a> Renderer<'a> {
         let now = self.ctx(comp, self.project.comp(comp)?, t);
         let then = now.at(before);
         let (w, h) = crate::frame_size(now.comp.width, now.comp.height, self.opts.scale);
+        if crop.is_some_and(|c| !c.within(w, h) || area(c) == 0) {
+            return None;
+        }
         let blurred = self.opts.motion_blur && self.comp_motion_blur(&now);
         let (above, below) = (self.visible_layers(&now), self.visible_layers(&then));
         // Changes above a fixed backdrop cannot feed back through its blur.
@@ -180,6 +190,9 @@ impl<'a> Renderer<'a> {
         let (mut walk_now, mut walk_then) = (Walk::between_frames(self), Walk::between_frames(self));
         let mut all: Option<PxRect> = None;
         let mut add = |r: PxRect| -> Option<()> {
+            // A jump across the crop can miss at both times. Intersect each
+            // pose separately, after the full shutter and matte safety checks.
+            let r = crop.map_or(r, |c| PxRect { x0: r.x0.max(c.x0), y0: r.y0.max(c.y0), x1: r.x1.min(c.x1), y1: r.y1.min(c.y1) });
             if area(r) > 0 {
                 all = Some(all.map_or(r, |a| crate::layers::join_rect(a, r)));
             }
@@ -219,7 +232,7 @@ impl<'a> Renderer<'a> {
             let key = walk_then.alone(&then, l, blurred)?;
             add(self.drawn_rect(&then, l, key, (!moving).then_some(rects), (w, h))?)?;
         }
-        Some(all.map_or(Damage::Nothing, |r| Damage::Rect(even(r, w, h))))
+        Some(all.map_or(Damage::Nothing, |r| Damage::Rect(if crop.is_some() { r } else { even(r, w, h) })))
     }
 
     /// The canvas pixels that change with the comp shown by a precomp layer that is otherwise the
@@ -229,7 +242,7 @@ impl<'a> Renderer<'a> {
         if a.item != b.item || a.at != b.at || then.opacity(layer) != now.opacity(layer) {
             return None;
         }
-        let r = match b.sub.find_damage(b.item, a.time, b.time, rects)? {
+        let r = match b.sub.find_damage(b.item, a.time, b.time, rects, None)? {
             Damage::Nothing => PxRect { x0: 0, y0: 0, x1: 0, y1: 0 },
             Damage::Rect(r) => r,
             Damage::Whole => return None,

@@ -1608,8 +1608,10 @@ impl<'a> Cx<'a> {
                 return Damage::Whole;
             }
             let (Some(then), Some(now)) = (time(first - 1), time(*first)) else { return Damage::Whole };
-            let changed = r.damage(self.job.comp, then, now, &held.rects);
-            crop.map_or(changed, |view| view.damage(changed))
+            match crop {
+                Some(view) => view.damage(r.crop_damage(self.job.comp, then, now, &held.rects, view.source)),
+                None => r.damage(self.job.comp, then, now, &held.rects),
+            }
         };
         let new: Vec<Damage> = if renderer.is_some() {
             self.render_frames((0..runs.len() as u64).collect(), |i, _| damage(i as usize), |_, d| d)

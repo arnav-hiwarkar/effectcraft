@@ -148,3 +148,38 @@ fn cropped_damage_reuses_misses_and_repaints_both_edges_on_the_output_grid() {
         }
     }
 }
+
+#[test]
+fn a_cut_across_the_crop_reuses_transparency_but_skipped_frames_start_fresh() {
+    let (mut project, id) = artwork();
+    project.settings.bit_depth = BitDepth::Bpc8;
+    let layer = &mut project.comp_mut(id).unwrap().layers[0];
+    layer.props.prop_mut("transform/position").unwrap().keys = [0.0, 95.0, 45.0, 95.0, 0.0]
+        .into_iter()
+        .enumerate()
+        .map(|(k, x)| Keyframe::new(FrameRate::FPS_25.tick_of(k as i64), Value::Vec3([x, 26.5, 0.0])))
+        .collect();
+    let settings = RenderSettings::default();
+    let crop = Crop { enabled: true, top: 13, left: 33, right: 31, bottom: 43, ..Default::default() };
+    for (channels, alpha_mode) in [(Channels::Rgba, AlphaMode::Straight), (Channels::Rgba, AlphaMode::Premultiplied), (Channels::Alpha, AlphaMode::Straight)] {
+        let output = OutputModule { channels, alpha_mode, crop, ..OutputModule::for_format(OutputFormat::PngSequence) };
+        let mut job = job(&project, id, &settings, &output);
+        job.options.strict_footage = true;
+        let mut full = Cx::new(&job);
+        full.clip_crop = false;
+        let mut cx = Cx::new(&job);
+        cx.clip_crop = true;
+        let comp = cx.comp().unwrap();
+        let (w, h) = output.output_size(comp, &settings);
+        let ks = vec![0, 1, 2, 4];
+        let held = Held::<Vec<u8>>::new();
+        let frames = block_on(cx.shared(comp, ks.clone(), &held, (channels, w, h), (), async |_| Vec::new()));
+        assert_eq!(frames.len(), ks.len());
+        assert!(Arc::ptr_eq(&frames[0], &frames[1]));
+        assert_ne!(frames[1], frames[2]);
+        for (actual, k) in frames.iter().zip(ks) {
+            let image = full.frame(full.comp().unwrap(), k);
+            assert_eq!(actual.as_ref(), &full.pixels(&image, comp, channels, w, h), "frame {k}");
+        }
+    }
+}
