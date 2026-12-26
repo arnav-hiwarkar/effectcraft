@@ -20,6 +20,9 @@ Not in it, on purpose:
   Source clipping has its own `EFFECTCRAFT_TESSERA_CROP` switch. The encoder timing label counts
   successful direct Main10 packs and direct crop packs, including work in separate passes.
   A cropped Main10 picture counts in both totals. Unsupported geometry still uses staged packing.
+  Eligible strict software HEVC jobs can also pack [byte rows](sink.md) directly at native
+  even geometry. The encoder description counts successful row packs. Setting the sink to
+  `0` disables these automatic paths. The umbrella opt-out also disables automatic HEVC byte rows.
 * parallel image sequences, which lost on 16-bit PNG and have no wide measurement
 * splice replay, even groups, encoder priors, saliency, AV1 holds and PNG levels, which change the file
 * GPU switches and the memory and process budgets, which need their own trials
