@@ -58,9 +58,19 @@ impl Exact {
         }
     }
 
-    pub fn on(self) -> bool {
+    /// Keep absence distinct from an explicit opt-out for features
+    /// with a narrower automatic path than the full experiment.
+    pub fn configured(self) -> Option<bool> {
+        if cfg!(target_arch = "wasm32") {
+            return Some(false);
+        }
         let read = |name| std::env::var_os(name).map(|v| v == "1");
-        !cfg!(target_arch = "wasm32") && decide(read(self.variable()), read("EFFECTCRAFT_TESSERA"))
+        let (own, all) = (read(self.variable()), read("EFFECTCRAFT_TESSERA"));
+        (own.is_some() || all.is_some()).then(|| decide(own, all))
+    }
+
+    pub fn on(self) -> bool {
+        self.configured().unwrap_or(false)
     }
 }
 

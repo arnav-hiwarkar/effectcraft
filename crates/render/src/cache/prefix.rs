@@ -19,9 +19,35 @@ mod backdrop;
 /// wait on a render that might itself need their worker threads.
 #[derive(Default)]
 pub struct EffectPlan {
+    masked_only: bool,
     started: AtomicBool,
     backdrop: OnceLock<backdrop::Backdrop>,
     prepared: OnceLock<Vec<Prefix>>,
+}
+
+impl EffectPlan {
+    /// Automatic CPU export policy. Eliminate unrelated compositions
+    /// before creating a plan. The bounded property proof still runs
+    /// against the actual layer when the first batch arrives.
+    pub fn masked_blurs(comp: &Comp) -> Option<Self> {
+        (comp.layers.len() <= 256 && comp.layers.iter().any(masked_blur_candidate))
+            .then(|| Self { masked_only: true, ..Self::default() })
+    }
+}
+
+fn masked_blur_candidate(layer: &Layer) -> bool {
+    matches!(layer.source, LayerSource::Solid { .. })
+        && layer.props.children.len() <= 32
+        && layer.switches.effects
+        && !layer.switches.adjustment
+        && !layer.switches.collapse
+        && layer.masks().is_some_and(|m| !m.children.is_empty())
+        && layer.effects().is_some_and(|fx| {
+            (1..=16).contains(&fx.children.len())
+                && fx.groups().all(|g| {
+                    g.enabled && matches!(&g.kind, GroupKind::Effect { effect } if matches!(effect.as_str(), "ec.blur.gaussian" | "ec.blur.fastbox"))
+                })
+        })
 }
 
 struct Prefix {
@@ -119,7 +145,7 @@ fn cost_driver(effect: &str) -> Option<Option<&'static str>> {
 /// *whole* stack even for a partial input. In particular Fill can change this
 /// decision with its feather or invert parameters, and CC Composite needs the
 /// original. Neither can be admitted even after the split.
-fn split(layer: &Layer) -> Option<usize> {
+fn split(layer: &Layer, masked_only: bool) -> Option<usize> {
     if layer.props.children.len() > 32 || !layer.switches.effects || layer.switches.adjustment || layer.switches.collapse {
         return None;
     }
@@ -179,7 +205,7 @@ fn split(layer: &Layer) -> Option<usize> {
             costly |= matches!(g.get(driver)?.value, Value::Scalar(v) if v.is_finite() && v >= 1.0);
         }
     }
-    if layer.switches.motion_blur && !masked_blur {
+    if (masked_only || layer.switches.motion_blur) && !masked_blur {
         return None;
     }
     // A static mask alone is worth sharing when the first radius animates.
@@ -205,7 +231,7 @@ impl Renderer<'_> {
     pub fn prepare_effects(&self, comp: ItemId, times: &[Tick]) {
         let Some(plan) = self.effect_plan else { return };
         let [a, b, ..] = times else { return };
-        if a == b || plan.started.swap(true, Ordering::Relaxed) || !self.prefix_available() {
+        if a == b || plan.started.load(Ordering::Relaxed) || !self.prefix_available() || plan.started.swap(true, Ordering::Relaxed) {
             return;
         }
         let started = web_time::Instant::now();
@@ -216,23 +242,25 @@ impl Renderer<'_> {
         let budget = cache.budget();
         let mut room = MAX_BYTES.min(budget / 4).min(budget.saturating_sub(cache.stats().bytes));
         let (w, h) = crate::frame_size(snapshot.width, snapshot.height, self.opts.scale);
+        // The masked-only plan never renders a canvas or a text/shape
+        // source. Its solid and completed buffer have separate size gates.
         let estimate = (w as usize).saturating_mul(h as usize).saturating_mul(size_of::<effectcraft_raster::Px>());
-        if estimate > room {
-            return;
-        }
+        let masked_only = plan.masked_only || estimate > room;
         let Some(ctx) = self.eval_ctx(comp, *a) else { return };
         let next = ctx.at(*b);
         let mut prepared = Vec::new();
         let visible = self.visible_layers(&ctx);
         let mut attempts = 0;
-        if let Some(end) = self.backdrop_end(&ctx, &next, &visible, room) {
+        if !masked_only
+            && let Some(end) = self.backdrop_end(&ctx, &next, &visible, room)
+        {
             attempts += 1;
             if let Some(backdrop) = self.prepare_backdrop(&ctx, &snapshot, &visible[..end], &mut room) {
                 let _ = plan.backdrop.set(backdrop);
             }
         }
         for layer in visible {
-            if attempts == MAX_ATTEMPTS || room < estimate || started.elapsed() >= PLAN_WINDOW {
+            if attempts == MAX_ATTEMPTS || room == 0 || started.elapsed() >= PLAN_WINDOW {
                 break;
             }
             if !matches!(layer.source, LayerSource::Solid { .. } | LayerSource::Text | LayerSource::Shape)
@@ -242,7 +270,11 @@ impl Renderer<'_> {
             {
                 continue;
             }
-            let Some(first) = split(layer) else { continue };
+            let masked_only = masked_only || room < estimate;
+            if masked_only && !masked_blur_candidate(layer) {
+                continue;
+            }
+            let Some(first) = split(layer, masked_only) else { continue };
             if ctx.opacity(layer) <= 0.0
                 || next.opacity(layer) <= 0.0
                 || (matches!(layer.source, LayerSource::Text) && !crate::text::plain_bundled_text(&ctx, layer))

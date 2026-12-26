@@ -814,6 +814,17 @@ fn stream_bytes(om: &OutputModule, w: u32, h: u32, frames: u64, fps: f64, with_a
     (1024.0 + (payload + 16.0) * frames as f64).ceil() as u64
 }
 
+fn export_effect_plan(project: &Project, job: &Job<'_>, configured: Option<bool>) -> Option<EffectPlan> {
+    if cfg!(target_arch = "wasm32") || !job.options.strict_footage || job.options.log == RenderLog::PlusPerFrameInfo {
+        return None;
+    }
+    match configured {
+        Some(false) => None,
+        Some(true) => Some(EffectPlan::default()),
+        None => EffectPlan::masked_blurs(project.comp(job.comp)?),
+    }
+}
+
 impl<'a> Cx<'a> {
     pub fn new(job: &'a Job<'a>) -> Cx<'a> {
         let project = render_project(job.project, job.settings, job.options.project_snapshot);
@@ -837,6 +848,7 @@ impl<'a> Cx<'a> {
         for r in [crate::JobRenderer::Gpu, crate::JobRenderer::Cpu] {
             caches.of(r).set_gate(job.accel.and_then(|a| a.miss_gate()));
         }
+        let effect_plan = export_effect_plan(&project, job, crate::switch::Exact::EffectPlan.configured());
         let cx = Cx {
             sequence_overlap: Default::default(),
             sequence_repeats: Default::default(),
@@ -852,8 +864,7 @@ impl<'a> Cx<'a> {
             object_matte_warning: std::sync::Once::new(),
             caches,
             previews: job.options.kept.and_then(|cache| cache.previews.as_ref()),
-            effect_plan: (!cfg!(target_arch = "wasm32") && job.options.strict_footage && frame_times.is_none() && crate::switch::Exact::EffectPlan.on())
-                .then(EffectPlan::default),
+            effect_plan,
             number: JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             choice: Mutex::new(None),
             gpu_frames: Mutex::new(None),
@@ -1591,11 +1602,11 @@ impl<'a> Cx<'a> {
             FrameSample::Progressive(t) => Some(t),
             FrameSample::Fields { .. } => None,
         };
-        // A shared spatial adjustment can make the remaining damage local.
-        // Plan before the damage walk, using the first two distinct demands.
+        // Damage may render and cache both finished buffers before the
+        // workers start. Prepare their common input before that first read.
+        // A shared spatial adjustment can also make damage local.
         if let Some(r) = renderer.filter(|r| r.effect_plan.is_some())
             && let [(_, first), (_, second), ..] = runs.as_slice()
-            && comp.layers.iter().any(|l| l.switches.adjustment)
             && let (Some(a), Some(b)) = (first.first().copied().and_then(time), second.first().copied().and_then(time))
         {
             r.prepare_effects(self.job.comp, &[a, b]);

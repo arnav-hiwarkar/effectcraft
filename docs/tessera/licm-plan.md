@@ -1,8 +1,17 @@
 # Planning static effect inputs for a CPU export
 
-**Opt-in, unmeasured.** Set `EFFECTCRAFT_TESSERA_LICM=1` for a strict native
-CPU export. Per-frame timing jobs bypass preparation. No encoder, output
-format, transfer function or precision setting changes.
+**Unmeasured.** Strict native CPU exports automatically consider independent
+masked solids with a static mask and only Gaussian or fast box blur effects.
+Preparation trims transparent margins after masking, before the first blur,
+using the same pixel grid as an ordinary render. Even when the first radius
+animates, the mask can be shared. Placement and its shutter samples stay live.
+Small solids are budgeted against their own dimensions even on a UHD canvas.
+
+Set `EFFECTCRAFT_TESSERA_LICM=1` for the broader experiments below or
+`EFFECTCRAFT_TESSERA_LICM=0` to disable all preparation. If that variable is
+absent, an explicit `EFFECTCRAFT_TESSERA` setting has the same effect.
+Per-frame timing jobs bypass preparation. No encoder, output format, transfer
+function or precision setting changes.
 
 ## Where work disappears
 
@@ -64,7 +73,7 @@ a full render, including the last row of an odd-sized image.
 
 There is one preparation pass, at most 256 layers and two attempts. Admission
 uses the smaller of 160 MiB, one quarter of the layer budget and its remaining
-space. Check the estimated canvas before drawing and actual buffer capacity
+space. Check the estimated canvas for general planning or the solid for masked blurs, then actual buffer capacity
 after drawing. Stop considering further candidates after 100 ms. This is a
 soft limit between candidates. A running draw can take longer, and temporary
 effect allocations can exceed the retention cap. A failed admission, concurrent
@@ -83,9 +92,9 @@ after all added costs. No such result has been measured.
 | --- | --- |
 | Demo / mixed scenes | Only eligible generated overlays benefit. Measure total elapsed time including planning. |
 | Title / cards | Static bundled text or shapes with a heavy blur and live wipe or grade are candidates. A fully held title already shares its final picture. |
-| Moving | Solid placement can change. Moving shape placement, animated masks, parenting, shutter motion and instance overrides decline. |
+| Moving | Solid placement can change. Moving shape placement, animated masks, parenting and instance overrides decline. Only eligible masked solid blurs allow shutter motion. |
 | Footage | Decode and video layers remain live. A separate eligible overlay can still benefit. |
-| Heavy effects | Radial blur or several costly static effects before a live tail are the strongest candidates. Animated first effects and plugins bypass. Static spatial adjustments beneath moving layers are candidates. |
+| Heavy effects | Radial blur or several costly static effects before a live tail are the strongest candidates. Animated first effects outside the masked blur case and plugins bypass. Static spatial adjustments beneath moving layers are candidates. |
 | 4K | A UHD float RGBA copy is about 127 MiB before margins. Padding, memory bandwidth and cache pressure can erase the gain. |
 | Alpha / odd sizes | Preserve float premultiplied pixels and offsets. Compare complete images, including translucent edges. |
 | 10-bit | Quantization stays at project depth through effects. Compare deep pixels and final packed planes separately. No conversion or codec speedup is assumed. |

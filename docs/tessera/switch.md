@@ -1,6 +1,8 @@
 # One switch for the exact features
 
-**Unmeasured. No speed claim.** Off by default.
+**Unmeasured. No speed claim.** With both switches unset, strict native CPU exports
+can prepare static masks for animated solid-layer blurs. The other experiments
+remain off by default. Set `EFFECTCRAFT_TESSERA_LICM=0` to disable this preparation.
 
 `EFFECTCRAFT_TESSERA=1` turns on, for one process, the export features that are meant to leave the
 file unchanged: exact holds, card holds, tiles, affine holds, the effect plan, the AAC worker,

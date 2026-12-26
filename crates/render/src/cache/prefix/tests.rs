@@ -91,6 +91,25 @@ fn sparse_blur() -> (Project, ItemId) {
 }
 
 #[test]
+fn automatic_plan_budgets_a_small_masked_solid_independently_of_the_canvas() {
+    let (mut p, id) = sparse_blur();
+    let comp = p.comp_mut(id).unwrap();
+    (comp.width, comp.height) = (3841, 2161);
+    let times = [Tick::ZERO, comp.frame_duration()];
+    let plan = EffectPlan::masked_blurs(comp).unwrap();
+    let cache = LayerCache::new(16 << 20);
+    let r = renderer(&p, &cache, &plan);
+    let ctx = r.eval_ctx(id, times[0]).unwrap();
+    r.prepare_effects(id, &times);
+    let (buf, _) = r.planned_input(&ctx, &ctx.comp.layers[0]).unwrap();
+    assert!(buf.img.data.len() < 513 * 257 / 4);
+    assert!(cache.stats().bytes <= cache.budget() / 4);
+
+    let (other, id) = scene("ec.noise.noise");
+    assert!(EffectPlan::masked_blurs(other.comp(id).unwrap()).is_none());
+}
+
+#[test]
 fn prepared_blur_keeps_only_the_mask_window_and_the_static_filter_margin() {
     let (p, id) = sparse_blur();
     let (cache, plan) = (LayerCache::default(), EffectPlan::default());
