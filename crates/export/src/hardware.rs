@@ -296,6 +296,12 @@ pub trait HardwareJob: Send {
     fn repeat_planar(&mut self, _source: u64) -> Result<bool> {
         Ok(false)
     }
+    /// Replace one contiguous byte span (possibly empty) in each of Y/U/V
+    /// from the retained source generation, then submit one new picture.
+    /// Offsets are plane-relative. False consumes nothing. Any error is terminal.
+    fn patch_planar(&mut self, _source: u64, _changes: [(usize, &[u8]); 3]) -> Result<bool> {
+        Ok(false)
+    }
     /// Low-aligned planar 10-bit codes in the same order as submit.
     fn submit10(&mut self, _y: &[u16], _u: &[u16], _v: &[u16]) -> Result<()> {
         Err(ExportError::Unsupported("no hardware Main10 input".into()))
@@ -405,6 +411,7 @@ pub(crate) struct InputTraffic {
     surface: AtomicU64,
     mapped: AtomicU64,
     repeated: AtomicU64,
+    patch_saved: AtomicU64,
     expected: u64,
     pixels: u64,
     depth: u8,
@@ -423,20 +430,29 @@ impl InputTraffic {
         let surface = self.surface.load(Ordering::Relaxed);
         let mapped = self.mapped.load(Ordering::Relaxed);
         let repeated = self.repeated.load(Ordering::Relaxed);
+        let saved = self.patch_saved.load(Ordering::Relaxed);
         let accepted = u128::from(planar) + u128::from(surface);
         let (layout, bpp, bytes) =
             if self.depth == 10 { ("P010LE", "3", u128::from(self.pixels) * 3) } else { ("NV12", "1.5", u128::from(self.pixels) * 3 / 2) };
         let offered = if self.direct { "planar or semiplanar" } else { "planar" };
         let source = if self.depth == 10 && self.render == BitDepth::Bpc8 { "8 bpc render, byte-derived 10-bit codes" } else { self.render.label() };
+        let transferred = (accepted * bytes).saturating_sub(u128::from(saved));
+        let density = if saved == 0 {
+            bpp.to_owned()
+        } else {
+            format!("{:.3}", transferred as f64 / (accepted * u128::from(self.pixels)) as f64)
+        };
         let mut summary = format!(
-            "planned {} frames at {} bits ({offered}, source {source}), submitted {planar} planar and {surface} {layout}, {} input bytes ({bpp} B/px)",
+            "planned {} frames at {} bits ({offered}, source {source}), submitted {planar} planar and {surface} {layout}, {transferred} input bytes ({density} B/px)",
             self.expected,
-            self.depth,
-            accepted * bytes
+            self.depth
         );
+        if saved != 0 {
+            summary.push_str(&format!(", {saved} input bytes avoided by planar patches"));
+        }
         if repeated != 0 {
             let all = accepted + u128::from(repeated);
-            let avg = (accepted * bytes) as f64 / (all * u128::from(self.pixels)) as f64;
+            let avg = transferred as f64 / (all * u128::from(self.pixels)) as f64;
             summary.push_str(&format!(
                 ", {repeated} additional retained submissions ({} input bytes avoided, {avg:.3} B/px across all submissions)",
                 u128::from(repeated) * bytes
@@ -694,10 +710,16 @@ impl VideoEncoder for Hardware<'_> {
             && index == self.samples.submitted
             && let Some(input) = planar::Identity::new(pixels)
         {
-            let packets = if let Some(source) = pair.source(&input, index)
-                && self.job.repeat_planar(source)?
+            let packets = if let Some(source) = pair.source(&input, index) {
+                if self.job.repeat_planar(source)? { self.retained()? } else { self.encode_with_priors(pixels, index, hints)? }
+            } else if let Some(patch) = pair.patch(pixels, index, self.width, self.height)
+                && self.job.patch_planar(patch.source, patch.planes)?
             {
-                self.retained()?
+                self.traffic.planar.fetch_add(1, Ordering::Relaxed);
+                self.traffic.patch_saved.fetch_add(patch.saved, Ordering::Relaxed);
+                self.samples.submitted += 1;
+                let packets = self.job.take_packets()?;
+                self.checked(packets, false)?
             } else {
                 self.encode_with_priors(pixels, index, hints)?
             };

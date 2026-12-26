@@ -243,8 +243,8 @@ impl Job<'_> {
         if self.ended { Err(ExportError::Encode("SVT stream ended".into())) } else { Ok(()) }
     }
 
-    // Reusing slot contents saves only the three positioned writes. Keep
-    // backpressure, cancellation, ordinal submission and drain identical.
+    // Full, sparse and retained submissions share backpressure, cancellation,
+    // ordinal submission and drain. A partial write poisons the entire job.
     fn send(&mut self, prepare: impl FnOnce(&mut Ring) -> io::Result<u32>) -> Result<(), ExportError> {
         self.active()?;
         while self.ring.full() {
@@ -277,6 +277,10 @@ impl HardwareJob for Job<'_> {
     }
     fn repeat_planar(&mut self, source: u64) -> Result<bool, ExportError> {
         self.send(|ring| ring.reuse(source))?;
+        Ok(true)
+    }
+    fn patch_planar(&mut self, source: u64, changes: [(usize, &[u8]); 3]) -> Result<bool, ExportError> {
+        self.send(|ring| ring.patch(source, changes))?;
         Ok(true)
     }
     fn take_packets(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
@@ -314,6 +318,25 @@ mod tests {
         let peer = Peer { child, wire, stop: None };
         let ring = Ring::new(64, 64, frames)?;
         Ok((Job { peer, ring, config: Vec::new(), description: String::new(), den: 1001, ready: Vec::new(), ended: false }, other))
+    }
+
+    #[test]
+    fn failed_patch_cannot_replay_a_partially_written_generation() -> io::Result<()> {
+        let (mut job, mut wire) = session(4)?;
+        wire.set_read_timeout(Some(STALL))?;
+        for _ in 0..2 {
+            job.submit(&[32; 4096], &[128; 1024], &[128; 1024]).unwrap();
+        }
+        wire.read_exact(&mut [0; 8])?;
+        wire.write_all(&[0; 8])?; // consumed 0, both packets still pending
+        job.ring.file = File::open(format!("/proc/self/fd/{}", job.ring.file.as_raw_fd()))?;
+        assert!(job.patch_planar(0, [(0, &[]), (0, &[128]), (0, &[])]).is_err());
+        assert!(job.repeat_planar(0).is_err());
+        assert!(job.take_packets().is_err());
+        assert!(job.finish().is_err());
+        drop(job);
+        assert_eq!(wire.read(&mut [0; 1])?, 0);
+        Ok(())
     }
 
     #[test]
