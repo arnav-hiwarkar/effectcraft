@@ -1066,16 +1066,26 @@ fn translated_fill_and_provider_trim_independently_without_caching_a_partial_sou
     fill.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(61.0);
     let mut base = solid(&mut p, &comp, [0.1, 0.55, 0.73], 200, 100);
     base.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(45.0);
+    matte.switches.motion_blur = true;
+    fill.switches.motion_blur = true;
     let provider = matte.id;
-    p.comp_mut(id).unwrap().layers.extend([matte, fill, base]);
+    let scene = p.comp_mut(id).unwrap();
+    scene.enable_motion_blur = true;
+    scene.layers.extend([matte, fill, base]);
     // Inside this cut the fill starts at x=56 and the matte ends at x=66.
     let rect = PxRect { x0: 41, y0: 23, x1: 74, y1: 40 };
     for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
         p.settings.bit_depth = depth;
         for (kind, mode, preserve) in [(MatteKind::Alpha, BlendMode::Normal, false), (MatteKind::LumaInverted, BlendMode::Screen, true)] {
-            for (x, mx) in [(156.0, -34.0), (156.25, -34.0), (156.0, -34.25)] {
+            for (x, mx, moving) in [(156.0, -34.0, false), (156.25, -34.0, false), (156.0, -34.25, false), (156.0, -34.0, true)] {
                 let layers = &mut p.comp_mut(id).unwrap().layers;
-                layers[0].props.prop_mut("transform/position").unwrap().value = Value::Vec3([mx, 80.0, 0.0]);
+                let position = layers[0].props.prop_mut("transform/position").unwrap();
+                position.value = Value::Vec3([mx, 80.0, 0.0]);
+                position.keys = if moving {
+                    vec![Keyframe::new(Tick::ZERO, position.value.clone()), Keyframe::new(comp.frame_rate.tick_of(1), Value::Vec3([-46.0, 80.0, 0.0]))]
+                } else {
+                    vec![]
+                };
                 layers[1].props.prop_mut("transform/position").unwrap().value = Value::Vec3([x, 50.0, 0.0]);
                 layers[1].blend_mode = mode;
                 layers[1].preserve_transparency = preserve;
@@ -1089,7 +1099,8 @@ fn translated_fill_and_provider_trim_independently_without_caching_a_partial_sou
                 assert!(r.clip_output(id, rect));
                 MASKED_SOURCE_BUILDS.set(0);
                 let actual = r.comp_frame_cpu(id, Tick::ZERO);
-                assert_eq!(MASKED_SOURCE_BUILDS.get(), usize::from(x.fract() != 0.0 || mx.fract() != 0.0), "{depth:?} {kind:?} {x} {mx}");
+                let filtered = x.fract() != 0.0 || mx.fract() != 0.0 || moving;
+                assert_eq!(MASKED_SOURCE_BUILDS.get(), usize::from(filtered), "{depth:?} {kind:?} {x} {mx} moving={moving}");
                 assert!(actual.data.iter().any(|p| p[3] != actual.data[0][3]));
                 assert_eq!(actual.data.len(), want.data.len());
                 assert!(actual.data.iter().zip(&want.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{depth:?} {kind:?} {x} {mx}");

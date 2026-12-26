@@ -852,7 +852,7 @@ impl<'a> Renderer<'a> {
             || layer.masks().is_some_and(|m| !m.children.is_empty())
             || layer.effects().is_some_and(|fx| !fx.children.is_empty())
             || !self.independent_2d(ctx, layer)
-            || self.blurred(ctx, layer)
+            || !self.single_placement(ctx, layer)
             || cache::has_expression(&layer.props)
             || self.pipe.to_blend().is_some()
         {
