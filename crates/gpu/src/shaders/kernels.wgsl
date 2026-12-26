@@ -39,9 +39,9 @@ fn warp_at(gid: vec2<u32>) {
     let seed = P.u[0].z;
     let flags = P.u[0].w;
     let b = P.f[4];
-    var d = textureLoad(aux, vec2<i32>(x, y), 0);
-    // Cropped shutter sums have local storage and absolute sample centres.
-    // All other warps set the origin to zero.
+    // u[2].xy locates a patch in the original backdrop. Shutter sums
+    // instead read local storage, still using absolute sample centres.
+    var d = textureLoad(aux, vec2<i32>(gid + P.u[2].xy), 0);
     let fx = f32(x + i32(P.u[1].x)) + 0.5;
     let fy = f32(y + i32(P.u[1].y)) + 0.5;
     if (fx < b.x || fy < b.y || fx > b.z || fy > b.w) {
@@ -108,7 +108,8 @@ fn blend_full(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let mode = P.u[0].x;
-    let d = textureLoad(aux, p, 0);
+    // A local result can read directly from a full-sized backdrop.
+    let d = textureLoad(aux, vec2<i32>(gid.xy + P.u[2].xy), 0);
     // For a cropped shutter sum, u[1] holds its origin and dimensions.
     // Outside its support still run the usual stencil and quantization.
     var s = vec4<f32>(0.0);

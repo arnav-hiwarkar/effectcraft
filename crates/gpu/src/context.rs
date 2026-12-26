@@ -2528,21 +2528,20 @@ impl<'g> Enc<'g> {
         self.dispatch_ext(entry, p, KernelImages { src, aux: None, out }, Some(data), groups, Some([tables.unwrap_or(dummy), dummy, dummy, dummy]));
     }
 
-    /// Commit a completed adjustment to the walk's private working canvas.
     /// All earlier reads by this encoder precede the copy. An outstanding
     /// clone, an upload, or even a past use by a different encoder rules out
     /// overwriting it. The shared transparent canvas has no lease at all.
-    pub(crate) fn patch_canvas(&mut self, canvas: &mut GpuImage, patch: &GpuImage, x: u32, y: u32) {
-        let private = self.owner != UPLOAD_OWNER
-            && canvas.texture != patch.texture
+    pub(crate) fn private_canvas(&self, canvas: &mut GpuImage) -> bool {
+        self.owner != UPLOAD_OWNER
             && canvas._lease.as_mut().and_then(Arc::get_mut).is_some_and(|lease| {
-                lease.owner == self.owner
-                    && lease.texture == canvas.texture
-                    && lease.pool.as_ptr() == Arc::as_ptr(&self.g.pool)
-                    && !*lease.escaped.get_mut()
-            });
+                lease.owner == self.owner && lease.texture == canvas.texture && lease.pool.as_ptr() == Arc::as_ptr(&self.g.pool) && !*lease.escaped.get_mut()
+            })
+    }
+
+    /// Commit a completed patch, copying the backdrop only if it is shared.
+    pub(crate) fn patch_canvas(&mut self, canvas: &mut GpuImage, patch: &GpuImage, x: u32, y: u32) {
         let levels = canvas.levels.filter(|&l| Some(l) == patch.levels);
-        if !private {
+        if canvas.texture == patch.texture || !self.private_canvas(canvas) {
             let copy = self.scratch(canvas.width, canvas.height);
             self.copy_into(canvas, &copy, 0, 0);
             *canvas = copy;

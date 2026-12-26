@@ -1,5 +1,5 @@
 //! Compositing primitives: each mirrors a CPU operation in `effectcraft-raster` /
-//! `effectcraft-render` and returns a new image (GPU images are immutable).
+//! `effectcraft-render`. Shared inputs remain immutable.
 
 use effectcraft_color::{BlendMode, Conversion};
 use effectcraft_geom::{Mat3, Rect};
@@ -9,7 +9,7 @@ use effectcraft_raster::Sampling;
 use crate::context::{Enc, GpuImage, Params};
 
 mod shutter;
-pub(crate) use shutter::{Isolation, blend as blend_shutter};
+pub(crate) use shutter::{Isolation, blend as blend_shutter, place_on_canvas};
 
 /// Index of a blend mode in `BlendMode::ALL` (the kernels' mode numbers).
 pub fn mode_id(m: BlendMode) -> u32 {
@@ -81,11 +81,7 @@ fn warp_into(
     levels: Option<f32>,
 ) -> Option<GpuImage> {
     let plan = warp_plan((dst.width, dst.height), (src.width, src.height), m, opts, accumulate, levels)?;
-    let img = plan.prefilter(e, src, reduced);
-    let mut out = e.scratch(dst.width, dst.height);
-    e.pixels("warp_blend", &plan.params, img, Some(dst), &out, None);
-    out.levels = levels;
-    Some(out)
+    Some(plan.draw(e, dst, src, reduced, levels, (dst.width, dst.height)))
 }
 
 /// The shader's exact footprint and inputs, shared by full and tiled dispatch.
@@ -95,6 +91,14 @@ pub(crate) struct WarpPlan {
 }
 
 impl WarpPlan {
+    fn draw(&self, e: &mut Enc, dst: &GpuImage, src: &GpuImage, reduced: &mut Vec<GpuImage>, levels: Option<f32>, (w, h): (u32, u32)) -> GpuImage {
+        let img = self.prefilter(e, src, reduced);
+        let mut out = e.scratch(w, h);
+        e.pixels("warp_blend", &self.params, img, Some(dst), &out, None);
+        out.levels = levels;
+        out
+    }
+
     pub fn prefilter<'a>(&self, e: &mut Enc, src: &'a GpuImage, reduced: &'a mut Vec<GpuImage>) -> &'a GpuImage {
         while reduced.len() < self.depth {
             reduced.push(half(e, reduced.last().unwrap_or(src)));
@@ -137,14 +141,23 @@ pub fn blend_full(e: &mut Enc, dst: &GpuImage, src: &GpuImage, mode: BlendMode, 
 }
 
 fn blend_at(e: &mut Enc, dst: &GpuImage, (src, origin): (&GpuImage, [u32; 2]), mode: BlendMode, opacity: f32, seed: u32, levels: Option<f32>) -> GpuImage {
-    let mut p = Params::default();
-    p.u[0] = [mode_id(mode), 0, seed, 0];
+    let mut p = blend_params(mode, opacity, seed, levels);
     if (src.width, src.height) != (dst.width, dst.height) {
         p.u[1] = [origin[0], origin[1], src.width, src.height];
     }
+    blend_region(e, dst, src, &p, levels, (dst.width, dst.height))
+}
+
+fn blend_params(mode: BlendMode, opacity: f32, seed: u32, levels: Option<f32>) -> Params {
+    let mut p = Params::default();
+    p.u[0] = [mode_id(mode), 0, seed, 0];
     p.f[0] = [opacity, levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v), 0.0];
-    let mut out = e.scratch(dst.width, dst.height);
-    e.pixels("blend_full", &p, src, Some(dst), &out, None);
+    p
+}
+
+fn blend_region(e: &mut Enc, dst: &GpuImage, src: &GpuImage, p: &Params, levels: Option<f32>, (w, h): (u32, u32)) -> GpuImage {
+    let mut out = e.scratch(w, h);
+    e.pixels("blend_full", p, src, Some(dst), &out, None);
     out.levels = levels;
     out
 }

@@ -547,7 +547,7 @@ fn composite_src(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, shape:
     let levels = r.pipe().levels;
     let track = r.track_matte(ctx, layer);
     if track.is_none() && !layer.preserve_transparency {
-        *canvas = place_uploaded(e, canvas, &src, &at, layer.blend_mode, opacity, levels);
+        ops::place_on_canvas(e, canvas, &src, &at, layer.blend_mode, opacity, levels);
         return Some(());
     }
     // Plan the body first. Dense bodies keep the original evaluation order
@@ -567,9 +567,8 @@ fn composite_src(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, shape:
                 let mask = e.g.upload_buf(&buf)?;
                 let pos = r.placement(ctx, m, &buf);
                 if let Some(track) = ops::Isolation::new(canvas, &mask, &pos, mo)
-                    && let Some(out) = body.composite(e, canvas, (track, kind), layer.blend_mode, opacity, levels)
+                    && body.composite(e, canvas, (track, kind), layer.blend_mode, opacity, levels).is_some()
                 {
-                    *canvas = out;
                     return Some(());
                 }
                 Some((mask, pos, mo))

@@ -1,10 +1,9 @@
 //! Keep each weighted warp local to the union of the samples' support.
-//! The last blend still visits every pixel, including transparent stencil
-//! misses and canvas pixels needing quantization.
+//! A private, already rounded canvas also permits a local final blend.
 
 use effectcraft_render::Placement;
 
-use super::{BlendMode, Enc, GpuImage, MatteKind, WarpOptions, WarpPlan, blend_at, blend_full, matte, warp_plan};
+use super::{BlendMode, Enc, GpuImage, MatteKind, WarpOptions, WarpPlan, accumulate_warps, blend_at, blend_full, matte, warp_plan};
 
 struct Shutter {
     origin: [u32; 2],
@@ -61,15 +60,7 @@ fn plan(dst: (u32, u32), src: (u32, u32), placement: &Placement, opacity: f32) -
     Some(Shutter { origin: [left, top], size: (right - left, bottom - top), plans })
 }
 
-pub(crate) fn blend(
-    e: &mut Enc,
-    dst: &GpuImage,
-    src: &GpuImage,
-    placement: &Placement,
-    mode: BlendMode,
-    opacity: f32,
-    levels: Option<f32>,
-) -> Option<GpuImage> {
+fn accumulator(e: &mut Enc, dst: &GpuImage, src: &GpuImage, placement: &Placement) -> Option<(GpuImage, [u32; 2])> {
     // Finish admission before touching a texture or recording any commands.
     if placement.matrices.len() < 2 {
         return None;
@@ -82,7 +73,89 @@ pub(crate) fn blend(
     );
     let clear = e.image(w, h);
     let acc = local_warps(e, src, plans, origin, clear);
+    Some((acc, origin))
+}
+
+pub(crate) fn blend(
+    e: &mut Enc,
+    dst: &GpuImage,
+    src: &GpuImage,
+    placement: &Placement,
+    mode: BlendMode,
+    opacity: f32,
+    levels: Option<f32>,
+) -> Option<GpuImage> {
+    let (acc, origin) = accumulator(e, dst, src, placement)?;
     Some(blend_at(e, dst, (&acc, origin), mode, opacity, placement.seed, levels))
+}
+
+/// Leave the exterior untouched only when it would be stored unchanged.
+/// Stencils can clear it, and Dissolve uses local invocation IDs for noise.
+/// Budget for the patch copy as well as the dispatch.
+fn can_patch(e: &Enc, dst: &mut GpuImage, [x, y]: [u32; 2], (w, h): (u32, u32), mode: BlendMode, levels: Option<f32>) -> bool {
+    !mode.is_stencil()
+        && !matches!(mode, BlendMode::Dissolve | BlendMode::DancingDissolve)
+        && dst.levels == levels
+        && w > 0
+        && h > 0
+        && w <= dst.width.saturating_sub(x)
+        && h <= dst.height.saturating_sub(y)
+        && u64::from(w) * u64::from(h) <= u64::from(dst.width) * u64::from(dst.height) / 4
+        && e.private_canvas(dst)
+}
+
+fn finish(e: &mut Enc, dst: &mut GpuImage, (src, origin): (&GpuImage, [u32; 2]), mode: BlendMode, opacity: f32, seed: u32, levels: Option<f32>) {
+    let size = (src.width, src.height);
+    if can_patch(e, dst, origin, size, mode, levels) {
+        let mut p = super::blend_params(mode, opacity, seed, levels);
+        p.u[2][..2].copy_from_slice(&origin);
+        let patch = super::blend_region(e, dst, src, &p, levels, size);
+        e.patch_canvas(dst, &patch, origin[0], origin[1]);
+    } else {
+        *dst = blend_at(e, dst, (src, origin), mode, opacity, seed, levels);
+    }
+}
+
+/// The walk can update its private canvas, unlike callers placing into an
+/// immutable image. Plan just once, including on a full-frame fallback.
+pub(crate) fn place_on_canvas(
+    e: &mut Enc,
+    dst: &mut GpuImage,
+    src: &GpuImage,
+    at: &Placement,
+    mode: BlendMode,
+    opacity: f32,
+    levels: Option<f32>,
+) {
+    if let [m] = at.matrices.as_slice() {
+        let opts = WarpOptions { sampling: at.sampling, mode, opacity, seed: at.seed };
+        let Some(mut warp) = warp_plan((dst.width, dst.height), (src.width, src.height), m, opts, None, levels) else {
+            if opacity > 0.0 && matches!(mode, BlendMode::StencilAlpha | BlendMode::StencilLuma) {
+                *dst = e.zeros(dst.width, dst.height);
+            }
+            return;
+        };
+        let [left, top, right, bottom] = warp.params.f[4].map(|v| v as u32);
+        // Round out to workgroups to reuse scratch sizes on moving edges.
+        let (x, y) = (left / 16 * 16, top / 16 * 16);
+        let extent = |end: u32, start: u32, limit: u32| (end.saturating_add(15) / 16 * 16).min(limit).saturating_sub(start);
+        let size = (extent(right, x, dst.width), extent(bottom, y, dst.height));
+        if dst.width.max(dst.height) <= 1 << 23 && can_patch(e, dst, [x, y], size, mode, levels) {
+            // Keep the full inverse and the original absolute pixel centres.
+            warp.params.u[1][..2].copy_from_slice(&[x, y]);
+            warp.params.u[2][..2].copy_from_slice(&[x, y]);
+            let patch = warp.draw(e, dst, src, &mut Vec::new(), levels, size);
+            e.patch_canvas(dst, &patch, x, y);
+        } else {
+            *dst = warp.draw(e, dst, src, &mut Vec::new(), levels, (dst.width, dst.height));
+        }
+        return;
+    }
+    let (acc, origin) = accumulator(e, dst, src, at).unwrap_or_else(|| {
+        let clear = e.zeros(dst.width, dst.height);
+        (accumulate_warps(e, clear, src, &at.matrices, at.sampling), [0, 0])
+    });
+    finish(e, dst, (&acc, origin), mode, opacity, at.seed, levels);
 }
 
 fn local_warps(e: &mut Enc, src: &GpuImage, plans: Vec<WarpPlan>, origin: [u32; 2], mut acc: GpuImage) -> GpuImage {
@@ -139,12 +212,12 @@ impl<'a> Isolation<'a> {
     pub(crate) fn composite(
         self,
         e: &mut Enc,
-        dst: &GpuImage,
+        dst: &mut GpuImage,
         (mask, kind): (Isolation<'_>, MatteKind),
         mode: BlendMode,
         opacity: f32,
         levels: Option<f32>,
-    ) -> Option<GpuImage> {
+    ) -> Option<()> {
         let (origin, (w, h)) = shared_window((dst.width, dst.height), &self.crop, &mask.crop)?;
         log::trace!(
             target: "effectcraft_gpu",
@@ -156,7 +229,8 @@ impl<'a> Isolation<'a> {
         let body = self.draw(e, &clear, origin);
         let mask = mask.draw(e, &clear, origin);
         let iso = matte(e, &body, &mask, kind);
-        Some(blend_at(e, dst, (&iso, origin), mode, opacity, seed, levels))
+        finish(e, dst, (&iso, origin), mode, opacity, seed, levels);
+        Some(())
     }
 }
 
@@ -269,7 +343,8 @@ mod tests {
                 let dense = ops::blend_full(&mut e, &dst, &iso, mode, 0.83, at.seed, levels);
                 let a = Isolation::new(&dst, &src, at, 1.0).unwrap();
                 let b = Isolation::new(&dst, &mask, pos, 0.71).unwrap();
-                let local = a.composite(&mut e, &dst, (b, kind), mode, 0.83, levels).unwrap();
+                let mut local = dst.clone();
+                a.composite(&mut e, &mut local, (b, kind), mode, 0.83, levels).unwrap();
                 let want = e.download(&dense).unwrap();
                 let got = e.download(&local).unwrap();
                 assert_eq!(want.data.len(), got.data.len());
