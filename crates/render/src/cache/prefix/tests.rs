@@ -1,3 +1,5 @@
+//! Original synthetic masked card and shape scenes for the CPU effect plan.
+
 use effectcraft_color::Label;
 use effectcraft_keyframe::{Keyframe, ShapePath, Value};
 use effectcraft_project::{BitDepth, Comp, ItemId, ItemKind, LayerSource, MaskMode, Project, Solid, build};
@@ -151,4 +153,43 @@ fn a_zero_blur_or_insufficient_budget_spends_no_speculative_draw() {
         assert_eq!(MASKED_SOURCE_BUILDS.get(), 0);
         assert_eq!(r.comp_frame(id, Tick::ZERO), Renderer::new(&p, &NoFootage, RenderOpts::default()).comp_frame(id, Tick::ZERO));
     }
+}
+
+#[test]
+fn shape_placement_is_part_of_the_prefix_at_reduced_resolution() {
+    let (mut p, id) = scene("ec.transition.linearwipe");
+    let comp = p.comp(id).unwrap().clone();
+    let t = comp.frame_duration();
+    let mut shape = build::layer(&mut p, &comp, "Badge", LayerSource::Shape, (comp.width, comp.height), None);
+    let mut ids = build::Ids(&mut p.next_id);
+    let rect = build::shape_rect(&mut ids, [20.0, 12.0], [0.0, 0.0], 2.0);
+    let fill = build::shape_fill(&mut ids, [0.7, 0.2, 0.3, 1.0]);
+    let group = build::shape_group(&mut ids, "Badge", vec![rect, fill]);
+    shape.props.sub_mut("contents").unwrap().children.push(group.into());
+    shape.props.sub_mut("effects").unwrap().children = comp.layers[0].effects().unwrap().children.clone();
+    p.comp_mut(id).unwrap().layers[0] = shape;
+    let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+    let mut r = renderer(&p, &cache, &plan);
+    r.opts.scale = 0.5;
+    r.prepare_effects(id, &[Tick::ZERO, t]);
+    let ctx = r.eval_ctx(id, t).unwrap();
+    assert!(r.planned_input(&ctx, &ctx.comp.layers[0]).is_some());
+    let reference = Renderer::new(&p, &NoFootage, r.opts);
+    for at in [Tick::ZERO, t] {
+        assert_eq!(r.comp_frame(id, at), reference.comp_frame(id, at));
+    }
+
+    let mut moved = p.clone();
+    moved.comp_mut(id).unwrap().layers[0].props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([18.0, 24.0, 0.0])), Keyframe::new(t, Value::Vec3([45.0, 24.0, 0.0]))];
+    let mut old = renderer(&moved, &cache, &plan);
+    old.opts = r.opts;
+    let ctx = old.eval_ctx(id, t).unwrap();
+    assert!(old.planned_input(&ctx, &ctx.comp.layers[0]).is_none());
+    let fresh = EffectPlan::default();
+    let mut new = renderer(&moved, &cache, &fresh);
+    new.opts = r.opts;
+    new.prepare_effects(id, &[Tick::ZERO, t]);
+    assert!(new.planned_input(&ctx, &ctx.comp.layers[0]).is_none());
+    assert_eq!(new.comp_frame(id, t), Renderer::new(&moved, &NoFootage, r.opts).comp_frame(id, t));
 }
