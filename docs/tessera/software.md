@@ -106,7 +106,7 @@ fn run_trial(
 
 No approved provider pins or binaries are included. These are candidate
 argument sets. Require the exact installed build to support the selected
-arguments and non-seekable pipes. Follow the fork's codec-pin evidence
+arguments and non-seekable pipes. Follow the [codec pin evidence](codec-declarations.md)
 procedure separately. Record the helper, CLI and runtime library versions,
 digests, compile options and applied settings. A CLI can silently ignore
 options. Neither a digest nor successful transport verifies rate control,
