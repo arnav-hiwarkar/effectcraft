@@ -34,7 +34,7 @@ fn main() {
         if sent == received {
             break;
         }
-        let mut packet = if sent == 0 || sent == 6 || sent == 15 {
+        let mut packet = if sent == 0 || sent == 6 || sent == 15 || (sent == 2 && arg("-b:v") == "3000k") {
             assert!(force.contains("eq(n,6)") && force.contains("gte(n,15)"));
             vec![
                 0, 0, 1, 0x40, 1, 0x0c, 1, 0xff, 0xff, 0, 0, 1, 0x42, 1, 1, 1, 0x20, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 120, 160, 16, 32, 32, 94, 176, 0,

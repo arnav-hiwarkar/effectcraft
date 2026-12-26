@@ -5,6 +5,19 @@ on:
 permissions:
   contents: read
 jobs:
+  host:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo test --locked -p effectcraft-helper-host
+      - run: cargo clippy --locked -p effectcraft-helper-host --all-targets
   helper:
     if: github.repository == 'arnav-hiwarkar/effectcraft'
     runs-on: ubuntu-24.04
@@ -30,7 +43,7 @@ jobs:
           export EFFECTCRAFT_HW_PROVIDER=nvenc
           truncate -s 32768 "$RUNNER_TEMP/frames"
           for mode in control spatial temporal lookahead; do
-            for rate in 1000 2000 0; do
+            for rate in 1000 2000 3000 0; do
               request="$rate"
               if [ "$rate" = 0 ]; then request='0,"hevc_cqp":24'; fi
               {
@@ -42,11 +55,16 @@ jobs:
               } | EFFECTCRAFT_NVENC_TRIAL="$mode" target/debug/hwencode-provider --effectcraft-helper | sed 's/^@ec-helper //' | tee "$RUNNER_TEMP/result"
               if [ "$rate" = 0 ]; then
                 jq -es 'length == 2 and (.[0].video.devices[0].encode | all(.rate_control == ["bitrate"])) and .[1].op == "error" and (.[1].message | contains("fixed QP"))' "$RUNNER_TEMP/result"
+              elif [ "$rate" = 3000 ]; then
+                jq -es 'length == 2 and .[1].op == "error" and (.[1].message | contains("unexpected IDR"))' "$RUNNER_TEMP/result"
               elif [ "$rate" = 2000 ] && [ "$mode" != control ]; then
                 jq -es 'length == 2 and .[1].op == "error" and (.[1].message | contains("no observable"))' "$RUNNER_TEMP/result"
               else
                 jq -es --arg mode "$mode" '
                   .[1].op == "encode.opened" and .[1].nvenc_trial.requested == $mode and
+                  .[1].live_probe.checked_packets == 7 and .[1].probe_frames == 15 and
+                  (if $mode == "lookahead" then .[1].nvenc_trial.observed_future_distance == 2 and .[1].nvenc_trial.probe_sessions == 8
+                   else .[1].nvenc_trial.observed_future_distance == null end) and
                   .[1].nvenc_trial.driver_readback == false and .[2].packets == [] and
                   (.[3].packets | length) == 1 and .[3].packets[0].key and
                   .[3].packets[0].pts == 0 and .[3].packets[0].dts == 0 and
