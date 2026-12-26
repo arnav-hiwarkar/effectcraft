@@ -243,11 +243,14 @@ fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, size: (u32, 
     }
 
     // Use the same source selection as draw_picture / composite_layer.
+    let track = r.track_matte(ctx, layer);
     let verified = cover.cloned().or_else(|| walk::Cover::read(r, ctx, layer));
     let (at, src, bounded) = if let Some(walk::Cover::Levels(frame, scale)) = verified {
         // Only a lone full-opacity layer can defer expansion to canvas_pixel.
         // The bind below also requires a single integer-aligned tap.
-        let direct = first && opacity >= 1.0 && layer.blend_mode == BlendMode::Normal;
+        // Matted and preserved pictures need the rounded texture anyway.
+        // Sending them through the raw single-tap guard also rejects rotations.
+        let direct = first && opacity >= 1.0 && layer.blend_mode == BlendMode::Normal && track.is_none() && !layer.preserve_transparency;
         let src = if direct { e.g.upload_movie_texture(&frame)? } else { e.upload_levels(&frame)? };
         let shape = Buf { img: Image { width: src.width, height: src.height, data: Vec::new() }, offset: [0.0; 2], scale };
         // All four components come from bytes, so no NaN or overflow is possible.
@@ -265,7 +268,7 @@ fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, size: (u32, 
         }
         (r.placement(ctx, layer, &st.body), e.g.upload_buf(&st.body)?, bounded_sprite(&st.body.img))
     };
-    let matte = match r.track_matte(ctx, layer) {
+    let matte = match track {
         Some((m, kind)) => Some((walk::placed_matte(e, r, ctx, m, size, [0, 0])?, kind)),
         None => None,
     };
@@ -347,15 +350,16 @@ impl Draw {
         if self.matte.is_none() && !self.preserve {
             return walk::place_uploaded(e, canvas, &self.src, &self.at, self.mode, self.opacity, levels);
         }
-        let blank = e.zeros(canvas.width, canvas.height);
-        let mut iso = walk::place_uploaded(e, &blank, &self.src, &self.at, BlendMode::Normal, 1.0, None);
+        // A declined pack kernel can still use the compositor's bounded
+        // placement, for example for minification or more than 32 samples.
+        let mut iso = walk::isolate(e, (canvas.width, canvas.height), &self.src, &self.at, 1.0);
         if let Some((img, kind)) = &self.matte {
-            iso = ops::matte_windows(e, &ops::Window::full(iso), img, *kind).img;
+            iso = ops::matte_windows(e, &iso, img, *kind);
         }
         if self.preserve {
-            iso = ops::preserve(e, &iso, canvas);
+            iso = ops::Window::full(ops::preserve(e, &iso, canvas));
         }
-        ops::blend_full(e, canvas, &iso, self.mode, self.opacity, self.at.seed, levels)
+        ops::blend_at(e, canvas, (&iso.img, iso.origin), self.mode, self.opacity, self.at.seed, levels)
     }
 
     fn plan(&self, size: (u32, u32), levels: Option<f32>, clear: bool, repeat: bool) -> Option<Plan> {
@@ -1009,11 +1013,18 @@ mod tests {
             p[3] = 255;
         }
         let source = Levels(Arc::new(Frame8 { width, height, rgba }), AtomicUsize::new(0));
-        for (opacity, bytes) in [(100.0, 4), (71.0, 16)] {
-            let layer = &mut s.p.comp_mut(s.cid).unwrap().layers[0];
+        let mut mask = s.solid([0.2, 0.5, 0.9], 17, 13);
+        mask.switches.video = false;
+        let mask_id = mask.id;
+        s.p.comp_mut(s.cid).unwrap().layers.push(mask);
+        for (opacity, angle, masked, bytes) in [(100.0, 0.0, false, 4), (71.0, 0.0, false, 16), (100.0, 17.0, true, 16)] {
+            let comp = s.p.comp_mut(s.cid).unwrap();
+            comp.layers[1].switches.video = !masked;
+            let layer = &mut comp.layers[0];
+            layer.track_matte = masked.then_some(TrackMatte { layer: mask_id, kind: MatteKind::LumaInverted });
             set(layer, "transform/position", v3(f64::from(width) * 0.5, f64::from(height) * 0.5));
             set(layer, "transform/opacity", Value::Scalar(opacity));
-            set(layer, "transform/rotation", Value::Scalar(0.0));
+            set(layer, "transform/rotation", Value::Scalar(angle));
             let mut r = Renderer::new(&s.p, &source, RenderOpts { backend: Backend::Gpu, ..opts() });
             r.accel = Some(gpu);
             let mode = Conversion::Rgb8(Codes420::Eight.into());

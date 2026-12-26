@@ -398,8 +398,8 @@ mod tests {
                     assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "pixel {i} {mode:?} {kind:?}");
                 }
             }
-            let a = ops::preserve_window(&mut e, &got, &dst);
-            let b = ops::preserve_window(&mut e, &want, &dst);
+            let a = ops::preserve(&mut e, &got, &dst);
+            let b = ops::preserve(&mut e, &want, &dst);
             let a = e.download(&a).unwrap();
             let b = e.download(&b).unwrap();
             assert!(a.data.iter().zip(&b.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)));
@@ -476,7 +476,7 @@ mod tests {
                 let read = |e: &mut Enc, image: &GpuImage| {
                     let output = if mode == BlendMode::Normal {
                         let iso = ops::matte(e, image, &dst, MatteKind::LumaInverted);
-                        let kept = ops::preserve(e, &iso, &dst);
+                        let kept = ops::preserve(e, &Window::full(iso), &dst);
                         ops::blend_full(e, &dst, &kept, BlendMode::Screen, 0.65, pl.seed, Some(255.0))
                     } else {
                         image.clone()

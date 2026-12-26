@@ -226,11 +226,7 @@ pub(crate) fn matte_windows(e: &mut Enc, iso: &Window, matte: &Window, kind: Mat
 }
 
 /// Preserve Transparency: multiply by the alpha below.
-pub fn preserve(e: &mut Enc, iso: &GpuImage, canvas: &GpuImage) -> GpuImage {
-    preserve_window(e, &Window::full(iso.clone()), canvas)
-}
-
-pub(crate) fn preserve_window(e: &mut Enc, iso: &Window, canvas: &GpuImage) -> GpuImage {
+pub(crate) fn preserve(e: &mut Enc, iso: &Window, canvas: &GpuImage) -> GpuImage {
     let out = e.scratch(canvas.width, canvas.height);
     let mut p = Params::default();
     p.u[1] = iso.bounds();

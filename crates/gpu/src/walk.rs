@@ -768,7 +768,7 @@ fn composite_iso_with(
 ) -> Option<()> {
     let mut iso = track_matte(e, r, ctx, layer, iso, matte_img, (canvas.width, canvas.height))?;
     if layer.preserve_transparency {
-        iso = Window::full(ops::preserve_window(e, &iso, canvas));
+        iso = Window::full(ops::preserve(e, &iso, canvas));
     }
     ops::blend_window(e, canvas, &iso, layer.blend_mode, opacity, layer.id.0 as u32, levels);
     Some(())
@@ -776,7 +776,7 @@ fn composite_iso_with(
 
 /// Keep the original placement for the dense fallback. A second evaluation
 /// could change a stateful expression and move the matte.
-fn isolate(e: &mut Enc, size: (u32, u32), src: &GpuImage, pl: &effectcraft_render::Placement, opacity: f32) -> Window {
+pub(crate) fn isolate(e: &mut Enc, size: (u32, u32), src: &GpuImage, pl: &effectcraft_render::Placement, opacity: f32) -> Window {
     if let Some(window) = ops::isolate(e, size, src, pl, opacity) {
         return window;
     }
