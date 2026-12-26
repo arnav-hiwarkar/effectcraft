@@ -636,42 +636,28 @@ fn bytes_row(warp: &AffineRow<'_>, bytes: &Bytes, y: usize, row: &mut [[u8; 4]])
 
 /// Draws `warps`, planned for `dst`'s size, one over the other. The result is that of drawing each
 /// of them on all of `dst` in turn; but a row is finished before the next ones are begun, so `dst`
-/// goes through memory once instead of once for each warp. `clear`: `dst` is all zeros, and may
-/// be memory that was not used yet.
-pub fn draw_warps<S: AsRef<Image> + Sync>(dst: &mut Image, warps: &[Warp<S>], clear: bool) {
-    draw_bands(&mut dst.data, dst.width as usize, warps, clear, |_| ());
+/// goes through memory once instead of once for each warp.
+pub fn draw_warps<S: AsRef<Image> + Sync>(dst: &mut Image, warps: &[Warp<S>]) {
+    draw_bands(&mut dst.data, dst.width as usize, warps, |_| ());
 }
 
 /// [`draw_warps`] on a canvas of bytes, `width` to a row, for warps that all draw them
 /// ([`Warp::draws_bytes`]). With `to`, the canvas becomes the bytes of the image it was.
-pub fn draw_warps_bytes<S: AsRef<Image> + Sync>(dst: &mut [[u8; 4]], width: u32, warps: &[Warp<S>], clear: bool, to: Option<Pack>) {
-    draw_bands(dst, width as usize, warps, clear, |band| {
+pub fn draw_warps_bytes<S: AsRef<Image> + Sync>(dst: &mut [[u8; 4]], width: u32, warps: &[Warp<S>], to: Option<Pack>) {
+    draw_bands(dst, width as usize, warps, |band| {
         if let Some(to) = to {
             to.convert(band);
         }
     });
 }
 
-fn draw_bands<D: Dot, S: AsRef<Image> + Sync>(dst: &mut [D], width: usize, warps: &[Warp<S>], clear: bool, done: impl Fn(&mut [D]) + Sync) {
+fn draw_bands<D: Dot, S: AsRef<Image> + Sync>(dst: &mut [D], width: usize, warps: &[Warp<S>], done: impl Fn(&mut [D]) + Sync) {
     if width == 0 {
         return;
     }
     dst.par_chunks_mut(width * BAND).enumerate().for_each(|(i, band)| {
         let top = i * BAND;
-        // Fresh memory that is read before it is written costs the system twice: first the shared
-        // page of zeros, then one of its own, which every core has to be told of.
-        let here = || warps.iter().filter(|warp| warp.y.start < top + BAND && top < warp.y.end);
-        if clear {
-            // (what no warp lands on stays unused)
-            let cols = here().map(|w| w.cols.clone()).reduce(|a, b| a.start.min(b.start)..a.end.max(b.end)).unwrap_or(0..0);
-            // (small ones far apart leave most of it unused too)
-            if cols.len() <= 2 * here().map(|w| w.cols.len()).sum::<usize>() {
-                for row in band.chunks_exact_mut(width) {
-                    row[cols.clone()].fill(D::default());
-                }
-            }
-        }
-        for warp in here() {
+        for warp in warps.iter().filter(|warp| warp.y.start < top + BAND && top < warp.y.end) {
             warp.band(top, band, width);
         }
         done(band);
@@ -1032,7 +1018,7 @@ mod tests {
             }
         }
         let mut got = Image::new(160, 110);
-        draw_warps(&mut got, &later, false);
+        draw_warps(&mut got, &later);
         let bits = |img: &Image| img.data.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>();
         assert!(bits(&got) == bits(&want));
         // What can't wait says so.
@@ -1075,12 +1061,12 @@ mod tests {
             later.push(*warp);
         }
         let mut got = vec![[0; 4]; 160 * 110];
-        draw_warps_bytes(&mut got, 160, &later[..3], true, None);
-        draw_warps_bytes(&mut got, 160, &later[3..], false, None);
+        draw_warps_bytes(&mut got, 160, &later[..3], None);
+        draw_warps_bytes(&mut got, 160, &later[3..], None);
         assert!(got.iter().map(|p| crate::expand_u8(*p)).eq(want.data.iter().copied()));
         for to in [Pack::Straight, Pack::Over([0.2, 0.4, 0.9]), Pack::Over([f32::INFINITY, 0.0, 0.0])] {
             let mut packed = vec![[0; 4]; 160 * 110];
-            draw_warps_bytes(&mut packed, 160, &later, true, Some(to));
+            draw_warps_bytes(&mut packed, 160, &later, Some(to));
             assert!(packed.as_flattened() == want.packed(to));
         }
     }
