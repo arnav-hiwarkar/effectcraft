@@ -163,11 +163,6 @@ impl<'a> WarpSource<'a> {
         Self { src, clear: None, reduced: Vec::new() }
     }
 
-    fn level(&mut self, m: &Mat3, inv: &mut Mat3) -> (&Image, &mut Option<ClearTiles>) {
-        let depth = warp_level(m, inv, self.src.width, self.src.height);
-        self.level_at(depth)
-    }
-
     fn level_at(&mut self, depth: usize) -> (&Image, &mut Option<ClearTiles>) {
         if depth == 0 {
             return (self.src, &mut self.clear);
@@ -898,8 +893,8 @@ impl Line<'_> {
 }
 
 /// Blend visible source samples and return the rectangle of changed pixels.
-fn affine_rows(dst: &mut Image, img: &Image, tiles: &mut Option<ClearTiles>, inv: &Mat3, rows: AffineRows, mix: &impl Mix) -> [usize; 4] {
-    affine_rows_at(dst, (0, 0), (img, None), tiles, inv, rows, mix)
+fn affine_rows(dst: &mut Image, source: (&Image, Option<window::Window>), tiles: &mut Option<ClearTiles>, inv: &Mat3, rows: AffineRows, mix: &impl Mix) -> [usize; 4] {
+    affine_rows_at(dst, (0, 0), source, tiles, inv, rows, mix)
 }
 
 // Subtract the crop origin only when indexing storage. Moving the matrix instead
@@ -1459,9 +1454,31 @@ fn composite_warp_impl(
         return miss(dst, opts.mode, opts.clip);
     }
     let Some(mut inv) = m.inverse() else { return miss(dst, opts.mode, opts.clip) };
-    let Some(Landing { x, y, cols }) = Landing::new((dst.width, dst.height), src, m, opts.clip) else { return miss(dst, opts.mode, opts.clip) };
+    let size = (dst.width, dst.height);
+    let Some(mut at) = Landing::new(size, src, m, opts.clip) else { return miss(dst, opts.mode, opts.clip) };
+    let (depth, level) = level_geometry(m, &mut inv, src.width, src.height);
+    // Immediate placements (including a large matte that declined isolation)
+    // otherwise reduce the entire source for even a tiny destination window.
+    // Accumulation owns a reusable pyramid across poses. Leave it intact.
+    let mut local = None;
+    if allow_fast && depth > 0 && !opts.mode.is_stencil() && finite_affine(&inv) {
+        if !at.tighten(&inv, level, size, opts.clip.is_some()) {
+            // Same empty changed-pixel sentinel as the affine row reduction.
+            return Some([u32::MAX, u32::MAX, 0, 0]);
+        }
+        if accumulate.is_none() && source.reduced.is_empty() {
+            local = window::reduce(src, std::iter::once((depth, &inv, &at)));
+        }
+    }
+    let Landing { x, y, cols } = at;
     let (x0, x1, y0, y1) = (x.start, x.end, y.start, y.end);
-    let (img, tiles) = source.level(m, &mut inv);
+    let mut local_tiles = None;
+    let (img, window, tiles) = if let Some((img, window)) = &local {
+        (img, Some(*window), &mut local_tiles)
+    } else {
+        let (img, tiles) = source.level_at(depth);
+        (img, None, tiles)
+    };
     let w = dst.width as usize;
     let affine = inv.is_affine();
     let mode = opts.mode;
@@ -1472,7 +1489,7 @@ fn composite_warp_impl(
     {
         let r = affine_rows(
             dst,
-            img,
+            (img, window),
             tiles,
             &inv,
             AffineRows { sampling: opts.sampling, opacity: 1.0, quantize: None, bounds: [x0, x1, y0, y1], cols: cols.clone() },
@@ -1484,7 +1501,7 @@ fn composite_warp_impl(
         let r = match mode {
             BlendMode::Normal => affine_rows(
                 dst,
-                img,
+                (img, window),
                 tiles,
                 &inv,
                 AffineRows { sampling: opts.sampling, opacity: op, quantize, bounds: [x0, x1, y0, y1], cols: cols.clone() },
@@ -1494,7 +1511,7 @@ fn composite_warp_impl(
                 let seed = opts.seed;
                 affine_rows(
                     dst,
-                    img,
+                    (img, window),
                     tiles,
                     &inv,
                     AffineRows { sampling: opts.sampling, opacity: op, quantize, bounds: [x0, x1, y0, y1], cols: cols.clone() },
@@ -1503,7 +1520,7 @@ fn composite_warp_impl(
             }
             _ => affine_rows(
                 dst,
-                img,
+                (img, window),
                 tiles,
                 &inv,
                 AffineRows { sampling: opts.sampling, opacity: op, quantize, bounds: [x0, x1, y0, y1], cols: cols.clone() },
@@ -2354,6 +2371,31 @@ mod tests {
         let (crop, x, y) = WarpSource::new(&src).isolated((edge, edge), &[m], &opts).unwrap();
         assert_eq!((x, y), (left, top));
         assert_eq!(crop, src.crop(0, 0, 9, 5));
+    }
+
+    #[test]
+    fn immediate_clipped_draws_match_prebuilt_whole_levels_and_keep_changed_bounds() {
+        let src = test_image(1025, 513, 27);
+        let canvas = test_image(157, 87, 7);
+        let clip = Some(Rect::new(41.0, 29.0, 58.0, 40.0));
+        let m = Mat3::layer_2d(vec2(481.5, 244.25), vec2(49.0, 34.0), vec2(-21.0, 21.0), 23.0);
+        let mut whole = WarpSource::new(&src);
+        let depth = warp_level(&m, &mut m.inverse().unwrap(), src.width, src.height);
+        whole.level_at(depth);
+        for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
+            for (mode, quantize) in [(BlendMode::Normal, None), (BlendMode::Screen, Some(32768.0)), (BlendMode::Dissolve, Some(255.0))] {
+                let opts = WarpOpts { clip, sampling, mode, opacity: 0.81, seed: 23 };
+                let mut expected = canvas.clone();
+                let changed = composite_warp_impl(&mut expected, &mut whole, &m, &opts, true, None, quantize);
+                let mut actual = canvas.clone();
+                let mut fresh = WarpSource::new(&src);
+                let drawn = composite_warp_impl(&mut actual, &mut fresh, &m, &opts, true, None, quantize);
+                assert!(fresh.reduced.is_empty(), "the clipped draw built a whole source level");
+                assert_ne!(actual, canvas);
+                assert_eq!(drawn, changed);
+                assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)));
+            }
+        }
     }
 
     #[test]
