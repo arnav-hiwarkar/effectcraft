@@ -102,7 +102,15 @@ fn lookahead_keeps_verified_groups_and_excludes_a_write_interrupted_before_hando
     let path = dir.path().join("groups.mp4");
     let rate = FrameRate::FPS_25;
     let mut project = Project::default();
-    let comp = Comp::new(64, 48, rate, rate.tick_of(5));
+    use effectcraft_project::{Keyframe, LayerSource, Solid, Value, build};
+
+    let mut comp = Comp::new(64, 48, rate, rate.tick_of(5));
+    let solid = Solid { width: 8, height: 8, color: [0.0, 1.0, 0.0], pixel_aspect: 1.0 };
+    let item = project.add_item("Card", Label::Red, None, ItemKind::Solid(solid));
+    let mut card = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (8, 8), None);
+    card.props.prop_mut("transform/position").unwrap().keys =
+        [(0, 8.0), (4, 56.0)].into_iter().map(|(k, x)| Keyframe::new(rate.tick_of(k), Value::Vec3([x, 24.0, 0.0]))).collect();
+    comp.layers.push(card);
     let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
     let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
     let mut output = OutputModule::for_format(OutputFormat::Hevc);
@@ -129,7 +137,6 @@ fn lookahead_keeps_verified_groups_and_excludes_a_write_interrupted_before_hando
     assert_eq!(POOL.receipt().live, held.bytes(Stage::Write));
     drop(held);
 
-    // Even with static pictures the short tail has a different action.
     // Withdraw permission as soon as both entries reach the private index.
     let mut interrupted = false;
     let grant = |_| {
@@ -143,6 +150,15 @@ fn lookahead_keeps_verified_groups_and_excludes_a_write_interrupted_before_hando
     let partial = worker.export(job(), &mut |_| true).unwrap();
     assert_eq!(partial.timing.reused_frames, u64::from(output.keyframe_interval));
     assert!(partial.timing.reused_frames < partial.frames);
+
+    // A shorter export consumes just the first group. Only the unused
+    // tail should count as waste, even though publication succeeds.
+    let waste = worker.receipt().wasted_frames;
+    assert!(worker.try_prepare(&job(), 0, 2, revision.clone(), &POOL, |_| true).unwrap());
+    let short = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(0), end: rate.tick_of(3) }, ..settings.clone() };
+    let clipped = worker.export(Job { settings: &short, ..job() }, &mut |_| true).unwrap();
+    assert_eq!(clipped.timing.reused_frames, clipped.frames);
+    assert_eq!(worker.receipt().wasted_frames - waste, partial.frames - clipped.frames);
 
     let prior = worker.receipt();
     assert!(worker.try_prepare(&job(), 0, 2, revision, &POOL, |_| true).unwrap());
