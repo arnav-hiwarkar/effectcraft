@@ -22,3 +22,17 @@ jobs:
         run: cargo test --manifest-path helpers/craft-hwencode/Cargo.toml --all-targets
       - name: Provider clippy
         run: cargo clippy --manifest-path helpers/craft-hwencode/Cargo.toml --all-targets
+  host:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run host hardware tests and the bridge receipt checks
+        run: |
+          cargo test -p effectcraft-helper-host --lib a_bridge_receipt
+          cargo test -p effectcraft-host --lib hardware::
