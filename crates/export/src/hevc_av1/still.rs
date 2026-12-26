@@ -14,6 +14,7 @@ use crate::reuse::Reservation;
 
 /// A weak owner prevents address recycling without holding the sample storage.
 /// Repacking identical pixels in a different allocation just misses.
+#[derive(Clone)]
 pub(super) enum Source {
     Packed(Weak<Frame420>),
     Deep(Weak<Planes<u16>>),
@@ -30,7 +31,7 @@ impl Source {
         }
     }
 
-    fn same(&self, other: &Self) -> bool {
+    pub(super) fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Packed(a), Self::Packed(b)) => a.ptr_eq(b),
             (Self::Deep(a), Self::Deep(b)) => a.ptr_eq(b),
