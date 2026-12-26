@@ -318,6 +318,37 @@ fn reused_placement_matches_identity_parent_through_clipping_and_shutter_samplin
 }
 
 #[test]
+fn odd_rotated_damage_includes_every_pose_and_refuses_camera_crossings() {
+    use effectcraft_geom::{Mat3, vec2};
+    use effectcraft_raster::{Sampling, WarpOpts, composite_warp};
+
+    let buf = crate::Buf { img: crate::Image::filled(17, 9, [1.0; 4]), offset: [0.0; 2], scale: 1.0 };
+    let (w, h) = (103, 71);
+    let poses = [
+        Mat3::translate(vec2(2.25, 7.5)) * Mat3::rotate_deg(89.999),
+        Mat3::translate(vec2(79.5, 68.75)) * Mat3::rotate_deg(-42.5) * Mat3::scale(vec2(-1.25, 0.75)),
+    ];
+    let mut at = crate::Placement { matrices: poses.to_vec(), sampling: Sampling::Bicubic, seed: 0 };
+    let rect = crate::layers::land_rect(&at, &buf, w, h);
+    assert!(rect.x1 < w || rect.y1 < h);
+    for pose in poses {
+        let mut image = crate::Image::new(w, h);
+        composite_warp(&mut image, &buf.img, &pose, &WarpOpts { sampling: at.sampling, ..Default::default() });
+        assert!(image.data.iter().any(|p| p[3] > 0.0));
+        for (i, px) in image.data.iter().enumerate().filter(|(_, p)| p[3] > 0.0) {
+            let (x, y) = (i as u32 % w, i as u32 / w);
+            assert!((rect.x0..rect.x1).contains(&x) && (rect.y0..rect.y1).contains(&y), "{px:?} at {x},{y}");
+        }
+    }
+    for depth in [[-1.0, 0.0, 17.0], [-1.0, 0.0, 8.0], [f64::INFINITY, 0.0, 1.0]] {
+        at.matrices.push(Mat3([[1.0, 0.0, 1.0], [0.0, 1.0, 1.0], depth]));
+        let r = crate::layers::land_rect(&at, &buf, w, h);
+        assert_eq!([r.x0, r.y0, r.x1, r.y1], [0, 0, w, h]);
+        at.matrices.pop();
+    }
+}
+
+#[test]
 fn a_blurred_layer_leaves_only_where_it_lands_to_requantise() {
     use crate::color::Region;
 
@@ -467,6 +498,39 @@ fn adjustment_bounds_fail_closed_on_overflow_and_expression_driven_reach() {
 }
 
 #[test]
+fn only_the_last_directional_pass_can_drop_the_adjustment_halo() {
+    let (mut p, cid, comp) = setup();
+    let mut layer = solid(&mut p, &comp, [1.0; 3], 7, 5);
+    layer.switches.adjustment = true;
+    let blur = |a, len| [("direction", Value::Scalar(a)), ("length", Value::Scalar(len))];
+    add_effect_200(&mut p, &mut layer, "ec.blur.directional", &blur(81.5, 5.25));
+    add_effect_200(&mut p, &mut layer, "ec.blur.directional", &blur(-46.0, 145.5));
+    let mut img = crate::Image::new(43, 27);
+    for (i, px) in img.data.iter_mut().enumerate() {
+        let a = (i * 37 % 1024) as f32 / 1023.0;
+        *px = [a, a * a, 0.25 * a, a];
+    }
+    let buf = crate::Buf { img, offset: [-4.5, 1.25], scale: 1.0 };
+    let window = effectcraft_effects::AdjustmentWindow { x: 0, y: 0, canvas_width: 43, output: Some([36, 22, 43, 27]) };
+    for terminal in [true, false] {
+        if !terminal {
+            add_effect_200(&mut p, &mut layer, "ec.channel.invert", &[]);
+        }
+        let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        let ctx = EvalCtx::new(&p, cid, &comp, Tick::ZERO);
+        let full = r.apply_effects(&ctx, &layer, buf.clone(), true);
+        let out = r.adjust_window(&ctx, &layer, buf.clone(), window);
+        if terminal {
+            assert_eq!(out.offset, [buf.offset[0] - 36.0, buf.offset[1] - 22.0]);
+            assert_eq!(out.img, full.img.crop(36, 22, 7, 5));
+        } else {
+            assert_eq!(out.offset, full.offset);
+            assert_eq!(out.img, full.img);
+        }
+    }
+}
+
+#[test]
 fn linear_blend_converts_the_covered_output_of_local_and_full_input_stacks() {
     let (mut p, cid, comp) = setup();
     p.settings.blend_linear = true;
@@ -475,7 +539,7 @@ fn linear_blend_converts_the_covered_output_of_local_and_full_input_stacks() {
         let v = ((i * 37 + i / 200) % 1024) as f32 / 1023.0;
         *px = [0.4 * v, 0.17 * v, 0.08, 0.5];
     }
-    for glow in [false, true] {
+    for (glow, directional) in [(false, false), (true, false), (false, true)] {
         let mut small = solid(&mut p, &comp, [1.0; 3], 32, 10);
         small.props.prop_mut("transform/position").unwrap().value = Value::Vec3([168.0, 74.0, 0.0]);
         let mut whole = solid(&mut p, &comp, [1.0; 3], 200, 100);
@@ -483,6 +547,8 @@ fn linear_blend_converts_the_covered_output_of_local_and_full_input_stacks() {
             layer.switches.adjustment = true;
             if glow {
                 add_effect_200(&mut p, layer, "ec.stylize.glow", &[("threshold", Value::Scalar(12.0))]);
+            } else if directional {
+                add_effect_200(&mut p, layer, "ec.blur.directional", &[("direction", Value::Scalar(42.5)), ("length", Value::Scalar(25.25))]);
             } else {
                 for (dim, radius) in [(1, 4.0), (2, 2.0)] {
                     add_effect_200(&mut p, layer, "ec.blur.gaussian", &[("dimensions", Value::Enum(dim)), ("blurriness", Value::Scalar(radius))]);
@@ -503,7 +569,7 @@ fn linear_blend_converts_the_covered_output_of_local_and_full_input_stacks() {
             for (i, &pixel) in actual.data.iter().enumerate() {
                 let (x, y) = (i % 200, i / 200);
                 let expected = if (152..184).contains(&x) && (69..79).contains(&y) { reference.data[i] } else { backdrop.data[i] };
-                assert_eq!(pixel, expected, "glow {glow}, {mode:?}, ({x},{y})");
+                assert_eq!(pixel, expected, "glow {glow}, directional {directional}, {mode:?}, ({x},{y})");
             }
         }
     }
@@ -540,6 +606,17 @@ fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
             ],
             0.0,
         ),
+        (
+            vec![
+                ("ec.blur.directional", vec![("direction", Value::Scalar(33.75)), ("length", Value::Scalar(7.5))]),
+                ("ec.noise.addgrain", vec![]),
+                ("ec.blur.directional", vec![("direction", Value::Scalar(-68.0)), ("length", Value::Scalar(4.25))]),
+            ],
+            0.0,
+        ),
+        (vec![("ec.blur.directional", vec![("direction", Value::Scalar(-48.5)), ("length", Value::Scalar(31.5))])], 0.0),
+        (vec![("ec.blur.gaussian", vec![("blurriness", Value::Scalar(4.0)), ("dimensions", Value::Enum(2))])], 0.0),
+        (vec![("ec.blur.fastbox", vec![("radius", Value::Scalar(1.75)), ("dimensions", Value::Enum(1))])], 1e-5),
         (vec![blur(4.0), ("ec.channel.invert", vec![]), blur(5.0)], 0.0),
         (vec![blur(14.0), ("ec.blur.fastbox", vec![("radius", Value::Scalar(2.5)), ("iterations", Value::Scalar(3.0))])], 1e-5),
     ];
@@ -548,6 +625,10 @@ fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
         for base in [&small, &masked] {
             let mut layer = base.clone();
             layer.switches.adjustment = true;
+            if stack.iter().any(|(id, _)| *id == "ec.blur.directional") {
+                layer.props.prop_mut("transform/rotation").unwrap().keys =
+                    vec![Keyframe::new(Tick::ZERO, Value::Scalar(-21.0)), Keyframe::new(end, Value::Scalar(94.0))];
+            }
             for (id, params) in stack {
                 add_effect_200(&mut p, &mut layer, id, params);
             }

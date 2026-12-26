@@ -1385,55 +1385,25 @@ impl<'a> Renderer<'a> {
         // reach below. Keep the empty fast path for expression-free stacks.
         if empty {
             let stateful = layer.switches.effects && layer.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled && cache::has_expression(g)));
-            if !stateful {
-                return Region::Empty;
+            if stateful {
+                let _ = self.adjusted_backdrop(ctx, layer, canvas.image(), whole);
             }
-        }
-        // Effects that read around a pixel need the comp below beyond the layer as well.
-        let seen = self.adjustment_reach(ctx, layer).map_or(whole, |[rx, ry]| {
-            let (x1, y1) = (covered.x1.saturating_add(rx), covered.y1.saturating_add(ry));
-            color::PxRect { x0: covered.x0.saturating_sub(rx), y0: covered.y0.saturating_sub(ry), x1, y1 }.clamp_to(size.0, size.1)
-        });
-        let (width, height) = (seen.x1 - seen.x0, seen.y1 - seen.y0);
-        let canvas = canvas.image();
-        let (ox, oy) = self.out_offset();
-        let o = [-ox - f64::from(seen.x0), -oy - f64::from(seen.y0)];
-        let img = if seen == whole { canvas.clone() } else { canvas.crop(i64::from(seen.x0), i64::from(seen.y0), width, height) };
-        let mut below = Buf { img, offset: o, scale: self.opts.scale };
-        // Effects run in the working space, not the linear blending space.
-        if let Some(c) = self.pipe.from_blend() {
-            color::convert(&mut below.img, &c);
-        }
-        let mut adjusted = if seen == whole {
-            self.apply_effects(ctx, layer, below, true)
-        } else {
-            let window = effectcraft_effects::AdjustmentWindow { x: seen.x0, y: seen.y0, canvas_width: size.0 };
-            self.adjust_window(ctx, layer, below, window)
-        };
-        if empty {
             return Region::Empty;
         }
-        // An effect that changed the frame (Motion Tile's Output size): back onto the canvas.
-        if let Some((dx, dy)) =
-            effectcraft_effects::adjustment_crop(adjusted.offset, o, (adjusted.img.width, adjusted.img.height), (width, height))
-        {
-            adjusted.img = adjusted.img.crop(dx, dy, width, height);
-        }
-        if adjusted.img.width != width || adjusted.img.height != height {
-            return Region::Full;
-        }
+        let canvas = canvas.image();
+        let Some((mut adjusted, seen)) = self.adjusted_backdrop(ctx, layer, canvas, covered) else { return Region::Full };
         // The adjusted pixel of the first covered one.
         let (left, top) = (covered.x0 - seen.x0, covered.y0 - seen.y0);
         if let Some(c) = self.pipe.to_blend() {
             // The return transform is pixel-local even when the stack was
             // unbounded. Its coordinates are relative to the effect input.
             let output = color::PxRect { x0: left, y0: top, x1: covered.x1 - seen.x0, y1: covered.y1 - seen.y0 };
-            color::convert_rect(&mut adjusted.img, output, &c);
+            color::convert_rect(&mut adjusted, output, &c);
         }
         if layer.blend_mode != BlendMode::Normal {
             // The adjusted comp is a layer in that mode over the comp below, as in After Effects:
             // an adjustment layer with no effects in Screen screens the comp with itself (#2618).
-            let mut iso = adjusted.img;
+            let mut iso = adjusted;
             if covered != seen {
                 iso = iso.crop(i64::from(left), i64::from(top), covered.x1 - covered.x0, covered.y1 - covered.y0);
             }
@@ -1447,10 +1417,10 @@ impl<'a> Renderer<'a> {
             canvas.blend_from_at(&iso, covered.x0, covered.y0, layer.blend_mode, opacity, layer.id.0 as u32);
             return Region::Rect(covered);
         }
-        let (stride, from) = (size.0 as usize, width as usize);
+        let (stride, from) = (size.0 as usize, adjusted.width as usize);
         let cols = covered.x0 as usize..covered.x1 as usize;
         canvas.data[covered.y0 as usize * stride..covered.y1 as usize * stride].par_chunks_mut(stride).enumerate().for_each(|(j, row)| {
-            let adjusted = &adjusted.img.data[(top as usize + j) * from + left as usize..];
+            let adjusted = &adjusted.data[(top as usize + j) * from + left as usize..];
             let matte = matte.as_ref().map(|m| &m.image.data[j * m.image.width as usize..]);
             for (x, (c, a)) in row[cols.clone()].iter_mut().zip(adjusted).enumerate() {
                 let k = matte.map_or(1.0, |m| m[x][3]) * opacity;
@@ -1460,6 +1430,82 @@ impl<'a> Renderer<'a> {
             }
         });
         Region::Rect(covered)
+    }
+
+    /// One directional kernel reads the unchanged backdrop. Without a
+    /// colour conversion it can borrow even a whole-canvas input.
+    fn directional_backdrop(&self, ctx: &EvalCtx, layer: &Layer, canvas: &Image, covered: color::PxRect) -> Option<Image> {
+        let fx = layer.effects().filter(|_| layer.switches.effects)?;
+        let mut enabled = fx.groups().filter(|g| g.enabled);
+        let g = enabled.next()?;
+        if !matches!(&g.kind, effectcraft_project::GroupKind::Effect { effect } if effect == "ec.blur.directional")
+            || enabled.next().is_some()
+            || self.active_accel().is_some()
+            || self.pipe.from_blend().is_some()
+            || !self.opts.scale.is_finite()
+            || self.opts.scale <= 0.0
+            || fx.any_prop(&mut |p| p.has_expression())
+        {
+            return None;
+        }
+        let params = effectcraft_effects::flatten_params(g, &mut |p| ctx.value(layer, p));
+        let output = [covered.x0, covered.y0, covered.x1, covered.y1];
+        let length = params.f("length") * self.opts.scale;
+        let mut img = effectcraft_raster::directional_blur_region(canvas, params.f("direction"), length, [0; 2], output)?;
+        // Match run_effect_stack before opacity, matte and blend.
+        self.pipe.quantize(&mut img);
+        Some(img)
+    }
+
+    /// Return working-space pixels and the exact rectangle they occupy in the canvas.
+    fn adjusted_backdrop(&self, ctx: &EvalCtx, layer: &Layer, canvas: &Image, covered: color::PxRect) -> Option<(Image, color::PxRect)> {
+        if let Some(img) = self.directional_backdrop(ctx, layer, canvas, covered) {
+            return Some((img, covered));
+        }
+        let size = (canvas.width, canvas.height);
+        let whole = color::PxRect { x0: 0, y0: 0, x1: size.0, y1: size.1 };
+        // Effects that read around a pixel need the comp below beyond the layer as well.
+        let reach = self.adjustment_reach(ctx, layer);
+        let seen = reach.map_or(whole, |[rx, ry]| {
+            let (x1, y1) = (covered.x1.saturating_add(rx), covered.y1.saturating_add(ry));
+            color::PxRect { x0: covered.x0.saturating_sub(rx), y0: covered.y0.saturating_sub(ry), x1, y1 }.clamp_to(size.0, size.1)
+        });
+        let (width, height) = (seen.x1 - seen.x0, seen.y1 - seen.y0);
+        let (ox, oy) = self.out_offset();
+        let o = [-ox - f64::from(seen.x0), -oy - f64::from(seen.y0)];
+        let img = if seen == whole { canvas.clone() } else { canvas.crop(i64::from(seen.x0), i64::from(seen.y0), width, height) };
+        let mut below = Buf { img, offset: o, scale: self.opts.scale };
+        // Effects run in the working space, not the linear blending space.
+        if let Some(c) = self.pipe.from_blend() {
+            color::convert(&mut below.img, &c);
+        }
+        // Even when a long blur needs the whole canvas as input, its
+        // final outputs need only cover the adjustment matte.
+        let (left, top) = (covered.x0 - seen.x0, covered.y0 - seen.y0);
+        let output = (reach.is_some() && covered != seen).then_some([left, top, covered.x1 - seen.x0, covered.y1 - seen.y0]);
+        let mut adjusted = if seen == whole && output.is_none() {
+            self.apply_effects(ctx, layer, below, true)
+        } else {
+            let window = effectcraft_effects::AdjustmentWindow { x: seen.x0, y: seen.y0, canvas_width: size.0, output };
+            self.adjust_window(ctx, layer, below, window)
+        };
+        // Accept a compact result only on the exact requested grid. All
+        // other effects keep the usual frame-change and crop handling.
+        let compact_offset = [o[0] - f64::from(left), o[1] - f64::from(top)];
+        let compact_size = (covered.x1 - covered.x0, covered.y1 - covered.y0);
+        if output.is_some() && adjusted.offset == compact_offset && (adjusted.img.width, adjusted.img.height) == compact_size {
+            return Some((adjusted.img, covered));
+        }
+        // An effect that changed the frame (Motion Tile's Output size): back onto the canvas.
+        if let Some((dx, dy)) =
+            effectcraft_effects::adjustment_crop(adjusted.offset, o, (adjusted.img.width, adjusted.img.height), (width, height))
+        {
+            adjusted.img = adjusted.img.crop(dx, dy, width, height);
+        }
+        if adjusted.img.width != width || adjusted.img.height != height {
+            return None;
+        }
+        Some((adjusted.img, seen))
     }
 
     /// How many pixels of the comp below, around each it changes, the adjustment layer's effects
@@ -1480,7 +1526,7 @@ impl<'a> Renderer<'a> {
         });
         // Each effect reads what the one before it made. Noise needs the
         // canvas coordinates even though it reads no neighbouring pixels.
-        let mut noise = false;
+        let (mut uses_origin, mut other_spatial) = (false, false);
         let reach = fx.groups().filter(|g| g.enabled).try_fold([0_u32; 2], |reach, g| {
             let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { return None };
             if cache::pointwise_effect(effect) || effectcraft_effects::audio_fx::is_audio_effect(effect) {
@@ -1488,7 +1534,7 @@ impl<'a> Renderer<'a> {
             }
             let params = effectcraft_effects::flatten_params(g, &mut |p| ctx.value(layer, p));
             if effectcraft_effects::noise_accepts_window(effect, &params, self.opts.scale) {
-                noise = true;
+                uses_origin = true;
                 return Some(reach);
             }
             let [x, y] = if edge_sensitive {
@@ -1496,11 +1542,16 @@ impl<'a> Renderer<'a> {
             } else {
                 effectcraft_effects::blur_reach_xy(effect, &params, self.opts.scale)?
             };
+            if effect == "ec.blur.directional" {
+                uses_origin = true;
+            } else {
+                other_spatial |= x != 0 || y != 0;
+            }
             Some([reach[0].checked_add(x)?, reach[1].checked_add(y)?])
         })?;
-        // Do not introduce a different running-sum start into a formerly
-        // full-canvas blur mixed with grain.
-        (!noise || reach == [0; 2]).then_some(reach)
+        // Keep the full-canvas running-sum start when combined with
+        // a previously unbounded origin-dependent effect.
+        (!(uses_origin && other_spatial)).then_some(reach)
     }
 
     /// Does the adjustment layer cover every canvas pixel fully? The usual one does: a solid of

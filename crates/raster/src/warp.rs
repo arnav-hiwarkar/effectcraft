@@ -2310,6 +2310,25 @@ mod tests {
     }
 
     #[test]
+    fn nearly_perpendicular_rows_can_cross_the_edge_at_the_far_end() {
+        let n = 8191;
+        for (p, step) in [(-1.0 - 2e-9, 5e-13), (18.0 + 2e-9, -5e-13)] {
+            let (lo, hi) = span(p, step, -1.0, 18.0, n);
+            let hit = |i: usize| (-1.0..=18.0).contains(&(p + step * i as f64));
+            assert!(!hit(0) && hit(n - 1));
+            assert!((0..n).filter(|&i| hit(i)).all(|i| (lo..hi).contains(&i)));
+        }
+    }
+
+    #[test]
+    fn isolated_shutter_declines_an_overflowing_inverse() {
+        let src = test_image(17, 9, 3);
+        let huge = Mat3([[1e-200, 0.0, 1e150], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        let poses = [Mat3::IDENTITY, huge];
+        assert!(WarpSource::new(&src).isolated((93, 57), &poses, &WarpOpts::default()).is_none());
+    }
+
+    #[test]
     fn cropped_warps_keep_canvas_sampling_and_dissolve_coordinates() {
         let src = test_image(39, 27, 13);
         let mats = [

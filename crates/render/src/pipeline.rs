@@ -1458,6 +1458,10 @@ impl<'a> Renderer<'a> {
             None => std::sync::OnceLock::new(),
         });
         let host = FxHost { r: self, ctx, layer, origin, index: 0, original: original.as_ref(), aux: &Default::default() };
+        // Intermediate steps must materialize the halo for downstream
+        // readers. Only the last standalone CPU step may return less.
+        let mut window = window;
+        let output = window.as_mut().and_then(|w| w.output.take());
         let env = EffectEnv {
             adjustment_window: window,
             masks: &mask_shapes,
@@ -1636,7 +1640,12 @@ impl<'a> Renderer<'a> {
             k += 1;
             let params = pending.take().unwrap_or_else(|| self.effect_params(ctx, layer, g));
             let host = FxHost { index: i, ..host };
-            let env = EffectEnv { host: Some(&host), effect_index: i, ..env };
+            let mut env = EffectEnv { host: Some(&host), effect_index: i, ..env };
+            if k == stack.len()
+                && let Some(w) = &mut env.adjustment_window
+            {
+                w.output = output;
+            }
             let ectx = EffectCtx { params: &params, time: lt.seconds(), layer_size, seed: g.uid as u32, adjustment, env };
             previous_control = run_cpu(target, &FxStep { spec, ctx: ectx }, previous_control, timing.as_deref_mut());
         }
