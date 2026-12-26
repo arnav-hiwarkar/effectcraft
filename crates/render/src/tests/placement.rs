@@ -498,6 +498,39 @@ fn adjustment_bounds_fail_closed_on_overflow_and_expression_driven_reach() {
 }
 
 #[test]
+fn only_the_last_directional_pass_can_drop_the_adjustment_halo() {
+    let (mut p, cid, comp) = setup();
+    let mut layer = solid(&mut p, &comp, [1.0; 3], 7, 5);
+    layer.switches.adjustment = true;
+    let blur = |a, len| [("direction", Value::Scalar(a)), ("length", Value::Scalar(len))];
+    add_effect_200(&mut p, &mut layer, "ec.blur.directional", &blur(81.5, 5.25));
+    add_effect_200(&mut p, &mut layer, "ec.blur.directional", &blur(-46.0, 145.5));
+    let mut img = crate::Image::new(43, 27);
+    for (i, px) in img.data.iter_mut().enumerate() {
+        let a = (i * 37 % 1024) as f32 / 1023.0;
+        *px = [a, a * a, 0.25 * a, a];
+    }
+    let buf = crate::Buf { img, offset: [-4.5, 1.25], scale: 1.0 };
+    let window = effectcraft_effects::AdjustmentWindow { x: 0, y: 0, canvas_width: 43, output: Some([36, 22, 43, 27]) };
+    for terminal in [true, false] {
+        if !terminal {
+            add_effect_200(&mut p, &mut layer, "ec.channel.invert", &[]);
+        }
+        let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        let ctx = EvalCtx::new(&p, cid, &comp, Tick::ZERO);
+        let full = r.apply_effects(&ctx, &layer, buf.clone(), true);
+        let out = r.adjust_window(&ctx, &layer, buf.clone(), window);
+        if terminal {
+            assert_eq!(out.offset, [buf.offset[0] - 36.0, buf.offset[1] - 22.0]);
+            assert_eq!(out.img, full.img.crop(36, 22, 7, 5));
+        } else {
+            assert_eq!(out.offset, full.offset);
+            assert_eq!(out.img, full.img);
+        }
+    }
+}
+
+#[test]
 fn linear_blend_converts_the_covered_output_of_local_and_full_input_stacks() {
     let (mut p, cid, comp) = setup();
     p.settings.blend_linear = true;

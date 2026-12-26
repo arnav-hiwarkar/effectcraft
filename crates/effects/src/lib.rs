@@ -753,6 +753,9 @@ pub struct AdjustmentWindow {
     pub x: u32,
     pub y: u32,
     pub canvas_width: u32,
+    /// Only the final step can return this smaller half-open output,
+    /// in pixels relative to the input window.
+    pub output: Option<[u32; 4]>,
 }
 
 /// Extra context the renderer may supply (all optional; `Default` is "nothing known").

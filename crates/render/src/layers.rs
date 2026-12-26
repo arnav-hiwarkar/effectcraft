@@ -1320,7 +1320,8 @@ impl<'a> Renderer<'a> {
             return Region::Empty;
         }
         // Effects that read around a pixel need the comp below beyond the layer as well.
-        let seen = self.adjustment_reach(ctx, layer).map_or(whole, |[rx, ry]| {
+        let reach = self.adjustment_reach(ctx, layer);
+        let seen = reach.map_or(whole, |[rx, ry]| {
             let (x1, y1) = (covered.x1.saturating_add(rx), covered.y1.saturating_add(ry));
             color::PxRect { x0: covered.x0.saturating_sub(rx), y0: covered.y0.saturating_sub(ry), x1, y1 }.clamp_to(size.0, size.1)
         });
@@ -1334,11 +1335,25 @@ impl<'a> Renderer<'a> {
         if let Some(c) = self.pipe.from_blend() {
             color::convert(&mut below.img, &c);
         }
-        let mut adjusted = if seen == whole {
+        // Even when a long blur needs the whole canvas as input, its
+        // final outputs need only cover the adjustment matte.
+        let (left, top) = (covered.x0 - seen.x0, covered.y0 - seen.y0);
+        let output = (reach.is_some() && covered != seen).then_some([left, top, covered.x1 - seen.x0, covered.y1 - seen.y0]);
+        let mut adjusted = if seen == whole && output.is_none() {
             self.apply_effects(ctx, layer, below, true)
         } else {
-            let window = effectcraft_effects::AdjustmentWindow { x: seen.x0, y: seen.y0, canvas_width: size.0 };
+            let window = effectcraft_effects::AdjustmentWindow { x: seen.x0, y: seen.y0, canvas_width: size.0, output };
             self.adjust_window(ctx, layer, below, window)
+        };
+        // Accept a compact result only on the exact requested grid. All
+        // other effects keep the usual frame-change and crop handling.
+        let compact_offset = [o[0] - f64::from(left), o[1] - f64::from(top)];
+        let compact_size = (covered.x1 - covered.x0, covered.y1 - covered.y0);
+        let compact = output.is_some() && adjusted.offset == compact_offset && (adjusted.img.width, adjusted.img.height) == compact_size;
+        let (seen, o, (width, height)) = if compact {
+            (covered, compact_offset, compact_size)
+        } else {
+            (seen, o, (width, height))
         };
         // An effect that changed the frame (Motion Tile's Output size): back onto the canvas.
         if let Some((dx, dy)) =

@@ -324,8 +324,16 @@ pub fn directional_blur(img: &Image, angle_deg: f64, length: f64) -> Image {
 /// Directional blur of a window whose top-left pixel is at origin.
 /// Only the interior with the full tap support is valid away from canvas edges.
 pub fn directional_blur_at(img: &Image, angle_deg: f64, length: f64, origin: [u32; 2]) -> Image {
-    if !(0.5..f64::INFINITY).contains(&length) || !angle_deg.is_finite() {
-        return img.clone();
+    directional_blur_region(img, angle_deg, length, origin, [0, 0, img.width, img.height]).unwrap_or_else(|| img.clone())
+}
+
+/// Compute only the requested half-open output in input-local pixels.
+/// Keep all input taps, including those outside the output rectangle.
+/// Decline an empty, out-of-range or inactive request before allocating.
+pub fn directional_blur_region(img: &Image, angle_deg: f64, length: f64, origin: [u32; 2], output: [u32; 4]) -> Option<Image> {
+    let [x0, y0, x1, y1] = output;
+    if x0 >= x1 || y0 >= y1 || x1 > img.width || y1 > img.height || !(0.5..f64::INFINITY).contains(&length) || !angle_deg.is_finite() {
+        return None;
     }
     let [dx, dy] = directional_axis(angle_deg);
     let n = (length.ceil() as usize).saturating_mul(2).saturating_add(1).clamp(3, 257);
@@ -336,11 +344,11 @@ pub fn directional_blur_at(img: &Image, angle_deg: f64, length: f64, origin: [u3
         })
         .collect();
     let [left, top] = origin.map(f64::from);
-    let mut out = Image::new(img.width, img.height);
+    let mut out = Image::new(x1 - x0, y1 - y0);
     out.rows_mut().for_each(|(y, row)| {
-        let cy = top + y as f64 + 0.5;
+        let cy = top + f64::from(y0) + y as f64 + 0.5;
         for (x, px) in row.iter_mut().enumerate() {
-            let cx = left + x as f64 + 0.5;
+            let cx = left + f64::from(x0) + x as f64 + 0.5;
             let mut acc = [0.0f32; 4];
             for &(u, v) in &offsets {
                 // Round the tap on the original canvas before rebasing storage.
@@ -352,7 +360,7 @@ pub fn directional_blur_at(img: &Image, angle_deg: f64, length: f64, origin: [u3
             *px = acc.map(|v| v / n as f32);
         }
     });
-    out
+    Some(out)
 }
 
 /// Samples [`radial_blur`] averages per pixel at every amount, so the work per pixel stays the
@@ -434,6 +442,10 @@ mod tests {
                 let (r, b) = ((x + 7 + rx).min(img.width), (y + 5 + ry).min(img.height));
                 let input = img.crop(i64::from(l), i64::from(t), r - l, b - t);
                 let out = directional_blur_at(&input, angle, length, [l, t]);
+                let region = [x - l, y - t, x - l + 7, y - t + 5];
+                let compact = directional_blur_region(&input, angle, length, [l, t], region).unwrap();
+                assert!(compact.data.len() < input.data.len());
+                assert_eq!(compact, out.crop(i64::from(x - l), i64::from(y - t), 7, 5));
                 for j in y..y + 5 {
                     for i in x..x + 7 {
                         // Original full-canvas tap ladder, independent of the window plan.
@@ -450,6 +462,9 @@ mod tests {
                     }
                 }
             }
+        }
+        for bad in [[0, 0, u32::MAX, 5], [7, 2, 6, 3], [0, 0, 1, 0], [1, 0, 2, img.height + 1]] {
+            assert!(directional_blur_region(&img, 45.0, 200.0, [0; 2], bad).is_none());
         }
         let [x, y] = directional_reach(-45.0, f64::MAX).unwrap();
         assert!(x >= img.width && y >= img.height);

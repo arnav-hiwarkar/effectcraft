@@ -148,7 +148,17 @@ fn directional(ctx: &EffectCtx, mut b: Buf) -> Buf {
         b.pad(blur_pad(len.ceil() as usize, 1));
     }
     let origin = ctx.env.adjustment_window.map_or([0; 2], |r| [r.x, r.y]);
-    b.img = effectcraft_raster::directional_blur_at(&b.img, ctx.params.f("direction"), len, origin);
+    let angle = ctx.params.f("direction");
+    if ctx.adjustment
+        && let Some(output) = ctx.env.adjustment_window.and_then(|r| r.output)
+        && let Some(img) = effectcraft_raster::directional_blur_region(&b.img, angle, len, origin, output)
+    {
+        b.img = img;
+        b.offset[0] -= f64::from(output[0]);
+        b.offset[1] -= f64::from(output[1]);
+    } else {
+        b.img = effectcraft_raster::directional_blur_at(&b.img, angle, len, origin);
+    }
     b
 }
 
