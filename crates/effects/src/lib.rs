@@ -103,14 +103,14 @@ use effectcraft_project::build::Ids;
 use effectcraft_project::{GroupKind, ParamUi, PropGroup, Property};
 pub use effectcraft_raster::{AuxChannels, Image};
 pub use misc::{
-    GLOW_GAIN, GLOW_KNEE, INVERT_ALPHA, INVERT_CHANNELS, blur_padding, blur_reach, blur_reach_axes, drop_shadow_pad, glow_ab_t, glow_operation, glow_sigma,
+    GLOW_GAIN, GLOW_KNEE, INVERT_ALPHA, INVERT_CHANNELS, blur_padding, blur_reach, blur_reach_xy, drop_shadow_pad, glow_ab_t, glow_operation, glow_sigma,
     linear_wipe_axis, linear_wipe_sigma, radial_wipe_sigma, radial_wipe_wedge, venetian_cover, venetian_origin,
 };
 pub use sim::particle_state;
 pub use sim3::{PgBlit, PgPlan, playground_plan, playground_state};
 pub use stylize2::{strobe_on, strobe_seed};
 // CPU helpers the GPU kernels share (effectcraft-gpu).
-pub use blur2::{CAMERA_LENS_MAX_RADIUS, camera_lens_plain, camera_lens_radius, camera_lens_spans, radial_fast_pad};
+pub use blur2::{CAMERA_LENS_MAX_RADIUS, camera_lens_plain, camera_lens_radius, camera_lens_spans, edge_blur_reach, radial_fast_pad};
 pub use generate::{cell_size, four_color_jitter, four_color_softening, gen_mode};
 pub use generate2::pattern_kind as cell_pattern_kind;
 pub use generate2::{BoltSeg, Contour, Ghost, RadioPlan, Wave, flare_ghosts, flare_style, lightning_segments, radio_plan};
@@ -380,7 +380,7 @@ impl Buf {
     /// The proposed width and height can change a later effect's padding budget.
     pub fn trim_if(&mut self, accept: impl FnOnce([u32; 2]) -> bool) {
         let (w, h) = (self.img.width, self.img.height);
-        let [x0, y0, x1, y1] = drawn_rect(&self.img);
+        let [x0, y0, x1, y1] = self.img.drawn_rect();
         let from = |v: u32| v.saturating_sub(2) / GRID_ALIGN * GRID_ALIGN;
         let to = |v: u32, end: u32| v.saturating_add(2).div_ceil(GRID_ALIGN).saturating_mul(GRID_ALIGN).min(end);
         let (x0, y0, x1, y1) = (from(x0), from(y0), to(x1, w), to(y1, h));
@@ -408,25 +408,6 @@ impl Buf {
         self.offset[0] += eff as f64;
         self.offset[1] += eff as f64;
     }
-}
-
-/// The rectangle `[x0, y0, x1, y1]` outside which every channel of `img` is zero (NaN is not). An
-/// opaque picture is known by its edges.
-fn drawn_rect(img: &Image) -> [u32; 4] {
-    let w = img.width.max(1) as usize;
-    let drawn = |p: &effectcraft_raster::Px| p.iter().any(|v| *v != 0.0);
-    let mut rows = img.data.chunks_exact(w);
-    let Some(top) = rows.position(|row| row.iter().any(drawn)) else { return [0; 4] };
-    let bottom = rows.rposition(|row| row.iter().any(drawn)).map_or(top + 1, |last| top + last + 2);
-    let (mut left, mut right) = (w, 0);
-    for row in img.data.chunks_exact(w).take(bottom).skip(top) {
-        left = row[..left].iter().position(drawn).unwrap_or(left);
-        right += row[right..].iter().rposition(drawn).map_or(0, |last| last + 1);
-        if left == 0 && right == w {
-            break;
-        }
-    }
-    [left, top, right, bottom].map(|v| v as u32)
 }
 
 /// The most pixels a `w` × `h` effect buffer may grow to: 16 Mpx (256 MiB of f32 RGBA) or four
