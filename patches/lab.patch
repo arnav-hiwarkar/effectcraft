@@ -4953,7 +4953,7 @@ index bd98d339c1..004bfd377c 100644
 +    }
 +}
 diff --git a/crates/video/src/hevc/encode/mod.rs b/crates/video/src/hevc/encode/mod.rs
-index bdbc9cdb50..39550a3b59 100644
+index bdbc9cdb50..6897440311 100644
 --- a/crates/video/src/hevc/encode/mod.rs
 +++ b/crates/video/src/hevc/encode/mod.rs
 @@ -3,7 +3,7 @@
@@ -5148,7 +5148,7 @@ index bdbc9cdb50..39550a3b59 100644
  
          // slice_segment_header() (7.3.6.1)
          let mut bw = BitWriter::new();
-@@ -389,35 +492,60 @@ impl Encoder {
+@@ -389,35 +492,62 @@ impl Encoder {
              bw.write_ue(5 - MAX_MERGE_CAND as u32); // five_minus_max_num_merge_cand
          }
          bw.write_se(qp - 26); // slice_qp_delta (init_qp = 26)
@@ -5216,9 +5216,11 @@ index bdbc9cdb50..39550a3b59 100644
 +
 +        self.rested += fc.rested as u64;
 +        let stable = self.rest && refp == Some(&fc.rec) && self.blk == fc.blk;
-+        self.blk = fc.blk;
++        // The coder still borrows the previous block grid until its last use.
++        let (blk, rec) = (fc.blk, fc.rec);
++        self.blk = blk;
 +        self.recon = Default::default();
-+        self.reference = Some(fc.rec);
++        self.reference = Some(rec);
 +        if stable {
 +            self.repeat = Some(Repeat { src, qp, substreams: substreams.clone() });
 +        }
@@ -5227,7 +5229,7 @@ index bdbc9cdb50..39550a3b59 100644
  }
  
  #[cfg(test)]
-@@ -439,6 +567,31 @@ mod timestamp_tests {
+@@ -439,6 +569,31 @@ mod timestamp_tests {
          }
      }
  
