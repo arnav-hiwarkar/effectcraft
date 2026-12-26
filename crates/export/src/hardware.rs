@@ -253,6 +253,11 @@ pub trait HardwareJob: Send {
     fn repeat_surface(&mut self) -> Result<bool> {
         Ok(false)
     }
+    /// Some opts into retained input and counts how many of those repeat
+    /// submissions were fulfilled without sending a picture to the encoder.
+    fn replayed_surfaces(&self) -> Option<u64> {
+        None
+    }
     /// Low-aligned planar 10-bit codes in the same order as submit.
     fn submit10(&mut self, _y: &[u16], _u: &[u16], _v: &[u16]) -> Result<()> {
         Err(ExportError::Unsupported("no hardware Main10 input".into()))
@@ -519,7 +524,10 @@ impl<'a> Hardware<'a> {
         tag_nclx_limited(&mut entry, codes);
         let samples = Samples::new(r, reorder);
         Ok(Hardware {
-            previous: (job.accepts_surface() && job.uses_hardware_api() && std::env::var("EFFECTCRAFT_RETAIN_SURFACE").is_ok_and(|v| v == "1")).then(Weak::new),
+            previous: (job.accepts_surface()
+                && job.uses_hardware_api()
+                && (job.replayed_surfaces().is_some() || std::env::var("EFFECTCRAFT_RETAIN_SURFACE").is_ok_and(|v| v == "1")))
+            .then(Weak::new),
             traffic: Arc::new(InputTraffic::new(r, job.accepts_surface(), render)),
             job,
             bit_depth: r.bit_depth,
@@ -559,7 +567,10 @@ impl Hardware<'_> {
             }
             if last {
                 self.samples.complete()?;
-                if let Some(observed) = self.readback.summary(self.samples.submitted, self.rate) {
+                if let Some(mut observed) = self.readback.summary(self.samples.submitted, self.rate) {
+                    if let Some(count) = self.job.replayed_surfaces() {
+                        observed.push_str(&format!(", {count} retained frames replayed without encoder submission"));
+                    }
                     let _ = self.traffic.output.set(observed);
                 }
             }

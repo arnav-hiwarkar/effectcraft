@@ -4,6 +4,7 @@
 //! Native CLI renders can explicitly name trusted executables in preference order.
 //! Normal sessions use [`crate::FileExporter`]. Projects cannot supply programs.
 
+mod hold;
 mod intel;
 mod intent;
 #[cfg(target_os = "linux")]
@@ -63,6 +64,7 @@ enum RatePolicy {
     Plain,
     Intent,
     FixedQp,
+    HeldQp,
 }
 
 /// A trusted native helper. The command must name an absolute path and speak
@@ -203,7 +205,7 @@ impl std::str::FromStr for VideoAdapter {
         // A mode fixes both the speed control and the rate policy. Keep
         // older, bitrate-only Intel selectors and generic CQP independent.
         if let Some((name, mode)) = api.split_once('-')
-            && let Some((preset, control)) = mode.strip_prefix("clone-").unwrap_or(mode).split_once('-')
+            && let Some((preset, control)) = mode.strip_prefix("hold-").or_else(|| mode.strip_prefix("clone-")).unwrap_or(mode).split_once('-')
             && let Some(provider @ (VideoProvider::Qsv | VideoProvider::Amf)) = VideoProvider::advertised(name)
         {
             let valid = match provider {
@@ -214,12 +216,16 @@ impl std::str::FromStr for VideoAdapter {
             if !valid {
                 return Err("expected QSV lp1..lp7 or std1..std7, or AMF speed, balanced or quality".into());
             }
-            let policy = match control {
-                "vbr" => RatePolicy::Intent,
-                "cqp" => RatePolicy::FixedQp,
+            // Hold replay lives above the helper. Its probe and receipt
+            // must still match the corresponding unmodified fixed-QP mode.
+            let policy = match (control, mode.starts_with("hold-")) {
+                ("vbr", false) => RatePolicy::Intent,
+                ("cqp", false) => RatePolicy::FixedQp,
+                ("cqp", true) => RatePolicy::HeldQp,
+                ("vbr", true) => return Err("held surface replay requires cqp".into()),
                 _ => return Err("expected vbr or cqp after the encoder preset".into()),
             };
-            return Ok(Self { mode: Some(mode.into()), policy, ..Self::at(provider, path.into())? });
+            return Ok(Self { mode: Some(mode.strip_prefix("hold-").unwrap_or(mode).into()), policy, ..Self::at(provider, path.into())? });
         }
         if let Some((name, suffix)) = api.split_once('-')
             && matches!(VideoProvider::advertised(name), Some(VideoProvider::Qsv | VideoProvider::Vaapi))
@@ -433,7 +439,10 @@ impl VideoHelperEncoder {
             if self.vt_quality_permille.is_some() {
                 return Err(HardwareRefusal::Declined("rate intent conflicts with a raw VT point".into()));
             }
-            let plan = if adapter.policy == RatePolicy::FixedQp { intent::Plan::fixed(r)? } else { intent::Plan::new(r)? };
+            if adapter.policy == RatePolicy::HeldQp && r.keyint > 240 {
+                return Err(HardwareRefusal::Declined("held surface replay supports key intervals up to 240".into()));
+            }
+            let plan = if matches!(adapter.policy, RatePolicy::FixedQp | RatePolicy::HeldQp) { intent::Plan::fixed(r)? } else { intent::Plan::new(r)? };
             if adapter.provider == Some(VideoProvider::VideoToolbox) {
                 return self.open_calibrated_vt(adapter, &[plan.point(r)?], r, by, stop);
             }
@@ -595,7 +604,15 @@ impl VideoHelperEncoder {
             if Instant::now() >= by {
                 return Err(HardwareRefusal::Declined("the video helper did not open in time".into()));
             }
-            return Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality, guard: plan.map(intent::Plan::guard) });
+            let (description, hold) = if adapter.policy == RatePolicy::HeldQp {
+                if !opened.surface {
+                    return Err(HardwareRefusal::Declined("held surface replay requires semiplanar input".into()));
+                }
+                (format!("{description}, held surface GOP replay enabled"), Some(hold::Hold::new(r.keyint, r.rate[1])))
+            } else {
+                (description, None)
+            };
+            return Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality, guard: plan.map(intent::Plan::guard), hold });
         }
         Err(why)
     }
@@ -609,6 +626,7 @@ struct Job<'a> {
     bit_depth: u8,
     quality: Option<u8>,
     guard: Option<intent::Guard>,
+    hold: Option<hold::Hold>,
 }
 
 fn packets(from: Vec<EncodedPacket>) -> Vec<HardwarePacket> {
@@ -646,14 +664,34 @@ impl HardwareJob for Job<'_> {
     fn accepts_surface(&self) -> bool {
         self.opened.surface
     }
+    fn replayed_surfaces(&self) -> Option<u64> {
+        self.hold.as_ref().map(hold::Hold::replayed)
+    }
     fn submit_surface(&mut self, bytes: &[u8]) -> Result<(), ExportError> {
-        self.helper.submit_surface(self.opened.job, bytes).map_err(failure)
+        self.helper.submit_surface(self.opened.job, bytes).map_err(failure)?;
+        if let Some(hold) = &mut self.hold {
+            hold.uploaded(true)?;
+        }
+        Ok(())
     }
     fn repeat_surface(&mut self) -> Result<bool, ExportError> {
-        self.helper.repeat_surface(self.opened.job).map_err(failure)
+        if let Some(hold) = &mut self.hold
+            && hold.repeat()?
+        {
+            return Ok(true);
+        }
+        let accepted = self.helper.repeat_surface(self.opened.job).map_err(failure)?;
+        if accepted && let Some(hold) = &mut self.hold {
+            hold.submitted()?;
+        }
+        Ok(accepted)
     }
     fn submit10(&mut self, y: &[u16], u: &[u16], v: &[u16]) -> Result<(), ExportError> {
-        self.helper.submit10(self.opened.job, y, u, v).map_err(failure)
+        self.helper.submit10(self.opened.job, y, u, v).map_err(failure)?;
+        if let Some(hold) = &mut self.hold {
+            hold.uploaded(false)?;
+        }
+        Ok(())
     }
     fn codec_config(&self) -> &[u8] {
         &self.opened.codec_config
@@ -662,17 +700,37 @@ impl HardwareJob for Job<'_> {
         self.opened.reorder
     }
     fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<(), ExportError> {
-        self.helper.submit(self.opened.job, &Picture { y, u, v }).map_err(failure)
+        self.helper.submit(self.opened.job, &Picture { y, u, v }).map_err(failure)?;
+        if let Some(hold) = &mut self.hold {
+            hold.uploaded(false)?;
+        }
+        Ok(())
     }
     fn take_packets(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
-        let batch = self.helper.take_packets(self.opened.job).map_err(failure)?;
+        let batch = if let Some(hold) = &mut self.hold {
+            if let Some(packet) = hold.take_ready() {
+                vec![packet]
+            } else {
+                hold.receive(self.helper.take_packets(self.opened.job).map_err(failure)?, false)?
+            }
+        } else {
+            self.helper.take_packets(self.opened.job).map_err(failure)?
+        };
         if let Some(guard) = &mut self.guard {
             guard.observe(&batch, false)?;
         }
         Ok(packets(batch))
     }
     fn finish(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
-        let batch = self.helper.finish(self.opened.job).map_err(failure)?;
+        let batch = if let Some(hold) = &mut self.hold {
+            // Pick up any replies already waiting during a long hold before
+            // asking the helper to wait for the remaining frame deadlines.
+            let mut batch = self.helper.take_packets(self.opened.job).map_err(failure)?;
+            batch.extend(self.helper.finish(self.opened.job).map_err(failure)?);
+            hold.receive(batch, true)?
+        } else {
+            self.helper.finish(self.opened.job).map_err(failure)?
+        };
         if let Some(guard) = &mut self.guard {
             guard.observe(&batch, true)?;
         }
