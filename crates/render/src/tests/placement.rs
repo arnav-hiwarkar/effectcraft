@@ -554,3 +554,40 @@ fn echoes_of_a_mostly_empty_precomp_match_and_take_less_memory() {
     assert!(worst <= 1e-4, "{worst}");
     assert!(some < all, "{some} of {all} bytes");
 }
+
+/// Identical pixels inside the adjustment do not imply identical results.
+/// The bright surround lies beyond both the solid and its placement fringe.
+#[test]
+fn spatial_adjustments_between_grades_still_see_the_distant_backdrop() {
+    for (id, values) in [
+        ("ec.blur.radial", vec![("type", Value::Enum(1)), ("amount", Value::Scalar(90.0)), ("center", Value::Vec2([0.0, 50.0]))]),
+        ("ec.stylize.glow", vec![("radius", Value::Scalar(38.0))]),
+        ("ec.distort.displacementmap", vec![("maxHorizontal", Value::Scalar(40.0)), ("maxVertical", Value::Scalar(0.0))]),
+    ] {
+        let (mut p, cid, comp) = setup();
+        let mut layer = solid(&mut p, &comp, [1.0; 3], 4, 4);
+        layer.switches.adjustment = true;
+        layer.props.prop_mut("transform/position").unwrap().value = Value::Vec3([100.0, 50.0, 0.0]);
+        add_effect_200(&mut p, &mut layer, "ec.color.exposure", &[]);
+        add_effect_200(&mut p, &mut layer, id, &values);
+        add_effect_200(&mut p, &mut layer, "ec.channel.invert", &[]);
+        p.comp_mut(cid).unwrap().layers.push(layer);
+        let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+        let layer = &ctx.comp.layers[0];
+        let center = |outside: f32| {
+            let mut below = crate::Image::new(200, 100);
+            for (i, px) in below.data.iter_mut().enumerate() {
+                let v = if (92..108).contains(&(i % 200)) { 0.0 } else { outside };
+                *px = [v, v, v, 1.0];
+            }
+            let whole = r.apply_effects(&ctx, layer, crate::Buf { img: below.clone(), offset: [0.0; 2], scale: 1.0 }, true);
+            r.draw_layer(&ctx, layer, &mut below, false);
+            assert_eq!(below.get(60, 50), [outside, outside, outside, 1.0], "{id} painted outside");
+            let pixel = below.get(100, 50);
+            assert_eq!(pixel, whole.img.get(100, 50), "{id} lost its input");
+            pixel
+        };
+        assert_ne!(center(0.0), center(1.0), "{id} needs a nonlocal witness");
+    }
+}
