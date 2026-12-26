@@ -38,17 +38,19 @@ fn plane(len: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) struct Slots {
-    pub free: VecDeque<I420>,
+pub(super) struct Slots<F = I420> {
+    pub free: VecDeque<F>,
     pub usage: Option<RingUsage>,
 }
 
-impl Slots {
+impl<F: Default> Slots<F> {
     // The original owned source gets one writer credit and no prefetch.
     pub fn owned() -> Self {
-        Self { free: VecDeque::from([I420::default()]), usage: None }
+        Self { free: VecDeque::from([F::default()]), usage: None }
     }
+}
 
+impl Slots {
     pub(super) fn reusable(request: Request, budget: usize) -> io::Result<Self> {
         // Request validation bounds all arithmetic even on 32-bit targets.
         let pixels = (request.width * request.height) as usize;
