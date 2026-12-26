@@ -150,11 +150,16 @@ pub(super) fn closed_sample(packet: &Packet, ordinal: usize) -> bool {
 
 impl Dictionary {
     fn new(hits: &[Hit], keyint: usize, room: usize) -> Option<Self> {
-        if keyint == 0 || hits.is_empty() || hits.len().checked_mul(size_of::<(usize, u64)>())? > room {
+        // A long still can replay the same source thousands of times. Only
+        // its final destination matters for payload retirement. Count runs
+        // before reserving so repeated hits cannot crowd out their own seed.
+        let runs = || hits.chunk_by(|a, b| a.source == b.source);
+        let count = runs().count();
+        if keyint == 0 || count == 0 || count.checked_mul(size_of::<(usize, u64)>())? > room {
             return None;
         }
         let mut sources = Vec::new();
-        sources.try_reserve_exact(hits.len()).ok()?;
+        sources.try_reserve_exact(count).ok()?;
         let room = room.checked_sub(sources.capacity().checked_mul(size_of::<(usize, u64)>())?)?;
         for (i, hit) in hits.iter().enumerate() {
             // A hit at output index N must follow exactly N minus the
@@ -166,7 +171,10 @@ impl Dictionary {
             {
                 return None;
             }
-            sources.push((hit.source, hit.at));
+        }
+        for run in runs() {
+            let last = run.last()?;
+            sources.push((last.source, last.at));
         }
         sources.sort_unstable_by_key(|&(source, at)| (source, Reverse(at)));
         sources.dedup_by_key(|entry| entry.0);
@@ -293,6 +301,20 @@ mod tests {
         data[..4].copy_from_slice(&((size - 4) as u32).to_be_bytes());
         data[4..7].copy_from_slice(&[40, 1, 0b10101100]);
         Packet { data, key: true, cto: 0 }
+    }
+
+    #[test]
+    fn long_still_shares_one_retirement_record_but_validates_every_destination() {
+        let mut hits = (1..=1024).map(|at| Hit { at, source: 0, captured: 1 }).collect::<Vec<_>>();
+        // The caller has paid for the hit list. Only a single seed and a
+        // small source index fit in the rest of the reservation.
+        let mut dict = Dictionary::new(&hits, 1, 512).unwrap();
+        dict.append(&[idr(b'A', 256)], 1).unwrap();
+        for hit in &hits {
+            assert_eq!(dict.group(hit).unwrap()[0].data[7], b'A');
+        }
+        hits[500].at += 1;
+        assert!(Dictionary::new(&hits, 1, 512).is_none());
     }
 
     #[test]

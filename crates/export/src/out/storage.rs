@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::Out;
 use crate::{ExportError, Result, io as export_io};
 
+#[cfg(target_os = "linux")]
+mod sparse;
+
 #[derive(Default)]
 pub(crate) struct Written {
     created: Vec<NewOutput>,
@@ -23,6 +26,8 @@ pub(crate) struct Written {
     // Staged names are never reused, even after their file was published or discarded.
     staged: usize,
     replacements: Vec<Replacement>,
+    #[cfg(target_os = "linux")]
+    sparse_movie: bool,
     journals: std::collections::HashMap<PathBuf, Journal>,
     #[cfg(unix)]
     refused_folder: bool,
@@ -1013,11 +1018,23 @@ impl Written {
     /// caller chose an unusual filename or the worker had no write credits.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn movie(&mut self, path: &str, raw: bool) -> Result<Out<'static>> {
+        let sparse = cfg!(target_os = "linux") && raw;
+        let retry = sparse && std::env::var("EFFECTCRAFT_SPARSE_REPLACE").is_ok_and(|value| value == "1");
+        self.stage_movie(path, sparse, retry)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stage_movie(&mut self, path: &str, sparse: bool, retry: bool) -> Result<Out<'static>> {
+        // Only skip zero writes into a fresh journal. Never seek past a
+        // previous entry or a backup that could contain nonzero bytes.
+        let empty = self.journals.is_empty() && self.replacements.is_empty();
         let out = self.stream(path, Policy::Strict)?;
-        // Movies are single-file modules. A replacement shares its handle
-        // with the undo journal and must never skip writes into that file.
-        let sparse = cfg!(target_os = "linux") && raw && self.replacements.is_empty();
-        Ok(self.guard_movie(out, sparse))
+        let replacing = retry && empty && matches!(self.replacements.as_slice(), [Replacement { start: 0, end: None, .. }]);
+        #[cfg(target_os = "linux")]
+        {
+            self.sparse_movie = replacing;
+        }
+        Ok(self.guard_movie(out, sparse && (self.replacements.is_empty() || replacing)))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1168,14 +1185,14 @@ impl Written {
     }
 
     fn publish_with(&mut self, stop: Option<&AtomicBool>, before_write: impl FnMut(&str)) -> Result<()> {
-        self.publish_using(stop, before_write, overwrite)
+        self.publish_using(stop, before_write, install)
     }
 
     fn publish_using(
         &mut self,
         stop: Option<&AtomicBool>,
         mut before_write: impl FnMut(&str),
-        mut write: impl FnMut(&mut File, &mut File, Range<u64>) -> io::Result<()>,
+        mut write: impl FnMut(&mut File, &mut File, Install) -> io::Result<()>,
     ) -> Result<()> {
         let check_stop = || {
             // Catch delayed encoder peaks before publication, and keep
@@ -1213,6 +1230,8 @@ impl Written {
         // and the folder reservation already keeps cooperating exports out.
         enum Undo {
             Partial(LockedOutput),
+            #[cfg(target_os = "linux")]
+            Patch(LockedOutput, Vec<Range<u64>>, Option<Range<u64>>),
             Complete(Range<u64>, Option<LockedOutput>),
         }
         let mut undo = Vec::with_capacity(self.replacements.len());
@@ -1230,7 +1249,7 @@ impl Written {
                 let spool = &mut journal.file;
                 let start = spool.seek(SeekFrom::End(0)).map_err(failed)?;
                 let next = output.end.unwrap_or(start);
-                let saved = snapshot(dst, &mut *spool).map_err(failed)?;
+                let (saved, plan) = self.backup(dst, spool, output.start..next).map_err(failed)?;
                 if saved != output.version {
                     return Err(failed(io::Error::other("output changed since staging, left in place")));
                 }
@@ -1242,7 +1261,31 @@ impl Written {
                 // Never write into a displaced output or report it published.
                 still_named(&output.identity, &output.path).map_err(failed)?;
                 single_link(dst).map_err(failed)?;
-                if let Err(error) = write(dst, spool, output.start..next).and_then(|()| still_named(&output.identity, &output.path)) {
+                // The bounded sparse journal is for one equal-length movie.
+                // Retain the locked descriptor until the last cancellation point.
+                #[cfg(target_os = "linux")]
+                if let Install::Changes(changes) = &plan {
+                    if changes.is_empty() {
+                        write(dst, spool, plan).map_err(failed)?;
+                        still_named(&output.identity, &output.path).map_err(failed)?;
+                        return check_stop();
+                    }
+                    let restore_ranges = changes.clone();
+                    let result = write(dst, spool, plan).and_then(|()| dst.sync_data()).and_then(|()| still_named(&output.identity, &output.path));
+                    let published = result.is_ok().then_some(output.start..next);
+                    undo.push((output, original, Undo::Patch(output_file, restore_ranges, published)));
+                    result.map_err(failed)?;
+                    return check_stop();
+                }
+                // Surface delayed write failures before discarding a single
+                // movie's recovery copy. Keep sequence publication batched.
+                let result = write(dst, spool, plan).and_then(|()| {
+                    if self.replacements.len() == 1 {
+                        dst.sync_data()?;
+                    }
+                    still_named(&output.identity, &output.path)
+                });
+                if let Err(error) = result {
                     undo.push((output, original, Undo::Partial(output_file)));
                     return Err(failed(error));
                 }
@@ -1266,6 +1309,16 @@ impl Written {
                     };
                     let spool = &mut journal.file;
                     let restore = match write {
+                        #[cfg(target_os = "linux")]
+                        Undo::Patch(mut dst, ranges, published) => {
+                            // Even a failed first write must never materialise
+                            // unrelated sparse holes on a nearly full volume.
+                            let named = if published.is_some() { still_named(&prior.identity, &prior.path) } else { Ok(()) };
+                            named
+                                .and_then(|()| verify_restore(&mut dst.0, spool, published))
+                                .and_then(|()| sparse::copy_ranges(&mut dst.0, spool, bytes.start, ranges))
+                                .and_then(|()| dst.0.sync_data())
+                        }
                         Undo::Partial(mut dst) => restore(&mut dst.0, spool, bytes.clone(), None),
                         Undo::Complete(published, held) => held
                             .map_or_else(|| prior.identity.lock_output(&prior.path), Ok)
@@ -1285,6 +1338,14 @@ impl Written {
             }
         }
         Ok(())
+    }
+
+    fn backup(&self, dst: &mut File, spool: &mut File, staged: Range<u64>) -> io::Result<(OutputVersion, Install)> {
+        #[cfg(target_os = "linux")]
+        if self.sparse_movie && matches!(self.replacements.as_slice(), [Replacement { start: 0, end: None, .. }]) {
+            return sparse::backup(dst, spool, staged.end);
+        }
+        Ok((snapshot(dst, spool)?, Install::Whole(staged)))
     }
 
     pub fn remove(&mut self) -> Option<String> {
@@ -1501,6 +1562,13 @@ fn still_named(identity: &Identity, path: &str) -> io::Result<()> {
 /// advisory, so a writer that ignores the lock and edits between the check
 /// and the overwrite loses that edit. Only cooperating writers are safe.
 fn restore(dst: &mut File, spool: &mut File, original: Range<u64>, published: Option<Range<u64>>) -> io::Result<()> {
+    verify_restore(dst, spool, published)?;
+    overwrite(dst, spool, original)?;
+    // Recovery is rare: make the restored original durable.
+    dst.sync_data()
+}
+
+fn verify_restore(dst: &mut File, spool: &mut File, published: Option<Range<u64>>) -> io::Result<()> {
     if let Some(published) = published
         && !unchanged(dst, spool, published)?
     {
@@ -1508,10 +1576,7 @@ fn restore(dst: &mut File, spool: &mut File, original: Range<u64>, published: Op
     }
     // The file can acquire a second name even after a partial write.
     // Keep the journal instead of restoring through either link.
-    single_link(dst)?;
-    overwrite(dst, spool, original)?;
-    // Recovery is rare: make the restored original durable.
-    dst.sync_data()
+    single_link(dst)
 }
 
 fn unchanged(dst: &mut File, spool: &mut File, bytes: Range<u64>) -> io::Result<bool> {
@@ -1538,6 +1603,20 @@ fn unchanged(dst: &mut File, spool: &mut File, bytes: Range<u64>) -> io::Result<
     // Also catch an unlocked edit to a block we already compared.
     let after = dst.metadata()?;
     Ok(before.len() == after.len() && before.modified()? == after.modified()?)
+}
+
+enum Install {
+    Whole(Range<u64>),
+    #[cfg(target_os = "linux")]
+    Changes(Vec<Range<u64>>),
+}
+
+fn install(dst: &mut File, spool: &mut File, plan: Install) -> io::Result<()> {
+    match plan {
+        Install::Whole(bytes) => overwrite(dst, spool, bytes),
+        #[cfg(target_os = "linux")]
+        Install::Changes(changes) => sparse::install(dst, spool, changes),
+    }
 }
 
 fn overwrite(dst: &mut File, spool: &mut File, bytes: Range<u64>) -> io::Result<()> {
@@ -1568,7 +1647,7 @@ fn write_failure_in_overflow_restores_the_partial_and_previous_outputs() {
         |dst, spool, bytes| {
             writes += 1;
             if writes == 1 {
-                return overwrite(dst, spool, bytes);
+                return install(dst, spool, bytes);
             }
             dst.rewind()?;
             dst.write_all(b"partial")?;
