@@ -784,7 +784,7 @@ impl<'a> Cx<'a> {
 
     /// The renderer whose frames can be drawn in part ([`Renderer::damage`]) and end up as
     /// [`Cx::pixels`] makes them: on the CPU compositor, with nothing done to a whole frame after
-    /// it is drawn. (Dither goes by a pixel's place in the frame.)
+    /// it is drawn but turning it into bytes.
     fn part_renderer(&self, comp: &Comp, w: u32, h: u32) -> Option<Renderer<'_>> {
         let om = self.job.output;
         let scale = self.job.settings.effective_scale(comp);
@@ -793,7 +793,6 @@ impl<'a> Cx<'a> {
             || self.frame_times.is_some()
             || self.deferred()
             || (on == crate::JobRenderer::Gpu && self.job.accel.is_some())
-            || self.project.settings.bit_depth != BitDepth::Bpc8
             || om.resize.enabled
             || om.crop.edges(w, h, scale) != (0, 0, 0, 0)
             || effectcraft_render::frame_size(comp.width, comp.height, scale) != (w, h);
@@ -866,7 +865,7 @@ impl<'a> Cx<'a> {
                     let t = time(k)?;
                     Some(match self.pack(comp, channels) {
                         Some(to) => r.comp_region_packed(self.job.comp, t, rect, to),
-                        None => self.pixels(&r.comp_region(self.job.comp, t, rect), comp, channels, rect.x1 - rect.x0, rect.y1 - rect.y0),
+                        None => self.pixels_with(&r.comp_region(self.job.comp, t, rect), comp, channels, rect, self.dithers()),
                     })
                 }
                 None => Some(match (time(k), self.pack(comp, channels)) {
@@ -1274,28 +1273,34 @@ impl<'a> Cx<'a> {
     /// rendered at 16 or 32 bpc don't band (#2022). An 8 bpc render has no finer values to
     /// dither, so its output stays byte for byte what it was.
     pub fn pixels(&self, img: &Image, comp: &Comp, channels: Channels, w: u32, h: u32) -> Vec<u8> {
-        let dither = self.project.settings.bit_depth != BitDepth::Bpc8;
-        self.pixels_with(img, comp, channels, w, h, dither)
+        self.pixels_with(img, comp, channels, PxRect { x0: 0, y0: 0, x1: w, y1: h }, self.dithers())
     }
 
-    /// How [`Cx::pixels`] makes the bytes of an 8 bpc frame, if it is by one of [`Pack`]'s ways.
+    fn dithers(&self) -> bool {
+        self.project.settings.bit_depth != BitDepth::Bpc8
+    }
+
+    /// How [`Cx::pixels`] makes the bytes of a frame, if it is by one of [`Pack`]'s ways.
     fn pack(&self, comp: &Comp, channels: Channels) -> Option<Pack> {
         match (channels, self.job.output.alpha_mode) {
+            _ if self.dithers() => None,
             (Channels::Rgb, _) => Some(Pack::Over(comp.background)),
             (Channels::Rgba, AlphaMode::Straight) => Some(Pack::Straight),
             (Channels::Rgba, AlphaMode::Premultiplied) | (Channels::Alpha, _) => None,
         }
     }
 
-    /// [`Cx::pixels`], dithering the colour or not (a GIF palette gains nothing from dither noise).
-    pub fn pixels_with(&self, img: &Image, comp: &Comp, channels: Channels, w: u32, h: u32, dither: bool) -> Vec<u8> {
+    /// [`Cx::pixels`] of the part `at` of the frame, dithering the colour or not (a GIF palette
+    /// gains nothing from dither noise).
+    pub fn pixels_with(&self, img: &Image, comp: &Comp, channels: Channels, at: PxRect, dither: bool) -> Vec<u8> {
+        let from = [at.x0, at.y0];
         let px = match channels {
-            Channels::Rgb if dither => img.to_rgba8_over_dithered(comp.background),
+            Channels::Rgb if dither => img.to_rgba8_over_dithered(comp.background, from),
             Channels::Rgb => img.to_rgba8_over(comp.background),
             Channels::Rgba => match (self.job.output.alpha_mode, dither) {
-                (AlphaMode::Straight, true) => img.to_rgba8_dithered(),
+                (AlphaMode::Straight, true) => img.to_rgba8_dithered(from),
                 (AlphaMode::Straight, false) => img.to_rgba8(),
-                (AlphaMode::Premultiplied, _) => premultiplied8(img, dither),
+                (AlphaMode::Premultiplied, _) => premultiplied8(img, dither.then_some(from)),
             },
             Channels::Alpha => img
                 .data
@@ -1306,7 +1311,7 @@ impl<'a> Cx<'a> {
                 })
                 .collect(),
         };
-        crate::fit(px, img.width, img.height, w, h)
+        crate::fit(px, img.width, img.height, at.x1 - at.x0, at.y1 - at.y0)
     }
 
     /// Open a file and remember ownership for the cleanup of an export that does not finish
@@ -1562,7 +1567,7 @@ fn bicubic(src: &Image, w: u32, h: u32) -> Image {
 }
 
 /// Premultiplied 8-bit RGBA (colour matted with black), the colour dithered when `dither`.
-fn premultiplied8(img: &Image, dither: bool) -> Vec<u8> {
+fn premultiplied8(img: &Image, dither: Option<[u32; 2]>) -> Vec<u8> {
     let w = img.width.max(1) as usize;
     let mut out = Vec::with_capacity(img.data.len() * 4);
     for (i, p) in img.data.iter().enumerate() {
@@ -1572,7 +1577,10 @@ fn premultiplied8(img: &Image, dither: bool) -> Vec<u8> {
         for c in 0..3 {
             let v = p[c].clamp(0.0, a);
             // Dither may round up past the rounded alpha; premultiplied colour never exceeds it.
-            out.push(if dither { effectcraft_raster::dither_u8(v, x, y).min(a8) } else { (v * 255.0 + 0.5) as u8 });
+            out.push(match dither {
+                Some([x0, y0]) => effectcraft_raster::dither_u8(v, x0 + x, y0 + y).min(a8),
+                None => (v * 255.0 + 0.5) as u8,
+            });
         }
         out.push(a8);
     }
@@ -1667,10 +1675,10 @@ mod tests {
     fn dithered_premultiplied_colour_never_exceeds_alpha() {
         let v = 100.25 / 255.0;
         let img = Image::filled(64, 64, [v, v, v, v]);
-        let px = premultiplied8(&img, true);
+        let px = premultiplied8(&img, Some([0; 2]));
         assert!(px.as_chunks::<4>().0.iter().all(|p| p[..3].iter().all(|c| *c <= p[3])), "a colour byte is above its alpha");
         assert!(px.as_chunks::<4>().0.iter().all(|p| p[3] == 100));
-        let plain = premultiplied8(&img, false);
+        let plain = premultiplied8(&img, None);
         assert!(plain.as_chunks::<4>().0.iter().all(|p| *p == [100, 100, 100, 100]));
     }
 

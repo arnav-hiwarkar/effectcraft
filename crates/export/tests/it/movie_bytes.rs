@@ -7,11 +7,11 @@
 //! move a single byte.
 
 use effectcraft_color::{BlendMode, Label};
-use effectcraft_export::render_queue::{OutputFormat, OutputModule, RenderSettings, TimeSpan};
-use effectcraft_export::{Job, Sink, export};
+use effectcraft_export::render_queue::{AlphaMode, Channels, OutputFormat, OutputModule, RenderSettings, TimeSpan};
+use effectcraft_export::{Job, JobOptions, Sink, export};
 use effectcraft_keyframe::{Keyframe, Value};
 use effectcraft_project::build::{self, Ids};
-use effectcraft_project::{Comp, ItemId, ItemKind, LayerSource, Project, Solid};
+use effectcraft_project::{BitDepth, Comp, ItemId, ItemKind, LayerSource, Project, Solid};
 use effectcraft_render::NoFootage;
 use effectcraft_time::{FrameRate, Tick};
 
@@ -67,23 +67,25 @@ fn project() -> (Project, ItemId) {
 }
 
 fn export_bytes(format: OutputFormat, name: &str) -> Vec<u8> {
-    let (p, cid) = project();
+    export_project(&project(), &OutputModule::for_format(format), name, false)
+}
+
+fn export_project((p, cid): &(Project, ItemId), om: &OutputModule, name: &str, strict_footage: bool) -> Vec<u8> {
     let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
-    let om = OutputModule::for_format(format);
     let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let file = out.clone();
     let sink: &Sink = &move |_: &str, data: Vec<u8>| *file.lock().unwrap() = data;
     let job = Job {
-        project: &p,
+        project: p,
         footage: &NoFootage,
         expr: None,
         accel: None,
-        comp: cid,
+        comp: *cid,
         settings: &settings,
-        output: &om,
+        output: om,
         path: name,
         sink: Some(sink),
-        options: Default::default(),
+        options: JobOptions { strict_footage, ..Default::default() },
         nested_switches: true,
     };
     let r = export(&job, &mut |_| true).expect("export");
@@ -107,4 +109,24 @@ fn prores_movie_bytes_are_pinned() {
     let data = export_bytes(OutputFormat::ProRes, "/out/pinned.mov");
     // The `nclc` colr atom (#2801) adds exactly 18 bytes; the frames don't move.
     assert_eq!((data.len(), fnv1a(&data)), (270_112, 2_693_123_490_992_200_481), "ProRes MOV");
+}
+
+/// Above 8 bpc colours are dithered by their place in the frame. A strict job, which draws only what
+/// changed in a frame, writes the file of one that draws every frame whole.
+#[test]
+fn frames_drawn_in_part_above_8_bpc_are_dithered_as_whole_ones() {
+    for bit_depth in [BitDepth::Bpc16, BitDepth::Bpc32] {
+        let mut project = project();
+        project.0.settings.bit_depth = bit_depth;
+        for (channels, alpha_mode) in [
+            (Channels::Rgb, AlphaMode::Straight),
+            (Channels::Rgba, AlphaMode::Straight),
+            (Channels::Rgba, AlphaMode::Premultiplied),
+            (Channels::Alpha, AlphaMode::Straight),
+        ] {
+            let om = OutputModule { channels, alpha_mode, ..OutputModule::for_format(OutputFormat::ProRes) };
+            let bytes = |strict| export_project(&project, &om, "/out/parts.mov", strict);
+            assert!(bytes(true) == bytes(false), "{bit_depth:?} {channels:?} {alpha_mode:?}");
+        }
+    }
 }
