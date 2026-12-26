@@ -665,19 +665,22 @@ fn same_job_sequence_replay_preserves_irregular_poses_and_a_single_frame_edit() 
             Keyframe::new(at(k as i64), Value::Vec3([x, 24.0, 0.0]))
         })
         .collect();
+    let mut generated = p.clone();
+    generated.comp_mut(comp).unwrap().layers.truncate(2);
     let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
     let path = dir.join("out_[#####].png");
     let path = path.to_str().unwrap();
-    for format in [OutputFormat::PngSequence, OutputFormat::TargaSequence] {
+    let cases = [("footage", &p, cfg!(unix)), ("generated", &generated, true)];
+    for ((name, p, expect_repeat), format) in cases.into_iter().flat_map(|case| [OutputFormat::PngSequence, OutputFormat::TargaSequence].map(|f| (case, f))) {
         let mut om = OutputModule::for_format(format);
         om.channels = Channels::Rgba;
-        let cold = run_with_policy(dir, (&p, comp), &om, None, Policy::Default).0;
+        let cold = run_with_policy(dir, (p, comp), &om, None, Policy::Default).0;
         assert_eq!(cold[16], cold[18]);
         assert_ne!(cold[17], cold[2]);
         assert_eq!(cold[2], cold[12]);
-        let cache = DiskCache::open(dir.join(format!("{format:?}-cache")), 1 << 28).unwrap();
+        let cache = DiskCache::open(dir.join(format!("{name}-{format:?}-cache")), 1 << 28).unwrap();
         let job = Job {
-            project: &p,
+            project: p,
             footage: &MediaPool::new(),
             expr: None,
             accel: None,
@@ -696,12 +699,12 @@ fn same_job_sequence_replay_preserves_irregular_poses_and_a_single_frame_edit() 
         })
         .unwrap();
         assert_eq!(report.timing.reused_frames, 0);
-        assert!(report.timing.encoder.contains("files reused within this sequence"), "{}", report.timing.encoder);
+        assert_eq!(report.timing.encoder.contains("files reused within this sequence"), expect_repeat, "{name} {}", report.timing.encoder);
         assert_eq!(report.bytes, cold.iter().map(|data| data.len() as u64).sum::<u64>());
         for (k, expected) in cold.iter().enumerate() {
             assert_eq!(&std::fs::read(sequence_path(path, k as i64)).unwrap(), expected, "{format:?} frame {k}");
         }
-        assert!(run_with_policy(dir, (&p, comp), &om, Some(&cache), Policy::Default) == (cold, FRAMES));
+        assert!(run_with_policy(dir, (p, comp), &om, Some(&cache), Policy::Default) == (cold, FRAMES));
     }
     alternating_files_after_reopen(dir, &mut p, comp);
 }

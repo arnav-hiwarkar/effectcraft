@@ -178,6 +178,20 @@ impl<'a> Kept<'a> {
         self.replay_sources.get().is_none_or(|sources| sources.unchanged(self.cache)) && lock(&self.segments).valid(self.cache) && self.replay_valid_revision()
     }
 
+    /// An accepted write alone cannot authorize replay. Avoid waiting for
+    /// the writer or opening a payload when no usable proof was retained.
+    fn repeatable(&self, key: u128) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            lock(&self.segments).remembers(key)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = key;
+            false
+        }
+    }
+
     /// Where a frame notes the files it reads.
     pub fn log(&self) -> ReadLog {
         ReadLog::starting_at(self.cache.drop_generation())
@@ -979,8 +993,7 @@ impl<'c, 'a> Stream<'c, 'a> {
         let on = self.cx.choice()?.renderer;
         let keys = self.keys.get().filter(|keys| keys.on == on)?;
         let key = self.piece_key(frames.clone(), &keys.frames, on)?;
-        let stored = lock(&self.kept.done).contains(&key);
-        (stored && self.kept.cache.settle_encoded(key, WRITE_WAIT)).then_some(Piece::Kept { start: frames.start, end: frames.end, key })
+        (self.kept.repeatable(key) && self.kept.cache.settle_encoded(key, WRITE_WAIT)).then_some(Piece::Kept { start: frames.start, end: frames.end, key })
     }
 
     /// The output cut into the pieces of `have` and the rest.
@@ -1098,7 +1111,7 @@ impl<'c, 'a> Stream<'c, 'a> {
             }
             let end = start + 1;
             if let Some(key) = self.piece_key(start..end, &plan.frames, plan.on)
-                && lock(&self.kept.done).contains(&key)
+                && self.kept.repeatable(key)
             {
                 recent.insert(start, Piece::Kept { start, end, key });
             }
@@ -1326,7 +1339,7 @@ impl<'c, 'a> Stream<'c, 'a> {
                 if (self.cx.repeats_planned() || (self.sequence_generation.is_some() && on == JobRenderer::Cpu && keys.frames.stable_inputs()))
                     && let Some(original) = effectcraft_render::disk_cache::EntryFiles::of(files, None).and_then(|f| f.settled(kept.started))
                 {
-                    lock(&kept.segments).remember(key, original);
+                    lock(&kept.segments).remember(key, original, kept.started);
                 }
                 true
             });

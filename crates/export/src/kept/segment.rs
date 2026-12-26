@@ -19,12 +19,21 @@ pub(super) struct Proofs {
 impl Proofs {
     /// Bound original stamps as well as reloaded ones. Without a record
     /// the repeat is an ordinary cache miss, even if a write succeeded.
-    pub(super) fn remember(&mut self, key: u128, files: effectcraft_render::disk_cache::EntryFiles) {
+    pub(super) fn remember(&mut self, key: u128, files: effectcraft_render::disk_cache::EntryFiles, started: std::time::SystemTime) {
+        // The reader compares the entire original list. Never let two
+        // equally weak records authorize a same-job group or sequence file.
+        if !files.settled_before(started) {
+            return;
+        }
         let bytes = files.files().iter().map(|file| (std::mem::size_of_val(file) + file.path.len()) as u64).sum::<u64>();
         if bytes <= LIST_BUDGET - self.charged && self.originals.len() < MAX_SNAPSHOTS && self.originals.try_reserve(1).is_ok() {
             self.charged += bytes;
             self.originals.insert(key, files);
         }
+    }
+
+    pub(super) fn remembers(&self, key: u128) -> bool {
+        self.originals.contains_key(&key)
     }
 
     fn reserve(&mut self, bytes: u64) -> bool {
@@ -367,6 +376,42 @@ mod tests {
     }
 
     #[test]
+    fn same_length_and_restored_mtime_cannot_authorize_a_same_job_group() {
+        with_frames(6, |stream, source| {
+            let mut runs = Runs::new(Some(stream), 6, 1);
+            runs.plan_repeats(1);
+            assert_eq!(runs.next(0).end, 3);
+            let stamp = FileStamp::native(source).unwrap();
+            let modified = fs::metadata(source).unwrap().modified().unwrap();
+            let files: ReadFiles = [ReadFile::new(source, stamp)].into_iter().collect();
+            // Exercise the unsupported-identity case on Unix runners too.
+            // This is the native list before adding change time and file number.
+            let weak = effectcraft_render::disk_cache::EntryFiles::of(&files, None).unwrap();
+            for k in 0..3 {
+                stream.kept.note(k, files.clone());
+                stream.add(&[k as u8 + 1], None, k == 0, 0, k + 1);
+            }
+            assert!(runs.ended(3));
+            stream.finish();
+            stream.kept.cache.flush();
+            let key = *lock(&stream.kept.done).iter().next().unwrap();
+            assert!(stream.kept.cache.holds_encoded(key));
+            assert_eq!(stream.kept.repeatable(key), cfg!(unix));
+
+            let other = format!("{source}.new");
+            fs::write(&other, b"replaced").unwrap();
+            fs::File::options().write(true).open(&other).unwrap().set_modified(modified).unwrap();
+            fs::rename(other, source).unwrap();
+            assert!(weak.unchanged(None), "the old weak stamp still matches");
+            let mut proofs = Proofs::default();
+            proofs.remember(key, weak, stream.kept.started);
+            assert!(!proofs.remembers(key));
+            assert!(runs.next(3).fresh);
+            assert!(stream.cx.timing(0.0, 3).encoder.contains("planned 3 frames, loaded 0"));
+        });
+    }
+
+    #[test]
     fn a_replacement_with_different_dependencies_cannot_supply_a_repeat() {
         with_frames(6, |stream, source| {
             let mut runs = Runs::new(Some(stream), 6, 1);
@@ -409,18 +454,28 @@ mod tests {
             stream.put_file(&[0], &[7, 8]);
             cache.flush();
             let recent = stream.recent_files(&[2, 4], &Default::default());
-            let Piece::Kept { key, .. } = recent[&2] else { panic!() };
-            let probe = || {
-                let read = stream.schedule(std::iter::once(Some(recent[&4]))).pop().flatten()?;
-                stream.read_file(read, true)
+            let warm = stream.pieces();
+            let Piece::Kept { key, .. } = warm[2] else { panic!() };
+            let probe = |repeated| {
+                let read = stream.schedule(std::iter::once(Some(warm[4]))).pop().flatten()?;
+                stream.read_file(read, repeated)
             };
-            let mut replacement = probe().unwrap();
+            let mut replacement = if cfg!(unix) {
+                assert_eq!((recent[&2], recent[&4]), (warm[2], warm[4]));
+                probe(true).unwrap()
+            } else {
+                // Even a scheduled prior-export read cannot bypass the
+                // same-job proof requirement on a weak filesystem.
+                assert!(recent.is_empty());
+                assert!(probe(true).is_none());
+                probe(false).unwrap()
+            };
             assert_eq!(replacement.packets[0].data, [7, 8]);
             replacement.packets[0].data[0] ^= 1;
             assert!(cache.put_encoded(key, replacement, &ReadFiles::default(), cache.drop_generation(), std::time::SystemTime::now()));
             cache.flush();
             assert!(cache.holds_encoded(key));
-            assert!(probe().is_none());
+            assert!(probe(true).is_none());
             assert!(stream.kept.replay_valid());
             cache.drop_files([source]);
             assert!(!stream.can_repeat_files());
