@@ -1,10 +1,10 @@
-//! Softened procedural grain for an adjustment window. Each running sum
+//! Softened procedural grain for a frame or adjustment window. Each running sum
 //! starts at the same sample as in the full-frame filter, including its
 //! repeated edge. Only the unobserved suffix can be dropped.
 
 use rayon::prelude::*;
 
-use super::GrainLook;
+use super::{GrainGrid, GrainLook};
 use crate::AdjustmentWindow;
 use crate::util::{Plane, box_radii, box_row};
 
@@ -49,7 +49,7 @@ impl Axis {
 }
 
 impl GrainLook {
-    pub(super) fn window_planes(&self, window: AdjustmentWindow, w: usize, h: usize, size: f32, scale: f64) -> Option<Vec<Plane>> {
+    pub(super) fn filtered_planes(&self, window: AdjustmentWindow, w: usize, h: usize, size: f32, scale: f64) -> Option<Vec<Plane>> {
         let (sx, sy) = Self::smoothing(self.softness, self.aspect, scale)?;
         let x = Axis::new(window.x, w, window.canvas_width, sx)?;
         let y = Axis::new(window.y, h, window.canvas_height, sy)?;
@@ -59,11 +59,18 @@ impl GrainLook {
         if x.count > max_values || w.checked_mul(rows)? > max_values {
             return None;
         }
-        let channel = |k| {
+        let grid = GrainGrid::new(self, size);
+        let channel = |k: usize| {
+            let seed = self.seed.wrapping_add(k as u32 * 101);
             // Only columns consumed by the vertical filter survive the row pass.
             let mut horizontal = Plane::new(w, rows);
             horizontal.data.par_chunks_mut(w).enumerate().for_each_init(Default::default, |scratch, (j, row)| {
-                x.write(row, scratch, |i| self.noise_at(k, size, 101, i, first + j));
+                let v = first + j;
+                if let Some(grid) = grid {
+                    x.write(row, scratch, |i| grid.sample(i, v, seed));
+                } else {
+                    x.write(row, scratch, |i| self.noise_at(k, size, 101, i, v));
+                }
             });
             if !vertical {
                 return horizontal;
@@ -72,6 +79,7 @@ impl GrainLook {
             columns.data.par_chunks_mut(h).enumerate().for_each_init(Default::default, |scratch, (i, col)| {
                 y.write(col, scratch, |j| horizontal.get(i, j));
             });
+            drop(horizontal);
             columns.transpose()
         };
         let channels = if self.mono { 1 } else { 3 };

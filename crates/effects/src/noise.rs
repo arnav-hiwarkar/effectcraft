@@ -482,12 +482,17 @@ fn add_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
         && b.img.data.par_iter().enumerate().any(|(i, px)| px[3] > 0.0 && !matches!(keep_at(i), Some(t) if t >= 1.0));
     // Keep the dense fallback's zero fill for malformed plane lengths.
     let planes = (!rectangular || filtered).then(|| {
-        if rectangular
-            && ctx.adjustment
-            && let Some(window) = ctx.env.adjustment_window
-            && let Some(planes) = look.window_planes(window, w, h, size, b.scale)
-        {
-            return planes;
+        if rectangular {
+            let window = ctx.env.adjustment_window.unwrap_or(crate::AdjustmentWindow {
+                x: 0,
+                y: 0,
+                canvas_width: b.img.width,
+                canvas_height: b.img.height,
+                output: None,
+            });
+            if let Some(planes) = look.filtered_planes(window, w, h, size, b.scale) {
+                return planes;
+            }
         }
         look.planes(w, h, size, b.scale, 101)
     });
@@ -1260,6 +1265,32 @@ mod tests {
                 assert_eq!((actual.width, actual.height), (w, h));
                 for (a, b) in actual.data.iter().zip(expected.data) {
                     assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "{x},{y} softness {softness} aspect {aspect}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn filtered_grain_lines_match_the_full_plane_before_blending() {
+        let spec = crate::find("ec.noise.addgrain").unwrap();
+        let mut params = Params { values: spec.params.iter().map(|p| (p.id.to_string(), p.default.clone())).collect() };
+        params.values.insert("tweaking/softness".into(), num(3.25));
+        for (time, scale, size) in [(0.0, 1.0, 1.0), (-0.071, 0.5, 1.0), (0.123, 1.0, 1.001), (0.25, 0.25, 1.0)] {
+            params.values.insert("tweaking/size".into(), num(size));
+            let ctx = EffectCtx { params: &params, time, layer_size: [131.0, 73.0], seed: u32::MAX, adjustment: false, env: Default::default() };
+            let look = GrainLook::from_params(&ctx);
+            let size = look.size * scale as f32;
+            let reference = look.planes(131, 73, size, scale, 101);
+            for (x, y, w, h) in [(0, 0, 131, 73), (27, 9, 41, 23), (130, 72, 1, 1)] {
+                let window = crate::AdjustmentWindow { x, y, canvas_width: 131, canvas_height: 73, output: None };
+                let actual = look.filtered_planes(window, w, h, size, scale).unwrap();
+                assert_eq!(actual.len(), reference.len());
+                for (got, full) in actual.iter().zip(&reference) {
+                    assert_eq!((got.w, got.h), (w, h));
+                    for (i, v) in got.data.iter().enumerate() {
+                        let expected = full.get(x as usize + i % w, y as usize + i / w);
+                        assert_eq!(v.to_bits(), expected.to_bits(), "time {time}, size {size}, pixel {i}");
+                    }
                 }
             }
         }
