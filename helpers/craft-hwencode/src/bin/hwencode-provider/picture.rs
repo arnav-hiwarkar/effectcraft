@@ -401,7 +401,15 @@ mod tests {
             file.write_all_at(&[original], offset)?;
         }
         file.set_len(len - 1)?;
+        // A slot may be recycled immediately. Consecutive references
+        // still use the same anchor without reading a new P010 picture.
+        for frame in 19..210 {
+            let repeat = Input::Repeat { previous: frame - 1, frame };
+            picture.verify_hold(&mut scratch, &file, &plan, 0, repeat)?;
+        }
         assert!(picture.verify_hold(&mut scratch, &file, &plan, 0, surface()).is_err());
+        let stale = Input::Repeat { previous: 18, frame: 210 };
+        assert!(picture.verify_hold(&mut scratch, &file, &plan, 0, stale).is_err());
         drop(file);
         std::fs::remove_file(path)
     }

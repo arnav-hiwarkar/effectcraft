@@ -187,6 +187,14 @@ blocks with up to 64 KiB of additional scratch. A later mismatch, missing
 packet or excess output aborts the movie. Try another configured adapter
 only on refusal before movie input.
 
+When the helper also negotiates repeatable NV12 or P010 input, the host
+can reference the preceding surface instead of writing it into the exchange
+again. This requires the same immutable owner or a full comparison of live
+owned pictures with identical packing. A new mapped lease, expired reference
+or failed comparison takes the regular upload path. Set
+`EFFECTCRAFT_RETAIN_SURFACE=0` to disable this optimization. The export log
+counts actual retained submissions separately from planned raw writes.
+
 With 18 moving and 282 static frames this plans 20 raw picture writes
 including the probe, versus 311 for an ordinary black probe and movie.
 Both encode 311 pictures. This is pipe arithmetic only. Output bytes can
