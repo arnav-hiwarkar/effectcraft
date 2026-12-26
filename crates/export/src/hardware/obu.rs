@@ -1,0 +1,217 @@
+//! AV1 samples and configurations of an external encoder. Nothing in them is trusted: the sequence
+//! header must describe the picture that was asked for, and every sample must be one shown picture.
+
+use craft_media::isobmff::Av1Config;
+use craft_video::av1::decode::SequenceHeader;
+
+use super::HardwareRequest;
+
+const SEQUENCE: u8 = 1;
+
+/// The next unit of `rest` as (type, payload). MP4 samples hold units with a size field only.
+fn next<'a>(rest: &mut &'a [u8]) -> Result<(u8, &'a [u8]), &'static str> {
+    const CUT: &str = "it ends inside a unit";
+    let take = |rest: &mut &'a [u8]| {
+        let (&byte, tail) = rest.split_first().ok_or(CUT)?;
+        *rest = tail;
+        Ok::<u8, &'static str>(byte)
+    };
+    let header = take(rest)?;
+    if header & 0x83 != 2 {
+        return Err("it has a broken unit header, or a unit without a size");
+    }
+    if header & 4 != 0 && take(rest)? & 0x1f != 0 {
+        return Err("it has a unit of another spatial layer");
+    }
+    let mut len = 0u64;
+    for shift in (0..=28).step_by(7) {
+        let byte = take(rest)?;
+        len |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            let (payload, tail) = usize::try_from(len).ok().and_then(|n| rest.split_at_checked(n)).ok_or(CUT)?;
+            *rest = tail;
+            return Ok((header >> 3 & 15, payload));
+        }
+    }
+    Err("it has a unit of an impossible size")
+}
+
+/// Whether `sample`, which must be one shown picture, is a clean start for decoding.
+pub(super) fn picture(sample: &[u8]) -> Result<bool, String> {
+    let mut rest = sample;
+    let (mut sequence, mut key, mut tiles) = (false, None, false);
+    while !rest.is_empty() {
+        let (kind, payload) = next(&mut rest)?;
+        match kind {
+            SEQUENCE if !sequence && key.is_none() => sequence = true,
+            // A frame header, alone or with its tiles. (show_existing_frame, frame_type, show_frame)
+            3 | 6 if key.is_none() => {
+                key = Some(match payload.first().map(|b| b >> 4) {
+                    Some(0b0001) if sequence => true,
+                    Some(0b0001) => return Err("its key frame has no sequence header".into()),
+                    Some(0b0011) => false,
+                    _ => return Err("it has a hidden, repeated or intra-only frame".into()),
+                });
+                tiles = kind == 6;
+            }
+            4 if key.is_some() => tiles = true,
+            // (metadata and padding)
+            5 | 15 => {}
+            2 => return Err("it has a temporal delimiter".into()),
+            _ => return Err(format!("it has a unit of type {kind} where none is allowed")),
+        }
+    }
+    match key {
+        Some(key) if tiles => Ok(key),
+        _ => Err("it holds no whole picture".into()),
+    }
+}
+
+/// The sequence header of a key frame's sample, as an `av1C` record keeps it.
+fn sequence_unit(sample: &[u8]) -> Result<Option<&[u8]>, String> {
+    let mut rest = sample;
+    while !rest.is_empty() {
+        let before = rest;
+        if next(&mut rest)?.0 == SEQUENCE {
+            return Ok(Some(&before[..before.len() - rest.len()]));
+        }
+    }
+    Ok(None)
+}
+
+/// The `av1C` record for the movie that starts with `sample`, if its sequence header is what `r`
+/// asks for.
+pub(super) fn configuration(sample: &[u8], r: &HardwareRequest) -> Result<Av1Config, String> {
+    let unit = sequence_unit(sample)?.ok_or("it has no sequence header")?;
+    let (_, payload) = next(&mut &unit[..])?;
+    let s = SequenceHeader::parse(payload).map_err(|e| e.to_string())?;
+    // The tier bit is found by its place, which optional timing fields would move.
+    if s.profile != 0 || s.still_picture || s.reduced_still_picture_header || s.timing_info_present {
+        return Err("it is not a plain Main profile movie".into());
+    }
+    if (s.max_frame_width, s.max_frame_height) != (r.width, r.height) || s.enable_superres {
+        return Err(format!("{}×{} where {}×{} was asked for", s.max_frame_width, s.max_frame_height, r.width, r.height));
+    }
+    let c = &s.color;
+    if c.bit_depth != r.bit_depth || c.mono_chrome || (c.subsampling_x, c.subsampling_y) != (1, 1) {
+        return Err(format!("{}-bit where {}-bit 4:2:0 was asked for", c.bit_depth, r.bit_depth));
+    }
+    let codes = [(c.color_primaries, r.primaries), (c.transfer_characteristics, r.transfer), (c.matrix_coefficients, r.matrix)];
+    // (2: unspecified, and the container says it)
+    if c.color_range || codes.into_iter().any(|(got, wanted)| got != 2 && got != wanted) {
+        return Err("the stream contradicts the requested colour or range".into());
+    }
+    if s.film_grain_params_present {
+        return Err("it adds film grain".into());
+    }
+    let level = s.seq_level_idx[0];
+    Ok(Av1Config {
+        seq_profile: 0,
+        seq_level_idx_0: level,
+        // After profile 3, still 1, reduced 1, timing 1, delay 1, points 5, idc 12 and level 5 bits.
+        seq_tier_0: level > 7 && payload.get(3).is_some_and(|b| b & 0b100 != 0),
+        high_bitdepth: r.bit_depth > 8,
+        twelve_bit: false,
+        monochrome: false,
+        chroma_subsampling_x: true,
+        chroma_subsampling_y: true,
+        chroma_sample_position: c.chroma_sample_position & 3,
+        initial_presentation_delay_minus_one: None,
+        config_obus: unit.to_vec(),
+    })
+}
+
+/// A key frame that brings a sequence header must bring the one the movie was opened with.
+pub(super) fn validate(sequence: &[u8], sample: &[u8]) -> Result<(), String> {
+    match sequence_unit(sample)? {
+        Some(unit) if unit != sequence => Err("its sequence header changed".into()),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_video::av1;
+
+    use super::super::HardwareCodec;
+    use super::*;
+
+    fn request(width: u32, height: u32) -> HardwareRequest {
+        HardwareRequest {
+            codec: HardwareCodec::Av1,
+            bit_depth: 8,
+            quality: None,
+            frames: 2,
+            width,
+            height,
+            rate: [30, 1],
+            bitrate_kbps: 1000,
+            keyint: 60,
+            primaries: 1,
+            transfer: 1,
+            matrix: 1,
+        }
+    }
+
+    fn encoder(width: u32, height: u32, change: impl FnOnce(&mut av1::EncoderConfig)) -> av1::Encoder {
+        let mut cfg = av1::EncoderConfig::new(width, height, 30, 1);
+        (cfg.color_primaries, cfg.transfer_characteristics, cfg.matrix_coefficients) = (1, 1, 1);
+        change(&mut cfg);
+        av1::Encoder::new(cfg).expect("encoder")
+    }
+
+    fn two_samples(enc: &mut av1::Encoder) -> [Vec<u8>; 2] {
+        let (w, h) = (enc.config().width as usize, enc.config().height as usize);
+        [40, 90].map(|v| {
+            let (y, c) = (vec![v; w * h], vec![128; w.div_ceil(2) * h.div_ceil(2)]);
+            enc.encode(&av1::Frame { y: &y, u: &c, v: &c, y_stride: w, uv_stride: w.div_ceil(2) }).expect("sample").data
+        })
+    }
+
+    #[test]
+    fn a_real_stream_gives_the_encoders_own_configuration() {
+        // The larger picture needs a level that has a tier bit.
+        for (w, h) in [(64, 64), (1920, 1088)] {
+            let mut enc = encoder(w, h, |_| ());
+            let [key, inter] = two_samples(&mut enc);
+            assert_eq!((picture(&key), picture(&inter)), (Ok(true), Ok(false)));
+            let config = configuration(&key, &request(w, h)).expect("configuration");
+            assert_eq!(config.to_bytes(), enc.av1c(), "{w}x{h}");
+            assert!(validate(&config.config_obus, &key).is_ok() && validate(&config.config_obus, &inter).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_stream_that_is_not_what_was_asked_for_is_refused() {
+        let [key, inter] = two_samples(&mut encoder(64, 64, |_| ()));
+        assert!(configuration(&key, &request(64, 80)).is_err());
+        assert!(configuration(&inter, &request(64, 64)).is_err());
+        assert!(configuration(&key, &HardwareRequest { bit_depth: 10, ..request(64, 64) }).is_err());
+        let [other, _] = two_samples(&mut encoder(64, 64, |cfg| cfg.matrix_coefficients = 9));
+        assert!(configuration(&other, &request(64, 64)).is_err());
+        let sequence = configuration(&key, &request(64, 64)).expect("configuration").config_obus;
+        assert!(validate(&sequence, &other).is_err());
+    }
+
+    #[test]
+    fn a_sample_is_one_shown_picture() {
+        let [key, inter] = two_samples(&mut encoder(64, 64, |_| ()));
+        let sequence = configuration(&key, &request(64, 64)).expect("configuration").config_obus;
+        let bad: [Vec<u8>; 7] = [
+            vec![],
+            sequence.clone(),
+            [&inter[..], &inter].concat(),
+            [&[0x12, 0][..], &key].concat(),
+            key[sequence.len()..].to_vec(),
+            // show_existing_frame, then a hidden inter frame
+            vec![0x32, 2, 0x80, 0],
+            vec![0x32, 2, 0x20, 0],
+        ];
+        for sample in bad {
+            assert!(picture(&sample).is_err(), "{:x?}", &sample[..sample.len().min(16)]);
+        }
+        for cut in 1..key.len().min(64) {
+            assert!(picture(&key[..cut]).is_err(), "cut at {cut}");
+        }
+    }
+}

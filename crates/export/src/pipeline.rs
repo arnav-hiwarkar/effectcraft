@@ -656,7 +656,7 @@ impl<'a> Cx<'a> {
             // A helper owns all predictions and rate history. Never inspect or publish
             // cached software packets on that request, even when open declines it.
             kept: if job.options.log == RenderLog::PlusPerFrameInfo
-                || (job.options.hardware.is_some() && matches!(job.output.format, OutputFormat::H264 | OutputFormat::Hevc))
+                || (job.options.hardware.is_some() && crate::hardware::takes(job.output.format))
             {
                 None
             } else {

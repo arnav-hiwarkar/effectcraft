@@ -1,4 +1,5 @@
-//! H.264 and HEVC on video hardware, through a hook the host implements: this crate builds for the
+//! H.264, HEVC and AV1 through an encoder outside this crate (video hardware or an installed
+//! software encoder), through a hook the host implements: this crate builds for the
 //! web and starts no processes.
 //!
 //! Each candidate is asked for the whole request before the first frame. One encoder takes all of
@@ -8,13 +9,14 @@
 //! each sample is checked before it is written ([`Samples`]).
 
 mod headers;
+mod obu;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use craft_media::bitstream::unescape_rbsp;
-use craft_media::isobmff::{AvcConfig, HevcConfig, HevcSps, SampleEntry};
+use craft_media::isobmff::{Av1Config, AvcConfig, CodecConfig, FourCc, HevcConfig, HevcNalArray, HevcSps, SampleEntry};
 use effectcraft_project::BitDepth;
 use effectcraft_project::render_queue::{Channels, FieldRender, H264Preset, OutputFormat, RateControlMode};
 use effectcraft_raster::yuv::surface::Format as SurfaceFormat;
@@ -36,6 +38,13 @@ pub enum HardwareCodec {
     H264,
     /// Main profile, Main tier.
     Hevc,
+    /// Main profile.
+    Av1,
+}
+
+/// Whether an external encoder can be asked for movies of `format`.
+pub(crate) fn takes(format: OutputFormat) -> bool {
+    matches!(format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1)
 }
 
 /// Progressive limited 4:2:0. Quality intent must be explicitly acknowledged.
@@ -43,7 +52,7 @@ pub enum HardwareCodec {
 pub struct HardwareRequest {
     pub codec: HardwareCodec,
     pub bit_depth: u8,
-    /// HEVC quality (1..=100). None for a bitrate request.
+    /// HEVC or AV1 quality (1..=100). None for a bitrate request.
     pub quality: Option<u8>,
     pub frames: u64,
     pub width: u32,
@@ -65,6 +74,39 @@ impl HardwareRequest {
         self.configuration(config, reorder).map(drop)
     }
 
+    /// The `av1C` record of a stream that starts with `key_sample`, checked against this request.
+    pub fn av1_configuration(&self, key_sample: &[u8]) -> std::result::Result<Vec<u8>, String> {
+        obu::configuration(key_sample, self).map(|c| c.to_bytes())
+    }
+
+    /// The `hvcC` record for these parameter sets (NAL units without start codes), checked against
+    /// this request.
+    pub fn hevc_configuration(&self, vps: &[u8], sps: &[u8], pps: &[u8]) -> std::result::Result<Vec<u8>, String> {
+        let body = sps.split_at_checked(2).map(|(_, body)| unescape_rbsp(body));
+        // sps_video_parameter_set_id, layers and nesting, then the 12 bytes of profile, tier and level.
+        let ptl: [u8; 12] = body.as_deref().and_then(|b| b.get(1..13)).and_then(|b| b.try_into().ok()).ok_or("its SPS is too short")?;
+        let [head, c0, c1, c2, c3, constraints @ .., level] = ptl;
+        let array = |nal_type, nal: &[u8]| HevcNalArray { completeness: true, nal_type, nalus: vec![nal.to_vec()] };
+        let config = HevcConfig {
+            general_profile_space: head >> 6,
+            general_tier_flag: head & 0x20 != 0,
+            general_profile_idc: head & 0x1f,
+            general_profile_compatibility_flags: u32::from_be_bytes([c0, c1, c2, c3]),
+            general_constraint_indicator_flags: constraints.iter().fold(0, |all, &b| all << 8 | u64::from(b)),
+            general_level_idc: level,
+            chroma_format_idc: 1,
+            bit_depth_luma: self.bit_depth,
+            bit_depth_chroma: self.bit_depth,
+            num_temporal_layers: 1,
+            temporal_id_nested: true,
+            length_size: 4,
+            arrays: vec![array(32, vps), array(33, sps), array(34, pps)],
+            ..Default::default()
+        }
+        .to_bytes();
+        self.validate_configuration(&config, 0).map(|()| config)
+    }
+
     fn configuration(&self, config: &[u8], reorder: u32) -> std::result::Result<(SampleEntry, Headers), String> {
         // A sample's time offset is at most two such leads, and MP4 has 31 bits for it.
         let lead = u64::from(reorder) * u64::from(self.rate[1]);
@@ -75,7 +117,7 @@ impl HardwareRequest {
     }
 }
 
-/// One MP4 sample: NAL units with 4-byte lengths. `pts` and `dts` are in 1 / `rate[0]` seconds.
+/// One MP4 sample: NAL units with 4-byte lengths, or AV1 units without a temporal delimiter. `pts` and `dts` are in 1 / `rate[0]` seconds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HardwarePacket {
     pub data: Vec<u8>,
@@ -127,7 +169,7 @@ pub trait HardwareJob: Send {
     fn submit10(&mut self, _y: &[u16], _u: &[u16], _v: &[u16]) -> Result<()> {
         Err(ExportError::Unsupported("no hardware Main10 input".into()))
     }
-    /// The `avcC` or `hvcC` record.
+    /// The `avcC`, `hvcC` or `av1C` record.
     fn codec_config(&self) -> &[u8];
     /// How many frames early every sample's `dts` is, so that reordered frames still have
     /// `pts >= dts` (0: decoded in presentation order).
@@ -162,13 +204,13 @@ pub trait HardwareJob: Send {
 }
 
 fn other_format(format: OutputFormat) -> String {
-    format!("hardware encoding is for H.264 and HEVC, not {}", format.label())
+    format!("external encoding is for H.264, HEVC and AV1 movies, not {}", format.label())
 }
 
 /// Say in the log why a format that has no hardware encoder runs its own.
 pub(crate) fn note_format(cx: &Cx) {
     let format = cx.output.format;
-    if cx.job.options.hardware.is_some() && !matches!(format, OutputFormat::H264 | OutputFormat::Hevc) {
+    if cx.job.options.hardware.is_some() && !takes(format) {
         cx.note_hardware(Err(other_format(format)));
     }
 }
@@ -179,6 +221,7 @@ fn request(cx: &Cx, w: u32, h: u32, rate: FrameRate, codes: Codes) -> std::resul
     let codec = match om.format {
         OutputFormat::H264 => HardwareCodec::H264,
         OutputFormat::Hevc => HardwareCodec::Hevc,
+        OutputFormat::Av1 => HardwareCodec::Av1,
         other => return Err(other_format(other)),
     };
     if cx.options.staged_timeline {
@@ -196,7 +239,7 @@ fn request(cx: &Cx, w: u32, h: u32, rate: FrameRate, codes: Codes) -> std::resul
     if cx.settings.field_render != FieldRender::Off {
         return Err("hardware encoding is for progressive frames only".into());
     }
-    if codec == HardwareCodec::Hevc {
+    if codec != HardwareCodec::H264 {
         let o = &om.codec;
         if o.level.is_some() {
             return Err(format!("hardware encoding cannot promise level {}", o.level_label()));
@@ -214,8 +257,8 @@ fn request(cx: &Cx, w: u32, h: u32, rate: FrameRate, codes: Codes) -> std::resul
     if num == 0 || den == 0 || om.bitrate_kbps == 0 {
         return Err("the video helper needs a positive frame rate and bitrate".into());
     }
-    let bit_depth = if codec == HardwareCodec::Hevc { om.codec.profile.bit_depth() } else { 8 };
-    let quality = (codec == HardwareCodec::Hevc && om.codec.rate_control == RateControlMode::Quality).then(|| om.codec.quality.clamp(1, 100));
+    let bit_depth = if codec != HardwareCodec::H264 { om.codec.profile.bit_depth() } else { 8 };
+    let quality = (codec != HardwareCodec::H264 && om.codec.rate_control == RateControlMode::Quality).then(|| om.codec.quality.clamp(1, 100));
     let frames = cx.settings.frame_count(cx.comp().ok_or("missing hardware export composition")?);
     let bitrate_kbps = om.bitrate_kbps;
     let keyint = om.keyint(rate.as_f64());
@@ -272,11 +315,11 @@ impl Receipt {
 
 /// The hardware encoder of this movie, or `None`: the built-in one runs, and the log says why.
 pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Codes) -> Result<Option<Hardware<'a>>> {
-    let Some(hook) = cx.job.options.hardware.filter(|_| matches!(cx.output.format, OutputFormat::H264 | OutputFormat::Hevc)) else { return Ok(None) };
+    let Some(hook) = cx.job.options.hardware.filter(|_| takes(cx.output.format)) else { return Ok(None) };
     // The queue normally rejects RGBA. A direct API caller must not fall through to
     // the legacy RGB coercion in the software movie writer either.
     if cx.output.channels == Channels::Rgba {
-        return Err(ExportError::Unsupported("H.264 and HEVC cannot preserve an alpha channel".into()));
+        return Err(ExportError::Unsupported("H.264, HEVC and AV1 cannot preserve an alpha channel".into()));
     }
     let opened = request(cx, w, h, rate, codes).map_err(HardwareRefusal::Declined).and_then(|request| {
         // Reserve the submission worker, the two planar exchange slots
@@ -485,8 +528,18 @@ impl VideoEncoder for Hardware<'_> {
 
 /// The sample entry of a configuration that shows the picture asked for.
 fn sample_entry(config: &[u8], r: &HardwareRequest) -> std::result::Result<(SampleEntry, Headers), String> {
-    if !matches!((r.codec, r.bit_depth), (_, 8) | (HardwareCodec::Hevc, 10)) {
+    if !matches!((r.codec, r.bit_depth), (_, 8) | (HardwareCodec::Hevc | HardwareCodec::Av1, 10)) {
         return Err("unsupported hardware profile depth".into());
+    }
+    if r.codec == HardwareCodec::Av1 {
+        let c = Av1Config::parse(config).map_err(|e| e.to_string())?;
+        let own = obu::configuration(&c.config_obus, r)?;
+        if c != own {
+            return Err("av1C and its sequence header disagree".into());
+        }
+        let sequence = c.config_obus.clone();
+        let entry = SampleEntry::video(FourCc(*b"av01"), CodecConfig::Av1(c), r.width as u16, r.height as u16);
+        return Ok((entry, Headers::Av1 { sequence }));
     }
     if config.first() != Some(&1) {
         return Err("unknown codec configuration version".into());
@@ -536,7 +589,13 @@ fn sample_entry(config: &[u8], r: &HardwareRequest) -> std::result::Result<(Samp
             same("HEVC", sps.picture_size, (sps.bit_depth_luma, sps.bit_depth_chroma), sps.chroma_format_idc)?;
             Ok((SampleEntry::hevc(c, w, h), headers))
         }
+        HardwareCodec::Av1 => Err("unexpected AV1 configuration".into()),
     }
+}
+
+/// Whether an AV1 sample, which must be one whole shown picture, is a clean start for decoding.
+pub fn av1_sample_is_key(sample: &[u8]) -> std::result::Result<bool, String> {
+    obu::picture(sample)
 }
 
 /// Checks a hardware encoder's samples as far as their structure shows it (only a decoder can tell
@@ -620,6 +679,9 @@ fn next_nal<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
 
 /// Whether `sample`, which must be one picture of whole NAL units, is a clean start for decoding.
 fn picture(codec: HardwareCodec, sample: &[u8]) -> std::result::Result<bool, String> {
+    if codec == HardwareCodec::Av1 {
+        return obu::picture(sample);
+    }
     let mut rest = sample;
     let (mut starts, mut key, mut other) = (0, false, false);
     while !rest.is_empty() {
