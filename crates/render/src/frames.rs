@@ -1,25 +1,29 @@
+pub(crate) mod scan;
+
 use super::footage::NoFootage;
 use super::opts::RenderOpts;
 use super::{Arc, EvalCtx, Footage, FrameBlend, FrameRate, Image, ItemId, Layer, LayerSource, Project, Renderer, TICKS_PER_SECOND, Tick, shapes, text};
+use effectcraft_raster::Px;
 use rayon::prelude::*;
 
-/// The layer's frame blending mode, if the comp's Enable Frame Blending switch is on.
 /// One field of an interlaced frame as a full frame: the field's lines (`parity` 0 = even /
 /// upper, 1 = odd / lower) kept, the other lines interpolated from their neighbours.
 pub fn field_frame(img: &Image, parity: usize) -> Image {
+    field_with(img, parity, |p| p)
+}
+
+/// Interpolate in the original premultiplied space. Inversion and transfer
+/// curves are nonlinear, so apply them only after constructing each field pixel.
+pub(crate) fn field_with(img: &Image, parity: usize, convert: impl Fn(Px) -> Px + Sync) -> Image {
     let (w, h) = (img.width as usize, img.height as usize);
-    let mut out = img.clone();
-    if h < 2 {
-        return out;
-    }
-    for y in 0..h {
-        if y % 2 == parity {
-            continue;
-        }
+    let mut out = Image::new(img.width, img.height);
+    out.data.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, row)| {
+        let keep = y % 2 == parity || h < 2;
         let above = y.checked_sub(1);
         let below = (y + 1 < h).then_some(y + 1);
-        for x in 0..w {
-            let px = match (above, below) {
+        let rows = if keep { (None, None) } else { (above, below) };
+        for (x, dst) in row.iter_mut().enumerate() {
+            let px = match rows {
                 (Some(a), Some(b)) => {
                     let (p, q) = (img.data[a * w + x], img.data[b * w + x]);
                     [(p[0] + q[0]) * 0.5, (p[1] + q[1]) * 0.5, (p[2] + q[2]) * 0.5, (p[3] + q[3]) * 0.5]
@@ -28,9 +32,9 @@ pub fn field_frame(img: &Image, parity: usize) -> Image {
                 (None, Some(b)) => img.data[b * w + x],
                 (None, None) => img.data[y * w + x],
             };
-            out.data[y * w + x] = px;
+            *dst = convert(px);
         }
-    }
+    });
     out
 }
 
@@ -38,17 +42,25 @@ pub fn field_frame(img: &Image, parity: usize) -> Image {
 /// a decoded (premultiplied) frame of `f` to the Current Gamma. When the conversion does not
 /// apply, the frame is returned unchanged.
 pub fn cineon_frame(img: Arc<Image>, f: &Footage) -> Arc<Image> {
-    if !f.cineon_applies() {
-        return img;
+    match scan::Scan::new(f) {
+        Some(scan) => scan.frame(img),
+        None => img,
     }
-    let cs = f.cineon;
-    let mut out = (*img).clone();
-    out.data.par_iter_mut().for_each(|p| {
-        let a = p[3];
-        let c = if a > 1e-6 { [p[0] / a, p[1] / a, p[2] / a] } else { [0.0; 3] }.map(|v| cs.convert(v));
-        *p = [c[0] * a, c[1] * a, c[2] * a, a];
-    });
-    Arc::new(out)
+}
+
+/// A private decoded frame can become its own destination. For shared
+/// cache entries, write the transformed pixels to fresh storage in one pass.
+pub(crate) fn map_image(img: Arc<Image>, convert: impl Fn(Px) -> Px + Sync) -> Image {
+    match Arc::try_unwrap(img) {
+        Ok(mut owned) => {
+            owned.data.par_iter_mut().with_min_len(4096).for_each(|p| *p = convert(*p));
+            owned
+        }
+        Err(shared) => {
+            let data = shared.data.par_iter().with_min_len(4096).map(|&p| convert(p)).collect();
+            Image { width: shared.width, height: shared.height, data }
+        }
+    }
 }
 
 /// A decoded (premultiplied) frame of `f`, read as [`crate::color::Pipe::analysis_float`] says,
@@ -63,7 +75,7 @@ pub fn cineon_frame(img: Arc<Image>, f: &Footage) -> Arc<Image> {
 pub fn footage_analysis_frame(img: Arc<Image>, f: &Footage, pipe: &crate::color::Pipe) -> Arc<Image> {
     let img = cineon_frame(img, f);
     let Some(c) = pipe.tone_map_in(f) else { return img };
-    let mut out = interpret_pixels(&img, f, pipe.linear_footage_space(f));
+    let mut out = map_image(img, interpretation(f, pipe.linear_footage_space(f)));
     crate::color::convert(&mut out, &c);
     Arc::new(out)
 }
@@ -71,24 +83,32 @@ pub fn footage_analysis_frame(img: Arc<Image>, f: &Footage, pipe: &crate::color:
 /// Interpret Footage ▸ Invert Alpha and Interpret As Linear Light on decoded (premultiplied)
 /// pixels; linear light is encoded in `space` ([`color::Pipe::linear_footage_space`]).
 pub fn interpret_pixels(img: &Image, f: &Footage, space: effectcraft_color::ColorSpace) -> Image {
-    let linear = f.linear_light_applies();
-    if !f.invert_alpha && !linear {
+    if !f.invert_alpha && !f.linear_light_applies() {
         return img.clone();
     }
-    let mut out = img.clone();
-    for p in out.data.iter_mut() {
+    let convert = interpretation(f, space);
+    let data = img.data.par_iter().with_min_len(4096).map(|&p| convert(p)).collect();
+    Image { width: img.width, height: img.height, data }
+}
+
+pub(crate) fn interpretation(f: &Footage, space: effectcraft_color::ColorSpace) -> impl Fn(Px) -> Px + Sync {
+    let linear = f.linear_light_applies();
+    let invert = f.invert_alpha;
+    move |p| {
+        if !invert && !linear {
+            return p;
+        }
         let a = p[3];
         let mut c = if a > 1e-6 { [p[0] / a, p[1] / a, p[2] / a] } else { [0.0; 3] };
         if linear {
-            // The file's values are linear light: encode them like the rest of the footage.
             c = c.map(|v| space.encode(v));
         }
-        let a = if f.invert_alpha { 1.0 - a } else { a };
-        *p = [c[0] * a, c[1] * a, c[2] * a, a];
+        let a = if invert { 1.0 - a } else { a };
+        [c[0] * a, c[1] * a, c[2] * a, a]
     }
-    out
 }
 
+/// The layer's frame blending mode, if the comp's Enable Frame Blending switch is on.
 pub(crate) fn frame_blend_mode(ctx: &EvalCtx, layer: &Layer) -> FrameBlend {
     if ctx.comp.enable_frame_blending { layer.switches.frame_blend } else { FrameBlend::Off }
 }
