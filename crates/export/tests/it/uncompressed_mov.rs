@@ -164,6 +164,41 @@ fn uncompressed_rgba_straight() {
 }
 
 #[test]
+fn moving_alpha_matte_with_shutter_samples_matches_the_png_sequence() {
+    use effectcraft_keyframe::{Keyframe, Value};
+    use effectcraft_project::{MatteKind, TrackMatte};
+    use effectcraft_render::NoFootage;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut p, cid) = project(None);
+    p.settings.gpu_acceleration = false;
+    let comp = p.comp(cid).unwrap().clone();
+    let white = Solid { color: [1.0; 3], width: 7, height: 9, pixel_aspect: 1.0 };
+    let item = p.add_item("Shutter", Label::Red, None, ItemKind::Solid(white));
+    let mut matte = build::layer(&mut p, &comp, "Shutter", LayerSource::Solid { item }, (7, 9), None);
+    matte.switches.video = false;
+    matte.switches.motion_blur = true;
+    matte.props.prop_mut("transform/position").unwrap().keys = vec![
+        Keyframe::new(Tick::ZERO, Value::Vec3([8.0, 10.0, 0.0])),
+        Keyframe::new(comp.duration, Value::Vec3([25.0, 10.0, 0.0])),
+    ];
+    let comp = p.comp_mut(cid).unwrap();
+    comp.enable_motion_blur = true;
+    comp.layers[0].in_point = Tick::ZERO;
+    comp.layers[0].track_matte = Some(TrackMatte { layer: matte.id, kind: MatteKind::Alpha });
+    comp.layers.insert(0, matte);
+
+    let output = OutputModule { channels: Channels::Rgba, ..OutputModule::for_format(OutputFormat::Uncompressed) };
+    let path = dir.path().join("matte.mov");
+    run(&p, cid, &NoFootage, &output, &path);
+    let actual = stored_frames(&path, true);
+    let expected = reference_frames(&p, cid, &NoFootage, &output, dir.path());
+    assert!(expected.windows(2).all(|pair| pair[0] != pair[1]));
+    assert!(expected.iter().any(|f| f.chunks_exact(4).any(|px| (1..255).contains(&px[3]))));
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn a_fresh_sparse_movie_matches_dense_replacement_with_alpha_and_pcm() {
     let dir = tempfile::tempdir().unwrap();
     let wav = dir.path().join("tone.wav");
