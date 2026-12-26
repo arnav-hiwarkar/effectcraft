@@ -55,7 +55,7 @@ wave-*)
   IFS=- read -r _ p f <<<$1
   S="--project $BENCH/proj/$p.ecproj --comp Main"; [ $p = demo ] && S=(--demo --comp "EffectCraft Intro") || S=($S)
   $BENCH/cli-fast render "${S[@]}" --out $BENCH/ref.mov --format prores | tail -1
-  for b in base fast wave gops fast wave gops fast wave; do $R $b cli-$b $p $f REF=$BENCH/ref.mov; done;;
+  for b in base fast wave fast wave fast wave; do $R $b cli-$b $p $f REF=$BENCH/ref.mov; done;;
 gnow-*)
   IFS=- read -r _ p f <<<$1
   S="--project $BENCH/proj/$p.ecproj --comp Main"; [ $p = demo ] && S=(--demo --comp "EffectCraft Intro") || S=($S)

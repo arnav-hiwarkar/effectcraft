@@ -15,7 +15,6 @@ jobs:
         include:
           - { name: base, ref: 10wh/base, flags: '' }
           - { name: fast, ref: 10wh/all, flags: '', patch: craft-libs-all }
-          - { name: gops, ref: 10wh/gops-all, flags: '', patch: craft-libs-all }
           - { name: wave, ref: 10wh/all, flags: '', patch: wave }
     runs-on: ubuntu-24.04
     timeout-minutes: 120
