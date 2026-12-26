@@ -360,12 +360,17 @@ impl<T> Held<T> {
 }
 
 /// A finished frame that can take over a part of another one.
-pub(crate) trait Picture: Send + Sync {
+pub(crate) trait Picture: Send + Sync + Sized {
+    type History: Default + Send;
+
+    /// Apply a draw in frame order. Only movie planes can reuse an earlier patch.
+    fn patch_frame(self: &Arc<Self>, part: Vec<u8>, rect: PxRect, (w, _): (u32, u32), _k: u64, _: &mut Self::History) -> Option<Arc<Self>> {
+        self.patched(&part, rect, w).map(Arc::new)
+    }
+
     /// This `w`-pixel wide frame with `rect` replaced by the RGBA pixels `part`; `None` for frames
     /// of finer values, which are never drawn in part.
-    fn patched(&self, part: &[u8], rect: PxRect, w: u32) -> Option<Self>
-    where
-        Self: Sized;
+    fn patched(&self, part: &[u8], rect: PxRect, w: u32) -> Option<Self>;
 }
 
 /// What [`Cx::shared`] drew of a frame: all of it, or the RGBA pixels of a rectangle.
@@ -384,6 +389,8 @@ pub(crate) fn patch<T: Copy>(frame: &mut [T], part: &[T], rect: PxRect, w: u32, 
 }
 
 impl Picture for Vec<u8> {
+    type History = ();
+
     fn patched(&self, part: &[u8], rect: PxRect, w: u32) -> Option<Self> {
         let mut out = self.clone();
         patch(&mut out, part, rect, w, 4);
@@ -1018,6 +1025,7 @@ impl<'a> Cx<'a> {
             render(ks_new).await.into_iter().map(|picture| Some(Drawn::Whole(picture))).collect()
         };
         let mut drawn = drawn.into_iter();
+        let mut history = T::History::default();
         let (mut last, files) = before.map(|b| (b.picture, b.files)).unzip();
         let mut files = files.flatten();
         let mut out = Vec::with_capacity(ks.len());
@@ -1025,9 +1033,13 @@ impl<'a> Cx<'a> {
             if *new != Damage::Nothing {
                 last = match (drawn.next().flatten(), last) {
                     (Some(Drawn::Whole(picture)), _) => Some(Arc::new(picture)),
-                    (Some(Drawn::Part(rect, part)), Some(last)) => last.patched(&part, rect, w).map(Arc::new),
+                    (Some(Drawn::Part(rect, part)), Some(last)) => run.first().and_then(|&k| last.patch_frame(part, rect, (w, h), k, &mut history)),
                     _ => None,
                 };
+            }
+            // A held run can contain gaps in the requested frame indices.
+            if !matches!(new, Damage::Rect(_)) || run.len() != 1 || last.is_none() {
+                history = T::History::default();
             }
             if let (Some(kept), Some(first)) = (&self.kept, run.first()) {
                 // A frame shown again or drawn in part is made of the one before, too.

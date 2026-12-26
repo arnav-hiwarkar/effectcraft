@@ -183,6 +183,17 @@ fn patch_420_8(old: &Planes<u8>, part: &[u8], rect: PxRect, w: u32) -> Option<Pl
 }
 
 impl crate::pipeline::Picture for Pixels {
+    type History = crate::prior::Probe;
+
+    fn patch_frame(self: &Arc<Self>, part: Vec<u8>, rect: PxRect, size: (u32, u32), k: u64, history: &mut Self::History) -> Option<Arc<Self>> {
+        if !matches!(self.as_ref(), Pixels::Yuv420(..)) {
+            *history = Self::History::default();
+        } else if history.enabled() {
+            return history.patch(self, part, rect, size, k);
+        }
+        self.patched(&part, rect, size.0).map(Arc::new)
+    }
+
     fn patched(&self, part: &[u8], rect: PxRect, w: u32) -> Option<Self> {
         /// `frame` with `new` in place of `rect` (which covers whole chroma cells).
         fn planes<T: Copy>(frame: &Planes<T>, new: &Planes<T>, rect: PxRect, w: u32) -> Planes<T> {
