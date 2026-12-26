@@ -35,7 +35,7 @@ impl Cx<'_> {
                 return None;
             }
             let t = time(k)?;
-            let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
+            let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
             let picture = if let Some((before, Frame420::Bits8(old))) = reference
                 && let Some(rect) = renderer.shape_damage(self.job.comp, before, t, movers)
             {
