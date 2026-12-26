@@ -149,6 +149,24 @@ impl<'a> Renderer<'a> {
         (area(rect) * 4 < u64::from(w) * u64::from(h) * 3).then_some(rect)
     }
 
+    /// Can a non-strict caller rule out a transient read failure for the
+    /// entire stack? Inspect hidden providers too. Only the pointwise
+    /// adjustment allowlist is known to have no external inputs here.
+    pub fn generated_matte_stack(&self, id: effectcraft_project::ItemId) -> bool {
+        let Some(comp) = self.project.comp(id) else { return false };
+        comp.layers.iter().any(|l| l.track_matte.is_some())
+            && self.project.item(id).is_some_and(|i| i.proxy.is_none())
+            && comp.layers.iter().all(|layer| {
+                let LayerSource::Solid { item } = layer.source else { return false };
+                self.bounded(layer)
+                    && self.project.item(item).is_some_and(|i| i.proxy.is_none() && matches!(i.kind, effectcraft_project::ItemKind::Solid(_)))
+                    && layer.layer_styles().is_none()
+                    && layer.masks().is_none_or(|m| m.children.is_empty())
+                    && (layer.switches.adjustment || layer.effects().is_none_or(|fx| fx.children.is_empty()))
+                    && !cache::has_expression(&layer.props)
+            })
+    }
+
     /// What of `comp`'s frame at `t` differs from its frame at `before`, in canvas pixels grown
     /// to even ones. Only for the CPU compositor.
     pub fn damage(&self, comp: effectcraft_project::ItemId, before: Tick, t: Tick, rects: &DrawnRects) -> Damage {

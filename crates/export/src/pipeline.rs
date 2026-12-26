@@ -1463,7 +1463,27 @@ impl<'a> Cx<'a> {
 
     /// Whether [`Cx::shared`] may draw frames in part.
     pub fn draws_parts(&self, comp: &Comp, w: u32, h: u32) -> bool {
-        self.shared_renderer(comp, w, h, true).is_some()
+        self.damage_renderer(comp, w, h, true).is_some()
+    }
+
+    /// Non-strict jobs normally cannot carry pixels across a failed read.
+    /// A closed stack of generated matte layers has no reads to lose. Limit
+    /// this exception to damage, leaving hold keys and certifiers unchanged.
+    fn damage_renderer(&self, comp: &Comp, w: u32, h: u32, patches: bool) -> Option<(Renderer<'_>, Option<aperture::Aperture>)> {
+        if self.job.options.strict_footage {
+            return self.shared_renderer(comp, w, h, patches);
+        }
+        if !patches
+            || !self.can_hold()
+            || self.choice()?.renderer != crate::JobRenderer::Cpu
+            || self.settings.field_render != FieldRender::Off
+            || self.output.crop.enabled
+            || !std::ptr::eq(comp, self.comp()?)
+        {
+            return None;
+        }
+        let (r, crop) = self.byte_renderer(comp, w, h, false)?;
+        r.generated_matte_stack(self.job.comp).then_some((r, crop))
     }
 
     /// Certified references and card patches rely on identical placement and output coordinates.
@@ -1481,7 +1501,7 @@ impl<'a> Cx<'a> {
     }
 
     /// A fresh draw can pack its own pixels even if a footage failure could go
-    /// unnoticed. Only the strict caller above can reuse a picture or ask for patches.
+    /// unnoticed. Reuse requires separate admission by the callers above.
     fn byte_renderer(&self, comp: &Comp, w: u32, h: u32, crops: bool) -> Option<(Renderer<'_>, Option<aperture::Aperture>)> {
         let om = self.job.output;
         let scale = self.job.settings.effective_scale(comp);
@@ -1579,9 +1599,10 @@ impl<'a> Cx<'a> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
             .filter(|l| !matches!(l.proof, Some(Proof::Tiles(..))) && ks.first().is_some_and(|&first| l.frame.checked_add(1) == Some(first)));
-        let (plain, crop) = self.shared_renderer(comp, w, h, T::crop_patches(input)).unzip();
+        let (plain, crop) = self.damage_renderer(comp, w, h, T::crop_patches(input)).unzip();
         let crop = crop.flatten();
         if crop.is_none()
+            && self.job.options.strict_footage
             && held.certify
             && channels == Channels::Rgb
             && (w, h) == (comp.width, comp.height)

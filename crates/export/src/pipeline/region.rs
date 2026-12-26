@@ -286,6 +286,57 @@ fn graded_artwork(middle: &str, enabled: bool) -> (Project, ItemId) {
 }
 
 #[test]
+fn non_strict_generated_matte_movies_patch_motion_and_hold_only_after_exit() {
+    use effectcraft_project::{MatteKind, TrackMatte};
+
+    let settings = RenderSettings::default();
+    let output = OutputModule::for_format(OutputFormat::Hevc);
+    for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
+        let (mut project, id) = graded_artwork("ec.stylize.glow", false);
+        project.settings.bit_depth = BitDepth::Bpc8;
+        let (w, h) = (97, 73);
+        let solid = Solid { width: w, height: h, color: [0.23, 0.34, 0.51], pixel_aspect: 1.0 };
+        let item = project.add_item("Base", Label::Red, None, ItemKind::Solid(solid));
+        let snapshot = project.comp(id).unwrap().clone();
+        let base = build::layer(&mut project, &snapshot, "Base", LayerSource::Solid { item }, (w, h), None);
+        let c = project.comp_mut(id).unwrap();
+        let provider = &mut c.layers[1];
+        provider.switches.video = false;
+        provider.out_point = FrameRate::FPS_25.tick_of(2);
+        let track = TrackMatte { layer: provider.id, kind };
+        c.layers[0].track_matte = Some(track);
+        c.layers.push(base);
+        {
+            let job = job(&project, id, &settings, &output);
+            let cx = Cx::new(&job);
+            let comp = cx.comp().unwrap();
+            assert!(!job.options.strict_footage && cx.draws_parts(comp, w, h));
+            assert!(cx.part_renderer(comp, w, h).is_none());
+            assert!(cx.held_key(comp, 3).is_none());
+            let held = Held::new();
+            let batch = |ks| block_on(cx.movie_frames(comp, ks, &held, (Channels::Rgb, w, h), Input::Rgba8));
+            let mut pictures = batch(vec![0, 1, 2]);
+            pictures.extend(batch(vec![3]));
+            assert_eq!(pictures.len(), 4);
+            assert!(!Arc::ptr_eq(&pictures[0], &pictures[1]));
+            assert!(!Arc::ptr_eq(&pictures[1], &pictures[2]));
+            assert!(Arc::ptr_eq(&pictures[2], &pictures[3]));
+            for (k, picture) in pictures.iter().enumerate() {
+                let Pixels::Rgba(bytes) = picture.as_ref() else { panic!("expected RGBA") };
+                let full = cx.frame(comp, k as u64);
+                assert_eq!(bytes, &cx.pixels(&full, comp, Channels::Rgb, w, h), "{kind:?} at {k}");
+            }
+        }
+        // Even an invisible provider can trigger external reads. Refuse
+        // an unresolved footage source before trying to render it.
+        project.comp_mut(id).unwrap().layers[1].source = LayerSource::Footage { item };
+        let job = job(&project, id, &settings, &output);
+        let cx = Cx::new(&job);
+        assert!(!cx.draws_parts(cx.comp().unwrap(), w, h));
+    }
+}
+
+#[test]
 fn clipped_grade_preserves_odd_field_order_alpha_and_packed_planes() {
     let (mut project, id) = graded_artwork("ec.stylize.glow", false);
     let crop = Crop { enabled: true, top: 13, left: 17, right: 47, bottom: 39, ..Default::default() };
