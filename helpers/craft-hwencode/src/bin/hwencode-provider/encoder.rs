@@ -40,6 +40,12 @@ impl Rate {
     }
 
     pub fn receipt(self, p: &Open) -> Value {
+        if let Some(target) = p.nvenc_cq {
+            return json!({
+                "mode":"vbr_cq", "nvenc_cq":target, "average_kbps":0,
+                "peak_kbps":target.peak_kbps, "buffer_kbits":target.peak_kbps, "driver_readback":false
+            });
+        }
         if let Some(qp) = p.hevc_cqp {
             return json!({
                 "mode":"cqp", "hevc_cqp":qp, "average_kbps":0, "peak_kbps":0,
@@ -198,6 +204,10 @@ impl Install {
         })
     }
 
+    pub fn supports_cq(&self, codec: Codec) -> bool {
+        self.api == "nvenc" && codec == Codec::Hevc && matches!(self.modes, Modes::Default) && self.trial == Trial::Off && !self.reorder
+    }
+
     pub fn forced_probe(&self) -> u64 {
         if self.trial != Trial::Off {
             nvenc::CUT as u64
@@ -261,7 +271,9 @@ impl Install {
             c.args(["-vf", "hwupload=extra_hw_frames=16"]);
         }
         c.args(["-c:v", &format!("{codec}_{}", self.api), "-profile:v", profile, "-bf", if self.reorder { "1" } else { "0" }, "-g", &p.keyint.to_string()]);
-        if let Some(qp) = p.hevc_cqp {
+        if let Some(target) = p.nvenc_cq {
+            target.apply(&mut c);
+        } else if let Some(qp) = p.hevc_cqp {
             apply_cqp(&mut c, self.api, qp)?;
         } else {
             self.rate.apply(&mut c, self.api, p.bitrate_kbps);
