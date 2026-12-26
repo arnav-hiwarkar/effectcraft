@@ -32,9 +32,12 @@ struct Plane {
     ints: vec4<u32>,
     // Casts shadows, accepts shadows (0 off, 1 on, 2 only), layer id, stack order.
     ints2: vec4<u32>,
-    // Track matte (index + 1; 0 = none), dissolve seed, motion-blur sub-samples requested
+    // Track matte (word offset + 1; 0 = none), dissolve seed, motion-blur sub-samples requested
     // (≥ the geometry count: sub-samples with no geometry still weigh 1 / requested).
+    // The fourth word is the constant factor outside the rectangle.
     ints3: vec4<u32>,
+    // Absolute output origin and packed dimensions.
+    mask_rect: vec4<u32>,
 }
 
 struct Geo {
@@ -432,7 +435,12 @@ fn classic3d(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         let m = pl.ints3.x;
         if (m != 0u) {
-            let f = data[(m - 1u) * u32(dims.x) * u32(dims.y) + u32(y) * u32(dims.x) + u32(x)];
+            let rect = pl.mask_rect;
+            var f = f32(pl.ints3.w);
+            if (all(gid.xy >= rect.xy) && all(gid.xy < rect.xy + rect.zw)) {
+                let mask_pos = gid.xy - rect.xy;
+                f = data[(m - 1u) + mask_pos.y * rect.z + mask_pos.x];
+            }
             acc *= f;
         }
         if (!(acc.w > 0.0 || acc.x != 0.0 || acc.y != 0.0 || acc.z != 0.0) || nf >= MAX_FRAGS) {

@@ -955,11 +955,14 @@ fn cycle_depth(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!(s.project.settings.bit_depth.label()))
 }
 
+pub(super) const OPEN_DEMO: CommandSpec = cmd!("file.openDemoProject", "Open Demo Project", ["Help"], None, "{}", always, demo);
+pub(super) const OPEN: CommandSpec = cmd!("file.open", "Open Project...", ["File"], Some("Cmd+O"), "{path}", always, open);
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!("file.newProject", "New Project", ["File", "New"], Some("Cmd+Alt+N"), "{}", always, new_project),
-        cmd!("file.openDemoProject", "Open Demo Project", ["Help"], None, "{}", always, demo),
-        cmd!("file.open", "Open Project...", ["File"], Some("Cmd+O"), "{path}", always, open),
+        OPEN_DEMO,
+        OPEN,
         cmd!("file.save", "Save", ["File"], Some("Cmd+S"), "{path?}", always, save),
         cmd!("file.saveAs", "Save As...", ["File", "Save As"], Some("Cmd+Shift+S"), "{path}", always, save_as),
         cmd!("file.incrementAndSave", "Increment and Save", ["File"], Some("Cmd+Alt+Shift+S"), "{}", has_path, increment_save),

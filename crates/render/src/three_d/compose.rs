@@ -13,9 +13,11 @@
 //! alpha-shaped and coloured shadows through Light Transmission); Shadow Diffusion softens them
 //! with a penumbra that grows with the distance between caster and receiver.
 
+mod matte;
 mod penumbra;
 mod shadows;
 
+use matte::{ScreenMatte, matte_for};
 use penumbra::FlatMap;
 use shadows::Shadows;
 use std::collections::HashSet;
@@ -24,14 +26,14 @@ use std::sync::{Arc, OnceLock};
 use effectcraft_color::{BlendMode, blend_pixel};
 use effectcraft_effects::Buf;
 use effectcraft_geom::{Mat3, Mat4, Vec3, vec3};
-use effectcraft_project::{Layer, LayerId, LightKind, MatteKind, limits};
+use effectcraft_project::{Layer, LayerId, LightKind, limits};
 use effectcraft_raster::{Image, Px, hash_noise};
 use effectcraft_time::Tick;
 use rayon::prelude::*;
 
 use super::camera::{CameraState, NEAR, active_camera, layer_camera};
 use super::light::{LightState, Material, lights_at, shade};
-use crate::color::Region;
+use crate::color::{PxRect, Region};
 use crate::{EvalCtx, Renderer};
 
 /// One position of a plane (several with motion blur).
@@ -67,8 +69,8 @@ pub(crate) struct Item<'a> {
     opacity: f32,
     /// Drawn (false for "Casts Shadows: Only" and shadow-only casters outside the run).
     draw: bool,
-    /// Screen-space track matte factor (output size).
-    matte: Option<Arc<Vec<f32>>>,
+    /// Screen-space factors shared by every plane of this layer.
+    matte: Option<Arc<ScreenMatte>>,
     preserve: bool,
     /// World → layer (for shadow rays) and the buffer's layer-space bounds.
     winv: Mat4,
@@ -485,43 +487,6 @@ fn dof_blur(cam: &CameraState, dof: &super::camera::Dof, world: Mat4, buf: Arc<B
     Arc::new(Buf { img: super::bokeh::progressive_blur(&pbuf.img, &dof.iris, &pr), offset: pbuf.offset, scale: pbuf.scale })
 }
 
-/// Screen-space track matte factor for a layer, or None.
-fn matte_for(r: &Renderer, ctx: &EvalCtx, layer: &Layer, out: (u32, u32)) -> Option<Arc<Vec<f32>>> {
-    let tm = layer.track_matte?;
-    let m = ctx.comp.layer(tm.layer).filter(|m| m.id != layer.id)?;
-    let mut img = Image::new(out.0, out.1);
-    if m.is_active_at(ctx.time) {
-        if m.is_3d() {
-            // Render the matte plane alone (its own matte is ignored).
-            let mut solo = m.clone();
-            solo.track_matte = None;
-            solo.preserve_transparency = false;
-            solo.blend_mode = BlendMode::Normal;
-            let its = prepare_all(r, ctx, &solo, 0, out, true, None);
-            if !its.is_empty() {
-                let lights = scene_lights(ctx);
-                composite(&mut img, &its, &lights, &[], m.id.0 as u32);
-            }
-        } else if let Some(mb) = r.layer_buf(ctx, m) {
-            r.place(ctx, m, &mb, &mut img, BlendMode::Normal, ctx.opacity(m) as f32);
-        }
-    }
-    Some(Arc::new(
-        img.data
-            .par_iter()
-            .map(|q| {
-                match tm.kind {
-                    MatteKind::Alpha => q[3],
-                    MatteKind::AlphaInverted => 1.0 - q[3],
-                    MatteKind::Luma => effectcraft_color::luminance(q[0], q[1], q[2]),
-                    MatteKind::LumaInverted => 1.0 - effectcraft_color::luminance(q[0], q[1], q[2]),
-                }
-                .clamp(0.0, 1.0)
-            })
-            .collect(),
-    ))
-}
-
 /// Lights used for shading: none in Draft 3D (which also turns off shadows and depth of field).
 fn scene_lights(ctx: &EvalCtx) -> Vec<LightState> {
     if ctx.comp.draft_3d { vec![] } else { lights_at(ctx) }
@@ -554,7 +519,7 @@ pub(crate) fn draw_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], canvas: &mut
         return super::adv::draw_run(r, ctx, run, canvas, blank);
     }
     let out = (canvas.width, canvas.height);
-    let g = gather(r, ctx, run, out);
+    let g = gather(r, ctx, run, out, true);
     let casters: Vec<&Item> = g.items.iter().chain(g.extra.iter()).filter(|i| r.opts.shadows() && i.mat.casts_shadows != 0 && !i.geos.is_empty()).collect();
     composite(canvas, &g.items, &g.lights, &casters, run[0].id.0 as u32);
     for l in run.iter().filter(|l| r.quality(l) == effectcraft_project::Quality::Wireframe) {
@@ -571,7 +536,7 @@ struct Gathered<'a> {
     lights: Vec<LightState>,
 }
 
-fn gather<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Layer], out: (u32, u32)) -> Gathered<'a> {
+fn gather<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Layer], out: (u32, u32), crop_mattes: bool) -> Gathered<'a> {
     // Only the absence of *any* camera rules out a cut during the shutter. Keep this
     // shortcut local to the run so nested comps still select their own cameras.
     let fixed_cam = (r.collapse3d.is_none() && r.opts.view.is_none() && r.opts.camera.is_none() && !ctx.comp.layers.iter().any(Layer::is_camera))
@@ -586,11 +551,11 @@ fn gather<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Layer], out: (u32,
             // Stack order with room for a collapsed precomp's layers in between.
             let i = i * 1024;
             if let Some(collapsed) = r.collapsed(ctx, l) {
-                return collapsed_items(r, ctx, l, &collapsed, i, out);
+                return collapsed_items(r, ctx, l, &collapsed, i, out, crop_mattes);
             }
             let mut its = prepare_all(r, ctx, l, i, out, true, fixed_cam.as_ref());
             if !its.is_empty() {
-                let m = matte_for(r, ctx, l, out);
+                let m = matte_for(r, ctx, l, out, crop_mattes.then_some(its.as_slice()));
                 for it in &mut its {
                     it.matte = m.clone();
                 }
@@ -631,7 +596,15 @@ fn gather<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Layer], out: (u32,
 /// 3D space (world = precomp layer's world × nested world), depth-sorted with the run, so they
 /// intersect the parent's 3D layers; nested 2D layers lie on the precomp layer's plane in stack
 /// order. (Nested adjustment layers are skipped here.)
-fn collapsed_items<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, layer: &'a Layer, collapsed: &crate::Collapsed, order: usize, out: (u32, u32)) -> Vec<Item<'a>> {
+fn collapsed_items<'a>(
+    r: &Renderer<'a>,
+    ctx: &EvalCtx<'a>,
+    layer: &'a Layer,
+    collapsed: &crate::Collapsed,
+    order: usize,
+    out: (u32, u32),
+    crop_mattes: bool,
+) -> Vec<Item<'a>> {
     let op = ctx.opacity(layer) as f32 * r.opacity_mul();
     let Some((sub, nctx)) = r.collapse_into(ctx, layer, collapsed, op) else { return vec![] };
     let lookup = crate::eval::FrameLookup::new(nctx.comp);
@@ -652,7 +625,7 @@ fn collapsed_items<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, layer: &'a Layer, co
         }
         let mut its = prepare_all(&sub, &nctx, l, order + 1 + k.min(1022), out, true, None);
         if !its.is_empty() {
-            let m = matte_for(&sub, &nctx, l, out);
+            let m = matte_for(&sub, &nctx, l, out, crop_mattes.then_some(its.as_slice()));
             for it in &mut its {
                 it.matte = m.clone();
             }
@@ -691,25 +664,52 @@ fn index_row<T: Copy>(active: &[T], width: usize, bounds: impl Fn(T) -> [i64; 2]
 
 /// Per-pixel depth-sorted compositing of prepared planes.
 fn composite(canvas: &mut Image, items: &[Item], lights: &[LightState], casters: &[&Item], seed: u32) {
+    let area = PxRect { x0: 0, y0: 0, x1: canvas.width, y1: canvas.height };
+    let target = Surface { data: &mut canvas.data, area, stride: canvas.width as usize };
+    composite_into(target, items, lights, casters, seed, |p| p, |p| p);
+}
+
+/// Contiguous storage for an output rectangle. Any input matte uses the
+/// full output stride, independently of the width of this destination.
+struct Surface<'a, P> {
+    data: &'a mut [P],
+    area: PxRect,
+    stride: usize,
+}
+
+/// A solo matte starts over transparent black and stores only its final
+/// factor. Keep the depth sort, shading and all intermediate blends in RGBA.
+fn composite_into<P: Copy + Send>(
+    target: Surface<'_, P>,
+    items: &[Item],
+    lights: &[LightState],
+    casters: &[&Item],
+    seed: u32,
+    read: impl Fn(P) -> Px + Sync,
+    write: impl Fn(Px) -> P + Sync,
+) {
     let shadows = Shadows::new(lights, casters);
-    let w = canvas.width as usize;
-    canvas.rows_mut().for_each_init(
+    let Surface { data, area, stride } = target;
+    let w = (area.x1 - area.x0) as usize;
+    let left = i64::from(area.x0);
+    data.par_chunks_mut(w.max(1)).enumerate().for_each_init(
         || (Vec::new(), Vec::new(), Vec::new()),
         |(active, bins, frags), (y, row)| {
+            let y = area.y0 as usize + y;
             let yi = y as i64;
             active.clear();
             active.extend(items.iter().filter(|it| it.draw && yi >= it.bbox[1] && yi < it.bbox[3]));
             if active.is_empty() {
                 return;
             }
-            let indexed = index_row(active, w, |it| [it.bbox[0], it.bbox[2]], bins);
+            let indexed = index_row(active, w, |it| [it.bbox[0] - left, it.bbox[2] - left], bins);
             for (span, pixels) in row.chunks_mut(FRAGMENT_SPAN).enumerate() {
                 let candidates = if indexed { bins[span].as_slice() } else { active.as_slice() };
                 if candidates.is_empty() {
                     continue;
                 }
                 for (i, pixel) in pixels.iter_mut().enumerate() {
-                    let x = span * FRAGMENT_SPAN + i;
+                    let x = area.x0 as usize + span * FRAGMENT_SPAN + i;
                     let xi = x as i64;
                     frags.clear();
                     for (k, it) in candidates.iter().enumerate() {
@@ -719,7 +719,7 @@ fn composite(canvas: &mut Image, items: &[Item], lights: &[LightState], casters:
                         if let Some((z, px)) = fragment(it, x as f64 + 0.5, y as f64 + 0.5, lights, &shadows) {
                             let px = match &it.matte {
                                 Some(m) => {
-                                    let f = m[y * w + x];
+                                    let f = m.factor(x, y, stride);
                                     [px[0] * f, px[1] * f, px[2] * f, px[3] * f]
                                 }
                                 None => px,
@@ -740,7 +740,7 @@ fn composite(canvas: &mut Image, items: &[Item], lights: &[LightState], casters:
                             j -= 1;
                         }
                     }
-                    let mut d = *pixel;
+                    let mut d = read(*pixel);
                     for (_, _, px, k) in frags.iter() {
                         let it = candidates[*k];
                         let mut s = *px;
@@ -756,7 +756,7 @@ fn composite(canvas: &mut Image, items: &[Item], lights: &[LightState], casters:
                         };
                         d = blend_pixel(mode, d, s, n);
                     }
-                    *pixel = d;
+                    *pixel = write(d);
                 }
             }
         },
@@ -898,13 +898,25 @@ fn occlusion(c: &Item, p: Vec3, l: &LightState) -> [f32; 3] {
 
 // accelerator export
 
+/// A screen-space matte with its constant exterior. The factors inside
+/// the rectangle already include any inversion.
+#[derive(Clone, Debug)]
+pub struct Matte3d {
+    /// Row-major factors shared by all planes of one layer.
+    pub values: Arc<Vec<f32>>,
+    /// Output origin and stored dimensions, [x, y, width, height].
+    pub rect: [u32; 4],
+    /// Use one outside the rectangle when set, zero otherwise.
+    pub inverted: bool,
+}
+
 /// A Classic 3D run prepared for an accelerator ([`Renderer::prepare_3d_run`]): every plane
 /// with its geometry, material and buffer, ready for the per-pixel depth sort, lighting and
 /// ray-cast shadows of `draw_run` on another device.
 #[derive(Clone, Debug)]
-pub struct Run3d {
+pub struct Run3d<M = Arc<Vec<f32>>> {
     /// Drawn planes in stack order, then shadow casters from outside the run (`draw` false).
-    pub planes: Vec<Plane3d>,
+    pub planes: Vec<Plane3d<M>>,
     /// Indices (into `planes`) of the shadow casters, in the CPU's order.
     pub casters: Vec<usize>,
     pub lights: Vec<LightState>,
@@ -914,7 +926,7 @@ pub struct Run3d {
 
 /// One plane of a [`Run3d`].
 #[derive(Clone, Debug)]
-pub struct Plane3d {
+pub struct Plane3d<M = Arc<Vec<f32>>> {
     /// The layer buffer (blending space; depth of field already applied unless `dof` is set).
     pub buf: Arc<Buf>,
     /// Depth of field for the accelerator to apply to `buf` (`bounds` are then the padded
@@ -929,8 +941,8 @@ pub struct Plane3d {
     pub mat: Material,
     pub opacity: f32,
     pub draw: bool,
-    /// Screen-space track matte factor (output size, row-major).
-    pub matte: Option<Arc<Vec<f32>>>,
+    /// Screen-space factors, dense by default or a shared [`Matte3d`] window.
+    pub matte: Option<M>,
     pub preserve: bool,
     /// World → layer, and the (blurred) buffer's layer-space bounds.
     pub winv: Mat4,
@@ -946,6 +958,14 @@ pub struct Plane3d {
 /// Prepare a run of 3D layers for an accelerator. `None` when the run must be drawn on the CPU
 /// (adjustment, wireframe or environment background layers, Advanced 3D).
 pub(crate) fn gpu_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u32)) -> Option<Run3d> {
+    prepare_run(r, ctx, run, out, false, |m| m.dense(out))
+}
+
+pub(crate) fn gpu_run_windowed(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u32)) -> Option<Run3d<Matte3d>> {
+    prepare_run(r, ctx, run, out, true, |m| m.window(out))
+}
+
+fn prepare_run<M>(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u32), crop_mattes: bool, pack: impl Fn(&ScreenMatte) -> M) -> Option<Run3d<M>> {
     if run.is_empty() || run.iter().any(|l| l.switches.adjustment || l.environment_background || r.quality(l) == effectcraft_project::Quality::Wireframe) {
         return None;
     }
@@ -954,8 +974,8 @@ pub(crate) fn gpu_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u3
     }
     // Depth of field is left to the accelerator (its blur runs where the planes are drawn).
     let rd = Renderer { defer_dof: true, ..*r };
-    let g = gather(&rd, ctx, run, out);
-    let planes: Vec<Plane3d> = g
+    let g = gather(&rd, ctx, run, out, crop_mattes);
+    let planes: Vec<Plane3d<M>> = g
         .items
         .into_iter()
         .chain(g.extra)
@@ -970,7 +990,7 @@ pub(crate) fn gpu_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u3
             mat: it.mat,
             opacity: it.opacity,
             draw: it.draw,
-            matte: it.matte,
+            matte: it.matte.as_deref().map(&pack),
             preserve: it.preserve,
             winv: it.winv,
             bounds: it.bounds,

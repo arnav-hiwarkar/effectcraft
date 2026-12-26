@@ -42,3 +42,16 @@ fn timecode() {
     );
     effect_case("ec.text.timecode", &[("textSize", n(8.0)), ("showBox", Value::Bool(true)), ("boxColor", c(0.1, 0.1, 0.4)), ("opacity", n(70.0))]);
 }
+
+#[test]
+fn clipped_and_offscreen_glyph_uploads_keep_the_original_box_coordinates() {
+    effect_case(
+        "ec.text.timecode",
+        &[("textSize", n(7.0)), ("textPosition", pt(52.125, 28.5)), ("showBox", Value::Bool(true)), ("displayFormat", e(1))],
+    );
+    effect_case("ec.text.timecode", &[("textPosition", pt(-1000.0, -300.5)), ("renderOnOriginal", Value::Bool(false))]);
+    effect_case(
+        "ec.text.numbers",
+        &[("size", n(9.0)), ("fillAndStroke/position", pt(1.375, 2.25)), ("fillAndStroke/displayOptions", e(3)), ("fillAndStroke/strokeWidth", n(4.5))],
+    );
+}

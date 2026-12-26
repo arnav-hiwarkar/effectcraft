@@ -3,7 +3,7 @@
 The deferred compositor and geometry optimizations are opt-in on native CPU
 exports with `EFFECTCRAFT_TESSERA_SINK=1`. The common planar encoder input
 also uses bounded row pairs independently of that switch when it receives
-a float image for opaque RGB output with difference-averaged chroma.
+a float image for opaque RGB output, including VP9 mean-colour chroma.
 Both are unmeasured.
 
 ## Theory
@@ -79,7 +79,12 @@ packet nor a shared picture proves that a conversion ran.
   It handles odd coded dimensions, clips oversized input and writes black
   beyond the output module's image. Crop plus resize, bilinear resize and
   prefiltered reductions use the original geometry and packer.
-* Byte RGB conversion accepts standard difference-averaged chroma.
+* Opaque WebM VP9 requests mean-colour chroma. Its dedicated writer adds
+  four quarter-scaled RGB samples in raster order before computing chroma.
+  The last coded row or column repeats at an odd edge. Black encoder padding
+  inside the coded rectangle still contributes to the average. RGBA and
+  alpha-only output keep their existing paths.
+* Byte RGB conversion also accepts standard difference-averaged chroma.
   The encoder fits the top-left overlap into the coded rectangle as it
   packs the runs. It clears any right or bottom padding to black after
   compositing real source pixels. An odd coded edge contributes fewer
@@ -119,10 +124,20 @@ conclusions about export time.
 
 ## Byte canvases and sparse coverage
 
-The later byte path shares the same opt-in switch. Strict CPU jobs can
-finish full progressive draws directly when the 8-bpc canvas already has
-the output geometry and transfer. This also applies to cold references for
-certified holds, with card patches still eligible on subsequent passes.
+The later byte path shares the same opt-in switch. Settled CPU jobs can
+finish fresh progressive draws directly when the 8-bpc canvas already has
+the even output geometry and transfer. Non-strict draws still render each
+request separately. Only strict jobs can use preview hits, held pictures
+and card patches. CPU draws can feed planar input, VP9 mean-colour input,
+or owned NV12 and P010 byte surfaces. A lease request that resolves to
+owned NV12 after CPU selection follows the resolved input.
+
+An attached accelerator alone does not disqualify a CPU choice. Short
+jobs below twelve frames use the project's GPU when Auto has yet to
+choose. A fixed CPU choice can use rows at any length. Nested comps
+continue to render into their parent. Only the final output canvas is
+eligible for conversion. GPU draws, deferred readbacks and timed frames
+keep their existing rendering paths.
 A GOP draw that needs a float canvas returns that image to the float sink.
 File dependencies, including those of reused references, remain attached
 to the corresponding display indices.
