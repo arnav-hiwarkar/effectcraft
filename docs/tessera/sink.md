@@ -83,7 +83,7 @@ packet nor a shared picture proves that a conversion ran.
   The encoder fits the top-left overlap into the coded rectangle as it
   packs the runs. It clears any right or bottom padding to black after
   compositing real source pixels. An odd coded edge contributes fewer
-  samples to the last chroma cell. Full cells use the same runtime SIMD
+  samples to the last chroma cell. Dense runs use the same runtime SIMD
   dispatch as packed frames. This fit performs no resize or filtering.
   Deep sources going to eight bits keep their output dither. Only 8-bpc
   sources may take the byte route to ten-bit codes. Mean-colour chroma
@@ -92,6 +92,30 @@ packet nor a shared picture proves that a conversion ran.
   the scene renderer, field sampling, transfer, codec or packet cache.
   Bicubic sampling recomputes taps, which may cost more than the deleted
   traffic. Neither compilation, precision parity nor speed has been measured.
+
+## Horizontal runs in float images
+
+The planar writer can still receive a full float canvas after effects or
+compositing. For an even run of 32 to 128 real pixels, check each row
+independently. Matching endpoints are only a hint. Require bitwise equality
+of every RGBA sample with the first in its row. For dithered output, also
+require the packed colour to agree at both extremes of the noise range.
+The quantizer is monotone in that range. A fractional grey may fail this
+test even if the entire image has a single colour.
+
+Convert the first horizontal cell with its real samples and copy the
+result through the run. Each row retains its own luma. A single final
+row uses its own two-sample chroma. Mixed padding, odd run lengths and
+failed comparisons keep the full conversion. No samples carry across runs.
+
+A qualifying 128-pixel run converts one of 64 cells. On a 3840×3 strip
+that is 300 plane quantizations instead of 19,200 if all runs qualify.
+The regression test counts calls and compares the planes against ordinary
+conversion, then changes one interior pixel per run. The count is a model
+until the test runs. Exact comparison still reads the entire source, and
+late mismatches can cost an extra read of the run. Measure flat cards,
+moving text, dense footage and nearly flat runs separately before drawing
+conclusions about export time.
 
 ## Byte canvases and sparse coverage
 
@@ -103,9 +127,17 @@ A GOP draw that needs a float canvas returns that image to the float sink.
 File dependencies, including those of reused references, remain attached
 to the corresponding display indices.
 
-* On a clear canvas, enclose the pending layers' clipped horizontal spans
-  per row pair. Round out to whole chroma cells. Preserve canvas coordinates
-  for sampling and dissolve noise. Disjoint spans still include their gap.
+* On a clear canvas at least 256 columns wide with multiple layers still
+  deferred, group their clipped landing intervals by which half contains
+  the first column. Enclose each group in whole 2×2 cells. A gap of at
+  least 128 columns keeps the groups separate. Otherwise draw one span.
+  Each warp is drawn once in its original order, including warps crossing
+  the midpoint. Sampling and dissolve noise retain canvas coordinates.
+  No layers on either row means no second traversal of the stack.
+* Both spans fit in one row-pair scratch allocation. Trim them independently.
+  Planar output leaves the initialized middle intact. NV12 and P010 fill
+  each gap once as they advance left to right. A fully trimmed left span
+  therefore cannot leave a hole or overwrite the surviving right span.
 * On a populated canvas, scan both raw premultiplied rows inward in
   16-pixel blocks, including the short tail. A uniform pair already uses
   the original fill beneath deferred layers. For a nonuniform pair with
@@ -181,6 +213,15 @@ margin inspection and encoder work remain. With fully opaque pixels,
 budgeting Q + R = 1, no relocation and A = C = 1/12, the planar
 estimate is about 8.2 or 11.3 B/px. A full-width pending warp erases
 the copy saving. Uniform pairs were already narrow on the integration base.
+
+Two 96-column landing intervals at opposite edges of a 3840-pixel clear
+canvas leave 3648 columns between them. A touched pair needs 1536 bytes
+of active RGBA scratch instead of 30,720. This is a 20× reduction in
+initialized pixels for that pair. Capacity can stay high after a dense
+pair. The planar output still has a full background fill, and semiplanar
+output still writes every destination cell. The two groups can each
+contain gaps. Compare dense stacks, short gaps, midpoint crossings and
+one-sided rows to catch extra dispatch and grouping costs.
 
 For comparison, a deferred clear canvas with 184 occupied rows and a
 324-pixel covered span at 3840×2160 already needed at most 59,620 matrix

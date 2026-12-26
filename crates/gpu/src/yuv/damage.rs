@@ -27,43 +27,90 @@ pub(super) enum Work {
 pub(super) struct Patch {
     pub extent: Layout,
     first_row: u32,
+    footprint: Footprint,
     pub params: [u8; 32],
     pub writes: u64,
     pub active: u64,
     pub loads: u64,
 }
 
+/// Native kernels own whole output words in 64×16 groups. The coverage
+/// plane follows Cr and has the luma pitch. Only 4:2:0 halves the row count.
+#[derive(Clone, Copy)]
+pub(super) enum Footprint {
+    Yuv420 { codes: Codes420, interleaved: bool },
+    Rgba,
+    Vp9Alpha,
+    Master { full: bool, alpha: bool },
+}
+
+impl Footprint {
+    /// (byte stride, luma rows per output row) in physical buffer order.
+    /// Unused planes have zero pitch.
+    fn planes(self, layout: Layout) -> [(u64, u64); 4] {
+        let (row, chroma) = layout.strides();
+        let y = (u64::from(row), 1);
+        let c = (u64::from(chroma), 2);
+        let none = (0, 1);
+        match self {
+            Self::Yuv420 { interleaved: true, .. } => [y, (y.0, 2), none, none],
+            Self::Yuv420 { interleaved: false, .. } => [y, c, c, none],
+            Self::Rgba => [(4 * u64::from(layout.w), 1), none, none, none],
+            Self::Vp9Alpha => [y, c, c, y],
+            Self::Master { full, alpha } => {
+                let uv = if full { y } else { (c.0, 1) };
+                [y, uv, uv, if alpha { y } else { none }]
+            }
+        }
+    }
+
+    fn bytes(self, layout: Layout) -> u64 {
+        self.planes(layout).into_iter().map(|(pitch, step)| pitch * u64::from(layout.h).div_ceil(step)).sum()
+    }
+
+    /// Active bytes and logical RGBA32F taps. Odd edge taps are repeated
+    /// only for the colour mean. Master 422 uses the last left pixel twice.
+    fn traffic(self, extent: Layout) -> (u64, u64) {
+        let (w, h) = (u64::from(extent.w), u64::from(extent.h));
+        let pixels = w * h;
+        let cells = w.div_ceil(2) * h.div_ceil(2);
+        match self {
+            Self::Yuv420 { codes, .. } => {
+                let taps = if codes == Codes420::EightMean { 4 * cells } else { pixels };
+                ((pixels + 2 * cells) * u64::from(extent.sample), taps)
+            }
+            Self::Rgba => (4 * pixels, pixels),
+            Self::Vp9Alpha => (2 * (pixels + cells), 4 * cells),
+            Self::Master { full, alpha } => {
+                let chroma = if full { pixels } else { w.div_ceil(2) * h };
+                (2 * (pixels * (1 + u64::from(alpha)) + 2 * chroma), pixels)
+            }
+        }
+    }
+}
+
 impl Work {
-    /// The recycled staging buffer already has the same clean pixels as
-    /// storage. Copy whole rows in each plane to bound the command count.
-    /// Use the full image strides, including the last chroma word.
-    pub(super) fn bands(&self, full: Layout, target: Target, planar: bool) -> Option<Vec<(u64, u64)>> {
+    /// A completed slot already contains identical clean rows in storage
+    /// and staging. Copy at most one aligned band per plane.
+    pub(super) fn bands(&self, full: Layout, target: Target) -> Option<Vec<(u64, u64)>> {
         let Self::Patch(p) = self else { return None };
         if !target.staged() || p.extent.h >= full.h {
             return None;
         }
-        let (y, c) = full.planes();
-        let (row, chroma) = full.strides();
-        let first = u64::from(p.first_row);
-        let lines = u64::from(p.extent.h);
-        let luma = (first * u64::from(row), lines * u64::from(row));
-        #[cfg(not(target_arch = "wasm32"))]
-        if target == Target::StagedSurface {
-            // Tight interleaved UV has the luma pitch, even for widths
-            // where two individually word-padded planes would be wider.
-            let uv = (y + first / 2 * u64::from(row), lines.div_ceil(2) * u64::from(row));
-            return Some(vec![luma, uv]);
+        let mut base = 0;
+        let mut bands = Vec::with_capacity(4);
+        for (pitch, step) in p.footprint.planes(full) {
+            if pitch != 0 {
+                let start = base + u64::from(p.first_row) / step * pitch;
+                bands.push((start, u64::from(p.extent.h).div_ceil(step) * pitch));
+                base += u64::from(full.h).div_ceil(step) * pitch;
+            }
         }
-        if !planar {
-            return None;
-        }
-        let start = first / 2 * u64::from(chroma);
-        let size = lines.div_ceil(2) * u64::from(chroma);
-        Some(vec![luma, (y + start, size), (y + c + start, size)])
+        Some(bands)
     }
 }
 
-pub(super) fn plan(frame: Option<Arc<Frame>>, cached: Option<&Buffers>, kernel: &MovieKernel, target: Target) -> (Option<Packed>, Work) {
+pub(super) fn plan(frame: Option<Arc<Frame>>, cached: Option<&Buffers>, kernel: &MovieKernel) -> (Option<Packed>, Work) {
     let Some(frame) = frame else { return (None, Work::Full) };
     let stamp = Packed { source: frame.snapshot(), pipeline: kernel.pipe.clone(), params: kernel.params };
     // Direct planar and semiplanar buffers can share a size, usage and
@@ -71,15 +118,18 @@ pub(super) fn plan(frame: Option<Arc<Frame>>, cached: Option<&Buffers>, kernel: 
     let prior = cached.and_then(|b| b.packed.as_ref()).filter(|p| p.pipeline == stamp.pipeline && p.params == stamp.params);
     let work = match prior.map(|p| frame.changed_since(&p.source)) {
         Some(Change::Same) => Work::Hold,
-        Some(Change::Bounds(rect)) => patch(kernel, target, rect).map_or(Work::Full, Work::Patch),
+        Some(Change::Bounds(rect)) => patch(kernel, rect).map_or(Work::Full, Work::Patch),
         Some(Change::Unknown) | None => Work::Full,
     };
     (Some(stamp), work)
 }
 
-fn patch(kernel: &MovieKernel, target: Target, [left, top, right, bottom]: [u32; 4]) -> Option<Patch> {
-    let codes = kernel.patch_codes?;
+fn patch(kernel: &MovieKernel, [left, top, right, bottom]: [u32; 4]) -> Option<Patch> {
+    let footprint = kernel.patch?;
     let l = kernel.layout;
+    if kernel.input_size != (l.w, l.h) || footprint.bytes(l) != kernel.size {
+        return None;
+    }
     let (x, y) = (left / 64, top / 16);
     // The original flags occupy the low byte. Two 12-bit group offsets
     // leave the output dimensions, strides and background untouched.
@@ -97,15 +147,9 @@ fn patch(kernel: &MovieKernel, target: Target, [left, top, right, bottom]: [u32;
     // All interior edges are whole workgroups. At the right or bottom
     // edge the partial extent has exactly the full image's row padding.
     let extent = Layout { w, h, ..l }.movie();
-    let writes = match target {
-        #[cfg(not(target_arch = "wasm32"))]
-        Target::Surface | Target::StagedSurface => extent.surface_bytes()?,
-        _ => extent.size(),
-    };
-    let cells = u64::from(w.div_ceil(2)) * u64::from(h.div_ceil(2));
-    let active = (pixels + 2 * cells) * u64::from(l.sample);
-    let loads = if codes == Codes420::EightMean { 4 * cells } else { pixels };
-    Some(Patch { extent, first_row: y * 16, params, writes, active, loads })
+    let writes = footprint.bytes(extent);
+    let (active, loads) = footprint.traffic(extent);
+    Some(Patch { extent, first_row: y * 16, footprint, params, writes, active, loads })
 }
 
 #[cfg(test)]
@@ -118,6 +162,88 @@ mod tests {
 
     use crate::Gpu;
     use crate::tests::{Pattern, Scene, gpu, v3};
+
+    // One lower-right workgroup in the 97×61 test comp. A full pack after
+    // clearing both histories is independent of the patch and its staging bands.
+    fn compare_corner<T: PartialEq>(g: &Gpu, active: u64, render: impl Fn(Tick) -> T) {
+        g.ctx.clear_uploads();
+        let t = Tick::from_seconds_f64(0.5);
+        let first = render(Tick::ZERO);
+        let before = g.ctx.packed_movie_traffic();
+        let moved = render(t);
+        let after = g.ctx.packed_movie_traffic();
+        assert!(moved != first);
+        let written = after.storage_writes - before.storage_writes;
+        let mapped = after.map_bytes - before.map_bytes;
+        let staged = after.staging_writes - before.staging_writes;
+        assert_eq!(written - (after.padding - before.padding), active);
+        assert!(written < mapped && staged < mapped);
+        if !g.device().features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS) {
+            assert!(staged >= written);
+        }
+        assert!(render(t) == moved);
+        assert_eq!(g.ctx.packed_movie_traffic().submissions, after.submissions);
+        g.ctx.clear_uploads();
+        assert!(render(t) == moved, "damaged output differs from a fresh full pack");
+    }
+
+    #[test]
+    fn sparse_byte_and_master_outputs_keep_odd_chroma_coverage_and_absolute_dither() {
+        use crate::tests::set;
+        use effectcraft_keyframe::Value;
+        use effectcraft_project::render_queue::AlphaMode;
+        use effectcraft_render::{MasterFormat, MasterPlanes, MovieBytes, MoviePack};
+
+        let Some(g) = gpu() else { return };
+        let mut ctx = g.ctx.without_kernel("pointwise");
+        ctx.damage = Some(Default::default());
+        let tiled = Gpu::from_context(ctx);
+        let mut s = Scene::new(BitDepth::Bpc32);
+        let mut base = s.solid([0.37, 0.15, 0.7], 97, 61);
+        set(&mut base, "transform/opacity", Value::Scalar(22.0));
+        s.push(base);
+        let mut card = s.solid([0.95, 0.32, 0.14], 5, 5);
+        set(&mut card, "transform/opacity", Value::Scalar(73.0));
+        card.props.prop_mut("transform/position").unwrap().keys =
+            vec![Keyframe::new(Tick::ZERO, v3(72.5, 55.5)), Keyframe::new(Tick::from_seconds_f64(0.5), v3(96.5, 60.5))];
+        s.push(card);
+        let cache = LayerCache::new(8 << 20);
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, motion_blur: false, ..Default::default() });
+        r.cache = Some(&cache);
+        let pixels = 33 * 13;
+        let over = MoviePack::Over([0.4, 0.3, 0.9]);
+        for to in [
+            MoviePack::Rgba(AlphaMode::Straight),
+            MoviePack::Rgba(AlphaMode::Premultiplied),
+            MoviePack::Matte,
+            over,
+            MoviePack::Vp9Alpha(AlphaMode::Straight),
+            MoviePack::Vp9Alpha(AlphaMode::Premultiplied),
+        ] {
+            let active = if matches!(to, MoviePack::Vp9Alpha(_)) { 2 * (pixels + 17 * 7) } else { 4 * pixels };
+            compare_corner(&tiled, active, |t| match tiled.render_movie8(&r, s.cid, t, to, true).unwrap() {
+                MovieBytes::Rgba(bytes) => (bytes, None),
+                MovieBytes::Vp9Alpha(colour, coverage) => (coverage, Some(colour)),
+            });
+        }
+        for (format, to, active) in [
+            (MasterFormat::Yuv422p10, over, 2 * (pixels + 2 * 17 * 13)),
+            (MasterFormat::Yuv444p12, over, 6 * pixels),
+            (MasterFormat::Yuv444p12, MoviePack::Rgba(AlphaMode::Straight), 8 * pixels),
+            (MasterFormat::Yuv444p12, MoviePack::Rgba(AlphaMode::Premultiplied), 8 * pixels),
+        ] {
+            compare_corner(&tiled, active, |t| {
+                let cw = if format == MasterFormat::Yuv422p10 { 49 } else { 97 };
+                let mut y = vec![0; 97 * 61];
+                let mut cb = vec![0; cw * 61];
+                let mut cr = cb.clone();
+                let mut alpha = matches!(to, MoviePack::Rgba(_)).then(|| y.clone());
+                let dst = MasterPlanes { size: (97, 61), format, y: &mut y, cb: &mut cb, cr: &mut cr, alpha: alpha.as_deref_mut() };
+                tiled.render_master(&r, s.cid, t, to, dst).unwrap();
+                (y, cb, cr, alpha)
+            });
+        }
+    }
 
     #[test]
     fn returning_to_a_completed_slot_skips_packing_but_still_maps_and_reads_it() {
