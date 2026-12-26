@@ -265,3 +265,51 @@ impl<'a, W: Write + Seek> Mux<'a, W> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_observer_cannot_replay_an_accepted_short_write() {
+        #[derive(Default)]
+        struct Short(Vec<u8>);
+
+        impl Write for Short {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let n = bytes.len().min(2);
+                self.0.extend_from_slice(&bytes[..n]);
+                Ok(n)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct Interrupted(Mutex<Vec<u8>>);
+
+        impl FragmentStream for Interrupted {
+            fn bytes(&self, bytes: &[u8]) -> io::Result<()> {
+                let mut received = self.0.lock().unwrap();
+                let first = received.is_empty();
+                received.extend_from_slice(bytes);
+                if first {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Ok(())
+            }
+
+            fn checkpoint(&self, _: u64) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let stream = Interrupted::default();
+        let mut writer = Forward { out: Short::default(), stream: Some(&stream) };
+        assert!(writer.write_all(b"payload").is_err());
+        assert_eq!(writer.out.0, b"pa");
+        assert_eq!(stream.0.into_inner().unwrap(), b"pa");
+    }
+}

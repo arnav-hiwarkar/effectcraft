@@ -137,6 +137,18 @@ fn disconnect_reuses_whole_groups_and_delivers_only_a_verified_suffix() {
     let (samples, length) = *prior.boundaries.last().unwrap();
     assert!(length < prior.data.len());
     prior.data.truncate(length);
+    let rejected = Probe::default();
+    {
+        let mut corrupt = prior.data.clone();
+        corrupt[length - 1] ^= 1;
+        let retry = ResumingStream::new(corrupt.as_slice(), length as u64, samples, &rejected);
+        let mode = FragmentedMp4 { stream: Some(&retry) };
+        let err = render(dir, (&p, id), &om, Some(&cache), Some(mode)).unwrap_err();
+        assert!(err.to_string().contains("stream changed"));
+    }
+    assert!(rejected.received.into_inner().unwrap().data.is_empty());
+    assert_eq!(fs::read(&path).unwrap(), b"prior");
+
     let next = Probe::default();
     {
         let retry = ResumingStream::new(prior.data.as_slice(), length as u64, samples, &next);
@@ -163,4 +175,31 @@ fn a_requested_audio_edit_cannot_be_silently_lost() {
     assert!(matches!(render(dir.path(), (&p, id), &om, None, Some(mode)), Err(ExportError::Unsupported(_))));
     assert!(receiver.received.into_inner().unwrap().data.is_empty());
     assert!(!dir.path().join("video.mp4").exists());
+}
+
+#[test]
+fn wrong_or_torn_resume_prefixes_never_emit_a_suffix() {
+    fn replay(prior: &[u8], length: u64, samples: u64, sink: &Probe) -> io::Result<()> {
+        let retry = ResumingStream::new(prior, length, samples, sink);
+        retry.bytes(b"ini")?;
+        retry.bytes(b"t")?;
+        retry.checkpoint(0)?;
+        retry.bytes(b"picture")?;
+        retry.checkpoint(1)?;
+        retry.finish()
+    }
+
+    for (prior, length, samples) in [
+        (b"initpicturX".as_slice(), 11, 1), // changed picture
+        (b"initpic", 11, 1),               // truncated reader
+        (b"initpicture", 10, 1),           // mid-fragment offset
+        (b"initpicture", 11, 0),           // stale sample count
+        (b"initpicture", 11, 2),           // stale byte count
+        (b"initpictureX", 12, 2),          // replay ended early
+    ] {
+        let sink = Probe::default();
+        assert!(replay(prior, length, samples, &sink).is_err());
+        let received = sink.received.into_inner().unwrap();
+        assert!(received.data.is_empty() && received.boundaries.is_empty());
+    }
 }
