@@ -2032,6 +2032,7 @@ mod tests {
         assert_eq!(std::fs::read(frame(0)).unwrap(), [0u8; 100], "a replacement waits for publication");
         // A new frame replaces nothing.
         assert_eq!(cx.write_frame(frame(7).to_str().unwrap(), &[1; 20]).unwrap(), 20);
+        drop(cx);
         // A job that skips existing frames never replaces one.
         let shared = RenderSettings { skip_existing: true, ..Default::default() };
         let job = Job { settings: &shared, ..job };
@@ -2082,6 +2083,7 @@ mod tests {
         assert!(std::path::Path::new(&path).starts_with(&overflow), "{path}");
         assert_eq!(cx.write_frame(&path, &[9; 20]).unwrap(), 20);
         assert_eq!(std::fs::read(&old).unwrap(), [0u8; 100]);
+        drop(cx);
         // With nowhere to redirect to, the same volume is refused before the first frame.
         let off = RenderSettings { storage_overflow: false, ..Default::default() };
         let job = Job { settings: &off, ..job };
