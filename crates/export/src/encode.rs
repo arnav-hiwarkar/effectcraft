@@ -565,6 +565,57 @@ enum Audio {
     Pcm,
 }
 
+/// Keep both frame and audio boundaries integral when their common clock fits.
+/// With an exotic frame rate, prioritize exact audio edits and round video once.
+fn movie_clock(rate: FrameRate, audio_rate: Option<u32>) -> Result<u32> {
+    if !(1..=i64::from(u32::MAX)).contains(&rate.num) || !(1..=i64::from(u32::MAX)).contains(&rate.den) {
+        return Err(ExportError::Unsupported("Movie frame rate exceeds the container clock range".into()));
+    }
+    let Some(sr) = audio_rate else { return Ok(rate.num as u32) };
+    let ratio = FrameRate::new(rate.num, i64::from(sr));
+    Ok(sr.checked_mul(ratio.num as u32).unwrap_or(sr))
+}
+
+/// Open before any video submission. AAC gets float samples independent of the saved
+/// PCM preference. Its AudioSpecificConfig is authoritative even above 65535 Hz,
+/// where the legacy 16.16 sample entry field cannot represent the sampling rate.
+fn prepare_audio(brand: Brand, output: &OutputModule, samples: u64, movie_ts: u32) -> Result<(Audio, TrackConfig)> {
+    let sr = output.audio_sample_rate;
+    let chans = u32::from(output.audio_channels);
+    if !(1..=2).contains(&chans) {
+        return Err(ExportError::Unsupported(format!("Movie audio requires mono or stereo, got {chans} channels")));
+    }
+    if brand == Brand::Mov {
+        let (bits, float) = match output.audio_format {
+            AudioFormat::S16 => (16, false),
+            AudioFormat::S24 => (24, false),
+            AudioFormat::F32 => (32, true),
+        };
+        let pcm = PcmConfig { bits, float, big_endian: false, signed: true, channels: chans, sample_rate: f64::from(sr) };
+        return Ok((Audio::Pcm, TrackConfig::new(SampleEntry::pcm(pcm), sr)));
+    }
+    let kbps = output.aac_target_kbps();
+    let config = craft_audio::aac::EncoderConfig::cbr(sr, chans as usize, kbps * 1000);
+    let encoder = craft_audio::aac::Encoder::new(config)
+        .map_err(|e| ExportError::Unsupported(format!("AAC at {sr} Hz, {chans} channels and {kbps} kbps: {e}")))?;
+    let entry = SampleEntry::aac(encoder.audio_specific_config(), chans, sr);
+    if !matches!(&entry.codec, CodecConfig::Aac(c) if c.object_type == 2 && c.sample_rate == sr && c.channels() == chans) {
+        return Err(enc("AAC-LC decoder configuration disagrees with the requested audio track"));
+    }
+    // Keep complete access units. The edit removes both priming and tail padding.
+    // Declare the one preceding access unit required to prime an AAC-LC decoder.
+    let mut track = TrackConfig::new(entry, sr);
+    if movie_ts == 0 || !movie_ts.is_multiple_of(sr) {
+        return Err(enc("Movie clock cannot represent the AAC edit exactly"));
+    }
+    let segment_duration = samples.checked_mul(u64::from(movie_ts / sr)).ok_or_else(|| enc("AAC edit duration overflow"))?;
+    track.edits = vec![craft_media::isobmff::Edit { segment_duration, media_time: i64::from(encoder.priming_samples()), media_rate: 0x10000 }];
+    track.roll_distance = Some(-1);
+    Ok((Audio::Aac(Box::new(encoder)), track))
+}
+
+const AAC_FRAME: u32 = craft_audio::aac::FRAME_LEN as u32;
+
 /// One encoded sample of a movie's audio track: its bytes and its duration in audio samples.
 type AudioSample = (Vec<u8>, u32);
 
@@ -930,10 +981,8 @@ struct MovieTracks {
     h: u32,
     total: u64,
     rate: FrameRate,
-    movie_ts: i128,
-    sr: u32,
-    samples: i64,
-    with_audio: bool,
+    movie_ts: u32,
+    audio: Option<(Audio, TrackConfig)>,
 }
 
 struct MovieAudio {
@@ -945,7 +994,7 @@ struct MovieAudio {
 
 impl MovieTracks {
     fn add(self, job: &Cx, comp: &Comp, encoder: &dyn VideoEncoder, mux: &mut Writer) -> Result<(usize, MovieAudio)> {
-        let Self { brand, w, h, total, rate, movie_ts, sr, samples, with_audio } = self;
+        let Self { brand, w, h, total, rate, movie_ts, audio } = self;
         let mut entry = encoder.sample_entry();
         if brand == Brand::Mov && job.settings.field_render != FieldRender::Off {
             let (fw, fh) = job.settings.output_size(comp);
@@ -964,42 +1013,17 @@ impl MovieTracks {
         if let Some(start) = encoder.media_start() {
             // An explicit edit: the convenience `media_start` edit would subtract the B-frame delay
             // from the media duration and drop the last frame.
-            let frames_ts = total as i128 * rate.den as i128;
-            let seg = (frames_ts * movie_ts + rate.num as i128 / 2) / rate.num as i128;
-            vcfg.edits = vec![craft_media::isobmff::Edit { segment_duration: seg as u64, media_time: start, media_rate: 0x10000 }];
+            let frames_ts = u128::from(total) * rate.den as u128;
+            let seg = (frames_ts * u128::from(movie_ts) + rate.num as u128 / 2) / rate.num as u128;
+            let segment_duration = u64::try_from(seg).map_err(|_| enc("Video edit duration overflow"))?;
+            vcfg.edits = vec![craft_media::isobmff::Edit { segment_duration, media_time: start, media_rate: 0x10000 }];
         }
         let vt = mux.add_track(vcfg).map_err(mux_err)?;
-        let chans = if job.output.audio_channels == 1 { 1u32 } else { 2 };
-        let afmt = job.output.audio_format;
-        let mut audio = None;
-        if with_audio {
-            let (a, entry, start) = if brand == Brand::Mp4 {
-                let e = craft_audio::aac::Encoder::new(craft_audio::aac::EncoderConfig::cbr(sr, chans as usize, job.output.aac_target_kbps() * 1000))
-                    .map_err(enc)?;
-                let entry = SampleEntry::aac(e.audio_specific_config(), chans, sr);
-                let priming = e.priming_samples() as i64;
-                (Audio::Aac(Box::new(e)), entry, Some(priming))
-            } else {
-                let (bits, float) = match afmt {
-                    AudioFormat::S16 => (16, false),
-                    AudioFormat::S24 => (24, false),
-                    AudioFormat::F32 => (32, true),
-                };
-                let pcm = PcmConfig { bits, float, big_endian: false, signed: true, channels: chans, sample_rate: sr as f64 };
-                (Audio::Pcm, SampleEntry::pcm(pcm), None)
-            };
-            let mut c = TrackConfig::new(entry, sr);
-            if let Some(priming) = start {
-                // Keep full AAC packets but present only the mixed range after encoder priming.
-                // A start-only edit would also play the final packet's padding.
-                let segment_duration = samples as u64 * (movie_ts as u64 / u64::from(sr));
-                c.edits = vec![craft_media::isobmff::Edit { segment_duration, media_time: priming, media_rate: 0x10000 }];
-            }
-            let at = mux.add_track(c).map_err(mux_err)?;
-            audio = Some((a, at));
-        }
-
-        Ok((vt, MovieAudio { track: audio, sr, chans, afmt }))
+        let track = match audio {
+            Some((encoder, config)) => Some((encoder, mux.add_track(config).map_err(mux_err)?)),
+            None => None,
+        };
+        Ok((vt, MovieAudio { track, sr: job.output.audio_sample_rate, chans: u32::from(job.output.audio_channels), afmt: job.output.audio_format }))
     }
 }
 
@@ -1021,7 +1045,7 @@ impl MovieAudio {
                 Audio::Aac(e) => {
                     let planar = deinterleave(&buf, chans as usize);
                     let refs: Vec<&[f32]> = planar.iter().map(Vec::as_slice).collect();
-                    e.encode(&refs).into_iter().map(|au| (au, 1024)).collect()
+                    e.encode(&refs).into_iter().map(|au| (au, AAC_FRAME)).collect()
                 }
                 Audio::Pcm => vec![(pcm_bytes(&buf, afmt, false), n as u32)],
             })
@@ -1074,6 +1098,17 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let window = crate::admission::admit(job, comp, st.total);
     let beside = if total > window.frames && !job.deferred() { Beside::shared() } else { &Beside::SERIAL };
     let brand = if matches!(fmt, OutputFormat::ProRes | OutputFormat::Uncompressed) { Brand::Mov } else { Brand::Mp4 };
+    let (span_start, span_end) = job.settings.span(comp);
+    let sr = job.output.audio_sample_rate;
+    let requested = wants_audio(job);
+    if requested && !(8_000..=192_000).contains(&sr) {
+        return Err(ExportError::Unsupported(format!("Movie audio sample rate {sr} Hz is outside 8000–192000 Hz")));
+    }
+    let mut cursor = span_start.to_units_floor(i64::from(sr));
+    let samples = (span_end.to_units_floor(i64::from(sr)) - cursor).max(0) as u64;
+    let with_audio = requested && samples > 0;
+    let movie_ts = movie_clock(rate, with_audio.then_some(sr))?;
+    let prepared = with_audio.then(|| prepare_audio(brand, job.output, samples, movie_ts)).transpose()?;
     let prores = (fmt == OutputFormat::ProRes).then_some(job.output.effective_prores_profile());
     let keyint = job.output.keyint(rate.as_f64());
     let external = crate::hardware::open(job, w, h, rate, codes)?;
@@ -1248,26 +1283,15 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         (pending, ready, seed)
     };
 
-    let sr = job.output.audio_sample_rate.clamp(8_000, 192_000);
-    let (span_start, span_end) = job.settings.span(comp);
-    let mut cursor = span_start.to_units_floor(i64::from(sr));
-    let samples = span_end.to_units_floor(i64::from(sr)) - cursor;
-    let with_audio = wants_audio(job) && (brand != Brand::Mp4 || samples > 0);
     let path = job.place_stream(w, h, total, rate.as_f64(), with_audio);
     let mut file = job.timed(Stage::Write, || job.create(&path))?;
     let mut opts = WriterOptions::new(brand);
-    if brand == Brand::Mp4 && with_audio {
-        // A common clock keeps both sample and frame boundaries exact. If an unusual
-        // rate overflows the movie timescale, still give AAC one tick per sample.
-        let ratio = FrameRate::new(rate.num, i64::from(sr));
-        opts.movie_timescale = u32::try_from(ratio.num).ok().and_then(|n| sr.checked_mul(n)).unwrap_or(sr);
-    }
-    let movie_ts = opts.movie_timescale.max(1) as i128;
+    opts.movie_timescale = movie_ts;
     let t = Instant::now();
     let mux = Mp4Writer::new(&mut file, opts).map_err(mux_err);
     job.add_time(Stage::Write, t);
     let mut mux: Writer = mux?;
-    let tracks = MovieTracks { brand, w, h, total, rate, movie_ts, sr, samples, with_audio };
+    let tracks = MovieTracks { brand, w, h, total, rate, movie_ts, audio: prepared };
     let (vt, mut audio) = tracks.add(job, comp, gops.first().as_ref(), &mut mux)?;
 
     // `taken`: the frames given to the encoder by then ([`Stream::add`]).
@@ -1454,7 +1478,14 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     audio.until(job, &mut mux, span_end, &mut cursor)?;
     // Each write is timed before its error is passed on: a failed export's line keeps the time.
     if let Some((Audio::Aac(e), at)) = audio.track.as_mut() {
-        audio_step(job, &mut mux, *at, || Ok(e.flush().into_iter().map(|au| (au, 1024)).collect()))?;
+        audio_step(job, &mut mux, *at, || {
+            let tail = e.flush();
+            let expected = (samples + u64::from(e.priming_samples())).div_ceil(u64::from(AAC_FRAME));
+            if e.stats().frames != expected {
+                return Err(enc("AAC drain does not cover the selected edit and priming exactly"));
+            }
+            Ok(tail.into_iter().map(|au| (au, AAC_FRAME)).collect())
+        })?;
     }
     let t = Instant::now();
     let finished = mux.finish().map_err(mux_err).and_then(|out| out.flush().map_err(mux_err));
@@ -1471,6 +1502,42 @@ mod tests {
     use effectcraft_raster::yuv::{UNIT8, rgba_to_yuv420, round_pos};
 
     use super::*;
+
+    #[test]
+    fn aac_preflight_rejects_impossible_targets_and_invalid_layouts() {
+        for (sr, channels) in [(22_050, 2), (48_001, 1), (48_000, 3)] {
+            let output = OutputModule { audio_sample_rate: sr, audio_channels: channels, ..Default::default() };
+            assert!(matches!(prepare_audio(Brand::Mp4, &output, 1, sr), Err(ExportError::Unsupported(_))));
+        }
+    }
+
+    #[test]
+    fn high_rate_aac_edit_and_roll_group_cover_a_partial_tail() {
+        let sr = 96_000;
+        let output = OutputModule { audio_sample_rate: sr, audio_format: AudioFormat::F32, audio_channels: 1, ..Default::default() };
+        let mut opts = WriterOptions::new(Brand::Mp4);
+        opts.movie_timescale = movie_clock(FrameRate::FPS_29_97, Some(sr)).unwrap();
+        let count = craft_audio::aac::FRAME_LEN + 1;
+        let (audio, track) = prepare_audio(Brand::Mp4, &output, count as u64, opts.movie_timescale).unwrap();
+        let Audio::Aac(mut encoder) = audio else { panic!("expected AAC") };
+        let mut mux = Mp4Writer::new(std::io::Cursor::new(Vec::new()), opts).unwrap();
+        let at = mux.add_track(track).unwrap();
+        let mut packets = encoder.encode(&[&vec![0.0; count]]);
+        packets.extend(encoder.flush());
+        for data in &packets {
+            mux.write_sample(at, WriteSample { data, duration: AAC_FRAME, composition_offset: 0, is_sync: true }).unwrap();
+        }
+        let bytes = mux.finish().unwrap().into_inner();
+        let movie = craft_media::isobmff::open(bytes.as_slice()).unwrap();
+        let audio = &movie.tracks[0];
+        assert_eq!(audio.timescale, sr);
+        let edit = audio.edits[0];
+        assert_eq!(edit.media_time, i64::from(encoder.priming_samples()));
+        assert_eq!(edit.segment_duration * u64::from(sr), count as u64 * u64::from(movie.timescale));
+        let roll = audio.sample_groups.iter().find(|g| g.grouping_type == FourCc(*b"roll")).unwrap();
+        assert_eq!(roll.runs, [(packets.len() as u32, 1)]);
+        assert_eq!(roll.descriptions, [(-1i16).to_be_bytes().to_vec()]);
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
