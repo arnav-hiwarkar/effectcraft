@@ -28,6 +28,7 @@ struct Prefix {
     artifact: Artifact,
     layer: Weak<Layer>,
     solid: Option<Solid>,
+    trimmed: bool,
     first: usize,
 }
 
@@ -119,11 +120,19 @@ fn cost_driver(effect: &str) -> Option<Option<&'static str>> {
 /// decision with its feather or invert parameters, and CC Composite needs the
 /// original. Neither can be admitted even after the split.
 fn split(layer: &Layer) -> Option<usize> {
-    if layer.props.children.len() > 32 || !layer.switches.effects || layer.switches.adjustment || layer.switches.motion_blur || layer.switches.collapse {
+    if layer.props.children.len() > 32 || !layer.switches.effects || layer.switches.adjustment || layer.switches.collapse {
         return None;
     }
     let fx = layer.effects()?;
-    if !(2..=16).contains(&fx.children.len()) || fx.props().next().is_some() {
+    if !(1..=16).contains(&fx.children.len()) || fx.props().next().is_some() {
+        return None;
+    }
+    // Only a masked solid can contribute reusable work before one
+    // animated effect or under placement blur. Avoid walking unrelated
+    // text, shape and unmasked solid properties during export startup.
+    if (fx.children.len() == 1 || layer.switches.motion_blur)
+        && (!matches!(layer.source, LayerSource::Solid { .. }) || layer.masks().is_none_or(|m| m.children.is_empty()))
+    {
         return None;
     }
     let mut left = 512;
@@ -140,6 +149,18 @@ fn split(layer: &Layer) -> Option<usize> {
     if time_dependent(layer, false) {
         return None;
     }
+    // A solid's placement is evaluated after its mask and local blurs.
+    // The property walk above rejects any animated mask, including an
+    // excursion between two identical frame samples.
+    let mut masked_blur = matches!(layer.source, LayerSource::Solid { .. })
+        && layer.layer_styles().is_none()
+        && layer.masks().is_some_and(|masks| {
+            masks.groups().any(|g| {
+                g.enabled
+                    && matches!(g.kind, GroupKind::Mask { mode: effectcraft_project::MaskMode::Add, inverted: false, .. })
+                    && g.get("path").is_some_and(|p| matches!(&p.value, Value::Path(path) if path.closed))
+            })
+        });
     let mut first = None;
     let mut costly = false;
     for (i, g) in fx.groups().enumerate() {
@@ -147,6 +168,7 @@ fn split(layer: &Layer) -> Option<usize> {
         if !g.enabled {
             return None;
         }
+        masked_blur &= matches!(effect.as_str(), "ec.blur.gaussian" | "ec.blur.fastbox");
         let cost_driver = cost_driver(effect)?;
         if properties(g, 0, &mut left)? || effectcraft_effects::is_time_dependent(effect) {
             first.get_or_insert(i);
@@ -157,7 +179,11 @@ fn split(layer: &Layer) -> Option<usize> {
             costly |= matches!(g.get(driver)?.value, Value::Scalar(v) if v.is_finite() && v >= 1.0);
         }
     }
-    first.filter(|_| costly)
+    if layer.switches.motion_blur && !masked_blur {
+        return None;
+    }
+    // A static mask alone is worth sharing when the first radius animates.
+    first.filter(|&i| costly || (i == 0 && masked_blur))
 }
 
 impl Renderer<'_> {
@@ -257,21 +283,30 @@ impl Renderer<'_> {
         let draft = self.opts.draft;
         // Equal final keys already share the entire layer. This comparison only
         // predicts demand. The static proof above holds even between these times.
-        let final_key = |at: &EvalCtx| self.content_key(at, layer, layer_key(at, layer, scale, draft, false));
+        let blur = self.mb_on(ctx, layer);
+        let final_key = |at: &EvalCtx| self.content_key(at, layer, layer_key(at, layer, scale, draft, blur));
         let (a, b) = (final_key(ctx)?, final_key(next)?);
         if a == b || cache.holds(a) || cache.holds(b) {
             return None;
         }
-        let input = self.content_key(ctx, layer, input_key(ctx, layer, scale, draft, false, first))?;
+        let input = self.content_key(ctx, layer, input_key(ctx, layer, scale, draft, blur, first))?;
         // The normal input key omits the tail, but the tail determines whether the
         // source is covered. Include its policy in our separate job namespace.
         let align = layer
             .effects()?
             .groups()
             .all(|g| matches!(&g.kind, GroupKind::Effect { effect } if effectcraft_effects::find(effect).is_some_and(|s| s.skips_cover())));
-        let key = derive(derive(input, 0x7072_6566_6978_0000 | u64::from(align)), job);
-        let artifact = self.make_artifact(ctx, snapshot, key, room, false, |r| r.layer_input(&r.with_reads(ctx), layer, first))?;
-        Some(Prefix { artifact, layer: Arc::downgrade(owner), solid, first })
+        // Match content_buf_timed: trim after the mask, before the first
+        // filter. Trimming the already filtered result could change edge taps
+        // and grid phase. Workers only clone this compact intermediate.
+        let trim = align && self.trims(ctx, layer);
+        let policy = u64::from(align) | (u64::from(trim) << 1);
+        let key = derive(derive(input, 0x7072_6566_6978_0000 | policy), job);
+        let artifact = self.make_artifact(ctx, snapshot, key, room, false, |r| {
+            let source = Renderer { compact: trim.then_some((ctx.comp_id, layer.id)), ..*r };
+            source.layer_input(&source.with_reads(ctx), layer, first)
+        })?;
+        Some(Prefix { artifact, layer: Arc::downgrade(owner), solid, trimmed: trim, first })
     }
 
     fn make_artifact(
@@ -360,7 +395,12 @@ impl Renderer<'_> {
                 return None;
             }
         }
-        let CachedPixels::Layer(buf) = self.artifact(ctx, &p.artifact)? else { return None };
+        // The prepared solid covers the entire masked source. A later
+        // destination clip changes only placement, never its local filters.
+        // Keep the clip on the caller that draws the finished layer.
+        let clip = if p.trimmed && p.solid.is_some() { None } else { self.clip };
+        let lookup = Renderer { clip, ..*self };
+        let CachedPixels::Layer(buf) = lookup.artifact(ctx, &p.artifact)? else { return None };
         Some((buf, p.first))
     }
 }

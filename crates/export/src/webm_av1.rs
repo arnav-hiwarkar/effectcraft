@@ -136,7 +136,9 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
                     }
                     None => crate::gop::Opening::new(job, keyint, w, h, part.start..part.end, make)?,
                 };
-                active = Some(opening.finish(true, make)?);
+                let mut gops = opening.finish(true, make)?;
+                crate::encode::trim_av1_caches(gops.encoders(), part.start..part.end, keyint, |encoder| encoder.single_gop(u64::from(keyint)));
+                active = Some(gops);
             }
             let gops = active.as_mut().ok_or_else(|| io("missing AV1 encoder for fresh range"))?;
             // Parallel GOPs render their own frames. A single stream renders one batch ahead.

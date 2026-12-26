@@ -269,7 +269,7 @@ fn frames_patched_from_the_frame_before_match_frames_drawn_whole() {
 }
 
 #[test]
-fn trimmed_precomp_damage_includes_motion_between_the_untrimmed_shutter_samples() {
+fn trimmed_precomp_damage_follows_the_original_shutter_grid_on_cache_hit_and_miss() {
     let (mut p, cid, mut comp) = setup();
     let mut inner = Comp::new(192, 64, FrameRate::FPS_30, comp.duration);
     let dot = solid(&mut p, &inner, [1.0, 0.5, 0.0], 12, 12);
@@ -284,8 +284,9 @@ fn trimmed_precomp_damage_includes_motion_between_the_untrimmed_shutter_samples(
     let at = |n| FrameRate::FPS_30.tick_of(n);
     let t = |hundredths: i64| Tick(at(12).0 + at(1).0 * hundredths / 100);
     // Scaling the centered strip by ten percentage points gives eleven
-    // shutter samples before trim and five after. Only the latter hits 1/4.
-    position(&mut pre, &[(t(24), 35.0), (t(25), 158.0), (t(26), 35.0)]);
+    // samples on the original grid. Recomputing from the cropped dot
+    // would use five, missing the 1/5 pulse and inventing a 1/4 pulse.
+    position(&mut pre, &[(t(19), 35.0), (t(20), 158.0), (t(21), 35.0), (t(24), 35.0), (t(25), 97.0), (t(26), 35.0)]);
     pre.props.prop_mut("transform/scale").unwrap().keys =
         [30.0, 40.0].into_iter().zip([at(12), at(13)]).map(|(s, time)| Keyframe::new(time, Value::Vec3([s, s, 100.0]))).collect();
     comp.layers.push(pre);
@@ -294,9 +295,11 @@ fn trimmed_precomp_damage_includes_motion_between_the_untrimmed_shutter_samples(
     let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
     let whole = r.comp_frame(cid, at(12));
     assert!(whole.get(158, 50)[3] > 0.0);
+    assert_eq!(whole.get(97, 50)[3], 0.0);
     for cached in [false, true] {
         if cached {
             (r.cache, r.job) = (Some(&cache), Some(1));
+            assert_eq!(r.comp_frame(cid, at(12)), whole);
         }
         match r.damage(cid, at(11), at(12), &DrawnRects::default()) {
             Damage::Nothing => panic!("shutter excursion was lost"),
@@ -415,6 +418,44 @@ fn mattes_that_reach_past_their_layer_are_not_patched() {
         assert_eq!(damage(depth, f32::NAN, false) == Damage::Whole, depth == BitDepth::Bpc32, "{depth:?}");
         assert_eq!(damage(depth, 0.5, true), Damage::Whole, "{depth:?}");
     }
+}
+
+#[test]
+fn warm_precomp_damage_tracks_the_rotating_crop_at_both_shutters() {
+    let (mut p, cid, comp) = setup();
+    p.settings.bit_depth = effectcraft_project::BitDepth::Bpc8;
+    let end = Tick::from_seconds_f64(1.0);
+    let mut inner = Comp::new(511, 257, FrameRate::FPS_30, end);
+    let mut dot = solid(&mut p, &inner, [0.7, 0.3, 0.5], 17, 13);
+    dot.props.prop_mut("transform/position").unwrap().value = Value::Vec3([278.0, 147.0, 0.0]);
+    inner.layers.push(dot);
+    let item = p.add_item("Inside", effectcraft_color::Label::Red, None, effectcraft_project::ItemKind::Comp(inner.into()));
+    let mut pre = build::layer(&mut p, &comp, "Pre", LayerSource::Comp { item }, (511, 257), None);
+    pre.switches.motion_blur = true;
+    pre.props.prop_mut("transform/rotation").unwrap().keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(0.0)), Keyframe::new(end, Value::Scalar(80.0))];
+    let c = p.comp_mut(cid).unwrap();
+    c.enable_motion_blur = true;
+    c.layers.push(pre);
+
+    let cache = crate::LayerCache::new(32 << 20);
+    let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    (r.cache, r.job) = (Some(&cache), Some(7));
+    let (a, b) = (FrameRate::FPS_30.tick_of(8), FrameRate::FPS_30.tick_of(9));
+    let rects = DrawnRects::default();
+    assert_eq!(r.damage(cid, a, b, &rects), Damage::Whole);
+    let mut patched = r.comp_frame_cpu(cid, a).packed(Pack::Straight);
+    let Damage::Rect(rect) = r.damage(cid, a, b, &rects) else { panic!("expected a cached shutter crop") };
+    let expected = Renderer::new(&p, &NoFootage, RenderOpts::default()).comp_frame_cpu(cid, b).packed(Pack::Straight);
+    assert_ne!(patched, expected);
+    let patch = r.comp_region_packed(cid, b, rect, Pack::Straight);
+    let row_bytes = 4 * (rect.x1 - rect.x0) as usize;
+    for (y, row) in patch.chunks_exact(row_bytes).enumerate() {
+        let from = 4 * ((rect.y0 as usize + y) * comp.width as usize + rect.x0 as usize);
+        patched[from..from + row_bytes].copy_from_slice(row);
+    }
+    assert_eq!(patched, expected);
+    r.job = Some(8);
+    assert_eq!(r.damage(cid, a, b, &rects), Damage::Whole);
 }
 
 /// Precomps that hold still for a time, come twice, are blurred, tinted or echoed: frames of one
