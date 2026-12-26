@@ -31,7 +31,7 @@ impl Cycle {
             || cx.options.kept.is_some()
             || cx.options.staged_timeline
             || cx.output.output_bits() != 8
-            || std::env::var_os("EFFECTCRAFT_PNG_CYCLE").is_none_or(|v| v != "1")
+            || !crate::switch::Exact::PngCycle.on()
         {
             return None;
         }

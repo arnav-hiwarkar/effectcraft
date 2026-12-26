@@ -8,8 +8,8 @@ use crate::{HevcParallelism, Install, Provider, Request, invalid};
 pub(super) fn pinned(provider: Provider, install: &Install<'_>, sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>) -> io::Result<File> {
     let name = match provider {
         Provider::SvtAv1P10 | Provider::SvtAv1P10Grain8 => "SvtAv1EncApp",
-        Provider::AomAv1Realtime8 => "aomenc",
-        Provider::KvazaarHevcFast | Provider::KvazaarHevcB8 | Provider::KvazaarHevcWpp | Provider::KvazaarHevcTiles => "kvazaar",
+        Provider::AomAv1Realtime8 | Provider::AomAv1Realtime10 | Provider::AomAv1Good6 => "aomenc",
+        Provider::KvazaarHevcFast | Provider::KvazaarHevcIntra | Provider::KvazaarHevcB8 | Provider::KvazaarHevcWpp | Provider::KvazaarHevcTiles => "kvazaar",
     };
     pinned_program(name, install, sha256)
 }
@@ -79,7 +79,7 @@ impl Request {
                 ("--matrix-coefficients", "1"),
                 ("--color-range", "0"),
             ]),
-            Provider::AomAv1Realtime8 => {
+            Provider::AomAv1Realtime8 | Provider::AomAv1Realtime10 | Provider::AomAv1Good6 => {
                 args.extend(
                     [
                         "--codec=av1",
@@ -88,8 +88,12 @@ impl Request {
                         "--bit-depth=8",
                         "--input-bit-depth=8",
                         "--passes=1",
-                        "--rt",
-                        "--cpu-used=8",
+                        if provider == Provider::AomAv1Good6 { "--good" } else { "--rt" },
+                        match provider {
+                            Provider::AomAv1Good6 => "--cpu-used=6",
+                            Provider::AomAv1Realtime10 => "--cpu-used=10",
+                            _ => "--cpu-used=8",
+                        },
                         "--lag-in-frames=0",
                         "--end-usage=cbr",
                         "--color-primaries=bt709",
@@ -115,16 +119,20 @@ impl Request {
                     "-".into(),
                 ]);
             }
-            Provider::KvazaarHevcFast | Provider::KvazaarHevcB8 | Provider::KvazaarHevcWpp | Provider::KvazaarHevcTiles => {
+            Provider::KvazaarHevcFast | Provider::KvazaarHevcIntra | Provider::KvazaarHevcB8 | Provider::KvazaarHevcWpp | Provider::KvazaarHevcTiles => {
+                let intra = provider == Provider::KvazaarHevcIntra;
+                // Only independent pictures may overlap in this recipe. Keep
+                // the same window for the trial and the actual movie.
+                let overlap = intra && threads > 1 && frames > 1;
                 pairs(&[
                     ("--input", "-"),
                     ("--output", "-"),
                     ("--input-res", &format!("{width}x{height}")),
                     ("--input-fps", &fps),
                     ("--input-bitdepth", "8"),
-                    ("--preset", "fast"),
+                    ("--preset", if intra { "ultrafast" } else { "fast" }),
                     ("--gop", if provider == Provider::KvazaarHevcB8 { "8" } else { "0" }),
-                    ("--owf", "0"),
+                    ("--owf", if overlap { "1" } else { "0" }),
                     ("--bitrate", &(target_kbps * 1000).to_string()),
                     ("--period", &self.period().to_string()),
                     // Every key picture must be a start for decoding: repeat the parameter sets.
@@ -135,6 +143,10 @@ impl Request {
                     ("--range", "tv"),
                 ]);
                 args.extend(["--no-open-gop", "--aud"].map(String::from));
+                if intra {
+                    // The offline gate measures quality after independent decode.
+                    args.extend(["--threads".into(), threads.to_string(), "--no-psnr".into()]);
+                }
                 if let Some(layout) = self.hevc_parallelism() {
                     args.extend(["--threads".into(), layout.workers().to_string()]);
                     match layout {
