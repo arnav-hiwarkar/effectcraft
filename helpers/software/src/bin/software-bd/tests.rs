@@ -69,33 +69,10 @@ fn fallback_and_unpaired_measurements_cannot_enter_a_curve() {
 }
 
 #[test]
-fn av1_recipes_cannot_share_points_or_lose_a_target() {
-    for helper in ["aom-av1-rt10", "aom-av1-good6"] {
-        assert_eq!(evaluate(experiment(helper, true), Mode::Promotion), Verdict::Pass);
-        let args = [helper.into(), "a".repeat(40), "b".repeat(64)];
-        let run = Run::parse(&args).unwrap();
-        let row = format!("{}\t{}\tdemo\t{}\taom-av1\tverified\t100\t400\t30\t31\t32\t1\t2\t3\t4\t5", run.head, run.manifest, "c".repeat(64));
-        assert!(Corpus::new(&run).add(&run, &row).is_err());
-        let mut lost = experiment(helper, true);
-        lost.scenes.get_mut("moving4k").unwrap().candidate.remove(2);
-        assert_eq!(evaluate(lost, Mode::Promotion), Verdict::Hold);
-    }
-}
-
-#[test]
-fn crowded_av1_points_cannot_hide_a_chroma_tail() {
-    let mut corpus = experiment("aom-av1-good6", true);
-    let scene = corpus.scenes.get_mut("footage").unwrap();
-    // Four shared points remain, but they describe only a small part of V.
-    scene.candidate[0].quality[2] += 15.0;
-    assert_eq!(evaluate(corpus, Mode::Promotion), Verdict::Hold);
-}
-
-#[test]
 fn a_single_perceptual_regression_vetoes_equal_psnr_without_timing_claims() {
     let args = ["--quality".into(), "base".into(), "trial".into(), "a".repeat(40), "b".repeat(64)];
     let run = Run::parse(&args).unwrap();
-    let mut corpus = Corpus::new(&run);
+    let mut corpus = Corpus::default();
     for (i, scene) in SCENES.into_iter().enumerate() {
         let prefix = format!("{}\t{}\t{scene}\t{i:064x}", run.head, run.manifest);
         for level in 0..6 {
@@ -124,4 +101,55 @@ fn a_single_perceptual_regression_vetoes_equal_psnr_without_timing_claims() {
     }
     corpus.scenes.get_mut("moving4k").unwrap().base.truncate(3);
     assert_eq!(evaluate(corpus, run.mode), Verdict::Hold);
+}
+
+#[test]
+fn intra_screen_holds_an_unpaired_target_and_kills_a_fast_but_expensive_plane() {
+    let corpus = experiment("kvazaar-intra", true);
+    assert_eq!(evaluate(corpus.clone(), Mode::Intra), Verdict::Pass);
+    let mut sparse = corpus.clone();
+    sparse.scenes.get_mut("cards").unwrap().candidate.pop();
+    // Four overlapping points remain, but the missing pair must block promotion.
+    assert_eq!(evaluate(sparse, Mode::Intra), Verdict::Hold);
+    let mut larger = corpus;
+    for p in &mut larger.scenes.get_mut("moving4k").unwrap().candidate {
+        p.bytes *= 2;
+        p.quality[2] -= 0.2;
+    }
+    // A 0.2 dB shift costs 2^0.2 - 1 at the same V PSNR on this ladder.
+    assert_eq!(evaluate(larger, Mode::Intra), Verdict::IntraPenalty);
+}
+
+#[test]
+fn intra_screen_cannot_mix_delivery_or_inter_baselines() {
+    let args = ["kvazaar-intra".into(), "a".repeat(40), "b".repeat(64)];
+    let run = Run::parse(&args).unwrap();
+    let mut corpus = Corpus::default();
+    for route in ["craft-hevc", "kvazaar", "kvazaar-wpp"] {
+        let row = format!("{}\t{}\tdemo\t{}\t{route}\tverified\t100\t400\t30\t31\t32\t1\t2\t3\t4\t5", run.head, run.manifest, "c".repeat(64));
+        assert!(corpus.add(&run, &row).is_err());
+    }
+}
+
+#[test]
+fn av1_recipes_cannot_share_points_or_lose_a_target() {
+    for helper in ["aom-av1-rt10", "aom-av1-good6"] {
+        assert_eq!(evaluate(experiment(helper, true), Mode::Promotion), Verdict::Pass);
+        let args = [helper.into(), "a".repeat(40), "b".repeat(64)];
+        let run = Run::parse(&args).unwrap();
+        let row = format!("{}\t{}\tdemo\t{}\taom-av1\tverified\t100\t400\t30\t31\t32\t1\t2\t3\t4\t5", run.head, run.manifest, "c".repeat(64));
+        assert!(Corpus::new(&run).add(&run, &row).is_err());
+        let mut lost = experiment(helper, true);
+        lost.scenes.get_mut("moving4k").unwrap().candidate.remove(2);
+        assert_eq!(evaluate(lost, Mode::Promotion), Verdict::Hold);
+    }
+}
+
+#[test]
+fn crowded_av1_points_cannot_hide_a_chroma_tail() {
+    let mut corpus = experiment("aom-av1-good6", true);
+    let scene = corpus.scenes.get_mut("footage").unwrap();
+    // Four shared points remain, but they describe only a small part of V.
+    scene.candidate[0].quality[2] += 15.0;
+    assert_eq!(evaluate(corpus, Mode::Promotion), Verdict::Hold);
 }
