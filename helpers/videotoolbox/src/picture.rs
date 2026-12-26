@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use std::io::{self, IoSliceMut, Read, Seek, SeekFrom};
 
 pub enum Input<'a> {
+    /// A disposable configuration picture, generated in the locked buffer.
+    Grey,
     /// Tight Y, U, V in the exchange slot. Main10 codes are low aligned.
     Planar(&'a mut dyn Read),
     /// Positioned at the first active byte. Consume Y and then UV under the buffer lock.
@@ -99,6 +101,7 @@ impl Picture {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn grey(self) -> Vec<u8> {
         let y_end = self.row_bytes() * self.height;
         let mut data = vec![0; self.wire_bytes()];
@@ -143,6 +146,19 @@ impl Picture {
         }
         let row = self.row_bytes();
         let reader = match input {
+            Input::Grey => {
+                // The original planar probe uses 126/128 at eight bits and
+                // 504/512 at ten. Both give the same high byte in P010LE.
+                let code = if index == 0 { 126 } else { 128 };
+                for line in dst.chunks_exact_mut(stride) {
+                    if self.ten_bit {
+                        line[..row].as_chunks_mut::<2>().0.fill([0, code]);
+                    } else {
+                        line[..row].fill(code);
+                    }
+                }
+                return Ok(());
+            }
             Input::Planar(reader) => return self.read_planar(*reader, index, stride, dst),
             Input::Surface(reader) => reader,
             Input::Repeat => return Err("cannot write a retained surface".into()),
@@ -307,6 +323,22 @@ mod tests {
                     assert_eq!(actual, expected);
                 }
                 assert_eq!(file.position(), 64 + picture.wire_bytes() as u64);
+            }
+        }
+    }
+
+    #[test]
+    fn disposable_trial_matches_the_planar_probe_including_pitched_padding() {
+        for ten_bit in [false, true] {
+            let picture = Picture { width: 130, height: 72, ten_bit };
+            let grey = picture.grey();
+            for index in 0..2 {
+                let stride = picture.row_bytes() + 2 * (index + 1);
+                let mut actual = vec![0xa5; picture.plane_bytes(index, stride).unwrap()];
+                let mut expected = actual.clone();
+                picture.pack(index, stride, &mut expected, &grey).unwrap();
+                picture.fill_plane(index, stride, &mut actual, &mut Input::Grey).unwrap();
+                assert_eq!(actual, expected);
             }
         }
     }
