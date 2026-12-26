@@ -158,6 +158,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_new_card_without_a_previous_footprint_preserves_hevc_packets() {
+        use super::super::{Pixels, Producer, Translation};
+        use crate::encode::{VideoEncoder, output_codes};
+        use effectcraft_color::Label;
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+        use effectcraft_project::{Comp, ItemKind, LayerSource, Project, Solid, build};
+        use effectcraft_raster::yuv::Yuv420;
+        use effectcraft_time::FrameRate;
+
+        let mut project = Project::default();
+        let rate = FrameRate::FPS_25;
+        let size = (64, 64);
+        let mut comp = Comp::new(size.0, size.1, rate, rate.tick_of(3));
+        let solid = Solid { width: 20, height: 20, pixel_aspect: 1.0, color: [1.0, 0.0, 0.0] };
+        let item = project.add_item("Red", Label::Red, None, ItemKind::Solid(solid));
+        let mut card = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (20, 20), None);
+        card.in_point = rate.tick_of(1);
+        comp.layers.push(card);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let mut output = OutputModule::for_format(OutputFormat::Hevc);
+        output.keyframe_interval = 3;
+        let job = crate::Job {
+            project: &project,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &output,
+            path: "card.mp4",
+            expr: None,
+            footage: &effectcraft_render::NoFootage,
+            accel: None,
+            nested_switches: true,
+            sink: None,
+            options: Default::default(),
+        };
+        let cx = crate::Cx::new(&job);
+        let producer = Producer {
+            size,
+            translation: Some(Translation::new(&cx, cx.comp().unwrap(), size).unwrap()),
+            search_job: Some(&job),
+            saliency: Some(crate::cert::saliency::Plan::new(&job).unwrap()),
+        };
+        let codes = output_codes(&project.settings, output.channels);
+        let encoder = || crate::hevc_av1::Hevc::new(size.0, size.1, rate, &output, codes, 3, None).unwrap();
+        let (mut reference, mut trial) = (encoder(), encoder());
+        for index in 0..3 {
+            let image = effectcraft_render::render_frame(&project, id, rate.tick_of(index as i64), 1.0);
+            let to = Yuv420::default();
+            let pixels = Pixels::Yuv420(to, to.convert(&image.to_rgba8_over([0.0; 3]), 64, 64));
+            let hints = producer.for_frame(&pixels, index).unwrap();
+            if index == 1 {
+                assert_eq!(hints.source.unwrap().transition, Some(Transition::PossibleCut));
+                assert!(!hints.regions(size, index, Some(0), 3).is_empty());
+                assert!(hints.regions(size, index, None, 3).is_empty());
+            }
+            let expected = reference.encode(&pixels, index).unwrap();
+            let actual = trial.encode_with_priors(&pixels, index, Some(&hints)).unwrap();
+            assert_eq!(actual.len(), expected.len());
+            for (a, b) in actual.iter().zip(&expected) {
+                assert_eq!((&a.data, a.key, a.cto), (&b.data, b.key, b.cto));
+            }
+        }
+        assert!(reference.flush().unwrap().is_empty() && trial.flush().unwrap().is_empty());
+    }
+
+    #[test]
     fn sparse_slots_prioritize_text_and_never_span_a_neutral_block() {
         let key = crate::jnd::FrameKey { index: 1, width: 72, height: 16 * 24 };
         let mut cells = [-1; 5 * 24];
