@@ -285,3 +285,58 @@ fn a_blurred_layer_leaves_only_where_it_lands_to_requantise() {
         }
     }
 }
+
+#[test]
+fn a_small_matted_or_preserving_layer_matches_the_whole_canvas_bit_for_bit() {
+    let (mut p, cid, comp) = setup();
+    let end = Tick::from_seconds_f64(1.0);
+    let moving = |[x, y]: [f64; 2]| {
+        let at = |t, x, y| Keyframe::new(t, Value::Vec3([x, y, 0.0]));
+        vec![at(Tick::ZERO, x, y), at(end, x + 90.0, y + 30.0)]
+    };
+    let mut matte = solid(&mut p, &comp, [0.1, 0.8, 0.6], 26, 13);
+    matte.props.prop_mut("transform/position").unwrap().keys = moving([20.0, 20.0]);
+    matte.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(80.0);
+    matte.switches.motion_blur = true;
+    let mut fill = solid(&mut p, &comp, [0.25, 0.4, 1.0], 21, 19);
+    fill.props.prop_mut("transform/position").unwrap().keys = moving([28.0, 22.0]);
+    fill.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(73.0);
+    let matte_id = matte.id;
+    let c = p.comp_mut(cid).unwrap();
+    c.enable_motion_blur = true;
+    c.layers.extend([matte, fill]);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(0.5));
+    let mut layer = ctx.comp.layers[1].clone();
+    let mut backdrop = crate::Image::new(200, 100);
+    for (i, px) in backdrop.data.iter_mut().enumerate() {
+        let v = (i % 200) as f32 / 200.0;
+        *px = [v * 0.5, v * 0.25, 0.1 * v, v];
+    }
+    for blur in [false, true] {
+        layer.switches.motion_blur = blur;
+        for kind in [None, Some(MatteKind::Alpha), Some(MatteKind::LumaInverted)] {
+            layer.track_matte = kind.map(|kind| TrackMatte { layer: matte_id, kind });
+            for preserve in [false, true] {
+                layer.preserve_transparency = preserve;
+                for mode in [BlendMode::Normal, BlendMode::Screen, BlendMode::Dissolve, BlendMode::StencilAlpha] {
+                    layer.blend_mode = mode;
+                    if kind.is_none() && !preserve {
+                        continue;
+                    }
+                    let (mut actual, mut full) = (backdrop.clone(), backdrop.clone());
+                    let mut iso = crate::Image::new(200, 100);
+                    let st = r.styled_to_blend(r.styled(&ctx, &layer, None).unwrap());
+                    r.place(&ctx, &layer, &st.body, &mut iso, BlendMode::Normal, 1.0);
+                    r.composite_iso(&ctx, &layer, iso, &mut full, ctx.opacity(&layer) as f32);
+                    r.draw_layer(&ctx, &layer, &mut actual, false);
+                    assert_ne!(full.data, backdrop.data);
+                    assert!(
+                        actual.data.iter().zip(&full.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
+                        "blur {blur}, matte {kind:?}, preserve {preserve}, {mode:?}"
+                    );
+                }
+            }
+        }
+    }
+}
