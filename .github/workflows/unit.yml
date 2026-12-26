@@ -15,6 +15,7 @@ jobs:
           - { name: dirty-raster, ref: 10wh/dirty, cmd: 'cargo test --no-fail-fast -p effectcraft-raster' }
           - { name: dirty-render, ref: 10wh/dirty, cmd: 'cargo test --no-fail-fast -p effectcraft-render' }
           - { name: dirty-export, ref: 10wh/dirty, cmd: 'cargo test --no-fail-fast -p effectcraft-export' }
+          - { name: dirty-fault, ref: 10wh/dirty, cmd: 'sed -i "s/let from = .at.x0, at.y0.;/let from = [0, 0];/" crates/export/src/pipeline.rs && git diff --stat && cargo test --no-fail-fast -p effectcraft-export --test it movie_bytes' }
           - { name: dirty-clippy, ref: 10wh/dirty, cmd: 'cargo fmt --all --check && cargo clippy -p effectcraft-raster -p effectcraft-render -p effectcraft-effects -p effectcraft-export --all-targets -- -D warnings' }
           - { name: dirty-wasm, ref: 10wh/dirty, cmd: 'rustup target add wasm32-unknown-unknown && cargo check -p effectcraft-export --target wasm32-unknown-unknown' }
     runs-on: ubuntu-24.04
