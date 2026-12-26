@@ -1,6 +1,6 @@
 //! WebM with AV1 video (`V_AV1`, CodecPrivate = the `av1C` record, per the AV1-in-Matroska
 //! codec mapping) and Opus audio. Frames render in batches limited by thread count and memory, and are encoded in GOP order
-//! (AV1 inter frames reference the previous frame); each group of frames becomes one Cluster whose
+//! (AV1 inter frames reference the previous frame); each group becomes one or more Clusters whose
 //! SimpleBlocks carry the key-frame flag only on AV1 key frames (the Cues-less layout of the
 //! VP9 writer: players seek by scanning clusters).
 
@@ -13,7 +13,7 @@ use effectcraft_time::Tick;
 use crate::encode::{Packet, VideoEncoder, priors};
 use crate::kept::{Runs, Stream, StreamPlan};
 use crate::pipeline::{Beside, Stage};
-use crate::webm::cluster::{Packet as WebmPacket, write_cluster};
+use crate::webm::cluster::{Packet as WebmPacket, write_clusters};
 use crate::webm::{OpusTrack, finish_segment, frame_ms, video_track, webm_head};
 use crate::{Cx, Report, Result, State, io};
 
@@ -69,7 +69,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     let window = crate::admission::admit(job, comp, st.total);
     let flush_blocks = |blocks: &mut Vec<Block>, file: &mut crate::out::Out, seg_len: &mut u64| -> Result<()> {
         if !blocks.is_empty() {
-            write_cluster(file, seg_len, blocks, Block::packet)?;
+            write_clusters(file, seg_len, blocks, Block::packet)?;
             blocks.clear();
         }
         Ok(())

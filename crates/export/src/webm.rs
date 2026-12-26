@@ -2,7 +2,7 @@
 //!
 //! The WebM container is written from the Matroska / WebM specifications (IETF RFC 8794 EBML,
 //! the Matroska element registry and the WebM container guidelines): EBML header, Segment
-//! (size patched at the end), Info, Tracks and one Cluster per group of frames. Video frames are
+//! (size patched at the end), Info, Tracks and one or more Clusters per group of frames. Video frames are
 //! SimpleBlocks; with alpha (Channels: RGB + Alpha) each frame is a BlockGroup whose
 //! BlockAdditional (BlockAddID 1) carries a second VP9 frame coding the alpha channel as luma,
 //! with `AlphaMode` 1 on the track, as WebM defines. VP9 comes from `craft_video::vp9` (key
@@ -28,7 +28,7 @@ use crate::pipeline::{Beside, Stage};
 use crate::{Cx, ExportError, Report, Result, State, io, wants_audio};
 
 pub(crate) mod cluster;
-use cluster::{Packet, write_cluster};
+use cluster::{Packet, write_clusters};
 
 // Element ids (with their length markers).
 pub(crate) const EBML: u32 = 0x1A45_DFA3;
@@ -506,7 +506,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         if window.ends_group(end, total) {
             let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
             job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut frames, end >= total))?;
-            job.timed(Stage::Write, || write_cluster(&mut file, &mut seg_len, &mut frames, Frame::packet))?;
+            job.timed(Stage::Write, || write_clusters(&mut file, &mut seg_len, &mut frames, Frame::packet))?;
             frames.clear();
         }
         if !parallel {
@@ -517,7 +517,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     if total == 0 {
         job.timed_if(with_audio, Stage::Audio, || audio_until(span_end, &mut frames, true))?;
         if !frames.is_empty() {
-            job.timed(Stage::Write, || write_cluster(&mut file, &mut seg_len, &mut frames, Frame::packet))?;
+            job.timed(Stage::Write, || write_clusters(&mut file, &mut seg_len, &mut frames, Frame::packet))?;
         }
     }
     let bytes = finish_segment(job, file, size_pos, seg_len)?;
@@ -697,7 +697,7 @@ mod tests {
                         frames.push(Frame { ms, track: 2, key: true, prev_ms: None, data, alpha: None, discard_ns })
                     }).unwrap();
                     if !frames.is_empty() {
-                        write_cluster(&mut bytes, &mut len, &mut frames, Frame::packet).unwrap();
+                        write_clusters(&mut bytes, &mut len, &mut frames, Frame::packet).unwrap();
                     }
                 }
                 assert_eq!(bytes.len() as u64, start + len);

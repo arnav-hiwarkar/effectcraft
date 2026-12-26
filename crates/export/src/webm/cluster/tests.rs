@@ -25,8 +25,9 @@ fn staged(frames: &[Frame]) -> Vec<u8> {
             let mut group = vec![];
             el(&mut group, 0xA1, &block);
             if let (false, Some(prev)) = (f.key, f.prev_ms) {
-                let delta = (i128::from(prev) - i128::from(f.ms)).clamp(-32768, -1) as i16;
-                el(&mut group, 0xFB, &delta.to_be_bytes());
+                let delta = (i128::from(prev) - i128::from(f.ms)).clamp(i128::from(i64::MIN), -1) as i64;
+                let bytes = delta.to_be_bytes();
+                el(&mut group, 0xFB, if delta < -32768 { &bytes } else { &bytes[6..] });
             }
             let mut more = vec![];
             el_uint(&mut more, 0xEE, 1);
@@ -91,6 +92,24 @@ fn stable_ties_carried_audio_and_cross_cluster_references_match_staging() {
     key.key = true;
     compare(vec![key, video(300, vec![], Some(vec![]), Some(200)), audio(280), video(400, vec![3], Some(vec![4]), Some(400))]);
     compare(vec![video(i64::MAX, vec![1], Some(vec![2]), Some(i64::MIN)), audio(i64::MIN), audio(i64::MIN + 20)]);
+}
+
+#[test]
+fn sparse_video_splits_before_opus_timestamps_would_collapse() {
+    let mut frames = [
+        video(0, vec![1], None, None),
+        video(40_000, vec![2], Some(vec![3]), Some(0)),
+        audio(32_760),
+        audio(32_780),
+        Frame { discard_ns: 5_000_000, ..audio(40_020) },
+    ];
+    let mut expected = staged(&[video(0, vec![1], None, None), audio(32_760)]);
+    expected.extend(staged(&[audio(32_780), video(40_000, vec![2], Some(vec![3]), Some(0)), Frame { discard_ns: 5_000_000, ..audio(40_020) }]));
+    let mut bytes = vec![];
+    let mut len = 0;
+    write_clusters(&mut bytes, &mut len, &mut frames, Frame::packet).unwrap();
+    assert_eq!(bytes, expected);
+    assert_eq!(len, bytes.len() as u64);
 }
 
 #[test]
