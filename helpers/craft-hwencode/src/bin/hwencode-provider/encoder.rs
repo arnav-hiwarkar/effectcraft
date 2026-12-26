@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use craft_hwencode::{Codec, Profile};
 use serde_json::{Value, json};
 
+use super::nvenc::{self, Trial};
 use super::packets::{Packet, Packets};
 use super::{DELAY, Open, Result, invalid};
 
@@ -70,6 +71,7 @@ pub(super) struct Install {
     pub api: &'static str,
     pub rate: Rate,
     pub reorder: bool,
+    pub trial: Trial,
     #[cfg(unix)]
     file: File,
     #[cfg(unix)]
@@ -136,7 +138,9 @@ impl Install {
             Ok("1") if matches!(rate, Rate::Vbr) => true,
             _ => return Err(invalid("expected 0 or 1 hardware B-frames, reordering requires VBR")),
         };
+        let trial = Trial::parse(env::var_os("EFFECTCRAFT_NVENC_TRIAL").as_deref(), api, rate, reorder)?;
         Ok(Self {
+            trial,
             api,
             reorder,
             rate,
@@ -150,14 +154,14 @@ impl Install {
     }
 
     pub fn forced_probe(&self) -> u64 {
-        if self.reorder { 3 } else { 2 }
+        if self.trial != Trial::Off { nvenc::CUT as u64 } else if self.reorder { 3 } else { 2 }
     }
 
     pub fn preroll(&self) -> u64 {
         self.forced_probe() + 1 + DELAY
     }
 
-    fn command(&self, p: &Open) -> Result<Command> {
+    fn command(&self, p: &Open, trial: Trial) -> Result<Command> {
         // Keep this exact descriptor open across spawn. No shell, search,
         // inherited loader settings, plugins, user arguments or file output.
         #[cfg(unix)]
@@ -208,6 +212,10 @@ impl Install {
         c.args(["-force_key_frames", &force]);
         c.args(["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]);
         match self.api {
+            "nvenc" if trial != Trial::Off => {
+                trial.apply(&mut c, p.codec);
+                &mut c
+            }
             "nvenc" if self.reorder => c.args(["-gpu", "0", "-forced-idr", "1", "-delay", "3", "-rc-lookahead", "0"]),
             "nvenc" => c.args(["-gpu", "0", "-forced-idr", "1", "-delay", "0", "-zerolatency", "1", "-rc-lookahead", "0"]),
             "qsv" if p.codec == Codec::H264 => c.args(["-async_depth", "1", "-forced_idr", "1", "-look_ahead", "0"]),
@@ -259,8 +267,8 @@ fn receive<T>(rx: &Receiver<Output<T>>, by: Instant) -> Output<T> {
 }
 
 impl Encoder {
-    pub fn start(install: &Install, p: &Open) -> Result<Self> {
-        let mut child = Guard(install.command(p)?.spawn()?);
+    pub fn start(install: &Install, p: &Open, trial: Trial) -> Result<Self> {
+        let mut child = Guard(install.command(p, trial)?.spawn()?);
         let mut stdin = child.0.stdin.take().ok_or_else(|| invalid("missing picture pipe"))?;
         let stdout = child.0.stdout.take().ok_or_else(|| invalid("missing packet pipe"))?;
         let stderr = child.0.stderr.take().ok_or_else(|| invalid("missing timing pipe"))?;

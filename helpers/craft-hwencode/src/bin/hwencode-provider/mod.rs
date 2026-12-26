@@ -2,6 +2,7 @@ mod annex;
 mod avc;
 mod encoder;
 mod hevc;
+mod nvenc;
 mod packets;
 mod picture;
 #[cfg(windows)]
@@ -20,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use encoder::{Encoder, Install};
+use nvenc::{Trace, Trial};
 use picture::Picture;
 
 const DELAY: u64 = 8;
@@ -47,7 +49,7 @@ impl Region {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Slot {
     #[serde(rename = "in")]
@@ -111,7 +113,7 @@ enum Input<'a> {
     Surface(Surface),
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Open {
     job: u64,
@@ -290,10 +292,40 @@ impl Job {
         if reorder && plan.keyint < 3 {
             return Err(invalid("a reordered group needs at least three pictures"));
         }
+        if install.trial == Trial::Off {
+            return Self::probe(install, plan, end, by, Trial::Off, false).map(|(job, _)| job);
+        }
+        if plan.keyint <= nvenc::CUT as u32 {
+            return Err(invalid("NVENC trial needs a GOP longer than the probe cut"));
+        }
+        let expected = install.trial.reference(|trial, alternate| {
+            let (mut job, trace) = Self::probe(install, plan.clone(), end, by, trial, alternate)?;
+            // No movie input exists. Validate the trailing preroll and exit
+            // without reserving or writing any exchange output.
+            job.encoder.close_input(by)?;
+            job.deliver(file, Region { offset: 0, len: 0 }, 0, by)?;
+            job.encoder.finish(by)?;
+            Ok(trace)
+        })?;
+        let (job, live) = Self::probe(install, plan, end, by, install.trial, false)?;
+        if live != expected {
+            return Err(invalid("live NVENC probe did not reproduce the trial"));
+        }
+        Ok(job)
+    }
+
+    fn probe(install: &Install, plan: Open, end: u64, by: Instant, trial: Trial, alternate: bool) -> Result<(Self, Trace)> {
+        if Instant::now() >= by {
+            return Err(invalid("encoder probe deadline exceeded"));
+        }
+        let reorder = install.reorder;
         let preroll = install.preroll();
-        let mut encoder = Encoder::start(install, &plan)?;
+        let mut encoder = Encoder::start(install, &plan, trial)?;
         let mut picture = Picture::black(&plan);
-        for _ in 0..preroll {
+        for frame in 0..preroll {
+            if trial != Trial::Off {
+                nvenc::paint(&mut picture.bytes, &plan, frame as usize, alternate);
+            }
             picture.bytes = encoder.write(picture.bytes, by)?;
         }
         let mut headers = if plan.codec == Codec::Hevc {
@@ -305,16 +337,18 @@ impl Job {
         // that emits an ordinary I picture or CRA cannot start this movie.
         let mut order = Order::default();
         let received = install.forced_probe() + 1;
+        let mut trace = Trace::default();
         for index in 0..received {
             let packet = encoder.packet(by)?;
             let sample = headers.sample(&packet.bytes, &plan)?;
+            trace[index as usize] = sample.slice_len;
             order.accept(index, packet.pts, sample.key, sample.b, index == 0 || index == install.forced_probe())?;
         }
         if reorder && !order.saw_b {
             return Err(invalid("no reordered B picture in the live probe"));
         }
         encoder.active()?;
-        Ok(Self { plan, end, encoder, headers, picture, sent: 0, received, preroll, reorder, order, bytes: 0 })
+        Ok((Self { plan, end, encoder, headers, picture, sent: 0, received, preroll, reorder, order, bytes: 0 }, trace))
     }
 
     fn frame(&mut self, file: &File, frame: u64, slot: usize, input: Input<'_>) -> Result<Vec<Value>> {
@@ -451,11 +485,15 @@ pub fn run() -> Result<()> {
                 match Job::open(&install, plan, &file) {
                     Ok(job) => {
                         let config = base64(&job.headers.record()?);
-                        say(json!({"op":"encode.opened","job":id,"codec_config":config,
+                        let mut reply = json!({"op":"encode.opened","job":id,"codec_config":config,
                             "delay":DELAY,"reorder":u32::from(job.reorder),"hardware":true,
                             "provider":install.api,"probe_frames":job.preroll,
                             "profile":job.plan.profile,"bit_depth":job.plan.bit_depth,
-                            "requested_rate":install.rate.receipt(&job.plan)}))?;
+                            "requested_rate":install.rate.receipt(&job.plan)});
+                        if let Some(receipt) = install.trial.receipt() {
+                            reply["nvenc_trial"] = receipt;
+                        }
+                        say(reply)?;
                         active = Some(job);
                     }
                     Err(e) => say(json!({"op":"error","job":id,"code":"unsupported","message":e.to_string()}))?,

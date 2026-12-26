@@ -1,0 +1,222 @@
+//! One variable per experiment. Only coded slice lengths are evidence.
+//! Neither an option echo nor a successful process exit establishes an effect.
+use std::ffi::OsStr;
+use std::process::Command;
+
+use craft_hwencode::Codec;
+use serde_json::{Value, json};
+
+use super::encoder::Rate;
+use super::{Open, Result, invalid};
+
+pub(super) const CUT: usize = 6;
+const PREFIX: usize = 3;
+pub(super) type Trace = [usize; CUT + 1];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Trial {
+    Off,
+    Control,
+    Lookahead,
+    Spatial,
+    Temporal,
+}
+
+impl Trial {
+    pub fn parse(value: Option<&OsStr>, api: &str, rate: Rate, reorder: bool) -> Result<Self> {
+        if api != "nvenc" || value.is_none() {
+            return Ok(Self::Off);
+        }
+        if !matches!(rate, Rate::Vbr) || reorder {
+            return Err(invalid("NVENC trials require VBR without B pictures"));
+        }
+        match value.and_then(OsStr::to_str) {
+            Some("lookahead") => Ok(Self::Lookahead),
+            Some("spatial") => Ok(Self::Spatial),
+            Some("temporal") => Ok(Self::Temporal),
+            Some("split") => Err(invalid("cannot verify split encoding with a single-slice provider")),
+            _ => Err(invalid("expected lookahead, spatial or temporal for the NVENC trial")),
+        }
+    }
+
+    pub fn apply(self, command: &mut Command, codec: Codec) {
+        // Identical queuing, preset, GOP and scene policy in both arms.
+        // Leave room for lookahead plus pipeline latency within DELAY.
+        command.args(["-gpu", "0", "-forced-idr", "1", "-preset", "p4", "-delay", "7", "-surfaces", "12", "-no-scenecut", "1"]);
+        command.args(["-rc-lookahead", if self == Self::Lookahead { "4" } else { "0" }]);
+        command.args(["-spatial-aq", if self == Self::Spatial { "1" } else { "0" }]);
+        command.args(["-temporal-aq", if self == Self::Temporal { "1" } else { "0" }]);
+        if codec == Codec::Hevc {
+            command.args(["-split_encode_mode", "disabled"]);
+        }
+    }
+
+    // Run disposable sessions sequentially before starting the retained one.
+    // Both controls must repeat. Require a response to *future* complexity
+    // on identical earlier pictures for lookahead, only in the tuned arm.
+    pub fn reference(self, mut run: impl FnMut(Self, bool) -> Result<Trace>) -> Result<Trace> {
+        let control = run(Self::Control, false)?;
+        if run(Self::Control, false)? != control {
+            return Err(invalid("unstable NVENC control probe"));
+        }
+        let tuned = run(self, false)?;
+        if control == tuned {
+            return Err(invalid("no observable NVENC trial effect"));
+        }
+        if self == Self::Lookahead {
+            let a = run(Self::Control, true)?;
+            let b = run(self, true)?;
+            if a[..PREFIX] != control[..PREFIX] || b[..PREFIX] == tuned[..PREFIX] {
+                return Err(invalid("NVENC lookahead did not isolate a future-frame effect"));
+            }
+        }
+        Ok(tuned)
+    }
+
+    pub fn receipt(self) -> Option<Value> {
+        let requested = match self {
+            Self::Lookahead => "lookahead",
+            Self::Spatial => "spatial",
+            Self::Temporal => "temporal",
+            _ => return None,
+        };
+        Some(json!({
+            "requested": requested,
+            "requested_lookahead": if self == Self::Lookahead { 4 } else { 0 },
+            "probe_sessions": if self == Self::Lookahead { 6 } else { 4 },
+            "evidence": "repeatable_slice_length_change",
+            "driver_readback": false,
+            "quality_verified": false
+        }))
+    }
+}
+
+// Stationary fine detail next to a moving edge. Perturb only the future
+// suffix, keeping the first PREFIX inputs bit identical. Reuse the live
+// picture and leave its neutral chroma and P010 low bytes untouched.
+pub(super) fn paint(bytes: &mut [u8], p: &Open, frame: usize, alternate: bool) {
+    let step = p.sample_bytes() as usize;
+    let width = p.width as usize;
+    let edge = width / 2 + frame % 8 * (width / 32);
+    let y = &mut bytes[..width * p.height as usize * step];
+    for (row, line) in y.chunks_exact_mut(width * step).enumerate() {
+        for (x, value) in line.iter_mut().skip(step - 1).step_by(step).enumerate() {
+            *value = if alternate && frame >= PREFIX {
+                96
+            } else if x < width / 2 {
+                32 + (((x * 37) ^ (row * 73) ^ (x * row)) % 192) as u8
+            } else if x < edge {
+                210
+            } else {
+                48
+            };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::picture::Picture;
+
+    #[test]
+    fn refuses_ambiguous_or_unobservable_trials_without_changing_other_providers() {
+        for name in ["", "spatial,temporal", "split", "control", "auto"] {
+            assert!(Trial::parse(Some(name.as_ref()), "nvenc", Rate::Vbr, false).is_err());
+        }
+        let value = Some(OsStr::new("temporal"));
+        assert!(Trial::parse(value, "nvenc", Rate::Cbr, false).is_err());
+        assert!(Trial::parse(value, "nvenc", Rate::Vbr, true).is_err());
+        assert_eq!(Trial::parse(value, "qsv", Rate::Cbr, true).unwrap(), Trial::Off);
+        assert_eq!(Trial::parse(None, "nvenc", Rate::Vbr, true).unwrap(), Trial::Off);
+    }
+
+    #[test]
+    fn matched_arms_change_only_the_requested_encoder_option() {
+        for codec in [Codec::H264, Codec::Hevc] {
+            let args = |trial: Trial| {
+                let mut cmd = Command::new("ffmpeg");
+                trial.apply(&mut cmd, codec);
+                cmd.get_args().map(|a| a.to_owned()).collect::<Vec<_>>()
+            };
+            let control = args(Trial::Control);
+            for (name, option) in [("lookahead", "-rc-lookahead"), ("spatial", "-spatial-aq"), ("temporal", "-temporal-aq")] {
+                let trial = Trial::parse(Some(name.as_ref()), "nvenc", Rate::Vbr, false).unwrap();
+                let tuned = args(trial);
+                assert_eq!(tuned.len(), control.len());
+                let changes: Vec<_> = control.iter().zip(&tuned).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| &control[i - 1]).collect();
+                assert_eq!(changes, [OsStr::new(option)]);
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_control_rejects_noise_and_silent_ignore() {
+        let flat = [100; CUT + 1];
+        for mode in [Trial::Spatial, Trial::Temporal, Trial::Lookahead] {
+            assert!(mode.reference(|_, _| Ok(flat)).is_err());
+            let mut count = 0;
+            assert!(
+                mode.reference(|_, _| {
+                    count += 1;
+                    Ok([count; CUT + 1])
+                })
+                .is_err()
+            );
+            assert!(mode.reference(|_, _| Err(invalid("lost probe"))).is_err());
+        }
+        let changed = [101; CUT + 1];
+        for mode in [Trial::Spatial, Trial::Temporal] {
+            let observed = mode.reference(|arm, _| Ok(if arm == mode { changed } else { flat })).unwrap();
+            assert_eq!(observed, changed);
+        }
+    }
+
+    #[test]
+    fn lookahead_requires_a_future_effect_unique_to_the_treatment() {
+        let run = |control_sensitive, tuned_sensitive| {
+            Trial::Lookahead.reference(|arm, alternate| {
+                let tuned = arm == Trial::Lookahead;
+                let mut lengths = [100 + usize::from(tuned); CUT + 1];
+                if alternate {
+                    lengths[PREFIX] += 7;
+                    let sensitive = if tuned { tuned_sensitive } else { control_sensitive };
+                    if sensitive {
+                        lengths[PREFIX - 1] += 1;
+                    }
+                }
+                Ok(lengths)
+            })
+        };
+        assert!(run(false, false).is_err());
+        assert!(run(true, true).is_err());
+        assert!(run(false, true).is_ok());
+    }
+
+    #[test]
+    fn future_contrast_preserves_the_prefix_and_the_input_layout() {
+        for depth in [8, 10] {
+            let plan: Open = serde_json::from_value(json!({
+                "job":1,"device":"nvenc","codec":"hevc","profile":if depth == 8 {"main"} else {"main10"},
+                "bit_depth":depth,"width":128,"height":128,"rate":[30,1],"bitrate_kbps":1000,"keyint":30,
+                "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},"slots":[]
+            }))
+            .unwrap();
+            let black = Picture::black(&plan).bytes;
+            let mut a = black.clone();
+            let mut b = black.clone();
+            for i in 0..=CUT {
+                paint(&mut a, &plan, i, false);
+                paint(&mut b, &plan, i, true);
+                assert_eq!(a == b, i < PREFIX);
+                for frame in [&a, &b] {
+                    let y_len = frame.len() * 2 / 3;
+                    assert_eq!(frame[y_len..], black[y_len..]);
+                    if depth == 10 {
+                        assert!(frame.iter().step_by(2).all(|v| v & 63 == 0));
+                    }
+                }
+            }
+        }
+    }
+}
