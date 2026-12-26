@@ -518,7 +518,7 @@ mod tests {
     use crate::yuv::surface::conversion;
     use crate::yuv::{Packing, Target, start_for};
     use effectcraft_keyframe::{Keyframe, Value};
-    use effectcraft_project::{BitDepth, TrackMatte};
+    use effectcraft_project::{BitDepth, Footage, TrackMatte};
     use effectcraft_raster::yuv::surface::Format;
     use effectcraft_render::disk_cache::Frame8;
     use effectcraft_render::{Backend, FloatCurve, FootageSource, RenderOpts};
@@ -1070,7 +1070,7 @@ mod tests {
 
     #[test]
     fn movie_levels_expand_before_filtering_including_affine_taps() {
-        use effectcraft_project::{Footage, FootageKind, ItemKind};
+        use effectcraft_project::{FootageKind, ItemKind};
         let Some(gpu) = gpu() else { return };
         let g = gpu.context();
         let pipe = g.yuv_pipe().unwrap();
@@ -1134,7 +1134,8 @@ mod tests {
 
     #[test]
     fn opaque_movie_cover_reuses_its_proof_and_has_no_backdrop_load() {
-        use effectcraft_project::{AlphaMode, Footage, FootageKind, ItemKind};
+        use effectcraft_project::{AlphaMode, FootageKind, ItemKind};
+        use effectcraft_render::Accelerator;
         let Some(gpu) = gpu() else { return };
         let g = gpu.context();
         let pipe = g.yuv_pipe().unwrap();
@@ -1180,7 +1181,19 @@ mod tests {
             assert_eq!(source.1.swap(0, Ordering::Relaxed), 1, "the covering frame was requested twice");
             result
         };
-        assert_eq!(pack(true), pack(false));
+        let expected = pack(false);
+        assert_eq!(pack(true), expected);
+
+        // Enter through the same accelerator method as Cx::start_yuv420.
+        // Software adapters retain the materialized conversion.
+        let before = g.packed_movie_traffic();
+        let pending = gpu.comp_frame_yuv420(&r, s.cid, Tick::ZERO, [0.3; 3], mode.output()).unwrap();
+        assert_eq!(pending.finish().unwrap(), expected);
+        assert_eq!(source.1.load(Ordering::Relaxed), 1);
+        if !g.software {
+            let samples = u64::from(width.next_multiple_of(2)) * u64::from(height.next_multiple_of(2));
+            assert_eq!(g.packed_movie_traffic().texture_reads - before.texture_reads, samples * 4);
+        }
     }
 
     #[test]
