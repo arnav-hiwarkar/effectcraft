@@ -2,7 +2,7 @@
 //!
 //! Taken from FilmCraft (<https://github.com/storytold/filmcraft>, commit ec4c71fc8c73,
 //! `crates/platform/src/videotoolbox_encode.rs`, MIT OR Apache-2.0) and reduced to what the video
-//! helper protocol asks for: planar 4:2:0 in, H.264 High or HEVC Main/Main10 out, bitrate or opt-in quality.
+//! helper protocol asks for: planar or biplanar 4:2:0 in, H.264 High or HEVC Main/Main10 out, bitrate or opt-in quality.
 //! Changed here: an encoder never has more than [`MAX_PENDING`] pictures waiting, only IDR
 //! pictures count as key frames, and there is no RGB input or constant bitrate.
 //!
@@ -10,7 +10,7 @@
 //! Frame reordering is off: compressed frames come out in presentation order. VideoToolbox encodes
 //! asynchronously; its output callback runs on its own thread, under `catch_unwind`.
 
-use crate::picture::Picture;
+use crate::picture::{Input, Picture};
 use crate::rate::{MAX_SIDE, Target, VtCodec, VtConfig, confirmed};
 use std::ffi::{c_int, c_void};
 use std::panic::AssertUnwindSafe;
@@ -330,7 +330,7 @@ impl Drop for Locked<'_> {
 
 /// Validate even a buffer returned by the prepared session's own pool.
 /// A live session checks its first allocation before acknowledging open.
-fn fill(pb: &CVImageBuffer, config: VtConfig, input: Option<&[u8]>) -> Result<(), String> {
+fn fill(pb: &CVImageBuffer, config: VtConfig, mut input: Option<Input<'_>>) -> Result<(), String> {
     if CVPixelBufferGetPixelFormatType(pb) != pixel_format(config.codec)
         || CVPixelBufferGetPlaneCount(pb) != 2
         || CVPixelBufferGetWidth(pb) != config.width as usize
@@ -351,12 +351,12 @@ fn fill(pb: &CVImageBuffer, config: VtConfig, input: Option<&[u8]>) -> Result<()
         }
         let stride = CVPixelBufferGetBytesPerRowOfPlane(pb, i);
         let len = picture.span(i, CVPixelBufferGetWidthOfPlane(pb, i), CVPixelBufferGetHeightOfPlane(pb, i), stride)?;
-        if let Some(input) = input {
+        if let Some(input) = input.as_mut() {
             // SAFETY: the freshly allocated buffer is locked for writing. CoreVideo maps
             // stride * height bytes, bounded by isize::MAX above. Only one plane is
             // borrowed at a time and the slice dies before the lock is released.
             let data = unsafe { std::slice::from_raw_parts_mut(base, len) };
-            picture.pack(i, stride, data, input)?;
+            picture.fill_plane(i, stride, data, input)?;
         }
     }
     drop(lock);
@@ -637,7 +637,7 @@ impl VtEncoder {
     }
 
     /// Submit picture number `index` and return the compressed frames that came out meanwhile.
-    pub fn encode(&mut self, index: u64, input: &[u8]) -> Result<Vec<VtPacket>, String> {
+    pub fn encode(&mut self, index: u64, input: Input<'_>) -> Result<Vec<VtPacket>, String> {
         if index != self.submitted {
             return Err(format!("expected input frame {}, got {index}", self.submitted));
         }

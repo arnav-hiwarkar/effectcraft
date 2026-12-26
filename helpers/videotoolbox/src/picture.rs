@@ -1,7 +1,14 @@
-//! Wire pictures use three tightly packed planes. CoreVideo has two planes,
-//! independently pitched, with high-aligned codes for video-range x420.
+//! Wire pictures are tight planar Y/U/V or biplanar Y/UV. CoreVideo has two
+//! independently pitched planes, with high-aligned codes for video-range x420.
 use crate::rate::{VtCodec, VtConfig};
 use serde_json::{Value, json};
+use std::io::{self, IoSliceMut, Read, Seek, SeekFrom};
+
+pub enum Input<'a> {
+    Planar(Vec<u8>),
+    /// Positioned at the first active byte. Consume Y and then UV under the buffer lock.
+    Surface(&'a mut dyn Read),
+}
 
 #[derive(Clone, Copy)]
 pub struct Picture {
@@ -28,6 +35,42 @@ impl Picture {
 
     pub fn wire_bytes(self) -> usize {
         self.row_bytes() * self.height * 3 / 2
+    }
+
+    pub fn surface_format(self) -> &'static str {
+        if self.ten_bit { "p010le" } else { "nv12" }
+    }
+
+    pub fn input<'a>(
+        self,
+        request: &Value,
+        offset: u64,
+        file: &'a mut (impl Read + Seek),
+        surface_offered: bool,
+    ) -> Result<Input<'a>, String> {
+        match request["op"].as_str() {
+            Some("encode.surface") => {
+                if !surface_offered || request["layout"] != self.surface_format() {
+                    return Err("surface layout was not negotiated for this job".into());
+                }
+                // All geometry and colour come from open. Never accept a second
+                // description of the slot or override the negotiated interpretation.
+                for key in request.as_object().ok_or("expected a surface request")?.keys() {
+                    if !matches!(key.as_str(), "op" | "job" | "frame" | "slot" | "layout") {
+                        return Err(format!("unexpected surface field {key}"));
+                    }
+                }
+                file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+                Ok(Input::Surface(file))
+            }
+            Some("encode.frame") => {
+                self.validate_planes(&request["planes"], offset)?;
+                let mut data = vec![0; self.wire_bytes()];
+                file.seek(SeekFrom::Start(offset)).and_then(|_| file.read_exact(&mut data)).map_err(|e| e.to_string())?;
+                Ok(Input::Planar(data))
+            }
+            _ => Err("expected a picture request".into()),
+        }
     }
 
     // The protocol gives sizes in samples, strides and lengths in bytes.
@@ -76,18 +119,41 @@ impl Picture {
             1 => 2,
             _ => return Err("unexpected CoreVideo plane".into()),
         };
-        if width != self.width / scale || height != self.height / scale || stride < self.row_bytes()
-            || (self.ten_bit && !stride.is_multiple_of(2))
-        {
-            return Err(format!("unexpected CoreVideo plane {index} geometry or byte stride"));
+        if width != self.width / scale || height != self.height / scale {
+            return Err(format!("unexpected CoreVideo plane {index} geometry"));
         }
-        stride.checked_mul(height).filter(|&n| n <= isize::MAX as usize).ok_or_else(|| "CoreVideo plane size overflow".into())
+        self.plane_bytes(index, stride)
+    }
+
+    fn plane_bytes(self, index: usize, stride: usize) -> Result<usize, String> {
+        if index > 1 || stride < self.row_bytes() || (self.ten_bit && !stride.is_multiple_of(2)) {
+            return Err(format!("unexpected CoreVideo plane {index} or byte stride"));
+        }
+        let rows = if index == 0 { self.height } else { self.height / 2 };
+        stride.checked_mul(rows).filter(|&n| n <= isize::MAX as usize).ok_or_else(|| "CoreVideo plane size overflow".into())
+    }
+
+    pub fn fill_plane(self, index: usize, stride: usize, dst: &mut [u8], input: &mut Input<'_>) -> Result<(), String> {
+        let reader = match input {
+            Input::Planar(data) => return self.pack(index, stride, dst, data),
+            Input::Surface(reader) => reader,
+        };
+        if self.plane_bytes(index, stride)? != dst.len() {
+            return Err("incorrect destination plane length".into());
+        }
+        let row = self.row_bytes();
+        read_rows(*reader, dst, stride, row).map_err(|e| format!("cannot read surface plane {index}: {e}"))?;
+        if self.ten_bit && dst.chunks_exact(stride).any(|line| {
+            line[..row].as_chunks::<2>().0.iter().any(|word| word[0] & 0x3f != 0)
+        }) {
+            return Err(format!("expected high-aligned P010LE samples in plane {index}"));
+        }
+        Ok(())
     }
 
     pub fn pack(self, index: usize, stride: usize, dst: &mut [u8], input: &[u8]) -> Result<(), String> {
         let row = self.row_bytes();
-        let rows = if index == 0 { self.height } else { self.height / 2 };
-        if index > 1 || stride < row || stride.checked_mul(rows) != Some(dst.len()) || input.len() != self.wire_bytes() {
+        if self.plane_bytes(index, stride)? != dst.len() || input.len() != self.wire_bytes() {
             return Err("incorrect source or destination plane length".into());
         }
         let (y, uv) = input.split_at(row * self.height);
@@ -120,6 +186,30 @@ impl Picture {
     }
 }
 
+/// The two active extents together consume exactly wire_bytes(). For padded
+/// planes, batch disjoint row prefixes without staging or reading into padding.
+fn read_rows(reader: &mut dyn Read, dst: &mut [u8], stride: usize, row: usize) -> io::Result<()> {
+    if stride == row {
+        return reader.read_exact(dst);
+    }
+    const BATCH: usize = 64;
+    let mut slices = Vec::with_capacity(BATCH);
+    for batch in dst.chunks_mut(stride.saturating_mul(BATCH)) {
+        slices.clear();
+        slices.extend(batch.chunks_exact_mut(stride).map(|line| IoSliceMut::new(&mut line[..row])));
+        let mut rest = slices.as_mut_slice();
+        while !rest.is_empty() {
+            match reader.read_vectored(rest) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => IoSliceMut::advance_slices(&mut rest, n),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
+}
+
 fn p010(sample: [u8; 2]) -> Result<[u8; 2], String> {
     let code = u16::from_le_bytes(sample);
     if code > 1023 {
@@ -131,8 +221,113 @@ fn p010(sample: [u8; 2]) -> Result<[u8; 2], String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     const TEN: Picture = Picture { width: 4, height: 4, ten_bit: true };
+
+    #[test]
+    fn alternating_surface_and_planar_slots_produce_the_same_pitched_planes() {
+        for ten_bit in [false, true] {
+            let picture = Picture { ten_bit, ..TEN };
+            let row = picture.row_bytes();
+            let codes = |samples: &[u16], surface: bool| -> Vec<u8> {
+                if ten_bit {
+                    let shift = if surface { 6 } else { 0 };
+                    samples.iter().flat_map(|&sample| (sample << shift).to_le_bytes()).collect()
+                } else {
+                    samples.iter().map(|&sample| sample as u8).collect()
+                }
+            };
+            let y = [0, 1, 2, 3, 63, 64, 65, 66, 129, 130, 131, 132, 232, 233, 234, 235];
+            let mut planar = codes(&y, false);
+            planar.extend(codes(&[17, 18, 19, 20, 220, 221, 222, 223], false));
+            let mut surface = codes(&y, true);
+            surface.extend(codes(&[17, 220, 18, 221, 19, 222, 20, 223], true));
+            let frame = json!({"op":"encode.frame", "job":1, "frame":1, "slot":0, "planes":[
+                {"offset":64, "size":[4,4], "stride":row, "len":4*row},
+                {"offset":64+4*row, "size":[2,2], "stride":row/2, "len":row},
+                {"offset":64+5*row, "size":[2,2], "stride":row/2, "len":row}
+            ]});
+            let mut request = json!({"op":"encode.surface", "job":1, "frame":0, "slot":0,
+                "layout": if ten_bit { "p010le" } else { "nv12" }});
+            let mut file = Cursor::new(vec![0x7b; 64 + picture.wire_bytes() + 16]);
+            for i in 0..3 {
+                request["frame"] = json!(i);
+                let (message, data) = if i == 1 { (&frame, &planar) } else { (&request, &surface) };
+                file.get_mut()[64..64 + data.len()].copy_from_slice(data);
+                let mut input = picture.input(message, 64, &mut file, true).unwrap();
+                for (index, stride) in [(0, row + 2), (1, row + 6)] {
+                    let mut actual = vec![0xa5; picture.plane_bytes(index, stride).unwrap()];
+                    let mut expected = actual.clone();
+                    picture.pack(index, stride, &mut expected, &planar).unwrap();
+                    picture.fill_plane(index, stride, &mut actual, &mut input).unwrap();
+                    assert_eq!(actual, expected);
+                }
+                assert_eq!(file.position(), 64 + picture.wire_bytes() as u64);
+            }
+        }
+    }
+
+    #[test]
+    fn surface_cannot_override_negotiation_or_supply_plane_descriptors() {
+        let mut file = Cursor::new(vec![0; TEN.wire_bytes()]);
+        let request = json!({"op":"encode.surface", "job":1, "frame":0, "slot":0, "layout":"p010le"});
+        let eight = Picture { ten_bit: false, ..TEN };
+        assert!(TEN.input(&request, 8, &mut file, false).is_err());
+        assert!(eight.input(&request, 8, &mut file, true).is_err());
+        for (key, value) in [
+            ("layout", json!("nv12")), ("layout", Value::Null), ("planes", Value::Null),
+            ("stride", json!(8)), ("colour", json!({"range":"full"})),
+        ] {
+            let mut bad = request.clone();
+            bad[key] = value;
+            assert!(TEN.input(&bad, 8, &mut file, true).is_err());
+        }
+        assert_eq!(file.position(), 0);
+    }
+
+    #[test]
+    fn tight_p010_rejects_low_bits_in_y_u_or_v_and_short_inputs() {
+        for index in 0..2 {
+            let len = TEN.plane_bytes(index, 8).unwrap();
+            let mut dst = vec![0; len];
+            let mut data = [0xc0, 0xff].repeat(len / 2);
+            TEN.fill_plane(index, 8, &mut dst, &mut Input::Surface(&mut data.as_slice())).unwrap();
+            assert_eq!(dst, data);
+            for at in [len - 4, len - 2] {
+                for bit in 0..6 {
+                    data[at] |= 1 << bit;
+                    assert!(TEN.fill_plane(index, 8, &mut dst, &mut Input::Surface(&mut data.as_slice())).is_err());
+                    data[at] &= 0xc0;
+                }
+            }
+            assert!(TEN.fill_plane(index, 8, &mut dst, &mut Input::Surface(&mut &data[1..])).is_err());
+        }
+    }
+
+    #[test]
+    fn padded_reads_resume_within_a_row_and_across_batches() {
+        struct Fragments<'a>(&'a [u8]);
+        impl Read for Fragments<'_> {
+            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                let n = dst.len().min(3);
+                self.0.read(&mut dst[..n])
+            }
+        }
+        let picture = Picture { width: 4, height: 134, ten_bit: false };
+        let data: Vec<_> = (0..picture.wire_bytes()).map(|i| i as u8).collect();
+        let mut src = Fragments(&data);
+        let mut dst = vec![0xa5; picture.height * 7];
+        picture.fill_plane(0, 7, &mut dst, &mut Input::Surface(&mut src)).unwrap();
+        for (row, expected) in dst.chunks_exact(7).zip(data.chunks_exact(4)) {
+            assert_eq!(&row[..4], expected);
+            assert_eq!(&row[4..], &[0xa5; 3]);
+        }
+        assert_eq!(src.0, &data[picture.height * 4..]);
+        let mut short = &src.0[1..];
+        let mut uv = vec![0xa5; picture.height / 2 * 5];
+        assert!(picture.fill_plane(1, 5, &mut uv, &mut Input::Surface(&mut short)).is_err());
+    }
 
     #[test]
     fn p010_preserves_low_bits_chroma_order_and_independent_row_padding() {
