@@ -807,9 +807,8 @@ async fn gif_export(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_
     let mut i = 0;
     while i < st.total {
         let end = (i + batch).min(st.total);
-        let frames: Vec<std::result::Result<PreparedFrame, craft_gif::write::Error>> = job
-            .frames(comp, (i..end).collect(), |_, img| craft_gif::write::prepare_frame(w, h, job.pixels_with(&img, comp, job.output.channels, w, h, false), 10))
-            .await;
+        let frames: Vec<std::result::Result<PreparedFrame, craft_gif::write::Error>> =
+            job.packed_frames(comp, (i..end).collect(), (job.output.channels, w, h), |_, pixels| craft_gif::write::prepare_frame(w, h, pixels, 10)).await;
         let t = Instant::now();
         let wrote = frames.into_iter().try_for_each(|frame| {
             clock += cs_per_frame;

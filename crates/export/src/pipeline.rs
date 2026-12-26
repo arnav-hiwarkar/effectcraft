@@ -795,9 +795,22 @@ impl<'a> Cx<'a> {
     ) -> Vec<T> {
         use crate::StillFrame;
         let (w, h) = output.size;
-        let channels = crate::pixel_channels(output);
-        if let Some(channels) = channels
-            && self.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu)
+        match crate::pixel_channels(output) {
+            Some(channels) => self.packed_frames(comp, ks, (channels, w, h), |k, px| encode(k, StillFrame::Packed(px))).await,
+            None => self.frames(comp, ks, |k, img| encode(k, StillFrame::Float(img))).await,
+        }
+    }
+
+    /// Prepare bytes on the render worker so the batch needs to hold only
+    /// the encoder's result (for GIF, one palette index per pixel).
+    pub(super) async fn packed_frames<T: Send>(
+        &self,
+        comp: &Comp,
+        ks: Vec<u64>,
+        (channels, w, h): (Channels, u32, u32),
+        encode: impl Fn(u64, Vec<u8>) -> T + Sync + Send,
+    ) -> Vec<T> {
+        if self.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu)
             && self.frame_times.is_none()
             && self.project.settings.bit_depth == BitDepth::Bpc8
             && self.direct_size(comp, (w, h))
@@ -811,18 +824,12 @@ impl<'a> Cx<'a> {
                 let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
                 self.renderer_on(on).comp_frame_cpu_packed(self.job.comp, at, self.pack(comp, channels))
             };
-            let frames = self.render_frames(ks, render, |k, px| encode(k, StillFrame::Packed(px)));
+            let frames = self.render_frames(ks, render, encode);
             self.phases.add(Stage::Render, t);
             return frames;
         }
-        self.frames(comp, ks, |k, img| {
-            let frame = match channels {
-                Some(c) => StillFrame::Packed(self.pixels(&img, comp, c, w, h)),
-                None => StillFrame::Float(img),
-            };
-            encode(k, frame)
-        })
-        .await
+        let dither = self.job.output.format != OutputFormat::Gif && self.project.settings.bit_depth != BitDepth::Bpc8;
+        self.frames(comp, ks, |k, img| encode(k, self.pixels_with(&img, comp, channels, w, h, dither))).await
     }
 
     /// Whether [`Cx::shared`] may draw frames in part.
@@ -2651,6 +2658,40 @@ mod tests {
                 let [StillFrame::Packed(px)] = frames.as_slice() else { panic!("missing still") };
                 assert_eq!(px, &cx.pixels(&img, comp, channels, w, h));
             }
+        }
+    }
+
+    #[test]
+    fn gif_palette_input_stays_undithered_at_every_depth() {
+        use effectcraft_color::Label;
+        use effectcraft_project::ItemKind;
+        use effectcraft_time::FrameRate;
+
+        for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+            let mut p = Project::default();
+            p.settings.bit_depth = depth;
+            let mut comp = Comp::new(35, 23, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+            comp.background = [0.3, 0.5, 0.7];
+            let cid = p.add_item("Comp", Label::Red, None, ItemKind::Comp(comp.into()));
+            let job = Job {
+                project: &p,
+                footage: &effectcraft_render::NoFootage,
+                expr: None,
+                accel: None,
+                comp: cid,
+                settings: &crate::RenderSettings::default(),
+                output: &OutputModule::for_format(OutputFormat::Gif),
+                path: "frame.gif",
+                sink: None,
+                nested_switches: true,
+                options: Default::default(),
+            };
+            let cx = Cx::new(&job);
+            let comp = cx.comp().unwrap();
+            let frames = effectcraft_render::passes::block_on(cx.packed_frames(comp, vec![0], (Channels::Rgb, 35, 23), |_, px| px));
+            let image = cx.frame(comp, 0);
+            assert_eq!(frames[0], image.to_rgba8_over(comp.background));
+            assert_ne!(frames[0], image.to_rgba8_over_dithered(comp.background));
         }
     }
 
