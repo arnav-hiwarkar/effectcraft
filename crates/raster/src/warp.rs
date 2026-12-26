@@ -115,6 +115,14 @@ pub struct WarpSource<'a> {
     reduced: Vec<(Image, Option<ClearTiles>)>,
 }
 
+// Stepped animation can visit the same pose many times within a shutter.
+// Never group across another pose or approximate a subpixel transform.
+fn shutter_runs(matrices: &[Mat3]) -> impl Iterator<Item = (&Mat3, usize)> {
+    matrices
+        .chunk_by(|a, b| a.0.iter().flatten().zip(b.0.iter().flatten()).all(|(x, y)| x.to_bits() == y.to_bits()))
+        .map(|run| (&run[0], run.len()))
+}
+
 impl<'a> WarpSource<'a> {
     pub fn new(src: &'a Image) -> Self {
         Self { src, clear: None, reduced: Vec::new() }
@@ -148,7 +156,7 @@ impl<'a> WarpSource<'a> {
         let mut samples = Vec::with_capacity(matrices.len());
         let mut bounds = [0; 4];
         let affine = |m: &Mat3| m.is_affine() && m.0.iter().flatten().all(|x| x.is_finite());
-        for m in matrices {
+        for (m, count) in shutter_runs(matrices) {
             if !affine(m) {
                 return false;
             }
@@ -167,7 +175,7 @@ impl<'a> WarpSource<'a> {
                 tiles.get_or_insert_with(|| ClearTiles::new(img));
             }
             bounds = union(bounds, [at.cols.start, at.y.start, at.cols.end, at.y.end]);
-            samples.push((at, inv, depth, skip_clear));
+            samples.push((at, inv, depth, skip_clear, count));
         }
         let [left, top, right, bottom] = bounds;
         if samples.is_empty() {
@@ -175,7 +183,7 @@ impl<'a> WarpSource<'a> {
         }
         // All mip levels are stable now. Preserve each warp's sampling origin
         // and the original matrix order, including the weight of absent samples.
-        let rows: Vec<_> = samples.iter().map(|(at, inv, depth, skip_clear)| {
+        let rows: Vec<_> = samples.iter().map(|(at, inv, depth, skip_clear, count)| {
             let (img, tiles) = if *depth == 0 {
                 (self.src, &self.clear)
             } else {
@@ -193,10 +201,9 @@ impl<'a> WarpSource<'a> {
                 x1: at.x.end,
                 cols: at.cols.clone(),
             };
-            (at.y.clone(), row)
+            (at.y.clone(), row, *count)
         }).collect();
         let k = 1.0 / matrices.len() as f32;
-        let add = Each(|d: Px, s: Px, _: u32, _: u32| [d[0] + s[0] * k, d[1] + s[1] * k, d[2] + s[2] * k, d[3] + s[3] * k]);
         let stride = dst.width as usize;
         let band = (bottom - top).div_ceil(rayon::current_num_threads().saturating_mul(4));
         dst.data[top * stride..bottom * stride].par_chunks_mut(stride).enumerate().with_min_len(band).for_each_init(
@@ -204,9 +211,9 @@ impl<'a> WarpSource<'a> {
             |scratch, (i, dst)| {
                 let y = top + i;
                 scratch.fill([0.0; 4]);
-                for (range, row) in &rows {
+                for (range, row, count) in &rows {
                     if range.contains(&y) {
-                        row.draw(y, scratch, left, &add);
+                        row.draw(y, scratch, left, &ShutterSum { weight: k, count: *count });
                     }
                 }
                 Image::blend_span(&mut dst[left..right], scratch, (left, y), opts.mode, opts.opacity, opts.seed);
@@ -224,7 +231,7 @@ impl<'a> WarpSource<'a> {
         }
         let mut bounds = [0; 4];
         let mut samples = Vec::with_capacity(matrices.len());
-        for m in matrices {
+        for (m, count) in shutter_runs(matrices) {
             if !m.is_affine() || !m.0.iter().flatten().all(|v| v.is_finite()) {
                 return None;
             }
@@ -234,7 +241,7 @@ impl<'a> WarpSource<'a> {
                 && !at.y.is_empty()
             {
                 bounds = union(bounds, [at.cols.start, at.y.start, at.cols.end, at.y.end]);
-                samples.push((m, inv, at));
+                samples.push((m, inv, at, count));
             }
         }
         let [left, top, right, bottom] = bounds;
@@ -248,7 +255,7 @@ impl<'a> WarpSource<'a> {
         }
         let mut dst = Image::new(w as u32, h as u32);
         let k = 1.0 / matrices.len() as f32;
-        for (m, mut inv, Landing { x, y, cols }) in samples {
+        for (m, mut inv, Landing { x, y, cols }, count) in samples {
             let (img, tiles) = self.level(m, &mut inv);
             if !inv.is_affine() {
                 return None;
@@ -258,8 +265,7 @@ impl<'a> WarpSource<'a> {
             if matrices.len() == 1 {
                 affine_rows_at(&mut dst, (left, top), img, tiles, &inv, rows, &Over);
             } else {
-                let add = Each(|d: Px, s: Px, _: u32, _: u32| [d[0] + s[0] * k, d[1] + s[1] * k, d[2] + s[2] * k, d[3] + s[3] * k]);
-                affine_rows_at(&mut dst, (left, top), img, tiles, &inv, rows, &add);
+                affine_rows_at(&mut dst, (left, top), img, tiles, &inv, rows, &ShutterSum { weight: k, count });
             }
         }
         Some((dst, left as u32, top as u32))
@@ -530,6 +536,35 @@ impl<F: Fn(Px, Px, u32, u32) -> Px + Sync> Mix for Each<F> {
     fn run<D: Dot>(&self, row: &mut [D], src: &[Px], (x, y): (usize, usize), opacity: f32, levels: Option<(f32, f32)>) {
         for (i, (d, s)) in row.iter_mut().zip(src).enumerate().filter(|(_, (_, s))| !is_clear(s)) {
             *d = D::of((self.0)(d.px(), faded(*s, opacity), (x + i) as u32, y as u32), levels);
+        }
+    }
+}
+
+// Sample a run once, but keep the original number of rounded additions.
+// Multiplying the weight by count changes floating point results.
+struct ShutterSum {
+    weight: f32,
+    count: usize,
+}
+
+impl Mix for ShutterSum {
+    #[inline(always)]
+    fn run<D: Dot>(&self, row: &mut [D], src: &[Px], at: (usize, usize), opacity: f32, levels: Option<(f32, f32)>) {
+        let k = self.weight;
+        if self.count == 1 {
+            let add = Each(|d: Px, s: Px, _: u32, _: u32| [d[0] + s[0] * k, d[1] + s[1] * k, d[2] + s[2] * k, d[3] + s[3] * k]);
+            add.run(row, src, at, opacity, levels);
+        } else {
+            let add = Each(|mut d: Px, s: Px, _: u32, _: u32| {
+                let delta = s.map(|v| v * k);
+                for _ in 0..self.count {
+                    for i in 0..4 {
+                        d[i] += delta[i];
+                    }
+                }
+                d
+            });
+            add.run(row, src, at, opacity, levels);
         }
     }
 }
@@ -963,6 +998,66 @@ pub fn draw_byte_pair_on<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, fill: [
         }
     }
     cells
+}
+
+/// Enclose all pixels that differ from `fill` in two equal length rows.
+/// Stop at the first occupied block on each side. Every skipped block
+/// must match on both rows, including a short tail.
+pub fn byte_pair_content(pair: &[[u8; 4]], fill: [u8; 4]) -> std::ops::Range<usize> {
+    const RUN: usize = 16;
+    let width = pair.len() / 2;
+    let (a, b) = pair.split_at(width);
+    let blank = [fill; RUN];
+    let mut changed = a.chunks(RUN).zip(b.chunks(RUN)).enumerate().filter_map(|(i, (top, bottom))| {
+        let x = i * RUN;
+        let bg = &blank[..top.len()];
+        (top != bg || bottom != bg).then_some(x)
+    });
+    let Some(first) = changed.next() else { return 0..0 };
+    let last = changed.next_back().unwrap_or(first);
+    first..(last + RUN).min(width)
+}
+
+/// Like [`draw_byte_pair_over`], but leave uniform margins in the destination's
+/// precomputed fill. Compare the unmodified base before copying or packing.
+/// All landing intervals and the two source rows refer to the same even width.
+pub fn draw_sparse_byte_pair_over<S: AsRef<Image>>(
+    warps: &[Warp<S>],
+    top: usize,
+    base: &[[u8; 4]],
+    fill: [u8; 4],
+    scratch: &mut Vec<[u8; 4]>,
+) -> std::ops::Range<usize> {
+    scratch.clear();
+    let width = base.len() / 2;
+    if width == 0 || !base.len().is_multiple_of(4) {
+        return 0..0;
+    }
+    let changed = byte_pair_content(base, fill);
+    if changed.is_empty() {
+        return draw_byte_pair_on(warps, top, fill, scratch);
+    }
+    // Don't split short pairs or walk the stack twice for small margins.
+    // Four omitted blocks save at least 512 bytes of scratch writes.
+    if width - changed.len() < 64 {
+        scratch.extend_from_slice(base);
+        draw_byte_pair_over(warps, top, scratch);
+        return 0..width;
+    }
+    let active = warps.iter().filter(|warp| warp.y.start < top.saturating_add(2) && top < warp.y.end);
+    let cols = active.clone().fold(changed, |a, warp| a.start.min(warp.cols.start)..a.end.max(warp.cols.end));
+    let cols = (cols.start & !1)..cols.end.next_multiple_of(2).min(width);
+    if cols.len() == width {
+        scratch.extend_from_slice(base);
+    } else {
+        let (a, b) = base.split_at(width);
+        scratch.extend_from_slice(&a[cols.clone()]);
+        scratch.extend_from_slice(&b[cols.clone()]);
+    }
+    for warp in active {
+        warp.band(top, cols.start, scratch, cols.len());
+    }
+    cols
 }
 
 /// Composite deferred byte warps onto two already populated rows, starting
@@ -1483,6 +1578,28 @@ mod tests {
         let base = [37, 61, 80, 119];
         let mut over = vec![base; 160 * 32];
         draw_warps_bytes(&mut over, 160, &layers, None);
+        // The raw interior alternately encloses the warps or lies inside
+        // them. Reconstruct in reverse to catch stale scratch on a narrower pair.
+        let mut prior = vec![base; 160 * 32];
+        for (i, row) in prior.chunks_exact_mut(160).enumerate() {
+            let x = [36, 116, 64, 67][i % 4];
+            row[x][0] += 1;
+        }
+        let mut expected = prior.clone();
+        draw_warps_bytes(&mut expected, 160, &layers, None);
+        let mut compact = Vec::new();
+        for (pair, (pixels, expected)) in prior.chunks_exact(320).zip(expected.chunks_exact(320)).enumerate().rev() {
+            let cols = draw_sparse_byte_pair_over(&layers, pair * 2, pixels, base, &mut compact);
+            assert_eq!(compact.len(), 2 * cols.len());
+            assert!(cols.len() < 160);
+            let mut restored = [base; 320];
+            if !cols.is_empty() {
+                for (row, src) in restored.chunks_exact_mut(160).zip(compact.chunks_exact(cols.len())) {
+                    row[cols.clone()].copy_from_slice(src);
+                }
+            }
+            assert_eq!(restored.as_slice(), expected);
+        }
         for (y, row) in over.chunks_exact(160).enumerate() {
             for cols in [0..10, 53..79, 77..82, 86..131, 139..160] {
                 let mut span = vec![base; cols.len()];
@@ -1684,6 +1801,37 @@ mod tests {
                     assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
                         "{mode:?} {sampling:?} {w}x{h}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn stepped_shutters_preserve_weight_rounding_misses_and_revisited_poses() {
+        let src = test_image(19, 17, 47);
+        let a = Mat3::translate(vec2(21.5, 5.5));
+        let b = Mat3::translate(vec2(53.75, 12.25)) * Mat3::scale(vec2(0.3, 0.3));
+        let miss = Mat3::translate(vec2(-100.0, -100.0));
+        let near = Mat3::translate(vec2(21.5 + 1e-10, 5.5));
+        let mut poses = vec![a; 10];
+        poses.extend([b; 10]);
+        for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
+            let mut extended = poses.clone();
+            extended.extend([miss, miss, a, near, a, a]);
+            for matrices in [&poses, &extended] {
+                let mut reference = Image::new(121, 65);
+                for m in matrices {
+                    accumulate_warp(&mut reference, &src, m, sampling, 1.0 / matrices.len() as f32);
+                }
+                let opts = WarpOpts { sampling, ..Default::default() };
+                let mut source = WarpSource::new(&src);
+                let (crop, x, y) = source.isolated((121, 65), matrices, &opts).unwrap();
+                let expanded = crop.crop(-i64::from(x), -i64::from(y), 121, 65);
+                assert!(reference.data.iter().zip(&expanded.data).all(|(p, q)| p.map(f32::to_bits) == q.map(f32::to_bits)));
+                let mut expected = test_image(121, 65, 9);
+                let mut actual = expected.clone();
+                expected.blend_from(&reference, opts.mode, opts.opacity, opts.seed);
+                assert!(source.blend_shutter(&mut actual, matrices, &opts));
+                assert!(actual.data.iter().zip(&expected.data).all(|(p, q)| p.map(f32::to_bits) == q.map(f32::to_bits)));
             }
         }
     }

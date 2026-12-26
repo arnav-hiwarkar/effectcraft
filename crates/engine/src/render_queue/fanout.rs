@@ -5,7 +5,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 
-use effectcraft_project::render_queue::{Channels, OutputFormat, OutputModule, RenderLog, WebmVideoCodec};
+use effectcraft_project::render_queue::{Channels, OutputFormat, OutputModule, RateControlMode, RenderLog, ResizeQuality, WebmVideoCodec};
 use effectcraft_project::{FootageKind, GroupKind, ItemId, ItemKind, LayerSource, Node, Project};
 use effectcraft_render::disk_cache::{DiskCache, disk_reserve};
 
@@ -77,7 +77,13 @@ impl Stages {
             return None;
         }
         let followers = companions(remaining);
-        if followers.first()?.item.output.format == OutputFormat::Av1 {
+        let next = followers.first()?;
+        // MP4 packets never include the WebM reconstruction. All compatible
+        // cross-container followers must have the same video settings.
+        if job.item.output.format == OutputFormat::Av1 && needs_reconstruction(job.project, next) {
+            return None;
+        }
+        if next.item.output.format == OutputFormat::Av1 {
             // Only the leader renders. Never block on deferred GPU readback
             // or bypass quota-based routing for an independent destination.
             if effectcraft_render::passes::is_deferred(job.accel) || (job.storage.is_some() && job.item.settings.storage_overflow) {
@@ -92,6 +98,27 @@ impl Stages {
             leader
         }))
     }
+}
+
+fn needs_reconstruction(project: &Project, planned: &PlannedOutput) -> bool {
+    let item = &planned.item;
+    let output = &item.output;
+    if output.format != OutputFormat::WebM
+        || output.webm_codec != WebmVideoCodec::Av1
+        || output.codec.rate_control != RateControlMode::Bitrate
+        || output.channels != Channels::Rgb
+        || !output.resize.enabled
+        || output.resize.quality != ResizeQuality::High
+        || !super::superres_ladder()
+    {
+        return false;
+    }
+    let Some(comp) = project.comp(item.comp) else { return true };
+    let mut source = output.clone();
+    source.resize.enabled = false;
+    let (sw, sh) = source.output_size(comp, &item.settings);
+    let (w, h) = output.output_size(comp, &item.settings);
+    w > sw || h > sh
 }
 
 fn compatible_format(leader: &OutputModule, next: &OutputModule) -> bool {
@@ -259,7 +286,9 @@ impl History {
             OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::WebM | OutputFormat::ProRes => 1,
             _ => return None,
         };
-        if !(2..=65_536 / packets).contains(&frames) || !generated_video(project, item.comp) {
+        // A temporary packet cache would disqualify this job from the image
+        // path and change its pixels when another equal rate follows it.
+        if !(2..=65_536 / packets).contains(&frames) || needs_reconstruction(project, leader) || !generated_video(project, item.comp) {
             return None;
         }
         let size = output.output_size(comp, &item.settings);

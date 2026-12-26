@@ -5,6 +5,7 @@
 //! separate planes (see [`per_char_planes`]).
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use effectcraft_color::BlendMode;
 use effectcraft_effects::Buf;
@@ -19,6 +20,7 @@ use effectcraft_text::{CharGlyph, TextLayout, char_glyph_style, layout_doc};
 
 use crate::eval::EvalCtx;
 
+mod coverage;
 mod placement;
 use placement::Placed;
 pub use placement::TextPlacement;
@@ -1182,8 +1184,20 @@ fn path_join(j: effectcraft_keyframe::LineJoin) -> effectcraft_path::Join {
 /// One paint pass of a glyph: fill (false) or stroke (true).
 type Pass = (usize, bool);
 
+/// One isolated character uses the same relative order as its passes in the full run.
+/// Avoid constructing every other character's passes for each plane.
+fn character_passes(geom: &TextGeom, i: usize) -> [Option<Pass>; 2] {
+    let fill = geom.glyphs[i].apply_fill.then_some((i, false));
+    let stroke = (geom.glyphs[i].stroke_width > 0.0).then_some((i, true));
+    match geom.fill_stroke {
+        1 => [stroke, fill],
+        2 => [fill, stroke],
+        _ if geom.doc.stroke_over_fill => [fill, stroke],
+        _ => [stroke, fill],
+    }
+}
+
 fn passes(geom: &TextGeom) -> Vec<Pass> {
-    let doc = &geom.doc;
     let n = geom.glyphs.len();
     let fill_on = |i: usize| geom.glyphs[i].apply_fill;
     let has_stroke = |i: usize| geom.glyphs[i].stroke_width > 0.0;
@@ -1199,15 +1213,7 @@ fn passes(geom: &TextGeom) -> Vec<Pass> {
         }
         _ => {
             for i in 0..n {
-                let f = fill_on(i).then_some((i, false));
-                let s = has_stroke(i).then_some((i, true));
-                if doc.stroke_over_fill {
-                    v.extend(f);
-                    v.extend(s);
-                } else {
-                    v.extend(s);
-                    v.extend(f);
-                }
+                v.extend(character_passes(geom, i).into_iter().flatten());
             }
         }
     }
@@ -1229,41 +1235,34 @@ fn grown_coverage(paths: &[BezPath], mm: &Mat3, w: u32, h: u32, d: f64) -> Mask 
     cov
 }
 
-/// Rasterize one pass of a glyph — or of a run of glyphs painted alike, as one outline — (paths
-/// mapped into target pixels by `m`) into a premultiplied patch over the target rect, blurred
-/// when the character has Blur. `bold` is the glyph's Faux Bold in the paths' space.
-fn raster_pass(g: &PlacedGlyph, stroke: bool, paths: &[BezPath], m: &Mat3, rect: [i64; 4], blur_px: [f64; 2], bold: f64) -> Image {
-    let (w, h) = ((rect[2] - rect[0]) as u32, (rect[3] - rect[1]) as u32);
-    let mm = Mat3::translate(vec2(-rect[0] as f64, -rect[1] as f64)) * *m;
-    let cov = if stroke && bold > 0.0 {
-        // The stroke of the bold outline: the band between it grown and shrunk by half the width.
-        let half = g.stroke_width / 2.0;
-        let mut outer = grown_coverage(paths, &mm, w, h, bold + half);
-        let inner = grown_coverage(paths, &mm, w, h, bold - half);
-        for (o, i) in outer.data.iter_mut().zip(&inner.data) {
-            *o = o.min(1.0 - i);
-        }
-        outer
-    } else if stroke {
-        let st = StrokeStyle { width: g.stroke_width, join: g.join, ..Default::default() };
-        effectcraft_path::stroke_coverage(paths, &st, &mm, w, h)
-    } else {
-        grown_coverage(paths, &mm, w, h, bold)
-    };
-    let col = if stroke { g.stroke } else { g.fill };
-    let op = (g.xf.opacity / 100.0).clamp(0.0, 1.0) as f32;
-    let a = col[3] * op;
-    let mut img = Image::new(w, h);
-    for (px, c) in img.data.iter_mut().zip(&cov.data) {
+/// Repaint a cached mask with this frame's ink. Only blur needs a separate RGBA patch.
+/// The caller has already intersected the patch rectangle with the destination.
+fn paint_pass(dst: &mut Image, at: [i64; 2], mode: BlendMode, cov: &Mask, col: [f32; 4], opacity: f64, blur_px: [f64; 2]) {
+    let a = col[3] * (opacity / 100.0).clamp(0.0, 1.0) as f32;
+    let tint = |c: f32| {
         let k = c * a;
-        if k > 0.0 {
-            *px = [col[0] * k, col[1] * k, col[2] * k, k];
+        (k > 0.0).then(|| [col[0] * k, col[1] * k, col[2] * k, k])
+    };
+    if blur_px[0] > 0.05 || blur_px[1] > 0.05 {
+        let mut img = Image::new(cov.width, cov.height);
+        for (px, &c) in img.data.iter_mut().zip(&cov.data) {
+            if let Some(s) = tint(c) {
+                *px = s;
+            }
+        }
+        let blurred = effectcraft_raster::gaussian_blur(&img, blur_px[0] / 2.0, blur_px[1] / 2.0, false);
+        blit(dst, &blurred, at, mode);
+        return;
+    }
+    let width = cov.width as usize;
+    for (y, row) in cov.data.chunks_exact(width).enumerate() {
+        let start = (at[1] as usize + y) * dst.width as usize + at[0] as usize;
+        for (d, &c) in dst.data[start..start + width].iter_mut().zip(row) {
+            if let Some(s) = tint(c) {
+                *d = effectcraft_color::blend_pixel(mode, *d, s, 0.5);
+            }
         }
     }
-    if blur_px[0] > 0.05 || blur_px[1] > 0.05 {
-        img = effectcraft_raster::gaussian_blur(&img, blur_px[0] / 2.0, blur_px[1] / 2.0, false);
-    }
-    img
 }
 
 fn blit(dst: &mut Image, src: &Image, at: [i64; 2], mode: BlendMode) {
@@ -1324,10 +1323,10 @@ fn runs(geom: &TextGeom) -> Vec<(Vec<usize>, bool)> {
 }
 
 /// Draw glyphs (paths mapped by `to_px` from layer space into `img`).
-fn draw_glyphs(geom: &TextGeom, img: &mut Image, to_px: &Mat3, s: f64, only: Option<usize>) {
+fn draw_glyphs(geom: &TextGeom, img: &mut Image, to_px: &Mat3, s: f64, only: Option<usize>, cache: Option<&crate::LayerCache>) {
     let (w, h) = (img.width as i64, img.height as i64);
     let runs = match only {
-        Some(o) => passes(geom).into_iter().filter(|(gi, _)| *gi == o && geom.glyphs[*gi].xf.opacity > 0.0).map(|(gi, st)| (vec![gi], st)).collect(),
+        Some(o) => character_passes(geom, o).into_iter().flatten().map(|(gi, st)| (vec![gi], st)).collect(),
         None => runs(geom),
     };
     for (run, stroke) in runs {
@@ -1359,8 +1358,17 @@ fn draw_glyphs(geom: &TextGeom, img: &mut Image, to_px: &Mat3, s: f64, only: Opt
         if rect[2] <= rect[0] || rect[3] <= rect[1] {
             continue;
         }
-        let patch = raster_pass(g, stroke, &paths, &m, rect, blur, bold);
-        blit(img, &patch, [rect[0], rect[1]], if only.is_some() { BlendMode::Normal } else { geom.blend });
+        let raster = coverage::Raster {
+            paths: &paths,
+            matrix: Mat3::translate(vec2(-rect[0] as f64, -rect[1] as f64)) * m,
+            size: [(rect[2] - rect[0]) as u32, (rect[3] - rect[1]) as u32],
+            bold,
+            stroke: stroke.then_some((g.stroke_width, g.join)),
+        };
+        let mask = raster.mask(cache);
+        let mode = if only.is_some() { BlendMode::Normal } else { geom.blend };
+        let col = if stroke { g.stroke } else { g.fill };
+        paint_pass(img, [rect[0], rect[1]], mode, &mask, col, g.xf.opacity, blur);
     }
 }
 
@@ -1404,7 +1412,11 @@ pub fn render(ctx: &EvalCtx, layer: &Layer, s: f64) -> Buf {
 /// [`render`], only the part of the layer inside `clip` (layer space; the part the output shows,
 /// see `Renderer::raster_clip`).
 pub fn render_in(ctx: &EvalCtx, layer: &Layer, s: f64, clip: Option<kurbo::Rect>) -> Buf {
-    prepare_in(ctx, layer, s, clip).render()
+    render_cached(ctx, layer, s, clip, None)
+}
+
+pub(crate) fn render_cached(ctx: &EvalCtx, layer: &Layer, s: f64, clip: Option<kurbo::Rect>, cache: Option<&crate::LayerCache>) -> Buf {
+    prepare_in(ctx, layer, s, clip).render(cache)
 }
 
 pub(crate) fn prepare_in(ctx: &EvalCtx, layer: &Layer, s: f64, clip: Option<kurbo::Rect>) -> crate::layers::content::Plan<TextGeom> {
@@ -1427,10 +1439,10 @@ pub(crate) fn prepare_in(ctx: &EvalCtx, layer: &Layer, s: f64, clip: Option<kurb
 }
 
 impl crate::layers::content::Artwork for TextGeom {
-    fn paint(self, [w, h]: [u32; 2], offset: [f64; 2], s: f64) -> Image {
+    fn paint(self, [w, h]: [u32; 2], offset: [f64; 2], s: f64, cache: Option<&crate::LayerCache>) -> Image {
         let mut img = Image::new(w, h);
         let base = Mat3::translate(vec2(offset[0], offset[1])) * Mat3::scale(vec2(s, s));
-        draw_glyphs(&self, &mut img, &base, s, None);
+        draw_glyphs(&self, &mut img, &base, s, None, cache);
         img
     }
 
@@ -1451,6 +1463,10 @@ impl crate::layers::content::Artwork for TextGeom {
 /// Per-character 3D: each character as its own plane — (buffer in character space, character
 /// space → layer space matrix).
 pub fn per_char_planes(ctx: &EvalCtx, layer: &Layer, s: f64) -> Vec<(Buf, Mat4)> {
+    cached_planes(ctx, layer, s, None).into_iter().map(|(buf, m)| (Arc::unwrap_or_clone(buf), m)).collect()
+}
+
+pub(crate) fn cached_planes(ctx: &EvalCtx, layer: &Layer, s: f64, cache: Option<&crate::LayerCache>) -> Vec<(Arc<Buf>, Mat4)> {
     let Some(geom) = text_geom(ctx, layer) else { return vec![] };
     let mut out = Vec::with_capacity(geom.glyphs.len());
     for (gi, g) in geom.glyphs.iter().enumerate() {
@@ -1463,10 +1479,20 @@ pub fn per_char_planes(ctx: &EvalCtx, layer: &Layer, s: f64) -> Vec<(Buf, Mat4)>
         let w = ((b.width() * s).ceil() as u32 + 4).clamp(1, 4096);
         let h = ((b.height() * s).ceil() as u32 + 4).clamp(1, 4096);
         let offset = [-b.x0 * s + 2.0, -b.y0 * s + 2.0];
-        let mut img = Image::new(w, h);
         let base = Mat3::translate(vec2(offset[0], offset[1])) * Mat3::scale(vec2(s, s));
-        draw_glyphs(&geom, &mut img, &base, s, Some(gi));
-        out.push((Buf { img, offset, scale: s }, g.m));
+        let draw = || {
+            let mut img = Image::new(w, h);
+            draw_glyphs(&geom, &mut img, &base, s, Some(gi), cache);
+            Buf { img, offset, scale: s }
+        };
+        let buf = if let Some(cache) = cache
+            && let Some(proof) = coverage::plane_proof(&geom, g, base, [w, h], offset, s)
+        {
+            cache.glyph_plane(proof, draw)
+        } else {
+            Arc::new(draw())
+        };
+        out.push((buf, g.m));
     }
     out
 }

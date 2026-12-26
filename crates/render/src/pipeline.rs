@@ -1637,7 +1637,7 @@ impl<'a> Renderer<'a> {
                 };
                 Some(self.footage_buf(img, pf, f.width, f.height, quantized && Self::prequantized_footage(layer)))
             }
-            LayerSource::Text | LayerSource::Shape => self.content_sample(ctx, layer, false).map(|sample| self.authored(sample.render())),
+            LayerSource::Text | LayerSource::Shape => self.content_sample(ctx, layer, false).map(|sample| self.authored(sample.render(self.cache_to_keep()))),
             _ => None,
         }
     }

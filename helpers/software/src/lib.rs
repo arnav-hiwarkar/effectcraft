@@ -25,9 +25,14 @@ pub enum Provider {
     AomAv1LumaGrain,
     AomAv1Realtime10,
     AomAv1Good6,
+    AomAv1Realtime8Screen,
+    AomAv1Realtime10Screen,
+    AomAv1Good6Screen,
     /// Good 6 with the same fixed denominator for every key and inter picture.
     AomAv1Superres(u8),
     KvazaarHevcFast,
+    /// Main screen content with periodic closed IDRs and no fractional search.
+    KvazaarHevcScreen,
     /// Ultrafast all-IDR proxy encoding. Requires a one-picture key interval.
     KvazaarHevcIntra,
     /// Independent fixed-QP IDRs for exact repeated inputs, without rate control.
@@ -53,7 +58,13 @@ impl Provider {
     pub fn is_hevc(self) -> bool {
         matches!(
             self,
-            Self::KvazaarHevcFast | Self::KvazaarHevcIntra | Self::KvazaarHevcFixed(_) | Self::KvazaarHevcB8 | Self::KvazaarHevcWpp | Self::KvazaarHevcTiles
+            Self::KvazaarHevcFast
+                | Self::KvazaarHevcScreen
+                | Self::KvazaarHevcIntra
+                | Self::KvazaarHevcFixed(_)
+                | Self::KvazaarHevcB8
+                | Self::KvazaarHevcWpp
+                | Self::KvazaarHevcTiles
         )
     }
 
@@ -195,14 +206,31 @@ pub struct I420 {
     pub v: Vec<u8>,
 }
 
-impl I420 {
+/// A tightly packed picture with an owner that can move to the pipe writer.
+/// The view must remain identical until ownership returns to the producer.
+pub trait InputPicture: Send {
+    fn view(&self) -> io::Result<InputView<'_>>;
+}
+
+pub struct InputView<'a> {
+    pub pts: u64,
+    pub planes: [&'a [u8]; 3],
+}
+
+impl InputPicture for I420 {
+    fn view(&self) -> io::Result<InputView<'_>> {
+        Ok(InputView { pts: self.pts, planes: [&self.y, &self.u, &self.v] })
+    }
+}
+
+impl InputView<'_> {
     fn validate(&self, request: Request, index: u32) -> io::Result<()> {
         let pixels = (request.width * request.height) as usize;
         if self.pts != u64::from(index) * u64::from(request.fps_den) {
             return Err(invalid("input PTS off the zero-based frame grid"));
         }
         let chroma = request.chroma_samples();
-        if (self.y.len(), self.u.len(), self.v.len()) != (pixels, chroma, chroma) {
+        if self.planes.map(<[u8]>::len) != [pixels, chroma, chroma] {
             return Err(invalid("incorrect I420 plane lengths"));
         }
         Ok(())
@@ -285,7 +313,20 @@ pub fn encode_recycling(
     install: Install<'_>,
     sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>,
     cancelled: &AtomicBool,
-    mut source: impl FnMut(u32, I420) -> io::Result<I420>,
+    source: impl FnMut(u32, I420) -> io::Result<I420>,
+    consume: impl FnMut(Packet) -> io::Result<()>,
+) -> io::Result<DrainReceipt> {
+    encode_pictures(request, install, sha256, cancelled, source, consume)
+}
+
+/// As [encode_recycling], allowing an immutable shared picture in the same
+/// writer slot. The initial credit contains a default, unfilled picture.
+pub fn encode_pictures<F: InputPicture + Default>(
+    request: Request,
+    install: Install<'_>,
+    sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>,
+    cancelled: &AtomicBool,
+    mut source: impl FnMut(u32, F) -> io::Result<F>,
     consume: impl FnMut(Packet) -> io::Result<()>,
 ) -> io::Result<DrainReceipt> {
     request.validate()?;
@@ -303,13 +344,13 @@ pub fn encode_recycling(
     )
 }
 
-fn run(
+fn run<F: InputPicture>(
     request: Request,
     install: Install<'_>,
     sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>,
     cancelled: &AtomicBool,
-    slots: ring::Slots,
-    fill: impl FnMut(u32, &mut I420) -> io::Result<()>,
+    slots: ring::Slots<F>,
+    fill: impl FnMut(u32, &mut F) -> io::Result<()>,
     consume: impl FnMut(Packet) -> io::Result<()>,
 ) -> io::Result<DrainReceipt> {
     process::check_cancel(cancelled)?;
