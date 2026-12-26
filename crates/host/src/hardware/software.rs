@@ -850,9 +850,12 @@ impl HardwareJob for Job<'_> {
     fn accepts_shared_i420(&self) -> bool {
         // Held HEVC compares the immutable input itself. AV1 lending
         // requires the ordinary pipe, outside loop and SVT transports.
-        matches!(self.stream, Session::Running(_)) && (self.samples.provider.is_hevc()
-            || (!matches!(self.samples.provider, Provider::SvtAv1P10 | Provider::SvtAv1P10Grain8 | Provider::SvtAv1SceneGrain(_))
-                && matches!(self.stream, Session::Running(holds::Session::Pipe { .. }))))
+        let svt = matches!(
+            self.samples.provider,
+            Provider::SvtAv1P10 | Provider::SvtAv1P10Screen | Provider::SvtAv1P10Grain8 | Provider::SvtAv1SceneGrain(_)
+        );
+        matches!(self.stream, Session::Running(_))
+            && (self.samples.provider.is_hevc() || (!svt && matches!(self.stream, Session::Running(holds::Session::Pipe { .. }))))
     }
     fn submit_shared_i420(&mut self, picture: SharedI420) -> Result<(), ExportError> {
         self.usable()?;
