@@ -17,6 +17,9 @@ named, never found or downloaded:
     --video-helper kvazaar-intra@sha256:HEX=/usr/bin/kvazaar    HEVC all-intra bitrate proxies
     --video-helper kvazaar-holds@sha256:HEX=/usr/bin/kvazaar    HEVC fixed-QP held frames
 
+For simple titles and flat cards, [AV1 screen search](av1-screen.md) describes the
+pinned `svt-av1-scene` experiment and how to compare it with ordinary P10.
+
 The original `aom-av1` requests realtime 8. The two additional recipes change
 only the [usage and speed](https://manpages.debian.org/trixie/aom-tools/aomenc.1.en.html).
 All three request one-pass CBR with zero lag, row threading and the same

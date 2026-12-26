@@ -1,6 +1,201 @@
 --- a/crates/video/src/av1/encode/decide.rs
 +++ b/crates/video/src/av1/encode/decide.rs
-@@ -399,6 +399,14 @@
+@@ -34,6 +34,40 @@
+     Split(Box<[Node; 4]>),
+ }
+
++/// Widest full-pixel diamond step. Also bounds the reference halo
++/// needed to repeat a search that stayed centred at zero.
++const SEARCH_RADIUS: usize = 16;
++
++#[derive(Clone, Copy)]
++struct Slot {
++    root: usize,
++    stationary: bool,
++}
++
++#[derive(Default, Clone, Copy)]
++struct RootMotion {
++    searched: bool,
++    moved: bool,
++}
++
++/// One owner per distinct decision tree. Slots are in raster order, so the
++/// writer still emits every superblock with its own live entropy contexts.
++#[derive(Default)]
++pub(crate) struct Decisions {
++    roots: Vec<Node>,
++    slots: Vec<Slot>,
++}
++
++impl Decisions {
++    pub fn new(cols: usize) -> Self {
++        Self { roots: Vec::with_capacity(cols), slots: Vec::with_capacity(cols) }
++    }
++
++    pub fn iter(&self) -> impl Iterator<Item = &Node> {
++        self.slots.iter().map(|slot| &self.roots[slot.root])
++    }
++}
++
+ /// A reconstructed frame kept as a reference.
+ pub(crate) struct RefFrame {
+     pub planes: [Plane; 3],
+@@ -183,6 +217,9 @@
+     /// Decision motion vectors per 4x4 (search candidates), from row `mv_top` on.
+     pub mvs: Vec<[i32; 2]>,
+     mv_top: usize,
++    // Deliberately excluded from speculative snapshots. A discarded trial
++    // can have sampled distant references, even if the winner did not.
++    root_motion: RootMotion,
+     dc_q: f32,
+     ac_q: f32,
+     dc_qi: i64,
+@@ -226,6 +263,7 @@
+             decoded: Box::new([[[false; 35]; 35]; 3]),
+             mvs: vec![[0, 0]; g.mi_cols * g.mi_rows],
+             mv_top: 0,
++            root_motion: RootMotion::default(),
+             dc_q: dc_qi as f32,
+             ac_q: ac_qi as f32,
+             dc_qi,
+@@ -240,13 +278,17 @@
+     }
+
+     /// Decides the whole picture. `out` gets the superblocks of each row, from the first row on.
+-    pub fn picture(&mut self, mut out: impl FnMut(usize, Vec<Node>) + Send) {
++    pub fn picture(&mut self, mut out: impl FnMut(usize, Decisions) + Send) {
+         #[cfg(feature = "threads")]
+         if self.g.sb_rows > 1 && rayon::current_num_threads() > 1 {
+             return super::wavefront::picture(self, out);
+         }
+         for r in 0..self.g.sb_rows {
+-            out(r, (0..self.g.sb_cols).map(|c| self.superblock(r * 16, c * 16)).collect());
++            let mut decisions = Decisions::new(self.g.sb_cols);
++            for _ in 0..self.g.sb_cols {
++                self.push_superblock(r, &mut decisions);
++            }
++            out(r, decisions);
+         }
+     }
+
+@@ -293,8 +335,115 @@
+         self.mvs[sb_col * 16..][..line.mvs.len()].copy_from_slice(&line.mvs);
+     }
+
++    /// Both roots are full, in the same picture row and have a left
++    /// neighbour. All seven intra predictors read at most the adjacent top,
++    /// left and corner. The extra edge extensions are unused by those modes.
++    /// Matching the inputs to the first leaf therefore gives the same
++    /// reconstructed edges to each subsequent leaf, including split trials.
++    fn same_intra_input(&self, row: usize, col: usize, from: usize) -> bool {
++        (0..3).all(|p| {
++            let size = if p == 0 { 64 } else { 32 };
++            let (y, x, old) = (row * size, col * size, from * size);
++            let rec = &self.rec[p];
++            if y > 0 {
++                let above = rec.row(y - 1);
++                if above[old - 1..old + size] != above[x - 1..x + size] {
++                    return false;
++                }
++            }
++            (y..y + size).all(|i| {
++                let src = self.src[p].row(i);
++                rec.at(old - 1, i) == rec.at(x - 1, i) && src[old..old + size] == src[x..x + size]
++            })
++        })
++    }
++
++    fn replay_column(&self, row: usize, col: usize) -> Option<usize> {
++        if !self.intra_only || (row + 1) * 64 > self.g.height || (col + 1) * 64 > self.g.width {
++            return None;
++        }
++        // Column zero has no left edge. Cap failed probes on dense images.
++        (col.saturating_sub(4).max(1)..col).rev().find(|&from| self.same_intra_input(row, col, from))
++    }
++
++    /// All external candidates of every possible child. Inside a new root
++    /// this picture's MV cells start at zero. The previous picture's cells
++    /// are independent search seeds, even when the final tree was all intra.
++    fn zero_seeds(&self, rf: &RefFrame, row: usize, col: usize) -> bool {
++        let (r, c, stride) = (row * 16, col * 16, self.g.mi_cols);
++        let still = |y: usize, x: usize| self.mvs[(y - self.mv_top) * stride + x] == [0, 0];
++        if r > 0 && !(c..=c + 16).all(|x| still(r - 1, x)) {
++            return false;
++        }
++        (r..r + 16).all(|y| {
++            let i = y * stride + c;
++            still(y, c - 1) && rf.mvs[i..i + 16].iter().all(|&mv| mv == [0, 0])
++        })
++    }
++
++    /// With zero seeds and only zero winners, no diamond ever recentres:
++    /// zero was tried first and a strict improvement cannot return to zero.
++    /// The widest integer trial is SEARCH_RADIUS. Fractional search stays
++    /// around zero, including its eight-tap support. Chroma is only read at
++    /// the winning vector. Vertical clipping is identical in the same row.
++    fn same_stationary_reference(&self, rf: &RefFrame, row: usize, col: usize, from: usize) -> bool {
++        rf.planes.iter().enumerate().all(|(p, plane)| {
++            let (n, border) = if p == 0 { (64, SEARCH_RADIUS) } else { (32, 0) };
++            let top = (row * n).saturating_sub(border);
++            let bottom = ((row + 1) * n + border).min(self.g.visible(p).1);
++            let (x, old) = (col * n - border, from * n - border);
++            let width = n + 2 * border;
++            (top..bottom).all(|y| {
++                let line = plane.row(y);
++                line[x..x + width] == line[old..old + width]
++            })
++        })
++    }
++
++    fn inter_replay_column(&self, row: usize, decisions: &Decisions) -> Option<usize> {
++        let rf = self.refr?;
++        let col = decisions.slots.len();
++        if self.intra_only || (row + 1) * 64 > self.g.height || (col + 1) * 64 + SEARCH_RADIUS > self.g.width {
++            return None;
++        }
++        // Reject cheaply on the donor's search history and current source
++        // before scanning motion seeds and the extended reference rectangle.
++        (col.saturating_sub(4).max(1)..col).rev().find(|&from| {
++            decisions.slots[from].stationary
++                && self.same_intra_input(row, col, from)
++                && self.zero_seeds(rf, row, col)
++                && self.zero_seeds(rf, row, from)
++                && self.same_stationary_reference(rf, row, col, from)
++        })
++    }
++
++    pub fn push_superblock(&mut self, row: usize, decisions: &mut Decisions) {
++        let col = decisions.slots.len();
++        let reuse = if self.intra_only { self.replay_column(row, col) } else { self.inter_replay_column(row, decisions) };
++        if let Some(from) = reuse {
++            for p in 0..3 {
++                let size = if p == 0 { 64 } else { 32 };
++                let rec = &mut self.rec[p];
++                for y in row * size..(row + 1) * size {
++                    let old = rec.index(from * size, y);
++                    let dst = rec.index(col * size, y);
++                    rec.data.copy_within(old..old + size, dst);
++                }
++            }
++            // Both admitted paths leave the initial zero MVs intact. BlockDecoded is
++            // private to a search and cleared at the next fresh superblock.
++            // The wavefront publishes the copied bottom edge as usual.
++            decisions.slots.push(decisions.slots[from]);
++        } else {
++            let root = decisions.roots.len();
++            decisions.roots.push(self.superblock(row * 16, col * 16));
++            decisions.slots.push(Slot { root, stationary: self.root_motion.searched && !self.root_motion.moved });
++        }
++    }
++
+     /// Decides one 64x64 superblock (reconstruction is written to `rec`).
+     pub fn superblock(&mut self, r: usize, c: usize) -> Node {
++        self.root_motion = RootMotion::default();
+         // clear_block_decoded_flags( r, c, sbSize4 )
+         for plane in 0..3 {
+             let s = (plane > 0) as usize;
+@@ -399,6 +548,113 @@
          }
      }
 
@@ -8,14 +203,124 @@
 +    /// a forced split has at least one visible descendant. All distortions,
 +    /// coefficient costs and motion-vector prices are nonnegative.
 +    fn quadrant_floor(&self) -> f64 {
-+        let mode = if self.intra_only { MODE_BITS_INTRA + 2.0 } else { 1.5 };
++        let mode = if self.intra_only { MODE_BITS_INTRA + 2.0 } else { Self::inter_mode_bits([0, 0], 1.0) };
 +        self.lambda * (mode + 1.0 + 1.0)
++    }
++
++    fn inter_mode_bits(mv: [i32; 2], mv_bits: f64) -> f64 {
++        if mv == [0, 0] { 1.5 } else { 2.0 + mv_bits }
++    }
++
++    /// The integer predictor is always a candidate, including zero on the left edge.
++    fn motion_predictor(&self, r: usize, c: usize) -> [i32; 2] {
++        if c == 0 { [0, 0] } else { self.mvs[(r - self.mv_top) * self.g.mi_cols + c - 1] }
++    }
++
++    /// Sufficient condition for DC to predict the whole plane block. If an
++    /// edge is present it must be constant, including its last sample.
++    fn exact_dc(&self, p: usize, x: usize, y: usize, n: usize) -> bool {
++        let value = self.src[p].at(x, y);
++        if x == 0 && y == 0 && value != 1 << (self.bd - 1) {
++            return false;
++        }
++        let row = [value; 32];
++        let expected = &row[..n];
++        if y > 0 && &self.rec[p].row(y - 1)[x..x + n] != expected {
++            return false;
++        }
++        (y..y + n).all(|i| (x == 0 || self.rec[p].at(x - 1, i) == value) && &self.src[p].row(i)[x..x + n] == expected)
++    }
++
++    /// Called only for legal NONE candidates. Never compare padded input to
++    /// reference padding: phase-zero prediction would clamp to visible edges.
++    fn exact_prediction(&self, r: usize, c: usize, n4: usize) -> bool {
++        if (c + n4) * 4 > self.g.width || (r + n4) * 4 > self.g.height {
++            return false;
++        }
++        let (mut rx, mut ry) = (c * 4, r * 4);
++        if !self.intra_only {
++            // An even-pixel translation is phase zero on Y and both 4:2:0
++            // chroma planes. Reject any extrapolated reference sample.
++            let [dy, dx] = self.motion_predictor(r, c);
++            if (dy | dx) & 15 != 0 {
++                return false;
++            }
++            let Some(x) = rx.checked_add_signed((dx / 8) as isize) else { return false };
++            let Some(y) = ry.checked_add_signed((dy / 8) as isize) else { return false };
++            if x + n4 * 4 > self.g.width || y + n4 * 4 > self.g.height {
++                return false;
++            }
++            (rx, ry) = (x, y);
++        }
++        (0..3).all(|p| {
++            let scale = if p == 0 { 4 } else { 2 };
++            let (x, y, n) = (c * scale, r * scale, n4 * scale);
++            if self.intra_only {
++                // DC has the lowest mode price. Zero SATD wins the shortlist
++                // and UV, then a zero DCT residual wins luma distortion + rate.
++                self.exact_dc(p, x, y, n)
++            } else {
++                // The predictor wins with zero SAD and the unique minimum
++                // vector rate. Chroma must independently have zero residual.
++                let shift = (p > 0) as usize;
++                let (sx, sy) = (rx >> shift, ry >> shift);
++                self.refr.is_some_and(|rf| (0..n).all(|i| self.src[p].row(y + i)[x..x + n] == rf.planes[p].row(sy + i)[sx..sx + n]))
++            }
++        })
++    }
++
++    /// Commit only after every plane matched. The syntax writer reads no
++    /// coefficients for skip. Later siblings still need all prediction state.
++    fn commit_exact(&mut self, r: usize, c: usize, bsize: usize) -> (Node, f64) {
++        let n4 = NUM_4X4_BLOCKS_WIDE[bsize] as usize;
++        for p in 0..3 {
++            let scale = if p == 0 { 4 } else { 2 };
++            let (x, y, n) = (c * scale, r * scale, n4 * scale);
++            let rec = &mut self.rec[p];
++            for i in y..y + n {
++                let start = rec.index(x, i);
++                rec.data[start..start + n].copy_from_slice(&self.src[p].row(i)[x..x + n]);
++            }
++            self.mark_decoded(p, r, c, n4);
++        }
++        let mv = if self.intra_only { [0, 0] } else { self.motion_predictor(r, c) };
++        self.root_motion.moved |= mv != [0, 0];
++        self.set_mvs(r, c, n4, mv);
++        let leaf = Leaf {
++            bsize,
++            is_inter: !self.intra_only,
++            y_mode: if self.intra_only { DC_PRED } else { NEWMV },
++            uv_mode: DC_PRED,
++            tx_type_y: DCT_DCT,
++            mv,
++            skip: true,
++            coefs: Default::default(),
++        };
++        // A nonzero predictor still pays for NEWMV. Both component deltas
++        // are zero, so the vector itself costs 0.5 + 0.5 estimated bits.
++        let price = if self.intra_only {
++            self.quadrant_floor()
++        } else {
++            self.lambda * (Self::inter_mode_bits(mv, 1.0) + 1.0) + self.lambda
++        };
++        (Node::Leaf(Box::new(leaf)), price)
 +    }
 +
      /// The best coding of the block and its cost. Where that is `limit` or more, it may be another
      /// one that also costs as much: the caller has something better.
      fn partition(&mut self, r: usize, c: usize, bsize: usize, parent_mv: Option<[i32; 2]>, limit: f64) -> (Node, f64) {
-@@ -422,15 +430,19 @@
+@@ -416,21 +672,30 @@
+         if !can_none {
+             return self.split(r, c, sub, half, parent_mv, limit);
+         }
++        // Even a translated exact leaf costs only five bits versus at
++        // least sixteen for an inter split. Intra DC reaches its floor.
++        if self.exact_prediction(r, c, n4) {
++            return self.commit_exact(r, c, bsize);
++        }
+         let before = self.decoded_flags(r, c, n4);
+         let (leaf, cost_none) = self.leaf(r, c, bsize, parent_mv);
+         let cost_none = cost_none + self.lambda * 1.0;
          if !can_split {
              return (Node::Leaf(Box::new(leaf)), cost_none);
          }
@@ -38,7 +343,7 @@
          let (node, cost_split) = self.split(r, c, sub, half, pm, most - self.lambda * 2.0 + most * 1e-12);
          let cost_split = cost_split + self.lambda * 2.0;
          if cost_split < cost_none {
-@@ -445,12 +457,20 @@
+@@ -445,12 +710,20 @@
      /// The block as four, given up at an infinite cost once those tried cost `limit`.
      fn split(&mut self, r: usize, c: usize, sub: usize, half: usize, pm: Option<[i32; 2]>, limit: f64) -> (Node, f64) {
          let mut cost = 0.0;
@@ -60,4 +365,615 @@
 +            let (coded, more) = self.partition(r + dr, c + dc, sub, pm, remaining - reserve);
              *node = coded;
              cost += more;
+         }
+@@ -473,18 +746,41 @@
+         }
+         let after_inter = self.snapshot(r, c, n4);
+         self.restore_flags(&before, r, c, n4);
+-        let (intra, cost_intra) = self.intra_leaf(r, c, bsize);
+-        if cost_intra < cost_inter {
++        if let Some(intra) = self.try_intra_leaf(r, c, bsize, cost_inter) {
+             self.set_mvs(r, c, n4, [0, 0]);
+-            (intra, cost_intra)
+-        } else {
+-            self.restore(&after_inter, r, c, n4);
+-            self.set_mvs(r, c, n4, inter.mv);
+-            (inter, cost_inter)
++            return intra;
+         }
++        self.restore(&after_inter, r, c, n4);
++        self.set_mvs(r, c, n4, inter.mv);
++        (inter, cost_inter)
++    }
++
++    fn intra_bits(skip: bool, y: f64, u: f64, v: f64) -> f64 {
++        let residual = if skip { 1.0 } else { y + u + v + 1.0 };
++        residual + MODE_BITS_INTRA + 2.0
+     }
+
+     fn intra_leaf(&mut self, r: usize, c: usize, bsize: usize) -> (Leaf, f64) {
++        // Every ranked mode tries DCT_DCT. Keep the previous infinite
++        // price fallback if an unbounded search ever has no candidate.
++        self.try_intra_leaf(r, c, bsize, f64::INFINITY).unwrap_or_else(|| {
++            let leaf = Leaf {
++                bsize,
++                is_inter: false,
++                y_mode: DC_PRED,
++                uv_mode: DC_PRED,
++                tx_type_y: DCT_DCT,
++                mv: [0, 0],
++                skip: true,
++                coefs: Default::default(),
++            };
++            (leaf, f64::INFINITY)
++        })
++    }
++
++    /// Return only a strictly cheaper intra leaf. A caller with a finite
++    /// limit restores its inter snapshot on rejection, even after UV coding.
++    fn try_intra_leaf(&mut self, r: usize, c: usize, bsize: usize, limit: f64) -> Option<(Leaf, f64)> {
+         let n4 = NUM_4X4_BLOCKS_WIDE[bsize] as usize;
+         let log2 = (n4 * 4).trailing_zeros();
+         let (sbr, sbc) = ((r & 15) as isize, (c & 15) as isize);
+@@ -524,6 +820,11 @@
+         let mut best: Option<(f64, usize, usize, TxEval, bool)> = None;
+         let mut sc = self.scratch.take().unwrap_or_default();
+         for &(_, mode) in &ranked {
++            let mode_bits = if mode == DC_PRED { 1.0 } else { MODE_BITS_INTRA };
++            // At least one bit for the transform, even when all levels are zero.
++            if best.as_ref().is_some_and(|b| b.0 <= self.lambda * (1.0 + mode_bits)) {
++                continue;
++            }
+             predict_intra(&ed, &e, mode, &mut pred);
+             let mut types = [DCT_DCT; 2];
+             let mut n_types = 1;
+@@ -542,7 +843,6 @@
+                 } else {
+                     2.0
+                 };
+-                let mode_bits = if mode == DC_PRED { 1.0 } else { MODE_BITS_INTRA };
+                 let cost = res.dist + self.lambda * (res.bits + type_bits + mode_bits);
+                 if best.as_ref().is_none_or(|b| cost < b.0) {
+                     best_pred[..n * n].copy_from_slice(&pred[..n * n]);
+@@ -555,21 +855,14 @@
+             }
+         }
+         self.scratch = Some(sc);
+-        // Every ranked mode tries DCT_DCT, so `best` is always set; without a candidate the block
+-        // can't be coded intra (an infinite cost keeps it from being chosen).
+-        let Some((_, y_mode, tx_type_y, ty, has_recon)) = best else {
+-            let leaf = Leaf {
+-                bsize,
+-                is_inter: false,
+-                y_mode: DC_PRED,
+-                uv_mode: DC_PRED,
+-                tx_type_y: DCT_DCT,
+-                mv: [0, 0],
+-                skip: true,
+-                coefs: Default::default(),
+-            };
+-            return (leaf, f64::INFINITY);
+-        };
++        let (_, y_mode, tx_type_y, ty, has_recon) = best?;
++        // Price the chosen luma using the final leaf estimator. Nonzero
++        // luma forces both UV transforms (at least one bit each), otherwise
++        // whole-block skip is still possible. Inter wins ties.
++        let min_bits = Self::intra_bits(!ty.nonzero, ty.bits, 1.0, 1.0);
++        if ty.dist + self.lambda * min_bits >= limit {
++            return None;
++        }
+         self.put(0, c * 4, r * 4, n, if has_recon { &best_recon[..n * n] } else { &best_pred[..n * n] });
+         let ty = TxResult { levels: best_levels[..n * n].to_vec(), nonzero: ty.nonzero, dist: ty.dist, bits: ty.bits };
+         let tx_type_y = if ty.nonzero { tx_type_y } else { DCT_DCT };
+@@ -601,6 +894,9 @@
+             });
+             if let Some(sad) = sad {
+                 best_uv = (sad as f64 + bits, mode);
++                if mode == DC_PRED && sad == 0 {
++                    break;
++                }
+             }
+         }
+         let uv_mode = best_uv.1;
+@@ -616,9 +912,10 @@
+         let v = code_uv(1);
+         let skip = !ty.nonzero && !u.nonzero && !v.nonzero;
+         let dist = ty.dist + u.dist + v.dist;
+-        let bits = if skip { 1.0 } else { ty.bits + u.bits + v.bits + 1.0 } + MODE_BITS_INTRA + 2.0;
++        let bits = Self::intra_bits(skip, ty.bits, u.bits, v.bits);
+         let leaf = Leaf { bsize, is_inter: false, y_mode, uv_mode, tx_type_y, mv: [0, 0], skip, coefs: [ty.levels, u.levels, v.levels] };
+-        (leaf, dist + self.lambda * bits)
++        let cost = dist + self.lambda * bits;
++        (cost < limit).then_some((leaf, cost))
+     }
+
+     fn inter_leaf(&mut self, r: usize, c: usize, bsize: usize, parent_mv: Option<[i32; 2]>) -> (Leaf, f64) {
+@@ -628,6 +925,8 @@
+         // Inter blocks are only decided with a reference frame; without one, code intra.
+         let Some(refr) = self.refr else { return self.intra_leaf(r, c, bsize) };
+         let (mv, mv_bits) = self.motion_search(r, c, n, parent_mv);
++        self.root_motion.searched = true;
++        self.root_motion.moved |= mv != [0, 0];
+         let mut pred = vec![0u16; n * n];
+         let mut tx = Vec::with_capacity(3);
+         let mut dist = 0.0;
+@@ -652,7 +951,7 @@
+             }
+             self.mark_decoded(p, r, c, n4);
+         }
+-        let mode_bits = if mv == [0, 0] { 1.5 } else { 2.0 + mv_bits };
++        let mode_bits = Self::inter_mode_bits(mv, mv_bits);
+         if bsize == BLOCK_64X64 {
+             let leaf = Leaf { bsize, is_inter: true, y_mode: NEWMV, uv_mode: DC_PRED, tx_type_y: DCT_DCT, mv, skip: true, coefs: Default::default() };
+             return (leaf, dist + self.lambda * (mode_bits + 1.0));
+@@ -680,10 +979,9 @@
+         let g = self.g;
+         let Some(refr) = self.refr else { return ([0, 0], 0.0) };
+         let mi = |rr: usize, cc: usize| self.mvs[(rr - self.mv_top) * g.mi_cols + cc];
+-        let mut pred_mv = [0, 0];
++        let pred_mv = self.motion_predictor(r, c);
+         let mut cands: Vec<[i32; 2]> = vec![[0, 0]];
+         if c > 0 {
+-            pred_mv = mi(r, c - 1);
+             cands.push(pred_mv);
+         }
+         if r > 0 {
+@@ -707,10 +1005,14 @@
+             dx >= lim_x.0 && dx <= lim_x.1 && dy >= lim_y.0 && dy <= lim_y.1
+         };
+         let lg = log2_table();
+-        let mv_bits = |m: [i32; 2]| -> f64 {
+-            let comp = |d: i32| if d == 0 { 0.5 } else { 2.0 + 2.0 * log2_of(lg, (d.abs() / 8) as usize + 1) };
+-            comp(m[0] - pred_mv[0]) + comp(m[1] - pred_mv[1])
+-        };
++        let comp = |d: i32| if d == 0 { 0.5 } else { 2.0 + 2.0 * log2_of(lg, (d.abs() / 8) as usize + 1) };
++        let mv_bits = |m: [i32; 2]| comp(m[0] - pred_mv[0]) + comp(m[1] - pred_mv[1]);
++        // Once the predictor itself leads, every challenger must change
++        // at least one component. The integer diamond changes it by at
++        // least eight units, subpixel refinement by at least one. Even
++        // zero SAD cannot win a tie. A rounded predictor is insufficient.
++        let integer_floor = self.lambda_sad * (comp(0) + comp(8));
++        let other_floor = self.lambda_sad * (comp(0) + comp(1));
+         // `bound` is the cost to beat: the SAD stops early once the cost cannot be below it (the
+         // callers only accept a strictly lower cost, so the result is unchanged)
+         let cost = |m: [i32; 2], bound: f64| -> f64 {
+@@ -720,8 +1022,6 @@
+             }
+             self.sad_ref(&refr.planes[0], [x0 + (m[1] >> 3), y0 + (m[0] >> 3)], [c * 4, r * 4], n, [lb, bound]) as f64 + lb
+         };
+-        // no vector costs less than a perfect match at the predicted one
+-        let least = self.lambda_sad * mv_bits(pred_mv);
+         // positions already evaluated cannot beat `best` again (costs are deterministic)
+         let mut seen: Vec<[i32; 2]> = Vec::with_capacity(64);
+         let mut best = ([0, 0], f64::MAX);
+@@ -734,16 +1034,19 @@
+             let cst = cost(m, best.1);
+             if cst < best.1 {
+                 best = (m, cst);
++                if m == pred_mv && cst <= other_floor {
++                    return (m, mv_bits(m));
++                }
+             }
+         }
+         let mut step = 8 * if n >= 32 {
+-            16
++            SEARCH_RADIUS as i32
+         } else if n == 16 {
+             8
+         } else {
+             4
+         };
+-        while step >= 8 && best.1 > least {
++        while step >= 8 && (best.0 != pred_mv || best.1 > integer_floor) {
+             let mut moved = true;
+             let mut iters = 0;
+             while moved && iters < 16 {
+@@ -765,9 +1068,6 @@
+             }
+             step >>= 1;
+         }
+-        if best.1 <= least {
+-            return (best.0, mv_bits(best.0));
+-        }
+         // half- then quarter-sample refinement (plus the exact neighbour candidates)
+         let mut buf = vec![0u16; n * n];
+         let sub_cost = |m: [i32; 2], buf: &mut [u16], bound: f64| -> f64 {
+@@ -793,6 +1093,9 @@
+                     let cst = sub_cost(m, &mut buf, best.1);
+                     if cst < best.1 {
+                         best = (m, cst);
++                        if m == pred_mv && cst <= other_floor {
++                            return (m, mv_bits(m));
++                        }
+                     }
+                 }
+             }
+@@ -1178,6 +1481,333 @@
+     use super::*;
+     use crate::av1::encode::tables::{AC_QLOOKUP, DC_QLOOKUP};
+
++    #[test]
++    fn intra_bound_keeps_winners_and_rejects_ties_before_chroma() {
++        let g = FrameGeom::new(64, 64);
++        for residual in [false, true] {
++            let mut src = [Plane::new(64, 64), Plane::new(32, 32), Plane::new(32, 32)];
++            for p in &mut src {
++                p.data.fill(128);
++            }
++            if residual {
++                src[0].data[0] = 235;
++            }
++            let make = || Decider::new(&g, 8, 1, false, &src, None);
++            let (expected, cost) = make().intra_leaf(0, 0, BLOCK_8X8);
++            assert_eq!(expected.skip, !residual);
++            let mut tied = make();
++            assert!(tied.try_intra_leaf(0, 0, BLOCK_8X8, cost).is_none());
++            // Neutral UV attains the lower bound, so a tie writes no planes.
++            assert!(tied.rec.iter().all(|pl| pl.data.iter().all(|&v| v == 0)));
++            let (winner, price) = make().try_intra_leaf(0, 0, BLOCK_8X8, cost.next_up()).unwrap();
++            assert_eq!(price, cost);
++            assert_eq!(winner.coefs, expected.coefs);
++        }
++    }
++
++    #[test]
++    fn replay_uses_live_syntax_and_publishes_the_same_reconstruction() {
++        use crate::av1::encode::writer::TileWriter;
++
++        let g = FrameGeom::new(321, 129);
++        let src = std::array::from_fn(|p| {
++            let (w, h) = g.padded(p);
++            let mut pl = Plane::new(w, h);
++            pl.data.fill(512);
++            // Exact flat prefix, then textured roots and a clipped tail.
++            // The next row consumes reconstructed edges from both paths.
++            for y in 0..h {
++                for x in 0..w {
++                    let size = if p == 0 { 64 } else { 32 };
++                    if x >= 4 * size || y >= size {
++                        pl.data[y * w + x] = ((x % size * 13 + y * 7 + p) % 971) as u16;
++                    }
++                }
++            }
++            pl
++        });
++        let mut full = Decider::new(&g, 10, 90, true, &src, None);
++        let mut normal = TileWriter::new(&g, true, 90, None);
++        for r in 0..g.sb_rows {
++            normal.start_sb_row();
++            for c in 0..g.sb_cols {
++                normal.superblock(r * 16, c * 16, &full.superblock(r * 16, c * 16));
++            }
++        }
++        let mut quick = Decider::new(&g, 10, 90, true, &src, None);
++        let mut replay = TileWriter::new(&g, true, 90, None);
++        quick.picture(|r, row| {
++            if r == 0 {
++                assert!(row.roots.len() < row.slots.len());
++            }
++            replay.start_sb_row();
++            for (c, node) in row.iter().enumerate() {
++                replay.superblock(r * 16, c * 16, node);
++            }
++        });
++        assert_eq!(normal.finish().0, replay.finish().0);
++        for (a, b) in full.rec.iter().zip(&quick.rec) {
++            assert_eq!(a.data, b.data);
++        }
++    }
++
++    #[test]
++    fn replay_needs_the_entire_prediction_boundary_and_all_three_planes() {
++        let g = FrameGeom::new(255, 129);
++        let mut src = [Plane::new(256, 192), Plane::new(128, 96), Plane::new(128, 96)];
++        for (p, plane) in src.iter_mut().enumerate() {
++            let size = if p == 0 { 64 } else { 32 };
++            for (i, sample) in plane.data.iter_mut().enumerate() {
++                *sample = (i % size) as u16;
++            }
++        }
++        let mut key = Decider::new(&g, 8, 90, true, &src, None);
++        assert!(key.replay_column(1, 2).is_some());
++        assert!(key.replay_column(1, 1).is_none()); // left edge unavailable on column zero
++        assert!(key.replay_column(1, 3).is_none()); // clipped on right
++        assert!(key.replay_column(2, 2).is_none()); // clipped below
++        for (p, x, y) in [(0, 127, 63), (1, 95, 31), (2, 63, 63)] {
++            let i = key.rec[p].index(x, y);
++            key.rec[p].data[i] ^= 1;
++            assert!(key.replay_column(1, 2).is_none());
++            key.rec[p].data[i] ^= 1;
++        }
++        src[2].data[63 * 128 + 95] ^= 1;
++        assert!(Decider::new(&g, 8, 90, true, &src, None).replay_column(1, 2).is_none());
++    }
++
++    #[test]
++    fn translated_skip_matches_normal_rate_motion_and_reconstruction() {
++        use crate::av1::encode::tables::BLOCK_32X32;
++
++        let g = FrameGeom::new(128, 128);
++        let mut src = [Plane::new(128, 128), Plane::new(64, 64), Plane::new(64, 64)];
++        let mut rf = reference(&g, src.clone());
++        for (p, plane) in src.iter_mut().enumerate() {
++            let unit = if p == 0 { 2 } else { 1 };
++            for y in 16 * unit..32 * unit {
++                for x in 16 * unit..32 * unit {
++                    let value = ((x * 5 + y * 71 + p) % 977) as u16;
++                    plane.data[y * plane.stride + x] = value;
++                    rf.planes[p].data[(y + unit) * plane.stride + x - unit] = value;
++                }
++            }
++        }
++        let make = || {
++            let mut d = Decider::new(&g, 10, 100, false, &src, Some(&rf));
++            d.mvs[8 * g.mi_cols + 7] = [16, -16];
++            d
++        };
++        let (mut quick, mut full) = (make(), make());
++        assert!(quick.exact_prediction(8, 8, 8));
++        let (_, price) = quick.partition(8, 8, BLOCK_32X32, None, f64::INFINITY);
++        let (expected, cost) = full.leaf(8, 8, BLOCK_32X32, None);
++        assert!(expected.skip);
++        assert_eq!(price, cost + full.lambda);
++        assert_eq!(quick.mvs, full.mvs);
++        for (a, b) in quick.rec.iter().zip(&full.rec) {
++            assert_eq!(a.data, b.data);
++        }
++        quick.mvs[8 * g.mi_cols + 7] = [16, -272];
++        assert!(!quick.exact_prediction(8, 8, 8));
++        rf.planes[2].data[32 * 64 + 30] ^= 1;
++        let mut edited = Decider::new(&g, 10, 100, false, &src, Some(&rf));
++        edited.mvs[8 * g.mi_cols + 7] = [16, -16];
++        assert!(!edited.exact_prediction(8, 8, 8));
++    }
++
++    #[test]
++    fn fractional_predictor_can_beat_its_integer_seed_at_the_challenger_floor() {
++        let g = FrameGeom::new(64, 64);
++        let mut src = [Plane::new(64, 64), Plane::new(32, 32), Plane::new(32, 32)];
++        for p in &mut src {
++            p.data.fill(128);
++        }
++        let rf = reference(&g, src.clone());
++        // An exact match at zero costs more than the fractional predictor.
++        let mut dec = Decider::new(&g, 8, 100, false, &src, Some(&rf));
++        dec.mvs[1] = [0, 2];
++        assert_eq!(dec.motion_search(0, 2, 8, None).0, [0, 2]);
++        // A nonzero SAD can still make the actual integer predictor unbeatable.
++        src[0].data[8] += 1;
++        let mut dec = Decider::new(&g, 8, 100, false, &src, Some(&rf));
++        dec.mvs[1] = [0, 8];
++        assert_eq!(dec.motion_search(0, 2, 8, None).0, [0, 8]);
++    }
++
++    #[test]
++    fn stationary_inter_replays_nonzero_residual_with_live_entropy_state() {
++        use crate::av1::encode::writer::TileWriter;
++
++        let g = FrameGeom::new(384, 128);
++        let mut src = std::array::from_fn(|p| {
++            let (w, h) = g.padded(p);
++            let mut pl = Plane::new(w, h);
++            for (i, v) in pl.data.iter_mut().enumerate() {
++                *v = if (i + i / w + p) % 2 == 0 { 32 } else { 224 };
++            }
++            pl
++        });
++        let rf = reference(&g, src.clone());
++        // Every root differs from the co-located reference. Preserve the
++        // dense texture, with enough error to require real motion trials.
++        for (i, v) in src[0].data.iter_mut().enumerate() {
++            if i / g.width % 64 < 4 {
++                *v += 1;
++            }
++        }
++        let make = || Decider::new(&g, 8, 140, false, &src, Some(&rf));
++        let writer = || TileWriter::new(&g, false, 140, Some(&rf.cdfs));
++        let (mut direct, mut shared) = (make(), make());
++        let (mut a, mut b) = (writer(), writer());
++        for r in 0..g.sb_rows {
++            a.start_sb_row();
++            for c in 0..g.sb_cols {
++                a.superblock(r * 16, c * 16, &direct.superblock(r * 16, c * 16));
++            }
++        }
++        shared.picture(|r, row| {
++            assert!(row.roots.len() < row.slots.len());
++            b.start_sb_row();
++            for (c, node) in row.iter().enumerate() {
++                b.superblock(r * 16, c * 16, node);
++            }
++        });
++        assert_eq!(a.finish().0, b.finish().0);
++        assert_eq!(direct.mvs, shared.mvs);
++        for (full, replay) in direct.rec.iter().zip(&shared.rec) {
++            assert_eq!(full.data, replay.data);
++        }
++    }
++
++    #[test]
++    fn inter_replay_requires_halo_chroma_seeds_and_stationary_trials() {
++        let g = FrameGeom::new(256, 192);
++        let src = [Plane::new(256, 192), Plane::new(128, 96), Plane::new(128, 96)];
++        let mut rf = reference(&g, src.clone());
++        let mut row = Decisions::new(g.sb_cols);
++        // Inspect admission only. Column one is the only possible donor.
++        row.slots = vec![Slot { root: 0, stationary: true }; 2];
++        let eligible = |rf: &RefFrame, row: &Decisions| Decider::new(&g, 8, 100, false, &src, Some(rf)).inter_replay_column(1, row).is_some();
++        assert!(eligible(&rf, &row));
++        row.slots[1].stationary = false;
++        assert!(!eligible(&rf, &row));
++        row.slots[1].stationary = true;
++        for (p, x, y) in [(0, 207, 80), (0, 140, 143), (2, 95, 63)] {
++            let i = rf.planes[p].index(x, y);
++            rf.planes[p].data[i] ^= 1;
++            assert!(!eligible(&rf, &row));
++            rf.planes[p].data[i] ^= 1;
++        }
++        let i = 16 * g.mi_cols + 32;
++        rf.mvs[i] = [0, 8];
++        assert!(!eligible(&rf, &row));
++        rf.mvs[i] = [0, 0];
++        let mut d = Decider::new(&g, 8, 100, false, &src, Some(&rf));
++        d.mvs[15 * g.mi_cols + 48] = [8, 0]; // above right of destination
++        assert!(d.inter_replay_column(1, &row).is_none());
++    }
++
++    #[test]
++    fn discarded_motion_trial_still_excludes_the_donor() {
++        let g = FrameGeom::new(64, 64);
++        let mut src = [Plane::new(64, 64), Plane::new(32, 32), Plane::new(32, 32)];
++        let mut rf = reference(&g, src.clone());
++        for y in 0..8 {
++            for x in 0..8 {
++                let v = (32 + x * 20) as u16;
++                src[0].data[y * 64 + x] = v;
++                rf.planes[0].data[y * 64 + x + 1] = v;
++            }
++        }
++        let mut d = Decider::new(&g, 8, 100, false, &src, Some(&rf));
++        let before = d.snapshot(0, 0, 2);
++        let (trial, _) = d.inter_leaf(0, 0, BLOCK_8X8, None);
++        assert_ne!(trial.mv, [0, 0]);
++        d.restore(&before, 0, 0, 2);
++        d.set_mvs(0, 0, 2, [0, 0]);
++        assert!(d.root_motion.moved);
++    }
++
++    fn reference(g: &FrameGeom, planes: [Plane; 3]) -> RefFrame {
++        RefFrame {
++            planes,
++            mvs: vec![[0, 0]; g.mi_cols * g.mi_rows],
++            lf_level: 0,
++            cdfs: crate::av1::encode::cdf::Cdfs::new(100),
++        }
++    }
++
++    #[test]
++    fn exact_leaf_agrees_with_normal_search_and_reconstruction() {
++        use crate::av1::encode::tables::BLOCK_32X32;
++
++        let g = FrameGeom::new(128, 128);
++        for bd in [8, 10] {
++            for key in [true, false] {
++                let src = std::array::from_fn(|p| {
++                    let (w, h) = g.padded(p);
++                    let mut plane = Plane::new(w, h);
++                    for (i, sample) in plane.data.iter_mut().enumerate() {
++                        *sample = if key { (1 << (bd - 1)) + p as u16 } else { (i % 239) as u16 };
++                    }
++                    plane
++                });
++                let rf = reference(&g, src.clone());
++                let bsize = if key { BLOCK_32X32 } else { BLOCK_64X64 };
++                let make = || {
++                    let mut d = Decider::new(&g, bd, 100, key, &src, (!key).then_some(&rf));
++                    // Nonzero origin, two available edges and stale child MVs.
++                    for (p, plane) in d.rec.iter_mut().enumerate() {
++                        plane.data.fill(src[p].at(0, 0));
++                    }
++                    d.mvs[16 * g.mi_cols + 16] = [8, 0];
++                    d
++                };
++                let (mut quick, mut full) = (make(), make());
++                let n4 = NUM_4X4_BLOCKS_WIDE[bsize] as usize;
++                assert!(quick.exact_prediction(16, 16, n4));
++                let (node, cost) = quick.partition(16, 16, bsize, None, f64::INFINITY);
++                let Node::Leaf(actual) = node else { panic!("split at the leaf floor") };
++                let (expected, price) = full.leaf(16, 16, bsize, None);
++                assert_eq!(cost, price + full.lambda);
++                let modes = |b: &Leaf| (b.bsize, b.is_inter, b.y_mode, b.uv_mode, b.tx_type_y, b.mv, b.skip);
++                assert_eq!(modes(&actual), modes(&expected));
++                assert_eq!(quick.mvs, full.mvs);
++                assert_eq!(quick.decoded, full.decoded);
++                for (a, b) in quick.rec.iter().zip(&full.rec) {
++                    assert_eq!(a.data, b.data);
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn exact_leaf_rejects_false_matches_before_writing() {
++        let g = FrameGeom::new(127, 64);
++        let mut src = [Plane::new(128, 64), Plane::new(64, 32), Plane::new(64, 32)];
++        for p in &mut src {
++            p.data.fill(512);
++        }
++        let mut rf = reference(&g, src.clone());
++        let mut inter = Decider::new(&g, 10, 100, false, &src, Some(&rf));
++        assert!(inter.exact_prediction(0, 0, 16));
++        assert!(!inter.exact_prediction(0, 16, 16)); // padded right edge
++        inter.mvs[7] = [0, 8];
++        assert!(!inter.exact_prediction(0, 8, 8)); // odd-pixel shift needs chroma filtering
++        rf.planes[2].data[31 * 64 + 31] ^= 1;
++        let changed = Decider::new(&g, 10, 100, false, &src, Some(&rf));
++        assert!(!changed.exact_prediction(0, 0, 16));
++        let mut key = Decider::new(&g, 10, 100, true, &src, None);
++        assert!(key.exact_prediction(0, 0, 8));
++        for p in &mut key.rec {
++            p.data.fill(512);
++        }
++        assert!(key.exact_prediction(8, 8, 8));
++        key.rec[2].data[31 * 64 + 15] ^= 1;
++        assert!(!key.exact_prediction(8, 8, 8));
++    }
++
+     /// The quantiser as it was before the dead-zone threshold and the truncation.
+     fn quant_ref(cf: f32, q: f32, rnd: f32) -> i32 {
+         (cf.abs() / q + rnd).floor() as i32
+--- a/crates/video/src/av1/encode/wavefront.rs
++++ b/crates/video/src/av1/encode/wavefront.rs
+@@ -4,17 +4,17 @@
+
+ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+
+-use crate::av1::encode::decide::{Decider, LastLine, Node};
++use crate::av1::encode::decide::{Decider, Decisions, LastLine};
+ use crate::par;
+
+ struct Row<'a> {
+     decider: Decider<'a>,
+-    nodes: Vec<Node>,
++    nodes: Decisions,
+ }
+
+ /// Hands rows of superblocks on in order, on whichever thread finishes one, while others decide.
+ struct InOrder<F> {
+-    decided: Vec<Mutex<Option<Vec<Node>>>>,
++    decided: Vec<Mutex<Option<Decisions>>>,
+     /// The next row to hand on, and to what.
+     next: Mutex<(usize, F)>,
+ }
+@@ -23,8 +23,8 @@
+     m.lock().unwrap_or_else(PoisonError::into_inner)
+ }
+
+-impl<F: FnMut(usize, Vec<Node>)> InOrder<F> {
+-    fn decided(&self, r: usize, nodes: Vec<Node>) {
++impl<F: FnMut(usize, Decisions)> InOrder<F> {
++    fn decided(&self, r: usize, nodes: Decisions) {
+         *lock(&self.decided[r]) = Some(nodes);
+         // Whoever holds `next` looks for more rows once it has let go of it.
+         while let Ok(mut next) = self.next.try_lock() {
+@@ -44,9 +44,9 @@
+
+ /// Decides all of `whole`'s picture, and leaves it as deciding in raster order does: see
+ /// [`Decider::picture`].
+-pub(crate) fn picture(whole: &mut Decider, out: impl FnMut(usize, Vec<Node>) + Send) {
++pub(crate) fn picture(whole: &mut Decider, out: impl FnMut(usize, Decisions) + Send) {
+     let (rows, cols) = (whole.g.sb_rows, whole.g.sb_cols);
+-    let sb_rows: Vec<_> = (0..rows).map(|r| Mutex::new(Row { decider: whole.row(r), nodes: Vec::with_capacity(cols) })).collect();
++    let sb_rows: Vec<_> = (0..rows).map(|r| Mutex::new(Row { decider: whole.row(r), nodes: Decisions::new(cols) })).collect();
+     let last_lines: Vec<OnceLock<LastLine>> = (0..rows * cols).map(|_| OnceLock::new()).collect();
+     let in_order = InOrder { decided: (0..rows).map(|_| Mutex::new(None)).collect(), next: Mutex::new((0, out)) };
+     let superblock = |r: usize, c: usize| {
+@@ -60,7 +60,7 @@
+                 }
+             }
+         }
+-        nodes.push(decider.superblock(r * 16, c * 16));
++        decider.push_superblock(r, nodes);
+         if r + 1 < rows {
+             last_lines[r * cols + c].get_or_init(|| decider.last_line(r, c));
          }

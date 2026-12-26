@@ -129,7 +129,7 @@ pub use keying2::{InnerOuterPlan, inner_outer_plan};
 pub use noise::remove_grain_level;
 pub use noise3::{FractalGpu, NOISE_CELL, OCTAVE_SCALE_MAX, fractal_gpu, noise_offset_px, sub_scaling_ratio};
 pub use stylize3::{BumpLight, HexTile, block_reveal_passes, block_reveal_size, bump_layer_id};
-pub use textfx::{TextLayer, text_layer};
+pub use textfx::{TextLayer, text_layer, text_layer_window};
 pub use time_fx::{PixelMotion, TimewarpPlan, TwStep, pmb_plan, posterized_time, time_frames, timewarp_crop, timewarp_plan};
 // effectcraft-gpu fx_tone.
 pub use ocio::color_stabilizer_maps;
@@ -374,53 +374,48 @@ impl Buf {
     /// its place and its pixel-grid phase (see [`Buf::align`]), with transparent pixels around the
     /// picture except where the buffer ended: it resamples and blurs as before.
     pub fn trim(&mut self) {
-        let Some([x0, y0, x1, y1]) = self.trim_rect() else { return };
+        let (w, h) = (self.img.width, self.img.height);
+        let [x0, y0, x1, y1] = trim_rect(w, h, self.img.drawn_rect());
+        if [x0, y0, x1, y1] == [0, 0, w, h] {
+            return;
+        }
         let (nw, nh) = (x1 - x0, y1 - y0);
         let mut data = Vec::with_capacity(nw as usize * nh as usize);
-        for row in self.img.data.chunks_exact(self.img.width as usize).take(y1 as usize).skip(y0 as usize) {
+        for row in self.img.data.chunks_exact(w as usize).take(y1 as usize).skip(y0 as usize) {
             data.extend_from_slice(&row[x0 as usize..x1 as usize]);
         }
         self.img = Image { width: nw, height: nh, data };
         self.offset[0] -= f64::from(x0);
         self.offset[1] -= f64::from(y0);
     }
-    /// Half-open source rectangle [`Self::trim`] would retain, for consumers
-    /// that need to pad or translate the result without copying it twice.
-    pub fn trim_rect(&self) -> Option<[u32; 4]> {
-        let (w, h) = (self.img.width, self.img.height);
-        let [x0, y0, x1, y1] = self.img.drawn_rect();
-        let from = |v: u32| v.saturating_sub(2) / GRID_ALIGN * GRID_ALIGN;
-        let to = |v: u32, end: u32| v.saturating_add(2).div_ceil(GRID_ALIGN).saturating_mul(GRID_ALIGN).min(end);
-        let (x0, y0, x1, y1) = (from(x0), from(y0), to(x1, w), to(y1, h));
-        let area = self.img.data.len();
-        let (nw, nh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
-        if nw == 0 || nh == 0 || nw as usize * nh as usize > area - area / 4 {
-            return None;
-        }
-        Some([x0, y0, x1, y1])
-    }
     /// Grow by `pad` transparent pixels on every side, within [`pad_within_budget`] and as
     /// clamped by [`Image::effective_pad`].
     pub fn pad(&mut self, pad: u32) {
-        if let Some(padded) = self.grown(pad) {
+        if let Some(padded) = self.grown_copy(pad) {
             *self = padded;
         }
     }
-    /// Like [`Self::pad`] on a clone, copying the borrowed pixels just once.
+    /// Owned copy with the same limits and offset adjustment as [`Buf::pad`], without an
+    /// intermediate copy of the unpadded pixels.
     pub fn padded(&self, pad: u32) -> Self {
-        self.grown(pad).unwrap_or_else(|| self.clone())
+        self.grown_copy(pad).unwrap_or_else(|| self.clone())
     }
-    /// Number of pixels actually added on each side by [`Self::pad`].
-    pub fn effective_pad(&self, pad: u32) -> u32 {
-        self.img.effective_pad(pad_within_budget(self.img.width, self.img.height, pad))
+
+    fn grown_copy(&self, pad: u32) -> Option<Self> {
+        let eff = self.img.effective_pad(pad_within_budget(self.img.width, self.img.height, pad));
+        (eff > 0).then(|| Self { img: self.img.padded(eff), offset: self.offset.map(|v| v + eff as f64), scale: self.scale })
     }
-    fn grown(&self, pad: u32) -> Option<Self> {
-        let eff = self.effective_pad(pad);
-        if eff == 0 {
-            return None;
-        }
-        Some(Self { img: self.img.padded(eff), offset: self.offset.map(|v| v + eff as f64), scale: self.scale })
-    }
+}
+
+/// Same guard pixels, grid phase and minimum saving whether we found
+/// the bounds from pixels or know them before allocating the image.
+fn trim_rect(w: u32, h: u32, [x0, y0, x1, y1]: [u32; 4]) -> [u32; 4] {
+    let from = |v: u32| v.saturating_sub(2) / GRID_ALIGN * GRID_ALIGN;
+    let to = |v: u32, end: u32| v.saturating_add(2).div_ceil(GRID_ALIGN).saturating_mul(GRID_ALIGN).min(end);
+    let (x0, y0, x1, y1) = (from(x0), from(y0), to(x1, w), to(y1, h));
+    let area = u64::from(w) * u64::from(h);
+    let kept = u64::from(x1.saturating_sub(x0)) * u64::from(y1.saturating_sub(y0));
+    if kept == 0 || kept > area - area / 4 { [0, 0, w, h] } else { [x0, y0, x1, y1] }
 }
 
 /// The most pixels a `w` × `h` effect buffer may grow to: 16 Mpx (256 MiB of f32 RGBA) or four
