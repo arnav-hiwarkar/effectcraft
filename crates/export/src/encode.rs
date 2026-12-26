@@ -1032,7 +1032,7 @@ impl PacketRun {
     fn into_last(self) -> Option<Packet> {
         match self {
             Self::Once(mut ps) => ps.pop(),
-            Self::Held(packet, _) => Some(Arc::unwrap_or_clone(packet)),
+            Self::Held(packet, _) => Arc::into_inner(packet),
         }
     }
 }
@@ -1056,6 +1056,22 @@ impl Repeats<'_> {
             compare: compare.then(RgbaComparison::default),
             last: None,
         }
+    }
+
+    /// Hand the last picture to serial RGBA reuse instead of carrying two
+    /// copies of it. Release the batch and our packet reference before
+    /// trying to take ownership. A renderer may still hold its own input.
+    fn serial_seed(&mut self, mut frames: Vec<Arc<Pixels>>, pending: &[PacketRun]) -> Option<Vec<u8>> {
+        let last = frames.pop()?;
+        let Pixels::Rgba(bytes) = last.as_ref() else { return None };
+        let encoded = pending.last()?.packets().last()?.data.capacity();
+        if !Reuse::<Packet>::fits(bytes.len(), encoded) {
+            return None;
+        }
+        drop(frames);
+        self.last = None;
+        let rgba = last.into_rgba()?;
+        Reuse::<Packet>::fits(rgba.capacity(), encoded).then_some(rgba)
     }
 
     /// [`encode_batch`] over `frames`.
@@ -1653,7 +1669,7 @@ async fn movie_attempt(
         let packets = gops.batch(job, 0..first_end, render, cq, |n| st.advance(n)).await?;
         (vec![PacketRun::Once(packets.into_iter().flatten().collect())], Vec::new(), None)
     } else {
-        let mut first: Vec<Arc<Pixels>> = batch_frames((0..first_end).collect()).await;
+        let first: Vec<Arc<Pixels>> = batch_frames((0..first_end).collect()).await;
         let next_end = if streaming().is_some() { first_end } else { window.movie_end(first_end, run_end) };
         let cap = encode_cap();
         let (pending, ready) = job
@@ -1682,11 +1698,7 @@ async fn movie_attempt(
         let pending = pending?;
         // Keep only the last input until its sample is written. Reject oversized
         // pairs now so they never extend an input's lifetime through track setup.
-        let seed = reuse.as_ref().and_then(|_| {
-            let rgba = first.pop()?.into_rgba()?;
-            Reuse::<Packet>::fits(rgba.capacity(), pending.last()?.packets().last()?.data.capacity()).then_some(rgba)
-        });
-        drop(first);
+        let seed = reuse.as_ref().and_then(|_| repeats.serial_seed(first, &pending));
         st.advance(first_end)?;
         (pending, ready, seed)
     };
@@ -2069,6 +2081,22 @@ mod tests {
         fn flush(&mut self) -> Result<Vec<Packet>> {
             Ok(vec![])
         }
+    }
+
+    #[test]
+    fn serial_seed_takes_the_last_held_picture_and_packet_without_copying() {
+        let mut repeats = Repeats::new(OutputFormat::ProRes, BitDepth::Bpc8, true, 1);
+        let bytes = vec![42; 32];
+        let input = bytes.as_ptr();
+        let picture = Arc::new(Pixels::Rgba(bytes));
+        let packet = Arc::new(Packet { data: vec![9; 16], key: true, cto: 0 });
+        let output = packet.data.as_ptr();
+        repeats.last = Some((picture.clone(), packet.clone()));
+        let pending = PacketRun::Held(packet, 2);
+        let seed = repeats.serial_seed(vec![picture.clone(), picture], std::slice::from_ref(&pending)).unwrap();
+        let taken = pending.into_last().unwrap();
+        assert_eq!(seed.as_ptr(), input);
+        assert_eq!(taken.data.as_ptr(), output);
     }
 
     #[test]
