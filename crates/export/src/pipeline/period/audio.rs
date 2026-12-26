@@ -148,6 +148,24 @@ fn hidden_matte_shutter_changes_only_between_centers_and_replays_from_the_right_
             assert!(contrast > 0.2, "exposure at frame {i}: left {left}, right {right}");
         }
     });
+
+    // With the output shutter disabled the intermediate poses disappear.
+    // Trimming the hidden provider must still invalidate the affected groups.
+    let settings = RenderSettings { motion_blur: false, ..Default::default() };
+    let output = OutputModule::for_format(OutputFormat::Hevc);
+    let destinations = |project: &Project| {
+        let job = job(project, id, &settings, &output, "matte.mp4");
+        let mut cx = Cx::new(&job);
+        cx.exact_holds = false;
+        let comp = cx.comp().unwrap();
+        assert!(super::image_period(&cx, comp, FRAMES, 1 << 20).is_none());
+        super::plan(&cx, comp, FRAMES, GROUP, true, 1 << 20).unwrap_or_default().iter().map(|h| h.at).collect::<Vec<_>>()
+    };
+    assert_eq!(destinations(&project), [3, 6, 9, 12]);
+    project.comp_mut(id).unwrap().layers[0].out_point = RATE.tick_of(11);
+    assert_eq!(destinations(&project), [3, 6]);
+    project.comp_mut(id).unwrap().layers[1].blend_mode = BlendMode::Dissolve;
+    assert!(destinations(&project).is_empty());
 }
 
 fn assert_seeks(project: &Project, id: ItemId, frames: usize, verify: impl Fn(usize, &Image)) {

@@ -135,3 +135,37 @@ seek across each seam, check sync positions, presentation coverage, fractional
 audio timing and tail duration. Reject any artefact, stale source, global
 rate splice or missing sample. Reject the performance hypothesis if the
 overflow cases gain no end-to-end time.
+
+## Repeated solid mattes and placement blur
+
+With `EFFECTCRAFT_SPLICE_REPLAY=1`, the cold software HEVC dictionary can
+also compare plain 2D solid stacks using track mattes, Normal or Screen,
+and Preserve Transparency. The existing CPU, source, sample, packet and
+output restrictions still apply. The composition may have up to eight
+solids. Only Position can animate. Effects, masks, expressions, parenting,
+adjustments and 3D remain outside this proof. Image and whole-period
+replay retain their original eligibility.
+
+Compare every frame's activation and exact position across the whole
+stack, including hidden matte sources and the backdrop. On a candidate
+match, compare the adaptive sample count and every finite placement
+matrix bit for each moving shutter. The renderer uses the same solid
+raster dimensions, travel probes and sample iterator as drawing. This
+costs transform evaluations without a source raster or canvas. Stop
+discovering hits after 8192 layer-frame comparisons of shutters, keeping
+completed proofs. Matching centers with different exposures can exhaust
+this budget before a later loop.
+
+Each dictionary slot keeps both the original timeline index for the
+shutter and the fresh packet offset for the mux. In A A B A B the first
+B starts at timeline group two and fresh group one. The seek test moves
+a hidden matte in opposite directions only between frame centers. It
+requires both distinct encodes, full forward and cold seek equality,
+and a fresh final singleton. Disabling blur makes the movements irrelevant.
+Trimming the provider must still change eligibility.
+
+Measure cold wall time, planning time, planned and muxed frames, and peak
+memory against ordinary export. Include aligned repeated cards, long
+titles with short solid transitions, unique motion, off-grid cuts, and
+4K holds. Keep disk hits separate. A high replay count alone cannot
+establish an export speedup.
