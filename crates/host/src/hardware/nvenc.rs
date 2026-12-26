@@ -221,7 +221,18 @@ impl HardwareVideo for Movie<'_> {
         one_picture: &dyn Fn(Duration) -> bool,
         tail: &dyn Fn(Duration) -> u64,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
-        self.encoder.open_scene(r, stop, self.scene, self.graphics, one_picture, tail)
+        self.open_with_scene_hints(r, stop, one_picture, tail, &|| false)
+    }
+
+    fn open_with_scene_hints<'a>(
+        &'a self,
+        r: &HardwareRequest,
+        stop: Option<&'a AtomicBool>,
+        one_picture: &dyn Fn(Duration) -> bool,
+        tail: &dyn Fn(Duration) -> u64,
+        screen_graphics: &dyn Fn() -> bool,
+    ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+        self.encoder.open_scene(r, stop, super::SceneHints::new(self.scene, self.graphics, one_picture, tail, screen_graphics))
     }
 }
 

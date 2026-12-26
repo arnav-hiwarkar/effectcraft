@@ -585,11 +585,19 @@ fn a_small_matted_or_preserving_layer_matches_the_whole_canvas_bit_for_bit() {
     }
     for blur in [false, true] {
         layer.switches.motion_blur = blur;
-        for kind in [None, Some(MatteKind::Alpha), Some(MatteKind::LumaInverted)] {
+        for kind in [None, Some(MatteKind::Alpha), Some(MatteKind::AlphaInverted), Some(MatteKind::Luma), Some(MatteKind::LumaInverted)] {
             layer.track_matte = kind.map(|kind| TrackMatte { layer: matte_id, kind });
             for preserve in [false, true] {
                 layer.preserve_transparency = preserve;
-                for mode in [BlendMode::Normal, BlendMode::Screen, BlendMode::Dissolve, BlendMode::StencilAlpha] {
+                for mode in [
+                    BlendMode::Normal,
+                    BlendMode::Screen,
+                    BlendMode::Dissolve,
+                    BlendMode::StencilAlpha,
+                    BlendMode::StencilLuma,
+                    BlendMode::SilhouetteAlpha,
+                    BlendMode::SilhouetteLuma,
+                ] {
                     layer.blend_mode = mode;
                     if kind.is_none() && !preserve {
                         continue;
@@ -599,7 +607,11 @@ fn a_small_matted_or_preserving_layer_matches_the_whole_canvas_bit_for_bit() {
                     let st = r.styled_to_blend(r.styled(&ctx, &layer, None).unwrap());
                     r.place(&ctx, &layer, &st.body, &mut iso, BlendMode::Normal, 1.0);
                     r.composite_iso(&ctx, &layer, iso, &mut full, ctx.opacity(&layer) as f32);
-                    r.draw_layer(&ctx, &layer, &mut actual, false);
+                    let damage = r.draw_layer(&ctx, &layer, &mut actual, false);
+                    if !preserve && matches!(mode, BlendMode::SilhouetteAlpha | BlendMode::SilhouetteLuma) {
+                        let crate::color::Region::Rect(rect) = damage else { panic!("expected a local silhouette, got {damage:?}") };
+                        assert!((rect.x1 - rect.x0) * (rect.y1 - rect.y0) < 200 * 100 / 4);
+                    }
                     assert_ne!(full.data, backdrop.data);
                     assert!(
                         actual.data.iter().zip(&full.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
@@ -891,6 +903,191 @@ fn linear_blend_converts_the_covered_output_of_local_and_full_input_stacks() {
     }
 }
 
+#[test]
+fn clipped_fill_and_matte_shutters_keep_separate_origins_and_blurred_edges() {
+    use crate::color::PxRect;
+    use effectcraft_project::BitDepth;
+    use effectcraft_raster::Pack;
+
+    let (mut p, cid, comp) = setup();
+    let end = Tick::from_seconds_f64(1.0);
+    let mut fill = solid(&mut p, &comp, [0.75, 0.25, 0.5], 179, 93);
+    let mut matte = solid(&mut p, &comp, [0.2, 0.8, 0.7], 39, 17);
+    let back = solid(&mut p, &comp, [0.1, 0.2, 0.3], 200, 100);
+    fill.switches.motion_blur = true;
+    fill.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([15.0, 10.0, 0.0])), Keyframe::new(end, Value::Vec3([180.0, 85.0, 0.0]))];
+    fill.blend_mode = BlendMode::Screen;
+    fill.preserve_transparency = true;
+    matte.switches.video = false;
+    matte.switches.motion_blur = true;
+    matte.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([150.0, 82.0, 100.0]);
+    matte.props.prop_mut("transform/rotation").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Scalar(-90.0)), Keyframe::new(end, Value::Scalar(175.0))];
+    add_effect_200(&mut p, &mut matte, "ec.blur.gaussian", &[("blurriness", Value::Scalar(5.0)), ("repeatEdge", Value::Bool(false))]);
+    let t = Tick::from_seconds_f64(0.5);
+    let rect = PxRect { x0: 93, y0: 37, x1: 128, y1: 74 };
+    for kind in [MatteKind::Alpha, MatteKind::LumaInverted] {
+        fill.track_matte = Some(TrackMatte { layer: matte.id, kind });
+        let c = p.comp_mut(cid).unwrap();
+        c.enable_motion_blur = true;
+        c.layers.clear();
+        c.layers.extend([matte.clone(), fill.clone(), back.clone()]);
+        for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+            p.settings.bit_depth = depth;
+            let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+            let full = r.comp_frame_cpu(cid, t).crop(93, 37, 35, 37);
+            assert!(full.data.iter().any(|px| *px != full.data[0]));
+            let actual = r.comp_region(cid, t, rect);
+            assert_eq!(actual, full, "{kind:?} {depth:?}");
+            assert_eq!(r.comp_region_packed(cid, t, rect, Pack::Straight), full.packed(Pack::Straight));
+        }
+    }
+}
+
+/// Pre-place the matte on the entire canvas for the reference. This avoids
+/// sharing either the compact provider or its overlap logic with draw_layer.
+#[test]
+fn a_large_fill_and_small_moving_matte_match_independent_full_placements() {
+    let (mut p, cid, comp) = setup();
+    let mut matte = solid(&mut p, &comp, [0.12, 0.64, 0.33], 19, 11);
+    matte.switches.video = false;
+    matte.switches.motion_blur = true;
+    matte.in_point = Tick::from_seconds_f64(0.1);
+    matte.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(67.0);
+    matte.props.prop_mut("transform/position").unwrap().keys = vec![
+        Keyframe::new(Tick::ZERO, Value::Vec3([-60.5, 48.25, 0.0])),
+        Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([189.5, 48.25, 0.0])),
+    ];
+    let mut fill = solid(&mut p, &comp, [0.7, 0.21, 0.58], 201, 101);
+    fill.props.prop_mut("transform/position").unwrap().value = Value::Vec3([100.5, 50.5, 0.0]);
+    fill.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(83.0);
+    let c = p.comp_mut(cid).unwrap();
+    c.enable_motion_blur = true;
+    c.layers.extend([matte, fill]);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let backdrop = crate::Image::filled(200, 100, [0.08, 0.14, 0.32, 0.63]);
+    // Inactive, entirely offscreen, clipped at the left edge, then inside.
+    for time in [0.0, 0.12, 0.24, 0.7] {
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(time));
+        let provider = &ctx.comp.layers[0];
+        let mut mask = crate::Image::new(200, 100);
+        if provider.is_active_at(ctx.time) {
+            let buf = r.layer_buf(&ctx, provider).unwrap();
+            r.place(&ctx, provider, &buf, &mut mask, BlendMode::Normal, ctx.opacity(provider) as f32);
+        }
+        let mut layer = ctx.comp.layers[1].clone();
+        let mut body = crate::Image::new(200, 100);
+        let st = r.styled_to_blend(r.styled(&ctx, &layer, None).unwrap());
+        r.place(&ctx, &layer, &st.body, &mut body, BlendMode::Normal, 1.0);
+        for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
+            layer.track_matte = Some(TrackMatte { layer: provider.id, kind });
+            for (mode, preserve) in [(BlendMode::Normal, false), (BlendMode::Screen, true), (BlendMode::Dissolve, false), (BlendMode::StencilAlpha, false)] {
+                layer.blend_mode = mode;
+                layer.preserve_transparency = preserve;
+                let (mut full, mut actual) = (backdrop.clone(), backdrop.clone());
+                r.composite_iso_with(&ctx, &layer, body.clone(), &mut full, ctx.opacity(&layer) as f32, Some(mask.clone()));
+                r.draw_layer(&ctx, &layer, &mut actual, false);
+                assert!(
+                    actual.data.iter().zip(&full.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
+                    "{kind:?} {mode:?} at {time}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn matte_rounding_tracks_the_blend_including_the_inverted_exterior() {
+    use crate::color::Region;
+    use effectcraft_project::BitDepth;
+
+    for (depth, masked) in [(BitDepth::Bpc8, false), (BitDepth::Bpc16, false), (BitDepth::Bpc8, true), (BitDepth::Bpc16, true)] {
+        let (mut p, cid, comp) = setup();
+        p.settings.bit_depth = depth;
+        let (w, h) = if masked { (200, 100) } else { (17, 13) };
+        let mut matte = solid(&mut p, &comp, [0.31, 0.18, 0.87], w, h);
+        matte.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(61.0);
+        if masked {
+            let path = ShapePath::rect([29.25, 54.75], 17.0, 13.0);
+            let mask = build::mask(&mut Ids(&mut p.next_id), "Mask", path, MaskMode::Add, [255, 0, 0]);
+            matte.props.sub_mut("masks").unwrap().children.push(mask.into());
+        } else {
+            matte.props.prop_mut("transform/position").unwrap().value = Value::Vec3([37.5, 60.5, 0.0]);
+        }
+        let mut fill = solid(&mut p, &comp, [0.72, 0.43, 0.54], 200, 100);
+        fill.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(79.0);
+        let id = matte.id;
+        p.comp_mut(cid).unwrap().layers.extend([matte, fill]);
+        let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+        let provider = &ctx.comp.layers[0];
+        let mut mask = crate::Image::new(200, 100);
+        let buf = r.layer_buf(&ctx, provider).unwrap();
+        r.place(&ctx, provider, &buf, &mut mask, BlendMode::Normal, ctx.opacity(provider) as f32);
+        let mut layer = ctx.comp.layers[1].clone();
+        let mut body = crate::Image::new(200, 100);
+        let st = r.styled_to_blend(r.styled(&ctx, &layer, None).unwrap());
+        r.place(&ctx, &layer, &st.body, &mut body, BlendMode::Normal, 1.0);
+        for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
+            layer.track_matte = Some(TrackMatte { layer: id, kind });
+            let mut image = crate::Image::new(200, 100);
+            let changed = r.draw_layer(&ctx, &layer, &mut image, true);
+            let mut full = crate::Image::new(200, 100);
+            r.composite_iso_with(&ctx, &layer, body.clone(), &mut full, ctx.opacity(&layer) as f32, Some(mask.clone()));
+            assert_eq!(image.data, full.data, "{depth:?} {kind:?} masked {masked}");
+            r.pipe.quantize(&mut full);
+            assert_ne!(image.data, full.data, "{depth:?} {kind:?} must exercise rounding");
+            if matches!(kind, MatteKind::Alpha | MatteKind::Luma) {
+                let Region::Rect(rect) = changed else { panic!("expected a compact blend for {kind:?}") };
+                assert!((rect.x1 - rect.x0) * (rect.y1 - rect.y0) < image.width * image.height / 4);
+            }
+            r.pipe.quantize_region(&mut image, changed, None);
+            assert_eq!(image.data, full.data, "{depth:?} {kind:?} {changed:?}");
+        }
+    }
+}
+
+#[test]
+fn a_canvas_sized_matte_crossing_a_small_fill_matches_full_placement() {
+    for opacity in [0.0, 58.0, 100.0] {
+        let (mut p, cid, comp) = setup();
+        let mut matte = solid(&mut p, &comp, [0.63, 0.22, 0.08], 200, 100);
+        matte.switches.video = false;
+        matte.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(opacity);
+        matte.props.prop_mut("transform/position").unwrap().value = Value::Vec3([114.0, 50.0, 0.0]);
+        let mut fill = solid(&mut p, &comp, [0.41, 0.33, 0.19], 21, 19);
+        fill.props.prop_mut("transform/position").unwrap().value = Value::Vec3([14.5, 47.5, 0.0]);
+        fill.preserve_transparency = true;
+        fill.blend_mode = BlendMode::Screen;
+        p.comp_mut(cid).unwrap().layers.extend([matte, fill]);
+        for clip in [None, Some(crate::color::PxRect { x0: 9, y0: 42, x1: 190, y1: 94 })] {
+            let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+            r.clip = clip;
+            let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+            let provider = &ctx.comp.layers[0];
+            let buf = r.layer_buf(&ctx, provider).unwrap();
+            let mut mask = crate::Image::new(200, 100);
+            r.place(&ctx, provider, &buf, &mut mask, BlendMode::Normal, ctx.opacity(provider) as f32);
+            let mut layer = ctx.comp.layers[1].clone();
+            let st = r.styled_to_blend(r.styled(&ctx, &layer, None).unwrap());
+            let mut body = crate::Image::new(200, 100);
+            r.place(&ctx, &layer, &st.body, &mut body, BlendMode::Normal, 1.0);
+            for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
+                layer.track_matte = Some(TrackMatte { layer: provider.id, kind });
+                let mut actual = crate::Image::filled(200, 100, [0.1, 0.08, 0.14, 0.51]);
+                let mut full = actual.clone();
+                r.composite_iso_with(&ctx, &layer, body.clone(), &mut full, 1.0, Some(mask.clone()));
+                r.draw_layer(&ctx, &layer, &mut actual, false);
+                assert!(
+                    actual.data.iter().zip(&full.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
+                    "{kind:?}, opacity {opacity}, clip {clip:?}"
+                );
+            }
+        }
+    }
+}
+
 /// Only what an adjustment layer covers, and what its blur reads around that, is worked out.
 #[test]
 fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
@@ -935,10 +1132,21 @@ fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
         (vec![("ec.blur.fastbox", vec![("radius", Value::Scalar(1.75)), ("dimensions", Value::Enum(1))])], 1e-5),
         (vec![blur(4.0), ("ec.channel.invert", vec![]), blur(5.0)], 0.0),
         (vec![blur(14.0), ("ec.blur.fastbox", vec![("radius", Value::Scalar(2.5)), ("iterations", Value::Scalar(3.0))])], 1e-5),
+        (
+            vec![
+                ("ec.blur.gaussian", vec![("blurriness", Value::Scalar(4.5)), ("dimensions", Value::Enum(1))]),
+                ("ec.blur.fastbox", vec![("radius", Value::Scalar(1.25)), ("iterations", Value::Scalar(3.0)), ("dimensions", Value::Enum(2))]),
+            ],
+            1e-5,
+        ),
+        (vec![("ec.blur.directional", vec![("length", Value::Scalar(27.5)), ("direction", Value::Scalar(63.0))]), blur(3.0)], 1e-5),
     ];
     let mut layers = Vec::new();
+    let mut spinning = small.clone();
+    spinning.props.prop_mut("transform/rotation").unwrap().keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(-240.0)), Keyframe::new(end, Value::Scalar(310.0))];
+    spinning.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([160.0, 65.0, 100.0]);
     for (stack, tolerance) in &stacks {
-        for base in [&small, &masked] {
+        for base in [&small, &masked, &spinning] {
             let mut layer = base.clone();
             layer.switches.adjustment = true;
             if stack.iter().any(|(id, _)| *id == "ec.blur.directional") {
@@ -1069,6 +1277,48 @@ fn a_mostly_empty_precomp_draws_the_same_without_its_margins() {
         assert_ne!(expected.data, blank.data);
         let worst = actual.data.iter().flatten().zip(expected.data.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
         assert!(worst <= 1e-4, "layer {n}: {worst}");
+    }
+}
+
+#[test]
+fn a_trimmed_rotating_precomp_keeps_the_untrimmed_shutter_grid_and_blur_reach() {
+    let (mut p, cid, comp) = setup();
+    let end = Tick::from_seconds_f64(1.0);
+    let mut inner = Comp::new(513, 257, FrameRate::FPS_30, end);
+    let mut dot = solid(&mut p, &inner, [0.3, 0.6, 0.9], 17, 13);
+    dot.props.prop_mut("transform/position").unwrap().value = Value::Vec3([279.0, 146.0, 0.0]);
+    inner.layers.push(dot);
+    let item = p.add_item("Spinning", Label::Red, None, ItemKind::Comp(inner.into()));
+    let mut layer = build::layer(&mut p, &comp, "Pre", LayerSource::Comp { item }, (513, 257), None);
+    layer.switches.motion_blur = true;
+    layer.props.prop_mut("transform/rotation").unwrap().keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(0.0)), Keyframe::new(end, Value::Scalar(360.0))];
+    layer.props.prop_mut("transform/scale").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([68.0, 90.0, 100.0])), Keyframe::new(end, Value::Vec3([153.0, 115.0, 100.0]))];
+    let c = p.comp_mut(cid).unwrap();
+    c.enable_motion_blur = true;
+    c.motion_blur_samples = 2;
+    for pass in 0..3 {
+        if pass == 1 {
+            add_effect_200(&mut p, &mut layer, "ec.blur.gaussian", &[("blurriness", Value::Scalar(4.0)), ("repeatEdge", Value::Bool(false))]);
+        } else if pass == 2 {
+            let params = [("radius", Value::Scalar(3.5)), ("iterations", Value::Scalar(3.0)), ("repeatEdge", Value::Bool(false))];
+            add_effect_200(&mut p, &mut layer, "ec.blur.fastbox", &params);
+        }
+        let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(0.5));
+        let full = r.apply_effects(&ctx, &layer, r.masked_source(&ctx, &layer).unwrap(), false);
+        let trimmed = r.content_buf(&ctx, &layer).unwrap();
+        assert!(trimmed.img.data.len() < full.img.data.len());
+        let expected = r.placement(&ctx, &layer, &full);
+        assert!(expected.matrices.len() > ctx.comp.motion_blur_samples as usize);
+        assert_eq!(r.placement(&ctx, &layer, &trimmed).matrices.len(), expected.matrices.len());
+        let mut reference = crate::Image::new(200, 100);
+        r.place(&ctx, &layer, &full, &mut reference, BlendMode::Normal, 1.0);
+        assert!(reference.alpha_bounds().is_some());
+        let mut actual = crate::Image::new(200, 100);
+        r.draw_layer(&ctx, &layer, &mut actual, true);
+        let worst = actual.data.iter().flatten().zip(reference.data.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(worst <= 1e-4, "pass {pass}: {worst}");
     }
 }
 
@@ -1261,6 +1511,87 @@ fn small_matte_limits_a_large_fill_only_for_positive_modes() {
                         assert_eq!(region, crate::color::Region::Empty);
                     }
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn exceptional_matte_damage_follows_the_selected_channels() {
+    let (mut p, cid, comp) = setup();
+    let mut matte = solid(&mut p, &comp, [f32::NAN, 0.5, 0.2], 12, 8);
+    matte.props.prop_mut("transform/position").unwrap().value = Value::Vec3([64.0, 44.0, 0.0]);
+    let mut card = solid(&mut p, &comp, [0.2, 0.4, 0.7], 10, 10);
+    card.props.prop_mut("transform/position").unwrap().value = Value::Vec3([30.0, 30.0, 0.0]);
+    p.comp_mut(cid).unwrap().layers.extend([matte, card]);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+    let provider = &ctx.comp.layers[0];
+    let mut layer = ctx.comp.layers[1].clone();
+    for kind in [MatteKind::Alpha, MatteKind::AlphaInverted, MatteKind::Luma, MatteKind::LumaInverted] {
+        layer.track_matte = Some(TrackMatte { layer: provider.id, kind });
+        let mut image = crate::Image::new(200, 100);
+        let crate::color::Region::Rect(rect) = r.draw_layer(&ctx, &layer, &mut image, false) else {
+            panic!("expected bounded damage for {kind:?}");
+        };
+        let luma = matches!(kind, MatteKind::Luma | MatteKind::LumaInverted);
+        assert_eq!(image.get(64, 44)[3].is_nan(), luma, "{kind:?}");
+        assert_eq!((rect.x0..rect.x1).contains(&64) && (rect.y0..rect.y1).contains(&44), luma, "{kind:?}");
+        assert!(rect.x0 > 0 && rect.y0 > 0 && rect.x1 < 100 && rect.y1 < 75, "{kind:?} {rect:?}");
+        assert_eq!(image.get(30, 30)[3] > 0.0, matches!(kind, MatteKind::AlphaInverted | MatteKind::LumaInverted));
+    }
+}
+
+/// A half-frame shutter already fits in an isolated image. Its positive
+/// matte should still limit both the shutter and the final rounding pass.
+#[test]
+fn an_isolatable_shutter_uses_the_smaller_positive_matte() {
+    use crate::color::Region;
+
+    let (mut p, cid, comp) = setup();
+    let mut matte = solid(&mut p, &comp, [0.19, 0.61, 0.37], 13, 9);
+    matte.switches.video = false;
+    matte.props.prop_mut("transform/position").unwrap().value = Value::Vec3([34.75, 43.25, 0.0]);
+    matte.out_point = Tick::from_seconds_f64(0.75);
+    let mut card = solid(&mut p, &comp, [0.36, 0.25, 0.78], 131, 69);
+    card.switches.motion_blur = true;
+    card.blend_mode = BlendMode::Screen;
+    card.props.prop_mut("transform/position").unwrap().keys = vec![
+        Keyframe::new(Tick::ZERO, Value::Vec3([25.5, 45.25, 0.0])),
+        Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([174.5, 55.25, 0.0])),
+    ];
+    let c = p.comp_mut(cid).unwrap();
+    c.enable_motion_blur = true;
+    c.layers.extend([matte, card]);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    for time in [0.5, 0.8] {
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(time));
+        let provider = &ctx.comp.layers[0];
+        let mut mask = crate::Image::new(200, 100);
+        if provider.is_active_at(ctx.time) {
+            let buf = r.layer_buf(&ctx, provider).unwrap();
+            r.place(&ctx, provider, &buf, &mut mask, BlendMode::Normal, 1.0);
+        }
+        let mut layer = ctx.comp.layers[1].clone();
+        let st = r.styled_to_blend(r.styled(&ctx, &layer, None).unwrap());
+        assert!(r.placement(&ctx, &layer, &st.body).matrices.len() > 1);
+        let mut body = crate::Image::new(200, 100);
+        r.place(&ctx, &layer, &st.body, &mut body, BlendMode::Normal, 1.0);
+        for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
+            layer.track_matte = Some(TrackMatte { layer: provider.id, kind });
+            let mut actual = crate::Image::filled(200, 100, [0.12, 0.08, 0.21, 0.55]);
+            let mut full = actual.clone();
+            r.composite_iso_with(&ctx, &layer, body.clone(), &mut full, 1.0, Some(mask.clone()));
+            let region = r.draw_layer(&ctx, &layer, &mut actual, false);
+            assert!(actual.data.iter().zip(&full.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{kind:?} at {time}");
+            if matches!(kind, MatteKind::Alpha | MatteKind::Luma) {
+                if provider.is_active_at(ctx.time) {
+                    assert!(matches!(region, Region::Rect(r) if r.x1 < 60 && r.y1 < 60));
+                } else {
+                    assert_eq!(region, Region::Empty);
+                }
+            } else {
+                assert!(matches!(region, Region::Rect(r) if r.x1 > 150));
             }
         }
     }
