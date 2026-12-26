@@ -23,7 +23,8 @@ The app attaches a GPU, layer caches and, by default, a disk cache to every expo
 |---|---|
 |Exact holds|Yes, once the job has settled on the CPU. Each reused picture passes on the record of the files it was drawn from.|
 |Tiles, card holds|Yes, on the same terms.|
-|Affine holds, period and splice replay|No. They need a job with no GPU and no disk cache.|
+|Affine holds|Yes for movies settled on the CPU. The held picture carries its file record across batches.|
+|Period and splice replay|No. They need a job with no GPU and no disk cache.|
 |PNG cycles, matte reuse|No. They need a job with no disk cache.|
 |Effect plan, AAC worker|Neither condition stops them.|
 
