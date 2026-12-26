@@ -468,6 +468,55 @@ mod tests {
     }
 
     #[test]
+    fn queue_services_allow_a_uniform_4k_grade_but_an_expression_vetoes_it() {
+        struct Unused;
+        impl effectcraft_render::ExprHost for Unused {
+            fn eval(
+                &self,
+                _: &effectcraft_render::EvalCtx,
+                _: &effectcraft_project::Layer,
+                _: &effectcraft_project::Property,
+                _: &Value,
+            ) -> Result<Value, String> {
+                panic!("tile proof must not execute expressions");
+            }
+        }
+
+        let mut project = Project::default();
+        project.settings.bit_depth = BitDepth::Bpc32;
+        let rate = FrameRate::FPS_25;
+        let mut comp = Comp::new(3840, 2160, rate, rate.tick_of(8));
+        let solid = Solid { width: comp.width, height: comp.height, color: [0.734, 0.205, 0.461], pixel_aspect: 1.0 };
+        let item = project.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
+        let mut card = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (comp.width, comp.height), None);
+        let tint = effectcraft_effects::instantiate(
+            effectcraft_effects::find("ec.color.tint").unwrap(),
+            &mut build::Ids(&mut project.next_id),
+            "Tint",
+            [3840.0, 2160.0],
+        );
+        card.props.sub_mut("effects").unwrap().children.push(tint.into());
+        comp.layers.push(card);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let cache = effectcraft_render::LayerCache::new(1024);
+        let proof = |project: &Project| {
+            let mut job = job(project, id, &settings, &output);
+            job.options.caches = Some(crate::JobCaches { cpu: &cache, gpu: &cache });
+            job.expr = Some(&Unused);
+            cards(&Cx::new(&job), None, &[0])
+        };
+        let poses = proof(&project).unwrap();
+        let image = Grid::new(3840, 2160, &[], &poses[0]).image(&poses[0], Pipe::of(&project.settings));
+        assert!(image.data.len() < 3840 * 2160 / 10);
+        assert!(image.data.iter().all(|p| p[3] > 0.0));
+        project.comp_mut(id).unwrap().layers[0].props.prop_mut("effects/#1/amount").unwrap().expr =
+            Some(effectcraft_project::Expression { text: "time".into(), enabled: true });
+        assert!(proof(&project).is_none());
+    }
+
+    #[test]
     fn a_spatial_node_vetoes_even_an_inactive_layer_before_any_tile_is_published() {
         let (mut project, id) = scene(BitDepth::Bpc32);
         let settings = RenderSettings::default();
