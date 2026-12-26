@@ -3,6 +3,8 @@
 //! Frames are then asked for a GOP apart, so a comp that draws movie footage keeps
 //! one stream: a movie's one decoder would restart at a keyframe on each jump.
 
+mod budget;
+
 use std::collections::VecDeque;
 use std::ops::Range;
 
@@ -39,9 +41,28 @@ pub(crate) struct Gops<E, P> {
     /// The stream's first group, in the output.
     start: u64,
     total: u64,
-    buffered: usize,
+    buffered: budget::Queued,
     /// Whether the encoders take whole GOPs in turn ([`Gops::batch`]).
     closed: bool,
+}
+
+/// The first error ends the stream. Discard future packets and their charges even if the
+/// caller holds on to the scheduler after an error or drops a suspended batch.
+struct Batch<'a, P> {
+    ready: &'a mut [VecDeque<(P, usize)>],
+    buffered: &'a mut budget::Queued,
+    complete: bool,
+}
+
+impl<P> Drop for Batch<'_, P> {
+    fn drop(&mut self) {
+        if !self.complete {
+            for lane in self.ready.iter_mut() {
+                lane.clear();
+            }
+            self.buffered.clear();
+        }
+    }
 }
 
 impl<E: Send, P: Send> Gops<E, P> {
@@ -59,14 +80,22 @@ impl<E: Send, P: Send> Gops<E, P> {
             keyint: keyint.max(1),
             start: frames.start / keyint.max(1),
             total: frames.end,
-            buffered: 0,
+            buffered: budget::Queued::new(n > 1),
             closed: n > 1,
         })
     }
 
     /// Encoders that frames reach by a caller's own scheme (not [`Gops::batch`]).
     pub fn serial(encoders: Vec<E>) -> Self {
-        Self { ready: encoders.iter().map(|_| VecDeque::new()).collect(), encoders, keyint: 1, start: 0, total: 0, buffered: 0, closed: false }
+        Self {
+            ready: encoders.iter().map(|_| VecDeque::new()).collect(),
+            encoders,
+            keyint: 1,
+            start: 0,
+            total: 0,
+            buffered: budget::Queued::default(),
+            closed: false,
+        }
     }
 
     pub fn parallel(&self) -> bool {
@@ -112,19 +141,18 @@ impl<E: Send, P: Send> Gops<E, P> {
             progress(encoded)?;
             return Ok(out);
         }
+        let mut batch = Batch { ready: &mut self.ready, buffered: &mut self.buffered, complete: false };
         let mut out = Vec::new();
         for k in range {
             let i = lane(k);
-            if let Some((packet, bytes)) = self.ready[i].pop_front() {
-                self.buffered -= bytes;
+            if let Some((packet, bytes)) = batch.ready[i].pop_front() {
+                batch.buffered.consume(bytes);
                 out.push(packet);
                 continue;
             }
-            let (encoders, ready) = (&mut self.encoders[i..], &mut self.ready[i..]);
+            let (encoders, ready) = (&mut self.encoders[i..], &mut batch.ready[i..]);
             let mut indices = vec![k];
-            // At 64 MiB of queued packets, advance only the next frame due.
-            // At most one batch of new packets can cross the watermark.
-            if self.buffered < 64 << 20 {
+            if !batch.buffered.full() {
                 // Auto's CPU cap can settle, and a lost GPU bring one in, after the
                 // lanes were made: it bounds the frames rendered and encoded at once.
                 let ahead = job.cpu_cap().map_or(usize::MAX, |cap| cap.saturating_sub(1));
@@ -138,6 +166,12 @@ impl<E: Send, P: Send> Gops<E, P> {
                     indices.push(next);
                 }
             }
+            // Reserve only when there is work ahead. A competing export can make progress
+            // (including a nested Rayon export) without waiting for our queues to drain.
+            let growth = if indices.len() > 1 { batch.buffered.reserve() } else { None };
+            if growth.is_none() {
+                indices.truncate(1);
+            }
             let encoded = indices.len() as u64;
             let frames = render(indices.clone()).await;
             let packets = job.timed(Stage::Encode, || {
@@ -148,14 +182,16 @@ impl<E: Send, P: Send> Gops<E, P> {
                 if j == 0 {
                     out.push(packet);
                 } else {
-                    let bytes = size + size_of::<(P, usize)>();
+                    let bytes = size.saturating_add(size_of::<(P, usize)>());
                     ready[j].push_back((packet, bytes));
-                    self.buffered += bytes;
+                    batch.buffered.add(bytes);
                 }
             }
+            drop(growth);
             progress(encoded)?;
         }
         progress(0)?;
+        batch.complete = true;
         Ok(out)
     }
 }
@@ -163,6 +199,7 @@ impl<E: Send, P: Send> Gops<E, P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use effectcraft_render::passes::block_on;
 
     #[test]
     fn only_independent_gops_that_fit_can_run_together() {
@@ -189,10 +226,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn large_packets_pause_lookahead_and_worker_errors_reach_the_caller() {
+    fn with_job(f: impl FnOnce(Cx<'_>)) {
         use effectcraft_project::{Comp, ItemKind, Project, render_queue::RenderSettings};
-        use effectcraft_render::{NoFootage, passes::block_on};
+        use effectcraft_render::NoFootage;
         use effectcraft_time::{FrameRate, Tick};
 
         let mut project = Project::default();
@@ -213,22 +249,115 @@ mod tests {
             nested_switches: true,
             options: Default::default(),
         };
-        let cx = Cx::new(&job);
-        let comp = cx.comp().unwrap();
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
-        let mut gops = pool.install(|| Gops::new(&cx, 4, 16, 16, 0..13, || Ok(Vec::new()))).unwrap();
-        let encode = |seen: &mut Vec<u64>, _: &Vec<u8>, k| {
-            if k == 12 {
-                return Err(crate::ExportError::Encode("last GOP failed".into()));
-            }
-            seen.push(k);
-            Ok((k, 128 << 20)) // Charge a large packet without allocating it.
-        };
-        let render = |ks| cx.frames(comp, ks, |_, _| vec![]);
-        assert_eq!(block_on(gops.batch(&cx, 0..4, render, encode, |_| Ok(()))).unwrap(), [0, 1, 2, 3]);
-        assert_eq!(gops.encoders[1], [4], "stop after the first oversized packet");
-        assert_eq!(block_on(gops.batch(&cx, 4..8, render, encode, |_| Ok(()))).unwrap(), [4, 5, 6, 7]);
-        let err = block_on(gops.batch(&cx, 8..9, render, encode, |_| Ok(())));
-        assert!(matches!(err, Err(crate::ExportError::Encode(e)) if e == "last GOP failed"));
+        f(Cx::new(&job));
+    }
+
+    #[test]
+    fn large_packets_pause_lookahead_and_worker_errors_reach_the_caller() {
+        with_job(|cx| {
+            let comp = cx.comp().unwrap();
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+            let mut gops = pool.install(|| Gops::new(&cx, 4, 16, 16, 0..13, || Ok(Vec::new()))).unwrap();
+            let encode = |seen: &mut Vec<u64>, _: &Vec<u8>, k| {
+                if k == 12 {
+                    return Err(crate::ExportError::Encode("last GOP failed".into()));
+                }
+                seen.push(k);
+                Ok((k, 128 << 20)) // Charge a large packet without allocating it.
+            };
+            let render = |ks| cx.frames(comp, ks, |_, _| vec![]);
+            assert_eq!(block_on(gops.batch(&cx, 0..4, render, encode, |_| Ok(()))).unwrap(), [0, 1, 2, 3]);
+            assert_eq!(gops.encoders[1], [4], "stop after the first oversized packet");
+            assert_eq!(block_on(gops.batch(&cx, 4..8, render, encode, |_| Ok(()))).unwrap(), [4, 5, 6, 7]);
+            let err = block_on(gops.batch(&cx, 8..9, render, encode, |_| Ok(())));
+            assert!(matches!(err, Err(crate::ExportError::Encode(e)) if e == "last GOP failed"));
+        });
+    }
+
+    fn scheduler(pool: &'static budget::Budget) -> Gops<(), u64> {
+        Gops {
+            encoders: vec![(); 3],
+            ready: vec![VecDeque::new(); 3],
+            keyint: 4,
+            start: 0,
+            total: 10,
+            buffered: pool.queue(),
+            closed: true,
+        }
+    }
+
+    #[test]
+    fn suspended_export_cannot_block_another_or_lose_its_reservation() {
+        use std::future::{pending, ready};
+        use std::task::{Context, Waker};
+
+        static POOL: budget::Budget = budget::Budget::new();
+        with_job(|cx| {
+            let encode = |_: &mut (), frame: &u64, k| {
+                assert_eq!(*frame, k);
+                Ok((k, 1))
+            };
+            let mut first = scheduler(&POOL);
+            let mut second = scheduler(&POOL);
+            assert_eq!(block_on(first.batch(&cx, 0..1, ready, encode, |_| Ok(()))).unwrap(), [0]);
+            assert!(!POOL.idle());
+            let mut paused = Box::pin(first.batch(&cx, 1..2, |_| pending::<Vec<u64>>(), encode, |_| Ok(())));
+            assert!(paused.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+            let mut encoded = 0_u64;
+            let mut count = |n| {
+                encoded += n;
+                Ok(())
+            };
+            let out = block_on(second.batch(&cx, 0..2, ready, encode, &mut count)).unwrap();
+            assert_eq!(out, [0, 1]);
+            assert!(second.ready.iter().all(VecDeque::is_empty));
+            assert!(POOL.queue().reserve().is_none());
+            drop(paused);
+            assert!(POOL.idle());
+            let out = block_on(second.batch(&cx, 2..10, ready, encode, &mut count)).unwrap();
+            assert_eq!(out, (2..10).collect::<Vec<_>>());
+            assert_eq!(encoded, 10);
+            assert!(POOL.idle());
+        });
+    }
+
+    #[test]
+    fn abandoned_batches_return_charges_while_scheduler_is_alive() {
+        use std::future::ready;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        static POOL: budget::Budget = budget::Budget::new();
+        with_job(|cx| {
+            let encode = |_: &mut (), _: &u64, k| Ok((k, 128 << 20));
+            let mut cancelled = scheduler(&POOL);
+            let result = block_on(cancelled.batch(&cx, 0..1, ready, encode, |_| Err(crate::ExportError::Cancelled)));
+            assert!(matches!(result, Err(crate::ExportError::Cancelled)));
+            assert!(cancelled.ready.iter().all(VecDeque::is_empty));
+            assert!(POOL.idle());
+
+            let mut failed = scheduler(&POOL);
+            let fail_late = |_: &mut (), _: &u64, k| {
+                if k == 5 {
+                    return Err(crate::ExportError::Encode("future packet".into()));
+                }
+                Ok((k, 1))
+            };
+            let result = block_on(failed.batch(&cx, 0..2, ready, fail_late, |_| Ok(())));
+            assert!(matches!(result, Err(crate::ExportError::Encode(_))));
+            assert!(failed.ready.iter().all(VecDeque::is_empty));
+            assert!(POOL.idle());
+
+            let mut interrupted = scheduler(&POOL);
+            let render = |_| -> std::future::Ready<Vec<u64>> { panic!("render") };
+            let result = catch_unwind(AssertUnwindSafe(|| block_on(interrupted.batch(&cx, 0..1, render, encode, |_| Ok(())))));
+            assert!(result.is_err());
+            assert!(POOL.idle());
+
+            let mut panicked = scheduler(&POOL);
+            let result = catch_unwind(AssertUnwindSafe(|| block_on(panicked.batch(&cx, 0..1, ready, encode, |_| panic!("progress")))));
+            assert!(result.is_err());
+            assert!(panicked.ready.iter().all(VecDeque::is_empty));
+            assert!(POOL.idle());
+        });
     }
 }
