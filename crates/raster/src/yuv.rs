@@ -43,8 +43,8 @@ pub fn luma_chroma<T, const N: usize>(rgba: &[[u8; 4]; N], luma: &mut [T; N], co
 #[cfg(any(test, target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 fn unit(x: u8) -> f32 {
-    let v = f32::from(x);
-    v * (1.0 / 256.0) + v * (1.0 / (255.0 * 256.0))
+    let t = f32::from(x) * (1.0 / 256.0);
+    t.mul_add(1.0 / 255.0, t)
 }
 
 #[inline(always)]
@@ -118,9 +118,11 @@ fn blocks<T>(src: [&[[u8; 4]]; 2], dst: [&mut [T]; 2], uv: [&mut [T]; 2], quanti
     {
         let arch = pulp::Arch::new();
         if !matches!(arch, pulp::Arch::Scalar) {
+            // One vector of chroma per block, two vectors of luma per row.
+            const WIDTH: usize = if cfg!(target_arch = "aarch64") { BLOCK / 2 } else { BLOCK };
             return arch.dispatch(
                 #[inline(always)]
-                || rows::<T, BLOCK>(src, dst, uv, quantize, unit),
+                || rows::<T, WIDTH>(src, dst, uv, quantize, unit),
             );
         }
     }
