@@ -162,3 +162,19 @@ credits, failed writes or rejected replies. Keep ordinary uploads on misses.
 Kill the speed hypothesis if comparison costs as much as the saved writes,
 the window does not keep the source alive, or independent decode changes.
 No change to SVT1, packet history, quality settings or release semantics.
+
+Implementation uses 4096-byte comparisons and reuses the existing import
+and packet windows. A changed plane sends one span between verified ends.
+A distinct equal allocation can therefore submit three empty spans after
+a complete comparison. The original weak-identity repeat counter still
+counts only identical allocations. The receipt reports bytes avoided by
+patches separately and subtracts both savings from the input volume.
+A provider that declines the patch gets a normal upload. Any failure once
+a patch starts ends the job.
+
+The independent wire experiment now also sends moving strips in all three
+planes, resets both slots across a key, then compares the complete decoded
+movies with and without sparse writes. Its bands are known by construction.
+The Rust regression cases separately cover the block scanner, both lease
+representations, geometry, cross-plane bounds, release and packet credit,
+and write failure. All new cases are unexecuted.
