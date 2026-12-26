@@ -1,0 +1,304 @@
+cards16 0 
+all            cards16   png    wall    0.93 user    2.81 sys   0.43 rss    300MB flt     143k n30 12.14MB c0d8e030ef | export took 0.83 s for 30 frames (36.27 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+all            cards16   png    wall    0.93 user    2.83 sys   0.44 rss    302MB flt     153k n30 12.14MB c0d8e030ef | export took 0.84 s for 30 frames (35.75 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+#### cards16 png all
+wall 0.85 s, 3.81 cores in use; time with N cores busy: 0: 1%, 1: 1%, 2: 2%, 3: 12%, 4: 84%
+step                                wall %   cpu %   cpu s  cores faults %
+draw                                  41.5    42.7    1.39   3.90      8.1
+pack RGBA8                            32.3    33.4    1.09   3.95      0.2
+PNG                                    8.4     7.3    0.24   3.57      0.0
+effects                                6.9     7.3    0.24   4.00      1.0
+render, other                          5.4     4.8    0.15   3.70      1.8
+export, other                          3.6     3.5    0.11   3.76      0.7
+other                                  1.2     0.3    0.01   1.00      0.0
+text/shape                             0.5     0.6    0.02   3.94      0.2
+mux/write                              0.1     0.1    0.00   3.71      0.0
+nothing runs                           0.0
+   draw | 24.4% effectcraft_raster::over::over_part::<[f32; 4], false> ; 4.3% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 4.1% hyperv_flush_tlb_multi ; 2.7% [unknown] ; 1.5% <effectcraft_raster::warp::AffineRow>::draw::<[f32; 4], effectcraft_raster::warp::Over>::{closure#0} ; 1.2% effectcraft_raster::over::quantize_part
+   pack RGBA8 | 21.8% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer< ; 11.4% floorf ; 0.1% do_user_addr_fault ; 0.1% kernel_init_pages ; 0.1% do_anonymous_page
+   PNG | 2.8% png::filter::filter_internal ; 2.0% <fdeflate::compress::Compressor<core::io::cursor::Cursor<alloc::vec::Vec<u8>>>>::write_data ; 1.7% png::filter::filter ; 0.7% <fdeflate::compress::Compressor<core::io::cursor::Cursor<alloc::vec::Vec<u8>>>>::write_run ; 0.1% simd_adler32::imp::avx2::imp::update_imp
+   effects | 1.3% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 1.3% <effectcraft_raster::Image>::sample_bilinear ; 0.8% effectcraft_raster::blur::strips::pass::<16> ; 0.8% effectcraft_raster::blur::strips::pass::<32> ; 0.7% [unknown] ; 0.7% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::zip::ZipProducer<rayon::slice::chunks::ChunksMutProducer<[f
+   render, other | 0.7% effectcraft_render::shapes::paint::<effectcraft_render::shapes::render_in::{closure#7}>::{closure#0} ; 0.4% <[f32; 4] as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<alloc::alloc::Global> ; 0.4% do_user_addr_fault ; 0.3% kernel_init_pages ; 0.3% hyperv_flush_tlb_multi ; 0.2% _raw_spin_unlock_irqrestore
+   export, other | 1.9% effectcraft_export::write_pixels::<core::io::cursor::Cursor<alloc::vec::Vec<u8>>> ; 0.6% [unknown] ; 0.1% do_anonymous_page ; 0.1% folio_add_new_anon_rmap ; 0.1% _raw_spin_unlock ; 0.1% folios_put_refs
+   other | 0.1% [unknown] ; 0.1% <std::hash::random::RandomState as core::hash::BuildHasher>::hash_one::<&&str> ; 0.1% <&mut serde_json::de::Deserializer<serde_json::read::StrRead> as serde_core::de::Deserializer>::deserialize_any::<serde::private:: ; 0.1% malloc ; 0.1% <serde_json::de::MapAccess<serde_json::read::StrRead> as serde_core::de::MapAccess>::next_value::<serde_core::de::ignored_any::Ign
+count          cards16   png    wall    1.03 user    2.78 sys   0.43 rss    308MB flt     153k n30 12.14MB c0d8e030ef | export took 0.98 s for 30 frames (30.71 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+count          cards16   png    wall    1.14 user    2.64 sys   0.49 rss    344MB flt     178k n30 12.14MB c0d8e030ef | export took 1.06 s for 30 frames (28.34 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+#### cards16 png count
+wall 1.07 s, 2.94 cores in use; time with N cores busy: 1: 3%, 2: 12%, 3: 74%, 4: 11%
+step                                wall %   cpu %   cpu s  cores faults %
+draw                                  40.3    41.5    1.30   3.05      8.1
+pack RGBA8                            33.2    35.0    1.10   3.13      0.1
+PNG                                    9.7     7.9    0.25   2.55      0.0
+export, other                          5.6     4.3    0.13   2.64      1.4
+effects                                5.0     5.9    0.18   3.47      1.2
+render, other                          4.7     4.5    0.14   3.01      2.2
+other                                  0.9     0.3    0.01   1.00      0.1
+text/shape                             0.4     0.4    0.01   3.49      0.1
+mux/write                              0.2     0.1    0.00   2.61      0.0
+start/idle runtime                     0.1     0.1    0.00   1.80      0.0
+nothing runs                           0.0
+   draw | 23.8% effectcraft_raster::over::over_part::<[f32; 4], false> ; 4.7% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 3.5% hyperv_flush_tlb_multi ; 1.7% <effectcraft_raster::warp::AffineRow>::draw::<[f32; 4], effectcraft_raster::warp::Over>::{closure#0} ; 1.7% [unknown] ; 1.0% effectcraft_raster::over::quantize_part
+   pack RGBA8 | 22.8% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer< ; 12.0% floorf ; 0.1% hugepage_pmd_enabled ; 0.1% vma_alloc_folio_noprof ; 0.1% kernel_init_pages
+   PNG | 2.6% png::filter::filter_internal ; 2.6% <fdeflate::compress::Compressor<core::io::cursor::Cursor<alloc::vec::Vec<u8>>>>::write_data ; 1.5% png::filter::filter ; 1.0% <fdeflate::compress::Compressor<core::io::cursor::Cursor<alloc::vec::Vec<u8>>>>::write_run ; 0.1% [unknown]
+   export, other | 1.6% effectcraft_export::write_pixels::<core::io::cursor::Cursor<alloc::vec::Vec<u8>>> ; 0.4% kernel_init_pages ; 0.4% [unknown] ; 0.3% do_user_addr_fault ; 0.1% _raw_spin_unlock_irqrestore ; 0.1% rmqueue.isra.0
+   effects | 1.5% <effectcraft_raster::Image>::sample_bilinear ; 1.2% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.6% effectcraft_raster::blur::strips::pass::<16> ; 0.5% effectcraft_raster::blur::strips::pass::<32> ; 0.4% kernel_init_pages ; 0.3% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::zip::ZipProducer<rayon::slice::IterMutProducer<[f32; 4]>, r
+   render, other | 0.6% do_user_addr_fault ; 0.5% <effectcraft_render::cache::KeyHasher as core::fmt::Write>::write_str ; 0.4% _raw_spin_unlock_irqrestore ; 0.2% effectcraft_render::shapes::paint::<effectcraft_render::shapes::render_in::{closure#7}>::{closure#0} ; 0.2% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>, rayon::iter::for_each ; 0.1% do_anonymous_page
+   other | 0.1% do_user_addr_fault ; 0.1% <core::hash::sip::Hasher<core::hash::sip::Sip13Rounds> as core::hash::Hasher>::write ; 0.1% <serde::private::de::content::ContentVisitor as serde_core::de::Visitor>::visit_seq::<serde_json::de::SeqAccess<serde_json::read:: ; 0.1% <&mut serde::private::de::content::MapDeserializer<serde_json::error::Error> as serde_core::de::MapAccess>::next_key_seed::<serde: ; 0.1% <serde_json::de::MapAccess<serde_json::read::StrRead> as serde_core::de::MapAccess>::next_value::<serde_core::de::ignored_any::Ign
+## counts cards16 png
+DIRTY frames 0 held 0 parts 0 wholes 0 part_px 0 part_same 0 part_same64 0 whole_px 0 whole_same 0 whole_same16 0 whole_same64 0 copied 0 patch_ms 0.0
+all            cards16   h264   wall    1.24 user    3.97 sys   0.49 rss    380MB flt     164k n1 0.58MB 0458778c55 | export took 1.17 s for 30 frames (25.55 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.98 s, encoder 0.
+all            cards16   h264   wall    1.24 user    3.96 sys   0.52 rss    375MB flt     176k n1 0.58MB 0458778c55 | export took 1.20 s for 30 frames (25.04 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.03 s, encoder 0.
+#### cards16 h264 all
+wall 1.20 s, 3.73 cores in use; time with N cores busy: 1: 2%, 2: 2%, 3: 15%, 4: 81%
+step                                wall %   cpu %   cpu s  cores faults %
+encode                                32.6    31.2    1.39   3.65      0.4
+draw                                  29.3    29.9    1.33   3.84      6.2
+pack RGBA8                            23.3    24.6    1.10   3.94      0.3
+effects                                4.7     5.1    0.23   4.01      0.6
+RGB to YUV                             3.8     3.8    0.17   3.68      0.0
+render, other                          3.4     3.2    0.14   3.60      1.3
+other                                  0.8     0.2    0.01   1.00      0.0
+encoder: planes in                     0.6     0.6    0.03   3.53      0.1
+start/idle runtime                     0.6     0.5    0.02   3.37      0.0
+export, other                          0.4     0.4    0.02   3.83      0.0
+text/shape                             0.4     0.4    0.02   3.96      0.0
+mux/write                              0.1     0.0    0.00   2.20      0.0
+nothing runs                           0.0
+   encode | 3.6% craft_video::h264::encode::dsp::satd::<u8> ; 3.2% [unknown] ; 2.7% <craft_video::h264::encode::slice::SliceEnc<u8>>::code_luma4 ; 2.2% <craft_video::h264::encode::slice::SliceEnc<u8>>::encode_mb ; 2.1% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 1.8% <craft_video::h264::encode::slice::SliceEnc<u8>>::code_luma8
+   draw | 16.4% effectcraft_raster::over::over_part::<[f32; 4], false> ; 3.0% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 2.9% hyperv_flush_tlb_multi ; 1.3% <effectcraft_raster::warp::AffineRow>::draw::<[f32; 4], effectcraft_raster::warp::Over>::{closure#0} ; 1.2% effectcraft_raster::over::quantize_part ; 1.1% [unknown]
+   pack RGBA8 | 15.7% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer< ; 8.6% floorf ; 0.0% do_anonymous_page ; 0.0% do_user_addr_fault ; 0.0% vma_alloc_folio_noprof ; 0.0% memcg1_commit_charge
+   effects | 1.1% <effectcraft_raster::Image>::sample_bilinear ; 0.9% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.5% effectcraft_raster::blur::strips::pass::<16> ; 0.4% effectcraft_raster::blur::strips::pass::<32> ; 0.4% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::zip::ZipProducer<rayon::slice::chunks::ChunksMutProducer<[f ; 0.4% [unknown]
+   RGB to YUV | 3.6% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer< ; 0.1% __sched_yield ; 0.0% do_user_addr_fault ; 0.0% [unknown]
+   render, other | 0.4% effectcraft_render::shapes::paint::<effectcraft_render::shapes::render_in::{closure#7}>::{closure#0} ; 0.3% [unknown] ; 0.3% kernel_init_pages ; 0.3% <effectcraft_render::cache::KeyHasher as core::fmt::Write>::write_str ; 0.2% <[f32; 4] as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<alloc::alloc::Global> ; 0.2% do_user_addr_fault
+   other | 0.1% [unknown] ; 0.0% <core::hash::sip::Hasher<core::hash::sip::Sip13Rounds> as core::hash::Hasher>::write ; 0.0% memcg1_commit_charge ; 0.0% <serde_json::de::MapAccess<serde_json::read::StrRead> as serde_core::de::MapAccess>::next_value::<serde_core::de::ignored_any::Ign
+count          cards16   h264   wall    1.24 user    3.97 sys   0.47 rss    343MB flt     161k n1 0.58MB 0458778c55 | export took 1.17 s for 30 frames (25.57 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.00 s, encoder 0.
+count          cards16   h264   wall    1.24 user    3.98 sys   0.51 rss    382MB flt     165k n1 0.58MB 0458778c55 | export took 1.18 s for 30 frames (25.46 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.96 s, encoder 0.
+#### cards16 h264 count
+wall 1.20 s, 3.70 cores in use; time with N cores busy: 1: 1%, 2: 5%, 3: 16%, 4: 78%
+step                                wall %   cpu %   cpu s  cores faults %
+encode                                33.7    31.7    1.40   3.58      0.5
+draw                                  28.5    29.8    1.32   3.89      6.1
+pack RGBA8                            22.6    24.0    1.06   3.93      0.1
+effects                                5.0     5.4    0.24   4.01      0.4
+RGB to YUV                             4.0     3.8    0.17   3.58      0.1
+render, other                          3.6     3.5    0.15   3.65      1.6
+encoder: planes in                     0.9     0.8    0.03   3.38      0.1
+other                                  0.8     0.2    0.01   1.00      0.1
+start/idle runtime                     0.4     0.4    0.02   3.68      0.0
+export, other                          0.3     0.3    0.01   3.92      0.0
+text/shape                             0.2     0.2    0.01   4.01      0.0
+mux/write                              0.1     0.0    0.00   2.40      0.0
+nothing runs                           0.0
+   encode | 3.3% craft_video::h264::encode::dsp::satd::<u8> ; 3.2% [unknown] ; 2.3% <craft_video::h264::encode::slice::SliceEnc<u8>>::code_luma8 ; 2.0% <craft_video::h264::encode::slice::SliceEnc<u8>>::code_luma4 ; 1.9% <craft_video::h264::encode::slice::SliceEnc<u8>>::encode_mb ; 1.7% <craft_video::h264::encode::slice::SliceEnc<u8>>::code_chroma
+   draw | 16.8% effectcraft_raster::over::over_part::<[f32; 4], false> ; 2.9% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 2.8% hyperv_flush_tlb_multi ; 1.4% [unknown] ; 1.1% <effectcraft_raster::warp::AffineRow>::draw::<[f32; 4], effectcraft_raster::warp::Over>::{closure#0} ; 0.9% effectcraft_raster::over::quantize_part
+   pack RGBA8 | 15.5% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer< ; 8.5% floorf ; 0.0% do_user_addr_fault ; 0.0% pmd_val
+   effects | 1.3% <effectcraft_raster::Image>::sample_bilinear ; 0.7% effectcraft_raster::blur::strips::pass::<16> ; 0.7% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.6% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::zip::ZipProducer<rayon::slice::chunks::ChunksMutProducer<[f ; 0.5% [unknown] ; 0.5% effectcraft_raster::blur::strips::pass::<32>
+   RGB to YUV | 3.4% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer< ; 0.2% [unknown] ; 0.0% handle_mm_fault ; 0.0% do_user_addr_fault ; 0.0% __schedule
+   render, other | 0.5% effectcraft_render::shapes::paint::<effectcraft_render::shapes::render_in::{closure#7}>::{closure#0} ; 0.4% _raw_spin_unlock_irqrestore ; 0.3% do_user_addr_fault ; 0.3% [unknown] ; 0.2% kernel_init_pages ; 0.2% hyperv_flush_tlb_multi
+   encoder: planes in | 0.4% [unknown] ; 0.1% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.0% _raw_spin_unlock_irqrestore ; 0.0% kernel_init_pages ; 0.0% __sched_yield ; 0.0% <rayon_core::sleep::Sleep>::wake_specific_thread
+## counts cards16 h264
+DIRTY frames 30 held 0 parts 0 wholes 30 part_px 0 part_same 0 part_same64 0 whole_px 62208000 whole_same 58928238 whole_same16 58107136 whole_same64 56017920 copied 0 patch_ms 0.0
+all            cards16   prores wall    1.45 user    4.80 sys   0.55 rss    500MB flt     188k n1 17.71MB 0e4934f8be | export took 1.36 s for 30 frames (21.99 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.24 s, encoder 1.
+all            cards16   prores wall    1.44 user    4.79 sys   0.58 rss    552MB flt     205k n1 17.71MB 0e4934f8be | export took 1.36 s for 30 frames (22.00 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.28 s, encoder 1.
+#### cards16 prores all
+wall 1.56 s, 3.48 cores in use; time with N cores busy: 0: 1%, 1: 1%, 2: 5%, 3: 38%, 4: 56%
+step                                wall %   cpu %   cpu s  cores faults %
+encode                                29.3    28.2    1.53   3.45      0.9
+draw                                  23.1    24.6    1.33   3.73      5.5
+pack RGBA8                            19.5    20.4    1.11   3.67      0.2
+encoder: planes in                     8.4     8.0    0.43   3.43      0.0
+decode                                 7.1     6.8    0.37   3.44      0.3
+RGB to YUV                             4.1     4.0    0.22   3.44      0.0
+effects                                3.8     4.3    0.23   3.94      0.4
+render, other                          3.3     2.8    0.15   3.63      1.3
+other                                  0.6     0.2    0.01   1.00      0.0
+text/shape                             0.3     0.4    0.02   3.85      0.0
+export, other                          0.3     0.3    0.01   3.18      0.1
+mux/write                              0.1     0.1    0.01   3.01      0.0
+start/idle runtime                     0.0     0.0    0.00   3.81      0.0
+nothing runs                           0.0
+   encode | 8.7% craft_video::prores::encode::quantise_all ; 7.8% <craft_video::prores::encode::Encoder>::encode::{closure#1} ; 6.1% craft_video::prores::encode::slice_bits ; 2.3% [unknown] ; 0.4% roundf ; 0.3% do_user_addr_fault
+   draw | 13.6% effectcraft_raster::over::over_part::<[f32; 4], false> ; 2.6% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 1.8% hyperv_flush_tlb_multi ; 1.0% <effectcraft_raster::warp::AffineRow>::draw::<[f32; 4], effectcraft_raster::warp::Over>::{closure#0} ; 0.9% [unknown] ; 0.8% do_user_addr_fault
+   pack RGBA8 | 12.6% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer< ; 7.3% floorf ; 0.1% do_user_addr_fault ; 0.0% __handle_mm_fault ; 0.0% __folio_batch_add_and_move ; 0.0% __rmqueue_pcplist
+   encoder: planes in | 7.9% craft_video::prores::encode::load_block ; 0.1% handle_softirqs
+   decode | 5.9% <craft_video::prores::bits::Writer as craft_video::prores::bits::Sink>::put_cw ; 0.3% <craft_video::prores::Frame>::new ; 0.1% [unknown] ; 0.1% blk_cgroup_congested ; 0.1% do_user_addr_fault ; 0.1% malloc
+   RGB to YUV | 3.8% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer< ; 0.1% [unknown] ; 0.0% perf_event_mmap_event
+   effects | 1.0% <effectcraft_raster::Image>::sample_bilinear ; 0.7% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.7% effectcraft_raster::blur::strips::pass::<16> ; 0.5% effectcraft_raster::blur::strips::pass::<32> ; 0.4% [unknown] ; 0.4% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::zip::ZipProducer<rayon::slice::IterMutProducer<[f32; 4]>, r
+count          cards16   prores wall    1.75 user    4.68 sys   0.65 rss    503MB flt     231k n1 17.71MB 0e4934f8be | export took 1.70 s for 30 frames (17.69 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.53 s, encoder 1.
+count          cards16   prores wall    1.55 user    4.69 sys   0.53 rss    514MB flt     196k n1 17.71MB 0e4934f8be | export took 1.47 s for 30 frames (20.34 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.32 s, encoder 1.
+#### cards16 prores count
+wall 1.43 s, 3.81 cores in use; time with N cores busy: 0: 1%, 1: 1%, 2: 1%, 3: 10%, 4: 87%
+step                                wall %   cpu %   cpu s  cores faults %
+encode                                26.6    27.4    1.49   3.91      1.0
+draw                                  24.8    25.3    1.38   3.90      6.4
+pack RGBA8                            19.9    20.4    1.11   3.91      0.7
+encoder: planes in                     7.8     8.1    0.44   3.94      0.0
+decode                                 6.7     6.5    0.36   3.81      0.1
+RGB to YUV                             4.2     3.9    0.21   3.71      0.0
+effects                                4.0     4.3    0.23   4.01      0.7
+render, other                          3.7     2.9    0.16   3.68      1.1
+export, other                          1.2     0.6    0.03   2.61      0.1
+other                                  0.7     0.2    0.01   1.00      0.1
+mux/write                              0.4     0.1    0.01   1.70      0.0
+text/shape                             0.2     0.2    0.01   4.01      0.0
+start/idle runtime                     0.0     0.0    0.00   3.41      0.0
+nothing runs                           0.0
+   encode | 8.4% craft_video::prores::encode::quantise_all ; 8.4% <craft_video::prores::encode::Encoder>::encode::{closure#1} ; 6.1% craft_video::prores::encode::slice_bits ; 1.9% [unknown] ; 0.3% roundf ; 0.2% malloc
+   draw | 13.1% effectcraft_raster::over::over_part::<[f32; 4], false> ; 2.7% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 2.2% hyperv_flush_tlb_multi ; 1.0% do_user_addr_fault ; 1.0% <effectcraft_raster::warp::AffineRow>::draw::<[f32; 4], effectcraft_raster::warp::Over>::{closure#0} ; 0.8% [unknown]
+   pack RGBA8 | 12.9% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer< ; 6.7% floorf ; 0.1% do_user_addr_fault ; 0.1% kernel_init_pages ; 0.1% do_anonymous_page ; 0.1% handle_mm_fault
+   encoder: planes in | 8.1% craft_video::prores::encode::load_block ; 0.0% finish_task_switch.isra.0
+   decode | 5.6% <craft_video::prores::bits::Writer as craft_video::prores::bits::Sink>::put_cw ; 0.4% [unknown] ; 0.3% <craft_video::prores::Frame>::new ; 0.1% kernel_init_pages ; 0.1% realloc ; 0.0% do_user_addr_fault
+   RGB to YUV | 3.8% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer< ; 0.1% [unknown] ; 0.0% __libc_calloc
+   effects | 0.8% <effectcraft_raster::Image>::sample_bilinear ; 0.8% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.6% effectcraft_raster::blur::strips::pass::<16> ; 0.5% effectcraft_raster::blur::strips::pass::<32> ; 0.3% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::zip::ZipProducer<rayon::slice::chunks::ChunksMutProducer<[f ; 0.2% [unknown]
+## counts cards16 prores
+DIRTY frames 30 held 0 parts 0 wholes 30 part_px 0 part_same 0 part_same64 0 whole_px 62208000 whole_same 58925109 whole_same16 58104832 whole_same64 56017920 copied 0 patch_ms 0.0
+all            cards16   hevc   wall    2.55 user    8.49 sys   0.56 rss    405MB flt     171k n1 0.48MB fd21a5eab3 | export took 2.50 s for 30 frames (12.01 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.16 s, encoder 2.
+all            cards16   hevc   wall    2.55 user    8.47 sys   0.51 rss    387MB flt     166k n1 0.48MB fd21a5eab3 | export took 2.50 s for 30 frames (12.00 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.14 s, encoder 2.
+#### cards16 hevc all
+wall 2.53 s, 3.57 cores in use; time with N cores busy: 1: 0%, 2: 8%, 3: 21%, 4: 70%
+step                                wall %   cpu %   cpu s  cores faults %
+encode                                67.6    65.3    5.90   3.58      0.4
+draw                                  13.7    15.0    1.35   3.92      3.1
+pack RGBA8                            11.0    12.2    1.10   3.97      0.0
+effects                                2.3     2.6    0.24   3.98      0.3
+RGB to YUV                             1.8     1.7    0.16   3.58      0.0
+render, other                          1.7     1.7    0.16   3.69      0.7
+start/idle runtime                     0.7     0.6    0.06   3.19      0.0
+export, other                          0.6     0.6    0.05   3.26      0.1
+other                                  0.4     0.1    0.01   1.00      0.0
+text/shape                             0.1     0.1    0.01   3.97      0.0
+media, other                           0.0     0.0    0.00   2.81      0.0
+mux/write                              0.0     0.0    0.00   3.81      0.0
+nothing runs                           0.0
+   encode | 24.1% <craft_video::hevc::encode::frame::FrameCoder>::code_tb ; 10.6% craft_video::hevc::encode::frame::satd_strip ; 6.5% <craft_video::hevc::encode::frame::FrameCoder>::motion_search::{closure#2} ; 5.2% [unknown] ; 3.4% craft_video::hevc::encode::me::half_samples ; 2.7% craft_video::hevc::encode::frame::residual_coding::<craft_video::hevc::encode::cabac::Estimator>
+   draw | 8.4% effectcraft_raster::over::over_part::<[f32; 4], false> ; 1.6% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 1.3% hyperv_flush_tlb_multi ; 0.7% [unknown] ; 0.6% <effectcraft_raster::warp::AffineRow>::draw::<[f32; 4], effectcraft_raster::warp::Over>::{closure#0} ; 0.5% do_user_addr_fault
+   pack RGBA8 | 7.6% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer< ; 4.5% floorf ; 0.0% _raw_spin_unlock_irqrestore ; 0.0% _find_first_bit ; 0.0% irqentry_exit
+   effects | 0.6% <effectcraft_raster::Image>::sample_bilinear ; 0.5% effectcraft_raster::blur::strips::pass::<16> ; 0.4% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.2% effectcraft_raster::blur::strips::pass::<32> ; 0.2% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::zip::ZipProducer<rayon::slice::chunks::ChunksMutProducer<[f ; 0.1% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::zip::ZipProducer<rayon::slice::IterMutProducer<[f32; 4]>, r
+   RGB to YUV | 1.6% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer< ; 0.1% [unknown] ; 0.0% mod_memcg_lruvec_state ; 0.0% do_sched_yield
+   render, other | 0.3% effectcraft_render::shapes::paint::<effectcraft_render::shapes::render_in::{closure#7}>::{closure#0} ; 0.1% <effectcraft_render::cache::KeyHasher as core::fmt::Write>::write_str ; 0.1% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>, rayon::iter::for_each ; 0.1% kernel_init_pages ; 0.1% _raw_spin_unlock_irqrestore ; 0.1% do_anonymous_page
+   start/idle runtime | 0.1% x64_sys_call ; 0.1% finish_task_switch.isra.0 ; 0.1% do_sched_yield ; 0.1% __schedule ; 0.1% do_syscall_64 ; 0.0% crossbeam_epoch::default::with_handle::<crossbeam_epoch::default::pin::{closure#0}, crossbeam_epoch::guard::Guard>
+count          cards16   hevc   wall    2.55 user    8.48 sys   0.60 rss    441MB flt     187k n1 0.48MB fd21a5eab3 | export took 2.50 s for 30 frames (11.98 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.17 s, encoder 2.
+count          cards16   hevc   wall    2.65 user    8.49 sys   0.54 rss    382MB flt     165k n1 0.48MB fd21a5eab3 | export took 2.52 s for 30 frames (11.90 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.17 s, encoder 2.
+#### cards16 hevc count
+wall 2.54 s, 3.58 cores in use; time with N cores busy: 1: 1%, 2: 6%, 3: 23%, 4: 70%
+step                                wall %   cpu %   cpu s  cores faults %
+encode                                68.0    66.1    6.01   3.59      0.6
+draw                                  13.4    14.4    1.31   3.89      2.7
+pack RGBA8                            10.9    12.0    1.09   3.93      0.0
+effects                                2.3     2.5    0.23   3.99      0.2
+RGB to YUV                             1.8     1.9    0.17   3.70      0.1
+render, other                          1.7     1.7    0.15   3.62      0.6
+start/idle runtime                     0.9     0.7    0.06   3.04      0.0
+export, other                          0.5     0.4    0.04   3.28      0.1
+other                                  0.4     0.1    0.01   1.00      0.0
+text/shape                             0.2     0.2    0.02   3.96      0.1
+media, other                           0.1     0.0    0.00   2.91      0.0
+nothing runs                           0.0
+   encode | 23.8% <craft_video::hevc::encode::frame::FrameCoder>::code_tb ; 11.2% craft_video::hevc::encode::frame::satd_strip ; 6.2% <craft_video::hevc::encode::frame::FrameCoder>::motion_search::{closure#2} ; 5.8% [unknown] ; 3.6% craft_video::hevc::encode::me::half_samples ; 2.3% craft_video::hevc::encode::frame::residual_coding::<craft_video::hevc::encode::cabac::Estimator>
+   draw | 7.9% effectcraft_raster::over::over_part::<[f32; 4], false> ; 1.7% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.9% hyperv_flush_tlb_multi ; 0.9% <effectcraft_raster::warp::AffineRow>::draw::<[f32; 4], effectcraft_raster::warp::Over>::{closure#0} ; 0.7% [unknown] ; 0.4% do_user_addr_fault
+   pack RGBA8 | 7.2% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer< ; 4.7% floorf ; 0.0% __sched_yield ; 0.0% do_user_addr_fault
+   effects | 0.6% <effectcraft_raster::Image>::sample_bilinear ; 0.4% effectcraft_raster::blur::strips::pass::<32> ; 0.4% effectcraft_raster::blur::strips::pass::<16> ; 0.3% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.2% [unknown] ; 0.2% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::zip::ZipProducer<rayon::slice::IterMutProducer<[f32; 4]>, r
+   RGB to YUV | 1.7% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer< ; 0.0% [unknown] ; 0.0% mas_walk ; 0.0% do_user_addr_fault ; 0.0% memcg1_commit_charge ; 0.0% do_syscall_64
+   render, other | 0.2% <effectcraft_render::cache::KeyHasher as core::fmt::Write>::write_str ; 0.2% <[f32; 4] as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<alloc::alloc::Global> ; 0.2% do_user_addr_fault ; 0.1% effectcraft_render::shapes::paint::<effectcraft_render::shapes::render_in::{closure#7}>::{closure#0} ; 0.1% _raw_spin_unlock_irqrestore ; 0.1% hyperv_flush_tlb_multi
+   start/idle runtime | 0.2% __schedule ; 0.1% do_syscall_64 ; 0.1% finish_task_switch.isra.0 ; 0.1% crossbeam_epoch::default::with_handle::<crossbeam_epoch::default::pin::{closure#0}, crossbeam_epoch::guard::Guard> ; 0.0% do_sched_yield ; 0.0% __sched_yield
+## counts cards16 hevc
+DIRTY frames 30 held 0 parts 0 wholes 30 part_px 0 part_same 0 part_same64 0 whole_px 62208000 whole_same 58928238 whole_same16 58107136 whole_same64 56017920 copied 0 patch_ms 0.0
+all            cards16   webm   wall    1.95 user    6.08 sys   0.58 rss    430MB flt     197k n1 0.27MB 3aa5e81f38 | export took 1.83 s for 30 frames (16.43 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.30 s, encoder 1.
+all            cards16   webm   wall    1.84 user    5.96 sys   0.55 rss    408MB flt     172k n1 0.27MB 3aa5e81f38 | export took 1.78 s for 30 frames (16.87 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.21 s, encoder 1.
+#### cards16 webm all
+wall 1.80 s, 3.62 cores in use; time with N cores busy: 1: 1%, 2: 7%, 3: 20%, 4: 73%
+step                                wall %   cpu %   cpu s  cores faults %
+encode                                52.3    49.3    3.21   3.52      0.6
+draw                                  18.9    20.5    1.33   3.94      4.4
+pack RGBA8                            14.9    16.3    1.06   3.97      0.2
+RGB to YUV                             6.1     6.5    0.42   3.84      0.0
+effects                                3.2     3.5    0.23   4.01      0.6
+render, other                          2.1     2.1    0.13   3.56      1.1
+start/idle runtime                     1.0     0.9    0.06   3.08      0.0
+export, other                          0.6     0.5    0.03   3.40      0.1
+other                                  0.6     0.2    0.01   1.00      0.0
+text/shape                             0.3     0.3    0.02   4.01      0.1
+nothing runs                           0.0
+   encode | 13.4% craft_video::vp9::encode::mc::filt8 ; 7.6% craft_video::vp9::encode::lf::filter_plane ; 6.3% <craft_video::vp9::encode::tile::SbRow>::search::{closure#4} ; 4.6% <craft_video::vp9::encode::tile::SbRow>::cost::{closure#1} ; 4.0% <craft_video::vp9::encode::tile::SbRow>::inter_block ; 2.3% [unknown]
+   draw | 11.1% effectcraft_raster::over::over_part::<[f32; 4], false> ; 2.3% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 1.9% hyperv_flush_tlb_multi ; 1.0% [unknown] ; 0.6% <effectcraft_raster::warp::AffineRow>::draw::<[f32; 4], effectcraft_raster::warp::Over>::{closure#0} ; 0.6% effectcraft_raster::over::quantize_part
+   pack RGBA8 | 9.9% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer< ; 6.1% floorf ; 0.1% do_user_addr_fault ; 0.1% finish_task_switch.isra.0 ; 0.0% policy_nodemask ; 0.0% rmqueue.isra.0
+   RGB to YUV | 6.3% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::zip::ZipProducer<rayon::iter::zip::ZipProducer<rayon::slice ; 0.0% do_user_addr_fault ; 0.0% x64_sys_call ; 0.0% [unknown] ; 0.0% do_sched_yield
+   effects | 0.8% <effectcraft_raster::Image>::sample_bilinear ; 0.7% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.6% effectcraft_raster::blur::strips::pass::<16> ; 0.3% effectcraft_raster::blur::strips::pass::<32> ; 0.2% [unknown] ; 0.2% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::zip::ZipProducer<rayon::slice::IterMutProducer<[f32; 4]>, r
+   render, other | 0.2% do_user_addr_fault ; 0.2% effectcraft_render::shapes::paint::<effectcraft_render::shapes::render_in::{closure#7}>::{closure#0} ; 0.1% _raw_spin_unlock_irqrestore ; 0.1% <effectcraft_render::cache::KeyHasher as core::fmt::Write>::write_str ; 0.1% [unknown] ; 0.1% kernel_init_pages
+   start/idle runtime | 0.4% __schedule ; 0.2% do_syscall_64 ; 0.1% __sched_yield ; 0.1% finish_task_switch.isra.0 ; 0.1% do_sched_yield ; 0.0% x64_sys_call
+count          cards16   webm   wall    1.84 user    5.98 sys   0.55 rss    414MB flt     174k n1 0.27MB 3aa5e81f38 | export took 1.79 s for 30 frames (16.73 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.20 s, encoder 1.
+count          cards16   webm   wall    1.84 user    5.98 sys   0.52 rss    382MB flt     165k n1 0.27MB 3aa5e81f38 | export took 1.76 s for 30 frames (17.03 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.17 s, encoder 1.
+#### cards16 webm count
+wall 1.80 s, 3.61 cores in use; time with N cores busy: 1: 1%, 2: 4%, 3: 25%, 4: 70%
+step                                wall %   cpu %   cpu s  cores faults %
+encode                                50.9    48.5    3.16   3.53      0.7
+draw                                  19.5    20.9    1.36   3.87      4.4
+pack RGBA8                            15.0    16.4    1.07   3.94      0.1
+RGB to YUV                             6.4     6.5    0.42   3.71      0.0
+effects                                3.2     3.5    0.23   3.95      0.4
+render, other                          2.4     2.2    0.14   3.51      0.9
+start/idle runtime                     1.1     1.0    0.06   3.15      0.0
+export, other                          0.7     0.6    0.04   3.46      0.1
+other                                  0.6     0.2    0.01   1.00      0.0
+text/shape                             0.2     0.2    0.01   4.01      0.0
+nothing runs                           0.0
+   encode | 12.8% craft_video::vp9::encode::mc::filt8 ; 7.6% craft_video::vp9::encode::lf::filter_plane ; 6.2% <craft_video::vp9::encode::tile::SbRow>::search::{closure#4} ; 4.3% <craft_video::vp9::encode::tile::SbRow>::cost::{closure#1} ; 4.3% <craft_video::vp9::encode::tile::SbRow>::inter_block ; 2.1% [unknown]
+   draw | 11.3% effectcraft_raster::over::over_part::<[f32; 4], false> ; 1.9% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 1.6% hyperv_flush_tlb_multi ; 1.4% <effectcraft_raster::warp::AffineRow>::draw::<[f32; 4], effectcraft_raster::warp::Over>::{closure#0} ; 1.0% [unknown] ; 0.7% do_user_addr_fault
+   pack RGBA8 | 10.9% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer< ; 5.3% floorf ; 0.1% finish_task_switch.isra.0 ; 0.1% do_anonymous_page ; 0.0% get_page_from_freelist
+   RGB to YUV | 6.4% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::zip::ZipProducer<rayon::iter::zip::ZipProducer<rayon::slice ; 0.0% do_user_addr_fault ; 0.0% [unknown] ; 0.0% x64_sys_call ; 0.0% rayon_core::join::join_context::<rayon::iter::plumbing::bridge_producer_consumer::helper<rayon::iter::zip::ZipProducer<rayon::iter
+   effects | 0.8% <effectcraft_raster::Image>::sample_bilinear ; 0.5% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.5% effectcraft_raster::blur::strips::pass::<16> ; 0.4% effectcraft_raster::blur::strips::pass::<32> ; 0.2% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::zip::ZipProducer<rayon::slice::IterMutProducer<[f32; 4]>, r ; 0.2% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::zip::ZipProducer<rayon::slice::chunks::ChunksMutProducer<[f
+   render, other | 0.2% kernel_init_pages ; 0.2% _raw_spin_unlock_irqrestore ; 0.2% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>, rayon::iter::for_each ; 0.2% <[f32; 4] as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<alloc::alloc::Global> ; 0.2% do_user_addr_fault ; 0.1% effectcraft_render::shapes::paint::<effectcraft_render::shapes::render_in::{closure#7}>::{closure#0}
+   start/idle runtime | 0.2% __schedule ; 0.2% <rayon_core::registry::WorkerThread>::wait_until_cold ; 0.2% x64_sys_call ; 0.1% finish_task_switch.isra.0 ; 0.1% do_syscall_64 ; 0.1% do_sched_yield
+## counts cards16 webm
+DIRTY frames 30 held 0 parts 0 wholes 30 part_px 0 part_same 0 part_same64 0 whole_px 62208000 whole_same 58928238 whole_same16 58107136 whole_same64 56017920 copied 0 patch_ms 0.0
+all            cards16   av1    wall    3.15 user   10.95 sys   0.54 rss    445MB flt     170k n1 0.47MB 55daf250e6 | export took 3.06 s for 30 frames (9.80 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.24 s, encoder 2.8
+all            cards16   av1    wall    3.15 user   10.95 sys   0.54 rss    380MB flt     167k n1 0.47MB 55daf250e6 | export took 3.07 s for 30 frames (9.78 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.21 s, encoder 2.8
+#### cards16 av1 all
+wall 3.11 s, 3.71 cores in use; time with N cores busy: 1: 1%, 2: 5%, 3: 14%, 4: 79%
+step                                wall %   cpu %   cpu s  cores faults %
+encode                                72.7    72.1    8.35   3.77      0.4
+draw                                  11.5    12.0    1.39   3.91      2.8
+pack RGBA8                             9.0     9.6    1.11   3.97      0.2
+effects                                1.9     2.0    0.23   3.99      0.2
+RGB to YUV                             1.6     1.5    0.17   3.49      0.1
+render, other                          1.3     1.2    0.14   3.67      0.5
+start/idle runtime                     0.7     0.4    0.05   2.70      0.0
+decode                                 0.5     0.5    0.06   3.89      0.0
+export, other                          0.4     0.3    0.04   3.12      0.0
+other                                  0.3     0.1    0.01   1.50      0.0
+text/shape                             0.2     0.2    0.02   3.95      0.0
+mux/write                              0.0     0.0    0.00   3.21      0.0
+nothing runs                           0.0
+   encode | 16.7% <craft_video::av1::encode::decide::Decider>::try_tx ; 14.8% <craft_video::av1::encode::decide::Decider>::motion_search::{closure#4} ; 9.1% [unknown] ; 8.1% <craft_video::av1::encode::decide::Decider>::motion_search::{closure#3} ; 4.2% <craft_video::av1::encode::decide::Decider>::partition ; 3.7% <craft_video::av1::encode::decide::Decider>::sse
+   draw | 6.5% effectcraft_raster::over::over_part::<[f32; 4], false> ; 1.1% hyperv_flush_tlb_multi ; 1.1% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.6% [unknown] ; 0.5% do_user_addr_fault ; 0.4% <effectcraft_raster::warp::AffineRow>::draw::<[f32; 4], effectcraft_raster::warp::Over>::{closure#0}
+   pack RGBA8 | 6.0% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer< ; 3.4% floorf ; 0.1% _raw_spin_unlock_irqrestore ; 0.1% kernel_init_pages ; 0.0% get_mem_cgroup_from_mm ; 0.0% do_anonymous_page
+   effects | 0.5% <effectcraft_raster::Image>::sample_bilinear ; 0.3% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.3% effectcraft_raster::blur::strips::pass::<16> ; 0.2% effectcraft_raster::blur::strips::pass::<32> ; 0.2% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::zip::ZipProducer<rayon::slice::chunks::ChunksMutProducer<[f ; 0.2% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::zip::ZipProducer<rayon::slice::IterMutProducer<[f32; 4]>, r
+   RGB to YUV | 1.3% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer< ; 0.1% do_user_addr_fault ; 0.0% <rayon_core::registry::WorkerThread>::wait_until_cold ; 0.0% [unknown] ; 0.0% __handle_mm_fault ; 0.0% x64_sys_call
+   render, other | 0.2% <effectcraft_render::cache::KeyHasher as core::fmt::Write>::write_str ; 0.1% effectcraft_render::shapes::paint::<effectcraft_render::shapes::render_in::{closure#7}>::{closure#0} ; 0.1% <[f32; 4] as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<alloc::alloc::Global> ; 0.1% hyperv_flush_tlb_multi ; 0.1% rmqueue.isra.0 ; 0.1% zap_present_ptes.constprop.0
+   start/idle runtime | 0.2% __schedule ; 0.1% do_syscall_64 ; 0.0% do_sched_yield ; 0.0% x64_sys_call ; 0.0% finish_task_switch.isra.0 ; 0.0% <rayon_core::registry::WorkerThread>::wait_until_cold
+count          cards16   av1    wall    3.15 user   10.98 sys   0.63 rss    412MB flt     202k n1 0.47MB 55daf250e6 | export took 3.10 s for 30 frames (9.67 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.30 s, encoder 2.8
+count          cards16   av1    wall    3.15 user   10.96 sys   0.57 rss    380MB flt     175k n1 0.47MB 55daf250e6 | export took 3.07 s for 30 frames (9.76 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.25 s, encoder 2.8
+#### cards16 av1 count
+wall 3.13 s, 3.72 cores in use; time with N cores busy: 1: 1%, 2: 6%, 3: 12%, 4: 81%
+step                                wall %   cpu %   cpu s  cores faults %
+encode                                73.1    72.4    8.43   3.77      0.6
+draw                                  11.2    11.7    1.36   3.90      2.6
+pack RGBA8                             8.8     9.4    1.09   3.96      0.1
+effects                                1.8     2.0    0.23   3.98      0.2
+RGB to YUV                             1.4     1.4    0.16   3.64      0.0
+render, other                          1.3     1.3    0.16   3.80      0.6
+decode                                 0.8     0.8    0.10   3.78      0.0
+start/idle runtime                     0.6     0.5    0.06   3.06      0.0
+export, other                          0.4     0.3    0.03   3.23      0.0
+other                                  0.3     0.1    0.01   1.00      0.0
+text/shape                             0.0     0.1    0.01   4.01      0.0
+nothing runs                           0.0
+   encode | 15.6% <craft_video::av1::encode::decide::Decider>::try_tx ; 15.4% <craft_video::av1::encode::decide::Decider>::motion_search::{closure#4} ; 9.1% [unknown] ; 8.0% <craft_video::av1::encode::decide::Decider>::motion_search::{closure#3} ; 4.4% <craft_video::av1::encode::decide::Decider>::partition ; 4.1% <craft_video::av1::encode::decide::Decider>::sse
+   draw | 6.2% effectcraft_raster::over::over_part::<[f32; 4], false> ; 1.2% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.9% hyperv_flush_tlb_multi ; 0.7% <effectcraft_raster::warp::AffineRow>::draw::<[f32; 4], effectcraft_raster::warp::Over>::{closure#0} ; 0.5% [unknown] ; 0.4% do_user_addr_fault
+   pack RGBA8 | 6.0% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer< ; 3.3% floorf ; 0.0% kernel_init_pages ; 0.0% do_anonymous_page ; 0.0% alloc_anon_folio ; 0.0% _raw_spin_unlock_irqrestore
+   effects | 0.4% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.4% <effectcraft_raster::Image>::sample_bilinear ; 0.3% effectcraft_raster::blur::strips::pass::<16> ; 0.2% effectcraft_raster::blur::strips::pass::<32> ; 0.2% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::zip::ZipProducer<rayon::slice::IterMutProducer<[f32; 4]>, r ; 0.1% [unknown]
+   RGB to YUV | 1.3% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer< ; 0.0% do_sched_yield ; 0.0% [unknown] ; 0.0% do_user_addr_fault
+   render, other | 0.2% kernel_init_pages ; 0.2% effectcraft_render::shapes::paint::<effectcraft_render::shapes::render_in::{closure#7}>::{closure#0} ; 0.1% do_user_addr_fault ; 0.1% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>, rayon::iter::for_each ; 0.1% <effectcraft_render::cache::KeyHasher as core::fmt::Write>::write_str ; 0.1% _raw_spin_unlock_irqrestore
+   decode | 0.6% [unknown] ; 0.1% realloc ; 0.1% <alloc::raw_vec::RawVecInner>::finish_grow ; 0.1% <alloc::raw_vec::RawVec<craft_video::h264::decode::slice::RefPicListMod>>::grow_one
+## counts cards16 av1
+DIRTY frames 30 held 0 parts 0 wholes 30 part_px 0 part_same 0 part_same64 0 whole_px 62208000 whole_same 58928238 whole_same16 58107136 whole_same64 56017920 copied 0 patch_ms 0.0
