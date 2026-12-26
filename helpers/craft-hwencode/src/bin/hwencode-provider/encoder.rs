@@ -477,7 +477,7 @@ impl Encoder {
                 // tpad cannot release clones until stdin closes. Grant them
                 // only after the sole movie write succeeds. The bounded
                 // output channel can backpressure the child after EOF.
-                if ordinal == inputs + 1 && let Some(frames) = held {
+                if let Some(frames) = held.filter(|_| ordinal == inputs + 1) {
                     writes.fetch_add(frames - 1, Ordering::Release);
                 }
                 if ack.send(Ok(Some(frame))).is_err() {
