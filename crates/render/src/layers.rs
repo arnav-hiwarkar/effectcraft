@@ -1240,14 +1240,17 @@ impl<'a> Renderer<'a> {
         {
             adjusted.img = adjusted.img.crop(dx, dy, width, height);
         }
-        if let Some(c) = self.pipe.to_blend() {
-            color::convert(&mut adjusted.img, &c);
-        }
         if adjusted.img.width != width || adjusted.img.height != height {
             return Region::Full;
         }
         // The adjusted pixel of the first covered one.
         let (left, top) = (covered.x0 - seen.x0, covered.y0 - seen.y0);
+        if let Some(c) = self.pipe.to_blend() {
+            // The return transform is pixel-local even when the stack was
+            // unbounded. Its coordinates are relative to the effect input.
+            let output = color::PxRect { x0: left, y0: top, x1: covered.x1 - seen.x0, y1: covered.y1 - seen.y0 };
+            color::convert_rect(&mut adjusted.img, output, &c);
+        }
         if layer.blend_mode != BlendMode::Normal {
             // The adjusted comp is a layer in that mode over the comp below, as in After Effects:
             // an adjustment layer with no effects in Screen screens the comp with itself (#2618).

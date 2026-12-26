@@ -421,6 +421,49 @@ fn adjustment_reach_composes_axes_and_refuses_a_single_unbounded_step() {
     }
 }
 
+#[test]
+fn linear_blend_converts_the_covered_output_of_local_and_full_input_stacks() {
+    let (mut p, cid, comp) = setup();
+    p.settings.blend_linear = true;
+    let mut backdrop = crate::Image::new(200, 100);
+    for (i, px) in backdrop.data.iter_mut().enumerate() {
+        let v = ((i * 37 + i / 200) % 1024) as f32 / 1023.0;
+        *px = [0.4 * v, 0.17 * v, 0.08, 0.5];
+    }
+    for glow in [false, true] {
+        let mut small = solid(&mut p, &comp, [1.0; 3], 32, 10);
+        small.props.prop_mut("transform/position").unwrap().value = Value::Vec3([168.0, 74.0, 0.0]);
+        let mut whole = solid(&mut p, &comp, [1.0; 3], 200, 100);
+        for layer in [&mut small, &mut whole] {
+            layer.switches.adjustment = true;
+            if glow {
+                add_effect_200(&mut p, layer, "ec.stylize.glow", &[("threshold", Value::Scalar(12.0))]);
+            } else {
+                for (dim, radius) in [(1, 4.0), (2, 2.0)] {
+                    add_effect_200(&mut p, layer, "ec.blur.gaussian", &[("dimensions", Value::Enum(dim)), ("blurriness", Value::Scalar(radius))]);
+                }
+            }
+        }
+        let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        let ctx = EvalCtx::new(&p, cid, &comp, Tick::ZERO);
+        assert!(r.pipe.to_blend().is_some());
+        for mode in [BlendMode::Normal, BlendMode::Screen] {
+            whole.blend_mode = mode;
+            small.blend_mode = mode;
+            let mut reference = backdrop.clone();
+            let mut actual = backdrop.clone();
+            r.draw_layer(&ctx, &whole, &mut reference, false);
+            r.draw_layer(&ctx, &small, &mut actual, false);
+            assert_ne!(actual.data, backdrop.data);
+            for (i, &pixel) in actual.data.iter().enumerate() {
+                let (x, y) = (i % 200, i / 200);
+                let expected = if (152..184).contains(&x) && (69..79).contains(&y) { reference.data[i] } else { backdrop.data[i] };
+                assert_eq!(pixel, expected, "glow {glow}, {mode:?}, ({x},{y})");
+            }
+        }
+    }
+}
+
 /// Only what an adjustment layer covers, and what its blur reads around that, is worked out.
 #[test]
 fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {

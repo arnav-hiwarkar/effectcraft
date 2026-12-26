@@ -399,6 +399,26 @@ pub fn convert(img: &mut Image, c: &Conversion) {
     img.data.par_iter_mut().for_each(|p| *p = convert_px(*p, c));
 }
 
+/// Convert only the adjustment output that will be blended. The effect
+/// may have needed a larger input, even the entire canvas.
+pub(crate) fn convert_rect(img: &mut Image, r: PxRect, c: &Conversion) {
+    let r = r.clamp_to(img.width, img.height);
+    if r.x0 >= r.x1 || r.y0 >= r.y1 {
+        return;
+    }
+    let stride = img.width as usize;
+    let rows = &mut img.data[r.y0 as usize * stride..r.y1 as usize * stride];
+    if r.x0 == 0 && r.x1 == img.width {
+        rows.par_iter_mut().for_each(|p| *p = convert_px(*p, c));
+    } else {
+        rows.par_chunks_mut(stride).for_each(|row| {
+            for p in &mut row[r.x0 as usize..r.x1 as usize] {
+                *p = convert_px(*p, c);
+            }
+        });
+    }
+}
+
 /// [`convert`] of one pixel.
 #[inline]
 fn convert_px(p: [f32; 4], c: &Conversion) -> [f32; 4] {
