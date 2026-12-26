@@ -148,8 +148,29 @@ struct Receipt {
     match_video_bytes: Option<u64>,
 }
 
+// Serde also accepts positional sequences for a derived struct. The prepared
+// plan must be an object with named properties, including the rate units.
+fn receipt_object<'de, D: Deserializer<'de>>(d: D) -> Result<Receipt, D::Error> {
+    struct Object;
+
+    impl<'de> serde::de::Visitor<'de> for Object {
+        type Value = Receipt;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a VT rate v1 object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Receipt, A::Error> {
+            Receipt::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    d.deserialize_map(Object)
+}
+
 #[derive(Deserialize)]
 struct Prepared {
+    #[serde(deserialize_with = "receipt_object")]
     vt_rate_v1: Receipt,
     #[serde(default, deserialize_with = "present")]
     vt_quality_permille: Option<u16>,
@@ -258,6 +279,33 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_or_legacy_probes_do_not_qualify_as_exact() {
+        let point = point(average());
+        let mut device: Device = serde_json::from_value(json!({
+            "api":"VideoToolbox", "id":"vt:0", "name":"trial", "driver":"test",
+            "encode":[{"codec":"hevc", "profiles":["main"], "bit_depths":[8],
+                "min_size":[3840,2160], "max_size":[3840,2160], "rate_control":["bitrate"]}]
+        })).unwrap();
+        assert!(point.params(std::slice::from_ref(&device)).is_ok());
+        assert!(point.params(&[device.clone(), device.clone()]).is_err());
+        device.encode[0].min_size = [64, 64];
+        assert!(point.params(&[device]).is_err());
+    }
+
+    #[test]
+    fn even_an_unguarded_average_requires_named_properties_and_final_totals() {
+        let mut plan = average();
+        for key in ["max_kbps", "frames", "match_video_bytes"] {
+            plan.as_object_mut().unwrap().remove(key);
+        }
+        let mut trial = Trial::new(&point(plan));
+        let positional = json!({"vt_rate_v1":["hevc","main",8,3840,2160,[30000,1001],60,15001000]});
+        assert!(trial.observe(&opened(None), &positional.to_string()).is_err());
+        assert!(trial.observe(&Verdict::Flushed { job: 1 }, "{}").is_err());
+        assert!(trial.observe(&Verdict::Flushed { job: 1 }, r#"{"vt_frames":0,"vt_video_bytes":1}"#).is_err());
+    }
+
+    #[test]
     fn prepared_average_is_in_bits_and_maximum_in_bytes_for_one_second() {
         let mut trial = Trial::new(&point(average()));
         let mut prepared = json!({"vt_rate_v1": {
@@ -308,7 +356,7 @@ mod tests {
 
     #[test]
     fn delayed_payload_counts_once_and_the_host_enforces_the_guard_even_if_the_helper_does_not() {
-        let deliver = |bytes, receipt: Value| {
+        let deliver = |bytes: u64, receipt: Value| {
             let mut trial = Trial::new(&point(average()));
             for (frame, len) in [(Some(0), 20), (Some(1), 0), (None, bytes - 20)] {
                 let packets = if len == 0 { vec![] } else { vec![Packet { offset: 9, len, pts: 0, dts: 0, key: true }] };
