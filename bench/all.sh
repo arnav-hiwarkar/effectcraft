@@ -3,7 +3,7 @@
 D=$(dirname "$0"); mkdir -p $BENCH/proj $BENCH/out; L=/usr/lib/x86_64-linux-gnu
 R="timeout 900 python3 $D/run.py"
 [ -e $BENCH/cli-base ] || cp $BENCH/cli-all $BENCH/cli-base
-python3 $D/gen.py $BENCH/cli-base
+python3 $D/gen.py $BENCH/cli-base ${1##*-}
 case $1 in
 profile)
   P=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-*tools*/perf 2>/dev/null | head -1); P=${P:-perf}
