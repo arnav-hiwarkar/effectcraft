@@ -465,3 +465,5 @@ fn cold_replay(format: OutputFormat) {
     assert!(second.packet_replay.is_none());
     assert!(!second.encoder.contains("in-movie replay"), "{}", second.encoder);
 }
+
+mod matte;
