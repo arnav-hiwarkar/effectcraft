@@ -21,7 +21,15 @@ Inspect `rendered[].timing.reused_frames` alongside the frame count and external
 4. Each new packet is borrowed from the mux path until the pending cache group admits it. The write path counts paired VP9 colour and alpha as one frame. Sequence payloads are copied after deduplication and byte reservation. On WebM replay, clusters take ownership of payloads in order. The next group cannot discard data still needed by a later batch of the current group.
 5. Entry validation, cancellation, staging, encoder flush, track finalization and destination publication remain required. An unsuccessful export must not replace a usable previous file.
 
-**Rate-control risk.** A keyframe can reset picture references while the previous frames still affect the bitrate controller. Even a collection of valid cache hits may come from different controller histories. Rate-controlled partial reuse needs quality, size, buffer, edit-list and seek evidence before adoption. Fixed-quality groups and independently coded frames have a narrower dependency problem. A timing review also identified a risk for a sole H.264 frame with B-frame delay. No claim of continuous-encode equivalence is made.
+**Rate-control risk.** A keyframe can reset picture references while the previous frames still affect the bitrate controller. Even a collection of valid cache hits may come from different controller histories. Rate-controlled partial reuse needs quality, size, buffer, edit-list and seek evidence before adoption. Fixed-quality groups and independently coded frames have a narrower dependency problem. For a single H.264 picture the mux path now compensates for the track edit even when no second timestamp reaches the encoder. The cache identity excludes older affected singletons. Decode and seek evidence is still pending. No claim of continuous-encode equivalence is made.
+
+## Packet storage and read scheduling
+
+The four export paths derive an immutable stream plan from the actual output settings. The plan records packet multiplicity, group boundaries, timeline placement and duration. It defers the initial encoder description until cache eligibility is known. The muxer still obtains the final track description independently.
+
+The cache writer calculates the sealed length, reserves once and appends each packet directly. The reader budgets twice the indexed file length plus packet descriptors for each occurrence. It schedules up to 128 MiB at once and lets one larger request proceed alone. A sealed entry above 96 MiB or a group above 64 MiB of payload becomes a miss. The reader checks the opened file, exact packet count, key, source stamps, first sync flag, payload length and checksum. A replacement that exceeds its reservation also becomes a miss.
+
+The budget applies per refill. Header preflight, source lists, allocator overhead, concurrent exports and other application allocations can raise RSS above it. None of these limits changes the disk format or authorizes deletion on a failed read.
 
 ## What would establish a result
 
@@ -33,4 +41,4 @@ Require independent native-depth decoding, exact frame and packet timelines, cle
 
 ## Provenance
 
-Development inputs include repeat-cache commit `6e7cde2c5`, CLI wake `560cac27c`, optional layer retention `1c0836b3a`, packet transfers `263495e74` and `bc6c254c3`, and bounded search `d80f18413`. The optional encoder patch is described in [the patch notes](patches/README-10wh.md). A normal checkout does not apply it automatically. No third-party encoder helper or new dependency is added by these changes.
+Development inputs include repeat-cache commit `6e7cde2c5`, CLI wake `560cac27c`, optional layer retention `1c0836b3a`, packet transfers `263495e74` and `bc6c254c3`, and bounded search `d80f18413`. Later inputs are stream planning `11fbbfa90`, read admission `f9a99a147` and `e4b6a06f3`, direct cache writing `df9ffee2d` and single-picture timing `f49c34234`. The optional encoder patch is described in [the patch notes](patches/README-10wh.md). A normal checkout does not apply it automatically. No third-party encoder helper or new dependency is added by these changes.
