@@ -225,6 +225,11 @@ pub trait HardwareJob: Send {
     fn av1_film_grain(&self) -> bool {
         false
     }
+    /// Denoise control requested from measured scene noise, available after
+    /// submission. Neither per-frame grain syntax nor a quality readback.
+    fn av1_scene_grain_level(&self) -> Option<u8> {
+        None
+    }
     /// A provider-specific scale label and a confirmed control value in thousandths.
     /// This is a requested control, not a measure of reconstructed quality.
     fn quality_point(&self) -> Option<(&'static str, u16)> {
@@ -579,7 +584,12 @@ impl Hardware<'_> {
             }
             if last {
                 self.samples.complete()?;
-                if let Some(observed) = self.readback.summary(self.samples.submitted, self.rate) {
+                if let Some(mut observed) = self.readback.summary(self.samples.submitted, self.rate) {
+                    if self.job.av1_film_grain()
+                        && let Some(level) = self.job.av1_scene_grain_level()
+                    {
+                        observed.push_str(&format!(", first-picture estimate requested film grain denoise level {level}"));
+                    }
                     let _ = self.traffic.output.set(observed);
                 }
             }

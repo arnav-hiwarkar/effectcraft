@@ -6,8 +6,10 @@ mod packets;
 mod process;
 mod provider;
 mod ring;
+mod scene;
 
 pub use ring::{CapabilityReceipt, PlanesMut, RingUsage, encode_into, probe};
+pub use scene::SceneNoise;
 
 use std::fs::File;
 use std::io;
@@ -20,6 +22,8 @@ pub enum Provider {
     SvtAv1P10,
     /// Experimental denoise and decoder-side grain synthesis on noisy footage.
     SvtAv1P10Grain8,
+    /// Denoise strength estimated from the opening picture of a noisy shot.
+    SvtAv1SceneGrain(SceneNoise),
     AomAv1Realtime8,
     /// A new output texture for clean masters. No analysis or denoising.
     AomAv1LumaGrain,
@@ -36,7 +40,7 @@ pub enum Provider {
 
 impl Provider {
     pub fn requests_film_grain(self) -> bool {
-        matches!(self, Self::SvtAv1P10Grain8 | Self::AomAv1LumaGrain)
+        matches!(self, Self::SvtAv1P10Grain8 | Self::SvtAv1SceneGrain(_) | Self::AomAv1LumaGrain)
     }
 
     pub fn is_hevc(self) -> bool {
