@@ -769,13 +769,29 @@ fn free_memory_readings_are_reused_until_they_expire() {
             value
         }
     };
-    assert_eq!(super::cached_reading(&slot, t0, ttl, read(Some(10))), Some(10));
-    assert_eq!(super::cached_reading(&slot, t0 + ttl - Duration::from_millis(1), ttl, read(Some(20))), Some(10), "still fresh");
+    assert_eq!(super::cached_reading(&slot, t0, ttl, read(Some(10)), || None), Some(10));
+    assert_eq!(super::cached_reading(&slot, t0 + ttl - Duration::from_millis(1), ttl, read(Some(20)), || None), Some(10), "still fresh");
     assert_eq!(reads.get(), 1);
-    assert_eq!(super::cached_reading(&slot, t0 + ttl, ttl, read(None)), None, "expired: read again, and an unknown reading is kept too");
-    assert_eq!(super::cached_reading(&slot, t0 + ttl, ttl, read(Some(30))), None);
+    assert_eq!(super::cached_reading(&slot, t0 + ttl, ttl, read(None), || None), None, "expired: read again, and an unknown reading is kept too");
+    assert_eq!(super::cached_reading(&slot, t0 + ttl, ttl, read(Some(30)), || None), None);
     assert_eq!(reads.get(), 2);
-    assert_eq!(super::cached_reading(&slot, t0 + ttl * 2, ttl, read(Some(40))), Some(40));
+    assert_eq!(super::cached_reading(&slot, t0 + ttl * 2, ttl, read(Some(40)), || None), Some(40));
+}
+
+#[test]
+fn startup_memory_charges_growth_without_extending_the_sample() {
+    use std::time::{Duration, Instant};
+    let at = Instant::now();
+    let ttl = Duration::from_secs(3);
+    let seed = || std::sync::Mutex::new(Some((at, super::Reading::Startup { available: 80, resident: 20 })));
+    let slot = seed();
+    let sample = |now, rss| super::cached_reading(&slot, now, ttl, || Some(7), || rss);
+    assert_eq!(sample(at, Some(50)), Some(50), "project growth counts against admission");
+    assert_eq!(sample(at, Some(10)), Some(80), "shrinking cannot increase the reported free memory");
+    assert_eq!(sample(at + ttl / 2, Some(110)), Some(0));
+    assert_eq!(sample(at + ttl, Some(20)), Some(7), "reuse does not slide the TTL");
+    assert_eq!(super::cached_reading(&seed(), at, ttl, || Some(9), || None), Some(9), "missing RSS forces a fresh query");
+    assert_eq!(super::cached_reading(&seed(), at, Duration::ZERO, || Some(3), || Some(20)), Some(3), "Auto always reads again");
 }
 
 #[test]
@@ -784,9 +800,9 @@ fn a_zero_age_read_bypasses_a_fresh_reading_and_refreshes_it() {
     let slot = std::sync::Mutex::new(None);
     let ttl = Duration::from_secs(3);
     let t0 = Instant::now();
-    assert_eq!(super::cached_reading(&slot, t0, ttl, || Some(64)), Some(64), "admission's reading");
-    assert_eq!(super::cached_reading(&slot, t0, Duration::ZERO, || Some(4)), Some(4), "the CPU cap reads now, not admission's");
-    assert_eq!(super::cached_reading(&slot, t0, ttl, || Some(0)), Some(4), "the next job's admission gets the newer reading");
+    assert_eq!(super::cached_reading(&slot, t0, ttl, || Some(64), || None), Some(64), "admission's reading");
+    assert_eq!(super::cached_reading(&slot, t0, Duration::ZERO, || Some(4), || None), Some(4), "the CPU cap reads now, not admission's");
+    assert_eq!(super::cached_reading(&slot, t0, ttl, || Some(0), || None), Some(4), "the next job's admission gets the newer reading");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
