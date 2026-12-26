@@ -359,6 +359,9 @@ fn a_borrowed_background_survives_eviction_only_for_the_current_draw() {
 
     let (mut p, id) = adjusted("ec.channel.invert");
     p.settings.bit_depth = BitDepth::Bpc8;
+    let comp = p.comp_mut(id).unwrap();
+    comp.width = 74;
+    comp.height = 50;
     let (cache, plan) = (LayerCache::default(), EffectPlan::default());
     let r = renderer(&p, &cache, &plan);
     let ctx = r.eval_ctx(id, Tick::ZERO).unwrap();
