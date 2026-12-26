@@ -85,8 +85,25 @@ impl ProResIntermediate {
         .await
     }
 
-    fn matches(&self, job: &Job<'_>, comp: &Comp) -> bool {
+    fn matches_picture(&self, footage: &effectcraft_project::Footage) -> bool {
+        // With full chroma there is no subsampling grid to align at odd edges.
+        // Keep the existing even-size restriction for 4:2:2.
         let (w, h) = self.size;
+        let full = self.output.effective_prores_profile().is_4444();
+        match self.output.channels {
+            Channels::Rgb => full || (w.is_multiple_of(2) && h.is_multiple_of(2)),
+            Channels::Rgba => {
+                // The importer treats alpha as straight. Passing a black-matted
+                // capture through would skip the interpretation on re-export.
+                full && self.output.alpha_mode == crate::render_queue::AlphaMode::Straight && footage.alpha == effectcraft_project::AlphaMode::Straight
+            }
+            // A stored matte is an opaque greyscale picture. Extracting its
+            // alpha again would produce white, not the original matte.
+            Channels::Alpha => false,
+        }
+    }
+
+    fn matches(&self, job: &Job<'_>, comp: &Comp) -> bool {
         if !job.options.strict_footage
             || job.options.staged_timeline
             || job.options.hardware.is_some()
@@ -97,12 +114,8 @@ impl ProResIntermediate {
             || job.nested_switches != self.nested_switches
             || self.project.working_space.is_some()
             || self.project.output_space.is_some()
-            || self.output.channels != Channels::Rgb
-            || self.output.prores_profile.is_4444()
             || self.output.crop.enabled
             || self.output.resize.enabled
-            || !w.is_multiple_of(2)
-            || !h.is_multiple_of(2)
             || !matches!(self.settings.time_span, TimeSpan::WorkArea | TimeSpan::LengthOfComp)
             || self.settings != (RenderSettings { time_span: self.settings.time_span, ..Default::default() })
             || comp.layers.len() != 1
@@ -115,6 +128,7 @@ impl ProResIntermediate {
         let Some(source) = job.project.item(item).filter(|i| i.proxy.is_none()) else { return false };
         let ItemKind::Footage(f) = &source.kind else { return false };
         if (f.width, f.height) != self.size
+            || !self.matches_picture(f)
             || f.frame_rate != self.rate
             || f.duration != self.rate.tick_of(self.frames as i64)
             || f.has_audio
@@ -133,7 +147,7 @@ impl ProResIntermediate {
         if layer.id.0 > u64::MAX / 2 {
             return false;
         }
-        let mut expected = Comp::new(w, h, self.rate, f.duration);
+        let mut expected = Comp::new(self.size.0, self.size.1, self.rate, f.duration);
         let mut project = Project { next_id: layer.id.0, ..Default::default() };
         let mut plain = build::layer(&mut project, &expected, &layer.name, layer.source.clone(), self.size, None);
         plain.label = source.label;
