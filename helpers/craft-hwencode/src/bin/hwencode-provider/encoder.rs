@@ -99,6 +99,7 @@ pub(super) struct Install {
     pub trial: Trial,
     pub modes: Modes,
     pub mf_compact: bool,
+    pub mf_hold: Option<u64>,
     #[cfg(unix)]
     file: File,
     #[cfg(unix)]
@@ -171,7 +172,11 @@ impl Install {
         };
         let trial = Trial::parse(env::var_os("EFFECTCRAFT_NVENC_TRIAL").as_deref(), api, rate, reorder)?;
         let explicit_rate = env::var_os("EFFECTCRAFT_HW_RATE").is_some();
-        let mf_compact = api == "mf" && tuning == Some("--mf-compact");
+        let mf_hold = match tuning.and_then(|s| s.strip_prefix("--mf-hold=")) {
+            Some(n) if api == "mf" => Some(n.parse::<u64>().ok().filter(|n| (2..=600).contains(n)).ok_or_else(|| invalid("invalid MF hold length"))?),
+            _ => None,
+        };
+        let mf_compact = api == "mf" && (tuning == Some("--mf-compact") || mf_hold.is_some());
         let (intel_trial, modes) = match tuning {
             Some(_) if mf_compact => (None, Modes::Bitrate),
             Some(arg) => {
@@ -193,6 +198,7 @@ impl Install {
             rate,
             modes,
             mf_compact,
+            mf_hold,
             #[cfg(unix)]
             file,
             #[cfg(unix)]
@@ -276,7 +282,13 @@ impl Install {
         if self.mf_compact {
             let start = self.probe_inputs() - 1;
             let copies = self.probe_copies();
-            c.args(["-vf", &format!("hwupload,format=d3d11,loop=loop={copies}:size=1:start={start}")]);
+            let mut filter = format!("hwupload,format=d3d11,loop=loop={copies}:size=1:start={start}");
+            if let Some(frames) = self.mf_hold {
+                // EOF follows the first movie picture. Clone only that final
+                // uploaded surface, never the last black probe picture.
+                filter.push_str(&format!(",tpad=start_mode=clone:stop_mode=clone:stop={}", frames - 1));
+            }
+            c.arg("-vf").arg(filter);
         } else if self.modes.clone_probe() {
             let mut filter = format!("tpad=start={}:start_mode=clone:stop_mode=clone", self.probe_copies());
             if upload {
@@ -451,15 +463,22 @@ impl Encoder {
         let writes = started.clone();
         let inputs = install.probe_inputs();
         let copies = install.probe_copies();
+        let held = install.mf_hold;
         thread::Builder::new().spawn(move || {
             for (ordinal, frame) in (1u64..).zip(frames) {
                 // Permit the loop's output only when its source write starts.
-                // Every subsequent raw input still earns exactly one packet.
+                // The first movie write still earns only its own packet here.
                 let credit = if ordinal == inputs { 1 + copies } else { 1 };
                 writes.fetch_add(credit, Ordering::Release);
                 if let Err(e) = stdin.write_all(&frame) {
                     let _ = ack.send(Err(e));
                     return;
+                }
+                // tpad cannot release clones until stdin closes. Grant them
+                // only after the sole movie write succeeds. The bounded
+                // output channel can backpressure the child after EOF.
+                if ordinal == inputs + 1 && let Some(frames) = held {
+                    writes.fetch_add(frames - 1, Ordering::Release);
                 }
                 if ack.send(Ok(Some(frame))).is_err() {
                     return;
@@ -682,6 +701,7 @@ mod matrix_tests {
                 let install = Install {
                     modes,
                     mf_compact: false,
+                    mf_hold: None,
                     api,
                     rate: Rate::Vbr,
                     trial: Trial::Off,
