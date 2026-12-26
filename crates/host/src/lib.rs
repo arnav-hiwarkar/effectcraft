@@ -271,7 +271,9 @@ fn headless_memory() -> Option<effectcraft_engine::sysinfo::SysMemory> {
         && last.as_ref().is_none_or(|(prev, _)| *prev < at)
     {
         *last = match (memory, resident) {
-            (Some(m), Some(resident)) if !m.is_low() => Some((at, Reading::Startup { available: m.available, resident })),
+            // macOS still supplies installed RAM when vm_stat fails, with
+            // available set to total. Do not seed admission from that estimate.
+            (Some(m), Some(resident)) if m.available < m.total && !m.is_low() => Some((at, Reading::Startup { available: m.available, resident })),
             _ => None,
         };
     }
