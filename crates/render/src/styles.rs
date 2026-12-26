@@ -165,24 +165,31 @@ impl Styled {
     /// the exterior passes bottom first, each in its own mode, with the outside of a Stroke
     /// combined beside the body rather than under it.
     pub fn flatten(&self) -> Buf {
-        if self.passes.is_empty() {
-            return self.body.clone();
-        }
-        let (w, h) = (self.body.img.width, self.body.img.height);
-        let mut img = Image::new(w, h);
-        let mut beside = None;
-        for (p, blend) in &self.passes {
-            match blend.coverage {
-                PassCoverage::Own => img.blend_from(&p.img, blend.mode, 1.0, 0),
-                PassCoverage::BodyGap => beside = Some((p, blend.mode)),
-            }
-        }
-        match beside {
-            Some((p, mode)) => blend_beside_body(&mut img, &self.body.img, &p.img, BlendMode::Normal, mode, 0, [0, 0, w, h]),
-            None => img.blend_from(&self.body.img, BlendMode::Normal, 1.0, 0),
-        }
-        Buf { img, offset: self.body.offset, scale: self.body.scale }
+        flatten_passes(&self.body, &self.passes)
     }
+}
+
+/// Flatten either freshly rendered buffers or shared cache entries directly.
+/// A track matte or 3D surface only needs to own the combined result.
+pub(crate) fn flatten_passes<B: std::borrow::Borrow<Buf>>(body: &Buf, passes: &[(B, PassBlend)]) -> Buf {
+    if passes.is_empty() {
+        return body.clone();
+    }
+    let (w, h) = (body.img.width, body.img.height);
+    let mut img = Image::new(w, h);
+    let mut beside = None;
+    for (p, blend) in passes {
+        let p: &Buf = p.borrow();
+        match blend.coverage {
+            PassCoverage::Own => img.blend_from(&p.img, blend.mode, 1.0, 0),
+            PassCoverage::BodyGap => beside = Some((p, blend.mode)),
+        }
+    }
+    match beside {
+        Some((p, mode)) => blend_beside_body(&mut img, &body.img, &p.img, BlendMode::Normal, mode, 0, [0, 0, w, h]),
+        None => img.blend_from(&body.img, BlendMode::Normal, 1.0, 0),
+    }
+    Buf { img, offset: body.offset, scale: body.scale }
 }
 
 /// Advanced Blending options evaluated at a time.
@@ -991,4 +998,135 @@ fn bevel(body: &mut Image, ring: Option<&mut Image>, masks: &masks::Masks, d: &L
             light_pixel(x, y0 + j, &mut b[x], Some(&mut r[x]));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn same_buffer(a: &Buf, b: &Buf) {
+        assert_eq!((a.offset, a.scale, a.img.width, a.img.height), (b.offset, b.scale, b.img.width, b.img.height));
+        for (i, (a, b)) in a.img.data.iter().zip(&b.img.data).enumerate() {
+            assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6), "pixel {i}: {a:?} != {b:?}");
+        }
+    }
+
+    #[test]
+    fn sparse_styles_match_full_planes_and_flatten_at_both_gradient_origins() {
+        let mut content = Buf { img: Image::new(385, 257), offset: [-3.25, 7.5], scale: 0.75 };
+        for y in 163..176 {
+            for x in 231..250 {
+                let a = if x == 231 { 0.375 } else { 1.0 };
+                content.img.set(x, y, [1.5 * a, 0.0, 0.25 * a, a]);
+            }
+        }
+        let size = [513.0, 343.0];
+        let bl = Blending { fill: 0.63, ..Blending::default() };
+        for align in [false, true] {
+            let styles = Styles {
+                drop: Some(Shadow {
+                    mode: BlendMode::Multiply,
+                    color: [0.2; 3],
+                    opacity: 0.8,
+                    offset: [-7.5, 4.25],
+                    spread: 0.0,
+                    size: 8.0,
+                    noise: 0.4,
+                    knocks_out: true,
+                }),
+                inner_shadow: Some(Shadow {
+                    mode: BlendMode::Multiply,
+                    color: [0.3; 3],
+                    opacity: 0.6,
+                    offset: [3.0, -2.5],
+                    spread: 0.25,
+                    size: 5.0,
+                    noise: 0.35,
+                    knocks_out: false,
+                }),
+                outer_glow: Some(Glow {
+                    mode: BlendMode::Screen,
+                    opacity: 0.7,
+                    noise: 0.5,
+                    gradient: Some(Gradient::default()),
+                    color: [1.0; 3],
+                    precise: align,
+                    center: false,
+                    spread: 0.25,
+                    size: 9.0,
+                    range: 0.5,
+                    jitter: 0.25,
+                }),
+                gradient: Some(GradOverlay {
+                    mode: BlendMode::Normal,
+                    opacity: 0.9,
+                    gradient: Gradient::default(),
+                    angle: 27.0,
+                    style: 0,
+                    reverse: false,
+                    align,
+                    scale: 1.0,
+                    offset: [0.5, -0.75],
+                }),
+                color: Some(Overlay { mode: BlendMode::Dissolve, color: [0.0, 1.0, 0.0], opacity: 0.3 }),
+                stroke: Some(Stroke { mode: BlendMode::Multiply, color: [0.25; 3], size: 4.0, opacity: 0.7, position: 2 }),
+                ..Styles::default()
+            };
+            let pad = (reach(&styles) * content.scale).ceil() as u32 + 2;
+            let buf = content.padded(pad);
+            let local = masks::Masks::new(&buf.img, &styles, buf.scale);
+            let reference = masks::Masks::full(&buf.img);
+            assert!(local.alpha.data.len() < reference.alpha.data.len());
+            let sparse = paint(&styles, bl, buf.clone(), size, 37, &local);
+            let full = paint(&styles, bl, buf, size, 37, &reference);
+            same_buffer(&sparse.body, &full.body);
+            assert_eq!(sparse.passes.len(), full.passes.len());
+            for ((a, ma), (b, mb)) in sparse.passes.iter().zip(&full.passes) {
+                assert_eq!(ma, mb);
+                same_buffer(a, b);
+            }
+            same_buffer(&sparse.flatten(), &full.flatten());
+        }
+    }
+
+    #[test]
+    fn sparse_styles_keep_subthreshold_alpha_and_rgb_at_the_source_edge() {
+        let mut content = Buf { img: Image::new(401, 181), offset: [0.0; 2], scale: 1.0 };
+        content.img.set(400, 180, [0.25, 0.0, 0.0, 0.0]);
+        content.img.set(320, 110, [0.0, 0.0, 0.0, 1e-8]);
+        let styles = Styles { color: Some(Overlay { mode: BlendMode::Normal, color: [1.0; 3], opacity: 0.75 }), ..Styles::default() };
+        let buf = content.padded(2);
+        let local = masks::Masks::new(&buf.img, &styles, buf.scale);
+        assert!(local.alpha.data.len() < buf.img.data.len());
+        let out = paint(&styles, Blending::default(), buf, [401.0, 181.0], 9, &local);
+        assert!(out.body.img.get(402, 182)[0] > 0.0);
+        assert!(out.body.img.get(322, 112)[3] > 0.0);
+        content.img.set(0, 0, [1.0; 4]);
+        content.img.set(400, 180, [1.0; 4]);
+        let dense = content.padded(2);
+        let masks = masks::Masks::new(&dense.img, &styles, dense.scale);
+        assert_eq!(masks.alpha.data.len(), dense.img.data.len(), "both covered corners require the full extent");
+    }
+
+    #[test]
+    fn clipped_style_padding_cannot_be_recovered_by_cropping() {
+        // A crop could fit the halo, but the original image hits the side limit.
+        let width = effectcraft_raster::MAX_PADDED_SIDE - 2;
+        let mut content = Buf { img: Image::new(width, 3), offset: [0.0; 2], scale: 1.0 };
+        content.img.set(width / 2, 1, [1.0; 4]);
+        let styles = Styles {
+            stroke: Some(Stroke { mode: BlendMode::Normal, color: [1.0; 3], size: 12.0, opacity: 1.0, position: 0 }),
+            ..Styles::default()
+        };
+        let pad = reach(&styles).ceil() as u32 + 2;
+        let buf = content.padded(pad);
+        assert!(buf.offset[0] < f64::from(pad));
+        let local = masks::Masks::new(&buf.img, &styles, buf.scale);
+        let reference = masks::Masks::full(&buf.img);
+        assert!(local.alpha.data.len() < reference.alpha.data.len());
+        let render = |mask| paint(&styles, Blending::default(), buf.clone(), [f64::from(width), 3.0], 7, mask);
+        let out = render(&local);
+        assert_eq!((out.body.offset, out.body.img.width, out.body.img.height), (buf.offset, buf.img.width, buf.img.height));
+        same_buffer(&out.body, &render(&reference).body);
+    }
 }

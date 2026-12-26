@@ -1628,6 +1628,92 @@ fn a_layer_out_of_sight_is_left_out_unless_its_effects_or_motion_reach_the_frame
     }
 }
 
+/// Exports always have an expression host. What is left out goes by whether an unseen comp or matte has
+/// an expression, not by the host.
+#[test]
+fn an_expression_host_keeps_only_unseen_layers_that_could_use_it() {
+    struct Same;
+    impl crate::ExprHost for Same {
+        fn eval(&self, _: &EvalCtx, _: &effectcraft_project::Layer, _: &effectcraft_project::Property, value: &Value) -> Result<Value, String> {
+            Ok(value.clone())
+        }
+    }
+    let expression = |l: &mut effectcraft_project::Layer| {
+        let text = "value".into();
+        l.props.prop_mut("transform/opacity").unwrap().expr = Some(effectcraft_project::Expression { text, enabled: true });
+    };
+    for (in_comp, in_matte) in [(false, false), (true, false), (false, true)] {
+        let (mut p, cid, comp) = setup();
+        let mut deepest = Comp::new(40, 30, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+        let mut card = solid(&mut p, &comp, [0.2, 0.9, 0.4], 40, 30);
+        if in_comp {
+            expression(&mut card);
+        }
+        deepest.layers.push(card);
+        let item = p.add_item("Deepest", Label::Red, None, ItemKind::Comp(deepest.into()));
+        let mut inner = Comp::new(40, 30, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+        inner.layers.push(build::layer(&mut p, &comp, "Deepest", LayerSource::Comp { item }, (40, 30), None));
+        let item = p.add_item("Inner", Label::Red, None, ItemKind::Comp(inner.into()));
+        let mut matte = solid(&mut p, &comp, [1.0; 3], 20, 20);
+        matte.switches.video = false;
+        if in_matte {
+            expression(&mut matte);
+        }
+        let mut pre = build::layer(&mut p, &comp, "Pre", LayerSource::Comp { item }, (40, 30), None);
+        pre.track_matte = Some(effectcraft_project::TrackMatte { layer: matte.id, kind: effectcraft_project::MatteKind::Alpha });
+        let mut far = pre.clone();
+        far.id = effectcraft_project::LayerId(p.next_id);
+        p.next_id += 1;
+        far.props.prop_mut("transform/position").unwrap().value = Value::Vec3([-900.0, 50.0, 0.0]);
+        let cover = solid(&mut p, &comp, [0.25, 0.5, 0.75], 200, 100);
+        p.comp_mut(cid).unwrap().layers.extend([matte, far, cover, pre]);
+        let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        r.expr = Some(&Same);
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+        let left_out = !in_comp && !in_matte;
+        assert_eq!(r.covered_below(&ctx, &r.visible_layers(&ctx), (200, 100)), usize::from(left_out), "{in_comp} {in_matte}");
+        assert_eq!(r.out_of_sight(&ctx, &ctx.comp.layers[1], (200, 100)), left_out, "{in_comp} {in_matte}");
+        assert_eq!(r.comp_frame_cpu(cid, Tick::ZERO).data, every_layer_drawn(&p, cid, Tick::ZERO).data);
+    }
+}
+
+/// A strict export fails on a movie it can't read, not on a still: only a comp with a movie, its own or a
+/// proxy's, is drawn where nothing of it shows.
+#[test]
+fn a_strict_export_leaves_out_an_unseen_comp_of_stills_but_not_of_movies() {
+    use effectcraft_project::{Footage, FootageKind, Proxy};
+    for (kind, proxy, left_out) in [(FootageKind::Still, false, true), (FootageKind::Video, false, false), (FootageKind::Still, true, false)] {
+        let (mut p, cid, comp) = setup();
+        let clip = |path: &str, kind| Footage {
+            path: path.into(),
+            kind,
+            has_video: true,
+            width: 40,
+            height: 30,
+            duration: comp.duration,
+            frame_rate: comp.frame_rate,
+            ..Default::default()
+        };
+        let photo = p.add_item("Photo", Label::Aqua, None, ItemKind::Footage(clip("photo", kind)));
+        let mut inner = Comp::new(40, 30, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+        inner.layers.push(build::layer(&mut p, &comp, "Photo", LayerSource::Footage { item: photo }, (40, 30), None));
+        let item = p.add_item("Inner", Label::Red, None, ItemKind::Comp(inner.into()));
+        if proxy {
+            p.item_mut(photo).unwrap().proxy = Some(Box::new(Proxy { footage: clip("proxy.mp4", FootageKind::Video), enabled: true }));
+        }
+        let mut pre = build::layer(&mut p, &comp, "Pre", LayerSource::Comp { item }, (40, 30), None);
+        pre.props.prop_mut("transform/position").unwrap().value = Value::Vec3([-900.0, 50.0, 0.0]);
+        p.comp_mut(cid).unwrap().layers.push(pre);
+        let failure = Default::default();
+        let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        r.vector_failure = Some(&failure);
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+        assert_eq!(r.out_of_sight(&ctx, &ctx.comp.layers[0], (200, 100)), left_out, "{kind:?}, proxy: {proxy}");
+        r.comp_frame_cpu(cid, Tick::ZERO);
+        assert_eq!(failure.get().is_none(), left_out, "{kind:?}, proxy: {proxy}");
+    }
+}
+
 /// A full-canvas clip forces an independently placed white adjustment foot.
 /// Compare it with the compact inverse, including rows wholly above/below
 /// the stored pixels and the first unmasked pixel to the right.

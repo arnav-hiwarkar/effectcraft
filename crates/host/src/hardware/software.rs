@@ -138,6 +138,9 @@ impl Software {
     }
 
     pub fn name(&self) -> &'static str {
+        if matches!(self.shared, Some(svt::Preset::P8Card)) {
+            return "SVT-AV1 static card replay";
+        }
         if matches!(self.shared, Some(svt::Preset::P8Hold)) {
             return "SVT-AV1 static group replay";
         }
@@ -202,7 +205,7 @@ impl Software {
         if (r.primaries, r.transfer, r.matrix) != (1, 1, 1) {
             return Err("takes Rec. 709 pictures only".into());
         }
-        let request = Request {
+        let mut request = Request {
             provider,
             width: r.width,
             height: r.height,
@@ -214,6 +217,15 @@ impl Software {
             threads,
         };
         request.validate().map_err(|e| e.to_string())?;
+        if matches!(self.shared, Some(svt::Preset::P8Card)) {
+            if !(4..=600).contains(&request.frames) || request.keyint < 2 {
+                return Err("SVT card needs 4 to 600 frames and a key interval of at least two".into());
+            }
+            // Key spacing is a maximum. Prefer a whole-group divisor near
+            // the cap to avoid an extra key-heavy prefix on short cards.
+            let cap = request.keyint.min(24).min(request.frames / 2);
+            request.keyint = ((cap / 2 + 1)..=cap).rev().find(|&k| request.frames.is_multiple_of(k)).unwrap_or(cap);
+        }
         if matches!(self.shared, Some(svt::Preset::P8Hold))
             && (request.frames > 600 || request.keyint < 2 || request.frames / request.keyint < 2 || !request.frames.is_multiple_of(request.keyint))
         {
@@ -265,13 +277,13 @@ impl Software {
         let (request, scene) = self.scene_request(r, hints.screen_graphics).map_err(declined)?;
         let (request, name) = self.tuned(request, hints.graphics);
         if let Some(preset) = self.shared {
-            if matches!(preset, svt::Preset::P8Hold) {
+            if preset.static_delivery() {
                 let proven = (hints.one_picture)(by.saturating_duration_since(Instant::now()));
                 if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
                     return Err(HardwareRefusal::Stopped);
                 }
                 if !proven || Instant::now() >= by {
-                    return Err(declined("SVT hold could not establish one static CPU picture within the startup budget".into()));
+                    return Err(declined("SVT hold could not establish one static CPU picture or GPU picture for each possible renderer in time".into()));
                 }
             }
             let expected_sha256 = self.pin.ok_or_else(|| declined("missing SVT helper pin".into()))?;
@@ -945,6 +957,29 @@ mod tests {
         let hints = super::super::SceneHints::new(super::super::nvenc::Scene::Unknown, false, &|_| false, &|_| 0, &|| false);
         let result = enc.open(&av1, Instant::now() + Duration::from_secs(1), None, "", hints);
         assert!(matches!(result, Err(HardwareRefusal::Declined(why)) if why.contains("static CPU picture")));
+    }
+
+    #[test]
+    fn pinned_svt_card_bounds_the_seed_and_keeps_the_caller_sync_limit() {
+        let parse = |api| Software::parse(api, "/unused/effectcraft-svt");
+        assert!(parse("svt-shm-p8-card").unwrap().is_err());
+        let enc = parse(&format!("svt-shm-p8-card@sha256:{}", "42".repeat(32))).unwrap().unwrap();
+        let av1 = request(HardwareCodec::Av1);
+        for frames in [4, 5, 11, 12, 59, 60, 121, 599, 600] {
+            for keyint in [2, 7, 60] {
+                let r = HardwareRequest { frames, keyint, ..av1 };
+                let seed = enc.request(&r).unwrap().keyint;
+                assert!((2..=keyint).contains(&seed));
+                assert!(2 * u64::from(seed) <= frames);
+            }
+        }
+        let short = HardwareRequest { frames: 11, ..av1 };
+        let hints = super::super::SceneHints::new(super::super::nvenc::Scene::Unknown, false, &|_| false, &|_| 0, &|| false);
+        let refused = enc.open(&short, Instant::now() + Duration::from_secs(1), None, "", hints);
+        assert!(matches!(refused, Err(HardwareRefusal::Declined(why)) if why.contains("static")));
+        for bad in [av1, HardwareRequest { frames: 601, ..av1 }, HardwareRequest { keyint: 1, ..short }, HardwareRequest { bit_depth: 10, ..short }] {
+            assert!(enc.request(&bad).is_err());
+        }
     }
 
     #[test]

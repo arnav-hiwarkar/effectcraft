@@ -33,8 +33,8 @@ fn automatic(key: &str) -> bool {
 
 /// Independent of speculative disk history. MP4 companions use exactly the
 /// samples accepted by the leader, including validated cached samples.
-/// With retained history the WebM exporter can share the leader's packets,
-/// but cannot start other encoders that would need the skipped images.
+/// WebM decides whether images will be available after looking up the
+/// leader's complete bitrate history. The queue shares its renderer choice.
 pub(super) struct Stages {
     packets: bool,
     copies: bool,
@@ -87,7 +87,9 @@ impl Stages {
             OutputFormat::WebM => self.ladder && job.item.output.webm_codec == WebmVideoCodec::Av1,
             _ => false,
         };
-        if !enabled || !job.strict_footage {
+        // The WebM exporter can prove a generated queue has no media to
+        // omit. Keep the caller's missing-footage policy unchanged.
+        if !enabled || (!job.strict_footage && job.item.output.format != OutputFormat::WebM) {
             return None;
         }
         let followers = companions(remaining);
