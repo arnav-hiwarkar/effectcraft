@@ -1070,6 +1070,20 @@ impl<'a> Renderer<'a> {
         canvas.blend_from_at(&iso, x, y, layer.blend_mode, opacity, layer.id.0 as u32);
     }
 
+    /// A collapsed group's children have already resolved their masks,
+    /// effects and ancestor transforms. Only crop at the final landings.
+    pub(super) fn composite_collapsed(&self, ctx: &EvalCtx, layer: &Layer, iso: Canvas, canvas: &mut Canvas, opacity: f32) {
+        if !layer.blend_mode.is_stencil()
+            && let Some(rect) = iso.deferred_crop()
+            && (!layer.preserve_transparency || canvas.image().data.par_iter().all(|px| px[3].is_finite()))
+        {
+            let crop = (iso.finish_part(rect), rect.x0, rect.y0);
+            self.blend_matted_crop(ctx, layer, self.track_matte(ctx, layer), crop, canvas.image(), opacity);
+        } else {
+            self.composite_iso(ctx, layer, iso.finish(), canvas.image(), opacity);
+        }
+    }
+
     /// Apply the track matte / preserve transparency to an isolated layer render, then blend.
     pub(crate) fn composite_iso(&self, ctx: &EvalCtx, layer: &Layer, iso: Image, canvas: &mut Image, opacity: f32) {
         self.composite_iso_with(ctx, layer, iso, canvas, opacity, None);

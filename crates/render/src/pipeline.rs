@@ -696,7 +696,7 @@ impl<'a> Renderer<'a> {
         let Some((sub, nctx)) = self.collapse_into(ctx, layer, collapsed, 1.0) else { return Region::Empty };
         let mut iso = Canvas::new(canvas.width, canvas.height);
         sub.draw_comp(&nctx, &mut iso, true);
-        self.composite_iso(ctx, layer, iso.finish(), canvas.image(), opacity);
+        self.composite_collapsed(ctx, layer, iso, canvas, opacity);
         Region::Full
     }
 
@@ -1243,7 +1243,7 @@ impl<'a> Renderer<'a> {
 
     /// Draw a comp's layers (bottom to top) into `canvas` (blending space).
     /// `blank`: the canvas is fully transparent (lets the first layer skip re-quantising).
-    fn draw_comp(&self, ctx: &EvalCtx<'a>, canvas: &mut Canvas, blank: bool) {
+    pub(super) fn draw_comp(&self, ctx: &EvalCtx<'a>, canvas: &mut Canvas, blank: bool) {
         let lookup = crate::eval::FrameLookup::new(ctx.comp);
         Renderer { frame_lookup: Some(&lookup), ..*self }.draw_layers(ctx, canvas, blank);
     }

@@ -270,6 +270,19 @@ impl Canvas {
         }
     }
 
+    /// A cleared isolation can be finished at the union of the pending
+    /// destinations. Once any pixels have been materialized, the pending
+    /// draws alone no longer describe all the coverage.
+    pub(super) fn deferred_crop(&self) -> Option<PxRect> {
+        if self.img.is_some() || self.px.is_some() || self.shared.is_some() {
+            return None;
+        }
+        let [x0, y0, x1, y1] = effectcraft_raster::warp::warp_bounds(&self.waiting);
+        let area = u64::from(self.width) * u64::from(self.height);
+        let covered = u64::from(x1 - x0) * u64::from(y1 - y0);
+        (covered <= area - area / 4).then_some(PxRect { x0, y0, x1, y1 })
+    }
+
     /// [`Canvas::finish`], only the pixels of `r`.
     pub fn finish_part(mut self, r: PxRect) -> Image {
         if let Some(part) = self.shared_part(r, None) {

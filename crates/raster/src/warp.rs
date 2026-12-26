@@ -928,6 +928,19 @@ pub fn draw_warps_bytes<S: AsRef<Image> + Sync>(dst: &mut [[u8; 4]], width: u32,
     });
 }
 
+/// Half-open destination bounds `[left, top, right, bottom]` of the pixels
+/// these planned warps can write, after clipping. An empty stack writes none.
+pub fn warp_bounds<S>(warps: &[Warp<S>]) -> [u32; 4] {
+    let mut bounds = [0; 4];
+    for warp in warps {
+        if !warp.cols.is_empty() && !warp.y.is_empty() {
+            bounds = union(bounds, [warp.cols.start, warp.y.start, warp.cols.end, warp.y.end]);
+        }
+    }
+    // Landing clips each span to the original u32 canvas dimensions.
+    bounds.map(|v| v as u32)
+}
+
 /// Finish a deferred stack on transparent black directly into a crop. The
 /// sampling origin (warp.x) and dissolve coordinates stay in canvas space.
 /// Only the writable columns and the destination addresses change.

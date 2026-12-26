@@ -90,6 +90,84 @@ fn collapsed_precomp_equals_manual_flattening() {
     assert!((half.get(x, y)[0] - (bg + (full - bg) * 0.5)).abs() < 0.03, "{:?} vs {full}", half.get(x, y));
 }
 
+/// The collapsed isolation is sparse even though its matte crosses the
+/// canvas. Use the actual post-effect child placements for the reference.
+#[test]
+fn cropped_collapsed_children_match_full_isolation_under_a_parented_shutter_matte() {
+    use crate::canvas::Canvas;
+    use effectcraft_keyframe::ShapePath;
+    use effectcraft_project::{MaskMode, MatteKind, TrackMatte};
+
+    let mut p = project();
+    let (w, h) = (384, 216);
+    let mut outer = Comp::new(w, h, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+    let mut inner = outer.clone();
+    let mut card = solid(&mut p, &inner, [0.8, 0.3, 0.1], (24, 20), [186.25, 108.0, 0.0]);
+    let mask = build::mask(&mut Ids(&mut p.next_id), "Window", ShapePath::rect([13.0, 10.0], 20.0, 16.0), MaskMode::Add, [255, 0, 0]);
+    card.props.sub_mut("masks").unwrap().children.push(mask.into());
+    super::add_effect(&mut p, &mut card, "ec.blur.gaussian", [24.0, 20.0], &[("blurriness", Value::Scalar(4.0))]);
+    let mut edge = solid(&mut p, &inner, [0.2, 0.4, 0.7], (11, 14), [206.0, 109.0, 0.0]);
+    edge.blend_mode = BlendMode::Dissolve;
+    set(&mut edge, "transform/opacity", Value::Scalar(52.0));
+    inner.layers.extend([edge, card]);
+    let iid = p.add_item("Cards", Label::Sandstone, None, ItemKind::Comp(inner.into()));
+    let mut group = build::layer(&mut p, &outer, "Cards", LayerSource::Comp { item: iid }, (w, h), None);
+    group.switches.collapse = true;
+    set(&mut group, "transform/rotation", Value::Scalar(17.0));
+    set(&mut group, "transform/opacity", Value::Scalar(71.0));
+    let mut parent = solid(&mut p, &outer, [1.0; 3], (w, h), [192.0, 108.0, 0.0]);
+    parent.switches.video = false;
+    parent.props.prop_mut("transform/position").unwrap().keys = vec![
+        Keyframe::new(Tick::ZERO, Value::Vec3([24.0, 108.0, 0.0])),
+        Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([360.0, 108.0, 0.0])),
+    ];
+    let mut matte = solid(&mut p, &outer, [0.3, 0.8, 0.4], (17, 43), [192.0, 108.0, 0.0]);
+    matte.switches.video = false;
+    matte.switches.motion_blur = true;
+    matte.parent = Some(parent.id);
+    let provider = matte.id;
+    outer.enable_motion_blur = true;
+    outer.layers.extend([group, matte, parent]);
+    let cid = p.add_item("Outer", Label::Sandstone, None, ItemKind::Comp(outer.into()));
+    let background = Image::filled(w, h, [0.08, 0.13, 0.22, 0.57]);
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        p.settings.bit_depth = depth;
+        for (mode, kind) in [
+            (BlendMode::Normal, MatteKind::Alpha),
+            (BlendMode::Screen, MatteKind::LumaInverted),
+            (BlendMode::Dissolve, MatteKind::AlphaInverted),
+            (BlendMode::StencilAlpha, MatteKind::Alpha),
+        ] {
+            let layer = &mut p.comp_mut(cid).unwrap().layers[0];
+            layer.blend_mode = mode;
+            layer.preserve_transparency = mode == BlendMode::Screen;
+            layer.track_matte = Some(TrackMatte { layer: provider, kind });
+            let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+            let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(0.5));
+            let layer = &ctx.comp.layers[0];
+            let m = &ctx.comp.layers[1];
+            assert!(r.placement(&ctx, m, &r.layer_buf(&ctx, m).unwrap()).matrices.len() > 1);
+            let collapsed = r.collapsed(&ctx, layer).unwrap();
+            let (sub, at) = r.collapse_into(&ctx, layer, &collapsed, 1.0).unwrap();
+            let mut iso = Canvas::new(w, h);
+            sub.draw_comp(&at, &mut iso, true);
+            let rect = iso.deferred_crop().unwrap();
+            assert!(rect.x0 > 0 && rect.y0 > 0 && (rect.x1 - rect.x0) * (rect.y1 - rect.y0) < w * h / 10);
+            // Flush the same children into the full reference. Once the
+            // pixels leave the queue, its empty extent must not hide them.
+            let _ = iso.image();
+            assert!(iso.deferred_crop().is_none());
+            let mut full = background.clone();
+            r.composite_iso(&ctx, layer, iso.finish(), &mut full, ctx.opacity(layer) as f32);
+            assert_ne!(full, background);
+            let mut actual = Canvas::of(background.clone());
+            r.draw_collapsed(&ctx, layer, &collapsed, &mut actual, false);
+            let actual = actual.finish();
+            assert!(actual.data.iter().zip(&full.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{depth:?} {mode:?}");
+        }
+    }
+}
+
 /// A Particle Emitter 2D producer in a nested comp, overridden by a keyframed Essential
 /// Property on the collapsed precomp instance. The particles born earlier follow the instance
 /// override's history, just as they do on the flattened path.
