@@ -1761,6 +1761,15 @@ impl RenderTiming {
     }
 }
 
+/// Forecast made during the frame loop, in active seconds from the start of
+/// the segment. Does not estimate the final drain or publication.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FrameForecast {
+    pub frames_done: u64,
+    pub elapsed_seconds: f64,
+    pub predicted_seconds: f64,
+}
+
 /// A successful output's settings and evidence from the dispatch snapshot.
 /// A later queue edit or failure in another module cannot change them.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1770,6 +1779,12 @@ pub struct ExportReceipt {
     pub height: u32,
     pub audio: bool,
     pub delivery: Delivery,
+    /// First forecast from two distinct positive samples at or past 1/8 progress.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forecast: Option<FrameForecast>,
+    /// Active seconds at the first final-frame callback, when supplied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frames_complete_seconds: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub busiest_stage: Option<BusyStage>,
     #[serde(skip_serializing_if = "Option::is_none")]

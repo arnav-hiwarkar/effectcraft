@@ -1112,6 +1112,8 @@ fn progress(s: &mut Session, _: &Value) -> Result<Value> {
             "fps": (p.total > 0 && p.done > 0 && p.output_elapsed > 0.0).then_some(p.done as f64 / p.output_elapsed),
             "elapsed": p.elapsed,
             "itemElapsed": p.item_elapsed,
+            "outputElapsed": p.output_elapsed,
+            "predictedFrameSeconds": p.remaining.filter(|_| stage == "Rendering").map(|left| p.output_elapsed + left),
             "remaining": p.remaining,
             "itemsDone": p.items_done,
             "itemsTotal": p.items_total,

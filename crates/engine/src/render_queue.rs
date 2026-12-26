@@ -231,7 +231,7 @@ pub struct JobState {
     /// Active seconds in this output segment, excluding time paused.
     #[serde(default)]
     pub output_elapsed: f64,
-    /// Estimated seconds left for the current output module.
+    /// Estimated active seconds until this segment reports its final frame.
     pub remaining: Option<f64>,
     /// Items rendered so far / items in this job.
     pub items_done: usize,
@@ -818,6 +818,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 cache_budget: Some(w.cache_budget),
                 kept,
             };
+            let mut samples = receipt::Progress::default();
             let mut progress = |done: u64, total: u64| {
                 {
                     let mut s = lock(&shared.state);
@@ -828,7 +829,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                     s.elapsed = active_seconds(&t0, run_paused);
                     s.item_elapsed = active_seconds(&t1, item_paused);
                     s.output_elapsed = active_seconds(&output_start, paused);
-                    s.remaining = (done > 0 && total > 0).then(|| s.output_elapsed / done as f64 * total.saturating_sub(done) as f64);
+                    s.remaining = samples.observe(done, total, s.output_elapsed);
                     let waited = shared.checkpoint(s, &mut outcome, &report);
                     paused += waited;
                     item_paused += waited;
@@ -867,7 +868,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
             }
             // Active time, as the progress figures count it: the pauses are not part of it.
             outcome.seconds = active_seconds(&output_start, paused);
-            receipt::record(&mut outcome, &mut rr, mitem.output.format, delivery, paused - paused_before_export);
+            samples.record(&mut outcome, &mut rr, mitem.output.format, delivery, paused - paused_before_export);
             report(outcome);
             // (the item's timing and output are those of the first output module's export; the
             // others, and the later segments of a split output, are not part of it)
