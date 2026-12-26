@@ -1002,13 +1002,16 @@ impl<'a> Renderer<'a> {
 
     /// All layers of `comp`, on a canvas of their own.
     fn drawn(&self, comp_id: ItemId, comp: &'a Comp, t: Tick, (w, h): (u32, u32)) -> Canvas {
-        let mut canvas = Canvas::new(w, h);
         let ctx = self.ctx(comp_id, comp, t);
         let checks = CycleChecks::default();
         // A backdrop proved fixed during damage analysis can be evicted
         // before drawing. Rebuild spatial inputs in full on a miss. The
         // caller still crops the final canvas to the requested rectangle.
         let clip = self.clip.filter(|_| self.depth != 0 || !comp.layers.iter().any(|l| l.switches.adjustment && !cache::pointwise(l)));
+        let mut canvas = match clip {
+            Some(rect) if self.depth == 0 => Canvas::clipped(w, h, rect),
+            _ => Canvas::new(w, h),
+        };
         Renderer { clip, cycle_checks: self.cycle_checks.or(Some(&checks)), ..*self }.draw_comp(&ctx, &mut canvas, true);
         canvas
     }

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use effectcraft_effects::Buf;
-use effectcraft_raster::warp::{Warp, draw_warps, draw_warps_bytes};
+use effectcraft_raster::warp::{Warp, draw_warps_at, draw_warps_bytes_at};
 use effectcraft_raster::{Image, Pack, expand_u8, quantize_px_u8};
 use rayon::prelude::*;
 
@@ -23,6 +23,9 @@ impl AsRef<Image> for Source {
 pub(crate) struct Canvas {
     pub width: u32,
     pub height: u32,
+    /// Logical dimensions never change during placement. A clear canvas can
+    /// back only the clipped writes, even when the waiting budget forces a draw.
+    window: Option<PxRect>,
     /// Exactly one backing store, or none on a clear canvas. Keep an immutable
     /// 8 bpc background shared until a draw actually needs a writable image.
     shared: Option<Arc<Vec<[u8; 4]>>>,
@@ -108,7 +111,51 @@ const WAITING_LAYERS: usize = 512;
 impl Canvas {
     /// A clear one.
     pub fn new(width: u32, height: u32) -> Canvas {
-        Canvas { width, height, shared: None, px: None, img: None, waiting: Vec::new(), bytes: 0 }
+        Canvas { width, height, window: None, shared: None, px: None, img: None, waiting: Vec::new(), bytes: 0 }
+    }
+
+    pub fn clipped(width: u32, height: u32, rect: PxRect) -> Canvas {
+        let mut canvas = Self::new(width, height);
+        if rect.within(width, height) {
+            let area = u64::from(rect.x1 - rect.x0) * u64::from(rect.y1 - rect.y0);
+            if area > 0 && area <= u64::from(width) * u64::from(height) / 4 {
+                canvas.window = Some(rect);
+            }
+        }
+        canvas
+    }
+
+    fn storage(&self) -> (u32, u32, (u32, u32)) {
+        match self.window {
+            Some(r) => (r.x1 - r.x0, r.y1 - r.y0, (r.x0, r.y0)),
+            None => (self.width, self.height, (0, 0)),
+        }
+    }
+
+    /// A caller needs unrestricted writes or a different output rectangle.
+    /// Only completed draws need moving. Pending layers still use global coordinates.
+    fn expand_window(&mut self) {
+        let Some(r) = self.window.take() else { return };
+        let stride = self.width as usize;
+        if let Some(part) = self.px.take() {
+            self.px = Some(expanded(&part, r, stride, self.height as usize));
+        } else if let Some(part) = self.img.take() {
+            let data = expanded(&part.data, r, stride, self.height as usize);
+            self.img = Some(Image { width: self.width, height: self.height, data });
+        }
+    }
+
+    /// Finish outstanding draws at their original coordinates before treating
+    /// the window as a standalone image.
+    fn finish_window(&mut self, rect: PxRect) -> bool {
+        if self.window != Some(rect) {
+            self.expand_window();
+            return false;
+        }
+        self.draw_waiting(None);
+        (self.width, self.height) = (rect.x1 - rect.x0, rect.y1 - rect.y0);
+        self.window = None;
+        true
     }
 
     pub fn of(img: Image) -> Canvas {
@@ -129,6 +176,9 @@ impl Canvas {
 
     /// Draw a layer on top, now or later.
     pub fn draw(&mut self, warp: Warp<Source>) {
+        if self.window.is_some_and(|r| !warp.writes_inside([r.x0, r.y0, r.x1, r.y1])) {
+            self.expand_window();
+        }
         self.bytes = self.bytes.saturating_add(warp.bytes());
         self.waiting.push(warp);
         let canvas = self.pixels().saturating_mul(size_of::<effectcraft_raster::Px>());
@@ -144,19 +194,21 @@ impl Canvas {
         if waiting.is_empty() && to.is_none() {
             return;
         }
+        let (w, h, origin) = self.storage();
         if waiting.iter().all(Warp::draws_bytes) && self.img.is_none() && (self.shared.is_none() || to.is_some()) {
-            let pixels = self.pixels();
+            let pixels = (w as usize).saturating_mul(h as usize);
             let base = self.shared.take();
             let px = self.px.get_or_insert_with(|| base.map_or_else(|| vec![[0; 4]; pixels], Arc::unwrap_or_clone));
-            draw_warps_bytes(px, self.width, &waiting, to);
+            draw_warps_bytes_at(px, w, origin, &waiting, to);
         } else {
-            draw_warps(self.as_image(), &waiting);
+            draw_warps_at(self.as_image(), origin, &waiting);
         }
     }
 
     /// What was drawn so far, as an image.
     fn as_image(&mut self) -> &mut Image {
-        let (w, h, px, base) = (self.width, self.height, self.px.take(), self.shared.take());
+        let (w, h, _) = self.storage();
+        let (px, base) = (self.px.take(), self.shared.take());
         self.img.get_or_insert_with(|| {
             if let Some(px) = base {
                 let data = px.par_iter().with_min_len(4096).map(|p| expand_u8(*p)).collect();
@@ -172,23 +224,26 @@ impl Canvas {
 
     /// All that was drawn so far, if it is kept in bytes.
     pub fn bytes(&mut self) -> Option<&mut [[u8; 4]]> {
+        self.expand_window();
         self.draw_waiting(None);
         self.px.as_deref_mut()
     }
 
     /// The image with all that was drawn so far.
     pub fn image(&mut self) -> &mut Image {
+        self.expand_window();
         self.draw_waiting(None);
         self.as_image()
     }
 
     pub fn byte_rows(&self, to: Pack) -> Option<ByteRows<'_>> {
-        (self.img.is_none() && self.waiting.iter().all(Warp::draws_bytes)).then_some(ByteRows { canvas: self, to })
+        (self.window.is_none() && self.img.is_none() && self.waiting.iter().all(Warp::draws_bytes)).then_some(ByteRows { canvas: self, to })
     }
 
     /// The bytes of [`Canvas::finish`]. The image need not exist for them, if all layers of an 8 bpc
     /// comp only had to be placed.
     pub fn pack(mut self, to: Pack) -> Vec<u8> {
+        self.expand_window();
         let packed = self.waiting.iter().all(Warp::draws_bytes);
         if packed {
             self.use_bytes();
@@ -225,6 +280,9 @@ impl Canvas {
 
     /// The bytes of [`Canvas::finish_part`].
     pub fn pack_part(mut self, r: PxRect, to: Pack) -> Vec<u8> {
+        if self.finish_window(r) {
+            return self.pack(to);
+        }
         if let Some(part) = self.shared_part(r, Some(to)) {
             return part.into_flattened();
         }
@@ -251,6 +309,9 @@ impl Canvas {
 
     /// [`Canvas::finish`], only the pixels of `r`.
     pub fn finish_part(mut self, r: PxRect) -> Image {
+        if self.finish_window(r) {
+            return self.finish();
+        }
         if let Some(part) = self.shared_part(r, None) {
             let data = part.into_par_iter().with_min_len(4096).map(expand_u8).collect();
             return Image { width: r.x1 - r.x0, height: r.y1 - r.y0, data };
@@ -277,6 +338,16 @@ impl Canvas {
     pub fn finish(mut self) -> Image {
         std::mem::take(self.image())
     }
+}
+
+fn expanded<T: Copy + Default>(part: &[T], r: PxRect, stride: usize, height: usize) -> Vec<T> {
+    let mut full = vec![T::default(); stride * height];
+    let width = (r.x1 - r.x0) as usize;
+    for (y, row) in part.chunks_exact(width).enumerate() {
+        let start = (r.y0 as usize + y) * stride + r.x0 as usize;
+        full[start..start + width].copy_from_slice(row);
+    }
+    full
 }
 
 /// The pixels of an 8 bpc image in bytes; `None` if there is one they don't hold.

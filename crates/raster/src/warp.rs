@@ -794,6 +794,12 @@ impl<S: AsRef<Image>> Warp<S> {
         opts.mode == BlendMode::Normal && opts.opacity >= 1.0 && is_whole_shift(m)
     }
 
+    /// Whether all destination writes fit in a half-open canvas rectangle.
+    /// The interpolation origin can lie outside it.
+    pub fn writes_inside(&self, [x0, y0, x1, y1]: [u32; 4]) -> bool {
+        self.cols.start >= x0 as usize && self.y.start >= y0 as usize && self.cols.end <= x1 as usize && self.y.end <= y1 as usize
+    }
+
     /// Bytes of the source it keeps.
     pub fn bytes(&self) -> usize {
         let px = |img: &Image| std::mem::size_of_val(img.data.as_slice());
@@ -880,13 +886,25 @@ fn bytes_row(warp: &AffineRow<'_>, bytes: &Bytes, y: usize, left: usize, row: &m
 /// of them on all of `dst` in turn; but a row is finished before the next ones are begun, so `dst`
 /// goes through memory once instead of once for each warp.
 pub fn draw_warps<S: AsRef<Image> + Sync>(dst: &mut Image, warps: &[Warp<S>]) {
-    draw_bands(&mut dst.data, dst.width as usize, (0, 0), warps, |_| ());
+    draw_warps_at(dst, (0, 0), warps);
+}
+
+/// Composite onto an existing window of a larger canvas. Keep the original
+/// coordinates for interpolation and dissolve noise across successive draws.
+pub fn draw_warps_at<S: AsRef<Image> + Sync>(dst: &mut Image, (x, y): (u32, u32), warps: &[Warp<S>]) {
+    draw_bands(&mut dst.data, dst.width as usize, (x as usize, y as usize), warps, |_| ());
 }
 
 /// [`draw_warps`] on a canvas of bytes, `width` to a row, for warps that all draw them
 /// ([`Warp::draws_bytes`]). With `to`, the canvas becomes the bytes of the image it was.
 pub fn draw_warps_bytes<S: AsRef<Image> + Sync>(dst: &mut [[u8; 4]], width: u32, warps: &[Warp<S>], to: Option<Pack>) {
-    draw_bands(dst, width as usize, (0, 0), warps, |band| {
+    draw_warps_bytes_at(dst, width, (0, 0), warps, to);
+}
+
+/// Like [`draw_warps_at`] for byte-quantized layers. Only convert with
+/// `to` on the final pass, since later layers need premultiplied bytes.
+pub fn draw_warps_bytes_at<S: AsRef<Image> + Sync>(dst: &mut [[u8; 4]], width: u32, (x, y): (u32, u32), warps: &[Warp<S>], to: Option<Pack>) {
+    draw_bands(dst, width as usize, (x as usize, y as usize), warps, |band| {
         if let Some(to) = to {
             to.convert(band);
         }
