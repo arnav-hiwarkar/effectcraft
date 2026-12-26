@@ -14,6 +14,7 @@
 use effectcraft_color::BlendMode;
 use effectcraft_effects::{Buf, EffectCtx};
 use effectcraft_keyframe::Value;
+use effectcraft_raster::Image;
 
 use crate::context::{Enc, GpuImage, Params};
 use crate::effects::{GBuf, box_passes, dims_xy, gaussian_blur, kernel};
@@ -573,7 +574,7 @@ fn minimax(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
 /// All Echo operators are pointwise. With finite weights their result is
 /// transparent wherever every aligned sample is zero, including Minimum.
 /// Remapping can put an interior sample far outside both endpoint pictures.
-pub(crate) fn echo_window(frames: &[effectcraft_raster::Image], start: f32, decay: f32) -> Option<[u32; 4]> {
+pub(crate) fn echo_window(frames: &[Image], start: f32, decay: f32) -> Option<[u32; 4]> {
     if !start.is_finite() || !decay.is_finite() {
         return None;
     }
@@ -600,6 +601,26 @@ pub(crate) fn echo_window(frames: &[effectcraft_raster::Image], start: f32, deca
     if right == 0 { Some([0; 4]) } else { Some([left, top, right - left, bottom - top]) }
 }
 
+/// Adjacent held pictures share a texture, never a weight or a fold. Compare
+/// the actual upload bytes after placement, including signed zero and hidden RGB.
+pub(crate) fn echo_uploads(images: impl Iterator<Item = Image>, repeats: usize) -> impl Iterator<Item = (Image, std::ops::Range<usize>)> {
+    let mut images = images.peekable();
+    let mut next = 0;
+    std::iter::from_fn(move || {
+        let image = images.next()?;
+        let start = next;
+        next += repeats;
+        let bytes: &[u8] = bytemuck::cast_slice(&image.data);
+        let same = |other: &Image| {
+            image.width == other.width && image.height == other.height && bytes == bytemuck::cast_slice::<_, u8>(&other.data)
+        };
+        while images.next_if(same).is_some() {
+            next += repeats;
+        }
+        Some((image, start..next))
+    })
+}
+
 /// Echo on the GPU (`time_fx::echo`): the frames fetched on the CPU, folded in order by
 /// `fxn_echo` into two ping-pong images, then `fxn_echo_fin` clamps the result.
 fn echo(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -608,7 +629,10 @@ fn echo(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let start = ctx.params.f("startingIntensity").clamp(0.0, 1.0) as f32;
     let decay = ctx.params.f("decay").clamp(0.0, 1.0) as f32;
     let op = ctx.params.e("echoOperator");
-    let times: Vec<f64> = (0..=n).map(|i| ctx.time + i as f64 * dt).collect();
+    // The time reader already makes a single host call for identical times.
+    // Avoid expanding that answer into up to 256 independent CPU images.
+    let repeats = if dt == 0.0 { n + 1 } else { 1 };
+    let times: Vec<f64> = (0..(n + 1) / repeats).map(|i| ctx.time + i as f64 * dt).collect();
     // Without the effect host (or the frames) the layer passes through, as on the CPU.
     let Some((grid, imgs)) = effectcraft_effects::time_frames(ctx, &times) else { return Some(b) };
     let (width, height) = (grid.img.width, grid.img.height);
@@ -626,17 +650,16 @@ fn echo(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     // The first pass initializes the accumulator and each pass writes its
     // whole output. Keep the original tap order and all zero contributions.
     let mut acc = [e.image(w, h), e.scratch(w, h)];
-    for (i, img) in imgs.into_iter().enumerate() {
-        let frame = if window.is_some() {
-            e.g.upload_image(&img.crop(i64::from(x), i64::from(y), w, h))?
-        } else {
-            e.g.upload_image(&img)?
-        };
-        let mut p = with_u0([op, (i == 0) as u32, 0, 0]);
-        p.f[0][0] = start * decay.powi(i as i32);
-        let [a, o] = &acc;
-        e.pixels("fxn_echo", &p, a, Some(&frame), o, None);
-        acc.swap(0, 1);
+    let images = imgs.into_iter().map(|img| if window.is_some() { img.crop(i64::from(x), i64::from(y), w, h) } else { img });
+    for (img, taps) in echo_uploads(images, repeats) {
+        let frame = e.g.upload_image(&img)?;
+        for i in taps {
+            let mut p = with_u0([op, (i == 0) as u32, 0, 0]);
+            p.f[0][0] = start * decay.powi(i as i32);
+            let [a, o] = &acc;
+            e.pixels("fxn_echo", &p, a, Some(&frame), o, None);
+            acc.swap(0, 1);
+        }
     }
     let p = with_u0([op, 0, 0, 0]);
     let img = kernel(e, "fxn_echo_fin", &p, &acc[0], None, None);

@@ -249,6 +249,7 @@ fn echo_and_posterize_time() {
             ("ec.time.echo", vec![("numberOfEchoes", n(4.0)), ("echoOperator", e(2)), ("echoTime", n(0.05))]),
             ("ec.time.echo", vec![("numberOfEchoes", n(2.0)), ("echoOperator", e(4)), ("startingIntensity", n(0.8))]),
             ("ec.time.echo", vec![("numberOfEchoes", n(5.0)), ("echoOperator", e(6))]),
+            ("ec.time.echo", vec![("numberOfEchoes", n(15.0)), ("echoTime", n(0.0)), ("echoOperator", e(4)), ("decay", n(0.8)), ("startingIntensity", n(0.3))]),
             ("ec.time.posterizetime", vec![("frameRate", n(4.0))]),
         ] {
             let mut s = Scene::new(depth);
@@ -273,6 +274,24 @@ fn echo_and_posterize_time() {
             check(&format!("{label} half"), compare_at(&s, RenderOpts { scale: 0.5, ..opts() }, t), 0.0);
         }
     }
+}
+
+#[test]
+fn held_echo_uploads_retain_all_weights_and_one_pixel_changes() {
+    use crate::fx_noise::echo_uploads;
+    use effectcraft_raster::Image;
+
+    let image = Image::new(73, 9);
+    let mut signed = image.clone();
+    signed.set(72, 8, [-0.0, 0.0, 0.0, 0.0]);
+    let mut hidden = image.clone();
+    hidden.set(72, 8, [0.0, 0.0, 1.0, 0.0]);
+    let frames = [image.clone(), image.clone(), signed, hidden.clone(), hidden, image.clone()];
+    let runs: Vec<_> = echo_uploads(frames.into_iter(), 1).map(|(_, taps)| taps).collect();
+    assert_eq!(runs, [0..2, 2..3, 3..5, 5..6]);
+    let mut repeated = echo_uploads(std::iter::once(image), 256);
+    assert_eq!(repeated.next().unwrap().1, 0..256);
+    assert!(repeated.next().is_none());
 }
 
 #[test]
