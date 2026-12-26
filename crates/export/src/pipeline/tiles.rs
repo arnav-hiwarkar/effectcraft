@@ -223,7 +223,7 @@ impl Cx<'_> {
         let first = *ks.first()?;
         let tail = tail.filter(|b| b.proof == Some(Proof::Tiles(self.number, mode)) && b.frame.checked_add(1) == Some(first) && mode.accepts(&b.picture, w, h));
         // Validate every requested sample before allocating any full planes.
-        let poses = cards(self.job, tail.as_ref().map(|b| b.frame), ks)?;
+        let poses = cards(self, tail.as_ref().map(|b| b.frame), ks)?;
         let pipe = Pipe::of(&self.project.settings);
         let mut old = if tail.is_some() { Some(poses.first()?.as_slice()) } else { None };
         let mut picture = tail.map(|b| b.picture);
@@ -270,7 +270,7 @@ mod tests {
     use crate::pipeline::Held;
     use crate::{Job, JobOptions};
     use effectcraft_color::Label;
-    use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+    use effectcraft_project::render_queue::{ColorDepth, OutputFormat, OutputModule, RenderSettings};
     use effectcraft_project::{ItemId, ItemKind, Keyframe, LayerSource, Project, Solid, Value, build};
     use effectcraft_render::{NoFootage, passes::block_on};
     use effectcraft_time::{FrameRate, Tick};
@@ -377,6 +377,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn changing_only_an_interior_effect_matches_uncached_planes_at_each_render_depth() {
+        let (mut project, id) = scene(BitDepth::Bpc8);
+        let rate = FrameRate::FPS_25;
+        let ids = &mut build::Ids(&mut project.next_id);
+        let effect = |name| effectcraft_effects::find(name).unwrap();
+        let mut tint = effectcraft_effects::instantiate(effect("ec.color.tint"), ids, "Tint", [20.0, 12.0]);
+        tint.get_mut("white").unwrap().value = Value::Color([0.9123, 0.2537, 0.4721, 1.0]);
+        tint.get_mut("amount").unwrap().keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(3.7)), Keyframe::new(rate.tick_of(2), Value::Scalar(97.8))];
+        let mut tri = effectcraft_effects::instantiate(effect("ec.color.tritone"), ids, "Tritone", [20.0, 12.0]);
+        tri.get_mut("blend").unwrap().value = Value::Scalar(42.25);
+        let layers = &mut project.comp_mut(id).unwrap().layers;
+        let mut card = layers.remove(3);
+        layers.clear();
+        let stack = card.props.sub_mut("effects").unwrap();
+        stack.children.push(tint.into());
+        stack.children.push(tri.into());
+        layers.push(card);
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        for (color_depth, input) in [
+            (ColorDepth::Bpc8, Input::Yuv420(Codes420::Eight.into())),
+            (ColorDepth::Bpc8, Input::Yuv420(Codes420::Ten.into())),
+            (ColorDepth::Bpc16, Input::Main10 { share_with_gop: false }),
+            (ColorDepth::Bpc32, Input::Main10 { share_with_gop: false }),
+        ] {
+            let settings = RenderSettings { color_depth, ..Default::default() };
+            let job = job(&project, id, &settings, &output);
+            let cx = Cx::new(&job);
+            let comp = cx.comp().unwrap();
+            let order = [3, 2, 0, 1, 2];
+            let (_, pictures) = cx.tile_movie(comp, &order, None, (Channels::Rgb, comp.width, comp.height), input).unwrap();
+            assert!(Arc::ptr_eq(&pictures[0], &pictures[1]));
+            assert!(!Arc::ptr_eq(&pictures[1], &pictures[2]));
+            let mut full = cx.renderer();
+            full.cache = None;
+            for (k, actual) in order.into_iter().zip(pictures) {
+                let image = full.comp_frame(id, rate.tick_of(k as i64));
+                let expected = input.pack(&cx, comp, &image, Channels::Rgb, comp.width, comp.height);
+                let (Pixels::Yuv420(_, got), Pixels::Yuv420(_, want)) = (actual.as_ref(), expected) else { panic!() };
+                assert_eq!(*got, want, "depth {color_depth:?}, frame {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_spatial_node_vetoes_even_an_inactive_layer_before_any_tile_is_published() {
+        let (mut project, id) = scene(BitDepth::Bpc32);
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let admits = |project: &Project| {
+            let job = job(project, id, &settings, &output);
+            cards(&Cx::new(&job), None, &[0, 1]).is_some()
+        };
+        assert!(admits(&project));
+        let blur =
+            effectcraft_effects::instantiate(effectcraft_effects::find("ec.blur.gaussian").unwrap(), &mut build::Ids(&mut project.next_id), "Blur", [1.0; 2]);
+        project.comp_mut(id).unwrap().layers[0].props.sub_mut("effects").unwrap().children.push(blur.into());
+        assert!(!admits(&project));
     }
 
     #[test]

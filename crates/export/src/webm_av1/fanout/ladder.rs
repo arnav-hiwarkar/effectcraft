@@ -31,6 +31,7 @@ fn compatible(leader: &OutputModule, other: &OutputModule) -> bool {
 struct Rung {
     encoder: Av1,
     writer: Writer,
+    share_opus: bool,
     size: (u32, u32),
     quality: ResizeQuality,
     kbps: u32,
@@ -61,8 +62,27 @@ impl Rung {
         let encoder = Av1::new(w, h, rate, output, codes)?;
         let video = video_track("V_AV1", Some(&encoder.av1c()), rate, w, h, false, codes);
         let writer = Writer::new(job, output, path, &video, rate, total)?;
+        // All rungs share a snapshot, span and admission clock. Opus always
+        // mixes at 48 kHz, independent of the saved PCM format and rate.
+        // Only share when both tracks are present and every encoder input
+        // in webm::opus_encoder matches. Keep each file's own validated header.
+        let share_opus = writer.audio.enabled()
+            && crate::wants_audio(job)
+            && output.audio_channels == job.output.audio_channels
+            && output.opus_application == job.output.opus_application
+            && output.opus_bitrate_kbps == job.output.opus_bitrate_kbps;
         *room -= work + scale;
-        Ok(Self { encoder, writer, size: (w, h), quality: output.resize.quality, kbps: output.bitrate_kbps, group: vec![], mux: vec![], _working_set: permit })
+        Ok(Self {
+            encoder,
+            writer,
+            share_opus,
+            size: (w, h),
+            quality: output.resize.quality,
+            kbps: output.bitrate_kbps,
+            group: vec![],
+            mux: vec![],
+            _working_set: permit,
+        })
     }
 
     fn encode(&mut self, job: &Cx, index: u64, image: &Image, pixels: &Pixels) -> Result<Vec<Packet>> {
@@ -141,13 +161,21 @@ impl Renditions for Ladder<'_> {
         self.active.truncate(keep);
     }
 
-    fn drain(&mut self, job: &Cx, until: Tick, last: bool) {
+    fn drain(&mut self, job: &Cx, until: Tick, last: bool, leader: &[Block]) {
         let mut keep = 0;
         for rung in &mut self.active {
             if stopped(job) || rung.group.is_empty() {
                 break;
             }
-            let result = job.timed(Phase::Write, || rung.writer.group(job, &rung.group, until, last));
+            let result = job.timed(Phase::Write, || {
+                if rung.share_opus {
+                    // The leader has already sorted its cluster. Borrow only
+                    // audio, including the one final DiscardPadding, in order.
+                    rung.writer.write_group(&rung.group, leader.iter().filter(|b| b.track == 2))
+                } else {
+                    rung.writer.group(job, &rung.group, until, last)
+                }
+            });
             if let Err(error) = result {
                 log::info!("AV1 ladder group refused: {error}");
                 break;

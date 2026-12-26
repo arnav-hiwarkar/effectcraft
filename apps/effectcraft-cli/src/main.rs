@@ -167,6 +167,10 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            through vaapi-lp7. Use std in place of lp for low power off. Higher
                                            levels request more speed. Bytes may change, controls are unverified
                                            and the 5% video size guard applies.
+                                           For pipelined QSV add -vbr or -cqp to qsv-lp1..7 or qsv-std1..7.
+                                           AMF accepts amf-speed, amf-balanced or amf-quality with the same
+                                           suffixes. VBR needs a bitrate. CQP needs HEVC quality. Both keep
+                                           the 5% guard and require a live probe. See docs/tessera/amf-qsv.md.
                                            --disk-cache: keep rendered layers and encoded frames in DIR, so
                                            the next render can reuse unchanged pictures. Bitrate-controlled
                                            video (including H.264) is reused only as a complete stream.
