@@ -30,6 +30,7 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod foresee;
 pub mod host;
 mod noise;
 pub mod rewrite;
@@ -254,22 +255,41 @@ fn evaluate_out(
     // Answer the requests nearly every expression makes up front.
     let mut frame = Frame { owner: Some(owner), ..Frame::default() };
     for req in [Req::CompInfo { comp }, Req::LayerInfo { comp, layer: layer.id.0 }, Req::PropInfo { comp, layer: layer.id.0, path: path.clone() }] {
-        let r = resolver.resolve(&req);
-        frame.memo.insert(req, r);
+        let resp = resolver.resolve(&req);
+        frame.memo.insert(req, runtime::Answer { resp, asked: false, foreseen: false });
     }
+    let now = host::secs(begin.time);
+    foresee::answer(&resolver, text, now, &mut frame);
     FRAMES.with(|f| f.borrow_mut().push(frame));
     let _guard = FrameGuard;
-    for _ in 0..MAX_PASSES {
+    let mut missed = false;
+    for pass in 0..MAX_PASSES {
         budget_left()?;
         RUNS.with(|r| r.set(r.get().saturating_add(1)));
         match runtime::run(text, &begin) {
-            Run::Done(r) => return r,
+            Run::Done(r) => {
+                let foreseen = FRAMES.with(|f| {
+                    f.borrow().get(depth).map_or(0, |frame| {
+                        foresee::learn(&resolver, text, now, frame, missed);
+                        frame.foreseen
+                    })
+                });
+                // The same limits as when each of those reads took a run of its own.
+                if pass + foreseen >= MAX_PASSES {
+                    break;
+                }
+                if foreseen > 0 && RUNS.with(|r| r.get()) > MAX_RUNS {
+                    budget_left()?;
+                }
+                return r;
+            }
             Run::Pending => {
+                missed = true;
                 let misses = FRAMES.with(|f| f.borrow_mut().get_mut(depth).map(|fr| std::mem::take(&mut fr.misses)).unwrap_or_default());
                 for m in misses {
                     // May evaluate other expressions (nested frames above ours).
                     let r = resolver.resolve(&m);
-                    FRAMES.with(|f| f.borrow_mut().get_mut(depth).map(|fr| fr.memo.insert(m, r)));
+                    FRAMES.with(|f| f.borrow_mut().get_mut(depth).map(|fr| fr.memo.insert(m, runtime::Answer { resp: r, asked: true, foreseen: false })));
                 }
             }
         }
