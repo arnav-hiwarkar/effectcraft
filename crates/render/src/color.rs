@@ -473,6 +473,28 @@ pub fn output_hdr(img: &mut Image, to_linear: Option<Conversion>, mode: HdrMode,
 mod tests {
     use super::*;
 
+    #[test]
+    fn adjustment_conversion_leaves_the_input_margin_untouched() {
+        let mut original = Image::new(17, 9);
+        for (i, p) in original.data.iter_mut().enumerate() {
+            let a = (i % 11) as f32 / 10.0;
+            *p = [a * 0.7, a * 0.43, a * 0.1, a];
+        }
+        let c = Conversion::linearize(ColorSpace::Srgb);
+        let mut whole = original.clone();
+        convert(&mut whole, &c);
+        for r in [PxRect { x0: 4, y0: 1, x1: 16, y1: 7 }, PxRect { x0: 0, y0: 6, x1: 17, y1: 9 }] {
+            let mut actual = original.clone();
+            convert_rect(&mut actual, r, &c);
+            for (i, &pixel) in actual.data.iter().enumerate() {
+                let (x, y) = (i as u32 % 17, i as u32 / 17);
+                let inside = (r.x0..r.x1).contains(&x) && (r.y0..r.y1).contains(&y);
+                let want = if inside { whole.data[i] } else { original.data[i] };
+                assert_eq!(pixel.map(f32::to_bits), want.map(f32::to_bits));
+            }
+        }
+    }
+
     /// Skipping all-zero runs leaves every pixel as quantising it one by one does, bit for bit
     /// (negative zeros and lone pixels in empty runs included).
     #[test]

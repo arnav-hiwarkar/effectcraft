@@ -422,6 +422,27 @@ fn adjustment_reach_composes_axes_and_refuses_a_single_unbounded_step() {
 }
 
 #[test]
+fn adjustment_bounds_fail_closed_on_overflow_and_expression_driven_reach() {
+    let (mut p, cid, comp) = setup();
+    let mut layer = solid(&mut p, &comp, [1.0; 3], 31, 9);
+    layer.switches.adjustment = true;
+    // Both radii are individually representable. The second would wrap
+    // the combined margin back into the visible canvas with unchecked math.
+    let large = [("radius", Value::Scalar(2_147_483_648.0)), ("iterations", Value::Scalar(1.0))];
+    add_effect_200(&mut p, &mut layer, "ec.blur.fastbox", &large);
+    add_effect_200(&mut p, &mut layer, "ec.blur.fastbox", &large);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let ctx = EvalCtx::new(&p, cid, &comp, Tick::ZERO);
+    assert!(r.adjustment_reach(&ctx, &layer).is_none());
+    layer.props.sub_mut("effects").unwrap().sub_mut("ec.blur.fastbox").unwrap().enabled = false;
+    assert!(r.adjustment_reach(&ctx, &layer).is_some());
+    layer.props.prop_mut("effects/#2/radius").unwrap().expr = Some(effectcraft_project::Expression { text: "value".into(), enabled: true });
+    assert!(r.adjustment_reach(&ctx, &layer).is_none());
+    layer.switches.effects = false;
+    assert_eq!(r.adjustment_reach(&ctx, &layer), Some([0, 0]));
+}
+
+#[test]
 fn linear_blend_converts_the_covered_output_of_local_and_full_input_stacks() {
     let (mut p, cid, comp) = setup();
     p.settings.blend_linear = true;
