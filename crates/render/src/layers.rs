@@ -1152,11 +1152,17 @@ impl<'a> Renderer<'a> {
         size: (u32, u32),
     ) -> (Image, u32, u32) {
         let bounds = [x.saturating_sub(mx), y.saturating_sub(my), (x + iso.width).saturating_sub(mx), (y + iso.height).saturating_sub(my)];
-        if !matte_bounds_safe(&matte, drawn, bounds) {
-            // A nonfinite matte can change even transparent pixels outside the
-            // crop. Restore them without evaluating the layer or matte twice.
-            iso = iso.crop(-i64::from(x), -i64::from(y), size.0, size.1);
-            (x, y) = (0, 0);
+        let written = drawn.unwrap_or([0, 0, matte.width, matte.height]);
+        if !matte_bounds_safe(&matte, written, bounds, kind) {
+            // A NaN factor can change transparent pixels, but only inside
+            // the provider. Restore that area without re-evaluating either layer.
+            let [l, t, r, b] = written;
+            let body = color::PxRect { x0: x, y0: y, x1: x + iso.width, y1: y + iso.height };
+            let mask = color::PxRect { x0: mx + l, y0: my + t, x1: mx + r, y1: my + b };
+            let area = join_rect(body, mask).clamp_to(size.0, size.1);
+            let (dx, dy) = (i64::from(area.x0) - i64::from(x), i64::from(area.y0) - i64::from(y));
+            iso = iso.crop(dx, dy, area.x1 - area.x0, area.y1 - area.y0);
+            (x, y) = (area.x0, area.y0);
         }
         Self::apply_landed_matte(&mut iso, (x, y), (matte, mx, my), kind);
         (iso, x, y)
@@ -1218,7 +1224,7 @@ impl<'a> Renderer<'a> {
             });
         }
         canvas.blend_from_at(&iso, x, y, layer.blend_mode, opacity, layer.id.0 as u32);
-        // A nonfinite matte can expand the isolation back to canvas size.
+        // A nonfinite matte can expand the isolation past the body.
         Region::Rect(color::PxRect { x0: x, y0: y, x1: x + iso.width, y1: y + iso.height })
     }
 
@@ -1901,14 +1907,18 @@ fn warp_stack(
     }
 }
 
-fn apply_matte_pixel(p: &mut [f32; 4], q: [f32; 4], kind: MatteKind) {
-    let k = match kind {
+fn matte_factor(q: [f32; 4], kind: MatteKind) -> f32 {
+    match kind {
         MatteKind::Alpha => q[3],
         MatteKind::AlphaInverted => 1.0 - q[3],
         MatteKind::Luma => effectcraft_color::luminance(q[0], q[1], q[2]),
         MatteKind::LumaInverted => 1.0 - effectcraft_color::luminance(q[0], q[1], q[2]),
     }
-    .clamp(0.0, 1.0);
+    .clamp(0.0, 1.0)
+}
+
+fn apply_matte_pixel(p: &mut [f32; 4], q: [f32; 4], kind: MatteKind) {
+    let k = matte_factor(q, kind);
     for c in p.iter_mut() {
         *c *= k;
     }
@@ -1938,14 +1948,18 @@ pub(super) fn matte_window(size: (u32, u32), area: color::PxRect, pl: &Placement
 
 /// A NaN matte factor turns even transparent black into NaNs. Check the matte's
 /// written region only if it extends beyond the isolated layer.
-fn matte_bounds_safe(matte: &Image, drawn: Option<[u32; 4]>, [x0, y0, x1, y1]: [u32; 4]) -> bool {
-    let [l, t, r, b] = drawn.unwrap_or([0, 0, matte.width, matte.height]);
+fn matte_bounds_safe(matte: &Image, [l, t, r, b]: [u32; 4], [x0, y0, x1, y1]: [u32; 4], kind: MatteKind) -> bool {
     if l >= r || t >= b || (l >= x0 && t >= y0 && r <= x1 && b <= y1) {
         return true;
     }
     (t..b).into_par_iter().all(|y| {
         let i = y as usize * matte.width as usize;
-        matte.data[i + l as usize..i + r as usize].iter().flatten().all(|c| c.is_finite())
+        let safe = |a: u32, b: u32| matte.data[i + a as usize..i + b as usize].iter().all(|&p| !matte_factor(p, kind).is_nan());
+        if (y0..y1).contains(&y) {
+            safe(l, x0.clamp(l, r)) && safe(x1.clamp(l, r), r)
+        } else {
+            safe(l, r)
+        }
     })
 }
 

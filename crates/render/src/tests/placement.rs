@@ -1012,6 +1012,32 @@ fn small_matte_limits_a_large_fill_only_for_positive_modes() {
     }
 }
 
+#[test]
+fn exceptional_matte_damage_follows_the_selected_channels() {
+    let (mut p, cid, comp) = setup();
+    let mut matte = solid(&mut p, &comp, [f32::NAN, 0.5, 0.2], 12, 8);
+    matte.props.prop_mut("transform/position").unwrap().value = Value::Vec3([64.0, 44.0, 0.0]);
+    let mut card = solid(&mut p, &comp, [0.2, 0.4, 0.7], 10, 10);
+    card.props.prop_mut("transform/position").unwrap().value = Value::Vec3([30.0, 30.0, 0.0]);
+    p.comp_mut(cid).unwrap().layers.extend([matte, card]);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+    let provider = &ctx.comp.layers[0];
+    let mut layer = ctx.comp.layers[1].clone();
+    for kind in [MatteKind::Alpha, MatteKind::AlphaInverted, MatteKind::Luma, MatteKind::LumaInverted] {
+        layer.track_matte = Some(TrackMatte { layer: provider.id, kind });
+        let mut image = crate::Image::new(200, 100);
+        let crate::color::Region::Rect(rect) = r.draw_layer(&ctx, &layer, &mut image, false) else {
+            panic!("expected bounded damage for {kind:?}");
+        };
+        let luma = matches!(kind, MatteKind::Luma | MatteKind::LumaInverted);
+        assert_eq!(image.get(64, 44)[3].is_nan(), luma, "{kind:?}");
+        assert_eq!((rect.x0..rect.x1).contains(&64) && (rect.y0..rect.y1).contains(&44), luma, "{kind:?}");
+        assert!(rect.x0 > 0 && rect.y0 > 0 && rect.x1 < 100 && rect.y1 < 75, "{kind:?} {rect:?}");
+        assert_eq!(image.get(30, 30)[3] > 0.0, matches!(kind, MatteKind::AlphaInverted | MatteKind::LumaInverted));
+    }
+}
+
 /// A half-frame shutter already fits in an isolated image. Its positive
 /// matte should still limit both the shutter and the final rounding pass.
 #[test]
