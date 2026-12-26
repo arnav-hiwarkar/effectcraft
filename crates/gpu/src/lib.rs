@@ -483,6 +483,15 @@ impl Accelerator for Gpu {
             target: "effectcraft_gpu",
             "gpu pool: {hits} working textures reused, {misses} allocated ({pct}% reuse) so far"
         );
+        let t = self.ctx.transfer_stats();
+        log::debug!(
+            target: "effectcraft_gpu",
+            "gpu transfers: {} uploads ({} bytes), {} readbacks ({} bytes) so far",
+            t.uploads,
+            t.upload_bytes,
+            t.readbacks,
+            t.readback_bytes
+        );
         self.ctx.trim_uploads();
         self.ctx.trim_pool();
     }
