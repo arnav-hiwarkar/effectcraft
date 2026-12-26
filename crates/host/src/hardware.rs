@@ -466,6 +466,7 @@ impl VideoHelperEncoder {
             }
         }
         job.description.push_str(earlier);
+        job.helper.dedicate_to_export(job.opened.job);
         Ok(Box::new(job))
     }
 
