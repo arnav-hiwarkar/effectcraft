@@ -2630,6 +2630,13 @@ impl Worker {
         r.cache = gpu_allowed.then_some(job.src.layer_cache.as_ref());
         let gpu = job.src.gpu.as_ref().filter(|_| gpu_allowed);
         r.accel = gpu.map(|g| g as &dyn effectcraft_engine::render::Accelerator);
+        // Only a fresh software render can certify the original pixels. A disk
+        // hit, GPU readback or Auto frame with accelerated effects cannot.
+        if let Some(previews) = job.src.disk.as_ref().and_then(|dc| dc.previews.as_ref())
+            && let Some(viewer) = previews.render(&r, job.comp, job.t, |img| Arc::new(to_color_image(img)), |img| img.as_raw())
+        {
+            return FrameImage::Cpu(viewer);
+        }
         // The GPU leaves the frame in a texture for the viewer; otherwise (Software Only, no
         // adapter, or a frame the GPU cannot finish here) the CPU renders it.
         // Auto (Mercury GPU Acceleration) shows each comp on whichever compositor measured

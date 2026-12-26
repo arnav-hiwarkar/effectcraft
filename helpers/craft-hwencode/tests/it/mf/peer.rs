@@ -20,7 +20,8 @@ fn main() -> io::Result<()> {
         }
         return Ok(());
     }
-    let compact = has("-vf", "hwupload,format=d3d11,loop=loop=7:size=1:start=3");
+    let hold = has("-vf", "hwupload,format=d3d11,loop=loop=7:size=1:start=3,tpad=start_mode=clone:stop_mode=clone:stop=39");
+    let compact = hold || has("-vf", "hwupload,format=d3d11,loop=loop=7:size=1:start=3");
     assert!((compact || has("-vf", "hwupload,format=d3d11")) && has("-hw_encoding", "1") && has("-c:v", "h264_mf"));
     let corrupt = has("-rate_control", "cbr");
     assert!(corrupt || has("-rate_control", "pc_vbr"));
@@ -30,13 +31,22 @@ fn main() -> io::Result<()> {
     loop {
         // The loop emits exactly seven additional black pictures without
         // consuming the first movie frame.
-        if !(compact && (4..11).contains(&index)) && input.read_exact(&mut frame).is_err() {
+        if hold && index >= 12 {
+            // Clones cannot start without EOF. More than one movie input
+            // would violate the raw transfer contract even if bytes match.
+            if index == 12 {
+                assert_eq!(input.read(&mut [0])?, 0);
+            }
+            if index == 51 {
+                break;
+            }
+        } else if !(compact && (4..11).contains(&index)) && input.read_exact(&mut frame).is_err() {
             break;
         }
         if (3..11).contains(&index) {
             assert_eq!([frame[0], frame[16384], frame[16385]], [16, 128, 128]);
         }
-        let mut packet = if matches!(index, 0 | 2 | 11) {
+        let mut packet = if matches!(index, 0 | 2 | 11 | 41) {
             vec![0, 0, 1, 0x67, 100, 0, 30, 0xac, 0xb4, 0x10, 0x23, 0x20, 0, 0, 1, 0x68, 0xe0, 0, 0, 1, 0x65, 0xb8]
         } else {
             vec![0, 0, 1, 0x41, 0xe0]
