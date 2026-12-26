@@ -1,18 +1,18 @@
 //! Reuse only a completed slot's own pixels. Repack whole 64×16 groups:
 //! no chroma cell, packed word or dither coordinate straddles the boundary.
 
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use effectcraft_raster::yuv::Codes420;
 
 use super::{Buffers, Layout, MovieKernel, Target};
-use crate::damage::Frame;
+use crate::damage::{Change, Frame, Snapshot};
 
 // The stamp follows this allocation through the pool. It is visible only
 // after successful completion, view release and unmap. A Weak does not keep
 // the old canvas (or a texture pool lease) alive.
 pub(super) struct Packed {
-    frame: Weak<Frame>,
+    source: Snapshot,
     pipeline: wgpu::ComputePipeline,
     // Canonical parameters, excluding the transient dispatch offset.
     params: [u8; 32],
@@ -65,14 +65,14 @@ impl Work {
 
 pub(super) fn plan(frame: Option<Arc<Frame>>, cached: Option<&Buffers>, kernel: &MovieKernel, target: Target) -> (Option<Packed>, Work) {
     let Some(frame) = frame else { return (None, Work::Full) };
-    let stamp = Packed { frame: Arc::downgrade(&frame), pipeline: kernel.pipe.clone(), params: kernel.params };
+    let stamp = Packed { source: frame.snapshot(), pipeline: kernel.pipe.clone(), params: kernel.params };
     // Direct planar and semiplanar buffers can share a size, usage and
     // uniforms but have entirely different word layouts.
     let prior = cached.and_then(|b| b.packed.as_ref()).filter(|p| p.pipeline == stamp.pipeline && p.params == stamp.params);
-    let work = match prior {
-        Some(p) if p.frame.ptr_eq(&stamp.frame) => Work::Hold,
-        Some(p) => frame.changed_since(&p.frame).and_then(|rect| patch(kernel, target, rect)).map_or(Work::Full, Work::Patch),
-        None => Work::Full,
+    let work = match prior.map(|p| frame.changed_since(&p.source)) {
+        Some(Change::Same) => Work::Hold,
+        Some(Change::Bounds(rect)) => patch(kernel, target, rect).map_or(Work::Full, Work::Patch),
+        Some(Change::Unknown) | None => Work::Full,
     };
     (Some(stamp), work)
 }
@@ -118,6 +118,66 @@ mod tests {
 
     use crate::Gpu;
     use crate::tests::{Pattern, Scene, gpu, v3};
+
+    #[test]
+    fn returning_to_a_completed_slot_skips_packing_but_still_maps_and_reads_it() {
+        let Some(g) = gpu() else { return };
+        let mut s = Scene::new(BitDepth::Bpc32);
+        let mut card = s.solid([0.9, 0.25, 0.7], 5, 5);
+        let other = Tick::from_seconds_f64(0.5);
+        card.props.prop_mut("transform/position").unwrap().keys = vec![Keyframe::new(Tick::ZERO, v3(12.5, 55.5)), Keyframe::new(other, v3(96.5, 60.5))];
+        s.push(card);
+        let cache = LayerCache::new(8 << 20);
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, motion_blur: false, ..Default::default() });
+        r.cache = Some(&cache);
+        for codes in [Codes420::EightMean, Codes420::Ten] {
+            let mut ctx = g.ctx.without_kernel("pointwise");
+            ctx.damage = Some(Default::default());
+            let tiled = Gpu::from_context(ctx);
+            let to = Yuv420 { codes, dither: true };
+            let submit = |t| tiled.comp_frame_yuv420(&r, s.cid, t, [0.1, 0.4, 0.6], to).unwrap();
+            let a = submit(Tick::ZERO);
+            let b = submit(other);
+            let expected = a.finish().unwrap();
+            // B still owns its mapping. Only A's original slot can return.
+            let before = tiled.ctx.packed_movie_traffic();
+            assert_eq!(submit(Tick::ZERO).finish().unwrap(), expected);
+            let after = tiled.ctx.packed_movie_traffic();
+            assert_eq!(after.submissions, before.submissions);
+            assert_eq!(after.storage_writes, before.storage_writes);
+            assert_eq!(after.staging_writes, before.staging_writes);
+            assert!(after.map_bytes > before.map_bytes && after.held_pixels > before.held_pixels);
+            let samples = 97 * 61 + 2 * 49 * 31;
+            let bytes = if codes == Codes420::Ten { 2 * samples } else { samples };
+            assert_eq!(after.host_reads - before.host_reads, bytes);
+            assert_ne!(b.finish().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn an_empty_stack_needs_neither_quantization_nor_a_second_pack() {
+        let Some(g) = gpu() else { return };
+        let mut ctx = g.ctx.without_kernel("pointwise");
+        ctx.damage = Some(Default::default());
+        let tiled = Gpu::from_context(ctx);
+        let s = Scene::new(BitDepth::Bpc8);
+        let cache = LayerCache::new(1 << 20);
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, motion_blur: false, ..Default::default() });
+        r.cache = Some(&cache);
+        let mut encoder = crate::context::Enc::new(&tiled.ctx);
+        let canvas = crate::walk::render(&mut encoder, &r, s.cid, Tick::ZERO).unwrap();
+        assert_eq!(encoder.pending_dispatches(), 0);
+        assert!(encoder.download(&canvas).unwrap().data.iter().all(|px| *px == [0.0; 4]));
+        let render = |bg| tiled.comp_frame_main10(&r, s.cid, Tick::ZERO, bg).unwrap().finish().unwrap();
+        let bg = [0.1, 0.4, 0.6];
+        let first = render(bg);
+        let before = tiled.ctx.packed_movie_traffic();
+        assert_eq!(render(bg), first);
+        let after = tiled.ctx.packed_movie_traffic();
+        assert!(after.held_pixels > before.held_pixels);
+        assert_eq!(after.submissions, before.submissions);
+        assert_ne!(render([0.7, 0.5, 0.9]), first);
+    }
 
     #[test]
     fn rotated_slot_includes_intervening_damage_at_odd_and_dithered_edges() {
