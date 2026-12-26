@@ -1,0 +1,74 @@
+name: GPU comparison helper controls
+on:
+  push:
+    branches: [10wh/gpu-same-check]
+permissions:
+  contents: read
+jobs:
+  controls:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: c161f2d4b5775f9c222e020bc2b57c1985511aac
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check both argument lists and failure reporting without a release build
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir report
+          export BENCH="$RUNNER_TEMP/fixtures"
+          mkdir "$BENCH"
+          git show ebebe675a280425238e217c2740de2e8c07d3189:bench/all.sh > "$BENCH/old.sh"
+          cp bench/all.sh "$BENCH/new.sh"
+          # This fixture only exercises the launcher. No media is generated.
+          touch "$BENCH/gen.py"
+          cat > "$BENCH/cli-before" <<'SH'
+          #!/bin/bash
+          set -euo pipefail
+          echo "$*" >> "$0.calls"
+          while [[ "$1" != --out ]]; do shift; done
+          if [[ "$0" == */cli-gpu ]]; then
+            case "${MODE:-ok}" in
+              fail) echo partial > "$2"; exit 9;;
+              missing) exit 0;;
+              empty) touch "$2"; exit 0;;
+            esac
+          fi
+          echo rendered > "$2"
+          SH
+          chmod +x "$BENCH/cli-before"
+          cp "$BENCH/cli-before" "$BENCH/cli-gpu"
+          for scene in moving8 odd deep moving4k; do
+            for fmt in h264 hevc 'hevc --profile main10' 'av1 --profile main10' webm; do
+              if [[ "$scene" == moving4k && "$fmt" != 'hevc --profile main10' ]]; then continue; fi
+              ext=mp4
+              if [[ "$fmt" == webm ]]; then ext=webm; fi
+              echo "render --gpu --project $BENCH/proj/$scene.ecproj --comp Main --out $BENCH/out/g/f.$ext --format $fmt"
+            done
+          done > report/expected
+          for revision in old new; do
+            for side in before gpu; do : > "$BENCH/cli-$side.calls"; done
+            bash "$BENCH/$revision.sh" gpu-same > "report/$revision.log" 2>&1
+            for side in before gpu; do
+              cp "$BENCH/cli-$side.calls" "report/$revision-$side.calls"
+            done
+            cmp report/expected "report/$revision-before.calls"
+          done
+          if cmp -s report/expected report/old-gpu.calls; then exit 1; fi
+          cmp report/expected report/new-gpu.calls
+          for mode in fail missing empty; do
+            if MODE="$mode" bash "$BENCH/new.sh" gpu-same > "report/$mode.log" 2>&1; then
+              echo "Accepted $mode"
+              exit 1
+            fi
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: gpu-helper-${{ github.run_attempt }}
+          path: report/
+          if-no-files-found: error
