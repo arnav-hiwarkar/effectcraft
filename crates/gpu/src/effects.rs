@@ -109,9 +109,14 @@ impl GBuf {
 /// conversion both succeed. Cloning a GBuf shares its GPU lease, not its pixels.
 fn advance(e: &mut Enc, chain: &[FxStep], b: &mut GBuf, levels: Option<f32>, resident_only: bool, original: Option<&GBuf>) -> usize {
     e.take_missing();
-    for (i, step) in chain.iter().enumerate() {
-        let run = |e: &mut Enc| apply(e, step.spec.id, &step.ctx, b.clone(), original, levels);
-        let next = if resident_only { e.without_downloads(run) } else { run(e) };
+    let mut i = 0;
+    while let Some(step) = chain.get(i) {
+        let (count, next) = if let Some((count, img)) = grade_chain(e, &chain[i..], &b.img, levels) {
+            (count, Some(GBuf { img, offset: b.offset, scale: b.scale }))
+        } else {
+            let run = |e: &mut Enc| apply(e, step.spec.id, &step.ctx, b.clone(), original, levels);
+            (1, if resident_only { e.without_downloads(run) } else { run(e) })
+        };
         let Some(mut next) = next else {
             e.take_missing();
             return i;
@@ -127,6 +132,7 @@ fn advance(e: &mut Enc, chain: &[FxStep], b: &mut GBuf, levels: Option<f32>, res
             }
         }
         *b = next;
+        i += count;
     }
     chain.len()
 }
@@ -654,7 +660,8 @@ pub(crate) fn op(code: u32) -> Params {
     p
 }
 
-fn pointwise(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf, levels: Option<f32>) -> Option<GBuf> {
+/// The same two vectors and mode feed a single effect or a resident run.
+fn grade_params(id: &str, ctx: &EffectCtx) -> Option<Params> {
     let f = |k: &str| ctx.params.f(k);
     let mut p = Params::default();
     match id {
@@ -662,8 +669,66 @@ fn pointwise(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf, levels: Option<f32
             p.u[0][0] = 1;
             p.f[0] = rgb(ctx.params.color("black"));
             p.f[1] = rgb(ctx.params.color("white"));
-            p.f[2][0] = f("amount") as f32 / 100.0;
+            p.f[0][3] = f("amount") as f32 / 100.0;
         }
+        "ec.channel.invert" => {
+            // The shader does the RGB channels and Alpha; HLS / YIQ use the tone kernel.
+            let ch = match ctx.params.e("channel") {
+                c @ 0..=3 => c,
+                effectcraft_effects::INVERT_ALPHA => 4,
+                _ => return None,
+            };
+            p.u[0] = [6, ch, 0, 0];
+            p.f[0][0] = 1.0 - f("blend") as f32 / 100.0;
+        }
+        "ec.generate.fill" => {
+            // Fill Mask / All Masks render on the CPU.
+            if effectcraft_effects::fill_uses_masks(ctx) {
+                return None;
+            }
+            p.u[0] = [7, ctx.params.b("invert") as u32, 0, 0];
+            p.f[0] = ctx.params.color("color");
+            p.f[1][0] = f("opacity") as f32 / 100.0;
+        }
+        _ => return None,
+    }
+    Some(p)
+}
+
+/// Up to five grades in one uniform block. Each pixel keeps the intermediate
+/// premultiplied result in registers, including the depth rounding at every
+/// boundary. Other modes and unavailable pipelines use the normal dispatch.
+fn grade_chain(e: &mut Enc, steps: &[FxStep], src: &GpuImage, levels: Option<f32>) -> Option<(usize, GpuImage)> {
+    if steps.len() < 2 {
+        return None;
+    }
+    let mut p = Params::default();
+    let mut count = 0;
+    for (i, step) in steps.iter().take(5).enumerate() {
+        let Some(grade) = grade_params(step.spec.id, &step.ctx) else { break };
+        if !effectcraft_effects::catalog::gpu_supported(step.spec.id, &step.ctx) {
+            break;
+        }
+        p.u[1 + i / 4][i % 4] = grade.u[0][0] | (grade.u[0][1] << 8);
+        p.f[2 * i] = grade.f[0];
+        p.f[2 * i + 1] = grade.f[1];
+        count += 1;
+    }
+    if count < 2 || !e.g.has_kernel("grade_chain") {
+        return None;
+    }
+    p.u[0][0] = count as u32;
+    p.f[10] = [levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v), 0.0, 0.0];
+    let mut out = kernel(e, "grade_chain", &p, src, None, None);
+    out.levels = levels;
+    Some((count, out))
+}
+
+fn pointwise(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf, levels: Option<f32>) -> Option<GBuf> {
+    let f = |k: &str| ctx.params.f(k);
+    let mut p = Params::default();
+    match id {
+        "ec.color.tint" | "ec.channel.invert" | "ec.generate.fill" => p = grade_params(id, ctx)?,
         "ec.color.brightnesscontrast" => {
             let br = f("brightness") as f32 / 100.0;
             let ct = f("contrast") as f32 / 100.0;
@@ -707,25 +772,6 @@ fn pointwise(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf, levels: Option<f32
                 p.f[1][i] = s[i].1;
                 p.f[2][i] = s[i].2;
             }
-        }
-        "ec.channel.invert" => {
-            // The shader does the RGB channels and Alpha; HLS / YIQ inversions run on the CPU.
-            let ch = match ctx.params.e("channel") {
-                c @ 0..=3 => c,
-                effectcraft_effects::INVERT_ALPHA => 4,
-                _ => return None,
-            };
-            p.u[0] = [6, ch, 0, 0];
-            p.f[0][0] = 1.0 - f("blend") as f32 / 100.0;
-        }
-        "ec.generate.fill" => {
-            // Fill Mask / All Masks render on the CPU.
-            if effectcraft_effects::fill_uses_masks(ctx) {
-                return None;
-            }
-            p.u[0] = [7, ctx.params.b("invert") as u32, 0, 0];
-            p.f[0] = ctx.params.color("color");
-            p.f[1][0] = f("opacity") as f32 / 100.0;
         }
         "ec.generate.gradientramp" => {
             let s = b.to_px(ctx.params.v2("start"));

@@ -138,6 +138,52 @@ fn composite_reads_the_original_adjustment_input_on_gpu() {
     }
 }
 
+/// An odd alpha image and enough operations to cross the uniform block
+/// boundary. Removing just the fused kernel exercises the original fallback.
+#[test]
+fn resident_grades_match_single_passes_and_cpu() {
+    use crate::tests::{diff, tolerance};
+    let Some(g) = gpu() else { return };
+    let separate = crate::Gpu::from_context(g.ctx.without_kernel("grade_chain"));
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        let mut s = Scene::new(depth);
+        let mut layer = s.footage(77, 43);
+        s.effect(&mut layer, "ec.generate.fill", &[("color", c(0.25, 0.75, 0.4)), ("opacity", n(61.0)), ("invert", Value::Bool(true))]);
+        s.effect(&mut layer, "ec.channel.invert", &[("channel", Value::Enum(1))]);
+        s.effect(&mut layer, "ec.color.tint", &[("black", c(0.3, 0.2, 0.1)), ("amount", n(41.0))]);
+        s.effect(&mut layer, "ec.channel.invert", &[("channel", Value::Enum(effectcraft_effects::INVERT_ALPHA)), ("blend", n(37.0))]);
+        s.effect(&mut layer, "ec.channel.invert", &[("channel", Value::Enum(2))]);
+        s.effect(&mut layer, "ec.color.tint", &[("white", c(0.6, 0.8, 0.9)), ("amount", n(29.0))]);
+        s.effect(&mut layer, "ec.channel.invert", &[("blend", n(24.0))]);
+        s.push(layer);
+        let r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() }).with_accel(Some(g));
+        let ctx = r.eval_ctx(s.cid, Tick::ZERO).unwrap();
+        let layer = ctx.comp.layers.iter().next().unwrap();
+        let cpu = r.with_accel(None).layer_input(&ctx, layer, usize::MAX).unwrap();
+        let singles = r.with_accel(Some(&separate)).layer_input(&ctx, layer, usize::MAX).unwrap();
+        let input = r.layer_input(&ctx, layer, 0).unwrap();
+        let src = g.ctx.upload_image(&input.img).unwrap();
+        let mut e = crate::context::Enc::new(&g.ctx);
+        let mut fx = crate::effects::GpuFx::new(&mut e, src, input.offset, input.scale, r.pipe().levels);
+        let before = g.ctx.transfer_stats();
+        r.run_layer_effects_on(&ctx, layer, &mut fx);
+        let (out, offset, scale) = fx.finish().unwrap();
+        let after = g.ctx.transfer_stats();
+        if g.ctx.has_kernel("grade_chain") {
+            assert_eq!((after.uploads, after.readbacks), (before.uploads, before.readbacks));
+            // Scratch poisoning in tests also records one fill per dispatch.
+            assert!(e.pending_dispatches() < 7);
+        }
+        let got = e.download(&out).unwrap();
+        for want in [cpu, singles] {
+            assert_eq!((offset, scale), (want.offset, want.scale));
+            let mut d = diff(&want.img, &got, tolerance(depth));
+            d.quantized = depth != BitDepth::Bpc32;
+            check(&format!("resident grades {depth:?}"), Some(d), 0.0);
+        }
+    }
+}
+
 /// The convolution kernel advertises GPU support but declines Blend with Original at
 /// dispatch. Its successful prefix must survive, including the expanded grid. One
 /// CPU island should cost one round trip regardless of prefix length.

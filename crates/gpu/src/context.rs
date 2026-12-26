@@ -79,6 +79,7 @@ const FAMILIES: &[(&str, &[&str], &[&str])] = &[
     ("fx_pixel2", &[include_str!("shaders/fx_stylize.wgsl"), include_str!("shaders/fx_pixel2.wgsl")], crate::fx_pixel2::KERNELS),
     ("fx_gen2", &[include_str!("shaders/fx_gen2.wgsl")], crate::fx_gen2::KERNELS),
     ("inpaint", &[include_str!("shaders/inpaint.wgsl")], crate::inpaint::KERNELS),
+    ("grade_chain", &[include_str!("shaders/grade_chain.wgsl")], &["grade_chain"]),
 ];
 
 /// Module `label`: `BASE_WGSL` followed by `files`.
