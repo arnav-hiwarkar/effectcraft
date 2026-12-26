@@ -240,6 +240,13 @@ pub trait Accelerator: Send + Sync {
     fn frame_memory(&self) -> Option<FrameMemory> {
         None
     }
+    /// An optional working-set estimate for GPU scheduling on shared memory
+    /// when no allocator report exists. The caller supplies the render canvas
+    /// before output crop or resize and must also check available host memory.
+    /// Keep estimates out of CPU measurements and the device allocator gate.
+    fn shared_frame_estimate(&self, _canvas: (u32, u32)) -> Option<FrameMemory> {
+        None
+    }
     /// Whether the accelerator can still render frames. `false` once it has stopped for good
     /// (its device was lost or retired): every frame it is asked for falls back to the CPU, so
     /// callers that limit frames in flight for it can stop doing so.

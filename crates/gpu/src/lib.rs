@@ -513,6 +513,11 @@ impl Accelerator for Gpu {
         self.ctx.frame_memory()
     }
 
+    fn shared_frame_estimate(&self, canvas: (u32, u32)) -> Option<effectcraft_render::FrameMemory> {
+        self.ctx.check_health().ok()?;
+        self.ctx.shared_frame_estimate(canvas)
+    }
+
     fn render_begin(&self) {
         self.ctx.restart_frame_memory();
     }
