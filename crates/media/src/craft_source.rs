@@ -56,6 +56,7 @@ use craft_video::{TrackDecoder, TrackDecoderOptions, VideoError, prores};
 use effectcraft_time::{FrameRate, Tick};
 use filmcraft_codecs::ColorCodes;
 
+mod mpeg_seek;
 mod raw_avi;
 use raw_avi::RawAvi;
 
@@ -295,7 +296,7 @@ enum ContainerFile {
     Isobmff(Mp4File),
     Matroska(Box<MkvFile>),
     Avi(Box<AviFile>),
-    Mpeg { file: Box<mpegts::File>, origin_pts: i64 },
+    Mpeg { file: Box<mpegts::File>, origin_pts: i64, pictures: mpeg_seek::PictureIndex },
     Mxf(Box<MxfFile>),
 }
 
@@ -344,18 +345,10 @@ impl ContainerFile {
                 let idx = usize::try_from(d).ok()?;
                 Some((idx, d))
             }
-            ContainerFile::Mpeg { file, origin_pts } => {
-                let s = file.streams.get(track_idx)?;
+            ContainerFile::Mpeg { file, origin_pts, pictures } => {
+                let stream = file.streams.get(track_idx)?;
                 let t_90k = tick_to_units(time, 90_000).saturating_add(*origin_pts);
-                let (idx, pts) = s
-                    .units
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, u)| u.pts.map(|p| (i, p)))
-                    .filter(|&(_, p)| p <= t_90k)
-                    .max_by_key(|&(_, p)| p)
-                    .or_else(|| s.units.iter().enumerate().find_map(|(i, u)| u.pts.map(|p| (i, p))))?;
-                Some((idx, pts))
+                pictures.target(track_idx, &stream.units, t_90k)
             }
             ContainerFile::Mxf(f) => {
                 let track = f.tracks.get(track_idx)?;
@@ -732,7 +725,7 @@ fn compute_audio_starts(container: &ContainerFile, track_idx: usize, codec: Code
             };
             AudioStarts::complete(contiguous_starts(stamps.into_iter().map(|stamp| PacketTime { stamp, stamped: true, samples: Some(frame) }), frame / 2))
         }
-        ContainerFile::Mpeg { file, origin_pts } => {
+        ContainerFile::Mpeg { file, origin_pts, .. } => {
             let Some(s) = file.streams.get(track_idx) else { return AudioStarts::complete(Vec::new()) };
             let mut last_stamp = 0i64;
             let stamps: Vec<i64> = s
@@ -2102,7 +2095,8 @@ fn open_mpeg(
         (None, duration)
     };
 
-    let opened = finish_container_source(name, fmt.name(), source, ContainerFile::Mpeg { file: Box::new(file), origin_pts }, video, duration, audio_candidates);
+    let container = ContainerFile::Mpeg { file: Box::new(file), origin_pts, pictures: Default::default() };
+    let opened = finish_container_source(name, fmt.name(), source, container, video, duration, audio_candidates);
     if !timing.requested && matches!(opened, Some(Err(MediaError::Io(_)))) {
         return None;
     }
@@ -5967,7 +5961,7 @@ mod tests {
         ts.write_frame(0, &mpegts::mux::Frame { data: &[0x00, 0x00, 0x00, 0x01, 0x41, 0x9A], pts: 99_000, dts: None, key: false }).expect("ts f3");
         let ts_bytes = ts.finish().expect("finish ts");
         let ts_file = mpegts::open(ts_bytes.as_slice()).expect("open ts");
-        let ts_container = ContainerFile::Mpeg { file: Box::new(ts_file), origin_pts: 90_000 };
+        let ts_container = ContainerFile::Mpeg { file: Box::new(ts_file), origin_pts: 90_000, pictures: Default::default() };
         assert!(ts_container.target_sample(0, Tick::ZERO).is_some());
         let _ = ts_container.sync_sample_before(0, 1);
         assert_eq!(ts_container.sample_pts(0, 0), 90_000);
@@ -6651,6 +6645,31 @@ mod tests {
             let source = crate::stream::open_bytes("damaged-tail.ts", bytes.into()).unwrap();
             let crate::stream::MediaSource::Craft(source) = source else { panic!("existing shared route") };
             assert_eq!(source.info().duration, Tick(effectcraft_time::TICKS_PER_SECOND / 25));
+        }
+    }
+
+    #[test]
+    fn mpeg_reverse_lookup_keeps_decode_order_ties_and_before_start_fallback() {
+        let bytes = generated_two_frame_ts();
+        let parsed = mpegts::open(bytes.as_slice()).unwrap();
+        let unit = parsed.streams[0].units[0];
+        for stamps in [
+            [Some(-2), Some(0), Some(0), Some(4), Some(8)],
+            [None, Some(4), Some(0), Some(4), Some(-2)],
+            [None, None, None, None, None],
+        ] {
+            let mut units = [unit; 5];
+            for (u, pts) in units.iter_mut().zip(stamps) {
+                u.pts = pts;
+            }
+            let index = mpeg_seek::PictureIndex::default();
+            for time in [i64::MAX, 8, 5, 4, 3, 0, -1, -2, i64::MIN, 4] {
+                let stamped = || stamps.iter().enumerate().filter_map(|(i, &pts)| pts.map(|p| (i, p)));
+                let expected = stamped().filter(|&(_, pts)| pts <= time).max_by_key(|&(_, pts)| pts).or_else(|| stamped().next());
+                assert_eq!(index.target(0, &units, time), expected);
+            }
+            // A different track in the same file cannot borrow these ordinals.
+            assert_eq!(index.target(1, &[unit], i64::MAX), Some((0, unit.pts.unwrap())));
         }
     }
 
