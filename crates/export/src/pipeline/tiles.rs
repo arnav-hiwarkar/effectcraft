@@ -444,7 +444,7 @@ mod tests {
     use crate::{Job, JobOptions};
     use effectcraft_color::Label;
     use effectcraft_project::render_queue::{ColorDepth, OutputFormat, OutputModule, RenderSettings};
-    use effectcraft_project::{ItemId, ItemKind, Keyframe, LayerSource, Project, Solid, Value, build};
+    use effectcraft_project::{ItemId, ItemKind, Keyframe, LayerSource, MatteKind, Project, Solid, TrackMatte, Value, build};
     use effectcraft_render::{NoFootage, passes::block_on};
     use effectcraft_time::{FrameRate, Tick};
 
@@ -931,6 +931,81 @@ mod tests {
             }
             assert!(!admits(&edited), "{name} varies in both dimensions");
         }
+    }
+
+    fn matte_scene(kind: MatteKind, visible: bool, preserve: bool) -> (Project, ItemId) {
+        let (mut project, id) = scene(BitDepth::Bpc8);
+        let comp = project.comp_mut(id).unwrap();
+        comp.background = [0.0; 3];
+        comp.layers.truncate(4);
+        comp.layers.remove(0);
+        // The 7×5 input moves and fades behind the 24×16 fill, then
+        // disappears. The backdrop has partial alpha and a smaller extent.
+        let matte = comp.layers[1].id;
+        comp.layers[1].switches.video = visible;
+        comp.layers[1].out_point = comp.frame_rate.tick_of(2);
+        comp.layers[0].track_matte = Some(TrackMatte { layer: matte, kind });
+        comp.layers[0].preserve_transparency = preserve;
+        comp.layers[0].props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(73.1);
+        comp.layers[2].props.prop_mut("transform/position").unwrap().keys[0].value = Value::Vec3([24.0, 16.0, 0.0]);
+        (project, id)
+    }
+
+    #[test]
+    fn moving_matte_and_backdrop_coverage_match_uncached_planes_through_a_cut() {
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let order = [0, 2, 1, 0];
+        for kind in MatteKind::ALL {
+            for (visible, preserve, color_depth, input) in [
+                (false, false, ColorDepth::Bpc8, Input::Yuv420(Codes420::Eight.into())),
+                (true, true, ColorDepth::Bpc16, Input::Yuv420(Codes420::EightMean.into())),
+                (false, true, ColorDepth::Bpc32, Input::Main10 { share_with_gop: true }),
+            ] {
+                let (project, id) = matte_scene(kind, visible, preserve);
+                let settings = RenderSettings { color_depth, ..Default::default() };
+                let job = job(&project, id, &settings, &output);
+                let cx = Cx::new(&job);
+                let comp = cx.comp().unwrap();
+                let size = (Channels::Rgb, comp.width, comp.height);
+                let (_, pictures) = cx.tile_movie(comp, &order, None, size, input).unwrap();
+                assert!(!Arc::ptr_eq(&pictures[0], &pictures[1]), "{kind:?} must change at the cut");
+                let mut full = cx.renderer();
+                full.cache = None;
+                for (k, actual) in order.into_iter().zip(pictures) {
+                    let image = full.comp_frame(id, comp.frame_rate.tick_of(k as i64));
+                    let expected = input.pack(&cx, comp, &image, Channels::Rgb, comp.width, comp.height);
+                    match (actual.as_ref(), expected) {
+                        (Pixels::Yuv420(_, got), Pixels::Yuv420(_, want)) => assert_eq!(got, &want, "{kind:?}, {color_depth:?}, frame {k}"),
+                        (Pixels::Hevc10(got), Pixels::Hevc10(want)) => assert_eq!(got, &want, "{kind:?}, frame {k}"),
+                        _ => panic!("unexpected packing"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_hidden_matte_must_be_certified_even_when_outside_its_trim() {
+        let (mut project, id) = matte_scene(MatteKind::AlphaInverted, false, false);
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let admits = |project: &Project| {
+            let job = job(project, id, &settings, &output);
+            let cx = Cx::new(&job);
+            let comp = cx.comp().unwrap();
+            let size = (Channels::Rgb, comp.width, comp.height);
+            cx.tile_movie(comp, &[2], None, size, Input::Yuv420(Codes420::Eight.into())).is_some()
+        };
+        assert!(admits(&project));
+        let fill = project.comp(id).unwrap().layers[0].id;
+        let background = project.comp(id).unwrap().layers[2].id;
+        for layer in [background, fill] {
+            project.comp_mut(id).unwrap().layers[1].track_matte = Some(TrackMatte { layer, kind: MatteKind::Alpha });
+            assert!(!admits(&project));
+        }
+        let comp = project.comp_mut(id).unwrap();
+        comp.layers.remove(1);
+        assert!(!admits(&project));
     }
 
     #[test]
