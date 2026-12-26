@@ -506,6 +506,42 @@ mod tests {
     }
 
     #[test]
+    fn an_independent_file_rechecks_a_lut_seen_only_during_key_planning() {
+        use effectcraft_keyframe::Value;
+        use effectcraft_project::{LayerSource, build};
+
+        with_stream(|original, source| {
+            let mut project = original.cx.job.project.clone();
+            let id = original.cx.job.comp;
+            let comp = project.comp(id).unwrap().clone();
+            let mut layer = build::layer(&mut project, &comp, "Grade", LayerSource::Null, (16, 16), None);
+            let spec = effectcraft_effects::find("ec.utility.applylut").unwrap();
+            let mut lut = effectcraft_effects::instantiate(spec, &mut build::Ids(&mut project.next_id), spec.name, [16.0, 16.0]);
+            lut.prop_mut("lut").unwrap().value = Value::Str(source.into());
+            layer.props.sub_mut("effects").unwrap().children.push(lut.into());
+            project.comp_mut(id).unwrap().layers.push(layer);
+            let output = OutputModule::for_format(OutputFormat::PngSequence);
+            let job = Job {
+                project: &project,
+                output: &output,
+                options: JobOptions { strict_footage: true, kept: Some(original.kept.cache), ..Default::default() },
+                ..*original.cx.job
+            };
+            let cx = Cx::new(&job);
+            let stream = Stream::new(&cx, cx.comp().unwrap(), StreamPlan::independent(1), || "test".into()).unwrap();
+            // A null's effect contributes to the key, but no pixels read it.
+            stream.kept.note(0, ReadFiles::default());
+            stream.put_file(&[0], &[1]);
+            stream.kept.cache.flush();
+            let piece = stream.pieces()[0];
+            let schedule = || stream.schedule(std::iter::once(Some(piece))).pop().flatten();
+            assert!(schedule().is_some());
+            fs::write(source, b"changed length").unwrap();
+            assert!(schedule().is_none());
+        });
+    }
+
+    #[test]
     fn an_interior_source_changed_after_planning_forces_a_fresh_group() {
         with_stream(|stream, source| {
             let files = [ReadFile::new(source, FileStamp::native(source).unwrap())].into_iter().collect();
