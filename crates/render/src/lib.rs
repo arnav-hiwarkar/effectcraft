@@ -51,7 +51,9 @@ mod opts;
 mod pipeline;
 mod pointwise;
 
-pub use accel::{Accelerator, Backend, Conversion420, FrameMemory, FxStep, FxTarget, MasterFormat, MasterPlanes, MovieBytes, MoviePack, Pending420, SurfaceLease, SurfaceResize};
+pub use accel::{
+    Accelerator, Backend, Conversion420, FrameMemory, FxStep, FxTarget, MasterFormat, MasterPlanes, MovieBytes, MoviePack, Pending420, SurfaceLease, SurfaceResize,
+};
 pub use footage::{
     CancellableFootage, FloatCurve, FootageSource, LocalizeConfig, LocalizeReport, NoFootage, RenderRead, continuously_rasterised, is_vector_footage,
     missing_item_problem, vector_fit,
@@ -135,7 +137,7 @@ pub struct Renderer<'a> {
     /// precomp drawn straight into it): the region of interest's offset applies.
     top: bool,
     /// The collapsed precomp layers this comp is drawn through, outermost first: motion blur
-    /// re-evaluates their transforms at each sub-sample (see [`Renderer::buf_matrix_at`]).
+    /// re-evaluates their transforms at each sub-sample (see [`Renderer::placement`]).
     through: [Option<Through<'a>>; MAX_THROUGH],
     /// More collapsed levels than [`MAX_THROUGH`]: their motion is not blurred.
     through_lost: bool,

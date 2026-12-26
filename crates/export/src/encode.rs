@@ -5,8 +5,11 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod aac_worker;
 mod even;
+#[cfg(not(target_arch = "wasm32"))]
+mod matched;
 mod period_packets;
 pub(crate) mod priors;
+mod prores_slices;
 mod rows;
 mod surface;
 mod vfr;
@@ -527,6 +530,7 @@ fn independent_sample(packets: &[Packet]) -> bool {
 
 struct ProRes {
     enc: craft_video::prores::Encoder,
+    share_slices: bool,
     profile: craft_video::prores::Profile,
     w: u32,
     h: u32,
@@ -564,7 +568,8 @@ impl ProRes {
             let code = |c| u8::try_from(c).unwrap_or(2);
             cfg.color = craft_video::prores::ColorInfo { primaries: code(primaries), transfer: code(transfer), matrix: code(matrix) };
         }
-        ProRes { enc: craft_video::prores::Encoder::with_config(cfg), profile, w, h, alpha, colr }
+        let share_slices = crate::switch::Exact::ProResSlices.on();
+        ProRes { enc: craft_video::prores::Encoder::with_config(cfg), share_slices, profile, w, h, alpha, colr }
     }
     fn chroma(&self) -> ChromaFormat {
         match self.profile {
@@ -588,8 +593,11 @@ impl ProRes {
             // 4:2:2 and 4:4:4 have no vertical taps. Convert the representative row
             // and the unmatched middle together, using the ordinary row kernel.
             let span = |stride: usize| rows.start * stride..rows.end * stride;
-            rgba_to_yuv_10(&rgba[span(w * 4)], w, rows.len(), full, &mut fr.y[span(w)], &mut fr.cb[span(cw)], &mut fr.cr[span(cw)]);
-            for (plane, stride) in [(&mut fr.y, w), (&mut fr.cb, cw), (&mut fr.cr, cw)] {
+            let alpha = fr.alpha.as_deref_mut().map(|a| &mut a[span(w)]);
+            rgba_to_yuv_10(&rgba[span(w * 4)], (w, rows.len()), full, &mut fr.y[span(w)], &mut fr.cb[span(cw)], &mut fr.cr[span(cw)], alpha);
+            // conversion_rows compared whole RGBA rows, including coverage.
+            let colour = [(&mut fr.y, w), (&mut fr.cb, cw), (&mut fr.cr, cw)];
+            for (plane, stride) in colour.into_iter().chain(fr.alpha.iter_mut().map(|a| (a, w))) {
                 let first = rows.start * stride;
                 for row in (0..rows.start).chain(rows.end..h) {
                     plane.copy_within(first..first + stride, row * stride);
@@ -597,14 +605,7 @@ impl ProRes {
             }
             log::debug!(target: "effectcraft_export", "prores prior verified_rows={} converted_rows={}", h - rows.len(), rows.len());
         } else {
-            rgba_to_yuv_10(rgba, w, h, full, &mut fr.y, &mut fr.cb, &mut fr.cr);
-        }
-        if let Some(a) = fr.alpha.as_mut() {
-            a.par_chunks_mut(w).zip(rgba.as_chunks::<4>().0.par_chunks(w)).for_each(|(row, src)| {
-                for (d, s) in row.iter_mut().zip(src) {
-                    *d = ((s[3] as u32 * 1023 + 127) / 255) as u16;
-                }
-            });
+            rgba_to_yuv_10(rgba, (w, h), full, &mut fr.y, &mut fr.cb, &mut fr.cr, fr.alpha.as_deref_mut());
         }
         Ok(fr)
     }
@@ -625,6 +626,11 @@ impl VideoEncoder for ProRes {
         self.encode_with_priors(pixels, index, None)
     }
     fn encode_with_priors(&mut self, pixels: &Pixels, index: u64, hints: Option<&priors::Priors>) -> Result<Vec<Packet>> {
+        if self.share_slices
+            && let Some(data) = prores_slices::encode(self, pixels)
+        {
+            return Ok(vec![Packet { data, key: true, cto: 0 }]);
+        }
         let converted;
         let frame = match pixels {
             Pixels::ProRes(frame) => frame.as_ref().map_err(enc)?,
@@ -653,13 +659,14 @@ fn prores_sample(code: f32) -> u16 {
 
 /// BT.709 limited-range 10-bit 4:2:2 (horizontal chroma average) or 4:4:4 from RGBA8.
 /// The chroma differences of a block stay on the stack until its samples are made.
-fn rgba_to_yuv_10(rgba: &[u8], w: usize, h: usize, full_chroma: bool, y: &mut [u16], cb: &mut [u16], cr: &mut [u16]) {
+fn rgba_to_yuv_10(rgba: &[u8], (w, h): (usize, usize), full_chroma: bool, y: &mut [u16], cb: &mut [u16], cr: &mut [u16], alpha: Option<&mut [u16]>) {
     let cw = if full_chroma { w } else { w.div_ceil(2) };
     let n = if full_chroma { BLOCK } else { BLOCK / 2 };
     debug_assert!(y.len() >= w * h && rgba.len() >= w * h * 4);
-    y.par_chunks_mut(w).zip(cb.par_chunks_mut(cw).zip(cr.par_chunks_mut(cw))).enumerate().for_each(|(row, (yr, (cbr, crr)))| {
+    let convert = |row: usize, (yr, cbr, crr): (&mut [u16], &mut [u16], &mut [u16]), mut alpha: Option<&mut [u16]>| {
         let src = rgba[row * w * 4..(row + 1) * w * 4].as_chunks::<4>().0;
-        for ((px, y), (cb, cr)) in src.chunks(BLOCK).zip(yr.chunks_mut(BLOCK)).zip(cbr.chunks_mut(n).zip(crr.chunks_mut(n))) {
+        let blocks = src.chunks(BLOCK).zip(yr.chunks_mut(BLOCK)).zip(cbr.chunks_mut(n).zip(crr.chunks_mut(n)));
+        for (i, ((px, y), (cb, cr))) in blocks.enumerate() {
             // The last pixel of an odd 4:2:2 row is averaged with itself.
             let padded;
             let pixels = match px.first_chunk::<BLOCK>() {
@@ -672,6 +679,12 @@ fn rgba_to_yuv_10(rgba: &[u8], w: usize, h: usize, full_chroma: bool, y: &mut [u
             let mut luma = [0; BLOCK];
             let [u, v] = luma_chroma(pixels, &mut luma, |l| prores_sample(64.0 + 876.0 * l));
             y.copy_from_slice(&luma[..px.len()]);
+            // Use the same block while it is hot. Never emit padded coverage.
+            if let Some(a) = alpha.as_deref_mut() {
+                for (d, s) in a[i * BLOCK..].iter_mut().zip(px) {
+                    *d = ((u32::from(s[3]) * 1023 + 127) / 255) as u16;
+                }
+            }
             for (out, c) in [(cb, u), (cr, v)] {
                 if full_chroma {
                     for (o, c) in out.iter_mut().zip(c) {
@@ -684,7 +697,13 @@ fn rgba_to_yuv_10(rgba: &[u8], w: usize, h: usize, full_chroma: bool, y: &mut [u
                 }
             }
         }
-    });
+    };
+    let rows = (y.par_chunks_mut(w), cb.par_chunks_mut(cw), cr.par_chunks_mut(cw)).into_par_iter();
+    if let Some(a) = alpha {
+        rows.zip(a.par_chunks_mut(w)).enumerate().for_each(|(i, (row, a))| convert(i, row, Some(a)));
+    } else {
+        rows.enumerate().for_each(|(i, row)| convert(i, row, None));
+    }
 }
 
 enum Audio {
@@ -999,11 +1018,6 @@ pub(crate) struct PackedComparison {
 }
 
 impl PackedComparison {
-    fn equal(&mut self, a: &Pixels, b: &Pixels) -> bool {
-        let (Pixels::Rgba(a), Pixels::Rgba(b)) = (a, b) else { return false };
-        self.equal_bytes(a, b)
-    }
-
     /// Compare only owned final surfaces with identical packing. A mapped
     /// lease can be reused by allocation identity but is never read here.
     pub(crate) fn equal_surface(&mut self, a: &Pixels, b: &Pixels) -> bool {
@@ -1019,20 +1033,55 @@ impl PackedComparison {
             self.skip -= 1;
             return false;
         }
-        let n = a.len();
-        if n != b.len() {
+        if !probes_match(a, b, 64) {
             return false;
         }
-        // Reject ordinary motion before walking two full frames. A small change
-        // between the probes must still fail the complete comparison, including alpha.
-        if n >= 512 {
-            for i in [0, n / 4, n / 2, n - n / 4, n - 64] {
-                if a[i..i + 64] != b[i..i + 64] {
+        if a == b {
+            return true;
+        }
+        self.skip = 7;
+        false
+    }
+}
+
+/// Cheap rejection only. Matching probes never authorize packet reuse.
+fn probes_match<T: PartialEq>(a: &[T], b: &[T], block: usize) -> bool {
+    let n = a.len();
+    n == b.len()
+        && (n < 8 * block || [0, n / 4, n / 2, n - n / 4, n - block].into_iter().all(|i| a[i..i + block] == b[i..i + block]))
+}
+
+/// Distinct output ticks can produce the same final codec input, even when
+/// render keys or pre-quantization float pixels differ. Borrow existing planes.
+#[derive(Default)]
+struct ProResComparison {
+    deep: bool,
+    skip: u8,
+}
+
+impl ProResComparison {
+    fn equal(&mut self, a: &Pixels, b: &Pixels) -> bool {
+        if self.skip > 0 {
+            self.skip -= 1;
+            return false;
+        }
+        let same = match (self.deep, a, b) {
+            (false, Pixels::Rgba(a), Pixels::Rgba(b)) if probes_match(a, b, 64) => a == b,
+            (true, Pixels::ProRes(Ok(a)), Pixels::ProRes(Ok(b))) => {
+                // Probe *all* planes before scanning any complete plane. A
+                // moving matte can change alpha alone over static colour.
+                if !probes_match(&a.y, &b.y, 32) || !probes_match(&a.cb, &b.cb, 32) || !probes_match(&a.cr, &b.cr, 32)
+                    || !probes_match(a.alpha.as_deref().unwrap_or_default(), b.alpha.as_deref().unwrap_or_default(), 32)
+                {
                     return false;
                 }
+                // Frame equality covers layout, metadata, all nominal bits
+                // and the distinction between missing and present alpha.
+                a == b
             }
-        }
-        if a == b {
+            _ => return false,
+        };
+        if same {
             return true;
         }
         // With persistent small changes, spend at most one full miss per eight pairs.
@@ -1094,18 +1143,20 @@ impl PacketRun {
 struct Repeats<'a> {
     producer: Option<&'a priors::Producer<'a>>,
     independent: bool,
-    compare: Option<PackedComparison>,
+    compare: Option<ProResComparison>,
     /// The last batch's last picture with its sample, for a hold that goes on.
     last: Option<(Arc<Pixels>, Arc<Packet>)>,
 }
 
 impl Repeats<'_> {
     fn new(format: OutputFormat, depth: BitDepth, strict: bool, threads: usize) -> Self {
-        let compare = strict && !cfg!(target_arch = "wasm32") && format == OutputFormat::ProRes && depth == BitDepth::Bpc8 && threads > 1;
+        // Only 8-bit serial jobs have a separate RGBA reuse slot.
+        let deep = depth != BitDepth::Bpc8;
+        let compare = strict && !cfg!(target_arch = "wasm32") && format == OutputFormat::ProRes && (deep || threads > 1);
         Self {
             producer: None,
             independent: matches!(format, OutputFormat::ProRes | OutputFormat::Uncompressed),
-            compare: compare.then(PackedComparison::default),
+            compare: compare.then_some(ProResComparison { deep, skip: 0 }),
             last: None,
         }
     }
@@ -1146,7 +1197,17 @@ impl Repeats<'_> {
         // A render window can end inside a hold even when the next renderer
         // returns a fresh allocation. Check the seam before the interior so
         // the full-comparison backoff sees changes in display order.
-        let mut equal = |a: &Arc<Pixels>, b: &Arc<Pixels>| Arc::ptr_eq(a, b) || self.compare.as_mut().is_some_and(|c| c.equal(a, b));
+        let mut equal = |a: &Arc<Pixels>, b: &Arc<Pixels>| {
+            Arc::ptr_eq(a, b)
+                || self.compare.as_mut().is_some_and(|c| {
+                    // Charge full-plane reads even when this batch never enters
+                    // encode_batch. Emitting the held packet is timed separately.
+                    let started = Instant::now();
+                    let same = c.equal(a, b);
+                    encoded(started);
+                    same
+                })
+        };
         let carry = self.last.take().and_then(|(picture, packet)| equal(&picture, frames.first()?).then_some(packet));
         let mut runs = frames.chunk_by(equal).peekable();
         if let (Some(packet), Some(run)) = (carry, runs.peek()) {
@@ -1508,6 +1569,22 @@ fn movie_runs(job: &Cx, comp: &Comp, tracks: &MovieTracks, keyint: u32, encoder:
     let mut fresh_end = total;
     let mut capture = None;
     let splice = fmt == OutputFormat::Hevc && job.splice_replay;
+    // One independently decodable sample per frame. Never mix this
+    // in-job packet index with the persistent history's source records.
+    if fmt == OutputFormat::ProRes
+        && !cfg!(target_arch = "wasm32")
+        && first == Some(total)
+        && job.kept.get().is_none()
+        && !job.options.staged_timeline
+        && job.options.hardware.is_none()
+        && !job.output.resize.enabled
+        && std::env::var_os("EFFECTCRAFT_PRORES_REPLAY").is_none_or(|v| v != "0")
+        && let Some(mut store) = job.timed(Stage::Render, || period_packets::PeriodPackets::new(job, comp, total, 1, true))
+        && let Some(end) = store.next_hit()
+    {
+        fresh_end = end;
+        capture = Some(store);
+    }
     if fmt == OutputFormat::Hevc
         && keyint > 0
         && !cfg!(target_arch = "wasm32")
@@ -1522,7 +1599,7 @@ fn movie_runs(job: &Cx, comp: &Comp, tracks: &MovieTracks, keyint: u32, encoder:
         && !job.options.staged_timeline
         && job.sink.is_none()
         && (job.options.kept.is_none() || runs.allows_local_splice())
-        && job.allows_builtin_replay()
+        && job.allows_builtin_replay(comp)
         && encoder.repeatable_interval(job.project.settings.bit_depth) == Some(keyint)
         && let Some(mut store) = job.timed(Stage::Render, || period_packets::PeriodPackets::new(job, comp, total, keyint, splice))
         && let Some(end) = store.next_hit()
@@ -1573,7 +1650,7 @@ fn replay_groups(
             emit(packet, *at + 1)?;
             *at += 1;
         }
-        log::debug!(target: "effectcraft_export", "Replayed closed HEVC group {start}..{} from this export", *at);
+        log::debug!(target: "effectcraft_export", "Replayed {:?} samples {start}..{} from this export", job.output.format, *at);
     }
     if let Some(stream) = stream {
         stream.begin(*at);
@@ -1690,6 +1767,13 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     for try_external in [true, false] {
         check_movie_stop(job)?;
         let setup = prepare_movie(job, comp, w, h, st.total, try_external)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if companions.is_none()
+            && let Some(winner) = matched::select(job, comp, &setup).await
+        {
+            return winner.write(job, comp, st, setup);
+        }
+        check_movie_stop(job)?;
         let receipt = setup.external.as_ref().map(crate::hardware::Hardware::receipt);
         if let Some(movie) = &mut st.movie {
             movie.select(receipt.as_ref(), try_external);
@@ -1914,8 +1998,8 @@ async fn movie_attempt<'a>(
             break;
         }
         if i == fresh_end {
-            // No queued pictures straddle this IDR. The software HEVC encoder emits
-            // immediately and has no delayed samples to drain at an intermediate seam.
+            // Both eligible encoders emit immediately. No queued pictures
+            // straddle this boundary, and no delayed samples need draining.
             fresh_end = replay_groups(job, &mut i, total, &mut capture, stream.as_ref(), |packet, taken| {
                 // Replayed packets already have a source and must never re-enter either capture.
                 let sample = WriteSample { data: &packet.data, duration: rate.den as u32, composition_offset: packet.cto, is_sync: packet.key };
@@ -1931,9 +2015,13 @@ async fn movie_attempt<'a>(
             }
             // Invalid packets restart fresh through EOF. Both types of
             // prefetch must stop at the next hit, even after a multi-batch miss.
-            drop(gops);
-            gops = encoders.groups(job, i..fresh_end)?;
-            trim_gop_caches(fmt, gops.encoders(), i..fresh_end, keyint);
+            // ProRes has no inter-picture state. Retain every admitted
+            // independent worker and resume at the real display index.
+            if brand == Brand::Mp4 {
+                drop(gops);
+                gops = encoders.groups(job, i..fresh_end)?;
+                trim_gop_caches(fmt, gops.encoders(), i..fresh_end, keyint);
+            }
         }
         let mut part = runs.next(i);
         if part.replay() {
@@ -2390,8 +2478,108 @@ mod tests {
     }
 
     #[test]
+    fn deep_prores_comparison_requires_every_plane_and_the_frame_description() {
+        let frame = Frame::new(64, 32, ChromaFormat::Yuv444, 12, true).unwrap();
+        let original = Pixels::ProRes(Ok(frame.clone()));
+        let equal = |other| ProResComparison { deep: true, skip: 0 }.equal(&original, &Pixels::ProRes(Ok(other)));
+        assert!(equal(frame.clone()));
+        for plane in 0..4 {
+            let mut one = frame.clone();
+            let samples = match plane {
+                0 => &mut one.y,
+                1 => &mut one.cb,
+                2 => &mut one.cr,
+                _ => one.alpha.as_mut().unwrap(),
+            };
+            samples[1903] ^= 1;
+            assert!(!equal(one));
+        }
+        let mut changed = frame.clone();
+        changed.color.matrix ^= 1;
+        assert!(!equal(changed));
+        let mut changed = frame;
+        changed.alpha = None;
+        assert!(!equal(changed));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn deep_prores_holds_cross_batches_and_match_fresh_packets() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Counted<'a>(ProRes, &'a AtomicUsize);
+        impl VideoEncoder for Counted<'_> {
+            fn sample_entry(&self) -> SampleEntry {
+                self.0.sample_entry()
+            }
+            fn input(&self, depth: BitDepth) -> Input {
+                self.0.input(depth)
+            }
+            fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                self.0.encode(pixels, index)
+            }
+            fn flush(&mut self) -> Result<Vec<Packet>> {
+                self.0.flush()
+            }
+        }
+
+        for (profile, depth, threads) in [
+            (ProResProfile::Standard, BitDepth::Bpc16, 1),
+            (ProResProfile::P4444Xq, BitDepth::Bpc32, 3),
+        ] {
+            let full = profile.is_4444();
+            let channels = if full { Channels::Rgba } else { Channels::Rgb };
+            let make = || ProRes::new(64, 32, profile, channels, ColorInfo::Nclc { primaries: 1, transfer: 1, matrix: 1 });
+            let frame = Frame::new(64, 32, make().chroma(), if full { 12 } else { 10 }, full).unwrap();
+            let frames: Vec<_> = (0..13)
+                .map(|i| {
+                    let mut input = frame.clone();
+                    if i == 12 {
+                        if let Some(a) = input.alpha.as_mut() {
+                            a[1903] ^= 1;
+                        } else {
+                            input.cr[950] ^= 1;
+                        }
+                    }
+                    Arc::new(Pixels::ProRes(Ok(input)))
+                })
+                .collect();
+            let mut reference = make();
+            let expected: Vec<_> = frames.iter().enumerate().map(|(i, p)| reference.encode(p, i as u64).unwrap().remove(0)).collect();
+            let calls = AtomicUsize::new(0);
+            let mut encoders: Vec<Box<dyn VideoEncoder + '_>> = vec![Box::new(Counted(make(), &calls))];
+            let mut repeats = Repeats::new(OutputFormat::ProRes, depth, true, threads);
+            let mut actual = Vec::new();
+            // Each batch has a live renderer tail, but no two inputs share an Arc.
+            for range in [0..1, 1..11, 11..13] {
+                let batch = frames[range.clone()].to_vec();
+                repeats
+                    .encode(
+                        &mut encoders,
+                        &batch,
+                        range.start as u64,
+                        None,
+                        |_| {},
+                        |run| {
+                            actual.extend(run.samples().flatten().cloned());
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+            }
+            // One serial submission for the hold and one for the low-bit change.
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+            assert_eq!(actual.len(), expected.len());
+            for (a, b) in actual.iter().zip(expected) {
+                assert_eq!((&a.data, a.key, a.cto), (&b.data, b.key, b.cto));
+            }
+        }
+    }
+
+    #[test]
     fn scattered_changes_pause_full_comparisons_then_allow_holds_again() {
-        let mut compare = PackedComparison::default();
+        let mut compare = ProResComparison::default();
         let mut bytes = vec![0; 2048];
         let original = Pixels::Rgba(bytes.clone());
         bytes[1903] = 1;
@@ -2483,6 +2671,24 @@ mod tests {
     }
 
     #[test]
+    fn prores_verified_rows_keep_an_alpha_only_change_in_the_last_partial_block() {
+        let (w, h) = (257u32, 11u32);
+        let make = |channels| ProRes::new(w, h, ProResProfile::P4444Xq, channels, ColorInfo::Nclc { primaries: 1, transfer: 1, matrix: 1 });
+        let row: Vec<u8> = (0..w).flat_map(|x| [x as u8, 87, 39, x as u8]).collect();
+        let mut pixels = row.repeat(h as usize);
+        let rgba = make(Channels::Rgba);
+        for change in [false, true] {
+            if change {
+                pixels[6 * row.len() - 1] ^= 1;
+            }
+            let mut reference = make(Channels::Rgb).pack_rgba8(&pixels, false).unwrap();
+            reference.alpha = Some(pixels.chunks_exact(4).map(|p| (f32::from(p[3]) * 1023.0 / 255.0).round() as u16).collect());
+            assert_eq!(rgba.pack_rgba8(&pixels, false).unwrap(), reference);
+            assert_eq!(rgba.pack_rgba8(&pixels, true).unwrap(), reference);
+        }
+    }
+
+    #[test]
     fn prores_planes_match_the_reference() {
         for (w, h, full) in [(1usize, 1usize, false), (17, 3, false), (64, 9, false), (50, 9, false), (37, 5, true), (512, 64, true)] {
             let mut seed = (w * 31 + h) as u32;
@@ -2493,7 +2699,7 @@ mod tests {
             let rgba: Vec<u8> = (0..w * h * 4).map(|_| next()).collect();
             let cw = if full { w } else { w.div_ceil(2) };
             let (mut y, mut cb, mut cr) = (vec![0u16; w * h], vec![0u16; cw * h], vec![0u16; cw * h]);
-            rgba_to_yuv_10(&rgba, w, h, full, &mut y, &mut cb, &mut cr);
+            rgba_to_yuv_10(&rgba, (w, h), full, &mut y, &mut cb, &mut cr, None);
             let at = |x: usize, row: usize| {
                 let s = &rgba[(row * w + x) * 4..];
                 let (r, g, b) = (s[0] as f32 / 255.0, s[1] as f32 / 255.0, s[2] as f32 / 255.0);
@@ -2672,7 +2878,7 @@ mod tests {
         let src = crate::deep::Source { img: &img, channels: Channels::Rgb, mode: AlphaMode::Straight, bg: [0.0; 3] };
         let rgba = img.to_rgba8_over_dithered(src.bg);
         let (mut y, mut u, mut v) = (vec![0; 9], vec![0; 6], vec![0; 6]);
-        rgba_to_yuv_10(&rgba, 3, 3, false, &mut y, &mut u, &mut v);
+        rgba_to_yuv_10(&rgba, (3, 3), false, &mut y, &mut u, &mut v, None);
         let frame = src.prores(3, 3, ChromaFormat::Yuv422).unwrap();
         assert_eq!((&frame.y, &frame.cb, &frame.cr), (&y, &u, &v));
 
@@ -2691,7 +2897,7 @@ mod tests {
         assert_eq!(y[1], 16);
         assert_eq!((u.len(), v.len()), (1, 1));
         let (mut y10, mut cb, mut cr) = (vec![0u16; 4], vec![0u16; 4], vec![0u16; 4]);
-        rgba_to_yuv_10(&rgba, 2, 2, true, &mut y10, &mut cb, &mut cr);
+        rgba_to_yuv_10(&rgba, (2, 2), true, &mut y10, &mut cb, &mut cr, None);
         assert_eq!(y10[0], 940);
         assert_eq!(y10[1], 64);
         assert_eq!(cb[0], 512);

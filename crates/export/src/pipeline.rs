@@ -932,12 +932,13 @@ impl<'a> Cx<'a> {
     /// Only that path can install Kept for an external HEVC request.
     /// The refusal alone is insufficient: a local first-submit failure
     /// is also recorded as a refusal, after speculative rendering.
-    pub(crate) fn allows_builtin_replay(&self) -> bool {
+    pub(crate) fn allows_builtin_replay(&self, comp: &Comp) -> bool {
         self.job.options.hardware.is_none()
             || (self.output.format == OutputFormat::Hevc
                 && self.output.codec.rate_control == crate::render_queue::RateControlMode::Quality
                 && self.kept.get().is_some()
-                && matches!(self.hardware.get(), Some(Err(_))))
+                && matches!(self.hardware.get(), Some(Err(_)))
+                && period::fallback_sources(comp))
     }
 
     pub(crate) fn plan_replay(&self, frames: u64) {
@@ -956,7 +957,8 @@ impl<'a> Cx<'a> {
             loaded_frames: self.repeat_loaded.load(std::sync::atomic::Ordering::Relaxed),
             first_miss: self.repeat_miss.get().copied(),
         });
-        let packet_replay = self.replay_plan.get().filter(|_| self.job.output.format == OutputFormat::Hevc).map(|&planned_frames| PacketReplay {
+        let movie_replay = matches!(self.job.output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::ProRes);
+        let packet_replay = self.replay_plan.get().filter(|_| movie_replay).map(|&planned_frames| PacketReplay {
             planned_frames,
             muxed_frames: self.replay_written.load(std::sync::atomic::Ordering::Relaxed),
             first_miss: self.replay_miss.get().copied(),
@@ -2414,16 +2416,16 @@ impl<'a> Cx<'a> {
     /// Keep this experiment to generated 2D artwork. In particular no file reads to repeat or
     /// attribute to another frame, temporal effects, shutter samples or expression evaluation.
     fn gop_hold_source(&self, comp: &Comp) -> bool {
-        self.gop_sources(comp, |_| false)
+        self.project.settings.bit_depth == BitDepth::Bpc8 && self.generated_gop_source(comp, false)
     }
 
-    fn gop_sources(&self, comp: &Comp, matte_known: impl Fn(effectcraft_project::TrackMatte) -> bool) -> bool {
+    /// Only solid splice verifies every matte provider and each adaptive shutter placement.
+    fn generated_gop_source(&self, comp: &Comp, solid_splice: bool) -> bool {
         use effectcraft_project::{AutoOrient, FrameBlend, GroupKind, ItemKind, LayerSource, Node};
         // (the caller checks that the CPU draws: an attached GPU does not matter)
-        self.allows_builtin_replay()
+        self.allows_builtin_replay(comp)
             && self.job.options.strict_footage
             && self.frame_times.is_none()
-            && self.project.settings.bit_depth == BitDepth::Bpc8
             && !self.job.output.crop.enabled
             && self.project.item(self.job.comp).is_some_and(|item| item.proxy.is_none())
             && comp.layers.iter().all(|layer| {
@@ -2435,10 +2437,10 @@ impl<'a> Cx<'a> {
                 generated
                     && !layer.is_3d()
                     && !layer.switches.adjustment
-                    && layer.track_matte.is_none_or(&matte_known)
+                    && (solid_splice || layer.track_matte.is_none())
                     && layer.parent.is_none()
                     && layer.auto_orient == AutoOrient::Off
-                    && !layer.switches.motion_blur
+                    && (solid_splice || !layer.switches.motion_blur)
                     && layer.switches.frame_blend == FrameBlend::Off
                     && layer.masks().is_none_or(|m| m.children.is_empty())
                     && !layer.props.any_prop(&mut |p| p.has_expression())

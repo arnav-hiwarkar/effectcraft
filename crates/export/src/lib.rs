@@ -353,8 +353,10 @@ pub fn export_spliced(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool
 /// As [`export_continuous_async`], but each keyframe interval of an H.264 or rate-controlled
 /// AV1 MP4 is encoded alone, at the movie's bitrate. After an edit the other groups are
 /// taken from the cache and the file is still the one a new export writes. A group cannot spend
-/// what a quieter one saved, so quality and size differ from a continuous encode. Other
-/// outputs are made as by [`export_continuous_async`].
+/// what a quieter one saved, so quality and size differ from a continuous encode.
+/// Native H.264 Auto can instead measure a bounded set of recurring graphics
+/// groups and reuse their packets privately. The timed choice can change across runs.
+/// Other outputs are made as by [`export_continuous_async`].
 pub async fn export_even_groups_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
     export_with_policy(job, progress, kept::RateReuse::Whole, true, None, |_| {}).await
 }
@@ -687,8 +689,8 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                     Some(cx.write_frame(&place, data))
                 };
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Some(files) = replay.batch(stream, &ks, &earlier) {
-                    return ks.par_iter().zip(files.into_par_iter()).map(|(&k, data)| write(k, data)).collect();
+                if let Some(files) = replay.batch(stream, &ks, &earlier, &recent) {
+                    return ks.par_iter().zip(files.into_par_iter()).map(|(&k, data)| write(k, data?)).collect();
                 }
                 let mut pending = ks.as_slice();
                 let mut results = Vec::with_capacity(ks.len());
