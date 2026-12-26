@@ -415,6 +415,16 @@ fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
             ],
             0.0,
         ),
+        (
+            vec![
+                ("ec.blur.directional", vec![("direction", Value::Scalar(33.75)), ("length", Value::Scalar(7.5))]),
+                ("ec.noise.addgrain", vec![]),
+                ("ec.blur.directional", vec![("direction", Value::Scalar(-68.0)), ("length", Value::Scalar(4.25))]),
+            ],
+            0.0,
+        ),
+        (vec![("ec.blur.gaussian", vec![("blurriness", Value::Scalar(4.0)), ("dimensions", Value::Enum(2))])], 0.0),
+        (vec![("ec.blur.fastbox", vec![("radius", Value::Scalar(1.75)), ("dimensions", Value::Enum(1))])], 1e-5),
         (vec![blur(4.0), ("ec.channel.invert", vec![]), blur(5.0)], 0.0),
         (vec![blur(14.0), ("ec.blur.fastbox", vec![("radius", Value::Scalar(2.5)), ("iterations", Value::Scalar(3.0))])], 1e-5),
     ];
@@ -423,6 +433,10 @@ fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
         for base in [&small, &masked] {
             let mut layer = base.clone();
             layer.switches.adjustment = true;
+            if stack.iter().any(|(id, _)| *id == "ec.blur.directional") {
+                layer.props.prop_mut("transform/rotation").unwrap().keys =
+                    vec![Keyframe::new(Tick::ZERO, Value::Scalar(-21.0)), Keyframe::new(end, Value::Scalar(94.0))];
+            }
             for (id, params) in stack {
                 add_effect_200(&mut p, &mut layer, id, params);
             }

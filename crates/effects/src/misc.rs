@@ -105,6 +105,20 @@ pub fn blur_reach(id: &str, params: &crate::Params, scale: f64) -> Option<u32> {
     reach.is_finite().then_some(reach as u32)
 }
 
+/// Per-axis support for adjustment windows. The layer's coverage has
+/// already been transformed. Blur directions are in the output grid.
+pub fn blur_reach_xy(id: &str, params: &crate::Params, scale: f64) -> Option<[u32; 2]> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    if id == "ec.blur.directional" {
+        return effectcraft_raster::directional_reach(params.f("direction"), params.f("length") * scale);
+    }
+    let reach = blur_reach(id, params, scale)?;
+    let (x, y) = dims_xy(params.e("dimensions"));
+    Some([reach * x as u32, reach * y as u32])
+}
+
 fn directional(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let len = ctx.params.f("length") * b.scale;
     if !len.is_finite() || len < 0.5 {
@@ -113,7 +127,8 @@ fn directional(ctx: &EffectCtx, mut b: Buf) -> Buf {
     if !ctx.adjustment {
         b.pad(blur_pad(len.ceil() as usize, 1));
     }
-    b.img = effectcraft_raster::directional_blur(&b.img, ctx.params.f("direction"), len);
+    let origin = ctx.env.adjustment_window.map_or([0; 2], |r| [r.x, r.y]);
+    b.img = effectcraft_raster::directional_blur_at(&b.img, ctx.params.f("direction"), len, origin);
     b
 }
 

@@ -1219,9 +1219,9 @@ impl<'a> Renderer<'a> {
             return Region::Empty;
         }
         // Effects that read around a pixel need the comp below beyond the layer as well.
-        let seen = self.adjustment_reach(ctx, layer).map_or(whole, |r| {
-            let (x1, y1) = (covered.x1.saturating_add(r), covered.y1.saturating_add(r));
-            color::PxRect { x0: covered.x0.saturating_sub(r), y0: covered.y0.saturating_sub(r), x1, y1 }.clamp_to(size.0, size.1)
+        let seen = self.adjustment_reach(ctx, layer).map_or(whole, |[rx, ry]| {
+            let (x1, y1) = (covered.x1.saturating_add(rx), covered.y1.saturating_add(ry));
+            color::PxRect { x0: covered.x0.saturating_sub(rx), y0: covered.y0.saturating_sub(ry), x1, y1 }.clamp_to(size.0, size.1)
         });
         let (width, height) = (seen.x1 - seen.x0, seen.y1 - seen.y0);
         let canvas = canvas.image();
@@ -1287,32 +1287,48 @@ impl<'a> Renderer<'a> {
 
     /// How many pixels of the comp below, around each it changes, the adjustment layer's effects
     /// read. `None`: any, or it matters where they are. (An accelerator's blurs have their own reach.)
-    fn adjustment_reach(&self, ctx: &EvalCtx, layer: &Layer) -> Option<u32> {
+    fn adjustment_reach(&self, ctx: &EvalCtx, layer: &Layer) -> Option<[u32; 2]> {
         if cache::pointwise(layer) {
-            return Some(0);
+            return Some([0; 2]);
         }
-        let Some(fx) = layer.effects().filter(|_| layer.switches.effects) else { return Some(0) };
+        let Some(fx) = layer.effects().filter(|_| layer.switches.effects) else { return Some([0; 2]) };
         if self.active_accel().is_some() || fx.any_prop(&mut |p| p.has_expression()) {
             return None;
         }
-        // Each effect reads what the one before it made. Noise needs the
-        // canvas coordinates even though it reads no neighbouring pixels.
-        let mut noise = false;
-        let reach = fx.groups().filter(|g| g.enabled).try_fold(0u32, |reach, g| {
+        let mut reach = [0u32; 2];
+        let mut previous_margin = 0u32;
+        let mut uses_origin = false;
+        for g in fx.groups().filter(|g| g.enabled) {
             let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { return None };
             if cache::pointwise_effect(effect) {
-                return Some(reach);
+                continue;
             }
             let params = effectcraft_effects::flatten_params(g, &mut |p| ctx.value(layer, p));
             if effectcraft_effects::noise_accepts_window(effect, &params, self.opts.scale) {
-                noise = true;
-                return Some(reach);
+                uses_origin = true;
+                continue;
             }
-            Some(reach.saturating_add(effectcraft_effects::blur_reach(effect, &params, self.opts.scale)?))
-        })?;
-        // Do not introduce a different running-sum start into a formerly
-        // full-canvas blur mixed with grain.
-        (!noise || reach == 0).then_some(reach)
+            // Each pass can read the full support of every preceding pass.
+            let [dx, dy] = effectcraft_effects::blur_reach_xy(effect, &params, self.opts.scale)?;
+            reach[0] = reach[0].saturating_add(dx);
+            reach[1] = reach[1].saturating_add(dy);
+            if effect == "ec.blur.directional" {
+                uses_origin = true;
+            } else {
+                previous_margin = previous_margin.saturating_add(dx.max(dy));
+            }
+        }
+        // Keep existing running-sum starts on both active axes. A one-axis
+        // stack can drop its entire perpendicular margin without changing them.
+        if previous_margin != 0 {
+            if uses_origin {
+                return None;
+            }
+            if !reach.contains(&0) {
+                return Some([previous_margin; 2]);
+            }
+        }
+        Some(reach)
     }
 
     /// Does the adjustment layer cover every canvas pixel fully? The usual one does: a solid of
