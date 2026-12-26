@@ -1,0 +1,491 @@
+clip 0 
+r 2.36 s, writing output 0.00 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: H.264, 15000 kbps, built-in software encoder (not a hardware encoder)
+
+vid1 0 
+vid3 0 
+all            vid1      png    wall    1.68 user    5.22 sys   0.77 rss    976MB flt     310k n60 161.96MB 6c890a02ab | export took 1.60 s for 60 frames (37.50 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+stack          vid1      png    wall    1.59 user    4.80 sys   0.70 rss   1013MB flt     287k n60 161.96MB 6c890a02ab | export took 1.51 s for 60 frames (39.81 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+all            vid3      png    wall    3.50 user   11.99 sys   0.80 rss    992MB flt     312k n60 159.26MB 31e4e99794 | export took 3.36 s for 60 frames (17.87 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+stack          vid3      png    wall    1.78 user    5.26 sys   0.76 rss   1027MB flt     313k n60 159.26MB 31e4e99794 | export took 1.63 s for 60 frames (36.84 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+all            vid1      h264   wall    3.71 user   10.14 sys   1.17 rss   1056MB flt     494k n1 3.78MB a6a3b3c450 | export took 3.54 s for 60 frames (16.95 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.79 s, encoder 3.
+stack          vid1      h264   wall    3.50 user    9.89 sys   0.92 rss   1028MB flt     390k n1 3.78MB a6a3b3c450 | export took 3.41 s for 60 frames (17.59 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.55 s, encoder 3.
+all            vid3      h264   wall    4.92 user   17.14 sys   1.17 rss   1063MB flt     488k n1 3.78MB 8abbde3ae4 | export took 4.77 s for 60 frames (12.58 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 4.49 s, encoder 4.
+stack          vid3      h264   wall    3.30 user   10.62 sys   1.49 rss   1109MB flt     679k n1 3.78MB 8abbde3ae4 | export took 3.22 s for 60 frames (18.66 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.70 s, encoder 3.
+all            vid1      png    wall    1.89 user    5.54 sys   0.95 rss    993MB flt     399k n60 161.96MB 6c890a02ab | export took 1.75 s for 60 frames (34.20 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+stack          vid1      png    wall    1.79 user    5.18 sys   1.00 rss   1015MB flt     412k n60 161.96MB 6c890a02ab | export took 1.67 s for 60 frames (36.02 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+all            vid3      png    wall    3.59 user   12.41 sys   0.81 rss    990MB flt     308k n60 159.26MB 31e4e99794 | export took 3.44 s for 60 frames (17.44 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+stack          vid3      png    wall    1.79 user    5.44 sys   0.80 rss    967MB flt     297k n60 159.26MB 31e4e99794 | export took 1.69 s for 60 frames (35.46 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+all            vid1      h264   wall    3.30 user   10.42 sys   1.41 rss   1082MB flt     617k n1 3.78MB a6a3b3c450 | export took 3.13 s for 60 frames (19.16 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.57 s, encoder 2.
+stack          vid1      h264   wall    3.09 user   10.20 sys   0.84 rss   1050MB flt     329k n1 3.78MB a6a3b3c450 | export took 2.95 s for 60 frames (20.34 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.25 s, encoder 2.
+all            vid3      h264   wall    4.90 user   17.54 sys   1.00 rss   1039MB flt     359k n1 3.78MB 8abbde3ae4 | export took 4.77 s for 60 frames (12.59 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 4.52 s, encoder 3.
+stack          vid3      h264   wall    3.40 user   10.80 sys   1.33 rss   1090MB flt     585k n1 3.78MB 8abbde3ae4 | export took 3.23 s for 60 frames (18.57 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.57 s, encoder 3.
+all            vid1      png    wall    1.79 user    5.45 sys   0.78 rss    982MB flt     302k n60 161.96MB 6c890a02ab | export took 1.65 s for 60 frames (36.43 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+stack          vid1      png    wall    1.78 user    5.12 sys   0.98 rss    993MB flt     411k n60 161.96MB 6c890a02ab | export took 1.67 s for 60 frames (35.96 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+all            vid3      png    wall    3.50 user   12.17 sys   0.82 rss    983MB flt     301k n60 159.26MB 31e4e99794 | export took 3.38 s for 60 frames (17.75 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+stack          vid3      png    wall    1.78 user    5.42 sys   0.81 rss    963MB flt     300k n60 159.26MB 31e4e99794 | export took 1.67 s for 60 frames (35.86 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+all            vid1      h264   wall    3.10 user   10.37 sys   0.82 rss   1021MB flt     309k n1 3.78MB a6a3b3c450 | export took 2.99 s for 60 frames (20.04 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.31 s, encoder 2.
+stack          vid1      h264   wall    3.08 user   10.06 sys   0.91 rss   1030MB flt     341k n1 3.78MB a6a3b3c450 | export took 2.93 s for 60 frames (20.48 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.18 s, encoder 2.
+all            vid3      h264   wall    5.11 user   17.37 sys   1.56 rss   1120MB flt     688k n1 3.78MB 8abbde3ae4 | export took 4.96 s for 60 frames (12.09 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 4.64 s, encoder 3.
+stack          vid3      h264   wall    3.29 user   10.70 sys   1.34 rss   1106MB flt     593k n1 3.78MB 8abbde3ae4 | export took 3.18 s for 60 frames (18.85 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.54 s, encoder 2.
+all            vid1      png    wall    1.78 user    5.30 sys   0.90 rss   1013MB flt     404k n60 161.96MB 6c890a02ab | export took 1.69 s for 60 frames (35.57 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+stack          vid1      png    wall    2.09 user    4.94 sys   0.94 rss    967MB flt     401k n60 161.96MB 6c890a02ab | export took 1.95 s for 60 frames (30.71 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+all            vid3      png    wall    4.09 user   12.10 sys   0.81 rss    972MB flt     297k n60 159.26MB 31e4e99794 | export took 3.96 s for 60 frames (15.16 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+stack          vid3      png    wall    1.79 user    5.42 sys   0.73 rss    971MB flt     300k n60 159.26MB 31e4e99794 | export took 1.65 s for 60 frames (36.26 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+all            vid1      h264   wall    3.21 user   10.29 sys   1.22 rss   1075MB flt     551k n1 3.78MB a6a3b3c450 | export took 3.07 s for 60 frames (19.56 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.52 s, encoder 2.
+stack          vid1      h264   wall    3.00 user   10.06 sys   0.83 rss   1029MB flt     320k n1 3.78MB a6a3b3c450 | export took 2.92 s for 60 frames (20.58 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.14 s, encoder 2.
+all            vid3      h264   wall    4.89 user   17.13 sys   1.11 rss   1057MB flt     451k n1 3.78MB 8abbde3ae4 | export took 4.74 s for 60 frames (12.65 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 4.42 s, encoder 4.
+stack          vid3      h264   wall    3.39 user   10.64 sys   1.47 rss   1105MB flt     656k n1 3.78MB 8abbde3ae4 | export took 3.22 s for 60 frames (18.65 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.61 s, encoder 3.
+all            vid1      png    wall    1.78 user    5.37 sys   0.74 rss    971MB flt     302k n60 161.96MB 6c890a02ab | export took 1.63 s for 60 frames (36.86 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+stack          vid1      png    wall    1.68 user    4.97 sys   0.89 rss    986MB flt     402k n60 161.96MB 6c890a02ab | export took 1.59 s for 60 frames (37.77 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+all            vid3      png    wall    3.48 user   12.16 sys   0.79 rss    981MB flt     307k n60 159.26MB 31e4e99794 | export took 3.36 s for 60 frames (17.86 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+stack          vid3      png    wall    1.88 user    5.52 sys   0.93 rss   1007MB flt     407k n60 159.26MB 31e4e99794 | export took 1.77 s for 60 frames (33.99 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+all            vid1      h264   wall    3.29 user   10.46 sys   1.23 rss   1077MB flt     529k n1 3.78MB a6a3b3c450 | export took 3.12 s for 60 frames (19.25 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.47 s, encoder 2.
+stack          vid1      h264   wall    3.11 user   10.18 sys   0.86 rss   1028MB flt     326k n1 3.78MB a6a3b3c450 | export took 2.95 s for 60 frames (20.31 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.21 s, encoder 2.
+all            vid3      h264   wall    5.11 user   17.49 sys   1.52 rss   1107MB flt     657k n1 3.78MB 8abbde3ae4 | export took 4.94 s for 60 frames (12.14 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 4.62 s, encoder 4.
+stack          vid3      h264   wall    3.39 user   10.75 sys   1.42 rss   1061MB flt     608k n1 3.78MB 8abbde3ae4 | export took 3.25 s for 60 frames (18.48 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.64 s, encoder 3.
+always [madvise] never
+timing: export took 2.96 s for 60 frames (20.25 frames/s). Busy time per stage (the stages
+#### vid1 h264
+samples 5437
+encoder 64.0%, layer pictures 13.7%, other 10.1%, compositing 7.0%, export 5.2%, per-pixel effects (own part) 0.0%, find_damage 0.0%, layer rounding (own part) 0.0%
+## nearest named function
+ 28.5%  craft_video::h264::encode::slice::SliceEnc
+  7.9%  raster::quantize_px_u8
+  7.7%  craft_video::h264::encode::dsp::satd
+  7.3%  raster::over::over_part
+  7.2%  <render::pointwise::Channels>::get
+  4.3%  craft_video::h264::decode::slicedec::SliceDecoder
+  4.3%  <render::pointwise::Stage>::run
+  2.9%  <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::decision
+  2.8%  craft_video::h264::encode::lookahead::complexity
+  2.4%  <render::Renderer>::footage_buf8
+  2.4%  craft_video::h264::encode::transform::fdct8
+  2.1%  raster::yuv::rgba_to_yuv420
+  1.7%  craft_video::h264::encode::picture::RefPic
+  1.7%  craft_video::h264::encode::cabac::CabacEncoder
+  1.4%  craft_video::h264::encode::picture::build_hpel
+  1.3%  <[u8; 4] as raster::over::Dot>::put
+  1.2%  craft_video::h264::decode::inter::mc_luma_win
+  1.2%  craft_video::h264::decode::deblock::deblock_mb
+  1.2%  engine::system::sysinfo::process_memory
+  1.0%  craft_video::h264::encode::lookahead::aq_offsets
+  0.9%  craft_video::h264::encode::Core
+  0.8%  craft_video::h264::decode::slicedec::predict_block
+  0.7%  <craft_video::h264::decode::picture::Frame>::chroma_window
+  0.7%  craft_video::h264::decode::decoder::make_decoded_picture
+  0.5%  craft_video::h264::encode::dsp::block_var
+  0.5%  craft_video::h264::encode::transform::idct8
+  0.5%  <craft_video::h264::encode::lookahead::LowRes>::new
+  0.4%  finish_task_switch.isra.0
+  0.3%  <raster::Pack>::convert
+  0.2%  raster::warp::Over
+  0.2%  <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::bypass
+  0.2%  <media::pool::Inner>::run_decode
+  0.2%  craft_video::h264::decode::slicedec::PicState
+  0.2%  craft_video::h264::decode::inter::luma_win
+## own time and callers
+ 26.4%  craft_video::h264::encode::slice::SliceEnc  <=  craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  6.7%  <render::pointwise::Channels>::get  <=  <render::pointwise::Stage>::run < render::pointwise::run_stages < render::pointwise::apply
+  6.6%  craft_video::h264::encode::dsp::satd  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  4.5%  raster::quantize_px_u8  <=  
+  4.4%  raster::over::over_part  <=  raster::warp::Over < render::canvas::Source < <render::canvas::Canvas>::draw_waiting
+  4.3%  craft_video::h264::decode::slicedec::SliceDecoder  <=  craft_video::h264::decode::decoder::run_job_t < craft_video::h264::decode::decoder::run_job < <craft_video::h264::decode::decoder::Decoder>::dispatch
+  3.6%  <render::pointwise::Stage>::run  <=  render::pointwise::run_stages < render::pointwise::apply < <render::Renderer>::run_effect_stack
+  2.8%  <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::decision  <=  craft_video::h264::encode::cabac::CabacEncoder < craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core
+  2.4%  craft_video::h264::encode::transform::fdct8  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  1.9%  [unknown]  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  1.8%  raster::quantize_px_u8  <=  <media::pool::Inner>::decode_source < <media::pool::Inner>::run_decode < <media::pool::Source>::start
+  1.7%  craft_video::h264::encode::picture::RefPic  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  1.7%  craft_video::h264::encode::cabac::CabacEncoder  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  1.4%  raster::yuv::rgba_to_yuv420  <=  <raster::yuv::Yuv420>::convert < <export::pipeline::Cx>::movie_frames < export::encode::Pixels
+  1.4%  <render::Renderer>::footage_buf8  <=  <render::Renderer>::source_with < <render::Renderer>::masked_source < <render::Renderer>::content_buf_timed
+  1.2%  craft_video::h264::decode::deblock::deblock_mb  <=  craft_video::h264::decode::slicedec::PicState < craft_video::h264::decode::decoder::run_job_t < craft_video::h264::decode::decoder::run_job
+  1.2%  <[u8; 4] as raster::over::Dot>::put  <=  raster::over::over_part < raster::warp::Over < render::canvas::Source
+  1.1%  craft_video::h264::decode::inter::mc_luma_win  <=  craft_video::h264::decode::slicedec::predict_block < craft_video::h264::decode::slicedec::SliceDecoder < craft_video::h264::decode::decoder::run_job_t
+  0.9%  PAGE FAULT  <=  <render::Renderer>::footage_buf8 < <render::Renderer>::source_with < <render::Renderer>::masked_source < <render::Renderer>::content_buf_timed
+  0.9%  craft_video::h264::encode::lookahead::complexity  <=  
+  0.9%  PAGE FAULT  <=  raster::quantize_px_u8
+  0.9%  craft_video::h264::encode::lookahead::complexity  <=  craft_video::h264::encode::lookahead::Complexity
+  0.8%  craft_video::h264::decode::slicedec::predict_block  <=  craft_video::h264::decode::slicedec::SliceDecoder < craft_video::h264::decode::decoder::run_job_t < craft_video::h264::decode::decoder::run_job
+  0.8%  raster::over::over_part  <=  raster::warp::Over < render::canvas::Source < export::encode::Pixels
+  0.8%  craft_video::h264::encode::picture::build_hpel  <=  
+## with callees
+ 47.9%  craft_video::h264::encode::Core
+ 45.6%  craft_video::h264::encode::slice::SliceOut
+ 44.6%  craft_video::h264::encode::slice::SliceEnc
+ 25.9%  export::encode::Pixels
+ 25.6%  <export::pipeline::Cx>::movie_frames
+ 20.8%  export::sequence
+ 20.8%  <render::Renderer>::comp_frame_cpu_packed
+ 20.4%  <render::Renderer>::draw_layer_on
+ 20.4%  <render::Renderer>::draw_comp
+ 20.4%  <render::Renderer>::drawn
+ 13.7%  <render::Renderer>::content_buf_timed
+ 13.7%  <render::Renderer>::styled
+ 12.0%  render::pointwise::apply
+ 11.5%  render::pointwise::run_stages
+ 11.0%  <render::pointwise::Stage>::run
+ 10.1%  <render::Renderer>::run_effect_stack
+ 10.1%  <render::Renderer>::effect_space_stack
+ 10.1%  <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  9.9%  craft_video::h264::decode::decoder::run_job
+  9.9%  <craft_video::h264::decode::decoder::Decoder>::dispatch
+  9.8%  craft_video::h264::decode::decoder::run_job_t
+  9.6%  render::canvas::Source
+  8.8%  raster::warp::Over
+  8.5%  raster::over::over_part
+  7.9%  raster::quantize_px_u8
+  7.8%  craft_video::h264::decode::slicedec::SliceDecoder
+  7.7%  craft_video::h264::encode::dsp::satd
+  7.2%  <render::pointwise::Channels>::get
+  6.9%  <render::canvas::Canvas>::draw_waiting
+  6.6%  <render::canvas::Canvas>::draw
+  4.7%  craft_video::h264::encode::cabac::CabacEncoder
+  4.0%  craft_video::h264::encode::lookahead::complexity
+  3.8%  <render::Renderer>::footage_buf8
+  3.6%  <render::Renderer>::masked_source
+  3.6%  <render::Renderer>::source_with
+  3.5%  <media::pool::Inner>::run_decode
+  3.4%  <media::pool::Source>::start
+  3.2%  <media::pool::Inner>::decode_source
+  3.2%  craft_video::h264::decode::slicedec::predict_block
+  2.9%  <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::decision
+  2.8%  raster::yuv::rgba_to_yuv420
+  2.7%  craft_video::h264::encode::lookahead::aq_offsets
+  2.4%  craft_video::h264::encode::transform::fdct8
+  2.1%  <raster::yuv::Yuv420>::convert
+  1.9%  craft_video::h264::decode::slicedec::PicState
+timing: export took 1.57 s for 60 frames (38.15 frames/s). Busy time per stage (the stages
+#### vid1 png
+samples 2833
+export 24.3%, layer pictures 23.4%, encoder 20.5%, other 19.4%, compositing 12.3%, per-pixel effects (own part) 0.0%, layer rounding (own part) 0.0%
+## nearest named function
+ 17.1%  export::write_pixels
+ 15.6%  raster::quantize_px_u8
+ 13.1%  raster::over::over_part
+ 11.8%  <render::pointwise::Channels>::get
+  8.9%  craft_video::h264::decode::slicedec::SliceDecoder
+  8.9%  <render::pointwise::Stage>::run
+  4.6%  <render::Renderer>::footage_buf8
+  2.7%  <[u8; 4] as raster::over::Dot>::put
+  2.0%  craft_video::h264::decode::deblock::deblock_mb
+  1.9%  craft_video::h264::decode::inter::mc_luma_win
+  1.5%  craft_video::h264::decode::decoder::make_decoded_picture
+  1.3%  <craft_video::h264::decode::picture::Frame>::chroma_window
+  1.3%  craft_video::h264::decode::slicedec::predict_block
+  1.1%  <raster::Pack>::convert
+  1.0%  engine::system::sysinfo::process_memory
+  0.9%  <export::pipeline::Cx>::write_frame
+  0.5%  craft_video::h264::decode::inter::mc_chroma_win
+  0.5%  <craft_video::h264::decode::picture::Frame>::make_row
+  0.4%  render::disk_cache::Frame8
+  0.4%  <media::pool::Inner>::run_decode
+  0.4%  <render::canvas::Canvas>::draw
+  0.4%  raster::warp::Over
+  0.4%  craft_video::h264::decode::slicedec::PicState
+  0.3%  craft_video::h264::decode::inter::luma_win
+  0.3%  craft_video::h264::decode::inter::weighted_store
+  0.3%  craft_video::h264::decode::picture::FrameRow
+  0.3%  craft_video::h264::decode::deblock::inter_inner_edge_bs
+  0.2%  craft_video::h264::decode::decoder::run_job_t
+  0.2%  craft_video::h264::decode::transform::idct4_add
+  0.2%  finish_task_switch.isra.0
+  0.2%  export::ExportError
+  0.1%  craft_video::h264::decode::deblock::motion_bs
+  0.1%  craft_media::bitstream::unescape_rbsp
+  0.1%  craft_video::h264::decode::decoder::run_job
+## own time and callers
+ 10.9%  <render::pointwise::Channels>::get  <=  <render::pointwise::Stage>::run < render::pointwise::run_stages < render::pointwise::apply
+ 10.9%    <=  export::write_pixels < export::sequence < export::ExportError
+  8.8%  craft_video::h264::decode::slicedec::SliceDecoder  <=  craft_video::h264::decode::decoder::run_job_t < craft_video::h264::decode::decoder::run_job < <craft_video::h264::decode::decoder::Decoder>::dispatch
+  8.5%  raster::quantize_px_u8  <=  
+  7.3%  raster::over::over_part  <=  raster::warp::Over < render::canvas::Source < <render::canvas::Canvas>::draw_waiting
+  7.1%  <render::pointwise::Stage>::run  <=  render::pointwise::run_stages < render::pointwise::apply < <render::Renderer>::run_effect_stack
+  3.8%  raster::quantize_px_u8  <=  <media::pool::Inner>::decode_source < <media::pool::Inner>::run_decode < <media::pool::Source>::start
+  2.8%  png::filter::filter_internal  <=  export::write_pixels < export::sequence < export::ExportError
+  2.6%  <render::Renderer>::footage_buf8  <=  <render::Renderer>::source_with < <render::Renderer>::masked_source < <render::Renderer>::content_buf_timed
+  2.5%  <[u8; 4] as raster::over::Dot>::put  <=  raster::over::over_part < raster::warp::Over < render::canvas::Source
+  2.0%  craft_video::h264::decode::deblock::deblock_mb  <=  craft_video::h264::decode::slicedec::PicState < craft_video::h264::decode::decoder::run_job_t < craft_video::h264::decode::decoder::run_job
+  2.0%  PAGE FAULT  <=  raster::quantize_px_u8
+  1.8%  craft_video::h264::decode::inter::mc_luma_win  <=  craft_video::h264::decode::slicedec::predict_block < craft_video::h264::decode::slicedec::SliceDecoder < craft_video::h264::decode::decoder::run_job_t
+  1.6%  raster::over::over_part  <=  raster::warp::Over < render::canvas::Source < export::pipeline::Drawn
+  1.5%  PAGE FAULT  <=  <render::Renderer>::footage_buf8 < <render::Renderer>::source_with < <render::Renderer>::masked_source < <render::Renderer>::content_buf_timed
+  1.4%  png::filter::filter  <=  export::write_pixels < export::sequence < export::ExportError
+  1.4%  raster::over::over_part  <=  raster::warp::Over < render::canvas::Source
+  1.4%  export::write_pixels  <=  export::sequence < export::ExportError
+  1.3%  <craft_video::h264::decode::picture::Frame>::chroma_window  <=  craft_video::h264::decode::slicedec::predict_block < craft_video::h264::decode::slicedec::SliceDecoder < craft_video::h264::decode::decoder::run_job_t
+  1.3%  craft_video::h264::decode::slicedec::predict_block  <=  craft_video::h264::decode::slicedec::SliceDecoder < craft_video::h264::decode::decoder::run_job_t < craft_video::h264::decode::decoder::run_job
+  1.2%  <render::pointwise::Stage>::run  <=  render::pointwise::run_stages < render::pointwise::apply < export::pipeline::Drawn
+  1.0%  PAGE FAULT  <=  craft_video::h264::decode::decoder::make_decoded_picture < <craft_video::h264::decode::decoder::Decoder>::decode_pictures < <craft_video::track::TrackDecoder>::decode < <media::craft_source::CraftMediaSource>::feed_video_packet
+  1.0%  PAGE FAULT  <=  raster::over::over_part < raster::warp::Over < render::canvas::Source < <render::canvas::Canvas>::draw_waiting
+  1.0%  PAGE FAULT  <=  raster::quantize_px_u8 < <media::pool::Inner>::decode_source < <media::pool::Inner>::run_decode < <media::pool::Source>::start
+  0.8%  <render::pointwise::Channels>::get  <=  render::pointwise::run_stages < render::pointwise::apply < <render::Renderer>::run_effect_stack
+## with callees
+ 59.2%  export::sequence
+ 41.6%  export::pipeline::Drawn
+ 35.8%  <render::Renderer>::comp_frame_cpu_packed
+ 34.7%  <render::Renderer>::draw_layer_on
+ 34.7%  <render::Renderer>::draw_comp
+ 34.7%  <render::Renderer>::drawn
+ 23.4%  <render::Renderer>::content_buf_timed
+ 23.4%  <render::Renderer>::styled
+ 21.9%  render::pointwise::apply
+ 20.7%  render::pointwise::run_stages
+ 19.9%  <render::pointwise::Stage>::run
+ 18.7%  craft_video::h264::decode::decoder::run_job
+ 18.7%  <craft_video::h264::decode::decoder::Decoder>::dispatch
+ 18.6%  craft_video::h264::decode::decoder::run_job_t
+ 18.4%  export::ExportError
+ 18.2%  render::canvas::Source
+ 17.8%  <render::Renderer>::effect_space_stack
+ 17.8%  <render::Renderer>::run_effect_stack
+ 17.8%  <render::accel::CpuFx as render::accel::FxTarget>::cpu
+ 17.1%  export::write_pixels
+ 16.1%  raster::warp::Over
+ 15.6%  raster::quantize_px_u8
+ 15.6%  raster::over::over_part
+ 14.9%  craft_video::h264::decode::slicedec::SliceDecoder
+ 11.8%  <render::pointwise::Channels>::get
+ 11.8%  <render::canvas::Canvas>::draw_waiting
+ 11.1%  <render::canvas::Canvas>::draw
+  7.1%  <media::pool::Inner>::run_decode
+  7.1%  <media::pool::Source>::start
+  6.7%  <media::pool::Inner>::decode_source
+  6.3%  <render::Renderer>::footage_buf8
+  5.6%  <render::Renderer>::source_with
+  5.6%  <render::Renderer>::masked_source
+  5.3%  craft_video::h264::decode::slicedec::predict_block
+  3.5%  craft_video::h264::decode::slicedec::PicState
+  2.7%  <[u8; 4] as raster::over::Dot>::put
+  2.3%  craft_video::h264::decode::deblock::deblock_mb
+  2.2%  craft_video::h264::decode::inter::mc_luma_win
+  1.7%  <media::craft_source::CraftMediaSource as craft_media_source::MediaSource>::video_frame
+  1.6%  <craft_video::h264::decode::decoder::Decoder>::decode_pictures
+  1.6%  <craft_video::track::TrackDecoder>::decode
+  1.6%  <media::craft_source::CraftMediaSource>::feed_video_packet
+  1.5%  craft_video::h264::decode::decoder::make_decoded_picture
+  1.3%  <craft_video::h264::decode::picture::Frame>::chroma_window
+  1.1%  <raster::Pack>::convert
+always [madvise] never
+timing: export took 3.25 s for 60 frames (18.48 frames/s). Busy time per stage (the stages
+#### vid3 h264
+samples 6026
+encoder 58.9%, layer pictures 19.0%, other 8.9%, compositing 7.5%, export 5.7%, per-pixel effects (own part) 4.3%, layer rounding (own part) 0.4%
+## nearest named function
+ 26.3%  craft_video::h264::encode::slice::SliceEnc
+  8.0%  craft_video::h264::encode::dsp::satd
+  7.6%  render::layers::Colours
+  7.0%  raster::quantize_px_u8
+  6.9%  <render::Renderer>::footage_buf8
+  6.2%  raster::over::over_part
+  4.2%  craft_video::h264::decode::slicedec::SliceDecoder
+  2.8%  effects::color_fx::hue_saturation
+  2.4%  craft_video::h264::encode::lookahead::complexity
+  2.3%  <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::decision
+  2.0%  craft_video::h264::encode::transform::fdct8
+  1.8%  raster::yuv::rgba_to_yuv420
+  1.6%  craft_video::h264::encode::cabac::CabacEncoder
+  1.3%  craft_video::h264::encode::picture::RefPic
+  1.3%  engine::system::sysinfo::process_memory
+  1.2%  <[u8; 4] as raster::over::Dot>::put
+  1.2%  color::hsl_to_rgb
+  1.2%  render::disk_cache::Frame8
+  1.1%  craft_video::h264::encode::picture::build_hpel
+  1.1%  craft_video::h264::decode::inter::mc_luma_win
+  1.0%  craft_video::h264::encode::Core
+  0.8%  craft_video::h264::decode::deblock::deblock_mb
+  0.8%  <render::pointwise::Channels>::get
+  0.7%  craft_video::h264::decode::slicedec::predict_block
+  0.7%  craft_video::h264::encode::lookahead::aq_offsets
+  0.7%  craft_video::h264::decode::decoder::make_decoded_picture
+  0.6%  <craft_video::h264::decode::picture::Frame>::chroma_window
+  0.6%  craft_video::h264::encode::transform::idct8
+  0.5%  <render::pointwise::Stage>::run
+  0.5%  craft_video::h264::encode::dsp::block_var
+  0.4%  <raster::Pack>::convert
+  0.3%  craft_video::h264::decode::inter::mc_chroma_win
+  0.3%  <craft_video::h264::encode::lookahead::LowRes>::new
+  0.3%  raster::over::quantize_part
+## own time and callers
+ 24.7%  craft_video::h264::encode::slice::SliceEnc  <=  craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  6.9%  craft_video::h264::encode::dsp::satd  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  5.8%  render::layers::Colours  <=  render::pointwise::run_stages < render::pointwise::apply < <render::Renderer>::run_effect_stack
+  4.6%  PAGE FAULT  <=  <render::Renderer>::footage_buf8 < <render::Renderer>::source_with < <render::Renderer>::masked_source < <render::Renderer>::content_buf_timed
+  4.1%  craft_video::h264::decode::slicedec::SliceDecoder  <=  craft_video::h264::decode::decoder::run_job_t < craft_video::h264::decode::decoder::run_job < <craft_video::h264::decode::decoder::Decoder>::dispatch
+  3.9%  raster::quantize_px_u8  <=  
+  3.8%  raster::over::over_part  <=  raster::warp::Over < render::canvas::Source < <render::canvas::Canvas>::draw_waiting
+  2.8%  effects::color_fx::hue_saturation  <=  render::pointwise::evaluate_buf < render::pointwise::run_stages < render::pointwise::apply
+  2.2%  <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::decision  <=  craft_video::h264::encode::cabac::CabacEncoder < craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core
+  2.0%  craft_video::h264::encode::transform::fdct8  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  1.9%  <render::Renderer>::footage_buf8  <=  <render::Renderer>::source_with < <render::Renderer>::masked_source < <render::Renderer>::content_buf_timed
+  1.6%  craft_video::h264::encode::cabac::CabacEncoder  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  1.5%  raster::quantize_px_u8  <=  <media::pool::Inner>::decode_source < <media::pool::Inner>::run_decode < <media::pool::Source>::start
+  1.4%  [unknown]  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  1.3%  craft_video::h264::encode::picture::RefPic  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  1.2%  color::hsl_to_rgb  <=  effects::color_fx::hue_saturation < render::pointwise::evaluate_buf < render::pointwise::run_stages
+  1.2%  raster::yuv::rgba_to_yuv420  <=  <raster::yuv::Yuv420>::convert < <export::pipeline::Cx>::movie_frames < export::encode::Pixels
+  1.2%  craft_video::h264::encode::lookahead::complexity  <=  
+  1.1%  <[u8; 4] as raster::over::Dot>::put  <=  raster::over::over_part < raster::warp::Over < render::canvas::Source
+  1.1%  craft_video::h264::decode::inter::mc_luma_win  <=  craft_video::h264::decode::slicedec::predict_block < craft_video::h264::decode::slicedec::SliceDecoder < craft_video::h264::decode::decoder::run_job_t
+  1.1%  render::layers::Colours  <=  render::pointwise::run_stages < render::pointwise::apply < export::encode::Pixels
+  1.0%  PAGE FAULT  <=  raster::quantize_px_u8
+  0.8%  craft_video::h264::decode::deblock::deblock_mb  <=  craft_video::h264::decode::slicedec::PicState < craft_video::h264::decode::decoder::run_job_t < craft_video::h264::decode::decoder::run_job
+  0.7%  craft_video::h264::decode::slicedec::predict_block  <=  craft_video::h264::decode::slicedec::SliceDecoder < craft_video::h264::decode::decoder::run_job_t < craft_video::h264::decode::decoder::run_job
+  0.7%  <render::pointwise::Channels>::get  <=  <render::pointwise::Stage>::run < render::pointwise::run_stages < render::pointwise::apply
+## with callees
+ 44.5%  craft_video::h264::encode::Core
+ 42.5%  craft_video::h264::encode::slice::SliceOut
+ 41.5%  craft_video::h264::encode::slice::SliceEnc
+ 32.1%  export::encode::Pixels
+ 31.8%  <export::pipeline::Cx>::movie_frames
+ 26.5%  <render::Renderer>::comp_frame_cpu_packed
+ 26.5%  export::sequence
+ 26.1%  <render::Renderer>::draw_layer_on
+ 26.1%  <render::Renderer>::draw_comp
+ 26.1%  <render::Renderer>::drawn
+ 19.0%  <render::Renderer>::content_buf_timed
+ 19.0%  <render::Renderer>::styled
+ 14.0%  render::pointwise::apply
+ 13.5%  render::pointwise::run_stages
+ 11.0%  <render::Renderer>::run_effect_stack
+ 11.0%  <render::accel::CpuFx as render::accel::FxTarget>::cpu
+ 11.0%  <render::Renderer>::effect_space_stack
+  9.0%  craft_video::h264::decode::decoder::run_job
+  9.0%  <craft_video::h264::decode::decoder::Decoder>::dispatch
+  8.9%  craft_video::h264::decode::decoder::run_job_t
+  8.9%  render::canvas::Source
+  8.5%  <render::Renderer>::footage_buf8
+  8.0%  <render::Renderer>::source_with
+  8.0%  <render::Renderer>::masked_source
+  8.0%  craft_video::h264::encode::dsp::satd
+  7.6%  render::layers::Colours
+  7.6%  raster::warp::Over
+  7.4%  craft_video::h264::decode::slicedec::SliceDecoder
+  7.4%  raster::over::over_part
+  7.0%  raster::quantize_px_u8
+  6.4%  <render::canvas::Canvas>::draw_waiting
+  6.1%  <render::canvas::Canvas>::draw
+  4.6%  render::pointwise::evaluate_buf
+  4.3%  effects::color_fx::hue_saturation
+  4.0%  craft_video::h264::encode::cabac::CabacEncoder
+  3.5%  craft_video::h264::encode::lookahead::complexity
+  3.0%  <media::pool::Inner>::run_decode
+  3.0%  <media::pool::Source>::start
+  3.0%  craft_video::h264::decode::slicedec::predict_block
+  2.8%  <media::pool::Inner>::decode_source
+  2.3%  <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::decision
+  2.2%  raster::yuv::rgba_to_yuv420
+  2.0%  craft_video::h264::encode::transform::fdct8
+  1.8%  craft_video::h264::encode::lookahead::aq_offsets
+  1.6%  <raster::yuv::Yuv420>::convert
+timing: export took 1.85 s for 60 frames (32.36 frames/s). Busy time per stage (the stages
+#### vid3 png
+samples 3125
+layer pictures 28.4%, export 25.1%, encoder 18.1%, other 16.0%, compositing 12.5%, per-pixel effects (own part) 8.2%, layer rounding (own part) 1.0%
+## nearest named function
+ 15.8%  export::write_pixels
+ 14.7%  render::layers::Colours
+ 13.5%  raster::quantize_px_u8
+ 13.1%  raster::over::over_part
+  7.4%  craft_video::h264::decode::slicedec::SliceDecoder
+  5.6%  effects::color_fx::hue_saturation
+  4.0%  <render::Renderer>::footage_buf8
+  2.7%  <[u8; 4] as raster::over::Dot>::put
+  1.9%  craft_video::h264::decode::inter::mc_luma_win
+  1.9%  color::hsl_to_rgb
+  1.6%  <render::pointwise::Channels>::get
+  1.6%  <export::pipeline::Cx>::publish_replacements
+  1.5%  craft_video::h264::decode::deblock::deblock_mb
+  1.4%  craft_video::h264::decode::decoder::make_decoded_picture
+  1.2%  craft_video::h264::decode::slicedec::predict_block
+  1.0%  <craft_video::h264::decode::picture::Frame>::chroma_window
+  1.0%  engine::system::sysinfo::process_memory
+  0.9%  raster::over::quantize_part
+  0.8%  <render::pointwise::Stage>::run
+  0.8%  craft_video::h264::decode::inter::mc_chroma_win
+  0.7%  <raster::Pack>::convert
+  0.6%  <export::pipeline::Cx>::write_frame
+  0.5%  craft_video::h264::decode::transform::idct4_add
+  0.5%  <export::out::storage::Written>::replace
+  0.4%  craft_video::h264::decode::slicedec::PicState
+  0.3%  craft_video::h264::decode::decoder::run_job_t
+  0.3%  craft_video::h264::decode::picture::FrameRow
+  0.3%  <media::pool::Inner>::run_decode
+  0.3%  <craft_video::h264::decode::picture::Frame>::make_row
+  0.3%  export::ExportError
+  0.3%  export::out::storage::overwrite
+  0.2%  craft_video::h264::decode::inter::weighted_store
+  0.2%  render::disk_cache::Frame8
+  0.2%  raster::warp::Over
+## own time and callers
+ 13.1%  render::layers::Colours  <=  render::pointwise::run_stages < render::pointwise::apply < <render::Renderer>::run_effect_stack
+ 10.1%    <=  export::write_pixels < export::sequence < export::ExportError
+  8.0%  raster::quantize_px_u8  <=  
+  8.0%  raster::over::over_part  <=  raster::warp::Over < render::canvas::Source < <render::canvas::Canvas>::draw_waiting
+  7.3%  craft_video::h264::decode::slicedec::SliceDecoder  <=  craft_video::h264::decode::decoder::run_job_t < craft_video::h264::decode::decoder::run_job < <craft_video::h264::decode::decoder::Decoder>::dispatch
+  5.5%  effects::color_fx::hue_saturation  <=  render::pointwise::evaluate_buf < render::pointwise::run_stages < render::pointwise::apply
+  2.8%  raster::quantize_px_u8  <=  <media::pool::Inner>::decode_source < <media::pool::Inner>::run_decode < <media::pool::Source>::start
+  2.6%  <[u8; 4] as raster::over::Dot>::put  <=  raster::over::over_part < raster::warp::Over < render::canvas::Source
+  2.6%  png::filter::filter_internal  <=  export::write_pixels < export::sequence < export::ExportError
+  2.5%  <render::Renderer>::footage_buf8  <=  <render::Renderer>::source_with < <render::Renderer>::masked_source < <render::Renderer>::content_buf_timed
+  2.1%  raster::over::over_part  <=  raster::warp::Over < render::canvas::Source < export::pipeline::Drawn
+  1.9%  color::hsl_to_rgb  <=  effects::color_fx::hue_saturation < render::pointwise::evaluate_buf < render::pointwise::run_stages
+  1.9%  craft_video::h264::decode::inter::mc_luma_win  <=  craft_video::h264::decode::slicedec::predict_block < craft_video::h264::decode::slicedec::SliceDecoder < craft_video::h264::decode::decoder::run_job_t
+  1.7%  PAGE FAULT  <=  raster::quantize_px_u8
+  1.6%  <render::pointwise::Channels>::get  <=  <render::pointwise::Stage>::run < render::pointwise::run_stages < render::pointwise::apply
+  1.5%  craft_video::h264::decode::deblock::deblock_mb  <=  craft_video::h264::decode::slicedec::PicState < craft_video::h264::decode::decoder::run_job_t < craft_video::h264::decode::decoder::run_job
+  1.3%  PAGE FAULT  <=  <render::Renderer>::footage_buf8 < <render::Renderer>::source_with < <render::Renderer>::masked_source < <render::Renderer>::content_buf_timed
+  1.3%  PAGE FAULT  <=  raster::over::over_part < raster::warp::Over < render::canvas::Source < <render::canvas::Canvas>::draw_waiting
+  1.2%  craft_video::h264::decode::slicedec::predict_block  <=  craft_video::h264::decode::slicedec::SliceDecoder < craft_video::h264::decode::decoder::run_job_t < craft_video::h264::decode::decoder::run_job
+  1.2%  export::write_pixels  <=  export::sequence < export::ExportError
+  1.2%  png::filter::filter  <=  export::write_pixels < export::sequence < export::ExportError
+  1.0%  <craft_video::h264::decode::picture::Frame>::chroma_window  <=  craft_video::h264::decode::slicedec::predict_block < craft_video::h264::decode::slicedec::SliceDecoder < craft_video::h264::decode::decoder::run_job_t
+  1.0%  PAGE FAULT  <=  craft_video::h264::decode::decoder::make_decoded_picture < <craft_video::h264::decode::decoder::Decoder>::decode_pictures < <craft_video::track::TrackDecoder>::decode < <media::craft_source::CraftMediaSource>::feed_video_packet
+  1.0%  render::layers::Colours  <=  render::pointwise::run_stages < render::pointwise::apply < export::pipeline::Drawn
+  0.9%  raster::over::quantize_part  <=  render::color::quantize_rect < render::pointwise::evaluate_buf < render::pointwise::run_stages
+## with callees
+ 63.3%  export::sequence
+ 46.7%  export::pipeline::Drawn
+ 40.9%  <render::Renderer>::comp_frame_cpu_packed
+ 40.1%  <render::Renderer>::draw_layer_on
+ 40.1%  <render::Renderer>::draw_comp
+ 40.1%  <render::Renderer>::drawn
+ 28.4%  <render::Renderer>::content_buf_timed
+ 28.4%  <render::Renderer>::styled
+ 26.5%  render::pointwise::apply
+ 26.0%  render::pointwise::run_stages
+ 23.5%  <render::Renderer>::effect_space_stack
+ 23.5%  <render::Renderer>::run_effect_stack
+ 23.4%  <render::accel::CpuFx as render::accel::FxTarget>::cpu
+ 17.4%  render::canvas::Source
+ 17.3%  export::ExportError
+ 16.5%  craft_video::h264::decode::decoder::run_job
+ 16.5%  <craft_video::h264::decode::decoder::Decoder>::dispatch
+ 16.4%  craft_video::h264::decode::decoder::run_job_t
+ 15.9%  raster::warp::Over
+ 15.8%  export::write_pixels
+ 15.7%  raster::over::over_part
+ 14.7%  render::layers::Colours
+ 13.5%  raster::quantize_px_u8
+ 13.3%  craft_video::h264::decode::slicedec::SliceDecoder
+ 12.2%  <render::canvas::Canvas>::draw_waiting
+ 11.6%  <render::canvas::Canvas>::draw
+  8.9%  render::pointwise::evaluate_buf
+  8.2%  effects::color_fx::hue_saturation
+  5.6%  <media::pool::Inner>::run_decode
+  5.6%  <media::pool::Source>::start
+  5.2%  <media::pool::Inner>::decode_source
+  5.1%  craft_video::h264::decode::slicedec::predict_block
+  4.9%  <render::Renderer>::footage_buf8
+  4.8%  <render::Renderer>::source_with
+  4.8%  <render::Renderer>::masked_source
+  2.7%  craft_video::h264::decode::slicedec::PicState
+  2.7%  <[u8; 4] as raster::over::Dot>::put
+  2.4%  <render::pointwise::Stage>::run
+  2.1%  craft_video::h264::decode::inter::mc_luma_win
+  2.0%  <host::FileExporter>::export_with
+  2.0%  engine::render_queue::run_work
+  2.0%  <engine::Session>::start_render_with
+  2.0%  <export::pipeline::Cx>::publish_replacements
+  1.9%  color::hsl_to_rgb
+  1.7%  craft_video::h264::decode::deblock::deblock_mb
