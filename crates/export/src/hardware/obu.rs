@@ -9,7 +9,7 @@ use super::HardwareRequest;
 const SEQUENCE: u8 = 1;
 
 /// The next unit of `rest` as (type, payload). MP4 samples hold units with a size field only.
-fn next<'a>(rest: &mut &'a [u8]) -> Result<(u8, &'a [u8]), &'static str> {
+pub(crate) fn next<'a>(rest: &mut &'a [u8]) -> Result<(u8, &'a [u8]), &'static str> {
     const CUT: &str = "it ends inside a unit";
     let take = |rest: &mut &'a [u8]| {
         let (&byte, tail) = rest.split_first().ok_or(CUT)?;
