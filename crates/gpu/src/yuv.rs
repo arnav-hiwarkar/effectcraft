@@ -564,6 +564,10 @@ fn start_for<'a, I: Into<MovieInput>>(
     let size = match target {
         #[cfg(not(target_arch = "wasm32"))]
         Target::Surface | Target::StagedSurface => layout.surface_bytes()?,
+        // The resize shader writes tight CbCr even in a temporary slot.
+        // Planar chroma padding would inflate both staging and map traffic.
+        #[cfg(not(target_arch = "wasm32"))]
+        Target::Direct | Target::Staged if resize.is_some() => layout.surface_bytes()?,
         _ => layout.size(),
     };
     let pixels = u64::from(ow) * u64::from(oh);

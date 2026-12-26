@@ -99,18 +99,20 @@ impl Drop for ReturnBuffers {
 
 impl Pending<'_> {
     fn copy_surface(self) -> Option<Vec<u8>> {
-        // Ordinary slots may have extra padding after the shader's tight
-        // UV plane. Never expose that padding to the helper.
         let size = self.layout.surface_bytes()?;
-        let len = usize::try_from(size).ok()?;
-        self.finish_with(|view, copied| {
-            let active = view.get(..len).ok_or("short surface readback")?;
+        let pipe = self.pipe;
+        let bytes = self.finish_with(|view, copied| {
+            if view.len() as u64 != size {
+                return Err("unexpected surface readback length".into());
+            }
             let mut bytes = Vec::new();
-            bytes.try_reserve_exact(active.len()).map_err(|e| e.to_string())?;
-            bytes.extend_from_slice(active);
+            bytes.try_reserve_exact(view.len()).map_err(|e| e.to_string())?;
+            bytes.extend_from_slice(view);
             *copied = size;
             Ok(bytes)
-        })
+        })?;
+        pipe.copied_surface(size);
+        Some(bytes)
     }
 
     fn lease(self, format: Format) -> Option<SurfaceLease> {

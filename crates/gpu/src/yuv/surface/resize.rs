@@ -74,8 +74,14 @@ fn two_pinned_leases_leave_room_for_resized_copies_without_chroma_padding() {
         assert_eq!(bytes, next.bytes());
         let after = *pipe.traffic.lock().unwrap();
         assert_eq!(after.leased_bytes, before.leased_bytes);
-        assert_eq!(after.host_writes - before.host_writes, bytes.len() as u64);
-        assert_eq!(after.host_reads - before.host_reads, bytes.len() as u64);
+        let active = bytes.len() as u64;
+        assert_eq!(after.map_bytes - before.map_bytes, active);
+        assert_eq!(after.staging_reads - before.staging_reads, active);
+        assert_eq!(after.staging_writes - before.staging_writes, active);
+        assert_eq!(after.copied_surface_frames - before.copied_surface_frames, 1);
+        assert_eq!(after.copied_surface_bytes - before.copied_surface_bytes, active);
+        assert_eq!(after.host_writes - before.host_writes, active);
+        assert_eq!(after.host_reads - before.host_reads, active);
     }
 }
 

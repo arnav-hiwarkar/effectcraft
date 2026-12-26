@@ -36,6 +36,10 @@ pub struct PackedTraffic {
     /// plane copy. A held picture may be submitted more than once.
     pub leased_bytes: u64,
     pub leased_frames: u64,
+    /// Completed semiplanar copies from temporary slots. These bytes
+    /// are already included in both host_reads and host_writes.
+    pub copied_surface_bytes: u64,
+    pub copied_surface_frames: u64,
 }
 
 impl PackedTraffic {
@@ -90,6 +94,13 @@ impl YuvPipe {
         let mut t = self.traffic.lock().unwrap_or_else(PoisonError::into_inner);
         t.leased_bytes = t.leased_bytes.saturating_add(size);
         t.leased_frames = t.leased_frames.saturating_add(1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn copied_surface(&self, size: u64) {
+        let mut t = self.traffic.lock().unwrap_or_else(PoisonError::into_inner);
+        t.copied_surface_bytes = t.copied_surface_bytes.saturating_add(size);
+        t.copied_surface_frames = t.copied_surface_frames.saturating_add(1);
     }
 
     pub(super) fn copied(&self, size: u64, elapsed: std::time::Duration) {
