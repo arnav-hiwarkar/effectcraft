@@ -110,7 +110,7 @@ pub use sim::particle_state;
 pub use sim3::{PgBlit, PgPlan, playground_plan, playground_state};
 pub use stylize2::{strobe_on, strobe_seed};
 // CPU helpers the GPU kernels share (effectcraft-gpu).
-pub use blur2::{CAMERA_LENS_MAX_RADIUS, camera_lens_plain, camera_lens_radius, camera_lens_spans, radial_fast_pad};
+pub use blur2::{CAMERA_LENS_MAX_RADIUS, camera_lens_plain, camera_lens_radius, camera_lens_spans, edge_blur_reach, radial_fast_pad};
 pub use generate::{cell_size, four_color_jitter, four_color_softening, gen_mode};
 pub use generate2::pattern_kind as cell_pattern_kind;
 pub use generate2::{BoltSeg, Contour, Ghost, RadioPlan, Wave, flare_ghosts, flare_style, lightning_segments, radio_plan};
@@ -388,7 +388,7 @@ impl Buf {
     /// that need to pad or translate the result without copying it twice.
     pub fn trim_rect(&self) -> Option<[u32; 4]> {
         let (w, h) = (self.img.width, self.img.height);
-        let [x0, y0, x1, y1] = drawn_rect(&self.img);
+        let [x0, y0, x1, y1] = self.img.drawn_rect();
         let from = |v: u32| v.saturating_sub(2) / GRID_ALIGN * GRID_ALIGN;
         let to = |v: u32, end: u32| v.saturating_add(2).div_ceil(GRID_ALIGN).saturating_mul(GRID_ALIGN).min(end);
         let (x0, y0, x1, y1) = (from(x0), from(y0), to(x1, w), to(y1, h));
@@ -421,25 +421,6 @@ impl Buf {
         }
         Some(Self { img: self.img.padded(eff), offset: self.offset.map(|v| v + eff as f64), scale: self.scale })
     }
-}
-
-/// The rectangle `[x0, y0, x1, y1]` outside which every channel of `img` is zero (NaN is not). An
-/// opaque picture is known by its edges.
-fn drawn_rect(img: &Image) -> [u32; 4] {
-    let w = img.width.max(1) as usize;
-    let drawn = |p: &effectcraft_raster::Px| p.iter().any(|v| *v != 0.0);
-    let mut rows = img.data.chunks_exact(w);
-    let Some(top) = rows.position(|row| row.iter().any(drawn)) else { return [0; 4] };
-    let bottom = rows.rposition(|row| row.iter().any(drawn)).map_or(top + 1, |last| top + last + 2);
-    let (mut left, mut right) = (w, 0);
-    for row in img.data.chunks_exact(w).take(bottom).skip(top) {
-        left = row[..left].iter().position(drawn).unwrap_or(left);
-        right += row[right..].iter().rposition(drawn).map_or(0, |last| last + 1);
-        if left == 0 && right == w {
-            break;
-        }
-    }
-    [left, top, right, bottom].map(|v| v as u32)
 }
 
 /// The most pixels a `w` × `h` effect buffer may grow to: 16 Mpx (256 MiB of f32 RGBA) or four
