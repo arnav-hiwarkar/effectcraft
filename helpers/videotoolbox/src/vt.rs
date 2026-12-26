@@ -3,7 +3,7 @@
 //! Taken from FilmCraft (<https://github.com/storytold/filmcraft>, commit ec4c71fc8c73,
 //! `crates/platform/src/videotoolbox_encode.rs`, MIT OR Apache-2.0) and reduced to what the video
 //! helper protocol asks for: planar or biplanar 4:2:0 in, H.264 High or HEVC Main/Main10 out, bitrate or opt-in quality.
-//! Changed here: an encoder never has more than [`MAX_PENDING`] pictures waiting, only IDR
+//! Changed here: the helper bounds delayed pictures, only IDR
 //! pictures count as key frames, and there is no RGB input or constant bitrate.
 //!
 //! A hardware encoder is *required*, so a machine without one is declined when the session opens.
@@ -11,6 +11,7 @@
 //! asynchronously; its output callback runs on its own thread, under `catch_unwind`.
 
 use crate::picture::{Input, Picture};
+use crate::queue::{Queue, acquire};
 use crate::rate::{MAX_SIDE, Target, VtCodec, VtConfig, confirmed};
 use std::ffi::{c_int, c_void};
 use std::panic::AssertUnwindSafe;
@@ -24,12 +25,12 @@ use objc2_core_media::{
     kCMVideoCodecType_HEVC,
 };
 use objc2_core_video::{
-    CVImageBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeightOfPlane,
-    CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType, CVPixelBufferGetPlaneCount, CVPixelBufferGetWidth,
+    CVImageBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight,
+    CVPixelBufferGetHeightOfPlane, CVPixelBufferGetIOSurface, CVPixelBufferGetPixelFormatType, CVPixelBufferGetPlaneCount, CVPixelBufferGetWidth,
     CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferPool, CVPixelBufferUnlockBaseAddress,
     kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferTransferFunction_ITU_R_709_2, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVPixelBufferHeightKey,
-    kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-    kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey,
+    kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferPoolAllocationThresholdKey, kCVPixelBufferWidthKey,
+    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVReturnWouldExceedAllocationThreshold,
 };
 use objc2_video_toolbox::{
     VTCompressionSession, VTEncodeInfoFlags, VTSessionCopyProperty, VTSessionSetProperty, kVTCompressionPropertyKey_AllowFrameReordering,
@@ -61,8 +62,6 @@ fn profile(codec: VtCodec) -> &'static CFString {
 
 /// Largest compressed frame accepted from the callback (a sanity cap on a size we do not control).
 const MAX_FRAME_BYTES: usize = 64 << 20;
-/// The most pictures that wait inside VideoToolbox once [`VtEncoder::encode`] returns.
-pub const MAX_PENDING: u64 = 4;
 
 // Use the CFString key through the existing safe property wrappers. A missing key,
 // rejected setting or unavailable readback disqualifies the session.
@@ -217,7 +216,9 @@ fn read_param_sets(sample: &CMSampleBuffer, codec: VtCodec) -> Result<ParamSets,
         let status = unsafe {
             match codec {
                 VtCodec::H264 => CMVideoFormatDescriptionGetH264ParameterSetAtIndex(&format, index, &mut ptr, &mut size, &mut total, &mut nal_len),
-                VtCodec::Hevc | VtCodec::HevcMain10 => CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(&format, index, &mut ptr, &mut size, &mut total, &mut nal_len),
+                VtCodec::Hevc | VtCodec::HevcMain10 => {
+                    CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(&format, index, &mut ptr, &mut size, &mut total, &mut nal_len)
+                }
             }
         };
         if status != 0 {
@@ -371,6 +372,42 @@ fn fill(pb: &CVImageBuffer, config: VtConfig, mut input: Option<Input<'_>>) -> R
     Ok(())
 }
 
+fn pool_limit(count: i32) -> CFRetained<CFDictionary<CFString, CFType>> {
+    // SAFETY: immutable CoreVideo key with static lifetime.
+    let key = unsafe { kCVPixelBufferPoolAllocationThresholdKey };
+    CFDictionary::from_slices(&[key], &[CFNumber::new_i32(count).as_ref()])
+}
+
+fn pooled_buffer(pool: &CVPixelBufferPool, limit: Option<&CFDictionary<CFString, CFType>>) -> Result<Option<CFRetained<CVImageBuffer>>, String> {
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: pool is retained by the session owner, limit contains a CFString
+    // and CFNumber, and raw is writable for the duration of either call.
+    let status = unsafe {
+        if let Some(limit) = limit {
+            CVPixelBufferPool::create_pixel_buffer_with_aux_attributes(None, pool, Some(limit.as_ref()), NonNull::from(&mut raw))
+        } else {
+            CVPixelBufferPool::create_pixel_buffer(None, pool, NonNull::from(&mut raw))
+        }
+    };
+    if limit.is_some() && status == kCVReturnWouldExceedAllocationThreshold {
+        return Ok(None);
+    }
+    // SAFETY: raw and status come from the same pool creation call above.
+    let buffer = unsafe { created_buffer(status, raw) }?;
+    if limit.is_some() && CVPixelBufferGetIOSurface(Some(&buffer)).is_none() {
+        return Err("the VT pool supplied a buffer without IOSurface backing".into());
+    }
+    Ok(Some(buffer))
+}
+
+/// # Safety
+/// Pass the status and out-pointer from the same CoreVideo buffer creation.
+unsafe fn created_buffer(status: i32, raw: *mut CVImageBuffer) -> Result<CFRetained<CVImageBuffer>, String> {
+    let raw = NonNull::new(raw).filter(|_| status == 0).ok_or_else(|| format!("cannot allocate an input buffer ({status})"))?;
+    // SAFETY: both CoreVideo creation paths return a retained (+1) buffer on success.
+    Ok(unsafe { CFRetained::from_raw(raw) })
+}
+
 /// A hardware H.264 or HEVC encoder: feed pictures, collect compressed frames (in presentation
 /// order, which is decoding order since nothing is reordered).
 pub struct VtEncoder {
@@ -378,6 +415,8 @@ pub struct VtEncoder {
     config: VtConfig,
     pool: Option<CFRetained<CVPixelBufferPool>>,
     attrs: CFRetained<CFDictionary<CFString, CFType>>,
+    queue: Queue,
+    limit: Option<CFRetained<CFDictionary<CFString, CFType>>>,
     submitted: u64,
     returned: u64,
 }
@@ -404,7 +443,7 @@ fn require(status: i32, what: &str) -> Result<(), String> {
 
 impl VtEncoder {
     /// Create a session, or say why this machine cannot take this configuration.
-    pub fn new(config: VtConfig) -> Result<VtEncoder, String> {
+    pub fn new(config: VtConfig, queue: Queue) -> Result<VtEncoder, String> {
         let (w, h) = (config.width, config.height);
         if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
             return Err(format!("picture size {w}x{h}"));
@@ -460,7 +499,11 @@ impl VtEncoder {
         require(unsafe { session.session.prepare_to_encode_frames() }, "to prepare the encoder")?;
         // SAFETY: the session is valid; the pool (if any) is returned retained.
         let pool = unsafe { session.session.pixel_buffer_pool() };
-        let encoder = VtEncoder { session, config, pool, attrs, submitted: 0, returned: 0 };
+        let limit = queue.threshold().map(pool_limit);
+        if limit.is_some() && pool.is_none() {
+            return Err("the requested VT queue requires a session pixel buffer pool".into());
+        }
+        let encoder = VtEncoder { session, config, pool, attrs, queue, limit, submitted: 0, returned: 0 };
         encoder.confirm()?;
         let buffer = encoder.new_buffer()?;
         fill(&buffer, config, None)?;
@@ -475,8 +518,12 @@ impl VtEncoder {
         }
         // SAFETY: reading immutable framework constants.
         let (profile_key, reorder, open_gop, keyint) = unsafe {
-            (kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_AllowFrameReordering,
-             kVTCompressionPropertyKey_AllowOpenGOP, kVTCompressionPropertyKey_MaxKeyFrameInterval)
+            (
+                kVTCompressionPropertyKey_ProfileLevel,
+                kVTCompressionPropertyKey_AllowFrameReordering,
+                kVTCompressionPropertyKey_AllowOpenGOP,
+                kVTCompressionPropertyKey_MaxKeyFrameInterval,
+            )
         };
         let expected: &CFType = profile(self.config.codec).as_ref();
         if self.property(profile_key).as_deref() != Some(expected) {
@@ -574,9 +621,8 @@ impl VtEncoder {
     fn confirm_rate(&self) -> Result<(), String> {
         let number = |key: &CFString| self.property(key).and_then(|v| v.downcast_ref::<CFNumber>()?.as_f64());
         // SAFETY: reading immutable framework constants.
-        let (fps, average, limits) = unsafe {
-            (kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_AverageBitRate, kVTCompressionPropertyKey_DataRateLimits)
-        };
+        let (fps, average, limits) =
+            unsafe { (kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_AverageBitRate, kVTCompressionPropertyKey_DataRateLimits) };
         if !confirmed(number(fps), self.config.fps()) {
             return Err(format!("VideoToolbox did not confirm {} / {} fps", self.config.timescale, self.config.frame_duration));
         }
@@ -647,27 +693,37 @@ impl VtEncoder {
         self.session.shared.params.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    /// An input buffer in the session's pixel format (from its pool when it has one).
+    pub fn delay(&self) -> u64 {
+        self.queue.delay()
+    }
+
     fn new_buffer(&self) -> Result<CFRetained<CVImageBuffer>, String> {
-        let mut raw: *mut CVImageBuffer = std::ptr::null_mut();
-        let status = match &self.pool {
-            // SAFETY: the pool is valid and `raw` is a valid out-pointer.
-            Some(pool) => unsafe { CVPixelBufferPool::create_pixel_buffer(None, pool, NonNull::from(&mut raw)) },
-            // SAFETY: `attrs` is a valid dictionary of CF types and `raw` a valid out-pointer.
-            None => unsafe {
-                CVPixelBufferCreate(
-                    None,
-                    self.config.width as usize,
-                    self.config.height as usize,
-                    pixel_format(self.config.codec),
-                    Some(self.attrs.as_ref()),
-                    NonNull::from(&mut raw),
-                )
-            },
+        if let Some(pool) = &self.pool {
+            return acquire(
+                self.pending(),
+                || pooled_buffer(pool, self.limit.as_deref()),
+                || {
+                    // No callback lock or source reference is held across completion.
+                    // SAFETY: this is the live session. An invalid time drains all submitted frames.
+                    require(unsafe { self.session.session.complete_frames(invalid_time()) }, "to relieve IOSurface pool pressure")
+                },
+            );
+        }
+        // Only the legacy mode permits individual allocations.
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: attrs contains CF types and raw is a valid out-pointer.
+        let status = unsafe {
+            CVPixelBufferCreate(
+                None,
+                self.config.width as usize,
+                self.config.height as usize,
+                pixel_format(self.config.codec),
+                Some(self.attrs.as_ref()),
+                NonNull::from(&mut raw),
+            )
         };
-        let raw = NonNull::new(raw).filter(|_| status == 0).ok_or_else(|| format!("cannot allocate an input buffer ({status})"))?;
-        // SAFETY: both creation functions return the buffer retained (+1).
-        Ok(unsafe { CFRetained::from_raw(raw) })
+        // SAFETY: raw and status come from the same CVPixelBufferCreate call above.
+        unsafe { created_buffer(status, raw) }
     }
 
     /// Submit picture number `index` and return the compressed frames that came out meanwhile.
@@ -686,18 +742,23 @@ impl VtEncoder {
         if status != 0 {
             return Err(format!("VTCompressionSessionEncodeFrame failed ({status})"));
         }
+        // VT retains the source for as long as it needs it. Never write it
+        // again unless CoreVideo hands it out on a fresh pool acquisition.
+        drop(buffer);
         self.submitted += 1;
         // The first compressed frame carries the parameter sets; later ones may wait their turn.
-        let wait_for = if self.submitted == 1 { Some(index) } else { index.checked_sub(MAX_PENDING) };
-        if let Some(i) = wait_for {
+        let mut packets = self.drain()?;
+        if let Some(i) = self.queue.force_through(self.submitted, self.returned) {
             let until = cm_time(time(i)?, self.config.timescale);
             // SAFETY: the session is valid.
             require(unsafe { self.session.session.complete_frames(until) }, "to finish earlier frames")?;
+            packets.extend(self.drain()?);
         }
+        self.queue.check(self.submitted, self.returned)?;
         if self.submitted == 1 {
             self.confirm()?;
         }
-        self.drain()
+        Ok(packets)
     }
 
     /// Finish every pending frame and return them.

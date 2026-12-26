@@ -16,6 +16,8 @@
 #[cfg(any(target_os = "macos", test))]
 mod picture;
 #[cfg(any(target_os = "macos", test))]
+mod queue;
+#[cfg(any(target_os = "macos", test))]
 mod rate;
 #[cfg(target_os = "macos")]
 mod vt;
@@ -43,8 +45,9 @@ mod helper {
     use serde_json::{Value, json};
 
     use crate::picture::{Input, Picture};
+    use crate::queue::Queue;
     use crate::rate::{Launch, MAX_SIDE, Match, Target, VtCodec, VtConfig};
-    use crate::vt::{MAX_PENDING, ParamSets, VtEncoder, VtPacket};
+    use crate::vt::{ParamSets, VtEncoder, VtPacket};
 
     /// What every protocol line starts with.
     const MAGIC: &str = "@ec-helper ";
@@ -112,6 +115,8 @@ mod helper {
     /// Requests come from EffectCraft; one that does not fit the protocol ends the helper.
     pub fn run() -> Result<(), String> {
         // Probe only the requested mode. Ordinary clients incur no quality probe or settings.
+        let depth = std::env::var_os("EFFECTCRAFT_VT_ASYNC_DEPTH");
+        let queue = Queue::parse(depth.as_deref().map(|v| v.to_str().ok_or("invalid VT queue depth")).transpose()?)?;
         let mut mode = None;
         for arg in std::env::args_os().skip(1) {
             let arg = arg.to_str().ok_or("invalid helper argument")?;
@@ -132,13 +137,13 @@ mod helper {
                 "hello" => {
                     let path = request["frames"].as_str().ok_or("no exchange file")?;
                     file = Some(File::options().read(true).write(true).open(path).map_err(|e| e.to_string())?);
-                    let (reply, codecs) = hello(mode);
+                    let (reply, codecs) = hello(mode, queue);
                     offered = codecs;
                     say(&reply)?;
                 }
                 "encode.open" => {
                     let id = number(&request, "job")?;
-                    match open(id, &request, mode, &offered) {
+                    match open(id, &request, mode, queue, &offered) {
                         Ok(new) => {
                             let hardware = new.encoder.uses_hardware();
                             if !hardware {
@@ -148,7 +153,7 @@ mod helper {
                             }
                             let mut reply = json!({
                                 "op": "encode.opened", "job": id, "codec_config": base64(&new.record),
-                                "delay": MAX_PENDING, "reorder": 0, "hardware": hardware,
+                                "delay": new.encoder.delay(), "reorder": 0, "hardware": hardware,
                             });
                             if let Target::QualityPermille(q) = new.config.target {
                                 reply["vt_quality_permille"] = json!(q);
@@ -209,7 +214,7 @@ mod helper {
     }
 
     /// Codecs that open a hardware session on this machine, not a list of what might.
-    fn hello(mode: Launch) -> (Value, Vec<VtCodec>) {
+    fn hello(mode: Launch, queue: Queue) -> (Value, Vec<VtCodec>) {
         let mut encode = vec![];
         let mut offered = vec![];
         for codec in VtCodec::ALL {
@@ -220,7 +225,7 @@ mod helper {
                 Launch::Legacy(_) => ([64, 64], [MAX_SIDE, MAX_SIDE]),
                 Launch::Exact(..) => (size, size),
             };
-            match trial_record(probe) {
+            match trial_record(probe, queue) {
                 Ok(_) => {
                     offered.push(codec);
                     encode.push(json!({
@@ -246,7 +251,7 @@ mod helper {
         (reply, offered)
     }
 
-    fn open(id: u64, r: &Value, mode: Launch, offered: &[VtCodec]) -> Result<Job, Refusal> {
+    fn open(id: u64, r: &Value, mode: Launch, queue: Queue, offered: &[VtCodec]) -> Result<Job, Refusal> {
         let unsupported = |why: String| ("unsupported", why);
         if r["device"] != "videotoolbox:0" {
             return Err(unsupported("unknown VideoToolbox device".into()));
@@ -256,8 +261,7 @@ mod helper {
         if [&c["primaries"], &c["transfer"], &c["matrix"]].iter().any(|v| **v != 1) || c["range"] != "limited" {
             return Err(unsupported("only limited-range Rec. 709".into()));
         }
-        let slots = r["slots"].as_array().filter(|s| (1..=8).contains(&s.len()))
-            .ok_or_else(|| unsupported("expected one to eight slots".into()))?;
+        let slots = r["slots"].as_array().filter(|s| (1..=8).contains(&s.len())).ok_or_else(|| unsupported("expected one to eight slots".into()))?;
         let mut regions = Vec::new();
         let mut checked = Vec::with_capacity(slots.len());
         for slot in slots {
@@ -276,8 +280,8 @@ mod helper {
             checked.push(Slot { input, out });
         }
         let slots = checked;
-        let record = trial_record(config).map_err(unsupported)?;
-        let encoder = VtEncoder::new(config).map_err(unsupported)?;
+        let record = trial_record(config, queue).map_err(unsupported)?;
+        let encoder = VtEncoder::new(config, queue).map_err(unsupported)?;
         // Launch::open already binds the rate mode and size to this probe.
         let surface_offered = offered.contains(&config.codec);
         Ok(Job { id, encoder, config, surface_offered, record, slots, ready: VecDeque::new(), guard, frames: 0, video_bytes: 0, failed: false })
@@ -285,8 +289,8 @@ mod helper {
 
     // Only advertise a profile after a real hardware frame at the selected
     // depth. The disposable session cannot consume a live frame or timestamp.
-    fn trial_record(config: VtConfig) -> Result<Vec<u8>, String> {
-        let mut trial = VtEncoder::new(config)?;
+    fn trial_record(config: VtConfig, queue: Queue) -> Result<Vec<u8>, String> {
+        let mut trial = VtEncoder::new(config, queue)?;
         let mut packets = trial.encode(0, Input::Planar(Picture::from(config).grey()))?;
         packets.extend(trial.flush()?);
         if !matches!(packets.as_slice(), [p] if p.key && p.pts == 0 && p.dts == 0) {
@@ -323,8 +327,11 @@ mod helper {
     }
 
     fn encode(job: &mut Job, file: &mut File, frame: u64, r: &Value) -> Result<Vec<Value>, Refusal> {
-        let slot = usize::try_from(number(r, "slot").map_err(encoder_error)?).ok()
-            .and_then(|i| job.slots.get(i)).copied().ok_or_else(|| encoder_error("no such slot"))?;
+        let slot = usize::try_from(number(r, "slot").map_err(encoder_error)?)
+            .ok()
+            .and_then(|i| job.slots.get(i))
+            .copied()
+            .ok_or_else(|| encoder_error("no such slot"))?;
         let picture = Picture::from(job.config);
         let input = picture.input(r, slot.input.offset, file, job.surface_offered).map_err(encoder_error)?;
         let packets = job.encoder.encode(frame, input).map_err(encoder_error)?;
@@ -334,7 +341,7 @@ mod helper {
         job.ready.extend(packets);
         let written = write(job, file, slot.out)?;
         // What did not fit waits for the next slot, but never more than the flush has room for.
-        if job.ready.len() as u64 + job.encoder.pending() > MAX_PENDING {
+        if job.ready.len() as u64 + job.encoder.pending() > job.encoder.delay() {
             return Err(("packet_too_large", "the compressed frames do not fit their slot".into()));
         }
         Ok(written)
