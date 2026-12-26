@@ -872,7 +872,6 @@ pub(super) fn diagnostic(path: &str, data: &[u8]) -> io::Result<()> {
                 let updated = update_log(&id, path, &mut file, &mut backup, data, |file, bytes| file.write_all(bytes));
                 // A process that is being started holds a copy of every open file until it runs its
                 // program, and closing ours would leave the log locked for that long.
-                let _ = file.unlock();
                 return updated;
             }
             keep_mode = Some(meta.permissions());
