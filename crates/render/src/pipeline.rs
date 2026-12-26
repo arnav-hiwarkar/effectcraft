@@ -1324,7 +1324,8 @@ impl<'a> Renderer<'a> {
         let mut k = 0;
         let mut previous_control = false;
         let mut pending = None;
-        let fuse = accel.is_none() && timing.is_none() && !(adjustment && cache::pointwise(layer));
+        let fuse = accel.is_none() && timing.is_none();
+        let band = fuse && adjustment && cache::pointwise(layer);
         while k < stack.len() {
             let (i, g, spec) = stack[k];
             // A run of GPU effects goes to the accelerator in one go.
@@ -1362,8 +1363,8 @@ impl<'a> Renderer<'a> {
                     continue;
                 }
             }
-            // On a whole layer (including adjustments with spatial effects),
-            // scan until the first barrier. Evaluate conditional settings only
+            // Scan until the first barrier, including runs either side of spatial
+            // adjustment effects. Evaluate conditional settings only
             // once, even when a stateful expression makes a step spatial.
             let mut params = Vec::new();
             if fuse && pending.is_none() {
@@ -1403,7 +1404,9 @@ impl<'a> Renderer<'a> {
                         },
                     })
                     .collect();
-                target.cpu(&mut |buf| crate::pointwise::apply(self.pipe, &steps, buf));
+                target.cpu(&mut |buf| {
+                    if band { crate::pointwise::apply_band(self.pipe, &steps, buf) } else { crate::pointwise::apply(self.pipe, &steps, buf) }
+                });
                 previous_control = false;
                 k += run.len();
                 continue;
