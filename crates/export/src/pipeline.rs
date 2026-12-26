@@ -3507,21 +3507,7 @@ pub(crate) fn interleave(first: Image, second: &Image, upper_first: bool) -> Ima
 pub(crate) fn crop(img: &Image, t: i32, l: i32, b: i32, r: i32) -> Image {
     let w = (img.width as i32 - l - r).max(1) as u32;
     let h = (img.height as i32 - t - b).max(1) as u32;
-    let mut out = Image::new(w, h);
-    for y in 0..h as i32 {
-        let sy = y + t;
-        if sy < 0 || sy >= img.height as i32 {
-            continue;
-        }
-        for x in 0..w as i32 {
-            let sx = x + l;
-            if sx >= 0 && sx < img.width as i32 {
-                let o = out.idx(x as u32, y as u32);
-                out.data[o] = img.data[img.idx(sx as u32, sy as u32)];
-            }
-        }
-    }
-    out
+    img.crop(i64::from(l), i64::from(t), w, h)
 }
 
 /// The crop's extent controls the prefilter and the interpolation phase.

@@ -458,13 +458,36 @@ impl Image {
         }
         out
     }
-    /// Sub-rectangle copy (clipped).
+    /// Copy the intersection verbatim, leaving any exterior transparent.
     pub fn crop(&self, x: i64, y: i64, w: u32, h: u32) -> Image {
-        let mut out = Image::new(w, h);
-        out.rows_mut().for_each(|(oy, row)| {
-            for (ox, px) in row.iter_mut().enumerate() {
-                *px = self.get(x + ox as i64, y + oy as i64);
+        let axis = |origin: i64, src: u32, dst: u32| {
+            let start = origin.clamp(0, i64::from(src)) as u32;
+            let pad = origin.saturating_neg().clamp(0, i64::from(dst)) as u32;
+            (start as usize, pad as usize, (src - start).min(dst - pad) as usize)
+        };
+        let (sx, dx, cols) = axis(x, self.width, w);
+        let (sy, dy, rows) = axis(y, self.height, h);
+        if cols == 0 || rows == 0 {
+            return Image::new(w, h);
+        }
+        let stride = self.width as usize;
+        let src = &self.data[sy * stride..(sy + rows) * stride];
+        if cols == w as usize && rows == h as usize {
+            // Dense matte and adjustment crops need no zero fill.
+            let mut data = Vec::with_capacity(cols * rows);
+            if cols == stride {
+                data.extend_from_slice(src);
+            } else {
+                for row in src.chunks_exact(stride) {
+                    data.extend_from_slice(&row[sx..sx + cols]);
+                }
             }
+            return Image { width: w, height: h, data };
+        }
+        let mut out = Image::new(w, h);
+        let dst = &mut out.data[dy * w as usize..(dy + rows) * w as usize];
+        dst.par_chunks_exact_mut(w as usize).zip(src.par_chunks_exact(stride)).for_each(|(to, from)| {
+            to[dx..dx + cols].copy_from_slice(&from[sx..sx + cols]);
         });
         out
     }
@@ -741,6 +764,32 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn crop_keeps_pixel_bits_and_transparent_padding_on_each_side() {
+        let mut img = Image::new(7, 5);
+        for (i, pixel) in img.data.iter_mut().enumerate() {
+            *pixel = [i as f32 - 1.0, -0.0, f32::from_bits(0x7fc00003), (i % 3) as f32 * 0.5];
+        }
+        for (x, y, w, h) in [
+            (0, 1, 7, 3),
+            (3, 1, 3, 4),
+            (-2, 3, 11, 3),
+            (5, -1, 4, 8),
+            (i64::MAX, i64::MIN, 3, 2),
+            (1, 1, 0, 3),
+            (0, 0, 5, 0),
+        ] {
+            let result = img.crop(x, y, w, h);
+            assert_eq!((result.width, result.height), (w, h));
+            for j in 0..h {
+                for i in 0..w {
+                    let expected = img.get(x.saturating_add(i64::from(i)), y.saturating_add(i64::from(j)));
+                    assert_eq!(result.data[result.idx(i, j)].map(f32::to_bits), expected.map(f32::to_bits));
+                }
+            }
+        }
+    }
 
     #[test]
     fn thumbnail_matches_sampling_straight_alpha_bytes() {
