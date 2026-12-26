@@ -2,6 +2,8 @@
 //! byte-proven repeats, then at most one continuous fresh tail. Never join
 //! a predicted picture from one process to a prefix from another.
 
+use effectcraft_export::resources::{self, Grant};
+
 use super::*;
 
 const INPUT_BYTES: usize = 24 << 20;
@@ -18,7 +20,20 @@ pub(super) fn validate(request: Request) -> std::result::Result<(), String> {
     Ok(())
 }
 
-pub(super) fn wrap<'a>(job: Job<'a>, request: Request, program: PathBuf, sha256: [u8; 32]) -> Encoder<'a> {
+/// Keep the seed and one outgoing packet batch inside the same admission
+/// budget as the other encoders. Never wait while holding a session.
+pub(super) fn reserve(r: Request) -> std::result::Result<Option<Grant>, HardwareRefusal> {
+    if !resources::enabled() && !effectcraft_export::credits::enabled() {
+        return Ok(None);
+    }
+    let raw = u64::from(r.width) * u64::from(r.height) * 3 / 2 * u64::from(r.keyint);
+    let bytes = raw.min(INPUT_BYTES as u64) as usize + 2 * PACKET_BYTES;
+    resources::try_acquire(0, bytes, 0)
+        .map(Some)
+        .ok_or_else(|| HardwareRefusal::Declined("insufficient memory for libaom loop replay".into()))
+}
+
+pub(super) fn wrap<'a>(job: Job<'a>, request: Request, program: PathBuf, sha256: [u8; 32], grant: Option<Grant>) -> Encoder<'a> {
     let stop = job.stop;
     let config = job.config.clone();
     let description = job.description.clone();
@@ -35,7 +50,9 @@ pub(super) fn wrap<'a>(job: Job<'a>, request: Request, program: PathBuf, sha256:
             rejected: false,
         }))
     });
-    Box::new(Replay::new(Box::new(job), request, stop, restart))
+    let mut replay = Replay::new(Box::new(job), request, stop, restart);
+    replay.grant = grant;
+    Box::new(replay)
 }
 
 // Adjacent holds share one picture. No digest, scene hint or sampled
@@ -91,7 +108,10 @@ struct Replay<'a> {
     stop: Option<&'a AtomicBool>,
     seed: Option<Seed>,
     submitted: u32,
+    grant: Option<Grant>,
     tail_at: Option<u32>,
+    prefix_left: u32,
+    prefix_bytes: usize,
     ready: Vec<HardwarePacket>,
     repeated: u32,
     ended: bool,
@@ -106,7 +126,10 @@ impl<'a> Replay<'a> {
             stop,
             seed: Some(Seed::new(request)),
             submitted: 0,
+            grant: None,
             tail_at: None,
+            prefix_left: 0,
+            prefix_bytes: PACKET_BYTES,
             ready: Vec::new(),
             repeated: 0,
             ended: false,
@@ -145,31 +168,33 @@ impl<'a> Replay<'a> {
         let restart = self.restart.take().ok_or_else(|| ExportError::Encode("libaom tail already started".into()))?;
         self.active = restart(self.request.frames - start)?;
         self.tail_at = Some(start);
-        let seed = self.seed.take();
-        let mut bytes = 0;
-        for i in 0..self.submitted - start {
+        // Drop the compressed seed before rebuilding. Delayed packets can
+        // arrive on any later submit or even in finish().
+        let pictures = self.seed.take().map(|s| s.pictures).unwrap_or_default();
+        self.prefix_left = self.submitted - start;
+        for i in 0..self.prefix_left {
             self.check()?;
-            let frame = seed.as_ref().and_then(|s| s.pictures.get(i as usize)).ok_or_else(|| ExportError::Encode("missing libaom loop prefix".into()))?;
+            let frame = pictures.get(i as usize).ok_or_else(|| ExportError::Encode("missing libaom loop prefix".into()))?;
             self.active.submit(&frame.y, &frame.u, &frame.v)?;
             let packets = self.active.take_packets()?;
-            for packet in &packets {
-                bytes += packet.data.len();
-                if bytes > PACKET_BYTES {
-                    return Err(ExportError::Encode("libaom rebuilt prefix exceeds packet budget".into()));
-                }
-            }
-            self.append(start, packets);
+            self.append(start, packets)?;
         }
         Ok(())
     }
 
-    fn append(&mut self, start: u32, packets: Vec<HardwarePacket>) {
+    fn append(&mut self, start: u32, packets: Vec<HardwarePacket>) -> Result<()> {
+        for packet in packets.iter().take(self.prefix_left as usize) {
+            self.prefix_bytes = self.prefix_bytes.checked_sub(packet.data.len())
+                .ok_or_else(|| ExportError::Encode("libaom rebuilt prefix exceeds packet budget".into()))?;
+            self.prefix_left -= 1;
+        }
         let offset = i64::from(start) * i64::from(self.request.fps_den);
         self.ready.extend(packets.into_iter().map(|mut p| {
             p.pts += offset;
             p.dts += offset;
             p
         }));
+        Ok(())
     }
 
     fn next(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<()> {
@@ -184,7 +209,7 @@ impl<'a> Replay<'a> {
             && seed.pictures.get(index as usize).is_some_and(|frame| same(frame, y, u, v))
         {
             if index + 1 == period {
-                self.append(start, seed.packets.clone());
+                self.append(start, seed.packets.clone())?;
                 self.repeated += period;
             }
             return Ok(());
@@ -194,8 +219,7 @@ impl<'a> Replay<'a> {
         }
         self.active.submit(y, u, v)?;
         let packets = self.active.take_packets()?;
-        self.append(self.tail_at.unwrap_or(start), packets);
-        Ok(())
+        self.append(self.tail_at.unwrap_or(start), packets)
     }
 }
 
@@ -212,8 +236,16 @@ impl HardwareJob for Replay<'_> {
         self.active.codec_config()
     }
 
+    fn reorder(&self) -> u32 {
+        // The replay recipe accepts only presentation-order AV1 samples.
+        0
+    }
+
     fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<()> {
         self.check()?;
+        if !self.ready.is_empty() {
+            return Err(ExportError::Encode("drain libaom output before submitting more pictures".into()));
+        }
         let pixels = (self.request.width * self.request.height) as usize;
         if self.submitted >= self.request.frames || (y.len(), u.len(), v.len()) != (pixels, pixels / 4, pixels / 4) {
             return Err(ExportError::Encode("unexpected libaom loop input".into()));
@@ -231,6 +263,9 @@ impl HardwareJob for Replay<'_> {
 
     fn take_packets(&mut self) -> Result<Vec<HardwarePacket>> {
         self.check()?;
+        if self.tail_at.is_some() && self.prefix_left == 0 {
+            self.grant = None;
+        }
         Ok(std::mem::take(&mut self.ready))
     }
 
@@ -242,7 +277,7 @@ impl HardwareJob for Replay<'_> {
         }
         if let Some(start) = self.tail_at {
             let packets = self.active.finish()?;
-            self.append(start, packets);
+            self.append(start, packets)?;
         }
         log::info!(target: "effectcraft_host", "libaom loop replayed {} of {} pictures", self.repeated, self.submitted);
         Ok(std::mem::take(&mut self.ready))

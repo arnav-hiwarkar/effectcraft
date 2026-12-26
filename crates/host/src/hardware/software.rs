@@ -171,6 +171,7 @@ impl Software {
             // The adapter hashes the file it runs once more and compares.
             None => std::fs::File::open(&self.program).and_then(|mut f| digest(&mut f)).map_err(|_| declined("its program cannot be read".into()))?,
         };
+        let replay_grant = if self.loop_seed { aom_loop::reserve(request)? } else { None };
         let Trial { config, frames, samples, groups } = self.trial(request, sha256, r, by, stop)?;
         let first = if self.loop_seed { Request { frames: request.keyint, ..request } } else { request };
         let stream = Stream::start(first, self.program.clone(), sha256).map_err(|e| declined(format!("could not start: {e}")))?;
@@ -191,7 +192,7 @@ impl Software {
         );
         let job = Job { stream, config, stop, description, den: i64::from(request.fps_den), samples, groups, rejected: false };
         if self.loop_seed {
-            return Ok(aom_loop::wrap(job, request, self.program.clone(), sha256));
+            return Ok(aom_loop::wrap(job, request, self.program.clone(), sha256, replay_grant));
         }
         Ok(Box::new(job))
     }
