@@ -889,9 +889,7 @@ impl<'a> Renderer<'a> {
                     None => self.isolated_crop(size, &pl, buf, 1.0, None),
                 };
                 if let Some((iso, x, y)) = crop {
-                    let bounds = [x, y, x + iso.width, y + iso.height];
-                    self.blend_matted_crop(layer, (iso, x, y), canvas, opacity);
-                    return narrow(footprint, Some(bounds));
+                    return self.blend_matted_crop(layer, (iso, x, y), canvas, opacity);
                 }
             }
             let mut iso = Image::new(canvas.width, canvas.height);
@@ -1188,7 +1186,17 @@ impl<'a> Renderer<'a> {
         {
             let mo = ctx.opacity(m) as f32;
             let pl = self.placement(ctx, m, &buf);
-            self.isolated_crop(size, &pl, &buf, mo, None).unwrap_or_else(|| self.tracked_landing(size, &pl, &buf, mo))
+            if pl.matrices.len() == 1 && mo <= 0.0 {
+                return (Image::new(0, 0), 0, 0);
+            }
+            let landing = self.isolated_crop(size, &pl, &buf, mo, None).unwrap_or_else(|| self.tracked_landing(size, &pl, &buf, mo));
+            if (landing.0.width, landing.0.height) == size && m.masks().is_some_and(|masks| !masks.children.is_empty()) {
+                // Luma reads RGB even at zero alpha. Omitted samples must
+                // match the exact transparent black returned by Image::get.
+                let compact = Coverage::placed(landing.0, 0, 0).trimmed_by(|p| p.iter().any(|v| v.to_bits() != 0));
+                return (compact.image, compact.x, compact.y);
+            }
+            landing
         } else {
             (Image::new(0, 0), 0, 0)
         }
@@ -1198,20 +1206,31 @@ impl<'a> Renderer<'a> {
     /// Keep the two landings independent. The matte may extend beyond the layer,
     /// and an inverted matte still acts where its own picture is transparent.
     fn matte_crop(&self, ctx: &EvalCtx, (m, kind): (&Layer, MatteKind), pl: &Placement, buf: &Buf, size: (u32, u32)) -> (Image, u32, u32) {
-        if let Some(crop) = self.isolated_crop(size, pl, buf, 1.0, None) {
+        let inverted = matches!(kind, MatteKind::AlphaInverted | MatteKind::LumaInverted);
+        // A medium-sized shutter can pass the isolation limit yet dwarf
+        // its matte. Above a quarter frame the reverse window in mask_crop
+        // is unlikely to help. Use this estimate only to choose draw order.
+        let frame = u64::from(size.0) * u64::from(size.1);
+        let body = if inverted {
+            None
+        } else {
+            checked_landing(pl, buf, size).map(|rect| {
+                let r = self.clip.map_or(rect, |clip| rect.intersect(clip));
+                u64::from(r.x1 - r.x0) * u64::from(r.y1 - r.y0)
+            })
+        };
+        let provider_first = body.is_some_and(|area| area > frame / 4);
+        if !provider_first && let Some(crop) = self.isolated_crop(size, pl, buf, 1.0, None) {
             return self.mask_crop(ctx, (m, kind), crop, size);
         }
         let (matte, mx, my) = self.matte_landing(ctx, m, size);
-        // A small positive matte can bound even a canvas-sized fill. An
-        // inverted matte leaves that same fill visible beyond the overlap.
-        let inverted = matches!(kind, MatteKind::AlphaInverted | MatteKind::LumaInverted);
-        let crop = if inverted || (matte.width, matte.height) == size || !finite_warp_alpha(pl, &buf.img) {
-            None
-        } else {
-            let limit = color::PxRect { x0: mx, y0: my, x1: mx + matte.width, y1: my + matte.height };
-            self.isolated_crop(size, pl, buf, 1.0, Some(limit))
-        }
-        .unwrap_or_else(|| self.tracked_landing(size, pl, buf, 1.0));
+        // Only the actual provider can limit the warp. For a medium body
+        // avoid scanning source alpha unless the saving is substantial.
+        let small = body.is_none_or(|area| area > frame - frame / 4 || matte.data.len() as u64 <= area / 4);
+        let limit = (!inverted && small && (matte.width, matte.height) != size && finite_warp_alpha(pl, &buf.img))
+            .then_some(color::PxRect { x0: mx, y0: my, x1: mx + matte.width, y1: my + matte.height });
+        let crop = if provider_first || limit.is_some() { self.isolated_crop(size, pl, buf, 1.0, limit) } else { None };
+        let crop = crop.unwrap_or_else(|| self.tracked_landing(size, pl, buf, 1.0));
         Self::combine_matte(crop, (matte, mx, my), None, kind, size)
     }
 
@@ -1246,39 +1265,62 @@ impl<'a> Renderer<'a> {
         kind: MatteKind,
         size: (u32, u32),
     ) -> (Image, u32, u32) {
-        let inverted = matches!(kind, MatteKind::AlphaInverted | MatteKind::LumaInverted);
         let bounds = [x.saturating_sub(mx), y.saturating_sub(my), (x + iso.width).saturating_sub(mx), (y + iso.height).saturating_sub(my)];
-        if !matte_bounds_safe(&matte, drawn, bounds) {
-            // A nonfinite matte can change even transparent pixels outside the
-            // crop. Restore them without evaluating the layer or matte twice.
-            iso = iso.into_crop(-i64::from(x), -i64::from(y), size.0, size.1);
-            (x, y) = (0, 0);
+        let written = drawn.unwrap_or([0, 0, matte.width, matte.height]);
+        if !matte_bounds_safe(&matte, written, bounds, kind) {
+            // A NaN factor can change transparent pixels, but only inside
+            // the provider. Restore that area without re-evaluating either layer.
+            let [l, t, r, b] = written;
+            let body = color::PxRect { x0: x, y0: y, x1: x + iso.width, y1: y + iso.height };
+            let mask = color::PxRect { x0: mx + l, y0: my + t, x1: mx + r, y1: my + b };
+            let area = join_rect(body, mask).clamp_to(size.0, size.1);
+            let (dx, dy) = (i64::from(area.x0) - i64::from(x), i64::from(area.y0) - i64::from(y));
+            iso = iso.into_crop(dx, dy, area.x1 - area.x0, area.y1 - area.y0);
+            (x, y) = (area.x0, area.y0);
         }
+        Self::apply_landed_matte(&mut iso, (x, y), (matte, mx, my), kind);
+        (iso, x, y)
+    }
+
+    fn apply_landed_matte(iso: &mut Image, (x, y): (u32, u32), (matte, mx, my): (Image, u32, u32), kind: MatteKind) {
+        let inverted = matches!(kind, MatteKind::AlphaInverted | MatteKind::LumaInverted);
         if (x, y, iso.width, iso.height) == (mx, my, matte.width, matte.height) {
             iso.data.par_iter_mut().zip(matte.data.par_iter()).for_each(|(p, q)| apply_matte_pixel(p, *q, kind));
-            return (iso, x, y);
+            return;
         }
-        let (dx, dy) = (i64::from(x) - i64::from(mx), i64::from(y) - i64::from(my));
-        // Outside the matte an inverted factor is exactly one. Do not
-        // drop that area from the later preserve or blend operations.
-        let [x0, y0, x1, y1] = if inverted {
-            [mx.saturating_sub(x), my.saturating_sub(y), (mx + matte.width).saturating_sub(x), (my + matte.height).saturating_sub(y)]
-        } else {
-            [0, 0, iso.width, iso.height]
-        };
-        let (x1, y1) = (x1.min(iso.width), y1.min(iso.height));
-        if x0 < x1 && y0 < y1 {
-            iso.rows_mut().skip(y0 as usize).take((y1 - y0) as usize).for_each(|(j, row)| {
-                for (i, p) in row[x0 as usize..x1 as usize].iter_mut().enumerate() {
-                    apply_matte_pixel(p, matte.get(i64::from(x0) + i as i64 + dx, j as i64 + dy), kind);
+        // Pair contiguous spans once per row. An inverted matte leaves
+        // the exterior unchanged. Positive coverage there is exactly +0,
+        // but multiplication still matters for signed zeros and NaNs.
+        let top = my.saturating_sub(y).min(iso.height) as usize;
+        let bottom = (my + matte.height).saturating_sub(y).min(iso.height) as usize;
+        if inverted && (top == bottom || mx >= x + iso.width || x >= mx + matte.width) {
+            return;
+        }
+        let exterior = |span: &mut [effectcraft_raster::Px]| {
+            for p in span {
+                for v in p {
+                    *v *= 0.0;
                 }
-            });
-        }
-        (iso, x, y)
+            }
+        };
+        let mask = Coverage::placed(matte, mx, my);
+        let (first, end) = if inverted { (top, bottom) } else { (0, iso.height as usize) };
+        iso.rows_mut().skip(first).take(end - first).for_each(|(j, row)| {
+            let (left, span) = mask.row(y as usize + j, x as usize, row.len());
+            let right = left + span.len();
+            if !inverted {
+                exterior(&mut row[..left]);
+                exterior(&mut row[right..]);
+            }
+            row[left..right].iter_mut().zip(span).for_each(|(p, q)| apply_matte_pixel(p, *q, kind));
+        });
     }
 
     /// With Preserve Transparency the canvas alpha has already been checked.
     fn blend_matted_crop(&self, layer: &Layer, (mut iso, x, y): (Image, u32, u32), canvas: &mut Image, opacity: f32) -> Region {
+        if iso.is_empty() {
+            return Region::Empty;
+        }
         if layer.preserve_transparency {
             let below = &*canvas;
             iso.rows_mut().for_each(|(j, row)| {
@@ -1291,7 +1333,7 @@ impl<'a> Renderer<'a> {
             });
         }
         canvas.blend_from_at(&iso, x, y, layer.blend_mode, opacity, layer.id.0 as u32);
-        // A nonfinite matte can expand the isolation back to canvas size.
+        // A nonfinite matte can expand the isolation past the body.
         Region::Rect(color::PxRect { x0: x, y0: y, x1: x + iso.width, y1: y + iso.height })
     }
 
@@ -1317,17 +1359,11 @@ impl<'a> Renderer<'a> {
     /// Whole-canvas path for stencils, styled stacks and pre-rendered 3D mattes.
     fn apply_track_matte(&self, ctx: &EvalCtx, layer: &Layer, img: &mut Image, matte_img: Option<Image>) {
         let Some((m, kind)) = self.track_matte(ctx, layer) else { return };
-        let matte = matte_img.filter(|i| i.width == img.width && i.height == img.height).unwrap_or_else(|| {
-            let mut matte = Image::new(img.width, img.height);
-            if m.is_active_at(ctx.time)
-                && let Some(buf) = self.layer_buf(ctx, m)
-            {
-                let opacity = ctx.opacity(m) as f32;
-                self.place(ctx, m, &buf, &mut matte, BlendMode::Normal, opacity);
-            }
-            matte
-        });
-        img.data.par_iter_mut().zip(matte.data.par_iter()).for_each(|(p, q)| apply_matte_pixel(p, *q, kind));
+        let landing = match matte_img {
+            Some(image) if (image.width, image.height) == (img.width, img.height) => (image, 0, 0),
+            _ => self.matte_landing(ctx, m, (img.width, img.height)),
+        };
+        Self::apply_landed_matte(img, (0, 0), landing, kind);
     }
 
     /// Coverage alone, before the frame's effects, opacity and blend with the canvas.
@@ -1835,7 +1871,7 @@ impl Coverage {
             return whole;
         }
         // A fully masked stripe has no surviving pixel within its bounds.
-        let [l, t, r, b] = self.nonzero_bounds().unwrap_or([w, h, 0, 0]);
+        let [l, t, r, b] = self.bounds_by(|p| p[3] != 0.0).unwrap_or([w, h, 0, 0]);
         let mut kept = whole;
         if vertical {
             if self.x == 0 {
@@ -1888,8 +1924,7 @@ impl Coverage {
     }
 
     /// NaN is not empty, and even subnormal nonzero coverage matters.
-    fn nonzero_bounds(&self) -> Option<[u32; 4]> {
-        let covers = |p: &effectcraft_raster::Px| p[3] != 0.0;
+    fn bounds_by(&self, covers: impl Fn(&effectcraft_raster::Px) -> bool + Copy + Sync + Send) -> Option<[u32; 4]> {
         self.image
             .data
             .par_chunks(self.image.width.max(1) as usize)
@@ -1900,7 +1935,11 @@ impl Coverage {
 
     /// Drop clear margins only when the smaller image is worth a copy.
     fn trimmed(self) -> Self {
-        let Some([x0, y0, x1, y1]) = self.nonzero_bounds() else { return Self::placed(Image::new(0, 0), 0, 0) };
+        self.trimmed_by(|p| p[3] != 0.0)
+    }
+
+    fn trimmed_by(self, covers: impl Fn(&effectcraft_raster::Px) -> bool + Copy + Sync + Send) -> Self {
+        let Some([x0, y0, x1, y1]) = self.bounds_by(covers) else { return Self::placed(Image::new(0, 0), 0, 0) };
         let (w, h) = (x1 - x0, y1 - y0);
         let area = self.image.data.len();
         if w as usize * h as usize > area - area / 4 {
@@ -2102,14 +2141,18 @@ fn warp_stack(
     }
 }
 
-fn apply_matte_pixel(p: &mut [f32; 4], q: [f32; 4], kind: MatteKind) {
-    let k = match kind {
+fn matte_factor(q: [f32; 4], kind: MatteKind) -> f32 {
+    match kind {
         MatteKind::Alpha => q[3],
         MatteKind::AlphaInverted => 1.0 - q[3],
         MatteKind::Luma => effectcraft_color::luminance(q[0], q[1], q[2]),
         MatteKind::LumaInverted => 1.0 - effectcraft_color::luminance(q[0], q[1], q[2]),
     }
-    .clamp(0.0, 1.0);
+    .clamp(0.0, 1.0)
+}
+
+fn apply_matte_pixel(p: &mut [f32; 4], q: [f32; 4], kind: MatteKind) {
+    let k = matte_factor(q, kind);
     for c in p.iter_mut() {
         *c *= k;
     }
@@ -2139,14 +2182,18 @@ pub(super) fn matte_window(size: (u32, u32), area: color::PxRect, pl: &Placement
 
 /// A NaN matte factor turns even transparent black into NaNs. Check the matte's
 /// written region only if it extends beyond the isolated layer.
-fn matte_bounds_safe(matte: &Image, drawn: Option<[u32; 4]>, [x0, y0, x1, y1]: [u32; 4]) -> bool {
-    let [l, t, r, b] = drawn.unwrap_or([0, 0, matte.width, matte.height]);
+fn matte_bounds_safe(matte: &Image, [l, t, r, b]: [u32; 4], [x0, y0, x1, y1]: [u32; 4], kind: MatteKind) -> bool {
     if l >= r || t >= b || (l >= x0 && t >= y0 && r <= x1 && b <= y1) {
         return true;
     }
     (t..b).into_par_iter().all(|y| {
         let i = y as usize * matte.width as usize;
-        matte.data[i + l as usize..i + r as usize].iter().flatten().all(|c| c.is_finite())
+        let safe = |a: u32, b: u32| matte.data[i + a as usize..i + b as usize].iter().all(|&p| !matte_factor(p, kind).is_nan());
+        if (y0..y1).contains(&y) {
+            safe(l, x0.clamp(l, r)) && safe(x1.clamp(l, r), r)
+        } else {
+            safe(l, r)
+        }
     })
 }
 
@@ -2332,6 +2379,38 @@ fn narrow(footprint: Region, drawn: Option<[u32; 4]>) -> Region {
         Region::Rect(f) => {
             let q = color::PxRect { x0: r.x0.max(f.x0), y0: r.y0.max(f.y0), x1: r.x1.min(f.x1), y1: r.y1.min(f.y1) };
             if q.x0 >= q.x1 || q.y0 >= q.y1 { Region::Empty } else { Region::Rect(q) }
+        }
+    }
+}
+
+#[test]
+fn offset_matte_spans_match_transparent_exterior_sampling() {
+    let empty = Image::new(0, 0);
+    let mut provider = Image::filled(7, 5, [0.13, 0.35, 0.29, 0.43]);
+    provider.set(2, 1, [0.7, 0.24, 0.0, 0.0]);
+    provider.set(4, 3, [0.0, f32::NAN, 0.0, 0.8]);
+    let mut source = Image::filled(9, 7, [-0.5, -0.0, 0.2, 0.7]);
+    source.set(0, 0, [f32::INFINITY, -0.25, 0.0, f32::NAN]);
+    for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
+        for (mx, my, matte) in [
+            (0, 0, &provider),
+            (3, 4, &provider),
+            (6, 5, &provider),
+            (11, 0, &provider),
+            (0, 10, &provider),
+            (4, 4, &empty),
+        ] {
+            let mut actual = source.clone();
+            Renderer::apply_landed_matte(&mut actual, (2, 3), (matte.clone(), mx, my), kind);
+            for (i, (&p, &got)) in source.data.iter().zip(&actual.data).enumerate() {
+                let x = (i % 9) as i64 + 2 - i64::from(mx);
+                let y = (i / 9) as i64 + 3 - i64::from(my);
+                let mut expected = p;
+                apply_matte_pixel(&mut expected, matte.get(x, y), kind);
+                for (a, b) in got.into_iter().zip(expected) {
+                    assert!(a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()), "{kind:?}, matte at {mx},{my}, pixel {i}");
+                }
+            }
         }
     }
 }
