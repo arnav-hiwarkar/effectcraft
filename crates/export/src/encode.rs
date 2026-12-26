@@ -296,6 +296,20 @@ impl crate::pipeline::Picture for Pixels {
         rows::pack(input, rows, size)
     }
 
+    fn from_image(input: Input, img: &effectcraft_raster::Image, to: effectcraft_raster::Pack, size: (u32, u32)) -> Option<Self> {
+        let effectcraft_raster::Pack::Over(bg) = to else { return None };
+        if size != (img.width, img.height) {
+            return None;
+        }
+        // Match the undithered 8-bpc packed path even for a Main 10
+        // encoder. Deep renders and alpha must keep their own packing.
+        match input {
+            Input::Yuv420(mode) if !mode.dither => Some(Self::Yuv420(mode, mode.over_pairs(img, bg)?)),
+            Input::ByteSurface(layout) => Some(Self::ByteSurface(layout, layout.pack_over(img, bg, size.0, size.1)?)),
+            _ => None,
+        }
+    }
+
     fn patch_frame(self: &Arc<Self>, part: Vec<u8>, rect: PxRect, size: (u32, u32), k: u64, history: &mut Self::History) -> Option<Arc<Self>> {
         if !matches!(self.as_ref(), Pixels::Yuv420(..)) {
             *history = Self::History::default();

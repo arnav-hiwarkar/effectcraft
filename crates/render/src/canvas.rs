@@ -289,7 +289,13 @@ impl Canvas {
 
     /// The bytes of [`Canvas::finish`]. The image need not exist for them, if all layers of an 8 bpc
     /// comp only had to be placed.
-    pub fn pack(mut self, to: Pack) -> Vec<u8> {
+    pub fn pack(self, to: Pack) -> Vec<u8> {
+        self.pack_into(to, |_| None).unwrap_or_else(std::convert::identity)
+    }
+
+    /// Preserve the packed byte path, including any deferred draws. Only
+    /// offer an image where packing would already have finished one.
+    pub fn pack_into<T>(mut self, to: Pack, from_image: impl FnOnce(&Image) -> Option<T>) -> Result<T, Vec<u8>> {
         self.expand_window();
         let packed = self.waiting.iter().all(Warp::draws_bytes);
         if packed {
@@ -297,8 +303,11 @@ impl Canvas {
             self.draw_waiting(Some(to));
         }
         match self.px.take() {
-            Some(px) if packed => px.into_flattened(),
-            px => Canvas { px, ..self }.finish().packed(to),
+            Some(px) if packed => Err(px.into_flattened()),
+            px => {
+                let img = Canvas { px, ..self }.finish();
+                from_image(&img).ok_or_else(|| img.packed(to))
+            }
         }
     }
 
@@ -462,6 +471,21 @@ fn sparse_rows_reconstruct_flushed_and_shared_translucent_bases() {
             }
         }
     }
+}
+
+#[test]
+fn float_consumer_only_runs_for_an_image_the_packer_would_finish() {
+    let img = Image::filled(131, 3, [0.213, 0.09, 0.0, 0.47]);
+    let to = Pack::Over([0.1, 0.2, 0.3]);
+    let expected = img.packed(to);
+    let direct = Canvas::of(img.clone()).pack_into(to, |image| Some(image.clone()));
+    assert_eq!(direct, Ok(img.clone()));
+    let declined = Canvas::of(img).pack_into::<()>(to, |_| None);
+    assert_eq!(declined, Err(expected));
+    let px = Arc::new(vec![[21, 17, 59, 101]; 131 * 3]);
+    let bytes = Canvas::shared(131, 3, px.clone()).unwrap().pack(to);
+    let packed = Canvas::shared(131, 3, px).unwrap().pack_into(to, |_| Some(()));
+    assert_eq!(packed, Err(bytes));
 }
 
 #[test]

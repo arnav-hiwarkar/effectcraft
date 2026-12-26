@@ -425,6 +425,11 @@ pub(crate) trait Picture: Send + Sync + Sized {
         None
     }
 
+    /// A full output-space image that would otherwise be packed to RGBA8.
+    fn from_image(_input: Self::Packing, _img: &Image, _to: Pack, _size: (u32, u32)) -> Option<Self> {
+        None
+    }
+
     /// Apply a draw in frame order. Only movie planes can reuse an earlier patch.
     fn patch_frame(self: &Arc<Self>, part: Vec<u8>, rect: PxRect, (w, _): (u32, u32), _k: u64, _: &mut Self::History) -> Option<Arc<Self>> {
         self.patched(&part, rect, w).map(Arc::new)
@@ -1284,13 +1289,31 @@ impl<'a> Cx<'a> {
         Some(hit)
     }
 
-    /// Both live previews and freshly composited frames can supply row pairs
-    /// directly, with full packed bytes on refusal.
-    fn packed_with<T>(&self, r: &Renderer, t: Tick, to: Pack, consume: impl FnOnce(&effectcraft_render::ByteRows<'_>) -> Option<T>) -> Result<T, Vec<u8>> {
+    /// A preview can supply byte rows. A fresh draw can also finish in
+    /// floats, even if the optional byte row sink is disabled.
+    fn packed_with<T>(
+        &self,
+        r: &Renderer,
+        t: Tick,
+        to: Pack,
+        consume: impl FnOnce(&effectcraft_render::ByteRows<'_>) -> Option<T>,
+        from_image: impl FnOnce(&Image) -> Option<T>,
+    ) -> Result<T, Vec<u8>> {
         if let Some(hit) = self.preview(r, t) {
             return hit.packed_with(to, consume);
         }
-        r.comp_frame_cpu_packed_with(self.job.comp, t, to, consume)
+        r.comp_frame_cpu_packed_into(self.job.comp, t, to, consume, from_image)
+    }
+
+    fn packed_picture<T: Picture>(&self, r: &Renderer, t: Tick, to: Pack, input: T::Packing, size: (u32, u32)) -> Result<T, Vec<u8>> {
+        let rows = |rows: &effectcraft_render::ByteRows<'_>| {
+            if self.cpu_sink && matches!(to, Pack::Over(_)) && r.opts.backend == Backend::Cpu {
+                T::from_rows(input, rows, size)
+            } else {
+                None
+            }
+        };
+        self.packed_with(r, t, to, rows, |img| T::from_image(input, img, to, size))
     }
 
     fn packed_region(&self, r: &Renderer, t: Tick, rect: PxRect, to: Pack) -> Vec<u8> {
@@ -1509,9 +1532,7 @@ impl<'a> Cx<'a> {
             let size = (comp.width, comp.height);
             let draw = |k, _| {
                 let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
-                self.drawn_noting(k, renderer, |r| {
-                    self.packed_with(r, t, to, |rows| if self.cpu_sink { T::from_rows(input, rows, size) } else { None })
-                })
+                self.drawn_noting(k, renderer, |r| self.packed_picture::<T>(r, t, to, input, size))
             };
             let px = self.render_frames(vec![first], draw, |_, px| px.unwrap_or_else(|bytes| T::from_bytes(input, bytes, size))).pop()?;
             (Arc::new(px), self.kept.get().and_then(|kept| kept.files(first)))
@@ -1642,13 +1663,7 @@ impl<'a> Cx<'a> {
                             if let Some(view) = crop {
                                 return Err(self.packed_region(r, t, view.source, self.pack(comp, channels)));
                             }
-                            self.packed_with(r, t, self.pack(comp, channels), |rows| {
-                                if self.cpu_sink && channels == Channels::Rgb && on == crate::JobRenderer::Cpu {
-                                    T::from_rows(input, rows, (w, h))
-                                } else {
-                                    None
-                                }
-                            })
+                            self.packed_picture::<T>(r, t, self.pack(comp, channels), input, (w, h))
                         })
                     }
                     None => Err(self.pixels(&self.frame_on(comp, k, on), comp, channels, w, h)),
@@ -2644,15 +2659,20 @@ impl<'a> Cx<'a> {
     /// will patch the resulting planes. Return ordinary RGBA on refusal
     /// so the caller retains its usual conversion scheduling.
     fn reference_420(&self, renderer: &Renderer<'_>, comp: &Comp, t: Tick, to: Yuv420) -> Result<Frame420, Vec<u8>> {
-        self.packed_with(renderer, t, Pack::Over(comp.background), |rows| {
-            if !self.cpu_sink {
-                return None;
-            }
-            match Pixels::from_rows(Input::Yuv420(to), rows, (comp.width, comp.height))? {
-                Pixels::Yuv420(_, planes) => Some(planes),
-                _ => None,
-            }
-        })
+        let size = (comp.width, comp.height);
+        let input = Input::Yuv420(to);
+        let pack = Pack::Over(comp.background);
+        let planes = |pixels| match pixels {
+            Pixels::Yuv420(_, planes) => Some(planes),
+            _ => None,
+        };
+        self.packed_with(
+            renderer,
+            t,
+            pack,
+            |rows| if self.cpu_sink { Pixels::from_rows(input, rows, size).and_then(planes) } else { None },
+            |img| Pixels::from_image(input, img, pack, size).and_then(planes),
+        )
     }
 
     /// Native references keep the same packed CPU path as shared().
@@ -5561,6 +5581,67 @@ mod tests {
             let Pixels::ByteSurface(_, expected) = expected else { panic!("missing reference") };
             assert_eq!(*actual, expected);
         }
+    }
+
+    #[test]
+    fn logged_cpu_movie_consumes_output_space_floats_without_the_byte_sink() {
+        use effectcraft_project::ColorSpace;
+        use effectcraft_project::render_queue::RenderSettings;
+        use effectcraft_render::{NoFootage, disk_cache::DiskCache, passes::block_on};
+
+        let (mut project, id) = crate::cert::visibility_tests::panels(176.0, true);
+        project.settings.gpu_acceleration = true;
+        project.settings.working_space = Some(ColorSpace::Srgb);
+        project.settings.output_space = Some(ColorSpace::DisplayP3);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskCache::open(dir.path(), 1 << 20).unwrap();
+        let choice = Mutex::new(Some(Backend::Cpu));
+        let job = Job {
+            project: &project,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &OutputModule::for_format(OutputFormat::Hevc),
+            path: "out.mp4",
+            expr: None,
+            footage: &NoFootage,
+            accel: Some(&NoAccel),
+            nested_switches: true,
+            sink: None,
+            options: crate::JobOptions { strict_footage: true, renderer: Some(&choice), kept: Some(disk.as_ref()), ..Default::default() },
+        };
+        let mut cx = Cx::new(&job);
+        cx.cpu_sink = false;
+        cx.exact_holds = false;
+        cx.sparse_tiles = false;
+        let comp = cx.comp().unwrap();
+        let size = (comp.width, comp.height);
+        let r = cx.part_renderer(comp, size.0, size.1).unwrap();
+        let pack = Pack::Over(comp.background);
+        let rgba = r.comp_frame_cpu(id, Tick::ZERO).packed(pack);
+        for codes in [Codes420::Eight, Codes420::Ten] {
+            let mode = Yuv420::from(codes);
+            let input = Input::Yuv420(mode);
+            let expected = mode.convert(&rgba, size.0 as usize, size.1 as usize);
+            // Ok distinguishes the direct handoff from identical bytes
+            // obtained by materialising the intermediate RGBA frame.
+            assert_eq!(cx.reference_420(&r, comp, Tick::ZERO, mode), Ok(expected.clone()));
+            let Ok(Pixels::Yuv420(_, direct)) = cx.packed_picture::<Pixels>(&r, Tick::ZERO, pack, input, size) else { panic!("repacked floats") };
+            assert_eq!(direct, expected);
+            let held = Held { certify: false, ..Held::new() };
+            let frames = block_on(cx.movie_frames(comp, vec![0], &held, (Channels::Rgb, size.0, size.1), input));
+            let Pixels::Yuv420(_, actual) = frames[0].as_ref() else { panic!("missing planes") };
+            assert_eq!(*actual, expected);
+            assert!(cx.kept.get().unwrap().files(0).unwrap().is_complete());
+        }
+        for layout in [crate::encode::ByteSurface::Nv12, crate::encode::ByteSurface::P010Le] {
+            let input = Input::ByteSurface(layout);
+            let Ok(Pixels::ByteSurface(_, direct)) = cx.packed_picture::<Pixels>(&r, Tick::ZERO, pack, input, size) else { panic!("repacked surface") };
+            let Pixels::ByteSurface(_, expected) = input.of_rgba8(rgba.clone(), size.0, size.1) else { panic!("missing reference") };
+            assert_eq!(direct, expected);
+        }
+        let input = Input::Yuv420(Yuv420::default());
+        let Err(bytes) = cx.packed_picture::<Pixels>(&r, Tick::ZERO, Pack::Straight, input, size) else { panic!("discarded alpha") };
+        assert_eq!(bytes, r.comp_frame_cpu(id, Tick::ZERO).packed(Pack::Straight));
     }
 
     #[test]
