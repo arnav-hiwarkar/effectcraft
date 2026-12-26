@@ -18,7 +18,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use effectcraft_engine::project::render_queue::OutputFormat;
+use effectcraft_engine::project::render_queue::{EncoderProbe, OutputFormat};
 use effectcraft_engine::render_queue::LocalFuture;
 use effectcraft_engine::{ExportJob, ExportResult, Exporter};
 use effectcraft_export::{ExportError, HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo};
@@ -147,7 +147,13 @@ impl VideoAdapter {
             "aom-av1-rt10",
             "aom-av1-rt10-loop",
             "aom-av1-good6",
+            "aom-av1-rt8-screen",
+            "aom-av1-rt10-screen",
+            "aom-av1-rt10-auto",
+            "aom-av1-good6-screen",
             "kvazaar",
+            "kvazaar-screen",
+            "kvazaar-screen-loop",
             "kvazaar-intra",
             "kvazaar-holds",
             "kvazaar-b8",
@@ -160,7 +166,12 @@ impl VideoAdapter {
         ]
         .iter()
         .any(|n| n.eq_ignore_ascii_case(name));
-        known.then(|| Err("installed software encoders run on Linux only".into()))
+        (known || name.to_ascii_lowercase().starts_with("aom-av1-sr")).then(|| Err("installed software encoders run on Linux only".into()))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn accepts_odd_av1(&self) -> bool {
+        self.software.as_ref().and_then(software::Software::fixed_denom).is_some()
     }
 
     /// What the log calls it. `None` for the protocol example's helper, which has no name.
@@ -295,7 +306,7 @@ impl std::str::FromStr for VideoAdapter {
             VideoProvider::VideoToolbox
         } else {
             VideoProvider::advertised(api).ok_or(
-                "expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, svt-av1-grain8, aom-av1, aom-av1-luma-grain, aom-av1-rt10, aom-av1-rt10-loop, aom-av1-good6, kvazaar, kvazaar-intra, kvazaar-holds, kvazaar-b8, kvazaar-wpp or kvazaar-tiles for the video helper",
+                "expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, svt-av1-grain8, aom-av1, aom-av1-luma-grain, aom-av1-rt10, aom-av1-rt10-loop, aom-av1-good6, aom-av1-sr9..16, aom-av1-rt8-screen, aom-av1-rt10-screen, aom-av1-rt10-auto, aom-av1-good6-screen, kvazaar, kvazaar-screen, kvazaar-screen-loop, kvazaar-intra, kvazaar-holds, kvazaar-b8, kvazaar-wpp or kvazaar-tiles for the video helper",
             )?
         };
         if provider == VideoProvider::MediaFoundation {
@@ -315,7 +326,8 @@ pub struct VideoHelperEncoder {
     pub options: Options,
     /// Opt in to the VT helper experiment. The original bitrate remains the software fallback.
     pub vt_quality_permille: Option<u16>,
-    /// Allow complete cached software video after a pre-render open refusal.
+    /// Allow cached software video after a pre-render open refusal, including
+    /// independent HEVC and AV1 groups in constant-quality mode.
     pub fallback_history: bool,
     /// Shared across every startup attempt for this movie.
     pub start_timeout: Duration,
@@ -364,6 +376,11 @@ fn failure(e: VideoError) -> ExportError {
 }
 
 impl HardwareVideo for VideoHelperEncoder {
+    #[cfg(target_os = "linux")]
+    fn accepts_odd_av1(&self) -> bool {
+        self.adapters.iter().any(VideoAdapter::accepts_odd_av1)
+    }
+
     fn fallback_history(&self) -> bool {
         self.fallback_history
     }
@@ -378,8 +395,15 @@ impl HardwareVideo for VideoHelperEncoder {
         stop: Option<&'a AtomicBool>,
         one_picture: &dyn Fn(Duration) -> bool,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
-        self.open_scene(r, stop, nvenc::Scene::Unknown, one_picture)
+        self.open_scene(r, stop, nvenc::Scene::Unknown, false, one_picture)
     }
+}
+
+#[derive(Clone, Copy)]
+struct SceneHints {
+    nvenc: nvenc::Scene,
+    #[cfg(target_os = "linux")]
+    graphics: bool,
 }
 
 impl VideoHelperEncoder {
@@ -388,6 +412,7 @@ impl VideoHelperEncoder {
         r: &HardwareRequest,
         stop: Option<&'a AtomicBool>,
         scene: nvenc::Scene,
+        _graphics: bool,
         one_picture: &dyn Fn(Duration) -> bool,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         running(stop)?;
@@ -398,10 +423,21 @@ impl VideoHelperEncoder {
             return Err(HardwareRefusal::Declined("invalid video helper startup timeout".into()));
         };
         let mut declined = Vec::new();
-        let eligible = self.adapters.iter().filter(|a| self.vt_quality_permille.is_none() || a.takes_vt_quality());
+        let eligible = self.adapters.iter().filter(|a| {
+            #[cfg(target_os = "linux")]
+            if !r.width.is_multiple_of(2) || !r.height.is_multiple_of(2) {
+                return self.vt_quality_permille.is_none() && r.codec == HardwareCodec::Av1 && a.accepts_odd_av1();
+            }
+            self.vt_quality_permille.is_none() || a.takes_vt_quality()
+        });
         let mut left = eligible.clone().count() as u32;
         if left == 0 {
-            return Err(HardwareRefusal::Declined("VT quality requires a VideoToolbox helper".into()));
+            let why = if self.vt_quality_permille.is_some() {
+                "VT quality requires a VideoToolbox helper"
+            } else {
+                "no video helper accepts this picture geometry"
+            };
+            return Err(HardwareRefusal::Declined(why.into()));
         }
         for adapter in eligible {
             running(stop)?;
@@ -438,7 +474,12 @@ impl VideoHelperEncoder {
                 }
             }
             let earlier = if declined.is_empty() { String::new() } else { format!(", earlier attempts declined ({})", declined.join(", ")) };
-            let result = self.try_any(adapter, r, by, stop, &earlier, scene);
+            let hints = SceneHints {
+                nvenc: scene,
+                #[cfg(target_os = "linux")]
+                graphics: _graphics,
+            };
+            let result = self.try_any(adapter, r, by, stop, &earlier, hints);
             running(stop)?;
             match result {
                 Ok(job) => return Ok(job),
@@ -461,13 +502,13 @@ impl VideoHelperEncoder {
         by: Instant,
         stop: Option<&'a AtomicBool>,
         earlier: &str,
-        scene: nvenc::Scene,
+        hints: SceneHints,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         #[cfg(target_os = "linux")]
         if let Some(software) = &adapter.software {
-            return software.open(r, by, stop, earlier);
+            return software.open(r, by, stop, earlier, hints.graphics);
         }
-        let selection = if adapter.nvenc_auto { Some(scene.select(r)?) } else { None };
+        let selection = if adapter.nvenc_auto { Some(hints.nvenc.select(r)?) } else { None };
         let mut job = self.try_adapter(adapter, r, by, stop, selection)?;
         if let Some(trial) = adapter.intel {
             let receipt = job.opened.bridge.as_ref().and_then(|b| b.requested_intel.as_deref());
@@ -699,6 +740,7 @@ impl VideoHelperEncoder {
             if b1 != opened.b1_requested() {
                 return Err(HardwareRefusal::Declined("B1 evidence and requested session differ".into()));
             }
+            let mut checked_packets = cqp.map(|_| 3);
             let description = if let Some(provider) = adapter.provider {
                 if cqp.is_none()
                     && let Err(reason) = r.validate_configuration(&opened.codec_config, opened.reorder)
@@ -712,11 +754,13 @@ impl VideoHelperEncoder {
                             .take_b1_probe(provider.name(), &params, r.bit_depth, mode)
                             .ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent B1 VBR evidence".into()))?;
                         r.validate_b1_probe(&opened.codec_config, &samples).map_err(HardwareRefusal::Declined)?;
+                        checked_packets = Some(4);
                         "four signed probe timestamps and IDR/P/B/IDR headers checked"
                     } else {
                         if !opened.confirmed_mode(provider.name(), &params, r.bit_depth, mode, cqp) {
                             return Err(HardwareRefusal::Declined("missing or inconsistent live encoder mode receipt".into()));
                         }
+                        checked_packets = Some(3);
                         if provider == VideoProvider::Vaapi { "one probe input, three probe packets checked" } else { "three probe packets checked" }
                     };
                     format!("{} (device #{}, {mode} requested, {proof}, bytes may change)", provider.name(), index + 1)
@@ -731,6 +775,7 @@ impl VideoHelperEncoder {
                         opened.confirmed_probe(provider.name(), &params, r.bit_depth)
                     };
                     let (mode, packets) = evidence.ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent live probe".into()))?;
+                    checked_packets = Some(packets);
                     format!(
                         "{} (helper reported forced IDR, {packets} checked packets, device #{}), {profile} {}-bit {}x{} at {}/{}, {mode} request {} kbps, driver controls unverified",
                         provider.name(),
@@ -809,7 +854,8 @@ impl VideoHelperEncoder {
             } else {
                 (description, None)
             };
-            return Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality, guard: plan.map(intent::Plan::guard), hold, video });
+            let probe = checked_packets.map(|n| EncoderProbe { checked_packets: Some(n), delay_bound_frames: opened.delay });
+            return Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality, guard: plan.map(intent::Plan::guard), probe, hold, video });
         }
         Err(why)
     }
@@ -823,6 +869,7 @@ struct Job<'a> {
     bit_depth: u8,
     quality: Option<u8>,
     guard: Option<intent::Guard>,
+    probe: Option<EncoderProbe>,
     hold: Option<hold::Hold>,
     // Drop after the helper, including on failed open and cancellation.
     video: Option<vt::VideoPermit>,
@@ -833,6 +880,10 @@ fn packets(from: Vec<EncodedPacket>) -> Vec<HardwarePacket> {
 }
 
 impl HardwareJob for Job<'_> {
+    fn encoder_probe(&self) -> Option<EncoderProbe> {
+        self.probe
+    }
+
     fn prefers_early_submit(&self) -> bool {
         self.video.is_some()
     }
@@ -872,6 +923,9 @@ impl HardwareJob for Job<'_> {
     }
     fn accepts_surface(&self) -> bool {
         self.opened.surface
+    }
+    fn prefers_surface_reuse(&self) -> bool {
+        self.video.is_some() && self.opened.surface && self.helper.supports_surface_repeat(self.opened.job)
     }
     fn accepts_surface_changes(&self) -> bool {
         self.hold.is_none() && self.helper.supports_surface_patch(self.opened.job) && std::env::var("EFFECTCRAFT_AMF_QSV_PATCH").is_ok_and(|v| v == "1")
@@ -982,11 +1036,15 @@ impl Exporter for HardwareExporter {
         effectcraft_engine::render::passes::block_on(self.export_async(job, progress))
     }
     fn export_async<'a>(&'a self, job: &'a ExportJob<'a>, progress: &'a mut dyn FnMut(u64, u64) -> bool) -> LocalFuture<'a, Result<ExportResult, String>> {
-        if !self.hardware.adapters.iter().any(|adapter| adapter.nvenc_auto) {
+        #[cfg(target_os = "linux")]
+        let auto_screen = self.hardware.adapters.iter().any(|a| a.software.as_ref().is_some_and(|s| s.auto_screen));
+        #[cfg(not(target_os = "linux"))]
+        let auto_screen = false;
+        if !auto_screen && !self.hardware.adapters.iter().any(|adapter| adapter.nvenc_auto) {
             return self.files.export_with(job, None, Some(&self.hardware), progress);
         }
         Box::pin(async move {
-            let movie = nvenc::Movie::new(&self.hardware, job);
+            let movie = nvenc::Movie::new(&self.hardware, job, auto_screen);
             self.files.export_with(job, None, Some(&movie), progress).await
         })
     }

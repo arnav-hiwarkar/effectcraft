@@ -4,6 +4,10 @@
 //! outstanding host packets bound (but need not equal) the VT backlog.
 use serde::Deserialize;
 
+pub(super) fn auto_depth(bytes: u64) -> u64 {
+    (128_u64 << 20).checked_div(bytes).unwrap_or(0).saturating_sub(1).min(8)
+}
+
 #[derive(Default)]
 pub(super) struct Observed {
     replies: u64,
@@ -133,7 +137,7 @@ impl Observed {
             || (q.windows == 0 && (q.trial || q.sampled_mfps != 0 || q.baseline_mfps != 0))
             || (q.trial && q.target <= q.sampled_depth)
             || (!q.auto && (q.target != q.cap || q.windows != 0))
-            || (q.auto && (128_u64 << 20).checked_div(bytes).unwrap_or(0).saturating_sub(1).min(8) != q.cap)
+            || (q.auto && auto_depth(bytes) != q.cap)
         {
             return Err("inconsistent VT queue receipt");
         }

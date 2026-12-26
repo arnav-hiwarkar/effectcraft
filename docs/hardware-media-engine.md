@@ -48,12 +48,16 @@ before rendering can enable the existing software video cache. A provider that o
 successfully cannot read or populate it, even if the first frame fails locally before
 dispatch. Cancellation and uncertain writes never trigger cache replay.
 
-This applies to strict file exports with a configured disk cache, H.264 or bitrate-controlled
-HEVC or AV1. Even groups, staged timelines, deferred readbacks and per-frame logs stay out.
-A complete, matching built-in video history can skip rendering and encoding on a repeat.
-The host still handles audio, track setup and staged publication. A miss encodes the entire
-video in software. The receipt retains the refusal and reports a complete cache hit separately
-from encoder throughput. Warm and cold wall time remain unmeasured.
+This applies to strict file exports with a configured disk cache. Even groups, staged
+timelines, deferred readbacks and per-frame logs stay out. H.264 and bitrate-controlled
+HEVC or AV1 require a complete matching built-in video history. A miss encodes that
+whole video in software.
+
+Constant-quality HEVC and AV1 can also reuse independent groups. For example, an edit
+in the last group can leave the earlier groups intact. The ordinary software cache checks
+the encoder settings, sample description, frame keys and source records. The host still
+handles audio, track setup and staged publication. The receipt retains the refusal and
+distinguishes partial and complete cache hits. Warm and cold wall time remain unmeasured.
 
 ## Standalone fleet policy
 

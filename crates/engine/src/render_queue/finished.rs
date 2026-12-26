@@ -208,7 +208,7 @@ mod tests {
             blur: None,
         };
         block_on(run_work(work, &shared, &mut |_| {}));
-        let outcomes = shared.record_outputs(&lock(&shared.updates));
+        let outcomes = shared.record_outputs(&mut lock(&shared.updates), true);
         let first = &outcomes[0].1;
         assert_eq!(first[0].state, OutputState::Done);
         assert_eq!(first[1].state, OutputState::Failed("failed after draw".into()));
