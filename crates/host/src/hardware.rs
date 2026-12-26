@@ -131,6 +131,7 @@ impl VideoAdapter {
             "aom-av1-good6",
             "kvazaar",
             "kvazaar-intra",
+            "kvazaar-holds",
             "kvazaar-b8",
             "kvazaar-wpp",
             "kvazaar-tiles",
@@ -257,7 +258,7 @@ impl std::str::FromStr for VideoAdapter {
             VideoProvider::VideoToolbox
         } else {
             VideoProvider::advertised(api).ok_or(
-                "expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, svt-av1-grain8, svt-av1-scene-grain, aom-av1, aom-av1-luma-grain, aom-av1-rt10, aom-av1-rt10-loop, aom-av1-good6, kvazaar, kvazaar-intra, kvazaar-b8, kvazaar-wpp or kvazaar-tiles for the video helper",
+                "expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, svt-av1-grain8, svt-av1-scene-grain, aom-av1, aom-av1-luma-grain, aom-av1-rt10, aom-av1-rt10-loop, aom-av1-good6, kvazaar, kvazaar-intra, kvazaar-holds, kvazaar-b8, kvazaar-wpp or kvazaar-tiles for the video helper",
             )?
         };
         if provider == VideoProvider::MediaFoundation {
@@ -503,11 +504,19 @@ impl VideoHelperEncoder {
         if let Some(q) = self.vt_quality_permille {
             command.arg(format!("--vt-quality-permille={q}"));
         }
+        // This export only opens one profile. Older helpers can ignore
+        // the hint and run full capability discovery as before.
+        if adapter.provider == Some(VideoProvider::VideoToolbox) {
+            command.env("EFFECTCRAFT_VT_PROBE_PROFILE", profile);
+        }
         if (adapter.probe || adapter.intel.is_some() || adapter.mode.is_some())
             && let Some(provider) = adapter.provider
         {
             command.env("EFFECTCRAFT_HW_PROVIDER", provider.name().to_ascii_lowercase());
         }
+        let mut video = (adapter.provider == Some(VideoProvider::VideoToolbox) || self.vt_quality_permille.is_some())
+            .then(vt::VideoPermit::acquire)
+            .transpose()?;
         let mut helper = if adapter.provider.is_some() {
             VideoHelper::start_adapter(command, self.options, by, stop)
         } else {
@@ -534,6 +543,18 @@ impl VideoHelperEncoder {
             }
             if (adapter.provider.is_some() && adapter.provider != api) || (self.vt_quality_permille.is_some() && api != Some(VideoProvider::VideoToolbox)) {
                 continue;
+            }
+            // An unpinned helper identifies its engines only in hello.
+            if api == Some(VideoProvider::VideoToolbox) && video.is_none() {
+                match vt::VideoPermit::acquire() {
+                    Ok(permit) => video = Some(permit),
+                    Err(busy) => {
+                        why = busy;
+                        continue;
+                    }
+                }
+            } else if api != Some(VideoProvider::VideoToolbox) {
+                video = None;
             }
             let params = EncodeParams {
                 device: device.id,
@@ -649,7 +670,7 @@ impl VideoHelperEncoder {
             if Instant::now() >= by {
                 return Err(HardwareRefusal::Declined("the video helper did not open in time".into()));
             }
-            return Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality, guard: plan.map(intent::Plan::guard) });
+            return Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality, guard: plan.map(intent::Plan::guard), video });
         }
         Err(why)
     }
@@ -663,6 +684,8 @@ struct Job<'a> {
     bit_depth: u8,
     quality: Option<u8>,
     guard: Option<intent::Guard>,
+    // Drop after the helper, including on failed open and cancellation.
+    video: Option<vt::VideoPermit>,
 }
 
 fn packets(from: Vec<EncodedPacket>) -> Vec<HardwarePacket> {
@@ -670,11 +693,18 @@ fn packets(from: Vec<EncodedPacket>) -> Vec<HardwarePacket> {
 }
 
 impl HardwareJob for Job<'_> {
+    fn prefers_early_submit(&self) -> bool {
+        self.video.is_some()
+    }
+
     fn description(&self) -> String {
         match self.opened.nvenc_observation() {
             Some(observation) => format!("{}, {observation}, quality unverified", self.description),
             None => self.description.clone(),
         }
+    }
+    fn backpressure(&self) -> Option<&str> {
+        self.helper.backpressure(self.opened.job)
     }
     fn on_hardware(&self) -> bool {
         self.opened.hardware && self.opened.bridge.is_none()

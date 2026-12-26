@@ -229,7 +229,10 @@ fn prores_mov_roundtrip() {
     let om = OutputModule::for_format(OutputFormat::ProRes);
     let path = d.join("comp.mov");
     prores_stage(true, format_args!("native export"));
-    run(&p, cid, &NoFootage, &om, &path);
+    let report = run(&p, cid, &NoFootage, &om, &path);
+    let receipt = &report.timing.encoder;
+    assert!(receipt.contains("4:2:2, 10-bit colour, no alpha"), "{receipt}");
+    assert!(receipt.contains(&format!("{} sample headers checked", report.frames)), "{receipt}");
     decode_movie(&path, FRAMES, 0.03, true);
     ffmpeg_check(&path, 0.03, true);
     prores_stage(true, format_args!("ffprobe metadata"));
@@ -246,7 +249,10 @@ fn prores_4444_with_alpha() {
     let (p, cid) = project(None);
     let om = OutputModule { channels: Channels::Rgba, prores_profile: ProResProfile::Hq, ..OutputModule::for_format(OutputFormat::ProRes) };
     let path = d.join("alpha.mov");
-    run(&p, cid, &NoFootage, &om, &path);
+    let report = run(&p, cid, &NoFootage, &om, &path);
+    let receipt = &report.timing.encoder;
+    assert!(receipt.contains("4:4:4, 12-bit colour, 16-bit alpha coding"), "{receipt}");
+    assert!(receipt.contains(&format!("{} sample headers checked", report.frames)), "{receipt}");
     let f = effectcraft_media::probe(&path).expect("probe");
     let img = MediaPool::new().frame_at(&f, f.frame_rate.tick_of(7)).expect("decode");
     assert!(px(&img, 2, 2)[3] < 0.02, "corner transparent: {:?}", px(&img, 2, 2));
