@@ -4,6 +4,8 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
+use crate::lattice::{NodeId, Unit};
+
 use super::{DiskCache, Grid, Hash128, JobRenderer, MAX_FRAMES, Piece, ReadFiles, Stream};
 
 /// At most 2 MiB of optional addresses per candidate on 64-bit targets.
@@ -57,15 +59,7 @@ impl Fixed {
         if count == 0 || count > self.interval.min(MAX_FRAMES) {
             return None;
         }
-        let mut content = Hash128::default();
-        content.write(b"export/ordered-frame-closures/v1");
-        content.write_u64(count);
-        for leaf in leaves {
-            content.write(&leaf?.to_le_bytes());
-        }
-        let mut action = self.domain;
-        action.write(&content.finish().to_le_bytes());
-        Some(action.finish())
+        Some(NodeId::ordered(Unit::Gop, leaves)?.action(self.domain))
     }
 
     pub(super) fn memo(self, stream: &Stream) -> Option<Memo> {

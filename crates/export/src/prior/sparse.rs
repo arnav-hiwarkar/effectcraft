@@ -4,6 +4,7 @@
 use effectcraft_raster::yuv::{Codes420, Frame420, Planes, Yuv420, rgba_to_yuv420_pair};
 use effectcraft_render::color::PxRect;
 
+use crate::lattice::{Candidate, Price, cheapest};
 use crate::pipeline::patch;
 
 const WIDTH: u32 = 64;
@@ -73,7 +74,20 @@ impl Plan {
             dirty.push(t);
         }
         // The edge scan already handled a wholly identical stationary patch.
-        (!dirty.is_empty()).then_some(Self { dirty, dirty_px })
+        // Comparing the patches is a sunk cost. Dense conversion visits the whole
+        // band. Sparse conversion packs then converts each dirty pixel and pays
+        // a small dispatch allowance per rectangle. Both clone the same picture.
+        let dense = Price { work: area(band), scratch_bytes: u64::MAX, output_bits: 0, distortion: 0 };
+        let sparse = Price {
+            work: dirty_px * 2 + dirty.len() as u64 * 64,
+            scratch_bytes: u64::from(WIDTH * HEIGHT * 4),
+            ..dense
+        };
+        let patch = (!dirty.is_empty()).then_some(Self { dirty, dirty_px });
+        cheapest(dense, [
+            Candidate { certificate: Some(None), price: dense, confidence: 0 },
+            Candidate { certificate: patch.map(Some), price: sparse, confidence: 0 },
+        ])?
     }
 
     pub(super) fn apply(&self, to: Yuv420, old: &Frame420, rgba: &[u8], band: PxRect, w: u32) -> Option<Frame420> {
