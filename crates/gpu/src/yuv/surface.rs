@@ -206,6 +206,9 @@ impl crate::Gpu {
     ) -> Option<Pending420<'_, SurfaceLease>> {
         let g = &self.ctx;
         let size = self.surface_source(r, comp, t, bg, resize)?;
+        // An odd source may still resize to a legal even surface.
+        let (w, h) = resize.map_or(size, |r| r.size);
+        Layout::new(w, h, conversion(format).output(), &g.device.limits())?.movie().surface_bytes()?;
         let pipe = g.yuv_pipe()?;
         let pipeline = pipe.surface_pipeline(&g.device, resize)?;
         // Devices without primary mapping keep their GPU copy. Borrow the
@@ -215,7 +218,7 @@ impl crate::Gpu {
             if resize.is_some() {
                 return crate::walk::render(e, r, comp, t).map(Into::into);
             }
-            composite::render(e, pipe, r, comp, t, size, true)
+            composite::render(e, pipe, r, comp, t, size, composite::Output::Surface)
         })?;
         Some(Pending420::new(move || pending.lease(format)))
     }
