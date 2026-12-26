@@ -1,44 +1,77 @@
-name: Unit
+name: Unit tails
 on:
   push:
-    branches: ['10wh/unit*']
+    branches: ['10wh/unit-tails']
 permissions:
-  contents: write
-defaults:
-  run: { shell: 'bash -eo pipefail {0}' }
+  contents: read
 jobs:
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: tails-libs, ref: 10wh/tails, patch: tails, cmd: 'cd /tmp/lib && cargo test --no-fail-fast -p craft-video --features prores,h264,hevc,vp9,av1,threads' }
-          - { name: tails-lib-clippy, ref: 10wh/tails, patch: tails, cmd: 'cd /tmp/lib && cargo fmt -p craft-video --check && cargo clippy -p craft-video --features prores,h264,hevc,vp9,av1,threads --all-targets -- -D warnings' }
-          - { name: tails-wasm, ref: 10wh/tails, patch: tails, cmd: 'rustup target add wasm32-unknown-unknown && cargo check -p effectcraft-export --target wasm32-unknown-unknown' }
-          - { name: tails-export, ref: 10wh/tails, patch: tails, cmd: 'cargo test --no-fail-fast -p effectcraft-export' }
-          - { name: tails-raster, ref: 10wh/tails, patch: tails, cmd: 'cargo test --no-fail-fast -p effectcraft-raster -p effectcraft-render' }
-          - { name: tails-clippy, ref: 10wh/tails, patch: tails, cmd: 'cargo fmt --all --check && cargo clippy -p effectcraft-raster -p effectcraft-render -p effectcraft-export --all-targets -- -D warnings' }
+  tails:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    env: { CARGO_PROFILE_DEV_DEBUG: '0' }
+    timeout-minutes: 120
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      APP_SHA: b92fee183b3e8f503fb5aec609428c2db18f7b4d
+      LIB_SHA: a754ce614e68eaa6f767c8ede383085666f89264
+      PATCH_SHA256: 8bfc886c8c142f4b72cf1fa8ca875e03912817f3631ae17bf5c1ee14ff3602e3
+      LIB_TREE: 5af5119bd412b07cc1ba2473c517683e5117245b
     steps:
       - uses: actions/checkout@v4
-        with: { ref: '${{ matrix.ref }}', fetch-depth: 0 }
+        with:
+          path: driver
+          persist-credentials: false
+          sparse-checkout: bench
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.APP_SHA }}
+          path: app
+          persist-credentials: false
       - run: |
           sudo apt-get update -q
           sudo apt-get install -qy pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libasound2-dev ffmpeg
-      - uses: Swatinem/rust-cache@v2
-      - if: matrix.patch
+      - name: Verify inputs and resolved dependency
+        shell: bash
         run: |
-          git fetch -q origin ${{ github.sha }}
-          git show ${{ github.sha }}:patches/${{ matrix.patch }}.patch > /tmp/lib.patch
-          mkdir /tmp/lib && cd /tmp/lib && git init -q && git remote add origin https://github.com/storytold/craft-libs
-          git fetch -q --depth 1 origin a754ce614e68eaa6f767c8ede383085666f89264 && git checkout -q FETCH_HEAD && git apply /tmp/lib.patch
-          cd $GITHUB_WORKSPACE && git show ${{ github.sha }}:bench/patch_libs.py > /tmp/patch_libs.py
-          mkdir -p ~/.cargo && python3 /tmp/patch_libs.py /tmp/lib >> ~/.cargo/config.toml && cat ~/.cargo/config.toml
-      - run: (${{ matrix.cmd }}) 2>&1 | tee -a test.txt
-      - run: |
-          git fetch -q origin 10wh/unit && git show FETCH_HEAD:bench/publish.sh > publish.sh
-          bash publish.sh unit-${{ matrix.name }} test.txt
+          mkdir evidence
+          exec > >(tee evidence/inputs.txt) 2>&1
+          echo "driver $(git -C driver rev-parse HEAD)"
+          test "$(git -C driver rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "app $(git -C app rev-parse HEAD)"
+          test "$(git -C app rev-parse HEAD)" = "$APP_SHA"
+          sha256sum driver/bench/tails/* driver/bench/patch_libs.py app/Cargo.lock
+          patch="$GITHUB_WORKSPACE/app/patches/craft-libs-all.patch"
+          echo "$PATCH_SHA256  $patch" | sha256sum --check
+          sha256sum "$patch"
+          rustc -Vv
+          cargo -V
+          # Use the checkout Cargo obtains for the app's existing locked dependency.
+          (cd app && cargo tree --locked -p effectcraft-export --depth 1)
+          for src in "${CARGO_HOME:-$HOME/.cargo}"/git/checkouts/craft-libs-*/*; do
+            if [[ -e "$src/.git" && "$(git -C "$src" rev-parse HEAD)" == "$LIB_SHA" ]]; then
+              git -C "$src" worktree add --detach "$RUNNER_TEMP/lib" "$LIB_SHA"
+              break
+            fi
+          done
+          lib="$RUNNER_TEMP/lib"
+          echo "base $(git -C "$lib" rev-parse HEAD)"
+          test "$(git -C "$lib" rev-parse HEAD)" = "$LIB_SHA"
+          git -C "$lib" apply --index "$patch"
+          echo "patched tree $(git -C "$lib" write-tree)"
+          test "$(git -C "$lib" write-tree)" = "$LIB_TREE"
+          git -C "$lib" diff --cached --stat
+          # Parent config applies to the app only. The library has a separate workspace.
+          mkdir -p .cargo
+          python3 driver/bench/patch_libs.py "$lib" > .cargo/config.toml
+          (cd app && cargo tree -p effectcraft-export -i craft-video --depth 0) | tee evidence/video.txt
+          grep -F "($lib/crates/video)" evidence/video.txt
+          sha256sum app/Cargo.lock
+          cp app/Cargo.lock evidence/app-resolved.lock
+      - name: Check both workspaces and retain each exit status
+        shell: bash
+        run: bash driver/bench/tails/check.sh
+      - uses: actions/upload-artifact@v4
         if: always()
-        env: { GH_TOKEN: '${{ github.token }}' }
+        with:
+          name: tails-${{ env.APP_SHA }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
