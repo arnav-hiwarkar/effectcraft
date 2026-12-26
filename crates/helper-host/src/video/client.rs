@@ -184,6 +184,8 @@ pub struct BridgeReceipt {
     nvenc_trial: Option<probe::NvencTrial>,
     #[serde(default, deserialize_with = "super::wire::nvenc_object")]
     nvenc_cq_probe: Option<probe::CqEvidence>,
+    #[serde(default, deserialize_with = "super::wire::nvenc_object")]
+    nvenc_tail: Option<probe::NvencTail>,
     provider: String,
     profile: String,
     bit_depth: u8,
@@ -351,6 +353,7 @@ pub struct VideoHelper<'a> {
     last_pressure: Option<(u64, String)>,
     bridge: Option<BridgeReceipt>,
     nvenc_trial: Option<std::ffi::OsString>,
+    nvenc_tail: Option<String>,
     devices: Vec<Device>,
     version: String,
     opts: Options,
@@ -412,6 +415,7 @@ impl<'a> VideoHelper<'a> {
             return Err(VideoError::Request("no time left to start the video helper".into()));
         }
         let nvenc_trial = isolation::setting(&cmd, "EFFECTCRAFT_NVENC_TRIAL");
+        let nvenc_tail = cmd.get_args().find_map(|arg| arg.to_str()?.strip_prefix("--nvenc-tail=").map(str::to_owned));
         let conn = spawn(&mut cmd).map_err(VideoError::Request)?;
         let first = NEXT_JOB.load(std::sync::atomic::Ordering::Relaxed);
         let shared = Some(Shared { exchange, file });
@@ -427,6 +431,7 @@ impl<'a> VideoHelper<'a> {
             last_pressure: None,
             bridge: None,
             nvenc_trial,
+            nvenc_tail,
             devices: vec![],
             version: String::new(),
             opts,
@@ -608,7 +613,10 @@ impl<'a> VideoHelper<'a> {
         };
         let opened = Opened { job, surface, codec_config, delay, reorder, hardware, vt_quality_permille, bridge: self.bridge.take() };
         let requested = if nvenc { self.nvenc_trial.as_deref() } else { None };
-        if !opened.matches_nvenc_trial(requested, p, picture.bit_depth) || !opened.matches_nvenc_cq(nvenc_cq, p, picture.bit_depth) {
+        if !opened.matches_nvenc_trial(requested, p, picture.bit_depth)
+            || !opened.matches_nvenc_cq(nvenc_cq, p, picture.bit_depth)
+            || !opened.matches_nvenc_tail(self.nvenc_tail.as_deref(), p, picture.bit_depth)
+        {
             // A legacy bridge can ignore the setting or lack the new
             // contrast evidence. Refuse the job without blocking the device.
             self.stop(false);
