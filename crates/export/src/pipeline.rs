@@ -1240,11 +1240,11 @@ impl<'a> Cx<'a> {
         Some(hit)
     }
 
-    /// Keep packed draws in bytes. A preview has already been composited,
-    /// so it takes the ordinary complete-buffer branch of the row consumer.
+    /// Both live previews and freshly composited frames can supply row pairs
+    /// directly, with full packed bytes on refusal.
     fn packed_with<T>(&self, r: &Renderer, t: Tick, to: Pack, consume: impl FnOnce(&effectcraft_render::ByteRows<'_>) -> Option<T>) -> Result<T, Vec<u8>> {
         if let Some(hit) = self.preview(r, t) {
-            return Err(hit.packed(to));
+            return hit.packed_with(to, consume);
         }
         r.comp_frame_cpu_packed_with(self.job.comp, t, to, consume)
     }
@@ -2728,7 +2728,8 @@ impl<'a> Cx<'a> {
             let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
             return self.drawn_noting(k, &renderer, |r| {
                 if let Some(hit) = self.preview(r, t) {
-                    return Ok(Pixels::from_bytes(input, hit.packed(Pack::Over(comp.background)), size));
+                    let pixels = hit.packed_with(Pack::Over(comp.background), |rows| Pixels::from_rows(input, rows, size));
+                    return Ok(pixels.unwrap_or_else(|rgba| Pixels::from_bytes(input, rgba, size)));
                 }
                 r.comp_frame_cpu_over_with(self.job.comp, t, comp.background, |rows| Pixels::from_rows(input, rows, size))
             }).map_err(Sample::Full);

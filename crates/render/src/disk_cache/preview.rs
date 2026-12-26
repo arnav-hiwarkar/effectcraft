@@ -249,6 +249,13 @@ impl PreviewFrame {
         rgba
     }
 
+    /// Use the live image as the row source. On refusal, pack the same
+    /// picture once without re-rendering or changing its read record.
+    pub fn packed_with<T>(&self, to: Pack, consume: impl FnOnce(&crate::ByteRows<'_>) -> Option<T>) -> Result<T, Vec<u8>> {
+        let rows = crate::ByteRows::preview((self.width, self.height), self.pixels.as_ref().as_ref(), to);
+        rows.and_then(|rows| consume(&rows)).ok_or_else(|| self.packed(to))
+    }
+
     /// Extract just the requested damage rectangle. The rest of the frame
     /// stays in the viewer, including for an odd origin or odd row stride.
     pub fn packed_region(&self, rect: PxRect, to: Pack) -> Option<Vec<u8>> {
@@ -306,6 +313,8 @@ mod tests {
         assert_eq!(hit.expanded().data, image.data);
         for to in [Pack::Premultiplied, Pack::Straight, Pack::Over([0.2, 0.7, 0.9]), Pack::Alpha] {
             assert_eq!(hit.packed(to), image.packed(to));
+            let odd = hit.packed_with::<()>(to, |_| panic!("odd dimensions cannot supply complete row pairs"));
+            assert_eq!(odd.unwrap_err(), image.packed(to));
             let rect = PxRect { x0: 3, y0: 1, x1: 14, y1: 10 };
             assert_eq!(hit.packed_region(rect, to).unwrap(), image.crop(3, 1, 11, 9).packed(to));
             assert!(hit.packed_region(PxRect { x1: image.width + 1, ..rect }, to).is_none());
