@@ -32,6 +32,32 @@ progress exception, charged to the existing shared estimate. Without the
 flag and on WASM use ordinary admission. Keep the group clock, tail,
 replay boundaries, errors and cancellation with the existing callers.
 
+## Native integration
+
+The lead supplies the native `pub mod credits` declaration. Automatic
+admission and explicit `credits::try_acquire(stage, bytes)` or
+`credits::try_acquire_set(&[(stage, bytes), ...])` share one process pool.
+The flag controls automatic admission only. Explicit requests always
+enforce the pool even when the automatic path is off. Reserve **additional**
+storage only. Never require a second grant to drain an admitted window.
+
+The aggregate starts at `CACHE_BUDGET` (512 MiB). The session accountant
+and, for windows, the existing free-memory estimate can reduce it.
+`set_limit` and `set_stage_limit` change future admission. Stages initially
+share all available bytes. `Permit::shrink_to` returns storage already freed.
+`receipt()` counts attempts across jobs. Its `limit` is the configured
+pool ceiling. Stage minima sample remaining room on successful grants.
+Refusal counts include attempts at larger batches before a smaller grant.
+Contention and whole-window fallback have separate counters.
+
+The window splits the float estimate between source and composition,
+prices conversion, encoder input and pending output at four channels
+rounded up to whole bytes per sample, and allows one extra delayed input
+and packet for H.264, HEVC and AV1 in MP4. WebM reserves the whole group's
+packet estimate. Movies allow one write buffer, sequences one per frame.
+These are deliberately conservative estimates of ordinary buffers. The
+extra picture is only an allowance for delay. Provider queues may be deeper.
+
 ## Limits and later rejection criteria
 
 Receipts describe reservations. They cannot prove an RSS bound. Packet

@@ -4,7 +4,12 @@
 use std::sync::{Mutex, PoisonError};
 
 use effectcraft_project::Comp;
-use effectcraft_project::render_queue::{FieldRender, OutputFormat, OutputModule, RenderSettings};
+#[cfg(any(test, not(target_arch = "wasm32")))]
+use effectcraft_project::render_queue::OutputFormat;
+use effectcraft_project::render_queue::{FieldRender, OutputModule, RenderSettings};
+
+#[cfg(not(target_arch = "wasm32"))]
+use crate::credits::{self, Permit, Pool, Stage};
 
 /// Reserve before spawning work. Never wait for another job: a progress
 /// callback or a nested Rayon task can run one.
@@ -16,6 +21,8 @@ pub(crate) struct Window<'a> {
     bytes: u128,
     pub frames: u64,
     group: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    permit: Option<Permit>,
 }
 
 impl Window<'_> {
@@ -38,6 +45,36 @@ impl Window<'_> {
     pub fn ends_group(&self, end: u64, total: u64) -> bool {
         end == total || end.is_multiple_of(self.group)
     }
+
+    /// The legacy reservation already limits concurrent jobs. Only narrow
+    /// it here, releasing its surplus before dispatch. Never change the
+    /// original group clock or retry a size that has already been declined.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn with_credits(mut self, pool: &'static Pool, cost: &FrameCost<'_>, limit: usize) -> Self {
+        let mut frames = self.frames;
+        loop {
+            if let Some(request) = cost.request(frames, self.group)
+                && let Some(permit) = pool.acquire(&request, limit)
+            {
+                self.permit = Some(permit);
+                break;
+            }
+            if frames == 1 {
+                // No full vector fits. Keep the soft one-frame exception
+                // charged to RESERVED, never report it as a credit grant.
+                pool.fallback();
+                break;
+            }
+            frames = batch_size(self.group, frames - 1, cost.output.format.is_movie());
+        }
+        if frames < self.frames {
+            let bytes = self.bytes / u128::from(self.frames) * u128::from(frames);
+            *self.reserved.lock().unwrap_or_else(PoisonError::into_inner) -= self.bytes - bytes;
+            self.bytes = bytes;
+            self.frames = frames;
+        }
+        self
+    }
 }
 
 impl Drop for Window<'_> {
@@ -52,18 +89,72 @@ fn reserve(reserved: &Mutex<u128>, limit: u64, frame: u64, requested: u64, movie
     // One frame must make progress even if it alone exceeds the estimate.
     // Charge that frame too until the job ends.
     let frames = (room / u128::from(frame.max(1))).min(u128::from(requested)).max(1) as u64;
-    // A movie must stop at every mux boundary. Use the smallest reservation
-    // that still gets there in the same number of batches (e.g. 2+2, not 3+1).
-    let frames = if movie && frames < requested { requested.div_ceil(requested.div_ceil(frames)) } else { frames };
+    let frames = batch_size(requested, frames, movie);
     let bytes = u128::from(frames) * u128::from(frame);
     *used += bytes;
-    Window { reserved, bytes, frames, group: requested }
+    Window {
+        reserved,
+        bytes,
+        frames,
+        group: requested,
+        #[cfg(not(target_arch = "wasm32"))]
+        permit: None,
+    }
+}
+
+// A movie must stop at every mux boundary. Use the smallest reservation
+// that still gets there in the same number of batches (e.g. 2+2, not 3+1).
+fn batch_size(requested: u64, frames: u64, movie: bool) -> u64 {
+    if movie && frames < requested { requested.div_ceil(requested.div_ceil(frames)) } else { frames }
+}
+
+struct FrameCost<'a> {
+    decode: u64,
+    composite: u64,
+    rgba: u64,
+    output: &'a OutputModule,
+}
+
+impl FrameCost<'_> {
+    // Conversion plus the previous batch and its pending packets for
+    // movies that render ahead. Preserve the legacy saturating estimate.
+    fn legacy(&self) -> u64 {
+        self.decode.saturating_add(self.composite).saturating_add(self.rgba.saturating_mul(if self.output.format.is_movie() { 3 } else { 1 }))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn request(&self, frames: u64, group: u64) -> Option<[(Stage, usize); 6]> {
+        let bytes = |n: u64, size: u64| usize::try_from(n.checked_mul(size)?).ok();
+        // Price a full-resolution four-channel fallback at the storage
+        // precision. A packed or subsampled fast path may need less.
+        let picture = self.rgba.checked_mul(u64::from(self.output.output_bits().div_ceil(8)))?;
+        // The input being encoded overlaps conversion of the next batch.
+        // Include a delayed input and its flush packet even at width one.
+        // This is headroom, not a bound on codec or provider internals.
+        let delay = u64::from(matches!(self.output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1));
+        let inputs = frames.checked_add(delay)?;
+        let (packets, writes) = match self.output.format {
+            // Both WebM writers retain packets up to the original boundary.
+            OutputFormat::WebM => (group, 1),
+            format if format.is_movie() => (inputs, 1),
+            // Sequence jobs can write every prepared frame in parallel.
+            _ => (0, frames),
+        };
+        Some([
+            (Stage::Decode, bytes(frames, self.decode)?),
+            (Stage::Composite, bytes(frames, self.composite)?),
+            (Stage::Convert, bytes(frames, picture)?),
+            (Stage::Encode, bytes(inputs, picture)?),
+            (Stage::Mux, bytes(packets, picture)?),
+            (Stage::Write, bytes(writes, picture)?),
+        ])
+    }
 }
 
 /// Estimate full-frame buffers, not the content-dependent cost of effects,
 /// decoders or codec internals. Allow for full float readback even on the
 /// packed H.264 path: any frame can fall back.
-fn frame_bytes(comp: &Comp, settings: &RenderSettings, output: &OutputModule) -> u64 {
+fn frame_cost<'a>(comp: &Comp, settings: &RenderSettings, output: &'a OutputModule) -> FrameCost<'a> {
     let (w, h) = settings.output_size(comp);
     let scale = settings.effective_scale(comp);
     let (t, l, b, r) = output.crop.edges(w, h, scale);
@@ -84,18 +175,17 @@ fn frame_bytes(comp: &Comp, settings: &RenderSettings, output: &OutputModule) ->
         source.max(crop).max(resized).saturating_mul(2)
     };
     let surfaces = if settings.field_render == FieldRender::Off { surfaces } else { surfaces.max(source.saturating_mul(3)) };
-    // RGBA conversion, plus the previous batch and its pending packets in
-    // MP4/MOV and WebM, which render the next batch while the current one encodes. Use the
-    // larger footprint across codec rounding.
-    let overlap = matches!(
-        output.format,
-        OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::ProRes | OutputFormat::Uncompressed | OutputFormat::WebM
-    );
-    surfaces.saturating_mul(16).saturating_add(coded.max(resized).saturating_mul(if overlap { 12 } else { 4 }))
+    FrameCost {
+        decode: source.saturating_mul(16),
+        composite: surfaces.saturating_sub(source).saturating_mul(16),
+        rgba: coded.max(resized).saturating_mul(4),
+        output,
+    }
 }
 
 pub(crate) fn admit(job: &crate::Cx<'_>, comp: &Comp, total: u64) -> Window<'static> {
-    let frame = frame_bytes(comp, job.settings, job.output);
+    let cost = frame_cost(comp, job.settings, job.output);
+    let frame = cost.legacy();
     let requested = rayon::current_num_threads().clamp(2, 16) as u64;
     let requested = requested.min(total).max(1);
     // A system query can start a subprocess. A single frame must run anyway.
@@ -105,6 +195,16 @@ pub(crate) fn admit(job: &crate::Cx<'_>, comp: &Comp, total: u64) -> Window<'sta
     let budget = effectcraft_render::memory::Accountant::global().budget() as u64;
     let limit = free.map_or(crate::CACHE_BUDGET as u64, |n| n / 2).min(budget);
     let window = reserve(&RESERVED, limit, frame, requested, job.output.format.is_movie());
+    #[cfg(not(target_arch = "wasm32"))]
+    let window = if credits::enabled() {
+        let window = window.with_credits(&credits::SHARED, &cost, limit as usize);
+        if window.permit.is_none() {
+            log::info!(target: "effectcraft_export", "{}: stage credits declined, using the legacy one-frame reservation", job.options.label);
+        }
+        window
+    } else {
+        window
+    };
     if window.limited() {
         log::info!(target: "effectcraft_export", "{}: {} of {requested} frames per batch ({frame} estimated bytes/frame, {limit} shared bytes)", job.options.label, window.frames);
     }
@@ -115,6 +215,54 @@ pub(crate) fn admit(job: &crate::Cx<'_>, comp: &Comp, total: u64) -> Window<'sta
 mod tests {
     use super::*;
     use effectcraft_time::{FrameRate, Tick};
+
+    fn frame_bytes(comp: &Comp, settings: &RenderSettings, output: &OutputModule) -> u64 {
+        frame_cost(comp, settings, output).legacy()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn smaller_render_windows_still_fund_the_whole_cluster_through_drain() {
+        static POOL: Pool = Pool::new(usize::MAX);
+        let used = Mutex::new(0);
+        let comp = Comp::new(320, 180, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let output = OutputModule::for_format(OutputFormat::WebM);
+        let cost = frame_cost(&comp, &RenderSettings::default(), &output);
+        let group = 5;
+        let limit = cost.request(2, group).unwrap().iter().map(|(_, n)| n).sum();
+        let window = reserve(&used, u64::MAX, cost.legacy(), group, true).with_credits(&POOL, &cost, limit);
+        assert!(window.frames > 1 && window.frames < group);
+        assert_eq!(*used.lock().unwrap(), u128::from(cost.legacy()) * u128::from(window.frames));
+        let grant = window.permit.as_ref().unwrap();
+        assert!(grant.bytes(Stage::Mux) > grant.bytes(Stage::Convert));
+        assert_eq!(window.movie_end(group - 1, group + 1), group);
+        assert_eq!(window.next_end(0, group + 1), Some(group));
+        assert!(window.ends_group(group, group + 1));
+        assert!(window.ends_group(group + 1, group + 1));
+        assert!(POOL.acquire(&[(Stage::Write, 1)], limit).is_none());
+        drop(window);
+        assert_eq!(used.into_inner().unwrap(), 0);
+        assert_eq!(POOL.receipt().live, 0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn declined_progress_window_keeps_one_legacy_frame_without_claiming_a_grant() {
+        static POOL: Pool = Pool::new(0);
+        let used = Mutex::new(0);
+        let comp = Comp::new(320, 180, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let output = OutputModule::for_format(OutputFormat::H264);
+        let cost = frame_cost(&comp, &RenderSettings::default(), &output);
+        let window = reserve(&used, u64::MAX, cost.legacy(), 4, true).with_credits(&POOL, &cost, usize::MAX);
+        assert_eq!(window.frames, 1);
+        assert!(window.permit.is_none());
+        assert_eq!(*used.lock().unwrap(), u128::from(cost.legacy()));
+        assert!(!window.ends_group(window.frames, 10));
+        let receipt = POOL.receipt();
+        assert!(receipt.fallbacks > 0 && receipt.grants == 0);
+        drop(window);
+        assert_eq!(used.into_inner().unwrap(), 0);
+    }
 
     #[test]
     fn simultaneous_jobs_share_bytes_and_return_them_on_drop() {
