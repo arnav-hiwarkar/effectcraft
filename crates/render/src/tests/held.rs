@@ -293,6 +293,80 @@ fn frames_that_may_be_out_of_date_are_not_patched() {
     assert_eq!(damage(false), Damage::Whole);
 }
 
+/// An opaque, hidden matte forces the ordinary coverage renderer while
+/// leaving the grade unchanged. Repair its unmasked twin in packed bytes.
+#[test]
+fn adjustment_repairs_match_drawn_coverage_on_moves_grade_changes_and_cuts() {
+    use effectcraft_color::BlendMode;
+    use effectcraft_project::{BitDepth, MatteKind, TrackMatte};
+
+    let at = |k| FrameRate::FPS_30.tick_of(k);
+    for mode in [BlendMode::Normal, BlendMode::Screen] {
+        let (mut p, cid, mut comp) = setup();
+        p.settings.bit_depth = BitDepth::Bpc8;
+        let base = solid(&mut p, &comp, [0.27, 0.51, 0.76], 200, 100);
+        let mut grade = solid(&mut p, &comp, [1.0; 3], 25, 17);
+        grade.switches.adjustment = true;
+        grade.blend_mode = mode;
+        grade.out_point = at(3);
+        grade.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(67.0);
+        // Starts nine pixels off the left edge. The second pose has an
+        // odd left edge. Only the grade changes between frames 1 and 2.
+        let pos = |k, x| Keyframe::new(at(k), Value::Vec3([x, 50.5, 0.0]));
+        grade.props.prop_mut("transform/position").unwrap().keys = vec![pos(0, 3.5), pos(1, 45.5)];
+        add_effect_200(&mut p, &mut grade, "ec.color.brightnesscontrast", &[]);
+        let brightness = |k, v| Keyframe::new(at(k), Value::Scalar(v));
+        grade.props.prop_mut("effects/#1/brightness").unwrap().keys = vec![brightness(1, 35.0), brightness(2, -25.0)];
+        comp.layers.extend([grade, base]);
+        *p.comp_mut(cid).unwrap() = comp.clone();
+        let mut reference = p.clone();
+        let mut matte = solid(&mut reference, &comp, [1.0; 3], 200, 100);
+        matte.switches.video = false;
+        let layers = &mut reference.comp_mut(cid).unwrap().layers;
+        layers[0].track_matte = Some(TrackMatte { layer: matte.id, kind: MatteKind::Alpha });
+        layers.push(matte);
+        let full = Renderer::new(&reference, &NoFootage, RenderOpts::default());
+        let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        let rects = DrawnRects::default();
+        let pack = Pack::Over([0.1, 0.2, 0.3]);
+        let mut last = r.comp_frame_cpu_packed(cid, at(0), pack);
+        assert_eq!(last, full.comp_frame_cpu_packed(cid, at(0), pack));
+        for [a, b] in [[0, 1], [1, 2], [2, 3], [3, 0]] {
+            let expected = full.comp_frame_cpu_packed(cid, at(b), pack);
+            assert!(last != expected, "stationary fixture at {a} to {b}");
+            let Damage::Rect(c) = r.damage(cid, at(a), at(b), &rects) else { panic!("whole frame for {mode:?} at {a} to {b}") };
+            assert!((c.x1 - c.x0) * (c.y1 - c.y0) < comp.width * comp.height / 4);
+            assert!([c.x0, c.y0, c.x1, c.y1].iter().all(|edge| edge.is_multiple_of(2)));
+            let part = r.comp_region_packed(cid, at(b), c, pack);
+            for (y, row) in part.chunks_exact(4 * (c.x1 - c.x0) as usize).enumerate() {
+                let i = ((c.y0 as usize + y) * comp.width as usize + c.x0 as usize) * 4;
+                last[i..i + row.len()].copy_from_slice(row);
+            }
+            assert!(last == expected, "stale grade for {mode:?} at {a} to {b}");
+        }
+    }
+}
+
+#[test]
+fn a_fractional_or_spatial_adjustment_keeps_the_conservative_damage_path() {
+    for spatial in [false, true] {
+        let (mut p, cid) = scene(|p, comp, layer| {
+            layer.switches.adjustment = true;
+            if spatial {
+                add_effect_200(p, layer, "ec.blur.gaussian", &[("blurriness", Value::Scalar(5.0))]);
+            } else {
+                add_effect_200(p, layer, "ec.channel.invert", &[]);
+                position(layer, &[(Tick::ZERO, 30.25), (FrameRate::FPS_30.tick_of(1), 60.0)]);
+            }
+            let base = solid(p, comp, [0.1, 0.4, 0.7], 200, 100);
+            comp.layers.push(base);
+        });
+        p.settings.bit_depth = effectcraft_project::BitDepth::Bpc8;
+        let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        assert_eq!(r.damage(cid, Tick::ZERO, FrameRate::FPS_30.tick_of(1), &DrawnRects::default()), Damage::Whole);
+    }
+}
+
 /// Equal frame-centre positions hide a distant shutter sample. Damage
 /// must erase that sample too, including on a backwards seek across a trim.
 #[test]
