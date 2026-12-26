@@ -232,7 +232,7 @@ index 0000000000..0f1b439e4f
 +    }
 +}
 diff --git a/crates/video/src/av1/encode/decide.rs b/crates/video/src/av1/encode/decide.rs
-index 7c04365385..e92fe58f90 100644
+index 7c04365385..c12f25d0c2 100644
 --- a/crates/video/src/av1/encode/decide.rs
 +++ b/crates/video/src/av1/encode/decide.rs
 @@ -3,13 +3,15 @@
@@ -280,7 +280,7 @@ index 7c04365385..e92fe58f90 100644
 +#[cfg(feature = "threads")]
 +pub(crate) struct LastLine {
 +    planes: [Vec<u16>; 3],
-+    mvs: Vec<[i32; 2]>,
++    mvs: Vec<[i32; 3]>,
  }
  
  pub(crate) struct Decider<'a> {
