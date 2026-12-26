@@ -340,6 +340,19 @@ mod tests {
     }
 
     #[test]
+    fn an_mp4_run_does_not_skip_a_webm_or_a_segment() {
+        let mut outputs = [delivery(1, "a.mp4"), delivery(2, "b.mp4"), delivery(3, "c.webm"), delivery(4, "d.mp4")];
+        for index in [0, 1, 3] {
+            outputs[index].item.output.format = OutputFormat::Av1;
+        }
+        outputs[2].item.output.webm_codec = WebmVideoCodec::Av1;
+        assert_eq!(companions(&outputs).len(), 1);
+        outputs[2].module = outputs[1].module;
+        outputs[2].segment = 2;
+        assert!(companions(&outputs).is_empty());
+    }
+
+    #[test]
     fn soundtrack_changes_preserve_only_the_video_opportunity() {
         let mut pair = [delivery(1, "silent.webm"), delivery(2, "speech.webm")];
         let sound = &mut pair[1].item.output;
