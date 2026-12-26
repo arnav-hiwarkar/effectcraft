@@ -65,13 +65,17 @@ fn rotated_odd_crop_agrees_with_full_canvas_before_and_after_packing() {
         let comp = clipped.comp().unwrap();
         let (w, h) = output.output_size(comp, &settings);
         let expected = full.frame(full.comp().unwrap(), 3);
-        let Sample::Output(actual) = block_on(clipped.render_sample(comp, 3, crate::JobRenderer::Cpu)) else { panic!("crop declined") };
+        let sample = block_on(clipped.render_sample(comp, 3, crate::JobRenderer::Cpu));
+        let Sample::Cropped { img, visible } = &sample else { panic!("crop declined") };
+        assert_eq!(*visible, (expected.width, expected.height));
+        let source = full.ladder_source(full.comp().unwrap(), 3).unwrap();
+        assert!(img == &source, "the plane writer needs the original crop before resizing");
+        let actual = sample.finish(&clipped);
         assert!(expected.data.iter().any(|p| p[3] > 0.0 && p[3] < 1.0));
         assert!(actual == expected, "{depth:?} {field_render:?} {resize:?}");
         let (input, bits) = if depth == BitDepth::Bpc8 { (Input::Yuv420(Yuv420::default()), 8) } else { (Input::Main10 { share_with_gop: false }, 10) };
         // A ladder must share the original crop, even when its leader
         // resizes to a different aspect ratio before encoding.
-        let source = full.ladder_source(full.comp().unwrap(), 3).unwrap();
         let shared = clipped.ladder_source(comp, 3).unwrap();
         assert!(shared == source, "ladder crop changed with clipping");
         assert!(clipped.resize_cropped(shared, expected.width, expected.height) == expected);
@@ -128,7 +132,8 @@ fn signed_deep_crop_weaves_source_rows_before_padding_and_packing() {
         assert!(shared.data.iter().any(|p| p[3] > 0.0 && p[3] < 1.0));
         let (w, h) = output.frame_size(comp.width, comp.height, 1.0);
         let expected = full.resize_cropped(reference, w, h);
-        let Sample::Output(actual) = block_on(clipped.render_sample(comp, 3, crate::JobRenderer::Cpu)) else { panic!("declined {edges:?}") };
+        let Sample::Cropped { img: actual, visible } = block_on(clipped.render_sample(comp, 3, crate::JobRenderer::Cpu)) else { panic!("declined {edges:?}") };
+        assert_eq!(visible, (actual.width, actual.height));
         assert_eq!((actual.width, actual.height), (w, h));
         for (a, b) in actual.data.iter().zip(&expected.data) {
             assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "{depth:?} {field_render:?} {edges:?}");
