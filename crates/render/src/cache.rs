@@ -38,6 +38,7 @@ mod dependencies;
 #[cfg(not(target_arch = "wasm32"))]
 mod finished;
 mod held;
+mod matte;
 mod nested;
 
 pub use across::FrameKeys;
@@ -86,6 +87,8 @@ struct Entry {
 
 struct Inner {
     map: HashMap<u64, Entry>,
+    // Job-only coverage has no persistent layer key. Its bytes still count against this cache.
+    mattes: Vec<matte::Prepared>,
     /// The keys by last use (`Entry::last_use`, unique: the clock moves on every use), oldest
     /// first: the memory accountant asks for the oldest often, so it is not looked for.
     order: std::collections::BTreeMap<u64, u64>,
@@ -153,10 +156,14 @@ impl Inner {
         })
     }
 
-    /// The least recently used entry nobody else holds (a render using its buffer): what the
-    /// memory accountant may drop to free memory now.
-    fn oldest_free_key(&self) -> Option<u64> {
-        self.order.values().copied().find(|k| self.map.get(k).is_some_and(|e| Arc::strong_count(&e.buf) == 1))
+    /// Compare only entries whose removal would free their pixels now.
+    fn oldest_free(&self) -> Option<(Victim, crate::memory::Candidate)> {
+        let layer = self.order.values().find_map(|key| {
+            let e = self.map.get(key)?;
+            (Arc::strong_count(&e.buf) == 1).then(|| (Victim::Layer(*key), crate::memory::Candidate::new(e.used, e.bytes, e.cost_us)))
+        });
+        let mattes = self.mattes.iter().enumerate().filter_map(|(i, m)| Some((Victim::Matte(i), m.candidate()?)));
+        layer.into_iter().chain(mattes).min_by_key(|(_, c)| c.used)
     }
 
     /// Mark the entry under `key` as used at `now` (the clock), for `order` and the accountant.
@@ -255,6 +262,7 @@ impl LayerCache {
             finished: Mutex::new(None),
             inner: Mutex::new(Inner {
                 map: HashMap::new(),
+                mattes: Vec::new(),
                 order: Default::default(),
                 bytes: 0,
                 budget,
@@ -396,6 +404,7 @@ impl LayerCache {
     /// Queue run keeps its cache for the next output).
     pub fn forget_job(&self) {
         if let Ok(mut g) = self.inner.lock() {
+            g.forget_mattes();
             let keys: Vec<u64> = g.map.iter().filter(|(_, e)| e.files.is_unkeyed()).map(|(k, _)| *k).collect();
             for key in keys {
                 g.take(key);
@@ -675,8 +684,9 @@ impl LayerCache {
     /// Change the memory budget (evicts least-recently used entries when shrinking).
     pub fn set_budget(&self, budget: usize) {
         let Ok(mut g) = self.inner.lock() else { return };
-        #[cfg(not(target_arch = "wasm32"))]
         if budget < g.budget {
+            g.forget_mattes();
+            #[cfg(not(target_arch = "wasm32"))]
             self.discard_queue_blur();
         }
         g.budget = budget;
@@ -688,6 +698,7 @@ impl LayerCache {
             #[cfg(not(target_arch = "wasm32"))]
             self.discard_queue_blur();
             g.map.clear();
+            g.mattes.clear();
             g.order.clear();
             g.evicted.clear();
             g.scan_until = 0;
@@ -697,7 +708,7 @@ impl LayerCache {
     }
 
     pub fn stats(&self) -> CacheStats {
-        self.inner.lock().map(|g| CacheStats { entries: g.map.len(), bytes: g.bytes, hits: g.hits, misses: g.misses }).unwrap_or_default()
+        self.inner.lock().map(|g| CacheStats { entries: g.map.len() + g.mattes.len(), bytes: g.bytes, hits: g.hits, misses: g.misses }).unwrap_or_default()
     }
 }
 
@@ -1431,6 +1442,11 @@ pub fn derive(key: u64, i: u64) -> u64 {
     h.finish()
 }
 
+enum Victim {
+    Layer(u64),
+    Matte(usize),
+}
+
 /// The layer cache in the common memory budget (#3271, #3298): each buffer is worth what
 /// rendering it took (or reading it from the disk cache), per byte.
 impl crate::memory::MemoryHolder for LayerCache {
@@ -1443,14 +1459,13 @@ impl crate::memory::MemoryHolder for LayerCache {
     /// Its least recently used buffer nobody else holds (dropping one a render holds would free
     /// nothing yet), with what rendering it took.
     fn oldest(&self) -> Option<crate::memory::Candidate> {
-        let g = self.inner.lock().ok()?;
-        let e = g.map.get(&g.oldest_free_key()?)?;
-        Some(crate::memory::Candidate { used: e.used, bytes: e.bytes, cost_us: e.cost_us, protected: false })
+        Some(self.inner.lock().ok()?.oldest_free()?.1)
     }
     fn drop_oldest(&self) -> usize {
         let Ok(mut g) = self.inner.lock() else { return 0 };
-        match g.oldest_free_key() {
-            Some(k) => g.evict(k),
+        match g.oldest_free() {
+            Some((Victim::Layer(k), _)) => g.evict(k),
+            Some((Victim::Matte(i), _)) => g.drop_matte(i),
             None => 0,
         }
     }

@@ -1006,6 +1006,16 @@ impl<'a> Renderer<'a> {
         bounds
     }
 
+    /// Coverage alone, before the frame's effects, opacity and blend with the canvas.
+    pub(crate) fn make_adjustment_matte(&self, ctx: &EvalCtx, layer: &Layer, size: (u32, u32)) -> Option<Image> {
+        let mut foot = self.source(ctx, layer)?;
+        let _ = masks::apply(ctx, layer, &mut foot, self.mask_blur(ctx, layer));
+        let mut matte = Image::new(size.0, size.1);
+        self.place(ctx, layer, &foot, &mut matte, BlendMode::Normal, 1.0);
+        self.apply_track_matte(ctx, layer, &mut matte, None, None);
+        Some(matte)
+    }
+
     /// Adjustment layer: effects applied to the comp below, limited to the layer's footprint
     /// and its track matte, and blended back in the layer's blend mode.
     fn draw_adjustment(&self, ctx: &EvalCtx, layer: &Layer, canvas: &mut Canvas, opacity: f32) -> Region {
@@ -1018,19 +1028,15 @@ impl<'a> Renderer<'a> {
         let matte = if self.adjusts_all(ctx, layer, size) {
             None
         } else {
-            let Some(mut foot) = self.source(ctx, layer) else { return Region::Full };
-            let _ = masks::apply(ctx, layer, &mut foot, self.mask_blur(ctx, layer));
-            let mut matte = Image::new(size.0, size.1);
-            self.place(ctx, layer, &foot, &mut matte, BlendMode::Normal, 1.0);
-            self.apply_track_matte(ctx, layer, &mut matte, None, None);
+            let Some(matte) = self.adjustment_matte(ctx, layer, size) else { return Region::Full };
             Some(matte)
         };
         // (only such layers are drawn in part, see `Renderer::damage`; a run of 3D layers is rounded
         // to the project's depth once, after its last)
         if self.clip.is_some() || (self.active_accel().is_none() && !layer.is_3d() && cache::pointwise(layer)) {
             match canvas.bytes() {
-                Some(px) => self.adjust_in_bands(ctx, layer, (px, size), matte.as_ref(), opacity),
-                None => self.adjust_in_bands(ctx, layer, (&mut canvas.image().data, size), matte.as_ref(), opacity),
+                Some(px) => self.adjust_in_bands(ctx, layer, (px, size), matte.as_deref(), opacity),
+                None => self.adjust_in_bands(ctx, layer, (&mut canvas.image().data, size), matte.as_deref(), opacity),
             }
             return Region::Empty;
         }
