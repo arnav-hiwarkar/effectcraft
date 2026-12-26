@@ -1,0 +1,89 @@
+4
+TIME vp9 20000 [0] 5896 ms, 6992302 bytes, 150 pictures
+    changed  none:    1 pictures   78.25 ms each   1.3% of the time   124468 bytes each
+    changed <=20%:   17 pictures   34.77 ms each  10.0% of the time    11347 bytes each
+    changed <=50%:  131 pictures   39.60 ms each  88.0% of the time    50711 bytes each
+    changed  more:    1 pictures   38.61 ms each   0.7% of the time    31767 bytes each
+    PSNR 65.762 63.063 64.836 worst 55.427 digest 2d52dfd9a1d24497
+TIME vp9 20000 [] 5912 ms, 6987491 bytes, 150 pictures
+    changed  none:    1 pictures   81.10 ms each   1.4% of the time   124468 bytes each
+    changed <=20%:   17 pictures   32.12 ms each   9.2% of the time    11560 bytes each
+    changed <=50%:  131 pictures   40.05 ms each  88.7% of the time    50647 bytes each
+    changed  more:    1 pictures   38.94 ms each   0.7% of the time    31767 bytes each
+    PSNR 65.761 63.028 64.830 worst 55.427 digest 533e211bb24d765c
+TIME vp9 20000 [M] 5741 ms, 6976801 bytes, 150 pictures
+    changed  none:    1 pictures   78.61 ms each   1.4% of the time   124468 bytes each
+    changed <=20%:   17 pictures   31.67 ms each   9.4% of the time    11599 bytes each
+    changed <=50%:  131 pictures   38.83 ms each  88.6% of the time    50560 bytes each
+    changed  more:    1 pictures   37.32 ms each   0.7% of the time    31767 bytes each
+    PSNR 65.756 63.023 64.822 worst 55.427 digest 3c607a156ea0ebda
+TIME vp9 20000 [0] 5640 ms, 6992302 bytes, 150 pictures
+TIME vp9 20000 [] 5649 ms, 6987491 bytes, 150 pictures
+TIME vp9 20000 [M] 5667 ms, 6976801 bytes, 150 pictures
+TIME vp9 20000 [0] 5897 ms, 6992302 bytes, 150 pictures
+TIME vp9 20000 [] 5679 ms, 6987491 bytes, 150 pictures
+TIME vp9 20000 [M] 5725 ms, 6976801 bytes, 150 pictures
+TIME vp9 20000 [0] 5746 ms, 6992302 bytes, 150 pictures
+TIME vp9 20000 [] 5428 ms, 6987491 bytes, 150 pictures
+TIME vp9 20000 [M] 5631 ms, 6976801 bytes, 150 pictures
+TIME vp9 20000 [0] 5669 ms, 6992302 bytes, 150 pictures
+TIME vp9 20000 [] 5629 ms, 6987491 bytes, 150 pictures
+TIME vp9 20000 [M] 5700 ms, 6976801 bytes, 150 pictures
+QUALITY vp9 30 [] size -1.06% (198030) PSNR Y 37.80 mean -0.114 U -0.028 V -0.028 worst picture Y -0.347 (picture 14) U -0.139 V -0.107
+QUALITY vp9 50 [] size -1.00% (385921) PSNR Y 44.62 mean -0.025 U -0.010 V +0.004 worst picture Y -0.101 (picture 31) U -0.079 V -0.022
+QUALITY vp9 70 [] size -0.99% (909749) PSNR Y 49.95 mean -0.169 U +0.008 V +0.012 worst picture Y -0.339 (picture 34) U -0.435 V -0.137
+QUALITY vp9 85 [] size -0.64% (1620913) PSNR Y 54.69 mean +0.002 U +0.024 V +0.023 worst picture Y -0.011 (picture 39) U -0.004 V +0.000
+QUALITY vp9 2000 [] size -0.02% (1254602) PSNR Y 53.12 mean +0.016 U -0.001 V -0.015 worst picture Y -0.121 (picture 80) U -0.467 V -0.346
+QUALITY vp9 20000 [] size -0.07% (6990470) PSNR Y 65.99 mean -0.001 U -0.039 V -0.009 worst picture Y -0.043 (picture 12) U -0.959 V -0.727
+BD-RATE vp9 [] +0.09% over 37.8-54.7 dB (straight lines between 4 points)
+QUALITY vp9 30 [M] size -2.71% (198030) PSNR Y 37.80 mean -0.134 U -0.030 V -0.020 worst picture Y -0.386 (picture 15) U -0.173 V -0.115
+QUALITY vp9 50 [M] size -2.21% (385921) PSNR Y 44.62 mean -0.038 U -0.014 V -0.008 worst picture Y -0.114 (picture 47) U -0.103 V -0.088
+QUALITY vp9 70 [M] size -1.91% (909749) PSNR Y 49.95 mean -0.217 U +0.010 V +0.014 worst picture Y -0.448 (picture 36) U -0.414 V -0.134
+QUALITY vp9 85 [M] size -1.20% (1620913) PSNR Y 54.69 mean +0.007 U +0.055 V +0.040 worst picture Y -0.022 (picture 109) U -0.006 V -0.002
+QUALITY vp9 2000 [M] size -0.03% (1254602) PSNR Y 53.12 mean +0.041 U +0.023 V +0.024 worst picture Y -0.126 (picture 147) U -0.586 V -0.453
+QUALITY vp9 20000 [M] size -0.22% (6990470) PSNR Y 65.99 mean -0.006 U -0.046 V -0.019 worst picture Y -0.067 (picture 27) U -0.966 V -0.711
+BD-RATE vp9 [M] -0.75% over 37.8-54.7 dB (straight lines between 4 points)
+TIME av1 20000 [0] 20573 ms, 5617377 bytes, 150 pictures
+    changed  none:    1 pictures   46.19 ms each   0.2% of the time      120 bytes each
+    changed <=20%:   17 pictures  108.88 ms each   9.0% of the time     8215 bytes each
+    changed <=50%:  131 pictures  140.34 ms each  89.4% of the time    41383 bytes each
+    changed  more:    1 pictures  291.56 ms each   1.4% of the time    56394 bytes each
+    PSNR 63.867 60.329 62.052 worst 62.996 digest a38ed86302f16bc0
+TIME av1 20000 [] 16592 ms, 5612308 bytes, 150 pictures
+    changed  none:    1 pictures   46.68 ms each   0.3% of the time      120 bytes each
+    changed <=20%:   17 pictures   79.07 ms each   8.1% of the time     8159 bytes each
+    changed <=50%:  131 pictures  113.82 ms each  89.9% of the time    41352 bytes each
+    changed  more:    1 pictures  291.27 ms each   1.8% of the time    56394 bytes each
+    PSNR 63.851 60.328 62.059 worst 63.010 digest d641c11c2c3a3720
+TIME av1 20000 [M] 15200 ms, 5603098 bytes, 150 pictures
+    changed  none:    1 pictures   47.16 ms each   0.3% of the time      120 bytes each
+    changed <=20%:   17 pictures   71.62 ms each   8.0% of the time     8103 bytes each
+    changed <=50%:  131 pictures  104.17 ms each  89.8% of the time    41289 bytes each
+    changed  more:    1 pictures  289.27 ms each   1.9% of the time    56394 bytes each
+    PSNR 63.848 60.330 62.064 worst 63.003 digest 07c94339d2016214
+TIME av1 20000 [0] 20782 ms, 5617377 bytes, 150 pictures
+TIME av1 20000 [] 16705 ms, 5612308 bytes, 150 pictures
+TIME av1 20000 [M] 15478 ms, 5603098 bytes, 150 pictures
+TIME av1 20000 [0] 20202 ms, 5617377 bytes, 150 pictures
+TIME av1 20000 [] 16680 ms, 5612308 bytes, 150 pictures
+TIME av1 20000 [M] 15222 ms, 5603098 bytes, 150 pictures
+TIME av1 20000 [0] 20085 ms, 5617377 bytes, 150 pictures
+TIME av1 20000 [] 16480 ms, 5612308 bytes, 150 pictures
+TIME av1 20000 [M] 15158 ms, 5603098 bytes, 150 pictures
+TIME av1 20000 [0] 20109 ms, 5617377 bytes, 150 pictures
+TIME av1 20000 [] 17033 ms, 5612308 bytes, 150 pictures
+TIME av1 20000 [M] 15170 ms, 5603098 bytes, 150 pictures
+QUALITY av1 60 [] size -1.37% (463646) PSNR Y 50.13 mean -0.021 U +0.028 V -0.005 worst picture Y -0.193 (picture 27) U -0.138 V -0.071
+QUALITY av1 100 [] size -1.53% (271774) PSNR Y 47.21 mean -0.008 U +0.028 V -0.021 worst picture Y -0.269 (picture 17) U -0.120 V -0.165
+QUALITY av1 150 [] size -1.64% (145113) PSNR Y 42.15 mean -0.024 U +0.020 V +0.007 worst picture Y -0.295 (picture 19) U -0.047 V -0.057
+QUALITY av1 200 [] size -3.89% (58916) PSNR Y 35.85 mean -0.007 U -0.005 V -0.010 worst picture Y -0.162 (picture 22) U -0.087 V -0.042
+QUALITY av1 2000 [] size -0.05% (1275125) PSNR Y 55.14 mean +0.012 U +0.042 V +0.018 worst picture Y -0.393 (picture 22) U -0.170 V -0.145
+QUALITY av1 20000 [] size -0.09% (5615245) PSNR Y 63.89 mean -0.016 U -0.001 V +0.007 worst picture Y -0.068 (picture 47) U -0.038 V -0.042
+BD-RATE av1 [] -1.86% over 35.8-50.1 dB (straight lines between 4 points)
+QUALITY av1 60 [M] size -1.86% (463646) PSNR Y 50.13 mean -0.031 U +0.041 V -0.006 worst picture Y -0.155 (picture 12) U -0.082 V -0.064
+QUALITY av1 100 [M] size -2.90% (271774) PSNR Y 47.21 mean -0.023 U +0.056 V +0.026 worst picture Y -0.284 (picture 17) U -0.057 V -0.104
+QUALITY av1 150 [M] size -3.46% (145113) PSNR Y 42.15 mean -0.036 U -0.012 V -0.005 worst picture Y -0.248 (picture 39) U -0.087 V -0.127
+QUALITY av1 200 [M] size -7.14% (58916) PSNR Y 35.85 mean -0.057 U -0.022 V -0.017 worst picture Y -0.315 (picture 22) U -0.112 V -0.062
+QUALITY av1 2000 [M] size -0.09% (1275125) PSNR Y 55.14 mean +0.023 U +0.055 V +0.032 worst picture Y -0.287 (picture 148) U -0.176 V -0.076
+QUALITY av1 20000 [M] size -0.25% (5615245) PSNR Y 63.89 mean -0.019 U +0.001 V +0.013 worst picture Y -0.086 (picture 40) U -0.049 V -0.033
+BD-RATE av1 [M] -3.46% over 35.8-50.1 dB (straight lines between 4 points)
