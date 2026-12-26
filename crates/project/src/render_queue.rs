@@ -1719,6 +1719,63 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
+/// How to interpret a queue slot's elapsed time. Shared work is charged to
+/// the leader. A staged slot measures publication, not another encode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Delivery {
+    Individual,
+    GroupLeader,
+    Staged,
+}
+
+/// A comparison of measured busy times, which may overlap. Combined timers
+/// cannot identify an individual bottleneck.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BusyStage {
+    Render,
+    Encode,
+    Write,
+    EncodeWrite,
+    RenderEncodeWrite,
+    Audio,
+}
+
+impl RenderTiming {
+    pub fn busiest_stage(&self) -> Option<BusyStage> {
+        let render = if self.encode_seconds.is_none() && self.write_seconds.is_none() && self.encode_write_seconds.is_none() {
+            BusyStage::RenderEncodeWrite
+        } else {
+            BusyStage::Render
+        };
+        [
+            (render, Some(self.render_seconds)),
+            (BusyStage::Encode, self.encode_seconds),
+            (BusyStage::Write, self.write_seconds),
+            (BusyStage::EncodeWrite, self.encode_write_seconds),
+            (BusyStage::Audio, self.audio_seconds),
+        ]
+        .into_iter()
+        .filter_map(|(stage, seconds)| seconds.filter(|s| s.is_finite() && *s > 0.0).map(|s| (stage, s)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(stage, _)| stage)
+    }
+}
+
+/// A successful output's settings and evidence from the dispatch snapshot.
+/// A later queue edit or failure in another module cannot change them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExportReceipt {
+    pub format: OutputFormat,
+    pub width: u32,
+    pub height: u32,
+    pub audio: bool,
+    pub delivery: Delivery,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub busiest_stage: Option<BusyStage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timing: Option<RenderTiming>,
+}
+
 /// One output module segment of the most recent queue run. The frame
 /// count records progress callbacks, not proof that files were published.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1737,6 +1794,9 @@ pub struct OutputOutcome {
     /// Reported by the exporter on success, including the first file of a sequence.
     pub file: Option<String>,
     pub bytes: Option<u64>,
+    /// Shared across the worker, queue snapshots and undo history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<std::sync::Arc<ExportReceipt>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

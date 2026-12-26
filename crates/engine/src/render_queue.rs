@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 
 pub use effectcraft_project::render_queue::bytes_per_frame;
 use effectcraft_project::render_queue::{
-    AudioOutput, CurrentOrOff, EffectsMode, FrameSample, OutputFormat, OutputModule, OutputOutcome, OutputState, PostRenderAction, ProxyUse, RenderQueueItem,
-    RenderSettings, RenderStatus, RenderTiming, TemplateVars, expand_template,
+    AudioOutput, CurrentOrOff, Delivery, EffectsMode, FrameSample, OutputFormat, OutputModule, OutputOutcome, OutputState, PostRenderAction, ProxyUse,
+    RenderQueueItem, RenderSettings, RenderStatus, RenderTiming, TemplateVars, expand_template,
 };
 use effectcraft_project::{Comp, ItemId, ItemKind, Layer, LayerSource, Project};
 use effectcraft_render::{ExprHost, FootageSource};
@@ -28,6 +28,7 @@ use crate::{Event, Session};
 mod fanout;
 #[cfg(not(target_arch = "wasm32"))]
 mod finished;
+mod receipt;
 
 /// Stack size of the render-queue worker. A template render that evaluates expressions looking up
 /// compositions by name needs a little over the 2 MiB default in a debug build, which aborted the process (#4982).
@@ -592,6 +593,7 @@ impl PlannedOutput {
             seconds: 0.0,
             file: None,
             bytes: None,
+            receipt: None,
         }
     }
 }
@@ -836,10 +838,21 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 !shared.cancel.load(Ordering::Relaxed)
             };
             #[cfg(not(target_arch = "wasm32"))]
-            let staged = stages.run(&w, &job, &modules[mi..], &mut progress);
+            let (staged, delivery) = {
+                let publishing = !stages.is_empty();
+                let result = stages.run(&w, &job, &modules[mi..], &mut progress);
+                let delivery = if publishing {
+                    Delivery::Staged
+                } else if stages.is_empty() {
+                    Delivery::Individual
+                } else {
+                    Delivery::GroupLeader
+                };
+                (result, delivery)
+            };
             #[cfg(target_arch = "wasm32")]
-            let staged = None;
-            let rr = match staged {
+            let (staged, delivery) = (None, Delivery::Individual);
+            let mut rr = match staged {
                 Some(result) => result,
                 None => w.exporter.export_async(&job, &mut progress).await,
             };
@@ -854,16 +867,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
             }
             // Active time, as the progress figures count it: the pauses are not part of it.
             outcome.seconds = active_seconds(&output_start, paused);
-            outcome.state = match &rr {
-                Ok(res) => {
-                    outcome.file = Some(res.path.clone());
-                    outcome.bytes = Some(res.bytes);
-                    outcome.frames_done = res.frames;
-                    OutputState::Done
-                }
-                Err(e) if e == CANCELLED => OutputState::UserStopped,
-                Err(e) => OutputState::Failed(e.clone()),
-            };
+            receipt::record(&mut outcome, &mut rr, mitem.output.format, delivery, paused - paused_before_export);
             report(outcome);
             // (the item's timing and output are those of the first output module's export; the
             // others, and the later segments of a split output, are not part of it)
@@ -873,10 +877,6 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                     // no progress callback was observed for this segment.
                     completed_output_frames = completed_output_frames.saturating_add(res.frames);
                     if mi == 0 {
-                        let mut res = res;
-                        if let Some(timing) = res.timing.as_mut() {
-                            without_pauses(timing, paused - paused_before_export);
-                        }
                         r = Ok(res);
                     }
                 }
