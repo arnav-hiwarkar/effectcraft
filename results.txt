@@ -1,0 +1,256 @@
+
+Running kernel seems to be up-to-date.
+
+No services need to be restarted.
+
+No containers need to be restarted.
+
+No user sessions are running outdated binaries.
+
+No VM guests are running outdated hypervisor (qemu) binaries on this host.
+total 171312
+-rw-r--r-- 1 runner runner 122420751 Dec 26 10:43 a.mov
+-rw-r--r-- 1 runner runner  11927747 Dec 26 10:43 a.mp4
+-rw-r--r-- 1 runner runner   8285477 Dec 26 10:44 a10.mp4
+-rw-r--r-- 1 runner runner  31019232 Dec 26 10:43 a4k.mp4
+-rw-r--r-- 1 runner runner   1759152 Dec 26 10:43 b.mp4
+clip 0 
+clippr 0 
+clip10 0 
+clip4k 0 
+edit 0 
+edit16 0 
+pr16 0 
+pip 0 
+levels 0 
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+base           edit      h264   wall   15.22 user   48.42 sys   5.65 rss   2093MB flt    2648k n1 7.50MB a1301b87aa | export took 15.12 s for 120 frames (7.94 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 14.67 s, encoder 
+all            edit      h264   wall    9.29 user   34.19 sys   1.03 rss   1680MB flt     478k n1 7.50MB a1301b87aa | export took 9.21 s for 120 frames (13.04 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 7.61 s, encoder 8
+base           edit      prores wall   17.44 user   62.50 sys   5.78 rss   2217MB flt    2592k n1 110.16MB 9b2667a8e0 | export took 17.33 s for 120 frames (6.92 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 16.38 s, encoder 
+all            edit      prores wall   14.30 user   49.18 sys   1.17 rss   1807MB flt     522k n1 110.16MB 9b2667a8e0 | export took 14.22 s for 120 frames (8.44 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 10.54 s, encoder 
+base           edit      hevc   wall   81.23 user  109.03 sys   6.00 rss   2085MB flt    2633k n1 5.00MB 7cbcc3fd44 | export took 81.15 s for 120 frames (1.48 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 11.34 s, encoder 
+all            edit      hevc   wall   26.97 user   97.37 sys   1.28 rss   1796MB flt     519k n1 5.00MB c2bc5db9d4 | export took 26.89 s for 120 frames (4.46 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 9.00 s, encoder 2
+base           edit      png    wall   10.18 user   32.06 sys   5.77 rss   2061MB flt    2528k n120 274.23MB 5062d752b1 | export took 10.04 s for 120 frames (11.95 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing m
+all            edit      png    wall    5.79 user   20.48 sys   1.15 rss   1681MB flt     499k n120 274.23MB 5062d752b1 | export took 5.69 s for 120 frames (21.07 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing me
+base           edit      h264   wall   13.60 user   47.13 sys   5.25 rss   2097MB flt    2367k n1 7.50MB a1301b87aa | export took 13.49 s for 120 frames (8.90 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 13.11 s, encoder 
+all            edit      h264   wall    9.40 user   34.26 sys   1.07 rss   1673MB flt     475k n1 7.50MB a1301b87aa | export took 9.29 s for 120 frames (12.91 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 7.64 s, encoder 9
+base           edit      prores wall   17.31 user   62.55 sys   5.14 rss   2201MB flt    2316k n1 110.16MB 9b2667a8e0 | export took 17.17 s for 120 frames (6.99 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 16.15 s, encoder 
+all            edit      prores wall   13.01 user   49.50 sys   1.40 rss   1816MB flt     534k n1 110.16MB 9b2667a8e0 | export took 12.91 s for 120 frames (9.30 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 9.73 s, encoder 1
+base           edit      png    wall   10.20 user   33.90 sys   4.06 rss   2064MB flt    1815k n120 274.23MB 5062d752b1 | export took 10.07 s for 120 frames (11.92 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing m
+all            edit      png    wall    5.77 user   20.40 sys   1.05 rss   1638MB flt     467k n120 274.23MB 5062d752b1 | export took 5.64 s for 120 frames (21.27 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing me
+base           edit      h264   wall   13.84 user   47.37 sys   5.70 rss   2089MB flt    2553k n1 7.50MB a1301b87aa | export took 13.70 s for 120 frames (8.76 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 13.10 s, encoder 
+all            edit      h264   wall    9.41 user   34.27 sys   1.14 rss   1692MB flt     481k n1 7.50MB a1301b87aa | export took 9.34 s for 120 frames (12.84 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 7.71 s, encoder 9
+base           edit      prores wall   17.32 user   62.53 sys   5.52 rss   2212MB flt    2494k n1 110.16MB 9b2667a8e0 | export took 17.23 s for 120 frames (6.96 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 16.42 s, encoder 
+all            edit      prores wall   12.90 user   49.37 sys   1.18 rss   1813MB flt     533k n1 110.16MB 9b2667a8e0 | export took 12.79 s for 120 frames (9.38 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 10.03 s, encoder 
+base           edit      png    wall   10.00 user   31.91 sys   5.53 rss   2068MB flt    2433k n120 274.23MB 5062d752b1 | export took 9.92 s for 120 frames (12.10 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing me
+all            edit      png    wall    5.77 user   20.52 sys   1.08 rss   1642MB flt     474k n120 274.23MB 5062d752b1 | export took 5.67 s for 120 frames (21.17 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing me
+timing: export took 10.45 s for 120 frames (11.48 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 8.43 s, encoder 10.04 s, writing output 0.01 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: H.264, 15000 kbps, built-in software encoder (not a hardware encoder)
+#### edit h264
+wall 10.56 s, 3.26 cores in use; time with N cores busy: 0: 1%, 1: 2%, 2: 6%, 3: 46%, 4: 45%
+step                                wall %   cpu %   cpu s  cores faults %
+encode                                48.2    46.7   16.05   3.29      0.1
+effects                               16.5    17.6    6.04   3.51      0.0
+decode                                11.6    12.2    4.20   3.51      0.4
+draw                                  10.5    11.1    3.82   3.49      0.2
+footage: YUV to RGB                    6.1     6.3    2.17   3.46      0.9
+RGB to YUV                             1.8     1.8    0.61   3.26      0.0
+footage: RGBA8 to f32 / copies         1.6     1.7    0.58   3.52      0.3
+render, other                          1.2     1.2    0.40   3.33      0.0
+pack RGBA8                             0.8     0.8    0.27   3.29      0.0
+start/idle runtime                     0.4     0.4    0.13   3.17      0.0
+media, other                           0.3     0.3    0.10   3.24      0.1
+other                                  0.1     0.0    0.01   2.30      0.0
+export, other                          0.1     0.1    0.03   3.46      0.0
+mux/write                              0.0     0.0    0.00   1.53      0.0
+text/shape                             0.0     0.0    0.00   3.73      0.0
+damage                                 0.0     0.0    0.00   3.90      0.0
+nothing runs                           0.8
+   encode | 10.6% craft_video::h264::encode::dsp::satd::<u8> ; 3.4% <craft_video::h264::encode::slice::SliceEnc<u8>>::code_luma4 ; 2.8% <craft_video::h264::encode::slice::SliceEnc<u8>>::search::{closure#0} ; 2.7% craft_video::h264::encode::lookahead::complexity::{closure#0}::{closure#1} ; 2.5% <craft_video::h264::encode::slice::SliceEnc<u8>>::code_luma8 ; 2.5% [unknown]
+   effects | 6.2% effectcraft_effects::color2::curves::{closure#2} ; 4.8% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::IterMutProducer<[f32; 4]>, rayon::iter::for_each::ForEachC ; 4.4% <effectcraft_render::Renderer>::adjust_band::<[u8; 4]> ; 1.8% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.1% [unknown] ; 0.0% effectcraft_effects::color2::curves
+   decode | 2.7% <craft_video::h264::decode::slicedec::SliceDecoder<u8>>::residual_cabac ; 2.2% craft_video::h264::decode::deblock::deblock_mb::<u8> ; 1.1% craft_video::h264::decode::inter::mc_luma_win ; 0.9% <craft_video::h264::decode::picture::Frame>::chroma_window::<u8> ; 0.8% craft_video::h264::decode::slicedec::predict_block::<u8> ; 0.5% <craft_video::h264::decode::slicedec::SliceDecoder<u8>>::decode_mb_cabac
+   draw | 4.1% effectcraft_raster::over::over_part::<[u8; 4], false> ; 2.1% effectcraft_raster::over::quantize_part ; 2.0% <[[f32; 4]; 4]>::try_map::<core::ops::try_trait::NeverShortCircuit<[u32; 4]>, <core::ops::try_trait::NeverShortCircuit<[u32; 4]>>: ; 1.7% <[u8; 4] as effectcraft_raster::over::Stored>::write ; 0.3% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.3% [unknown]
+   footage: YUV to RGB | 5.3% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.3% do_user_addr_fault ; 0.1% get_mem_cgroup_from_mm ; 0.1% _raw_spin_unlock_irqrestore ; 0.1% memcg1_commit_charge ; 0.1% __mem_cgroup_charge
+   RGB to YUV | 1.7% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer< ; 0.0% irqentry_exit ; 0.0% finish_task_switch.isra.0 ; 0.0% sched_balance_rq ; 0.0% <std::sys::sync::mutex::futex::Mutex>::lock_contended ; 0.0% __schedule
+   footage: RGBA8 to f32 / copies | 1.4% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::IterProducer<[u8; 4]>, rayon::iter::map::MapConsumer<rayon ; 0.1% do_user_addr_fault ; 0.0% _raw_spin_unlock_irqrestore ; 0.0% try_charge_memcg ; 0.0% memcg1_commit_charge ; 0.0% __mem_cgroup_charge
+reads 120 hits 67 seeks 0 packets fed 123 evicted 0 | lock wait 0 ms, reading 1007 ms of which decode calls 1003 ms, conversions 120: 2536 ms (median 19.48)
+FLOW frame 0 waited 0.00 took 39.62 decode 39.37 hit 0 seek 0 fed 7 evicted 0
+FLOW convert 11.02
+FLOW frame 2 waited 0.00 took 6.86 decode 6.83 hit 0 seek 0 fed 1 evicted 0
+FLOW convert 24.98
+FLOW frame 3 waited 0.00 took 0.00 decode 0.00 hit 1 seek 0 fed 0 evicted 0
+FLOW convert 11.37
+FLOW frame 1 waited 0.00 took 0.00 decode 0.00 hit 1 seek 0 fed 0 evicted 0
+FLOW convert 13.45
+FLOW frame 5 waited 0.00 took 16.41 decode 16.38 hit 0 seek 0 fed 1 evicted 0
+FLOW convert 18.54
+FLOW frame 8 waited 0.00 took 1.24 decode 1.20 hit 0 seek 0 fed 1 evicted 0
+FLOW convert 11.41
+FLOW frame 6 waited 0.00 took 0.00 decode 0.00 hit 1 seek 0 fed 0 evicted 0
+FLOW convert 10.64
+FLOW frame 4 waited 0.00 took 0.00 decode 0.00 hit 1 seek 0 fed 0 evicted 0
+FLOW convert 35.17
+FLOW frame 12 waited 0.00 took 84.77 decode 84.46 hit 0 seek 0 fed 9 evicted 0
+FLOW convert 24.47
+FLOW frame 7 waited 0.00 took 0.00 decode 0.00 hit 1 seek 0 fed 0 evicted 0
+FLOW convert 17.16
+FLOW frame 9 waited 0.00 took 0.00 decode 0.00 hit 1 seek 0 fed 0 evicted 0
+FLOW convert 31.75
+FLOW frame 11 waited 0.00 took 0.00 decode 0.00 hit 1 seek 0 fed 0 evicted 0
+FLOW convert 26.97
+FLOW frame 10 waited 0.00 took 0.00 decode 0.00 hit 1 seek 0 fed 0 evicted 0
+FLOW convert 9.92
+FLOW frame 13 waited 0.00 took 6.80 decode 6.73 hit 0 seek 0 fed 1 evicted 0
+FLOW convert 6.00
+FLOW frame 14 waited 0.00 took 0.00 decode 0.00 hit 1 seek 0 fed 0 evicted 0
+FLOW convert 14.41
+FLOW frame 15 waited 0.00 took 0.00 decode 0.00 hit 1 seek 0 fed 0 evicted 0
+FLOW convert 29.97
+FLOW frame 17 waited 0.00 took 0.00 decode 0.00 hit 1 seek 0 fed 0 evicted 0
+FLOW convert 20.38
+FLOW frame 18 waited 0.00 took 0.00 decode 0.00 hit 1 seek 0 fed 0 evicted 0
+FLOW convert 17.37
+FLOW frame 16 waited 0.00 took 1.75 decode 1.71 hit 0 seek 0 fed 1 evicted 0
+FLOW convert 19.53
+FLOW frame 20 waited 0.00 took 62.34 decode 62.22 hit 0 seek 0 fed 6 evicted 0
+FLOW convert 30.20
+FLOW frame 21 waited 0.00 took 2.75 decode 2.72 hit 0 seek 0 fed 1 evicted 0
+FLOW convert 51.24
+FLOW frame 23 waited 0.00 took 10.88 decode 10.82 hit 0 seek 0 fed 1 evicted 0
+FLOW convert 11.33
+FLOW frame 19 waited 0.00 took 0.00 decode 0.00 hit 1 seek 0 fed 0 evicted 0
+FLOW convert 18.44
+FLOW frame 24 waited 0.00 took 0.00 decode 0.00 hit 1 seek 0 fed 0 evicted 0
+FLOW convert 27.23
+FLOW frame 22 waited 0.00 took 0.00 decode 0.00 hit 1 seek 0 fed 0 evicted 0
+FLOW convert 8.75
+FLOW frame 25 waited 0.00 took 1.35 decode 1.31 hit 0 seek 0 fed 1 evicted 0
+FLOW convert 29.09
+FLOW frame 27 waited 0.00 took 0.00 decode 0.00 hit 1 seek 0 fed 0 evicted 0
+FLOW convert 21.96
+FLOW frame 26 waited 0.00 took 0.00 decode 0.00 hit 1 seek 0 fed 0 evicted 0
+FLOW convert 18.96
+FLOW frame 29 waited 0.00 took 1.46 decode 1.42 hit 0 seek 0 fed 1 evicted 0
+FLOW convert 29.34
+FLOW frame 28 waited 0.00 took 17.37 decode 17.25 hit 0 seek 0 fed 6 evicted 0
+FLOW convert 19.58
+timing: export took 12.96 s for 120 frames (9.26 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 9.74 s, encoder 12.68 s, writing output 0.03 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: QuickTime (ProRes), profile Apple ProRes 422 HQ, built-in software encoder (not a hardware encoder)
+#### edit prores
+wall 13.05 s, 3.90 cores in use; time with N cores busy: 0: 1%, 1: 0%, 2: 0%, 3: 4%, 4: 96%
+step                                wall %   cpu %   cpu s  cores faults %
+encode                                56.4    56.8   28.89   3.93      0.1
+decode                                14.5    14.4    7.31   3.90      0.3
+effects                               11.8    12.0    6.11   3.97      0.0
+draw                                   7.7     7.8    3.98   3.96      0.3
+footage: YUV to RGB                    4.3     4.3    2.20   3.95      0.6
+RGB to YUV                             1.6     1.6    0.79   3.78      0.0
+footage: RGBA8 to f32 / copies         1.2     1.2    0.60   3.94      0.2
+render, other                          1.0     0.9    0.48   3.93      0.0
+pack RGBA8                             0.6     0.6    0.28   3.85      0.0
+media, other                           0.2     0.2    0.08   3.88      0.1
+start/idle runtime                     0.1     0.1    0.05   3.78      0.0
+other                                  0.1     0.0    0.01   2.81      0.0
+mux/write                              0.1     0.1    0.03   3.36      0.0
+export, other                          0.0     0.0    0.01   3.59      0.0
+text/shape                             0.0     0.0    0.00   4.00      0.0
+nothing runs                           0.5
+   encode | 34.4% craft_video::prores::encode::slice_bits ; 11.4% craft_video::prores::encode::quantise_all ; 4.5% <craft_video::prores::encode::Encoder>::encode::{closure#1} ; 3.1% craft_video::prores::encode::load_block ; 1.8% [unknown] ; 0.4% realloc
+   decode | 5.2% <craft_video::prores::bits::Writer as craft_video::prores::bits::Sink>::put_cw ; 1.9% <craft_video::h264::decode::slicedec::SliceDecoder<u8>>::residual_cabac ; 1.6% craft_video::h264::decode::deblock::deblock_mb::<u8> ; 0.8% craft_video::h264::decode::inter::mc_luma_win ; 0.5% <craft_video::h264::decode::picture::Frame>::chroma_window::<u8> ; 0.5% craft_video::h264::decode::slicedec::predict_block::<u8>
+   effects | 4.0% effectcraft_effects::color2::curves::{closure#2} ; 3.6% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::IterMutProducer<[f32; 4]>, rayon::iter::for_each::ForEachC ; 3.0% <effectcraft_render::Renderer>::adjust_band::<[u8; 4]> ; 1.3% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.0% [unknown] ; 0.0% <effectcraft_effects::color2::Curve>::eval_exact
+   draw | 3.1% effectcraft_raster::over::over_part::<[u8; 4], false> ; 1.4% effectcraft_raster::over::quantize_part ; 1.2% <[u8; 4] as effectcraft_raster::over::Stored>::write ; 1.2% <[[f32; 4]; 4]>::try_map::<core::ops::try_trait::NeverShortCircuit<[u32; 4]>, <core::ops::try_trait::NeverShortCircuit<[u32; 4]>>: ; 0.2% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.2% [unknown]
+   footage: YUV to RGB | 3.7% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.2% do_user_addr_fault ; 0.1% get_mem_cgroup_from_mm ; 0.0% memcg1_commit_charge ; 0.0% _raw_spin_unlock_irqrestore ; 0.0% __mem_cgroup_charge
+   RGB to YUV | 1.5% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer< ; 0.1% [unknown] ; 0.0% __libc_calloc ; 0.0% finish_task_switch.isra.0 ; 0.0% rcu_core ; 0.0% cfree
+   footage: RGBA8 to f32 / copies | 1.0% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::IterProducer<[u8; 4]>, rayon::iter::map::MapConsumer<rayon ; 0.1% do_user_addr_fault ; 0.0% memcg1_commit_charge ; 0.0% _raw_spin_unlock_irqrestore ; 0.0% try_charge_memcg ; 0.0% kernel_init_pages
+reads 120 hits 68 seeks 0 packets fed 126 evicted 0 | lock wait 0 ms, reading 1230 ms of which decode calls 1225 ms, conversions 120: 3243 ms (median 26.71)
+timing: export took 26.91 s for 120 frames (4.46 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 8.93 s, encoder 26.65 s, writing output 0.01 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: HEVC (H.265), profile Main, 10000 kbps, built-in software encoder (not a hardware encoder)
+#### edit hevc
+wall 27.01 s, 3.64 cores in use; time with N cores busy: 0: 0%, 1: 0%, 2: 10%, 3: 10%, 4: 80%
+step                                wall %   cpu %   cpu s  cores faults %
+encode                                80.7    80.5   79.09   3.75      0.0
+effects                                5.7     6.2    6.07   3.94      0.0
+decode                                 4.2     4.4    4.32   3.88      0.1
+draw                                   4.0     4.3    4.19   3.92      0.2
+footage: YUV to RGB                    2.2     2.3    2.23   3.86      0.3
+RGB to YUV                             1.1     0.6    0.60   2.10      0.0
+footage: RGBA8 to f32 / copies         0.6     0.6    0.59   3.86      0.1
+render, other                          0.5     0.5    0.45   3.86      0.0
+export, other                          0.3     0.1    0.15   2.23      0.0
+pack RGBA8                             0.3     0.3    0.27   3.77      0.0
+start/idle runtime                     0.2     0.1    0.14   3.09      0.0
+media, other                           0.1     0.1    0.08   3.74      0.1
+mux/write                              0.0     0.0    0.01   1.88      0.0
+other                                  0.0     0.0    0.01   2.16      0.0
+text/shape                             0.0     0.0    0.00   3.90      0.0
+damage                                 0.0     0.0    0.00   4.00      0.0
+nothing runs                           0.3
+   encode | 26.3% <craft_video::hevc::encode::frame::FrameCoder>::code_tb ; 15.6% craft_video::hevc::encode::frame::satd_strip ; 8.0% <craft_video::hevc::encode::frame::FrameCoder>::predict_inter ; 7.5% <craft_video::hevc::encode::frame::FrameCoder>::motion_search::{closure#2} ; 5.6% [unknown] ; 3.6% <craft_video::hevc::encode::me::MeRef>::approx_pred
+   effects | 2.1% effectcraft_effects::color2::curves::{closure#2} ; 1.8% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::IterMutProducer<[f32; 4]>, rayon::iter::for_each::ForEachC ; 1.6% <effectcraft_render::Renderer>::adjust_band::<[u8; 4]> ; 0.6% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.0% [unknown] ; 0.0% <effectcraft_effects::color2::Curve>::eval_exact
+   decode | 1.0% <craft_video::h264::decode::slicedec::SliceDecoder<u8>>::residual_cabac ; 0.9% craft_video::h264::decode::deblock::deblock_mb::<u8> ; 0.4% craft_video::h264::decode::inter::mc_luma_win ; 0.3% <craft_video::h264::decode::picture::Frame>::chroma_window::<u8> ; 0.3% craft_video::h264::decode::slicedec::predict_block::<u8> ; 0.2% craft_video::h264::decode::inter::weighted_store
+   draw | 1.6% effectcraft_raster::over::over_part::<[u8; 4], false> ; 0.8% effectcraft_raster::over::quantize_part ; 0.7% <[[f32; 4]; 4]>::try_map::<core::ops::try_trait::NeverShortCircuit<[u32; 4]>, <core::ops::try_trait::NeverShortCircuit<[u32; 4]>>: ; 0.7% <[u8; 4] as effectcraft_raster::over::Stored>::write ; 0.1% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.1% effectcraft_raster::over::over_part::<[u8; 4], true>
+   footage: YUV to RGB | 1.9% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.1% do_user_addr_fault ; 0.0% memcg1_commit_charge ; 0.0% get_mem_cgroup_from_mm ; 0.0% _raw_spin_unlock_irqrestore ; 0.0% __mem_cgroup_charge
+   RGB to YUV | 0.6% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer< ; 0.0% handle_softirqs ; 0.0% do_syscall_64 ; 0.0% __sched_yield ; 0.0% finish_task_switch.isra.0 ; 0.0% syscall
+   footage: RGBA8 to f32 / copies | 0.5% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::IterProducer<[u8; 4]>, rayon::iter::map::MapConsumer<rayon ; 0.0% __mem_cgroup_charge ; 0.0% do_user_addr_fault ; 0.0% _raw_spin_unlock_irqrestore ; 0.0% memcg1_commit_charge ; 0.0% try_charge_memcg
+reads 120 hits 61 seeks 0 packets fed 123 evicted 0 | lock wait 0 ms, reading 1116 ms of which decode calls 1112 ms, conversions 120: 3127 ms (median 26.77)
+timing: export took 16.13 s for 120 frames (7.44 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 8.21 s, encoder 15.69 s, writing output 0.01 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: WebM (VP9 + Opus), Vp9, built-in software encoder (not a hardware encoder)
+#### edit webm
+wall 16.20 s, 3.51 cores in use; time with N cores busy: 0: 0%, 1: 3%, 2: 8%, 3: 15%, 4: 73%
+step                                wall %   cpu %   cpu s  cores faults %
+encode                                63.2    61.7   35.08   3.61      0.1
+decode                                10.1    11.1    6.31   3.89      0.3
+effects                                9.5    10.6    6.00   3.92      0.0
+draw                                   6.3     7.0    3.99   3.90      0.2
+RGB to YUV                             4.3     3.1    1.74   2.71      0.0
+footage: YUV to RGB                    3.6     3.9    2.21   3.85      0.5
+footage: RGBA8 to f32 / copies         1.0     1.0    0.59   3.79      0.2
+render, other                          0.8     0.9    0.49   3.82      0.0
+pack RGBA8                             0.4     0.4    0.26   3.63      0.0
+start/idle runtime                     0.3     0.2    0.12   3.28      0.0
+media, other                           0.1     0.1    0.07   3.66      0.1
+export, other                          0.1     0.0    0.02   2.44      0.0
+other                                  0.1     0.0    0.01   2.18      0.0
+damage                                 0.0     0.0    0.00   3.75      0.0
+text/shape                             0.0     0.0    0.00   4.05      0.0
+nothing runs                           0.3
+   encode | 11.6% <craft_video::vp9::encode::tile::SbRow>::cost::{closure#1} ; 9.1% <craft_video::vp9::encode::tile::SbRow>::search::{closure#4} ; 8.8% craft_video::vp9::encode::mc::filt8 ; 7.1% craft_video::vp9::encode::lf::filter_plane ; 3.3% <craft_video::vp9::encode::tile::SbRow>::inter_block ; 3.1% <craft_video::vp9::encode::bool::BoolEncoder>::write
+   decode | 2.5% <craft_video::h264::decode::slicedec::SliceDecoder<u8>>::residual_cabac ; 2.1% craft_video::h264::decode::deblock::deblock_mb::<u8> ; 1.0% craft_video::h264::decode::inter::mc_luma_win ; 0.7% craft_video::h264::decode::slicedec::predict_block::<u8> ; 0.7% <craft_video::h264::decode::picture::Frame>::chroma_window::<u8> ; 0.5% craft_video::h264::decode::inter::weighted_store
+   effects | 3.7% effectcraft_effects::color2::curves::{closure#2} ; 3.0% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::IterMutProducer<[f32; 4]>, rayon::iter::for_each::ForEachC ; 2.6% <effectcraft_render::Renderer>::adjust_band::<[u8; 4]> ; 1.0% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.0% <effectcraft_effects::color2::Curve>::eval_exact ; 0.0% [unknown]
+   draw | 2.5% effectcraft_raster::over::over_part::<[u8; 4], false> ; 1.3% effectcraft_raster::over::quantize_part ; 1.3% <[[f32; 4]; 4]>::try_map::<core::ops::try_trait::NeverShortCircuit<[u32; 4]>, <core::ops::try_trait::NeverShortCircuit<[u32; 4]>>: ; 1.1% <[u8; 4] as effectcraft_raster::over::Stored>::write ; 0.2% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.2% [unknown]
+   RGB to YUV | 3.0% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::vec::DrainProducer<(usize, (&mut [u8], (&mut [u8], &mut [u8])))>, ; 0.0% __schedule ; 0.0% handle_softirqs ; 0.0% finish_task_switch.isra.0 ; 0.0% get_mem_cgroup_from_mm ; 0.0% do_user_addr_fault
+   footage: YUV to RGB | 3.3% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.2% do_user_addr_fault ; 0.1% get_mem_cgroup_from_mm ; 0.0% memcg1_commit_charge ; 0.0% _raw_spin_unlock_irqrestore ; 0.0% lock_vma_under_rcu
+   footage: RGBA8 to f32 / copies | 0.9% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::IterProducer<[u8; 4]>, rayon::iter::map::MapConsumer<rayon ; 0.0% do_user_addr_fault ; 0.0% memcg1_commit_charge ; 0.0% try_charge_memcg ; 0.0% __mem_cgroup_charge ; 0.0% get_mem_cgroup_from_mm
+reads 121 hits 73 seeks 0 packets fed 126 evicted 0 | lock wait 0 ms, reading 1050 ms of which decode calls 1046 ms, conversions 121: 2832 ms (median 23.54)
+timing: export took 5.54 s for 120 frames (21.68 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing measured together 5.53 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: PNG Sequence, built-in software encoder (not a hardware encoder)
+#### edit png
+wall 5.63 s, 3.72 cores in use; time with N cores busy: 0: 2%, 1: 0%, 2: 1%, 3: 13%, 4: 84%
+step                                wall %   cpu %   cpu s  cores faults %
+effects                               28.4    29.8    6.24   3.91      0.0
+decode                                20.3    20.0    4.20   3.74      0.6
+draw                                  18.8    19.4    4.06   3.85      0.7
+PNG                                   12.1    12.5    2.61   3.86      0.0
+footage: YUV to RGB                   11.0    10.9    2.28   3.72      1.5
+footage: RGBA8 to f32 / copies         2.8     2.8    0.58   3.71      0.4
+export, other                          1.8     1.7    0.37   3.61      0.0
+render, other                          1.6     1.3    0.27   3.55      0.0
+pack RGBA8                             1.1     1.1    0.23   3.78      0.0
+media, other                           0.3     0.2    0.05   3.38      0.1
+start/idle runtime                     0.2     0.2    0.04   3.50      0.0
+other                                  0.1     0.0    0.01   1.58      0.0
+mux/write                              0.1     0.1    0.01   3.24      0.0
+text/shape                             0.0     0.0    0.00   4.00      0.0
+nothing runs                           1.4
+   effects | 10.5% effectcraft_effects::color2::curves::{closure#2} ; 8.0% <effectcraft_render::Renderer>::adjust_band::<[u8; 4]> ; 8.0% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::IterMutProducer<[f32; 4]>, rayon::iter::for_each::ForEachC ; 2.8% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.1% [unknown] ; 0.1% <effectcraft_effects::color2::Curve>::eval_exact
+   decode | 4.5% <craft_video::h264::decode::slicedec::SliceDecoder<u8>>::residual_cabac ; 4.0% craft_video::h264::decode::deblock::deblock_mb::<u8> ; 1.8% craft_video::h264::decode::inter::mc_luma_win ; 1.2% <craft_video::h264::decode::picture::Frame>::chroma_window::<u8> ; 1.1% craft_video::h264::decode::slicedec::predict_block::<u8> ; 1.1% craft_video::h264::decode::inter::weighted_store
+   draw | 7.5% effectcraft_raster::over::over_part::<[u8; 4], false> ; 3.6% effectcraft_raster::over::quantize_part ; 3.1% <[[f32; 4]; 4]>::try_map::<core::ops::try_trait::NeverShortCircuit<[u32; 4]>, <core::ops::try_trait::NeverShortCircuit<[u32; 4]>>: ; 2.9% <[u8; 4] as effectcraft_raster::over::Stored>::write ; 0.5% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.5% effectcraft_raster::over::over_part::<[u8; 4], true>
+   PNG | 7.7% <fdeflate::compress::Compressor<core::io::cursor::Cursor<alloc::vec::Vec<u8>>>>::write_data ; 1.9% png::filter::filter_internal ; 1.5% <fdeflate::compress::Compressor<core::io::cursor::Cursor<alloc::vec::Vec<u8>>>>::write_run ; 0.9% png::filter::filter ; 0.3% [unknown] ; 0.2% simd_adler32::imp::avx2::imp::update_imp
+   footage: YUV to RGB | 9.2% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMu ; 0.4% do_user_addr_fault ; 0.2% get_mem_cgroup_from_mm ; 0.1% _raw_spin_unlock_irqrestore ; 0.1% memcg1_commit_charge ; 0.1% __mem_cgroup_charge
+   footage: RGBA8 to f32 / copies | 2.3% rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::IterProducer<[u8; 4]>, rayon::iter::map::MapConsumer<rayon ; 0.1% do_user_addr_fault ; 0.1% memcg1_commit_charge ; 0.1% _raw_spin_unlock_irqrestore ; 0.0% try_charge_memcg ; 0.0% __mem_cgroup_charge
+   export, other | 1.1% effectcraft_export::write_pixels::<core::io::cursor::Cursor<alloc::vec::Vec<u8>>> ; 0.2% rep_movs_alternative ; 0.1% kernel_init_pages ; 0.1% [unknown] ; 0.0% _raw_spin_unlock_irqrestore ; 0.0% do_user_addr_fault
+reads 120 hits 77 seeks 0 packets fed 123 evicted 0 | lock wait 0 ms, reading 619 ms of which decode calls 615 ms, conversions 120: 1751 ms (median 13.82)
