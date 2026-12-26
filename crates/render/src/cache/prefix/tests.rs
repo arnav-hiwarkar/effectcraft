@@ -452,3 +452,35 @@ fn damage_tiles_use_complete_blur_inputs_but_cannot_publish_them() {
     assert_eq!(r.comp_region(id, t, rect), second);
     assert!(MASKED_SOURCE_BUILDS.get() > built);
 }
+
+#[test]
+fn a_grade_outside_the_repair_keeps_the_backdrop_and_mover_in_bytes() {
+    use crate::color::PxRect;
+    use effectcraft_color::BlendMode;
+    use effectcraft_raster::Pack;
+
+    let (mut p, id) = adjusted("ec.channel.invert");
+    p.settings.bit_depth = BitDepth::Bpc8;
+    let comp = p.comp(id).unwrap().clone();
+    let t = comp.frame_duration();
+    let mut grade = build::layer(&mut p, &comp, "Local screen", comp.layers[0].source.clone(), (9, 7), None);
+    grade.switches.adjustment = true;
+    grade.blend_mode = BlendMode::Screen;
+    grade.props.prop_mut("transform/position").unwrap().value = Value::Vec3([58.5, 35.5, 0.0]);
+    p.comp_mut(id).unwrap().layers.insert(0, grade);
+
+    let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+    let r = renderer(&p, &cache, &plan);
+    r.prepare_effects(id, &[Tick::ZERO, t]);
+    let ctx = r.eval_ctx(id, Tick::ZERO).unwrap();
+    let visible = r.visible_layers(&ctx);
+    let rect = PxRect { x0: 5, y0: 7, x1: 33, y1: 29 };
+    let clipped = Renderer { clip: Some(rect), ..r };
+    let (mut canvas, end) = clipped.planned_backdrop(&ctx, &visible).unwrap();
+    clipped.draw_visible(&ctx, &mut canvas, &visible[end..], false, false);
+    assert!(canvas.byte_rows(Pack::Straight).is_some());
+    let reference = Renderer::new(&p, &NoFootage, r.opts).comp_frame(id, Tick::ZERO);
+    let want = reference.crop(5, 7, 28, 22).packed(Pack::Straight);
+    assert_eq!(canvas.pack_part(rect, Pack::Straight), want);
+    assert_eq!(r.comp_region_packed(id, Tick::ZERO, rect, Pack::Straight), want);
+}

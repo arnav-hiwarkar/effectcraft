@@ -1232,15 +1232,20 @@ impl<'a> Renderer<'a> {
             let Some(matte) = self.adjustment_matte(ctx, layer, size) else { return Region::Full };
             Some(matte)
         };
-        // (only such layers are drawn in part, see `Renderer::damage`; a run of 3D layers is rounded
-        // to the project's depth once, after its last)
-        if (self.clip.is_some() || self.active_accel().is_none()) && !layer.is_3d() && cache::pointwise(layer) {
-            self.adjust_canvas(ctx, &[(layer, opacity)], canvas, matte.as_deref());
-            return Region::Empty;
-        }
         let whole = color::PxRect { x0: 0, y0: 0, x1: size.0, y1: size.1 };
         let covered = matte.as_deref().map_or(whole, Coverage::rect);
         if covered.x0 >= covered.x1 || covered.y0 >= covered.y1 {
+            return Region::Empty;
+        }
+        // (only such layers are drawn in part, see `Renderer::damage`; a run of 3D layers is rounded
+        // to the project's depth once, after its last)
+        if (self.clip.is_some() || self.active_accel().is_none()) && !layer.is_3d() && cache::pointwise(layer) {
+            // Requesting writable pixels flushes deferred warps and can
+            // expand a shared byte backdrop into a full float canvas.
+            let live = self.clip.map_or(covered, |c| c.intersect(covered));
+            if live.x0 < live.x1 && live.y0 < live.y1 {
+                self.adjust_canvas(ctx, &[(layer, opacity)], canvas, matte.as_deref());
+            }
             return Region::Empty;
         }
         // Effects that read around a pixel need the comp below beyond the layer as well.
