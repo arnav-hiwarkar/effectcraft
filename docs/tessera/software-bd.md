@@ -149,6 +149,31 @@ geometric mean and worst case. No aggregate is issued for partial coverage.
   The three refusals are required and excluded from the means. This result
   alone cannot qualify a provider for release or general format coverage.
 
+### Checking for a local regression
+
+A good average can hide a loss at a delivery quality. For every scene
+and metric, `software-bd` also prints the largest fitted rate difference
+and its quality. Timed comparisons print the minimum fitted speed and
+its PSNR. The two extrema can occur at different qualities. Check each
+claimed regime separately. A 10× mean with a 2× minimum rules out a
+uniform 10× gain on the fitted interval.
+
+The tool splits the overlap at every knot from either ladder. On each
+piece it checks both ends and all interior stationary points of the
+cubic log ratio. A positive local rate penalty or a local slowdown
+beyond 1e-10 in log ratio blocks PASS even if the mean meets budget.
+Existing KILL rules take precedence. A HOLD identifies where to add
+paired measurements. Interpolation alone cannot prove a loss between
+samples. Keep all original points and recheck the expanded sweep.
+
+For example, at 30, 31, 32 and 33 dB, synthetic byte counts of
+100, 200, 400, 800 versus 99, 199, 210, 790 give −21.83% BD-rate.
+The candidate costs less at every knot, yet the fitted penalty reaches
++11.67% near 30.575 dB. Check that region before choosing a preset.
+
+The separate SVT and rav1e tools report fitted extrema for diagnosis
+only. SVT keeps its own budgets. The rav1e screen times just the encoder.
+
 ## Quality-only comparison for two named routes
 
 Use this mode to screen byte-changing experiments before spending time on
@@ -197,8 +222,8 @@ The report prints the five scores per point, then the shared interval
 and BD-rate per scene and metric. Use raw quality axes and the same
 overlap and monotonicity requirements as above. **KILL** (2) flags any
 positive BD-rate beyond 1e-10 in mean log ratio, even if other scenes
-win. **HOLD** (1) covers insufficient evidence, tool failures or invalid
-input. **PASS** (0) needs complete coverage with no regression. Check
+win. **HOLD** (1) covers local rate penalties, insufficient evidence,
+tool failures or invalid input. **PASS** (0) needs complete coverage with no regression. Check
 temporal outliers separately before promoting a route.
 
 For a live reference check, build the binary with `cargo build --manifest-path

@@ -64,10 +64,26 @@ fn faster_and_smaller_at_every_knot_can_still_cost_more_between_knots() {
     }
     assert!(scene.candidate.iter().zip(&scene.base).all(|(b, a)| b.bytes < a.bytes));
     let delta = curve::compare(&scene.base, &scene.candidate, 0).unwrap();
-    assert!(delta.log_rate < 0.0);
+    assert!(delta.rate.mean_log < 0.0);
     // Independent SciPy PchipInterpolator of log bytes, maximized on [30, 33].
-    assert!((100.0 * delta.peak.log_rate.exp_m1() - 11.669842675282446).abs() < 1e-9);
-    assert!((delta.peak.quality - 30.57534969).abs() < 1e-6);
+    assert!((100.0 * delta.rate.peak_log.exp_m1() - 11.669842675282446).abs() < 1e-9);
+    assert!((delta.rate.peak_quality - 30.57534969).abs() < 1e-6);
+    assert_eq!(evaluate(corpus, Mode::Promotion), Verdict::Hold);
+}
+
+#[test]
+fn a_tenfold_average_cannot_hide_one_slow_delivery_quality() {
+    let mut corpus = experiment("aom-av1", true);
+    let scene = corpus.scenes.get_mut("short").unwrap();
+    for point in &mut scene.candidate {
+        point.micros = Some(if point.kbps == 400 { 800 } else { 4 });
+    }
+    scene.base.sort_by_key(|p| p.kbps);
+    scene.candidate.sort_by_key(|p| p.kbps);
+    let time = scene.compare(0, true).unwrap().time.unwrap();
+    assert!((-time.mean_log).exp() > 10.0);
+    assert!((time.peak_log.exp() - 2.0).abs() < 1e-10);
+    assert!((time.peak_quality - scene.candidate[2].quality[0]).abs() < 1e-10);
     assert_eq!(evaluate(corpus, Mode::Promotion), Verdict::Hold);
 }
 
@@ -127,7 +143,7 @@ fn a_single_perceptual_regression_vetoes_equal_psnr_without_timing_claims() {
         point.quality[3] += shift;
     }
     let delta = curve::compare(&scene.base, &scene.candidate, 3).unwrap();
-    assert!(delta.log_rate < 0.0 && delta.peak.log_rate > 0.0);
+    assert!(delta.rate.mean_log < 0.0 && delta.rate.peak_log > 0.0);
     assert_eq!(evaluate(crossing, run.mode), Verdict::Hold);
 
     corpus.scenes.get_mut("moving4k").unwrap().base.truncate(3);
