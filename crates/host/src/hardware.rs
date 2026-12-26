@@ -59,6 +59,7 @@ impl VideoProvider {
 /// A trusted native helper. The command must name an absolute path and speak
 /// the video helper protocol. No executable is discovered or fetched.
 pub struct VideoAdapter {
+    probe: bool,
     provider: Option<VideoProvider>,
     command: Box<dyn Fn() -> Command + Send + Sync>,
     vt_points: Option<Vec<Point>>,
@@ -73,8 +74,15 @@ impl VideoAdapter {
         Self { provider: Some(provider), ..Self::unnamed(command) }
     }
 
+    /// Bind this trusted bridge to one API per child and require live probe
+    /// evidence. VT uses the existing exact rate-v1 trial instead.
+    pub fn probe(provider: VideoProvider, command: impl Fn() -> Command + Send + Sync + 'static) -> Self {
+        Self { probe: true, ..Self::new(provider, command) }
+    }
+
     fn unnamed(command: impl Fn() -> Command + Send + Sync + 'static) -> Self {
         Self {
+            probe: false,
             provider: None,
             command: Box::new(command),
             vt_points: None,
@@ -146,6 +154,14 @@ impl std::str::FromStr for VideoAdapter {
 
     fn from_str(spec: &str) -> Result<Self, String> {
         let (api, path) = spec.split_once('=').ok_or("expected API=ABSOLUTE_PATH for the video helper")?;
+        if let Some(name) = api.strip_suffix("-probe") {
+            let provider = if name.eq_ignore_ascii_case("vt") {
+                VideoProvider::VideoToolbox
+            } else {
+                VideoProvider::advertised(name).ok_or("expected vt, nvenc, amf, qsv or vaapi for a live video probe")?
+            };
+            return Ok(Self { probe: true, ..Self::at(provider, path.into())? });
+        }
         if api.eq_ignore_ascii_case("vt-rate-v1") {
             return Self::calibrated_vt(path);
         }
@@ -279,6 +295,22 @@ impl VideoHelperEncoder {
             (HardwareCodec::Hevc, _) => (Codec::Hevc, "main"),
             (HardwareCodec::Av1, _) => return Err(HardwareRefusal::Declined("the video helper protocol has no AV1".into())),
         };
+        if adapter.probe {
+            if r.quality.is_some() || self.vt_quality_permille.is_some() {
+                return Err(HardwareRefusal::Declined("live probe requires bitrate control".into()));
+            }
+            if !matches!((r.codec, r.bit_depth), (HardwareCodec::H264, 8) | (HardwareCodec::Hevc, 8 | 10)) {
+                return Err(HardwareRefusal::Declined("unsupported live probe depth".into()));
+            }
+            if adapter.provider == Some(VideoProvider::VideoToolbox) {
+                let point = serde_json::from_value(serde_json::json!({
+                    "codec":codec, "profile":profile, "bit_depth":r.bit_depth, "width":r.width, "height":r.height,
+                    "rate":r.rate, "keyint":r.keyint, "fallback_kbps":r.bitrate_kbps, "bitrate_kbps":r.bitrate_kbps
+                }))
+                .map_err(|_| HardwareRefusal::Declined("invalid VT bitrate probe".into()))?;
+                return self.open_calibrated_vt(adapter, &[point], r, by, stop);
+            }
+        }
         if adapter.provider.is_none() && r.bit_depth != 8 {
             return Err(HardwareRefusal::Declined("the unpinned example helper is 8-bit only".into()));
         }
@@ -302,6 +334,11 @@ impl VideoHelperEncoder {
         let mut command = (adapter.command)();
         if let Some(q) = self.vt_quality_permille {
             command.arg(format!("--vt-quality-permille={q}"));
+        }
+        if adapter.probe
+            && let Some(provider) = adapter.provider
+        {
+            command.env("EFFECTCRAFT_HW_PROVIDER", provider.name().to_ascii_lowercase());
         }
         let mut helper = if adapter.provider.is_some() {
             VideoHelper::start_adapter(command, self.options, by, stop)
@@ -363,7 +400,29 @@ impl VideoHelperEncoder {
                     helper.reject(&reason);
                     return Err(HardwareRefusal::Declined("invalid codec configuration or reorder depth".into()));
                 }
-                format!("{} (session reported by helper, device #{})", provider.name(), index + 1)
+                if adapter.probe {
+                    let (mode, packets) = opened
+                        .confirmed_probe(provider.name(), &params, r.bit_depth)
+                        .ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent live probe".into()))?;
+                    format!(
+                        "{} (helper reported forced IDR, {packets} checked packets, device #{}), {profile} {}-bit {}x{} at {}/{}, {mode} request {} kbps, driver controls unverified",
+                        provider.name(),
+                        index + 1,
+                        r.bit_depth,
+                        r.width,
+                        r.height,
+                        r.rate[0],
+                        r.rate[1],
+                        r.bitrate_kbps
+                    )
+                } else {
+                    if let Some(bridge) = &opened.bridge
+                        && bridge.confirmed_request(provider.name(), profile, r.bit_depth, params.bitrate_kbps).is_none()
+                    {
+                        return Err(HardwareRefusal::Declined("inconsistent provider rate receipt".into()));
+                    }
+                    format!("{} (session reported by helper, device #{})", provider.name(), index + 1)
+                }
             } else {
                 format!("{} ({}, {}), helper {}", device.api, device.name, device.driver, helper.version())
             };
@@ -371,9 +430,10 @@ impl VideoHelperEncoder {
                 return Err(HardwareRefusal::Declined("the video helper did not open in time".into()));
             }
             let description = if let Some(p) = plan {
-                let mode = adapter.provider.and_then(|provider| {
-                    opened.bridge.as_ref()?.confirmed_request(provider.name(), profile, r.bit_depth, p.average)
-                }).ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent provider rate receipt".into()))?;
+                let mode = adapter
+                    .provider
+                    .and_then(|provider| opened.bridge.as_ref()?.confirmed_request(provider.name(), profile, r.bit_depth, p.average))
+                    .ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent provider rate receipt".into()))?;
                 format!("{description}, {}-bit, {mode} request {} kbps, 5% video size guard, driver controls unverified", r.bit_depth, p.average)
             } else {
                 description
@@ -404,6 +464,9 @@ impl HardwareJob for Job<'_> {
     }
     fn on_hardware(&self) -> bool {
         self.opened.hardware
+    }
+    fn hardware_execution_unverified(&self) -> bool {
+        self.opened.bridge.is_some()
     }
     fn quality_point(&self) -> Option<(&'static str, u16)> {
         self.opened.vt_quality_permille.map(|q| ("VT quality", q))

@@ -169,6 +169,11 @@ pub trait HardwareJob: Send {
     fn description(&self) -> String;
     /// Whether the encoder itself says that this job runs on video hardware.
     fn on_hardware(&self) -> bool;
+    /// An external bridge can force an encoder API and check packets while
+    /// lacking vendor readback of the implementation that ran the session.
+    fn hardware_execution_unverified(&self) -> bool {
+        false
+    }
     /// A provider-specific scale label and a confirmed control value in thousandths.
     /// This is a requested control, not a measure of reconstructed quality.
     fn quality_point(&self) -> Option<(&'static str, u16)> {
@@ -386,7 +391,13 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
     }
     match opened {
         Ok(hardware) => {
-            let what = if hardware.job.on_hardware() { "hardware encoder" } else { "external encoder (it does not say that it is hardware)" };
+            let what = if hardware.job.hardware_execution_unverified() {
+                "external encoder (hardware execution unverified)"
+            } else if hardware.job.on_hardware() {
+                "hardware encoder"
+            } else {
+                "external encoder (it does not say that it is hardware)"
+            };
             let description = format!("{what}: {}", hardware.job.description());
             cx.note_hardware(Ok(Receipt { description, traffic: hardware.traffic.clone(), quality_point: hardware.job.quality_point() }));
             Ok(Some(hardware))

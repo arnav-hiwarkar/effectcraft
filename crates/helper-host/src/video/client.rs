@@ -296,8 +296,9 @@ impl<'a> VideoHelper<'a> {
         VideoHelper::launch(cmd, opts, Some(deadline(start_timeout)), stop, BLOCK_ID.into())
     }
 
-    /// Start one explicitly named adapter. Multiple API names for the same executable
-    /// share crash accounting. Never persist a local program path in the block list.
+    /// Start one explicitly named adapter. Never persist a local program path in the block list.
+    /// Legacy launches share crash accounting. A bridge explicitly bound to an API
+    /// by the caller must not disable the other APIs on the same executable.
     pub fn start_adapter(cmd: Command, opts: Options, start_by: Instant, stop: Option<&'a AtomicBool>) -> Result<Self, VideoError> {
         use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -307,6 +308,9 @@ impl<'a> VideoHelper<'a> {
         }
         let mut key = DefaultHasher::new();
         path.canonicalize().as_deref().unwrap_or(path).hash(&mut key);
+        if let Some((_, Some(api))) = cmd.get_envs().find(|(name, _)| *name == "EFFECTCRAFT_HW_PROVIDER") {
+            api.hash(&mut key);
+        }
         let block_id = format!("{BLOCK_ID}-{:016x}", key.finish());
         Self::launch(cmd, opts, Some(start_by), stop, block_id)
     }
