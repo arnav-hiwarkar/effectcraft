@@ -357,3 +357,30 @@ fn original_survives_padding_reuse_and_cpu_fallback() {
         }
     }
 }
+
+#[test]
+fn adjustment_finish_rounds_like_a_separate_depth_pass() {
+    use crate::{context::Enc, ops};
+    use effectcraft_raster::Image;
+
+    let Some(gpu) = gpu() else { return };
+    let g = gpu.context();
+    let mut e = Enc::new(g);
+    let mut img = Image::new(53, 37);
+    for (i, p) in img.data.iter_mut().enumerate() {
+        let a = (i % 31) as f32 / 30.0;
+        *p = [a * 1.3, a * -0.1, a * 0.5, a];
+    }
+    let canvas = g.upload_image(&img).unwrap();
+    img.data.reverse();
+    let adjusted = g.upload_image(&img).unwrap();
+    img.data.rotate_left(13);
+    let mask = g.upload_image(&img).unwrap();
+    let raw = ops::adjust_mix(&mut e, &canvas, &adjusted, &mask, 0.75, None);
+    for levels in [255.0, 32768.0] {
+        let want = ops::quantize(&mut e, &raw, levels);
+        let got = ops::adjust_mix(&mut e, &canvas, &adjusted, &mask, 0.75, Some(levels));
+        assert_eq!(got.levels, Some(levels));
+        assert_eq!(e.download(&got).unwrap(), e.download(&want).unwrap());
+    }
+}

@@ -206,13 +206,14 @@ pub fn channel_mix(e: &mut Enc, canvas: &GpuImage, tmp: &GpuImage, channels: [bo
 }
 
 /// Adjustment layer finish: move `canvas` toward `adjusted` by `matte`'s alpha × `opacity`.
-pub fn adjust_mix(e: &mut Enc, canvas: &GpuImage, adjusted: &GpuImage, matte: &GpuImage, opacity: f32) -> GpuImage {
+pub fn adjust_mix(e: &mut Enc, canvas: &GpuImage, adjusted: &GpuImage, matte: &GpuImage, opacity: f32, levels: Option<f32>) -> GpuImage {
     let (rows, stride) = e.image_rows(matte);
     let mut p = Params::default();
     p.u[0][0] = stride;
-    p.f[0][0] = opacity;
-    let out = e.scratch(canvas.width, canvas.height);
+    p.f[0] = [opacity, levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v), 0.0];
+    let mut out = e.scratch(canvas.width, canvas.height);
     e.pixels("adjust_mix", &p, canvas, Some(adjusted), &out, Some(&rows));
+    out.levels = levels;
     out
 }
 

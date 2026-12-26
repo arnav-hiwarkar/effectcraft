@@ -649,12 +649,14 @@ fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canv
     if let Some(c) = pipe.to_blend() {
         adjusted = ops::convert(e, &adjusted, &c);
     }
+    // draw_layers rounds after each 2D layer, but only after the entire 3D run.
+    let levels = if layer.is_3d() { None } else { pipe.levels };
     *canvas = if layer.blend_mode == BlendMode::Normal {
-        ops::adjust_mix(e, canvas, &adjusted, &matte, opacity)
+        ops::adjust_mix(e, canvas, &adjusted, &matte, opacity, levels)
     } else {
         // The adjusted comp is a layer in that mode over the comp below (#2618).
         let iso = ops::matte(e, &adjusted, &matte, effectcraft_project::MatteKind::Alpha);
-        ops::blend_full(e, canvas, &iso, layer.blend_mode, opacity, layer.id.0 as u32, None)
+        ops::blend_full(e, canvas, &iso, layer.blend_mode, opacity, layer.id.0 as u32, levels)
     };
     Some(())
 }
