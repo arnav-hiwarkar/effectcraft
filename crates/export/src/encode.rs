@@ -1184,21 +1184,22 @@ struct Repeats<'a> {
     raw_cycle: Option<&'a crate::frontier::Cycle>,
     independent: bool,
     compare: Option<ProResComparison>,
+    seeding_rgba: bool,
     /// The last batch's last picture with its sample, for a hold that goes on.
     last: Option<(Arc<Pixels>, Arc<Packet>)>,
 }
 
 impl Repeats<'_> {
-    fn new(format: OutputFormat, depth: BitDepth, strict: bool, threads: usize) -> Self {
-        // Only 8-bit serial jobs have a separate RGBA reuse slot.
+    fn new(format: OutputFormat, depth: BitDepth, strict: bool, serial_slot: bool) -> Self {
         let deep = depth != BitDepth::Bpc8;
-        let compare = strict && !cfg!(target_arch = "wasm32") && format == OutputFormat::ProRes && (deep || threads > 1);
+        let compare = strict && !cfg!(target_arch = "wasm32") && format == OutputFormat::ProRes;
         Self {
             producer: None,
             #[cfg(not(target_arch = "wasm32"))]
             raw_cycle: None,
             independent: matches!(format, OutputFormat::ProRes | OutputFormat::Uncompressed),
             compare: compare.then_some(ProResComparison { deep, skip: 0 }),
+            seeding_rgba: serial_slot && !deep,
             last: None,
         }
     }
@@ -1240,12 +1241,17 @@ impl Repeats<'_> {
             return encode_raw_cycle(encoders, frames, start, &slots, cap, encoded, emit);
         }
         let mut next = start;
+        // Only the opening batch can seed a reserved serial slot. While live,
+        // that slot uses encode_reusing instead. If admission or seeding failed,
+        // or the slot was dropped after misses, compare the live batch here.
+        let seeding = std::mem::take(&mut self.seeding_rgba);
+        let mut compare = self.compare.as_mut().filter(|_| !seeding);
         // A render window can end inside a hold even when the next renderer
         // returns a fresh allocation. Check the seam before the interior so
         // the full-comparison backoff sees changes in display order.
         let mut equal = |a: &Arc<Pixels>, b: &Arc<Pixels>| {
             Arc::ptr_eq(a, b)
-                || self.compare.as_mut().is_some_and(|c| {
+                || compare.as_deref_mut().is_some_and(|c| {
                     // Charge full-plane reads even when this batch never enters
                     // encode_batch. Emitting the held packet is timed separately.
                     let started = Instant::now();
@@ -1968,7 +1974,7 @@ async fn movie_attempt<'a>(
 
     // Encode the first batch before creating tracks: encoders finalise their config on frame 1.
     let producer = priors::Producer::new(job, comp, (w, h));
-    let mut repeats = Repeats::new(fmt, job.project.settings.bit_depth, job.options.strict_footage, rayon::current_num_threads());
+    let mut repeats = Repeats::new(fmt, job.project.settings.bit_depth, job.options.strict_footage, reuse.is_some());
     repeats.producer = producer.as_ref();
     #[cfg(not(target_arch = "wasm32"))]
     if fmt == OutputFormat::Uncompressed {
@@ -2430,7 +2436,7 @@ mod tests {
 
     #[test]
     fn serial_seed_takes_the_last_held_picture_and_packet_without_copying() {
-        let mut repeats = Repeats::new(OutputFormat::ProRes, BitDepth::Bpc8, true, 1);
+        let mut repeats = Repeats::new(OutputFormat::ProRes, BitDepth::Bpc8, true, true);
         let bytes = vec![42; 32];
         let input = bytes.as_ptr();
         let picture = Arc::new(Pixels::Rgba(bytes));
@@ -2451,7 +2457,7 @@ mod tests {
         for cap in [Some(1), None] {
             let mut encoders: Vec<Box<dyn VideoEncoder>> = (0..3).map(|_| Box::new(make()) as _).collect();
             let mut reference = make();
-            let mut repeats = Repeats::new(OutputFormat::Uncompressed, BitDepth::Bpc8, true, 3);
+            let mut repeats = Repeats::new(OutputFormat::Uncompressed, BitDepth::Bpc8, true, false);
             let mut frames = Vec::new();
             let mut pointers = Vec::new();
             let mut expected = Vec::new();
@@ -2500,7 +2506,7 @@ mod tests {
     #[test]
     fn held_mov_samples_share_the_staged_payload_across_batches_and_keep_the_cut_index() {
         let mut encoders: Vec<Box<dyn VideoEncoder>> = vec![Box::new(Numbered(0))];
-        let mut repeats = Repeats::new(OutputFormat::Uncompressed, BitDepth::Bpc8, true, 1);
+        let mut repeats = Repeats::new(OutputFormat::Uncompressed, BitDepth::Bpc8, true, false);
         let pose = Arc::new(Pixels::Rgba(vec![42; 4]));
         let mut first = vec![pose.clone(); 12];
         let mut second = [pose.clone(), pose, Arc::new(Pixels::Rgba(vec![17; 4]))];
@@ -2576,7 +2582,7 @@ mod tests {
             ids
         };
         let picture = |v| Arc::new(Pixels::Rgba(vec![v; 2048]));
-        let mut repeats = Repeats::new(OutputFormat::ProRes, BitDepth::Bpc8, true, 3);
+        let mut repeats = Repeats::new(OutputFormat::ProRes, BitDepth::Bpc8, true, false);
         let last = picture(4);
         // Two distinct equal allocations followed by a run mixing equality and pointer identity.
         let mut first = [picture(3), picture(3), picture(4), last.clone(), last.clone()];
@@ -2585,14 +2591,50 @@ mod tests {
         assert_eq!(workers(&mut repeats, &mut [last, picture(4), next.clone()]), [1, 1, 1]);
         assert_eq!(workers(&mut repeats, &mut [next]), [1]);
         assert!(repeats.last.is_none());
-        for (format, depth, strict, threads) in [
-            (OutputFormat::Uncompressed, BitDepth::Bpc8, true, 3),
-            (OutputFormat::H264, BitDepth::Bpc8, true, 3),
-            (OutputFormat::ProRes, BitDepth::Bpc16, true, 3),
-            (OutputFormat::ProRes, BitDepth::Bpc8, true, 1),
-            (OutputFormat::ProRes, BitDepth::Bpc8, false, 3),
+        for (format, depth, strict, slot) in [
+            (OutputFormat::Uncompressed, BitDepth::Bpc8, true, false),
+            (OutputFormat::H264, BitDepth::Bpc8, true, false),
+            (OutputFormat::ProRes, BitDepth::Bpc16, true, false),
+            (OutputFormat::ProRes, BitDepth::Bpc8, true, true),
+            (OutputFormat::ProRes, BitDepth::Bpc8, false, false),
         ] {
-            assert_eq!(workers(&mut Repeats::new(format, depth, strict, threads), &mut [picture(1), picture(1)]), [0, 1]);
+            assert_eq!(workers(&mut Repeats::new(format, depth, strict, slot), &mut [picture(1), picture(1)]), [0, 1]);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn serial_prores_compares_when_a_slot_is_denied_or_lost_after_opening() {
+        for slot in [false, true] {
+            let mut repeats = Repeats::new(OutputFormat::ProRes, BitDepth::Bpc8, true, slot);
+            let mut encoders: Vec<Box<dyn VideoEncoder>> = vec![Box::new(Numbered(0))];
+            let mut indices = Vec::new();
+            // The second call represents returning from serial reuse after
+            // the slot lost its input. Every allocation is distinct.
+            for start in [0, 2] {
+                let picture = || Arc::new(Pixels::Rgba(vec![42; 2048]));
+                let mut frames = vec![picture(), picture()];
+                if start != 0 {
+                    let mut changed = vec![42; 2048];
+                    changed[1903] ^= 1;
+                    frames.push(Arc::new(Pixels::Rgba(changed)));
+                }
+                repeats
+                    .encode(
+                        &mut encoders,
+                        &mut frames,
+                        start,
+                        None,
+                        |_| {},
+                        |run| {
+                            indices.extend(run.samples().map(|ps| ps[0].data[1]));
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                assert!(repeats.last.is_none());
+            }
+            assert_eq!(indices, [0, u8::from(slot), 2, 2, 4]);
         }
     }
 
@@ -2600,7 +2642,7 @@ mod tests {
     #[test]
     fn prores_holds_cross_single_picture_batches_until_an_unprobed_alpha_change() {
         let mut encoders: Vec<Box<dyn VideoEncoder>> = vec![Box::new(Numbered(0))];
-        let mut repeats = Repeats::new(OutputFormat::ProRes, BitDepth::Bpc8, true, 2);
+        let mut repeats = Repeats::new(OutputFormat::ProRes, BitDepth::Bpc8, true, false);
         let mut indices = Vec::new();
         let hold = 12;
         for index in 0..=hold {
@@ -2647,7 +2689,7 @@ mod tests {
             let expected: Vec<_> = frames.iter().enumerate().map(|(i, p)| reference.encode(p, i as u64).unwrap().remove(0)).collect();
             for cap in [None, Some(1)] {
                 let mut encoders: Vec<Box<dyn VideoEncoder>> = vec![Box::new(make()), Box::new(make())];
-                let mut repeats = Repeats::new(OutputFormat::ProRes, BitDepth::Bpc8, true, 2);
+                let mut repeats = Repeats::new(OutputFormat::ProRes, BitDepth::Bpc8, true, false);
                 let mut actual = Vec::new();
                 repeats
                     .encode(
@@ -2742,7 +2784,7 @@ mod tests {
             let expected: Vec<_> = frames.iter().enumerate().map(|(i, p)| reference.encode(p, i as u64).unwrap().remove(0)).collect();
             let calls = AtomicUsize::new(0);
             let mut encoders: Vec<Box<dyn VideoEncoder + '_>> = vec![Box::new(Counted(make(), &calls))];
-            let mut repeats = Repeats::new(OutputFormat::ProRes, depth, true, threads);
+            let mut repeats = Repeats::new(OutputFormat::ProRes, depth, true, threads == 1);
             let mut actual = Vec::new();
             // Each batch has a live renderer tail, but no two inputs share an Arc.
             for range in [0..1, 1..11, 11..13] {
