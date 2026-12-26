@@ -379,3 +379,58 @@ fn echo_reuses_the_processed_picture_only_at_the_requested_job_tick() {
     assert_eq!(restored.img, original.img);
     assert!(return_builds < builds);
 }
+
+/// A plain Echo can have no reusable nested source even when the cropped
+/// picture fits. The two fractions share endpoints, but not mixed pixels.
+#[test]
+fn first_echo_reuses_each_fractional_mix_on_return() {
+    use crate::pipeline::MASKED_SOURCE_BUILDS;
+    use effectcraft_effects::EffectHost;
+    use effectcraft_project::FrameBlend;
+
+    let (mut p, cid, comp) = super::setup();
+    let rate = FrameRate::FPS_30;
+    let mut inner = Comp::new(513, 257, rate, comp.duration);
+    let mut dot = super::solid(&mut p, &inner, [1.0, 0.4, 0.1], 8, 6);
+    dot.props.prop_mut("transform/position").unwrap().keys = vec![
+        Keyframe::new(Tick::ZERO, Value::Vec3([86.0, 64.0, 0.0])),
+        Keyframe::new(rate.tick_of(1), Value::Vec3([108.0, 64.0, 0.0])),
+    ];
+    inner.layers.push(dot);
+    let item = p.add_item("Moving", Label::Red, None, ItemKind::Comp(inner.into()));
+    let mut pre = build::layer(&mut p, &comp, "Echo", LayerSource::Comp { item }, (513, 257), None);
+    pre.switches.frame_blend = FrameBlend::FrameMix;
+    let mut remap = Ids(&mut p.next_id).prop("timeRemap", "Time Remap", Value::Scalar(0.0));
+    remap.keys = vec![
+        Keyframe::new(rate.tick_of(1), Value::Scalar(0.25 / 30.0)),
+        Keyframe::new(rate.tick_of(2), Value::Scalar(0.75 / 30.0)),
+    ];
+    pre.props.children.push(remap.into());
+    super::add_effect_200(&mut p, &mut pre, "ec.time.echo", &[]);
+    let outer = p.comp_mut(cid).unwrap();
+    outer.enable_frame_blending = true;
+    outer.layers.push(pre);
+
+    for job in [None, Some(12)] {
+        let cache = crate::LayerCache::default();
+        let mut r = crate::Renderer::new(&p, &crate::NoFootage, crate::RenderOpts::default());
+        r.job = job;
+        r.set_generated_echo_job(12);
+        r.cache = Some(&cache);
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), rate.tick_of(2));
+        let layer = &ctx.comp.layers[0];
+        let host = crate::FxHost { r: &r, ctx: &ctx, layer, origin: [0.0; 2], index: 0, original: None, aux: &Default::default() };
+        let read = |n| {
+            MASKED_SOURCE_BUILDS.set(0);
+            let buf = host.self_at(rate.tick_of(n).seconds(), usize::MAX).unwrap();
+            (buf, MASKED_SOURCE_BUILDS.get())
+        };
+        let (first, cold) = read(1);
+        let (second, _) = read(2);
+        assert_ne!(first.img, second.img);
+        let (again, warm) = read(1);
+        assert!(warm < cold);
+        assert_eq!(again.img, first.img);
+        assert_eq!(again.offset, first.offset);
+    }
+}

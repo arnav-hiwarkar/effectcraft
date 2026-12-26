@@ -52,11 +52,9 @@ impl Renderer<'_> {
             None if self.depth == 1 => self.job?,
             _ => return None,
         };
-        if effects == 0
-            || !std::ptr::eq(self.project, ctx.project)
+        if !std::ptr::eq(self.project, ctx.project)
             || self.partial.is_some_and(|p| p.load(std::sync::atomic::Ordering::Relaxed))
             || !self.compacts(ctx, layer)
-            || self.cache_to_keep().is_none()
             || self.active_accel().is_some()
             || self.profile.is_some()
             || !ctx.property_overrides.is_empty()
@@ -65,9 +63,13 @@ impl Renderer<'_> {
             || !std::ptr::eq(ctx.comp.layer(layer.id)?, layer)
             || self.proxy_for(item).is_some()
             || crate::fx_host::has_essential_overrides(layer)
-            || crate::frames::frame_blend_mode(ctx, layer) == FrameBlend::PixelMotion
             || has_expression(&layer.props)
         {
+            return None;
+        }
+        let cache = self.cache_to_keep()?;
+        let blend = crate::frames::frame_blend_mode(ctx, layer);
+        if blend == FrameBlend::PixelMotion {
             return None;
         }
         let stack = layer.effects()?;
@@ -84,14 +86,21 @@ impl Renderer<'_> {
             processed = true;
         }
         let inner = self.project.comp(item)?;
-        if !processed
-            || !inner.layers.iter().all(|l| {
-                matches!(l.source, LayerSource::Shape | LayerSource::Solid { .. } | LayerSource::Null)
-                    && !l.is_3d()
-                    && !has_expression(&l.props)
-                    && !l.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled))
-            })
-        {
+        let scale = if inner.preserve_resolution { self.opts.scale.max(1.0) } else { self.opts.scale };
+        let (w, h) = crate::frame_size(inner.width, inner.height, scale);
+        let canvas = (w as usize).saturating_mul(h as usize);
+        // First-effect Echo normally shares the nested picture. That lookup
+        // requires a media job, no frame blending and room for the *whole*
+        // canvas. Only fill these known misses, without a second held-key walk.
+        if !processed && self.job.is_some() && blend == FrameBlend::Off && cache.keeps(canvas) {
+            return None;
+        }
+        if !inner.layers.iter().all(|l| {
+            matches!(l.source, LayerSource::Shape | LayerSource::Solid { .. } | LayerSource::Null)
+                && !l.is_3d()
+                && !has_expression(&l.props)
+                && !l.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled))
+        }) {
             return None;
         }
         // Even the same source time can have a different blur radius or
@@ -108,8 +117,6 @@ impl Renderer<'_> {
         self.nested_look().hash(&mut key);
         self.software_preview.hash(&mut key);
         hash_debug(&mut key, &self.opts);
-        let scale = if inner.preserve_resolution { self.opts.scale.max(1.0) } else { self.opts.scale };
-        let (w, h) = crate::frame_size(inner.width, inner.height, scale);
-        Some((key.key(), (w as usize).saturating_mul(h as usize)))
+        Some((key.key(), canvas))
     }
 }
