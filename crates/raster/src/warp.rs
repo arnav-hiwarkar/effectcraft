@@ -2499,6 +2499,15 @@ mod tests {
             assert!(HALF_PIXELS.get() * 10 < filtered);
             same(&patch.crop(-i64::from(x), -i64::from(y), size.0, size.1), &reference);
 
+            let clip = Some(Rect::new(2.0, 1.0, 7.0, 6.0));
+            let mut tile = Image::new(5, 5);
+            tile.blend_from(&reference.crop(2, 1, 5, 5), BlendMode::Normal, 0.75, 0);
+            HALF_PIXELS.set(0);
+            let (patch, x, y) = source.isolated_shutter_window(size, &poses, sampling, 0.75, clip).unwrap();
+            assert!(HALF_PIXELS.get() * 10 < filtered);
+            assert!(x >= 2 && y >= 1 && x + patch.width <= 7 && y + patch.height <= 6);
+            same(&patch.crop(2 - i64::from(x), 1 - i64::from(y), 5, 5), &tile);
+
             let mut actual = test_image(size.0, size.1, 14);
             let mut expected = actual.clone();
             expected.blend_from(&reference, BlendMode::Normal, 1.0, 0);
@@ -2516,6 +2525,29 @@ mod tests {
             source.accumulate(&mut reused, &other, sampling, 1.0);
             same(&reused, &fresh);
         }
+    }
+
+    #[test]
+    fn distant_minified_poses_share_the_full_reduction_when_their_union_is_dense() {
+        let src = test_image(513, 385, 29);
+        let first = Mat3::scale(vec2(0.2, 0.2));
+        let last = Mat3::translate(vec2(-94.25, -70.25)) * first;
+        let mut source = WarpSource::new(&src);
+        let mut actual = Image::new(47, 37);
+        let opts = WarpOpts::default();
+        HALF_PIXELS.set(0);
+        assert!(source.blend_shutter(&mut actual, &[first, last], &opts));
+        let filtered = HALF_PIXELS.get();
+        let mut next = Image::new(47, 37);
+        source.accumulate(&mut next, &first, opts.sampling, 1.0);
+        assert!(filtered > 0 && HALF_PIXELS.get() == filtered);
+        let mut sum = Image::new(47, 37);
+        for pose in [first, last] {
+            accumulate_warp(&mut sum, &src, &pose, opts.sampling, 0.5);
+        }
+        let mut expected = Image::new(47, 37);
+        expected.blend_from(&sum, BlendMode::Normal, 1.0, 0);
+        assert_eq!(actual, expected);
     }
 
     #[test]
