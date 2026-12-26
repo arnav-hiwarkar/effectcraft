@@ -27,7 +27,12 @@ impl Layout {
 
 fn compatible(leader: &OutputModule, other: &OutputModule) -> bool {
     let valid = |o: &OutputModule| o.format.is_audio_only() && matches!(o.audio_channels, 1 | 2) && (8_000..=192_000).contains(&o.audio_sample_rate);
-    valid(leader) && valid(other) && leader.audio_sample_rate == other.audio_sample_rate
+    // Measure the delivered layout. Mono cancellation changes both gates
+    // and sample peaks, so only equal layouts can share a normalized mix.
+    valid(leader)
+        && valid(other)
+        && leader.audio_sample_rate == other.audio_sample_rate
+        && (leader.audio_channels == other.audio_channels || std::env::var_os(super::loudness::TARGET).is_none())
 }
 
 struct Writer {
@@ -50,6 +55,9 @@ impl Writer {
         let mut report = Report { path: path.into(), width, height, frames: total, bytes: expected, audio: true, ..Default::default() };
         report.timing.frames = total;
         report.timing.encoder = format!("{}, shared PCM mix", output.format.label());
+        if let Some(level) = job.pcm_level.get() {
+            report.timing.encoder.push_str(&format!(", {level}"));
+        }
         report.timing.renderer = "none was needed".into();
         let (mut file, stage) = StagedFile::open(report)?;
         file.write_all(&header).map_err(io)?;

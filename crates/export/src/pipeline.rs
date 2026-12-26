@@ -535,6 +535,7 @@ pub(crate) struct Cx<'a> {
     pub(crate) sequence_repeats: std::sync::atomic::AtomicU64,
     pub(crate) matte_hits: std::sync::atomic::AtomicU64,
     pub png: std::sync::OnceLock<crate::sequence_encode::Png>,
+    pub(crate) pcm_level: std::sync::OnceLock<String>,
     pub vector_failure: std::sync::OnceLock<String>,
     /// [`Renderer::partial`]
     partial: std::sync::atomic::AtomicBool,
@@ -744,6 +745,7 @@ impl<'a> Cx<'a> {
             sequence_repeats: Default::default(),
             matte_hits: Default::default(),
             png: Default::default(),
+            pcm_level: Default::default(),
             vector_failure: Default::default(),
             partial: Default::default(),
             job,
@@ -870,6 +872,9 @@ impl<'a> Cx<'a> {
                 format!("{}, intermediate passthrough ({method})", self.job.output.effective_prores_profile().label())
             } else {
                 let mut label = describe_encoder(self.job.output, self.hardware.get());
+                if let Some(level) = self.pcm_level.get() {
+                    label.push_str(&format!(", {level}"));
+                }
                 if frames > 0 && reused_frames == frames && matches!(self.hardware.get(), Some(Err(_))) && crate::hardware::takes(self.job.output.format) {
                     label.push_str(", complete cached software video reused");
                 }

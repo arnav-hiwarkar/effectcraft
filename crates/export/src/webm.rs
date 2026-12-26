@@ -29,6 +29,8 @@ use crate::{Cx, ExportError, OutputModule, Report, Result, State, io, wants_audi
 
 pub(crate) mod cluster;
 #[cfg(not(target_arch = "wasm32"))]
+mod loudness;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod pcm;
 mod vp9;
 use cluster::{Packet, write_clusters};
@@ -743,6 +745,8 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State, mut 
     // block needs to fit in usize.
     let frames = (end - start).max(0) as u64;
     let header = audio_header(aiff, channels, sr, fmt, frames)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut normalization = loudness::Normalization::prepare(job, st, start, frames)?;
     let data = frames * u64::from(channels * bytes_per_sample);
     let size = header.len() as u64 + data + data % 2;
     let streaming = job.sink.is_some() || job.options.strict_footage;
@@ -779,7 +783,13 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State, mut 
         let k = u64::from(sr).min(frames - done);
         let sample = start + done as i64;
         let input = if batch.is_some() { 2 } else { channels as u8 };
-        let block = job.timed(Stage::Audio, || PcmBlock::read(job, sample, k as usize, sr, input));
+        let block = job.timed(Stage::Audio, || -> Result<PcmBlock> {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(level) = &mut normalization {
+                return level.next(job, sample, k as usize);
+            }
+            Ok(PcmBlock::read(job, sample, k as usize, sr, input))
+        })?;
         let pcm = if let Some(outputs) = &mut batch {
             outputs.encode(job, &block)?
         } else {
