@@ -6,7 +6,7 @@ use effectcraft_time::FrameRate;
 
 // Two panels meet at x=128. The red square travels behind both of them.
 // On the optional pulse its top row escapes above the panels at y=15.
-fn panels(right: f64, pulse: bool) -> (Project, ItemId) {
+pub(crate) fn panels(right: f64, pulse: bool) -> (Project, ItemId) {
     let rate = FrameRate::FPS_25;
     let mut project = Project::default();
     let mut comp = Comp::new(256, 64, rate, rate.tick_of(64));
@@ -49,7 +49,7 @@ fn with_job<T>((project, comp): &(Project, ItemId), inspect: impl FnOnce(&Job<'_
 #[test]
 fn swept_hold_requires_a_stationary_writer_at_every_pixel() {
     let frames: Vec<_> = (1..64).collect();
-    let holds = |scene| with_job(&scene, |job| Certifier::holds_batch(job, 0, &frames));
+    let holds = |scene| with_job(&scene, |job| Certifier::holds_batch(&crate::Cx::new(job), 0, &frames));
     assert!(holds(panels(176.0, false)));
     assert!(!holds(panels(177.0, false)), "one uncovered column at the seam");
     assert!(!holds(panels(176.0, true)), "one uncovered row in the middle");

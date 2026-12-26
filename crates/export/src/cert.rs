@@ -4,7 +4,7 @@
 pub mod saliency;
 mod visibility;
 #[cfg(test)]
-mod visibility_tests;
+pub(crate) mod visibility_tests;
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -150,12 +150,15 @@ impl<'a> Certifier<'a> {
     /// Use a singleton range for independent motion, or a longer range for a hold.
     /// An unsupported layer invalidates the entire walk, including damage.
     pub fn new(job: &'a Job<'_>, reference: u64, valid_frames: Range<u64>) -> Option<Self> {
-        let count = valid_frames.end.checked_sub(valid_frames.start)?;
         let comp = job.project.comp(job.comp)?;
+        Self::prepare(job, comp, native_plan(job, comp)?, reference, valid_frames)
+    }
+
+    fn prepare(job: &'a Job<'_>, comp: &Comp, plan: ExportPlan<'_>, reference: u64, valid_frames: Range<u64>) -> Option<Self> {
+        let count = valid_frames.end.checked_sub(valid_frames.start)?;
         if !(1..=MAX_FRAMES).contains(&count) {
             return None;
         }
-        let plan = native_plan(job, comp)?;
         let size = (comp.width, comp.height);
         let canvas = PxRect { x0: 0, y0: 0, x1: size.0, y1: size.1 };
         let mut hash = Hash128::default();
@@ -225,13 +228,21 @@ impl<'a> Certifier<'a> {
 
     /// Prove one picture at unchanged canvas coordinates for this entire batch.
     /// The caller must supply a completed reference from the same job and packer.
-    pub(crate) fn holds_batch(job: &'a Job<'_>, reference: u64, frames: &[u64]) -> bool {
+    pub(crate) fn holds_batch(cx: &'a crate::Cx<'_>, reference: u64, frames: &[u64]) -> bool {
         let Some(&first) = frames.first() else { return false };
         if frames.len() > MAX_FRAMES as usize || frames.windows(2).any(|pair| pair[0].checked_add(1) != Some(pair[1])) {
             return false;
         }
         let Some(end) = first.checked_add(frames.len() as u64) else { return false };
-        let Some(proof) = Self::new(job, reference, first..end) else { return false };
+        let job = cx.job;
+        if !job.options.strict_footage || job.options.staged_timeline || cx.choice().is_none_or(|c| c.renderer != crate::JobRenderer::Cpu) {
+            return false;
+        }
+        // Only the settled movie path can carry the reference's read record
+        // through an attached queue. Keep the public tile proof detached.
+        let Some(comp) = job.project.comp(job.comp) else { return false };
+        let plan = if job.output.format.is_movie() { movie_plan(job, comp) } else { native_plan(job, comp) };
+        let Some(proof) = plan.and_then(|plan| Self::prepare(job, comp, plan, reference, first..end)) else { return false };
         // Decline every changed Tint, even one behind a fixed cover.
         if proof.planes.iter().any(|p| p.changed_tint.is_some()) {
             return false;
@@ -1136,7 +1147,7 @@ mod tests {
                 sink: None,
                 options: crate::JobOptions { strict_footage: true, stop: Some(&stop), ..Default::default() },
             };
-            Certifier::holds_batch(&job, reference, frames)
+            Certifier::holds_batch(&crate::Cx::new(&job), reference, frames)
         };
         assert!(holds(&project, 0, &[1, 2]));
         assert!(!holds(&project, 0, &[1, 3]), "gaps");

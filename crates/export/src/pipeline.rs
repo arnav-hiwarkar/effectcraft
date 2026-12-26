@@ -1228,34 +1228,45 @@ impl<'a> Cx<'a> {
     /// One immutable picture for the entire interval. Both shared callers keep
     /// their packer fixed for the life of Held. No converted sample changes place.
     fn certified_picture<T: Picture>(&self, comp: &Comp, ks: &[u64], before: Option<&Last<T>>, renderer: &Renderer<'_>, input: T::Packing) -> Option<Last<T>> {
-        if !self.can_hold() || self.kept.get().is_some() || !std::ptr::eq(comp, self.comp()?) || self.choice()?.renderer != crate::JobRenderer::Cpu {
+        if !self.can_hold() || !std::ptr::eq(comp, self.comp()?) || self.choice()?.renderer != crate::JobRenderer::Cpu {
             return None;
         }
         let first = *ks.first()?;
         let frame = *ks.last()?;
         let carry = before.filter(|b| b.proof == Some(Proof::Whole(self.number)));
         let reference = carry.map_or(first, |b| b.frame);
-        if !crate::cert::Certifier::holds_batch(self.job, reference, ks) || !self.can_hold() {
+        if !crate::cert::Certifier::holds_batch(self, reference, ks) || !self.can_hold() {
             return None;
         }
-        let picture = if let Some(previous) = carry {
-            Arc::clone(&previous.picture)
+        let (picture, files) = if let Some(previous) = carry {
+            (Arc::clone(&previous.picture), previous.files.clone())
         } else {
-            // A cold reference uses the same full CPU draw and conversion as
-            // shared(). There are no nested layers or reads in an admitted job.
+            // Use the ordinary packed CPU draw and record even an empty
+            // read set. A missing record cannot stand for an empty one.
             let FrameSample::Progressive(t) = self.job.settings.sample(comp, first) else { return None };
             let to = self.pack(comp, Channels::Rgb);
             let size = (comp.width, comp.height);
-            let draw =
-                |_, _| renderer.comp_frame_cpu_packed_with(self.job.comp, t, to, |rows| if self.cpu_sink { T::from_rows(input, rows, size) } else { None });
-            Arc::new(self.render_frames(vec![first], draw, |_, px| px.unwrap_or_else(|bytes| T::from_bytes(input, bytes, size))).pop()?)
+            let draw = |k, _| {
+                let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
+                self.drawn_noting(k, renderer, |r| {
+                    r.comp_frame_cpu_packed_with(self.job.comp, t, to, |rows| if self.cpu_sink { T::from_rows(input, rows, size) } else { None })
+                })
+            };
+            let px = self.render_frames(vec![first], draw, |_, px| px.unwrap_or_else(|bytes| T::from_bytes(input, bytes, size))).pop()?;
+            (Arc::new(px), self.kept.get().and_then(|kept| kept.files(first)))
         };
         if !self.can_hold() {
             return None;
         }
+        if let Some(kept) = self.kept.get() {
+            let record = files.as_ref()?;
+            for &k in ks {
+                kept.note(k, record.clone());
+            }
+        }
         let shared = ks.len() - usize::from(carry.is_none());
         log::debug!(target: "effectcraft_export", "certified CPU hold: reference={reference} first={first} last={frame} shared={shared}");
-        Some(Last { frame, proof: Some(Proof::Whole(self.number)), key: None, picture, files: None })
+        Some(Last { frame, proof: Some(Proof::Whole(self.number)), key: None, picture, files })
     }
 
     /// Output frames `ks`, `w` × `h`, drawn only where they share little with the frame before
@@ -4938,6 +4949,68 @@ mod tests {
             let Pixels::ByteSurface(_, expected) = expected else { panic!("missing reference") };
             assert_eq!(*actual, expected);
         }
+    }
+
+    #[test]
+    fn queued_affine_hold_keeps_the_first_draws_record_across_windows() {
+        use effectcraft_project::render_queue::RenderSettings;
+        use effectcraft_render::{LayerCache, NoFootage, disk_cache::DiskCache, passes::block_on};
+        use effectcraft_time::FrameRate;
+
+        let (mut project, id) = crate::cert::visibility_tests::panels(176.0, true);
+        project.settings.gpu_acceleration = true;
+        let layers = LayerCache::new(1 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskCache::open(dir.path(), 1 << 20).unwrap();
+        let choice = Mutex::new(Some(Backend::Cpu));
+        let job = Job {
+            project: &project,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &OutputModule::for_format(OutputFormat::H264),
+            path: "out.mp4",
+            expr: None,
+            footage: &NoFootage,
+            accel: Some(&NoAccel),
+            nested_switches: true,
+            sink: None,
+            options: crate::JobOptions {
+                strict_footage: true,
+                renderer: Some(&choice),
+                caches: Some(crate::JobCaches { cpu: &layers, gpu: &layers }),
+                kept: Some(disk.as_ref()),
+                ..Default::default()
+            },
+        };
+        let mut cx = Cx::new(&job);
+        cx.exact_holds = false;
+        cx.sparse_tiles = false;
+        let comp = cx.comp().unwrap();
+        let held = Held { certify: true, ..Held::new() };
+        let size = (Channels::Rgb, comp.width, comp.height);
+        let to = Yuv420::default();
+        let batch = |ks| block_on(cx.movie_frames(comp, ks, &held, size, Input::Yuv420(to)));
+        let mut pictures = batch(vec![27, 28]);
+        let kept = cx.kept.get().unwrap();
+        // The writer may have consumed the preceding window's records.
+        let since = kept.files(27).unwrap().since();
+        kept.forget(27);
+        kept.forget(28);
+        pictures.extend(batch(vec![29, 30]));
+        assert!(pictures.iter().all(|p| Arc::ptr_eq(p, &pictures[0])));
+        assert_eq!(kept.files(29).unwrap().since(), since);
+        assert_eq!(kept.files(30).unwrap().since(), since);
+        pictures.extend(batch(vec![31, 32]));
+        let mut full = cx.renderer();
+        full.cache = None;
+        assert_eq!(pictures.len(), 6);
+        for (k, picture) in (27..=32).zip(pictures) {
+            let img = full.comp_frame_cpu(id, FrameRate::FPS_25.tick_of(k));
+            let expected = to.convert(&img.to_rgba8_over(comp.background), comp.width as usize, comp.height as usize);
+            assert_eq!(*picture.planes(8, comp.width, comp.height).unwrap(), expected, "frame {k}");
+        }
+        *choice.lock().unwrap() = Some(Backend::Gpu);
+        assert!(!crate::cert::Certifier::holds_batch(&Cx::new(&job), 27, &[28, 29]));
     }
 
     #[test]
