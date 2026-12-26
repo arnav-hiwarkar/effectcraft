@@ -59,7 +59,7 @@ impl Packets {
 enum Proof {
     Changed,
     Cold,
-    Probe { packets: Packets, last: (Picture, Option<Picture>), permit: Permit },
+    Probe { packets: Packets, last: (Picture, Option<Picture>), permit: Permit, retried: bool },
     Stable { packets: Packets, _permit: Permit },
     Declined,
 }
@@ -128,20 +128,26 @@ impl Shared {
             // Reserve space only with room to confirm AND replay a packet.
             match self.proof {
                 Proof::Changed => self.proof = Proof::Cold,
-                Proof::Cold if offset + 2 < interval => self.observe(color, alpha.as_ref(), &frame),
-                Proof::Probe { .. } if offset + 1 < interval => self.observe(color, alpha.as_ref(), &frame),
+                Proof::Cold if offset + 2 < interval => self.observe(color, alpha.as_ref(), &frame, true),
+                Proof::Probe { .. } if offset + 1 < interval => self.observe(color, alpha.as_ref(), &frame, offset + 2 < interval),
                 _ => {}
             }
         }
         Ok(frame)
     }
 
-    // One attempt per uninterrupted allocation run per group. A refusal,
-    // changed packet or differing LAST stops all further copies for this run.
-    fn observe(&mut self, color: &Lane, alpha: Option<&Lane>, frame: &Frame) {
+    // A large first residual need not disqualify a whole stationary GOP.
+    // Packet size schedules a probe. Only bytes AND LAST can prove a hit.
+    fn observe(&mut self, color: &Lane, alpha: Option<&Lane>, frame: &Frame, room: bool) {
         let prior = std::mem::replace(&mut self.proof, Proof::Declined);
-        let eligible = |bytes: &[u8]| bytes.len() <= PACKET_LIMIT && bytes.starts_with(&[0x87, 0x01]);
-        if frame.key || !eligible(&frame.data) || !frame.alpha.as_deref().is_none_or(eligible) {
+        let inter = |bytes: &[u8]| bytes.starts_with(&[0x87, 0x01]);
+        if frame.key || !inter(&frame.data) || !frame.alpha.as_deref().is_none_or(inter) {
+            return;
+        }
+        if frame.data.len() > PACKET_LIMIT || frame.alpha.as_ref().is_some_and(|p| p.len() > PACKET_LIMIT) {
+            if matches!(prior, Proof::Cold) {
+                self.proof = Proof::Cold;
+            }
             return;
         }
         let last = || {
@@ -158,11 +164,20 @@ impl Shared {
                     && let Some(last) = last()
                 {
                     let packets = Packets { color: frame.data.clone(), alpha: frame.alpha.clone() };
-                    self.proof = Proof::Probe { packets, last, permit };
+                    self.proof = Proof::Probe { packets, last, permit, retried: false };
                 }
             }
-            Proof::Probe { packets, last: before, mut permit } => {
-                if packets.color == frame.data && packets.alpha == frame.alpha && last().is_some_and(|after| after == before) {
+            Proof::Probe { packets, last: before, mut permit, retried } => {
+                let bytes = |color: &[u8], alpha: &Option<Vec<u8>>| color.len() + alpha.as_ref().map_or(0, Vec::len);
+                if room && !retried && bytes(&frame.data, &frame.alpha) < bytes(&packets.color, &packets.alpha) {
+                    // Restart once within the existing credit. Discard both
+                    // old references before taking the new paired snapshot.
+                    drop((before, packets));
+                    if let Some(last) = last() {
+                        let packets = Packets { color: frame.data.clone(), alpha: frame.alpha.clone() };
+                        self.proof = Proof::Probe { packets, last, permit, retried: true };
+                    }
+                } else if packets.color == frame.data && packets.alpha == frame.alpha && last().is_some_and(|after| after == before) {
                     drop(before);
                     permit.shrink_to(Stage::Encode, packets.color.capacity() + packets.alpha.as_ref().map_or(0, Vec::capacity));
                     self.proof = Proof::Stable { packets, _permit: permit };
@@ -312,6 +327,29 @@ mod tests {
             }
         }
         assert_eq!(POOL.receipt().live, 0);
+    }
+
+    #[test]
+    fn a_smaller_inter_starts_at_most_one_new_proof_and_never_counts_as_a_hit() {
+        static POOL: credits::Pool = credits::Pool::new(2 << 20);
+        let cfg = tracks(false);
+        let mut direct = Vp9Pair::new(&cfg, false, false);
+        let mut fast = Vp9Pair::new(&cfg, false, true);
+        fast.shared.as_mut().unwrap().acquire = |bytes| POOL.acquire(&[(Stage::Encode, bytes)], usize::MAX);
+        let px = Pixels::Held420(Arc::new(Frame420::Bits8(planes())));
+        for k in 0..21 {
+            if matches!(k, 2 | 12 | 13) {
+                // Simulate a larger predecessor without touching either
+                // encoder or the bytes already delivered to the muxer.
+                let Proof::Probe { packets, .. } = &mut fast.shared.as_mut().unwrap().proof else { panic!("missing candidate") };
+                packets.color.push(0);
+            }
+            let hit = compare(&mut fast, &mut direct, &px, None, k);
+            assert_eq!(hit, (4..10).contains(&k), "unexpected bypass at {k}");
+            if k >= 13 {
+                assert_eq!(POOL.receipt().live, 0);
+            }
+        }
     }
 
     #[test]
