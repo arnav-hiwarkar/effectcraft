@@ -86,6 +86,22 @@ pub fn luminance(r: f32, g: f32, b: f32) -> f32 {
 }
 
 /// RGB (0..1) → HSL with h in 0..1.
+/// `v.rem_euclid(1.0)`, bit for bit, without the library call where one step is enough.
+#[inline(always)]
+pub fn wrap_turn(v: f32) -> f32 {
+    if v > -1.0 && v < 2.0 {
+        if v < 0.0 {
+            v + 1.0
+        } else if v < 1.0 {
+            v
+        } else {
+            v - 1.0
+        }
+    } else {
+        v.rem_euclid(1.0)
+    }
+}
+
 pub fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
@@ -98,7 +114,7 @@ pub fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
     // Over-range (HDR) or negative inputs can make the denominator zero or negative.
     let s = if denom > 0.0 { d / denom } else { 1.0 };
     let h = if max == r {
-        (((g - b) / d + if g < b { 6.0 } else { 0.0 }) / 6.0).rem_euclid(1.0)
+        wrap_turn(((g - b) / d + if g < b { 6.0 } else { 0.0 }) / 6.0)
     } else if max == g {
         ((b - r) / d + 2.0) / 6.0
     } else {
@@ -114,7 +130,7 @@ pub fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
     let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
     let p = 2.0 * l - q;
     let f = |mut t: f32| {
-        t = t.rem_euclid(1.0);
+        t = wrap_turn(t);
         if t < 1.0 / 6.0 {
             p + (q - p) * 6.0 * t
         } else if t < 0.5 {
@@ -260,6 +276,16 @@ impl Label {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turn_wraps_as_the_library_does() {
+        let edges = [0.0, -0.0, 1.0, -1.0, 2.0, f32::MIN_POSITIVE, -f32::MIN_POSITIVE, 1e30, -1e30, f32::INFINITY, f32::NAN];
+        let near = edges.iter().flat_map(|v: &f32| [v.next_up(), v.next_down()]);
+        for v in near.chain(edges).chain((-40_000..40_000).map(|i| i as f32 * 1.234_567e-4)) {
+            let (got, want) = (wrap_turn(v), v.rem_euclid(1.0));
+            assert!(got.to_bits() == want.to_bits() || got.is_nan() && want.is_nan(), "{v}: {got} {want}");
+        }
+    }
 
     #[test]
     fn hsl_round_trip_is_finite_for_out_of_range_colours() {
