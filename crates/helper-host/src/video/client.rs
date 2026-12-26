@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel};
 use std::time::{Duration, Instant};
 
+mod probe;
+
 use super::check_hello;
 use super::jobs::{Jobs, MAX_BYTES_IN_FLIGHT, MAX_FRAMES_IN_FLIGHT, SendError, Verdict};
 use super::vt;
@@ -161,6 +163,7 @@ pub struct BridgeReceipt {
     bit_depth: u8,
     probe_frames: u32,
     requested_rate: BridgeRate,
+    live_probe: Option<probe::LiveProbe>,
 }
 
 #[derive(serde::Deserialize)]
@@ -722,7 +725,11 @@ impl<'a> VideoHelper<'a> {
                     if matches!(&verdict, Verdict::Opened { .. }) && self.vt.is_none() {
                         // Opening is serialized. Only an accepted, matching job reaches here.
                         // Legacy v1 opens have no rate extension and may serve plain bitrate jobs.
-                        self.bridge = serde_json::from_str(&receipt).ok();
+                        self.bridge = match serde_json::from_str(&receipt) {
+                            Ok(bridge) => Some(bridge),
+                            Err(_) if probe::claims_bridge(&receipt) => return Err(self.broke("incomplete or invalid encoder probe receipt".into())),
+                            Err(_) => None,
+                        };
                     }
                     if let Some(trial) = &mut self.vt
                         && let Err(why) = trial.observe(&verdict, &receipt)
