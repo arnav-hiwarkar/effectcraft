@@ -148,14 +148,14 @@ index 0000000000..8cd103d5a6
 +}
 diff --git a/crates/video/examples/still_lab.rs b/crates/video/examples/still_lab.rs
 new file mode 100644
-index 0000000000..64782a1b72
+index 0000000000..67576c37f0
 --- /dev/null
 +++ b/crates/video/examples/still_lab.rs
-@@ -0,0 +1,186 @@
+@@ -0,0 +1,195 @@
 +//! Lab only: CODEC IN.yuv W H FRAMES RATE [OUT]: time of each picture by how much of its source
 +//! changed, size, and but for H.264 the PSNR and a digest of the reconstruction. VP9 and AV1 go to
 +//! OUT as IVF and the PSNR of each picture to OUT.psnr. Up to 255, RATE is a constant quality.
-+use craft_video::{av1, h264, hevc, vp9};
++use craft_video::{LabRest, av1, h264, hevc, vp9};
 +use std::io::{Read, Write};
 +
 +fn changed(a: &[u8], b: &[u8], w: usize, h: usize) -> f64 {
@@ -206,11 +206,17 @@ index 0000000000..64782a1b72
 +            out.extend(set);
 +        }
 +    }
++    let lab = std::env::var("LAB").unwrap_or_default();
++    let mode = match lab.as_str() {
++        "N" => LabRest::Neighbours,
++        "M" => LabRest::BlockOnly,
++        _ => LabRest::Off,
++    };
 +    let mut av1_enc = (a[1] == "av1").then(|| {
 +        let mut c = av1::EncoderConfig::new(fw, fh, 30, 1);
 +        c.keyint = 60;
 +        c.rate = if rate <= 255 { av1::RateControl::ConstantQ(rate as u8) } else { av1::RateControl::Bitrate { kbps: rate as u32 } };
-+        av1::Encoder::new(c).unwrap()
++        av1::Encoder::new_with_lab_rest(c, mode).unwrap()
 +    });
 +    let mut vp9_enc = (a[1] == "vp9").then(|| {
 +        let c = vp9::EncoderConfig {
@@ -222,7 +228,7 @@ index 0000000000..64782a1b72
 +            quality: if rate <= 100 { rate as u8 } else { 80 },
 +            ..Default::default()
 +        };
-+        vp9::Vp9Encoder::new(c)
++        vp9::Vp9Encoder::new_with_lab_rest(c, mode)
 +    });
 +    let mut h264_enc = (a[1] == "h264").then(|| {
 +        let mut c = h264::EncoderConfig::new(fw, fh, 30, 1);
@@ -242,7 +248,11 @@ index 0000000000..64782a1b72
 +    let limits = [0.0, 0.05, 0.2, 0.5, 1.0];
 +    let (mut n, mut ms, mut size) = ([0u32; 5], [0f64; 5], [0usize; 5]);
 +    let (mut sq, mut worst, mut digest, mut frames) = ([0f64; 3], 0f64, 0xcbf29ce484222325u64, 0usize);
-+    while frames < count && file.read_exact(&mut now).is_ok() {
++    while frames < count {
++        if let Err(e) = file.read_exact(&mut now) {
++            eprintln!("Cannot read picture {frames} of {count}: {e}");
++            std::process::exit(1);
++        }
 +        let part = if frames == 0 { 1.0 } else { changed(&now, &before, w, h) };
 +        let k = limits.iter().position(|&l| part <= l).unwrap_or(4);
 +        let (y, c) = now.split_at(w * h);
@@ -290,7 +300,7 @@ index 0000000000..64782a1b72
 +                for ((s, a), b) in sq.iter_mut().zip([y, u, v]).zip(rec) {
 +                    let e = a.iter().zip(&b).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum::<f64>();
 +                    *s += e;
-+                    line.push(format!("{:.3}", 10.0 * (255.0f64.powi(2) * b.len() as f64 / e.max(b.len() as f64 * 1e-5)).log10()));
++                    line.push(format!("{:.9}", 10.0 * (255.0f64.powi(2) * b.len() as f64 / e.max(b.len() as f64 * 1e-5)).log10()));
 +                    if line.len() == 1 {
 +                        worst = worst.max(e);
 +                    }
@@ -312,7 +322,6 @@ index 0000000000..64782a1b72
 +        println!("flush {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
 +    }
 +    let psnr = |s: f64, px: usize| 10.0 * (255.0f64.powi(2) * (px * frames) as f64 / s.max(1e-9)).log10();
-+    let lab = std::env::var("LAB").unwrap_or_default();
 +    println!("{} {rate} [{lab}] {:.0} ms, {} bytes, {frames} pictures", a[1], ms.iter().sum::<f64>(), out.len());
 +    for (k, name) in ["none", "<=5%", "<=20%", "<=50%", "more"].iter().enumerate().filter(|(k, _)| n[*k] > 0) {
 +        let c = n[k] as f64;
@@ -389,14 +398,15 @@ index 0000000000..0f1b439e4f
 +    }
 +}
 diff --git a/crates/video/src/av1/encode/README.md b/crates/video/src/av1/encode/README.md
-index 0fd60c50fd..2d226c6892 100644
+index 0fd60c50fd..80bbfa2487 100644
 --- a/crates/video/src/av1/encode/README.md
 +++ b/crates/video/src/av1/encode/README.md
-@@ -46,6 +46,9 @@ the feature and supports 8- and 10-bit input.
+@@ -46,6 +46,10 @@ the feature and supports 8- and 10-bit input.
    from neighbour / co-located / parent candidates, a whole-sample diamond search and half- then
    quarter-sample refinement (`allow_high_precision_mv` = 0); the normative 8-tap `EIGHTTAP`
    prediction for luma and chroma; skip blocks; per-block intra / inter choice.
-+- **At rest**: an unchanged superblock with unchanged neighbours can skip a search at the
++- **Lab only**. Full search is the default. In the N experiment an unchanged
++  superblock with unchanged neighbours can skip a search at the
 +  same or a coarser quantiser if the last search skipped it without motion and deblocking
 +  left its samples unchanged. A picture of only such blocks uses loop filter level 0.
  - **Residual**: one transform per plane and block (4x4 ... 32x32): for intra luma `DCT_DCT` or
@@ -1779,7 +1789,7 @@ index 47136418ff..e8cdfc702a 100644
 +    })
 +}
 diff --git a/crates/video/src/av1/encode/mod.rs b/crates/video/src/av1/encode/mod.rs
-index d6632a94dc..8078df5060 100644
+index d6632a94dc..78734426c7 100644
 --- a/crates/video/src/av1/encode/mod.rs
 +++ b/crates/video/src/av1/encode/mod.rs
 @@ -18,6 +18,8 @@ mod pred;
@@ -1796,7 +1806,7 @@ index d6632a94dc..8078df5060 100644
  pub use large::{BufferedPacket, LargeEncoder};
  
 +use crate::par::map;
-+use crate::rest::{self, View, Views};
++use crate::rest::{self, LabRest, Rest, View, Views};
  use bitw::obu;
  use craft_media::bitstream::BitWriter;
  use craft_media::isobmff::Av1Config;
@@ -1811,25 +1821,36 @@ index d6632a94dc..8078df5060 100644
  use writer::TileWriter;
  
  /// Rate control.
-@@ -284,6 +290,8 @@ pub struct Encoder {
+@@ -284,11 +290,19 @@ pub struct Encoder {
      seq_obu: Vec<u8>,
      frame_num: u64,
      refr: Option<RefFrame>,
 +    /// The source of the last frame.
 +    source: Option<Arc<[Plane; 3]>>,
++    lab_rest: LabRest,
      rc: Option<RateState>,
  }
  
-@@ -324,7 +332,7 @@ impl Encoder {
+ impl Encoder {
+     pub fn new(cfg: EncoderConfig) -> Result<Encoder, Error> {
++        Self::new_with_lab_rest(cfg, LabRest::Off)
++    }
++
++    /// Explicit opt-in for the still-picture experiment and its oracles.
++    pub fn new_with_lab_rest(cfg: EncoderConfig, lab_rest: LabRest) -> Result<Encoder, Error> {
+         if cfg.width == 0 || cfg.height == 0 {
+             return Err(Error::InvalidConfig("empty frame".into()));
+         }
+@@ -324,7 +338,7 @@ impl Encoder {
                  Some(RateState { frame_bits, q, key_off: -24.0, slope: RC_SLOPE, prev_inter: None, debt: 0.0 })
              }
          };
 -        let mut enc = Encoder { cfg, geom, level, seq_obu: Vec::new(), frame_num: 0, refr: None, rc };
-+        let mut enc = Encoder { cfg, geom, level, seq_obu: Vec::new(), frame_num: 0, refr: None, source: None, rc };
++        let mut enc = Encoder { cfg, geom, level, seq_obu: Vec::new(), frame_num: 0, refr: None, source: None, lab_rest, rc };
          let payload = enc.sequence_header_payload();
          obu(OBU_SEQUENCE_HEADER, &payload, &mut enc.seq_obu);
          Ok(enc)
-@@ -513,72 +521,124 @@ impl Encoder {
+@@ -513,72 +527,124 @@ impl Encoder {
              for y in 0..ph {
                  let sy = y.min(vh.saturating_sub(1));
                  let src = &data[sy * stride..sy * stride + vw];
@@ -1908,7 +1929,7 @@ index d6632a94dc..8078df5060 100644
          let lf_level = self.pick_filter_level(&dec.rec, &tw.lf_info(), src, qidx);
 -        loop_filter(&mut dec.rec, &tw.lf_info(), [lf_level; 4], self.cfg.bit_depth as u32, false, 1);
 +        loop_filter(&mut dec.rec, &tw.lf_info(), [lf_level; 4], self.cfg.bit_depth as u32);
-+        let mut rest = refr.map_or_else(Default::default, |r| r.rest.clone());
++        let mut rest = refr.map_or_else(|| Rest::new(self.lab_rest), |r| r.rest.clone());
 +        rest.coded(self.views(src), refr.map(|r| self.views(&r.planes)), self.views(&dec.rec), &still, qidx, |r, c| tw.at_rest(r * 16, c * 16));
          let (tile, cdfs) = tw.finish();
 +        let rf = RefFrame { planes: Arc::new(dec.rec), mvs: dec.mvs, lf_level, cdfs, rest };
@@ -1986,7 +2007,7 @@ index d6632a94dc..8078df5060 100644
              cache.push((lvl, e));
              e
          };
-@@ -612,7 +672,10 @@ impl Encoder {
+@@ -612,7 +678,10 @@ impl Encoder {
      pub fn encode_with_key(&mut self, frame: &Frame, force_key: bool) -> Result<Packet, Error> {
          self.check_frame(frame)?;
          let key = force_key || self.frame_num.is_multiple_of(self.cfg.keyint.max(1) as u64);
@@ -1998,15 +2019,15 @@ index d6632a94dc..8078df5060 100644
          let (frame_obu, rf) = match self.cfg.rate {
              RateControl::ConstantQ(q) => self.encode_frame(&src, key, q.max(1)),
              RateControl::Bitrate { .. } => match self.rc.take() {
-@@ -627,6 +690,7 @@ impl Encoder {
+@@ -627,6 +696,7 @@ impl Encoder {
              },
          };
          self.refr = Some(rf);
-+        self.source = Some(src);
++        self.source = (self.lab_rest != LabRest::Off).then_some(src);
          self.frame_num += 1;
          let mut data = Vec::with_capacity(frame_obu.len() + self.seq_obu.len());
          if key {
-@@ -636,7 +700,7 @@ impl Encoder {
+@@ -636,7 +706,7 @@ impl Encoder {
          Ok(Packet { data, keyframe: key })
      }
  
@@ -2015,7 +2036,7 @@ index d6632a94dc..8078df5060 100644
          let first = self.frame_num == 0;
          let (budget, q_start) = rc.frame_budget(self.cfg.keyint, key);
          // pay back the accumulated deviation over the next RC_PAYBACK frames
-@@ -709,3 +773,64 @@ impl Encoder {
+@@ -709,3 +779,84 @@ impl Encoder {
          }))
      }
  }
@@ -2025,11 +2046,31 @@ index d6632a94dc..8078df5060 100644
 +    use super::*;
 +
 +    #[test]
++    fn rest_requires_opt_in_and_a_new_search_at_finer_q() {
++        rest::compare_threads(|| {
++            let cfg = EncoderConfig::new(128, 128, 30, 1);
++            let mut normal = Encoder::new(cfg.clone()).unwrap();
++            let mut lab = Encoder::new_with_lab_rest(cfg, LabRest::Neighbours).unwrap();
++            let frame = Frame { y: &[128; 128 * 128], u: &[128; 64 * 64], v: &[128; 64 * 64], y_stride: 128, uv_stride: 64 };
++            let mut packets = Vec::new();
++            for (q, keep) in [(90, false), (90, false), (110, true), (89, false), (89, true)] {
++                for enc in [&mut normal, &mut lab] {
++                    enc.cfg.rate = RateControl::ConstantQ(q);
++                    packets.push(enc.encode(&frame).unwrap());
++                }
++                assert!(!normal.refr.as_ref().unwrap().rest.was_kept());
++                assert_eq!(lab.refr.as_ref().unwrap().rest.was_kept(), keep);
++            }
++            packets
++        });
++    }
++
++    #[test]
 +    fn rest_waits_for_the_second_beneficial_filter_pass() {
 +        for bit_depth in [8, 10] {
 +            let scale = 1u16 << (bit_depth - 8);
 +            let cfg = EncoderConfig { bit_depth, rate: RateControl::ConstantQ(255), ..EncoderConfig::new(16, 8, 30, 1) };
-+            let mut enc = Encoder::new(cfg).unwrap();
++            let mut enc = Encoder::new_with_lab_rest(cfg, LabRest::Neighbours).unwrap();
 +            let uv = [128 * scale; 32];
 +            let neutral = [128 * scale; 128];
 +            let key = Frame { y: &neutral, u: &uv, v: &uv, y_stride: 16, uv_stride: 8 };
@@ -2064,7 +2105,7 @@ index d6632a94dc..8078df5060 100644
 +    fn rest_compares_clamped_samples_and_ignores_padding_but_checks_u() {
 +        for bit_depth in [8, 10] {
 +            let cfg = EncoderConfig { bit_depth, ..EncoderConfig::new(8, 8, 30, 1) };
-+            let mut enc = Encoder::new(cfg).unwrap();
++            let mut enc = Encoder::new_with_lab_rest(cfg, LabRest::Neighbours).unwrap();
 +            let max = (1u16 << bit_depth) - 1;
 +            let mut u = [max + 1; 19];
 +            let y = [max / 2; 64];
@@ -2815,7 +2856,7 @@ index ec1b640388..19030da7f3 100644
  }
 diff --git a/crates/video/src/av1/encode/wavefront.rs b/crates/video/src/av1/encode/wavefront.rs
 new file mode 100644
-index 0000000000..d7bfaaec97
+index 0000000000..8f8d5dd896
 --- /dev/null
 +++ b/crates/video/src/av1/encode/wavefront.rs
 @@ -0,0 +1,119 @@
@@ -2927,7 +2968,7 @@ index 0000000000..d7bfaaec97
 +            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
 +            let mut cfg = EncoderConfig::new(w as u32, h as u32, 30, 1);
 +            cfg.rate = RateControl::Bitrate { kbps: 1500 };
-+            let mut enc = Encoder::new(cfg).unwrap();
++            let mut enc = Encoder::new_with_lab_rest(cfg, crate::LabRest::Neighbours).unwrap();
 +            let mut code = |f: &Vec<u16>| {
 +                let (y, c) = f.split_at(w * h);
 +                let (u, v) = c.split_at(w * h / 4);
@@ -6166,10 +6207,10 @@ index 0000000000..131f14e66d
 +    substreams
 +}
 diff --git a/crates/video/src/lib.rs b/crates/video/src/lib.rs
-index 50f4fcdcda..3ed5b2e9dd 100644
+index 50f4fcdcda..599a894b9a 100644
 --- a/crates/video/src/lib.rs
 +++ b/crates/video/src/lib.rs
-@@ -41,6 +41,10 @@
+@@ -41,8 +41,14 @@
  pub mod budget;
  mod error;
  pub mod frame;
@@ -6179,13 +6220,17 @@ index 50f4fcdcda..3ed5b2e9dd 100644
 +mod rest;
  
  pub use error::VideoError;
++#[cfg(any(feature = "vp9-encode", feature = "av1-encode"))]
++pub use rest::LabRest;
  
+ #[cfg(any(
+     feature = "h264-decode",
 diff --git a/crates/video/src/par.rs b/crates/video/src/par.rs
 new file mode 100644
-index 0000000000..cbd41f9174
+index 0000000000..d13583a2d2
 --- /dev/null
 +++ b/crates/video/src/par.rs
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,116 @@
 +//! Work done side by side with the `threads` feature, one after the other without.
 +
 +/// `f` of every item.
@@ -6211,6 +6256,7 @@ index 0000000000..cbd41f9174
 +/// `f(row, column)` of every block of a picture, each after the ones to its left and above, and
 +/// with `corner` also the one above to the right. Blocks that don't wait for each other run side
 +/// by side. `row_done(row)` follows a row's last block, and nothing waits for it.
++#[cfg(any(test, feature = "threads", feature = "vp9-encode", feature = "hevc-encode"))]
 +pub(crate) fn wave(rows: usize, cols: usize, corner: bool, f: impl Fn(usize, usize) + Sync, row_done: impl Fn(usize) + Sync) {
 +    #[cfg(feature = "threads")]
 +    {
@@ -6303,10 +6349,10 @@ index 0000000000..cbd41f9174
 +}
 diff --git a/crates/video/src/rest.rs b/crates/video/src/rest.rs
 new file mode 100644
-index 0000000000..f9ad848d96
+index 0000000000..49a983d47b
 --- /dev/null
 +++ b/crates/video/src/rest.rs
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,293 @@
 +//! Which 64x64 blocks of a picture can be left as the picture before has them, without looking for
 +//! a better coding. Such a block rests: its source and that of the blocks around it haven't changed,
 +//! and the last full search of it found that skipping all of it, without motion, was the best that the
@@ -6315,11 +6361,13 @@ index 0000000000..f9ad848d96
 +
 +use crate::par;
 +
-+/// Lab only: the switches that the environment variable LAB has (0: nothing rests, M: also next to
-+/// what changes).
-+fn lab(c: char) -> bool {
-+    static ON: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-+    ON.get_or_init(|| std::env::var("LAB").unwrap_or_default()).contains(c)
++/// Lab only. Stable reconstruction does not establish that another search would
++/// produce the same stream or quality. Ordinary encoders always search.
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub enum LabRest {
++    Off,
++    Neighbours,
++    BlockOnly,
 +}
 +
 +/// Side of a block in luma samples.
@@ -6381,8 +6429,7 @@ index 0000000000..f9ad848d96
 +
 +/// Compare input with the stored source in the same sample range used when loading the planes.
 +pub(crate) fn same<S: Sample + Ord>(input: Views<S>, source: Views<S>, max: S) -> bool {
-+    !lab('0')
-+        && input.into_iter().zip(source).all(|(a, b)| a.rows().zip(b.rows()).all(|(a, b)| a == b || a.iter().zip(b).all(|(&x, &y)| x.min(max) == y)))
++    input.into_iter().zip(source).all(|(a, b)| a.rows().zip(b.rows()).all(|(a, b)| a == b || a.iter().zip(b).all(|(&x, &y)| x.min(max) == y)))
 +}
 +
 +/// What a full search found: that skipping the block is best at this quantiser, which leaves this
@@ -6394,8 +6441,9 @@ index 0000000000..f9ad848d96
 +}
 +
 +/// What is known of the last coded picture's blocks.
-+#[derive(Clone, Default)]
++#[derive(Clone)]
 +pub(crate) struct Rest {
++    mode: LabRest,
 +    /// In raster order.
 +    found: Vec<Option<Found>>,
 +    /// That picture is the one before it, sample for sample.
@@ -6403,10 +6451,18 @@ index 0000000000..f9ad848d96
 +}
 +
 +impl Rest {
++    pub fn new(mode: LabRest) -> Self {
++        Self { mode, found: Vec::new(), kept: false }
++    }
++
++    pub fn enabled(&self) -> bool {
++        self.mode != LabRest::Off
++    }
++
 +    /// The blocks that rest in a picture with source `src`, in raster order. The last picture had the
 +    /// source `source`, and is `before` as decoded.
 +    pub fn still<S: Sample>(&self, src: Views<S>, source: Views<S>, before: Views<S>, q: u8) -> Vec<bool> {
-+        if lab('0') {
++        if !self.enabled() {
 +            return Vec::new();
 +        }
 +        let same = each(src, |r, c| rows(src, r, c).eq(rows(source, r, c)));
@@ -6428,7 +6484,7 @@ index 0000000000..f9ad848d96
 +                same.chunks(cols).skip(r.saturating_sub(1)).take(r.min(1) + 2).flat_map(|row| &row[c.saturating_sub(1)..(c + 2).min(cols)]);
 +            // (the deblocking of what changes next to it may have changed its edges since)
 +            q >= found.q
-+                && (if lab('M') { same[r * cols + c] } else { around.all(|&same| same) })
++                && (if self.mode == LabRest::BlockOnly { same[r * cols + c] } else { around.all(|&same| same) })
 +                && (self.kept || error(src, before, r, c) <= found.error + found.error / 16)
 +        })
 +    }
@@ -6445,7 +6501,7 @@ index 0000000000..f9ad848d96
 +        q: u8,
 +        skipped: impl Fn(usize, usize) -> bool + Sync + Send,
 +    ) {
-+        if lab('0') {
++        if !self.enabled() {
 +            return;
 +        }
 +        let cols = src[0].w.div_ceil(SIZE);
@@ -6467,7 +6523,8 @@ index 0000000000..f9ad848d96
 +            }
 +            Some(Found { q, error: error(src, after, r, c) })
 +        });
-+        *self = Rest { found, kept: false };
++        self.found = found;
++        self.kept = false;
 +    }
 +
 +    #[cfg(test)]
@@ -6479,6 +6536,18 @@ index 0000000000..f9ad848d96
 +    pub fn keep(&mut self) {
 +        self.kept = true;
 +    }
++}
++
++/// Run the same sequence through the serial and parallel picture paths when available.
++#[cfg(test)]
++pub(crate) fn compare_threads<T: PartialEq + Send>(encode: impl Fn() -> T + Sync) {
++    #[cfg(feature = "threads")]
++    {
++        let run = |n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap().install(&encode);
++        assert!(run(1) == run(4));
++    }
++    #[cfg(not(feature = "threads"))]
++    encode();
 +}
 +
 +#[cfg(test)]
@@ -6511,7 +6580,7 @@ index 0000000000..f9ad848d96
 +        let src = source();
 +        // (an error of 9 in the block at (1, 2))
 +        let before = src.with(0, 130, 70, 3);
-+        let mut rest = Rest::default();
++        let mut rest = Rest::new(LabRest::Neighbours);
 +        assert!(!rest.whole(src.views(), before.views(), 50));
 +        rest.coded(src.views(), Some(before.views()), before.views(), &[], 50, |r, c| (r, c) != (0, 5));
 +        let still = |rest: &Rest, src: &Picture, before: &Picture, q: u8| -> Vec<usize> {
@@ -6540,7 +6609,7 @@ index 0000000000..f9ad848d96
 +        let src = source();
 +        let previous = src.with(1, 164, 69, 2);
 +        let filtered = src.with(1, 164, 69, 1);
-+        let mut rest = Rest::default();
++        let mut rest = Rest::new(LabRest::Neighbours);
 +        let eligible = |rest: &Rest, reference: &Picture| rest.still(src.views(), src.views(), reference.views(), 50);
 +        rest.coded(src.views(), Some(previous.views()), filtered.views(), &[], 50, |_, _| true);
 +        let still = eligible(&rest, &filtered);
@@ -6560,7 +6629,7 @@ index 0000000000..f9ad848d96
 +    fn drift_limit_survives_a_kept_picture_then_a_mixed_one() {
 +        let src = source();
 +        let before = src.with(0, 0, 0, 40);
-+        let mut rest = Rest::default();
++        let mut rest = Rest::new(LabRest::Neighbours);
 +        rest.coded(src.views(), Some(before.views()), before.views(), &[], 50, |_, _| true);
 +        assert!(rest.whole(src.views(), before.views(), 50));
 +        rest.keep();
@@ -6578,14 +6647,15 @@ index 0000000000..f9ad848d96
 +    }
 +}
 diff --git a/crates/video/src/vp9/encode/README.md b/crates/video/src/vp9/encode/README.md
-index 38d4589a6b..41eeb3c7bc 100644
+index 38d4589a6b..54ff79a075 100644
 --- a/crates/video/src/vp9/encode/README.md
 +++ b/crates/video/src/vp9/encode/README.md
-@@ -13,6 +13,9 @@ A small VP9 encoder for WebM export (profile 0, 8-bit 4:2:0, BT.709).
+@@ -13,6 +13,10 @@ A small VP9 encoder for WebM export (profile 0, 8-bit 4:2:0, BT.709).
    (`error_resilient_mode` = 1: no dependence on earlier probability contexts or motion vectors),
    so `UsePrevFrameMvs` is never needed. No high-precision (1/8) vectors, no compound prediction,
    no intra blocks inside inter frames.
-+* **At rest**: an unchanged superblock with unchanged neighbours can skip a search at the
++* **Lab only**. Full search is the default. In the N experiment an unchanged
++  superblock with unchanged neighbours can skip a search at the
 +  same or a coarser quantiser if the last search skipped it without motion and deblocking
 +  left its samples unchanged. A picture of only such blocks uses loop filter level 0.
  * **Loop filter**: the in-loop deblocking filter (§8.8) on every lossy frame; the level is the
@@ -6884,14 +6954,14 @@ index 25ba6d43e0..9604f86ebb 100644
              }
          }
 diff --git a/crates/video/src/vp9/encode/mod.rs b/crates/video/src/vp9/encode/mod.rs
-index cbd5a5256e..04587f1650 100644
+index cbd5a5256e..ca2dfe39c2 100644
 --- a/crates/video/src/vp9/encode/mod.rs
 +++ b/crates/video/src/vp9/encode/mod.rs
 @@ -7,6 +7,8 @@
  //!   8×8 blocks with motion vectors found by a candidate + diamond search refined to quarter
  //!   samples with the regular 8-tap filters; NEARESTMV / NEARMV / ZEROMV / NEWMV chosen by cost,
  //!   motion vector prediction exactly as the decoder derives it; skipped blocks; 4×4 DCT residual.
-+//! * **What rests** ([`crate::rest`]): 64×64 blocks whose source didn't change and that were best
++//! * **Opt-in lab reuse** ([`crate::rest`]): 64×64 blocks whose source didn't change and that were best
 +//!   skipped before are skipped without a search; a picture of only those is not even filtered.
  //! * **In-loop deblocking** (8.8) on every lossy frame; the level is picked per frame by trial.
  //! * **Probabilities**: per-frame forward updates (compressed header) of the coefficient, skip,
@@ -6910,7 +6980,7 @@ index cbd5a5256e..04587f1650 100644
  mod transform;
  
 +use crate::par;
-+use crate::rest::{self, Rest, View};
++use crate::rest::{self, LabRest, Rest, View};
  pub use mc::Mv;
 -use probs::Probs;
 +use probs::{Probs, Writer};
@@ -6971,15 +7041,29 @@ index cbd5a5256e..04587f1650 100644
      rc: RateControl,
  }
  
-@@ -181,6 +199,7 @@ impl Vp9Encoder {
+@@ -166,7 +184,12 @@ fn quality_to_qidx(q: u8) -> u8 {
+ }
+ 
+ impl Vp9Encoder {
+-    pub fn new(mut cfg: EncoderConfig) -> Self {
++    pub fn new(cfg: EncoderConfig) -> Self {
++        Self::new_with_lab_rest(cfg, LabRest::Off)
++    }
++
++    /// Explicit opt-in for the still-picture experiment and its oracles.
++    pub fn new_with_lab_rest(mut cfg: EncoderConfig, lab_rest: LabRest) -> Self {
+         // The frame header stores width - 1 and height - 1 in 16 bits.
+         cfg.width = cfg.width.min(MAX_DIMENSION);
+         cfg.height = cfg.height.min(MAX_DIMENSION);
+@@ -181,6 +204,7 @@ impl Vp9Encoder {
              since_key: 0,
              reference: None,
              mvs: vec![],
-+            rest: Rest::default(),
++            rest: Rest::new(lab_rest),
              rc: RateControl { key_complexity: None, inter_complexity: None, debt: 0.0, last_inter_q: None },
          }
      }
-@@ -308,58 +327,115 @@ impl Vp9Encoder {
+@@ -308,58 +332,116 @@ impl Vp9Encoder {
              return empty();
          }
          let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
@@ -7007,6 +7091,7 @@ index cbd5a5256e..04587f1650 100644
 +        let last = self.reference.as_ref().filter(|_| !key);
 +        let input = [(y, w, h), (u, cw, ch), (v, cw, ch)].map(|(data, w, h)| View { data, stride: w, w, h });
 +        if let Some(last) = last
++            && self.rest.enabled()
 +            && rest::same(input, views(last, |p| &p.src), u8::MAX)
 +            && self.rest.whole(input, views(last, |p| &p.rec), qidx)
 +        {
@@ -7132,7 +7217,7 @@ index cbd5a5256e..04587f1650 100644
          let mut bw = BitWriter::new();
          bw.write_bits(2, 2); // frame_marker
          bw.write_bits(0, 1); // profile low bit
-@@ -374,8 +450,8 @@ impl Vp9Encoder {
+@@ -374,8 +456,8 @@ impl Vp9Encoder {
              bw.write_bits(0x42, 8);
              bw.write_bits(2, 3); // color_space CS_BT_709
              bw.write_bits(self.cfg.full_range as u32, 1);
@@ -7143,7 +7228,7 @@ index cbd5a5256e..04587f1650 100644
              bw.write_bits(0, 1); // render_and_frame_size_different
              bw.write_bits(0, 1); // refresh_frame_context
              bw.write_bits(1, 1); // frame_parallel_decoding_mode
-@@ -407,7 +483,7 @@ impl Vp9Encoder {
+@@ -407,7 +489,7 @@ impl Vp9Encoder {
          bw.write_bits(0, 1); // tile_rows_log2 = 0
          bw.write_bits(compressed.len() as u32, 16);
          let mut out = bw.finish();
@@ -7152,7 +7237,7 @@ index cbd5a5256e..04587f1650 100644
          let n = tiles.len();
          for (i, t) in tiles.into_iter().enumerate() {
              if i + 1 < n {
-@@ -421,84 +497,164 @@ impl Vp9Encoder {
+@@ -421,84 +503,164 @@ impl Vp9Encoder {
          if out.last().is_some_and(|b| b & 0xe0 == 0xc0) {
              out.push(0);
          }
@@ -7377,13 +7462,35 @@ index cbd5a5256e..04587f1650 100644
  }
  
  /// The alpha channel as a luma plane (full range) with neutral chroma — the second VP9 stream of
-@@ -514,6 +670,29 @@ pub fn alpha_to_yuv420(rgba: &[u8], w: u32, h: u32) -> (Vec<u8>, Vec<u8>, Vec<u8
+@@ -514,6 +676,51 @@ pub fn alpha_to_yuv420(rgba: &[u8], w: u32, h: u32) -> (Vec<u8>, Vec<u8>, Vec<u8
  mod tests {
      use super::*;
  
 +    #[test]
++    fn rest_requires_opt_in_and_a_new_search_at_finer_q() {
++        rest::compare_threads(|| {
++            let cfg = EncoderConfig { width: 128, height: 128, ..Default::default() };
++            let mut normal = Vp9Encoder::new(cfg.clone());
++            let mut lab = Vp9Encoder::new_with_lab_rest(cfg, LabRest::Neighbours);
++            let mut packets = Vec::new();
++            for (q, keep) in [(90, false), (90, false), (110, true), (89, false), (89, true)] {
++                for enc in [&mut normal, &mut lab] {
++                    enc.base_qidx = q;
++                    let packet = enc.encode_frame(&[128; 128 * 128], &[128; 64 * 64], &[128; 64 * 64], false);
++                    assert_eq!(packet.q_idx, q);
++                    packets.push(packet.data);
++                }
++                assert!(!normal.rest.was_kept());
++                assert_eq!(lab.rest.was_kept(), keep);
++            }
++            packets
++        });
++    }
++
++    #[test]
 +    fn rest_waits_for_the_second_beneficial_filter_pass() {
-+        let mut enc = Vp9Encoder::new(EncoderConfig { width: 16, height: 8, quality: 15, ..Default::default() });
++        let cfg = EncoderConfig { width: 16, height: 8, quality: 15, ..Default::default() };
++        let mut enc = Vp9Encoder::new_with_lab_rest(cfg, LabRest::Neighbours);
 +        let uv = [128; 32];
 +        assert!(enc.encode_frame(&[128; 128], &uv, &uv, false).key);
 +        // Seed the predictor directly so this test is independent of key-frame quantisation.
@@ -7407,7 +7514,7 @@ index cbd5a5256e..04587f1650 100644
      /// A frame whose planes are shorter than the configured size is refused before any coding
      /// plane is allocated (65536 x 65536 would be 4 GiB of source and as much reconstruction).
      #[test]
-@@ -527,4 +706,82 @@ mod tests {
+@@ -527,4 +734,82 @@ mod tests {
          }
          assert!(!enc.encode_frame(&[128; 256], &[128; 64], &[128; 64], true).is_empty());
      }
@@ -7483,7 +7590,7 @@ index cbd5a5256e..04587f1650 100644
 +        let encode = |threads: usize| -> Vec<_> {
 +            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
 +            let cfg = EncoderConfig { width: w as u32, height: h as u32, target_kbps: Some(1500), ..Default::default() };
-+            let mut enc = Vp9Encoder::new(cfg);
++            let mut enc = Vp9Encoder::new_with_lab_rest(cfg, LabRest::Neighbours);
 +            let mut code = |f: &Vec<u8>| enc.encode_frame(&f[..w * h], &f[w * h..w * h * 5 / 4], &f[w * h * 5 / 4..], false).data;
 +            pool.install(|| frames.iter().map(&mut code).collect())
 +        };
@@ -8620,10 +8727,10 @@ index 20996d60b5..8b23016763 100644
          for ty in 0..4u8 {
 diff --git a/crates/video/tests/it/at_rest.rs b/crates/video/tests/it/at_rest.rs
 new file mode 100644
-index 0000000000..c9830495de
+index 0000000000..f42882e1df
 --- /dev/null
 +++ b/crates/video/tests/it/at_rest.rs
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,142 @@
 +//! Pictures that stay as they are, in whole and in part, as VP9 and AV1: ffmpeg decodes what the
 +//! encoder holds, and what is new in one is shown at once.
 +
@@ -8715,7 +8822,7 @@ index 0000000000..c9830495de
 +fn vp9(w: usize, h: usize, target_kbps: Option<u32>, quality: u8) -> impl FnMut(&[Vec<u16>; 3], bool) -> Coded {
 +    use craft_video::vp9::{EncoderConfig, Vp9Encoder};
 +    let cfg = EncoderConfig { width: w as u32, height: h as u32, target_kbps, quality, ..Default::default() };
-+    let mut enc = Vp9Encoder::new(cfg);
++    let mut enc = Vp9Encoder::new_with_lab_rest(cfg, craft_video::LabRest::Neighbours);
 +    move |f, key| {
 +        let [y, u, v] = f.each_ref().map(|p| p.iter().map(|&v| v as u8).collect::<Vec<_>>());
 +        let packet = enc.encode_frame(&y, &u, &v, key);
@@ -8746,7 +8853,8 @@ index 0000000000..c9830495de
 +#[cfg(feature = "av1-encode")]
 +fn av1(w: usize, h: usize, bit_depth: u8, rate: craft_video::av1::RateControl) -> impl FnMut(&[Vec<u16>; 3], bool) -> Coded {
 +    use craft_video::av1::{Encoder, EncoderConfig, Frame};
-+    let mut enc = Encoder::new(EncoderConfig { bit_depth, rate, ..EncoderConfig::new(w as u32, h as u32, 30, 1) }).unwrap();
++    let cfg = EncoderConfig { bit_depth, rate, ..EncoderConfig::new(w as u32, h as u32, 30, 1) };
++    let mut enc = Encoder::new_with_lab_rest(cfg, craft_video::LabRest::Neighbours).unwrap();
 +    move |[y, u, v], key| {
 +        let packet = enc.encode_with_key(&Frame { y, u, v, y_stride: w, uv_stride: w.div_ceil(2) }, key).unwrap();
 +        Coded { data: packet.data, key: packet.keyframe, shown: enc.last_reconstruction().unwrap() }
@@ -8957,3 +9065,42 @@ index d8f28643c6..7b5e92fc09 100644
  #[cfg(feature = "theora")]
  #[path = "theora.rs"]
  mod theora;
+diff --git a/crates/video/tests/it/vp9_decode/common/mod.rs b/crates/video/tests/it/vp9_decode/common/mod.rs
+index e3847bdc1d..fac0afe101 100644
+--- a/crates/video/tests/it/vp9_decode/common/mod.rs
++++ b/crates/video/tests/it/vp9_decode/common/mod.rs
+@@ -242,12 +242,20 @@ fn ensure_inner(f: &Fixture) -> Option<(PathBuf, PathBuf)> {
+             vf.push_str(f.filter);
+         }
+         let two_pass = f.args.first() == Some(&"2pass");
++        // Give both passes the same finite source. Stopping the output at -frames:v
++        // can leave the first pass without its final statistics packet.
++        if two_pass {
++            vf.push_str(&format!(",trim=end_frame={}", f.frames));
++        }
+         let args: Vec<&str> = f.args.iter().copied().filter(|a| *a != "2pass").collect();
+         let log = dir.join(format!("{}.{}.passlog", f.name, unique()));
+         let enc = |pass: Option<u32>, out: &Path| {
+             let mut c = Command::new(&ff);
+             c.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", &vf]);
+-            c.args(["-frames:v", &f.frames.to_string(), "-c:v", "libvpx-vp9", "-pix_fmt", f.pix_fmt]);
++            if !two_pass {
++                c.args(["-frames:v", &f.frames.to_string()]);
++            }
++            c.args(["-c:v", "libvpx-vp9", "-pix_fmt", f.pix_fmt]);
+             c.args(&args);
+             if let Some(p) = pass {
+                 c.args(["-pass", &p.to_string(), "-passlogfile"]).arg(&log);
+@@ -400,6 +408,12 @@ pub fn check_fixture(name: &str) -> Result<bool, String> {
+     let f = fixture(name);
+     let Some((ivf, yuv)) = ensure(f) else { return Ok(false) };
+     let reference = std::fs::read(&yuv).unwrap();
++    if f.args.first() == Some(&"2pass") {
++        let expected = f.frames as usize * raw_size(f.width as usize, f.height as usize, f.pix_fmt);
++        if reference.len() != expected {
++            return Err(format!("{name}: expected {expected} decoded bytes, got {}", reference.len()));
++        }
++    }
+     check_files(name, &ivf, &reference, f.pix_fmt)?;
+     Ok(true)
+ }

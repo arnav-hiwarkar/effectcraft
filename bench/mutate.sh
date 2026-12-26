@@ -1,5 +1,6 @@
 #!/bin/bash
 # Breaks the encoders on purpose, one thing at a time: the tests must notice each. Run in craft-libs
+set -euo pipefail
 V=crates/video/src bad=0
 # A failure on the unmodified patch would otherwise count as detecting every mutation.
 rest_tests() {
@@ -9,14 +10,30 @@ rest_tests || { echo "Unmodified rest tests failed"; exit 1; }
 try() { # NAME FILE FROM TO
   python3 - "$2" "$3" "$4" <<'P' || { echo "$1: NOT APPLIED"; bad=1; return; }
 import sys
-p, a, b = sys.argv[1:]; s = open(p).read(); assert s.count(a) >= 1, a; open(p, 'w').write(s.replace(a, b, 1))
+p, a, b = sys.argv[1:]
+with open(p) as file:
+    source = file.read()
+if a not in source or a == b:
+    sys.exit(f"No mutation applied to {p}")
+with open(p, "w") as file:
+    file.write(source.replace(a, b, 1))
 P
-  rest_tests > m.txt 2>&1
-  if grep -q '^error' m.txt && ! grep -q 'test result: FAILED' m.txt; then echo "$1: DID NOT COMPILE"; grep -m3 '^error' m.txt; bad=1
-  elif grep -q 'test result: FAILED' m.txt; then echo "$1: noticed by $(grep -oE '^    [a-z0-9_:]+$' m.txt | sort -u | tr -d '\n')"; else echo "$1: NOT NOTICED"; bad=1; fi
-  git checkout -q -- "$2" 2>/dev/null; cp "$2.kept" "$2"
+  if rest_tests > m.txt 2>&1; then
+    echo "$1: NOT NOTICED"
+    bad=1
+  elif grep -q 'test result: FAILED' m.txt &&
+       failures=$(grep -E '^    (at_rest::|rest::tests::|(av1|vp9)::encode::.*rest)[a-z0-9_:]*$' m.txt | sort -u); then
+    echo "$1: noticed by ${failures//$'\n'/ }"
+  else
+    echo "$1: no attributable rest failure"
+    tail -30 m.txt
+    bad=1
+  fi
+  cp "$2.kept" "$2"
 }
-for f in $V/rest.rs $V/vp9/encode/{mod,tile,lf,tables}.rs $V/av1/encode/{mod,decide}.rs; do cp $f $f.kept; done
+for f in "$V"/rest.rs "$V"/vp9/encode/{mod,tile,lf,tables}.rs "$V"/av1/encode/{mod,decide}.rs; do
+  cp "$f" "$f.kept"
+done
 try "VP9: still pictures filtered" $V/vp9/encode/mod.rs 'qidx, level: 0,' 'qidx, level: 20,'
 try "VP9: contexts of coefficients kept" $V/vp9/encode/tile.rs 'left[(r & 7) * n4..][..n8 * n4].fill(0);' ''
 try "VP9: vector candidates of 16x16" $V/vp9/encode/tile.rs 'BLOCK_64X64 => &MV_REF_64X64' 'BLOCK_64X64 => &MV_REF_16X16'
@@ -31,4 +48,6 @@ try "a finer quantiser not looked at" $V/rest.rs 'q >= found.q' 'q.max(found.q) 
 try "freeze after the first improvement" $V/rest.rs 'if !rows(before, r, c).eq(rows(after, r, c))' 'if false'
 try "AV1: compare unclamped input" $V/rest.rs 'x.min(max) == y' 'x == y'
 try "no drift allowance" $V/rest.rs 'found.error / 16' '0'
-exit $bad
+try "VP9: reuse enabled by default" $V/vp9/encode/mod.rs 'Self::new_with_lab_rest(cfg, LabRest::Off)' 'Self::new_with_lab_rest(cfg, LabRest::Neighbours)'
+try "AV1: reuse enabled by default" $V/av1/encode/mod.rs 'Self::new_with_lab_rest(cfg, LabRest::Off)' 'Self::new_with_lab_rest(cfg, LabRest::Neighbours)'
+exit "$bad"
