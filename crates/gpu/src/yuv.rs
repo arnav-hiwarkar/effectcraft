@@ -19,6 +19,7 @@ pub(crate) mod lease;
 mod surface;
 
 mod damage;
+mod master;
 mod movie8;
 mod traffic;
 pub use traffic::PackedTraffic;
@@ -28,6 +29,7 @@ pub(crate) struct YuvPipe {
     composite: [std::sync::OnceLock<Option<surface::CompositePipe>>; 2],
     bgl: wgpu::BindGroupLayout,
     pipe: wgpu::ComputePipeline,
+    master: std::sync::OnceLock<Option<wgpu::ComputePipeline>>,
     movie8: std::sync::OnceLock<Option<wgpu::ComputePipeline>>,
     #[cfg(not(target_arch = "wasm32"))]
     surface: [std::sync::OnceLock<Result<wgpu::ComputePipeline, String>>; 3],
@@ -83,6 +85,7 @@ impl YuvPipe {
                 surface: Default::default(),
                 #[cfg(not(target_arch = "wasm32"))]
                 composite: Default::default(),
+                master: Default::default(),
                 movie8: Default::default(),
                 pool: Arc::default(),
                 traffic: Mutex::default(),

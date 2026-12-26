@@ -460,6 +460,10 @@ impl Accelerator for Gpu {
         self.start_surface(r, comp, t, bg, format, Some(resize))
     }
 
+    fn comp_frame_master(&self, r: &Renderer, comp: ItemId, t: Tick, to: MoviePack, dst: effectcraft_render::MasterPlanes<'_>) -> Option<()> {
+        self.render_master(r, comp, t, to, dst)
+    }
+
     fn comp_frame_movie8(&self, r: &Renderer, comp: ItemId, t: Tick, to: MoviePack, dither: bool) -> Option<MovieBytes> {
         self.render_movie8(r, comp, t, to, dither)
     }

@@ -121,6 +121,24 @@ pub enum MovieBytes {
     Vp9Alpha(Planes<u8>, Vec<u8>),
 }
 
+/// Low-aligned limited-range BT.709 samples, packed straight from a float render.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MasterFormat {
+    Yuv422p10,
+    Yuv444p12,
+}
+
+/// Tight host planes owned by the encoder. Chroma has full height and
+/// either full width or ceil(width / 2). Only 444 can carry coverage.
+pub struct MasterPlanes<'a> {
+    pub size: (u32, u32),
+    pub format: MasterFormat,
+    pub y: &'a mut [u16],
+    pub cb: &'a mut [u16],
+    pub cr: &'a mut [u16],
+    pub alpha: Option<&'a mut [u16]>,
+}
+
 /// A GPU (or other hardware) backend for the compositor. The CPU [`Renderer`] stays the
 /// reference: an accelerator renders what it supports and returns `None` for the rest, which
 /// then runs on the CPU. Implemented by `effectcraft-gpu`.
@@ -174,6 +192,13 @@ pub trait Accelerator: Send + Sync {
     /// Pack only the byte input requested by the encoder. Decline if a full
     /// frame cannot be returned. A deep encoder has a separate input contract.
     fn comp_frame_movie8(&self, _r: &Renderer, _comp: ItemId, _t: Tick, _to: MoviePack, _dither: bool) -> Option<MovieBytes> {
+        None
+    }
+
+    /// Render and fill all requested planes without byte quantization or
+    /// dither. The colour tolerance is one output code. Alpha uses the
+    /// full 12-bit range. On a decline the caller discards the entire frame.
+    fn comp_frame_master(&self, _r: &Renderer, _comp: ItemId, _t: Tick, _to: MoviePack, _dst: MasterPlanes<'_>) -> Option<()> {
         None
     }
 
