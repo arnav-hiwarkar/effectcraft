@@ -27,7 +27,7 @@ The app attaches a GPU, layer caches and, by default, a disk cache to every expo
 |Sequence repeats|Yes, for strict CPU image sequences with a disk cache. Each hit needs a file already stored in an earlier batch of this job.|
 |Group repeats|Yes, and only there: they need the disk cache. With a settled CPU renderer or a single GPU encoding lane.|
 |Affine holds|Yes for movies settled on the CPU. The held picture carries its file record across batches.|
-|HEVC period and splice replay|Eligible generated artwork on a settled CPU when the disk cache has no reusable part of the movie.|
+|HEVC and AV1 MP4 period and splice replay|Eligible generated artwork on a settled CPU when the disk schedule leaves the entire movie fresh. AV1 requires 8-bit Main and no held-inter mode.|
 |PNG cycles|Yes for proven loops of generated solids on the CPU when the disk cache supplies no frames. The first full period can start after Auto chooses the CPU.|
 |Matte reuse|Yes for native PNG and EXR alpha-only files. Each newly rendered frame keeps its own source record.|
 |Effect plan, AAC worker|Neither condition stops them.|
@@ -56,7 +56,7 @@ that line up with the keyframe interval, for any layer type the disk cache can n
 
 The timing label separates frames planned for repeated groups from frames loaded after
 packet and source validation. Another writer may have published the same key. Loaded frames
-can still be cancelled before delivery. Only the separate HEVC packet replay path counts
+can still be cancelled before delivery. Only the separate HEVC and AV1 packet replay path counts
 samples handed to the muxer.
 
 ## Sequence repeats
@@ -117,7 +117,7 @@ separately.
   `first_miss` gives the zero-based destination `frame` within this segment and
   the `stage` that declined reuse. One miss can send several groups back to the encoder.
 * `packet_replay` compares `planned_frames` with `muxed_frames`. Its optional
-  `first_miss` names the first HEVC refusal. A short count alone cannot identify a cause.
+  `first_miss` names the first HEVC or AV1 replay refusal. A short count alone cannot identify a cause.
 * For multiple outputs or segments, the CLI adds `rendered[].repeatSummary` if
   either route was planned. It totals the two routes separately and locates
   each first miss by one-based module and segment. A null miss means none
@@ -129,7 +129,7 @@ separately.
 |`Admission`, `BufferLimit`|Check the group boundary, cache revision and entry metadata, or the buffered group size limit.|
 |`CacheChanged`, `Read`, `PacketTiming`|Check invalidation during the read, entry and dependency validation, or sample order and timing.|
 |`OriginalMissing`, `SourcesDiffer`, `ProofBudget`|Check original stamp availability, changed dependencies, or the snapshot retention budget.|
-|`Storage`, `Capture`, `RenderState`, `GroupUnavailable`|Check HEVC packet storage, captured packet layout, continued CPU render eligibility, or completeness of the selected group.|
+|`Storage`, `Capture`, `RenderState`, `GroupUnavailable`|Check HEVC or AV1 packet storage, captured packet layout, continued CPU render eligibility, or completeness of the selected group.|
 
 ## To compare
 
