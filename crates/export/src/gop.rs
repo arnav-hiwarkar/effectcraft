@@ -16,7 +16,7 @@ use rayon::prelude::*;
 
 use crate::pipeline::{Beside, Stage, catch_encode};
 use crate::{Cx, ExportError, Result};
-use rate::{Plan, Rate, Stats};
+use rate::{Budget, Plan, Rate, Stats};
 
 // Audio chunks and WebM cluster boundaries must not depend on the render pool.
 const MUX_BATCH: u64 = 2;
@@ -58,7 +58,10 @@ fn workers(om: &OutputModule, w: u32, h: u32, keyint: u64, total: u64, threads: 
 }
 
 pub(crate) trait Restart {
+    /// Start a group afresh, at quantiser `q`.
     fn restart(&mut self, q: u8) -> Result<()>;
+    /// Go on at quantiser `q`.
+    fn requantise(&mut self, q: u8) -> Result<()>;
 }
 
 struct Lane<E, P> {
@@ -66,6 +69,8 @@ struct Lane<E, P> {
     ready: VecDeque<(P, usize)>,
     probe: Vec<Arc<Vec<u8>>>,
     stats: Stats,
+    /// What the group may take, once its probe is over.
+    budget: Option<Budget>,
 }
 
 pub(crate) fn check_stop(job: &Cx<'_>) -> Result<()> {
@@ -90,11 +95,20 @@ impl<E: Restart, P> Lane<E, P> {
             lane.ready.push_back((packet, charge));
             Ok(charge)
         };
-        let Some((plan, len)) = probe else { return code(self, &frame, index) };
+        let Some((plan, len)) = probe else {
+            let before = self.stats.bits;
+            let charge = code(self, &frame, index)?;
+            if let Some(q) = self.budget.as_mut().and_then(|b| b.spend(self.stats.bits - before, self.stats.q)) {
+                self.encoder.requantise(q)?;
+                self.stats.q = q;
+            }
+            return Ok(charge);
+        };
 
         // Encode the first trial as its frames arrive. Keep the source only
         // until we know whether we can use its packets and reference.
         if self.probe.is_empty() {
+            self.budget = None;
             self.encoder.restart(plan.q)?;
             self.stats = Stats { q: plan.q, ..Stats::default() };
         }
@@ -136,6 +150,7 @@ impl<E: Restart, P> Lane<E, P> {
                 }
             }
         }
+        self.budget = Some(Budget::new(plan, len, frames.len() as u64, self.stats));
         Ok(self.ready.iter().map(|p| p.1).sum())
     }
 }
@@ -161,7 +176,7 @@ impl<E: Restart + Send, P: Send> Gops<E, P> {
         let keyint = u64::from(keyint);
         let threads = if job.deferred() { 1 } else { rayon::current_num_threads() };
         let can_split = threads > 1 && total > keyint && (!bitrate(job.output) || controlled(job.output, keyint, total));
-        let free = if can_split { job.options.free_memory.and_then(|read| read()) } else { None };
+        let free = if can_split { job.free_memory() } else { None };
         let n = workers(job.output, w, h, keyint, total, threads, free);
         let rate = if controlled(job.output, keyint, total) {
             let fps = job.settings.rate(job.comp().ok_or(ExportError::NoComp)?).as_f64();
@@ -170,7 +185,9 @@ impl<E: Restart + Send, P: Send> Gops<E, P> {
             None
         };
         let lanes = catch_encode(|| {
-            (0..n).map(|_| Ok(Lane { encoder: make()?, ready: VecDeque::new(), probe: Vec::new(), stats: Stats::default() })).collect::<Result<_>>()
+            (0..n)
+                .map(|_| Ok(Lane { encoder: make()?, ready: VecDeque::new(), probe: Vec::new(), stats: Stats::default(), budget: None }))
+                .collect::<Result<_>>()
         })??;
         Ok(Self { lanes, keyint: keyint.max(1), total, ahead: BTreeMap::new(), buffered: 0, rate })
     }
@@ -179,9 +196,10 @@ impl<E: Restart + Send, P: Send> Gops<E, P> {
         self.lanes.len() > 1 || self.rate.is_some()
     }
 
-    /// Frames to take at a time: one after the other they render side by side, one per core.
+    /// Frames to take at a time. As for other movies, unless the rate is controlled here: then the
+    /// same number on every machine, so that the file is too.
     pub fn mux_batch(&self) -> u64 {
-        if self.active() { MUX_BATCH } else { crate::batch_size() }
+        if self.rate.is_some() { MUX_BATCH } else { crate::batch_size() }
     }
 
     /// The places in the movie that advance side by side.
@@ -283,10 +301,10 @@ impl<E: Restart + Send, P: Send> Gops<E, P> {
     ) -> Result<Vec<P>> {
         let count = self.lanes.len() as u64;
         let mut out = Vec::new();
-        // Give Auto the same contiguous sample whichever lanes will use it.
+        // Auto chooses by the frames it would have for any other movie: the first batch.
         if job.choice().is_none() && range.start == 0 {
             check_stop(job)?;
-            let ks = 0..self.total.min(5);
+            let ks = 0..self.total.min(crate::batch_size());
             let pixels = render(ks.clone().collect()).await;
             self.ahead.extend(ks.zip(pixels));
         }
@@ -320,6 +338,9 @@ mod tests {
         fn restart(&mut self, _: u8) -> Result<()> {
             Err(ExportError::Encode("no rate control here".into()))
         }
+        fn requantise(&mut self, q: u8) -> Result<()> {
+            self.restart(q)
+        }
     }
 
     #[test]
@@ -339,6 +360,13 @@ mod tests {
         om.codec.rate_control = RateControlMode::Bitrate;
         assert_eq!(count(&om), 1);
         assert!(workers(&om, 1920, 1080, 60, 300, 4, None) > 1);
+    }
+
+    fn bitrate_module() -> OutputModule {
+        let mut om = OutputModule::for_format(OutputFormat::Hevc);
+        om.codec.rate_control = RateControlMode::Bitrate;
+        om.bitrate_kbps = 50;
+        om
     }
 
     fn with_job(mode: RateControlMode, run: impl FnOnce(&Cx<'_>, &std::sync::atomic::AtomicBool)) {
@@ -392,6 +420,29 @@ mod tests {
         });
     }
 
+    /// A group is planned by its first pictures. When the others are far busier it has to get coarser
+    /// on the way: no later group may be there to make up for it.
+    #[test]
+    fn a_group_that_gets_busy_keeps_to_its_budget() {
+        let (plan, per_frame) = (Rate::new(&bitrate_module(), 25., 16, 16).plan(0), 50_000. / 25.);
+        for len in [12, 60] {
+            for busy in [1., 8., 20.] {
+                let cost = |q: u8| per_frame * 0.8 * ((f64::from(plan.q) - f64::from(q)) / 6.).exp2();
+                let stats = Stats { q: plan.q, bits: per_frame * 4., key: per_frame * 2.4, inter: per_frame * 0.8 };
+                let (mut budget, mut q, mut bits) = (Budget::new(plan, len, PROBE, stats), plan.q, stats.bits);
+                for _ in PROBE..len {
+                    let used = busy * cost(q);
+                    bits += used;
+                    q = budget.spend(used, q).unwrap_or(q);
+                }
+                let share = bits / (per_frame * len as f64);
+                // (what the first busy picture took is spread over what is left)
+                let most = 1.3 + 1.5 * busy / len as f64;
+                assert!((0.7..most).contains(&share), "{len} pictures, {busy} times busier: {share} of the budget");
+            }
+        }
+    }
+
     #[test]
     fn late_complexity_is_paid_back_in_the_same_gops_on_every_pool() {
         use effectcraft_render::passes::block_on;
@@ -400,6 +451,9 @@ mod tests {
             fn restart(&mut self, q: u8) -> Result<()> {
                 self.0 = q;
                 Ok(())
+            }
+            fn requantise(&mut self, q: u8) -> Result<()> {
+                self.restart(q)
             }
         }
         with_job(RateControlMode::Bitrate, |cx, stop| {
@@ -422,7 +476,7 @@ mod tests {
             let one = run(1);
             assert_eq!(one, run(2));
             assert_eq!(one, run(8));
-            assert!(one.iter().take(20).all(|p| p.1 == one[0].1));
+            assert!(one[..20].iter().all(|p| p.1.abs_diff(one[0].1) <= 6), "a small surprise moves the quantiser little");
             assert!(one[20].1 > one[0].1);
             let mut gops = Gops::new(cx, 5, 16, 16, 37, || Ok(Mock(0))).unwrap();
             let result = block_on(gops.batch(cx, 0..1, render, |_, _, k| {

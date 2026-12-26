@@ -176,6 +176,9 @@ impl VideoEncoder for Hevc<'_> {
         self.gop = None;
         Ok(())
     }
+    fn requantise_gop(&mut self, q: u8) -> Result<()> {
+        self.enc.set_qp(q).map_err(enc_err)
+    }
 
     fn sample_entry(&self) -> SampleEntry {
         let cfg = HevcConfig::parse(&self.enc.hvcc()).unwrap_or_default();

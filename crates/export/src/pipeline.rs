@@ -344,6 +344,7 @@ impl Picture for Vec<u8> {
 /// job's layer cache and per-frame timing for the render log.
 pub(crate) struct Cx<'a> {
     pub vector_failure: std::sync::OnceLock<String>,
+    free: std::sync::OnceLock<Option<u64>>,
     /// [`Renderer::partial`]
     partial: std::sync::atomic::AtomicBool,
     pub job: &'a Job<'a>,
@@ -516,6 +517,7 @@ impl<'a> Cx<'a> {
         }
         let cx = Cx {
             vector_failure: Default::default(),
+            free: Default::default(),
             partial: Default::default(),
             job,
             project,
@@ -818,7 +820,7 @@ impl<'a> Cx<'a> {
     /// Output frames `ks`, `w` × `h`, drawn only where they share little with the frame before
     /// them: by `make` from their [`Cx::pixels`], or by `render` where nothing is known of how they
     /// are drawn. One frame of each run that shows one picture ([`Cx::runs`]) is made, and one that differs from the frame before in a part has that part drawn. `held` has the
-    /// frames before `ks`.
+    /// frames before `ks`, which are all different.
     pub async fn shared<T: Picture>(
         &self,
         comp: &Comp,
@@ -1122,6 +1124,11 @@ impl<'a> Cx<'a> {
         if on_cpu { self.auto_cpu_frames() } else { None }
     }
 
+    /// The memory the system had free when the job first asked ([`crate::JobOptions::free_memory`]).
+    pub fn free_memory(&self) -> Option<u64> {
+        *self.free.get_or_init(|| self.job.options.free_memory.and_then(|read| read()))
+    }
+
     /// Auto's CPU frames in flight ([`auto_cpu_frames`]), settled once per job from the working
     /// memory a GPU frame measured and the memory the system has free
     /// ([`crate::JobOptions::free_memory`]). `None` (not capped, as before #1615) until a GPU
@@ -1137,7 +1144,7 @@ impl<'a> Cx<'a> {
         // Read outside the lock: the allocator report walks every allocation, and reading the
         // system's memory can take a second (PowerShell on Windows).
         let frame = self.job.accel.and_then(|a| a.frame_memory()).map(|m| m.frame);
-        let free = self.job.options.free_memory.and_then(|read| read());
+        let free = self.free_memory();
         let n = auto_cpu_frames(frame, free, rayon::current_num_threads());
         let mut slot = self.cpu_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         *slot.get_or_insert_with(|| {

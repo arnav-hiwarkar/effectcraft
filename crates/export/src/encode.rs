@@ -151,6 +151,9 @@ impl crate::gop::Restart for Box<dyn VideoEncoder + '_> {
     fn restart(&mut self, q: u8) -> Result<()> {
         self.restart_gop(q)
     }
+    fn requantise(&mut self, q: u8) -> Result<()> {
+        self.requantise_gop(q)
+    }
 }
 
 pub(crate) fn encode_gop_frame(enc: &mut dyn VideoEncoder, px: &[u8], k: u64) -> Result<(Packet, usize)> {
@@ -165,6 +168,9 @@ pub(crate) fn encode_gop_frame(enc: &mut dyn VideoEncoder, px: &[u8], k: u64) ->
 pub(crate) trait VideoEncoder: Send {
     fn restart_gop(&mut self, _q: u8) -> Result<()> {
         Err(ExportError::Unsupported("this encoder cannot restart a GOP".into()))
+    }
+    fn requantise_gop(&mut self, _q: u8) -> Result<()> {
+        Err(ExportError::Unsupported("this encoder cannot change its quantiser".into()))
     }
     fn sample_entry(&self) -> SampleEntry;
     fn encode(&mut self, rgba: &[u8], index: u64) -> Result<Vec<Packet>>;

@@ -113,3 +113,47 @@ impl Plan {
             .map(|p| p.0)
     }
 }
+
+/// What a group's pictures after its probe may take, and how it is kept to: the quantiser moves
+/// once they are well off the plan. Depends on this group alone, whatever is encoded beside it.
+pub(super) struct Budget {
+    /// Bits for each picture that is left.
+    each: f64,
+    /// Bits saved so far.
+    spare: f64,
+    left: u64,
+    /// Bits a picture takes at the present quantiser, of late.
+    recent: f64,
+    finest: u8,
+}
+
+impl Budget {
+    pub fn new(plan: Plan, len: u64, done: u64, probe: Stats) -> Budget {
+        let left = len.saturating_sub(done);
+        let each = (plan.per_frame * len as f64 - probe.bits) / left.max(1) as f64;
+        Budget { each: each.max(plan.per_frame * 0.1), spare: 0., left, recent: probe.inter, finest: probe.q.saturating_sub(6).max(1) }
+    }
+
+    /// A picture took `bits` at quantiser `q`: the one for the next, if it changes.
+    pub fn spend(&mut self, bits: f64, q: u8) -> Option<u8> {
+        self.left = self.left.saturating_sub(1);
+        self.spare += self.each - bits;
+        self.recent = 0.5 * (self.recent + bits);
+        if self.left == 0 {
+            return None;
+        }
+        // (spread over a few pictures, near the end too)
+        let want = (self.each + self.spare / self.left.max(8) as f64).max(0.5 * self.each);
+        let off = (self.recent.max(bits).max(1.) / want).log2();
+        let step = if off > 0.4 {
+            (6. * off).ceil().min(12.)
+        } else if off < -0.8 {
+            (3. * off).ceil().max(-2.)
+        } else {
+            return None;
+        };
+        let next = (f64::from(q) + step).clamp(f64::from(self.finest), 51.) as u8;
+        self.recent *= (-(f64::from(next) - f64::from(q)) / 6.).exp2();
+        (next != q).then_some(next)
+    }
+}
