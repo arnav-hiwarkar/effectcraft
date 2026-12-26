@@ -19,10 +19,10 @@ pub(super) struct Scrub {
 }
 
 impl Scrub {
-    pub(super) fn observe(&mut self, target: usize) {
+    pub(super) fn observe(&mut self, target: usize) -> bool {
         let last = self.recent.first().map(|visit| visit.ordinal);
         if last == Some(target) {
-            return;
+            return false;
         }
         let step = last.and_then(|last| last.checked_sub(target));
         self.repeated = step.is_some() && step == self.step;
@@ -37,6 +37,7 @@ impl Scrub {
             self.recent.pop();
         }
         self.recent.insert(0, Visit { ordinal: target, distance });
+        true
     }
 
     // Prefer a recently repeated picture. An old short loop loses priority

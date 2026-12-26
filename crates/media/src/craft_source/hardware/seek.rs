@@ -70,8 +70,21 @@ impl Route {
         if pool && !(self.forward && matches!(transfer, Transfer::SequentialSurface)) { Transfer::PooledSurface } else { transfer }
     }
 
-    pub(super) fn parked_contains(&self, target: usize) -> bool {
-        self.parked.iter().any(|window| window.contains(target))
+    pub(super) fn prediction(&self, format: Format, track: &Track, room: usize, slots: usize) -> Option<Batch> {
+        if !self.descending {
+            let batch = Batch::ahead(format, track, self.first, self.frames.len(), room, slots)?;
+            return (!self.parked.iter().any(|window| window.contains(batch.target))).then_some(batch);
+        }
+        // Predict the same run a completed reverse window would earn. Never
+        // split it to fit speculation or evict another layer's seek history.
+        if !self.parked.is_empty() {
+            return None;
+        }
+        let batch = Batch::reverse(format, track, self.first.checked_sub(1)?, room, slots, true)?;
+        let kept = batch.end - batch.target;
+        let combined = self.frames.len() + kept;
+        let bytes = format.bytes();
+        (combined <= slots && combined * bytes <= room.min(4 * WINDOW_LIMIT) && kept * bytes <= 2 * WINDOW_LIMIT).then_some(batch)
     }
 
     // Most recently visited first. Charge the incoming window before keeping
@@ -112,10 +125,11 @@ impl Route {
     }
 
     pub(super) fn lookup(&mut self, target: usize, pool: bool) -> Option<(Arc<VideoFrame>, bool)> {
-        if pool {
-            self.scrub.observe(target);
-        }
-        self.cached(target)
+        let moved = pool && self.scrub.observe(target);
+        let (hit, forward) = self.cached(target)?;
+        let len = self.frames.len();
+        let reverse = moved && self.descending && len >= 4 && self.used.count_ones() as usize == (len * 3).div_ceil(4);
+        Some((hit, forward || reverse))
     }
 
     pub(super) fn cached(&mut self, target: usize) -> Option<(Arc<VideoFrame>, bool)> {
@@ -198,7 +212,7 @@ impl Route {
 #[cfg(test)]
 mod tests {
     use super::{Arc, Batch, Format, Route, Tick, Track, Transfer, VideoFrame, WINDOW_LIMIT};
-    use crate::craft_source::hardware::{Codec, INPUT_LIMIT, isobmff, output};
+    use crate::craft_source::hardware::{Codec, INPUT_LIMIT, isobmff, output, prefetch::Pending};
     use crate::craft_source::tests::generated_h264_movie;
     use craft_frame::PixelData;
 
@@ -410,6 +424,39 @@ mod tests {
             check(track, target, &frame);
         }
         assert!(hits > track.samples.len() / 2);
+    }
+
+    #[test]
+    fn reverse_prediction_fits_both_windows_and_retires_on_a_turn() {
+        let movie = generated_h264_movie(32, 1, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let bytes = format.bytes();
+        let mut route = Route { descending: true, ..Route::default() };
+        let active = Batch { format, start: 16, download: 16, target: 16, end: 24 };
+        publish(&mut route, track, active, 23);
+        for target in (18..23).rev() {
+            let (frame, predict) = route.lookup(target, true).unwrap();
+            check(track, target, &frame);
+            assert_eq!(predict, target == 18);
+        }
+        let batch = route.prediction(format, track, 24 * bytes, 24).unwrap();
+        let demand = Batch::reverse(format, track, 15, 24 * bytes, 24, true).unwrap();
+        assert_eq!((batch.start, batch.download, batch.end), (demand.start, demand.download, demand.end));
+        assert!(route.prediction(format, track, 24 * bytes - 1, 24).is_none());
+        assert!(route.prediction(format, track, 24 * bytes, 23).is_none());
+        let job = Pending::start(batch, true, |_| Ok(Vec::new())).unwrap();
+        assert!(!job.matches(batch.target, 24 * bytes, 24));
+        assert!(job.matches(15, 24 * bytes, 24));
+        assert!(!job.matches(15, 15 * bytes, 24));
+        route.pending = Some(job);
+        for target in [18, 17, 16] {
+            assert!(!route.lookup(target, true).unwrap().1);
+            assert!(route.pending.is_some());
+        }
+        assert!(!route.lookup(17, true).unwrap().1);
+        assert!(route.pending.is_none());
     }
 
     #[test]

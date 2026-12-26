@@ -330,13 +330,18 @@ impl Route {
     }
 
     // Start once after three quarters of the window have been requested.
-    // Holds are harmless. A backward hit or skipped index disarms this run.
+    // Holds are harmless. A turn or skipped index disarms this run.
     fn record_hit(&mut self, i: usize) -> bool {
         let seen = self.used.count_ones() as usize;
         if self.descending {
             // In a reverse run the used bits form a contiguous suffix.
             let last = self.frames.len() - seen;
-            self.descending = i == last || i + 1 == last;
+            if i == last || i + 1 == last {
+                self.used |= 1u64 << i;
+                return false;
+            }
+            self.descending = false;
+            self.pending = None;
         }
         if i == seen && self.forward {
             self.used |= 1u64 << i;
@@ -381,13 +386,12 @@ impl Route {
             stats::hit();
             if predict
                 && install.prefetch()
-                && let Some(batch) = Batch::ahead(format, track, self.first, self.frames.len(), room, slots)
-                && !self.parked_contains(batch.target)
+                && let Some(batch) = self.prediction(format, track, room, slots)
                 && let Some(permit) = process::Permit::acquire()
                 && let Some(input) = batch.fragment(file, source, index)
             {
                 self.parked.clear();
-                self.pending = prefetch::Pending::start(batch, move |stop| install.decode(batch, input, permit, stop)).ok();
+                self.pending = prefetch::Pending::start(batch, self.descending, move |stop| install.decode(batch, input, permit, stop)).ok();
             }
             if cancelled() {
                 self.clear();
@@ -408,6 +412,7 @@ impl Route {
         let started = stats::timer();
         let (batch, result, prefetched) = if let Some(job) = pending {
             self.clear();
+            self.descending = job.reverse;
             (job.batch, job.finish(), true)
         } else {
             let Some(batch) = self.demand(format, track, target, room, slots, transfer) else { return Ok(None) };
