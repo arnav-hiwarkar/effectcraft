@@ -171,7 +171,12 @@ def scattered(d=2.0):
     for i,(x,y) in enumerate([(70,60),(1850,60),(70,1020),(1850,1020),(960,540),(500,900),(1400,200)]):
         c+=[shape('star',70,70,'#ff6644'),st('transform/position',[x,y,0]),key('transform/rotation',0,0),key('transform/rotation',d,180)]
     return c
+def movers(spots,d=2.0):
+    # A still board with two small stars turning and creeping, at `spots`.
+    c=cards(1920,1080,14,d)[:-10]
+    for x,y in spots: c+=[shape('star',90,90,'#ff6644'),key('transform/position',0,[x,y,0]),key('transform/position',d,[x+40,y+10,0]),key('transform/rotation',0,0),key('transform/rotation',d,180)]
+    return c
 def deep(c,bits): return [('file.projectSettings',dict(bitDepth=bits))]+c
 P=dict(zoom=zoom(1920,1080),zoom4k=zoom(3840,2160,1.0),grid=grid(1920,1080),cards=cards(1920,1080),cards4k=cards(3840,2160,14,1.0),title=title(1920,1080),title4k=title(3840,2160),moving=moving(1920,1080),moving4k=moving(3840,2160,12,0.6),titlemb=title(1920,1080,True),
- look=look(),fxstack=fxstack(),fxanim=fxanim(),mattes=mattes(),mblur=mblur(),three=three(),threeflat=three(1.0,False),masks=masks(),comps=comps(),typing=typing(),smoke=smoke(),particles=particles(),scattered=scattered(),moving16=deep(moving(1920,1080,12,1.0),16),moving32=deep(moving(1920,1080,12,1.0),32),cards16=deep(cards(1920,1080,14,1.0),16),look16=deep(look(),16))
+ corners=movers([(90,80),(1780,980)]),beside=movers([(90,80),(200,80)]),look=look(),fxstack=fxstack(),fxanim=fxanim(),mattes=mattes(),mblur=mblur(),three=three(),threeflat=three(1.0,False),masks=masks(),comps=comps(),typing=typing(),smoke=smoke(),particles=particles(),scattered=scattered(),moving16=deep(moving(1920,1080,12,1.0),16),moving32=deep(moving(1920,1080,12,1.0),32),cards16=deep(cards(1920,1080,14,1.0),16),look16=deep(look(),16))
 for n in sys.argv[2:] or P: build(n,P[n])
