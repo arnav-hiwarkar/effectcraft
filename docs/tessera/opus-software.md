@@ -12,6 +12,8 @@ named, never found or downloaded:
     --video-helper aom-av1-rt10@sha256:HEX=/usr/bin/aomenc      AV1 in MP4, realtime 10
     --video-helper aom-av1-good6@sha256:HEX=/usr/bin/aomenc     AV1 in MP4, good 6
     --video-helper kvazaar=/usr/bin/kvazaar                     HEVC in MP4
+    --video-helper kvazaar-intra@sha256:HEX=/usr/bin/kvazaar    HEVC all-intra bitrate proxies
+    --video-helper kvazaar-holds@sha256:HEX=/usr/bin/kvazaar    HEVC fixed-QP held frames
 
 For simple titles and flat cards, [AV1 screen search](av1-screen.md) describes the
 pinned `svt-av1-scene` experiment and how to compare it with ordinary P10.
@@ -24,6 +26,10 @@ within the same low-delay contract. Realtime 10 tests whether faster
 search saves time after charging the pipes and trial. Neither is a default.
 The log identifies the requested mode. See the [separate BD comparisons](software-bd.md).
 
+For a new display texture on a clean master, see the separate
+[pinned luma grain recipe](grain.md#adding-output-texture-to-a-clean-master).
+It changes displayed pixels and must be requested explicitly.
+
 See [parallel HEVC](hevc-parallel.md) for the opt-in wavefront and tile recipes and their decode checks.
 
 The file must have the encoder's own name, be a native executable, and not be writable by a group or
@@ -32,7 +38,7 @@ checks each sample, keeps the old file until the new one is whole, and says in t
 encoder ran, or why the built-in one ran instead.
 
 Before the first frame a trial of at most 10 small-content frames runs with the same size, rate and
-bitrate and a short key frame distance. It gives the `av1C` or `hvcC` record, and refuses a build
+rate control and a short key frame distance. It gives the `av1C` or `hvcC` record, and refuses a build
 that rejects an option, puts key frames too far apart, or makes another size, depth, colour or
 profile. After the first frame there is no way back: a failure ends the export and keeps the old file.
 
@@ -105,7 +111,10 @@ cold export times.
 
 ## Declined, with the reason in the log
 
-10-bit, constant quality, alpha, fields, other colours than Rec. 709, odd or very large or small
+Only [kvazaar-holds](software-bd.md#fixed-qp-held-titles-and-cards) takes constant quality.
+The other recipes need a bitrate. Both pinned all-intra recipes require a key interval of one.
+
+All decline 10-bit, alpha, fields, other colours than Rec. 709, odd or very large or small
 pictures, explicit levels, WebM, writing to memory. H.264 (no encoder here makes it).
 
 ## Hypothesis and what would refute it

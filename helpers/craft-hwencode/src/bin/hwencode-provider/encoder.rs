@@ -165,10 +165,14 @@ impl Install {
             Ok("cbr") => Rate::Cbr,
             _ => return Err(invalid("expected vbr or cbr for hardware bitrate control")),
         };
+        let mf_b1 = api == "mf" && tuning == Some("--mf-b1");
+        let b1 = tuning.is_some_and(|arg| arg.starts_with("--encode-mode=b1-"));
         let reorder = match env::var("EFFECTCRAFT_HW_BFRAMES").as_deref() {
-            Err(env::VarError::NotPresent) | Ok("0") => false,
+            Err(env::VarError::NotPresent) | Ok("1") if mf_b1 && matches!(rate, Rate::Vbr) => true,
+            Err(env::VarError::NotPresent) if b1 && matches!(rate, Rate::Vbr) => true,
+            Err(env::VarError::NotPresent) | Ok("0") if !mf_b1 && !b1 => false,
             Ok("1") if api != "mf" && matches!(rate, Rate::Vbr) => true,
-            _ => return Err(invalid("expected 0 or 1 hardware B-frames, reordering requires VBR and is unavailable on mf")),
+            _ => return Err(invalid("expected 0 or 1 hardware B-frames, MF reordering requires the explicit VBR trial")),
         };
         let trial = Trial::parse(env::var_os("EFFECTCRAFT_NVENC_TRIAL").as_deref(), api, rate, reorder)?;
         let explicit_rate = env::var_os("EFFECTCRAFT_HW_RATE").is_some();
@@ -178,7 +182,7 @@ impl Install {
         };
         let mf_compact = api == "mf" && (tuning == Some("--mf-compact") || mf_hold.is_some());
         let (intel_trial, modes) = match tuning {
-            Some(_) if mf_compact => (None, Modes::Bitrate),
+            Some(_) if mf_compact || mf_b1 => (None, Modes::Bitrate),
             Some(arg) => {
                 if let Some(value) = arg.strip_prefix("--intel-tune=") {
                     (Some(super::intel::Trial::parse(value, api, intel, reorder)?), Modes::Bitrate)
@@ -695,9 +699,10 @@ mod matrix_tests {
             }
         }
         for (api, preset) in cases {
-            for (prefix, mode) in [("", "vbr"), ("", "cqp"), ("clone-", "vbr"), ("clone-", "cqp")] {
+            for (prefix, mode) in [("", "vbr"), ("", "cqp"), ("clone-", "vbr"), ("clone-", "cqp"), ("b1-", "vbr")] {
                 let name = format!("{prefix}{preset}-{mode}");
-                let modes = Modes::parse(&name, api, api == "qsv", false, Rate::Vbr, false).unwrap();
+                let reorder = prefix == "b1-";
+                let modes = Modes::parse(&name, api, api == "qsv", reorder, Rate::Vbr, false).unwrap();
                 let install = Install {
                     modes,
                     mf_compact: false,
@@ -706,7 +711,7 @@ mod matrix_tests {
                     rate: Rate::Vbr,
                     trial: Trial::Off,
                     intel_trial: None,
-                    reorder: false,
+                    reorder,
                     file: File::open(std::env::current_exe().unwrap()).unwrap(),
                     node: (api == "qsv").then(|| "/dev/dri/renderD128".into()),
                 };
@@ -737,7 +742,7 @@ mod matrix_tests {
                         let arg = |key: &str| args.windows(2).find(|p| p[0] == key).map(|p| p[1]);
                         assert_eq!(arg("-pixel_format"), Some(if matches!(Surface::for_depth(depth), Surface::P010le) { "p010le" } else { "nv12" }));
                         let filter = arg("-vf").unwrap_or_default();
-                        if prefix.is_empty() {
+                        if prefix != "clone-" {
                             assert!(!filter.contains("tpad"));
                             assert_eq!(install.probe_inputs(), install.preroll());
                         } else {
@@ -747,7 +752,14 @@ mod matrix_tests {
                             assert_eq!(copies + install.probe_inputs(), install.preroll());
                         }
                         assert_eq!(filter.contains("hwupload"), api == "qsv");
-                        assert_eq!(arg("-bf"), Some("0"));
+                        assert_eq!(arg("-bf"), Some(if reorder { "1" } else { "0" }));
+                        if reorder {
+                            assert_eq!(arg("-avoid_negative_ts"), Some("disabled"));
+                            assert_eq!(install.preroll(), DELAY + 4);
+                            if api == "amf" {
+                                assert_eq!(arg("-usage"), Some("transcoding"));
+                            }
+                        }
                         assert_eq!(arg("-b:v"), Some(if fixed { "0" } else { "12000k" }));
                         assert_eq!(arg("-maxrate:v"), (!fixed).then_some("24000k"));
                         assert_eq!(arg("-bufsize:v"), arg("-maxrate:v"));

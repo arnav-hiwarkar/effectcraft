@@ -1,14 +1,10 @@
 //! Full cells only. Enter the detected target-feature scope once per row pair.
 use crate::Px;
-#[cfg(target_arch = "aarch64")]
-pub(super) use pulp::aarch64::Neon as Cpu;
-#[cfg(target_arch = "x86_64")]
-pub(super) use pulp::x86::V3 as Cpu;
+pub(super) use crate::yuv::dispatch::{Cpu, WIDTH};
 use pulp::{Simd, cast};
 
 type F = <Cpu as Simd>::f32s;
 const LANES: usize = Cpu::F32_LANES;
-pub(super) const WIDTH: usize = 2 * LANES;
 
 #[inline(always)]
 fn row<P: Copy, const N: usize>(
