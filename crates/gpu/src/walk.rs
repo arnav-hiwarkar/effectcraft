@@ -70,14 +70,14 @@ pub(crate) fn render<'g>(e: &mut Enc<'g>, r: &Renderer, comp_id: ItemId, t: Tick
 /// A movie sink may consume the last 2D draw itself. Offer it only after
 /// damage reuse declines and when no colour transform follows that draw.
 /// The sink is responsible for the final layer's bit-depth quantization.
-/// The last argument tells it whether this is also the first draw on the
-/// transparent root canvas. A nested or collapsed draw cannot claim this.
+/// The last argument describes the first actual draw and carries any
+/// picture already read to establish coverage on a transparent root.
 pub(crate) fn render_with_tail<'a>(
     e: &mut Enc,
     r: &Renderer<'a>,
     comp_id: ItemId,
     t: Tick,
-    mut defer: impl FnMut(&mut Enc, &EvalCtx<'a>, &'a Layer, bool) -> bool,
+    mut defer: impl FnMut(&mut Enc, &EvalCtx<'a>, &'a Layer, DrawStart<'_>) -> bool,
 ) -> Option<GpuImage> {
     if r.opts.roi.is_some() && (cfg!(target_arch = "wasm32") || e.g.deferred.is_some()) {
         return None;
@@ -93,12 +93,12 @@ pub(crate) fn render_with_tail<'a>(
         None => {
             let mut canvas = e.zeros(w, h);
             let mut deferred = false;
-            draw_layers(e, r, &ctx, &mut canvas, |e, layer, first| {
+            draw_layers(e, r, &ctx, &mut canvas, |e, layer, start| {
                 deferred = r.depth() == 0
                     && r.pipe().from_blend().is_none()
                     && r.output_pipe().output().is_none()
                     && r.output_pipe().output_hdr().is_none()
-                    && defer(e, &ctx, layer, first);
+                    && defer(e, &ctx, layer, start);
                 deferred
             })?;
             if deferred {
@@ -146,17 +146,51 @@ fn draw_comp<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, canvas: &mut 
     draw_layers(e, r, ctx, canvas, |_, _, _| false)
 }
 
-/// The first of the `visible` layers that is not hidden by one above it. Footage hides those below
-/// only with its picture at hand, from which it is then drawn.
-fn first_seen(r: &Renderer, ctx: &EvalCtx, visible: &[&Layer], size: (u32, u32)) -> usize {
+/// A covered prefix is never drawn. Pass the same decoded picture that
+/// justified skipping it to the first actual draw, even after hidden reads.
+pub(crate) enum Picture {
+    Levels(Arc<effectcraft_render::disk_cache::Frame8>, f64),
+    Float(effectcraft_render::FootagePicture),
+}
+
+impl Picture {
+    pub(crate) fn read(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option<Self> {
+        if let Some((frame, scale)) = movie_levels(r, ctx, layer) {
+            Some(Self::Levels(frame, scale))
+        } else {
+            picture(r, ctx, layer).map(Self::Float)
+        }
+    }
+
+    pub(crate) fn upload(&self, e: &mut Enc, direct: bool) -> Option<(GpuImage, f64)> {
+        match self {
+            Self::Levels(frame, scale) => Some((if direct { e.g.upload_movie_texture(frame)? } else { e.upload_levels(frame)? }, *scale)),
+            Self::Float(p) => Some((e.g.upload_picture(&p.img, p.conversion)?, p.scale)),
+        }
+    }
+}
+
+pub(crate) struct DrawStart<'a> {
+    pub first: bool,
+    pub cover: Option<&'a Picture>,
+}
+
+fn first_seen(r: &Renderer, ctx: &EvalCtx, visible: &[&Layer], size: (u32, u32)) -> (usize, Option<Picture>) {
     let solid = r.covered_below(ctx, visible, size);
     let above = &visible[solid..];
-    // (with linear blending the layer is drawn from another picture than the one looked at here)
+    // With linear blending the layer is drawn from another picture.
     let footage = if r.pipe().to_blend().is_some() { 0 } else { r.covered_by_footage(ctx, above, size, true) };
-    let read = |l: &Layer| movie_levels(r, ctx, l).is_some() || picture(r, ctx, l).is_some_and(|p| !p.img.is_empty());
-    let first = if footage > 0 && above.get(footage).is_some_and(|l| read(l)) { solid + footage } else { solid };
+    let cover = if footage > 0 && let Some(layer) = above.get(footage) {
+        Picture::read(r, ctx, layer).filter(|p| match p {
+            Picture::Levels(frame, _) => frame.width > 0 && frame.height > 0,
+            Picture::Float(frame) => !frame.img.is_empty(),
+        })
+    } else {
+        None
+    };
+    let first = if cover.is_some() { solid + footage } else { solid };
     r.read_hidden(ctx, &visible[..first]);
-    first
+    (first, cover)
 }
 
 fn draw_layers<'a>(
@@ -164,11 +198,12 @@ fn draw_layers<'a>(
     r: &Renderer<'a>,
     ctx: &EvalCtx<'a>,
     canvas: &mut GpuImage,
-    mut defer: impl FnMut(&mut Enc, &'a Layer, bool) -> bool,
+    mut defer: impl FnMut(&mut Enc, &'a Layer, DrawStart<'_>) -> bool,
 ) -> Option<()> {
     let visible = r.visible_layers(ctx);
     let levels = r.pipe().levels;
-    let mut i = first_seen(r, ctx, &visible, (canvas.width, canvas.height));
+    let (first, mut cover) = first_seen(r, ctx, &visible, (canvas.width, canvas.height));
+    let mut i = first;
     while i < visible.len() {
         // A device that ran out of memory (or was lost) on an earlier layer fails every later
         // one: give the frame back to the CPU now instead of drawing the rest of the comp.
@@ -181,10 +216,27 @@ fn draw_layers<'a>(
             draw_3d(e, r, ctx, &visible[i..j], canvas)?;
             i = j;
         } else {
-            match r.collapsed(ctx, visible[i]) {
-                Some(collapsed) => draw_collapsed(e, r, ctx, visible[i], &collapsed, canvas)?,
-                None if i + 1 == visible.len() && defer(e, visible[i], i == 0) => return Some(()),
-                None => draw_layer(e, r, ctx, visible[i], canvas)?,
+            let layer = visible[i];
+            // An effect list with only disabled groups still follows the
+            // effect walk. Only replace the ordinary plain picture read.
+            let retained = cover.take().filter(|_| {
+                i == first
+                    && !(layer.switches.effects && layer.effects().is_some_and(|fx| !fx.children.is_empty()))
+                    && !r.paired_effect_motion(ctx, layer)
+            });
+            let start = DrawStart { first: i == first, cover: retained.as_ref() };
+            match r.collapsed(ctx, layer) {
+                Some(collapsed) => draw_collapsed(e, r, ctx, layer, &collapsed, canvas)?,
+                None if i + 1 == visible.len() && defer(e, layer, start) => return Some(()),
+                None => {
+                    if let Some(picture) = retained.as_ref() {
+                        let uploaded = picture.upload(e, false)?;
+                        composite_picture(e, r, ctx, layer, canvas, r.layer_opacity(ctx, layer), uploaded)?;
+                        e.mem_gate();
+                    } else {
+                        draw_layer(e, r, ctx, layer, canvas)?;
+                    }
+                }
             }
             i += 1;
         }
@@ -540,9 +592,13 @@ fn draw_picture(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas:
         let Some(src) = e.g.upload_picture(&p.img, p.conversion) else { return Some(None) };
         (src, p.scale)
     };
+    Some(composite_picture(e, r, ctx, layer, canvas, opacity, (src, scale)))
+}
+
+fn composite_picture(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas: &mut GpuImage, opacity: f32, (src, scale): (GpuImage, f64)) -> Option<()> {
     // The placement only reads the buffer's size, offset and scale.
     let shape = Buf { img: Image { width: src.width, height: src.height, data: Vec::new() }, offset: [0.0; 2], scale };
-    Some(composite_src(e, r, ctx, layer, &shape, src, canvas, opacity))
+    composite_src(e, r, ctx, layer, &shape, src, canvas, opacity)
 }
 
 /// [`composite_layer`] of a GPU image `src` shaped like `shape`.

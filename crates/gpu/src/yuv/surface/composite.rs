@@ -142,8 +142,9 @@ pub(in crate::yuv) fn planar(
 
 pub(in crate::yuv) fn render(e: &mut Enc, pipe: &YuvPipe, r: &Renderer, comp: ItemId, t: Tick, size: (u32, u32), output: Output) -> Option<MovieInput> {
     let mut tail = None;
-    let mut canvas = walk::render_with_tail(e, r, comp, t, |e, ctx, layer, first| {
-        tail = prepare(e, r, ctx, layer, size, first).map(|draw| (draw, first));
+    let mut canvas = walk::render_with_tail(e, r, comp, t, |e, ctx, layer, start| {
+        let clear = start.first;
+        tail = prepare(e, r, ctx, layer, size, start).map(|draw| (draw, clear));
         tail.is_some()
     })?;
     let (draw, clear) = match tail {
@@ -204,7 +205,7 @@ fn bounded_sprite(img: &Image) -> bool {
     img.data.len() <= 4096 && img.data.as_flattened().iter().all(|v| v.abs() <= f32::MAX / 16.0)
 }
 
-fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, size: (u32, u32), first: bool) -> Option<Prepared<Draw>> {
+fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, size: (u32, u32), start: walk::DrawStart<'_>) -> Option<Prepared<Draw>> {
     if !matches!(layer.source, LayerSource::Footage { .. } | LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text)
         || layer.switches.adjustment
         || layer.blend_mode != BlendMode::Normal
@@ -231,6 +232,7 @@ fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, size: (u32, 
         return None;
     }
 
+    let decoded = if start.cover.is_none() && blur.is_none() { walk::Picture::read(r, ctx, layer) } else { None };
     // Never place the unfiltered picture for an effect layer. Animated
     // blurs stay on the GPU. Static ones use the ordinary cached body.
     let (at, src, bounded) = if blur.is_some() {
@@ -247,19 +249,17 @@ fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, size: (u32, 
                 (r.placement(ctx, layer, &st.body), img, bounded_sprite(&st.body.img))
             }
         }
-    } else if let Some((frame, scale)) = walk::movie_levels(r, ctx, layer) {
-        // Only a lone full-opacity layer can defer expansion to canvas_pixel.
-        // The bind below also requires a single integer-aligned tap.
-        let src = if first && opacity >= 1.0 { e.g.upload_movie_texture(&frame)? } else { e.upload_levels(&frame)? };
+    } else if let Some(picture) = start.cover.or(decoded.as_ref()) {
+        let bounded = match picture {
+            walk::Picture::Levels(..) => true,
+            walk::Picture::Float(p) if p.img.is_empty() => return None,
+            walk::Picture::Float(p) => p.conversion.is_none() && bounded_sprite(&p.img),
+        };
+        // The first actual draw may have hidden layers below it. A lone
+        // integer-aligned tap can feed its original byte codes to the packer.
+        let (src, scale) = picture.upload(e, start.first && opacity >= 1.0)?;
         let shape = Buf { img: Image { width: src.width, height: src.height, data: Vec::new() }, offset: [0.0; 2], scale };
-        // All four components come from bytes, so no NaN or overflow is possible.
-        (r.placement(ctx, layer, &shape), src, true)
-    } else if let Some(p) = walk::picture(r, ctx, layer) {
-        if p.img.is_empty() {
-            return None;
-        }
-        let shape = Buf { img: Image { width: p.img.width, height: p.img.height, data: Vec::new() }, offset: [0.0; 2], scale: p.scale };
-        (r.placement(ctx, layer, &shape), e.g.upload_picture(&p.img, p.conversion)?, p.conversion.is_none() && bounded_sprite(&p.img))
+        (r.placement(ctx, layer, &shape), src, bounded)
     } else {
         let st = r.styled_layer(ctx, layer)?;
         if !st.plain || st.body.img.is_empty() {
@@ -520,7 +520,8 @@ mod tests {
     use effectcraft_keyframe::{Keyframe, Value};
     use effectcraft_project::{BitDepth, TrackMatte};
     use effectcraft_raster::yuv::surface::Format;
-    use effectcraft_render::{Backend, FootageSource, RenderOpts};
+    use effectcraft_render::disk_cache::Frame8;
+    use effectcraft_render::{Backend, FloatCurve, FootageSource, RenderOpts};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1055,24 +1056,21 @@ mod tests {
         }
     }
 
+    struct Levels(Arc<Frame8>, AtomicUsize);
+    impl FootageSource for Levels {
+        fn frame(&self, _: ItemId, _: &Footage, _: Tick) -> Option<Arc<Image>> {
+            panic!("the movie already supplied the pixels")
+        }
+
+        fn frame8(&self, _: ItemId, _: &Footage, _: Tick, _: Option<(u32, u32)>, _: FloatCurve) -> Option<Arc<Frame8>> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            Some(self.0.clone())
+        }
+    }
+
     #[test]
     fn only_an_unmixed_movie_can_feed_unorm_taps_directly_to_the_packer() {
         use effectcraft_project::{Footage, FootageKind, ItemKind};
-        use effectcraft_render::FloatCurve;
-        use effectcraft_render::disk_cache::Frame8;
-
-        struct Levels(Arc<Frame8>, AtomicUsize);
-        impl FootageSource for Levels {
-            fn frame(&self, _: ItemId, _: &Footage, _: Tick) -> Option<Arc<Image>> {
-                panic!("the movie already supplied the pixels")
-            }
-
-            fn frame8(&self, _: ItemId, _: &Footage, _: Tick, _: Option<(u32, u32)>, _: FloatCurve) -> Option<Arc<Frame8>> {
-                self.1.fetch_add(1, Ordering::Relaxed);
-                Some(self.0.clone())
-            }
-        }
-
         let Some(gpu) = gpu() else { return };
         let g = gpu.context();
         let pipe = g.yuv_pipe().unwrap();
@@ -1126,6 +1124,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn opaque_movie_cover_reuses_its_proof_and_has_no_backdrop_load() {
+        use effectcraft_project::{AlphaMode, Footage, FootageKind, ItemKind};
+        let Some(gpu) = gpu() else { return };
+        let g = gpu.context();
+        let pipe = g.yuv_pipe().unwrap();
+        let mut s = Scene::new(BitDepth::Bpc8);
+        let (width, height) = (s.comp.width, s.comp.height);
+        let hidden = s.solid([0.5, 0.3, 0.1], 31, 23);
+        s.push(hidden);
+        let mut top = s.footage(width, height);
+        let LayerSource::Footage { item } = &top.source else { panic!("footage layer") };
+        let ItemKind::Footage(f) = &mut s.p.item_mut(*item).unwrap().kind else { panic!("footage") };
+        f.kind = FootageKind::Video;
+        f.path = "opaque.mov".into();
+        f.alpha = AlphaMode::Ignore;
+        f.duration = Tick::from_seconds_f64(2.0);
+        top.switches.sampling = effectcraft_project::Sampling::Bilinear;
+        s.push(top);
+        let rgba = crate::tests::pattern(7, width, height)
+            .data
+            .into_iter()
+            .flat_map(|mut p| {
+                p[3] = 1.0;
+                effectcraft_raster::quantize_px_u8(p)
+            })
+            .collect();
+        let source = Levels(Arc::new(Frame8 { width, height, rgba }), AtomicUsize::new(0));
+        let mut r = Renderer::new(&s.p, &source, RenderOpts { backend: Backend::Gpu, ..opts() });
+        r.accel = Some(gpu);
+        let mode = Conversion::Rgb8(Codes420::EightMean.into());
+        let pack = |fuse: bool| {
+            let pending = crate::yuv::start(&mut Enc::new(g), pipe, (width, height), [0.3; 3], mode, |e| {
+                if !fuse {
+                    return walk::render(e, &r, s.cid, Tick::ZERO).map(MovieInput::from);
+                }
+                let input = planar(e, pipe, &r, s.cid, Tick::ZERO, (width, height), mode)?;
+                let draw = input.composite.as_ref().unwrap();
+                let samples = u64::from(width.next_multiple_of(2)) * u64::from(height.next_multiple_of(2));
+                assert_eq!(draw.loads, samples, "the covered prefix must not add a canvas read");
+                assert_eq!(draw.bytes_per_load, 4, "the original movie levels feed the packer");
+                Some(input)
+            })
+            .unwrap();
+            let result = pending.finish().unwrap();
+            assert_eq!(source.1.swap(0, Ordering::Relaxed), 1, "the covering frame was requested twice");
+            result
+        };
+        assert_eq!(pack(true), pack(false));
     }
 
     #[test]
