@@ -1,6 +1,6 @@
 //! Single-picture fixed-QP sessions for held artwork. An input change
 //! starts a new IDR. Dense changes switch once to a continuous session.
-use super::{Failure, I420, Limits, Packet, PathBuf, Request, Stream, io};
+use super::{Failure, I420, InputPicture, Limits, Packet, PathBuf, Request, SharedI420, Stream, Upload, io};
 use effectcraft_software::Picture;
 use std::sync::atomic::Ordering;
 
@@ -14,7 +14,7 @@ pub(super) struct Holds {
     program: PathBuf,
     pin: [u8; 32],
     next: u32,
-    previous: Option<(I420, Vec<u8>)>,
+    previous: Option<(Upload, Vec<u8>)>,
     // At most two speculative process starts, then one more per 16 hits.
     // A single repeated picture must not reset the budget for A A B B C C.
     starts_left: u8,
@@ -22,14 +22,37 @@ pub(super) struct Holds {
     pending: bool,
 }
 
-fn fill([y, u, v]: [&[u8]; 3], picture: &mut I420) {
-    y.clone_into(&mut picture.y);
-    u.clone_into(&mut picture.u);
-    v.clone_into(&mut picture.v);
+#[derive(Clone, Copy)]
+pub(super) enum Input<'a> {
+    Planes([&'a [u8]; 3]),
+    Shared(&'a SharedI420),
 }
 
-fn frame([y, u, v]: [&[u8]; 3]) -> I420 {
-    I420 { pts: 0, y: y.to_vec(), u: u.to_vec(), v: v.to_vec() }
+impl Input<'_> {
+    fn upload(self, mut slot: I420) -> Upload {
+        match self {
+            Self::Shared(picture) => Upload::Shared(picture.clone(), 0),
+            Self::Planes([y, u, v]) => {
+                y.clone_into(&mut slot.y);
+                u.clone_into(&mut slot.u);
+                v.clone_into(&mut slot.v);
+                Upload::Owned(slot)
+            }
+        }
+    }
+
+    fn matches(self, previous: &Upload) -> Result<bool, Failure> {
+        if let (Self::Shared(current), Upload::Shared(old, _)) = (self, previous)
+            && current.same_storage(old)
+        {
+            return Ok(true);
+        }
+        let planes = match self {
+            Self::Planes(planes) => planes,
+            Self::Shared(picture) => picture.planes().ok_or_else(|| invalid("missing held HEVC input"))?,
+        };
+        Ok(previous.view().map_err(Failure::Io)?.planes == planes)
+    }
 }
 
 fn invalid(why: &'static str) -> Failure {
@@ -49,7 +72,7 @@ impl Session {
         Ok(Self::Pipe { stream, first, den: request.fps_den, reused })
     }
 
-    pub(super) fn submit(&mut self, input: [&[u8]; 3], limits: Limits<'_>) -> Result<(), Failure> {
+    pub(super) fn submit(&mut self, input: Input<'_>, limits: Limits<'_>) -> Result<(), Failure> {
         limits.check()?;
         if let Self::Held(held) = self {
             if held.submit(input, |cache| cache.encode_one(input, limits))? {
@@ -59,7 +82,7 @@ impl Session {
             *self = Self::pipe(tail, held.program.clone(), held.pin, held.next, held.reused).map_err(Failure::Io)?;
         }
         let Self::Pipe { stream, .. } = self else { return Err(invalid("missing HEVC tail session")) };
-        stream.submit(limits, |picture| fill(input, picture))
+        stream.queue(limits, |slot| input.upload(slot))
     }
 
     pub(super) fn drain(&mut self, finish: Option<Limits<'_>>) -> Result<Vec<Packet>, Failure> {
@@ -103,10 +126,10 @@ impl Session {
 }
 
 impl Holds {
-    fn encode_one(&self, input: [&[u8]; 3], limits: Limits<'_>) -> Result<Vec<u8>, Failure> {
+    fn encode_one(&self, input: Input<'_>, limits: Limits<'_>) -> Result<Vec<u8>, Failure> {
         let one = Request { frames: 1, ..self.request };
         let mut stream = Stream::start(one, self.program.clone(), self.pin).map_err(Failure::Io)?;
-        stream.submit(limits, |picture| fill(input, picture))?;
+        stream.queue(limits, |slot| input.upload(slot))?;
         let mut packets = stream.finish(limits)?;
         let packet = packets.pop().filter(|p| p.picture == Picture::HevcIdr && p.index == 0 && packets.is_empty());
         let packet = packet.ok_or_else(|| invalid("expected one independent HEVC picture"))?;
@@ -114,11 +137,13 @@ impl Holds {
     }
 
     /// False leaves this picture unconsumed for the continuous encoder.
-    fn submit(&mut self, input: [&[u8]; 3], encode: impl FnOnce(&Self) -> Result<Vec<u8>, Failure>) -> Result<bool, Failure> {
+    fn submit(&mut self, input: Input<'_>, encode: impl FnOnce(&Self) -> Result<Vec<u8>, Failure>) -> Result<bool, Failure> {
         if self.pending || self.next >= self.request.frames {
             return Err(invalid("out-of-sequence held HEVC submission"));
         }
-        if self.previous.as_ref().is_some_and(|(old, _)| [old.y.as_slice(), old.u.as_slice(), old.v.as_slice()] == input) {
+        if let Some((old, _)) = &self.previous
+            && input.matches(old)?
+        {
             self.reused += 1;
             if self.reused.is_multiple_of(16) {
                 self.starts_left = (self.starts_left + 1).min(2);
@@ -130,7 +155,7 @@ impl Holds {
             }
             self.starts_left -= 1;
             let bytes = encode(self)?;
-            self.previous = Some((frame(input), bytes));
+            self.previous = Some((input.upload(I420::default()), bytes));
         }
         self.pending = true;
         self.next += 1;
@@ -199,7 +224,7 @@ mod tests {
                 43 => y[4095] -= 1,
                 _ => {}
             }
-            assert!(matches!(held.submit([&y, &u, &v], &mut encode), Ok(true)));
+            assert!(matches!(held.submit(Input::Planes([&y, &u, &v]), &mut encode), Ok(true)));
             let packet = held.take().unwrap().pop().unwrap();
             assert_eq!(packet.bytes, [expected]);
             assert_eq!(packet.grid_pts, index * u64::from(request.fps_den));
@@ -213,12 +238,12 @@ mod tests {
         let mut held = held_session();
         let c = [128; 1024];
         for level in [32, 32, 80, 80] {
-            assert!(held.submit([&[level; 4096], &c, &c], |_| Ok(vec![level])).unwrap());
+            assert!(held.submit(Input::Planes([&[level; 4096], &c, &c]), |_| Ok(vec![level])).unwrap());
             assert_eq!(held.take().unwrap()[0].bytes, [level]);
         }
         let before = held.next;
         let input: [&[u8]; 3] = [&[160; 4096], &c, &c];
-        assert!(!held.submit(input, |_| panic!("extra child")).unwrap());
+        assert!(!held.submit(Input::Planes(input), |_| panic!("extra child")).unwrap());
         assert_eq!(held.next, before);
         assert!(held.previous.is_none());
     }

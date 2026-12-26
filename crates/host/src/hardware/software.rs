@@ -695,20 +695,17 @@ impl HardwareJob for Job<'_> {
         self.groups.as_ref().map_or(0, |g| g.order.reorder())
     }
     fn accepts_shared_i420(&self) -> bool {
-        self.samples.provider.is_hevc() && matches!(self.stream, holds::Session::Pipe { .. })
+        self.samples.provider.is_hevc()
     }
     fn submit_shared_i420(&mut self, picture: SharedI420) -> Result<(), ExportError> {
         self.usable()?;
-        let holds::Session::Pipe { stream, .. } = &mut self.stream else {
-            return Err(ExportError::Encode("cannot stage a shared picture in a held IDR session".into()));
-        };
-        stream.queue(Limits { stop: self.stop, by: None }, |_| Upload::Shared(picture, 0))?;
+        self.stream.submit(holds::Input::Shared(&picture), Limits { stop: self.stop, by: None })?;
         Ok(())
     }
     fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<(), ExportError> {
         self.usable()?;
         let limits = Limits { stop: self.stop, by: None };
-        Ok(self.stream.submit([y, u, v], limits)?)
+        Ok(self.stream.submit(holds::Input::Planes([y, u, v]), limits)?)
     }
     fn take_packets(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
         self.usable()?;

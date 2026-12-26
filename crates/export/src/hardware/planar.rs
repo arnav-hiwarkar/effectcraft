@@ -34,6 +34,13 @@ impl SharedI420 {
         Some(planes)
     }
 
+    /// A positive result proves identical immutable Y, U and V storage.
+    /// Different owners can still have equal samples.
+    pub fn same_storage(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+            || matches!((&*self.0, &*other.0), (Pixels::Held420(a), Pixels::Held420(b)) if Arc::ptr_eq(a, b))
+    }
+
     /// Y, U and V in display row order, with no row padding.
     pub fn planes(&self) -> Option<[&[u8]; 3]> {
         let p = Self::packed(&self.0)?;
@@ -95,10 +102,15 @@ mod tests {
         for (actual, expected) in lease.planes().unwrap().into_iter().zip([&planes.y, &planes.u, &planes.v]) {
             assert!(std::ptr::eq(actual, expected.as_slice()));
         }
+        let other = Arc::new(Pixels::Held420(Arc::clone(&frame)));
+        assert!(lease.same_storage(&SharedI420::new(&other, 64, 64).unwrap()));
+        drop(other);
         drop(held);
         let Frame420::Bits8(now) = Arc::make_mut(&mut frame) else { unreachable!() };
         now.v[1023] += 1;
         assert_ne!(lease.planes().unwrap()[2][1023], now.v[1023]);
+        let edited = Arc::new(Pixels::Held420(Arc::clone(&frame)));
+        assert!(!lease.same_storage(&SharedI420::new(&edited, 64, 64).unwrap()));
         assert!(original.upgrade().is_some());
         drop(lease);
         assert!(original.upgrade().is_none());
