@@ -37,14 +37,14 @@ struct Mark {
 }
 
 impl Mark {
-    fn row(&self, y: usize, coverage: &mut [[f32; 2]]) {
+    fn row(&self, y: usize, x0: usize, coverage: &mut [[f32; 2]]) {
         let s = self.segment;
         let py = y as f64 + 0.5;
         let (dx, dy) = (s.b[0] - s.a[0], s.b[1] - s.a[1]);
         let l2 = dx * dx + dy * dy;
         let core_row = self.core.top <= y && y < self.core.bottom;
         let left = self.outer.left;
-        for (i, pair) in coverage[left..self.outer.right].iter_mut().enumerate() {
+        for (i, pair) in coverage[left - x0..self.outer.right - x0].iter_mut().enumerate() {
             let x = left + i;
             let px = x as f64 + 0.5;
             let t = if l2 > 1e-12 { (((px - s.a[0]) * dx + (py - s.a[1]) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
@@ -77,11 +77,28 @@ struct Scratch {
 /// Decline before modifying any pixels if the two radii cannot be nested.
 /// Scratch scales with the row width and mark count, never the canvas area.
 pub(super) fn draw(b: &mut Buf, plan: &MarksPlan) -> bool {
+    render(b, plan, Target::Existing)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Target {
+    Existing,
+    Replace,
+    BeforeGlow,
+}
+
+/// A replacement target starts with geometry alone. Allocate after validating
+/// every mark so even an invalid last segment can take the original fallback.
+pub(super) fn render(b: &mut Buf, plan: &MarksPlan, target: Target) -> bool {
     let (w, h) = (b.img.width as usize, b.img.height as usize);
     if w == 0 || h == 0 {
         return true;
     }
-    if !plan.thickness.is_finite() || plan.thickness < 0.0 || !plan.softness.is_finite() || w.checked_mul(h) != Some(b.img.data.len()) {
+    if !plan.thickness.is_finite() || plan.thickness < 0.0 || !plan.softness.is_finite() {
+        return false;
+    }
+    let existing = matches!(target, Target::Existing);
+    if (existing && w.checked_mul(h) != Some(b.img.data.len())) || (!existing && plan.composite) {
         return false;
     }
     let mut marks = Vec::with_capacity(plan.segs.len());
@@ -102,13 +119,41 @@ pub(super) fn draw(b: &mut Buf, plan: &MarksPlan) -> bool {
     if plan.composite && marks.is_empty() {
         return true;
     }
+    let (x0, y0) = if existing {
+        (0, 0)
+    } else {
+        let (width, height) = (b.img.width, b.img.height);
+        let bounds = if marks.is_empty() {
+            [0; 4]
+        } else if matches!(target, Target::BeforeGlow) {
+            // Horizontal blur sums run to the end of a row. Keep that span.
+            // For Glow radii <= 20 each vertical pass has radius <= 8 and
+            // resets every 32 rows. Preserve the reset phase and keep even
+            // the floating residuals (three passes of at most 8 + 31 rows).
+            [0, (top as u32).saturating_sub(24), width, (bottom as u32).saturating_add(120)]
+        } else {
+            let left = marks.iter().map(|m| m.outer.left).min().unwrap_or(0);
+            let right = marks.iter().map(|m| m.outer.right).max().unwrap_or(0);
+            [left as u32, top as u32, right as u32, bottom as u32]
+        };
+        let [x, y, end_x, end_y] = crate::trim_rect(width, height, bounds);
+        b.img = effectcraft_raster::Image::new(end_x - x, end_y - y);
+        b.offset[0] -= f64::from(x);
+        b.offset[1] -= f64::from(y);
+        if marks.is_empty() {
+            return true;
+        }
+        (x as usize, y as usize)
+    };
+    let w = b.img.width as usize;
     let [ir, ig, ib, _] = plan.inside;
     let [red, green, blue, _] = plan.outside;
     // Replacement clears untouched margins in the same pass as the marks.
-    let (start, stop) = if plan.composite { (top, bottom) } else { (0, h) };
+    let clear = existing && !plan.composite;
+    let (start, stop) = if clear { (0, h) } else { (top - y0, bottom - y0) };
     let rows = &mut b.img.data[start * w..stop * w];
     rows.par_chunks_mut(w * BAND.min(h)).enumerate().for_each_init(Scratch::default, |scratch, (band, pixels)| {
-        let first = start + band * BAND;
+        let first = y0 + start + band * BAND;
         let end = first + pixels.len() / w;
         scratch.active.clear();
         if first < bottom && top < end {
@@ -119,7 +164,7 @@ pub(super) fn draw(b: &mut Buf, plan: &MarksPlan) -> bool {
             }
         }
         if scratch.active.is_empty() {
-            if !plan.composite {
+            if clear {
                 pixels.fill([0.0; 4]);
             }
             return;
@@ -131,18 +176,18 @@ pub(super) fn draw(b: &mut Buf, plan: &MarksPlan) -> bool {
             for &i in &scratch.active {
                 let mark = &marks[i];
                 if mark.outer.top <= y && y < mark.outer.bottom {
-                    left = left.min(mark.outer.left);
-                    right = right.max(mark.outer.right);
-                    mark.row(y, &mut scratch.row);
+                    left = left.min(mark.outer.left - x0);
+                    right = right.max(mark.outer.right - x0);
+                    mark.row(y, x0, &mut scratch.row);
                 }
             }
             if left >= right {
-                if !plan.composite {
+                if clear {
                     row.fill([0.0; 4]);
                 }
                 continue;
             }
-            if !plan.composite {
+            if clear {
                 row[..left].fill([0.0; 4]);
                 row[right..].fill([0.0; 4]);
             }
@@ -153,7 +198,7 @@ pub(super) fn draw(b: &mut Buf, plan: &MarksPlan) -> bool {
                     let color = lerp3([red, green, blue], [ir, ig, ib], core / a);
                     let base = if plan.composite { *px } else { [0.0; 4] };
                     *px = over(base, premul(color, a));
-                } else if !plan.composite {
+                } else if clear {
                     *px = [0.0; 4];
                 }
             }
@@ -241,6 +286,25 @@ mod tests {
                     same_bits(&actual, &reference);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn replacement_bounds_keep_clipped_halos_and_absolute_pixel_centers() {
+        let (w, h) = (513, 319);
+        let dot = Seg { a: [220.125, 171.875], b: [231.63, 177.45], r: 2.375, v: 0.7 };
+        let clipped = Seg { a: [511.2, 321.0], b: [515.1, 317.5], ..dot };
+        let outside = Seg { a: [-28.5, 92.0], b: [-17.5, 104.0], ..dot };
+        for segments in [vec![dot], vec![clipped], vec![outside], vec![]] {
+            let marks = plan(segments);
+            let mut full = Buf { img: Image::filled(w, h, [1.0; 4]), offset: [0.0; 2], scale: 1.0 };
+            draw_planes(&mut full, &marks);
+            let mut small = Buf { img: Image { width: w, height: h, data: Vec::new() }, offset: [0.0; 2], scale: 1.0 };
+            assert!(render(&mut small, &marks, Target::Replace));
+            assert!(small.img.width < w && small.img.height < h);
+            small.cover([f64::from(w), f64::from(h)]);
+            assert_eq!(small.offset, full.offset);
+            same_bits(&small, &full);
         }
     }
 

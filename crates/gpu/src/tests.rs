@@ -655,6 +655,61 @@ fn intermediate_matte_size_changes_work_but_keeps_the_same_screen_pixels() {
 }
 
 #[test]
+fn adaptive_parent_motion_keeps_the_masked_matte_blur_tail_local() {
+    let Some(g) = gpu() else { return };
+    let mut s = Scene::new(BitDepth::Bpc32);
+    s.comp = Comp::new(321, 181, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+    s.comp.enable_motion_blur = true;
+    s.comp.shutter_angle = 360.0;
+    s.comp.shutter_phase = -180.0;
+    s.comp.motion_blur_adaptive_limit = 96;
+    *s.p.comp_mut(s.cid).unwrap() = s.comp.clone();
+
+    // Neither the frame time nor the shutter endpoints show the excursion.
+    let t = Tick::from_seconds_f64(0.5);
+    let mut parent = build::layer(&mut s.p, &s.comp, "Parent", LayerSource::Null, (100, 100), None);
+    set(&mut parent, "transform/anchor", v3(0.0, 0.0));
+    parent.props.prop_mut("transform/position").unwrap().keys = [-0.5, -0.25, 0.0, 0.25, 0.5]
+        .into_iter()
+        .zip([0.0, 28.0, 0.0, -28.0, 0.0])
+        .map(|(f, x)| Keyframe::new(t + Tick::from_seconds_f64(f / 30.0), v3(x, 0.0)))
+        .collect();
+    let pid = s.push(parent);
+
+    let mut m = s.solid([0.75, 0.4, 0.2], 90, 52);
+    m.switches.video = false;
+    set(&mut m, "transform/position", v3(145.0, 93.0));
+    let path = ShapePath::ellipse([45.0, 26.0], 90.0, 52.0);
+    let mask = build::mask(&mut Ids(&mut s.p.next_id), "Ellipse", path, MaskMode::Add, [255, 255, 0]);
+    m.props.sub_mut("masks").unwrap().children.push(mask.into());
+    s.effect(&mut m, "ec.blur.gaussian", &[("blurriness", Value::Scalar(6.0)), ("repeatEdge", Value::Bool(false))]);
+    let mut body = s.solid([0.9, 0.6, 0.3], 21, 13);
+    body.parent = Some(pid);
+    body.switches.motion_blur = true;
+    body.blend_mode = BlendMode::Screen;
+    body.track_matte = Some(TrackMatte { layer: s.push(m), kind: MatteKind::Alpha });
+    set(&mut body, "transform/position", v3(182.0, 93.0));
+    let id = s.push(body);
+
+    let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+    r.accel = Some(g);
+    let ctx = r.eval_ctx(s.cid, t).unwrap();
+    let layer = ctx.comp.layer(id).unwrap();
+    let buf = r.layer_buf(&ctx, layer).unwrap();
+    assert!(r.placement(&ctx, layer, &buf).matrices.len() > 64);
+    let before = crate::ops::MATTE_PIXELS.with(std::cell::Cell::get);
+    let result = g.render(&r, s.cid, t).unwrap();
+    let pixels = crate::ops::MATTE_PIXELS.with(std::cell::Cell::get) - before;
+    assert!(pixels > 0 && pixels < result.data.len() as u64);
+    // The provider ends at x=190 before blur. To the left, the child at
+    // frame time cannot reach x=160 without its parent's shutter motion.
+    assert!(result.get(192, 93)[3] > 0.0);
+    assert!(result.get(160, 93)[3] > 0.0);
+    let cpu = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Cpu, ..opts() }).comp_frame_cpu(s.cid, t);
+    check("parent shutter and padded matte", Some(diff(&cpu, &result, tolerance(BitDepth::Bpc32))), 0.0);
+}
+
+#[test]
 fn motion_blur_accumulates_like_the_cpu() {
     for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
         let mut s = Scene::new(depth);
@@ -1759,7 +1814,9 @@ fn a_submission_panic_closes_the_encoder_and_retires_the_frame() {
     let result = g.within_memory(|| {
         let mut enc = crate::context::Enc::new(&g.ctx);
         let img = enc.image(16, 16);
-        enc.display(&img);
+        assert!(!g.ctx.display_initialized());
+        enc.display(&img, g.ctx.display_pipelines().expect("viewer pipelines"));
+        assert!(g.ctx.display_initialized());
         assert!(g.ctx.pool_open_encoders() > 0);
         enc.submit_with(|_| panic!("synthetic submission failure"));
         assert_eq!(g.ctx.pool_open_encoders(), 0, "a removed encoder cannot close itself in Drop");
@@ -1947,12 +2004,19 @@ fn effect_kernels_build_on_first_use() {
     }
     let Ok(ctx) = pollster::block_on(crate::context::GpuContext::request()) else { return };
     let built = |ctx: &crate::context::GpuContext| ctx.effect_pipelines_built();
-    assert_eq!(built(&ctx), 0, "no effect kernel is built with the context");
+    assert_eq!(built(&ctx), 0, "no effect or 3D kernel is built with the headless context");
+    for entry in ["classic3d", "adv_sky", "bokeh_prefix", "bokeh_gather", "bokeh_boost"] {
+        let before = built(&ctx);
+        assert!(ctx.has_kernel(entry), "{entry}: {:?}", ctx.unavailable_kernels());
+        assert!(built(&ctx) > before, "{entry} should build on first use");
+    }
+    assert!(!ctx.display_initialized(), "3D exports have no need for the viewer");
     let started = std::time::Instant::now();
     ctx.build_all_kernels();
+    assert!(ctx.display_initialized(), "explicit warmup includes the viewer");
     eprintln!("{}: built {} effect kernels in {:.2?}", ctx.name, built(&ctx), started.elapsed());
     assert_eq!(ctx.unavailable_kernels(), vec![], "every effect kernel builds on {}", ctx.name);
-    assert!(ctx.has_kernel("classic3d") && ctx.has_kernel("math_probe"), "the up-front kernels build on {}", ctx.name);
+    assert!(ctx.has_kernel("classic3d") && ctx.has_kernel("math_probe"), "the 3D and test kernels build on {}", ctx.name);
 }
 
 /// WGSL cannot read the CPU's constants, so Glow's bright pass repeats them as literals; this
