@@ -233,7 +233,9 @@ impl Install {
         c.args(["-noauto_conversion_filters", "-probesize", "32", "-analyzeduration", "1", "-f", "rawvideo", "-pixel_format", pixels]);
         c.args(["-video_size", &format!("{}x{}", p.width, p.height), "-framerate", &format!("{}/{}", p.rate[0], p.rate[1])]);
         c.args(["-i", "pipe:0", "-map", "0:v:0", "-fps_mode", "passthrough"]);
-        if upload {
+        if let Some(queue) = p.vaapi_queue {
+            c.args(["-vf", &format!("hwupload=extra_hw_frames={}", queue.extra)]);
+        } else if upload {
             c.args(["-vf", "hwupload=extra_hw_frames=16"]);
         }
         c.args(["-c:v", &format!("{codec}_{}", self.api), "-profile:v", profile, "-bf", if self.reorder { "1" } else { "0" }, "-g", &p.keyint.to_string()]);
@@ -259,7 +261,8 @@ impl Install {
             "qsv" => c.args(["-async_depth", "1", "-forced_idr", "1"]),
             "amf" if self.reorder => c.args(["-usage", "transcoding"]),
             "amf" => c.args(["-usage", "lowlatency"]),
-            _ => c.args(["-async_depth", "1"]),
+            "vaapi" => c.arg("-async_depth").arg(p.vaapi_queue.map_or(1, |q| q.depth).to_string()),
+            _ => return Err(invalid("unknown hardware provider")),
         };
         if let Some(trial) = self.intel_trial {
             trial.apply(&mut c, self.api)?;
