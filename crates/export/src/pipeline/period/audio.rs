@@ -218,6 +218,10 @@ fn render(path: &Path, sr: u32, splice: bool) -> (Vec<Vec<u8>>, Vec<f32>) {
         assert!(!report.timing.encoder.contains("in-movie replay"));
     }
 
+    audio_track(path, sr)
+}
+
+fn audio_track(path: &Path, sr: u32) -> (Vec<Vec<u8>>, Vec<f32>) {
     let samples = boundary(1 + FRAMES as i64, sr) - boundary(1, sr);
     let bytes = std::fs::read(path).unwrap();
     let movie = open(bytes.as_slice()).unwrap();
@@ -246,6 +250,39 @@ fn render(path: &Path, sr: u32, splice: bool) -> (Vec<Vec<u8>>, Vec<f32>) {
     let pcm = MediaPool::new().try_audio_samples(&footage, Tick::ZERO, samples as usize, sr).unwrap();
     assert_eq!(pcm.len(), samples as usize * 2);
     (packets, pcm)
+}
+
+#[test]
+fn matched_h264_replays_only_pictures_over_a_changing_soundtrack() {
+    use effectcraft_project::render_queue::H264Preset;
+
+    let (mut project, id, _) = scene();
+    let comp = project.comp_mut(id).unwrap();
+    let layer = &mut comp.layers[0];
+    (layer.in_point, layer.out_point) = comp.work_area;
+    let dir = tempfile::tempdir().unwrap();
+    let settings = RenderSettings::default();
+    let run = |h264_preset| {
+        let path = dir.path().join(format!("{h264_preset:?}.mp4"));
+        let output = OutputModule {
+            h264_preset,
+            keyframe_interval: 2,
+            audio: AudioOutput::On,
+            audio_sample_rate: 44_100,
+            ..OutputModule::for_format(OutputFormat::H264)
+        };
+        let mut job = job(&project, id, &settings, &output, path.to_str().unwrap());
+        job.options.cache_budget = None;
+        let report = effectcraft_render::passes::block_on(crate::export_even_groups_async(&job, &mut |_| true)).unwrap();
+        assert!(report.audio);
+        assert_eq!(report.frames, FRAMES);
+        assert_eq!(report.timing.packet_replay.is_some(), h264_preset == H264Preset::Auto);
+        audio_track(&path, output.audio_sample_rate)
+    };
+    let (reference, fresh) = run(H264Preset::Balanced);
+    let (packets, pcm) = run(H264Preset::Auto);
+    assert!(reference == packets, "AAC samples changed during H.264 replay");
+    assert!(fresh == pcm, "decoded soundtrack changed during H.264 replay");
 }
 
 #[test]
