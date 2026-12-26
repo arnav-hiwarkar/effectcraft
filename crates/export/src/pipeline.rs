@@ -2619,21 +2619,34 @@ impl<'a> Cx<'a> {
         self.comp().map(|c| self.job.settings.effective_scale(c)).unwrap_or_else(|| self.job.settings.resolution.clamp(0.01, 4.0))
     }
 
+    /// Software ladders need the woven, cropped image before any output
+    /// resize. Their admission excludes accelerators and per-frame logging.
+    pub(crate) fn ladder_source(&self, comp: &Comp, i: u64) -> Option<Image> {
+        self.timed(Stage::Render, || {
+            let render = |k, on| effectcraft_render::passes::block_on(self.render_sample(comp, k, on));
+            self.render_frames(vec![i], render, |_, img| self.crop_output(img, self.output_scale())).pop()
+        })
+    }
+
+    fn crop_output(&self, img: Image, scale: f64) -> Image {
+        let (t, l, b, r) = self.job.output.crop.edges(img.width, img.height, scale);
+        if (t, l, b, r) == (0, 0, 0, 0) { img } else { crop(&img, t, l, b, r) }
+    }
+
     /// Output Module ▸ Crop, then Resize.
     fn crop_resize(&self, img: Image) -> Image {
-        let om = self.job.output;
         let scale = self.output_scale();
         // frame_size applies crop itself: use the original frame and the same scale as edges.
-        let (w, h) = om.frame_size(img.width, img.height, scale);
-        let (t, l, b, r) = om.crop.edges(img.width, img.height, scale);
-        let img = if (t, l, b, r) == (0, 0, 0, 0) { img } else { crop(&img, t, l, b, r) };
-        if !om.resize.enabled {
+        let (w, h) = self.job.output.frame_size(img.width, img.height, scale);
+        self.resize_cropped(self.crop_output(img, scale), w, h)
+    }
+
+    pub(crate) fn resize_cropped(&self, img: Image, w: u32, h: u32) -> Image {
+        let resize = self.job.output.resize;
+        if !resize.enabled || (w, h) == (img.width, img.height) {
             return img;
         }
-        if (w, h) == (img.width, img.height) {
-            return img;
-        }
-        resize_output(&img, w, h, om.resize.quality)
+        resize_output(&img, w, h, resize.quality)
     }
 
     /// 8-bit RGBA of the requested channels cropped/padded to `w`×`h` (codec rounding): RGB over

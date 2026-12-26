@@ -123,6 +123,47 @@ fn stop_and_late_files_preserve_committed_outputs_and_drop_private_stages() {
 }
 
 #[test]
+fn ladder_shares_nonadjacent_resizes_under_pressure_but_keeps_filters_and_rates_separate() {
+    use effectcraft_export::export_av1_ladder;
+    use effectcraft_export::render_queue::{Resize, ResizeQuality};
+
+    // Two held poses, with a hard edge entering between keyframes.
+    let dir = tempfile::tempdir().unwrap();
+    let (source, id) = project(None);
+    let pool = MediaPool::new();
+    let settings = RenderSettings::default();
+    let mut master = webm(&OutputModule::for_format(OutputFormat::Av1));
+    master.audio = AudioOutput::Off;
+    master.keyframe_interval = 3;
+    master.codec.rate_control = RateControlMode::Bitrate;
+    let high = Resize { enabled: true, width: 23, height: 17, lock_aspect: false, quality: ResizeQuality::High };
+    let low = Resize { quality: ResizeQuality::Low, ..high };
+    let outputs = [(50, high), (90, low), (150, high), (200, high)].map(|(bitrate_kbps, resize)| OutputModule { bitrate_kbps, resize, ..master.clone() });
+    let paths = ["first", "different-filter", "shared", "overflow"].map(|s| dir.path().join(format!("{s}.webm")));
+    let targets: Vec<_> = outputs.iter().zip(&paths).map(|(o, p)| (o, p.to_str().unwrap())).collect();
+    let path = dir.path().join("leader.webm");
+    let mut leader = job((&source, id), &pool, &settings, &master, &path);
+    // Room for three padded encoders, one bicubic resize with prefilter,
+    // and one bilinear resize. A second bicubic reservation would not fit.
+    let free = || Some(4 * (3 * 40 * 128 * 128 + 6 * 16 * 23 * 17));
+    leader.options.free_memory = Some(&free);
+    let (report, stages) = block_on(export_av1_ladder(&leader, &targets, &mut |_| true)).unwrap();
+    assert_eq!(stages.len(), 3);
+    assert!(paths.iter().all(|p| !p.exists()));
+    let (_, counts) = report.timing.encoder.rsplit_once(", ").unwrap();
+    let packs = counts.split_whitespace().next().unwrap().parse::<u64>().unwrap();
+    assert!(packs > 0 && packs < report.frames, "expected reuse across repeated frames and rates, got {counts}");
+    for (stage, (output, path)) in stages.into_iter().zip(targets) {
+        let delivered = stage.publish(None).unwrap();
+        assert_eq!(delivered.path, path);
+        let reference = Path::new(path).with_extension("solo.webm");
+        export(&job((&source, id), &pool, &settings, output, &reference), &mut |_| true).unwrap();
+        assert!(fs::read(path).unwrap() == fs::read(reference).unwrap(), "diverged at {path}");
+    }
+    assert!(!paths[3].exists());
+}
+
+#[test]
 fn ladder_matches_each_standalone_rate_resize_audio_and_odd_main10_matte() {
     use effectcraft_export::export_av1_ladder;
     use effectcraft_export::render_queue::{Channels, Resize, ResizeQuality};
