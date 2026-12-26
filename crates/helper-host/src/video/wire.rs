@@ -168,6 +168,9 @@ pub enum VideoRequest {
     EncodeFrame { job: u64, frame: u64, slot: u32, planes: [Plane; 3] },
     #[serde(rename = "encode.surface")]
     EncodeSurface { job: u64, frame: u64, slot: u32, layout: SurfaceLayout },
+    /// Same immutable source as the immediately preceding surface. Only the output slot is used.
+    #[serde(rename = "encode.repeat_surface")]
+    RepeatSurface { job: u64, frame: u64, slot: u32, previous: u64 },
     #[serde(rename = "encode.flush")]
     EncodeFlush { job: u64, out: Region },
     #[serde(rename = "encode.close")]
@@ -214,6 +217,9 @@ pub struct EncodeCaps {
     /// Optional per-picture layouts. Unknown formats leave planar input usable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub surface_formats: Vec<String>,
+    /// Only applies to layouts in this same capability entry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repeat_surface: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

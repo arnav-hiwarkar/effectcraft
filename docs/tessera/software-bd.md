@@ -77,7 +77,9 @@ The binary lives in the standalone `helpers/software` package. Supply one
 headerless TSV on stdin. Commit and SHA-256 fields use full lowercase hex.
 
 ```text
-software-bd aom-av1 HEAD MANIFEST_SHA256 < av1.tsv
+software-bd aom-av1 HEAD RT8_MANIFEST_SHA256 < rt8.tsv
+software-bd aom-av1-rt10 HEAD RT10_MANIFEST_SHA256 < rt10.tsv
+software-bd aom-av1-good6 HEAD GOOD6_MANIFEST_SHA256 < good6.tsv
 software-bd kvazaar HEAD MANIFEST_SHA256 < hevc.tsv
 ```
 
@@ -87,7 +89,12 @@ Each positive row has 16 tab-separated fields in this order.
 head  manifest_sha256  scene  case_sha256  encoder  verified  kbps  video_bytes  psnr_y  psnr_u  psnr_v  us1  us2  us3  us4  us5
 ```
 
-Use `craft-av1` and `aom-av1` together, or `craft-hevc` and `kvazaar`.
+Use `craft-av1` and exactly one libaom recipe per report, or `craft-hevc` and `kvazaar`.
+The helper ID must match the selected recipe, including refusals. Run the
+three AV1 comparisons on the same pinned executable and common cases.
+Never choose the fastest recipe separately at each rate. A build can
+reject a setting or apply a different speed internally. Confirm effective
+settings separately before marking any row verified.
 Times are integer microseconds for whole exports. Negative rows contain
 only the first six fields, with the selected helper in field five and
 `declined` in field six. Every case needs its own digest. A positive case
@@ -99,7 +106,11 @@ For each scene and each of Y, U and V, order each encoder's points by
 requested kbps. Require strictly increasing actual bytes and PSNR. Flat,
 infinite, non-monotone and undersampled curves hold. Plan enough sweep
 points for at least four on **each** side inside the common quality range.
-A small overlap can still be unrepresentative. Inspect the printed dB
+For AV1, the two target kbps lists must also match within each scene and
+the common interval must cover at least half of each encoder’s measured
+PSNR span per plane. This conservative screen rejects four points crowded
+into a tail. It cannot detect points omitted from both sides. Check the
+planned sweep against both reports and inspect the printed dB
 intervals against the intended delivery range.
 
 Integrate shape-preserving cubic Hermite curves for log video bytes and log
@@ -119,3 +130,91 @@ geometric mean and worst case. No aggregate is issued for partial coverage.
   least 3×, no scene slower than baseline and no positive scene BD-rate.
   The three refusals are required and excluded from the means. This result
   alone cannot qualify a provider for release or general format coverage.
+
+## Quality-only comparison for two named routes
+
+Use this mode to screen byte-changing experiments before spending time on
+a cold speed sweep. It runs the metric tools offline. It makes no speed
+decision and leaves the original promotion gate above unchanged.
+
+From the repository root, with operator-supplied FFmpeg (including
+`libvmaf`, `colorspace` and PNG support) and JPEG XL `ssimulacra2` on PATH,
+run the following command with your two actual route identifiers.
+
+```sh
+cargo run --manifest-path helpers/software/Cargo.toml --bin software-bd -- \
+  --quality baseline candidate "$HEAD_SHA" "$MANIFEST_SHA256" < quality.tsv
+```
+
+Each headerless TSV positive row has these 13 fields in order.
+
+```text
+head  manifest_sha256  scene  case_sha256  route  verified  kbps  video_bytes  width  height  frames  reference.i420  decoded.i420
+```
+
+Use the same ten scene labels and six-field candidate refusal rows as
+above. The three 4K labels denote 3840×2160 UHD. Both routes need the
+same immutable pre-encode reference path, dimensions and frame count
+within each scene. Use regular files containing tightly packed, opaque,
+even-sized, 8-bit I420 with limited-range BT.709 colour. Decode into
+presentation order with no frame-rate conversion. Paths are relative to
+the working directory or absolute. The tool checks exact file lengths.
+The experimenter still attests to alignment, hashes, declared video
+bytes, route, colour and decode correctness. Include the exact tool
+builds, filter settings and reference digests in the manifest. Run only
+on trusted local experiment inputs. Budget temporary space for two PNG
+sequences at one sweep point, especially for UHD.
+
+* Y, U and V use all samples in each plane, pooled before converting
+  mean square error to dB with peak 255. A lossless plane holds the run
+  because infinite PSNR cannot define an ordinary curve.
+* VMAF uses native-resolution distorted then reference frames with
+  `vmaf_v0.6.1`. The arithmetic mean requires every index exactly once.
+  This fixed model is a consistent comparison, not a UHD viewing study.
+* SSIMULACRA2 uses reference then distorted RGB PNGs after the same
+  BT.709 to sRGB conversion on both sides. Average the signed frame
+  scores. Neither perceptual metric substitutes for the chroma checks.
+
+The report prints the five scores per point, then the shared interval
+and BD-rate per scene and metric. Use raw quality axes and the same
+overlap and monotonicity requirements as above. **KILL** (2) flags any
+positive BD-rate beyond 1e-10 in mean log ratio, even if other scenes
+win. **HOLD** (1) covers insufficient evidence, tool failures or invalid
+input. **PASS** (0) needs complete coverage with no regression. Check
+temporal outliers separately before promoting a route.
+
+For a live reference check, build the binary with `cargo build --manifest-path
+helpers/software/Cargo.toml --bin software-bd`, then run
+`python3 helpers/software/tests/quality_reference.py`. It generates three
+small frames and compares the point against direct PSNR arithmetic,
+libvmaf JSON and separate per-frame SSIMULACRA2 calls. The incomplete
+single-point experiment must hold.
+
+## Pinned all-intra HEVC proxies
+
+For Linux proxy jobs with every frame independently seekable, select
+`--video-helper kvazaar-intra@sha256:HEX=/absolute/path/to/kvazaar`
+with `--keyint 1` and a bitrate. Supply the full hex SHA-256 of a trusted
+8-bit [Kvazaar 2.3.2](https://github.com/ultravideo/kvazaar/tree/v2.3.2)
+installation. The executable stays external. Its [BSD-3-Clause
+license](https://github.com/ultravideo/kvazaar/blob/v2.3.2/LICENSE) does
+not settle HEVC patent rights. This experiment changes encoded pixels and
+bytes. Delivery recipes keep their presets.
+
+The helper requests ultrafast, closed groups, repeated parameter sets,
+a worker limit and no encoder PSNR pass. With multiple workers and pictures
+it permits one extra picture in flight. The trial uses the first one or two
+synthetic pictures and the same overlap policy. A predicted access unit,
+missing sets at an IDR or a change from the trial sets fails the job.
+As with the other routes, verify the chosen provider in the receipt.
+
+Run `software-bd kvazaar-intra HEAD MANIFEST_SHA256` on the promotion TSV
+above. Use route IDs `craft-hevc-intra` and `kvazaar-intra` exclusively.
+Both exports must request a key interval of one and pass an independent
+seek and decode comparison at **every** picture. Record the actual encoder,
+key interval and probe evidence in the manifest. These remain producer
+attestations. The gate holds mismatched target ladders and kills any
+scene or plane above +10% BD-rate even when faster. The zero-regression
+and 3× promotion criteria still apply. Use the quality-only mode separately
+for the same two routes. A 10× claim needs measured cold whole-export
+results, including the trial, for each claimed regime.

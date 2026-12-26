@@ -80,8 +80,8 @@ model leaves only the independent packed-input probe available.
   Neither establishes a match with a reconstructed reference.
 * An activation change suggests a cut. Equal positions suggest stillness.
   Motion uses previous minus current in quarter pixels, positive right and
-  down. Reject displacements beyond 64 pixels on either axis and nonzero
-  motion rounding to zero on both. The first picture has no transition.
+  down. Reject displacements beyond 64 pixels on either axis or off the
+  quarter-pixel grid. Rounding can manufacture an aligned chroma candidate. The first picture has no transition.
   A visible solid gets a proposed −1 QP bias as an experimental policy.
 * Only the ProRes RGBA8 adapter consumes a prediction. The probe compares
   up to 64 bytes of row zero against row one or the final row. On a matching

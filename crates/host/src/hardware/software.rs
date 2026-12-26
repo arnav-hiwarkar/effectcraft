@@ -65,13 +65,19 @@ impl Software {
         if (shared.is_some() || name == "svt-av1-grain8") && digest.is_none() {
             return Some(Err("the experimental SVT helper requires @sha256:HEX".into()));
         }
+        if name == "kvazaar-intra" && digest.is_none() {
+            return Some(Err("the experimental all-intra HEVC helper requires @sha256:HEX".into()));
+        }
         let provider = match name.as_str() {
             // Share the existing SVT input validation. Only the CLI uses its argv.
             _ if shared.is_some() => Provider::SvtAv1P10,
             "svt-av1" => Provider::SvtAv1P10,
             "svt-av1-grain8" => Provider::SvtAv1P10Grain8,
             "aom-av1" => Provider::AomAv1Realtime8,
+            "aom-av1-rt10" => Provider::AomAv1Realtime10,
+            "aom-av1-good6" => Provider::AomAv1Good6,
             "kvazaar" => Provider::KvazaarHevcFast,
+            "kvazaar-intra" => Provider::KvazaarHevcIntra,
             "kvazaar-wpp" => Provider::KvazaarHevcWpp,
             "kvazaar-tiles" => Provider::KvazaarHevcTiles,
             "kvazaar-b8" => Provider::KvazaarHevcB8,
@@ -91,8 +97,11 @@ impl Software {
         match self.provider {
             Provider::SvtAv1P10 => "SVT-AV1",
             Provider::SvtAv1P10Grain8 => "SVT-AV1 P10 (experimental denoise + film grain 8 requested, changes pixels)",
-            Provider::AomAv1Realtime8 => "libaom",
+            Provider::AomAv1Realtime8 => "libaom (realtime 8 requested)",
+            Provider::AomAv1Realtime10 => "libaom (realtime 10 requested)",
+            Provider::AomAv1Good6 => "libaom (good 6 requested)",
             Provider::KvazaarHevcFast => "Kvazaar",
+            Provider::KvazaarHevcIntra => "Kvazaar (experimental ultrafast all-intra, output bytes may change)",
             Provider::KvazaarHevcWpp => "Kvazaar (wavefront)",
             Provider::KvazaarHevcTiles => "Kvazaar (tiles)",
             Provider::KvazaarHevcB8 => "Kvazaar (closed B groups)",
@@ -197,10 +206,22 @@ impl Software {
 }
 
 fn trial_request(whole: Request) -> Request {
+    if whole.provider == Provider::KvazaarHevcIntra {
+        // Exercise the second IDR when present, without enabling picture
+        // overlap during a trial for a single-frame export.
+        return Request { frames: whole.frames.min(2), ..whole };
+    }
     // For a single group there is no second key deadline to probe. Keep
     // the real period and exercise an inter picture if the movie has one.
-    if matches!(whole.provider, Provider::AomAv1Realtime8 | Provider::KvazaarHevcFast | Provider::KvazaarHevcWpp | Provider::KvazaarHevcTiles)
-        && whole.frames <= whole.keyint
+    if matches!(
+        whole.provider,
+        Provider::AomAv1Realtime8
+            | Provider::AomAv1Realtime10
+            | Provider::AomAv1Good6
+            | Provider::KvazaarHevcFast
+            | Provider::KvazaarHevcWpp
+            | Provider::KvazaarHevcTiles
+    ) && whole.frames <= whole.keyint
     {
         return Request { frames: whole.frames.min(2), ..whole };
     }
@@ -591,7 +612,8 @@ mod tests {
     fn film_grain_requires_explicit_pinned_av1_and_rejects_a_plain_trial() {
         let parse = |name| Software::parse(name, "/opt/SvtAv1EncApp").unwrap();
         assert!(parse("svt-av1-grain8").is_err());
-        let grain = parse(&format!("svt-av1-grain8@sha256:{}", "ab".repeat(32))).unwrap();
+        let pinned = format!("svt-av1-grain8@sha256:{}", "ab".repeat(32));
+        let grain = parse(&pinned).unwrap();
         let av1 = request(HardwareCodec::Av1);
         for bad in [
             HardwareRequest { bit_depth: 10, ..av1 },
@@ -627,7 +649,9 @@ mod tests {
 
     #[test]
     fn trial_crosses_a_second_key_only_when_the_movie_needs_it() {
-        for (api, codec) in [("aom-av1", HardwareCodec::Av1), ("kvazaar", HardwareCodec::Hevc)] {
+        for (api, codec) in
+            [("aom-av1", HardwareCodec::Av1), ("aom-av1-rt10", HardwareCodec::Av1), ("aom-av1-good6", HardwareCodec::Av1), ("kvazaar", HardwareCodec::Hevc)]
+        {
             let encoder = Software::parse(api, "/opt/enc").unwrap().unwrap();
             let whole = encoder.request(&request(codec)).unwrap();
             let single = Request { frames: 1, ..whole };
@@ -667,8 +691,37 @@ mod tests {
             HardwareRequest { quality: Some(70), ..av1 },
             HardwareRequest { matrix: 9, ..av1 },
             HardwareRequest { height: 82, width: 32, ..av1 },
+            HardwareRequest { width: 1919, ..av1 },
+            HardwareRequest { height: 1079, ..av1 },
         ] {
-            assert!(encoder("aom-av1").request(&r).is_err(), "{r:?}");
+            for api in ["aom-av1", "aom-av1-rt10", "aom-av1-good6"] {
+                assert!(encoder(api).request(&r).is_err(), "{api} {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn all_intra_needs_explicit_pinned_single_picture_groups() {
+        let parse = |name| Software::parse(name, "/opt/kvazaar").unwrap();
+        assert!(parse("kvazaar-intra").is_err());
+        let encoder = parse(&format!("kvazaar-intra@sha256:{}", "ab".repeat(32))).unwrap();
+        let inter = request(HardwareCodec::Hevc);
+        assert!(encoder.request(&inter).is_err());
+        let intra = HardwareRequest { keyint: 1, ..inter };
+        for frames in [1, 2, 60] {
+            let whole = encoder.request_with_budget(&HardwareRequest { frames, ..intra }, 4).unwrap();
+            let trial = trial_request(whole);
+            assert_eq!(trial.frames > 1, frames > 1);
+            assert_eq!(trial.period(), whole.period());
+            assert!(trial.frames <= whole.frames);
+        }
+        for bad in [
+            HardwareRequest { bit_depth: 10, ..intra },
+            HardwareRequest { height: 81, ..intra },
+            HardwareRequest { quality: Some(80), ..intra },
+            HardwareRequest { codec: HardwareCodec::Av1, ..intra },
+        ] {
+            assert!(encoder.request(&bad).is_err());
         }
     }
 

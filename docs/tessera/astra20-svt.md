@@ -1,5 +1,9 @@
 # SVT shared input experiment
 
+> Historical first pass. See [the live SDK follow-up](astra50-svt-helper2.md)
+> for the required probe key packet, second initialization, slot ownership
+> proof and stricter interpolation and overlap checks.
+
 ## Before code
 
 Base b3ea0f47c. The installed SVT CLI already runs a P10 trial, checks

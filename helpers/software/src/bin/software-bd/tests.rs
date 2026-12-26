@@ -3,7 +3,7 @@ use super::*;
 fn experiment(helper: &str, with_controls: bool) -> Corpus {
     let args = [helper.to_owned(), "a".repeat(40), "b".repeat(64)];
     let run = Run::parse(&args).unwrap();
-    let mut corpus = Corpus::default();
+    let mut corpus = Corpus::new(&run);
     for (i, scene) in SCENES.into_iter().enumerate() {
         let prefix = format!("{}\t{}\t{scene}\t{i:064x}", run.head, run.manifest);
         for level in (0..5).rev() {
@@ -26,17 +26,17 @@ fn experiment(helper: &str, with_controls: bool) -> Corpus {
 
 #[test]
 fn a_full_win_needs_negative_controls_and_an_eligible_curve_for_every_plane() {
-    assert_eq!(evaluate(experiment("aom-av1", true)), Verdict::Pass);
-    assert_eq!(evaluate(experiment("aom-av1", false)), Verdict::Hold);
+    assert_eq!(evaluate(experiment("aom-av1", true), Mode::Promotion), Verdict::Pass);
+    assert_eq!(evaluate(experiment("aom-av1", false), Mode::Promotion), Verdict::Hold);
     let mut reused = experiment("aom-av1", true);
     reused.refused.insert("alpha".into(), reused.scenes["title"].case.clone());
-    assert_eq!(evaluate(reused), Verdict::Hold);
+    assert_eq!(evaluate(reused, Mode::Promotion), Verdict::Hold);
     let mut corpus = experiment("kvazaar", true);
     let scene = corpus.scenes.get_mut("title").unwrap();
     for point in &mut scene.candidate {
         point.quality[1] -= 10.0;
     }
-    assert_eq!(evaluate(corpus), Verdict::Hold);
+    assert_eq!(evaluate(corpus, Mode::Promotion), Verdict::Hold);
 }
 
 #[test]
@@ -44,17 +44,17 @@ fn one_dominated_scene_survives_a_strong_geometric_mean() {
     let mut corpus = experiment("kvazaar", true);
     let scene = corpus.scenes.get_mut("heavy").unwrap();
     for point in &mut scene.candidate {
-        point.micros *= 5;
+        point.micros = point.micros.map(|t| t * 5);
         point.bytes *= 3;
     }
-    assert_eq!(evaluate(corpus), Verdict::Kill);
+    assert_eq!(evaluate(corpus, Mode::Promotion), Verdict::Kill);
 }
 
 #[test]
 fn fallback_and_unpaired_measurements_cannot_enter_a_curve() {
     let args = ["aom-av1".into(), "a".repeat(40), "b".repeat(64)];
     let run = Run::parse(&args).unwrap();
-    let mut corpus = Corpus::default();
+    let mut corpus = Corpus::new(&run);
     let row = format!("{}\t{}\tdemo\t{}\taom-av1\tverified\t100\t400\t30\t31\t32\t1\t2\t3\t4\t5", run.head, run.manifest, "c".repeat(64));
     corpus.add(&run, &row).unwrap();
     for bad in [
@@ -66,4 +66,90 @@ fn fallback_and_unpaired_measurements_cannot_enter_a_curve() {
     ] {
         assert!(corpus.add(&run, &bad).is_err());
     }
+}
+
+#[test]
+fn a_single_perceptual_regression_vetoes_equal_psnr_without_timing_claims() {
+    let args = ["--quality".into(), "base".into(), "trial".into(), "a".repeat(40), "b".repeat(64)];
+    let run = Run::parse(&args).unwrap();
+    let mut corpus = Corpus::default();
+    for (i, scene) in SCENES.into_iter().enumerate() {
+        let prefix = format!("{}\t{}\t{scene}\t{i:064x}", run.head, run.manifest);
+        for level in 0..6 {
+            let q = f64::from(level);
+            for route in [run.baseline, run.helper] {
+                let size = if scene.ends_with("4k") { "3840\t2160" } else { "128\t128" };
+                let row = format!("{prefix}\t{route}\tverified\t{}\t{}\t{size}\t2\tref\tdecoded", 100 << level, 2000 << level);
+                if scene.ends_with("4k") {
+                    assert!(corpus.add_with(&run, &row.replace(size, "128\t128"), |_, _| panic!("false UHD admitted")).is_err());
+                }
+                corpus.add_with(&run, &row, |_, _| Ok(vec![30.0 + q, 32.0 + q, 34.0 + q, 80.0 + q, q - 2.0])).unwrap();
+                assert!(corpus.add_with(&run, &row.replace("ref", "other"), |_, _| panic!("changed input admitted")).is_err());
+            }
+        }
+    }
+    for (i, scene) in REFUSALS.into_iter().enumerate() {
+        corpus.add(&run, &format!("{}\t{}\t{scene}\t{:064x}\ttrial\tdeclined", run.head, run.manifest, 20 + i)).unwrap();
+    }
+    assert_eq!(evaluate(corpus.clone(), run.mode), Verdict::Pass);
+    for index in [3, 4] {
+        let mut worse = corpus.clone();
+        for point in &mut worse.scenes.get_mut("title").unwrap().candidate {
+            point.quality[index] -= 1.0;
+        }
+        assert_eq!(evaluate(worse, run.mode), Verdict::Regression);
+    }
+    corpus.scenes.get_mut("moving4k").unwrap().base.truncate(3);
+    assert_eq!(evaluate(corpus, run.mode), Verdict::Hold);
+}
+
+#[test]
+fn intra_screen_holds_an_unpaired_target_and_kills_a_fast_but_expensive_plane() {
+    let corpus = experiment("kvazaar-intra", true);
+    assert_eq!(evaluate(corpus.clone(), Mode::Intra), Verdict::Pass);
+    let mut sparse = corpus.clone();
+    sparse.scenes.get_mut("cards").unwrap().candidate.pop();
+    // Four overlapping points remain, but the missing pair must block promotion.
+    assert_eq!(evaluate(sparse, Mode::Intra), Verdict::Hold);
+    let mut larger = corpus;
+    for p in &mut larger.scenes.get_mut("moving4k").unwrap().candidate {
+        p.bytes *= 2;
+        p.quality[2] -= 0.2;
+    }
+    // A 0.2 dB shift costs 2^0.2 - 1 at the same V PSNR on this ladder.
+    assert_eq!(evaluate(larger, Mode::Intra), Verdict::IntraPenalty);
+}
+
+#[test]
+fn intra_screen_cannot_mix_delivery_or_inter_baselines() {
+    let args = ["kvazaar-intra".into(), "a".repeat(40), "b".repeat(64)];
+    let run = Run::parse(&args).unwrap();
+    let mut corpus = Corpus::default();
+    for route in ["craft-hevc", "kvazaar", "kvazaar-wpp"] {
+        let row = format!("{}\t{}\tdemo\t{}\t{route}\tverified\t100\t400\t30\t31\t32\t1\t2\t3\t4\t5", run.head, run.manifest, "c".repeat(64));
+        assert!(corpus.add(&run, &row).is_err());
+    }
+}
+
+#[test]
+fn av1_recipes_cannot_share_points_or_lose_a_target() {
+    for helper in ["aom-av1-rt10", "aom-av1-good6"] {
+        assert_eq!(evaluate(experiment(helper, true), Mode::Promotion), Verdict::Pass);
+        let args = [helper.into(), "a".repeat(40), "b".repeat(64)];
+        let run = Run::parse(&args).unwrap();
+        let row = format!("{}\t{}\tdemo\t{}\taom-av1\tverified\t100\t400\t30\t31\t32\t1\t2\t3\t4\t5", run.head, run.manifest, "c".repeat(64));
+        assert!(Corpus::new(&run).add(&run, &row).is_err());
+        let mut lost = experiment(helper, true);
+        lost.scenes.get_mut("moving4k").unwrap().candidate.remove(2);
+        assert_eq!(evaluate(lost, Mode::Promotion), Verdict::Hold);
+    }
+}
+
+#[test]
+fn crowded_av1_points_cannot_hide_a_chroma_tail() {
+    let mut corpus = experiment("aom-av1-good6", true);
+    let scene = corpus.scenes.get_mut("footage").unwrap();
+    // Four shared points remain, but they describe only a small part of V.
+    scene.candidate[0].quality[2] += 15.0;
+    assert_eq!(evaluate(corpus, Mode::Promotion), Verdict::Hold);
 }

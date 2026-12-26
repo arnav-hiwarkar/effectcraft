@@ -7,6 +7,7 @@ use super::CLUSTER;
 use crate::{ExportError, Result};
 
 /// Borrow the existing VP9 frame or AV1 block, including interleaved Opus packets.
+#[derive(Clone, Copy)]
 pub(crate) struct Packet<'a> {
     pub ms: i64,
     pub track: u64,
