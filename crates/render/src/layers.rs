@@ -1265,9 +1265,9 @@ impl<'a> Renderer<'a> {
             return Region::Empty;
         }
         // Effects that read around a pixel need the comp below beyond the layer as well.
-        let seen = self.adjustment_reach(ctx, layer).map_or(whole, |r| {
-            let (x1, y1) = (covered.x1.saturating_add(r), covered.y1.saturating_add(r));
-            color::PxRect { x0: covered.x0.saturating_sub(r), y0: covered.y0.saturating_sub(r), x1, y1 }.clamp_to(size.0, size.1)
+        let seen = self.adjustment_reach(ctx, layer).map_or(whole, |[rx, ry]| {
+            let (x1, y1) = (covered.x1.saturating_add(rx), covered.y1.saturating_add(ry));
+            color::PxRect { x0: covered.x0.saturating_sub(rx), y0: covered.y0.saturating_sub(ry), x1, y1 }.clamp_to(size.0, size.1)
         });
         let (width, height) = (seen.x1 - seen.x0, seen.y1 - seen.y0);
         let canvas = canvas.image();
@@ -1291,14 +1291,17 @@ impl<'a> Renderer<'a> {
         {
             adjusted.img = adjusted.img.crop(dx, dy, width, height);
         }
-        if let Some(c) = self.pipe.to_blend() {
-            color::convert(&mut adjusted.img, &c);
-        }
         if adjusted.img.width != width || adjusted.img.height != height {
             return Region::Full;
         }
         // The adjusted pixel of the first covered one.
         let (left, top) = (covered.x0 - seen.x0, covered.y0 - seen.y0);
+        if let Some(c) = self.pipe.to_blend() {
+            // The return transform is pixel-local even when the stack was
+            // unbounded. Its coordinates are relative to the effect input.
+            let output = color::PxRect { x0: left, y0: top, x1: covered.x1 - seen.x0, y1: covered.y1 - seen.y0 };
+            color::convert_rect(&mut adjusted.img, output, &c);
+        }
         if layer.blend_mode != BlendMode::Normal {
             // The adjusted comp is a layer in that mode over the comp below, as in After Effects:
             // an adjustment layer with no effects in Screen screens the comp with itself (#2618).
@@ -1333,20 +1336,20 @@ impl<'a> Renderer<'a> {
 
     /// How many pixels of the comp below, around each it changes, the adjustment layer's effects
     /// read. `None`: any, or it matters where they are. (An accelerator's blurs have their own reach.)
-    fn adjustment_reach(&self, ctx: &EvalCtx, layer: &Layer) -> Option<u32> {
+    pub(crate) fn adjustment_reach(&self, ctx: &EvalCtx, layer: &Layer) -> Option<[u32; 2]> {
         if cache::pointwise(layer) {
-            return Some(0);
+            return Some([0; 2]);
         }
-        let Some(fx) = layer.effects().filter(|_| layer.switches.effects) else { return Some(0) };
+        let Some(fx) = layer.effects().filter(|_| layer.switches.effects) else { return Some([0; 2]) };
         if self.active_accel().is_some() || fx.any_prop(&mut |p| p.has_expression()) {
             return None;
         }
         // Each effect reads what the one before it made. Noise needs the
         // canvas coordinates even though it reads no neighbouring pixels.
         let mut noise = false;
-        let reach = fx.groups().filter(|g| g.enabled).try_fold(0u32, |reach, g| {
+        let reach = fx.groups().filter(|g| g.enabled).try_fold([0_u32; 2], |reach, g| {
             let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { return None };
-            if cache::pointwise_effect(effect) {
+            if cache::pointwise_effect(effect) || effectcraft_effects::audio_fx::is_audio_effect(effect) {
                 return Some(reach);
             }
             let params = effectcraft_effects::flatten_params(g, &mut |p| ctx.value(layer, p));
@@ -1354,11 +1357,12 @@ impl<'a> Renderer<'a> {
                 noise = true;
                 return Some(reach);
             }
-            Some(reach.saturating_add(effectcraft_effects::blur_reach(effect, &params, self.opts.scale)?))
+            let [x, y] = effectcraft_effects::blur_reach_xy(effect, &params, self.opts.scale)?;
+            Some([reach[0].checked_add(x)?, reach[1].checked_add(y)?])
         })?;
         // Do not introduce a different running-sum start into a formerly
         // full-canvas blur mixed with grain.
-        (!noise || reach == 0).then_some(reach)
+        (!noise || reach == [0; 2]).then_some(reach)
     }
 
     /// Does the adjustment layer cover every canvas pixel fully? The usual one does: a solid of

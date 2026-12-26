@@ -408,6 +408,107 @@ fn a_small_matted_or_preserving_layer_matches_the_whole_canvas_bit_for_bit() {
     }
 }
 
+#[test]
+fn adjustment_reach_composes_axes_and_refuses_a_single_unbounded_step() {
+    let (mut p, cid, comp) = setup();
+    let mut base = solid(&mut p, &comp, [1.0; 3], 31, 9);
+    base.switches.adjustment = true;
+    let x = [("blurriness", Value::Scalar(4.0)), ("dimensions", Value::Enum(1))];
+    let y = [("radius", Value::Scalar(2.5)), ("iterations", Value::Scalar(3.0)), ("dimensions", Value::Enum(2))];
+    let mut horizontal = base.clone();
+    add_effect_200(&mut p, &mut horizontal, "ec.blur.gaussian", &x);
+    let mut vertical = base.clone();
+    add_effect_200(&mut p, &mut vertical, "ec.blur.fastbox", &y);
+    let mut mixed = horizontal.clone();
+    add_effect_200(&mut p, &mut mixed, "ec.channel.invert", &[]);
+    add_effect_200(&mut p, &mut mixed, "ec.blur.fastbox", &y);
+    add_effect_200(&mut p, &mut mixed, "ec.blur.gaussian", &x);
+    let reach = |p: &Project, layer: &effectcraft_project::Layer| {
+        let r = Renderer::new(p, &NoFootage, RenderOpts { scale: 0.5, ..Default::default() });
+        r.adjustment_reach(&EvalCtx::new(p, cid, &comp, Tick::ZERO), layer)
+    };
+    let [rx, no_y] = reach(&p, &horizontal).unwrap();
+    let [no_x, ry] = reach(&p, &vertical).unwrap();
+    assert!(rx > 0 && no_y == 0 && no_x == 0 && ry > 0);
+    assert_eq!(reach(&p, &mixed), Some([rx * 2, ry]));
+
+    // A layer padding rule or a zero default is not proof of a finite adjustment kernel.
+    for spec in effectcraft_effects::registry() {
+        let id = spec.id;
+        if matches!(id, "ec.blur.gaussian" | "ec.blur.fastbox") || !(id.starts_with("ec.blur.") || id.contains("glow") || id.contains("displace")) {
+            continue;
+        }
+        let mut layer = mixed.clone();
+        add_effect_200(&mut p, &mut layer, id, &[]);
+        add_effect_200(&mut p, &mut layer, "ec.blur.gaussian", &x);
+        assert!(reach(&p, &layer).is_none(), "{id} should use the whole backdrop");
+    }
+}
+
+#[test]
+fn adjustment_bounds_fail_closed_on_overflow_and_expression_driven_reach() {
+    let (mut p, cid, comp) = setup();
+    let mut layer = solid(&mut p, &comp, [1.0; 3], 31, 9);
+    layer.switches.adjustment = true;
+    // Both radii are individually representable. The second would wrap
+    // the combined margin back into the visible canvas with unchecked math.
+    let large = [("radius", Value::Scalar(2_147_483_648.0)), ("iterations", Value::Scalar(1.0))];
+    add_effect_200(&mut p, &mut layer, "ec.blur.fastbox", &large);
+    add_effect_200(&mut p, &mut layer, "ec.blur.fastbox", &large);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let ctx = EvalCtx::new(&p, cid, &comp, Tick::ZERO);
+    assert!(r.adjustment_reach(&ctx, &layer).is_none());
+    layer.props.sub_mut("effects").unwrap().sub_mut("ec.blur.fastbox").unwrap().enabled = false;
+    assert!(r.adjustment_reach(&ctx, &layer).is_some());
+    layer.props.prop_mut("effects/#2/radius").unwrap().expr = Some(effectcraft_project::Expression { text: "value".into(), enabled: true });
+    assert!(r.adjustment_reach(&ctx, &layer).is_none());
+    layer.switches.effects = false;
+    assert_eq!(r.adjustment_reach(&ctx, &layer), Some([0, 0]));
+}
+
+#[test]
+fn linear_blend_converts_the_covered_output_of_local_and_full_input_stacks() {
+    let (mut p, cid, comp) = setup();
+    p.settings.blend_linear = true;
+    let mut backdrop = crate::Image::new(200, 100);
+    for (i, px) in backdrop.data.iter_mut().enumerate() {
+        let v = ((i * 37 + i / 200) % 1024) as f32 / 1023.0;
+        *px = [0.4 * v, 0.17 * v, 0.08, 0.5];
+    }
+    for glow in [false, true] {
+        let mut small = solid(&mut p, &comp, [1.0; 3], 32, 10);
+        small.props.prop_mut("transform/position").unwrap().value = Value::Vec3([168.0, 74.0, 0.0]);
+        let mut whole = solid(&mut p, &comp, [1.0; 3], 200, 100);
+        for layer in [&mut small, &mut whole] {
+            layer.switches.adjustment = true;
+            if glow {
+                add_effect_200(&mut p, layer, "ec.stylize.glow", &[("threshold", Value::Scalar(12.0))]);
+            } else {
+                for (dim, radius) in [(1, 4.0), (2, 2.0)] {
+                    add_effect_200(&mut p, layer, "ec.blur.gaussian", &[("dimensions", Value::Enum(dim)), ("blurriness", Value::Scalar(radius))]);
+                }
+            }
+        }
+        let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        let ctx = EvalCtx::new(&p, cid, &comp, Tick::ZERO);
+        assert!(r.pipe.to_blend().is_some());
+        for mode in [BlendMode::Normal, BlendMode::Screen] {
+            whole.blend_mode = mode;
+            small.blend_mode = mode;
+            let mut reference = backdrop.clone();
+            let mut actual = backdrop.clone();
+            r.draw_layer(&ctx, &whole, &mut reference, false);
+            r.draw_layer(&ctx, &small, &mut actual, false);
+            assert_ne!(actual.data, backdrop.data);
+            for (i, &pixel) in actual.data.iter().enumerate() {
+                let (x, y) = (i % 200, i / 200);
+                let expected = if (152..184).contains(&x) && (69..79).contains(&y) { reference.data[i] } else { backdrop.data[i] };
+                assert_eq!(pixel, expected, "glow {glow}, {mode:?}, ({x},{y})");
+            }
+        }
+    }
+}
+
 /// Only what an adjustment layer covers, and what its blur reads around that, is worked out.
 #[test]
 fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
