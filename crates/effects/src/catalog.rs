@@ -133,10 +133,13 @@ const CPU_ONLY_CONTROLS: &[(&str, &[&str])] = &[
 ];
 
 /// Whether the GPU kernel of effect `id` covers the instance's current settings (see
-/// `CPU_ONLY_CONTROLS`; plus Cell Pattern's HQ variants, Turbulent Displace's locked
-/// pinning and CC Particle World's motion trails and textured squares).
+/// `CPU_ONLY_CONTROLS` and the instance-dependent cases below). This also decides
+/// whether a host buffer needs to be uploaded before the first kernel.
 pub fn gpu_supported(id: &str, ctx: &crate::EffectCtx) -> bool {
     match id {
+        "ec.generate.fill" if crate::fill_uses_masks(ctx) => return false,
+        "ec.color.cckernel" if ctx.params.f("blendWithOriginal") as f32 > 0.0 => return false,
+        "ec.color.cccolorneutralizer" if ctx.params.e("view") != 0 => return false,
         "ec.generate.cellpattern" if (6..=10).contains(&ctx.params.e("cellPattern")) => return false,
         "ec.distort.turbulentdisplace" if ctx.params.e("pinning") >= 8 => return false,
         // #1195: CC Particle World's motion trails (the averaged shutter samples) render on the

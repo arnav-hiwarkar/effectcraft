@@ -7,6 +7,7 @@
 mod hold;
 mod intel;
 mod intent;
+mod nvenc;
 #[cfg(target_os = "linux")]
 mod software;
 mod vt;
@@ -23,7 +24,7 @@ use effectcraft_engine::{ExportJob, ExportResult, Exporter};
 use effectcraft_export::{ExportError, HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo};
 use effectcraft_helper_host::video::client::{EncodeParams, EncodedPacket, Opened, Options, Picture, VideoError, VideoHelper};
 use effectcraft_helper_host::video::vt::Point;
-use effectcraft_helper_host::video::wire::{Codec, Colour, ColourRange, HELPER_ARG};
+use effectcraft_helper_host::video::wire::{Codec, Colour, ColourRange, HELPER_ARG, NvencCq};
 
 use crate::FileExporter;
 
@@ -54,6 +55,19 @@ impl VideoProvider {
         }
     }
 
+    fn tuning_parts(self, mode: &str) -> Option<(&str, &str)> {
+        let point = match self {
+            Self::Vaapi if cfg!(target_os = "linux") => mode.strip_prefix("surface-")?,
+            Self::Amf | Self::Qsv => mode
+                .strip_prefix("hold-")
+                .or_else(|| mode.strip_prefix("clone-"))
+                .or_else(|| mode.strip_prefix("b1-"))
+                .unwrap_or(mode),
+            _ => return None,
+        };
+        point.split_once('-')
+    }
+
     fn advertised(api: &str) -> Option<Self> {
         [Self::VideoToolbox, Self::Nvenc, Self::Amf, Self::Qsv, Self::Vaapi, Self::MediaFoundation].into_iter().find(|p| p.name().eq_ignore_ascii_case(api))
     }
@@ -65,6 +79,7 @@ enum RatePolicy {
     Intent,
     FixedQp,
     HeldQp,
+    NvencTarget,
 }
 
 /// A trusted native helper. The command must name an absolute path and speak
@@ -72,7 +87,8 @@ enum RatePolicy {
 pub struct VideoAdapter {
     probe: bool,
     mf_compact: bool,
-    mf_hold: bool,
+    nvenc_auto: bool,
+    movie_hold: bool,
     provider: Option<VideoProvider>,
     command: Box<dyn Fn() -> Command + Send + Sync>,
     intel: Option<intel::Trial>,
@@ -99,7 +115,8 @@ impl VideoAdapter {
         Self {
             probe: false,
             mf_compact: false,
-            mf_hold: false,
+            nvenc_auto: false,
+            movie_hold: false,
             provider: None,
             command: Box::new(command),
             intel: None,
@@ -199,17 +216,29 @@ impl std::str::FromStr for VideoAdapter {
         if let Some(name) = api.strip_suffix("-probe") {
             let mf_hold = name.eq_ignore_ascii_case("mf-hold");
             let mf_compact = mf_hold || name.eq_ignore_ascii_case("mf-compact");
-            let provider = if mf_compact {
+            let vaapi_hold = name.eq_ignore_ascii_case("vaapi-hold");
+            let provider = if vaapi_hold {
+                if !cfg!(target_os = "linux") {
+                    return Err("VAAPI hold requires Linux".into());
+                }
+                VideoProvider::Vaapi
+            } else if mf_compact {
                 VideoProvider::MediaFoundation
             } else if name.eq_ignore_ascii_case("vt") {
                 VideoProvider::VideoToolbox
             } else {
-                VideoProvider::advertised(name).ok_or("expected vt, nvenc, amf, qsv, vaapi, mf, mf-compact or mf-hold for a live video probe")?
+                VideoProvider::advertised(name).ok_or("expected vt, nvenc, amf, qsv, vaapi, vaapi-hold, mf, mf-compact or mf-hold for a live video probe")?
             };
             if provider == VideoProvider::MediaFoundation && !cfg!(windows) {
                 return Err("MF probes require Windows".into());
             }
-            return Ok(Self { probe: true, mf_compact, mf_hold, ..Self::at(provider, path.into())? });
+            return Ok(Self { probe: true, mf_compact, movie_hold: mf_hold || vaapi_hold, ..Self::at(provider, path.into())? });
+        }
+        if api.eq_ignore_ascii_case("nvenc-auto") {
+            return Ok(Self { nvenc_auto: true, probe: true, ..Self::at(VideoProvider::Nvenc, path.into())? });
+        }
+        if api.eq_ignore_ascii_case("nvenc-cq") {
+            return Ok(Self { policy: RatePolicy::NvencTarget, ..Self::at(VideoProvider::Nvenc, path.into())? });
         }
         if api.eq_ignore_ascii_case("vt-rate-v1") {
             return Self::calibrated_vt(path);
@@ -217,21 +246,16 @@ impl std::str::FromStr for VideoAdapter {
         // A mode fixes both the speed control and the rate policy. Keep
         // older, bitrate-only Intel selectors and generic CQP independent.
         if let Some((name, mode)) = api.split_once('-')
-            && let Some((preset, control)) = mode
-                .strip_prefix("hold-")
-                .or_else(|| mode.strip_prefix("clone-"))
-                .or_else(|| mode.strip_prefix("b1-"))
-                .unwrap_or(mode)
-                .split_once('-')
-            && let Some(provider @ (VideoProvider::Qsv | VideoProvider::Amf)) = VideoProvider::advertised(name)
+            && let Some(provider) = VideoProvider::advertised(name)
+            && let Some((preset, control)) = provider.tuning_parts(mode)
         {
             let valid = match provider {
-                VideoProvider::Qsv => intel::Trial::parse(preset).is_some(),
+                VideoProvider::Vaapi | VideoProvider::Qsv => intel::Trial::parse(preset).is_some(),
                 VideoProvider::Amf => matches!(preset, "speed" | "balanced" | "quality"),
                 _ => false,
             };
             if !valid {
-                return Err("expected QSV lp1..lp7 or std1..std7, or AMF speed, balanced or quality".into());
+                return Err("expected Intel QSV or Linux VAAPI surface lp1..lp7 or std1..std7, or AMF speed, balanced or quality".into());
             }
             // Hold replay lives above the helper. Its probe and receipt
             // must still match the corresponding unmodified fixed-QP mode.
@@ -354,6 +378,18 @@ impl HardwareVideo for VideoHelperEncoder {
         stop: Option<&'a AtomicBool>,
         one_picture: &dyn Fn(Duration) -> bool,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+        self.open_scene(r, stop, nvenc::Scene::Unknown, one_picture)
+    }
+}
+
+impl VideoHelperEncoder {
+    fn open_scene<'a>(
+        &'a self,
+        r: &HardwareRequest,
+        stop: Option<&'a AtomicBool>,
+        scene: nvenc::Scene,
+        one_picture: &dyn Fn(Duration) -> bool,
+    ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         running(stop)?;
         if self.vt_quality_permille.is_some_and(|q| !(1..=1000).contains(&q)) {
             return Err(HardwareRefusal::Declined("VT quality must be from 1 to 1000".into()));
@@ -379,23 +415,30 @@ impl HardwareVideo for VideoHelperEncoder {
                 break;
             }
             let by = now + budget;
-            if adapter.mf_hold {
-                if r.bit_depth != 8 || r.quality.is_some() || !matches!(r.codec, HardwareCodec::H264 | HardwareCodec::Hevc) || !(2..=600).contains(&r.frames) {
-                    declined.push("MF hold requires 2 to 600 8-bit H.264 or HEVC bitrate frames".into());
+            if adapter.movie_hold {
+                let vaapi = adapter.provider == Some(VideoProvider::Vaapi);
+                let api = if vaapi { "VAAPI" } else { "MF" };
+                let format = match (r.codec, r.bit_depth) {
+                    (HardwareCodec::H264 | HardwareCodec::Hevc, 8) => true,
+                    (HardwareCodec::Hevc, 10) => vaapi,
+                    _ => false,
+                };
+                if !format || r.quality.is_some() || !(2..=600).contains(&r.frames) {
+                    declined.push(format!("{api} hold requires 2 to 600 supported H.264 or HEVC bitrate frames"));
                     continue;
                 }
                 if !one_picture(by.saturating_duration_since(Instant::now())) {
-                    declined.push("MF hold could not establish one static CPU picture".into());
+                    declined.push(format!("{api} hold could not establish one static CPU picture"));
                     continue;
                 }
                 running(stop)?;
                 if Instant::now() >= by {
-                    declined.push("MF hold preflight timed out".into());
+                    declined.push(format!("{api} hold preflight timed out"));
                     continue;
                 }
             }
             let earlier = if declined.is_empty() { String::new() } else { format!(", earlier attempts declined ({})", declined.join(", ")) };
-            let result = self.try_any(adapter, r, by, stop, &earlier);
+            let result = self.try_any(adapter, r, by, stop, &earlier, scene);
             running(stop)?;
             match result {
                 Ok(job) => return Ok(job),
@@ -410,9 +453,7 @@ impl HardwareVideo for VideoHelperEncoder {
         running(stop)?;
         Err(HardwareRefusal::Declined(declined.join(", ")))
     }
-}
 
-impl VideoHelperEncoder {
     fn try_any<'a>(
         &self,
         adapter: &VideoAdapter,
@@ -420,12 +461,14 @@ impl VideoHelperEncoder {
         by: Instant,
         stop: Option<&'a AtomicBool>,
         earlier: &str,
+        scene: nvenc::Scene,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         #[cfg(target_os = "linux")]
         if let Some(software) = &adapter.software {
             return software.open(r, by, stop, earlier);
         }
-        let mut job = self.try_adapter(adapter, r, by, stop)?;
+        let selection = if adapter.nvenc_auto { Some(scene.select(r)?) } else { None };
+        let mut job = self.try_adapter(adapter, r, by, stop, selection)?;
         if let Some(trial) = adapter.intel {
             let receipt = job.opened.bridge.as_ref().and_then(|b| b.requested_intel.as_deref());
             let detail = trial
@@ -439,15 +482,23 @@ impl VideoHelperEncoder {
             if adapter.mf_compact {
                 job.description.push_str(", four probe inputs with looped black padding and scaled marker readback");
             }
-            if adapter.mf_hold {
-                job.description.push_str(&format!(", one raw movie input requested for {} matching frames", r.frames));
-            }
+        }
+        if adapter.movie_hold {
+            job.description.push_str(&format!(", one raw movie input requested for {} matching frames", r.frames));
         }
         job.description.push_str(earlier);
+        job.helper.dedicate_to_export(job.opened.job);
         Ok(Box::new(job))
     }
 
-    fn try_adapter<'a>(&self, adapter: &VideoAdapter, r: &HardwareRequest, by: Instant, stop: Option<&'a AtomicBool>) -> Result<Job<'a>, HardwareRefusal> {
+    fn try_adapter<'a>(
+        &self,
+        adapter: &VideoAdapter,
+        r: &HardwareRequest,
+        by: Instant,
+        stop: Option<&'a AtomicBool>,
+        selection: Option<nvenc::Selection>,
+    ) -> Result<Job<'a>, HardwareRefusal> {
         use VideoError::{CachedTimeout, CachedUnsupported, DeviceBlocked};
 
         let (codec, profile) = match (r.codec, r.bit_depth) {
@@ -509,12 +560,29 @@ impl VideoHelperEncoder {
             None
         };
         let cqp = plan.and_then(|p| p.cqp);
+        let cq = match (adapter.policy, plan) {
+            (RatePolicy::NvencTarget, Some(p)) => Some(p.nvenc_target(r)?),
+            _ => None,
+        };
+        if selection.is_some()
+            && (std::env::var_os("EFFECTCRAFT_NVENC_TRIAL").is_some()
+                || std::env::var_os("EFFECTCRAFT_HW_RATE").is_some_and(|rate| rate != "vbr")
+                || std::env::var_os("EFFECTCRAFT_HW_BFRAMES").is_some_and(|count| count != "0"))
+        {
+            return Err(HardwareRefusal::Declined("scene tuning requires VBR without B pictures or a manual NVENC trial".into()));
+        }
         let mut command = (adapter.command)();
+        if let Some(selection) = selection {
+            // The helper client snapshots this child setting for the probe
+            // cache key and checks its exact receipt before returning a job.
+            command.env("EFFECTCRAFT_NVENC_TRIAL", selection.trial).env("EFFECTCRAFT_HW_RATE", "vbr").env("EFFECTCRAFT_HW_BFRAMES", "0");
+        }
         if let Some(trial) = adapter.intel {
             command.arg(trial.argument());
         }
-        if adapter.mf_hold {
-            command.arg(format!("--mf-hold={}", r.frames));
+        if adapter.movie_hold {
+            let api = if adapter.mf_compact { "mf" } else { "vaapi" };
+            command.arg(format!("--{api}-hold={}", r.frames));
         } else if adapter.mf_compact {
             command.arg("--mf-compact");
         }
@@ -529,7 +597,7 @@ impl VideoHelperEncoder {
         if adapter.provider == Some(VideoProvider::VideoToolbox) {
             command.env("EFFECTCRAFT_VT_PROBE_PROFILE", profile);
         }
-        if (adapter.probe || adapter.intel.is_some() || adapter.mode.is_some())
+        if (adapter.probe || adapter.intel.is_some() || adapter.mode.is_some() || cq.is_some())
             && let Some(provider) = adapter.provider
         {
             command.env("EFFECTCRAFT_HW_PROVIDER", provider.name().to_ascii_lowercase());
@@ -582,16 +650,30 @@ impl VideoHelperEncoder {
                 width: r.width,
                 height: r.height,
                 rate: r.rate,
-                bitrate_kbps: if self.vt_quality_permille.is_some() || cqp.is_some() { 0 } else { plan.map_or(r.bitrate_kbps, |p| p.average) },
+                bitrate_kbps: if self.vt_quality_permille.is_some() || cqp.is_some() || cq.is_some() { 0 } else { plan.map_or(r.bitrate_kbps, |p| p.average) },
                 vt_quality_permille: self.vt_quality_permille,
                 profile: profile.into(),
                 keyint: r.keyint,
                 colour: Colour { primaries: r.primaries.into(), transfer: r.transfer.into(), matrix: r.matrix.into(), range: ColourRange::Limited },
             };
-            let result = match cqp {
-                Some(qp) => helper.open_cqp_encoder_bounded(&params, qp, MAX_EXCHANGE, |config, samples| r.validate_cqp_probe(config, samples).is_ok()),
-                None => helper.open_encoder_bounded(&params, MAX_EXCHANGE),
+            let result = match (cqp, cq) {
+                (Some(qp), None) => helper.open_cqp_encoder_bounded(&params, qp, MAX_EXCHANGE, |config, samples| r.validate_cqp_probe(config, samples).is_ok()),
+                (None, Some(target)) => helper.open_nvenc_cq(&params, target, MAX_EXCHANGE),
+                (None, None) => helper.open_encoder_bounded(&params, MAX_EXCHANGE),
+                _ => return Err(HardwareRefusal::Declined("conflicting HEVC rate controls".into())),
             };
+            if let Err(problem) = &result
+                && let Some(control) = selection.and_then(|s| s.retry(problem, helper.is_running()))
+            {
+                // The bridge serves one job. Release its pipes and exchange
+                // before launching the only allowed retry on the same budget.
+                drop(helper);
+                running(stop)?;
+                if Instant::now() >= by {
+                    return Err(HardwareRefusal::Declined("no startup time remaining for the NVENC control".into()));
+                }
+                return self.try_adapter(adapter, r, by, stop, Some(control));
+            }
             let mut opened = match result {
                 Ok(opened) => opened,
                 Err(VideoError::Job { .. }) if cqp.is_some() && !helper.is_running() => {
@@ -635,11 +717,13 @@ impl VideoHelperEncoder {
                         if !opened.confirmed_mode(provider.name(), &params, r.bit_depth, mode, cqp) {
                             return Err(HardwareRefusal::Declined("missing or inconsistent live encoder mode receipt".into()));
                         }
-                        "three probe packets checked"
+                        if provider == VideoProvider::Vaapi { "one probe input, three probe packets checked" } else { "three probe packets checked" }
                     };
                     format!("{} (device #{}, {mode} requested, {proof}, bytes may change)", provider.name(), index + 1)
                 } else if adapter.probe {
-                    let evidence = if adapter.mf_hold {
+                    let evidence = if adapter.movie_hold && provider == VideoProvider::Vaapi {
+                        opened.confirmed_held_vaapi(&params, r.bit_depth, r.frames)
+                    } else if adapter.movie_hold {
                         opened.confirmed_held_mf(&params, r.frames)
                     } else if adapter.mf_compact {
                         opened.confirmed_compact_mf(&params)
@@ -678,7 +762,12 @@ impl VideoHelperEncoder {
             if Instant::now() >= by {
                 return Err(HardwareRefusal::Declined("the video helper did not open in time".into()));
             }
-            let description = if let (Some(p), Some(qp)) = (plan, cqp) {
+            let description = if let (Some(p), Some(target)) = (plan, cq) {
+                format!(
+                    "{description}, HEVC VBR target quality {} requested, peak {} kbps requested, repeatable probe size response, 5% guard around {} estimated video bytes, quality and driver settings unverified",
+                    target.quality, target.peak_kbps, p.bytes
+                )
+            } else if let (Some(p), Some(qp)) = (plan, cqp) {
                 format!(
                     "{description}, fixed luma QP {qp} requested and observed in probe, 5% size guard around {} estimated video bytes, no ROI requested, driver controls unverified",
                     p.bytes
@@ -707,6 +796,10 @@ impl VideoHelperEncoder {
             };
             if Instant::now() >= by {
                 return Err(HardwareRefusal::Declined("the video helper did not open in time".into()));
+            }
+            let mut description = description;
+            if let Some(selection) = selection {
+                description.push_str(&selection.describe());
             }
             let (description, hold) = if adapter.policy == RatePolicy::HeldQp {
                 if !opened.surface || !helper.supports_surface_repeat(opened.job) {
@@ -880,7 +973,13 @@ impl Exporter for HardwareExporter {
         effectcraft_engine::render::passes::block_on(self.export_async(job, progress))
     }
     fn export_async<'a>(&'a self, job: &'a ExportJob<'a>, progress: &'a mut dyn FnMut(u64, u64) -> bool) -> LocalFuture<'a, Result<ExportResult, String>> {
-        self.files.export_with(job, None, Some(&self.hardware), progress)
+        if !self.hardware.adapters.iter().any(|adapter| adapter.nvenc_auto) {
+            return self.files.export_with(job, None, Some(&self.hardware), progress);
+        }
+        Box::pin(async move {
+            let movie = nvenc::Movie::new(&self.hardware, job);
+            self.files.export_with(job, None, Some(&movie), progress).await
+        })
     }
 }
 
@@ -910,6 +1009,42 @@ fn intel_trials_need_a_supported_api_and_explicit_bitrate() {
         trial.command = Box::new(|| panic!("a quality request must decline before starting the helper"));
         let encoder = VideoHelperEncoder::from_adapters(vec![trial]).unwrap();
         assert!(matches!(encoder.open(&r, None), Err(HardwareRefusal::Declined(why)) if why.contains("explicit bitrate")));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn vaapi_hold_requires_a_static_hint_before_launch_and_refuses_incompatible_profiles_first() {
+    let path = std::env::current_exe().unwrap();
+    let mut trial = format!("vaapi-hold-probe={}", path.display()).parse::<VideoAdapter>().unwrap();
+    trial.command = Box::new(|| panic!("unverified hold must never start a provider"));
+    let encoder = VideoHelperEncoder::from_adapters(vec![trial]).unwrap();
+    let base = HardwareRequest {
+        codec: HardwareCodec::Hevc,
+        bit_depth: 10,
+        quality: None,
+        frames: 120,
+        width: 3840,
+        height: 2160,
+        rate: [30000, 1001],
+        bitrate_kbps: 12000,
+        keyint: 60,
+        primaries: 1,
+        transfer: 1,
+        matrix: 1,
+    };
+    for request in [
+        HardwareRequest { frames: 1, ..base },
+        HardwareRequest { frames: 601, ..base },
+        HardwareRequest { codec: HardwareCodec::H264, ..base },
+        HardwareRequest { quality: Some(80), ..base },
+    ] {
+        let result = encoder.open_with_hold_hint(&request, None, &|_| panic!("ineligible profile scanned the timeline"));
+        assert!(matches!(result, Err(HardwareRefusal::Declined(_))));
+    }
+    for request in [base, HardwareRequest { codec: HardwareCodec::H264, bit_depth: 8, ..base }] {
+        let result = encoder.open_with_hold_hint(&request, None, &|_| false);
+        assert!(matches!(result, Err(HardwareRefusal::Declined(reason)) if reason.contains("one static CPU picture")));
     }
 }
 
@@ -956,7 +1091,35 @@ fn tuned_sessions_decline_incompatible_rate_or_format_before_launch() {
             assert!(matches!(encoder.open(&request, None), Err(HardwareRefusal::Declined(_))));
         }
     }
-    for preset in ["qsv-lp7", "qsv-std1", "amf-speed", "amf-balanced", "amf-quality", "qsv-clone-lp7", "amf-clone-speed"] {
+    for request in [base, HardwareRequest { quality: None, keyint: 6, ..base }] {
+        let mut trial = adapter("nvenc-auto").unwrap();
+        trial.command = Box::new(|| panic!("ineligible scene tuning started a helper"));
+        let encoder = VideoHelperEncoder::from_adapters(vec![trial]).unwrap();
+        assert!(matches!(encoder.open(&request, None), Err(HardwareRefusal::Declined(_))));
+    }
+    for request in [
+        HardwareRequest { quality: None, ..base },
+        HardwareRequest { keyint: 1, ..base },
+        HardwareRequest { codec: HardwareCodec::H264, bit_depth: 8, ..base },
+    ] {
+        let mut trial = adapter("nvenc-cq").unwrap();
+        trial.command = Box::new(|| panic!("ineligible target quality started a helper"));
+        let encoder = VideoHelperEncoder::from_adapters(vec![trial]).unwrap();
+        assert!(matches!(encoder.open(&request, None), Err(HardwareRefusal::Declined(_))));
+    }
+    for preset in [
+        "qsv-lp7",
+        "qsv-std1",
+        "amf-speed",
+        "amf-balanced",
+        "amf-quality",
+        "qsv-clone-lp7",
+        "amf-clone-speed",
+        #[cfg(target_os = "linux")]
+        "vaapi-surface-lp4",
+        #[cfg(target_os = "linux")]
+        "vaapi-surface-std7",
+    ] {
         for (mode, request) in [
             ("vbr", base),
             ("cqp", HardwareRequest { quality: None, ..base }),

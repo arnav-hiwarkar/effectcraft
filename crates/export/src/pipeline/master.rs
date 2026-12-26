@@ -1,15 +1,20 @@
 //! A MOV sample entry alone cannot confirm the chroma or alpha of a reused frame.
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use effectcraft_project::BitDepth;
+use craft_video::prores::{ChromaFormat, Frame};
 use effectcraft_project::render_queue::{Channels, OutputFormat, OutputModule};
+use effectcraft_project::{BitDepth, Comp};
+use effectcraft_render::{MasterFormat, MasterPlanes, MoviePack};
+use web_time::Instant;
 
-use super::Cx;
+use super::{Cx, FrameSample, Input, Pixels, Stage};
 use crate::{ExportError, Result};
 
 #[derive(Default)]
 pub(super) struct Master {
     checked: AtomicU64,
+    packed: AtomicU64,
+    retried: AtomicU64,
 }
 
 impl Cx<'_> {
@@ -22,6 +27,85 @@ impl Cx<'_> {
         Ok(())
     }
 
+    pub(super) fn can_pack_master(&self, comp: &Comp, size: (u32, u32)) -> bool {
+        self.output.format == OutputFormat::ProRes
+            && self.project.settings.bit_depth != BitDepth::Bpc8
+            && self.kept.get().is_none()
+            && self.job.accel.is_some_and(|a| a.available())
+            && self.choice().is_none_or(|c| c.renderer == crate::JobRenderer::Gpu)
+            && self.takes_planes(comp, size)
+            && std::env::var_os("EFFECTCRAFT_GPU_MASTER").is_none_or(|v| v != "0")
+    }
+
+    pub(super) fn master_frames(&self, comp: &Comp, ks: Vec<u64>, (channels, w, h): (Channels, u32, u32), chroma: ChromaFormat) -> Vec<Pixels> {
+        let to = match channels {
+            Channels::Rgb => MoviePack::Over(comp.background),
+            Channels::Rgba => MoviePack::Rgba(self.output.alpha_mode),
+            Channels::Alpha => MoviePack::Matte,
+        };
+        let draw = |k, on| {
+            let gpu = on == crate::JobRenderer::Gpu;
+            if gpu && let Some(frame) = self.master_picture(comp, k, (w, h), chroma, to) {
+                return (Pixels::ProRes(Ok(frame)), Some(true));
+            }
+            // Never route a declined deep request through byte RGBA.
+            let img = self.frame_on(comp, k, on);
+            (Input::ProRes(chroma).pack(self, comp, &img, channels, w, h), gpu.then_some(false))
+        };
+        self.timed(Stage::Render, || {
+            self.draw_nested(comp, &ks);
+            // Count the winning compositor's pictures only, after Auto drops
+            // its warm-ups and losing samples. Held frames need no new pack.
+            self.render_frames(ks, draw, |_, (pixels, result)| {
+                if let Some(accepted) = result {
+                    let counter = if accepted { &self.master.packed } else { &self.master.retried };
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+                pixels
+            })
+        })
+    }
+
+    fn master_picture(&self, comp: &Comp, k: u64, (w, h): (u32, u32), chroma: ChromaFormat, to: MoviePack) -> Option<Frame> {
+        let FrameSample::Progressive(time) = self.settings.sample(comp, k) else { return None };
+        let r = self.renderer_on(crate::JobRenderer::Gpu);
+        let accel = r.active_accel().filter(|a| a.available())?;
+        let (format, bits, scale) = match chroma {
+            ChromaFormat::Yuv444 => (MasterFormat::Yuv444p12, 12, 4),
+            ChromaFormat::Yuv422 => (MasterFormat::Yuv422p10, 10, 1),
+        };
+        let start = Instant::now();
+        let alpha = matches!(to, MoviePack::Rgba(_));
+        let mut frame = Frame::new(w, h, chroma, bits, alpha).ok()?;
+        // Zero is a legal coverage. A backend that leaves alpha untouched
+        // must not turn an opaque picture into a transparent one.
+        if let Some(a) = frame.alpha.as_mut() {
+            a.fill(u16::MAX);
+        }
+        let dst = MasterPlanes { size: (w, h), format, y: &mut frame.y, cb: &mut frame.cb, cr: &mut frame.cr, alpha: frame.alpha.as_deref_mut() };
+        accel.comp_frame_master(&r, self.job.comp, time, to, dst)?;
+        // As with Main 10, reject shifted words, impossible levels and
+        // incomplete colour planes before any encoder sees this picture.
+        // Use a reduction inside each block so a valid UHD frame does not
+        // need an early-exit branch for each of its 33 million samples.
+        let valid = |plane: &[u16], low: u16, high: u16| {
+            plane.chunks(4096).all(|words| words.iter().fold(true, |ok, &v| ok & (low..=high).contains(&v)))
+        };
+        if !valid(&frame.y, 64 * scale, 940 * scale)
+            || !valid(&frame.cb, 64 * scale, 960 * scale)
+            || !valid(&frame.cr, 64 * scale, 960 * scale)
+            || frame.alpha.as_ref().is_some_and(|a| !valid(a, 0, 4095))
+        {
+            return None;
+        }
+        accel.frame_end();
+        self.gpu_rendered.store(true, Ordering::Relaxed);
+        if let Some(ft) = &self.frame_times {
+            ft.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((k, start.elapsed().as_secs_f64()));
+        }
+        Some(frame)
+    }
+
     pub(super) fn master_description(&self) -> String {
         let om = self.job.output;
         let profile = om.effective_prores_profile();
@@ -31,9 +115,9 @@ impl Cx<'_> {
             Channels::Alpha => "matte only, no alpha channel",
             Channels::Rgba => "16-bit alpha coding",
         };
-        let storage = format!("{}, {grid}, {}-bit colour, {alpha}", profile.label(), om.output_bits());
+        let storage = format!("{grid}, {}-bit colour, {alpha}", om.output_bits());
         if self.passed_through.get().is_some() {
-            return storage;
+            return format!("{}, {storage}", profile.label());
         }
         // A 4444 bitstream can originate in the byte path. Alpha coding
         // precision is distinct from the precision of the source samples.
@@ -45,7 +129,23 @@ impl Cx<'_> {
             "10-bit encoder input"
         };
         let checked = self.master.checked.load(Ordering::Relaxed);
-        format!("{storage}, {input}, {checked} sample headers checked")
+        let packed = self.master.packed.load(Ordering::Relaxed);
+        let retried = self.master.retried.load(Ordering::Relaxed);
+        let mut label = format!("{storage}, {input}");
+        if om.channels == Channels::Rgba {
+            let bits = if self.project.settings.bit_depth == BitDepth::Bpc8 { 8 } else { 12 };
+            let mode = match om.alpha_mode {
+                effectcraft_project::render_queue::AlphaMode::Straight => "straight",
+                effectcraft_project::render_queue::AlphaMode::Premultiplied => "premultiplied",
+            };
+            label.push_str(&format!(", {bits}-bit coverage before coding, {mode}"));
+        }
+        label.push_str(&format!(", {checked} sample headers checked"));
+        if packed + retried > 0 {
+            let device = self.job.accel.map_or_else(String::new, |a| a.name());
+            label.push_str(&format!(", deep GPU packing ({device}): {packed} pictures accepted, {retried} float retries"));
+        }
+        label
     }
 }
 
@@ -61,4 +161,129 @@ fn verify(data: &[u8], size: (u32, u32), om: &OutputModule) -> Result<()> {
         return Err(ExportError::Encode("ProRes sample size, dimensions, chroma or alpha disagree with the output module".into()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use effectcraft_project::render_queue::{AlphaMode, ProResProfile, RenderSettings};
+    use effectcraft_project::{ItemId, ItemKind, Project};
+    use effectcraft_raster::Image;
+    use effectcraft_render::{Accelerator, Backend, NoFootage, Renderer, passes::block_on};
+    use effectcraft_time::{FrameRate, Tick};
+
+    use super::*;
+    use crate::Job;
+    use crate::pipeline::Held;
+
+    #[test]
+    fn the_mux_rejects_a_valid_frame_with_the_wrong_grid_or_an_unexpected_alpha_channel() {
+        use craft_video::prores::{Encoder, EncoderConfig, Profile};
+
+        let mut cfg = EncoderConfig::new(Profile::P4444, 16, 16);
+        cfg.encode_alpha = true;
+        let mut frame = Frame::new(16, 16, ChromaFormat::Yuv444, 12, true).unwrap();
+        frame.y.fill(1600);
+        frame.cb.fill(2048);
+        frame.cr.fill(2048);
+        frame.alpha.as_mut().unwrap().fill(1001);
+        let packet = Encoder::with_config(cfg).encode(&frame).unwrap();
+        let mut om = OutputModule::for_format(OutputFormat::ProRes);
+        om.prores_profile = ProResProfile::Hq;
+        om.channels = Channels::Rgba;
+        // Promotion to 4444 is part of the output contract.
+        verify(&packet, (16, 16), &om).unwrap();
+        assert!(verify(&packet, (16, 15), &om).is_err());
+        om.channels = Channels::Rgb;
+        om.prores_profile = ProResProfile::P4444;
+        assert!(verify(&packet, (16, 16), &om).is_err());
+
+        let mut cfg = EncoderConfig::new(Profile::P4444, 16, 16);
+        cfg.encode_alpha = false;
+        frame.alpha = None;
+        let packet = Encoder::with_config(cfg).encode(&frame).unwrap();
+        verify(&packet, (16, 16), &om).unwrap();
+        om.prores_profile = ProResProfile::Hq;
+        assert!(verify(&packet, (16, 16), &om).is_err());
+    }
+
+    #[test]
+    fn only_damaged_master_pictures_retry_and_the_retry_preserves_sub_ten_bit_steps() {
+        struct Device;
+
+        impl Accelerator for Device {
+            fn name(&self) -> String {
+                "test master".into()
+            }
+            fn comp_frame(&self, _: &Renderer, _: ItemId, t: Tick) -> Option<Image> {
+                assert!(matches!(FrameRate::FPS_25.frame_at(t), 4 | 5));
+                let mut img = Image::new(17, 7);
+                for (p, v) in img.data.iter_mut().zip([0.5001, 0.5005]) {
+                    *p = [v * v, v * v, v * v, v];
+                }
+                Some(img)
+            }
+            fn comp_frame_master(&self, _: &Renderer, _: ItemId, t: Tick, to: MoviePack, dst: MasterPlanes<'_>) -> Option<()> {
+                assert!(matches!(to, MoviePack::Rgba(AlphaMode::Straight)));
+                assert_eq!(dst.format, MasterFormat::Yuv444p12);
+                let k = FrameRate::FPS_25.frame_at(t) as u16;
+                dst.y.fill(1600);
+                dst.cb.fill(2048);
+                dst.cr.fill(2048);
+                if k != 4 {
+                    dst.alpha.unwrap().fill(k);
+                }
+                if k == 5 {
+                    *dst.cr.last_mut().unwrap() = 0;
+                }
+                Some(())
+            }
+            fn supports_effect(&self, _: &str) -> bool {
+                false
+            }
+            fn effects(&self, _: &[effectcraft_render::FxStep], _: &effectcraft_effects::Buf, _: Option<f32>) -> Option<effectcraft_effects::Buf> {
+                None
+            }
+        }
+
+        let mut project = Project::default();
+        project.settings.gpu_acceleration = true;
+        project.settings.bit_depth = BitDepth::Bpc32;
+        let comp = Comp::new(17, 7, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let id = project.add_item("Comp", effectcraft_color::Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let mut output = OutputModule::for_format(OutputFormat::ProRes);
+        output.channels = Channels::Rgba;
+        output.alpha_mode = AlphaMode::Straight;
+        let gpu = Mutex::new(Some(Backend::Gpu));
+        let job = Job {
+            project: &project,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &output,
+            path: "out.mov",
+            expr: None,
+            footage: &NoFootage,
+            accel: Some(&Device),
+            nested_switches: true,
+            sink: None,
+            options: crate::JobOptions { renderer: Some(&gpu), ..Default::default() },
+        };
+        let cx = Cx::new(&job);
+        let input = Input::ProRes(ChromaFormat::Yuv444);
+        let pictures = block_on(cx.movie_frames(cx.comp().unwrap(), vec![2, 4, 5, 9], &Held::new(), (Channels::Rgba, 17, 7), input));
+        assert_eq!(pictures.len(), 4);
+        for (p, k) in pictures.iter().zip([2, 4, 5, 9]) {
+            let Pixels::ProRes(Ok(frame)) = p.as_ref() else { panic!("expected a deep master") };
+            let a = frame.alpha.as_ref().unwrap();
+            if matches!(k, 4 | 5) {
+                assert!(frame.y[0] < frame.y[1] && a[0] < a[1]);
+            } else {
+                assert_eq!(a[0], k);
+            }
+        }
+        let receipt = cx.master_description();
+        assert!(receipt.contains("12-bit coverage before coding, straight"), "{receipt}");
+        assert!(receipt.contains("2 pictures accepted, 2 float retries"), "{receipt}");
+    }
 }

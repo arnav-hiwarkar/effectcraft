@@ -8,9 +8,10 @@ use effectcraft_project::{ItemId, ItemKind, Layer, LayerSource, Node, PropGroup}
 use effectcraft_raster::Sampling;
 
 use super::{Inner, LayerCache};
+use crate::layers::Coverage;
 use crate::memory::{Accountant, Candidate};
 use crate::reads::ReadLog;
-use crate::{Backend, EvalCtx, Image, Renderer};
+use crate::{Backend, EvalCtx, Renderer};
 
 const MAX_MATTES: usize = 4;
 const MAX_BYTES: usize = 128 << 20;
@@ -35,7 +36,7 @@ pub(super) struct Prepared {
     // Holding a Weak keeps the address unique. Arc::make_mut copies the layer or
     // dissociates this Weak even when no undo snapshot survives the edit.
     layer: Weak<Layer>,
-    image: Arc<Image>,
+    image: Arc<Coverage>,
     cost: Candidate,
 }
 
@@ -69,7 +70,7 @@ impl Inner {
 }
 
 enum Plan {
-    Ready(Arc<Image>),
+    Ready(Arc<Coverage>),
     Prepare(Inputs, Weak<Layer>),
 }
 
@@ -120,14 +121,14 @@ impl Renderer<'_> {
             sampling: self.sampling(layer),
             pipe: self.pipe.key(),
         };
-        let bytes = (size.0 as usize).checked_mul(size.1 as usize)?.checked_mul(size_of::<effectcraft_raster::Px>())?;
         {
             let mut g = cache.inner.lock().ok()?;
             if let Some(m) = g.mattes.iter_mut().find(|m| m.matches(&inputs, layer)) {
                 m.cost.used = crate::memory::tick();
                 return Some(Plan::Ready(m.image.clone()));
             }
-            if !g.room_for_matte(bytes) {
+            // (only what the layer covers is kept: how much is known once it is drawn)
+            if !g.room_for_matte(0) {
                 return None;
             }
         }
@@ -138,7 +139,7 @@ impl Renderer<'_> {
         Some(Plan::Prepare(inputs, Arc::downgrade(owner)))
     }
 
-    pub(crate) fn adjustment_matte(&self, ctx: &EvalCtx, layer: &Layer, size: (u32, u32)) -> Option<Arc<Image>> {
+    pub(crate) fn adjustment_matte(&self, ctx: &EvalCtx, layer: &Layer, size: (u32, u32)) -> Option<Arc<Coverage>> {
         let ordinary = || self.make_adjustment_matte(ctx, layer, size).map(Arc::new);
         let Some(cache) = self.cache else { return ordinary() };
         let (inputs, owner) = match self.matte_plan(cache, ctx, layer, size) {
@@ -161,7 +162,7 @@ impl Renderer<'_> {
         if !reads.is_empty() || !reads.is_complete() || reads.is_unkeyed() || reads.is_partial() || !self.matte_available(cache) {
             return Some(image);
         }
-        let bytes = image.data.capacity().saturating_mul(size_of::<effectcraft_raster::Px>());
+        let bytes = image.image.data.capacity().saturating_mul(size_of::<effectcraft_raster::Px>());
         let cost_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX).max(1);
         {
             let Ok(mut g) = cache.inner.lock() else { return Some(image) };
