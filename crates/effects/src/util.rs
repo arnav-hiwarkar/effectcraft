@@ -582,7 +582,7 @@ pub fn fit_layer(ctx: &crate::EffectCtx, b: &crate::Buf, other: &crate::LayerPix
 
 /// Share the pixel-centre transform with effects that consume a fitted
 /// sample once and need no intermediate RGBA image.
-pub(crate) fn fitted_layer_sampler<'a>(ls: [f64; 2], b: &Buf, other: &'a crate::LayerPixels, stretch: bool) -> impl Fn(usize, usize) -> Px + Sync + 'a {
+pub(crate) fn fitted_layer_sampler<'a>(ls: [f64; 2], b: &Buf, other: &'a crate::LayerPixels, stretch: bool) -> impl Fn(usize, usize) -> Px + Sync + use<'a> {
     let offset = b.offset;
     let os = other.size;
     let (sx, sy) = if stretch && ls[0] > 0.0 && ls[1] > 0.0 { (os[0] / ls[0], os[1] / ls[1]) } else { (1.0, 1.0) };

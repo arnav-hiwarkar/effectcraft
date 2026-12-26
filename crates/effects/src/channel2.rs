@@ -5,10 +5,11 @@
 use effectcraft_color::{BlendMode, blend_pixel, hsl_to_rgb, luminance, rgb_to_hsl};
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
+use effectcraft_raster::Px;
 use rayon::prelude::*;
 
 use crate::channel::spec;
-use crate::util::{layer_or_self, lerp4, premul, unpremul};
+use crate::util::{fitted_layer_sampler, lerp4, map_xy, premul, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, num, p, pct, popup};
 
 fn layer_param(id: &'static str, name: &'static str) -> crate::ParamSpec {
@@ -17,15 +18,25 @@ fn layer_param(id: &'static str, name: &'static str) -> crate::ParamSpec {
 
 const SIZE_DIFF: [&str; 2] = ["Center", "Stretch to Fit"];
 
+/// Like layer_or_self for consumers of just one pixel from the second
+/// image. An unresolved reference uses the input pixel before the write.
+fn combine_pixels(ctx: &EffectCtx, b: &mut Buf, layer: Option<crate::LayerPixels>, stretch: bool, combine: impl Fn(Px, Px) -> Px + Sync) {
+    if let Some(layer) = layer {
+        let sample = fitted_layer_sampler(ctx.layer_size, b, &layer, stretch);
+        map_xy(&mut b.img, |x, y, px| combine(px, sample(x, y)));
+    } else {
+        b.img.data.par_iter_mut().for_each(|px| *px = combine(*px, *px));
+    }
+}
+
 fn blend(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let mode = ctx.params.e("mode");
     let orig = (ctx.params.f("blendWithOriginal") as f32 / 100.0).clamp(0.0, 1.0);
     if orig >= 1.0 {
         return b;
     }
-    let other = layer_or_self(ctx, &b, "blendWithLayer", true, ctx.params.e("ifLayerSizesDiffer") == 1);
-    b.img.data.par_iter_mut().zip(other.data.par_iter()).for_each(|(px, &o)| {
-        let src = *px;
+    let other = ctx.layer_param("blendWithLayer", true);
+    combine_pixels(ctx, &mut b, other, ctx.params.e("ifLayerSizesDiffer") == 1, |src, o| {
         let blended = match mode {
             // Crossfade: the other layer replaces this one.
             0 => o,
@@ -53,7 +64,7 @@ fn blend(ctx: &EffectCtx, mut b: Buf) -> Buf {
             3 => [src[0].min(o[0]), src[1].min(o[1]), src[2].min(o[2]), src[3]],
             _ => [src[0].max(o[0]), src[1].max(o[1]), src[2].max(o[2]), src[3].max(o[3])],
         };
-        *px = lerp4(blended, src, orig);
+        lerp4(blended, src, orig)
     });
     b
 }
@@ -121,12 +132,12 @@ fn calculations(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let sec_inv = ctx.params.b("invertSecondLayer");
     let mode = CALC_MODES[(ctx.params.e("blendingMode") as usize).min(CALC_MODES.len() - 1)];
     let keep_alpha = ctx.params.b("preserveTransparency");
-    let other = if second { Some(layer_or_self(ctx, &b, "secondLayer", true, ctx.params.b("stretchSecondLayerToFit"))) } else { None };
-    b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
+    let other = ctx.layer_param("secondLayer", true);
+    combine_pixels(ctx, &mut b, other, ctx.params.b("stretchSecondLayerToFit"), |px, other| {
         let orig_a = px[3];
-        let mut o = extract(*px, in_ch, in_inv);
-        if let Some(other) = &other {
-            let s = extract(other.data[i], sec_ch, sec_inv).map(|v| v * sec_op);
+        let mut o = extract(px, in_ch, in_inv);
+        if second {
+            let s = extract(other, sec_ch, sec_inv).map(|v| v * sec_op);
             o = blend_pixel(mode, o, s, 0.5);
         }
         if keep_alpha && o[3] > 1e-6 {
@@ -134,7 +145,7 @@ fn calculations(ctx: &EffectCtx, mut b: Buf) -> Buf {
             o = premul(c, orig_a);
         }
         o[3] = o[3].clamp(0.0, 1.0);
-        *px = o;
+        o
     });
     b
 }
@@ -186,7 +197,7 @@ fn cc_composite(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let m = ctx.params.e("compositeOriginal");
     let rgb_only = ctx.params.b("rgbOnly");
     let mode = cc_composite_mode(m);
-    let composite = |result: effectcraft_raster::Px, original: effectcraft_raster::Px| {
+    let composite = |result: Px, original: Px| {
         let orig = original.map(|v| v * op);
         let mut o = if m == 1 { blend_pixel(BlendMode::Normal, orig, result, 0.5) } else { blend_pixel(mode, result, orig, 0.5) };
         o[3] = o[3].clamp(0.0, 1.0);
@@ -198,13 +209,12 @@ fn cc_composite(ctx: &EffectCtx, mut b: Buf) -> Buf {
     };
     if let Some(layer) = ctx.layer_param("topLayer", true) {
         // A chosen layer replaces the original and uses its own stretch mapping.
-        let top = crate::util::fit_layer(ctx, &b, &layer, true);
-        b.img.data.par_iter_mut().zip(top.data.par_iter()).for_each(|(px, &src)| *px = composite(*px, src));
+        combine_pixels(ctx, &mut b, Some(layer), true, composite);
     } else if let Some(original) = ctx.env.host.and_then(|h| h.original()) {
         // The host holds the immutable pre-stack pixels. Consume each bilinear
         // sample here instead of writing and rereading a second fitted image.
         let sample = crate::util::buffer_sampler(original, b.offset, b.scale);
-        crate::util::map_xy(&mut b.img, |x, y, px| composite(px, sample(x, y)));
+        map_xy(&mut b.img, |x, y, px| composite(px, sample(x, y)));
     } else {
         b.img.data.par_iter_mut().for_each(|px| *px = composite(*px, *px));
     }
@@ -271,9 +281,8 @@ fn compound_arithmetic(ctx: &EffectCtx, mut b: Buf) -> Buf {
     if orig >= 1.0 {
         return b;
     }
-    let other = layer_or_self(ctx, &b, "secondSource", true, ctx.params.b("stretchSecondSourceToFit"));
-    b.img.data.par_iter_mut().zip(other.data.par_iter()).for_each(|(px, &o)| {
-        let src = *px;
+    let other = ctx.layer_param("secondSource", true);
+    combine_pixels(ctx, &mut b, other, ctx.params.b("stretchSecondSourceToFit"), |src, o| {
         let (c, a) = unpremul(src);
         let (oc, oa) = unpremul(o);
         let mut rc = c;
@@ -287,7 +296,7 @@ fn compound_arithmetic(ctx: &EffectCtx, mut b: Buf) -> Buf {
             ra = overflow(op, arith(op, a, oa), how);
         }
         let res = premul(rc, ra);
-        *px = lerp4(res, src, orig);
+        lerp4(res, src, orig)
     });
     b
 }
@@ -401,6 +410,43 @@ pub(crate) mod tests {
             run_fx("ec.channel.blend", &[("blendWithLayer", Value::Layer(Some(7))), ("blendWithOriginal", num(50.0))], img.clone(), 0.0, env)
         });
         assert_eq!(out.img.data, again.img.data);
+    }
+
+    #[test]
+    fn blend_samples_the_same_shifted_and_stretched_pixels_as_a_materialized_layer() {
+        let host = FakeHost(sample());
+        let spec = crate::find("ec.channel.blend").unwrap();
+        let mut params = crate::Params { values: spec.params.iter().map(|p| (p.id.to_string(), p.default.clone())).collect() };
+        params.values.insert("blendWithLayer".into(), Value::Layer(Some(7)));
+        params.values.insert("blendWithOriginal".into(), num(25.0));
+        let input = Buf { img: Image::filled(13, 9, [0.3, 0.15, 0.07, 0.42]), offset: [-1.25, 1.5], scale: 0.75 };
+        for stretch in [false, true] {
+            params.values.insert("ifLayerSizesDiffer".into(), Value::Enum(u32::from(stretch)));
+            let ctx = EffectCtx {
+                params: &params,
+                time: 0.0,
+                layer_size: [13.0, 9.0],
+                seed: 0,
+                adjustment: false,
+                env: EffectEnv { host: Some(&host), ..Default::default() },
+            };
+            let fitted = crate::util::layer_or_self(&ctx, &input, "blendWithLayer", true, stretch);
+            let expected: Vec<_> = fitted.data.iter().zip(&input.img.data).map(|(&o, &src)| lerp4(o, src, 0.25)).collect();
+            let got = blend(&ctx, input.clone());
+            assert_eq!(got.img.data, expected);
+        }
+    }
+
+    #[test]
+    fn calculations_uses_self_only_for_a_selected_missing_layer() {
+        let img = sample();
+        let run = |layer| {
+            let values = [("secondLayer", Value::Layer(layer)), ("invertSecondLayer", Value::Bool(true))];
+            with_host(img.clone(), |env| run_fx("ec.channel.calculations", &values, img.clone(), 0.0, env).img)
+        };
+        let missing = run(Some(999));
+        assert_eq!(missing.data, run(Some(7)).data);
+        assert_ne!(missing.data, run(None).data);
     }
 
     #[test]
