@@ -148,10 +148,10 @@ index 0000000000..8cd103d5a6
 +}
 diff --git a/crates/video/examples/still_lab.rs b/crates/video/examples/still_lab.rs
 new file mode 100644
-index 0000000000..ba5aa1aab8
+index 0000000000..ff05f109e5
 --- /dev/null
 +++ b/crates/video/examples/still_lab.rs
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,138 @@
 +//! Lab only: CODEC IN.yuv W H FRAMES RATE [OUT]: time of each picture by how much of its source
 +//! changed, size, and for HEVC the PSNR and a digest of the reconstruction.
 +use craft_video::{av1, h264, hevc, vp9};
@@ -257,6 +257,12 @@ index 0000000000..ba5aa1aab8
 +        size[k] += out.len() - from;
 +        frames += 1;
 +        std::mem::swap(&mut now, &mut before);
++    }
++    if let Some(e) = &mut h264_enc {
++        // (with pictures coded out of order a picture's time is in part that of the ones before it)
++        let t = std::time::Instant::now();
++        out.extend(e.flush().into_iter().flat_map(|p| p.data));
++        println!("flush {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
 +    }
 +    let psnr = |s: f64, px: usize| 10.0 * (255.0f64.powi(2) * (px * frames) as f64 / s.max(1e-9)).log10();
 +    let lab = std::env::var("LAB").unwrap_or_default();
@@ -4887,7 +4893,7 @@ index bd98d339c1..004bfd377c 100644
 +    }
 +}
 diff --git a/crates/video/src/hevc/encode/mod.rs b/crates/video/src/hevc/encode/mod.rs
-index bdbc9cdb50..5479c903ac 100644
+index bdbc9cdb50..9fbce2a4f6 100644
 --- a/crates/video/src/hevc/encode/mod.rs
 +++ b/crates/video/src/hevc/encode/mod.rs
 @@ -3,7 +3,7 @@
@@ -5006,7 +5012,7 @@ index bdbc9cdb50..5479c903ac 100644
      }
  
      /// Copy the input into coded-size planes, replicating the right / bottom edges.
-@@ -370,9 +424,21 @@ impl Encoder {
+@@ -370,9 +424,24 @@ impl Encoder {
          let (w, h) = (self.seq.coded_width as usize, self.seq.coded_height as usize);
          let bd = self.seq.bit_depth;
          let kind = if idr { SliceKind::I } else { SliceKind::P };
@@ -5015,7 +5021,10 @@ index bdbc9cdb50..5479c903ac 100644
 -        let mut fc = FrameCoder::new(frame::FrameConfig { bit_depth: bd, width: w, height: h, kind, slice_qp: qp }, &src, refp, me.as_ref());
 +        let still = refp.map_or(Vec::new(), |refp| self.rest.still(&src, refp, w, qp));
 +        // (as when nothing moves)
-+        let all = !idr && !lab('B') && still.iter().all(|&still| still);
++        if lab('P') {
++            eprintln!("P rest {}/{}", still.iter().filter(|&&s| s).count(), still.len());
++        }
++        let all = !idr && !lab('B') && !still.is_empty() && still.iter().all(|&still| still);
 +        let me = if all { None } else { refp.map(|r| me::MeRef::new(&r[0], w, h, bd)) };
 +        let before = (!idr).then_some(&self.blk[..]);
 +        let mut fc =
@@ -5030,7 +5039,7 @@ index bdbc9cdb50..5479c903ac 100644
  
          // slice_segment_header() (7.3.6.1)
          let mut bw = BitWriter::new();
-@@ -389,31 +455,35 @@ impl Encoder {
+@@ -389,31 +458,35 @@ impl Encoder {
              bw.write_ue(5 - MAX_MERGE_CAND as u32); // five_minus_max_num_merge_cand
          }
          bw.write_se(qp - 26); // slice_qp_delta (init_qp = 26)
@@ -5098,10 +5107,10 @@ index cfd490f2d3..a393cd8de8 100644
      w.write_bits(0, 1); // deblocking_filter_override_enabled_flag
 diff --git a/crates/video/src/hevc/encode/rest.rs b/crates/video/src/hevc/encode/rest.rs
 new file mode 100644
-index 0000000000..0cffc85c21
+index 0000000000..1e93641ff4
 --- /dev/null
 +++ b/crates/video/src/hevc/encode/rest.rs
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,90 @@
 +//! Which CTUs of a picture can be left as the picture before has them, without looking for a better
 +//! coding: their source hasn't changed since a full search found that skipping them, without motion,
 +//! was the best that the quantiser of the time, or a finer one now not in use, could do.
@@ -5159,10 +5168,17 @@ index 0000000000..0cffc85c21
 +    /// The CTUs of a picture with source `src` that can stay as in the picture before, `before`.
 +    pub fn still(&self, src: &Planes, before: &Planes, w: usize, qp: i32) -> Vec<bool> {
 +        let cols = w.div_ceil(1 << LOG2_CTB);
++        let Some(source) = &self.source else { return Vec::new() };
++        let same = each(src, w, |c, r| same(source, src, w, c, r));
++        let rows = same.len() / cols;
 +        each(src, w, |c, r| {
-+            let (Some(source), Some(Some(found))) = (&self.source, self.found.get(r * cols + c)) else { return false };
++            let Some(Some(found)) = self.found.get(r * cols + c) else { return false };
++            // (what moves next to it may offer it a better motion, so that its search is of use)
++            let reach = if crate::hevc::encode::lab('N') { 1 } else { 0 };
++            let mut around = (r.saturating_sub(reach)..(r + reach + 1).min(rows))
++                .flat_map(|r| &same[r * cols..][c.saturating_sub(reach)..(c + reach + 1).min(cols)]);
 +            // (the deblocking of what moves next to it may have changed its edges since)
-+            qp >= found.qp && same(source, src, w, c, r) && dist(before, src, w, c, r) <= found.dist + found.dist / 16
++            qp >= found.qp && around.all(|&same| same) && dist(before, src, w, c, r) <= found.dist + found.dist / 16
 +        })
 +    }
 +
@@ -7504,10 +7520,10 @@ index 20996d60b5..8b23016763 100644
      fn forward_transforms_invert_the_decoder() {
          for ty in 0..4u8 {
 diff --git a/crates/video/tests/it/hevc/main.rs b/crates/video/tests/it/hevc/main.rs
-index 499b989865..6834c6370f 100644
+index 499b989865..b252634279 100644
 --- a/crates/video/tests/it/hevc/main.rs
 +++ b/crates/video/tests/it/hevc/main.rs
-@@ -2,7 +2,115 @@
+@@ -2,7 +2,149 @@
  
  use std::process::Command;
  
@@ -7553,6 +7569,20 @@ index 499b989865..6834c6370f 100644
 +    (stream, shown)
 +}
 +
++/// ffmpeg decodes `stream`, pictures of `w` x `h`, to `shown` without a complaint.
++fn assert_decodes(ffmpeg: &std::path::Path, (w, h): (usize, usize), stream: &[u8], shown: &[u8]) {
++    static FILES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++    let file = FILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    let path = craft_media_testkit::fixture_subdir("hevc").join(format!("rows-{}-{file}-{w}x{h}.hevc", std::process::id()));
++    std::fs::write(&path, stream).unwrap();
++    let mut decode = Command::new(ffmpeg);
++    decode.args(["-v", "error", "-xerror", "-threads", "4", "-thread_type", "slice", "-i"]).arg(&path);
++    let out = decode.args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-"]).output().unwrap();
++    let _ = std::fs::remove_file(&path);
++    assert!(out.status.success() && out.stderr.is_empty(), "{w}x{h}: {}", String::from_utf8_lossy(&out.stderr));
++    assert!(out.stdout == shown, "{w}x{h} decodes to something else");
++}
++
 +/// ffmpeg finds the rows of CTUs by the slice header's entry points, and decodes what the encoder
 +/// holds. The sizes are one, two and more CTUs wide, whole and in part, and one row high.
 +#[test]
@@ -7561,14 +7591,7 @@ index 499b989865..6834c6370f 100644
 +    for (w, h) in [(64usize, 200usize), (128, 136), (72, 192), (330, 270), (200, 48)] {
 +        let frames: Vec<_> = (0..3).map(|t| picture(w, h, t)).collect();
 +        let (stream, shown) = encode(w, h, &frames);
-+        let path = craft_media_testkit::fixture_subdir("hevc").join(format!("rows-{}-{w}x{h}.hevc", std::process::id()));
-+        std::fs::write(&path, stream).unwrap();
-+        let mut decode = Command::new(&ffmpeg);
-+        decode.args(["-v", "error", "-xerror", "-threads", "4", "-thread_type", "slice", "-i"]).arg(&path);
-+        let out = decode.args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-"]).output().unwrap();
-+        let _ = std::fs::remove_file(&path);
-+        assert!(out.status.success() && out.stderr.is_empty(), "{w}x{h}: {}", String::from_utf8_lossy(&out.stderr));
-+        assert!(out.stdout == shown, "{w}x{h} decodes to something else");
++        assert_decodes(&ffmpeg, (w, h), &stream, &shown);
 +    }
 +}
 +
@@ -7621,10 +7644,37 @@ index 499b989865..6834c6370f 100644
 +    let (after, alone) = last_after_and_alone(w, h, &[still, moved]);
 +    assert!(after * 20 < alone, "{after} bytes, {alone} alone");
 +}
++
++/// Pictures that stay as they are, in whole and in part, decode to what the encoder holds; what
++/// is new in one, however small, is shown at once and stays.
++#[test]
++fn what_rests_decodes_as_reconstructed() {
++    let Some(ffmpeg) = craft_media_testkit::ffmpeg() else { return };
++    for (w, h) in [(64usize, 200usize), (128, 136), (72, 192), (330, 270), (200, 48)] {
++        let still = picture(w, h, 0);
++        let with = |x0: usize, y0: usize, n: usize, v: u16| {
++            let mut p = still.clone();
++            (y0..y0 + n).for_each(|y| p[y * w + x0..y * w + x0 + n].fill(v));
++            p
++        };
++        let dot = with(41, 21, 5, 250);
++        let mut frames = vec![still.clone(); 4];
++        frames.extend([dot.clone(), dot.clone(), dot.clone()]);
++        // (something moves for a while beside what rests)
++        frames.extend((0..12).map(|t| with(2 * t, 30, 16, 20)));
++        frames.extend([still.clone(), still.clone(), still.clone(), picture(w, h, 1), picture(w, h, 1), picture(w, h, 1)]);
++        let (stream, shown) = encode(w, h, &frames);
++        assert_decodes(&ffmpeg, (w, h), &stream, &shown);
++        for (t, (frame, shown)) in frames.iter().zip(shown.chunks(w * h * 3 / 2)).enumerate() {
++            let off = frame.iter().zip(shown).map(|(&a, &b)| a.abs_diff(b as u16)).max();
++            assert!(off < Some(60), "{w}x{h}, picture {t} is off by {off:?}");
++        }
++    }
++}
  
  /// The VUI carries the configured colour description, and BT.709 when none is set.
  #[test]
-@@ -16,20 +124,9 @@ fn colour_description_reaches_the_vui() {
+@@ -16,20 +158,9 @@ fn colour_description_reaches_the_vui() {
              (cfg.colour_primaries, cfg.transfer_characteristics, cfg.matrix_coeffs) = (p, t, m);
          }
          let mut enc = Encoder::new(cfg).unwrap();
