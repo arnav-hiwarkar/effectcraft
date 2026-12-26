@@ -23,6 +23,10 @@ difference clone once, apply that conversion and write the remaining tiles.
 Only a complete match returns the same Arc. Retain the new packed bytes for
 the next comparison even when sharing the output.
 
+With `RUST_LOG=effectcraft_export=debug`, `prior420 result=equal_planes`
+identifies a copy avoided after sparse conversion. Those dirty pixels still
+count toward `converted_px`. Plain edge matches do not count as these hits.
+
 Preserve the 8 MiB packed history limit, 32 dirty tiles, quarter-band limit
 and ordinary dense fallback. No extra picture history. A changed first tile
 pays comparison overhead. A late difference can waste nearly all comparisons.

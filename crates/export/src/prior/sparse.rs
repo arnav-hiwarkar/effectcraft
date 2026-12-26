@@ -1,6 +1,8 @@
 //! Stationary, aligned interior of two admitted patches. Decide the entire
 //! conversion set before cloning anything so every miss can use the dense path.
 
+use std::borrow::Cow;
+
 use effectcraft_raster::yuv::{Codes420, Frame420, Planes, Yuv420, rgba_to_yuv420_pair};
 use effectcraft_render::color::PxRect;
 
@@ -75,12 +77,13 @@ impl Plan {
         }
         // The edge scan already handled a wholly identical stationary patch.
         // Comparing the patches is a sunk cost. Dense conversion visits the whole
-        // band. Sparse conversion packs then converts each dirty pixel and pays
-        // a small dispatch allowance per rectangle. Both clone the same picture.
+        // band. Charge for packing, conversion, comparison and dispatch.
+        // Budget one packed tile plus its planes at the widest sample depth.
+        // Assume a clone for both paths until all converted samples match.
         let dense = Price { work: area(band), scratch_bytes: u64::MAX, output_bits: 0, distortion: 0 };
         let sparse = Price {
-            work: dirty_px * 2 + dirty.len() as u64 * 64,
-            scratch_bytes: u64::from(WIDTH * HEIGHT * 4),
+            work: dirty_px * 3 + dirty.len() as u64 * 64,
+            scratch_bytes: u64::from(WIDTH * HEIGHT * 7),
             ..dense
         };
         let patch = (!dirty.is_empty()).then_some(Self { dirty, dirty_px });
@@ -90,8 +93,10 @@ impl Plan {
         ])?
     }
 
-    pub(super) fn apply(&self, to: Yuv420, old: &Frame420, rgba: &[u8], band: PxRect, w: u32) -> Option<Frame420> {
-        let mut out = old.clone();
+    /// All clean cells are already in place. Until the first differing code,
+    /// the original picture also contains every dirty cell processed so far.
+    pub(super) fn apply<'a>(&self, to: Yuv420, old: &'a Frame420, rgba: &[u8], band: PxRect, w: u32) -> Option<Cow<'a, Frame420>> {
+        let mut out = Cow::Borrowed(old);
         let mut scratch = [0; (WIDTH * HEIGHT * 4) as usize];
         for &t in &self.dirty {
             let (width, height) = ((t.x1 - t.x0) as usize, (t.y1 - t.y0) as usize);
@@ -100,25 +105,67 @@ impl Plan {
                 dst.copy_from_slice(src);
             }
             // Keep the direct Eight kernel and its raster-order chroma sum.
-            if let (Codes420::Eight, Frame420::Bits8(dst)) = (to.codes, &mut out) {
-                let cw = w.div_ceil(2) as usize;
-                let w = w as usize;
-                for (i, pair) in packed.chunks_exact(width * 8).enumerate() {
-                    let y = (t.y0 as usize + 2 * i) * w + t.x0 as usize;
-                    let c = ((t.y0 / 2) as usize + i) * cw + (t.x0 / 2) as usize;
-                    rgba_to_yuv420_pair(pair, &mut dst.y[y..], w, &mut dst.u[c..], &mut dst.v[c..]);
-                }
+            if to.codes == Codes420::Eight {
+                apply_eight(&mut out, packed, t, w)?;
             } else {
                 // Mean chroma and ten-bit rounding belong to the current converter.
-                match (&mut out, to.convert(packed, width, height)) {
-                    (Frame420::Bits8(dst), Frame420::Bits8(src)) => place(dst, &src, t, w),
-                    (Frame420::Bits10(dst), Frame420::Bits10(src)) => place(dst, &src, t, w),
+                let tile = to.convert(packed, width, height);
+                match (&out, &tile) {
+                    (Cow::Borrowed(Frame420::Bits8(prev)), Frame420::Bits8(src)) if equal(prev, src, t, w) => continue,
+                    (Cow::Borrowed(Frame420::Bits10(prev)), Frame420::Bits10(src)) if equal(prev, src, t, w) => continue,
+                    _ => {}
+                }
+                match (out.to_mut(), &tile) {
+                    (Frame420::Bits8(dst), Frame420::Bits8(src)) => place(dst, src, t, w),
+                    (Frame420::Bits10(dst), Frame420::Bits10(src)) => place(dst, src, t, w),
                     _ => return None,
                 }
             }
         }
         Some(out)
     }
+}
+
+/// Stage just one row pair while testing equality. After the first miss the
+/// same kernel can write directly into the private copy, even within a tile.
+fn apply_eight(out: &mut Cow<'_, Frame420>, packed: &[u8], t: PxRect, w: u32) -> Option<()> {
+    let (stride, cw) = (w as usize, w.div_ceil(2) as usize);
+    let width = (t.x1 - t.x0) as usize;
+    let mut luma = [0; 2 * WIDTH as usize];
+    let mut u = [0; WIDTH as usize / 2];
+    let mut v = [0; WIDTH as usize / 2];
+    for (i, pair) in packed.chunks_exact(width * 8).enumerate() {
+        let y = (t.y0 as usize + 2 * i) * stride + t.x0 as usize;
+        let c = ((t.y0 / 2) as usize + i) * cw + (t.x0 / 2) as usize;
+        if let Cow::Owned(Frame420::Bits8(dst)) = out {
+            rgba_to_yuv420_pair(pair, &mut dst.y[y..], stride, &mut dst.u[c..], &mut dst.v[c..]);
+            continue;
+        }
+        let Frame420::Bits8(prev) = out.as_ref() else { return None };
+        rgba_to_yuv420_pair(pair, &mut luma, width, &mut u, &mut v);
+        let (top, bottom) = luma[..2 * width].split_at(width);
+        let (cb, cr) = (&u[..width / 2], &v[..width / 2]);
+        if top == &prev.y[y..y + width] && bottom == &prev.y[y + stride..][..width] && cb == &prev.u[c..][..width / 2] && cr == &prev.v[c..][..width / 2] {
+            continue;
+        }
+        let Frame420::Bits8(dst) = out.to_mut() else { return None };
+        dst.y[y..y + width].copy_from_slice(top);
+        dst.y[y + stride..][..width].copy_from_slice(bottom);
+        dst.u[c..][..width / 2].copy_from_slice(cb);
+        dst.v[c..][..width / 2].copy_from_slice(cr);
+    }
+    Some(())
+}
+
+fn equal<T: Eq>(prev: &Planes<T>, src: &Planes<T>, t: PxRect, w: u32) -> bool {
+    let same = |canvas: &[T], tile: &[T], scale: u32| {
+        let stride = w.div_ceil(scale) as usize;
+        let x = (t.x0 / scale) as usize;
+        let width = ((t.x1 - t.x0) / scale) as usize;
+        let rows = &canvas[(t.y0 / scale) as usize * stride..(t.y1 / scale) as usize * stride];
+        rows.chunks_exact(stride).map(|row| &row[x..x + width]).eq(tile.chunks_exact(width))
+    };
+    same(&prev.y, &src.y, 1) && same(&prev.u, &src.u, 2) && same(&prev.v, &src.v, 2)
 }
 
 fn place<T: Copy>(dst: &mut Planes<T>, src: &Planes<T>, t: PxRect, w: u32) {

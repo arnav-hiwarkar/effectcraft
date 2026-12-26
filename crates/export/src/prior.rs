@@ -1,8 +1,9 @@
-//! Damage origins suggest a translation. Only equal, complete RGBA cells
-//! from the immediately preceding partial draw can authorize reuse of Y/U/V.
+//! Damage origins suggest a translation. Reuse requires equal complete RGBA
+//! cells or an exact conversion match at the same position in the last picture.
 
 mod sparse;
 
+use std::borrow::Cow;
 use std::sync::{Arc, Weak};
 
 use effectcraft_raster::yuv::{Codes420, Frame420, Planes};
@@ -112,7 +113,10 @@ impl Probe {
         let out = if rows == 0 && !moved {
             Arc::clone(picture)
         } else if let Some(plan) = tiles {
-            Arc::new(Pixels::Yuv420(*to, plan.apply(*to, frame, band, middle, w)?))
+            match plan.apply(*to, frame, band, middle, w)? {
+                Cow::Borrowed(_) => Arc::clone(picture),
+                Cow::Owned(next) => Arc::new(Pixels::Yuv420(*to, next)),
+            }
         } else {
             // Misses and residual bands both go through the ordinary patcher,
             // including direct placement into the cloned picture for Eight.
@@ -141,7 +145,11 @@ impl Probe {
         let tile_px = band_px - converted;
         let reused = u64::from(width) * u64::from(height - rows) + tile_px;
         let (still, translated) = if moved { (0, reused) } else { (reused, 0) };
-        let result = edges.as_ref().err().copied().unwrap_or("verified");
+        let result = if tiles.is_some() && Arc::ptr_eq(picture, &out) {
+            "equal_planes"
+        } else {
+            edges.as_ref().err().copied().unwrap_or("verified")
+        };
         log::debug!(target: "effectcraft_export",
             "prior420 rect={rect:?} result={result} still_px={still} translated_px={translated} converted_px={converted} retained={retain} tile_px={tile_px}");
         Some(out)
@@ -174,6 +182,46 @@ mod tests {
     use effectcraft_raster::yuv::{Codes420, Yuv420};
 
     use super::*;
+
+    #[test]
+    fn sparse_sharing_requires_every_converted_sample_to_match() {
+        // A nonzero origin, odd canvas stride and a final tile of just one chroma cell.
+        let size = (261, 69);
+        let rect = PxRect { x0: 2, y0: 2, x1: 260, y1: 68 };
+        let part = vec![128; 258 * 66 * 4];
+        let end = part.len();
+        for codes in [Codes420::Eight, Codes420::EightMean, Codes420::Ten] {
+            let to = Yuv420::from(codes);
+            let blank = Arc::new(Pixels::Yuv420(to, to.convert(&vec![0; 261 * 69 * 4], 261, 69)));
+            let mut probe = Probe { mode: Some(Mode::Sparse), previous: None };
+            let first = blank.patch_frame(part.clone(), rect, size, 1, &mut probe).unwrap();
+            let mut alpha = part.clone();
+            alpha[3] ^= 1;
+            alpha[end - 1] ^= 1;
+            let shared = first.patch_frame(alpha, rect, size, 2, &mut probe).unwrap();
+            assert!(Arc::ptr_eq(&first, &shared));
+
+            // Keep both corners dirty. Relative to grey, the first RGB edit
+            // changes only V and the second changes only a low ten-bit Y bit.
+            let mut last = shared;
+            for (k, rgb) in [(3, [135, 126, 128]), (4, [129, 128, 129]), (5, [128; 3]), (6, [0, 0, 255])] {
+                let mut bytes = part.clone();
+                bytes[3] ^= k as u8;
+                if k == 6 {
+                    // Clone on the first pair, then write the remaining rows and far tile.
+                    bytes[0] = 255;
+                    bytes[2 * 258 * 4 + 1] = 0;
+                }
+                bytes[end - 4..end - 1].copy_from_slice(&rgb);
+                let expected = first.patched(&bytes, rect, size.0).unwrap();
+                let out = last.patch_frame(bytes, rect, size, k, &mut probe).unwrap();
+                let (Pixels::Yuv420(_, expected), Pixels::Yuv420(_, actual)) = (&expected, out.as_ref()) else { panic!("missing planes") };
+                assert_eq!(actual, expected, "{codes:?} frame {k}");
+                assert_eq!(Arc::ptr_eq(&last, &out), k == 5 && codes != Codes420::Ten);
+                last = out;
+            }
+        }
+    }
 
     #[test]
     fn patch_reuse_is_bound_to_the_previous_output_and_frame() {
