@@ -66,7 +66,8 @@ impl YuvPipe {
             })
             .as_ref()?;
         let path = if alpha { super::Path::Vp9Alpha } else { super::Path::Rgba };
-        Some(MovieKernel { path, pipe, layout, params, size, active, loads, input_size: (w, h), patch_codes: None })
+        let patch = if alpha { super::damage::Footprint::Vp9Alpha } else { super::damage::Footprint::Rgba };
+        Some(MovieKernel { path, pipe, layout, params, size, active, loads, input_size: (w, h), patch: Some(patch) })
     }
 }
 
