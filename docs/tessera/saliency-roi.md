@@ -35,8 +35,10 @@ state. A refusal produces no map. An all-zero map requests no protection.
   Keep a request only when Y, Cb or Cr spans at least 12 eight-bit code
   steps within the cell plus one sample on each side. Scale the threshold
   for low-aligned ten-bit planes. Contrast can belong to another layer.
-* Offer up to twenty horizontal runs, text first, without bridging neutral
-  blocks. The search adapter converts either negative value to the existing
+* Offer up to twenty rectangles, text first. Extend a horizontal run
+  vertically only when the very next row has the same span and priority.
+  Existing rectangles can grow at capacity, including into a clipped bottom
+  row. A neutral cell, a split or a priority change breaks the run. The search adapter converts either negative value to the existing
   −1 protection constraint and suggests zero motion. A proposal is useful
   only when the live predictor agrees. The oracle still checks lane adjacency,
   display index, size and key interval. IDRs, replay gaps and changed chroma

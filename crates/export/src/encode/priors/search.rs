@@ -122,6 +122,8 @@ pub(super) fn protect(plan: &crate::cert::saliency::Plan<'_>, pixels: &super::Pi
     }
 }
 
+const MAX_REGIONS: usize = 20;
+
 fn runs(out: &mut Vec<Region>, key: crate::jnd::FrameKey, deltas: &[i8]) {
     use crate::jnd::BLOCK;
     let Ok((cols, rows)) = key.grid() else { return };
@@ -130,13 +132,17 @@ fn runs(out: &mut Vec<Region>, key: crate::jnd::FrameKey, deltas: &[i8]) {
     }
     // Text gets first use of the limited slots. Never bridge a neutral cell.
     for priority in [-2, -1] {
+        // Both priorities become -1 at the codec boundary. Keep their
+        // partitions separate while deciding which slots to extend.
+        let first = out.len();
         for (row, line) in deltas.chunks_exact(cols as usize).enumerate() {
             let y0 = row as u32 * BLOCK;
+            // At capacity only runs ending on the preceding row can grow.
+            if out.len() >= MAX_REGIONS && !out[first..].iter().any(|&([_, _, _, b], _, _)| b == y0 as usize) {
+                return;
+            }
             let mut start = 0;
             while start < line.len() {
-                if out.len() >= 20 {
-                    return;
-                }
                 if line[start] != priority {
                     start += 1;
                     continue;
@@ -146,7 +152,13 @@ fn runs(out: &mut Vec<Region>, key: crate::jnd::FrameKey, deltas: &[i8]) {
                     end += 1;
                 }
                 let rect = PxRect { x0: start as u32 * BLOCK, y0, x1: (end as u32 * BLOCK).min(key.width), y1: (y0 + BLOCK).min(key.height) };
-                push(out, rect, [0, 0], -1);
+                if let Some((bounds, _, _)) =
+                    out[first..].iter_mut().find(|([l, _, r, b], _, _)| *l == rect.x0 as usize && *r == rect.x1 as usize && *b == y0 as usize)
+                {
+                    bounds[3] = rect.y1 as usize;
+                } else if out.len() < MAX_REGIONS {
+                    push(out, rect, [0, 0], -1);
+                }
                 start = end;
             }
         }
@@ -234,6 +246,52 @@ mod tests {
         assert!(out.iter().any(|&([l, t, r, _], _, q)| t == edge && l == 0 && r == 32 && q < 0));
         assert!(out.iter().any(|&([l, t, r, _], _, q)| t == edge && l == 48 && r == 72 && q < 0));
         assert!(out.iter().all(|&([l, t, r, _], mv, _)| mv == [0, 0] && (t != edge || l >= 48 || r <= 32)));
+    }
+
+    #[test]
+    fn saturated_title_slots_grow_to_the_clipped_bottom_without_crossing_a_gap() {
+        let key = crate::jnd::FrameKey { index: 1, width: 640, height: 2162 };
+        let (cols, rows) = key.grid().unwrap();
+        let mut cells = vec![0; (cols * rows) as usize];
+        for line in cells.chunks_exact_mut(cols as usize) {
+            for cell in line.iter_mut().step_by(2) {
+                *cell = -2;
+            }
+        }
+        // One vertical stroke ends early. A different priority, then a
+        // reappearance, must not reconnect it or steal another stroke's slot.
+        cells[cols as usize] = -1;
+        let mut out = Vec::new();
+        runs(&mut out, key, &cells);
+        assert_eq!(out.len(), MAX_REGIONS);
+        for (i, &([l, t, r, b], mv, delta)) in out.iter().enumerate() {
+            assert_eq!((l, t, r), (32 * i, 0, 32 * i + 16));
+            assert_eq!(b, if i == 0 { 16 } else { key.height as usize });
+            assert_eq!(mv, [0, 0]);
+            assert!(delta < 0);
+        }
+    }
+
+    #[test]
+    fn coalescing_preserves_the_exact_cell_mask_and_priority_boundaries() {
+        let key = crate::jnd::FrameKey { index: 1, width: 56, height: 56 };
+        let cells = [-2, -2, 0, -1, -2, -2, 0, -1, -1, -1, 0, -1, -1, 0, -1, -1];
+        let mut out = Vec::new();
+        runs(&mut out, key, &cells);
+        let mut covered = [0; 16];
+        for ([l, t, r, b], _, _) in out {
+            assert!(r <= key.width as usize && b <= key.height as usize);
+            let priority = cells[t / 16 * 4 + l / 16];
+            assert!(priority < 0);
+            for y in t / 16..b.div_ceil(16) {
+                for x in l / 16..r.div_ceil(16) {
+                    let i = y * 4 + x;
+                    assert_eq!(covered[i], 0);
+                    covered[i] = priority;
+                }
+            }
+        }
+        assert_eq!(covered, cells);
     }
 
     #[test]
