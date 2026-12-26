@@ -40,6 +40,11 @@ impl<W: Seek, C: Seek> Seek for Broadcast<W, C> {
         // The muxer patches earlier boxes. Only the leader resolves relative
         // positions, so every surviving file receives the same patch offset.
         let offset = self.first.seek(pos)?;
+        // A position query moves no cursor. Avoid turning one query into a
+        // blocking flush of every worker. Finish still fences each stream.
+        if pos == SeekFrom::Current(0) {
+            return Ok(offset);
+        }
         self.replicate(|copy| match copy.seek(SeekFrom::Start(offset))? {
             actual if actual == offset => Ok(()),
             _ => Err(io::Error::other("movie copy seek diverged")),
