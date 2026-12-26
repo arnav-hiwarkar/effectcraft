@@ -1,18 +1,28 @@
 name: Repeat
 on: { push: { branches: ['10wh/bench-repeat'] } }
-permissions: { contents: write }
-concurrency: { group: bench-repeat, cancel-in-progress: true }
+permissions: { contents: read }
 defaults: { run: { shell: 'bash -eo pipefail {0}' } }
 jobs:
   build:
-    strategy: { fail-fast: false, matrix: { include: [{ name: base, ref: 10wh/all-main }, { name: repeat, ref: 10wh/repeat }] } }
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: base
+            ref: a6887eef57bf3ebf9c840338127b05c949f967e0
+          - name: repeat
+            ref: 6e7cde2c5a16e20d035e9a38a937b06132a5eab5
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-        with: { ref: '${{ matrix.ref }}', fetch-depth: 0 }
-      - run: git log -1 --format='%h %s'; sudo apt-get update -q; sudo apt-get install -qy pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libasound2-dev
-      - uses: actions/cache@v4
+        with: { ref: '${{ matrix.ref }}', persist-credentials: false }
+      - run: |
+          test "$(git rev-parse HEAD)" = '${{ matrix.ref }}'
+          sudo apt-get update -q
+          sudo apt-get install -qy pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libasound2-dev
+      - uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
@@ -23,24 +33,60 @@ jobs:
             bench-${{ matrix.name }}-
             bench-
       - run: |
-          mkdir /tmp/lib && cd /tmp/lib && git init -q && git remote add origin https://github.com/storytold/craft-libs
-          git fetch -q --depth 1 origin a754ce614e68eaa6f767c8ede383085666f89264 && git checkout -q FETCH_HEAD
-          git apply "$GITHUB_WORKSPACE/patches/craft-libs-all.patch"
+          rev=a754ce614e68eaa6f767c8ede383085666f89264
+          grep -F "craft-libs?rev=$rev#$rev" Cargo.lock >/dev/null
+          echo '87dacba88e7f07c35005985f0459eb9e84a2dd470bd5890ad49f4f4f7376150c  patches/craft-libs-all.patch' | sha256sum -c -
+          mkdir /tmp/lib
+          git -C /tmp/lib init -q
+          git -C /tmp/lib fetch -q --depth 1 https://github.com/storytold/craft-libs "$rev"
+          git -C /tmp/lib checkout -q FETCH_HEAD
+          git -C /tmp/lib apply "$GITHUB_WORKSPACE/patches/craft-libs-all.patch"
           mkdir -p ~/.cargo && echo 'paths = ["/tmp/lib/crates/video"]' >> ~/.cargo/config.toml
-      - run: cargo build --release -p effectcraft-cli && cp target/release/effectcraft-cli cli-${{ matrix.name }}
+          cargo tree -p effectcraft-cli --locked | grep -F 'craft-video v0.1.0 (/tmp/lib/crates/video)'
+          cargo build --locked --release -p effectcraft-cli
+          cp target/release/effectcraft-cli cli-${{ matrix.name }}
+          sha256sum cli-${{ matrix.name }} Cargo.lock patches/craft-libs-all.patch
       - uses: actions/upload-artifact@v4
-        with: { name: 'cli-${{ matrix.name }}', path: 'cli-${{ matrix.name }}' }
+        with: { name: 'cli-${{ matrix.name }}', path: 'cli-${{ matrix.name }}', retention-days: 2 }
   bench:
     needs: build
-    strategy: { fail-fast: false, matrix: { part: [demo, title, moving] } }
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix: { part: [simple, demo, heavy, large, formats] }
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    env: { BENCH: '${{ github.workspace }}/b', GH_TOKEN: '${{ github.token }}' }
+    timeout-minutes: 100
+    env: { BENCH: '${{ github.workspace }}/b' }
     steps:
       - uses: actions/checkout@v4
+        with: { persist-credentials: false }
       - uses: actions/download-artifact@v4
-        with: { path: b, merge-multiple: true }
-      - run: sudo apt-get update -q && sudo apt-get install -qy ffmpeg libfontconfig1 libasound2t64
-      - run: chmod +x b/cli-*; mkdir -p b/proj b/out; nproc; python3 bench/repeat.py ${{ matrix.part }} 2>&1 | tee results.txt
-      - run: bash bench/publish.sh repeat-${{ matrix.part }} results.txt
+        with: { path: b, pattern: 'cli-*', merge-multiple: true }
+      - run: sudo apt-get update -q && sudo apt-get install -qy ffmpeg libfontconfig1 libasound2t64 time
+      - run: |
+          chmod +x b/cli-*
+          sha256sum b/cli-*
+          nproc
+          python3 bench/repeat.py ${{ matrix.part }}
+      - uses: actions/upload-artifact@v4
         if: always()
+        with:
+          name: rows-${{ matrix.part }}
+          path: results/*.json
+          if-no-files-found: error
+          retention-days: 14
+  summarize:
+    needs: bench
+    if: always() && github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env: { BENCH: '${{ github.workspace }}/b' }
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@v4
+        with: { path: results, pattern: 'rows-*', merge-multiple: true }
+      - run: python3 bench/repeat.py summary | tee summary.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: repeat-summary, path: summary.txt, retention-days: 14 }
