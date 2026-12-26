@@ -98,7 +98,7 @@ mod tests {
     use effectcraft_raster::{Image, Sampling};
     use effectcraft_render::Placement;
 
-    use super::super::plan_warps;
+    use super::super::{Coverage, plan_warps};
     use super::*;
     use crate::{ops, walk};
 
@@ -123,7 +123,7 @@ mod tests {
     #[test]
     fn a_skipped_pose_keeps_its_weight_and_a_mixed_mip_or_sparse_sweep_declines() {
         let mut path = motion(18.0, 4.0, Sampling::Bilinear);
-        let plan = |p: &Placement| plan_warps((257, 143), (93, 59), p, 1.0, false).unwrap();
+        let plan = |p: &Placement| plan_warps((257, 143), (93, 59), p, 1.0, Coverage::Full).unwrap();
         let local = plan(&path);
         assert!(local.plans.len() < path.matrices.len());
         let params = parameters(&local.plans, local.origin, local.size).unwrap();
@@ -135,7 +135,7 @@ mod tests {
         assert!(mixed.plans.iter().any(|p| p.depth != 0));
         assert!(parameters(&mixed.plans, mixed.origin, mixed.size).is_none());
         path.matrices = (0..8).map(|i| Mat3::translate(vec2(f64::from(i * 30), 15.0))).collect();
-        let sparse = plan_warps((257, 143), (15, 11), &path, 1.0, false).unwrap();
+        let sparse = plan_warps((257, 143), (15, 11), &path, 1.0, Coverage::Full).unwrap();
         assert!(parameters(&sparse.plans, sparse.origin, sparse.size).is_none());
     }
 
@@ -144,13 +144,13 @@ mod tests {
         let mut path = motion(0.0, 0.0, Sampling::Bicubic);
         path.matrices = vec![Mat3::IDENTITY; MAX_POSES];
         let size = (3840, 2160);
-        let dense = plan_warps(size, size, &path, 1.0, false).unwrap();
+        let dense = plan_warps(size, size, &path, 1.0, Coverage::Full).unwrap();
         let p = parameters(&dense.plans, dense.origin, dense.size).unwrap();
         assert_eq!(p.u[1][0], u32::MAX - 1);
         for (i, m) in path.matrices.iter_mut().enumerate() {
             *m = Mat3::translate(vec2(i as f64, 0.0));
         }
-        let moving = plan_warps(size, size, &path, 1.0, false).unwrap();
+        let moving = plan_warps(size, size, &path, 1.0, Coverage::Full).unwrap();
         assert!(parameters(&moving.plans, moving.origin, moving.size).is_none());
     }
 
@@ -173,7 +173,7 @@ mod tests {
                 // A non-power-of-two denominator makes replacing repeated
                 // additions by a multiplied weight observable.
                 path.matrices.push(path.matrices[1]);
-                let plan = plan_warps((w, h), (photo.width, photo.height), &path, 1.0, false).unwrap();
+                let plan = plan_warps((w, h), (photo.width, photo.height), &path, 1.0, Coverage::Full).unwrap();
                 let raw = sum(&mut e, &src, &plan.plans, plan.origin, plan.size);
                 assert_eq!(raw.is_some(), available);
                 let dense = ops::accumulate_warps(&mut e, clear.clone(), &src, &path.matrices, sampling);

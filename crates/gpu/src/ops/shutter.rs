@@ -2,11 +2,18 @@
 //! The last blend still visits every pixel, including transparent stencil
 //! misses and canvas pixels needing quantization.
 
-use effectcraft_render::Placement;
+use effectcraft_render::{MAX_ADAPTIVE_SAMPLES, Placement};
 
 use super::{BlendMode, Enc, GpuImage, MatteKind, WarpOptions, WarpPlan, blend_at, blend_full, matte, warp_plan};
 
 mod batch;
+mod tiles;
+
+enum Coverage {
+    Local,
+    Sweep,
+    Full,
+}
 
 struct Shutter {
     origin: [u32; 2],
@@ -15,14 +22,14 @@ struct Shutter {
 }
 
 fn plan(dst: (u32, u32), src: (u32, u32), placement: &Placement, opacity: f32) -> Option<Shutter> {
-    plan_warps(dst, src, placement, opacity, true)
+    plan_warps(dst, src, placement, opacity, Coverage::Local)
 }
 
-fn plan_warps(dst: (u32, u32), src: (u32, u32), placement: &Placement, opacity: f32, limit_area: bool) -> Option<Shutter> {
+fn plan_warps(dst: (u32, u32), src: (u32, u32), placement: &Placement, opacity: f32, coverage: Coverage) -> Option<Shutter> {
     let count = placement.matrices.len();
-    // The renderer caps shutter sampling at 64. Below 2^23 every
-    // half-integer pixel centre has an exact f32 representation.
-    if !(1..=64).contains(&count) || !opacity.is_finite() || dst.0.max(dst.1) > (1 << 23) {
+    // Adaptive travel can exceed the base samples-per-frame limit of 64.
+    // Below 2^23 every half-integer pixel centre is exact in f32.
+    if !(1..=MAX_ADAPTIVE_SAMPLES as usize).contains(&count) || !opacity.is_finite() || dst.0.max(dst.1) > (1 << 23) {
         return None;
     }
     let weight = (count > 1).then_some(1.0 / count as f32);
@@ -53,8 +60,15 @@ fn plan_warps(dst: (u32, u32), src: (u32, u32), placement: &Placement, opacity: 
         right = right.max(x1.next_multiple_of(16).min(dst.0));
         bottom = bottom.max(y1.next_multiple_of(16).min(dst.1));
         let area = u64::from(right - left) * u64::from(bottom - top);
-        if limit_area && area * 2 >= u64::from(dst.0) * u64::from(dst.1) {
-            return None;
+        let full = u64::from(dst.0) * u64::from(dst.1);
+        // Keep the half-frame isolation limit. Wide sweeps require sparse
+        // samples unless a bounded sum or a smaller body can clip them.
+        if area * 2 >= full {
+            match coverage {
+                Coverage::Local => return None,
+                Coverage::Sweep if count < tiles::MIN_SAMPLES || u64::from(x1 - x0) * u64::from(y1 - y0) * 2 >= full => return None,
+                _ => {}
+            }
         }
         if plans.is_empty() {
             plans.try_reserve_exact(count).ok()?;
@@ -80,28 +94,41 @@ pub(crate) fn blend(
     if placement.matrices.len() < 2 {
         return None;
     }
-    // A broad shutter can still avoid all intermediate accumulation
-    // textures. Keep the original half-canvas cutoff for separate warps.
-    let size = (dst.width, dst.height);
-    let limit_area = !(4..=batch::MAX_POSES).contains(&placement.matrices.len());
-    let Shutter { origin, size: (w, h), plans } = plan_warps(size, (src.width, src.height), placement, 1.0, limit_area)?;
-    if let Some(acc) = batch::sum(e, src, &plans, origin, (w, h)) {
-        return Some(blend_at(e, dst, (&acc, origin), mode, opacity, placement.seed, levels));
-    }
-    if u64::from(w) * u64::from(h) * 2 >= u64::from(dst.width) * u64::from(dst.height) {
-        return None;
-    }
-    log::trace!(
-        target: "effectcraft_gpu",
-        "shutter accumulator {w}x{h} at {origin:?} on {}x{}, {} active of {} samples",
-        dst.width, dst.height, plans.len(), placement.matrices.len()
-    );
-    let clear = e.image(w, h);
-    let acc = local_warps(e, src, plans, origin, clear);
+    let coverage = if (4..=batch::MAX_POSES).contains(&placement.matrices.len()) { Coverage::Full } else { Coverage::Sweep };
+    let Shutter { origin, size: (w, h), mut plans } = plan_warps((dst.width, dst.height), (src.width, src.height), placement, 1.0, coverage)?;
+    let acc = if let Some(sum) = fast_sum(e, src, &mut plans, origin, (w, h)) {
+        sum
+    } else {
+        // If the tile route declines a wide sweep, retain the ordinary
+        // full-canvas path. Allocate a rectangular clear only on demand.
+        if u64::from(w) * u64::from(h) * 2 >= u64::from(dst.width) * u64::from(dst.height) {
+            return None;
+        }
+        log::trace!(
+            target: "effectcraft_gpu",
+            "shutter accumulator {w}x{h} at {origin:?} on {}x{}, {} active of {} samples",
+            dst.width, dst.height, plans.len(), placement.matrices.len()
+        );
+        let clear = e.image(w, h);
+        rectangular_warps(e, src, plans, origin, clear)
+    };
     Some(blend_at(e, dst, (&acc, origin), mode, opacity, placement.seed, levels))
 }
 
-fn local_warps(e: &mut Enc, src: &GpuImage, plans: Vec<WarpPlan>, origin: [u32; 2], mut acc: GpuImage) -> GpuImage {
+fn fast_sum(e: &mut Enc, src: &GpuImage, plans: &mut [WarpPlan], origin: [u32; 2], size: (u32, u32)) -> Option<GpuImage> {
+    batch::sum(e, src, plans, origin, size).or_else(|| tiles::draw(e, src, plans, origin, size))
+}
+
+fn local_warps(e: &mut Enc, src: &GpuImage, mut plans: Vec<WarpPlan>, origin: [u32; 2], acc: GpuImage) -> GpuImage {
+    // The incoming transparent image may still be needed by the other
+    // half of a matte pair. The tiled path owns both of its destinations.
+    if let Some(sum) = fast_sum(e, src, &mut plans, origin, (acc.width, acc.height)) {
+        return sum;
+    }
+    rectangular_warps(e, src, plans, origin, acc)
+}
+
+fn rectangular_warps(e: &mut Enc, src: &GpuImage, plans: Vec<WarpPlan>, origin: [u32; 2], mut acc: GpuImage) -> GpuImage {
     let mut reduced = Vec::new();
     for mut plan in plans {
         // Adjust only the invocation coordinate. Translating the inverse
@@ -133,7 +160,7 @@ impl<'a> Isolation<'a> {
     /// When the body already limits writes, even a comp-sized track matte
     /// only has to be sampled inside that body. Keep full-canvas matrices.
     pub(crate) fn track(dst: &GpuImage, src: &'a GpuImage, at: &'a Placement, opacity: f32) -> Option<Self> {
-        let crop = plan_warps((dst.width, dst.height), (src.width, src.height), at, opacity, false)?;
+        let crop = plan_warps((dst.width, dst.height), (src.width, src.height), at, opacity, Coverage::Full)?;
         Some(Self { src, at, opacity, crop })
     }
 
@@ -142,15 +169,25 @@ impl<'a> Isolation<'a> {
     }
 
     pub(crate) fn draw(self, e: &mut Enc, clear: &GpuImage, origin: [u32; 2]) -> GpuImage {
-        let plans = self.crop.plans;
-        let local = match batch::sum(e, self.src, &plans, origin, (clear.width, clear.height)) {
-            Some(sum) => sum,
-            None => local_warps(e, self.src, plans, origin, clear.clone()),
-        };
+        self.draw_window(e, clear, origin, false)
+    }
+
+    fn draw_window(self, e: &mut Enc, clear: &GpuImage, origin: [u32; 2], split: bool) -> GpuImage {
         if self.at.matrices.len() == 1 {
-            return local;
+            return local_warps(e, self.src, self.crop.plans, origin, clear.clone());
         }
-        // Keep the original zero-alpha handling and opacity after the sum.
+        // Each weighted sum already needs a Normal blend to apply opacity
+        // and handle zero alpha. Use it to place the smaller sum inside
+        // the matte window, without widening every sample or adding a pass.
+        let (w, h) = self.crop.size;
+        if split && (w, h) != (clear.width, clear.height) {
+            let own = self.crop.origin;
+            let offset = [own[0] - origin[0], own[1] - origin[1]];
+            let empty = e.image(w, h);
+            let local = local_warps(e, self.src, self.crop.plans, own, empty);
+            return blend_at(e, clear, (&local, offset), BlendMode::Normal, self.opacity, self.at.seed, None);
+        }
+        let local = local_warps(e, self.src, self.crop.plans, origin, clear.clone());
         blend_full(e, clear, &local, BlendMode::Normal, self.opacity, self.at.seed, None)
     }
 
@@ -163,16 +200,19 @@ impl<'a> Isolation<'a> {
         opacity: f32,
         levels: Option<f32>,
     ) -> Option<GpuImage> {
-        let (origin, (w, h)) = shared_window((dst.width, dst.height), &self.crop, &mask.crop)?;
+        let size = (dst.width, dst.height);
+        let shared = shared_window(size, &self.crop, &mask.crop);
+        let (origin, (w, h)) = shared.or_else(|| bounded_union(size, &self.crop, &mask.crop))?;
+        let split = shared.is_none();
         log::trace!(
             target: "effectcraft_gpu",
-            "isolated matte {w}x{h} at {origin:?} on {}x{}, {}+{} active samples",
+            "isolated matte {w}x{h} at {origin:?} on {}x{}, {}+{} active samples, split={split}",
             dst.width, dst.height, self.crop.plans.len(), mask.crop.plans.len()
         );
         let seed = self.at.seed;
         let clear = e.image(w, h);
-        let body = self.draw(e, &clear, origin);
-        let mask = mask.draw(e, &clear, origin);
+        let body = self.draw_window(e, &clear, origin, split);
+        let mask = mask.draw_window(e, &clear, origin, split);
         let iso = matte(e, &body, &mask, kind);
         Some(blend_at(e, dst, (&iso, origin), mode, opacity, seed, levels))
     }
@@ -180,11 +220,18 @@ impl<'a> Isolation<'a> {
 
 // Inverted mattes also keep the uncovered body. Outside the union the two
 // isolated images are both transparent black, for every matte kind.
-fn shared_window(dst: (u32, u32), a: &Shutter, b: &Shutter) -> Option<([u32; 2], (u32, u32))> {
+fn bounded_union(dst: (u32, u32), a: &Shutter, b: &Shutter) -> Option<([u32; 2], (u32, u32))> {
     let x = a.origin[0].min(b.origin[0]);
     let y = a.origin[1].min(b.origin[1]);
     let w = (a.origin[0] + a.size.0).max(b.origin[0] + b.size.0) - x;
     let h = (a.origin[1] + a.size.1).max(b.origin[1] + b.size.1) - y;
+    (u64::from(w) * u64::from(h) * 2 < u64::from(dst.0) * u64::from(dst.1)).then_some(([x, y], (w, h)))
+}
+
+// A shared accumulator size saves a clear when the extra warp work is cheap.
+// Otherwise only the post-sum blends and the matte need the bounded union.
+fn shared_window(dst: (u32, u32), a: &Shutter, b: &Shutter) -> Option<([u32; 2], (u32, u32))> {
+    let window @ (_, (w, h)) = bounded_union(dst, a, b)?;
     let area = u64::from(w) * u64::from(h);
     let full = u64::from(dst.0) * u64::from(dst.1);
     // Each weighted warp already has a private crop. Charge every extra
@@ -194,7 +241,7 @@ fn shared_window(dst: (u32, u32), a: &Shutter, b: &Shutter) -> Option<([u32; 2],
         let own = u64::from(p.size.0) * u64::from(p.size.1);
         (area - own) * p.plans.len() as u64
     };
-    ((area + extra(a) + extra(b)) * 2 < full).then_some(([x, y], (w, h)))
+    ((area + extra(a) + extra(b)) * 2 < full).then_some(window)
 }
 
 #[cfg(test)]
@@ -240,6 +287,21 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_shutter_preserves_the_duration_of_clipped_samples() {
+        let count = effectcraft_render::adaptive_samples(1000.0, 16, u32::MAX);
+        let mut pl = Placement {
+            matrices: (0..count).map(|i| Mat3::translate(vec2(i as f64 - 80.25, 50.5))).collect(),
+            sampling: Sampling::Bilinear,
+            seed: 1,
+        };
+        let crop = plan((513, 259), (19, 13), &pl, 1.0).unwrap();
+        assert!(crop.plans.len() > 64 && crop.plans.len() < count);
+        assert!(crop.plans.iter().all(|p| p.params.f[3][1] == 1.0 / count as f32));
+        pl.matrices.push(Mat3::IDENTITY);
+        assert!(plan((513, 259), (19, 13), &pl, 1.0).is_none());
+    }
+
+    #[test]
     fn shared_support_declines_distant_inputs_and_expensive_shutter_expansion() {
         let dst = (1024, 512);
         let make = |x, y, count| {
@@ -249,10 +311,12 @@ mod tests {
         let left = make(5.0, 5.0, 1);
         let right = make(980.0, 470.0, 1);
         assert!(shared_window(dst, &left, &right).is_none());
+        assert!(bounded_union(dst, &left, &right).is_none());
         let near = make(200.0, 5.0, 1);
         assert!(shared_window(dst, &left, &near).is_some());
         let repeated = make(5.0, 5.0, 64);
         assert!(shared_window(dst, &repeated, &near).is_none());
+        assert!(bounded_union(dst, &repeated, &near).is_some());
         assert!(shared_window(dst, &repeated, &left).is_some());
     }
 
@@ -274,11 +338,25 @@ mod tests {
         let motion = path(Sampling::Bicubic);
         let mut partial = path(Sampling::Bilinear);
         partial.matrices.truncate(2); // one miss, one hit
+        // This compact shutter starts below and to the right of the broad
+        // one. Expanding every sample to the union exceeds the shared budget.
+        let tight = Placement {
+            matrices: (0..12).map(|i| Mat3::translate(vec2(229.25 + f64::from(i) * 0.25, 108.75))).collect(),
+            sampling: Sampling::Bilinear,
+            seed: 53,
+        };
+        let size = (dst.width, dst.height);
+        let a = plan(size, (src.width, src.height), &tight, 1.0).unwrap();
+        let b = plan(size, (mask.width, mask.height), &motion, 0.71).unwrap();
+        assert!(shared_window(size, &a, &b).is_none());
+        assert!(bounded_union(size, &a, &b).is_some());
         for (at, pos, mode, levels) in [
             (&still, &still, BlendMode::Screen, None),
             (&motion, &still, BlendMode::StencilLuma, Some(255.0)),
             (&still, &partial, BlendMode::Dissolve, Some(32768.0)),
             (&motion, &partial, BlendMode::Screen, None),
+            (&tight, &motion, BlendMode::Screen, Some(255.0)),
+            (&motion, &tight, BlendMode::Dissolve, Some(32768.0)),
         ] {
             let body = walk::place_uploaded(&mut e, &clear, &src, at, BlendMode::Normal, 1.0, None);
             let track = walk::place_uploaded(&mut e, &clear, &mask, pos, BlendMode::Normal, 0.71, None);
