@@ -134,7 +134,8 @@ and `cards`, look for at least 1.3× speed or 10% fewer bytes at matched
 VMAF. If neither scene reaches either threshold on a complete corpus,
 kill the hypothesis. A slower and larger result on any metric also
 kills it. Both graphics scenes must qualify with no positive BD-rate
-or slowdown anywhere to emit `CONTROL` (exit 0). Otherwise hold.
+or slowdown anywhere, including local fitted penalties, to emit
+`CONTROL` (exit 0). Otherwise hold.
 This comparison cannot promote an encoder. Inspect saturated colour
 edges and glyphs independently and run the ordinary Craft AV1 gate.
 
@@ -151,6 +152,21 @@ in the third group. Verify the restart, each sync sample by independent
 seek, picture count, timestamps, audio duration and actual bitrate. Also
 force an oversized first group, a nonrepeating clip and a partial tail.
 Report the actual number of replayed pictures even when zero.
+
+For the sparse seed comparison, use an identical pinned libaom build
+and the same render path with the old whole-picture seed and the new
+block store. Include 30 distinct positions of a small moving title on
+a fixed 3840×2160 background. Repeat with a matte edge, motion blur,
+a moving adjustment and a periodic expression. A single dense footage
+cut or nonperiodic expression can defeat the proof. Record seed
+admission, charged input bytes, retained submissions, replayed frames,
+tail restart, peak memory and cold time separately. A retained input
+alone saves no guaranteed encode. Also check a 66×66 frame for changes
+in the final partial block of each plane. Compare against the same
+group boundaries with fresh encoding, including the rebuilt prefix.
+A new replay hit can change rate history relative to the old continuous
+tail. Repeat the quality comparison against ordinary realtime 10.
+
 At 20 groups, a 10× result would require the original per-group
 encoder cost to be at least 18 times the other work, even if trial and
 restart were free and proof cost were negligible. Compare cold totals.
