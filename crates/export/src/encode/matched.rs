@@ -148,7 +148,9 @@ impl<'a> Readback<'a> {
 
     fn complete(mut self) -> bool {
         let end = self.trial.packets.len() * 2;
-        self.pending.is_empty() && (self.sent == end + 1 || (self.sent == end && self.decoder.flush().is_empty()))
+        self.pending.is_empty()
+            && (self.sent == end + 1 || (self.sent == end && self.decoder.flush().is_empty()))
+            && self.decoder.take_error().is_none()
     }
 }
 
@@ -328,3 +330,6 @@ impl Winner {
         Ok(Report { path, frames: 0, width: w, height: h, seconds: 0.0, bytes, audio: with_audio, log: None, overflow: vec![], timing: Default::default() })
     }
 }
+
+#[cfg(test)]
+mod tests;
