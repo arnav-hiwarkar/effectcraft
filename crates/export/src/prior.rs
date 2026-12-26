@@ -190,7 +190,7 @@ mod tests {
             let mut alpha = part.clone();
             alpha[3] ^= 1;
             alpha[end - 1] ^= 1;
-            let shared = first.patch_frame(alpha, rect, size, 2, &mut probe).unwrap();
+            let shared = Arc::clone(&first).patch_frame(alpha, rect, size, 2, &mut probe).unwrap();
             assert!(Arc::ptr_eq(&first, &shared));
 
             // Keep both corners dirty. Relative to grey, the first RGB edit
@@ -206,7 +206,7 @@ mod tests {
                 }
                 bytes[end - 4..end - 1].copy_from_slice(&rgb);
                 let expected = first.patched(&bytes, rect, size.0).unwrap();
-                let out = last.patch_frame(bytes, rect, size, k, &mut probe).unwrap();
+                let out = Arc::clone(&last).patch_frame(bytes, rect, size, k, &mut probe).unwrap();
                 let (Pixels::Yuv420(_, expected), Pixels::Yuv420(_, actual)) = (&expected, out.as_ref()) else { panic!("missing planes") };
                 assert_eq!(actual, expected, "{codes:?} frame {k}");
                 assert_eq!(Arc::ptr_eq(&last, &out), k == 5 && codes != Codes420::Ten);
@@ -227,10 +227,10 @@ mod tests {
             let to = Yuv420::from(codes);
             let blank = Arc::new(Pixels::Yuv420(to, to.convert(&[0; 11 * 9 * 4], 11, 9)));
             let mut probe = Probe { mode: Some(Mode::Edges), previous: None };
-            let first = blank.patch_frame(part.clone(), a, size, 1, &mut probe).unwrap();
-            let still = first.patch_frame(part.clone(), a, size, 2, &mut probe).unwrap();
+            let first = Arc::clone(&blank).patch_frame(part.clone(), a, size, 1, &mut probe).unwrap();
+            let still = Arc::clone(&first).patch_frame(part.clone(), a, size, 2, &mut probe).unwrap();
             assert!(Arc::ptr_eq(&first, &still));
-            let gap = still.patch_frame(part.clone(), a, size, 4, &mut probe).unwrap();
+            let gap = Arc::clone(&still).patch_frame(part.clone(), a, size, 4, &mut probe).unwrap();
             assert!(!Arc::ptr_eq(&still, &gap));
 
             // The index follows, but the source picture has been replaced.

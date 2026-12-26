@@ -1,15 +1,76 @@
 //! Finished, opaque RGB bytes from the 8-bpc compositor. The input has already
 //! been flattened over the background. No deep picture may use this path.
+use std::sync::Arc;
+
 use effectcraft_raster::whole;
 use effectcraft_raster::yuv::Codes420;
 use effectcraft_raster::yuv::surface::rgba8_pair;
 use effectcraft_render::color::PxRect;
 use rayon::prelude::*;
 
+use crate::encode::Pixels;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ByteSurface {
     Nv12,
     P010Le,
+}
+
+impl Pixels {
+    /// Patch final 4:2:0 codes. An old hardware submission can retain a weak
+    /// identity even after the encoder has released the last strong owner.
+    pub(in crate::encode) fn patch_surface(self: Arc<Self>, rgba: &[u8], rect: PxRect, (w, h): (u32, u32)) -> Option<Arc<Self>> {
+        let Self::ByteSurface(layout, old) = self.as_ref() else { return None };
+        let layout = *layout;
+        let PxRect { x0, y0, x1, y1 } = rect;
+        if x0 >= x1 || y0 >= y1 || x1 > w || y1 > h || [x0, y0, x1, y1].iter().any(|n| !n.is_multiple_of(2)) || old.len() != layout.byte_len(w, h)? {
+            return None;
+        }
+        let (width, height) = (x1 - x0, y1 - y0);
+        if rgba.len() != (width as usize).checked_mul(height as usize)?.checked_mul(4)? {
+            return None;
+        }
+
+        // Only stage small patches. Convert once, including every low P010 bit
+        // and both chroma samples, before deciding whether a copy is necessary.
+        let stride = layout.stride(w)?;
+        let span = layout.stride(width)?;
+        let left = x0 as usize * (stride / w as usize);
+        let offsets = || {
+            let y = y0 as usize..y1 as usize;
+            let uv = h as usize + y0 as usize / 2..h as usize + y1 as usize / 2;
+            y.chain(uv).map(|row| row * stride + left)
+        };
+        let staged = if layout.byte_len(width, height)? <= (old.len() / 8).min(256 * 1024) {
+            layout.pack(rgba, width, height)
+        } else {
+            None
+        };
+        if let Some(patch) = &staged
+            && offsets().zip(patch.chunks_exact(span)).all(|(offset, row)| &old[offset..offset + span] == row)
+        {
+            return Some(self);
+        }
+
+        // Never mutate a queued picture. Even when we recover its Vec, publish
+        // a new Arc so weak repeat markers cannot identify changed pixels.
+        let mut bytes = match Arc::try_unwrap(self) {
+            Ok(Self::ByteSurface(_, bytes)) => bytes,
+            Err(shared) => {
+                let Self::ByteSurface(_, bytes) = shared.as_ref() else { return None };
+                bytes.clone()
+            }
+            _ => return None,
+        };
+        if let Some(patch) = staged {
+            for (offset, row) in offsets().zip(patch.chunks_exact(span)) {
+                bytes[offset..offset + span].copy_from_slice(row);
+            }
+        } else {
+            layout.write(&mut bytes, rgba, rect, w)?;
+        }
+        Some(Arc::new(Self::ByteSurface(layout, bytes)))
+    }
 }
 
 impl ByteSurface {
@@ -201,7 +262,7 @@ fn write_pair<const N: usize>(rows: (&[[u8; 4]], &[[u8; 4]]), y: &mut [u8], uv: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encode::{Input, Pixels};
+    use crate::encode::Input;
     use crate::pipeline::Picture;
     use effectcraft_raster::yuv::{Frame420, Yuv420};
 
@@ -235,6 +296,44 @@ mod tests {
             let Pixels::ByteSurface(_, old) = held else { panic!("missing held surface") };
             assert_eq!(old, reference(layout, &rgba, w, h));
             assert_ne!(bytes, old);
+        }
+    }
+
+    #[test]
+    fn patch_identity_depends_on_final_codes_and_queued_pictures_stay_immutable() {
+        fn bytes(picture: &Pixels) -> &[u8] {
+            let Pixels::ByteSurface(_, bytes) = picture else { panic!("expected byte surface") };
+            bytes
+        }
+
+        let (w, h) = (98, 64);
+        let base = [128, 128, 128, 255].repeat((w * h) as usize);
+        let corner = PxRect { x0: w - 18, y0: h - 6, x1: w, y1: h };
+        let dense = PxRect { x0: 0, y0: 0, x1: w - 2, y1: h };
+        for layout in [ByteSurface::Nv12, ByteSurface::P010Le] {
+            let original = reference(layout, &base, w, h);
+            for (rect, rgb) in [(corner, [135, 126, 128]), (corner, [129, 128, 129]), (dense, [0, 0, 255])] {
+                let mut patch = [128, 128, 128, 255].repeat(((rect.x1 - rect.x0) * (rect.y1 - rect.y0)) as usize);
+                let last = patch.len() - 4;
+                patch[last..last + 3].copy_from_slice(&rgb);
+                let mut full = base.clone();
+                crate::pipeline::patch(&mut full, &patch, rect, w, 4);
+                let expected = reference(layout, &full, w, h);
+                let picture = Arc::new(Pixels::ByteSurface(layout, original.clone()));
+                let mut history = crate::prior::Probe::default();
+                let queued = Arc::clone(&picture).patch_frame(patch.clone(), rect, (w, h), 1, &mut history).unwrap();
+                assert_eq!(bytes(&queued), expected);
+                assert_eq!(bytes(&picture), original);
+                assert_eq!(Arc::ptr_eq(&picture, &queued), original == expected);
+                drop(queued);
+
+                let previous = Arc::downgrade(&picture);
+                let storage = bytes(&picture).as_ptr();
+                let recycled = picture.patch_frame(patch, rect, (w, h), 2, &mut history).unwrap();
+                assert_eq!(bytes(&recycled), expected);
+                assert_eq!(bytes(&recycled).as_ptr(), storage);
+                assert_eq!(previous.upgrade().is_some(), original == expected);
+            }
         }
     }
 

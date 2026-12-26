@@ -307,11 +307,14 @@ impl crate::pipeline::Picture for Pixels {
         }
     }
 
-    fn patch_frame(self: &Arc<Self>, part: Vec<u8>, rect: PxRect, size: (u32, u32), k: u64, history: &mut Self::History) -> Option<Arc<Self>> {
+    fn patch_frame(self: Arc<Self>, part: Vec<u8>, rect: PxRect, size: (u32, u32), k: u64, history: &mut Self::History) -> Option<Arc<Self>> {
         if !matches!(self.as_ref(), Pixels::Yuv420(..)) {
             *history = Self::History::default();
+            if matches!(self.as_ref(), Pixels::ByteSurface(..)) {
+                return self.patch_surface(&part, rect, size);
+            }
         } else if history.enabled() {
-            return history.patch(self, part, rect, size, k);
+            return history.patch(&self, part, rect, size, k);
         }
         self.patched(&part, rect, size.0).map(Arc::new)
     }

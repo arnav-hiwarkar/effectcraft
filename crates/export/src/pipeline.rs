@@ -432,7 +432,7 @@ pub(crate) trait Picture: Send + Sync + Sized {
     }
 
     /// Apply a draw in frame order. Only movie planes can reuse an earlier patch.
-    fn patch_frame(self: &Arc<Self>, part: Vec<u8>, rect: PxRect, (w, _): (u32, u32), _k: u64, _: &mut Self::History) -> Option<Arc<Self>> {
+    fn patch_frame(self: Arc<Self>, part: Vec<u8>, rect: PxRect, (w, _): (u32, u32), _k: u64, _: &mut Self::History) -> Option<Arc<Self>> {
         self.patched(&part, rect, w).map(Arc::new)
     }
 

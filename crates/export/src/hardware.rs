@@ -1427,6 +1427,33 @@ mod tests {
     }
 
     #[test]
+    fn identical_patch_repeats_but_recycled_storage_uploads_changed_chroma() {
+        use crate::pipeline::Picture;
+        use effectcraft_render::color::PxRect;
+
+        let (mut hw, request) = delayed_surface_job(3, true);
+        // Exercise weak identity alone, with no comparison of full frames.
+        hw.compare = None;
+        let size = (request.width, request.height);
+        let input = Input::ByteSurface(ByteSurface::Nv12);
+        let first = Arc::new(input.of_rgba8([128, 128, 128, 255].repeat(64 * 64), size.0, size.1));
+        hw.encode_shared(&first, 0, None).unwrap();
+        let mut history = crate::prior::Probe::default();
+        let rect = PxRect { x0: 62, y0: 62, x1: 64, y1: 64 };
+        let mut part = [128, 128, 128, 255].repeat(4);
+        part[3] = 254;
+        let same = first.patch_frame(part.clone(), rect, size, 1, &mut history).unwrap();
+        hw.encode_shared(&same, 1, None).unwrap();
+        assert_eq!(hw.traffic.repeated.load(Ordering::Relaxed), 1);
+        part[12..15].copy_from_slice(&[135, 126, 128]);
+        let changed = same.patch_frame(part, rect, size, 2, &mut history).unwrap();
+        hw.encode_shared(&changed, 2, None).unwrap();
+        assert_eq!(hw.traffic.surface.load(Ordering::Relaxed), 2);
+        assert_eq!(hw.traffic.repeated.load(Ordering::Relaxed), 1);
+        assert_eq!(hw.samples.submitted, request.frames);
+    }
+
+    #[test]
     fn short_movie_compares_gpu_planes_leases_and_cpu_retries_without_pinning_them() {
         use effectcraft_raster::yuv::Planes;
 
