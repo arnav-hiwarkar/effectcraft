@@ -188,6 +188,21 @@ impl Grid {
     fn expand<'a, T: Copy + Eq + Default>(&self, src: &Planes<T>, previous: Option<&'a Planes<T>>) -> Option<Cow<'a, Planes<T>>> {
         let (cw, ch) = (*self.x.last()?, *self.y.last()?);
         let sw = self.x.len() - 1;
+        // A full-width horizontal ramp produces one complete row pair.
+        // Both poses have the same row pattern throughout the frame or
+        // their joint grid would have more Y cuts. Compare every column,
+        // then expand contiguously instead of walking the frame by column.
+        if sw == cw && self.y.len() == 2 {
+            if let Some(old) = previous
+                && old.y.starts_with(&src.y)
+                && old.u.starts_with(&src.u)
+                && old.v.starts_with(&src.v)
+            {
+                return Some(Cow::Borrowed(old));
+            }
+            log::trace!(target: "effectcraft_export", "tiles420 cells={} converted={cw} written={} copied=false", cw * ch, cw * ch);
+            return Some(Cow::Owned(Planes { y: src.y.repeat(ch), u: src.u.repeat(ch), v: src.v.repeat(ch) }));
+        }
         let mut out = match previous {
             Some(p) => Cow::Borrowed(p),
             None => Cow::Owned(Planes { y: vec![T::default(); 4 * cw * ch], u: vec![T::default(); cw * ch], v: vec![T::default(); cw * ch] }),
@@ -718,6 +733,38 @@ mod tests {
                     assert_eq!(*got, want, "depth {color_depth:?}, frame {k}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_full_width_ramp_repeats_native_rows_but_never_repeats_dense_dither() {
+        let (mut project, id) = shallow_ramp();
+        let comp = project.comp_mut(id).unwrap();
+        (comp.width, comp.height) = (64, 32);
+        let layer = &mut comp.layers[0];
+        let position = layer.props.prop_mut("transform/position").unwrap();
+        position.keys.clear();
+        position.value = Value::Vec3([31.5, 15.5, 0.0]);
+        let LayerSource::Solid { item } = layer.source else { panic!() };
+        let ItemKind::Solid(solid) = &mut project.item_mut(item).unwrap().kind else { panic!() };
+        (solid.width, solid.height) = (64, 32);
+        let settings = RenderSettings { color_depth: ColorDepth::Bpc32, ..Default::default() };
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let job = job(&project, id, &settings, &output);
+        let cx = Cx::new(&job);
+        let comp = cx.comp().unwrap();
+        let size = (Channels::Rgb, comp.width, comp.height);
+        let order = [0, 2, 0];
+        assert!(cx.tile_movie(comp, &order, None, size, Input::Yuv420(Codes420::Eight.into())).is_none());
+        let input = Input::Main10 { share_with_gop: true };
+        let (_, pictures) = cx.tile_movie(comp, &order, None, size, input).unwrap();
+        let mut full = cx.renderer();
+        full.cache = None;
+        for (k, actual) in order.into_iter().zip(pictures) {
+            let image = full.comp_frame(id, comp.frame_rate.tick_of(k as i64));
+            let expected = input.pack(&cx, comp, &image, Channels::Rgb, comp.width, comp.height);
+            let (Pixels::Hevc10(got), Pixels::Hevc10(want)) = (actual.as_ref(), expected) else { panic!() };
+            assert_eq!(got, &want, "frame {k}");
         }
     }
 
