@@ -43,9 +43,10 @@ fn keep(stream: &Option<Stream<'_, '_>>, p: &Packet) {
 
 /// A native ladder borrows each source image only until the next picture.
 /// Packet sharing in the MP4 path is separate and never sees these pixels.
-pub(crate) trait Renditions {
+pub(crate) trait Renditions: Send {
     fn open(&mut self, job: &Cx);
-    fn picture(&mut self, job: &Cx, index: u64, image: &effectcraft_raster::Image, pixels: &crate::encode::Pixels, packets: &[Packet]);
+    fn needs_image(&self) -> bool;
+    fn picture(&mut self, job: &Cx, index: u64, image: Option<&effectcraft_raster::Image>, pixels: &crate::encode::Pixels, packets: &[Packet]);
     fn drain(&mut self, job: &Cx, until: Tick, last: bool, leader: &[Block]);
 }
 
@@ -110,7 +111,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
         }
         // Parallel GOPs render their own frames; a single stream renders one batch ahead.
         let parallel = gops.parallel() || part.unit.is_some();
-        if let Some(rungs) = &mut ladder {
+        if let Some(rungs) = ladder.as_deref_mut().filter(|r| r.needs_image()) {
             // Continuous bitrate encoders have one history each. Keep exactly one
             // cropped source alive and drain all rungs before requesting the next.
             for k in i..end {
@@ -118,9 +119,9 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
                     return Err(crate::ExportError::Cancelled);
                 }
                 let image = job.frames(comp, vec![k], |_, img| img).await.pop().ok_or_else(|| io("missing ladder source frame"))?;
-                let px = input.pack(job, comp, &image, channels, w, h);
+                let px = job.timed(Stage::Render, || input.pack(job, comp, &image, channels, w, h));
                 let packets = job.timed(Stage::Encode, || priors::submit_av1(producer.as_ref(), gops.first(), &px, k))?;
-                rungs.picture(job, k, &image, &px, &packets);
+                rungs.picture(job, k, Some(&image), &px, &packets);
                 for p in packets {
                     blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, discard_ns: 0, data: p.data });
                 }
@@ -149,7 +150,13 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
             let encode = || -> Result<()> {
                 for (j, px) in ready.into_iter().enumerate() {
                     let k = i + j as u64;
-                    for p in job.timed(Stage::Encode, || priors::submit_av1(producer.as_ref(), venc, &px, k))? {
+                    let packets = job.timed(Stage::Encode, || priors::submit_av1(producer.as_ref(), venc, &px, k))?;
+                    // Rate-only ladders keep the ordinary held-picture and
+                    // render-ahead paths. No second conversion or image copy.
+                    if let Some(rungs) = &mut ladder {
+                        rungs.picture(job, k, None, &px, &packets);
+                    }
+                    for p in packets {
                         keep(&stream, &p);
                         blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, discard_ns: 0, data: p.data });
                     }
