@@ -94,8 +94,8 @@ with zero weight that can still produce NaNs. For small source buffers
 (up to 4096 pixels) with a verified safe channel range, aligned axes
 skip the second tap. Exterior taps are transparent.
 Bicubic sampling, fractional nearest-neighbour placement, scaling,
-rotation, multiple shutter samples and an unavailable fused pipeline
-use the prepared layer in the original warp.
+rotation and an unavailable fused pipeline use the prepared layer
+in the original warp.
 
 For a native GPU render with progressive RGB and an encoder taking
 separate planes, try `EFFECTCRAFT_GPU_PLANAR_RESIZE=1`. This is independent
@@ -111,6 +111,29 @@ Keep destination-coordinate dither, repeated edges for mean chroma,
 byte-derived ten-bit codes for RGB8 and unquantized float input for
 deep Main10. The resized planar route can produce odd visible dimensions
 for a codec accepting them. Only semiplanar slots use tight CbCr sizing.
+
+## Translated shutter and track mattes
+
+For an unscaled movie conversion, the final plain Normal layer may move
+during the shutter. The GPU packer accepts up to 32 translations of one
+source. Every placement must intersect the canvas. A single unsupported
+sample sends the whole placement sequence to the ordinary compositor
+with its original divisor. Damage reuse gets the first opportunity.
+
+Inside the union of the sample footprints, each output pixel accumulates
+the source in shutter order, including colour at zero alpha. The renderer
+places a track matte once using its usual transform and opacity. The
+packer applies alpha or luminance, including inversion, then Preserve
+Transparency, layer opacity, blending and project quantization. The
+matte texture remains live through dispatch. The simple one-sample
+pipeline is cached independently of the shutter loop.
+
+With 16 visible samples the ordinary full-canvas accumulator reads and
+writes 512 logical bytes per canvas pixel. The fused path keeps that
+sum local. This estimate excludes source taps, matte placement, the
+final blend and packing. Cropped accumulation changes the comparison.
+Measure cold shader startup and sustained export separately, including
+encoder drain. No throughput or memory-bandwidth result is implied.
 
 ## Byte movies and coverage
 
