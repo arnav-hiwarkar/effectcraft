@@ -65,3 +65,20 @@ packet check passes, ten groups need encoding. The other 120 still pay
 for planning, packet handling, destination audio and muxing. This is a
 work count. Wall time is unmeasured. On unique motion the planner now
 compares more inputs, up to the existing 4,096-picture limit.
+
+## Cold queue exports
+
+For supported generated solids, a GPU adapter and layer or disk caches may
+be attached. The compositor must already have selected the CPU before
+planning. An undecided or GPU job stays on its ordinary path. This applies
+to the existing period and splice switches. The broader pose comparison
+for shapes, titles or soundtracks still requires a detached job.
+
+The disk schedule wins whenever it supplies any part of the movie. Only
+one fresh run spanning the whole timeline can use in-movie replay. Seal
+disk capture before a repeated group and resume at the next fresh frame.
+Undrawn destinations have no record of source-file reads. Their packets
+go directly to the mux and are never published under new disk keys. An
+equivalent disk key may still match a fresh group on a later export.
+Compare cold, partly warm and fully warm jobs separately. A cold win may
+leave fewer distinct disk entries for an edited export.

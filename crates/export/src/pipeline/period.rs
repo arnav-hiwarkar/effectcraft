@@ -123,8 +123,6 @@ fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, unit: U
     if !std::ptr::eq(job.comp()?, comp)
         || job.settings.frame_count(comp) != total
         || job.choice()?.renderer != crate::JobRenderer::Cpu
-        // Only independent PNGs propagate each seed's read record at replay.
-        || (unit == Unit::Gop && (job.kept.get().is_some() || job.options.caches.is_some()))
         || comp.renderer != Renderer::Classic3D
         || comp.essential.is_some()
         || !(1..=MAX_LAYERS).contains(&comp.layers.len())
