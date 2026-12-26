@@ -1,0 +1,60 @@
+"""Independent live reference check for software-bd. Generates its own I420 signal."""
+
+import json
+import math
+from pathlib import Path
+import statistics
+import subprocess
+import tempfile
+
+
+BINARY = Path(__file__).resolve().parents[1] / "target/debug/software-bd"
+RAW = ["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", "128x128", "-i"]
+RGB = ("colorspace=iall=bt709:irange=tv:all=bt709:trc=iec61966-2-1:range=tv:format=yuv444p,"
+       "scale=in_color_matrix=bt709:in_range=tv:out_range=pc,format=rgb24")
+
+
+def check(directory):
+    def run(*args):
+        return subprocess.check_output(args, cwd=directory, text=True)
+
+    # Different errors on successive frames distinguish pooling SSE from averaging dB.
+    original = bytearray()
+    decoded = bytearray()
+    errors = [[], [], []]
+    for frame in range(3):
+        for plane, side in enumerate([128, 64, 64]):
+            for y in range(side):
+                for x in range(side):
+                    sample = 48 + (x + 3 * y + 7 * frame) % 150 if plane == 0 else 128
+                    delta = (frame + 1) * (plane + 2) * (1 if (x + y) % 3 else -1)
+                    original.append(sample)
+                    decoded.append(sample + delta)
+                    errors[plane].append(delta * delta)
+    expected = [10 * math.log10(255**2 / statistics.mean(e)) for e in errors]
+    for name, data in [("ref", original), ("dist", decoded)]:
+        (directory / name).write_bytes(data)
+        run("ffmpeg", "-v", "error", *RAW, name, "-vf", RGB, f"{name}%d.png")
+
+    # A separate libvmaf process with JSON pooled metrics, independent of the CSV reader.
+    run("ffmpeg", "-v", "error", *RAW, "dist", *RAW, "ref", "-lavfi",
+        "libvmaf=model=version=vmaf_v0.6.1:log_fmt=json:log_path=reference.json", "-f", "null", "-")
+    expected.append(json.loads((directory / "reference.json").read_text())["pooled_metrics"]["vmaf"]["mean"])
+    expected.append(statistics.mean(float(run("ssimulacra2", f"ref{i}.png", f"dist{i}.png")) for i in range(1, 4)))
+
+    head, manifest = "a" * 40, "b" * 64
+    row = [head, manifest, "moving", "c" * 64, "trial", "verified", "250", "1234", "128", "128", "3", "ref", "dist"]
+    result = subprocess.run([BINARY, "--quality", "base", "trial", head, manifest],
+                            cwd=directory, input="\t".join(row) + "\n", text=True, stdout=subprocess.PIPE)
+    # This is a single measurement. An incomplete corpus must never pass.
+    assert result.returncode == 1, result
+    actual = json.loads(result.stdout.split("SSIMULACRA2 ")[1].splitlines()[0])
+    print("Independent Y U V VMAF SSIMULACRA2", expected)
+    print("software-bd", actual)
+    for value, oracle in zip(actual, expected, strict=True):
+        assert abs(value - oracle) < 2e-6, (value, oracle)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        check(Path(tmp))
