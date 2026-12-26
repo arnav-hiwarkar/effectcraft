@@ -1,5 +1,5 @@
 //! Lossless differences against a group's first picture. No prediction chains.
-//! A hit compares even the spans omitted from storage. Only a late miss needs
+//! New owners are compared even in spans omitted from storage. Only a late miss needs
 //! to rebuild earlier pictures for the encoder's reference state.
 
 use effectcraft_raster::yuv::Planes;
@@ -11,6 +11,41 @@ struct Block {
 }
 
 pub(super) struct Changes([Box<[Block]>; 3]);
+
+/// Private to one prefix repair. Neither the base nor the previous patch can
+/// move or be modified while the scratch picture refers to them.
+#[derive(Default)]
+pub(super) struct Scratch<'a> {
+    previous: Option<(&'a Planes<u16>, &'a Changes)>,
+    picture: Planes<u16>,
+}
+
+impl<'a> Scratch<'a> {
+    pub(super) fn picture(&mut self, base: &'a Planes<u16>, next: &'a Changes) -> &Planes<u16> {
+        if let Some((prior_base, prior)) = self.previous
+            && std::ptr::eq(prior_base, base)
+        {
+            if std::ptr::eq(prior, next) {
+                return &self.picture;
+            }
+            // Clear even blocks absent from the new patch. Every patch
+            // describes a complete difference against the same first frame.
+            let out = &mut self.picture;
+            let planes = [(&base.y, &mut out.y), (&base.u, &mut out.u), (&base.v, &mut out.v)];
+            for (blocks, (original, plane)) in prior.0.iter().zip(planes) {
+                for block in blocks {
+                    let end = (block.offset + WORDS).min(plane.len());
+                    plane[block.offset..end].copy_from_slice(&original[block.offset..end]);
+                }
+            }
+            next.apply(out);
+        } else {
+            next.restore(base, &mut self.picture);
+        }
+        self.previous = Some((base, next));
+        &self.picture
+    }
+}
 
 impl Changes {
     pub(super) fn between(base: &Planes<u16>, picture: &Planes<u16>, limit: usize) -> Option<Self> {
@@ -55,10 +90,14 @@ impl Changes {
         })
     }
 
-    pub(super) fn restore(&self, base: &Planes<u16>, output: &mut Planes<u16>) {
+    fn restore(&self, base: &Planes<u16>, output: &mut Planes<u16>) {
         output.y.clone_from(&base.y);
         output.u.clone_from(&base.u);
         output.v.clone_from(&base.v);
+        self.apply(output);
+    }
+
+    fn apply(&self, output: &mut Planes<u16>) {
         for (blocks, plane) in self.0.iter().zip([&mut output.y, &mut output.u, &mut output.v]) {
             for block in blocks {
                 let end = (block.offset + WORDS).min(plane.len());
@@ -71,6 +110,30 @@ impl Changes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repair_undoes_disjoint_and_partial_blocks_and_reseeds_on_a_different_base() {
+        let base = Planes { y: vec![64; 259], u: vec![512; 65], v: vec![512; 65] };
+        let mut first = base.clone();
+        first.y[0] += 1;
+        first.y[258] += 1;
+        first.u[64] -= 1;
+        let mut second = base.clone();
+        second.y[256] += 1;
+        second.v[0] -= 1;
+        let a = Changes::between(&base, &first, 1024).unwrap();
+        let b = Changes::between(&base, &second, 1024).unwrap();
+        let empty = Changes::between(&base, &base, 0).unwrap();
+        let mut other = base.clone();
+        other.y[128] += 1;
+        let mut scratch = Scratch::default();
+        for (delta, expected) in [(&a, &first), (&a, &first), (&b, &second), (&a, &first), (&empty, &base)] {
+            assert_eq!(scratch.picture(&base, delta), expected);
+        }
+        // Same empty patch, but a new base differs outside every touched block.
+        assert_eq!(scratch.picture(&other, &empty), &other);
+        assert_eq!(scratch.picture(&base, &b), &second);
+    }
 
     #[test]
     fn every_sample_and_the_last_short_block_participate() {
