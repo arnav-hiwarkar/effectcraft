@@ -12,12 +12,20 @@ preserve its inode and permissions. Keep this machinery and its cancellation che
 
 **Objection and design.** Queue acceptance cannot establish successful output. With
 `EFFECTCRAFT_ASYNC_IO=1`, reserve write credits before allocating fixed blocks, keep
-them through completion and join the worker on all exits. Serialize writes, seeks
+them through completion and join the worker on all exits. Serialize writes, positioning seeks
 and flushes, retain the first error and require successful drain and data sync before
 publication. Fall back before accepting bytes if the pool or worker cannot start.
 Keep the muxer's layout. This layer cannot bound a front-loaded `moov`, rewrite
 chunk offsets or safely recover from an oversized header. It must never guess a
 reservation and patch over payload.
+
+**Sample offsets.** A position-only query returns the accepted cursor,
+including buffered bytes and holes. The worker records its initial file
+offset before accepting writes. The synchronous path learns its starting
+offset on demand. Moving seeks still drain earlier data, rebase the cursor
+and disable sparse writes for header patches. A cached position cannot
+clear a recorded failure. Neither position nor queue acceptance signals
+durability.
 
 **Limits.** Only native strict streams named with an MP4, MOV or WebM extension
 use the worker. It reserves 768 KiB for three 256 KiB blocks per stream.

@@ -10,6 +10,7 @@ pub(crate) struct Movie {
     file: BufWriter<File>,
     completion: Arc<Completion>,
     sparse_append: bool,
+    position: Option<u64>,
 }
 
 // Check whole blocks, including hidden RGB under transparent alpha. A
@@ -38,7 +39,7 @@ pub(super) fn leading_run(bytes: &[u8], capacity: usize) -> Run {
 
 impl Movie {
     pub(super) fn new(file: BufWriter<File>, completion: Arc<Completion>, sparse_append: bool) -> Self {
-        Self { file, completion, sparse_append }
+        Self { file, completion, sparse_append, position: None }
     }
 
     pub(super) fn finish(mut self) -> io::Result<u64> {
@@ -56,18 +57,21 @@ impl Write for Movie {
                 // Seeking alone would not extend EOF if this were the final
                 // write. Anchor the last byte and retry it separately so an
                 // interruption cannot advance the file offset twice.
-                self.completion.attempt(|| self.file.seek(SeekFrom::Current((n - 1) as i64)))?;
+                let last = self.completion.attempt(|| self.file.seek(SeekFrom::Current((n - 1) as i64)))?;
                 self.completion.attempt(|| self.file.write_all(&[0]))?;
+                self.position = last.checked_add(1);
                 return Ok(n);
             }
         };
-        self.completion.attempt(|| {
+        let n = self.completion.attempt(|| {
             let n = self.file.write(bytes)?;
             if n == 0 && !bytes.is_empty() {
                 return Err(io::ErrorKind::WriteZero.into());
             }
             Ok(n)
-        })
+        })?;
+        self.position = self.position.and_then(|at| at.checked_add(n as u64));
+        Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -77,12 +81,20 @@ impl Write for Movie {
 
 impl Seek for Movie {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        // A position query at mux initialization leaves EOF unchanged.
-        // Once the muxer starts patching, even zeroes must replace bytes.
-        if !matches!(pos, SeekFrom::Current(0)) {
+        // A private stage has one writer. Its initial offset can be
+        // nonzero in a journal, so learn it on the first query.
+        let at = if pos == SeekFrom::Current(0) {
+            self.completion.attempt(|| match self.position {
+                Some(at) => Ok(at),
+                None => self.file.stream_position(),
+            })?
+        } else {
+            // Header patches must overwrite even nonzero bytes with zero.
             self.sparse_append = false;
-        }
-        self.completion.attempt(|| self.file.seek(pos))
+            self.completion.attempt(|| self.file.seek(pos))?
+        };
+        self.position = Some(at);
+        Ok(at)
     }
 }
 
@@ -100,6 +112,23 @@ mod tests {
         assert!(matches!(leading_run(&sample, sample.len()), Run::Data(n) if n == BLOCK));
         assert!(matches!(leading_run(&sample[BLOCK..], BLOCK), Run::Hole(n) if n == 2 * BLOCK));
         assert!(matches!(leading_run(&sample[3 * BLOCK..], sample.len()), Run::Data(n) if n == BLOCK));
+    }
+
+    #[test]
+    fn querying_sample_offsets_preserves_buffering_and_poisoned_seeks() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"prior").unwrap();
+        let mut writer = Movie::new(BufWriter::new(file.try_clone().unwrap()), Arc::default(), false);
+        let start = writer.stream_position().unwrap();
+        writer.write_all(b"header").unwrap();
+        assert_eq!(writer.stream_position().unwrap(), start + 6);
+        assert_eq!(file.metadata().unwrap().len(), 5);
+        writer.seek(SeekFrom::Current(-2)).unwrap();
+        writer.write_all(b"X").unwrap();
+        assert_eq!(writer.stream_position().unwrap(), start + 5);
+        let failure = writer.seek(SeekFrom::Current(-100)).unwrap_err();
+        assert_eq!(writer.stream_position().unwrap_err().kind(), failure.kind());
+        assert!(writer.finish().is_err());
     }
 
     #[test]

@@ -80,6 +80,8 @@ impl Completion {
 pub(crate) struct Writer {
     // Set only at creation on a new, empty raw movie stage.
     pub(super) sparse_append: bool,
+    // Logical cursor including pending and in-flight blocks.
+    position: Option<u64>,
     commands: Option<SyncSender<Command>>,
     free: Receiver<Vec<u8>>,
     replies: Receiver<u64>,
@@ -104,6 +106,7 @@ impl Writer {
     }
 
     fn spawn(mut file: File, credit: Permit) -> io::Result<Self> {
+        let position = Some(file.stream_position()?);
         let (recycle, free) = sync_channel(BLOCKS);
         for _ in 0..BLOCKS {
             let mut bytes = Vec::new();
@@ -126,7 +129,17 @@ impl Writer {
             }
             file
         })?;
-        Ok(Self { sparse_append: false, commands: Some(commands), free, replies, pending: None, worker: Some(worker), completion, _credit: credit })
+        Ok(Self {
+            sparse_append: false,
+            position,
+            commands: Some(commands),
+            free,
+            replies,
+            pending: None,
+            worker: Some(worker),
+            completion,
+            _credit: credit,
+        })
     }
 
     pub(super) fn completion(&self) -> Arc<Completion> {
@@ -191,6 +204,7 @@ impl Write for Writer {
                     // fence, payload allocation or credit is needed here.
                     self.submit()?;
                     self.send(Command::Hole(n))?;
+                    self.position = self.position.and_then(|at| at.checked_add(n as u64));
                     return Ok(n);
                 }
                 Run::Data(n) => &bytes[..n],
@@ -207,6 +221,7 @@ impl Write for Writer {
         if block.len() == BLOCK {
             self.submit()?;
         }
+        self.position = self.position.and_then(|at| at.checked_add(n as u64));
         Ok(n)
     }
 
@@ -217,10 +232,18 @@ impl Write for Writer {
 
 impl Seek for Writer {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        if !matches!(pos, SeekFrom::Current(0)) {
+        // Looking up a sample offset must not submit a short block or
+        // wait for the disk. A latched error still poisons every query.
+        if pos == SeekFrom::Current(0) {
+            if let Some(at) = self.position {
+                return self.completion.attempt(|| Ok(at));
+            }
+        } else {
             self.sparse_append = false;
         }
-        self.fence(Command::Seek(pos))
+        let at = self.fence(Command::Seek(pos))?;
+        self.position = Some(at);
+        Ok(at)
     }
 }
 
@@ -247,4 +270,36 @@ fn drain(file: &mut File, queue: &Receiver<Command>, free: &SyncSender<Vec<u8>>,
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logical_offsets_cover_partial_blocks_holes_and_failed_worker_seeks() {
+        static POOL: credits::Pool = credits::Pool::new(usize::MAX);
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"prefix").unwrap();
+        let mut writer = Writer::for_test(&file, &POOL).unwrap();
+        writer.sparse_append = true;
+        writer.write_all(b"header").unwrap();
+        assert_eq!(writer.stream_position().unwrap(), 12);
+        assert_eq!(file.metadata().unwrap().len(), 6);
+        let dense = vec![1; 2 * BLOCK];
+        let accepted = writer.write(&dense).unwrap();
+        assert!(accepted < dense.len());
+        assert_eq!(writer.stream_position().unwrap(), 12 + accepted as u64);
+        writer.write_all(&vec![0; BLOCK]).unwrap();
+        let end = 12 + (accepted + BLOCK) as u64;
+        assert_eq!(writer.stream_position().unwrap(), end);
+        assert_eq!(writer.seek(SeekFrom::End(0)).unwrap(), end);
+        writer.seek(SeekFrom::Start(6)).unwrap();
+        writer.write_all(b"patch").unwrap();
+        assert_eq!(writer.stream_position().unwrap(), 11);
+        let failure = writer.seek(SeekFrom::Current(-100)).unwrap_err();
+        assert_eq!(writer.stream_position().unwrap_err().kind(), failure.kind());
+        assert!(writer.finish().is_err());
+        assert_eq!(POOL.receipt().live, 0);
+    }
 }
