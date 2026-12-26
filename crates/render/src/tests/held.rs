@@ -264,6 +264,65 @@ fn frames_that_may_be_out_of_date_are_not_patched() {
     assert_eq!(damage(false), Damage::Whole);
 }
 
+/// Equal frame-centre positions hide a distant shutter sample. Damage
+/// must erase that sample too, including on a backwards seek across a trim.
+#[test]
+fn a_matte_shutter_repairs_only_its_old_and_new_landings() {
+    use effectcraft_color::BlendMode;
+    use effectcraft_project::{BitDepth, MatteKind, TrackMatte};
+
+    let at = |k| FrameRate::FPS_30.tick_of(k);
+    for (kind, mode, preserve) in [(MatteKind::Alpha, BlendMode::Normal, false), (MatteKind::LumaInverted, BlendMode::Screen, true)] {
+        let (mut p, cid, mut comp) = setup();
+        p.settings.bit_depth = BitDepth::Bpc8;
+        comp.enable_motion_blur = true;
+        let mut fill = solid(&mut p, &comp, [0.2, 0.6, 0.9], 200, 100);
+        let mut matte = solid(&mut p, &comp, [0.9, 0.7, 0.4], 17, 13);
+        let mut base = solid(&mut p, &comp, [0.6, 0.2, 0.3], 200, 100);
+        base.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(62.0);
+        fill.blend_mode = mode;
+        fill.preserve_transparency = preserve;
+        fill.track_matte = Some(TrackMatte { layer: matte.id, kind });
+        matte.switches.video = false;
+        matte.switches.motion_blur = true;
+        matte.out_point = at(3);
+        let hold = |t, x| Keyframe::new(Tick(t), Value::Vec3([x, 50.5, 0.0])).hold();
+        let frame = at(1).0;
+        matte.props.prop_mut("transform/position").unwrap().keys = vec![
+            hold(0, 32.5),
+            hold(frame + frame / 24, 131.5),
+            hold(frame + frame / 5, 32.5),
+        ];
+        comp.layers.extend([fill, matte, base]);
+        *p.comp_mut(cid).unwrap() = comp;
+        let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        r.cache = None;
+        let rects = DrawnRects::default();
+        let mut last = r.comp_frame(cid, at(0));
+        for [a, b] in [[0, 1], [1, 2], [2, 3], [3, 1]] {
+            let whole = r.comp_frame(cid, at(b));
+            assert_ne!(whole, last, "{kind:?} {a} to {b} must change");
+            let Damage::Rect(c) = r.damage(cid, at(a), at(b), &rects) else { panic!("expected local repair for {kind:?} {a} to {b}") };
+            assert!((c.x1 - c.x0) * (c.y1 - c.y0) < whole.width * whole.height / 2);
+            assert!([c.x0, c.y0, c.x1, c.y1].iter().all(|edge| edge.is_multiple_of(2)));
+            let part = r.comp_region(cid, at(b), c);
+            let pack = Pack::Over([0.1, 0.2, 0.3]);
+            assert_eq!(r.comp_region_packed(cid, at(b), c, pack), part.packed(pack));
+            for (y, row) in part.data.chunks(part.width as usize).enumerate() {
+                let i = (c.y0 as usize + y) * last.width as usize + c.x0 as usize;
+                last.data[i..i + row.len()].copy_from_slice(row);
+            }
+            assert_eq!(last, whole, "stale pixels after {kind:?} {a} to {b}");
+        }
+        // A changed fill matters outside an inverted matte. The dependent
+        // shutter must go back through the conservative whole-frame path.
+        let fill = &mut p.comp_mut(cid).unwrap().layers[0];
+        fill.props.prop_mut("transform/opacity").unwrap().keys = vec![Keyframe::new(at(0), Value::Scalar(50.0)), Keyframe::new(at(1), Value::Scalar(80.0))];
+        let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        assert_eq!(r.damage(cid, at(0), at(1), &rects), Damage::Whole);
+    }
+}
+
 /// A matte of values without a number, which only 32 bpc keeps, reaches past the layer it cuts out;
 /// and one of footage is read for a layer that is out of sight.
 #[test]
