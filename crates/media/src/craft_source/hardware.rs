@@ -297,7 +297,7 @@ pub(super) struct Route {
     tried: bool,
     ready: Option<(Format, Arc<process::Install>)>,
     pending: Option<prefetch::Pending>,
-    parked: seek::Window,
+    parked: Vec<seek::Window>,
     forward: bool,
     descending: bool,
     first: usize,
@@ -375,6 +375,7 @@ impl Route {
             if predict
                 && install.prefetch
                 && let Some(batch) = Batch::ahead(format, track, self.first, self.frames.len(), room, slots)
+                && !self.parked_contains(batch.target)
                 && let Some(permit) = process::Permit::acquire()
                 && let Some(input) = batch.fragment(file, source, index)
             {

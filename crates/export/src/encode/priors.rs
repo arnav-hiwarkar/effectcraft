@@ -273,6 +273,11 @@ pub(crate) fn submit_av1_gop(producer: Option<&Producer<'_>>, encoder: &mut dyn 
     submit_av1(producer, encoder, pixels, index).map(super::gop_packets)
 }
 
+pub(super) fn submit_shared(producer: Option<&Producer<'_>>, encoder: &mut dyn VideoEncoder, pixels: &Arc<Pixels>, index: u64) -> Result<Vec<Packet>> {
+    let hints = producer.and_then(|p| p.for_frame(pixels, index));
+    encoder.encode_shared(pixels, index, hints.as_ref())
+}
+
 pub(super) fn submit(producer: Option<&Producer<'_>>, encoder: &mut dyn VideoEncoder, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {
     let Some(producer) = producer else { return encoder.encode(pixels, index) };
     let hints = producer.for_frame(pixels, index);

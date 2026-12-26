@@ -3,7 +3,7 @@
 
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use crate::{ExportError, Result};
+use crate::{ExportError, Result, credits};
 
 static GUARD: OnceLock<Mutex<Receipt>> = OnceLock::new();
 
@@ -24,14 +24,26 @@ impl Receipt {
         (system_peak_kib > 0).then_some(Self { system_peak_kib, limit_kib, peak_kib: None, unavailable: false, batch_budget_bytes: None })
     }
 
-    fn batch_budget(&mut self, budget: u64) -> u64 {
+    fn headroom(&self) -> u64 {
         // The initial progress event samples the process before admission.
         // Conservatively count even pages that have since been released.
         let peak = self.peak_kib.unwrap_or(self.limit_kib);
         let headroom = self.limit_kib.saturating_sub(peak).saturating_mul(1024);
-        let limit = if self.unavailable { 0 } else { budget.min(headroom) };
+        if self.unavailable { 0 } else { headroom }
+    }
+
+    fn batch_budget(&mut self, budget: u64) -> u64 {
+        let limit = budget.min(self.headroom());
         self.batch_budget_bytes = Some(limit);
         limit
+    }
+
+    fn sample(&mut self, reading: Option<u64>, pool: &credits::Pool) -> Result<()> {
+        let result = self.record(reading);
+        // Update even on failure. The high-water mark and lost-telemetry
+        // latch make this ceiling monotone after the first valid sample.
+        pool.set_peak_room(self.headroom());
+        result
     }
 
     fn record(&mut self, reading: Option<u64>) -> Result<()> {
@@ -56,7 +68,13 @@ impl Receipt {
 /// the baseline between jobs would misattribute the high-water mark.
 pub fn install(system_peak_kib: u64) -> Result<()> {
     let receipt = Receipt::new(system_peak_kib).ok_or_else(|| ExportError::Unsupported("invalid system allocator peak in KiB".into()))?;
-    GUARD.set(Mutex::new(receipt)).map_err(|_| ExportError::Unsupported("process peak guard already installed".into()))
+    GUARD.set(Mutex::new(receipt)).map_err(|_| ExportError::Unsupported("process peak guard already installed".into()))?;
+    credits::SHARED.set_peak_room(0);
+    Ok(())
+}
+
+pub(crate) fn installed() -> bool {
+    GUARD.get().is_some()
 }
 
 pub fn receipt() -> Option<Receipt> {
@@ -72,7 +90,7 @@ pub(crate) fn batch_budget(budget: u64) -> u64 {
 pub fn enforce() -> Result<()> {
     if let Some(guard) = GUARD.get() {
         let mut receipt = guard.lock().unwrap_or_else(PoisonError::into_inner);
-        receipt.record(read_peak())?;
+        receipt.sample(read_peak(), &credits::SHARED)?;
     }
     Ok(())
 }
@@ -113,6 +131,26 @@ mod tests {
         assert_eq!(guard.batch_budget(200 * 1024), 100 * 1024);
         guard.record(Some(1200)).unwrap();
         assert_eq!(guard.batch_budget(u64::MAX), 0);
+    }
+
+    #[test]
+    fn falling_headroom_stops_extra_grants_without_revoking_live_work() {
+        use crate::credits::{Pool, Stage};
+        static POOL: Pool = Pool::new(usize::MAX);
+        let mut guard = Receipt::new(1000).unwrap();
+        let mut sample = |reading| guard.sample(reading, &POOL);
+        let acquire = |bytes| POOL.acquire(&[(Stage::Mux, bytes)], usize::MAX);
+        sample(Some(1100)).unwrap();
+        let held = acquire(80 * 1024).unwrap();
+        assert!(acquire(20 * 1024).is_some());
+        assert!(acquire(20 * 1024 + 1).is_none());
+        sample(Some(1199)).unwrap();
+        assert!(acquire(1).is_none());
+        drop(held);
+        assert!(acquire(1024).is_some());
+        assert!(sample(None).is_err());
+        assert!(sample(Some(800)).is_err());
+        assert!(acquire(1).is_none());
     }
 
     #[test]

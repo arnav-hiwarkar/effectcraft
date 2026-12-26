@@ -3,7 +3,7 @@
 The hypothesis is that the same native hardware bridge can serve NVENC, AMF and
 QSV on Windows when a trusted executable supports their hardware encoders.
 The Windows route uses these APIs directly through the operator's executable.
-It does not select a Media Foundation transform. All behavior is unmeasured.
+For Media Foundation, use the separate live probe below. Hardware performance is unmeasured.
 
 A software-capable QSV session or a driver silently choosing another depth
 would make a successful process launch insufficient. Require a hardware QSV
@@ -25,3 +25,38 @@ seek, stale exchange bytes, incomplete drain, leaked worker, failure to
 preserve an old destination, or lower quality at matched size. Cover all
 three encoders and profiles, including cancellation during backpressure,
 unsupported hardware, and paths containing spaces. No build or execution.
+
+
+## D3D11 and Media Foundation live probe
+
+For a Windows CLI render, set `EFFECTCRAFT_HW_FFMPEG` to a trusted absolute
+drive path to `ffmpeg.exe`. Supply `--video-helper "mf-probe=C:\Tools\hwencode-provider.exe"`.
+The host binds the child to `mf`. Use `EFFECTCRAFT_HW_RATE=vbr` (default,
+peak constrained) or `cbr`. Leave B pictures disabled. For eligible source
+footage, `EFFECTCRAFT_HW_DECODE=d3d11va` independently enables the existing
+[download path](full-decode.md). The encoder checks the decoder even when
+footage decoding is off. No executable is shipped or looked up on PATH.
+
+The installation needs [hardware MF encoding](https://ffmpeg.org/ffmpeg-codecs.html#MediaFoundation)
+with D3D11 input, D3D11VA decode, hwupload, hwdownload, rawvideo, tee,
+framecrc and the selected Annex B format. Accept only H.264 High or HEVC Main,
+8-bit 4:2:0 limited Rec. 709, even 128×128 through 4096×2160 and explicit
+bitrate. The slot accepts planar data or tight NV12. The helper uploads NV12
+to a D3D11 device and requires hardware encoding. Old builds, drivers without
+forced IDRs, multi-slice streams and configurations outside these limits
+can decline. There is no software MF retry or automatic precision reduction.
+
+Before returning a successful open, the provider passes the retained encoder’s
+first three checked Annex B packets to a second process. It requires D3D11
+surfaces at download, disables automatic conversion, and verifies three distinct
+NV12 pictures through EOF, including the forced IDR. Sampled mean absolute
+error may be at most 12 codes separately for Y, U and V on each picture.
+A successful exit is required inside the same 15-second open budget. The
+host requires the matching `d3d11va_verified_frames` count and zero reorder.
+This is helper evidence. Physical execution and rate-control settings lack
+independent confirmation. No movie picture goes to the probe decoder.
+
+The 11-picture preroll, second process and transfers make short clips a
+poor candidate. Compare long software-bound exports to the best available
+vendor path at matched quality and bytes, including startup and drain. No
+zero-copy path connects footage to the compositor or the encoder.
