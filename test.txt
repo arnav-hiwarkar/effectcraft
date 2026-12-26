@@ -1,0 +1,469 @@
+warning: unused field `repository` in `workspace.package`
+  --> Cargo.toml:11:1
+   |
+11 | repository = "https://github.com/storytold/effectcraft"
+   | ^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_package_fields` is set to `warn` by default
+help: consider removing the field `workspace.package.repository`
+warning: workspace (manifest) generated 1 warning
+    Updating crates.io index
+warning: profile package spec `filmcraft-av1` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+warning: profile package spec `filmcraft-dnx` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-dng`
+warning: profile package spec `filmcraft-h264` in profile `dev` did not match any packages
+warning: profile package spec `filmcraft-hevc` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-geom`
+warning: profile package spec `filmcraft-vp9` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+   Compiling effectcraft-geom v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/geom)
+   Compiling effectcraft-color v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/color)
+   Compiling effectcraft-segment v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/segment)
+   Compiling effectcraft-model v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/model)
+   Compiling effectcraft-keyframe v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/keyframe)
+   Compiling effectcraft-raster v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/raster)
+   Compiling effectcraft-project v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/project)
+   Compiling effectcraft-text v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/text)
+   Compiling effectcraft-path v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/path)
+   Compiling effectcraft-track v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/track)
+   Compiling effectcraft-effects v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/effects)
+   Compiling effectcraft-render v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/render)
+   Compiling effectcraft-gpu v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/gpu)
+    Finished `test` profile [unoptimized] target(s) in 1m 38s
+     Running unittests src/lib.rs (target/debug/build/effectcraft-gpu/cd6c57921f5a72bf/out/effectcraft_gpu-cd6c57921f5a72bf)
+
+running 418 tests
+test adv3d::capability_tests::byte_guards_use_each_buffer_stride_and_reject_overflow ... ok
+test adv3d::capability_tests::color_blending_and_depth_attachment_are_required ... ok
+test adv3d::capability_tests::fragment_storage_and_independent_blending_are_required ... ok
+test adv3d::capability_tests::matching_raster_capabilities_are_accepted_without_optional_features ... ok
+test adv3d::capability_tests::color_and_integer_depth_require_their_actual_texture_usages ... ok
+test adv3d::capability_tests::packed_arrays_preflight_exact_strides_and_empty_padding ... ok
+test adv3d::capability_tests::predicted_sizes_match_the_real_scene_serializer ... ok
+test adv3d::capability_tests::texture_and_shadow_bindings_match_deferred_bytes ... ok
+test classic3d::tests::matte_budget_counts_shared_masks_once_and_distinct_equal_masks_twice ... ok
+test adv3d::capability_tests::vertices_preserve_shader_field_order_and_float_bits ... ok
+test classic3d::tests::shelf_packing_fits_and_does_not_overlap ... ok
+test context::adapter_name_tests::backend_is_not_part_of_the_match_and_message_says_so ... ok
+test context::adapter_name_tests::empty_or_blank_name_is_unset_and_value_is_trimmed ... ok
+test context::adapter_name_tests::first_match_wins ... ok
+test context::adapter_name_tests::mismatch_lists_name_and_backend ... ok
+test context::adapter_name_tests::matches_case_insensitive_substring ... ok
+test context::adapter_name_tests::mismatch_lists_identical_name_and_backend_once ... ok
+test context::adapter_name_tests::no_adapters_has_its_own_message ... ok
+test context::bulk_upload_eviction_matches_repeated_scans_including_ties ... ok
+test context::float_storage_preserves_bits_and_only_pads_short_tables ... ok
+test context::pool_stall_tests::frame_end_skips_wait_while_stalled_until_dying_drops ... ok
+test deferred::tests::cancellation_wakes_waiters_and_stale_same_key_does_not_drain_new_work ... ok
+test deferred::tests::readbacks_resolve_and_old_frames_are_dropped ... ok
+test deferred::tests::keys_are_stable_and_distinct ... ok
+test deferred::tests::device_failure_without_map_callback_drains_and_wakes_deferred ... ok
+test diagnostics::tests::internal_and_validation_scopes_do_not_claim_out_of_memory ... ok
+test diagnostics::tests::categories_are_independent_bounded_and_not_global ... ok
+test fx_lut::tests::search_steps_finish_every_partition_search ... ok
+test fx_tone::map_tests::arbitrary_map_wraps_a_phase_rounded_to_the_end ... ok
+test inpaint::limit_tests::flags_buffer_is_checked_against_the_device_limits ... ok
+test diagnostics::tests::observer_panic_does_not_escape_frame_recovery ... ok
+test memcap::tests::a_bad_cap_override_keeps_the_default_cap_and_budget ... ok
+test memcap::tests::a_killed_program_is_reaped_by_a_thread_of_its_own ... ok
+test memcap::tests::an_unknown_size_on_the_adapters_line_is_not_taken_from_another_card ... ok
+test memcap::tests::defaults_and_cadence ... ok
+test memcap::tests::hysteresis_skips_non_reclaimable_and_unfreed_memory ... ok
+test memcap::tests::kept_memory_over_the_cap_warns_once_and_never_waits ... ok
+test memcap::tests::known_video_memory_lowers_the_discrete_cap ... ok
+test memcap::tests::a_killed_program_is_reaped ... ok
+test memcap::tests::override_is_whole_mib_or_the_default ... ok
+test memcap::tests::oversized_probe_output_leaves_video_memory_unknown ... ok
+test memcap::tests::stand_in_for_a_hanging_program ... ignored, the child process of a_program_that_fails_or_hangs_gives_no_output
+test memcap::tests::stand_in_that_leaves_its_output_open ... ignored, the child process of output_held_open_by_a_left_process_does_not_hold_the_caller
+test memcap::tests::upload_budget_follows_the_card_and_the_cap_leaves_room ... ok
+test memcap::tests::video_memory_is_matched_by_pci_ids_in_registry_entries ... ok
+test memcap::tests::video_memory_is_read_from_nvidia_smi_output ... ok
+test memcap::tests::video_memory_is_read_from_the_matching_drm_card ... ok
+test command_budget::tests::shares_are_returned_and_a_full_budget_waits ... ok
+test readback::tests::a_pending_deadline_wakes_the_worker_when_it_is_due ... ok
+test readback::tests::cancellation_drains_all_and_new_context_is_independent ... ok
+test readback::tests::cancelled_ticket_cannot_complete_a_new_request_on_same_context ... ok
+test readback::tests::completed_request_survives_later_failure_without_second_callback ... ok
+test readback::tests::completion_and_failure_race_invokes_callback_once ... ok
+test readback::tests::dropping_the_context_stops_the_deadline_worker ... ok
+test readback::tests::early_rejection_contains_callback_panic_and_allows_later_completion ... ok
+test readback::tests::early_rejection_reports_no_pixels_exactly_once ... ok
+test readback::tests::finish_map_completes_with_the_mapped_result ... ok
+test readback::tests::finish_map_leaves_a_map_a_timeout_already_cancelled ... ok
+test readback::tests::finish_map_reports_a_failed_map_and_never_unmaps ... ok
+test readback::tests::finish_map_unmaps_when_nobody_waits_any_more ... ok
+test readback::tests::malformed_layouts_fail_without_allocating ... ok
+test readback::tests::mapped_callback_and_timeout_release_once ... ok
+test readback::tests::missing_callback_times_out_once_and_rejects_late_success ... ok
+test readback::tests::no_partial_rows ... ok
+test readback::tests::panicking_callback_does_not_strand_waiters_or_kill_deadline_worker ... ok
+test readback::tests::polling_panic_retires_context_and_settles_readbacks_once ... ok
+test readback::tests::retirement_during_a_driver_call_rejects_its_result_without_locking_callbacks ... ok
+test readback::tests::rows_copy_once_into_the_destination_type ... ok
+test readback::tests::timeout_before_map_callback_cancels_late_map ... ok
+test readback::tests::timeout_racing_late_map_callback_unmaps_once ... ok
+test memcap::tests::a_program_that_fails_or_hangs_gives_no_output ... ok
+test readback::tests::an_idle_deadline_worker_does_not_wake_up ... ok
+test memcap::tests::output_held_open_by_a_left_process_does_not_hold_the_caller ... ok
+test tests::a_bevel_blends_over_a_blended_outside_stroke_on_the_gpu ... ok
+test tests::a_blended_stroke_and_its_translated_layer_cover_together_on_the_gpu ... ok
+test tests::a_failed_buffer_allocation_is_an_error_not_a_panic ... ok
+test tests::a_failed_frame_returns_no_texture_to_the_pool ... ok
+test tests::a_repeated_frame_reuses_after_the_first ... ok
+test tests::a_stroke_and_its_blended_layer_each_blend_with_the_backdrop_on_the_gpu ... ok
+test tests::a_submission_panic_closes_the_encoder_and_retires_the_frame ... ok
+test tests::a_view_of_an_invalid_texture_fails_the_frame_not_the_compositor ... ok
+test tests::a_wait_without_progress_is_not_repeated ... ok
+test tests::adjust::adjustment_stacks_split_into_gpu_runs_and_cpu_steps ... ok
+test tests::adjust::composite_reads_the_original_adjustment_input_on_gpu ... ok
+test tests::adjust::gpu_adjustment_chains_match_the_cpu ... ok
+test tests::adjust::track_mattes_limit_gpu_adjustments_like_the_cpu ... ok
+test tests::adjust::mixed_adjustment_chains_fall_back_per_effect ... ok
+test tests::adjustment_footprint_uploads_once_under_time_dependent_effects ... ok
+test tests::adv3d::adapters_that_cannot_rasterise_render_advanced_3d_on_the_cpu ... ok
+test tests::adv3d::gpu_compositor_draws_advanced_3d_runs_on_the_device ... ok
+test tests::adv3d::gpu_compositor_draws_split_advanced_3d_runs_and_skies ... ok
+test tests::adv3d::gpu_dof_with_capped_radii ... ok
+test tests::adv3d::gpu_environment_light_on_flat_extrusions_has_no_nan ... ok
+test tests::adv3d::gpu_matches_cpu_lit_scene ... ok
+test tests::adv3d::gpu_matches_cpu_normal_mapped_back_faces ... ok
+test tests::adv3d::gpu_matches_cpu_shadow_bias_on_normal_mapped_receivers ... ok
+test tests::adv3d::gpu_matches_cpu_shadow_catcher ... ok
+test tests::adv3d::gpu_matches_cpu_unlit_and_full_frames ... ok
+test tests::adv3d::gpu_matches_cpu_wide_penumbrae ... ok
+test tests::adv3d::gpu_matches_cpu_with_receivers_far_off_the_shadow_maps ... ok
+test tests::adv3d::gpu_runs_match_cpu_for_extrusions_and_collapsed_precomps ... ok
+test tests::alpha_division_and_posterization_match_f32_rounding ... ok
+test tests::adv3d::gpu_wireframes_match_cpu_exactly ... ok
+test tests::all_blend_modes_at_every_bit_depth ... ok
+test tests::adv3d::gpu_runs_match_cpu_with_dof_and_motion_blur ... ok
+test tests::angular_math_preserves_particle_and_vr_directions ... ok
+test tests::backend_selection_and_display_frames ... ok
+test tests::box_blur_horizontal_rows_match_cpu_beyond_256 ... ok
+test tests::box_blur_matches_cpu_where_one_vertical_block_takes_over ... ok
+test tests::box_passes_with_a_radius_far_past_the_image_match_cpu ... ok
+test tests::colour_management_and_linear_blending ... ok
+test tests::command_budget::concurrent_full_batches_keep_the_device ... ok
+test tests::command_budget::directly_recorded_work_is_batched ... ok
+test tests::concurrent_waits::waits_survive_submits_of_other_threads ... ok
+test tests::deferred::deferred_passes_match_the_cpu ... ok
+test tests::deferred::placeholders_never_reach_the_layer_cache ... ok
+test tests::deferred_jobs::advanced_3d_resolves_in_passes ... ok
+test tests::deferred_jobs::job_frames_render_in_passes ... ok
+test tests::deferred_jobs::particle_producer_history_is_part_of_the_deferred_key ... ok
+test tests::deferred_jobs::particles_resolve_in_passes ... ok
+test tests::devices_with_webgl2_limits_are_declined ... ok
+test tests::display_frames_are_mipmapped ... ok
+test tests::drop_shadow_large_softness_matches_cpu ... ok
+test tests::effect_calls_on_16_threads_keep_one_pool_budget ... ok
+test tests::effect_chains_and_mixed_stacks ... ok
+test tests::effect_kernels_build_on_first_use ... ok
+test tests::effect_stacks_render_resident ... ok
+test tests::effects_whose_kernels_failed_render_on_the_cpu ... ok
+test tests::enc_reuses_its_own_released_textures ... ok
+test tests::footage_share::shared_pictures_do_not_change_the_frame ... ok
+test tests::footage_share::picture_cache_drops_textures_of_dropped_pictures ... ok
+test tests::footage_share::staging_uploads_keep_pixels_and_reuse_buffers ... ok
+test tests::footage_share::converted_footage_uploads_once_and_reinterpreting_the_source_replaces_it ... ok
+test tests::footage_share::three_layers_of_one_footage_frame_upload_once ... ok
+test tests::frames_outside_the_export_pipeline_age_the_pool ... ok
+test tests::fx_color::black_white_colorama_selective_color ... ok
+test tests::fx_color::color_balance_vibrance_tritone_mixer ... ok
+test tests::fx_color::key_light ... ok
+test tests::fx_color::linear_color_key ... ok
+test tests::fx_color::lumetri ... ok
+test tests::fx_depth::a_held_plane_of_gone_channels_is_not_offered ... ok
+test tests::fx_depth::a_plane_over_the_byte_limit_is_kept_only_under_a_budget ... ok
+test tests::fx_depth::an_oversized_plane_is_kept_beside_a_held_one_under_a_budget ... ok
+test tests::fx_depth::channel_extract ... ok
+test tests::fx_depth::cryptomatte_every_display_matches_the_cpu ... ok
+test tests::fx_depth::cryptomatte_full_resolution_uploads_only_the_matte_and_is_bit_identical ... ok
+test tests::fx_depth::cryptomatte_half_resolution_uploads_the_filtered_matte ... ok
+test tests::fx_depth::every_effect_here_reads_aux ... ok
+test tests::fx_depth::cryptomatte_planes_are_kept_per_frame_and_selection ... ok
+test tests::fx_depth::depth_effects_upload_one_z_channel_per_source_in_the_stack ... ok
+test tests::fx_depth::depth_matte_fog_and_dof ... ok
+test tests::fx_depth::extractor ... ok
+test tests::fx_depth::ids_and_cryptomatte ... ok
+test tests::fx_depth::scaled_footage_reuses_one_staged_z_plane_for_the_layer ... ok
+test tests::fx_depth::the_entry_limit_holds_while_renders_hold_every_plane ... ok
+test tests::fx_distort::adjustment_displacement_reads_the_blurred_stroke_gradient ... ok
+test tests::fx_distort::displacement_map_layer ... ok
+test tests::fx_distort::displacement_map_self ... ok
+test tests::fx_distort::edge_pinning_on_a_shape_layer ... ok
+test tests::fx_distort::effect_points_on_a_shape_layer ... ok
+test tests::fx_distort::mesh_warp ... ok
+test tests::fx_distort::mosaic_find_edges_emboss ... ok
+test tests::fx_distort::turbulent_displace_and_cc_lens ... ok
+test tests::fx_distort::twirl_bulge_ripple_wave_warp ... ok
+test tests::fx_extra::bevels_and_legacy_gaussian ... ok
+test tests::fx_extra::circle_and_ellipse ... ok
+test tests::fx_extra::iris_wipe ... ok
+test tests::fx_gen2::audio ... ok
+test tests::fx_gen2::closed_form ... ok
+test tests::fx_gen2::eyedropper_reads_only_the_clipped_sample ... ok
+test tests::fx_gen2::fills ... ok
+test tests::fx_gen2::lightning ... ok
+test tests::fx_gen2::paint_beads_new_controls_render_on_the_cpu ... ok
+test tests::fx_gen2::radio_waves ... ok
+test tests::fx_gen2::strokes ... ok
+test tests::fx_gen2::text_effects ... ok
+test tests::fx_generate::camera_lens_blur ... ok
+test tests::fx_generate::cc_radial_fast_blur ... ok
+test tests::fx_generate::generators ... ok
+test tests::fx_generate::gradient_wipe_with_a_gradient_layer ... ok
+test tests::fx_generate::noise_and_grain ... ok
+test tests::fx_generate::radial_blur ... ok
+test tests::fx_generate::wipes ... ok
+test tests::fx_key::arithmetic_preserves_positive_subepsilon_alpha ... ok
+test tests::fx_key::channel_effects ... ok
+test tests::fx_key::chokers ... ok
+test tests::fx_key::colour_luma_range_extract_keys ... ok
+test tests::fx_key::difference_colour_difference_and_screen_keys ... ok
+test tests::fx_key::layer_inputs ... ok
+test tests::fx_key::refine_mattes ... ok
+test tests::fx_key::spill_unmult_and_key_cleaner ... ok
+test tests::fx_light::light_burst ... ok
+test tests::fx_light::light_rays ... ok
+test tests::fx_light::light_sweep ... ok
+test tests::fx_light::light_wipe ... ok
+test tests::fx_lut::apply_color_lut ... ok
+test tests::fx_lut::color_profile_converter ... ok
+test tests::fx_lut::csp_shaper_on_a_fresh_device_matches_cpu ... ok
+test tests::fx_lut::inverse_1d_csp_shaper_on_a_fresh_device_matches_cpu ... ok
+test tests::fx_lut::inverse_1d_lut_on_a_fresh_device_matches_cpu ... ok
+test tests::fx_lut::lumetri_luts_and_looks ... ok
+test tests::fx_lut::ocio_cdl_space_display_look ... ok
+test tests::fx_lut::ocio_custom_config ... ok
+test tests::fx_lut::ocio_custom_config_v2 ... ok
+test tests::fx_lut::ocio_file_transform ... ok
+test tests::fx_lut::profile_conversion_on_a_fresh_device_matches_cpu ... ok
+test tests::fx_lut::unchanged_lut_tables_upload_once_and_edits_take_effect ... ok
+test tests::fx_noise::channel_and_compound_blur ... ok
+test tests::fx_noise::compound_blur_layer ... ok
+test tests::fx_noise::dust_strict_threshold_boundaries ... ok
+test tests::fx_noise::dust_threshold_on_quantized_input ... ok
+test tests::fx_noise::echo_after_star_burst_preserves_the_stars ... ok
+test tests::fx_noise::echo_and_posterize_time ... ok
+test tests::fx_noise::edge_preserving_blurs ... ok
+test tests::fx_noise::fractal_noise_huge_offset ... ok
+test tests::fx_noise::median_kernel_selection_preserves_physical_gpu_path ... ok
+test tests::fx_noise::fractal_noise_other_modes ... ok
+test tests::fx_noise::fractal_noise_sub_scaling_above_100 ... ok
+test tests::fx_noise::large_radius_medians ... ok
+test tests::fx_noise::median_levels_match_cpu_division ... ok
+test tests::fx_noise::medians ... ok
+test tests::fx_noise::minimax ... ok
+test tests::fx_noise::noise_alpha_and_hls ... ok
+test tests::fx_noise::remove_grain ... ok
+test tests::fx_noise::sharpen_and_unsharp_mask ... ok
+test tests::fx_noise::turbulent_noise ... ok
+test tests::fx_particles::ball_action_pixel_polly_scatterize ... ok
+test tests::fx_particles::curl_noise ... ok
+test tests::fx_particles::particle_playground ... ok
+test tests::fx_particles::particle_systems_ii_types_and_modes ... ok
+test tests::fx_particles::particle_world_through_the_comp_camera ... ok
+test tests::fx_particles::particle_world_types_and_modes ... ok
+test tests::fx_particles::stationary_particle_effects_keep_input_resident ... ok
+test tests::fx_particles::textured_shards_keep_the_source_resident ... ok
+test tests::fx_pixel2::blurs ... ok
+test tests::fx_pixel2::bump_on_sparse_transparent_input ... ok
+test tests::fx_pixel2::cineon_version_2_paths_match_cpu ... ok
+test tests::fx_pixel2::plane_blurs_too_wide_for_the_gpu_fall_back_to_the_cpu ... ok
+test tests::fx_pixel2::composites_and_colour ... ok
+test tests::fx_pixel2::hdr_compression_over_range ... ok
+test tests::fx_pixel2::keys_and_3d ... ok
+test tests::fx_pixel2::plane_too_wide_for_the_gpu_records_nothing ... ok
+test tests::fx_pixel2::stylize ... ok
+test tests::fx_pixel2::vector_blur_with_a_huge_map_softness_matches_cpu ... ok
+test tests::fx_sim::bubbles_drizzle_mercury ... ok
+test tests::fx_sim::bubbles_on_padded_buffers ... ok
+test tests::fx_sim::card_wipe_only_reads_pixels_for_gradient_order ... ok
+test tests::fx_sim::caustics ... ok
+test tests::fx_sim::hair_wave_world_foam ... ok
+test tests::fx_sim::pieces ... ok
+test tests::fx_sim::shatter_wireframes_and_foam_extras ... ok
+test tests::fx_sim::weather_and_star_burst ... ok
+test tests::fx_sim::weather_ground_on_the_gpu ... ok
+test tests::fx_stylize::adjustment_motion_tile_output_then_transform ... ok
+test tests::fx_stylize::arbitrary_map_signed_fractional_and_near_zero_wraps ... ok
+test tests::fx_stylize::cc_slant_smear_split ... ok
+test tests::fx_stylize::flo_motion ... ok
+test tests::fx_stylize::glow_operations_and_arbitrary_map ... ok
+test tests::fx_stylize::layer_motion_tile_output_then_transform ... ok
+test tests::fx_stylize::liquify_render ... ok
+test tests::fx_stylize::mirror_offset_polar_spherize_corner_pin ... ok
+test tests::fx_stylize::optics_magnify ... ok
+test tests::fx_stylize::posterize_matches_the_cpu_on_every_8bpc_pair ... ok
+test tests::fx_stylize::posterize_thresholds_strobe_vignette ... ok
+test tests::fx_stylize::power_pin_negative_expansion_matches_cpu ... ok
+test tests::fx_stylize::power_pin_partial_pole_ordinary_buffer_matches_cpu ... ok
+test tests::fx_stylize::power_pin_projective_pole_is_transparent_on_both_backends ... ok
+test tests::fx_stylize::power_pin_unextended_and_source_boundary_cases_match_cpu ... ok
+test tests::fx_stylize::roughen_edges ... ok
+test tests::fx_stylize::scatter_brush_strokes ... ok
+test tests::fx_stylize::texturize_layer ... ok
+test tests::fx_stylize::tiles_kaleida_repetile ... ok
+test tests::fx_stylize::transform_motion_blur ... ok
+test tests::fx_stylize::twirl_legacy_ripple_pulse_power_pin ... ok
+test tests::fx_text::numbers ... ok
+test tests::fx_text::timecode ... ok
+test tests::fx_time::frame_averages ... ok
+test tests::fx_time::time_difference ... ok
+test tests::fx_time::time_displacement ... ok
+test tests::fx_time::timewarp ... ok
+test tests::fx_time::without_a_host ... ok
+test tests::fx_tone::automatic_corrections ... ok
+test tests::fx_tone::broadcast_balance_limiter ... ok
+test tests::fx_tone::cc_colour_and_arbitrary_map ... ok
+test tests::fx_tone::color_stabilizer ... ok
+test tests::fx_tone::colour_replacement ... ok
+test tests::fx_tone::hue_saturation_ranges ... ok
+test tests::fx_tone::levels_alpha_keeps_the_clamp_of_an_overflowing_curve ... ok
+test tests::fx_tone::levels_and_gamma ... ok
+test tests::fx_tone::levels_channel_stage_gives_a_nan_alpha_pixel_transparent_black ... ok
+test tests::fx_tone::levels_channel_stage_reads_a_saturated_master_back_finite ... ok
+test tests::fx_tone::levels_clips_a_nan_input_into_the_output_range ... ok
+test tests::fx_tone::levels_ic_is_finite_at_the_ends_of_its_ranges ... ok
+test tests::fx_tone::levels_individual_controls_caps_an_overflowing_normalised_input ... ok
+test tests::fx_tone::levels_keeps_a_finite_rgb_stage_for_the_channel_stage ... ok
+test tests::fx_tone::levels_keeps_finite_results_near_f32_max_distinct ... ok
+test tests::fx_tone::levels_maps_an_infinite_pixel_like_the_cpu ... ok
+test tests::fx_tone::levels_maps_gamma_one_linearly_beyond_the_input_quotient ... ok
+test tests::fx_tone::levels_matches_the_cpu_at_the_edge_of_f32 ... ok
+test tests::fx_tone::levels_stays_finite_and_matches_the_cpu_with_clipping_off ... ok
+test tests::fx_tone::manual_shadows_only_read_back_for_clipping ... ok
+test tests::fx_tone::shadow_highlight_neutralizer_invert ... ok
+test tests::fx_tone::zero_equalize_keeps_input_resident ... ok
+test tests::fx_transition::block_dissolve ... ok
+test tests::fx_transition::distort ... ok
+test tests::fx_transition::environment_zero_pan_wraps_flat_reflections_to_left_edge ... ok
+test tests::fx_transition::geometric_transitions ... ok
+test tests::fx_transition::gradient_driven_wipes ... ok
+test tests::fx_transition::grid_and_scale_wipes ... ok
+test tests::fx_transition::perspective ... ok
+test tests::fx_transition::with_other_layers ... ok
+test tests::fx_vr::blur_sharpen_glow ... ok
+test tests::fx_vr::converter ... ok
+test tests::fx_vr::denoise ... ok
+test tests::fx_vr::generated ... ok
+test tests::fx_vr::narrow_fulldome_keeps_small_angles_near_the_center ... ok
+test tests::fx_vr::rotate_and_planes ... ok
+test tests::fx_warp::bend_it_and_page_turn ... ok
+test tests::fx_warp::bend_it_keeps_the_overlapping_rigid_end_intact ... ok
+test tests::fx_warp::bend_it_preserve_length_renders_on_the_cpu ... ok
+test tests::fx_warp::bezier_warp ... ok
+test tests::fx_warp::color_emboss_and_cartoon ... ok
+test tests::fx_warp::page_turn_shading_is_continuous_at_the_fold ... ok
+test tests::glow_constants_match_the_cpu ... ok
+test tests::gpu_box_radii_for_a_huge_sigma_match_cpu ... ok
+tests_fx_warp::smear_and_reshape: skipping ec.distort.reshape [("sourceMask", Enum(1)), ("destinationMask", Enum(2)), ("boundaryMask", Enum(3)), ("interpolation", Enum(2)), ("elasticity", Enum(0))] on llvmpipe (crashes lavapipe, #2238)
+tests_fx_warp::smear_and_reshape: skipping ec.distort.reshape [("sourceMask", Enum(1)), ("destinationMask", Enum(2)), ("boundaryMask", Enum(3)), ("correspondencePoints", Str("0,0.25 0.5,0.8")), ("percent", Scalar(60.0))] on llvmpipe (crashes lavapipe, #2238)
+test tests::fx_warp::smear_and_reshape ... ok
+test tests::fx_warp::warp_styles ... ok
+test tests::gaussian_blur_at_the_highest_blurriness_matches_cpu ... ok
+test tests::gpu_effects_match_cpu ... ok
+test tests::gpu_tint_defaults_match_after_effects_greys ... ok
+test tests::hlg_footage_for_sdr_matches_the_cpu ... ok
+test tests::hlg_to_sdr_conversion_matches_the_references_and_the_cpu ... ok
+test tests::hlg_to_sdr_conversion_reads_non_finite_channels_as_the_cpu_does ... ok
+test tests::idle_effect_calls_share_one_pool_budget ... ok
+test tests::image_read_by_an_open_encoder_is_not_reused_by_its_lent_call ... ok
+test tests::init::initialization_unwind_drains_all_scopes_before_the_next_operation ... ok
+test tests::init::opengl_adapters_get_cpu_compositing_at_once ... ok
+test tests::init::scoped_module_and_pipeline_errors_preserve_outer_scope_and_host_handler ... ok
+test tests::inpaint::edge_blend_takes_the_cpu_membrane ... ok
+test tests::inpaint::flow_agrees_with_the_cpu ... ok
+test tests::inpaint::hdr_frames_fill_like_the_cpu ... ok
+test tests::inpaint::object_fill_recovers_background_and_is_stable ... ok
+test tests::inpaint::patchmatch_agrees_with_the_cpu ... ok
+test tests::inpaint::patchmatch_beats_the_membrane_on_texture ... ok
+test tests::inpaint::patchmatch_refines_an_init_frame ... ok
+test tests::inpaint::patchmatch_survives_a_large_hole_across_levels ... ok
+test tests::inpaint::sequence_fill_with_the_device_flow_matches_the_cpu ... ok
+test tests::inpaint::small_frames_get_a_zero_flow ... ok
+test tests::inpaint::the_target_band_is_the_dilated_hole ... ok
+test tests::inpaint::the_distance_histogram_counts_every_target ... ok
+test tests::inpaint::the_gpu_runs_the_fill_itself ... ok
+test tests::inpaint::the_inpaint_kernels_are_available ... ok
+test tests::isolated_effects_decline_cpu_steps_without_download ... ok
+test tests::isolated_effects_stay_resident ... ok
+test tests::isolated_histogram_fallback_reads_input_only_once ... ok
+test tests::layer_styles_collapsed_precomps_and_cpu_fallbacks ... ok
+test tests::masks_mattes_and_preserve_transparency ... ok
+test tests::mixed_hdr_keeps_ordinary_channel_rounding_in_arithmetic_and_threshold ... ok
+test tests::motion_blur_accumulates_like_the_cpu ... ok
+test tests::native_2d_roi_declines_unsupported_frames_before_cpu_fallback ... ok
+test tests::native_2d_roi_matches_cpu_and_full_crop ... ok
+test tests::near_max_straight_hdr_agrees_with_cpu_across_effect_families ... ok
+test tests::nested_precomps_render_resident ... ok
+test tests::numerical_effects_remain_resident_on_vulkan ... ok
+test tests::particles::a_changed_gpu_producer_history_drops_a_stale_checkpoint ... ok
+test tests::particles::moving_producers_match_the_cpu_on_the_gpu ... ok
+test tests::particles::particle_effects_render_like_the_cpu ... ok
+test tests::particles::particle_systems_ii_matches_the_cpu ... ok
+test tests::particles::particle_systems_ii_with_a_keyed_birth_rate_matches_the_cpu ... ok
+test tests::particles::particle_world_matches_the_cpu ... ok
+test tests::particles::particle_world_with_a_keyed_birth_rate_matches_the_cpu ... ok
+test tests::particles::playground_cannon_matches_the_cpu_and_checkpoints_reuse ... ok
+test tests::registry_badges_match_the_gpu_implementation ... ok
+test tests::quantization_preserves_cpu_levels_and_half_step_neighbors ... ok
+test tests::readback_staging_stays_bounded_across_sizes ... ok
+test tests::mem_gate_reclaims_over_cap_and_tolerates_timeout ... ok
+test tests::repeating_sizes_over_the_budget_keep_hitting ... ok
+test tests::shader_constants_match_the_cpu ... ok
+test tests::resident_effects_decline_incomplete_coverage ... ok
+test tests::round_away_matches_f32_round_for_large_values ... ok
+test tests::sampled_gaussian_runs_on_gpu_and_matches_cpu ... ok
+test tests::shape_effect_motion::collapsed_shape_effect_motion_pairs_native_cpu_gpu_samples ... ok
+test tests::shape_effect_motion::paired_shape_effect_density_covers_fast_child_on_resident_gpu ... ok
+test tests::shape_effect_motion::returning_shape_transform_effects_keep_native_cpu_gpu_motion_blur_and_cache ... ok
+test tests::shape_effect_off_comp::shape_effects_bring_off_comp_pixels_into_view_on_cpu_and_gpu ... ok
+test tests::single_copy_readback_returns_the_exact_pixels ... ok
+test tests::skipping_the_hdr_step_on_the_gpu_matches_clip ... ok
+test tests::small_blurs_match_the_cpu ... ok
+test tests::stale_sizes_do_not_starve_a_steady_size ... ok
+test tests::static_effect_layers_draw_from_the_cache ... ok
+test tests::stroked_stencil_and_silhouette_layers_match_the_cpu ... ok
+test tests::texture_reuse_does_not_change_output ... ok
+test tests::three_d::bokeh_depth_of_field_runs_on_the_gpu ... ok
+test tests::three_d::bokeh_refuses_a_padding_the_device_cannot_hold ... ok
+test tests::three_d::classic_3d_runs_render_on_the_cpu_without_the_kernel ... ok
+test tests::three_d::depth_of_field_and_motion_blur ... ok
+test tests::three_d::intersecting_planes_and_blend_modes ... ok
+test tests::three_d::lights_specular_transmission_and_shadows ... ok
+test tests::three_d::mattes_preserve_transparency_precomps_and_adjustment_splits ... ok
+test tests::three_d::the_gpu_draws_classic_3d_runs_itself ... ok
+test tests::three_d::two_d_layer_with_a_three_d_track_matte ... ok
+test tests::three_d::wide_shadow_diffusion ... ok
+test tests::three_effect_calls_in_a_frame_reuse_one_set_of_textures ... ok
+test tests::transforms_sampling_and_resolution ... ok
+test tests::wgsl_float_literals_fit_f32 ... ok
+test tests::wgsl_grammar::checker_flags_unparenthesised_bitwise_mixes ... ok
+test tests::wgsl_grammar::shaders_parenthesise_bitwise_operators ... ok
+test tests::upload_budget_bounds_the_layer_textures_kept ... ok
+test tests::upload_budget_comes_from_the_memory_rule ... ok
+test upload::tests::staging_rows_are_padded_to_the_copy_alignment ... ok
+test tests::upload_cache_drops_textures_of_freed_buffers ... ok
+test tests::within_memory_releases_caches_when_already_retired ... ok
+test tests::within_memory_releases_caches_when_retired_during_work ... ok
+test yuv::accel_tests::comp_frame_yuv420_falls_back_when_pipeline_init_failed ... ok
+test yuv::accel_tests::comp_frame_yuv420_is_the_cpu_conversion_of_comp_frame ... ok
+test yuv::tests::sizes_exceeding_buffer_limits_are_declined ... ok
+test yuv::tests::yuv420_matches_cpu ... ok
+test yuv::tie_tests::rounding_ties_match_cpu ... ok
+
+test result: ok. 416 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 91.04s
+
+   Doc-tests effectcraft_gpu
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
