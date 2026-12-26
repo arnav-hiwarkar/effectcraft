@@ -23,14 +23,17 @@ the unmodified dependency pin. No helper, preset, or default app path changes.
   For keys, require each plane to be constant and all available reconstructed
   DC edges to equal that value. With neither edge, require the bit-depth
   midpoint. DC wins both the shortlisting and transform decisions. For
-  inter pictures, zero must be the motion predictor and the first searched
-  candidate, with exact matches in all three reconstructed reference planes.
-  It then wins at the minimum motion rate with zero error. The [AV1 prediction
+  inter pictures, require the predicted motion vector to give exact matches
+  in all three reconstructed reference planes. Only even-pixel translations
+  keep both 4:2:0 chroma planes at integer phase. Reject any extrapolation.
+  The predictor then wins at the minimum motion rate with zero error. A
+  nonzero vector still costs five estimated bits including skip and NONE,
+  below the sixteen-bit minimum for a split. The [AV1 prediction
   processes](https://aomediacodec.github.io/av1-spec/#dc-intra-prediction-process)
   define sample prediction. The cost and tie arguments depend on this
   encoder's search order and estimator.
 * After an exact match, copy reconstruction samples, set decoded flags and
-  clear block motion vectors. Skip blocks carry no coefficients. Continue
+  publish the winning motion vector. Skip blocks carry no coefficients. Continue
   through the original syntax writer and loop filter.
 * For textured blocks, stop an intra mode when even the cheapest transform
   cannot improve the incumbent. After selecting luma, price the leaf with
@@ -38,17 +41,43 @@ the unmodified dependency pin. No helper, preset, or default app path changes.
   Otherwise charge at least one bit for each UV transform. Inter wins on
   ties. Restore the saved inter state on rejection.
 
+## Repeated key-picture regions
+
+For a complete 64×64 root, look back up to four columns in the same row.
+Require equality of every input sample, reconstructed top row, left column
+and top-left corner on Y, U and V. Never use the first column as a donor.
+The seven current modes consume only those immediate edges. The first leaf
+then sees identical inputs. By induction, reconstructed edges inside both
+trees agree for later leaves as well. A new mode consuming extended edges
+would require a new proof. Never share across pictures, Q trials or rows.
+
+A match reuses a tree by index and copies reconstructed samples. The
+wavefront still publishes its bottom edge. Each column runs the ordinary
+syntax writer with live neighbour state and adapted probabilities. An
+unmatched column pays for the attempted comparisons. A late mismatch can
+be more expensive than an immediate one.
+
+## Motion candidates
+
+The vector predictor costs one estimated bit. When it is an integer
+vector, any other integer vector costs at least 4.5 bits. Regardless of
+phase, any other vector costs at least 2.5 bits. These limits use the same component
+estimator as the search. Once the actual predictor leads, use the lower
+limit to end both searches or the higher one to omit only the integer
+diamond. Costs include nonnegative luma SAD and ties retain the incumbent.
+An integer seed rounded from a fractional predictor cannot use this rule.
+
 ## Differential check for a build-capable runner
 
 Use [av1_partition_probe.rs](av1_partition_probe.rs) as an example in the
 same codec crate for each revision, with AV1 encoding and threads enabled.
-Compare the baseline alone, the first bound from EffectCraft `2c1a05f4f`,
-and the current cumulative delta. Fix the toolchain, target, build profile
-and worker count. Repeat with one and multiple workers. Run the codec's
+Use the same probe source for the baseline alone, the first bound from
+EffectCraft `2c1a05f4f`, `a67ec9ab9` before row replay and the current delta.
+Fix the toolchain, target, build profile and worker count. Repeat with one and multiple workers. Run the codec's
 unit tests too, including the differential leaf, chroma tie and rejection
 cases in this patch.
 
-Require successful completion, 40 case records on stderr and byte-identical
+Require successful completion, 44 case records on stderr and byte-identical
 stdout across revisions and worker counts. Each output frame contains its
 key flag, little-endian 64-bit packet length, packet bytes and visible
 reconstruction in Y, U, V order as little-endian 16-bit samples. Timing is
@@ -60,7 +89,8 @@ The first ten cases are original synthetic scene probes. Title bars,
 flat cards with chroma-only edits, a moving shape, an animation proxy,
 a textured footage proxy, noise, a grayscale matte, 10-bit low-bit
 variation, odd dimensions and a single UHD key picture cover different
-search paths. The other 30 stress clipping, quantizer extremes, bitrate
-control and reference changes. They do not establish real-project export
-time, continuous UHD throughput, alpha-track support or independent decoder
+search paths. The next 30 stress clipping, quantizer extremes, bitrate
+control and reference changes. The last four add repeated bands with a
+late V-only change and a two-pixel pan at both depths. They do not
+establish real-project export time, continuous UHD throughput, alpha-track support or independent decoder
 conformance. A 10× gain remains unverified.

@@ -7,6 +7,24 @@ use std::time::{Duration, Instant};
 use craft_video::av1::{Encoder, EncoderConfig, Frame, RateControl};
 
 fn sample(scene: &str, x: usize, y: usize, t: usize, plane: usize) -> u16 {
+    let step = if plane == 0 { 2 } else { 1 };
+    if scene == "pan" {
+        // A two-pixel translation gives whole coordinates on every plane.
+        let (sx, sy) = (x + step * t, y + step * t);
+        return (24 + ((sx * 7 + sy * 17 + sx / 11 * 41 + plane * 23) % 200)) as u16;
+    }
+    if scene == "bands" {
+        // A repeated background with an isolated change at the end of
+        // one V block on the second key. Keep every other plane identical.
+        if plane == 2 && t == 3 && x == 95 && y == 31 {
+            return 129;
+        }
+        let local = x % (32 * step);
+        if (8 * step..24 * step).contains(&local) {
+            return (32 + (local * 19 + y * 3 + plane * 11) % 192) as u16;
+        }
+        return 128;
+    }
     let z = x + 3 * t;
     let hash = ((z * 997 + y * 7919 + plane * 211) as u32).wrapping_mul(0x9e37_79b9) >> 25;
     let card = (32..117).contains(&x) && (23..81).contains(&y);
@@ -65,7 +83,7 @@ fn run(scene: &str, w: usize, h: usize, depth: u8, rate: RateControl, count: usi
             let (pw, ph) = if plane == 0 { (w, h) } else { (w.div_ceil(2), h.div_ceil(2)) };
             (0..pw * ph)
                 .map(|i| {
-                    let extra = if depth == 10 { ((i + t) % 4) as u16 } else { 0 };
+                    let extra = if depth == 10 && !matches!(scene, "pan" | "bands") { ((i + t) % 4) as u16 } else { 0 };
                     (sample(scene, i % pw, i / pw, t, plane) << (depth - 8)) + extra
                 })
                 .collect::<Vec<_>>()
@@ -104,6 +122,10 @@ fn main() -> io::Result<()> {
                 run("edge", w, h, depth, rate, 4, &mut out)?;
             }
         }
+    }
+    for depth in [8, 10] {
+        run("bands", 1024, 192, depth, RateControl::ConstantQ(90), 4, &mut out)?;
+        run("pan", 384, 192, depth, RateControl::ConstantQ(1), 4, &mut out)?;
     }
     out.flush()
 }
