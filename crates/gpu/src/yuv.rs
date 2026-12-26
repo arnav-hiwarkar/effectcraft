@@ -592,7 +592,10 @@ fn start_for<'a, I: Into<MovieInput>>(
     let kernel = MovieKernel {
         path,
         pipe: pipeline,
-        patch_codes: resize.is_none().then_some(conversion.output().codes),
+        patch: resize.is_none().then_some(damage::Footprint::Yuv420 {
+            codes: conversion.output().codes,
+            interleaved: !matches!(path, Path::Planar),
+        }),
         input_size: (w, h),
         layout,
         params: parameters(layout, bg, conversion),
@@ -615,6 +618,7 @@ struct Composite {
     pipeline: wgpu::ComputePipeline,
     group: wgpu::BindGroup,
     loads: u64,
+    bytes_per_load: u64,
 }
 
 impl From<GpuImage> for MovieInput {
@@ -625,8 +629,8 @@ impl From<GpuImage> for MovieInput {
 
 struct MovieKernel<'a> {
     path: Path,
-    // Only unfiltered 4:2:0 has the same footprint as the compositor.
-    patch_codes: Option<Codes420>,
+    // Only native output shares the compositor's pixel coordinates.
+    patch: Option<damage::Footprint>,
     input_size: (u32, u32),
     pipe: &'a wgpu::ComputePipeline,
     layout: Layout,
@@ -664,13 +668,13 @@ fn submit<'a, I: Into<MovieInput>>(
         }
     }
     let reused = cached.is_some();
-    let (pipe, extra, loads) = match &composite {
-        Some(c) => (&c.pipeline, Some(c), c.loads),
-        None => (pipe, None, loads),
+    let (pipe, extra, read_bytes) = match &composite {
+        Some(c) => (&c.pipeline, Some(c), c.loads * c.bytes_per_load),
+        None => (pipe, None, loads * 16),
     };
     // A fused layer contributes more than the canvas. Never stamp it.
     let frame = if extra.is_none() { crate::damage::Frame::for_canvas(e, &img) } else { None };
-    let (packed, work) = damage::plan(frame, cached.as_ref(), &kernel, target);
+    let (packed, work) = damage::plan(frame, cached.as_ref(), &kernel);
     let mut staged = 0;
     let mut buffers = if let damage::Work::Hold = work {
         cached?
@@ -681,7 +685,7 @@ fn submit<'a, I: Into<MovieInput>>(
         };
         let buffers =
             Buffers::prepare(&g.device, size, params, cached, target).map_err(|err| log::warn!(target: "effectcraft_gpu", "yuv420 buffers: {err}")).ok()?;
-        let bands = work.bands(layout, target, pipe == &yp.pipe);
+        let bands = work.bands(layout, target);
         let dispatch = Dispatch { extent, readers: bands.as_ref().map_or(1, Vec::len) };
         let encoder = record(e, yp, &img, dispatch, &buffers.output, pipe, extra);
         if let Some(staging) = &buffers.staging {
@@ -699,8 +703,8 @@ fn submit<'a, I: Into<MovieInput>>(
     let pixels = u64::from(w) * u64::from(h);
     match work {
         damage::Work::Hold => yp.held(path, pixels),
-        damage::Work::Patch(p) => yp.submitted(path, p.writes, p.active, p.loads, pixels, staged),
-        damage::Work::Full => yp.submitted(path, size, active, loads, pixels, staged),
+        damage::Work::Patch(p) => yp.submitted(path, p.writes, p.active, p.loads * 16, pixels, staged),
+        damage::Work::Full => yp.submitted(path, size, active, read_bytes, pixels, staged),
     }
     // queue_map installs the queue pin independently of the map callback.
     // The reservation also stays live through the host reader's unmap.

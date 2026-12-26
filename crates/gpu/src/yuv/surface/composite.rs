@@ -140,18 +140,38 @@ pub(in crate::yuv) fn planar(
 pub(in crate::yuv) fn render(e: &mut Enc, pipe: &YuvPipe, r: &Renderer, comp: ItemId, t: Tick, size: (u32, u32), output: Output) -> Option<MovieInput> {
     let mut tail = None;
     let mut canvas = walk::render_with_tail(e, r, comp, t, |e, ctx, layer, first| {
-        tail = prepare(e, r, ctx, layer, size).map(|draw| (draw, first));
+        tail = prepare(e, r, ctx, layer, size, first).map(|draw| (draw, first));
         tail.is_some()
     })?;
     let Some((draw, clear)) = tail else { return Some(canvas.into()) };
     let levels = r.pipe().levels;
     let repeat = matches!(output, Output::Bytes(MoviePack::Vp9Alpha(_)));
-    let composite = draw.plan(size, levels, clear, repeat).and_then(|plan| {
+    // Raw UNORM must be expanded before any interpolation, matte,
+    // accumulation or blend. Only a lone integer translation can carry
+    // the original codes straight to the final packer.
+    let mut draw = draw;
+    let mut eligible = true;
+    if draw.src.texture.format() == wgpu::TextureFormat::Rgba8Unorm {
+        let shift = match draw.at.matrices.as_slice() {
+            [m] => origin(m, draw.at.sampling, &draw.src, size),
+            _ => None,
+        };
+        eligible = draw.at.matrices.len() != 1 || shift.is_some();
+        let direct = clear && draw.opacity == 1.0 && levels == Some(255.0)
+            && draw.variant() == Variant::Single && shift.is_some_and(|xy| xy.iter().all(|v| v.fract() == 0.0));
+        if !direct {
+            draw.src = ops::quantize(e, &draw.src, 255.0);
+        }
+    }
+    let composite = eligible.then(|| draw.plan(size, levels, clear, repeat)).flatten().and_then(|plan| {
         let pipeline = pipe.composite_pipe(&e.g.device, output, plan.variant)?;
         Some(pipeline.bind(e, &draw, &plan))
     });
     if composite.is_none() {
         // A declined plan must not request either picture twice.
+        if draw.src.texture.format() == wgpu::TextureFormat::Rgba8Unorm {
+            draw.src = ops::quantize(e, &draw.src, 255.0);
+        }
         canvas = draw.place(e, &canvas, levels);
         if let Some(levels) = levels {
             canvas = ops::quantize(e, &canvas, levels);
@@ -177,7 +197,7 @@ fn bounded_sprite(img: &Image) -> bool {
     img.data.len() <= 4096 && img.data.as_flattened().iter().all(|v| v.abs() <= f32::MAX / 16.0)
 }
 
-fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, size: (u32, u32)) -> Option<Draw> {
+fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, size: (u32, u32), first: bool) -> Option<Draw> {
     if !matches!(layer.source, LayerSource::Footage { .. } | LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text)
         || layer.switches.adjustment
         || layer.blend_mode != BlendMode::Normal
@@ -196,7 +216,14 @@ fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, size: (u32, 
     }
 
     // Use the same source selection as draw_picture / composite_layer.
-    let (at, src, bounded) = if let Some(p) = walk::picture(r, ctx, layer) {
+    let (at, src, bounded) = if let Some((frame, scale)) = walk::movie_levels(r, ctx, layer) {
+        // Only a lone full-opacity layer can defer expansion to canvas_pixel.
+        // The bind below also requires a single integer-aligned tap.
+        let src = if first && opacity >= 1.0 { e.g.upload_movie_texture(&frame)? } else { e.upload_levels(&frame)? };
+        let shape = Buf { img: Image { width: src.width, height: src.height, data: Vec::new() }, offset: [0.0; 2], scale };
+        // All four components come from bytes, so no NaN or overflow is possible.
+        (r.placement(ctx, layer, &shape), src, true)
+    } else if let Some(p) = walk::picture(r, ctx, layer) {
         if p.img.is_empty() {
             return None;
         }
@@ -411,7 +438,8 @@ impl CompositePipe {
             layout: &self.layout,
             entries: &entries[..if plan.variant == Variant::Single { 2 } else { 3 }],
         });
-        Composite { semiplanar: self.semiplanar, pipeline: self.pipeline.clone(), group, loads: plan.loads, _matte: matte }
+        let bytes_per_load = if draw.src.texture.format() == wgpu::TextureFormat::Rgba8Unorm { 4 } else { 16 };
+        Composite { semiplanar: self.semiplanar, pipeline: self.pipeline.clone(), group, loads: plan.loads, bytes_per_load, _matte: matte }
     }
 }
 
@@ -817,6 +845,79 @@ mod tests {
                 };
                 let expected = pack(false);
                 assert_eq!(pack(true), expected, "{w}x{h} {:?}", mode.output());
+            }
+        }
+    }
+
+    #[test]
+    fn only_an_unmixed_movie_can_feed_unorm_taps_directly_to_the_packer() {
+        use effectcraft_project::{Footage, FootageKind, ItemKind};
+        use effectcraft_render::FloatCurve;
+        use effectcraft_render::disk_cache::Frame8;
+
+        struct Levels(Arc<Frame8>, AtomicUsize);
+        impl FootageSource for Levels {
+            fn frame(&self, _: ItemId, _: &Footage, _: Tick) -> Option<Arc<Image>> {
+                panic!("the movie already supplied the pixels")
+            }
+
+            fn frame8(&self, _: ItemId, _: &Footage, _: Tick, _: Option<(u32, u32)>, _: FloatCurve) -> Option<Arc<Frame8>> {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                Some(self.0.clone())
+            }
+        }
+
+        let Some(gpu) = gpu() else { return };
+        let g = gpu.context();
+        let pipe = g.yuv_pipe().unwrap();
+        let mut s = Scene::new(BitDepth::Bpc8);
+        let (width, height) = (s.comp.width, s.comp.height);
+        let mut top = s.footage(width, height);
+        let LayerSource::Footage { item } = &top.source else { panic!("footage layer") };
+        let ItemKind::Footage(f) = &mut s.p.item_mut(*item).unwrap().kind else { panic!("footage") };
+        f.kind = FootageKind::Video;
+        f.path = "movie.mov".into();
+        f.duration = Tick::from_seconds_f64(2.0);
+        top.switches.sampling = effectcraft_project::Sampling::Bilinear;
+        s.push(top);
+        let rgba = crate::tests::pattern(7, width, height).data.into_iter().flat_map(effectcraft_raster::quantize_px_u8).collect();
+        let source = Levels(Arc::new(Frame8 { width, height, rgba }), AtomicUsize::new(0));
+        for (dx, opacity, angle, bytes) in [
+            (0.0, 100.0, 0.0, Some(4)),
+            (-3.0, 100.0, 0.0, Some(4)),
+            (0.25, 100.0, 0.0, Some(16)),
+            (0.0, 57.0, 0.0, Some(16)),
+            (0.0, 100.0, 17.0, None),
+        ] {
+            let layer = &mut s.p.comp_mut(s.cid).unwrap().layers[0];
+            set(layer, "transform/position", v3(f64::from(width) * 0.5 + dx, f64::from(height) * 0.5));
+            set(layer, "transform/opacity", Value::Scalar(opacity));
+            set(layer, "transform/rotation", Value::Scalar(angle));
+            let mut r = Renderer::new(&s.p, &source, RenderOpts { backend: Backend::Gpu, ..opts() });
+            r.accel = Some(gpu);
+            for mode in [Conversion::Rgb8(Codes420::Eight.into()), Conversion::Rgb8(Codes420::Ten.into())] {
+                let pack = |fuse: bool| {
+                    crate::yuv::start(&mut Enc::new(g), pipe, (width, height), [0.13, 0.45, 0.71], mode, |e| {
+                        if !fuse {
+                            return walk::render(e, &r, s.cid, Tick::ZERO).map(MovieInput::from);
+                        }
+                        let input = planar(e, pipe, &r, s.cid, Tick::ZERO, (width, height), mode)?;
+                        assert_eq!(input.composite.as_ref().map(|c| c.bytes_per_load), bytes);
+                        Some(input)
+                    })
+                    .unwrap()
+                    .finish_with(|view, _| Ok(view.to_vec()))
+                    .unwrap()
+                };
+                let expected = pack(false);
+                let before = g.packed_movie_traffic();
+                let reads = source.1.load(Ordering::Relaxed);
+                assert_eq!(pack(true), expected, "offset {dx}, opacity {opacity}, angle {angle}");
+                assert_eq!(source.1.load(Ordering::Relaxed) - reads, 1);
+                if bytes == Some(4) {
+                    let visible = u64::from(width - dx.abs() as u32) * u64::from(height);
+                    assert_eq!(g.packed_movie_traffic().texture_reads - before.texture_reads, visible * 4);
+                }
             }
         }
     }
