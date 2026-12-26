@@ -30,7 +30,7 @@ pub(crate) struct YuvPipe {
     pipe: wgpu::ComputePipeline,
     movie8: std::sync::OnceLock<Option<wgpu::ComputePipeline>>,
     #[cfg(not(target_arch = "wasm32"))]
-    surface: [std::sync::OnceLock<Result<wgpu::ComputePipeline, String>>; 3],
+    surface: [[std::sync::OnceLock<Result<wgpu::ComputePipeline, String>>; 3]; 2],
     pool: Arc<Mutex<Pool>>,
     traffic: Mutex<PackedTraffic>,
 }
@@ -195,6 +195,9 @@ enum Target {
     Surface,
     #[cfg(not(target_arch = "wasm32"))]
     StagedSurface,
+    // Tight semiplanar storage that releases its map before delivery.
+    #[cfg(not(target_arch = "wasm32"))]
+    TemporarySurface { staged: bool },
     #[cfg(not(target_arch = "wasm32"))]
     Compute(u64),
 }
@@ -206,7 +209,7 @@ impl Target {
 
     fn staged(self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
-        if self == Self::StagedSurface {
+        if matches!(self, Self::StagedSurface | Self::TemporarySurface { staged: true }) {
             return true;
         }
         self == Self::Staged
@@ -217,10 +220,10 @@ impl Target {
         match self {
             Self::Staged => Usage::STORAGE | Usage::COPY_SRC,
             #[cfg(not(target_arch = "wasm32"))]
-            Self::StagedSurface => Self::Staged.usage(),
+            Self::StagedSurface | Self::TemporarySurface { staged: true } => Self::Staged.usage(),
             Self::Direct => Usage::STORAGE | Usage::MAP_READ,
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Surface => Usage::STORAGE | Usage::MAP_READ,
+            Self::Surface | Self::TemporarySurface { staged: false } => Self::Direct.usage(),
             #[cfg(not(target_arch = "wasm32"))]
             Self::Compute(_) => Usage::STORAGE,
         }
@@ -424,22 +427,7 @@ impl Pending<'_> {
     }
 }
 
-/// Ten-bit output can take either byte or floating-point RGB. Only the former
-/// has an RGB quantisation step that can be dithered.
-#[derive(Clone, Copy)]
-pub(crate) enum Conversion {
-    Rgb8(Yuv420),
-    Main10,
-}
-
-impl Conversion {
-    fn output(self) -> Yuv420 {
-        match self {
-            Self::Rgb8(to) => to,
-            Self::Main10 => Codes420::Ten.into(),
-        }
-    }
-}
+pub(crate) use effectcraft_render::Conversion420 as Conversion;
 
 impl crate::Gpu {
     pub(crate) fn start_planes(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3], conversion: Conversion) -> Option<Pending420<'_>> {
@@ -585,7 +573,7 @@ fn start_for<'a, I: Into<MovieInput>>(
         // The resize shader writes tight CbCr even in a temporary slot.
         // Planar chroma padding would inflate both staging and map traffic.
         #[cfg(not(target_arch = "wasm32"))]
-        Target::Direct | Target::Staged if resize.is_some() => layout.surface_bytes()?,
+        Target::TemporarySurface { .. } => layout.surface_bytes()?,
         _ => layout.size(),
     };
     let pixels = u64::from(ow) * u64::from(oh);

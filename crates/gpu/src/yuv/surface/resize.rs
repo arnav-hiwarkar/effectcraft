@@ -67,7 +67,7 @@ fn two_pinned_leases_leave_room_for_resized_copies_without_chroma_padding() {
         let next = submit(Target::StagedSurface).unwrap().lease(format).unwrap();
         assert!(submit(Target::StagedSurface).is_none());
         let before = *pipe.traffic.lock().unwrap();
-        let pending = submit(Target::Staged).unwrap();
+        let pending = submit(Target::TemporarySurface { staged: true }).unwrap();
         assert!(pending.layout.size() > pending.layout.surface_bytes().unwrap());
         let bytes = pending.copy_surface().unwrap();
         assert_eq!(bytes, held.bytes());
@@ -148,5 +148,49 @@ fn fused_resize_preserves_deep_ramp_across_uhd_row() {
         assert!(got.iter().zip(&want).all(|(a, b)| a.abs_diff(*b) <= 1));
         assert_eq!(detail(&got), detail(&want));
         assert!(detail(&got) > detail(&control), "byte-derived control did not expose banding");
+    }
+}
+
+#[test]
+fn planar_resize_preserves_odd_chroma_and_maps_only_the_output() {
+    use crate::yuv::tests::{assert_main10, assert_parity, ways};
+
+    let Some(gpu) = crate::tests::gpu() else { return };
+    let g = gpu.context();
+    let pipe = YuvPipe::new(&g.device).unwrap();
+    // Odd output and dyadic sampling exercise the last partial chroma
+    // cell without introducing CPU vs GPU centre-coordinate differences.
+    let (w, h) = (67, 19);
+    let size = (2 * w, 2 * h);
+    let mut img = noise(size.0, size.1, 41);
+    for pixel in &mut img.data {
+        if !pixel.iter().all(|v| v.is_finite()) {
+            *pixel = [0.0; 4];
+        }
+    }
+    let src = g.upload_image(&img).unwrap();
+    for quality in [ResizeQuality::Low, ResizeQuality::High] {
+        let scaled = match quality {
+            ResizeQuality::Low => effectcraft_raster::warp::resample(&img, w, h),
+            ResizeQuality::High => img.resize_bicubic(w, h),
+        };
+        let resize = SurfaceResize { size: (w, h), quality };
+        let pipeline = pipe.packing_pipeline(&g.device, Some(resize), false).unwrap();
+        for mode in ways().map(Conversion::Rgb8).chain([Conversion::Main10]) {
+            let before = *pipe.traffic.lock().unwrap();
+            let packing = Packing { target: Target::Staged, pipeline, resize: Some(resize) };
+            let pending = start_for(&mut Enc::new(g), &pipe, size, BG, mode, packing, |_| Some(src.clone())).unwrap();
+            let span = pending.layout.size();
+            let got = pending.finish().unwrap();
+            let after = *pipe.traffic.lock().unwrap();
+            assert_eq!(after.map_bytes - before.map_bytes, span);
+            assert_eq!(after.staging_writes - before.staging_writes, span);
+            assert!(span < u64::from(size.0 * size.1) * 16);
+            assert!(got.fits(w, h));
+            match mode {
+                Conversion::Main10 => assert_main10(gpu, &got, &scaled, BG),
+                Conversion::Rgb8(to) => assert_parity(gpu, &got, &to.over(&scaled, BG), 0.001, "resized planar 4:2:0"),
+            }
+        }
     }
 }

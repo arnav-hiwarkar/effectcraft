@@ -436,6 +436,19 @@ impl Accelerator for Gpu {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn comp_frame_resized_yuv420(
+        &self,
+        r: &Renderer,
+        comp: ItemId,
+        t: Tick,
+        bg: [f32; 3],
+        conversion: effectcraft_render::Conversion420,
+        resize: effectcraft_render::SurfaceResize,
+    ) -> Option<Pending420<'_>> {
+        self.start_resized_planes(r, comp, t, bg, conversion, resize)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn comp_frame_surface(
         &self,
         r: &Renderer,
