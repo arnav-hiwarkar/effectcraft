@@ -427,22 +427,22 @@ fn draw_resident_fx(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, can
     }
     // Share the footage picture with all layers that use the same frame and colour conversion.
     // For other inputs use the cached layer buffer.
-    let (src, offset, scale) = match picture(r, ctx, layer) {
-        Some(p) => {
-            if p.img.is_empty() {
-                return Some(Some(()));
-            }
-            let Some(src) = e.g.upload_picture(&p.img, p.conversion) else { return Some(None) };
-            (src, p.effect_offset, p.scale)
+    let (src, offset, scale) = if let Some((src, scale)) = byte_picture(e, r, ctx, layer) {
+        let origin = ctx.effect_bounds(layer).1;
+        (src, origin.map(|v| v * scale), scale)
+    } else if let Some(p) = picture(r, ctx, layer) {
+        if p.img.is_empty() {
+            return Some(Some(()));
         }
-        None => {
-            let input = r.layer_input(ctx, layer, 0)?;
-            if input.img.is_empty() {
-                return Some(Some(()));
-            }
-            let Some(src) = e.g.upload_buf(&input) else { return Some(None) };
-            (src, input.offset, input.scale)
+        let Some(src) = e.g.upload_picture(&p.img, p.conversion) else { return Some(None) };
+        (src, p.effect_offset, p.scale)
+    } else {
+        let input = r.layer_input(ctx, layer, 0)?;
+        if input.img.is_empty() {
+            return Some(Some(()));
         }
+        let Some(src) = e.g.upload_buf(&input) else { return Some(None) };
+        (src, input.offset, input.scale)
     };
     let pipe = r.pipe();
     // `layer_input` is in effect space: run the stack there, then back to layer space.
@@ -478,6 +478,20 @@ thread_local! {
 /// Shared footage pictures ([`picture`]); tests turn it off to compare.
 pub(crate) static SHARED_PICTURES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// Native movie levels are already in working space at the project depth.
+/// Placement and effect origins belong to the layer, never to the shared texture.
+pub(crate) fn movie_levels(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option<(Arc<effectcraft_render::disk_cache::Frame8>, f64)> {
+    if !SHARED_PICTURES.load(std::sync::atomic::Ordering::Relaxed) || r.profile.is_some() {
+        return None;
+    }
+    r.movie_levels(ctx, layer)
+}
+
+fn byte_picture(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option<(GpuImage, f64)> {
+    let (frame, scale) = movie_levels(r, ctx, layer)?;
+    Some((e.upload_levels(&frame)?, scale))
+}
+
 /// The layer's source as a shareable footage picture (`Renderer::footage_picture`), unless
 /// sharing is off or per-layer timings are being recorded (those time the layer-cache path).
 pub(crate) fn picture(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option<effectcraft_render::FootagePicture> {
@@ -495,13 +509,18 @@ fn draw_picture(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas:
     if (layer.switches.effects && layer.effects().is_some_and(|f| !f.children.is_empty())) || styles::active(ctx, layer) || r.pipe().to_blend().is_some() {
         return None;
     }
-    let p = picture(r, ctx, layer)?;
-    if p.img.is_empty() {
-        return Some(Some(()));
-    }
-    let Some(src) = e.g.upload_picture(&p.img, p.conversion) else { return Some(None) };
+    let (src, scale) = if let Some(input) = byte_picture(e, r, ctx, layer) {
+        input
+    } else {
+        let p = picture(r, ctx, layer)?;
+        if p.img.is_empty() {
+            return Some(Some(()));
+        }
+        let Some(src) = e.g.upload_picture(&p.img, p.conversion) else { return Some(None) };
+        (src, p.scale)
+    };
     // The placement only reads the buffer's size, offset and scale.
-    let shape = Buf { img: Image { width: p.img.width, height: p.img.height, data: Vec::new() }, offset: [0.0; 2], scale: p.scale };
+    let shape = Buf { img: Image { width: src.width, height: src.height, data: Vec::new() }, offset: [0.0; 2], scale };
     Some(composite_src(e, r, ctx, layer, &shape, src, canvas, opacity))
 }
 
@@ -511,11 +530,52 @@ fn composite_src(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, shape:
     if opacity <= 0.0 {
         return Some(());
     }
-    if r.track_matte(ctx, layer).is_none() && !layer.preserve_transparency {
-        *canvas = place_src(e, r, ctx, layer, shape, src, canvas, layer.blend_mode, opacity, r.pipe().levels)?;
+    let at = r.placement(ctx, layer, shape);
+    let levels = r.pipe().levels;
+    let track = r.track_matte(ctx, layer);
+    if track.is_none() && !layer.preserve_transparency {
+        *canvas = place_uploaded(e, canvas, &src, &at, layer.blend_mode, opacity, levels);
         return Some(());
     }
-    let iso = place_src(e, r, ctx, layer, shape, src, &e.zeros(canvas.width, canvas.height), BlendMode::Normal, 1.0, None)?;
+    // Plan the body first. Dense bodies keep the original evaluation order
+    // and need no second source resident while they are being placed.
+    if !layer.preserve_transparency
+        && let Some((m, kind)) = track
+        && m.is_active_at(ctx.time)
+        && let Some(body) = ops::Isolation::new(canvas, &src, &at, 1.0)
+    {
+        // Once evaluated, reuse the same matte on every fallback, including
+        // a missing or empty source. None here means a transparent matte.
+        let prepared = if let Some(buf) = r.layer_buf(ctx, m) {
+            let mo = ctx.opacity(m) as f32;
+            if buf.img.is_empty() || mo <= 0.0 {
+                None
+            } else {
+                let mask = e.g.upload_buf(&buf)?;
+                let pos = r.placement(ctx, m, &buf);
+                if let Some(track) = ops::Isolation::new(canvas, &mask, &pos, mo)
+                    && let Some(out) = body.composite(e, canvas, (track, kind), layer.blend_mode, opacity, levels)
+                {
+                    *canvas = out;
+                    return Some(());
+                }
+                Some((mask, pos, mo))
+            }
+        } else {
+            None
+        };
+        let clear = e.zeros(canvas.width, canvas.height);
+        let iso = place_uploaded(e, &clear, &src, &at, BlendMode::Normal, 1.0, None);
+        drop(src);
+        let mask = match prepared {
+            Some((mask, pos, mo)) => place_uploaded(e, &clear, &mask, &pos, BlendMode::Normal, mo, None),
+            None => clear,
+        };
+        return composite_iso_with(e, r, ctx, layer, iso, canvas, opacity, Some(mask), levels);
+    }
+    let clear = e.zeros(canvas.width, canvas.height);
+    let iso = place_uploaded(e, &clear, &src, &at, BlendMode::Normal, 1.0, None);
+    drop(src);
     composite_iso(e, r, ctx, layer, iso, canvas, opacity)
 }
 
@@ -559,13 +619,7 @@ fn draw_precomp(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas:
         img = ops::convert(e, &img, &c);
     }
     let shape = Buf { img: Image { width: img.width, height: img.height, data: Vec::new() }, offset, scale };
-    if r.track_matte(ctx, layer).is_some() || layer.preserve_transparency {
-        let Some(iso) = place_src(e, r, ctx, layer, &shape, img, &e.zeros(canvas.width, canvas.height), BlendMode::Normal, 1.0, None) else {
-            return Some(None);
-        };
-        return Some(composite_iso(e, r, ctx, layer, iso, canvas, opacity));
-    }
-    Some(place_src(e, r, ctx, layer, &shape, img, canvas, layer.blend_mode, opacity, pipe.levels).map(|c| *canvas = c))
+    Some(composite_src(e, r, ctx, layer, &shape, img, canvas, opacity))
 }
 
 /// Adjustment layer (`Renderer::draw_adjustment`): the effect stack runs on the comp below,
@@ -605,15 +659,16 @@ fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canv
 }
 
 fn composite_layer(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, buf: &Arc<Buf>, canvas: &mut GpuImage, opacity: f32) -> Option<()> {
-    let matte = r.track_matte(ctx, layer).is_some();
-    if !matte && !layer.preserve_transparency {
-        // The comp is quantised after the layer (8/16 bpc) in the same pass.
-        *canvas = place(e, r, ctx, layer, buf, canvas, layer.blend_mode, opacity, r.pipe().levels)?;
-        return Some(());
+    if !buf.img.is_empty() {
+        let src = e.g.upload_buf(buf)?;
+        return composite_src(e, r, ctx, layer, buf, src, canvas, opacity);
     }
-    // Render in isolation, then matte / preserve transparency, then blend.
-    let iso = place(e, r, ctx, layer, buf, &e.zeros(canvas.width, canvas.height), BlendMode::Normal, 1.0, None)?;
-    composite_iso(e, r, ctx, layer, iso, canvas, opacity)
+    // Even an empty isolated body must reach a stencil blend.
+    if r.track_matte(ctx, layer).is_some() || layer.preserve_transparency {
+        let clear = e.zeros(canvas.width, canvas.height);
+        return composite_iso(e, r, ctx, layer, clear, canvas, opacity);
+    }
+    Some(())
 }
 
 /// Track matte / Preserve Transparency on an isolated layer render, then blend.
@@ -649,18 +704,20 @@ fn track_matte(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, img: Gpu
     let Some((m, kind)) = r.track_matte(ctx, layer) else { return Some(img) };
     let mimg = match matte_img.filter(|i| (i.width, i.height) == (img.width, img.height)) {
         Some(i) => i,
-        None => {
-            let mut mimg = e.zeros(img.width, img.height);
-            if m.is_active_at(ctx.time)
-                && let Some(mb) = r.layer_buf(ctx, m)
-            {
-                let mo = ctx.opacity(m) as f32;
-                mimg = place(e, r, ctx, m, &mb, &mimg, BlendMode::Normal, mo, None)?;
-            }
-            mimg
-        }
+        None => placed_matte(e, r, ctx, m, (img.width, img.height))?,
     };
     Some(ops::matte(e, &img, &mimg, kind))
+}
+
+/// The movie packer can apply the placed matte while blending the final layer.
+pub(crate) fn placed_matte(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, m: &Layer, (w, h): (u32, u32)) -> Option<GpuImage> {
+    let blank = e.zeros(w, h);
+    if m.is_active_at(ctx.time)
+        && let Some(mb) = r.layer_buf(ctx, m)
+    {
+        return place(e, r, ctx, m, &mb, &blank, BlendMode::Normal, ctx.opacity(m) as f32, None);
+    }
+    Some(blank)
 }
 
 /// A styled layer's buffer on the GPU (none when empty) and where it lands.
@@ -750,23 +807,6 @@ fn place(
         return Some(target.clone());
     }
     let src = e.g.upload_buf(buf)?;
-    place_src(e, r, ctx, layer, buf, src, target, mode, opacity, levels)
-}
-
-/// [`place`] of a GPU image `src` shaped like `buf`.
-#[allow(clippy::too_many_arguments)]
-fn place_src(
-    e: &mut Enc,
-    r: &Renderer,
-    ctx: &EvalCtx,
-    layer: &Layer,
-    buf: &Buf,
-    src: GpuImage,
-    target: &GpuImage,
-    mode: BlendMode,
-    opacity: f32,
-    levels: Option<f32>,
-) -> Option<GpuImage> {
     Some(place_uploaded(e, target, &src, &r.placement(ctx, layer, buf), mode, opacity, levels))
 }
 
