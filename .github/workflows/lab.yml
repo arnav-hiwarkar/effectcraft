@@ -4,7 +4,7 @@ permissions: { contents: write, actions: read }
 defaults: { run: { shell: 'bash -eo pipefail {0}' } }
 jobs:
   lab:
-    strategy: { fail-fast: false, matrix: { scene: [demo, moving, title, cards, texture, pops] } }
+    strategy: { fail-fast: false, matrix: { scene: [demo, moving, title, cards, texture, pops, parts] } }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -21,6 +21,13 @@ jobs:
         run: |
           if [ $P = texture ]; then
             ffmpeg -v error -f lavfi -i mandelbrot=s=1920x1080:r=30:start_scale=0.3:end_scale=0.05:end_pts=300 -vf noise=alls=6:allf=t,format=yuv420p -frames:v 40 -f rawvideo texture.yuv
+          elif [ $P = parts ]; then
+            # small textured parts that each move their own way over a still texture
+            ffmpeg -v error -f lavfi -i "nullsrc=s=1920x1080,geq=lum='random(1)*255':cb='random(2)*255':cr='random(3)*255',gblur=sigma=3,eq=contrast=4" -frames:v 1 tex.png
+            D="[0:v]format=yuv420p,split=13[b0]"; for i in $(seq 12); do D="$D[p$i]"; done; D="$D;"
+            for i in $(seq 12); do D="$D[p$i]crop=$((16*(1+i%4))):$((16*(1+i%3))):$((130*i)):$((70*i))[c$i];"; done
+            for i in $(seq 12); do D="$D[b$((i-1))][c$i]overlay=x='mod($((150*i))+t*30*$((3+i*2))\\,1800)':y='mod($((80*i))+t*30*$(((i%5)*4))\\,1000)'[b$i];"; done
+            ffmpeg -v error -loop 1 -framerate 30 -i tex.png -filter_complex "${D%;}" -map '[b12]' -pix_fmt yuv420p -frames:v 40 -f rawvideo parts.yuv
           elif [ $P = pops ]; then
             # detailed pictures that appear at once on a flat ground, away from the edges and from block borders
             D=""; for i in 0 1 2 3 4 5; do D="$D[$((i+1)):v]crop=$((90+37*i)):$((70+29*i)):$((200*i)):$((100*i))[c$i];"; done
