@@ -82,4 +82,5 @@ fn malformed_or_excessive_rates_do_not_wrap_or_downgrade() {
     assert_eq!(caps.check(&p), Err(Refusal::RateModeUnsupported));
 }
 
+mod lifecycle;
 mod protocol;
