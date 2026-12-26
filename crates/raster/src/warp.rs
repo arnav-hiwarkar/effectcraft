@@ -115,6 +115,20 @@ pub struct WarpSource<'a> {
     reduced: Vec<(Image, Option<ClearTiles>)>,
 }
 
+struct ShutterPose {
+    at: Landing,
+    inv: Mat3,
+    depth: usize,
+    skip_clear: bool,
+    count: usize,
+}
+
+struct ShutterPlan {
+    poses: Vec<ShutterPose>,
+    bounds: [usize; 4],
+    weight: f32,
+}
+
 // Stepped animation can visit the same pose many times within a shutter.
 // Never group across another pose or approximate a subpixel transform.
 fn shutter_runs(matrices: &[Mat3]) -> impl Iterator<Item = (&Mat3, usize)> {
@@ -148,42 +162,100 @@ impl<'a> WarpSource<'a> {
     /// Accumulate an affine shutter in row scratch and blend each row once.
     /// A refusal leaves the target unchanged. The caller still owns quantisation.
     pub fn blend_shutter(&mut self, dst: &mut Image, matrices: &[Mat3], opts: &WarpOpts) -> bool {
-        if matrices.len() < 2 || opts.mode.is_stencil() || opts.clip.is_some() || self.src.is_empty() {
-            return false;
+        self.blend_shutter_changed(dst, matrices, opts, None).is_some()
+    }
+
+    /// As in [`Self::blend_shutter`], returning a conservative half-open rectangle
+    /// of writes. When the canvas is already quantised to `levels`, restore that
+    /// invariant after blending each row. Never quantise the individual samples.
+    pub fn blend_shutter_changed(&mut self, dst: &mut Image, matrices: &[Mat3], opts: &WarpOpts, levels: Option<f32>) -> Option<[u32; 4]> {
+        if opts.mode.is_stencil() || opts.clip.is_some() {
+            return None;
         }
-        // Finish planning every sample before touching the destination. A late
-        // singular transform must send the *entire* shutter to the fallback.
-        let mut samples = Vec::with_capacity(matrices.len());
+        let plan = self.plan_shutter((dst.width, dst.height), matrices, opts.sampling, None)?;
+        Some(self.draw_shutter(dst, (0, 0), plan, opts, levels))
+    }
+
+    /// Render a moving layer or matte over transparent black. Keep only the
+    /// final crop and one row of weighted sums per parallel job.
+    pub fn isolated_shutter(&mut self, size: (u32, u32), matrices: &[Mat3], sampling: Sampling, opacity: f32) -> Option<(Image, u32, u32)> {
+        self.isolated_shutter_window(size, matrices, sampling, opacity, None)
+    }
+
+    /// Restrict shutter storage to the consumer's window. Missing poses still
+    /// contribute to the denominator, and sampling uses the full canvas grid.
+    pub fn isolated_shutter_window(
+        &mut self,
+        size: (u32, u32),
+        matrices: &[Mat3],
+        sampling: Sampling,
+        opacity: f32,
+        clip: Option<Rect>,
+    ) -> Option<(Image, u32, u32)> {
+        let plan = self.plan_shutter(size, matrices, sampling, clip)?;
+        let [left, top, right, bottom] = plan.bounds;
+        let (w, h) = (right - left, bottom - top);
+        let area = u64::from(size.0) * u64::from(size.1);
+        if w as u64 * h as u64 > area - area / 4 {
+            return None;
+        }
+        let pixels = w.checked_mul(h)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(pixels).ok()?;
+        data.resize(pixels, [0.0; 4]);
+        let mut crop = Image { width: w as u32, height: h as u32, data };
+        let opts = WarpOpts { sampling, opacity, ..Default::default() };
+        self.draw_shutter(&mut crop, (left, top), plan, &opts, None);
+        Some((crop, left as u32, top as u32))
+    }
+
+    // Finish planning every sample before touching the destination or building
+    // mip levels. A late singular transform must refuse the entire shutter.
+    fn plan_shutter(&self, size: (u32, u32), matrices: &[Mat3], sampling: Sampling, clip: Option<Rect>) -> Option<ShutterPlan> {
+        if matrices.len() < 2 || self.src.is_empty() {
+            return None;
+        }
+        let mut poses = Vec::with_capacity(matrices.len());
         let mut bounds = [0; 4];
         let affine = |m: &Mat3| m.is_affine() && m.0.iter().flatten().all(|x| x.is_finite());
         for (m, count) in shutter_runs(matrices) {
             if !affine(m) {
-                return false;
+                return None;
             }
-            let Some(mut inv) = m.inverse().filter(affine) else { return false };
-            let Some(at) = Landing::new((dst.width, dst.height), self.src, m, None) else { continue };
+            let mut inv = m.inverse().filter(affine)?;
+            let limit = f64::MAX / (4.0 * f64::from(u32::MAX));
+            if !inv.0.iter().flatten().all(|v| v.abs() <= limit) {
+                return None;
+            }
+            let Some(at) = Landing::new(size, self.src, m, clip) else { continue };
             if at.cols.is_empty() || at.y.is_empty() {
                 continue;
             }
             let depth = warp_level(m, &mut inv, self.src.width, self.src.height);
             if !affine(&inv) {
-                return false;
+                return None;
             }
-            let (img, tiles) = self.level_at(depth);
-            let skip_clear = opts.sampling == Sampling::Bilinear && !is_whole_shift(&inv);
-            if skip_clear {
+            let skip_clear = sampling == Sampling::Bilinear && !is_whole_shift(&inv);
+            bounds = union(bounds, [at.cols.start, at.y.start, at.cols.end, at.y.end]);
+            poses.push(ShutterPose { at, inv, depth, skip_clear, count });
+        }
+        Some(ShutterPlan { poses, bounds, weight: 1.0 / matrices.len() as f32 })
+    }
+
+    fn draw_shutter(&mut self, dst: &mut Image, (ox, oy): (usize, usize), plan: ShutterPlan, opts: &WarpOpts, levels: Option<f32>) -> [u32; 4] {
+        let ShutterPlan { poses, bounds: [left, top, right, bottom], weight } = plan;
+        if poses.is_empty() {
+            return [0; 4];
+        }
+        for pose in &poses {
+            let (img, tiles) = self.level_at(pose.depth);
+            if pose.skip_clear {
                 tiles.get_or_insert_with(|| ClearTiles::new(img));
             }
-            bounds = union(bounds, [at.cols.start, at.y.start, at.cols.end, at.y.end]);
-            samples.push((at, inv, depth, skip_clear, count));
-        }
-        let [left, top, right, bottom] = bounds;
-        if samples.is_empty() {
-            return true;
         }
         // All mip levels are stable now. Preserve each warp's sampling origin
         // and the original matrix order, including the weight of absent samples.
-        let rows: Vec<_> = samples.iter().map(|(at, inv, depth, skip_clear, count)| {
+        let rows: Vec<_> = poses.iter().map(|ShutterPose { at, inv, depth, skip_clear, count }| {
             let (img, tiles) = if *depth == 0 {
                 (self.src, &self.clear)
             } else {
@@ -203,23 +275,53 @@ impl<'a> WarpSource<'a> {
             };
             (at.y.clone(), row, *count)
         }).collect();
-        let k = 1.0 / matrices.len() as f32;
+        let mid = left.midpoint(right);
         let stride = dst.width as usize;
         let band = (bottom - top).div_ceil(rayon::current_num_threads().saturating_mul(4));
-        dst.data[top * stride..bottom * stride].par_chunks_mut(stride).enumerate().with_min_len(band).for_each_init(
-            || vec![[0.0; 4]; right - left],
-            |scratch, (i, dst)| {
-                let y = top + i;
-                scratch.fill([0.0; 4]);
-                for (range, row, count) in &rows {
-                    if range.contains(&y) {
-                        row.draw(y, scratch, left, &ShutterSum { weight: k, count: *count });
+        dst.data[(top - oy) * stride..(bottom - oy) * stride]
+            .par_chunks_mut(stride)
+            .enumerate()
+            .with_min_len(band)
+            .map_init(
+                || vec![[0.0; 4]; right - left],
+                |scratch, (i, dst)| {
+                    let y = top + i;
+                    // Preserve addition order. Only the final blend can skip the
+                    // gap between distant poses of a stepped animation.
+                    let mut spans = [RowSpan::NONE; 2];
+                    for (range, row, count) in &rows {
+                        if range.contains(&y) {
+                            let touched = row.draw(y, scratch, left, &ShutterSum { weight, count: *count });
+                            spans[usize::from(touched.a >= mid)].include(touched);
+                        }
                     }
-                }
-                Image::blend_span(&mut dst[left..right], scratch, (left, y), opts.mode, opts.opacity, opts.seed);
-            },
-        );
-        true
+                    // Group by start so a wide rotated pose stays intact. A
+                    // crossing can close the gap. Blend overlapping sums once.
+                    let [mut first, mut last] = spans;
+                    if first.b >= last.a {
+                        first.include(last);
+                        last = RowSpan::NONE;
+                    }
+                    let mut changed = [0; 4];
+                    for span in [first, last] {
+                        if span.a >= span.b {
+                            continue;
+                        }
+                        // Include even faint filtered tails, then leave scratch clear for reuse.
+                        let sum = &mut scratch[span.a - left..span.b - left];
+                        let out = &mut dst[span.a - ox..span.b - ox];
+                        Image::blend_span(out, sum, (span.a, y), opts.mode, opts.opacity, opts.seed);
+                        if let Some(l) = levels {
+                            crate::quantize_row(out, l);
+                        }
+                        sum.fill([0.0; 4]);
+                        changed = union(changed, [span.a, y, span.b, y + 1]);
+                    }
+                    changed
+                },
+            )
+            .reduce(|| [0; 4], union)
+            .map(|v| v as u32)
     }
 
     /// A small affine placement on transparent black and its canvas origin. One
@@ -236,6 +338,12 @@ impl<'a> WarpSource<'a> {
                 return None;
             }
             let inv = m.inverse().filter(Mat3::is_affine)?;
+            // Allow headroom for both coordinates, translation and row
+            // stepping. Finite inputs alone do not ensure a finite inverse.
+            let limit = f64::MAX / (4.0 * f64::from(u32::MAX));
+            if !inv.0.iter().flatten().all(|v| v.abs() <= limit) {
+                return None;
+            }
             if let Some(at) = Landing::new(size, self.src, m, opts.clip)
                 && !at.cols.is_empty()
                 && !at.y.is_empty()
@@ -253,7 +361,13 @@ impl<'a> WarpSource<'a> {
         if w as u64 * h as u64 > area - area / 4 {
             return None;
         }
-        let mut dst = Image::new(w as u32, h as u32);
+        // A small fraction of a virtual canvas can still overflow the
+        // pixel count on 32-bit targets or the byte layout on 64-bit ones.
+        let pixels = w.checked_mul(h)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(pixels).ok()?;
+        data.resize(pixels, [0.0; 4]);
+        let mut dst = Image { width: w as u32, height: h as u32, data };
         let k = 1.0 / matrices.len() as f32;
         for (m, mut inv, Landing { x, y, cols }, count) in samples {
             let (img, tiles) = self.level(m, &mut inv);
@@ -468,6 +582,12 @@ struct RowSpan {
 
 impl RowSpan {
     const NONE: RowSpan = RowSpan { a: usize::MAX, b: 0 };
+
+    fn include(&mut self, other: Self) {
+        self.a = self.a.min(other.a);
+        self.b = self.b.max(other.b);
+    }
+
     #[inline(always)]
     fn add(&mut self, x: usize) {
         self.a = self.a.min(x);
@@ -1939,6 +2059,61 @@ mod tests {
     }
 
     #[test]
+    fn isolated_declines_unaddressable_crop_and_inverse_but_keeps_a_small_clip() {
+        let src = Image::filled(1, 1, [1.0; 4]);
+        let mut source = WarpSource::new(&src);
+        let size = (u32::MAX, u32::MAX);
+        let huge = Mat3::scale(vec2(2147483648.0, 2147483648.0));
+        assert!(source.isolated(size, &[huge], &WarpOpts::default()).is_none());
+        let opts = WarpOpts { clip: Some(Rect::new(3.0, 7.0, 20.0, 16.0)), ..Default::default() };
+        let (img, x, y) = source.isolated(size, &[huge], &opts).unwrap();
+        assert_eq!((x, y, img.width, img.height), (3, 7, 17, 9));
+        assert!(img.data.iter().all(|p| p[3] > 0.0));
+        let overflow = Mat3([[1e-299, 0.0, 1e30], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        assert!(source.isolated((103, 55), &[overflow], &opts).is_none());
+    }
+
+    #[test]
+    fn odd_matte_window_keeps_off_crop_weight_and_global_mip_sampling() {
+        let src = test_image(27, 17, 53);
+        let large = Mat3::layer_2d(vec2(13.5, 8.5), vec2(157.5, 90.5), vec2(-570.0, 840.0), -33.0);
+        let small = Mat3::layer_2d(vec2(13.5, 8.5), vec2(163.25, 90.5), vec2(29.0, 37.0), 47.0);
+        let poses = [Mat3::IDENTITY, large, large, small, Mat3::translate(vec2(-60.0, 0.0))];
+        let size = (171, 99);
+        let clip = Some(Rect::new(150.0, 78.0, 171.0, 99.0));
+        for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
+            let mut full = Image::new(size.0, size.1);
+            for m in &poses {
+                accumulate_warp(&mut full, &src, m, sampling, 1.0 / poses.len() as f32);
+            }
+            let opts = WarpOpts { sampling, clip, ..Default::default() };
+            let (crop, x, y) = WarpSource::new(&src).isolated(size, &poses, &opts).unwrap();
+            assert_eq!((x, y, crop.width, crop.height), (150, 78, 21, 21));
+            let expected = full.crop(150, 78, 21, 21);
+            let (row_crop, rx, ry) = WarpSource::new(&src).isolated_shutter_window(size, &poses, sampling, 0.75, clip).unwrap();
+            let mut blended = Image::new(expected.width, expected.height);
+            blended.blend_from(&expected, BlendMode::Normal, 0.75, 0);
+            assert_eq!((rx, ry, row_crop.width, row_crop.height), (x, y, crop.width, crop.height));
+            assert_eq!(row_crop.data, blended.data, "{sampling:?}");
+            assert!(expected.data.iter().any(|p| p[3] > 0.0));
+            assert!(crop.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{sampling:?}");
+        }
+    }
+
+    #[test]
+    fn whole_shift_can_end_at_the_last_addressable_canvas_edge() {
+        let src = Image::filled(13, 7, [1.0; 4]);
+        let edge = u32::MAX;
+        let (left, top) = (edge - 9, edge - 5);
+        let m = Mat3::translate(vec2(f64::from(left), f64::from(top)));
+        let clip = Some(Rect::new(f64::from(left), f64::from(top), f64::from(edge), f64::from(edge)));
+        let opts = WarpOpts { clip, ..Default::default() };
+        let (crop, x, y) = WarpSource::new(&src).isolated((edge, edge), &[m], &opts).unwrap();
+        assert_eq!((x, y), (left, top));
+        assert_eq!(crop, src.crop(0, 0, 9, 5));
+    }
+
+    #[test]
     fn cropped_warps_keep_canvas_sampling_and_dissolve_coordinates() {
         let src = test_image(39, 27, 13);
         let mats = [
@@ -2029,6 +2204,109 @@ mod tests {
     }
 
     #[test]
+    fn rotating_shutter_keeps_faint_blur_tails_and_clears_scratch_between_rows() {
+        let mut stripe = Image::new(139, 27);
+        for x in 10..129 {
+            let a = if x < 41 { 1e-8 } else { 0.75 };
+            stripe.data[13 * 139 + x] = [a, a * 0.5, 0.0, a];
+        }
+        let src = crate::gaussian_blur(&stripe, 2.25, 2.25, false);
+        let pose = Mat3::translate(vec2(43.25, 11.5)) * Mat3::rotate_deg(43.0) * Mat3::scale(vec2(1.45, 0.9));
+        let matrices = [
+            pose,
+            pose,
+            Mat3::translate(vec2(201.5, 44.25)) * Mat3::rotate_deg(-24.0) * Mat3::scale(vec2(-0.35, 0.35)),
+            Mat3::translate(vec2(100.0, 44.0)),
+            Mat3::translate(vec2(-500.0, 0.0)),
+        ];
+        let mut source = WarpSource::new(&src);
+        for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
+            let mut sum = Image::new(305, 221);
+            for m in &matrices {
+                accumulate_warp(&mut sum, &src, m, sampling, 1.0 / matrices.len() as f32);
+            }
+            assert!(sum.data.iter().any(|p| p[3] > 0.0 && p[3] < 1e-6));
+            for mode in [BlendMode::Normal, BlendMode::Screen, BlendMode::Dissolve] {
+                let opts = WarpOpts { sampling, mode, opacity: 0.73, seed: 83, clip: None };
+                let mut expected = if mode == BlendMode::Normal { Image::new(305, 221) } else { test_image(305, 221, 41) };
+                let mut actual = expected.clone();
+                expected.blend_from(&sum, mode, opts.opacity, opts.seed);
+                if mode == BlendMode::Normal {
+                    let (crop, x, y) = source.isolated_shutter((305, 221), &matrices, sampling, opts.opacity).unwrap();
+                    assert!(x > 0 && y > 0 && crop.width < expected.width && crop.height < expected.height);
+                    let expanded = crop.crop(-i64::from(x), -i64::from(y), expected.width, expected.height);
+                    assert!(expanded.data.iter().zip(&expected.data).all(|(p, q)| p.map(f32::to_bits) == q.map(f32::to_bits)), "{sampling:?}");
+                }
+                assert!(source.blend_shutter(&mut actual, &matrices, &opts));
+                assert!(actual.data.iter().zip(&expected.data).all(|(p, q)| p.map(f32::to_bits) == q.map(f32::to_bits)), "{sampling:?} {mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn shutter_rounds_only_after_blending_and_reports_all_changed_pixels() {
+        let src = test_image(13, 9, 17).crop(-37, -23, 97, 67);
+        let poses = [
+            Mat3::translate(vec2(7.75, 3.25)),
+            Mat3::translate(vec2(69.25, 9.0)) * Mat3::rotate_deg(58.0),
+            Mat3::translate(vec2(-250.0, 3.25)),
+        ];
+        let mut source = WarpSource::new(&src);
+        let mut sum = Image::new(119, 93);
+        for m in &poses {
+            accumulate_warp(&mut sum, &src, m, Sampling::Bilinear, 1.0 / poses.len() as f32);
+        }
+        for levels in [255.0, 32768.0] {
+            let mut base = test_image(sum.width, sum.height, 5);
+            let width = sum.width as usize;
+            for row in base.data.chunks_mut(width) {
+                crate::quantize_row(row, levels);
+            }
+            for mode in [BlendMode::Normal, BlendMode::Screen, BlendMode::DancingDissolve] {
+                let opts = WarpOpts { mode, opacity: 0.71, seed: 117, ..Default::default() };
+                let mut expected = base.clone();
+                expected.blend_from(&sum, mode, opts.opacity, opts.seed);
+                for row in expected.data.chunks_mut(width) {
+                    crate::quantize_row(row, levels);
+                }
+                let mut actual = base.clone();
+                let [l, t, r, b] = source.blend_shutter_changed(&mut actual, &poses, &opts, Some(levels)).unwrap();
+                assert!(l > 0 && t > 0 && r < sum.width && b < sum.height);
+                for (i, (p, q)) in actual.data.iter().zip(&expected.data).enumerate() {
+                    assert_eq!(p.map(f32::to_bits), q.map(f32::to_bits), "{levels} {mode:?} at {i}");
+                    if p != &base.data[i] {
+                        let (x, y) = ((i % width) as u32, (i / width) as u32);
+                        assert!((l..r).contains(&x) && (t..b).contains(&y));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stepped_shutter_gap_can_close_without_applying_the_blend_twice() {
+        let src = test_image(29, 15, 73);
+        let mut source = WarpSource::new(&src);
+        let a = Mat3::translate(vec2(5.0, 9.0));
+        let b = Mat3::translate(vec2(460.5, 9.25));
+        let crossing = Mat3::translate(vec2(28.0, 4.5)) * Mat3::scale(vec2(16.0, 1.0));
+        for poses in [[a, b, b, a], [a, b, crossing, a]] {
+            let mut sum = Image::new(503, 35);
+            for m in &poses {
+                accumulate_warp(&mut sum, &src, m, Sampling::Bilinear, 1.0 / poses.len() as f32);
+            }
+            for mode in [BlendMode::Screen, BlendMode::Dissolve] {
+                let opts = WarpOpts { mode, opacity: 0.65, seed: 197, ..Default::default() };
+                let mut expected = test_image(503, 35, 31);
+                let mut actual = expected.clone();
+                expected.blend_from(&sum, mode, opts.opacity, opts.seed);
+                assert!(source.blend_shutter(&mut actual, &poses, &opts));
+                assert!(actual.data.iter().zip(&expected.data).all(|(p, q)| p.map(f32::to_bits) == q.map(f32::to_bits)), "{mode:?}");
+            }
+        }
+    }
+
+    #[test]
     fn stepped_shutters_preserve_weight_rounding_misses_and_revisited_poses() {
         let src = test_image(19, 17, 47);
         let a = Mat3::translate(vec2(21.5, 5.5));
@@ -2074,7 +2352,12 @@ mod tests {
             assert!(!source.blend_shutter(&mut dst, &[first, last], &opts));
             assert_eq!(original, dst);
         }
+        let singular = Mat3::scale(vec2(0.0, 1.0));
+        assert!(source.isolated_shutter((47, 27), &[first, singular], Sampling::Bilinear, 0.5).is_none());
+        assert!(source.isolated_shutter((17, 11), &[first, first], Sampling::Bilinear, 0.5).is_none());
         let miss = Mat3::translate(vec2(-100.0, 0.0));
+        let (empty, _, _) = source.isolated_shutter((47, 27), &[miss, miss], Sampling::Bilinear, 0.5).unwrap();
+        assert!(empty.is_empty());
         assert!(source.blend_shutter(&mut dst, &[miss, miss], &WarpOpts::default()));
         assert_eq!(original, dst);
     }

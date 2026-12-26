@@ -36,20 +36,31 @@ pub(crate) struct Canvas {
 /// A byte canvas and any deferred layers above it. Consumers can finish
 /// row pairs without expanding to float. Valid only during the render call.
 pub struct ByteRows<'a> {
-    canvas: &'a Canvas,
+    size: (u32, u32),
+    base: Option<&'a [[u8; 4]]>,
+    waiting: &'a [Warp<Source>],
     to: Pack,
 }
 
-impl ByteRows<'_> {
+impl<'a> ByteRows<'a> {
+    /// Borrow a complete premultiplied viewer image for the existing row sinks.
+    pub(crate) fn preview(size: (u32, u32), bytes: &'a [u8], to: Pack) -> Option<Self> {
+        let (w, h) = size;
+        let (pixels, tail) = bytes.as_chunks::<4>();
+        if w == 0 || h == 0 || !w.is_multiple_of(2) || !h.is_multiple_of(2) || !tail.is_empty() || (w as usize).checked_mul(h as usize)? != pixels.len() {
+            return None;
+        }
+        Some(Self { size, base: Some(pixels), waiting: &[], to })
+    }
+
     pub fn size(&self) -> (u32, u32) {
-        (self.canvas.width, self.canvas.height)
+        self.size
     }
 
     /// Packed fill colour for omitted columns. A populated base uses
     /// its first pixel, verified against both rows before omitting pixels.
     pub fn background(&self) -> [u8; 4] {
-        let base = self.canvas.shared.as_deref().or(self.canvas.px.as_ref());
-        let mut px = [base.and_then(|pixels| pixels.first().copied()).unwrap_or_default()];
+        let mut px = [self.base.and_then(|pixels| pixels.first().copied()).unwrap_or_default()];
         self.to.convert(&mut px);
         px[0]
     }
@@ -90,21 +101,21 @@ impl ByteRows<'_> {
             scratch.clear();
             return 0..0;
         }
-        let cols = if let Some(base) = self.canvas.shared.as_deref().or(self.canvas.px.as_ref()) {
+        let cols = if let Some(base) = self.base {
             let stride = 2 * w as usize;
             let pixels = &base[pair * stride..(pair + 1) * stride];
             // Compare before packing. Deferred layers must blend with the
             // premultiplied base, including any nonuniform interior.
             if compact {
-                effectcraft_raster::warp::draw_sparse_byte_pair_over(&self.canvas.waiting, 2 * pair, pixels, base[0], scratch)
+                effectcraft_raster::warp::draw_sparse_byte_pair_over(self.waiting, 2 * pair, pixels, base[0], scratch)
             } else {
                 scratch.clear();
                 scratch.extend_from_slice(pixels);
-                effectcraft_raster::warp::draw_byte_pair_over(&self.canvas.waiting, 2 * pair, scratch);
+                effectcraft_raster::warp::draw_byte_pair_over(self.waiting, 2 * pair, scratch);
                 0..w as usize
             }
         } else {
-            effectcraft_raster::warp::draw_byte_pair(&self.canvas.waiting, 2 * pair, scratch)
+            effectcraft_raster::warp::draw_byte_pair(self.waiting, 2 * pair, scratch)
         };
         self.to.convert(scratch);
         cols
@@ -194,7 +205,12 @@ impl Canvas {
     }
 
     pub fn byte_rows(&self, to: Pack) -> Option<ByteRows<'_>> {
-        (self.img.is_none() && self.waiting.iter().all(Warp::draws_bytes)).then_some(ByteRows { canvas: self, to })
+        (self.img.is_none() && self.waiting.iter().all(Warp::draws_bytes)).then_some(ByteRows {
+            size: (self.width, self.height),
+            base: self.shared.as_deref().or(self.px.as_ref()).map(Vec::as_slice),
+            waiting: &self.waiting,
+            to,
+        })
     }
 
     /// The bytes of [`Canvas::finish`]. The image need not exist for them, if all layers of an 8 bpc
@@ -211,21 +227,23 @@ impl Canvas {
         }
     }
 
-    /// Seed a dirty span directly from the backdrop. Keep the original
-    /// coordinates for interpolation and seeded blends.
-    fn shared_part(&self, r: PxRect, to: Option<Pack>) -> Option<Vec<[u8; 4]>> {
-        let base = self.shared.as_ref()?;
-        if !r.within(self.width, self.height) || r.x0 == r.x1 || !self.waiting.iter().all(Warp::draws_bytes) {
+    /// Seed a dirty span from transparent black or either byte backing.
+    /// Keep the original coordinates for interpolation and seeded blends.
+    fn byte_part(&self, r: PxRect, to: Option<Pack>) -> Option<Vec<[u8; 4]>> {
+        if self.img.is_some() || !r.within(self.width, self.height) || r.x0 == r.x1 || !self.waiting.iter().all(Warp::draws_bytes) {
             return None;
         }
+        let base = self.shared.as_deref().or(self.px.as_ref());
         let stride = self.width as usize;
         let left = r.x0 as usize;
         let width = (r.x1 - r.x0) as usize;
         let mut part = vec![[0; 4]; width * (r.y1 - r.y0) as usize];
         part.par_chunks_exact_mut(width).enumerate().for_each(|(i, dst)| {
             let y = r.y0 as usize + i;
-            let start = y * stride + left;
-            dst.copy_from_slice(&base[start..start + width]);
+            if let Some(base) = base {
+                let start = y * stride + left;
+                dst.copy_from_slice(&base[start..start + width]);
+            }
             effectcraft_raster::warp::draw_byte_span_over(&self.waiting, y, left, dst);
             if let Some(to) = to {
                 to.convert(dst);
@@ -235,19 +253,13 @@ impl Canvas {
     }
 
     /// The bytes of [`Canvas::finish_part`].
-    pub fn pack_part(mut self, r: PxRect, to: Pack) -> Vec<u8> {
-        if let Some(part) = self.shared_part(r, Some(to)) {
+    pub fn pack_part(self, r: PxRect, to: Pack) -> Vec<u8> {
+        if let Some(part) = self.byte_part(r, Some(to)) {
             return part.into_flattened();
         }
-        self.draw_waiting(None);
-        let Some(px) = self.px.take() else { return self.finish_part(r).packed(to) };
-        let (from, width) = (self.width.max(1) as usize, (r.x1 - r.x0) as usize);
-        let mut part = vec![[0; 4]; width * (r.y1 - r.y0) as usize];
-        part.par_chunks_mut(width.max(1)).zip(px.par_chunks_exact(from).skip(r.y0 as usize)).for_each(|(part, row)| {
-            part.copy_from_slice(&row[r.x0 as usize..][..width]);
-            to.convert(part);
-        });
-        part.into_flattened()
+        // Let finish_part rasterize a deferred float stack into the tile
+        // before any draw_waiting call materializes a full canvas.
+        self.finish_part(r).packed(to)
     }
 
     /// Keep the image in bytes if they hold all of it, for the layers that wait: those are then drawn
@@ -262,7 +274,7 @@ impl Canvas {
 
     /// [`Canvas::finish`], only the pixels of `r`.
     pub fn finish_part(mut self, r: PxRect) -> Image {
-        if let Some(part) = self.shared_part(r, None) {
+        if self.shared.is_some() && let Some(part) = self.byte_part(r, None) {
             let data = part.into_par_iter().with_min_len(4096).map(expand_u8).collect();
             return Image { width: r.x1 - r.x0, height: r.y1 - r.y0, data };
         }
@@ -356,6 +368,52 @@ fn sparse_rows_reconstruct_flushed_and_shared_translucent_bases() {
                     }
                 }
                 assert_eq!(restored, full);
+            }
+        }
+    }
+}
+
+#[test]
+fn packed_damage_keeps_the_backdrop_and_dissolve_phase_across_odd_edges() {
+    use effectcraft_color::BlendMode;
+    use effectcraft_geom::{Mat3, vec2};
+    use effectcraft_raster::WarpOpts;
+    use effectcraft_raster::warp::{Known, Planned};
+
+    let size = (113, 63);
+    let mut base = vec![[21, 17, 59, 101]; 113 * 63];
+    for (i, px) in base.iter_mut().enumerate() {
+        px[0] = (i % 89) as u8;
+    }
+    let base = Arc::new(base);
+    let source = Arc::new(Buf { img: Image::filled(23, 13, [0.35, 0.08, 0.25, 0.63]), scale: 1.0, offset: [0.0; 2] });
+    let opts = WarpOpts { mode: BlendMode::Dissolve, seed: 457, opacity: 0.85, ..Default::default() };
+    let at = Mat3::translate(vec2(91.5, 49.25)) * Mat3::rotate_deg(9.0);
+    for levels in [Some(255.0), None] {
+        let draw = |backdrop| {
+            let mut canvas = Canvas::new(size.0, size.1);
+            match backdrop {
+                1 => canvas.px = Some((*base).clone()),
+                2 => canvas.shared = Some(Arc::clone(&base)),
+                _ => {}
+            }
+            let known = Known { bytes: || None, clear: || None };
+            let Planned::Later(warp) = Warp::plan(size, Source(Arc::clone(&source)), known, &at, &opts, levels) else { panic!("expected a deferred warp") };
+            canvas.draw(*warp);
+            canvas
+        };
+        for backdrop in 0..=2 {
+            let full = draw(backdrop).finish();
+            for r in [PxRect { x0: 95, y0: 51, x1: 113, y1: 63 }, PxRect { x0: 5, y0: 3, x1: 12, y1: 8 }] {
+                let part = full.crop(i64::from(r.x0), i64::from(r.y0), r.x1 - r.x0, r.y1 - r.y0);
+                for to in [Pack::Straight, Pack::Premultiplied, Pack::Alpha, Pack::Over([0.8, 0.1, 0.3])] {
+                    let canvas = draw(backdrop);
+                    let expected = part.packed(to);
+                    if levels.is_some() {
+                        assert_eq!(canvas.byte_part(r, Some(to)).unwrap().into_flattened(), expected);
+                    }
+                    assert_eq!(canvas.pack_part(r, to), expected);
+                }
             }
         }
     }

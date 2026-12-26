@@ -61,6 +61,35 @@ fn a_hold_has_one_key_and_moving_frames_have_their_own() {
 }
 
 #[test]
+fn a_viewer_device_does_not_split_the_start_of_a_software_hold() {
+    let (mut project, id, comp) = setup();
+    let at = |k| comp.frame_rate.tick_of(k);
+    let mut layer = build::layer(&mut project, &comp, "Card", LayerSource::Shape, (comp.width, comp.height), None);
+    let mut ids = build::Ids(&mut project.next_id);
+    let rect = build::shape_rect(&mut ids, [60.0, 40.0], [0.0; 2], 0.0);
+    let mut fill = build::shape_fill(&mut ids, [1.0; 4]);
+    fill.prop_mut("opacity").unwrap().keys = vec![Keyframe::new(at(0), Value::Scalar(0.0)), Keyframe::new(at(1), Value::Scalar(100.0))];
+    let group = build::shape_group(&mut ids, "Rectangle", vec![rect, fill]);
+    layer.props.sub_mut("contents").unwrap().children.push(group.into());
+    project.comp_mut(id).unwrap().layers.push(layer);
+
+    let device = super::ProbeAccel(false.into());
+    let cache = crate::LayerCache::new(1 << 20);
+    let mut r = Renderer::new(&project, &NoFootage, RenderOpts::default());
+    let pixels = |k| r.comp_frame(id, at(k)).data;
+    assert_ne!(pixels(0), pixels(1));
+    assert_eq!(pixels(1), pixels(2));
+    let held = r.held_key(id, at(1)).unwrap();
+    r.cache = Some(&cache);
+    r.accel = Some(&device);
+    assert_ne!(r.held_key(id, at(0)), Some(held));
+    assert_eq!(r.held_key(id, at(1)), Some(held));
+    assert_eq!(r.held_key(id, at(2)), Some(held));
+    r.opts.backend = crate::Backend::Gpu;
+    assert_ne!(r.held_key(id, at(1)), r.held_key(id, at(2)), "GPU layer reuse still depends on the preceding frame");
+}
+
+#[test]
 fn motion_blur_counts_the_motion_its_shutter_sees() {
     let blur = |_: &mut Project, c: &mut Comp, l: &mut Layer| {
         c.enable_motion_blur = true;
@@ -558,4 +587,104 @@ fn precomp_planning_skips_unrelated_expressions_but_tracks_late_visibility() {
     let frame = r.comp_frame(comp, times[3]);
     assert!(calls.take() > 0, "rendering still evaluates the sibling");
     assert_eq!(frame, Renderer::new(&p, &NoFootage, r.opts).comp_frame(comp, times[3]));
+}
+
+/// A changing matte on a stationary screen-sized fill only changes pixels
+/// under the two shutter footprints, including when the matte disappears.
+#[test]
+fn moving_matte_patches_match_full_frames_at_odd_edges_and_on_exit() {
+    use effectcraft_color::BlendMode;
+    use effectcraft_project::{BitDepth, MatteKind, TrackMatte};
+
+    let at = |k| FrameRate::FPS_30.tick_of(k);
+    for (kind, depth, blurred) in [
+        (MatteKind::Alpha, BitDepth::Bpc8, true),
+        (MatteKind::Luma, BitDepth::Bpc16, false),
+        (MatteKind::AlphaInverted, BitDepth::Bpc16, true),
+        (MatteKind::LumaInverted, BitDepth::Bpc8, false),
+    ] {
+        let (mut p, cid, mut comp) = setup();
+        p.settings.bit_depth = depth;
+        comp.width = 201;
+        comp.height = 101;
+        comp.enable_motion_blur = blurred;
+        let mut matte = solid(&mut p, &comp, [0.1, 0.9, 0.3], 23, 17);
+        matte.switches.video = false;
+        matte.switches.motion_blur = blurred;
+        matte.out_point = at(5);
+        position(&mut matte, &[(at(0), 4.25), (at(4), 198.75)]);
+        let mut fill = solid(&mut p, &comp, [0.8, 0.4, 0.5], comp.width, comp.height);
+        fill.blend_mode = BlendMode::Screen;
+        fill.track_matte = Some(TrackMatte { layer: matte.id, kind });
+        let back = solid(&mut p, &comp, [0.2, 0.25, 0.4], comp.width, comp.height);
+        comp.layers.extend([fill, matte, back]);
+        *p.comp_mut(cid).unwrap() = comp;
+        let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+        let rects = DrawnRects::default();
+        let mut patched = r.comp_frame_cpu(cid, at(0));
+        for k in 1..=5 {
+            let full = r.comp_frame_cpu(cid, at(k));
+            assert_ne!(patched, full);
+            let Damage::Rect(c) = r.damage(cid, at(k - 1), at(k), &rects) else { panic!("no tile for {kind:?} at {k}") };
+            assert!(c.y0 > 0 && c.y1 < full.height);
+            assert_eq!((c.x0 | c.y0) & 1, 0);
+            assert!(c.x1 == full.width || c.x1 & 1 == 0);
+            let part = r.comp_region(cid, at(k), c);
+            assert_eq!(r.comp_region_packed(cid, at(k), c, Pack::Straight), part.packed(Pack::Straight));
+            for (j, row) in part.data.chunks_exact(part.width as usize).enumerate() {
+                let i = (c.y0 as usize + j) * patched.width as usize + c.x0 as usize;
+                patched.data[i..i + row.len()].copy_from_slice(row);
+            }
+            assert!(patched.data.iter().zip(&full.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{kind:?} at {k}");
+        }
+        assert_eq!(r.damage(cid, at(5), at(6), &rects), Damage::Nothing);
+    }
+}
+
+#[test]
+fn an_inverted_matte_cannot_bound_a_changing_fill() {
+    use effectcraft_project::{BitDepth, MatteKind, TrackMatte};
+
+    let (mut p, cid) = scene(|p, comp, layer| {
+        let mut matte = layer.clone();
+        matte.switches.video = false;
+        *layer = solid(p, comp, [0.8, 0.4, 0.5], comp.width, comp.height);
+        layer.track_matte = Some(TrackMatte { layer: matte.id, kind: MatteKind::AlphaInverted });
+        layer.props.prop_mut("transform/opacity").unwrap().keys =
+            vec![Keyframe::new(Tick::ZERO, Value::Scalar(100.0)), Keyframe::new(FrameRate::FPS_30.tick_of(2), Value::Scalar(50.0))];
+        comp.layers.push(matte);
+    });
+    p.settings.bit_depth = BitDepth::Bpc8;
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let next = FrameRate::FPS_30.tick_of(1);
+    assert_ne!(r.comp_frame_cpu(cid, Tick::ZERO).get(160, 50), r.comp_frame_cpu(cid, next).get(160, 50));
+    assert_eq!(r.damage(cid, Tick::ZERO, next, &DrawnRects::default()), Damage::Whole);
+}
+
+#[test]
+fn identical_matte_centres_do_not_hide_an_excursion_inside_the_shutter() {
+    use effectcraft_project::{BitDepth, MatteKind, TrackMatte};
+
+    let frame = FrameRate::FPS_30.tick_of(1);
+    let (mut p, cid) = scene(|p, comp, layer| {
+        comp.enable_motion_blur = true;
+        let mut matte = layer.clone();
+        matte.switches.video = false;
+        matte.switches.motion_blur = true;
+        let hold = |t, x| Keyframe::new(Tick(t), Value::Vec3([x, 50.0, 0.0])).hold();
+        matte.props.prop_mut("transform/position").unwrap().keys =
+            vec![hold(0, 30.0), hold(frame.0 + frame.0 / 32, 160.0), hold(frame.0 + frame.0 / 5, 30.0)];
+        *layer = solid(p, comp, [1.0; 3], comp.width, comp.height);
+        layer.track_matte = Some(TrackMatte { layer: matte.id, kind: MatteKind::Alpha });
+        comp.layers.push(matte);
+    });
+    p.settings.bit_depth = BitDepth::Bpc8;
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let before = r.comp_frame_cpu(cid, Tick::ZERO);
+    let after = r.comp_frame_cpu(cid, frame);
+    assert_ne!(before.get(160, 50), after.get(160, 50));
+    let Damage::Rect(c) = r.damage(cid, Tick::ZERO, frame, &DrawnRects::default()) else { panic!("lost the shutter excursion") };
+    assert!(c.x0 <= 30 && c.x1 > 160);
+    let tile = r.comp_region(cid, frame, c);
+    assert_eq!(tile, after.crop(i64::from(c.x0), i64::from(c.y0), c.x1 - c.x0, c.y1 - c.y0));
 }

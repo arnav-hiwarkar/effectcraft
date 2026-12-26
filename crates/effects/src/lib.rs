@@ -103,8 +103,8 @@ use effectcraft_project::build::Ids;
 use effectcraft_project::{GroupKind, ParamUi, PropGroup, Property};
 pub use effectcraft_raster::{AuxChannels, Image};
 pub use misc::{
-    GLOW_GAIN, GLOW_KNEE, INVERT_ALPHA, INVERT_CHANNELS, blur_reach, drop_shadow_pad, glow_ab_t, glow_operation, glow_sigma, linear_wipe_axis,
-    linear_wipe_sigma, radial_wipe_sigma, radial_wipe_wedge, venetian_cover, venetian_origin,
+    GLOW_GAIN, GLOW_KNEE, INVERT_ALPHA, INVERT_CHANNELS, blur_reach, blur_reach_xy, drop_shadow_pad, glow_ab_t, glow_operation, glow_sigma,
+    linear_wipe_axis, linear_wipe_sigma, radial_wipe_sigma, radial_wipe_wedge, venetian_cover, venetian_origin,
 };
 pub use sim::particle_state;
 pub use sim3::{PgBlit, PgPlan, playground_plan, playground_state};
@@ -119,7 +119,7 @@ pub use generate3::{
     scribble_style,
 };
 pub use keying::primary as key_primary;
-pub use noise::{GrainLook, MEDIAN_MAX_RADIUS};
+pub use noise::{GrainLook, MEDIAN_MAX_RADIUS, noise_accepts_window};
 pub use textfx::{BoltPlan, TextLook, TextPass, bolt_plan, glyph_strokes, text_passes};
 pub use transition::{GridWipe, max_corner_dist, place_layer};
 pub use vr::eyes as vr_eyes;
@@ -752,9 +752,20 @@ pub trait EffectHost: Sync {
     }
 }
 
+/// Position of a cropped adjustment input in the original output raster.
+/// This is independent of the composition or layer offset, including on ROI renders.
+#[derive(Clone, Copy, Debug)]
+pub struct AdjustmentWindow {
+    pub x: u32,
+    pub y: u32,
+    pub canvas_width: u32,
+}
+
 /// Extra context the renderer may supply (all optional; `Default` is "nothing known").
 #[derive(Clone, Copy, Default)]
 pub struct EffectEnv<'a> {
+    /// Only supplied for effects proven to sample a covered adjustment window.
+    pub adjustment_window: Option<AdjustmentWindow>,
     /// The layer's masks (enabled ones, top to bottom).
     pub masks: &'a [MaskShape],
     pub host: Option<&'a dyn EffectHost>,

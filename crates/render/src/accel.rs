@@ -145,6 +145,14 @@ pub enum MasterFormat {
     Yuv444p12,
 }
 
+/// Integer window on the completed render, in scaled composition pixels.
+/// The plane size gives the extent. Exterior samples are transparent black.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MasterCrop {
+    pub source: (u32, u32),
+    pub origin: (i32, i32),
+}
+
 /// Tight host planes owned by the encoder. Chroma has full height and
 /// either full width or ceil(width / 2). Only 444 can carry coverage.
 pub struct MasterPlanes<'a> {
@@ -230,6 +238,13 @@ pub trait Accelerator: Send + Sync {
     /// dither. The colour tolerance is one output code. Alpha uses the
     /// full 12-bit range. On a decline the caller discards the entire frame.
     fn comp_frame_master(&self, _r: &Renderer, _comp: ItemId, _t: Tick, _to: MoviePack, _dst: MasterPlanes<'_>) -> Option<()> {
+        None
+    }
+
+    /// Crop before the requested alpha conversion or chroma subsampling.
+    /// Separate admission keeps native-only accelerators from accepting
+    /// a shifted window whose dimensions happen to match the original.
+    fn comp_frame_master_crop(&self, _r: &Renderer, _comp: ItemId, _t: Tick, _to: MoviePack, _crop: MasterCrop, _dst: MasterPlanes<'_>) -> Option<()> {
         None
     }
 
@@ -341,6 +356,13 @@ pub trait Accelerator: Send + Sync {
     /// thumbnails) don't, so they don't advance the pool's clock. Without it the pool never
     /// finds a stale size and keeps its first sizes, dropping newcomers.
     fn frame_end(&self) {}
+    /// A software frame finished without asking this accelerator for work.
+    /// Backends with a shared device can age their caches without waiting for
+    /// other users of the queue. A GPU attempt followed by CPU fallback still
+    /// calls [`Self::frame_end`].
+    fn cpu_frame_end(&self) {
+        self.frame_end();
+    }
     /// A render of many frames (an export) starts: [`Self::frame_memory`] measures its frames
     /// from here, not those the viewer or an earlier export rendered on the same device. Every
     /// job of a Render Queue run calls it.
@@ -622,7 +644,8 @@ impl<'a> Renderer<'a> {
     /// layers).
     pub fn run_effects_on(&self, ctx: &EvalCtx, layer: &Layer, adjustment: bool, target: &mut dyn FxTarget) {
         // `target` is used as it is: the comp below for adjustment layers (the callers).
-        self.run_effect_stack(ctx, layer, crate::pipeline::EffectStack { first: 0, adjustment, limit: usize::MAX, origin: [0.0; 2] }, None, target);
+        let stack = crate::pipeline::EffectStack { first: 0, adjustment, window: None, limit: usize::MAX, origin: [0.0; 2] };
+        self.run_effect_stack(ctx, layer, stack, None, target);
     }
 
     /// [`Renderer::run_effects_on`] for a (non-adjustment) layer's own pixels: `target` holds
@@ -630,7 +653,8 @@ impl<'a> Renderer<'a> {
     /// there. Returns the effect-space origin in layer coordinates (rebase by its negation).
     pub fn run_layer_effects_on(&self, ctx: &EvalCtx, layer: &Layer, target: &mut dyn FxTarget) -> [f64; 2] {
         let origin = ctx.effect_bounds(layer).1;
-        self.run_effect_stack(ctx, layer, crate::pipeline::EffectStack { first: 0, adjustment: false, limit: usize::MAX, origin }, None, target);
+        let stack = crate::pipeline::EffectStack { first: 0, adjustment: false, window: None, limit: usize::MAX, origin };
+        self.run_effect_stack(ctx, layer, stack, None, target);
         origin
     }
 

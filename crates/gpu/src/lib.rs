@@ -481,6 +481,18 @@ impl Accelerator for Gpu {
         self.render_master(r, comp, t, to, dst)
     }
 
+    fn comp_frame_master_crop(
+        &self,
+        r: &Renderer,
+        comp: ItemId,
+        t: Tick,
+        to: MoviePack,
+        crop: effectcraft_render::MasterCrop,
+        dst: effectcraft_render::MasterPlanes<'_>,
+    ) -> Option<()> {
+        self.render_master_window(r, comp, t, to, Some(crop), dst)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn comp_frame_resized_surface_copy(
         &self,
@@ -611,6 +623,15 @@ impl Accelerator for Gpu {
 
     fn frame_end(&self) {
         self.ctx.pool_frame_end();
+    }
+
+    fn cpu_frame_end(&self) {
+        if self.ctx.deferred().is_some() {
+            // Deferred devices still need their normal callback servicing.
+            self.ctx.pool_frame_end();
+        } else {
+            self.ctx.pool_cpu_frame_end();
+        }
     }
 
     fn pass_begin(&self) {

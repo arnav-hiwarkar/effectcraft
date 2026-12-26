@@ -357,8 +357,9 @@ pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: b
 /// Depth and alpha interpretation stay fixed for the entire MOV.
 pub(crate) fn master_candidate(job: &Cx<'_>, comp: &Comp, total: u64) -> bool {
     if !(3..=MAX_FRAMES).contains(&total)
-        || !job.comp().is_some_and(|c| std::ptr::eq(c, comp))
+        || job.comp().is_none_or(|c| !std::ptr::eq(c, comp))
         || job.settings.frame_count(comp) != total
+        || job.settings.field_render != effectcraft_project::render_queue::FieldRender::Off
         || job.choice().is_none_or(|c| c.renderer != crate::JobRenderer::Cpu)
         || comp.renderer != Renderer::Classic3D
         || comp.essential.is_some()
@@ -368,13 +369,17 @@ pub(crate) fn master_candidate(job: &Cx<'_>, comp: &Comp, total: u64) -> bool {
     {
         return false;
     }
-    comp.layers.iter().any(|layer| layer.props.any_prop(&mut |p| p.is_animated()) || layer.in_point > effectcraft_time::Tick::ZERO || layer.out_point < comp.duration)
+    comp.layers.iter().any(|layer| {
+        layer.props.any_prop(&mut |p| p.is_animated()) || layer.in_point > effectcraft_time::Tick::ZERO || layer.out_point < comp.duration
+    })
 }
 
 pub(crate) fn master_hits(job: &Cx<'_>, comp: &Comp, total: u64, room: usize) -> Option<Vec<Hit>> {
     let started = web_time::Instant::now();
     let hits = splice_hits(job, comp, total, 1, room, |layer, i| {
-        if started.elapsed() >= std::time::Duration::from_millis(50) {
+        // Poll the clock at block boundaries. Cancellation and render
+        // integrity are checked separately on every sample.
+        if i != 0 && i.is_multiple_of(64) && started.elapsed() >= std::time::Duration::from_millis(50) {
             return None;
         }
         let FrameSample::Progressive(t) = job.settings.sample(comp, i) else { return None };
@@ -499,6 +504,52 @@ mod tests {
     use effectcraft_project::{Project, Solid, build};
     use effectcraft_render::NoFootage;
     use effectcraft_time::FrameRate;
+
+    #[test]
+    fn a_trim_creates_new_master_poses_and_motion_blur_disables_the_proof() {
+        use effectcraft_project::render_queue::FieldRender;
+
+        let mut project = Project::default();
+        project.settings.bit_depth = effectcraft_project::BitDepth::Bpc16;
+        let rate = FrameRate::FPS_25;
+        let mut comp = Comp::new(64, 32, rate, rate.tick_of(12));
+        let solid = Solid { color: [0.0, 0.5, 1.0], width: 8, height: 8, pixel_aspect: 1.0 };
+        let item = project.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
+        let mut blink = build::layer(&mut project, &comp, "Blink", LayerSource::Solid { item }, (8, 8), None);
+        blink.props.prop_mut("transform/opacity").unwrap().keys =
+            (0..12).map(|i| Keyframe::new(rate.tick_of(i), Value::Scalar(if i % 2 == 0 { 10.0 } else { 90.0 }))).collect();
+        let mut trim = build::layer(&mut project, &comp, "Trim", LayerSource::Solid { item }, (8, 8), None);
+        trim.out_point = rate.tick_of(6);
+        comp.layers.push(blink);
+        comp.layers.push(trim);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let plan = |project: &Project, field_render| {
+            let job = crate::Job {
+                project,
+                footage: &NoFootage,
+                expr: None,
+                accel: None,
+                comp: id,
+                settings: &RenderSettings { field_render, ..Default::default() },
+                output: &OutputModule::for_format(OutputFormat::ProRes),
+                path: "trim.mov",
+                sink: None,
+                nested_switches: true,
+                options: crate::JobOptions { strict_footage: true, ..Default::default() },
+            };
+            let cx = Cx::new(&job);
+            let comp = cx.comp()?;
+            if !master_candidate(&cx, comp, 12) {
+                return None;
+            }
+            master_hits(&cx, comp, 12, 1 << 20)
+        };
+        let hits = plan(&project, FieldRender::Off).unwrap();
+        assert_eq!(hits.iter().map(|h| (h.at, h.source)).collect::<Vec<_>>(), [(2, 0), (3, 1), (4, 0), (5, 1), (8, 2), (9, 3), (10, 2), (11, 3)]);
+        assert!(plan(&project, FieldRender::UpperFirst).is_none());
+        project.comp_mut(id).unwrap().layers[0].switches.motion_blur = true;
+        assert!(plan(&project, FieldRender::Off).is_none());
+    }
 
     #[test]
     fn held_groups_after_an_intro_skip_a_late_pulse_and_keep_fresh_offsets() {

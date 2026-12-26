@@ -511,43 +511,52 @@ fn convert_yuv<T: Sample, O: Send>(out: &mut [O], source: YuvSource<'_, T>, k: &
 pub(crate) fn dynamic_to_image(img: &image::DynamicImage, op: AlphaOp) -> Image {
     use image::DynamicImage as D;
     let (w, h) = (img.width(), img.height());
-    if let D::ImageRgb32F(_) | D::ImageRgba32F(_) = img {
-        let px = img.to_rgba32f();
-        let raw = px.as_raw();
-        return float_to_image(w, h, op, |i| {
-            let s = &raw[i * 4..i * 4 + 4];
-            [s[0], s[1], s[2], s[3]]
-        });
-    }
-    let mut out = Image::new(w, h);
-    let wu = w as usize;
-    if wu == 0 || h == 0 {
-        return out;
-    }
+    let byte = |c: u8| U8[c as usize];
+    let word = |c: u16| f32::from(c) * (1.0 / 65535.0);
     match img {
-        D::ImageLuma16(_) | D::ImageLumaA16(_) | D::ImageRgb16(_) | D::ImageRgba16(_) => {
-            let px = img.to_rgba16();
-            let raw = px.as_raw();
-            let k = 1.0 / 65535.0;
-            out.data.par_chunks_mut(wu).enumerate().for_each(|(y, row)| {
-                for (x, o) in row.iter_mut().enumerate() {
-                    let s = &raw[(y * wu + x) * 4..(y * wu + x) * 4 + 4];
-                    *o = op.apply([s[0] as f32 * k, s[1] as f32 * k, s[2] as f32 * k], s[3] as f32 * k);
-                }
-            });
+        D::ImageLuma8(px) => integer_still(w, h, op, px.as_raw().as_chunks::<1>().0, byte),
+        D::ImageLumaA8(px) => integer_still(w, h, op, px.as_raw().as_chunks::<2>().0, byte),
+        D::ImageRgb8(px) => integer_still(w, h, op, px.as_raw().as_chunks::<3>().0, byte),
+        D::ImageRgba8(px) => integer_still(w, h, op, px.as_raw().as_chunks::<4>().0, byte),
+        D::ImageLuma16(px) => integer_still(w, h, op, px.as_raw().as_chunks::<1>().0, word),
+        D::ImageLumaA16(px) => integer_still(w, h, op, px.as_raw().as_chunks::<2>().0, word),
+        D::ImageRgb16(px) => integer_still(w, h, op, px.as_raw().as_chunks::<3>().0, word),
+        D::ImageRgba16(px) => integer_still(w, h, op, px.as_raw().as_chunks::<4>().0, word),
+        D::ImageRgb32F(px) => {
+            let (rgb, _) = px.as_raw().as_chunks::<3>();
+            float_to_image(w, h, op, |i| {
+                let [r, g, b] = rgb[i];
+                [r, g, b, 1.0]
+            })
         }
-        _ => {
-            let px = img.to_rgba8();
-            let raw = px.as_raw();
-            out.data.par_chunks_mut(wu).enumerate().for_each(|(y, row)| {
-                for (x, o) in row.iter_mut().enumerate() {
-                    let s = &raw[(y * wu + x) * 4..(y * wu + x) * 4 + 4];
-                    *o = op.apply([U8[s[0] as usize], U8[s[1] as usize], U8[s[2] as usize]], U8[s[3] as usize]);
-                }
-            });
+        D::ImageRgba32F(px) => {
+            let (rgba, _) = px.as_raw().as_chunks::<4>();
+            float_to_image(w, h, op, |i| rgba[i])
         }
+        // DynamicImage is non-exhaustive. Keep the old expansion for future layouts.
+        _ => integer_still(w, h, op, img.to_rgba8().as_raw().as_chunks::<4>().0, byte),
     }
-    out
+}
+
+// A decoded buffer can have spare samples after the last row. Only the
+// declared rectangle is a picture. Convert directly to the final float Vec.
+fn integer_still<T: Copy + Sync, const N: usize>(w: u32, h: u32, op: AlphaOp, raw: &[[T; N]], value: impl Fn(T) -> f32 + Sync) -> Image {
+    let data = raw
+        .par_iter()
+        .take(w as usize * h as usize)
+        .with_min_len(4096)
+        .map(|pixel| {
+            let (rgb, alpha) = match pixel.as_slice() {
+                [y] => ([value(*y); 3], 1.0),
+                [y, a] => ([value(*y); 3], value(*a)),
+                [r, g, b] => ([value(*r), value(*g), value(*b)], 1.0),
+                [r, g, b, a] => ([value(*r), value(*g), value(*b)], value(*a)),
+                _ => return [0.0; 4],
+            };
+            op.apply(rgb, alpha)
+        })
+        .collect();
+    Image { width: w, height: h, data }
 }
 
 /// Float RGBA (linear light, alpha straight or premultiplied as the footage says), `px(i)` for
@@ -736,6 +745,61 @@ mod tests {
         let img = image::DynamicImage::ImageRgba32F(image::ImageBuffer::from_raw(1, 1, vec![0.2140, 1.0, 4.0, 1.0]).expect("buf"));
         let p = dynamic_to_image(&img, AlphaOp::new(AlphaMode::Premultiplied, [0.0; 3])).data[0];
         assert!((p[0] - 0.5).abs() < 1e-3 && (p[1] - 1.0).abs() < 1e-5 && p[2] > 1.5, "{p:?}");
+    }
+
+    #[test]
+    fn borrowed_stills_match_expanded_rgba_for_every_layout() {
+        use image::{DynamicImage as D, ImageBuffer};
+
+        // An odd image with extra backing samples past the declared rectangle.
+        let (w, h) = (7, 3);
+        let bytes = || (0..88).map(|i| (i * 231) as u8).collect();
+        let words = || (0..88).map(|i| (i * 61169) as u16).collect();
+        let floats = || (0..88).map(|i| [-0.0, 0.25, 0.0, 0.75, -1.5, 4.0, 1.0][i % 7]).collect();
+        let cases = [
+            D::ImageLuma8(ImageBuffer::from_raw(w, h, bytes()).unwrap()),
+            D::ImageLumaA8(ImageBuffer::from_raw(w, h, bytes()).unwrap()),
+            D::ImageRgb8(ImageBuffer::from_raw(w, h, bytes()).unwrap()),
+            D::ImageRgba8(ImageBuffer::from_raw(w, h, bytes()).unwrap()),
+            D::ImageLuma16(ImageBuffer::from_raw(w, h, words()).unwrap()),
+            D::ImageLumaA16(ImageBuffer::from_raw(w, h, words()).unwrap()),
+            D::ImageRgb16(ImageBuffer::from_raw(w, h, words()).unwrap()),
+            D::ImageRgba16(ImageBuffer::from_raw(w, h, words()).unwrap()),
+            D::ImageRgb32F(ImageBuffer::from_raw(w, h, floats()).unwrap()),
+            D::ImageRgba32F(ImageBuffer::from_raw(w, h, floats()).unwrap()),
+        ];
+        for src in cases {
+            for mode in [AlphaMode::Straight, AlphaMode::Ignore, AlphaMode::Premultiplied] {
+                let op = AlphaOp::new(mode, [0.15, 0.4, 0.7]);
+                let expected: Vec<Px> = match &src {
+                    D::ImageRgb32F(_) | D::ImageRgba32F(_) => {
+                        let rgba = src.to_rgba32f();
+                        float_to_image(w, h, op, |i| rgba.as_raw().as_chunks::<4>().0[i]).data
+                    }
+                    D::ImageLuma16(_) | D::ImageLumaA16(_) | D::ImageRgb16(_) | D::ImageRgba16(_) => src
+                        .to_rgba16()
+                        .pixels()
+                        .map(|p| {
+                            let [r, g, b, a] = p.0.map(|c| f32::from(c) * (1.0 / 65535.0));
+                            op.apply([r, g, b], a)
+                        })
+                        .collect(),
+                    _ => src
+                        .to_rgba8()
+                        .pixels()
+                        .map(|p| {
+                            let [r, g, b, a] = p.0.map(|c| U8[c as usize]);
+                            op.apply([r, g, b], a)
+                        })
+                        .collect(),
+                };
+                let got = dynamic_to_image(&src, op);
+                assert_eq!(got.data.len(), (w * h) as usize);
+                for (a, b) in got.data.iter().zip(expected) {
+                    assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "{:?} {mode:?}", src.color());
+                }
+            }
+        }
     }
 
     /// The 8-bit levels of a frame expand to the float frame quantised to 8 bpc, bit for bit:
