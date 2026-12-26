@@ -58,12 +58,25 @@ fn nv12_matches_planar_over_at_edges_and_dither_coordinates() -> Result<(), Writ
                 _ => [-0.4, f32::NAN, 2.0, 1.1],
             };
         }
-        for dither in [false, true] {
-            let (y, uv) = padded(&img, bg, Format::Nv12 { dither })?;
-            let (u, v) = uv.as_chunks::<2>().0.iter().map(|&[u, v]| (u, v)).unzip();
-            let reference = Yuv420 { codes: Codes420::Eight, dither }.over(&img, bg);
-            assert_eq!(Frame420::Bits8(Planes { y, u, v }), reference);
-        }
+        check_nv12(&img, bg)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_blocks_respect_bottom_row_edits_and_position_dependent_dither() -> Result<(), WriteError> {
+    let mut img = Image::filled(97, 2, [0.5, 0.5, 0.5, 1.0]);
+    // Only the last pixel of the second row of one complete block changes.
+    img.data[97 + 47] = [0.0, 0.0, 1.0, 1.0];
+    check_nv12(&img, [0.0; 3])
+}
+
+fn check_nv12(img: &Image, bg: [f32; 3]) -> Result<(), WriteError> {
+    for dither in [false, true] {
+        let (y, uv) = padded(img, bg, Format::Nv12 { dither })?;
+        let (u, v) = uv.as_chunks::<2>().0.iter().map(|&[u, v]| (u, v)).unzip();
+        let reference = Yuv420 { codes: Codes420::Eight, dither }.over(img, bg);
+        assert_eq!(Frame420::Bits8(Planes { y, u, v }), reference);
     }
     Ok(())
 }
