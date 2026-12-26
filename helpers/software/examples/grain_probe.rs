@@ -67,14 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(score()?);
     }
     let [_, path, pin, recipe, scene, rate]: [String; 6] =
-        std::env::args().collect::<Vec<_>>().try_into().map_err(|_| "expected PATH SHA256 plain|grain|aom|synth clean|noise|i420 KBPS or score")?;
-    let provider = match recipe.as_str() {
-        "plain" => Provider::SvtAv1P10,
-        "grain" => Provider::SvtAv1P10Grain8,
-        "aom" => Provider::AomAv1Realtime8,
-        "synth" => Provider::AomAv1LumaGrain,
-        _ => return Err("expected plain, grain, aom or synth".into()),
-    };
+        std::env::args().collect::<Vec<_>>().try_into().map_err(|_| "expected PATH SHA256 plain|grain|scene|aom|synth clean|noise|i420 KBPS or score")?;
     let raw = match scene.as_str() {
         "clean" | "noise" => None,
         "i420" => {
@@ -87,6 +80,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(bytes)
         }
         _ => return Err("expected clean, noise or i420".into()),
+    };
+    let provider = match recipe.as_str() {
+        "plain" => Provider::SvtAv1P10,
+        "grain" => Provider::SvtAv1P10Grain8,
+        "scene" => {
+            let generated;
+            let first = match &raw {
+                Some(bytes) => &bytes[..640 * 360],
+                None => {
+                    generated = chart(&mut 1, 0, scene == "noise");
+                    generated.as_slice()
+                }
+            };
+            let noise = effectcraft_software::SceneNoise::estimate(640, 360, first).ok_or("insufficient scene noise")?;
+            eprintln!("scene-level {}", noise.strength());
+            Provider::SvtAv1SceneGrain(noise)
+        }
+        "aom" => Provider::AomAv1Realtime8,
+        "synth" => Provider::AomAv1LumaGrain,
+        _ => return Err("expected plain, grain, scene, aom or synth".into()),
     };
     let parse = |hex: &str| -> io::Result<[u8; 32]> {
         if !hex.is_ascii() || hex.len() != 64 {
@@ -129,7 +142,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         |packet| {
             if packet.picture == effectcraft_software::Picture::Av1ShownKey {
                 last_key = packet.index;
-                if provider == Provider::AomAv1LumaGrain {
+                if matches!(provider, Provider::AomAv1LumaGrain | Provider::SvtAv1SceneGrain(_)) {
                     eprintln!("key {last_key} {offset}");
                 }
             } else if packet.index - last_key >= request.keyint {

@@ -1,0 +1,127 @@
+//! A socket peer with real AV1 packets and all output delayed to drain.
+//! No external encoder required. This exercises host replay, not SVT rate control.
+
+use std::net::Shutdown;
+
+use craft_video::av1::{self, EncoderConfig, decode::Decoder};
+use effectcraft_software::Provider;
+
+use super::*;
+
+const Y: [u8; 4096] = [90; 4096];
+const U: [u8; 1024] = [120; 1024];
+const V: [u8; 1024] = [145; 1024];
+
+fn session(receipt: bool, remaining: usize) -> io::Result<(Hold<'static>, UnixStream)> {
+    let request = Request {
+        provider: Provider::SvtAv1P10,
+        width: 64,
+        height: 64,
+        frames: 9,
+        keyint: 3,
+        fps_num: 30000,
+        fps_den: 1001,
+        target_kbps: 1000,
+        threads: 1,
+    };
+    let (job, mut wire) = super::super::tests::session(request.keyint)?;
+    let mut cfg = EncoderConfig::new(64, 64, request.fps_num, request.fps_den);
+    cfg.keyint = request.keyint;
+    cfg.rate = av1::RateControl::ConstantQ(80);
+    let mut encoder = av1::Encoder::new(cfg).unwrap();
+    for i in 0..request.keyint {
+        wire.write_all(&0u32.to_le_bytes())?;
+        wire.write_all(&i.to_le_bytes())?;
+    }
+    for i in 0..request.keyint {
+        let picture = av1::Frame { y: &[90; 4096], u: &[120; 1024], v: &[145; 1024], y_stride: 64, uv_stride: 32 };
+        let packet = encoder.encode(&picture).unwrap();
+        wire.write_all(&1u32.to_le_bytes())?;
+        wire.write_all(&i.to_le_bytes())?;
+        wire.write_all(&(packet.data.len() as u32).to_le_bytes())?;
+        wire.write_all(&packet.data)?;
+    }
+    if receipt {
+        wire.write_all(&2u32.to_le_bytes())?;
+        wire.write_all(&request.keyint.to_le_bytes())?;
+    }
+    wire.shutdown(Shutdown::Write)?;
+    wire.set_read_timeout(Some(STALL))?;
+    Ok((Plan { request, remaining, _grant: None }.start(job), wire))
+}
+
+fn prime(hold: &mut Hold<'_>) {
+    for _ in 0..2 {
+        hold.submit(&Y, &U, &V).unwrap();
+        assert!(hold.take_packets().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn only_one_group_crosses_the_wire_and_each_copy_decodes_from_its_key() -> io::Result<()> {
+    let (mut hold, mut wire) = session(true, 8192)?;
+    prime(&mut hold);
+    let mut packets = Vec::new();
+    for i in 2..9u64 {
+        if i == 4 {
+            assert!(!hold.patch_planar(i - 2, [(0, &[]), (0, &[120]), (0, &[])]).unwrap());
+            hold.submit(&Y, &U, &V).unwrap();
+        } else if i == 5 {
+            assert!(hold.patch_planar(i - 2, [(4096, &[]), (1024, &[]), (1024, &[])]).unwrap());
+        } else {
+            assert!(hold.repeat_planar(i - 2).unwrap());
+        }
+        packets.extend(hold.take_packets().unwrap());
+        assert_eq!(hold.replayed_groups(), Some(((i + 1) as u32 / 3) - 1));
+    }
+    packets.extend(hold.finish().unwrap());
+    drop(hold);
+    let mut commands = Vec::new();
+    wire.read_to_end(&mut commands)?;
+    assert_eq!(commands, (0u32..3).flat_map(u32::to_le_bytes).collect::<Vec<_>>());
+    assert_eq!(packets.len(), 9);
+    let mut continuous = Decoder::with_threads(1);
+    for (group, samples) in packets.chunks_exact(3).enumerate() {
+        let mut seek = Decoder::with_threads(1);
+        for (i, packet) in samples.iter().enumerate() {
+            let time = (group * 3 + i) as i64 * 1001;
+            assert_eq!((packet.pts, packet.dts, packet.key), (time, time, i == 0));
+            assert_eq!(packet.data, packets[i].data);
+            let a = continuous.decode(&packet.data).unwrap();
+            let b = seek.decode(&packet.data).unwrap();
+            assert_eq!((a.len(), b.len()), (1, 1));
+            assert_eq!(a[0].planes, b[0].planes);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn no_replay_after_a_bad_drain_budget_generation_or_late_chroma_edit() -> io::Result<()> {
+    for (receipt, remaining) in [(false, 8192), (true, 1)] {
+        let (mut hold, _wire) = session(receipt, remaining)?;
+        prime(&mut hold);
+        assert!(hold.repeat_planar(0).is_err());
+        assert!(hold.take_packets().is_err());
+        assert!(hold.finish().is_err());
+    }
+    for stale in [true, false] {
+        let (mut hold, _wire) = session(true, 8192)?;
+        prime(&mut hold);
+        for i in 2..8 {
+            hold.repeat_planar(i - 2).unwrap();
+            hold.take_packets().unwrap();
+        }
+        if stale {
+            assert!(hold.repeat_planar(4).is_err());
+        } else {
+            let mut v = V;
+            v[1023] += 1;
+            assert!(hold.submit(&Y, &U, &v).is_err());
+        }
+        assert!(hold.repeat_planar(6).is_err());
+        assert!(hold.take_packets().is_err());
+        assert!(hold.finish().is_err());
+    }
+    Ok(())
+}
