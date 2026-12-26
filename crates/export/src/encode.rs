@@ -1350,7 +1350,7 @@ fn movie_runs<'c, 'a>(job: &'c Cx<'a>, comp: &'c Comp, tracks: &MovieTracks, key
         && job.options.kept.is_none()
         && job.options.hardware.is_none()
         && encoder.repeatable_interval() == Some(keyint)
-        && let Some(store) = job.timed(Stage::Render, || period_packets::PeriodPackets::new(job, comp, total, keyint, splice))
+        && let Some(mut store) = job.timed(Stage::Render, || period_packets::PeriodPackets::new(job, comp, total, keyint, splice))
         && let Some(end) = store.next_hit()
     {
         fresh_end = end;
@@ -1620,7 +1620,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
                 // Run the ordinary final flush through runs.ended(total).
                 continue;
             }
-            // On any refusal restart fresh through EOF. Otherwise both types of
+            // Invalid packets restart fresh through EOF. Both types of
             // prefetch must stop at the next hit, even after a multi-batch miss.
             drop(gops);
             gops = new_gops(i..fresh_end)?;
