@@ -95,3 +95,52 @@ Cancel is processed between requests. Force-killing the helper bypasses its
 child cleanup. The child only receives pipes, never exchange or destination
 paths. The host may impose a shorter deadline. This is source-only work.
 Compatibility, actual bitrate, quality and performance remain unmeasured.
+
+## NVENC rate-control experiments
+
+On Linux or Windows, set `EFFECTCRAFT_NVENC_TRIAL` in the provider environment
+only for an explicit, byte-changing experiment. Unset it to retain the existing
+command and black preroll. Other providers ignore this variable. Request VBR,
+no B pictures and a key interval of at least seven. The regular format, device,
+rate, exchange and IDR checks still apply.
+
+| Value | Request | Sequential sessions including the movie |
+| --- | --- | --- |
+| `control` | Same trial settings with both AQ modes and lookahead off | 1 |
+| `lookahead` | Two frames of rate-control lookahead | 6 |
+| `spatial` | Spatial adaptive quantization alone | 4 |
+| `temporal` | Temporal adaptive quantization alone | 4 |
+
+Use the same trusted executable, GPU, driver and input for every arm. P4,
+seven frames of output delay, twelve surfaces and disabled adaptive scene
+cuts keep the comparison within the existing eight-frame delivery allowance.
+The trial disables HEVC split encoding. Older installations lacking the switch
+may refuse. A `split` request fails explicitly. AVC cannot use it, and this
+bridge requires one slice and cannot establish parallel engine use for HEVC.
+
+Every session submits 15 disposable pictures of a textured background and
+a moving edge. A forced IDR at index six bounds the seven checked pictures.
+Before accepting real input, compare the coded slice lengths for two controls
+and two treatments including the retained encoder. Refuse identical arms,
+unstable lengths, missing packets or late output. Ignore non-picture data
+such as parameter sets, filler and SEI when comparing lengths. For lookahead,
+two additional sessions change only input from index three onward. The
+control must preserve the first three lengths and the treatment must change
+at least one of the first two. All opens and disposable drains share the
+existing 15-second deadline. The live encoder still owes an IDR at movie zero.
+
+Read the optional `nvenc_trial` object in the provider's `encode.opened`
+response. The ordinary CLI summary does not expose this extension.
+The observation is limited to a repeatable response on probe input. The
+driver can still substitute another setting or behave differently later.
+Equal-length output can reject a real effect. Record refusals separately
+from hardware results, including when the host subsequently uses software.
+
+For promotion, compare `control`, the original unset path and each treatment
+at four or more overlapping bitrate points. Require independent full decode,
+seek, timing and colour checks, no worse per-scene BD-rate on decoded luma,
+chroma and perceptual quality, and no worst-frame regression. Include probe
+time and peak memory. Static titles, cards and short demos can lose to startup,
+moving footage can benefit, heavy composites can hide changes, and 4K Main10
+can exhaust surface memory. Keep odd dimensions and alpha as refusal controls.
+No hardware quality or speed result is established by these probes.
