@@ -15,8 +15,8 @@ requires an Intel render node. No binary or driver is bundled.
 | `qsv-lp7-cqp`, `qsv-std7-cqp` | Same power, usage and queue controls, quantizer scale with zero bitrate | Same as AMF CQP |
 
 Replace 7 with any integer from 1 through 7. The original unsuffixed
-QSV power trials keep depth one and their bitrate policy. AMF keeps
-low-latency usage in every arm. Neither its usage nor its speed preset
+QSV power trials keep depth one and their bitrate policy. AMF uses
+low latency in the table above and transcoding in the B1 trial below. Neither its usage nor its speed preset
 certifies reduced power. See the [AMD option tables](https://github.com/GPUOpen-LibrariesAndSDKs/AMF/wiki/AMF-Encoder-Settings-and-Tuning-in-FFmpeg)
 and [FFmpeg QSV controls](https://ffmpeg.org/ffmpeg-codecs.html#QSV-Encoders).
 
@@ -29,7 +29,7 @@ Example render arguments, one trial per comparison run
 
 Leave `EFFECTCRAFT_HW_RATE` and `EFFECTCRAFT_HW_BFRAMES` unset.
 Explicit VBR is compatible only with the VBR rows. CBR and reordered
-pictures conflict with every row. VBR uses twice the target as the peak
+pictures conflict with the original rows above. VBR uses twice the target as the peak
 and one second of peak buffering. The 5% video size guard still applies
 to both modes, using the existing estimate for quality jobs. A miss
 aborts publication, including undershoot on static material.
@@ -39,11 +39,63 @@ or its counterpart. The provider filters the advertised profiles and
 controls, then checks the same row again before starting an encoder.
 The optional `requested_mode` field on `encode.opened` must match that
 suffix. The host checks the provider, profile, depth, rate request,
-geometry, cadence, key interval, zero reorder and three checked probe
-packets plus delay. CQP also requires the existing [slice checks](astra20-cqp-roi.md)
+geometry, cadence and key interval. The original rows require zero
+reorder and three checked probe packets plus delay. CQP also requires the existing [slice checks](astra20-cqp-roi.md)
 on both probe and movie. A receipt records requested switches. It cannot
 confirm the driver, clock, effective preset or physical execution.
 Pre-input refusal permits fallback. A movie failure after input is terminal.
+
+## One reordered B picture in tuned VBR
+
+Use a separate selector per comparison run. Keep both environment rate
+and B-frame overrides unset. An explicit zero B-frame override conflicts
+with B1. Compare each B1 selector with the same preset minus `b1-`.
+
+```text
+--format h264 --bitrate 12000 --video-helper amf-b1-speed-vbr=/absolute/path/to/hwencode-provider
+--format hevc --profile main10 --rate-control bitrate --bitrate 18000 --video-helper qsv-b1-lp7-vbr=/absolute/path/to/hwencode-provider
+```
+
+This works through the same pinned process bridge on Linux and Windows.
+All three AMF presets and both QSV power settings at levels 1 through 7
+are candidates. H.264 High and HEVC Main or Main10 need a positive
+bitrate and a key interval of at least three. CQP, cloned probes and
+held-surface replay have separate contracts. AMF switches usage to
+transcoding, so its comparison also measures that change. QSV keeps
+depth four. [AMD documents parameter precedence](https://github.com/GPUOpen-LibrariesAndSDKs/AMF/wiki/AMF-Encoder-Settings-and-Tuning-in-FFmpeg).
+A successful command alone cannot establish B-picture use.
+
+The provider sends twelve moving inputs and checks four packets. Its
+`b1_probe` array contains four triples of presentation index, signed
+decode index and base64 sample in decode order. The aggregate decoded
+payload limit is 512 KiB. Oversized evidence refuses admission. The
+remaining eight buffered inputs must still drain normally. The host
+binds that evidence to the provider, preset, format, dimensions, rate,
+interval, decode lead, delay, and exact VBR target, peak and buffer.
+It parses the complete samples against the movie configuration.
+
+| Header in decode order | Presentation index | Decode index |
+| --- | ---: | ---: |
+| IDR | 0 | −1 |
+| Future P anchor | 2 | 0 |
+| B | 1 | 1 |
+| Forced IDR | 3 | 2 |
+
+The movie starts on its own IDR. A single-slice B must have zero
+composition offset, an IDR one frame, and a P one or two frames.
+The existing permutation, boundary, terminal count and 5% video size
+checks remain active. At drain, read the actual count of reordered B
+pictures in the movie separately from the probe. A short or adaptive
+movie may have zero. Exclude such runs from claims of B-picture gains.
+
+The receipt separates requested peak and buffer from observed sample
+bytes, mean bitrate, slice QP range and the largest rolling decode-order
+payload rate. The window has ceil(fps) pictures, uses their exact duration
+and is omitted for shorter movies. At 30000/1001, 30 pictures span
+1.001 seconds. The rate excludes audio, container overhead and preroll.
+A window peak can exceed a configured rate without proving a VBV violation.
+None of these observations identifies an effective driver control, or
+proves decoded quality, energy savings or faster encoding.
 
 ## Falsification plan
 
@@ -117,3 +169,66 @@ This covers filter semantics only. Driver latency, encoder output,
 quality and whole-job speed remain unmeasured. Recheck on each target
 installation, including whether output appears before another input is
 needed, and include refused attempts in short-job timings.
+
+## Skip encoder submissions during an immutable hold
+
+Insert `hold-` before an AMF or QSV preset in a fixed-QP trial, for example
+`qsv-hold-lp7-cqp` or `amf-hold-speed-cqp`. Use HEVC Main or Main10 and
+a key interval from 2 through 240. Keep the original bitrate fallback
+and project quality. This trial cannot be combined with `clone-` or VBR.
+Compare against the same selector without `hold-`, with
+`EFFECTCRAFT_RETAIN_SURFACE=1` in both runs to isolate encoder work.
+The trial itself enables retained input. No helper protocol change is needed.
+
+The ordinary repeat request avoids a host upload while the encoder still
+processes each frame. The trial can skip that request too. It requires
+consecutive submissions of the same immutable semiplanar allocation.
+A fresh upload, planar picture or change of allocation ends the hold.
+There is no image similarity threshold, hash match or cross-job cache.
+
+[HEVC random access in RFC 7798](https://www.rfc-editor.org/rfc/rfc7798.html#section-1.1.2)
+distinguishes IDR boundaries from open-GOP access points. The host collects
+one complete group beginning with an IDR and waits for an actual second
+IDR before replay. It admits one base-layer IDR or TRAIL slice per sample
+with an optional leading delimiter. Extra data such as timing SEI, a
+discard-prior flag, or more than 8 MiB of group and parked packet payload
+prevents that splice. The verified fixed-QP session has zero reorder.
+
+The second IDR and any following packets in that reply batch stay pending.
+Every new repeat takes one packet from the first group, starting at its IDR
+and cycling in decode order. On a change or flush, release the pending IDR
+first, even halfway through a cycle. All submitted pictures behind it at
+the moment replay started had the same input. The helper keeps its own
+physical clock. Check each physical timestamp before shifting by the exact
+number of added samples. Movie timestamps advance in the original rational
+time base. The frame count, slice checks, key interval and 5% byte guard
+cover the resulting movie, including replay. A static image can easily
+undershoot that budget and fail publication.
+
+The final receipt reports the subset of retained frames that avoided an
+encoder submission. Never add that subset to the retained total. For a
+movie with N frames and R replayed, the submission ratio including preroll
+is (N + 11) / (N − R + 11). Count declined sessions and failed exports
+separately. No throughput, quality or successful admission is established.
+
+| Illustrative input | Key interval | Replayed | Submission ratio |
+| --- | ---: | ---: | ---: |
+| 600-frame still | 30 | 560 | 11.98× |
+| 600-frame still | 60 | 530 | 7.54× |
+| 180 frames with a 126-frame hold starting at 27 | 30 | 83 | 1.77× |
+| Same hold | 60 | 23 | 1.14× |
+| 300 distinct frames | 30 | 0 | 1.00× |
+
+These are queue calculations assuming a clean IDR every interval, eight
+frames of lag, replies in pairs, perfect surface retention and no other
+refusals. The still is a positive control. Even there, reaching 10× wall
+speed at 11.98× fewer submissions would require over 98% of baseline time
+to scale with submissions, before accounting for the cost of replay.
+
+For device validation, include a one-frame pulse between long holds, cuts
+at every phase of replay, a mid-cycle end, fractional frame rates and
+nonrepeating audio. Decode and seek from every inserted and resumed IDR.
+Compare each held reconstruction against its corresponding original group
+sample, then check the transition frame and audio alignment. Reject stale
+pixels, a dropped pulse, timestamp drift, byte-budget failure or a quality
+regression. Measure through publication, including startup and drain.
