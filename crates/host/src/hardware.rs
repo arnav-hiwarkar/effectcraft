@@ -702,6 +702,9 @@ impl HardwareJob for Job<'_> {
             None => self.description.clone(),
         }
     }
+    fn backpressure(&self) -> Option<&str> {
+        self.helper.backpressure(self.opened.job)
+    }
     fn on_hardware(&self) -> bool {
         self.opened.hardware && self.opened.bridge.is_none()
     }

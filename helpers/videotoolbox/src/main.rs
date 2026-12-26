@@ -18,6 +18,8 @@ mod engine;
 #[cfg(any(target_os = "macos", test))]
 mod picture;
 #[cfg(any(target_os = "macos", test))]
+mod pressure;
+#[cfg(any(target_os = "macos", test))]
 mod probe;
 #[cfg(any(target_os = "macos", test))]
 mod queue;
@@ -447,7 +449,10 @@ mod helper {
     }
 
     fn flush(job: &mut Job, file: &mut File, r: &Value, mode: Launch) -> Result<(Vec<Value>, Value), Refusal> {
+        let tail = job.encoder.pending();
+        let started = std::time::Instant::now();
         job.ready.extend(job.encoder.flush().map_err(encoder_error)?);
+        let drain = started.elapsed();
         let written = write(job, file, region(&r["out"]).map_err(encoder_error)?)?;
         if !job.ready.is_empty() {
             return Err(("packet_too_large", "the last compressed frames do not fit".into()));
@@ -459,6 +464,9 @@ mod helper {
         if job.config.max_frame_qp.is_some() || mode.exact_quality().is_some() {
             job.encoder.confirm().map_err(encoder_error)?;
             job.report(mode, &mut reply).map_err(encoder_error)?;
+        }
+        if let Some(receipt) = job.encoder.queue_receipt(tail, drain) {
+            reply["vt_queue_v1"] = receipt;
         }
         Ok((written, reply))
     }
