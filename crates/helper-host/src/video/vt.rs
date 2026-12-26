@@ -289,6 +289,12 @@ impl Trial {
             Verdict::Packets { packets, .. } => {
                 for packet in packets {
                     let index = self.frames;
+                    // Reply numbers track submissions. A slot can return
+                    // no pictures and the first sample can arrive at drain.
+                    // The export layer also verifies the actual IDR bytes.
+                    if index == 0 && !packet.key {
+                        return Err(Rejection::Protocol("VT first delivered sample is not marked as a key frame"));
+                    }
                     self.frames = index.checked_add(1).ok_or("VT frame count overflow")?;
                     self.bytes = self.bytes.checked_add(packet.len).ok_or("VT video byte count overflow")?;
                     if let Some(budget) = &mut self.budget {

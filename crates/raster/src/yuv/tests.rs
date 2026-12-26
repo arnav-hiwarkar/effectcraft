@@ -1,4 +1,4 @@
-use super::{Planes, rgba_to_yuv420, rgba_to_yuv420_bits, rgba_to_yuv420_pair, unit};
+use super::{Planes, rgba_to_yuv420, rgba_to_yuv420_bits, rgba_to_yuv420_mean, rgba_to_yuv420_pair, unit};
 
 #[test]
 fn split_reciprocal_matches_division_for_every_input_byte() {
@@ -171,5 +171,28 @@ fn repeated_planar_pairs_keep_both_rows_and_late_changes_at_both_depths() {
     let expected = scalar(&rgba, w, h, 1.0);
     for (got, plane) in [(bytes.y, expected.y), (bytes.u, expected.u), (bytes.v, expected.v)] {
         assert!(got.into_iter().map(u16::from).eq(plane));
+    }
+}
+
+#[test]
+fn mean_chroma_bands_match_individually_converted_pairs_and_odd_tail() {
+    for w in [1, 17, 128] {
+        let pair = picture(w, 2);
+        let mut changed = pair.clone();
+        // Only the final blue sample changes. A prefix comparison would
+        // miss both this transition and the return to the original band.
+        changed[8 * w - 2] ^= 255;
+        let mut rgba = pair.repeat(31);
+        rgba.extend(changed.repeat(27));
+        rgba.extend(pair.repeat(37));
+        rgba.extend_from_slice(&pair[..4 * w]);
+        let mut expected = Planes::default();
+        for rows in rgba.chunks(8 * w) {
+            let part = rgba_to_yuv420_mean(rows, w, rows.len() / (4 * w));
+            expected.y.extend(part.y);
+            expected.u.extend(part.u);
+            expected.v.extend(part.v);
+        }
+        assert_eq!(rgba_to_yuv420_mean(&rgba, w, rgba.len() / (4 * w)), expected);
     }
 }
