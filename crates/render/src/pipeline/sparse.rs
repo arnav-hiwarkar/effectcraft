@@ -17,8 +17,9 @@ impl Renderer<'_> {
         // As in comp_frame_cpu, with no ROI or output conversion at depth.
         // From here on even a declined crop must consume these canvases:
         // replaying a draw could re-evaluate expressions or re-read media.
-        let a = self.drawn(item, comp, first, size);
-        let b = mix.map(|(second, w)| (self.drawn(item, comp, second, size), w));
+        let draw = |time| self.draw_on(item, comp, time, Canvas::compact(size.0, size.1));
+        let a = draw(first);
+        let b = mix.map(|(second, w)| (draw(second), w));
         let bounds = match &b {
             Some((b, _)) => a.compact_bounds().and_then(|a| b.compact_bounds().map(|b| crate::layers::join_rect(a, b))),
             None => a.compact_bounds(),

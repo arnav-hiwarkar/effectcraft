@@ -26,6 +26,9 @@ pub(crate) struct Canvas {
     /// Logical dimensions never change during placement. A clear canvas can
     /// back only the clipped writes, even when the waiting budget forces a draw.
     window: Option<PxRect>,
+    /// A compact nested frame can discover its own storage window at the
+    /// first forced draw. Unlike a clip, this accounts for every write.
+    bound_flush: bool,
     /// Exactly one backing store, or none on a clear canvas. Keep an immutable
     /// 8 bpc background shared until a draw actually needs a writable image.
     shared: Option<Arc<Vec<[u8; 4]>>>,
@@ -132,18 +135,26 @@ const WAITING_LAYERS: usize = 512;
 impl Canvas {
     /// A clear one.
     pub fn new(width: u32, height: u32) -> Canvas {
-        Canvas { width, height, window: None, shared: None, px: None, img: None, waiting: Vec::new(), bytes: 0 }
+        Canvas { width, height, window: None, bound_flush: false, shared: None, px: None, img: None, waiting: Vec::new(), bytes: 0 }
+    }
+
+    pub(crate) fn compact(width: u32, height: u32) -> Canvas {
+        Canvas { bound_flush: true, ..Self::new(width, height) }
     }
 
     pub fn clipped(width: u32, height: u32, rect: PxRect) -> Canvas {
         let mut canvas = Self::new(width, height);
-        if rect.within(width, height) {
+        canvas.try_window(rect);
+        canvas
+    }
+
+    fn try_window(&mut self, rect: PxRect) {
+        if rect.within(self.width, self.height) {
             let area = u64::from(rect.x1 - rect.x0) * u64::from(rect.y1 - rect.y0);
-            if area > 0 && area <= u64::from(width) * u64::from(height) / 4 {
-                canvas.window = Some(rect);
+            if area > 0 && area <= u64::from(self.width) * u64::from(self.height) / 4 {
+                self.window = Some(rect);
             }
         }
-        canvas
     }
 
     fn storage(&self) -> (u32, u32, (u32, u32)) {
@@ -204,6 +215,17 @@ impl Canvas {
         self.waiting.push(warp);
         let canvas = self.pixels().saturating_mul(size_of::<effectcraft_raster::Px>());
         if self.bytes >= canvas / WAITING_PART || self.waiting.len() >= WAITING_LAYERS {
+            // A large source can land on a tiny part of its destination.
+            // Respect the normal source retention limit even in that case.
+            if self.bound_flush
+                && self.window.is_none()
+                && self.img.is_none()
+                && self.px.is_none()
+                && self.shared.is_none()
+                && let Some(r) = self.compact_bounds()
+            {
+                self.try_window(r);
+            }
             self.draw_waiting(None);
         }
     }
@@ -333,7 +355,10 @@ impl Canvas {
     /// have drawn outside every pending warp, and byte access can change
     /// those pixels in place. Inspect the current backing before expansion.
     pub(crate) fn compact_bounds(&self) -> Option<PxRect> {
-        if self.window.is_some() || self.img.is_some() {
+        if let Some(window) = self.window {
+            return self.bound_flush.then_some(window);
+        }
+        if self.img.is_some() {
             return None;
         }
         let mut rect = if let Some(base) = self.px.as_ref().or(self.shared.as_deref()) {
@@ -356,6 +381,11 @@ impl Canvas {
 
     /// [`Canvas::finish`], only the pixels of `r`.
     pub fn finish_part(mut self, r: PxRect) -> Image {
+        // Frame Mix or grid alignment may request a larger window. Finish
+        // pending warps in canvas coordinates, then pad only to that window.
+        if self.bound_flush && let Some(w) = self.window && w != r && self.finish_window(w) {
+            return self.finish().crop(i64::from(r.x0) - i64::from(w.x0), i64::from(r.y0) - i64::from(w.y0), r.x1 - r.x0, r.y1 - r.y0);
+        }
         if self.finish_window(r) {
             return self.finish();
         }
@@ -555,6 +585,32 @@ mod window_tests {
         let m = Mat3::translate(vec2(7.25, -6.75)) * Mat3::rotate_deg(11.0) * Mat3::scale(vec2(0.83, 1.32));
         let Planned::Later(warp) = Warp::plan(SIZE, source, known, &m, &opts, levels) else { panic!("expected affine draw") };
         canvas.draw(*warp);
+    }
+
+    #[test]
+    fn compact_flush_pads_to_the_other_sample_or_expands_for_a_late_write() {
+        let union = PxRect { x0: 12, y0: 5, x1: 131, y1: 92 };
+        for levels in [Some(255.0), Some(32768.0), None] {
+            for late in [false, true] {
+                let mut small = Canvas::compact(SIZE.0, SIZE.1);
+                let mut full = Canvas::new(SIZE.0, SIZE.1);
+                for canvas in [&mut small, &mut full] {
+                    draw(canvas, Some(WINDOW), levels, false);
+                    draw(canvas, Some(WINDOW), levels, true);
+                }
+                let (w, h, _) = small.storage();
+                assert!(w < SIZE.0 && h < SIZE.1);
+                if late {
+                    for canvas in [&mut small, &mut full] {
+                        draw(canvas, None, levels, false);
+                    }
+                    assert_eq!(small.finish().data, full.finish().data);
+                } else {
+                    let expected = full.finish().crop(i64::from(union.x0), i64::from(union.y0), union.x1 - union.x0, union.y1 - union.y0);
+                    assert_eq!(small.finish_part(union).data, expected.data);
+                }
+            }
+        }
     }
 
     #[test]
