@@ -82,7 +82,7 @@ impl YuvPipe {
             active,
             loads: pixels,
             input_size: dst.size,
-            patch_codes: None,
+            patch: Some(super::damage::Footprint::Master { full, alpha }),
         })
     }
 }
