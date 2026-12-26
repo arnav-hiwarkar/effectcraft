@@ -169,3 +169,42 @@ memory against ordinary export. Include aligned repeated cards, long
 titles with short solid transitions, unique motion, off-grid cuts, and
 4K holds. Keep disk hits separate. A high replay count alone cannot
 establish an export speedup.
+
+## Constant frame rate over long still spans
+
+Use `EFFECTCRAFT_SPLICE_REPLAY=1` with `EFFECTCRAFT_TESSERA_HOLDS=1` for
+this case. Leave variable sample durations off when comparing exports.
+The ordinary cold software HEVC writer still emits every picture with
+the original duration. Audio advances on that same presentation clock.
+
+For movies beyond 4096 pictures, groups longer than 256 pictures or
+stacks deeper than 16 layers, the planner can prove continuous still
+spans without classifying each picture. It accepts up to 64 independent
+layers of generated solids, fixed shapes, bundled titles and plain
+audio-only tracks. This proof requires progressive samples, unit layer
+stretch, 8-bpc rendering and native output geometry. It excludes mattes,
+shutters, expressions, proxies and adjustment layers. The earlier
+shutter comparison has its own limits.
+
+At each fresh group start, find the earliest possible change across
+the stack. An inactive layer can enter. An active one can leave or
+reach its next layer-relative key. Position, opacity and rotation
+may hold before the first key, after the last key or on an outgoing
+Hold segment. Linear and Bezier segments decline the proof even when
+their endpoints match. A later complete group can reuse this source
+only if its last displayed sample precedes that exclusive boundary.
+This also rules out a mixed source because its own last sample
+already meets or crosses the boundary. A final partial group stays fresh.
+
+Bound discovery to 65,536 complete groups, at most 4096 pictures per
+group and 4096 fresh groups examined. Charge the hit list as before.
+Consecutive references to the same fresh group share a retirement
+record, while every destination still passes the offset checks.
+
+The 6002-picture test expects 93 of 100 full groups to replay across
+a one-sample pulse, a returning ramp and a trim. That is a predicted
+5580 skipped render and encode inputs, with 422 remaining. The separate
+32-layer movie test compares real forward and cold-seek decodes across
+an aligned cut and the final singleton. Measure elapsed time and peak
+memory with and without splice, keeping renderer, disk state, audio,
+rate and GOP length matched. These test expectations are unmeasured.
