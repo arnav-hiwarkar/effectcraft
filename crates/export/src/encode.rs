@@ -2579,7 +2579,15 @@ mod tests {
             };
             let cx = Cx::new(&job);
             let to = Yuv420::from(codes);
-            for (channels, w, h) in [(Channels::Rgb, 258, 6), (Channels::Rgb, 256, 8), (Channels::Alpha, 258, 6)] {
+            for (channels, w, h) in [
+                (Channels::Rgb, 258, 6),
+                (Channels::Rgb, 256, 8),
+                (Channels::Rgb, 257, 5),
+                (Channels::Rgb, 260, 7),
+                (Channels::Rgb, 1, 1),
+                (Channels::Alpha, 258, 6),
+                (Channels::Alpha, 257, 7),
+            ] {
                 let rgba = cx.pixels(&img, &comp, channels, w, h);
                 let Pixels::Yuv420(mode, frame) = Input::Yuv420(to).pack(&cx, &comp, &img, channels, w, h) else { panic!("expected planes") };
                 assert_eq!(mode, to);
