@@ -460,3 +460,6 @@ mod tests {
         assert!(plan(&cx, comp, total, 3, false, 1 << 20).is_none());
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod audio;
