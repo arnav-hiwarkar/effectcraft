@@ -206,6 +206,8 @@ fn every_420_encoder_takes_the_accelerators_planes() {
         om
     };
     use {CodecProfile as P, OutputFormat as F, WebmVideoCodec as W};
+    // Enough threads for batches of more than two frames wherever the machine runs it.
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
     for (name, om, codes) in [
         ("hevc8.mp4", of(F::Hevc, P::Main, W::Vp9, Channels::Rgb), Some(Codes420::Eight)),
         ("hevc10.mp4", of(F::Hevc, P::Main10, W::Vp9, Channels::Rgb), Some(Codes420::Ten)),
@@ -218,7 +220,7 @@ fn every_420_encoder_takes_the_accelerators_planes() {
         let side = if om.format == F::WebM { 63 } else { 64 };
         p.comp_mut(cid).unwrap().width = side;
         let yuv = Fake::new(true, false, usize::MAX);
-        let a = run_as(&p, cid, Some(&yuv), &s, &om, &d.join(name));
+        let a = pool.install(|| run_as(&p, cid, Some(&yuv), &s, &om, &d.join(name)));
         let c = run_as(&p, cid, None, &s, &om, &d.join(format!("cpu-{name}")));
         assert!(a == c, "{name}: the files differ");
         assert_eq!(*yuv.asked.lock().unwrap(), codes.map(Yuv420::from), "{name}");

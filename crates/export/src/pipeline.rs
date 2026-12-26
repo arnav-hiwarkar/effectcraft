@@ -1229,8 +1229,8 @@ impl<'a> Cx<'a> {
     }
 
     /// Wait for the planes [`Cx::start_yuv420`] started at `t0`.
-    fn finish_yuv420(&self, i: u64, (w, h): (u32, u32), t0: Instant, planes: Pending420) -> Option<Frame420> {
-        let planes = planes.finish().filter(|p| p.fits(w, h))?;
+    fn finish_yuv420(&self, i: u64, (w, h): (u32, u32), to: Yuv420, t0: Instant, planes: Pending420) -> Option<Frame420> {
+        let planes = planes.finish().filter(|p| p.fits(w, h) && matches!(p, Frame420::Bits10(_)) == (to.codes == Codes420::Ten))?;
         // A frame rendered off `passes::comp_frame` ends here; on a `None` the fallback renders and ends it.
         if let Some(a) = self.job.accel {
             a.frame_end();
@@ -1244,9 +1244,11 @@ impl<'a> Cx<'a> {
 
     /// Output frames `ks` as an encoder's 4:2:0 planes: the accelerator's ([`Cx::start_yuv420`])
     /// where it can, otherwise `fallback` of the frame rendered as usual. `fallback` (the
-    /// conversion to 4:2:0) runs as part of rendering the frame, so a job that measures its
-    /// compositor ([`Cx::probe`]) times the CPU's frames with their conversion, as the
-    /// accelerator's planes already include theirs (#3725).
+    /// conversion to 4:2:0) runs as part of rendering the frame, so no more than the frames being
+    /// rendered are held as RGBA. A job that measures its compositor ([`Cx::probe`]) times the
+    /// CPU's frames with their conversion when the accelerator's planes included theirs (#3725);
+    /// when it gave none, both would pay for the same conversion, which would only hide which
+    /// compositor is faster.
     pub(crate) fn yuv420_frames<T: Send>(
         &self,
         comp: &Comp,
@@ -1260,25 +1262,44 @@ impl<'a> Cx<'a> {
         let t = Instant::now();
         self.draw_nested(comp, &ks);
         let start = |k, on| (Instant::now(), self.start_yuv420(comp, k, size, to, on));
-        let finish = |k, on, (t0, started): (Instant, Option<Pending420>)| match started.and_then(|p| self.finish_yuv420(k, size, t0, p)) {
-            Some(p) => planes(p),
-            None => fallback(k, self.frame_on(comp, k, on)),
+        let gave_planes = std::sync::atomic::AtomicBool::new(false);
+        let finish = |k, on, (t0, started): (Instant, Option<Pending420>)| match started.and_then(|p| self.finish_yuv420(k, size, to, t0, p)) {
+            Some(p) => {
+                gave_planes.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(planes(p))
+            }
+            None => {
+                let img = self.frame_on(comp, k, on);
+                let measuring = self.choice().is_none();
+                if measuring && !gave_planes.load(std::sync::atomic::Ordering::Relaxed) { Err(img) } else { Ok(fallback(k, img)) }
+            }
         };
+        let convert = |k, frame: Result<T, Image>| frame.unwrap_or_else(|img| fallback(k, img));
         let out = self.render_frames_by(
             ks,
             |k, on| finish(k, on, start(k, on)),
-            |_, frame| frame,
-            |ks, on, whole| {
-                if self.frame_times.is_some() || !self.room_ahead(size, to) {
+            convert,
+            |mut ks, on, whole| {
+                let ahead = || self.frame_times.is_none() && self.takes_planes(comp, size) && self.room_ahead(size, to);
+                if !ahead() {
                     return whole(ks);
+                }
+                let mut out = Vec::with_capacity(ks.len());
+                // The job's first GPU frame measures the memory the next ones have.
+                if !self.gpu_rendered.load(std::sync::atomic::Ordering::Relaxed) && !ks.is_empty() {
+                    let rest = ks.split_off(1);
+                    out.extend(whole(std::mem::replace(&mut ks, rest)));
+                    if !ahead() {
+                        out.extend(whole(ks));
+                        return out;
+                    }
                 }
                 // One frame at a time on the GPU: while it works, the next is recorded. (The
                 // frame's working textures are free for the next one as soon as it is submitted:
                 // the device runs them in order. Only its planes are held twice.)
-                let mut out = Vec::with_capacity(ks.len());
                 let mut wait = |(k, frame): (u64, (Instant, Option<Pending420>))| {
                     let t0 = frame.0;
-                    out.push(finish(k, on, frame));
+                    out.push(convert(k, finish(k, on, frame)));
                     t0.elapsed() > AHEAD_MAX_FRAME
                 };
                 let mut pending = None;
@@ -1308,15 +1329,20 @@ impl<'a> Cx<'a> {
     }
 
     /// Whether the GPU, rendering one frame at a time, may be given the next frame's commands while
-    /// it works on one: its memory has room for the planes of a second frame (a storage buffer and
-    /// the one read back), as far as it is known.
+    /// it works on one: beyond what the caches may still grow by, its memory has room for the
+    /// planes of a second frame (a storage buffer and the one read back), as far as it is known.
     fn room_ahead(&self, (w, h): (u32, u32), to: Yuv420) -> bool {
         let caps = self.inflight();
         let sample = if to.codes == Codes420::Ten { 2 } else { 1 };
-        let planes = 2 * 2 * sample * u64::from(w) * u64::from(h);
+        // (more than the planes' 1.5 samples a pixel; the device pads the rows)
+        let planes = 2 * 2 * sample * u64::from(w).next_multiple_of(8) * u64::from(h.next_multiple_of(2));
         caps.gpu == Some(1)
             && caps.cpu.is_none_or(|n| n > 1)
-            && self.job.accel.and_then(|a| a.frame_memory()).is_none_or(|m| m.frame < m.budget && m.budget.saturating_sub(m.peak) >= planes)
+            && self
+                .job
+                .accel
+                .and_then(|a| a.frame_memory())
+                .is_none_or(|m| m.frame < m.budget && m.budget.saturating_sub(m.peak).saturating_sub(m.reserve) >= planes)
     }
 
     /// Output frames `ks` as a movie encoder takes them: RGBA8, or `yuv` planes. `held` has the
@@ -1335,9 +1361,7 @@ impl<'a> Cx<'a> {
             // Frames the accelerator can convert itself come back as planes (12 MB, 25 at 10 bits,
             // instead of 133 MB of RGBA f32 read back at 4K); everything else renders and converts.
             // Deferred readbacks (a browser worker) keep their pass-based path: no blocking there.
-            Some(to) if channels == Channels::Rgb && self.takes_planes(comp, (w, h)) => {
-                self.yuv420_frames(comp, ks, (w, h), to, |p| Pixels::Yuv420(to, p), render)
-            }
+            Some(to) if channels == Channels::Rgb && !self.deferred() => self.yuv420_frames(comp, ks, (w, h), to, |p| Pixels::Yuv420(to, p), render),
             _ => self.frames(comp, ks, render).await,
         })
         .await
@@ -2197,28 +2221,21 @@ mod tests {
         }
     }
 
-    /// #3725: the GPU's H.264 frames come back converted to 4:2:0, so the CPU's frames are timed
-    /// with their conversion too. A near-empty comp renders on the CPU in no time, but its
-    /// frames convert slowly here: Auto must not pick the CPU on the render alone.
-    #[test]
-    fn auto_times_the_cpus_h264_frames_with_their_conversion() {
-        if overridden(&[RENDERER_ENV]) {
-            return;
-        }
+    /// 12 frames of a near-empty comp as H.264 planes from a job that measures its compositor:
+    /// `true` for the accelerator's planes, `convert` of the job for the frames it left.
+    fn measured_h264(accel: &dyn effectcraft_render::Accelerator, convert: impl Fn(&Cx) + Sync + Send) -> (Choice, Vec<bool>) {
         use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
         let (settings, output) = (RenderSettings::default(), OutputModule::for_format(OutputFormat::H264));
         let mut p = Project::default();
         p.settings.gpu_acceleration = true;
         let comp = Comp::new(16, 8, effectcraft_time::FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
         let cid = p.add_item("Comp", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
-        let planes = effectcraft_raster::yuv::Planes { y: vec![0; 16 * 8], u: vec![0; 8 * 4], v: vec![0; 8 * 4] };
-        let accel = QuickPlanes { wait: std::time::Duration::from_millis(10), planes };
         let shared = Mutex::new(None);
         let job = Job {
             project: &p,
             footage: &effectcraft_render::NoFootage,
             expr: None,
-            accel: Some(&accel),
+            accel: Some(accel),
             comp: cid,
             settings: &settings,
             output: &output,
@@ -2229,23 +2246,45 @@ mod tests {
         };
         let cx = Cx::new(&job);
         let comp = cx.comp().expect("the comp").clone();
-        let out = cx.yuv420_frames(
-            &comp,
-            (0..12).collect(),
-            (16, 8),
-            Yuv420::default(),
-            |_| 1,
-            |_, _img| {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                0
-            },
-        );
-        let choice = cx.choice().expect("measured");
+        let fallback = |_, _img| {
+            convert(&cx);
+            false
+        };
+        let out = cx.yuv420_frames(&comp, (0..12).collect(), (16, 8), Yuv420::default(), |_| true, fallback);
+        (cx.choice().expect("measured"), out)
+    }
+
+    /// #3725: the GPU's H.264 frames come back converted to 4:2:0, so the CPU's frames are timed
+    /// with their conversion too. A near-empty comp renders on the CPU in no time, but its
+    /// frames convert slowly here: Auto must not pick the CPU on the render alone.
+    #[test]
+    fn auto_times_the_cpus_h264_frames_with_their_conversion() {
+        if overridden(&[RENDERER_ENV]) {
+            return;
+        }
+        let planes = effectcraft_raster::yuv::Planes { y: vec![0; 16 * 8], u: vec![0; 8 * 4], v: vec![0; 8 * 4] };
+        let accel = QuickPlanes { wait: std::time::Duration::from_millis(10), planes };
+        let (choice, out) = measured_h264(&accel, |_| std::thread::sleep(std::time::Duration::from_millis(200)));
         assert_eq!(choice.renderer, crate::JobRenderer::Gpu, "{choice:?}");
         assert!(choice.cpu_ms.is_some_and(|c| c >= 20.0), "the CPU's time left out its conversion: {choice:?}");
         // Every frame is encoded once: the CPU's measured frames are dropped, the GPU's kept.
         assert_eq!(out.len(), 12);
-        assert!(out.iter().all(|n| *n == 1), "{out:?}");
+        assert!(out.iter().all(|planes| *planes), "{out:?}");
+    }
+
+    /// An accelerator that gives no planes leaves the conversion to the CPU whichever compositor
+    /// renders: timing it with both would hide a clearly faster CPU behind Auto's margin.
+    #[test]
+    fn auto_leaves_out_a_conversion_both_compositors_need() {
+        if overridden(&[RENDERER_ENV]) {
+            return;
+        }
+        let timed = AtomicUsize::new(0);
+        let (_, out) = measured_h264(&NoAccel, |cx| {
+            timed.fetch_add(usize::from(cx.choice().is_none()), Ordering::SeqCst);
+        });
+        assert_eq!(timed.load(Ordering::SeqCst), 0, "frames converted while the compositors were timed");
+        assert_eq!(out, vec![false; 12]);
     }
 
     #[test]
