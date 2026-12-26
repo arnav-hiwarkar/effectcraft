@@ -23,9 +23,7 @@ fn repeated(job: &Cx, total: u64, interval: u64) -> Option<ExactBatch> {
         return None;
     }
     let soundtrack = job.comp()?.layers.iter().any(|layer| matches!(layer.source, LayerSource::Footage { .. }));
-    let classify = |indices: &[u64]| {
-        if soundtrack { ExactBatch::for_splice(job, indices) } else { ExactBatch::for_pass(job, None, indices) }
-    };
+    let classify = |indices: &[u64]| if soundtrack { ExactBatch::for_splice(job, indices) } else { ExactBatch::for_pass(job, None, indices) };
     let first = classify(&(0..interval).collect::<Vec<_>>())?;
     // Slots from different classifications cannot be compared. Include
     // the seed in each proof, even for a pulse in the final group.
@@ -190,10 +188,7 @@ fn identical(job: &Cx, setup: &MovieSetup, balanced: &Trial, speed: &Trial) -> O
 fn worth_it(base: (usize, Duration), fast: (usize, Duration)) -> bool {
     let (bytes, time) = base;
     let (candidate, elapsed) = fast;
-    !elapsed.is_zero()
-        && elapsed <= time
-        && candidate <= bytes
-        && (candidate * 10 <= bytes * 9 || elapsed.as_nanos() * 13 <= time.as_nanos() * 10)
+    !elapsed.is_zero() && elapsed <= time && candidate <= bytes && (candidate * 10 <= bytes * 9 || elapsed.as_nanos() * 13 <= time.as_nanos() * 10)
 }
 
 // Bound the extra search against a serial estimate, never a claimed
@@ -261,6 +256,8 @@ pub(super) async fn select(job: &Cx<'_>, comp: &Comp, setup: &MovieSetup<'_>) ->
     if !setup.even
         || job.output.format != OutputFormat::H264
         || job.output.h264_preset != H264Preset::Auto
+        || job.output.resize.enabled
+        || (setup.tracks.w, setup.tracks.h) != (comp.width, comp.height)
         || job.frame_times.is_some()
         || job.frontier_pictures.is_some()
         || job.deferred()

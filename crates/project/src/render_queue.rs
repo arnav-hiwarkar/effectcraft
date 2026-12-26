@@ -1348,7 +1348,8 @@ pub enum H264Preset {
     Balanced,
     Quality,
     /// Accept a configured external encoder, or choose software effort once
-    /// from the scene, nominal rate and available slice workers.
+    /// from the scene, nominal rate and available slice workers. Independent
+    /// groups can compare both presets on a verified graphics loop.
     Auto,
 }
 

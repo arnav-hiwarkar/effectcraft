@@ -1,4 +1,4 @@
-//! One software H.264 decision before the first encoder or packet lookup.
+//! One software H.264 decision for the movie, shared across encoder restarts.
 //! Continuous jobs use heuristics. Certified independent loops report actual trials.
 
 use effectcraft_project::{BitDepth, Comp};
