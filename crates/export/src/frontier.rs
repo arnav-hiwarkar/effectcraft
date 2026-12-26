@@ -257,9 +257,9 @@ impl Run<'_> {
         }
 
         let count = passes.len();
-        let pictures = if count > 1 && cache_bytes > 0 && passes.iter().all(|p| Pictures::compatible(&p.job, &delivery.job)) {
+        let mut pictures = if count > 1 && cache_bytes > 0 && passes.iter().all(|p| Pictures::compatible(&p.job, &delivery.job)) {
             let limit = passes.iter().filter_map(|p| p.job.options.cache_budget).fold(cache_bytes, usize::min);
-            Pictures::new(&delivery.job, limit)
+            Pictures::new(&delivery.job, limit, false)
         } else {
             None
         };
@@ -268,6 +268,9 @@ impl Run<'_> {
                 Ok(p) => p,
                 Err(reason) => return reason,
             };
+            if pictures.as_ref().is_some_and(|p| !p.ready()) {
+                pictures = None;
+            }
             if let Err(reason) = self.record(publication, published, index + 1 == count) {
                 return reason;
             }

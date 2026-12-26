@@ -135,6 +135,8 @@ impl Review<'_> {
         }
 
         let mut decoder = Decoder::with_threads(1);
+        decoder.set_memory_budget(256 << 20);
+        decoder.set_max_picture_luma_samples(u64::from(w.div_ceil(16)) * u64::from(h.div_ceil(16)) * 256);
         decoder.configure_avcc(&config.to_bytes()).map_err(failed)?;
         let mut observations = vec![Observation::default(); self.floors.len()];
         let mut displayed = 0_u64;

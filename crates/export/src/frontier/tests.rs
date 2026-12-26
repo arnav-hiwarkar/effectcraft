@@ -232,7 +232,10 @@ fn only_compatible_full_span_previews_supply_delivery_inputs() -> std::io::Resul
     let mut changed = preview.clone();
     changed.crop.enabled = true;
     let mut baseline = None;
-    for (i, (output, room, reuse)) in [(&preview, 1, false), (&preview, 1 << 20, true), (&changed, 1 << 20, false)].into_iter().enumerate() {
+    // The middle budget can retain one allocation. The pulse must break
+    // the hold even though both of its neighbours are blank.
+    let cases = [(&preview, 1, false), (&preview, 8192, false), (&preview, 1 << 20, true), (&changed, 1 << 20, false)];
+    for (i, (output, room, reuse)) in cases.into_iter().enumerate() {
         let paths = ["preview", "delivery"].map(|name| dir.path().join(format!("{name}-{i}.mp4")).to_string_lossy().into_owned());
         let pass = |output, index: usize| Pass {
             estimate: Duration::from_secs(1),

@@ -333,9 +333,12 @@ impl Run<'_> {
             candidates.push(Candidate { index, setting, pass, destination });
         }
 
+        if candidates.is_empty() {
+            return Err(Status::NotAdmitted { estimate: delivery.estimate, remaining: self.remaining(&delivery.job)? });
+        }
         let pictures = if let Some(policy) = audit {
             let limit = candidates.iter().filter_map(|c| c.pass.job.options.cache_budget).fold(policy.cache_bytes, usize::min);
-            let cache = Pictures::new(&delivery.job, limit).ok_or_else(|| Status::Failed(invalid("no bounded reference cache for audited previews")))?;
+            let cache = Pictures::new(&delivery.job, limit, true).ok_or_else(|| Status::Failed(invalid("no bounded reference cache for audited previews")))?;
             Some(cache)
         } else {
             None
