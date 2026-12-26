@@ -1,0 +1,91 @@
+//! Generated projects are original, tiny CPU scenes. The oracle holds the
+//! first cold render under each key, even across non-adjacent revisions.
+
+use std::collections::HashMap;
+
+use effectcraft_project::FrameBlend;
+use proptest::prelude::*;
+
+use super::*;
+
+fn graph(edges: &[(usize, i64, bool, bool)]) -> (Project, Vec<ItemId>) {
+    let mut p = Project::default();
+    let comp = || Comp::new(19, 13, FrameRate::FPS_30, at(6));
+    let mut leaf = comp();
+    let mut tile = solid(&mut p, &leaf, [0.9, 0.2, 0.1], 7, 5);
+    tile.props.prop_mut("transform/position").unwrap().keys =
+        [4.0, 9.0, 14.0].into_iter().enumerate().map(|(i, x)| Keyframe::new(at(2 * i as i64), Value::Vec3([x, 6.0, 0.0]))).collect();
+    leaf.layers.push(tile);
+    let mut nodes = vec![p.add_item("Tile", Label::Red, None, ItemKind::Comp(leaf.into()))];
+    // Always follow the previous node and reuse an earlier node at a
+    // different local time. Shrinking the edge list preserves acyclicity.
+    for &(other, shift, blend, collapse) in edges {
+        let mut branch = comp();
+        branch.enable_frame_blending = blend;
+        let mut instance = |item| build::layer(&mut p, &branch, "Copy", LayerSource::Comp { item }, (19, 13), Some(branch.duration));
+        let main = instance(*nodes.last().unwrap());
+        let mut echo = instance(nodes[other % nodes.len()]);
+        echo.start_time = Tick(at(shift).0 / 2);
+        echo.switches.collapse = collapse;
+        echo.switches.frame_blend = FrameBlend::FrameMix;
+        echo.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(45.0);
+        branch.layers.extend([echo, main]);
+        nodes.push(p.add_item("Branch", Label::Red, None, ItemKind::Comp(branch.into())));
+    }
+    (p, nodes)
+}
+
+fn edit(p: &mut Project, nodes: &[ItemId], (op, index, n): (u8, usize, i64)) {
+    let leaf = nodes[0];
+    let i = 1 + index % (nodes.len() - 1);
+    let branch = nodes[i];
+    match op {
+        0 => prop(p, leaf, 0, "transform/position").keys[index % 3].value = Value::Vec3([n as f64 + 5.0, 8.0, 0.0]),
+        1 => layer(p, leaf, 0).out_point = at(n),
+        2 => layer(p, branch, 0).start_time = Tick(at(n - 3).0 / 2),
+        3 => layer(p, branch, 0).source = LayerSource::Comp { item: nodes[n as usize % i] },
+        4 => p.comp_mut(branch).unwrap().layers.swap(0, 1),
+        5 => {
+            let id = layer(p, branch, 1).id;
+            layer(p, branch, 0).track_matte = Some(TrackMatte { layer: id, kind: MatteKind::AlphaInverted });
+        }
+        6 => p.comp_mut(branch).unwrap().enable_frame_blending = n % 2 == 0,
+        _ => prop(p, branch, 0, "transform/opacity").value = Value::Scalar(15.0 * n as f64),
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+    #[test]
+    fn repeat_dag_hits_match_cold_pixels(
+        edges in prop::collection::vec((0usize..4, -3i64..4, any::<bool>(), any::<bool>()), 2..=4),
+        edits in prop::collection::vec((0u8..8, 0usize..12, 0i64..7), 1..=6),
+    ) {
+        let (initial, nodes) = graph(&edges);
+        let root = *nodes.last().unwrap();
+        let mut p = initial.clone();
+        let mut cache = HashMap::new();
+        let mut original = Vec::new();
+        for revision in 0..=edits.len() + 1 {
+            if revision > edits.len() {
+                p = initial.clone();
+            } else if revision > 0 {
+                edit(&mut p, &nodes, edits[revision - 1]);
+            }
+            let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+            let keys = FrameKeys::new(&r, root);
+            // Reuse one memo across a seek, the duration boundary and a hold.
+            for (slot, k) in [4, 0, 5, 1, 3, 2].into_iter().enumerate() {
+                let key = r.frame_key(root, at(k), &keys).expect("bounded, expression-free DAG");
+                let cold = r.comp_frame(root, at(k));
+                if revision == 0 {
+                    original.push(key);
+                } else if revision > edits.len() {
+                    prop_assert_eq!(key, original[slot], "undo at frame {}", k);
+                }
+                let (prior, time, image) = cache.entry(key).or_insert_with(|| (revision, k, cold.clone()));
+                prop_assert!(*image == cold, "revision {} frame {} reused revision {} frame {}", revision, k, prior, time);
+            }
+        }
+    }
+}
