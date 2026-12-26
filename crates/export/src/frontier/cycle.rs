@@ -1,5 +1,5 @@
-//! A small dictionary of recurring poses in one deadline preview. This stores
-//! encoder inputs only. Each presentation time still goes to the encoder.
+//! A small dictionary of recurring poses in one deadline preview. Only
+//! uncompressed MOV can also reuse packets. Every tick still goes to the mux.
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -7,7 +7,7 @@ use effectcraft_raster::yuv::{Frame420, Yuv420};
 use effectcraft_render::memory::MemoryHolder;
 
 use crate::cert::ExactBatch;
-use crate::encode::{Input, Pixels};
+use crate::encode::{Input, Packet, Pixels};
 use crate::pipeline::Held;
 use crate::{Channels, Cx, JobRenderer, OutputFormat};
 
@@ -17,6 +17,7 @@ const WINDOW: usize = 64 - LIMIT;
 pub(crate) struct Cycle {
     slots: Vec<usize>,
     pictures: Vec<OnceLock<Arc<Pixels>>>,
+    raw: Vec<OnceLock<Arc<Packet>>>,
     size: (u32, u32),
     hits: AtomicU64,
     _charge: Arc<dyn MemoryHolder>,
@@ -68,7 +69,8 @@ impl Cycle {
         }
         let (w, h) = crate::output_size(comp, job.settings, job.output);
         let pixels = (w as usize).checked_mul(h as usize)?;
-        let payload = if job.output.format == OutputFormat::Uncompressed {
+        let raw = job.output.format == OutputFormat::Uncompressed;
+        let payload = if raw {
             pixels.checked_mul(4)?
         } else {
             let chroma = (w as usize).div_ceil(2).checked_mul((h as usize).div_ceil(2))?;
@@ -76,16 +78,42 @@ impl Cycle {
         };
         let slot = payload.checked_add(size_of::<Pixels>() + size_of::<OnceLock<Arc<Pixels>>>() + 128)?;
         let bytes = slot.checked_mul(unique)?.checked_add(slots.capacity() * size_of::<usize>() + size_of::<Self>() + 128)?;
-        if bytes > 32 << 20 || cx.free_memory().is_some_and(|free| bytes as u64 > free / 8) {
-            return None;
-        }
-        let charge = crate::reuse::Reservation::admit(bytes, job.options.cache_budget)?;
+        let admit = |cost: usize| {
+            if cost > 32 << 20 || cx.free_memory().is_some_and(|free| cost as u64 > free / 8) {
+                return None;
+            }
+            crate::reuse::Reservation::admit(cost, job.options.cache_budget)
+        };
+        // The even-padded RGB row takes at most the RGBA input stride.
+        // Keep picture reuse available when both allocations won't fit.
+        let packets = payload.checked_add(size_of::<Packet>() + size_of::<OnceLock<Arc<Packet>>>() + 128)?.checked_mul(unique)?;
+        let (charge, packet_count) = if raw && let Some(charge) = bytes.checked_add(packets).and_then(admit) {
+            (charge, unique)
+        } else {
+            (admit(bytes)?, 0)
+        };
         let pictures = (0..unique).map(|_| OnceLock::new()).collect();
-        Some(Self { slots, pictures, size: (w, h), hits: AtomicU64::new(0), _charge: charge })
+        let raw = (0..packet_count).map(|_| OnceLock::new()).collect();
+        Some(Self { slots, pictures, raw, size: (w, h), hits: AtomicU64::new(0), _charge: charge })
     }
 
     pub(super) fn hits(&self) -> u64 {
         self.hits.load(Ordering::Relaxed)
+    }
+
+    /// A fallback draw or another pass must not borrow a stored raw packet,
+    /// even when the requested presentation times are identical.
+    pub(crate) fn raw_slots(&self, start: u64, frames: &[Arc<Pixels>]) -> Option<Vec<&OnceLock<Arc<Packet>>>> {
+        let start = usize::try_from(start).ok()?;
+        let slots = self.slots.get(start..start.checked_add(frames.len())?)?;
+        slots
+            .iter()
+            .zip(frames)
+            .map(|(&i, frame)| {
+                let cell = self.raw.get(i)?;
+                Arc::ptr_eq(self.pictures.get(i)?.get()?, frame).then_some(cell)
+            })
+            .collect()
     }
 
     fn fits(&self, picture: &Pixels, input: Input) -> bool {

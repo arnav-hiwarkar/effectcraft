@@ -310,6 +310,28 @@ fn sparse_proxy_windows_share_planes_only_with_the_same_pose_and_packing() {
 }
 
 #[test]
+fn raw_replay_requires_the_actual_cached_picture_at_every_tick() {
+    use crate::encode::Input;
+    use crate::frontier::Cycle;
+
+    let scene = matte_loop();
+    let settings = RenderSettings { resolution: 0.5, ..Default::default() };
+    let output = OutputModule::for_format(OutputFormat::Uncompressed);
+    let request = pass(&scene, &settings, &output, "loop.mov");
+    let cx = crate::Cx::new(&request.job);
+    let (w, h) = crate::output_size(cx.comp().unwrap(), &settings, &output);
+    let cache = Cycle::new(&cx, || true).unwrap();
+    let frames = block_on(cache.batch(&cx, &[0, 1, 2], (Channels::Rgb, w, h), Input::Rgba8)).unwrap();
+    let cells = cache.raw_slots(0, &frames).unwrap();
+    assert!(std::ptr::eq(cells[0], cells[2]));
+    assert!(!std::ptr::eq(cells[0], cells[1]));
+    assert!(cache.raw_slots(1, &frames).is_none());
+    let other = Cycle::new(&cx, || true).unwrap();
+    let fresh = block_on(other.batch(&cx, &[0, 1, 2], (Channels::Rgb, w, h), Input::Rgba8)).unwrap();
+    assert!(cache.raw_slots(0, &fresh).is_none());
+}
+
+#[test]
 fn recurring_proxy_declines_motion_blur_broken_mattes_and_unfunded_retention() {
     use crate::frontier::Cycle;
 
