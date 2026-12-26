@@ -232,7 +232,7 @@ impl<'a> Producer<'a> {
             Pixels::Rgba(bytes) if probe(bytes, self.size) => Some(Confidence::Sampled),
             _ => None,
         };
-        let mut search = search::plane(self, index, source.zip(before));
+        let mut search = search::plane(self, index, source.zip(before.flatten()));
         if index > 0
             && search.is_empty()
             && let Some(plan) = &self.saliency
