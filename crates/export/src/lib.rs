@@ -191,6 +191,9 @@ pub struct JobOptions<'a> {
     /// [`effectcraft_render::Accelerator::render_end`] after the last one). `None`: the job
     /// starts cold and trims the pool when it ends, as a one-off export does.
     pub caches: Option<JobCaches<'a>>,
+    /// Optional owner of [`Job::project`]. Reused only when it points to that
+    /// exact project, including when a host derives another job from these options.
+    pub project_snapshot: Option<&'a std::sync::Arc<Project>>,
     /// The compositor of the job's frames (`Backend::Gpu` or `Backend::Cpu`; `Auto` counts as unset), shared by the output modules of
     /// one queue item: when it holds a choice the job renders on it; otherwise the job stores
     /// the compositor it chose there, so the item's other output modules encode the same
@@ -516,6 +519,9 @@ async fn export_with(cx: &Cx<'_>, progress: &mut dyn FnMut(&Progress) -> bool, t
     let comp = cx.comp().ok_or(ExportError::NoComp)?;
     let plan = ExportPlan::resolve(comp, cx.settings, cx.output, cx.project.settings.bit_depth);
     plan.validate_channels()?;
+    if let Some(host) = cx.job.expr {
+        cx.planned_expr.get_or_init(|| plan.expression_graph(&cx.project, cx.job.comp, host));
+    }
     let total = plan.frames();
     let mut st = State { t0, total, done: 0, progress, vector_failure: &cx.vector_failure };
     st.advance(0)?;

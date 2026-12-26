@@ -1,4 +1,4 @@
-//! One variable per experiment. Only coded slice lengths are evidence.
+//! One variable per matched contrast. Only coded slice lengths are evidence.
 //! Neither an option echo nor a successful process exit establishes an effect.
 use std::ffi::OsStr;
 use std::process::Command;
@@ -21,6 +21,8 @@ pub(super) enum Trial {
     Off,
     Control,
     Lookahead,
+    Lookahead3,
+    TemporalLookahead,
     Spatial,
     Temporal,
 }
@@ -36,25 +38,38 @@ impl Trial {
         match value.and_then(OsStr::to_str) {
             Some("control") => Ok(Self::Control),
             Some("lookahead") => Ok(Self::Lookahead),
+            Some("lookahead3") => Ok(Self::Lookahead3),
+            Some("temporal-lookahead") => Ok(Self::TemporalLookahead),
             Some("spatial") => Ok(Self::Spatial),
             Some("temporal") => Ok(Self::Temporal),
             Some("roi") => Err(invalid("NVENC ROI requires per-picture maps and regional QP verification")),
             Some("split") => Err(invalid("cannot verify split encoding with a single-slice provider")),
-            _ => Err(invalid("expected control, lookahead, spatial or temporal for the NVENC trial")),
+            _ => Err(invalid("unexpected NVENC trial selection")),
         }
     }
 
     fn depth(self) -> usize {
-        if self == Self::Lookahead { DEPTH } else { 0 }
+        match self {
+            Self::Lookahead | Self::TemporalLookahead => DEPTH,
+            Self::Lookahead3 => 3,
+            _ => 0,
+        }
     }
 
-    pub fn apply(self, command: &mut Command, codec: Codec) -> &mut Command {
+    // Leave one earlier, unaffected packet even at depth three. The
+    // comparison arms use the same input prefix as the retained session.
+    pub fn prefix(self) -> usize {
+        PREFIX.max(self.depth() + 1)
+    }
+
+    pub fn apply(self, command: &mut Command, codec: Codec, experiment: Self) -> &mut Command {
         // Identical queuing, preset, GOP and scene policy in both arms.
         // Leave room for lookahead plus pipeline latency within DELAY.
-        command.args(["-gpu", "0", "-forced-idr", "1", "-preset", "p4", "-delay", "7", "-surfaces", "12", "-no-scenecut", "1"]);
+        let delay = if experiment == Self::Lookahead3 { "8" } else { "7" };
+        command.args(["-gpu", "0", "-forced-idr", "1", "-preset", "p4", "-delay", delay, "-surfaces", "12", "-no-scenecut", "1"]);
         command.arg("-rc-lookahead").arg(self.depth().to_string());
         command.args(["-spatial-aq", if self == Self::Spatial { "1" } else { "0" }]);
-        command.args(["-temporal-aq", if self == Self::Temporal { "1" } else { "0" }]);
+        command.args(["-temporal-aq", if matches!(self, Self::Temporal | Self::TemporalLookahead) { "1" } else { "0" }]);
         if codec == Codec::Hevc {
             command.args(["-split_encode_mode", "disabled"]);
         }
@@ -65,7 +80,10 @@ impl Trial {
     // Both controls must repeat. Require a response to *future* complexity
     // on identical earlier pictures for lookahead, only in the tuned arm.
     pub fn reference(self, mut run: impl FnMut(Self, bool) -> Result<Trace>) -> Result<Trace> {
-        let control = run(Self::Control, false)?;
+        // For the joint treatment isolate lookahead against AQ alone.
+        // Separately remove AQ while holding lookahead fixed.
+        let baseline = if self == Self::TemporalLookahead { Self::Temporal } else { Self::Control };
+        let control = run(baseline, false)?;
         // Interleave the arms so a change after the first pair of opens
         // cannot masquerade as a repeatable difference.
         let tuned = run(self, false)?;
@@ -74,19 +92,26 @@ impl Trial {
         if control == tuned {
             return Err(invalid("no observable NVENC trial effect"));
         }
-        if run(Self::Control, false)? != control {
+        if run(baseline, false)? != control {
             return Err(invalid("unstable NVENC control probe"));
         }
-        if self == Self::Lookahead {
-            let a = run(Self::Control, true)?;
+        if self == Self::TemporalLookahead {
+            let without_aq = run(Self::Lookahead, false)?;
+            if without_aq == tuned || run(Self::Lookahead, false)? != without_aq {
+                return Err(invalid("missing or unstable temporal AQ response with lookahead"));
+            }
+        }
+        if self.depth() > 0 {
+            let a = run(baseline, true)?;
             let b = run(self, true)?;
             // A one-picture response is insufficient. An even earlier
             // response could be a deeper preset or unrelated noise.
-            let boundary = PREFIX - DEPTH;
-            if a[..PREFIX] != control[..PREFIX] || b[..boundary] != tuned[..boundary] || b[boundary] == tuned[boundary] {
+            let prefix = self.prefix();
+            let boundary = prefix - self.depth();
+            if a[..prefix] != control[..prefix] || b[..boundary] != tuned[..boundary] || b[boundary] == tuned[boundary] {
                 return Err(invalid("NVENC lookahead did not isolate a future-frame effect"));
             }
-            if run(Self::Control, true)? != a || run(self, true)? != b {
+            if run(baseline, true)? != a || run(self, true)? != b {
                 return Err(invalid("unstable NVENC alternate probe"));
             }
         }
@@ -97,6 +122,8 @@ impl Trial {
         let requested = match self {
             Self::Control => "control",
             Self::Lookahead => "lookahead",
+            Self::Lookahead3 => "lookahead3",
+            Self::TemporalLookahead => "temporal-lookahead",
             Self::Spatial => "spatial",
             Self::Temporal => "temporal",
             Self::Off => return None,
@@ -104,9 +131,18 @@ impl Trial {
         Some(json!({
             "requested": requested,
             "requested_lookahead": self.depth(),
-            "probe_sessions": match self { Self::Control => 1, Self::Lookahead => 8, _ => 4 },
-            "evidence": if self == Self::Control { "control_only" } else { "repeatable_slice_length_change" },
-            "observed_future_distance": (self == Self::Lookahead).then_some(DEPTH),
+            "probe_sessions": match self {
+                Self::Control => 1,
+                Self::Lookahead | Self::Lookahead3 => 8,
+                Self::TemporalLookahead => 10,
+                _ => 4,
+            },
+            "evidence": match self {
+                Self::Control => "control_only",
+                Self::TemporalLookahead => "independent_aq_and_future_slice_changes",
+                _ => "repeatable_slice_length_change",
+            },
+            "observed_future_distance": (self.depth() > 0).then_some(self.depth()),
             "driver_readback": false,
             "quality_verified": false
         }))
@@ -114,9 +150,9 @@ impl Trial {
 }
 
 // Stationary fine detail next to a moving edge. Perturb only the future
-// suffix, keeping the first PREFIX inputs bit identical. Reuse the live
+// suffix, keeping the shared prefix bit identical. Reuse the live
 // picture and leave its neutral chroma and P010 low bytes untouched.
-pub(super) fn paint(bytes: &mut [u8], p: &Open, frame: usize, alternate: bool) {
+pub(super) fn paint(bytes: &mut [u8], p: &Open, frame: usize, alternate: bool, prefix: usize) {
     let step = p.sample_bytes() as usize;
     let width = p.width as usize;
     let half = width / 2;
@@ -141,8 +177,8 @@ pub(super) fn paint(bytes: &mut [u8], p: &Open, frame: usize, alternate: bool) {
             }
             fill(background, 48);
         }
-    } else if alternate && frame >= PREFIX {
-        if frame == PREFIX {
+    } else if alternate && frame >= prefix {
+        if frame == prefix {
             fill(y, 96);
         }
     } else {
@@ -178,7 +214,7 @@ mod tests {
         for codec in [Codec::H264, Codec::Hevc] {
             let args = |trial: Trial| {
                 let mut cmd = Command::new("ffmpeg");
-                trial.apply(&mut cmd, codec);
+                trial.apply(&mut cmd, codec, trial);
                 cmd.get_args().map(|a| a.to_owned()).collect::<Vec<_>>()
             };
             let control = args(Trial::Control);
@@ -239,6 +275,31 @@ mod tests {
     }
 
     #[test]
+    fn joint_trial_rejects_each_silent_knob_and_the_wrong_future_distance() {
+        let run = |mode: Trial, aq: bool, lead: usize| {
+            let mut sessions = 0;
+            let observed = mode.reference(|arm, alternate| {
+                sessions += 1;
+                let temporal = aq && matches!(arm, Trial::Temporal | Trial::TemporalLookahead);
+                let mut sizes = [100 + usize::from(temporal) + arm.depth(); CUT + 1];
+                if alternate && arm.depth() > 0 {
+                    sizes[mode.prefix() - lead] += 10;
+                }
+                Ok(sizes)
+            });
+            if observed.is_ok() {
+                assert_eq!(mode.receipt().unwrap()["probe_sessions"], sessions + 1);
+            }
+            observed
+        };
+        assert!(run(Trial::TemporalLookahead, false, DEPTH).is_err());
+        assert!(run(Trial::TemporalLookahead, true, 0).is_err());
+        assert!(run(Trial::TemporalLookahead, true, DEPTH).is_ok());
+        assert!(run(Trial::Lookahead3, false, DEPTH).is_err());
+        assert!(run(Trial::Lookahead3, false, 3).is_ok());
+    }
+
+    #[test]
     fn alternate_control_and_treatment_must_both_repeat() {
         for noisy in [Trial::Control, Trial::Lookahead] {
             let mut seen = false;
@@ -270,8 +331,8 @@ mod tests {
             let mut a = black.clone();
             let mut b = black.clone();
             for i in 0..=CUT + crate::provider::DELAY as usize {
-                paint(&mut a, &plan, i, false);
-                paint(&mut b, &plan, i, true);
+                paint(&mut a, &plan, i, false, PREFIX);
+                paint(&mut b, &plan, i, true, PREFIX);
                 assert_eq!(a == b, i < PREFIX);
                 for (frame, alternate) in [(&a, false), (&b, true)] {
                     let y_len = frame.len() * 2 / 3;
@@ -297,9 +358,9 @@ mod tests {
             // A fully flat alternate suffix and a moving suffix must
             // both reset to the very same first picture in the next arm.
             let mut fresh = black;
-            paint(&mut fresh, &plan, 0, false);
-            paint(&mut a, &plan, 0, true);
-            paint(&mut b, &plan, 0, false);
+            paint(&mut fresh, &plan, 0, false, PREFIX);
+            paint(&mut a, &plan, 0, true, PREFIX);
+            paint(&mut b, &plan, 0, false, PREFIX);
             assert_eq!(fresh, a);
             assert_eq!(fresh, b);
         }

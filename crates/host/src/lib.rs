@@ -18,6 +18,8 @@ pub use effectcraft_script as script;
 
 pub mod app_dirs;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod deadline;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod hardware;
 
 struct MediaImporter;
@@ -188,6 +190,7 @@ impl FileExporter {
                 staged_timeline: job.staged_timeline,
                 storage: job.storage,
                 overflow: job.project.render_prefs.overflow_folders.clone(),
+                project_snapshot: job.caches.and_then(|c| c.project_snapshot.as_ref()),
                 caches: job.caches.map(|c| effectcraft_export::JobCaches { gpu: &c.gpu, cpu: &c.cpu }),
                 renderer: job.renderer,
                 object_matte_warning: job.object_matte_warning,

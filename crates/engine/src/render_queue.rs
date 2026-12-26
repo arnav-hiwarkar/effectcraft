@@ -87,6 +87,9 @@ pub struct ExportJob<'a> {
 /// memory accountant's common budget (#3301): they give way with the other caches when it is
 /// full, so together they never hold more than it.
 pub struct RunCaches {
+    /// The immutable queue snapshot. An exporter can share it across modules
+    /// and their expression workers when no render settings change it.
+    pub project_snapshot: Option<Arc<Project>>,
     pub gpu: std::sync::Arc<effectcraft_render::LayerCache>,
     pub cpu: std::sync::Arc<effectcraft_render::LayerCache>,
 }
@@ -100,7 +103,7 @@ impl RunCaches {
             let holder: std::sync::Arc<dyn effectcraft_render::memory::MemoryHolder> = cache.clone();
             accountant.register(&holder);
         }
-        RunCaches { gpu, cpu }
+        RunCaches { project_snapshot: None, gpu, cpu }
     }
 }
 
@@ -716,7 +719,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
         let mut s = lock(&shared.state);
         s.items_total = w.items.len();
     }
-    let caches = RunCaches::new(w.cache_budget);
+    let caches = RunCaches { project_snapshot: Some(Arc::clone(&w.project)), ..RunCaches::new(w.cache_budget) };
     // (a second output draws the same frames again, so what it may reuse is kept)
     if w.items.iter().map(Vec::len).sum::<usize>() == 1 {
         for cache in [&caches.gpu, &caches.cpu] {

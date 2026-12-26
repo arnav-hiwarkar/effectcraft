@@ -141,3 +141,80 @@ fn late_link_does_not_displace_the_movie_available_at_the_deadline() {
     assert!(outcome.available_before(WINDOW).unwrap().index < outcome.frontier().unwrap().index);
     assert!(!outcome.delivery_fulfilled());
 }
+
+#[test]
+fn half_rate_proxy_retains_even_motion_but_cannot_predict_an_odd_flash() {
+    use crate::frontier::{ProxyLadder, export_proxy_async};
+    use effectcraft_project::{Keyframe, Value};
+
+    let dir = tempfile::tempdir().unwrap();
+    let [proxy, reference, target] = ["proxy.mov", "reference.mov", "full.mov"].map(|name| dir.path().join(name).to_string_lossy().into_owned());
+    let rate = FrameRate::new(60, 1);
+    let mut scene = scene(0, 165);
+    let comp = scene.0.comp_mut(scene.1).unwrap();
+    comp.width = 128;
+    comp.height = 64;
+    comp.background = [0.0; 3];
+    comp.frame_rate = rate;
+    let layer = &mut comp.layers[0];
+    layer.props.prop_mut("transform/position").unwrap().keys = (0..6)
+        .map(|i| Keyframe::new(rate.tick_of(i), Value::Vec3([24.0 + 4.0 * i as f64, 32.0, 0.0])))
+        .collect();
+    layer.props.prop_mut("transform/opacity").unwrap().keys = (0..6)
+        .map(|i| Keyframe::new(rate.tick_of(i), Value::Scalar(if i == 3 { 0.0 } else { 100.0 })))
+        .collect();
+    let settings = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(0), end: rate.tick_of(6) }, ..Default::default() };
+    let output = OutputModule::for_format(OutputFormat::Uncompressed);
+    let control = RenderSettings { resolution: 0.5, ..settings.clone() };
+    crate::export(&pass(&scene, &control, &output, &reference).job, &mut |_| true).unwrap();
+    let delivery = pass(&scene, &settings, &output, &target);
+    let ladder = ProxyLadder { paths: &[proxy.as_str()], first_estimate: COST, half_rate_first: true };
+    let result = block_on(export_proxy_async(ladder, delivery, WINDOW, &Cancellation::default(), &mut |_| true));
+    assert!(result.delivery_fulfilled(), "{result:?}");
+    let read = |path| {
+        let file = File::open(path).unwrap();
+        let movie = open(&file).unwrap();
+        let track = &movie.tracks[0];
+        let samples: Vec<_> = (0..track.samples.len()).map(|i| movie.read_sample(&file, 0, i).unwrap()).collect();
+        (movie.duration, movie.timescale, samples)
+    };
+    let (duration, scale, small) = read(proxy);
+    let (original_duration, original_scale, truth) = read(reference);
+    let (_, _, full) = read(target);
+    assert_eq!(duration * u64::from(original_scale), original_duration * u64::from(scale));
+    assert_eq!(small.len() * 2, truth.len());
+    assert_eq!(full.len(), truth.len());
+    assert!(small.iter().eq(truth.iter().step_by(2)));
+
+    // Midpoint from the exact translation, two pixels at proxy scale.
+    // An odd-only disappearance has the same endpoint transforms and pixels.
+    let midpoint = |source: &[u8]| {
+        let mut predicted = source.to_vec();
+        for row in predicted.chunks_exact_mut(64 * 3) {
+            row.rotate_right(2 * 3);
+        }
+        predicted
+    };
+    assert_eq!(midpoint(&small[0]), truth[1]);
+    assert_ne!(midpoint(&small[1]), truth[3]);
+    assert!(full[3].iter().all(|&v| v == 0) && full[2].iter().any(|&v| v != 0));
+}
+
+#[test]
+fn half_rate_refuses_misaligned_start_odd_tail_or_a_forced_source_clock_before_writing() {
+    use crate::frontier::{ProxyLadder, export_proxy_async};
+
+    let dir = tempfile::tempdir().unwrap();
+    let [proxy, target] = ["proxy.mov", "full.mov"].map(|name| dir.path().join(name).to_string_lossy().into_owned());
+    let output = OutputModule::for_format(OutputFormat::Uncompressed);
+    let mut scene = scene(0, 165);
+    for (start, end, preserve) in [(1, 7, false), (0, 7, false), (0, 6, true)] {
+        scene.0.comp_mut(scene.1).unwrap().preserve_frame_rate = preserve;
+        let settings = RenderSettings { time_span: TimeSpan::Custom { start: RATE.tick_of(start), end: RATE.tick_of(end) }, ..Default::default() };
+        let delivery = pass(&scene, &settings, &output, &target);
+        let ladder = ProxyLadder { paths: &[proxy.as_str()], first_estimate: COST, half_rate_first: true };
+        let result = block_on(export_proxy_async(ladder, delivery, WINDOW, &Cancellation::default(), &mut |_| true));
+        assert!(matches!(result.status, Status::Invalid { .. }));
+        assert!(dir.path().read_dir().unwrap().next().is_none());
+    }
+}
