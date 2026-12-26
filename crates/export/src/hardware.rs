@@ -14,6 +14,7 @@ mod hevc_order;
 mod obu;
 mod patch;
 mod planar;
+mod screen;
 pub(crate) use obu::next as next_obu;
 
 pub use hevc_order::HevcOrder;
@@ -245,6 +246,19 @@ pub trait HardwareVideo: Send + Sync {
     /// independent groups. An accepted session stays isolated.
     fn fallback_history(&self) -> bool {
         false
+    }
+
+    /// Query the scene only if a provider can use it. The graphics hint
+    /// describes likely flat colours, never frame equality or actual pixels.
+    fn open_with_scene_hints<'a>(
+        &'a self,
+        request: &HardwareRequest,
+        stop: Option<&'a AtomicBool>,
+        one_picture: &dyn Fn(std::time::Duration) -> bool,
+        tail: &dyn Fn(std::time::Duration) -> u64,
+        _screen_graphics: &dyn Fn() -> bool,
+    ) -> std::result::Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+        self.open_with_picture_hints(request, stop, one_picture, tail)
     }
 
     /// Ask about identical picture keys only for providers that can use
@@ -638,9 +652,16 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
         };
         let hint = std::cell::OnceCell::new();
         let one_picture = |budget| *hint.get_or_init(|| cx.one_movie_picture(request.frames, budget));
+        let screen_graphics = std::cell::LazyCell::new(|| {
+            cx.comp().is_some_and(|comp| {
+                let first = cx.settings.frame_time(comp, 0);
+                let last = cx.settings.frame_time(comp, request.frames.saturating_sub(1));
+                screen::graphics(comp, first, last)
+            })
+        });
         let suffix = std::cell::OnceCell::new();
         let tail = |budget| *suffix.get_or_init(|| cx.movie_tail(request.frames, budget));
-        let job = hook.open_with_picture_hints(&request, cx.job.options.stop, &one_picture, &tail)?;
+        let job = hook.open_with_scene_hints(&request, cx.job.options.stop, &one_picture, &tail, &|| *screen_graphics)?;
         let hardware = Hardware::new(job, &request, codes, cx.project.settings.bit_depth).map_err(HardwareRefusal::Declined)?;
         #[cfg(not(target_arch = "wasm32"))]
         let hardware = Hardware { _grant: grant, ..hardware };
