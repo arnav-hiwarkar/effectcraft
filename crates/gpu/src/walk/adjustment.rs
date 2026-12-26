@@ -130,3 +130,106 @@ pub(super) fn cropped(
     result.levels = rounded;
     Some(Some(result))
 }
+
+#[cfg(test)]
+mod tests {
+    use effectcraft_keyframe::Keyframe;
+    use effectcraft_project::{BitDepth, MatteKind, TrackMatte};
+    use effectcraft_render::{Backend, RenderOpts};
+    use effectcraft_time::Tick;
+
+    use super::*;
+    use crate::tests::{Pattern, Scene, check, compare_at, gpu, n, opts, pattern, set, v3};
+    use crate::walk;
+
+    #[test]
+    fn adjustment_inputs_preserve_box_prefixes_and_reject_ambiguous_stacks() {
+        let mut s = Scene::new(BitDepth::Bpc8);
+        let mut layer = s.solid([1.0; 3], 8, 6);
+        layer.switches.adjustment = true;
+        s.effect(&mut layer, "ec.blur.gaussian", &[("blurriness", n(2.0))]);
+        s.effect(&mut layer, "ec.blur.gaussian", &[("blurriness", n(4.0))]);
+        let r = Renderer::new(&s.p, &Pattern, opts());
+        let ctx = r.eval_ctx(s.cid, Tick::ZERO).unwrap();
+        let covered = PxRect { x0: 24, y0: 23, x1: 42, y1: 39 };
+        let input = Reach::for_stack(&r, &ctx, &layer).unwrap().input(covered, (200, 100)).unwrap();
+        // Both sampled kernels contribute, even though neither sees the
+        // other's input directly.
+        assert!(input.x0 > 0 && covered.x0 - input.x0 >= 3 + 6);
+        assert!(input.y1 - covered.y1 >= 3 + 6);
+        let mut fractional = layer.clone();
+        s.effect(&mut fractional, "ec.blur.fastbox", &[("radius", n(1.5))]);
+        s.effect(&mut layer, "ec.blur.fastbox", &[("radius", n(2.0)), ("iterations", n(3.0))]);
+        let r = Renderer::new(&s.p, &Pattern, opts());
+        let ctx = r.eval_ctx(s.cid, Tick::ZERO).unwrap();
+        let plan = |l: &Layer| Reach::for_stack(&r, &ctx, l);
+        assert!(plan(&fractional).is_none());
+        let reach = plan(&layer).unwrap();
+        let prefix = reach.input(covered, (200, 100)).unwrap();
+        assert_eq!((prefix.x0, prefix.y0), (0, 0));
+        assert!(prefix.x1 >= input.x1 + 6 && prefix.y1 >= input.y1 + 6);
+        assert!(reach.input(PxRect { x0: 180, y0: 80, x1: 199, y1: 100 }, (200, 100)).is_none());
+        layer.blend_mode = BlendMode::StencilAlpha;
+        assert!(plan(&layer).is_none());
+        layer.blend_mode = BlendMode::Normal;
+        layer.track_matte = Some(TrackMatte { layer: fractional.id, kind: MatteKind::AlphaInverted });
+        assert!(plan(&layer).is_none());
+    }
+
+    #[test]
+    fn adjustment_crops_match_whole_gpu_layers_on_odd_alpha_canvases() {
+        let Some(g) = gpu() else { return };
+        let t = Tick::from_seconds_f64(0.2);
+        for (effect, params, mode, depth, edge) in [
+            ("ec.channel.invert", vec![], BlendMode::Normal, BitDepth::Bpc8, true),
+            ("ec.color.levels", vec![("gamma", n(1.6))], BlendMode::Screen, BitDepth::Bpc16, false),
+            ("ec.blur.gaussian", vec![("blurriness", n(3.0))], BlendMode::Screen, BitDepth::Bpc8, true),
+            ("ec.blur.gaussian", vec![("blurriness", n(8.0))], BlendMode::Normal, BitDepth::Bpc16, false),
+            ("ec.blur.fastbox", vec![("radius", n(2.0)), ("iterations", n(2.0))], BlendMode::Normal, BitDepth::Bpc8, false),
+        ] {
+            let mut s = Scene::new(depth);
+            let bg = s.footage(97, 61);
+            s.push(bg);
+            let mut adj = s.solid([1.0; 3], 8, 6);
+            adj.switches.adjustment = true;
+            adj.blend_mode = mode;
+            set(&mut adj, "transform/opacity", n(67.0));
+            if edge {
+                set(&mut adj, "transform/position", v3(94.25, 32.5));
+            } else {
+                s.p.comp_mut(s.cid).unwrap().enable_motion_blur = true;
+                adj.switches.motion_blur = true;
+                adj.props.prop_mut("transform/position").unwrap().keys =
+                    vec![Keyframe::new(Tick::ZERO, v3(14.0, 10.0)), Keyframe::new(Tick::from_seconds_f64(0.5), v3(28.0, 22.0))];
+            }
+            s.effect(&mut adj, effect, &params);
+            let id = s.push(adj);
+            let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+            r.accel = Some(g);
+            let ctx = r.eval_ctx(s.cid, t).unwrap();
+            let layer = ctx.comp.layer(id).unwrap();
+            let mut e = Enc::new(g.context());
+            let raw = g.context().upload_image(&pattern(13, 97, 61)).unwrap();
+            let levels = r.pipe().levels.unwrap();
+            let canvas = ops::quantize(&mut e, &raw, levels);
+            let foot = r.adjustment_footprint(&ctx, layer).unwrap();
+            let src = g.context().upload_buf(&foot).unwrap();
+            let at = r.placement(&ctx, layer, &foot);
+            let opacity = r.layer_opacity(&ctx, layer);
+            let clear = e.zeros(97, 61);
+            let matte = walk::place_uploaded(&mut e, &clear, &src, &at, BlendMode::Normal, 1.0, None);
+            let adjusted = walk::adjusted(&mut e, &r, &ctx, layer, &canvas, [0.0; 2]).unwrap();
+            let full = walk::mix(&mut e, layer, &canvas, &adjusted, &matte, opacity);
+            let full = ops::quantize(&mut e, &full, levels);
+            let window = ops::Isolation::new(&canvas, &src, &at, 1.0).unwrap();
+            let local = cropped(&mut e, &r, &ctx, layer, &canvas, window, opacity).expect("must take the crop").unwrap();
+            let expected = e.download(&full).unwrap();
+            let actual = e.download(&local).unwrap();
+            assert_eq!(actual.data.len(), expected.data.len());
+            for (i, (a, b)) in actual.data.iter().zip(&expected.data).enumerate() {
+                assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "{effect} at pixel {i}");
+            }
+            check(effect, compare_at(&s, opts(), t), 0.0);
+        }
+    }
+}
