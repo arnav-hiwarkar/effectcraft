@@ -930,6 +930,29 @@ pub(crate) fn device_descriptor(required_limits: wgpu::Limits) -> wgpu::DeviceDe
     wgpu::DeviceDescriptor { label: Some("effectcraft gpu"), required_limits, memory_hints: wgpu::MemoryHints::MemoryUsage, ..Default::default() }
 }
 
+/// A native map requested at submission. Dropping the consumer must also cancel its
+/// ticket, even if nothing ever polls the device again.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct QueuedMap {
+    buffer: wgpu::Buffer,
+    mapping: Arc<crate::readback::Mapping>,
+    ticket: crate::readback::Ticket,
+    rx: std::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for QueuedMap {
+    fn drop(&mut self) {
+        if self.ticket.active() {
+            self.ticket.clone().complete(Err("GPU readback cancelled".into()));
+        }
+        self.mapping.unmap(|| self.buffer.unmap());
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) struct QueuedMap;
+
 impl GpuContext {
     /// [`buffer_init`] on this context's device.
     pub(crate) fn buffer_init(&self, label: Option<&str>, contents: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
@@ -1271,7 +1294,10 @@ impl GpuContext {
         // at their most; what is gone again after the frame (and at least what the pool keeps
         // for the next) is one frame's share. Frames that had to wait for memory: no room.
         let peak = self.memcap.peak();
-        let frame = if self.memcap.pressed() { budget } else { peak.saturating_sub(now).max(self.pool_retained_bytes() as u64) };
+        // The packed buffers are retained in `now`. Each additional concurrent frame
+        // needs its own pair, just as it needs its own working textures.
+        let retained = self.pool_retained_bytes() as u64 + self.packed_bytes();
+        let frame = if self.memcap.pressed() { budget } else { peak.saturating_sub(now).max(retained) };
         // The upload cache may still fill up to its budget.
         let uploads = self.uploads.lock().map(|u| u.bytes).unwrap_or(0);
         let reserve = self.upload_budget().saturating_sub(uploads) as u64;
@@ -1283,6 +1309,10 @@ impl GpuContext {
         self.device.generate_allocator_report().map_or(0, |r| r.total_allocated_bytes)
     }
 
+    fn packed_bytes(&self) -> u64 {
+        self.yuv.get().and_then(|p| p.as_ref().ok()).map_or(0, crate::yuv::YuvPipe::bytes)
+    }
+
     /// Bytes held in long-lived or still-referenced GPU caches/leases that submitting and waiting
     /// on `owner` (`closing_enc`) cannot free.
     fn kept_bytes(&self, owner: u64, closing_enc: Option<u64>) -> u64 {
@@ -1291,7 +1321,7 @@ impl GpuContext {
         let staging: u64 = self.staging.lock().map(|s| s.iter().map(|(k, v)| k * v.len() as u64).sum()).unwrap_or(0);
         let zeros: u64 = self.zeros.lock().map(|z| z.keys().map(|&(w, h)| w as u64 * h as u64 * 16).sum()).unwrap_or(0);
         let luts = self.lut_tables.lock().map(|t| t.bytes()).unwrap_or_default();
-        pool + staging + self.upload_staging.bytes() + zeros + luts
+        pool + staging + self.packed_bytes() + self.upload_staging.bytes() + zeros + luts
     }
 
     #[cfg(test)]
@@ -1417,6 +1447,46 @@ impl GpuContext {
         };
         mapping.unmap(|| buffer.unmap());
         result
+    }
+
+    /// Start mapping now. The independent queue callback pins the reservation even if
+    /// cancelling the map dispatches its callback before the GPU finishes the copy.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn queue_map(&self, buffer: &wgpu::Buffer, pin: Arc<()>) -> Result<QueuedMap, String> {
+        self.readbacks.run_device(|| {
+            self.queue.on_submitted_work_done(move || drop(pin));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ticket = self.readbacks.queue(move |r| {
+                let _ = tx.send(r);
+            })?;
+            // Install the drop guard before run_device checks for concurrent retirement.
+            let mapping = map_for_read(buffer, ticket.clone(), |_, _| Ok(Vec::new()));
+            Ok(QueuedMap { buffer: buffer.clone(), mapping, ticket, rx })
+        })?
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn read_queued<R>(&self, map: QueuedMap, submission: wgpu::SubmissionIndex, read: impl FnOnce(&[u8]) -> Result<R, String>) -> Result<R, String> {
+        map.ticket.begin_wait();
+        self.wait_mapped(&map.rx, Some(submission))??;
+        self.check_health()?;
+        let view = map.buffer.get_mapped_range(..).map_err(|e| format!("GPU mapped range: {e}"))?;
+        read(&view)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn queue_map(&self, _buffer: &wgpu::Buffer, _pin: Arc<()>) -> Result<QueuedMap, String> {
+        Err("synchronous GPU readback is unavailable in the browser".into())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn read_queued<R>(
+        &self,
+        _map: QueuedMap,
+        _submission: wgpu::SubmissionIndex,
+        _read: impl FnOnce(&[u8]) -> Result<R, String>,
+    ) -> Result<R, String> {
+        Err("synchronous GPU readback is unavailable in the browser".into())
     }
 
     /// Poll until `rx` reports the mapping (see [`Self::read_mapped`]): polling and receiving
@@ -1973,8 +2043,8 @@ impl GpuContext {
         &self.upload_staging
     }
 
-    /// A render is done: drop the footage picture textures and the upload staging buffers
-    /// (the next render's pictures upload again; their textures come from the pool).
+    /// A render is done: drop the footage picture textures, upload staging and packed
+    /// readback buffers (the next render's pictures upload again).
     pub fn trim_uploads(&self) {
         if let Ok(mut p) = self.pictures.lock() {
             p.clear();
@@ -1983,6 +2053,9 @@ impl GpuContext {
             *tables = Default::default();
         }
         self.upload_staging.clear();
+        if let Some(Ok(pipe)) = self.yuv.get() {
+            pipe.trim();
+        }
     }
 
     /// Entries in the layer upload cache.
@@ -2061,6 +2134,9 @@ impl GpuContext {
             *tables = Default::default();
         }
         self.upload_staging.clear();
+        if let Some(Ok(pipe)) = self.yuv.get() {
+            pipe.trim();
+        }
         if let Ok(mut p) = self.pool.lock() {
             p.clear();
         }
