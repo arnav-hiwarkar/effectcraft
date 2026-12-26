@@ -64,6 +64,8 @@ type StockResult = std::result::Result<(Vec<u8>, bool, Option<usize>), String>;
 /// is linked, Rust prefers its inherent method for nonempty proposals. Use
 /// the ordinary entry point explicitly for empty input and cache catch-up.
 trait StockHevc {
+    const RENDER_HINTS: bool = false;
+
     fn encode_with_render_hints(&mut self, frame: &craft_video::hevc::Frame<'_>, regions: &[Region]) -> StockResult;
 }
 
@@ -71,6 +73,12 @@ impl StockHevc for craft_video::hevc::Encoder {
     fn encode_with_render_hints(&mut self, frame: &craft_video::hevc::Frame<'_>, _: &[Region]) -> StockResult {
         self.encode(frame).map(|p| (p.data, p.keyframe, None)).map_err(|e| e.to_string())
     }
+}
+
+/// The optional codec advertises the same capability alongside its inherent
+/// encode method. Never build a per-picture search plane for the stock pin.
+pub(crate) fn render_hints_available() -> bool {
+    craft_video::hevc::Encoder::RENDER_HINTS
 }
 
 fn encode_hevc(p: &Planes<u16>, enc: &mut craft_video::hevc::Encoder, w: usize, regions: &[Region]) -> Result<Packet> {
