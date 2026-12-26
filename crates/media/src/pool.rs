@@ -879,6 +879,14 @@ fn channel_order(src: &MediaSource, header: Option<&[u8]>, file: Option<&dyn cra
 /// An animated GIF by path, as [`SourceSlot`] (the error message when it failed to load).
 type GifSlot = Arc<OnceLock<(std::result::Result<Arc<Anim>, String>, ReadFile)>>;
 
+/// An immutable registration. Replacing the bytes also discards the native
+/// interpretation established on the first successful passthrough check.
+#[derive(Clone)]
+struct MemoryFile {
+    bytes: Arc<[u8]>,
+    native: Option<Arc<Footage>>,
+}
+
 struct Inner {
     /// Opened movie/audio sources by path, at most [`MAX_OPEN_SOURCES`], and what work on them
     /// found.
@@ -886,7 +894,7 @@ struct Inner {
     /// Files opened into `sources` (see [`PoolStats::opened`]).
     opened: AtomicU64,
     /// In-memory files registered with `add_bytes` (web builds, tests).
-    files: Mutex<HashMap<String, Arc<[u8]>>>,
+    files: Mutex<HashMap<String, MemoryFile>>,
     /// Parsed 3D models by path (`None`: failed to load; not retried until `forget`), with the
     /// files read for them (the model's and the resources it names).
     models: Mutex<HashMap<String, (Option<Arc<effectcraft_model::Model>>, Arc<ReadFiles>)>>,
@@ -1201,7 +1209,7 @@ impl MediaPool {
 
     /// Provide the contents of `path` from memory (used instead of the file system; web builds).
     pub fn add_bytes(&self, path: &str, bytes: Arc<[u8]>) {
-        lock(&self.inner.files).insert(path.to_string(), bytes);
+        lock(&self.inner.files).insert(path.to_string(), MemoryFile { bytes, native: None });
         self.forget(path);
     }
 
@@ -1576,7 +1584,7 @@ impl Inner {
     fn exr_source(&self, path: &str) -> crate::exr_read::ExrSource {
         use crate::exr_read::ExrSource;
         if let Some(b) = lock(&self.files).get(path) {
-            return ExrSource::Bytes(b.clone());
+            return ExrSource::Bytes(b.bytes.clone());
         }
         let file = std::path::PathBuf::from(path);
         // A network file: copied in the background when the localizer is on, and read from its
@@ -1596,7 +1604,7 @@ impl Inner {
     /// The bytes of the file at `path` and its identity as read ([`FileStamp::Missing`] when it
     /// can't be read), not noted.
     fn read_file(&self, path: &str) -> (Result<Arc<[u8]>>, ReadFile) {
-        let in_memory = lock(&self.files).get(path).cloned();
+        let in_memory = lock(&self.files).get(path).map(|file| file.bytes.clone());
         if let Some(b) = in_memory {
             return (Ok(b), ReadFile::new(path, FileStamp::Virtual));
         }
@@ -2434,15 +2442,32 @@ impl FootageSource for MediaPool {
         if footage.kind != FootageKind::Video || footage.missing || footage.has_audio {
             return false;
         }
-        if !crate::probe::probe_bytes(&footage.path, movie.clone()).is_ok_and(|native| native == *footage) {
+        // Probe and compare without holding the file map lock. The cache is
+        // attached to a registration, never to a path or a file stamp alone.
+        let supplied = lock(&self.inner.files).get(&footage.path).cloned();
+        let Some(file) = supplied else {
+            return crate::probe::probe_bytes(&footage.path, movie.clone()).is_ok_and(|native| native == *footage)
+                && same_movie(&footage.path, movie)
+                && !lock(&self.inner.files).contains_key(&footage.path);
+        };
+        if !Arc::ptr_eq(&file.bytes, movie) && file.bytes != *movie {
             return false;
         }
-        // In-memory media shadows a disk file of the same name, just as in read_file.
-        let supplied = lock(&self.inner.files).get(&footage.path).cloned();
-        match supplied {
-            Some(bytes) => Arc::ptr_eq(&bytes, movie) || bytes == *movie,
-            None => same_movie(&footage.path, movie) && !lock(&self.inner.files).contains_key(&footage.path),
+        let native = match file.native {
+            Some(native) => native,
+            None => {
+                let Ok(native) = crate::probe::probe_bytes(&footage.path, movie.clone()) else { return false };
+                Arc::new(native)
+            }
+        };
+        if *native != *footage {
+            return false;
         }
+        // A concurrent replacement must not inherit the earlier probe.
+        let mut files = lock(&self.inner.files);
+        let Some(active) = files.get_mut(&footage.path).filter(|f| Arc::ptr_eq(&f.bytes, &file.bytes)) else { return false };
+        active.native = Some(native);
+        true
     }
 
     fn set_conform_folder(&self, folder: Option<std::path::PathBuf>) {
