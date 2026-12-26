@@ -1,9 +1,9 @@
-//! Directly mapped encoder input. The mapping is local to this process.
+//! Borrow the completed storage or staging mapping in this process.
 //! The helper still reads from its negotiated exchange slot.
 
 use std::sync::Mutex;
 
-mod composite;
+pub(super) mod composite;
 pub(super) use composite::CompositePipe;
 
 use effectcraft_project::ItemId;
@@ -40,7 +40,7 @@ impl YuvPipe {
                 crate::context::init_resource(device, "semiplanar export", || {
                     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some("semiplanar export"),
-                        source: wgpu::ShaderSource::Wgsl(super::YUV.into()),
+                        source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/yuv.wgsl").into()),
                     });
                     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                         label: Some("semiplanar export"),
@@ -129,13 +129,7 @@ impl crate::Gpu {
         resize: Option<SurfaceResize>,
     ) -> Option<Pending420<'_, SurfaceLease>> {
         let g = &self.ctx;
-        if g.software
-            || Target::movie(&g.device) != Target::Direct
-            || !g.can_readback()
-            || g.deferred.is_some()
-            || r.opts.roi.is_some()
-            || !bg.into_iter().all(f32::is_finite)
-        {
+        if g.software || !g.can_readback() || g.deferred.is_some() || r.opts.roi.is_some() || !bg.into_iter().all(f32::is_finite) {
             return None;
         }
         g.check_health().ok()?;
@@ -145,11 +139,14 @@ impl crate::Gpu {
         }
         let pipe = g.yuv_pipe()?;
         let pipeline = pipe.surface_pipeline(&g.device, resize)?;
-        let pending = super::start_for(&mut Enc::new(g), pipe, size, bg, conversion(format), Packing { target: Target::Surface, pipeline, resize }, |e| {
+        // Devices without primary mapping keep their GPU copy. Borrow the
+        // readback itself instead of allocating and filling three host planes.
+        let target = if Target::movie(&g.device).staged() { Target::StagedSurface } else { Target::Surface };
+        let pending = super::start_for(&mut Enc::new(g), pipe, size, bg, conversion(format), Packing { target, pipeline, resize }, |e| {
             if resize.is_some() {
                 return crate::walk::render(e, r, comp, t).map(Into::into);
             }
-            composite::render(e, pipe, r, comp, t, size)
+            composite::render(e, pipe, r, comp, t, size, true)
         })?;
         Some(Pending420::new(move || pending.lease(format)))
     }
@@ -175,6 +172,92 @@ mod tests {
     }
 
     #[test]
+    fn staged_leases_charge_both_buffers_and_keep_the_mapped_copy_pinned() {
+        let Some(gpu) = crate::tests::gpu() else { return };
+        let g = gpu.context();
+        let pipe = YuvPipe::new(&g.device).unwrap();
+        let pipeline = pipe.surface_pipeline(&g.device, None).unwrap();
+        let format = Format::P010Le;
+        let size = (66, 34);
+        let src = g.upload_image(&noise(size.0, size.1, 63)).unwrap();
+        let submit = || {
+            let packing = Packing { target: Target::StagedSurface, pipeline, resize: None };
+            start_for(&mut Enc::new(g), &pipe, size, [0.0; 3], conversion(format), packing, |_| Some(src.clone()))
+        };
+        let first = submit().unwrap();
+        let mapped = first.buffers.staging.clone().unwrap();
+        let bytes = mapped.size();
+        assert_eq!(first.buffers.bytes(), pipe.bytes());
+        assert!(pipe.bytes() >= 2 * bytes);
+        let held = first.lease(format).unwrap();
+        let next = submit().unwrap().lease(format).unwrap();
+        assert_eq!(held.bytes(), next.bytes());
+        assert!(submit().is_none());
+        let traffic = *pipe.traffic.lock().unwrap();
+        assert_eq!(traffic.staging_reads, 2 * bytes);
+        assert_eq!(traffic.staging_writes, traffic.leased_bytes);
+        assert_eq!(traffic.host_reads + traffic.host_writes, 0);
+        drop(held);
+        let recycled = submit().unwrap();
+        assert_eq!(recycled.buffers.mapped_buffer(), &mapped);
+        assert_eq!(recycled.lease(format).unwrap().bytes(), next.bytes());
+    }
+
+    #[test]
+    fn staged_surface_rejects_planar_history_and_patches_both_planes_after_trim() {
+        use effectcraft_project::BitDepth;
+        use effectcraft_render::{Backend, LayerCache, RenderOpts};
+
+        use crate::Gpu;
+        use crate::tests::{Pattern, Scene, set, v3};
+
+        let Some(g) = crate::tests::gpu() else { return };
+        let full = Gpu::from_context(g.ctx.without_kernel("warp_tiles"));
+        // At 128 px both layouts have the same byte count. At 66 px P010
+        // has tighter chroma rows than two word-aligned planar channels.
+        for (w, format) in [(128, Format::Nv12 { dither: true }), (66, Format::P010Le)] {
+            let mut ctx = g.ctx.without_kernel("pointwise");
+            ctx.damage = Some(Default::default());
+            let gpu = Gpu::from_context(ctx);
+            let mut s = Scene::new(BitDepth::Bpc32);
+            let size = (w, 64);
+            s.comp.width = w;
+            s.comp.height = size.1;
+            *s.p.comp_mut(s.cid).unwrap() = s.comp.clone();
+            let base = s.solid([0.23, 0.31, 0.74], w, size.1);
+            s.push(base);
+            let mut card = s.solid([0.94, 0.11, 0.54], 7, 5);
+            card.out_point = Tick::from_seconds_f64(0.5);
+            set(&mut card, "transform/position", v3(f64::from(w) - 2.0, 56.0));
+            s.push(card);
+            let cache = LayerCache::new(8 << 20);
+            let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, motion_blur: false, ..Default::default() });
+            r.cache = Some(&cache);
+            let bg = [0.1, 0.4, 0.8];
+            let lease = |gpu: &Gpu, t| {
+                let g = gpu.context();
+                let pipe = g.yuv_pipe().unwrap();
+                let pipeline = pipe.surface_pipeline(&g.device, None).unwrap();
+                let packing = Packing { target: Target::StagedSurface, pipeline, resize: None };
+                let pending = start_for(&mut Enc::new(g), pipe, size, bg, conversion(format), packing, |e| crate::walk::render(e, &r, s.cid, t)).unwrap();
+                pending.lease(format).unwrap()
+            };
+            let pipe = gpu.ctx.yuv_pipe().unwrap();
+            let packing = Packing { target: Target::Staged, pipeline: &pipe.pipe, resize: None };
+            let seed = start_for(&mut Enc::new(&gpu.ctx), pipe, size, bg, conversion(format), packing, |e| crate::walk::render(e, &r, s.cid, Tick::ZERO));
+            seed.unwrap().finish().unwrap();
+            assert_eq!(lease(&gpu, Tick::ZERO).bytes(), lease(&full, Tick::ZERO).bytes());
+            let before = gpu.ctx.packed_movie_traffic();
+            let t = Tick::from_seconds_f64(0.75);
+            assert_eq!(lease(&gpu, t).bytes(), lease(&full, t).bytes());
+            let after = gpu.ctx.packed_movie_traffic();
+            let copied = after.staging_writes - before.staging_writes;
+            assert_eq!(after.padding, before.padding, "tight semiplanar patches have no planar word padding");
+            assert!(copied > 0 && copied < after.map_bytes - before.map_bytes);
+        }
+    }
+
+    #[test]
     fn direct_surface_matches_planar_codes_and_stays_pinned_through_reuse() {
         let Some(_) = crate::tests::gpu() else { return };
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
@@ -187,8 +270,35 @@ mod tests {
         descriptor.required_features = feature;
         let (device, queue) = pollster::block_on(adapter.request_device(&descriptor)).unwrap();
         let gpu = crate::Gpu::new(&adapter, device, queue).unwrap();
-        let g = gpu.context();
+        compare_leases(gpu.context(), false);
+    }
+
+    #[test]
+    fn staged_surface_maps_tight_bytes_and_keeps_both_buffers_pinned() {
+        let Some(gpu) = crate::tests::gpu() else { return };
+        compare_leases(gpu.context(), true);
+    }
+
+    #[test]
+    fn staging_charges_both_buffers_before_admitting_a_surface() {
+        use crate::yuv::{POOL_BYTES, Pool, SLOTS};
+        let pool = std::sync::Arc::new(Mutex::new(Pool::default()));
+        let limit = POOL_BYTES / (SLOTS as u64 + 1);
+        let reserve = |size, staged| Slot::reserve_for(&pool, size, if staged { Target::StagedSurface } else { Target::Surface }, true);
+        assert!(reserve(limit / 2, false).is_some());
+        assert!(reserve(limit / 2, true).is_none(), "the uniform would exceed the slot budget");
+        let uhd = 3840 * 2160 * 3;
+        let (first, _) = reserve(uhd, true).unwrap();
+        let (second, _) = reserve(uhd, true).unwrap();
+        assert!(pool.lock().unwrap().busy_bytes() > 4 * uhd);
+        assert!(reserve(uhd, false).is_none());
+        assert!(Slot::reserve_for(&pool, uhd, Target::Staged, false).is_some());
+        drop((first, second));
+    }
+
+    fn compare_leases(g: &crate::GpuContext, staged: bool) {
         let pipe = g.yuv_pipe().unwrap();
+        pipe.trim();
         let pipeline = pipe.surface_pipeline(&g.device, None).unwrap();
         let bg = [0.24, 0.51, 0.13];
         for (w, format) in [(68, Format::Nv12 { dither: false }), (68, Format::Nv12 { dither: true }), (66, Format::P010Le)] {
@@ -201,24 +311,33 @@ mod tests {
                 Frame420::Bits8(p) => p.y.into_iter().chain(p.u.into_iter().zip(p.v).flat_map(|(u, v)| [u, v])).collect::<Vec<_>>(),
                 Frame420::Bits10(p) => p.y.into_iter().chain(p.u.into_iter().zip(p.v).flat_map(|(u, v)| [u, v])).flat_map(|v| (v << 6).to_le_bytes()).collect(),
             };
-            let submit =
-                || start_for(&mut Enc::new(g), pipe, size, bg, mode, Packing { target: Target::Surface, pipeline, resize: None }, |_| Some(src.clone()));
+            let target = if staged { Target::StagedSurface } else { Target::Surface };
+            let submit = || start_for(&mut Enc::new(g), pipe, size, bg, mode, Packing { target, pipeline, resize: None }, |_| Some(src.clone()));
             let before = g.packed_movie_traffic();
             let a = submit().unwrap();
             let first = a.buffers.output.storage.clone();
+            let mapped = a.buffers.mapped_buffer().clone();
             let b = submit().unwrap();
             let second = b.lease(format).unwrap();
             let held = a.lease(format).unwrap();
             assert_eq!(held.bytes(), expected);
             assert!(submit().is_none());
             let after = g.packed_movie_traffic();
-            assert_eq!(after.copy_bytes(), before.copy_bytes());
+            if staged {
+                let bytes = 2 * expected.len() as u64;
+                assert_eq!(after.staging_reads - before.staging_reads, bytes);
+                assert_eq!(after.staging_writes - before.staging_writes, bytes);
+                assert_eq!(after.copy_bytes() - before.copy_bytes(), 2 * u128::from(bytes));
+            } else {
+                assert_eq!(after.copy_bytes(), before.copy_bytes());
+            }
             assert_eq!(after.leased_bytes - before.leased_bytes, 2 * expected.len() as u64);
             assert_eq!(after.storage_writes - before.storage_writes, after.leased_bytes - before.leased_bytes);
             assert!(before.copy_bytes() > start.copy_bytes());
             drop(held);
             let next = submit().unwrap();
             assert_eq!(next.buffers.output.storage, first);
+            assert_eq!(next.buffers.mapped_buffer(), &mapped);
             assert_eq!(second.bytes(), expected);
             pipe.trim();
             drop(second);

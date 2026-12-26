@@ -734,13 +734,26 @@ fn check_probe_refusals(exe: &Path) -> bool {
         let result = probe(exe, scenario, &request);
         all &= check("video: a changed device, capability or plan probes again", result.is_ok(), &result);
     }
-    let mut cmd = command(exe, "ok");
-    cmd.env("EFFECTCRAFT_HW_RATE", "cbr");
-    let changed = named(cmd).and_then(|mut h| h.open_encoder_bounded(&params(), u64::MAX).map(|_| ()));
-    all &= check("video: changing bridge rate mode invalidates a refusal", changed.is_ok(), &changed);
     blocklist::clear();
     let retry = probe(exe, "ok", &params());
     all &= check("video: retry forgets cached refusals", retry.is_ok(), &retry);
+    for (setting, value) in [("EFFECTCRAFT_HW_RATE", "cbr"), ("EFFECTCRAFT_VAAPI_ASYNC", "4"), ("EFFECTCRAFT_VT_ASYNC_DEPTH", "2")] {
+        blocklist::clear();
+        let open = |scenario, value: &str| {
+            let mut cmd = command(exe, scenario);
+            cmd.env(setting, value);
+            named(cmd).and_then(|mut h| h.open_encoder_bounded(&params(), u64::MAX).map(|_| ()))
+        };
+        let initial = if setting == "EFFECTCRAFT_HW_RATE" { "vbr" } else { "1" };
+        let refusal = open("open_unsupported", initial);
+        let changed = open("ok", value);
+        all &= check(
+            "video: a new rate mode or upload queue retries a refused probe",
+            matches!(refusal, Err(VideoError::Job { code: ErrorCode::Unsupported, .. })) && changed.is_ok(),
+            (setting, &refusal, &changed),
+        );
+    }
+    blocklist::clear();
     all
 }
 

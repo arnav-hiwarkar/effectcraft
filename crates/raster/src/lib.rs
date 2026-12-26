@@ -504,13 +504,7 @@ impl Image {
     }
     /// [`Image::to_rgba8_over`] with the colour dithered ([`dither_u8`]).
     pub fn to_rgba8_over_dithered(&self, bg: [f32; 3]) -> Vec<u8> {
-        self.map_rgba8(|o, p, x, y| {
-            let k = 1.0 - p[3].clamp(0.0, 1.0);
-            for c in 0..3 {
-                o[c] = dither_u8(p[c] + bg[c] * k, x, y);
-            }
-            o[3] = 255;
-        })
+        self.map_rgba8(|o, p, x, y| *o = dither_over_at(*p, bg, x, y))
     }
     /// 8-bit RGBA, row-parallel.
     pub fn packed(&self, to: Pack) -> Vec<u8> {
@@ -621,10 +615,34 @@ const DITHER_SEED: u32 = 0x5bd1_e995;
 /// on the value and the pixel position, never on a clock or a global generator.
 #[inline]
 pub fn dither_u8(v: f32, x: u32, y: u32) -> u8 {
+    dither_code(v, hash_noise(x, y, DITHER_SEED))
+}
+
+#[inline]
+fn dither_code(v: f32, noise: f32) -> u8 {
     let s = v.clamp(0.0, 1.0) * 255.0;
     // The threshold stays inside (1e-4, 1 - 1e-4) so float error on an exact code can't flip it.
-    let t = hash_noise(x, y, DITHER_SEED) * (1.0 - 2e-4) + 1e-4;
+    let t = noise * (1.0 - 2e-4) + 1e-4;
     (s + t).floor() as u8
+}
+
+#[inline]
+fn dither_over(p: Px, bg: [f32; 3], noise: f32) -> [u8; 4] {
+    let k = 1.0 - p[3].clamp(0.0, 1.0);
+    let code = |c: usize| dither_code(p[c] + bg[c] * k, noise);
+    [code(0), code(1), code(2), 255]
+}
+
+/// One pixel of [`Image::to_rgba8_over_dithered`] at its original canvas coordinates.
+#[inline]
+pub fn dither_over_at(p: Px, bg: [f32; 3], x: u32, y: u32) -> [u8; 4] {
+    dither_over(p, bg, hash_noise(x, y, DITHER_SEED))
+}
+
+/// Every channel rounds monotonically in the noise, which lies in [0, 1].
+/// Equality at both ends proves coordinate independence after compositing.
+pub fn uniform_dither_over(p: Px, bg: [f32; 3]) -> bool {
+    dither_over(p, bg, 0.0) == dither_over(p, bg, 1.0)
 }
 
 /// A single-channel coverage mask.

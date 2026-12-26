@@ -8,8 +8,7 @@ use super::{Codec, Result, encoder::Rate, intel, invalid};
 pub(super) enum Modes {
     Default,
     Bitrate,
-    Vbr(Tune),
-    Cqp(Tune),
+    Tuned { tune: Tune, cqp: bool, clone_probe: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -32,6 +31,10 @@ impl Modes {
         if reorder {
             return Err(invalid("encoder modes require zero B pictures"));
         }
+        let (value, clone_probe) = match value.strip_prefix("clone-") {
+            Some(mode) => (mode, true),
+            None => (value, false),
+        };
         let (preset, control) = value.split_once('-').ok_or_else(|| invalid("missing rate mode"))?;
         let tune = match (api, preset) {
             ("qsv", _) => Tune::Qsv(intel::Trial::parse(preset, api, intel, reorder)?),
@@ -40,17 +43,22 @@ impl Modes {
             ("amf", "quality") => Tune::Amf("quality"),
             _ => return Err(invalid("unsupported encoder mode or API")),
         };
-        match control {
-            "vbr" if matches!(rate, Rate::Vbr) => Ok(Self::Vbr(tune)),
-            "cqp" if !explicit_rate => Ok(Self::Cqp(tune)),
-            _ => Err(invalid("unsupported or conflicting encoder rate mode")),
-        }
+        let cqp = match control {
+            "vbr" if matches!(rate, Rate::Vbr) => false,
+            "cqp" if !explicit_rate => true,
+            _ => return Err(invalid("unsupported or conflicting encoder rate mode")),
+        };
+        Ok(Self::Tuned { tune, cqp, clone_probe })
+    }
+
+    pub fn clone_probe(self) -> bool {
+        matches!(self, Self::Tuned { clone_probe: true, .. })
     }
 
     pub fn controls(self, codec: Codec) -> &'static [&'static str] {
         match (self, codec) {
-            (Self::Cqp(_), Codec::Hevc) => &["hevc_cqp"],
-            (Self::Cqp(_), _) => &[],
+            (Self::Tuned { cqp: true, .. }, Codec::Hevc) => &["hevc_cqp"],
+            (Self::Tuned { cqp: true, .. }, _) => &[],
             (Self::Default, Codec::Hevc) => &["bitrate", "hevc_cqp"],
             _ => &["bitrate"],
         }
@@ -66,20 +74,23 @@ impl Modes {
 
     pub fn label(self) -> Option<String> {
         match self {
-            Self::Vbr(tune) => Some(format!("{}-vbr", tune.label())),
-            Self::Cqp(tune) => Some(format!("{}-cqp", tune.label())),
+            Self::Tuned { tune, cqp, clone_probe } => {
+                let prefix = if clone_probe { "clone-" } else { "" };
+                let control = if cqp { "cqp" } else { "vbr" };
+                Some(format!("{prefix}{}-{control}", tune.label()))
+            }
             Self::Default | Self::Bitrate => None,
         }
     }
 
     pub fn apply(self, command: &mut Command) -> Result<()> {
         match self {
-            Self::Vbr(Tune::Amf(preset)) | Self::Cqp(Tune::Amf(preset)) => {
+            Self::Tuned { tune: Tune::Amf(preset), .. } => {
                 // AMF's quality/speed preset is independent of usage. There
                 // is no equivalent of QSV's low_power switch here.
                 command.args(["-quality", preset]);
             }
-            Self::Vbr(Tune::Qsv(trial)) | Self::Cqp(Tune::Qsv(trial)) => trial.apply(command, "qsv")?,
+            Self::Tuned { tune: Tune::Qsv(trial), .. } => trial.apply(command, "qsv")?,
             Self::Default | Self::Bitrate => {}
         }
         Ok(())
@@ -89,7 +100,7 @@ impl Modes {
         // Leave room for upload and driver latency inside the existing
         // eight-picture delivery bound. Never enlarge the host exchange.
         match self {
-            Self::Vbr(Tune::Qsv(_)) | Self::Cqp(Tune::Qsv(_)) => "4",
+            Self::Tuned { tune: Tune::Qsv(_), .. } => "4",
             _ => "1",
         }
     }
@@ -111,6 +122,10 @@ mod tests {
             ("qsv", "lp7-cbr"),
             ("amf", "speed-vbr-extra"),
             ("amf", "speed-cqp "),
+            ("qsv", "clone-clone-lp1-cqp"),
+            ("nvenc", "clone-speed-vbr"),
+            ("mf", "clone-speed-vbr"),
+            ("vaapi", "clone-std7-cqp"),
         ] {
             assert!(parse(api, name, true, false, None).is_err());
         }
@@ -119,6 +134,7 @@ mod tests {
             for mode in ["vbr", "cqp"] {
                 let name = format!("{preset}-{mode}");
                 assert!(parse(api, &name, true, true, None).is_err());
+                assert!(parse(api, &format!("clone-{name}"), true, true, None).is_err());
                 assert!(parse(api, &name, true, false, Some(Rate::Cbr)).is_err());
                 assert_eq!(parse(api, &name, true, false, Some(Rate::Vbr)).is_ok(), mode == "vbr");
             }
