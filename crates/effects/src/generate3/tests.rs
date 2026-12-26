@@ -23,7 +23,7 @@ fn run(id: &str, set: &[(&str, Value)], img: Image) -> Buf {
     run_env(id, set, img, 0.5, EffectEnv::default())
 }
 
-fn square_mask() -> Vec<MaskShape> {
+pub(super) fn square_mask() -> Vec<MaskShape> {
     vec![MaskShape { name: "Mask 1".into(), points: vec![[16.0, 16.0], [48.0, 16.0], [48.0, 48.0], [16.0, 48.0]], closed: true, inverted: false }]
 }
 
@@ -311,7 +311,7 @@ fn threads_weave_is_deterministic_and_gappy() {
     assert!(a.img.data.iter().any(|p| p[3] > 0.99), "threads");
 }
 
-struct Tone;
+pub(super) struct Tone;
 impl EffectHost for Tone {
     fn layer(&self, _: u64, _: bool) -> Option<LayerPixels> {
         None

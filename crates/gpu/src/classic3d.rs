@@ -5,8 +5,9 @@
 //! and blending of `render::three_d::compose` in one kernel.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
+use effectcraft_effects::Buf;
 use effectcraft_geom::Mat4;
 use effectcraft_project::LightKind;
 use effectcraft_render::three_d::{LightState, PlaneGeo, Run3d};
@@ -148,6 +149,100 @@ fn matte_layout<'a>(planes: impl Iterator<Item = Option<&'a Arc<Vec<f32>>>>, pix
     (bytes as u64 <= limit).then_some((indices, masks))
 }
 
+#[derive(Clone, Copy)]
+struct Region {
+    rect: [f32; 4],
+    offset: [f64; 2],
+}
+
+/// A submitted, immutable atlas. A weak reference prevents address recycling without
+/// pinning the CPU glyph cache. The planes remain free to move, disappear or reorder.
+pub(crate) struct Atlas {
+    image: GpuImage,
+    slots: HashMap<usize, (Weak<Buf>, Region)>,
+}
+
+impl Atlas {
+    pub(crate) fn bytes(&self) -> usize {
+        self.image.width as usize * self.image.height as usize * 16
+    }
+
+    fn regions(&self, run: &Run3d) -> Option<Vec<Region>> {
+        run.planes
+            .iter()
+            .map(|p| {
+                let (source, region) = self.slots.get(&(Arc::as_ptr(&p.buf) as usize))?;
+                std::ptr::eq(source.as_ptr(), Arc::as_ptr(&p.buf)).then_some(*region)
+            })
+            .collect()
+    }
+}
+
+fn plane_textures(e: &mut Enc, run: &Run3d) -> Option<(GpuImage, Vec<Region>)> {
+    // The circle of confusion depends on the current view. A source allocation
+    // alone can only prove a plane without an accelerator-side blur.
+    let plain = run.planes.iter().all(|p| p.dof.is_none());
+    if plain
+        && let Some(atlas) = e.g.plane_atlas()
+        && let Some(regions) = atlas.regions(run)
+    {
+        return Some((atlas.image.clone(), regions));
+    }
+
+    let mut unique = HashMap::new();
+    let mut indices = Vec::with_capacity(run.planes.len());
+    let mut texs = Vec::with_capacity(run.planes.len());
+    for p in &run.planes {
+        let key = Arc::as_ptr(&p.buf) as usize;
+        if plain && let Some(&i) = unique.get(&key) {
+            indices.push(i);
+            continue;
+        }
+        indices.push(texs.len());
+        if plain {
+            unique.insert(key, texs.len());
+        }
+        let up = e.g.upload_buf(&p.buf)?;
+        let texture = match &p.dof {
+            Some(d) => {
+                let pad = d.pad as f64;
+                (crate::bokeh::apply(e, &up, d)?, [p.buf.offset[0] + pad, p.buf.offset[1] + pad])
+            }
+            None => (up, p.buf.offset),
+        };
+        texs.push(texture);
+    }
+    let sizes: Vec<_> = texs.iter().map(|(t, _)| (t.width, t.height)).collect();
+    let (aw, ah, pos) = pack(&sizes, e.g.max_dim)?;
+    if (aw as u64) * (ah as u64) * 16 > 2 << 30 {
+        return None;
+    }
+    // A single distinct texture already is an atlas at the origin.
+    let image = if texs.len() == 1 {
+        texs[0].0.clone()
+    } else {
+        let atlas = e.image(aw, ah);
+        for ((t, _), &(x, y)) in texs.iter().zip(&pos) {
+            e.copy_into(t, &atlas, x, y);
+        }
+        atlas
+    };
+    let regions: Vec<_> = indices
+        .into_iter()
+        .map(|i| {
+            let (t, offset) = &texs[i];
+            let (x, y) = pos[i];
+            Region { rect: [x as f32, y as f32, t.width as f32, t.height as f32], offset: *offset }
+        })
+        .collect();
+    if plain && texs.len() > 1 && (aw as usize * ah as usize * 16) <= e.g.upload_budget() / 8 {
+        let slots = run.planes.iter().zip(&regions).map(|(p, &r)| (Arc::as_ptr(&p.buf) as usize, (Arc::downgrade(&p.buf), r))).collect();
+        image.escape();
+        e.atlas = Some(Arc::new(Atlas { image: image.clone(), slots }));
+    }
+    Some((image, regions))
+}
+
 /// Composite a prepared Classic 3D run over `canvas`. `None` when it cannot run here (the
 /// caller draws it on the CPU).
 pub(crate) fn draw_run(e: &mut Enc, run: &Run3d, canvas: &GpuImage) -> Option<GpuImage> {
@@ -169,28 +264,7 @@ pub(crate) fn draw_run(e: &mut Enc, run: &Run3d, canvas: &GpuImage) -> Option<Gp
     let limits = e.g.device.limits();
     let (matte_indices, masks) =
         matte_layout(run.planes.iter().map(|p| p.matte.as_ref()), pixels, limits.max_storage_buffer_binding_size.min(limits.max_buffer_size))?;
-    // Plane textures: the layer uploads (cached per buffer), with bokeh depth of field blurred
-    // here when the plane has it.
-    let mut texs: Vec<(GpuImage, [f64; 2])> = Vec::with_capacity(run.planes.len());
-    for p in &run.planes {
-        let up = e.g.upload_buf(&p.buf)?;
-        match &p.dof {
-            Some(d) => {
-                let pad = d.pad as f64;
-                texs.push((crate::bokeh::apply(e, &up, d)?, [p.buf.offset[0] + pad, p.buf.offset[1] + pad]));
-            }
-            None => texs.push((up, p.buf.offset)),
-        }
-    }
-    let sizes: Vec<(u32, u32)> = texs.iter().map(|(t, _)| (t.width, t.height)).collect();
-    let (aw, ah, pos) = pack(&sizes, e.g.max_dim)?;
-    if (aw as u64) * (ah as u64) * 16 > 2 << 30 {
-        return None;
-    }
-    let atlas = e.image(aw, ah);
-    for ((t, _), &(x, y)) in texs.iter().zip(&pos) {
-        e.copy_into(t, &atlas, x, y);
-    }
+    let (atlas, regions) = plane_textures(e, run)?;
     let mut mattes = Vec::with_capacity(masks.len() * pixels);
     for mask in masks {
         mattes.extend_from_slice(mask);
@@ -198,8 +272,9 @@ pub(crate) fn draw_run(e: &mut Enc, run: &Run3d, canvas: &GpuImage) -> Option<Gp
     let mut planes = Words::default();
     let mut geos = Words::default();
     let mut n_geos = 0u32;
-    for (((p, (t, off)), &(ax, ay)), matte) in run.planes.iter().zip(&texs).zip(&pos).zip(matte_indices) {
-        planes.f([ax as f32, ay as f32, t.width as f32, t.height as f32]);
+    for ((p, region), matte) in run.planes.iter().zip(regions).zip(matte_indices) {
+        let off = region.offset;
+        planes.f(region.rect);
         planes.d([off[0], off[1], p.buf.scale, if p.bicubic { 1.0 } else { 0.0 }]);
         planes.d(p.bbox.map(|v| v as f64));
         planes.d(p.bounds);
