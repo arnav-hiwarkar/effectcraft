@@ -1224,8 +1224,8 @@ fn wait_for_render(s: &mut Session, attempted: &std::collections::HashSet<u64>, 
         }
     }
     let (mut last_line, mut last_done) = (std::time::Instant::now(), None);
-    while s.is_rendering() {
-        std::thread::sleep(std::time::Duration::from_millis(100));
+    while let Some(job) = s.render_job.as_ref().filter(|job| !job.is_finished()) {
+        job.wait_until_poll(std::time::Duration::from_millis(100));
         if lines
             && last_line.elapsed() >= std::time::Duration::from_millis(250)
             && let Some(p) = s.render_progress()
