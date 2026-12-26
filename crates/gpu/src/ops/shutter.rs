@@ -4,7 +4,7 @@
 
 use effectcraft_render::Placement;
 
-use super::{BlendMode, Enc, GpuImage, WarpOptions, WarpPlan, blend_at, warp_plan};
+use super::{BlendMode, Enc, GpuImage, MatteKind, WarpOptions, WarpPlan, blend_at, blend_full, matte, warp_plan};
 
 struct Shutter {
     origin: [u32; 2],
@@ -12,24 +12,27 @@ struct Shutter {
     plans: Vec<WarpPlan>,
 }
 
-fn plan(dst: (u32, u32), src: (u32, u32), placement: &Placement) -> Option<Shutter> {
+fn plan(dst: (u32, u32), src: (u32, u32), placement: &Placement, opacity: f32) -> Option<Shutter> {
     let count = placement.matrices.len();
     // The renderer caps shutter sampling at 64. Below 2^23 every
     // half-integer pixel centre has an exact f32 representation.
-    if !(2..=64).contains(&count) || dst.0.max(dst.1) > (1 << 23) {
+    if !(1..=64).contains(&count) || !opacity.is_finite() || dst.0.max(dst.1) > (1 << 23) {
         return None;
     }
-    let weight = 1.0 / count as f32;
+    let weight = (count > 1).then_some(1.0 / count as f32);
+    // A lone sample uses the normal warp directly. Shutter opacity belongs
+    // to the Normal blend after summation, even if only one sample lands.
+    let (opacity, seed) = if count == 1 { (opacity, placement.seed) } else { (1.0, 0) };
     let (mut left, mut top, mut right, mut bottom) = (dst.0, dst.1, 0u32, 0u32);
     let mut plans = Vec::new();
     for matrix in &placement.matrices {
         if !matrix.0.iter().flatten().all(|v| v.is_finite()) {
             return None;
         }
-        let opts = WarpOptions { sampling: placement.sampling, mode: BlendMode::Normal, opacity: 1.0, seed: 0 };
+        let opts = WarpOptions { sampling: placement.sampling, mode: BlendMode::Normal, opacity, seed };
         // Same skip as accumulate_warps. An offscreen or singular sample
         // contributes zero but keeps its share of the shutter duration.
-        let Some(plan) = warp_plan(dst, src, matrix, opts, Some(weight), None) else { continue };
+        let Some(plan) = warp_plan(dst, src, matrix, opts, weight, None) else { continue };
         if !plan.params.f[..3].iter().flatten().all(|v| v.is_finite()) {
             return None;
         }
@@ -68,30 +71,104 @@ pub(crate) fn blend(
     levels: Option<f32>,
 ) -> Option<GpuImage> {
     // Finish admission before touching a texture or recording any commands.
-    let Shutter { origin, size: (w, h), plans } = plan((dst.width, dst.height), (src.width, src.height), placement)?;
+    if placement.matrices.len() < 2 {
+        return None;
+    }
+    let Shutter { origin, size: (w, h), plans } = plan((dst.width, dst.height), (src.width, src.height), placement, 1.0)?;
     log::trace!(
         target: "effectcraft_gpu",
         "shutter accumulator {w}x{h} at {origin:?} on {}x{}, {} active of {} samples",
         dst.width, dst.height, plans.len(), placement.matrices.len()
     );
-    let mut acc = e.image(w, h);
+    let clear = e.image(w, h);
+    let acc = local_warps(e, src, plans, origin, clear);
+    Some(blend_at(e, dst, (&acc, origin), mode, opacity, placement.seed, levels))
+}
+
+fn local_warps(e: &mut Enc, src: &GpuImage, plans: Vec<WarpPlan>, origin: [u32; 2], mut acc: GpuImage) -> GpuImage {
     let mut reduced = Vec::new();
     for mut plan in plans {
         // Adjust only the invocation coordinate. Translating the inverse
         // matrix instead would change rounding at fractional source edges.
         plan.params.u[1][..2].copy_from_slice(&origin);
         let img = plan.prefilter(e, src, &mut reduced);
-        let next = e.scratch(w, h);
+        let next = e.scratch(acc.width, acc.height);
         e.pixels("warp_blend", &plan.params, img, Some(&acc), &next, None);
         acc = next;
     }
-    Some(blend_at(e, dst, (&acc, origin), mode, opacity, placement.seed, levels))
+    acc
+}
+
+/// A placement into transparent black, planned before any dispatch. Both
+/// inputs of a matte must use the same coordinate frame for multiplication.
+pub(crate) struct Isolation<'a> {
+    src: &'a GpuImage,
+    at: &'a Placement,
+    opacity: f32,
+    crop: Shutter,
+}
+
+impl<'a> Isolation<'a> {
+    pub(crate) fn new(dst: &GpuImage, src: &'a GpuImage, at: &'a Placement, opacity: f32) -> Option<Self> {
+        let crop = plan((dst.width, dst.height), (src.width, src.height), at, opacity)?;
+        Some(Self { src, at, opacity, crop })
+    }
+
+    fn draw(self, e: &mut Enc, clear: &GpuImage, origin: [u32; 2]) -> GpuImage {
+        let local = local_warps(e, self.src, self.crop.plans, origin, clear.clone());
+        if self.at.matrices.len() == 1 {
+            return local;
+        }
+        // Keep the original zero-alpha handling and opacity after the sum.
+        blend_full(e, clear, &local, BlendMode::Normal, self.opacity, self.at.seed, None)
+    }
+
+    pub(crate) fn composite(
+        self,
+        e: &mut Enc,
+        dst: &GpuImage,
+        (mask, kind): (Isolation<'_>, MatteKind),
+        mode: BlendMode,
+        opacity: f32,
+        levels: Option<f32>,
+    ) -> Option<GpuImage> {
+        let (origin, (w, h)) = shared_window((dst.width, dst.height), &self.crop, &mask.crop)?;
+        log::trace!(
+            target: "effectcraft_gpu",
+            "isolated matte {w}x{h} at {origin:?} on {}x{}, {}+{} active samples",
+            dst.width, dst.height, self.crop.plans.len(), mask.crop.plans.len()
+        );
+        let seed = self.at.seed;
+        let clear = e.image(w, h);
+        let body = self.draw(e, &clear, origin);
+        let mask = mask.draw(e, &clear, origin);
+        let iso = matte(e, &body, &mask, kind);
+        Some(blend_at(e, dst, (&iso, origin), mode, opacity, seed, levels))
+    }
+}
+
+// Inverted mattes also keep the uncovered body. Outside the union the two
+// isolated images are both transparent black, for every matte kind.
+fn shared_window(dst: (u32, u32), a: &Shutter, b: &Shutter) -> Option<([u32; 2], (u32, u32))> {
+    let x = a.origin[0].min(b.origin[0]);
+    let y = a.origin[1].min(b.origin[1]);
+    let w = (a.origin[0] + a.size.0).max(b.origin[0] + b.size.0) - x;
+    let h = (a.origin[1] + a.size.1).max(b.origin[1] + b.size.1) - y;
+    let area = u64::from(w) * u64::from(h);
+    let full = u64::from(dst.0) * u64::from(dst.1);
+    // Each weighted warp already has a private crop. Charge every extra
+    // pixel on every active sample against the same half-canvas budget.
+    // Charging a single-sample placement too is conservative.
+    let extra = |p: &Shutter| {
+        let own = u64::from(p.size.0) * u64::from(p.size.1);
+        (area - own) * p.plans.len() as u64
+    };
+    ((area + extra(a) + extra(b)) * 2 < full).then_some(([x, y], (w, h)))
 }
 
 #[cfg(test)]
 mod tests {
     use effectcraft_geom::{Mat3, vec2};
-    use effectcraft_project::MatteKind;
     use effectcraft_raster::{Image, Sampling};
 
     use super::*;
@@ -115,7 +192,7 @@ mod tests {
     #[test]
     fn shutter_support_preserves_missing_sample_weights_and_declines_wide_sweeps() {
         let mut pl = path(Sampling::Bilinear);
-        let crop = plan((259, 133), (31, 19), &pl).unwrap();
+        let crop = plan((259, 133), (31, 19), &pl, 1.0).unwrap();
         assert!(crop.plans.len() < pl.matrices.len());
         assert!(crop.plans.iter().any(|p| p.depth > 0));
         for warp in &crop.plans {
@@ -124,11 +201,70 @@ mod tests {
         assert!(crop.origin[0] > 0 && crop.origin[1] > 0);
         assert_eq!((crop.origin[0] + crop.size.0, crop.origin[1] + crop.size.1), (259, 133));
         pl.matrices.push(Mat3::IDENTITY);
-        assert!(plan((259, 133), (31, 19), &pl).is_none());
+        assert!(plan((259, 133), (31, 19), &pl, 1.0).is_none());
         pl.matrices = vec![Mat3::translate(vec2(-100.0, 0.0)); 3];
-        assert!(plan((259, 133), (31, 19), &pl).is_none());
+        assert!(plan((259, 133), (31, 19), &pl, 1.0).is_none());
         pl.matrices.push(Mat3::translate(vec2(f64::NAN, 0.0)));
-        assert!(plan((259, 133), (31, 19), &pl).is_none());
+        assert!(plan((259, 133), (31, 19), &pl, 1.0).is_none());
+    }
+
+    #[test]
+    fn shared_support_declines_distant_inputs_and_expensive_shutter_expansion() {
+        let dst = (1024, 512);
+        let make = |x, y, count| {
+            let pl = Placement { matrices: vec![Mat3::translate(vec2(x, y)); count], sampling: Sampling::Nearest, seed: 0 };
+            plan(dst, (31, 19), &pl, 1.0).unwrap()
+        };
+        let left = make(5.0, 5.0, 1);
+        let right = make(980.0, 470.0, 1);
+        assert!(shared_window(dst, &left, &right).is_none());
+        let near = make(200.0, 5.0, 1);
+        assert!(shared_window(dst, &left, &near).is_some());
+        let repeated = make(5.0, 5.0, 64);
+        assert!(shared_window(dst, &repeated, &near).is_none());
+        assert!(shared_window(dst, &repeated, &left).is_some());
+    }
+
+    #[test]
+    fn local_matte_matches_full_isolation_including_uncovered_and_inverted_pixels() {
+        let Some(gpu) = crate::tests::gpu() else { return };
+        let g = gpu.context();
+        let mut e = Enc::new(g);
+        let dst = g.upload_image(&Image::filled(259, 133, [0.123, 0.212, 0.314, 0.617])).unwrap();
+        let clear = e.zeros(dst.width, dst.height);
+        let src = g.upload_image(&Image::filled(31, 19, [0.46, 0.22, 0.18, 0.8])).unwrap();
+        let mut img = Image::new(17, 13);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            let a = (i % 11) as f32 / 10.0;
+            *p = [a, a * 0.4, a * 0.1, a];
+        }
+        let mask = g.upload_image(&img).unwrap();
+        let still = Placement { matrices: vec![Mat3::translate(vec2(192.75, 92.5))], sampling: Sampling::Nearest, seed: 97 };
+        let motion = path(Sampling::Bicubic);
+        let mut partial = path(Sampling::Bilinear);
+        partial.matrices.truncate(2); // one miss, one hit
+        for (at, pos, mode, levels) in [
+            (&still, &still, BlendMode::Screen, None),
+            (&motion, &still, BlendMode::StencilLuma, Some(255.0)),
+            (&still, &partial, BlendMode::Dissolve, Some(32768.0)),
+            (&motion, &partial, BlendMode::Screen, None),
+        ] {
+            let body = walk::place_uploaded(&mut e, &clear, &src, at, BlendMode::Normal, 1.0, None);
+            let track = walk::place_uploaded(&mut e, &clear, &mask, pos, BlendMode::Normal, 0.71, None);
+            for kind in MatteKind::ALL {
+                let iso = ops::matte(&mut e, &body, &track, kind);
+                let dense = ops::blend_full(&mut e, &dst, &iso, mode, 0.83, at.seed, levels);
+                let a = Isolation::new(&dst, &src, at, 1.0).unwrap();
+                let b = Isolation::new(&dst, &mask, pos, 0.71).unwrap();
+                let local = a.composite(&mut e, &dst, (b, kind), mode, 0.83, levels).unwrap();
+                let want = e.download(&dense).unwrap();
+                let got = e.download(&local).unwrap();
+                assert_eq!(want.data.len(), got.data.len());
+                for (i, (p, q)) in want.data.iter().zip(&got.data).enumerate() {
+                    assert_eq!(p.map(f32::to_bits), q.map(f32::to_bits), "pixel {i}, {mode:?}, {kind:?}");
+                }
+            }
+        }
     }
 
     #[test]
