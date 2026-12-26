@@ -968,7 +968,7 @@ impl<'a> Cx<'a> {
             loaded_frames: self.repeat_loaded.load(std::sync::atomic::Ordering::Relaxed),
             first_miss: self.repeat_miss.get().copied(),
         });
-        let movie_replay = matches!(self.job.output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::ProRes);
+        let movie_replay = matches!(self.job.output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::ProRes | OutputFormat::WebM);
         let packet_replay = self.replay_plan.get().filter(|_| movie_replay).map(|&planned_frames| PacketReplay {
             planned_frames,
             muxed_frames: self.replay_written.load(std::sync::atomic::Ordering::Relaxed),
@@ -2049,13 +2049,17 @@ impl<'a> Cx<'a> {
         img
     }
 
+    /// Aspect lock uses the padded crop on the original render grid.
+    fn visible_size(&self, comp: &Comp) -> (u32, u32) {
+        let (w, h) = self.job.settings.output_size(comp);
+        self.job.output.frame_size(w, h, self.output_scale())
+    }
+
     /// Keep field weaving and dependency accounting common to both output paths.
     async fn render_sample(&self, comp: &Comp, i: u64, on: crate::JobRenderer) -> Sample {
         let (img, clipped) = self.render_region(comp, i, on).await;
         if clipped {
-            let (w, h) = self.job.settings.output_size(comp);
-            let visible = self.job.output.frame_size(w, h, self.output_scale());
-            Sample::Cropped { img, visible }
+            Sample::Cropped { img, visible: self.visible_size(comp) }
         } else {
             Sample::Full(img)
         }
@@ -2831,14 +2835,14 @@ impl<'a> Cx<'a> {
         let (w, h) = size;
         if on == crate::JobRenderer::Cpu
             && self.clip_crop
-            && !self.job.output.resize.enabled
+            && (!self.job.output.resize.enabled || self.job.output.resize.quality == ResizeQuality::High)
             && let Input::Main10 { share_with_gop } = input
         {
             let (img, window) = effectcraft_render::passes::block_on(self.render_window(comp, k, on));
             let Some(window) = window else { return Err(Sample::Full(img)) };
-            let Some(p) = window.main10(&img, comp.background, size) else {
-                let img = window.finish(img);
-                return Err(Sample::Cropped { visible: (img.width, img.height), img });
+            let visible = self.visible_size(comp);
+            let Some(p) = window.main10(&img, comp.background, self.job.output.resize, visible, size) else {
+                return Err(Sample::Cropped { visible, img: window.finish(img) });
             };
             return Ok(if share_with_gop { Pixels::Hevc10(Arc::new(p)) } else { Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p)) });
         }
@@ -3137,6 +3141,7 @@ impl<'a> Cx<'a> {
             // Deferred readbacks (a browser worker) keep their pass-based path: no blocking there.
             (Some(source), _) if channels == Channels::Rgb && !self.deferred() => self.yuv420_frames(comp, ks, (w, h), source, std::convert::identity, render),
             (_, Input::ProRes(chroma)) if self.can_pack_master(comp, (w, h)) => self.master_frames(comp, ks, (channels, w, h), chroma),
+            (_, Input::ProRes(chroma)) if self.use_master_crop() => self.cropped_masters(comp, ks, (channels, w, h), chroma),
             _ => match self.movie_pack(comp, (channels, w, h), input) {
                 Some(to) => self.movie_bytes(comp, ks, (channels, w, h), to),
                 None => self.frames(comp, ks, render).await,
@@ -3172,16 +3177,9 @@ impl<'a> Cx<'a> {
         if om.crop.enabled
             && om.resize.enabled
             && om.resize.quality == ResizeQuality::High
-            && let Some(sample) = cropped_bicubic(&img, om.crop.edges(img.width, img.height, scale), (w, h))
+            && let Some(plan) = cropped_bicubic(&img, om.crop.edges(img.width, img.height, scale), (w, h))
         {
-            use rayon::prelude::*;
-            let mut out = Image::new(w, h);
-            out.rows_mut().for_each(|(y, row)| {
-                for (x, pixel) in row.iter_mut().enumerate() {
-                    *pixel = sample(x, y);
-                }
-            });
-            return out;
+            return plan.render();
         }
         self.resize_cropped(self.crop_output(img, scale), w, h)
     }
@@ -3563,21 +3561,7 @@ pub(crate) fn interleave(first: Image, second: &Image, upper_first: bool) -> Ima
 pub(crate) fn crop(img: &Image, t: i32, l: i32, b: i32, r: i32) -> Image {
     let w = (img.width as i32 - l - r).max(1) as u32;
     let h = (img.height as i32 - t - b).max(1) as u32;
-    let mut out = Image::new(w, h);
-    for y in 0..h as i32 {
-        let sy = y + t;
-        if sy < 0 || sy >= img.height as i32 {
-            continue;
-        }
-        for x in 0..w as i32 {
-            let sx = x + l;
-            if sx >= 0 && sx < img.width as i32 {
-                let o = out.idx(x as u32, y as u32);
-                out.data[o] = img.data[img.idx(sx as u32, sy as u32)];
-            }
-        }
-    }
-    out
+    img.crop(i64::from(l), i64::from(t), w, h)
 }
 
 /// The crop's extent controls the prefilter and the interpolation phase.
@@ -3587,7 +3571,7 @@ pub(crate) fn cropped_bicubic(
     img: &Image,
     edges: (i32, i32, i32, i32),
     (w, h): (u32, u32),
-) -> Option<impl Fn(usize, usize) -> [f32; 4] + Sync + '_> {
+) -> Option<effectcraft_raster::BicubicCrop<'_>> {
     let (t, l, b, r) = edges;
     let extent = |side: u32, a: i32, z: i32| u32::try_from((i64::from(side) - i64::from(a) - i64::from(z)).max(1)).ok();
     let (cw, ch) = (extent(img.width, l, r)?, extent(img.height, t, b)?);
