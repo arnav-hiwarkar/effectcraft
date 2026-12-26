@@ -516,41 +516,33 @@ fn composite_src(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, shape:
         *canvas = place_uploaded(e, canvas, &src, &at, layer.blend_mode, opacity, levels);
         return Some(());
     }
-    // Plan the body first. Dense bodies keep the original evaluation order
-    // and need no second source resident while they are being placed.
-    if !layer.preserve_transparency
-        && let Some((m, kind)) = track
-        && m.is_active_at(ctx.time)
-        && let Some(body) = ops::Isolation::new(canvas, &src, &at, 1.0)
-    {
-        // Once evaluated, reuse the same matte on every fallback, including
-        // a missing or empty source. None here means a transparent matte.
-        let prepared = if let Some(buf) = r.layer_buf(ctx, m) {
-            let mo = ctx.opacity(m) as f32;
-            if buf.img.is_empty() || mo <= 0.0 {
-                None
-            } else {
-                let mask = e.g.upload_buf(&buf)?;
-                let pos = r.placement(ctx, m, &buf);
-                if let Some(track) = ops::Isolation::new(canvas, &mask, &pos, mo)
-                    && let Some(out) = body.composite(e, canvas, (track, kind), layer.blend_mode, opacity, levels)
-                {
-                    *canvas = out;
-                    return Some(());
+    // A small body stays local even for a dense, distant or absent mask.
+    // Plan before acquiring the mask so dense bodies can release their
+    // input first. Evaluate a stateful placement only once on either path.
+    if let Some(body) = ops::Isolation::new(canvas, &src, &at, 1.0) {
+        let (iso, origin) = match track {
+            None => body.local(e),
+            Some((m, kind)) => match MatteSource::prepare(e, r, ctx, m)? {
+                Some(mask) => match mask.crop(canvas) {
+                    Some(crop) => body.masked(e, canvas, crop, kind),
+                    None => {
+                        let (img, origin) = body.local(e);
+                        let full = mask.full(e, canvas);
+                        ops::matte_at(e, (&img, origin), (&full, [0, 0]), kind)
+                    }
+                },
+                None => {
+                    // Missing coverage is black before inversion. Keep the
+                    // multiply for zero-alpha colour and nonfinite values.
+                    let (img, origin) = body.local(e);
+                    let black = e.zeros(1, 1);
+                    ops::matte_at(e, (&img, origin), (&black, origin), kind)
                 }
-                Some((mask, pos, mo))
-            }
-        } else {
-            None
+            },
         };
-        let clear = e.zeros(canvas.width, canvas.height);
-        let iso = place_uploaded(e, &clear, &src, &at, BlendMode::Normal, 1.0, None);
-        drop(src);
-        let mask = match prepared {
-            Some((mask, pos, mo)) => place_uploaded(e, &clear, &mask, &pos, BlendMode::Normal, mo, None),
-            None => clear,
-        };
-        return composite_iso_with(e, r, ctx, layer, iso, canvas, opacity, Some(mask), levels);
+        let blend = (layer.blend_mode, layer.preserve_transparency);
+        *canvas = ops::blend_at(e, canvas, (&iso, origin), blend, opacity, layer.id.0 as u32, levels);
+        return Some(());
     }
     let clear = e.zeros(canvas.width, canvas.height);
     let iso = place_uploaded(e, &clear, &src, &at, BlendMode::Normal, 1.0, None);
@@ -666,38 +658,66 @@ fn composite_iso_with(
     r: &Renderer,
     ctx: &EvalCtx,
     layer: &Layer,
-    mut iso: GpuImage,
+    iso: GpuImage,
     canvas: &mut GpuImage,
     opacity: f32,
     matte_img: Option<GpuImage>,
     levels: Option<f32>,
 ) -> Option<()> {
-    iso = track_matte(e, r, ctx, layer, iso, matte_img)?;
-    if layer.preserve_transparency {
-        iso = ops::preserve(e, &iso, canvas);
-    }
-    *canvas = ops::blend_full(e, canvas, &iso, layer.blend_mode, opacity, layer.id.0 as u32, levels);
+    let iso = track_matte(e, r, ctx, layer, iso, matte_img)?;
+    let blend = (layer.blend_mode, layer.preserve_transparency);
+    *canvas = ops::blend_at(e, canvas, (&iso, [0, 0]), blend, opacity, layer.id.0 as u32, levels);
     Some(())
+}
+
+/// The same input and placement feed the cropped and full 2D matte paths.
+struct MatteSource {
+    src: GpuImage,
+    at: effectcraft_render::Placement,
+    opacity: f32,
+}
+
+impl MatteSource {
+    /// Some(None) is transparent black. Only an upload failure aborts the frame.
+    fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, m: &Layer) -> Option<Option<Self>> {
+        if !m.is_active_at(ctx.time) {
+            return Some(None);
+        }
+        let Some(buf) = r.layer_buf(ctx, m) else { return Some(None) };
+        let opacity = ctx.opacity(m) as f32;
+        if buf.img.is_empty() || opacity <= 0.0 {
+            return Some(None);
+        }
+        Some(Some(Self { src: e.g.upload_buf(&buf)?, at: r.placement(ctx, m, &buf), opacity }))
+    }
+
+    fn crop(&self, canvas: &GpuImage) -> Option<ops::Isolation<'_>> {
+        ops::Isolation::new(canvas, &self.src, &self.at, self.opacity)
+    }
+
+    fn full(&self, e: &mut Enc, canvas: &GpuImage) -> GpuImage {
+        let clear = e.zeros(canvas.width, canvas.height);
+        place_uploaded(e, &clear, &self.src, &self.at, BlendMode::Normal, self.opacity, None)
+    }
 }
 
 /// `Renderer::apply_track_matte`: `img` (comp-sized) times the layer's track matte, if it has
 /// one; `matte_img` as in [`composite_iso_with`].
 fn track_matte(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, img: GpuImage, matte_img: Option<GpuImage>) -> Option<GpuImage> {
     let Some((m, kind)) = r.track_matte(ctx, layer) else { return Some(img) };
-    let mimg = match matte_img.filter(|i| (i.width, i.height) == (img.width, img.height)) {
-        Some(i) => i,
-        None => {
-            let mut mimg = e.zeros(img.width, img.height);
-            if m.is_active_at(ctx.time)
-                && let Some(mb) = r.layer_buf(ctx, m)
-            {
-                let mo = ctx.opacity(m) as f32;
-                mimg = place(e, r, ctx, m, &mb, &mimg, BlendMode::Normal, mo, None)?;
-            }
-            mimg
-        }
+    if let Some(mask) = matte_img.filter(|i| (i.width, i.height) == (img.width, img.height)) {
+        return Some(ops::matte(e, &img, &mask, kind));
+    }
+    // The output remains canvas-sized. A styled, 3D or adjustment body
+    // can still use a small 2D matte without expanding the matte itself.
+    let (mask, origin) = match MatteSource::prepare(e, r, ctx, m)? {
+        Some(mask) => match mask.crop(&img) {
+            Some(crop) => crop.local(e),
+            None => (mask.full(e, &img), [0, 0]),
+        },
+        None => (e.zeros(1, 1), [0, 0]),
     };
-    Some(ops::matte(e, &img, &mimg, kind))
+    Some(ops::matte_at(e, (&img, [0, 0]), (&mask, origin), kind).0)
 }
 
 /// A styled layer's buffer on the GPU (none when empty) and where it lands.

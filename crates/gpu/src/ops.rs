@@ -133,12 +133,20 @@ pub(crate) fn warp_plan(dst: (u32, u32), src: (u32, u32), m: &Mat3, opts: WarpOp
 /// `Image::blend_from`: blend `src` (same size) onto `dst`, clamping and quantising the result
 /// to `levels` when set (see [`warp_q`]).
 pub fn blend_full(e: &mut Enc, dst: &GpuImage, src: &GpuImage, mode: BlendMode, opacity: f32, seed: u32, levels: Option<f32>) -> GpuImage {
-    blend_at(e, dst, (src, [0, 0]), mode, opacity, seed, levels)
+    blend_at(e, dst, (src, [0, 0]), (mode, false), opacity, seed, levels)
 }
 
-fn blend_at(e: &mut Enc, dst: &GpuImage, (src, origin): (&GpuImage, [u32; 2]), mode: BlendMode, opacity: f32, seed: u32, levels: Option<f32>) -> GpuImage {
+pub(crate) fn blend_at(
+    e: &mut Enc,
+    dst: &GpuImage,
+    (src, origin): (&GpuImage, [u32; 2]),
+    (mode, preserve): (BlendMode, bool),
+    opacity: f32,
+    seed: u32,
+    levels: Option<f32>,
+) -> GpuImage {
     let mut p = Params::default();
-    p.u[0] = [mode_id(mode), 0, seed, 0];
+    p.u[0] = [mode_id(mode), 0, seed, u32::from(preserve)];
     if (src.width, src.height) != (dst.width, dst.height) {
         p.u[1] = [origin[0], origin[1], src.width, src.height];
     }
@@ -156,6 +164,22 @@ thread_local! {
 
 /// Multiply an isolated layer by its track matte.
 pub fn matte(e: &mut Enc, iso: &GpuImage, matte: &GpuImage, kind: MatteKind) -> GpuImage {
+    matte_at(e, (iso, [0, 0]), (matte, [0, 0]), kind).0
+}
+
+/// Multiply on the union. An inverted matte keeps the uncovered body, and
+/// even a zero body can pick up a nonfinite factor from a present matte.
+/// The two inputs are clipped to the same canvas before reaching here.
+pub(crate) fn matte_at(
+    e: &mut Enc,
+    (iso, a): (&GpuImage, [u32; 2]),
+    (matte, b): (&GpuImage, [u32; 2]),
+    kind: MatteKind,
+) -> (GpuImage, [u32; 2]) {
+    let x = a[0].min(b[0]);
+    let y = a[1].min(b[1]);
+    let w = (a[0] + iso.width).max(b[0] + matte.width) - x;
+    let h = (a[1] + iso.height).max(b[1] + matte.height) - y;
     let mut p = Params::default();
     p.u[0][0] = match kind {
         MatteKind::Alpha => 0,
@@ -163,14 +187,19 @@ pub fn matte(e: &mut Enc, iso: &GpuImage, matte: &GpuImage, kind: MatteKind) -> 
         MatteKind::Luma => 2,
         MatteKind::LumaInverted => 3,
     };
-    let out = e.scratch(iso.width, iso.height);
+    if (iso.width, iso.height) != (w, h) || (matte.width, matte.height) != (w, h) {
+        p.u[0][1] = 1;
+        p.u[1] = [a[0] - x, a[1] - y, b[0] - x, b[1] - y];
+    }
+    let out = e.scratch(w, h);
     #[cfg(test)]
     MATTE_PIXELS.with(|count| count.set(count.get() + u64::from(out.width) * u64::from(out.height)));
     e.pixels("matte", &p, iso, Some(matte), &out, None);
-    out
+    (out, [x, y])
 }
 
-/// Preserve Transparency: multiply by the alpha below.
+/// Dense reference for Preserve Transparency before blending.
+#[cfg(test)]
 pub fn preserve(e: &mut Enc, iso: &GpuImage, canvas: &GpuImage) -> GpuImage {
     let out = e.scratch(iso.width, iso.height);
     e.pixels("preserve", &Params::default(), iso, Some(canvas), &out, None);

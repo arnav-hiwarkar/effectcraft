@@ -4,7 +4,7 @@
 
 use effectcraft_render::Placement;
 
-use super::{BlendMode, Enc, GpuImage, MatteKind, WarpOptions, WarpPlan, blend_at, blend_full, matte, warp_plan};
+use super::{BlendMode, Enc, GpuImage, MatteKind, WarpOptions, WarpPlan, blend_at, blend_full, matte, matte_at, warp_plan};
 
 struct Shutter {
     origin: [u32; 2],
@@ -82,7 +82,7 @@ pub(crate) fn blend(
     );
     let clear = e.image(w, h);
     let acc = local_warps(e, src, plans, origin, clear);
-    Some(blend_at(e, dst, (&acc, origin), mode, opacity, placement.seed, levels))
+    Some(blend_at(e, dst, (&acc, origin), (mode, false), opacity, placement.seed, levels))
 }
 
 fn local_warps(e: &mut Enc, src: &GpuImage, plans: Vec<WarpPlan>, origin: [u32; 2], mut acc: GpuImage) -> GpuImage {
@@ -99,8 +99,7 @@ fn local_warps(e: &mut Enc, src: &GpuImage, plans: Vec<WarpPlan>, origin: [u32; 
     acc
 }
 
-/// A placement into transparent black, planned before any dispatch. Both
-/// inputs of a matte must use the same coordinate frame for multiplication.
+/// A placement into transparent black, planned before any dispatch.
 pub(crate) struct Isolation<'a> {
     src: &'a GpuImage,
     at: &'a Placement,
@@ -123,27 +122,28 @@ impl<'a> Isolation<'a> {
         blend_full(e, clear, &local, BlendMode::Normal, self.opacity, self.at.seed, None)
     }
 
-    pub(crate) fn composite(
-        self,
-        e: &mut Enc,
-        dst: &GpuImage,
-        (mask, kind): (Isolation<'_>, MatteKind),
-        mode: BlendMode,
-        opacity: f32,
-        levels: Option<f32>,
-    ) -> Option<GpuImage> {
-        let (origin, (w, h)) = shared_window((dst.width, dst.height), &self.crop, &mask.crop)?;
+    pub(crate) fn local(self, e: &mut Enc) -> (GpuImage, [u32; 2]) {
+        let origin = self.crop.origin;
+        let clear = e.image(self.crop.size.0, self.crop.size.1);
+        (self.draw(e, &clear, origin), origin)
+    }
+
+    pub(crate) fn masked(self, e: &mut Enc, dst: &GpuImage, mask: Isolation<'_>, kind: MatteKind) -> (GpuImage, [u32; 2]) {
+        let Some((origin, (w, h))) = shared_window((dst.width, dst.height), &self.crop, &mask.crop) else {
+            // A distant partner must not expand every shutter sample.
+            let (a, x) = self.local(e);
+            let (b, y) = mask.local(e);
+            return matte_at(e, (&a, x), (&b, y), kind);
+        };
         log::trace!(
             target: "effectcraft_gpu",
             "isolated matte {w}x{h} at {origin:?} on {}x{}, {}+{} active samples",
             dst.width, dst.height, self.crop.plans.len(), mask.crop.plans.len()
         );
-        let seed = self.at.seed;
         let clear = e.image(w, h);
         let body = self.draw(e, &clear, origin);
         let mask = mask.draw(e, &clear, origin);
-        let iso = matte(e, &body, &mask, kind);
-        Some(blend_at(e, dst, (&iso, origin), mode, opacity, seed, levels))
+        (matte(e, &body, &mask, kind), origin)
     }
 }
 
@@ -241,6 +241,7 @@ mod tests {
         let mask = g.upload_image(&img).unwrap();
         let still = Placement { matrices: vec![Mat3::translate(vec2(192.75, 92.5))], sampling: Sampling::Nearest, seed: 97 };
         let motion = path(Sampling::Bicubic);
+        let distant = Placement { matrices: vec![Mat3::translate(vec2(6.75, 3.125))], sampling: Sampling::Bilinear, seed: 102 };
         let mut partial = path(Sampling::Bilinear);
         partial.matrices.truncate(2); // one miss, one hit
         for (at, pos, mode, levels) in [
@@ -248,6 +249,8 @@ mod tests {
             (&motion, &still, BlendMode::StencilLuma, Some(255.0)),
             (&still, &partial, BlendMode::Dissolve, Some(32768.0)),
             (&motion, &partial, BlendMode::Screen, None),
+            (&motion, &distant, BlendMode::StencilAlpha, None),
+            (&distant, &motion, BlendMode::Screen, Some(255.0)),
         ] {
             let body = walk::place_uploaded(&mut e, &clear, &src, at, BlendMode::Normal, 1.0, None);
             let track = walk::place_uploaded(&mut e, &clear, &mask, pos, BlendMode::Normal, 0.71, None);
@@ -256,12 +259,56 @@ mod tests {
                 let dense = ops::blend_full(&mut e, &dst, &iso, mode, 0.83, at.seed, levels);
                 let a = Isolation::new(&dst, &src, at, 1.0).unwrap();
                 let b = Isolation::new(&dst, &mask, pos, 0.71).unwrap();
-                let local = a.composite(&mut e, &dst, (b, kind), mode, 0.83, levels).unwrap();
+                let (image, origin) = a.masked(&mut e, &dst, b, kind);
+                let local = blend_at(&mut e, &dst, (&image, origin), (mode, false), 0.83, at.seed, levels);
                 let want = e.download(&dense).unwrap();
                 let got = e.download(&local).unwrap();
                 assert_eq!(want.data.len(), got.data.len());
                 for (i, (p, q)) in want.data.iter().zip(&got.data).enumerate() {
                     assert_eq!(p.map(f32::to_bits), q.map(f32::to_bits), "pixel {i}, {mode:?}, {kind:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn independent_matte_windows_and_fused_preserve_match_full_passes() {
+        let Some(gpu) = crate::tests::gpu() else { return };
+        let g = gpu.context();
+        let mut e = Enc::new(g);
+        let mut backdrop = crate::tests::pattern(7, 73, 45);
+        for p in backdrop.data.iter_mut().step_by(5) {
+            *p = [-0.16, 1.4, 0.22, 0.47];
+        }
+        let dst = g.upload_image(&backdrop).unwrap();
+        // The dense oracle uses separate textures padded with transparent
+        // black, so it shares neither the shader offsets nor the fused pass.
+        let input = |img: Image, origin: [u32; 2]| {
+            let full = img.crop(-i64::from(origin[0]), -i64::from(origin[1]), dst.width, dst.height);
+            (g.upload_image(&img).unwrap(), origin, g.upload_image(&full).unwrap())
+        };
+        let small = input(crate::tests::pattern(3, 23, 18), [50, 27]);
+        let broad = input(crate::tests::pattern(9, 73, 45), [0, 0]);
+        let other = input(crate::tests::pattern(6, 31, 21), [34, 16]);
+        let black = input(Image::new(1, 1), [50, 27]);
+        for ((body, a, full_body), (mask, b, full_mask), mode, levels) in [
+            (&small, &broad, BlendMode::Screen, None),
+            (&broad, &small, BlendMode::Dissolve, Some(255.0)),
+            (&other, &small, BlendMode::StencilLuma, None),
+            (&small, &other, BlendMode::SilhouetteAlpha, Some(32768.0)),
+            (&small, &black, BlendMode::Normal, None),
+        ] {
+            for kind in MatteKind::ALL {
+                let dense = ops::matte(&mut e, full_body, full_mask, kind);
+                let kept = ops::preserve(&mut e, &dense, &dst);
+                let reference = ops::blend_full(&mut e, &dst, &kept, mode, 0.79, 54, levels);
+                let (local, origin) = matte_at(&mut e, (body, *a), (mask, *b), kind);
+                let fused = blend_at(&mut e, &dst, (&local, origin), (mode, true), 0.79, 54, levels);
+                let expected = e.download(&reference).unwrap();
+                let actual = e.download(&fused).unwrap();
+                assert_eq!(expected.data.len(), actual.data.len());
+                for (i, (p, q)) in expected.data.iter().zip(&actual.data).enumerate() {
+                    assert_eq!(p.map(f32::to_bits), q.map(f32::to_bits), "pixel {i}, {kind:?}, {mode:?}");
                 }
             }
         }

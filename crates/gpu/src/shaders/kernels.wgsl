@@ -99,7 +99,7 @@ fn store_warp(p: vec2<i32>, v: vec4<f32>) {
 }
 
 // Blend `src` (same size) onto `aux` (Image::blend_from), clamped and quantised to the
-// levels in f[0].y/z when set. u[0] = (mode, _, seed); f[0].x = opacity.
+// levels in f[0].y/z when set. u[0] = (mode, _, seed, preserve); f[0].x = opacity.
 @compute @workgroup_size(16, 16)
 fn blend_full(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = out_dims();
@@ -119,6 +119,11 @@ fn blend_full(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (all(q >= vec2<i32>(0)) && all(q < vec2<i32>(P.u[1].zw))) {
             s = textureLoad(src, q, 0);
         }
+    }
+    // Preserve before the usual alpha test, including outside a crop.
+    // The isolated source has already been multiplied by any track matte.
+    if (P.u[0].w != 0u) {
+        s = s * d.w;
     }
     if (s.w <= 0.0 && !is_stencil(mode)) {
         store_q(p, d, P.f[0].y, P.f[0].z);
@@ -141,7 +146,18 @@ fn matte(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (p.x >= dims.x || p.y >= dims.y) {
         return;
     }
-    let q = textureLoad(aux, p, 0);
+    var body: vec4<f32>;
+    var q: vec4<f32>;
+    if (P.u[0].y == 0u) {
+        body = textureLoad(src, p, 0);
+        q = textureLoad(aux, p, 0);
+    } else {
+        // Independent placements relative to the union's top left.
+        let a = p - vec2<i32>(P.u[1].xy);
+        let b = p - vec2<i32>(P.u[1].zw);
+        body = tex_get(src, a.x, a.y);
+        q = tex_get(aux, b.x, b.y);
+    }
     var k: f32;
     switch P.u[0].x {
         case 0u: { k = q.w; }
@@ -150,7 +166,7 @@ fn matte(@builtin(global_invocation_id) gid: vec3<u32>) {
         default: { k = 1.0 - luminance(q.xyz); }
     }
     k = clamp(k, 0.0, 1.0);
-    textureStore(out, p, textureLoad(src, p, 0) * k);
+    textureStore(out, p, body * k);
 }
 
 // Preserve Transparency: `src` × alpha of `aux`.
