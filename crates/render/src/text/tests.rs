@@ -1283,7 +1283,7 @@ fn joined_outlines_accept_new_ink_across_frames_and_clipped_windows() {
     let l = text_layer(&mut p, &comp, doc.clone());
     p.comp_mut(cid).unwrap().layers.push(l);
     let cache = crate::LayerCache::new(8 << 20);
-    let draw = |p: &Project, time, clip| prepare_in(&ctx(p, cid, time), &p.comp(cid).unwrap().layers[0], 1.25, clip).render(Some(&cache));
+    let draw = |p: &Project, time, clip| render_cached(&ctx(p, cid, time), &p.comp(cid).unwrap().layers[0], 1.25, clip, Some(&cache));
     let first = draw(&p, 0.0, None);
     let before = cache.stats();
     assert!(before.entries > 0);

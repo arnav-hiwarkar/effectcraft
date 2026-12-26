@@ -2,11 +2,10 @@
 //! and painted pixels until we know the union's exact fractional origin.
 
 use super::{Buf, EvalCtx, Image, Layer, LayerSource, Mat3, Renderer, SourceWindow, Tick, cache, vec2};
-use crate::LayerCache;
 use effectcraft_raster::Sampling;
 
 pub(crate) trait Artwork: Sized + 'static {
-    fn paint(self, size: [u32; 2], offset: [f64; 2], scale: f64, cache: Option<&LayerCache>) -> Image;
+    fn paint(self, size: [u32; 2], offset: [f64; 2], scale: f64, cache: Option<&crate::LayerCache>) -> Image;
     fn estimated_bytes(&self) -> usize;
 }
 
@@ -24,20 +23,20 @@ impl<T: Artwork> Plan<T> {
         Self { window: SourceWindow { size: [1, 1], offset: [0.0; 2], scale }, art: None }
     }
 
-    pub(crate) fn render(self, cache: Option<&LayerCache>) -> Buf {
+    pub(crate) fn render(self, cache: Option<&crate::LayerCache>) -> Buf {
         let SourceWindow { size, offset, scale } = self.window;
         let img = self.art.map_or_else(|| Image::new(1, 1), |art| art.paint(size, offset, scale, cache));
         Buf { img, offset, scale }
     }
 
-    fn sample(self, defer: bool, cache: Option<&LayerCache>) -> Sample {
+    fn sample(self, defer: bool, cache: Option<&crate::LayerCache>) -> Sample {
         let window = self.window;
         let [w, h] = window.size;
         let pixels = (w as usize).saturating_mul(h as usize).saturating_mul(size_of::<effectcraft_raster::Px>());
         // Avoid retaining a complex vector scene for a thumbnail. Require
         // substantial savings to cover unpriced capacity and allocator overhead.
         let source = if defer && pixels >= 64 * 1024 && self.art.as_ref().is_some_and(|art| art.estimated_bytes() < pixels / 4) {
-            Source::Deferred(Box::new(move |current| self.render(current)))
+            Source::Deferred(Box::new(move |cache| self.render(cache)))
         } else {
             Source::Ready(self.render(cache))
         };
@@ -45,9 +44,11 @@ impl<T: Artwork> Plan<T> {
     }
 }
 
+type Paint = Box<dyn FnOnce(Option<&crate::LayerCache>) -> Buf>;
+
 enum Source {
     Ready(Buf),
-    Deferred(Box<dyn FnOnce(Option<&LayerCache>) -> Buf>),
+    Deferred(Paint),
 }
 
 pub(crate) struct Sample {
@@ -56,7 +57,7 @@ pub(crate) struct Sample {
 }
 
 impl Sample {
-    pub(crate) fn render(self, cache: Option<&LayerCache>) -> Buf {
+    pub(crate) fn render(self, cache: Option<&crate::LayerCache>) -> Buf {
         match self.source {
             Source::Ready(buf) => buf,
             Source::Deferred(paint) => paint(cache),
@@ -75,12 +76,11 @@ impl Renderer<'_> {
                 {
                     log.mark_unkeyed();
                 }
-                let plan = crate::text::prepare_in(&self.with_reads(ctx), layer, self.raster_scale(ctx, layer), self.raster_clip(ctx, layer));
-                Some(plan.sample(defer, self.cache_to_keep()))
+                Some(crate::text::prepare_in(&self.with_reads(ctx), layer, self.raster_scale(ctx, layer), self.raster_clip(ctx, layer)).sample(defer, self.cache_to_keep()))
             }
             LayerSource::Shape => {
                 let contents = layer.props.sub("contents")?;
-                Some(crate::shapes::prepare_in(ctx, layer, contents, self.raster_scale(ctx, layer), self.raster_clip(ctx, layer)).sample(defer, None))
+                Some(crate::shapes::prepare_in(ctx, layer, contents, self.raster_scale(ctx, layer), self.raster_clip(ctx, layer)).sample(defer, self.cache_to_keep()))
             }
             _ => None,
         }

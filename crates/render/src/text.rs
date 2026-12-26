@@ -1412,7 +1412,11 @@ pub fn render(ctx: &EvalCtx, layer: &Layer, s: f64) -> Buf {
 /// [`render`], only the part of the layer inside `clip` (layer space; the part the output shows,
 /// see `Renderer::raster_clip`).
 pub fn render_in(ctx: &EvalCtx, layer: &Layer, s: f64, clip: Option<kurbo::Rect>) -> Buf {
-    prepare_in(ctx, layer, s, clip).render(None)
+    render_cached(ctx, layer, s, clip, None)
+}
+
+pub(crate) fn render_cached(ctx: &EvalCtx, layer: &Layer, s: f64, clip: Option<kurbo::Rect>, cache: Option<&crate::LayerCache>) -> Buf {
+    prepare_in(ctx, layer, s, clip).render(cache)
 }
 
 pub(crate) fn prepare_in(ctx: &EvalCtx, layer: &Layer, s: f64, clip: Option<kurbo::Rect>) -> crate::layers::content::Plan<TextGeom> {

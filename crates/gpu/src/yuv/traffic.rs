@@ -96,11 +96,6 @@ pub struct PackedTraffic {
 }
 
 impl PackedTraffic {
-    fn acquired(&mut self, wait: std::time::Duration) {
-        self.acquired_views = self.acquired_views.saturating_add(1);
-        self.view_wait_ns = self.view_wait_ns.saturating_add(u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX));
-    }
-
     fn path(&mut self, path: Path) -> &mut PackedPathTraffic {
         match path {
             Path::Planar => &mut self.planar,
@@ -112,6 +107,11 @@ impl PackedTraffic {
             Path::Rgba => &mut self.rgba,
             Path::Vp9Alpha => &mut self.vp9_alpha,
         }
+    }
+
+    fn acquired(&mut self, wait: std::time::Duration) {
+        self.acquired_views = self.acquired_views.saturating_add(1);
+        self.view_wait_ns = self.view_wait_ns.saturating_add(u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX));
     }
 
     /// Explicit copy traffic on the producer side only. Count both ends
