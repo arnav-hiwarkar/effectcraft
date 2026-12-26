@@ -6,6 +6,8 @@ use effectcraft_render::{MAX_ADAPTIVE_SAMPLES, Placement};
 
 use super::{BlendMode, Enc, GpuImage, MatteKind, WarpOptions, WarpPlan, blend_at, blend_full, matte, warp_plan};
 
+mod tiles;
+
 struct Shutter {
     origin: [u32; 2],
     size: (u32, u32),
@@ -13,6 +15,10 @@ struct Shutter {
 }
 
 fn plan(dst: (u32, u32), src: (u32, u32), placement: &Placement, opacity: f32) -> Option<Shutter> {
+    plan_warps(dst, src, placement, opacity, false)
+}
+
+fn plan_warps(dst: (u32, u32), src: (u32, u32), placement: &Placement, opacity: f32, allow_sweep: bool) -> Option<Shutter> {
     let count = placement.matrices.len();
     // Adaptive travel can exceed the base samples-per-frame limit of 64.
     // Below 2^23 every half-integer pixel centre is exact in f32.
@@ -47,7 +53,10 @@ fn plan(dst: (u32, u32), src: (u32, u32), placement: &Placement, opacity: f32) -
         right = right.max(x1.next_multiple_of(16).min(dst.0));
         bottom = bottom.max(y1.next_multiple_of(16).min(dst.1));
         let area = u64::from(right - left) * u64::from(bottom - top);
-        if area * 2 >= u64::from(dst.0) * u64::from(dst.1) {
+        let full = u64::from(dst.0) * u64::from(dst.1);
+        // A wide union may still be sparse. Never admit a dense individual
+        // sample or expand the isolation planner's half-frame budget.
+        if area * 2 >= full && (!allow_sweep || count < tiles::MIN_SAMPLES || u64::from(x1 - x0) * u64::from(y1 - y0) * 2 >= full) {
             return None;
         }
         if plans.is_empty() {
@@ -74,18 +83,28 @@ pub(crate) fn blend(
     if placement.matrices.len() < 2 {
         return None;
     }
-    let Shutter { origin, size: (w, h), plans } = plan((dst.width, dst.height), (src.width, src.height), placement, 1.0)?;
+    let Shutter { origin, size: (w, h), mut plans } = plan_warps((dst.width, dst.height), (src.width, src.height), placement, 1.0, true)?;
     log::trace!(
         target: "effectcraft_gpu",
         "shutter accumulator {w}x{h} at {origin:?} on {}x{}, {} active of {} samples",
         dst.width, dst.height, plans.len(), placement.matrices.len()
     );
-    let clear = e.image(w, h);
-    let acc = local_warps(e, src, plans, origin, clear);
+    let acc = if u64::from(w) * u64::from(h) * 2 >= u64::from(dst.width) * u64::from(dst.height) {
+        // If the tile route declines, retain the ordinary full-canvas path.
+        tiles::draw(e, src, &mut plans, origin, (w, h))?
+    } else {
+        let clear = e.image(w, h);
+        local_warps(e, src, plans, origin, clear)
+    };
     Some(blend_at(e, dst, (&acc, origin), mode, opacity, placement.seed, levels))
 }
 
-fn local_warps(e: &mut Enc, src: &GpuImage, plans: Vec<WarpPlan>, origin: [u32; 2], mut acc: GpuImage) -> GpuImage {
+fn local_warps(e: &mut Enc, src: &GpuImage, mut plans: Vec<WarpPlan>, origin: [u32; 2], mut acc: GpuImage) -> GpuImage {
+    // The incoming transparent image may still be needed by the other
+    // half of a matte pair. The tiled path owns both of its destinations.
+    if let Some(sum) = tiles::draw(e, src, &mut plans, origin, (acc.width, acc.height)) {
+        return sum;
+    }
     let mut reduced = Vec::new();
     for mut plan in plans {
         // Adjust only the invocation coordinate. Translating the inverse
