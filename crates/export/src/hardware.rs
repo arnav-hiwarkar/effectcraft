@@ -16,6 +16,7 @@ mod planar;
 pub(crate) use obu::next as next_obu;
 
 pub use hevc_order::HevcOrder;
+pub use planar::SharedI420;
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -306,6 +307,14 @@ pub trait HardwareJob: Send {
     fn replayed_surfaces(&self) -> Option<u64> {
         None
     }
+    /// May take an immutable packed picture instead of copying borrowed
+    /// planes. The provider must bound outstanding owners like ordinary input.
+    fn accepts_shared_i420(&self) -> bool {
+        false
+    }
+    fn submit_shared_i420(&mut self, _picture: SharedI420) -> Result<()> {
+        Err(ExportError::Unsupported("no immutable planar transport".into()))
+    }
     /// Whether this provider retains the two most recent planar inputs.
     fn retains_planar_pair(&self) -> bool {
         false
@@ -422,6 +431,7 @@ fn request(cx: &Cx, w: u32, h: u32, rate: FrameRate, codes: Codes) -> std::resul
 #[derive(Default)]
 pub(crate) struct InputTraffic {
     planar: AtomicU64,
+    shared_i420: AtomicU64,
     surface: AtomicU64,
     mapped: AtomicU64,
     repeated: AtomicU64,
@@ -455,6 +465,10 @@ impl InputTraffic {
             self.depth,
             accepted * bytes
         );
+        let shared = self.shared_i420.load(Ordering::Relaxed);
+        if shared != 0 {
+            summary.push_str(&format!(", {shared} planar submissions shared with writer ({} bytes, pipe transfer remains)", u128::from(shared) * bytes));
+        }
         if repeated != 0 {
             let all = accepted + u128::from(repeated);
             let avg = (accepted * bytes) as f64 / (all * u128::from(self.pixels)) as f64;
@@ -738,6 +752,22 @@ impl VideoEncoder for Hardware<'_> {
         self.encode_with_priors(pixels, index, None)
     }
     fn encode_shared(&mut self, pixels: &Arc<Pixels>, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
+        if self.bit_depth == 8
+            && index == self.samples.submitted
+            && hints.is_none()
+            && self.job.accepts_shared_i420()
+            && let Some(picture) = SharedI420::new(pixels, self.width, self.height)
+        {
+            if let Some(previous) = &mut self.previous {
+                *previous = Weak::new();
+            }
+            self.job.submit_shared_i420(picture)?;
+            self.traffic.planar.fetch_add(1, Ordering::Relaxed);
+            self.traffic.shared_i420.fetch_add(1, Ordering::Relaxed);
+            self.samples.submitted += 1;
+            let packets = self.job.take_packets()?;
+            return self.checked(packets, false);
+        }
         if let Some(pair) = &self.planar
             && index == self.samples.submitted
             && let Some(input) = planar::Identity::new(pixels)

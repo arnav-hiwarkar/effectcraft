@@ -1,7 +1,39 @@
 //! A retained planar slot is useful only while we can prove what it contains.
-//! Keep weak identities, never frame bytes or raw addresses.
+//! Repeat detection uses weak identities. A pipe submission independently
+//! keeps the exact packed allocation alive through its last write.
 
 use super::{Arc, Frame420, Pixels, Weak};
+
+/// A tight, immutable 8-bit planar picture. Only the packed CPU variants
+/// can cross a writer thread boundary. No renderer or device lease escapes.
+pub struct SharedI420(Arc<Pixels>);
+
+impl SharedI420 {
+    fn packed(pixels: &Pixels) -> Option<&effectcraft_raster::yuv::Planes<u8>> {
+        let frame = match pixels {
+            Pixels::Yuv420(_, frame) => frame,
+            Pixels::Held420(frame) => frame.as_ref(),
+            _ => return None,
+        };
+        let Frame420::Bits8(planes) = frame else { return None };
+        Some(planes)
+    }
+
+    pub(super) fn new(pixels: &Arc<Pixels>, width: u32, height: u32) -> Option<Self> {
+        let p = Self::packed(pixels)?;
+        // A small crop must not pin a larger recycled allocation outside
+        // the original pipe slot budget. Use the copy path in that case.
+        if !p.fits(width, height) || [&p.y, &p.u, &p.v].iter().any(|v| v.capacity() != v.len()) {
+            return None;
+        }
+        Some(Self(Arc::clone(pixels)))
+    }
+
+    pub fn planes(&self) -> Option<[&[u8]; 3]> {
+        let p = Self::packed(&self.0)?;
+        Some([&p.y, &p.u, &p.v])
+    }
+}
 
 pub(super) enum Identity {
     Packed(Weak<Pixels>),
@@ -46,6 +78,36 @@ impl Pair {
 mod tests {
     use super::*;
     use effectcraft_raster::yuv::{Planes, Yuv420};
+
+    #[test]
+    fn lending_keeps_the_original_planes_alive_and_isolates_later_mutations() {
+        let mut frame = Arc::new(Frame420::Bits8(Planes { y: vec![16; 4], u: vec![81], v: vec![152] }));
+        let picture = Arc::new(Pixels::Held420(Arc::clone(&frame)));
+        let lease = SharedI420::new(&picture, 2, 2).unwrap();
+        let Frame420::Bits8(original) = frame.as_ref() else { unreachable!() };
+        let [y, u, v] = lease.planes().unwrap();
+        assert_eq!([y.as_ptr(), u.as_ptr(), v.as_ptr()], [original.y.as_ptr(), original.u.as_ptr(), original.v.as_ptr()]);
+        let weak = Arc::downgrade(&picture);
+        drop(picture);
+        let Frame420::Bits8(changed) = Arc::make_mut(&mut frame) else { unreachable!() };
+        changed.v[0] ^= 1;
+        assert_ne!(lease.planes().unwrap()[2], changed.v.as_slice());
+        drop(lease);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn pipe_slots_exclude_malformed_deep_and_oversized_allocations() {
+        let packed = |frame| Arc::new(Pixels::Yuv420(Yuv420::default(), frame));
+        let mut p = Planes { y: vec![16; 4], u: vec![81], v: vec![152] };
+        let valid = packed(Frame420::Bits8(p.clone()));
+        assert!(SharedI420::new(&valid, 2, 2).is_some());
+        assert!(SharedI420::new(&valid, 4, 2).is_none());
+        p.v.reserve(256);
+        assert!(SharedI420::new(&packed(Frame420::Bits8(p)), 2, 2).is_none());
+        let deep = packed(Frame420::Bits10(Planes { y: vec![64; 4], u: vec![324], v: vec![608] }));
+        assert!(SharedI420::new(&deep, 2, 2).is_none());
+    }
 
     #[test]
     fn alternating_pictures_require_the_exact_previous_generation() {

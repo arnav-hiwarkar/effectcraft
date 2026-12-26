@@ -23,8 +23,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TryS
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use effectcraft_export::{ExportError, HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HevcOrder};
-use effectcraft_software::{HevcParallelism, I420, Install, Packet, Provider, Request};
+use effectcraft_export::{ExportError, HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HevcOrder, SharedI420};
+use effectcraft_software::{HevcParallelism, I420, Install, Packet, PipeFrame, Provider, Request};
 use sha2::{Digest, Sha256};
 
 const POLL: Duration = Duration::from_millis(20);
@@ -482,10 +482,56 @@ impl Limits<'_> {
     }
 }
 
+// One credit represents either a reusable private buffer or a loan of
+// the exporter's immutable allocation. Never keep both for the same slot.
+enum PipeInput {
+    Owned(I420),
+    Shared(u64, SharedI420),
+}
+
+impl Default for PipeInput {
+    fn default() -> Self {
+        Self::Owned(I420::default())
+    }
+}
+
+impl PipeInput {
+    fn recycle(self) -> I420 {
+        match self {
+            Self::Owned(frame) => frame,
+            Self::Shared(..) => I420::default(),
+        }
+    }
+
+    fn on_grid(mut self, pts: u64) -> Self {
+        match &mut self {
+            Self::Owned(frame) => frame.pts = pts,
+            Self::Shared(time, _) => *time = pts,
+        }
+        self
+    }
+}
+
+impl PipeFrame for PipeInput {
+    fn pts(&self) -> u64 {
+        match self {
+            Self::Owned(frame) => frame.pts,
+            Self::Shared(pts, _) => *pts,
+        }
+    }
+
+    fn planes(&self) -> io::Result<[&[u8]; 3]> {
+        match self {
+            Self::Owned(frame) => frame.planes(),
+            Self::Shared(_, frame) => frame.planes().ok_or_else(|| io::Error::other("expected a packed I420 input")),
+        }
+    }
+}
+
 /// A running encoder. The adapter asks for frames and hands out packets; its thread turns that
 /// around for an export, which gives frames and takes packets.
 struct Stream {
-    frames: Option<SyncSender<I420>>,
+    frames: Option<SyncSender<PipeInput>>,
     idle: Receiver<I420>,
     packets: Receiver<Packet>,
     worker: Option<JoinHandle<io::Result<()>>>,
@@ -496,7 +542,7 @@ impl Stream {
     fn start(request: Request, program: PathBuf, sha256: [u8; 32]) -> io::Result<Self> {
         // One producer slot plus the adapter's single writer slot. Both
         // can be queued during startup. No extra storage for a blocked submit.
-        let (frames, next) = sync_channel::<I420>(2);
+        let (frames, next) = sync_channel::<PipeInput>(2);
         let (recycle, idle) = sync_channel(2);
         recycle.try_send(I420::default()).map_err(|_| io::Error::other("could not seed input buffer"))?;
         let (done, packets) = channel();
@@ -504,7 +550,9 @@ impl Stream {
         let cancelled = Arc::clone(&cancel);
         let worker = std::thread::Builder::new().name("software-encoder".into()).spawn(move || {
             let install = Install { executable: &program, expected_sha256: sha256 };
-            let source = |index: u32, previous: I420| {
+            let source = |index: u32, previous: PipeInput| {
+                // Release any immutable owner before handing back credit.
+                let previous = previous.recycle();
                 // The producer already has one credit. Return another
                 // only if there is a subsequent picture to prepare.
                 if index + 1 < request.frames {
@@ -512,7 +560,7 @@ impl Stream {
                 }
                 loop {
                     match next.recv_timeout(POLL) {
-                        Ok(frame) => return Ok(I420 { pts: u64::from(index) * u64::from(request.fps_den), ..frame }),
+                        Ok(frame) => return Ok(frame.on_grid(u64::from(index) * u64::from(request.fps_den))),
                         Err(RecvTimeoutError::Disconnected) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the export gave too few frames")),
                         Err(RecvTimeoutError::Timeout) if cancelled.load(Ordering::Relaxed) => return Err(io::ErrorKind::Interrupted.into()),
                         Err(RecvTimeoutError::Timeout) => {}
@@ -520,7 +568,7 @@ impl Stream {
                 }
             };
             let stage = |packet| done.send(packet).map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe));
-            effectcraft_software::encode_recycling(request, install, digest, &cancelled, source, stage).map(drop)
+            effectcraft_software::encode_frames(request, install, digest, &cancelled, source, stage).map(drop)
         })?;
         Ok(Self { frames: Some(frames), idle, packets, worker: Some(worker), cancel })
     }
@@ -531,8 +579,15 @@ impl Stream {
     }
 
     fn submit(&mut self, limits: Limits<'_>, fill: impl FnOnce(&mut I420)) -> Result<(), Failure> {
+        self.enqueue(limits, |mut frame| {
+            fill(&mut frame);
+            PipeInput::Owned(frame)
+        })
+    }
+
+    fn enqueue(&mut self, limits: Limits<'_>, prepare: impl FnOnce(I420) -> PipeInput) -> Result<(), Failure> {
         let Some(frames) = &self.frames else { return Err(Failure::Io(io::Error::other("a frame came after the last one"))) };
-        let mut frame = loop {
+        let frame = loop {
             limits.check()?;
             let wait = limits.by.map_or(POLL, |by| POLL.min(by.saturating_duration_since(Instant::now())));
             match self.idle.recv_timeout(wait) {
@@ -542,7 +597,7 @@ impl Stream {
             }
         };
         limits.check()?;
-        fill(&mut frame);
+        let frame = prepare(frame);
         limits.check()?;
         match frames.try_send(frame) {
             Ok(()) => Ok(()),
@@ -663,6 +718,26 @@ impl HardwareJob for Job<'_> {
     }
     fn reorder(&self) -> u32 {
         self.groups.as_ref().map_or(0, |g| g.order.reorder())
+    }
+    fn accepts_shared_i420(&self) -> bool {
+        matches!(
+            self.samples.provider,
+            Provider::AomAv1Realtime8
+                | Provider::AomAv1Realtime10
+                | Provider::AomAv1Good6
+                | Provider::AomAv1Realtime8Screen
+                | Provider::AomAv1Realtime10Screen
+                | Provider::AomAv1Good6Screen
+                | Provider::AomAv1LumaGrain
+        )
+    }
+    fn submit_shared_i420(&mut self, picture: SharedI420) -> Result<(), ExportError> {
+        self.usable()?;
+        let holds::Session::Pipe { stream, .. } = &mut self.stream else {
+            return Err(ExportError::Encode("held session cannot borrow planar input".into()));
+        };
+        let limits = Limits { stop: self.stop, by: None };
+        Ok(stream.enqueue(limits, |_| PipeInput::Shared(0, picture))?)
     }
     fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<(), ExportError> {
         self.usable()?;
