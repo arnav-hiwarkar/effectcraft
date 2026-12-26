@@ -13,11 +13,13 @@
 //! alpha-shaped and coloured shadows through Light Transmission); Shadow Diffusion softens them
 //! with a penumbra that grows with the distance between caster and receiver.
 
+mod penumbra;
 mod shadows;
 
+use penumbra::FlatMap;
 use shadows::Shadows;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use effectcraft_color::{BlendMode, blend_pixel};
 use effectcraft_effects::Buf;
@@ -73,6 +75,8 @@ pub(crate) struct Item<'a> {
     bbox: [i64; 4],
     /// Depth of field left to an accelerator (`buf` is then unblurred and unpadded).
     dof: Option<PlaneDof>,
+    /// Classify only the caster tiles reached by soft shadows in this run.
+    flat: OnceLock<FlatMap>,
 }
 
 /// Depth of field of a plane for an accelerator to apply ([`Plane3d::dof`]): pad the buffer by
@@ -355,6 +359,7 @@ fn prepare_with<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: us
         bounds,
         bbox,
         dof: plane_dof,
+        flat: OnceLock::new(),
     })
 }
 
@@ -857,6 +862,8 @@ fn occlusion(c: &Item, p: Vec3, l: &LightState) -> [f32; 3] {
     let mut px = [0.0f32; 4];
     if r * c.buf.scale < 0.5 {
         px = c.texel(hit.x, hit.y);
+    } else if let Some(alpha) = penumbra::flat_alpha(c, hit.x, hit.y, r) {
+        px[3] = alpha;
     } else {
         // Box filter over the penumbra square: n × n cell centres, dense enough that a wide
         // diffusion blurs the caster instead of stamping copies of it (#2444).
