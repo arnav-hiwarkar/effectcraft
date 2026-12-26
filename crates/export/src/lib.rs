@@ -603,7 +603,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     // A certified multi-picture period and the adjacent RGBA slot are mutually
     // exclusive. Otherwise keep the normal per-batch slot and hold behavior.
     let mut cycle = png_cycle::Cycle::new(cx, comp, st.total);
-    let matte = if cycle.is_none() { sequence_matte::Matte::new(cx, (w, h), st.total) } else { None };
+    let matte = if cycle.is_none() { sequence_matte::Matte::new(cx, (w, h), st.total, png) } else { None };
     let mut reuse = if cycle.is_none() { reuse::Reuse::<Vec<u8>>::new(cx, w, h, st.total, window.frames) } else { None };
     let mut held: Option<reuse::HeldFile> = None;
     let mut previous_single = None;
@@ -751,11 +751,15 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
             cx.timed(pipeline::Stage::Render, || {
                 firsts
                     .map(|(k, px)| {
-                        let mut buf = std::io::Cursor::new(Vec::new());
-                        write_pixels(&mut buf, std::sync::Arc::unwrap_or_clone(px), output)?;
-                        let data = buf.into_inner();
+                        let data = if let Some(slot) = &matte {
+                            slot.packed(&px, &cx.matte_hits)?
+                        } else {
+                            let mut buf = std::io::Cursor::new(Vec::new());
+                            write_pixels(&mut buf, &px, output)?;
+                            std::borrow::Cow::Owned(buf.into_inner())
+                        };
                         let n = write_all(run_of(*k), &data)?;
-                        keep(*k, data.into());
+                        keep(*k, data);
                         Ok(n)
                     })
                     .collect()
@@ -914,10 +918,10 @@ fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, img: Im
             {
                 // A full matte needs one coverage byte. Keep the format-specific writer and header.
                 use rayon::prelude::*;
-                let matte: Vec<u8> = img.data.par_iter().with_min_len(16 * 1024).map(|p| (p[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect();
+                let matte: Vec<u8> = img.data.par_iter().with_min_len(16 * 1024).map(sequence_matte::coverage8).collect();
                 return write_samples(file, &matte, image::ExtendedColorType::L8, output);
             }
-            write_pixels(file, cx.pixels(&img, comp, channels, w, h), output)
+            write_pixels(file, &cx.pixels(&img, comp, channels, w, h), output)
         }
     }
 }
@@ -933,7 +937,7 @@ fn pixel_channels(output: StillOutput) -> Option<Channels> {
 }
 
 /// Write one image file from its pixels ([`pixel_channels`]).
-fn write_pixels<W: std::io::Write + std::io::Seek>(file: &mut W, px: Vec<u8>, output: StillOutput) -> Result<()> {
+fn write_pixels<W: std::io::Write + std::io::Seek>(file: &mut W, px: &[u8], output: StillOutput) -> Result<()> {
     let StillOutput { format: fmt, channels, size: (w, h), quality, .. } = output;
     use image::{ExtendedColorType, ImageEncoder};
     match fmt {
@@ -945,7 +949,7 @@ fn write_pixels<W: std::io::Write + std::io::Seek>(file: &mut W, px: Vec<u8>, ou
         }
         OutputFormat::PngSequence | OutputFormat::TiffSequence | OutputFormat::TargaSequence => {
             let (data, ct) = match channels {
-                Channels::Rgba => (px, ExtendedColorType::Rgba8),
+                Channels::Rgba => return write_samples(file, px, ExtendedColorType::Rgba8, output),
                 Channels::Rgb if output.parallel => {
                     use rayon::prelude::*;
                     let rgb: Vec<[u8; 3]> = px.as_chunks::<4>().0.par_iter().with_min_len(16 * 1024).map(|p| [p[0], p[1], p[2]]).collect();
