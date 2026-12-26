@@ -1,4 +1,6 @@
-//! Binary protocol and AV1 settings for an external encoder. No helper is launched or selected by export.
+//! External encoder planning and v1 AV1 protocol. Export neither selects nor launches a helper.
+//! Unchanged path (1.00× by construction). Measuring the 3× whole-export target on both demo
+//! and moving content at BD-rate ≤ 0% requires a real helper and fork CI benchmarks.
 
 use std::io;
 use std::ops::RangeInclusive;
@@ -7,6 +9,7 @@ use effectcraft_project::ProjectSettings;
 use effectcraft_project::render_queue::{OutputFormat, OutputModule, RateControlMode, WebmVideoCodec};
 use effectcraft_time::FrameRate;
 
+pub mod bdrate;
 mod wire;
 pub use wire::{MAX_PACKET_BYTES, Message, PROTOCOL};
 
