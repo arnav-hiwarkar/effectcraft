@@ -509,3 +509,72 @@ fn audio_spectrum_follows_time_through_the_layer_cache() {
     assert!(lit(&fresh) > lit(&silent), "the tone draws more than the baseline: {} vs {}", lit(&fresh), lit(&silent));
     assert_eq!(cached.data, fresh.data, "cached {} px, uncached {} px", lit(&cached), lit(&fresh));
 }
+
+/// Compare the content/cache path with the complete solid and unmodified
+/// effect stack. Compare the padded Glow margins too, before placement.
+#[test]
+fn visualizer_content_keeps_the_full_grid_samples_and_falls_back_for_source_reads() {
+    use effectcraft_project::BitDepth;
+
+    let spectrum = "ec.generate.audiospectrum";
+    let wave = "ec.generate.audiowaveform";
+    let (width, height) = (385, 577);
+    let size = [f64::from(width), f64::from(height)];
+    for (id, radius, overlay, missing, depth, cropped) in [
+        (wave, None, false, false, BitDepth::Bpc8, true),
+        (spectrum, None, false, false, BitDepth::Bpc16, true),
+        (wave, Some(20.0), false, false, BitDepth::Bpc32, true),
+        (spectrum, Some(10.0), false, false, BitDepth::Bpc8, true),
+        (wave, Some(21.0), false, false, BitDepth::Bpc32, false),
+        (spectrum, None, true, false, BitDepth::Bpc8, false),
+        (wave, None, false, true, BitDepth::Bpc32, false),
+    ] {
+        let mut p = Project::default();
+        p.settings.bit_depth = depth;
+        let mut comp = Comp::new(width, height, FrameRate::new(25, 1), Tick::from_seconds_f64(2.0));
+        let audio = p.add_item("x.wav", effectcraft_color::Label::SeaFoam, None, ItemKind::Footage(audio_footage()));
+        let a = build::layer(&mut p, &comp, "a", LayerSource::Footage { item: audio }, (width, height), None);
+        let solid = Solid { color: [0.2, 0.3, 0.4], width, height, pixel_aspect: 1.0 };
+        let sid = p.add_item("S", effectcraft_color::Label::Red, None, ItemKind::Solid(solid));
+        let mut s = build::layer(&mut p, &comp, "s", LayerSource::Solid { item: sid }, (width, height), None);
+        let spec = effectcraft_effects::find(id).unwrap();
+        let mut ids = Ids(&mut p.next_id);
+        let mut fx = effectcraft_effects::instantiate(spec, &mut ids, spec.name, size);
+        fx.prop_mut("audioLayer").unwrap().value = Value::Layer((!missing).then_some(a.id.0));
+        fx.prop_mut("compositeOnOriginal").unwrap().value = Value::Bool(overlay);
+        fx.prop_mut("maximumHeight").unwrap().value = Value::Scalar(16.0);
+        fx.prop_mut("startPoint").unwrap().value = Value::Vec2([112.125, 250.875]);
+        fx.prop_mut("endPoint").unwrap().value = Value::Vec2([263.625, 269.125]);
+        let effects = s.props.sub_mut("effects").unwrap();
+        effects.children.push(fx.into());
+        if let Some(radius) = radius {
+            let spec = effectcraft_effects::find("ec.stylize.glow").unwrap();
+            let mut glow = effectcraft_effects::instantiate(spec, &mut ids, spec.name, size);
+            glow.prop_mut("radius").unwrap().value = Value::Scalar(radius);
+            effects.children.push(glow.into());
+        }
+        comp.layers = vec![s, a].into();
+        let cid = p.add_item("C", effectcraft_color::Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let src = Signal(|t| {
+            let v = (t * 3500.0).sin() as f32;
+            (v, v)
+        });
+        let r = crate::Renderer::new(&p, &src, crate::RenderOpts::default());
+        let comp = p.comp(cid).unwrap();
+        let ctx = crate::EvalCtx::new(&p, cid, comp, Tick::from_seconds_f64(0.8));
+        let layer = &comp.layers[0];
+        let full = r.apply_effects(&ctx, layer, r.source(&ctx, layer).unwrap(), false);
+        let actual = r.content_buf(&ctx, layer).unwrap();
+        assert_eq!(actual.img.height < full.img.height, cropped, "{id} {radius:?}");
+        let [dx, dy] = [0, 1].map(|i| (actual.offset[i] - full.offset[i]) as i64);
+        assert!(dx <= 0 && dy <= 0);
+        assert!(i64::from(actual.img.width) - dx <= i64::from(full.img.width));
+        assert!(i64::from(actual.img.height) - dy <= i64::from(full.img.height));
+        for (i, px) in full.img.data.iter().enumerate() {
+            let x = (i % full.img.width as usize) as i64;
+            let y = (i / full.img.width as usize) as i64;
+            let got = actual.img.get(x + dx, y + dy);
+            assert_eq!(got.map(f32::to_bits), px.map(f32::to_bits), "{id} {radius:?} at {x},{y}");
+        }
+    }
+}
