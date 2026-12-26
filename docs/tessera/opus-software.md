@@ -126,13 +126,29 @@ the number of pictures replayed. The trial alone cannot predict it.
 
 ## Installed CLI input and drain
 
-The trial and the movie each own at most two tight I420 input buffers in
-the host-to-writer path. For 3840×2160 that is 24,883,200 sample bytes
-across both buffers, excluding the renderer, encoder and compressed
-packets. The host still copies each input plane. The writer returns a
-buffer only after writing all three planes. This wakes a waiting producer
-without a fixed retry sleep. An outstanding picture still counts against
-the packet window until the parser accepts its output.
+The trial and movie each use at most two tight I420 slots in the
+host-to-writer path. At 3840×2160 that covers 24,883,200 sample bytes
+across both slots, excluding other renderer storage, the encoder and
+compressed packets.
+
+For ordinary libaom movies the exporter can lend an immutable packed
+8-bit picture to a slot. The writer reads its three planes in place.
+The render log counts shared submissions within planar submissions.
+The same bytes still cross the pipe. The host uses private buffers for
+trials, replay, unshared inputs, inputs with encoder advice, conversions
+and pictures whose spare capacity would exceed the slot budget. No GPU
+mapping is lent. A writer credit returns only after all three planes
+have been written. An outstanding picture still counts against the
+packet window until the parser accepts its output.
+
+For AV1 the trial reads key status directly from each compressed
+packet. The live MP4 path reuses its allocation after validating a
+single shown picture. A leading empty temporal delimiter still costs
+an in-place shift. Check byte identity against the old path, including
+colour metadata and key timestamps. Compare sustained moving and
+footage UHD exports with short and heavily rendered controls. Record
+shared submissions, peak memory, process stalls and cold wall time
+together. This optimization is unmeasured.
 
 The child must exit successfully after its output closes. When the first
 exit check finds it still running, the next check starts after a 100 µs

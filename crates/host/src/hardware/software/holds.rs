@@ -144,7 +144,7 @@ impl Holds {
         let (_, bytes) = self.previous.as_ref().ok_or_else(|| invalid("missing held HEVC picture"))?;
         let index = self.next - 1;
         self.pending = false;
-        // Always go through Samples::convert and the outer slice/QP checks,
+        // Always go through Samples::live and the outer slice/QP checks,
         // including on a hit. Only the encoded bytes repeat.
         let grid_pts = u64::from(index) * u64::from(self.request.fps_den);
         Ok(vec![Packet { index, grid_pts, picture: Picture::HevcIdr, bytes: bytes.clone() }])
