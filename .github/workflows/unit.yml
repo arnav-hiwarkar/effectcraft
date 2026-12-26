@@ -12,9 +12,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: repeat-render, ref: 10wh/repeat, cmd: 'cargo test --no-fail-fast -p effectcraft-render' }
-          - { name: repeat-effects, ref: 10wh/repeat, cmd: 'cargo test --no-fail-fast -p effectcraft-effects --lib' }
-          - { name: repeat-clippy, ref: 10wh/repeat, cmd: 'cargo fmt --all --check && cargo clippy -p effectcraft-render -p effectcraft-effects -p effectcraft-export --all-targets -- -D warnings' }
+          - { name: repeat-clippy, ref: 10wh/repeat, cmd: 'cargo fmt --all --check && cargo clippy --keep-going -p effectcraft-render -p effectcraft-effects -p effectcraft-export -p effectcraft-engine -p effectcraft-host -p effectcraft-cli --all-targets -- -D warnings' }
+          - { name: repeat-export, ref: 10wh/repeat, cmd: 'sudo apt-get install -qy ffmpeg >/dev/null; EFFECTCRAFT_FFMPEG_REQUIRED=1 cargo test --no-fail-fast -p effectcraft-export' }
+          - { name: repeat-render, ref: 10wh/repeat, cmd: 'cargo test --no-fail-fast -p effectcraft-render -p effectcraft-effects --lib' }
+          - { name: repeat-cli, ref: 10wh/repeat, cmd: 'cargo test --no-fail-fast -p effectcraft-cli render' }
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env: { CARGO_PROFILE_DEV_DEBUG: '0' }
