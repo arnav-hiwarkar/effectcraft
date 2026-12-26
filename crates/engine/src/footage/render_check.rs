@@ -11,7 +11,7 @@
 //! whose output would replace a source does. `allowMissing` on `renderQueue.render` renders them
 //! anyway.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use effectcraft_project::render_queue::AudioOutput;
 use effectcraft_project::render_queue::RenderQueueItem;
@@ -84,17 +84,29 @@ fn sounding(f: &Footage) -> bool {
 /// matte or an effect's layer input. Follow static and keyed layer references from the layers
 /// the renderer can draw, including environment imagery and light sources.
 fn picture_layers(comp: &Comp) -> BTreeSet<LayerId> {
+    // Plain stacks and the first few references need no map. On long chains,
+    // keep the same first match as Comp::layer, even for duplicate IDs.
+    let mut indices = None;
+    let mut linear_left = 8usize;
+    let mut lookup = |id| {
+        if comp.layers.len() < 64 || linear_left > 0 {
+            linear_left = linear_left.saturating_sub(1);
+            return comp.layer(id);
+        }
+        let positions = indices.get_or_insert_with(|| comp.layer_indices());
+        comp.layers.get(*positions.get(&id)?)
+    };
     let mut pending: Vec<_> = comp.layers.iter().filter(|l| l.switches.video || l.environment).collect();
     let mut seen = BTreeSet::new();
     while let Some(layer) = pending.pop() {
         if !seen.insert(layer.id) {
             continue;
         }
-        if let Some(matte) = layer.track_matte.and_then(|m| comp.layer(m.layer)) {
+        if let Some(matte) = layer.track_matte.and_then(|m| lookup(m.layer)) {
             pending.push(matte);
         }
         layer.props.visit_props(&mut |p| {
-            pending.extend(std::iter::once(&p.value).chain(p.keys.iter().map(|k| &k.value)).filter_map(|v| comp.layer(LayerId(v.as_layer()?))));
+            pending.extend(std::iter::once(&p.value).chain(p.keys.iter().map(|k| &k.value)).filter_map(|v| lookup(LayerId(v.as_layer()?))));
         });
     }
     seen
@@ -185,12 +197,12 @@ impl Session {
     }
 
     /// Whether the output module of `queued` writes an audio track, as the exporter decides.
-    fn writes_audio(&self, queued: &RenderQueueItem) -> bool {
+    fn writes_audio(&self, queued: &RenderQueueItem, auto: &mut HashMap<ItemId, bool>) -> bool {
         queued.output.format.supports_audio()
             && match queued.output.audio {
                 AudioOutput::On => true,
                 AudioOutput::Off => false,
-                AudioOutput::Auto => effectcraft_render::audio::comp_has_audio(&self.project, queued.comp),
+                AudioOutput::Auto => *auto.entry(queued.comp).or_insert_with(|| effectcraft_render::audio::comp_has_audio(&self.project, queued.comp)),
             }
     }
 
@@ -271,13 +283,26 @@ impl Session {
     pub(crate) fn unreadable_footage(&self, items: &[Vec<PlannedOutput>], skip: &[Refused]) -> Vec<Refused> {
         // Check each distinct use once across the queue.
         let mut files: BTreeMap<Read, (Option<String>, usize)> = BTreeMap::new();
-        let mut reads: Vec<(u64, Vec<Read>)> = Vec::new();
+        let mut auto = HashMap::new();
+        let mut groups = HashMap::new();
+        let mut dependencies = Vec::new();
+        let mut jobs = Vec::with_capacity(items.len());
         let mut expressions = None;
         for (ordinal, modules) in items.iter().enumerate() {
             let Some(queued) = modules.first().map(|o| &o.item).filter(|q| !skip.iter().any(|r| r.item == q.id)) else { continue };
+            // Only these inputs vary between walks of the same immutable project.
+            // Resolution determines the scale of continuous vector draws. Sound
+            // depends on every module, including those after a silent first one.
+            let sound = modules.iter().any(|o| self.writes_audio(&o.item, &mut auto));
+            let signature = (queued.comp, queued.settings.proxy_use, queued.settings.resolution.to_bits(), sound);
+            let group = if items.len() == 1 { 0 } else { *groups.entry(signature).or_insert(dependencies.len()) };
+            jobs.push((queued.id, group));
+            if group < dependencies.len() {
+                continue;
+            }
             let mut read = self.footage_read_by(queued, &mut expressions);
             // Sound is mixed from the originals, whatever proxy the picture is drawn from.
-            if modules.iter().any(|o| self.writes_audio(&o.item)) {
+            if sound {
                 read.extend(self.sound_read_by(queued.comp).into_iter().map(|(id, f)| (Read { id, proxy: false, draw: Draw::Ordinary }, f)));
             }
             let mut keys = Vec::new();
@@ -290,7 +315,7 @@ impl Session {
                     keys.push(key);
                 }
             }
-            reads.push((queued.id, keys));
+            dependencies.push(keys);
         }
         // The files nothing refuses yet: are they there?
         let (keys, sources): (Vec<Read>, Vec<availability::Source>) = files
@@ -315,15 +340,17 @@ impl Session {
                 *entry = Some(missing_text(&absent, key.proxy));
             }
         }
-        reads
+        // Format once per walk, then replay in queue order, including repeated IDs.
+        let reasons: Vec<_> = dependencies
             .into_iter()
-            .filter_map(|(item, keys)| {
+            .map(|keys| {
                 // A missing file can affect both drawing modes of the same layer source.
                 let mut seen = BTreeSet::new();
                 let unreadable: Vec<&str> = keys.iter().filter_map(|key| files.get(key)?.0.as_deref()).filter(|why| seen.insert(*why)).collect();
-                (!unreadable.is_empty()).then(|| Refused { item, reason: reason(&unreadable) })
+                (!unreadable.is_empty()).then(|| reason(&unreadable))
             })
-            .collect()
+            .collect();
+        jobs.into_iter().filter_map(|(item, group)| Some(Refused { item, reason: reasons[group].clone()? })).collect()
     }
 
     fn read_refusal(&self, key: Read, f: &Footage) -> Option<String> {
@@ -338,4 +365,34 @@ impl Session {
             .map(|why| if why.contains(&f.path) { why } else { format!("{}: {why}", f.path) })
             .or_else(|| f.missing.then(|| missing_text(&f.path, key.proxy)))
     }
+}
+
+#[test]
+fn hidden_matte_chain_uses_the_first_duplicate_and_follows_keys_through_cycles() {
+    use effectcraft_keyframe::Keyframe;
+    use effectcraft_project::{MatteKind, Project, TrackMatte, build};
+    use effectcraft_time::{FrameRate, Tick};
+
+    let mut project = Project::default();
+    let mut comp = Comp::new(8, 8, FrameRate::new(24, 1), Tick::from_seconds_f64(1.0));
+    let matte = |id| Some(TrackMatte { layer: LayerId(id), kind: MatteKind::Alpha });
+    for id in 1..=97 {
+        let mut layer = build::layer(&mut project, &comp, "Link", LayerSource::Shape, (8, 8), None);
+        layer.id = LayerId(id);
+        layer.switches.video = id == 1;
+        layer.track_matte = matte(id + 1);
+        if id == 95 {
+            layer.track_matte = matte(999);
+            layer.props.prop_mut("transform/opacity").unwrap().keys.push(Keyframe::new(Tick::ZERO, Value::Layer(Some(96))));
+        } else if id == 96 {
+            layer.track_matte = matte(1);
+        }
+        comp.layers.push(layer);
+    }
+    // Only the second layer with ID 95 points at 97. It must not win lookup.
+    let mut duplicate = comp.layer(LayerId(97)).unwrap().clone();
+    duplicate.id = LayerId(95);
+    duplicate.track_matte = matte(97);
+    comp.layers.push(duplicate);
+    assert_eq!(picture_layers(&comp), (1..=96).map(LayerId).collect::<BTreeSet<_>>());
 }
