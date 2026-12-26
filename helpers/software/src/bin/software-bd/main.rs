@@ -2,6 +2,7 @@
 //! No encoder execution, default selection or permission to publish.
 
 mod curve;
+mod measure;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead};
@@ -13,7 +14,14 @@ const SCENES: [&str; 10] = ["demo", "title", "cards", "moving", "footage", "heav
 const REFUSALS: [&str; 3] = ["alpha", "10-bit", "odd"];
 const EPS: f64 = 1e-10;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Promotion,
+    Quality,
+}
+
 struct Run<'a> {
+    mode: Mode,
     helper: &'a str,
     baseline: &'a str,
     head: &'a str,
@@ -26,29 +34,39 @@ fn digest(s: &str, length: usize) -> bool {
 
 impl<'a> Run<'a> {
     fn parse(args: &'a [String]) -> Result<Self, &'static str> {
-        let [helper, head, manifest] = args else {
-            return Err("usage: software-bd aom-av1|kvazaar HEAD MANIFEST_SHA256 < results.tsv");
-        };
-        let baseline = match helper.as_str() {
-            "aom-av1" => "craft-av1",
-            "kvazaar" => "craft-hevc",
-            _ => return Err("expected aom-av1 or kvazaar"),
+        let (mode, baseline, helper, head, manifest) = match args {
+            [helper, head, manifest] => {
+                let baseline = match helper.as_str() {
+                    "aom-av1" => "craft-av1",
+                    "kvazaar" => "craft-hevc",
+                    _ => return Err("expected aom-av1 or kvazaar"),
+                };
+                (Mode::Promotion, baseline, helper, head, manifest)
+            }
+            [flag, baseline, helper, head, manifest] if flag == "--quality" => {
+                if baseline == helper || [baseline, helper].iter().any(|s| s.is_empty() || s.contains(char::is_whitespace)) {
+                    return Err("expected distinct nonempty route ids without whitespace");
+                }
+                (Mode::Quality, baseline.as_str(), helper, head, manifest)
+            }
+            _ => return Err("usage: software-bd (aom-av1|kvazaar|--quality BASE CANDIDATE) HEAD MANIFEST_SHA256 < results.tsv"),
         };
         if !digest(head, 40) || !digest(manifest, 64) {
             return Err("need a full commit and paired experiment manifest SHA-256");
         }
-        Ok(Self { helper, baseline, head, manifest })
+        Ok(Self { mode, helper, baseline, head, manifest })
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Scene {
     case: String,
+    source: Option<measure::Source>,
     base: Vec<Point>,
     candidate: Vec<Point>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Corpus {
     scenes: BTreeMap<String, Scene>,
     refused: BTreeMap<String, String>,
@@ -60,6 +78,10 @@ fn positive(s: &str) -> Result<u64, &'static str> {
 
 impl Corpus {
     fn add(&mut self, run: &Run<'_>, row: &str) -> Result<(), &'static str> {
+        self.add_with(run, row, measure::score)
+    }
+
+    fn add_with(&mut self, run: &Run<'_>, row: &str, score: impl FnOnce(&measure::Source, &str) -> Result<Vec<f64>, &'static str>) -> Result<(), &'static str> {
         let fields: Vec<_> = row.split('\t').collect();
         let &[head, manifest, scene, case, actual, status, ref rest @ ..] = fields.as_slice() else {
             return Err("incomplete record");
@@ -88,14 +110,39 @@ impl Corpus {
         } else {
             return Err("wrong codec or encoder");
         };
-        let [target, bytes, y, u, v, a, b, c, d, e] = rest else {
-            return Err("expected kbps, video bytes, three PSNRs and five whole-export times");
+        let [target, bytes, evidence @ ..] = rest else {
+            return Err("expected kbps and video bytes");
         };
         let kbps = target.parse::<u32>().ok().filter(|n| (50..=100_000).contains(n)).ok_or("invalid target")?;
-        let db = |s: &str| s.parse::<f64>().map_err(|_| "invalid PSNR");
-        let mut times = [positive(a)?, positive(b)?, positive(c)?, positive(d)?, positive(e)?];
-        times.sort_unstable();
-        ladder.push(Point { kbps, bytes: positive(bytes)?, quality: [db(y)?, db(u)?, db(v)?], micros: times[2] });
+        let bytes = positive(bytes)?;
+        let (quality, micros) = match run.mode {
+            Mode::Promotion => {
+                let [y, u, v, a, b, c, d, e] = evidence else {
+                    return Err("expected three PSNRs and five whole-export times");
+                };
+                let db = |s: &str| s.parse::<f64>().map_err(|_| "invalid PSNR");
+                let mut times = [positive(a)?, positive(b)?, positive(c)?, positive(d)?, positive(e)?];
+                times.sort_unstable();
+                (vec![db(y)?, db(u)?, db(v)?], Some(times[2]))
+            }
+            Mode::Quality => {
+                let [width, height, frames, reference, distorted] = evidence else {
+                    return Err("expected width, height, frame count, reference and decoded I420 paths");
+                };
+                let source = measure::Source::new(width, height, frames, reference)?;
+                if scene.ends_with("4k") && !source.is_uhd() {
+                    return Err("4k scene requires 3840x2160 frames");
+                }
+                if pair.source.as_ref().is_some_and(|old| old != &source) {
+                    return Err("changed reference path, dimensions or frame count");
+                }
+                let scores = score(&source, distorted)?;
+                println!("{scene} {actual} {kbps} kbps {bytes} bytes Y U V VMAF SSIMULACRA2 {scores:?}");
+                pair.source = Some(source);
+                (scores, None)
+            }
+        };
+        ladder.push(Point { kbps, bytes, quality, micros });
         Ok(())
     }
 }
@@ -105,16 +152,19 @@ enum Verdict {
     Pass,
     Hold,
     Kill,
+    Regression,
 }
 
-fn evaluate(mut corpus: Corpus) -> Verdict {
+fn evaluate(mut corpus: Corpus, mode: Mode) -> Verdict {
+    let metrics = ["Y", "U", "V", "VMAF", "SSIMULACRA2"];
+    let count = if mode == Mode::Quality { 5 } else { 3 };
     let mut kill = false;
     let mut complete = true;
     let mut cases = BTreeSet::new();
-    let mut rate_sum = [0.0; 3];
-    let mut speed_sum = [0.0; 3];
-    let mut worst_rate = [f64::NEG_INFINITY; 3];
-    let mut worst_speed = [f64::INFINITY; 3];
+    let mut rate_sum = [0.0; 5];
+    let mut speed_sum = [0.0; 5];
+    let mut worst_rate = [f64::NEG_INFINITY; 5];
+    let mut worst_speed = [f64::INFINITY; 5];
     for control in REFUSALS {
         if let Some(case) = corpus.refused.get(control) {
             if !cases.insert(case.clone()) {
@@ -138,7 +188,7 @@ fn evaluate(mut corpus: Corpus) -> Verdict {
         }
         pair.base.sort_unstable_by_key(|p| p.kbps);
         pair.candidate.sort_unstable_by_key(|p| p.kbps);
-        for (i, plane) in ["Y", "U", "V"].into_iter().enumerate() {
+        for (i, plane) in metrics[..count].iter().enumerate() {
             let delta = match curve::compare(&pair.base, &pair.candidate, i) {
                 Ok(delta) => delta,
                 Err(why) => {
@@ -148,29 +198,43 @@ fn evaluate(mut corpus: Corpus) -> Verdict {
                 }
             };
             let curve::Delta { low, high, log_rate, log_speed } = delta;
-            let dominated = log_rate > EPS && log_speed < -EPS;
-            kill |= dominated;
-            let label = if dominated { "KILL" } else { "measured" };
-            println!("{scene} {plane} {low:.3}..{high:.3} dB BD-rate {:+.3}% speed {:.3}x {label}", log_rate.exp_m1() * 100.0, log_speed.exp());
             rate_sum[i] += log_rate;
-            speed_sum[i] += log_speed;
             worst_rate[i] = worst_rate[i].max(log_rate);
-            worst_speed[i] = worst_speed[i].min(log_speed);
+            let rate = log_rate.exp_m1() * 100.0;
+            if mode == Mode::Quality {
+                let regressed = log_rate > EPS;
+                kill |= regressed;
+                let label = if regressed { "KILL" } else { "measured" };
+                println!("{scene} {plane} {low:.3}..{high:.3} BD-rate {rate:+.6}% {label}");
+            } else if let Some(speed) = log_speed {
+                let dominated = log_rate > EPS && speed < -EPS;
+                kill |= dominated;
+                let label = if dominated { "KILL" } else { "measured" };
+                println!("{scene} {plane} {low:.3}..{high:.3} dB BD-rate {rate:+.3}% speed {:.3}x {label}", speed.exp());
+                speed_sum[i] += speed;
+                worst_speed[i] = worst_speed[i].min(speed);
+            } else {
+                complete = false;
+            }
         }
     }
     let mut pass = complete;
     if complete {
         let n = SCENES.len() as f64;
-        for (i, plane) in ["Y", "U", "V"].into_iter().enumerate() {
-            let speed = (speed_sum[i] / n).exp();
-            println!(
-                "corpus {plane} geometric mean BD-rate {:+.3}% speed {speed:.3}x worst BD-rate {:+.3}% slowest {:.3}x",
-                (rate_sum[i] / n).exp_m1() * 100.0,
-                worst_rate[i].exp_m1() * 100.0,
-                worst_speed[i].exp(),
-            );
-            pass &= worst_rate[i] <= EPS && worst_speed[i] >= -EPS && speed >= 3.0 - EPS;
+        for (i, plane) in metrics[..count].iter().enumerate() {
+            let rate = (rate_sum[i] / n).exp_m1() * 100.0;
+            let worst = worst_rate[i].exp_m1() * 100.0;
+            if mode == Mode::Quality {
+                println!("corpus {plane} geometric mean BD-rate {rate:+.6}% worst BD-rate {worst:+.6}%");
+            } else {
+                let speed = (speed_sum[i] / n).exp();
+                println!("corpus {plane} geometric mean BD-rate {rate:+.3}% speed {speed:.3}x worst BD-rate {worst:+.3}% slowest {:.3}x", worst_speed[i].exp());
+                pass &= worst_rate[i] <= EPS && worst_speed[i] >= -EPS && speed >= 3.0 - EPS;
+            }
         }
+    }
+    if kill && mode == Mode::Quality {
+        return Verdict::Regression;
     }
     if kill {
         Verdict::Kill
@@ -189,7 +253,7 @@ fn report() -> Result<Verdict, String> {
         corpus.add(&run, &line.map_err(|e| e.to_string())?).map_err(|why| format!("row {} {why}", i + 1))?;
     }
     println!("{} vs {} head {} manifest {}", run.helper, run.baseline, run.head, run.manifest);
-    Ok(evaluate(corpus))
+    Ok(evaluate(corpus, run.mode))
 }
 
 fn main() -> ExitCode {
@@ -197,6 +261,10 @@ fn main() -> ExitCode {
         Ok(Verdict::Pass) => {
             println!("PASS numerical gate only");
             ExitCode::SUCCESS
+        }
+        Ok(Verdict::Regression) => {
+            eprintln!("KILL positive BD-rate at equal quality");
+            ExitCode::from(2)
         }
         Ok(Verdict::Kill) => {
             eprintln!("KILL slower and larger at equal quality");

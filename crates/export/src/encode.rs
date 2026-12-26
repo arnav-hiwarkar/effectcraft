@@ -1222,7 +1222,25 @@ fn encode_reusing(
     Ok(())
 }
 
-pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>, mut companions: Option<&mut dyn Av1Muxes>) -> Result<Report> {
+/// Reserve the render window and worker grants before any encoder consumes
+/// input. Keep both grants alive through the final drain, including on errors.
+struct MovieSetup<'a> {
+    tracks: MovieTracks,
+    channels: Channels,
+    codes: Codes,
+    span_end: Tick,
+    cursor: i64,
+    samples: u64,
+    keyint: u32,
+    external: Option<crate::hardware::Hardware<'a>>,
+    reuse: Option<Reuse<Packet>>,
+    even: bool,
+    beside: &'static Beside,
+    limits: MovieWorkers,
+    window: crate::admission::Window<'static>,
+}
+
+fn prepare_movie<'a>(job: &Cx<'a>, comp: &Comp, w: u32, h: u32, total: u64) -> Result<MovieSetup<'a>> {
     let rate = job.settings.rate(comp);
     let fmt = job.output.format;
     let channels = match job.output.channels {
@@ -1230,9 +1248,10 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         c => c,
     };
     let codes = output_codes(&job.project.settings, channels);
-    let total = st.total;
-    let window = crate::admission::admit(job, comp, st.total);
-    let beside = if total > window.frames && !job.deferred() { Beside::shared() } else { &Beside::SERIAL };
+
+    let window = crate::admission::admit(job, comp, total);
+    static SERIAL: Beside = Beside::SERIAL;
+    let beside = if total > window.frames && !job.deferred() { Beside::shared() } else { &SERIAL };
     let brand = if matches!(fmt, OutputFormat::ProRes | OutputFormat::Uncompressed) { Brand::Mov } else { Brand::Mp4 };
     let (span_start, span_end) = job.settings.span(comp);
     let sr = job.output.audio_sample_rate;
@@ -1240,7 +1259,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     if requested && !(8_000..=192_000).contains(&sr) {
         return Err(ExportError::Unsupported(format!("Movie audio sample rate {sr} Hz is outside 8000–192000 Hz")));
     }
-    let mut cursor = span_start.to_units_floor(i64::from(sr));
+    let cursor = span_start.to_units_floor(i64::from(sr));
     let samples = (span_end.to_units_floor(i64::from(sr)) - cursor).max(0) as u64;
     let with_audio = requested && samples > 0;
     let movie_ts = movie_clock(rate, with_audio.then_some(sr))?;
@@ -1249,9 +1268,9 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let keyint = job.output.keyint(rate.as_f64());
     let external = crate::hardware::open(job, w, h, rate, codes)?;
     // Frame reuse compares each frame with the previous one, so its frames encode one at a time.
-    let mut reuse = if external.is_none() { Reuse::<Packet>::new(job, w, h, total, window.frames) } else { None };
+    let reuse = if external.is_none() { Reuse::<Packet>::new(job, w, h, total, window.frames) } else { None };
     let mov = if brand == Brand::Mov && reuse.is_none() {
-        mov_workers(w, h, prores, channels == Channels::Rgba).min(st.total.clamp(1, window.frames) as usize)
+        mov_workers(w, h, prores, channels == Channels::Rgba).min(total.clamp(1, window.frames) as usize)
     } else {
         1
     };
@@ -1273,12 +1292,111 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         }
         limits
     };
-    let beside = if limits.overlap { beside } else { &Beside::SERIAL };
-    let workers = limits.mov;
+    let beside = if limits.overlap { beside } else { &SERIAL };
+
     let even = job.even_groups && external.is_none() && even::takes(job.output, keyint);
     if job.even_groups && !even {
         log::info!(target: "effectcraft_export", "Even groups do not apply to this output: its usual rate control is used");
     }
+
+    let tracks = MovieTracks { brand, w, h, total, rate, movie_ts, audio: prepared };
+    Ok(MovieSetup { tracks, channels, codes, span_end, cursor, samples, keyint, external, reuse, even, beside, limits, window })
+}
+
+fn check_movie_stop(job: &Cx) -> Result<()> {
+    if job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+        return Err(ExportError::Cancelled);
+    }
+    Ok(())
+}
+
+struct MovieRuns<'c, 'a> {
+    plan: StreamPlan,
+    stream: Option<Stream<'c, 'a>>,
+    fresh_end: u64,
+    capture: Option<period_packets::PeriodPackets>,
+}
+
+fn movie_runs<'c, 'a>(job: &'c Cx<'a>, comp: &'c Comp, tracks: &MovieTracks, keyint: u32, even: bool, encoder: &dyn VideoEncoder) -> Result<MovieRuns<'c, 'a>> {
+    let MovieTracks { brand, w, h, rate, total, .. } = *tracks;
+    let fmt = job.output.format;
+    // What an earlier export encoded is taken from there. The rest is made in runs, each a stream
+    // of its own: a closed group needs nothing before it.
+    let plan = if brand == Brand::Mov {
+        StreamPlan::independent(total)
+    } else if even {
+        StreamPlan::even(keyint, total, rate.den, encoder.media_start().unwrap_or(0))
+    } else {
+        StreamPlan::mp4(job.output, keyint, total)
+    };
+    let stream = Stream::new(job, comp, plan, || format!("{:?}", encoder.sample_entry()));
+
+    check_movie_stop(job)?;
+    // Plan before either the parallel scheduler or serial render window can cross a hit.
+    // Keep the boundary even if storage is abandoned before reaching it.
+    let mut fresh_end = total;
+    let mut capture = None;
+    let splice = fmt == OutputFormat::Hevc && job.splice_replay;
+    if fmt == OutputFormat::Hevc
+        && keyint > 0
+        && !cfg!(target_arch = "wasm32")
+        && (splice || std::env::var("EFFECTCRAFT_PERIOD_REPLAY").is_ok_and(|v| v == "1"))
+        && (1..=i64::from(u32::MAX)).contains(&rate.num)
+        && (1..=i64::from(u32::MAX)).contains(&rate.den)
+        && u16::try_from(w).is_ok()
+        && u16::try_from(h).is_ok()
+        && (splice || !wants_audio(job))
+        && stream.is_none()
+        && job.options.kept.is_none()
+        && job.options.hardware.is_none()
+        && encoder.repeatable_interval() == Some(keyint)
+        && let Some(store) = job.timed(Stage::Render, || period_packets::PeriodPackets::new(job, comp, total, keyint, splice))
+        && let Some(end) = store.next_hit()
+    {
+        fresh_end = end;
+        capture = Some(store);
+    }
+    check_movie_stop(job)?;
+    Ok(MovieRuns { plan, stream, fresh_end, capture })
+}
+
+fn replay_groups(
+    job: &Cx,
+    at: &mut u64,
+    total: u64,
+    capture: &mut Option<period_packets::PeriodPackets>,
+    mut emit: impl FnMut(&Packet, u64) -> Result<()>,
+) -> Result<u64> {
+    let Some(mut store) = capture.take() else { return Ok(total) };
+    while job.sound()
+        && job.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu)
+        && let Some(next) = store.next_hit()
+    {
+        if next > *at {
+            // Keep the dictionary across fresh groups, e.g. C in A B A C A.
+            *capture = Some(store);
+            return Ok(next);
+        }
+        let Some(packets) = store.take_group(*at) else { break };
+        let start = *at;
+        for packet in packets {
+            check_movie_stop(job)?;
+            emit(packet, *at + 1)?;
+            *at += 1;
+        }
+        log::debug!(target: "effectcraft_export", "Replayed closed HEVC group {start}..{} from this export", *at);
+    }
+    Ok(total)
+}
+
+pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>, mut companions: Option<&mut dyn Av1Muxes>) -> Result<Report> {
+    let total = st.total;
+    let fmt = job.output.format;
+    let MovieSetup { tracks, channels, codes, span_end, mut cursor, samples, keyint, external, mut reuse, even, beside, limits, window } =
+        prepare_movie(job, comp, w, h, total)?;
+    let MovieTracks { rate, brand, movie_ts, .. } = tracks;
+    let with_audio = tracks.audio.is_some();
+    let workers = limits.mov;
     let make_encoder = |end: u64| -> Result<Box<dyn VideoEncoder + '_>> {
         if even {
             let (om, threads) = (job.output, limits.h264);
@@ -1318,47 +1436,8 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     } else {
         new_gops(0..total)?
     };
-    // What an earlier export encoded is taken from there. The rest is made in runs, each a stream
-    // of its own: a closed group needs nothing before it.
-    let plan = if brand == Brand::Mov {
-        StreamPlan::independent(total)
-    } else if even {
-        StreamPlan::even(keyint, total, rate.den, gops.first().media_start().unwrap_or(0))
-    } else {
-        StreamPlan::mp4(job.output, keyint, total)
-    };
-    let stream = Stream::new(job, comp, plan, || format!("{:?}", gops.first().sample_entry()));
+    let MovieRuns { plan, stream, mut fresh_end, mut capture } = movie_runs(job, comp, &tracks, keyint, even, gops.first().as_ref())?;
     let mut runs = Runs::new(stream.as_ref(), total, plan.ahead(window.frames));
-    if job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
-        return Err(ExportError::Cancelled);
-    }
-    // Plan before either the parallel scheduler or serial render window can cross a hit.
-    // Keep the boundary even if storage is abandoned before reaching it.
-    let mut fresh_end = total;
-    let mut capture = None;
-    let splice = fmt == OutputFormat::Hevc && job.splice_replay;
-    if fmt == OutputFormat::Hevc
-        && keyint > 0
-        && !cfg!(target_arch = "wasm32")
-        && (splice || std::env::var("EFFECTCRAFT_PERIOD_REPLAY").is_ok_and(|v| v == "1"))
-        && (1..=i64::from(u32::MAX)).contains(&rate.num)
-        && (1..=i64::from(u32::MAX)).contains(&rate.den)
-        && u16::try_from(w).is_ok()
-        && u16::try_from(h).is_ok()
-        && (splice || !wants_audio(job))
-        && stream.is_none()
-        && job.options.kept.is_none()
-        && job.options.hardware.is_none()
-        && gops.first().repeatable_interval() == Some(keyint)
-        && let Some(store) = job.timed(Stage::Render, || period_packets::PeriodPackets::new(job, comp, total, keyint, splice))
-        && let Some(end) = store.next_hit()
-    {
-        fresh_end = end;
-        capture = Some(store);
-    }
-    if job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
-        return Err(ExportError::Cancelled);
-    }
     let first_run = Some(runs.next(0)).filter(|part| !part.replay()).map(|part| part.end.min(fresh_end));
     match first_run {
         Some(end) if end < total && brand == Brand::Mp4 => {
@@ -1466,7 +1545,6 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let mux = Mp4Writer::new(&mut file, opts).map_err(mux_err);
     job.add_time(Stage::Write, t);
     let mut mux: Writer = mux?;
-    let tracks = MovieTracks { brand, w, h, total, rate, movie_ts, audio: prepared };
     let (vt, mut audio) = tracks.add(job, comp, gops.first().as_ref(), &mut mux)?;
 
     if let Some(outputs) = &mut companions
@@ -1530,40 +1608,14 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         if i == fresh_end {
             // No queued pictures straddle this IDR. The software HEVC encoder emits
             // immediately and has no delayed samples to drain at an intermediate seam.
-            fresh_end = total;
-            if let Some(mut store) = capture.take() {
-                while job.sound()
-                    && job.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu)
-                    && let Some(at) = store.next_hit()
-                {
-                    if at > i {
-                        // Keep the dictionary across fresh groups, e.g. C in A B A C A.
-                        fresh_end = at;
-                        capture = Some(store);
-                        break;
-                    }
-                    let Some(packets) = store.take_group(i) else { break };
-                    // The plan includes only full groups inside the output span. Never
-                    // re-capture a hit or credit a prefetched picture a second time.
-                    let start = i;
-                    for packet in packets {
-                        if job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
-                            return Err(ExportError::Cancelled);
-                        }
-                        write_video(&mut audio, &mut mux, std::slice::from_ref(packet), i + 1, &mut capture)?;
-                        job.wrote_replay();
-                        i += 1;
-                        // Sound is never replayed. Use the same destination
-                        // boundaries as fresh pictures, including the final tail.
-                        audio_after(&mut audio, &mut mux, i, &mut cursor)?;
-                        st.advance(1)?;
-                    }
-                    log::debug!(target: "effectcraft_export", "Replayed closed HEVC group {start}..{i} from this export");
-                }
-            }
-            if job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
-                return Err(ExportError::Cancelled);
-            }
+            fresh_end = replay_groups(job, &mut i, total, &mut capture, |packet, taken| {
+                // A replay never enters the capture dictionary a second time.
+                write_video(&mut audio, &mut mux, std::slice::from_ref(packet), taken, &mut None)?;
+                job.wrote_replay();
+                audio_after(&mut audio, &mut mux, taken, &mut cursor)?;
+                st.advance(1)
+            })?;
+            check_movie_stop(job)?;
             if i == total {
                 // Run the ordinary final flush through runs.ended(total).
                 continue;
