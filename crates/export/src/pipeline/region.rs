@@ -96,3 +96,104 @@ fn padding_and_adjustment_layers_keep_full_canvas_sampling() {
         assert!(matches!(sample, Sample::Full(_)));
     }
 }
+
+#[test]
+fn signed_deep_crop_weaves_source_rows_before_padding_and_packing() {
+    use crate::deep::Source;
+
+    let (mut project, id) = artwork();
+    let resize = |quality| Resize { enabled: true, width: 35, height: 23, lock_aspect: false, quality };
+    for (depth, field_render, edges, resize) in [
+        (BitDepth::Bpc16, FieldRender::UpperFirst, (-1, -2, 39, 54), Resize::default()),
+        (BitDepth::Bpc32, FieldRender::LowerFirst, (15, 22, 38, -2), Resize::default()),
+        (BitDepth::Bpc32, FieldRender::UpperFirst, (13, 21, -1, 51), resize(ResizeQuality::High)),
+        (BitDepth::Bpc16, FieldRender::Off, (-1, -2, 39, 54), resize(ResizeQuality::Low)),
+    ] {
+        let (top, left, bottom, right) = edges;
+        project.settings.bit_depth = depth;
+        let settings = RenderSettings { field_render, ..Default::default() };
+        let crop = Crop { enabled: true, top, left, bottom, right, ..Default::default() };
+        let output = OutputModule { crop, resize, ..OutputModule::for_format(OutputFormat::Hevc) };
+        let job = job(&project, id, &settings, &output);
+        let mut full = Cx::new(&job);
+        full.clip_crop = false;
+        let mut clipped = Cx::new(&job);
+        clipped.clip_crop = true;
+        let comp = clipped.comp().unwrap();
+        // The unresized ladder source is an independent materialized crop
+        // even when the full-frame sink supports an inline resize.
+        let reference = full.ladder_source(full.comp().unwrap(), 3).unwrap();
+        let shared = clipped.ladder_source(comp, 3).unwrap();
+        assert!(shared == reference, "ladder {edges:?}");
+        assert!(shared.data.iter().any(|p| p[3] > 0.0 && p[3] < 1.0));
+        let (w, h) = output.frame_size(comp.width, comp.height, 1.0);
+        let expected = full.resize_cropped(reference, w, h);
+        let Sample::Output(actual) = block_on(clipped.render_sample(comp, 3, crate::JobRenderer::Cpu)) else { panic!("declined {edges:?}") };
+        assert_eq!((actual.width, actual.height), (w, h));
+        for (a, b) in actual.data.iter().zip(&expected.data) {
+            assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "{depth:?} {field_render:?} {edges:?}");
+        }
+        for mode in [AlphaMode::Straight, AlphaMode::Premultiplied] {
+            let bytes = |img: &Image| Source { img, channels: Channels::Rgba, mode, bg: comp.background }.still(w, h).0;
+            assert_eq!(bytes(&actual), bytes(&expected), "{mode:?} {edges:?}");
+        }
+        let input = Input::Main10 { share_with_gop: false };
+        for (cw, ch) in [(w, h), (w.next_multiple_of(2), h.next_multiple_of(2))] {
+            let reference = input.pack(&full, comp, &expected, Channels::Rgb, cw, ch);
+            let packed = clipped.cpu_sink_frames(comp, vec![3], (cw, ch), input);
+            assert_eq!(packed[0].planes(10, cw, ch).unwrap(), reference.planes(10, cw, ch).unwrap(), "{edges:?}");
+            if !resize.enabled {
+                let shared = Input::Main10 { share_with_gop: true };
+                let Ok(Pixels::Hevc10(planes)) = clipped.cpu_sink_sample(comp, 3, crate::JobRenderer::Cpu, (cw, ch), shared) else {
+                    panic!("clipped Main10 fell back to float placement {edges:?}");
+                };
+                let Frame420::Bits10(expected) = reference.planes(10, cw, ch).unwrap().into_owned() else { panic!("wrong depth") };
+                assert_eq!(&*planes, &expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn odd_padding_keeps_hdr_and_tiny_alpha_until_background_composition() {
+    use crate::deep::Source;
+
+    let mut canvas = Image::filled(192, 120, [0.0, 1.0, 0.0, 1.0]);
+    for y in 0..18 {
+        for x in 0..36 {
+            let a = [0.0, 1.0 / 65535.0, 0.375, 1.0][((x + 3 * y) % 4) as usize];
+            canvas.set(x, y, [2.5 * a, 0.125 * a, 0.5 * a, a]);
+        }
+    }
+    let window = crop_window::Window::new((192, 120), (-3, -1, 102, 156), BitDepth::Bpc32).unwrap();
+    let compact = canvas.crop(0, 0, 36, 18);
+    let reference = crop(&canvas, -3, -1, 102, 156);
+    let bg = [0.23, 0.67, 0.11];
+    let source = Source { img: &reference, channels: Channels::Rgb, mode: AlphaMode::Straight, bg };
+    for (w, h) in [(37usize, 21usize), (38, 22)] {
+        let actual = window.main10(&compact, bg, (w as u32, h as u32)).unwrap();
+        let chroma = w.div_ceil(2) * h.div_ceil(2);
+        let (mut y, mut u, mut v) = (vec![0; w * h], vec![0; chroma], vec![0; chroma]);
+        source.pack::<2, 2>(w, &mut y, &mut u, &mut v);
+        assert_eq!((actual.y, actual.u, actual.v), (y, u, v));
+    }
+    let placed = window.finish(compact);
+    assert!(placed == reference);
+}
+
+#[test]
+fn padded_regions_still_require_a_small_nonempty_local_draw() {
+    let (mut project, id) = artwork();
+    project.settings.bit_depth = BitDepth::Bpc32;
+    let settings = RenderSettings::default();
+    for (left, right, adjustment) in [(-1, 97, false), (36, 62, false), (-1, -2, false), (-1, 55, true)] {
+        project.comp_mut(id).unwrap().layers[0].switches.adjustment = adjustment;
+        let crop = Crop { enabled: true, top: 13, left, right, bottom: 39, ..Default::default() };
+        let output = OutputModule { crop, ..Default::default() };
+        let job = job(&project, id, &settings, &output);
+        let mut cx = Cx::new(&job);
+        cx.clip_crop = true;
+        let sample = block_on(cx.render_sample(cx.comp().unwrap(), 3, crate::JobRenderer::Cpu));
+        assert!(matches!(sample, Sample::Full(_)), "{crop:?} adjustment {adjustment}");
+    }
+}

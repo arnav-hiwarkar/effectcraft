@@ -3,6 +3,7 @@
 //! the Output Module's crop and resize, alpha handling, storage overflow and the render log.
 
 mod cards;
+mod crop_window;
 mod limited;
 mod master;
 pub(crate) mod period;
@@ -1244,28 +1245,17 @@ impl<'a> Cx<'a> {
         r
     }
 
-    /// Small in-bounds crops only. Padding and collapsed crops need the full
-    /// path's transparent exterior. Keep larger draws eligible for whole-canvas
-    /// optimizations that clipping disables.
-    fn clip_output(&self, r: &mut Renderer<'_>) -> Option<PxRect> {
+    /// Clip only the source intersection. The output can also contain transparent
+    /// padding, which belongs after field weaving and before the first resize.
+    fn clip_output(&self, r: &mut Renderer<'_>) -> Option<crop_window::Window> {
         let crop = &self.job.output.crop;
         if !self.clip_crop || !crop.enabled || r.opts.backend != Backend::Cpu || self.deferred() {
             return None;
         }
         let comp = self.comp()?;
         let (w, h) = self.job.settings.output_size(comp);
-        let (t, l, b, right) = crop.edges(w, h, r.opts.scale);
-        let rect = PxRect {
-            x0: l.try_into().ok()?,
-            y0: t.try_into().ok()?,
-            x1: w.checked_sub(right.try_into().ok()?)?,
-            y1: h.checked_sub(b.try_into().ok()?)?,
-        };
-        let area = u64::from(rect.x1.checked_sub(rect.x0)?) * u64::from(rect.y1.checked_sub(rect.y0)?);
-        if area > u64::from(w) * u64::from(h) / 4 {
-            return None;
-        }
-        r.clip_output(self.job.comp, rect).then_some(rect)
+        let window = crop_window::Window::new((w, h), crop.edges(w, h, r.opts.scale), self.project.settings.bit_depth)?;
+        r.clip_output(self.job.comp, window.source).then_some(window)
     }
 
     /// Only settled CPU jobs may borrow viewer pixels. Keep the Auto probe,
@@ -2032,6 +2022,15 @@ impl<'a> Cx<'a> {
     /// Return the woven source and whether the crop is already applied.
     /// Ladder outputs must branch here, before the leader's resize.
     async fn render_region(&self, comp: &Comp, i: u64, on: crate::JobRenderer) -> (Image, bool) {
+        match self.render_window(comp, i, on).await {
+            (img, Some(window)) => (window.finish(img), true),
+            (img, None) => (img, false),
+        }
+    }
+
+    /// Weave in source coordinates. A plane writer can consume the compact
+    /// image before the transparent margins are materialized.
+    async fn render_window(&self, comp: &Comp, i: u64, on: crate::JobRenderer) -> (Image, Option<crop_window::Window>) {
         let gpu = on == crate::JobRenderer::Gpu && self.job.accel.is_some();
         let log = self.kept.get().map(|k| k.log());
         let mut r = self.renderer_on(on);
@@ -2048,7 +2047,7 @@ impl<'a> Cx<'a> {
                     let (b, lost_b) = draw(second).await;
                     // Preserve the source row's field even when the first
                     // retained row is the second field's local row zero.
-                    let odd_top = region.is_some_and(|rect| !rect.y0.is_multiple_of(2));
+                    let odd_top = region.is_some_and(|window| !window.source.y0.is_multiple_of(2));
                     (interleave(a, &b, upper_first ^ odd_top), lost || lost_b)
                 }
             }
@@ -2063,7 +2062,8 @@ impl<'a> Cx<'a> {
         if lost && chose_gpu {
             self.gpu_fallback_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        (img, region.is_some())
+        let region = region.filter(|window| window.matches(&img));
+        (img, region)
     }
 
     /// Output frame `i` was drawn from the files of `log`.
@@ -2786,6 +2786,16 @@ impl<'a> Cx<'a> {
     /// as render_sample. A decline returns the already rendered float image.
     fn cpu_sink_sample(&self, comp: &Comp, k: u64, on: crate::JobRenderer, size: (u32, u32), input: Input) -> Result<Pixels, Sample> {
         let (w, h) = size;
+        if on == crate::JobRenderer::Cpu
+            && self.clip_crop
+            && !self.job.output.resize.enabled
+            && let Input::Main10 { share_with_gop } = input
+        {
+            let (img, window) = effectcraft_render::passes::block_on(self.render_window(comp, k, on));
+            let Some(window) = window else { return Err(Sample::Full(img)) };
+            let Some(p) = window.main10(&img, comp.background, size) else { return Err(Sample::Output(window.finish(img))) };
+            return Ok(if share_with_gop { Pixels::Hevc10(Arc::new(p)) } else { Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p)) });
+        }
         if on == crate::JobRenderer::Cpu
             && matches!(input, Input::Yuv420(Yuv420 { codes: Codes420::Eight | Codes420::Ten, dither: false }))
             && w.is_multiple_of(2)
