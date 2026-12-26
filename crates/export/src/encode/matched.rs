@@ -11,7 +11,7 @@ use effectcraft_render::memory::MemoryHolder;
 use schedule::{Group, Schedule};
 
 use super::{
-    Arc, Brand, Broadcast, Channels, CodecConfig, Comp, Cx, H264, H264Preset, Input, Instant, MovieSetup, MovieTracks, Mp4Writer, OutputFormat, Packet, Pixels,
+    Arc, Brand, Broadcast, Channels, CodecConfig, Comp, Cx, H264, H264Preset, Input, Instant, MovieSetup, MovieTracks, OutputFormat, Packet, Pixels,
     Report, Result, SampleEntry, Stage, State, VideoEncoder, Write, WriteSample, Writer, WriterOptions, Yuv420, check_movie_stop, h264_config, mux_err,
 };
 use crate::cert::ExactBatch;
@@ -381,7 +381,7 @@ impl Winner {
         let mut opts = WriterOptions::new(Brand::Mp4);
         opts.movie_timescale = movie_ts;
         let t = Instant::now();
-        let mux = Mp4Writer::new(&mut file, opts).map_err(mux_err);
+        let mux = super::fragment::Mux::new(&mut file, opts, job.options.fragmented_mp4, total).map_err(mux_err);
         job.add_time(Stage::Write, t);
         let mut mux: Writer = mux?;
         let (video, mut audio) = tracks.add(job, comp, entry, delay, &mut mux)?;

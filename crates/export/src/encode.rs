@@ -295,6 +295,10 @@ impl crate::pipeline::Picture for Pixels {
     type History = crate::prior::Probe;
     type Packing = Input;
 
+    fn crop_patches(input: Input) -> bool {
+        matches!(input, Input::Rgba8 | Input::Yuv420(Yuv420 { dither: false, .. }))
+    }
+
     fn from_bytes(input: Input, rgba: Vec<u8>, (w, h): (u32, u32)) -> Self {
         input.of_rgba8(rgba, w, h)
     }
