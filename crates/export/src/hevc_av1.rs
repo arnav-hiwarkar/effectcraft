@@ -129,6 +129,8 @@ pub(crate) struct Hevc<'a> {
     codes: Codes,
     planes: Planes<u16>,
     gop: Option<GopCache>,
+    /// Diagnostic only. Mark a complete cache hit at its absolute GOP index.
+    pub(crate) loop_hits: Option<Arc<[AtomicBool]>>,
     /// The job's stop request ([`crate::JobOptions::stop`]).
     stop: Option<&'a AtomicBool>,
 }
@@ -158,7 +160,7 @@ impl<'a> Hevc<'a> {
         let bits = cfg.profile.bit_depth();
         let enc = craft_video::hevc::Encoder::new(cfg).map_err(enc_err)?;
         let gop = GopCache::new(enc.config(), total);
-        Ok(Hevc { enc, w, h, bits, codes, planes: Planes::default(), gop, stop })
+        Ok(Hevc { enc, w, h, bits, codes, planes: Planes::default(), gop, loop_hits: None, stop })
     }
 }
 
@@ -200,6 +202,9 @@ impl VideoEncoder for Hevc<'_> {
                 if gop.frames[pos].input.as_ref() == p {
                     if pos + 1 == gop.frames.len() {
                         gop.misses = 0;
+                        if let Some(hit) = self.loop_hits.as_ref().and_then(|hits| hits.get((index / gop.interval) as usize)) {
+                            hit.store(true, Ordering::Relaxed);
+                        }
                     }
                     return Ok(vec![gop.frames[pos].packet.clone()]);
                 }

@@ -906,10 +906,16 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let total = st.total;
     let window = crate::admission::admit(job, comp, st.total);
     let beside = if total > window.frames && !job.deferred() { Beside::shared() } else { &Beside::SERIAL };
+    let keyint = job.output.keyint(rate.as_f64());
+    let probe = crate::pipeline::loop_gop::Probe::start(job, comp, total, keyint);
     let make_encoder = |end: u64| -> Result<Box<dyn VideoEncoder + '_>> {
         Ok(match fmt {
             OutputFormat::H264 => Box::new(H264::new(w, h, rate, job.output, codes, beside)?),
-            OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::new(w, h, rate, job.output, codes, end, job.job.options.stop)?),
+            OutputFormat::Hevc => {
+                let mut encoder = crate::hevc_av1::Hevc::new(w, h, rate, job.output, codes, end, job.job.options.stop)?;
+                encoder.loop_hits = probe.as_ref().map(|p| Arc::clone(&p.hits));
+                Box::new(encoder)
+            }
             OutputFormat::Av1 => Box::new(crate::hevc_av1::Av1::new(w, h, rate, job.output, codes)?),
             OutputFormat::Uncompressed => Box::new(crate::uncompressed::Raw::new(w, h, channels == Channels::Rgba)?),
             _ => Box::new(ProRes::new(w, h, job.output.effective_prores_profile(), channels, prores_colr(codes))),
@@ -917,7 +923,6 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     };
     let brand = if matches!(fmt, OutputFormat::ProRes | OutputFormat::Uncompressed) { Brand::Mov } else { Brand::Mp4 };
     let prores = (fmt == OutputFormat::ProRes).then_some(job.output.effective_prores_profile());
-    let keyint = job.output.keyint(rate.as_f64());
     let new_gops = |frames: std::ops::Range<u64>| crate::gop::Gops::new(job, keyint, w, h, frames.clone(), || make_encoder(frames.end));
     // Frame reuse compares each frame with the previous one, so its frames encode one at a time.
     let external = crate::hardware::open(job, w, h, rate, codes)?;
@@ -1153,6 +1158,9 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     #[cfg(not(target_arch = "wasm32"))]
     runs.finish_file()?;
     let bytes = job.timed(Stage::Write, || file.finish())?;
+    if let Some(probe) = probe {
+        probe.report(job, gops.encoders().len(), total, keyint);
+    }
     Ok(Report { path, frames: 0, width: w, height: h, seconds: 0.0, bytes, audio: with_audio, log: None, overflow: vec![], timing: Default::default() })
 }
 

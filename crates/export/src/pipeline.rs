@@ -21,6 +21,8 @@ use web_time::Instant;
 use crate::encode::{Input, Pixels};
 use crate::{Job, RenderQuality, out};
 
+pub(crate) mod loop_gop;
+
 /// GPU frames rendered at once until a frame has measured the device memory, and whenever it
 /// can't be measured (#898, #879: measured on the #879 project at 1080p on an 8 GB card, 6.3 GB
 /// peak with one frame, 7.0 to 7.8 GB with two, the whole card with three).
