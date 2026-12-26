@@ -1,7 +1,7 @@
 //! Independent MP4 files with one render, video encoder, audio mix and mux.
 //! No public path is reopened. A copy cannot outlive a failed leader.
 
-use super::{Av1Muxes, Channels, Cx, Job, Ordering, Out, OutputFormat, OutputModule, Progress, Report, Result, StagedMovie, Window, WriteSample, Written};
+use super::{Av1Muxes, Channels, Cx, Job, Ordering, Out, OutputFormat, OutputModule, Progress, Report, Result, StagedMovie, Window, WriteSample};
 use crate::ExportError;
 
 fn identical(leader: &OutputModule, other: &OutputModule) -> bool {
@@ -25,9 +25,8 @@ impl Av1Muxes for Copies<'_> {
                 break;
             }
             let report = Report { path: path.into(), ..Default::default() };
-            let mut stage = StagedMovie { recipe: Some(Box::new(output.clone())), written: Written::default(), report: Some(report) };
-            match stage.written.fresh_stream(path) {
-                Ok(file) => {
+            match StagedMovie::open(report, output) {
+                Ok((file, stage)) => {
                     files.push(file);
                     self.stages.push(stage);
                 }

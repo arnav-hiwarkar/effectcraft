@@ -729,19 +729,22 @@ fn same_job_sequence_replay_preserves_irregular_poses_and_a_single_frame_edit() 
             Keyframe::new(at(k as i64), Value::Vec3([x, 24.0, 0.0]))
         })
         .collect();
+    let mut generated = p.clone();
+    generated.comp_mut(comp).unwrap().layers.truncate(2);
     let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
     let path = dir.join("out_[#####].png");
     let path = path.to_str().unwrap();
-    for format in [OutputFormat::PngSequence, OutputFormat::TargaSequence] {
+    let cases = [("footage", &p, cfg!(unix)), ("generated", &generated, true)];
+    for ((name, p, expect_repeat), format) in cases.into_iter().flat_map(|case| [OutputFormat::PngSequence, OutputFormat::TargaSequence].map(|f| (case, f))) {
         let mut om = OutputModule::for_format(format);
         om.channels = Channels::Rgba;
-        let cold = run_with_policy(dir, (&p, comp), &om, None, Policy::Default).0;
+        let cold = run_with_policy(dir, (p, comp), &om, None, Policy::Default).0;
         assert_eq!(cold[16], cold[18]);
         assert_ne!(cold[17], cold[2]);
         assert_eq!(cold[2], cold[12]);
-        let cache = DiskCache::open(dir.join(format!("{format:?}-cache")), 1 << 28).unwrap();
+        let cache = DiskCache::open(dir.join(format!("{name}-{format:?}-cache")), 1 << 28).unwrap();
         let job = Job {
-            project: &p,
+            project: p,
             footage: &MediaPool::new(),
             expr: None,
             accel: None,
@@ -760,12 +763,12 @@ fn same_job_sequence_replay_preserves_irregular_poses_and_a_single_frame_edit() 
         })
         .unwrap();
         assert_eq!(report.timing.reused_frames, 0);
-        assert!(report.timing.encoder.contains("files reused within this sequence"), "{}", report.timing.encoder);
+        assert_eq!(report.timing.encoder.contains("files reused within this sequence"), expect_repeat, "{name} {}", report.timing.encoder);
         assert_eq!(report.bytes, cold.iter().map(|data| data.len() as u64).sum::<u64>());
         for (k, expected) in cold.iter().enumerate() {
             assert_eq!(&std::fs::read(sequence_path(path, k as i64)).unwrap(), expected, "{format:?} frame {k}");
         }
-        assert!(run_with_policy(dir, (&p, comp), &om, Some(&cache), Policy::Default) == (cold, FRAMES));
+        assert!(run_with_policy(dir, (p, comp), &om, Some(&cache), Policy::Default) == (cold, FRAMES));
     }
     alternating_files_after_reopen(dir, &mut p, comp);
 }
@@ -911,4 +914,50 @@ fn repeat_sequence_reload_between_batches_revokes_held_bytes_before_publication(
     for (k, bytes) in original.iter().enumerate() {
         assert_eq!(std::fs::read(sequence_path(path, k as i64)).unwrap(), *bytes);
     }
+}
+
+#[test]
+fn auto_h264_shares_only_the_selected_presets_history() {
+    use effectcraft_export::render_queue::H264Preset;
+
+    // One slice even on a large runner. Enough pixels per second to
+    // exercise Speed without encoding a long movie or mocking the pool.
+    let (mut p, comp) = crate::support::project(None);
+    let scene = p.comp_mut(comp).unwrap();
+    scene.width = 4096;
+    scene.height = 64;
+    scene.layers[0].in_point = Tick::ZERO;
+    let rate = FrameRate::new(60, 1);
+    let time_span = TimeSpan::Custom { start: Tick::ZERO, end: rate.tick_of(5) };
+    let settings = RenderSettings { time_span, frame_rate: Some(rate), ..Default::default() };
+    let dir = tempfile::tempdir().unwrap();
+    let cache = DiskCache::open(dir.path().join("cache"), 1 << 26).unwrap();
+    let path = dir.path().join("result.mp4");
+    let run = |h264_preset, kept| {
+        let output = OutputModule { h264_preset, bitrate_kbps: 8000, ..OutputModule::for_format(OutputFormat::H264) };
+        let job = Job {
+            project: &p,
+            footage: &MediaPool::new(),
+            expr: None,
+            accel: None,
+            comp,
+            settings: &settings,
+            output: &output,
+            path: path.to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { strict_footage: true, kept, ..Default::default() },
+        };
+        let report = export(&job, &mut |_| true).unwrap();
+        cache.flush();
+        (std::fs::read(&path).unwrap(), report.timing)
+    };
+    let (speed, _) = run(H264Preset::Speed, None);
+    let (balanced, _) = run(H264Preset::Balanced, Some(cache.as_ref()));
+    let (auto, decision) = run(H264Preset::Auto, Some(cache.as_ref()));
+    assert!(decision.encoder.contains("Auto chose Speed") && decision.encoder.contains("no B-frames"), "{decision:?}");
+    assert_eq!(decision.reused_frames, 0);
+    assert!(auto == speed && auto != balanced);
+    let (replayed, repeat) = run(H264Preset::Speed, Some(cache.as_ref()));
+    assert!(replayed == speed && repeat.reused_frames == decision.frames);
 }

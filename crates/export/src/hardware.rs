@@ -361,7 +361,7 @@ fn request(cx: &Cx, w: u32, h: u32, rate: FrameRate, codes: Codes) -> std::resul
     if om.channels != Channels::Rgb {
         return Err("the video helper requires RGB output".into());
     }
-    if codec == HardwareCodec::H264 && om.h264_preset != H264Preset::Balanced {
+    if codec == HardwareCodec::H264 && !matches!(om.h264_preset, H264Preset::Balanced | H264Preset::Auto) {
         return Err("the video helper cannot set the requested H.264 preset".into());
     }
     if cx.sink.is_some() {

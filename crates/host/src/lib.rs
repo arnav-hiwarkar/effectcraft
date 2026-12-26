@@ -69,6 +69,11 @@ pub struct FileExporter {
     pub sink: Option<Arc<effectcraft_export::Sink>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn superres_ladder() -> bool {
+    std::env::var("EFFECTCRAFT_AV1_LADDER").is_ok_and(|v| v == "1") && std::env::var("EFFECTCRAFT_AV1_LADDER_SUPERRES").is_ok_and(|v| v == "1")
+}
+
 impl Exporter for FileExporter {
     fn formats(&self) -> Vec<OutputFormat> {
         effectcraft_export::available_formats()
@@ -99,6 +104,8 @@ impl Exporter for FileExporter {
         let mut report = |p: &effectcraft_export::Progress| progress(p.done, p.total);
         let result = if j.output.format.is_audio_only() {
             effectcraft_engine::render::passes::block_on(effectcraft_export::export_pcm_fanout(&j, &targets, &mut report))
+        } else if j.output.format == OutputFormat::WebM && superres_ladder() {
+            effectcraft_engine::render::passes::block_on(effectcraft_export::export_av1_superres_ladder(&j, &targets, &mut report))
         } else if j.output.format == OutputFormat::WebM {
             effectcraft_engine::render::passes::block_on(effectcraft_export::export_av1_ladder(&j, &targets, &mut report))
         } else if targets.first().is_some_and(|(output, _)| output.format == OutputFormat::Av1) {
@@ -221,6 +228,13 @@ impl FileExporter {
             let mut report = |p: &effectcraft_export::Progress| progress(p.done, p.total);
             // Off unless asked for: it trades quality across a movie for reuse after an edit.
             let even = std::env::var("EFFECTCRAFT_TESSERA_EVEN_GROUPS").is_ok_and(|v| v == "1");
+            // A declined suffix must reconstruct the same pixels as its
+            // staged equivalent, including the last module in the queue.
+            #[cfg(not(target_arch = "wasm32"))]
+            if !even && j.output.format == OutputFormat::WebM && superres_ladder() {
+                let (leader, _) = effectcraft_export::export_av1_superres_ladder(&j, &[], &mut report).await.map_err(export_error)?;
+                return Ok(export_result(leader));
+            }
             let made = if even {
                 effectcraft_export::export_even_groups_async(&j, &mut report).await
             } else {
