@@ -16,7 +16,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use effectcraft_engine::project::render_queue::OutputFormat;
+use effectcraft_engine::project::render_queue::{EncoderProbe, OutputFormat};
 use effectcraft_engine::render_queue::LocalFuture;
 use effectcraft_engine::{ExportJob, ExportResult, Exporter};
 use effectcraft_export::{ExportError, HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo};
@@ -536,6 +536,7 @@ impl VideoHelperEncoder {
                 helper.reject(&reason);
                 return Err(HardwareRefusal::Declined(reason));
             }
+            let mut checked_packets = cqp.map(|_| 3);
             let description = if let Some(provider) = adapter.provider {
                 if cqp.is_none()
                     && let Err(reason) = r.validate_configuration(&opened.codec_config, opened.reorder)
@@ -547,6 +548,7 @@ impl VideoHelperEncoder {
                     if !opened.confirmed_mode(provider.name(), &params, r.bit_depth, mode, cqp) {
                         return Err(HardwareRefusal::Declined("missing or inconsistent live encoder mode receipt".into()));
                     }
+                    checked_packets = Some(3);
                     format!("{} (device #{}, {mode} requested, three probe packets checked, bytes may change)", provider.name(), index + 1)
                 } else if adapter.probe {
                     let evidence = if adapter.mf_compact {
@@ -555,6 +557,7 @@ impl VideoHelperEncoder {
                         opened.confirmed_probe(provider.name(), &params, r.bit_depth)
                     };
                     let (mode, packets) = evidence.ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent live probe".into()))?;
+                    checked_packets = Some(packets);
                     format!(
                         "{} (helper reported forced IDR, {packets} checked packets, device #{}), {profile} {}-bit {}x{} at {}/{}, {mode} request {} kbps, driver controls unverified",
                         provider.name(),
@@ -610,7 +613,8 @@ impl VideoHelperEncoder {
             if Instant::now() >= by {
                 return Err(HardwareRefusal::Declined("the video helper did not open in time".into()));
             }
-            return Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality, guard: plan.map(intent::Plan::guard) });
+            let probe = checked_packets.map(|n| EncoderProbe { checked_packets: Some(n), delay_bound_frames: opened.delay });
+            return Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality, guard: plan.map(intent::Plan::guard), probe });
         }
         Err(why)
     }
@@ -624,6 +628,7 @@ struct Job<'a> {
     bit_depth: u8,
     quality: Option<u8>,
     guard: Option<intent::Guard>,
+    probe: Option<EncoderProbe>,
 }
 
 fn packets(from: Vec<EncodedPacket>) -> Vec<HardwarePacket> {
@@ -631,6 +636,10 @@ fn packets(from: Vec<EncodedPacket>) -> Vec<HardwarePacket> {
 }
 
 impl HardwareJob for Job<'_> {
+    fn encoder_probe(&self) -> Option<EncoderProbe> {
+        self.probe
+    }
+
     fn description(&self) -> String {
         match self.opened.nvenc_observation() {
             Some(observation) => format!("{}, {observation}, quality unverified", self.description),

@@ -882,6 +882,7 @@ impl<'a> Cx<'a> {
             reused_frames,
             group_repeats,
             packet_replay,
+            movie: None,
             encoder: if let Some(method) = self.passed_through.get() {
                 format!("{}, intermediate passthrough ({method})", self.job.output.effective_prores_profile().label())
             } else {

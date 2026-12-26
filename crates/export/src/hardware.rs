@@ -205,6 +205,11 @@ pub trait HardwareVideo: Send + Sync {
 
 /// An encode job. Dropping it before [`HardwareJob::finish`] ends it at once.
 pub trait HardwareJob: Send {
+    /// Only evidence checked against this open. Advertising an API is insufficient.
+    fn encoder_probe(&self) -> Option<crate::render_queue::EncoderProbe> {
+        None
+    }
+
     /// For the render log, e.g. "VA-API (Intel Iris Xe Graphics), helper 0.1.0".
     fn description(&self) -> String;
     /// Whether the encoder itself says that this job runs on video hardware.
@@ -369,6 +374,8 @@ fn request(cx: &Cx, w: u32, h: u32, rate: FrameRate, codes: Codes) -> std::resul
 /// after a validated drain. Neither measures copies or driver bandwidth.
 #[derive(Default)]
 pub(crate) struct InputTraffic {
+    pub(crate) probe: Option<crate::render_queue::EncoderProbe>,
+    pub(crate) pending: AtomicU64,
     planar: AtomicU64,
     surface: AtomicU64,
     mapped: AtomicU64,
@@ -533,7 +540,7 @@ impl<'a> Hardware<'a> {
         Ok(Hardware {
             previous: (job.accepts_surface() && job.uses_hardware_api() && std::env::var("EFFECTCRAFT_RETAIN_SURFACE").is_ok_and(|v| v == "1")).then(Weak::new),
             planar: (r.bit_depth == 8 && !job.accepts_surface() && job.retains_planar_pair()).then(planar::Pair::default),
-            traffic: Arc::new(InputTraffic::new(r, job.accepts_surface(), render)),
+            traffic: Arc::new(InputTraffic { probe: job.encoder_probe(), ..InputTraffic::new(r, job.accepts_surface(), render) }),
             job,
             bit_depth: r.bit_depth,
             width: r.width,
@@ -576,6 +583,9 @@ impl Hardware<'_> {
             for (i, packet) in packets.iter().enumerate() {
                 let keep_prior = self.samples.reorder > 0 && (!first || i != 0);
                 self.headers.parse(&packet.data, &mut self.readback, self.cqp, keep_prior).map_err(|why| format!("invalid video slice header: {why}"))?;
+            }
+            if self.traffic.probe.is_some() {
+                self.traffic.pending.store(self.samples.submitted.saturating_sub(self.samples.taken as u64), Ordering::Relaxed);
             }
             if last {
                 self.samples.complete()?;

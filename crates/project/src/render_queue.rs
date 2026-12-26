@@ -1674,6 +1674,72 @@ pub enum ReplayMiss {
     GroupUnavailable,
 }
 
+/// Top-level composition features used to size a movie's observation window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MovieContent {
+    Graphics,
+    Text,
+    Footage,
+    Composite,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EncoderChoice {
+    BuiltInDefault,
+    BuiltInFormat,
+    OpenDeclined,
+    DeclinedBeforeDispatch,
+    ExternalAccepted,
+    LiveProbeAccepted,
+    PreparedSettingsAccepted,
+    CachedVideo,
+    IntermediateCopy,
+}
+
+impl EncoderChoice {
+    pub fn explanation(self) -> &'static str {
+        match self {
+            Self::BuiltInDefault => "no external encoder was requested",
+            Self::BuiltInFormat => "this format uses the built-in writer",
+            Self::OpenDeclined => "the external request was declined at open, so the built-in encoder ran",
+            Self::DeclinedBeforeDispatch => "the helper confirmed no input was sent, allowing a built-in retry",
+            Self::ExternalAccepted => "the configured provider accepted the request and its codec configuration passed validation",
+            Self::LiveProbeAccepted => "the selected API passed the requested live packet probe and codec configuration checks",
+            Self::PreparedSettingsAccepted => "the helper confirmed the requested profile and prepared rate settings",
+            Self::CachedVideo => "the complete video was available from an earlier export",
+            Self::IntermediateCopy => "a matching intermediate supplied the video samples",
+        }
+    }
+}
+
+/// Evidence from a validated helper request. Does not attest physical execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncoderProbe {
+    /// Absent for a prepared settings probe without a checked packet count.
+    pub checked_packets: Option<u32>,
+    pub delay_bound_frames: u32,
+}
+
+/// Frozen before the final frame. All durations use the exporter's active clock.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WallForecast {
+    pub frames_done: u64,
+    pub elapsed_seconds: f64,
+    pub seconds_per_frame: f64,
+    pub pending_frames: Option<u64>,
+    pub predicted_wall_seconds: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MovieReceipt {
+    pub content: MovieContent,
+    pub choice: EncoderChoice,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe: Option<EncoderProbe>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forecast: Option<WallForecast>,
+}
+
 /// Where one export's time went, and what it ran on (the render log's summary line, #3713).
 /// The stages overlap (the encoder works on one batch while the next renders), so the
 /// `*_seconds` are each stage's busy time and not a sum; none of them is more than `wall_seconds`.
@@ -1716,6 +1782,8 @@ pub struct RenderTiming {
     pub group_repeats: Option<GroupRepeats>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub packet_replay: Option<PacketReplay>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub movie: Option<Box<MovieReceipt>>,
     /// The encoder: name, software or hardware, codec settings.
     pub encoder: String,
 }
@@ -1724,7 +1792,14 @@ impl RenderTiming {
     /// The one-line summary for the render log.
     pub fn summary(&self) -> String {
         let head = format!("export took {:.2} s for {} frames ({:.2} frames/s)", self.wall_seconds, self.frames, self.frames_per_second);
-        self.line(&head)
+        let mut line = self.line(&head);
+        if let Some(movie) = &self.movie {
+            line.push_str(&format!(". Selected because {}", movie.choice.explanation()));
+            if let Some(f) = movie.forecast {
+                line.push_str(&format!(". Estimated {:.2} s total at frame {} ({:?})", f.predicted_wall_seconds, f.frames_done, movie.content));
+            }
+        }
+        line
     }
 
     /// The summary of a job that was stopped or failed `how` (the frames done are not counted).
