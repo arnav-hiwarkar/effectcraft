@@ -64,6 +64,15 @@ impl Opened {
         if self.reorder != 0 || self.live_packets(api, p) != Some(3) || bridge.requested_intel.is_some() || bridge.requested_mode.as_deref() != Some(mode) {
             return false;
         }
+        // Older direct trials predate probe_inputs. A cloned session
+        // must report one pipe input and still pass the full live probe.
+        if mode.starts_with("clone-") {
+            if bridge.probe_inputs != Some(1) {
+                return false;
+            }
+        } else if bridge.probe_inputs.is_some_and(|count| count != bridge.probe_frames) {
+            return false;
+        }
         match qp {
             Some(qp) => mode.ends_with("-cqp") && p.codec == Codec::Hevc && p.bitrate_kbps == 0 && bridge.matches_cqp(api, &p.profile, depth, qp),
             None => mode.ends_with("-vbr") && bridge.confirmed_request(api, &p.profile, depth, p.bitrate_kbps) == Some("VBR"),

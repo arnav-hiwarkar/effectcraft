@@ -212,6 +212,16 @@ impl Install {
         self.forced_probe() + 1 + DELAY
     }
 
+    // Only the first, all-black picture can be expanded. All movie
+    // writes still correspond to exactly one packet each.
+    fn probe_copies(&self) -> u64 {
+        if self.modes.clone_probe() { self.preroll() - 1 } else { 0 }
+    }
+
+    pub fn probe_inputs(&self) -> u64 {
+        self.preroll() - self.probe_copies()
+    }
+
     fn command(&self, p: &Open, trial: Trial) -> Result<Command> {
         // Keep this exact descriptor open across spawn. No shell, search,
         // inherited loader settings, plugins, user arguments or file output.
@@ -253,7 +263,15 @@ impl Install {
         c.args(["-noauto_conversion_filters", "-probesize", "32", "-analyzeduration", "1", "-f", "rawvideo", "-pixel_format", pixels]);
         c.args(["-video_size", &format!("{}x{}", p.width, p.height), "-framerate", &format!("{}/{}", p.rate[0], p.rate[1])]);
         c.args(["-i", "pipe:0", "-map", "0:v:0", "-fps_mode", "passthrough"]);
-        if self.api == "mf" {
+        if self.modes.clone_probe() {
+            // Expand the exact black input before QSV upload, with no
+            // colour conversion or time-base rounding in the helper.
+            let mut filter = format!("tpad=start={}:start_mode=clone:stop_mode=clone", self.probe_copies());
+            if upload {
+                filter.push_str(",hwupload=extra_hw_frames=16");
+            }
+            c.arg("-vf").arg(filter);
+        } else if self.api == "mf" {
             c.args(["-vf", "hwupload,format=d3d11"]);
         } else if let Some(queue) = p.vaapi_queue {
             c.args(["-vf", &format!("hwupload=extra_hw_frames={}", queue.extra)]);
@@ -344,9 +362,12 @@ impl Encoder {
         let (send, output) = mpsc::sync_channel(install.preroll().max(outstanding) as usize);
         let started = Arc::new(AtomicU64::new(0));
         let writes = started.clone();
+        // No credit before the first write. The clone filter may return
+        // its whole prefix before write_all returns, never a movie frame.
+        let mut copies = install.probe_copies();
         thread::Builder::new().spawn(move || {
             for frame in frames {
-                writes.fetch_add(1, Ordering::Release);
+                writes.fetch_add(1 + std::mem::take(&mut copies), Ordering::Release);
                 if let Err(e) = stdin.write_all(&frame) {
                     let _ = ack.send(Err(e));
                     return;
