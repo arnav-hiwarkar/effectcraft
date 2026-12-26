@@ -26,16 +26,20 @@ wait for a callback or resize live work on a budget cut. Extra work must
 acquire its own capacity before allocation and retain the permit until the
 last consumer retires. Fall back immediately when it cannot do so.
 
-With `EFFECTCRAFT_STAGE_CREDITS=1`, try smaller batches down to one.
-If even that fails, report the refusal and keep the legacy one-frame
-progress exception, charged to the existing shared estimate. Without the
-flag and on WASM use ordinary admission. Keep the group clock, tail,
-replay boundaries, errors and cancellation with the existing callers.
+Native exports with `EFFECTCRAFT_STAGE_CREDITS=1` and all guarded Linux
+exports try smaller batches down to one. WASM keeps ordinary admission.
+The original group clock, tail and replay boundaries survive a smaller
+batch. A window can still run one frame at a time if the vector fails.
+While that exception lives, subtract its estimated bytes from the shared
+and individual stage limits. For example, zero mux credits can force a
+borrowed WebM packet and still leave room for a buffered writer. If the
+estimate overflows, exceeds the window ceiling or cannot be recorded
+immediately, refuse new credits until that exception retires. Existing
+owners keep their grants through drain and cancellation.
 
 ## Native integration
 
-The lead supplies the native `pub mod credits` declaration. Automatic
-admission and explicit `credits::try_acquire(stage, bytes)` or
+Automatic admission and explicit `credits::try_acquire(stage, bytes)` or
 `credits::try_acquire_set(&[(stage, bytes), ...])` share one process pool.
 The flag controls automatic admission only. Explicit requests always
 enforce the pool even when the automatic path is off. Reserve **additional**
@@ -48,7 +52,17 @@ share all available bytes. `Permit::shrink_to` returns storage already freed.
 `receipt()` counts attempts across jobs. Its `limit` is the configured
 pool ceiling. Stage minima sample remaining room on successful grants.
 Refusal counts include attempts at larger batches before a smaller grant.
-Contention and whole-window fallback have separate counters.
+Contention and whole-window fallback have separate counters. The current
+`unfunded` count includes all progress exceptions. Only priced exceptions
+contribute to `fallback_bytes`. Both should return to zero at idle.
+
+When automatic metering is active, a process resource request with a byte
+estimate also needs encode credits. Denial returns provisional worker and
+session slots immediately. The separate `EFFECTCRAFT_PROCESS_RESOURCES=1`
+switch still controls automatic movie worker and helper admission.
+Shared frame reuse reservations take retain credits once per owner, so
+sharing a seed or replacing a slot keeps the charge until the last reference
+drops. Cache accounting and existing per-feature caps still apply.
 
 The window splits the float estimate between source and composition,
 prices conversion, encoder input and pending output at four channels
@@ -57,6 +71,17 @@ and packet for H.264, HEVC and AV1 in MP4. WebM reserves the whole group's
 packet estimate. Movies allow one write buffer, sequences one per frame.
 These are deliberately conservative estimates of ordinary buffers. The
 extra picture is only an allowance for delay. Provider queues may be deeper.
+
+## A pressure counterexample
+
+For an uncropped, progressive 3840 × 2160 HEVC Main 10 frame with no
+resize, the model prices two float surfaces at 32 bytes per pixel plus
+six eight-byte pictures for conversion, encoder input, pending output
+and writing, including delay. That is 663,552,000 bytes at batch size one,
+above the default 512 MiB. This is an estimate. Even a low observed RSS
+can coexist with a fallback, serial work and lost reuse. Compare pressure
+and unconstrained runs separately. A tenfold wall win from avoiding reclaim
+alone would require at least 90% of baseline time to be avoidable reclaim.
 
 ## Limits and later rejection criteria
 
@@ -76,4 +101,4 @@ Reject on deadlock, starvation, leaked or double-returned credits, drift
 in pictures, packets, audio or group timing, changed error handling, or
 over 2% dense-scene wall regression. Reject any memory-bound claim if
 attributable peak usage exceeds the credits or grows with timeline length
-at fixed limits. No builds, checks, tests or benchmarks run in this lane.
+at fixed limits.

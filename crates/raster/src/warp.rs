@@ -798,17 +798,44 @@ fn bytes_row(warp: &AffineRow<'_>, bytes: &Bytes, y: usize, left: usize, row: &m
 /// of them on all of `dst` in turn; but a row is finished before the next ones are begun, so `dst`
 /// goes through memory once instead of once for each warp.
 pub fn draw_warps<S: AsRef<Image> + Sync>(dst: &mut Image, warps: &[Warp<S>]) {
-    draw_bands(&mut dst.data, dst.width as usize, warps, |_| ());
+    draw_bands(&mut dst.data, dst.width as usize, (0, 0), warps, |_| ());
 }
 
 /// [`draw_warps`] on a canvas of bytes, `width` to a row, for warps that all draw them
 /// ([`Warp::draws_bytes`]). With `to`, the canvas becomes the bytes of the image it was.
 pub fn draw_warps_bytes<S: AsRef<Image> + Sync>(dst: &mut [[u8; 4]], width: u32, warps: &[Warp<S>], to: Option<Pack>) {
-    draw_bands(dst, width as usize, warps, |band| {
+    draw_bands(dst, width as usize, (0, 0), warps, |band| {
         if let Some(to) = to {
             to.convert(band);
         }
     });
+}
+
+/// Finish a deferred stack on transparent black directly into a crop. The
+/// sampling origin (warp.x) and dissolve coordinates stay in canvas space.
+/// Only the writable columns and the destination addresses change.
+pub fn draw_warps_region<S: AsRef<Image> + Sync>(mut warps: Vec<Warp<S>>, (x, y): (u32, u32), (width, height): (u32, u32)) -> Image {
+    let (left, top) = (x as usize, y as usize);
+    let right = left.saturating_add(width as usize);
+    let bytes = warps.iter().all(Warp::draws_bytes);
+    warps.retain_mut(|warp| {
+        warp.cols.start = warp.cols.start.max(left);
+        warp.cols.end = warp.cols.end.min(right);
+        !warp.cols.is_empty() && warp.y.start < top.saturating_add(height as usize) && top < warp.y.end
+    });
+    if warps.is_empty() {
+        return Image::new(width, height);
+    }
+    if bytes {
+        let mut px = vec![[0; 4]; width as usize * height as usize];
+        draw_bands(&mut px, width as usize, (left, top), &warps, |_| ());
+        let data = px.into_par_iter().with_min_len(4096).map(crate::expand_u8).collect();
+        Image { width, height, data }
+    } else {
+        let mut out = Image::new(width, height);
+        draw_bands(&mut out.data, width as usize, (left, top), &warps, |_| ());
+        out
+    }
 }
 
 /// Draw only the columns that can change in this pair of rows. All warps
@@ -857,14 +884,14 @@ pub fn draw_byte_span_over<S: AsRef<Image>>(warps: &[Warp<S>], y: usize, left: u
     }
 }
 
-fn draw_bands<D: Dot, S: AsRef<Image> + Sync>(dst: &mut [D], width: usize, warps: &[Warp<S>], done: impl Fn(&mut [D]) + Sync) {
+fn draw_bands<D: Dot, S: AsRef<Image> + Sync>(dst: &mut [D], width: usize, (left, y): (usize, usize), warps: &[Warp<S>], done: impl Fn(&mut [D]) + Sync) {
     if width == 0 {
         return;
     }
     dst.par_chunks_mut(width * BAND).enumerate().for_each(|(i, band)| {
-        let top = i * BAND;
+        let top = y + i * BAND;
         for warp in warps.iter().filter(|warp| warp.y.start < top + BAND && top < warp.y.end) {
-            warp.band(top, 0, band, width);
+            warp.band(top, left, band, width);
         }
         done(band);
     });
@@ -1261,6 +1288,8 @@ mod tests {
         draw_warps(&mut got, &later);
         let bits = |img: &Image| img.data.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>();
         assert!(bits(&got) == bits(&want));
+        let part = draw_warps_region(later, (13, 7), (89, 57));
+        assert_eq!(bits(&part), bits(&want.crop(13, 7, 89, 57)));
         // What can't wait says so.
         let stencil = WarpOpts { mode: BlendMode::StencilAlpha, ..Default::default() };
         assert!(matches!(Warp::plan((160, 110), Borrowed(&thin), Known { bytes: || None, clear: || None }, &turned, &stencil, None), Planned::Now(_)));
@@ -1325,6 +1354,8 @@ mod tests {
             draw_warps_bytes(&mut packed, 160, &later, Some(to));
             assert!(packed.as_flattened() == want.packed(to));
         }
+        let part = draw_warps_region(later, (43, 19), (117, 91));
+        assert_eq!(part, want.crop(43, 19, 117, 91));
     }
 
     #[test]
