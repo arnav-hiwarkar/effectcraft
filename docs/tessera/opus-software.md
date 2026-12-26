@@ -50,6 +50,36 @@ picture positions at the requested period. Kvazaar's live parameter sets must ma
 before the host removes them from MP4 samples. The [offline BD-rate gate](software-bd.md) compares
 these two providers with their same-build baselines using the stricter software trial budget.
 
+## Screen content tuning
+
+Experimental, Linux only, unmeasured. Replace HEX with the trusted
+program's SHA-256. Select a single fixed recipe for a controlled export.
+
+    --video-helper aom-av1-rt8-screen@sha256:HEX=/usr/bin/aomenc
+    --video-helper aom-av1-rt10-screen@sha256:HEX=/usr/bin/aomenc
+    --video-helper aom-av1-good6-screen@sha256:HEX=/usr/bin/aomenc
+    --video-helper aom-av1-rt10-auto@sha256:HEX=/usr/bin/aomenc
+
+The three fixed screen variants add `--tune-content=screen`,
+`--enable-palette=1` and `--enable-intrabc=1` to the corresponding
+realtime 8, realtime 10 and good 6 recipes. The
+[aomenc manual](https://manpages.debian.org/trixie/aom-tools/aomenc.1.en.html)
+already lists both tools as enabled by default. The content hint is the
+intended change. Actual use depends on the installed build, speed and
+picture. The log records requests. Output bytes may change.
+
+The automatic variant keeps realtime 10. It uses the screen recipe for
+a requested composition span containing only simple text, solids and
+flat shapes. Motion of those graphics is allowed. Overlapping footage,
+nested compositions, gradient paint, effects, masks, motion blur,
+proxy use and uncertain or oversized graphs keep the default tune.
+Selection happens once per export before trial and stays fixed through
+drain. Split a mixed timeline into separate exports to tune each span.
+Opening the helper without a composition uses the default tune.
+This is a prediction from layer structure. It cannot certify the palette
+of rendered pixels or guarantee a speedup. See the
+[matched-speed comparison](software-bd.md#screen-content-experiment).
+
 ## Repeating one keyframe group with libaom
 
 The experimental Linux route below targets exact loops or long holds.

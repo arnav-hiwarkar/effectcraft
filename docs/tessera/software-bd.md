@@ -101,6 +101,43 @@ only the first six fields, with the selected helper in field five and
 `declined` in field six. Every case needs its own digest. A positive case
 must keep its digest across both encoders and all rate points.
 
+### Screen-content experiment
+
+Use each [screen recipe](opus-software.md#screen-content-tuning) in a
+separate ordinary promotion run against Craft AV1. To isolate the tune,
+also run the same-speed comparison below on the same build. Pin the same
+binary, libraries and thread budget. Record each automatic decision in
+the manifest and use the automatic recipe ID even on default-tuned
+scenes. A fallback to another helper invalidates the row.
+
+```text
+software-bd --screen-control aom-av1-rt8-screen HEAD MANIFEST_SHA256 < screen8.tsv
+software-bd --screen-control aom-av1-rt10-screen HEAD MANIFEST_SHA256 < screen10.tsv
+software-bd --screen-control aom-av1-good6-screen HEAD MANIFEST_SHA256 < screen6.tsv
+software-bd --screen-control aom-av1-rt10-auto HEAD MANIFEST_SHA256 < auto10.tsv
+```
+
+The control is respectively `aom-av1`, `aom-av1-rt10`, `aom-av1-good6`
+and `aom-av1-rt10`. Use the quality-only input and tools below, appending
+five positive whole-export times in microseconds to every positive row.
+Keep the same six-field refusals. Exclude offline decoding and scoring
+from the cold times. Confirm that the measured output represents all
+five repeated runs.
+
+```text
+head  manifest_sha256  scene  case_sha256  route  verified  kbps  video_bytes  width  height  frames  reference.i420  decoded.i420  us1  us2  us3  us4  us5
+```
+
+Integrate median time and bytes at equal quality for each of five
+metrics with all AV1 pairing and overlap rules. For each of `title`
+and `cards`, look for at least 1.3× speed or 10% fewer bytes at matched
+VMAF. If neither scene reaches either threshold on a complete corpus,
+kill the hypothesis. A slower and larger result on any metric also
+kills it. Both graphics scenes must qualify with no positive BD-rate
+or slowdown anywhere to emit `CONTROL` (exit 0). Otherwise hold.
+This comparison cannot promote an encoder. Inspect saturated colour
+edges and glyphs independently and run the ordinary Craft AV1 gate.
+
 ### Loop experiment
 
 For `aom-av1-rt10-loop`, use the shortest admitted two-group job for

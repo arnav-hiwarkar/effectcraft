@@ -327,3 +327,143 @@ fn screen_loop_rebuilds_the_changed_group_from_its_first_picture() {
     assert_eq!(actual, expected);
     assert_eq!(job.replayed_groups(), Some(1));
 }
+
+#[test]
+fn sparse_seed_proves_every_byte_and_restores_after_a_failed_prefix_submit() {
+    // Neither luma nor chroma ends on a block boundary. Exercise both
+    // sides of a patch, a long uncovered gap and the last partial block.
+    let pixels = 66 * 66;
+    let mut original = [vec![42; pixels], vec![100; pixels / 4], vec![181; pixels / 4]];
+    let mut input = original.clone();
+    for plane in &mut input {
+        plane[128] ^= 1;
+        plane[255] ^= 2;
+        *plane.last_mut().unwrap() ^= 4;
+    }
+    let mut store = pictures::Pictures::default();
+    let mut left = pixels * 3; // room for two uncompressed pictures
+    assert!(store.remember(original.each_ref().map(Vec::as_slice), &mut left));
+    assert!(store.remember(input.each_ref().map(Vec::as_slice), &mut left));
+    assert!(left > 0);
+    let spare = left;
+    assert!(store.remember(input.each_ref().map(Vec::as_slice), &mut left));
+    assert_eq!(left, spare);
+    for p in 0..3 {
+        for byte in 0..input[p].len() {
+            input[p][byte] ^= 128;
+            assert!(!store.matches(1, input.each_ref().map(Vec::as_slice)), "plane {p}, byte {byte}");
+            input[p][byte] ^= 128;
+        }
+    }
+    assert!(store.with_frame(1, |_| Err(ExportError::Cancelled)).is_err());
+    for (i, expected) in [(2, &input), (0, &original), (1, &input)] {
+        assert!(store.matches(i, expected.each_ref().map(Vec::as_slice)));
+        store
+            .with_frame(i, |frame| {
+                assert_eq!([&frame.y, &frame.u, &frame.v], expected.each_ref());
+                Ok(())
+            })
+            .unwrap();
+    }
+    // A dense luma replacement and one new sparse chroma block exceed
+    // the remaining budget. A rejected append must leave no stored entry.
+    original[0].fill(111);
+    original[1][1] ^= 1;
+    left = pixels;
+    assert!(!store.remember(original.each_ref().map(Vec::as_slice), &mut left));
+    assert_eq!(left, pixels);
+    assert!(!store.matches(3, original.each_ref().map(Vec::as_slice)));
+}
+
+#[test]
+fn sparse_motion_replays_under_two_picture_budget_then_rebuilds_the_exact_changed_group() {
+    let r = request(9);
+    let mut job = replay(r, Some(3));
+    let pixels = 64 * 64;
+    job.seed.as_mut().unwrap().raw_left = 2 * (pixels + pixels / 2);
+    let mut packets = Vec::new();
+    let mut expected = Vec::new();
+    let mut reference = encoder(r);
+    for index in 0..9 {
+        let step = index % 3;
+        if step == 0 {
+            reference = encoder(r);
+        }
+        let mut y = vec![80; pixels];
+        let mut u = vec![110; pixels / 4];
+        let mut v = vec![150; pixels / 4];
+        for row in 3..7 {
+            y[row * 64 + 4 * step..][..4].fill(190);
+        }
+        u[step * 130] = 60;
+        v[step * 130] = 200;
+        if index == 8 {
+            *v.last_mut().unwrap() ^= 1;
+        }
+        expected.push(frame(&y, &u, &v, &mut reference).data);
+        job.submit(&y, &u, &v).unwrap();
+        let ready = job.take_packets().unwrap();
+        if matches!(index, 3 | 4 | 6 | 7) {
+            assert!(ready.is_empty());
+        }
+        packets.extend(ready);
+    }
+    packets.extend(job.finish().unwrap());
+    assert_eq!(job.repeated, r.keyint);
+    assert_eq!(packets.len(), expected.len());
+    for (i, (packet, bytes)) in packets.iter().zip(expected).enumerate() {
+        let at = i as i64 * i64::from(r.fps_den);
+        assert_eq!((packet.pts, packet.dts), (at, at));
+        assert_eq!(packet.data, bytes, "first differing picture {i}");
+    }
+}
+
+#[test]
+fn retained_input_needs_both_the_exact_generation_and_the_right_seed_phase() {
+    let r = request(7);
+    let mut job = replay(r, Some(1));
+    let (a, b, u, v) = ([77; 4096], [160; 4096], [100; 1024], [150; 1024]);
+    // The seed is A A B. A pair match with B at ordinal 4 must not
+    // authorize replay of A, even though B is itself in the seed.
+    for y in [&a, &a, &b] {
+        job.submit(y, &u, &v).unwrap();
+        let _ = job.take_packets().unwrap();
+    }
+    assert!(!job.repeat_planar(0).unwrap());
+    assert!(job.repeat_planar(1).unwrap());
+    assert!(job.take_packets().unwrap().is_empty());
+    assert!(!job.repeat_planar(2).unwrap());
+    job.submit(&a, &u, &v).unwrap();
+    assert!(job.take_packets().unwrap().is_empty());
+    job.submit(&b, &u, &v).unwrap();
+    assert_eq!(job.take_packets().unwrap().len(), r.keyint as usize);
+    // The next phase and previous generation both contain A, but the
+    // movie has less than a full group remaining.
+    assert!(!job.repeat_planar(4).unwrap());
+    job.submit(&a, &u, &v).unwrap();
+    assert_eq!(job.take_packets().unwrap().len() + job.finish().unwrap().len(), 1);
+}
+
+#[test]
+fn retained_holds_release_only_complete_groups_and_renumber_their_packets() {
+    let r = request(9);
+    let mut job = replay(r, None);
+    let (y, u, v) = ([88; 4096], [101; 1024], [131; 1024]);
+    for _ in 0..r.keyint {
+        job.submit(&y, &u, &v).unwrap();
+        let _ = job.take_packets().unwrap();
+    }
+    for i in r.keyint..r.frames {
+        assert!(job.repeat_planar(u64::from(i - 2)).unwrap());
+        let packets = job.take_packets().unwrap();
+        if (i + 1).is_multiple_of(r.keyint) {
+            assert_eq!(packets.len(), r.keyint as usize);
+            assert!(packets[0].key);
+            assert_eq!(packets.last().unwrap().pts, i64::from(i) * i64::from(r.fps_den));
+        } else {
+            assert!(packets.is_empty());
+        }
+    }
+    assert!(job.finish().unwrap().is_empty());
+    assert_eq!(job.repeated, r.frames - r.keyint);
+}

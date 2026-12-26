@@ -17,6 +17,10 @@ struct Peak {
 }
 
 impl Budget {
+    pub(super) fn packet_limit(&self) -> Option<u64> {
+        self.peak.as_ref().map(|peak| u64::from(peak.limit))
+    }
+
     // Point checks the rational timebase and peak units before construction.
     pub(super) fn new(point: &Point) -> Self {
         let [num, den] = point.rate;
@@ -105,6 +109,21 @@ mod tests {
     fn deliver(trial: &mut Trial, index: Option<u64>, dts: i64, len: u64) -> Result<(), Rejection> {
         let packets = vec![Packet { offset: 0, len, pts: dts, dts, key: dts == 0 }];
         trial.observe(&Verdict::Packets { job: 1, frame: index, slot: index.map(|_| 0), packets }, "")
+    }
+
+    #[test]
+    fn only_an_enforced_scalar_peak_bounds_the_exchange_packet() {
+        let mut point = scalar([3, 1], 2, 1000);
+        let mut trial = Trial::new(&point);
+        let limit = trial.packet_limit().unwrap();
+        assert!(matches!(deliver(&mut trial, Some(0), 0, limit + 1), Err(Rejection::Budget(_))));
+        point.max_kbps = None;
+        assert!(Trial::new(&point).packet_limit().is_none());
+        point.vt_quality_permille = None;
+        point.bitrate_kbps = point.fallback_kbps;
+        point.max_kbps = Some(point.bitrate_kbps);
+        point.argument().unwrap();
+        assert!(Trial::new(&point).packet_limit().is_none());
     }
 
     #[test]

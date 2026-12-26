@@ -2,6 +2,7 @@
 //! byte-proven repeats, then at most one continuous fresh tail. Never join
 //! a predicted picture from one process to a prefix from another.
 
+mod pictures;
 mod screen;
 
 use effectcraft_export::resources::{self, Grant};
@@ -73,14 +74,38 @@ struct Seed {
 }
 
 enum Pictures {
-    Frames(Vec<Arc<I420>>),
+    Av1(pictures::Pictures),
     Screens(screen::Screens),
 }
 
+fn same(frame: &I420, y: &[u8], u: &[u8], v: &[u8]) -> bool {
+    frame.y == y && frame.u == u && frame.v == v
+}
+
 impl Pictures {
+    fn matches(&mut self, index: usize, [y, u, v]: [&[u8]; 3], owner: Option<&SharedI420>) -> bool {
+        match self {
+            Self::Screens(screens) => {
+                owner.is_some_and(|picture| screens.same_owner(index, picture)) || screens.visit(index, |frame| same(frame, y, u, v)) == Some(true)
+            }
+            Self::Av1(frames) => frames.matches(index, [y, u, v]),
+        }
+    }
+
+    fn same_entry(&self, previous: usize, index: usize) -> bool {
+        matches!(self, Self::Av1(frames) if frames.same_entry(previous, index))
+    }
+
     fn visit<T>(&mut self, index: usize, consume: impl FnOnce(&I420) -> T) -> Option<T> {
         match self {
-            Self::Frames(frames) => frames.get(index).map(|frame| consume(frame)),
+            Self::Av1(frames) => {
+                let mut result = None;
+                frames.with_frame(index, |frame| {
+                    result = Some(consume(frame));
+                    Ok(())
+                }).ok()?;
+                result
+            }
             Self::Screens(screens) => screens.visit(index, consume),
         }
     }
@@ -92,35 +117,16 @@ impl Seed {
         let pictures = if r.provider == Provider::KvazaarHevcScreen {
             Pictures::Screens(screen::Screens::default())
         } else {
-            Pictures::Frames(Vec::new())
+            Pictures::Av1(pictures::Pictures::default())
         };
         Self { pictures, packets: Vec::new(), raw_left: INPUT_BYTES, coded_left: target.min(PACKET_BYTES as u64) as usize }
     }
 
-    fn matches(&mut self, index: usize, [y, u, v]: [&[u8]; 3], owner: Option<&SharedI420>) -> bool {
-        if let (Pictures::Screens(screens), Some(owner)) = (&self.pictures, owner)
-            && screens.same_owner(index, owner)
-        {
-            return true;
+    fn remember(&mut self, planes: [&[u8]; 3], owner: Option<&SharedI420>) -> bool {
+        match &mut self.pictures {
+            Pictures::Screens(screens) => screens.remember(planes, owner, &mut self.raw_left),
+            Pictures::Av1(frames) => frames.remember(planes, &mut self.raw_left),
         }
-        self.pictures.visit(index, |frame| same(frame, y, u, v)) == Some(true)
-    }
-
-    fn remember(&mut self, [y, u, v]: [&[u8]; 3], owner: Option<&SharedI420>) -> bool {
-        let pictures = match &mut self.pictures {
-            Pictures::Screens(screens) => return screens.remember([y, u, v], owner, &mut self.raw_left),
-            Pictures::Frames(frames) => frames,
-        };
-        let picture = match pictures.last() {
-            Some(last) if same(last, y, u, v) => Arc::clone(last),
-            _ => {
-                let Some(left) = self.raw_left.checked_sub(y.len() + u.len() + v.len()) else { return false };
-                self.raw_left = left;
-                Arc::new(I420 { pts: 0, y: y.to_vec(), u: u.to_vec(), v: v.to_vec() })
-            }
-        };
-        pictures.push(picture);
-        true
     }
 
     fn capture(&mut self, packets: &[HardwarePacket], den: u32) -> bool {
@@ -135,10 +141,6 @@ impl Seed {
         }
         true
     }
-}
-
-fn same(frame: &I420, y: &[u8], u: &[u8], v: &[u8]) -> bool {
-    frame.y == y && frame.u == u && frame.v == v
 }
 
 struct Replay<'a> {
@@ -246,24 +248,31 @@ impl<'a> Replay<'a> {
         Ok(())
     }
 
+    fn matched(&mut self, proof: impl FnOnce(&mut Pictures, usize) -> bool) -> Result<bool> {
+        let period = self.request.keyint;
+        let index = self.submitted % period;
+        let start = self.submitted - index;
+        let Some(seed) = &mut self.seed else { return Ok(false) };
+        if self.request.frames - start < period || !proof(&mut seed.pictures, index as usize) {
+            return Ok(false);
+        }
+        if index + 1 == period {
+            let packets = seed.packets.clone();
+            self.append(start, packets)?;
+            self.repeated += period;
+        }
+        Ok(true)
+    }
+
     fn next(&mut self, planes: [&[u8]; 3], owner: Option<&SharedI420>) -> Result<()> {
         let period = self.request.keyint;
         if self.submitted < period {
             return self.record(planes, owner);
         }
-        let index = self.submitted % period;
-        let start = self.submitted - index;
-        if let Some(seed) = &mut self.seed
-            && self.request.frames - start >= period
-            && seed.matches(index as usize, planes, owner)
-        {
-            if index + 1 == period {
-                let packets = seed.packets.clone();
-                self.append(start, packets)?;
-                self.repeated += period;
-            }
+        if self.matched(|pictures, index| pictures.matches(index, planes, owner))? {
             return Ok(());
         }
+        let start = self.submitted - self.submitted % period;
         if self.tail_at.is_none() {
             self.start_tail(start)?;
         }
@@ -322,6 +331,32 @@ impl HardwareJob for Replay<'_> {
     fn submit_shared_i420(&mut self, picture: SharedI420) -> Result<()> {
         let planes = picture.planes().ok_or_else(|| ExportError::Encode("missing screen loop input".into()))?;
         self.submit_input(planes, Some(&picture))
+    }
+
+    fn retains_planar_pair(&self) -> bool {
+        self.request.provider != Provider::KvazaarHevcScreen
+    }
+
+    fn repeat_planar(&mut self, source: u64) -> Result<bool> {
+        self.check()?;
+        let period = self.request.keyint;
+        if !self.ready.is_empty()
+            || self.submitted < period
+            || self.submitted >= self.request.frames
+            || source.checked_add(2) != Some(u64::from(self.submitted))
+        {
+            return Ok(false);
+        }
+        // The caller proves immutable input identity with this generation.
+        // Every accepted input since the seed matched its own phase. Require
+        // that phase to have exactly the same stored bytes as today's phase.
+        // No packets leave until the last picture proves the complete group.
+        let previous = (source % u64::from(period)) as usize;
+        if !self.matched(|pictures, index| pictures.same_entry(previous, index))? {
+            return Ok(false);
+        }
+        self.submitted += 1;
+        Ok(true)
     }
 
     fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<()> {

@@ -12,8 +12,9 @@ hardware request. It is outside the combined export switch.
 This targets a first export that pauses on a title or card *within* a group,
 including a short final group. A renderer sharing an immutable packed
 picture can supply the same allocation repeatedly. For generated content,
-try `EFFECTCRAFT_TESSERA_HOLDS=1` in **both** arms. A new allocation on each
-frame misses even when the pixels happen to match.
+try `EFFECTCRAFT_TESSERA_HOLDS=1` in **both** arms. For uncached 8-bit Main,
+a fresh allocation can also qualify when all three packed planes match the
+previous submission's widened input exactly.
 
 1. A repeated allocation on consecutive lane submissions earns a probe.
    A weak handle keeps the allocation identity unique without retaining
@@ -26,7 +27,7 @@ frame misses even when the pixels happen to match.
    contexts for each picture. It has only one short-term reference at
    relative picture order −1 and no temporal motion vector prediction.
    At this fixed point the same P slice data produces the same reference.
-   Reuse ends on a changed allocation, a lane gap or a key boundary.
+   Reuse ends when input equality cannot be proven, at a lane gap or at a key boundary.
 4. Each output gets its own timed sample. Update the eight picture order
    bits in the one length-prefixed TRAIL_R unit. The surrounding bits
    make both affected bytes nonzero for every admitted count. No escape
