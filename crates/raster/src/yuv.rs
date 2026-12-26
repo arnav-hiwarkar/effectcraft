@@ -246,12 +246,60 @@ impl Yuv420 {
         }
     }
 
+    /// Like [`Self::over`], but keep just two short runs of RGBA8 on the stack.
+    /// Only for complete 2×2 cells and the difference-averaging matrices.
+    /// Even Ten here goes through byte RGB. Deep Main10 has its own float path.
+    pub fn over_pairs(self, img: &crate::Image, bg: [f32; 3]) -> Option<Frame420> {
+        let (w, h) = (img.width as usize, img.height as usize);
+        if img.is_empty() || !w.is_multiple_of(2) || !h.is_multiple_of(2) || w.checked_mul(h)? != img.data.len() {
+            return None;
+        }
+        match self.codes {
+            Codes420::Eight => Some(Frame420::Bits8(over_pairs(img, bg, self.dither, |x| crate::whole(x + 0.5) as u8))),
+            Codes420::Ten => Some(Frame420::Bits10(over_pairs(img, bg, self.dither, |x| crate::whole(4.0 * x + 0.5) as u16))),
+            Codes420::EightMean => None,
+        }
+    }
+
     /// The planes of `img` over `bg` (opaque): [`crate::Image::to_rgba8_over`] or
     /// [`crate::Image::to_rgba8_over_dithered`], then [`Yuv420::convert`].
     pub fn over(self, img: &crate::Image, bg: [f32; 3]) -> Frame420 {
         let rgba = if self.dither { img.to_rgba8_over_dithered(bg) } else { img.to_rgba8_over(bg) };
         self.convert(&rgba, img.width as usize, img.height as usize)
     }
+}
+
+fn over_pairs<T: Default + Copy + Send>(img: &crate::Image, bg: [f32; 3], dither: bool, quantize: impl Fn(f32) -> T + Sync) -> Planes<T> {
+    const RUN: usize = 8 * BLOCK;
+    let w = img.width as usize;
+    let n = img.data.len();
+    let mut p = Planes { y: vec![T::default(); n], u: vec![T::default(); n / 4], v: vec![T::default(); n / 4] };
+    let dst = p.y.par_chunks_mut(2 * w).zip(p.u.par_chunks_mut(w / 2)).zip(p.v.par_chunks_mut(w / 2));
+    dst.zip(img.data.par_chunks(2 * w)).enumerate().for_each(|(cy, (((ys, us), vs), pair))| {
+        let mut bytes = [0; 8 * RUN];
+        for x in (0..w).step_by(RUN) {
+            let len = RUN.min(w - x);
+            let rgba = &mut bytes[..8 * len];
+            for (dy, dst) in rgba.chunks_exact_mut(4 * len).enumerate() {
+                let start = dy * w + x;
+                let src = &pair[start..start + len];
+                if dither {
+                    for (i, (pixel, out)) in src.iter().zip(dst.as_chunks_mut::<4>().0).enumerate() {
+                        let k = 1.0 - pixel[3].clamp(0.0, 1.0);
+                        for c in 0..3 {
+                            out[c] = crate::dither_u8(pixel[c] + bg[c] * k, (x + i) as u32, (2 * cy + dy) as u32);
+                        }
+                        out[3] = 255;
+                    }
+                } else {
+                    crate::Pack::Over(bg).write(src, dst);
+                }
+            }
+            let end = (x + len) / 2;
+            row_pair(rgba, &mut ys[x..], w, &mut us[x / 2..end], &mut vs[x / 2..end], &quantize);
+        }
+    });
+    p
 }
 
 /// BT.709 limited-range 8-bit 4:2:0 from RGBA8 with the chroma of each cell's mean colour: the
