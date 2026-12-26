@@ -2961,7 +2961,7 @@ mod tests {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
         // As Auto settles its cap.
         let settle = |cap| *cx.cpu_frames.lock().unwrap() = Some(cap);
-        let gops = || pool.install(|| crate::gop::Gops::new(&cx, 4, 16, 16, 16, || Ok(()))).unwrap();
+        let gops = || pool.install(|| crate::gop::Gops::new(&cx, 4, 16, 16, 0..16, || Ok(()))).unwrap();
 
         // Settled after the four lanes were made.
         let mut late = gops();
