@@ -27,7 +27,7 @@ use effectcraft_time::Tick;
 
 use crate::{Job, plan::ExportPlan};
 
-const MAX_FRAMES: u64 = 64;
+pub(crate) const MAX_FRAMES: u64 = 64;
 pub(crate) const MAX_LAYERS: usize = 16;
 const MAX_EFFECTS: usize = 8;
 const MAX_KEYS: usize = 256;
