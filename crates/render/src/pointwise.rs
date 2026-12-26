@@ -7,6 +7,49 @@ use crate::color::Pipe;
 use crate::layers::Colours;
 use crate::{Buf, FxStep, Image};
 
+/// Additional CPU-only runs after evaluating this frame's parameters. Never
+/// use these predicates for damage: other frames may read neighbours, masks,
+/// files or the host. A rejected step keeps its live host and original geometry.
+pub(crate) fn conditional(id: &str, has_masks: bool) -> Option<fn(&crate::Params) -> bool> {
+    let check: fn(&crate::Params) -> bool = match id {
+        "ec.blur.gaussian" => |p| p.f("blurriness") == 0.0,
+        "ec.blur.fastbox" => |p| p.f("radius") == 0.0,
+        "ec.blur.directional" => |p| p.f("length") == 0.0,
+        "ec.generate.fill" if !has_masks => |_| true,
+        "ec.generate.fill" => |p| !p.b("allMasks") && p.f("fillMask") < 1.0,
+        "ec.channel.setchannels" => |p| ["sourceLayer1", "sourceLayer2", "sourceLayer3", "sourceLayer4"].iter().all(|k| own(p, k)),
+        "ec.channel.combiner" => |p| !p.b("useSecondLayer") || own(p, "sourceLayer"),
+        "ec.channel.setmatte" => |p| own(p, "takeMatteFromLayer"),
+        "ec.channel.blend" => |p| own(p, "blendWithLayer"),
+        "ec.channel.calculations" => |p| own(p, "secondLayer"),
+        "ec.channel.compoundarithmetic" => |p| own(p, "secondSource"),
+        "ec.color.colorama" => |p| own(p, "inputPhase/addPhase") && own(p, "masking/maskLayer"),
+        "ec.key.luma" | "ec.key.colorkey" => |p| p.f("edgeThin") == 0.0 && p.f("edgeFeather") == 0.0,
+        "ec.key.screen" => |p| ["screenPreblur", "screenShrinkGrow", "screenSoftness"].iter().all(|k| p.f(k) == 0.0),
+        "ec.key.colordifference" => |p| p.e("view") != 8, // four-up view
+        "ec.key.advancedspill" => |p| p.e("method") == 1, // manual key colour
+        "ec.color.lumetri" => |p| {
+            p.e("basicCorrection/inputLut") != 1
+                && p.e("creative/look") != 1
+                && [
+                    "vignette/vignetteAmount",
+                    "creative/adjustments/sharpen",
+                    "hslSecondary/correction/sharpen",
+                    "hslSecondary/refine/denoise",
+                    "hslSecondary/refine/blur",
+                ]
+                .iter()
+                .all(|k| p.f(k) == 0.0)
+        },
+        _ => return None,
+    };
+    Some(check)
+}
+
+fn own(p: &crate::Params, name: &str) -> bool {
+    p.get(name).and_then(effectcraft_keyframe::Value::as_layer).is_none()
+}
+
 /// Output alpha depends on input alpha alone. Each output colour channel depends
 /// only on its own input and alpha. This survives premultiplication, clamping
 /// to rounded alpha, and composition of any number of these operations.
@@ -18,7 +61,12 @@ pub(crate) fn independent_channels(id: &str, channel: impl FnOnce() -> u32) -> b
     match id {
         "ec.channel.invert" => matches!(channel(), 0..=3 | effectcraft_effects::INVERT_ALPHA),
         "ec.stylize.ccthreshold" => matches!(channel(), 1 | 3),
-        "ec.channel.arithmetic"
+        // Only admitted after the instance checks above.
+        "ec.generate.fill"
+        | "ec.blur.gaussian"
+        | "ec.blur.fastbox"
+        | "ec.blur.directional"
+        | "ec.channel.arithmetic"
         | "ec.channel.removecolormatting"
         | "ec.color.brightnesscontrast"
         | "ec.color.cccoloroffset"
@@ -189,7 +237,8 @@ fn map_pixels<P: Copy>(pixels: &mut [P], get: impl Fn(P) -> Option<P>, fallback:
 fn reduces(step: &FxStep) -> bool {
     matches!(
         step.spec.id,
-        "ec.color.blackwhite"
+        "ec.generate.fill"
+            | "ec.color.blackwhite"
             | "ec.color.tint"
             | "ec.color.tritone"
             | "ec.color.cctoner"

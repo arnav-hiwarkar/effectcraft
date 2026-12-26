@@ -1153,6 +1153,8 @@ impl<'a> Renderer<'a> {
         let accel = self.active_accel();
         let mut k = 0;
         let mut previous_control = false;
+        let mut pending = None;
+        let fuse = accel.is_none() && timing.is_none() && !(adjustment && cache::pointwise(layer));
         while k < stack.len() {
             let (i, g, spec) = stack[k];
             // A run of GPU effects goes to the accelerator in one go.
@@ -1190,16 +1192,28 @@ impl<'a> Renderer<'a> {
                     continue;
                 }
             }
-            // Effects that make each pixel of that pixel alone go over the layer together. (Not to
-            // time each of them; and an adjustment layer's have their band of the canvas already.)
-            let run = if adjustment || accel.is_some() || timing.is_some() {
-                0
-            } else {
-                stack[k..].iter().take_while(|(_, _, s)| cache::pointwise_effect(s.id)).count()
-            };
-            if run > 0 {
-                let run = &stack[k..k + run];
-                let params: Vec<Params> = run.iter().map(|(_, g, _)| self.effect_params(ctx, layer, g)).collect();
+            // On a whole layer (including adjustments with spatial effects),
+            // scan until the first barrier. Evaluate conditional settings only
+            // once, even when a stateful expression makes a step spatial.
+            let mut params = Vec::new();
+            if fuse && pending.is_none() {
+                for (_, group, s) in &stack[k..] {
+                    if cache::pointwise_effect(s.id) {
+                        params.push(self.effect_params(ctx, layer, group));
+                    } else if let Some(accept) = crate::pointwise::conditional(s.id, !mask_shapes.is_empty()) {
+                        let values = self.effect_params(ctx, layer, group);
+                        if !accept(&values) {
+                            pending = Some(values);
+                            break;
+                        }
+                        params.push(values);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if !params.is_empty() {
+                let run = &stack[k..k + params.len()];
                 let steps: Vec<FxStep> = run
                     .iter()
                     .zip(&params)
@@ -1225,7 +1239,7 @@ impl<'a> Renderer<'a> {
                 continue;
             }
             k += 1;
-            let params = self.effect_params(ctx, layer, g);
+            let params = pending.take().unwrap_or_else(|| self.effect_params(ctx, layer, g));
             let host = FxHost { index: i, ..host };
             let env = EffectEnv { host: Some(&host), effect_index: i, ..env };
             let ectx = EffectCtx { params: &params, time: lt.seconds(), layer_size, seed: g.uid as u32, adjustment, env };

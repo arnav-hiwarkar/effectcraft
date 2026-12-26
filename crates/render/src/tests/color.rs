@@ -643,3 +643,49 @@ fn pointwise_effects_of_a_layer_together_match_one_after_the_other() {
         }
     }
 }
+
+/// Conditional effects can leave and rejoin the run from frame to frame.
+/// Use the per-effect timing path as an unfused reference.
+#[test]
+fn animated_spatial_settings_split_pointwise_runs_without_replaying_expressions() {
+    use crate::accel::CpuFx;
+    use crate::pipeline::EffectStack;
+    use effectcraft_keyframe::Value;
+    use effectcraft_project::{Expression, Node};
+
+    for (id, param, settings) in [
+        ("ec.key.luma", "edgeFeather", ("threshold", 116.0)),
+        ("ec.color.lumetri", "vignette/vignetteAmount", ("basicCorrection/tone/exposure", -0.41)),
+        ("ec.key.screen", "screenSoftness", ("screenGain", 83.0)),
+    ] {
+        let (mut p, cid, comp) = setup(BitDepth::Bpc8);
+        add_solid(&mut p, cid, [0.0; 3], BlendMode::Normal, 100.0);
+        let mut layer = p.comp(cid).unwrap().layers[0].clone();
+        super::add_effect(&mut p, &mut layer, "ec.channel.invert", [40.0, 20.0], &[]);
+        super::add_effect(&mut p, &mut layer, id, [40.0, 20.0], &[(settings.0, Value::Scalar(settings.1))]);
+        let Node::Group(g) = layer.props.sub_mut("effects").unwrap().children.last_mut().unwrap() else { panic!() };
+        g.prop_mut(param).unwrap().expr = Some(Expression { text: "time".into(), enabled: true });
+        super::add_effect(&mut p, &mut layer, "ec.color.exposure", [40.0, 20.0], &[("master/exposure", Value::Scalar(0.41))]);
+        let mut img = Image::new(101, 73);
+        for (i, px) in img.data.iter_mut().enumerate() {
+            *px = if i % 5 == 0 { [0.0, 1.0, 0.0, 1.0] } else { [0.86, 0.12, 0.67, 1.0] };
+        }
+        let r = Renderer::new(&p, &crate::NoFootage, RenderOpts::default());
+        for seconds in [0.0, 1.6] {
+            let host = Counted(Default::default());
+            let mut ctx = crate::EvalCtx::new(&p, cid, &comp, Tick::from_seconds_f64(seconds));
+            ctx.expr = Some(&host);
+            let run = |timed: bool| {
+                let buf = effectcraft_effects::Buf { img: img.clone(), offset: [-3.0, 1.0], scale: 1.0 };
+                let mut target = CpuFx { accel: None, levels: r.pipe.levels, buf: Some(buf) };
+                let mut timings = Vec::new();
+                let stack = EffectStack { adjustment: true, limit: usize::MAX, origin: [0.0; 2] };
+                r.run_effect_stack(&ctx, &layer, stack, timed.then_some(&mut timings), &mut target);
+                target.buf.unwrap().img
+            };
+            let got = run(false);
+            assert_eq!(host.0.load(std::sync::atomic::Ordering::Relaxed), 1, "{id} at {seconds}");
+            assert!(got == run(true), "{id} at {seconds}");
+        }
+    }
+}
