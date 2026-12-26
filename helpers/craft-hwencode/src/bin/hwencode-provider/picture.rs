@@ -322,6 +322,11 @@ mod tests {
                 expected[lo as usize..hi as usize].copy_from_slice(&[64, 137]);
                 file.write_all_at(&[64, 137], u64::from(lo))?;
             }
+            // This update is valid for an ordinary retained surface, but
+            // cannot stand in for a full comparison with a frozen anchor.
+            assert!(picture.verify_hold(&mut None, &file, &plan, 0, patch(&spans)).is_err());
+            assert_eq!(picture.bytes, oracle.bytes);
+            picture.verify_hold(&mut None, &file, &plan, 0, repeat())?;
             picture.read(&file, &plan, 0, patch(&spans))?;
             assert_eq!(picture.bytes, expected);
             picture.read(&file, &plan, slot, Input::Repeat { previous: 1, frame: 2 })?;
