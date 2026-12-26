@@ -83,3 +83,84 @@ fn damaged_segments_miss_and_leave_the_good_segment_intact() {
         assert_eq!(dc.get_encoded(1), Some(unit(1)), "{fault}");
     }
 }
+
+#[test]
+fn a_temporary_source_outage_does_not_delete_a_good_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path().join("cache"), 1 << 20).unwrap();
+    let path = dir.path().join("source");
+    let away = dir.path().join("offline");
+    fs::write(&path, b"source").unwrap();
+    store(&dc, 1, 1, &source(path.to_str().unwrap()));
+    fs::rename(&path, &away).unwrap();
+    assert_eq!(dc.get_encoded(1), None);
+    fs::rename(away, path).unwrap();
+    assert_eq!(dc.get_encoded(1), Some(unit(1)));
+}
+
+#[test]
+fn a_late_write_with_old_stamps_cannot_displace_a_fresh_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path().join("cache"), 1 << 20).unwrap();
+    let file = dir.path().join("source");
+    let path = file.to_str().unwrap();
+    fs::write(path, b"old").unwrap();
+    let before = source(path);
+    fs::write(path, b"changed").unwrap();
+    store(&dc, 1, 2, &source(path));
+    dc.put_encoded(1, unit(1), &before, dc.drop_generation());
+    dc.flush();
+    assert_eq!(dc.get_encoded(1), Some(unit(2)));
+}
+
+fn next_temp(dc: &DiskCache, key: u128) -> PathBuf {
+    let n = dc.tmp_counter.load(Ordering::Relaxed);
+    dc.path(Kind::Encoded, key).with_file_name(format!("{key:032x}.tmp.{}.{n}", std::process::id()))
+}
+
+#[test]
+fn failed_publication_preserves_the_only_segment_at_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path(), 1 << 20).unwrap();
+    let files = ReadFiles::default();
+    store(&dc, 1, 1, &files);
+    let path = dc.path(Kind::Encoded, 1);
+    let original = fs::read(&path).unwrap();
+    dc.set_max_bytes(dc.stats().bytes);
+    // Fail both a new insertion and a replacement after staging but before rename.
+    for key in [2, 1] {
+        let tmp = next_temp(&dc, key);
+        *dc.hook.lock().unwrap() = Some(Arc::new(move |at| {
+            if at == At::WriteBeforePublish {
+                let _ = fs::remove_file(&tmp);
+            }
+        }));
+        let before = dc.stats();
+        assert!(dc.put_encoded(key, unit(3), &files, dc.drop_generation()));
+        dc.flush();
+        assert!(dc.stats().failed > before.failed);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(dc.get_encoded(1), Some(unit(1)));
+        assert_eq!(dc.get_encoded(2), None);
+    }
+    *dc.hook.lock().unwrap() = None;
+    store(&dc, 2, 2, &files);
+    assert!(dc.stats().bytes <= dc.limit_bytes());
+    assert_eq!(dc.get_encoded(1), None);
+}
+
+#[test]
+fn an_occupied_temporary_name_cannot_truncate_a_prior_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path().join("cache"), 1 << 20).unwrap();
+    let output = dir.path().join("prior.mov");
+    fs::write(&output, b"completed movie").unwrap();
+    store(&dc, 1, 1, &ReadFiles::default());
+    let tmp = next_temp(&dc, 2);
+    fs::hard_link(&output, &tmp).unwrap();
+    assert!(dc.put_encoded(2, unit(2), &ReadFiles::default(), dc.drop_generation()));
+    dc.flush();
+    assert_eq!(fs::read(output).unwrap(), b"completed movie");
+    assert_eq!(fs::read(tmp).unwrap(), b"completed movie");
+    assert_eq!(dc.get_encoded(1), Some(unit(1)));
+}
