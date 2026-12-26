@@ -202,13 +202,16 @@ impl FileExporter {
             nested_switches: job.nested_switches,
         };
         if !cfg!(target_arch = "wasm32")
-            && !job.staged_timeline
-            && file.sink.is_none()
             && matches!(file.output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1)
             && std::env::var("EFFECTCRAFT_FRAGMENTED_MP4").is_ok_and(|v| v == "1")
-            && !effectcraft_export::wants_audio(&file)
         {
-            file.options.fragmented_mp4 = Some(Default::default());
+            if job.staged_timeline || file.sink.is_some() {
+                log::info!(target: "effectcraft_export", "using progressive MP4 for timeline staging or whole-file delivery");
+            } else if effectcraft_export::wants_audio(&file) {
+                log::info!(target: "effectcraft_export", "using progressive MP4 to preserve AAC priming");
+            } else {
+                file.options.fragmented_mp4 = Some(Default::default());
+            }
         }
         file
     }

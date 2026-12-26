@@ -39,7 +39,7 @@ writers check full 64 KiB runs for exact zeroes. A gap advances the file
 cursor and writes its last byte so even a trailing gap extends the file.
 The worker queues a gap after earlier bytes, avoiding an extra payload copy.
 A positioning seek permanently disables this path before the first header
-patch. By default replacement journals, compressed formats and memory sinks stay dense.
+patch. Compressed formats, shared journals and memory sinks stay dense.
 The file's reported length includes all holes. Space savings depend on the
 filesystem. Check allocated blocks separately from producer bytes, queue
 traffic and wall time. Dither and hidden RGB can make transparent pixels
@@ -47,8 +47,8 @@ ineligible. Alternating gaps and data can increase the system call count.
 
 ### Replacing a sparse Linux movie
 
-Set `EFFECTCRAFT_SPARSE_REPLACE=1` for an uncompressed MOV retry at an
-existing path. The movie must own a fresh private journal. This applies to
+Uncompressed MOV retries use sparse staging by default on Linux. Set
+`EFFECTCRAFT_SPARSE_REPLACE=0` to use dense replacement. The movie must own a fresh private journal. This applies to
 both synchronous and queued writers. The normal free-space reserve remains
 in force even if the filesystem can represent zero ranges as holes.
 

@@ -1019,7 +1019,7 @@ impl Written {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn movie(&mut self, path: &str, raw: bool) -> Result<Out<'static>> {
         let sparse = cfg!(target_os = "linux") && raw;
-        let retry = sparse && std::env::var("EFFECTCRAFT_SPARSE_REPLACE").is_ok_and(|value| value == "1");
+        let retry = sparse && !std::env::var("EFFECTCRAFT_SPARSE_REPLACE").is_ok_and(|value| value == "0");
         self.stage_movie(path, sparse, retry)
     }
 
@@ -1033,6 +1033,9 @@ impl Written {
         #[cfg(target_os = "linux")]
         {
             self.sparse_movie = replacing;
+            if sparse && !self.replacements.is_empty() {
+                log::debug!(target: "effectcraft_export", "raw movie replacement: sparse journal={replacing}, enabled={retry}, fresh={empty}");
+            }
         }
         Ok(self.guard_movie(out, sparse && (self.replacements.is_empty() || replacing)))
     }
