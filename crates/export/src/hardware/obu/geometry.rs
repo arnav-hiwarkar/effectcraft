@@ -210,10 +210,10 @@ mod tests {
         assert!(g.sample(&key).is_ok());
         assert!(Geometry::new(&sequence, (640, 359), 12).is_err());
         assert!(Geometry::new(&sequence, (641, 359), 8).is_err());
-        let size = |w, h| unit(6, &[(4, 1), (2, 1), (10, w - 1), (9, h - 1), (1, 1), (3, 3), (1, 0)]);
+        let size = |w: u32, h: u32| unit(6, &[(4, 1), (2, 1), (10, w - 1), (9, h - 1), (1, 1), (3, 3), (1, 0)]);
         assert!(g.sample(&size(641, 359)).is_ok());
         assert!(g.sample(&size(640, 359)).is_err());
-        let hint = |w| unit(6, &[(4, 1), (2, 0), (1, 1), (3, 3), (1, 1), (16, w - 1), (16, 358)]);
+        let hint = |w: u32| unit(6, &[(4, 1), (2, 0), (1, 1), (3, 3), (1, 1), (16, w - 1), (16, 358)]);
         assert!(g.sample(&hint(641)).is_ok());
         assert!(g.sample(&hint(coded_width(641, 12).unwrap())).is_err());
         // INTER_FRAME with size inherited from the first reference. The
@@ -221,6 +221,21 @@ mod tests {
         let inter = |coded| unit(6, &[(4, 3), (3, 1), (3, 0), (8, 1), (21, 0), (1, 1), (1, 1), (3, coded)]);
         assert!(g.sample(&inter(3)).is_ok());
         assert!(g.sample(&inter(4)).is_err());
+
+        let request = super::super::tests::request(641, 359);
+        let first = [sequence, key].concat();
+        let predicted = inter(3);
+        let trial = [first.as_slice(), predicted.as_slice()];
+        let (config, coded) = request.av1_superres_trial(trial.into_iter(), 12).unwrap();
+        assert_eq!(coded, 427);
+        assert!(request.validate_configuration(&config, 0).is_err());
+        assert!(request.av1_superres_trial(trial.into_iter(), 13).is_err());
+
+        let (_, headers) = crate::hardware::sample_entry(&config, &request, false, 12).unwrap();
+        let mut readback = crate::hardware::Readback::default();
+        headers.validate(&first, &mut readback, None).unwrap();
+        headers.validate(&predicted, &mut readback, None).unwrap();
+        assert!(headers.validate(&inter(4), &mut readback, None).is_err());
         assert!(g.sample(&unit(6, &[(4, 1), (2, 0), (1, 0)])).is_err());
         assert!(g.sample(&unit(6, &[(4, 1), (2, 0), (1, 1)])).is_err());
     }

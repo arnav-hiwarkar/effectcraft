@@ -154,7 +154,7 @@ mod tests {
     use super::super::HardwareCodec;
     use super::*;
 
-    fn request(width: u32, height: u32) -> HardwareRequest {
+    pub(super) fn request(width: u32, height: u32) -> HardwareRequest {
         HardwareRequest {
             codec: HardwareCodec::Av1,
             bit_depth: 8,

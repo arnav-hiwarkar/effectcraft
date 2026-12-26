@@ -701,6 +701,25 @@ mod tests {
     }
 
     #[test]
+    fn only_explicit_pinned_fixed_scale_attempts_an_odd_av1_trial() {
+        let parse = |name: &str| Software::parse(name, "/opt/aomenc").unwrap();
+        let pin = "ab".repeat(32);
+        assert!(parse("aom-av1-sr12").is_err());
+        for d in ["8", "17", "09", "+9"] {
+            assert!(parse(&format!("aom-av1-sr{d}@sha256:{pin}")).is_err());
+        }
+        let odd = HardwareRequest { width: 641, height: 359, ..request(HardwareCodec::Av1) };
+        assert!(parse("aom-av1-good6").unwrap().request(&odd).is_err());
+        for d in 9..=16 {
+            let enc = parse(&format!("aom-av1-sr{d}@sha256:{pin}")).unwrap();
+            let trial = trial_request(enc.request(&odd).unwrap());
+            assert_eq!((trial.width, trial.height, trial.provider.superres_denom()), (odd.width, odd.height, Some(d)));
+            assert!(enc.request(&HardwareRequest { bit_depth: 10, ..odd }).is_err());
+            assert!(enc.request(&HardwareRequest { quality: Some(60), ..odd }).is_err());
+        }
+    }
+
+    #[test]
     fn film_grain_requires_explicit_pinned_av1_and_rejects_a_plain_trial() {
         let parse = |name| Software::parse(name, "/opt/SvtAv1EncApp").unwrap();
         assert!(parse("svt-av1-grain8").is_err());

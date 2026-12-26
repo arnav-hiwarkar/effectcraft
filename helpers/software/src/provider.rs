@@ -179,6 +179,27 @@ mod tests {
     }
 
     #[test]
+    fn fixed_scale_keeps_both_odd_chroma_edges_in_the_input_budget() {
+        use crate::ring::Slots;
+
+        let r = request(Provider::AomAv1Superres(16), 641, 359, 2);
+        r.validate().unwrap();
+        let chroma = 321 * 180;
+        let budget = 2 * (641 * 359 + 2 * chroma);
+        assert!(Slots::reusable(r, budget - 1).is_err());
+        let mut slots = Slots::reusable(r, budget).unwrap();
+        let mut frame = slots.free.pop_front().unwrap();
+        assert_eq!((frame.y.len(), frame.u.len(), frame.v.len()), (641 * 359, chroma, chroma));
+        frame.validate(r, 0).unwrap();
+        frame.v.pop();
+        assert!(frame.validate(r, 0).is_err());
+
+        for provider in [Provider::AomAv1Good6, Provider::AomAv1Superres(8), Provider::AomAv1Superres(17)] {
+            assert!(Request { provider, ..r }.validate().is_err());
+        }
+    }
+
+    #[test]
     fn parallel_recipes_decline_jobs_without_two_independent_workers() {
         for provider in [Provider::KvazaarHevcWpp, Provider::KvazaarHevcTiles] {
             for (w, h, workers) in [(3840, 2160, 1), (128, 1080, 8), (1920, 64, 8), (1919, 1080, 8), (1920, 1079, 8)] {
