@@ -186,6 +186,31 @@ geometric mean and worst case. No aggregate is issued for partial coverage.
   The three refusals are required and excluded from the means. This result
   alone cannot qualify a provider for release or general format coverage.
 
+### Checking for a local regression
+
+A good average can hide a loss at a delivery quality. For every scene
+and metric, `software-bd` also prints the largest fitted rate difference
+and its quality. Timed comparisons print the minimum fitted speed and
+its PSNR. The two extrema can occur at different qualities. Check each
+claimed regime separately. A 10× mean with a 2× minimum rules out a
+uniform 10× gain on the fitted interval.
+
+The tool splits the overlap at every knot from either ladder. On each
+piece it checks both ends and all interior stationary points of the
+cubic log ratio. A positive local rate penalty or a local slowdown
+beyond 1e-10 in log ratio blocks PASS even if the mean meets budget.
+Existing KILL rules take precedence. A HOLD identifies where to add
+paired measurements. Interpolation alone cannot prove a loss between
+samples. Keep all original points and recheck the expanded sweep.
+
+For example, at 30, 31, 32 and 33 dB, synthetic byte counts of
+100, 200, 400, 800 versus 99, 199, 210, 790 give −21.83% BD-rate.
+The candidate costs less at every knot, yet the fitted penalty reaches
++11.67% near 30.575 dB. Check that region before choosing a preset.
+
+The separate SVT and rav1e tools report fitted extrema for diagnosis
+only. SVT keeps its own budgets. The rav1e screen times just the encoder.
+
 ## Quality-only comparison for two named routes
 
 Use this mode to screen byte-changing experiments before spending time on
@@ -234,8 +259,8 @@ The report prints the five scores per point, then the shared interval
 and BD-rate per scene and metric. Use raw quality axes and the same
 overlap and monotonicity requirements as above. **KILL** (2) flags any
 positive BD-rate beyond 1e-10 in mean log ratio, even if other scenes
-win. **HOLD** (1) covers insufficient evidence, tool failures or invalid
-input. **PASS** (0) needs complete coverage with no regression. Check
+win. **HOLD** (1) covers local rate penalties, insufficient evidence,
+tool failures or invalid input. **PASS** (0) needs complete coverage with no regression. Check
 temporal outliers separately before promoting a route.
 
 For a live reference check, build the binary with `cargo build --manifest-path
@@ -281,3 +306,37 @@ with that directory. This needs FFmpeg, ffprobe and GNU coreutils. It
 compares six individual decodes to continuous decoding per case and checks
 colour, geometry and motion for a single worker, overlapping pictures at
 1026×514 and 3840×2160. It measures neither MP4 publication nor speed.
+
+## Fixed-QP held titles and cards
+
+Select `--video-helper kvazaar-holds@sha256:HEX=/absolute/path/to/kvazaar`
+with `--rate-control quality --video-quality N --keyint 1`. This Linux
+experiment uses the built-in HEVC quality-to-QP mapping. It disables
+bitrate control, fixes the intra offset at zero and requests ultrafast.
+The host checks the trial IDRs and the exporter checks every output slice
+for the requested luma QP. Parameter sets allowing local QP changes are
+ineligible. Matching QP alone makes no promise about decoded quality.
+
+The host keeps one complete input and its independent IDR. Only exact
+equality of all Y, U and V samples can avoid an encode. Each hit still
+gets its own sample and time. Each change initially costs a fresh process
+and a new executable pin check. Two single-frame starts are available at
+first. Every 16 exact hits earns one more start, up to two in reserve.
+A miss with none left streams that picture and all remaining frames in
+one process using the same recipe. Even alternating pairs cannot keep
+restarting the encoder. Compare them and long titles separately. Include
+source rendering, plane comparison, output checks and copying in timing.
+After a successful drain the receipt reports reused IDRs, including zero
+for a dense job. Submissions still count all pictures given to the host.
+The bitrate recipe never reuses a packet.
+
+For `software-bd kvazaar-holds HEAD MANIFEST_SHA256` the two route IDs are
+`craft-hevc-holds` and `kvazaar-holds`. Use the same quality settings
+on both sides. Column seven holds the requested **quality from 1 to 100**
+for these two routes, including in the quality-only comparison. Choose
+distinct mapped QPs across the sweep. Keep actual video bytes in column
+eight. The same corpus, controls and all-intra rejection criteria apply.
+Both all-intra promotion comparisons require a common interval covering
+at least half of each measured quality span as well as four points from
+each curve. Inspect every decoded IDR at scene boundaries and compare
+held runs against fresh encodes at the same QP before trusting a speedup.

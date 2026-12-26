@@ -71,7 +71,7 @@ fn planar<T: Default + Copy + Send + Sync>(rows: &ByteRows<'_>, code: impl Fn(f3
     let mut p = Planes { y: vec![luma[0]; n], u: vec![cb[0]; n / 4], v: vec![cr[0]; n / 4] };
     let pairs = p.y.par_chunks_exact_mut(2 * w).zip(p.u.par_chunks_exact_mut(w / 2)).zip(p.v.par_chunks_exact_mut(w / 2));
     pairs.enumerate().for_each_init(Vec::new, |scratch, (i, ((y, u), v))| {
-        let cols = rows.draw_pair(i, scratch);
+        let cols = rows.draw_pair_compact(i, scratch);
         let cols = trim_pair(scratch, cols, fill);
         if !cols.is_empty() {
             let uv = cols.start / 2..cols.end / 2;

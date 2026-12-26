@@ -21,6 +21,8 @@ pub enum Provider {
     /// Experimental denoise and decoder-side grain synthesis on noisy footage.
     SvtAv1P10Grain8,
     AomAv1Realtime8,
+    /// A new output texture for clean masters. No analysis or denoising.
+    AomAv1LumaGrain,
     AomAv1Realtime10,
     AomAv1Good6,
     AomAv1Realtime8Screen,
@@ -29,6 +31,8 @@ pub enum Provider {
     KvazaarHevcFast,
     /// Ultrafast all-IDR proxy encoding. Requires a one-picture key interval.
     KvazaarHevcIntra,
+    /// Independent fixed-QP IDRs for exact repeated inputs, without rate control.
+    KvazaarHevcFixed(u8),
     KvazaarHevcWpp,
     KvazaarHevcTiles,
     /// Closed random-access groups. Only a POC-aware consumer can mux these.
@@ -36,8 +40,19 @@ pub enum Provider {
 }
 
 impl Provider {
+    pub fn requests_film_grain(self) -> bool {
+        matches!(self, Self::SvtAv1P10Grain8 | Self::AomAv1LumaGrain)
+    }
+
     pub fn is_hevc(self) -> bool {
-        matches!(self, Self::KvazaarHevcFast | Self::KvazaarHevcIntra | Self::KvazaarHevcB8 | Self::KvazaarHevcWpp | Self::KvazaarHevcTiles)
+        matches!(
+            self,
+            Self::KvazaarHevcFast | Self::KvazaarHevcIntra | Self::KvazaarHevcFixed(_) | Self::KvazaarHevcB8 | Self::KvazaarHevcWpp | Self::KvazaarHevcTiles
+        )
+    }
+
+    pub fn fixed_qp(self) -> Option<u8> {
+        if let Self::KvazaarHevcFixed(qp) = self { Some(qp) } else { None }
     }
 }
 
@@ -49,6 +64,7 @@ pub struct Request {
     pub fps_num: u32,
     pub fps_den: u32,
     pub frames: u32,
+    /// Zero only for fixed-QP HEVC.
     pub target_kbps: u32,
     /// The most frames from one key picture to the next.
     pub keyint: u32,
@@ -114,7 +130,11 @@ impl Request {
         if !(1..=10_000_000).contains(&self.frames) {
             return Err(invalid("expected 1..10000000 frames"));
         }
-        if !(50..=100_000).contains(&self.target_kbps) {
+        if let Some(qp) = self.provider.fixed_qp() {
+            if self.target_kbps != 0 || qp > 51 || self.keyint != 1 {
+                return Err(invalid("fixed HEVC needs QP 0..51, no bitrate and all IDRs"));
+            }
+        } else if !(50..=100_000).contains(&self.target_kbps) {
             return Err(invalid("expected a target of 50..100000 decimal kbps"));
         }
         if !(1..=100_000).contains(&self.keyint) {

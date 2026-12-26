@@ -7,11 +7,11 @@ fn experiment(helper: &str, with_controls: bool) -> Corpus {
     for (i, scene) in SCENES.into_iter().enumerate() {
         let prefix = format!("{}\t{}\t{scene}\t{i:064x}", run.head, run.manifest);
         for level in (0..5).rev() {
-            let kbps = 100 << level;
+            let target = if helper == "kvazaar-holds" { 30 + level * 15 } else { 100 << level };
             let q = 30 + level;
             for (name, bytes, us) in [(run.baseline, 2000 << level, 400), (helper, 1000 << level, 100)] {
                 // Two outliers must not move the median of the five cold runs.
-                let row = format!("{prefix}\t{name}\tverified\t{kbps}\t{bytes}\t{q}\t{q}\t{q}\t{us}\t900\t{us}\t10\t{us}");
+                let row = format!("{prefix}\t{name}\tverified\t{target}\t{bytes}\t{q}\t{q}\t{q}\t{us}\t900\t{us}\t10\t{us}");
                 corpus.add(&run, &row).unwrap();
             }
         }
@@ -48,6 +48,43 @@ fn one_dominated_scene_survives_a_strong_geometric_mean() {
         point.bytes *= 3;
     }
     assert_eq!(evaluate(corpus, Mode::Promotion), Verdict::Kill);
+}
+
+#[test]
+fn faster_and_smaller_at_every_knot_can_still_cost_more_between_knots() {
+    let mut corpus = experiment("kvazaar", true);
+    let scene = corpus.scenes.get_mut("footage4k").unwrap();
+    scene.base.sort_by_key(|p| p.target);
+    scene.candidate.sort_by_key(|p| p.target);
+    scene.base.truncate(4);
+    scene.candidate.truncate(4);
+    for (point, bytes) in scene.candidate.iter_mut().zip([99, 199, 210, 790]) {
+        point.bytes = 20 * bytes;
+        point.micros = Some(40);
+    }
+    assert!(scene.candidate.iter().zip(&scene.base).all(|(b, a)| b.bytes < a.bytes));
+    let delta = curve::compare(&scene.base, &scene.candidate, 0).unwrap();
+    assert!(delta.rate.mean_log < 0.0);
+    // Independent SciPy PchipInterpolator of log bytes, maximized on [30, 33].
+    assert!((100.0 * delta.rate.peak_log.exp_m1() - 11.669842675282446).abs() < 1e-9);
+    assert!((delta.rate.peak_quality - 30.57534969).abs() < 1e-6);
+    assert_eq!(evaluate(corpus, Mode::Promotion), Verdict::Hold);
+}
+
+#[test]
+fn a_tenfold_average_cannot_hide_one_slow_delivery_quality() {
+    let mut corpus = experiment("aom-av1", true);
+    let scene = corpus.scenes.get_mut("short").unwrap();
+    for point in &mut scene.candidate {
+        point.micros = Some(if point.target == 400 { 800 } else { 4 });
+    }
+    scene.base.sort_by_key(|p| p.target);
+    scene.candidate.sort_by_key(|p| p.target);
+    let time = scene.compare(0, true).unwrap().time.unwrap();
+    assert!((-time.mean_log).exp() > 10.0);
+    assert!((time.peak_log.exp() - 2.0).abs() < 1e-10);
+    assert!((time.peak_quality - scene.candidate[2].quality[0]).abs() < 1e-10);
+    assert_eq!(evaluate(corpus, Mode::Promotion), Verdict::Hold);
 }
 
 #[test]
@@ -99,6 +136,16 @@ fn a_single_perceptual_regression_vetoes_equal_psnr_without_timing_claims() {
         }
         assert_eq!(evaluate(worse, run.mode), Verdict::Regression);
     }
+    // A single local VMAF loss at a measured knot amid wins on both sides.
+    let mut crossing = corpus.clone();
+    let scene = crossing.scenes.get_mut("moving").unwrap();
+    for (point, shift) in scene.candidate.iter_mut().zip([0.0, 0.4, -0.1, 0.4, 0.4, 0.0]) {
+        point.quality[3] += shift;
+    }
+    let delta = curve::compare(&scene.base, &scene.candidate, 3).unwrap();
+    assert!(delta.rate.mean_log < 0.0 && delta.rate.peak_log > 0.0);
+    assert_eq!(evaluate(crossing, run.mode), Verdict::Hold);
+
     corpus.scenes.get_mut("moving4k").unwrap().base.truncate(3);
     assert_eq!(evaluate(corpus, run.mode), Verdict::Hold);
 }
@@ -210,4 +257,16 @@ fn faster_footage_cannot_substitute_for_matched_vmaf_graphics_evidence() {
         p.quality[3] -= 1.0;
     }
     assert_eq!(evaluate(corpus, mode), Verdict::Hold);
+}
+
+#[test]
+fn held_proxy_sweeps_use_quality_targets_and_require_shared_delivery_coverage() {
+    let mut corpus = experiment("kvazaar-holds", true);
+    assert_eq!(evaluate(corpus.clone(), Mode::Intra), Verdict::Pass);
+    corpus.scenes.get_mut("cards4k").unwrap().candidate[0].quality[0] += 12.0;
+    assert_eq!(evaluate(corpus, Mode::Intra), Verdict::Hold);
+    let args = ["kvazaar-holds".into(), "a".repeat(40), "b".repeat(64)];
+    let run = Run::parse(&args).unwrap();
+    let row = format!("{}\t{}\tdemo\t{}\tkvazaar-holds\tverified\t8000\t400\t30\t31\t32\t1\t2\t3\t4\t5", run.head, run.manifest, "c".repeat(64));
+    assert!(Corpus::new(&run).add(&run, &row).is_err());
 }
