@@ -14,16 +14,18 @@ compressing it again. Normal exports keep their existing behaviour.
 3. Use the imported footage as the single full-duration layer of a new
    composition with the source dimensions and frame rate. Use the same
    project settings, render settings and output module, a new resolved
-   job path, and strict footage handling.
+   job path, and strict footage handling. For a trim, change only the work
+   area or set the destination time span to a custom range. Leave the
+   layer's start time and in and out points untouched.
 4. Call `clip.export(&job, progress).await`. Check the report's encoder
    description for `intermediate passthrough`. An ordinary software encode
    or a packet cache hit is a different result.
 
-## Conditions for preserving the MOV
+## Conditions for preserving compressed frames
 
 The destination must be an unmodified, progressive, square-pixel, even-sized
-422 movie with RGB output and unmanaged colour. The default full work area
-and Length of Comp are supported when the settings match capture. A proxy
+422 movie with RGB output and unmanaged colour. Capture with the default
+render settings using Work Area or Length of Comp. A proxy
 profile is a codec choice. A project item with an alternate proxy attached
 is excluded. A change from Proxy to HQ always requires a fresh encode.
 
@@ -37,6 +39,14 @@ Other footage providers decline by default. A miss takes the normal rendering
 path. If the provider no longer confirms the movie after the last progress
 callback, the staged result is discarded.
 
+A full-range match delivers the complete original MOV. For a shorter
+range, both boundaries must be on the source frame grid. For example,
+to select frames 3 through 7, use `(rate.tick_of(3), rate.tick_of(8))`.
+The report says `remuxed original samples` when the exporter builds a
+new MOV with the selected compressed frames, starting at timestamp zero.
+It uses the video clock for the movie duration so fractional rates stay
+exact. Empty or off-grid ranges take the normal rendering path.
+
 ## Costs and limits
 
 The encoded file limit applies to logical bytes. Conversion to shared storage
@@ -44,10 +54,13 @@ temporarily needs another copy. A memory-backed import can share this storage.
 A disk source requires two full reads for validation plus the output write.
 Validation cannot lock out concurrent filesystem changes after the last check.
 There is no automatic reuse across restarts, arbitrary third-party MOV import,
-partial trim, audio remux or timeline-spanning edit support.
+audio remux or timeline-spanning edit support. A trim also uses the
+source sample table and builds a new one for the cut. The sink budget
+applies to the resulting file, including headers.
 
 For a performance comparison, time an ordinary re-export and a matching
 passthrough to the same storage class. Charge capture separately and include
-all reads and publication. Compare original and copied MOV bytes and decode
-the transitions. Repeat with a single changed parameter and require normal
+all reads and publication. Compare entire files for a full copy. For a
+trim, compare the selected packets, sample description and relative
+timestamps and decode the transitions. Repeat with a single changed parameter and require normal
 rendering. This path cannot accelerate the first render of a new scene.
