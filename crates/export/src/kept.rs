@@ -1492,6 +1492,19 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
         }
     }
 
+    /// A replayed GOP creates a hole in disk history. Only independent
+    /// foreground groups may reopen capture without carrying rate state.
+    pub(crate) fn allows_local_splice(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.stream.is_some_and(|stream| stream.segment_spill() && stream.even.is_none() && stream.kept.revision.is_none())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
     fn plan_repeats(&mut self, lanes: usize) {
         let Some(stream) = self.stream else { return };
         let pieces = std::mem::take(&mut self.pieces).into();
