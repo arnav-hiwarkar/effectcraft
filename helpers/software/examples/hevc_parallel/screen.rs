@@ -145,7 +145,13 @@ fn measure(install: &Install<'_>, request: Request, input: &[u8], dir: &Path, ch
 }
 
 pub(super) fn run(install: Install<'_>, dir: &Path, checker: &Path) -> io::Result<[bool; 2]> {
-    let mut accepted = [true; 2];
+    let accepted = compare(install, dir, checker, [(Provider::KvazaarHevcWpp, "wpp"), (Provider::KvazaarHevcTiles, "tiles")])?;
+    println!("synthetic size and PSNR screen passed: wpp={} tiles={}", accepted[0], accepted[1]);
+    Ok(accepted)
+}
+
+pub(super) fn compare<const N: usize>(install: Install<'_>, dir: &Path, checker: &Path, recipes: [(Provider, &str); N]) -> io::Result<[bool; N]> {
+    let mut accepted = [true; N];
     for scene in ["demo", "title", "cards", "moving", "footage-proxy", "heavy-proxy", "moving4k"] {
         let (width, height, target_kbps) = if scene == "moving4k" { (3840, 2160, 8000) } else { (1026, 514, 2000) };
         let input = source(scene, width as usize, height as usize);
@@ -154,13 +160,12 @@ pub(super) fn run(install: Install<'_>, dir: &Path, checker: &Path) -> io::Resul
             measure(&install, request, &input, dir, checker, &format!("{scene}-{mode}"))
         };
         let base = run(Provider::KvazaarHevcFast, "auto")?;
-        for (i, (provider, mode)) in [(Provider::KvazaarHevcWpp, "wpp"), (Provider::KvazaarHevcTiles, "tiles")].into_iter().enumerate() {
+        for (i, (provider, mode)) in recipes.into_iter().enumerate() {
             let trial = run(provider, mode)?;
             print!("{scene}-{mode} ");
             accepted[i] &= base.accepts(&trial);
         }
     }
-    println!("synthetic size and PSNR screen passed: wpp={} tiles={}", accepted[0], accepted[1]);
     Ok(accepted)
 }
 
