@@ -23,3 +23,19 @@ The [MP4 time-to-sample table](https://developer.apple.com/documentation/quickti
 ## Evidence required before enabling by default
 
 The export regression in [vfr/tests.rs](../../crates/export/src/encode/vfr/tests.rs) exercises the track clock, AAC edit, fractional cadence, one-frame pulse, backward seeks, Main10 odd resize, dense refusal and cancellation. With ffprobe and an HEVC-capable FFmpeg available it also compares packet timestamps and decoded output on the original frame grid. Validate independent players at both edges of each cut and at the final frame. Compare cold and warm wall time, size and quality against the same quality setting with VFR off. Independent IDRs can cost more bytes than predictive coding. Encoder call counts alone cannot establish throughput.
+
+### Planning fixed artwork by layer boundaries
+
+For spans longer than two seek groups, the planner first validates the
+generated layer schema. A fixed stack has at most two activity edges per
+layer. The planner walks the actual output clock, rejects time overflow or
+a backward sample, and classifies the first frame after each crossed edge.
+Only adjacent equal picture classes join. A one-frame insert still has its
+own exposure. Animation or a refused proof uses the sampled planner.
+
+For a ten-minute static card at 30 fps, this changes the model from 600
+classification batches to one. All 18,000 time checks, sample writes, audio
+work and seek boundaries remain. That ratio concerns classification calls
+only. Compare planning and end-to-end time separately. Reject on changed
+samples, lost pulses, broken seeks or a regression on animated controls.
+No combined timing has been measured.
