@@ -8,14 +8,20 @@ pub(super) struct Headers {
     sps: Vec<u8>,
     pps: Vec<u8>,
     pps_id: u32,
+    reorder: bool,
 }
 
 pub(super) struct Sample {
     pub data: Vec<u8>,
     pub key: bool,
+    pub b: bool,
 }
 
 impl Headers {
+    pub fn new(reorder: bool) -> Self {
+        Self { reorder, ..Self::default() }
+    }
+
     pub fn record(&self) -> Result<Vec<u8>> {
         let profile = self.sps.get(1..4).ok_or_else(|| invalid("missing SPS"))?;
         let mut record = vec![1, profile[0], profile[1], profile[2], 0xff, 0xe1];
@@ -37,6 +43,7 @@ impl Headers {
     pub fn sample(&mut self, packet: &[u8], size: [u32; 2]) -> Result<Sample> {
         let mut data = Vec::with_capacity(packet.len());
         let mut key = None;
+        let mut b = false;
         let mut rest = packet;
         let mut count = 0;
         while !rest.is_empty() {
@@ -65,7 +72,7 @@ impl Headers {
                         return Err(invalid("expected one complete slice per picture"));
                     }
                     if kind == 5 {
-                        let sps_id = validate_sps(&self.sps[1..], size)?;
+                        let sps_id = validate_sps(&self.sps[1..], size, self.reorder)?;
                         let mut pps = Bits::new(&self.pps[1..]);
                         self.pps_id = pps.ue()?;
                         if self.pps_id > 255 || pps.ue()? != sps_id || nal[0] & 0x60 == 0 {
@@ -75,7 +82,9 @@ impl Headers {
                     let mut slice = Bits::new(&nal[1..]);
                     let first = slice.ue()?;
                     let ty = slice.ue()?;
-                    if first != 0 || !matches!((kind, ty), (5, 2 | 7) | (1, 0 | 5)) || slice.ue()? != self.pps_id {
+                    b = self.reorder && kind == 1 && matches!(ty, 1 | 6);
+                    let allowed = b || matches!((kind, ty), (5, 2 | 7) | (1, 0 | 5));
+                    if first != 0 || !allowed || slice.ue()? != self.pps_id {
                         return Err(invalid("unsupported slice type, boundary or PPS"));
                     }
                     key = Some(kind == 5);
@@ -87,11 +96,11 @@ impl Headers {
             data.extend_from_slice(&(nal.len() as u32).to_be_bytes());
             data.extend_from_slice(nal);
         }
-        Ok(Sample { data, key: key.ok_or_else(|| invalid("missing coded picture"))? })
+        Ok(Sample { data, b, key: key.ok_or_else(|| invalid("missing coded picture"))? })
     }
 }
 
-fn validate_sps(bytes: &[u8], [width, height]: [u32; 2]) -> Result<u32> {
+fn validate_sps(bytes: &[u8], [width, height]: [u32; 2], reorder: bool) -> Result<u32> {
     let mut b = Bits::new(bytes);
     let profile = b.get(8)?;
     b.get(16)?; // constraint flags and level
@@ -104,7 +113,7 @@ fn validate_sps(bytes: &[u8], [width, height]: [u32; 2]) -> Result<u32> {
     }
     match b.ue()? {
         0 if b.ue()? <= 12 => {}
-        2 => {}
+        2 if !reorder => {}
         _ => return Err(invalid("unsupported picture order mode")),
     }
     b.ue()?; // reference frames

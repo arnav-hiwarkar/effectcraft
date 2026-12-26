@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 use craft_hwencode::{Codec, Profile};
 use serde_json::{Value, json};
 
-use super::packets::Packets;
-use super::{DELAY, FORCED_PROBE, Open, PREROLL, Result, invalid};
+use super::packets::{Packet, Packets};
+use super::{DELAY, Open, Result, invalid};
 
 #[derive(Clone, Copy)]
 pub(super) enum Rate {
@@ -69,6 +69,7 @@ impl Rate {
 pub(super) struct Install {
     pub api: &'static str,
     pub rate: Rate,
+    pub reorder: bool,
     #[cfg(unix)]
     file: File,
     #[cfg(unix)]
@@ -130,8 +131,14 @@ impl Install {
             Ok("cbr") => Rate::Cbr,
             _ => return Err(invalid("expected vbr or cbr for hardware bitrate control")),
         };
+        let reorder = match env::var("EFFECTCRAFT_HW_BFRAMES").as_deref() {
+            Err(env::VarError::NotPresent) | Ok("0") => false,
+            Ok("1") if matches!(rate, Rate::Vbr) => true,
+            _ => return Err(invalid("expected 0 or 1 hardware B-frames, reordering requires VBR")),
+        };
         Ok(Self {
             api,
+            reorder,
             rate,
             #[cfg(unix)]
             file,
@@ -140,6 +147,14 @@ impl Install {
             #[cfg(windows)]
             program,
         })
+    }
+
+    pub fn forced_probe(&self) -> u64 {
+        if self.reorder { 3 } else { 2 }
+    }
+
+    pub fn preroll(&self) -> u64 {
+        self.forced_probe() + 1 + DELAY
     }
 
     fn command(&self, p: &Open) -> Result<Command> {
@@ -184,21 +199,29 @@ impl Install {
         if upload {
             c.args(["-vf", "hwupload=extra_hw_frames=16"]);
         }
-        c.args(["-c:v", &format!("{codec}_{}", self.api), "-profile:v", profile, "-bf", "0", "-g", &p.keyint.to_string()]);
+        c.args(["-c:v", &format!("{codec}_{}", self.api), "-profile:v", profile, "-bf", if self.reorder { "1" } else { "0" }, "-g", &p.keyint.to_string()]);
         self.rate.apply(&mut c, self.api, p.bitrate_kbps);
         // Exercise forced intra behavior during probe, at movie start and
         // every movie GOP. Validate actual IDR NALs independently.
-        let force = format!("expr:eq(n,{FORCED_PROBE})+gte(n,{PREROLL})*eq(mod(n-{PREROLL},{}),0)", p.keyint);
+        let (probe, start) = (self.forced_probe(), self.preroll());
+        let force = format!("expr:eq(n,{probe})+gte(n,{start})*eq(mod(n-{start},{}),0)", p.keyint);
         c.args(["-force_key_frames", &force]);
         c.args(["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]);
         match self.api {
+            "nvenc" if self.reorder => c.args(["-gpu", "0", "-forced-idr", "1", "-delay", "3", "-rc-lookahead", "0"]),
             "nvenc" => c.args(["-gpu", "0", "-forced-idr", "1", "-delay", "0", "-zerolatency", "1", "-rc-lookahead", "0"]),
             "qsv" if p.codec == Codec::H264 => c.args(["-async_depth", "1", "-forced_idr", "1", "-look_ahead", "0"]),
             "qsv" => c.args(["-async_depth", "1", "-forced_idr", "1"]),
+            "amf" if self.reorder => c.args(["-usage", "transcoding"]),
             "amf" => c.args(["-usage", "lowlatency"]),
             _ => c.args(["-async_depth", "1"]),
         };
-        c.args(["-f", "tee", &format!("[f=framecrc:flush_packets=1]pipe:2|[f={codec}:flush_packets=1]pipe:1")]);
+        if self.reorder {
+            // Keep the signed DTS origin in both tee and the timing stream.
+            c.args(["-avoid_negative_ts", "disabled"]);
+        }
+        let timing = if self.reorder { ":avoid_negative_ts=disabled" } else { "" };
+        c.args(["-f", "tee", &format!("[f=framecrc:flush_packets=1{timing}]pipe:2|[f={codec}:flush_packets=1]pipe:1")]);
         c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         Ok(c)
     }
@@ -222,16 +245,16 @@ impl Drop for Guard {
     }
 }
 
-type Output = Result<Option<Vec<u8>>>;
+type Output<T> = Result<Option<T>>;
 
 pub(super) struct Encoder {
     child: Guard,
     input: Option<SyncSender<Vec<u8>>>,
-    written: Receiver<Output>,
-    output: Receiver<Output>,
+    written: Receiver<Output<Vec<u8>>>,
+    output: Receiver<Output<Packet>>,
 }
 
-fn receive(rx: &Receiver<Output>, by: Instant) -> Output {
+fn receive<T>(rx: &Receiver<Output<T>>, by: Instant) -> Output<T> {
     rx.recv_timeout(by.saturating_duration_since(Instant::now())).map_err(|_| invalid("encoder stopped or stalled"))?
 }
 
@@ -245,8 +268,8 @@ impl Encoder {
         let (ack, written) = mpsc::sync_channel(1);
         // Even while the main thread waits for a write, every issued picture
         // including the current one has room for a full packet.
-        let outstanding = PREROLL - super::PROBE_PACKETS + DELAY + 1;
-        let (send, output) = mpsc::sync_channel(PREROLL.max(outstanding) as usize);
+        let outstanding = 2 * DELAY + 1;
+        let (send, output) = mpsc::sync_channel(install.preroll().max(outstanding) as usize);
         let started = Arc::new(AtomicU64::new(0));
         let writes = started.clone();
         thread::Builder::new().spawn(move || {
@@ -263,15 +286,17 @@ impl Encoder {
             drop(stdin);
             let _ = ack.send(Ok(None));
         })?;
+        let reorder = install.reorder;
         let (size, rate, codec) = ([p.width, p.height], p.rate, p.codec_name());
         thread::Builder::new().spawn(move || {
-            let mut stream = Packets::new(BufReader::new(stderr), stdout);
+            let mut stream = Packets::new(BufReader::new(stderr), stdout, reorder);
             let mut count = 0;
             loop {
                 let mut next = stream.next(size, rate, codec);
-                if matches!(next, Ok(Some(_))) {
+                if let Ok(Some(packet)) = &next {
                     count += 1;
-                    if count > started.load(Ordering::Acquire) {
+                    let submitted = started.load(Ordering::Acquire);
+                    if count > submitted || packet.pts as u64 >= submitted {
                         next = Err(invalid("unrequested encoder packet"));
                     }
                 }
@@ -297,7 +322,7 @@ impl Encoder {
         receive(&self.written, by)?.ok_or_else(|| invalid("picture pipe closed early"))
     }
 
-    pub fn packet(&self, by: Instant) -> Result<Vec<u8>> {
+    pub fn packet(&self, by: Instant) -> Result<Packet> {
         receive(&self.output, by)?.ok_or_else(|| invalid("encoder lost pictures"))
     }
 
