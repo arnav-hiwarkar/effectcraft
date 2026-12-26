@@ -1152,6 +1152,15 @@ impl<'a> Renderer<'a> {
                 i += 1;
                 continue;
             }
+            if visible[i].switches.adjustment {
+                let count = self.draw_adjustment_run(ctx, &visible[i..], canvas);
+                if count > 0 {
+                    previous_blur = None;
+                    i += count;
+                    blank = false;
+                    continue;
+                }
+            }
             if visible[i].is_3d() {
                 previous_blur = None;
                 let mut j = i;
