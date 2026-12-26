@@ -36,38 +36,49 @@ pub(crate) struct Frame {
 
 const SIDE: u32 = 16;
 
-/// Compare in draw order. A trim or insertion can shift an unchanged suffix.
-/// Mark both footprints, including the warp's own sampling margin. Outside
-/// those bounds a Normal warp just stores the already quantized backdrop.
-fn dirty(size: (u32, u32), mut old: &[Draw], mut now: &[Draw]) -> Vec<f32> {
-    while let (Some(a), Some(b)) = (old.last(), now.last()) {
-        if !a.same(b) {
-            break;
+// One bit per admitted layer, in bottom-to-top order. Use the shader's
+// clipped, inflated bounds including the sampling margin. A Normal warp
+// outside these bounds only stores its already quantized backdrop.
+fn coverage(size: (u32, u32), stack: &[Draw]) -> Vec<u32> {
+    let cols = size.0.div_ceil(SIDE);
+    let mut tiles = vec![0; (cols * size.1.div_ceil(SIDE)) as usize];
+    for (i, draw) in stack.iter().enumerate() {
+        let [x0, y0, x1, y1] = draw.plan.params.f[4].map(|x| x as u32);
+        for y in y0 / SIDE..y1.div_ceil(SIDE) {
+            for x in x0 / SIDE..x1.div_ceil(SIDE) {
+                tiles[(y * cols + x) as usize] |= 1 << i;
+            }
         }
-        old = &old[..old.len() - 1];
-        now = &now[..now.len() - 1];
     }
-    if old.is_empty() && now.is_empty() {
+    tiles
+}
+
+/// Pair the first contributing draws, then the second, etc. A reorder
+/// outside a tile cannot affect it. An extra draw (even a duplicate) can.
+fn held(mut old: u32, mut now: u32, matches: &[u32]) -> bool {
+    while old != 0 && now != 0 {
+        if matches[now.trailing_zeros() as usize] & (1 << old.trailing_zeros()) == 0 {
+            return false;
+        }
+        old &= old - 1;
+        now &= now - 1;
+    }
+    old == now
+}
+
+fn dirty(size: (u32, u32), old: &[Draw], now: &[Draw]) -> Vec<f32> {
+    if old.len() == now.len() && old.iter().zip(now).all(|(a, b)| a.same(b)) {
         return Vec::new();
     }
+    // Compare immutable sources and uniform bits once per pair, never per
+    // pixel. matches[i] identifies every exact counterpart in the old stack.
+    let matches: Vec<u32> = now.iter().map(|draw| old.iter().enumerate().fold(0, |bits, (i, prior)| bits | (u32::from(draw.same(prior)) << i))).collect();
     let cols = size.0.div_ceil(SIDE);
-    let mut marked = vec![false; (cols * size.1.div_ceil(SIDE)) as usize];
     let mut origins = Vec::new();
-    for i in 0..old.len().max(now.len()) {
-        if let (Some(a), Some(b)) = (old.get(i), now.get(i))
-            && a.same(b)
-        {
-            continue;
-        }
-        for draw in [old.get(i), now.get(i)].into_iter().flatten() {
-            let [x0, y0, x1, y1] = draw.plan.params.f[4].map(|x| x as u32);
-            for y in y0 / SIDE..y1.div_ceil(SIDE) {
-                for x in x0 / SIDE..x1.div_ceil(SIDE) {
-                    if !std::mem::replace(&mut marked[(y * cols + x) as usize], true) {
-                        origins.extend([(x * SIDE) as f32, (y * SIDE) as f32]);
-                    }
-                }
-            }
+    for (i, (a, b)) in coverage(size, old).into_iter().zip(coverage(size, now)).enumerate() {
+        if !held(a, b, &matches) {
+            let i = i as u32;
+            origins.extend([(i % cols * SIDE) as f32, (i / cols * SIDE) as f32]);
         }
     }
     origins
@@ -78,7 +89,7 @@ fn dirty(size: (u32, u32), mut old: &[Draw], mut now: &[Draw]) -> Vec<f32> {
 /// during planning only, subject to the existing upload budget.
 fn prepare<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, size: (u32, u32), mut budget: usize) -> Option<(Vec<Draw>, Vec<Arc<Buf>>)> {
     let layers = r.visible_layers(ctx);
-    if layers.len() > 32
+    if layers.len() > u32::BITS as usize
         || layers.iter().any(|l| {
             !matches!(l.source, LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text)
                 || l.is_3d()
@@ -249,6 +260,20 @@ mod tests {
             }
         }
         assert!(dirty(size, &old, &old).is_empty());
+    }
+
+    #[test]
+    fn disjoint_reordering_holds_but_duplicate_and_overlapping_draws_do_not() {
+        let body = Arc::new(Buf::default());
+        let left = || draw_at(&body, [0, 0, 16, 16], 0.5);
+        let right = || draw_at(&body, [16, 0, 32, 16], 0.5);
+        let wide = || draw_at(&body, [0, 0, 32, 16], 0.75);
+        let size = (32, 16);
+        let old = [left(), right(), wide()];
+        assert!(dirty(size, &old, &[right(), left(), wide()]).is_empty());
+        for now in [vec![right(), wide(), left()], vec![left(), left(), right(), wide()], vec![right(), wide()]] {
+            assert_eq!(dirty(size, &old, &now), [0.0, 0.0], "only the left tile changed");
+        }
     }
 
     fn scene(depth: BitDepth) -> Scene {
