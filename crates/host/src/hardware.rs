@@ -168,6 +168,7 @@ impl VideoAdapter {
             "svt-shm-p6",
             "svt-shm-p8",
             "svt-shm-p8-hold",
+            "svt-shm-p8-card",
             "svt-shm-p10",
         ]
         .iter()

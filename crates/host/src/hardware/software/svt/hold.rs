@@ -11,6 +11,10 @@ use super::*;
 const MAX_GROUP: u64 = 8 << 20;
 type Result<T> = std::result::Result<T, ExportError>;
 
+fn target_bytes(r: Request, frames: u32) -> u64 {
+    u64::from(r.target_kbps) * 125 * u64::from(frames) * u64::from(r.fps_den) / u64::from(r.fps_num)
+}
+
 pub(super) struct Plan {
     request: Request,
     remaining: usize,
@@ -20,7 +24,7 @@ pub(super) struct Plan {
 impl Plan {
     pub(super) fn reserve(r: Request) -> std::result::Result<Self, HardwareRefusal> {
         // Software::request has already bounded rate, group length and frame count.
-        let target = u64::from(r.target_kbps) * 125 * u64::from(r.keyint) * u64::from(r.fps_den) / u64::from(r.fps_num);
+        let target = target_bytes(r, r.keyint);
         let remaining = target.min(MAX_GROUP) as usize;
         let grant = if resources::enabled() || credits::enabled() {
             // The host separately reserves the two raw slots. Allow for the
@@ -134,6 +138,15 @@ impl Hold<'_> {
                 if self.seed.len() != r.keyint as usize {
                     return Err(invalid("incomplete seed"));
                 }
+                // The last partial group starts with a key. Even if the
+                // seed fits, repeating that prefix can exceed the movie's
+                // overall target. Check before replaying a single sample.
+                let whole = u64::from(r.frames / r.keyint);
+                let tail = (r.frames % r.keyint) as usize;
+                let bytes: u64 = self.seed.iter().enumerate().map(|(i, p)| p.data.len() as u64 * (whole + u64::from(i < tail))).sum();
+                if bytes > target_bytes(r, r.frames) {
+                    return Err(invalid("replayed movie exceeds payload budget"));
+                }
             }
         } else {
             let mut packet = self.seed.get((i % r.keyint) as usize).ok_or_else(|| invalid("missing seed packet"))?.clone();
@@ -178,6 +191,10 @@ impl HardwareJob for Hold<'_> {
 
     fn replayed_groups(&self) -> Option<u32> {
         Some((self.submitted / self.plan.request.keyint).saturating_sub(1))
+    }
+
+    fn av1_card_period(&self) -> Option<u32> {
+        Some(self.plan.request.keyint)
     }
 
     fn retains_planar_pair(&self) -> bool {
