@@ -1,0 +1,286 @@
+warning: unused field `repository` in `workspace.package`
+  --> Cargo.toml:11:1
+   |
+11 | repository = "https://github.com/storytold/effectcraft"
+   | ^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_package_fields` is set to `warn` by default
+help: consider removing the field `workspace.package.repository`
+warning: workspace (manifest) generated 1 warning
+    Updating git repository `https://github.com/storytold/egui.git`
+    Updating git repository `https://github.com/storytold/craft-libs`
+    Updating git repository `https://github.com/storytold/winit.git`
+    Updating crates.io index
+    Updating git repository `https://github.com/storytold/filmcraft`
+    Updating git repository `https://github.com/storytold/cpal`
+    Updating git repository `https://github.com/storytold/craft-ai-integrations`
+ Downloading crates ...
+  Downloaded adler2 v2.0.1
+  Downloaded block-buffer v0.10.4
+  Downloaded cfg-if v1.0.5
+  Downloaded cpufeatures v0.3.1
+  Downloaded arrayref v0.3.9
+  Downloaded core_detect v1.0.0
+  Downloaded arrayvec v0.7.8
+  Downloaded autocfg v1.5.1
+  Downloaded bitflags v2.13.2
+  Downloaded chacha20 v0.10.2
+  Downloaded crc32fast v1.5.2
+  Downloaded zeroize_derive v1.5.0
+  Downloaded crossbeam-deque v0.8.8
+  Downloaded zeroize v1.9.1
+  Downloaded zmij v1.0.23
+  Downloaded errno v0.3.14
+  Downloaded zune-core v0.5.3
+  Downloaded crossbeam-utils v0.8.23
+  Downloaded fdeflate v0.3.7
+  Downloaded digest v0.10.7
+  Downloaded polycool v0.4.0
+  Downloaded num-complex v0.4.6
+  Downloaded zune-jpeg v0.5.15
+  Downloaded rustversion v1.0.23
+  Downloaded zip v9.9.0
+  Downloaded either v1.18.0
+  Downloaded memchr v2.8.3
+  Downloaded zerocopy-derive v0.8.59
+  Downloaded rawpointer v0.2.1
+  Downloaded simdutf8 v0.1.5
+  Downloaded generic-array v0.14.7
+  Downloaded zlib-rs v0.6.8
+  Downloaded num-traits v0.2.19
+  Downloaded strict-num v0.1.1
+  Downloaded sha2 v0.10.9
+  Downloaded crypto-common v0.1.7
+  Downloaded scopeguard v1.2.0
+  Downloaded cpufeatures v0.2.17
+  Downloaded multiversion_no_op v1.0.0
+  Downloaded rayon v1.12.0
+  Downloaded itoa v1.0.18
+  Downloaded md-5 v0.10.6
+  Downloaded rand_xorshift v0.5.0
+  Downloaded rustc-hash v2.1.3
+  Downloaded byteorder-lite v0.1.0
+  Downloaded equivalent v1.0.2
+  Downloaded unarray v0.1.4
+  Downloaded thiserror v2.0.21
+  Downloaded unicode-linebreak v0.1.5
+  Downloaded version_check v0.9.5
+  Downloaded constant_time_eq v0.6.2
+  Downloaded rand_core v0.10.1
+  Downloaded thiserror-impl v2.0.21
+  Downloaded font-types v0.12.5
+  Downloaded fastrand v2.5.0
+  Downloaded web-time v1.1.0
+  Downloaded bytemuck_derive v1.12.1
+  Downloaded quote v1.0.47
+  Downloaded simd-adler32 v0.3.10
+  Downloaded unicode-ident v1.0.26
+  Downloaded smallvec v1.16.2
+  Downloaded tiny-skia-path v0.12.0
+  Downloaded getrandom v0.4.3
+  Downloaded flate2 v1.1.10
+  Downloaded lz4_flex v0.14.0
+  Downloaded num-integer v0.1.47
+  Downloaded proc-macro2 v1.0.107
+  Downloaded serde_core v1.0.229
+  Downloaded crossbeam-epoch v0.9.21
+  Downloaded log v0.4.34
+  Downloaded tempfile v3.27.0
+  Downloaded unicode-bidi v0.3.18
+  Downloaded bytemuck v1.25.2
+  Downloaded half v2.7.1
+  Downloaded matrixmultiply v0.3.11
+  Downloaded miniz_oxide v0.8.9
+  Downloaded once_cell v1.21.4
+  Downloaded serde_derive v1.0.229
+  Downloaded rayon-core v1.13.0
+  Downloaded euclid v0.22.14
+  Downloaded serde v1.0.229
+  Downloaded miniz_oxide v0.9.1
+  Downloaded indexmap v2.14.2
+  Downloaded rand v0.10.3
+  Downloaded typenum v1.20.1
+  Downloaded png v0.18.1
+  Downloaded typed-path v0.13.0
+  Downloaded hashbrown v0.17.1
+  Downloaded kurbo v0.13.1
+  Downloaded serde_json v1.0.154
+  Downloaded moxcms v0.8.1
+  Downloaded proptest v1.12.0
+  Downloaded chrono v0.4.45
+  Downloaded ndarray v0.17.2
+  Downloaded tiny-skia v0.12.0
+  Downloaded harfrust v0.12.0
+  Downloaded image v0.25.10
+  Downloaded syn v2.0.119
+  Downloaded syn v3.0.6
+  Downloaded zerocopy v0.8.59
+  Downloaded skrifa v0.44.0
+  Downloaded regex-syntax v0.8.11
+  Downloaded rustix v1.1.6
+  Downloaded encoding_rs v0.8.42
+  Downloaded read-fonts v0.41.0
+  Downloaded libc v0.2.189
+  Downloaded pxfm v0.1.30
+  Downloaded linux-raw-sys v0.12.1
+warning: profile package spec `filmcraft-av1` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+warning: profile package spec `filmcraft-dnx` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-dng`
+warning: profile package spec `filmcraft-h264` in profile `dev` did not match any packages
+warning: profile package spec `filmcraft-hevc` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-geom`
+warning: profile package spec `filmcraft-vp9` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.26
+   Compiling cfg-if v1.0.5
+   Compiling serde_core v1.0.229
+   Compiling serde v1.0.229
+   Compiling version_check v0.9.5
+   Compiling crossbeam-utils v0.8.23
+   Compiling autocfg v1.5.1
+   Compiling syn v3.0.6
+   Compiling generic-array v0.14.7
+   Compiling crossbeam-epoch v0.9.21
+   Compiling crossbeam-deque v0.8.8
+   Compiling typenum v1.20.1
+   Compiling rayon-core v1.13.0
+   Compiling thiserror v2.0.21
+   Compiling rustversion v1.0.23
+   Compiling crypto-common v0.1.7
+   Compiling block-buffer v0.10.4
+   Compiling num-traits v0.2.19
+   Compiling memchr v2.8.3
+   Compiling libc v0.2.189
+   Compiling zmij v1.0.23
+   Compiling rand_core v0.10.1
+   Compiling either v1.18.0
+   Compiling rayon v1.12.0
+   Compiling digest v0.10.7
+   Compiling serde_json v1.0.154
+   Compiling getrandom v0.4.3
+   Compiling simd-adler32 v0.3.10
+   Compiling itoa v1.0.18
+   Compiling adler2 v2.0.1
+   Compiling bitflags v2.13.2
+   Compiling miniz_oxide v0.9.1
+   Compiling md-5 v0.10.6
+   Compiling craft-cms v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling once_cell v1.21.4
+   Compiling syn v2.0.119
+   Compiling crc32fast v1.5.2
+   Compiling rustix v1.1.6
+   Compiling matrixmultiply v0.3.11
+   Compiling linux-raw-sys v0.12.1
+   Compiling serde_derive v1.0.229
+   Compiling thiserror-impl v2.0.21
+   Compiling bytemuck_derive v1.12.1
+   Compiling flate2 v1.1.10
+   Compiling constant_time_eq v0.6.2
+   Compiling encoding_rs v0.8.42
+   Compiling core_detect v1.0.0
+   Compiling rawpointer v0.2.1
+   Compiling fastrand v2.5.0
+   Compiling tempfile v3.27.0
+   Compiling craft-color v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-color-transform v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-geom v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/geom)
+   Compiling effectcraft-color v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/color)
+   Compiling craft-time v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-keyframe v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/keyframe)
+   Compiling bytemuck v1.25.2
+   Compiling arrayvec v0.7.8
+   Compiling craft-exr v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling smallvec v1.16.2
+   Compiling num-integer v0.1.47
+   Compiling num-complex v0.4.6
+   Compiling multiversion_no_op v1.0.0
+   Compiling scopeguard v1.2.0
+   Compiling simdutf8 v0.1.5
+   Compiling equivalent v1.0.2
+   Compiling log v0.4.34
+   Compiling cpufeatures v0.2.17
+   Compiling hashbrown v0.17.1
+   Compiling sha2 v0.10.9
+   Compiling indexmap v2.14.2
+   Compiling effectcraft-raster v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/raster)
+   Compiling zeroize_derive v1.5.0
+   Compiling ndarray v0.17.2
+   Compiling polycool v0.4.0
+   Compiling font-types v0.12.5
+   Compiling craft-media v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling zeroize v1.9.1
+   Compiling craft-ecproj-format v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling chrono v0.4.45
+   Compiling craft-codepage v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling typed-path v0.13.0
+   Compiling zip v9.9.0
+   Compiling craft-mime v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-project v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/project)
+   Compiling effectcraft-segment v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/segment)
+   Compiling read-fonts v0.41.0
+   Compiling kurbo v0.13.1
+   Compiling miniz_oxide v0.8.9
+   Compiling fdeflate v0.3.7
+   Compiling arrayref v0.3.9
+   Compiling web-time v1.1.0
+   Compiling pxfm v0.1.30
+   Compiling strict-num v0.1.1
+   Compiling zune-core v0.5.3
+   Compiling zerocopy v0.8.59
+   Compiling zune-jpeg v0.5.15
+   Compiling tiny-skia-path v0.12.0
+   Compiling effectcraft-track v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/track)
+   Compiling moxcms v0.8.1
+   Compiling png v0.18.1
+   Compiling craft-zip v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling zerocopy-derive v0.8.59
+   Compiling cpufeatures v0.3.1
+   Compiling zlib-rs v0.6.8
+   Compiling byteorder-lite v0.1.0
+   Compiling rustc-hash v2.1.3
+   Compiling linesweeper v0.5.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling image v0.25.10
+   Compiling craft-mesh v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling chacha20 v0.10.2
+   Compiling tiny-skia v0.12.0
+   Compiling skrifa v0.44.0
+   Compiling harfrust v0.12.0
+   Compiling rand v0.10.3
+   Compiling rand_xorshift v0.5.0
+   Compiling unicode-bidi v0.3.18
+   Compiling unicode-linebreak v0.1.5
+   Compiling regex-syntax v0.8.11
+   Compiling unarray v0.1.4
+   Compiling proptest v1.12.0
+   Compiling effectcraft-text v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/text)
+   Compiling effectcraft-path v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/path)
+   Compiling effectcraft-model v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/model)
+   Compiling half v2.7.1
+   Compiling effectcraft-effects v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/effects)
+   Compiling craft-texture v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling lz4_flex v0.14.0
+   Compiling effectcraft-render v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/render)
+error[E0505]: cannot move out of `dc` because it is borrowed
+    --> crates/render/src/disk_cache.rs:3307:14
+     |
+3298 | ...   let put = |key, files: &ReadFiles| dc.put_encoded(key, unit.clone(), files, dc.drop_generation(), std::time::SystemTime::now...
+     |                 ------------------------ -- borrow occurs due to use in closure
+     |                 |
+     |                 borrow of `dc` occurs here
+...
+3307 | ...   drop(dc);
+     |            ^^ move out of `dc` occurs here
+...
+3315 | ...   assert!(put(1, &now()));
+     |               --- borrow later used here
+
+For more information about this error, try `rustc --explain E0505`.
+error: could not compile `effectcraft-render` (lib test) due to 1 previous error
+warning: build failed, waiting for other jobs to finish...
