@@ -342,6 +342,20 @@ impl OpusTrack {
         if finish { self.end } else { until.to_units_floor(i64::from(OPUS_RATE)).min(self.end) }
     }
 
+    /// A silent leader supplies no PCM. Mix the first audible follower's
+    /// interval once, before workers borrow it, without advancing any track.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn seed_mix(&self, job: &Cx, until: Tick, finish: bool, mix: &mut OpusMix) {
+        if mix.first.is_some() || !self.enabled() {
+            return;
+        }
+        let Some(n) = self.boundary(until, finish).checked_sub(self.cursor) else { return };
+        if (1..=i64::from(OPUS_RATE)).contains(&n) {
+            let start = Tick::from_units(self.cursor, i64::from(OPUS_RATE));
+            mix.first = Some((start, crate::encode::mix_channels(job, start, n as usize, OPUS_RATE, 2)));
+        }
+    }
+
     /// Workers only see immutable, complete PCM. Decline before touching
     /// history on a different interval, a slow frame or an empty last mix.
     #[cfg(not(target_arch = "wasm32"))]

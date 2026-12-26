@@ -145,13 +145,13 @@ struct EncodedAudio {
 }
 
 impl EncodedAudio {
-    fn prepare(job: &Cx, rungs: &mut [Rung], until: Tick, last: bool, mix: &OpusMix) -> Option<Self> {
+    fn prepare(job: &Cx, rungs: &mut [Rung], until: Tick, last: bool, mix: &mut OpusMix) -> Option<Self> {
         let independent = |r: &Rung| !r.share_opus && r.writer.audio.enabled();
         let count = rungs.iter().filter(|r| independent(r)).count();
-        if count < 2 || !mix.fits_parallel_group() || stopped(job) {
+        if count < 2 || stopped(job) {
             return None;
         }
-        let width = count.min(rayon::current_num_threads());
+        let width = count.min(rayon::current_num_threads()).min(job.cpu_cap().unwrap_or(usize::MAX));
         if width < 2 {
             return None;
         }
@@ -159,6 +159,12 @@ impl EncodedAudio {
         // scratch headroom. No new thread pool and no queued file writes.
         let grant = crate::resources::try_acquire(width, count << 20, 0)?;
         let mux = if credits::enabled() { Some(credits::try_acquire(Stage::Mux, count << 18)?) } else { None };
+        let first = rungs.iter().find(|r| independent(r))?;
+        job.timed(Phase::Audio, || first.writer.audio.seed_mix(job, until, last, mix));
+        if !mix.fits_parallel_group() || stopped(job) {
+            return None;
+        }
+        let mix = &*mix;
         let tracks: Vec<_> = rungs.iter_mut().map(|r| independent(r).then_some(&mut r.writer.audio)).collect();
         let packets = job.timed(Phase::Audio, || {
             tracks
