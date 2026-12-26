@@ -25,6 +25,7 @@ struct Verified<T> {
 }
 
 /// Retained until publication. Recheck source stamps even after the last packet.
+#[derive(PartialEq, Eq)]
 pub struct Sources {
     files: EntryFiles,
     generation: u64,
@@ -36,6 +37,22 @@ impl Sources {
     /// separately bounds the number of snapshots and their fixed overhead.
     pub fn list_bytes(&self) -> usize {
         self.files.files().iter().map(|file| std::mem::size_of_val(file) + file.path.len()).sum()
+    }
+
+    /// Check every retained list at one cache invalidation boundary. A reload
+    /// of an early source while a later list is being statted must still win.
+    /// All filesystem calls happen before taking the queue lock.
+    pub fn all_unchanged(snapshots: &[Self], cache: &DiskCache) -> bool {
+        if snapshots.is_empty() {
+            return true;
+        }
+        // Retained lists have already checked any drops pending at open.
+        if !snapshots.iter().all(|s| s.drops.1.is_empty() && s.files.unchanged(None)) {
+            return false;
+        }
+        let Ok(queue) = cache.queue.0.lock() else { return false };
+        let generation = cache.history_slot.load(Ordering::Acquire) & !1;
+        queue.purges == 0 && snapshots.iter().all(|s| s.generation == generation && !queue.drops.stale(s.files.files().iter().map(|f| &f.path), s.drops.0))
     }
 
     pub fn unchanged(&self, cache: &DiskCache) -> bool {

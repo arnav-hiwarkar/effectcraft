@@ -405,6 +405,13 @@ impl<T> Held<T> {
 /// A finished frame that can take over a part of another one.
 pub(crate) trait Picture: Send + Sync + Sized {
     type History: Default + Send;
+    type Packing: Copy + Send + Sync;
+
+    fn from_bytes(input: Self::Packing, rgba: Vec<u8>, size: (u32, u32)) -> Self;
+
+    fn from_rows(_input: Self::Packing, _rows: &effectcraft_render::ByteRows<'_>, _size: (u32, u32)) -> Option<Self> {
+        None
+    }
 
     /// Apply a draw in frame order. Only movie planes can reuse an earlier patch.
     fn patch_frame(self: &Arc<Self>, part: Vec<u8>, rect: PxRect, (w, _): (u32, u32), _k: u64, _: &mut Self::History) -> Option<Arc<Self>> {
@@ -433,6 +440,11 @@ pub(crate) fn patch<T: Copy>(frame: &mut [T], part: &[T], rect: PxRect, w: u32, 
 
 impl Picture for Vec<u8> {
     type History = ();
+    type Packing = ();
+
+    fn from_bytes((): (), rgba: Vec<u8>, _: (u32, u32)) -> Self {
+        rgba
+    }
 
     fn patched(&self, part: &[u8], rect: PxRect, w: u32) -> Option<Self> {
         let mut out = self.clone();
@@ -518,6 +530,7 @@ pub(crate) struct Cx<'a> {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) frontier_pictures: Option<Arc<crate::frontier::Pictures>>,
     sequence_overlap: std::sync::atomic::AtomicU64,
+    pub(crate) matte_hits: std::sync::atomic::AtomicU64,
     pub png: std::sync::OnceLock<crate::sequence_encode::Png>,
     pub vector_failure: std::sync::OnceLock<String>,
     /// [`Renderer::partial`]
@@ -720,6 +733,7 @@ impl<'a> Cx<'a> {
         }
         let cx = Cx {
             sequence_overlap: Default::default(),
+            matte_hits: Default::default(),
             png: Default::default(),
             vector_failure: Default::default(),
             partial: Default::default(),
@@ -837,6 +851,10 @@ impl<'a> Cx<'a> {
                 let mut label = describe_encoder(self.job.output, self.hardware.get());
                 if let Some(png @ crate::sequence_encode::Png::Level(_)) = self.png.get() {
                     label.push_str(&format!(", {}", png.description()));
+                }
+                let hits = self.matte_hits.load(std::sync::atomic::Ordering::Relaxed);
+                if hits > 0 {
+                    label.push_str(&format!(", {hits} matte encodes reused"));
                 }
                 let scheduled = self.sequence_overlap.load(std::sync::atomic::Ordering::Relaxed);
                 if scheduled > 0 {
@@ -1153,14 +1171,7 @@ impl<'a> Cx<'a> {
 
     /// One immutable picture for the entire interval. Both shared callers keep
     /// their packer fixed for the life of Held. No converted sample changes place.
-    fn certified_picture<T: Picture>(
-        &self,
-        comp: &Comp,
-        ks: &[u64],
-        before: Option<&Last<T>>,
-        renderer: &Renderer<'_>,
-        make: &(impl Fn(u64, Vec<u8>) -> T + Sync),
-    ) -> Option<Last<T>> {
+    fn certified_picture<T: Picture>(&self, comp: &Comp, ks: &[u64], before: Option<&Last<T>>, renderer: &Renderer<'_>, input: T::Packing) -> Option<Last<T>> {
         if !self.can_hold() || self.kept.is_some() || !std::ptr::eq(comp, self.comp()?) || self.choice()?.renderer != crate::JobRenderer::Cpu {
             return None;
         }
@@ -1178,8 +1189,10 @@ impl<'a> Cx<'a> {
             // shared(). There are no nested layers or reads in an admitted job.
             let FrameSample::Progressive(t) = self.job.settings.sample(comp, first) else { return None };
             let to = self.pack(comp, Channels::Rgb);
-            let draw = |_, _| renderer.comp_frame_cpu_packed(self.job.comp, t, to);
-            Arc::new(self.render_frames(vec![first], draw, make).pop()?)
+            let size = (comp.width, comp.height);
+            let draw =
+                |_, _| renderer.comp_frame_cpu_packed_with(self.job.comp, t, to, |rows| if self.cpu_sink { T::from_rows(input, rows, size) } else { None });
+            Arc::new(self.render_frames(vec![first], draw, |_, px| px.unwrap_or_else(|bytes| T::from_bytes(input, bytes, size))).pop()?)
         };
         if !self.can_hold() {
             return None;
@@ -1190,7 +1203,7 @@ impl<'a> Cx<'a> {
     }
 
     /// Output frames `ks`, `w` × `h`, drawn only where they share little with the frame before
-    /// them: by `make` from their [`Cx::pixels`], or by `render` where nothing is known of how they
+    /// them: by packing their [`Cx::pixels`], or by `render` where nothing is known of how they
     /// are drawn. One frame of each run that shows one picture ([`Cx::runs`]) is made, and one that differs from the frame before in a part has that part drawn. `held` has the
     /// frames before `ks`.
     pub async fn shared<T: Picture>(
@@ -1199,7 +1212,7 @@ impl<'a> Cx<'a> {
         ks: Vec<u64>,
         held: &Held<T>,
         (channels, w, h): (Channels, u32, u32),
-        make: impl Fn(u64, Vec<u8>) -> T + Sync + Send,
+        input: T::Packing,
         render: impl AsyncFnOnce(Vec<u64>) -> Vec<T>,
     ) -> Vec<Arc<T>> {
         let t = Instant::now();
@@ -1217,7 +1230,7 @@ impl<'a> Cx<'a> {
             && channels == Channels::Rgb
             && (w, h) == (comp.width, comp.height)
             && let Some(r) = &plain
-            && let Some(last) = self.certified_picture(comp, &ks, before.as_ref(), r, &make)
+            && let Some(last) = self.certified_picture(comp, &ks, before.as_ref(), r, input)
         {
             let out = vec![Arc::clone(&last.picture); ks.len()];
             *held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(last);
@@ -1265,7 +1278,7 @@ impl<'a> Cx<'a> {
             self.draw_nested(comp, &ks_new);
             // (parts and whole frames side by side: one after the other would leave cores idle)
             let part_of = |k: u64| draw.iter().find_map(|(first, d)| if let Damage::Rect(rect) = d { (*first == k).then_some(*rect) } else { None });
-            let logged = |k: u64, draw: &dyn Fn(&Renderer) -> Vec<u8>| {
+            let logged = |k: u64, draw: &dyn Fn(&Renderer) -> Result<T, Vec<u8>>| {
                 let Some(log) = self.kept.as_ref().map(|k| k.log()) else { return draw(r) };
                 let px = {
                     let mut own = self.renderer_on(on);
@@ -1279,20 +1292,29 @@ impl<'a> Cx<'a> {
                 Some(rect) => {
                     let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
                     let t = time(k)?;
-                    Some(logged(k, &|r| r.comp_region_packed(self.job.comp, t, rect, self.pack(comp, channels))))
+                    Some(logged(k, &|r| Err(r.comp_region_packed(self.job.comp, t, rect, self.pack(comp, channels)))))
                 }
                 None => Some(match time(k) {
                     Some(t) => {
                         let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
-                        logged(k, &|r| r.comp_frame_cpu_packed(self.job.comp, t, self.pack(comp, channels)))
+                        logged(k, &|r| {
+                            r.comp_frame_cpu_packed_with(self.job.comp, t, self.pack(comp, channels), |rows| {
+                                if self.cpu_sink && channels == Channels::Rgb && on == crate::JobRenderer::Cpu {
+                                    T::from_rows(input, rows, (w, h))
+                                } else {
+                                    None
+                                }
+                            })
+                        })
                     }
-                    None => self.pixels(&self.frame_on(comp, k, on), comp, channels, w, h),
+                    None => Err(self.pixels(&self.frame_on(comp, k, on), comp, channels, w, h)),
                 }),
             };
             let drawn = self.render_frames(ks_new, pixels, |k, px| {
-                Some(match part_of(k) {
-                    Some(rect) => Drawn::Part(rect, px?),
-                    None => Drawn::Whole(make(k, px?)),
+                Some(match (px?, part_of(k)) {
+                    (Ok(picture), _) => Drawn::Whole(picture),
+                    (Err(bytes), Some(rect)) => Drawn::Part(rect, bytes),
+                    (Err(bytes), None) => Drawn::Whole(T::from_bytes(input, bytes, (w, h))),
                 })
             });
             self.phases.add(Stage::Render, t);
@@ -1992,7 +2014,6 @@ impl<'a> Cx<'a> {
     fn gop_hold_source(&self, comp: &Comp) -> bool {
         use effectcraft_project::{AutoOrient, FrameBlend, GroupKind, ItemKind, LayerSource, Node};
         self.job.accel.is_none()
-            && self.job.options.kept.is_none()
             && self.job.options.hardware.is_none()
             && self.job.options.strict_footage
             && self.frame_times.is_none()
@@ -2030,30 +2051,55 @@ impl<'a> Cx<'a> {
     /// Indices in this pass can be a key interval apart. Certify each of them individually.
     /// Never patch from a neighbour or keep a picture for a later pass.
     async fn held_gop_frames(&self, comp: &Comp, ks: &[u64], (w, h): (u32, u32), input: Input) -> Option<Vec<Pixels>> {
-        if !self.sound() || self.choice()?.renderer != crate::JobRenderer::Cpu || !self.takes_planes(comp, (w, h)) {
+        if !self.can_hold() || self.choice()?.renderer != crate::JobRenderer::Cpu || !self.takes_planes(comp, (w, h)) {
             return None;
         }
+        let Input::Yuv420(expected) = input else { return None };
+        // Passes are bounded by the number of parallel GOPs. Reuse an earlier
+        // pose even if another GOP between the two is showing a different one.
         let runs = self.timed(Stage::Render, || self.runs(comp, ks));
-        if runs.len() == ks.len() || !self.sound() {
+        let mut keys = Vec::new();
+        let mut firsts = Vec::new();
+        let mut order = Vec::with_capacity(ks.len());
+        for (key, run) in runs {
+            let first = *run.first()?;
+            let slot = key.and_then(|k| keys.iter().position(|seen| *seen == Some(k))).unwrap_or_else(|| {
+                keys.push(key);
+                firsts.push(first);
+                keys.len() - 1
+            });
+            order.extend(std::iter::repeat_n(slot, run.len()));
+        }
+        if firsts.len() == ks.len() || !self.can_hold() {
             return None;
         }
-        let firsts = runs.iter().map(|(_, run)| run.first().copied()).collect::<Option<Vec<_>>>()?;
-        let pictures = self.frames(comp, firsts, |_, img| input.pack(self, comp, &img, Channels::Rgb, w, h)).await;
-        if pictures.len() != runs.len() || !self.sound() {
+        let pictures = if self.use_cpu_sink(Channels::Rgb, input) {
+            self.cpu_sink_frames(comp, firsts.clone(), (w, h), input)
+        } else {
+            self.frames(comp, firsts.clone(), |_, img| input.pack(self, comp, &img, Channels::Rgb, w, h)).await
+        };
+        if pictures.len() != firsts.len() || !self.can_hold() {
             return None;
         }
-        let mut out = Vec::with_capacity(ks.len());
-        for ((key, run), picture) in runs.into_iter().zip(pictures) {
-            if run.len() == 1 {
-                out.push(picture);
-            } else {
-                key?;
-                let Pixels::Yuv420(_, frame) = picture else { return None };
-                let shared = Arc::new(frame);
-                out.extend(run.iter().map(|_| Pixels::Held420(Arc::clone(&shared))));
+        let mut shared = Vec::with_capacity(pictures.len());
+        for picture in pictures {
+            let Pixels::Yuv420(mode, Frame420::Bits8(planes)) = picture else { return None };
+            if mode != expected || !planes.fits(w, h) {
+                return None;
+            }
+            shared.push(Arc::new(Frame420::Bits8(planes)));
+        }
+        if let Some(kept) = &self.kept {
+            // Snapshot before recording any duplicates. A missing read log
+            // cannot stand in for a known empty one, even on generated art.
+            let files = firsts.iter().map(|&k| kept.files(k)).collect::<Option<Vec<_>>>()?;
+            for (&k, &slot) in ks.iter().zip(&order) {
+                if k != firsts[slot] {
+                    kept.note(k, files[slot].clone());
+                }
             }
         }
-        (out.len() == ks.len()).then_some(out)
+        Some(order.into_iter().map(|slot| Pixels::Held420(Arc::clone(&shared[slot]))).collect())
     }
 
     fn can_hold(&self) -> bool {
@@ -2424,9 +2470,8 @@ impl<'a> Cx<'a> {
         {
             return out;
         }
-        let make = |_: u64, px: Vec<u8>| cpu_input.of_rgba8(px, w, h);
         let render = |_: u64, img: Image| cpu_input.pack(self, comp, &img, channels, w, h);
-        self.shared(comp, ks, held, (channels, w, h), make, async |ks| match self.plane_source(input) {
+        self.shared(comp, ks, held, (channels, w, h), cpu_input, async |ks| match self.plane_source(input) {
             _ if self.use_cpu_sink(channels, input) => self.cpu_sink_frames(comp, ks, (w, h), input),
             // Frames the accelerator can convert itself come back as planes (12 MB, 25 at 10 bits,
             // instead of 133 MB of RGBA f32 read back at 4K); everything else renders and converts.
@@ -4704,6 +4749,28 @@ mod tests {
         other.exact_holds = true;
         let next = block_on(other.movie_frames(other.comp().unwrap(), vec![7], &held, size, Input::Yuv420(mean)));
         assert!(!Arc::ptr_eq(&repacked[0], &next[0]));
+
+        // The ordinary generated-art path also sees A B A in one scheduler
+        // pass, and a kept export must record all three dependencies.
+        let dir = tempfile::tempdir().unwrap();
+        let cache = effectcraft_render::disk_cache::DiskCache::open(dir.path(), 1 << 20).unwrap();
+        let kept_job = Job {
+            output: &OutputModule::for_format(OutputFormat::Hevc),
+            options: crate::JobOptions { strict_footage: true, kept: Some(cache.as_ref()), ..Default::default() },
+            ..job
+        };
+        let mut kept_cx = Cx::new(&kept_job);
+        kept_cx.exact_holds = false;
+        kept_cx.sparse_tiles = false;
+        assert!(kept_cx.gop_hold_source(comp));
+        kept_cx.gop_holds.set(true).unwrap();
+        let batch = block_on(kept_cx.gop_frames(comp, indices.to_vec(), size, Input::Yuv420(to), false));
+        let [Pixels::Held420(left), Pixels::Held420(middle), Pixels::Held420(right)] = batch.as_slice() else { panic!("missing kept poses") };
+        assert!(Arc::ptr_eq(left, right));
+        assert_eq!((left, middle, right), (a, b, c));
+        let reads = kept_cx.kept.as_ref().unwrap();
+        assert_eq!(reads.files(0).unwrap().since(), reads.files(8).unwrap().since());
+        assert!(reads.files(4).is_some());
     }
 
     #[test]

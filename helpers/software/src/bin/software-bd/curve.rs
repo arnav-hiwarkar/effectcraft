@@ -1,11 +1,12 @@
 //! Average log ratios on the intersection of two decoded quality ranges.
 //! Each point covers the same film, so the duration factor in bitrate cancels.
 
+#[derive(Clone)]
 pub(super) struct Point {
     pub kbps: u32,
     pub bytes: u64,
-    pub quality: [f64; 3],
-    pub micros: u64,
+    pub quality: Vec<f64>,
+    pub micros: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -13,16 +14,16 @@ pub(super) struct Delta {
     pub low: f64,
     pub high: f64,
     pub log_rate: f64,
-    pub log_speed: f64,
+    pub log_speed: Option<f64>,
 }
 
 pub(super) fn compare(base: &[Point], candidate: &[Point], plane: usize) -> Result<Delta, &'static str> {
     // Both ladders are in increasing requested bitrate order. Do not sort
     // by quality, remove inconvenient points or extrapolate either tail.
     let qualities = |points: &[Point]| -> Result<Vec<f64>, &'static str> {
-        let q: Vec<_> = points.iter().map(|p| p.quality[plane]).collect();
-        if q.len() < 4 || q.iter().any(|v| !v.is_finite() || *v <= 0.0) {
-            return Err("need at least four finite positive PSNRs per curve");
+        let q: Vec<_> = points.iter().map(|p| p.quality.get(plane).copied()).collect::<Option<_>>().ok_or("missing quality metric")?;
+        if q.len() < 4 || q.iter().any(|v| !v.is_finite() || (plane < 3 && *v <= 0.0)) {
+            return Err("need four finite scores per curve and positive PSNR");
         }
         if points.windows(2).any(|w| w[0].kbps >= w[1].kbps || w[0].bytes >= w[1].bytes) || q.windows(2).any(|w| w[0] >= w[1]) {
             return Err("repeated or reversed target, actual bytes or quality");
@@ -38,15 +39,15 @@ pub(super) fn compare(base: &[Point], candidate: &[Point], plane: usize) -> Resu
             return Err("need four points from each encoder inside the common quality interval");
         }
     }
-    let mean = |q: &[f64], points: &[Point], value: fn(&Point) -> u64| {
-        let logs: Vec<_> = points.iter().map(|p| (value(p) as f64).ln()).collect();
-        integral(q, &logs, low, high) / (high - low)
+    let mean = |q: &[f64], logs: Vec<f64>| integral(q, &logs, low, high) / (high - low);
+    let bytes = |points: &[Point]| points.iter().map(|p| (p.bytes as f64).ln()).collect();
+    let time = |points: &[Point]| points.iter().map(|p| p.micros.map(|us| (us as f64).ln())).collect::<Option<Vec<_>>>();
+    let log_rate = mean(&b, bytes(candidate)) - mean(&a, bytes(base));
+    let log_speed = match (time(base), time(candidate)) {
+        (Some(left), Some(right)) => Some(mean(&a, left) - mean(&b, right)),
+        _ => None,
     };
-    let bytes = |p: &Point| p.bytes;
-    let time = |p: &Point| p.micros;
-    let log_rate = mean(&b, candidate, bytes) - mean(&a, base, bytes);
-    let log_speed = mean(&a, base, time) - mean(&b, candidate, time);
-    if !log_rate.is_finite() || !log_speed.is_finite() {
+    if !log_rate.is_finite() || log_speed.is_some_and(|s| !s.is_finite()) {
         return Err("non-finite integral");
     }
     Ok(Delta { low, high, log_rate, log_speed })
@@ -106,7 +107,7 @@ mod tests {
     use super::*;
 
     fn ladder(indices: &[u32], bytes: u64, micros: u64) -> Vec<Point> {
-        indices.iter().map(|&i| Point { kbps: 100 + i, bytes: bytes << i, quality: [30.0 + f64::from(i); 3], micros }).collect()
+        indices.iter().map(|&i| Point { kbps: 100 + i, bytes: bytes << i, quality: vec![30.0 + f64::from(i); 3], micros: Some(micros) }).collect()
     }
 
     #[test]
@@ -116,7 +117,7 @@ mod tests {
         let result = compare(&a, &b, 0).unwrap();
         assert!(result.low > a[0].quality[0] && result.high < b[4].quality[0]);
         assert!((result.log_rate.exp() - 0.75).abs() < 1e-10);
-        assert!((result.log_speed.exp() - 3.0).abs() < 1e-10);
+        assert!((result.log_speed.unwrap().exp() - 3.0).abs() < 1e-10);
     }
 
     #[test]
@@ -135,5 +136,22 @@ mod tests {
         b[2].quality[2] = b[1].quality[2];
         assert!(compare(&a, &b, 0).is_ok());
         assert!(compare(&a, &b, 2).is_err());
+    }
+
+    #[test]
+    fn signed_clipped_bd_rate_agrees_with_scipy() {
+        // Original synthetic ladders. SciPy 1.11.4 PchipInterpolator(q, log(bytes))
+        // integrated from -8 to 62, then 100 * expm1((candidate - base) / 70).
+        let points = |q: &[i32], r: &[u64]| -> Vec<Point> {
+            q.iter()
+                .zip(r)
+                .enumerate()
+                .map(|(i, (&score, &bytes))| Point { kbps: 100 + i as u32, bytes, quality: vec![30.0, 31.0, 32.0, 85.0, f64::from(score)], micros: None })
+                .collect()
+        };
+        let a = points(&[-12, 8, 21, 33, 49, 62], &[90, 170, 330, 540, 790, 1110]);
+        let b = points(&[-8, 7, 25, 31, 43, 56, 71], &[74, 155, 290, 410, 580, 855, 1390]);
+        let result = compare(&a, &b, 4).unwrap();
+        assert!((100.0 * result.log_rate.exp_m1() + 15.187718995202552).abs() < 1e-10);
     }
 }

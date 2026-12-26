@@ -143,10 +143,13 @@ diff --git a/crates/video/src/hevc/encode/mod.rs b/crates/video/src/hevc/encode/
      }
  
      pub fn config(&self) -> &EncoderConfig {
-@@ -302,7 +325,25 @@
+@@ -302,7 +325,28 @@
          &self.cfg
      }
  
++    #[doc(hidden)]
++    pub const RENDER_HINTS: bool = true;
++
 +    /// One call, one picture. Each tuple holds half-open visible bounds,
 +    /// backward quarter-pixel displacement and a protection request (-1 or 0).
 +    /// The return count measures verified motion searches, including trials
@@ -169,7 +172,7 @@ diff --git a/crates/video/src/hevc/encode/mod.rs b/crates/video/src/hevc/encode/
      pub fn set_qp(&mut self, qp: u8) -> Result<(), Error> {
          if qp > 51 || self.rc.is_some() {
              return Err(Error::InvalidConfig(format!("QP {qp} cannot be set")));
-@@ -405,3 +446,6 @@
+@@ -405,3 +449,6 @@
          let refp = if idr { None } else { self.reference.as_ref() };
          let mut fc = FrameCoder::new(frame::FrameConfig { bit_depth: bd, width: w, height: h, kind, slice_qp: qp }, &src, refp, me.as_ref());
 +        if !idr {
