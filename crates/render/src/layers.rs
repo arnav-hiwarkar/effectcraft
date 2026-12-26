@@ -912,10 +912,69 @@ impl<'a> Renderer<'a> {
             })
             .map(|l| (l, ctx.opacity(l) as f32 * self.opacity_mul))
             .collect();
-        if !run.is_empty() {
+        if !run.is_empty() && !self.adjust_by_channel(ctx, &run, canvas) {
             self.adjust_canvas(ctx, &run, canvas, None);
         }
         run.len()
+    }
+
+    /// For independent channels, the whole sequence is one lookup including
+    /// layer boundaries. Both blending-space conversions are curves only.
+    fn adjust_by_channel(&self, ctx: &EvalCtx, run: &[(&Layer, f32)], canvas: &mut Canvas) -> bool {
+        use crate::pointwise::{Channels, independent_channels};
+        if self.clip.is_some() || self.pipe.levels.is_none() {
+            return false;
+        }
+        for &(layer, _) in run {
+            if !matches!(
+                layer.blend_mode,
+                BlendMode::Normal
+                    | BlendMode::Screen
+                    | BlendMode::Multiply
+                    | BlendMode::Add
+                    | BlendMode::Overlay
+                    | BlendMode::SoftLight
+                    | BlendMode::HardLight
+                    | BlendMode::Lighten
+                    | BlendMode::Darken
+                    | BlendMode::Difference
+            ) {
+                return false;
+            }
+            if layer.switches.effects
+                && let Some(fx) = layer.effects()
+            {
+                for g in fx.groups().filter(|g| g.enabled) {
+                    let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { return false };
+                    if !independent_channels(effect, || effectcraft_effects::flatten_params(g, &mut |pr| ctx.value(layer, pr)).e("channel")) {
+                        return false;
+                    }
+                }
+            }
+        }
+        let count = (canvas.width as usize).saturating_mul(canvas.height as usize);
+        let Some(table) = Channels::build(self.pipe, count, |mut data| {
+            let n = data.len();
+            for &(layer, opacity) in run {
+                self.adjust_band(ctx, layer, &mut data, Band { stride: n, cols: 0..n, offset: [0.0; 2], matte: None }, opacity);
+            }
+            data
+        }) else {
+            return false;
+        };
+        // A miss is a compact row of original pixels. With full coverage the
+        // adjustment has no spatial inputs, including at the layer boundaries.
+        match canvas.bytes() {
+            Some(px) => table.map_bytes(px, |row| {
+                let size = (row.len() as u32, 1);
+                self.adjust_in_bands(ctx, run, (row, size), None);
+            }),
+            None => table.map_floats(&mut canvas.image().data, |row| {
+                let size = (row.len() as u32, 1);
+                self.adjust_in_bands(ctx, run, (row, size), None);
+            }),
+        }
+        true
     }
 
     /// Adjustment layer: effects applied to the comp below, limited to the layer's footprint

@@ -11,9 +11,13 @@ use crate::{Buf, FxStep, Image};
 /// only on its own input and alpha. This survives premultiplication, clamping
 /// to rounded alpha, and composition of any number of these operations.
 fn independent(step: &FxStep) -> bool {
-    match step.spec.id {
-        "ec.channel.invert" => matches!(step.ctx.params.e("channel"), 0..=3 | effectcraft_effects::INVERT_ALPHA),
-        "ec.stylize.ccthreshold" => matches!(step.ctx.params.e("channel"), 1 | 3),
+    independent_channels(step.spec.id, || step.ctx.params.e("channel"))
+}
+
+pub(crate) fn independent_channels(id: &str, channel: impl FnOnce() -> u32) -> bool {
+    match id {
+        "ec.channel.invert" => matches!(channel(), 0..=3 | effectcraft_effects::INVERT_ALPHA),
+        "ec.stylize.ccthreshold" => matches!(channel(), 1 | 3),
         "ec.channel.arithmetic"
         | "ec.channel.removecolormatting"
         | "ec.color.brightnesscontrast"
@@ -51,7 +55,7 @@ fn evaluate(pipe: Pipe, steps: &[FxStep], data: Vec<Px>) -> Vec<Px> {
 
 /// All opaque input codes in one ramp. A grey pixel carries three independent
 /// queries, even if an effect changes alpha midway through the stack.
-struct Channels {
+pub(crate) struct Channels {
     levels: f32,
     ramp: Vec<Px>,
     clear: Px,
@@ -59,8 +63,15 @@ struct Channels {
 
 impl Channels {
     fn new(pipe: Pipe, steps: &[FxStep], pixels: usize) -> Option<Self> {
+        if !steps.iter().all(independent) {
+            return None;
+        }
+        Self::build(pipe, pixels, |data| evaluate(pipe, steps, data))
+    }
+
+    pub(crate) fn build(pipe: Pipe, pixels: usize, run: impl FnOnce(Vec<Px>) -> Vec<Px>) -> Option<Self> {
         let levels = pipe.levels?;
-        if pixels < 16 * (levels as usize + 1) || !steps.iter().all(independent) {
+        if pixels < 16 * (levels as usize + 1) {
             return None;
         }
         let mut data = Vec::with_capacity(levels as usize + 2);
@@ -69,9 +80,29 @@ impl Channels {
             [v, v, v, 1.0]
         }));
         data.push([0.0; 4]);
-        let mut ramp = evaluate(pipe, steps, data);
+        let mut ramp = run(data);
         let clear = ramp.pop()?;
         Some(Self { levels, ramp, clear })
+    }
+
+    pub(crate) fn map_floats(&self, pixels: &mut [Px], fallback: impl Fn(&mut [Px]) + Sync) {
+        pixels.par_chunks_mut(32 * 1024).for_each(|chunk| map_pixels(chunk, |p| self.get(p), &fallback));
+    }
+
+    /// Byte canvases already have exact codes. Pack the ramp once instead
+    /// of expanding and rounding every canvas pixel on each layer.
+    pub(crate) fn map_bytes(&self, pixels: &mut [[u8; 4]], fallback: impl Fn(&mut [[u8; 4]]) + Sync) {
+        use effectcraft_raster::quantize_px_u8;
+        let ramp: Vec<_> = self.ramp.iter().copied().map(quantize_px_u8).collect();
+        let clear = quantize_px_u8(self.clear);
+        let get = |p: [u8; 4]| {
+            if p[3] != 255 {
+                return (p == [0; 4]).then_some(clear);
+            }
+            let [r, g, b, _] = p.map(usize::from);
+            Some([ramp[r][0], ramp[g][1], ramp[b][2], ramp[r][3]])
+        };
+        pixels.par_chunks_mut(32 * 1024).for_each(|chunk| map_pixels(chunk, get, &fallback));
     }
 
     #[inline]
@@ -117,35 +148,39 @@ impl Stage<'_> {
         let Some(t) = &self.table else {
             return by_colour(|data| evaluate(pipe, self.steps, data), pixels);
         };
-        // Keep sparse antialiased edges off the hot path. If misses are
-        // common, switch the rest of the chunk back to the ordinary run.
-        if pixels.iter().take(32).all(|p| t.get(*p).is_none()) {
-            return by_colour(|data| evaluate(pipe, self.steps, data), pixels);
-        }
-        let mut at = Vec::new();
-        let mut other = Vec::new();
-        let mut done = 0;
-        for (i, p) in pixels.iter_mut().enumerate() {
-            if let Some(q) = t.get(*p) {
-                *p = q;
-            } else {
-                at.push(i);
-                other.push(*p);
-                if other.len() >= 256 && other.len() * 4 > i {
-                    done = i + 1;
-                    break;
-                }
+        map_pixels(pixels, |p| t.get(p), |rest| by_colour(|data| evaluate(pipe, self.steps, data), rest));
+    }
+}
+
+fn map_pixels<P: Copy>(pixels: &mut [P], get: impl Fn(P) -> Option<P>, fallback: impl Fn(&mut [P])) {
+    // Keep sparse antialiased edges off the hot path. If misses are
+    // common, switch the rest of the chunk back to the ordinary run.
+    if pixels.iter().take(32).all(|p| get(*p).is_none()) {
+        return fallback(pixels);
+    }
+    let mut at = Vec::new();
+    let mut other = Vec::new();
+    let mut done = 0;
+    for (i, p) in pixels.iter_mut().enumerate() {
+        if let Some(q) = get(*p) {
+            *p = q;
+        } else {
+            at.push(i);
+            other.push(*p);
+            if other.len() >= 256 && other.len() * 4 > i {
+                done = i + 1;
+                break;
             }
         }
-        if !other.is_empty() {
-            by_colour(|data| evaluate(pipe, self.steps, data), &mut other);
-            for (i, q) in at.into_iter().zip(other) {
-                pixels[i] = q;
-            }
+    }
+    if !other.is_empty() {
+        fallback(&mut other);
+        for (i, q) in at.into_iter().zip(other) {
+            pixels[i] = q;
         }
-        if done != 0 {
-            by_colour(|data| evaluate(pipe, self.steps, data), &mut pixels[done..]);
-        }
+    }
+    if done != 0 {
+        fallback(&mut pixels[done..]);
     }
 }
 
@@ -306,6 +341,16 @@ mod tests {
             assert!(table.get([f32::INFINITY, f32::NAN, -1.0, 1.0]).is_none());
             assert!(table.get([code(7).next_up(), 0.0, 0.0, 1.0]).is_none());
             if depth == BitDepth::Bpc8 {
+                let mut bytes: Vec<_> = data.iter().copied().map(effectcraft_raster::quantize_px_u8).collect();
+                bytes.insert(17, [1, 27, 33, 54]);
+                let want = evaluate(pipe, &steps, bytes.iter().copied().map(effectcraft_raster::expand_u8).collect());
+                table.map_bytes(&mut bytes, |row| {
+                    let got = evaluate(pipe, &steps, row.iter().copied().map(effectcraft_raster::expand_u8).collect());
+                    for (p, q) in row.iter_mut().zip(got) {
+                        *p = effectcraft_raster::quantize_px_u8(q);
+                    }
+                });
+                assert!(bytes.into_iter().map(effectcraft_raster::expand_u8).eq(want));
                 for (width, height) in [(0, 0), (1, 1), (137, 53)] {
                     let mut img = Image::new(width, height);
                     for (i, p) in img.data.iter_mut().enumerate() {
