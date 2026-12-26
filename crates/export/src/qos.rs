@@ -87,8 +87,8 @@ struct Queue {
     waiting: VecDeque<Request>,
     running: Option<u64>,
     cancelled: bool,
-    // Only a regular grant can open a turn for old work. If a higher
-    // priority arrived during a lower shard, it gets the next boundary.
+    // Only a regular grant can open a turn for old work. Foreground
+    // arriving during a lower shard gets the next boundary.
     last_regular: Option<Qos>,
 }
 
@@ -104,7 +104,9 @@ impl Queue {
 
         // Try the oldest eligible exception first, skipping charges that
         // don't fit. No second exception until priority service resumes.
-        let can_age = self.last_regular.is_some_and(|last| last <= top);
+        // A refused preview may stay at the head while smaller speculative
+        // shards run. Those grants must still age eligible background work.
+        let can_age = self.last_regular.is_some_and(|last| top != Qos::Foreground || last == Qos::Foreground);
         let aged = |r: &Request| can_age && r.class > top && r.waited >= AGE_AFTER;
         let older = self.waiting.iter().enumerate().filter(|(_, r)| aged(r));
         // Preserve foreground headroom. Otherwise an oversized preview
