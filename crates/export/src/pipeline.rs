@@ -3,6 +3,7 @@
 //! the Output Module's crop and resize, alpha handling, storage overflow and the render log.
 
 mod cards;
+mod limited;
 mod master;
 pub(crate) mod period;
 #[cfg(test)]
@@ -492,13 +493,7 @@ fn valid_surface_bytes(bytes: &[u8], format: SurfaceFormat, (w, h): (u32, u32)) 
     // Preserve the planar Main10 precision and video-range guard. A
     // low-aligned picture has the same byte length as a P010 surface.
     let (y, uv) = bytes.split_at(pixels as usize * 2);
-    let valid = |plane: &[u8], max| {
-        plane.as_chunks::<2>().0.iter().all(|word| {
-            let v = u16::from_le_bytes([word[0], word[1]]);
-            v & 63 == 0 && (64..=max).contains(&(v >> 6))
-        })
-    };
-    valid(y, 940) && valid(uv, 960)
+    limited::p010(y, uv)
 }
 
 impl PlaneSource {
@@ -522,7 +517,7 @@ impl PlaneSource {
         match (self.planar(), frame) {
             (Self::Main10, Frame420::Bits10(p)) => {
                 // Reject full-range or high-aligned samples before the encoder sees them.
-                p.y.iter().all(|y| (64..=940).contains(y)) && p.u.iter().chain(&p.v).all(|c| (64..=960).contains(c))
+                limited::planar(&p.y, &p.u, &p.v)
             }
             (Self::Main10 | Self::Surface(_), _) => false,
             (Self::Rgb8(to), _) => matches!(frame, Frame420::Bits10(_)) == (to.codes == Codes420::Ten),
