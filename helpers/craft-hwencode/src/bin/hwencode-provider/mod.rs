@@ -117,6 +117,7 @@ enum Input<'a> {
     Planar(&'a [Plane; 3]),
     Surface(Surface),
     Repeat { previous: u64, frame: u64 },
+    Patch { previous: u64, frame: u64, spans: &'a [[u32; 2]] },
 }
 
 #[derive(Clone, Deserialize)]
@@ -228,6 +229,8 @@ enum Request {
     Surface { job: u64, frame: u64, slot: usize, layout: Surface },
     #[serde(rename = "encode.repeat_surface")]
     Repeat { job: u64, frame: u64, slot: usize, previous: u64 },
+    #[serde(rename = "encode.surface_patch")]
+    Patch { job: u64, frame: u64, slot: usize, previous: u64, spans: Vec<[u32; 2]> },
     #[serde(rename = "encode.flush")]
     Flush { job: u64, out: Region },
     #[serde(rename = "cancel")]
@@ -635,6 +638,9 @@ pub fn run() -> Result<()> {
                             "profile":job.plan.profile,"bit_depth":job.plan.bit_depth,
                             "requested_rate":install.rate.receipt(&job.plan)});
                         if let Some(mode) = install.modes.label() {
+                            if matches!(install.api, "amf" | "qsv") {
+                                reply["surface_patch_v1"] = json!(true);
+                            }
                             reply["requested_mode"] = json!(mode);
                             reply["probe_inputs"] = json!(install.probe_inputs());
                         }
@@ -679,7 +685,7 @@ pub fn run() -> Result<()> {
             }
             Request::Close { job } if job == id && ended => break,
             Request::Shutdown => break,
-            Request::Frame { job, .. } | Request::Surface { job, .. } | Request::Repeat { job, .. } | Request::Flush { job, .. }
+            Request::Frame { job, .. } | Request::Surface { job, .. } | Request::Repeat { job, .. } | Request::Patch { job, .. } | Request::Flush { job, .. }
                 if job == id && id != 0 && !ended =>
             {
                 let Some(j) = active.as_mut() else { continue };
@@ -687,6 +693,9 @@ pub fn run() -> Result<()> {
                     Request::Frame { frame, slot, planes, .. } => (Some(frame), j.frame(&file, frame, slot, Input::Planar(&planes))),
                     Request::Surface { frame, slot, layout, .. } => (Some(frame), j.frame(&file, frame, slot, Input::Surface(layout))),
                     Request::Repeat { frame, slot, previous, .. } => (Some(frame), j.frame(&file, frame, slot, Input::Repeat { previous, frame })),
+                    Request::Patch { frame, slot, previous, spans, .. } if matches!(install.api, "amf" | "qsv") && matches!(install.modes, modes::Modes::Tuned { .. }) => {
+                        (Some(frame), j.frame(&file, frame, slot, Input::Patch { previous, frame, spans: &spans }))
+                    }
                     Request::Flush { out, .. } => (None, j.flush(&file, out)),
                     _ => return Err(invalid("unexpected video operation")),
                 };
