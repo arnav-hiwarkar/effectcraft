@@ -5,7 +5,7 @@ use effectcraft_geom::{Mat3, vec2};
 use effectcraft_keyframe::Value;
 use effectcraft_path::{FillRule, Join};
 use effectcraft_project::{FeatherFalloff, GroupKind, Layer, MaskMode, MaskMotionBlur};
-use effectcraft_raster::{Mask, box_blur_mask};
+use effectcraft_raster::{Mask, blur::feather_mask};
 use rayon::prelude::*;
 
 use crate::eval::EvalCtx;
@@ -264,12 +264,8 @@ fn feathered(sp: &effectcraft_keyframe::ShapePath, m: &Mat3, (w, h): (u32, u32),
         effectcraft_path::fill_coverage(std::slice::from_ref(&path), &mg, gw, gh, FillRule::NonZero)
     };
     if blurred {
-        // Separable box passes (the corner of a feathered rect is the product of its edges).
-        for (rx, ry) in gx.radii.into_iter().zip(gy.radii) {
-            if rx > 0 || ry > 0 {
-                cov = box_blur_mask(&cov, rx, ry);
-            }
-        }
+        // Keep the padded grid until every pass has seen the off-layer coverage.
+        cov = feather_mask(cov, gx.radii, gy.radii);
     }
     if grid.is_some() {
         cov = crop(&cov, gx, gy, w, h);

@@ -10,6 +10,11 @@ const ROWS: usize = 16;
 /// of pixels, or 32 of a mask.
 const COLS: usize = 32;
 
+/// A cropped pass must restart its vertical sums at the same rows as a whole pass.
+pub(super) fn column_block(r: usize) -> usize {
+    r.saturating_mul(4).clamp(32, 256)
+}
+
 /// One box pass of radius `r` (window 2r + 1) along `src` into `out`: a running sum, started
 /// afresh every `block` steps. `repeat` = the ends extend, otherwise zero.
 fn pass<const M: usize>(src: &[[f32; M]], out: &mut [[f32; M]], r: usize, block: usize, repeat: bool) {
@@ -120,7 +125,7 @@ fn cols<const N: usize, const COLS: usize>(img: &mut [[f32; N]], wrote: &[bool],
                 }
             }
             // Sums started afresh every few hundred rows keep their rounding error small.
-            passes(a, b, radii, |r| r.saturating_mul(4).clamp(32, 256), repeat);
+            passes(a, b, radii, column_block, repeat);
         });
         // 32 rows of a strip share a page of memory.
         img.par_chunks_mut(w * 32).enumerate().for_each(|(b, out)| {

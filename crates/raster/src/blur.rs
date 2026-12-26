@@ -8,7 +8,10 @@ use rayon::prelude::*;
 
 use crate::{Image, Mask, Px};
 
+mod feather;
 mod strips;
+
+pub use feather::feather_mask;
 
 /// Run horizontal passes with radii `rx` then vertical passes with radii `ry`.
 fn box_passes(img: &Image, rx: &[usize], ry: &[usize], repeat: bool) -> Image {
