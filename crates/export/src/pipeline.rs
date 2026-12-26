@@ -1268,10 +1268,11 @@ impl<'a> Cx<'a> {
 
     /// Only settled CPU jobs may borrow viewer pixels. Keep the Auto probe,
     /// per-frame profiling and strict export failures independent of cache warmth.
-    fn preview(&self, r: &Renderer, t: Tick) -> Option<PreviewFrame> {
+    fn preview_cache(&self, r: &Renderer) -> Option<&PreviewCache> {
         let cache = self.previews?;
+        // The live index requires generated layers and a complete, empty
+        // read log, independently of the job's missing-footage policy.
         if r.opts.backend != Backend::Cpu
-            || !self.job.options.strict_footage
             || self.frame_times.is_some()
             || self.deferred()
             || self.choice()?.renderer != crate::JobRenderer::Cpu
@@ -1279,7 +1280,11 @@ impl<'a> Cx<'a> {
         {
             return None;
         }
-        let hit = cache.get(r, self.job.comp, t)?;
+        Some(cache)
+    }
+
+    fn preview(&self, r: &Renderer, t: Tick) -> Option<PreviewFrame> {
+        let hit = self.preview_cache(r)?.get(r, self.job.comp, t)?;
         log::debug!(target: "effectcraft_export", "Reused CPU preview at tick {}", t.0);
         Some(hit)
     }
@@ -1298,12 +1303,13 @@ impl<'a> Cx<'a> {
     }
 
     /// A frame at `t`, and whether the CPU rendered it because the GPU was lost meanwhile.
-    async fn render_at(&self, r: &Renderer<'_>, t: Tick, clipped: bool) -> (Image, bool) {
-        if !clipped && let Some(hit) = self.preview(r, t) {
+    async fn render_at(&self, r: &Renderer<'_>, t: Tick) -> (Image, bool) {
+        if let Some(image) = self.preview_cache(r).and_then(|cache| cache.expanded_for_render(r, self.job.comp, t)) {
             // Like the normal pass, retire a frame even on an attached but
             // idle accelerator. The caller records the empty source log.
             let _end = r.accel.map(effectcraft_render::passes::CpuFrameEnd);
-            return (hit.expanded(), false);
+            log::debug!(target: "effectcraft_export", "Reused CPU preview at tick {}", t.0);
+            return (image, false);
         }
         // With deferred GPU readbacks (a browser worker) the frame renders in passes.
         effectcraft_render::passes::comp_frame_noting_gpu_loss(r, self.job.comp, t).await
@@ -2071,7 +2077,7 @@ impl<'a> Cx<'a> {
         let mut r = self.renderer_on(on);
         r.reads = log.as_ref();
         let region = self.clip_output(&mut r);
-        let draw = |t| self.render_at(&r, t, region.is_some());
+        let draw = |t| self.render_at(&r, t);
         let (img, lost) = match self.job.settings.sample(comp, i) {
             FrameSample::Progressive(t) => draw(t).await,
             FrameSample::Fields { first, second, upper_first } => {

@@ -43,6 +43,47 @@ fn job<'a>(project: &'a Project, comp: ItemId, settings: &'a RenderSettings, out
 }
 
 #[test]
+fn clipped_fields_reuse_exact_live_samples_even_when_missing_footage_is_allowed() {
+    let (mut project, id) = artwork();
+    project.settings.bit_depth = BitDepth::Bpc8;
+    let settings = RenderSettings { field_render: FieldRender::UpperFirst, ..Default::default() };
+    let crop = Crop { enabled: true, top: 13, left: 17, right: 47, bottom: 39, ..Default::default() };
+    let output = OutputModule { crop, ..OutputModule::for_format(OutputFormat::Hevc) };
+    let mut job = job(&project, id, &settings, &output);
+    job.options.strict_footage = false;
+    let mut cold = Cx::new(&job);
+    cold.clip_crop = false;
+    let expected = cold.frame(cold.comp().unwrap(), 3);
+    let cache = PreviewCache::default();
+    let mut warm = Cx::new(&job);
+    warm.clip_crop = true;
+    warm.previews = Some(&cache);
+    let comp = warm.comp().unwrap();
+    let FrameSample::Fields { first, second, .. } = settings.sample(comp, 3) else { panic!("expected fields") };
+    let offer = |t| {
+        let reads = ReadLog::new();
+        let mut r = Renderer::new(&project, &NoFootage, RenderOpts { backend: Backend::Cpu, ..Default::default() });
+        r.reads = Some(&reads);
+        cache.render(&r, id, t, |img| Arc::new(img.packed(Pack::Premultiplied)), Vec::as_slice).unwrap()
+    };
+    let live = [offer(first), offer(second)];
+    assert_ne!(live[0], live[1]);
+    let mut clipped = warm.renderer();
+    warm.clip_output(&mut clipped).unwrap();
+    assert!(cache.get(&clipped, id, first).is_none());
+    assert!(cache.expanded_for_render(&clipped, id, first).is_some());
+    let stats = || warm.caches.of(crate::JobRenderer::Cpu).stats();
+    let before = stats();
+    let sample = block_on(warm.render_sample(comp, 3, crate::JobRenderer::Cpu));
+    assert!(matches!(&sample, Sample::Cropped { .. }));
+    assert!(sample.finish(&warm) == expected);
+    assert_eq!(stats(), before, "both fields should borrow the live pixels");
+    drop(live);
+    assert!(cache.expanded_for_render(&clipped, id, second).is_none());
+    assert!(warm.frame(comp, 3) == expected);
+}
+
+#[test]
 fn rotated_odd_crop_agrees_with_full_canvas_before_and_after_packing() {
     let (mut project, id) = artwork();
     let edges = Crop { enabled: true, top: 13, left: 17, right: 47, bottom: 39, ..Default::default() };

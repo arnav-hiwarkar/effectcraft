@@ -233,6 +233,27 @@ impl PreviewCache {
         let len = (comp.width as usize).checked_mul(comp.height as usize)?.checked_mul(4)?;
         (pixels.as_ref().as_ref().len() == len).then_some(PreviewFrame { width: comp.width, height: comp.height, pixels })
     }
+
+    /// Match a complete picture, then expand only the pixels requested by
+    /// the output clip. Never offer a clipped picture under a whole-frame key.
+    pub fn expanded_for_render(&self, r: &Renderer, id: ItemId, t: Tick) -> Option<Image> {
+        let Some(rect) = r.clip else { return Some(self.get(r, id, t)?.expanded()) };
+        let frame = self.get(&Renderer { clip: None, ..*r }, id, t)?;
+        if !rect.within(frame.width, frame.height) || rect.x0 == rect.x1 || rect.y0 == rect.y1 {
+            return None;
+        }
+        let width = rect.x1 - rect.x0;
+        let pixels = frame.pixels.as_ref().as_ref().as_chunks::<4>().0;
+        let mut out = Image::new(width, rect.y1 - rect.y0);
+        let stride = frame.width as usize;
+        out.data.par_chunks_mut(width as usize).enumerate().for_each(|(row, dst)| {
+            let start = (rect.y0 as usize + row) * stride + rect.x0 as usize;
+            for (pixel, &rgba) in dst.iter_mut().zip(&pixels[start..start + width as usize]) {
+                *pixel = expand_u8(rgba);
+            }
+        });
+        Some(out)
+    }
 }
 
 impl PreviewFrame {
