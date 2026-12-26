@@ -1,0 +1,22 @@
+levels 0 
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+moving8 0 
+odd 0 
+deep 0 
+before moving4k h264  39.444s 5c038cb3b765 1294843 | gpu transfers: 93 uploads (969833136 bytes), 26 readbacks (261745040 bytes) so far | 1 GPU frame(s) at once (Auto: 775 MiB per frame, 1745 MiB peak and 1158 MiB cache reserve in a 2048 MiB budget)
+gpu moving4k h264  37.095s 5c038cb3b765 1294843 | gpu transfers: 93 uploads (969833136 bytes), 26 readbacks (261745040 bytes) so far | 1 GPU frame(s) at once (Auto: 764 MiB per frame, 1741 MiB peak and 1158 MiB cache reserve in a 2048 MiB budget)
+before moving4k hevc  42.601s d0ddbf84b272 756725 | gpu transfers: 93 uploads (969833136 bytes), 26 readbacks (2426583440 bytes) so far | 1 GPU frame(s) at once (Auto: 642 MiB per frame, 1746 MiB peak and 1158 MiB cache reserve in a 2048 MiB budget)
+gpu moving4k hevc  41.140s d0ddbf84b272 756725 | gpu transfers: 93 uploads (969833136 bytes), 26 readbacks (261745040 bytes) so far | 1 GPU frame(s) at once (Auto: 645 MiB per frame, 1622 MiB peak and 1158 MiB cache reserve in a 2048 MiB budget)
+before moving4k hevc --profile=main10 42.767s f07b5df3f28e 738819 | gpu transfers: 93 uploads (969833136 bytes), 26 readbacks (2426583440 bytes) so far | 1 GPU frame(s) at once (Auto: 643 MiB per frame, 1748 MiB peak and 1158 MiB cache reserve in a 2048 MiB budget)
+gpu moving4k hevc --profile=main10 41.880s f07b5df3f28e 738819 | gpu transfers: 93 uploads (969833136 bytes), 26 readbacks (485693840 bytes) so far | 1 GPU frame(s) at once (Auto: 764 MiB per frame, 1741 MiB peak and 1158 MiB cache reserve in a 2048 MiB budget)
+before moving4k webm  38.168s 851ada35e54f 1606310 | gpu transfers: 93 uploads (969833136 bytes), 26 readbacks (2426583440 bytes) so far | 1 GPU frame(s) at once (Auto: 643 MiB per frame, 1745 MiB peak and 1158 MiB cache reserve in a 2048 MiB budget)
+gpu moving4k webm  36.448s 851ada35e54f 1606310 | gpu transfers: 93 uploads (969833136 bytes), 26 readbacks (261745040 bytes) so far | 1 GPU frame(s) at once (Auto: 764 MiB per frame, 1741 MiB peak and 1158 MiB cache reserve in a 2048 MiB budget)
