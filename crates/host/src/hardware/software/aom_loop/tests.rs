@@ -151,10 +151,10 @@ fn exact_holds_fit_one_slot_but_a_single_changed_sample_needs_another() {
     let mut seed = Seed::new(request(6));
     let (y, u, mut v) = ([19; 4096], [92; 1024], [152; 1024]);
     seed.raw_left = y.len() + u.len() + v.len();
-    assert!(seed.remember(&y, &u, &v));
-    assert!(seed.remember(&y, &u, &v));
+    assert!(seed.remember([&y, &u, &v], None));
+    assert!(seed.remember([&y, &u, &v], None));
     v[1023] += 1;
-    assert!(!seed.remember(&y, &u, &v));
+    assert!(!seed.remember([&y, &u, &v], None));
     seed.coded_left = 1;
     assert!(!seed.capture(&[HardwarePacket { pts: 0, dts: 0, key: true, data: vec![1, 2] }], 1001));
 }
@@ -197,17 +197,17 @@ fn screen_rebuilds_partial_blocks_in_each_plane_without_a_second_full_picture() 
     let (mut y, mut u, mut v) = ([64; 4356], [100; 1089], [140; 1089]);
     let bytes = y.len() + u.len() + v.len();
     seed.raw_left = bytes + bytes / 8;
-    assert!(seed.remember(&y, &u, &v));
+    assert!(seed.remember([&y, &u, &v], None));
     y[4355] += 1;
     u[1088] += 2;
     v[1088] += 3;
-    assert!(seed.remember(&y, &u, &v));
+    assert!(seed.remember([&y, &u, &v], None));
     for _ in 0..2 {
         assert_eq!(seed.pictures.visit(1, |p| same(p, &y, &u, &v)), Some(true));
         assert_eq!(seed.pictures.visit(0, |p| same(p, &[64; 4356], &[100; 1089], &[140; 1089])), Some(true));
     }
     y.fill(128);
-    assert!(!seed.remember(&y, &u, &v));
+    assert!(!seed.remember([&y, &u, &v], None));
 }
 
 #[test]
