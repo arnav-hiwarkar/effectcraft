@@ -145,3 +145,127 @@ fn verify(data: &[u8], size: (u32, u32), om: &OutputModule) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use effectcraft_project::render_queue::{AlphaMode, ProResProfile, RenderSettings};
+    use effectcraft_project::{ItemId, ItemKind, Project};
+    use effectcraft_raster::Image;
+    use effectcraft_render::{Accelerator, Backend, NoFootage, Renderer, passes::block_on};
+    use effectcraft_time::{FrameRate, Tick};
+
+    use super::*;
+    use crate::Job;
+    use crate::pipeline::Held;
+
+    #[test]
+    fn a_valid_frame_cannot_be_relabelled_as_another_grid_or_alpha_mode() {
+        use craft_video::prores::{Encoder, EncoderConfig, Profile};
+
+        let mut cfg = EncoderConfig::new(Profile::P4444, 16, 16);
+        cfg.encode_alpha = true;
+        let mut frame = Frame::new(16, 16, ChromaFormat::Yuv444, 12, true).unwrap();
+        frame.y.fill(1600);
+        frame.cb.fill(2048);
+        frame.cr.fill(2048);
+        frame.alpha.as_mut().unwrap().fill(1001);
+        let packet = Encoder::with_config(cfg).encode(&frame).unwrap();
+        let mut om = OutputModule::for_format(OutputFormat::ProRes);
+        om.prores_profile = ProResProfile::Hq;
+        om.channels = Channels::Rgba;
+        // Promotion to 4444 is part of the output contract.
+        verify(&packet, (16, 16), &om).unwrap();
+        assert!(verify(&packet, (16, 15), &om).is_err());
+        om.channels = Channels::Rgb;
+        om.prores_profile = ProResProfile::P4444;
+        assert!(verify(&packet, (16, 16), &om).is_err());
+
+        let mut cfg = EncoderConfig::new(Profile::P4444, 16, 16);
+        cfg.encode_alpha = false;
+        frame.alpha = None;
+        let packet = Encoder::with_config(cfg).encode(&frame).unwrap();
+        verify(&packet, (16, 16), &om).unwrap();
+        om.prores_profile = ProResProfile::Hq;
+        assert!(verify(&packet, (16, 16), &om).is_err());
+    }
+
+    #[test]
+    fn only_damaged_master_pictures_retry_and_the_retry_preserves_sub_ten_bit_steps() {
+        struct Device;
+
+        impl Accelerator for Device {
+            fn name(&self) -> String {
+                "test master".into()
+            }
+            fn comp_frame(&self, _: &Renderer, _: ItemId, t: Tick) -> Option<Image> {
+                assert!(matches!(FrameRate::FPS_25.frame_at(t), 4 | 5));
+                let mut img = Image::new(17, 7);
+                for (p, v) in img.data.iter_mut().zip([0.5001, 0.5005]) {
+                    *p = [v * v, v * v, v * v, v];
+                }
+                Some(img)
+            }
+            fn comp_frame_master(&self, _: &Renderer, _: ItemId, t: Tick, to: MoviePack, dst: MasterPlanes<'_>) -> Option<()> {
+                assert!(matches!(to, MoviePack::Rgba(AlphaMode::Straight)));
+                assert_eq!(dst.format, MasterFormat::Yuv444p12);
+                let k = FrameRate::FPS_25.frame_at(t) as u16;
+                dst.y.fill(1600);
+                dst.cb.fill(2048);
+                dst.cr.fill(2048);
+                if k != 4 {
+                    dst.alpha.unwrap().fill(k);
+                }
+                if k == 5 {
+                    *dst.cr.last_mut().unwrap() = 0;
+                }
+                Some(())
+            }
+            fn supports_effect(&self, _: &str) -> bool {
+                false
+            }
+            fn effects(&self, _: &[effectcraft_render::FxStep], _: &effectcraft_effects::Buf, _: Option<f32>) -> Option<effectcraft_effects::Buf> {
+                None
+            }
+        }
+
+        let mut project = Project::default();
+        project.settings.gpu_acceleration = true;
+        project.settings.bit_depth = BitDepth::Bpc32;
+        let comp = Comp::new(17, 7, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let id = project.add_item("Comp", effectcraft_color::Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let mut output = OutputModule::for_format(OutputFormat::ProRes);
+        output.channels = Channels::Rgba;
+        output.alpha_mode = AlphaMode::Straight;
+        let gpu = Mutex::new(Some(Backend::Gpu));
+        let job = Job {
+            project: &project,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &output,
+            path: "out.mov",
+            expr: None,
+            footage: &NoFootage,
+            accel: Some(&Device),
+            nested_switches: true,
+            sink: None,
+            options: crate::JobOptions { renderer: Some(&gpu), ..Default::default() },
+        };
+        let cx = Cx::new(&job);
+        let input = Input::ProRes(ChromaFormat::Yuv444);
+        let pictures = block_on(cx.movie_frames(cx.comp().unwrap(), vec![2, 4, 5, 9], &Held::new(), (Channels::Rgba, 17, 7), input));
+        assert_eq!(pictures.len(), 4);
+        for (p, k) in pictures.iter().zip([2, 4, 5, 9]) {
+            let Pixels::ProRes(Ok(frame)) = p.as_ref() else { panic!("expected a deep master") };
+            let a = frame.alpha.as_ref().unwrap();
+            if matches!(k, 4 | 5) {
+                assert!(frame.y[0] < frame.y[1] && a[0] < a[1]);
+            } else {
+                assert_eq!(a[0], k);
+            }
+        }
+        let receipt = cx.master_description();
+        assert!(receipt.contains("2 pictures accepted, 2 float retries"), "{receipt}");
+    }
+}

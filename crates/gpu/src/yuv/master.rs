@@ -126,3 +126,69 @@ impl crate::Gpu {
         pending.finish_master(dst)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use effectcraft_raster::Image;
+
+    use super::*;
+
+    #[test]
+    fn deep_planes_keep_odd_edges_and_only_average_chroma_horizontally_in_422() {
+        let Some(g) = crate::tests::gpu() else { return };
+        let yp = g.ctx.yuv_pipe().unwrap();
+        // Two workgroups in each direction, odd luma and odd 422 chroma.
+        let (w, h) = (69, 17);
+        let mut img = Image::new(w, h);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            let a = [0.0, 0.5001, 0.5005, 1.0, 0.25][i % 5];
+            let primary = (i + i / w as usize) % 3;
+            p[primary] = a;
+            p[3] = a;
+        }
+        let src = g.ctx.upload_image(&img).unwrap();
+        let pack = |format, to| {
+            let cw = if format == MasterFormat::Yuv444p12 { w } else { w.div_ceil(2) };
+            let mut y = vec![0; (w * h) as usize];
+            let mut cb = vec![0; (cw * h) as usize];
+            let mut cr = cb.clone();
+            let mut alpha = matches!(to, MoviePack::Rgba(_)).then(|| y.clone());
+            let dst = MasterPlanes { size: (w, h), format, y: &mut y, cb: &mut cb, cr: &mut cr, alpha: alpha.as_deref_mut() };
+            let kernel = yp.master_kernel(&g.ctx.device, to, &dst).unwrap();
+            let pending = submit(&mut Enc::new(&g.ctx), yp, kernel, Target::movie(&g.ctx.device), |_| Some(src.clone())).unwrap();
+            pending.finish_master(dst).unwrap();
+            (y, cb, cr, alpha)
+        };
+        let full = MasterFormat::Yuv444p12;
+        let (y, cb, cr, a) = pack(full, MoviePack::Rgba(AlphaMode::Premultiplied));
+        let (straight, _, _, sa) = pack(full, MoviePack::Rgba(AlphaMode::Straight));
+        let (matte, u, v, _) = pack(full, MoviePack::Matte);
+        let (half, blue, red, _) = pack(MasterFormat::Yuv422p10, MoviePack::Over([0.0; 3]));
+        assert_eq!(a, sa);
+        let coverage = a.unwrap();
+        assert!(coverage[1] < coverage[2]);
+        for (i, &[r, g, b, a]) in img.data.iter().enumerate() {
+            assert_eq!(coverage[i], (a * 4095.0).round() as u16);
+            let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let code = |level: f32| ((64.0 + 876.0 * level) * 4.0).round() as u16;
+            assert!(y[i].abs_diff(code(l)) <= 1);
+            assert!(straight[i].abs_diff(code(if a > 0.0 { l / a } else { 0.0 })) <= 1);
+            assert!(matte[i].abs_diff(code(a)) <= 1);
+            assert_eq!((u[i], v[i]), (2048, 2048));
+            assert!(y[i].abs_diff(4 * half[i]) <= 2);
+            let chroma = |c: f32| ((512.0 + 896.0 * c) * 4.0).round() as u16;
+            assert!(cb[i].abs_diff(chroma((b - l) / 1.8556)) <= 1);
+            assert!(cr[i].abs_diff(chroma((r - l) / 1.5748)) <= 1);
+        }
+        for (wide, narrow) in [(&cb, &blue), (&cr, &red)] {
+            let rows = wide.chunks_exact(w as usize).zip(narrow.chunks_exact(w.div_ceil(2) as usize));
+            for (row, cells) in rows {
+                for (pair, &c) in row.chunks(2).zip(cells) {
+                    // Compare twice the 12-bit mean, allowing both roundings.
+                    let sum = pair[0] + pair.last().unwrap();
+                    assert!(sum.abs_diff(8 * c) <= 5);
+                }
+            }
+        }
+    }
+}
