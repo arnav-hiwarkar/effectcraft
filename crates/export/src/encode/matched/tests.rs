@@ -119,13 +119,18 @@ fn comparison_decodes_both_copies_even_when_the_timing_gate_would_skip_it() {
         cx.even_groups = true;
         let comp = cx.comp().unwrap();
         let setup = super::super::prepare_movie(&cx, comp, 64, 48, FRAMES, false).unwrap();
+        let mut room = PACKET_LIMIT;
         let proof = repeated(&cx, FRAMES, u64::from(GROUP)).unwrap();
         let mut frames = block_on(pictures(&cx, comp, &setup, proof)).unwrap();
-        let baseline = Trial::encode(&cx, &setup, &frames, H264Preset::Balanced).unwrap();
-        assert_eq!(identical(&cx, &setup, &baseline, &baseline), Some(true));
+        let baseline = Trial::encode(&cx, &setup, &frames, H264Preset::Balanced, &mut room).unwrap();
+        assert_eq!(identical(&cx, &setup, [&baseline; 2], [&baseline; 2]), Some(true));
         frames.swap(0, 1);
-        let changed = Trial::encode(&cx, &setup, &frames, H264Preset::Speed).unwrap();
-        assert_eq!(identical(&cx, &setup, &baseline, &changed), Some(false));
+        let changed = Trial::encode(&cx, &setup, &frames, H264Preset::Speed, &mut room).unwrap();
+        assert_eq!(identical(&cx, &setup, [&baseline; 2], [&changed; 2]), Some(false));
+        let different = Trial::encode(&cx, &setup, &frames, H264Preset::Balanced, &mut room).unwrap();
+        assert!(baseline.compatible(&different));
+        assert_eq!(identical(&cx, &setup, [&baseline; 2], [&baseline, &different]), Some(false));
+        assert_eq!(identical(&cx, &setup, [&different, &baseline], [&different, &baseline]), Some(true));
     });
 }
 
@@ -184,7 +189,7 @@ fn neither_a_bigger_fast_group_nor_a_smaller_slow_group_can_win() {
 fn search_budget_depends_on_the_number_of_groups_actually_avoided() {
     let base = Duration::from_millis(100);
     let extra = Duration::from_millis(140);
-    assert!(!search_fits(base, extra, 7));
-    assert!(search_fits(base, extra, 15));
-    assert!(!search_fits(base, extra * 2, 15));
+    assert!(!search_fits(base * 7, extra));
+    assert!(search_fits(base * 15, extra));
+    assert!(!search_fits(base * 15, extra * 2));
 }

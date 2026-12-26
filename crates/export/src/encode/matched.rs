@@ -1,11 +1,14 @@
-//! An independent group can stand for the whole movie only if every
-//! display position repeats. No sampled extrapolation or continuous VBR.
+//! Measure each distinct independent group. A track-wide promotion
+//! requires every group and every observed transition to qualify.
+mod schedule;
+
 use std::collections::VecDeque;
 use std::time::Duration;
 
 use craft_video::h264::decode::{Decoder, Picture};
 use effectcraft_project::LayerSource;
 use effectcraft_render::memory::MemoryHolder;
+use schedule::{Group, Schedule};
 
 use super::{
     Arc, Brand, Broadcast, Channels, CodecConfig, Comp, Cx, H264, H264Preset, Input, Instant, MovieSetup, MovieTracks, Mp4Writer, OutputFormat, Packet, Pixels,
@@ -44,7 +47,6 @@ fn repeated(job: &Cx, total: u64, interval: u64) -> Option<ExactBatch> {
 }
 
 struct Trial {
-    preset: H264Preset,
     packets: Vec<Packet>,
     entry: SampleEntry,
     delay: Option<i64>,
@@ -53,14 +55,13 @@ struct Trial {
 }
 
 impl Trial {
-    fn encode(job: &Cx, setup: &MovieSetup, frames: &[Arc<Pixels>], preset: H264Preset) -> Option<Self> {
+    fn encode(job: &Cx, setup: &MovieSetup, frames: &[Arc<Pixels>], preset: H264Preset, remaining: &mut usize) -> Option<Self> {
         let MovieTracks { w, h, rate, .. } = setup.tracks;
         let start = Instant::now();
         let mut cfg = h264_config(w, h, rate, job.output, setup.codes, setup.limits.h264, preset);
         cfg.scenecut = false;
         let mut encoder = H264::open(cfg, rate, setup.codes).ok()?;
         let mut packets = Vec::with_capacity(frames.len());
-        let mut remaining = PACKET_LIMIT;
         let mut bytes = 0;
         for i in 0..=frames.len() {
             check_movie_stop(job).ok()?;
@@ -72,7 +73,7 @@ impl Trial {
                 if packet.data.is_empty() || packet.key != packets.is_empty() || packets.len() >= frames.len() {
                     return None;
                 }
-                remaining = remaining.checked_sub(packet.data.capacity())?;
+                *remaining = remaining.checked_sub(packet.data.capacity())?;
                 bytes += packet.data.len();
                 packets.push(packet);
             }
@@ -93,7 +94,12 @@ impl Trial {
                 return None;
             }
         }
-        Some(Self { preset, packets, entry, delay, bytes, elapsed: start.elapsed() })
+        Some(Self { packets, entry, delay, bytes, elapsed: start.elapsed() })
+    }
+
+    fn compatible(&self, next: &Self) -> bool {
+        let (CodecConfig::Avc(a), CodecConfig::Avc(b)) = (&self.entry.codec, &next.entry.codec) else { return false };
+        self.delay == next.delay && self.packets.len() == next.packets.len() && a.to_bytes() == b.to_bytes()
     }
 }
 
@@ -107,35 +113,35 @@ fn plane_equal(a: (&[u8], usize), b: (&[u8], usize), w: usize, h: usize) -> bool
 }
 
 struct Readback<'a> {
-    trial: &'a Trial,
+    pair: [&'a Trial; 2],
     decoder: Decoder,
     pending: VecDeque<Picture>,
     sent: usize,
 }
 
 impl<'a> Readback<'a> {
-    fn new(trial: &'a Trial, tracks: &MovieTracks) -> Option<Self> {
+    fn new(pair: [&'a Trial; 2], tracks: &MovieTracks) -> Option<Self> {
         let mut decoder = Decoder::with_threads(1);
         let pixels = u64::from(tracks.w) * u64::from(tracks.h);
         decoder.set_memory_budget(if pixels <= 512 * 512 { 16 << 20 } else if pixels <= 1920 * 1080 { 64 << 20 } else { 128 << 20 });
         decoder.set_max_picture_luma_samples(u64::from(tracks.w.div_ceil(16)) * u64::from(tracks.h.div_ceil(16)) * 256);
-        let CodecConfig::Avc(config) = &trial.entry.codec else { return None };
+        let CodecConfig::Avc(config) = &pair[0].entry.codec else { return None };
         decoder.configure_avcc(&config.to_bytes()).ok()?;
-        Some(Self { trial, decoder, pending: VecDeque::new(), sent: 0 })
+        Some(Self { pair, decoder, pending: VecDeque::new(), sent: 0 })
     }
 
-    // Decode a second copy without resetting. This exercises the IDR
-    // boundary, including the delayed last picture of the first copy.
+    // Decode the actual neighbour without resetting. This exercises the
+    // IDR boundary, including delayed pictures from the first group.
     fn next(&mut self, step: i64) -> Option<Picture> {
-        let k = self.trial.packets.len();
+        let k = self.pair[0].packets.len();
         while self.pending.is_empty() {
             let i = self.sent;
             self.sent += 1;
             if i == 2 * k {
                 self.pending.extend(self.decoder.flush());
             } else if i < 2 * k {
-                let packet = self.trial.packets.get(i % k)?;
-                let pts = i as i64 * step + i64::from(packet.cto) - self.trial.delay.unwrap_or(0);
+                let packet = self.pair[i / k].packets.get(i % k)?;
+                let pts = i as i64 * step + i64::from(packet.cto) - self.pair[0].delay.unwrap_or(0);
                 self.pending.extend(self.decoder.decode(&packet.data, pts).ok()?);
             } else {
                 return None;
@@ -145,14 +151,14 @@ impl<'a> Readback<'a> {
     }
 
     fn complete(mut self) -> bool {
-        let end = self.trial.packets.len() * 2;
+        let end = self.pair[0].packets.len() * 2;
         self.pending.is_empty()
             && (self.sent == end + 1 || (self.sent == end && self.decoder.flush().is_empty()))
             && self.decoder.take_error().is_none()
     }
 }
 
-fn identical(job: &Cx, setup: &MovieSetup, balanced: &Trial, speed: &Trial) -> Option<bool> {
+fn identical(job: &Cx, setup: &MovieSetup, balanced: [&Trial; 2], speed: [&Trial; 2]) -> Option<bool> {
     let MovieTracks { w, h, rate, .. } = setup.tracks;
     let mut a = Readback::new(balanced, &setup.tracks)?;
     let mut b = Readback::new(speed, &setup.tracks)?;
@@ -193,30 +199,60 @@ fn worth_it(base: (usize, Duration), fast: (usize, Duration)) -> bool {
 
 // Bound the extra search against a serial estimate, never a claimed
 // wall saving. Concurrent group encoding can make the real saving smaller.
-fn search_fits(baseline: Duration, extra: Duration, skipped: u64) -> bool {
-    extra.as_nanos() * 20 <= baseline.as_nanos() * 3 * u128::from(skipped)
+fn search_fits(skipped: Duration, extra: Duration) -> bool {
+    extra.as_nanos() * 20 <= skipped.as_nanos() * 3
 }
 
-fn compare(job: &Cx, setup: &MovieSetup, base: &Trial, fast: &Trial, proof: Duration, skipped: u64) -> (bool, &'static str) {
-    if !worth_it((base.bytes, base.elapsed), (fast.bytes, fast.elapsed)) {
-        return (false, "Speed missed the time or payload threshold");
+struct Candidate {
+    groups: Vec<Trial>,
+    remaining: usize,
+    elapsed: Duration,
+    bytes: usize,
+}
+
+impl Candidate {
+    fn new() -> Self {
+        Self { groups: Vec::new(), remaining: PACKET_LIMIT, elapsed: Duration::ZERO, bytes: 0 }
     }
-    let extra = proof + fast.elapsed;
-    let over_budget = (false, "search exceeded 15% of estimated skipped serial encode time");
-    if !search_fits(base.elapsed, extra, skipped) {
-        return over_budget;
+
+    fn add(&mut self, job: &Cx, setup: &MovieSetup, frames: &[Arc<Pixels>], preset: H264Preset) -> Option<(usize, Duration)> {
+        let group = job.timed(Stage::Encode, || Trial::encode(job, setup, frames, preset, &mut self.remaining))?;
+        if self.groups.first().is_some_and(|first| !first.compatible(&group)) {
+            return None;
+        }
+        let score = (group.bytes, group.elapsed);
+        self.elapsed += group.elapsed;
+        self.bytes += group.bytes;
+        self.groups.push(group);
+        Some(score)
     }
+}
+
+fn compare(job: &Cx, setup: &MovieSetup, base: &Candidate, fast: &Candidate, proof: Duration, order: &[Group]) -> Option<&'static str> {
+    // A rare expensive group is paid once. Charge only the actual
+    // replay destinations at the measured cost of their own source.
+    let skipped: Duration = order.iter().filter(|g| g.replay).map(|g| base.groups[g.slot].elapsed).sum();
     let start = Instant::now();
-    match job.timed(Stage::Encode, || identical(job, setup, base, fast)) {
-        Some(true) if !search_fits(base.elapsed, extra + start.elapsed(), skipped) => over_budget,
-        Some(true) => (true, "identical decoded YUV including the IDR seam"),
-        Some(false) => (false, "decoded pictures differ"),
-        None => (false, "could not verify the decoded match"),
+    let fits = || search_fits(skipped, proof + fast.elapsed + start.elapsed());
+    let over_budget = "search exceeded 15% of estimated skipped serial encode time";
+    for pair in schedule::joins(order) {
+        if !fits() {
+            return Some(over_budget);
+        }
+        let balanced = pair.map(|i| &base.groups[i]);
+        let speed = pair.map(|i| &fast.groups[i]);
+        match job.timed(Stage::Encode, || identical(job, setup, balanced, speed)) {
+            Some(true) => {}
+            Some(false) => return Some("decoded pictures differ"),
+            None => return Some("could not verify the decoded match"),
+        }
     }
+    (!fits()).then_some(over_budget)
 }
 
 pub(super) struct Winner {
-    trial: Trial,
+    groups: Vec<Trial>,
+    order: Vec<Group>,
     _charge: Arc<dyn MemoryHolder>,
 }
 
@@ -268,40 +304,55 @@ pub(super) async fn select(job: &Cx<'_>, comp: &Comp, setup: &MovieSetup<'_>) ->
     }
     let start = Instant::now();
     let k = u64::from(setup.keyint);
-    let proof = job.timed(Stage::Render, || repeated(job, total, k))?;
+    let Schedule { seeds, order } = job.timed(Stage::Render, || Schedule::discover(job, comp, total, setup.keyint))?;
     let proof_time = start.elapsed();
+    let peak = seeds.iter().map(|seed| seed.draw.len()).max()?;
     let class = if comp.layers.iter().any(|layer| matches!(layer.source, LayerSource::Text)) {
         "title loop"
-    } else if proof.draw.len() > 1 {
+    } else if peak > 1 {
         "moving graphics loop"
     } else {
         "held graphics"
     };
-    let charge = reserve(job, &setup.tracks, proof.draw.len())?;
-    let frames = pictures(job, comp, setup, proof).await?;
-    let balanced = job.timed(Stage::Encode, || Trial::encode(job, setup, &frames, H264Preset::Balanced))?;
-    let speed = job.timed(Stage::Encode, || Trial::encode(job, setup, &frames, H264Preset::Speed));
-    drop(frames);
+    let charge = reserve(job, &setup.tracks, peak)?;
+    let mut balanced = Candidate::new();
+    let mut speed = Candidate::new();
+    let mut veto = None;
+    for seed in seeds {
+        let frames = pictures(job, comp, setup, seed).await?;
+        let base = balanced.add(job, setup, &frames, H264Preset::Balanced)?;
+        check_movie_stop(job).ok()?;
+        // A single losing group rules out Speed for the entire track.
+        // Never mix different reorder delays in one MP4 sample entry.
+        if veto.is_none() {
+            veto = match speed.add(job, setup, &frames, H264Preset::Speed) {
+                Some(fast) if worth_it(base, fast) => None,
+                Some(_) => Some("Speed missed the time or payload threshold"),
+                None => Some("Speed trial unavailable, incompatible or over limit"),
+            };
+        }
+    }
     check_movie_stop(job).ok()?;
-    let groups = total / k;
+    let veto = veto.or_else(|| compare(job, setup, &balanced, &speed, proof_time, &order));
+    check_movie_stop(job).ok()?;
+    let reason = veto.unwrap_or("identical decoded YUV across all distinct IDR joins");
     let workers = crate::preset::slices(setup.tracks.h).min(setup.limits.h264.unwrap_or(usize::MAX)).max(1);
+    let unique = balanced.groups.len();
     let detail = format!(
-        "{class}, {groups} groups of {k}, slice worker limit {workers}, Balanced {} bytes/{:.2} ms",
+        "{class}, {} groups of {k}, {unique} distinct, slice worker limit {workers}, Balanced {} bytes/{:.2} ms, \
+         Speed {} groups {} bytes/{:.2} ms, {reason}, selection including render {:.2} ms",
+        order.len(),
         balanced.bytes,
         balanced.elapsed.as_secs_f64() * 1000.0,
+        speed.groups.len(),
+        speed.bytes,
+        speed.elapsed.as_secs_f64() * 1000.0,
+        start.elapsed().as_secs_f64() * 1000.0,
     );
-    let (trial, result) = if let Some(speed) = speed {
-        let (promote, reason) = compare(job, setup, &balanced, &speed, proof_time, groups - 1);
-        let result = format!("Speed {} bytes/{:.2} ms, {reason}", speed.bytes, speed.elapsed.as_secs_f64() * 1000.0);
-        (if promote { speed } else { balanced }, result)
-    } else {
-        (balanced, "Speed trial unavailable or over limit".to_owned())
-    };
-    check_movie_stop(job).ok()?;
-    let detail = format!("{detail}, {result}, selection including render {:.2} ms", start.elapsed().as_secs_f64() * 1000.0);
-    job.h264_auto.set(crate::preset::Decision { preset: trial.preset, detail }).ok()?;
-    job.plan_replay(total - k);
-    Some(Winner { trial, _charge: charge })
+    let (preset, groups) = if veto.is_none() { (H264Preset::Speed, speed.groups) } else { (H264Preset::Balanced, balanced.groups) };
+    job.h264_auto.set(crate::preset::Decision { preset, detail }).ok()?;
+    job.plan_replay(total - unique as u64 * k);
+    Some(Winner { groups, order, _charge: charge })
 }
 
 impl Winner {
@@ -309,7 +360,8 @@ impl Winner {
         let MovieSetup { tracks, window, span_end, mut cursor, samples, .. } = setup;
         let MovieTracks { rate, movie_ts, total, w, h, .. } = tracks;
         let with_audio = tracks.audio.is_some();
-        let Trial { packets, entry, delay, .. } = self.trial;
+        let first = self.groups.first().ok_or_else(|| super::enc("missing H.264 seed"))?;
+        let (entry, delay, k) = (first.entry.clone(), first.delay, first.packets.len());
         check_movie_stop(job)?;
         let path = job.place_stream(w, h, total, rate.as_f64(), with_audio);
         let first = job.timed(Stage::Write, || job.create(&path))?;
@@ -327,10 +379,11 @@ impl Winner {
             job.timed(Stage::Write, || -> Result<()> {
                 for index in at..end {
                     check_movie_stop(job)?;
-                    let packet = packets.get(index as usize % packets.len()).ok_or_else(|| super::enc("missing H.264 loop sample"))?;
+                    let group = self.order.get(index as usize / k).ok_or_else(|| super::enc("missing H.264 group"))?;
+                    let packet = &self.groups[group.slot].packets[index as usize % k];
                     let sample = WriteSample { data: &packet.data, duration: rate.den as u32, composition_offset: packet.cto, is_sync: packet.key };
                     mux.write_sample(video, sample).map_err(mux_err)?;
-                    if index >= packets.len() as u64 {
+                    if group.replay {
                         job.wrote_replay(1);
                     }
                 }
