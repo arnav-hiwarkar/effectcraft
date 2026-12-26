@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
-use effectcraft_project::render_queue::{RenderLog, sequence_path};
+use effectcraft_project::render_queue::{RenderLog, RenderQueueItem, sequence_path};
 use effectcraft_render::{LayerCache, cache::QueueBlur};
 
 use super::{ExportResult, Exporter, PlannedOutput, Session, Work};
@@ -44,13 +44,27 @@ impl SessionSlot {
             || !item.extra_outputs.is_empty()
             || !item.post_render.is_none()
             || item.log != RenderLog::ErrorsOnly
+            || planned.path.is_empty()
+            || planned.path.len() > 4096
+            || item.output.output.len() > 4096
+            || item.output.name.len() > 4096
+            || item.settings.name.len() > 4096
             || cancel.load(Ordering::Acquire)
         {
             self.cache.discard_queue_blur();
             return None;
         }
+        // The processed layer precedes naming and publication. A strict queue
+        // preview can target a different file than the repeat. Retain every
+        // rendering and encoding option, and bind each actual path separately
+        // to its own successful receipt below. Never consult the viewer map.
+        let mut picture = RenderQueueItem::new(item.id, item.comp);
+        picture.settings.clone_from(&item.settings);
+        picture.output.clone_from(&item.output);
+        picture.output.output.clear();
+        picture.output.name.clear();
         let exporter: Weak<dyn Exporter> = Arc::downgrade(&work.exporter);
-        let Some(proof) = QueueBlur::new(&work.project, item, &planned.path, work.nested_switches, &self.closed, exporter) else {
+        let Some(proof) = QueueBlur::new(&work.project, &picture, "", work.nested_switches, &self.closed, exporter) else {
             self.cache.discard_queue_blur();
             return None;
         };
@@ -88,7 +102,7 @@ mod tests {
 
     use effectcraft_color::Label;
     use effectcraft_project::build::{self, Ids};
-    use effectcraft_project::render_queue::{OutputFormat, RenderQueueItem, RenderTiming};
+    use effectcraft_project::render_queue::{OutputFormat, RenderTiming};
     use effectcraft_project::{Comp, ItemKind, LayerSource, Project, Solid, Value};
     use effectcraft_render::{Backend, CacheStats, NoFootage, RenderOpts, Renderer, passes::block_on};
     use effectcraft_time::FrameRate;
@@ -103,6 +117,7 @@ mod tests {
     struct Draw {
         draw: Mutex<Option<Observation>>,
         fail: AtomicBool,
+        redirect: AtomicBool,
     }
 
     impl Exporter for Draw {
@@ -126,8 +141,9 @@ mod tests {
             if self.fail.load(Ordering::Relaxed) || !progress(1, 1) {
                 return Err("failed after draw".into());
             }
+            let actual = if self.redirect.load(Ordering::Relaxed) { "redirect_###.png" } else { job.path };
             Ok(ExportResult {
-                path: sequence_path(job.path, s.first_frame(comp)),
+                path: sequence_path(actual, s.first_frame(comp)),
                 frames: 1,
                 bytes: std::mem::size_of_val(image.data.as_slice()) as u64,
                 width: image.width,
@@ -154,6 +170,7 @@ mod tests {
         let cid = p.add_item("Title", Label::Sandstone, None, ItemKind::Comp(comp.into()));
         let mut item = RenderQueueItem::new(1, cid);
         item.output.format = OutputFormat::PngSequence;
+        item.output.output = "title_###.png".into();
         let exporter = Arc::new(Draw::default());
         let cache = Arc::new(LayerCache::default());
         let closed = Arc::new(AtomicBool::new(false));
@@ -166,7 +183,7 @@ mod tests {
                 accel: None,
                 exporter: exporter.clone(),
                 storage: None,
-                items: vec![vec![PlannedOutput { item: item.clone(), path: "title_###.png".into(), module: 1, segment: 1 }]],
+                items: vec![vec![PlannedOutput { item: item.clone(), path: item.output.output.clone(), module: 1, segment: 1 }]],
                 nested_switches: true,
                 gpu_frames: None,
                 cache_budget: 1 << 20,
@@ -180,6 +197,16 @@ mod tests {
         let (warm, repeated) = draw(&p, &item)?;
         assert!(warm.hits > cold.hits && warm.misses < cold.misses);
         assert_eq!(original, repeated);
+
+        item.output.output = "delivery_###.png".into();
+        item.output.name = "Delivery".into();
+        let (renamed, delivered) = draw(&p, &item)?;
+        assert!(renamed.hits > cold.hits);
+        assert_eq!(original, delivered);
+        exporter.redirect.store(true, Ordering::Relaxed);
+        draw(&p, &item)?;
+        exporter.redirect.store(false, Ordering::Relaxed);
+        assert_eq!(draw(&p, &item)?.0.hits, cold.hits);
 
         // The layer key alone cannot tell these output modules apart.
         item.output.quality -= 1;
@@ -195,6 +222,8 @@ mod tests {
         let (retry, fresh) = draw(&p, &item)?;
         assert_eq!(retry.hits, cold.hits);
         assert_eq!(fresh, changed);
+        closed.store(true, Ordering::Release);
+        assert_eq!(draw(&p, &item)?.0.hits, cold.hits);
         Ok(())
     }
 }
