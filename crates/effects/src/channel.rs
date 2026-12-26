@@ -4,13 +4,25 @@
 use effectcraft_color::{BlendMode, blend_pixel, hsl_to_rgb, luminance, rgb_to_hsl};
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
+use effectcraft_raster::Px;
 use rayon::prelude::*;
 
-use crate::util::{Plane, SRC_NAMES, Src, join, layer_or_self, morph_plane, pick, premul, src_at, unpremul};
+use crate::util::{Plane, SRC_NAMES, Src, fitted_layer_sampler, join, map_xy, morph_plane, pick, premul, src_at, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
 pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
     EffectSpec { id, name, category: "Channel", params, render, gpu: false, float: true }
+}
+
+/// Like layer_or_self for consumers of just one pixel from the second
+/// image. An unresolved reference uses the input pixel before the write.
+pub(crate) fn combine_pixels(ctx: &EffectCtx, b: &mut Buf, layer: Option<crate::LayerPixels>, stretch: bool, combine: impl Fn(Px, Px) -> Px + Sync) {
+    if let Some(layer) = layer {
+        let sample = fitted_layer_sampler(ctx.layer_size, b, &layer, stretch);
+        map_xy(&mut b.img, |x, y, px| combine(px, sample(x, y)));
+    } else {
+        b.img.data.par_iter_mut().for_each(|px| *px = combine(*px, *px));
+    }
 }
 
 /// Route four sources into R, G, B, A (straight colour), premultiplying the result.
@@ -112,18 +124,15 @@ fn channel_combiner(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let inv = ctx.params.b("invert");
     let solid = ctx.params.b("solidAlpha");
     // Use 2nd Layer: read the input values from the source layer instead.
-    let second = if ctx.params.b("useSecondLayer") { Some(layer_or_self(ctx, &b, "sourceLayer", true, true)) } else { None };
-    b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
-        let (c, mut a) = unpremul(*px);
-        let (sc, sa) = match &second {
-            Some(img) => unpremul(img.data[i]),
-            None => (c, a),
-        };
-        if sa <= 0.0 && from != 7 && second.is_none() {
-            if solid {
-                *px = premul(c, 1.0);
-            }
-            return;
+    let use_second = ctx.params.b("useSecondLayer");
+    let second = if use_second { ctx.layer_param("sourceLayer", true) } else { None };
+    combine_pixels(ctx, &mut b, second, true, |px, source| {
+        let (c, mut a) = unpremul(px);
+        let (sc, sa) = if use_second { unpremul(source) } else { (c, a) };
+        // A selected but unavailable source falls back to self and still
+        // runs the conversion, even for a transparent input.
+        if sa <= 0.0 && from != 7 && !use_second {
+            return if solid { premul(c, 1.0) } else { px };
         }
         let iv = |v: f32| if inv { 1.0 - v } else { v };
         let out = match from {
@@ -188,7 +197,7 @@ fn channel_combiner(ctx: &EffectCtx, mut b: Buf) -> Buf {
         if solid {
             a = 1.0;
         }
-        *px = premul(out.map(|v| v.max(0.0)), a);
+        premul(out.map(|v| v.max(0.0)), a)
     });
     b
 }
@@ -379,14 +388,11 @@ fn set_matte(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let comp = ctx.params.b("compositeMatteWithOriginal");
     let pre = ctx.params.b("premultiplyMatteLayer");
     // Take Matte From Layer: another layer (stretched or centred), else the layer itself.
-    let matte = ctx.layer_param("takeMatteFromLayer", true).map(|o| crate::util::fit_layer(ctx, &b, &o, ctx.params.b("stretchMatteToFit")));
+    let matte = ctx.layer_param("takeMatteFromLayer", true);
     let own_matte = matte.is_none();
-    b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
-        let (c, a) = unpremul(*px);
-        let (mc, ma) = match &matte {
-            Some(m) => unpremul(m.data[i]),
-            None => (c, a),
-        };
+    combine_pixels(ctx, &mut b, matte, ctx.params.b("stretchMatteToFit"), |px, source| {
+        let (c, a) = unpremul(px);
+        let (mc, ma) = if own_matte { (c, a) } else { unpremul(source) };
         let mut m = pick(src, mc, ma);
         if pre && !matches!(src, Src::Alpha | Src::Full | Src::Off) {
             m *= ma;
@@ -395,7 +401,7 @@ fn set_matte(ctx: &EffectCtx, mut b: Buf) -> Buf {
         let m = if inv { 1.0 - m } else { m };
         // The layer's own (non-inverted) alpha already is the original matte: don't square it.
         let na = if comp && (!own_matte || src != Src::Alpha || inv) { a * m } else { m };
-        *px = premul(c, na.clamp(0.0, 1.0));
+        premul(c, na.clamp(0.0, 1.0))
     });
     b
 }
@@ -659,6 +665,27 @@ mod tests {
         let out = run_host("ec.channel.setchannels", &[("sourceLayer2", Value::Layer(Some(9)))], sample(), other);
         // Green from the other layer's green; red, blue, alpha from the layer itself.
         assert!(close(out.get(0, 0), [0.2, 0.1, 0.9, 1.0]), "{:?}", out.get(0, 0));
+    }
+
+    #[test]
+    fn missing_secondary_preserves_the_effects_own_alpha_rules() {
+        let image = sample();
+        let missing = run("ec.channel.setmatte", &[("takeMatteFromLayer", Value::Layer(Some(91)))], image.clone());
+        assert_eq!(missing.data, image.data, "falling back to the input must not square its alpha");
+
+        let combine = |use_second| {
+            let controls = [
+                ("useSecondLayer", Value::Bool(use_second)),
+                ("sourceLayer", Value::Layer(Some(91))),
+                ("from", Value::Enum(4)),
+                ("to", Value::Enum(3)),
+                ("invert", Value::Bool(true)),
+            ];
+            run("ec.channel.combiner", &controls, Image::new(3, 1))
+        };
+        // Selecting an unavailable secondary still routes inverted red into
+        // alpha. With the secondary disabled the transparent input passes through.
+        assert!(combine(true).get(1, 0)[3] > combine(false).get(1, 0)[3]);
     }
 
     #[test]

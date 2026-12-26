@@ -8,8 +8,8 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::Px;
 use rayon::prelude::*;
 
-use crate::channel::spec;
-use crate::util::{fitted_layer_sampler, lerp4, map_xy, premul, unpremul};
+use crate::channel::{combine_pixels, spec};
+use crate::util::{lerp4, map_xy, premul, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, num, p, pct, popup};
 
 fn layer_param(id: &'static str, name: &'static str) -> crate::ParamSpec {
@@ -17,17 +17,6 @@ fn layer_param(id: &'static str, name: &'static str) -> crate::ParamSpec {
 }
 
 const SIZE_DIFF: [&str; 2] = ["Center", "Stretch to Fit"];
-
-/// Like layer_or_self for consumers of just one pixel from the second
-/// image. An unresolved reference uses the input pixel before the write.
-fn combine_pixels(ctx: &EffectCtx, b: &mut Buf, layer: Option<crate::LayerPixels>, stretch: bool, combine: impl Fn(Px, Px) -> Px + Sync) {
-    if let Some(layer) = layer {
-        let sample = fitted_layer_sampler(ctx.layer_size, b, &layer, stretch);
-        map_xy(&mut b.img, |x, y, px| combine(px, sample(x, y)));
-    } else {
-        b.img.data.par_iter_mut().for_each(|px| *px = combine(*px, *px));
-    }
-}
 
 fn blend(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let mode = ctx.params.e("mode");
