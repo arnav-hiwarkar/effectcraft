@@ -13,7 +13,7 @@ use super::opts::{Collapse3d, LayerTiming, MAX_THROUGH, RenderOpts, Through};
 use super::reads::{ReadFiles, ReadLog};
 use super::{
     Arc, AutoKey, AutoPick, AutoTicket, BlendMode, Buf, Comp, EffectCtx, EffectEnv, EvalCtx, Footage, FootageKind, FrameBlend, FrameRate, GroupKind, Image,
-    ItemId, ItemKind, Layer, LayerCache, LayerSource, Params, Project, Quality, Region, Renderer, Tick, cache, color, masks, shapes, styles, text, three_d,
+    ItemId, ItemKind, Layer, LayerCache, LayerSource, Params, Project, Quality, Region, Renderer, Tick, cache, color, masks, styles, text, three_d,
     vec2,
 };
 use effectcraft_keyframe::{Keyframe, Value};
@@ -39,6 +39,16 @@ pub struct FootagePicture {
     pub conversion: Option<effectcraft_color::Conversion>,
     pub scale: f64,
     pub effect_offset: [f64; 2],
+}
+
+/// A solid's layer-space source before masks and effects. The buffer has
+/// zero offset and may be downscaled to respect the solid pixel budget.
+#[derive(Clone, Copy)]
+pub struct SolidGrid {
+    pub scale: f64,
+    pub width: u32,
+    pub height: u32,
+    pub pixel: [f32; 4],
 }
 
 /// How a decoded footage frame becomes a layer buffer ([`Renderer::footage_buf`]).
@@ -1452,8 +1462,27 @@ impl<'a> Renderer<'a> {
                 // Keep the quantised prefix, then use the already evaluated parameters for
                 // exactly the declined effect before trying the remainder.
                 let mut rest = steps.as_slice();
+                // This run is maximal, so any preceding step ran on the CPU.
+                // The same holds after a decline inside the run.
+                let mut follows_cpu = k != 0;
                 while !rest.is_empty() {
                     let t0 = web_time::Instant::now();
+                    if follows_cpu {
+                        let count = crate::pointwise::host_prefix(rest, k + run.len() < stack.len());
+                        if count > 0 {
+                            let (local, tail) = rest.split_at(count);
+                            // The preceding CPU callback already rounded the pixels.
+                            for part in local.split(|s| s.spec.id.starts_with("ec.control.")).filter(|p| !p.is_empty()) {
+                                target.cpu(&mut |buf| crate::pointwise::apply(self.pipe, part, buf));
+                            }
+                            if let Some(v) = timing.as_deref_mut() {
+                                let ms = t0.elapsed().as_secs_f64() * 1e3 / count as f64;
+                                v.extend(local.iter().map(|s| (s.spec.id.to_string(), ms)));
+                            }
+                            rest = tail;
+                            continue;
+                        }
+                    }
                     let original_input = needs_original && k == 0 && rest.len() == steps.len();
                     let done = target.gpu_prefix(rest, original_input).min(rest.len());
                     if done > 0 {
@@ -1466,6 +1495,7 @@ impl<'a> Renderer<'a> {
                     }
                     let Some((step, tail)) = rest.split_first() else { break };
                     previous_control = run_cpu(target, step, previous_control, timing.as_deref_mut());
+                    follows_cpu = true;
                     rest = tail;
                 }
                 k += run.len();
@@ -1533,25 +1563,32 @@ impl<'a> Renderer<'a> {
         self.source_with(ctx, layer, false)
     }
 
+    /// Resolve the same grid and working-space colour for full renders
+    /// and for expression queries that can avoid materializing the plane.
+    pub fn solid_grid(&self, layer: &Layer) -> Option<SolidGrid> {
+        let LayerSource::Solid { item } = layer.source else { return None };
+        let ItemKind::Solid(sol) = &self.project.item(item)?.kind else { return None };
+        let (scale, width, height) = solid_size(sol.width, sol.height, self.opts.scale);
+        let pixel = if layer.switches.adjustment {
+            [1.0; 4]
+        } else {
+            let mut c = sol.color;
+            if let Some(conv) = self.pipe.authored_in() {
+                c = conv.apply(c);
+            }
+            self.pipe.quantize_px([c[0], c[1], c[2], 1.0])
+        };
+        Some(SolidGrid { scale, width, height, pixel })
+    }
+
     /// [`Renderer::source`]; with `quantized`, footage that [`Renderer::prequantized_footage`]
     /// counts comes quantised to the project depth.
     fn source_with(&self, ctx: &EvalCtx, layer: &Layer, quantized: bool) -> Option<Buf> {
         let s = self.opts.scale;
         match &layer.source {
-            LayerSource::Solid { item } => {
-                let ItemKind::Solid(sol) = &self.project.item(*item)?.kind else { return None };
-                // One colour: a solid larger than MAX_SOLID_PIXELS is made at a lower scale (the
-                // buffer carries it) instead of allocating gigabytes for a uniform plane.
-                let (s, w, h) = solid_size(sol.width, sol.height, s);
-                if layer.switches.adjustment {
-                    return Some(Buf { img: Image::filled(w, h, [1.0; 4]), offset: [0.0; 2], scale: s });
-                }
-                let mut c = sol.color;
-                if let Some(conv) = self.pipe.authored_in() {
-                    c = conv.apply(c);
-                }
-                let px = self.pipe.quantize_px([c[0], c[1], c[2], 1.0]);
-                Some(Buf { img: Image::filled(w, h, px), offset: [0.0; 2], scale: s })
+            LayerSource::Solid { .. } => {
+                let SolidGrid { scale, width, height, pixel } = self.solid_grid(layer)?;
+                Some(Buf { img: Image::filled(width, height, pixel), offset: [0.0; 2], scale })
             }
             LayerSource::Comp { item } => self.kept_for_job(self.nested_source_key(ctx, layer), |r| r.nested_source(ctx, layer, *item)),
             LayerSource::Footage { item } => {
@@ -1597,24 +1634,7 @@ impl<'a> Renderer<'a> {
                 };
                 Some(self.footage_buf(img, pf, f.width, f.height, quantized && Self::prequantized_footage(layer)))
             }
-            // (the font files go to this render's log, which `ctx` may not carry: see
-            // [`Renderer::with_reads`])
-            LayerSource::Text => {
-                // An Expression Selector evaluates per character: its results at other characters
-                // than the first are not in the layer's cache key (an amount reading a footage
-                // item's size by name, `textIndex == 1 ? 0 : footage("ref.png").width`), so the
-                // buffer is kept in memory only, never on disk (the frame's key covers them).
-                if cache::per_character_expressions(layer)
-                    && let Some(log) = self.reads
-                {
-                    log.mark_unkeyed();
-                }
-                Some(self.authored(text::render_in(&self.with_reads(ctx), layer, self.raster_scale(ctx, layer), self.raster_clip(ctx, layer))))
-            }
-            LayerSource::Shape => layer
-                .props
-                .sub("contents")
-                .map(|c| self.authored(shapes::render_in(ctx, layer, c, self.raster_scale(ctx, layer), self.raster_clip(ctx, layer)))),
+            LayerSource::Text | LayerSource::Shape => self.content_sample(ctx, layer, false).map(|sample| self.authored(sample.render(self.cache_to_keep()))),
             _ => None,
         }
     }
@@ -1874,7 +1894,7 @@ impl<'a> Renderer<'a> {
     }
 
     /// Authored colours into the working space (linear working spaces).
-    fn authored(&self, mut buf: Buf) -> Buf {
+    pub(crate) fn authored(&self, mut buf: Buf) -> Buf {
         if let Some(c) = self.pipe.authored_in() {
             color::convert(&mut buf.img, &c);
         }

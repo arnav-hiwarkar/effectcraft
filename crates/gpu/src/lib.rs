@@ -104,7 +104,7 @@ use effectcraft_raster::yuv::Yuv420;
 use effectcraft_render::{Accelerator, FxStep, MovieBytes, MoviePack, Pending420, Renderer};
 use effectcraft_time::Tick;
 pub use wgpu;
-pub use yuv::PackedTraffic;
+pub use yuv::{PackedPathTraffic, PackedTraffic};
 #[cfg(not(target_arch = "wasm32"))]
 pub use yuv::lease::{PackedConsumer, PackedError, PackedFormat, PackedSubmission};
 
@@ -274,7 +274,11 @@ impl Gpu {
         }
         let mut e = Enc::new(&self.ctx);
         let img = walk::render(&mut e, r, comp, t)?;
-        e.download(&img)
+        let image = e.download(&img)?;
+        if r.depth() == 0 {
+            self.ctx.transfers.frame_downloaded(&image);
+        }
+        Some(image)
     }
 
     /// [`Gpu::render`] with deferred readbacks: the frame's readback is keyed by comp, time and
@@ -436,6 +440,19 @@ impl Accelerator for Gpu {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn comp_frame_resized_yuv420(
+        &self,
+        r: &Renderer,
+        comp: ItemId,
+        t: Tick,
+        bg: [f32; 3],
+        conversion: effectcraft_render::Conversion420,
+        resize: effectcraft_render::SurfaceResize,
+    ) -> Option<Pending420<'_>> {
+        self.start_resized_planes(r, comp, t, bg, conversion, resize)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn comp_frame_surface(
         &self,
         r: &Renderer,
@@ -458,6 +475,10 @@ impl Accelerator for Gpu {
         resize: effectcraft_render::SurfaceResize,
     ) -> Option<Pending420<'_, effectcraft_render::SurfaceLease>> {
         self.start_surface(r, comp, t, bg, format, Some(resize))
+    }
+
+    fn comp_frame_master(&self, r: &Renderer, comp: ItemId, t: Tick, to: MoviePack, dst: effectcraft_render::MasterPlanes<'_>) -> Option<()> {
+        self.render_master(r, comp, t, to, dst)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -549,6 +570,11 @@ impl Accelerator for Gpu {
             t.uploads, t.upload_bytes, t.readbacks, t.readback_bytes
         );
         if log::log_enabled!(target: "effectcraft_gpu", log::Level::Debug) {
+            log::debug!(
+                target: "effectcraft_gpu",
+                "synchronous float downloads so far, {} active bytes ({} top-level), {} mapped, {} logical copy bytes",
+                t.float_payload, t.frame_payload, t.float_map_bytes, 4 * u128::from(t.float_payload)
+            );
             let packed = self.ctx.packed_movie_traffic();
             if let Some(bpp) = packed.bytes_per_pixel() {
                 log::debug!(
@@ -556,6 +582,19 @@ impl Accelerator for Gpu {
                     "packed movie producer so far {bpp:.3} B/px including {} copy bytes, excluding helper I/O, {packed:?}",
                     packed.copy_bytes()
                 );
+                for (name, route) in [
+                    ("planar", packed.planar),
+                    ("resized planar", packed.resized_planar),
+                    ("surface", packed.surface),
+                    ("temporary surface", packed.temporary_surface),
+                    ("RGBA", packed.rgba),
+                    ("VP9 alpha", packed.vp9_alpha),
+                ] {
+                    if let Some(bpp) = route.bytes_per_pixel() {
+                        let copies = route.copy_bytes() as f64 / route.pixels as f64;
+                        log::debug!(target: "effectcraft_gpu", "packed {name} so far, {bpp:.3} B/px including {copies:.3} B/px of copies");
+                    }
+                }
             }
         }
         self.ctx.trim_uploads();

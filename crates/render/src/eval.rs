@@ -54,6 +54,12 @@ impl crate::Renderer<'_> {
 
 /// Expression evaluation hook (implemented by `effectcraft-expr`).
 pub trait ExprHost: Send + Sync {
+    /// Optionally bind a dependency graph to one immutable export snapshot.
+    /// The original host handles jobs for which no specialization is available.
+    fn for_export(&self, _project: &std::sync::Arc<Project>, _comp: ItemId) -> Option<Box<dyn ExprHost>> {
+        None
+    }
+
     /// Evaluate the expression of `prop` (on `layer`, comp time `t`), given the keyframed value.
     fn eval(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, value: &Value) -> Result<Value, String>;
     /// Whether evaluating the expression of `prop` (on `layer`, at `ctx.time`) meets a cycle through
@@ -310,6 +316,12 @@ impl<'a> EvalCtx<'a> {
     /// layer's anchor (for 3D sorting). 2D layers ignore the camera.
     pub fn layer_to_comp(&self, layer: &Layer) -> (Mat3, f64) {
         self.project_world(layer, self.world_matrix(layer))
+    }
+
+    /// Comp and world mappings from one evaluation of the parent chain.
+    pub fn layer_matrices(&self, layer: &Layer) -> (Mat3, Mat4) {
+        let world = self.world_matrix(layer);
+        (self.project_world(layer, world).0, world)
     }
 
     fn project_world(&self, layer: &Layer, world: Mat4) -> (Mat3, f64) {

@@ -81,6 +81,7 @@ const FAMILIES: &[(&str, &[&str], &[&str])] = &[
     ("fx_pixel2", &[include_str!("shaders/fx_stylize.wgsl"), include_str!("shaders/fx_pixel2.wgsl")], crate::fx_pixel2::KERNELS),
     ("fx_gen2", &[include_str!("shaders/fx_gen2.wgsl")], crate::fx_gen2::KERNELS),
     ("inpaint", &[include_str!("shaders/inpaint.wgsl")], crate::inpaint::KERNELS),
+    ("grade_chain", &[include_str!("shaders/grade_chain.wgsl")], &["grade_chain"]),
 ];
 
 /// Module `label`: `BASE_WGSL` followed by `files`.
@@ -336,6 +337,9 @@ pub(crate) struct Transfers {
     up_bytes: std::sync::atomic::AtomicU64,
     downs: std::sync::atomic::AtomicU64,
     down_bytes: std::sync::atomic::AtomicU64,
+    float_payload: std::sync::atomic::AtomicU64,
+    float_map_bytes: std::sync::atomic::AtomicU64,
+    frame_payload: std::sync::atomic::AtomicU64,
 }
 
 /// A snapshot of [`GpuContext::transfer_stats`].
@@ -345,6 +349,13 @@ pub struct TransferStats {
     pub upload_bytes: u64,
     pub readbacks: u64,
     pub readback_bytes: u64,
+    /// Completed synchronous RGBA32F image downloads, including intermediate
+    /// layers. Each payload is copied to staging and then into an owned Image.
+    pub float_payload: u64,
+    /// Pitched address span of those maps, including row padding.
+    pub float_map_bytes: u64,
+    /// Active subset returned by top-level synchronous Gpu::render calls.
+    pub frame_payload: u64,
 }
 
 /// `WGPU_ADAPTER_NAME` trimmed; empty or whitespace-only counts as unset (an empty
@@ -416,6 +427,10 @@ async fn adapter_by_name(_: &wgpu::Instance) -> Option<Result<wgpu::Adapter, Str
 }
 
 impl Transfers {
+    pub(crate) fn frame_downloaded(&self, image: &Image) {
+        self.frame_payload.fetch_add(std::mem::size_of_val(image.data.as_slice()) as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub(crate) fn count(&self, up: bool, bytes: usize) {
         use std::sync::atomic::Ordering::Relaxed;
         let (n, b) = if up { (&self.ups, &self.up_bytes) } else { (&self.downs, &self.down_bytes) };
@@ -730,9 +745,23 @@ struct Upload {
 
 #[derive(Default)]
 struct Uploads {
+    atlas: Option<Arc<crate::classic3d::Atlas>>,
     map: HashMap<usize, Upload>,
     bytes: usize,
     clock: u64,
+}
+
+impl Uploads {
+    fn resident_bytes(&self) -> usize {
+        self.bytes.saturating_add(self.atlas.as_ref().map_or(0, |a| a.bytes()))
+    }
+
+    // Always make room for regular layer uploads first.
+    fn trim_atlas(&mut self, budget: usize) {
+        if self.resident_bytes() > budget || self.atlas.as_ref().is_some_and(|a| a.bytes() > budget / 8) {
+            self.atlas = None;
+        }
+    }
 }
 
 /// Keep ordinary insertions allocation-free. If two victims aren't enough,
@@ -1320,7 +1349,7 @@ impl GpuContext {
         let retained = self.pool_retained_bytes() as u64 + self.packed_bytes();
         let frame = if self.memcap.pressed() { budget } else { peak.saturating_sub(now).max(retained) };
         // The upload cache may still fill up to its budget.
-        let uploads = self.uploads.lock().map(|u| u.bytes).unwrap_or(0);
+        let uploads = self.uploads.lock().map(|u| u.resident_bytes()).unwrap_or(0);
         let reserve = self.upload_budget().saturating_sub(uploads) as u64;
         (budget > 0 && peak > 0 && frame > 0).then_some(effectcraft_render::FrameMemory { budget, peak, frame, reserve })
     }
@@ -1858,6 +1887,10 @@ impl GpuContext {
         let mut tables = self.lut_tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         self.upload_budget.store(bytes, std::sync::atomic::Ordering::Relaxed);
         tables.trim(bytes);
+        drop(tables);
+        if let Ok(mut u) = self.uploads.lock() {
+            u.trim_atlas(bytes);
+        }
     }
 
     pub fn upload_budget(&self) -> usize {
@@ -1873,6 +1906,9 @@ impl GpuContext {
             upload_bytes: t.up_bytes.load(Relaxed),
             readbacks: t.downs.load(Relaxed),
             readback_bytes: t.down_bytes.load(Relaxed),
+            float_payload: t.float_payload.load(Relaxed),
+            float_map_bytes: t.float_map_bytes.load(Relaxed),
+            frame_payload: t.frame_payload.load(Relaxed),
         }
     }
 
@@ -2026,9 +2062,12 @@ impl GpuContext {
         &self.upload_staging
     }
 
-    /// A render is done: drop the footage picture textures, upload staging and packed
-    /// readback buffers (the next render's pictures upload again).
+    /// A render is done: drop the plane atlas, footage picture textures, upload staging
+    /// and packed readback buffers (the next render's pictures upload again).
     pub fn trim_uploads(&self) {
+        if let Ok(mut u) = self.uploads.lock() {
+            u.atlas = None;
+        }
         if let Ok(mut p) = self.pictures.lock() {
             p.clear();
         }
@@ -2098,10 +2137,15 @@ impl GpuContext {
                     );
                 }
             }
+            u.trim_atlas(budget);
             let bytes = u.bytes;
             u.bytes = evict_uploads(&mut u.map, bytes, budget, |e| e.last_use, |e| e.bytes);
         }
         Some(img)
+    }
+
+    pub(crate) fn plane_atlas(&self) -> Option<Arc<crate::classic3d::Atlas>> {
+        self.uploads.lock().ok()?.atlas.clone()
     }
 
     /// Forget uploaded layer textures.
@@ -2113,6 +2157,7 @@ impl GpuContext {
         }
         if let Ok(mut u) = self.uploads.lock() {
             u.map.clear();
+            u.atlas = None;
             u.bytes = 0;
         }
         if let Ok(mut p) = self.pictures.lock() {
@@ -2157,6 +2202,7 @@ pub(crate) struct Enc<'g> {
     pub(crate) depth_source: Option<(Weak<AuxChannels>, GpuImage)>,
     /// A candidate for reuse only after the queue accepted its writes.
     pub(crate) damage: Option<Arc<crate::damage::Frame>>,
+    pub(crate) atlas: Option<Arc<crate::classic3d::Atlas>>,
     /// The open command encoder and its id in the texture pool.
     enc: Option<(wgpu::CommandEncoder, u64)>,
     last_submit: Option<wgpu::SubmissionIndex>,
@@ -2201,7 +2247,19 @@ impl<'g> Enc<'g> {
 
     pub fn new(g: &'g GpuContext) -> Enc<'g> {
         let owner = g.pool.lock().map(|mut p| p.register()).unwrap_or(0);
-        Enc { g, depth_source: None, damage: None, enc: None, last_submit: None, pending: 0, missing: false, resident_only: false, owner, lent: false }
+        Enc {
+            g,
+            depth_source: None,
+            damage: None,
+            atlas: None,
+            enc: None,
+            last_submit: None,
+            pending: 0,
+            missing: false,
+            resident_only: false,
+            owner,
+            lent: false,
+        }
     }
 
     /// An `Enc` for self-contained work (an effect chain): once it is dropped, its working
@@ -2213,7 +2271,19 @@ impl<'g> Enc<'g> {
     /// effect's intermediates stayed allocated until the frame ended.
     pub(crate) fn lent(g: &'g GpuContext) -> Enc<'g> {
         let owner = g.pool.lock().map(|mut p| p.lend()).unwrap_or(0);
-        Enc { g, depth_source: None, damage: None, enc: None, last_submit: None, pending: 0, missing: false, resident_only: false, owner, lent: true }
+        Enc {
+            g,
+            depth_source: None,
+            damage: None,
+            atlas: None,
+            enc: None,
+            last_submit: None,
+            pending: 0,
+            missing: false,
+            resident_only: false,
+            owner,
+            lent: true,
+        }
     }
 
     /// `img` is used by this `Enc`: if another `Enc` made it, that one must not reuse it at once
@@ -2456,6 +2526,15 @@ impl<'g> Enc<'g> {
             {
                 *history = Some(frame);
             }
+            if let Some(atlas) = self.atlas.take()
+                && self.last_submit.is_some()
+                && !self.missing
+                && self.g.check_health().is_ok()
+                && let Ok(mut uploads) = self.g.uploads.lock()
+            {
+                uploads.atlas = Some(atlas);
+                uploads.trim_atlas(self.g.upload_budget());
+            }
             if let Ok(mut p) = self.g.pool.lock() {
                 p.close(id);
             }
@@ -2514,6 +2593,9 @@ impl<'g> Enc<'g> {
             log::error!("gpu image readback size mismatch");
             return None;
         }
+        let transfers = &self.g.transfers;
+        transfers.float_payload.fetch_add(layout.len as u64, std::sync::atomic::Ordering::Relaxed);
+        transfers.float_map_bytes.fetch_add(layout.size, std::sync::atomic::Ordering::Relaxed);
         Some(Image { width, height, data })
     }
 

@@ -53,6 +53,14 @@ impl ByteSurface {
     }
 
     pub(in crate::encode) fn pack_rows(self, rows: &effectcraft_render::ByteRows<'_>) -> Option<Vec<u8>> {
+        match self {
+            Self::Nv12 => self.pack_cells::<2>(rows),
+            Self::P010Le => self.pack_cells::<4>(rows),
+        }
+    }
+
+    // One horizontal cell is two Y samples or a CbCr pair, in storage bytes.
+    fn pack_cells<const CELL: usize>(self, rows: &effectcraft_render::ByteRows<'_>) -> Option<Vec<u8>> {
         let (w, h) = rows.size();
         let stride = self.stride(w)?;
         let len = self.byte_len(w, h)?;
@@ -60,23 +68,27 @@ impl ByteSurface {
         dst.try_reserve_exact(len).ok()?;
         dst.resize(len, 0);
         let (y, uv) = dst.split_at_mut(len / 3 * 2);
-        // Convert one background cell. Repeat its high-aligned words as
-        // bytes so P010 and NV12 use the same copy operation at any pitch.
+        // Keep only the converted 2×2 cell. The active span overwrites
+        // its destination, so only the margins need background stores.
         let fill = rows.background();
         let blank = [fill; 2];
-        let cell_stride = self.stride(2)?;
-        let mut template = [0; 12];
-        let (bg_y, bg_uv) = template[..3 * cell_stride].split_at_mut(2 * cell_stride);
-        self.pair((&blank, &blank), bg_y, bg_uv, 0)?;
-        let bg_y = bg_y.repeat(w as usize / 2);
-        let bg_uv = bg_uv.repeat(w as usize / 2);
+        let mut bg_y = [[0; CELL]; 2];
+        let mut bg_uv = [0; CELL];
+        self.pair((&blank, &blank), bg_y.as_flattened_mut(), &mut bg_uv, 0)?;
         let pairs = y.par_chunks_exact_mut(2 * stride).zip(uv.par_chunks_exact_mut(stride));
         pairs.enumerate().try_for_each_init(Vec::new, |scratch, (i, (y, uv))| {
             let cols = rows.draw_pair_compact(i, scratch);
             let cols = crate::encode::rows::trim_pair(scratch, cols, fill);
             if cols.len() != w as usize {
-                y.copy_from_slice(&bg_y);
-                uv.copy_from_slice(&bg_uv);
+                let margins = |line: &mut [u8], cell: [u8; CELL]| {
+                    let cells = line.as_chunks_mut::<CELL>().0;
+                    cells[..cols.start / 2].fill(cell);
+                    cells[cols.end / 2..].fill(cell);
+                };
+                let (top, bottom) = y.split_at_mut(stride);
+                margins(top, bg_y[0]);
+                margins(bottom, bg_y[1]);
+                margins(uv, bg_uv);
             }
             if !cols.is_empty() {
                 self.pair(scratch.split_at_checked(cols.len())?, y, uv, cols.start)?;
