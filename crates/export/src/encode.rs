@@ -1677,6 +1677,9 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         check_movie_stop(job)?;
         let setup = prepare_movie(job, comp, w, h, st.total, try_external)?;
         let receipt = setup.external.as_ref().map(crate::hardware::Hardware::receipt);
+        if let Some(movie) = &mut st.movie {
+            movie.select(receipt.as_ref(), try_external);
+        }
         let result = movie_attempt(job, comp, st, &mut companions, setup).await;
         let result = match result {
             Ok(None) => continue,

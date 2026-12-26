@@ -264,6 +264,11 @@ pub trait HardwareVideo: Send + Sync {
 
 /// An encode job. Dropping it before [`HardwareJob::finish`] ends it at once.
 pub trait HardwareJob: Send {
+    /// Only evidence checked against this open. Advertising an API is insufficient.
+    fn encoder_probe(&self) -> Option<crate::render_queue::EncoderProbe> {
+        None
+    }
+
     /// Start the session with one picture while rendering the next batch.
     /// Honoured only when a separate render budget was admitted.
     fn prefers_early_submit(&self) -> bool {
@@ -482,6 +487,8 @@ fn request(cx: &Cx, w: u32, h: u32, rate: FrameRate, codes: Codes) -> std::resul
 /// after a validated drain. Neither measures copies or driver bandwidth.
 #[derive(Default)]
 pub(crate) struct InputTraffic {
+    pub(crate) probe: Option<crate::render_queue::EncoderProbe>,
+    pub(crate) pending: AtomicU64,
     planar: AtomicU64,
     shared_i420: AtomicU64,
     surface: AtomicU64,
@@ -691,7 +698,7 @@ impl<'a> Hardware<'a> {
                 && (job.replayed_surfaces().is_some() || std::env::var("EFFECTCRAFT_RETAIN_SURFACE").is_ok_and(|v| v == "1")))
             .then(Weak::new),
             planar: (r.bit_depth == 8 && !job.accepts_surface() && job.retains_planar_pair()).then(planar::Pair::default),
-            traffic: Arc::new(InputTraffic::new(r, job.accepts_surface(), render)),
+            traffic: Arc::new(InputTraffic { probe: job.encoder_probe(), ..InputTraffic::new(r, job.accepts_surface(), render) }),
             job,
             bit_depth: r.bit_depth,
             width: r.width,
@@ -744,6 +751,9 @@ impl Hardware<'_> {
                 if let Some(b1) = &mut self.b1 {
                     b1.observe(packet, slice.as_ref(), self.rate)?;
                 }
+            }
+            if self.traffic.probe.is_some() {
+                self.traffic.pending.store(self.samples.submitted.saturating_sub(self.samples.taken as u64), Ordering::Relaxed);
             }
             if last {
                 self.samples.complete()?;
