@@ -3069,6 +3069,21 @@ impl<'a> Cx<'a> {
         let scale = self.output_scale();
         // frame_size applies crop itself: use the original frame and the same scale as edges.
         let (w, h) = self.job.output.frame_size(img.width, img.height, scale);
+        let om = self.job.output;
+        if om.crop.enabled
+            && om.resize.enabled
+            && om.resize.quality == ResizeQuality::High
+            && let Some(sample) = cropped_bicubic(&img, om.crop.edges(img.width, img.height, scale), (w, h))
+        {
+            use rayon::prelude::*;
+            let mut out = Image::new(w, h);
+            out.rows_mut().for_each(|(y, row)| {
+                for (x, pixel) in row.iter_mut().enumerate() {
+                    *pixel = sample(x, y);
+                }
+            });
+            return out;
+        }
         self.resize_cropped(self.crop_output(img, scale), w, h)
     }
 
@@ -3464,6 +3479,28 @@ pub(crate) fn crop(img: &Image, t: i32, l: i32, b: i32, r: i32) -> Image {
         }
     }
     out
+}
+
+/// The crop's extent controls the prefilter and the interpolation phase.
+/// Keep a materialized small crop for zooms so its larger source can die
+/// before the destination is allocated. Identity resizes never filter.
+pub(crate) fn cropped_bicubic(
+    img: &Image,
+    edges: (i32, i32, i32, i32),
+    (w, h): (u32, u32),
+) -> Option<impl Fn(usize, usize) -> [f32; 4] + Sync + '_> {
+    let (t, l, b, r) = edges;
+    let extent = |side: u32, a: i32, z: i32| u32::try_from((i64::from(side) - i64::from(a) - i64::from(z)).max(1)).ok();
+    let (cw, ch) = (extent(img.width, l, r)?, extent(img.height, t, b)?);
+    let area = |x, y| u64::from(x) * u64::from(y);
+    if edges == (0, 0, 0, 0)
+        || (cw, ch) == (w, h)
+        || (cw > w.saturating_mul(2) && ch > h.saturating_mul(2))
+        || area(cw, ch) < area(img.width, img.height).min(area(w, h))
+    {
+        return None;
+    }
+    img.bicubic_crop_sampler((l, t), (cw, ch), (w, h))
 }
 
 /// Always resize from the cropped source, including each independent ladder rung.

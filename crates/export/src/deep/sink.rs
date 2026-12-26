@@ -21,9 +21,14 @@ pub(crate) fn main10(img: &Image, bg: [f32; 3], om: &OutputModule, scale: f64, c
         [0, 1, 2].map(|i| unit(p[i] + bg[i] * k))
     };
     let inside = |x: usize, y: usize| x < w as usize && y < h as usize;
-    // Cropping changes the filter's exterior taps, even on a resize back to the source size.
+    // Blend only after filtering premultiplied RGBA. Taps outside the
+    // crop see transparent black even if the original canvas continues.
     if om.resize.enabled && edges != (0, 0, 0, 0) {
-        return None;
+        if om.resize.quality != ResizeQuality::High {
+            return None;
+        }
+        let sample = crate::pipeline::cropped_bicubic(img, edges, (w, h))?;
+        return planes(coded, |x, y| if inside(x, y) { over(sample(x, y)) } else { [0.0; 3] });
     }
     if om.resize.enabled && (w, h) != (img.width, img.height) {
         // Large reductions require a box pass.
