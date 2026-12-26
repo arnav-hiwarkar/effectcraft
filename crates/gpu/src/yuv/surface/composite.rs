@@ -77,9 +77,8 @@ impl YuvPipe {
     }
 }
 
-/// The planar encoder still accepts odd sizes and mean-colour chroma.
-/// Those need edge replication or a different averaging rule, so leave
-/// them on the original renderer before attempting to fetch a layer.
+/// Ordinary planar chroma averages just the pixels present at odd edges.
+/// Mean-colour encoders need a different rounding and replication rule.
 pub(in crate::yuv) fn planar(
     e: &mut Enc,
     pipe: &YuvPipe,
@@ -91,11 +90,7 @@ pub(in crate::yuv) fn planar(
 ) -> Option<MovieInput> {
     let codes = conversion.output().codes;
     let columns = if codes == Codes420::Ten { 32 } else { 64 };
-    if !w.is_multiple_of(2)
-        || !h.is_multiple_of(2)
-        || codes == Codes420::EightMean
-        || w.div_ceil(columns) > e.g.device.limits().max_compute_workgroups_per_dimension
-    {
+    if codes == Codes420::EightMean || w.div_ceil(columns) > e.g.device.limits().max_compute_workgroups_per_dimension {
         return walk::render(e, r, comp, t).map(MovieInput::from);
     }
     render(e, pipe, r, comp, t, (w, h), false)
@@ -414,13 +409,26 @@ mod tests {
         let pipe = g.yuv_pipe().unwrap();
         let bg = [0.17, 0.41, 0.83];
         // Exercise a partial luma word, a partial chroma word, a full
-        // workgroup and both odd-axis fallbacks on translucent footage.
-        for (w, h, pan) in [(66, 18, false), (70, 18, false), (70, 18, true), (128, 32, false), (67, 18, false), (68, 17, false)] {
+        // workgroup and all partial-cell shapes on translucent footage.
+        for (w, h, pan) in [
+            (66, 18, false),
+            (70, 18, false),
+            (70, 18, true),
+            (128, 32, false),
+            (67, 18, false),
+            (68, 17, false),
+            (65, 17, false),
+            (71, 19, true),
+            (1, 1, false),
+            (1, 17, false),
+            (67, 1, false),
+            (3839, 17, false),
+        ] {
             let mut s = Scene::new(BitDepth::Bpc32);
             s.comp.width = w;
             s.comp.height = h;
             *s.p.comp_mut(s.cid).unwrap() = s.comp.clone();
-            let mut top = s.footage(w, h);
+            let mut top = if w == 1 || h == 1 { s.solid([0.92, 0.18, 0.04], w, h) } else { s.footage(w, h) };
             if pan {
                 set(&mut top, "transform/position", v3(34.3, 9.6));
             }
@@ -439,7 +447,7 @@ mod tests {
                             return walk::render(e, &r, s.cid, Tick::ZERO).map(MovieInput::from);
                         }
                         let input = planar(e, pipe, &r, s.cid, Tick::ZERO, (w, h), mode)?;
-                        let admitted = w.is_multiple_of(2) && h.is_multiple_of(2) && mode.output().codes != Codes420::EightMean;
+                        let admitted = mode.output().codes != Codes420::EightMean;
                         assert_eq!(input.composite.is_some(), admitted);
                         Some(input)
                     })

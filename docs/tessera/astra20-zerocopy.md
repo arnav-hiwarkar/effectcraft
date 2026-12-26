@@ -65,8 +65,10 @@ interleaves U and V and uses the high ten bits for P010. Both layouts
 can occupy the same number of bytes, so a reused allocation alone
 cannot identify the packing.
 
-Odd planar frames and mean-colour chroma keep the original conversion.
-Odd hardware surfaces are still refused. Software GPU adapters keep the
+Odd planar frames use the one, two or four pixels present in each
+chroma cell. Mean-colour chroma keeps the original planar conversion.
+Odd hardware output is refused before shader creation. An odd input may
+still resize to a supported even output. Software GPU adapters keep the
 ordinary renderer. Both layouts admit integer translations and bilinear
 pans. Bilinear filtering keeps all four taps, including neighbours
 with zero weight that can still produce NaNs. For small source buffers

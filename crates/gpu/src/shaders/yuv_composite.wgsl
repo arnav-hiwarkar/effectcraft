@@ -71,7 +71,7 @@ fn canvas_pixel(pos: vec2<u32>) -> vec4<f32> {
     return dst;
 }
 
-// Both routes admit only complete 2x2 cells. A thread owns one chroma
+// Only hardware surfaces require complete 2x2 cells. A thread owns one chroma
 // word per plane, hence one Y word per row for UV and two for separate
 // U and V. The last planar invocation may own only one Y word. Padding
 // lanes stay zero even when the storage buffer came from another layout.
@@ -101,11 +101,15 @@ fn composite420(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             var cb = 0.0;
             var cr = 0.0;
+            var n = 0u;
             // Match yuv420's raster order and rounding before subsampling.
             for (var j = 0u; j < 4u; j++) {
                 let lane = i + (j % 2u);
                 let x = x0 + lane;
                 let y = y0 + j / 2u;
+                if (!SEMIPLANAR && (x >= Y.size.x || y >= Y.size.y)) {
+                    continue;
+                }
                 let c = rgb_over(canvas_pixel(vec2<u32>(x, y)), x, y);
                 let l = luma(c);
                 let packed_y = code(16.0 + 219.0 * l) << (bits * lane);
@@ -116,9 +120,12 @@ fn composite420(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
                 cb += (c.z - l) / 1.8556;
                 cr += (c.x - l) / 1.5748;
+                n += 1u;
             }
-            let u = code(128.0 + 224.0 * cb * 0.25);
-            let v = code(128.0 + 224.0 * cr * 0.25);
+            // Planar edge cells average the 1, 2 or 4 real pixels only.
+            let inv = select(select(0.25, 0.5, n == 2u), 1.0, n == 1u);
+            let u = code(128.0 + 224.0 * cb * inv);
+            let v = code(128.0 + 224.0 * cr * inv);
             if (SEMIPLANAR) {
                 u_word |= (u | (v << bits)) << (bits * i);
             } else {
@@ -129,12 +136,14 @@ fn composite420(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         let first = y0 * row + col + word;
         outw[first] = top;
-        outw[first + row] = bottom;
+        if (SEMIPLANAR || y0 + 1u < Y.size.y) {
+            outw[first + row] = bottom;
+        }
     }
     let chroma_row = (row + words - 1u) / words;
     let offset = Y.size.y * row + gid.y * chroma_row + gid.x;
     outw[offset] = u_word;
     if (!SEMIPLANAR) {
-        outw[offset + chroma_row * (Y.size.y / 2u)] = v_word;
+        outw[offset + chroma_row * ((Y.size.y + 1u) / 2u)] = v_word;
     }
 }

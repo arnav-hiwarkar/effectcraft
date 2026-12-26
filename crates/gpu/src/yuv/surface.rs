@@ -137,6 +137,10 @@ impl crate::Gpu {
         if resize.is_some_and(|r| !r.supported(size)) {
             return None;
         }
+        // Refuse the requested wire geometry before shader creation.
+        // An odd source may still resize to a legal even surface.
+        let (w, h) = resize.map_or(size, |r| r.size);
+        Layout::new(w, h, conversion(format).output(), &g.device.limits())?.movie().surface_bytes()?;
         let pipe = g.yuv_pipe()?;
         let pipeline = pipe.surface_pipeline(&g.device, resize)?;
         // Devices without primary mapping keep their GPU copy. Borrow the
