@@ -1049,3 +1049,37 @@ fn compare_masked_adjustment(parent_motion: bool) {
         assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{kind:?}");
     }
 }
+
+#[test]
+fn restored_exterior_pixels_stay_inside_the_reported_matte_region() {
+    use crate::color::Region;
+
+    let (mut p, cid, comp) = setup();
+    let mut provider = solid(&mut p, &comp, [1.0; 3], 200, 100);
+    provider.switches.motion_blur = true;
+    provider.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(f64::NAN);
+    provider.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([20.0, 50.0, 0.0])), Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([180.0, 50.0, 0.0]))];
+    let mut fill = solid(&mut p, &comp, [0.5; 3], 21, 11);
+    let id = provider.id;
+    let c = p.comp_mut(cid).unwrap();
+    c.enable_motion_blur = true;
+    c.layers.extend([provider, fill.clone()]);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(0.5));
+    for preserve in [false, true] {
+        let mut canvas = crate::Image::filled(200, 100, [0.1, 0.2, 0.3, 0.8]);
+        fill.track_matte = (!preserve).then_some(TrackMatte { layer: id, kind: MatteKind::Alpha });
+        fill.preserve_transparency = preserve;
+        if preserve {
+            canvas.data[10 * 200 + 10][3] = f32::NAN;
+        }
+        let changed = r.draw_layer(&ctx, &fill, &mut canvas, false);
+        assert!(canvas.get(10, 10)[0].is_nan(), "the exterior was changed");
+        match changed {
+            Region::Full => {}
+            Region::Rect(b) => assert!((b.x0..b.x1).contains(&10) && (b.y0..b.y1).contains(&10), "missed the restored exterior {b:?}"),
+            Region::Empty => panic!("lost all changes"),
+        }
+    }
+}

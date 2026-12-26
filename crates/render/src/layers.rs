@@ -777,14 +777,20 @@ impl<'a> Renderer<'a> {
                 };
                 if let Some((iso, x, y)) = crop {
                     let bounds = [x, y, x + iso.width, y + iso.height];
-                    self.blend_matted_crop(layer, (iso, x, y), canvas, opacity);
+                    let changed = self.blend_matted_crop(layer, (iso, x, y), canvas, opacity);
+                    // A nonfinite provider can restore the entire isolation.
+                    // Its writes are no longer bounded by the fill's footprint.
+                    if matte.is_some() && bounds == [0, 0, size.0, size.1] {
+                        return changed;
+                    }
                     return narrow(footprint, Some(bounds));
                 }
             }
             let mut iso = Image::new(canvas.width, canvas.height);
             self.place_changed(&pl, buf, &mut iso, PlacementBlend { mode: BlendMode::Normal, opacity: 1.0, quantize: None });
             self.composite_iso(ctx, layer, iso, canvas, opacity);
-            return footprint;
+            // A nonfinite preserved backdrop can also change transparent black.
+            return if finite { footprint } else { Region::Full };
         }
         let blend = PlacementBlend { mode: layer.blend_mode, opacity, quantize };
         // (a profile times each layer's drawing)
