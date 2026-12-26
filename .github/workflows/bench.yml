@@ -16,6 +16,7 @@ jobs:
           - { name: base, ref: 10wh/base, flags: '' }
           - { name: fast, ref: 10wh/all, flags: '', patch: craft-libs-all }
           - { name: gops, ref: 10wh/gops-all, flags: '', patch: craft-libs-all }
+          - { name: wave, ref: 10wh/all, flags: '', patch: wave }
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -69,7 +70,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { part: [gnow-demo-hevc, gnow-demo-av1, gnow-demo-webm, gnow-movinglong-hevc, gnow-movinglong-av1, gnow-movinglong-webm, gnow-cards-hevc, gnow-cards-av1, gnow-cards-webm] }
+      matrix: { part: [wave-demo-hevc, wave-movinglong-hevc, wave-moving-hevc, wave-moving4k-hevc, wave-title-hevc, wave-cards-hevc] }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
