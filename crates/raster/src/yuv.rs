@@ -216,35 +216,41 @@ fn convert<T: Default + Copy + Send>(rgba: &[u8], w: usize, h: usize, y: &mut Ve
     }
     y.par_chunks_mut(w * 2).zip(u.par_chunks_mut(cw).zip(v.par_chunks_mut(cw))).enumerate().for_each(|(cy, (yr, (ur, vr)))| {
         let src = &rgba.as_chunks::<4>().0[cy * 2 * w..][..yr.len()];
-        let start = if yr.len() == 2 * w {
-            let (top, bottom) = src.split_at(w);
-            let (yt, yb) = yr.split_at_mut(w);
-            let even = w & !1;
-            complete_cells([&top[..even], &bottom[..even]], [yt, yb], [ur, vr], &code);
-            even
-        } else {
-            0
-        };
-        // Only the last column or unpaired final row needs partial cells.
-        // Neither repeat missing pixels nor allocate an accumulator row.
-        for x in (start..w).step_by(2) {
-            let mut cb = 0.0;
-            let mut cr = 0.0;
-            let cols = (w - x).min(2);
-            for (row, dst) in src.chunks_exact(w).zip(yr.chunks_exact_mut(w)) {
-                for i in x..x + cols {
-                    let [r, g, b] = [0, 1, 2].map(|c| UNIT8[row[i][c] as usize]);
-                    let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                    dst[i] = code(16.0 + 219.0 * l);
-                    cb += (b - l) / 1.8556;
-                    cr += (r - l) / 1.5748;
-                }
-            }
-            let count = (cols * (src.len() / w)) as f32;
-            ur[x / 2] = code(128.0 + 224.0 * cb / count);
-            vr[x / 2] = code(128.0 + 224.0 * cr / count);
-        }
+        packed_rows(src, w, w, [yr, ur, vr], &code);
     });
+}
+
+// One or two tightly packed source rows. The destination may begin partway
+// along a wider row, so the final luma chunk can be shorter than the stride.
+fn packed_rows<T>(src: &[[u8; 4]], w: usize, stride: usize, [yr, ur, vr]: [&mut [T]; 3], code: &impl Fn(f32) -> T) {
+    let start = if src.len() == 2 * w {
+        let (top, bottom) = src.split_at(w);
+        let (yt, yb) = yr.split_at_mut(stride);
+        let even = w & !1;
+        complete_cells([&top[..even], &bottom[..even]], [yt, yb], [ur, vr], code);
+        even
+    } else {
+        0
+    };
+    // Only the last column or unpaired final row needs partial cells.
+    // Neither repeat missing pixels nor allocate an accumulator row.
+    for x in (start..w).step_by(2) {
+        let mut cb = 0.0;
+        let mut cr = 0.0;
+        let cols = (w - x).min(2);
+        for (row, dst) in src.chunks_exact(w).zip(yr.chunks_mut(stride)) {
+            for i in x..x + cols {
+                let [r, g, b] = [0, 1, 2].map(|c| UNIT8[row[i][c] as usize]);
+                let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                dst[i] = code(16.0 + 219.0 * l);
+                cb += (b - l) / 1.8556;
+                cr += (r - l) / 1.5748;
+            }
+        }
+        let count = (cols * (src.len() / w)) as f32;
+        ur[x / 2] = code(128.0 + 224.0 * cb / count);
+        vr[x / 2] = code(128.0 + 224.0 * cr / count);
+    }
 }
 
 /// The planes of a 4:2:0 frame, rows without padding: luma, then the two chroma planes at half
@@ -326,16 +332,27 @@ impl Yuv420 {
     }
 
     /// Like [`Self::over`], but keep just two short runs of RGBA8 on the stack.
-    /// Only for complete 2×2 cells and the difference-averaging matrices.
-    /// Even Ten here goes through byte RGB. Deep Main10 has its own float path.
+    /// Only for difference-averaging matrices. Ten here goes through byte
+    /// RGB. Deep Main10 has its own float path.
     pub fn over_pairs(self, img: &crate::Image, bg: [f32; 3]) -> Option<Frame420> {
-        let (w, h) = (img.width as usize, img.height as usize);
-        if img.is_empty() || !w.is_multiple_of(2) || !h.is_multiple_of(2) || w.checked_mul(h)? != img.data.len() {
+        self.over_pairs_fitted(img, bg, img.width, img.height)
+    }
+
+    /// Like [`Self::over_pairs`] with top-left crop or black padding to the
+    /// coded size. Composite only real pixels over the background. Padding
+    /// participates in chroma, samples beyond an odd coded edge do not.
+    pub fn over_pairs_fitted(self, img: &crate::Image, bg: [f32; 3], w: u32, h: u32) -> Option<Frame420> {
+        let size = (w as usize, h as usize);
+        if img.is_empty() || (img.width as usize).checked_mul(img.height as usize)? != img.data.len() {
+            return None;
+        }
+        // Both the two-row stride and a plane of 16-bit words must fit.
+        if w == 0 || h == 0 || size.0.checked_mul(size.1)? > isize::MAX as usize / 2 {
             return None;
         }
         match self.codes {
-            Codes420::Eight => Some(Frame420::Bits8(over_pairs(img, bg, self.dither, |x| crate::whole(x + 0.5) as u8))),
-            Codes420::Ten => Some(Frame420::Bits10(over_pairs(img, bg, self.dither, |x| crate::whole(4.0 * x + 0.5) as u16))),
+            Codes420::Eight => Some(Frame420::Bits8(over_pairs(img, bg, self.dither, size, |x| crate::whole(x + 0.5) as u8))),
+            Codes420::Ten => Some(Frame420::Bits10(over_pairs(img, bg, self.dither, size, |x| crate::whole(4.0 * x + 0.5) as u16))),
             Codes420::EightMean => None,
         }
     }
@@ -348,30 +365,47 @@ impl Yuv420 {
     }
 }
 
-fn over_pairs<T: Default + Copy + Send>(img: &crate::Image, bg: [f32; 3], dither: bool, quantize: impl Fn(f32) -> T + Sync) -> Planes<T> {
+fn over_pairs<T: Default + Copy + Send>(
+    img: &crate::Image,
+    bg: [f32; 3],
+    dither: bool,
+    (w, h): (usize, usize),
+    quantize: impl Fn(f32) -> T + Sync,
+) -> Planes<T> {
     const RUN: usize = 8 * BLOCK;
-    let w = img.width as usize;
-    let n = img.data.len();
-    let mut p = Planes { y: vec![T::default(); n], u: vec![T::default(); n / 4], v: vec![T::default(); n / 4] };
-    let dst = p.y.par_chunks_mut(2 * w).zip(p.u.par_chunks_mut(w / 2)).zip(p.v.par_chunks_mut(w / 2));
-    dst.zip(img.data.par_chunks(2 * w)).enumerate().for_each(|(cy, (((ys, us), vs), pair))| {
+    let iw = img.width as usize;
+    let cw = w.div_ceil(2);
+    let chroma = cw * h.div_ceil(2);
+    let mut p = Planes { y: vec![T::default(); w * h], u: vec![T::default(); chroma], v: vec![T::default(); chroma] };
+    let dst = p.y.par_chunks_mut(2 * w).zip(p.u.par_chunks_mut(cw)).zip(p.v.par_chunks_mut(cw));
+    dst.enumerate().for_each(|(cy, ((ys, us), vs))| {
+        let rows = ys.len() / w;
         let mut bytes = [0; 8 * RUN];
         for x in (0..w).step_by(RUN) {
             let len = RUN.min(w - x);
-            let rgba = &mut bytes[..8 * len];
+            let rgba = &mut bytes[..4 * rows * len];
+            let visible = len.min(iw.saturating_sub(x));
             for (dy, dst) in rgba.chunks_exact_mut(4 * len).enumerate() {
-                let start = dy * w + x;
-                let src = &pair[start..start + len];
+                let y = 2 * cy + dy;
+                if y >= img.height as usize || visible == 0 {
+                    dst.fill(0);
+                    continue;
+                }
+                let start = y * iw + x;
+                let src = &img.data[start..start + visible];
+                let (active, pad) = dst.split_at_mut(4 * visible);
+                pad.fill(0);
                 if dither {
-                    for (i, (pixel, out)) in src.iter().zip(dst.as_chunks_mut::<4>().0).enumerate() {
-                        *out = crate::dither_over_at(*pixel, bg, (x + i) as u32, (2 * cy + dy) as u32);
+                    for (i, (pixel, out)) in src.iter().zip(active.as_chunks_mut::<4>().0).enumerate() {
+                        *out = crate::dither_over_at(*pixel, bg, (x + i) as u32, y as u32);
                     }
                 } else {
-                    crate::Pack::Over(bg).write(src, dst);
+                    crate::Pack::Over(bg).write(src, active);
                 }
             }
-            let end = (x + len) / 2;
-            yuv420_row_pair_strided(rgba, &mut ys[x..], w, &mut us[x / 2..end], &mut vs[x / 2..end], &quantize);
+            let end = (x + len).div_ceil(2);
+            let planes = [&mut ys[x..], &mut us[x / 2..end], &mut vs[x / 2..end]];
+            packed_rows(rgba.as_chunks::<4>().0, len, w, planes, &quantize);
         }
     });
     p

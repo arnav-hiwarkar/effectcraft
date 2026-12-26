@@ -1,4 +1,4 @@
-use super::{Planes, rgba_to_yuv420, rgba_to_yuv420_bits, rgba_to_yuv420_mean, rgba_to_yuv420_pair, unit};
+use super::{Codes420, Frame420, Planes, Yuv420, rgba_to_yuv420, rgba_to_yuv420_bits, rgba_to_yuv420_mean, rgba_to_yuv420_pair, unit};
 
 #[test]
 fn split_reciprocal_matches_division_for_every_input_byte() {
@@ -31,6 +31,57 @@ fn scalar(rgba: &[u8], w: usize, h: usize, scale: f32) -> Planes<u16> {
         }
     }
     p
+}
+
+#[test]
+fn fitted_float_runs_match_scalar_with_black_padding_and_partial_cells() {
+    let bg = [0.8, 0.23, 0.41];
+    // The last real pixel can share a cell with black, or end the coded
+    // picture. Exercise both cases after a full run and after a clipped row.
+    for (iw, ih, w, h) in [(1, 1, 2u32, 2u32), (129, 3, 129, 3), (129, 3, 130, 4), (131, 5, 129, 2), (127, 3, 259, 5), (259, 3, 257, 1)] {
+        let mut img = crate::Image::new(iw, ih);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            let a = (i % 11) as f32 / 10.0;
+            let r = (i % 173) as f32 / 172.0;
+            *p = [r * a, (1.0 - r) * a, 1.2 * a, a];
+        }
+        if iw > 128 {
+            img.data[127][3] = f32::NAN;
+            img.data[128] = [0.0, 0.0, 1.0, 1.0];
+        }
+        for dither in [false, true] {
+            let source = if dither { img.to_rgba8_over_dithered(bg) } else { img.to_rgba8_over(bg) };
+            let mut fitted = vec![0; (w * h * 4) as usize];
+            for y in 0..h.min(ih) {
+                let n = (4 * w.min(iw)) as usize;
+                fitted[(4 * y * w) as usize..][..n].copy_from_slice(&source[(4 * y * iw) as usize..][..n]);
+            }
+            for codes in [Codes420::Eight, Codes420::Ten] {
+                let mode = Yuv420 { codes, dither };
+                let frame = mode.over_pairs_fitted(&img, bg, w, h).expect("supported fitted frame");
+                let widen = |plane: Vec<u8>| plane.into_iter().map(u16::from).collect::<Vec<_>>();
+                let actual = match (codes, frame) {
+                    (Codes420::Eight, Frame420::Bits8(p)) => Planes { y: widen(p.y), u: widen(p.u), v: widen(p.v) },
+                    (Codes420::Ten, Frame420::Bits10(p)) => p,
+                    _ => panic!("wrong fitted output depth"),
+                };
+                let expected = scalar(&fitted, w as usize, h as usize, if codes == Codes420::Ten { 4.0 } else { 1.0 });
+                assert_eq!(actual, expected, "{iw}×{ih} to {w}×{h} {mode:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn fitted_runs_decline_incompatible_inputs_before_reading_or_allocating() {
+    let mut img = crate::Image::new(3, 3);
+    let bg = [0.0; 3];
+    let mode = Yuv420::default();
+    assert!(Yuv420::from(Codes420::EightMean).over_pairs_fitted(&img, bg, 4, 4).is_none());
+    assert!(mode.over_pairs_fitted(&img, bg, 0, 1).is_none());
+    assert!(mode.over_pairs_fitted(&img, bg, u32::MAX, u32::MAX).is_none());
+    img.data.truncate(8);
+    assert!(mode.over_pairs_fitted(&img, bg, 2, 2).is_none());
 }
 
 fn picture(w: usize, h: usize) -> Vec<u8> {
