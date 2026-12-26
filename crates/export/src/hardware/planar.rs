@@ -9,6 +9,16 @@ use super::{Arc, Frame420, Pixels, Weak};
 #[derive(Clone)]
 pub struct SharedI420(Arc<Pixels>);
 
+/// A non-owning identity for exact comparisons across a bounded group.
+/// Holding this token alone cannot keep the plane allocations alive.
+pub struct WeakI420(Identity);
+
+impl WeakI420 {
+    pub fn matches(&self, current: &SharedI420) -> bool {
+        Identity::new(&current.0).is_some_and(|input| self.0.same(&input))
+    }
+}
+
 impl SharedI420 {
     pub(super) fn new(pixels: &Arc<Pixels>, width: u32, height: u32) -> Option<Self> {
         let planes = Self::packed(pixels)?;
@@ -32,6 +42,10 @@ impl SharedI420 {
         };
         let Frame420::Bits8(planes) = frame else { return None };
         Some(planes)
+    }
+
+    pub fn downgrade(&self) -> Option<WeakI420> {
+        Identity::new(&self.0).map(WeakI420)
     }
 
     /// A positive result proves identical immutable Y, U and V storage.
@@ -102,7 +116,9 @@ mod tests {
         for (actual, expected) in lease.planes().unwrap().into_iter().zip([&planes.y, &planes.u, &planes.v]) {
             assert!(std::ptr::eq(actual, expected.as_slice()));
         }
+        let identity = lease.downgrade().unwrap();
         let other = Arc::new(Pixels::Held420(Arc::clone(&frame)));
+        assert!(identity.matches(&SharedI420::new(&other, 64, 64).unwrap()));
         assert!(lease.same_storage(&SharedI420::new(&other, 64, 64).unwrap()));
         drop(other);
         drop(held);
@@ -114,6 +130,7 @@ mod tests {
         assert!(original.upgrade().is_some());
         drop(lease);
         assert!(original.upgrade().is_none());
+        assert!(!identity.matches(&SharedI420::new(&edited, 64, 64).unwrap()));
     }
 
     #[test]
