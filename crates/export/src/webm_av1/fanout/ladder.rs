@@ -580,6 +580,86 @@ mod tests {
     use super::*;
 
     #[test]
+    fn returning_poses_reuse_both_filters_but_preserve_the_pulse_and_every_rate_history() {
+        use effectcraft_project::render_queue::{CodecProfile, Resize};
+        use effectcraft_project::{Keyframe, LayerSource, Value, build};
+
+        let rate = FrameRate::FPS_30;
+        let mut project = Project::default();
+        let mut comp = Comp::new(48, 32, rate, rate.tick_of(64));
+        let mut layer = build::layer(&mut project, &comp, "Pulse", LayerSource::Shape, (48, 32), None);
+        let ids = &mut build::Ids(&mut project.next_id);
+        let contents = layer.props.sub_mut("contents").unwrap();
+        contents.children.push(build::shape_rect(ids, [19.0, 11.0], [0.0; 2], 0.0).into());
+        contents.children.push(build::shape_fill(ids, [1.0, 0.2, 0.0, 1.0]).into());
+        // A third pose appears exactly when the first proof window ends.
+        layer.props.prop_mut("transform/opacity").unwrap().keys = (0..64)
+            .map(|k| {
+                let opacity = match k {
+                    56 => 50.0,
+                    n if n % 2 == 0 => 100.0,
+                    _ => 10.0,
+                };
+                Keyframe::new(rate.tick_of(k), Value::Scalar(opacity))
+            })
+            .collect();
+        comp.layers.push(layer);
+        let id = project.add_item("Return", Default::default(), None, ItemKind::Comp(comp.into()));
+        let mut master = OutputModule {
+            webm_codec: WebmVideoCodec::Av1,
+            audio: AudioOutput::Off,
+            keyframe_interval: 7,
+            bitrate_kbps: 500,
+            ..OutputModule::for_format(OutputFormat::WebM)
+        };
+        master.codec.profile = CodecProfile::Main10;
+        let high = Resize { enabled: true, width: 23, height: 15, lock_aspect: false, quality: ResizeQuality::High };
+        let low = Resize { quality: ResizeQuality::Low, ..high };
+        let outputs = [(50, high), (90, low), (140, high)].map(|(bitrate_kbps, resize)| OutputModule { bitrate_kbps, resize, ..master.clone() });
+        let export = |holds, budget| {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = ["master", "high", "low", "shared"].map(|name| dir.path().join(format!("{name}.webm")));
+            let job = Job {
+                project: &project,
+                comp: id,
+                settings: &RenderSettings::default(),
+                output: &master,
+                path: paths[0].to_str().unwrap(),
+                footage: &effectcraft_render::NoFootage,
+                expr: None,
+                accel: None,
+                sink: None,
+                nested_switches: true,
+                options: crate::JobOptions { strict_footage: true, cache_budget: Some(budget), ..Default::default() },
+            };
+            let targets: Vec<_> = outputs.iter().zip(&paths[1..]).map(|(o, path)| (o, path.to_str().unwrap())).collect();
+            let (report, stages) = block_on(run(&job, &targets, &mut |_| true, None, false, holds)).unwrap();
+            assert_eq!(stages.len(), outputs.len());
+            for stage in stages {
+                stage.publish(None).unwrap();
+            }
+            let count = |suffix| report.timing.encoder.split(", ").find_map(|s| s.strip_suffix(suffix)?.parse::<u64>().ok()).unwrap();
+            let draws = count(" ladder source draws");
+            let packs = count(" scaled pictures packed");
+            let hits = count(" certified ladder returns");
+            (paths.map(|path| fs::read(path).unwrap()), draws, packs, hits)
+        };
+
+        let (reference, full, packed, _) = export(false, 1 << 20);
+        let (cached, draws, packs, hits) = export(true, 1 << 20);
+        assert!(cached == reference);
+        assert_eq!(draws, 3, "two returning poses and one distinct pulse");
+        assert!(draws * 10 < full && packs * 10 < packed);
+        assert_eq!(draws + hits, full);
+        assert_eq!(packs, 2 * draws);
+        // Even a single complete set cannot fit. Ordinary rendering must
+        // still finish every output, including the second user of High.
+        let (refused, draws, packs, hits) = export(true, 1);
+        assert!(refused == reference);
+        assert_eq!((draws, packs, hits), (full, packed, 0));
+    }
+
+    #[test]
     fn zero_spare_mux_bytes_keep_the_leader_copies_before_a_failed_new_rate() {
         static POOL: credits::Pool = credits::Pool::new(1);
         let held = POOL.acquire(&[(Stage::Mux, 1)], 1).unwrap();
