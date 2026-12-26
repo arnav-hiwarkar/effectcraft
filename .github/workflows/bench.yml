@@ -9,16 +9,73 @@ concurrency: { group: 'bench-${{ github.ref }}', cancel-in-progress: true }
 defaults:
   run: { shell: 'bash -eo pipefail {0}' }
 jobs:
-  bench:
+  build:
     strategy:
       fail-fast: false
-      matrix: { part: [stack-vid, stack-board, stack-clear, stack-still, stack-old] }
+      matrix:
+        include:
+          - { name: all, ref: 10wh/all, flags: '-Cforce-frame-pointers=yes', patch: craft-libs-all }
+          - { name: stack, ref: 10wh/stack, flags: '-Cforce-frame-pointers=yes', patch: craft-libs-all }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ matrix.ref }}', fetch-depth: 0 }
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libasound2-dev
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: bench-${{ matrix.name }}-${{ github.sha }}
+          restore-keys: |
+            bench-${{ matrix.name }}-
+            bench-
+      - if: matrix.patch
+        run: |
+          git fetch -q origin ${{ github.sha }}
+          git show ${{ github.sha }}:patches/${{ matrix.patch }}.patch > /tmp/lib.patch
+          mkdir /tmp/lib && cd /tmp/lib && git init -q && git remote add origin https://github.com/storytold/craft-libs
+          git fetch -q --depth 1 origin a754ce614e68eaa6f767c8ede383085666f89264 && git checkout -q FETCH_HEAD && git apply /tmp/lib.patch
+          mkdir -p ~/.cargo && echo 'paths = ["/tmp/lib/crates/video"]' >> ~/.cargo/config.toml
+      - run: |
+          export RUSTFLAGS="$FLAGS"
+          if [ -n "$PGO" ]; then
+            rustup component add llvm-tools
+            git fetch -q origin 10wh/bench-cpu && git archive FETCH_HEAD bench | tar x -C /tmp
+            mkdir -p /tmp/w/proj /tmp/prof
+            RUSTFLAGS="$FLAGS -Cprofile-generate=/tmp/prof" cargo build --release -p effectcraft-cli --target-dir target-gen
+            C=target-gen/release/effectcraft-cli
+            BENCH=/tmp/w python3 /tmp/bench/gen.py $C title moving cards
+            for p in title moving cards; do for f in h264 prores; do
+              e=mp4; [ $f = prores ] && e=mov
+              $C render --project /tmp/w/proj/$p.ecproj --comp Main --out /tmp/w/$p.$e --format $f | tail -1
+            done; done
+            rm -rf target-gen
+            $(find $(rustc --print sysroot) -name llvm-profdata | head -1) merge -o /tmp/all.profdata /tmp/prof
+            export RUSTFLAGS="$FLAGS -Cprofile-use=/tmp/all.profdata"
+          fi
+          cargo build --release -p effectcraft-cli
+        env: { FLAGS: '${{ matrix.flags }}', PGO: '${{ matrix.pgo }}' }
+      - run: cp target/release/effectcraft-cli cli-${{ matrix.name }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.name }}
+          path: cli-${{ matrix.name }}
+  bench:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix: { part: [stack-vid, stack-board, stack-clear, stack-still, stack-old, stack-look, stack-demo] }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
-        with: { path: b, merge-multiple: true, run-id: 51933401168, github-token: '${{ github.token }}' }
+        with: { path: b, merge-multiple: true }
       - run: |
           sudo apt-get update -q
           sudo apt-get install -qy libfontconfig1 libasound2t64 libjemalloc2 libmimalloc2.0 libtcmalloc-minimal4t64

@@ -199,5 +199,5 @@ def still(n,keyed,d=2.0):
     return c+([key('effects/#1/gamma',0,0.8),key('effects/#1/gamma',d,1.3)] if keyed else [])
 def levels(d=3.0): return cards(1920,1080,14,d)+[('layer.newAdjustment',dict(name='Grade')),fx('ec.color.levels'),st('effects/#1/gamma',1.2),st('effects/#1/inBlack',0.03)]
 def deep(c,bits): return [('file.projectSettings',dict(bitDepth=bits))]+c
-P=dict(moving=lambda:moving(1920,1080),levels=levels,vid0=lambda:vid(0),vid1=lambda:vid(1),vid3=lambda:vid(3),vidadj3=lambda:vid(3,True),board0=lambda:board(0),board1=lambda:board(1),board3=lambda:board(3),boardadj3=lambda:board(3,True),clear0=lambda:clear(0),clear1=lambda:clear(1),clear3=lambda:clear(3),still0=lambda:still(0,False),still3=lambda:still(3,False),key1=lambda:still(1,True),key3=lambda:still(3,True))
+P=dict(demo=lambda:[comp("Main",64,64,1.0)],look=look,look16=lambda:deep(look(),16),moving4k=lambda:moving(3840,2160,12,0.6),moving=lambda:moving(1920,1080),levels=levels,vid0=lambda:vid(0),vid1=lambda:vid(1),vid3=lambda:vid(3),vidadj3=lambda:vid(3,True),board0=lambda:board(0),board1=lambda:board(1),board3=lambda:board(3),boardadj3=lambda:board(3,True),clear0=lambda:clear(0),clear1=lambda:clear(1),clear3=lambda:clear(3),still0=lambda:still(0,False),still3=lambda:still(3,False),key1=lambda:still(1,True),key3=lambda:still(3,True))
 for n in sys.argv[2:] or P: build(n,P[n]())
