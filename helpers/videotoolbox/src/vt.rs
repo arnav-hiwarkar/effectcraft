@@ -762,7 +762,7 @@ impl VtEncoder {
         if index != self.submitted {
             return Err(format!("expected input frame {}, got {index}", self.submitted));
         }
-        let retain = !matches!(input, Input::Planar(_));
+        let retain = matches!(input, Input::Surface(_) | Input::Repeat);
         let buffer = match input {
             Input::Repeat => self.previous.take().ok_or("no retained surface in this job")?,
             fresh => {
@@ -885,7 +885,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(id(&recycled), free_id);
-        fill(&recycled, config, Some(Input::Planar(Picture::from(config).grey()))).unwrap();
+        fill(&recycled, config, Some(Input::Planar(&mut Picture::from(config).grey().as_slice()))).unwrap();
         assert!(take().unwrap().is_none());
         assert_ne!(id(&held), id(&recycled));
 
