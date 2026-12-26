@@ -1,5 +1,5 @@
-//! 8-bit BT.709 limited-range 4:2:0, the H.264 export's input. Shared by the export and by the
-//! GPU compositor's tests, which hold its kernel to this function.
+//! BT.709 limited-range 4:2:0, the input of the H.264, HEVC, AV1 and VP9 exports. Shared by the
+//! export and by the GPU compositor's tests, which hold its kernel to these functions.
 
 use rayon::prelude::*;
 
@@ -115,14 +115,165 @@ pub fn rgba_to_yuv420(rgba: &[u8], w: usize, h: usize, y: &mut Vec<u8>, u: &mut 
     });
 }
 
-/// The H.264 export's planes of `img` over `bg` (opaque): Y, then U and V, as
-/// [`crate::Image::to_rgba8_over`] + [`rgba_to_yuv420`] produce them.
-pub fn yuv420_over(img: &crate::Image, bg: [f32; 3]) -> Vec<u8> {
-    let (mut y, mut u, mut v) = (vec![], vec![], vec![]);
-    rgba_to_yuv420(&img.to_rgba8_over(bg), img.width as usize, img.height as usize, &mut y, &mut u, &mut v);
-    y.extend_from_slice(&u);
-    y.extend_from_slice(&v);
-    y
+/// BT.709 limited-range 4:2:0 planes at `bits` (8 or 10) from RGBA8 (2×2 chroma average;
+/// alpha ignored). Chroma planes are `ceil(w/2)` × `ceil(h/2)`.
+pub fn rgba_to_yuv420_bits(rgba: &[u8], w: usize, h: usize, bits: u8, y: &mut Vec<u16>, u: &mut Vec<u16>, v: &mut Vec<u16>) {
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let scale = (1u32 << (bits - 8)) as f32;
+    let (lo, hi) = (scale, 254.0 * scale + (scale - 1.0));
+    // Limited-range 8/10-bit codes are positive and well below 1024.
+    // Add half after scaling, then truncate with the existing range limits.
+    let code = |v: f32| (v * scale + 0.5).clamp(lo, hi) as u16;
+    y.resize(w * h, 0);
+    u.resize(cw * ch, 0);
+    v.resize(cw * ch, 0);
+    y.par_chunks_mut(w * 2).zip(u.par_chunks_mut(cw).zip(v.par_chunks_mut(cw))).enumerate().for_each(|(cy, (yr, (ur, vr)))| {
+        if w.is_multiple_of(2) && h.is_multiple_of(2) && matches!(bits, 8 | 10) {
+            // Scale the unrounded code. Both depths stay in the positive
+            // limited range, so truncating after adding half rounds exactly.
+            yuv420_row_pair(&rgba[cy * 8 * w..][..8 * w], yr, ur, vr, |x| crate::whole(x * scale + 0.5) as u16);
+            return;
+        }
+        let rows = yr.len() / w;
+        let mut acc = vec![(0f32, 0f32, 0f32); cw];
+        for dy in 0..rows {
+            let src = &rgba[(cy * 2 + dy) * w * 4..][..w * 4];
+            for x in 0..w {
+                let (r, g, b) = (src[x * 4] as f32 / 255.0, src[x * 4 + 1] as f32 / 255.0, src[x * 4 + 2] as f32 / 255.0);
+                let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                yr[dy * w + x] = code(16.0 + 219.0 * l);
+                let a = &mut acc[x / 2];
+                a.0 += (b - l) / 1.8556;
+                a.1 += (r - l) / 1.5748;
+                a.2 += 1.0;
+            }
+        }
+        for (cx, a) in acc.iter().enumerate() {
+            ur[cx] = code(128.0 + 224.0 * a.0 / a.2);
+            vr[cx] = code(128.0 + 224.0 * a.1 / a.2);
+        }
+    });
+}
+
+/// The planes of a 4:2:0 frame, rows without padding: luma, then the two chroma planes at half
+/// its size (rounded up).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Planes<T> {
+    pub y: Vec<T>,
+    pub u: Vec<T>,
+    pub v: Vec<T>,
+}
+
+impl<T> Planes<T> {
+    /// Whether the planes are those of a `w`×`h` frame.
+    pub fn fits(&self, w: u32, h: u32) -> bool {
+        let chroma = w.div_ceil(2) as usize * h.div_ceil(2) as usize;
+        self.y.len() == w as usize * h as usize && self.u.len() == chroma && self.v.len() == chroma
+    }
+}
+
+/// A 4:2:0 frame of 8-bit codes, or of 10-bit codes in the low bits of 16-bit words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Frame420 {
+    Bits8(Planes<u8>),
+    Bits10(Planes<u16>),
+}
+
+impl Frame420 {
+    /// Whether the planes are those of a `w`×`h` frame.
+    pub fn fits(&self, w: u32, h: u32) -> bool {
+        match self {
+            Frame420::Bits8(p) => p.fits(w, h),
+            Frame420::Bits10(p) => p.fits(w, h),
+        }
+    }
+}
+
+/// The codes of an encoder's 4:2:0 frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Codes420 {
+    /// 8 bits ([`rgba_to_yuv420`]).
+    #[default]
+    Eight,
+    /// 8 bits, with the chroma of each cell's mean colour ([`rgba_to_yuv420_mean`], VP9).
+    EightMean,
+    /// 10 bits ([`rgba_to_yuv420_bits`]).
+    Ten,
+}
+
+/// How an encoder takes its 4:2:0 frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Yuv420 {
+    pub codes: Codes420,
+    /// Whether [`Yuv420::over`] dithers the colour on its way to 8 bits ([`crate::dither_u8`]).
+    pub dither: bool,
+}
+
+impl From<Codes420> for Yuv420 {
+    fn from(codes: Codes420) -> Self {
+        Yuv420 { codes, dither: false }
+    }
+}
+
+impl Yuv420 {
+    /// The planes of an RGBA8 frame (alpha ignored).
+    pub fn convert(self, rgba: &[u8], w: usize, h: usize) -> Frame420 {
+        match self.codes {
+            Codes420::Eight => {
+                let mut p = Planes::default();
+                rgba_to_yuv420(rgba, w, h, &mut p.y, &mut p.u, &mut p.v);
+                Frame420::Bits8(p)
+            }
+            Codes420::EightMean => Frame420::Bits8(rgba_to_yuv420_mean(rgba, w, h)),
+            Codes420::Ten => {
+                let mut p = Planes::default();
+                rgba_to_yuv420_bits(rgba, w, h, 10, &mut p.y, &mut p.u, &mut p.v);
+                Frame420::Bits10(p)
+            }
+        }
+    }
+
+    /// The planes of `img` over `bg` (opaque): [`crate::Image::to_rgba8_over`] or
+    /// [`crate::Image::to_rgba8_over_dithered`], then [`Yuv420::convert`].
+    pub fn over(self, img: &crate::Image, bg: [f32; 3]) -> Frame420 {
+        let rgba = if self.dither { img.to_rgba8_over_dithered(bg) } else { img.to_rgba8_over(bg) };
+        self.convert(&rgba, img.width as usize, img.height as usize)
+    }
+}
+
+/// BT.709 limited-range 8-bit 4:2:0 from RGBA8 with the chroma of each cell's mean colour: the
+/// bytes of `craft_video::vp9::rgba_to_yuv420`. A cell over the edge repeats the last column or
+/// row.
+pub fn rgba_to_yuv420_mean(rgba: &[u8], w: usize, h: usize) -> Planes<u8> {
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let mut p = Planes { y: vec![0; w * h], u: vec![0; cw * ch], v: vec![0; cw * ch] };
+    if w == 0 || h == 0 {
+        return p;
+    }
+    let px = rgba.as_chunks::<4>().0;
+    let colour = |p: &[u8; 4]| [UNIT8[p[0] as usize], UNIT8[p[1] as usize], UNIT8[p[2] as usize]];
+    let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    // (limited-range codes are in 16..=240, where adding half and truncating rounds)
+    let code = |x: f32| crate::whole(x + 0.5) as u8;
+    p.y.par_chunks_mut(w * 2).zip(p.u.par_chunks_mut(cw).zip(p.v.par_chunks_mut(cw))).zip(px.par_chunks(w * 2)).for_each(|((yr, (ur, vr)), src)| {
+        for (y, p) in yr.iter_mut().zip(src) {
+            *y = code(16.0 + 219.0 * luma(colour(p)));
+        }
+        let (top, bottom) = src.split_at(w);
+        let bottom = if bottom.is_empty() { top } else { bottom };
+        for ((a, b), (u, v)) in top.chunks(2).zip(bottom.chunks(2)).zip(ur.iter_mut().zip(vr)) {
+            let mut mean = [0f32; 3];
+            for p in [a.first(), a.last(), b.first(), b.last()].into_iter().flatten() {
+                for (m, c) in mean.iter_mut().zip(colour(p)) {
+                    *m += c / 4.0;
+                }
+            }
+            let l = luma(mean);
+            *u = code(128.0 + 224.0 * ((mean[2] - l) / 1.8556));
+            *v = code(128.0 + 224.0 * ((mean[0] - l) / 1.5748));
+        }
+    });
+    p
 }
 
 #[test]
