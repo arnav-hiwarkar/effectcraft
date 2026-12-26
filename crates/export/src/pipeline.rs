@@ -2400,10 +2400,7 @@ impl<'a> Cx<'a> {
         if (w, h) == (img.width, img.height) {
             return img;
         }
-        match om.resize.quality {
-            ResizeQuality::Low => effectcraft_raster::warp::resample(&img, w, h),
-            ResizeQuality::High => bicubic(&img, w, h),
-        }
+        resize_output(&img, w, h, om.resize.quality)
     }
 
     /// 8-bit RGBA of the requested channels cropped/padded to `w`×`h` (codec rounding): RGB over
@@ -2785,6 +2782,14 @@ pub(crate) fn crop(img: &Image, t: i32, l: i32, b: i32, r: i32) -> Image {
         }
     }
     out
+}
+
+/// Always resize from the cropped source, including each independent ladder rung.
+pub(crate) fn resize_output(img: &Image, w: u32, h: u32, quality: ResizeQuality) -> Image {
+    match quality {
+        ResizeQuality::Low => effectcraft_raster::warp::resample(img, w, h),
+        ResizeQuality::High => bicubic(img, w, h),
+    }
 }
 
 /// Bicubic resize (Resize Quality: High).

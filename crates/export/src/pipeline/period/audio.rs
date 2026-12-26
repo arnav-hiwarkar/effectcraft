@@ -113,7 +113,7 @@ fn render(path: &Path, sr: u32, splice: bool) -> (Vec<Vec<u8>>, Vec<f32>) {
         &mut |_| true,
         RateReuse::Whole,
         false,
-        None,
+        Default::default(),
         |cx| {
             cx.exact_holds = true;
             cx.splice_replay = splice;

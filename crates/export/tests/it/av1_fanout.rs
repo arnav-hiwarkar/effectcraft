@@ -15,13 +15,7 @@ use effectcraft_time::FrameRate;
 
 use crate::support::{project, write_tone};
 
-fn job<'a>(
-    source: (&'a Project, ItemId),
-    pool: &'a MediaPool,
-    settings: &'a RenderSettings,
-    output: &'a OutputModule,
-    path: &'a Path,
-) -> Job<'a> {
+fn job<'a>(source: (&'a Project, ItemId), pool: &'a MediaPool, settings: &'a RenderSettings, output: &'a OutputModule, path: &'a Path) -> Job<'a> {
     Job {
         project: source.0,
         footage: pool,
@@ -54,12 +48,8 @@ fn cross_container_groups_match_standalone_movies_with_different_soundtracks() {
     let tone = dir.path().join("tone.wav");
     write_tone(&tone, 1.2);
     let (project, id) = project(Some(&tone));
-    let settings = RenderSettings {
-        frame_rate: Some(FrameRate::FPS_29_97),
-        time_span: TimeSpan::LengthOfComp,
-        color_depth: ColorDepth::Bpc16,
-        ..Default::default()
-    };
+    let settings =
+        RenderSettings { frame_rate: Some(FrameRate::FPS_29_97), time_span: TimeSpan::LengthOfComp, color_depth: ColorDepth::Bpc16, ..Default::default() };
     let pool = MediaPool::new();
     for mode in [RateControlMode::Bitrate, RateControlMode::Quality] {
         let mut mp4 = OutputModule::for_format(OutputFormat::Av1);
@@ -127,4 +117,59 @@ fn stop_and_late_files_preserve_committed_outputs_and_drop_private_stages() {
     assert_eq!(fs::read(&paths[0]).unwrap(), b"late arrival");
     assert!(!paths[1].exists() && !paths[2].exists());
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn ladder_matches_each_standalone_rate_resize_audio_and_odd_main10_matte() {
+    use effectcraft_export::export_av1_ladder;
+    use effectcraft_export::render_queue::{Channels, Resize, ResizeQuality};
+
+    let dir = tempfile::tempdir().unwrap();
+    let tone = dir.path().join("tone.wav");
+    write_tone(&tone, 1.2);
+    let (source, id) = project(Some(&tone));
+    let pool = MediaPool::new();
+    let settings = RenderSettings { frame_rate: Some(FrameRate::FPS_29_97), color_depth: ColorDepth::Bpc16, ..Default::default() };
+    for channels in [Channels::Rgb, Channels::Alpha] {
+        let mut master = webm(&OutputModule::for_format(OutputFormat::Av1));
+        master.channels = channels;
+        master.codec.profile = CodecProfile::Main10;
+        master.keyframe_interval = 5;
+        master.audio = AudioOutput::Off;
+        master.crop.enabled = true;
+        master.crop.right = 1;
+        master.crop.bottom = 1;
+        let mono = OutputModule {
+            bitrate_kbps: 200,
+            audio: AudioOutput::On,
+            resize: Resize { enabled: true, width: 45, height: 33, lock_aspect: false, quality: ResizeQuality::High },
+            ..master.clone()
+        };
+        let low = OutputModule {
+            bitrate_kbps: 50,
+            resize: Resize { enabled: true, width: 23, height: 17, lock_aspect: false, quality: ResizeQuality::Low },
+            ..master.clone()
+        };
+        let incompatible = OutputModule { keyframe_interval: 3, ..low.clone() };
+        let [a, b, c, d] = ["source", "mono", "low", "retimed"].map(|stem| dir.path().join(format!("{channels:?}-{stem}.webm")));
+        let leader = job((&source, id), &pool, &settings, &master, &a);
+        let targets = [(&mono, b.to_str().unwrap()), (&low, c.to_str().unwrap()), (&incompatible, d.to_str().unwrap())];
+        let stopped = block_on(export_av1_ladder(&leader, &targets, &mut |p| p.done < p.total));
+        assert!(matches!(stopped, Err(ExportError::Cancelled)));
+        assert!(!a.exists() && !b.exists() && !c.exists() && !d.exists());
+        let (report, stages) = block_on(export_av1_ladder(&leader, &targets, &mut |_| true)).unwrap();
+        assert!(a.exists() && !b.exists() && !c.exists() && !d.exists());
+        assert_eq!(stages.len(), 2);
+        for (i, stage) in stages.into_iter().enumerate() {
+            let delivered = stage.publish(None).unwrap();
+            assert_eq!(delivered.frames, report.frames);
+            assert_eq!(delivered.audio, i == 0);
+            assert_eq!(delivered.path, targets[i].1);
+        }
+        for (output, path) in [(&master, a), (&mono, b), (&low, c)] {
+            let reference = dir.path().join(format!("solo-{}", path.file_name().unwrap().to_string_lossy()));
+            export(&job((&source, id), &pool, &settings, output, &reference), &mut |_| true).unwrap();
+            assert!(fs::read(&path).unwrap() == fs::read(reference).unwrap(), "{path:?} diverged");
+        }
+    }
 }

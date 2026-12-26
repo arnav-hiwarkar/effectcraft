@@ -74,7 +74,13 @@ mod uncompressed;
 mod webm;
 mod webm_av1;
 #[cfg(not(target_arch = "wasm32"))]
-pub use webm_av1::fanout::{StagedWebm, export_av1_fanout};
+pub use webm_av1::fanout::{StagedWebm, export_av1_fanout, export_av1_ladder};
+
+#[derive(Default)]
+struct Fanout<'a> {
+    packets: Option<&'a mut dyn encode::Av1Muxes>,
+    ladder: Option<&'a mut dyn webm_av1::Renditions>,
+}
 
 use web_time::Instant;
 
@@ -377,7 +383,7 @@ async fn export_with_policy(
     companions: Option<&mut dyn encode::Av1Muxes>,
     delivered: impl FnOnce(&Cx<'_>),
 ) -> Result<Report> {
-    export_with_setup(job, progress, policy, even_groups, companions, |_| {}, delivered).await
+    export_with_setup(job, progress, policy, even_groups, Fanout { packets: companions, ladder: None }, |_| {}, delivered).await
 }
 
 async fn export_with_setup(
@@ -385,7 +391,7 @@ async fn export_with_setup(
     progress: &mut dyn FnMut(&Progress) -> bool,
     policy: kept::RateReuse,
     even_groups: bool,
-    companions: Option<&mut dyn encode::Av1Muxes>,
+    companions: Fanout<'_>,
     prepare: impl FnOnce(&mut Cx<'_>),
     delivered: impl FnOnce(&Cx<'_>),
 ) -> Result<Report> {
@@ -497,7 +503,7 @@ async fn export_with(
     cx: &Cx<'_>,
     progress: &mut dyn FnMut(&Progress) -> bool,
     t0: Instant,
-    companions: Option<&mut dyn encode::Av1Muxes>,
+    companions: Fanout<'_>,
 ) -> Result<Report> {
     use plan::{ExportPlan, Writer};
 
@@ -511,9 +517,12 @@ async fn export_with(
     let mut report = match plan.writer() {
         Writer::IsoMovie => match cx.intermediate.as_ref().map(|m| m.try_copy(cx, comp, &mut st)).transpose()?.flatten() {
             Some(copied) => copied,
-            None => encode::movie(cx, comp, w, h, &mut st, companions).await?,
+            None => encode::movie(cx, comp, w, h, &mut st, companions.packets).await?,
         },
         Writer::Gif => gif_export(cx, comp, w, h, &mut st).await?,
+        Writer::WebM if cx.output.webm_codec == render_queue::WebmVideoCodec::Av1 => {
+            webm_av1::webm_av1(cx, comp, w, h, &mut st, companions.ladder).await?
+        }
         Writer::WebM => webm::webm(cx, comp, w, h, &mut st).await?,
         Writer::Wav => webm::audio_file(cx, comp, false, &mut st)?,
         Writer::Aiff => webm::audio_file(cx, comp, true, &mut st)?,

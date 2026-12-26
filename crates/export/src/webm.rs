@@ -340,9 +340,6 @@ fn repeated_vp9_pair(rgba: &[u8], size: (u32, u32), index: u64, hints: &priors::
 }
 
 pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) -> Result<Report> {
-    if job.output.webm_codec == effectcraft_project::render_queue::WebmVideoCodec::Av1 {
-        return crate::webm_av1::webm_av1(job, comp, w, h, st).await;
-    }
     let rate = job.settings.rate(comp);
     let alpha = job.output.channels == Channels::Rgba;
     let colour_channels = if job.output.channels == Channels::Alpha { Channels::Alpha } else { Channels::Rgb };

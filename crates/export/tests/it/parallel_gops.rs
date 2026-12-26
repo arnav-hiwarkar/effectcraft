@@ -175,3 +175,60 @@ fn a_refused_opus_track_keeps_the_first_webm_and_one_pass_over_movie_footage() {
     reads.sort_unstable();
     assert_eq!(reads, (0..report.frames).collect::<Vec<_>>());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn av1_ladder_reads_each_moving_picture_once_and_preserves_independent_bitrate_debt() {
+    use effectcraft_export::{JobOptions, export_av1_ladder};
+    use effectcraft_render::passes::block_on;
+    use std::fs;
+
+    #[derive(Default)]
+    struct Moving(Mutex<Vec<u64>>);
+    impl FootageSource for Moving {
+        fn frame(&self, _: ItemId, _: &Footage, t: Tick) -> Option<Arc<Image>> {
+            let k = (t.0 / rate().frame_duration().0) as u64;
+            self.0.lock().unwrap().push(k);
+            let mut image = Image::new(W, H);
+            let mut seed = k as u32 + 1;
+            for p in &mut image.data {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let [r, g, b, _] = seed.to_be_bytes();
+                *p = [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0];
+            }
+            Some(Arc::new(image))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (project, comp) = project(FootageKind::Video, Shape::Layer);
+    let movie = Moving::default();
+    let mut high = module(OutputFormat::WebM, WebmVideoCodec::Av1);
+    high.codec.rate_control = RateControlMode::Bitrate;
+    let low = OutputModule { bitrate_kbps: 50, ..high.clone() };
+    let [master, follower, reference] = ["high", "low", "solo"].map(|name| dir.path().join(format!("{name}.webm")));
+    let job = Job {
+        project: &project,
+        footage: &movie,
+        expr: None,
+        accel: None,
+        comp,
+        settings: &RenderSettings::default(),
+        output: &high,
+        path: master.to_str().unwrap(),
+        sink: None,
+        nested_switches: true,
+        options: JobOptions { strict_footage: true, ..Default::default() },
+    };
+    let targets = [(&low, follower.to_str().unwrap())];
+    let workers = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    workers.install(|| {
+        let (report, mut stages) = block_on(export_av1_ladder(&job, &targets, &mut |_| true)).unwrap();
+        assert_eq!(*movie.0.lock().unwrap(), (0..report.frames).collect::<Vec<_>>());
+        stages.pop().unwrap().publish(None).unwrap();
+        let reference_job = Job { output: &low, path: reference.to_str().unwrap(), ..job };
+        export(&reference_job, &mut |_| true).unwrap();
+    });
+    let delivered = fs::read(follower).unwrap();
+    assert!(delivered != fs::read(master).unwrap(), "a copied high-rate stream is not a low-rate encode");
+    assert!(delivered == fs::read(reference).unwrap());
+}
