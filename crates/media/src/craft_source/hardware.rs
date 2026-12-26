@@ -306,7 +306,7 @@ impl Route {
             stats::hit();
             return Ok(Some(hit.clone()));
         }
-        let transfer = if cfg!(target_os = "macos") {
+        let transfer = if cfg!(target_os = "macos") || self.ready.as_ref().is_some_and(|(_, install)| install.prefetch) {
             Transfer::surface(self.first, self.frames.len(), self.used, target)
         } else {
             Transfer::Full
