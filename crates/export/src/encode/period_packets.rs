@@ -405,6 +405,29 @@ mod tests {
         write(&fresh(&chroma[18..]));
         assert_eq!(movie.len(), reference.len());
 
+        // Keep A live across B with room for exactly A. The same coded
+        // movie must result when B is refused, then made again at its
+        // destination. A must survive both the refusal and that fresh run.
+        let overhead = (1 << 20) - Dictionary::new(&hits, 3, 1 << 20).unwrap().remaining;
+        let room = intro[3..].iter().map(|p| p.data.len()).sum::<usize>();
+        let mut tight = Dictionary::new(&hits, 3, overhead + room).unwrap();
+        let mut queue = Vec::from(hits);
+        queue.reverse();
+        tight.append(&intro, 6).unwrap();
+        assert_eq!(tight.next_hit(&mut queue), Some(6));
+        let mut recovered = intro;
+        recovered.extend_from_slice(tight.group(&queue.pop().unwrap()).unwrap());
+        assert_eq!(tight.next_hit(&mut queue), Some(12));
+        assert_eq!(tight.append(&changed, 9), Err(Refusal::Overflow));
+        recovered.extend(changed);
+        assert_eq!(tight.next_hit(&mut queue), Some(15));
+        let replacement = fresh(&chroma[12..15]);
+        tight.append(&replacement, 9).unwrap();
+        recovered.extend(replacement);
+        recovered.extend_from_slice(tight.group(&queue.pop().unwrap()).unwrap());
+        recovered.extend(fresh(&chroma[18..]));
+        assert!(recovered.iter().map(|p| &p.data).eq(movie.iter()));
+
         for start in (0..movie.len()).step_by(3) {
             let mut decoder = Decoder::from_hvcc(&hvcc).unwrap();
             let mut decoded = Vec::new();
