@@ -543,3 +543,49 @@ fn echoes_of_a_mostly_empty_precomp_match_and_take_less_memory() {
     assert!(worst <= 1e-4, "{worst}");
     assert!(some < all, "{some} of {all} bytes");
 }
+
+#[test]
+fn a_byte_backdrop_survives_matted_blends_at_the_bottom_right() {
+    use crate::canvas::Canvas;
+    use crate::color::Region;
+
+    let (mut p, id, comp) = setup();
+    p.settings.bit_depth = effectcraft_project::BitDepth::Bpc8;
+    let mut base = solid(&mut p, &comp, [0.1, 0.6, 0.7], 200, 100);
+    base.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(47.0);
+    let mut matte = solid(&mut p, &comp, [0.8, 0.55, 0.25], 21, 13);
+    matte.switches.video = false;
+    matte.props.prop_mut("transform/position").unwrap().value = Value::Vec3([193.25, 94.5, 0.0]);
+    matte.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(68.0);
+    let mut fill = solid(&mut p, &comp, [0.93, 0.21, 0.31], 23, 17);
+    fill.props.prop_mut("transform/position").unwrap().value = Value::Vec3([191.5, 95.25, 0.0]);
+    fill.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(73.0);
+    let provider = matte.id;
+    p.comp_mut(id).unwrap().layers.extend([matte, fill, base]);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let ctx = r.ctx(id, p.comp(id).unwrap(), Tick::ZERO);
+    let mut bytes = Canvas::new(comp.width, comp.height);
+    let base = &ctx.comp.layers[2];
+    let _ = r.draw_layer_reusing(&ctx, base, &mut bytes, true, &mut None);
+    let start = bytes.bytes().unwrap().to_vec();
+    let mut reference = crate::Image { width: comp.width, height: comp.height, data: start.iter().copied().map(effectcraft_raster::expand_u8).collect() };
+    let mut layer = ctx.comp.layers[1].clone();
+    for (kind, mode, preserve) in [
+        (Some(MatteKind::Alpha), BlendMode::Normal, false),
+        (Some(MatteKind::LumaInverted), BlendMode::Screen, true),
+        (None, BlendMode::Normal, true),
+    ] {
+        layer.track_matte = kind.map(|kind| TrackMatte { layer: provider, kind });
+        layer.preserve_transparency = preserve;
+        layer.blend_mode = mode;
+        // The independent float canvas follows the ordinary per-layer rounding.
+        let changed = r.draw_layer(&ctx, &layer, &mut reference, false);
+        r.pipe.quantize_region(&mut reference, changed, None);
+        let pending = r.draw_layer_reusing(&ctx, &layer, &mut bytes, false, &mut None);
+        assert_eq!(pending, Region::Empty);
+        let actual = bytes.bytes().expect("the next packed consumer must still be able to use bytes");
+        assert_eq!(actual[0], start[0]);
+        assert_ne!(actual.last(), start.last());
+        assert!(actual.iter().zip(&reference.data).all(|(&a, b)| effectcraft_raster::expand_u8(a).map(f32::to_bits) == b.map(f32::to_bits)));
+    }
+}
