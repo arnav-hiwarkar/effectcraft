@@ -978,20 +978,7 @@ impl<'a> Renderer<'a> {
             let full = Renderer { opts: RenderOpts { roi: None, ..self.opts }, ..*self }.comp_frame(comp_id, t);
             let (x0, y0) = ((r[0] * s).round() as i64, (r[1] * s).round() as i64);
             let (rw, rh) = (((r[2] * s).round() as u32).max(1), ((r[3] * s).round() as u32).max(1));
-            let mut out = Image::new(rw, rh);
-            for y in 0..rh as i64 {
-                let sy = y + y0;
-                if sy < 0 || sy >= full.height as i64 {
-                    continue;
-                }
-                for x in 0..rw as i64 {
-                    let sx = x + x0;
-                    if sx >= 0 && sx < full.width as i64 {
-                        out.data[(y * rw as i64 + x) as usize] = full.data[(sy * full.width as i64 + sx) as usize];
-                    }
-                }
-            }
-            return out;
+            return full.into_crop(x0, y0, rw, rh);
         }
         let (w, h) = match self.roi_offset() {
             Some((_, _, rw, rh)) => (rw, rh),
@@ -1005,7 +992,7 @@ impl<'a> Renderer<'a> {
         let mut canvas = if let Some(c) = clip { canvas.finish_part(c) } else { canvas.finish() };
         self.pipe.quantize_region(&mut canvas, Region::Empty, self.clip);
         if let Some(c) = self.clip.filter(|_| self.depth == 0 && clip.is_none()) {
-            canvas = canvas.crop(i64::from(c.x0), i64::from(c.y0), c.x1 - c.x0, c.y1 - c.y0);
+            canvas = canvas.into_crop(i64::from(c.x0), i64::from(c.y0), c.x1 - c.x0, c.y1 - c.y0);
         }
         // The canvas is already quantised after every layer; only re-encoding changes it.
         if let Some(c) = self.pipe.from_blend() {

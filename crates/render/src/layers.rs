@@ -514,7 +514,11 @@ impl<'a> Renderer<'a> {
         if self.independent_2d(ctx, layer) && layer.transform().is_some_and(|tr| !tr.any_animated()) {
             return 1;
         }
-        let travel = self.window_shutter_travel(ctx, layer, window);
+        // The temporal grid belongs to the original layer. A transparent
+        // margin still moves when the layer rotates or scales. Drawing uses
+        // the real (possibly trimmed) buffer and its own offset afterwards.
+        let travel_window = self.untrimmed_shutter_window(ctx, layer, window).unwrap_or(window);
+        let travel = self.window_shutter_travel(ctx, layer, travel_window);
         if travel < 1e-3 {
             return 1;
         }
@@ -523,6 +527,46 @@ impl<'a> Renderer<'a> {
         }
         let sh = self.shutter(ctx);
         adaptive_samples(travel, sh.samples, sh.limit)
+    }
+
+    /// Recover the nominal placement extent for plain precomps and solids,
+    /// including masks and CPU blur stacks. Damage planning may only have the
+    /// original comp size, so it must choose the same times as a cached crop.
+    fn untrimmed_shutter_window(&self, ctx: &EvalCtx, layer: &Layer, actual: SourceWindow) -> Option<SourceWindow> {
+        if layer.switches.adjustment || layer.is_3d() || layer.layer_styles().is_some() || self.active_accel().is_some() {
+            return None;
+        }
+        let scale = actual.scale;
+        let (width, height) = match layer.source {
+            LayerSource::Comp { item } if self.proxy_for(item).is_none() => {
+                let c = self.project.comp(item)?;
+                crate::frame_size(c.width, c.height, scale)
+            }
+            // An unmasked solid has no transparent margin before its effects.
+            LayerSource::Solid { item } if layer.masks().is_some_and(|m| !m.children.is_empty()) => {
+                let ItemKind::Solid(solid) = &self.project.item(item)?.kind else { return None };
+                let (_, w, h) = super::pipeline::solid_size(solid.width, solid.height, self.opts.scale);
+                (w, h)
+            }
+            _ => return None,
+        };
+        let mut full = SourceWindow { size: [width, height], offset: [0.0; 2], scale };
+        for g in layer.effects().filter(|_| layer.switches.effects).into_iter().flat_map(|fx| fx.groups()).filter(|g| g.enabled) {
+            let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { return None };
+            if !matches!(effect.as_str(), "ec.blur.gaussian" | "ec.blur.fastbox") || g.any_prop(&mut |p| p.has_expression()) {
+                return None;
+            }
+            let params = effectcraft_effects::flatten_params(g, &mut |p| ctx.value(layer, p));
+            let pad = effectcraft_effects::blur_padding(effect, &params, scale, full.size)?;
+            full.size = full.size.map(|v| v.saturating_add(pad.saturating_mul(2)));
+            full.offset = full.offset.map(|v| v + f64::from(pad));
+        }
+        // Do not shrink a larger actual buffer (e.g. a different padding budget).
+        let contains = (0..2).all(|i| {
+            let start = full.offset[i] - actual.offset[i];
+            start >= 0.0 && start + f64::from(actual.size[i]) <= f64::from(full.size[i])
+        });
+        contains.then_some(full)
     }
 
     /// The paired source can cross a composition-space effect field even when child and ancestor transforms
@@ -1214,7 +1258,7 @@ impl<'a> Renderer<'a> {
         if !matte_bounds_safe(&matte, drawn, bounds) {
             // A nonfinite matte can change even transparent pixels outside the
             // crop. Restore them without evaluating the layer or matte twice.
-            iso = iso.crop(-i64::from(x), -i64::from(y), size.0, size.1);
+            iso = iso.into_crop(-i64::from(x), -i64::from(y), size.0, size.1);
             (x, y) = (0, 0);
         }
         if (x, y, iso.width, iso.height) == (mx, my, matte.width, matte.height) {
@@ -1627,7 +1671,7 @@ impl<'a> Renderer<'a> {
         if let Some((dx, dy)) =
             effectcraft_effects::adjustment_crop(adjusted.offset, o, (adjusted.img.width, adjusted.img.height), (width, height))
         {
-            adjusted.img = adjusted.img.crop(dx, dy, width, height);
+            adjusted.img = adjusted.img.into_crop(dx, dy, width, height);
         }
         if adjusted.img.width != width || adjusted.img.height != height {
             return None;
