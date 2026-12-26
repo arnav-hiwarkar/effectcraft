@@ -1,0 +1,20 @@
+movinglong 0 
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+EffectCraft Intro → /home/runner/work/effectcraft/effectcraft/b/ref.mov (1920×1080, 300 frames, Apple ProRes 422 HQ · RGB)
+done: EffectCraft Intro → /home/runner/work/effectcraft/effectcraft/b/ref.mov in 9.89s
+timing: export took 9.89 s for 300 frames (30.33 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 8.32 s, encoder 9.29 s, writing output 0.07 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: QuickTime (ProRes), profile Apple ProRes 422 HQ, built-in software encoder (not a hardware encoder)
+wave           demo      hevc   wall   28.24 user   91.04 sys   3.63 rss   1059MB flt     728k n1 12.51MB 7d7fbea40b [PSNR y:54.042973 u:53.086687 v:53.243384 average:53.729920 min:53.124926 max:53.887967 decoded ['300'] packets 300 video 12.508MB] | export took 28.11 s for 300 frames (10.67 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 7.48 s, encoder 
+short          demo      hevc   wall   22.25 user   74.10 sys   3.37 rss   1094MB flt     692k n1 12.53MB 74ef82f5d5 [PSNR y:54.038604 u:53.085965 v:53.237577 average:53.725987 min:53.107561 max:53.885051 decoded ['300'] packets 300 video 12.525MB] | export took 22.16 s for 300 frames (13.54 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 7.46 s, encoder 
+wave           demo      hevc   wall   26.94 user   90.93 sys   3.62 rss   1036MB flt     674k n1 12.51MB 7d7fbea40b [PSNR y:54.042973 u:53.086687 v:53.243384 average:53.729920 min:53.124926 max:53.887967 decoded ['300'] packets 300 video 12.508MB] | export took 26.84 s for 300 frames (11.18 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 7.27 s, encoder 
+short          demo      hevc   wall   20.92 user   73.11 sys   3.16 rss   1032MB flt     684k n1 12.53MB 74ef82f5d5 [PSNR y:54.038604 u:53.085965 v:53.237577 average:53.725987 min:53.107561 max:53.885051 decoded ['300'] packets 300 video 12.525MB] | export took 20.78 s for 300 frames (14.44 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 7.18 s, encoder 
+wave           demo      hevc   wall   26.03 user   87.69 sys   3.33 rss   1059MB flt     578k n1 12.51MB 7d7fbea40b [PSNR y:54.042973 u:53.086687 v:53.243384 average:53.729920 min:53.124926 max:53.887967 decoded ['300'] packets 300 video 12.508MB] | export took 25.91 s for 300 frames (11.58 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 7.07 s, encoder 
+short          demo      hevc   wall   20.62 user   72.45 sys   2.91 rss   1008MB flt     651k n1 12.53MB 74ef82f5d5 [PSNR y:54.038604 u:53.085965 v:53.237577 average:53.725987 min:53.107561 max:53.885051 decoded ['300'] packets 300 video 12.525MB] | export took 20.54 s for 300 frames (14.61 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 7.02 s, encoder 
