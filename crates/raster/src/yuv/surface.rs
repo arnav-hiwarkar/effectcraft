@@ -7,7 +7,7 @@ use rayon::prelude::*;
 #[cfg(test)]
 mod tests;
 
-/// Destination layout and the corresponding RGB precision.
+/// Destination layout and the default RGB precision for [`Surface::write_over`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     /// Match [`super::Codes420::Eight`], including RGB8 rounding before the matrix.
@@ -68,6 +68,13 @@ pub enum WriteError {
     InvalidChromaPlane,
 }
 
+// Scale the unrounded float code. Multiplication by four is exact
+// and gives the Main10 offsets 64/512 and spans 876/896.
+#[inline]
+fn p010(v: f32) -> [u8; 2] {
+    ((crate::whole(4.0 * v + 0.5) as u16) << 6).to_le_bytes()
+}
+
 impl Surface<'_> {
     /// Composite premultiplied `img` over opaque `bg`, both already in Rec. 709
     /// output transfer space. Only [`Colour::BT709_LIMITED`] is supported.
@@ -77,6 +84,47 @@ impl Surface<'_> {
     /// `2 * ceil(width / 2)` UV samples for each of `ceil(height / 2)` chroma rows.
     /// P010 strides must be even. Padding and trailing bytes are never written.
     pub fn write_over(&mut self, img: &Image, bg: [f32; 3]) -> Result<(), WriteError> {
+        match self.format {
+            Format::Nv12 { .. } => self.write_over_rgb8(img, bg),
+            Format::P010Le => self.write(
+                img,
+                |p, _, _| {
+                    // Deep RGB treats NaN alpha as transparent and NaN colour as black.
+                    let unit = |v: f32| if v > 0.0 { v.min(1.0) } else { 0.0 };
+                    let k = 1.0 - unit(p[3]);
+                    [0, 1, 2].map(|i| unit(p[i] + bg[i] * k))
+                },
+                p010,
+            ),
+        }
+    }
+
+    /// Like [`Self::write_over`], but always round composited RGB to the byte
+    /// grid before the matrix. Use for 8-bpc renders even on a P010 destination.
+    /// A deep render targeting ten bits must use [`Self::write_over`] instead.
+    pub fn write_over_rgb8(&mut self, img: &Image, bg: [f32; 3]) -> Result<(), WriteError> {
+        let dither = matches!(self.format, Format::Nv12 { dither: true });
+        let rgb = |p: Px, x, y| {
+            // As in Image::to_rgba8_over, NaN alpha makes all three bytes zero.
+            let k = 1.0 - p[3].clamp(0.0, 1.0);
+            [0, 1, 2].map(|i| {
+                let v = p[i] + bg[i] * k;
+                let byte = if dither { crate::dither_u8(v, x, y) } else { crate::byte(v) as u8 };
+                super::UNIT8[byte as usize]
+            })
+        };
+        match self.format {
+            Format::Nv12 { .. } => self.write(img, rgb, |v| [crate::whole(v + 0.5) as u8]),
+            Format::P010Le => self.write(img, rgb, p010),
+        }
+    }
+
+    fn write<const N: usize>(
+        &mut self,
+        img: &Image,
+        rgb: impl Fn(Px, u32, u32) -> [f32; 3] + Sync,
+        code: impl Fn(f32) -> [u8; N] + Sync,
+    ) -> Result<(), WriteError> {
         if self.colour != Colour::BT709_LIMITED {
             return Err(WriteError::UnsupportedColour);
         }
@@ -87,41 +135,6 @@ impl Surface<'_> {
             return Err(WriteError::InvalidSourceLength);
         }
 
-        match self.format {
-            Format::Nv12 { dither } => self.write(
-                img,
-                |p, x, y| {
-                    // As in Image::to_rgba8_over, NaN alpha makes all three bytes zero.
-                    let k = 1.0 - p[3].clamp(0.0, 1.0);
-                    [0, 1, 2].map(|i| {
-                        let v = p[i] + bg[i] * k;
-                        let byte = if dither { crate::dither_u8(v, x, y) } else { crate::byte(v) as u8 };
-                        super::UNIT8[byte as usize]
-                    })
-                },
-                |v| [crate::whole(v + 0.5) as u8],
-            ),
-            Format::P010Le => self.write(
-                img,
-                |p, _, _| {
-                    // Deep RGB treats NaN alpha as transparent and NaN colour as black.
-                    let unit = |v: f32| if v > 0.0 { v.min(1.0) } else { 0.0 };
-                    let k = 1.0 - unit(p[3]);
-                    [0, 1, 2].map(|i| unit(p[i] + bg[i] * k))
-                },
-                // Scale the unrounded float code. Multiplication by four is exact
-                // and gives the Main10 offsets 64/512 and spans 876/896.
-                |v| ((crate::whole(4.0 * v + 0.5) as u16) << 6).to_le_bytes(),
-            ),
-        }
-    }
-
-    fn write<const N: usize>(
-        &mut self,
-        img: &Image,
-        rgb: impl Fn(Px, u32, u32) -> [f32; 3] + Sync,
-        code: impl Fn(f32) -> [u8; N] + Sync,
-    ) -> Result<(), WriteError> {
         let (w, h) = (self.width as usize, self.height as usize);
         let (ys, uvs) = (self.y.stride, self.uv.stride);
         let uv_samples = w.div_ceil(2) * 2;
