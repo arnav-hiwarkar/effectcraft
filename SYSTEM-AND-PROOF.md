@@ -57,6 +57,10 @@ Measure fresh exports with repeated and changing footage, shifted spans, fractio
 | [Deep HEVC](docs/deep-sink.md), `aa3431e17` | Share the immutable Main10 packing result with the CPU GOP cache. | A distinct 1080p picture has 6,220,800 bytes of planar samples. This is a potential copy saving per admission. Sharing itself adds bookkeeping. |
 | [Packed GPU readback](docs/parallel-gop-readback.md), `4b6e38383` | Experiment with `EFFECTCRAFT_GPU_GOP_PLANES=1` on eligible parallel quality-mode exports with the GPU already chosen. | Disabled for persistent reuse and the initial Auto decision. Confirm real multi-worker admission, fallback, range, precision and device loss before relying on it. |
 
+The [streaming WebM muxer](WEBM-STREAM.md) from `7462e94cd` sizes each cluster before writing borrowed video, auxiliary alpha and audio bytes. Cluster payload staging is avoided at the cost of more writes. The destination must still propagate failures from any write and the final Segment size patch.
+
+The CPU compositor can collapse a coincident stack of opaque, plain solids to its covering layer (`80f2c75c6`). This applies to blank strict export canvases with matching integer translations and extents at full resolution. The guard excludes mixed sources, effects, persistent stores, profiling, nonstandard colour processing and more than 64 layers. The decision is local to one sample. Revealing a skipped solid later can cost a cold draw.
+
 These changes have no integrated runtime evidence. The bounded reader comes from `00c6374a7`. The sealed writer limit and the continuous-rate host policy come from `1144cf2d8` and `f2bcb78c9`. Neither a changed cache policy nor a lower allocation count establishes a wall-time or peak-memory win.
 
 ## What would establish a result
