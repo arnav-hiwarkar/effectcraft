@@ -13,7 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: all, ref: 10wh/all-next, flags: '-Cforce-frame-pointers=yes', patch: craft-libs-all }
+          - { name: all, ref: 10wh/skip, flags: '-Cforce-frame-pointers=yes', patch: craft-libs-all }
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
