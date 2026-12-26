@@ -461,16 +461,17 @@ impl<'a> Renderer<'a> {
         Some(self.ctx(comp_id, self.project.comp(comp_id)?, t))
     }
 
+    /// The visibility switches are constant for a batch. In/out points
+    /// still have to be tested at each sample.
+    pub(crate) fn includes_video(&self, layer: &Layer, any_solo: bool) -> bool {
+        layer.has_video() && !layer.environment && (!any_solo || layer.switches.solo) && (self.opts.guides || !layer.switches.guide)
+    }
+
     /// The layers drawn at the context time, bottom to top (solo, guides and visibility
     /// applied).
     pub fn visible_layers(&self, ctx: &EvalCtx<'a>) -> Vec<&'a Layer> {
-        let (comp, t) = (ctx.comp, ctx.time);
-        let any_solo = comp.any_solo();
-        comp.layers
-            .iter()
-            .rev()
-            .filter(|l| l.is_active_at(t) && l.has_video() && !l.environment && (!any_solo || l.switches.solo) && (self.opts.guides || !l.switches.guide))
-            .collect()
+        let any_solo = ctx.comp.any_solo();
+        ctx.comp.layers.iter().rev().filter(|l| l.is_active_at(ctx.time) && self.includes_video(l, any_solo)).collect()
     }
 
     /// Draw a run of consecutive 3D layers into `canvas` (CPU).

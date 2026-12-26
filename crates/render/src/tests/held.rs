@@ -527,3 +527,35 @@ fn checking_precomp_holds_does_not_materialize_instance_values() {
     assert!(crate::essential_overrides(&ctx, layer).is_empty());
     assert!(r.precomp_source(&ctx, layer).is_some());
 }
+
+#[test]
+fn precomp_planning_skips_unrelated_expressions_but_tracks_late_visibility() {
+    use effectcraft_project::{Expression, ItemKind};
+
+    let (mut p, inner, mut outer) = setup();
+    let artwork = solid(&mut p, &outer, [0.3, 0.6, 0.1], 40, 40);
+    p.comp_mut(inner).unwrap().layers.push(artwork);
+    let mut live = solid(&mut p, &outer, [0.2, 0.1, 0.9], 20, 20);
+    live.props.prop_mut("transform/opacity").unwrap().expr = Some(Expression { text: "value".into(), enabled: true });
+    let mut late = build::layer(&mut p, &outer, "Late", LayerSource::Comp { item: inner }, (200, 100), None);
+    let t = outer.frame_duration();
+    late.in_point = t;
+    late.props.prop_mut("transform/opacity").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Scalar(100.0)), Keyframe::new(t, Value::Scalar(0.0)), Keyframe::new(t + t, Value::Scalar(100.0))];
+    let id = late.id;
+    outer.layers.extend([live, late]);
+    let comp = p.add_item("Outer", effectcraft_color::Label::Red, None, ItemKind::Comp(outer.into()));
+    let (calls, cache) = (CountValues::default(), crate::LayerCache::default());
+    let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    r.expr = Some(&calls);
+    (r.cache, r.job) = (Some(&cache), Some(1));
+    let times = [Tick::ZERO, t, t + t, t + t + t];
+    assert!(r.shared_nested(comp, &times[..3]).is_empty(), "only one visible sample");
+    let shared = r.shared_nested(comp, &times);
+    assert!(matches!(shared.as_slice(), [(at, layer)] if *layer == id && *at >= t + t));
+    assert_eq!(calls.take(), 0, "a sibling's opacity is irrelevant to nested sharing");
+    r.draw_nested(comp, shared[0]);
+    let frame = r.comp_frame(comp, times[3]);
+    assert!(calls.take() > 0, "rendering still evaluates the sibling");
+    assert_eq!(frame, Renderer::new(&p, &NoFootage, r.opts).comp_frame(comp, times[3]));
+}
