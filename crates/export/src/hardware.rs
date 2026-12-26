@@ -589,6 +589,9 @@ impl Hardware<'_> {
             for (i, packet) in packets.iter().enumerate() {
                 let keep_prior = self.samples.reorder > 0 && (!first || i != 0);
                 self.headers.parse(&packet.data, &mut self.readback, self.cqp, keep_prior).map_err(|why| format!("invalid video slice header: {why}"))?;
+                if self.job.uses_hardware_api() {
+                    self.readback.delivery(packet.data.len() as u64, packet.cto, self.samples.reorder, self.rate);
+                }
             }
             if last {
                 self.samples.complete()?;
