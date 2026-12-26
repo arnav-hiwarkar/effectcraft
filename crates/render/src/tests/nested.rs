@@ -123,9 +123,11 @@ fn remapped_cards() -> (Project, ItemId, ItemId) {
 #[test]
 fn nested_window_tracks_both_remapped_neighbors_before_trim() {
     use crate::{NoFootage, RenderOpts, Renderer};
+    use effectcraft_project::BitDepth;
 
     let (mut p, cid, iid) = remapped_cards();
-    for preserve in [false, true] {
+    for (preserve, depth) in [(false, BitDepth::Bpc8), (true, BitDepth::Bpc16), (false, BitDepth::Bpc32)] {
+        p.settings.bit_depth = depth;
         p.comp_mut(iid).unwrap().preserve_frame_rate = preserve;
         let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
         let outer = p.comp(cid).unwrap();
@@ -133,6 +135,10 @@ fn nested_window_tracks_both_remapped_neighbors_before_trim() {
         for i in [0, 1, 2, 3, 4, 0] {
             let ctx = r.ctx(cid, outer, outer.frame_rate.tick_of(i));
             let mut expected = r.nested_source(&ctx, layer, iid).unwrap();
+            if i == 0 {
+                assert!(expected.img.get(203, 151)[3] > 0.0);
+                assert_eq!(expected.img.get(510, 151)[3] > 0.0, !preserve);
+            }
             let full = expected.img.data.len();
             expected.trim();
             let compact = Renderer { compact: r.compact_for(&ctx, layer), ..r };
@@ -145,6 +151,28 @@ fn nested_window_tracks_both_remapped_neighbors_before_trim() {
             assert_eq!(actual.img.data, expected.img.data, "frame {i}, preserve rate {preserve}");
         }
     }
+}
+
+/// The second endpoint already flushed its opaque base before the last
+/// small card. The remaining deferred writes alone cannot describe it.
+#[test]
+fn nested_mix_keeps_a_materialized_second_frame() {
+    use crate::{NoFootage, RenderOpts, Renderer};
+
+    let (mut p, cid, iid) = remapped_cards();
+    let inner = p.comp(iid).unwrap().clone();
+    let mut base = super::solid(&mut p, &inner, [0.8, 0.3, 0.1], inner.width, inner.height);
+    base.in_point = inner.frame_rate.tick_of(2);
+    p.comp_mut(iid).unwrap().layers.push(base);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+    let layer = &ctx.comp.layers[0];
+    let expected = r.nested_source(&ctx, layer, iid).unwrap();
+    assert!(expected.img.get(0, 0)[3] > 0.0);
+    let compact = Renderer { compact: r.compact_for(&ctx, layer), ..r };
+    let actual = compact.nested_source(&ctx, layer, iid).unwrap();
+    assert_eq!(actual.offset, expected.offset);
+    assert_eq!(actual.img.data, expected.img.data);
 }
 
 #[test]
