@@ -90,6 +90,50 @@ fn a_viewer_device_does_not_split_the_start_of_a_software_hold() {
 }
 
 #[test]
+fn fixed_matte_stack_keeps_both_export_keys_without_exhausting_the_shutter_walk() {
+    use crate::cache::FrameKeys;
+    use effectcraft_project::{MatteKind, TrackMatte};
+
+    let (mut p, cid, mut c) = setup();
+    c.enable_motion_blur = true;
+    c.shutter_angle = 360.0;
+    c.shutter_phase = -180.0;
+    let mut provider = solid(&mut p, &c, [1.0; 3], 17, 13);
+    provider.switches.video = false;
+    provider.switches.motion_blur = true;
+    add_effect_200(&mut p, &mut provider, "ec.blur.gaussian", &[("blurriness", Value::Scalar(2.0))]);
+    let matte = TrackMatte { layer: provider.id, kind: MatteKind::Alpha };
+    c.layers.push(provider);
+    // This stack fits the ordinary key walk, but forty-eight extra walks
+    // would hit the visit limit before the last shutter probe.
+    for _ in 0..420 {
+        let mut fill = solid(&mut p, &c, [0.2, 0.5, 0.9], 11, 9);
+        fill.track_matte = Some(matte);
+        c.layers.push(fill);
+    }
+    *p.comp_mut(cid).unwrap() = c;
+    let at = |frame| FrameRate::FPS_30.tick_of(frame);
+    let compare = |p: &Project| {
+        let r = Renderer::new(p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+        let keys = FrameKeys::new(&r, cid);
+        let pair = |t| (r.held_key(cid, t).unwrap(), r.frame_key(cid, t, &keys).unwrap());
+        (pair(at(10)), pair(at(20)))
+    };
+    let (a, b) = compare(&p);
+    assert_eq!(a, b);
+    // The centre position is unchanged. A pulse inside the second shutter
+    // on the hidden provider must still invalidate both keys.
+    let position = p.comp_mut(cid).unwrap().layers[0].props.prop_mut("transform/position").unwrap();
+    let t = at(20);
+    let dt = Tick(at(1).0 / 10);
+    let key = |time, x| Keyframe::new(time, Value::Vec3([x, 50.0, 0.0]));
+    position.keys = vec![key(at(10), 100.0), key(t, 100.0), key(t + dt, 60.0), key(t + dt + dt, 100.0)];
+    let (a, b) = compare(&p);
+    assert_ne!(a.0, b.0);
+    assert_ne!(a.1, b.1);
+}
+
+#[test]
 fn motion_blur_counts_the_motion_its_shutter_sees() {
     let blur = |_: &mut Project, c: &mut Comp, l: &mut Layer| {
         c.enable_motion_blur = true;

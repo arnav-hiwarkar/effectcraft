@@ -141,12 +141,36 @@ impl<'r, 'a> Walk<'r, 'a> {
         if after.max(before).0 > SHUTTER_REACH * frame {
             return Some(false);
         }
+        let mut fixed = self.r.active_accel().is_none()
+            && ctx.property_overrides.is_empty()
+            && ctx.media_overrides.is_empty()
+            && ctx.comp.essential.is_none()
+            && ctx.project.item(ctx.comp_id).is_some_and(|item| item.proxy.is_none());
         for l in &ctx.comp.layers {
             let mut moves = matches!(l.source, LayerSource::Comp { .. }) || inside(l.in_point) || inside(l.out_point);
-            l.props.visit_props(&mut |p| moves |= p.has_expression() || p.keys.iter().any(|k| inside(l.comp_time(k.time))));
+            l.props.visit_props(&mut |p| {
+                fixed &= p.keys.is_empty();
+                moves |= p.has_expression() || p.keys.iter().any(|k| inside(l.comp_time(k.time)));
+            });
             if moves {
                 return Some(false);
             }
+            fixed = fixed
+                && !l.is_3d()
+                && l.auto_orient == AutoOrient::Off
+                && match l.source {
+                    LayerSource::Solid { item } => ctx.project.item(item).is_some_and(|i| i.proxy.is_none() && matches!(i.kind, ItemKind::Solid(_))),
+                    LayerSource::Shape | LayerSource::Text | LayerSource::Null => true,
+                    _ => false,
+                }
+                && crate::pipeline::local_blur_stack(l)
+                && !time_dependent(l, false);
+        }
+        // Every layer, including parents and off-switch matte providers,
+        // has constant inputs and visibility throughout the shutter. The
+        // repeated key walks would only spend the layer visit budget.
+        if fixed {
+            return Some(true);
         }
         for i in 1..=SHUTTER_REACH * SHUTTER_STEPS {
             for d in [-i, i] {
