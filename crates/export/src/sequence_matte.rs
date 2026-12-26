@@ -37,7 +37,7 @@ impl Matte {
             || !matches!(cx.output.format, OutputFormat::PngSequence | OutputFormat::ExrSequence)
             || cx.sink.is_some()
             || cx.options.staged_timeline
-            || std::env::var_os("EFFECTCRAFT_SEQUENCE_MATTE_REUSE").is_none_or(|v| v != "1")
+            || !crate::switch::Exact::MatteReuse.on()
         {
             return None;
         }
