@@ -103,6 +103,26 @@ pub(crate) enum Pixels {
     ProRes(craft_video::prores::Result<Frame>),
 }
 
+/// Opt in with RUST_LOG=effectcraft_export::precision=trace. Count logical payload
+/// at the operation that produces it. Held frames can reach the adapter many times.
+pub(crate) const PRECISION_LOG: &str = "effectcraft_export::precision";
+
+pub(crate) fn plane_bytes<T>(p: &Planes<T>) -> usize {
+    (p.y.len() + p.u.len() + p.v.len()) * size_of::<T>()
+}
+
+fn pack_rgba420(to: Yuv420, rgba: &[u8], w: u32, h: u32) -> Frame420 {
+    let frame = to.convert(rgba, w as usize, h as usize);
+    if log::log_enabled!(target: PRECISION_LOG, log::Level::Trace) {
+        let (bits, written) = match &frame {
+            Frame420::Bits8(p) => (8, plane_bytes(p)),
+            Frame420::Bits10(p) => (10, plane_bytes(p)),
+        };
+        log::trace!(target: PRECISION_LOG, "pack420 source=rgba8 bits={bits} input_bytes={} write_bytes={written}", rgba.len());
+    }
+    frame
+}
+
 impl Input {
     pub(crate) fn pack(self, job: &Cx, comp: &Comp, img: &effectcraft_raster::Image, channels: Channels, w: u32, h: u32) -> Pixels {
         let source = crate::deep::Source { img, channels, mode: job.output.alpha_mode, bg: comp.background };
@@ -113,6 +133,12 @@ impl Input {
                 let chroma = w.div_ceil(2) * h.div_ceil(2);
                 let mut p = Planes { y: vec![0; w * h], u: vec![0; chroma], v: vec![0; chroma] };
                 source.pack::<2, 2>(w, &mut p.y, &mut p.u, &mut p.v);
+                if log::log_enabled!(target: PRECISION_LOG, log::Level::Trace) {
+                    // Source::pixel synthesizes black outside the image without reading it.
+                    let input = w.min(img.width as usize) * h.min(img.height as usize) * size_of::<effectcraft_raster::Px>();
+                    let depth = job.project.settings.bit_depth;
+                    log::trace!(target: PRECISION_LOG, "pack420 source=f32 depth={depth:?} bits=10 input_bytes={input} write_bytes={}", plane_bytes(&p));
+                }
                 if share_with_gop && job.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu) {
                     Pixels::Hevc10(Arc::new(p))
                 } else {
@@ -126,7 +152,7 @@ impl Input {
     /// The input made from finished 8-bit pixels.
     pub(crate) fn of_rgba8(self, px: Vec<u8>, w: u32, h: u32) -> Pixels {
         match self {
-            Self::Yuv420(to) => Pixels::Yuv420(to, to.convert(&px, w as usize, h as usize)),
+            Self::Yuv420(to) => Pixels::Yuv420(to, pack_rgba420(to, &px, w, h)),
             _ => Pixels::Rgba(px),
         }
     }
@@ -151,7 +177,7 @@ impl Pixels {
             Pixels::Yuv420(_, frame) => Cow::Borrowed(frame),
             Pixels::Rgba(rgba) => {
                 let to = Yuv420::from(if bits > 8 { Codes420::Ten } else { Codes420::Eight });
-                Cow::Owned(to.convert(rgba, w as usize, h as usize))
+                Cow::Owned(pack_rgba420(to, rgba, w, h))
             }
             Pixels::Hevc10(_) | Pixels::ProRes(_) => return Err(planes_mismatch()),
         };

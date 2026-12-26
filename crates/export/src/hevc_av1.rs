@@ -11,7 +11,7 @@ use effectcraft_project::render_queue::{CodecProfile, OutputModule, RateControlM
 use effectcraft_raster::yuv::{Codes420, Frame420, Planes, Yuv420};
 use effectcraft_time::FrameRate;
 
-use crate::encode::{Codes, Input, Packet, Pixels, VideoEncoder};
+use crate::encode::{Codes, Input, PRECISION_LOG, Packet, Pixels, VideoEncoder, plane_bytes};
 use crate::{ExportError, Result};
 
 fn enc_err(e: impl std::fmt::Display) -> ExportError {
@@ -24,16 +24,21 @@ fn planes_of(bits: u8) -> Yuv420 {
 }
 
 /// `frame` in the 16-bit words both encoders read: 8-bit codes are widened into `buf`.
-fn words<'a>(frame: &'a Frame420, buf: &'a mut Planes<u16>) -> &'a Planes<u16> {
+fn words<'a>(frame: &'a Frame420, buf: &'a mut Planes<u16>, codec: &str, index: u64) -> &'a Planes<u16> {
     match frame {
         Frame420::Bits8(f) => {
             for (to, from) in [(&mut buf.y, &f.y), (&mut buf.u, &f.u), (&mut buf.v, &f.v)] {
                 to.clear();
                 to.extend(from.iter().map(|&c| u16::from(c)));
             }
+            log::trace!(target: PRECISION_LOG,
+                "adapter codec={codec} index={index} bits=8 action=widen read_bytes={} write_bytes={}", plane_bytes(f), plane_bytes(buf));
             buf
         }
-        Frame420::Bits10(f) => f,
+        Frame420::Bits10(f) => {
+            log::trace!(target: PRECISION_LOG, "adapter codec={codec} index={index} bits=10 action=borrow plane_bytes={}", plane_bytes(f));
+            f
+        }
     }
 }
 
@@ -55,13 +60,6 @@ impl HevcPlanes<'_> {
         match self {
             Self::Borrowed(p) => p,
             Self::Shared(p) => p,
-        }
-    }
-
-    fn retain(self) -> Arc<Planes<u16>> {
-        match self {
-            Self::Borrowed(p) => Arc::new(p.clone()),
-            Self::Shared(p) => Arc::clone(p),
         }
     }
 }
@@ -103,6 +101,7 @@ impl GopCache {
 
     fn remember(&mut self, picture: HevcPlanes<'_>, packet: &Packet, budget: usize) -> bool {
         if packet.key != self.frames.is_empty() {
+            log::trace!(target: PRECISION_LOG, "hevc_cache action=reject reason=key");
             return false;
         }
         let p = picture.planes();
@@ -110,13 +109,20 @@ impl GopCache {
         let mut bytes = last.map_or(0, |f| f.bytes).saturating_add(packet.data.len());
         let held = last.filter(|f| f.input.as_ref() == p);
         if held.is_none() {
-            bytes = bytes.saturating_add((p.y.len() + p.u.len() + p.v.len()) * size_of::<u16>());
+            bytes = bytes.saturating_add(plane_bytes(p));
         }
         if bytes > budget {
+            log::trace!(target: PRECISION_LOG, "hevc_cache action=reject reason=budget");
             return false;
         }
-        let input = held.map_or_else(|| picture.retain(), |f| Arc::clone(&f.input));
+        // A new shared input counts toward the budget. Only cloning the planes copies samples.
+        let (input, action, copied) = match (held, picture) {
+            (Some(f), _) => (Arc::clone(&f.input), "hold", 0),
+            (None, HevcPlanes::Shared(p)) => (Arc::clone(p), "share", 0),
+            (None, HevcPlanes::Borrowed(p)) => (Arc::new(p.clone()), "copy", plane_bytes(p)),
+        };
         self.frames.push(CachedFrame { input, packet: packet.clone(), bytes });
+        log::trace!(target: PRECISION_LOG, "hevc_cache action={action} plane_copy_bytes={copied} packet_copy_bytes={}", packet.data.len());
         true
     }
 }
@@ -181,10 +187,13 @@ impl VideoEncoder for Hevc<'_> {
     fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {
         let frame;
         let picture = match pixels {
-            Pixels::Hevc10(p) if self.bits == 10 => HevcPlanes::Shared(p),
+            Pixels::Hevc10(p) if self.bits == 10 => {
+                log::trace!(target: PRECISION_LOG, "adapter codec=hevc index={index} bits=10 action=shared plane_bytes={}", plane_bytes(p));
+                HevcPlanes::Shared(p)
+            }
             _ => {
                 frame = pixels.planes(self.bits, self.w, self.h)?;
-                HevcPlanes::Borrowed(words(&frame, &mut self.planes))
+                HevcPlanes::Borrowed(words(&frame, &mut self.planes, "hevc", index))
             }
         };
         let w = self.w as usize;
@@ -201,8 +210,11 @@ impl VideoEncoder for Hevc<'_> {
                     if pos + 1 == gop.frames.len() {
                         gop.misses = 0;
                     }
-                    return Ok(vec![gop.frames[pos].packet.clone()]);
+                    let packet = gop.frames[pos].packet.clone();
+                    log::trace!(target: PRECISION_LOG, "hevc_cache action=hit index={index} bits={} packet_copy_bytes={}", self.bits, packet.data.len());
+                    return Ok(vec![packet]);
                 }
+                log::trace!(target: PRECISION_LOG, "hevc_cache action=miss index={index} bits={} matched_prefix={pos}", self.bits);
                 // No progress call can interrupt this catch-up, so it watches the stop request.
                 for f in &gop.frames[..pos] {
                     if self.stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
@@ -278,10 +290,10 @@ impl VideoEncoder for Av1 {
     fn input(&self, depth: BitDepth) -> Input {
         if self.bits == 10 && depth != BitDepth::Bpc8 { Input::Main10 { share_with_gop: false } } else { Input::Yuv420(planes_of(self.bits)) }
     }
-    fn encode(&mut self, pixels: &Pixels, _index: u64) -> Result<Vec<Packet>> {
+    fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {
         let frame = pixels.planes(self.bits, self.w, self.h)?;
         let w = self.w as usize;
-        let p = words(&frame, &mut self.planes);
+        let p = words(&frame, &mut self.planes, "av1", index);
         let frame = craft_video::av1::Frame { y: &p.y, u: &p.u, v: &p.v, y_stride: w, uv_stride: w.div_ceil(2) };
         let pk = self.enc.encode(&frame).map_err(enc_err)?;
         Ok(vec![Packet { data: pk.data, key: pk.keyframe, cto: 0 }])
