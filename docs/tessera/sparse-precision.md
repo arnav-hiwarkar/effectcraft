@@ -113,8 +113,8 @@ repair a fixed plain solid with a hidden solid matte. This path is also
 available independently of the tile switch. The shared export caller
 requires an 8 bpc render and an output that permits partial packing.
 The fill must remain visible across both samples. Both solids must be
-independent, with no parents, proxies, masks, styles, effects or expressions.
-The fill must have no animation and use Normal or Screen. The matte can
+independent, with no parents, masks, styles, effects or expressions.
+The fill must have no animation or stencil blend. The matte can
 move, fade or leave its trim. Float projects keep the previous rules.
 
 At each active time, resolve the matte's actual solid dimensions and scale
@@ -122,7 +122,8 @@ and ask the compositor for all its placement matrices. Equal opacity and
 bit-identical ordered shutters keep the same matte. Otherwise join their
 padded landings at both times. Outside this union both matte samples are
 transparent black, giving equal coverage even under inversion. Backdrop
-changes contribute their own damage. Grow the result to chroma boundaries
+changes contribute their own damage. Intersect the matte damage with
+the fixed fill's landing, then grow the result to chroma boundaries
 and keep the existing area cutoff. A moving fill cannot use this argument,
 since inversion exposes it outside the matte.
 
@@ -133,6 +134,30 @@ between frame centres, cross a trim in reverse, and compare a reassembled
 frame with a whole draw. A separate narrow clip cuts through a shutter
 and checks both the inside pixels and untouched exterior. Full source
 buffers and copying unchanged output may still dominate wall time.
+
+## Repairing pointwise adjustments on the ordinary CPU path
+
+An unmasked adjustment solid translated by whole output pixels has unit
+coverage inside its rectangle. Compute the two ends of each axis before
+clamping to the canvas. For an independent pointwise adjustment, intersect
+this rectangle with the requested repair and use the ordinary band
+compositor there. Neither the white source buffer nor a coverage image
+is needed. Full coverage still permits the existing shared grade run.
+Masks, track mattes, fractional placement, shutter motion and effects
+that read neighbouring pixels keep their existing paths.
+
+After the dependency walk, a changed eligible adjustment contributes its
+old and new rectangles to the frame's damage. The old rectangle also
+repairs a layer leaving its trim. A fixed footprint still needs repair
+when the grade changes. Changes below the adjustment contribute separately.
+The existing chroma alignment and area cutoff apply to the union.
+
+The packed repair test uses a second scene with a full white track matte
+to force the coverage renderer. It checks a partly offscreen origin,
+odd edges, motion, a grade change, Normal and Screen blends, and trim
+crossings in both directions. A fractional previous position or a spatial
+effect must keep the conservative decision. This work does not remove
+all canvas storage or encoder input copies.
 
 ## Expected tile regimes, unmeasured
 
