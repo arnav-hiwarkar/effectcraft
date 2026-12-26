@@ -165,6 +165,7 @@ fn signed_deep_crop_weaves_source_rows_before_padding_and_packing() {
 fn cropped_damage_reuses_misses_and_repaints_both_edges_on_the_output_grid() {
     let (mut project, id) = artwork();
     project.settings.bit_depth = BitDepth::Bpc8;
+    project.settings.gpu_acceleration = false;
     let layer = &mut project.comp_mut(id).unwrap().layers[0];
     layer.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([32.0, 25.0, 100.0]);
     layer.props.prop_mut("transform/position").unwrap().keys = [4.0, 10.0, 35.0, 48.0, 65.0, 80.0]
@@ -178,6 +179,7 @@ fn cropped_damage_reuses_misses_and_repaints_both_edges_on_the_output_grid() {
         let output = OutputModule { crop, ..OutputModule::for_format(format) };
         let mut job = job(&project, id, &settings, &output);
         job.options.strict_footage = true;
+        job.accel = Some(&super::tests::NoAccel);
         let mut full = Cx::new(&job);
         full.clip_crop = false;
         let mut cx = Cx::new(&job);
@@ -193,6 +195,32 @@ fn cropped_damage_reuses_misses_and_repaints_both_edges_on_the_output_grid() {
         let Damage::Rect(local) = view.damage(Damage::Rect(edge)) else { panic!("missing corner") };
         assert_eq!((local.x0, local.y0, local.x1, local.y1), (30, 14, w, h));
         assert_eq!(view.canvas(local), PxRect { x0: 63, y0: 27, x1: 33 + w, y1: 13 + h });
+
+        if w.is_multiple_of(2) && h.is_multiple_of(2) {
+            use crate::encode::ByteSurface;
+            for input in [
+                Input::ByteSurface(ByteSurface::P010Le),
+                Input::Surface { format: SurfaceFormat::Nv12 { dither: false }, lease: true },
+            ] {
+                let held = Held::new();
+                let batch = |ks| block_on(cx.movie_frames(comp, ks, &held, (Channels::Rgb, w, h), input));
+                let mut frames = batch(vec![0]);
+                frames.extend(batch(vec![1, 2, 3]));
+                frames.extend(batch(vec![4, 5]));
+                assert_eq!(frames.len(), 6);
+                assert!(Arc::ptr_eq(&frames[0], &frames[1]), "off-crop motion repacked the surface");
+                let layout = if matches!(input, Input::ByteSurface(_)) { ByteSurface::P010Le } else { ByteSurface::Nv12 };
+                for (k, actual) in frames.iter().enumerate() {
+                    let image = full.frame(full.comp().unwrap(), k as u64);
+                    let expected = Input::ByteSurface(layout).pack(&full, full.comp().unwrap(), &image, Channels::Rgb, w, h);
+                    let (Pixels::ByteSurface(kind, bytes), Pixels::ByteSurface(_, reference)) = (actual.as_ref(), expected) else {
+                        panic!("expected a patchable byte surface")
+                    };
+                    assert_eq!(*kind, layout);
+                    assert_eq!(*bytes, reference, "{layout:?} frame {k}");
+                }
+            }
+        }
 
         for codes in [Codes420::Eight, Codes420::EightMean, Codes420::Ten] {
             let input = Input::Yuv420(codes.into());
@@ -361,6 +389,6 @@ fn odd_byte_canvas_packs_moving_premultiplied_edges_and_transparent_extension_in
                 assert_eq!(packed, bytes, "{layout:?}, frame {k}, {crop:?}");
             }
         }
-        assert!(cx.byte_crop_origin(comp, (size.0 + 2, size.1)).is_none());
+        assert!(cx.byte_surface_origin(comp, (size.0 + 2, size.1)).is_none());
     }
 }

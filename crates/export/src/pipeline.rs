@@ -417,7 +417,13 @@ pub(crate) trait Picture: Send + Sync + Sized {
     type Packing: Copy + Send + Sync;
 
     /// Can a crop be patched directly from independently packed RGBA8?
-    fn crop_patches(input: Self::Packing) -> bool;
+    fn crop_patches(input: Self::Packing, size: (u32, u32)) -> bool;
+
+    /// Hardware byte surfaces have their own row writer independent of the
+    /// optional planar sink.
+    fn surface_rows(_input: Self::Packing) -> bool {
+        false
+    }
 
     fn from_bytes(input: Self::Packing, rgba: Vec<u8>, size: (u32, u32)) -> Self;
 
@@ -454,7 +460,7 @@ impl Picture for Vec<u8> {
     type History = ();
     type Packing = ();
 
-    fn crop_patches((): ()) -> bool {
+    fn crop_patches((): (), _: (u32, u32)) -> bool {
         true
     }
 
@@ -1510,7 +1516,13 @@ impl<'a> Cx<'a> {
             let draw = |k, _| {
                 let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
                 self.drawn_noting(k, renderer, |r| {
-                    self.packed_with(r, t, to, |rows| if self.cpu_sink { T::from_rows(input, rows, size) } else { None })
+                    self.packed_with(r, t, to, |rows| {
+                        if self.cpu_sink || T::surface_rows(input) {
+                            T::from_rows(input, rows, size)
+                        } else {
+                            None
+                        }
+                    })
                 })
             };
             let px = self.render_frames(vec![first], draw, |_, px| px.unwrap_or_else(|bytes| T::from_bytes(input, bytes, size))).pop()?;
@@ -1553,7 +1565,7 @@ impl<'a> Cx<'a> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
             .filter(|l| !matches!(l.proof, Some(Proof::Tiles(..))) && ks.first().is_some_and(|&first| l.frame.checked_add(1) == Some(first)));
-        let (plain, crop) = self.shared_renderer(comp, w, h, T::crop_patches(input)).unzip();
+        let (plain, crop) = self.shared_renderer(comp, w, h, T::crop_patches(input, (w, h))).unzip();
         let crop = crop.flatten();
         if crop.is_none()
             && held.certify
@@ -1643,7 +1655,7 @@ impl<'a> Cx<'a> {
                                 return Err(self.packed_region(r, t, view.source, self.pack(comp, channels)));
                             }
                             self.packed_with(r, t, self.pack(comp, channels), |rows| {
-                                if self.cpu_sink && channels == Channels::Rgb && on == crate::JobRenderer::Cpu {
+                                if (self.cpu_sink || T::surface_rows(input)) && channels == Channels::Rgb && on == crate::JobRenderer::Cpu {
                                     T::from_rows(input, rows, (w, h))
                                 } else {
                                     None
@@ -2805,34 +2817,37 @@ impl<'a> Cx<'a> {
     /// per-frame render timings and non-RGB channel policies on the original path.
     fn use_cpu_sink(&self, channels: Channels, input: Input) -> bool {
         let byte = self.project.settings.bit_depth == BitDepth::Bpc8;
-        let surface_crop = self.job.output.crop.enabled
-            && !self.job.output.resize.enabled
-            && matches!((input, byte), (Input::Surface { .. }, false) | (Input::ByteSurface(_), true));
-        (self.cpu_sink || surface_crop)
+        let surface = !self.job.output.resize.enabled
+            && match input {
+                Input::ByteSurface(_) => byte,
+                Input::Surface { .. } => !byte && self.job.output.crop.enabled,
+                _ => false,
+            };
+        (self.cpu_sink || surface)
             && channels == Channels::Rgb
             && self.frame_times.is_none()
             && !self.deferred()
             && self.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu)
             && match input {
-                Input::Surface { .. } | Input::ByteSurface(_) => surface_crop,
+                Input::Surface { .. } | Input::ByteSurface(_) => surface,
                 Input::Main10 { .. } => self.project.settings.bit_depth != BitDepth::Bpc8,
                 Input::Yuv420(to) => to.codes == Codes420::Eight || (to.codes == Codes420::Ten && self.project.settings.bit_depth == BitDepth::Bpc8),
                 _ => false,
             }
     }
 
-    /// Admit only actual crops matching the negotiated output. Leave small
+    /// Admit byte canvases matching the negotiated output. Leave small
     /// interior windows to the earlier renderer clip, which can also save
     /// work on layers that need float processing.
-    fn byte_crop_origin(&self, comp: &Comp, size: (u32, u32)) -> Option<(i32, i32)> {
+    fn byte_surface_origin(&self, comp: &Comp, size: (u32, u32)) -> Option<(i32, i32)> {
         let om = self.job.output;
-        if self.project.settings.bit_depth != BitDepth::Bpc8 || !om.crop.enabled || om.resize.enabled {
+        if self.project.settings.bit_depth != BitDepth::Bpc8 || om.resize.enabled {
             return None;
         }
         let (w, h) = self.job.settings.output_size(comp);
         let scale = self.output_scale();
         let (t, l, b, r) = om.crop.edges(w, h, scale);
-        if (t, l, b, r) == (0, 0, 0, 0) || om.frame_size(w, h, scale) != size {
+        if om.frame_size(w, h, scale) != size {
             return None;
         }
         if self.clip_crop && crop_window::Window::new((w, h), (t, l, b, r), BitDepth::Bpc8).is_some() {
@@ -2850,13 +2865,16 @@ impl<'a> Cx<'a> {
             && let Input::ByteSurface(layout) = input
             && layout.byte_len(w, h).is_some()
             && let FrameSample::Progressive(t) = self.job.settings.sample(comp, k)
-            && let Some(origin) = self.byte_crop_origin(comp, size)
+            && let Some(origin) = self.byte_surface_origin(comp, size)
         {
             let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
             let source = self.job.settings.output_size(comp);
             let pack = |rows: &effectcraft_render::ByteRows<'_>| {
                 if rows.size() != source {
                     return None;
+                }
+                if origin == (0, 0) && size == source {
+                    return Pixels::from_rows(input, rows, size);
                 }
                 Some(Pixels::ByteSurface(layout, layout.pack_crop(rows, origin, size)?))
             };
@@ -3181,7 +3199,7 @@ impl<'a> Cx<'a> {
         }
         let render = |_: u64, img: Image| cpu_input.pack(self, comp, &img, channels, w, h);
         self.shared(comp, ks, held, (channels, w, h), cpu_input, async |ks| match (self.plane_source(input), input) {
-            _ if self.use_cpu_sink(channels, input) => self.cpu_sink_frames(comp, ks, (w, h), input),
+            _ if self.use_cpu_sink(channels, cpu_input) => self.cpu_sink_frames(comp, ks, (w, h), cpu_input),
             // Frames the accelerator can convert itself come back as planes (12 MB, 25 at 10 bits,
             // instead of 133 MB of RGBA f32 read back at 4K); everything else renders and converts.
             // Deferred readbacks (a browser worker) keep their pass-based path: no blocking there.
