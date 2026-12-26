@@ -98,6 +98,21 @@ impl Drop for ReturnBuffers {
 }
 
 impl Pending<'_> {
+    fn copy_surface(self) -> Option<Vec<u8>> {
+        // Ordinary slots may have extra padding after the shader's tight
+        // UV plane. Never expose that padding to the helper.
+        let size = self.layout.surface_bytes()?;
+        let len = usize::try_from(size).ok()?;
+        self.finish_with(|view, copied| {
+            let active = view.get(..len).ok_or("short surface readback")?;
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(active.len()).map_err(|e| e.to_string())?;
+            bytes.extend_from_slice(active);
+            *copied = size;
+            Ok(bytes)
+        })
+    }
+
     fn lease(self, format: Format) -> Option<SurfaceLease> {
         let size = self.layout.surface_bytes()?;
         let view = self.g.queued_view(&self.map).inspect_err(|e| log::error!(target: "effectcraft_gpu", "surface map: {e}")).ok()?;
@@ -119,6 +134,43 @@ fn conversion(format: Format) -> Conversion {
 }
 
 impl crate::Gpu {
+    pub(crate) fn start_resized_surface_copy(
+        &self,
+        r: &Renderer,
+        comp: ItemId,
+        t: Tick,
+        bg: [f32; 3],
+        format: Format,
+        resize: SurfaceResize,
+    ) -> Option<Pending420<'_, Vec<u8>>> {
+        let g = &self.ctx;
+        let size = self.surface_source(r, comp, t, bg, Some(resize))?;
+        let pipe = g.yuv_pipe()?;
+        let pipeline = pipe.surface_pipeline(&g.device, Some(resize))?;
+        let mode = conversion(format);
+        let layout = Layout::new(resize.size.0, resize.size.1, mode.output(), &g.device.limits())?.movie();
+        let target = Target::movie(&g.device);
+        // Only retry a pressure decline. A failed compositor walk should
+        // not be repeated just to change how we deliver its bytes.
+        let charge = target.charge(layout.surface_bytes()?)?;
+        if pipe.pool.lock().ok()?.can_lease(charge) {
+            return None;
+        }
+        let packing = Packing { target, pipeline, resize: Some(resize) };
+        let pending = super::start_for(&mut Enc::new(g), pipe, size, bg, mode, packing, |e| crate::walk::render(e, r, comp, t))?;
+        Some(Pending420::new(move || pending.copy_surface()))
+    }
+
+    fn surface_source(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3], resize: Option<SurfaceResize>) -> Option<(u32, u32)> {
+        let g = &self.ctx;
+        if g.software || !g.can_readback() || g.deferred.is_some() || r.opts.roi.is_some() || !bg.into_iter().all(f32::is_finite) {
+            return None;
+        }
+        g.check_health().ok()?;
+        let size = crate::walk::frame_size(r, comp, t)?;
+        resize.is_none_or(|r| r.supported(size)).then_some(size)
+    }
+
     pub(crate) fn start_surface(
         &self,
         r: &Renderer,
@@ -129,14 +181,7 @@ impl crate::Gpu {
         resize: Option<SurfaceResize>,
     ) -> Option<Pending420<'_, SurfaceLease>> {
         let g = &self.ctx;
-        if g.software || !g.can_readback() || g.deferred.is_some() || r.opts.roi.is_some() || !bg.into_iter().all(f32::is_finite) {
-            return None;
-        }
-        g.check_health().ok()?;
-        let size = crate::walk::frame_size(r, comp, t)?;
-        if resize.is_some_and(|r| !r.supported(size)) {
-            return None;
-        }
+        let size = self.surface_source(r, comp, t, bg, resize)?;
         let pipe = g.yuv_pipe()?;
         let pipeline = pipe.surface_pipeline(&g.device, resize)?;
         // Devices without primary mapping keep their GPU copy. Borrow the

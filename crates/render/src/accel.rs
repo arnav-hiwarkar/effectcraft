@@ -190,6 +190,21 @@ pub trait Accelerator: Send + Sync {
     ) -> Option<Pending420<'_, SurfaceLease>> {
         None
     }
+    /// When a resized surface cannot stay mapped, a temporary readback
+    /// slot can still deliver the same tight NV12 or P010LE bytes. Return
+    /// the slot before publishing the owned picture.
+    fn comp_frame_resized_surface_copy(
+        &self,
+        _r: &Renderer,
+        _comp: ItemId,
+        _t: Tick,
+        _bg: [f32; 3],
+        _format: effectcraft_raster::yuv::surface::Format,
+        _resize: SurfaceResize,
+    ) -> Option<Pending420<'_, Vec<u8>>> {
+        None
+    }
+
     /// The accelerator implements effect `id` with the CPU effect's semantics.
     fn supports_effect(&self, id: &str) -> bool;
     /// Run a chain of supported effects on `buf`, clamping and quantising to `levels` after

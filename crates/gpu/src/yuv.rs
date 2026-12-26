@@ -289,6 +289,12 @@ struct Pool {
 }
 
 impl Pool {
+    /// Reserve space for one temporary readback and one overflow slot.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn can_lease(&self, bytes: u64) -> bool {
+        self.busy.len() < SLOTS - 1 && bytes <= POOL_BYTES / (SLOTS as u64 + 1)
+    }
+
     fn busy_bytes(&self) -> u64 {
         self.busy.iter().chain(&self.overflow).filter(|(pin, _)| pin.strong_count() != 0).map(|(_, bytes)| *bytes).sum()
     }
@@ -322,7 +328,7 @@ impl Slot {
         // A completed encoder mapping can outlive this batch. Leave a
         // regular slot and the overflow available for planar fallback.
         #[cfg(not(target_arch = "wasm32"))]
-        if matches!(target, Target::Surface | Target::StagedSurface) && (pool.busy.len() >= SLOTS - 1 || bytes > POOL_BYTES / (SLOTS as u64 + 1)) {
+        if matches!(target, Target::Surface | Target::StagedSurface) && !pool.can_lease(bytes) {
             return None;
         }
         let overflow = pool.busy.len() >= SLOTS;

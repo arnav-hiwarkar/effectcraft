@@ -50,6 +50,36 @@ fn codes(bytes: &[u8], format: Format) -> Vec<u16> {
 }
 
 #[test]
+fn two_pinned_leases_leave_room_for_resized_copies_without_chroma_padding() {
+    let Some(gpu) = crate::tests::gpu() else { return };
+    let g = gpu.context();
+    let pipe = YuvPipe::new(&g.device).unwrap();
+    for (w, format) in [(68, Format::Nv12 { dither: true }), (66, Format::P010Le)] {
+        let size = (2 * w, 36);
+        let resize = SurfaceResize { size: (w, 18), quality: ResizeQuality::High };
+        let src = g.upload_image(&noise(size.0, size.1, w)).unwrap();
+        let pipeline = pipe.surface_pipeline(&g.device, Some(resize)).unwrap();
+        let submit = |target| {
+            let packing = Packing { target, pipeline, resize: Some(resize) };
+            start_for(&mut Enc::new(g), &pipe, size, BG, conversion(format), packing, |_| Some(src.clone()))
+        };
+        let held = submit(Target::StagedSurface).unwrap().lease(format).unwrap();
+        let next = submit(Target::StagedSurface).unwrap().lease(format).unwrap();
+        assert!(submit(Target::StagedSurface).is_none());
+        let before = *pipe.traffic.lock().unwrap();
+        let pending = submit(Target::Staged).unwrap();
+        assert!(pending.layout.size() > pending.layout.surface_bytes().unwrap());
+        let bytes = pending.copy_surface().unwrap();
+        assert_eq!(bytes, held.bytes());
+        assert_eq!(bytes, next.bytes());
+        let after = *pipe.traffic.lock().unwrap();
+        assert_eq!(after.leased_bytes, before.leased_bytes);
+        assert_eq!(after.host_writes - before.host_writes, bytes.len() as u64);
+        assert_eq!(after.host_reads - before.host_reads, bytes.len() as u64);
+    }
+}
+
+#[test]
 fn fused_resize_matches_cpu_filters_then_surface_over() {
     let Some(gpu) = crate::tests::gpu() else { return };
     let g = gpu.context();
