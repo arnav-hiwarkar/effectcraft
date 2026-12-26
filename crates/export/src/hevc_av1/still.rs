@@ -201,3 +201,131 @@ fn retime(packet: &mut Packet, from: u32, to: u32) -> Result<()> {
     packet.data[6..8].copy_from_slice(&(0xd005 | ((to as u16) << 3)).to_be_bytes());
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use craft_video::hevc::EncoderConfig;
+    use effectcraft_project::render_queue::{CodecProfile, OutputFormat, OutputModule, RateControlMode};
+    use effectcraft_raster::yuv::Yuv420;
+    use effectcraft_time::FrameRate;
+
+    use super::*;
+    use crate::encode::{Codes, VideoEncoder};
+    use crate::hevc_av1::Hevc;
+
+    fn movie(profile: CodecProfile, keyint: u32, total: u64) -> Hevc<'static> {
+        let mut output = OutputModule::for_format(OutputFormat::Hevc);
+        output.codec.profile = profile;
+        output.codec.rate_control = RateControlMode::Quality;
+        output.keyframe_interval = keyint;
+        let codes = Codes { primaries: 1, transfer: 1, matrix: 1 };
+        Hevc::new(16, 16, FrameRate::FPS_25, &output, codes, total, None).unwrap()
+    }
+
+    fn input(profile: CodecProfile, pulse: u16) -> Arc<Pixels> {
+        if profile == CodecProfile::Main10 {
+            let mut p = Planes { y: vec![512; 256], u: vec![512; 64], v: vec![512; 64] };
+            p.v[63] += pulse;
+            Arc::new(Pixels::Held420(Arc::new(Frame420::Bits10(p))))
+        } else {
+            let mut p = Planes { y: vec![128; 256], u: vec![128; 64], v: vec![128; 64] };
+            p.u[63] += pulse as u8;
+            Arc::new(Pixels::Yuv420(Yuv420::default(), Frame420::Bits8(p)))
+        }
+    }
+
+    fn compare(trial: &mut Hevc<'_>, plain: &mut Hevc<'_>, pixels: &Arc<Pixels>, index: u64) {
+        let actual = trial.encode_shared(pixels, index, None).unwrap();
+        let expected = plain.encode(pixels, index).unwrap();
+        let ([a], [b]) = (actual.as_slice(), expected.as_slice()) else { panic!("expected one sample") };
+        assert_eq!((&a.data, a.key, a.cto), (&b.data, b.key, b.cto), "display index {index}");
+        assert_eq!(trial.enc.last_reconstruction(), plain.enc.last_reconstruction());
+    }
+
+    #[test]
+    fn holds_retime_through_a_gap_chroma_change_and_original_idr() {
+        for profile in [CodecProfile::Main, CodecProfile::Main10] {
+            let mut trial = movie(profile, 40, 45);
+            let mut plain = movie(profile, 40, 45);
+            trial.still = Some(Still::new(&trial.enc, None).unwrap());
+            let flat = input(profile, 0);
+            let pulse = input(profile, 1);
+            let changed = input(profile, 96);
+            for i in 0..45 {
+                let index = if i < 33 { i } else { i + 40 };
+                let pixels = match i {
+                    35 => &pulse,
+                    37..=39 => &changed,
+                    _ => &flat,
+                };
+                let before = trial.still.as_ref().unwrap().coded;
+                compare(&mut trial, &mut plain, pixels, index);
+                let state = trial.still.as_ref().unwrap();
+                match i {
+                    32 => assert!(state.coded < state.shown, "must have bypassed real P encodes"),
+                    33 | 35 | 37 => assert!(state.coded > before, "gap or changed source reused a slice"),
+                    40 => assert!(state.coded < before, "missed the original key boundary"),
+                    _ => {}
+                }
+            }
+            assert!(trial.flush().unwrap().is_empty());
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_replayed_group_and_late_prefix_repair_advance_only_the_real_lane() {
+        let profile = CodecProfile::Main10;
+        let mut trial = movie(profile, 8, 28);
+        let mut plain = movie(profile, 8, 28);
+        plain.gop = None;
+        trial.still = Some(Still::new(&trial.enc, None).unwrap());
+        let flat = input(profile, 0);
+        let changed = input(profile, 80);
+        for i in 0..28 {
+            compare(&mut trial, &mut plain, if i == 22 { &changed } else { &flat }, i);
+            let state = trial.still.as_ref().unwrap();
+            if i == 15 {
+                assert!(state.coded < state.shown);
+            } else if i == 22 {
+                assert_eq!(state.coded, state.shown, "catch-up must actually rebuild the prefix");
+            }
+        }
+    }
+
+    #[test]
+    fn copy_on_write_breaks_the_binding_even_for_a_single_low_chroma_bit() {
+        let mut trial = movie(CodecProfile::Main10, 10, 6);
+        let mut plain = movie(CodecProfile::Main10, 10, 6);
+        trial.still = Some(Still::new(&trial.enc, None).unwrap());
+        let mut planes = Arc::new(Planes { y: vec![512; 256], u: vec![512; 64], v: vec![512; 64] });
+        for i in 0..4 {
+            compare(&mut trial, &mut plain, &Arc::new(Pixels::Hevc10(Arc::clone(&planes))), i);
+        }
+        let before = trial.still.as_ref().unwrap().coded;
+        assert!(before < 4);
+        Arc::make_mut(&mut planes).v[63] ^= 1;
+        compare(&mut trial, &mut plain, &Arc::new(Pixels::Hevc10(planes)), 4);
+        assert!(trial.still.as_ref().unwrap().coded > before);
+    }
+
+    #[test]
+    fn padded_or_rate_controlled_pictures_and_denied_memory_cannot_seed_a_replay() {
+        let mut cfg = EncoderConfig::new(18, 16, 25, 1);
+        cfg.keyint = 10;
+        assert!(Still::new(&Encoder::new(cfg.clone()).unwrap(), None).is_none());
+        cfg.width = 16;
+        cfg.rate = RateControl::Bitrate { kbps: 100 };
+        assert!(Still::new(&Encoder::new(cfg).unwrap(), None).is_none());
+
+        let mut trial = movie(CodecProfile::Main, 10, 6);
+        trial.still = Some(Still::new(&trial.enc, Some(0)).unwrap());
+        let flat = input(CodecProfile::Main, 0);
+        for i in 0..6 {
+            trial.encode_shared(&flat, i, None).unwrap();
+        }
+        let state = trial.still.as_ref().unwrap();
+        assert_eq!(state.coded, state.shown);
+        assert!(state.stable.is_none());
+    }
+}
