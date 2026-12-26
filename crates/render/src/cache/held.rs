@@ -75,7 +75,12 @@ impl Renderer<'_> {
         }
         let ctx = self.ctx(comp, self.project.comp(comp)?, t);
         let mut h = KeyHasher::start();
-        Walk::new(self).comp(&mut h, &ctx, self.comp_motion_blur(&ctx), 0)?;
+        // Only a compositor that can actually use the accelerator distinguishes
+        // resident effects from uploads. An idle device would hash the current and
+        // preceding layer buffers again and split the first frame of a CPU hold.
+        // Keep the separate across-edit and damage walks unchanged.
+        let renderer = self.with_accel(self.active_accel());
+        Walk::new(&renderer).comp(&mut h, &ctx, self.comp_motion_blur(&ctx), 0)?;
         Some(h.key())
     }
 }

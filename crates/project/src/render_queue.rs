@@ -1661,7 +1661,7 @@ pub enum GroupMissStage {
     ProofBudget,
 }
 
-/// In-memory H.264 or HEVC group or ProRes picture replay. Only successful mux submissions count.
+/// In-memory H.264, HEVC, AV1 group or ProRes picture replay. Only successful mux submissions count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PacketReplay {
     pub planned_frames: u64,

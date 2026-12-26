@@ -83,6 +83,29 @@ can coexist with a fallback, serial work and lost reuse. Compare pressure
 and unconstrained runs separately. A tenfold wall win from avoiding reclaim
 alone would require at least 90% of baseline time to be avoidable reclaim.
 
+## Animated content inside a frame
+
+Moving a layer and changing the shape or text inside it have different
+memory costs. For changing content, the compositor needs the union of the
+sample windows before accumulating pixels. It can hold evaluated paths or
+glyphs until then and paint one sample at a time. The samples retain their
+original order, including blank times in the denominator. A changing raster
+scale or an excessive union still selects the center-time source.
+
+This policy applies independently of the process governor. A raster below
+64 KiB stays in pixels. Larger samples defer painting only if the geometry
+estimate is less than a quarter of their pixel bytes. Text documents with
+style runs or variable font axes stay eager. A mixed shutter can retain
+several eager pictures alongside the current deferred sample. Geometry,
+paint scratch and the union still need memory, and the process receipt
+does not measure them.
+
+For example, sixteen 3840 × 2160 float RGBA sources occupy about 2 GiB.
+One such source needs about 127 MiB. With an equally sized accumulator,
+changing seventeen live images to two would reduce those pixel bytes by
+8.5×. This arithmetic assumes every sample qualifies. It predicts neither
+total process memory nor export speed. Transform-only motion skips this path.
+
 ## Limits and later rejection criteria
 
 Receipts describe reservations. They cannot prove an RSS bound. Packet
