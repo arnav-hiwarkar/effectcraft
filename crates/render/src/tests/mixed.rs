@@ -18,6 +18,7 @@ fn same_as_whole_pictures(p: &Project, comp: ItemId, t: Tick, what: &str) {
     let whole = Renderer { profile: Some(&times), ..Renderer::new(p, &NoFootage, RenderOpts::default()) };
     let (got, want) = (rows.comp_frame(comp, t), whole.comp_frame(comp, t));
     assert!(want.data.iter().any(|p| *p != want.data[0]), "{what}: nothing to see");
+    assert!(got.data.iter().flatten().all(|v| v.is_finite()), "{what}: nonfinite pixel after quantization");
     let bits = |p: &[f32; 4]| p.map(f32::to_bits);
     let differ = got.data.iter().zip(&want.data).position(|(a, b)| bits(a) != bits(b));
     assert_eq!(differ.map(|i| (i % 200, i / 200, got.data[i], want.data[i])), None, "{what}");
@@ -70,11 +71,13 @@ fn opacity_above_all_of_it() {
 #[test]
 fn mattes_with_pixels_that_are_no_numbers() {
     let t = FrameRate::FPS_30.tick_of(2);
-    let (p, cid) = matted(BitDepth::Bpc8, |_, comp, _, m| {
-        set(m, "transform/opacity", Value::Scalar(1e100));
-        moving(comp, m);
-    });
-    same_as_whole_pictures(&p, cid, t, "endless opacity");
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16] {
+        let (p, cid) = matted(depth, |_, comp, _, m| {
+            set(m, "transform/opacity", Value::Scalar(1e100));
+            moving(comp, m);
+        });
+        same_as_whole_pictures(&p, cid, t, &format!("{depth:?}, endless opacity"));
+    }
     for (opacity, what) in [(40.0, "a style"), (1e100, "a style of endless opacity")] {
         let (p, cid) = matted(BitDepth::Bpc8, |p, comp, l, m| {
             l.track_matte = Some(TrackMatte { layer: m.id, kind: MatteKind::Luma });

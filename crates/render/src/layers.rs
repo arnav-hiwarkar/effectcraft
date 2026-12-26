@@ -540,26 +540,25 @@ impl<'a> Renderer<'a> {
     }
 
     /// Canvas pixels that compositing `buf` for `layer` can change: the transformed buffer's
-    /// bounds plus the resampling footprint. Stencil/silhouette modes, motion blur and
-    /// perspective fall back to the whole canvas.
+    /// bounds plus the resampling footprint. A nonfinite matte can change even transparent
+    /// pixels outside those bounds (see `matte_bounds_safe`). When drawing whole pictures,
+    /// re-quantise the whole canvas in that case. Mixed rows quantise as they blend.
     ///
     /// A quantised buffer placed pixel-exactly (integer translation, Normal, 100%) over a blank
     /// canvas leaves exactly its own (quantised) pixels: nothing to re-quantise.
     fn footprint(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, opacity: f32, blank: bool) -> Region {
-        if layer.blend_mode.is_stencil() || self.mb_samples(ctx, layer, buf) > 1 {
+        if layer.blend_mode.is_stencil() || self.has_matte(ctx, layer) || self.mb_samples(ctx, layer, buf) > 1 {
             return Region::Full;
         }
         let m = self.buf_matrix(ctx, layer, buf);
         if !m.is_affine() {
             return Region::Full;
         }
-        let matte = layer.track_matte.is_some_and(|tm| tm.layer != layer.id && ctx.comp.layer(tm.layer).is_some());
         let k = &m.0;
         let integral = |v: f64| v == v.round();
         if blank
             && layer.blend_mode == BlendMode::Normal
             && opacity == 1.0
-            && !matte
             && !layer.preserve_transparency
             && self.pipe.to_blend().is_none()
             && k[0][0] == 1.0
