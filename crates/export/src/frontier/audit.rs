@@ -55,14 +55,26 @@ impl Observation {
         }
         for (row, original) in source.chunks_exact(width).enumerate() {
             let actual = row.checked_mul(stride).and_then(|offset| decoded.get(offset..)?.get(..width)).ok_or_else(|| reject("short decoded preview plane"))?;
-            for (&a, &b) in original.iter().zip(actual) {
-                let error = a.abs_diff(b);
-                if error > limit {
+            // Equality covers every visible code, including a partial final
+            // span. Neither a held source nor an earlier decode proves a hit.
+            for (left, right) in original.chunks(256).zip(actual.chunks(256)) {
+                if left == right {
+                    continue;
+                }
+                // At most 256 * 255² fits in u32. Keep the two reductions
+                // local so the compiler can vectorize the dense case.
+                let mut peak = 0;
+                let mut loss = 0_u32;
+                for (&a, &b) in left.iter().zip(right) {
+                    let error = a.abs_diff(b);
+                    peak = peak.max(error);
+                    loss += u32::from(error).pow(2);
+                }
+                if peak > limit {
                     return Err(reject("preview exceeds the shot's peak sample error"));
                 }
-                self.peak_error = self.peak_error.max(error);
-                // At most 256 MiB of reference samples in the entire request.
-                self.loss += u64::from(error).pow(2);
+                self.peak_error = self.peak_error.max(peak);
+                self.loss += u64::from(loss);
             }
         }
         Ok(())
@@ -229,6 +241,31 @@ mod tests {
         chroma[4] += 1;
         assert!(sample.plane(&reference, &chroma, 2, 3, 0).is_err());
         assert!(sample.plane(&reference, &chroma[..4], 2, 3, 1).is_err());
+    }
+
+    #[test]
+    fn sparse_and_dense_audit_match_scalar_across_span_edges_and_padding() {
+        for width in [255, 256, 257, 513, 1920] {
+            let stride = width + 7;
+            let source: Vec<_> = (0..width * 3).map(|i| (i * 29) as u8).collect();
+            let mut decoded = vec![255; 2 * stride + width];
+            for (row, original) in source.chunks_exact(width).enumerate() {
+                decoded[row * stride..row * stride + width].copy_from_slice(original);
+            }
+            let last = decoded.len() - 1;
+            decoded[last] ^= 1;
+            let mut sparse = Observation::default();
+            assert!(sparse.plane(&source, &decoded, width, stride, 0).is_err());
+            sparse.plane(&source, &decoded, width, stride, 1).unwrap();
+            assert_eq!((sparse.loss, sparse.peak_error), (1, 1));
+
+            decoded.fill(0);
+            let mut dense = sparse;
+            dense.plane(&source, &decoded, width, stride, 255).unwrap();
+            assert_eq!(dense.loss, sparse.loss + source.iter().map(|&v| u64::from(v).pow(2)).sum::<u64>());
+            assert_eq!(dense.peak_error, *source.iter().max().unwrap());
+            assert!(dense.plane(&source, &decoded[..last], width, stride, 255).is_err());
+        }
     }
 
     #[test]
