@@ -172,6 +172,12 @@ impl VideoEncoder for Hevc<'_> {
     fn input(&self, depth: BitDepth) -> Input {
         if self.bits == 10 && depth != BitDepth::Bpc8 { Input::Main10 { share_with_gop: self.gop.is_some() } } else { Input::Yuv420(planes_of(self.bits)) }
     }
+    fn single_gop(&mut self, keyint: u64) {
+        // The cache interval comes from the effective encoder configuration.
+        if self.gop.as_ref().is_some_and(|cache| cache.interval == keyint) {
+            self.gop = None;
+        }
+    }
     fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {
         let frame;
         let picture = match pixels {

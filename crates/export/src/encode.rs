@@ -233,11 +233,29 @@ impl crate::pipeline::Picture for Pixels {
 pub(crate) trait VideoEncoder: Send {
     fn sample_entry(&self) -> SampleEntry;
     fn input(&self, depth: BitDepth) -> Input;
+    /// This encoder will see at most one complete group on the scheduled grid.
+    fn single_gop(&mut self, _keyint: u64) {}
     fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>>;
     fn flush(&mut self) -> Result<Vec<Packet>>;
     /// Edit-list media start (B-frame delay) in the track timescale.
     fn media_start(&self) -> Option<i64> {
         None
+    }
+}
+
+/// Gops::batch assigns full groups j, j+n, ... to lane j. A partial tail
+/// cannot consume the HEVC cache. Leave the absolute end of eligible runs alone.
+fn trim_gop_caches(format: OutputFormat, encoders: &mut [Box<dyn VideoEncoder + '_>], frames: std::ops::Range<u64>, keyint: u32) {
+    let interval = u64::from(keyint);
+    if format != OutputFormat::Hevc || interval == 0 || frames.is_empty() || !frames.start.is_multiple_of(interval) {
+        return;
+    }
+    let full = (frames.end - frames.start) / interval;
+    let lanes = encoders.len() as u64;
+    for (j, encoder) in encoders.iter_mut().enumerate() {
+        if j as u64 + lanes >= full {
+            encoder.single_gop(interval);
+        }
     }
 }
 
@@ -931,7 +949,11 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         Some(_) => {}
         None => reuse = None,
     }
+    // Choose Main10 plane sharing before trimming. This input serves every
+    // lane, including later fresh runs with different cache opportunities.
     let input = gops.first().input(job.project.settings.bit_depth);
+    let run_end = first_run.unwrap_or(0);
+    trim_gop_caches(fmt, gops.encoders(), 0..run_end, keyint);
     let packed = gops.parallel() && job.gpu_gop_planes();
     let render = |ks| job.gop_frames(comp, ks, (channels, w, h), input, packed);
     let held = crate::pipeline::Held::new();
@@ -950,7 +972,6 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     // Encode the first batch before creating tracks: encoders finalise their config on frame 1.
     let mut repeats = Repeats::new(fmt, job.project.settings.bit_depth, job.options.strict_footage, rayon::current_num_threads());
     // Single-stream encoders overlap each batch with the next render.
-    let run_end = first_run.unwrap_or(0);
     let first_end = window.movie_end(0, run_end);
     let cq = |enc: &mut Box<dyn VideoEncoder + '_>, px: &Pixels, k| encode_gop_frame(enc.as_mut(), px, k);
     let (mut pending, mut ready, seed) = if first_run.is_none() {
@@ -1083,6 +1104,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         }
         if part.fresh && brand == Brand::Mp4 {
             gops = new_gops(part.start..part.end)?;
+            trim_gop_caches(fmt, gops.encoders(), part.start..part.end, keyint);
         }
         let run_end = part.end;
         let end = window.movie_end(i, run_end);
