@@ -10,6 +10,8 @@ use crate::keying::spec;
 use crate::util::dims_xy;
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
+mod glow_runs;
+
 /// AE's Blurriness is roughly a radius; our Gaussian uses sigma = blurriness / 2.
 fn blur_sigma(blurriness: f64) -> f64 {
     blurriness.max(0.0) * 0.5
@@ -276,7 +278,7 @@ fn glow(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let cb = ctx.params.color("colorB");
     let (kx, ky) = dims_xy(ctx.params.e("glowDimensions"));
     if !ctx.adjustment {
-        b.pad((radius * 1.5).ceil() as u32 + 2);
+        b.pad(((radius * 1.5).ceil() as u32).saturating_add(2));
     }
     // Bright pass.
     let mut bright = b.img.clone();
@@ -309,9 +311,8 @@ fn glow(ctx: &EffectCtx, mut b: Buf) -> Buf {
         }
     });
     let s = glow_sigma(radius);
-    let blurred = gaussian_blur(&bright, s * kx, s * ky, false);
     let mode = ctx.params.e("operation");
-    b.img.data.par_iter_mut().zip(blurred.data.par_iter()).for_each(|(o, g)| {
+    glow_runs::composite(&mut b.img, &bright, s * kx, s * ky, |o, g| {
         // Intensity scales the glow's colour; with the colour channels its coverage stays.
         let g = [g[0] * intensity, g[1] * intensity, g[2] * intensity, if alpha_based { g[3] * intensity } else { g[3] }];
         match mode {
