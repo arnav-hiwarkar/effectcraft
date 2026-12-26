@@ -1,0 +1,245 @@
+//! Disposable, job-local advice. No reference picture or codec state lives here.
+
+use effectcraft_project::render_queue::{FieldRender, RenderSettings};
+use effectcraft_project::{AutoOrient, Comp, FrameBlend, GroupKind, ItemKind, Layer, LayerSource, Property, Renderer, Value};
+
+use super::{Cx, Packet, Pixels, PxRect, Result, VideoEncoder};
+
+/// A sparse plane with at most one region. Outside the region there is no prediction.
+/// The evidence for the spatial probe is independent of the timeline model.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Priors {
+    pub index: u64,
+    pub size: (u32, u32),
+    pub source: Option<SolidPrior>,
+    pub repeated_rows: Option<Confidence>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Confidence {
+    Sampled,
+    Analytic,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SolidPrior {
+    pub layer: effectcraft_project::LayerId,
+    pub region: Option<PxRect>,
+    /// Relative to the preceding display sample, never to an inferred codec reference.
+    pub transition: Option<Transition>,
+    /// Suggested bias within the visible graphic only.
+    pub qp_delta: Option<i8>,
+    pub confidence: Confidence,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Transition {
+    PossibleCut,
+    Still,
+    /// Current to previous displacement, in quarter pixels.
+    Motion { dx: i16, dy: i16 },
+}
+
+impl Transition {
+    fn between(previous: [f64; 2], current: [f64; 2]) -> Option<Self> {
+        if previous == current {
+            return Some(Self::Still);
+        }
+        let component = |delta: f64| (delta.abs() <= 64.0).then(|| (delta * 4.0).round() as i16);
+        let dx = component(previous[0] - current[0])?;
+        let dy = component(previous[1] - current[1])?;
+        // Rounding sub-quarter motion to zero does not establish a hold.
+        (dx != 0 || dy != 0).then_some(Self::Motion { dx, dy })
+    }
+}
+
+struct Translation<'a> {
+    comp: &'a Comp,
+    settings: &'a RenderSettings,
+    layer: &'a Layer,
+    position: &'a Property,
+    anchor: [f64; 2],
+    extent: (u32, u32),
+}
+
+impl<'a> Translation<'a> {
+    fn new(job: &'a Cx<'_>, comp: &'a Comp, size: (u32, u32)) -> Option<Self> {
+        if !std::ptr::eq(job.comp()?, comp)
+            || comp.layers.len() != 1
+            || comp.renderer != Renderer::Classic3D
+            || comp.essential.is_some()
+            || comp.pixel_aspect != 1.0
+            || size != (comp.width, comp.height)
+            || job.settings.effective_scale(comp) != 1.0
+            || job.settings.field_render != FieldRender::Off
+            || job.output.resize.enabled
+            || job.output.crop.enabled
+            || job.project.item(job.job.comp)?.proxy.is_some()
+        {
+            return None;
+        }
+        let layer = comp.layers.first()?;
+        let LayerSource::Solid { item } = layer.source else { return None };
+        let item = job.project.item(item)?;
+        let ItemKind::Solid(solid) = &item.kind else { return None };
+        let sw = &layer.switches;
+        if item.proxy.is_some()
+            || solid.pixel_aspect != 1.0
+            || solid.width == 0
+            || solid.height == 0
+            || !solid.color.iter().all(|c| (0.0..=1.0).contains(c))
+            || !layer.stretch.is_finite()
+            || layer.stretch == 0.0
+            || !sw.video
+            || sw.guide
+            || sw.adjustment
+            || sw.collapse
+            || sw.motion_blur
+            || sw.frame_blend != FrameBlend::Off
+            || layer.is_3d()
+            || layer.parent.is_some()
+            || layer.track_matte.is_some()
+            || layer.auto_orient != AutoOrient::Off
+            || layer.blend_mode != Default::default()
+            || layer.preserve_transparency
+            || layer.environment
+            || layer.environment_background
+        {
+            return None;
+        }
+        let (position, anchor) = Self::plain_transform(layer)?;
+        Some(Self { comp, settings: job.settings, layer, position, anchor, extent: (solid.width, solid.height) })
+    }
+
+    fn plain_transform(layer: &Layer) -> Option<(&Property, [f64; 2])> {
+        if !matches!(layer.props.kind, GroupKind::Plain) || layer.props.children.len() > 4 {
+            return None;
+        }
+        let tr = layer.transform()?;
+        if tr.children.len() != 8 {
+            return None;
+        }
+        for node in &layer.props.children {
+            let group = node.as_group()?;
+            if !matches!(group.kind, GroupKind::Plain) {
+                return None;
+            }
+            match group.match_id.as_str() {
+                "transform" if std::ptr::eq(group, tr) => {}
+                "masks" | "effects" if group.children.is_empty() => {}
+                "materialOptions" => {
+                    if group.children.len() > 9 || !group.children.iter().all(|n| n.as_prop().is_some_and(|p| p.expr.is_none() && p.keys.is_empty())) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        // Require the standard eight properties. No separated axes or alternate transforms.
+        let fixed = |name: &str| tr.get(name).filter(|p| p.expr.is_none() && p.keys.is_empty()).map(|p| &p.value);
+        let &Value::Vec3([ax, ay, _]) = fixed("anchor")? else { return None };
+        let position = tr.get("position")?;
+        if !ax.is_finite()
+            || !ay.is_finite()
+            || position.expr.is_some()
+            || position.keys.len() > 4096
+            || !matches!(position.value, Value::Vec3(_))
+            || !position.keys.iter().all(|k| !k.muted && matches!(k.value, Value::Vec3(_)))
+            || fixed("scale")? != &Value::Vec3([100.0; 3])
+            || fixed("orientation")? != &Value::Vec3([0.0; 3])
+            || fixed("opacity")? != &Value::Scalar(100.0)
+            || ["rotation", "rotationX", "rotationY"].iter().any(|id| fixed(id) != Some(&Value::Scalar(0.0)))
+        {
+            return None;
+        }
+        Some((position, [ax, ay]))
+    }
+
+    fn sample(&self, index: u64) -> Option<(bool, [f64; 2])> {
+        let t = self.settings.frame_time(self.comp, index);
+        let Value::Vec3([x, y, _]) = self.position.value_at(self.layer.layer_time(t)) else { return None };
+        (x.is_finite() && y.is_finite()).then(|| (self.layer.is_active_at(t), [x, y]))
+    }
+
+    fn prior(&self, index: u64) -> Option<SolidPrior> {
+        let (active, position) = self.sample(index)?;
+        let region = if active {
+            let x = position[0] - self.anchor[0];
+            let y = position[1] - self.anchor[1];
+            let mut r = PxRect::covering(x, y, x + f64::from(self.extent.0), y + f64::from(self.extent.1), 0.0)?;
+            r.x1 = r.x1.min(self.comp.width);
+            r.y1 = r.y1.min(self.comp.height);
+            (r.x0 < r.x1 && r.y0 < r.y1).then_some(r)
+        } else {
+            None
+        };
+        let transition = index.checked_sub(1).and_then(|i| self.sample(i)).and_then(|(was_active, previous)| {
+            if was_active != active {
+                Some(Transition::PossibleCut)
+            } else if region.is_some() {
+                Transition::between(previous, position)
+            } else {
+                None
+            }
+        });
+        Some(SolidPrior { layer: self.layer.id, region, transition, qp_delta: region.map(|_| -1), confidence: Confidence::Analytic })
+    }
+}
+
+pub(super) struct Producer<'a> {
+    size: (u32, u32),
+    translation: Option<Translation<'a>>,
+}
+
+impl<'a> Producer<'a> {
+    pub fn new(job: &'a Cx<'_>, comp: &'a Comp, size: (u32, u32)) -> Option<Self> {
+        if cfg!(target_arch = "wasm32") || !std::env::var("EFFECTCRAFT_ENCODER_PRIORS").is_ok_and(|v| v == "1") {
+            return None;
+        }
+        Some(Self { size, translation: Translation::new(job, comp, size) })
+    }
+
+    fn for_frame(&self, pixels: &Pixels, index: u64) -> Option<Priors> {
+        let source = self.translation.as_ref().and_then(|model| model.prior(index));
+        let repeated_rows = match pixels {
+            Pixels::Rgba(bytes) if probe(bytes, self.size) => Some(Confidence::Sampled),
+            _ => None,
+        };
+        let hints = Priors { index, size: self.size, source, repeated_rows };
+        if let Some(s) = hints.source {
+            log::trace!(target: "effectcraft_export", "prior index={index} layer={:?} region={:?} transition={:?} qp_delta={:?} confidence={:?}",
+                s.layer, s.region, s.transition, s.qp_delta, s.confidence);
+        }
+        (source.is_some() || repeated_rows.is_some()).then_some(hints)
+    }
+}
+
+pub(super) fn submit(producer: Option<&Producer<'_>>, encoder: &mut dyn VideoEncoder, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {
+    let Some(producer) = producer else { return encoder.encode(pixels, index) };
+    let hints = producer.for_frame(pixels, index);
+    encoder.encode_with_priors(pixels, index, hints.as_ref())
+}
+
+fn stride(bytes: &[u8], (w, h): (u32, u32)) -> Option<usize> {
+    let row = (w as usize).checked_mul(4)?;
+    (row != 0 && h > 1 && row.checked_mul(h as usize)? == bytes.len()).then_some(row)
+}
+
+fn probe(bytes: &[u8], size: (u32, u32)) -> bool {
+    let Some(row) = stride(bytes, size) else { return false };
+    let n = row.min(64);
+    let first = &bytes[..n];
+    first == &bytes[row..row + n] || first == &bytes[bytes.len() - row..][..n]
+}
+
+/// Keep the last row of the matching prefix as the representative and the
+/// entire middle. Only rows byte-identical to that representative are omitted.
+pub(super) fn conversion_rows(bytes: &[u8], size: (u32, u32)) -> Option<std::ops::Range<usize>> {
+    let row = stride(bytes, size)?;
+    let first = &bytes[..row];
+    let rest = bytes[row..].chunks_exact(row);
+    let start = rest.clone().take_while(|r| *r == first).count();
+    let height = size.1 as usize;
+    let bottom = rest.rev().take(height - start - 1).take_while(|r| *r == first).count();
+    (start > 0 || bottom > 0).then_some(start..height - bottom)
+}
