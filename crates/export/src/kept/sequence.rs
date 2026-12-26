@@ -32,12 +32,14 @@ impl RepeatFile {
         let previous = self.0.take();
         let key = address(earlier, *frames.first()?)?;
         let cx = stream.cx;
+        let plan = stream.keys.get()?;
         if stream.grid != Grid::Each
             || !cx.output.format.is_sequence()
             || cx.sink.is_some()
             || !cx.sound()
             || !stream.kept.replay_valid_revision()
-            || stream.keys.get()?.on != cx.choice()?.renderer
+            || !plan.frames.stable_inputs()
+            || plan.on != cx.choice()?.renderer
             || frames.iter().skip(1).any(|&k| address(earlier, k) != Some(key))
         {
             return None;

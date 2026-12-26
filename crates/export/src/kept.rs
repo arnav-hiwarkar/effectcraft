@@ -795,7 +795,7 @@ impl<'c, 'a> Stream<'c, 'a> {
         let on = |on: JobRenderer| {
             let keys = FrameKeys::new(&self.cx.renderer_on(on), self.cx.job.comp);
             let fixed = merkle::Fixed::new(self, on);
-            let mut actions = fixed.and_then(|f| f.memo(self));
+            let mut actions = fixed.and_then(|f| f.memo(self, &keys));
             let frames: Vec<Option<u128>> = (0..self.total).into_par_iter().map(|k| self.frame_key(&keys, on, k)).collect();
             let candidates = match fixed {
                 Some(f) => f.cut(&frames, &have, actions.as_mut()),
@@ -915,6 +915,14 @@ impl<'c, 'a> Stream<'c, 'a> {
     pub fn schedule(&self, pieces: impl Iterator<Item = Option<Piece>>) -> Vec<Option<Read>> {
         let reads = pieces.map(|piece| {
             let Piece::Kept { start, end, key } = piece? else { return None };
+            if self.grid == Grid::Each {
+                let plan = self.keys.get()?;
+                // A file parameter may change after planning, including one
+                // observed by the key walk but absent from the rendered log.
+                if self.cx.choice()?.renderer != plan.on || (!plan.frames.stable_inputs() && self.piece_key(start..end, &plan.frames, plan.on)? != key) {
+                    return None;
+                }
+            }
             let bytes = self.kept.cache.encoded_bytes(key).filter(|&n| n <= MAX_FILE)?;
             let packets = usize::try_from(end.checked_sub(start)?).ok()?.checked_mul(self.per_frame)?;
             Some(Read { key, bytes, packets })

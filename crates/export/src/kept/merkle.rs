@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use crate::lattice::{NodeId, Unit};
 
-use super::{DiskCache, Grid, Hash128, JobRenderer, MAX_FRAMES, Piece, ReadFiles, Stream};
+use super::{DiskCache, FrameKeys, Grid, Hash128, JobRenderer, MAX_FRAMES, Piece, ReadFiles, Stream};
 
 /// At most 2 MiB of optional addresses per candidate on 64-bit targets.
 const MAX_ACTIONS: u64 = 1 << 16;
@@ -61,16 +61,9 @@ impl Fixed {
         Some(NodeId::ordered(Unit::Gop, leaves)?.action(self.domain))
     }
 
-    pub(super) fn memo(self, stream: &Stream) -> Option<Memo> {
+    pub(super) fn memo(self, stream: &Stream, frames: &FrameKeys) -> Option<Memo> {
         let groups = self.total.div_ceil(self.interval);
-        if groups > MAX_ACTIONS {
-            return None;
-        }
-        // The renderer reads LUT stamps while computing frame keys, even
-        // for dependencies that might leave no trace in a render's log.
-        // Cover nested comps too, without duplicating the effect registry.
-        let effects = |layer: &effectcraft_project::Layer| layer.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled));
-        if stream.cx.project.comps().any(|(_, comp)| comp.layers.iter().any(effects)) {
+        if groups > MAX_ACTIONS || !frames.stable_inputs() {
             return None;
         }
         Some(Memo { fixed: self, generation: stream.kept.cache.drop_generation(), keys: vec![None; groups as usize] })
