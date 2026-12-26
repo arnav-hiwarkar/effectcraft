@@ -412,6 +412,9 @@ async fn export_with_setup(
     }
     // A job of a Render Queue run leaves the pooled working textures warm for the next one.
     let render = RenderEnd(job.accel.filter(|_| job.options.caches.is_none()));
+    if let Some(a) = job.accel {
+        a.render_begin();
+    }
     // (dropped before `render`: an export that panics leaves none of the files it opened)
     let mut outputs = RemoveOutputs(Some(&cx));
     let mut r = export_with(&cx, progress, t0, companions).await;
@@ -613,8 +616,10 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     let matte = if cycle.is_none() { sequence_matte::Matte::new(cx, (w, h), st.total, png) } else { None };
     let mut reuse = if cycle.is_none() { reuse::Reuse::<Vec<u8>>::new(cx, w, h, st.total, window.frames) } else { None };
     let mut held: Option<reuse::HeldFile> = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut replay = kept::RepeatFile::default();
     let mut previous_single = None;
-    let pictures = pipeline::Held::new();
+    let mut pictures = pipeline::Held::new();
     let mut bytes = 0u64;
     let mut i = 0;
     while i < st.total {
@@ -636,20 +641,31 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         let limit = cycle.as_ref().map_or(st.total, png_cycle::Cycle::end);
         let end = (i + cx.choice().and_then(|_| cx.cpu_cap()).map_or(window.frames, |cap| window.frames.min(cap.max(1) as u64))).min(limit);
         let mut ks: Vec<u64> = (i..end).filter(|k| !(cx.settings.skip_existing && cx.frame_exists(&sequence_path(cx.path, f0 + *k as i64)))).collect();
-        if let Some(stream) = stream.as_ref().filter(|_| !earlier.is_empty()) {
-            // Files an earlier export kept are written as they are.
+        // Let the in-memory hold and period paths finish their own runs.
+        let recent = stream
+            .as_ref()
+            .filter(|s| cycle.is_none() && held.is_none() && s.can_repeat_files())
+            .map(|s| cx.timed(pipeline::Stage::Render, || s.recent_files(&ks, &earlier)))
+            .unwrap_or_default();
+        if let Some(stream) = stream.as_ref().filter(|_| !earlier.is_empty() || !recent.is_empty()) {
             let taken: Vec<Option<Result<u64>>> = cx.timed(pipeline::Stage::Render, || {
+                let write = |k: u64, data: &[u8]| {
+                    let place = cx.place(&sequence_path(cx.path, f0 + k as i64), data.len() as u64);
+                    Some(cx.write_frame(&place, data))
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(data) = replay.batch(stream, &ks, &earlier) {
+                    return ks.par_iter().map(|&k| write(k, data)).collect();
+                }
                 let mut pending = ks.as_slice();
                 let mut results = Vec::with_capacity(ks.len());
                 while !pending.is_empty() {
-                    let batch = stream.schedule(pending.iter().map(|k| earlier.get(k).copied()));
+                    let batch = stream.schedule(pending.iter().map(|k| earlier.get(k).or_else(|| recent.get(k)).copied()));
                     let (frames, rest) = pending.split_at(batch.len());
                     pending = rest;
                     let writes = frames.par_iter().zip(batch.into_par_iter()).map(|(k, read)| {
-                        let unit = stream.read(read?)?;
-                        let data = &unit.packets.first()?.data;
-                        let place = cx.place(&sequence_path(cx.path, f0 + *k as i64), data.len() as u64);
-                        Some(cx.write_frame(&place, data))
+                        let unit = stream.read_file(read?, recent.contains_key(k))?;
+                        write(*k, &unit.packets.first()?.data)
                     });
                     results.extend(writes.collect::<Vec<_>>());
                 }
@@ -660,7 +676,11 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                 match taken {
                     Some(written) => {
                         bytes += written?;
-                        stream.reused(1);
+                        if recent.contains_key(k) {
+                            cx.sequence_repeats.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        } else {
+                            stream.reused(1);
+                        }
                     }
                     None => rest.push(*k),
                 }
@@ -672,8 +692,19 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         // job into memory writes as it encodes, each file on its own budget.)
         let streamed = cx.sink.is_some() && cx.options.strict_footage;
         let runs = if streamed { ks.iter().map(|k| (None, vec![*k])).collect() } else { cx.timed(pipeline::Stage::Render, || cx.runs(comp, &ks)) };
+        // A cache hit between two equal poses can make them neighbours
+        // in runs. Keep neither encoded bytes nor pixels across a callback
+        // without a self-contained final draw. Inspect before put_file
+        // consumes the log. File-backed hits have their own validated path.
+        let carry = std::sync::atomic::AtomicBool::new(stream.is_none());
         let write_all = |run: &[u64], data: &[u8]| -> Result<u64> {
             if let Some(stream) = &stream {
+                if run.last().is_some_and(|k| k.checked_add(1) == Some(end))
+                    && let Some(&first) = run.first()
+                    && cx.kept.get().is_some_and(|kept| kept.self_contained(first))
+                {
+                    carry.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 if let Some(store) = &cycle {
                     store.note_reads(cx, run);
                 }
@@ -824,7 +855,12 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
             })
             .await
         };
-        held = kept.into_inner().or_else(|| going_on.filter(|_| runs.is_empty()));
+        held = if carry.into_inner() {
+            kept.into_inner().or_else(|| going_on.filter(|_| runs.is_empty()))
+        } else {
+            pictures = pipeline::Held::new();
+            None
+        };
         for r in written {
             bytes += r?;
         }

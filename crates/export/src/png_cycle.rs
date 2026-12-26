@@ -142,7 +142,7 @@ impl Cycle {
                 }
                 cx.write_frame(&cx.place(&path, frame.data.len() as u64), frame.data)
             })?;
-            cx.wrote_replay();
+            cx.wrote_replay(1);
             st.advance(1)?;
         }
         Ok(Some(bytes))

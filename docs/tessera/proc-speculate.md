@@ -1,4 +1,4 @@
-# Idle preparation of a closed group
+# Idle preparation of closed video groups
 
 ## Hypothesis and source finding
 
@@ -10,7 +10,7 @@ The movie writer in `encode.rs` already takes complete groups from
 `kept::Runs`. The fixed action in `kept/merkle.rs` binds the initial encoder
 description, output settings, renderer and ordered picture keys, including
 both fields. A key frame alone cannot reset bitrate debt. Use the same action
-for one aligned software HEVC or AV1 quality group, including a final tail.
+for each aligned software HEVC or AV1 quality group, including a final tail.
 The host selects the group, supplies a live edit generation and explicitly
 grants idle time and power. Keep ordinary export available on every miss.
 
@@ -30,6 +30,46 @@ with a frame and geometry cap. Background codec calls can still delay the
 foreground. The renderer's working set is content dependent. Count abandoned
 work separately, including cancelled attempts, and do not infer energy from
 elapsed time. The host must advance its generation for edits and reloads.
+
+## Bounded lookahead
+
+A native host can call `Speculator::prepare_ahead(job, start, groups, revision,
+allow_battery, sample)` on an idle worker and pass the same speculator to
+`export` on click. Ordinary exports do not initiate idle work. Both preparation
+methods replace the previous prediction. A true return means that at least
+one group is ready. The next group may have been refused or interrupted.
+
+| Limit | `prepare` | `prepare_ahead` |
+|---|---|---|
+| Aligned groups visited | One | Up to 16, one at a time |
+| Output pixels across all visits | 8 × 2²⁰ | 128 × 2²⁰ |
+| Output pixels per picture | 8 × 2²⁰ | 8 × 2²⁰ |
+| Frames per group | Up to 64 | Up to 64 |
+
+For example, 50 HD pictures at 1920 × 1080 need 103,680,000 pixel visits.
+One such group fits the lookahead budget. Two exceed it. Never truncate
+a group to fit. Use one-frame render batches for any group larger than
+the original work allowance. The encoder can still overlap the next
+picture, and codec scratch, caches and effects have independent costs.
+
+Keep one 64 MiB private spool for the prediction and reserve 16 MiB of
+write credits for each strict movie sink through drain. Require the host
+to report 512 MiB spare memory and 64 MiB spare disk at each admission.
+The 120-second lifetime starts before the first group. A revision change,
+stop or error discards the whole prediction. Loss of idle permission can
+leave earlier groups available. Only drained and verified actions enter
+the reader's candidate set, even if a cancelled writer queued another file.
+The first action must still match at handoff. A mismatch falls back to
+ordinary export. The movie planner independently checks each actual group.
+Audio is produced on the foreground path.
+
+A repeated action only needs one capture. `prepared` counts distinct
+prepared groups per prediction. `replayed_frames` counts every delivered
+occurrence. `wasted_frames` includes abandoned progress and groups never
+used by a successful export, including the unused tail of a partial hit.
+`wasted` includes time outside successful group captures, such as the
+cost of probing a duplicate. Measure click latency around the host call
+to include the first action check and spool teardown.
 
 ## Later rejection criteria
 

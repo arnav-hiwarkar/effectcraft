@@ -149,7 +149,8 @@ pub(crate) fn run_chain(e: &mut Enc, chain: &[FxStep], buf: &Buf, levels: Option
     }
     // Deferred readbacks (a browser worker): served by key once the bytes arrived.
     let deferred = e.g.deferred.clone();
-    let key = deferred.as_ref().map(|_| crate::deferred::chain_key(chain, buf, levels));
+    let original_input = matches!(mode, ChainMode::Prefix { original_input: true });
+    let key = deferred.as_ref().map(|_| crate::deferred::chain_key(chain, buf, levels, original_input));
     if let (Some(d), Some(k)) = (&deferred, key) {
         match d.lookup(k) {
             crate::deferred::Lookup::Ready(r) => return r.and_then(readback_buf).map(|out| (chain.len(), out)),
@@ -164,7 +165,7 @@ pub(crate) fn run_chain(e: &mut Enc, chain: &[FxStep], buf: &Buf, levels: Option
     let mut b = GBuf { img: e.g.upload_image(&buf.img)?, offset: buf.offset, scale: buf.scale };
     // Only retain the upload if a composite in this run will actually need it.
     // An upload after a CPU barrier may already include arbitrary effects.
-    let keep_original = matches!(mode, ChainMode::Prefix { original_input: true }) && chain.iter().any(|s| s.spec.id == "ec.channel.cccomposite");
+    let keep_original = original_input && chain.iter().any(|s| s.spec.id == "ec.channel.cccomposite");
     let original = keep_original.then(|| b.clone());
     let done = advance(e, chain, &mut b, levels, false, original.as_ref());
     if done < chain.len() && (matches!(mode, ChainMode::Atomic) || done == 0 || deferred.is_some()) {
