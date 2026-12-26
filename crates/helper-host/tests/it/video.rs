@@ -163,7 +163,7 @@ impl Fake {
                 self.slots = open.slots;
                 self.held = None;
                 self.unsent = None;
-                say(&VideoReply::EncodeOpened { job: open.job, codec_config: "AQID".into(), delay: 1 });
+                say(&VideoReply::EncodeOpened { job: open.job, codec_config: "AQID".into(), delay: 1, reorder: Some(0) });
             }
             VideoRequest::EncodeFrame { job, frame, slot, planes } => self.frame(job, frame, slot, planes.map(|p| p.offset)),
             VideoRequest::EncodeFlush { job, out } => self.flush(job, out),
@@ -225,7 +225,7 @@ fn command(exe: &Path, scenario: &str) -> Command {
 
 /// A helper in `scenario`, with the stop count reset first so that one check's crashes don't
 /// count against the next.
-fn start(exe: &Path, scenario: &str, frame_timeout_ms: u64) -> Result<VideoHelper, String> {
+fn start(exe: &Path, scenario: &str, frame_timeout_ms: u64) -> Result<VideoHelper<'static>, String> {
     blocklist::clear();
     VideoHelper::start_with(command(exe, scenario), options(frame_timeout_ms))
 }

@@ -53,6 +53,8 @@ pub enum Verdict {
         job: u64,
         codec_config: String,
         delay: u32,
+        /// How many frames early a packet's `dts` is.
+        reorder: u32,
     },
     /// `slot` is the one that may be reused now (`None` for the flush batch).
     Packets {
@@ -240,10 +242,13 @@ impl Job {
             (Phase::Opening, VideoReply::EncodeOpened { delay, .. }) if *delay > MAX_DELAY => {
                 Verdict::Break(format!("the video helper said its encoder holds back {delay} frames; at most {MAX_DELAY} are allowed"))
             }
-            (Phase::Opening, VideoReply::EncodeOpened { codec_config, delay, .. }) => {
+            (Phase::Opening, VideoReply::EncodeOpened { delay, reorder: Some(reorder), .. }) if reorder > delay => {
+                Verdict::Break(format!("the video helper said its encoder reorders {reorder} frames and holds back only {delay}"))
+            }
+            (Phase::Opening, VideoReply::EncodeOpened { codec_config, delay, reorder, .. }) => {
                 self.phase = Phase::Ready;
                 self.delay = *delay;
-                Verdict::Opened { job, codec_config: codec_config.clone(), delay: *delay }
+                Verdict::Opened { job, codec_config: codec_config.clone(), delay: *delay, reorder: reorder.unwrap_or(*delay) }
             }
             (Phase::Ready, VideoReply::EncodePackets { frame: Some(f), packets, .. }) => self.frame_reply(job, *f, packets),
             (Phase::Flushing { batch: false }, VideoReply::EncodePackets { frame: None, packets, .. }) => {
@@ -405,7 +410,7 @@ mod tests {
     }
 
     fn opened(job: u64, delay: u32) -> VideoReply {
-        VideoReply::EncodeOpened { job, codec_config: "AQID".into(), delay }
+        VideoReply::EncodeOpened { job, codec_config: "AQID".into(), delay, reorder: None }
     }
 
     fn packets(job: u64, frame: Option<u64>, packets: Vec<PacketRef>) -> VideoReply {

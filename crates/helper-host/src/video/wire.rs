@@ -165,9 +165,17 @@ pub enum VideoReply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         video: Option<VideoHello>,
     },
-    /// `codec_config` is the base64 `avcC` (H.264) or `hvcC` (HEVC) record.
+    /// `codec_config` is the base64 `avcC` (H.264) or `hvcC` (HEVC) record. `delay` is how many
+    /// frames the encoder can hold back, `reorder` how many frames early a packet's `dts` is
+    /// (left out: the same as `delay`).
     #[serde(rename = "encode.opened")]
-    EncodeOpened { job: u64, codec_config: String, delay: u32 },
+    EncodeOpened {
+        job: u64,
+        codec_config: String,
+        delay: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reorder: Option<u32>,
+    },
     /// `frame` is `null` for the batch that answers `encode.flush`.
     #[serde(rename = "encode.packets")]
     EncodePackets { job: u64, frame: Option<u64>, packets: Vec<PacketRef> },
