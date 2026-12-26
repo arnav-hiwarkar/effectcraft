@@ -1,0 +1,81 @@
+# AV1 segment resolution trial
+
+The Linux `software-ladder` binary in `helpers/software` takes a full-size
+raw master and writes one video-only IVF timeline. It is an offline
+experiment. It does not alter the app's MP4 or WebM writers. Never feed
+this output into the fixed-header MP4 helper. Changing an AV1 sequence
+header can invalidate that writer's sample description.
+
+## Running a pair
+
+Use an operator-installed `aomenc` with the good-quality encoder and fixed
+super-resolution support. Supply a trusted SHA-256 pin. The input must be a
+regular, immutable, headerless file containing exactly the declared number
+of tightly packed 8-bit progressive limited-range BT.709 I420 frames.
+The raw format has no color or alpha metadata. Obtain these properties
+from the exporter. The helper rejects odd dimensions and wrong byte counts.
+
+The arguments after the output are width, height, frame-rate numerator and
+denominator, picture count, decimal kbps, group length and threads. These
+commands assume the binary is available on PATH and a 240-frame input.
+
+```sh
+software-ladder uniform "$AOMENC" "$PIN" master.i420 full.ivf 1920 1080 30000 1001 240 5000 24 4
+software-ladder adaptive "$AOMENC" "$PIN" master.i420 mixed.ivf 1920 1080 30000 1001 240 5000 24 4
+```
+
+Use a new destination on a filesystem supporting hard links. A failed
+encoder or drain leaves no finished file. Output rows give requested start
+frame, frame count and denominator. They do not confirm encoder behavior.
+
+The verifier makes a fresh pair in a temporary directory. It requires
+Python 3, ffprobe and FFmpeg with trace_headers, libdav1d and libvmaf.
+It includes source analysis, encoder launches, pipe transfer and file
+sync in encoder elapsed time. It excludes rendering and verification.
+
+```sh
+python3 helpers/software/tests/ladder_reference.py software-ladder "$AOMENC" "$PIN" master.i420 1920 1080 30000 1001 240 5000 24 4
+```
+
+## Why the seam is constrained
+
+Only a change larger than 31 luma codes on more than half the picture
+at a group boundary can start a new decision. Everything between those
+boundaries shares its sharpest frame's setting. The scan checks every
+horizontal neighbor in Y, U and V. Strong edges or dense texture keep
+full width. Less detailed content requests 8/10 width and very smooth
+content 8/12. Equal settings share one process. There is no vertical
+reduction. The prepass retains two frame slots and at most 1024 runs.
+It can miss subtle lettering or mistake a flash or pan for a cut.
+
+Each new process gets full-sized input, the same rate target and matching
+key and inter denominators. Its rate controller starts over. Each run must
+start with a shown key and an in-band sequence header. The packet reader
+checks the local grid before the writer assigns global IVF frame indices.
+A new process can change the sequence header. The output therefore needs
+an independent decoder and player trial even if all runs drain cleanly.
+
+The verifier checks the observed denominator on every picture, decoded
+geometry, picture count, timestamps, and decoded frame hashes across
+continuous and isolated runs. Missing trace evidence fails the trial.
+It compares mean VMAF and both pictures touching each transition against
+the uniform encode, using the same original master. Reject losses above
+two points or file growth above 5%. A single run is a control only.
+Inspect text edges, chroma and pumping through each cut. Report actual
+rate and reject an elapsed regression, even if quality holds. A single
+pair is diagnostic. Alternate order and repeat for any speed claim.
+
+## Regimes
+
+- Use a crisp title, a slow soft gradient or glow and returning cards
+  with two aligned cuts as the positive transition case. Move a cut
+  inside a group and place a single sharp stroke on its last frame.
+- Demo, moving art, footage and heavy effects can go either way. Measure
+  the cost of the prepass and false cut decisions. Sharp input remaining
+  at full width is a negative control.
+- At 4K, include the full extra source read and decoder-side upscaling.
+  Input and rendering remain full resolution. Even the softest setting
+  removes only a third of horizontal coded samples.
+- Alpha, 10-bit and odd geometry are outside this helper's contract.
+
+No timing, quality, scale readback or interoperability result is claimed.

@@ -13,6 +13,7 @@ pub(super) struct Output {
     pub frames: Vec<VideoFrame>,
     sums: Vec<u32>,
     first_ordinal: usize,
+    step: usize,
 }
 
 fn invalid() -> io::Error {
@@ -133,12 +134,12 @@ impl<R: Read> Download<R> {
 
 pub(super) fn read(batch: Batch, pipe: impl Read) -> io::Result<Output> {
     let format = batch.format;
-    let mut frames = buffer(batch.end - batch.target)?;
-    let mut sums = buffer(batch.end - batch.download)?;
+    let mut frames = buffer(batch.retained().len())?;
+    let mut sums = buffer(batch.downloads().len())?;
     let mut scratch = buffer(BLOCK)?;
     scratch.resize(BLOCK, 0);
     let mut download = Download { pipe, scratch, sum: 0 };
-    for index in batch.download..batch.end {
+    for index in batch.downloads() {
         download.sum = 0;
         if index < batch.target {
             download.blocks(format.bytes(), |_| Ok(()))?;
@@ -157,7 +158,7 @@ pub(super) fn read(batch: Batch, pipe: impl Read) -> io::Result<Output> {
     if download.pipe.read(&mut [0])? != 0 {
         return Err(invalid());
     }
-    Ok(Output { frames, sums, first_ordinal: batch.download - batch.start })
+    Ok(Output { frames, sums, first_ordinal: batch.download - batch.start, step: batch.step })
 }
 
 impl Output {
@@ -183,7 +184,7 @@ impl Output {
         if !headers.into_iter().all(|seen| seen) || !text.ends_with('\n') {
             return Err(invalid());
         }
-        for (ordinal, sum) in (self.first_ordinal..).zip(self.sums) {
+        for (ordinal, sum) in (self.first_ordinal..).step_by(self.step).zip(self.sums) {
             let mut fields = lines.next().ok_or_else(invalid)?.split(',').map(str::trim);
             for expected in [0, ordinal, ordinal, 1, format.bytes()] {
                 if fields.next().and_then(|s| s.parse::<usize>().ok()) != Some(expected) {
@@ -210,7 +211,7 @@ mod tests {
     use crate::craft_source::hardware::Codec;
 
     fn batch(ten: bool) -> Batch {
-        Batch { format: Format { width: 2, height: 2, codec: Codec::Hevc, ten }, start: 3, download: 3, target: 4, end: 5 }
+        Batch { format: Format { width: 2, height: 2, codec: Codec::Hevc, ten }, start: 3, download: 3, target: 4, end: 5, step: 1 }
     }
 
     // Two synthetic NV12 frames, including the preroll. Adler sums calculated
@@ -265,6 +266,21 @@ mod tests {
         }
         assert!(read(batch, &raw[..11]).is_err());
         assert!(read(batch, &[0; 13][..]).is_err());
+    }
+
+    #[test]
+    fn selected_pictures_require_original_fragment_times_and_exact_pipe_length() {
+        let batch = Batch { start: 3, download: 5, target: 5, end: 10, step: 4, ..batch(false) };
+        let raw: Vec<u8> = (1..=12).collect();
+        let selected = RECEIPT.replace("0,0,0,", "0,2,2,").replace("0,1,1,", "0,6,6,");
+        let decode = |text: &str| read(batch, &raw[..])?.verify(batch.format, text.as_bytes());
+        assert_eq!(decode(&selected).unwrap().len(), 2);
+        assert!(decode(RECEIPT).is_err());
+        assert!(decode(&selected.replace("0,6,6,", "0,3,3,")).is_err());
+        assert!(decode(&selected.replace("0,6,6,", "0,6,5,")).is_err());
+        assert!(decode(&selected.replace("00b60039", "00b60038")).is_err());
+        assert!(read(batch, &raw[..6]).is_err());
+        assert!(read(batch, &[0; 30][..]).is_err());
     }
 
     #[test]
