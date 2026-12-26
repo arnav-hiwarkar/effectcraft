@@ -11,6 +11,7 @@ use effectcraft_project::render_queue::{CodecProfile, OutputModule, RateControlM
 use effectcraft_raster::yuv::{Codes420, Frame420, Planes, Yuv420};
 use effectcraft_time::FrameRate;
 
+use crate::encode::priors::{Priors, Region};
 use crate::encode::{Codes, Input, Packet, Pixels, VideoEncoder};
 use crate::{ExportError, Result};
 
@@ -37,10 +38,35 @@ fn words<'a>(frame: &'a Frame420, buf: &'a mut Planes<u16>) -> &'a Planes<u16> {
     }
 }
 
-fn encode_hevc(p: &Planes<u16>, enc: &mut craft_video::hevc::Encoder, w: usize) -> Result<Packet> {
+type StockResult = std::result::Result<(Vec<u8>, bool, Option<usize>), String>;
+
+/// The pinned encoder has no hint API. When the optional wavefront delta
+/// is linked, Rust prefers its inherent method for nonempty proposals. Use
+/// the ordinary entry point explicitly for empty input and cache catch-up.
+trait StockHevc {
+    fn encode_with_render_hints(&mut self, frame: &craft_video::hevc::Frame<'_>, regions: &[Region]) -> StockResult;
+}
+
+impl StockHevc for craft_video::hevc::Encoder {
+    fn encode_with_render_hints(&mut self, frame: &craft_video::hevc::Frame<'_>, _: &[Region]) -> StockResult {
+        self.encode(frame).map(|p| (p.data, p.keyframe, None)).map_err(|e| e.to_string())
+    }
+}
+
+fn encode_hevc(p: &Planes<u16>, enc: &mut craft_video::hevc::Encoder, w: usize, regions: &[Region]) -> Result<Packet> {
     let frame = craft_video::hevc::Frame { y: &p.y, u: &p.u, v: &p.v, y_stride: w, uv_stride: w.div_ceil(2) };
-    let pk = enc.encode(&frame).map_err(enc_err)?;
-    Ok(Packet { data: pk.data, key: pk.keyframe, cto: 0 })
+    let (data, key, hits) = if regions.is_empty() {
+        StockHevc::encode_with_render_hints(enc, &frame, regions).map_err(ExportError::Encode)?
+    } else {
+        enc.encode_with_render_hints(&frame, regions).map_err(enc_err)?
+    };
+    if !regions.is_empty() {
+        match hits {
+            Some(n) => log::debug!(target: "effectcraft_export", "HEVC prior regions={} verified_searches={n} qp=unchanged", regions.len()),
+            None => log::debug!(target: "effectcraft_export", "HEVC prior declined=unsupported-or-invalid qp=unchanged"),
+        }
+    }
+    Ok(Packet { data, key, cto: 0 })
 }
 
 /// The same planes are compared, encoded and (only after admission) retained.
@@ -129,6 +155,8 @@ pub(crate) struct Hevc<'a> {
     codes: Codes,
     planes: Planes<u16>,
     gop: Option<GopCache>,
+    /// Absolute display index of the last fresh submission on this lane.
+    previous: Option<u64>,
     /// The job's stop request ([`crate::JobOptions::stop`]).
     stop: Option<&'a AtomicBool>,
 }
@@ -158,7 +186,7 @@ impl<'a> Hevc<'a> {
         let bits = cfg.profile.bit_depth();
         let enc = craft_video::hevc::Encoder::new(cfg).map_err(enc_err)?;
         let gop = GopCache::new(enc.config(), total);
-        Ok(Hevc { enc, w, h, bits, codes, planes: Planes::default(), gop, stop })
+        Ok(Hevc { enc, w, h, bits, codes, planes: Planes::default(), gop, previous: None, stop })
     }
 }
 
@@ -183,6 +211,12 @@ impl VideoEncoder for Hevc<'_> {
         }
     }
     fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {
+        self.encode_with_priors(pixels, index, None)
+    }
+    fn encode_with_priors(&mut self, pixels: &Pixels, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
+        // A replay hit returns before installing any predecessor. Rebuilding
+        // the prefix on a miss also proceeds without display-time proposals.
+        let previous = self.previous.take();
         let frame;
         let picture = match pixels {
             Pixels::Hevc10(p) if self.bits == 10 => HevcPlanes::Shared(p),
@@ -212,7 +246,7 @@ impl VideoEncoder for Hevc<'_> {
                     if self.stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
                         return Err(ExportError::Cancelled);
                     }
-                    encode_hevc(&f.input, &mut self.enc, w)?;
+                    encode_hevc(&f.input, &mut self.enc, w, &[])?;
                 }
                 gop.frames.truncate(pos);
                 gop.misses += 1;
@@ -221,7 +255,9 @@ impl VideoEncoder for Hevc<'_> {
                 }
             }
         }
-        let packet = encode_hevc(p, &mut self.enc, w)?;
+        let regions = hints.map_or(&[][..], |h| h.regions((self.w, self.h), index, previous, self.enc.config().keyint));
+        let packet = encode_hevc(p, &mut self.enc, w, regions)?;
+        self.previous = Some(index);
         if let Some(gop) = &mut self.gop
             && !gop.remember(picture, &packet, GopCache::MAX_BYTES)
         {

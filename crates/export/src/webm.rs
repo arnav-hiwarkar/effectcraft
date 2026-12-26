@@ -400,7 +400,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     let encode_frame =
         |(color_enc, alpha_enc): &mut (craft_video::vp9::Vp9Encoder, Option<craft_video::vp9::Vp9Encoder>), px: &Pixels, k: u64| -> Result<Frame> {
             let hints = producer.as_ref().and_then(|producer| producer.for_frame(px, k));
-            if hints.is_some_and(|h| h.source.is_some()) {
+            if hints.as_ref().is_some_and(|h| h.source.is_some()) {
                 log::debug!(target: "effectcraft_export", "WebM VP9 scene prior index={k} declined=unsupported");
             }
             let mut planes = |p: &Planes<u8>| color_enc.encode_frame(&p.y, &p.u, &p.v, false);
@@ -731,7 +731,7 @@ mod tests {
     #[test]
     fn vp9_pair_reuse_requires_a_complete_match_even_outside_the_probe() {
         let size = (33, 6);
-        let hints = priors::Priors { index: 7, size, source: None, repeated_rows: Some(priors::Confidence::Sampled) };
+        let hints = priors::Priors { index: 7, size, source: None, repeated_rows: Some(priors::Confidence::Sampled), search: Vec::new() };
         let mut pair: Vec<u8> = (0..size.0 * 8).map(|i| i as u8).collect();
         // Same probe prefix, different colour at the odd right edge of the bottom row.
         pair.copy_within(..64, size.0 as usize * 4);

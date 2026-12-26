@@ -253,6 +253,11 @@ impl<'a> Certifier<'a> {
             .map_or(Damage::Nothing, Damage::Rect)
     }
 
+    /// Candidate bounds only. Ask `tile` about visibility in both pictures.
+    pub(crate) fn destinations(&self) -> impl Iterator<Item = PxRect> + '_ {
+        self.planes.iter().map(|p| p.swept)
+    }
+
     /// The first intersecting plane in top-to-bottom order must own every
     /// destination pixel. Its matching local pixels must also have been visible.
     pub fn tile(&self, destination: PxRect) -> Option<Certificate<'_>> {
