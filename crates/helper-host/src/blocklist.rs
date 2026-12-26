@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::client::lock;
 
@@ -26,6 +27,7 @@ struct State {
     crashes: HashMap<String, u32>,
     blocked: Vec<String>,
     loaded: bool,
+    refused: HashMap<u64, Instant>,
 }
 
 fn state() -> &'static Mutex<State> {
@@ -108,12 +110,31 @@ pub fn blocked() -> Vec<String> {
     s.blocked.clone()
 }
 
-/// Forget every block and crash count.
+// Negative video probe results are short-lived and never written to disk.
+// A bridge may report an unavailable session as unsupported. Repeated
+// lookups must not extend that refusal indefinitely.
+const RETRY_AFTER: Duration = Duration::from_secs(5);
+const MAX_REFUSALS: usize = 128;
+
+pub(crate) fn recently_refused(plan: u64) -> bool {
+    lock(state()).refused.get(&plan).is_some_and(|at| at.elapsed() < RETRY_AFTER)
+}
+
+pub(crate) fn note_refusal(plan: u64) {
+    let mut s = lock(state());
+    s.refused.retain(|_, at| at.elapsed() < RETRY_AFTER);
+    if s.refused.len() < MAX_REFUSALS {
+        s.refused.insert(plan, Instant::now());
+    }
+}
+
+/// Forget every block, crash count and cached probe refusal.
 pub fn clear() {
     let mut s = lock(state());
     load(&mut s);
     s.blocked.clear();
     s.crashes.clear();
+    s.refused.clear();
     save(&s);
 }
 

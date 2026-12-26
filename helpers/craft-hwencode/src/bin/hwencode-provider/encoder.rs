@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use craft_hwencode::{Codec, Profile};
 use serde_json::{Value, json};
 
+use super::modes::Modes;
 use super::nvenc::{self, Trial};
 use super::packets::{Packet, Packets};
 use super::{DELAY, Open, Result, invalid};
@@ -61,6 +62,8 @@ impl Rate {
             c.args(["-minrate:v", &avg]);
         }
         let mode = match (api, self) {
+            ("mf", Self::Vbr) => ["-rate_control", "pc_vbr"],
+            ("mf", Self::Cbr) => ["-rate_control", "cbr"],
             ("nvenc", Self::Vbr) => ["-rc", "vbr"],
             ("amf", Self::Vbr) => ["-rc", "vbr_peak"],
             ("nvenc" | "amf", Self::Cbr) => ["-rc", "cbr"],
@@ -79,7 +82,7 @@ fn apply_cqp(c: &mut Command, api: &str, qp: u8) -> Result<()> {
     let q = qp.to_string();
     c.args(["-b:v", "0", "-i_qfactor", "1", "-i_qoffset", "0"]);
     match api {
-        "nvenc" => c.args(["-rc", "constqp", "-qp:v", &q]),
+        "nvenc" => c.args(["-rc", "constqp", "-qp:v", &q, "-spatial-aq", "0", "-temporal-aq", "0"]),
         "amf" => c.args(["-rc", "cqp", "-qp_i", &q, "-qp_p", &q]),
         "qsv" => c.args(["-q:v", &q]),
         "vaapi" => c.args(["-rc_mode", "CQP", "-qp:v", &q]),
@@ -94,13 +97,13 @@ pub(super) struct Install {
     pub rate: Rate,
     pub reorder: bool,
     pub trial: Trial,
-    pub allow_cqp: bool,
+    pub modes: Modes,
     #[cfg(unix)]
     file: File,
     #[cfg(unix)]
     node: Option<String>,
     #[cfg(windows)]
-    program: super::windows::Program,
+    pub(super) program: super::windows::Program,
 }
 
 impl Install {
@@ -112,8 +115,10 @@ impl Install {
             Ok("vaapi") => "vaapi",
             #[cfg(windows)]
             Ok("vaapi") => return Err(invalid("VAAPI requires the Linux provider")),
+            #[cfg(windows)]
+            Ok("mf") => "mf",
             Ok("qsv") => "qsv",
-            _ => return Err(invalid("select nvenc, amf, qsv or vaapi explicitly")),
+            _ => return Err(invalid("select nvenc, amf, qsv, vaapi (Linux) or mf (Windows) explicitly")),
         };
         #[cfg(unix)]
         let (node, intel) = if matches!(api, "qsv" | "vaapi") {
@@ -160,18 +165,30 @@ impl Install {
         };
         let reorder = match env::var("EFFECTCRAFT_HW_BFRAMES").as_deref() {
             Err(env::VarError::NotPresent) | Ok("0") => false,
-            Ok("1") if matches!(rate, Rate::Vbr) => true,
-            _ => return Err(invalid("expected 0 or 1 hardware B-frames, reordering requires VBR")),
+            Ok("1") if api != "mf" && matches!(rate, Rate::Vbr) => true,
+            _ => return Err(invalid("expected 0 or 1 hardware B-frames, reordering requires VBR and is unavailable on mf")),
         };
         let trial = Trial::parse(env::var_os("EFFECTCRAFT_NVENC_TRIAL").as_deref(), api, rate, reorder)?;
+        let explicit_rate = env::var_os("EFFECTCRAFT_HW_RATE").is_some();
+        let (intel_trial, modes) = match tuning {
+            Some(arg) => {
+                if let Some(value) = arg.strip_prefix("--intel-tune=") {
+                    (Some(super::intel::Trial::parse(value, api, intel, reorder)?), Modes::Bitrate)
+                } else {
+                    let value = arg.strip_prefix("--encode-mode=").ok_or_else(|| invalid("invalid encoder trial"))?;
+                    (None, Modes::parse(value, api, intel, reorder, rate, explicit_rate)?)
+                }
+            }
+            None if api != "mf" && trial == Trial::Off && !reorder && !explicit_rate => (None, Modes::Default),
+            None => (None, Modes::Bitrate),
+        };
         Ok(Self {
             trial,
             api,
-            intel_trial: tuning.map(|value| super::intel::Trial::parse(value, api, intel, reorder)).transpose()?,
+            intel_trial,
             reorder,
             rate,
-            // An explicit operator VBR/CBR override excludes fixed QP.
-            allow_cqp: tuning.is_none() && trial == Trial::Off && !reorder && env::var_os("EFFECTCRAFT_HW_RATE").is_none(),
+            modes,
             #[cfg(unix)]
             file,
             #[cfg(unix)]
@@ -206,9 +223,11 @@ impl Install {
         let mut c = self.program.command();
         c.args(["-nostdin", "-v", "quiet", "-nostats", "-xerror", "-filter_threads", "1"]);
         #[cfg(windows)]
-        let upload = self.api == "qsv";
+        let upload = matches!(self.api, "qsv" | "mf");
         #[cfg(windows)]
-        if upload {
+        if self.api == "mf" {
+            c.args(["-init_hw_device", "d3d11va=hw", "-filter_hw_device", "hw"]);
+        } else if upload {
             c.args(["-init_hw_device", "qsv=hw:hw,child_device_type=d3d11va", "-filter_hw_device", "hw"]);
         }
         #[cfg(unix)]
@@ -220,27 +239,29 @@ impl Install {
         }
         let codec = p.codec_name();
         let profile = match p.profile {
+            // Use the codec profile numbers even on builds without named MF presets.
+            Profile::High if self.api == "mf" => "100",
+            Profile::Main if self.api == "mf" => "1",
             Profile::High => "high",
             Profile::Main => "main",
             Profile::Main10 => "main10",
             _ => return Err(invalid("unsupported hardware profile")),
         };
-        if self.intel_trial.is_some() && p.bitrate_kbps == 0 {
-            return Err(invalid("encoder trial requires a bitrate"));
-        }
+        self.modes.check(p.codec, p.hevc_cqp.is_some())?;
         let pixels = if p.bit_depth == 10 { "p010le" } else { "nv12" };
         // Fail when an installation cannot consume this format directly.
         c.args(["-noauto_conversion_filters", "-probesize", "32", "-analyzeduration", "1", "-f", "rawvideo", "-pixel_format", pixels]);
         c.args(["-video_size", &format!("{}x{}", p.width, p.height), "-framerate", &format!("{}/{}", p.rate[0], p.rate[1])]);
         c.args(["-i", "pipe:0", "-map", "0:v:0", "-fps_mode", "passthrough"]);
-        if upload {
+        if self.api == "mf" {
+            c.args(["-vf", "hwupload,format=d3d11"]);
+        } else if let Some(queue) = p.vaapi_queue {
+            c.args(["-vf", &format!("hwupload=extra_hw_frames={}", queue.extra)]);
+        } else if upload {
             c.args(["-vf", "hwupload=extra_hw_frames=16"]);
         }
         c.args(["-c:v", &format!("{codec}_{}", self.api), "-profile:v", profile, "-bf", if self.reorder { "1" } else { "0" }, "-g", &p.keyint.to_string()]);
         if let Some(qp) = p.hevc_cqp {
-            if !self.allow_cqp {
-                return Err(invalid("fixed QP conflicts with bitrate mode, a tuning trial or picture reordering"));
-            }
             apply_cqp(&mut c, self.api, qp)?;
         } else {
             self.rate.apply(&mut c, self.api, p.bitrate_kbps);
@@ -252,15 +273,18 @@ impl Install {
         c.args(["-force_key_frames", &force]);
         c.args(["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]);
         match self.api {
+            "mf" => c.args(["-hw_encoding", "1"]),
             "nvenc" if trial != Trial::Off => trial.apply(&mut c, p.codec),
             "nvenc" if self.reorder => c.args(["-gpu", "0", "-forced-idr", "1", "-delay", "3", "-rc-lookahead", "0"]),
             "nvenc" => c.args(["-gpu", "0", "-forced-idr", "1", "-delay", "0", "-zerolatency", "1", "-rc-lookahead", "0"]),
-            "qsv" if p.codec == Codec::H264 => c.args(["-async_depth", "1", "-forced_idr", "1", "-look_ahead", "0"]),
-            "qsv" => c.args(["-async_depth", "1", "-forced_idr", "1"]),
+            "qsv" if p.codec == Codec::H264 => c.args(["-async_depth", self.modes.qsv_depth(), "-forced_idr", "1", "-look_ahead", "0"]),
+            "qsv" => c.args(["-async_depth", self.modes.qsv_depth(), "-forced_idr", "1"]),
             "amf" if self.reorder => c.args(["-usage", "transcoding"]),
             "amf" => c.args(["-usage", "lowlatency"]),
-            _ => c.args(["-async_depth", "1"]),
+            "vaapi" => c.arg("-async_depth").arg(p.vaapi_queue.map_or(1, |q| q.depth).to_string()),
+            _ => return Err(invalid("unknown hardware provider")),
         };
+        self.modes.apply(&mut c)?;
         if let Some(trial) = self.intel_trial {
             trial.apply(&mut c, self.api)?;
         }
@@ -275,7 +299,7 @@ impl Install {
     }
 }
 
-struct Guard(Child);
+pub(super) struct Guard(pub(super) Child);
 
 impl Drop for Guard {
     fn drop(&mut self) {
@@ -402,7 +426,7 @@ mod tests {
 
     #[test]
     fn vbr_preserves_average_and_cbr_removes_peak_headroom() {
-        for api in ["qsv", "nvenc", "vaapi", "amf"] {
+        for api in ["qsv", "nvenc", "vaapi", "amf", "mf"] {
             for mode in [Rate::Vbr, Rate::Cbr] {
                 let mut command = Command::new("ffmpeg");
                 let target = 12345;
@@ -420,6 +444,86 @@ mod tests {
                     Rate::Cbr => {
                         assert_eq!(peak, target);
                         assert_eq!(kbps("-minrate:v"), Some(target));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod matrix_tests {
+    use super::*;
+    use crate::provider::{FORMATS, Surface};
+
+    #[test]
+    fn advertised_modes_match_actual_commands_on_both_depths() {
+        let mut cases = vec![("amf", "speed".to_string()), ("amf", "balanced".into()), ("amf", "quality".into())];
+        for level in 1..=7 {
+            for power in ["lp", "std"] {
+                cases.push(("qsv", format!("{power}{level}")));
+            }
+        }
+        for (api, preset) in cases {
+            for mode in ["vbr", "cqp"] {
+                let name = format!("{preset}-{mode}");
+                let modes = Modes::parse(&name, api, api == "qsv", false, Rate::Vbr, false).unwrap();
+                let install = Install {
+                    modes,
+                    api,
+                    rate: Rate::Vbr,
+                    trial: Trial::Off,
+                    intel_trial: None,
+                    reorder: false,
+                    file: File::open(std::env::current_exe().unwrap()).unwrap(),
+                    node: (api == "qsv").then(|| "/dev/dri/renderD128".into()),
+                };
+                for (codec, profile, depth) in FORMATS {
+                    let mut plan: Open = serde_json::from_value(json!({
+                        "job":1,"device":api,"codec":codec,"profile":profile,"bit_depth":depth,
+                        "width":3840,"height":2160,"rate":[60000,1001],"bitrate_kbps":12000,"keyint":60,
+                        "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},
+                        "slots":[{"in":{"offset":0,"len":1},"out":{"offset":1,"len":4096}}]
+                    }))
+                    .unwrap();
+                    let len = plan.picture_len();
+                    plan.slots[0].input.len = len;
+                    plan.slots[0].out.offset = len;
+                    for fixed in [false, true] {
+                        plan.hevc_cqp = fixed.then_some(23);
+                        plan.bitrate_kbps = if fixed { 0 } else { 12000 };
+                        let cmd = install.command(&plan, Trial::Off);
+                        let allowed = (mode == "cqp") == fixed && (!fixed || codec == Codec::Hevc);
+                        assert_eq!(cmd.is_ok(), allowed, "{api}-{name} {profile:?} fixed={fixed}");
+                        assert_eq!(modes.controls(codec).contains(&if fixed { "hevc_cqp" } else { "bitrate" }), allowed);
+                        if !allowed {
+                            continue;
+                        }
+                        plan.validate(api, len + 4096).unwrap();
+                        let cmd = cmd.unwrap();
+                        let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+                        let arg = |key: &str| args.windows(2).find(|p| p[0] == key).map(|p| p[1]);
+                        assert_eq!(arg("-pixel_format"), Some(if matches!(Surface::for_depth(depth), Surface::P010le) { "p010le" } else { "nv12" }));
+                        assert_eq!(arg("-bf"), Some("0"));
+                        assert_eq!(arg("-b:v"), Some(if fixed { "0" } else { "12000k" }));
+                        assert_eq!(arg("-maxrate:v"), (!fixed).then_some("24000k"));
+                        assert_eq!(arg("-bufsize:v"), arg("-maxrate:v"));
+                        assert_eq!(arg("-minrate:v"), None);
+                        assert_eq!(install.rate.receipt(&plan)["mode"], mode);
+                        assert_eq!(modes.label().as_deref(), Some(name.as_str()));
+                        if api == "amf" {
+                            assert_eq!(arg("-quality"), Some(preset.as_str()));
+                            assert_eq!(arg("-rc"), Some(if fixed { "cqp" } else { "vbr_peak" }));
+                            assert_eq!(arg("-qp_i"), fixed.then_some("23"));
+                            assert_eq!(arg("-qp_p"), arg("-qp_i"));
+                            assert!(arg("-low_power").is_none() && arg("-q:v").is_none());
+                        } else {
+                            assert_eq!(arg("-low_power"), Some(if preset.starts_with("lp") { "1" } else { "0" }));
+                            assert_eq!(arg("-preset:v"), Some(&preset[preset.len() - 1..]));
+                            assert_eq!(arg("-q:v"), fixed.then_some("23"));
+                            assert!(arg("-rc").is_none() && arg("-quality").is_none());
+                            assert!((2..super::DELAY).contains(&arg("-async_depth").unwrap().parse().unwrap()));
+                        }
                     }
                 }
             }

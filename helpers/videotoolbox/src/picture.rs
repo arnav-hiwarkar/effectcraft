@@ -8,6 +8,7 @@ pub enum Input<'a> {
     Planar(Vec<u8>),
     /// Positioned at the first active byte. Consume Y and then UV under the buffer lock.
     Surface(&'a mut dyn Read),
+    Repeat,
 }
 
 #[derive(Clone, Copy)]
@@ -39,6 +40,19 @@ impl Picture {
 
     pub fn input<'a>(self, request: &Value, offset: u64, file: &'a mut (impl Read + Seek), surface_offered: bool) -> Result<Input<'a>, String> {
         match request["op"].as_str() {
+            Some("encode.repeat_surface") => {
+                let frame = request["frame"].as_u64().ok_or("missing frame")?;
+                let previous = request["previous"].as_u64().ok_or("missing predecessor")?;
+                if !surface_offered || previous.checked_add(1) != Some(frame) {
+                    return Err("invalid surface predecessor".into());
+                }
+                for key in request.as_object().ok_or("expected a repeat request")?.keys() {
+                    if !matches!(key.as_str(), "op" | "job" | "frame" | "slot" | "previous") {
+                        return Err(format!("unexpected repeat field {key}"));
+                    }
+                }
+                Ok(Input::Repeat)
+            }
             Some("encode.surface") => {
                 if !surface_offered || request["layout"] != self.surface_format() {
                     return Err("surface layout was not negotiated for this job".into());
@@ -127,6 +141,7 @@ impl Picture {
         let reader = match input {
             Input::Planar(data) => return self.pack(index, stride, dst, data),
             Input::Surface(reader) => reader,
+            Input::Repeat => return Err("cannot write a retained surface".into()),
         };
         if self.plane_bytes(index, stride)? != dst.len() {
             return Err("incorrect destination plane length".into());
@@ -254,6 +269,22 @@ mod tests {
                 assert_eq!(file.position(), 64 + picture.wire_bytes() as u64);
             }
         }
+    }
+
+    #[test]
+    fn repeat_never_reads_or_seeks_and_requires_the_previous_display_index() {
+        let mut file = Cursor::new(Vec::new());
+        let mut r = json!({"op":"encode.repeat_surface","job":1,"frame":2,"slot":0,"previous":1});
+        assert!(matches!(TEN.input(&r, 64, &mut file, true), Ok(Input::Repeat)));
+        assert!(TEN.input(&r, 64, &mut file, false).is_err());
+        r["layout"] = json!("p010le");
+        assert!(TEN.input(&r, 64, &mut file, true).is_err());
+        r.as_object_mut().unwrap().remove("layout");
+        for bad in [0, 2, u64::MAX] {
+            r["previous"] = json!(bad);
+            assert!(TEN.input(&r, 64, &mut file, true).is_err());
+        }
+        assert_eq!(file.position(), 0);
     }
 
     #[test]

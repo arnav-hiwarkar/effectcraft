@@ -191,3 +191,120 @@ fn shape_placement_is_part_of_the_prefix_at_reduced_resolution() {
     assert!(new.planned_input(&ctx, &ctx.comp.layers[0]).is_none());
     assert_eq!(new.comp_frame(id, t), Renderer::new(&moved, &NoFootage, r.opts).comp_frame(id, t));
 }
+
+// Original scene built from the masked card. Move the card's effects onto an
+// adjustment and put a moving accent above it, outside the adjusted composite.
+fn adjusted(tail: &str) -> (Project, ItemId) {
+    let (mut p, id) = scene(tail);
+    let comp = p.comp(id).unwrap().clone();
+    let t = comp.frame_duration();
+    let item = comp.layers[0].source.item().unwrap();
+    let mut grade = build::layer(&mut p, &comp, "Grade", LayerSource::Solid { item }, (63, 41), None);
+    grade.switches.adjustment = true;
+    grade.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(73.0);
+    grade.props.sub_mut("effects").unwrap().children = std::mem::take(&mut p.comp_mut(id).unwrap().layers[0].props.sub_mut("effects").unwrap().children);
+    let solid = Solid { color: [0.95, 0.2, 0.3], width: 9, height: 7, pixel_aspect: 1.0 };
+    let item = p.add_item("Accent", Label::Red, None, ItemKind::Solid(solid));
+    let mut accent = build::layer(&mut p, &comp, "Accent", LayerSource::Solid { item }, (9, 7), None);
+    accent.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([12.5, 16.25, 0.0])), Keyframe::new(t + t, Value::Vec3([47.25, 20.5, 0.0]))];
+    let layers = &mut p.comp_mut(id).unwrap().layers;
+    layers.insert(0, grade);
+    layers.insert(0, accent);
+    (p, id)
+}
+
+#[test]
+fn a_moving_foreground_reuses_the_adjusted_canvas_in_blend_space() {
+    use crate::pipeline::ADJUSTMENT_PASSES;
+    use effectcraft_raster::Pack;
+
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        let (mut p, id) = adjusted("ec.channel.invert");
+        p.settings.bit_depth = depth;
+        p.settings.blend_linear = depth != BitDepth::Bpc8;
+        let t = p.comp(id).unwrap().frame_duration();
+        let times = [Tick::ZERO, t, t + t];
+        let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+        let r = renderer(&p, &cache, &plan);
+        ADJUSTMENT_PASSES.set(0);
+        r.prepare_effects(id, &times);
+        let prepared = ADJUSTMENT_PASSES.get();
+        assert!(prepared > 0);
+        let frames = times.map(|at| r.comp_frame(id, at));
+        let packed = r.comp_frame_cpu_packed(id, t, Pack::Straight);
+        assert_eq!(ADJUSTMENT_PASSES.get(), prepared, "no repeated adjustment work");
+        assert_ne!(frames[0], frames[1]);
+        assert!(frames[0].data.iter().any(|px| px[3] > 0.0 && px[3] < 1.0));
+        let reference = Renderer::new(&p, &NoFootage, r.opts);
+        for (frame, at) in frames.iter().zip(times) {
+            assert_eq!(frame, &reference.comp_frame(id, at));
+        }
+        assert_eq!(packed, reference.comp_frame_cpu_packed(id, t, Pack::Straight));
+    }
+}
+
+#[test]
+fn an_in_point_below_the_adjustment_invalidates_the_visible_prefix() {
+    use crate::pipeline::ADJUSTMENT_PASSES;
+
+    let (mut p, id) = adjusted("ec.channel.invert");
+    let comp = p.comp(id).unwrap().clone();
+    let t = comp.frame_duration();
+    let mut late = build::layer(&mut p, &comp, "Late", comp.layers[0].source.clone(), (9, 7), None);
+    late.in_point = t + t;
+    p.comp_mut(id).unwrap().layers.insert(2, late);
+    let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+    let r = renderer(&p, &cache, &plan);
+    r.prepare_effects(id, &[Tick::ZERO, t]);
+    ADJUSTMENT_PASSES.set(0);
+    r.comp_frame(id, t);
+    assert_eq!(ADJUSTMENT_PASSES.get(), 0);
+    let frame = r.comp_frame(id, t + t);
+    assert!(ADJUSTMENT_PASSES.get() > 0);
+    assert_eq!(frame, Renderer::new(&p, &NoFootage, r.opts).comp_frame(id, t + t));
+}
+
+#[test]
+fn late_motion_and_clock_effects_cannot_be_baked_into_a_background() {
+    for tail in ["ec.channel.invert", "ec.noise.noise"] {
+        let (mut p, id) = adjusted(tail);
+        let t = p.comp(id).unwrap().frame_duration();
+        if tail == "ec.channel.invert" {
+            p.comp_mut(id).unwrap().layers[2].props.prop_mut("transform/opacity").unwrap().keys =
+                vec![Keyframe::new(t, Value::Scalar(100.0)), Keyframe::new(t + t, Value::Scalar(25.0))];
+        }
+        let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+        let r = renderer(&p, &cache, &plan);
+        r.prepare_effects(id, &[Tick::ZERO, t]);
+        let ctx = r.eval_ctx(id, t + t).unwrap();
+        assert!(r.planned_backdrop(&ctx, &r.visible_layers(&ctx)).is_none());
+        assert_eq!(r.comp_frame(id, ctx.time), Renderer::new(&p, &NoFootage, r.opts).comp_frame(id, ctx.time));
+    }
+}
+
+#[test]
+fn a_changed_solid_or_eviction_returns_to_live_compositing() {
+    let (mut p, id) = adjusted("ec.channel.invert");
+    let t = p.comp(id).unwrap().frame_duration();
+    let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+    let r = renderer(&p, &cache, &plan);
+    r.prepare_effects(id, &[Tick::ZERO, t]);
+    let before = r.comp_frame(id, t);
+    let item = p.comp(id).unwrap().layers[2].source.item().unwrap();
+    let ItemKind::Solid(s) = &mut p.item_mut(item).unwrap().kind else { unreachable!() };
+    s.color = [0.8, 0.1, 0.3];
+    let r = renderer(&p, &cache, &plan);
+    let after = r.comp_frame(id, t);
+    assert_ne!(before, after);
+    assert_eq!(after, Renderer::new(&p, &NoFootage, r.opts).comp_frame(id, t));
+    let fresh = EffectPlan::default();
+    let r = renderer(&p, &cache, &fresh);
+    let ctx = r.eval_ctx(id, t).unwrap();
+    r.prepare_effects(id, &[Tick::ZERO, t]);
+    assert!(r.planned_backdrop(&ctx, &r.visible_layers(&ctx)).is_some());
+    cache.clear();
+    r.prepare_effects(id, &[Tick::ZERO, t]);
+    assert!(r.planned_backdrop(&ctx, &r.visible_layers(&ctx)).is_none());
+    assert_eq!(after, r.comp_frame(id, t));
+}
