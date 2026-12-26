@@ -144,14 +144,48 @@ pub(crate) fn image_period(job: &Cx<'_>, comp: &Comp, total: u64, mut room: usiz
     running(job).then_some(period)
 }
 
+/// Long title and card holds need one change boundary per fresh group.
+/// Compare the last actual sample with the exclusive end of the source
+/// interval. A mixed source already reaches its boundary, so it cannot
+/// supply even the immediately following group.
+fn still_runs(job: &Cx<'_>, comp: &Comp, total: u64, k: u64, mut room: usize) -> Option<Vec<Hit>> {
+    let groups = total.checked_div(k)?;
+    if !(2..=65_536).contains(&groups) || k > MAX_FRAMES {
+        return None;
+    }
+    let spans = crate::cert::still::StillSpans::new(job.job, comp)?;
+    let mut hits = storage::<Hit>(usize::try_from(groups - 1).ok()?, &mut room)?;
+    let mut end = effectcraft_time::Tick::ZERO;
+    let mut captured = 0_usize;
+    let step = usize::try_from(k).ok()?;
+    for group in 0..groups {
+        if !running(job) {
+            return None;
+        }
+        let at = group * k;
+        let last = job.settings.frame_time(comp, at + k - 1);
+        if last < end {
+            hits.push(Hit { at, source: captured.checked_sub(step)?, captured });
+        } else {
+            // Bound the work on uninterrupted motion. Preserve any earlier
+            // complete proofs and send the rest down the ordinary path.
+            if captured / step >= MAX_FRAMES as usize {
+                break;
+            }
+            end = spans.until(job.settings.frame_time(comp, at))?;
+            captured = captured.checked_add(step)?;
+        }
+    }
+    (running(job) && !hits.is_empty()).then_some(hits)
+}
+
 /// A loop can begin after an intro or return after an interruption. Only
 /// fresh groups can be sources, so there are no chains of replay decisions.
 fn certified_runs(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, mut room: usize) -> Option<Vec<Hit>> {
     let k = u64::from(keyint);
     if !job.exact_holds
         || k == 0
-        || k > MAX_SEED.min(total / 2)
-        || total > MAX_FRAMES
+        || k > total / 2
         || !running(job)
         || job.settings.frame_count(comp) != total
         || job.options.staged_timeline
@@ -161,6 +195,9 @@ fn certified_runs(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, mut room: 
         || job.choice()?.renderer != crate::JobRenderer::Cpu
     {
         return None;
+    }
+    if total > MAX_FRAMES || k > MAX_SEED || comp.layers.len() > crate::cert::MAX_LAYERS {
+        return still_runs(job, comp, total, k, room);
     }
     let started = web_time::Instant::now();
     let mut hits = storage::<Hit>((total / k - 1) as usize, &mut room)?;

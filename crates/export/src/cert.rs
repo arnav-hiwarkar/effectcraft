@@ -2,6 +2,7 @@
 //! Missing proof means render. Never use the closure hash as evidence of equality.
 
 pub mod saliency;
+pub(crate) mod still;
 mod visibility;
 #[cfg(test)]
 pub(crate) mod visibility_tests;
@@ -25,7 +26,7 @@ use effectcraft_time::Tick;
 use crate::{Job, plan::ExportPlan};
 
 const MAX_FRAMES: u64 = 64;
-const MAX_LAYERS: usize = 16;
+pub(crate) const MAX_LAYERS: usize = 16;
 const MAX_EFFECTS: usize = 8;
 const MAX_KEYS: usize = 256;
 
