@@ -12,6 +12,8 @@ named, never found or downloaded:
     --video-helper aom-av1-rt10@sha256:HEX=/usr/bin/aomenc      AV1 in MP4, realtime 10
     --video-helper aom-av1-good6@sha256:HEX=/usr/bin/aomenc     AV1 in MP4, good 6
     --video-helper kvazaar=/usr/bin/kvazaar                     HEVC in MP4
+    --video-helper kvazaar-screen@sha256:HEX=/usr/bin/kvazaar       HEVC screen graphics
+    --video-helper kvazaar-screen-loop@sha256:HEX=/usr/bin/kvazaar  HEVC repeated closed groups
     --video-helper kvazaar-intra@sha256:HEX=/usr/bin/kvazaar    HEVC all-intra bitrate proxies
     --video-helper kvazaar-holds@sha256:HEX=/usr/bin/kvazaar    HEVC fixed-QP held frames
 
@@ -22,6 +24,10 @@ tile layout. Good 6 trades search time for potential coding efficiency
 within the same low-delay contract. Realtime 10 tests whether faster
 search saves time after charging the pipes and trial. Neither is a default.
 The log identifies the requested mode. See the [separate BD comparisons](software-bd.md).
+
+For screen graphics, match `--keyint` to the segment length. Read the
+[screen segment constraints and measurements](software-bd.md#screen-graphics-and-closed-segments)
+before trying loop reuse. The loop recipe can restart bitrate control.
 
 For a new display texture on a clean master, see the separate
 [pinned luma grain recipe](grain.md#adding-output-texture-to-a-clean-master).

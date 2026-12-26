@@ -291,7 +291,7 @@ restarting the encoder. Compare them and long titles separately. Include
 source rendering, plane comparison, output checks and copying in timing.
 After a successful drain the receipt reports reused IDRs, including zero
 for a dense job. Submissions still count all pictures given to the host.
-The bitrate recipe never reuses a packet.
+The all-intra bitrate recipe never reuses a packet.
 
 For `software-bd kvazaar-holds HEAD MANIFEST_SHA256` the two route IDs are
 `craft-hevc-holds` and `kvazaar-holds`. Use the same quality settings
@@ -303,3 +303,67 @@ Both all-intra promotion comparisons require a common interval covering
 at least half of each measured quality span as well as four points from
 each curve. Inspect every decoded IDR at scene boundaries and compare
 held runs against fresh encodes at the same QP before trusting a speedup.
+
+## Screen graphics and closed segments
+
+Both experimental Linux HEVC recipes take an installed, pinned Kvazaar
+executable, bitrate mode, opaque even-sized 8-bit Rec. 709 I420 and a key
+interval in frames. The default remains unchanged. Example selections for
+a 30-frame segment follow.
+
+```text
+--video-helper kvazaar-screen@sha256:HEX=/usr/bin/kvazaar --keyint 30
+--video-helper kvazaar-screen-loop@sha256:HEX=/usr/bin/kvazaar --keyint 30
+```
+
+The [2.3.2 interface](https://github.com/ultravideo/kvazaar/blob/v2.3.2/README.md)
+offers transform skip, integer motion search and a single reference.
+[Research on transform skip for graphics](https://downloads.bbc.co.uk/rd/pubs/whp/whp-pdf-files/WHP244.pdf)
+motivates trying this combination on hard edges and integer scrolling.
+It can lose fine gradients and subpixel movement. This is Main-profile
+screen tuning. It does not implement HEVC SCC palette coding, intra block
+copy or gradual refresh.
+
+Each segment starts with a full IDR and identical VPS, SPS and PPS.
+The host verifies the exact cadence and configuration, including after
+a restart. Only the track configuration carries those parameter sets in
+MP4. Every segment uses presentation order. The continuous route encodes
+every frame in one live process. The loop route targets exact repetitions
+of the first closed group within one export. It needs two complete groups
+of 2 to 300 frames. It does not reuse files from other exports.
+
+The loop route retains the first input plus changed 128-byte blocks of
+each subsequent input relative to the first. The group gets 24 MiB for
+picture data, including block positions. A patch over one eighth of a
+picture or a group payload above the smaller of 8 MiB and the group's
+rate budget disables reuse. Every repeated group must match all three
+planes byte for byte before any packet escapes. A mismatch or partial
+last group starts one fresh process at that group's boundary and rebuilds
+any matched prefix. Rate control restarts there. Report the receipt's
+actual replayed groups and frames, including zero. Check average and
+per-segment rate, especially around the restart.
+
+For a synthetic comparison use the [parallel example](hevc-parallel.md#compare-size-and-independently-decoded-psnr)
+with final argument `require-screen` in a fresh directory. It compares
+ordinary and screen Kvazaar, checks the PPS transform-skip flag and
+compares the independently decoded tail with continuous decoding.
+The same size, worst-frame and pooled plane guards apply. This exercises
+the encoder recipe only. Separately seek into every replayed MP4 group,
+compare with continuous decode and include edits to the last chroma byte,
+a moving cursor, dense motion and a short final segment.
+
+```text
+software-bd kvazaar-screen HEAD MANIFEST_SHA256 < screen.tsv
+software-bd kvazaar-screen-loop HEAD LOOP_MANIFEST_SHA256 < screen-loop.tsv
+```
+
+Use separate manifests versus `craft-hevc` with paired bitrate targets.
+Every plane needs four points per curve in the intersection covering
+at least half of each quality span. Apply the full scene and refusal
+matrix above. For the loop route use two groups of two frames for
+`short` and exercise smaller refusals separately. Also compare the two
+screen routes directly to isolate replay cost. With 600 frames, period
+30 and a ten-picture trial, a perfect loop cuts 610 picture encodes to
+40. This is a work count only. Startup, rendering, comparisons, packet
+copies and publication can erase the gain. All screen results are
+unmeasured.

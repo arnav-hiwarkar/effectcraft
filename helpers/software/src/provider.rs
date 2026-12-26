@@ -10,6 +10,7 @@ pub(super) fn pinned(provider: Provider, install: &Install<'_>, sha256: impl FnO
         Provider::SvtAv1P10 | Provider::SvtAv1P10Grain8 => "SvtAv1EncApp",
         Provider::AomAv1Realtime8 | Provider::AomAv1LumaGrain | Provider::AomAv1Realtime10 | Provider::AomAv1Good6 => "aomenc",
         Provider::KvazaarHevcFast
+        | Provider::KvazaarHevcScreen
         | Provider::KvazaarHevcIntra
         | Provider::KvazaarHevcFixed(_)
         | Provider::KvazaarHevcB8
@@ -125,6 +126,7 @@ impl Request {
                 ]);
             }
             Provider::KvazaarHevcFast
+            | Provider::KvazaarHevcScreen
             | Provider::KvazaarHevcIntra
             | Provider::KvazaarHevcFixed(_)
             | Provider::KvazaarHevcB8
@@ -153,7 +155,12 @@ impl Request {
                     ("--range", "tv"),
                 ]);
                 args.extend(["--no-open-gop", "--aud"].map(String::from));
-                if intra {
+                if provider == Provider::KvazaarHevcScreen {
+                    // Override the preset last. Integer scrolling needs no
+                    // fractional search. Offer transform skip for sharp edges.
+                    args.extend(["--transform-skip", "--subme", "0", "--ref", "1", "--no-info"].map(String::from));
+                }
+                if intra || provider == Provider::KvazaarHevcScreen {
                     // The offline gate measures quality after independent decode.
                     args.extend(["--threads".into(), threads.to_string(), "--no-psnr".into()]);
                 }

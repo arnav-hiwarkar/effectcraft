@@ -26,6 +26,10 @@ check_layout() {
         check_field tiles_enabled_flag "$tiled"
         check_field entropy_coding_sync_enabled_flag "$((1 - tiled))"
     fi
+    if [[ "$name" == *-screen ]]; then
+        # Check the actual PPS even if the program accepted the flag.
+        check_field transform_skip_enabled_flag 1
+    fi
     check_field sps_max_num_reorder_pics 0
     if ((tiled)); then
         check_field num_tile_columns_minus1 "$((columns - 1))"
