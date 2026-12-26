@@ -863,14 +863,8 @@ impl<S: AsRef<Image>> Warp<S> {
         }
     }
 
-    fn rows<D: Dot>(&self, top: usize, left: usize, band: &mut [D], width: usize, mix: &impl Mix) {
-        // A damage span may cut through a warp. Clip the writable columns
-        // only, leaving x0 unchanged for interpolation and seeded blends.
-        let cols = self.cols.start.max(left)..self.cols.end.min(left.saturating_add(width));
-        if cols.is_empty() {
-            return;
-        }
-        let warp = AffineRow {
+    fn affine_row(&self, cols: std::ops::Range<usize>) -> AffineRow<'_> {
+        AffineRow {
             img: self.reduced.as_ref().unwrap_or(self.src.as_ref()),
             clear: self.clear.as_deref(),
             inv: &self.inv,
@@ -880,7 +874,42 @@ impl<S: AsRef<Image>> Warp<S> {
             x0: self.x.start,
             x1: self.x.end,
             cols,
-        };
+        }
+    }
+
+    /// Intersect a wide rotated landing with both scan lines. Use the same
+    /// inverse, mip dimensions, clip and origin as draw, including its filter
+    /// margins. The second row may extend on either side of the first one.
+    fn pair_columns(&self, top: usize) -> Option<std::ops::Range<usize>> {
+        let rows = top.max(self.y.start)..top.saturating_add(2).min(self.y.end);
+        if rows.is_empty() || self.cols.is_empty() {
+            return None;
+        }
+        if self.cols.len() < 64 || (self.inv.0[1][0] == 0.0 && self.inv.0[0][1] == 0.0) {
+            return Some(self.cols.clone());
+        }
+        let warp = self.affine_row(self.cols.clone());
+        let mut left = self.cols.end;
+        let mut right = self.cols.start;
+        for y in rows {
+            let (lo, hi) = warp.visible(y);
+            if lo < hi {
+                // visible is relative to x0 and bounded by x1 - x0.
+                left = left.min(warp.x0 + lo);
+                right = right.max(warp.x0 + hi);
+            }
+        }
+        (left < right).then_some(left..right)
+    }
+
+    fn rows<D: Dot>(&self, top: usize, left: usize, band: &mut [D], width: usize, mix: &impl Mix) {
+        // A damage span may cut through a warp. Clip the writable columns
+        // only, leaving x0 unchanged for interpolation and seeded blends.
+        let cols = self.cols.start.max(left)..self.cols.end.min(left.saturating_add(width));
+        if cols.is_empty() {
+            return;
+        }
+        let warp = self.affine_row(cols);
         let first = self.y.start.saturating_sub(top);
         let rows = self.y.end.saturating_sub(top).saturating_sub(first);
         for (i, row) in band.chunks_exact_mut(width).enumerate().skip(first).take(rows) {
@@ -980,7 +1009,7 @@ pub fn draw_byte_pair<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, scratch: &
 pub fn draw_byte_pair_on<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, fill: [u8; 4], scratch: &mut Vec<[u8; 4]>) -> std::ops::Range<usize> {
     let active = warps.iter().filter(|warp| warp.y.start < top.saturating_add(2) && top < warp.y.end);
     scratch.clear();
-    let Some(cols) = active.clone().map(|warp| warp.cols.clone()).reduce(|a, b| a.start.min(b.start)..a.end.max(b.end)) else {
+    let Some(cols) = active.clone().filter_map(|warp| warp.pair_columns(top)).reduce(|a, b| a.start.min(b.start)..a.end.max(b.end)) else {
         return 0..0;
     };
     let cells = (cols.start & !1)..cols.end.next_multiple_of(2);
@@ -1038,8 +1067,8 @@ pub fn draw_sparse_byte_pair_over<S: AsRef<Image>>(
         return 0..width;
     }
     let active = warps.iter().filter(|warp| warp.y.start < top.saturating_add(2) && top < warp.y.end);
-    let cols = active.clone().fold(changed, |a, warp| a.start.min(warp.cols.start)..a.end.max(warp.cols.end));
-    let cols = (cols.start & !1)..cols.end.next_multiple_of(2).min(width);
+    let cols = active.clone().filter_map(|warp| warp.pair_columns(top)).fold(changed, |a, b| a.start.min(b.start)..a.end.max(b.end));
+    let cols = (cols.start & !1)..cols.end.min(width).next_multiple_of(2);
     if cols.len() == width {
         scratch.extend_from_slice(base);
     } else {
@@ -1586,6 +1615,56 @@ mod tests {
         }
         let part = draw_warps_region(later, (43, 19), (117, 91));
         assert_eq!(part, want.crop(43, 19, 117, 91));
+    }
+
+    #[test]
+    fn rotated_byte_pairs_cover_both_rows_without_packing_the_landing_rectangle() {
+        let src = test_image(513, 7, 43);
+        let fill = [21, 31, 41, 111];
+        let mut scratch = Vec::new();
+        for (sampling, angle, scale, mode) in [
+            (Sampling::Nearest, 31.0, 1.0, BlendMode::Normal),
+            (Sampling::Bilinear, -31.0, -1.0, BlendMode::Dissolve),
+            (Sampling::Bicubic, 44.0, 0.375, BlendMode::Screen),
+        ] {
+            let matrix = Mat3::translate(vec2(257.25, 159.5))
+                * Mat3::rotate_deg(angle)
+                * Mat3::scale(vec2(scale, scale.abs()))
+                * Mat3::translate(vec2(-256.5, -3.5));
+            let opts = WarpOpts { sampling, mode, clip: Some(Rect::new(13.0, 7.0, 491.0, 309.0)), seed: 53, opacity: 0.87 };
+            let known = Known { bytes: || None, clear: || None };
+            let Planned::Later(warp) = Warp::plan((512, 319), Borrowed(&src), known, &matrix, &opts, Some(255.0)) else {
+                panic!("expected deferred placement")
+            };
+            let layers = [*warp];
+            for populated in [false, true] {
+                let mut base = vec![fill; 512 * 319];
+                if populated {
+                    for row in base.chunks_exact_mut(512) {
+                        row[103][1] += 1;
+                    }
+                }
+                let mut expected = base.clone();
+                draw_warps_bytes(&mut expected, 512, &layers, None);
+                assert_ne!(expected, base);
+                // The synthetic last row is clear padding for the odd canvas.
+                base.resize(512 * 320, fill);
+                expected.resize(512 * 320, fill);
+                for (i, pair) in base.chunks_exact(1024).enumerate().rev() {
+                    let cols = draw_sparse_byte_pair_over(&layers, 2 * i, pair, fill, &mut scratch);
+                    assert!(cols.start.is_multiple_of(2) && cols.end.is_multiple_of(2));
+                    assert_eq!(scratch.len(), 2 * cols.len());
+                    if !populated && i == 80 && scale.abs() == 1.0 {
+                        assert!(!cols.is_empty() && cols.len() * 10 < layers[0].cols.len());
+                    }
+                    let mut rebuilt = [fill; 1024];
+                    for (dst, row) in rebuilt.chunks_exact_mut(512).zip(scratch.chunks_exact(cols.len().max(1))) {
+                        dst[cols.clone()].copy_from_slice(row);
+                    }
+                    assert!(rebuilt.as_slice() == &expected[i * 1024..][..1024], "pair {i}, {sampling:?}, base {populated}");
+                }
+            }
+        }
     }
 
     #[test]
