@@ -217,6 +217,60 @@ fn time_stretched_precomp_frame_mixes() {
     assert!(img.get(12, 10)[3] < 1e-3 && (img.get(17, 10)[3] - 1.0).abs() < 1e-3 && (img.get(22, 10)[3] - 1.0).abs() < 1e-3 && img.get(27, 10)[3] < 1e-3);
 }
 
+/// The two source pictures and the previous Echo sample can occupy three
+/// disjoint regions. A remap can revisit a pair with a different fraction or
+/// replace the entire pair. Compare against full-frame, uncached arithmetic.
+#[test]
+fn remapped_echo_rebuilds_frame_mix_support_across_cuts_and_reverse_seeks() {
+    let (mut p, cid, comp) = super::setup();
+    let at = |i| FrameRate::FPS_30.tick_of(i);
+    let mut inner = comp.clone();
+    let mut dot = super::solid(&mut p, &inner, [1.0, 0.5, 0.25], 8, 8);
+    dot.props.prop_mut("transform/position").unwrap().keys = [12.0, 52.0, 136.0, 188.0]
+        .into_iter()
+        .enumerate()
+        .map(|(i, x)| Keyframe::new(at(i as i64), Value::Vec3([x, 50.0, 0.0])).hold())
+        .collect();
+    inner.layers.push(dot);
+    let item = p.add_item("Inner", Label::Red, None, ItemKind::Comp(inner.into()));
+    let mut pre = build::layer(&mut p, &comp, "Remapped", LayerSource::Comp { item }, (200, 100), None);
+    pre.switches.frame_blend = FrameBlend::FrameMix;
+    let echo = [
+        ("echoTime", Value::Scalar(-1.0 / 30.0)),
+        ("numberOfEchoes", Value::Scalar(1.0)),
+        ("startingIntensity", Value::Scalar(0.5)),
+        ("decay", Value::Scalar(0.5)),
+    ];
+    super::add_effect_200(&mut p, &mut pre, "ec.time.echo", &echo);
+    p.comp_mut(cid).unwrap().layers.push(pre);
+    let visits = [(0, 0.25), (0, 0.75), (2, 0.25), (2, 0.75), (0, 0.25), (1, 0.5)];
+    let keys = visits.iter().enumerate().map(|(i, &(n, w))| Keyframe::new(at(i as i64), Value::Scalar((n as f64 + w) / 30.0)).hold());
+    remap(&mut p, cid, keys.collect());
+
+    let plain = Renderer::new(&p, &crate::NoFootage, RenderOpts::default());
+    let dense = |index: usize| {
+        let (n, w) = visits[index];
+        effectcraft_raster::flow::mix(&plain.comp_frame(item, at(n)), &plain.comp_frame(item, at(n + 1)), w as f32)
+    };
+    let cache = crate::LayerCache::default();
+    let mut r = Renderer::new(&p, &crate::NoFootage, RenderOpts::default());
+    r.cache = Some(&cache);
+    r.job = Some(1);
+    for i in [2, 3, 1, 5, 4, 2, 1] {
+        let now = dense(i);
+        let previous = dense(i - 1);
+        let actual = r.comp_frame(cid, at(i as i64));
+        assert!(now.data.iter().any(|p| p[3] > 0.0));
+        assert_eq!(actual.data.len(), now.data.len());
+        for ((a, b), pixel) in now.data.iter().zip(&previous.data).zip(&actual.data) {
+            for c in 0..4 {
+                let expected = 0.5 * a[c] + 0.25 * b[c];
+                assert!((pixel[c] - expected).abs() < 1e-6, "visit {i}: {pixel:?} vs {a:?} and {b:?}");
+            }
+        }
+    }
+}
+
 /// Fast-conformed footage (30 fps interpreted as 300 fps) averages every source frame a comp frame spans, for Frame Mix and Pixel Motion.
 #[test]
 fn frame_mix_averages_every_frame_of_fast_conformed_footage() {
