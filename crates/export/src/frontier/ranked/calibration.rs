@@ -146,7 +146,7 @@ pub async fn calibrate_async<'a>(
         let target = preflight(&pass, source).map_err(Status::Failed)?;
         let review =
             Review { floors: &floors, groups: &groups, budget: Budget { max_bits: u64::MAX, max_encode_us: u64::MAX }, limits: &limits, previous: None };
-        let receipt = run.export(trials.len(), pass, &target, None, Some(&pictures), Some(review)).await?;
+        let receipt = run.export(trials.len(), pass, &target, None, Some(super::super::Sharing::Across(&pictures)), Some(review)).await?;
         let wall = before.elapsed();
         let encode = receipt.report.timing.encode_seconds.ok_or_else(unsupported)?;
         // The first trial's wall already includes rendering. Setup was

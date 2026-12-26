@@ -333,6 +333,50 @@ complexity, codec behavior, storage and thread contention can all change
 between passes. A higher resolution does not establish better perceptual
 quality. Thin text, grain and small moving marks require particular care.
 
+## Recurring poses and motion blur
+
+The adaptive exporter can retain up to eight distinct pictures in a single
+CPU movie of 8 to 1,024 frames at or below native resolution. It considers strict
+8-bit RGB jobs with the built-in H.264 or uncompressed MOV encoder and no
+disk packet cache. It requires at least three times as many consecutive
+runs as distinct poses. The usual path already handles adjacent holds.
+Each preview and the requested delivery start with an empty dictionary.
+The entire proof runs independently for each movie.
+
+The proof compares every sampled tick against representative ticks from
+earlier windows. It includes each active layer's position, opacity and
+supported tint control, even for a matte source with its video switch off.
+It accepts a limited set of generated artwork and single-level track mattes.
+It makes no assumptions about pixel coverage after scaling. Expressions,
+footage, adjustments, deep rendering and alpha output stay on the usual path.
+A one-frame event still matters at every sampled time.
+The explicit half-rate option can omit an event between samples.
+
+For motion blur, the proof accepts up to two visible, unfiltered solids
+with constant opacity on timelines of at most 256 output frames. A solid
+can have a separately evaluated track matte. A hidden matte source that
+itself uses motion blur falls back. The renderer computes the same scaled
+source geometry and adaptive placement matrices it would use when drawing.
+Every exposure must agree in sample count, order and every matrix bit.
+Two frames with the same position and the same shutter endpoints can still
+show different motion midway through the exposure. Stop requests and the
+time budget are checked between exposure evaluations.
+
+The retention ceiling is 32 MiB, further limited by available memory and
+the job cache budget. H.264 keeps its continuous encoder and original
+submission order. For uncompressed MOV, a second allocation per pose may
+hold its padded RGB packet when both fit. Every original sample still goes
+to the writer. Each packet lookup requires the original picture allocation.
+
+The CLI publication field `cycleFrames` counts reused encoder inputs within
+this movie. It includes adjacent repeats when the dictionary is active.
+It cannot tell how many draws the normal exporter would have skipped.
+Compare with a direct export at the same resolution and frame rate.
+A larger level may exceed the retention budget or need more distinct poses
+because its adaptive shutter samples differ. A fast preview can then make a
+pixel-based forecast optimistic. Supply a measured delivery estimate when available.
+Neither render speed nor end-to-end speed has been measured.
+
 ## Keeping full resolution for held artwork
 
 Call `frontier::export_held_async(offer, delivery, budget, cancel, notify)`

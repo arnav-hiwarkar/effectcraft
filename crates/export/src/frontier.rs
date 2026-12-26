@@ -13,12 +13,14 @@ use crate::{Channels, Comp, ExportError, Job, Progress, RenderLog, Report, io, w
 
 mod adaptive;
 mod audit;
+mod cycle;
 mod held;
 mod pictures;
 pub mod ranked;
 
 pub use adaptive::{ProxyLadder, export_adaptive_async, export_proxy_async};
 pub use audit::{Audit, Observation};
+pub(crate) use cycle::Cycle;
 pub use held::{HeldPreview, export_held_async};
 pub(crate) use pictures::Pictures;
 
@@ -52,6 +54,8 @@ pub struct Publication {
     /// Exact encoder inputs borrowed from a previous pass in this request.
     /// Separate from disk packet hits and in-movie replay.
     pub shared_frames: u64,
+    /// Encoder submissions supplied by recurring poses within this movie.
+    pub cycle_frames: u64,
     /// Only audited previews carry measured data, in shot order.
     pub observations: Vec<Observation>,
     /// Elapsed since the entire request began, sampled after publication.
@@ -125,6 +129,12 @@ struct Run<'a> {
     notify: &'a mut dyn FnMut(Event<'_>) -> bool,
 }
 
+#[derive(Clone, Copy)]
+enum Sharing<'a> {
+    WithinMovie,
+    Across(&'a Arc<Pictures>),
+}
+
 impl Run<'_> {
     fn finish(&self, status: Status, delivery_index: usize, published: Vec<Publication>) -> Outcome {
         let elapsed = self.start.elapsed();
@@ -166,7 +176,7 @@ impl Run<'_> {
         pass: Pass<'_>,
         destination: &Path,
         expires: Option<Instant>,
-        pictures: Option<&Arc<Pictures>>,
+        sharing: Option<Sharing<'_>>,
         review: Option<audit::Review<'_>>,
     ) -> Result<Publication, Status> {
         self.admit(&pass.job, pass.estimate, expires)?;
@@ -178,6 +188,12 @@ impl Run<'_> {
         // Opening the staging directory can itself consume the available slack.
         self.admit(&job, pass.estimate, expires)?;
         let mut interrupted = None;
+        let pictures = match sharing {
+            Some(Sharing::Across(pictures)) => Some(pictures),
+            _ => None,
+        };
+        let (start, budget) = (self.start, self.budget);
+        let mut cycle_frames = 0;
         let warm = pictures.is_some_and(|p| p.ready());
         let before = pictures.map_or(0, |p| p.hits());
         let result = crate::export_with_setup(
@@ -191,8 +207,15 @@ impl Run<'_> {
             crate::kept::RateReuse::Whole,
             false,
             Default::default(),
-            |cx| cx.frontier_pictures = pictures.cloned(),
             |cx| {
+                cx.frontier_pictures = pictures.cloned();
+                if matches!(sharing, Some(Sharing::WithinMovie)) {
+                    let ready = || start.elapsed() < budget && !cancel.stopped.load(Ordering::Acquire);
+                    cx.frontier_cycle = cx.timed(crate::pipeline::Stage::Render, || Cycle::new(cx, ready));
+                }
+            },
+            |cx| {
+                cycle_frames = cx.frontier_cycle.as_ref().map_or(0, Cycle::hits);
                 if let Some(pictures) = pictures {
                     pictures.finish(cx);
                 }
@@ -234,7 +257,7 @@ impl Run<'_> {
         self.remaining(&job)?;
         fs::hard_link(&stage.movie, destination).map_err(|e| Status::Failed(io(e)))?;
         let elapsed = self.start.elapsed();
-        Ok(Publication { index, report, shared_frames, observations, elapsed })
+        Ok(Publication { index, report, shared_frames, cycle_frames, observations, elapsed })
     }
 
     fn record(&mut self, publication: Publication, published: &mut Vec<Publication>, delivery: bool) -> Result<(), Status> {
@@ -280,7 +303,7 @@ impl Run<'_> {
             None
         };
         for (index, (pass, destination)) in passes.into_iter().zip(destinations).enumerate() {
-            let publication = match self.export(index, pass, &destination, None, pictures.as_ref(), None).await {
+            let publication = match self.export(index, pass, &destination, None, pictures.as_ref().map(Sharing::Across), None).await {
                 Ok(p) => p,
                 Err(reason) => return reason,
             };
