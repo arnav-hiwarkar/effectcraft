@@ -227,6 +227,31 @@ pub fn encode(
     mut source: impl FnMut(u32) -> io::Result<I420>,
     consume: impl FnMut(Packet) -> io::Result<()>,
 ) -> io::Result<DrainReceipt> {
+    encode_recycling(
+        request,
+        install,
+        sha256,
+        cancelled,
+        |index, previous| {
+            drop(previous);
+            source(index)
+        },
+        consume,
+    )
+}
+
+/// Like [encode], but the source receives the previous picture once the
+/// writer has finished with all three planes. The first one is empty.
+/// Reuse the allocation or return it to a producer. A returned buffer
+/// says nothing about packet availability or output validity.
+pub fn encode_recycling(
+    request: Request,
+    install: Install<'_>,
+    sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>,
+    cancelled: &AtomicBool,
+    mut source: impl FnMut(u32, I420) -> io::Result<I420>,
+    consume: impl FnMut(Packet) -> io::Result<()>,
+) -> io::Result<DrainReceipt> {
     request.validate()?;
     run(
         request,
@@ -235,7 +260,7 @@ pub fn encode(
         cancelled,
         ring::Slots::owned(),
         |index, frame| {
-            *frame = source(index)?;
+            *frame = source(index, std::mem::take(frame))?;
             Ok(())
         },
         consume,

@@ -112,3 +112,33 @@ fn an_expression_can_fail_after_key_planning() {
     assert_ne!(hidden, r.comp_frame(outer, Tick::ZERO), "evaluation failure restores the underlying opacity");
     assert!(planned.is_none());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_nested_file_parameter_requires_rechecking_the_planned_picture() {
+    let (mut p, outer, inner) = nested();
+    let tint = effect(&mut p, "ec.color.tint");
+    p.comp_mut(inner).unwrap().layers[0].props.sub_mut("effects").unwrap().children.push(tint.into());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("grade.cube");
+    let mut lut = effect(&mut p, "ec.utility.applylut");
+    lut.prop_mut("lut").unwrap().value = Value::Str(path.to_string_lossy().into_owned());
+    let check = |p: &Project| {
+        let r = Renderer::new(p, &NoFootage, RenderOpts::default());
+        FrameKeys::new(&r, outer).stable_inputs()
+    };
+    assert!(check(&p));
+    let other = p.comp(inner).unwrap().clone();
+    let unrelated = p.add_item("Unrelated", Label::Red, None, ItemKind::Comp(other.into()));
+    p.comp_mut(unrelated).unwrap().layers[0].props.sub_mut("effects").unwrap().children.push(lut.clone().into());
+    assert!(check(&p));
+
+    p.comp_mut(inner).unwrap().layers[0].props.sub_mut("effects").unwrap().children.push(lut.into());
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let plan = FrameKeys::new(&r, outer);
+    assert!(!plan.stable_inputs());
+    let planned = r.frame_key(outer, Tick::ZERO, &plan).unwrap();
+    // Only the existence of this file matters to the address walk.
+    std::fs::File::create(path).unwrap();
+    assert_ne!(planned, r.frame_key(outer, Tick::ZERO, &plan).unwrap());
+}

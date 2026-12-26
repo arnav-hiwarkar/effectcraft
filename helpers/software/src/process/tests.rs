@@ -127,3 +127,47 @@ fn only_clean_master_synthesis_supplies_a_reopenable_private_table() -> io::Resu
     assert_eq!(std::fs::read(&second)?, bytes);
     Ok(())
 }
+
+#[test]
+fn owned_source_gets_the_completed_planes_back_even_before_first_output() -> io::Result<()> {
+    let request = request(2);
+    let mut receipt = DrainReceipt::new(request, [0; 32], None);
+    let (input, frames) = mpsc::sync_channel::<I420>(1);
+    let mut pending = VecDeque::new();
+    let mut original = None;
+    pump(
+        input,
+        || {
+            if let Some(event) = pending.pop_front() {
+                return Ok(event);
+            }
+            let frame = frames.try_recv().map_err(io::Error::other)?;
+            if frame.pts != 0 {
+                assert_eq!(frame.y[0], 99);
+                pending.extend([packet(0, 2), packet(1, 2), Event::InputClosed, Event::Eof]);
+            }
+            Ok(Event::Written(frame))
+        },
+        &mut receipt,
+        &AtomicBool::new(false),
+        Slots::owned().free,
+        |index, frame| {
+            if index == 0 {
+                frame.y = vec![42; 64 * 64];
+                frame.u = vec![90; 32 * 32];
+                frame.v = vec![150; 32 * 32];
+                original = Some((frame.y.as_ptr(), frame.u.as_ptr(), frame.v.as_ptr()));
+            } else {
+                assert_eq!(original, Some((frame.y.as_ptr(), frame.u.as_ptr(), frame.v.as_ptr())));
+                assert_eq!((frame.y[0], frame.u[0], frame.v[0]), (42, 90, 150));
+                frame.y.fill(99);
+            }
+            frame.pts = u64::from(index) * u64::from(request.fps_den);
+            Ok(())
+        },
+        |_| Ok(()),
+    )?;
+    assert_eq!(receipt.packets, request.frames);
+    assert!(receipt.peak_outstanding > 1);
+    Ok(())
+}

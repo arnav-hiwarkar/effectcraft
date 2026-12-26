@@ -1,21 +1,24 @@
-//! Private WebM stages from shared packets or independent ladder encoders.
+//! Private movie stages from identical MP4s, shared packets or independent ladder encoders.
 //! Only a successful leader can hand stages to the queue.
 
+mod copies;
 mod ladder;
+pub use copies::export_av1_copies;
 pub use ladder::export_av1_ladder;
 
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use effectcraft_project::render_queue::WebmVideoCodec;
+use craft_media::isobmff::WriteSample;
+use effectcraft_project::render_queue::{OpusApplication, WebmVideoCodec};
 use effectcraft_time::{FrameRate, Tick};
 
 use super::Block;
 use crate::admission::Window;
 use crate::credits::{self, Permit, Stage};
-use crate::encode::{Av1Muxes, Packet, output_codes};
-use crate::out::{Out, Written};
+use crate::encode::{Av1Muxes, output_codes};
+use crate::out::{Broadcast, Out, Written};
 use crate::webm::cluster::{Packet as WebmPacket, write_clusters};
 use crate::webm::{OpusTrack, frame_ms, patch_segment, video_track, webm_head};
 use crate::{Channels, Cx, ExportError, Job, OutputFormat, OutputModule, Progress, RenderLog, Report, Result, io};
@@ -61,16 +64,28 @@ fn fresh(path: &str) -> bool {
 /// A private, complete file. Dropping it abandons the stage. No public name
 /// is created until the owner reaches this output in the queue.
 #[must_use]
-pub struct StagedWebm {
+pub struct StagedMovie {
+    recipe: Option<Box<OutputModule>>,
     written: Written,
     report: Option<Report>,
 }
 
-impl StagedWebm {
+/// Existing name for the AV1 WebM staging API.
+pub use StagedMovie as StagedFile;
+pub use StagedMovie as StagedWebm;
+
+impl StagedMovie {
+    pub(crate) fn open(report: Report) -> Result<(Out<'static>, Self)> {
+        let path = report.path.clone();
+        let mut stage = Self { recipe: None, written: Written::default(), report: Some(report) };
+        let file = stage.written.fresh_stream(&path)?;
+        Ok((file, stage))
+    }
+
     /// Use the queue slot's stop flag and ordinary failure diagnostic.
     pub fn publish_for(self, job: &Job<'_>) -> Result<Report> {
-        if self.report.as_ref().is_none_or(|r| r.path != job.path) || job.sink.is_some() {
-            return Err(io("staged WebM destination does not match the queue slot"));
+        if self.report.as_ref().is_none_or(|r| r.path != job.path) || self.recipe.as_deref().is_some_and(|output| output != job.output) || job.sink.is_some() {
+            return Err(io("staged destination does not match the queue slot"));
         }
         let start = web_time::Instant::now();
         let result = self.publish(job.options.stop);
@@ -90,16 +105,16 @@ impl StagedWebm {
                 None => error,
             });
         }
-        self.report.take().ok_or_else(|| io("missing WebM report"))
+        self.report.take().ok_or_else(|| io("missing movie report"))
     }
 }
 
-impl Drop for StagedWebm {
+impl Drop for StagedMovie {
     fn drop(&mut self) {
         if self.report.is_some()
             && let Some(why) = self.written.remove()
         {
-            log::warn!("queue fanout could not remove a private WebM stage: {why}");
+            log::warn!("queue fanout could not remove a private output stage: {why}");
         }
     }
 }
@@ -109,6 +124,8 @@ struct Writer {
     file: Out<'static>,
     stage: StagedWebm,
     audio: OpusTrack,
+    // All the inputs to webm::opus_encoder. Disabled tracks carry no audio.
+    soundtrack: Option<(u8, u32, OpusApplication)>,
     // Some (even when empty) means we already mixed through the original
     // group boundary. In particular, never drain the Opus tail twice.
     pending: Option<Vec<Block>>,
@@ -124,16 +141,18 @@ impl Writer {
         let (head, size_pos, start) = webm_head(audio.duration_ms(rate, total), video, &audio);
         let (width, height) = output.output_size(comp, job.settings);
         let report = Report { path: path.into(), width, height, frames: total, audio: audio.enabled(), ..Default::default() };
-        let mut stage = StagedWebm { written: Written::default(), report: Some(report) };
-        let mut file = stage.written.fresh_stream(path)?;
+        let (mut file, stage) = StagedFile::open(report)?;
         file.write_all(&head).map_err(io)?;
-        Ok(Self { file, stage, audio, pending: None, size_pos, len: head.len() as u64 - start })
+        let soundtrack = audio.enabled().then_some((output.audio_channels, output.opus_bitrate_kbps, output.opus_application));
+        Ok(Self { file, stage, audio, soundtrack, pending: None, size_pos, len: head.len() as u64 - start })
     }
 
-    fn group(&mut self, job: &Cx, video: &[Block], until: Tick, last: bool) -> Result<()> {
+    fn group(&mut self, job: &Cx, video: &[Block], until: Tick, last: bool, mix: &mut crate::webm::OpusMix) -> Result<()> {
         let mut sound = Vec::new();
-        self.audio.until(job, until, last, |ms, data, discard_ns| sound.push(Block { ms, track: 2, key: true, data, discard_ns }))?;
-        self.write_group(video, &sound)
+        job.timed(crate::pipeline::Stage::Audio, || {
+            self.audio.until_mixed(job, until, last, Some(mix), |ms, data, discard_ns| sound.push(Block { ms, track: 2, key: true, data, discard_ns }))
+        })?;
+        job.timed(crate::pipeline::Stage::Write, || self.write_group(video, &sound))
     }
 
     fn write_group<'a>(&mut self, video: &'a [Block], sound: impl IntoIterator<Item = &'a Block>) -> Result<()> {
@@ -145,7 +164,15 @@ impl Writer {
     // Split only the container. Audio effects and Opus padding depend on the
     // original mix boundaries. Keep equal-time audio for the next video block
     // so the normal (time, track) ordering survives an early drain.
-    fn write_slice<'a>(&mut self, job: &Cx, video: impl Iterator<Item = WebmPacket<'a>>, until: Tick, last: bool, next_ms: Option<i64>) -> Result<()> {
+    fn write_slice<'a>(
+        &mut self,
+        copies: &mut [Writer],
+        job: &Cx,
+        video: impl Iterator<Item = WebmPacket<'a>>,
+        until: Tick,
+        last: bool,
+        next_ms: Option<i64>,
+    ) -> Result<usize> {
         let mut sound = match self.pending.take() {
             Some(sound) => sound,
             None => {
@@ -157,7 +184,15 @@ impl Writer {
         let count = next_ms.map_or(sound.len(), |ms| sound.partition_point(|b| b.ms < ms));
         let mut blocks: Vec<_> = video.collect();
         blocks.extend(sound[..count].iter().map(Block::packet));
-        write_clusters(&mut self.file, &mut self.len, &mut blocks, |b| *b)?;
+        // Identical tracks also have identical headers and segment lengths.
+        // Each destination keeps its own file, journal and final seek.
+        let mut out = Broadcast { first: &mut self.file, copies: copies.iter_mut().map(|w| &mut w.file).collect() };
+        write_clusters(&mut out, &mut self.len, &mut blocks, |b| *b)?;
+        let copied = out.copies.len();
+        drop(out);
+        for writer in copies.iter_mut().take(copied) {
+            writer.len = self.len;
+        }
         if next_ms.is_some() {
             // Only a pressure split retains audio across sample calls. Bound
             // both payload and descriptors per follower, even at very low fps.
@@ -168,7 +203,7 @@ impl Writer {
             }
             self.pending = Some(sound.split_off(count));
         }
-        Ok(())
+        Ok(1 + copied)
     }
 
     fn finish(mut self, encoder: String, renderer: &str) -> Result<StagedWebm> {
@@ -229,7 +264,7 @@ impl Av1Muxes for Batch<'_> {
         }
     }
 
-    fn sample(&mut self, job: &Cx, packet: &Packet, window: &Window<'_>) {
+    fn sample(&mut self, job: &Cx, packet: WriteSample<'_>, window: &Window<'_>) {
         if self.seen >= self.total {
             self.ready.clear();
             return;
@@ -237,9 +272,9 @@ impl Av1Muxes for Batch<'_> {
         if self.active.is_empty() {
             return;
         }
-        if packet.cto != 0
+        if packet.composition_offset != 0
             || packet.data.is_empty()
-            || (self.seen == 0 && !packet.key)
+            || (self.seen == 0 && !packet.is_sync)
             || !job.sound()
             || job.options.stop.is_some_and(|s| s.load(Ordering::Relaxed))
         {
@@ -256,7 +291,7 @@ impl Av1Muxes for Batch<'_> {
         let split = self.seen < end;
         if split && packet.data.len() <= MAX_GROUP_BYTES - self.bytes && self.reserve(packet.data.len()) {
             self.bytes += packet.data.len();
-            self.group.push(Block { ms, track: 1, key: packet.key, data: packet.data.clone(), discard_ns: 0 });
+            self.group.push(Block { ms, track: 1, key: packet.is_sync, data: packet.data.to_vec(), discard_ns: 0 });
             return;
         }
         let Some(comp) = job.comp() else {
@@ -267,17 +302,29 @@ impl Av1Muxes for Batch<'_> {
         let until = if last { job.settings.span(comp).1 } else { job.settings.frame_time(comp, end) };
         let next_ms = split.then(|| frame_ms(self.rate, self.seen));
         self.splits += u64::from(split);
-        let tail = WebmPacket { ms, track: 1, key: packet.key, prev_ms: None, data: &packet.data, alpha: None, discard_ns: 0 };
+        let tail = WebmPacket { ms, track: 1, key: packet.is_sync, prev_ms: None, data: packet.data, alpha: None, discard_ns: 0 };
         // Writes consume the borrow here. Only the bounded file worker may
         // buffer output, never a task waiting on the encoder pool.
-        for (index, writer) in self.active.iter_mut().enumerate() {
+        // The active list can only lose a suffix. Each run therefore keeps
+        // its first Opus state through every group, including early drains.
+        let mut keep = 0;
+        for run in self.active.chunk_by_mut(|a, b| a.soundtrack == b.soundtrack) {
+            let Some((writer, copies)) = run.split_first_mut() else { break };
             let video = self.group.iter().map(Block::packet).chain([tail]);
-            if let Err(e) = writer.write_slice(job, video, until, last, next_ms) {
-                log::info!("queue fanout abandoned a WebM group: {e}");
-                self.active.truncate(index);
-                break;
+            match writer.write_slice(copies, job, video, until, last, next_ms) {
+                Ok(n) => {
+                    keep += n;
+                    if n < run.len() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    log::info!("queue fanout abandoned a WebM group: {e}");
+                    break;
+                }
             }
         }
+        self.active.truncate(keep);
         self.bytes = 0;
         self.group.clear();
         self.permits.clear();
@@ -295,7 +342,19 @@ impl Av1Muxes for Batch<'_> {
     }
 }
 
-fn targets<'a>(
+pub(crate) fn targets<'a>(
+    job: &Job<'_>,
+    followers: &[(&'a OutputModule, &'a str)],
+    total: u64,
+    compatible: impl Fn(&OutputModule, &OutputModule) -> bool,
+) -> Vec<(&'a OutputModule, &'a str)> {
+    if job.options.storage.is_some() || !job.options.overflow.is_empty() || job.accel.is_some() {
+        return Vec::new();
+    }
+    file_targets(job, followers, total, compatible)
+}
+
+fn file_targets<'a>(
     job: &Job<'_>,
     followers: &[(&'a OutputModule, &'a str)],
     total: u64,
@@ -309,11 +368,11 @@ fn targets<'a>(
         && !job.settings.skip_existing
         && !options.staged_timeline
         && options.hardware.is_none()
-        && options.kept.is_none()
-        && options.storage.is_none()
-        && options.overflow.is_empty()
+        // Cached MP4 samples also reach the packet muxes. A ladder needs
+        // actual source images, which a cached WebM leader can skip.
+        // Audio-only jobs never read encoded video from the attached cache.
+        && (options.kept.is_none() || job.output.format == OutputFormat::Av1 || job.output.format.is_audio_only())
         && job.sink.is_none()
-        && job.accel.is_none()
         && fresh(job.path)
     {
         for &(output, path) in followers.iter().take(MAX_FOLLOWERS) {

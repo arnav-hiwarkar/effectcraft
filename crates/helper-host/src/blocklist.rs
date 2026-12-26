@@ -28,6 +28,7 @@ struct State {
     blocked: Vec<String>,
     loaded: bool,
     refused: HashMap<u64, Instant>,
+    retry_generation: u64,
 }
 
 fn state() -> &'static Mutex<State> {
@@ -116,15 +117,28 @@ pub fn blocked() -> Vec<String> {
 const RETRY_AFTER: Duration = Duration::from_secs(5);
 const MAX_REFUSALS: usize = 128;
 
-pub(crate) fn recently_refused(plan: u64) -> bool {
-    lock(state()).refused.get(&plan).is_some_and(|at| at.elapsed() < RETRY_AFTER)
+#[derive(Clone, Copy)]
+pub(crate) struct ProbeTicket {
+    plan: u64,
+    generation: u64,
 }
 
-pub(crate) fn note_refusal(plan: u64) {
+pub(crate) fn begin_probe(plan: u64) -> Option<ProbeTicket> {
+    let s = lock(state());
+    let cached = s.refused.get(&plan).is_some_and(|at| at.elapsed() < RETRY_AFTER);
+    (!cached).then_some(ProbeTicket { plan, generation: s.retry_generation })
+}
+
+pub(crate) fn note_refusal(ticket: ProbeTicket) {
     let mut s = lock(state());
+    // An open can take longer than the interval between two Settings scans.
+    // A late reply from before Retry must not repopulate the cleared cache.
+    if s.retry_generation != ticket.generation {
+        return;
+    }
     s.refused.retain(|_, at| at.elapsed() < RETRY_AFTER);
     if s.refused.len() < MAX_REFUSALS {
-        s.refused.insert(plan, Instant::now());
+        s.refused.entry(ticket.plan).or_insert_with(Instant::now);
     }
 }
 
@@ -135,6 +149,7 @@ pub fn clear() {
     s.blocked.clear();
     s.crashes.clear();
     s.refused.clear();
+    s.retry_generation = s.retry_generation.wrapping_add(1);
     save(&s);
 }
 
@@ -150,7 +165,12 @@ mod tests {
         }
         assert!(note_crash(id));
         assert!(is_blocked(id) && blocked().iter().any(|b| b == id));
+        // Exercise both kinds of state with the same retry. Separate tests
+        // clearing the process-wide block list could race each other.
+        let pending = begin_probe(7).unwrap();
         clear();
         assert!(!is_blocked(id));
+        note_refusal(pending);
+        assert!(begin_probe(7).is_some());
     }
 }
