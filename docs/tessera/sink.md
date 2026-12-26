@@ -83,7 +83,7 @@ packet nor a shared picture proves that a conversion ran.
   The encoder fits the top-left overlap into the coded rectangle as it
   packs the runs. It clears any right or bottom padding to black after
   compositing real source pixels. An odd coded edge contributes fewer
-  samples to the last chroma cell. Full cells use the same runtime SIMD
+  samples to the last chroma cell. Dense runs use the same runtime SIMD
   dispatch as packed frames. This fit performs no resize or filtering.
   Deep sources going to eight bits keep their output dither. Only 8-bpc
   sources may take the byte route to ten-bit codes. Mean-colour chroma
@@ -92,6 +92,30 @@ packet nor a shared picture proves that a conversion ran.
   the scene renderer, field sampling, transfer, codec or packet cache.
   Bicubic sampling recomputes taps, which may cost more than the deleted
   traffic. Neither compilation, precision parity nor speed has been measured.
+
+## Horizontal runs in float images
+
+The planar writer can still receive a full float canvas after effects or
+compositing. For an even run of 32 to 128 real pixels, check each row
+independently. Matching endpoints are only a hint. Require bitwise equality
+of every RGBA sample with the first in its row. For dithered output, also
+require the packed colour to agree at both extremes of the noise range.
+The quantizer is monotone in that range. A fractional grey may fail this
+test even if the entire image has a single colour.
+
+Convert the first horizontal cell with its real samples and copy the
+result through the run. Each row retains its own luma. A single final
+row uses its own two-sample chroma. Mixed padding, odd run lengths and
+failed comparisons keep the full conversion. No samples carry across runs.
+
+A qualifying 128-pixel run converts one of 64 cells. On a 3840×3 strip
+that is 300 plane quantizations instead of 19,200 if all runs qualify.
+The regression test counts calls and compares the planes against ordinary
+conversion, then changes one interior pixel per run. The count is a model
+until the test runs. Exact comparison still reads the entire source, and
+late mismatches can cost an extra read of the run. Measure flat cards,
+moving text, dense footage and nearly flat runs separately before drawing
+conclusions about export time.
 
 ## Byte canvases and sparse coverage
 

@@ -18,7 +18,12 @@ previous submission's widened input exactly.
 
 1. A repeated allocation on consecutive lane submissions earns a probe.
    A weak handle keeps the allocation identity unique without retaining
-   its pixel buffers. The encoder still encodes the first P picture normally.
+   its pixel buffers. For uncached Main, another route compares every packed
+   byte with the previous widened Y, Cb and Cr planes. The scratch must
+   belong to the immediately preceding submission. A match avoids writing
+   the same words again. This can catch held output from a changing matte
+   or expression even when the renderer has no proof of a hold. The encoder
+   still encodes the first P picture normally.
 2. Compare all filtered Y, Cb and Cr samples before and after that encode.
    The complete coded reference must match. The visible source can differ
    from the reconstruction. A hold may need many attempts or never qualify.
@@ -45,8 +50,11 @@ wavefront syntax, reordering, bitrate control and long-term references.
 
 ## Cost and controls
 
-A temporary reference copy costs three bytes per visible pixel, capped
-at 32 MiB per lane. Release it before retaining a sample of at most 1 MiB.
+On Main and Main10, if the previous filtered reference exactly matches
+the input, the probe borrows the input across the synchronous encode and
+compares the new reference against it. Otherwise a temporary reference
+copy costs three bytes per visible pixel, capped at 32 MiB per lane.
+Release it before retaining a sample of at most 1 MiB.
 Each allocation needs a memory reservation. When denied, continue ordinary
 encoding. Repeated failed probes can cost memory bandwidth. A hit can
 avoid widening when no group cache needs the packed picture. During
@@ -65,8 +73,8 @@ and measure wall time, peak memory, and dense regressions separately.
 | --- | --- |
 | Title, cards | Long flat hold, lossy lettering that keeps refining, first IDR and short tail |
 | Moving, demo | Resume motion after the hold, change only chroma, switch lanes, miss late in a replayed group |
-| Footage, heavy effects | Changing allocations and unstable references should pay no repeated full-frame probe without an actual shared input |
-| UHD | A 3840 × 2160 probe copies 24,883,200 bytes. Include parallel lanes and denial under pressure |
+| Footage, heavy effects | Try fresh allocations, an animated matte under an opaque layer and a one-code shutter change. Measure a late plane mismatch that scans most of the frame before widening. |
+| UHD | A 3840 × 2160 Main match reads 12,441,600 source bytes and 24,883,200 widened bytes. An exact filtered reference also avoids a 24,883,200-byte temporary copy. Include parallel lanes and denial under pressure. |
 | Main10 | Change just the low bit of the last chroma word. Require a fresh encode |
 | Odd or padded | Respect normal output sizing. A cropped reconstruction cannot establish equality of hidden coded samples |
 | Alpha and hardware | Use the ordinary path |
@@ -91,11 +99,28 @@ pictures and lossless patches remain subject to the same cache limit.
 During group fill, a matching owner can supply an already widened full
 picture. A patch's base alone cannot supply that picture. During replay,
 a matching owner can bypass widening and all three plane comparisons. A
-fresh owner verified in a neighboring slot can also qualify if both slots
+fresh owner verified in any slot can also qualify if both slots
 share the very same base and the same patch, or both share the base with
 no patch. Each hit emits the requested slot's own timed sample. The
 ordinary encoder handles partial tails and the cache remains disabled for
 single-group lanes.
+
+Alternating graphics can recur within one group. When retaining a full
+picture at each position would exceed the payload budget, capture also
+looks for earlier matching pictures beyond the immediately preceding
+one. With a new owner, three samples per plane and the first changed
+block of each patched plane can rule candidates out. At most two older
+candidates get a full comparison, including every unchanged span. A miss
+takes the usual patch, full storage or cache refusal path. Sharing saves
+only input storage. Every position retains and pays for its own packet.
+
+For example, five distinct buffers holding 3840 × 2160 4:2:0 words take
+124,416,000 bytes before packets, above the 96 MiB cache ceiling. Two
+retained pictures for an alternating A–B sequence take 49,766,400 bytes
+plus packets. This is a storage calculation. For a tenfold encoder-stage
+gain over twelve equal-cost groups, first capture and all eleven verified
+replays together must cost at most 1.2 ordinary groups. Include fresh
+allocations and a moving subject on a common background in the trial.
 
 On divergence the encoder still processes the entire matching prefix.
 The first sparse submission seeds one scratch picture from the group
