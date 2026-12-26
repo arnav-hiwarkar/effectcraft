@@ -5,7 +5,7 @@ use crate::{Packet, Picture, Provider, Request};
 mod av1;
 mod hevc;
 
-const MAX_PACKET: usize = 16 * 1024 * 1024;
+pub(super) const MAX_PACKET: usize = 16 * 1024 * 1024;
 
 fn malformed(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
