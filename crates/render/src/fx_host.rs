@@ -224,6 +224,10 @@ impl EffectHost for FxHost<'_, '_, '_> {
     }
 
     fn self_at(&self, layer_time: f64, effects: usize) -> Option<Buf> {
+        self.self_at_shared(layer_time, effects).map(Arc::unwrap_or_clone)
+    }
+
+    fn self_at_shared(&self, layer_time: f64, effects: usize) -> Option<Arc<Buf>> {
         if self.r.depth > MAX_FX_DEPTH || self.layer.switches.adjustment {
             return None;
         }
@@ -231,7 +235,7 @@ impl EffectHost for FxHost<'_, '_, '_> {
         let t = self.layer.comp_time(Tick::from_seconds_f64(layer_time));
         let ctx = self.ctx.at(t);
         let sub = Renderer { compact: self.r.compact_for(&ctx, self.layer), ..self.r.nested() };
-        sub.layer_input(&ctx, self.layer, n).map(|b| (*b).clone())
+        sub.layer_input(&ctx, self.layer, n)
     }
 
     fn aux(&self) -> Option<Arc<effectcraft_raster::AuxChannels>> {

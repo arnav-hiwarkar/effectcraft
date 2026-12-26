@@ -683,6 +683,11 @@ pub trait EffectHost: Sync {
     fn self_at(&self, _layer_time: f64, _effects: usize) -> Option<Buf> {
         None
     }
+    /// Read-only counterpart of [`EffectHost::self_at`]. A cached input can
+    /// share its pixels and geometry until this temporal window is complete.
+    fn self_at_shared(&self, layer_time: f64, effects: usize) -> Option<std::sync::Arc<Buf>> {
+        self.self_at(layer_time, effects).map(std::sync::Arc::new)
+    }
     /// Layer `id` of the same composition at comp time `comp_time` (seconds), like
     /// [`EffectHost::layer`] but at another time.
     fn layer_at(&self, _id: u64, _comp_time: f64, _masks_and_effects: bool) -> Option<LayerPixels> {

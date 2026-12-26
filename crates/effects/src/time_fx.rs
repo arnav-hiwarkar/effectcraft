@@ -14,6 +14,8 @@
 //!
 //! [`EffectHost::self_at`]: crate::EffectHost::self_at
 
+use std::sync::Arc;
+
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 use effectcraft_raster::{Image, Px};
@@ -178,11 +180,11 @@ fn fetch_with(ctx: &EffectCtx, times: &[f64], effects: usize) -> Option<Frames> 
     Some(place_frames(grid, &bufs, times))
 }
 
-type TimedBuffers = Vec<(i64, Option<Buf>)>;
+type TimedBuffer = (i64, Option<Arc<Buf>>);
 
 /// Measure the union from the pixels returned at each requested time. In
 /// particular, a remap can put an interior sample beyond both endpoints.
-fn fetch_grid(ctx: &EffectCtx, times: &[f64], effects: usize) -> Option<(Buf, TimedBuffers)> {
+fn fetch_grid(ctx: &EffectCtx, times: &[f64], effects: usize) -> Option<(Buf, Vec<TimedBuffer>)> {
     let host = ctx.env.host?;
     // Dedupe times (sub-microsecond differences are the same frame), but ask the host for a time as given: the
     // microsecond can round a frame's start down into the frame before (at 24 fps every third frame, #4617).
@@ -190,7 +192,7 @@ fn fetch_grid(ctx: &EffectCtx, times: &[f64], effects: usize) -> Option<(Buf, Ti
     uniq.sort_by_key(|&(k, _)| k);
     uniq.dedup_by_key(|&mut (k, _)| k);
     // Every effect before this one (the host bounds the count to them).
-    let bufs: Vec<(i64, Option<Buf>)> = uniq.iter().map(|&(k, t)| (k, host.self_at(t, effects))).collect();
+    let bufs: Vec<TimedBuffer> = uniq.iter().map(|&(k, t)| (k, host.self_at_shared(t, effects))).collect();
     let first = bufs.iter().find_map(|(_, b)| b.as_ref())?;
     let scale = first.scale;
     // Union of every frame's extent in layer pixels (offset = where layer (0,0) sits).
@@ -250,7 +252,7 @@ impl<'a> TimePlacement<'a> {
     }
 }
 
-fn place_frames(grid: Buf, bufs: &[(i64, Option<Buf>)], times: &[f64]) -> Frames {
+fn place_frames(grid: Buf, bufs: &[TimedBuffer], times: &[f64]) -> Frames {
     let (w, h) = (grid.img.width, grid.img.height);
     let place = |b: &Buf| -> Image {
         let source = TimePlacement::new(&grid, b);
@@ -265,7 +267,7 @@ fn place_frames(grid: Buf, bufs: &[(i64, Option<Buf>)], times: &[f64]) -> Frames
         });
         out
     };
-    let placed: Vec<(i64, Image)> = bufs.iter().map(|(k, b)| (*k, b.as_ref().map(place).unwrap_or_else(|| Image::new(w, h)))).collect();
+    let placed: Vec<(i64, Image)> = bufs.iter().map(|(k, b)| (*k, b.as_deref().map(place).unwrap_or_else(|| Image::new(w, h)))).collect();
     let imgs = times
         .iter()
         .map(|t| {
@@ -335,7 +337,7 @@ fn echo(ctx: &EffectCtx, b: Buf) -> Buf {
 /// Each sample borrows its own rectangle. Duplicate times still contribute
 /// once per weight. Check every rectangle before touching the output so a
 /// fractional offset or a clipped union can use the original resampler.
-fn echo_aligned(grid: &mut Buf, bufs: &[(i64, Option<Buf>)], times: &[f64], weights: &[f32], op: u32) -> bool {
+fn echo_aligned(grid: &mut Buf, bufs: &[TimedBuffer], times: &[f64], weights: &[f32], op: u32) -> bool {
     if !grid.scale.is_finite() || grid.scale <= 0.0 || grid.img.is_empty() {
         return false;
     }
@@ -397,13 +399,13 @@ fn echo_aligned(grid: &mut Buf, bufs: &[(i64, Option<Buf>)], times: &[f64], weig
 
 /// A fractional or differently scaled sample still needs the full grid,
 /// but only its current pixel must exist at the time of accumulation.
-fn echo_resampled(mut grid: Buf, bufs: &[(i64, Option<Buf>)], times: &[f64], weights: &[f32], op: u32) -> Buf {
+fn echo_resampled(mut grid: Buf, bufs: &[TimedBuffer], times: &[f64], weights: &[f32], op: u32) -> Buf {
     let samples: Vec<_> = times
         .iter()
         .map(|t| {
             let key = (t * 1e6).round() as i64;
             let index = bufs.binary_search_by_key(&key, |entry| entry.0).ok()?;
-            Some(TimePlacement::new(&grid, bufs[index].1.as_ref()?))
+            Some(TimePlacement::new(&grid, bufs[index].1.as_deref()?))
         })
         .collect();
     grid.img.rows_mut().for_each(|(y, row)| {
@@ -1406,14 +1408,14 @@ mod tests {
         near.img.set(2, 0, [1.0; 4]);
         near.offset[0] = 0.0000005;
         let point = Buf { img: Image::filled(1, 1, [1.0; 4]), offset: [-0.5, 0.0], scale: 1.0 };
-        let inputs = [(0, Some(point)), (1_000_000, Some(near))];
+        let inputs = [(0, Some(Arc::new(point))), (1_000_000, Some(Arc::new(near)))];
         let result = echo_resampled(grid, &inputs, &[1.0, 0.0], &[0.25, 1.0], 0);
         assert_eq!(result.img.data, vec![[0.5; 4], [0.5; 4], [0.25; 4]]);
     }
 
     #[test]
     fn compact_echo_preserves_sparse_samples_in_time_order_and_black_gaps() {
-        let part = |offset, pixel| Some(Buf { img: Image::filled(5, 3, pixel), offset, scale: 0.5 });
+        let part = |offset, pixel| Some(Arc::new(Buf { img: Image::filled(5, 3, pixel), offset, scale: 0.5 }));
         let grid = Buf { img: Image::new(101, 47), offset: [3.0, -7.0], scale: 0.5 };
         let bufs = [
             (-1_000_000, part([3.0, -7.0], [-0.25, 0.2, 1.3, 0.4])),
@@ -1433,7 +1435,7 @@ mod tests {
         }
         for (x, scale) in [(-93.25, 0.5), (-94.0, 0.5), (-93.0, 1.0)] {
             let mut bad = bufs.clone();
-            let last = bad[2].1.as_mut().unwrap();
+            let last = Arc::make_mut(bad[2].1.as_mut().unwrap());
             last.offset[0] = x;
             last.scale = scale;
             let mut untouched = grid.clone();

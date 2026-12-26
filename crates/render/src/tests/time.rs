@@ -59,6 +59,29 @@ fn posterize_time_holds_frames() {
 }
 
 #[test]
+fn history_reads_share_cached_pixels_but_owned_edits_stay_private() {
+    use crate::fx_host::FxHost;
+    use effectcraft_effects::EffectHost;
+
+    let (p, cid) = scene(Some(("ec.time.echo", &[])));
+    let comp = p.comp(cid).unwrap();
+    let layer = &comp.layers[0];
+    let ctx = crate::EvalCtx::new(&p, cid, comp, Tick::ZERO);
+    let cache = crate::LayerCache::default();
+    let mut renderer = crate::Renderer::new(&p, &crate::NoFootage, crate::RenderOpts::default());
+    renderer.cache = Some(&cache);
+    let host = FxHost { r: &renderer, ctx: &ctx, layer, origin: [0.0; 2], index: 0, original: None, aux: &Default::default() };
+    let first = host.self_at_shared(0.75, usize::MAX).unwrap();
+    let earlier = host.self_at_shared(0.25, usize::MAX).unwrap();
+    assert!(alpha(&earlier.img) < alpha(&first.img));
+    let mut edited = host.self_at(0.75, usize::MAX).unwrap();
+    edited.img.data.fill([0.0; 4]);
+    let again = host.self_at_shared(0.75, usize::MAX).unwrap();
+    assert!(Arc::ptr_eq(&first, &again));
+    assert_ne!(again.img.data, edited.img.data);
+}
+
+#[test]
 fn echo_blends_neighbouring_frames() {
     let vals = [("echoTime", Value::Scalar(-0.1)), ("numberOfEchoes", Value::Scalar(2.0)), ("decay", Value::Scalar(0.5))];
     let (p, cid) = scene(Some(("ec.time.echo", &vals)));
