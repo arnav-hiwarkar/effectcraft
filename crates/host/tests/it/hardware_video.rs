@@ -23,7 +23,7 @@ use effectcraft_helper_host::video::wire::{
 use effectcraft_host::hardware::{HardwareExporter, VideoHelperEncoder};
 use effectcraft_host::FileExporter;
 use effectcraft_project::{Comp, ItemId, ItemKind, LayerSource, Project, Solid, build};
-use effectcraft_time::{FrameRate, Tick};
+use effectcraft_time::FrameRate;
 
 const SCENARIO: &str = "EC_STAND_IN";
 const ALONE: &str = "EC_ALONE";
@@ -310,8 +310,8 @@ fn module(format: OutputFormat) -> OutputModule {
 fn export(with: &dyn Exporter, om: &OutputModule, path: &Path, stop: Option<&AtomicBool>, progress: &mut dyn FnMut(u64) -> bool) -> Result<ExportResult, String> {
     let (project, comp) = project();
     let settings = RenderSettings { time_span: effectcraft_engine::project::render_queue::TimeSpan::LengthOfComp, ..Default::default() };
-    let mut item = RenderQueueItem::new(1, comp, om.clone());
-    (item.settings, item.log) = (settings, RenderLog::ErrorsOnly);
+    let mut item = RenderQueueItem::new(1, comp);
+    (item.settings, item.output, item.log) = (settings, om.clone(), RenderLog::ErrorsOnly);
     let path = path.to_string_lossy();
     let job = ExportJob {
         strict_footage: false,
