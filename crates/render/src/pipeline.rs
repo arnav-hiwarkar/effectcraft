@@ -1315,13 +1315,10 @@ impl<'a> Renderer<'a> {
         // adjustment stack's original is the comp below, not its solid source.
         let needs_original =
             fx.groups().take(limit).any(|g| g.enabled && matches!(&g.kind, GroupKind::Effect { effect } if effect == "ec.channel.cccomposite"));
-        let mut original = None;
-        if needs_original {
-            target.cpu(&mut |buf| {
-                original = Some(buf.clone());
-                buf
-            });
-        }
+        let original = needs_original.then(|| match target.capture_original() {
+            Some(buf) => std::sync::OnceLock::from(buf),
+            None => std::sync::OnceLock::new(),
+        });
         let host = FxHost { r: self, ctx, layer, origin, index: 0, original: original.as_ref(), aux: &Default::default() };
         let env = EffectEnv {
             masks: &mask_shapes,
@@ -1353,6 +1350,15 @@ impl<'a> Renderer<'a> {
         let mut k = 0;
         let run_cpu = |target: &mut dyn FxTarget, step: &FxStep, previous_control: bool, timing: Option<&mut Vec<(String, f64)>>| {
             let t0 = web_time::Instant::now();
+            // The host is shared by all steps, including multiple composites after a
+            // decline. Other CPU effects need only the current image.
+            if step.spec.id == "ec.channel.cccomposite"
+                && let Some(slot) = &original
+                && slot.get().is_none()
+                && let Some(buf) = target.read_original()
+            {
+                let _ = slot.set(buf);
+            }
             // Expression controls pass pixels through. Only the first needs to round off-grid inputs.
             let control = step.spec.id.starts_with("ec.control.");
             target.cpu(&mut |buf| {

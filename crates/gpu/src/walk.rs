@@ -410,7 +410,7 @@ fn draw_resident_fx(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, can
         for group in enabled {
             let effectcraft_project::GroupKind::Effect { effect } = &group.kind else { return None };
             let spec = effectcraft_effects::find(effect)?;
-            if !spec.gpu || !accel.supports_effect(spec.id) || spec.id == "ec.channel.cccomposite" {
+            if !spec.gpu || !accel.supports_effect(spec.id) {
                 return None;
             }
         }
