@@ -96,3 +96,33 @@ For 750,000,000 bytes in 18,000 video packets and no dependencies, private recor
 - [Shared lookahead](docs/gop-lookahead-budget.md) coordinates optional GOP work across participating jobs. Required frames proceed independently. The shared queue watermark does not include render surfaces.
 - [Conversion reuse](docs/export-prior-probe.md) can verify consecutive RGBA row pairs before reusing their converted samples. With the probe disabled the aligned sparse converter stays available.
 - The isolated draw port from `24051ad73` indexes potential shadow casters by light direction. Its earlier lit-scene measurements came from a different branch. Other scenes and peak memory remain open.
+
+## How much repeat time can the host spend?
+
+[Run 51949790830](EXPORT-EVIDENCE.md) includes five paired process times and inner export times for each of 15 scenes. These are older binaries. In each pair, divide the original baseline process time by 50, then subtract the unchanged repeat’s own internal wall time. That leaves the total allowance for all other work, including process startup, cache setup outside the timer, polling and shutdown. This calculation holds the measured baseline and inner times fixed. It predicts neither the next baseline nor the effect of the completion wake.
+
+| Scene | Median inner repeat ms | Median remaining allowance for 50×, ms |
+|---|---:|---:|
+| demo | 22.12 | 139.03 |
+| title | 7.68 | 46.80 |
+| cards | 7.07 | 25.47 |
+| moving | 10.61 | 50.38 |
+| grid | 14.27 | 152.95 |
+| footage | 43.11 | 36.15 |
+| fractal | 6.88 | 306.50 |
+| three | 7.68 | 353.41 |
+| mattes | 7.57 | 107.75 |
+| mblur | 9.31 | 180.41 |
+| moving4k | 5.90 | 85.23 |
+| cards4k | 5.09 | 35.62 |
+| alpha | 5.22 | 1.02 |
+| deep | 2.70 | 64.04 |
+| odd | 8.30 | 46.56 |
+
+Alpha leaves just 1.02 ms at the median. Even instantaneous completion notification cannot guarantee that budget. Measure the change with both baseline and candidate using the same host wake policy, and separate cold startup from cache and publication. Count changed pictures and rate history for revisions separately.
+
+## Memory and render reuse under parallel encoding
+
+The HEVC retention change (`1670ac2fe`) skips the local copy of a GOP for a worker that cannot consume it. Its proof depends on round-robin ownership, aligned start, a matching key interval and no reuse for the incomplete tail. Revisit it before implementing work stealing. The oversized GPU upload guard (`63ae8b61c`) lets the cache keep smaller entries. It can increase retained GPU memory while avoiding repeat uploads.
+
+The opt-in `EFFECTCRAFT_GOP_HOLDS=1` experiment (`f1b314c33`) shares a packed 8-bit picture inside one parallel quality pass when the renderer gives the same job-local key to consecutive requests in that pass. The subset requires strict CPU rendering of eligible generated layers. No disk reuse, device handoff or packet splice is involved. Each encoder still receives all of its pictures in order. Measure held titles against dense motion, one-frame changes, unknown keys, uneven tails, and automatic renderer selection. Count render calls and compare packed planes, elapsed time, memory and the final timeline before attributing a saving.
