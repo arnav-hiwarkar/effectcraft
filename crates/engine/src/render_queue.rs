@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 
 pub use effectcraft_project::render_queue::bytes_per_frame;
 use effectcraft_project::render_queue::{
-    AudioOutput, CurrentOrOff, EffectsMode, FrameSample, OutputFormat, OutputModule, OutputOutcome, OutputState, PostRenderAction, ProxyUse, RenderQueueItem,
-    RenderSettings, RenderStatus, RenderTiming, TemplateVars, expand_template,
+    AudioOutput, CurrentOrOff, Delivery, EffectsMode, FrameSample, OutputFormat, OutputModule, OutputOutcome, OutputState, PostRenderAction, ProxyUse,
+    RenderQueueItem, RenderSettings, RenderStatus, RenderTiming, TemplateVars, expand_template,
 };
 use effectcraft_project::{Comp, ItemId, ItemKind, Layer, LayerSource, Project};
 use effectcraft_render::{ExprHost, FootageSource};
@@ -28,6 +28,7 @@ use crate::{Event, Session};
 mod fanout;
 #[cfg(not(target_arch = "wasm32"))]
 mod finished;
+mod receipt;
 
 /// Whether the native queue requested pre-encode reconstruction for High
 /// AV1 WebM enlargements, including individual retries of declined stages.
@@ -237,7 +238,7 @@ pub struct JobState {
     /// Active seconds in this output segment, excluding time paused.
     #[serde(default)]
     pub output_elapsed: f64,
-    /// Estimated seconds left for the current output module.
+    /// Estimated active seconds until this segment reports its final frame.
     pub remaining: Option<f64>,
     /// Items rendered so far / items in this job.
     pub items_done: usize,
@@ -599,6 +600,7 @@ impl PlannedOutput {
             seconds: 0.0,
             file: None,
             bytes: None,
+            receipt: None,
         }
     }
 }
@@ -823,6 +825,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 cache_budget: Some(w.cache_budget),
                 kept,
             };
+            let mut samples = receipt::Progress::default();
             let mut progress = |done: u64, total: u64| {
                 {
                     let mut s = lock(&shared.state);
@@ -833,7 +836,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                     s.elapsed = active_seconds(&t0, run_paused);
                     s.item_elapsed = active_seconds(&t1, item_paused);
                     s.output_elapsed = active_seconds(&output_start, paused);
-                    s.remaining = (done > 0 && total > 0).then(|| s.output_elapsed / done as f64 * total.saturating_sub(done) as f64);
+                    s.remaining = samples.observe(done, total, s.output_elapsed);
                     let waited = shared.checkpoint(s, &mut outcome, &report);
                     paused += waited;
                     item_paused += waited;
@@ -843,10 +846,21 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 !shared.cancel.load(Ordering::Relaxed)
             };
             #[cfg(not(target_arch = "wasm32"))]
-            let staged = stages.run(&w, &job, &modules[mi..], &mut progress);
+            let (staged, delivery) = {
+                let publishing = !stages.is_empty();
+                let result = stages.run(&w, &job, &modules[mi..], &mut progress);
+                let delivery = if publishing {
+                    Delivery::Staged
+                } else if stages.is_empty() {
+                    Delivery::Individual
+                } else {
+                    Delivery::GroupLeader
+                };
+                (result, delivery)
+            };
             #[cfg(target_arch = "wasm32")]
-            let staged = None;
-            let rr = match staged {
+            let (staged, delivery) = (None, Delivery::Individual);
+            let mut rr = match staged {
                 Some(result) => result,
                 None => w.exporter.export_async(&job, &mut progress).await,
             };
@@ -861,16 +875,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
             }
             // Active time, as the progress figures count it: the pauses are not part of it.
             outcome.seconds = active_seconds(&output_start, paused);
-            outcome.state = match &rr {
-                Ok(res) => {
-                    outcome.file = Some(res.path.clone());
-                    outcome.bytes = Some(res.bytes);
-                    outcome.frames_done = res.frames;
-                    OutputState::Done
-                }
-                Err(e) if e == CANCELLED => OutputState::UserStopped,
-                Err(e) => OutputState::Failed(e.clone()),
-            };
+            samples.record(&mut outcome, &mut rr, mitem.output.format, delivery, paused - paused_before_export);
             report(outcome);
             // (the item's timing and output are those of the first output module's export; the
             // others, and the later segments of a split output, are not part of it)
@@ -880,10 +885,6 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                     // no progress callback was observed for this segment.
                     completed_output_frames = completed_output_frames.saturating_add(res.frames);
                     if mi == 0 {
-                        let mut res = res;
-                        if let Some(timing) = res.timing.as_mut() {
-                            without_pauses(timing, paused - paused_before_export);
-                        }
                         r = Ok(res);
                     }
                 }
@@ -1134,10 +1135,24 @@ impl Session {
         for (module, om) in it.output_modules().enumerate() {
             match self.render_output_path(it, om) {
                 Some(p) if formats.is_none_or(|f| f.contains(&om.format)) => {
-                    let mut m = it.clone();
-                    // Never copy the last run's history into each segment.
-                    m.last_outputs.clear();
-                    m.output = om.clone();
+                    // A dispatch owns one module. Cloning the whole queue row here copies
+                    // every old receipt per module and every sibling again per segment.
+                    let m = RenderQueueItem {
+                        id: it.id,
+                        comp: it.comp,
+                        render: it.render,
+                        status: it.status.clone(),
+                        settings: it.settings.clone(),
+                        output: om.clone(),
+                        started: None,
+                        render_time: None,
+                        last_output: None,
+                        last_timing: None,
+                        last_outputs: Vec::new(),
+                        extra_outputs: Vec::new(),
+                        post_render: it.post_render,
+                        log: it.log,
+                    };
                     // Settings ▸ Export: Append Bit Depth to File Name, Segment Sequences /
                     // Movie Files.
                     modules.extend(self.segments(&m, &p).into_iter().enumerate().map(|(segment, (item, path))| PlannedOutput {
