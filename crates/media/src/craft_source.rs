@@ -61,6 +61,9 @@ use raw_avi::RawAvi;
 
 mod standalone_flac;
 
+#[cfg(target_os = "linux")]
+mod hardware;
+
 /// Maximum worker threads per `TrackDecoder` instance.
 const MAX_WORKERS: usize = 8;
 
@@ -2179,6 +2182,8 @@ impl VideoState {
     fn packet(decoder: TrackDecoder) -> Mutex<Self> {
         Mutex::new(Self::Packet(Box::new(PacketVideoState {
             decoder,
+            #[cfg(target_os = "linux")]
+            hardware: hardware::Route::default(),
             next_decode_idx: 0,
             gop_start_idx: 0,
             emitted_max_pts: None,
@@ -2195,6 +2200,8 @@ impl VideoState {
 
 struct PacketVideoState {
     decoder: TrackDecoder,
+    #[cfg(target_os = "linux")]
+    hardware: hardware::Route,
     next_decode_idx: usize,
     gop_start_idx: usize,
     /// Highest presentation timestamp the decoder has emitted, in track units. Pictures with
@@ -2536,6 +2543,20 @@ impl MediaSource for CraftMediaSource {
         {
             stats::hit();
             return Ok(hit.frame.clone());
+        }
+        // Hardware reads are independent IDR runs. Never put their output in the
+        // software feed window, where a later picture could terminate a seek early.
+        #[cfg(target_os = "linux")]
+        if let ContainerFile::Isobmff(file) = &self.file {
+            let room = MAX_CACHED_BYTES.saturating_sub(state.cached_bytes).saturating_sub(state.warm.bytes);
+            let slots = MAX_CACHED_FRAMES.saturating_sub(state.decoded.len() + state.warm.frames.len());
+            if !want_draft
+                && let Some(frame) = state.hardware.frame(file, &*self.source, video_idx, target_idx, room, slots)?
+            {
+                return Ok(frame);
+            }
+            // Software can use its entire cache allowance again.
+            state.hardware.clear();
         }
         stats::miss();
 
