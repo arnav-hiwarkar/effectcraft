@@ -53,13 +53,16 @@ impl Renderer<'_> {
             && layer.masks().is_some_and(|m| m.groups().any(|g| g.enabled))
         {
             let [x0, y0, x1, y1] = Coverage::support(&foot.img).unwrap_or_default();
-            let clipped = Renderer { clip: Some(PxRect { x0, y0, x1, y1 }), ..*self };
-            clipped.isolated_crop(size, placement, foot, 1.0)
+            self.isolated_crop(size, placement, foot, 1.0, Some(PxRect { x0, y0, x1, y1 }))
         } else {
-            self.isolated_crop(size, placement, foot, 1.0)
+            self.isolated_crop(size, placement, foot, 1.0, None)
         }
         .ok_or("unbounded or large placement")?;
-        let matte = self.trim_adjustment(ctx, layer, crop, size);
+        let (image, x, y) = match self.track_matte(ctx, layer) {
+            Some(track) => self.mask_crop(ctx, track, crop, size),
+            None => crop,
+        };
+        let matte = Coverage { image, x, y }.trimmed();
         let covered = matte.rect();
         let input = PxRect {
             x0: covered.x0.saturating_sub(reach),
