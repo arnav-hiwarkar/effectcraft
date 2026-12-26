@@ -1374,8 +1374,15 @@ impl<'a> Renderer<'a> {
         }
         let whole = color::PxRect { x0: 0, y0: 0, x1: size.0, y1: size.1 };
         let covered = matte.as_deref().map_or(whole, Coverage::rect);
-        if covered.x0 >= covered.x1 || covered.y0 >= covered.y1 {
-            return Region::Empty;
+        let empty = covered.x0 >= covered.x1 || covered.y0 >= covered.y1;
+        // A stateful effect expression still observes this sample when the
+        // moving footprint leaves the canvas. It also rules out a bounded
+        // reach below. Keep the empty fast path for expression-free stacks.
+        if empty {
+            let stateful = layer.switches.effects && layer.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled && cache::has_expression(g)));
+            if !stateful {
+                return Region::Empty;
+            }
         }
         // Effects that read around a pixel need the comp below beyond the layer as well.
         let seen = self.adjustment_reach(ctx, layer).map_or(whole, |[rx, ry]| {
@@ -1398,6 +1405,9 @@ impl<'a> Renderer<'a> {
             let window = effectcraft_effects::AdjustmentWindow { x: seen.x0, y: seen.y0, canvas_width: size.0 };
             self.adjust_window(ctx, layer, below, window)
         };
+        if empty {
+            return Region::Empty;
+        }
         // An effect that changed the frame (Motion Tile's Output size): back onto the canvas.
         if let Some((dx, dy)) =
             effectcraft_effects::adjustment_crop(adjusted.offset, o, (adjusted.img.width, adjusted.img.height), (width, height))
