@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use crate::{DrainReceipt, I420, Packet, packets};
 
+mod grain;
+
 pub(super) const WINDOW: u32 = 32;
 const STALL: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(25);
@@ -83,6 +85,9 @@ pub(super) fn stream(
     consume: impl FnMut(Packet) -> io::Result<()>,
 ) -> io::Result<()> {
     let request = receipt.requested;
+    // Keep the descriptor alive until the child has exited, including on
+    // cancellation. The trial and live encoder get independent tables.
+    let _table = grain::attach(receipt)?;
     let mut child = Encoder(
         Command::new(format!("/proc/self/fd/{}", binary.as_raw_fd()))
             .args(&receipt.argv)

@@ -21,6 +21,8 @@ pub enum Provider {
     /// Experimental denoise and decoder-side grain synthesis on noisy footage.
     SvtAv1P10Grain8,
     AomAv1Realtime8,
+    /// A new output texture for clean masters. No analysis or denoising.
+    AomAv1LumaGrain,
     AomAv1Realtime10,
     AomAv1Good6,
     KvazaarHevcFast,
@@ -33,6 +35,10 @@ pub enum Provider {
 }
 
 impl Provider {
+    pub fn requests_film_grain(self) -> bool {
+        matches!(self, Self::SvtAv1P10Grain8 | Self::AomAv1LumaGrain)
+    }
+
     pub fn is_hevc(self) -> bool {
         matches!(self, Self::KvazaarHevcFast | Self::KvazaarHevcIntra | Self::KvazaarHevcB8 | Self::KvazaarHevcWpp | Self::KvazaarHevcTiles)
     }
