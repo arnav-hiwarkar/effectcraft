@@ -2,6 +2,7 @@
 //! alone cannot tell us whether a mapped writer will have space later.
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
+use std::time::Instant;
 
 const CHUNK: u64 = 1 << 20;
 
@@ -27,9 +28,23 @@ fn allocate(_: &File, _: u64, _: u64) -> io::Result<bool> {
 #[derive(Default)]
 pub(super) struct Growth {
     zeros: Vec<u8>,
+    allocated: u64,
+    written: u64,
 }
 
 impl Growth {
+    pub(super) fn report(&self, started: Instant) {
+        if self.allocated != 0 || self.written != 0 {
+            log::debug!(
+                target: "effectcraft_helper_host",
+                "video exchange reservation {} bytes allocated directly, {} bytes zero-written in {} ns",
+                self.allocated,
+                self.written,
+                started.elapsed().as_nanos()
+            );
+        }
+    }
+
     pub(super) fn extend(&mut self, file: &mut File, offset: u64, remaining: u64) -> io::Result<u64> {
         self.extend_with(file, offset, remaining, allocate)
     }
@@ -38,6 +53,7 @@ impl Growth {
         let bytes = remaining.min(CHUNK);
         if self.zeros.is_empty() {
             if reserve(file, offset, bytes)? {
+                self.allocated += bytes;
                 return Ok(bytes);
             }
             // Positioned allocation leaves the cursor behind. Seek once
@@ -46,6 +62,7 @@ impl Growth {
         }
         self.zeros.resize(bytes as usize, 0);
         file.write_all(&self.zeros)?;
+        self.written += bytes;
         Ok(bytes)
     }
 }
@@ -70,6 +87,7 @@ mod tests {
             assert!((1..=CHUNK).contains(&n));
             at += n;
         }
+        assert_eq!(growth.allocated + growth.written, end - prefix.len() as u64);
         let mut expected = prefix.to_vec();
         expected.resize(end as usize, 0);
         assert_eq!(std::fs::read(exchange.path())?, expected);
@@ -88,6 +106,7 @@ mod tests {
         let at = growth.extend_with(&mut file, 0, 4, |_, _, _| Ok(true))?;
         let n = growth.extend_with(&mut file, at, 3, |_, _, _| Ok(false))?;
         growth.extend_with(&mut file, at + n, 1, |_, _, _| panic!("retried an unsupported operation"))?;
+        assert_eq!((growth.allocated, growth.written), (4, 4));
         assert_eq!(std::fs::read(exchange.path())?.as_slice(), b"live\0\0\0\0");
         Ok(())
     }

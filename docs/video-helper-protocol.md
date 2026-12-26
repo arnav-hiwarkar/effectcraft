@@ -329,7 +329,7 @@ The hook is whole-request-or-nothing, and the choice of encoder is made once, be
   The host also checks the coded padding, crop, parameter-set references and any explicit
   colour or range claims. Missing colour codes can be supplied by the container.
 - **Fallback only before frame 1.** Everything up to and including `encode.opened`, the check of
-  its configuration and the reservation (and filling) of all exchange memory happens before the
+  its configuration and the reservation of all exchange memory happens before the
   first frame is submitted. Any failure there (no helper, wrong version, crash, hang, refusal,
   no memory) runs the built-in encoder, with the reason in the render log and in the result's
   `encoder` text. The same applies if the client detects a dead helper or a local exchange
@@ -352,6 +352,10 @@ The hook is whole-request-or-nothing, and the choice of encoder is made once, be
   `fallocate` in chunks of at most 1 MiB. Unsupported filesystems and other platforms use
   zero writes. Both paths reserve space before input, so a full `/dev/shm` causes refusal
   before frame zero. Cancellation and startup time are checked between chunks.
+  The `effectcraft_helper_host` debug log reports successful growth operations separately
+  from frame uploads. Compare allocated bytes, bytes written as zeros and elapsed
+  nanoseconds across both the initial slot reservation and any extra flush space.
+  Include the first frame in timing comparisons because page initialization can move there.
 - **No hang.** Waits (hello, open, frame, flush) watch the stop flag every 50 ms; a stop kills
   the helper. Frame timeout 30 s; the whole of start-up shares one 30 s deadline for an export
   (not the 600 s load timeout: nobody waits 10 minutes before the first frame).

@@ -1208,6 +1208,7 @@ impl<'a> VideoHelper<'a> {
     }
 
     fn grow(&mut self, len: u64) -> Result<(), VideoError> {
+        let started = Instant::now();
         let failed = |e| VideoError::Request(format!("can't reserve {} MiB for the frame exchange: {e}", len.div_ceil(1 << 20)));
         let mut at = self.exchange_file()?.seek(SeekFrom::End(0)).map_err(failed)?;
         // Reserve real space before input. Check cancellation and the
@@ -1219,6 +1220,7 @@ impl<'a> VideoHelper<'a> {
                 return Err(VideoError::Request("could not reserve the frame exchange in time".into()));
             }
             if at >= len {
+                reservation.report(started);
                 return Ok(());
             }
             at += reservation.extend(self.exchange_file()?, at, len - at).map_err(failed)?;
