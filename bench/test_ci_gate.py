@@ -166,6 +166,10 @@ class GateTest(unittest.TestCase):
         self.assertNotIn("including_held", report)
         self.assertNotIn("original_including_held", report)
         self.assertNotIn("previous_including_held", report)
+        self.assertNotIn("before_mattes_including_held", report)
+        self.assertNotIn("before_adjustments_including_held", report)
+        self.assertNotIn("adjustment_cost", report)
+        self.assertNotIn("matte_cost", report)
         self.assertNotIn("tenfold_scenes", report)
         self.assertNotIn("Geomean", ci_gate.summary(report))
 
@@ -196,7 +200,7 @@ class GateTest(unittest.TestCase):
 
         code, report = self.trial(lambda *_: None, receipt_for=frozen)
         self.assertEqual(code, 2)
-        self.assertEqual(set(report["errors"]), {"rig", "rigkeys", "bounds4k"})
+        self.assertEqual(set(report["errors"]), set(expression_scenes.SCENES))
         self.assertNotIn("including_held", report)
         self.assertNotIn("slider_over_keyed", report)
 
@@ -239,6 +243,47 @@ class GateTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "headline missing"):
             layout(400, blank=True)
 
+    def test_matte_cost_requires_matching_outputs_and_visible_blur(self):
+        def seed(scene, side, i, row):
+            if scene == "rigmattemb":
+                row["ns"] *= 6 if side == "base" else 2
+
+        def receipt(plan, path):
+            kind = "blur" if plan["scene"] in ("rig", "rigkeys", "rigmattemb") else "sharp"
+            return dict(decoded=digest(kind), pcm_sha256=digest("audio"),
+                        alpha_range=[0, 120], first_frame_luma_levels=512,
+                        sample_frames=list(expression_scenes.SAMPLES), sample_widths=[60, 90, 120, 60])
+
+        code, report = self.trial(seed, receipt_for=receipt)
+        self.assertEqual(code, 0)
+        self.assertTrue(report["matte_cost"]["base"]["over_fivefold"])
+        self.assertFalse(report["matte_cost"]["head"]["over_fivefold"])
+        self.assertGreater(report["including_held"]["ns"]["geomean"],
+                           report["before_mattes_including_held"]["ns"]["geomean"])
+
+        def wrong(plan, path):
+            result = receipt(plan, path)
+            if plan["scene"] == "rigmattemb":
+                result["decoded"] = digest("wrong matte")
+            return result
+
+        _, mismatch = self.trial(seed, receipt_for=wrong)
+        self.assertIn("withheld", mismatch["matte_cost"])
+        _, frozen = self.trial(seed)
+        self.assertIn("withheld", frozen["matte_cost"])
+
+    def test_reused_matte_on_the_wrong_tile_is_rejected(self):
+        layers = []
+        for i in range(50):
+            tile = dict(name=f"Tile {i}", id=i, switches=dict(video=False, motion_blur=True))
+            fill = dict(name=f"Fill Tile {i}", switches=dict(video=True), track_matte=dict(layer=i, kind="Alpha"))
+            layers.extend([tile, fill])
+        item = dict(layers=layers, enable_motion_blur=True, shutter_angle=180)
+        expression_scenes.verify_rig("rigmattemb", item)
+        layers[-1]["track_matte"]["layer"] = 0
+        with self.assertRaisesRegex(ValueError, "wrong tile matte"):
+            expression_scenes.verify_rig("rigmattemb", item)
+
     def test_rig_rejects_one_tile_with_default_scale(self):
         plane = bytearray(1920 * 1080)
         for row in range(5):
@@ -251,6 +296,69 @@ class GateTest(unittest.TestCase):
         plane[centre - 60:centre - 50] = plane[centre + 50:centre + 60] = bytes(10)
         with self.assertRaisesRegex(ValueError, "wrong rig scale"):
             expression_scenes.layout("rig", 15, plane, 1920)
+
+    def test_batching_requires_stable_equivalent_adjustments_and_a_visible_change(self):
+        def costly(scene, side, i, row):
+            if scene == "rigmasked":
+                row["ns"] *= 12 if side == "base" else 3
+
+        def receipt(plan, path):
+            kind = "inverted" if plan["scene"] in expression_scenes.ADJUSTMENTS else "plain"
+            return dict(decoded=digest(kind), pcm_sha256=digest("audio"),
+                        alpha_range=[0, 120], first_frame_luma_levels=512,
+                        sample_frames=list(expression_scenes.SAMPLES), sample_widths=[60, 90, 120, 60])
+
+        code, report = self.trial(costly, receipt_for=receipt)
+        self.assertEqual(code, 0)
+        self.assertTrue(report["adjustment_cost"]["base"]["tenfold_batching"])
+        self.assertFalse(report["adjustment_cost"]["head"]["tenfold_batching"])
+        self.assertNotIn("rigmasked", report["tenfold_scenes"])
+        self.assertGreater(report["including_held"]["ns"]["geomean"],
+                           report["before_adjustments_including_held"]["ns"]["geomean"])
+
+        def different(plan, path):
+            result = receipt(plan, path)
+            if plan["scene"] == "rigunion":
+                result["decoded"] = digest("lost a rectangle")
+            return result
+
+        def held_control(scene, side, i, row):
+            costly(scene, side, i, row)
+            if scene == "rigsharp" and side == "plain":
+                row["kib"] *= 2
+
+        _, mismatch = self.trial(costly, receipt_for=different)
+        _, invisible = self.trial(costly)
+        code, held = self.trial(held_control, receipt_for=receipt)
+        self.assertEqual(code, 1)
+        for invalid in (mismatch, invisible, held):
+            self.assertIn("withheld", invalid["adjustment_cost"])
+            self.assertNotIn("base", invalid["adjustment_cost"])
+
+    def test_adjustment_layout_rejects_missing_regions_spill_and_untouched_tiles(self):
+        rows = expression_scenes.PATCH_ROWS
+        packed = bytearray()
+        for row in range(5):
+            left = 192 + row * 384
+            mask = bytearray(1920)
+            mask[left:left + 192] = bytes([255]) * 192
+            tiles = bytearray(mask)
+            for col in range(10):
+                x = 96 + col * 192
+                tiles[x-45:x+45] = bytes([0 if left < x < left + 192 else 255]) * 90
+            packed.extend(bytes(1920) + mask + tiles + mask + bytes(1920))
+
+        def inspect(scene, data):
+            return expression_scenes.layout(scene, 9, data, 1920, rows)
+
+        for scene in expression_scenes.ADJUSTMENTS:
+            self.assertGreater(inspect(scene, packed), 0)
+            for y, x, length, value in ((604, 960, 192, 0), (620, 960, 192, 255), (540, 1011, 90, 255)):
+                broken = packed.copy()
+                start = rows.index(y) * 1920 + x
+                broken[start:start + length] = bytes([value]) * length
+                with self.assertRaises(ValueError):
+                    inspect(scene, broken)
 
     def test_packed_layout_matches_full_planes_and_refuses_wrong_rows(self):
         packed, expected = bytearray(), []
