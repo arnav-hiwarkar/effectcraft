@@ -289,6 +289,36 @@ mod tests {
     }
 
     #[test]
+    fn retry_at_a_mux_failure_replays_only_a_complete_group_without_the_next_keyframe() {
+        for submitted in [2, 3] {
+            with_stream(|stream, _| {
+                stream.begin(0);
+                for k in 0..submitted {
+                    stream.kept.note(k, ReadFiles::default());
+                    stream.add(&[k as u8 + 1], None, k == 0, 0, k + 1);
+                }
+                // The mux failed before another packet or an encoder flush.
+                stream.kept.cache.flush();
+                let mut retry = Runs::new(Some(stream), 5, 1);
+                let mut first = retry.next(0);
+                if submitted < 3 {
+                    assert!(first.fresh);
+                    return;
+                }
+                let mut received = Vec::new();
+                first
+                    .write_packets(|_, packet| {
+                        received.extend_from_slice(&packet.data);
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(received, [1, 2, 3]);
+                assert!(retry.next(3).fresh);
+            });
+        }
+    }
+
+    #[test]
     fn an_unknown_interior_frame_retires_just_its_group() {
         let mut unkeyed = ReadFiles::default();
         unkeyed.mark_unkeyed();
