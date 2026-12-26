@@ -53,3 +53,43 @@ trial, conversion, pipes, audio and MP4 publication. Report short titles,
 cards, demo, motion, footage, heavy composites and 4K separately. Count
 alpha, 10-bit and odd-dimension refusals or fallbacks separately from
 successful helper exports.
+
+## Compare size and independently decoded PSNR
+
+Use a fresh directory for each run. The final argument selects a report
+(`measure`) or a gate (`require-wpp` or `require-tiles`). The gate exits
+with failure if the named layout loses on any scene. All three modes fail
+on transport, decode, layout, key cadence, sample count or IDR seek errors.
+The ordinary encoder keeps its automatic layout.
+
+```sh
+out=$(mktemp -d)
+cargo run --release --manifest-path helpers/software/Cargo.toml --example hevc_parallel -- \
+  /usr/bin/kvazaar "$out" "$PWD/helpers/software/examples/check-hevc-parallel.sh" measure
+```
+
+The example generates six identical input pictures per comparison across
+three recipes. The synthetic cases model a demo, title strokes, cards,
+moving edges, textured footage and layered patterns at 1026×514 and
+2 Mb/s, plus moving edges at 3840×2160 and 8 Mb/s. Each explicit layout
+requests four workers. These proxies measure encoding and pipe overhead
+in one fixed order. They cannot establish real footage quality, heavy
+compositing performance or an end-to-end export speedup.
+
+Reject a candidate above 105% of the ordinary stream's Annex B bytes,
+above 0.10 dB pooled PSNR loss in any plane or above 0.50 dB loss on
+any frame in any plane. Positive loss means worse. Compute the difference
+from paired squared errors over identical samples. Two exact matches tie.
+Any error against a lossless anchor loses that comparison. These are
+experimental screening limits. Passing does not change the default.
+
+## Built-in constant-QP replay
+
+On native builds a complete repeated group can reuse packets if every
+sample matches. When dense copies would exceed the 96 MiB cache, the
+encoder can store changed 64-sample blocks relative to the group's first
+input. Each patch is limited to 1/16 of a full picture. The budget includes
+one scratch picture to restore the matching prefix on divergence. Dense
+inputs can still use full pictures while space lasts. A miss may cost a
+prefix re-encode. This path keeps the existing rate-control and interval
+restrictions and never applies to the installed encoder.

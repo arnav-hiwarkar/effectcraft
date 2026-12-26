@@ -133,13 +133,14 @@ impl Point {
             Codec::H264 => "h264",
             Codec::Hevc => "hevc",
         };
-        if self.offline()
+        let control = if self.vt_quality_permille.is_some() { "vt_quality_permille" } else { "bitrate" };
+        if (self.offline() || self.vt_quality_permille.is_some())
             && (caps.codec != codec
                 || caps.profiles.as_slice() != std::slice::from_ref(&self.profile)
                 || caps.bit_depths.as_slice() != [u32::from(self.bit_depth)]
-                || !matches!(caps.rate_control.as_slice(), [mode] if mode == "bitrate"))
+                || !matches!(caps.rate_control.as_slice(), [mode] if mode == control))
         {
-            return Err("offline VT probe must report only the requested codec, profile, depth and average mode");
+            return Err("VT probe must report only the requested codec, profile, depth and rate mode");
         }
         // The ordinary open path also checks codec, profile, depth and rate
         // control together against this one capability.
@@ -232,6 +233,12 @@ struct Prepared {
     vt_rate_v1: Receipt,
     #[serde(default, deserialize_with = "present")]
     vt_quality_permille: Option<u16>,
+    #[serde(default, deserialize_with = "present")]
+    vt_quality_f64_bits: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
+    vt_average_bps: Option<u32>,
+    #[serde(default, deserialize_with = "present")]
+    hardware: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -259,8 +266,8 @@ impl Trial {
                 if !*hardware {
                     return Err("VT hardware unconfirmed");
                 }
-                if self.expected.max_frame_qp.is_some() && *reorder != 0 {
-                    return Err("offline VT calibration requires zero frame reordering");
+                if *reorder != 0 {
+                    return Err("VT calibration requires zero frame reordering");
                 }
                 self.confirm(json)?;
             }
@@ -275,8 +282,10 @@ impl Trial {
                 if (done.vt_frames, done.vt_video_bytes) != (self.frames, self.bytes) {
                     return Err("VT flush totals differ from delivered video samples");
                 }
-                if self.expected.max_frame_qp.is_some() {
+                if self.expected.max_frame_qp.is_some() || self.expected.vt_quality_permille.is_some() {
                     self.confirm(json)?;
+                }
+                if self.expected.max_frame_qp.is_some() {
                     self.confirm_offline_bytes()?;
                 } else if let (Some(frames), Some(bytes)) = (self.expected.frames, self.expected.match_video_bytes)
                     && (self.frames != frames || u128::from(self.bytes.abs_diff(bytes)) * 20 > u128::from(bytes))
@@ -294,6 +303,19 @@ impl Trial {
         let prepared: Prepared = serde_json::from_str(json).map_err(|_| "missing or invalid VT rate v1 receipt")?;
         if prepared.vt_rate_v1 != self.expected || prepared.vt_quality_permille != self.expected.vt_quality_permille {
             return Err("VT rate v1 receipt differs from request");
+        }
+        if let Some(q) = self.expected.vt_quality_permille {
+            let expected = f64::from(q) / 1000.0;
+            let bits = prepared.vt_quality_f64_bits.ok_or("missing VT quality readback")?;
+            if prepared.hardware != Some(true)
+                || prepared.vt_average_bps != Some(0)
+                || (bits != expected.to_bits() && bits != f64::from(expected as f32).to_bits())
+            {
+                return Err("VT hardware, scalar quality or inactive average unconfirmed");
+            }
+            log::info!("VT quality {q}/1000 read back as {}, average inactive", f64::from_bits(bits));
+        } else if prepared.vt_quality_f64_bits.is_some() || prepared.vt_average_bps.is_some() {
+            return Err("unexpected VT quality readback for average mode");
         }
         Ok(())
     }
@@ -433,7 +455,7 @@ mod tests {
             "codec":"h264", "profile":"high", "bit_depth":8, "width":1920, "height":1080,
             "rate":[24,1], "keyint":48, "vt_quality_permille":825
         });
-        let mut reply = json!({"vt_rate_v1":plan, "vt_quality_permille":825});
+        let mut reply = json!({"vt_rate_v1":plan, "vt_quality_permille":825, "vt_quality_f64_bits":0.825_f64.to_bits(), "vt_average_bps":0, "hardware":true});
         plan["fallback_kbps"] = json!(12000);
         plan["bitrate_kbps"] = json!(0);
         let mut trial = Trial::new(&point(plan));
@@ -444,6 +466,50 @@ mod tests {
         reply["vt_rate_v1"].as_object_mut().unwrap().remove("average_bps");
         reply.as_object_mut().unwrap().remove("vt_quality_permille");
         assert!(accept(&reply).is_err());
+    }
+
+    #[test]
+    fn matching_payload_cannot_mask_changed_quality_after_drain() {
+        let mut plan = json!({
+            "codec":"hevc", "profile":"main10", "bit_depth":10, "width":3840, "height":2160,
+            "rate":[30000,1001], "keyint":60, "vt_quality_permille":825, "frames":1, "match_video_bytes":1000
+        });
+        let mut reply = json!({"vt_rate_v1":plan, "vt_quality_permille":825, "hardware":true,
+            "vt_quality_f64_bits":f64::from(0.825_f32).to_bits(), "vt_average_bps":0});
+        reply["vt_rate_v1"]["data_rate_limits"] = json!([2_500_000, 1]);
+        plan["max_kbps"] = json!(20000);
+        plan["fallback_kbps"] = json!(15000);
+        plan["bitrate_kbps"] = json!(0);
+        plan["project_quality"] = json!(70);
+        let p = point(plan);
+        p.argument().unwrap();
+        let run = |start: &Value, end: &Value, len: u64| {
+            let mut trial = Trial::new(&p);
+            trial.observe(&opened(Some(825)), &start.to_string())?;
+            let packets = vec![Packet { offset: 0, len, pts: 0, dts: 0, key: true }];
+            trial.observe(&Verdict::Packets { job: 1, frame: None, slot: None, packets }, "")?;
+            let mut done = end.clone();
+            done["vt_frames"] = json!(1);
+            done["vt_video_bytes"] = json!(len);
+            trial.observe(&Verdict::Flushed { job: 1 }, &done.to_string())
+        };
+        assert!(run(&reply, &reply, 1000).is_ok());
+        assert!(run(&reply, &reply, 1051).is_err());
+        assert!(run(&reply, &json!({}), 1000).is_err());
+        for (key, bad) in [
+            ("vt_quality_f64_bits", json!(0.82501_f64.to_bits())),
+            ("vt_average_bps", json!(15000000)),
+            ("hardware", json!(false)),
+            ("vt_quality_permille", json!(826)),
+            ("vt_rate_v1", json!({})),
+        ] {
+            let mut changed = reply.clone();
+            changed[key] = bad;
+            assert!(run(&changed, &reply, 1000).is_err(), "{key}");
+            assert!(run(&reply, &changed, 1000).is_err(), "{key}");
+            changed.as_object_mut().unwrap().remove(key);
+            assert!(run(&reply, &changed, 1000).is_err(), "{key}");
+        }
     }
 
     #[test]

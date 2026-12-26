@@ -1,0 +1,224 @@
+diff --git a/crates/video/src/h264/encode/dsp.rs b/crates/video/src/h264/encode/dsp.rs
+index dac7c8443d3f9bcccecaafd38d3a8fcee74db28e..6a04bf36fc1d3e874dc79a573dcb5d8729951334 100644
+--- a/crates/video/src/h264/encode/dsp.rs
++++ b/crates/video/src/h264/encode/dsp.rs
+@@ -16,29 +16,43 @@ pub fn sad<P: Pixel>(a: &[P], sa: usize, b: &[P], sb: usize, w: usize, h: usize)
+ /// SAD of a 16-wide block (fast path).
+ #[inline]
+ pub fn sad16<P: Pixel>(a: &[P], sa: usize, b: &[P], sb: usize, h: usize) -> u32 {
+-    sad_n::<P, 16>(a, sa, b, sb, h)
++    sad_n::<P, 16>(a, sa, b, sb, h, u32::MAX)
+ }
+ 
+-/// SAD of an 8-wide block (fast path).
++/// Candidate SAD with a strict upper bound. Dispatch by block width outside the
++/// row loop. The fixed-size reductions allow packed byte SAD on SIMD targets.
++/// Four rows of 16 High 10 differences sum to at most 65,472.
+ #[inline]
+-pub fn sad8<P: Pixel>(a: &[P], sa: usize, b: &[P], sb: usize, h: usize) -> u32 {
+-    sad_n::<P, 8>(a, sa, b, sb, h)
++pub fn search_sad<P: Pixel>(a: &[P], sa: usize, b: &[P], sb: usize, w: usize, h: usize, limit: u32) -> u32 {
++    match w {
++        16 => sad_n::<P, 16>(a, sa, b, sb, h, limit),
++        8 => sad_n::<P, 8>(a, sa, b, sb, h, limit),
++        _ => sad(a, sa, b, sb, w, h),
++    }
+ }
+ 
+ #[inline(always)]
+-fn sad_n<P: Pixel, const N: usize>(a: &[P], sa: usize, b: &[P], sb: usize, h: usize) -> u32 {
+-    let mut s = 0u32;
+-    for r in 0..h {
+-        let (Some(ra), Some(rb)) = (a.get(r * sa..).and_then(|x| x.first_chunk::<N>()), b.get(r * sb..).and_then(|x| x.first_chunk::<N>())) else {
++fn sad_n<P: Pixel, const N: usize>(a: &[P], sa: usize, b: &[P], sb: usize, h: usize, limit: u32) -> u32 {
++    let mut total = 0;
++    for y in (0..h).step_by(4) {
++        let mut strip = 0u16;
++        for r in y..(y + 4).min(h) {
++            let (Some(ra), Some(rb)) = (a.get(r * sa..).and_then(|x| x.first_chunk::<N>()), b.get(r * sb..).and_then(|x| x.first_chunk::<N>()))
++            else {
++                break;
++            };
++            let mut row = 0u16;
++            for i in 0..N {
++                row += ra[i].ad(rb[i]);
++            }
++            strip += row;
++        }
++        total += u32::from(strip);
++        if total >= limit {
+             break;
+-        };
+-        let mut acc = 0u16;
+-        for i in 0..N {
+-            acc += ra[i].ad(rb[i]);
+         }
+-        s += acc as u32;
+     }
+-    s
++    total
+ }
+ 
+ #[cfg(test)]
+@@ -153,6 +167,12 @@ fn satd_strip_narrow<P: Pixel, const N: usize>(a: &[P], sa: usize, b: &[P], sb:
+ 
+ /// Sum of absolute 4x4 Hadamard-transformed differences (halved), for w, h multiples of 4.
+ pub fn satd<P: Pixel>(a: &[P], sa: usize, b: &[P], sb: usize, w: usize, h: usize) -> u32 {
++    search_satd(a, sa, b, sb, w, h, u32::MAX)
++}
++
++/// Each complete strip adds a nonnegative amount. A partial total at or
++/// above the limit suffices only for callers looking for a strict improvement.
++pub fn search_satd<P: Pixel>(a: &[P], sa: usize, b: &[P], sb: usize, w: usize, h: usize, limit: u32) -> u32 {
+     let mut total = 0;
+     for by in (0..h).step_by(4) {
+         let (ao, bo) = (by * sa, by * sb);
+@@ -170,6 +190,9 @@ pub fn satd<P: Pixel>(a: &[P], sa: usize, b: &[P], sb: usize, w: usize, h: usize
+                 }
+             }
+         }
++        if total >= limit {
++            break;
++        }
+     }
+     total
+ }
+@@ -202,6 +225,26 @@ pub fn block_var<P: Pixel, const W: usize>(a: &[P], sa: usize, h: usize) -> u32
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn search_bounds_preserve_every_improvement() {
++        fn check<P: Pixel>(a: &[P], b: &[P]) {
++            for (w, h) in [(16, 16), (16, 8), (8, 16), (8, 8)] {
++                let exact = sad(a, 16, b, 19, w, h);
++                let transformed = satd(a, 16, b, 19, w, h);
++                for limit in [0, 1, exact / 2, exact, exact + 1, transformed / 2, transformed, transformed + 1, u32::MAX] {
++                    assert_eq!(search_sad(a, 16, b, 19, w, h, limit).min(limit), exact.min(limit));
++                    assert_eq!(search_satd(a, 16, b, 19, w, h, limit).min(limit), transformed.min(limit));
++                }
++            }
++        }
++        check(&[0u16; 256], &[1023; 19 * 16]);
++        let mut b = [0u8; 19 * 16];
++        for i in (0..b.len()).rev() {
++            b[i] = (i * 73) as u8;
++            check(&[0; 256], &b);
++        }
++    }
++
+     #[test]
+     fn satd_matches_reference() {
+         let mut seed = 7u32;
+diff --git a/crates/video/src/h264/encode/slice.rs b/crates/video/src/h264/encode/slice.rs
+index ffb46e19c8c1a6cd757c6e79f52e190679d0fc92..e80bc516f7debd1f85f35f328559959572fd5954 100644
+--- a/crates/video/src/h264/encode/slice.rs
++++ b/crates/video/src/h264/encode/slice.rs
+@@ -3,7 +3,7 @@
+ use craft_media::bitstream::BitWriter;
+ 
+ use crate::h264::encode::cabac::{BinSink, CabacEncoder, CabacEstimator, Contexts, CostTable};
+-use crate::h264::encode::dsp::{sad, sad8, sad16, satd, ssd};
++use crate::h264::encode::dsp::{sad16, satd, ssd};
+ use crate::h264::encode::intra::{Edge4, Edge8, filter8, mode_available, pred_chroma, pred4x4, pred8x8, pred16x16};
+ use crate::h264::encode::mbinfo::{MbInfo, MbKind, Mv, Part};
+ use crate::h264::encode::nal::{SliceHeader, SliceType, nal};
+diff --git a/crates/video/src/h264/encode/slice/motion.rs b/crates/video/src/h264/encode/slice/motion.rs
+index 5fbe54b294d78519274445b5a9608509eb49484d..dbaaaf7cf3f22a2b74605f0f88b560259c1f37de 100644
+--- a/crates/video/src/h264/encode/slice/motion.rs
++++ b/crates/video/src/h264/encode/slice/motion.rs
+@@ -1,7 +1,8 @@
+ use super::{
+     Avail, Cand, MbCtx, MbEdges, MbInfo, MbKind, Mv, MvNb, Part, PartGeom, PartSearch, Pixel, PredOut, RefPic, SearchBlock, Shape, SliceEnc, Src,
+-    mv_bits, sad, sad8, sad16, satd,
++    mv_bits, sad16,
+ };
++use crate::h264::encode::dsp::{search_sad, search_satd};
+ use crate::h264::encode::picture::McBlock;
+ 
+ fn search_starts(seed: Mv, neighbour: Mv, candidates: &[Mv]) -> ([Mv; 5], usize) {
+@@ -59,24 +60,29 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
+         let SearchBlock { x: bx, y: by, w, h, src, sstride } = *blk;
+         let pl = &r.frame.y;
+         let p = self.f.p;
+-        let fcost = |mv: Mv| -> u32 {
++        let rate = |mv| (lam * mv_bits(mv, mvp)) >> 8;
++        let fcost = |mv: Mv, limit: u32| -> u32 {
++            let bits = rate(mv);
++            if bits >= limit {
++                return bits;
++            }
+             let i = pl.idx(bx as isize + (mv.x as isize >> 2), by as isize + (mv.y as isize >> 2));
+-            let d = match w {
+-                16 => sad16(src, sstride, &pl.data[i..], pl.stride, h),
+-                8 => sad8(src, sstride, &pl.data[i..], pl.stride, h),
+-                _ => sad(src, sstride, &pl.data[i..], pl.stride, w, h),
+-            };
+-            d + ((lam * mv_bits(mv, mvp)) >> 8)
++            bits + search_sad(src, sstride, &pl.data[i..], pl.stride, w, h, limit - bits)
+         };
+         let mut best = Mv::new((mvp.x as i32 + 2) & !3, (mvp.y as i32 + 2) & !3);
+         if !self.mv_ok(bx, by, w, h, best) {
+             best = Mv::ZERO;
+         }
+-        let mut bcost = fcost(best);
++        let mut bcost = fcost(best, u32::MAX);
++        // Each signed vector component costs at least one bit. At the
++        // floor SAD must be zero, so SATD is zero too. Ties keep the seed.
++        if bcost == (lam * 2) >> 8 {
++            return (best, bcost);
++        }
+         for &c in cands {
+             let c = Mv::new((c.x as i32 + 2) & !3, (c.y as i32 + 2) & !3);
+             if c != best && self.mv_ok(bx, by, w, h, c) {
+-                let k = fcost(c);
++                let k = fcost(c, bcost);
+                 if k < bcost {
+                     bcost = k;
+                     best = c;
+@@ -102,7 +108,7 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
+                 {
+                     continue;
+                 }
+-                let k = fcost(m);
++                let k = fcost(m, bcost);
+                 if k < bcost {
+                     bcost = k;
+                     best = m;
+@@ -121,7 +127,7 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
+                 if !self.mv_ok(bx, by, w, h, m) || !seen.first(m) {
+                     continue;
+                 }
+-                let k = fcost(m);
++                let k = fcost(m, bcost);
+                 if k < bcost {
+                     bcost = k;
+                     best = m;
+@@ -133,11 +139,15 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
+         }
+         // sub-pel refinement with SATD
+         let mut buf = [P::default(); 256];
+-        let scost = |mv: Mv, buf: &mut [P; 256]| -> u32 {
++        let scost = |mv: Mv, buf: &mut [P; 256], limit: u32| -> u32 {
++            let bits = rate(mv);
++            if bits >= limit {
++                return bits;
++            }
+             let (pr, ps) = r.luma_ref(bx, by, mv, w, h, buf);
+-            satd(src, sstride, pr, ps, w, h) + ((lam * mv_bits(mv, mvp)) >> 8)
++            bits + search_satd(src, sstride, pr, ps, w, h, limit - bits)
+         };
+-        let mut bs = scost(best, &mut buf);
++        let mut bs = scost(best, &mut buf, u32::MAX);
+         let mut seen = Visited::<2>::new(best, 4, 1);
+         seen.first(best);
+         if p.subpel >= 1 {
+@@ -153,7 +163,7 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
+                         if !self.mv_ok(bx, by, w, h, m) || !seen.first(m) {
+                             continue;
+                         }
+-                        let k = scost(m, &mut buf);
++                        let k = scost(m, &mut buf, bs);
+                         if k < bs {
+                             bs = k;
+                             best = m;

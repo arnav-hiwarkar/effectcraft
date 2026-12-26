@@ -76,7 +76,19 @@ enum Policy {
     Even,
 }
 
-fn run_with_policy(dir: &Path, (p, comp): (&Project, ItemId), om: &OutputModule, kept: Option<&Arc<DiskCache>>, policy: Policy) -> (Vec<Vec<u8>>, u64) {
+fn run_with_policy(dir: &Path, project: (&Project, ItemId), om: &OutputModule, kept: Option<&Arc<DiskCache>>, policy: Policy) -> (Vec<Vec<u8>>, u64) {
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    run_with_settings(dir, project, om, kept, policy, &settings)
+}
+
+fn run_with_settings(
+    dir: &Path,
+    (p, comp): (&Project, ItemId),
+    om: &OutputModule,
+    kept: Option<&Arc<DiskCache>>,
+    policy: Policy,
+    settings: &RenderSettings,
+) -> (Vec<Vec<u8>>, u64) {
     let sequence = om.format.is_sequence();
     let path = dir.join(if sequence { "out_[#####].png" } else { "out.bin" });
     let path = path.to_str().unwrap();
@@ -87,7 +99,7 @@ fn run_with_policy(dir: &Path, (p, comp): (&Project, ItemId), om: &OutputModule,
         expr: None,
         accel: None,
         comp,
-        settings: &RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
+        settings,
         output: om,
         path,
         sink: None,
@@ -536,5 +548,88 @@ fn repeat_dag_a_shared_leaf_invalidates_both_time_windows_and_undo_replays() {
         assert_eq!(hits, FRAMES - missed, "{format:?} unrelated groups should survive");
         assert!(export(&changed, Some(&cache)) == (cold, FRAMES), "{format:?} repeat");
         assert!(export(&p, Some(&cache)) == (original, FRAMES), "{format:?} undo");
+    }
+}
+
+#[test]
+fn repeat_fields_match_cold_after_cadence_parity_depth_and_phase_edits() {
+    use effectcraft_export::render_queue::{ColorDepth, FieldRender, Pulldown, StillBitDepth};
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (mut p, comp) = project(dir);
+    let scene = p.comp_mut(comp).unwrap();
+    scene.width -= 1;
+    scene.height -= 1;
+    scene.layers[3].props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(43.0);
+    let cache = DiskCache::open(dir.join("cache"), 1 << 28).unwrap();
+    let mut om = OutputModule::for_format(OutputFormat::PngSequence);
+    om.channels = Channels::Rgba;
+
+    // Keep every prior entry live. The same first field can be followed by a
+    // different second field, or the same pair woven in the opposite order.
+    let mut first = None;
+    let mut partial = false;
+    for (i, pulldown) in Pulldown::ALL.into_iter().enumerate() {
+        for field_render in [FieldRender::UpperFirst, FieldRender::LowerFirst] {
+            for phase in [0, 1] {
+                let deep = i >= 4;
+                om.still_bit_depth = if deep { StillBitDepth::Bpc16 } else { StillBitDepth::Bpc8 };
+                let settings = RenderSettings {
+                    time_span: TimeSpan::LengthOfComp,
+                    field_render,
+                    pulldown,
+                    pulldown_origin: Some((Tick::ZERO, phase)),
+                    color_depth: if deep { ColorDepth::Bpc16 } else { ColorDepth::Bpc8 },
+                    ..Default::default()
+                };
+                let render = |kept| run_with_settings(dir, (&p, comp), &om, kept, Policy::Default, &settings);
+                let cold = render(None).0;
+                if i == 0 && phase == 0 {
+                    if let Some(upper) = &first {
+                        assert_ne!(upper, &cold, "the moving bar must distinguish field order");
+                    } else {
+                        first = Some(cold.clone());
+                    }
+                }
+                let (actual, hits) = render(Some(&cache));
+                partial |= hits > 0 && hits < FRAMES;
+                for (k, (warm, reference)) in actual.iter().zip(&cold).enumerate() {
+                    assert!(warm == reference, "{field_render:?} {pulldown:?} phase {phase} frame {k}");
+                }
+                let (again, hits) = render(Some(&cache));
+                assert_eq!(hits, FRAMES, "{settings:?}");
+                assert!(again == cold);
+            }
+        }
+    }
+    assert!(partial, "the cadence edits must exercise mixed fresh and retained output");
+}
+
+#[test]
+fn repeat_movie_will_not_substitute_eight_bit_groups_for_main10() {
+    use effectcraft_export::render_queue::CodecProfile;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (p, comp) = project(dir);
+    let cache = DiskCache::open(dir.join("cache"), 1 << 28).unwrap();
+    let mut om = OutputModule::for_format(OutputFormat::Hevc);
+    om.keyframe_interval = KEYINT;
+    om.codec.rate_control = RateControlMode::Quality;
+    let mut original = None;
+    for (profile, expected) in [(CodecProfile::Main, 0), (CodecProfile::Main10, 0), (CodecProfile::Main, FRAMES)] {
+        om.codec.profile = profile;
+        let render = |kept| run_with_policy(dir, (&p, comp), &om, kept, Policy::Default);
+        let reference = render(None).0;
+        let (actual, hits) = render(Some(&cache));
+        assert_eq!(hits, expected);
+        assert!(actual == reference);
+        if profile == CodecProfile::Main10 {
+            assert_ne!(original.as_ref(), Some(&reference));
+        } else {
+            original = Some(reference.clone());
+        }
+        assert!(render(Some(&cache)) == (reference, FRAMES));
     }
 }

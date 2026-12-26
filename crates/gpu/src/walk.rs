@@ -64,6 +64,19 @@ fn roi_size(r: &Renderer, ctx: &EvalCtx, full: (u32, u32)) -> Option<(u32, u32)>
 /// `Renderer::comp_frame_cpu` returns it). `None` when something cannot run here (the caller
 /// renders on the CPU instead).
 pub(crate) fn render<'g>(e: &mut Enc<'g>, r: &Renderer, comp_id: ItemId, t: Tick) -> Option<GpuImage> {
+    render_with_tail(e, r, comp_id, t, |_, _, _| false)
+}
+
+/// A movie sink may consume the last 2D draw itself. Offer it only after
+/// damage reuse declines and when no colour transform follows that draw.
+/// The sink is responsible for the final layer's bit-depth quantization.
+pub(crate) fn render_with_tail<'a>(
+    e: &mut Enc,
+    r: &Renderer<'a>,
+    comp_id: ItemId,
+    t: Tick,
+    mut defer: impl FnMut(&mut Enc, &EvalCtx<'a>, &'a Layer) -> bool,
+) -> Option<GpuImage> {
     if r.opts.roi.is_some() && (cfg!(target_arch = "wasm32") || e.g.deferred.is_some()) {
         return None;
     }
@@ -77,7 +90,18 @@ pub(crate) fn render<'g>(e: &mut Enc<'g>, r: &Renderer, comp_id: ItemId, t: Tick
         Some(result) => result?,
         None => {
             let mut canvas = e.zeros(w, h);
-            draw_comp(e, r, &ctx, &mut canvas)?;
+            let mut deferred = false;
+            draw_layers(e, r, &ctx, &mut canvas, |e, layer| {
+                deferred = r.depth() == 0
+                    && r.pipe().from_blend().is_none()
+                    && r.output_pipe().output().is_none()
+                    && r.output_pipe().output_hdr().is_none()
+                    && defer(e, &ctx, layer);
+                deferred
+            })?;
+            if deferred {
+                return Some(canvas);
+            }
             canvas
         }
     };
@@ -117,6 +141,10 @@ fn on_cpu(e: &mut Enc, canvas: &mut GpuImage, f: impl FnOnce(&mut Image)) -> Opt
 }
 
 fn draw_comp<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, canvas: &mut GpuImage) -> Option<()> {
+    draw_layers(e, r, ctx, canvas, |_, _| false)
+}
+
+fn draw_layers<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, canvas: &mut GpuImage, mut defer: impl FnMut(&mut Enc, &'a Layer) -> bool) -> Option<()> {
     let visible = r.visible_layers(ctx);
     let levels = r.pipe().levels;
     let mut i = 0;
@@ -134,6 +162,7 @@ fn draw_comp<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, canvas: &mut 
         } else {
             match r.collapsed(ctx, visible[i]) {
                 Some(collapsed) => draw_collapsed(e, r, ctx, visible[i], &collapsed, canvas)?,
+                None if i + 1 == visible.len() && defer(e, visible[i]) => return Some(()),
                 None => draw_layer(e, r, ctx, visible[i], canvas)?,
             }
             i += 1;
@@ -441,7 +470,7 @@ pub(crate) static SHARED_PICTURES: std::sync::atomic::AtomicBool = std::sync::at
 
 /// The layer's source as a shareable footage picture (`Renderer::footage_picture`), unless
 /// sharing is off or per-layer timings are being recorded (those time the layer-cache path).
-fn picture(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option<effectcraft_render::FootagePicture> {
+pub(crate) fn picture(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option<effectcraft_render::FootagePicture> {
     if !SHARED_PICTURES.load(std::sync::atomic::Ordering::Relaxed) || r.profile.is_some() {
         return None;
     }

@@ -32,6 +32,37 @@ pub(crate) struct Canvas {
     bytes: usize,
 }
 
+/// A still-deferred byte canvas. Consumers can finish complete row pairs
+/// without materializing the canvas. Valid only during the render call.
+pub struct ByteRows<'a> {
+    canvas: &'a Canvas,
+    to: Pack,
+}
+
+impl ByteRows<'_> {
+    pub fn size(&self) -> (u32, u32) {
+        (self.canvas.width, self.canvas.height)
+    }
+
+    /// The packed colour outside every layer's bounds.
+    pub fn background(&self) -> [u8; 4] {
+        let mut px = [[0; 4]];
+        self.to.convert(&mut px);
+        px[0]
+    }
+
+    /// Fill two tightly packed rows, or return false for a background-only
+    /// pair. Scratch may still contain an earlier pair when this returns false.
+    pub fn draw_pair(&self, pair: usize, scratch: &mut Vec<[u8; 4]>) -> bool {
+        let (w, h) = self.size();
+        if pair >= h as usize / 2 || !effectcraft_raster::warp::draw_byte_pair(&self.canvas.waiting, 2 * pair, w as usize, scratch) {
+            return false;
+        }
+        self.to.convert(scratch);
+        true
+    }
+}
+
 /// Layers that may wait: they hold at most this part of a float canvas, as each would be freed once
 /// it is drawn, and every band of rows looks at all of them.
 const WAITING_PART: usize = 4;
@@ -99,6 +130,10 @@ impl Canvas {
     pub fn image(&mut self) -> &mut Image {
         self.draw_waiting(None);
         self.as_image()
+    }
+
+    pub fn byte_rows(&self, to: Pack) -> Option<ByteRows<'_>> {
+        (self.px.is_none() && self.img.is_none() && self.waiting.iter().all(Warp::draws_bytes)).then_some(ByteRows { canvas: self, to })
     }
 
     /// The bytes of [`Canvas::finish`]. The image need not exist for them, if all layers of an 8 bpc

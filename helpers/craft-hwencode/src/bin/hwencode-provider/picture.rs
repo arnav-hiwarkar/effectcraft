@@ -11,6 +11,7 @@ use super::{Input, Open, Region, Result, Surface, invalid};
 pub(super) struct Picture {
     pub bytes: Vec<u8>,
     chroma: Vec<u8>,
+    retained: bool,
 }
 
 impl Picture {
@@ -27,7 +28,7 @@ impl Picture {
                 plane.fill(code);
             }
         }
-        Self { bytes, chroma: Vec::new() }
+        Self { bytes, chroma: Vec::new(), retained: false }
     }
 
     /// Give adaptive encoders motion during the B probe. Write only
@@ -43,7 +44,18 @@ impl Picture {
     }
 
     pub fn read(&mut self, file: &File, plan: &Open, index: usize, input: Input<'_>) -> Result<Region> {
+        let retained = std::mem::take(&mut self.retained);
         match input {
+            Input::Repeat { previous, frame } => {
+                // The writer returns the exact input allocation after each
+                // successful pipe write. The exchange slot may be overwritten.
+                if !retained || previous.checked_add(1) != Some(frame) {
+                    return Err(invalid("no matching retained surface"));
+                }
+                let slot = plan.slots.get(index).ok_or_else(|| invalid("unknown slot"))?;
+                self.retained = true;
+                Ok(slot.out)
+            }
             Input::Planar(planes) => {
                 let slot = plan.slot(index, planes)?;
                 let y_len = self.bytes.len() * 2 / 3;
@@ -69,6 +81,7 @@ impl Picture {
                         return Err(invalid("expected high-aligned P010LE samples"));
                     }
                 }
+                self.retained = true;
                 Ok(slot.out)
             }
         }
@@ -171,13 +184,22 @@ mod tests {
             oracle.read(&file, &plan, 0, Input::Planar(&planes))?;
             file.write_all_at(&oracle.bytes, at)?;
             let mut picture = Picture::black(&plan);
+            let repeat = || Input::Repeat { previous: 0, frame: 1 };
+            assert!(picture.read(&file, &plan, 0, repeat()).is_err());
             let out = picture.read(&file, &plan, slot, Input::Surface(layout))?;
             assert_eq!(out.offset, plan.slots[slot].out.offset);
             assert_eq!(picture.bytes, oracle.bytes);
             assert_eq!(picture.chroma.capacity(), 0);
+            // Slot zero contains planar bytes, not the most recent surface.
+            let other = picture.read(&file, &plan, 0, repeat())?;
+            assert_eq!(other.offset, plan.slots[0].out.offset);
+            assert_eq!(picture.bytes, oracle.bytes);
+            assert!(picture.read(&file, &plan, 0, Input::Repeat { previous: 0, frame: 2 }).is_err());
+            picture.read(&file, &plan, slot, Input::Surface(layout))?;
             file.write_all_at(&[0, 0], 0)?;
             picture.read(&file, &plan, 0, Input::Planar(&planes))?;
             assert_ne!(picture.bytes, oracle.bytes);
+            assert!(picture.read(&file, &plan, slot, repeat()).is_err());
             picture.read(&file, &plan, slot, Input::Surface(layout))?;
             assert_eq!(picture.bytes, oracle.bytes);
             assert!(picture.read(&file, &plan, slot, Input::Surface(wrong)).is_err());

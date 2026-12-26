@@ -22,7 +22,11 @@ mod movie8;
 mod traffic;
 pub use traffic::PackedTraffic;
 
+const YUV: &str = concat!(include_str!("shaders/yuv.wgsl"), "\nfn canvas_pixel(pos: vec2<u32>) -> vec4<f32> { return filtered(pos); }\n");
+
 pub(crate) struct YuvPipe {
+    #[cfg(not(target_arch = "wasm32"))]
+    composite: std::sync::OnceLock<Option<surface::CompositePipe>>,
     bgl: wgpu::BindGroupLayout,
     pipe: wgpu::ComputePipeline,
     movie8: std::sync::OnceLock<Option<wgpu::ComputePipeline>>,
@@ -35,10 +39,7 @@ pub(crate) struct YuvPipe {
 impl YuvPipe {
     pub(crate) fn new(device: &wgpu::Device) -> Result<YuvPipe, String> {
         crate::context::init_resource(device, "yuv420", || {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("yuv420"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("shaders/yuv.wgsl").into()),
-            });
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("yuv420"), source: wgpu::ShaderSource::Wgsl(YUV.into()) });
             let storage =
                 wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None };
             let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -78,6 +79,8 @@ impl YuvPipe {
                 pipe,
                 #[cfg(not(target_arch = "wasm32"))]
                 surface: Default::default(),
+                #[cfg(not(target_arch = "wasm32"))]
+                composite: Default::default(),
                 movie8: Default::default(),
                 pool: Arc::default(),
                 traffic: Mutex::default(),
@@ -467,6 +470,7 @@ fn record<'e>(
     layout: Layout,
     output: &Output,
     pipeline: &wgpu::ComputePipeline,
+    extra: Option<&wgpu::BindGroup>,
 ) -> &'e mut wgpu::CommandEncoder {
     let g = e.g;
     let view = img.texture.create_view(&Default::default());
@@ -484,6 +488,9 @@ fn record<'e>(
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("yuv420"), timestamp_writes: None });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &group, &[]);
+        if let Some(extra) = extra {
+            pass.set_bind_group(1, extra, &[]);
+        }
         let (x, y) = layout.groups();
         pass.dispatch_workgroups(x, y, 1);
     }
@@ -514,14 +521,14 @@ struct Packing<'a> {
     resize: Option<SurfaceResize>,
 }
 
-fn start_for<'a>(
+fn start_for<'a, I: Into<MovieInput>>(
     e: &mut Enc<'a>,
     yp: &'a YuvPipe,
     (w, h): (u32, u32),
     bg: [f32; 3],
     conversion: Conversion,
     Packing { target, pipeline, resize }: Packing,
-    render: impl FnOnce(&mut Enc<'a>) -> Option<GpuImage>,
+    render: impl FnOnce(&mut Enc<'a>) -> Option<I>,
 ) -> Option<Pending<'a>> {
     let g = e.g;
     if !g.can_wait() {
@@ -552,6 +559,23 @@ fn start_for<'a>(
     submit(e, yp, kernel, target, render)
 }
 
+struct MovieInput {
+    canvas: GpuImage,
+    composite: Option<Composite>,
+}
+
+struct Composite {
+    pipeline: wgpu::ComputePipeline,
+    group: wgpu::BindGroup,
+    loads: u64,
+}
+
+impl From<GpuImage> for MovieInput {
+    fn from(canvas: GpuImage) -> Self {
+        Self { canvas, composite: None }
+    }
+}
+
 struct MovieKernel<'a> {
     input_size: (u32, u32),
     pipe: &'a wgpu::ComputePipeline,
@@ -562,12 +586,12 @@ struct MovieKernel<'a> {
     loads: u64,
 }
 
-fn submit<'a>(
+fn submit<'a, I: Into<MovieInput>>(
     e: &mut Enc<'a>,
     yp: &'a YuvPipe,
     kernel: MovieKernel<'_>,
     target: Target,
-    render: impl FnOnce(&mut Enc<'a>) -> Option<GpuImage>,
+    render: impl FnOnce(&mut Enc<'a>) -> Option<I>,
 ) -> Option<Pending<'a>> {
     let g = e.g;
     let MovieKernel { pipe, layout, params, size, active, loads, input_size } = kernel;
@@ -577,7 +601,7 @@ fn submit<'a>(
         g.poll_readbacks(wgpu::PollType::Poll).ok()?;
         Slot::reserve_for(&yp.pool, size, target, true)
     })?;
-    let img = render(e)?;
+    let MovieInput { canvas: img, composite } = render(e)?.into();
     if (img.width, img.height) != input_size || !g.can_wait() {
         return None;
     }
@@ -592,7 +616,11 @@ fn submit<'a>(
     let reused = cached.is_some();
     let buffers =
         Buffers::prepare(&g.device, size, params, cached, target).map_err(|err| log::warn!(target: "effectcraft_gpu", "yuv420 buffers: {err}")).ok()?;
-    let encoder = record(e, yp, &img, layout, &buffers.output, pipe);
+    let (pipe, extra, loads) = match &composite {
+        Some(c) => (&c.pipeline, Some(&c.group), loads + c.loads),
+        None => (pipe, None, loads),
+    };
+    let encoder = record(e, yp, &img, layout, &buffers.output, pipe, extra);
     if let Some(staging) = &buffers.staging {
         encoder.copy_buffer_to_buffer(&buffers.output.storage, 0, staging, 0, size);
     }

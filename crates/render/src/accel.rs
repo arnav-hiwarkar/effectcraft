@@ -195,6 +195,11 @@ pub trait Accelerator: Send + Sync {
     /// Run a chain of supported effects on `buf`, clamping and quantising to `levels` after
     /// every effect when set (8/16 bpc). `None` = not handled.
     fn effects(&self, chain: &[FxStep], buf: &Buf, levels: Option<f32>) -> Option<Buf>;
+    /// Return the number of completed steps and their pixels. A shorter prefix means
+    /// the next step declined its settings and must run on the CPU. None means no progress.
+    fn effects_prefix(&self, chain: &[FxStep], buf: &Buf, levels: Option<f32>) -> Option<(usize, Buf)> {
+        self.effects(chain, buf, levels).map(|out| (chain.len(), out))
+    }
     /// Rasterise and shade an Advanced 3D scene at its raster size (depth buffer, PBR, image
     /// based light, shadow maps), with the CPU rasteriser's semantics
     /// ([`three_d::adv::raster::render`]). `None` = not handled (the CPU renders it).
@@ -284,6 +289,11 @@ pub trait FxTarget {
     /// Run a chain of accelerator-supported effects (quantising after each to the bit depth).
     /// `false` = not handled: the effects then run one by one through [`FxTarget::cpu`].
     fn gpu(&mut self, steps: &[FxStep]) -> bool;
+    /// Commit the completed prefix. If shorter than the run, the next effect declined.
+    /// Targets that only support atomic runs leave their input unchanged on failure.
+    fn gpu_prefix(&mut self, steps: &[FxStep]) -> usize {
+        if self.gpu(steps) { steps.len() } else { 0 }
+    }
     /// Run one CPU effect: `f` maps the buffer.
     fn cpu(&mut self, f: &mut dyn FnMut(Buf) -> Buf);
     /// Grow the buffer to cover its whole layer rectangle (`size` layer pixels from its own
@@ -323,6 +333,12 @@ impl FxTarget for CpuFx<'_> {
             }
             None => false,
         }
+    }
+    fn gpu_prefix(&mut self, steps: &[FxStep]) -> usize {
+        let (Some(a), Some(b)) = (self.accel, &self.buf) else { return 0 };
+        let Some((done, out)) = a.effects_prefix(steps, b, self.levels) else { return 0 };
+        self.buf = Some(out);
+        done
     }
     fn cpu(&mut self, f: &mut dyn FnMut(Buf) -> Buf) {
         if let Some(b) = self.buf.take() {
