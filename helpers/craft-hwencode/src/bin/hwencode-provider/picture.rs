@@ -92,6 +92,30 @@ impl Picture {
                 self.retained = true;
                 Ok(slot.out)
             }
+            Input::Patch { previous, frame, spans } => {
+                // Only the previous pipe allocation is a baseline. The new
+                // exchange slot may still contain unrelated planar bytes.
+                if !retained || previous.checked_add(1) != Some(frame) || !(1..=128).contains(&spans.len()) {
+                    return Err(invalid("invalid surface patch source or span count"));
+                }
+                let slot = plan.slots.get(index).ok_or_else(|| invalid("unknown slot"))?;
+                let mut end = 0;
+                for &[lo, hi] in spans {
+                    if lo < end || lo >= hi || (lo | hi) & 1 != 0 || u64::from(hi) > slot.input.len {
+                        return Err(invalid("invalid surface patch bounds"));
+                    }
+                    end = hi;
+                }
+                for &[lo, hi] in spans {
+                    let dst = self.bytes.get_mut(lo as usize..hi as usize).ok_or_else(|| invalid("surface patch exceeds picture"))?;
+                    file.read_exact_at(dst, slot.input.offset + u64::from(lo))?;
+                    if plan.bit_depth == 10 && dst.chunks_exact(2).any(|word| word[0] & 0x3f != 0) {
+                        return Err(invalid("surface patch has nonzero P010LE padding"));
+                    }
+                }
+                self.retained = true;
+                Ok(slot.out)
+            }
             Input::Planar(planes) => {
                 let slot = plan.slot(index, planes)?;
                 let y_len = self.bytes.len() * 2 / 3;
@@ -246,6 +270,33 @@ mod tests {
                 assert_eq!(picture.bytes, oracle.bytes);
                 file.write_all_at(&oracle.bytes, at)?;
             }
+            // Change both planes in a different slot. Unwritten bytes
+            // there are poison and must never enter the retained picture.
+            fn patch(spans: &[[u32; 2]]) -> Input<'_> {
+                Input::Patch { previous: 0, frame: 1, spans }
+            }
+            let spans = [[0, 2], [y as u32, y as u32 + 2], [len as u32 - 2, len as u32]];
+            let mut expected = oracle.bytes.clone();
+            for [lo, hi] in spans {
+                expected[lo as usize..hi as usize].copy_from_slice(&[64, 137]);
+                file.write_all_at(&[64, 137], u64::from(lo))?;
+            }
+            picture.read(&file, &plan, 0, patch(&spans))?;
+            assert_eq!(picture.bytes, expected);
+            picture.read(&file, &plan, slot, Input::Repeat { previous: 1, frame: 2 })?;
+            assert_eq!(picture.bytes, expected);
+            for bad in [&[][..], &[[1, 2]][..], &[[0, 4], [2, 6]][..], &[[0, len as u32 + 2]][..]] {
+                picture.read(&file, &plan, slot, Input::Surface(layout))?;
+                assert!(picture.read(&file, &plan, 0, patch(bad)).is_err());
+                assert!(picture.read(&file, &plan, 0, patch(&spans)).is_err());
+            }
+            if ten {
+                picture.read(&file, &plan, slot, Input::Surface(layout))?;
+                file.write_all_at(&[1], y)?;
+                assert!(picture.read(&file, &plan, 0, patch(&spans)).is_err());
+            }
+            file.write_all_at(&planar, 0)?;
+            picture.read(&file, &plan, slot, Input::Surface(layout))?;
             // Slot zero contains planar bytes, not the most recent surface.
             let other = picture.read(&file, &plan, 0, repeat())?;
             assert_eq!(other.offset, plan.slots[0].out.offset);

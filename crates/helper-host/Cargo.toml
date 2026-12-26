@@ -16,6 +16,9 @@ serde_json = { workspace = true }
 log = { workspace = true }
 bytemuck = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true }
+
 # The crate's integration tests (one binary, `tests/it/main.rs`): the whole protocol against a
 # fake helper. The test binary is also the helper (started with `--effectcraft-helper`), so
 # `cargo test` covers it on every platform with nothing to install; `harness = false` because
