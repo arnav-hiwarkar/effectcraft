@@ -21,14 +21,16 @@ submission order, audio or timestamps.
 
 ## Why a tile can be held
 
-1. Validate *every* layer, even outside its trims, in an immutable strict
-   CPU job. Require unmanaged native RGB, even coded and visible dimensions
-   equal to the canvas, progressive samples, unit-scale solids, whole
+1. Validate *every* layer, even outside its trims, in an immutable
+   CPU job. Require unmanaged native RGB, an even coded aperture at
+   native scale, progressive samples, unit-scale solids, whole
    translations and finite unit colours. Require Normal blending except
    for isolated Screen described below. Validate
    keyed position and opacity. Exclude dependencies such as parents, masks,
    neighbourhood effects, fields, shutter reads, expressions, proxies and external
-   media. A queue may have an accelerator attached if it settled on CPU.
+   media. Since this leaves no fallible footage read, strict footage can be
+   off. A queue may have an accelerator attached if it settled on CPU.
+   The encoder hook can remain attached even on software retry.
    The proof detaches layer caches and the expression host. A retained export
    still records the pass's file reads for each picture. Limit to 16 layers,
    256 keys per animated property and 64 requests plus a possible movie

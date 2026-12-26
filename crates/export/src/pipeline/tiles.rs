@@ -386,7 +386,6 @@ impl Cx<'_> {
     ) -> Option<(Mode, Vec<Arc<Pixels>>)> {
         let mode = Mode::new(self.project.settings.bit_depth, input)?;
         if !self.can_hold()
-            || !self.job.options.strict_footage
             || self.frame_times.is_some()
             || self.choice()?.renderer != crate::JobRenderer::Cpu
             || !std::ptr::eq(comp, self.comp()?)
@@ -557,6 +556,47 @@ mod tests {
     }
 
     /// As the app exports: a GPU, layer caches and a disk cache are attached.
+    struct Attached;
+
+    impl crate::HardwareVideo for Attached {
+        fn open<'a>(
+            &'a self,
+            _: &crate::HardwareRequest,
+            _: Option<&'a std::sync::atomic::AtomicBool>,
+        ) -> Result<Box<dyn crate::HardwareJob + 'a>, crate::HardwareRefusal> {
+            panic!("rendering a negotiated input must not reopen the encoder")
+        }
+    }
+
+    #[test]
+    fn generated_movie_needs_no_strict_reads_or_detached_encoder() {
+        let (mut project, id) = scene(BitDepth::Bpc8);
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let input = Input::Yuv420(Codes420::Eight.into());
+        for hardware in [None, Some(&Attached as &dyn crate::HardwareVideo)] {
+            let mut job = job(&project, id, &settings, &output);
+            job.options.strict_footage = false;
+            job.options.hardware = hardware;
+            let mut cx = Cx::new(&job);
+            cx.sparse_tiles = true;
+            let comp = cx.comp().unwrap();
+            let held = Held::new();
+            let size = (Channels::Rgb, comp.width, comp.height);
+            let frames = block_on(cx.movie_frames(comp, vec![0, 1], &held, size, input));
+            assert!(Arc::ptr_eq(&frames[0], &frames[1]));
+            assert!(matches!(held.last.lock().unwrap().as_ref().unwrap().proof, Some(Proof::Tiles(..))));
+        }
+
+        // Even a currently trimmed source invalidates the whole certificate.
+        project.comp_mut(id).unwrap().layers[0].source = LayerSource::Footage { item: id };
+        let mut job = job(&project, id, &settings, &output);
+        job.options.strict_footage = false;
+        let cx = Cx::new(&job);
+        let comp = cx.comp().unwrap();
+        assert!(cx.tile_movie(comp, &[0], None, (Channels::Rgb, comp.width, comp.height), input).is_none());
+    }
+
     #[test]
     fn tiles_reach_a_queue_job_and_record_what_each_frame_was_drawn_from() {
         let (mut project, id) = scene(BitDepth::Bpc8);

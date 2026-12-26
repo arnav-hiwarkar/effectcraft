@@ -347,7 +347,7 @@ fn generated_canvas(job: &Job<'_>, comp: &Comp) -> bool {
 }
 
 fn generated_source(job: &Job<'_>, comp: &Comp) -> bool {
-    !job.output.crop.enabled && generated_inputs(job, comp)
+    job.options.hardware.is_none() && !job.output.crop.enabled && generated_inputs(job, comp)
 }
 
 // Tile geometry is on the native grid. Exposure proofs may instead work
@@ -357,15 +357,14 @@ fn generated_inputs(job: &Job<'_>, comp: &Comp) -> bool {
 }
 
 fn generated_settings(job: &Job<'_>, comp: &Comp) -> bool {
-    !job.output.crop.enabled && generated_base(job, comp)
+    job.options.hardware.is_none() && !job.output.crop.enabled && generated_base(job, comp)
 }
 
 fn generated_base(job: &Job<'_>, comp: &Comp) -> bool {
     let settings = job.settings;
     let color = &job.project.settings;
     let rate = comp.frame_rate;
-    job.options.hardware.is_none()
-        && job.project.item(job.comp).is_some_and(|i| i.proxy.is_none())
+    job.project.item(job.comp).is_some_and(|i| i.proxy.is_none())
         && job.output.channels == Channels::Rgb
         && !job.output.format.is_audio_only()
         && settings.quality == RenderQuality::Best
@@ -492,6 +491,10 @@ fn uniform_stack(layer: &Layer) -> bool {
 }
 
 /// `reads` notes the files the poses are worked out from, if any.
+/// Unlike packet reuse, this proof only supplies the negotiated picture to
+/// the current encoder. A hardware hook can stay attached even on retry.
+/// Every source must pass solid_content before we sample any time. This
+/// also excludes all fallible media reads when strict footage is off.
 pub(crate) fn cards(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64], reads: Option<&effectcraft_render::reads::ReadLog>) -> Option<Vec<Vec<Card>>> {
     let job = cx.job;
     let comp = cx.comp()?;
