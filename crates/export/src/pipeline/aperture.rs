@@ -49,3 +49,30 @@ impl Aperture {
         Some((PxRect { x0, y0, x1, y1 }, local))
     }
 }
+
+impl Aperture {
+    /// The renderer bounds both poses on the original canvas. Expand to
+    /// chroma cells again after translation, since the crop can change phase.
+    pub(super) fn damage(self, damage: super::Damage) -> super::Damage {
+        use super::Damage;
+
+        let Damage::Rect(rect) = damage else { return damage };
+        let Some((_, local)) = self.intersect(rect) else { return Damage::Nothing };
+        let (w, h) = self.size();
+        let rect = PxRect {
+            x0: local.x0 & !1,
+            y0: local.y0 & !1,
+            x1: local.x1.next_multiple_of(2).min(w),
+            y1: local.y1.next_multiple_of(2).min(h),
+        };
+        let area = u64::from(rect.x1 - rect.x0) * u64::from(rect.y1 - rect.y0);
+        // Dense damage costs a clone of the old picture as well as the draw.
+        if area * 4 >= u64::from(w) * u64::from(h) * 3 { Damage::Whole } else { Damage::Rect(rect) }
+    }
+
+    /// Map an aligned output patch back for sampling, without changing its extent.
+    pub(super) fn canvas(self, local: PxRect) -> PxRect {
+        let (x, y) = (self.source.x0, self.source.y0);
+        PxRect { x0: x + local.x0, y0: y + local.y0, x1: x + local.x1, y1: y + local.y1 }
+    }
+}

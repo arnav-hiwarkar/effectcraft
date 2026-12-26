@@ -96,3 +96,55 @@ fn padding_and_adjustment_layers_keep_full_canvas_sampling() {
         assert!(matches!(sample, Sample::Full(_)));
     }
 }
+
+#[test]
+fn cropped_damage_reuses_misses_and_repaints_both_edges_on_the_output_grid() {
+    let (mut project, id) = artwork();
+    project.settings.bit_depth = BitDepth::Bpc8;
+    let layer = &mut project.comp_mut(id).unwrap().layers[0];
+    layer.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([32.0, 25.0, 100.0]);
+    layer.props.prop_mut("transform/position").unwrap().keys = [4.0, 10.0, 35.0, 48.0, 65.0, 80.0]
+        .into_iter()
+        .enumerate()
+        .map(|(k, x)| Keyframe::new(FrameRate::FPS_25.tick_of(k as i64), Value::Vec3([x, 26.5, 0.0])))
+        .collect();
+    let settings = RenderSettings::default();
+    for format in [OutputFormat::Av1, OutputFormat::Hevc] {
+        let crop = Crop { enabled: true, top: 13, left: 33, right: 31, bottom: 43, ..Default::default() };
+        let output = OutputModule { crop, ..OutputModule::for_format(format) };
+        let mut job = job(&project, id, &settings, &output);
+        job.options.strict_footage = true;
+        let mut full = Cx::new(&job);
+        full.clip_crop = false;
+        let mut cx = Cx::new(&job);
+        cx.clip_crop = true;
+        cx.sparse_tiles = false;
+        cx.exact_holds = false;
+        let comp = cx.comp().unwrap();
+        let (w, h) = output.output_size(comp, &settings);
+        assert!(cx.draws_parts(comp, w, h));
+        assert!(cx.part_renderer(comp, w, h).is_none());
+        let view = cx.aperture(comp).unwrap();
+        let edge = PxRect { x0: 64, y0: 28, x1: 70, y1: 34 };
+        let Damage::Rect(local) = view.damage(Damage::Rect(edge)) else { panic!("missing corner") };
+        assert_eq!((local.x0, local.y0, local.x1, local.y1), (30, 14, w, h));
+        assert_eq!(view.canvas(local), PxRect { x0: 63, y0: 27, x1: 33 + w, y1: 13 + h });
+
+        for codes in [Codes420::Eight, Codes420::EightMean, Codes420::Ten] {
+            let input = Input::Yuv420(codes.into());
+            let held = Held::new();
+            let batch = |ks| block_on(cx.movie_frames(comp, ks, &held, (Channels::Rgb, w, h), input));
+            let mut frames = batch(vec![0]);
+            frames.extend(batch(vec![1, 2, 3]));
+            frames.extend(batch(vec![4, 5]));
+            assert_eq!(frames.len(), 6);
+            assert!(Arc::ptr_eq(&frames[0], &frames[1]), "both poses are outside the crop");
+            let bits = if codes == Codes420::Ten { 10 } else { 8 };
+            for (k, actual) in frames.iter().enumerate() {
+                let image = full.frame(full.comp().unwrap(), k as u64);
+                let expected = input.pack(&full, full.comp().unwrap(), &image, Channels::Rgb, w, h);
+                assert_eq!(actual.planes(bits, w, h).unwrap(), expected.planes(bits, w, h).unwrap(), "{format:?} {codes:?} frame {k}");
+            }
+        }
+    }
+}
