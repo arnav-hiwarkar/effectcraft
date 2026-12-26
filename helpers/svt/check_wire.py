@@ -22,7 +22,7 @@ def sequence(packet):
     return data[:data[1] + 2]
 
 
-def encode(exe, slots, width, height, frames, preset, pattern=None, reuse=False):
+def encode(exe, slots, width, height, frames, preset, pattern=None, reuse=False, bands=False):
     pixels = width * height
     stride = pixels * 3 // 2
     hello = struct.pack("<4s9I", b"SVT1", preset, width, height, 30000, 1001, frames, 1500, 8, 1)
@@ -52,16 +52,34 @@ def encode(exe, slots, width, height, frames, preset, pattern=None, reuse=False)
             host.sendall(hello)
             assert exact(len(hello)) == hello
             header = sequence(payload(4096))
-            sent = released = writes = 0
+            sent = released = writes = uploaded = 0
             packets = []
             while True:
                 while sent < frames and sent - released < 2 and sent - len(packets) < 8:
                     pose = sent if pattern is None else pattern[sent]
-                    if not reuse or sent < slots or pose != pattern[sent - slots]:
+                    fresh = not reuse or sent < slots or pose != pattern[sent - slots]
+                    if fresh or bands:
                         offset = sent % slots * stride
-                        for value, count in zip(sentinels(pose), [pixels, pixels // 4, pixels // 4]):
-                            if os.pwrite(ring.fileno(), bytes([value]) * count, offset) != count:
+                        for plane, (value, count) in enumerate(zip(sentinels(pose), [pixels, pixels // 4, pixels // 4])):
+                            start = 0
+                            if bands:
+                                # Independent known support, without the Rust block scanner.
+                                # Move a strip inside a fixed band and erase its previous pose.
+                                row = width if plane == 0 else width // 2
+                                start = (32 if plane == 0 else 16) * row
+                                step = (4 if plane == 0 else 2) * row
+                                part = bytearray([value]) * (step * 4)
+                                pos = sent % 4 * step
+                                part[pos:pos + step] = bytes([sentinels(2)[plane]]) * step
+                                if fresh:
+                                    whole = bytearray([value]) * count
+                                    whole[start:start + len(part)] = part
+                                    part, start = whole, 0
+                            else:
+                                part = bytes([value]) * count
+                            if os.pwrite(ring.fileno(), part, offset + start) != len(part):
                                 raise OSError("short slot write")
+                            uploaded += len(part)
                             offset += count
                         writes += 1
                     host.sendall(struct.pack("<I", sent))
@@ -83,6 +101,8 @@ def encode(exe, slots, width, height, frames, preset, pattern=None, reuse=False)
             log.seek(0)
             settings = re.findall(rb"preset / tune / pred struct\s*:\s*(\d+) / [^/]+ / low delay", log.read())
             assert settings == [str(preset).encode()] * 2, settings
+            if bands and reuse:
+                assert slots * stride < uploaded < frames * stride
             return b"".join(packets), writes
         finally:
             proc.kill()
@@ -134,3 +154,12 @@ if __name__ == "__main__":
         if 2 not in pattern:
             assert writes * 10 <= uploads
         print(f"P8 held input {writes}/{uploads} uploads, decoded planes agree", flush=True)
+
+    # A cut moves both slot baselines at the key. Include the odd tail and
+    # compare the whole decoded output, including the erased part of each band.
+    pattern = [0, 1] * 4 + [1, 0] * 4 + [1]
+    args = (sys.argv[1], 2, 320, 180, len(pattern), 8, pattern)
+    full, _ = encode(*args, bands=True)
+    patched, _ = encode(*args, bands=True, reuse=True)
+    assert decoded(full, 320, 180, len(pattern), pattern) == decoded(patched, 320, 180, len(pattern), pattern)
+    print("P8 moving Y/U/V strips across a key, sparse and full uploads decode identically", flush=True)
