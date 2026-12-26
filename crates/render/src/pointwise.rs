@@ -11,8 +11,10 @@ use crate::{Buf, FxStep, Image};
 /// Decline if the two additions on either axis would round differently
 /// from the original cover, in effect space or on returning to layer space.
 pub(crate) fn align_paint(buf: &mut Buf, size: [f64; 2], origin: [f64; 2]) {
-    let Some((dx, dy, _, _)) = effectcraft_effects::cover_plan(buf.offset, buf.scale, size, buf.img.width, buf.img.height) else { return };
-    let [left, top] = [dx, dy].map(|n| n % effectcraft_effects::GRID_ALIGN);
+    use effectcraft_effects::GRID_ALIGN;
+
+    let Some((dx, dy, w, h)) = effectcraft_effects::cover_plan(buf.offset, buf.scale, size, buf.img.width, buf.img.height) else { return };
+    let [left, top] = [dx, dy].map(|n| n % GRID_ALIGN);
     for (axis, full, kept) in [(0, dx, left), (1, dy, top)] {
         let covered = buf.offset[axis] + f64::from(full);
         let aligned = buf.offset[axis] + f64::from(kept);
@@ -23,7 +25,10 @@ pub(crate) fn align_paint(buf: &mut Buf, size: [f64; 2], origin: [f64; 2]) {
             return;
         }
     }
-    buf.grow_left_top(left, top);
+    // The reduction filter clamps an odd final row or column. Retain
+    // complete blocks unless the covered buffer itself ends in that block.
+    let tail = |end: u32, limit: u32| (end.div_ceil(GRID_ALIGN) * GRID_ALIGN).min(limit).saturating_sub(end);
+    buf.pad_sides([left, top, tail(dx + buf.img.width, w), tail(dy + buf.img.height, h)]);
 }
 
 /// A full-resolution solid already covers its bounds. Use a smaller target
@@ -51,23 +56,29 @@ impl crate::Renderer<'_> {
     pub(crate) fn compact_paint(&self, ctx: &crate::EvalCtx, layer: &effectcraft_project::Layer) -> bool {
         use effectcraft_project::{GroupKind, LayerSource};
 
-        if !matches!(layer.source, LayerSource::Shape | LayerSource::Text)
-            || !layer.switches.effects
-            || layer.switches.adjustment
-            || layer.is_3d()
-            || self.outer.is_some()
-            || layer.layer_styles().is_some()
-        {
+        if !matches!(layer.source, LayerSource::Shape | LayerSource::Text) || !layer.switches.effects || layer.switches.adjustment {
+            return false;
+        }
+        let Some(fx) = layer.effects().filter(|g| !g.children.is_empty()) else { return false };
+        if layer.is_3d() || self.outer.is_some() || layer.layer_styles().is_some() || self.active_accel().is_some() {
             return false;
         }
         // Shape motion is already in the effect input. Text placement can
         // instead choose the shutter sample count from the output corners.
         match layer.source {
             LayerSource::Shape if ctx.effects_in_comp(layer) => {}
-            LayerSource::Text if !layer.switches.motion_blur => {}
+            LayerSource::Text if !layer.switches.motion_blur && self.independent_2d(ctx, layer) => {
+                // A very small or anisotropic transform may consume more
+                // pyramid levels than the retained grid can represent.
+                // Match raster_scale's minimum, without running a script.
+                let Some(scale) = layer.transform().and_then(|tr| tr.get("scale")).filter(|p| !p.has_expression()) else { return false };
+                let [x, y, _] = ctx.value(layer, scale).as_vec3();
+                if !x.is_finite() || x.abs() != y.abs() || x.abs() < 100.0 / 16.0 || ctx.par_ratio(layer) != 1.0 {
+                    return false;
+                }
+            }
             _ => return false,
         }
-        let Some(fx) = layer.effects() else { return false };
         let mut active = false;
         for group in fx.groups().filter(|g| g.enabled) {
             let GroupKind::Effect { effect } = &group.kind else { return false };
@@ -86,7 +97,7 @@ impl crate::Renderer<'_> {
             }
             active = true;
         }
-        active && self.active_accel().is_none()
+        active
     }
 
     /// Apply the layer's CPU effects to one already quantized uniform input.
