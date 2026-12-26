@@ -140,6 +140,49 @@ fn only_coincident_opaque_solids_skip_sources_during_a_strict_export() {
 }
 
 #[test]
+fn only_a_full_plain_cover_can_hide_generated_blur_margins() {
+    use crate::pipeline::MASKED_SOURCE_BUILDS;
+
+    let (mut project, cid, comp) = setup();
+    project.settings.bit_depth = effectcraft_project::BitDepth::Bpc8;
+    project.settings.working_space = None;
+    project.settings.blend_linear = false;
+    let front = solid(&mut project, &comp, [0.25, 0.5, 0.75], 200, 100);
+    let small = solid(&mut project, &comp, [0.25, 0.5, 0.75], 40, 24);
+    let mut back = solid(&mut project, &comp, [0.9, 0.1, 0.0], 40, 24);
+    add_effect(&mut project, &mut back, "ec.blur.gaussian", [40.0, 24.0], &[("blurriness", Value::Scalar(6.0))]);
+    let mut middle = solid(&mut project, &comp, [0.25, 0.8, 0.0], 40, 24);
+    add_effect(&mut project, &mut middle, "ec.blur.fastbox", [40.0, 24.0], &[("radius", Value::Scalar(3.0))]);
+    project.comp_mut(cid).unwrap().layers.extend([front, middle, back]);
+    let draw = |p: &Project, builds: usize| {
+        let expected = Renderer::new(p, &NoFootage, RenderOpts::default()).comp_frame_cpu(cid, Tick::ZERO);
+        let failure = Default::default();
+        let cache = crate::LayerCache::new(1 << 20);
+        let mut r = Renderer::new(p, &NoFootage, RenderOpts::default());
+        r.job = Some(1);
+        r.vector_failure = Some(&failure);
+        r.cache = Some(&cache);
+        MASKED_SOURCE_BUILDS.set(0);
+        let actual = r.comp_frame_cpu(cid, Tick::ZERO);
+        assert_eq!(MASKED_SOURCE_BUILDS.get(), builds);
+        assert_eq!(actual.data, expected.data);
+        actual
+    };
+    draw(&project, 1);
+    let mut translucent = project.clone();
+    translucent.comp_mut(cid).unwrap().layers[0].props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(75.0);
+    draw(&translucent, 3);
+    let mut filtered = project.clone();
+    let mut top = filtered.comp(cid).unwrap().layers[0].clone();
+    add_effect(&mut filtered, &mut top, "ec.blur.fastbox", [200.0, 100.0], &[("radius", Value::Scalar(1.5))]);
+    filtered.comp_mut(cid).unwrap().layers[0] = top;
+    draw(&filtered, 3);
+    project.comp_mut(cid).unwrap().layers[0] = small;
+    // Even identical source rectangles cannot hide the blur outside them.
+    assert!(draw(&project, 3).get(79, 50)[3] > 0.0);
+}
+
+#[test]
 fn an_opaque_solid_cannot_hide_a_required_movie_failure() {
     use effectcraft_project::{Footage, FootageKind};
     let (mut p, cid, comp) = setup();
