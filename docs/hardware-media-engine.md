@@ -42,7 +42,9 @@ historical quality deficit and the unperformed equal-size screen.
 
 ## Repeated software fallback
 
-Set `EFFECTCRAFT_FALLBACK_HISTORY=1` before creating a native helper exporter to opt in.
+Native helpers allow software history by default. Set `EFFECTCRAFT_FALLBACK_HISTORY=0`
+before creating the exporter to disable it. An explicit value other than `1` disables it.
+This does not create a disk cache or enable larger temporary files.
 The exporter still negotiates the requested session on every job. Only an open refusal
 before rendering can enable the existing software video cache. A provider that opens
 successfully cannot read or populate it, even if the first frame fails locally before

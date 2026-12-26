@@ -338,6 +338,7 @@ pub struct VideoHelperEncoder {
     pub vt_quality_permille: Option<u16>,
     /// Allow cached software video after a pre-render open refusal, including
     /// independent HEVC and AV1 groups in constant-quality mode.
+    /// On by default. This never creates a disk cache.
     pub fallback_history: bool,
     /// Shared across every startup attempt for this movie.
     pub start_timeout: Duration,
@@ -363,7 +364,7 @@ impl VideoHelperEncoder {
 
     fn configured(adapters: Vec<VideoAdapter>) -> Self {
         let load_timeout = Duration::from_secs(60);
-        let fallback_history = std::env::var("EFFECTCRAFT_FALLBACK_HISTORY").is_ok_and(|v| v == "1");
+        let fallback_history = std::env::var_os("EFFECTCRAFT_FALLBACK_HISTORY").is_none_or(|v| v == "1");
         Self {
             adapters,
             options: Options { load_timeout, ..Options::default() },

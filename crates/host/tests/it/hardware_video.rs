@@ -383,7 +383,7 @@ fn isolated(name: &str, kib: Option<u32>, env: &[(&str, &str)], test: impl FnOnc
             sh
         }
     };
-    child.envs(env.iter().copied());
+    child.env_remove("EFFECTCRAFT_FALLBACK_HISTORY").envs(env.iter().copied());
     let config = tempfile::tempdir().expect("settings folder");
     let out = child.args(args).env(ALONE, name).env("EFFECTCRAFT_CONFIG_DIR", config.path()).output().expect("start the test again");
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -649,6 +649,39 @@ fn streamed_fallback_keeps_the_previous_movie_on_stop_or_purge() {
         assert!(purged && invalidated.is_err());
         only_the_earlier_render(dir.path(), &path, "purged during streamed replay");
     });
+}
+
+fn native_refusal_uses_history(enabled: bool) {
+    let (dir, path) = earlier();
+    let cache = DiskCache::open(dir.path().join("cache"), 1 << 26).unwrap();
+    let (project, comp) = project();
+    let om = module(OutputFormat::H264);
+    let run = |exporter: &dyn Exporter| {
+        let result = export_with_cache(exporter, &om, &path, None, &mut |_| true, (&project, comp), Some(&cache)).unwrap();
+        cache.flush();
+        result.timing.unwrap()
+    };
+    assert_eq!(run(&FileExporter::default()).reused_frames, 0);
+    let reference = std::fs::read(&path).unwrap();
+    let encoder = VideoHelperEncoder::from_adapters(vec![adapter(VideoProvider::Vaapi, "vaapi", "refuses")]).unwrap();
+    let timing = run(&HardwareExporter::new(encoder));
+    assert!(timing.encoder.contains("all encoder sessions are in use"), "{}", timing.encoder);
+    assert_eq!(timing.reused_frames, if enabled { FRAMES } else { 0 });
+    assert_eq!(timing.movie.unwrap().choice == EncoderChoice::CachedVideo, enabled);
+    assert!(std::fs::read(&path).unwrap() == reference);
+}
+
+#[test]
+fn native_open_refusal_uses_an_existing_store_by_default() {
+    let name = "native_open_refusal_uses_an_existing_store_by_default";
+    isolated(name, None, &[("EFFECTCRAFT_TESSERA_EVEN_GROUPS", "0")], || native_refusal_uses_history(true));
+}
+
+#[test]
+fn explicit_history_opt_out_still_encodes_fresh_after_refusal() {
+    let name = "explicit_history_opt_out_still_encodes_fresh_after_refusal";
+    let env = [("EFFECTCRAFT_TESSERA_EVEN_GROUPS", "0"), ("EFFECTCRAFT_FALLBACK_HISTORY", "0")];
+    isolated(name, None, &env, || native_refusal_uses_history(false));
 }
 
 #[test]
