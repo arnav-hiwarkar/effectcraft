@@ -313,6 +313,53 @@ mod tests {
     }
 
     #[test]
+    fn private_canvas_warps_match_full_draws_and_keep_the_exterior() {
+        let Some(gpu) = crate::tests::gpu() else { return };
+        let g = gpu.context();
+        let mut e = Enc::new(g);
+        let dst = g.upload_image(&crate::tests::pattern(13, 259, 133)).unwrap();
+        let src = g.upload_image(&crate::tests::pattern(7, 31, 19)).unwrap();
+        let still = Placement {
+            matrices: vec![Mat3::translate(vec2(249.25, 113.5)) * Mat3::rotate_deg(17.0)],
+            sampling: Sampling::Bicubic,
+            seed: 17,
+        };
+        let mut tiny = path(Sampling::Bilinear);
+        tiny.matrices = vec![tiny.matrices[2]];
+        let motion = path(Sampling::Bicubic);
+        for (at, mode, rounded, levels, patch) in [
+            (&still, BlendMode::Screen, None, None, true),
+            (&tiny, BlendMode::Normal, Some(255.0), Some(255.0), true),
+            (&motion, BlendMode::Screen, Some(32768.0), Some(32768.0), true),
+            (&motion, BlendMode::Normal, None, None, true),
+            (&still, BlendMode::Dissolve, None, None, false),
+            (&motion, BlendMode::StencilAlpha, None, None, false),
+            (&still, BlendMode::Normal, None, Some(255.0), false),
+        ] {
+            let mut canvas = e.crop(&dst, 0, 0, dst.width, dst.height);
+            if let Some(l) = rounded {
+                canvas = ops::quantize(&mut e, &canvas, l);
+            }
+            let full = walk::place_uploaded(&mut e, &canvas, &src, at, mode, 0.71, levels);
+            let before = canvas.texture.clone();
+            place_on_canvas(&mut e, &mut canvas, &src, at, mode, 0.71, levels);
+            assert_eq!(canvas.texture == before, patch, "{mode:?} with {levels:?}");
+            assert_eq!(canvas.levels, full.levels);
+            let want = e.download(&full).unwrap();
+            let got = e.download(&canvas).unwrap();
+            assert_eq!(got.data.len(), want.data.len());
+            for (i, (a, b)) in got.data.iter().zip(&want.data).enumerate() {
+                assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "pixel {i}, {mode:?} with {levels:?}");
+            }
+        }
+        let mut canvas = e.crop(&dst, 0, 0, dst.width, dst.height);
+        let retained = canvas.clone();
+        place_on_canvas(&mut e, &mut canvas, &src, &still, BlendMode::Normal, 1.0, None);
+        assert_ne!(canvas.texture, retained.texture);
+        assert_eq!(e.download(&retained).unwrap().data, e.download(&dst).unwrap().data);
+    }
+
+    #[test]
     fn local_matte_matches_full_isolation_including_uncovered_and_inverted_pixels() {
         let Some(gpu) = crate::tests::gpu() else { return };
         let g = gpu.context();
@@ -350,6 +397,19 @@ mod tests {
                 assert_eq!(want.data.len(), got.data.len());
                 for (i, (p, q)) in want.data.iter().zip(&got.data).enumerate() {
                     assert_eq!(p.map(f32::to_bits), q.map(f32::to_bits), "pixel {i}, {mode:?}, {kind:?}");
+                }
+                if mode == BlendMode::Screen && levels.is_none() {
+                    let mut canvas = e.crop(&dst, 0, 0, dst.width, dst.height);
+                    let before = canvas.texture.clone();
+                    let a = Isolation::new(&canvas, &src, at, 1.0).unwrap();
+                    let b = Isolation::new(&canvas, &mask, pos, 0.71).unwrap();
+                    a.composite(&mut e, &mut canvas, (b, kind), mode, 0.83, levels).unwrap();
+                    assert_eq!(canvas.texture, before, "expected a local final blend");
+                    let patched = e.download(&canvas).unwrap();
+                    assert_eq!(patched.data.len(), want.data.len());
+                    for (i, (p, q)) in want.data.iter().zip(&patched.data).enumerate() {
+                        assert_eq!(p.map(f32::to_bits), q.map(f32::to_bits), "patched pixel {i}, {kind:?}");
+                    }
                 }
             }
         }
