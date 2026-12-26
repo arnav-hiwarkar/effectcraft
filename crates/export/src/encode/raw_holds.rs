@@ -58,6 +58,11 @@ impl Holds {
             }
             let mut left = *count;
             while left > 0 {
+                // Commit the known one-tick leading edge immediately. In
+                // particular, PCM need not precede the very first picture.
+                if self.pending.is_none() {
+                    emit(Video::Encoded(run.packets(), taken))?;
+                }
                 let (_, length) = self.pending.get_or_insert_with(|| (Arc::clone(packet), 0));
                 let add = left.min(usize::from(self.limit - *length));
                 *length += add as u8;
@@ -76,7 +81,8 @@ impl Holds {
         if let Some((packet, length)) = self.pending.take() {
             // One-tick edges keep the native cadence as the median duration
             // on reimport. The group bound also protects the stts delta.
-            for frames in vfr::spans(length).into_iter().filter(|&n| n > 0) {
+            // The first span was emitted when this group opened.
+            for frames in vfr::spans(length).into_iter().skip(1).filter(|&n| n > 0) {
                 let duration = u32::from(frames) * self.tick;
                 emit(Video::Ready(WriteSample { data: &packet.data, duration, composition_offset: 0, is_sync: true }))?;
                 self.saved += u64::from(frames - 1);
