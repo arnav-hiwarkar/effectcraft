@@ -47,7 +47,8 @@ no separate vendor property readback or proof of physical execution.
 The helper advertises candidate formats separately. Only a successful live
 probe establishes support for a particular request. All formats require
 progressive limited Rec. 709, even dimensions from 128×128 through 4096×2160
-and a positive bitrate or a negotiated HEVC fixed QP. For `encode.frame`, supply tightly packed Y, U and V
+and a positive bitrate, negotiated HEVC fixed QP or capped HEVC target quality.
+For `encode.frame`, supply tightly packed Y, U and V
 planes in order, with sample dimensions and byte strides. The helper
 interleaves U and V.
 
@@ -79,6 +80,31 @@ checks actual probe and movie slice headers. For NVENC the fixed-QP
 command explicitly disables spatial and temporal AQ alongside lookahead.
 An NVENC `roi` trial is refused. The pipe has no per-picture map or
 independent regional QP evidence. No ROI is requested.
+
+For experimental HEVC target quality, keep the trusted `EFFECTCRAFT_HW_FFMPEG`
+setting above. Leave `EFFECTCRAFT_HW_RATE`, `EFFECTCRAFT_HW_BFRAMES` and
+`EFFECTCRAFT_NVENC_TRIAL` unset. The host pins the provider. Example render options
+for a Main10 project are
+
+```text
+--video-helper nvenc-cq=/absolute/path/to/hwencode-provider --format hevc --profile main10 --rate-control quality --video-quality 70 --keyint 60
+```
+
+The host uses the project HEVC curve as an uncalibrated starting target for VBR
+and requests a peak of 2.5 times the estimated average rate, rounded up. It sends
+no average target. The output may vary in QP. The existing frame count and 5%
+video size checks still gate publication. Static titles may undershoot, noisy
+footage may overshoot, and a late miss aborts the job.
+
+This mode needs the [tpad filter](https://ffmpeg.org/ffmpeg-filters.html#tpad).
+Four sequential encoder sessions compare two targets at the same peak. Each
+receives one textured raw picture expanded into eleven before encoding. The
+first three slice lengths must repeat exactly for each target, including the
+retained session, with more total bytes at the lower target number. Discard
+the probe and require a fresh IDR at movie frame zero. See the
+[wire checks](../../../../../docs/video-helper-protocol.md). A flat or unstable
+response declines the route. Four process starts can dominate short jobs.
+Visual equivalence, actual peak enforcement and export throughput are unmeasured.
 
 The independent candidate planner in `vendor.rs` targets VBR quality
 with positive CQ values. Zero would select automatic quality. Its I/P
@@ -112,7 +138,11 @@ negative Windows return code, cannot establish a crash. A broken pipe or
 resource error is retryable. Invalid settings and rejected packet evidence
 still use the short-lived unsupported result.
 
-For the opt-in VBR experiment, set `EFFECTCRAFT_HW_BFRAMES=1`. A moving
+For the generic opt-in VBR experiment, set `EFFECTCRAFT_HW_BFRAMES=1`.
+For [tuned AMF or QSV](../../../../../docs/tessera/amf-qsv.md), leave it
+unset and use the `b1-` preset prefix. Only that named trial returns
+four complete length-prefixed probe samples with signed timing for
+independent host validation. A moving
 probe must demonstrate a reordered pair before a second forced IDR.
 The provider reports a one-frame decode lead and an eight-frame output
 delay. See the [timing and rejection procedure](../../../../../docs/tessera/bframes.md)
@@ -130,9 +160,40 @@ Compatibility, actual bitrate, quality and performance remain unmeasured.
 
 ## NVENC rate-control experiments
 
-On Linux or Windows, set `EFFECTCRAFT_NVENC_TRIAL` in the provider environment
-only for an explicit, byte-changing experiment. Unset it to retain the existing
-command and black preroll. Other providers ignore this variable. Request VBR,
+For an automatic trial, leave `EFFECTCRAFT_NVENC_TRIAL` unset and use the
+trusted executable configuration above. Example render options are
+
+```text
+--video-helper nvenc-auto=/absolute/path/to/hwencode-provider --format hevc --profile main10 --rate-control bitrate --bitrate 16000 --keyint 60
+```
+
+The host estimates a class once per export from enabled top-level layers
+that overlap the render span. The same selection covers the entire movie.
+It preserves bitrate, profile, depth, key interval and frame timing. It
+requires VBR with no B pictures and a key interval of at least seven.
+Output bytes can change. There is no pixel analysis or driver readback.
+
+| Scene estimate | Candidate | Earliest eligible movie length |
+| --- | --- | --- |
+| Unchanging text, shape or still spanning the render | Temporal AQ | 240 frames |
+| Animated graphics or layers entering or leaving the span | Lookahead 2 | 480 frames |
+| Video or image sequence | Lookahead 3, reduced to 2 at 8,294,400 luma bytes or more | 480 frames |
+| Persistent detail with motion | Temporal AQ and lookahead 2 | 600 frames |
+| Flat, short, or uncertain including nested, 3D and effect-heavy scenes | Control | Any nonempty movie |
+
+These cutoffs limit the planned comparison pictures to one quarter of the
+movie length. A short job still opens a control. The host records the scene
+estimate, selected trial and validated observation in the encoder description.
+A clean unsupported response or cached refusal for a multi-session automatic
+trial permits one fresh control before movie input. That attempt shares the
+original host deadline and needs its own full control receipt. A stopped
+helper, failed receipt or interrupted export cannot take this retry.
+An accepted fallback identifies the refused trial. Other configured providers
+retain their normal order if this route declines.
+
+For a manual trial on Linux or Windows use `nvenc-probe` and set
+`EFFECTCRAFT_NVENC_TRIAL` in the provider environment. Unset it for the
+ordinary probe with black preroll. Other providers ignore this variable. Request VBR,
 no B pictures, no fixed QP and a key interval of at least seven. The regular format, device,
 rate, exchange and IDR checks still apply.
 
@@ -140,12 +201,15 @@ rate, exchange and IDR checks still apply.
 | --- | --- | --- |
 | `control` | Same trial settings with both AQ modes and lookahead off | 1 |
 | `lookahead` | Two frames of rate-control lookahead | 8 |
+| `lookahead3` | Three frames of rate-control lookahead | 8 |
+| `temporal-lookahead` | Temporal AQ and two frames of lookahead | 10 |
 | `spatial` | Spatial adaptive quantization alone | 4 |
 | `temporal` | Temporal adaptive quantization alone | 4 |
 
-Use the same trusted executable, GPU, driver and input for every arm. P4,
-seven frames of output delay, twelve surfaces and disabled adaptive scene
-cuts keep the comparison within the existing eight-frame delivery allowance.
+Use the same trusted executable, GPU, driver and input for every arm. All
+arms of the three-frame experiment request eight frames of delay. Other
+experiments request seven. All use P4, twelve surfaces and disabled adaptive
+scene cuts within the same eight-frame delivery allowance.
 The trial disables HEVC split encoding. Older installations lacking the switch
 may refuse. A `split` request fails explicitly. AVC cannot use it, and this
 bridge requires one slice and cannot establish parallel engine use for HEVC.
@@ -159,9 +223,14 @@ Before accepting real input, compare the coded slice lengths for two controls
 and two treatments including the retained encoder. Refuse identical arms,
 unstable lengths, missing packets or late output. Ignore non-picture data
 such as parameter sets, filler and SEI when comparing lengths. For lookahead,
-two more pairs of sessions change only input from index three onward.
-Each alternate trace must repeat. The control must preserve the first three
-lengths. The treatment must preserve index zero and change index one. Reject
+two more pairs of sessions change only input from index three onward
+(index four for depth three). Each alternate trace must repeat. The
+lookahead-off control must preserve every length before that input.
+The treatment must preserve index zero and change index one. For joint
+tuning the lookahead-off arm keeps temporal AQ enabled. Two additional
+AQ-off sessions at unchanged lookahead must agree with each other and
+differ from the joint result. Only then can the bridge report
+`independent_aq_and_future_slice_changes`. Reject
 extra IDRs in the seven checked pictures in every arm. The receipt reports
 this input distance as `observed_future_distance` only for lookahead.
 It cannot establish the driver's internal queue depth. All opens and disposable drains share the

@@ -17,7 +17,7 @@ mod held;
 mod pictures;
 pub mod ranked;
 
-pub use adaptive::export_adaptive_async;
+pub use adaptive::{ProxyLadder, export_adaptive_async, export_proxy_async};
 pub use audit::{Audit, Observation};
 pub use held::{HeldPreview, export_held_async};
 pub(crate) use pictures::Pictures;

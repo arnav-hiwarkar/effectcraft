@@ -144,8 +144,9 @@ session echoes the requested count in `mf_compact.hold_frames`.
 The helper sends one movie picture after the four probe inputs, then closes
 the raw pipe. The filter clones the final uploaded surface a finite number
 of times. The host still submits every display frame. Fresh planar or surface
-inputs must match the first packed NV12 picture byte for byte. Comparing fresh
-inputs needs one extra reusable picture and may require planar chroma storage.
+inputs must match the first packed NV12 picture byte for byte. Packed surface
+comparisons use blocks of up to 64 KiB. Fresh planar input needs one extra
+reusable picture and chroma storage.
 With `EFFECTCRAFT_RETAIN_SURFACE=1`, consecutive references to the same
 immutable surface can also avoid exchange writes and the second picture.
 Any mismatch after submission ends the export. Packet delivery stays bounded

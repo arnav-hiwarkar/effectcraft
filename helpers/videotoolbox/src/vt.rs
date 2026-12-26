@@ -11,12 +11,14 @@
 //! asynchronously; its output callback runs on its own thread, under `catch_unwind`.
 
 use crate::picture::{Input, Picture};
+use crate::pressure::{Pressure, Wait};
 use crate::queue::{Queue, acquire, ticks as frame_ticks, validate_batch};
 use crate::rate::{MAX_SIDE, Target, VtCodec, VtConfig, confirmed};
 use std::ffi::{c_int, c_void};
 use std::panic::AssertUnwindSafe;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use objc2_core_foundation::{CFArray, CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_media::{
@@ -429,6 +431,8 @@ pub struct VtEncoder {
     pool: Option<CFRetained<CVPixelBufferPool>>,
     attrs: CFRetained<CFDictionary<CFString, CFType>>,
     queue: Queue,
+    pressure: Pressure,
+    last_reply: Option<Instant>,
     limit: Option<CFRetained<CFDictionary<CFString, CFType>>>,
     // Immutable while retained. Release before the next pool acquisition.
     previous: Option<CFRetained<CVImageBuffer>>,
@@ -471,6 +475,7 @@ impl VtEncoder {
         if config.timescale == 0 || config.frame_duration == 0 || config.timescale > i32::MAX as u32 {
             return Err("invalid frame rate".into());
         }
+        let queue = queue.for_picture(Picture::from(config).wire_bytes())?;
         let codec = config.codec;
         let shared = Arc::new(Shared { codec, timescale: i64::from(config.timescale), out: Mutex::new(Vec::new()), params: Mutex::new(None) });
 
@@ -513,9 +518,21 @@ impl VtEncoder {
         if limit.is_some() && pool.is_none() {
             return Err("the requested VT queue requires a session pixel buffer pool".into());
         }
-        let encoder = VtEncoder { session, config, pool, attrs, queue, limit, previous: None, submitted: 0, returned: 0 };
+        let encoder = VtEncoder {
+            session,
+            config,
+            pool,
+            attrs,
+            queue,
+            pressure: Pressure::new(queue),
+            last_reply: None,
+            limit,
+            previous: None,
+            submitted: 0,
+            returned: 0,
+        };
         encoder.confirm()?;
-        let buffer = encoder.new_buffer()?;
+        let buffer = encoder.new_buffer(&mut Wait::default())?;
         fill(&buffer, config, None)?;
         Ok(encoder)
     }
@@ -716,7 +733,11 @@ impl VtEncoder {
         self.queue.delay()
     }
 
-    fn new_buffer(&self) -> Result<CFRetained<CVImageBuffer>, String> {
+    pub fn queue_receipt(&self, tail: u64, drain: Duration) -> Option<serde_json::Value> {
+        self.limit.as_ref().map(|_| self.pressure.receipt(tail, drain))
+    }
+
+    fn new_buffer(&self, wait: &mut Wait) -> Result<CFRetained<CVImageBuffer>, String> {
         if let Some(pool) = &self.pool {
             return acquire(
                 self.returned..self.submitted,
@@ -724,8 +745,13 @@ impl VtEncoder {
                 || self.ready(),
                 |index| {
                     let until = index.map(|i| self.timestamp(i)).transpose()?.unwrap_or_else(invalid_time);
+                    let start = Instant::now();
                     // SAFETY: this is the live session. No callback lock or source reference is held.
-                    require(unsafe { self.session.session.complete_frames(until) }, "to relieve IOSurface pool pressure")
+                    require(unsafe { self.session.session.complete_frames(until) }, "to relieve IOSurface pool pressure")?;
+                    wait.pool = wait.pool.saturating_add(start.elapsed());
+                    wait.prefix |= index.is_some();
+                    wait.full |= index.is_none();
+                    Ok(())
                 },
             );
         }
@@ -762,6 +788,7 @@ impl VtEncoder {
         if index != self.submitted {
             return Err(format!("expected input frame {}, got {index}", self.submitted));
         }
+        let mut wait = Wait::default();
         let retain = matches!(input, Input::Surface(_) | Input::Repeat);
         let buffer = match input {
             Input::Repeat => self.previous.take().ok_or("no retained surface in this job")?,
@@ -769,7 +796,7 @@ impl VtEncoder {
                 // Holding the last reference through new_buffer could exhaust
                 // a bounded pool even after completing every pending frame.
                 self.previous = None;
-                let buffer = self.new_buffer()?;
+                let buffer = self.new_buffer(&mut wait)?;
                 fill(&buffer, self.config, Some(fresh))?;
                 buffer
             }
@@ -777,9 +804,13 @@ impl VtEncoder {
         let pts = self.timestamp(index)?;
         let duration = cm_time(i64::from(self.config.frame_duration), self.config.timescale);
         let mut flags = VTEncodeInfoFlags(0);
+        let start = self.last_reply.map(|_| Instant::now());
         // SAFETY: the session and buffer are valid (VideoToolbox retains the buffer as long as it
         // needs it). The flags out-pointer is writable for the duration of the call.
         let status = unsafe { self.session.session.encode_frame(&buffer, pts, duration, None, std::ptr::null_mut(), &mut flags) };
+        if let Some(at) = start {
+            wait.submit = at.elapsed();
+        }
         if status != 0 {
             return Err(format!("VTCompressionSessionEncodeFrame failed ({status})"));
         }
@@ -792,16 +823,26 @@ impl VtEncoder {
         self.submitted += 1;
         // Count callbacks before deciding to block. A failure in the queue
         // will be reported by drain. Never hold this mutex across a VT call.
-        let ready = if self.limit.is_some() && self.queue.required(self.submitted).is_some() { self.ready() } else { 0 };
-        if let Some(i) = self.queue.force_through(self.submitted, self.returned + ready) {
+        let target = self.pressure.target();
+        let ready = if self.limit.is_some() && target.required(self.submitted).is_some() { self.ready() } else { 0 };
+        if let Some(i) = target.force_through(self.submitted, self.returned + ready) {
             let until = self.timestamp(i)?;
+            let start = self.last_reply.map(|_| Instant::now());
             // SAFETY: the session is valid.
             require(unsafe { self.session.session.complete_frames(until) }, "to finish earlier frames")?;
+            wait.forced = start.map(|at| at.elapsed());
         }
         let packets = self.drain()?;
-        self.queue.check(self.submitted, self.returned)?;
+        target.check(self.submitted, self.returned)?;
         if self.submitted == 1 {
             self.confirm()?;
+        }
+        if self.limit.is_some() {
+            let now = Instant::now();
+            if let Some(last) = self.last_reply.replace(now) {
+                let pending = self.pending();
+                self.pressure.observe(now.saturating_duration_since(last), packets.len() as u64, pending, wait);
+            }
         }
         Ok(packets)
     }
