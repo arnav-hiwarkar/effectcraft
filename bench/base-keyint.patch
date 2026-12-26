@@ -1,0 +1,20 @@
+--- a/crates/export/src/encode.rs
++++ b/crates/export/src/encode.rs
+@@ -158,8 +158,8 @@
+ impl H264 {
+-    fn new(w: u32, h: u32, rate: FrameRate, kbps: u32, codes: Codes) -> Result<H264> {
++    fn new(w: u32, h: u32, rate: FrameRate, kbps: u32, keyint: u32, codes: Codes) -> Result<H264> {
+         let mut cfg = craft_video::h264::EncoderConfig::new(w, h, rate.num as u32, rate.den as u32);
+         cfg.format = craft_video::h264::PacketFormat::LengthPrefixed;
+         cfg.aud = false;
+-        cfg.keyint = (rate.as_f64() * 2.0).round().max(1.0) as u32;
++        cfg.keyint = keyint;
+         let kbps = kbps.max(100);
+         cfg.rate = craft_video::h264::RateControl::Vbr { target_kbps: kbps, max_kbps: kbps * 3 / 2 };
+@@ -565,5 +565,5 @@
+     let make_encoder = || -> Result<Box<dyn VideoEncoder + '_>> {
+         Ok(match fmt {
+-            OutputFormat::H264 => Box::new(H264::new(w, h, rate, job.output.bitrate_kbps, codes)?),
++            OutputFormat::H264 => Box::new(H264::new(w, h, rate, job.output.bitrate_kbps, job.output.keyint(rate.as_f64()), codes)?),
+             OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::new(w, h, rate, job.output, codes, total, job.job.options.stop)?),
+             OutputFormat::Av1 => Box::new(crate::hevc_av1::Av1::new(w, h, rate, job.output, codes)?),

@@ -1,4 +1,4 @@
-"""Diagnostic of two existing fork revisions. Timings never grant promotion."""
+"""Diagnostic with a keyint-adjusted baseline. Timings never grant promotion."""
 import array
 import hashlib
 import json
@@ -10,6 +10,7 @@ import traceback
 from fractions import Fraction
 from pathlib import Path
 
+from census_avc import PINS, VARIANT, avc_evidence, lineage
 from corpus import FRAMES, aggregate, comparison, expected_plan
 from repeat import BASE, HEAD, PROJ, CORPUS, REPS, decode, export, invoke, require, sha
 
@@ -70,7 +71,7 @@ def run_scene(scene):
     plan = plan_for(scene)
     sources = inputs()
     rows, checked, issues = [], {}, []
-    data = dict(plan=plan, sources=sources, rows=rows, checks=checked, issues=issues)
+    data = dict(baseline=VARIANT, plan=plan, sources=sources, rows=rows, checks=checked, issues=issues)
     for i in range(REPS):
         order = SIDES if i % 2 == 0 else SIDES[::-1]
         with tempfile.TemporaryDirectory() as tmp:
@@ -86,16 +87,34 @@ def run_scene(scene):
                 # Exact file duplicates need only one independent decode per scene.
                 key = r["digest"]
                 if key not in checked:
+                    receipt = checked[key] = {}
+                    if plan["fmt"] == "h264":
+                        receipt["avc"] = {}
+                        try:
+                            avc_evidence(root / s / "movie.mp4", plan, receipt["avc"])
+                        except Exception as exc:
+                            traceback.print_exc()
+                            receipt["avc_error"] = str(exc)
+                            issues.append(f"{s} AVC configuration or sync evidence failed")
+                    # Preserve the independent seek and suffix decode even on a plan mismatch.
                     try:
-                        checked[key] = check_output(plan, root / s)
+                        receipt.update(check_output(plan, root / s))
                     except Exception as exc:
                         traceback.print_exc()
-                        checked[key] = {"error": str(exc)}
+                        receipt["error"] = str(exc)
                         issues.append(f"{s} independent verification failed")
             require(inputs() == sources, "project or media changed during trial")
             save(scene, data)
     if len(checked) != 1:
         issues.append("different file bytes, quality review needed")
+    if plan["fmt"] == "h264":
+        if any("avc_error" in receipt for receipt in checked.values()):
+            save(scene, data)
+            raise ValueError(f"{scene}: unverified AVC comparison")
+        if len({receipt["avc"]["options"] for receipt in checked.values()}) != 1:
+            issues.append("AVC encoder options differ across arms or repetitions")
+            save(scene, data)
+            raise ValueError(f"{scene}: unmatched encoder configurations")
     result = comparison(rows)
     if result["ns"]["ratio"] < 1:
         issues.append("elapsed regression")
@@ -107,7 +126,8 @@ def run_scene(scene):
 def main():
     require(REPS == 5 and sorted(CORPUS) == sorted(FRAMES), "unexpected trial matrix")
     run = os.environ["GITHUB_RUN_ID"] + "." + os.environ["GITHUB_RUN_ATTEMPT"]
-    manifest = {k: os.environ[k] for k in ("BASE", "HEAD_REV", "PATCH", "LIB_REV", "HARNESS", "GITHUB_SHA")}
+    manifest = {k: os.environ[k] for k in (*PINS, "GITHUB_SHA")}
+    manifest.update(lineage(manifest, Path("dist")))
     manifest.update(run=run, binaries={})
     for side, rev, binary in (("base", "BASE", BASE), ("head", "HEAD_REV", HEAD)):
         require(Path(f"dist/{side}.rev").read_text().strip() == manifest[rev], "wrong commit")
@@ -125,7 +145,7 @@ def main():
         except Exception:
             traceback.print_exc()
             failures.append(scene)
-    summary = dict(diagnostic_only=True, scenes=results, held=failures)
+    summary = dict(diagnostic_only=True, baseline=VARIANT, scenes=results, held=failures)
     if len(results) == len(CORPUS):
         for metric in ("ns", "kib"):
             summary[metric] = aggregate(results, metric)

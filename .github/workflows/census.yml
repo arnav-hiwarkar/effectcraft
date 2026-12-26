@@ -1,4 +1,4 @@
-name: Export integration census
+name: Export census with keyint-adjusted baseline
 on:
   push:
     branches: [10wh/census-integration]
@@ -7,6 +7,8 @@ permissions:
 env:
   HARNESS: 486c019cdd8cf24e9835091876913c64e688c9b6
   BASE: 394954b1812fbcb63c06ed9d2153716b1a4284bc
+  BASE_KEYINT_PATCH: 48764b68b8ce2731d97b74611fffb2b9907efb839bd0fa12d11480713549e3bc
+  BASE_KEYINT_ENCODER: 4cd15648e8357dc03e9029f2e3b6c5fc05c9e0ffe85fbb39f78c6176ebdd6f7d
   HEAD_REV: a6887eef57bf3ebf9c840338127b05c949f967e0
   PATCH: 87dacba88e7f07c35005985f0459eb9e84a2dd470bd5890ad49f4f4f7376150c
   LIB_REV: a754ce614e68eaa6f767c8ede383085666f89264
@@ -29,6 +31,29 @@ jobs:
         with:
           ref: ${{ matrix.side == 'base' && env.BASE || env.HEAD_REV }}
           persist-credentials: false
+      - uses: actions/checkout@v4
+        if: matrix.side == 'base'
+        with:
+          ref: ${{ github.sha }}
+          path: census-controls
+          sparse-checkout: bench
+          persist-credentials: false
+      - name: Identify the actual source tree and apply only the baseline interval correction
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          git rev-parse HEAD > "dist/$SIDE.rev"
+          git rev-parse 'HEAD^{tree}' > "dist/$SIDE.parent-tree"
+          if [[ "$SIDE" == base ]]; then
+            test "$(git rev-parse HEAD)" = "$BASE"
+            cp census-controls/bench/base-keyint.patch dist/base.keyint.patch
+            echo "$BASE_KEYINT_PATCH  dist/base.keyint.patch" | sha256sum -c -
+            git apply --index dist/base.keyint.patch
+            test "$(git diff --cached --name-only)" = crates/export/src/encode.rs
+            sha256sum crates/export/src/encode.rs | cut -d " " -f1 > dist/base.encoder
+            echo "$BASE_KEYINT_ENCODER  crates/export/src/encode.rs" | sha256sum -c -
+          fi
+          git write-tree > "dist/$SIDE.compiled-tree"
       - run: |
           set -euo pipefail
           sudo apt-get update -q
@@ -45,12 +70,12 @@ jobs:
           key: census-${{ env.PATCH }}
       - run: |
           set -euo pipefail
-          mkdir -p dist
           cargo --config /tmp/census.toml tree --locked -p effectcraft-cli --prefix none > "dist/$SIDE.tree"
           grep '^craft-video .*[(]/tmp/lib/crates/video[)]' "dist/$SIDE.tree"
           cargo --config /tmp/census.toml build --locked --release -p effectcraft-cli
           cp target/release/effectcraft-cli "dist/$SIDE"
-          git rev-parse HEAD > "dist/$SIDE.rev"
+          git diff --exit-code --quiet
+          test "$(git write-tree)" = "$(cat "dist/$SIDE.compiled-tree")"
           sha256sum "dist/$SIDE" > "dist/$SIDE.sha256"
           rustc -vV > "dist/$SIDE.rustc"
           echo "$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT" > "dist/$SIDE.run"
@@ -98,6 +123,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: measurements-${{ github.run_attempt }}
+          name: measurements-keyint-adjusted-${{ github.run_attempt }}
           path: report/
           if-no-files-found: error

@@ -1,0 +1,11 @@
+# Matched AVC diagnostic
+
+The original integration run 51950120723.1 compared 394954b181 with a6887eef5. The older CLI accepted the keyframe interval and its AVC encoder always used two seconds. At both frame rates in this study that means 60 frames. The planned maxima were 10, 20 and 30. All 13 AVC comparisons were therefore unmatched. Eight baseline digests failed the combined initial and later sync requirement. The original artifact contains no movies or keyframe positions. Those failures alone cannot establish a bitstream defect.
+
+This study uses a **derived baseline**. Its parent remains 394954b181. The only app change in that arm is the diagnostic patch in `base-keyint.patch`, which forwards the already parsed output module interval to the original H.264 constructor. The head remains a6887eef5. Both use the same pinned encoder library and shared performance patch. The 15 plans, source generator, five paired exports, time and RSS measurements, and independent decoder remain unchanged. Changing both arms to 60 would leave 30- and 60-frame inputs without a guaranteed later key. Extending the inputs would change the measurement.
+
+The build records the parent commit, parent and compiled tree IDs, baseline patch, adjusted encoder source digest, run attempt and binary digests. The baseline label accompanies each scene and the summary. The historical `corpus_report.py` stays pinned to the original archive. Do not relabel either run as the other.
+
+For each distinct AVC file, outside the timed interval, the harness reads the pinned encoder's identification SEI from the first length-prefixed MP4 sample. It requires the requested maximum interval and compares the full encoder options across outputs for that scene. It also records sync indices on the presentation clock, comparing packet flags to decoded frame keys. The first picture and at least one later picture must be sync. Every group, including the tail, must fit the maximum. A scene cut can make a group shorter. Unmatched options or missing interval evidence suppress the scene comparison and complete-corpus aggregate.
+
+The original decoder independently checks timing, seek landing, the decoded suffix and audio where present. Verification errors remain visible and hold the study. This is a source-only diagnostic design. It supplies no new measured result or release decision.
