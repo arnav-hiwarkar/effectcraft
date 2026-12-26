@@ -16,6 +16,8 @@
 #[cfg(any(target_os = "macos", test))]
 mod picture;
 #[cfg(any(target_os = "macos", test))]
+mod probe;
+#[cfg(any(target_os = "macos", test))]
 mod queue;
 #[cfg(any(target_os = "macos", test))]
 mod rate;
@@ -45,6 +47,7 @@ mod helper {
     use serde_json::{Value, json};
 
     use crate::picture::{Input, Picture};
+    use crate::probe::Probes;
     use crate::queue::Queue;
     use crate::rate::{Launch, MAX_SIDE, Match, Target, VtCodec, VtConfig};
     use crate::vt::{ParamSets, VtEncoder, VtPacket};
@@ -129,7 +132,7 @@ mod helper {
         }
         let mode = mode.unwrap_or(Launch::Legacy(None));
         let (mut file, mut job) = (None::<File>, None::<Job>);
-        let mut offered = Vec::new();
+        let mut offered = Probes::default();
         for line in std::io::stdin().lock().lines() {
             let request: Value = serde_json::from_str(&line.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
             let op = request["op"].as_str().unwrap_or_default();
@@ -143,7 +146,7 @@ mod helper {
                 }
                 "encode.open" => {
                     let id = number(&request, "job")?;
-                    match open(id, &request, mode, queue, &offered) {
+                    match open(id, &request, mode, queue, &mut offered) {
                         Ok(new) => {
                             let hardware = new.encoder.uses_hardware();
                             if !hardware {
@@ -214,9 +217,9 @@ mod helper {
     }
 
     /// Codecs that open a hardware session on this machine, not a list of what might.
-    fn hello(mode: Launch, queue: Queue) -> (Value, Vec<VtCodec>) {
+    fn hello(mode: Launch, queue: Queue) -> (Value, Probes) {
         let mut encode = vec![];
-        let mut offered = vec![];
+        let mut offered = Probes::default();
         for codec in VtCodec::ALL {
             let Some(probe) = mode.probe(codec) else { continue };
             let (name, profile) = codec.names();
@@ -226,8 +229,8 @@ mod helper {
                 Launch::Exact(..) => (size, size),
             };
             match trial_record(probe, queue) {
-                Ok(_) => {
-                    offered.push(codec);
+                Ok(record) => {
+                    offered.verified(probe, queue, record);
                     encode.push(json!({
                         "codec": name, "profiles": [profile], "bit_depths": [codec.depth()], "min_size": min,
                         "max_size": max, "rate_control": [probe.target.mode()],
@@ -251,7 +254,7 @@ mod helper {
         (reply, offered)
     }
 
-    fn open(id: u64, r: &Value, mode: Launch, queue: Queue, offered: &[VtCodec]) -> Result<Job, Refusal> {
+    fn open(id: u64, r: &Value, mode: Launch, queue: Queue, offered: &mut Probes) -> Result<Job, Refusal> {
         let unsupported = |why: String| ("unsupported", why);
         if r["device"] != "videotoolbox:0" {
             return Err(unsupported("unknown VideoToolbox device".into()));
@@ -280,10 +283,10 @@ mod helper {
             checked.push(Slot { input, out });
         }
         let slots = checked;
-        let record = trial_record(config, queue).map_err(unsupported)?;
+        let record = offered.open_record(config, || trial_record(config, queue)).map_err(unsupported)?;
         let encoder = VtEncoder::new(config, queue).map_err(unsupported)?;
         // Launch::open already binds the rate mode and size to this probe.
-        let surface_offered = offered.contains(&config.codec);
+        let surface_offered = offered.offered(config.codec);
         Ok(Job { id, encoder, config, surface_offered, record, slots, ready: VecDeque::new(), guard, frames: 0, video_bytes: 0, failed: false })
     }
 
@@ -327,6 +330,9 @@ mod helper {
                 assert!(encoder.pending() <= queue.delay());
             }
             packets.extend(encoder.flush()?);
+            assert_eq!(encoder.pending(), 0);
+            assert!(encoder.flush().is_err());
+            assert!(encoder.encode(count, Input::Planar(picture.grey())).is_err());
             encoder.confirm()?;
             assert_eq!(packets.len() as u64, count);
             assert!(packets[0].key);

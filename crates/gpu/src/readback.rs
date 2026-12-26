@@ -507,7 +507,9 @@ pub(crate) fn rows<T: bytemuck::Pod>(view: &[u8], row: usize, stride: usize, hei
     let mut out: Vec<T> = Vec::new();
     out.try_reserve_exact(size).map_err(|e| format!("allocating GPU readback output: {e}"))?;
     // Tight movie planes are one contiguous copy, including u16 Main10.
-    if row == stride && let Ok(values) = bytemuck::try_cast_slice::<u8, T>(&view[..end]) {
+    if row == stride
+        && let Ok(values) = bytemuck::try_cast_slice::<u8, T>(&view[..end])
+    {
         out.extend_from_slice(values);
         return Ok(out);
     }

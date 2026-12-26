@@ -3,6 +3,9 @@
 
 use std::sync::Mutex;
 
+mod composite;
+pub(super) use composite::CompositePipe;
+
 use effectcraft_project::ItemId;
 use effectcraft_project::render_queue::ResizeQuality;
 use effectcraft_raster::yuv::surface::Format;
@@ -37,7 +40,7 @@ impl YuvPipe {
                 crate::context::init_resource(device, "semiplanar export", || {
                     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some("semiplanar export"),
-                        source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/yuv.wgsl").into()),
+                        source: wgpu::ShaderSource::Wgsl(super::YUV.into()),
                     });
                     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                         label: Some("semiplanar export"),
@@ -86,7 +89,9 @@ impl Drop for ReturnBuffers {
     fn drop(&mut self) {
         // Mapped drops its view and unmap guard first. A failed unmap
         // retires the owner, in which case discard the allocation.
-        if self.owner.check().is_ok() && let Some((slot, buffers)) = self.buffers.take() {
+        if self.owner.check().is_ok()
+            && let Some((slot, buffers)) = self.buffers.take()
+        {
             slot.recycle(buffers);
         }
     }
@@ -100,11 +105,7 @@ impl Pending<'_> {
             return None;
         }
         let owner = self.map.owner.clone();
-        let storage = Box::new(Mapped {
-            view,
-            _map: Mutex::new(self.map),
-            _release: ReturnBuffers { buffers: Some((self.slot, self.buffers)), owner },
-        });
+        let storage = Box::new(Mapped { view, _map: Mutex::new(self.map), _release: ReturnBuffers { buffers: Some((self.slot, self.buffers)), owner } });
         self.pipe.leased(size);
         Some(SurfaceLease { format, size: (self.layout.w, self.layout.h), storage })
     }
@@ -145,7 +146,10 @@ impl crate::Gpu {
         let pipe = g.yuv_pipe()?;
         let pipeline = pipe.surface_pipeline(&g.device, resize)?;
         let pending = super::start_for(&mut Enc::new(g), pipe, size, bg, conversion(format), Packing { target: Target::Surface, pipeline, resize }, |e| {
-            crate::walk::render(e, r, comp, t)
+            if resize.is_some() {
+                return crate::walk::render(e, r, comp, t).map(Into::into);
+            }
+            composite::render(e, pipe, r, comp, t, size)
         })?;
         Some(Pending420::new(move || pending.lease(format)))
     }

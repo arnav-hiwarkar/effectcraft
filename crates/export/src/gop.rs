@@ -104,8 +104,7 @@ impl<E: Send, P: Send> Gops<E, P> {
             buffered: budget::Queued::new(n > 1),
             closed: n > 1,
             #[cfg(not(target_arch = "wasm32"))]
-            shards: (n > 1 && std::env::var("EFFECTCRAFT_GOP_SHARDS").is_ok_and(|v| v == "1"))
-                .then(|| shards::Shards::new(frames, keyint, n, w, h)),
+            shards: (n > 1 && std::env::var("EFFECTCRAFT_GOP_SHARDS").is_ok_and(|v| v == "1")).then(|| shards::Shards::new(frames, keyint, n, w, h)),
         })
     }
 

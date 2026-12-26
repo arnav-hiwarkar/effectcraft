@@ -73,11 +73,7 @@ impl<'g> Owner<'g> {
                 std::thread::sleep(POLL_INTERVAL);
                 continue;
             }
-            let next = if pending.is_empty() {
-                requests.recv().map_err(|_| RecvTimeoutError::Disconnected)
-            } else {
-                requests.recv_timeout(POLL_INTERVAL)
-            };
+            let next = if pending.is_empty() { requests.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { requests.recv_timeout(POLL_INTERVAL) };
             match next {
                 Ok(request) => self.dispatch(request, pending)?,
                 Err(RecvTimeoutError::Timeout) => (),
@@ -171,7 +167,7 @@ impl<'g> Owner<'g> {
         if bytes.len() != BYTES {
             return Err(PackedError::Device("wrong packed histogram size".into()));
         }
-        let bins = bytes.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        let bins = bytes.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
         Ok(Histogram {
             generation: self.generation.id,
             time: job.request.time,

@@ -2,11 +2,7 @@ use std::io::{self, BufRead};
 
 use super::{MAX_PACKET, Picture, Request, malformed};
 
-pub(super) fn ivf(
-    request: Request,
-    mut stream: impl BufRead,
-    mut emit: impl FnMut(Picture, Vec<u8>) -> io::Result<()>,
-) -> io::Result<()> {
+pub(super) fn ivf(request: Request, mut stream: impl BufRead, mut emit: impl FnMut(Picture, Vec<u8>) -> io::Result<()>) -> io::Result<()> {
     let mut header = [0; 32];
     stream.read_exact(&mut header)?;
     if &header[..12] != b"DKIF\0\0\x20\0AV01"

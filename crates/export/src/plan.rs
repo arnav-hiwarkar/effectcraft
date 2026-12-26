@@ -114,9 +114,7 @@ impl<'a> ExportPlan<'a> {
         if request.exact_dimensions && (audio || self.requested != self.coded) {
             return Err(ExportError::Unsupported("The selected format cannot deliver the requested picture dimensions".into()));
         }
-        if request.continuous_alpha
-            && (self.output.channels != Channels::Rgba || !self.output.supports_alpha() || self.format() == OutputFormat::Gif)
-        {
+        if request.continuous_alpha && (self.output.channels != Channels::Rgba || !self.output.supports_alpha() || self.format() == OutputFormat::Gif) {
             return Err(ExportError::Unsupported("The selected output cannot store continuous alpha".into()));
         }
         if request.minimum_picture_bits > 0 && (audio || self.storage_bits() < request.minimum_picture_bits) {

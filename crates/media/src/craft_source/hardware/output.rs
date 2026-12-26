@@ -25,11 +25,30 @@ fn buffer<T>(len: usize) -> io::Result<Vec<T>> {
     Ok(v)
 }
 
-// framecrc's Adler checksum starts both accumulators at zero.
+// framecrc starts both Adler accumulators at zero. Each byte contributes to
+// b once for every following byte (including itself). Sum independent columns
+// so that a whole row can run in parallel without a serial prefix per byte.
 fn checksum(previous: u32, bytes: &[u8]) -> u32 {
+    const LANES: usize = 8;
     let (mut a, mut b) = (previous & 0xffff, previous >> 16);
+    // Even 4096 bytes of 0xff and the largest seed keep b below 2^32.
     for chunk in bytes.chunks(4096) {
-        for &value in chunk {
+        let (rows, tail) = chunk.as_chunks::<LANES>();
+        let mut sums = [0u32; LANES];
+        let mut prior = [0u32; LANES];
+        for row in rows {
+            for i in 0..LANES {
+                prior[i] += sums[i];
+                sums[i] += u32::from(row[i]);
+            }
+        }
+        b += a * (rows.len() * LANES) as u32;
+        for i in 0..LANES {
+            // Full subsequent rows plus the remainder of the byte's own row.
+            b += prior[i] * LANES as u32 + sums[i] * (LANES - i) as u32;
+            a += sums[i];
+        }
+        for &value in tail {
             a += u32::from(value);
             b += a;
         }
@@ -73,13 +92,13 @@ impl<R: Read> Download<R> {
                 (word & 63 == 0).then_some(word >> 6).ok_or_else(invalid)
             };
             self.blocks(pixels * 2, |luma| {
-                for pair in luma.chunks_exact(2) {
+                for pair in luma.as_chunks::<2>().0 {
                     y.push(code(pair)?);
                 }
                 Ok(())
             })?;
             self.blocks(pixels, |uv| {
-                for pair in uv.chunks_exact(4) {
+                for pair in uv.as_chunks::<4>().0 {
                     u.push(code(pair)?);
                     v.push(code(&pair[2..])?);
                 }
@@ -95,7 +114,7 @@ impl<R: Read> Download<R> {
             }
             let (mut cb, mut cr) = (buffer(pixels / 4)?, buffer(pixels / 4)?);
             self.blocks(pixels / 2, |uv| {
-                for pair in uv.chunks_exact(2) {
+                for pair in uv.as_chunks::<2>().0 {
                     cb.push(pair[0]);
                     cr.push(pair[1]);
                 }
@@ -191,6 +210,31 @@ mod tests {
     // Two synthetic NV12 frames, including the preroll. Adler sums calculated
     // independently from prefix sums of [1..6] and [7..12].
     const RECEIPT: &str = "#tb 0: 1/25\n#codec_id 0: rawvideo\n#dimensions 0: 2x2\n#sar 0: 1/1\n0,0,0,1,6,0x00380015\n0,1,1,1,6,0x00b60039\n";
+
+    #[test]
+    fn wire_checksum_matches_serial_prefixes_across_arbitrary_download_splits() {
+        fn serial(seed: u32, bytes: &[u8]) -> u32 {
+            let mut a = seed & 0xffff;
+            let mut b = seed >> 16;
+            for &byte in bytes {
+                a = (a + u32::from(byte)) % 65521;
+                b = (b + a) % 65521;
+            }
+            b << 16 | a
+        }
+        let mut bytes = vec![255; super::BLOCK + 13];
+        for seed in [0xfff0_fff0, 0] {
+            let expected = serial(seed, &bytes);
+            for split in [0, 1, 7, 8, 9, 4095, 4096, 4097, super::BLOCK, bytes.len()] {
+                let first = super::checksum(seed, &bytes[..split]);
+                assert_eq!(first, serial(seed, &bytes[..split]));
+                assert_eq!(super::checksum(first, &bytes[split..]), expected);
+            }
+            for (i, byte) in bytes.iter_mut().enumerate() {
+                *byte = (i ^ (i >> 7)) as u8;
+            }
+        }
+    }
 
     #[test]
     fn only_publish_after_matching_preroll_and_final_receipt() {

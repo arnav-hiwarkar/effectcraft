@@ -33,12 +33,9 @@ fn push(out: &mut Vec<Region>, r: PxRect, mv: [i16; 2], delta: i8) {
 /// Four disjoint bands. A vacated corner is just as uncertain as the
 /// destination. No rectangle straddling this exclusion gets advice.
 fn surround(out: &mut Vec<Region>, (w, h): (u32, u32), r: PxRect) {
-    for band in [
-        PxRect { x0: 0, y0: 0, x1: w, y1: r.y0 },
-        PxRect { x0: 0, y0: r.y1, x1: w, y1: h },
-        PxRect { x0: 0, x1: r.x0, ..r },
-        PxRect { x0: r.x1, x1: w, ..r },
-    ] {
+    for band in
+        [PxRect { x0: 0, y0: 0, x1: w, y1: r.y0 }, PxRect { x0: 0, y0: r.y1, x1: w, y1: h }, PxRect { x0: 0, x1: r.x0, ..r }, PxRect { x0: r.x1, x1: w, ..r }]
+    {
         push(out, band, [0, 0], 0);
     }
 }
@@ -125,6 +122,8 @@ pub(super) fn protect(plan: &crate::cert::saliency::Plan<'_>, pixels: &super::Pi
     }
 }
 
+const MAX_REGIONS: usize = 20;
+
 fn runs(out: &mut Vec<Region>, key: crate::jnd::FrameKey, deltas: &[i8]) {
     use crate::jnd::BLOCK;
     let Ok((cols, rows)) = key.grid() else { return };
@@ -133,13 +132,17 @@ fn runs(out: &mut Vec<Region>, key: crate::jnd::FrameKey, deltas: &[i8]) {
     }
     // Text gets first use of the limited slots. Never bridge a neutral cell.
     for priority in [-2, -1] {
+        // Both priorities become -1 at the codec boundary. Keep their
+        // partitions separate while deciding which slots to extend.
+        let first = out.len();
         for (row, line) in deltas.chunks_exact(cols as usize).enumerate() {
             let y0 = row as u32 * BLOCK;
+            // At capacity only runs ending on the preceding row can grow.
+            if out.len() >= MAX_REGIONS && !out[first..].iter().any(|&([_, _, _, b], _, _)| b == y0 as usize) {
+                return;
+            }
             let mut start = 0;
             while start < line.len() {
-                if out.len() >= 20 {
-                    return;
-                }
                 if line[start] != priority {
                     start += 1;
                     continue;
@@ -149,7 +152,13 @@ fn runs(out: &mut Vec<Region>, key: crate::jnd::FrameKey, deltas: &[i8]) {
                     end += 1;
                 }
                 let rect = PxRect { x0: start as u32 * BLOCK, y0, x1: (end as u32 * BLOCK).min(key.width), y1: (y0 + BLOCK).min(key.height) };
-                push(out, rect, [0, 0], -1);
+                if let Some((bounds, _, _)) =
+                    out[first..].iter_mut().find(|([l, _, r, b], _, _)| *l == rect.x0 as usize && *r == rect.x1 as usize && *b == y0 as usize)
+                {
+                    bounds[3] = rect.y1 as usize;
+                } else if out.len() < MAX_REGIONS {
+                    push(out, rect, [0, 0], -1);
+                }
                 start = end;
             }
         }
@@ -159,6 +168,71 @@ fn runs(out: &mut Vec<Region>, key: crate::jnd::FrameKey, deltas: &[i8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_card_without_a_previous_footprint_preserves_hevc_packets() {
+        use super::super::{Pixels, Producer, Translation};
+        use crate::encode::{VideoEncoder, output_codes};
+        use effectcraft_color::Label;
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+        use effectcraft_project::{Comp, ItemKind, LayerSource, Project, Solid, build};
+        use effectcraft_raster::yuv::Yuv420;
+        use effectcraft_time::FrameRate;
+
+        let mut project = Project::default();
+        let rate = FrameRate::FPS_25;
+        let size = (64, 64);
+        let mut comp = Comp::new(size.0, size.1, rate, rate.tick_of(3));
+        let solid = Solid { width: 20, height: 20, pixel_aspect: 1.0, color: [1.0, 0.0, 0.0] };
+        let item = project.add_item("Red", Label::Red, None, ItemKind::Solid(solid));
+        let mut card = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (20, 20), None);
+        card.in_point = rate.tick_of(1);
+        comp.layers.push(card);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let mut output = OutputModule::for_format(OutputFormat::Hevc);
+        output.keyframe_interval = 3;
+        let job = crate::Job {
+            project: &project,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &output,
+            path: "card.mp4",
+            expr: None,
+            footage: &effectcraft_render::NoFootage,
+            accel: None,
+            nested_switches: true,
+            sink: None,
+            options: Default::default(),
+        };
+        let cx = crate::Cx::new(&job);
+        let producer = Producer {
+            size,
+            translation: Some(Translation::new(&cx, cx.comp().unwrap(), size).unwrap()),
+            search_job: Some(&job),
+            saliency: Some(crate::cert::saliency::Plan::new(&job).unwrap()),
+        };
+        let codes = output_codes(&project.settings, output.channels);
+        let encoder = || crate::hevc_av1::Hevc::new(size.0, size.1, rate, &output, codes, 3, None).unwrap();
+        let (mut reference, mut trial) = (encoder(), encoder());
+        for index in 0..3 {
+            let image = effectcraft_render::render_frame(&project, id, rate.tick_of(index as i64), 1.0);
+            let to = Yuv420::default();
+            let pixels = Pixels::Yuv420(to, to.convert(&image.to_rgba8_over([0.0; 3]), 64, 64));
+            let hints = producer.for_frame(&pixels, index).unwrap();
+            if index == 1 {
+                assert_eq!(hints.source.unwrap().transition, Some(Transition::PossibleCut));
+                assert!(!hints.regions(size, index, Some(0), 3).is_empty());
+                assert!(hints.regions(size, index, None, 3).is_empty());
+            }
+            let expected = reference.encode(&pixels, index).unwrap();
+            let actual = trial.encode_with_priors(&pixels, index, Some(&hints)).unwrap();
+            assert_eq!(actual.len(), expected.len());
+            for (a, b) in actual.iter().zip(&expected) {
+                assert_eq!((&a.data, a.key, a.cto), (&b.data, b.key, b.cto));
+            }
+        }
+        assert!(reference.flush().unwrap().is_empty() && trial.flush().unwrap().is_empty());
+    }
 
     #[test]
     fn sparse_slots_prioritize_text_and_never_span_a_neutral_block() {
@@ -172,6 +246,52 @@ mod tests {
         assert!(out.iter().any(|&([l, t, r, _], _, q)| t == edge && l == 0 && r == 32 && q < 0));
         assert!(out.iter().any(|&([l, t, r, _], _, q)| t == edge && l == 48 && r == 72 && q < 0));
         assert!(out.iter().all(|&([l, t, r, _], mv, _)| mv == [0, 0] && (t != edge || l >= 48 || r <= 32)));
+    }
+
+    #[test]
+    fn saturated_title_slots_grow_to_the_clipped_bottom_without_crossing_a_gap() {
+        let key = crate::jnd::FrameKey { index: 1, width: 640, height: 2162 };
+        let (cols, rows) = key.grid().unwrap();
+        let mut cells = vec![0; (cols * rows) as usize];
+        for line in cells.chunks_exact_mut(cols as usize) {
+            for cell in line.iter_mut().step_by(2) {
+                *cell = -2;
+            }
+        }
+        // One vertical stroke ends early. A different priority, then a
+        // reappearance, must not reconnect it or steal another stroke's slot.
+        cells[cols as usize] = -1;
+        let mut out = Vec::new();
+        runs(&mut out, key, &cells);
+        assert_eq!(out.len(), MAX_REGIONS);
+        for (i, &([l, t, r, b], mv, delta)) in out.iter().enumerate() {
+            assert_eq!((l, t, r), (32 * i, 0, 32 * i + 16));
+            assert_eq!(b, if i == 0 { 16 } else { key.height as usize });
+            assert_eq!(mv, [0, 0]);
+            assert!(delta < 0);
+        }
+    }
+
+    #[test]
+    fn coalescing_preserves_the_exact_cell_mask_and_priority_boundaries() {
+        let key = crate::jnd::FrameKey { index: 1, width: 56, height: 56 };
+        let cells = [-2, -2, 0, -1, -2, -2, 0, -1, -1, -1, 0, -1, -1, 0, -1, -1];
+        let mut out = Vec::new();
+        runs(&mut out, key, &cells);
+        let mut covered = [0; 16];
+        for ([l, t, r, b], _, _) in out {
+            assert!(r <= key.width as usize && b <= key.height as usize);
+            let priority = cells[t / 16 * 4 + l / 16];
+            assert!(priority < 0);
+            for y in t / 16..b.div_ceil(16) {
+                for x in l / 16..r.div_ceil(16) {
+                    let i = y * 4 + x;
+                    assert_eq!(covered[i], 0);
+                    covered[i] = priority;
+                }
+            }
+        }
+        assert_eq!(covered, cells);
     }
 
     #[test]
@@ -203,6 +323,25 @@ mod tests {
         assert!(hints.regions(size, 7, Some(6), 7).is_empty());
         assert!(hints.regions(size, 8, Some(7), 12).is_empty());
         assert!(hints.regions((128, 94), 7, Some(6), 12).is_empty());
+    }
+
+    #[test]
+    fn matching_rounded_boxes_do_not_turn_fractional_motion_into_chroma_aligned_motion() {
+        let previous = [16.25, 8.25];
+        let current = [18.3125, 8.25];
+        let before = PxRect { x0: 16, y0: 8, x1: 49, y1: 33 };
+        let source = SolidPrior {
+            layer: effectcraft_project::LayerId(1),
+            region: Some(PxRect { x0: 18, x1: 51, ..before }),
+            transition: Transition::between(previous, current),
+            qp_delta: Some(-1),
+            confidence: Confidence::Analytic,
+        };
+        let mut out = Vec::new();
+        solid(&mut out, (96, 64), source, before);
+        assert!(out.iter().all(|&(_, mv, _)| mv == [0, 0]));
+        assert!(Transition::between(previous, [16.3125, 8.25]).is_none());
+        assert!(matches!(Transition::between(previous, [18.5, 8.25]), Some(Transition::Motion { .. })));
     }
 
     #[test]

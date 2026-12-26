@@ -2,9 +2,9 @@
 
 mod search;
 
-pub(crate) use search::Region;
 use effectcraft_project::render_queue::{Channels, FieldRender, OutputFormat, RenderSettings};
 use effectcraft_project::{AutoOrient, Comp, FrameBlend, GroupKind, ItemKind, Layer, LayerSource, Property, Renderer, Value};
+pub(crate) use search::Region;
 
 use super::{Arc, Cx, Frame420, Packet, Pixels, PxRect, Result, VideoEncoder};
 
@@ -52,7 +52,10 @@ pub(crate) enum Transition {
     PossibleCut,
     Still,
     /// Current to previous displacement, in quarter pixels.
-    Motion { dx: i16, dy: i16 },
+    Motion {
+        dx: i16,
+        dy: i16,
+    },
 }
 
 impl Transition {
@@ -60,11 +63,12 @@ impl Transition {
         if previous == current {
             return Some(Self::Still);
         }
-        let component = |delta: f64| (delta.abs() <= 64.0).then(|| (delta * 4.0).round() as i16);
+        // A rounded vector can look chroma-aligned even when the actual
+        // translation is fractional and both covering boxes happen to fit.
+        let component = |delta: f64| (delta.abs() <= 64.0 && (delta * 4.0).fract() == 0.0).then_some((delta * 4.0) as i16);
         let dx = component(previous[0] - current[0])?;
         let dy = component(previous[1] - current[1])?;
-        // Rounding sub-quarter motion to zero does not establish a hold.
-        (dx != 0 || dy != 0).then_some(Self::Motion { dx, dy })
+        Some(Self::Motion { dx, dy })
     }
 }
 
@@ -221,7 +225,10 @@ impl<'a> Producer<'a> {
             && job.options.hardware.is_none()
             && size == (comp.width, comp.height)
             && std::ptr::eq(job.comp()?, comp);
-        let search_job = search.then_some(job.job);
+        let search_job = search.then_some(job.job).filter(|_| crate::hevc_av1::render_hints_available());
+        if search && search_job.is_none() {
+            log::debug!(target: "effectcraft_export", "HEVC search priors declined=unsupported qp=unchanged");
+        }
         let saliency = search_job.filter(|_| std::env::var("EFFECTCRAFT_SALIENCY_ROI").as_deref() == Ok("1")).and_then(crate::cert::saliency::Plan::new);
         Some(Self { size, translation: Translation::new(job, comp, size), search_job, saliency })
     }
@@ -232,7 +239,7 @@ impl<'a> Producer<'a> {
             Pixels::Rgba(bytes) if probe(bytes, self.size) => Some(Confidence::Sampled),
             _ => None,
         };
-        let mut search = search::plane(self, index, source.zip(before));
+        let mut search = search::plane(self, index, source.zip(before.flatten()));
         if index > 0
             && search.is_empty()
             && let Some(plan) = &self.saliency
@@ -259,12 +266,7 @@ pub(crate) fn submit_av1(producer: Option<&Producer<'_>>, encoder: &mut dyn Vide
     encoder.encode_with_priors(pixels, index, hints.as_ref())
 }
 
-pub(crate) fn submit_av1_gop(
-    producer: Option<&Producer<'_>>,
-    encoder: &mut dyn VideoEncoder,
-    pixels: &Pixels,
-    index: u64,
-) -> Result<(Vec<Packet>, usize)> {
+pub(crate) fn submit_av1_gop(producer: Option<&Producer<'_>>, encoder: &mut dyn VideoEncoder, pixels: &Pixels, index: u64) -> Result<(Vec<Packet>, usize)> {
     if producer.is_none() {
         return super::encode_gop_frame(encoder, pixels, index);
     }

@@ -39,9 +39,14 @@ impl VtCodec {
         };
         // Ignore the tier flag, but require profile space zero, 4:2:0,
         // both component depths and four-byte lengths.
-        if data.len() < 23 || data[0] != 1 || data[1] & 0xdf != profile
-            || data[16] & 3 != 1 || data[17] & 7 != self.depth() - 8
-            || data[18] & 7 != self.depth() - 8 || data[21] & 3 != 3 || data[22] < 3
+        if data.len() < 23
+            || data[0] != 1
+            || data[1] & 0xdf != profile
+            || data[16] & 3 != 1
+            || data[17] & 7 != self.depth() - 8
+            || data[18] & 7 != self.depth() - 8
+            || data[21] & 3 != 3
+            || data[22] < 3
         {
             return Err(format!("VideoToolbox hvcC does not confirm HEVC {} 4:2:0 at {} bits", self.names().1, self.depth()));
         }
@@ -101,8 +106,7 @@ pub struct VtConfig {
 }
 
 fn positive(v: &Value, field: &str) -> Result<u32, String> {
-    v[field].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|&n| n != 0)
-        .ok_or_else(|| format!("expected a positive 32-bit integer for {field}"))
+    v[field].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|&n| n != 0).ok_or_else(|| format!("expected a positive 32-bit integer for {field}"))
 }
 
 fn quality(n: u64) -> Result<u16, String> {
@@ -113,10 +117,13 @@ impl VtConfig {
     fn read(r: &Value) -> Result<Self, String> {
         // Only the original 8-bit open messages can omit bit_depth.
         let depth = r.get("bit_depth").map_or(Some(8), Value::as_u64);
-        let codec = VtCodec::ALL.into_iter().find(|c| {
-            let (name, profile) = c.names();
-            r["codec"] == name && r["profile"] == profile && depth == Some(u64::from(c.depth()))
-        }).ok_or("expected 8-bit H.264 High, 8-bit HEVC Main or 10-bit HEVC Main10")?;
+        let codec = VtCodec::ALL
+            .into_iter()
+            .find(|c| {
+                let (name, profile) = c.names();
+                r["codec"] == name && r["profile"] == profile && depth == Some(u64::from(c.depth()))
+            })
+            .ok_or("expected 8-bit H.264 High, 8-bit HEVC Main or 10-bit HEVC Main10")?;
         let (width, height) = (positive(r, "width")?, positive(r, "height")?);
         if [width, height].into_iter().any(|n| !(64..=MAX_SIDE).contains(&n) || !n.is_multiple_of(2)) {
             return Err(format!("unsupported 4:2:0 size {width}x{height}"));
@@ -184,8 +191,22 @@ impl Launch {
         let raw = arg.strip_prefix("--vt-rate-v1=").ok_or("unknown VT helper argument")?;
         let plan: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
         for key in plan.as_object().ok_or("expected a VT rate object")?.keys() {
-            if !matches!(key.as_str(), "codec" | "profile" | "bit_depth" | "width" | "height" | "rate" | "keyint"
-                | "bitrate_kbps" | "vt_quality_permille" | "max_kbps" | "frames" | "match_video_bytes" | "max_frame_qp") {
+            if !matches!(
+                key.as_str(),
+                "codec"
+                    | "profile"
+                    | "bit_depth"
+                    | "width"
+                    | "height"
+                    | "rate"
+                    | "keyint"
+                    | "bitrate_kbps"
+                    | "vt_quality_permille"
+                    | "max_kbps"
+                    | "frames"
+                    | "match_video_bytes"
+                    | "max_frame_qp"
+            ) {
                 return Err(format!("unknown VT rate field {key}"));
             }
         }
@@ -209,8 +230,7 @@ impl Launch {
             (None, None) if config.max_frame_qp.is_some() => return Err("offline QP requires measured software video bytes".into()),
             (None, None) => None,
             (Some(n), Some(b)) => {
-                let frames = n.as_u64().filter(|&n| n > 0 && n <= i64::MAX as u64 / u64::from(config.frame_duration))
-                    .ok_or("invalid frame count")?;
+                let frames = n.as_u64().filter(|&n| n > 0 && n <= i64::MAX as u64 / u64::from(config.frame_duration)).ok_or("invalid frame count")?;
                 let bytes = b.as_u64().filter(|&b| b > 0).ok_or("invalid matched video size")?;
                 Some(Match::new(config, frames, bytes)?)
             }
@@ -224,8 +244,17 @@ impl Launch {
             Self::Exact(c, _) => (c.codec == codec).then_some(c),
             Self::Legacy(q) => {
                 let target = q.map_or(Target::AverageBps(10_000_000), Target::QualityPermille);
-                Some(VtConfig { codec, width: 1920, height: 1080, timescale: 30, frame_duration: 1,
-                    keyframe_interval: 60, target, max_bytes: legacy_limit(target), max_frame_qp: None })
+                Some(VtConfig {
+                    codec,
+                    width: 1920,
+                    height: 1080,
+                    timescale: 30,
+                    frame_duration: 1,
+                    keyframe_interval: 60,
+                    target,
+                    max_bytes: legacy_limit(target),
+                    max_frame_qp: None,
+                })
             }
         }
     }
@@ -233,8 +262,22 @@ impl Launch {
     pub fn open(self, r: &Value) -> Result<(VtConfig, Option<Match>), String> {
         // Maximum and matching are launch-only. Never ignore a misplaced option.
         for key in r.as_object().ok_or("expected an open request")?.keys() {
-            if !matches!(key.as_str(), "op" | "job" | "device" | "codec" | "profile" | "bit_depth" | "width" | "height"
-                | "rate" | "keyint" | "bitrate_kbps" | "vt_quality_permille" | "colour" | "slots") {
+            if !matches!(
+                key.as_str(),
+                "op" | "job"
+                    | "device"
+                    | "codec"
+                    | "profile"
+                    | "bit_depth"
+                    | "width"
+                    | "height"
+                    | "rate"
+                    | "keyint"
+                    | "bitrate_kbps"
+                    | "vt_quality_permille"
+                    | "colour"
+                    | "slots"
+            ) {
                 return Err(format!("unsupported encode.open field {key}"));
             }
         }
@@ -344,8 +387,12 @@ mod tests {
         assert_eq!(old.target, probe.target);
         assert!(old.max_bytes.is_some());
         for (key, changed) in [
-            ("bit_depth", json!(10)), ("width", json!(1920)), ("height", json!(1080)),
-            ("rate", json!([30, 1])), ("keyint", json!(120)), ("bitrate_kbps", json!(15000)),
+            ("bit_depth", json!(10)),
+            ("width", json!(1920)),
+            ("height", json!(1080)),
+            ("rate", json!([30, 1])),
+            ("keyint", json!(120)),
+            ("bitrate_kbps", json!(15000)),
         ] {
             let mut other = open.clone();
             other[key] = changed;
@@ -410,10 +457,7 @@ mod tests {
             assert!(mode.open(&missing).is_err());
             assert!(exact(&missing).is_err());
         }
-        for (codec, profile, depth) in [
-            ("h264", "high", 10), ("h264", "main10", 10), ("hevc", "main", 10),
-            ("hevc", "main10", 8), ("hevc", "main10", 12),
-        ] {
+        for (codec, profile, depth) in [("h264", "high", 10), ("h264", "main10", 10), ("hevc", "main", 10), ("hevc", "main10", 8), ("hevc", "main10", 12)] {
             let mut bad = request();
             bad["codec"] = json!(codec);
             bad["profile"] = json!(profile);
@@ -452,9 +496,15 @@ mod tests {
     #[test]
     fn impossible_and_unrepresentable_settings_are_refused() {
         for (key, value) in [
-            ("max_kbps", json!(15000)), ("max_kbps", json!(u32::MAX)), ("bitrate_kbps", json!(u64::MAX)),
-            ("rate", json!([30, 0])), ("keyint", json!(u32::MAX)), ("bit_depth", json!(10)),
-            ("profile", json!("main10")), ("width", json!(1919)), ("match_video_bytes", json!(500)),
+            ("max_kbps", json!(15000)),
+            ("max_kbps", json!(u32::MAX)),
+            ("bitrate_kbps", json!(u64::MAX)),
+            ("rate", json!([30, 0])),
+            ("keyint", json!(u32::MAX)),
+            ("bit_depth", json!(10)),
+            ("profile", json!("main10")),
+            ("width", json!(1919)),
+            ("match_video_bytes", json!(500)),
         ] {
             let mut plan = request();
             plan[key] = value;
@@ -490,10 +540,7 @@ mod tests {
         assert_eq!(launch.open(&open).unwrap().0, probe);
         assert_eq!(probe.receipt()["max_frame_qp"], plan["max_frame_qp"]);
         assert!(launch.open(&plan).is_err());
-        for (key, value) in [
-            ("max_frame_qp", json!(52)), ("max_frame_qp", Value::Null),
-            ("bitrate_kbps", json!(11999)), ("bitrate_kbps", json!(18001)),
-        ] {
+        for (key, value) in [("max_frame_qp", json!(52)), ("max_frame_qp", Value::Null), ("bitrate_kbps", json!(11999)), ("bitrate_kbps", json!(18001))] {
             let mut bad = plan.clone();
             bad[key] = value;
             assert!(exact(&bad).is_err(), "{key}");
@@ -510,11 +557,7 @@ mod tests {
 
     #[test]
     fn fractional_cadence_keeps_the_hard_limits_even_with_rate_tolerance() {
-        for (kbps, low, high) in [
-            (12000, 3_003_000, 3_153_150),
-            (15000, 3_566_063, 3_941_437),
-            (18000, 4_279_275, 4_504_500),
-        ] {
+        for (kbps, low, high) in [(12000, 3_003_000, 3_153_150), (15000, 3_566_063, 3_941_437), (18000, 4_279_275, 4_504_500)] {
             let mut open = request();
             open["bitrate_kbps"] = json!(kbps);
             let mut plan = open.clone();

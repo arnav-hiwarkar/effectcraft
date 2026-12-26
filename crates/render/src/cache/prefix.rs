@@ -1,4 +1,4 @@
-//! Prepare a generated layer through its last invariant effect before CPU workers fan out.
+//! Prepare invariant layer inputs and adjusted backgrounds before CPU workers fan out.
 //! The ordinary layer key still names the final picture. Only a miss needs this intermediate.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,25 +13,32 @@ use super::{derive, input_key, layer_key, time_dependent};
 use crate::reads::ReadLog;
 use crate::{Backend, EvalCtx, Renderer};
 
+mod backdrop;
+
 /// One attempt per job, including failed admission and eviction. Other batches never
 /// wait on a render that might itself need their worker threads.
 #[derive(Default)]
 pub struct EffectPlan {
     started: AtomicBool,
+    backdrop: OnceLock<backdrop::Backdrop>,
     prepared: OnceLock<Vec<Prefix>>,
 }
 
 struct Prefix {
+    artifact: Artifact,
+    layer: Weak<Layer>,
+    solid: Option<Solid>,
+    first: usize,
+}
+
+struct Artifact {
     job: u64,
     comp: ItemId,
     snapshot: Weak<Comp>,
-    layer: Weak<Layer>,
-    solid: Option<Solid>,
     scale: u64,
     draft: bool,
     motion_blur: bool,
     pipe: crate::color::Pipe,
-    first: usize,
     key: u64,
     // The cache alone owns the pixels. Also verify the object on hits so a key
     // collision or a replacement after eviction cannot supply another picture.
@@ -79,6 +86,29 @@ fn properties(g: &PropGroup, depth: usize, left: &mut usize) -> Option<bool> {
     Some(animated)
 }
 
+// Unknown operators decline. Known cheap operators can participate without
+// justifying a speculative draw on their own.
+fn cost_driver(effect: &str) -> Option<Option<&'static str>> {
+    Some(match effect {
+        "ec.blur.gaussian" => Some("blurriness"),
+        "ec.blur.fastbox" | "ec.blur.unsharp" | "ec.stylize.glow" => Some("radius"),
+        "ec.blur.directional" => Some("length"),
+        "ec.blur.radial" => Some("amount"),
+        "ec.perspective.dropshadow" => Some("softness"),
+        "ec.color.tint"
+        | "ec.color.brightnesscontrast"
+        | "ec.color.huesaturation"
+        | "ec.color.exposure"
+        | "ec.color.levels"
+        | "ec.channel.invert"
+        | "ec.transition.linearwipe"
+        | "ec.transition.radialwipe"
+        | "ec.transition.venetian"
+        | "ec.noise.noise" => None,
+        _ => return None,
+    })
+}
+
 /// A closed set of pure image operations. Cover vs align is selected from the
 /// *whole* stack even for a partial input. In particular Fill can change this
 /// decision with its feather or invert parameters, and CC Composite needs the
@@ -112,20 +142,13 @@ fn split(layer: &Layer) -> Option<usize> {
         if !g.enabled {
             return None;
         }
-        let cost_driver = match effect.as_str() {
-            "ec.blur.gaussian" => Some("blurriness"),
-            "ec.blur.fastbox" | "ec.blur.unsharp" | "ec.stylize.glow" => Some("radius"),
-            "ec.blur.directional" => Some("length"),
-            "ec.blur.radial" => Some("amount"),
-            "ec.perspective.dropshadow" => Some("softness"),
-            "ec.color.tint" | "ec.color.brightnesscontrast" | "ec.color.huesaturation" | "ec.color.exposure" | "ec.color.levels" | "ec.channel.invert"
-            | "ec.transition.linearwipe" | "ec.transition.radialwipe" | "ec.transition.venetian" | "ec.noise.noise" => None,
-            _ => return None,
-        };
+        let cost_driver = cost_driver(effect)?;
         if properties(g, 0, &mut left)? || effectcraft_effects::is_time_dependent(effect) {
             first.get_or_insert(i);
         }
-        if first.is_none() && let Some(driver) = cost_driver {
+        if first.is_none()
+            && let Some(driver) = cost_driver
+        {
             costly |= matches!(g.get(driver)?.value, Value::Scalar(v) if v.is_finite() && v >= 1.0);
         }
     }
@@ -169,8 +192,15 @@ impl Renderer<'_> {
         let Some(ctx) = self.eval_ctx(comp, *a) else { return };
         let next = ctx.at(*b);
         let mut prepared = Vec::new();
+        let visible = self.visible_layers(&ctx);
         let mut attempts = 0;
-        for layer in self.visible_layers(&ctx) {
+        if let Some(end) = self.backdrop_end(&ctx, &next, &visible, room) {
+            attempts += 1;
+            if let Some(backdrop) = self.prepare_backdrop(&ctx, &snapshot, &visible[..end], &mut room) {
+                let _ = plan.backdrop.set(backdrop);
+            }
+        }
+        for layer in visible {
             if attempts == MAX_ATTEMPTS || room < estimate || started.elapsed() >= PLAN_WINDOW {
                 break;
             }
@@ -225,14 +255,28 @@ impl Renderer<'_> {
         let input = self.content_key(ctx, layer, input_key(ctx, layer, scale, draft, false, first))?;
         // The normal input key omits the tail, but the tail determines whether the
         // source is covered. Include its policy in our separate job namespace.
-        let align = layer.effects()?.groups().all(|g| {
-            matches!(&g.kind, GroupKind::Effect { effect } if effectcraft_effects::find(effect).is_some_and(|s| s.skips_cover()))
-        });
+        let align = layer
+            .effects()?
+            .groups()
+            .all(|g| matches!(&g.kind, GroupKind::Effect { effect } if effectcraft_effects::find(effect).is_some_and(|s| s.skips_cover())));
         let key = derive(derive(input, 0x7072_6566_6978_0000 | u64::from(align)), job);
+        let artifact = self.make_artifact(ctx, snapshot, key, room, |r| r.layer_input(&r.with_reads(ctx), layer, first))?;
+        Some(Prefix { artifact, layer: Arc::downgrade(owner), solid, first })
+    }
+
+    fn make_artifact(
+        &self,
+        ctx: &EvalCtx,
+        snapshot: &Arc<Comp>,
+        key: u64,
+        room: &mut usize,
+        draw: impl FnOnce(&Renderer<'_>) -> Option<Arc<Buf>>,
+    ) -> Option<Artifact> {
+        let job = self.job?;
+        let cache = self.cache?;
         let started = web_time::Instant::now();
         let log = cache.drop_generation().map_or_else(ReadLog::new, ReadLog::starting_at);
-        let r = Renderer { cache: None, reads: Some(&log), ..*self };
-        let buf = r.layer_input(&r.with_reads(ctx), layer, first)?;
+        let buf = draw(&Renderer { cache: None, effect_plan: None, reads: Some(&log), ..*self })?;
         let files = log.into_files();
         let bytes = buf.img.data.capacity().checked_mul(size_of::<effectcraft_raster::Px>())?;
         if bytes > *room || !files.is_empty() || !files.is_complete() || files.is_unkeyed() || files.is_partial() || !self.prefix_available() {
@@ -248,25 +292,20 @@ impl Renderer<'_> {
             return None;
         }
         *room -= bytes;
-        Some(Prefix {
+        Some(Artifact {
             job,
             comp: ctx.comp_id,
             snapshot: Arc::downgrade(snapshot),
-            layer: Arc::downgrade(owner),
-            solid,
             scale: self.opts.scale.to_bits(),
-            draft,
+            draft: self.opts.draft,
             motion_blur: self.opts.motion_blur,
             pipe: self.pipe,
-            first,
             key,
             pixels,
         })
     }
 
-    pub(crate) fn planned_input(&self, ctx: &EvalCtx, layer: &Layer) -> Option<(Arc<Buf>, usize)> {
-        let prefixes = self.effect_plan?.prepared.get()?;
-        let p = prefixes.iter().find(|p| std::ptr::eq(p.layer.as_ptr(), layer))?;
+    fn artifact(&self, ctx: &EvalCtx, p: &Artifact) -> Option<Arc<Buf>> {
         if self.job != Some(p.job)
             || ctx.comp_id != p.comp
             || !std::ptr::eq(p.snapshot.as_ptr(), ctx.comp)
@@ -275,9 +314,18 @@ impl Renderer<'_> {
             || self.opts.draft != p.draft
             || self.opts.motion_blur != p.motion_blur
             || self.pipe != p.pipe
-            || !self.independent_2d(ctx, layer)
             || !self.prefix_available()
         {
+            return None;
+        }
+        let (buf, _) = self.cache?.kept(p.key, true)?;
+        std::ptr::eq(p.pixels.as_ptr(), Arc::as_ptr(&buf)).then_some(buf)
+    }
+
+    pub(crate) fn planned_input(&self, ctx: &EvalCtx, layer: &Layer) -> Option<(Arc<Buf>, usize)> {
+        let prefixes = self.effect_plan?.prepared.get()?;
+        let p = prefixes.iter().find(|p| std::ptr::eq(p.layer.as_ptr(), layer))?;
+        if !self.independent_2d(ctx, layer) {
             return None;
         }
         // Solids live outside the copy-on-write composition snapshot.
@@ -287,8 +335,7 @@ impl Renderer<'_> {
                 return None;
             }
         }
-        let (buf, _) = self.cache?.kept(p.key, true)?;
-        std::ptr::eq(p.pixels.as_ptr(), Arc::as_ptr(&buf)).then_some((buf, p.first))
+        Some((self.artifact(ctx, &p.artifact)?, p.first))
     }
 }
 

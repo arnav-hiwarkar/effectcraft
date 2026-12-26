@@ -212,9 +212,7 @@ impl Budget {
         if !picture.fits(key.width, key.height) {
             return Err(Decline::InvalidPlane);
         }
-        let adjacent = self.previous.is_some_and(|prev| {
-            prev.index.checked_add(1) == Some(key.index) && prev.width == key.width && prev.height == key.height
-        });
+        let adjacent = self.previous.is_some_and(|prev| prev.index.checked_add(1) == Some(key.index) && prev.width == key.width && prev.height == key.height);
         let continuous = if adjacent && scene.boundary == Boundary::Continuous { (self.continuous + 1).min(CUT_GUARD) } else { 0 };
         let mut deltas = Vec::new();
         deltas.try_reserve_exact(count).map_err(|_| Decline::Allocation)?;

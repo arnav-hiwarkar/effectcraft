@@ -12,7 +12,8 @@ impl VideoAdapter {
         if json.len() > 64 * 1024 {
             return Err("VT rate v1 calibration exceeds 64 KiB".into());
         }
-        let Calibration { program, points } = serde_json::from_str(json).map_err(|e| format!("invalid VT rate v1 table at line {}, column {}", e.line(), e.column()))?;
+        let Calibration { program, points } =
+            serde_json::from_str(json).map_err(|e| format!("invalid VT rate v1 table at line {}, column {}", e.line(), e.column()))?;
         if !(1..=128).contains(&points.len()) {
             return Err("VT rate v1 needs 1 to 128 calibration points".into());
         }
@@ -203,12 +204,9 @@ mod tests {
         deep["bit_depth"] = json!(10);
         let mut wrong = calibration();
         wrong["width"] = json!(1920);
-        for (points, quality) in [
-            (json!([deep]), None),
-            (json!([wrong]), None),
-            (json!([calibration(), calibration()]), None),
-            (json!([calibration()]), Some(825)),
-        ] {
+        for (points, quality) in
+            [(json!([deep]), None), (json!([wrong]), None), (json!([calibration(), calibration()]), None), (json!([calibration()]), Some(825))]
+        {
             let mut adapter = adapter(points)?;
             let started = std::sync::Arc::new(AtomicBool::new(false));
             let mark = started.clone();

@@ -2550,9 +2550,7 @@ impl MediaSource for CraftMediaSource {
         if let ContainerFile::Isobmff(file) = &self.file {
             let room = MAX_CACHED_BYTES.saturating_sub(state.cached_bytes).saturating_sub(state.warm.bytes);
             let slots = MAX_CACHED_FRAMES.saturating_sub(state.decoded.len() + state.warm.frames.len());
-            if !want_draft
-                && let Some(frame) = state.hardware.frame(file, &*self.source, video_idx, target_idx, room, slots)?
-            {
+            if !want_draft && let Some(frame) = state.hardware.frame(file, &*self.source, video_idx, target_idx, room, slots)? {
                 // A device can conceal damage that software shows, and no key on disk names it.
                 crate::reads::note_unrepeatable();
                 return Ok(frame);

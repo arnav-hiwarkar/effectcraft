@@ -46,7 +46,13 @@ impl FlatMap {
                 break;
             }
         }
-        let state = if clear { CLEAR } else if solid { OPAQUE } else { MIXED };
+        let state = if clear {
+            CLEAR
+        } else if solid {
+            OPAQUE
+        } else {
+            MIXED
+        };
         // The image is immutable. Concurrent readers can compute the same byte twice.
         slot.store(state, Ordering::Relaxed);
         state

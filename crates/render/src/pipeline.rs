@@ -993,19 +993,38 @@ impl<'a> Renderer<'a> {
     /// The bytes of [`Self::comp_frame_cpu`]'s image. Where nothing is done to the whole frame once
     /// its layers are drawn, the image itself (33 MB at 1080p) need not be made.
     pub fn comp_frame_cpu_packed(&self, comp_id: ItemId, t: Tick, to: effectcraft_raster::Pack) -> Vec<u8> {
+        self.comp_frame_cpu_packed_with(comp_id, t, to, |_| None).unwrap_or_else(std::convert::identity)
+    }
+
+    /// Offer a deferred byte canvas to a synchronous consumer. If it
+    /// declines, or the frame needs whole-image processing, return the
+    /// ordinary packed bytes without evaluating the composition again.
+    pub fn comp_frame_cpu_packed_with<T>(
+        &self,
+        comp_id: ItemId,
+        t: Tick,
+        to: effectcraft_raster::Pack,
+        consume: impl FnOnce(&crate::ByteRows<'_>) -> Option<T>,
+    ) -> Result<T, Vec<u8>> {
         let out = self.output_pipe();
         let as_drawn = self.depth == 0 && self.opts.roi.is_none() && self.pipe.from_blend().is_none() && out.output().is_none() && out.output_hdr().is_none();
-        match self.project.comp(comp_id) {
+        Err(match self.project.comp(comp_id) {
             Some(comp) if as_drawn => {
                 let (w, h) = frame_size(comp.width, comp.height, self.opts.scale);
                 match self.clip {
-                    None => self.drawn(comp_id, comp, t, (w, h)).pack(to),
+                    None => {
+                        let canvas = self.drawn(comp_id, comp, t, (w, h));
+                        if let Some(result) = canvas.byte_rows(to).and_then(consume) {
+                            return Ok(result);
+                        }
+                        canvas.pack(to)
+                    }
                     Some(c) if c.within(w, h) => self.drawn(comp_id, comp, t, (w, h)).pack_part(c, to),
                     Some(_) => self.comp_frame_cpu(comp_id, t).packed(to),
                 }
             }
             _ => self.comp_frame_cpu(comp_id, t).packed(to),
-        }
+        })
     }
 
     /// A Normal, effect-free adjustment mixes the canvas with itself. Only elide
@@ -1134,12 +1153,12 @@ impl<'a> Renderer<'a> {
         // Bottom-to-top, with runs of consecutive 3D layers depth-sorted (farthest first).
         let mut visible = self.visible_layers(ctx);
         let blank_start = blank;
-        let mut skip_adjustments = None;
-        let mut previous_blur = None;
-        let mut i = 0;
-        if blank
-            && let Some(mut writers) = self.required_solids(ctx, &visible, canvas)
-        {
+        if blank && let Some((image, end)) = self.planned_backdrop(ctx, &visible) {
+            *canvas = Canvas::of(image);
+            // A spatial adjustment has already consumed and rounded the canvas.
+            return self.draw_visible(ctx, canvas, &visible[end..], false, false);
+        }
+        if blank && let Some(mut writers) = self.required_solids(ctx, &visible, canvas) {
             // Only the original bottom layer may skip first-layer rounding.
             blank = writers & 1 != 0;
             visible.retain(|_| {
@@ -1148,8 +1167,15 @@ impl<'a> Renderer<'a> {
                 keep
             });
         }
+        self.draw_visible(ctx, canvas, &visible, blank, blank_start);
+    }
+
+    pub(crate) fn draw_visible(&self, ctx: &EvalCtx<'a>, canvas: &mut Canvas, visible: &[&'a Layer], mut blank: bool, blank_start: bool) {
+        let mut skip_adjustments = None;
+        let mut previous_blur = None;
+        let mut i = 0;
         while i < visible.len() {
-            if visible[i].switches.adjustment && *skip_adjustments.get_or_insert_with(|| blank_start && self.identity_adjustments(ctx, &visible)) {
+            if visible[i].switches.adjustment && *skip_adjustments.get_or_insert_with(|| blank_start && self.identity_adjustments(ctx, visible)) {
                 blank = false;
                 i += 1;
                 continue;
@@ -1325,6 +1351,22 @@ impl<'a> Renderer<'a> {
             .collect();
         let accel = self.active_accel();
         let mut k = 0;
+        let run_cpu = |target: &mut dyn FxTarget, step: &FxStep, previous_control: bool, timing: Option<&mut Vec<(String, f64)>>| {
+            let t0 = web_time::Instant::now();
+            // Expression controls pass pixels through. Only the first needs to round off-grid inputs.
+            let control = step.spec.id.starts_with("ec.control.");
+            target.cpu(&mut |buf| {
+                let mut buf = effectcraft_effects::apply(step.spec, &step.ctx, buf);
+                if !control || !previous_control {
+                    self.pipe.quantize(&mut buf.img);
+                }
+                buf
+            });
+            if let Some(v) = timing {
+                v.push((step.spec.id.to_string(), t0.elapsed().as_secs_f64() * 1e3));
+            }
+            control
+        };
         let mut previous_control = false;
         let mut pending = None;
         let fuse = accel.is_none() && timing.is_none();
@@ -1355,16 +1397,27 @@ impl<'a> Renderer<'a> {
                         },
                     })
                     .collect();
-                let t0 = web_time::Instant::now();
-                if target.gpu(&steps) {
-                    if let Some(v) = timing.as_deref_mut() {
-                        let ms = t0.elapsed().as_secs_f64() * 1e3 / run.len() as f64;
-                        v.extend(run.iter().map(|(_, _, s)| (format!("{} (gpu)", s.id), ms)));
+                // A late parameter or kernel decline must not replay every shorter suffix.
+                // Keep the quantised prefix, then use the already evaluated parameters for
+                // exactly the declined effect before trying the remainder.
+                let mut rest = steps.as_slice();
+                while !rest.is_empty() {
+                    let t0 = web_time::Instant::now();
+                    let done = target.gpu_prefix(rest).min(rest.len());
+                    if done > 0 {
+                        if let Some(v) = timing.as_deref_mut() {
+                            let ms = t0.elapsed().as_secs_f64() * 1e3 / done as f64;
+                            v.extend(rest[..done].iter().map(|s| (format!("{} (gpu)", s.spec.id), ms)));
+                        }
+                        previous_control = false;
+                        rest = &rest[done..];
                     }
-                    previous_control = false;
-                    k += run.len();
-                    continue;
+                    let Some((step, tail)) = rest.split_first() else { break };
+                    previous_control = run_cpu(target, step, previous_control, timing.as_deref_mut());
+                    rest = tail;
                 }
+                k += run.len();
+                continue;
             }
             // Scan until the first barrier, including runs either side of spatial
             // adjustment effects. Evaluate conditional settings only
@@ -1419,22 +1472,7 @@ impl<'a> Renderer<'a> {
             let host = FxHost { index: i, ..host };
             let env = EffectEnv { host: Some(&host), effect_index: i, ..env };
             let ectx = EffectCtx { params: &params, time: lt.seconds(), layer_size, seed: g.uid as u32, adjustment, env };
-            let t0 = web_time::Instant::now();
-            // Built-in expression controls pass pixels through. Keep the first integer
-            // conversion (the input may be off-grid), then reuse it until the run ends.
-            let control = spec.id.starts_with("ec.control.");
-            let quantize = !(control && previous_control);
-            previous_control = control;
-            target.cpu(&mut |buf| {
-                let mut buf = effectcraft_effects::apply(spec, &ectx, buf);
-                if quantize {
-                    self.pipe.quantize(&mut buf.img);
-                }
-                buf
-            });
-            if let Some(v) = timing.as_deref_mut() {
-                v.push((spec.id.to_string(), t0.elapsed().as_secs_f64() * 1e3));
-            }
+            previous_control = run_cpu(target, &FxStep { spec, ctx: ectx }, previous_control, timing.as_deref_mut());
         }
     }
 

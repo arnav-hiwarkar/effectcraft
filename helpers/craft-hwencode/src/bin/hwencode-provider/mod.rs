@@ -2,19 +2,21 @@ mod annex;
 mod avc;
 mod encoder;
 mod hevc;
+mod intel;
+mod modes;
 mod nvenc;
 mod packets;
 mod picture;
-mod intel;
+mod vaapi;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(windows)]
+use self::windows::FileExt;
 use std::fs::File;
 use std::io::{self, BufRead, Read, Result, Write};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
-#[cfg(windows)]
-use self::windows::FileExt;
 use std::time::{Duration, Instant};
 
 use craft_hwencode::{Codec, Colour, Profile, Range};
@@ -131,17 +133,16 @@ struct Open {
     keyint: u32,
     colour: Colour,
     slots: Vec<Slot>,
+    // Chosen locally after validation, never accepted from the wire.
+    #[serde(skip)]
+    vaapi_queue: Option<vaapi::Queue>,
 }
 
 fn eight() -> u8 {
     8
 }
 
-const FORMATS: [(Codec, Profile, u8); 3] = [
-    (Codec::H264, Profile::High, 8),
-    (Codec::Hevc, Profile::Main, 8),
-    (Codec::Hevc, Profile::Main10, 10),
-];
+const FORMATS: [(Codec, Profile, u8); 3] = [(Codec::H264, Profile::High, 8), (Codec::Hevc, Profile::Main, 8), (Codec::Hevc, Profile::Main10, 10)];
 
 impl Open {
     fn codec_name(&self) -> &'static str {
@@ -160,10 +161,17 @@ impl Open {
             _ => return Err(invalid("expected bitrate or HEVC fixed QP with a predicted picture")),
         }
         let colour = Colour { primaries: 1, transfer: 1, matrix: 1, range: Range::Limited };
-        if self.device != api || !FORMATS.contains(&(self.codec, self.profile, self.bit_depth)) || self.colour != colour
-            || !(128..=4096).contains(&self.width) || !(128..=2160).contains(&self.height)
-            || !self.width.is_multiple_of(2) || !self.height.is_multiple_of(2)
-            || !(1..=1_000_000).contains(&n) || !(1..=1_000_000).contains(&d) || n > 240 * d || n < d
+        if self.device != api
+            || !FORMATS.contains(&(self.codec, self.profile, self.bit_depth))
+            || self.colour != colour
+            || !(128..=4096).contains(&self.width)
+            || !(128..=2160).contains(&self.height)
+            || !self.width.is_multiple_of(2)
+            || !self.height.is_multiple_of(2)
+            || !(1..=1_000_000).contains(&n)
+            || !(1..=1_000_000).contains(&d)
+            || n > 240 * d
+            || n < d
             || !(1..=10_000).contains(&self.keyint)
             || !(1..=8).contains(&self.slots.len())
         {
@@ -297,8 +305,9 @@ struct Job {
 }
 
 impl Job {
-    fn open(install: &Install, plan: Open, file: &File) -> Result<Self> {
+    fn open(install: &Install, mut plan: Open, file: &File) -> Result<Self> {
         let end = plan.validate(install.api, file.metadata()?.len())?;
+        plan.vaapi_queue = vaapi::Queue::negotiate(&plan, install.reorder, std::env::var_os("EFFECTCRAFT_VAAPI_ASYNC").as_deref())?;
         let by = Instant::now() + Duration::from_secs(15);
         let reorder = install.reorder;
         if reorder && plan.keyint < 3 {
@@ -345,11 +354,7 @@ impl Job {
             }
             picture.bytes = encoder.write(picture.bytes, by)?;
         }
-        let mut headers = if plan.codec == Codec::Hevc {
-            Headers::Hevc(hevc::Headers::new(reorder))
-        } else {
-            Headers::Avc(avc::Headers::new(reorder))
-        };
+        let mut headers = if plan.codec == Codec::Hevc { Headers::Hevc(hevc::Headers::new(reorder)) } else { Headers::Avc(avc::Headers::new(reorder)) };
         // Probe a second, forced IDR before accepting user input. A driver
         // that emits an ordinary I picture or CRA cannot start this movie.
         let mut cqp_probe = Vec::new();
@@ -422,9 +427,7 @@ impl Job {
             // Preserve the existing maximum-gap policy for zero-B jobs.
             // Reordered jobs also require every scheduled cut at its exact PTS.
             let interval = u64::from(self.plan.keyint);
-            let forced = frame.is_some_and(|n| {
-                n == 0 || index - self.order.last_key >= interval || (self.reorder && n.is_multiple_of(interval))
-            });
+            let forced = frame.is_some_and(|n| n == 0 || index - self.order.last_key >= interval || (self.reorder && n.is_multiple_of(interval)));
             self.order.accept(index, packet.pts, sample.key, sample.b, forced)?;
             if frame.is_none() {
                 continue;
@@ -466,17 +469,20 @@ fn say(reply: Value) -> Result<()> {
 
 fn hello(install: &Install) -> Result<()> {
     let api = install.api;
-    let encode = FORMATS.map(|(codec, profile, depth)| {
-        let mut modes = vec!["bitrate"];
-        if codec == Codec::Hevc && install.allow_cqp {
-            modes.push("hevc_cqp");
-        }
-        json!({
-            "codec":codec, "profiles":[profile], "bit_depths":[depth],
-            "surface_formats":[Surface::for_depth(depth)],
-            "min_size":[128,128], "max_size":[4096,2160], "rate_control":modes
+    let encode: Vec<_> = FORMATS
+        .into_iter()
+        .filter_map(|(codec, profile, depth)| {
+            let modes = install.modes.controls(codec);
+            if modes.is_empty() {
+                return None;
+            }
+            Some(json!({
+                "codec":codec, "profiles":[profile], "bit_depths":[depth],
+                "surface_formats":[Surface::for_depth(depth)],
+                "min_size":[128,128], "max_size":[4096,2160], "rate_control":modes
+            }))
         })
-    });
+        .collect();
     say(json!({
         "op":"hello", "version":1, "name":"External H.264 and HEVC provider",
         "helper_version":env!("CARGO_PKG_VERSION"), "loads":[],
@@ -508,9 +514,7 @@ pub fn run() -> Result<()> {
     let trial = args.next();
     let tuning = match trial.as_deref() {
         None => None,
-        Some(arg) if args.next().is_none() => {
-            Some(arg.to_str().and_then(|s| s.strip_prefix("--intel-tune=")).ok_or_else(|| invalid("invalid encoder trial"))?)
-        }
+        Some(arg) if args.next().is_none() => Some(arg.to_str().ok_or_else(|| invalid("invalid encoder trial"))?),
         _ => return Err(invalid("unexpected helper arguments")),
     };
     let install = Install::load(tuning)?;
@@ -548,8 +552,14 @@ pub fn run() -> Result<()> {
                                 "checked_packets":job.received},
                             "profile":job.plan.profile,"bit_depth":job.plan.bit_depth,
                             "requested_rate":install.rate.receipt(&job.plan)});
+                        if let Some(mode) = install.modes.label() {
+                            reply["requested_mode"] = json!(mode);
+                        }
                         if let Some(receipt) = install.trial.receipt() {
                             reply["nvenc_trial"] = receipt;
+                        }
+                        if let Some(queue) = job.plan.vaapi_queue {
+                            reply["requested_vaapi"] = queue.receipt(&job.plan);
                         }
                         if job.plan.hevc_cqp.is_some() {
                             reply["cqp_probe"] = json!(std::mem::take(&mut job.cqp_probe));
@@ -567,16 +577,11 @@ pub fn run() -> Result<()> {
             }
             Request::Close { job } if job == id && ended => break,
             Request::Shutdown => break,
-            Request::Frame { job, .. } | Request::Surface { job, .. } | Request::Flush { job, .. }
-                if job == id && id != 0 && !ended => {
+            Request::Frame { job, .. } | Request::Surface { job, .. } | Request::Flush { job, .. } if job == id && id != 0 && !ended => {
                 let Some(j) = active.as_mut() else { continue };
                 let (frame, result) = match req {
-                    Request::Frame { frame, slot, planes, .. } => {
-                        (Some(frame), j.frame(&file, frame, slot, Input::Planar(&planes)))
-                    }
-                    Request::Surface { frame, slot, layout, .. } => {
-                        (Some(frame), j.frame(&file, frame, slot, Input::Surface(layout)))
-                    }
+                    Request::Frame { frame, slot, planes, .. } => (Some(frame), j.frame(&file, frame, slot, Input::Planar(&planes))),
+                    Request::Surface { frame, slot, layout, .. } => (Some(frame), j.frame(&file, frame, slot, Input::Surface(layout))),
                     Request::Flush { out, .. } => (None, j.flush(&file, out)),
                     _ => return Err(invalid("unexpected video operation")),
                 };
@@ -660,7 +665,8 @@ mod tests {
             "width":128,"height":128,"rate":[30000,1001],"bitrate_kbps":1000,"keyint":30,
             "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},
             "slots":[{"in":{"offset":0,"len":49152},"out":{"offset":49152,"len":4096}}]
-        })).unwrap();
+        }))
+        .unwrap();
         let mut planes = [
             Plane { offset: 0, stride: 256, size: [128, 128], len: 32768 },
             Plane { offset: 32768, stride: 128, size: [64, 64], len: 8192 },

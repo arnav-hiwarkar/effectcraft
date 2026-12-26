@@ -11,12 +11,13 @@
 mod headers;
 mod hevc_order;
 mod obu;
+pub(crate) use obu::next as next_obu;
 
 pub use hevc_order::HevcOrder;
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use craft_media::bitstream::unescape_rbsp;
 use craft_media::isobmff::{Av1Config, AvcConfig, CodecConfig, FourCc, HevcConfig, HevcNalArray, HevcSps, SampleEntry};
@@ -206,6 +207,12 @@ pub trait HardwareJob: Send {
     fn uses_hardware_api(&self) -> bool {
         self.on_hardware()
     }
+    /// After a submit error, can the provider prove that no frame request
+    /// ever reached this session? A lost reply or uncertain write cannot
+    /// establish this. The default keeps any submission failure terminal.
+    fn no_input_dispatched(&self) -> bool {
+        false
+    }
     /// True only for an explicit software recipe requiring grain signaling.
     /// Never infer this permission from the encoder's bytes.
     fn av1_film_grain(&self) -> bool {
@@ -353,10 +360,7 @@ pub(crate) struct InputTraffic {
 
 impl InputTraffic {
     fn new(r: &HardwareRequest, direct: bool, render: BitDepth) -> Self {
-        Self {
-            expected: r.frames, pixels: u64::from(r.width) * u64::from(r.height),
-            depth: r.bit_depth, direct, render, ..Self::default()
-        }
+        Self { expected: r.frames, pixels: u64::from(r.width) * u64::from(r.height), depth: r.bit_depth, direct, render, ..Self::default() }
     }
 
     fn summary(&self) -> String {
@@ -364,15 +368,16 @@ impl InputTraffic {
         let surface = self.surface.load(Ordering::Relaxed);
         let mapped = self.mapped.load(Ordering::Relaxed);
         let accepted = u128::from(planar) + u128::from(surface);
-        let (layout, bpp, bytes) = if self.depth == 10 {
-            ("P010LE", "3", u128::from(self.pixels) * 3)
-        } else {
-            ("NV12", "1.5", u128::from(self.pixels) * 3 / 2)
-        };
+        let (layout, bpp, bytes) =
+            if self.depth == 10 { ("P010LE", "3", u128::from(self.pixels) * 3) } else { ("NV12", "1.5", u128::from(self.pixels) * 3 / 2) };
         let offered = if self.direct { "planar or semiplanar" } else { "planar" };
         let source = if self.depth == 10 && self.render == BitDepth::Bpc8 { "8 bpc render, byte-derived 10-bit codes" } else { self.render.label() };
-        let mut summary = format!("planned {} frames at {} bits ({offered}, source {source}), submitted {planar} planar and {surface} {layout}, {} input bytes ({bpp} B/px)",
-            self.expected, self.depth, accepted * bytes);
+        let mut summary = format!(
+            "planned {} frames at {} bits ({offered}, source {source}), submitted {planar} planar and {surface} {layout}, {} input bytes ({bpp} B/px)",
+            self.expected,
+            self.depth,
+            accepted * bytes
+        );
         if mapped != 0 {
             summary.push_str(&format!(", {mapped} from GPU mappings ({} bytes borrowed, helper transfer remains)", u128::from(mapped) * bytes));
         }
@@ -427,18 +432,7 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
         return Err(ExportError::Cancelled);
     }
     match opened {
-        Ok(hardware) => {
-            let what = if hardware.job.on_hardware() {
-                "hardware encoder"
-            } else if hardware.job.uses_hardware_api() {
-                "external encoder (hardware execution unverified)"
-            } else {
-                "external encoder (it does not say that it is hardware)"
-            };
-            let description = format!("{what}: {}", hardware.job.description());
-            cx.note_hardware(Ok(Receipt { description, traffic: hardware.traffic.clone(), quality_point: hardware.job.quality_point() }));
-            Ok(Some(hardware))
-        }
+        Ok(hardware) => Ok(Some(hardware)),
         Err(HardwareRefusal::Declined(why)) => {
             cx.note_hardware(Err(why));
             Ok(None)
@@ -520,6 +514,18 @@ impl<'a> Hardware<'a> {
 }
 
 impl Hardware<'_> {
+    pub(crate) fn receipt(&self) -> Receipt {
+        let what = if self.job.on_hardware() {
+            "hardware encoder"
+        } else if self.job.uses_hardware_api() {
+            "external encoder (hardware execution unverified)"
+        } else {
+            "external encoder (it does not say that it is hardware)"
+        };
+        let description = format!("{what}: {}", self.job.description());
+        Receipt { description, traffic: self.traffic.clone(), quality_point: self.job.quality_point() }
+    }
+
     fn checked(&mut self, packets: Vec<HardwarePacket>, last: bool) -> Result<Vec<Packet>> {
         let first = self.samples.taken == 0;
         let checked = self.samples.check(packets).and_then(|packets| {
@@ -565,6 +571,10 @@ fn analytic_prior(hints: &Priors, index: u64, size: (u32, u32)) -> Option<SolidP
 }
 
 impl VideoEncoder for Hardware<'_> {
+    fn no_input_dispatched(&self) -> bool {
+        self.samples.submitted == 0 && self.job.no_input_dispatched()
+    }
+
     fn sample_entry(&self) -> SampleEntry {
         self.entry.clone()
     }
@@ -595,7 +605,9 @@ impl VideoEncoder for Hardware<'_> {
         }
         let surface = match pixels {
             Pixels::ByteSurface(layout, bytes) => Some((*layout == ByteSurface::P010Le, true, bytes.as_slice(), false)),
-            Pixels::Surface(layout, bytes) => Some((*layout == SurfaceFormat::P010Le, *layout == SurfaceFormat::Nv12 { dither: false }, bytes.as_slice(), false)),
+            Pixels::Surface(layout, bytes) => {
+                Some((*layout == SurfaceFormat::P010Le, *layout == SurfaceFormat::Nv12 { dither: false }, bytes.as_slice(), false))
+            }
             Pixels::Mapped(lease) if lease.size == (self.width, self.height) => {
                 let byte_source = lease.format == SurfaceFormat::Nv12 { dither: false };
                 Some((lease.format == SurfaceFormat::P010Le, byte_source, lease.bytes(), true))
@@ -681,7 +693,10 @@ fn sample_entry(config: &[u8], r: &HardwareRequest, grain: bool) -> std::result:
         if got == (r.width, r.height) && depth == (r.bit_depth.into(), r.bit_depth.into()) && chroma == 1 {
             Ok(())
         } else {
-            Err(format!("{what} {}×{}, {}-bit, chroma format {chroma}, where {}-bit 4:2:0 {}×{} was asked for", got.0, got.1, depth.0, r.bit_depth, r.width, r.height))
+            Err(format!(
+                "{what} {}×{}, {}-bit, chroma format {chroma}, where {}-bit 4:2:0 {}×{} was asked for",
+                got.0, got.1, depth.0, r.bit_depth, r.width, r.height
+            ))
         }
     };
     match r.codec {
@@ -891,8 +906,18 @@ mod tests {
 
         for (bit_depth, profile) in [(8, Profile::Main), (10, Profile::Main10)] {
             let request = HardwareRequest {
-                codec: HardwareCodec::Hevc, bit_depth, quality: Some(70), frames: 3, width: 64, height: 64,
-                rate: [30, 1], bitrate_kbps: 1000, keyint: 2, primaries: 1, transfer: 1, matrix: 1,
+                codec: HardwareCodec::Hevc,
+                bit_depth,
+                quality: Some(70),
+                frames: 3,
+                width: 64,
+                height: 64,
+                rate: [30, 1],
+                bitrate_kbps: 1000,
+                keyint: 2,
+                primaries: 1,
+                transfer: 1,
+                matrix: 1,
             };
             let encode = |qp| {
                 let mut cfg = EncoderConfig::new(64, 64, 30, 1);
@@ -940,7 +965,20 @@ mod tests {
 
     fn check_keys(reorder: u32, submitted: u64, times: &[(i64, i64)], keys: &[usize]) -> std::result::Result<Vec<i32>, String> {
         let codec = HardwareCodec::H264;
-        let r = HardwareRequest { codec, bit_depth: 8, quality: None, frames: 4, width: 64, height: 48, rate: [30_000, 1001], bitrate_kbps: 1000, keyint: 4, primaries: 1, transfer: 1, matrix: 1 };
+        let r = HardwareRequest {
+            codec,
+            bit_depth: 8,
+            quality: None,
+            frames: 4,
+            width: 64,
+            height: 48,
+            rate: [30_000, 1001],
+            bitrate_kbps: 1000,
+            keyint: 4,
+            primaries: 1,
+            transfer: 1,
+            matrix: 1,
+        };
         let mut s = Samples::new(&r, reorder);
         s.submitted = submitted;
         let packets = times.iter().enumerate().map(|(i, &(pts, dts))| {

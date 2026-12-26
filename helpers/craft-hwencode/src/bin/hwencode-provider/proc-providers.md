@@ -163,3 +163,26 @@ time and peak memory. Static titles, cards and short demos can lose to startup,
 moving footage can benefit, heavy composites can hide changes, and 4K Main10
 can exhaust surface memory. Keep odd dimensions and alpha as refusal controls.
 No hardware quality or speed result is established by these probes.
+
+## Linux VAAPI upload queue trial
+
+With the VAAPI setup above and B frames disabled, set
+`EFFECTCRAFT_VAAPI_ASYNC=1`, `2` or `4` to request that many concurrent
+encoder operations. Other providers ignore the setting. Leaving it unset
+preserves the original depth of one and 16 extra upload frames. The trial
+requests depth plus two extra upload frames. It declines a request over
+128 MiB of extra visible payload before starting the encoder. At 3840×2160,
+depth four fits NV12 and exceeds the budget for P010 LE. Use depth two for
+Main 10 at that size. The budget excludes the filter's own frames, alignment,
+driver allocations and codec references. The existing eight-frame packet
+delay, exchange layout, rate control and IDR checks stay in force.
+
+Compare unset with 1 to isolate pool sizing. Then compare 1 with 2 and 4
+at the same profile, rate and [Intel power setting](../../../../../docs/tessera/intel-low-power.md).
+Run separate pairs for standard and low power. An explicit Intel trial still
+requires bitrate control. The device must accept the exact profile and surface
+in a live probe. An unsupported combination cannot switch depth or power
+inside the helper. Inspect `requested_vaapi` in the raw `encode.opened` reply
+for the requested depth, extra frames, visible bytes and surface. Driver
+support for asynchronous buffer synchronization is required for overlap.
+The receipt cannot confirm concurrency, power use or physical memory savings.
