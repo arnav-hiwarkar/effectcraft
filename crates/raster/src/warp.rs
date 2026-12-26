@@ -2805,6 +2805,35 @@ mod tests {
     }
 
     #[test]
+    fn clipped_shutter_keeps_intermediate_rotations_mip_levels_and_global_noise() {
+        let src = test_image(97, 45, 21);
+        let miss = Mat3::translate(vec2(-120.0, 50.0));
+        let middle = Mat3::translate(vec2(65.75, 12.25)) * Mat3::rotate_deg(68.0);
+        let small = Mat3::translate(vec2(56.0, 35.0)) * Mat3::scale(vec2(-0.24, 0.24));
+        let poses = [miss, middle, middle, small, Mat3::translate(vec2(112.0, 50.0))];
+        let original = test_image(109, 81, 13);
+        let mut source = WarpSource::new(&src);
+        for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
+            let mut sum = Image::new(109, 81);
+            for m in &poses {
+                accumulate_warp(&mut sum, &src, m, sampling, 1.0 / poses.len() as f32);
+            }
+            for mode in [BlendMode::Screen, BlendMode::Dissolve] {
+                let opts = WarpOpts { sampling, mode, opacity: 0.73, seed: 43, clip: Some(Rect::new(41.0, 24.0, 68.0, 61.0)) };
+                let mut expected = original.clone();
+                let patch = sum.crop(41, 24, 27, 37);
+                expected.blend_from_at(&patch, 41, 24, mode, opts.opacity, opts.seed);
+                assert_ne!(expected, original);
+                let mut actual = original.clone();
+                assert!(source.blend_shutter_changed(&mut actual, &poses, &opts, None).is_some());
+                assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)));
+                assert!(source.blend_shutter_changed(&mut actual, &[middle, Mat3::scale(vec2(0.0, 1.0))], &opts, None).is_none());
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
     fn disjoint_and_bridged_shutter_spans_match_a_full_odd_canvas() {
         let src = test_image(27, 9, 51);
         let pose = |x, y, angle, sx| Mat3::translate(vec2(x, y)) * Mat3::rotate_deg(angle) * Mat3::scale(vec2(sx, 1.0));

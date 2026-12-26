@@ -352,6 +352,27 @@ impl<'a> Renderer<'a> {
             && (!layer.switches.adjustment || pointwise(layer))
     }
 
+    /// A strict CPU job can already hold the trimmed, post-mask precomp
+    /// that placement will draw. Only look in memory. A miss must not render
+    /// the nested picture or change the cache's admission statistics.
+    fn cached_shutter_source(&self, ctx: &EvalCtx, layer: &Layer, nested: &effectcraft_project::Comp) -> Option<std::sync::Arc<Buf>> {
+        let cache = self.cache_to_keep()?;
+        if self.job.is_none()
+            || cache.gated()
+            || !self.mb_on(ctx, layer)
+            || layer.layer_styles().is_some()
+            || cache::has_expression(&layer.props)
+            || nested.layers.iter().any(|l| {
+                !matches!(l.source, LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text | LayerSource::Null)
+                    || cache::has_expression(&l.props)
+            })
+        {
+            return None;
+        }
+        let (buf, files) = cache.kept(self.nested_content_key(ctx, layer)?, false)?;
+        (files.is_empty() && files.is_complete() && !files.is_partial()).then_some(buf)
+    }
+
     /// The canvas pixels `layer` may change at the context time.
     fn drawn_rect(&self, ctx: &EvalCtx<'a>, layer: &'a Layer, key: u64, rects: Option<&DrawnRects>, (w, h): (u32, u32)) -> Option<PxRect> {
         // (a comp may be shown at several scales, and a copy of one may have its layers' ids)
@@ -380,8 +401,12 @@ impl<'a> Renderer<'a> {
                 // (a proxy, frame blending, Essential Properties: another picture than the comp's)
                 let (_, _, _, scale) = self.precomp_source(ctx, layer)?;
                 let (width, height) = crate::frame_size(nc.width, nc.height, scale);
-                let buf = Buf { img: Image { width, height, data: vec![] }, offset: [0.0; 2], scale };
-                let r = crate::layers::land_rect(&self.placement(ctx, layer, &buf), &buf, w, h);
+                let full = Buf { img: Image { width, height, data: vec![] }, offset: [0.0; 2], scale };
+                // Placement still sizes the shutter from the full precomp.
+                // Only the landing at each of those times becomes smaller.
+                let kept = self.cached_shutter_source(ctx, layer, nc);
+                let buf = kept.as_deref().unwrap_or(&full);
+                let r = crate::layers::land_rect(&self.placement(ctx, layer, buf), buf, w, h);
                 if area(r) == 0 && self.must_read(item) {
                     return None;
                 }

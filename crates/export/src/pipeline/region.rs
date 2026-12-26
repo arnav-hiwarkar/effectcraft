@@ -274,7 +274,7 @@ fn odd_padding_keeps_hdr_and_tiny_alpha_until_background_composition() {
     }
     let window = crop_window::Window::new((192, 120), (-3, -1, 102, 156), BitDepth::Bpc32).unwrap();
     let compact = canvas.crop(0, 0, 36, 18);
-    let reference = crop(&canvas, -3, -1, 102, 156);
+    let reference = crop(canvas.clone(), -3, -1, 102, 156);
     let bg = [0.23, 0.67, 0.11];
     let source = Source { img: &reference, channels: Channels::Rgb, mode: AlphaMode::Straight, bg };
     for (w, h) in [(37usize, 21usize), (38, 22)] {
