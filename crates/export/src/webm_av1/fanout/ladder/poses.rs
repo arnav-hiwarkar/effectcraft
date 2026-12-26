@@ -7,7 +7,7 @@ use effectcraft_raster::yuv::{Frame420, Planes};
 use effectcraft_render::memory::MemoryHolder;
 use effectcraft_render::reads::ReadFiles;
 
-use super::{Cx, Phase, LadderInput, Pixels, Scale, Scaled, stopped};
+use super::{Cx, LadderInput, Phase, Pixels, Scale, Scaled, stopped};
 use crate::cert::ExactBatch;
 use crate::reuse::Reservation;
 
@@ -133,5 +133,5 @@ fn storage(pixels: &Pixels) -> Option<usize> {
         Frame420::Bits8(p) => planes(p)?,
         Frame420::Bits10(p) => planes(p)?,
     };
-    bytes.checked_add(2 * size_of::<usize>())
+    bytes.checked_add(size_of::<Pixels>() + 2 * size_of::<usize>())
 }
