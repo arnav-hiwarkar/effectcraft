@@ -474,14 +474,21 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         if let Some(stream) = stream.as_ref().filter(|_| !earlier.is_empty()) {
             // Files an earlier export kept are written as they are.
             let taken: Vec<Option<Result<u64>>> = cx.timed(pipeline::Stage::Render, || {
-                ks.par_iter()
-                    .map(|k| {
-                        let unit = stream.read(earlier.get(k)?)?;
+                let mut pending = ks.as_slice();
+                let mut results = Vec::with_capacity(ks.len());
+                while !pending.is_empty() {
+                    let batch = stream.schedule(pending.iter().map(|k| earlier.get(k).copied()));
+                    let (frames, rest) = pending.split_at(batch.len());
+                    pending = rest;
+                    let writes = frames.par_iter().zip(batch.into_par_iter()).map(|(k, read)| {
+                        let unit = stream.read(read?)?;
                         let data = &unit.packets.first()?.data;
                         let place = cx.place(&sequence_path(cx.path, f0 + *k as i64), data.len() as u64);
                         Some(cx.write_frame(&place, data))
-                    })
-                    .collect()
+                    });
+                    results.extend(writes.collect::<Vec<_>>());
+                }
+                results
             });
             let mut rest = Vec::new();
             for (k, taken) in ks.iter().zip(taken) {

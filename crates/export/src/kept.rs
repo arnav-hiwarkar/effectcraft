@@ -192,6 +192,58 @@ impl Piece {
     }
 }
 
+/// Allow for the dependency list, packet headers and file envelope in
+/// addition to MAX_PIECE. Unusually large entries are ordinary cache misses.
+const MAX_FILE: u64 = 96 << 20;
+const READ_WINDOW: u64 = 128 << 20;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Read {
+    key: u128,
+    bytes: u64,
+    packets: usize,
+}
+
+impl Read {
+    // The verified file stays live while its packet buffers are filled.
+    // Account for every occurrence, even if two frames have the same key.
+    fn charge(self) -> u64 {
+        self.bytes.saturating_mul(2).saturating_add((self.packets as u64).saturating_mul(size_of::<EncodedPacket>() as u64))
+    }
+}
+
+/// Keep misses in order. One large piece can run alone. Reserve a whole
+/// window before entering Rayon so no task waits for another to free room.
+fn batch(reads: impl Iterator<Item = Option<Read>>, budget: u64) -> Vec<Option<Read>> {
+    let mut booked = Vec::new();
+    let mut left = budget;
+    for read in reads {
+        let bytes = read.map_or(0, Read::charge);
+        if bytes > left && !booked.is_empty() {
+            break;
+        }
+        left = left.saturating_sub(bytes);
+        booked.push(read);
+    }
+    booked
+}
+
+#[test]
+fn read_batches_charge_duplicate_keys_and_preserve_the_positions_of_misses() {
+    let a = Read { key: 1, bytes: 80, packets: 1 };
+    let b = Read { key: 2, bytes: 300, packets: 2 };
+    let reads = [Some(a), None, Some(a), Some(a), Some(b), None, Some(a)];
+    let mut pending = &reads[..];
+    let mut batches = Vec::new();
+    while !pending.is_empty() {
+        let next = batch(pending.iter().copied(), 2 * a.charge());
+        assert!(!next.is_empty());
+        pending = &pending[next.len()..];
+        batches.push(next.into_iter().map(|r| r.map(|r| r.key)).collect::<Vec<_>>());
+    }
+    assert_eq!(batches, [vec![Some(1), None, Some(1)], vec![Some(1)], vec![Some(2), None], vec![Some(1)]]);
+}
+
 /// The packets since the last key frame.
 #[derive(Default)]
 struct Open {
@@ -383,11 +435,21 @@ impl<'c, 'a> Stream<'c, 'a> {
         out
     }
 
-    /// The packets of a kept piece; `None` when it is gone or damaged by now (make it).
-    pub fn read(&self, piece: &Piece) -> Option<EncodedUnit> {
-        let Piece::Kept { start, end, key } = piece else { return None };
-        let unit = self.kept.cache.get_encoded(*key)?;
-        (unit.packets.len() as u64 == (end - start) * self.per_frame as u64 && unit.packets.first()?.key).then_some(unit)
+    /// Schedule a nonempty prefix for any nonempty input. A missing
+    /// file still occupies the position of its piece.
+    pub fn schedule(&self, pieces: impl Iterator<Item = Option<Piece>>) -> Vec<Option<Read>> {
+        let reads = pieces.map(|piece| {
+            let Piece::Kept { start, end, key } = piece? else { return None };
+            let bytes = self.kept.cache.encoded_bytes(key).filter(|&n| n <= MAX_FILE)?;
+            let packets = usize::try_from(end.checked_sub(start)?).ok()?.checked_mul(self.per_frame)?;
+            Some(Read { key, bytes, packets })
+        });
+        batch(reads, READ_WINDOW)
+    }
+
+    /// Recheck the size on the open handle and all dependencies on use.
+    pub fn read(&self, read: Read) -> Option<EncodedUnit> {
+        self.kept.cache.get_encoded_with_limits(read.key, read.bytes, read.packets, MAX_PIECE)
     }
 
     /// `n` frames were taken from an earlier export.
@@ -545,8 +607,8 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
     fn take(&mut self, stream: &Stream, piece: &Piece) -> Option<EncodedUnit> {
         if self.read.is_empty() {
             let next = self.pieces.iter().take_while(|p| matches!(p, Piece::Kept { .. })).take(self.ahead - 1);
-            let next: Vec<&Piece> = std::iter::once(piece).chain(next).collect();
-            self.read = next.into_par_iter().map(|p| stream.read(p)).collect::<Vec<_>>().into();
+            let batch = stream.schedule(std::iter::once(piece).chain(next).copied().map(Some));
+            self.read = batch.into_par_iter().map(|r| stream.read(r?)).collect::<Vec<_>>().into();
         }
         self.read.pop_front().flatten()
     }
