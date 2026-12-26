@@ -1276,7 +1276,7 @@ fn touching_glyphs_join_without_a_seam() {
     let draw = |glyphs: Vec<PlacedGlyph>, blend: BlendMode| {
         let geom = TextGeom { doc: TextDoc::default(), glyphs, fill_stroke: 0, blend };
         let mut img = crate::Image::new(24, 20);
-        draw_glyphs(&geom, &mut img, &Mat3::IDENTITY, 1.0, None);
+        draw_glyphs(&geom, &mut img, &Mat3::IDENTITY, 1.0, None, None);
         img
     };
     let (white, red) = ([1.0; 4], [1.0, 0.0, 0.0, 1.0]);
@@ -1347,7 +1347,7 @@ fn faux_bold_under_a_non_uniform_scale() {
     assert_eq!(runs(&geom(vec![glyph(2.0), glyph(6.0)])).len(), 2, "bold glyphs stretched unevenly are drawn one by one");
     // x 6..10 → 54..90, grown by 2 × 9 = 18 → 36..108; y 4..16 grown by 2 → 2..18.
     let mut img = crate::Image::new(120, 24);
-    draw_glyphs(&geom(vec![glyph(6.0)]), &mut img, &Mat3::IDENTITY, 1.0, None);
+    draw_glyphs(&geom(vec![glyph(6.0)]), &mut img, &Mat3::IDENTITY, 1.0, None, None);
     for (x, y) in [(37, 10), (106, 10), (70, 3)] {
         assert!(img.get(x, y)[3] > 0.99, "bold ink at ({x}, {y}): {:?}", img.get(x, y));
     }

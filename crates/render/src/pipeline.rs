@@ -1610,7 +1610,13 @@ impl<'a> Renderer<'a> {
                 {
                     log.mark_unkeyed();
                 }
-                Some(self.authored(text::render_in(&self.with_reads(ctx), layer, self.raster_scale(ctx, layer), self.raster_clip(ctx, layer))))
+                Some(self.authored(text::render_cached(
+                    &self.with_reads(ctx),
+                    layer,
+                    self.raster_scale(ctx, layer),
+                    self.raster_clip(ctx, layer),
+                    self.cache,
+                )))
             }
             LayerSource::Shape => layer
                 .props
