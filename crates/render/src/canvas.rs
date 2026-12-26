@@ -81,14 +81,8 @@ impl<'a> ByteRows<'a> {
     /// Empty spans take no storage. Fill all omitted cells with [`Self::background`].
     pub fn draw_pair_runs(&self, pair: usize, scratch: &mut Vec<[u8; 4]>) -> [std::ops::Range<usize>; 2] {
         let (w, h) = self.size();
-        if w >= 256
-            && w.is_multiple_of(2)
-            && pair < h as usize / 2
-            && self.canvas.waiting.len() >= 2
-            && self.canvas.px.is_none()
-            && self.canvas.shared.is_none()
-        {
-            let spans = effectcraft_raster::warp::draw_byte_pair_runs(&self.canvas.waiting, 2 * pair, w as usize, scratch);
+        if w >= 256 && w.is_multiple_of(2) && pair < h as usize / 2 && self.waiting.len() >= 2 && self.base.is_none() {
+            let spans = effectcraft_raster::warp::draw_byte_pair_runs(self.waiting, 2 * pair, w as usize, scratch);
             self.to.convert(scratch);
             return spans;
         }
@@ -318,6 +312,19 @@ pub(crate) fn exact_bytes(img: &Image) -> Option<Vec<[u8; 4]>> {
         same
     });
     same.then_some(px)
+}
+
+#[test]
+fn borrowed_preview_keeps_a_changed_pixel_in_the_last_chroma_cell() {
+    let width = 514;
+    let mut pixels = vec![[21, 37, 59, 127]; 2 * width];
+    pixels[2 * width - 1] = [51, 33, 21, 127];
+    let rows = ByteRows::preview((width as u32, 2), pixels.as_flattened(), Pack::Premultiplied).unwrap();
+    let mut scratch = Vec::new();
+    let [cols, second] = rows.draw_pair_runs(0, &mut scratch);
+    assert!(second.is_empty() && cols.contains(&(width - 1)));
+    assert_eq!(scratch.len(), 2 * cols.len());
+    assert_eq!(scratch.last(), pixels.last());
 }
 
 #[test]
