@@ -13,8 +13,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: skip, ref: 10wh/all, flags: '', patch: craft-libs-all }
-          - { name: flat, ref: 10wh/flat, flags: '', patch: craft-libs-all }
+          - { name: before, ref: 10wh/gpu-count, flags: '', patch: craft-libs-all }
+          - { name: gpu, ref: 10wh/gpu-path, flags: '', patch: craft-libs-all }
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -68,7 +68,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { part: [flat-moving, flat-moving4k, flat-levels, flat-demo] }
+      matrix: { part: [gpu-hd, gpu-4k, cpu-hevc, cpu-webm, cpu-av1, cpu-h264] }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -77,13 +77,13 @@ jobs:
         with: { path: b, merge-multiple: true }
       - run: |
           sudo apt-get update -q
-          sudo apt-get install -qy libfontconfig1 libasound2t64 libjemalloc2 libmimalloc2.0 libtcmalloc-minimal4t64
+          sudo apt-get install -qy libfontconfig1 libasound2t64 libjemalloc2 libmimalloc2.0 libtcmalloc-minimal4t64 mesa-vulkan-drivers
           sudo apt-get install -qy linux-tools-$(uname -r) || sudo apt-get install -qy linux-tools-azure
           sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
           chmod +x b/cli-*
           nproc; free -m; lscpu | grep -i 'model name'
       - run: bash bench/all.sh ${{ matrix.part }} 2>&1 | tee results.txt
         env: { BENCH: '${{ github.workspace }}/b' }
-      - run: bash bench/publish.sh ${{ matrix.part }} results.txt b/perf-*.txt
+      - run: bash bench/publish.sh ${{ matrix.part }} results.txt 
         if: always()
         env: { GH_TOKEN: '${{ github.token }}' }

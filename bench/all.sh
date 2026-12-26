@@ -2,9 +2,24 @@
 # One part of the measurements: exports with each build or allocator interleaved, or profiles.
 D=$(dirname "$0"); mkdir -p $BENCH/proj $BENCH/out; L=/usr/lib/x86_64-linux-gnu
 R="timeout 900 python3 $D/run.py"
-[ -e $BENCH/cli-base ] || cp $BENCH/cli-skip $BENCH/cli-base
+[ -e $BENCH/cli-base ] || cp $BENCH/cli-before $BENCH/cli-base
 python3 $D/gen.py $BENCH/cli-base
 case $1 in
+gpu-*)
+  # Exports on the GPU compositor (lavapipe): the same files before and after, and what is read back.
+  if [ $1 = gpu-4k ]; then ps=moving4k; else ps="moving8 odd deep"; fi
+  for p in $ps; do for o in h264:mp4 h264:mp4:--bitrate=9000 hevc:mp4 hevc:mp4:--profile=main10 av1:mp4:--profile=main10 webm:webm webm:webm:--webm-codec=av1; do
+    IFS=: read -r f e x <<<$o; [ $1 = gpu-4k ] && [[ $o == *9000 || $o == av1* || $o == *codec* ]] && continue
+    for b in before gpu; do
+      t=$(date +%s.%N); rm -f $BENCH/out/g.$e
+      EFFECTCRAFT_RQ_RENDERER=gpu RUST_LOG=warn,effectcraft_gpu=debug,effectcraft_export=info timeout 900 $BENCH/cli-$b render --gpu --project $BENCH/proj/$p.ecproj --comp Main --out $BENCH/out/g.$e --format $f ${x//=/ } > /tmp/g.log 2>&1
+      echo "$b $p $f $x $(echo "$(date +%s.%N)-$t" | bc | cut -c1-6)s $(sha256sum < $BENCH/out/g.$e | cut -c1-12) $(stat -c %s $BENCH/out/g.$e) | $(grep -o 'gpu transfers.*' /tmp/g.log | tail -1) | $(grep -o '[0-9]* GPU frame(s) at once.*' /tmp/g.log | head -1)"
+      grep -iE 'warn|error|panick|declined' /tmp/g.log | sort | uniq -c | head -5
+    done
+  done; done;;
+cpu-*)
+  # Software exports: the conversion moved to the render threads.
+  for rep in 1 2 3 4 5; do for p in demo moving cards; do for b in before gpu; do $R $b cli-$b $p ${1#cpu-}; done; done; done;;
 profile)
   P=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-*tools*/perf 2>/dev/null | head -1); P=${P:-perf}
   for p in title moving moving4k cards demo; do for f in h264 prores; do
