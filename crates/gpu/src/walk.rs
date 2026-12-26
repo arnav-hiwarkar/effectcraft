@@ -67,8 +67,8 @@ pub(crate) fn render<'g>(e: &mut Enc<'g>, r: &Renderer, comp_id: ItemId, t: Tick
     render_with_tail(e, r, comp_id, t, |_, _, _, _| false)
 }
 
-/// A movie sink may consume the last 2D draw itself. Offer it only after
-/// damage reuse declines and when no colour transform follows that draw.
+/// A movie sink may consume the last 2D draw itself when it lies above the
+/// reusable prefix and no colour transform follows that draw.
 /// The sink is responsible for the final layer's bit-depth quantization.
 /// The last argument describes the first actual draw and carries any
 /// picture already read to establish coverage on a transparent root.
@@ -88,25 +88,29 @@ pub(crate) fn render_with_tail<'a>(
     if r.depth() > 16 || !e.g.fits(w, h) {
         return None;
     }
-    let mut canvas = match crate::damage::draw(e, r, &ctx, (w, h)) {
-        Some(result) => result?,
-        None => {
-            let mut canvas = e.zeros(w, h);
-            let mut deferred = false;
-            draw_layers(e, r, &ctx, &mut canvas, |e, layer, start| {
-                deferred = r.depth() == 0
-                    && r.pipe().from_blend().is_none()
-                    && r.output_pipe().output().is_none()
-                    && r.output_pipe().output_hdr().is_none()
-                    && defer(e, &ctx, layer, start);
-                deferred
-            })?;
-            if deferred {
-                return Some(canvas);
-            }
-            canvas
+    let visible = r.visible_layers(&ctx);
+    // A hidden prefix needs no backdrop. A cached prefix does, even
+    // when the movie tail is the only remaining layer to draw.
+    let mut run = first_seen(r, &ctx, &visible, (w, h));
+    let mut canvas = match crate::damage::draw(e, r, &ctx, (w, h), &visible[run.first..]) {
+        Some((count, result)) => {
+            run.next += count;
+            result?
         }
+        None => e.zeros(w, h),
     };
+    let mut deferred = false;
+    draw_layers(e, r, &ctx, &mut canvas, &visible, run, |e, layer, start| {
+        deferred = r.depth() == 0
+            && r.pipe().from_blend().is_none()
+            && r.output_pipe().output().is_none()
+            && r.output_pipe().output_hdr().is_none()
+            && defer(e, &ctx, layer, start);
+        deferred
+    })?;
+    if deferred {
+        return Some(canvas);
+    }
     let pipe = r.pipe();
     if let Some(c) = pipe.from_blend() {
         canvas = ops::convert(e, &canvas, &c);
@@ -143,7 +147,9 @@ fn on_cpu(e: &mut Enc, canvas: &mut GpuImage, f: impl FnOnce(&mut Image)) -> Opt
 }
 
 fn draw_comp<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, canvas: &mut GpuImage) -> Option<()> {
-    draw_layers(e, r, ctx, canvas, |_, _, _| false)
+    let visible = r.visible_layers(ctx);
+    let run = first_seen(r, ctx, &visible, (canvas.width, canvas.height));
+    draw_layers(e, r, ctx, canvas, &visible, run, |_, _, _| false)
 }
 
 /// A covered prefix is never drawn. Pass the same decoded picture that
@@ -175,7 +181,13 @@ pub(crate) struct DrawStart<'a> {
     pub cover: Option<&'a Picture>,
 }
 
-fn first_seen(r: &Renderer, ctx: &EvalCtx, visible: &[&Layer], size: (u32, u32)) -> (usize, Option<Picture>) {
+struct VisibleRun {
+    first: usize,
+    next: usize,
+    cover: Option<Picture>,
+}
+
+fn first_seen(r: &Renderer, ctx: &EvalCtx, visible: &[&Layer], size: (u32, u32)) -> VisibleRun {
     let solid = r.covered_below(ctx, visible, size);
     let above = &visible[solid..];
     // With linear blending the layer is drawn from another picture.
@@ -190,7 +202,7 @@ fn first_seen(r: &Renderer, ctx: &EvalCtx, visible: &[&Layer], size: (u32, u32))
     };
     let first = if cover.is_some() { solid + footage } else { solid };
     r.read_hidden(ctx, &visible[..first]);
-    (first, cover)
+    VisibleRun { first, next: first, cover }
 }
 
 fn draw_layers<'a>(
@@ -198,12 +210,12 @@ fn draw_layers<'a>(
     r: &Renderer<'a>,
     ctx: &EvalCtx<'a>,
     canvas: &mut GpuImage,
+    visible: &[&'a Layer],
+    run: VisibleRun,
     mut defer: impl FnMut(&mut Enc, &'a Layer, DrawStart<'_>) -> bool,
 ) -> Option<()> {
-    let visible = r.visible_layers(ctx);
     let levels = r.pipe().levels;
-    let (first, mut cover) = first_seen(r, ctx, &visible, (canvas.width, canvas.height));
-    let mut i = first;
+    let VisibleRun { first, next: mut i, mut cover } = run;
     while i < visible.len() {
         // A device that ran out of memory (or was lost) on an earlier layer fails every later
         // one: give the frame back to the CPU now instead of drawing the rest of the comp.
