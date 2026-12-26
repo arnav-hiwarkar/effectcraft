@@ -1,0 +1,120 @@
+    Updating git repository `https://github.com/storytold/egui.git`
+    Updating git repository `https://github.com/storytold/winit.git`
+    Updating crates.io index
+    Updating git repository `https://github.com/storytold/harfbuzz.git`
+    Updating git repository `https://github.com/storytold/craft-ai-integrations`
+    Updating git repository `https://github.com/storytold/vectorcraft.git`
+    Updating git repository `https://github.com/storytold/acadrust.git`
+    Updating git repository `https://github.com/storytold/indd-utils`
+    Updating git repository `https://github.com/storytold/winprint.rs`
+warning: patch `craft-affinity-fuzz v0.0.0 (/tmp/lib/crates/affinity/fuzz)` was not used in the crate graph
+warning: patch `craft-image-codecs-fuzz v0.0.0 (/tmp/lib/crates/image-codecs/fuzz)` was not used in the crate graph
+warning: patch `craft-jpeg-fuzz v0.0.0 (/tmp/lib/crates/jpeg/fuzz)` was not used in the crate graph
+warning: patch `craft-pdf-fuzz v0.0.0 (/tmp/lib/crates/pdf/fuzz)` was not used in the crate graph
+warning: patch `craft-pdf-read-only-contract v0.0.0 (/tmp/lib/crates/pdf/read-only-contract)` was not used in the crate graph
+warning: patch `craft-psd-fuzz v0.0.0 (/tmp/lib/crates/psd/fuzz)` was not used in the crate graph
+help: Check that the patched package version and available features are compatible
+      with the dependency requirements. If the patch has a different version from
+      what is locked in the Cargo.lock file, run `cargo update` to use the new
+      version. This may also occur with an optional dependency that is not enabled.
+ Downloading crates ...
+  Downloaded arg_enum_proc_macro v0.3.4
+  Downloaded aligned-vec v0.6.4
+  Downloaded anyhow v1.0.104
+  Downloaded aligned v0.4.3
+  Downloaded arrayvec v0.7.8
+  Downloaded log v0.4.34
+  Downloaded crossbeam-utils v0.8.23
+  Downloaded new_debug_unreachable v1.0.6
+  Downloaded equator-macro v0.4.2
+  Downloaded av1-grain v0.2.5
+  Downloaded maybe-rayon v0.1.1
+  Downloaded equivalent v1.0.2
+  Downloaded equator v0.4.2
+  Downloaded no_std_io2 v0.9.4
+  Downloaded errno v0.3.14
+  Downloaded toml_parser v1.1.5+spec-1.1.0
+  Downloaded simd_helpers v0.1.0
+  Downloaded num-rational v0.4.2
+  Downloaded as-slice v0.2.1
+  Downloaded noop_proc_macro v0.3.0
+  Downloaded num-derive v0.4.2
+  Downloaded pastey v0.1.1
+  Downloaded profiling v1.0.18
+  Downloaded profiling-procmacros v1.0.18
+  Downloaded serde_spanned v1.1.2
+  Downloaded stable_deref_trait v1.2.1
+  Downloaded y4m v0.8.0
+  Downloaded cfg-if v1.0.5
+  Downloaded num-integer v0.1.47
+  Downloaded paste v1.0.15
+  Downloaded quote v1.0.47
+  Downloaded thiserror v2.0.21
+  Downloaded thiserror-impl v2.0.21
+  Downloaded autocfg v1.5.1
+  Downloaded crossbeam-deque v0.8.8
+  Downloaded either v1.19.0
+  Downloaded fastrand v2.5.0
+  Downloaded toml_datetime v1.1.2+spec-1.1.0
+  Downloaded toml_writer v1.1.3+spec-1.1.0
+  Downloaded unicode-ident v1.0.26
+  Downloaded v_frame v0.3.9
+  Downloaded built v0.8.1
+  Downloaded crossbeam-epoch v0.9.21
+  Downloaded tempfile v3.27.0
+  Downloaded getrandom v0.4.3
+  Downloaded num-traits v0.2.19
+  Downloaded once_cell v1.21.4
+  Downloaded bitstream-io v4.10.0
+  Downloaded proc-macro2 v1.0.107
+  Downloaded rayon-core v1.13.0
+  Downloaded serde_core v1.0.229
+  Downloaded toml v1.1.8+spec-1.1.0
+  Downloaded bitflags v2.13.2
+  Downloaded memchr v2.8.3
+  Downloaded indexmap v2.14.2
+  Downloaded nom v8.0.0
+  Downloaded num-bigint v0.4.8
+  Downloaded hashbrown v0.17.1
+  Downloaded itertools v0.14.0
+  Downloaded syn v3.0.6
+  Downloaded rayon v1.12.0
+  Downloaded winnow v1.0.4
+  Downloaded av-scenechange v0.14.1
+  Downloaded syn v2.0.119
+  Downloaded rustix v1.1.6
+  Downloaded libc v0.2.190
+  Downloaded rav1e v0.8.1
+  Downloaded linux-raw-sys v0.12.1
+   Compiling proc-macro2 v1.0.107
+   Compiling crossbeam-utils v0.8.23
+   Compiling unicode-ident v1.0.26
+   Compiling serde_core v1.0.229
+   Compiling quote v1.0.47
+   Compiling crossbeam-epoch v0.9.21
+   Compiling libc v0.2.190
+   Compiling getrandom v0.4.3
+   Compiling crossbeam-deque v0.8.8
+   Compiling rustix v1.1.6
+   Compiling syn v3.0.6
+    Checking winnow v1.0.4
+    Checking bitflags v2.13.2
+    Checking cfg-if v1.0.5
+   Compiling rayon-core v1.13.0
+   Compiling thiserror v2.0.21
+    Checking linux-raw-sys v0.12.1
+    Checking serde_spanned v1.1.2
+    Checking toml_datetime v1.1.2+spec-1.1.0
+    Checking toml_parser v1.1.5+spec-1.1.0
+    Checking fastrand v2.5.0
+    Checking once_cell v1.21.4
+    Checking toml v1.1.8+spec-1.1.0
+    Checking either v1.19.0
+    Checking rayon v1.12.0
+   Compiling thiserror-impl v2.0.21
+    Checking craft-media v0.1.0 (/tmp/lib/crates/media)
+    Checking tempfile v3.27.0
+    Checking craft-testkit v0.1.0 (/tmp/lib/crates/testkit)
+    Checking craft-media-testkit v0.1.0 (/tmp/lib/crates/media-testkit)
+    Checking craft-video v0.1.0 (/tmp/lib/crates/video)
+    Finished `dev` profile [unoptimized] target(s) in 1m 11s
