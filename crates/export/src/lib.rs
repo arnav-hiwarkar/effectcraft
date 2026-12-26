@@ -77,12 +77,15 @@ mod uncompressed;
 mod webm;
 mod webm_av1;
 #[cfg(not(target_arch = "wasm32"))]
-pub use webm_av1::fanout::{StagedWebm, export_av1_fanout, export_av1_ladder};
+pub use webm::pcm::export_pcm_fanout;
+#[cfg(not(target_arch = "wasm32"))]
+pub use webm_av1::fanout::{StagedFile, StagedMovie, StagedWebm, export_av1_copies, export_av1_fanout, export_av1_ladder};
 
 #[derive(Default)]
 struct Fanout<'a> {
     packets: Option<&'a mut dyn encode::Av1Muxes>,
     ladder: Option<&'a mut dyn webm_av1::Renditions>,
+    pcm: Option<&'a mut dyn webm::PcmOutputs>,
 }
 
 use web_time::Instant;
@@ -387,7 +390,7 @@ async fn export_with_policy(
     companions: Option<&mut dyn encode::Av1Muxes>,
     delivered: impl FnOnce(&Cx<'_>),
 ) -> Result<Report> {
-    export_with_setup(job, progress, policy, even_groups, Fanout { packets: companions, ladder: None }, |_| {}, delivered).await
+    export_with_setup(job, progress, policy, even_groups, Fanout { packets: companions, ..Default::default() }, |_| {}, delivered).await
 }
 
 async fn export_with_setup(
@@ -412,6 +415,9 @@ async fn export_with_setup(
     }
     // A job of a Render Queue run leaves the pooled working textures warm for the next one.
     let render = RenderEnd(job.accel.filter(|_| job.options.caches.is_none()));
+    if let Some(a) = job.accel {
+        a.render_begin();
+    }
     // (dropped before `render`: an export that panics leaves none of the files it opened)
     let mut outputs = RemoveOutputs(Some(&cx));
     let mut r = export_with(&cx, progress, t0, companions).await;
@@ -522,8 +528,8 @@ async fn export_with(cx: &Cx<'_>, progress: &mut dyn FnMut(&Progress) -> bool, t
         Writer::Gif => gif_export(cx, comp, w, h, &mut st).await?,
         Writer::WebM if cx.output.webm_codec == render_queue::WebmVideoCodec::Av1 => webm_av1::webm_av1(cx, comp, w, h, &mut st, companions.ladder).await?,
         Writer::WebM => webm::webm(cx, comp, w, h, &mut st).await?,
-        Writer::Wav => webm::audio_file(cx, comp, false, &mut st)?,
-        Writer::Aiff => webm::audio_file(cx, comp, true, &mut st)?,
+        Writer::Wav => webm::audio_file(cx, comp, false, &mut st, companions.pcm)?,
+        Writer::Aiff => webm::audio_file(cx, comp, true, &mut st, companions.pcm)?,
         Writer::Sequence => sequence(cx, comp, w, h, &mut st).await?,
     };
     report.seconds = t0.elapsed().as_secs_f64();
@@ -600,45 +606,42 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     let _ = cx.png.set(png);
     cx.check_replacement_room(f0, st.total)?;
     let window = admission::admit(cx, comp, st.total);
+    let stream = kept::Stream::new(cx, comp, kept::StreamPlan::independent(st.total), || png.description());
+    let earlier: std::collections::HashMap<u64, kept::Piece> =
+        stream.iter().flat_map(|s| s.pieces()).filter(|p| matches!(p, kept::Piece::Kept { .. })).map(|p| (p.range().start, p)).collect();
     // A certified multi-picture period and the adjacent RGBA slot are mutually
     // exclusive. Otherwise keep the normal per-batch slot and hold behavior.
-    let mut cycle = png_cycle::Cycle::new(cx, comp, st.total);
-    let matte = if cycle.is_none() { sequence_matte::Matte::new(cx, (w, h), st.total) } else { None };
+    // Preserve the cache's selected files, including when only part of the
+    // sequence is warm. A cold cache can capture the proven repeats.
+    let try_cycle = fmt == OutputFormat::PngSequence && earlier.is_empty() && switch::Exact::PngCycle.on();
+    let mut after_probe = try_cycle && cx.choice().is_none();
+    let mut cycle = if try_cycle && !after_probe { png_cycle::Cycle::new(cx, comp, st.total, 0) } else { None };
+    let matte = if cycle.is_none() { sequence_matte::Matte::new(cx, (w, h), st.total, png) } else { None };
     let mut reuse = if cycle.is_none() { reuse::Reuse::<Vec<u8>>::new(cx, w, h, st.total, window.frames) } else { None };
     let mut held: Option<reuse::HeldFile> = None;
     #[cfg(not(target_arch = "wasm32"))]
     let mut replay = kept::RepeatFile::default();
     let mut previous_single = None;
-    let stream = kept::Stream::new(cx, comp, kept::StreamPlan::independent(st.total), || png.description());
-    let earlier: std::collections::HashMap<u64, kept::Piece> =
-        stream.iter().flat_map(|s| s.pieces()).filter(|p| matches!(p, kept::Piece::Kept { .. })).map(|p| (p.range().start, p)).collect();
-    let pictures = pipeline::Held::new();
+    let mut pictures = pipeline::Held::new();
     let mut bytes = 0u64;
     let mut i = 0;
     while i < st.total {
-        if cycle.as_ref().is_some_and(|store| i == store.frames()) {
-            let seed = cycle.take();
-            if cx.sound()
-                && let Some(files) = seed.as_ref().and_then(png_cycle::Cycle::complete)
-            {
-                while i < st.total {
-                    for data in &files {
-                        if cx.options.stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
-                            return Err(ExportError::Cancelled);
-                        }
-                        let path = sequence_path(cx.path, f0 + i as i64);
-                        bytes += cx.timed(pipeline::Stage::Render, || cx.write_frame(&cx.place(&path, data.len() as u64), data))?;
-                        st.advance(1)?;
-                        i += 1;
-                    }
-                }
-                break;
+        // Auto may have chosen CPU in the last batch. Start one capture
+        // at the next requested frame without disturbing another cache.
+        if after_probe && cx.choice().is_some() {
+            after_probe = false;
+            if matte.is_none() && reuse.is_none() {
+                cycle = png_cycle::Cycle::new(cx, comp, st.total, i);
             }
-            // No complete seed. Leave the frames already delivered in place
-            // and resume at the first missing output without retaining bytes.
         }
-        // Auto settles after the initial batch. Never render past the seed boundary.
-        let limit = cycle.as_ref().map_or(st.total, png_cycle::Cycle::frames);
+        if let Some(seed) = cycle.take_if(|store| i == store.end())
+            && let Some(replayed) = seed.replay(cx, stream.as_ref(), st, f0)?
+        {
+            bytes += replayed;
+            break;
+        }
+        // An incomplete seed leaves prior files intact. Continue normally.
+        let limit = cycle.as_ref().map_or(st.total, png_cycle::Cycle::end);
         let end = (i + cx.choice().and_then(|_| cx.cpu_cap()).map_or(window.frames, |cap| window.frames.min(cap.max(1) as u64))).min(limit);
         let mut ks: Vec<u64> = (i..end).filter(|k| !(cx.settings.skip_existing && cx.frame_exists(&sequence_path(cx.path, f0 + *k as i64)))).collect();
         // Let the in-memory hold and period paths finish their own runs.
@@ -692,8 +695,22 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         // job into memory writes as it encodes, each file on its own budget.)
         let streamed = cx.sink.is_some() && cx.options.strict_footage;
         let runs = if streamed { ks.iter().map(|k| (None, vec![*k])).collect() } else { cx.timed(pipeline::Stage::Render, || cx.runs(comp, &ks)) };
+        // A cache hit between two equal poses can make them neighbours
+        // in runs. Keep neither encoded bytes nor pixels across a callback
+        // without a self-contained final draw. Inspect before put_file
+        // consumes the log. File-backed hits have their own validated path.
+        let carry = std::sync::atomic::AtomicBool::new(stream.is_none());
         let write_all = |run: &[u64], data: &[u8]| -> Result<u64> {
             if let Some(stream) = &stream {
+                if run.last().is_some_and(|k| k.checked_add(1) == Some(end))
+                    && let Some(&first) = run.first()
+                    && cx.kept.get().is_some_and(|kept| kept.self_contained(first))
+                {
+                    carry.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                if let Some(store) = &cycle {
+                    store.note_reads(cx, run);
+                }
                 stream.put_file(run, data);
             }
             run.iter().map(|k| cx.write_frame(&cx.place(&sequence_path(cx.path, f0 + *k as i64), data.len() as u64), data)).sum()
@@ -768,11 +785,15 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
             cx.timed(pipeline::Stage::Render, || {
                 firsts
                     .map(|(k, px)| {
-                        let mut buf = std::io::Cursor::new(Vec::new());
-                        write_pixels(&mut buf, std::sync::Arc::unwrap_or_clone(px), output)?;
-                        let data = buf.into_inner();
+                        let data = if let Some(slot) = &matte {
+                            slot.packed(&px, &cx.matte_hits)?
+                        } else {
+                            let mut buf = std::io::Cursor::new(Vec::new());
+                            write_pixels(&mut buf, &px, output)?;
+                            std::borrow::Cow::Owned(buf.into_inner())
+                        };
                         let n = write_all(run_of(*k), &data)?;
-                        keep(*k, data.into());
+                        keep(*k, data);
                         Ok(n)
                     })
                     .collect()
@@ -837,7 +858,12 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
             })
             .await
         };
-        held = kept.into_inner().or_else(|| going_on.filter(|_| runs.is_empty()));
+        held = if carry.into_inner() {
+            kept.into_inner().or_else(|| going_on.filter(|_| runs.is_empty()))
+        } else {
+            pictures = pipeline::Held::new();
+            None
+        };
         for r in written {
             bytes += r?;
         }
@@ -931,10 +957,10 @@ fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, img: Im
             {
                 // A full matte needs one coverage byte. Keep the format-specific writer and header.
                 use rayon::prelude::*;
-                let matte: Vec<u8> = img.data.par_iter().with_min_len(16 * 1024).map(|p| (p[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect();
+                let matte: Vec<u8> = img.data.par_iter().with_min_len(16 * 1024).map(sequence_matte::coverage8).collect();
                 return write_samples(file, &matte, image::ExtendedColorType::L8, output);
             }
-            write_pixels(file, cx.pixels(&img, comp, channels, w, h), output)
+            write_pixels(file, &cx.pixels(&img, comp, channels, w, h), output)
         }
     }
 }
@@ -950,7 +976,7 @@ fn pixel_channels(output: StillOutput) -> Option<Channels> {
 }
 
 /// Write one image file from its pixels ([`pixel_channels`]).
-fn write_pixels<W: std::io::Write + std::io::Seek>(file: &mut W, px: Vec<u8>, output: StillOutput) -> Result<()> {
+fn write_pixels<W: std::io::Write + std::io::Seek>(file: &mut W, px: &[u8], output: StillOutput) -> Result<()> {
     let StillOutput { format: fmt, channels, size: (w, h), quality, .. } = output;
     use image::{ExtendedColorType, ImageEncoder};
     match fmt {
@@ -962,7 +988,7 @@ fn write_pixels<W: std::io::Write + std::io::Seek>(file: &mut W, px: Vec<u8>, ou
         }
         OutputFormat::PngSequence | OutputFormat::TiffSequence | OutputFormat::TargaSequence => {
             let (data, ct) = match channels {
-                Channels::Rgba => (px, ExtendedColorType::Rgba8),
+                Channels::Rgba => return write_samples(file, px, ExtendedColorType::Rgba8, output),
                 Channels::Rgb if output.parallel => {
                     use rayon::prelude::*;
                     let rgb: Vec<[u8; 3]> = px.as_chunks::<4>().0.par_iter().with_min_len(16 * 1024).map(|p| [p[0], p[1], p[2]]).collect();

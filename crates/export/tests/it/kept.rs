@@ -635,6 +635,68 @@ fn repeat_movie_will_not_substitute_eight_bit_groups_for_main10() {
 }
 
 #[test]
+fn av1_fanout_interleaves_cached_and_fresh_groups_with_live_opus() {
+    use effectcraft_export::export_av1_fanout;
+    use effectcraft_render::passes::block_on;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (original, comp) = project(dir);
+    let changed = edited(&original, comp);
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    for mode in [RateControlMode::Bitrate, RateControlMode::Quality] {
+        let cache = DiskCache::open(dir.join(format!("{mode:?}-cache")), 1 << 28).unwrap();
+        let mut mp4 = OutputModule::for_format(OutputFormat::Av1);
+        mp4.keyframe_interval = KEYINT;
+        mp4.codec.rate_control = mode;
+        mp4.audio = AudioOutput::Off;
+        let webm = OutputModule {
+            format: OutputFormat::WebM,
+            webm_codec: WebmVideoCodec::Av1,
+            audio: AudioOutput::On,
+            audio_channels: 1,
+            ..mp4.clone()
+        };
+        // A warm rate-controlled stream is indivisible. On an edit only
+        // the quality path can mix hits and a newly encoded middle GOP.
+        let hits = if rated(&mp4) { 0 } else { FRAMES - u64::from(KEYINT) };
+        for (name, source, expected) in [("cold", &original, 0), ("warm", &original, FRAMES), ("edit", &changed, hits)] {
+            let master = dir.join(format!("{mode:?}-{name}.mp4"));
+            let follower = dir.join(format!("{mode:?}-{name}.webm"));
+            let job = Job {
+                project: source,
+                footage: &MediaPool::new(),
+                expr: None,
+                accel: None,
+                comp,
+                settings: &settings,
+                output: &mp4,
+                path: master.to_str().unwrap(),
+                sink: None,
+                nested_switches: true,
+                options: JobOptions { strict_footage: true, kept: Some(&cache), ..Default::default() },
+            };
+            let targets = [(&webm, follower.to_str().unwrap())];
+            if expected == FRAMES {
+                let result = block_on(export_av1_fanout(&job, &targets, &mut |p| p.done < p.total));
+                assert!(matches!(result, Err(ExportError::Cancelled)));
+                assert!(!master.exists() && !follower.exists());
+            }
+            let (report, mut stages) = block_on(export_av1_fanout(&job, &targets, &mut |_| true)).unwrap();
+            cache.flush();
+            assert_eq!(report.timing.reused_frames, expected, "{name} {mode:?}");
+            assert!(!report.audio && !follower.exists());
+            assert_eq!(stages.len(), 1);
+            assert!(stages.pop().unwrap().publish(None).unwrap().audio);
+            for (path, module) in [(&master, &mp4), (&follower, &webm)] {
+                let reference = run_with_policy(dir, (source, comp), module, None, Policy::Continuous).0;
+                assert!(std::fs::read(path).unwrap() == reference[0], "{path:?} diverged");
+            }
+        }
+    }
+}
+
+#[test]
 fn same_job_sequence_replay_preserves_irregular_poses_and_a_single_frame_edit() {
     // Isolate the switch and make the admission windows smaller than the
     // irregular pattern. No global process settings change in the parent.
@@ -849,67 +911,5 @@ fn repeat_sequence_reload_between_batches_revokes_held_bytes_before_publication(
     assert!(result.unwrap_err().to_string().contains("source changed while replaying"));
     for (k, bytes) in original.iter().enumerate() {
         assert_eq!(std::fs::read(sequence_path(path, k as i64)).unwrap(), *bytes);
-    }
-}
-
-#[test]
-fn av1_fanout_interleaves_cached_and_fresh_groups_with_live_opus() {
-    use effectcraft_export::export_av1_fanout;
-    use effectcraft_render::passes::block_on;
-
-    let dir = tempfile::tempdir().unwrap();
-    let dir = dir.path();
-    let (original, comp) = project(dir);
-    let changed = edited(&original, comp);
-    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
-    for mode in [RateControlMode::Bitrate, RateControlMode::Quality] {
-        let cache = DiskCache::open(dir.join(format!("{mode:?}-cache")), 1 << 28).unwrap();
-        let mut mp4 = OutputModule::for_format(OutputFormat::Av1);
-        mp4.keyframe_interval = KEYINT;
-        mp4.codec.rate_control = mode;
-        mp4.audio = AudioOutput::Off;
-        let webm = OutputModule {
-            format: OutputFormat::WebM,
-            webm_codec: WebmVideoCodec::Av1,
-            audio: AudioOutput::On,
-            audio_channels: 1,
-            ..mp4.clone()
-        };
-        // A warm rate-controlled stream is indivisible. On an edit only
-        // the quality path can mix hits and a newly encoded middle GOP.
-        let hits = if rated(&mp4) { 0 } else { FRAMES - u64::from(KEYINT) };
-        for (name, source, expected) in [("cold", &original, 0), ("warm", &original, FRAMES), ("edit", &changed, hits)] {
-            let master = dir.join(format!("{mode:?}-{name}.mp4"));
-            let follower = dir.join(format!("{mode:?}-{name}.webm"));
-            let job = Job {
-                project: source,
-                footage: &MediaPool::new(),
-                expr: None,
-                accel: None,
-                comp,
-                settings: &settings,
-                output: &mp4,
-                path: master.to_str().unwrap(),
-                sink: None,
-                nested_switches: true,
-                options: JobOptions { strict_footage: true, kept: Some(&cache), ..Default::default() },
-            };
-            let targets = [(&webm, follower.to_str().unwrap())];
-            if expected == FRAMES {
-                let result = block_on(export_av1_fanout(&job, &targets, &mut |p| p.done < p.total));
-                assert!(matches!(result, Err(ExportError::Cancelled)));
-                assert!(!master.exists() && !follower.exists());
-            }
-            let (report, mut stages) = block_on(export_av1_fanout(&job, &targets, &mut |_| true)).unwrap();
-            cache.flush();
-            assert_eq!(report.timing.reused_frames, expected, "{name} {mode:?}");
-            assert!(!report.audio && !follower.exists());
-            assert_eq!(stages.len(), 1);
-            assert!(stages.pop().unwrap().publish(None).unwrap().audio);
-            for (path, module) in [(&master, &mp4), (&follower, &webm)] {
-                let reference = run_with_policy(dir, (source, comp), module, None, Policy::Continuous).0;
-                assert!(std::fs::read(path).unwrap() == reference[0], "{path:?} diverged");
-            }
-        }
     }
 }

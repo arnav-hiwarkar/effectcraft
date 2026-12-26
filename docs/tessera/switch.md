@@ -10,7 +10,7 @@ HEVC period replay, group repeats, sequence repeats, PNG cycles and matte reuse.
 
 Not in it, on purpose:
 
-* the CPU sink (`EFFECTCRAFT_TESSERA_SINK`), because card holds stand aside when it is on
+* the CPU sink (`EFFECTCRAFT_TESSERA_SINK`), which can run alongside card holds but still needs paired measurements
 * parallel image sequences, which lost on 16-bit PNG and have no wide measurement
 * splice replay, even groups, encoder priors, saliency, AV1 holds and PNG levels, which change the file
 * GPU switches and the memory and process budgets, which need their own trials
@@ -26,9 +26,10 @@ The app attaches a GPU, layer caches and, by default, a disk cache to every expo
 |Tiles, card holds|Yes, on the same terms.|
 |Sequence repeats|Yes, for strict CPU image sequences with a disk cache. Each hit needs a file already stored in an earlier batch of this job.|
 |Group repeats|Yes, and only there: they need the disk cache. With a settled CPU renderer or a single GPU encoding lane.|
-|Affine holds, period and splice replay|No. They need a job with no GPU and no disk cache.|
-|Matte reuse|Yes. Every picture is still drawn and compared, and each file is stored in the disk cache as before.|
-|PNG cycles|No. They need a job with no disk cache: a replayed file has no record there, so the next export would be slower.|
+|Affine holds|Yes for movies settled on the CPU. The held picture carries its file record across batches.|
+|HEVC period and splice replay|Eligible generated artwork on a settled CPU when the disk cache has no reusable part of the movie.|
+|PNG cycles|Yes for proven loops of generated solids on the CPU when the disk cache supplies no frames. The first full period can start after Auto chooses the CPU.|
+|Matte reuse|Yes for native PNG and EXR alpha-only files. Each newly rendered frame keeps its own source record.|
 |Effect plan, AAC worker|Neither condition stops them.|
 
 So for most of these features a gain measured in a headless run without a GPU or a disk cache says
@@ -84,6 +85,26 @@ distinct header once and the reader loads each file on its first use. The
 set shares a 64 MiB limit and respects smaller job budgets. Each batch
 rechecks the original source snapshots of the files it uses. If the set
 does not fit, ordinary cache reads resume. Destination files stay independent.
+
+## Image sequence controls
+
+Use `EFFECTCRAFT_PNG_CYCLE=1` to isolate PNG8 cycles. The proof checks every requested
+frame, including a partial final repetition. A missing or incomplete source record on a
+cached job cancels replay. The encoder description reports planned and written repeats
+separately from files reused from an earlier export.
+
+Use `EFFECTCRAFT_SEQUENCE_MATTE_REUSE=1` to isolate alpha-only compression reuse. PNG8
+compares every final gray sample, including partial CPU draws. PNG16 and EXR compare
+the rendered float coverage bits. Workers can encode independently while the first
+file is still being prepared. The encoder description counts actual matches. These
+jobs still render the source and write each requested file.
+
+The `sequence_probe` example accepts a new output directory, output mode, scene and
+optional `4k` size. Compare `rgb cards` with `rgb pulse` for a 31-frame loop and a
+changed last frame. Compare `matte covered`, `matte footage` and `matte title` for
+moving color over an opaque solid, a decoded generated PNG and text. Each uses the
+CPU compositor and a fresh disk cache. The reported export time excludes setup and
+the final cache flush. Check whole-process time as well as file identity.
 
 ## To compare
 

@@ -11,10 +11,17 @@ For a future paired run, build both executables together and give each a fresh o
 ```sh
 set -eu
 cargo build --release -p effectcraft-cli --features mimalloc-export --bins
-target/release/effectcraft-cli render --demo --out system.mp4 --peak-rss --json > system.json
+EFFECTCRAFT_STAGE_CREDITS=1 target/release/effectcraft-cli render --demo --out system.mp4 --peak-rss --json > system.json
 peak=$(jq -er '.memory | select(.allocator == "system" and .status == "baseline") | .peak_kib' system.json)
 EFFECTCRAFT_SYSTEM_PEAK_KIB="$peak" target/release/effectcraft-export-mi render --demo --out candidate.mp4 --json > candidate.json
 ```
+
+The system run above enables the same automatic [stage credits](proc-credits.md)
+as the guarded binary. To isolate the cost of the governor, also time an
+ordinary system run with automatic stage credits off. The guarded binary
+always applies the sampled RSS ceiling. Compare the actual batch widths,
+renderer, encoder and reuse decisions before attributing a change to the
+allocator.
 
 The baseline is supplied by the operator. The binary cannot verify that it came from the same job. Match the build, machine, worker count, project and source revisions, settings, cache state, destination conditions and backend. Use separate empty cache directories for cold trials. Pair repeat exports separately. An inflated or stale baseline invalidates the comparison.
 
@@ -22,6 +29,8 @@ The baseline is supplied by the operator. The binary cannot verify that it came 
 
 - The receipt appears as `memory` in JSON or a `memory:` line on stderr. It reports Linux process `VmHWM` in KiB from startup through queue drain and cache flush. External encoder processes, device memory and work after this point are outside the metric.
 - The candidate computes `limit_kib = system_peak_kib + floor(system_peak_kib / 5)`. Equality is allowed. The frame window uses the smaller of the normal byte budget and the remaining headroom against the recorded peak. The effective estimate is `batch_budget_bytes`, null if no frame window was requested. A one-frame floor remains. Already released pages can make admission conservative.
+- Each guard sample also caps new shared credit grants by the remaining peak headroom. Before the first sample, on telemetry loss or at the peak limit, no positive grant fits. Charged buffers may already be resident, so a later sample can count them again. This can inhibit extra work without interrupting an admitted batch.
+- Both receipts include `memory.credits`. Compare simultaneous `peak_bytes`, individual `stage_peak_bytes`, `denied`, `busy` and `fallbacks`. Individual peaks may occur at different times. Check that `live_bytes`, `unfunded` and `fallback_bytes` return to zero at drain. Explicit users may hold credits even with automatic admission disabled.
 - The process checks before startup of the render, while waiting, on batch progress, inside the publication and rollback path, and at drain. Losing the reading or exceeding the limit is sticky. A refusal returns a failure status with `unavailable` or `exceeded`. An unrelated export error can still have `within_limit`. Require a successful exit and a complete output.
 - This is cooperative. A single allocation can overshoot, and an OS kill can preempt reporting. Publication checks use the existing cleanup and replacement journal. A violation first detected after the journal closes fails the run and may leave a completed output. Keep experimental outputs separate. There is no automatic retry or mid-process allocator switch.
 

@@ -437,6 +437,23 @@ mod tests {
     }
 
     #[test]
+    fn held_bytes_cannot_outlive_a_missing_or_external_read_record() {
+        with_stream(|stream, source| {
+            let kept = stream.kept;
+            assert!(!kept.self_contained(0));
+            kept.note(0, ReadFiles::default());
+            assert!(kept.self_contained(0));
+            let file = ReadFile::new(source, FileStamp::native(source).unwrap());
+            kept.note(0, [file].into_iter().collect());
+            assert!(!kept.self_contained(0));
+            let mut unknown = ReadFiles::default();
+            unknown.mark_unkeyed();
+            kept.note(0, unknown);
+            assert!(!kept.self_contained(0));
+        });
+    }
+
+    #[test]
     fn a_first_export_can_revisit_a_file_but_cannot_adopt_another_exports_sources() {
         with_stream(|original, source| {
             let cache = original.kept.cache;
@@ -528,9 +545,9 @@ mod tests {
                     ..*original.cx.job
                 };
                 let plan = StreamPlan::closed(output.codec.rate_control, 3, 5);
-                let retry = |enabled, seed| {
+                let retry = |enabled: bool, seed| {
                     let mut cx = Cx::new(&job);
-                    cx.av1_hold_requested = enabled;
+                    cx.av1_displays = enabled.then(Default::default);
                     let stream = Stream::new(&cx, cx.comp().unwrap(), plan, || "same sequence header".into()).unwrap();
                     if seed {
                         capture(&stream, Some(ReadFiles::default()));

@@ -375,7 +375,12 @@ fn image_sequence_capped_windows_preserve_files_across_resume_and_a_short_tail()
             && progress.windows(2).any(|pair| pair[1] - pair[0] >= 3)
         {
             let deep_png = output.format == OutputFormat::PngSequence && output.still_bit_depth == StillBitDepth::Bpc16;
-            assert_eq!(report.timing.encoder.contains("overlapping compression"), cap == 1 && !deep_png);
+            if output.format == OutputFormat::TargaSequence {
+                assert_eq!(report.timing.encoder.contains("overlapping Targa packing"), cap == 1);
+                assert!(!report.timing.encoder.contains("overlapping compression"));
+            } else {
+                assert_eq!(report.timing.encoder.contains("overlapping compression"), cap == 1 && !deep_png);
+            }
         }
         files
     };
