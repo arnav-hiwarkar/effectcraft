@@ -123,6 +123,38 @@ fn stop_and_late_files_preserve_committed_outputs_and_drop_private_stages() {
 }
 
 #[test]
+fn staged_webm_and_pcm_reject_an_edited_slot_at_the_same_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let tone = dir.path().join("tone.wav");
+    write_tone(&tone, 1.2);
+    let (project, id) = project(Some(&tone));
+    let pool = MediaPool::new();
+    let settings = RenderSettings::default();
+    for format in [OutputFormat::Av1, OutputFormat::Wav] {
+        let master = OutputModule::for_format(format);
+        let mut output = if format == OutputFormat::Av1 { webm(&master) } else { OutputModule::for_format(OutputFormat::Aiff) };
+        output.audio_channels = 1;
+        let path = dir.path().join(format!("leader.{}", format.extension()));
+        let [good, edited] = ["good", "edited"].map(|name| dir.path().join(format!("{name}.{}", output.format.extension())));
+        let leader = job((&project, id), &pool, &settings, &master, &path);
+        let targets = [(&output, good.to_str().unwrap()), (&output, edited.to_str().unwrap())];
+        let (_, stages) = if format == OutputFormat::Av1 {
+            block_on(export_av1_fanout(&leader, &targets, &mut |_| true))
+        } else {
+            block_on(effectcraft_export::export_pcm_fanout(&leader, &targets, &mut |_| true))
+        }
+        .unwrap();
+        let mut pending = stages.into_iter();
+        pending.next().unwrap().publish_for(&job((&project, id), &pool, &settings, &output, &good)).unwrap();
+        let stereo = OutputModule { audio_channels: 2, ..output.clone() };
+        assert!(pending.next().unwrap().publish_for(&job((&project, id), &pool, &settings, &stereo, &edited)).is_err());
+        assert!(good.exists() && !edited.exists());
+    }
+    // One input and two successfully published pairs, no private stages.
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 5);
+}
+
+#[test]
 fn ladder_shares_nonadjacent_resizes_under_pressure_but_keeps_filters_and_rates_separate() {
     use effectcraft_export::export_av1_ladder;
     use effectcraft_export::render_queue::{Resize, ResizeQuality};
