@@ -229,8 +229,9 @@ impl EffectHost for FxHost<'_, '_, '_> {
         }
         let n = effects.min(self.index);
         let t = self.layer.comp_time(Tick::from_seconds_f64(layer_time));
-        let sub = self.r.nested();
-        sub.layer_input(&self.ctx.at(t), self.layer, n).map(|b| (*b).clone())
+        let ctx = self.ctx.at(t);
+        let sub = Renderer { compact: self.r.compact_for(&ctx, self.layer), ..self.r.nested() };
+        sub.layer_input(&ctx, self.layer, n).map(|b| (*b).clone())
     }
 
     fn aux(&self) -> Option<Arc<effectcraft_raster::AuxChannels>> {

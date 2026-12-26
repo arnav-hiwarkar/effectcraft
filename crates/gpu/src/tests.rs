@@ -614,6 +614,47 @@ fn masks_mattes_and_preserve_transparency() {
 }
 
 #[test]
+fn intermediate_matte_size_changes_work_but_keeps_the_same_screen_pixels() {
+    let Some(g) = gpu() else { return };
+    // Both mattes are uniform over the entire small body. The large one
+    // forces full isolation after the body has already passed admission.
+    let draw = |size, position| {
+        let mut s = Scene::new(BitDepth::Bpc32);
+        let bg = s.solid([0.12, 0.21, 0.34], 97, 61);
+        s.push(bg);
+        let (w, h) = size;
+        let mut m = s.solid([0.23, 0.57, 0.91], w, h);
+        m.switches.video = false;
+        set(&mut m, "transform/position", position);
+        set(&mut m, "transform/opacity", Value::Scalar(61.0));
+        let mut body = s.footage(8, 6);
+        body.track_matte = Some(TrackMatte { layer: s.push(m), kind: MatteKind::LumaInverted });
+        body.blend_mode = BlendMode::Screen;
+        set(&mut body, "transform/position", v3(39.0, 24.0));
+        set(&mut body, "transform/opacity", Value::Scalar(73.0));
+        s.push(body);
+        let mut top = s.solid([0.42, 0.61, 0.79], 4, 4);
+        set(&mut top, "transform/position", v3(80.0, 20.0));
+        s.push(top);
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+        r.accel = Some(g);
+        let before = crate::ops::MATTE_PIXELS.with(std::cell::Cell::get);
+        let result = g.render(&r, s.cid, Tick::ZERO).unwrap();
+        let pixels = crate::ops::MATTE_PIXELS.with(std::cell::Cell::get) - before;
+        let cpu = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Cpu, ..opts() }).comp_frame_cpu(s.cid, Tick::ZERO);
+        check("intermediate matte", Some(diff(&cpu, &result, tolerance(BitDepth::Bpc32))), 0.0);
+        (result, pixels)
+    };
+    let (local, small) = draw((12, 10), v3(40.0, 24.0));
+    let (dense, large) = draw((97, 61), v3(48.5, 30.5));
+    assert!(small > 0 && small < large);
+    assert_eq!(local.data.len(), dense.data.len());
+    for (i, (a, b)) in local.data.iter().zip(&dense.data).enumerate() {
+        assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "pixel {i}");
+    }
+}
+
+#[test]
 fn motion_blur_accumulates_like_the_cpu() {
     for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
         let mut s = Scene::new(depth);

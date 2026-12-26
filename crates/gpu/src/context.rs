@@ -2246,6 +2246,9 @@ pub(crate) struct Enc<'g> {
     /// Last source-resolution Z texture used in this render. The weak key identifies its
     /// decoded frame without keeping the host's channels alive.
     pub(crate) depth_source: Option<(Weak<AuxChannels>, GpuImage)>,
+    /// Last decoded byte picture expanded by this encoder. Never publish
+    /// a texture a different encoder could read before we submit its writes.
+    pub(crate) byte_source: Option<(Weak<effectcraft_render::disk_cache::Frame8>, GpuImage)>,
     /// A candidate for reuse only after the queue accepted its writes.
     pub(crate) damage: Option<Arc<crate::damage::Frame>>,
     pub(crate) atlas: Option<Arc<crate::classic3d::Atlas>>,
@@ -2293,19 +2296,7 @@ impl<'g> Enc<'g> {
 
     pub fn new(g: &'g GpuContext) -> Enc<'g> {
         let owner = g.pool.lock().map(|mut p| p.register()).unwrap_or(0);
-        Enc {
-            g,
-            depth_source: None,
-            damage: None,
-            atlas: None,
-            enc: None,
-            last_submit: None,
-            pending: 0,
-            missing: false,
-            resident_only: false,
-            owner,
-            lent: false,
-        }
+        Self::with_owner(g, owner, false)
     }
 
     /// An `Enc` for self-contained work (an effect chain): once it is dropped, its working
@@ -2317,9 +2308,14 @@ impl<'g> Enc<'g> {
     /// effect's intermediates stayed allocated until the frame ended.
     pub(crate) fn lent(g: &'g GpuContext) -> Enc<'g> {
         let owner = g.pool.lock().map(|mut p| p.lend()).unwrap_or(0);
+        Self::with_owner(g, owner, true)
+    }
+
+    fn with_owner(g: &'g GpuContext, owner: u64, lent: bool) -> Enc<'g> {
         Enc {
             g,
             depth_source: None,
+            byte_source: None,
             damage: None,
             atlas: None,
             enc: None,
@@ -2328,7 +2324,7 @@ impl<'g> Enc<'g> {
             missing: false,
             resident_only: false,
             owner,
-            lent: true,
+            lent,
         }
     }
 
@@ -2600,8 +2596,9 @@ impl<'g> Enc<'g> {
             let _ = self.g.memcap.should_wait(allocated, 0);
             return;
         }
-        // Release the reusable Z texture so the next submission can reclaim it too.
+        // Release reusable source textures so the next submission can reclaim them too.
         self.depth_source = None;
+        self.byte_source = None;
         let closing = self.enc.as_ref().map(|(_, id)| *id);
         let kept = self.g.kept_bytes(self.owner, closing);
         if !self.g.memcap.should_wait(allocated, kept) {
