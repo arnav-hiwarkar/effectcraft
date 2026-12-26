@@ -661,7 +661,9 @@ impl<'a> Renderer<'a> {
         }
         // Like the whole shutter below, average all samples before applying opacity,
         // blend mode and the caller's eventual quantisation.
-        let sum = WarpOpts { sampling: pl.sampling, ..Default::default() };
+        // Landing keeps the unclipped source origin. Samples outside the
+        // repair still count in the shutter denominator.
+        let sum = WarpOpts { sampling: pl.sampling, clip: opts.clip, ..Default::default() };
         if !mode.is_stencil()
             && let Some((acc, x, y)) = source.isolated((target.width, target.height), &pl.matrices, &sum)
         {
@@ -748,7 +750,19 @@ impl<'a> Renderer<'a> {
             let canvas = canvas.image();
             let size = (canvas.width, canvas.height);
             // Zero times a nonfinite alpha can change even untouched pixels.
-            let finite = !layer.preserve_transparency || canvas.data.par_iter().all(|p| p[3].is_finite());
+            // Only the requested output can reach a partial frame. Keep
+            // checking all of it, including pixels outside the source.
+            let finite = !layer.preserve_transparency
+                || match self.clip {
+                    None => canvas.data.par_iter().all(|p| p[3].is_finite()),
+                    Some(clip) => {
+                        let r = clip.clamp_to(size.0, size.1);
+                        (r.y0..r.y1).into_par_iter().all(|y| {
+                            let start = y as usize * size.0 as usize;
+                            canvas.data[start + r.x0 as usize..start + r.x1 as usize].iter().all(|p| p[3].is_finite())
+                        })
+                    }
+                };
             // (a stencil's transparent pixels act on the canvas too)
             if finite
                 && !layer.blend_mode.is_stencil()
@@ -965,7 +979,7 @@ impl<'a> Renderer<'a> {
     fn isolated_crop(&self, size: (u32, u32), pl: &Placement, buf: &Buf, opacity: f32) -> Option<(Image, u32, u32)> {
         if pl.matrices.len() != 1 {
             // A shutter's weighted sum is blended after it, once.
-            let sum = WarpOpts { sampling: pl.sampling, ..Default::default() };
+            let sum = WarpOpts { sampling: pl.sampling, clip: self.clip.map(|c| c.to_rect()), ..Default::default() };
             let (acc, x, y) = WarpSource::new(&buf.img).isolated(size, &pl.matrices, &sum)?;
             let mut img = Image::new(acc.width, acc.height);
             img.blend_from(&acc, BlendMode::Normal, opacity, 0);
@@ -1011,7 +1025,7 @@ impl<'a> Renderer<'a> {
         (iso, x, y)
     }
 
-    /// [`Self::composite_iso`] on the crop; with Preserve Transparency the canvas alpha is finite.
+    /// [`Self::composite_iso`] on the crop; with Preserve Transparency the requested alpha is finite.
     fn blend_matted_crop(&self, ctx: &EvalCtx, layer: &Layer, matte: Option<(&Layer, MatteKind)>, crop: (Image, u32, u32), canvas: &mut Image, opacity: f32) {
         let (mut iso, x, y) = match matte {
             Some(matte) => self.matte_crop(ctx, matte, crop, (canvas.width, canvas.height)),

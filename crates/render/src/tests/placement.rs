@@ -330,6 +330,40 @@ fn a_blurred_layer_leaves_only_where_it_lands_to_requantise() {
 }
 
 #[test]
+fn a_shutter_clipped_to_damage_keeps_the_full_weight_and_canvas_origin() {
+    let (mut p, cid, mut comp) = setup();
+    comp.enable_motion_blur = true;
+    let mut layer = solid(&mut p, &comp, [0.8, 0.5, 0.2], 9, 11);
+    layer.switches.motion_blur = true;
+    // Only the middle of the shutter intersects the requested columns.
+    layer.props.prop_mut("transform/position").unwrap().keys = vec![
+        Keyframe::new(Tick::ZERO, Value::Vec3([-500.0, 50.0, 0.0])),
+        Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([700.0, 50.0, 0.0])),
+    ];
+    let mut r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let ctx = EvalCtx::new(&p, cid, &comp, Tick::from_seconds_f64(0.5));
+    let bg = crate::Image::filled(200, 100, [0.1, 0.2, 0.3, 0.5]);
+    let c = crate::color::PxRect { x0: 97, y0: 47, x1: 102, y1: 52 };
+    for (mode, preserve) in [(BlendMode::Normal, false), (BlendMode::Screen, true)] {
+        layer.blend_mode = mode;
+        layer.preserve_transparency = preserve;
+        let (mut full, mut part) = (bg.clone(), bg.clone());
+        r.clip = None;
+        r.draw_layer(&ctx, &layer, &mut full, false);
+        r.clip = Some(c);
+        r.draw_layer(&ctx, &layer, &mut part, false);
+        assert_ne!(part, bg);
+        assert_ne!(part, full);
+        for (i, px) in part.data.iter().enumerate() {
+            let (x, y) = (i as u32 % 200, i as u32 / 200);
+            let inside = (c.x0..c.x1).contains(&x) && (c.y0..c.y1).contains(&y);
+            let want = if inside { full.data[i] } else { bg.data[i] };
+            assert_eq!(px.map(f32::to_bits), want.map(f32::to_bits), "{mode:?} at {x},{y}");
+        }
+    }
+}
+
+#[test]
 fn a_small_matted_or_preserving_layer_matches_the_whole_canvas_bit_for_bit() {
     let (mut p, cid, comp) = setup();
     let end = Tick::from_seconds_f64(1.0);
