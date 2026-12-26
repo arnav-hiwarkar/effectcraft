@@ -849,6 +849,15 @@ fn render_refuses_two_items_on_one_file() {
         "--save-as",
         p,
     ]);
+    // An explicit export should ignore both conflicting items and leave the saved
+    // queue intact for the next invocation.
+    let single = root.join("single.gif");
+    let (code, v) = run_json(&["render", "--project", p, "--comp", "T", "--out", single.to_str().unwrap(), "--end", "0.1"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(single.is_file());
+    assert_eq!(v["rendered"].as_array().unwrap().len(), 1);
+    assert_eq!(std::fs::read(&out).unwrap(), b"EARLIER");
+
     let (code, v) = run_json(&["render", "--queue", "--project", p]);
     assert_eq!(code, 1, "{v}");
     let error = v["error"].as_str().unwrap();
