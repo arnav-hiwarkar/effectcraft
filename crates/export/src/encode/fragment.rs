@@ -1,6 +1,7 @@
 //! Progressive MP4/MOV remains the default. Fragmentation changes the
 //! container only, after encoder selection, cache replay and track edits.
-use std::io::{self, Seek, Write};
+use std::io::{self, Read, Seek, Write};
+use std::sync::Mutex;
 
 use craft_media::isobmff::{Error, FragmentedWriter, Mp4Writer, Result, TrackConfig, WriteSample, WriterOptions};
 
@@ -19,6 +20,76 @@ pub trait FragmentStream: Send + Sync {
     /// arrived. The count is cumulative in decode order. A continuation
     /// fragment can require earlier pictures for independent decoding.
     fn checkpoint(&self, samples: u64) -> io::Result<()>;
+
+    /// All samples have been muxed. Publication and final source checks
+    /// can still fail. Only the export result authorizes final delivery.
+    fn finish(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A single retry of a failed stream. Regenerate the movie into a fresh
+/// stage, verifying the acknowledged prefix before sending any new bytes.
+/// The receiver must have discarded its unacknowledged tail. The reader
+/// must start at byte zero and cover exactly those same acknowledged bytes.
+/// Create a new adapter per attempt, even after failure.
+pub struct ResumingStream<'a, R> {
+    prefix: Mutex<Option<io::Take<R>>>,
+    samples: u64,
+    suffix: &'a dyn FragmentStream,
+}
+
+impl<'a, R: Read + Send> ResumingStream<'a, R> {
+    /// Supply the byte length and cumulative sample count recorded together
+    /// by a successful checkpoint. A zero count denotes the init segment.
+    pub fn new(reader: R, bytes: u64, samples: u64, suffix: &'a dyn FragmentStream) -> Self {
+        Self { prefix: Mutex::new(Some(reader.take(bytes))), samples, suffix }
+    }
+
+    fn prefix(&self) -> io::Result<std::sync::MutexGuard<'_, Option<io::Take<R>>>> {
+        self.prefix.lock().map_err(|_| io::Error::other("MP4 prefix verification interrupted"))
+    }
+}
+
+impl<R: Read + Send> FragmentStream for ResumingStream<'_, R> {
+    fn bytes(&self, data: &[u8]) -> io::Result<()> {
+        let mut state = self.prefix()?;
+        let Some(prior) = state.as_mut() else {
+            drop(state);
+            return self.suffix.bytes(data);
+        };
+        let mut scratch = [0; 8192];
+        for chunk in data.chunks(scratch.len()) {
+            let expected = &mut scratch[..chunk.len()];
+            prior.read_exact(expected)?;
+            if expected != chunk {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "MP4 stream changed before resume checkpoint"));
+            }
+        }
+        Ok(())
+    }
+
+    fn checkpoint(&self, samples: u64) -> io::Result<()> {
+        let mut state = self.prefix()?;
+        let Some(prior) = state.as_ref() else {
+            drop(state);
+            return self.suffix.checkpoint(samples);
+        };
+        if samples > self.samples || (samples == self.samples) != (prior.limit() == 0) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "MP4 resume byte and sample boundaries disagree"));
+        }
+        if samples == self.samples {
+            *state = None;
+        }
+        Ok(())
+    }
+
+    fn finish(&self) -> io::Result<()> {
+        if self.prefix()?.is_some() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "MP4 ended before resume checkpoint"));
+        }
+        self.suffix.finish()
+    }
 }
 
 /// Enable forward-only MP4 muxing. Leave `stream` unset for file output
@@ -185,7 +256,11 @@ impl<'a, W: Write + Seek> Mux<'a, W> {
                 if f.pending != 0 {
                     f.flush()?;
                 }
-                Ok(f.writer.finish()?.out)
+                let out = f.writer.finish()?.out;
+                if let Some(stream) = f.stream {
+                    stream.finish()?;
+                }
+                Ok(out)
             }
         }
     }
