@@ -1,0 +1,28 @@
+name: Quality BD harness
+on:
+  push:
+    branches: [10wh/astra20b-quality-bd-harness]
+permissions:
+  contents: read
+jobs:
+  scores:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - working-directory: helpers/software
+        run: |
+          rustfmt --edition 2024 --check src/bin/software-bd/main.rs
+          cargo test --bin software-bd
+          cargo clippy --bin software-bd --tests
+          cargo build --bin software-bd
+      - name: Compare with system tools
+        run: |
+          docker run --rm -v "$PWD/helpers/software:/work:ro" -w /work archlinux:base bash -ec '
+            pacman -Syu --noconfirm --needed ffmpeg libjxl python > /tmp/install.log || { tail -40 /tmp/install.log; exit 1; }
+            pacman -Q ffmpeg vmaf libjxl
+            command -v ssimulacra2
+            ffmpeg -hide_banner -filters | grep libvmaf
+            if test -f tests/quality_reference.py; then python tests/quality_reference.py; fi
+          '
