@@ -27,6 +27,7 @@ pub use raster::Target;
 pub use scene::{EnvInfo, Light, Material, Scene, ShadowMap, TexInfo, Vertex};
 
 use super::compose::camera_for;
+use crate::color::Region;
 use crate::{EvalCtx, Image, Renderer};
 
 /// Whether a comp draws its 3D layers with the Advanced 3D renderer: its own setting, or for a
@@ -215,11 +216,6 @@ fn render_window(p: &Prepared) -> Option<Resolved> {
 /// rendered at sub-samples spread over the comp's shutter (angle and phase) and averaged; the
 /// depth is the nearest over the samples. The whole run goes to the accelerator when it
 /// implements [`crate::Accelerator::render_3d`].
-pub(crate) fn render_layers(r: &Renderer, ctx: &EvalCtx, layers: &[&Layer], out: (u32, u32)) -> Option<(Image, Vec<f32>)> {
-    let frame = layer_window(r, ctx, layers, out)?.expand(out);
-    Some((frame.image, frame.depth))
-}
-
 fn layer_window(r: &Renderer, ctx: &EvalCtx, layers: &[&Layer], out: (u32, u32)) -> Option<Resolved> {
     let p = Prepared::new(r, ctx, layers, out);
     if let Some(a) = r.active_accel()
@@ -353,23 +349,18 @@ fn needs_2d_composite(ctx: &EvalCtx, l: &Layer) -> bool {
 /// depth-buffered scene: they are rendered on their own (lit by the same lights, through the
 /// same camera), hidden where the rest of the run is nearer, then composited through the 2D
 /// path (matte, Preserve Transparency, blend mode) from the farthest to the nearest.
-pub(crate) fn draw_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], canvas: &mut Image) {
+pub(crate) fn draw_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], canvas: &mut Image, blank: bool) -> Region {
     let out = (canvas.width, canvas.height);
     let (special, plain): (Vec<&Layer>, Vec<&Layer>) = run.iter().copied().partition(|l| needs_2d_composite(ctx, l));
-    let main = render_layers(r, ctx, &plain, out);
-    if let Some((img, _)) = &main {
-        canvas.data.par_iter_mut().zip(img.data.par_iter()).for_each(|(d, s)| {
-            let k = 1.0 - s[3];
-            *d = [s[0] + d[0] * k, s[1] + d[1] * k, s[2] + d[2] * k, s[3] + d[3] * k];
-        });
-    }
+    let main = layer_window(r, ctx, &plain, out);
+    let mut changed = main.as_ref().map_or(Region::Empty, |m| m.over(canvas, blank));
     if special.is_empty() {
-        return;
+        return changed;
     }
     for l in far_to_near(r, ctx, special) {
         let Some(mut iso) = layer_window(r, ctx, &[l], out) else { continue };
-        if let Some((m, md)) = &main {
-            iso.occlude(m, md);
+        if let Some(main) = &main {
+            iso.occlude(main);
         }
         // An inactive 3D provider is an empty window, distinct from a 2D
         // provider that still needs placement. Inversion keeps its exterior.
@@ -377,8 +368,14 @@ pub(crate) fn draw_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], canvas: &mut
             let mask = if active { layer_window(r, ctx, &[&solo], out) } else { None };
             mask.unwrap_or_else(|| Resolved::clear((0, 0))).landing()
         });
-        r.composite_projected(ctx, l, iso.landing(), canvas, matte3d);
+        let layer = r.composite_projected(ctx, l, iso.landing(), canvas, matte3d);
+        changed = match (changed, layer) {
+            (Region::Full, _) | (_, Region::Full) => Region::Full,
+            (Region::Empty, other) | (other, Region::Empty) => other,
+            (Region::Rect(a), Region::Rect(b)) => Region::Rect(crate::layers::join_rect(a, b)),
+        };
     }
+    changed
 }
 
 #[cfg(test)]

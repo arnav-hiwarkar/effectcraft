@@ -31,6 +31,7 @@ use rayon::prelude::*;
 
 use super::camera::{CameraState, NEAR, active_camera, layer_camera};
 use super::light::{LightState, Material, lights_at, shade};
+use crate::color::Region;
 use crate::{EvalCtx, Renderer};
 
 /// One position of a plane (several with motion blur).
@@ -527,31 +528,30 @@ fn scene_lights(ctx: &EvalCtx) -> Vec<LightState> {
 }
 
 /// Draw a run of consecutive 3D layers (bottom-to-top order) into `canvas`.
-pub(crate) fn draw_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], canvas: &mut Image) {
+pub(crate) fn draw_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], canvas: &mut Image, blank: bool) -> Region {
     // Environment background layers: an infinitely distant sky behind the rest of the run.
     if run.iter().any(|l| l.environment_background) {
         for l in run.iter().filter(|l| l.environment_background) {
             draw_sky(r, ctx, l, canvas);
         }
         let rest: Vec<&Layer> = run.iter().copied().filter(|l| !l.environment_background).collect();
-        draw_run(r, ctx, &rest, canvas);
-        return;
+        draw_run(r, ctx, &rest, canvas, false);
+        return Region::Full;
     }
     // 3D adjustment layers act on everything below them in the stack (like 2D ones): split.
     if let Some(k) = run.iter().position(|l| l.switches.adjustment) {
-        draw_run(r, ctx, &run[..k], canvas);
+        draw_run(r, ctx, &run[..k], canvas, blank);
         r.draw_layer(ctx, run[k], canvas, false);
-        draw_run(r, ctx, &run[k + 1..], canvas);
-        return;
+        draw_run(r, ctx, &run[k + 1..], canvas, false);
+        return Region::Full;
     }
     if run.is_empty() {
-        return;
+        return Region::Empty;
     }
     // Advanced 3D comps: meshes, physically based lights, shadow maps (a collapsed precomp's
     // layers use the renderer of the comp they collapse into).
     if super::adv::active(r, ctx) {
-        super::adv::draw_run(r, ctx, run, canvas);
-        return;
+        return super::adv::draw_run(r, ctx, run, canvas, blank);
     }
     let out = (canvas.width, canvas.height);
     let g = gather(r, ctx, run, out);
@@ -560,6 +560,7 @@ pub(crate) fn draw_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], canvas: &mut
     for l in run.iter().filter(|l| r.quality(l) == effectcraft_project::Quality::Wireframe) {
         r.draw_layer(ctx, l, canvas, false);
     }
+    Region::Full
 }
 
 /// The prepared planes of a run: drawn items (stack order), shadow casters outside the run, and

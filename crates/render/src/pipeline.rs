@@ -1326,9 +1326,12 @@ impl<'a> Renderer<'a> {
                 while j < visible.len() && visible[j].is_3d() {
                     j += 1;
                 }
-                three_d::compose::draw_run(self, ctx, &visible[i..j], canvas.image());
+                let changed = three_d::compose::draw_run(self, ctx, &visible[i..j], canvas.image(), blank);
                 i = j;
-                self.pipe.quantize(canvas.image());
+                // Advanced 3D can retain a compact camera window. A 3D run
+                // does not obey the 2D clip, so quantize its whole footprint.
+                let region = if !blank && self.clip.is_some() { Region::Full } else { changed };
+                self.pipe.quantize_region(canvas.image(), region, None);
                 blank = false;
             } else {
                 let changed = match self.collapsed(ctx, visible[i]) {
@@ -2451,7 +2454,7 @@ impl<'a> Renderer<'a> {
         solo.blend_mode = effectcraft_color::BlendMode::Normal;
         solo.preserve_transparency = false;
         solo.switches.video = true;
-        three_d::compose::draw_run(self, ctx, &[&solo], &mut canvas);
+        three_d::compose::draw_run(self, ctx, &[&solo], &mut canvas, true);
         Buf { img: canvas, offset: [0.0; 2], scale: s }
     }
 

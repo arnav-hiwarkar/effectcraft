@@ -576,7 +576,7 @@ impl<'a> Renderer<'a> {
 
     /// Draw a run of consecutive 3D layers into `canvas` (CPU).
     pub fn draw_3d_run(&self, ctx: &EvalCtx<'a>, run: &[&Layer], canvas: &mut Image) {
-        three_d::compose::draw_run(self, ctx, run, canvas);
+        three_d::compose::draw_run(self, ctx, run, canvas, false);
     }
 
     /// A run of consecutive 3D layers prepared for an accelerator (planes, lights, shadow

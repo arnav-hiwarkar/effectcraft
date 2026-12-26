@@ -3,6 +3,7 @@
 //! infinite depth. Keep that exterior implicit through the shutter sum.
 
 use super::{Image, Scene, Target, raster, resolve};
+use crate::color::{PxRect, Region};
 use rayon::prelude::*;
 
 pub(super) struct Resolved {
@@ -46,16 +47,59 @@ impl Resolved {
         (self.image, self.x, self.y)
     }
 
-    /// The main scene remains in canvas coordinates. Outside this window
-    /// the special layer has infinite depth and cannot be occluded.
-    pub fn occlude(&mut self, main: &Image, main_depth: &[f32]) {
-        let (left, top, stride) = (self.x as usize, self.y as usize, main.width as usize);
-        let width = self.image.width.max(1) as usize;
-        self.image.rows_mut().zip(self.depth.par_chunks(width)).for_each(|((j, row), depth)| {
-            let start = (top + j) * stride + left;
-            for (i, (p, z)) in row.iter_mut().zip(depth).enumerate() {
-                if main_depth[start + i] < *z - 0.01 * z.abs().max(1.0) {
-                    let k = 1.0 - main.data[start + i][3].clamp(0.0, 1.0);
+    fn rect(&self) -> PxRect {
+        PxRect { x0: self.x, y0: self.y, x1: self.x + self.image.width, y1: self.y + self.image.height }
+    }
+
+    /// On a fresh canvas the transparent exterior stays +0. On a previous
+    /// backdrop it still participates in source-over (including signed zero
+    /// and nonfinite values). Synthesize that source without padding depth.
+    pub fn over(&self, canvas: &mut Image, blank: bool) -> Region {
+        let r = self.rect();
+        let (top, bottom) = if blank { (r.y0, r.y1) } else { (0, canvas.height) };
+        let over = |d: &mut [f32; 4], s: [f32; 4]| {
+            let k = 1.0 - s[3];
+            *d = [s[0] + d[0] * k, s[1] + d[1] * k, s[2] + d[2] * k, s[3] + d[3] * k];
+        };
+        canvas.rows_mut().skip(top as usize).take((bottom - top) as usize).for_each(|(y, row)| {
+            if !(r.y0..r.y1).contains(&(y as u32)) {
+                for p in row {
+                    over(p, [0.0; 4]);
+                }
+                return;
+            }
+            let w = self.image.width as usize;
+            let start = (y - r.y0 as usize) * w;
+            let (left, rest) = row.split_at_mut(r.x0 as usize);
+            let (dest, right) = rest.split_at_mut(w);
+            if !blank {
+                for p in left.iter_mut().chain(right) {
+                    over(p, [0.0; 4]);
+                }
+            }
+            for (p, s) in dest.iter_mut().zip(&self.image.data[start..start + w]) {
+                over(p, *s);
+            }
+        });
+        if !blank { Region::Full } else if self.image.is_empty() { Region::Empty } else { Region::Rect(r) }
+    }
+
+    /// Both pictures have independent origins. The missing depth outside
+    /// either window is infinity and can never satisfy the nearer test.
+    pub fn occlude(&mut self, main: &Self) {
+        let overlap = self.rect().intersect(main.rect());
+        if overlap.x0 == overlap.x1 || overlap.y0 == overlap.y1 {
+            return;
+        }
+        let (left, top) = ((overlap.x0 - self.x) as usize, (overlap.y0 - self.y) as usize);
+        let (w, h) = ((overlap.x1 - overlap.x0) as usize, (overlap.y1 - overlap.y0) as usize);
+        let stride = self.image.width as usize;
+        let base = (overlap.y0 - main.y) as usize * main.image.width as usize + (overlap.x0 - main.x) as usize;
+        self.image.rows_mut().zip(self.depth.par_chunks(stride)).skip(top).take(h).for_each(|((j, row), depth)| {
+            let start = base + (j - top) * main.image.width as usize;
+            for (i, (p, z)) in row[left..left + w].iter_mut().zip(&depth[left..]).enumerate() {
+                if main.depth[start + i] < *z - 0.01 * z.abs().max(1.0) {
+                    let k = 1.0 - main.image.data[start + i][3].clamp(0.0, 1.0);
                     for c in p.iter_mut() {
                         *c *= k;
                     }

@@ -1,6 +1,6 @@
 //! Effective track matte support and compositing of resolved camera windows.
 
-use super::{EvalCtx, Image, Layer, MatteKind, Renderer, color::PxRect, matte_factor};
+use super::{EvalCtx, Image, Layer, MatteKind, Region, Renderer, color::PxRect, matte_factor};
 use rayon::prelude::*;
 
 type Landing = (Image, u32, u32);
@@ -8,7 +8,7 @@ type Landing = (Image, u32, u32);
 impl Renderer<'_> {
     /// A special Advanced 3D layer has already taken its opacity and
     /// occlusion. Its provider can be another camera window or a 2D warp.
-    pub(crate) fn composite_projected(&self, ctx: &EvalCtx, layer: &Layer, mut fill: Landing, canvas: &mut Image, projected: Option<Landing>) {
+    pub(crate) fn composite_projected(&self, ctx: &EvalCtx, layer: &Layer, mut fill: Landing, canvas: &mut Image, projected: Option<Landing>) -> Region {
         let size = (canvas.width, canvas.height);
         let whole = layer.blend_mode.is_stencil() || (layer.preserve_transparency && !canvas.data.par_iter().all(|p| p[3].is_finite()));
         if whole && (fill.0.width, fill.0.height) != size {
@@ -31,7 +31,7 @@ impl Renderer<'_> {
                 None => self.mask_crop(ctx, (m, kind), fill, size),
             };
         }
-        self.blend_matted_crop(layer, fill, canvas, 1.0);
+        self.blend_matted_crop(layer, fill, canvas, 1.0)
     }
 }
 

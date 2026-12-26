@@ -1199,6 +1199,73 @@ fn track_mattes_in_advanced_3d() {
 }
 
 #[test]
+fn offset_camera_windows_round_the_same_pixels_as_full_depth_compositing() {
+    use crate::canvas::Canvas;
+    use effectcraft_project::BitDepth;
+
+    let out = (127, 87);
+    let (mut p, cid) = project(out.0, out.1);
+    for (x, y, z, color, mode) in [
+        (48.25, 34.75, -12.0, [0.1, 0.2, 0.8], effectcraft_color::BlendMode::Normal),
+        (57.5, 41.0, 14.0, [0.8, 0.4, 0.15], effectcraft_color::BlendMode::Screen),
+    ] {
+        let card = solid(&mut p, color, 27, 21);
+        add(&mut p, cid, LayerSource::Solid { item: card }, |l| {
+            l.switches.three_d = true;
+            l.blend_mode = mode;
+            set(l, "transform/position", Value::Vec3([x, y, z]));
+            set(l, "transform/anchor", Value::Vec3([13.5, 10.5, 0.0]));
+        });
+    }
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        p.settings.bit_depth = depth;
+        let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+        let visible = r.visible_layers(&ctx);
+        let full = |l: &Layer| {
+            let layers = [l];
+            let plan = Prepared::new(&r, &ctx, &layers, out);
+            let (mut image, depths) = render_cpu(&plan.scene(0));
+            if !plan.linear {
+                encode(&mut image);
+            }
+            (image, depths)
+        };
+        let (main, md) = full(visible[0]);
+        let (mut special, sd) = full(visible[1]);
+        let mut hidden = false;
+        for (i, p) in special.data.iter_mut().enumerate() {
+            if md[i] < sd[i] - 0.01 * sd[i].abs().max(1.0) {
+                hidden |= p[3] > 0.0 && main.data[i][3] > 0.0;
+                for c in p {
+                    *c *= 1.0 - main.data[i][3].clamp(0.0, 1.0);
+                }
+            }
+        }
+        assert!(hidden);
+        for blank in [true, false] {
+            let mut expected = if blank { Image::new(out.0, out.1) } else { Image::filled(out.0, out.1, [-0.0, 0.0, 0.0, 1.0]) };
+            let mut canvas = Canvas::of(expected.clone());
+            for (d, s) in expected.data.iter_mut().zip(&main.data) {
+                for c in 0..4 {
+                    d[c] = s[c] + d[c] * (1.0 - s[3]);
+                }
+            }
+            r.composite_iso(&ctx, visible[1], special.clone(), &mut expected, 1.0);
+            r.pipe.quantize(&mut expected);
+            r.draw_visible(&ctx, &mut canvas, &visible, blank, blank);
+            let actual = canvas.finish();
+            for (i, (a, b)) in actual.data.iter().zip(&expected.data).enumerate() {
+                assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "{depth:?} blank {blank} at {i}");
+            }
+        }
+        let mut fresh = Image::new(out.0, out.1);
+        let Region::Rect(bounds) = draw_run(&r, &ctx, &visible, &mut fresh, true) else { panic!("expected a bounded run") };
+        assert!(bounds.x0 > 0 && bounds.y0 > 0 && bounds.x1 < out.0 && bounds.y1 < out.1);
+    }
+}
+
+#[test]
 fn projected_layers_keep_canvas_coordinates_for_2d_and_3d_mattes() {
     use effectcraft_color::BlendMode;
     use effectcraft_project::{MatteKind, TrackMatte};
@@ -1244,7 +1311,7 @@ fn projected_layers_keep_canvas_coordinates_for_2d_and_3d_mattes() {
                 let mut expected = actual.clone();
                 let mask = solo_matte(&ctx, &layer).map(|(solo, _)| full(&solo));
                 r.composite_iso_with(&ctx, &layer, full(&layer), &mut expected, 1.0, mask);
-                draw_run(&r, &ctx, &[&layer], &mut actual);
+                draw_run(&r, &ctx, &[&layer], &mut actual, false);
                 for (i, (a, b)) in actual.data.iter().zip(&expected.data).enumerate() {
                     assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "projected {projected}, large {large}, {kind:?} {mode:?} at {i}");
                 }
