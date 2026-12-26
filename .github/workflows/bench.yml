@@ -13,8 +13,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: skip, ref: 10wh/all, flags: '', patch: craft-libs-all }
-          - { name: flat, ref: 10wh/flat, flags: '', patch: craft-libs-all }
+          - { name: all, ref: 10wh/all, flags: '', patch: craft-libs-all }
+          - { name: dirty, ref: 10wh/dirty, flags: '', patch: craft-libs-all }
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -68,7 +68,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { part: [flat-moving, flat-moving4k, flat-levels, flat-demo] }
+      matrix: { part: [dirty-cards16, dirty-moving16, dirty-look16, dirty-cards] }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
