@@ -10,6 +10,7 @@ mod nvenc;
 mod nvenc_cq;
 mod packets;
 mod picture;
+mod tail;
 mod vaapi;
 #[cfg(windows)]
 mod windows;
@@ -118,6 +119,7 @@ enum Input<'a> {
     Planar(&'a [Plane; 3]),
     Surface(Surface),
     Repeat { previous: u64, frame: u64 },
+    Patch { previous: u64, frame: u64, spans: &'a [[u32; 2]] },
 }
 
 #[derive(Clone, Deserialize)]
@@ -200,6 +202,36 @@ impl Open {
         Ok(end)
     }
 
+    // The frame handler owns its input bytes and finishes writing the
+    // slot's packets before replying. After the final reply the single
+    // request loop can lend this exact, gapless prefix to the drain.
+    fn flush_reuse_bytes(&self) -> Option<u64> {
+        let [first, second] = self.slots.as_slice() else { return None };
+        if first.out.len != second.out.len {
+            return None;
+        }
+        let mut end = 0;
+        for region in [first.input, first.out, second.input, second.out] {
+            if region.offset != end {
+                return None;
+            }
+            end = region.end(end, MAX_FILE).ok()?;
+        }
+        // For small pictures the output minimum can make the drain larger
+        // than both slots. Only the suffix needs extra space in that case.
+        first.out.len.checked_mul(DELAY + 1).filter(|need| *need <= MAX_FILE)
+    }
+
+    fn check_flush(&self, out: Region, end: u64, file_len: u64) -> Result<()> {
+        if out.offset == 0 && end <= file_len && Some(out.len) == self.flush_reuse_bytes() {
+            out.end(0, file_len)?;
+        } else {
+            // Old hosts and layouts with gaps require a disjoint region.
+            out.end(end, file_len)?;
+        }
+        Ok(())
+    }
+
     fn picture_len(&self) -> u64 {
         u64::from(self.width) * u64::from(self.height) * 3 / 2 * u64::from(self.sample_bytes())
     }
@@ -232,6 +264,8 @@ enum Request {
     Surface { job: u64, frame: u64, slot: usize, layout: Surface },
     #[serde(rename = "encode.repeat_surface")]
     Repeat { job: u64, frame: u64, slot: usize, previous: u64 },
+    #[serde(rename = "encode.surface_patch")]
+    Patch { job: u64, frame: u64, slot: usize, previous: u64, spans: Vec<[u32; 2]> },
     #[serde(rename = "encode.flush")]
     Flush { job: u64, out: Region },
     #[serde(rename = "cancel")]
@@ -308,11 +342,11 @@ struct Job {
     encoder: Encoder,
     headers: Headers,
     picture: Picture,
-    hold_frames: Option<u64>,
-    scratch: Option<Picture>,
+    tail: Option<tail::Tail>,
+    scratch: Option<Vec<u8>>,
     cqp_probe: Vec<String>,
-    b1_probe: Vec<(i64, i64, String)>,
     cq_evidence: Option<nvenc_cq::Evidence>,
+    b1_probe: Vec<(i64, i64, String)>,
     sent: u64,
     // Counts probe packets too. Movie timestamps start at the next IDR.
     received: u64,
@@ -330,6 +364,9 @@ impl Job {
         plan.vaapi_queue = vaapi::Queue::negotiate(&plan, install.reorder, requested.as_deref().or(default))?;
         let by = Instant::now() + Duration::from_secs(15);
         let reorder = install.reorder;
+        if install.api == "nvenc" && install.tail.is_some() && (plan.bitrate_kbps == 0 || plan.keyint < 2) {
+            return Err(invalid("NVENC tail requires bitrate and a predicted picture"));
+        }
         if install.api == "mf" && reorder && plan.codec != Codec::H264 {
             return Err(invalid("MF B trial requires H.264 High"));
         }
@@ -430,11 +467,12 @@ impl Job {
                 }
                 trace[index as usize] = sample.slice_len;
                 let forced = index == 0 || index == install.forced_probe();
-                if (trial != Trial::Off || plan.nvenc_cq.is_some()) && sample.key && !forced {
+                let nvenc_tail = install.api == "nvenc" && install.tail.is_some();
+                if (trial != Trial::Off || plan.nvenc_cq.is_some() || nvenc_tail) && sample.key && !forced {
                     return Err(invalid("unexpected IDR in NVENC comparison"));
                 }
                 order.accept(index, packet.pts, sample.key, sample.b, forced)?;
-                if install.modes.b1() {
+                if install.modes.b1() || (install.api == "mf" && reorder) {
                     // Keep the four complete samples below the v1 line limit
                     // after base64, including room for the configuration.
                     b1_bytes = b1_bytes.saturating_add(sample.data.len());
@@ -463,14 +501,14 @@ impl Job {
             mf::verify(install.program.command(), &plan, annex_b, install.mf_compact, reorder, by)?;
         }
         encoder.active(by)?;
-        let hold_frames = install.hold_frames;
+        let tail = install.tail;
         let job = Self {
             plan,
             end,
             encoder,
             headers,
             picture,
-            hold_frames,
+            tail,
             scratch: None,
             cqp_probe,
             b1_probe,
@@ -490,22 +528,19 @@ impl Job {
             return Err(invalid("invalid input frame number"));
         }
         let by = Instant::now() + Duration::from_secs(20);
-        if self.hold_frames.is_some_and(|count| frame >= count) {
-            return Err(invalid("too many held movie submissions"));
-        }
-        let out = if self.hold_frames.is_some() && frame > 0 {
+        let verify_only = self.tail.map(|tail| tail.verify_only(frame)).transpose()?.unwrap_or(false);
+        let out = if verify_only {
             self.picture.verify_hold(&mut self.scratch, file, &self.plan, slot, input)?
         } else {
-            let out = self.picture.read(file, &self.plan, slot, input)?;
-            self.picture.bytes = self.encoder.write(std::mem::take(&mut self.picture.bytes), by)?;
-            if self.hold_frames.is_some() {
+            let out = self.encoder.upload(&mut self.picture, file, &self.plan, slot, input, by)?;
+            if self.tail.is_some_and(|tail| frame + 1 == tail.inputs()) {
                 self.encoder.close_input(by)?;
             }
             out
         };
         self.sent += 1;
-        // A write acknowledgement frees the host slot. Do not wait for a
-        // packet until the declared delay would otherwise be exceeded.
+        // All input bytes now belong to the helper. A slot reply can
+        // precede pipe completion, but the packet delay still applies.
         let due = self.sent.saturating_sub(DELAY);
         if due == 0 {
             return Ok(vec![]);
@@ -514,11 +549,11 @@ impl Job {
     }
 
     fn flush(&mut self, file: &File, out: Region) -> Result<Vec<Value>> {
-        out.end(self.end, file.metadata()?.len())?;
+        self.plan.check_flush(out, self.end, file.metadata()?.len())?;
         let by = Instant::now() + Duration::from_secs(20);
-        match self.hold_frames {
-            Some(n) if n != self.sent => return Err(invalid("incomplete held movie submissions")),
-            Some(_) => {} // EOF was sent with movie frame zero.
+        match self.tail {
+            Some(tail) if tail.frames != self.sent => return Err(invalid("incomplete held movie submissions")),
+            Some(_) => {} // EOF was sent with the first picture of the suffix.
             None => self.encoder.close_input(by)?,
         }
         let batch = self.deliver(file, out, self.sent, by)?;
@@ -685,7 +720,13 @@ pub fn run() -> Result<()> {
                                 "checked_packets":job.received},
                             "profile":job.plan.profile,"bit_depth":job.plan.bit_depth,
                             "requested_rate":install.rate.receipt(&job.plan)});
+                        if let Some(len) = job.plan.flush_reuse_bytes() {
+                            reply["flush_reuse_bytes"] = json!(len);
+                        }
                         if let Some(mode) = install.modes.label() {
+                            if matches!(install.api, "amf" | "qsv") {
+                                reply["surface_patch_v1"] = json!(true);
+                            }
                             reply["requested_mode"] = json!(mode);
                             reply["probe_inputs"] = json!(install.probe_inputs(&job.plan));
                         }
@@ -693,6 +734,7 @@ pub fn run() -> Result<()> {
                             reply["d3d11va_verified_frames"] = json!(job.received);
                             if let Some(pts) = job.order.first_b_pts {
                                 reply["mf_b_pts"] = json!(pts);
+                                reply["probe_inputs"] = json!(install.probe_inputs(&job.plan));
                             }
                             #[cfg(windows)]
                             if install.mf_compact {
@@ -700,10 +742,14 @@ pub fn run() -> Result<()> {
                                     "inputs":install.probe_inputs(&job.plan),
                                     "readback":mf::readback(job.plan.width, job.plan.height)
                                 });
-                                if let Some(frames) = job.hold_frames {
-                                    reply["mf_compact"]["hold_frames"] = json!(frames);
+                                if let Some(tail) = job.tail {
+                                    reply["mf_compact"]["hold_frames"] = json!(tail.frames);
                                 }
                             }
+                        }
+                        if install.api == "nvenc" && let Some(tail) = job.tail {
+                            reply["probe_inputs"] = json!(install.probe_inputs(&job.plan));
+                            reply["nvenc_tail"] = json!({"frames":tail.frames,"held":tail.held,"movie_inputs":tail.inputs()});
                         }
                         if let Some(evidence) = job.cq_evidence.take() {
                             reply["probe_inputs"] = json!(install.probe_inputs(&job.plan));
@@ -714,12 +760,12 @@ pub fn run() -> Result<()> {
                         }
                         if let Some(queue) = job.plan.vaapi_queue {
                             reply["requested_vaapi"] = queue.receipt(&job.plan);
-                            if let Some(frames) = job.hold_frames {
-                                reply["requested_vaapi"]["hold_frames"] = json!(frames);
+                            if let Some(tail) = job.tail {
+                                reply["requested_vaapi"]["hold_frames"] = json!(tail.frames);
                                 reply["probe_inputs"] = json!(install.probe_inputs(&job.plan));
                             }
                         }
-                        if install.modes.b1() {
+                        if !job.b1_probe.is_empty() {
                             reply["b1_probe"] = json!(std::mem::take(&mut job.b1_probe));
                         }
                         if job.plan.hevc_cqp.is_some() {
@@ -738,7 +784,11 @@ pub fn run() -> Result<()> {
             }
             Request::Close { job } if job == id && ended => break,
             Request::Shutdown => break,
-            Request::Frame { job, .. } | Request::Surface { job, .. } | Request::Repeat { job, .. } | Request::Flush { job, .. }
+            Request::Frame { job, .. }
+            | Request::Surface { job, .. }
+            | Request::Repeat { job, .. }
+            | Request::Patch { job, .. }
+            | Request::Flush { job, .. }
                 if job == id && id != 0 && !ended =>
             {
                 let Some(j) = active.as_mut() else { continue };
@@ -746,6 +796,11 @@ pub fn run() -> Result<()> {
                     Request::Frame { frame, slot, planes, .. } => (Some(frame), j.frame(&file, frame, slot, Input::Planar(&planes))),
                     Request::Surface { frame, slot, layout, .. } => (Some(frame), j.frame(&file, frame, slot, Input::Surface(layout))),
                     Request::Repeat { frame, slot, previous, .. } => (Some(frame), j.frame(&file, frame, slot, Input::Repeat { previous, frame })),
+                    Request::Patch { frame, slot, previous, spans, .. }
+                        if matches!(install.api, "amf" | "qsv") && matches!(install.modes, modes::Modes::Tuned { .. }) =>
+                    {
+                        (Some(frame), j.frame(&file, frame, slot, Input::Patch { previous, frame, spans: &spans }))
+                    }
                     Request::Flush { out, .. } => (None, j.flush(&file, out)),
                     _ => return Err(invalid("unexpected video operation")),
                 };
@@ -753,7 +808,11 @@ pub fn run() -> Result<()> {
                     Ok(packets) => {
                         say(json!({"op":"encode.packets","job":id,"frame":frame,"packets":packets}))?;
                         if frame.is_none() {
-                            say(json!({"op":"encode.flushed","job":id,"frames":j.sent,"video_bytes":j.bytes}))?;
+                            let mut receipt = json!({"op":"encode.flushed","job":id,"frames":j.sent,"video_bytes":j.bytes});
+                            if let Some(stats) = j.encoder.overlap_receipt() {
+                                receipt["amf_qsv_overlap_v1"] = stats;
+                            }
+                            say(receipt)?;
                             active = None;
                             ended = true;
                         }
@@ -831,6 +890,54 @@ mod tests {
         let mut quality = raw;
         quality["vt_quality_permille"] = json!(800);
         assert!(serde_json::from_value::<Request>(quality).is_err());
+    }
+
+    #[test]
+    fn only_the_exact_retired_prefix_can_overlap_frame_slots_on_drain() {
+        for (depth, profile) in [(8, "main"), (10, "main10")] {
+            let input = 3840u64 * 2160 * 3 / 2 * if depth == 10 { 2 } else { 1 };
+            let output = input / 4;
+            let step = input + output;
+            let mut plan: Open = serde_json::from_value(json!({
+                "job":1,"device":"qsv","codec":"hevc","profile":profile,"bit_depth":depth,
+                "width":3840,"height":2160,"rate":[30000,1001],"bitrate_kbps":25000,"keyint":60,
+                "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},
+                "slots":[
+                    {"in":{"offset":0,"len":input},"out":{"offset":input,"len":output}},
+                    {"in":{"offset":step,"len":input},"out":{"offset":step+input,"len":output}}
+                ]
+            }))
+            .unwrap();
+            let end = plan.validate("qsv", 2 * step).unwrap();
+            let len = (DELAY + 1) * output;
+            let prefix = Region { offset: 0, len };
+            assert_eq!(plan.flush_reuse_bytes(), Some(len));
+            assert!(plan.check_flush(prefix, end, end).is_ok());
+            assert!(plan.check_flush(Region { offset: end, len }, end, end + len).is_ok());
+            assert!(plan.check_flush(prefix, end, end - 1).is_err());
+            assert!(plan.check_flush(Region { offset: 1, len }, end, end).is_err());
+            for wrong in [len - 1, len + 1, u64::MAX] {
+                assert!(plan.check_flush(Region { offset: 0, len: wrong }, end, end).is_err());
+            }
+            // Larger output reservations need the entire extra suffix.
+            let mut extended = plan.clone();
+            let mut at = 0;
+            for slot in &mut extended.slots {
+                slot.input.offset = at;
+                slot.out.offset = at + input;
+                slot.out.len = input / 2;
+                at = slot.out.offset + slot.out.len;
+            }
+            let larger = Region { offset: 0, len: extended.flush_reuse_bytes().unwrap() };
+            assert!(larger.len > at);
+            let used = extended.validate("qsv", at).unwrap();
+            assert!(extended.check_flush(larger, used, larger.len - 1).is_err());
+            assert!(extended.check_flush(larger, used, larger.len).is_ok());
+
+            plan.slots[1].out.offset += 64;
+            let padded = plan.validate("qsv", end + 64).unwrap();
+            assert!(plan.check_flush(prefix, padded, padded).is_err());
+        }
     }
 
     #[test]

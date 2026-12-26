@@ -4,7 +4,7 @@
 
 `EFFECTCRAFT_TESSERA=1` turns on, for one process, the export features that are meant to leave the
 file unchanged: exact holds, card holds, tiles, affine holds, the effect plan, the AAC worker,
-HEVC period replay, group repeats, sequence repeats, PNG cycles and matte reuse. A feature's own variable wins over it, so
+HEVC and AV1 period replay, group repeats, sequence repeats, PNG cycles and matte reuse. A feature's own variable wins over it, so
 `EFFECTCRAFT_TESSERA=1 EFFECTCRAFT_TESSERA_TILES=0` turns on all but tiles. The list is in
 `crates/export/src/switch.rs`.
 
@@ -27,7 +27,7 @@ The app attaches a GPU, layer caches and, by default, a disk cache to every expo
 |Sequence repeats|Yes, for strict CPU image sequences with a disk cache. Each hit needs a file already stored in an earlier batch of this job.|
 |Group repeats|Yes, and only there: they need the disk cache. With a settled CPU renderer or a single GPU encoding lane.|
 |Affine holds|Yes for movies settled on the CPU. The held picture carries its file record across batches.|
-|HEVC period and splice replay|Eligible generated artwork on a settled CPU when the disk cache has no reusable part of the movie.|
+|HEVC and AV1 MP4 period and splice replay|Eligible generated artwork on a settled CPU when the disk schedule leaves the entire movie fresh. AV1 requires 8-bit Main and no held-inter mode.|
 |PNG cycles|Yes for proven loops of generated solids on the CPU when the disk cache supplies no frames. The first full period can start after Auto chooses the CPU.|
 |Matte reuse|Yes for native PNG and EXR alpha-only files. Each newly rendered frame keeps its own source record.|
 |Effect plan, AAC worker|Neither condition stops them.|
@@ -56,8 +56,16 @@ that line up with the keyframe interval, for any layer type the disk cache can n
 
 The timing label separates frames planned for repeated groups from frames loaded after
 packet and source validation. Another writer may have published the same key. Loaded frames
-can still be cancelled before delivery. Only the separate HEVC packet replay path counts
+can still be cancelled before delivery. The separate in-memory packet replay count covers
 samples handed to the muxer.
+
+## Repeating matte animation in MP4
+
+Use `EFFECTCRAFT_SPLICE_REPLAY=1` and `EFFECTCRAFT_TESSERA_HOLDS=1` with strict CPU rendering and native-size RGB output. Choose software AV1 Main 8-bit or HEVC in quality mode. The repeating animation must line up with complete keyframe groups. An independent soundtrack keeps advancing during replay.
+
+For generated artwork with a track matte or Preserve Transparency, the planner can compare the complete stack, including hidden solid or fixed-shape matte providers. Every active layer contributes position, opacity, keyed 2D rotation and any supported tint control. The comparison keeps the backdrop for Screen and Preserve Transparency. It ignores no position on the basis of coverage. This proof declines nested mattes, adjustment layers, expressions, motion blur, external pictures and unsupported effects. A separate solid-only planner can handle some shutter samples.
+
+To isolate this path, set `EFFECTCRAFT_TESSERA_REPEATS=0` and `EFFECTCRAFT_AV1_HOLDS=0`. Start each trial with an empty cache. Repeat a 30-frame animated matte twenty times at a 30-frame key interval. Compare the file against an export with splice replay off. With full admission, 570 of 600 pictures can come from the first group. Change only the matte opacity halfway through one later group. That group must encode fresh, leaving at most 540 replayed pictures. Seek across the changed exposure and compare the decoded frames in both directions. Record wall time through publication, peak memory and actual mux counts. The pose planner can stop early under its time budget, and the packet budget can refuse a source. These counts are predictions, not measurements.
 
 ## Sequence repeats
 
@@ -73,10 +81,18 @@ If the write is still pending or any check fails, the picture renders normally.
 A reload stops new same-job lookups. The export validates the sources of
 files already used again before publishing replacements.
 
+If no earlier export supplied any files, the first verified read of a
+returning picture can stay in memory for later batches. The reader keeps
+up to eight files within 64 MiB and any smaller job budget. Each batch
+rechecks the original source evidence for the files it uses. A new pose
+between two hits still renders in its own position. Pending writes never
+block the reader. If the set fills or validation fails, ordinary reads
+and fresh renders take over.
+
 The encoder label counts files reused within this sequence after successful
 writes. The earlier-export count stays separate. Compare both a recurring
 scene and continuous motion. Each new address can cost an extra key walk and
-source checks, and replay still pays for disk reads and destination writes.
+source checks. Every destination still needs an independent write.
 
 On a fully warm CPU sequence the same switch also recognizes two to eight
 distinct files when the number of runs is at least ten times the number of
@@ -117,7 +133,7 @@ separately.
   `first_miss` gives the zero-based destination `frame` within this segment and
   the `stage` that declined reuse. One miss can send several groups back to the encoder.
 * `packet_replay` compares `planned_frames` with `muxed_frames`. Its optional
-  `first_miss` names the first HEVC refusal. A short count alone cannot identify a cause.
+  `first_miss` names the first observed packet replay refusal. A short count alone cannot identify a cause.
 * For multiple outputs or segments, the CLI adds `rendered[].repeatSummary` if
   either route was planned. It totals the two routes separately and locates
   each first miss by one-based module and segment. A null miss means none
@@ -129,7 +145,7 @@ separately.
 |`Admission`, `BufferLimit`|Check the group boundary, cache revision and entry metadata, or the buffered group size limit.|
 |`CacheChanged`, `Read`, `PacketTiming`|Check invalidation during the read, entry and dependency validation, or sample order and timing.|
 |`OriginalMissing`, `SourcesDiffer`, `ProofBudget`|Check original stamp availability, changed dependencies, or the snapshot retention budget.|
-|`Storage`, `Capture`, `RenderState`, `GroupUnavailable`|Check HEVC packet storage, captured packet layout, continued CPU render eligibility, or completeness of the selected group.|
+|`Storage`, `Capture`, `RenderState`, `GroupUnavailable`|Check movie packet storage, captured packet layout, continued CPU render eligibility, or completeness of the selected group.|
 
 ## To compare
 

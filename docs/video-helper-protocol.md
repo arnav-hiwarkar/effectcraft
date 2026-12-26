@@ -66,6 +66,18 @@ helper answers with the usual fields plus a `video` object:
   Only this extension includes `cqp_probe`, three base64 strings holding complete disposable
   length-prefixed IDR/P/IDR samples, each at most 192 KiB decoded. Movie packets stay in the
   exchange file. The host parses both probe and movie headers against the returned hvcC.
+- The optional NVENC final still trial uses ordinary VBR with key interval at least two.
+  The host starts the trusted provider with `--nvenc-tail=300:282` for a 300-frame movie
+  ending in 282 identical pictures. Only that launch may return
+  `"nvenc_tail":{"frames":300,"held":282,"movie_inputs":19}` in `encode.opened`.
+  Require the exact named counts, with `2 <= held <= min(frames, 600)`,
+  `frames <= 4294967295` and `movie_inputs = frames - held + 1`. The receipt must
+  match the hardware session, profile, depth, bitrate and forced-IDR probe, with
+  one raw probe input, eleven coded probe frames, three checked packets, delay eight
+  and zero reorder. Omit AQ, comparison and quality controls. The first held picture
+  is a real input. The host submits all logical frames. The helper verifies every
+  subsequent picture against that input before releasing its output. A count or
+  picture mismatch fails the job, even if the encoder has already produced clones.
 - The experimental `nvenc_cq` control requires its own HEVC entry, Main or Main10, key interval
   at least two, zero `bitrate_kbps` and an `nvenc_cq` object with integer `quality` from 1 to 51
   and `peak_kbps` from 1 to 1,250,000. Omit `hevc_cqp` and `vt_quality_permille`. The bridge
@@ -104,7 +116,7 @@ guarded translation, per-provider receipt fields and failure behavior.
 ## Encoding
 
 ```
-encode.open → encode.opened → ((encode.frame | encode.surface | encode.repeat_surface) → encode.packets)… → encode.flush → encode.flushed
+encode.open → encode.opened → ((encode.frame | encode.surface | encode.repeat_surface | encode.surface_patch) → encode.packets)… → encode.flush → encode.flushed
               → encode.close
 ```
 
@@ -128,12 +140,41 @@ extension transfers bytes through the exchange file. It carries no GPU handle.
 An entry that also advertises `"repeat_surface":true` accepts
 `{"op":"encode.repeat_surface","job":1,"frame":1,"slot":1,"previous":0}`.
 Reuse the immediately preceding input of this job, which must itself have
-been a surface or a repeat. Reject frame zero, a stale predecessor, a planar
+been a surface, repeat or surface patch. Reject frame zero, a stale predecessor, a planar
 predecessor or an invalid slot. Read no bytes from the slot. Encode a fresh
 picture with the next timestamp and normal packet, delay and output credit
 rules. A helper may retain one immutable input independently of the exchange
 slot. Release that reference before filling another picture or ending the job.
 Without this capability the host sends each picture in full.
+
+A tuned AMF or QSV session may also return `"surface_patch_v1":true` in
+`encode.opened`. This requires the negotiated surface format and repeat
+support. For example, `{"op":"encode.surface_patch","job":1,"frame":2,"slot":0,"previous":1,"spans":[[0,4096],[8192,12288]]}`
+requests a fresh encode from the preceding retained surface with two byte
+ranges replaced. Each pair is a half-open interval relative to the current
+slot's input start and the same offset in the retained surface. Read only
+these bytes. Every other byte of the exchange slot may be stale. Require
+1 through 128 nonempty, sorted, disjoint, even-aligned ranges within the
+opened picture length. Enforce P010 padding on changed words. Use the
+same predecessor, slot, deadline and output rules as for a repeat. A
+successful patch becomes the next retained surface. A planar request
+breaks the chain. Bad input or a short read ends the job, including when
+an earlier span was already applied.
+
+A tuned AMF/QSV provider can return a slot while its writer still owns
+the complete validated picture. It must stop referencing the exchange
+input before the slot reply. No later write or successful flush may
+precede that write's success. A failure discovered after the slot reply
+fails the job. The optional `encode.flushed` field `amf_qsv_overlap_v1`
+reports integer counts `ready`, `ahead`, `dependent`, `fallback` and
+`wait_ns`. Each input after the first found a ready write, prepared a
+fresh read ahead, waited for a repeat or patch predecessor, or waited
+because spare storage was unavailable. These first four counts must
+sum to `max(frames - 1, 0)`. The host checks `frames` against the
+number of answered movie requests and bounds each kind of wait by the
+submitted input types. The last field sums time spent collecting writer
+results after a pending poll and during drain. Omission conveys no timing
+information.
 
 | `{"op":"encode.close","job":1}` | none | Free everything for the job. EffectCraft sends it after `encode.flushed` or `cancelled`, and frees or reuses the job's regions only then. If the helper was stopped first, there is no reply to wait for: the exchange file is dropped and its regions are never reused (see [stopping](#timeouts-and-errors)). |
 | `{"op":"cancel","job":1}` | `{"op":"cancelled","job":1}` | Stop now. After it sends `cancel`, EffectCraft ignores every reply for the job except `cancelled`, so replies for frames still in flight are not protocol breaks. The helper stops using the job's regions before it replies `cancelled`, and `cancelled` ends every frame of the job that is still outstanding. |
@@ -166,6 +207,12 @@ Without this capability the host sends each picture in full.
   even while buffering output, the host can opt into at most two slots. This mode also bounds
   the aligned input, output and flush regions per job. If the reported delay makes the flush
   exceed that budget, the host cancels and closes the job before sending any pictures.
+- **Reusing frame slots at flush.** The process bridge can offer `flush_reuse_bytes` in
+  `encode.opened` for two contiguous slots starting at zero. The host requires a matching live
+  hardware probe and exactly `(delay + 1) × slot output length` bytes. It reserves the larger of
+  the slot span and flush length before frame zero. Only after every frame reply is copied out
+  can `encode.flush` use offset zero with that exact length. The helper verifies the layout and
+  file size again. Otherwise the host reserves a separate flush region after the slots.
 - **Replies are in frame order,** `error` replies included.
 - **Control lines** are at most 1 MiB including any stdout prefix and the final newline.
   The host rejects an overlong stdout line before reading its suffix as a new record.
@@ -280,9 +327,9 @@ dedicated to that export can instead be stopped immediately, dropping the whole 
 - **A stopped helper's exchange file is never reused.** A child of the helper can map the exchange
   file too, and on Unix it can leave the process group (`setsid`), so EffectCraft does not try to
   prove that every such process has exited. After a stop it drops the exchange file and gives the
-  next helper a new one, so a stray process can only write into a file nobody reads. Regions are
-  reused only inside one helper process that is still running, after `encode.flushed` or
-  `cancelled`.
+  next helper a new one, so a stray process can only write into a file nobody reads. Within
+  one live helper, reuse across jobs requires `encode.flushed` or `cancelled`. The negotiated
+  slot reuse above applies only to the same job's final flush.
 - **Stopping the helper is bounded.** EffectCraft kills the helper process and waits for it to
   exit for at most 5 s and only within the remaining startup budget during a probe. If the child
   is still running, a background thread waits to reap it so the next adapter can start. Processes the
@@ -323,7 +370,7 @@ The hook is whole-request-or-nothing, and the choice of encoder is made once, be
   The host also checks the coded padding, crop, parameter-set references and any explicit
   colour or range claims. Missing colour codes can be supplied by the container.
 - **Fallback only before frame 1.** Everything up to and including `encode.opened`, the check of
-  its configuration and the reservation (and filling) of all exchange memory happens before the
+  its configuration and the reservation of all exchange memory happens before the
   first frame is submitted. Any failure there (no helper, wrong version, crash, hang, refusal,
   no memory) runs the built-in encoder, with the reason in the render log and in the result's
   `encoder` text. The same applies if the client detects a dead helper or a local exchange
@@ -340,9 +387,16 @@ The hook is whole-request-or-nothing, and the choice of encoder is made once, be
   honoured, and at the end samples = frames. The slice header parser uses a bounded prefix.
   Dependent HEVC segments require an earlier independent segment. Unsupported slice layouts
   fail closed. Header checks cannot establish reconstruction quality or achieved bitrate.
-- **Bounded memory.** At most 2 pictures in the exchange file (31 MiB at 4K, plus flush space of
-  `(delay + 1) × 3 MiB`), hard limit 256 MiB per job, refused before frame 1 if over. The file is
-  filled when reserved, so a full `/dev/shm` is a refusal, not a failure at frame 40.
+- **Bounded memory.** At most two input pictures in the exchange file, with a 256 MiB per-job
+  limit. At 3840×2160 Main10 with delay eight, negotiated reuse needs 62,208,000 bytes
+  instead of 118,195,200 bytes. On Linux the host reserves new space with default-mode
+  `fallocate` in chunks of at most 1 MiB. Unsupported filesystems and other platforms use
+  zero writes. Both paths reserve space before input, so a full `/dev/shm` causes refusal
+  before frame zero. Cancellation and startup time are checked between chunks.
+  The `effectcraft_helper_host` debug log reports successful growth operations separately
+  from frame uploads. Compare allocated bytes, bytes written as zeros and elapsed
+  nanoseconds across both the initial slot reservation and any extra flush space.
+  Include the first frame in timing comparisons because page initialization can move there.
 - **No hang.** Waits (hello, open, frame, flush) watch the stop flag every 50 ms; a stop kills
   the helper. Frame timeout 30 s; the whole of start-up shares one 30 s deadline for an export
   (not the 600 s load timeout: nobody waits 10 minutes before the first frame).
@@ -380,6 +434,35 @@ The host times waits for full exchange slots separately. The exporter
 attaches the summary after validating the last sample batch. Helper
 measurements are self-reported and may overlap host waits. The receipt
 grants no new capability and cannot waive rate or bitstream checks.
+
+### VideoToolbox input slot reuse trial
+
+Set `EFFECTCRAFT_VT_SPARSE_INPUT=1` on the host to try fewer writes for
+hardware VideoToolbox jobs with negotiated NV12 or P010LE input of at
+least 1 MiB. The default keeps the full write. This changes no wire field.
+The helper still receives a complete picture at every `encode.surface`.
+
+The first upload fills the entire slot. For each 16 KiB block, the host
+records a four-byte pattern only if it repeats through the last byte.
+A subsequent upload to that same free slot can skip a block only after
+proving it has the same pattern throughout. This covers interleaved
+ten-bit UV pairs as well as luma. Unknown blocks always get written.
+Adjacent writes coalesce. More than eight runs or less than a quarter
+of the picture saved sends a single full write. A planar overwrite or
+write failure clears that slot's record. A retained repeat leaves it
+alone. Records last one job and rely on v1's output-only helper writes.
+
+With a queue receipt, the trial adds host bytes written, bytes reused in
+slots and input time including pattern comparisons. The two byte counts
+sum to the size of submitted uploads including planar frames. Retained
+repeats contribute to neither. The host debug log also carries the counts.
+The file reservation, full helper reads and CoreVideo allocation remain.
+
+For an A/B comparison, hold the encoder, input, depth and retained-repeat
+setting fixed. Compare reconstructed input bytes and timestamps first.
+Measure cold and sustained export time separately for flat moving titles,
+footage and textured effects. Pattern scans and additional seeks can cost
+more than the writes saved. No throughput improvement has been measured.
 
 ## Protocol v2
 

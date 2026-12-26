@@ -42,7 +42,29 @@ fn check_packets(path: &Path, expected: &[String]) {
     let probe = probe.unwrap();
     assert!(probe.status.success(), "{}", String::from_utf8_lossy(&probe.stderr));
     let packets = String::from_utf8(probe.stdout).unwrap();
-    assert_eq!(packets.lines().collect::<Vec<_>>(), expected);
+    assert!(packets.lines().eq(expected.iter().map(String::as_str)), "{packets} vs {expected:?}");
+}
+
+/// A second decoder and presentation clock where installed. Sample the
+/// result back onto the original frame grid, including the last frame.
+fn check_playback(path: &Path) {
+    let Ok(list) = Command::new("ffmpeg").args(["-hide_banner", "-decoders"]).output() else { return };
+    if !String::from_utf8_lossy(&list.stdout).lines().any(|line| line.split_whitespace().nth(1) == Some("hevc")) {
+        return;
+    }
+    let playback = Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-threads", "1", "-i"])
+        .arg(path)
+        .args(["-an", "-vf", &format!("fps={}/{}", RATE.num, RATE.den), "-threads", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+        .output()
+        .unwrap();
+    assert!(playback.status.success(), "{}", String::from_utf8_lossy(&playback.stderr));
+    let bytes = 64 * 48 * 3;
+    assert_eq!(playback.stdout.len(), FRAMES as usize * bytes);
+    for (k, image) in playback.stdout.chunks_exact(bytes).enumerate() {
+        let center = (24 * 64 + 32) * 3;
+        assert_eq!(image[center] > image[center + 2], k as i64 == RED, "external playback at {k}");
+    }
 }
 
 #[test]
@@ -58,6 +80,13 @@ fn variable_holds_preserve_fractional_timing_audio_and_backward_seeks() {
         output.audio = AudioOutput::On;
         output.audio_sample_rate = 48_000;
         output.keyframe_interval = 1;
+        if profile == CodecProfile::Main10 {
+            // Odd requested dimensions round down at the HEVC boundary.
+            output.resize.enabled = true;
+            output.resize.lock_aspect = false;
+            output.resize.width = 65;
+            output.resize.height = 49;
+        }
         let path = dir.path().join(format!("{profile:?}.mp4"));
         let job = Job {
             project: &project,
@@ -89,6 +118,8 @@ fn variable_holds_preserve_fractional_timing_audio_and_backward_seeks() {
         ))
         .unwrap();
         let (encodes, written) = counts.expect("VFR admitted");
+        assert_eq!(encodes, 3, "blue, one red exposure, then blue across another proof boundary");
+        assert_eq!((report.width, report.height), (64, 48));
         assert!(report.audio && encodes < written && written < report.frames);
         assert_eq!((done, report.frames), (FRAMES as u64, FRAMES as u64));
         assert_eq!(report.timing.reused_frames, 0);
@@ -112,6 +143,7 @@ fn variable_holds_preserve_fractional_timing_audio_and_backward_seeks() {
         assert_eq!(end, FRAMES * RATE.den);
         assert_eq!(i64::from(video.samples.last().unwrap().duration), RATE.den);
         check_packets(&path, &packets);
+        check_playback(&path);
         let footage = effectcraft_media::probe(&path).unwrap();
         assert_eq!(footage.frame_rate, RATE);
         let pool = MediaPool::new();
@@ -195,4 +227,145 @@ fn admission_requires_a_sparse_proved_timeline_and_quality_rate_control() {
     layer.props.prop_mut("transform/opacity").unwrap().keys =
         (0..FRAMES).map(|i| Keyframe::new(RATE.tick_of(i), Value::Scalar(if i % 2 == 0 { 100.0 } else { 0.0 }))).collect();
     assert!(!fits(&project, RateControlMode::Quality, RenderLog::ErrorsOnly), "alternating single-frame exposures are not holds");
+}
+
+#[test]
+fn fragment_checkpoints_count_samples_and_keep_the_single_frame_pulse() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct Receiver(AtomicU64);
+
+    impl crate::FragmentStream for Receiver {
+        fn bytes(&self, _: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn checkpoint(&self, samples: u64) -> std::io::Result<()> {
+            self.0.store(samples, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    let (project, comp) = pulse();
+    let mut output = OutputModule::for_format(OutputFormat::Hevc);
+    output.codec.rate_control = RateControlMode::Quality;
+    output.audio = AudioOutput::Off;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("holds.mp4");
+    let receiver = Receiver(AtomicU64::new(0));
+    let mode = crate::FragmentedMp4 { stream: Some(&receiver) };
+    let job = Job {
+        project: &project,
+        comp,
+        settings: &RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
+        output: &output,
+        path: path.to_str().unwrap(),
+        expr: None,
+        footage: &NoFootage,
+        accel: None,
+        nested_switches: true,
+        sink: None,
+        options: JobOptions { strict_footage: true, fragmented_mp4: Some(mode), ..Default::default() },
+    };
+    let report = block_on(export_with_setup(
+        &job,
+        &mut |_| true,
+        RateReuse::Whole,
+        false,
+        Fanout::default(),
+        |cx| cx.hevc_vfr = Some(Default::default()),
+        |_| {},
+    ))
+    .unwrap();
+    let file = File::open(&path).unwrap();
+    let movie = open(&file).unwrap();
+    let video = &movie.tracks[0];
+    assert!(movie.fragmented && (video.samples.len() as u64) < report.frames);
+    assert_eq!(receiver.0.load(Ordering::Relaxed), video.samples.len() as u64);
+    let mut end = 0;
+    for sample in &video.samples {
+        assert_eq!((sample.dts, sample.pts), (end, end));
+        end += i64::from(sample.duration);
+    }
+    assert_eq!(end, RATE.den * FRAMES);
+    let pulse = video.samples.iter().find(|s| s.pts == RED * RATE.den).unwrap();
+    assert_eq!(i64::from(pulse.duration), RATE.den);
+    let footage = effectcraft_media::probe(&path).unwrap();
+    let pool = MediaPool::new();
+    for k in [RED - 1, RED, RED + 1] {
+        let image = pool.frame_at(&footage, RATE.tick_of(k)).unwrap();
+        let pixel = image.data[image.idx(32, 24)];
+        assert_eq!(pixel[0] > pixel[2], k == RED);
+    }
+}
+
+#[test]
+fn irregular_returns_keep_every_transition_and_match_a_refused_packet_budget() {
+    use effectcraft_project::{Keyframe, Value};
+
+    // The first run of the second comparison batch is a new, one-frame
+    // exposure. Its neighbours must still find the earlier blue and red.
+    let (mut project, comp) = pulse();
+    let c = project.comp_mut(comp).unwrap();
+    let mut keys = Vec::new();
+    let mut frames = 0;
+    for run in 0..64 {
+        let opacity = if run == 56 { 50.0 } else if run % 2 == 0 { 0.0 } else { 100.0 };
+        keys.push(Keyframe::new(RATE.tick_of(frames), Value::Scalar(opacity)).hold());
+        frames += if run == 56 { 1 } else { 9 + run % 5 };
+    }
+    c.duration = RATE.tick_of(frames);
+    let layer = &mut c.layers[0];
+    (layer.in_point, layer.out_point) = (RATE.tick_of(0), c.duration);
+    layer.props.prop_mut("transform/opacity").unwrap().keys = keys;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = DiskCache::open(dir.path().join("cache"), 1 << 24).unwrap();
+    let mut output = OutputModule::for_format(OutputFormat::Hevc);
+    output.codec.rate_control = RateControlMode::Quality;
+    output.audio = AudioOutput::Off;
+    let render = |budget, name: &str| {
+        let path = dir.path().join(name);
+        let job = Job {
+            project: &project,
+            comp,
+            settings: &RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
+            output: &output,
+            path: path.to_str().unwrap(),
+            expr: None,
+            footage: &NoFootage,
+            accel: None,
+            nested_switches: true,
+            sink: None,
+            options: JobOptions { strict_footage: true, kept: Some(&cache), cache_budget: Some(budget), ..Default::default() },
+        };
+        let mut counts = None;
+        let report = block_on(export_with_setup(
+            &job,
+            &mut |_| true,
+            RateReuse::Whole,
+            false,
+            Fanout::default(),
+            |cx| cx.hevc_vfr = Some(Default::default()),
+            |cx| counts = cx.hevc_vfr.as_ref().unwrap().get().copied(),
+        ))
+        .unwrap();
+        let (encoded, written) = counts.unwrap();
+        assert_eq!(report.frames, frames as u64);
+        let file = File::open(&path).unwrap();
+        let movie = open(&file).unwrap();
+        let [video] = movie.tracks.as_slice() else { panic!("expected video only") };
+        assert_eq!(written, video.samples.len() as u64);
+        let bytes = std::fs::read(&path).unwrap();
+        let samples = video.samples.iter().map(|s| {
+            let start = s.offset as usize;
+            assert!(s.is_sync && s.dts == s.pts);
+            (s.pts, s.duration, bytes[start..start + s.size as usize].to_vec())
+        });
+        (encoded, samples.collect::<Vec<_>>())
+    };
+    let (fresh, expected) = render(1, "fresh.mp4");
+    let (reused, actual) = render(1 << 20, "returns.mp4");
+    assert_eq!(fresh, 64, "each run must encode again when the packet cannot fit");
+    assert_eq!(reused, 3, "one fresh encode per distinct pose");
+    assert_eq!(actual, expected);
 }

@@ -167,7 +167,7 @@ impl FileExporter {
         sink_budget: Option<&'a effectcraft_export::SinkBudget>,
         hardware: Option<&'a dyn effectcraft_export::HardwareVideo>,
     ) -> effectcraft_export::Job<'a> {
-        effectcraft_export::Job {
+        let mut file = effectcraft_export::Job {
             project: job.project,
             footage: job.footage,
             expr: job.expr,
@@ -178,6 +178,7 @@ impl FileExporter {
             path: job.path,
             sink: self.sink.as_deref(),
             options: effectcraft_export::JobOptions {
+                fragmented_mp4: None,
                 strict_footage: job.strict_footage,
                 stop: job.stop,
                 log: job.item.log,
@@ -199,7 +200,17 @@ impl FileExporter {
                 hardware,
             },
             nested_switches: job.nested_switches,
+        };
+        if !cfg!(target_arch = "wasm32")
+            && !job.staged_timeline
+            && file.sink.is_none()
+            && matches!(file.output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1)
+            && std::env::var("EFFECTCRAFT_FRAGMENTED_MP4").is_ok_and(|v| v == "1")
+            && !effectcraft_export::wants_audio(&file)
+        {
+            file.options.fragmented_mp4 = Some(Default::default());
         }
+        file
     }
 
     fn export_with<'a>(
@@ -220,6 +231,19 @@ impl FileExporter {
             if !even && j.output.format == OutputFormat::WebM && superres_ladder() {
                 let (leader, _) = effectcraft_export::export_av1_superres_ladder(&j, &[], &mut report).await.map_err(export_error)?;
                 return Ok(export_result(leader));
+            }
+            // The hardware hook still negotiates first. Only its explicit
+            // fallback permission can enable the software cache on refusal.
+            #[cfg(not(target_arch = "wasm32"))]
+            if !even
+                && j.options.strict_footage
+                && j.options.kept.is_some()
+                && !j.options.staged_timeline
+                && j.sink.is_none()
+                && matches!(j.output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1)
+                && std::env::var("EFFECTCRAFT_CONTINUOUS_SPILL").is_ok_and(|v| v == "1")
+            {
+                return effectcraft_export::export_continuous_spill_async(&j, &mut report).await.map(export_result).map_err(export_error);
             }
             let made = if even {
                 effectcraft_export::export_even_groups_async(&j, &mut report).await

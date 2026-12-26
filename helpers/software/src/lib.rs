@@ -1,13 +1,16 @@
 //! Native Linux trial. The installed encoder itself is the isolated child.
-//! No provider discovery, export policy, fallback, muxing or publication here.
+//! No provider discovery or automatic fallback. The optional ladder trial writes provisional IVF.
 #![cfg(target_os = "linux")]
 
+pub mod ladder;
 mod packets;
 mod process;
 mod provider;
 mod ring;
+mod scene;
 
 pub use ring::{CapabilityReceipt, PlanesMut, RingUsage, encode_into, probe};
+pub use scene::SceneNoise;
 
 use std::fs::File;
 use std::io;
@@ -20,6 +23,8 @@ pub enum Provider {
     SvtAv1P10,
     /// Experimental denoise and decoder-side grain synthesis on noisy footage.
     SvtAv1P10Grain8,
+    /// Denoise strength estimated from the opening picture of a noisy shot.
+    SvtAv1SceneGrain(SceneNoise),
     AomAv1Realtime8,
     /// A new output texture for clean masters. No analysis or denoising.
     AomAv1LumaGrain,
@@ -52,7 +57,7 @@ impl Provider {
     }
 
     pub fn requests_film_grain(self) -> bool {
-        matches!(self, Self::SvtAv1P10Grain8 | Self::AomAv1LumaGrain)
+        matches!(self, Self::SvtAv1P10Grain8 | Self::SvtAv1SceneGrain(_) | Self::AomAv1LumaGrain)
     }
 
     pub fn is_hevc(self) -> bool {
@@ -195,6 +200,12 @@ pub struct Install<'a> {
 /// encoders. The caller launches the returned descriptor, never the pathname.
 pub fn pinned_svt_sidecar(install: &Install<'_>, sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>) -> io::Result<File> {
     provider::pinned_program("effectcraft-svt", install, sha256)
+}
+
+/// Pin the operator's separate FFmpeg installation for the Vulkan compute
+/// trial. This does not register a provider with the live video protocol.
+pub fn pinned_ffmpeg(install: &Install<'_>, sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>) -> io::Result<File> {
+    provider::pinned_program("ffmpeg", install, sha256)
 }
 
 /// One owned, tightly packed 8-bit frame. PTS units are 1/fps_num seconds.

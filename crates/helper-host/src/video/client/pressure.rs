@@ -1,11 +1,17 @@
 //! Validate optional helper timing data against the host's own packet history.
+//! For AMF/QSV, count dependent submissions separately from fresh uploads.
 //! A packet may spill to a later exchange slot after its VT callback, so
 //! outstanding host packets bound (but need not equal) the VT backlog.
 use serde::Deserialize;
 
+pub(super) fn auto_depth(bytes: u64) -> u64 {
+    (128_u64 << 20).checked_div(bytes).unwrap_or(0).saturating_sub(1).min(8)
+}
+
 #[derive(Default)]
 pub(super) struct Observed {
     replies: u64,
+    amf_qsv_dependencies: Option<u64>,
     slot_waits: u64,
     slot_time: std::time::Duration,
     peak: u64,
@@ -40,7 +46,56 @@ struct Queue {
     baseline_mfps: u64,
 }
 
+#[derive(Deserialize)]
+struct Uploads {
+    frames: Option<u64>,
+    #[serde(default, deserialize_with = "super::probe::named_object")]
+    amf_qsv_overlap_v1: Option<Overlap>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Overlap {
+    ready: u64,
+    ahead: u64,
+    dependent: u64,
+    fallback: u64,
+    wait_ns: u64,
+}
+
 impl Observed {
+    pub(super) fn amf_qsv() -> Self {
+        Self { amf_qsv_dependencies: Some(0), ..Self::default() }
+    }
+
+    pub(super) fn dependent_input(&mut self) {
+        if let Some(count) = &mut self.amf_qsv_dependencies {
+            *count += 1;
+        }
+    }
+
+    fn overlap(&self, line: &str, dependencies: u64) -> Result<Option<String>, &'static str> {
+        let done: Uploads = serde_json::from_str(line).map_err(|_| "invalid AMF/QSV upload receipt")?;
+        let Some(q) = done.amf_qsv_overlap_v1 else { return Ok(None) };
+        // Frame zero has no preceding write. A ready write can precede
+        // either input type. Only fresh uploads can use the spare.
+        let transitions = self.replies.saturating_sub(1);
+        let fresh = u128::from(q.ahead) + u128::from(q.fallback);
+        if done.frames != Some(self.replies)
+            || dependencies > transitions
+            || q.dependent > dependencies
+            || fresh > u128::from(transitions - dependencies)
+            || fresh + u128::from(q.ready) + u128::from(q.dependent) != u128::from(transitions)
+            || (self.replies == 0 && q.wait_ns != 0)
+        {
+            return Err("inconsistent AMF/QSV upload receipt");
+        }
+        Ok(Some(format!(
+            "AMF/QSV helper reported {} inputs, {} reads ahead, {} writes ready, {} dependent waits, {} spare refusals, write waits {} ns, host slot waits {} ({} ns)",
+            self.replies, q.ahead, q.ready, q.dependent, q.fallback, q.wait_ns, self.slot_waits, self.slot_time.as_nanos()
+        )))
+    }
+
     pub(super) fn slot_wait(&mut self, elapsed: std::time::Duration) {
         self.slot_waits += 1;
         self.slot_time = self.slot_time.saturating_add(elapsed);
@@ -56,6 +111,9 @@ impl Observed {
     }
 
     pub(super) fn summary(&self, line: &str, delay: u64, bytes: u64) -> Result<Option<String>, &'static str> {
+        if let Some(dependencies) = self.amf_qsv_dependencies {
+            return self.overlap(line, dependencies);
+        }
         let done: Flushed = serde_json::from_str(line).map_err(|_| "invalid VT queue receipt")?;
         let Some(q) = done.vt_queue_v1 else { return Ok(None) };
         let live = self.replies.saturating_sub(1);
@@ -79,7 +137,7 @@ impl Observed {
             || (q.windows == 0 && (q.trial || q.sampled_mfps != 0 || q.baseline_mfps != 0))
             || (q.trial && q.target <= q.sampled_depth)
             || (!q.auto && (q.target != q.cap || q.windows != 0))
-            || (q.auto && (128_u64 << 20).checked_div(bytes).unwrap_or(0).saturating_sub(1).min(8) != q.cap)
+            || (q.auto && auto_depth(bytes) != q.cap)
         {
             return Err("inconsistent VT queue receipt");
         }
@@ -105,6 +163,30 @@ impl Observed {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn read_ahead_is_bounded_by_independent_uploads_after_frame_zero() {
+        let mut observed = Observed::amf_qsv();
+        for i in 0..4 {
+            observed.packets(Some(i), 1, 1);
+        }
+        observed.dependent_input();
+        observed.dependent_input();
+        observed.packets(None, 0, 1);
+        let receipt = json!({"frames":4, "amf_qsv_overlap_v1":{"ready":1, "ahead":1, "dependent":1, "fallback":0, "wait_ns":99}});
+        let summary = |v: &serde_json::Value| observed.summary(&v.to_string(), 1, 4096);
+        assert!(summary(&receipt).unwrap().is_some());
+        assert!(summary(&json!({"frames":4})).unwrap().is_none());
+        for (pointer, value) in [("/frames", 3), ("/amf_qsv_overlap_v1/ready", u64::MAX), ("/amf_qsv_overlap_v1/ahead", 0)] {
+            let mut bad = receipt.clone();
+            *bad.pointer_mut(pointer).unwrap() = json!(value);
+            assert!(summary(&bad).is_err());
+        }
+        let mut impossible = receipt;
+        impossible["amf_qsv_overlap_v1"]["dependent"] = json!(0);
+        impossible["amf_qsv_overlap_v1"]["ahead"] = json!(2);
+        assert!(summary(&impossible).is_err());
+    }
 
     #[test]
     fn spill_is_allowed_but_invented_depth_frames_and_waits_are_not() {

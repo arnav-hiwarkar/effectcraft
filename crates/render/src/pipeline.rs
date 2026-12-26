@@ -6,8 +6,9 @@ std::thread_local! {
 
 use super::accel::{Accelerator, Backend, CpuFx, FxStep, FxTarget};
 use super::canvas::Canvas;
+use super::disk_cache::Frame8;
 use super::footage::{FootageSource, RenderRead, continuously_rasterised};
-use super::frames::{blend_frames, cineon_frame, content_bounds, field_frame, frame_blend_mode, frame_position, frame_size, interpret_pixels, roi_inside};
+use super::frames::{blend_frames, cineon_frame, content_bounds, field_with, frame_blend_mode, frame_position, frame_size, interpretation, map_image, roi_inside};
 use super::fx_host::{FxHost, essential_overrides, has_essential_overrides, instance_controls};
 use super::opts::{Collapse3d, LayerTiming, MAX_THROUGH, RenderOpts, Through};
 use super::reads::{ReadFiles, ReadLog};
@@ -25,6 +26,7 @@ pub(crate) struct EffectStack {
     /// Nonzero resumes an already aligned, quantised input in effect space.
     pub first: usize,
     pub adjustment: bool,
+    pub window: Option<effectcraft_effects::AdjustmentWindow>,
     pub limit: usize,
     pub origin: [f64; 2],
 }
@@ -146,6 +148,30 @@ pub struct MediaOverride {
 
 // One bit per writer and two column bits per writer (its left and right edges).
 const MAX_SOLID_LAYERS: usize = u64::BITS as usize;
+
+// These two built-in effects read only their own pixels. In particular,
+// accepting an arbitrary effect here could hide a required footage error.
+// The caller rejects animated properties and expressions on the whole layer.
+fn local_solid_blurs(layer: &Layer) -> bool {
+    use effectcraft_project::{GroupKind, Node};
+
+    let Some(effects) = layer.effects() else { return true };
+    effects.children.iter().all(|node| {
+        let Node::Group(group) = node else { return false };
+        let GroupKind::Effect { effect } = &group.kind else { return false };
+        let number = |name, lo, hi| {
+            group.get(name).is_some_and(|p| matches!(p.value, Value::Scalar(n) if (lo..=hi).contains(&n)))
+        };
+        let known = match effect.as_str() {
+            "ec.blur.gaussian" => group.children.len() == 3 && number("blurriness", 0.0, 30000.0),
+            "ec.blur.fastbox" => group.children.len() == 4 && number("radius", 0.0, 3000.0) && number("iterations", 1.0, 50.0),
+            _ => false,
+        };
+        known
+            && group.get("dimensions").is_some_and(|p| matches!(p.value, Value::Enum(0..=2)))
+            && group.get("repeatEdge").is_some_and(|p| matches!(p.value, Value::Bool(_)))
+    })
+}
 
 /// Bit i is set when rectangle i owns at least one pixel after all later
 /// rectangles overwrite it. Supply up to 64 nonempty, opaque rectangles in
@@ -328,6 +354,7 @@ impl<'a> Renderer<'a> {
             accel: None,
             clip: None,
             part: None,
+            compact: None,
             job: None,
             effect_plan: None,
             depth: 0,
@@ -1086,12 +1113,18 @@ impl<'a> Renderer<'a> {
     /// that arithmetic for a known quantised, finite stack: subtracting infinities,
     /// adding zero to -0 and round-tripping through blend space can all change bits.
     fn identity_adjustments(&self, ctx: &EvalCtx, visible: &[&Layer]) -> bool {
-        self.aligned_solids(ctx, visible, |_, _, _| true)
+        self.aligned_solids(ctx, visible, false, |_, _, _| true)
     }
 
     /// Independent, static, quantised solids. Test each opacity and translated rectangle
     /// while its transform is available, stopping at the first mismatch.
-    fn aligned_solids(&self, ctx: &EvalCtx, visible: &[&Layer], mut accept: impl FnMut(&Layer, f64, (f64, f64, u32, u32)) -> bool) -> bool {
+    fn aligned_solids(
+        &self,
+        ctx: &EvalCtx,
+        visible: &[&Layer],
+        allow_local_blurs: bool,
+        mut accept: impl FnMut(&Layer, f64, (f64, f64, u32, u32)) -> bool,
+    ) -> bool {
         self.depth == 0
             && self.pipe.levels.is_some()
             && !self.pipe.linear
@@ -1110,8 +1143,8 @@ impl<'a> Renderer<'a> {
                     || layer.preserve_transparency
                     || layer.layer_styles().is_some()
                     || layer.masks().is_some_and(|m| !m.children.is_empty())
-                    || layer.effects().is_some_and(|fx| !fx.children.is_empty())
                     || layer.props.any_animated()
+                    || (layer.effects().is_some_and(|fx| !fx.children.is_empty()) && !(allow_local_blurs && local_solid_blurs(layer)))
                     || !s.color.iter().all(|v| v.to_bits() <= 1.0f32.to_bits())
                 {
                     return false;
@@ -1152,11 +1185,19 @@ impl<'a> Renderer<'a> {
         {
             return None;
         }
-        // A plain solid has zero buffer offset, so its layer matrix is its actual warp.
+        // Blur can spill beyond a solid's nominal extent. Never feed a
+        // blurred source rectangle into the general rectangle union proof.
+        let (front, below) = visible.split_last()?;
+        let has_effects = |layer: &&Layer| layer.effects().is_some_and(|fx| !fx.children.is_empty());
+        if has_effects(front) {
+            return None;
+        }
+        let blurred = below.iter().any(has_effects);
+        // Only the unfiltered front solid can prove full coverage here.
         let mut rects = [color::PxRect { x0: 0, y0: 0, x1: 0, y1: 0 }; MAX_SOLID_LAYERS];
         let mut count = 0;
         let mut coincident = true;
-        let eligible = self.aligned_solids(ctx, visible, |layer, opacity, (x, y, w, h)| {
+        let eligible = self.aligned_solids(ctx, visible, blurred, |layer, opacity, (x, y, w, h)| {
             if opacity != 1.0
                 || layer.switches.frame_blend != FrameBlend::Off
                 || layer.switches.sampling != effectcraft_project::Sampling::Bilinear
@@ -1168,6 +1209,9 @@ impl<'a> Renderer<'a> {
                 || y + f64::from(h) > f64::from(canvas.height)
             {
                 return false;
+            }
+            if blurred {
+                return !std::ptr::eq(layer, *front) || (x == 0.0 && y == 0.0 && w == canvas.width && h == canvas.height);
             }
             // aligned_solids proved integral translations, and both ends fit above.
             let (x0, y0) = (x as u32, y as u32);
@@ -1194,7 +1238,7 @@ impl<'a> Renderer<'a> {
         if ids.windows(2).any(|pair| pair[0] == pair[1]) {
             return None;
         }
-        Some(if coincident { 1u64 << (count - 1) } else { solid_writers(&rects[..count]) })
+        Some(if blurred || coincident { 1u64 << (visible.len() - 1) } else { solid_writers(&rects[..count]) })
     }
 
     /// Draw a comp's layers (bottom to top) into `canvas` (blending space).
@@ -1283,13 +1327,20 @@ impl<'a> Renderer<'a> {
         self.apply_effects_timed(ctx, layer, buf, adjustment, usize::MAX, None)
     }
 
+    /// A covered rectangle of the comp is already in adjustment effect space.
+    /// Keep the raster origin separate from the comp and layer transforms.
+    pub(crate) fn adjust_window(&self, ctx: &EvalCtx, layer: &Layer, buf: Buf, window: effectcraft_effects::AdjustmentWindow) -> Buf {
+        let stack = EffectStack { first: 0, adjustment: true, window: Some(window), limit: usize::MAX, origin: [0.0; 2] };
+        self.effect_space_stack(ctx, layer, buf, stack, None)
+    }
+
     /// Run the first `limit` effects of the layer's stack (by position; disabled ones count) on
     /// `buf` (layer space, or the comp below for an adjustment layer).
     fn apply_effects_timed(&self, ctx: &EvalCtx, layer: &Layer, mut buf: Buf, adjustment: bool, limit: usize, timing: Option<&mut Vec<(String, f64)>>) -> Buf {
         // The comp below an adjustment layer is not in its layer space: it stays as it is.
         let origin = if adjustment { [0.0; 2] } else { ctx.effect_bounds(layer).1 };
         buf.rebase(origin);
-        let mut out = self.effect_space_stack(ctx, layer, buf, EffectStack { first: 0, adjustment, limit, origin }, timing);
+        let mut out = self.effect_space_stack(ctx, layer, buf, EffectStack { first: 0, adjustment, window: None, limit, origin }, timing);
         out.rebase([-origin[0], -origin[1]]);
         out
     }
@@ -1314,7 +1365,7 @@ impl<'a> Renderer<'a> {
         mut timing: Option<&mut Vec<(String, f64)>>,
         target: &mut dyn FxTarget,
     ) {
-        let EffectStack { first, adjustment, limit, origin } = stack;
+        let EffectStack { first, adjustment, window, limit, origin } = stack;
         if !layer.switches.effects {
             return;
         }
@@ -1347,7 +1398,7 @@ impl<'a> Renderer<'a> {
             })
         };
         if first == 0 && !adjustment && video().next().is_some() {
-            if video().all(|(s, g)| s.skips_cover_for(|| self.effect_params(ctx, layer, g))) {
+            if video().all(|(s, g)| self.skips_cover(s, || self.effect_params(ctx, layer, g))) {
                 target.align(layer_size);
             } else {
                 target.cover(layer_size);
@@ -1376,6 +1427,7 @@ impl<'a> Renderer<'a> {
         });
         let host = FxHost { r: self, ctx, layer, origin, index: 0, original: original.as_ref(), aux: &Default::default() };
         let env = EffectEnv {
+            adjustment_window: window,
             masks: &mask_shapes,
             host: Some(&host),
             comp_time: ctx.time.seconds(),
@@ -1590,7 +1642,7 @@ impl<'a> Renderer<'a> {
                 let SolidGrid { scale, width, height, pixel } = self.solid_grid(layer)?;
                 Some(Buf { img: Image::filled(width, height, pixel), offset: [0.0; 2], scale })
             }
-            LayerSource::Comp { item } => self.kept_for_job(self.nested_source_key(ctx, layer), |r| r.nested_source(ctx, layer, *item)),
+            LayerSource::Comp { item } => self.kept_for_job(self.nested_buf_key(ctx, layer), |r| r.nested_buf(ctx, layer, *item)),
             LayerSource::Footage { item } => {
                 let item = ctx.media_item(layer, *item);
                 let it = self.project.item(item)?;
@@ -1611,7 +1663,7 @@ impl<'a> Renderer<'a> {
                     }
                 }
                 // 8 bpc plain footage: made from the footage's 8-bit levels, no float frame.
-                if quantized && let Some(buf) = self.footage_buf8(ctx, layer, item, self.proxy_for(item).unwrap_or(f), f, ctx.source_time(layer)) {
+                if quantized && let Some(buf) = self.footage_buf8(ctx, layer, item, f) {
                     return Some(buf);
                 }
                 let Some((img, pf)) = self.required(|| self.footage_picture_of(ctx, layer, item, f)) else {
@@ -1736,18 +1788,7 @@ impl<'a> Renderer<'a> {
         let c = self.pipe.media_in(f);
         match self.footage_layout(&img, w, h) {
             FootageLayout::Native { scale } => {
-                let img = match (quantized, &c) {
-                    // A blended frame may already own its pixels. Keep them when the
-                    // native float copy would neither transform nor quantise them.
-                    (_, None) if self.pipe.levels.is_none() => Arc::unwrap_or_clone(img),
-                    (true, _) => self.pipe.copy_converted(&img, c.as_ref()),
-                    (false, Some(c)) => {
-                        let mut img = (*img).clone();
-                        color::convert(&mut img, c);
-                        img
-                    }
-                    (false, None) => (*img).clone(),
-                };
+                let img = self.pipe.native_footage(img, c.as_ref(), quantized);
                 Buf { img, offset: [0.0; 2], scale }
             }
             FootageLayout::Resample { width, height, scale } => {
@@ -1773,8 +1814,16 @@ impl<'a> Renderer<'a> {
     // ponytail: the media pool keeps the 8-bit and the float frame as separate entries, so a
     // movie shown by both a plain and a masked layer in one 8 bpc comp is decoded twice per
     // frame; derive one from the other in the pool if a comp like that turns out common.
-    #[allow(clippy::too_many_arguments)]
-    fn footage_buf8(&self, ctx: &EvalCtx, layer: &Layer, item: ItemId, pf: &Footage, f: &Footage, t: Tick) -> Option<Buf> {
+    fn footage_buf8(&self, ctx: &EvalCtx, layer: &Layer, item: ItemId, f: &Footage) -> Option<Buf> {
+        let (fr, scale) = self.footage_levels(ctx, layer, item, f)?;
+        use rayon::prelude::*;
+        let data = fr.rgba.as_chunks::<4>().0.par_iter().map(|&p| effectcraft_raster::expand_u8(p)).collect();
+        Some(Buf { img: Image { width: fr.width, height: fr.height, data }, offset: [0.0; 2], scale })
+    }
+
+    fn footage_levels(&self, ctx: &EvalCtx, layer: &Layer, item: ItemId, f: &Footage) -> Option<(Arc<Frame8>, f64)> {
+        let pf = self.proxy_for(item).unwrap_or(f);
+        let t = ctx.source_time(layer);
         let plain = self.pipe.levels == Some(255.0)
             && Self::prequantized_footage(layer)
             && self.pipe.media_in(pf).is_none()
@@ -1800,9 +1849,35 @@ impl<'a> Renderer<'a> {
         if px.len() != n {
             return None;
         }
-        use rayon::prelude::*;
-        let data = px.par_iter().map(|&p| effectcraft_raster::expand_u8(p)).collect();
-        Some(Buf { img: Image { width: fr.width, height: fr.height, data }, offset: [0.0; 2], scale })
+        Some((fr, scale))
+    }
+
+    /// A movie's native premultiplied levels before CPU expansion, and the
+    /// scale of its layer buffer. Leave cached, interpreted and partial inputs
+    /// to the normal layer path. The read still belongs to this frame's log.
+    pub fn movie_levels(&self, ctx: &EvalCtx, layer: &Layer) -> Option<(Arc<Frame8>, f64)> {
+        let LayerSource::Footage { item } = &layer.source else { return None };
+        if self.pipe.levels != Some(255.0)
+            || self.opts.roi.is_some()
+            || ctx.effects_in_comp(layer)
+            || !Self::prequantized_footage(layer)
+            || layer.props.get("timeRemap").is_some_and(|p| p.has_expression())
+        {
+            return None;
+        }
+        let item = ctx.media_item(layer, *item);
+        let ItemKind::Footage(f) = &self.project.item(item)?.kind else { return None };
+        if !f.has_video || f.kind != FootageKind::Video || self.proxy_for(item).is_some() || self.layer_is_static(ctx, layer) {
+            return None;
+        }
+        if let Some(cache) = self.cache {
+            let (scale, draft, blur) = (self.raster_scale(ctx, layer), self.opts.draft, self.mb_on(ctx, layer));
+            let content = self.content_key(ctx, layer, cache::layer_key(ctx, layer, scale, draft, blur));
+            if content.is_some_and(|key| cache.holds(key)) || self.whole_layer_input_key(ctx, layer, 0).is_some_and(|key| cache.holds(key)) {
+                return None;
+            }
+        }
+        self.footage_levels(ctx, layer, item, f)
     }
 
     /// The layer's source is footage that [`Renderer::source`] hands over already quantised
@@ -1986,7 +2061,7 @@ impl<'a> Renderer<'a> {
             let dominant_upper = f.fields == effectcraft_project::FieldOrder::UpperFirst;
             // Upper field = even lines (0, 2, …).
             let parity = if (i % 2 == 0) == dominant_upper { 0 } else { 1 };
-            return Some(Arc::new(interpret_pixels(&field_frame(&img, parity), f, self.pipe.linear_footage_space(f))));
+            return Some(Arc::new(field_with(&img, parity, interpretation(f, self.pipe.linear_footage_space(f)))));
         }
         // Interpretation is per pixel but not linear: it runs on the frame before resampling.
         let per_pixel = f.invert_alpha || f.linear_light_applies();
@@ -1996,7 +2071,7 @@ impl<'a> Renderer<'a> {
             Some(rows) => self.read(|| self.footage.frame_rows(item, f, t, size, self.pipe.float_curve(f), rows)).map(|img| cineon_frame(img, f))?,
             None => self.footage_frame_raw(ctx, layer, item, f, t, size)?,
         };
-        if per_pixel { Some(Arc::new(interpret_pixels(&img, f, self.pipe.linear_footage_space(f)))) } else { Some(img) }
+        if per_pixel { Some(Arc::new(map_image(img, interpretation(f, self.pipe.linear_footage_space(f))))) } else { Some(img) }
     }
 
     /// The footage frame at source time `t` after frame blending: the average of the source frames one comp frame spans, else a blend of the two neighbouring frames, else the plain frame.
@@ -2020,13 +2095,19 @@ impl<'a> Renderer<'a> {
                 }
                 // Log scans are converted before they blend: the conversion is not linear.
                 let ((a, b), files) = self.recorded(key, |r| {
-                    let frame = |i| r.required(|| r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(i), None, float))).map(|a| cineon_frame(a, f));
+                    let scan = super::frames::scan::Scan::new(f);
+                    let frame = |i| {
+                        let img = r.required(|| r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(i), None, float)))?;
+                        Some(match &scan {
+                            Some(scan) => scan.frame(img),
+                            None => img,
+                        })
+                    };
                     (frame(i), frame(i + 1))
                 });
                 if let (Some(a), Some(b)) = (&a, &b) {
                     let img = blend_frames(mode, a, b, w as f32);
-                    let _kept = self.keep(key, Arc::new(Buf { img: img.clone(), offset: [0.0; 2], scale: 1.0 }), &files);
-                    return Some(Arc::new(img));
+                    return Some(self.retain_blend(key, img, &files));
                 }
                 // Preview can use either neighbour, but never cache it as a complete blend, nor
                 // anything made from it (the layer's input, its buffers, a nested comp's): a
@@ -2039,6 +2120,16 @@ impl<'a> Renderer<'a> {
             }
         }
         self.read(|| self.footage.frame_with(item, f, t, size, float)).map(|img| cineon_frame(img, f))
+    }
+
+    /// Offer the original pixels to the cache. Take them back when storage
+    /// was refused or another worker won the race. In that race the current
+    /// render still uses its own pixels, with the usual combined read log.
+    pub(crate) fn retain_blend(&self, key: Option<u64>, img: Image, files: &Arc<ReadFiles>) -> Arc<Image> {
+        let Some(key) = key else { return Arc::new(img) };
+        let own = Arc::new(Buf { img, offset: [0.0; 2], scale: 1.0 });
+        drop(self.keep(Some(key), own.clone(), files));
+        Arc::new(Arc::unwrap_or_clone(own).img)
     }
 
     /// Is footage layer `layer` read in part ([`Renderer::footage_rows`]).
@@ -2075,9 +2166,9 @@ impl<'a> Renderer<'a> {
             let mut acc: Option<Image> = None;
             let mut total = 0.0;
             let mut complete = true;
+            let scan = super::frames::scan::Scan::new(f);
             for (j, w) in frames {
-                let Some(img) = r.required(|| r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(j), size, float))).map(|a| cineon_frame(a, f))
-                else {
+                let Some(img) = r.required(|| r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(j), size, float))) else {
                     complete = false;
                     r.note_picture_failure(f);
                     continue;
@@ -2087,11 +2178,15 @@ impl<'a> Renderer<'a> {
                     continue;
                 }
                 let wf = w as f32;
-                sum.data.par_iter_mut().zip(img.data.par_iter()).for_each(|(s, p)| {
-                    for (a, b) in s.iter_mut().zip(p) {
-                        *a += b * wf;
-                    }
-                });
+                if let Some(scan) = &scan {
+                    scan.accumulate(sum, &img, wf);
+                } else {
+                    sum.data.par_iter_mut().zip(img.data.par_iter()).for_each(|(s, p)| {
+                        for (a, b) in s.iter_mut().zip(p) {
+                            *a += b * wf;
+                        }
+                    });
+                }
                 total += w;
             }
             (acc, total, complete)
@@ -2117,10 +2212,9 @@ impl<'a> Renderer<'a> {
         // A later render (a strict one too) must retry every sample omitted from a preview: not
         // kept here, nor in the buffers made from it.
         if complete {
-            let _kept = self.keep(key, Arc::new(Buf { img: img.clone(), offset: [0.0; 2], scale: 1.0 }), &files);
-        } else {
-            self.note_partial();
+            return Some(self.retain_blend(key, img, &files));
         }
+        self.note_partial();
         Some(Arc::new(img))
     }
 
@@ -2355,19 +2449,54 @@ impl<'a> Renderer<'a> {
                 && let Some((input, first)) = r.planned_input(ctx, layer)
             {
                 let origin = ctx.effect_bounds(layer).1;
-                let stack = EffectStack { first, adjustment: false, limit: usize::MAX, origin };
+                let stack = EffectStack { first, adjustment: false, window: None, limit: usize::MAX, origin };
                 let mut out = r.effect_space_stack(ctx, layer, Arc::unwrap_or_clone(input), stack, None);
                 out.rebase([-origin[0], -origin[1]]);
                 return Some(out);
             }
             // (the picture a layer that holds still is made of is not wanted again)
             let source = if nested.is_some() { Renderer { job: None, part: None, ..*r } } else { Renderer { ..*r } };
-            let buf = source.effect_source(ctx, layer)?;
+            let source = Renderer { compact: r.compact_for(ctx, layer), ..source };
+            let mut buf = source.effect_source(ctx, layer)?;
+            if r.trims(ctx, layer) {
+                buf.trim();
+            }
             Some(r.apply_effects_timed(ctx, layer, buf, false, usize::MAX, timing.map(|t| &mut t.effects)))
         });
         let files = if nested.is_some() { self.unkeyed(&files) } else { files };
         let (buf, files) = self.keep(key, Arc::new(buf?), &files);
         Some((buf, key, files))
+    }
+
+    /// Echo makes its picture of the layer's own pictures alone, as large as those are.
+    fn skips_cover(&self, spec: &effectcraft_effects::EffectSpec, params: impl FnOnce() -> Params) -> bool {
+        (spec.id == "ec.time.echo" && self.active_accel().is_none()) || spec.skips_cover_for(params)
+    }
+
+    /// Is what follows for `layer` worth finding the transparent margins of its picture (most of a
+    /// precomp the size of the frame often is), and the same without them? Text and shapes come
+    /// without any. An effect that needs the whole layer rectangle would only put them back.
+    pub(crate) fn trims(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
+        if !matches!(layer.source, LayerSource::Comp { .. } | LayerSource::Footage { .. } | LayerSource::Solid { .. })
+            || layer.switches.adjustment
+            || layer.is_3d()
+            || self.part.is_some()
+            || self.active_accel().is_some()
+            || styles::active(ctx, layer)
+        {
+            return false;
+        }
+        let mut effects = false;
+        for g in layer.effects().filter(|_| layer.switches.effects).into_iter().flat_map(|fx| fx.groups()).filter(|g| g.enabled) {
+            let GroupKind::Effect { effect } = &g.kind else { continue };
+            let Some(spec) = effectcraft_effects::find(effect).filter(|s| !effectcraft_effects::audio_fx::is_audio_effect(s.id)) else { continue };
+            // (an expression may keep state: its values are not asked for twice)
+            if g.any_prop(&mut |p| p.has_expression()) || !self.skips_cover(spec, || self.effect_params(ctx, layer, g)) {
+                return false;
+            }
+            effects = true;
+        }
+        effects || self.mb_on(ctx, layer) || layer.track_matte.is_some() || layer.preserve_transparency
     }
 
     /// Whether [`Self::layer_input`] of `layer` (through its first `effects` effects) is kept in the
@@ -2406,17 +2535,21 @@ impl<'a> Renderer<'a> {
     }
 
     fn whole_layer_input(&self, ctx: &EvalCtx, layer: &Layer, effects: usize) -> Option<Arc<Buf>> {
-        let key = self.whole_layer_input_key(ctx, layer, effects);
+        let compact = self.compacts(ctx, layer);
+        let key = self.whole_layer_input_key(ctx, layer, effects).map(|k| if compact { cache::derive(k, 0x7219) } else { k });
         if let Some((b, _)) = self.cached(key) {
             return Some(b);
         }
         let (buf, files) = self.recorded(key, |r| {
             let ctx = &r.with_reads(ctx);
             let mut buf = r.effect_source(ctx, layer)?;
+            if compact {
+                buf.trim();
+            }
             let origin = ctx.effect_bounds(layer).1;
             buf.rebase(origin);
             if effects > 0 {
-                buf = r.effect_space_stack(ctx, layer, buf, EffectStack { first: 0, adjustment: false, limit: effects, origin }, None);
+                buf = r.effect_space_stack(ctx, layer, buf, EffectStack { first: 0, adjustment: false, window: None, limit: effects, origin }, None);
             }
             Some(buf)
         });

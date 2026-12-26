@@ -178,3 +178,72 @@ movies with and without sparse writes. Its bands are known by construction.
 The Rust regression cases separately cover the block scanner, both lease
 representations, geometry, cross-plane bounds, release and packet credit,
 and write failure. All new cases are unexecuted.
+
+## Static AV1 delivery hypothesis after 1fb7026f9
+
+The fork now preflights a single CPU picture for some hardware adapters.
+The current SVT lease and sparse uploads still import and encode every
+tick. The libaom loop retains raw pictures and restarts on change. For
+a verified static movie we can use the SVT ring itself as the comparison
+source and close the codec after one group. A 600-frame title with 24
+frames per key interval would encode 24 real pictures plus the existing
+probe, instead of 600 plus the probe. That is an analytic 24× reduction
+in encode calls including the probe. The cold wall target of 10× still
+needs nearly all baseline time in encoding and a cheap render and mux.
+
+The [AV1 specification](https://aomediacodec.github.io/av1-spec/) defines
+a fresh coded sequence at a shown key. The [AV1 MP4 binding](https://aomediacodec.github.io/av1-isobmff/)
+requires a sequence header before the first shown key in a sync sample.
+Use only a complete closed low-delay group starting there. Preserve the
+original key spacing, one sample per tick, timestamps and audio. No arbitrary
+inter-packet substitution, show-existing rewrite or SDK change.
+
+Challenge an explicit pinned P8 experiment with 2–600 frames, at least
+two complete groups and no partial tail. Require a static CPU hint before
+open. Independently prove final I420 equality by retained generation or
+full plane comparison against immutable slot zero. Abort on any change,
+bad release, sequence disagreement, missing EOS, cancellation, excess
+group bytes or truncated movie. Recheck every emitted packet in the usual
+export validator. Limit group payload to its requested bitrate budget
+and 8 MiB. Repetition restarts rate history and may change quality.
+
+Disprove on cold matched-quality wall and bytes vs ordinary P8 for long
+titles, single cards, static heavy compositions and UHD. Seek each key,
+compare independent decoded groups, verify fractional timestamps and audio.
+Challenge late chroma pulses, unknown preflight, moving cards, demo, footage,
+alpha, deep or odd outputs. Declines do not count as wins. Reject promotion
+on any incorrect frame or if the existing rate and quality gates fail.
+
+### Trying static delivery
+
+For a Linux AV1 MP4 bitrate job, select
+`--video-helper svt-shm-p8-hold@sha256:HEX=/opt/enc/effectcraft-svt`
+with the full digest of the trusted SVT1 binary. Compare with
+`svt-shm-p8` using the same pin. This changes the encoded stream.
+Use a strict CPU render with one unchanging composition, no per-frame
+timing capture, even dimensions and limited-range Rec.709 I420. For
+example, request 600 frames and key spacing 24. A successful run should
+report 24 replayed groups (576 frames) in addition to the original group.
+The startup hint scans at most 600 frames. Missing proof, partial groups
+and incompatible requests decline before opening this helper. Normal
+adapter selection can then continue. No changes to the existing presets.
+
+The host sends the original key interval as the SVT1 frame count and
+checks the same probe and display geometry as P8. It reads fresh input
+against the first slot in small chunks. Once both slots contain the same
+verified picture they stay unchanged. A retained lease or three completely
+compared empty spans also prove equality at exactly i−2. A nonempty
+patch requests a full comparison. During the first group the existing
+release and packet credits apply. Only after successful exit may the host
+replay. The exporter validates all output, including the replay count and
+each repeated header. After input begins, a mismatch, a failed drain or
+an over-budget group fails the staged export. There is no midstream
+switch. The rate cap is a group average on MP4 video payload. It cannot
+establish quality, peak bitrate or decoder buffer behavior.
+
+The Rust socket cases use native AV1 samples with delayed delivery,
+fractional timestamps, fresh decoder seeks, missing drain receipt,
+insufficient budget, stale generation and a last-byte chroma change.
+The independent SVT wire exercise compares concatenated closed groups
+with separate libdav1d decodes. Both are source additions only. Actual
+SVT output, end-to-end wall, playback, audio sync and BD remain unmeasured.

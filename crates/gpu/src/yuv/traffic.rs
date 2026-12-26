@@ -41,6 +41,8 @@ pub(super) enum Path {
     TemporarySurface,
     Rgba,
     Vp9Alpha,
+    Master422,
+    Master444,
 }
 
 /// Cumulative byte counts for packed movie conversions on one context.
@@ -53,7 +55,7 @@ pub struct PackedTraffic {
     pub submitted_pixels: u64,
     /// Pixels mapped again without a packing dispatch or staging copy.
     pub held_pixels: u64,
-    /// Logical RGBA32F taps including repeated mean-colour edges and transparent filter taps.
+    /// Logical bytes from RGBA8 or RGBA32F taps including repeated mean-colour edges and transparent filter taps.
     pub texture_reads: u64,
     /// Includes the padding subset reported in `padding`.
     pub storage_writes: u64,
@@ -93,6 +95,8 @@ pub struct PackedTraffic {
     pub temporary_surface: PackedPathTraffic,
     pub rgba: PackedPathTraffic,
     pub vp9_alpha: PackedPathTraffic,
+    pub master_422: PackedPathTraffic,
+    pub master_444: PackedPathTraffic,
 }
 
 impl PackedTraffic {
@@ -106,6 +110,8 @@ impl PackedTraffic {
             Path::TemporarySurface => &mut self.temporary_surface,
             Path::Rgba => &mut self.rgba,
             Path::Vp9Alpha => &mut self.vp9_alpha,
+            Path::Master422 => &mut self.master_422,
+            Path::Master444 => &mut self.master_444,
         }
     }
 
@@ -137,11 +143,11 @@ impl crate::GpuContext {
 }
 
 impl YuvPipe {
-    pub(super) fn submitted(&self, path: Path, size: u64, active: u64, loads: u64, pixels: u64, staged: u64) {
+    pub(super) fn submitted(&self, path: Path, size: u64, active: u64, read_bytes: u64, pixels: u64, staged: u64) {
         let mut t = self.traffic.lock().unwrap_or_else(PoisonError::into_inner);
         t.submissions = t.submissions.saturating_add(1);
         t.submitted_pixels = t.submitted_pixels.saturating_add(pixels);
-        t.texture_reads = t.texture_reads.saturating_add(loads * 16);
+        t.texture_reads = t.texture_reads.saturating_add(read_bytes);
         t.storage_writes = t.storage_writes.saturating_add(size);
         t.padding = t.padding.saturating_add(size - active);
         t.staging_reads = t.staging_reads.saturating_add(staged);
@@ -149,7 +155,7 @@ impl YuvPipe {
         let route = t.path(path);
         route.frames = route.frames.saturating_add(1);
         route.pixels = route.pixels.saturating_add(pixels);
-        route.texture_reads = route.texture_reads.saturating_add(loads * 16);
+        route.texture_reads = route.texture_reads.saturating_add(read_bytes);
         route.storage_writes = route.storage_writes.saturating_add(size);
         route.staging_payload = route.staging_payload.saturating_add(staged);
     }

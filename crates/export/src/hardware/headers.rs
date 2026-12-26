@@ -16,6 +16,8 @@ use super::{HardwareRequest, next_nal, obu};
 pub(super) struct Readback {
     bytes: u64,
     range: Option<(i32, i32)>,
+    moved: Option<u64>,
+    rate: super::b1::RateWindow,
 }
 
 impl Readback {
@@ -24,10 +26,27 @@ impl Readback {
         self.range = Some((min.min(qp), max.max(qp)));
     }
 
+    // Samples::one has validated the timing and parse has charged these
+    // bytes to the checked total. This counts actual movie samples only.
+    pub(super) fn delivery(&mut self, bytes: usize, cto: i32, reorder: i64, rate: [u32; 2]) {
+        if reorder > 0 {
+            // DTS starts at -reorder. A constant offset alone is no
+            // evidence of reordering, and a moved sample need not be B.
+            *self.moved.get_or_insert(0) += u64::from(i64::from(cto) != reorder * i64::from(rate[1]));
+        }
+        self.rate.window(bytes, rate);
+    }
+
     pub(super) fn summary(&self, frames: u64, [num, den]: [u32; 2]) -> Option<String> {
         let duration = u128::from(frames) * u128::from(den);
         let bps = (u128::from(self.bytes) * 8 * u128::from(num)).checked_div(duration)?;
         let mut text = format!("observed {} video sample bytes over {frames} frames ({bps} bit/s average)", self.bytes);
+        if let Some((peak, span)) = self.rate.peak() {
+            text.push_str(&format!(", peak {peak} bit/s over sliding {span}-sample decode windows"));
+        }
+        if let Some(moved) = self.moved {
+            text.push_str(&format!(", {moved} samples changed position between decode and presentation order"));
+        }
         if let Some((min, max)) = self.range {
             text.push_str(&format!(", slice luma QP {min}..{max}"));
         }
@@ -226,5 +245,33 @@ impl Headers {
             }
         }
         Ok(hevc_prev)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Readback;
+
+    #[test]
+    fn movie_rate_uses_whole_sliding_windows_and_counts_actual_reordering() {
+        let mut observed = Readback::default();
+        let rate = [5, 2];
+        for bytes in [100, 200] {
+            observed.bytes += bytes as u64;
+            observed.delivery(bytes, 2, 1, rate);
+        }
+        let short = observed.summary(2, rate).unwrap();
+        assert!(!short.contains("peak"));
+        assert!(short.contains("0 samples changed position"));
+        // A P/B swap in the middle. The peak is the middle three
+        // samples, excluding the small pictures on either side.
+        for (bytes, cto) in [(300, 4), (400, 0), (100, 2)] {
+            observed.bytes += bytes as u64;
+            observed.delivery(bytes, cto, 1, rate);
+        }
+        let result = observed.summary(5, rate).unwrap();
+        assert!(result.contains("2 samples changed position"));
+        assert!(result.contains("peak 6000 bit/s"));
+        assert!(result.contains("4400 bit/s average"));
     }
 }

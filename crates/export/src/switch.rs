@@ -24,7 +24,7 @@ pub(crate) enum Exact {
     EffectPlan,
     /// AAC is encoded beside the video.
     ParallelAac,
-    /// HEVC groups that repeat are written again without encoding them.
+    /// HEVC and AV1 groups that repeat are written again without encoding them.
     PeriodReplay,
     /// Closed groups that repeat in a movie are read back from the disk cache.
     GroupRepeats,
@@ -32,6 +32,8 @@ pub(crate) enum Exact {
     PngCycle,
     /// An alpha matte that does not change is encoded once.
     MatteReuse,
+    /// Repeated ProRes slices share conversion and compression within a picture.
+    ProResSlices,
 }
 
 impl Exact {
@@ -49,6 +51,7 @@ impl Exact {
             Self::GroupRepeats => "EFFECTCRAFT_TESSERA_REPEATS",
             Self::PngCycle => "EFFECTCRAFT_PNG_CYCLE",
             Self::MatteReuse => "EFFECTCRAFT_SEQUENCE_MATTE_REUSE",
+            Self::ProResSlices => "EFFECTCRAFT_PRORES_SLICES",
         }
     }
 
