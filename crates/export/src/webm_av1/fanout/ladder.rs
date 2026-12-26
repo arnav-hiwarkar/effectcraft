@@ -92,9 +92,7 @@ impl Rung {
         let codes = output_codes(&job.project.settings, output.channels);
         let encoder = Av1::new(w, h, rate, output, codes)?;
         let video = video_track("V_AV1", Some(&encoder.av1c()), rate, w, h, false, codes);
-        let mut writer = Writer::new(job, output, path, &video, rate, total)?;
-        // Publication must still target this particular rate and resize.
-        writer.stage.recipe = Some(Box::new(output.clone()));
+        let writer = Writer::new(job, output, path, &video, rate, total)?;
         // All rungs share a snapshot, span and admission clock. Opus always
         // mixes at 48 kHz, independent of the saved PCM format and rate.
         // Only share when both tracks are present and every encoder input
