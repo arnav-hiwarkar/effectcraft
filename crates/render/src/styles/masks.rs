@@ -25,6 +25,28 @@ impl<'a> Masks<'a> {
         Self { alpha: Cow::Borrowed(alpha), origin: [0, 0] }
     }
 
+    pub(super) fn bounds(&self) -> [usize; 4] {
+        let [x, y] = self.origin;
+        [x, y, x + self.alpha.w, y + self.alpha.h]
+    }
+
+    /// A physical edge can repeat nonzero coverage indefinitely. Even an artificial edge
+    /// can carry a tiny running-sum residual. Only skip shading when all four tails are zero.
+    pub(super) fn pass_bounds(&self, p: &Plane, off: [f64; 2], full: [usize; 4]) -> [usize; 4] {
+        if matches!(self.alpha, Cow::Borrowed(_))
+            || !off.into_iter().all(f64::is_finite)
+            || (0..p.w).any(|x| p.get(x, 0) != 0.0 || p.get(x, p.h - 1) != 0.0)
+            || (0..p.h).any(|y| p.get(0, y) != 0.0 || p.get(p.w - 1, y) != 0.0)
+        {
+            return full;
+        }
+        // Round outward for the bilinear taps, including negative fractional displacements.
+        let [x0, y0, x1, y1] = self.bounds();
+        let lo = |v: usize, shift: f64, limit: usize| ((v as f64 + shift).floor() as usize).min(limit);
+        let hi = |v: usize, shift: f64, limit: usize| ((v as f64 + shift).ceil() as usize).min(limit);
+        [lo(x0, off[0], full[2]), lo(y0, off[1], full[3]), hi(x1, off[0], full[2]), hi(y1, off[1], full[3])]
+    }
+
     /// Outside a cut edge the mask has already reached its constant tail. The raw distance
     /// itself need only agree up to the largest stroke radius, where coverage saturates.
     #[inline]
@@ -100,7 +122,7 @@ fn crop(alpha: &Plane, halo: usize) -> Option<(Plane, [usize; 2])> {
     let mut data = Vec::with_capacity(width * height);
     for row in alpha.data.chunks_exact(w).take(bottom).skip(y) {
         let strip = &row[x..end];
-        if strip.iter().any(|a| !a.is_finite()) {
+        if strip.iter().any(|a| !(0.0..=1.0).contains(a)) {
             return None;
         }
         data.extend_from_slice(strip);
@@ -114,6 +136,29 @@ mod tests {
     use crate::styles::{BlendMode, Blending, Buf, Glow, Gradient, Image, Satin, Shadow, Stroke, paint};
 
     #[test]
+    fn shifted_pass_keeps_clamped_tails_and_fractional_taps() {
+        let mut p = Plane::new(13, 9);
+        p.data[14] = 0.75;
+        let full = [0, 0, 141, 123];
+        let off = [-12.25, 20.75];
+        let masks = Masks { alpha: Cow::Owned(p.clone()), origin: [17, 59] };
+        for tail in [0.0, 1e-20] {
+            p.data[12] = tail;
+            let [left, top, right, bottom] = masks.pass_bounds(&p, off, full);
+            if tail == 0.0 {
+                assert!(right - left < full[2] && bottom - top < full[3]);
+            }
+            for y in 0..full[3] {
+                for x in 0..full[2] {
+                    if !(left..right).contains(&x) || !(top..bottom).contains(&y) {
+                        assert_eq!(masks.shifted(&p, x, y, off), 0.0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn sparse_masks_match_every_padded_pass_and_body_pixel() {
         let shadow = |spread| Shadow {
             mode: BlendMode::Normal,
@@ -125,11 +170,11 @@ mod tests {
             noise: 0.2,
             knocks_out: true,
         };
-        let glow = |precise| Glow {
+        let glow = |precise: bool| Glow {
             mode: BlendMode::Screen,
             opacity: 0.7,
             noise: 0.1,
-            gradient: Some(Gradient::default()),
+            gradient: (!precise).then(Gradient::default),
             color: [0.2, 0.6, 0.4],
             precise,
             center: true,

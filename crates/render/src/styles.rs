@@ -671,34 +671,40 @@ fn blend_beside_ring(body: &mut Image, ring: Option<&mut Image>, mode: BlendMode
     });
 }
 
+/// Keep the pass geometry and the original coordinates used by noise and displacement.
+fn paint_rect(img: &mut Image, [x0, y0, x1, y1]: [usize; 4], f: impl Fn(usize, usize, &mut [f32; 4]) + Sync) {
+    let w = img.width as usize;
+    img.data[y0 * w..y1 * w].par_chunks_mut(w.max(1)).enumerate().for_each(|(j, row)| {
+        for (i, d) in row[x0..x1].iter_mut().enumerate() {
+            f(x0 + i, y0 + j, d);
+        }
+    });
+}
+
 /// Blend an interior style clipped to the content: `f(x, y)` → (straight colour, opacity) is
 /// blended onto the layer *inside* its shape, whose coverage is `clip`, so the body keeps its
 /// alpha and an anti-aliased edge pixel mixes the style with the layer's colour in the
 /// proportion the style covers it, instead of letting the layer's own colour show through
 /// around a blended edge (#416).
-fn blend_clipped(img: &mut Image, clip: &Plane, mode: BlendMode, seed: u32, f: impl Fn(usize, usize) -> ([f32; 3], f32) + Sync) {
-    let w = img.width as usize;
-    img.data.par_chunks_mut(w.max(1)).zip(clip.data.par_chunks(w.max(1))).enumerate().for_each(|(y, (row, cov))| {
-        for (x, (d, &k)) in row.iter_mut().zip(cov).enumerate() {
-            if k > 0.0
-                && let (c, a) = f(x, y)
-                && a > 0.0
-            {
-                *d = blend_style(mode, seed, x, y, d.map(|v| v / k), c, a).map(|v| v * k);
-            }
+fn blend_clipped(img: &mut Image, clip: &Plane, rect: [usize; 4], mode: BlendMode, seed: u32, f: impl Fn(usize, usize) -> ([f32; 3], f32) + Sync) {
+    paint_rect(img, rect, |x, y, d| {
+        let k = clip.get(x, y);
+        if k > 0.0
+            && let (c, a) = f(x, y)
+            && a > 0.0
+        {
+            *d = blend_style(mode, seed, x, y, d.map(|v| v / k), c, a).map(|v| v * k);
         }
     });
 }
 
 /// A pass image filled with a straight colour at coverage `f(x, y)`.
-fn pass_image(w: usize, h: usize, f: impl Fn(usize, usize) -> ([f32; 3], f32) + Sync) -> Image {
+fn pass_image(w: usize, h: usize, rect: [usize; 4], f: impl Fn(usize, usize) -> ([f32; 3], f32) + Sync) -> Image {
     let mut img = Image::new(w as u32, h as u32);
-    img.data.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, row)| {
-        for (x, d) in row.iter_mut().enumerate() {
-            let (c, a) = f(x, y);
-            let a = a.clamp(0.0, 1.0);
-            *d = [c[0] * a, c[1] * a, c[2] * a, a];
-        }
+    paint_rect(&mut img, rect, |x, y, d| {
+        let (c, a) = f(x, y);
+        let a = a.clamp(0.0, 1.0);
+        *d = [c[0] * a, c[1] * a, c[2] * a, a];
     });
     img
 }
@@ -752,6 +758,8 @@ pub fn render(ctx: &EvalCtx, layer: &Layer, content: &Buf, layer_size: [f64; 2])
 
 fn paint(styles: &Styles, bl: Blending, buf: Buf, layer_size: [f64; 2], seed: u32, alpha: &Plane, masks: &masks::Masks<'_>) -> Styled {
     let (w, h) = (alpha.w, alpha.h);
+    let full = [0, 0, w, h];
+    let bounds = masks.bounds();
     let s = buf.scale.max(1e-6);
     let d = Lazy(std::sync::OnceLock::new());
 
@@ -760,7 +768,12 @@ fn paint(styles: &Styles, bl: Blending, buf: Buf, layer_size: [f64; 2], seed: u3
     if let Some(ds) = &styles.drop {
         let shape = soft_shape(&masks.alpha, &d, ds.size * s, ds.spread, false);
         let off = [ds.offset[0] * s, ds.offset[1] * s];
-        let img = pass_image(w, h, |x, y| {
+        let rect = if ds.opacity.is_finite() && ds.noise.is_finite() && ds.color.into_iter().all(f32::is_finite) {
+            masks.pass_bounds(&shape, off, full)
+        } else {
+            full
+        };
+        let img = pass_image(w, h, rect, |x, y| {
             let mut a = masks.shifted(&shape, x, y, off) * ds.opacity;
             if ds.knocks_out {
                 a *= 1.0 - alpha.data[y * w + x];
@@ -771,7 +784,12 @@ fn paint(styles: &Styles, bl: Blending, buf: Buf, layer_size: [f64; 2], seed: u3
     }
     if let Some(gl) = &styles.outer_glow {
         let v = glow_intensity(&masks.alpha, &d, gl, s, false);
-        let img = pass_image(w, h, |x, y| {
+        let rect = if gl.gradient.is_none() && gl.opacity.is_finite() && gl.noise.is_finite() && gl.color.into_iter().all(f32::is_finite) {
+            masks.pass_bounds(&v, [0.0; 2], full)
+        } else {
+            full
+        };
+        let img = pass_image(w, h, rect, |x, y| {
             let i = y * w + x;
             let (c, a) = glow_color(gl, v.data[masks.index(i, w)], x, y);
             // The glow sits outside the content (knocked out under it).
@@ -790,7 +808,7 @@ fn paint(styles: &Styles, bl: Blending, buf: Buf, layer_size: [f64; 2], seed: u3
         let (ux, uy) = (go.angle.to_radians().cos(), -go.angle.to_radians().sin());
         let ext = ((hw * ux).abs() + (hh * uy).abs()).max(1e-3) * go.scale;
         let radius = hw.max(hh).max(1e-3) * go.scale;
-        blend_clipped(&mut body, alpha, go.mode, seed, |x, y| {
+        blend_clipped(&mut body, alpha, bounds, go.mode, seed, |x, y| {
             let (px, py) = (x as f64 + 0.5 - cx, y as f64 + 0.5 - cy);
             let along = px * ux + py * uy;
             let across = -px * uy + py * ux;
@@ -812,12 +830,12 @@ fn paint(styles: &Styles, bl: Blending, buf: Buf, layer_size: [f64; 2], seed: u3
         });
     }
     if let Some(co) = &styles.color {
-        blend_clipped(&mut body, alpha, co.mode, seed, |_, _| (co.color, co.opacity));
+        blend_clipped(&mut body, alpha, bounds, co.mode, seed, |_, _| (co.color, co.opacity));
     }
     if let Some(sa) = &styles.satin {
         let b = gauss_plane(&masks.alpha, sa.size * s / 2.0, sa.size * s / 2.0);
         let off = [sa.offset[0] * s, sa.offset[1] * s];
-        blend_clipped(&mut body, alpha, sa.mode, seed, |x, y| {
+        blend_clipped(&mut body, alpha, bounds, sa.mode, seed, |x, y| {
             let v = (masks.shifted(&b, x, y, off) - masks.shifted(&b, x, y, [-off[0], -off[1]])).abs().min(1.0);
             let v = if sa.invert { 1.0 - v } else { v };
             (sa.color, v * sa.opacity)
@@ -825,7 +843,7 @@ fn paint(styles: &Styles, bl: Blending, buf: Buf, layer_size: [f64; 2], seed: u3
     }
     if let Some(gl) = &styles.inner_glow {
         let v = glow_intensity(&masks.alpha, &d, gl, s, true);
-        blend_clipped(&mut body, alpha, gl.mode, seed, |x, y| {
+        blend_clipped(&mut body, alpha, bounds, gl.mode, seed, |x, y| {
             let i = y * w + x;
             let intensity = v.data[masks.index(i, w)];
             let e = if gl.center { 1.0 - intensity } else { intensity };
@@ -836,7 +854,7 @@ fn paint(styles: &Styles, bl: Blending, buf: Buf, layer_size: [f64; 2], seed: u3
     if let Some(is) = &styles.inner_shadow {
         let shape = soft_shape(&masks.alpha, &d, is.size * s, is.spread, true);
         let off = [is.offset[0] * s, is.offset[1] * s];
-        blend_clipped(&mut body, alpha, is.mode, seed, |x, y| {
+        blend_clipped(&mut body, alpha, bounds, is.mode, seed, |x, y| {
             let a = masks.shifted(&shape, x, y, off).min(1.0) * is.opacity;
             (is.color, noisy(a, is.noise, x, y, seed ^ 0x1234))
         });
@@ -851,7 +869,7 @@ fn paint(styles: &Styles, bl: Blending, buf: Buf, layer_size: [f64; 2], seed: u3
         // Inside part: blended over the body within the content, over the share of each
         // pixel's coverage the ring takes.
         if r_in > 0.0 {
-            blend_clipped(&mut body, alpha, sk.mode, seed, |x, y| {
+            blend_clipped(&mut body, alpha, bounds, sk.mode, seed, |x, y| {
                 let i = y * w + x;
                 let a = alpha.data[i];
                 let ring = ((a - grown(sd.data[masks.index(i, w)], -r_in)) / a.max(1e-6)).clamp(0.0, 1.0);
@@ -861,8 +879,8 @@ fn paint(styles: &Styles, bl: Blending, buf: Buf, layer_size: [f64; 2], seed: u3
         // Outside part: covers exactly what the content leaves uncovered.
         let ring = |i: usize| (grown(sd.data[masks.index(i, w)], r_out) - alpha.data[i]).max(0.0) * sk.opacity;
         match styles.stroke_outside().map(|(_, o)| o) {
-            Some(StrokeOutside::InBody) => body.data.par_iter_mut().enumerate().for_each(|(i, p)| {
-                let ring = ring(i);
+            Some(StrokeOutside::InBody) => paint_rect(&mut body, bounds, |x, y, p| {
+                let ring = ring(y * w + x);
                 if ring > 0.0 {
                     let src = [sk.color[0] * ring, sk.color[1] * ring, sk.color[2] * ring, ring];
                     for c in 0..4 {
@@ -870,7 +888,10 @@ fn paint(styles: &Styles, bl: Blending, buf: Buf, layer_size: [f64; 2], seed: u3
                     }
                 }
             }),
-            Some(StrokeOutside::Pass) => ring_pass = Some((pass_image(w, h, |x, y| (sk.color, ring(y * w + x))), sk.mode)),
+            Some(StrokeOutside::Pass) => {
+                let rect = if sk.opacity.is_finite() && sk.color.into_iter().all(f32::is_finite) { bounds } else { full };
+                ring_pass = Some((pass_image(w, h, rect, |x, y| (sk.color, ring(y * w + x))), sk.mode));
+            }
             None => {}
         }
     }
