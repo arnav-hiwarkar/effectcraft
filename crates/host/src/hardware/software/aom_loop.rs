@@ -47,7 +47,7 @@ pub(super) fn wrap<'a>(job: Job<'a>, request: Request, program: PathBuf, sha256:
     let restart: Restart<'a> = Box::new(move |frames| {
         let stream = holds::Session::start(Request { frames, ..request }, program, sha256).map_err(Failure::Io)?;
         Ok(Box::new(Job {
-            stream,
+            stream: Session::Running(stream),
             config,
             stop,
             description,
@@ -83,9 +83,11 @@ fn same(frame: &I420, y: &[u8], u: &[u8], v: &[u8]) -> bool {
 }
 
 impl Pictures {
-    fn matches(&mut self, index: usize, [y, u, v]: [&[u8]; 3]) -> bool {
+    fn matches(&mut self, index: usize, [y, u, v]: [&[u8]; 3], owner: Option<&SharedI420>) -> bool {
         match self {
-            Self::Screens(screens) => screens.visit(index, |frame| same(frame, y, u, v)) == Some(true),
+            Self::Screens(screens) => {
+                owner.is_some_and(|picture| screens.same_owner(index, picture)) || screens.visit(index, |frame| same(frame, y, u, v)) == Some(true)
+            }
             Self::Av1(frames) => frames.matches(index, [y, u, v]),
         }
     }
@@ -120,10 +122,10 @@ impl Seed {
         Self { pictures, packets: Vec::new(), raw_left: INPUT_BYTES, coded_left: target.min(PACKET_BYTES as u64) as usize }
     }
 
-    fn remember(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> bool {
+    fn remember(&mut self, planes: [&[u8]; 3], owner: Option<&SharedI420>) -> bool {
         match &mut self.pictures {
-            Pictures::Screens(screens) => screens.remember([y, u, v], &mut self.raw_left),
-            Pictures::Av1(frames) => frames.remember([y, u, v], &mut self.raw_left),
+            Pictures::Screens(screens) => screens.remember(planes, owner, &mut self.raw_left),
+            Pictures::Av1(frames) => frames.remember(planes, &mut self.raw_left),
         }
     }
 
@@ -186,17 +188,31 @@ impl<'a> Replay<'a> {
         Ok(())
     }
 
-    fn record(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<()> {
-        self.active.submit(y, u, v)?;
+    fn send(&mut self, [y, u, v]: [&[u8]; 3], owner: Option<&SharedI420>) -> Result<()> {
+        match owner {
+            Some(picture) => self.active.submit_shared_i420(picture.clone()),
+            None => self.active.submit(y, u, v),
+        }
+    }
+
+    fn record(&mut self, planes: [&[u8]; 3], owner: Option<&SharedI420>) -> Result<()> {
+        self.send(planes, owner)?;
         let last = self.submitted + 1 == self.request.keyint;
         let fresh = if last { self.active.finish()? } else { self.active.take_packets()? };
         if let Some(seed) = &mut self.seed
-            && (!seed.remember(y, u, v)
+            && (!seed.remember(planes, owner)
                 || !seed.capture(&fresh, self.request.fps_den)
                 || (last && seed.packets.len() != self.request.keyint as usize))
         {
             log::debug!(target: "effectcraft_host", "loop seed outside input, packet or bitrate budget, encoding the rest fresh");
             self.seed = None;
+        }
+        if last
+            && let Some(seed) = &self.seed
+            && matches!(&seed.pictures, Pictures::Av1(_))
+        {
+            let bytes = INPUT_BYTES - seed.raw_left;
+            log::debug!(target: "effectcraft_host", "libaom loop admitted {} pictures with {bytes} input proof bytes", seed.packets.len());
         }
         self.ready.extend(fresh);
         Ok(())
@@ -255,21 +271,41 @@ impl<'a> Replay<'a> {
         Ok(true)
     }
 
-    fn next(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<()> {
+    fn next(&mut self, planes: [&[u8]; 3], owner: Option<&SharedI420>) -> Result<()> {
         let period = self.request.keyint;
         if self.submitted < period {
-            return self.record(y, u, v);
+            return self.record(planes, owner);
         }
-        if self.matched(|pictures, index| pictures.matches(index, [y, u, v]))? {
+        if self.matched(|pictures, index| pictures.matches(index, planes, owner))? {
             return Ok(());
         }
         let start = self.submitted - self.submitted % period;
         if self.tail_at.is_none() {
             self.start_tail(start)?;
         }
-        self.active.submit(y, u, v)?;
+        self.send(planes, owner)?;
         let packets = self.active.take_packets()?;
         self.append(self.tail_at.unwrap_or(start), packets)
+    }
+
+    fn submit_input(&mut self, [y, u, v]: [&[u8]; 3], owner: Option<&SharedI420>) -> Result<()> {
+        self.check()?;
+        if !self.ready.is_empty() {
+            return Err(ExportError::Encode("drain encoder output before submitting more pictures".into()));
+        }
+        let pixels = (self.request.width * self.request.height) as usize;
+        if self.submitted >= self.request.frames || (y.len(), u.len(), v.len()) != (pixels, pixels / 4, pixels / 4) {
+            return Err(ExportError::Encode("unexpected encoder loop input".into()));
+        }
+        if let Err(error) = self.next([y, u, v], owner) {
+            // A failed drain or prefix rebuild must not leave a partial
+            // batch available through take_packets, even on caller retry.
+            self.ended = true;
+            self.ready.clear();
+            return Err(error);
+        }
+        self.submitted += 1;
+        Ok(())
     }
 }
 
@@ -293,6 +329,15 @@ impl HardwareJob for Replay<'_> {
     fn reorder(&self) -> u32 {
         // The replay recipe accepts only presentation-order samples.
         0
+    }
+
+    fn accepts_shared_i420(&self) -> bool {
+        self.request.provider == Provider::KvazaarHevcScreen && self.active.accepts_shared_i420()
+    }
+
+    fn submit_shared_i420(&mut self, picture: SharedI420) -> Result<()> {
+        let planes = picture.planes().ok_or_else(|| ExportError::Encode("missing screen loop input".into()))?;
+        self.submit_input(planes, Some(&picture))
     }
 
     fn retains_planar_pair(&self) -> bool {
@@ -322,23 +367,7 @@ impl HardwareJob for Replay<'_> {
     }
 
     fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<()> {
-        self.check()?;
-        if !self.ready.is_empty() {
-            return Err(ExportError::Encode("drain encoder output before submitting more pictures".into()));
-        }
-        let pixels = (self.request.width * self.request.height) as usize;
-        if self.submitted >= self.request.frames || (y.len(), u.len(), v.len()) != (pixels, pixels / 4, pixels / 4) {
-            return Err(ExportError::Encode("unexpected encoder loop input".into()));
-        }
-        if let Err(error) = self.next(y, u, v) {
-            // A failed drain or prefix rebuild must not leave a partial
-            // batch available through take_packets, even on caller retry.
-            self.ended = true;
-            self.ready.clear();
-            return Err(error);
-        }
-        self.submitted += 1;
-        Ok(())
+        self.submit_input([y, u, v], None)
     }
 
     fn take_packets(&mut self) -> Result<Vec<HardwarePacket>> {

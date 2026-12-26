@@ -159,6 +159,10 @@ mod tests {
 
     #[test]
     fn deferred_card_and_blank_pairs_match_full_draw_at_both_depths() {
+        use std::sync::Arc;
+
+        use effectcraft_render::{disk_cache::PreviewCache, reads::ReadLog};
+
         let mut project = Project::default();
         let (w, h) = (66, 50);
         let mut comp = Comp::new(w, h, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
@@ -172,6 +176,13 @@ mod tests {
         let renderer = Renderer::new(&project, &NoFootage, RenderOpts::default());
         let rgba = renderer.comp_frame_cpu_packed(id, Tick::ZERO, Pack::Over(bg));
         assert!(rgba.as_chunks::<4>().0.iter().any(|p| p[2] > 0));
+        let cache = PreviewCache::default();
+        let reads = ReadLog::new();
+        let mut viewer = Renderer::new(&project, &NoFootage, RenderOpts::default());
+        viewer.reads = Some(&reads);
+        let live = cache.render(&viewer, id, Tick::ZERO, |img| Arc::new(img.packed(Pack::Premultiplied)), Vec::as_slice).unwrap();
+        let hit = cache.get(&renderer, id, Tick::ZERO).unwrap();
+        drop(live);
         for input in [
             Input::Yuv420(Codes420::Eight.into()),
             Input::Yuv420(Codes420::Ten.into()),
@@ -179,24 +190,29 @@ mod tests {
             Input::ByteSurface(ByteSurface::P010Le),
         ] {
             let result = renderer.comp_frame_cpu_packed_with(id, Tick::ZERO, Pack::Over(bg), |rows| pack(input, rows, (w, h)));
-            let expected = input.of_rgba8(rgba.clone(), w, h);
-            match (result.unwrap(), expected) {
-                (Pixels::Yuv420(_, actual), Pixels::Yuv420(_, full)) => assert_eq!(actual, full),
-                (Pixels::ByteSurface(layout, actual), Pixels::ByteSurface(_, full)) => {
-                    assert_eq!(actual, full);
-                    if layout == ByteSurface::P010Le {
-                        let y = u16::from_le_bytes([actual[0], actual[1]]);
-                        // Y8 rounds up at this tie. Rounding in ten-bit units retains two extra codes.
-                        assert_eq!(y, 598 << 6);
-                        assert!(actual.as_chunks::<2>().0.iter().all(|word| word[0] & 63 == 0));
+            let preview = hit.packed_with(Pack::Over(bg), |rows| pack(input, rows, (w, h)));
+            for result in [result, preview] {
+                let expected = input.of_rgba8(rgba.clone(), w, h);
+                match (result.unwrap(), expected) {
+                    (Pixels::Yuv420(_, actual), Pixels::Yuv420(_, full)) => assert_eq!(actual, full),
+                    (Pixels::ByteSurface(layout, actual), Pixels::ByteSurface(_, full)) => {
+                        assert_eq!(actual, full);
+                        if layout == ByteSurface::P010Le {
+                            let y = u16::from_le_bytes([actual[0], actual[1]]);
+                            // Y8 rounds up at this tie. Rounding in ten-bit units retains two extra codes.
+                            assert_eq!(y, 598 << 6);
+                            assert!(actual.as_chunks::<2>().0.iter().all(|word| word[0] & 63 == 0));
+                        }
                     }
+                    _ => panic!("changed plane layout"),
                 }
-                _ => panic!("changed plane layout"),
             }
         }
         for input in [Input::Main10 { share_with_gop: false }, Input::Yuv420(Codes420::EightMean.into())] {
             let result = renderer.comp_frame_cpu_packed_with(id, Tick::ZERO, Pack::Over(bg), |rows| pack(input, rows, (w, h)));
             assert!(matches!(result, Err(bytes) if bytes == rgba));
+            let preview = hit.packed_with(Pack::Over(bg), |rows| pack(input, rows, (w, h)));
+            assert!(matches!(preview, Err(bytes) if bytes == rgba));
         }
     }
 }
