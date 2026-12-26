@@ -37,6 +37,13 @@ shift converted bytes, use an advisory bound, accept a hash as a proof or
 skip an encoder submission. Keep only the existing last picture. A miss
 returns to ordinary batch processing.
 
+Only a successful full draw on this path, or its certified continuation,
+can seed the next contiguous batch of the same job. Ordinary held keys
+and patches cannot seed it. With `RUST_LOG=effectcraft_export=debug`, the
+`certified CPU hold` message reports the reference, first and last indices
+and how many frames shared the picture. A cold singleton shares zero.
+Compare with ordinary draws separately to measure incremental savings.
+
 An inactive solo layer can still suppress a card. A middle key can uncover
 one pixel and return behind the card before the last sample. A foreground
 translation can expose its old background. Any of these defeating the

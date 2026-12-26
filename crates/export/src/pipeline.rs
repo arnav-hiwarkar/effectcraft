@@ -323,6 +323,7 @@ pub(crate) struct Held<T> {
     last: Mutex<Option<Last<T>>>,
     rects: DrawnRects,
     looks: Mutex<Looks>,
+    certify: bool,
 }
 
 /// Batches looked at for frames that change in part. After some in which none did, only now and
@@ -348,6 +349,9 @@ impl Looks {
 
 struct Last<T> {
     frame: u64,
+    /// Only a whole draw or exact carry from this loop may seed a certificate.
+    /// The ordinary key and partial redraw paths never grant this provenance.
+    certified_job: Option<u64>,
     /// [`Cx::held_key`]
     key: Option<u64>,
     picture: Arc<T>,
@@ -357,7 +361,8 @@ struct Last<T> {
 
 impl<T> Held<T> {
     pub fn new() -> Held<T> {
-        Held { last: Mutex::new(None), rects: DrawnRects::default(), looks: Mutex::default() }
+        let certify = !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_AFFINE").is_ok_and(|v| v == "1");
+        Held { last: Mutex::new(None), rects: DrawnRects::default(), looks: Mutex::default(), certify }
     }
 }
 
@@ -950,6 +955,45 @@ impl<'a> Cx<'a> {
         (!whole).then(|| self.renderer_on(on))
     }
 
+    /// One immutable picture for the entire interval. Both shared callers keep
+    /// their packer fixed for the life of Held. No converted sample changes place.
+    fn certified_picture<T: Picture>(
+        &self,
+        comp: &Comp,
+        ks: &[u64],
+        before: Option<&Last<T>>,
+        renderer: &Renderer<'_>,
+        make: &(impl Fn(u64, Vec<u8>) -> T + Sync),
+    ) -> Option<Last<T>> {
+        let running = || self.sound() && !self.job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed));
+        if !running() || self.kept.is_some() || !std::ptr::eq(comp, self.comp()?) || self.choice()?.renderer != crate::JobRenderer::Cpu {
+            return None;
+        }
+        let first = *ks.first()?;
+        let frame = *ks.last()?;
+        let carry = before.filter(|b| b.certified_job == Some(self.number));
+        let reference = carry.map_or(first, |b| b.frame);
+        if !crate::cert::Certifier::holds_batch(self.job, reference, ks) || !running() {
+            return None;
+        }
+        let picture = if let Some(previous) = carry {
+            Arc::clone(&previous.picture)
+        } else {
+            // A cold reference uses the same full CPU draw and conversion as
+            // shared(). There are no nested layers or reads in an admitted job.
+            let FrameSample::Progressive(t) = self.job.settings.sample(comp, first) else { return None };
+            let to = self.pack(comp, Channels::Rgb)?;
+            let draw = |_, _| renderer.comp_frame_cpu_packed(self.job.comp, t, to);
+            Arc::new(self.render_frames(vec![first], draw, make).pop()?)
+        };
+        if !running() {
+            return None;
+        }
+        let shared = ks.len() - usize::from(carry.is_none());
+        log::debug!(target: "effectcraft_export", "certified CPU hold: reference={reference} first={first} last={frame} shared={shared}");
+        Some(Last { frame, certified_job: Some(self.number), key: None, picture, files: None })
+    }
+
     /// Output frames `ks`, `w` × `h`, drawn only where they share little with the frame before
     /// them: by `make` from their [`Cx::pixels`], or by `render` where nothing is known of how they
     /// are drawn. One frame of each run that shows one picture ([`Cx::runs`]) is made, and one that differs from the frame before in a part has that part drawn. `held` has the
@@ -967,11 +1011,27 @@ impl<'a> Cx<'a> {
         if let Some(cache) = self.choice().and_then(|c| self.renderer_on(c.renderer).cache) {
             cache.next_batch();
         }
+        let before = held
+            .last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .filter(|l| ks.first().is_some_and(|&first| l.frame.checked_add(1) == Some(first)));
+        let plain = self.part_renderer(comp, w, h);
+        if held.certify
+            && channels == Channels::Rgb
+            && (w, h) == (comp.width, comp.height)
+            && let Some(r) = &plain
+            && let Some(last) = self.certified_picture(comp, &ks, before.as_ref(), r, &make)
+        {
+            let out = vec![Arc::clone(&last.picture); ks.len()];
+            *held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(last);
+            self.phases.add(Stage::Render, t);
+            return out;
+        }
         let runs = self.runs(comp, &ks);
-        let before = held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().filter(|l| ks.first() == Some(&(l.frame + 1)));
         // Each run's first frame, with what of it is new since the frame before.
         let looks = || held.looks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let plain = self.part_renderer(comp, w, h);
         let renderer = plain.as_ref().filter(|_| looks().due());
         let time = |k: u64| match self.job.settings.sample(comp, k) {
             FrameSample::Progressive(t) => Some(t),
@@ -1087,7 +1147,7 @@ impl<'a> Cx<'a> {
             out.extend(run.iter().filter_map(|_| last.clone()));
         }
         if let (Some(picture), Some(frame), Some((key, _))) = (last, ks.last(), runs.last()) {
-            *held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Last { frame: *frame, key: *key, picture, files });
+            *held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Last { frame: *frame, certified_job: None, key: *key, picture, files });
         }
         out
     }
@@ -3482,6 +3542,64 @@ mod tests {
             let c = cx.comp().unwrap();
             cx.frame_on(c, 0, crate::JobRenderer::Gpu);
             assert_eq!(cx.gpu_cap(), Some(want), "setting {pref:?}");
+        }
+    }
+
+    #[test]
+    fn hidden_motion_shares_one_picture_until_a_middle_sample_escapes() {
+        use effectcraft_color::Label;
+        use effectcraft_project::render_queue::RenderSettings;
+        use effectcraft_project::{ItemKind, Keyframe, LayerSource, Solid, Value, build};
+        use effectcraft_render::{NoFootage, passes::block_on};
+        use effectcraft_time::FrameRate;
+
+        let mut project = Project::default();
+        let rate = FrameRate::FPS_25;
+        let mut comp = Comp::new(64, 32, rate, Tick::from_seconds_f64(1.0));
+        for (width, height, color) in [(32, 16, [0.0, 1.0, 0.0]), (8, 8, [1.0, 0.0, 0.0])] {
+            let solid = Solid { width, height, color, pixel_aspect: 1.0 };
+            let item = project.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
+            let layer = build::layer(&mut project, &comp, "Solid", LayerSource::Solid { item }, (width, height), None);
+            comp.layers.push(layer);
+        }
+        // The card covers x = [16, 48). Only frame 5 shows any red.
+        comp.layers[1].props.prop_mut("transform/position").unwrap().keys = [20.0, 24.0, 28.0, 32.0, 36.0, 19.0, 36.0]
+            .into_iter()
+            .enumerate()
+            .map(|(k, x)| Keyframe::new(rate.tick_of(k as i64), Value::Vec3([x, 16.0, 0.0])))
+            .collect();
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let job = Job {
+            project: &project,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &OutputModule::for_format(OutputFormat::H264),
+            path: "out.mp4",
+            expr: None,
+            footage: &NoFootage,
+            accel: None,
+            nested_switches: true,
+            sink: None,
+            options: crate::JobOptions { strict_footage: true, ..Default::default() },
+        };
+        let cx = Cx::new(&job);
+        let comp = cx.comp().unwrap();
+        let held = Held { certify: true, ..Held::new() };
+        let to = Yuv420::default();
+        let batch = |ks| block_on(cx.movie_frames(comp, ks, &held, (Channels::Rgb, comp.width, comp.height), Input::Yuv420(to)));
+        let mut pictures = batch(vec![0, 1]);
+        pictures.extend(batch(vec![2, 3]));
+        assert!(pictures.iter().all(|p| Arc::ptr_eq(p, &pictures[0])));
+        pictures.extend(batch(vec![4, 5, 6]));
+        assert_eq!(pictures.len(), 7);
+        let mut full = cx.renderer();
+        full.cache = None;
+        for (k, picture) in pictures.iter().enumerate() {
+            let img = full.comp_frame(id, rate.tick_of(k as i64));
+            let rgba = img.to_rgba8_over(comp.background);
+            let expected = to.convert(&rgba, comp.width as usize, comp.height as usize);
+            let Pixels::Yuv420(_, actual) = picture.as_ref() else { panic!("missing movie planes") };
+            assert_eq!(actual, &expected, "frame {k}");
         }
     }
 
