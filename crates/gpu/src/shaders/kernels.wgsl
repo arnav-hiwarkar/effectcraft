@@ -1062,7 +1062,8 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
 // comp `aux` by the footprint's alpha × opacity. The footprint is `data` (RGBA f32 rows of
 // u[0].x pixels); f[0].x = opacity. With u[0].y set, data holds just alpha
 // inside u[1] (exclusive upper bounds). The effect input starts at u[0].zw.
-// f[0].yz optionally supply the layer's output levels and reciprocal.
+// u[2].xy is the output texture's origin on the canvas. f[0].yz optionally
+// supply the layer's output levels and reciprocal.
 @compute @workgroup_size(16, 16)
 fn adjust_mix(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = out_dims();
@@ -1070,18 +1071,19 @@ fn adjust_mix(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (p.x >= dims.x || p.y >= dims.y) {
         return;
     }
-    let c = textureLoad(src, p, 0);
-    var at = p;
-    var index = (gid.y * P.u[0].x + gid.x) * 4u + 3u;
+    let xy = gid.xy + P.u[2].xy;
+    let c = textureLoad(src, vec2<i32>(xy), 0);
+    var at = vec2<i32>(xy);
+    var index = (xy.y * P.u[0].x + xy.x) * 4u + 3u;
     if (P.u[0].y != 0u) {
         let rect = P.u[1];
-        if (any(gid.xy < rect.xy) || any(gid.xy >= rect.zw)) {
+        if (any(xy < rect.xy) || any(xy >= rect.zw)) {
             store_q(p, c, P.f[0].y, P.f[0].z);
             return;
         }
-        let local = gid.xy - rect.xy;
+        let local = xy - rect.xy;
         index = local.y * P.u[0].x + local.x;
-        at = vec2<i32>(gid.xy - P.u[0].zw);
+        at = vec2<i32>(xy - P.u[0].zw);
     }
     let a = textureLoad(aux, at, 0);
     let k = data[index] * P.f[0].x;

@@ -1,5 +1,5 @@
 //! Compositing primitives: each mirrors a CPU operation in `effectcraft-raster` /
-//! `effectcraft-render` and returns a new image (GPU images are immutable).
+//! `effectcraft-render`. Shared inputs remain immutable.
 
 use effectcraft_color::{BlendMode, Conversion};
 use effectcraft_geom::{Mat3, Rect};
@@ -153,6 +153,7 @@ fn blend_at(e: &mut Enc, dst: &GpuImage, (src, origin): (&GpuImage, [u32; 2]), m
 thread_local! {
     pub(crate) static MATTE_PIXELS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(crate) static ADJUSTED_PIXELS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static MIX_PIXELS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Multiply an isolated layer by its track matte.
@@ -221,24 +222,43 @@ pub fn adjust_mix(e: &mut Enc, canvas: &GpuImage, adjusted: &GpuImage, matte: &G
 /// This is a 2D layer boundary, so fold the canvas quantization into the store.
 pub(crate) fn adjust_window(
     e: &mut Enc,
-    canvas: &GpuImage,
+    canvas: &mut GpuImage,
     adjusted: &GpuImage,
     window: &effectcraft_render::AdjustmentRegion,
     opacity: f32,
     levels: Option<f32>,
-) -> GpuImage {
+) {
     let c = window.covered;
+    let (w, h) = (c.x1 - c.x0, c.y1 - c.y0);
+    // A patch adds a copy and leaves the exterior untouched. Only do this
+    // for a small region when the exterior already has the required depth.
+    let patch = u64::from(w) * u64::from(h) <= u64::from(canvas.width) * u64::from(canvas.height) / 4
+        && canvas.levels == levels
+        && e.private_canvas(canvas);
     let mut p = Params::default();
-    p.u[0] = [c.x1 - c.x0, 1, window.input.x0, window.input.y0];
+    p.u[0] = [w, 1, window.input.x0, window.input.y0];
     p.u[1] = [c.x0, c.y0, c.x1, c.y1];
     p.f[0] = [opacity, levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v), 0.0];
     let alpha = e.data(&window.alpha);
     #[cfg(test)]
     ADJUSTED_PIXELS.with(|count| count.set(count.get() + u64::from(adjusted.width) * u64::from(adjusted.height)));
-    let mut out = e.scratch(canvas.width, canvas.height);
+    let mut out = if patch {
+        p.u[2] = [c.x0, c.y0, 0, 0];
+        e.scratch(w, h)
+    } else {
+        e.scratch(canvas.width, canvas.height)
+    };
+    #[cfg(test)]
+    MIX_PIXELS.with(|count| count.set(count.get() + u64::from(out.width) * u64::from(out.height)));
     e.pixels("adjust_mix", &p, canvas, Some(adjusted), &out, Some(&alpha));
-    out.levels = levels;
-    out
+    if patch {
+        // Sampling and writing the same texture in one pass is invalid.
+        // The copy follows all reads, including the previous layer's halo.
+        e.copy_into(&out, canvas, c.x0, c.y0);
+    } else {
+        out.levels = levels;
+        *canvas = out;
+    }
 }
 
 /// Clamp and quantise to `levels` steps (8/16 bpc).

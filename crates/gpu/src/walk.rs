@@ -636,7 +636,7 @@ fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canv
         let (w, h) = (a.x1 - a.x0, a.y1 - a.y0);
         let limits = e.g.device.limits();
         let bytes = u64::try_from(window.alpha.len().max(4)).ok()?.checked_mul(4)?;
-        if bytes > limits.max_storage_buffer_binding_size.min(limits.max_buffer_size) || !e.g.fits(w, h) {
+        if bytes > limits.max_storage_buffer_binding_size.min(limits.max_buffer_size) || !e.g.fits(w, h) || !e.g.has_kernel("adjust_mix") {
             return None;
         }
         log::trace!(target: "effectcraft_gpu", "adjustment input {a:?}, coverage {:?} on {size:?}", window.covered);
@@ -670,13 +670,16 @@ fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canv
     if let Some(c) = pipe.to_blend() {
         adjusted = ops::convert(e, &adjusted, &c);
     }
-    *canvas = if let Some(window) = window {
-        ops::adjust_window(e, canvas, &adjusted, &window, opacity, pipe.levels)
-    } else if layer.blend_mode == BlendMode::Normal {
-        ops::adjust_mix(e, canvas, &adjusted, matte.as_ref()?, opacity)
+    if let Some(window) = window {
+        ops::adjust_window(e, canvas, &adjusted, &window, opacity, pipe.levels);
+        return Some(());
+    }
+    let matte = matte?;
+    *canvas = if layer.blend_mode == BlendMode::Normal {
+        ops::adjust_mix(e, canvas, &adjusted, &matte, opacity)
     } else {
         // The adjusted comp is a layer in that mode over the comp below (#2618).
-        let iso = ops::matte(e, &adjusted, matte.as_ref()?, effectcraft_project::MatteKind::Alpha);
+        let iso = ops::matte(e, &adjusted, &matte, effectcraft_project::MatteKind::Alpha);
         ops::blend_full(e, canvas, &iso, layer.blend_mode, opacity, layer.id.0 as u32, None)
     };
     Some(())

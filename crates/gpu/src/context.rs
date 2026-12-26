@@ -197,7 +197,9 @@ fn staging_counts_concurrent_returns_of_the_same_size() {
     assert_eq!(pool[&small].len() as u64 * small, STAGING_BUDGET);
 }
 
-/// A GPU image: premultiplied RGBA f32 in a texture (cheap to clone; immutable once written).
+/// A GPU image: premultiplied RGBA f32 in a texture (cheap to clone, immutable
+/// when shared). A frame can finish its private canvas with local copies
+/// only while it has exclusive ownership (see `Enc::private_canvas`).
 /// Working images come from the context's texture pool and go back to it when the last clone
 /// is dropped.
 #[derive(Clone, Debug)]
@@ -2334,6 +2336,19 @@ impl<'g> Enc<'g> {
         if img.foreign_to(self.owner) {
             img.escape();
         }
+    }
+
+    /// Can the frame walk replace pixels of its own canvas in command order?
+    /// A foreign reader may have dropped its last clone while its encoder
+    /// still has unsubmitted reads. Escaped leases must stay immutable.
+    pub(crate) fn private_canvas(&self, canvas: &mut GpuImage) -> bool {
+        let Some(lease) = canvas._lease.as_mut().and_then(Arc::get_mut) else { return false };
+        self.owner != 0
+            && !self.lent
+            && lease.owner == self.owner
+            && std::ptr::eq(lease.pool.as_ptr(), Arc::as_ptr(&self.g.pool))
+            && lease.texture == canvas.texture
+            && !*lease.escaped.get_mut()
     }
 
     /// Steps (dispatches, copies, mip passes) recorded since the last submit.
