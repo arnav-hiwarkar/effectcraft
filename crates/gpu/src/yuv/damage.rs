@@ -41,7 +41,7 @@ pub(super) enum Footprint {
     Yuv420 { codes: Codes420, interleaved: bool },
     Rgba,
     Vp9Alpha,
-    Master { full: bool, alpha: bool },
+    Master { full: bool, alpha: bool, origin: (u32, u32) },
 }
 
 impl Footprint {
@@ -57,7 +57,7 @@ impl Footprint {
             Self::Yuv420 { interleaved: false, .. } => [y, c, c, none],
             Self::Rgba => [(4 * u64::from(layout.w), 1), none, none, none],
             Self::Vp9Alpha => [y, c, c, y],
-            Self::Master { full, alpha } => {
+            Self::Master { full, alpha, .. } => {
                 let uv = if full { y } else { (c.0, 1) };
                 [y, uv, uv, if alpha { y } else { none }]
             }
@@ -81,7 +81,7 @@ impl Footprint {
             }
             Self::Rgba => (4 * pixels, pixels),
             Self::Vp9Alpha => (2 * (pixels + cells), 4 * cells),
-            Self::Master { full, alpha } => {
+            Self::Master { full, alpha, .. } => {
                 let chroma = if full { pixels } else { w.div_ceil(2) * h };
                 (2 * (pixels * (1 + u64::from(alpha)) + 2 * chroma), pixels)
             }
@@ -118,16 +118,39 @@ pub(super) fn plan(frame: Option<Arc<Frame>>, cached: Option<&Buffers>, kernel: 
     let prior = cached.and_then(|b| b.packed.as_ref()).filter(|p| p.pipeline == stamp.pipeline && p.params == stamp.params);
     let work = match prior.map(|p| frame.changed_since(&p.source)) {
         Some(Change::Same) => Work::Hold,
-        Some(Change::Bounds(rect)) => patch(kernel, rect).map_or(Work::Full, Work::Patch),
+        Some(Change::Bounds(rect)) => changed(kernel, rect),
         Some(Change::Unknown) | None => Work::Full,
     };
     (Some(stamp), work)
 }
 
+fn changed(kernel: &MovieKernel, rect: [u32; 4]) -> Work {
+    let l = kernel.layout;
+    let mut local = rect;
+    if let Some(Footprint::Master { origin: (x, y), .. }) = kernel.patch {
+        // Damage covers the old and new landings in source space. Translate
+        // before rounding to words or groups. An odd left crop changes which
+        // two luma samples own each chroma cell.
+        let [left, top, right, bottom] = rect;
+        if left >= right || top >= bottom || x.saturating_add(l.w) > kernel.input_size.0 || y.saturating_add(l.h) > kernel.input_size.1 {
+            return Work::Full;
+        }
+        let x_at = |i: u32| i.saturating_sub(x).min(l.w);
+        let y_at = |i: u32| i.saturating_sub(y).min(l.h);
+        local = [x_at(left), y_at(top), x_at(right), y_at(bottom)];
+        if local[0] == local[2] || local[1] == local[3] {
+            return Work::Hold;
+        }
+    } else if kernel.input_size != (l.w, l.h) {
+        return Work::Full;
+    }
+    patch(kernel, local).map_or(Work::Full, Work::Patch)
+}
+
 fn patch(kernel: &MovieKernel, [left, top, right, bottom]: [u32; 4]) -> Option<Patch> {
     let footprint = kernel.patch?;
     let l = kernel.layout;
-    if kernel.input_size != (l.w, l.h) || footprint.bytes(l) != kernel.size {
+    if footprint.bytes(l) != kernel.size {
         return None;
     }
     let (x, y) = (left / 64, top / 16);
@@ -243,6 +266,37 @@ mod tests {
                 (y, cb, cr, alpha)
             });
         }
+
+        // An odd crop moves the old landing across a workgroup boundary.
+        // The first changed 422 cell must include its unchanged neighbour.
+        let pack = |t, origin, (w, h): (u32, u32)| {
+            let crop = effectcraft_render::MasterCrop { source: (97, 61), origin };
+            let mut y = vec![0; (w * h) as usize];
+            let mut cb = vec![0; (w.div_ceil(2) * h) as usize];
+            let mut cr = cb.clone();
+            let dst = MasterPlanes { size: (w, h), format: MasterFormat::Yuv422p10, y: &mut y, cb: &mut cb, cr: &mut cr, alpha: None };
+            tiled.render_master_window(&r, s.cid, t, over, Some(crop), dst).unwrap();
+            (y, cb, cr)
+        };
+        let t = Tick::from_seconds_f64(0.5);
+        tiled.ctx.clear_uploads();
+        let first = pack(Tick::ZERO, (9, 1), (87, 59));
+        let before = tiled.ctx.packed_movie_traffic();
+        let moved = pack(t, (9, 1), (87, 59));
+        let after = tiled.ctx.packed_movie_traffic();
+        assert_ne!(first, moved);
+        assert!(after.storage_writes - before.storage_writes < after.map_bytes - before.map_bytes);
+        tiled.ctx.clear_uploads();
+        assert_eq!(moved, pack(t, (9, 1), (87, 59)));
+
+        // Motion wholly outside the window can reuse the completed planes.
+        // Moving the window over the same canvas must invalidate that hold.
+        tiled.ctx.clear_uploads();
+        let blank = pack(Tick::ZERO, (1, 1), (31, 25));
+        let before = tiled.ctx.packed_movie_traffic();
+        assert_eq!(blank, pack(t, (1, 1), (31, 25)));
+        assert_eq!(tiled.ctx.packed_movie_traffic().submissions, before.submissions);
+        assert_ne!(blank, pack(t, (66, 36), (31, 25)));
     }
 
     #[test]
