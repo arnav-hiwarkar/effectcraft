@@ -215,6 +215,21 @@ mod tests {
     }
 
     #[test]
+    fn an_interior_source_changed_after_planning_forces_a_fresh_group() {
+        with_stream(|stream, source| {
+            let files = [ReadFile::new(source, FileStamp::native(source).unwrap())].into_iter().collect();
+            capture(stream, Some(files));
+            let mut runs = Runs::new(Some(stream), 5, 1);
+            assert!(matches!(runs.pieces.front(), Some(Piece::Kept { .. })));
+            fs::write(source, b"edited after planning").unwrap();
+            assert!(runs.next(0).fresh);
+            assert!(runs.ended(3));
+            assert!(runs.next(3).replay());
+            assert!(stream.kept.replay_valid());
+        });
+    }
+
+    #[test]
     fn a_later_edit_or_cache_replacement_cannot_bless_an_earlier_hit() {
         with_stream(|stream, source| {
             let files = [ReadFile::new(source, FileStamp::native(source).unwrap())].into_iter().collect();

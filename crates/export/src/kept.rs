@@ -972,9 +972,7 @@ impl<'c, 'a> Stream<'c, 'a> {
     fn store(&self, frames: Range<u64>, bytes: u64, files: &ReadFiles, enqueue: impl FnOnce(u128) -> bool) {
         let kept = self.kept;
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(revision) = &kept.revision
-            && (!revision.current() || !files.is_complete() || files.is_partial() || files.is_unkeyed() || !files.is_empty())
-        {
+        if kept.revision.as_ref().is_some_and(|revision| !revision.current() || !files.is_empty()) {
             return;
         }
         if !self.cx.sound() || kept.room.load(Ordering::Relaxed) < bytes || !files.is_complete() || files.is_partial() || files.is_unkeyed() {
@@ -1167,10 +1165,9 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
             #[cfg(not(target_arch = "wasm32"))]
             file: self.file.as_deref_mut(),
             #[cfg(not(target_arch = "wasm32"))]
-            segment: if self.segment.is_some() {
-                self.stream.map(|s| segment::Delivery { slot: &mut self.segment, kept: s.kept })
-            } else {
-                None
+            segment: match self.stream {
+                Some(stream) if self.segment.is_some() => Some(segment::Delivery { slot: &mut self.segment, kept: stream.kept }),
+                _ => None,
             },
         }
     }

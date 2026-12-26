@@ -15,3 +15,11 @@ Scope is native, strict export with an encoded cache. Use the existing independe
 ## Later kill test
 
 Seed multiple groups including one over the memory limit and a short tail. Reopen the cache, edit an interior picture, undo it, switch profile, change the second field and mutate nested footage. Compare decoded frames, sync samples, seek, timestamps and audio against a cold export. Replace a source after an early hit, purge mid-replay, corrupt a later packet, cancel, exhaust quota and force short writes. Reject any stale hit, missing sample, mixed rate history, unbounded retention, visible partial output or change to the previous destination on failure. Measure cold and edited wall time, peak memory and extra disk traffic on identical builds before making a performance claim.
+
+## Implementation and verification status
+
+The capture and replay callers are Stream::add, Stream::finish, Runs::next and Part::write_packets. Quality HEVC and AV1 MP4 can use private overflow when the platform can report available space. The existing free-space probe currently returns no grant outside Unix. Each packet must fit 64 MiB, each sealed entry must fit 1 GiB and each captured group must fit 65,536 packets. The single cache lease can still be busy while the preceding segment publishes. A later group then misses admission.
+
+The staged independent MP4 and WebM readers retain the opened entry's source evidence. They allow up to 65,536 snapshots and budget 16 MiB for serialized dependency lists, with a 1 MiB maximum per list. Object and path allocation overhead is additional. The existing cache uses file stamps, with change time and inode where supported. This does not establish content equality on filesystems that only supply size and modification time. Small groups and WebM buffer verified packets before muxing. Validation adds a second read and a packet copy on that path. Large MP4 groups use one reusable packet buffer during replay.
+
+Regression cases use original synthetic packet records and real sealed cache entries. The direct-delivery cases supply a small entry to the file path to avoid a large fixture. No builds, checks, tests or measurements were run. A real over-limit export, cross-platform file replacement and independent decode remain unverified.
