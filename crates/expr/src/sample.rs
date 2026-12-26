@@ -23,9 +23,9 @@ use effectcraft_time::Tick;
 /// space → buffer pixel mapping.
 #[derive(Clone)]
 struct Sampled {
-    img: Arc<effectcraft_render::Image>,
-    offset: [f64; 2],
-    scale: f64,
+    // Keep the renderer's allocation, including for a post-effect sample
+    // of a shared layer. A tiny query must not clone the full image.
+    buf: Arc<effectcraft_effects::Buf>,
     /// Local sampling-grid pixels → the processed buffer's pixels. Shape effects are
     /// evaluated after placement, while sampleImage points still use layer coordinates.
     mapping: Mat3,
@@ -111,10 +111,10 @@ fn render(ctx: EvalCtx, comp: ItemId, layer: &Layer, post: bool, t: f64) -> Opti
             } else {
                 Mat3::IDENTITY
             };
-            Sampled { img: Arc::new(b.img.clone()), offset: b.offset, scale: b.scale, mapping }
+            Sampled { buf: b, mapping }
         })
     } else {
-        r.layer_source(&ectx, layer).map(|b| Sampled { img: Arc::new(b.img), offset: b.offset, scale: b.scale, mapping: Mat3::IDENTITY })
+        r.layer_source(&ectx, layer).map(|b| Sampled { buf: Arc::new(b), mapping: Mat3::IDENTITY })
     };
     let files = Arc::new(log.into_files());
     note(&files);
@@ -135,9 +135,8 @@ pub fn sample_image(ctx: EvalCtx, comp: ItemId, layer: &Layer, point: [f64; 2], 
         return Some([0.0; 4]);
     }
     let Some(b) = render(ctx, comp, layer, post, t) else { return Some([0.0; 4]) };
-    let to_px = |x: f64, y: f64| (x * b.scale + b.offset[0], y * b.scale + b.offset[1]);
-    let (rx, ry) = (radius[0].abs() * b.scale, radius[1].abs() * b.scale);
-    let (cx, cy) = to_px(point[0], point[1]);
+    let (rx, ry) = (radius[0].abs() * b.buf.scale, radius[1].abs() * b.buf.scale);
+    let (cx, cy) = b.buf.to_px(point);
     // Pixels whose centres (at +0.5) fall in the box; at least the one under the point.
     let (x0, x1, y0, y1) = if rx < 0.5 && ry < 0.5 {
         let (px, py) = (cx.floor() as i64, cy.floor() as i64);
@@ -152,7 +151,7 @@ pub fn sample_image(ctx: EvalCtx, comp: ItemId, layer: &Layer, point: [f64; 2], 
     for y in y0..=y1.min(y0.saturating_add(4096)) {
         for x in x0..=x1.min(x0.saturating_add(4096)) {
             let mapped = b.mapping.apply(vec2(x as f64 + 0.5, y as f64 + 0.5));
-            let p = b.img.get(mapped.x.floor() as i64, mapped.y.floor() as i64);
+            let p = b.buf.img.get(mapped.x.floor() as i64, mapped.y.floor() as i64);
             for k in 0..4 {
                 acc[k] += p[k] as f64;
             }
