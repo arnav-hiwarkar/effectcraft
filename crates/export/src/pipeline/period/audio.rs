@@ -90,6 +90,67 @@ fn cold_hevc_seeks_cross_replayed_groups_and_the_fresh_tail() {
         .map(|(i, &x)| Keyframe::new(RATE.tick_of(i as i64 + 1), Value::Vec3([f64::from(x), 24.0, 0.0])))
         .collect();
 
+    assert_seeks(&project, id, centers.len(), |i, image| {
+        let center = centers[i];
+        // Check both edges against the authored pose, away from compression noise.
+        for x in (4..64).step_by(8) {
+            let pixel = image.data[image.idx(x, 24)];
+            assert_eq!(pixel[0] > pixel[2] + 0.2, (center - 16..center + 16).contains(&x), "frame {i}, x={x}");
+        }
+    });
+}
+
+#[test]
+fn hidden_matte_shutter_changes_only_between_centers_and_replays_from_the_right_timeline_group() {
+    use effectcraft_color::BlendMode;
+    use effectcraft_project::{Keyframe, MatteKind, TrackMatte, Value};
+
+    let mut project = Project::default();
+    project.settings.gpu_acceleration = false;
+    let mut comp = Comp::new(64, 48, RATE, RATE.tick_of(1 + FRAMES as i64));
+    comp.work_area = (RATE.tick_of(1), comp.duration);
+    comp.enable_motion_blur = true;
+    comp.shutter_angle = 270.0;
+    comp.shutter_phase = 0.0;
+    let mut solid = |name: &str, color, width| {
+        let solid = Solid { color, width, height: 48, pixel_aspect: 1.0 };
+        let item = project.add_item(name, Default::default(), None, ItemKind::Solid(solid));
+        build::layer(&mut project, &comp, name, LayerSource::Solid { item }, (width, 48), None)
+    };
+    let mut matte = solid("Aperture", [1.0; 3], 16);
+    let mut ink = solid("Ink", [1.0, 0.0, 0.0], 64);
+    let base = solid("Base", [0.0, 0.0, 0.4], 64);
+    matte.switches.video = false;
+    matte.switches.motion_blur = true;
+    ink.track_matte = Some(TrackMatte { layer: matte.id, kind: MatteKind::Alpha });
+    ink.blend_mode = BlendMode::Screen;
+    ink.preserve_transparency = true;
+
+    // A A B A B | tail. Every frame center is x=32. Only the interior
+    // exposure moves, with equal travel and sample count in both directions.
+    // The second B needs timeline 6, not its fresh packet offset 3.
+    let moves = [16.0, 16.0, 48.0, 16.0, 48.0];
+    let hold = |t, x| Keyframe::new(Tick(t), Value::Vec3([x, 24.0, 0.0])).hold();
+    let mut keys = vec![hold(0, 32.0)];
+    for (g, &x) in moves.iter().enumerate() {
+        let at = RATE.tick_of(2 + g as i64 * i64::from(GROUP)).0;
+        let frame = RATE.tick_of(1).0;
+        keys.extend([hold(at + frame / 8, x), hold(at + 5 * frame / 8, 32.0)]);
+    }
+    matte.props.prop_mut("transform/position").unwrap().keys = keys;
+    comp.layers.extend([matte, ink, base]);
+    let id = project.add_item("Exposure", Default::default(), None, ItemKind::Comp(comp.into()));
+    assert_seeks(&project, id, FRAMES as usize, |i, image| {
+        if i % GROUP as usize == 1 {
+            let left = image.data[image.idx(16, 24)][0];
+            let right = image.data[image.idx(48, 24)][0];
+            let contrast = if moves[i / GROUP as usize] < 32.0 { left - right } else { right - left };
+            assert!(contrast > 0.2, "exposure at frame {i}: left {left}, right {right}");
+        }
+    });
+}
+
+fn assert_seeks(project: &Project, id: ItemId, frames: usize, verify: impl Fn(usize, &Image)) {
     let dir = tempfile::tempdir().unwrap();
     let mut output = OutputModule::for_format(OutputFormat::Hevc);
     output.codec.rate_control = RateControlMode::Quality;
@@ -98,7 +159,7 @@ fn cold_hevc_seeks_cross_replayed_groups_and_the_fresh_tail() {
     let settings = RenderSettings::default();
     let encode = |splice: bool| {
         let path = dir.path().join(format!("seek-{splice}.mp4"));
-        let job = job(&project, id, &settings, &output, path.to_str().unwrap());
+        let job = job(project, id, &settings, &output, path.to_str().unwrap());
         let report = effectcraft_render::passes::block_on(export_with_setup(
             &job,
             &mut |_| true,
@@ -121,7 +182,7 @@ fn cold_hevc_seeks_cross_replayed_groups_and_the_fresh_tail() {
         let movie = open(bytes.as_slice()).unwrap();
         let [track] = movie.tracks.as_slice() else { panic!("expected video only") };
         assert_eq!(i64::from(track.timescale), RATE.num);
-        assert_eq!(track.samples.len(), centers.len());
+        assert_eq!(track.samples.len(), frames);
         for (i, s) in track.samples.iter().enumerate() {
             assert_eq!(s.is_sync, i.is_multiple_of(GROUP as usize), "splice={splice} sync at {i}");
             assert_eq!(s.pts + track.edit_offset, i as i64 * RATE.den, "splice={splice} PTS at {i}");
@@ -134,14 +195,10 @@ fn cold_hevc_seeks_cross_replayed_groups_and_the_fresh_tail() {
     let reference = MediaPool::new();
     let forward = MediaPool::new();
     let mut expected = Vec::new();
-    for (i, &center) in centers.iter().enumerate() {
+    for i in 0..frames {
         let t = RATE.tick_of(i as i64);
         let image = reference.frame_at(&fresh, t).unwrap();
-        // Check both edges against the authored pose, away from compression noise.
-        for x in (4..64).step_by(8) {
-            let pixel = image.data[image.idx(x, 24)];
-            assert_eq!(pixel[0] > pixel[2] + 0.2, (center - 16..center + 16).contains(&x), "frame {i}, x={x}");
-        }
+        verify(i, &image);
         assert!(forward.frame_at(&replay, t).unwrap() == image, "forward frame {i}");
         expected.push(image);
     }
