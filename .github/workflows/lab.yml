@@ -1,19 +1,42 @@
 name: Lab
-on: { push: { branches: ['10wh/lab-still'] } }
+on: { push: { branches: ['10wh/lab-stillvpx'] } }
 permissions: { contents: write, actions: read }
 defaults: { run: { shell: 'bash -eo pipefail {0}' } }
 jobs:
-  lab:
-    strategy: { fail-fast: false, matrix: { scene: [title, cards, demo, moving] } }
+  test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
+    env: { CRAFT_MEDIA_REQUIRE_ORACLES: '1', F: '-p craft-video --no-default-features' }
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update -q && sudo apt-get install -qy ffmpeg libfontconfig1 libasound2t64 linux-tools-azure pkg-config
+      - run: sudo apt-get update -q && sudo apt-get install -qy ffmpeg && ffmpeg -version | head -1
+      - run: |
+          mkdir /tmp/lib && cd /tmp/lib && git init -q && git remote add origin https://github.com/storytold/craft-libs
+          git fetch -q --depth 1 origin a754ce614e68eaa6f767c8ede383085666f89264 && git checkout -q FETCH_HEAD && git apply $GITHUB_WORKSPACE/patches/lab.patch
+      # (in debug: with overflow checks)
+      - run: cd /tmp/lib && cargo test $F --features vp9,av1,threads --no-fail-fast 2>&1 | tee $GITHUB_WORKSPACE/test.txt
+      - run: cd /tmp/lib && cargo test $F --features vp9,av1 --test it --lib -- rest 2>&1 | tee $GITHUB_WORKSPACE/test-one-thread.txt
+        if: always()
+      - run: cd /tmp/lib && (cargo fmt -p craft-video -- --check; for f in vp9-encode av1-encode vp9,av1,threads hevc-encode; do cargo clippy $F --features $f --all-targets -- -D warnings; done) 2>&1 | tee $GITHUB_WORKSPACE/clippy.txt
+        if: always()
+      - run: cd /tmp/lib && bash $GITHUB_WORKSPACE/bench/mutate.sh 2>&1 | tee $GITHUB_WORKSPACE/mutate.txt
+        if: always()
+      - run: bash bench/publish.sh labstillvpx-test test.txt test-one-thread.txt clippy.txt mutate.txt
+        if: always()
+        env: { GH_TOKEN: '${{ github.token }}' }
+  lab:
+    strategy: { fail-fast: false, matrix: { scene: [title, cards, demo, moving, noise] } }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -qy ffmpeg libfontconfig1 libasound2t64 pkg-config
       - uses: actions/download-artifact@v4
+        if: matrix.scene != 'noise'
         with: { name: cli-fast, path: b, run-id: 51916407397, github-token: '${{ github.token }}' }
       # (from stills: ProRes would change blocks that don't)
-      - env: { P: '${{ matrix.scene }}', BENCH: '${{ github.workspace }}/b' }
+      - if: matrix.scene != 'noise'
+        env: { P: '${{ matrix.scene }}', BENCH: '${{ github.workspace }}/b' }
         run: |
           chmod +x b/cli-fast; mkdir -p b/proj b/f; python3 bench/gen.py b/cli-fast
           S=(--project b/proj/$P.ecproj --comp Main); [ $P = demo ] && S=(--demo --comp "EffectCraft Intro")
@@ -21,12 +44,15 @@ jobs:
           F=$(ls b/f | head -1); I=$(echo $F | grep -o '[0-9]*'); 
           ffmpeg -v error -start_number $I -i b/f/f_%05d.png -vf scale=1920:1080:flags=neighbor -pix_fmt yuv420p -f rawvideo $P.yuv
           rm -r b/f; ls -l *.yuv
+      # (nothing in it is ever the same: what the looking costs)
+      - if: matrix.scene == 'noise'
+        run: ffmpeg -v error -f lavfi -i testsrc2=s=1920x1080:r=30 -vf noise=alls=14:allf=t -frames:v 60 -pix_fmt yuv420p -f rawvideo noise.yuv
       - run: |
           mkdir /tmp/lib && cd /tmp/lib && git init -q && git remote add origin https://github.com/storytold/craft-libs
           git fetch -q --depth 1 origin a754ce614e68eaa6f767c8ede383085666f89264 && git checkout -q FETCH_HEAD && git apply $GITHUB_WORKSPACE/patches/lab.patch
-          CARGO_PROFILE_RELEASE_DEBUG=1 cargo build --release -p craft-video --no-default-features --features h264-encode,hevc-encode,vp9-encode,av1-encode,threads --example still_lab
+          cargo build --release -p craft-video --no-default-features --features h264-encode,hevc-encode,vp9-encode,av1-encode,threads --example still_lab
           cp target/release/examples/still_lab $GITHUB_WORKSPACE/lab
       - run: bash bench/lab.sh ${{ matrix.scene }} 2>&1 | tee results.txt
-      - run: bash bench/publish.sh labstill-${{ matrix.scene }} results.txt
+      - run: bash bench/publish.sh labstillvpx-${{ matrix.scene }} results.txt *.psnr
         if: always()
         env: { GH_TOKEN: '${{ github.token }}' }
