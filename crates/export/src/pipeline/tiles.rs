@@ -5,13 +5,14 @@ use std::sync::Arc;
 
 use effectcraft_project::render_queue::Channels;
 use effectcraft_project::{BitDepth, Comp};
+use effectcraft_raster::yuv::surface::Format as SurfaceFormat;
 use effectcraft_raster::yuv::{Codes420, Frame420, Planes, Yuv420};
 use effectcraft_raster::{Image, dither_over_at, over_pixel, uniform_dither_over};
 use effectcraft_render::color::Pipe;
 
 use super::{Cx, Last, Proof};
 use crate::cert::{Card, Paint, cards};
-use crate::encode::{Input, Pixels};
+use crate::encode::{ByteSurface, Input, Pixels};
 
 /// Byte-derived Ten and native Main10 have different rounding. Keep them
 /// separate even though both end up in low-aligned u16 planes.
@@ -20,11 +21,17 @@ pub(super) enum Mode {
     Bytes(Yuv420),
     Dithered(Yuv420),
     Main10(bool),
+    ByteSurface(ByteSurface),
+    DeepSurface(SurfaceFormat),
 }
 
 impl Mode {
     fn new(depth: BitDepth, input: Input) -> Option<Self> {
         match (depth, input) {
+            (BitDepth::Bpc8, Input::ByteSurface(layout)) => Some(Self::ByteSurface(layout)),
+            (BitDepth::Bpc16 | BitDepth::Bpc32, Input::Surface { format, .. }) if format != (SurfaceFormat::Nv12 { dither: false }) => {
+                Some(Self::DeepSurface(format))
+            }
             (BitDepth::Bpc8, Input::Yuv420(to)) if !to.dither => Some(Self::Bytes(to)),
             (BitDepth::Bpc16 | BitDepth::Bpc32, Input::Yuv420(to)) => Some(Self::Dithered(to)),
             (BitDepth::Bpc16 | BitDepth::Bpc32, Input::Main10 { share_with_gop }) => Some(Self::Main10(share_with_gop)),
@@ -39,6 +46,11 @@ impl Mode {
             }
             (Self::Main10(false), Pixels::Yuv420(mode, Frame420::Bits10(p))) => *mode == Yuv420::from(Codes420::Ten) && p.fits(w, h),
             (Self::Main10(true), Pixels::Hevc10(p)) => p.fits(w, h),
+            (Self::ByteSurface(layout), Pixels::ByteSurface(actual, bytes)) => layout == *actual && layout.byte_len(w, h) == Some(bytes.len()),
+            (Self::DeepSurface(format), Pixels::Surface(actual, bytes)) => {
+                let layout = if format == SurfaceFormat::P010Le { ByteSurface::P010Le } else { ByteSurface::Nv12 };
+                format == *actual && layout.byte_len(w, h) == Some(bytes.len())
+            }
             _ => false,
         }
     }
@@ -192,12 +204,22 @@ impl Grid {
             return None;
         }
         let mut img = grid.image(now, pipe);
-        let small = if matches!(mode, Mode::Dithered(_)) {
+        let small = if matches!(mode, Mode::Dithered(_) | Mode::DeepSurface(SurfaceFormat::Nv12 { dither: true })) {
             let prior = old.map(|cards| grid.image(cards, pipe));
             if grid.refine(&img, prior.as_ref(), comp.background)? {
                 img = grid.image(now, pipe);
             }
-            input.of_rgba8(grid.dithered(&img, comp.background), img.width, img.height)
+            let rgba = grid.dithered(&img, comp.background);
+            if let Mode::DeepSurface(format) = mode {
+                // The byte packer receives the already dithered RGB samples.
+                // Preserve deep provenance for hardware submission.
+                let Pixels::ByteSurface(_, bytes) = Input::ByteSurface(ByteSurface::Nv12).of_rgba8(rgba, img.width, img.height) else {
+                    return None;
+                };
+                Pixels::Surface(format, bytes)
+            } else {
+                input.of_rgba8(rgba, img.width, img.height)
+            }
         } else {
             input.pack(cx, comp, &img, Channels::Rgb, img.width, img.height)
         };
@@ -227,6 +249,13 @@ impl Grid {
             return src.repeat(ch);
         }
         let mut dst = Vec::with_capacity(rows * cw * ch);
+        self.append_plane(&mut dst, src, rows, cw);
+        dst
+    }
+
+    fn append_plane<T: Copy>(&self, dst: &mut Vec<T>, src: &[T], rows: usize, cw: usize) {
+        let base = dst.len();
+        let sw = self.x.len() - 1;
         for (ys, band) in self.y.windows(2).zip(src.chunks_exact(rows * sw)) {
             let start = dst.len();
             if sw == cw {
@@ -238,13 +267,12 @@ impl Grid {
                     }
                 }
             }
-            let end = rows * cw * ys[1];
+            let end = base + rows * cw * ys[1];
             while dst.len() < end {
                 let n = (dst.len() - start).min(end - dst.len());
                 dst.extend_from_within(start..start + n);
             }
         }
-        dst
     }
 
     fn same<T: Eq>(&self, src: &Planes<T>, old: &Planes<T>, cw: usize) -> bool {
@@ -304,7 +332,91 @@ impl Grid {
         })
     }
 
+    /// One storage unit is a pair of Y samples or one interleaved UV
+    /// pair. The compact and full surfaces have different plane offsets.
+    /// Keep words opaque, including the low bits of high-aligned P010.
+    fn surface<const N: usize>(
+        &self,
+        bytes: &[u8],
+        previous: Option<Arc<Pixels>>,
+        wrap: impl FnOnce(Vec<u8>) -> Pixels,
+    ) -> Option<(Arc<Pixels>, bool)> {
+        let (cw, ch) = (*self.x.last()?, *self.y.last()?);
+        let (sw, sh) = (self.x.len() - 1, self.y.len() - 1);
+        let cells = cw.checked_mul(ch)?;
+        let units = cells.checked_mul(3)?;
+        let (src, []) = bytes.as_chunks::<N>() else { return None };
+        if src.len() != 3 * sw * sh {
+            return None;
+        }
+        let (y, uv) = src.split_at(2 * sw * sh);
+        let same = |dst: &[[u8; N]], i: usize, j: usize| {
+            let origin = self.y[j] * cw + self.x[i];
+            let top = 2 * self.y[j] * cw + self.x[i];
+            dst[2 * cells + origin] == uv[j * sw + i]
+                && dst[top] == y[2 * j * sw + i]
+                && dst[top + cw] == y[(2 * j + 1) * sw + i]
+        };
+        if let Some(old) = &previous {
+            let (Pixels::ByteSurface(_, old) | Pixels::Surface(_, old)) = old.as_ref() else { return None };
+            let (dst, []) = old.as_chunks::<N>() else { return None };
+            if dst.len() != units {
+                return None;
+            }
+            if (0..sh).all(|j| (0..sw).all(|i| same(dst, i, j))) {
+                return Some((previous?, true));
+            }
+        }
+
+        // A weak encoder identity must expire before writing changed bytes.
+        if sw < cw
+            && let Some(Pixels::ByteSurface(_, mut data) | Pixels::Surface(_, mut data)) = previous.and_then(Arc::into_inner)
+        {
+            let dst = data.as_chunks_mut::<N>().0;
+            for (j, ys) in self.y.windows(2).enumerate() {
+                for (i, xs) in self.x.windows(2).enumerate() {
+                    if same(dst, i, j) {
+                        continue;
+                    }
+                    for cy in ys[0]..ys[1] {
+                        let top = 2 * cy * cw;
+                        let chroma = 2 * cells + cy * cw;
+                        dst[top + xs[0]..top + xs[1]].fill(y[2 * j * sw + i]);
+                        dst[top + cw + xs[0]..top + cw + xs[1]].fill(y[(2 * j + 1) * sw + i]);
+                        dst[chroma + xs[0]..chroma + xs[1]].fill(uv[j * sw + i]);
+                    }
+                }
+            }
+            return Some((Arc::new(wrap(data)), false));
+        }
+
+        // An in-flight input stays immutable. Expand directly into one
+        // allocation of the negotiated size, with no full planar copy.
+        let mut dst = Vec::new();
+        dst.try_reserve_exact(units).ok()?;
+        self.append_plane(&mut dst, y, 2, cw);
+        self.append_plane(&mut dst, uv, 1, cw);
+        Some((Arc::new(wrap(dst.into_flattened())), false))
+    }
+
     fn picture(&self, small: Pixels, previous: Option<Arc<Pixels>>) -> Option<(Arc<Pixels>, bool)> {
+        match &small {
+            Pixels::ByteSurface(layout, bytes) => {
+                let wrap = |data| Pixels::ByteSurface(*layout, data);
+                return match layout {
+                    ByteSurface::Nv12 => self.surface::<2>(bytes, previous, wrap),
+                    ByteSurface::P010Le => self.surface::<4>(bytes, previous, wrap),
+                };
+            }
+            Pixels::Surface(format, bytes) => {
+                let wrap = |data| Pixels::Surface(*format, data);
+                return match format {
+                    SurfaceFormat::Nv12 { .. } => self.surface::<2>(bytes, previous, wrap),
+                    SurfaceFormat::P010Le => self.surface::<4>(bytes, previous, wrap),
+                };
+            }
+            _ => {}
+        }
         let cw = *self.x.last()?;
         if let Some(old) = &previous {
             let same = match (&small, old.as_ref()) {
@@ -354,6 +466,11 @@ impl Cx<'_> {
     /// No tail crosses independent GOP passes. The indices can be far apart
     /// or reordered. Each requested sample has its own certified geometry.
     pub(super) fn tile_gop(&self, comp: &Comp, ks: &[u64], size: (Channels, u32, u32), input: Input) -> Option<Vec<Pixels>> {
+        // Independent GOP encoders share planes. Owned surfaces belong
+        // to the sequential movie encoder and cannot be unwrapped here.
+        if !matches!(input, Input::Yuv420(_) | Input::Main10 { .. }) {
+            return None;
+        }
         let (_, pictures) = self.tile_movie(comp, ks, None, size, input)?;
         let mut out = Vec::with_capacity(ks.len());
         let mut pictures = pictures.into_iter().peekable();
@@ -595,6 +712,91 @@ mod tests {
         let cx = Cx::new(&job);
         let comp = cx.comp().unwrap();
         assert!(cx.tile_movie(comp, &[0], None, (Channels::Rgb, comp.width, comp.height), input).is_none());
+    }
+
+    fn surface_bytes(picture: &Pixels) -> &[u8] {
+        match picture {
+            Pixels::ByteSurface(_, bytes) | Pixels::Surface(_, bytes) => bytes,
+            _ => panic!("expected an owned encoder surface"),
+        }
+    }
+
+    #[test]
+    fn hardware_movie_recycles_only_exclusive_surfaces_and_preserves_deep_pulses() {
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let nv12 = Input::ByteSurface(ByteSurface::Nv12);
+        let p010 = Input::ByteSurface(ByteSurface::P010Le);
+        let deep = Input::Surface { format: SurfaceFormat::P010Le, lease: false };
+        let lease = Input::Surface { format: SurfaceFormat::Nv12 { dither: false }, lease: true };
+        for (depth, input, reference) in [
+            (BitDepth::Bpc8, nv12, nv12),
+            (BitDepth::Bpc8, lease, nv12),
+            (BitDepth::Bpc8, p010, p010),
+            (BitDepth::Bpc16, deep, deep),
+            (BitDepth::Bpc32, deep, deep),
+        ] {
+            let (project, id) = scene(depth);
+            let settings = RenderSettings::default();
+            let mut job = job(&project, id, &settings, &output);
+            job.options.hardware = Some(&Attached);
+            job.options.strict_footage = false;
+            let mut cx = Cx::new(&job);
+            cx.sparse_tiles = true;
+            let comp = cx.comp().unwrap();
+            let size = (Channels::Rgb, comp.width, comp.height);
+            let held = Held::new();
+            let render = |k| block_on(cx.movie_frames(comp, vec![k], &held, size, input)).pop().unwrap();
+            let mut full = cx.renderer();
+            full.cache = None;
+            let compare = |k, actual: &Pixels| {
+                let image = full.comp_frame(id, comp.frame_rate.tick_of(k));
+                let expected = reference.pack(&cx, comp, &image, Channels::Rgb, comp.width, comp.height);
+                match (actual, &expected) {
+                    (Pixels::ByteSurface(a, _), Pixels::ByteSurface(b, _)) => assert_eq!(a, b),
+                    (Pixels::Surface(a, _), Pixels::Surface(b, _)) => assert_eq!(a, b),
+                    _ => panic!("changed surface provenance"),
+                }
+                assert_eq!(surface_bytes(actual), surface_bytes(&expected), "{depth:?} frame {k}");
+            };
+            let first = render(1);
+            compare(1, &first);
+            let storage = surface_bytes(&first).as_ptr();
+            let prior = Arc::downgrade(&first);
+            drop(first);
+            let changed = render(2);
+            assert!(prior.upgrade().is_none());
+            assert_eq!(surface_bytes(&changed).as_ptr(), storage);
+            let pulse = render(3);
+            assert_eq!(Arc::ptr_eq(&changed, &pulse), depth == BitDepth::Bpc8);
+            compare(2, &changed);
+            compare(3, &pulse);
+            assert!(matches!(held.last.lock().unwrap().as_ref().unwrap().proof, Some(Proof::Tiles(..))));
+        }
+    }
+
+    #[test]
+    fn a_moving_matte_cannot_share_a_tail_across_surface_layouts() {
+        let (project, id) = matte_scene(MatteKind::AlphaInverted, false, true);
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let job = job(&project, id, &settings, &output);
+        let mut cx = Cx::new(&job);
+        cx.sparse_tiles = true;
+        let comp = cx.comp().unwrap();
+        let held = Held::new();
+        let size = (Channels::Rgb, comp.width, comp.height);
+        let mut full = cx.renderer();
+        full.cache = None;
+        // The matte leaves at frame two. Identical poses on frames two
+        // and three still require different byte layouts.
+        for (k, layout) in [ByteSurface::Nv12, ByteSurface::Nv12, ByteSurface::Nv12, ByteSurface::P010Le].into_iter().enumerate() {
+            let input = Input::ByteSurface(layout);
+            let frames = block_on(cx.movie_frames(comp, vec![k as u64], &held, size, input));
+            let image = full.comp_frame(id, comp.frame_rate.tick_of(k as i64));
+            let expected = input.pack(&cx, comp, &image, Channels::Rgb, comp.width, comp.height);
+            assert_eq!(surface_bytes(&frames[0]), surface_bytes(&expected));
+            assert!(matches!(held.last.lock().unwrap().as_ref().unwrap().proof, Some(Proof::Tiles(..))));
+        }
     }
 
     #[test]
@@ -1148,6 +1350,16 @@ mod tests {
             let comp = cx.comp().unwrap();
             let mut full = cx.renderer();
             full.cache = None;
+            let surface = Input::Surface { format: SurfaceFormat::Nv12 { dither: true }, lease: false };
+            let (_, pictures) = cx.tile_movie(comp, &order, None, (Channels::Rgb, comp.width, comp.height), surface).unwrap();
+            assert!(!Arc::ptr_eq(&pictures[0], &pictures[1]));
+            assert!(Arc::ptr_eq(&pictures[2], &pictures[3]));
+            for (k, actual) in order.into_iter().zip(pictures) {
+                let img = full.comp_frame(id, rate.tick_of(k as i64));
+                let expected = surface.pack(&cx, comp, &img, Channels::Rgb, comp.width, comp.height);
+                assert!(matches!(actual.as_ref(), Pixels::Surface(SurfaceFormat::Nv12 { dither: true }, _)));
+                assert_eq!(surface_bytes(&actual), surface_bytes(&expected), "{color_depth:?} frame {k}");
+            }
             for codes in [Codes420::Eight, Codes420::EightMean, Codes420::Ten] {
                 let input = Input::Yuv420(codes.into());
                 let (_, pictures) = cx.tile_movie(comp, &order, None, (Channels::Rgb, comp.width, comp.height), input).unwrap();
@@ -1177,6 +1389,8 @@ mod tests {
         let deep = Input::Main10 { share_with_gop: false };
         assert!(run(&project, deep).is_some());
         assert!(run(&project, Input::Yuv420(Yuv420::default())).is_none());
+        assert!(run(&project, Input::Surface { format: SurfaceFormat::Nv12 { dither: true }, lease: false }).is_none());
+        assert!(run(&project, Input::ByteSurface(ByteSurface::P010Le)).is_none());
         let card = &mut project.comp_mut(id).unwrap().layers[2];
         card.props.prop_mut("transform/position").unwrap().keys[1].value = Value::Vec3([23.75, 16.5, 0.0]);
         assert!(run(&project, deep).is_none());

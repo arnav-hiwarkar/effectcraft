@@ -108,6 +108,26 @@ submission order, audio or timestamps.
    preceding index. GOP passes have no tail. They evaluate the actual requested
    indices in scheduler order. Sharing an allocation never removes a sample.
 
+## CPU pictures for a hardware encoder
+
+The movie writer asks the encoder for its input before dispatching a
+batch. An attached hardware encoder can request planar samples, NV12 or
+P010. The sequential movie path uses the same CPU retry layout for a
+GPU lease request when the CPU has already been chosen. The tile proof
+cannot settle Auto, replace a GPU draw, or create a GPU mapping.
+
+Use the ordinary surface packer on the small picture. Keep byte-derived
+P010 separate from deep P010. For deep NV12, perform the dither proof
+above and feed the byte converter RGB rounded at the delivered picture
+coordinates. Preserve the original deep surface tag on the result.
+Each 2×2 cell contributes three pairs in storage order across the two
+planes. Compare both Y pairs and the interleaved UV pair at their own
+offsets. Copy whole pairs to preserve all bits of each little-endian
+word. An exclusive tail can be patched after retiring its identity.
+Otherwise expand Y and UV into a single owned allocation and submit it
+through the normal encoder. A 4K P010 surface remains 24,883,200 bytes.
+A backend retaining the last input for comparison may prevent recycling.
+
 ## Repairing shutter motion on the ordinary CPU path
 
 When tiles decline a shutter, the existing CPU damage planner can still
@@ -173,7 +193,7 @@ all canvas storage or encoder input copies.
 | Mattes | One-level solid alpha and luma mattes, inversions and Preserve Transparency can qualify. Motion blur, chained mattes, Dissolve and adjustment layers decline. |
 | Alpha | Layer opacity participates in the RGB composite. Alpha and RGBA outputs retain their existing routes. |
 | 10-bit | Native Main10 and byte-derived Ten take separate paths. One changed low bit must survive. |
-| Odd | Odd layer edges are represented explicitly. Odd canvases and codec padding or cropping decline. |
+| Odd | Odd layer edges are represented explicitly. An opted-in crop can have an odd origin and lose a trailing row or column to codec fit. Odd coded sizes, padding and uncropped size mismatches decline. |
 
 Before adding ramp or dither cuts, 16 layers across two poses give at most
 129 intervals per axis. Cap the product at 16,641 cells before drawing the

@@ -3073,18 +3073,6 @@ impl<'a> Cx<'a> {
         (channels, w, h): (Channels, u32, u32),
         input: Input,
     ) -> Vec<Arc<Pixels>> {
-        if self.sparse_tiles {
-            // Consume a tile reference even on refusal. Generic key-based
-            // patching cannot verify the previous uniform-cell partition.
-            let tail = held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take_if(|b| matches!(b.proof, Some(Proof::Tiles(..))));
-            if let Some((mode, out)) = self.timed(Stage::Render, || self.tile_movie(comp, &ks, tail, (channels, w, h), input)) {
-                if let Some((&frame, picture)) = ks.last().zip(out.last()) {
-                    let last = Last { frame, proof: Some(Proof::Tiles(self.number, mode)), key: None, picture: Arc::clone(picture), files: None };
-                    *held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(last);
-                }
-                return out;
-            }
-        }
         // A surface request may still be waiting for GPU admission when Auto
         // chooses the CPU. Its owned NV12 retry must accept subsequent damage,
         // just like a picture that started on the packed byte compositor.
@@ -3092,6 +3080,18 @@ impl<'a> Cx<'a> {
             (Input::Surface { .. }, Input::Yuv420(to), BitDepth::Bpc8) if to.codes == Codes420::Eight => Input::ByteSurface(crate::encode::ByteSurface::Nv12),
             _ => input,
         };
+        if self.sparse_tiles {
+            // Consume a tile reference even on refusal. Generic key-based
+            // patching cannot verify the previous uniform-cell partition.
+            let tail = held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take_if(|b| matches!(b.proof, Some(Proof::Tiles(..))));
+            if let Some((mode, out)) = self.timed(Stage::Render, || self.tile_movie(comp, &ks, tail, (channels, w, h), cpu_input)) {
+                if let Some((&frame, picture)) = ks.last().zip(out.last()) {
+                    let last = Last { frame, proof: Some(Proof::Tiles(self.number, mode)), key: None, picture: Arc::clone(picture), files: None };
+                    *held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(last);
+                }
+                return out;
+            }
+        }
         let exact = if self.exact_holds { self.exact_input(comp, (channels, w, h), input) } else { None };
         // The generic partial-draw fallback also consumes this tail. Never
         // let it patch or carry a certified reference from another conversion.
