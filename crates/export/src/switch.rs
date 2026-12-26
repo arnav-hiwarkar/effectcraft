@@ -34,6 +34,8 @@ pub(crate) enum Exact {
     PngCycle,
     /// An alpha matte that does not change is encoded once.
     MatteReuse,
+    /// A shared VP9 input can replay a stationary colour and coverage pair.
+    Vp9Shared,
     /// Repeated ProRes slices share conversion and compression within a picture.
     ProResSlices,
 }
@@ -53,6 +55,7 @@ impl Exact {
             Self::GroupRepeats => "EFFECTCRAFT_TESSERA_REPEATS",
             Self::PngCycle => "EFFECTCRAFT_PNG_CYCLE",
             Self::MatteReuse => "EFFECTCRAFT_SEQUENCE_MATTE_REUSE",
+            Self::Vp9Shared => "EFFECTCRAFT_VP9_SHARED",
             Self::ProResSlices => "EFFECTCRAFT_PRORES_SLICES",
         }
     }

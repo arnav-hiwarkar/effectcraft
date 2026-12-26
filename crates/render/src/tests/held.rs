@@ -352,6 +352,44 @@ fn mattes_that_reach_past_their_layer_are_not_patched() {
     }
 }
 
+#[test]
+fn warm_precomp_damage_tracks_the_rotating_crop_at_both_shutters() {
+    let (mut p, cid, comp) = setup();
+    p.settings.bit_depth = effectcraft_project::BitDepth::Bpc8;
+    let end = Tick::from_seconds_f64(1.0);
+    let mut inner = Comp::new(511, 257, FrameRate::FPS_30, end);
+    let mut dot = solid(&mut p, &inner, [0.7, 0.3, 0.5], 17, 13);
+    dot.props.prop_mut("transform/position").unwrap().value = Value::Vec3([278.0, 147.0, 0.0]);
+    inner.layers.push(dot);
+    let item = p.add_item("Inside", effectcraft_color::Label::Red, None, effectcraft_project::ItemKind::Comp(inner.into()));
+    let mut pre = build::layer(&mut p, &comp, "Pre", LayerSource::Comp { item }, (511, 257), None);
+    pre.switches.motion_blur = true;
+    pre.props.prop_mut("transform/rotation").unwrap().keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(0.0)), Keyframe::new(end, Value::Scalar(80.0))];
+    let c = p.comp_mut(cid).unwrap();
+    c.enable_motion_blur = true;
+    c.layers.push(pre);
+
+    let cache = crate::LayerCache::new(32 << 20);
+    let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    (r.cache, r.job) = (Some(&cache), Some(7));
+    let (a, b) = (FrameRate::FPS_30.tick_of(8), FrameRate::FPS_30.tick_of(9));
+    let rects = DrawnRects::default();
+    assert_eq!(r.damage(cid, a, b, &rects), Damage::Whole);
+    let mut patched = r.comp_frame_cpu(cid, a).packed(Pack::Straight);
+    let Damage::Rect(rect) = r.damage(cid, a, b, &rects) else { panic!("expected a cached shutter crop") };
+    let expected = Renderer::new(&p, &NoFootage, RenderOpts::default()).comp_frame_cpu(cid, b).packed(Pack::Straight);
+    assert_ne!(patched, expected);
+    let patch = r.comp_region_packed(cid, b, rect, Pack::Straight);
+    let row_bytes = 4 * (rect.x1 - rect.x0) as usize;
+    for (y, row) in patch.chunks_exact(row_bytes).enumerate() {
+        let from = 4 * ((rect.y0 as usize + y) * comp.width as usize + rect.x0 as usize);
+        patched[from..from + row_bytes].copy_from_slice(row);
+    }
+    assert_eq!(patched, expected);
+    r.job = Some(8);
+    assert_eq!(r.damage(cid, a, b, &rects), Damage::Whole);
+}
+
 /// Precomps that hold still for a time, come twice, are blurred, tinted or echoed: frames of one
 /// job, which keep the nested pictures they share, are the ones drawn without keeping any.
 #[test]
