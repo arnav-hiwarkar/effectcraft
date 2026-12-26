@@ -33,6 +33,7 @@ use rayon::prelude::*;
 
 use super::camera::{CameraState, NEAR, active_camera, layer_camera};
 use super::light::{LightState, Material, lights_at, shade};
+use crate::color::PxRect;
 use crate::{EvalCtx, Renderer};
 
 /// One position of a plane (several with motion blur).
@@ -655,25 +656,52 @@ fn index_row<T: Copy>(active: &[T], width: usize, bounds: impl Fn(T) -> [i64; 2]
 
 /// Per-pixel depth-sorted compositing of prepared planes.
 fn composite(canvas: &mut Image, items: &[Item], lights: &[LightState], casters: &[&Item], seed: u32) {
+    let area = PxRect { x0: 0, y0: 0, x1: canvas.width, y1: canvas.height };
+    let target = Surface { data: &mut canvas.data, area, stride: canvas.width as usize };
+    composite_into(target, items, lights, casters, seed, |p| p, |p| p);
+}
+
+/// Contiguous storage for an output rectangle. Any input matte uses the
+/// full output stride, independently of the width of this destination.
+struct Surface<'a, P> {
+    data: &'a mut [P],
+    area: PxRect,
+    stride: usize,
+}
+
+/// A solo matte starts over transparent black and stores only its final
+/// factor. Keep the depth sort, shading and all intermediate blends in RGBA.
+fn composite_into<P: Copy + Send>(
+    target: Surface<'_, P>,
+    items: &[Item],
+    lights: &[LightState],
+    casters: &[&Item],
+    seed: u32,
+    read: impl Fn(P) -> Px + Sync,
+    write: impl Fn(Px) -> P + Sync,
+) {
     let shadows = Shadows::new(lights, casters);
-    let w = canvas.width as usize;
-    canvas.rows_mut().for_each_init(
+    let Surface { data, area, stride } = target;
+    let w = (area.x1 - area.x0) as usize;
+    let left = i64::from(area.x0);
+    data.par_chunks_mut(w.max(1)).enumerate().for_each_init(
         || (Vec::new(), Vec::new(), Vec::new()),
         |(active, bins, frags), (y, row)| {
+            let y = area.y0 as usize + y;
             let yi = y as i64;
             active.clear();
             active.extend(items.iter().filter(|it| it.draw && yi >= it.bbox[1] && yi < it.bbox[3]));
             if active.is_empty() {
                 return;
             }
-            let indexed = index_row(active, w, |it| [it.bbox[0], it.bbox[2]], bins);
+            let indexed = index_row(active, w, |it| [it.bbox[0] - left, it.bbox[2] - left], bins);
             for (span, pixels) in row.chunks_mut(FRAGMENT_SPAN).enumerate() {
                 let candidates = if indexed { bins[span].as_slice() } else { active.as_slice() };
                 if candidates.is_empty() {
                     continue;
                 }
                 for (i, pixel) in pixels.iter_mut().enumerate() {
-                    let x = span * FRAGMENT_SPAN + i;
+                    let x = area.x0 as usize + span * FRAGMENT_SPAN + i;
                     let xi = x as i64;
                     frags.clear();
                     for (k, it) in candidates.iter().enumerate() {
@@ -683,7 +711,7 @@ fn composite(canvas: &mut Image, items: &[Item], lights: &[LightState], casters:
                         if let Some((z, px)) = fragment(it, x as f64 + 0.5, y as f64 + 0.5, lights, &shadows) {
                             let px = match &it.matte {
                                 Some(m) => {
-                                    let f = m.factor(x, y, w);
+                                    let f = m.factor(x, y, stride);
                                     [px[0] * f, px[1] * f, px[2] * f, px[3] * f]
                                 }
                                 None => px,
@@ -704,7 +732,7 @@ fn composite(canvas: &mut Image, items: &[Item], lights: &[LightState], casters:
                             j -= 1;
                         }
                     }
-                    let mut d = *pixel;
+                    let mut d = read(*pixel);
                     for (_, _, px, k) in frags.iter() {
                         let it = candidates[*k];
                         let mut s = *px;
@@ -720,7 +748,7 @@ fn composite(canvas: &mut Image, items: &[Item], lights: &[LightState], casters:
                         };
                         d = blend_pixel(mode, d, s, n);
                     }
-                    *pixel = d;
+                    *pixel = write(d);
                 }
             }
         },

@@ -4,11 +4,11 @@ use std::sync::{Arc, OnceLock};
 
 use effectcraft_color::BlendMode;
 use effectcraft_project::{Layer, MatteKind};
-use effectcraft_raster::Image;
 use rayon::prelude::*;
 
-use super::{composite, prepare_all, scene_lights};
-use crate::layers::matte_factor;
+use super::{Item, Surface, composite_into, prepare_all, scene_lights};
+use crate::color::PxRect;
+use crate::layers::{join_rect, matte_factor};
 use crate::{EvalCtx, Renderer};
 
 pub(super) enum ScreenMatte {
@@ -25,16 +25,16 @@ pub(super) enum ScreenMatte {
 }
 
 impl ScreenMatte {
-    fn from_landing(img: Image, x: u32, y: u32, kind: MatteKind, out: (u32, u32)) -> Self {
-        let values = img.data.par_iter().map(|&q| matte_factor(q, kind)).collect();
-        if (img.width, img.height) == out {
+    fn new(values: Vec<f32>, area: PxRect, kind: MatteKind, out: (u32, u32)) -> Self {
+        let (width, height) = (area.x1 - area.x0, area.y1 - area.y0);
+        if (width, height) == out {
             return Self::Full(Arc::new(values));
         }
         Self::Window {
-            x: x as usize,
-            y: y as usize,
-            width: img.width as usize,
-            height: img.height as usize,
+            x: area.x0 as usize,
+            y: area.y0 as usize,
+            width: width as usize,
+            height: height as usize,
             values,
             outside: matte_factor([0.0; 4], kind),
             expanded: OnceLock::new(),
@@ -74,30 +74,43 @@ impl ScreenMatte {
     }
 }
 
+const EMPTY: PxRect = PxRect { x0: 0, y0: 0, x1: 0, y1: 0 };
+
+/// Each prepared item's bounds already include every surviving shutter
+/// sample, the sampling margin and the full frame for near-plane crossings.
+fn projected_bounds(items: &[Item]) -> PxRect {
+    items.iter().filter(|it| it.draw).fold(EMPTY, |area, it| {
+        let [x0, y0, x1, y1] = it.bbox.map(|v| v as u32);
+        join_rect(area, PxRect { x0, y0, x1, y1 })
+    })
+}
+
 pub(super) fn matte_for(r: &Renderer, ctx: &EvalCtx, layer: &Layer, out: (u32, u32)) -> Option<Arc<ScreenMatte>> {
     let tm = layer.track_matte?;
     let m = ctx.comp.layer(tm.layer).filter(|m| m.id != layer.id)?;
-    let (img, x, y) = if !m.is_3d() {
-        r.matte_landing(ctx, m, out)
+    let (values, area) = if !m.is_3d() {
+        let (img, x, y) = r.matte_landing(ctx, m, out);
+        let area = PxRect { x0: x, y0: y, x1: x + img.width, y1: y + img.height };
+        (img.data.par_iter().map(|&q| matte_factor(q, tm.kind)).collect(), area)
     } else if m.is_active_at(ctx.time) {
-        // A projected provider still needs its own camera and lighting.
         let mut solo = m.clone();
         solo.track_matte = None;
         solo.preserve_transparency = false;
         solo.blend_mode = BlendMode::Normal;
         let its = prepare_all(r, ctx, &solo, 0, out, true, None);
-        if its.is_empty() {
-            (Image::new(0, 0), 0, 0)
-        } else {
-            let mut img = Image::new(out.0, out.1);
+        let area = projected_bounds(&its);
+        let count = (area.x1 - area.x0) as usize * (area.y1 - area.y0) as usize;
+        let mut values = vec![matte_factor([0.0; 4], tm.kind); count];
+        if !its.is_empty() {
             let lights = scene_lights(ctx);
-            composite(&mut img, &its, &lights, &[], m.id.0 as u32);
-            (img, 0, 0)
+            let target = Surface { data: &mut values, area, stride: out.0 as usize };
+            composite_into(target, &its, &lights, &[], m.id.0 as u32, |_| [0.0; 4], |p| matte_factor(p, tm.kind));
         }
+        (values, area)
     } else {
-        (Image::new(0, 0), 0, 0)
+        (Vec::new(), EMPTY)
     };
-    Some(Arc::new(ScreenMatte::from_landing(img, x, y, tm.kind, out)))
+    Some(Arc::new(ScreenMatte::new(values, area, tm.kind, out)))
 }
 
 #[test]
@@ -106,6 +119,7 @@ fn flat_providers_match_whole_placement_for_cpu_and_accelerator() {
     use crate::{NoFootage, RenderOpts};
     use effectcraft_keyframe::Value;
     use effectcraft_project::TrackMatte;
+    use effectcraft_raster::Image;
     use effectcraft_time::Tick;
 
     let out = (91, 49);
@@ -149,6 +163,71 @@ fn flat_providers_match_whole_placement_for_cpu_and_accelerator() {
             for (i, &px) in full.data.iter().enumerate() {
                 let expected = matte_factor(px, kind).to_bits();
                 assert_eq!(matte.factor(i % stride, i / stride, stride).to_bits(), expected, "{kind:?} {pos:?} at {i}");
+                assert_eq!(dense[i].to_bits(), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn projected_mattes_match_the_full_rgba_run_at_absolute_shutter_positions() {
+    use super::composite;
+    use crate::three_d::tests::{setup_sized, solid3};
+    use crate::{NoFootage, RenderOpts};
+    use effectcraft_keyframe::{Keyframe, Value};
+    use effectcraft_project::TrackMatte;
+    use effectcraft_raster::Image;
+    use effectcraft_time::Tick;
+
+    let out = (193, 83);
+    let stride = out.0 as usize;
+    for (centre, size, travel) in [
+        ([130.25, 31.75, 0.0], (17, 9), 240.0),
+        ([1.25, 81.0, 0.0], (17, 9), 0.0),
+        ([-120.0, 60.0, 0.0], (17, 9), 0.0),
+        ([96.5, 41.5, 0.0], out, 0.0),
+    ] {
+        let (mut p, cid, comp) = setup_sized(out.0, out.1);
+        let mut provider = solid3(&mut p, &comp, [0.25, 0.9, 0.4], size.0, size.1, centre);
+        provider.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(67.0);
+        if travel > 0.0 {
+            provider.switches.motion_blur = true;
+            let at = |t: f64| Keyframe::new(Tick::from_seconds_f64(t), Value::Vec3([centre[0] + travel * (t - 0.5), centre[1], 0.0]));
+            provider.props.prop_mut("transform/position").unwrap().keys = vec![at(0.0), at(1.0)];
+        }
+        let mut layer = solid3(&mut p, &comp, [1.0; 3], out.0, out.1, centre);
+        let c = p.comp_mut(cid).unwrap();
+        c.enable_motion_blur = true;
+        c.layers.push(provider);
+        let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(0.5));
+        let m = &ctx.comp.layers[0];
+        let items = prepare_all(&r, &ctx, m, 0, out, true, None);
+        let mut full = Image::new(out.0, out.1);
+        composite(&mut full, &items, &scene_lights(&ctx), &[], m.id.0 as u32);
+        assert_eq!(full.data.iter().any(|p| p[3] > 0.0), centre[0] > 0.0);
+        if travel > 0.0 {
+            assert!(items[0].geos.len() > 1);
+        }
+        for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
+            layer.track_matte = Some(TrackMatte { layer: m.id, kind });
+            let matte = matte_for(&r, &ctx, &layer, out).unwrap();
+            if size != out {
+                let ScreenMatte::Window { values, expanded, .. } = &*matte else { panic!("full projected matte") };
+                assert!(values.len() < full.data.len() / 4 && expanded.get().is_none());
+            }
+            let dense = matte.dense(out);
+            for (i, &[r, g, b, a]) in full.data.iter().enumerate() {
+                let luma = effectcraft_color::luminance(r, g, b);
+                let expected = match kind {
+                    MatteKind::Alpha => a,
+                    MatteKind::Luma => luma,
+                    MatteKind::AlphaInverted => 1.0 - a,
+                    MatteKind::LumaInverted => 1.0 - luma,
+                }
+                .clamp(0.0, 1.0)
+                .to_bits();
+                assert_eq!(matte.factor(i % stride, i / stride, stride).to_bits(), expected, "{centre:?} {kind:?} at {i}");
                 assert_eq!(dense[i].to_bits(), expected);
             }
         }
