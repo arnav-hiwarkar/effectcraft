@@ -1692,13 +1692,6 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     for try_external in [true, false] {
         check_movie_stop(job)?;
         let setup = prepare_movie(job, comp, w, h, st.total, try_external)?;
-        #[cfg(not(target_arch = "wasm32"))]
-        if companions.is_none()
-            && let Some(winner) = matched::select(job, comp, &setup).await
-        {
-            return winner.write(job, comp, st, setup);
-        }
-        check_movie_stop(job)?;
         let receipt = setup.external.as_ref().map(crate::hardware::Hardware::receipt);
         if let Some(movie) = &mut st.movie {
             movie.select(receipt.as_ref(), try_external);
@@ -1727,6 +1720,12 @@ async fn movie_attempt<'a>(
     companions: &mut Option<&mut dyn Av1Muxes>,
     setup: MovieSetup<'a>,
 ) -> Result<Option<Report>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if companions.is_none()
+        && let Some(winner) = matched::select(job, comp, &setup).await
+    {
+        return winner.write(job, comp, st, setup).map(Some);
+    }
     if companions.is_none()
         && job.hevc_vfr.is_some()
         && let Some(holds) = job.timed(Stage::Render, || vfr::plan(job, &setup))
