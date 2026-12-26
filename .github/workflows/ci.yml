@@ -92,13 +92,26 @@ jobs:
       # did. Shard 1 saves the cache on main, with the build units xtask records (CRAFT_CACHE_UNITS).
       # The shards set EFFECTCRAFT_REQUIRE_GPU=1 (unless the job sets it), so a lost GPU adapter fails
       # the GPU tests instead of skipping them.
+      # Manual 10wh fork runs have no main build to restore. Build all six legs' binaries once.
+      # The builder runs the usual last leg (GPU libtest, translations and doctests), recording
+      # its Cargo units for the cache. Five parallel consumers run the same hash:K/5 partitions
+      # from this run's archive. Keep the normal gate for PRs, main and the cold nightly check.
+      archive-command: >-
+        ${{ github.event_name == 'workflow_dispatch' && github.event.repository.fork && startsWith(github.ref, 'refs/heads/10wh/')
+        && 'cargo nextest archive --workspace --lib --bins --tests --archive-file nextest-archive.tar.zst' || '' }}
+      after-archive-command: >-
+        ${{ github.event_name == 'workflow_dispatch' && github.event.repository.fork && startsWith(github.ref, 'refs/heads/10wh/')
+        && 'EFFECTCRAFT_REQUIRE_GPU=1 cargo xtask ci --tests --shard 6/6' || '' }}
       test-shards: >-
-        ${{ (github.event_name != 'pull_request' || startsWith(github.head_ref, 'integration-')
+        ${{ github.event_name == 'workflow_dispatch' && github.event.repository.fork && startsWith(github.ref, 'refs/heads/10wh/') && 5
+        || (github.event_name != 'pull_request' || startsWith(github.head_ref, 'integration-')
         || needs.full-gate.outputs.matched != 'false') && 6
         || needs.many-tests.outputs.matched != 'false' && 4 || 0 }}
       shard-command: >-
         export EFFECTCRAFT_REQUIRE_GPU="${EFFECTCRAFT_REQUIRE_GPU:-1}" &&
-        ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'integration-'))
+        ${{ github.event_name == 'workflow_dispatch' && github.event.repository.fork && startsWith(github.ref, 'refs/heads/10wh/')
+        && 'cargo xtask audio-backend && cargo nextest run --archive-file nextest-archive.tar.zst --no-fail-fast -E "not package(effectcraft-gpu)" --partition "$NEXTEST_PARTITION"'
+        || (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'integration-'))
         && 'git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && cargo xtask ci --affected --tests --base HEAD^1 --shard "$GATE_SHARD/$GATE_SHARDS"'
         || 'cargo xtask ci --tests --shard "$GATE_SHARD/$GATE_SHARDS"' }}
       lint-command: >-
@@ -119,6 +132,9 @@ jobs:
       # cache-prune.yml deletes the one it replaced. The nightly run restores nothing and builds
       # everything from source.
       cache-workspace-crates: true
+      # Other lane branches cannot reuse one another's entries and would evict the integration cache.
+      cache-save-on-dispatch: >-
+        ${{ github.event.repository.fork && (github.ref == 'refs/heads/10wh/all' || github.ref == 'refs/heads/10wh/astra50-ci-speed') }}
       # Caps the build units that entry keeps at 6 GB on disk before compression (default 15):
       # over it, the saving leg drops recorded test executables, largest first, and keeps every
       # library and build script. The main build's units hold about 5.8 GB, so every test

@@ -52,8 +52,17 @@ struct Dictionary {
     retired: Option<usize>,
     keyint: usize,
     fresh: usize,
+    // Pictures planned as hits but now being encoded. They precede the
+    // next planned fresh picture and must not shift any source addresses.
+    bypass: usize,
     remaining: usize,
     packets: Vec<Packet>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Refusal {
+    Invalid,
+    Overflow,
 }
 
 impl PeriodPackets {
@@ -71,16 +80,21 @@ impl PeriodPackets {
         Some(Self { seed: Some(seed) })
     }
 
-    pub(super) fn next_hit(&self) -> Option<u64> {
-        Some(self.seed.as_ref()?.hits.last()?.at)
+    pub(super) fn next_hit(&mut self) -> Option<u64> {
+        let seed = self.seed.as_mut()?;
+        seed.dictionary.next_hit(&mut seed.hits)
     }
 
     pub(super) fn capture(&mut self, packets: &[Packet]) {
-        if let Some(seed) = &mut self.seed
-            && seed.hits.last().and_then(|hit| seed.dictionary.append(packets, hit.captured)).is_none()
-        {
-            log::debug!(target: "effectcraft_export", "Abandoned HEVC replay after a packet or storage refusal");
-            self.seed = None;
+        let Some(seed) = &mut self.seed else { return };
+        let result = seed.hits.last().ok_or(Refusal::Invalid).and_then(|hit| seed.dictionary.append(packets, hit.captured));
+        match result {
+            Ok(()) => {}
+            Err(Refusal::Overflow) => log::debug!(target: "effectcraft_export", "HEVC group exceeded replay storage, encoding its repeats fresh"),
+            Err(Refusal::Invalid) => {
+                log::debug!(target: "effectcraft_export", "Abandoned HEVC replay after a packet refusal");
+                self.seed = None;
+            }
         }
     }
 
@@ -144,7 +158,7 @@ impl Dictionary {
         let mut packets = Vec::new();
         packets.try_reserve_exact(frames).ok()?;
         let remaining = room.checked_sub(packets.capacity().checked_mul(size_of::<Packet>())?)?;
-        Some(Self { sources, retired: None, keyint, fresh: 0, remaining, packets })
+        Some(Self { sources, retired: None, keyint, fresh: 0, bypass: 0, remaining, packets })
     }
 
     // The caller borrows the group until muxing finishes. Only the next
@@ -159,9 +173,26 @@ impl Dictionary {
         Some(())
     }
 
+    // Only skip fully observed sources. The next hit with a different
+    // captured count has intervening fresh work, so stop at its boundary.
+    fn next_hit(&mut self, hits: &mut Vec<Hit>) -> Option<u64> {
+        while let Some(hit) = hits.last() {
+            if self.fresh != hit.captured {
+                return Some(hit.at);
+            }
+            let slot = self.sources.binary_search_by_key(&hit.source, |s| s.0).ok()?;
+            if !self.packets.get(slot.checked_mul(self.keyint)?)?.data.is_empty() {
+                return Some(hit.at);
+            }
+            self.bypass = self.bypass.checked_add(self.keyint)?;
+            hits.pop();
+        }
+        None
+    }
+
     fn group(&mut self, hit: &Hit) -> Option<&[Packet]> {
         self.release()?;
-        if self.fresh != hit.captured {
+        if self.bypass != 0 || self.fresh != hit.captured {
             return None;
         }
         let slot = self.sources.binary_search_by_key(&hit.source, |s| s.0).ok()?;
@@ -176,31 +207,59 @@ impl Dictionary {
         Some(group)
     }
 
-    fn append(&mut self, packets: &[Packet], expected: usize) -> Option<()> {
-        self.release()?;
-        if packets.len() > expected.checked_sub(self.fresh)? {
-            return None;
+    fn append(&mut self, packets: &[Packet], expected: usize) -> Result<(), Refusal> {
+        self.release().ok_or(Refusal::Invalid)?;
+        let left = expected.checked_sub(self.fresh).and_then(|n| n.checked_add(self.bypass)).ok_or(Refusal::Invalid)?;
+        if packets.len() > left {
+            return Err(Refusal::Invalid);
         }
+        let mut result = Ok(());
         for packet in packets {
+            if self.bypass != 0 {
+                let ordinal = (self.keyint - self.bypass % self.keyint) % self.keyint;
+                if !closed_sample(packet, ordinal) {
+                    return Err(Refusal::Invalid);
+                }
+                self.bypass -= 1;
+                continue;
+            }
             let ordinal = self.fresh % self.keyint;
             if !closed_sample(packet, ordinal) {
-                return None;
+                return Err(Refusal::Invalid);
             }
             let source = self.fresh - ordinal;
             self.fresh += 1;
-            if self.sources.binary_search_by_key(&source, |s| s.0).is_err() {
+            let Ok(slot) = self.sources.binary_search_by_key(&source, |s| s.0) else { continue };
+            let start = slot.checked_mul(self.keyint).ok_or(Refusal::Invalid)?;
+            if ordinal == 0 && self.packets.len() != start {
+                return Err(Refusal::Invalid);
+            }
+            // A refused prefix already has a full row of empty slots.
+            if ordinal != 0 && self.packets.get(start).is_some_and(|p| p.data.is_empty()) {
                 continue;
             }
-            if packet.data.len() > self.remaining {
-                return None;
+            if !self.store(packet) {
+                // Return the entire prefix, including packets from earlier
+                // batches. Keep every later source at its precharged index.
+                for p in self.packets.drain(start..) {
+                    self.remaining = self.remaining.checked_add(p.data.capacity()).ok_or(Refusal::Invalid)?;
+                }
+                self.packets.resize_with(start + self.keyint, || Packet { data: Vec::new(), key: false, cto: 0 });
+                result = Err(Refusal::Overflow);
             }
-            let mut data = Vec::new();
-            data.try_reserve_exact(packet.data.len()).ok()?;
-            self.remaining = self.remaining.checked_sub(data.capacity())?;
-            data.extend_from_slice(&packet.data);
-            self.packets.push(Packet { data, key: packet.key, cto: packet.cto });
         }
-        Some(())
+        result
+    }
+
+    fn store(&mut self, packet: &Packet) -> bool {
+        let mut data = Vec::new();
+        if packet.data.len() > self.remaining || data.try_reserve_exact(packet.data.len()).is_err() || data.capacity() > self.remaining {
+            return false;
+        }
+        self.remaining -= data.capacity();
+        data.extend_from_slice(&packet.data);
+        self.packets.push(Packet { data, key: packet.key, cto: packet.cto });
+        true
     }
 }
 
@@ -227,7 +286,9 @@ mod tests {
             let second = dict.append(&[idr(b'B', 640)], 2);
             if again {
                 // A is still due after the next hit. Refuse instead of evicting it.
-                assert!(second.is_none());
+                assert_eq!(second, Err(Refusal::Overflow));
+                assert!(dict.group(&hits[1]).is_none());
+                assert_eq!(dict.group(&hits[2]).unwrap()[0].data[7], b'A');
             } else {
                 second.unwrap();
                 assert_eq!(dict.group(&hits[1]).unwrap()[0].data[7], b'B');
@@ -243,7 +304,7 @@ mod tests {
         dict.append(&[idr(b'X', 2048)], 2).unwrap();
         assert!(dict.group(&hits[0]).is_none());
         dict.append(&[idr(b'A', 8)], 2).unwrap();
-        assert!(dict.append(&[idr(b'Y', 8)], 2).is_none());
+        assert_eq!(dict.append(&[idr(b'Y', 8)], 2), Err(Refusal::Invalid));
         assert_eq!(dict.group(&hits[0]).unwrap()[0].data[7], b'A');
         dict.append(&[idr(b'Y', 2048), idr(b'B', 8)], 4).unwrap();
         assert_eq!(dict.group(&hits[1]).unwrap()[0].data[7], b'B');
@@ -252,10 +313,50 @@ mod tests {
         let mut bad = Dictionary::new(&hits, 1, 1024).unwrap();
         let mut intro = idr(b'X', 2048);
         intro.key = false;
-        assert!(bad.append(&[intro], 2).is_none());
+        assert_eq!(bad.append(&[intro], 2), Err(Refusal::Invalid));
         let mut full = Dictionary::new(&hits, 1, 1024).unwrap();
-        assert!(full.append(&[idr(b'X', 8), idr(b'A', 2048)], 2).is_none());
+        assert_eq!(full.append(&[idr(b'X', 8), idr(b'A', 2048)], 2), Err(Refusal::Overflow));
         assert!(full.group(&hits[0]).is_none());
+    }
+
+    #[test]
+    fn partial_overflow_keeps_later_sources_aligned_across_fresh_replacements() {
+        // A A A B B A B. Overflow only on A's second picture, after
+        // retaining its first. The replacement runs must not move B.
+        let pair = |byte, size| {
+            let mut p = idr(byte, size);
+            p.key = false;
+            p.data[4..8].copy_from_slice(&[2, 1, 0b11010000, 8]);
+            [idr(byte, 400), p]
+        };
+        let a = pair(b'A', 1200);
+        let b = pair(b'B', 400);
+        let mut hits = vec![
+            Hit { at: 2, source: 0, captured: 2 },
+            Hit { at: 4, source: 0, captured: 2 },
+            Hit { at: 8, source: 2, captured: 4 },
+            Hit { at: 10, source: 0, captured: 4 },
+            Hit { at: 12, source: 2, captured: 4 },
+        ];
+        let mut dict = Dictionary::new(&hits, 2, 1100).unwrap();
+        hits.reverse();
+        let room = dict.remaining;
+        dict.append(&a[..1], 2).unwrap();
+        assert!(dict.remaining < room);
+        assert_eq!(dict.append(&a[1..], 2), Err(Refusal::Overflow));
+        assert_eq!(dict.remaining, room);
+        assert_eq!(dict.next_hit(&mut hits), Some(8));
+        dict.append(&a, 4).unwrap();
+        dict.append(&a[..1], 4).unwrap();
+        dict.append(&[a[1].clone(), b[0].clone(), b[1].clone()], 4).unwrap();
+        let first = hits.pop().unwrap();
+        assert_eq!(dict.group(&first).unwrap()[0].data, b[0].data);
+        assert_eq!(dict.next_hit(&mut hits), Some(12));
+        let last = hits.pop().unwrap();
+        assert!(dict.group(&last).is_none());
+        assert_eq!(dict.append(&a[1..], 4), Err(Refusal::Invalid));
+        dict.append(&a, 4).unwrap();
+        assert_eq!(dict.group(&last).unwrap()[1].data, b[1].data);
     }
 
     #[test]

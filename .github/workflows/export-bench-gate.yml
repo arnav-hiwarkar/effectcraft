@@ -22,7 +22,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: export-gate-${{ github.ref }}-${{ inputs.base_sha }}
+  group: export-gate-${{ github.sha }}-${{ inputs.base_sha }}
   cancel-in-progress: true
 
 env:
