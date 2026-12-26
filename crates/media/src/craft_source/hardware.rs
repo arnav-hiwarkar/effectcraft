@@ -1,10 +1,12 @@
 //! Optional hardware reads. One private, seek-independent video fragment per
 //! batch. A failed batch has no effect on the software decoder or its cache.
 mod output;
+mod prefetch;
 mod process;
 
-use std::io::Cursor;
+use std::io::{self, Cursor};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use craft_frame::VideoFrame;
 use craft_media::ByteSource;
@@ -12,7 +14,7 @@ use craft_media::isobmff::{self, Brand, CodecConfig, FragmentedWriter, Mp4File, 
 use craft_media_source::{MediaError, Result, cancel::cancelled};
 use effectcraft_time::Tick;
 
-use super::{stats, unescape_rbsp, ISOBMFF_IDENTITY_MATRIX};
+use super::{ISOBMFF_IDENTITY_MATRIX, stats, unescape_rbsp};
 
 const INPUT_LIMIT: usize = 16 << 20;
 const OUTPUT_LIMIT: usize = 384 << 20;
@@ -45,11 +47,22 @@ impl Format {
         let [entry] = track.entries.as_slice() else { return None };
         let v = entry.video.as_ref()?;
         let (width, height) = (u32::from(v.width), u32::from(v.height));
-        if file.fragmented || !track.edits.is_empty() || track.edit_offset != 0 || !regular(track)
-            || track.matrix != ISOBMFF_IDENTITY_MATRIX || (track.width, track.height) != (width, height)
-            || !(2..=4096).contains(&width) || !(2..=2160).contains(&height) || (width | height) & 1 != 0
-            || v.depth == 32 || v.pixel_aspect.is_some_and(|par| par != (1, 1)) || v.clean_aperture.is_some() || v.field_info.is_some()
-            || v.dolby_vision.is_some() || v.mastering_display.is_some() || v.content_light.is_some()
+        if file.fragmented
+            || !track.edits.is_empty()
+            || track.edit_offset != 0
+            || !regular(track)
+            || track.matrix != ISOBMFF_IDENTITY_MATRIX
+            || (track.width, track.height) != (width, height)
+            || !(2..=4096).contains(&width)
+            || !(2..=2160).contains(&height)
+            || (width | height) & 1 != 0
+            || v.depth == 32
+            || v.pixel_aspect.is_some_and(|par| par != (1, 1))
+            || v.clean_aperture.is_some()
+            || v.field_info.is_some()
+            || v.dolby_vision.is_some()
+            || v.mastering_display.is_some()
+            || v.content_light.is_some()
             || !matches!(v.color.as_ref(), Some(isobmff::ColorInfo::Nclx { primaries: 1, transfer: 1, matrix: 1, full_range: false }))
         {
             return None;
@@ -66,11 +79,16 @@ impl Format {
 fn regular(track: &Track) -> bool {
     let Some(first) = track.samples.first() else { return false };
     let step = i64::from(first.duration);
-    track.timescale != 0 && step > 0 && first.is_sync && track.samples.len() <= 1_000_000
+    track.timescale != 0
+        && step > 0
+        && first.is_sync
+        && track.samples.len() <= 1_000_000
         && track.duration == step as u64 * track.samples.len() as u64
-        && track.samples.iter().enumerate().all(|(i, s)| {
-            s.description_index == 1 && s.duration == first.duration && s.pts == s.dts && s.pts == i as i64 * step && s.size != 0
-        })
+        && track
+            .samples
+            .iter()
+            .enumerate()
+            .all(|(i, s)| s.description_index == 1 && s.duration == first.duration && s.pts == s.dts && s.pts == i as i64 * step && s.size != 0)
 }
 
 // H.273 code 2 delegates that component to the explicit nclx record.
@@ -85,9 +103,13 @@ fn avc(c: &isobmff::AvcConfig, w: u32, h: u32) -> bool {
         return false;
     }
     let Ok(sps) = Sps::parse(&unescape_rbsp(&s[1..])) else { return false };
-    if !matches!(sps.profile_idc, 66 | 77 | 100) || (c.profile, c.compatibility, c.level) != (sps.profile_idc, sps.constraint_flags, sps.level_idc)
-        || !sps.frame_mbs_only || (sps.chroma_format_idc, sps.bit_depth_luma, sps.bit_depth_chroma) != (1, 8, 8)
-        || sps.crop_rect() != (0, 0, w, h) || sps.width() > w.next_multiple_of(16) || sps.height() > h.next_multiple_of(16)
+    if !matches!(sps.profile_idc, 66 | 77 | 100)
+        || (c.profile, c.compatibility, c.level) != (sps.profile_idc, sps.constraint_flags, sps.level_idc)
+        || !sps.frame_mbs_only
+        || (sps.chroma_format_idc, sps.bit_depth_luma, sps.bit_depth_chroma) != (1, 8, 8)
+        || sps.crop_rect() != (0, 0, w, h)
+        || sps.width() > w.next_multiple_of(16)
+        || sps.height() > h.next_multiple_of(16)
         || sps.vui.as_ref().is_some_and(|v| !colour(v.full_range, [v.colour_primaries, v.transfer_characteristics, v.matrix_coefficients]))
     {
         return false;
@@ -100,10 +122,13 @@ fn avc(c: &isobmff::AvcConfig, w: u32, h: u32) -> bool {
 
 fn hevc(c: &isobmff::HevcConfig, w: u32, h: u32) -> Option<bool> {
     use craft_video::hevc::decode::params::{Pps, Sps, Vps};
-    if c.length_size != 4 || c.arrays.len() != 3 || c.arrays.iter().any(|a| {
-        let [n] = a.nalus.as_slice() else { return true };
-        !(3..=4096).contains(&n.len()) || n[0] != a.nal_type << 1 || n[1] != 1
-    }) {
+    if c.length_size != 4
+        || c.arrays.len() != 3
+        || c.arrays.iter().any(|a| {
+            let [n] = a.nalus.as_slice() else { return true };
+            !(3..=4096).contains(&n.len()) || n[0] != a.nal_type << 1 || n[1] != 1
+        })
+    {
         return None;
     }
     let (v, s, p) = (c.vps(), c.sps(), c.pps());
@@ -118,9 +143,14 @@ fn hevc(c: &isobmff::HevcConfig, w: u32, h: u32) -> Option<bool> {
     let vps = Vps::parse(&unescape_rbsp(&v[2..])).ok()?;
     let pps = Pps::parse(&unescape_rbsp(&p[2..])).ok()?;
     if (c.chroma_format_idc, u32::from(c.bit_depth_luma), u32::from(c.bit_depth_chroma)) != (1, depth, depth)
-        || c.general_profile_idc != sps.ptl.profile_idc || sps.ptl.interlaced_source || info.chroma_format_idc != 1
-        || vps.id != sps.vps_id || pps.sps_id != sps.id || sps.crop_rect() != (0, 0, w, h)
-        || sps.width > w.next_multiple_of(sps.ctb_size()) || sps.height > h.next_multiple_of(sps.ctb_size())
+        || c.general_profile_idc != sps.ptl.profile_idc
+        || sps.ptl.interlaced_source
+        || info.chroma_format_idc != 1
+        || vps.id != sps.vps_id
+        || pps.sps_id != sps.id
+        || sps.crop_rect() != (0, 0, w, h)
+        || sps.width > w.next_multiple_of(sps.ctb_size())
+        || sps.height > h.next_multiple_of(sps.ctb_size())
         || sps.vui.as_ref().is_some_and(|v| v.field_seq || !colour(v.full_range, [v.colour_primaries, v.transfer_characteristics, v.matrix_coefficients]))
     {
         return None;
@@ -180,11 +210,7 @@ impl Transfer {
     // Larger downloads only after the previous window was used in full.
     // Count distinct frame requests so a held frame cannot earn read-ahead.
     fn surface(first: usize, len: usize, used: u64, target: usize) -> Self {
-        if len > 1 && target == first + len && used.count_ones() as usize == len {
-            Self::SequentialSurface
-        } else {
-            Self::Surface
-        }
+        if len > 1 && target == first + len && used.count_ones() as usize == len { Self::SequentialSurface } else { Self::Surface }
     }
 }
 
@@ -225,6 +251,17 @@ impl Batch {
         (target < end).then_some(Self { format, start, download, target, end })
     }
 
+    // Keep two independently verified windows within the existing large
+    // window bound. A 4K Main10 frame costs twice as much as an NV12 frame.
+    fn ahead(format: Format, track: &Track, first: usize, active: usize, room: usize, slots: usize) -> Option<Self> {
+        let target = first + active;
+        if target >= track.samples.len() {
+            return None;
+        }
+        let free = room.min(4 * WINDOW_LIMIT).checked_sub(active * format.bytes())?;
+        Self::plan(format, track, target, free.min(2 * WINDOW_LIMIT), slots.checked_sub(active)?, Transfer::SequentialSurface)
+    }
+
     fn fragment(self, file: &Mp4File, source: &dyn ByteSource, index: usize) -> Option<Vec<u8>> {
         let track = &file.tracks[index];
         let (w, h) = (self.format.width as u16, self.format.height as u16);
@@ -255,7 +292,9 @@ impl Batch {
 #[derive(Default)]
 pub(super) struct Route {
     tried: bool,
-    ready: Option<(Format, process::Install)>,
+    ready: Option<(Format, Arc<process::Install>)>,
+    pending: Option<prefetch::Pending>,
+    forward: bool,
     first: usize,
     used: u64,
     frames: Vec<Arc<VideoFrame>>,
@@ -267,8 +306,25 @@ impl Route {
             log::debug!("media: hardware window served {} distinct pictures of {}", self.used.count_ones(), self.frames.len());
         }
         stats::evicted(self.frames.len() as u64);
+        self.pending = None;
         self.frames.clear();
         self.used = 0;
+    }
+
+    // Start once after three quarters of the window have been requested.
+    // Holds are harmless. A backward hit or skipped index disarms this run.
+    fn record_hit(&mut self, i: usize) -> bool {
+        let seen = self.used.count_ones() as usize;
+        if i == seen && self.forward {
+            self.used |= 1u64 << i;
+            return i + 1 == (self.frames.len() * 3).div_ceil(4);
+        }
+        if i + 1 != seen {
+            self.forward = false;
+            self.pending = None;
+        }
+        self.used |= 1u64 << i;
+        false
     }
 
     pub(super) fn frame(
@@ -285,7 +341,7 @@ impl Route {
             self.tried = true;
             if std::env::var_os("EFFECTCRAFT_HW_DECODE").is_some() {
                 self.ready = Format::admit(file, track).and_then(|f| match process::Install::load() {
-                    Ok(install) => Some((f, install)),
+                    Ok(install) => Some((f, Arc::new(install))),
                     Err(error) => {
                         log::warn!("media: hardware decode unavailable ({error}), using software");
                         None
@@ -293,36 +349,52 @@ impl Route {
                 });
             }
         }
-        if self.ready.is_none() {
-            return Ok(None);
-        }
+        let Some((format, install)) = self.ready.clone() else { return Ok(None) };
         if cancelled() {
+            self.clear();
             return Err(MediaError::Cancelled);
         }
         if let Some(i) = target.checked_sub(self.first)
-            && let Some(hit) = self.frames.get(i)
+            && let Some(hit) = self.frames.get(i).cloned()
         {
-            self.used |= 1u64 << i;
             stats::hit();
-            return Ok(Some(hit.clone()));
+            if self.record_hit(i)
+                && install.prefetch
+                && let Some(batch) = Batch::ahead(format, track, self.first, self.frames.len(), room, slots)
+                && let Some(permit) = process::Permit::acquire()
+                && let Some(input) = batch.fragment(file, source, index)
+            {
+                self.pending = prefetch::Pending::start(batch, move |stop| install.decode(batch, input, permit, stop)).ok();
+            }
+            if cancelled() {
+                self.clear();
+                return Err(MediaError::Cancelled);
+            }
+            return Ok(Some(hit));
         }
+        let pending = self.pending.take().filter(|job| job.matches(target, room, slots));
         let transfer = if cfg!(target_os = "macos") {
             Transfer::surface(self.first, self.frames.len(), self.used, target)
+        } else if install.prefetch {
+            Transfer::Surface
         } else {
             Transfer::Full
         };
         self.clear();
-        let Some((format, install)) = &self.ready else { return Ok(None) };
-        let Some(batch) = Batch::plan(*format, track, target, room, slots, transfer) else { return Ok(None) };
-        let Some(permit) = process::Permit::acquire() else { return Ok(None) };
-        let Some(input) = batch.fragment(file, source, index) else {
-            if cancelled() {
-                return Err(MediaError::Cancelled);
-            }
-            return Ok(None);
-        };
         let started = stats::timer();
-        let result = install.decode(batch, input, permit);
+        let (batch, result, prefetched) = if let Some(job) = pending {
+            (job.batch, job.finish(), true)
+        } else {
+            let Some(batch) = Batch::plan(format, track, target, room, slots, transfer) else { return Ok(None) };
+            let Some(permit) = process::Permit::acquire() else { return Ok(None) };
+            let Some(input) = batch.fragment(file, source, index) else {
+                if cancelled() {
+                    return Err(MediaError::Cancelled);
+                }
+                return Ok(None);
+            };
+            (batch, install.decode(batch, input, permit, &AtomicBool::new(false)), false)
+        };
         stats::add_decode_time(started);
         if cancelled() {
             return Err(MediaError::Cancelled);
@@ -333,13 +405,18 @@ impl Route {
                 stats::decoded((batch.end - batch.start) as u64);
                 stats::frames((batch.end - batch.start) as u64);
                 self.first = target;
+                self.forward = true;
                 self.used = 1;
-                self.frames = pictures.into_iter().zip(&track.samples[target..batch.end]).map(|(mut frame, sample)| {
-                    frame.pts = Tick::from_units(sample.pts, i64::from(track.timescale));
-                    Arc::new(frame)
-                }).collect();
+                self.frames = pictures
+                    .into_iter()
+                    .zip(&track.samples[target..batch.end])
+                    .map(|(mut frame, sample)| {
+                        frame.pts = Tick::from_units(sample.pts, i64::from(track.timescale));
+                        Arc::new(frame)
+                    })
+                    .collect();
                 log::debug!(
-                    "media: hardware download verified, input_frames={} surface_preroll={} pipe_bytes={} cached_frames={} process_us={}",
+                    "media: hardware download verified, input_frames={} surface_preroll={} pipe_bytes={} cached_frames={} prefetched={prefetched} demand_us={}",
                     batch.end - batch.start,
                     batch.download - batch.start,
                     (batch.end - batch.download) * batch.format.bytes(),
@@ -348,6 +425,9 @@ impl Route {
                 );
                 Ok(self.frames.first().cloned())
             }
+            // An earlier request may have been cancelled while this one
+            // still wants its successor. Leave the route available.
+            Err(error) if prefetched && error.kind() == io::ErrorKind::Interrupted => Ok(None),
             Err(error) => {
                 log::warn!("media: hardware decode failed ({error}), using software for this source");
                 self.ready = None;
@@ -417,6 +497,28 @@ mod tests {
         let tail = Batch::plan(deep, track, 59, WINDOW_LIMIT, 16, Transfer::Surface).unwrap();
         assert!((tail.end - tail.start) * deep.bytes() > super::OUTPUT_LIMIT);
         assert_eq!(tail.end - tail.download, 1);
+    }
+
+    #[test]
+    fn ahead_charges_both_windows_and_never_transfers_preroll() {
+        let movie = generated_h264_movie(16, 16, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        for ten in [false, true] {
+            let format = Format { width: 3840, height: 2160, codec: Codec::Hevc, ten };
+            let bytes = format.bytes();
+            let ahead = |room, slots| Batch::ahead(format, track, 2, 3, room, slots);
+            assert!(ahead(4 * bytes - 1, 8).is_none());
+            assert!(ahead(8 * bytes, 3).is_none());
+            let batch = ahead(5 * bytes, 8).unwrap();
+            assert_eq!(batch.download, batch.target);
+            assert_eq!(batch.target, 5);
+            assert!(batch.start < batch.target);
+            assert_eq!(batch.end, 7);
+            let baseline = Batch::plan(format, track, batch.target, 2 * bytes, 8, Transfer::Full).unwrap();
+            assert!(batch.end - batch.download < baseline.end - baseline.download);
+            assert!(Batch::ahead(format, track, 13, 3, WINDOW_LIMIT, 16).is_none());
+        }
     }
 
     #[test]

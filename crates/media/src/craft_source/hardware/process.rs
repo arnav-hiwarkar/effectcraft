@@ -3,6 +3,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -37,14 +38,60 @@ impl Drop for Permit {
 pub(super) struct Install {
     executable: File,
     api: &'static str,
+    pub(super) prefetch: bool,
     #[cfg(target_os = "linux")]
     device: String,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     path: PathBuf,
+}
+
+// Ask the helper for pipeline slack in addition to its codec reference
+// surfaces. It owns and recycles the device pool until the fragment drains.
+// This bounds extra *visible* payload, not driver alignment or the DPB.
+fn extra_surfaces(batch: Batch) -> usize {
+    let ahead = batch.end - batch.target - 1;
+    ahead.min(4).min((48 << 20) / batch.format.bytes())
+}
+
+#[cfg(windows)]
+fn windows_executable(path: &std::path::Path) -> io::Result<File> {
+    use std::io::{Seek, SeekFrom};
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::{Component, Prefix};
+
+    let local = matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)));
+    if !local || !path.is_absolute() || path.file_name().is_none_or(|name| name != "ffmpeg.exe") {
+        return Err(io::Error::other("expected an absolute drive path to ffmpeg.exe"));
+    }
+    // Reject reparse points and deny write/delete sharing for this open
+    // decoder. The operator must also protect the installation directories.
+    const REPARSE_POINT: u32 = 0x400;
+    const FILE_SHARE_READ: u32 = 1;
+    let meta = path.symlink_metadata()?;
+    if !meta.is_file() || meta.file_attributes() & REPARSE_POINT != 0 {
+        return Err(io::Error::other("expected a regular decoder executable"));
+    }
+    let mut file = File::options().read(true).share_mode(FILE_SHARE_READ).open(path)?;
+    let mut header = [0; 64];
+    file.read_exact(&mut header)?;
+    let offset = u32::from_le_bytes([header[60], header[61], header[62], header[63]]);
+    file.seek(SeekFrom::Start(u64::from(offset)))?;
+    let mut signature = [0; 4];
+    file.read_exact(&mut signature)?;
+    if !header.starts_with(b"MZ") || signature != *b"PE\0\0" {
+        return Err(io::Error::other("expected a Windows PE executable"));
+    }
+    Ok(file)
 }
 
 impl Install {
     pub(super) fn load() -> io::Result<Self> {
+        let prefetch = !cfg!(target_os = "macos") && env::var("EFFECTCRAFT_HW_PREFETCH").as_deref() == Ok("1");
+        #[cfg(windows)]
+        let api = match env::var("EFFECTCRAFT_HW_DECODE").as_deref() {
+            Ok("d3d11va") => "d3d11va",
+            _ => return Err(io::Error::other("select d3d11va")),
+        };
         #[cfg(target_os = "linux")]
         let (api, device) = match env::var("EFFECTCRAFT_HW_DECODE").as_deref() {
             Ok("cuda") => ("cuda", "0".to_owned()),
@@ -64,31 +111,38 @@ impl Install {
             _ => return Err(io::Error::other("select videotoolbox")),
         };
         let path = PathBuf::from(env::var_os("EFFECTCRAFT_HW_FFMPEG").ok_or_else(|| io::Error::other("missing decoder executable"))?);
-        if !path.is_absolute() || path.file_name().is_none_or(|name| name != "ffmpeg") {
-            return Err(io::Error::other("expected an absolute path to ffmpeg"));
-        }
-        let before = path.symlink_metadata()?;
-        if !before.is_file() || before.mode() & 0o6022 != 0 || before.mode() & 0o111 == 0 {
-            return Err(io::Error::other("expected a protected regular executable"));
-        }
-        let mut executable = File::open(&path)?;
-        let after = executable.metadata()?;
-        let mut magic = [0; 4];
-        executable.read_exact(&mut magic)?;
-        #[cfg(target_os = "linux")]
-        let native = magic == *b"\x7fELF";
-        // Little-endian 64-bit Mach-O or a universal binary.
-        #[cfg(target_os = "macos")]
-        let native = matches!(u32::from_be_bytes(magic), 0xcffa_edfe | 0xcafe_babe | 0xcafe_babf);
-        if !native || (before.dev(), before.ino(), before.mode()) != (after.dev(), after.ino(), after.mode()) {
-            return Err(io::Error::other("expected an unchanged native executable"));
-        }
+        #[cfg(windows)]
+        let executable = windows_executable(&path)?;
+        #[cfg(unix)]
+        let executable = {
+            if !path.is_absolute() || path.file_name().is_none_or(|name| name != "ffmpeg") {
+                return Err(io::Error::other("expected an absolute path to ffmpeg"));
+            }
+            let before = path.symlink_metadata()?;
+            if !before.is_file() || before.mode() & 0o6022 != 0 || before.mode() & 0o111 == 0 {
+                return Err(io::Error::other("expected a protected regular executable"));
+            }
+            let mut executable = File::open(&path)?;
+            let after = executable.metadata()?;
+            let mut magic = [0; 4];
+            executable.read_exact(&mut magic)?;
+            #[cfg(target_os = "linux")]
+            let native = magic == *b"\x7fELF";
+            // Little-endian 64-bit Mach-O or a universal binary.
+            #[cfg(target_os = "macos")]
+            let native = matches!(u32::from_be_bytes(magic), 0xcffa_edfe | 0xcafe_babe | 0xcafe_babf);
+            if !native || (before.dev(), before.ino(), before.mode()) != (after.dev(), after.ino(), after.mode()) {
+                return Err(io::Error::other("expected an unchanged native executable"));
+            }
+            executable
+        };
         Ok(Self {
             executable,
             api,
+            prefetch,
             #[cfg(target_os = "linux")]
             device,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             path,
         })
     }
@@ -100,11 +154,7 @@ impl Install {
         // the executable and all parent directories through spawn.
         let pinned = self.executable.metadata()?;
         let current = self.path.symlink_metadata()?;
-        if !current.is_file()
-            || current.mode() & 0o6022 != 0
-            || current.mode() & 0o111 == 0
-            || (current.dev(), current.ino()) != (pinned.dev(), pinned.ino())
-        {
+        if !current.is_file() || current.mode() & 0o6022 != 0 || current.mode() & 0o111 == 0 || (current.dev(), current.ino()) != (pinned.dev(), pinned.ino()) {
             return Err(io::Error::other("hardware decoder installation changed"));
         }
         Ok(Command::new(&self.path))
@@ -123,12 +173,29 @@ impl Install {
         let mut cmd = Command::new(format!("/proc/self/fd/{}", self.executable.as_raw_fd()));
         #[cfg(target_os = "macos")]
         let mut cmd = self.program()?;
-        cmd.env_clear().env("LC_ALL", "C").current_dir("/");
+        #[cfg(windows)]
+        let mut cmd = {
+            // Keep the locked PE handle alive through process creation.
+            self.executable.metadata()?;
+            let mut cmd = Command::new(&self.path);
+            cmd.current_dir(self.path.parent().ok_or_else(stopped)?);
+            cmd
+        };
+        cmd.env_clear().env("LC_ALL", "C");
+        #[cfg(unix)]
+        cmd.current_dir("/");
+        #[cfg(windows)]
+        cmd.env("SystemRoot", env::var_os("SystemRoot").ok_or_else(stopped)?);
         cmd.args(["-nostdin", "-v", "quiet", "-nostats", "-xerror", "-max_alloc", "67108864", "-filter_threads", "1", "-noauto_conversion_filters"]);
         #[cfg(target_os = "linux")]
         cmd.args(["-hwaccel", self.api, "-hwaccel_device", &self.device, "-hwaccel_output_format", self.api]);
         #[cfg(target_os = "macos")]
         cmd.args(["-hwaccel", self.api, "-hwaccel_output_format", "videotoolbox_vld"]);
+        #[cfg(windows)]
+        cmd.args(["-hwaccel", self.api, "-hwaccel_output_format", "d3d11"]);
+        if self.prefetch && extra_surfaces(batch) != 0 {
+            cmd.arg("-extra_hw_frames").arg(extra_surfaces(batch).to_string());
+        }
         cmd.args(["-threads:v", "1", "-err_detect", "explode", "-c:v", codec, "-protocol_whitelist", "pipe", "-f", "mov", "-i", "pipe:0"]);
         // Count decoded pictures, preserving PTS. Missing preroll then also
         // drops a wanted frame and fails the count or ordinal check.
@@ -141,7 +208,11 @@ impl Install {
         Ok(cmd)
     }
 
-    pub(super) fn decode(&self, batch: Batch, input: Vec<u8>, permit: Arc<Permit>) -> io::Result<Vec<VideoFrame>> {
+    pub(super) fn decode(&self, batch: Batch, input: Vec<u8>, permit: Arc<Permit>, stop: &AtomicBool) -> io::Result<Vec<VideoFrame>> {
+        let interrupted = || cancelled() || stop.load(Ordering::Acquire);
+        if interrupted() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let deadline = Instant::now() + Duration::from_secs(12);
         let mut child = Running { child: Some(self.command(batch)?.spawn()?), permit };
         let process = child.child.as_mut().ok_or_else(stopped)?;
@@ -160,8 +231,8 @@ impl Install {
             Ok(receipt)
         })?;
         loop {
-            if cancelled() {
-                return Err(io::Error::other("hardware read cancelled"));
+            if interrupted() {
+                return Err(io::ErrorKind::Interrupted.into());
             }
             if Instant::now() >= deadline {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "hardware decode stalled"));
@@ -211,13 +282,47 @@ impl Drop for Running {
         let _ = child.kill();
         // Reap without extending the request's timeout on a stuck driver.
         let permit = self.permit.clone();
-        if thread::Builder::new().spawn(move || {
-            let _permit = permit;
-            let _ = child.wait();
-        }).is_err() {
+        if thread::Builder::new()
+            .spawn(move || {
+                let _permit = permit;
+                let _ = child.wait();
+            })
+            .is_err()
+        {
             // If even the reaper cannot start, keep the single credit spent.
             std::mem::forget(self.permit.clone());
             log::warn!("media: could not reap hardware decoder, disabling further hardware reads");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Batch, Codec, Permit, extra_surfaces};
+    use crate::craft_source::hardware::Format;
+
+    #[test]
+    fn surface_slack_tracks_kept_frames_and_precision_instead_of_seek_distance() {
+        let format = Format { width: 3840, height: 2160, ten: false, codec: Codec::Hevc };
+        let seek = Batch { format, start: 0, target: 59, download: 59, end: 60 };
+        assert_eq!(extra_surfaces(seek), 0);
+        let run = Batch { end: 69, ..seek };
+        let deep = Batch { format: Format { ten: true, ..format }, ..run };
+        assert!(extra_surfaces(deep) > 0 && extra_surfaces(deep) < extra_surfaces(run));
+        assert!(extra_surfaces(deep) * deep.format.bytes() <= extra_surfaces(run) * format.bytes());
+        assert_eq!(extra_surfaces(run), extra_surfaces(Batch { start: 59, ..run }));
+    }
+
+    #[test]
+    fn last_pipe_or_reaper_owns_the_decoder_until_release() {
+        let request = Permit::acquire().unwrap();
+        let pipe = request.clone();
+        let reaper = request.clone();
+        drop(request);
+        assert!(Permit::acquire().is_none());
+        drop(pipe);
+        assert!(Permit::acquire().is_none());
+        drop(reaper);
+        assert!(Permit::acquire().is_some());
     }
 }
