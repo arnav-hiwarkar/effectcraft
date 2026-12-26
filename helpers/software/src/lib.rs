@@ -1,7 +1,8 @@
 //! Native Linux trial. The installed encoder itself is the isolated child.
-//! No provider discovery, export policy, fallback, muxing or publication here.
+//! No provider discovery or automatic fallback. The optional ladder trial writes provisional IVF.
 #![cfg(target_os = "linux")]
 
+pub mod ladder;
 mod packets;
 mod process;
 mod provider;
