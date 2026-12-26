@@ -1,7 +1,7 @@
 # One switch for the exact features
 
-**Unmeasured. No speed claim.** Off by default, but for one part of exact holds: frames of one
-parallel group pass that have the same picture key are drawn once in every export, as consecutive
+**Unmeasured. No speed claim.** Off by default, but for one part of exact holds: eligible strict RGB frames of one
+parallel group pass that have the same picture key are drawn once, as consecutive
 frames always were. `EFFECTCRAFT_TESSERA_HOLDS=0` or `EFFECTCRAFT_TESSERA=0` turns that off too.
 
 `EFFECTCRAFT_TESSERA=1` turns on, for one process, the export features that are meant to leave the
@@ -28,7 +28,7 @@ The app attaches a GPU, layer caches and, by default, a disk cache to every expo
 |Feature|Runs in such a job|
 |---|---|
 |Exact holds, one stream|Yes, once the job has settled on the CPU. Each reused picture passes on the record of the files it was drawn from.|
-|Exact holds, parallel groups|Yes, on the CPU and on the GPU, for any comp. The frames that one pass asks for are grouped by the renderer's picture key and each picture is drawn once. 4:2:0 encoder input only, so not ProRes or VP9 with alpha.|
+|Exact holds, parallel groups|Settled CPU or GPU jobs with strict footage and undithered RGB-to-4:2:0 input can group a pass by picture key. Missing keys require their own draws. Per-frame logging, ProRes and VP9 with alpha stay on the ordinary path.|
 |Tiles, card holds|Yes, on the same terms.|
 |Sequence repeats|Yes, for strict CPU image sequences with a disk cache. Each hit needs a file already stored in an earlier batch of this job.|
 |Group repeats|Yes, and only there: they need the disk cache. With a settled CPU renderer or a single GPU encoding lane.|
