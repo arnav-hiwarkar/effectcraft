@@ -3,7 +3,7 @@
 D=$(dirname "$0"); mkdir -p $BENCH/proj $BENCH/out; L=/usr/lib/x86_64-linux-gnu
 R="timeout 900 python3 $D/run.py"
 [ -e $BENCH/cli-base ] || cp $BENCH/cli-all $BENCH/cli-base
-case $1 in draw-*|rects-*|flight-*) python3 $D/gen.py $BENCH/cli-base $(echo ${1#*-} | tr + ' ' | sed 's/demo//');; *) python3 $D/gen.py $BENCH/cli-base;; esac
+case $1 in shadow-*|draw-*|rects-*|flight-*) python3 $D/gen.py $BENCH/cli-base $(echo ${1#*-} | tr + ' ' | sed 's/demo//');; *) python3 $D/gen.py $BENCH/cli-base;; esac
 case $1 in
 profile)
   P=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-*tools*/perf 2>/dev/null | head -1); P=${P:-perf}
@@ -36,6 +36,8 @@ all-*)
   for rep in 1 2 3; do for p in $ps; do for f in $fs; do for b in base basev2 all allv3; do $R $b cli-$b $p $f; done; done; done; done;;
 head-*)
   for rep in 1 2 3; do for f in h264 prores png; do for b in base all h264; do $R $b cli-$b ${1#head-} $f; done; done; done;;
+shadow-*)
+  for rep in 1 2 3 4 5; do for f in png h264; do for b in all shadow; do $R $b cli-$b ${1#shadow-} $f; done; done; done;;
 rects-*)
   for rep in 1 2 3 4 5; do for f in png h264; do for p in $(echo ${1#*-} | tr + ' '); do $R all cli-all $p $f; done; done; done;;
 flight-*)
