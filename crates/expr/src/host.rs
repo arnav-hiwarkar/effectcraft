@@ -7,6 +7,9 @@
 //! the answers and runs the script again. Expressions are pure functions of these answers, so
 //! re-running is exact, and the runtime stays free of borrowed state.
 
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use effectcraft_effects::migrate::PARAM_ID_ALIASES;
 use effectcraft_geom::{Mat3, Mat4};
 use effectcraft_keyframe::Value;
@@ -224,6 +227,79 @@ pub fn value_resp(v: &Value, dims: usize) -> Resp {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static KEY_VALUES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static KEY_TIMELINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn key_value(value: &Value, dims: usize) -> Resp {
+    #[cfg(test)]
+    KEY_VALUES.with(|n| n.set(n.get() + 1));
+    value_resp(value, dims)
+}
+
+fn key_times(layer: &Layer, prop: &Property) -> Resp {
+    #[cfg(test)]
+    if !prop.keys.is_empty() {
+        KEY_TIMELINES.with(|n| n.set(n.get() + 1));
+    }
+    Resp::nums(prop.keys.iter().map(|k| layer.comp_time(k.time).seconds()))
+}
+
+pub(crate) enum KeyRead {
+    Timeline,
+    Pair(usize),
+    Time(usize),
+    Nearest(f64),
+}
+
+/// An immutable property history pinned only for the current evaluation.
+/// Keep the layer in Rust. Each JS property gets its own mutable results.
+pub(crate) struct KeySource {
+    layer: Arc<Layer>,
+    uid: u64,
+}
+
+impl KeySource {
+    fn new(ctx: &EvalCtx, layer: &Layer, prop: &Property) -> Option<Self> {
+        if prop.keys.is_empty() || !std::ptr::eq(layer.props.find(prop.uid)?, prop) {
+            return None;
+        }
+        let owner = ctx.comp.layers.as_arcs().iter().find(|l| std::ptr::eq(Arc::as_ptr(l), layer))?;
+        Some(Self { layer: Arc::clone(owner), uid: prop.uid })
+    }
+
+    /// Keep the original order, even for reversed layers and tied times.
+    pub(crate) fn read(&self, request: KeyRead) -> Option<Resp> {
+        let p = self.layer.props.find(self.uid)?;
+        let seconds = |time| self.layer.comp_time(time).seconds();
+        Some(match request {
+            KeyRead::Timeline => key_times(&self.layer, p),
+            KeyRead::Pair(index) => {
+                let key = p.keys.get(index)?;
+                Resp::List(vec![Resp::Num(seconds(key.time)), key_value(&key.value, prop_dims(&self.layer, p))])
+            }
+            KeyRead::Time(index) => Resp::Num(seconds(p.keys.get(index)?.time)),
+            KeyRead::Nearest(t) => {
+                // Leave oversized searches to the original guarded JS loop.
+                if p.keys.len() as u64 > crate::runtime::LOOP_LIMIT {
+                    return None;
+                }
+                let mut best = 0;
+                let mut distance = (seconds(p.keys.first()?.time) - t).abs();
+                for (i, k) in p.keys.iter().enumerate().skip(1) {
+                    let d = (seconds(k.time) - t).abs();
+                    if d < distance {
+                        (best, distance) = (i, d);
+                    }
+                }
+                Resp::Num((best + 1) as f64)
+            }
+        })
+    }
+}
+
 /// The property being evaluated (it may not be reachable by path, e.g. in standalone use).
 pub struct Own<'a> {
     pub comp: u64,
@@ -373,7 +449,15 @@ impl<'a> Resolver<'a> {
     }
 
     pub fn resolve(&self, req: &Req) -> Resp {
-        self.try_resolve(req).unwrap_or(Resp::Null)
+        self.try_resolve(req, None).unwrap_or(Resp::Null)
+    }
+
+    /// The public resolver always returns plain data. An evaluation frame
+    /// can instead answer key reads from the same memoized property.
+    pub(crate) fn for_frame(&self, req: &Req) -> (Resp, Option<KeySource>) {
+        let mut keys = None;
+        let resp = self.try_resolve(req, Some(&mut keys)).unwrap_or(Resp::Null);
+        (resp, keys)
     }
 
     /// Resolve an ancestor from its UID path while preserving child indexing.
@@ -431,7 +515,7 @@ impl<'a> Resolver<'a> {
         Some(node_resp(path, n, index))
     }
 
-    fn try_resolve(&self, req: &Req) -> Option<Resp> {
+    fn try_resolve(&self, req: &Req, deferred: Option<&mut Option<KeySource>>) -> Option<Resp> {
         let project = self.ctx.project;
         Some(match req {
             Req::CompInfo { comp } => {
@@ -492,8 +576,19 @@ impl<'a> Resolver<'a> {
                 let dims = prop_dims(l, p);
                 let ctx = self.ctx_at(*comp, self.ctx.time.seconds())?;
                 let effective = ctx.effective_property(l, p);
-                let times = effective.keys.iter().map(|k| Resp::Num(l.comp_time(k.time).seconds())).collect();
-                let values = effective.keys.iter().map(|k| value_resp(&k.value, dims)).collect();
+                // Standalone properties and instance overrides can have the
+                // same UID but a different history. Keep their exact data.
+                let (times, values) = if let Some(slot) = deferred
+                    && matches!(&effective, Cow::Borrowed(_))
+                    && let Some(source) = KeySource::new(&ctx, l, p)
+                {
+                    *slot = Some(source);
+                    (Resp::Num(p.keys.len() as f64), Resp::Null)
+                } else {
+                    let times = key_times(l, &effective);
+                    let values = Resp::List(effective.keys.iter().map(|k| key_value(&k.value, dims)).collect());
+                    (times, values)
+                };
                 let index = path.rsplit('/').next().and_then(|last| {
                     let parent = path.rsplit_once('/').map(|(g, _)| g);
                     let g = match parent {
@@ -510,8 +605,8 @@ impl<'a> Resolver<'a> {
                     Resp::Num(p.uid as f64),
                     Resp::Str(kind_name(&p.value).into()),
                     Resp::Num(dims as f64),
-                    Resp::List(times),
-                    Resp::List(values),
+                    times,
+                    values,
                     Resp::Bool(p.has_expression()),
                     Resp::Num(index.unwrap_or(1) as f64),
                     Resp::Str(p.match_id.clone()),

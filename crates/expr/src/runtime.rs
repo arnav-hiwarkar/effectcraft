@@ -9,7 +9,7 @@ use boa_engine::object::builtins::JsArray;
 use boa_engine::{Context, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction, Script, Source, js_string};
 use effectcraft_keyframe::Value;
 
-use crate::host::{Key, Req, Resp, secs};
+use crate::host::{Key, KeyRead, KeySource, Req, Resp, secs};
 use crate::noise;
 
 const PRELUDE: &str = include_str!("prelude.js");
@@ -39,7 +39,7 @@ pub struct Frame {
 }
 
 impl Frame {
-    fn request(&mut self, req: Req) -> Option<Resp> {
+    fn request(&mut self, req: Req, key_read: Option<KeyRead>) -> Option<Resp> {
         use std::collections::hash_map::Entry;
 
         // Bound direct answers even inside a single long script. On a miss
@@ -53,7 +53,7 @@ impl Frame {
                     self.misses.push(entry.into_key());
                     return None;
                 };
-                entry.insert(Answer { resp, asked: false, foreseen: true })
+                entry.insert(Answer { resp, keys: None, asked: false, foreseen: true })
             }
         };
         if answer.foreseen && !answer.asked {
@@ -61,13 +61,17 @@ impl Frame {
             RUNS.with(|r| r.set(r.get().saturating_add(1)));
         }
         answer.asked = true;
-        Some(answer.resp.clone())
+        Some(match key_read {
+            Some(read) => answer.keys.as_ref().and_then(|keys| keys.read(read)).unwrap_or(Resp::Null),
+            None => answer.resp.clone(),
+        })
     }
 }
 
 /// A host answer in a [`Frame`].
 pub struct Answer {
     pub resp: Resp,
+    pub keys: Option<KeySource>,
     /// The script asked for it.
     pub asked: bool,
     /// Forecast or answered directly. Charge its saved run on first use.
@@ -196,13 +200,24 @@ fn to_js(r: &Resp, ctx: &mut Context) -> JsValue {
 /// `__h(op, …)`: answer a host request from the memo, or record a miss and abort.
 fn native_host(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let op = num(args, 0, ctx)? as i64;
+    // A timeline or indexed key is part of the existing PropInfo answer.
+    // It must not consume a separate script run or prediction budget.
+    let key_read = match op {
+        19 => Some(match id(args, 4, ctx)? as usize {
+            0 => KeyRead::Timeline,
+            n => KeyRead::Pair(n - 1),
+        }),
+        20 => Some(KeyRead::Time(id(args, 4, ctx)? as usize)),
+        21 => Some(KeyRead::Nearest(num(args, 4, ctx)?)),
+        _ => None,
+    };
     let req = match op {
         0 => Req::CompInfo { comp: id(args, 1, ctx)? },
         1 => Req::CompByName { name: string(args, 1, ctx)? },
         2 => Req::LayerLookup { comp: id(args, 1, ctx)?, key: key(args, 2, ctx)? },
         3 => Req::LayerInfo { comp: id(args, 1, ctx)?, layer: id(args, 2, ctx)? },
         4 => Req::Child { comp: id(args, 1, ctx)?, layer: id(args, 2, ctx)?, group: string(args, 3, ctx)?, key: key(args, 4, ctx)? },
-        5 => Req::PropInfo { comp: id(args, 1, ctx)?, layer: id(args, 2, ctx)?, path: string(args, 3, ctx)? },
+        5 | 19..=21 => Req::PropInfo { comp: id(args, 1, ctx)?, layer: id(args, 2, ctx)?, path: string(args, 3, ctx)? },
         6 => Req::Value {
             comp: id(args, 1, ctx)?,
             layer: id(args, 2, ctx)?,
@@ -248,7 +263,7 @@ fn native_host(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
         16 => Req::Ancestor { comp: id(args, 1, ctx)?, layer: id(args, 2, ctx)?, path: string(args, 3, ctx)?, up: num(args, 4, ctx)? as i64 },
         _ => return Err(JsNativeError::typ().with_message("unknown host request").into()),
     };
-    let found = FRAMES.with(|f| f.borrow_mut().last_mut()?.request(req));
+    let found = FRAMES.with(|f| f.borrow_mut().last_mut()?.request(req, key_read));
     match found {
         Some(r) => Ok(to_js(&r, ctx)),
         None => Err(JsNativeError::error().with_message(PENDING).into()),
