@@ -40,7 +40,7 @@ impl YuvPipe {
                 crate::context::init_resource(device, "semiplanar export", || {
                     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some("semiplanar export"),
-                        source: wgpu::ShaderSource::Wgsl(super::YUV.into()),
+                        source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/yuv.wgsl").into()),
                     });
                     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                         label: Some("semiplanar export"),

@@ -22,8 +22,6 @@ mod movie8;
 mod traffic;
 pub use traffic::PackedTraffic;
 
-const YUV: &str = concat!(include_str!("shaders/yuv.wgsl"), "\nfn canvas_pixel(pos: vec2<u32>) -> vec4<f32> { return filtered(pos); }\n");
-
 pub(crate) struct YuvPipe {
     #[cfg(not(target_arch = "wasm32"))]
     composite: std::sync::OnceLock<Option<surface::CompositePipe>>,
@@ -39,7 +37,10 @@ pub(crate) struct YuvPipe {
 impl YuvPipe {
     pub(crate) fn new(device: &wgpu::Device) -> Result<YuvPipe, String> {
         crate::context::init_resource(device, "yuv420", || {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("yuv420"), source: wgpu::ShaderSource::Wgsl(YUV.into()) });
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("yuv420"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("shaders/yuv.wgsl").into()),
+            });
             let storage =
                 wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None };
             let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -122,6 +123,11 @@ impl Layout {
     /// Workgroups of 8×8 invocations, each 8×2 pixels.
     fn groups(self) -> (u32, u32) {
         (self.w.div_ceil(64), self.h.div_ceil(16))
+    }
+
+    /// composite420 writes a single 32-bit word per row per invocation.
+    fn composite_groups(self) -> (u32, u32) {
+        (self.w.div_ceil(32 / self.sample), self.h.div_ceil(16))
     }
 
     fn movie(mut self) -> Self {
@@ -476,7 +482,7 @@ fn record<'e>(
     layout: Layout,
     output: &Output,
     pipeline: &wgpu::ComputePipeline,
-    extra: Option<&wgpu::BindGroup>,
+    layer: Option<&wgpu::BindGroup>,
 ) -> &'e mut wgpu::CommandEncoder {
     let g = e.g;
     let view = img.texture.create_view(&Default::default());
@@ -494,10 +500,12 @@ fn record<'e>(
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("yuv420"), timestamp_writes: None });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &group, &[]);
-        if let Some(extra) = extra {
-            pass.set_bind_group(1, extra, &[]);
-        }
-        let (x, y) = layout.groups();
+        let (x, y) = if let Some(layer) = layer {
+            pass.set_bind_group(1, layer, &[]);
+            layout.composite_groups()
+        } else {
+            layout.groups()
+        };
         pass.dispatch_workgroups(x, y, 1);
     }
     enc
@@ -544,7 +552,12 @@ fn start_for<'a, I: Into<MovieInput>>(
     let layout = Layout::new(ow, oh, conversion.output(), &g.device.limits())?.movie();
     let size = match target {
         #[cfg(not(target_arch = "wasm32"))]
-        Target::Surface { .. } => layout.surface_bytes()?,
+        Target::Surface { .. } => {
+            if resize.is_none() && layout.composite_groups().0 > g.device.limits().max_compute_workgroups_per_dimension {
+                return None;
+            }
+            layout.surface_bytes()?
+        }
         _ => layout.size(),
     };
     let pixels = u64::from(ow) * u64::from(oh);
@@ -622,11 +635,11 @@ fn submit<'a, I: Into<MovieInput>>(
     let reused = cached.is_some();
     let buffers =
         Buffers::prepare(&g.device, size, params, cached, target).map_err(|err| log::warn!(target: "effectcraft_gpu", "yuv420 buffers: {err}")).ok()?;
-    let (pipe, extra, loads) = match &composite {
+    let (pipe, layer, loads) = match &composite {
         Some(c) => (&c.pipeline, Some(&c.group), loads + c.loads),
         None => (pipe, None, loads),
     };
-    let encoder = record(e, yp, &img, layout, &buffers.output, pipe, extra);
+    let encoder = record(e, yp, &img, layout, &buffers.output, pipe, layer);
     if let Some(staging) = &buffers.staging {
         encoder.copy_buffer_to_buffer(&buffers.output.storage, 0, staging, 0, size);
     }

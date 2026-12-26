@@ -59,7 +59,7 @@ impl YuvPipe {
                         label: Some("surface composite"),
                         layout: Some(&bindings),
                         module: &module,
-                        entry_point: Some("yuv420"),
+                        entry_point: Some("composite420"),
                         compilation_options: wgpu::PipelineCompilationOptions { constants: &[("SEMIPLANAR", 1.0)], ..Default::default() },
                         cache: None,
                     });
@@ -205,9 +205,12 @@ mod tests {
         let pipe = g.yuv_pipe().unwrap();
         let pipeline = pipe.surface_pipeline(&g.device, None).unwrap();
         let bg = [0.21, 0.67, 0.45];
-        for (depth, format, w) in
-            [(BitDepth::Bpc8, Format::Nv12 { dither: false }, 68), (BitDepth::Bpc16, Format::Nv12 { dither: true }, 68), (BitDepth::Bpc32, Format::P010Le, 66)]
-        {
+        for (depth, format, w) in [
+            (BitDepth::Bpc8, Format::Nv12 { dither: false }, 68),
+            (BitDepth::Bpc16, Format::Nv12 { dither: true }, 68),
+            (BitDepth::Bpc32, Format::P010Le, 66),
+            (BitDepth::Bpc32, Format::P010Le, 3840),
+        ] {
             let mut s = Scene::new(depth);
             s.comp.width = w;
             s.comp.height = 34;
@@ -218,7 +221,7 @@ mod tests {
             let mut top = s.footage(40, 24);
             set(&mut top, "transform/opacity", Value::Scalar(73.0));
             s.push(top);
-            for (x, admitted) in [(13.0, true), (58.0, true), (30.25, false)] {
+            for (x, admitted) in [(13.0, true), (f64::from(w) - 8.0, true), (30.25, false)] {
                 set(&mut s.p.comp_mut(s.cid).unwrap().layers[0], "transform/position", v3(x, 24.0));
                 let source = Counted::default();
                 let mut r = Renderer::new(&s.p, &source, RenderOpts { backend: Backend::Gpu, ..opts() });

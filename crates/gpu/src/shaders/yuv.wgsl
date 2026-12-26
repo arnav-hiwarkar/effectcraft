@@ -119,7 +119,10 @@ fn filtered(pos: vec2<u32>) -> vec4<f32> {
 }
 
 fn px(x: u32, y: u32) -> vec3<f32> {
-    let p = canvas_pixel(vec2<u32>(x, y));
+    return rgb_over(filtered(vec2<u32>(x, y)), x, y);
+}
+
+fn rgb_over(p: vec4<f32>, x: u32, y: u32) -> vec3<f32> {
     if (has(DEEP_RGB)) {
         // Source::pixel treats NaN coverage as transparent and NaN colour as black.
         // Keep premultiplied colour until after compositing, then clamp once.

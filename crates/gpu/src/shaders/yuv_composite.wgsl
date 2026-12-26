@@ -1,5 +1,5 @@
 // The final Normal warp, restricted to an integer translation with one
-// source texel per pixel. Group zero and the packing loop belong to yuv.wgsl.
+// source texel per pixel. Group zero and the colour conversion belong to yuv.wgsl.
 struct LayerInput {
     origin: vec2<i32>,
     opacity: f32,
@@ -28,4 +28,48 @@ fn canvas_pixel(pos: vec2<u32>) -> vec4<f32> {
         dst = vec4<f32>(rgb, a);
     }
     return dst;
+}
+
+// Surface admission guarantees whole words and even height. Each invocation
+// owns one word on each Y row and one word on the UV row. Adjacent invocations
+// store adjacent words, without private arrays or partial-word writes.
+@compute @workgroup_size(8, 8)
+fn composite420(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let bits = select(8u, 16u, has(TEN_BIT));
+    let per = 32u / bits;
+    let row = Y.size.x / per;
+    let y0 = gid.y * 2u;
+    if (gid.x >= row || y0 >= Y.size.y) {
+        return;
+    }
+    var top = 0u;
+    var bottom = 0u;
+    var uv = 0u;
+    // Two chroma cells for NV12, one for P010. Accumulate each in raster order.
+    for (var i = 0u; i < per; i += 2u) {
+        var cb = 0.0;
+        var cr = 0.0;
+        for (var j = 0u; j < 4u; j++) {
+            let lane = i + (j % 2u);
+            let x = gid.x * per + lane;
+            let y = y0 + j / 2u;
+            let c = rgb_over(canvas_pixel(vec2<u32>(x, y)), x, y);
+            let l = luma(c);
+            let packed_y = code(16.0 + 219.0 * l) << (bits * lane);
+            if (j < 2u) {
+                top |= packed_y;
+            } else {
+                bottom |= packed_y;
+            }
+            cb += (c.z - l) / 1.8556;
+            cr += (c.x - l) / 1.5748;
+        }
+        let u = code(128.0 + 224.0 * cb * 0.25);
+        let v = code(128.0 + 224.0 * cr * 0.25);
+        uv |= (u | (v << bits)) << (bits * i);
+    }
+    let first = y0 * row + gid.x;
+    outw[first] = top;
+    outw[first + row] = bottom;
+    outw[(Y.size.y + gid.y) * row + gid.x] = uv;
 }
