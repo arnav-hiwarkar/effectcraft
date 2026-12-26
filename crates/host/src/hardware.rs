@@ -1005,6 +1005,9 @@ impl HardwareJob for Job<'_> {
     fn prefers_surface_reuse(&self) -> bool {
         (self.video.is_some() || self.opened.held_mf_surface()) && self.opened.surface && self.helper.supports_surface_repeat(self.opened.job)
     }
+    fn prefers_owned_gpu_surfaces(&self) -> bool {
+        self.video.is_some() && self.prefers_surface_reuse()
+    }
     fn accepts_surface_changes(&self) -> bool {
         self.hold.is_none() && self.helper.supports_surface_patch(self.opened.job) && std::env::var("EFFECTCRAFT_AMF_QSV_PATCH").is_ok_and(|v| v == "1")
     }

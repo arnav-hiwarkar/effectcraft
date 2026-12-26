@@ -83,7 +83,7 @@ pub struct PackedTraffic {
     /// plane copy. A held picture may be submitted more than once.
     pub leased_bytes: u64,
     pub leased_frames: u64,
-    /// Completed semiplanar copies from temporary slots. These bytes
+    /// Completed semiplanar copies from pooled or temporary slots. These bytes
     /// are already included in both host_reads and host_writes.
     pub copied_surface_bytes: u64,
     pub copied_surface_frames: u64,

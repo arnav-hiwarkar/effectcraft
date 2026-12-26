@@ -381,6 +381,11 @@ pub trait HardwareJob: Send {
     fn prefers_surface_reuse(&self) -> bool {
         false
     }
+    /// Prefer a tight owned GPU readback over three planes when the host
+    /// has reserved room to compare consecutive inputs.
+    fn prefers_owned_gpu_surfaces(&self) -> bool {
+        false
+    }
     fn submit_surface(&mut self, _bytes: &[u8]) -> Result<()> {
         Err(ExportError::Unsupported("no semiplanar transport".into()))
     }
@@ -809,6 +814,12 @@ impl<'a> Hardware<'a> {
 }
 
 impl Hardware<'_> {
+    pub(crate) fn owned_gpu_surfaces(&self) -> bool {
+        matches!(&self.baseline, Some(SurfaceHistory::Repeat(_)))
+            && self.job.prefers_owned_gpu_surfaces()
+            && std::env::var_os("EFFECTCRAFT_GPU_SURFACE_LEASE").is_none()
+    }
+
     pub(crate) fn prefers_early_submit(&self) -> bool {
         self.job.prefers_early_submit()
     }

@@ -623,6 +623,8 @@ pub(crate) struct Cx<'a> {
     gpu_rendered: std::sync::atomic::AtomicBool,
     /// A slow pack or readback reduces lookahead until a single frame is fast again.
     slow_planes: std::sync::atomic::AtomicBool,
+    /// This movie attempt negotiated comparison of tight owned surfaces.
+    pub(crate) owned_gpu_surfaces: std::sync::atomic::AtomicBool,
     /// Frames asked of the GPU compositor that ended with the GPU unavailable: they fell back
     /// to the CPU after the job started.
     gpu_fallback_frames: std::sync::atomic::AtomicU64,
@@ -859,6 +861,7 @@ impl<'a> Cx<'a> {
             gpu_frames: Mutex::new(None),
             gpu_rendered: Default::default(),
             slow_planes: std::sync::atomic::AtomicBool::new(true),
+            owned_gpu_surfaces: Default::default(),
             gpu_fallback_frames: Default::default(),
             cpu_frames: Mutex::new(None),
             free: Default::default(),
@@ -2181,6 +2184,22 @@ impl<'a> Cx<'a> {
     /// Keep persistent Main10 encodes on the existing CPU conversion. Their key
     /// does not distinguish the rounding at a GPU half-code boundary.
     fn plane_source(&self, input: Input) -> Option<PlaneSource> {
+        if self.owned_gpu_surfaces.load(std::sync::atomic::Ordering::Relaxed)
+            && !self.job.output.resize.enabled
+            && self.kept.get().is_none()
+            && self.job.accel.is_some()
+        {
+            match input {
+                Input::ByteSurface(crate::encode::ByteSurface::Nv12) if self.project.settings.bit_depth == BitDepth::Bpc8 => {
+                    return Some(PlaneSource::Surface(SurfaceFormat::Nv12 { dither: false }));
+                }
+                Input::Surface { format, lease: false } if self.project.settings.bit_depth != BitDepth::Bpc8 => {
+                    return Some(PlaneSource::Surface(format));
+                }
+                // Byte-derived Main10 must retain RGB8 rounding before conversion.
+                _ => {}
+            }
+        }
         if let Input::Surface { format, lease: true } = input
             && self.kept.get().is_none()
             && self.job.accel.is_some()
@@ -2225,10 +2244,14 @@ impl<'a> Cx<'a> {
         }
         let r = self.renderer_on(on);
         let accel = r.active_accel()?;
-        if let PlaneSource::Surface(format) = source
-            && let Some(surface) = accel.comp_frame_surface(&r, self.job.comp, t, comp.background, format)
-        {
-            return Some(PendingPicture::Mapped(surface));
+        if let PlaneSource::Surface(format) = source {
+            if self.owned_gpu_surfaces.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Some(bytes) = accel.comp_frame_surface_copy(&r, self.job.comp, t, comp.background, format) {
+                    return Some(PendingPicture::SurfaceCopy(bytes));
+                }
+            } else if let Some(surface) = accel.comp_frame_surface(&r, self.job.comp, t, comp.background, format) {
+                return Some(PendingPicture::Mapped(surface));
+            }
         }
         // Unsupported layout or a held lease at the credit limit. Keep
         // the GPU planar path before considering a full float readback.
@@ -4698,6 +4721,17 @@ mod tests {
                 }
                 Some(Pending420::new(move || Some(effectcraft_render::SurfaceLease { format, size: (16, 8), storage: Box::new(vec![k; 192]) })))
             }
+            fn comp_frame_surface_copy(
+                &self,
+                _: &Renderer,
+                _: effectcraft_project::ItemId,
+                t: Tick,
+                _: [f32; 3],
+                _: SurfaceFormat,
+            ) -> Option<Pending420<'_, Vec<u8>>> {
+                let k = FrameRate::FPS_25.frame_at(t) as u8;
+                (k != 7).then(|| Pending420::new(move || Some(vec![k; 192])))
+            }
             fn comp_frame_resized_surface(
                 &self,
                 _: &Renderer,
@@ -4829,6 +4863,27 @@ mod tests {
             })
             .unwrap();
             assert_eq!(sent, [(6, 6), (7, 7), (8, 8), (9, 9)]);
+            // A budgeted repeat stream must hand off owned bytes even if
+            // one intermediate picture can only be rendered as planes.
+            use crate::encode::ByteSurface;
+            cx.owned_gpu_surfaces.store(true, Ordering::Relaxed);
+            let mut sent = Vec::new();
+            cx.send_planes(comp, &[6, 7, 8, 9], &Held::new(), (16, 8), Input::ByteSurface(ByteSurface::Nv12), |k, px| {
+                let value = match &*px {
+                    Pixels::Surface(SurfaceFormat::Nv12 { dither: false }, bytes) if k != 7 => {
+                        assert_eq!(bytes.len(), 16 * 8 * 3 / 2);
+                        bytes[0]
+                    }
+                    Pixels::Yuv420(_, Frame420::Bits8(p)) if k == 7 => p.y[0],
+                    _ => panic!("expected owned NV12 or a per-picture planar retry"),
+                };
+                sent.push((k, u64::from(value)));
+                true
+            })
+            .unwrap();
+            assert_eq!(sent, [(6, 6), (7, 7), (8, 8), (9, 9)]);
+            assert!(matches!(cx.plane_source(Input::ByteSurface(ByteSurface::P010Le)), Some(PlaneSource::Rgb8(to)) if to.codes == Codes420::Ten));
+            cx.owned_gpu_surfaces.store(false, Ordering::Relaxed);
             maps.high.store(0, Ordering::Relaxed);
         }
 

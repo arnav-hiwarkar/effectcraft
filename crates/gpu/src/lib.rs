@@ -466,6 +466,18 @@ impl Accelerator for Gpu {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn comp_frame_surface_copy(
+        &self,
+        r: &Renderer,
+        comp: ItemId,
+        t: Tick,
+        bg: [f32; 3],
+        format: effectcraft_raster::yuv::surface::Format,
+    ) -> Option<Pending420<'_, Vec<u8>>> {
+        self.start_surface_copy(r, comp, t, bg, format)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn comp_frame_resized_surface(
         &self,
         r: &Renderer,

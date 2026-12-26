@@ -206,6 +206,16 @@ impl crate::Gpu {
         format: Format,
         resize: Option<SurfaceResize>,
     ) -> Option<Pending420<'_, SurfaceLease>> {
+        let pending = self.pack_surface(r, comp, t, bg, format, resize)?;
+        Some(Pending420::new(move || pending.lease(format)))
+    }
+
+    pub(crate) fn start_surface_copy(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3], format: Format) -> Option<Pending420<'_, Vec<u8>>> {
+        let pending = self.pack_surface(r, comp, t, bg, format, None)?;
+        Some(Pending420::new(move || pending.copy_surface()))
+    }
+
+    fn pack_surface(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3], format: Format, resize: Option<SurfaceResize>) -> Option<Pending<'_>> {
         let g = &self.ctx;
         let size = self.surface_source(r, comp, t, bg, resize)?;
         // Refuse the requested wire geometry before shader creation.
@@ -214,16 +224,14 @@ impl crate::Gpu {
         Layout::new(w, h, conversion(format).output(), &g.device.limits())?.movie().surface_bytes()?;
         let pipe = g.yuv_pipe()?;
         let pipeline = pipe.surface_pipeline(&g.device, resize)?;
-        // Devices without primary mapping keep their GPU copy. Borrow the
-        // readback itself instead of allocating and filling three host planes.
+        // Both delivery modes use the same pool and tight packing shader.
         let target = if Target::movie(&g.device).staged() { Target::StagedSurface } else { Target::Surface };
-        let pending = super::start_for(&mut Enc::new(g), pipe, size, bg, conversion(format), Packing { target, pipeline, resize }, |e| {
+        super::start_for(&mut Enc::new(g), pipe, size, bg, conversion(format), Packing { target, pipeline, resize }, |e| {
             if resize.is_some() {
                 return crate::walk::render(e, r, comp, t).map(Into::into);
             }
             composite::render(e, pipe, r, comp, t, size, composite::Output::Surface)
-        })?;
-        Some(Pending420::new(move || pending.lease(format)))
+        })
     }
 }
 
@@ -276,6 +284,17 @@ mod tests {
         let recycled = submit().unwrap();
         assert_eq!(recycled.buffers.mapped_buffer(), &mapped);
         assert_eq!(recycled.lease(format).unwrap().bytes(), next.bytes());
+
+        // The retained VT predecessor can outlive reuse of its staging slot.
+        let owned = submit().unwrap().copy_surface().unwrap();
+        assert_eq!(owned.as_slice(), next.bytes());
+        let after = *pipe.traffic.lock().unwrap();
+        assert_eq!(after.copied_surface_bytes - traffic.copied_surface_bytes, bytes);
+        assert_eq!(after.host_reads - traffic.host_reads, bytes);
+        assert_eq!(after.host_writes - traffic.host_writes, bytes);
+        let again = submit().unwrap();
+        assert_eq!(again.buffers.mapped_buffer(), &mapped);
+        assert_eq!(again.lease(format).unwrap().bytes(), owned.as_slice());
     }
 
     #[test]

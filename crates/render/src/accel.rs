@@ -228,6 +228,18 @@ pub trait Accelerator: Send + Sync {
     ) -> Option<Pending420<'_, SurfaceLease>> {
         None
     }
+    /// Same packing as [`Self::comp_frame_surface`], with owned bytes.
+    /// Release the readback slot before returning the finished picture.
+    fn comp_frame_surface_copy(
+        &self,
+        _r: &Renderer,
+        _comp: ItemId,
+        _t: Tick,
+        _bg: [f32; 3],
+        _format: effectcraft_raster::yuv::surface::Format,
+    ) -> Option<Pending420<'_, Vec<u8>>> {
+        None
+    }
     /// Pack only the byte input requested by the encoder. Decline if a full
     /// frame cannot be returned. A deep encoder has a separate input contract.
     fn comp_frame_movie8(&self, _r: &Renderer, _comp: ItemId, _t: Tick, _to: MoviePack, _dither: bool) -> Option<MovieBytes> {

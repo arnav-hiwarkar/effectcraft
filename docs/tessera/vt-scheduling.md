@@ -101,6 +101,14 @@ The receipt reports whether the host budgeted a comparison picture.
 The host never pins or scans a GPU mapping to detect a hold. A live lease
 can repeat by allocation identity.
 
+With this budget, accelerated VT jobs can request one tight owned GPU
+readback in place of three host planes. The GPU releases the slot before
+handoff and counts the copy in host traffic. A declined request falls back
+to planar acceleration for that picture. This selection excludes resize,
+persistent packet tracking and 8-bpc projects converted to Main10.
+Set `EFFECTCRAFT_GPU_SURFACE_LEASE=0` for the ordinary planar GPU route
+or `1` to request live mappings on supported inputs.
+
 For distinct owned inputs the packing and all bytes must match. Five small
 probes and the last changed 16 KiB block can reject motion early. A hold
 can start on the very next tick after an edit. A switch to planar input,

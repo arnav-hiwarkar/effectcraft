@@ -1933,6 +1933,8 @@ async fn movie_attempt<'a>(
     let MovieSetup { tracks, channels, codes, span_end, mut cursor, samples, keyint, external, mut reuse, even, beside, limits, window } = setup;
     let MovieTracks { rate, brand, movie_ts, total, w, h, .. } = tracks;
     let using_external = external.is_some();
+    // Reset on a pre-dispatch retry before the built-in encoder draws.
+    job.owned_gpu_surfaces.store(external.as_ref().is_some_and(crate::hardware::Hardware::owned_gpu_surfaces), std::sync::atomic::Ordering::Relaxed);
     crate::preset::admit(job, comp, (w, h), rate, total, limits.h264, using_external);
     let prime = beside.render_pool().is_some() && external.as_ref().is_some_and(crate::hardware::Hardware::prefers_early_submit);
     let with_audio = tracks.audio.is_some();
