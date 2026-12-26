@@ -10,6 +10,8 @@ use rayon::prelude::*;
 use crate::over::{BLOCK, Bytes, Dot, faded, is_clear, over_bytes, over_row};
 use crate::{Image, Pack, Px, hash_noise};
 
+mod shutter_mip;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Sampling {
     Nearest,
@@ -37,18 +39,24 @@ impl Default for WarpOpts {
 #[cfg(test)]
 thread_local! {
     static HALF_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HALF_PIXELS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Box-filter halving (for minification).
 fn half(src: &Image) -> Image {
+    half_region(src, 0, 0, src.width.div_ceil(2).max(1), src.height.div_ceil(2).max(1))
+}
+
+fn half_region(src: &Image, left: u32, top: u32, w: u32, h: u32) -> Image {
     #[cfg(test)]
-    HALF_CALLS.set(HALF_CALLS.get() + 1);
-    let w = src.width.div_ceil(2).max(1);
-    let h = src.height.div_ceil(2).max(1);
+    {
+        HALF_CALLS.set(HALF_CALLS.get() + 1);
+        HALF_PIXELS.set(HALF_PIXELS.get() + u64::from(w) * u64::from(h));
+    }
     let mut out = Image::new(w, h);
     out.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
-            let (sx, sy) = (2 * x as i64, 2 * y as i64);
+            let (sx, sy) = (2 * (i64::from(left) + x as i64), 2 * (i64::from(top) + y as i64));
             let mut acc = [0.0f32; 4];
             for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                 let p = src.get_clamped(sx + dx, sy + dy);
@@ -178,11 +186,7 @@ impl<'a> WarpSource<'a> {
             if !at.tighten_shutter(size, &inv, dims, opts.clip) {
                 continue;
             }
-            let (img, tiles) = self.level_at(depth);
             let skip_clear = opts.sampling == Sampling::Bilinear && !is_whole_shift(&inv);
-            if skip_clear {
-                tiles.get_or_insert_with(|| ClearTiles::new(img));
-            }
             bounds = union(bounds, [at.cols.start, at.y.start, at.cols.end, at.y.end]);
             samples.push((at, inv, depth, skip_clear, count));
         }
@@ -190,13 +194,22 @@ impl<'a> WarpSource<'a> {
         if samples.is_empty() {
             return true;
         }
+        let mut partial = self.shutter_source(samples.iter().map(|(at, inv, depth, _, _)| (*depth, inv, at)));
+        let source = partial.as_mut().unwrap_or(self);
+        for (_, _, depth, skip_clear, _) in &samples {
+            let (img, tiles) = source.level_at(*depth);
+            if *skip_clear {
+                tiles.get_or_insert_with(|| ClearTiles::new(img));
+            }
+        }
         // All mip levels are stable now. Preserve each warp's sampling origin
         // and the original matrix order, including the weight of absent samples.
+        let source = &*source;
         let rows: Vec<_> = samples.iter().map(|(at, inv, depth, skip_clear, count)| {
             let (img, tiles) = if *depth == 0 {
-                (self.src, &self.clear)
+                (source.src, &source.clear)
             } else {
-                let (img, tiles) = &self.reduced[*depth - 1];
+                let (img, tiles) = &source.reduced[*depth - 1];
                 (img, tiles)
             };
             let row = AffineRow {
@@ -271,8 +284,10 @@ impl<'a> WarpSource<'a> {
         }
         let mut dst = Image::new(w as u32, h as u32);
         let k = 1.0 / matrices.len() as f32;
+        let mut partial = self.shutter_source(samples.iter().map(|(depth, inv, at, _)| (*depth, inv, at)));
+        let source = partial.as_mut().unwrap_or(self);
         for (depth, inv, Landing { x, y, cols }, count) in samples {
-            let (img, tiles) = self.level_at(depth);
+            let (img, tiles) = source.level_at(depth);
             let opacity = if matrices.len() == 1 { opts.opacity } else { 1.0 };
             let rows = AffineRows { sampling: opts.sampling, opacity, quantize: None, bounds: [x.start, x.end, y.start, y.end], cols };
             if matrices.len() == 1 {
@@ -2012,6 +2027,55 @@ mod tests {
         let miss = Mat3::translate(vec2(-100.0, 0.0));
         assert!(source.blend_shutter(&mut dst, &[miss, miss], &WarpOpts::default()));
         assert_eq!(original, dst);
+    }
+
+    #[test]
+    fn zooming_corner_filters_only_reached_texels_and_never_caches_partial_levels() {
+        let mut src = test_image(513, 385, 27);
+        src.set(512, 384, [1.0, 0.125, 0.5, 1.0]);
+        let a = Mat3::translate(vec2(-94.25, -70.25)) * Mat3::scale(vec2(0.2, 0.2));
+        let b = Mat3::translate(vec2(-70.25, -94.25)) * Mat3::rotate_deg(90.0) * Mat3::scale(vec2(0.2, -0.2));
+        let c = Mat3::translate(vec2(-56.0, -41.0)) * Mat3::scale(vec2(0.12, 0.12));
+        let poses = [a, a, b, c, Mat3::translate(vec2(-509.0, -380.0))];
+        let size = (47, 37);
+        let same = |a: &Image, b: &Image| {
+            assert_eq!((a.width, a.height), (b.width, b.height));
+            assert!(a.data.iter().zip(&b.data).all(|(p, q)| p.map(f32::to_bits) == q.map(f32::to_bits)));
+        };
+        for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
+            let opts = WarpOpts { sampling, ..Default::default() };
+            let mut reference = Image::new(size.0, size.1);
+            let mut full = WarpSource::new(&src);
+            HALF_PIXELS.set(0);
+            for m in &poses {
+                full.accumulate(&mut reference, m, sampling, 1.0 / poses.len() as f32);
+            }
+            let filtered = HALF_PIXELS.get();
+            assert!(reference.data.iter().any(|p| p[3] > 0.0));
+
+            let mut source = WarpSource::new(&src);
+            HALF_PIXELS.set(0);
+            let (patch, x, y) = source.isolated(size, &poses, &opts).unwrap();
+            assert!(HALF_PIXELS.get() * 10 < filtered);
+            same(&patch.crop(-i64::from(x), -i64::from(y), size.0, size.1), &reference);
+
+            let mut actual = test_image(size.0, size.1, 14);
+            let mut expected = actual.clone();
+            expected.blend_from(&reference, BlendMode::Normal, 1.0, 0);
+            HALF_PIXELS.set(0);
+            assert!(source.blend_shutter(&mut actual, &poses, &opts));
+            assert!(HALF_PIXELS.get() * 10 < filtered);
+            same(&actual, &expected);
+
+            // This time the opposite corner is visible. A partially populated
+            // level accidentally retained by either draw would read back zero.
+            let other = Mat3::scale(vec2(0.2, 0.2));
+            let mut fresh = Image::new(size.0, size.1);
+            let mut reused = fresh.clone();
+            full.accumulate(&mut fresh, &other, sampling, 1.0);
+            source.accumulate(&mut reused, &other, sampling, 1.0);
+            same(&reused, &fresh);
+        }
     }
 
     #[test]
