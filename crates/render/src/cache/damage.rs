@@ -264,7 +264,7 @@ impl<'a> Renderer<'a> {
 
     /// Is there footage in the comp that fails the export when it can't be read? Then the comp is
     /// drawn (with the whole frame) even when what changed in it is out of sight.
-    fn must_read(&self, comp: effectcraft_project::ItemId) -> bool {
+    pub(crate) fn must_read(&self, comp: effectcraft_project::ItemId) -> bool {
         let mut seen = std::collections::HashSet::new();
         let mut todo = vec![comp];
         while let Some(comp) = todo.pop().filter(|_| self.vector_failure.is_some()) {

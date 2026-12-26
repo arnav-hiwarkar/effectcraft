@@ -155,7 +155,7 @@ fn draw_layers<'a>(
 ) -> Option<()> {
     let visible = r.visible_layers(ctx);
     let levels = r.pipe().levels;
-    let mut i = 0;
+    let mut i = r.covered_below(ctx, &visible, (canvas.width, canvas.height));
     while i < visible.len() {
         // A device that ran out of memory (or was lost) on an earlier layer fails every later
         // one: give the frame back to the CPU now instead of drawing the rest of the comp.
@@ -312,7 +312,7 @@ fn draw_layer_on(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas
         return Some(());
     }
     let opacity = r.layer_opacity(ctx, layer);
-    if opacity <= 0.0 {
+    if opacity <= 0.0 || r.out_of_sight(ctx, layer, (canvas.width, canvas.height)) {
         return Some(());
     }
     if r.paired_effect_motion(ctx, layer) {

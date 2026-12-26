@@ -1,4 +1,5 @@
 pub(crate) mod content;
+mod unseen;
 
 use rayon::iter::IntoParallelIterator;
 use std::cell::RefCell;
@@ -830,6 +831,9 @@ impl<'a> Renderer<'a> {
         }
         if layer.switches.adjustment {
             return self.draw_adjustment(ctx, layer, canvas, opacity);
+        }
+        if self.out_of_sight(ctx, layer, (canvas.width, canvas.height)) {
+            return Region::Empty;
         }
         if self.paired_effect_motion(ctx, layer) {
             let canvas = canvas.image();

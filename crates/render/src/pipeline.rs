@@ -1265,6 +1265,10 @@ impl<'a> Renderer<'a> {
                 keep
             });
         }
+        let hidden = self.covered_below(ctx, &visible, (canvas.width, canvas.height));
+        if hidden > 0 {
+            return self.draw_visible(ctx, canvas, &visible[hidden..], false, false);
+        }
         self.draw_visible(ctx, canvas, &visible, blank, blank_start);
     }
 
