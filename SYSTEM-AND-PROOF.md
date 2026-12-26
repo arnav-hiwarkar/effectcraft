@@ -187,3 +187,9 @@ All counts and byte estimates in this section describe algorithms. There are no 
 * [Software producer ring](docs/tessera/arena-6.md) reuses two I420 slots across threads with separate write and packet credits. The provider process still receives pipes. Installed binary compatibility, cross-process shared memory and ordinary export routing remain open.
 
 These changes have no combined runtime, quality or memory measurements.
+
+### Device consumers and deadline scheduling
+
+The [GPU lease API](docs/tessera/arena-7.md) runs a packed-plane compute consumer in the same command buffer as conversion. A credit returns only after completion and release. The histogram provides one concrete consumer. The buffers have separate chroma planes and low-aligned deep codes. Neither an external encoder import nor a zero-copy movie export follows from same-queue consumption.
+
+The [ranked frontier](crates/export/src/frontier/arena-10.md) takes complete caller-specified variants. It prefers final delivery when estimated to fit. Otherwise it ranks admissible previews by predicted quality gain per rerender cost, excluding protected or unknown content. Only a finished movie can be published. Estimates expire and the outcome records late delivery separately from publication. Deadlines remain cooperative. No calibrated gain or timing guarantee has been established.
