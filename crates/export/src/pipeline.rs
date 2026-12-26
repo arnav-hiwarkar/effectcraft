@@ -3,6 +3,7 @@
 //! the Output Module's crop and resize, alpha handling, storage overflow and the render log.
 
 mod cards;
+mod crop_window;
 mod master;
 pub(crate) mod period;
 #[cfg(test)]
@@ -1225,28 +1226,17 @@ impl<'a> Cx<'a> {
         r
     }
 
-    /// Small in-bounds crops only. Padding and collapsed crops need the full
-    /// path's transparent exterior. Keep larger draws eligible for whole-canvas
-    /// optimizations that clipping disables.
-    fn clip_output(&self, r: &mut Renderer<'_>) -> Option<PxRect> {
+    /// Clip only the source intersection. The output can also contain transparent
+    /// padding, which belongs after field weaving and before the first resize.
+    fn clip_output(&self, r: &mut Renderer<'_>) -> Option<crop_window::Window> {
         let crop = &self.job.output.crop;
         if !self.clip_crop || !crop.enabled || r.opts.backend != Backend::Cpu || self.deferred() {
             return None;
         }
         let comp = self.comp()?;
         let (w, h) = self.job.settings.output_size(comp);
-        let (t, l, b, right) = crop.edges(w, h, r.opts.scale);
-        let rect = PxRect {
-            x0: l.try_into().ok()?,
-            y0: t.try_into().ok()?,
-            x1: w.checked_sub(right.try_into().ok()?)?,
-            y1: h.checked_sub(b.try_into().ok()?)?,
-        };
-        let area = u64::from(rect.x1.checked_sub(rect.x0)?) * u64::from(rect.y1.checked_sub(rect.y0)?);
-        if area > u64::from(w) * u64::from(h) / 4 {
-            return None;
-        }
-        r.clip_output(self.job.comp, rect).then_some(rect)
+        let window = crop_window::Window::new((w, h), crop.edges(w, h, r.opts.scale), self.project.settings.bit_depth)?;
+        r.clip_output(self.job.comp, window.source).then_some(window)
     }
 
     /// Only settled CPU jobs may borrow viewer pixels. Keep the Auto probe,
@@ -2011,7 +2001,7 @@ impl<'a> Cx<'a> {
                     let (b, lost_b) = draw(second).await;
                     // Preserve the source row's field even when the first
                     // retained row is the second field's local row zero.
-                    let odd_top = region.is_some_and(|rect| !rect.y0.is_multiple_of(2));
+                    let odd_top = region.is_some_and(|window| !window.source.y0.is_multiple_of(2));
                     (interleave(a, &b, upper_first ^ odd_top), lost || lost_b)
                 }
             }
@@ -2026,7 +2016,10 @@ impl<'a> Cx<'a> {
         if lost && chose_gpu {
             self.gpu_fallback_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        (img, region.is_some())
+        match region {
+            Some(window) if window.matches(&img) => (window.finish(img), true),
+            _ => (img, false),
+        }
     }
 
     /// Output frame `i` was drawn from the files of `log`.
