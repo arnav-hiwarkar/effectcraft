@@ -100,6 +100,7 @@ pub(crate) fn host_prefix(steps: &[FxStep], cpu_follows: bool) -> usize {
         let cheap = match id {
             "ec.channel.invert" => independent(step),
             "ec.color.brightnesscontrast" => step.ctx.params.b("useLegacy"),
+            "ec.generate.fill" => !effectcraft_effects::fill_uses_masks(&step.ctx),
             "ec.color.tint" | "ec.color.tritone" | "ec.channel.shiftchannels" | "ec.channel.solidcomposite" => true,
             _ => false,
         };
