@@ -177,11 +177,14 @@ fn fetch_with(ctx: &EffectCtx, times: &[f64], effects: usize) -> Option<Frames> 
     let host = ctx.env.host?;
     // Dedupe times (sub-microsecond differences are the same frame), but ask the host for a time as given: the
     // microsecond can round a frame's start down into the frame before (at 24 fps every third frame, #4617).
-    let mut uniq: Vec<(i64, f64)> = times.iter().map(|&t| ((t * 1e6).round() as i64, t)).collect();
-    uniq.sort_by_key(|&(k, _)| k);
-    uniq.dedup_by_key(|&mut (k, _)| k);
-    // Every effect before this one (the host bounds the count to them).
-    let bufs: Vec<(i64, Option<Buf>)> = uniq.iter().map(|&(k, t)| (k, host.self_at(t, effects))).collect();
+    // A stable sort retains the first requested time in each bucket. Keep its
+    // destinations too, so the aligned image can move straight into the result.
+    let mut visits: Vec<_> = times.iter().enumerate().map(|(i, &t)| ((t * 1e6).round() as i64, i)).collect();
+    visits.sort_by_key(|&(key, _)| key);
+    let bufs: Vec<_> = visits
+        .chunk_by(|a, b| a.0 == b.0)
+        .map(|group| (group, host.self_at(times[group[0].1], effects)))
+        .collect();
     let first = bufs.iter().find_map(|(_, b)| b.as_ref())?;
     let scale = first.scale;
     // Union of every frame's extent in layer pixels (offset = where layer (0,0) sits).
@@ -197,9 +200,9 @@ fn fetch_with(ctx: &EffectCtx, times: &[f64], effects: usize) -> Option<Frames> 
     let w = ((x1.ceil() - x0) as u32).clamp(1, 16384);
     let h = ((y1.ceil() - y0) as u32).clamp(1, 16384);
     let grid = Buf { img: Image::new(w, h), offset: [-x0, -y0], scale };
-    let place = |b: &Buf| -> Image {
+    let place = |b: Buf| -> Image {
         if (b.scale - scale).abs() < 1e-9 && b.img.width == w && b.img.height == h && (b.offset[0] + x0).abs() < 1e-6 && (b.offset[1] + y0).abs() < 1e-6 {
-            return b.img.clone();
+            return b.img;
         }
         let k = b.scale / scale;
         let same_scale = (k - 1.0).abs() < 1e-9;
@@ -220,14 +223,15 @@ fn fetch_with(ctx: &EffectCtx, times: &[f64], effects: usize) -> Option<Frames> 
         });
         out
     };
-    let placed: Vec<(i64, Image)> = bufs.iter().map(|(k, b)| (*k, b.as_ref().map(place).unwrap_or_else(|| Image::new(w, h)))).collect();
-    let imgs = times
-        .iter()
-        .map(|t| {
-            let k = (t * 1e6).round() as i64;
-            placed.iter().find(|(q, _)| *q == k).map(|(_, i)| i.clone()).unwrap_or_else(|| Image::new(w, h))
-        })
-        .collect();
+    let mut imgs = vec![Image::default(); times.len()];
+    for (group, buf) in bufs {
+        let Some((&(_, last), rest)) = group.split_last() else { continue };
+        let image = buf.map(place).unwrap_or_else(|| Image::new(w, h));
+        for &(_, i) in rest {
+            imgs[i] = image.clone();
+        }
+        imgs[last] = image;
+    }
     Some(Frames { grid, imgs })
 }
 
@@ -1163,6 +1167,47 @@ mod tests {
     fn run(id: &str, vals: &[(&str, Value)], t: f64, host: &Clock) -> Buf {
         let env = EffectEnv { host: Some(host), frame_rate: 10.0, comp_time: t, ..Default::default() };
         run_fx(id, vals, Image::filled(6, 4, [0.9, 0.0, 0.0, 1.0]), t, env)
+    }
+
+    #[test]
+    fn time_frames_move_aligned_pixels_and_restore_request_order() {
+        struct Visits {
+            reads: std::sync::Mutex<Vec<f64>>,
+            aligned: std::sync::Mutex<Option<Buf>>,
+        }
+        impl EffectHost for Visits {
+            fn layer(&self, _: u64, _: bool) -> Option<LayerPixels> {
+                None
+            }
+            fn audio(&self, _: u64, _: f64, _: usize) -> Option<Vec<f32>> {
+                None
+            }
+            fn self_at(&self, t: f64, _: usize) -> Option<Buf> {
+                self.reads.lock().unwrap().push(t);
+                if t < 1.0 {
+                    None
+                } else if t < 2.0 {
+                    Some(Buf { img: Image::filled(1, 1, [1.0; 4]), offset: [-1.5, 0.0], scale: 1.0 })
+                } else {
+                    self.aligned.lock().unwrap().take()
+                }
+            }
+        }
+        let aligned = Buf { img: Image::filled(3, 1, [0.75; 4]), offset: [0.0; 2], scale: 1.0 };
+        let storage = aligned.img.data.as_ptr();
+        let host = Visits { reads: Default::default(), aligned: std::sync::Mutex::new(Some(aligned)) };
+        let env = EffectEnv { host: Some(&host), ..Default::default() };
+        let ctx = EffectCtx { params: &Default::default(), time: 0.0, layer_size: [3.0, 1.0], seed: 1, adjustment: false, env };
+        let times = [2.0000002, 0.0, 1.0, 2.0000001, 0.0];
+        let (grid, mut imgs) = time_frames(&ctx, &times).unwrap();
+        assert_eq!(*host.reads.lock().unwrap(), [0.0, 1.0, times[0]]);
+        assert_eq!(imgs[1], grid.img);
+        assert_eq!(imgs[4], grid.img);
+        assert_eq!(imgs[2].data, [[0.0; 4], [0.5; 4], [0.5; 4]]);
+        assert_eq!(imgs[3].data.as_ptr(), storage);
+        assert_eq!(imgs[0], imgs[3]);
+        imgs[0].set(0, 0, [0.0; 4]);
+        assert_eq!(imgs[3].get(0, 0), [0.75; 4]);
     }
 
     /// After Effects 2026: Timewarp retimes the layer's source (with masks) and ignores the
