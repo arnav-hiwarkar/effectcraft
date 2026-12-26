@@ -192,6 +192,11 @@ pub trait HardwareJob: Send {
     fn description(&self) -> String;
     /// Whether the encoder itself says that this job runs on video hardware.
     fn on_hardware(&self) -> bool;
+    /// An external bridge can force an encoder API and check packets while
+    /// lacking vendor readback of the implementation that ran the session.
+    fn uses_hardware_api(&self) -> bool {
+        self.on_hardware()
+    }
     /// A provider-specific scale label and a confirmed control value in thousandths.
     /// This is a requested control, not a measure of reconstructed quality.
     fn quality_point(&self) -> Option<(&'static str, u16)> {
@@ -409,7 +414,13 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
     }
     match opened {
         Ok(hardware) => {
-            let what = if hardware.job.on_hardware() { "hardware encoder" } else { "external encoder (it does not say that it is hardware)" };
+            let what = if hardware.job.on_hardware() {
+                "hardware encoder"
+            } else if hardware.job.uses_hardware_api() {
+                "external encoder (hardware execution unverified)"
+            } else {
+                "external encoder (it does not say that it is hardware)"
+            };
             let description = format!("{what}: {}", hardware.job.description());
             cx.note_hardware(Ok(Receipt { description, traffic: hardware.traffic.clone(), quality_point: hardware.job.quality_point() }));
             Ok(Some(hardware))
@@ -441,7 +452,7 @@ pub(crate) struct Hardware<'a> {
 
 impl<'a> Hardware<'a> {
     fn new(mut job: Box<dyn HardwareJob + 'a>, r: &HardwareRequest, codes: Codes, render: BitDepth) -> std::result::Result<Hardware<'a>, String> {
-        if job.bit_depth() != r.bit_depth || job.quality_intent() != r.quality || (r.quality.is_some() && !job.on_hardware()) {
+        if job.bit_depth() != r.bit_depth || job.quality_intent() != r.quality || (r.quality.is_some() && !job.uses_hardware_api()) {
             let why = "hardware did not confirm requested depth and quality intent";
             job.reject(why);
             return Err(why.into());
@@ -539,7 +550,7 @@ impl VideoEncoder for Hardware<'_> {
     }
     fn input(&self, depth: BitDepth) -> Input {
         if self.job.accepts_surface() {
-            let lease = self.job.on_hardware() && std::env::var("EFFECTCRAFT_GPU_SURFACE_LEASE").is_ok_and(|value| value == "1");
+            let lease = self.job.uses_hardware_api() && std::env::var("EFFECTCRAFT_GPU_SURFACE_LEASE").is_ok_and(|value| value == "1");
             match (self.bit_depth, depth) {
                 (8, BitDepth::Bpc8) if !lease => return Input::ByteSurface(ByteSurface::Nv12),
                 (10, BitDepth::Bpc8) => return Input::ByteSurface(ByteSurface::P010Le),

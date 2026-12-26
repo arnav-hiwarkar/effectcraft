@@ -148,6 +148,9 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            or kvazaar at the --bitrate, 8-bit; add @sha256:HEX to the name to pin
                                            the program. Their speed and quality are unmeasured. Software fallback
                                            is possible only before input. Check timing.encoder for the actual choice.
+                                           Add -probe to vt, nvenc, amf, qsv or vaapi for a live bitrate trial.
+                                           Each bridge receives its own API selection. Probe packets alone cannot
+                                           confirm hardware execution. See docs/tessera/hardware.md.
                                            Add -intent to the API name (e.g. vt-intent) to try an uncalibrated
                                            HEVC quality mapping or a guarded bitrate. A video size miss over
                                            5% aborts publication. This does not establish equal image quality.

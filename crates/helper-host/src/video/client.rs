@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel};
 use std::time::{Duration, Instant};
 
+mod probe;
+
 use super::check_hello;
 use super::jobs::{Jobs, MAX_BYTES_IN_FLIGHT, MAX_FRAMES_IN_FLIGHT, SendError, Verdict};
 use super::vt;
@@ -156,6 +158,7 @@ impl Input<'_> {
 /// Rate request prepared by the operator's bridge. This is not a driver measurement.
 #[derive(serde::Deserialize)]
 pub struct BridgeReceipt {
+    live_probe: Option<probe::LiveProbe>,
     provider: String,
     profile: String,
     bit_depth: u8,
@@ -323,8 +326,9 @@ impl<'a> VideoHelper<'a> {
         VideoHelper::launch(cmd, opts, Some(deadline(start_timeout)), stop, BLOCK_ID.into())
     }
 
-    /// Start one explicitly named adapter. Multiple API names for the same executable
-    /// share crash accounting. Never persist a local program path in the block list.
+    /// Start one explicitly named adapter. Never persist a local program path in the block list.
+    /// Legacy launches share crash accounting. A bridge explicitly bound to an API
+    /// by the caller must not disable the other APIs on the same executable.
     pub fn start_adapter(cmd: Command, opts: Options, start_by: Instant, stop: Option<&'a AtomicBool>) -> Result<Self, VideoError> {
         use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -334,6 +338,9 @@ impl<'a> VideoHelper<'a> {
         }
         let mut key = DefaultHasher::new();
         path.canonicalize().as_deref().unwrap_or(path).hash(&mut key);
+        if let Some((_, Some(api))) = cmd.get_envs().find(|(name, _)| *name == "EFFECTCRAFT_HW_PROVIDER") {
+            api.hash(&mut key);
+        }
         let block_id = format!("{BLOCK_ID}-{:016x}", key.finish());
         Self::launch(cmd, opts, Some(start_by), stop, block_id)
     }
@@ -438,7 +445,7 @@ impl<'a> VideoHelper<'a> {
         verify: impl FnOnce(&[u8], &[Vec<u8>; 3]) -> bool,
     ) -> Result<Opened, VideoError> {
         let mut opened = self.open_with_limits(p, 2, max_exchange_bytes, None, Some(qp))?;
-        let probe = opened.bridge.take().and_then(|receipt| {
+        let probe = opened.bridge.as_ref().and_then(|receipt| {
             let device = self.devices.iter().find(|device| device.id == p.device)?;
             let depth = if p.profile == "main10" { 10 } else { 8 };
             receipt.cqp_probe(&device.api, &p.profile, depth, qp)
@@ -448,6 +455,11 @@ impl<'a> VideoHelper<'a> {
             // count a policy refusal as a helper crash.
             self.stop(false);
             return Err(VideoError::Job { code: ErrorCode::Unsupported, message: "unverified HEVC fixed-QP session".into() });
+        }
+        // Release the encoded samples after validation. The receipt must
+        // survive so the host can distinguish a bridge from driver readback.
+        if let Some(receipt) = &mut opened.bridge {
+            receipt.cqp_probe = None;
         }
         Ok(opened)
     }
@@ -806,7 +818,11 @@ impl<'a> VideoHelper<'a> {
                     if matches!(&verdict, Verdict::Opened { .. }) && self.vt.is_none() {
                         // Opening is serialized. Only an accepted, matching job reaches here.
                         // Legacy v1 opens have no rate extension and may serve plain bitrate jobs.
-                        self.bridge = serde_json::from_str(&receipt).ok();
+                        self.bridge = match serde_json::from_str(&receipt) {
+                            Ok(bridge) => Some(bridge),
+                            Err(_) if probe::claims_bridge(&receipt) => return Err(self.broke("incomplete or invalid encoder probe receipt".into())),
+                            Err(_) => None,
+                        };
                     }
                     if let Some(trial) = &mut self.vt
                         && let Err(why) = trial.observe(&verdict, &receipt)

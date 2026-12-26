@@ -129,10 +129,13 @@ impl StandIn {
             surface_formats: vec![],
         };
         let encode = vec![caps("h264", "high"), caps("hevc", "main")];
+        let bridge = self.scenario.starts_with("bridge_").then(|| std::env::var("EFFECTCRAFT_HW_PROVIDER").expect("per-child API"));
         let device = Device {
-            id: "cpu".into(),
+            id: bridge.clone().unwrap_or_else(|| "cpu".into()),
             name: "the built-in software encoder".into(),
-            api: std::env::var(MOCK_API).unwrap_or_else(|_| if self.is("unconfirmed_vt") { "VideoToolbox" } else { "stand-in, not hardware" }.into()),
+            api: bridge.unwrap_or_else(|| {
+                std::env::var(MOCK_API).unwrap_or_else(|_| if self.is("unconfirmed_vt") { "VideoToolbox" } else { "stand-in, not hardware" }.into())
+            }),
             driver: "tests".into(),
             encode,
             decode: vec![],
@@ -186,14 +189,36 @@ impl StandIn {
             config[1] ^= 1;
         }
         self.encoder = Some(encoder);
-        say(&VideoReply::EncodeOpened {
+        let reply = VideoReply::EncodeOpened {
             job: open.job,
             codec_config: base64(&config),
             delay,
             reorder: Some(reorder),
-            hardware: std::env::var_os(MOCK_API).is_some() && !self.is("unconfirmed"),
+            hardware: std::env::var_os(MOCK_API).is_some() && !self.is("unconfirmed") && !self.is("bridge_software"),
             vt_quality_permille: None,
-        });
+        };
+        if self.scenario.starts_with("bridge_") && !self.is("bridge_bare") {
+            let mut value = serde_json::to_value(reply).expect("open reply");
+            let checked = 3 + reorder;
+            let average = open.bitrate_kbps;
+            let metadata = serde_json::json!({
+                "provider":open.device, "profile":open.profile, "bit_depth":open.bit_depth, "probe_frames":checked + delay,
+                "requested_rate":{"mode":"vbr","average_kbps":average,"peak_kbps":2*average,"buffer_kbits":2*average,"driver_readback":false},
+                "live_probe":{"kind":"forced_idr","codec":open.codec,"width":open.width,"height":open.height,
+                    "rate":open.rate,"keyint":open.keyint,"checked_packets":checked}
+            });
+            value.as_object_mut().unwrap().extend(metadata.as_object().unwrap().clone());
+            if self.is("bridge_stale") {
+                value["live_probe"]["rate"] = serde_json::json!([30, 1]);
+            }
+            if self.is("bridge_partial") {
+                value.as_object_mut().unwrap().remove("requested_rate");
+            }
+            println!("{MAGIC}{value}");
+            std::io::stdout().flush().expect("open reply");
+        } else {
+            say(&reply);
+        }
         self.open = Some(open);
     }
 
@@ -584,6 +609,49 @@ fn only_a_matching_confirmed_session_with_valid_headers_wins() {
                 "{receipt}"
             );
             assert!(std::fs::read(&path).expect("movie") == want, "changed the request for {format:?}");
+        }
+    });
+}
+
+fn bridge(provider: VideoProvider, scenario: &'static str) -> VideoAdapter {
+    VideoAdapter::probe(provider, move || {
+        let mut cmd = Command::new(std::env::current_exe().expect("this binary"));
+        cmd.args(["--exact", "hardware_video::stand_in", "--nocapture"]).env(SCENARIO, scenario).env(MOCK_API, "stand-in");
+        // Model an inherited selection which must not override the next attempt.
+        cmd.env("EFFECTCRAFT_HW_PROVIDER", "wrong");
+        cmd
+    })
+}
+
+#[test]
+fn live_probe_rejects_false_evidence_and_never_certifies_software_packets_as_hardware() {
+    alone("live_probe_rejects_false_evidence_and_never_certifies_software_packets_as_hardware", None, || {
+        for success in [false, true] {
+            effectcraft_helper_host::blocklist::clear();
+            let (dir, path) = earlier();
+            let om = module(OutputFormat::Hevc);
+            let want = software(&om, dir.path());
+            let mut candidates = vec![
+                bridge(VideoProvider::Nvenc, "bridge_bare"),
+                bridge(VideoProvider::Qsv, "bridge_stale"),
+                bridge(VideoProvider::Amf, "bridge_software"),
+                bridge(VideoProvider::Vaapi, "bridge_partial"),
+            ];
+            if success {
+                candidates.push(bridge(VideoProvider::Vaapi, "bridge_ok"));
+            }
+            let encoder = VideoHelperEncoder::from_adapters(candidates).expect("probe candidates");
+            let result = export(&HardwareExporter::new(encoder), &om, &path, None, &mut |_| true).expect("movie");
+            let receipt = result.timing.expect("timing").encoder;
+            assert!(!receipt.contains("hardware encoder:"), "{receipt}");
+            assert!(receipt.contains("NVENC missing or inconsistent live probe") && receipt.contains("QSV missing or inconsistent live probe"), "{receipt}");
+            assert!(receipt.contains("AMF did not confirm") && receipt.contains("VAAPI blocked"), "{receipt}");
+            if success {
+                assert!(receipt.contains("hardware execution unverified") && receipt.contains("VAAPI (helper reported forced IDR"), "{receipt}");
+            } else {
+                assert!(receipt.contains("software encoder (hardware encoding was not used"), "{receipt}");
+            }
+            assert!(std::fs::read(&path).expect("movie") == want);
         }
     });
 }
