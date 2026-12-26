@@ -8,6 +8,8 @@ use std::os::unix::fs::FileExt;
 
 use super::{Input, Open, Region, Result, Surface, invalid};
 
+const HOLD_BLOCK: usize = 64 << 10;
+
 pub(super) struct Picture {
     pub bytes: Vec<u8>,
     chroma: Vec<u8>,
@@ -46,37 +48,60 @@ impl Picture {
     // The original writer allocation stays immutable. Repeats validate
     // their ordinal and slot without a copy. A fresh submission must pack
     // to exactly those same bytes before it can authorize another packet.
-    pub fn verify_hold(&mut self, scratch: &mut Option<Self>, file: &File, plan: &Open, index: usize, input: Input<'_>) -> Result<Region> {
-        if matches!(input, Input::Repeat { .. }) {
-            return self.read(file, plan, index, input);
-        }
-        if let Input::Surface(layout) = input {
-            let slot = plan.slots.get(index).ok_or_else(|| invalid("unknown slot"))?;
-            if layout != Surface::for_depth(plan.bit_depth) || slot.input.len != self.bytes.len() as u64 {
-                return Err(invalid("held surface does not match the open format"));
+    pub fn verify_hold(&mut self, scratch: &mut Option<Vec<u8>>, file: &File, plan: &Open, index: usize, input: Input<'_>) -> Result<Region> {
+        let planes = match input {
+            Input::Repeat { .. } => return self.read(file, plan, index, input),
+            Input::Planar(planes) => planes,
+            Input::Surface(layout) => {
+                let slot = plan.slots.get(index).ok_or_else(|| invalid("unknown slot"))?;
+                if layout != Surface::for_depth(plan.bit_depth) || slot.input.len != self.bytes.len() as u64 {
+                    return Err(invalid("held surface does not match the open format"));
+                }
+                // The original was fully validated, including P010 padding.
+                // Compare all bytes in place without allocating a second surface.
+                let mut offset = slot.input.offset;
+                self.chroma.resize(self.bytes.len().min(HOLD_BLOCK), 0);
+                for expected in self.bytes.chunks(HOLD_BLOCK) {
+                    let block = &mut self.chroma[..expected.len()];
+                    file.read_exact_at(block, offset)?;
+                    if block != expected {
+                        return Err(invalid("held movie picture changed"));
+                    }
+                    offset += expected.len() as u64;
+                }
+                self.retained = true;
+                return Ok(slot.out);
             }
-            // The original was fully validated, including P010 padding.
-            // Compare all bytes in place without allocating a second surface.
-            let mut offset = slot.input.offset;
-            self.chroma.resize(self.bytes.len().min(64 << 10), 0);
-            for expected in self.bytes.chunks(64 << 10) {
-                let block = &mut self.chroma[..expected.len()];
-                file.read_exact_at(block, offset)?;
-                if block != expected {
+        };
+        let slot = plan.slot(index, planes)?;
+        let (y, uv) = self.bytes.split_at(self.bytes.len() * 2 / 3);
+        let block = scratch.get_or_insert_with(|| vec![0; y.len().min(HOLD_BLOCK)]);
+        // Each chunk spans a whole number of Y samples or UV pairs.
+        // Compare the original planar words to decoded P010 values. Shifting
+        // unvalidated input left could discard illegal bits above bit nine.
+        for (plane, packed, lanes, component) in [(&planes[0], y, 1, 0), (&planes[1], uv, 2, 0), (&planes[2], uv, 2, 1)] {
+            let mut offset = plane.offset;
+            for part in packed.chunks(block.len() * lanes) {
+                let raw = &mut block[..part.len() / lanes];
+                file.read_exact_at(raw, offset)?;
+                let same = if plan.bit_depth == 10 {
+                    let at = component * 2;
+                    raw.chunks_exact(2).zip(part.chunks_exact(2 * lanes)).all(|(src, dst)| {
+                        u16::from_le_bytes([src[0], src[1]]) == u16::from_le_bytes([dst[at], dst[at + 1]]) >> 6
+                    })
+                } else if lanes == 1 {
+                    raw == part
+                } else {
+                    raw.iter().eq(part.iter().skip(component).step_by(lanes))
+                };
+                if !same {
                     return Err(invalid("held movie picture changed"));
                 }
-                offset += expected.len() as u64;
+                offset += raw.len() as u64;
             }
-            self.retained = true;
-            return Ok(slot.out);
         }
-        let next = scratch.get_or_insert_with(|| Self::black(plan));
-        let out = next.read(file, plan, index, input)?;
-        if next.bytes != self.bytes {
-            return Err(invalid("held movie picture changed"));
-        }
-        self.retained = next.retained;
-        Ok(out)
+        self.retained = false;
+        Ok(slot.out)
     }
 
     pub fn read(&mut self, file: &File, plan: &Open, index: usize, input: Input<'_>) -> Result<Region> {
@@ -240,6 +265,17 @@ mod tests {
                 }
                 picture.verify_hold(&mut scratch, &file, &plan, 0, Input::Planar(&planes))?;
                 assert!(picture.verify_hold(&mut scratch, &file, &plan, 0, repeat()).is_err());
+                for offset in [0, y, y + y / 4, len - 1] {
+                    let byte = planar[offset as usize];
+                    file.write_all_at(&[byte ^ 1], offset)?;
+                    assert!(picture.verify_hold(&mut scratch, &file, &plan, 0, Input::Planar(&planes)).is_err());
+                    file.write_all_at(&[byte], offset)?;
+                }
+                if ten {
+                    file.write_all_at(&[planar[1] | 4], 1)?;
+                    assert!(picture.verify_hold(&mut scratch, &file, &plan, 0, Input::Planar(&planes)).is_err());
+                    file.write_all_at(&[planar[1]], 1)?;
+                }
                 picture.verify_hold(&mut scratch, &file, &plan, slot, Input::Surface(layout))?;
                 // Flip the least significant *sample* bit of the last
                 // chroma value. Valid P010 padding must not hide the change.
@@ -309,6 +345,47 @@ mod tests {
         }
         file.set_len(len - 1)?;
         assert!(picture.verify_hold(&mut scratch, &file, &plan, 0, surface()).is_err());
+        drop(file);
+        std::fs::remove_file(path)
+    }
+
+    #[test]
+    fn planar_hold_checks_partial_blocks_in_both_chroma_planes() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("hwencode-planar-held-{}", std::process::id()));
+        let file = File::create_new(&path)?;
+        let y = 672u64 * 360 * 2;
+        let len = y * 3 / 2;
+        let plan: Open = serde_json::from_value(json!({
+            "job":1,"device":"nvenc","codec":"hevc","profile":"main10","bit_depth":10,
+            "width":672,"height":360,"rate":[30,1],"bitrate_kbps":1000,"keyint":30,
+            "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},
+            "slots":[{"in":{"offset":0,"len":len},"out":{"offset":len,"len":4096}}]
+        }))
+        .unwrap();
+        file.set_len(len + 4096)?;
+        plan.validate("nvenc", file.metadata()?.len())?;
+        let planes = [
+            Plane { offset: 0, stride: 1344, size: [672, 360], len: y },
+            Plane { offset: y, stride: 672, size: [336, 180], len: y / 4 },
+            Plane { offset: y + y / 4, stride: 672, size: [336, 180], len: y / 4 },
+        ];
+        let planar = || Input::Planar(&planes);
+        let mut picture = Picture::black(&plan);
+        for plane in &planes {
+            file.write_all_at(&[255, 3], plane.offset + plane.len - 2)?;
+        }
+        picture.read(&file, &plan, 0, planar())?;
+        let mut scratch = None;
+        picture.verify_hold(&mut scratch, &file, &plan, 0, planar())?;
+        assert!(scratch.as_ref().unwrap().len() < y as usize / 4);
+        for plane in &planes {
+            let last = plane.offset + plane.len - 2;
+            file.write_all_at(&[254], last)?;
+            assert!(picture.verify_hold(&mut scratch, &file, &plan, 0, planar()).is_err());
+            file.write_all_at(&[255], last)?;
+        }
+        file.set_len(len - 1)?;
+        assert!(picture.verify_hold(&mut scratch, &file, &plan, 0, planar()).is_err());
         drop(file);
         std::fs::remove_file(path)
     }

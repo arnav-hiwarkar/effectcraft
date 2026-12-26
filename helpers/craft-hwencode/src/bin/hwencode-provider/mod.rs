@@ -310,7 +310,7 @@ struct Job {
     headers: Headers,
     picture: Picture,
     tail: Option<tail::Tail>,
-    scratch: Option<Picture>,
+    scratch: Option<Vec<u8>>,
     cqp_probe: Vec<String>,
     cq_evidence: Option<nvenc_cq::Evidence>,
     b1_probe: Vec<(i64, i64, String)>,
