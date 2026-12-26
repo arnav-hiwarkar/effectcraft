@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, hash_map::Entry};
 
+use craft_video::prores::header::row_slice_widths;
 use craft_video::prores::{AlphaType, ChromaFormat, Encoder, Frame, FrameHeader, Interlace, PictureHeader};
 
 use super::{Pixels, ProRes, rgba_to_yuv_10};
@@ -11,6 +12,11 @@ use super::{Pixels, ProRes, rgba_to_yuv_10};
 const WIDTH: usize = 128;
 const HEIGHT: usize = 16;
 const ROW_BYTES: usize = WIDTH * 4;
+
+#[cfg(test)]
+std::thread_local! {
+    static ACCEPTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 struct Column<R> {
     // Borrow one strip of source rows per representative slice.
@@ -20,9 +26,9 @@ struct Column<R> {
 }
 
 fn plan<R: Eq + std::hash::Hash>(w: usize, h: usize, read: impl Fn(usize, usize) -> R) -> Option<Column<R>> {
-    // No horizontal padding or shorter terminal slices. Every slice starts
-    // on both a conversion block and a chroma-pair boundary.
-    if w == 0 || h == 0 || !w.is_multiple_of(WIDTH) {
+    // The separately encoded right strip must be small relative to the
+    // shared columns, and at most as tall as the representative column.
+    if w == 0 || h == 0 || (!w.is_multiple_of(WIDTH) && (w < 4 * WIDTH || h > 512 * HEIGHT)) {
         return None;
     }
     let columns = w / WIDTH;
@@ -90,17 +96,20 @@ fn planar(parent: &ProRes, input: &Frame) -> Option<(Frame, Vec<usize>)> {
     let (w, h) = (input.width as usize, input.height as usize);
     let pixels = w.checked_mul(h)?;
     let dx = if input.chroma == ChromaFormat::Yuv444 { 1 } else { 2 };
+    let cw = w.div_ceil(dx);
+    let chroma_len = cw.checked_mul(h)?;
     let depth = if dx == 1 { 12 } else { 10 };
     if (input.width, input.height) != (parent.w, parent.h) || input.chroma != parent.chroma() || input.interlace != Interlace::Progressive
         || input.bit_depth != depth
-        || input.y.len() != pixels || input.cb.len() != pixels / dx || input.cr.len() != pixels / dx
+        || input.y.len() != pixels || input.cb.len() != chroma_len || input.cr.len() != chroma_len
         || input.alpha.as_ref().map(Vec::len) != parent.alpha.then_some(pixels)
     {
         return None;
     }
     let Column { rows, order } = plan(w, h, |x, y| {
         let i = y * w + x;
-        let c = i / dx..(i + WIDTH) / dx;
+        let start = y * cw + x / dx;
+        let c = start..start + WIDTH / dx;
         [&input.y[i..i + WIDTH], &input.cb[c.clone()], &input.cr[c], input.alpha.as_ref().map_or(&[][..], |a| &a[i..i + WIDTH])]
     })?;
     let mut f = Frame::new(WIDTH as u32, rows.len() as u32, input.chroma, input.bit_depth, parent.alpha).ok()?;
@@ -118,6 +127,42 @@ fn planar(parent: &ProRes, input: &Frame) -> Option<(Frame, Vec<usize>)> {
         }
     }
     Some((f, order))
+}
+
+// The split is on both a conversion block and a chroma pair. Keep the
+// native visible width so the encoder itself pads the right and bottom.
+// Called only after column/planar has checked every source length.
+fn right_strip(parent: &ProRes, pixels: &Pixels, width: usize) -> Option<Frame> {
+    let (w, h) = (parent.w as usize, parent.h as usize);
+    let chroma = parent.chroma();
+    match pixels {
+        Pixels::Rgba(rgba) => {
+            let mut strip = Vec::with_capacity(width * h * 4);
+            for row in rgba.chunks_exact(w * 4) {
+                strip.extend_from_slice(&row[(w - width) * 4..]);
+            }
+            let mut f = Frame::new(width as u32, parent.h, chroma, 10, parent.alpha).ok()?;
+            rgba_to_yuv_10(&strip, (width, h), chroma == ChromaFormat::Yuv444, &mut f.y, &mut f.cb, &mut f.cr, f.alpha.as_deref_mut());
+            Some(f)
+        }
+        Pixels::ProRes(Ok(input)) => {
+            let mut f = Frame::new(width as u32, parent.h, chroma, input.bit_depth, parent.alpha).ok()?;
+            let copy = |src: &[u16], dst: &mut [u16]| {
+                let (stride, n) = (src.len() / h, dst.len() / h);
+                for (row, out) in src.chunks_exact(stride).zip(dst.chunks_exact_mut(n)) {
+                    out.copy_from_slice(&row[stride - n..]);
+                }
+            };
+            copy(&input.y, &mut f.y);
+            copy(&input.cb, &mut f.cb);
+            copy(&input.cr, &mut f.cr);
+            if let Some(a) = &mut f.alpha {
+                copy(input.alpha.as_ref()?, a);
+            }
+            Some(f)
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn encode(parent: &ProRes, pixels: &Pixels) -> Option<Vec<u8>> {
@@ -143,9 +188,22 @@ pub(super) fn encode(parent: &ProRes, pixels: &Pixels) -> Option<Vec<u8>> {
     // Give each eight-macroblock slice room for the full 16-bit length. This is
     // only the probe budget. The original encoder's target governs delivery.
     cfg.bits_per_mb = Some(1 << 16);
-    let encoded = Encoder::with_config(cfg).encode(&f).ok()?;
-    let result = expand(&encoded, &order, width, height, parent.enc.target_frame_bytes())?;
-    log::debug!(target: "effectcraft_export", "ProRes encoded {} of {} slices at q=1", f.height as usize / HEIGHT, order.len());
+    let encoded = Encoder::with_config(cfg.clone()).encode(&f).ok()?;
+    let unique = f.height as usize / HEIGHT;
+    drop(f);
+    let remainder = usize::from(width) % WIDTH;
+    let edge = if remainder == 0 {
+        None
+    } else {
+        let strip = right_strip(parent, pixels, remainder)?;
+        cfg.width = strip.width;
+        cfg.height = strip.height;
+        Some(Encoder::with_config(cfg).encode(&strip).ok()?)
+    };
+    let result = expand(&encoded, edge.as_deref(), &order, width, height, parent.enc.target_frame_bytes())?;
+    #[cfg(test)]
+    ACCEPTED.set(ACCEPTED.get() + 1);
+    log::debug!(target: "effectcraft_export", "ProRes encoded {unique} of {} full slices at q=1, right strip {remainder}px", order.len());
     Some(result)
 }
 
@@ -174,18 +232,18 @@ fn charged_bytes(slice: &[u8], alpha: AlphaType) -> Option<usize> {
     }
 }
 
-// The pinned native encoder tries q=1 first. At this minimum there is
-// no finer redistribution. The column's complete slices including alpha
-// already satisfy the same 16-bit length limit. Changing native rate
-// control requires rechecking this proof and the packet equivalence tests.
-fn expand(encoded: &[u8], order: &[usize], width: u16, height: u16, target: usize) -> Option<Vec<u8>> {
-    let (mut header, offset, end) = FrameHeader::parse(encoded).ok()?;
+struct Picture<'a> {
+    header: FrameHeader,
+    picture: PictureHeader,
+    offset: usize,
+    slices: Vec<(&'a [u8], usize)>,
+}
+
+fn parse_picture(encoded: &[u8]) -> Option<Picture<'_>> {
+    let (header, offset, end) = FrameHeader::parse(encoded).ok()?;
     let picture = encoded.get(offset..end)?;
-    let mut ph = PictureHeader::parse(picture).ok()?;
-    if end != encoded.len() || header.header_size != 20 || header.width as usize != WIDTH || header.height as usize != ph.num_slices * HEIGHT
-        || ph.header_size != 8 || ph.log2_slice_mbs != 3 || ph.picture_size != picture.len()
-        || order.len() != usize::from(width) / WIDTH * usize::from(height).div_ceil(HEIGHT)
-    {
+    let ph = PictureHeader::parse(picture).ok()?;
+    if end != encoded.len() || header.header_size != 20 || ph.header_size != 8 || ph.log2_slice_mbs != 3 || ph.picture_size != picture.len() {
         return None;
     }
     let (lengths, mut payload) = picture.get(ph.header_size..)?.split_at_checked(2 * ph.num_slices)?;
@@ -195,22 +253,54 @@ fn expand(encoded: &[u8], order: &[usize], width: u16, height: u16, target: usiz
         slices.push((slice, charged_bytes(slice, header.alpha)?));
         payload = rest;
     }
-    if !payload.is_empty() {
+    payload.is_empty().then_some(Picture { header, picture: ph, offset, slices })
+}
+
+// The pinned native encoder tries q=1 first. At this minimum there is
+// no finer redistribution. Both encodes already satisfy the same 16-bit
+// slice length limit including alpha. Recheck when rate control changes.
+fn expand(encoded: &[u8], edge: Option<&[u8]>, order: &[usize], width: u16, height: u16, target: usize) -> Option<Vec<u8>> {
+    let Picture { mut header, picture: mut ph, offset, slices } = parse_picture(encoded)?;
+    let columns = usize::from(width) / WIDTH;
+    let rows = usize::from(height).div_ceil(HEIGHT);
+    if columns == 0 || rows == 0 || header.width as usize != WIDTH || header.height as usize != ph.num_slices * HEIGHT || order.len() != columns * rows {
         return None;
     }
-    let mut total = offset + ph.header_size + 2 * order.len();
+    let remainder = usize::from(width) % WIDTH;
+    let trailing = row_slice_widths(remainder.div_ceil(16), ph.log2_slice_mbs).len();
+    let count = (columns + trailing).checked_mul(rows)?;
+    u16::try_from(count).ok()?;
+    let right = match (edge, remainder) {
+        (None, 0) => Vec::new(),
+        (Some(bytes), n) if n > 0 => {
+            let strip = parse_picture(bytes)?;
+            header.width = n as u16;
+            header.height = height;
+            if strip.header != header || strip.slices.len() != rows * trailing {
+                return None;
+            }
+            strip.slices
+        }
+        _ => return None,
+    };
+    let mut total = offset + ph.header_size + 2 * count;
     let mut charged = total;
-    for &slot in order {
-        let &(slice, cost) = slices.get(slot)?;
-        total = total.checked_add(slice.len())?;
-        charged = charged.checked_add(cost)?;
-        if charged > target {
-            return None;
+    let mut output = Vec::with_capacity(count);
+    for (row, slots) in order.chunks_exact(columns).enumerate() {
+        let tail = &right[row * trailing..(row + 1) * trailing];
+        for item in slots.iter().map(|&slot| slices.get(slot)).chain(tail.iter().map(Some)) {
+            let &(slice, cost) = item?;
+            total = total.checked_add(slice.len())?;
+            charged = charged.checked_add(cost)?;
+            if charged > target {
+                return None;
+            }
+            output.push(slice);
         }
     }
     header.width = width;
     header.height = height;
-    ph.num_slices = order.len();
+    ph.num_slices = count;
     ph.picture_size = total - offset;
     let frame_size = u32::try_from(total).ok()?;
     let mut out = Vec::with_capacity(total);
@@ -218,11 +308,11 @@ fn expand(encoded: &[u8], order: &[usize], width: u16, height: u16, target: usiz
     out.extend_from_slice(&encoded[4..8]);
     out.extend_from_slice(&header.write());
     ph.write(&mut out);
-    for &slot in order {
-        out.extend_from_slice(&(slices[slot].0.len() as u16).to_be_bytes());
+    for slice in &output {
+        out.extend_from_slice(&(slice.len() as u16).to_be_bytes());
     }
-    for &slot in order {
-        out.extend_from_slice(slices[slot].0);
+    for slice in output {
+        out.extend_from_slice(slice);
     }
     (out.len() == total).then_some(out)
 }
@@ -235,6 +325,53 @@ mod tests {
     fn encoder(profile: ProResProfile, w: u32, h: u32) -> ProRes {
         let channels = if profile.is_4444() { Channels::Rgba } else { Channels::Rgb };
         ProRes::new(w, h, profile, channels, ColorInfo::Nclc { primaries: 9, transfer: 16, matrix: 9 })
+    }
+
+    #[test]
+    fn movie_submissions_share_full_columns_and_preserve_the_native_right_edge() {
+        use std::sync::Arc;
+        use crate::encode::priors;
+
+        for (w, profile) in [(1080, ProResProfile::Hq), (625, ProResProfile::P4444), (513, ProResProfile::Standard), (601, ProResProfile::P4444Xq)] {
+            let h = 125;
+            let mut rgba = [82, 11, 129, 255u8].repeat(w * h);
+            for y in 0..h {
+                let at = (y * w + w - 1) * 4;
+                rgba[at] = (y / HEIGHT * 9) as u8;
+                rgba[at + 3] = (y * 43) as u8;
+            }
+            let pixels = Arc::new(Pixels::Rgba(rgba));
+            let mut enc = encoder(profile, w as u32, h as u32);
+            let mut reference = encoder(profile, w as u32, h as u32);
+            reference.share_slices = false;
+            let native = reference.encode(&pixels, 0).unwrap().remove(0);
+            let before = ACCEPTED.get();
+            let a = priors::submit(None, &mut enc, &pixels, 0).unwrap();
+            let b = priors::submit_shared(None, &mut enc, &pixels, 1).unwrap();
+            let enabled = crate::switch::Exact::ProResSlices.on();
+            assert_eq!(ACCEPTED.get() - before, if enabled { 2 } else { 0 }, "{w} {profile:?}");
+            assert_eq!(a[0].data, native.data);
+            assert_eq!(b[0].data, native.data);
+        }
+    }
+
+    #[test]
+    fn odd_deep_chroma_and_final_alpha_survive_the_strip_split() {
+        for profile in [ProResProfile::Standard, ProResProfile::P4444] {
+            let mut enc = encoder(profile, 593, 127);
+            let depth = if enc.alpha { 12 } else { 10 };
+            let mut frame = Frame::new(enc.w, enc.h, enc.chroma(), depth, enc.alpha).unwrap();
+            let stride = frame.chroma_width() as usize;
+            frame.cb[3 * stride - 1] ^= 1;
+            frame.cr[5 * stride] ^= 1;
+            if let Some(a) = &mut frame.alpha {
+                *a.last_mut().unwrap() ^= 1;
+            }
+            let pixels = Pixels::ProRes(Ok(frame));
+            enc.share_slices = false;
+            let native = enc.encode(&pixels, 0).unwrap().remove(0);
+            assert_eq!(encode(&enc, &pixels).unwrap(), native.data);
+        }
     }
 
     #[test]
@@ -302,7 +439,7 @@ mod tests {
         let first = offset + ph.header_size + 2 * ph.num_slices;
         let mut broken = compact;
         broken[first + 6..first + 8].copy_from_slice(&u16::MAX.to_be_bytes());
-        assert!(expand(&broken, &[0; 32], WIDTH as u16, (32 * HEIGHT) as u16, usize::MAX).is_none());
+        assert!(expand(&broken, None, &[0; 32], WIDTH as u16, (32 * HEIGHT) as u16, usize::MAX).is_none());
     }
 
     #[test]
@@ -331,7 +468,7 @@ mod tests {
         let frame = Frame::new(enc.w, enc.h, enc.chroma(), 10, false).unwrap();
         let mut packet = enc.enc.encode(&frame).unwrap();
         let order = [0; 32];
-        let deliver = |bytes: &[u8], target| expand(bytes, &order, WIDTH as u16, (HEIGHT * order.len()) as u16, target);
+        let deliver = |bytes: &[u8], target| expand(bytes, None, &order, WIDTH as u16, (HEIGHT * order.len()) as u16, target);
         let size = deliver(&packet, usize::MAX).unwrap().len();
         assert!(deliver(&packet, size).is_some());
         assert!(deliver(&packet, size - 1).is_none());
