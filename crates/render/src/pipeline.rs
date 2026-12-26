@@ -2433,7 +2433,7 @@ impl<'a> Renderer<'a> {
     ) -> Option<(Arc<Buf>, Option<u64>, Arc<ReadFiles>)> {
         let key = self.cache.and_then(|_| cache::layer_key(ctx, layer, self.raster_scale(ctx, layer), self.opts.draft, self.mb_on(ctx, layer)));
         let key = self.content_key(ctx, layer, self.clipped_key(ctx, layer, key));
-        let nested = if key.is_none() { self.nested_content_key(ctx, layer) } else { None };
+        let nested = if key.is_none() { self.nested_draw_key(ctx, layer, false) } else { None };
         let key = key.or(nested);
         if nested.is_some() {
             self.note_unkeyed();

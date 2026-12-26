@@ -659,3 +659,60 @@ fn echo_keeps_a_small_crop_on_demand_when_the_canvas_exceeds_the_entry_limit() {
     cache.forget_job();
     assert!(!cache.holds(key(Tick::ZERO)));
 }
+
+#[test]
+fn alternating_precomp_reuses_the_blur_but_tracks_placement_and_radius() {
+    use std::sync::Arc;
+
+    use effectcraft_project::FrameBlend;
+
+    let at = |i| FrameRate::FPS_30.tick_of(i);
+    for mode in [FrameBlend::Off, FrameBlend::FrameMix, FrameBlend::PixelMotion] {
+        let (mut p, cid, comp) = setup();
+        let mut inner = comp.clone();
+        let mut dot = solid(&mut p, &inner, [0.8, 0.3, 0.1], 9, 7);
+        dot.props.prop_mut("transform/position").unwrap().keys =
+            vec![Keyframe::new(at(0), Value::Vec3([20.0, 22.0, 0.0])), Keyframe::new(at(4), Value::Vec3([160.0, 74.0, 0.0]))];
+        inner.layers.push(dot);
+        let item = p.add_item("Loop", Label::Red, None, ItemKind::Comp(inner.into()));
+        let mut pre = build::layer(&mut p, &comp, "Pre", LayerSource::Comp { item }, (200, 100), None);
+        pre.switches.frame_blend = mode;
+        let mut remap = Ids(&mut p.next_id).prop("timeRemap", "Time Remap", Value::Scalar(0.0));
+        remap.keys = (0..6).map(|k| Keyframe::new(at(k), Value::Scalar((if k % 2 == 0 { 0.25 } else { 3.25 }) / 30.0))).collect();
+        pre.props.children.push(remap.into());
+        pre.props.prop_mut("transform/position").unwrap().keys =
+            vec![Keyframe::new(at(0), Value::Vec3([100.0, 50.0, 0.0])), Keyframe::new(at(4), Value::Vec3([116.0, 50.0, 0.0]))];
+        add_effect_200(&mut p, &mut pre, "ec.blur.gaussian", &[]);
+        pre.props.prop_mut("effects/#1/blurriness").unwrap().keys =
+            vec![Keyframe::new(at(0), Value::Scalar(3.0)), Keyframe::new(at(3), Value::Scalar(3.0)), Keyframe::new(at(4), Value::Scalar(9.0))];
+        let outer = p.comp_mut(cid).unwrap();
+        outer.enable_frame_blending = true;
+        outer.layers.push(pre);
+
+        let cache = crate::LayerCache::default();
+        let mut job = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        job.cache = Some(&cache);
+        job.job = Some(5);
+        let plain = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        let content = |k| {
+            let ctx = job.ctx(cid, p.comp(cid).unwrap(), at(k));
+            job.content_buf(&ctx, &ctx.comp.layers[0]).unwrap()
+        };
+        let times = [at(0), at(1), at(2), at(3)];
+        let shared = job.shared_nested(cid, &times);
+        assert!(!shared.is_empty(), "the batch missed the alternating remap");
+        for entry in shared {
+            job.draw_nested(cid, entry);
+        }
+        let first = content(0);
+        assert!(Arc::ptr_eq(&first, &content(2)), "rebuilt the same {mode:?} blur");
+        assert!(!Arc::ptr_eq(&first, &content(1)), "different mapped time");
+        assert!(!Arc::ptr_eq(&first, &content(4)), "different blur at the same mapped time");
+        assert!(job.comp_frame(cid, at(0)) != job.comp_frame(cid, at(2)), "the outer transform must stay live");
+        for k in [4, 2, 1, 0, 3, 5] {
+            assert!(job.comp_frame(cid, at(k)) == plain.comp_frame(cid, at(k)), "changed {mode:?} picture at {k}");
+        }
+        cache.forget_job();
+        assert!(!Arc::ptr_eq(&first, &content(0)), "the retained blur survived job cleanup");
+    }
+}

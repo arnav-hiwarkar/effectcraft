@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use effectcraft_effects::Buf;
-use effectcraft_project::{FrameBlend, ItemId, Layer, LayerId, LayerSource, Quality};
+use effectcraft_project::{FrameBlend, GroupKind, ItemId, Layer, LayerId, LayerSource, Quality};
 use effectcraft_time::Tick;
 
 use super::held::may_read_time;
@@ -93,8 +93,8 @@ impl Renderer<'_> {
         self.picture_key(ctx, layer, PictureUse::Whole)
     }
 
-    // Only compact temporal inputs can retain a blended result. Other users
-    // (including direct placement) still require a single source picture.
+    // Only compact inputs and processed remaps can retain a blended result.
+    // Other users (including direct placement) require a single picture.
     fn picture_key(&self, ctx: &EvalCtx, layer: &Layer, usage: PictureUse) -> Option<u64> {
         let job = self.job?;
         if self.cache.is_none() || self.active_accel().is_some() || layer.props.get("timeRemap").is_some_and(|p| p.has_expression()) {
@@ -155,13 +155,55 @@ impl Renderer<'_> {
         if layer.switches.adjustment || may_read_time(layer) || history_unkeyable(layer, None) || !matches!(layer.source, LayerSource::Comp { .. }) {
             return None;
         }
-        let key_at = |ctx: &EvalCtx| {
-            let source = Sources::Nested(self.nested_picture(ctx, layer)?);
-            let key = key_any(ctx, layer, self.raster_scale(ctx, layer), self.opts.draft, self.mb_on(ctx, layer), source, EffectScope::All);
-            self.content_key(ctx, layer, self.clipped_key(ctx, layer, key))
-        };
+        let key_at = |ctx: &EvalCtx| self.processed_picture_key(ctx, layer, self.nested_picture(ctx, layer)?);
         let key = key_at(ctx)?;
         self.stays(ctx, layer, key, key_at).then_some(key)
+    }
+
+    fn processed_picture_key(&self, ctx: &EvalCtx, layer: &Layer, picture: u64) -> Option<u64> {
+        let source = Sources::Nested(picture);
+        let key = key_any(ctx, layer, self.raster_scale(ctx, layer), self.opts.draft, self.mb_on(ctx, layer), source, EffectScope::All);
+        self.content_key(ctx, layer, self.clipped_key(ctx, layer, key))
+    }
+
+    /// A short looping remap can revisit an expensive blur even when no
+    /// adjacent frames match. Damage prediction still uses nested_content_key:
+    /// a demand-only crop might be too large to keep after applying the blur.
+    pub(crate) fn nested_draw_key(&self, ctx: &EvalCtx, layer: &Layer, planning: bool) -> Option<u64> {
+        if let Some(key) = self.nested_content_key(ctx, layer) {
+            return Some(key);
+        }
+        self.job?;
+        if !matches!(layer.source, LayerSource::Comp { .. })
+            || !layer.switches.effects
+            || layer.switches.collapse
+            || !self.independent_2d(ctx, layer)
+            || layer.props.get("timeRemap")?.keys.len() > 256
+            || layer.props.any_prop(&mut |p| p.has_expression())
+        {
+            return None;
+        }
+        let mut effects = layer.effects()?.groups().filter(|g| g.enabled).peekable();
+        effects.peek()?;
+        if !effects.all(|g| matches!(&g.kind, GroupKind::Effect { effect } if matches!(effect.as_str(), "ec.blur.gaussian" | "ec.blur.fastbox")))
+            || !self.trims(ctx, layer)
+        {
+            return None;
+        }
+        // Only probe remap values, never render the neighbours or assume a
+        // rectangle from them. Source identity and effect values come from now.
+        let time = ctx.nested_time(layer);
+        let step = ctx.comp.frame_rate.frame_duration().0;
+        let returns = [1_i64, -1, 2, -2].into_iter().any(|delta| {
+            let Some(t) = step.checked_mul(delta).and_then(|dt| ctx.time.0.checked_add(dt)).map(Tick) else { return false };
+            layer.is_active_at(t) && ctx.at(t).nested_time(layer) == time
+        });
+        if step <= 0 || !returns {
+            return None;
+        }
+        let usage = if planning { PictureUse::PlanCompact } else { PictureUse::ReadCompact };
+        let picture = self.picture_key(ctx, layer, usage)?;
+        self.processed_picture_key(ctx, layer, derive(picture, time.0 as u64))
     }
 
     /// The precomp layers of `comp` that several of its frames at `times` show alike and that are
@@ -193,7 +235,7 @@ impl Renderer<'_> {
             let layers = candidates.iter().copied().filter(drawn);
             layers
                 .filter_map(|l| {
-                    let key = self.nested_content_key(&ctx, l).or_else(|| {
+                    let key = self.nested_draw_key(&ctx, l, true).or_else(|| {
                         if trim_before_masks(l) && self.compact_for(&ctx, l).is_some() {
                             self.picture_key(&ctx, l, PictureUse::PlanCompact)
                         } else {
@@ -218,7 +260,7 @@ impl Renderer<'_> {
             && let Some(l) = c.layer(layer)
         {
             let ctx = self.ctx(comp, c, t);
-            if self.nested_content_key(&ctx, l).is_some() {
+            if self.nested_draw_key(&ctx, l, true).is_some() {
                 self.content_buf(&ctx, l);
             } else if let LayerSource::Comp { item } = l.source {
                 let r = Renderer { compact: self.compact_for(&ctx, l), ..*self };
