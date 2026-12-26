@@ -21,12 +21,16 @@ on:
         description: Also compare exact and card holds off/on using the same head executable
         type: boolean
         default: false
+      compare_replay:
+        description: Also probe HEVC Main replay with returning, interrupted and unique motion
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: export-gate-${{ github.sha }}-${{ inputs.base_sha }}
+  group: export-gate-${{ github.sha }}-${{ inputs.base_sha }}-${{ inputs.compare_holds }}-${{ inputs.compare_replay }}
   cancel-in-progress: true
 
 env:
@@ -160,10 +164,19 @@ jobs:
           ln -s "$PWD/dist/head" "$BENCH/cli-base"
           ln -s "$PWD/dist/head" "$BENCH/cli-repeat"
           python3 -u bench/ci_gate.py --holds
+      - name: Compare nonadjacent closed HEVC groups on the same head
+        if: ${{ !cancelled() && inputs.compare_replay && hashFiles('report/gate.json') != '' }}
+        env:
+          BENCH: ${{ github.workspace }}/replay
+        run: |
+          mkdir "$BENCH"
+          ln -s "$PWD/dist/head" "$BENCH/cli-base"
+          ln -s "$PWD/dist/head" "$BENCH/cli-repeat"
+          python3 -u bench/replay_probe.py
       - name: Show per-scene results and worst regressions
         if: always()
         run: |
-          for summary in report/summary.md report/holds/summary.md; do
+          for summary in report/summary.md report/holds/summary.md report/replay/summary.md; do
             if [[ -f "$summary" ]]; then
               cat "$summary" >> "$GITHUB_STEP_SUMMARY"
               echo >> "$GITHUB_STEP_SUMMARY"
