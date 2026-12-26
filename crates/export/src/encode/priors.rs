@@ -2,11 +2,12 @@
 
 mod search;
 
-use effectcraft_project::render_queue::{Channels, FieldRender, OutputFormat, RenderSettings};
+use effectcraft_project::render_queue::{Channels, FieldRender, OutputFormat, RenderSettings, WebmVideoCodec};
 use effectcraft_project::{AutoOrient, Comp, FrameBlend, GroupKind, ItemKind, Layer, LayerSource, Property, Renderer, Value};
 pub(crate) use search::Region;
 
 use super::{Arc, Cx, Frame420, Packet, Pixels, PxRect, Result, VideoEncoder};
+use crate::content::{Class, Classes, Timeline};
 
 /// One source observation and a bounded set of optional search regions.
 /// The evidence for the spatial probe is independent of the timeline model.
@@ -210,6 +211,7 @@ impl<'a> Translation<'a> {
 
 pub(crate) struct Producer<'a> {
     size: (u32, u32),
+    pair_content: Option<Timeline>,
     translation: Option<Translation<'a>>,
     search_job: Option<&'a crate::Job<'a>>,
     saliency: Option<crate::cert::saliency::Plan<'a>>,
@@ -229,14 +231,46 @@ impl<'a> Producer<'a> {
         if search && search_job.is_none() {
             log::debug!(target: "effectcraft_export", "HEVC search priors declined=unsupported qp=unchanged");
         }
+        // Only VP9 alpha takes RGBA input through the two-row verifier.
+        let pairs = job.output.format == OutputFormat::WebM
+            && job.output.webm_codec == WebmVideoCodec::Vp9
+            && job.output.channels == Channels::Rgba
+            && size.1 >= 4
+            && size.1.is_multiple_of(2);
+        let translation = Translation::new(job, comp, size);
+        let report = log::log_enabled!(target: "effectcraft_export", log::Level::Debug);
+        let analyze = pairs || report || (search_job.is_some() && translation.is_none());
+        let content = if analyze { Timeline::compile(job.job) } else { None };
+        if report {
+            if let Some(timeline) = &content {
+                for segment in timeline.segments() {
+                    log::debug!(target: "effectcraft_export", "prior content start={} end={} classes={:?}",
+                        segment.frames.start, segment.frames.end, segment.classes);
+                }
+            } else {
+                log::debug!(target: "effectcraft_export", "prior content unavailable");
+            }
+        }
+        // Both analytic walkers validate the entire layer stack, including
+        // trimmed layers. Neither accepts footage or a noise generator. A
+        // single such segment saves retrying both walks on every picture.
+        // Missing evidence keeps the ordinary checks and the solid fast path.
+        let search_job = search_job.filter(|_| {
+            translation.is_some()
+                || content.as_ref().is_none_or(|timeline| {
+                    !timeline.segments().iter().any(|s| s.classes.contains(Class::Footage) || s.classes.contains(Class::Noise))
+                })
+        });
         let saliency = search_job.filter(|_| std::env::var("EFFECTCRAFT_SALIENCY_ROI").as_deref() == Ok("1")).and_then(crate::cert::saliency::Plan::new);
-        Some(Self { size, translation: Translation::new(job, comp, size), search_job, saliency })
+        let pair_content = content.filter(|_| pairs);
+        Some(Self { size, pair_content, translation, search_job, saliency })
     }
 
     pub(crate) fn for_frame(&self, pixels: &Pixels, index: u64) -> Option<Priors> {
         let (source, before) = self.translation.as_ref().and_then(|model| model.prior(index)).unzip();
+        let screen_pairs = self.pair_content.as_ref().and_then(|timeline| timeline.at(index)).map(Classes::screen_only);
         let repeated_rows = match pixels {
-            Pixels::Rgba(bytes) if probe(bytes, self.size) => Some(Confidence::Sampled),
+            Pixels::Rgba(bytes) if probe(bytes, self.size, screen_pairs) => Some(Confidence::Sampled),
             _ => None,
         };
         let mut search = search::plane(self, index, source.zip(before.flatten()));
@@ -299,9 +333,21 @@ fn stride(bytes: &[u8], (w, h): (u32, u32)) -> Option<usize> {
     (row != 0 && h > 1 && row.checked_mul(h as usize)? == bytes.len()).then_some(row)
 }
 
-fn probe(bytes: &[u8], size: (u32, u32)) -> bool {
+fn probe(bytes: &[u8], size: (u32, u32), screen_pairs: Option<bool>) -> bool {
     let Some(row) = stride(bytes, size) else { return false };
     let n = row.min(64);
+    if let Some(screen) = screen_pairs {
+        if size.1 < 4 || !size.1.is_multiple_of(2) {
+            return false;
+        }
+        // Screen graphics often have long blank margins. Try a central pair
+        // first. For texture, try the adjacent pair while the rows are hot.
+        // A and B may differ in ABAB. The consumer still compares every byte.
+        let other = if screen { size.1 as usize / 4 } else { 1 };
+        let offset = 2 * other * row;
+        let x = (row - n) / 2;
+        return [x, x + row].into_iter().all(|i| bytes[i..i + n] == bytes[offset + i..offset + i + n]);
+    }
     let first = &bytes[..n];
     first == &bytes[row..row + n] || first == &bytes[bytes.len() - row..][..n]
 }
@@ -316,4 +362,27 @@ pub(super) fn conversion_rows(bytes: &[u8], size: (u32, u32)) -> Option<std::ops
     let height = size.1 as usize;
     let bottom = rest.rev().take(height - start - 1).take_while(|r| *r == first).count();
     (start > 0 || bottom > 0).then_some(start..height - bottom)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::probe;
+
+    #[test]
+    fn vp9_candidates_can_alternate_and_screen_margins_do_not_hide_a_central_title() {
+        let size = (33, 8);
+        let row = size.0 as usize * 4;
+        let mut pair = vec![0; row * 2];
+        pair[row..].fill(255);
+        let mut bytes = pair.repeat(4);
+        assert!(!probe(&bytes, size, None));
+        assert!(probe(&bytes, size, Some(true)));
+        assert!(probe(&bytes, size, Some(false)));
+        bytes[4 * row + row / 2] = 1;
+        assert!(!probe(&bytes, size, Some(true)));
+        // The adjacent-pair probe can miss that change. Full verification
+        // remains mandatory in repeated_vp9_pair.
+        assert!(probe(&bytes, size, Some(false)));
+        assert!(!probe(&bytes[..bytes.len() - 1], size, Some(true)));
+    }
 }

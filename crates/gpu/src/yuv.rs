@@ -19,6 +19,7 @@ pub(crate) mod lease;
 mod surface;
 
 mod damage;
+mod master;
 mod movie8;
 mod traffic;
 use traffic::Path;
@@ -29,6 +30,7 @@ pub(crate) struct YuvPipe {
     composite: [std::sync::OnceLock<Option<surface::CompositePipe>>; 3],
     bgl: wgpu::BindGroupLayout,
     pipe: wgpu::ComputePipeline,
+    master: std::sync::OnceLock<Option<wgpu::ComputePipeline>>,
     movie8: std::sync::OnceLock<Option<wgpu::ComputePipeline>>,
     #[cfg(not(target_arch = "wasm32"))]
     surface: [[std::sync::OnceLock<Result<wgpu::ComputePipeline, String>>; 3]; 2],
@@ -84,6 +86,7 @@ impl YuvPipe {
                 surface: Default::default(),
                 #[cfg(not(target_arch = "wasm32"))]
                 composite: Default::default(),
+                master: Default::default(),
                 movie8: Default::default(),
                 pool: Arc::default(),
                 traffic: Mutex::default(),
@@ -415,11 +418,13 @@ impl Pending<'_> {
     }
 
     fn finish_with<T>(self, read: impl FnOnce(&[u8], &mut u64) -> Result<T, String>) -> Option<T> {
+        let waiting = web_time::Instant::now();
         let result = self.g.read_queued(self.map, |view| {
+            let wait = waiting.elapsed();
             let mut copied = 0;
             let start = web_time::Instant::now();
             let output = read(view, &mut copied);
-            self.pipe.copied(self.path, copied, start.elapsed());
+            self.pipe.copied(self.path, copied, start.elapsed(), wait);
             output
         });
         let planes = result.map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 readback: {err}")).ok()?;
@@ -1139,6 +1144,8 @@ mod accel_tests {
             drop(submit());
             let cancelled = g.context().packed_movie_traffic();
             assert!(cancelled.map_bytes > before.map_bytes);
+            assert!(cancelled.map_requests > before.map_requests);
+            assert_eq!(cancelled.acquired_views, before.acquired_views);
             assert_eq!(cancelled.host_reads, before.host_reads);
             assert_eq!(cancelled.planar.host_payload, before.planar.host_payload);
             assert_eq!(cancelled.planar.map_bytes - before.planar.map_bytes, cancelled.map_bytes - before.map_bytes);
