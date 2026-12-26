@@ -467,6 +467,42 @@ fn repeated_vp9_pair(rgba: &[u8], size: (u32, u32), index: u64, hints: &priors::
     Some(Planes { y: p.y.repeat(count), u: p.u.repeat(count), v: p.v.repeat(count) })
 }
 
+/// Consume only complete colour/coverage pairs on the original key grid.
+/// Never credit a batch truncated by a missing cached packet.
+fn cached_vp9(
+    tracks: &vp9::Tracks,
+    rate: FrameRate,
+    packets: &mut [effectcraft_render::disk_cache::EncodedPacket],
+    start: u64,
+    range: std::ops::Range<u64>,
+) -> Result<Vec<Frame>> {
+    let count = 1 + usize::from(tracks.alpha.is_some());
+    let invalid = || ExportError::Encode("incomplete or unsynchronised cached VP9 group".into());
+    let position = |k: u64| usize::try_from(k.checked_sub(start)?).ok()?.checked_mul(count);
+    let from = position(range.start).ok_or_else(invalid)?;
+    let to = position(range.end).ok_or_else(invalid)?;
+    let batch = packets.get_mut(from..to).ok_or_else(invalid)?;
+    range
+        .zip(batch.chunks_exact_mut(count))
+        .map(|(k, pair)| {
+            let key = k.is_multiple_of(u64::from(tracks.color.keyframe_interval));
+            if pair.iter().any(|packet| packet.key != key || packet.data.is_empty()) {
+                return Err(invalid());
+            }
+            let (color, rest) = pair.split_first_mut().ok_or_else(invalid)?;
+            Ok(Frame {
+                ms: frame_ms(rate, k),
+                track: 1,
+                key,
+                prev_ms: (k > 0).then(|| frame_ms(rate, k - 1)),
+                data: std::mem::take(&mut color.data),
+                alpha: rest.first_mut().map(|a| std::mem::take(&mut a.data)),
+                discard_ns: 0,
+            })
+        })
+        .collect()
+}
+
 pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) -> Result<Report> {
     let rate = job.settings.rate(comp);
     let alpha = job.output.channels == Channels::Rgba;
@@ -589,21 +625,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         let parallel = gops.parallel() || part.unit.is_some();
         let kept = part.unit.is_some();
         let encoded = if let Some(unit) = part.unit {
-            let per_frame = 1 + usize::from(alpha);
-            let packets = unit.packets.chunks_exact_mut(per_frame).skip((i - part.start) as usize);
-            let frames = (i..end).zip(packets).filter_map(|(k, ps)| {
-                let (color, rest) = ps.split_first_mut()?;
-                Some(Frame {
-                    ms: frame_ms(k),
-                    track: 1,
-                    key: color.key,
-                    prev_ms: (k > 0).then(|| frame_ms(k - 1)),
-                    data: std::mem::take(&mut color.data),
-                    alpha: rest.first_mut().map(|a| std::mem::take(&mut a.data)),
-                    discard_ns: 0,
-                })
-            });
-            let frames = frames.collect();
+            let frames = cached_vp9(&tracks, rate, &mut unit.packets, part.start, i..end)?;
             st.advance(end - i)?;
             frames
         } else if parallel {
@@ -918,6 +940,60 @@ mod tests {
                 assert!((movie.info.duration.unwrap() - expected_ms).abs() < 1e-9);
             }
         }
+    }
+
+    #[test]
+    fn cached_alpha_holds_survive_cluster_and_key_boundaries() {
+        use craft_video::vp9::{EncoderConfig, decode::Decoder};
+        use effectcraft_render::disk_cache::EncodedPacket;
+
+        let cfg = EncoderConfig { width: 16, height: 16, quality: 70, keyframe_interval: 4, ..Default::default() };
+        let tracks = vp9::Tracks::new(cfg, true, true, true);
+        let mut color = vp9::Lane::new(&tracks.color, false, true);
+        let mut alpha = vp9::Lane::new(tracks.alpha.as_ref().unwrap(), false, true);
+        let rate = FrameRate::FPS_29_97;
+        let matte = |k| if k < 3 { 255 } else { 37 };
+        let mut packets = Vec::new();
+        for k in 0..7 {
+            let c = [128; 64];
+            let rgb = color.encode(&[40 + k as u8; 256], &c, &c).unwrap();
+            let a = alpha.encode(&[matte(k); 256], &c, &c).unwrap();
+            tracks.validate(k, &rgb, Some(&a)).unwrap();
+            for frame in [rgb, a] {
+                packets.push(EncodedPacket { key: frame.key, data: frame.data, offset: 0, after: 0 });
+            }
+        }
+        assert!(cached_vp9(&tracks, rate, &mut packets[..13], 0, 0..7).is_err());
+        packets[9].key = false;
+        assert!(cached_vp9(&tracks, rate, &mut packets, 0, 4..7).is_err());
+        packets[9].key = true;
+        let audio = OpusTrack { enc: None, cursor: 0, end: 0, pcm: vec![], packets: 0 };
+        let video = video_track("V_VP9", None, rate, 16, 16, true, Codes { matrix: 1, transfer: 1, primaries: 1 });
+        let (mut bytes, patch, start) = webm_head(frame_ms(rate, 7) as f64, &video, &audio);
+        let mut len = bytes.len() as u64 - start;
+        for range in [0..2, 2..5, 5..7] {
+            let mut frames = cached_vp9(&tracks, rate, &mut packets, 0, range).unwrap();
+            write_clusters(&mut bytes, &mut len, &mut frames, Frame::packet).unwrap();
+        }
+        bytes[patch as usize..start as usize].copy_from_slice(&cluster::segment_size(len).unwrap());
+        let movie = craft_media::matroska::open(bytes.as_slice()).unwrap();
+        let samples = &movie.tracks[0].samples;
+        assert_eq!(samples.len(), 7);
+        let mut decoder = Decoder::with_threads(1);
+        for (i, sample) in samples.iter().enumerate() {
+            assert_eq!(sample.pts, frame_ms(rate, i as u64));
+            assert_eq!(sample.keyframe, i % 4 == 0);
+            if sample.keyframe {
+                decoder = Decoder::with_threads(1);
+            }
+            let (offset, size) = sample.addition.unwrap();
+            let data = &bytes[offset as usize..offset as usize + size as usize];
+            let pictures = decoder.decode(data, sample.pts).unwrap();
+            let [picture] = pictures.as_slice() else { panic!("expected one timed matte") };
+            assert_eq!(picture.pts, sample.pts);
+            assert!(picture.y.as_u8().unwrap().chunks(picture.y_stride).take(16).all(|row| row[..16] == [matte(i as u64); 16]));
+        }
+        assert!(decoder.stats().show_existing > 0);
     }
 
     #[test]
