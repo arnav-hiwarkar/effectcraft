@@ -412,6 +412,9 @@ async fn export_with_setup(
     }
     // A job of a Render Queue run leaves the pooled working textures warm for the next one.
     let render = RenderEnd(job.accel.filter(|_| job.options.caches.is_none()));
+    if let Some(a) = job.accel {
+        a.render_begin();
+    }
     // (dropped before `render`: an export that panics leaves none of the files it opened)
     let mut outputs = RemoveOutputs(Some(&cx));
     let mut r = export_with(&cx, progress, t0, companions).await;

@@ -1318,6 +1318,11 @@ impl GpuContext {
         (budget > 0 && peak > 0 && frame > 0).then_some(effectcraft_render::FrameMemory { budget, peak, frame, reserve })
     }
 
+    /// Forget what earlier renders on this device needed, for [`Self::frame_memory`].
+    pub(crate) fn restart_frame_memory(&self) {
+        self.memcap.restart(self.allocated_bytes());
+    }
+
     /// Bytes held by wgpu's device allocator (`0` on backends that do not report).
     pub(crate) fn allocated_bytes(&self) -> u64 {
         self.device.generate_allocator_report().map_or(0, |r| r.total_allocated_bytes)
