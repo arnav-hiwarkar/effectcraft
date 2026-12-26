@@ -1,6 +1,7 @@
 //! Headless producer for helpers/svt/delivery.py. Full-display I420 is the
 //! SVT input contract even when the composition was drawn on a smaller grid.
 
+mod restore;
 mod soft;
 
 use std::io::{self, Write};
@@ -62,8 +63,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if image.data.iter().any(|px| px[3] != 1.0 || px.iter().any(|c| !c.is_finite())) {
             return Err(format!("transparency or invalid pixel at frame {i}").into());
         }
-        let full = if (rw, rh) == (w, h) { image } else { image.resize_bicubic(w, h) };
-        let Some(Frame420::Bits8(p)) = Yuv420::default().over_pairs(&full, comp.background) else {
+        let planes = if (rw, rh) == (w, h) {
+            Yuv420::default().over_pairs(&image, comp.background)
+        } else {
+            restore::i420(&image, w, h).map(Frame420::Bits8)
+        };
+        let Some(Frame420::Bits8(p)) = planes else {
             return Err("unable to produce limited-range I420".into());
         };
         for plane in [&p.y, &p.u, &p.v] {

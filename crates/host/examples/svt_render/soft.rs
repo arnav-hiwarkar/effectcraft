@@ -127,7 +127,7 @@ mod tests {
             if key == "dimensions" {
                 blur.prop_mut(key).unwrap().value = Value::Enum(2);
             } else {
-                blur.prop_mut(key).unwrap().set_animated(Tick::ZERO, true);
+                blur.prop_mut(key).unwrap().set_animated(true, Tick::ZERO);
             }
             assert!(admit(&project, &changed).is_err());
         }
