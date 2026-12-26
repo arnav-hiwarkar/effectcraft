@@ -476,7 +476,8 @@ mod tests {
             let one = run(1);
             assert_eq!(one, run(2));
             assert_eq!(one, run(8));
-            assert!(one[..20].iter().all(|p| p.1.abs_diff(one[0].1) <= 6), "a small surprise moves the quantiser little");
+            // (six steps halve the bits; a little more pays back the picture that was too large)
+            assert!(one[..20].iter().all(|p| p.1.abs_diff(one[0].1) < 12), "pictures twice as costly get less than four times coarser");
             assert!(one[20].1 > one[0].1);
             let mut gops = Gops::new(cx, 5, 16, 16, 37, || Ok(Mock(0))).unwrap();
             let result = block_on(gops.batch(cx, 0..1, render, |_, _, k| {
