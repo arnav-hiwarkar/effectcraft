@@ -133,7 +133,7 @@ impl<'a> Peer<'a> {
             if let Some(status) = self.child.try_wait()? {
                 return if status.success() { Ok(()) } else { Err(bad("SVT helper failed at exit")) };
             }
-            std::thread::sleep(POLL);
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }
@@ -162,7 +162,7 @@ pub(super) fn open<'a>(
     peer.wire.write_all(&hello).map_err(declined)?;
     let mut accepted = [0; 40];
     peer.exact(&mut accepted, by).map_err(declined)?;
-    if accepted.as_slice() != hello {
+    if accepted.as_slice() != hello.as_slice() {
         return Err(declined(bad("SVT open receipt mismatch")));
     }
     let header = peer.payload(4096, by).map_err(declined)?;
@@ -192,6 +192,9 @@ impl Job<'_> {
         match kind {
             0 => self.ring.release(index)?,
             1 => {
+                if self.ready.len() >= ring::WINDOW as usize {
+                    return Err(bad("SVT packets were not collected"));
+                }
                 self.ring.packet(index)?;
                 let mut data = self.peer.payload(MAX_PACKET, by)?;
                 if data.starts_with(&[0x12, 0]) {
@@ -253,7 +256,11 @@ impl HardwareJob for Job<'_> {
     }
     fn finish(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
         self.active()?;
-        self.peer.wire.shutdown(std::net::Shutdown::Write).map_err(|e| self.failure(e))?;
+        // The count sent at open triggers EOS in the child. It can already
+        // have exited with the last packet and drain receipt in the socket.
+        if !self.ring.submitted_all() {
+            return Err(self.failure(bad("missing SVT input pictures")));
+        }
         while !self.ended {
             self.event(true).map_err(|e| self.failure(e))?;
         }
