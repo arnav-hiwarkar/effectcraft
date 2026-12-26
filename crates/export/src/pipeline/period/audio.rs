@@ -387,12 +387,13 @@ fn cold_solid_replay_with_app_caches_resumes_disk_capture_after_the_seam() {
 fn eleven_pose_loop_replays_after_a_full_phase_rotation_and_seeks_into_the_tail() {
     use effectcraft_project::{Keyframe, Value};
 
-    // Original generated motion. Every group starts at a new phase until
-    // eleven 30-picture groups have elapsed. No hit fits the eight slots.
+    // A doubled intro earns one ordinary hit. Then every group starts at
+    // a new phase until eleven 30-picture groups have elapsed.
     const K: u32 = 30;
     const PASS: u64 = 11 * K as u64;
-    const FIRST_HIT: u64 = K as u64 + PASS;
-    const TAIL: u64 = FIRST_HIT + PASS;
+    const INTRO: u64 = 2 * K as u64;
+    const PHASE_HIT: u64 = INTRO + PASS;
+    const TAIL: u64 = PHASE_HIT + PASS;
     let mut project = Project::default();
     project.settings.gpu_acceleration = false;
     let mut comp = Comp::new(32, 16, RATE, RATE.tick_of(TAIL as i64 + 1));
@@ -401,7 +402,7 @@ fn eleven_pose_loop_replays_after_a_full_phase_rotation_and_seeks_into_the_tail(
     let mut layer = build::layer(&mut project, &comp, "Tile", LayerSource::Solid { item }, (8, 8), None);
     layer.props.prop_mut("transform/position").unwrap().keys = (0..=TAIL)
         .map(|i| {
-            let x = if i < u64::from(K) || i == TAIL { 28 } else { 4 + (i - u64::from(K)) % 11 * 2 };
+            let x = if i < INTRO || i == TAIL { 28 } else { 4 + (i - INTRO) % 11 * 2 };
             Keyframe::new(RATE.tick_of(i as i64), Value::Vec3([x as f64, 8.0, 0.0]))
         })
         .collect();
@@ -413,6 +414,11 @@ fn eleven_pose_loop_replays_after_a_full_phase_rotation_and_seeks_into_the_tail(
     output.keyframe_interval = K;
     output.audio = AudioOutput::Off;
     let dir = tempfile::tempdir().unwrap();
+    // A smaller budget admits the ordinary dictionary but not the suffix.
+    let small = job(&project, id, &settings, &output, "small.mp4");
+    let cx = Cx::new(&small);
+    let limited = super::plan(&cx, cx.comp().unwrap(), TAIL + 1, K, true, 16 << 10).unwrap();
+    assert_eq!(limited.iter().map(|h| h.at).collect::<Vec<_>>(), [u64::from(K)]);
     let export = |splice| {
         let path = dir.path().join(format!("phase-{splice}.mp4"));
         let job = job(&project, id, &settings, &output, path.to_str().unwrap());
@@ -427,8 +433,9 @@ fn eleven_pose_loop_replays_after_a_full_phase_rotation_and_seeks_into_the_tail(
                 cx.exact_holds = false;
             },
             |cx| {
-                assert_eq!(cx.replay_plan.get().copied(), splice.then_some(PASS));
-                assert_eq!(cx.replay_written.load(std::sync::atomic::Ordering::Relaxed), if splice { PASS } else { 0 });
+                let expected = splice.then_some(PASS + u64::from(K));
+                assert_eq!(cx.replay_plan.get().copied(), expected);
+                assert_eq!(cx.replay_written.load(std::sync::atomic::Ordering::Relaxed), expected.unwrap_or_default());
             },
         ))
         .unwrap();
@@ -447,7 +454,7 @@ fn eleven_pose_loop_replays_after_a_full_phase_rotation_and_seeks_into_the_tail(
     let (reused, replay) = export(true);
     assert_eq!(fresh.len() as u64, TAIL + 1);
     assert!(fresh == reused);
-    for i in [FIRST_HIT - 1, FIRST_HIT, FIRST_HIT + 1, TAIL - 1, TAIL] {
+    for i in [INTRO - 1, INTRO, PHASE_HIT - 1, PHASE_HIT, PHASE_HIT + 1, TAIL - 1, TAIL] {
         let t = RATE.tick_of(i as i64);
         assert!(MediaPool::new().frame_at(&reference, t).unwrap() == MediaPool::new().frame_at(&replay, t).unwrap(), "seek at {i}");
     }

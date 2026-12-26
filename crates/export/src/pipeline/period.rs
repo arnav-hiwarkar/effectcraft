@@ -239,9 +239,6 @@ pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: b
         let mut history = cycle::History::new(comp, total, k, slots, &mut room);
         let mut fresh = 0;
         for group in 0..total / k {
-            if !hits.is_empty() {
-                history = None;
-            }
             let at = group * k;
             let start = inputs.len();
             for i in at..at + k {
@@ -252,14 +249,14 @@ pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: b
                     inputs.push(sample(job, comp, layer, i)?);
                 }
             }
-            if let Some(history) = &mut history {
-                history.record(&inputs[start..]);
-            }
             let (dictionary, candidate) = inputs.split_at(start);
             if let Some(slot) = dictionary.chunks_exact(width).position(|prior| prior == candidate) {
                 hits.push(Hit { at, source: sources[slot], captured: fresh });
                 inputs.truncate(start);
                 continue;
+            }
+            if let Some(history) = &mut history {
+                history.record(candidate);
             }
             if sources.len() == slots {
                 let slot = (fresh / k as usize) % slots;
@@ -271,7 +268,7 @@ pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: b
             }
             fresh += k as usize;
         }
-        if hits.is_empty() && let Some(history) = history {
+        if let Some(history) = history {
             history.replay(&mut hits);
         }
     } else {

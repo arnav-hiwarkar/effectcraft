@@ -1,6 +1,6 @@
 //! A short pose loop can visit more closed-group phases than the rolling
-//! dictionary can retain. Keep exact center samples until the first ordinary
-//! hit. On a complete miss, find a repeating suffix without sampling again.
+//! dictionary can retain. Keep the exact center samples of ordinary misses
+//! and find a repeating suffix after the final hit without sampling again.
 
 use super::{Comp, Hit, Sample, storage};
 
@@ -37,16 +37,24 @@ impl History {
     }
 
     pub(super) fn replay(mut self, hits: &mut Vec<Hit>) {
-        if self.inputs.len() != self.groups * self.width || !hits.is_empty() {
+        let fresh = self.groups - hits.len();
+        if self.inputs.len() != fresh * self.width {
             return;
         }
-        let Some((period, repeats)) = suffix(&self.inputs, self.width, self.slots, &mut self.borders) else { return };
-        // No earlier hits, so the original cycle's timeline and fresh mux
-        // indices coincide. Every later pass refers directly to that cycle.
-        let captured = (self.groups - repeats) * self.keyint;
+        // Restrict the search to a contiguous fresh run. Older hits shift
+        // the mux offset but cannot be sources or be crossed by the proof.
+        let first = hits.last().map_or(0, |hit| hit.at as usize / self.keyint + 1);
+        let run = self.groups - first;
+        if run / 2 <= self.slots {
+            return;
+        }
+        let inputs = &self.inputs[(fresh - run) * self.width..];
+        let Some((period, repeats)) = suffix(inputs, self.width, self.slots, &mut self.borders) else { return };
+        let captured = (fresh - repeats) * self.keyint;
         let start = captured - period * self.keyint;
         for i in 0..repeats {
-            hits.push(Hit { at: (captured + i * self.keyint) as u64, source: start + (i % period) * self.keyint, captured });
+            let at = ((self.groups - repeats + i) * self.keyint) as u64;
+            hits.push(Hit { at, source: start + (i % period) * self.keyint, captured });
         }
     }
 }
@@ -84,6 +92,27 @@ fn suffix(inputs: &[Sample], width: usize, slots: usize, borders: &mut Vec<usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_eleven_later_passes_point_into_the_first_fresh_rotation_after_an_intro_hit() {
+        let k = 30;
+        let phases = 11;
+        let groups = 2 + 12 * phases;
+        let mut history = History { keyint: k, width: k, groups, slots: 256 / k, inputs: Vec::new(), borders: Vec::new() };
+        let mut hits = vec![Hit { at: k as u64, source: 0, captured: k }];
+        history.record(&vec![(true, [99, 0, 0]); k]);
+        for i in 0..groups - 2 {
+            let group: Vec<_> = (0..k).map(|j| (true, [((i * k + j) % phases) as u64, 0, 0])).collect();
+            history.record(&group);
+        }
+        history.replay(&mut hits);
+        assert_eq!(hits.len(), 1 + 11 * phases);
+        for (i, hit) in hits[1..].iter().enumerate() {
+            assert_eq!(hit.at as usize, (2 + phases + i) * k);
+            assert_eq!(hit.captured, (1 + phases) * k);
+            assert_eq!(hit.source, (1 + i % phases) * k);
+        }
+    }
 
     #[test]
     fn the_border_requires_every_layer_sample_and_ignores_only_an_unmatched_intro() {
