@@ -2021,9 +2021,12 @@ impl GpuContext {
         &self.upload_staging
     }
 
-    /// A render is done: drop the footage picture textures, upload staging and packed
-    /// readback buffers (the next render's pictures upload again).
+    /// A render is done: drop the plane atlas, footage picture textures, upload staging
+    /// and packed readback buffers (the next render's pictures upload again).
     pub fn trim_uploads(&self) {
+        if let Ok(mut u) = self.uploads.lock() {
+            u.atlas = None;
+        }
         if let Ok(mut p) = self.pictures.lock() {
             p.clear();
         }

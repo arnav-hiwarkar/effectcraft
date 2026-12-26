@@ -264,8 +264,8 @@ fn moving_text_reuses_only_submitted_atlases_and_repaints_changed_ink() {
         let ctx = r.eval_ctx(s.cid, Tick::ZERO).unwrap();
         r.prepare_3d_run(&ctx, &r.visible_layers(&ctx), (W, H)).unwrap()
     };
-    let render = |run: &effectcraft_render::three_d::Run3d| {
-        let mut e = crate::context::Enc::new(&device);
+    let render = |context: &crate::GpuContext, run: &effectcraft_render::three_d::Run3d| {
+        let mut e = crate::context::Enc::new(context);
         let canvas = e.image(W, H);
         let out = crate::classic3d::draw_run(&mut e, run, &canvas).unwrap();
         e.download(&out).unwrap()
@@ -279,22 +279,26 @@ fn moving_text_reuses_only_submitted_atlases_and_repaints_changed_ink() {
         assert!(abandoned.atlas.is_some());
     }
     assert!(device.plane_atlas().is_none());
-    let original = render(&first);
+    let original = render(&device, &first);
     let atlas = device.plane_atlas().unwrap();
     let uploads = device.transfer_stats().uploads;
     set(&mut s.p.comp_mut(s.cid).unwrap().layers[0], "transform/position", Value::Vec3([56.5, 60.0, 0.0]));
-    let moved = render(&prepare(&s, true));
+    let moved = render(&device, &prepare(&s, true));
     assert_ne!(original.data, moved.data);
     assert!(Arc::ptr_eq(&atlas, &device.plane_atlas().unwrap()));
     assert_eq!(uploads, device.transfer_stats().uploads);
+    let fresh = g.context().without_kernel("pointwise");
+    assert_eq!(moved.data, render(&fresh, &prepare(&s, false)).data);
     doc.fill = [0.1, 0.25, 1.0, 0.5];
     set(&mut s.p.comp_mut(s.cid).unwrap().layers[0], "text/sourceText", Value::Text(Box::new(doc)));
-    let recoloured = render(&prepare(&s, true));
+    let recoloured = render(&device, &prepare(&s, true));
     assert_ne!(moved.data, recoloured.data);
     assert!(!Arc::ptr_eq(&atlas, &device.plane_atlas().unwrap()));
     device.clear_uploads();
     assert!(device.plane_atlas().is_none());
-    assert_eq!(recoloured.data, render(&prepare(&s, false)).data);
+    assert_eq!(recoloured.data, render(&device, &prepare(&s, false)).data);
+    device.trim_uploads();
+    assert!(device.plane_atlas().is_none());
 }
 
 /// Classic 3D bokeh depth of field runs on the GPU: iris shapes, highlights, fringe, Fast
