@@ -92,7 +92,7 @@ guarded translation, per-provider receipt fields and failure behavior.
 ## Encoding
 
 ```
-encode.open → encode.opened → ((encode.frame | encode.surface) → encode.packets)… → encode.flush → encode.flushed
+encode.open → encode.opened → ((encode.frame | encode.surface | encode.repeat_surface) → encode.packets)… → encode.flush → encode.flushed
               → encode.close
 ```
 
@@ -112,6 +112,16 @@ has no plane descriptors. Starting at the slot input offset, send tight Y
 then interleaved UV at the same byte pitch. Use width bytes for NV12 and
 twice width for P010LE (`p010le`, high ten bits, low six zero). This
 extension transfers bytes through the exchange file. It carries no GPU handle.
+
+An entry that also advertises `"repeat_surface":true` accepts
+`{"op":"encode.repeat_surface","job":1,"frame":1,"slot":1,"previous":0}`.
+Reuse the immediately preceding input of this job, which must itself have
+been a surface or a repeat. Reject frame zero, a stale predecessor, a planar
+predecessor or an invalid slot. Read no bytes from the slot. Encode a fresh
+picture with the next timestamp and normal packet, delay and output credit
+rules. A helper may retain one immutable input independently of the exchange
+slot. Release that reference before filling another picture or ending the job.
+Without this capability the host sends each picture in full.
 
 | `{"op":"encode.close","job":1}` | none | Free everything for the job. EffectCraft sends it after `encode.flushed` or `cancelled`, and frees or reuses the job's regions only then. If the helper was stopped first, there is no reply to wait for: the exchange file is dropped and its regions are never reused (see [stopping](#timeouts-and-errors)). |
 | `{"op":"cancel","job":1}` | `{"op":"cancelled","job":1}` | Stop now. After it sends `cancel`, EffectCraft ignores every reply for the job except `cancelled`, so replies for frames still in flight are not protocol breaks. The helper stops using the job's regions before it replies `cancelled`, and `cancelled` ends every frame of the job that is still outstanding. |
@@ -233,8 +243,9 @@ and the helper carries on; it does not count.
   skips another identical open for five seconds. This saves the exchange reservation and
   vendor probe. The in-memory cache holds up to 128 entries and includes the device identity,
   capabilities, complete open settings apart from job id, helper arguments and bridge rate,
-  reorder and trial options. Retry clears it. Resource errors, cancellation and broken
-  replies are never cached as unsupported. A bridge that maps transient errors to
+  reorder, trial and upload queue options. Retry clears it and discards older in-flight
+  refusals. Resource errors, cancellation and broken replies are never cached
+  as unsupported. A bridge that maps transient errors to
   `unsupported` can delay recovery until expiry. Each accepted session still needs a live open.
 - **A stopped helper's exchange file is never reused.** A child of the helper can map the exchange
   file too, and on Unix it can leave the process group (`setsid`), so EffectCraft does not try to

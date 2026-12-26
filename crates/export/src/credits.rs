@@ -15,14 +15,18 @@ pub enum Stage {
     Encode,
     Mux,
     Write,
+    /// Pictures and compressed output held across render windows.
+    Retain,
 }
 
-const COUNT: usize = 6;
+const COUNT: usize = Stage::Retain as usize + 1;
 
 #[derive(Clone, Copy, Debug)]
 pub struct StageReceipt {
     pub limit: usize,
     pub live: usize,
+    /// Estimated progress storage outside the successful grants.
+    pub fallback_bytes: usize,
     pub peak: usize,
     /// Smallest stage and shared headroom observed after a grant using
     /// this stage. None until the first such grant.
@@ -32,7 +36,7 @@ pub struct StageReceipt {
 }
 
 impl StageReceipt {
-    const EMPTY: Self = Self { limit: usize::MAX, live: 0, peak: 0, low_free: None, denied: 0 };
+    const EMPTY: Self = Self { limit: usize::MAX, live: 0, fallback_bytes: 0, peak: 0, low_free: None, denied: 0 };
 }
 
 /// Cumulative process counters. A smaller window can succeed after several
@@ -41,11 +45,15 @@ impl StageReceipt {
 pub struct Receipt {
     pub limit: usize,
     pub live: usize,
+    /// Estimated progress storage outside the successful grants.
+    pub fallback_bytes: usize,
     pub peak: usize,
     pub grants: usize,
     pub denied: usize,
     pub busy: usize,
     pub fallbacks: usize,
+    /// Progress windows currently running without a complete reservation.
+    pub unfunded: usize,
     stages: [StageReceipt; COUNT],
 }
 
@@ -55,10 +63,10 @@ impl Receipt {
     }
 
     fn grant(&mut self, charges: [usize; COUNT], ceiling: usize) -> bool {
-        let limit = self.limit.min(ceiling);
+        let limit = self.limit.min(ceiling).saturating_sub(self.fallback_bytes);
         let mut total = charges.iter().try_fold(self.live, |sum, &n| sum.checked_add(n));
         for (stage, n) in self.stages.iter_mut().zip(charges) {
-            if n > stage.limit.saturating_sub(stage.live) {
+            if n > stage.limit.saturating_sub(stage.fallback_bytes).saturating_sub(stage.live) {
                 stage.denied = stage.denied.saturating_add(1);
                 total = None;
             }
@@ -74,7 +82,7 @@ impl Receipt {
             if n != 0 {
                 stage.live += n;
                 stage.peak = stage.peak.max(stage.live);
-                let free = (limit - self.live).min(stage.limit - stage.live);
+                let free = (limit - self.live).min(stage.limit - stage.fallback_bytes - stage.live);
                 stage.low_free = Some(stage.low_free.map_or(free, |low| low.min(free)));
             }
         }
@@ -87,14 +95,31 @@ pub(crate) struct Pool {
     state: Mutex<Receipt>,
     busy: AtomicUsize,
     fallbacks: AtomicUsize,
+    unpriced: AtomicUsize,
+    #[cfg(target_os = "linux")]
+    peak_room: AtomicUsize,
 }
 
 impl Pool {
     pub(crate) const fn new(limit: usize) -> Self {
         Self {
-            state: Mutex::new(Receipt { limit, live: 0, peak: 0, grants: 0, denied: 0, busy: 0, fallbacks: 0, stages: [StageReceipt::EMPTY; COUNT] }),
+            state: Mutex::new(Receipt {
+                limit,
+                live: 0,
+                fallback_bytes: 0,
+                peak: 0,
+                grants: 0,
+                denied: 0,
+                busy: 0,
+                fallbacks: 0,
+                unfunded: 0,
+                stages: [StageReceipt::EMPTY; COUNT],
+            }),
             busy: AtomicUsize::new(0),
             fallbacks: AtomicUsize::new(0),
+            unpriced: AtomicUsize::new(0),
+            #[cfg(target_os = "linux")]
+            peak_room: AtomicUsize::new(usize::MAX),
         }
     }
 
@@ -107,35 +132,102 @@ impl Pool {
         let mut snapshot = *self.state();
         snapshot.busy = self.busy.load(Ordering::Relaxed);
         snapshot.fallbacks = self.fallbacks.load(Ordering::Relaxed);
+        snapshot.unfunded += self.unpriced.load(Ordering::Relaxed);
         snapshot
     }
 
-    pub(crate) fn fallback(&self) {
+    // Publish the last sampled headroom without taking the accounting lock
+    // during /proc reads or acquiring the guard lock from a dispatch callback.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_peak_room(&self, bytes: u64) {
+        self.peak_room.store(usize::try_from(bytes).unwrap_or(usize::MAX), Ordering::Release);
+    }
+
+    fn try_state(&self) -> Option<MutexGuard<'_, Receipt>> {
+        match self.state.try_lock() {
+            Ok(state) => Some(state),
+            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => {
+                self.busy.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    // A single stage (e.g. zero mux allowance) may have refused an otherwise
+    // affordable frame. Debit its full estimate, leaving real spare capacity
+    // for unrelated work such as an async writer. If we cannot price the
+    // exception, decline new grants until it retires.
+    pub(crate) fn fallback(&'static self, request: Option<&[(Stage, usize)]>, ceiling: usize) -> Unfunded {
         self.fallbacks.fetch_add(1, Ordering::Relaxed);
+        let charges = request.and_then(charges_for).and_then(|charges| {
+            let mut state = self.try_state()?;
+            let total = charges.iter().try_fold(state.fallback_bytes, |sum, &n| sum.checked_add(n))?;
+            if total > ceiling {
+                return None;
+            }
+            state.unfunded += 1;
+            state.fallback_bytes = total;
+            for (stage, n) in state.stages.iter_mut().zip(charges) {
+                stage.fallback_bytes += n;
+            }
+            Some(charges)
+        });
+        if charges.is_none() {
+            self.unpriced.fetch_add(1, Ordering::AcqRel);
+        }
+        Unfunded { pool: self, charges }
     }
 
     pub(crate) fn acquire(&'static self, request: &[(Stage, usize)], ceiling: usize) -> Option<Permit> {
-        let charges = request.iter().try_fold([0usize; COUNT], |mut charges, &(stage, bytes)| {
-            let slot = &mut charges[stage as usize];
-            *slot = slot.checked_add(bytes)?;
-            Some(charges)
-        });
-        let mut state = match self.state.try_lock() {
-            Ok(state) => state,
-            Err(TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(TryLockError::WouldBlock) => {
-                self.busy.fetch_add(1, Ordering::Relaxed);
-                return None;
-            }
-        };
+        let charges = charges_for(request);
+        let mut state = self.try_state()?;
         let Some(charges) = charges else {
             state.denied = state.denied.saturating_add(1);
             return None;
         };
+        // Do not sell a declined frame's capacity to lookahead or workers.
+        // Existing owners can always drain without requesting another grant.
+        #[cfg(target_os = "linux")]
+        let ceiling = ceiling.min(self.peak_room.load(Ordering::Acquire));
+        if self.unpriced.load(Ordering::Acquire) != 0 {
+            state.denied = state.denied.saturating_add(1);
+            return None;
+        }
         if !state.grant(charges, ceiling) {
             return None;
         }
         Some(Permit { pool: self, charges })
+    }
+}
+
+fn charges_for(request: &[(Stage, usize)]) -> Option<[usize; COUNT]> {
+    request.iter().try_fold([0usize; COUNT], |mut charges, &(stage, bytes)| {
+        let slot = &mut charges[stage as usize];
+        *slot = slot.checked_add(bytes)?;
+        Some(charges)
+    })
+}
+
+/// A progress exception retires separately from successful grants.
+#[must_use]
+pub(crate) struct Unfunded {
+    pool: &'static Pool,
+    charges: Option<[usize; COUNT]>,
+}
+
+impl Drop for Unfunded {
+    fn drop(&mut self) {
+        if let Some(charges) = self.charges {
+            let mut state = self.pool.state();
+            state.unfunded -= 1;
+            for (i, bytes) in charges.into_iter().enumerate() {
+                state.fallback_bytes -= bytes;
+                state.stages[i].fallback_bytes -= bytes;
+            }
+        } else {
+            self.pool.unpriced.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -179,9 +271,14 @@ impl Drop for Permit {
 
 pub(crate) static SHARED: Pool = Pool::new(crate::CACHE_BUDGET);
 
-/// Opt in to automatic render-window admission. Explicit acquisitions
+/// Guarded exports always meter their windows. Other native callers can
+/// opt in to automatic render-window admission. Explicit acquisitions
 /// always enforce the shared limits, independently of this flag.
 pub fn enabled() -> bool {
+    #[cfg(target_os = "linux")]
+    if crate::peak::installed() {
+        return true;
+    }
     std::env::var("EFFECTCRAFT_STAGE_CREDITS").is_ok_and(|value| value == "1")
 }
 
@@ -225,6 +322,26 @@ mod tests {
         assert!(refused.stage(Stage::Write).denied > 0);
         let permit = POOL.acquire(&[(Stage::Decode, 128)], 128).unwrap();
         assert_eq!(permit.bytes(Stage::Decode), POOL.receipt().live);
+    }
+
+    #[test]
+    fn a_mux_exception_only_leaves_the_actual_spare_capacity_for_writes() {
+        static POOL: Pool = Pool::new(128);
+        POOL.state().stages[Stage::Mux as usize].limit = 0;
+        let request = [(Stage::Mux, 32), (Stage::Encode, 64)];
+        assert!(POOL.acquire(&request, 128).is_none());
+        let progress = POOL.fallback(Some(&request), 128);
+        assert!(POOL.acquire(&[(Stage::Write, 33)], 128).is_none());
+        let writer = POOL.acquire(&[(Stage::Write, 32)], 128).unwrap();
+        assert_eq!(POOL.receipt().live, writer.bytes(Stage::Write));
+        assert_eq!(POOL.receipt().stage(Stage::Write).low_free, Some(0));
+        drop(progress);
+        assert!(POOL.acquire(&[(Stage::Encode, 96)], 128).is_some());
+        drop(writer);
+        let unknown = POOL.fallback(None, 128);
+        assert!(POOL.acquire(&[(Stage::Write, 1)], 128).is_none());
+        drop(unknown);
+        assert!(POOL.acquire(&[(Stage::Write, 128)], 128).is_some());
     }
 
     #[test]

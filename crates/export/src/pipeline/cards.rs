@@ -35,17 +35,28 @@ impl Cx<'_> {
                 return None;
             }
             let t = time(k)?;
+            let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
             let picture = if let Some((before, Frame420::Bits8(old))) = reference
                 && let Some(rect) = renderer.shape_damage(self.job.comp, before, t, movers)
             {
-                let part = renderer.comp_region_packed(self.job.comp, t, rect, pack);
+                let part = self.drawn_noting(k, &renderer, |r| self.packed_region(r, t, rect, pack));
+                // The rest of the picture comes from the one held.
+                if let Some(kept) = self.kept.get() {
+                    match (kept.files(k), previous.as_ref().and_then(|p| p.files.as_ref())) {
+                        (Some(mut files), Some(before)) => {
+                            files.extend(before);
+                            kept.note(k, files);
+                        }
+                        _ => kept.forget(k),
+                    }
+                }
                 let patched = patch_420_8(old, &part, rect, w)?;
                 let drawn = u64::from(rect.x1 - rect.x0) * u64::from(rect.y1 - rect.y0);
                 log::debug!(target: "effectcraft_export", "Card frame {k} redrew {drawn} of {} pixels", u64::from(w) * u64::from(h));
                 Frame420::Bits8(patched)
             } else {
-                let rgba = renderer.comp_frame_cpu_packed(self.job.comp, t, pack);
-                to.convert(&rgba, w as usize, h as usize)
+                self.drawn_noting(k, &renderer, |r| self.reference_420(r, comp, t, to))
+                    .unwrap_or_else(|rgba| to.convert(&rgba, w as usize, h as usize))
             };
             picture.fits(w, h).then(|| Pixels::Held420(Arc::new(picture)))
         };
@@ -57,7 +68,8 @@ impl Cx<'_> {
         // Advance once per pass, never between concurrent draws. The next
         // pass may be reversed, discontiguous or on the other side of a cut.
         let Pixels::Held420(picture) = pictures.first()? else { return None };
-        let retained = GopHold::retain(first, to, picture, self.options.cache_budget);
+        let files = self.kept.get().and_then(|kept| kept.files(first));
+        let retained = GopHold::retain(first, to, picture, files, self.options.cache_budget);
         *slot() = retained;
         Some(pictures)
     }
@@ -130,6 +142,23 @@ mod tests {
             }
         }
         drop(cx);
+
+        // The sink used to suppress card holds entirely. Exercise both
+        // the first full picture and a later pass through GOP admission.
+        let mut fused = Cx::new(&job);
+        fused.cpu_sink = true;
+        fused.exact_holds = true;
+        fused.card_movers.set(Some(movers)).unwrap();
+        let comp = fused.comp().unwrap();
+        for k in [3, 4] {
+            let pass = fused.gop_frames(comp, vec![k], (Channels::Rgb, w, h), crate::encode::Input::Yuv420(to), false);
+            let pictures = effectcraft_render::passes::block_on(pass);
+            let [Pixels::Held420(held)] = pictures.as_slice() else { panic!("expected retained card") };
+            let expected = to.over(&fused.renderer().comp_frame_cpu(id, rate.tick_of(k as i64)), comp.background);
+            assert_eq!(held.as_ref(), &expected);
+            assert!(fused.retained_gop_picture.lock().unwrap().as_ref().is_some_and(|p| p.index == k && Arc::ptr_eq(held, &p.picture)));
+        }
+        drop(fused);
         let mut trimmed = project.clone();
         trimmed.comp_mut(id).unwrap().layers[2].out_point = rate.tick_of(7);
         assert!(crate::cert::card_movers(&crate::Job { project: &trimmed, ..job }).is_none());

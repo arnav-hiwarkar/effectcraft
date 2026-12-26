@@ -10,21 +10,117 @@ pub(super) enum LiveProbe {
     ForcedIdr { codec: Codec, width: u32, height: u32, rate: [u32; 2], keyint: u32, checked_packets: u32 },
 }
 
+/// Evidence reported by the process bridge. The hardware API cannot be
+/// independently attested from these observations.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NvencTrial {
+    requested: String,
+    requested_lookahead: u32,
+    probe_sessions: u32,
+    evidence: String,
+    observed_future_distance: Option<u32>,
+    driver_readback: bool,
+    quality_verified: bool,
+}
+
+impl NvencTrial {
+    fn consistent(&self) -> bool {
+        if self.driver_readback || self.quality_verified {
+            return false;
+        }
+        let expected = match self.requested.as_str() {
+            "control" => (0, 1, "control_only", None),
+            "spatial" | "temporal" => (0, 4, "repeatable_slice_length_change", None),
+            "lookahead" => (2, 8, "repeatable_slice_length_change", Some(2)),
+            _ => return false,
+        };
+        expected == (self.requested_lookahead, self.probe_sessions, self.evidence.as_str(), self.observed_future_distance)
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CompactProbe {
+    inputs: u32,
+    readback: [u32; 2],
+}
+
+// Require named units for the compact probe. Deserializing the struct
+// directly would also accept an unlabelled positional array.
+pub(super) fn compact_object<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<CompactProbe>, D::Error> {
+    struct Object;
+    impl<'de> serde::de::Visitor<'de> for Object {
+        type Value = Option<CompactProbe>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a compact MF probe object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            serde::Deserialize::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Some)
+        }
+    }
+    d.deserialize_map(Object)
+}
+
 // Never downgrade a malformed extension to a legacy reply. Check the raw
 // receipt first with typed deserialization so duplicate fields also fail.
 pub(super) fn claims_bridge(json: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(json)
-        .is_ok_and(|v| ["requested_rate", "probe_frames", "live_probe", "requested_mode"].iter().any(|key| v.get(key).is_some()))
+    serde_json::from_str::<serde_json::Value>(json).is_ok_and(|v| {
+        ["requested_rate", "probe_frames", "probe_inputs", "live_probe", "requested_mode", "nvenc_trial", "d3d11va_verified_frames", "mf_compact"]
+            .iter()
+            .any(|key| v.get(key).is_some())
+    })
 }
 
 impl Opened {
+    pub(super) fn matches_nvenc_trial(&self, requested: Option<&std::ffi::OsStr>, p: &EncodeParams, depth: u8) -> bool {
+        let reported = self.bridge.as_ref().and_then(|bridge| bridge.nvenc_trial.as_ref());
+        match (requested, reported) {
+            (None, None) => true,
+            (Some(name), Some(trial)) => name == trial.requested.as_str() && self.confirmed_probe("nvenc", p, depth).is_some(),
+            _ => false,
+        }
+    }
+
+    /// Only fixed descriptions of validated observations reach the job log.
+    pub fn nvenc_observation(&self) -> Option<&'static str> {
+        let trial = self.bridge.as_ref()?.nvenc_trial.as_ref()?;
+        match trial.requested.as_str() {
+            "control" => Some("NVENC control only"),
+            "spatial" => Some("spatial AQ requested, repeatable probe slice size change"),
+            "temporal" => Some("temporal AQ requested, repeatable probe slice size change"),
+            "lookahead" => Some("lookahead requested, repeatable response two pictures before the probe input changed"),
+            _ => None,
+        }
+    }
+
     /// Return the requested rate mode and number of validated probe packets.
     /// The v1 bridge buffers exactly its delay beyond the second IDR. One
     /// reordered picture needs a fourth packet to exercise the B picture too.
     pub fn confirmed_probe(&self, api: &str, p: &EncodeParams, depth: u8) -> Option<(&'static str, u32)> {
         let bridge = self.bridge.as_ref()?;
+        // Compact and cloned probes have separate input contracts.
+        if bridge.mf_compact.is_some() || bridge.probe_inputs.is_some_and(|n| n != bridge.probe_frames) {
+            return None;
+        }
         let mode = bridge.confirmed_request(api, &p.profile, depth, p.bitrate_kbps)?;
         Some((mode, self.live_packets(api, p)?))
+    }
+
+    /// A smaller readback is valid only on the separately requested MF path.
+    /// Require one raw black picture in addition to the three checked markers.
+    pub fn confirmed_compact_mf(&self, p: &EncodeParams) -> Option<(&'static str, u32)> {
+        let bridge = self.bridge.as_ref()?;
+        let compact = bridge.mf_compact.as_ref()?;
+        if bridge.probe_inputs.is_some_and(|n| n != compact.inputs) {
+            return None;
+        }
+        let mode = bridge.confirmed_request("mf", &p.profile, 8, p.bitrate_kbps)?;
+        let checked = self.live_packets("mf", p)?;
+        let expected = [p.width, p.height].map(|n| n.div_ceil(8) * 2);
+        (compact.inputs == checked + 1 && self.delay == 8 && compact.readback == expected).then_some((mode, checked))
     }
 
     /// Validate the operator selection after open. For CQP the caller must
@@ -32,6 +128,15 @@ impl Opened {
     pub fn confirmed_mode(&self, api: &str, p: &EncodeParams, depth: u8, mode: &str, qp: Option<u8>) -> bool {
         let Some(bridge) = &self.bridge else { return false };
         if self.reorder != 0 || self.live_packets(api, p) != Some(3) || bridge.requested_intel.is_some() || bridge.requested_mode.as_deref() != Some(mode) {
+            return false;
+        }
+        // Older direct trials predate probe_inputs. A cloned session
+        // must report one pipe input and still pass the full live probe.
+        if mode.starts_with("clone-") {
+            if bridge.probe_inputs != Some(1) {
+                return false;
+            }
+        } else if bridge.probe_inputs.is_some_and(|count| count != bridge.probe_frames) {
             return false;
         }
         match qp {
@@ -43,12 +148,36 @@ impl Opened {
     fn live_packets(&self, api: &str, p: &EncodeParams) -> Option<u32> {
         let bridge = self.bridge.as_ref()?;
         let &LiveProbe::ForcedIdr { codec, width, height, rate, keyint, checked_packets } = bridge.live_probe.as_ref()?;
-        if !self.hardware
+        let expected_packets = if let Some(trial) = &bridge.nvenc_trial {
+            // Trials force a second IDR at index six and buffer eight
+            // more pictures. Never infer a trial from packet count alone.
+            if !api.eq_ignore_ascii_case("nvenc")
+                || bridge.requested_mode.is_some()
+                || bridge.confirmed_request(api, &p.profile, bridge.bit_depth, p.bitrate_kbps) != Some("VBR")
+                || self.reorder != 0
+                || self.delay != 8
+                || keyint < 7
+                || bridge.requested_intel.is_some()
+                || !trial.consistent()
+            {
+                return None;
+            }
+            7
+        } else {
+            3 + self.reorder.min(1)
+        };
+        // Only the Media Foundation trial verifies every forced-IDR packet
+        // by round-tripping it through the same D3D11 decoder session.
+        let mf = api.eq_ignore_ascii_case("mf");
+        if bridge.d3d11va_verified_frames != mf.then_some(checked_packets)
+            || (!mf && bridge.mf_compact.is_some())
+            || (mf && (self.reorder != 0 || bridge.bit_depth != 8 || bridge.requested_intel.is_some() || bridge.requested_mode.is_some()))
+            || !self.hardware
             || p.vt_quality_permille.is_some()
             || !p.device.eq_ignore_ascii_case(api)
             || (codec, width, height, rate, keyint) != (p.codec, p.width, p.height, p.rate, p.keyint)
             || self.reorder > 1
-            || checked_packets != 3 + self.reorder
+            || checked_packets != expected_packets
             || checked_packets.checked_add(self.delay)? != bridge.probe_frames
         {
             return None;
@@ -97,6 +226,19 @@ mod tests {
         assert!(!opened.confirmed_mode("QSV", &p, 10, "std7-cqp", Some(22)));
         assert!(!opened.confirmed_mode("QSV", &p, 10, "lp7-cqp", Some(23)));
         assert!(!opened.confirmed_mode("QSV", &p, 10, "lp7-cqp", None));
+        let mut cloned = receipt.clone();
+        cloned["requested_mode"] = json!("clone-lp7-cqp");
+        for count in [json!(null), json!(0), json!(2), json!(11)] {
+            cloned["probe_inputs"] = count;
+            assert!(!session(&cloned).confirmed_mode("QSV", &p, 10, "clone-lp7-cqp", Some(22)));
+        }
+        cloned["probe_inputs"] = json!(1);
+        assert!(session(&cloned).confirmed_mode("QSV", &p, 10, "clone-lp7-cqp", Some(22)));
+        cloned["live_probe"]["checked_packets"] = json!(1);
+        assert!(!session(&cloned).confirmed_mode("QSV", &p, 10, "clone-lp7-cqp", Some(22)));
+        let mut direct = receipt.clone();
+        direct["probe_inputs"] = json!(1);
+        assert!(!session(&direct).confirmed_mode("QSV", &p, 10, "lp7-cqp", Some(22)));
         for (key, value) in [("requested_mode", json!(null)), ("requested_intel", json!("lp7")), ("probe_frames", json!(12)), ("live_probe", json!(null))] {
             let mut altered = receipt.clone();
             altered[key] = value;
@@ -110,6 +252,118 @@ mod tests {
         assert!(session(&receipt).confirmed_mode("QSV", &p, 10, "lp7-vbr", None));
         p.keyint += 1;
         assert!(!session(&receipt).confirmed_mode("QSV", &p, 10, "lp7-vbr", None));
+    }
+
+    #[test]
+    fn reduced_mf_readback_must_match_the_opt_in_and_the_movie_extent() {
+        let params = EncodeParams {
+            device: "mf".into(),
+            codec: Codec::H264,
+            width: 1918,
+            height: 1078,
+            rate: [30000, 1001],
+            bitrate_kbps: 4000,
+            vt_quality_permille: None,
+            profile: "high".into(),
+            keyint: 60,
+            colour: Colour { primaries: 1, transfer: 1, matrix: 1, range: ColourRange::Limited },
+        };
+        let mut receipt = json!({
+            "provider":"mf","profile":"high","bit_depth":8,"probe_frames":11,"d3d11va_verified_frames":3,
+            "requested_rate":{"mode":"vbr","average_kbps":4000,"peak_kbps":8000,"buffer_kbits":8000,"driver_readback":false},
+            "live_probe":{"kind":"forced_idr","codec":"h264","width":1918,"height":1078,"rate":[30000,1001],"keyint":60,"checked_packets":3}
+        });
+        let session = |r: &serde_json::Value| Opened {
+            bridge: Some(serde_json::from_value(r.clone()).unwrap()),
+            job: 1,
+            surface: true,
+            codec_config: vec![],
+            delay: 8,
+            reorder: 0,
+            hardware: true,
+            vt_quality_permille: None,
+        };
+        assert!(session(&receipt).confirmed_compact_mf(&params).is_none());
+        receipt["mf_compact"] = json!({"inputs":4,"readback":[480,270]});
+        assert!(session(&receipt).confirmed_compact_mf(&params).is_some());
+        for malformed in [json!([4, [480, 270]]), json!(null)] {
+            let mut bad = receipt.clone();
+            bad["mf_compact"] = malformed;
+            assert!(serde_json::from_value::<super::super::BridgeReceipt>(bad).is_err());
+        }
+        let mut conflicting = receipt.clone();
+        conflicting["probe_inputs"] = json!(1);
+        assert!(session(&conflicting).confirmed_compact_mf(&params).is_none());
+        assert!(session(&receipt).confirmed_probe("MF", &params, 8).is_none());
+        for (field, value) in [("inputs", json!(3)), ("readback", json!([478, 270])), ("readback", json!([1918, 1078]))] {
+            let mut stale = receipt.clone();
+            stale["mf_compact"][field] = value;
+            assert!(session(&stale).confirmed_compact_mf(&params).is_none());
+        }
+    }
+
+    #[test]
+    fn seven_checked_packets_require_matching_nvenc_trial_evidence() {
+        let params = EncodeParams {
+            device: "nvenc".into(),
+            codec: Codec::Hevc,
+            width: 3840,
+            height: 2160,
+            rate: [30000, 1001],
+            bitrate_kbps: 4000,
+            vt_quality_permille: None,
+            profile: "main10".into(),
+            keyint: 60,
+            colour: Colour { primaries: 1, transfer: 1, matrix: 1, range: ColourRange::Limited },
+        };
+        let receipt = json!({
+            "provider":"nvenc","profile":"main10","bit_depth":10,"probe_frames":15,
+            "requested_rate":{"mode":"vbr","average_kbps":4000,"peak_kbps":8000,"buffer_kbits":8000,"driver_readback":false},
+            "live_probe":{"kind":"forced_idr","codec":"hevc","width":3840,"height":2160,"rate":[30000,1001],"keyint":60,"checked_packets":7},
+            "nvenc_trial":{"requested":"lookahead","requested_lookahead":2,"probe_sessions":8,"observed_future_distance":2,
+                "evidence":"repeatable_slice_length_change","driver_readback":false,"quality_verified":false}
+        });
+        let session = |value, reorder| Opened {
+            bridge: Some(serde_json::from_value(value).unwrap()),
+            job: 1,
+            surface: true,
+            codec_config: vec![],
+            delay: 8,
+            reorder,
+            hardware: true,
+            vt_quality_permille: None,
+        };
+        let opened = session(receipt.clone(), 0);
+        assert!(opened.matches_nvenc_trial(Some("lookahead".as_ref()), &params, 10));
+        assert!(!opened.matches_nvenc_trial(Some("temporal".as_ref()), &params, 10));
+        assert!(!opened.matches_nvenc_trial(None, &params, 10));
+        let mut ignored = receipt.clone();
+        ignored["nvenc_trial"] = json!(null);
+        ignored["probe_frames"] = json!(11);
+        ignored["live_probe"]["checked_packets"] = json!(3);
+        let ordinary = session(ignored, 0);
+        assert!(ordinary.matches_nvenc_trial(None, &params, 10));
+        assert!(!ordinary.matches_nvenc_trial(Some("lookahead".as_ref()), &params, 10));
+        let confirm = |value, reorder| session(value, reorder).confirmed_probe("NVENC", &params, 10);
+        assert_eq!(confirm(receipt.clone(), 0), Some(("VBR", 7)));
+        assert!(confirm(receipt.clone(), 1).is_none());
+        let mut contradictory = receipt.clone();
+        contradictory["probe_inputs"] = json!(1);
+        assert!(confirm(contradictory, 0).is_none());
+        for (path, value) in [
+            ("/nvenc_trial", json!(null)),
+            ("/nvenc_trial/observed_future_distance", json!(1)),
+            ("/nvenc_trial/probe_sessions", json!(6)),
+            ("/nvenc_trial/requested", json!("spatial")),
+            ("/nvenc_trial/driver_readback", json!(true)),
+            ("/nvenc_trial/quality_verified", json!(true)),
+            ("/nvenc_trial/evidence", json!("control_only")),
+            ("/probe_frames", json!(11)),
+        ] {
+            let mut changed = receipt.clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            assert!(confirm(changed, 0).is_none(), "{path}");
+        }
     }
 
     #[test]
