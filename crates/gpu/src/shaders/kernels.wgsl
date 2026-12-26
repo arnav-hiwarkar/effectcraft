@@ -431,7 +431,19 @@ fn box_v(@builtin(global_invocation_id) gid: vec3<u32>) {
     box_pass(gid, false);
 }
 
+// Invert p + (i / (n - 1) - 0.5) * sweep along one axis. Expand the
+// source by two pixels for bilinear neighbours and coordinate rounding.
+// With at most 257 taps, |sweep| > 32 and sides <= 30000, even the
+// furthest inverted edge is within 241000 taps. Allow an extra whole tap
+// at both ends for division, product and inverse rounding.
+fn directional_range(pos: i32, side: i32, inv: f32, n: i32) -> vec2<i32> {
+    let a = f32(-2 - pos) * inv + 0.5 * f32(n - 1);
+    let b = f32(side + 1 - pos) * inv + 0.5 * f32(n - 1);
+    return vec2<i32>(i32(floor(min(a, b))) - 1, i32(ceil(max(a, b))) + 2);
+}
+
 // Directional blur (raster::directional_blur). f[0] = (dx, dy, length, samples).
+// f[1].xy = signed tap increments per pixel, zero for unrestricted axes.
 // u[0].xy = symmetric dispatch inset, u[0].z = virtual source padding.
 @compute @workgroup_size(16, 16)
 fn directional(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -446,8 +458,22 @@ fn directional(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dy = P.f[0].y;
     let len = P.f[0].z;
     let n = i32(P.f[0].w);
+    var first = 0;
+    var end = n;
+    let inv = P.f[1].xy;
+    let size = vec2<i32>(textureDimensions(src));
+    if (inv.x != 0.0) {
+        let r = directional_range(p.x - origin.x, size.x, inv.x, n);
+        first = max(first, r.x);
+        end = min(end, r.y);
+    }
+    if (inv.y != 0.0) {
+        let r = directional_range(p.y - origin.y, size.y, inv.y, n);
+        first = max(first, r.x);
+        end = min(end, r.y);
+    }
     var acc = vec4<f32>(0.0);
-    for (var i = 0; i < n; i++) {
+    for (var i = first; i < end; i++) {
         let t = (f32(i) / f32(n - 1) - 0.5) * len;
         acc += sample_bilinear_at_origin(src, f32(p.x) + 0.5 + dx * t, f32(p.y) + 0.5 + dy * t, origin);
     }

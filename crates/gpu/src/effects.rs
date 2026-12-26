@@ -568,6 +568,15 @@ fn directional(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let mut p = Params::default();
     p.f[0] = [dx, dy, length, n as f32];
     p.u[0] = [x, y, pad, 0];
+    // Only invert long sweeps across a smaller source. Dense layers and
+    // adjustments keep the uniform loop. A zero inverse disables that axis.
+    if pad != 0 {
+        let inverse = |axis: f32, side: u32| {
+            let sweep = axis * length;
+            if sweep.abs() > side.max(32) as f32 { (n - 1) as f32 / sweep } else { 0.0 }
+        };
+        p.f[1] = [inverse(dx, b.img.width), inverse(dy, b.img.height), 0.0, 0.0];
+    }
     // The output still owns the full effect extent. Unwritten margins must
     // be clear even if the allocator hands back a previously used texture.
     let out = if x == 0 && y == 0 { e.scratch(w, h) } else { e.image(w, h) };

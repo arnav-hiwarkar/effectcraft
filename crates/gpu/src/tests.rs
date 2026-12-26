@@ -1319,6 +1319,13 @@ fn directional_blur_keeps_odd_layer_edges_and_clear_margins() {
 }
 
 #[test]
+fn long_oblique_blur_preserves_sparse_taps_and_adjustment_normalization() {
+    // Both projections cross the source, with opposite signs and a capped
+    // tap count at full scale. Also cover rotation and depth conversion.
+    effect_case("ec.blur.directional", &[("direction", n(41.125)), ("length", n(157.75))]);
+}
+
+#[test]
 fn gpu_effects_match_cpu() {
     // Sigma 3 px and up and even radii, so the half-scale pass stays on the GPU too (#1939).
     effect_case("ec.blur.gaussian", &[("blurriness", n(14.0))]);
