@@ -1,5 +1,6 @@
 //! Per-export hints for an opt-in VBR experiment. No rendering, file
 //! inspection, device cache or environment mutation during classification.
+use effectcraft_helper_host::video::wire::ErrorCode;
 use effectcraft_project::render_queue::RenderSettings;
 use effectcraft_project::{Comp, FootageKind, ItemKind, LayerSource, Project};
 
@@ -91,7 +92,8 @@ impl Scene {
         // heuristic, not a free VRAM measurement. Cap probe picture count at
         // one quarter of movie pictures before trying multiple sessions.
         let pixels = u64::from(r.width) * u64::from(r.height);
-        let large = pixels >= (3840 * 2160) / if r.bit_depth == 10 { 2 } else { 1 };
+        let sample_bytes = if r.bit_depth == 10 { 2 } else { 1 };
+        let large = pixels >= (3840 * 2160) / sample_bytes;
         let (trial, sessions) = match self {
             Self::Unknown | Self::Flat => ("control", 1),
             Self::Detail => ("temporal", 4),
@@ -101,7 +103,7 @@ impl Scene {
             Self::Overlay => ("temporal-lookahead", 10),
         };
         let short = sessions > 1 && r.frames < sessions * 15 * 4;
-        Ok(Selection { scene: self, trial: if short { "control" } else { trial }, short })
+        Ok(Selection { scene: self, trial: if short { "control" } else { trial }, short, declined: None })
     }
 }
 
@@ -110,10 +112,21 @@ pub(super) struct Selection {
     scene: Scene,
     pub trial: &'static str,
     short: bool,
+    declined: Option<&'static str>,
 }
 
 impl Selection {
+    // A stopped bridge may also return Unsupported for a mismatched
+    // receipt. Never downgrade that error or retry an uncertain failure.
+    pub fn retry(self, problem: &VideoError, running: bool) -> Option<Self> {
+        let unsupported = matches!(problem, VideoError::CachedUnsupported | VideoError::Job { code: ErrorCode::Unsupported, .. });
+        (running && unsupported && self.trial != "control").then_some(Self { declined: Some(self.trial), trial: "control", ..self })
+    }
+
     pub fn describe(self) -> String {
+        if let Some(declined) = self.declined {
+            return format!(", scene estimate {}, {declined} refused, fresh control session accepted", self.scene.label());
+        }
         let guard = if self.short { ", short job" } else { "" };
         format!(", scene estimate {}{guard}, {} selected from composition metadata", self.scene.label(), self.trial)
     }
@@ -169,6 +182,22 @@ mod tests {
         assert_eq!(classify(&comp), Scene::Graphics);
         comp.layers[1].switches.three_d = true;
         assert_eq!(classify(&comp), Scene::Unknown);
+    }
+
+    #[test]
+    fn only_a_clean_unsupported_trial_can_retry_once() {
+        let selection = Selection { scene: Scene::Detail, trial: "temporal", short: false, declined: None };
+        let refused = VideoError::Job { code: ErrorCode::Unsupported, message: String::new() };
+        for error in [refused, VideoError::CachedUnsupported] {
+            let retry = selection.retry(&error, true).unwrap();
+            assert_eq!(retry.trial, "control");
+            assert!(retry.describe().contains(selection.trial));
+            assert!(retry.retry(&error, true).is_none());
+            assert!(selection.retry(&error, false).is_none());
+        }
+        for error in [VideoError::Stopped, VideoError::DeviceBlocked, VideoError::Job { code: ErrorCode::Encoder, message: String::new() }] {
+            assert!(selection.retry(&error, true).is_none());
+        }
     }
 
     #[test]

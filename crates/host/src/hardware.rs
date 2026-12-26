@@ -403,9 +403,6 @@ impl VideoHelperEncoder {
         }
         let selection = if adapter.nvenc_auto { Some(scene.select(r)?) } else { None };
         let mut job = self.try_adapter(adapter, r, by, stop, selection)?;
-        if let Some(selection) = selection {
-            job.description.push_str(&selection.describe());
-        }
         if let Some(trial) = adapter.intel {
             let receipt = job.opened.bridge.as_ref().and_then(|b| b.requested_intel.as_deref());
             let detail = trial
@@ -563,6 +560,18 @@ impl VideoHelperEncoder {
                 (None, None) => helper.open_encoder_bounded(&params, MAX_EXCHANGE),
                 _ => return Err(HardwareRefusal::Declined("conflicting HEVC rate controls".into())),
             };
+            if let Err(problem) = &result
+                && let Some(control) = selection.and_then(|s| s.retry(problem, helper.is_running()))
+            {
+                // The bridge serves one job. Release its pipes and exchange
+                // before launching the only allowed retry on the same budget.
+                drop(helper);
+                running(stop)?;
+                if Instant::now() >= by {
+                    return Err(HardwareRefusal::Declined("no startup time remaining for the NVENC control".into()));
+                }
+                return self.try_adapter(adapter, r, by, stop, Some(control));
+            }
             let opened = match result {
                 Ok(opened) => opened,
                 Err(VideoError::Job { .. }) if cqp.is_some() && !helper.is_running() => {
@@ -663,6 +672,10 @@ impl VideoHelperEncoder {
             };
             if Instant::now() >= by {
                 return Err(HardwareRefusal::Declined("the video helper did not open in time".into()));
+            }
+            let mut description = description;
+            if let Some(selection) = selection {
+                description.push_str(&selection.describe());
             }
             return Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality, guard: plan.map(intent::Plan::guard) });
         }
