@@ -36,7 +36,7 @@ const FRAMES: u64 = 70;
 fn stand_in() {
     let Ok(scenario) = std::env::var(SCENARIO) else { return };
     println!(); // (the test harness may have begun a line)
-    let mut helper = StandIn { scenario, file: None, open: None, encoder: None, ready: vec![], frame: 0 };
+    let mut helper = StandIn { scenario, file: None, open: None, encoder: None, ready: vec![], frame: 0, failed: false };
     for line in std::io::stdin().lock().lines() {
         if !helper.handle(serde_json::from_str(&line.expect("read a request")).expect("parse a request")) {
             break;
@@ -57,6 +57,8 @@ struct StandIn {
     encoder: Option<Encoder>,
     ready: Vec<h264::Packet>,
     frame: u64,
+    /// It reported an error: later frames of the job get no answer.
+    failed: bool,
 }
 
 fn say(reply: &VideoReply) {
@@ -90,6 +92,7 @@ impl StandIn {
             VideoRequest::EncodeOpen(open) => self.open(open),
             VideoRequest::EncodeFrame { job, frame, slot, planes } => self.frame(job, frame, slot, &planes),
             VideoRequest::EncodeFlush { job, out } => self.flush(job, out),
+            VideoRequest::Cancel { .. } if self.is("device_lost_then_crash") => std::process::exit(3),
             VideoRequest::Cancel { job } => say(&VideoReply::Cancelled { job }),
             VideoRequest::EncodeClose { .. } => self.encoder = None,
             VideoRequest::Shutdown => return false,
@@ -173,11 +176,17 @@ impl StandIn {
     }
 
     fn frame(&mut self, job: u64, frame: u64, slot: u32, planes: &[Plane; 3]) {
+        if self.failed {
+            return;
+        }
         if frame == 40 {
             match self.scenario.as_str() {
                 "crash_at_frame" => std::process::exit(3),
                 "hang_at_frame" => hang(),
-                "device_lost" => return say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::DeviceLost, message: "the GPU was reset".into() }),
+                "device_lost" | "device_lost_then_crash" => {
+                    self.failed = true;
+                    return say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::DeviceLost, message: "the GPU was reset".into() });
+                }
                 _ => {}
             }
         }
@@ -230,8 +239,8 @@ impl StandIn {
             }
         }
         if self.is("large") {
-            // A filler NAL unit, which a decoder skips: half a megabyte a frame.
-            let filler = [&(500_000u32).to_be_bytes()[..], &[12], &[0xff; 499_998], &[0x80]].concat();
+            // A filler NAL unit, which a decoder skips: 200 kB a frame.
+            let filler = [&(200_000u32).to_be_bytes()[..], &[12], &[0xff; 199_998], &[0x80]].concat();
             ready.iter_mut().for_each(|p| p.data.extend(&filler));
         }
         let mut at = 0;
@@ -425,6 +434,7 @@ fn after_the_first_frame_every_failure_ends_the_export_and_keeps_the_earlier_ren
             ("crash_at_frame", "stopped"),
             ("hang_at_frame", "did not answer a frame"),
             ("device_lost", "the GPU was reset"),
+            ("device_lost_then_crash", "the GPU was reset"),
             ("crash_at_flush", "stopped"),
             ("hang_at_flush", "in time"),
             ("drops_one", "decoding time"),
@@ -492,11 +502,11 @@ fn a_helper_that_breaks_three_exports_is_not_asked_again() {
     });
 }
 
-/// The exchange file (about 4 MiB here) fits and the movie, padded to 35 MB, does not.
+/// The exchange file (5 MiB here) fits and the movie, padded to 14 MB, does not.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_full_disk_ends_the_export_and_keeps_the_earlier_render() {
-    alone("a_full_disk_ends_the_export_and_keeps_the_earlier_render", Some(16 << 10), || {
+    alone("a_full_disk_ends_the_export_and_keeps_the_earlier_render", Some(8 << 10), || {
         let (dir, path) = earlier();
         let e = export(&HardwareExporter::new(helper("large")), &module(OutputFormat::H264), &path, None, &mut |_| true).expect_err("a full disk");
         assert!(e.contains("i/o"), "{e}");
