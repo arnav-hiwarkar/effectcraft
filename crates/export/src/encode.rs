@@ -7,6 +7,7 @@ mod aac_worker;
 mod even;
 mod period_packets;
 pub(crate) mod priors;
+mod prores_slices;
 mod rows;
 mod surface;
 
@@ -527,6 +528,7 @@ fn independent_sample(packets: &[Packet]) -> bool {
 
 struct ProRes {
     enc: craft_video::prores::Encoder,
+    share_slices: bool,
     profile: craft_video::prores::Profile,
     w: u32,
     h: u32,
@@ -564,7 +566,8 @@ impl ProRes {
             let code = |c| u8::try_from(c).unwrap_or(2);
             cfg.color = craft_video::prores::ColorInfo { primaries: code(primaries), transfer: code(transfer), matrix: code(matrix) };
         }
-        ProRes { enc: craft_video::prores::Encoder::with_config(cfg), profile, w, h, alpha, colr }
+        let share_slices = crate::switch::Exact::ProResSlices.on();
+        ProRes { enc: craft_video::prores::Encoder::with_config(cfg), share_slices, profile, w, h, alpha, colr }
     }
     fn chroma(&self) -> ChromaFormat {
         match self.profile {
@@ -625,6 +628,11 @@ impl VideoEncoder for ProRes {
         let frame = match pixels {
             Pixels::ProRes(frame) => frame.as_ref().map_err(enc)?,
             Pixels::Rgba(rgba) => {
+                if self.share_slices
+                    && let Some(data) = prores_slices::encode(self, rgba)
+                {
+                    return Ok(vec![Packet { data, key: true, cto: 0 }]);
+                }
                 let probe = hints.is_some_and(|p| p.index == index && p.size == (self.w, self.h) && p.repeated_rows.is_some());
                 converted = self.pack_rgba8(rgba, probe)?;
                 &converted
