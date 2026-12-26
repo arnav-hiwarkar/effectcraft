@@ -132,7 +132,8 @@ impl VideoHelperEncoder {
         } else {
             format!("VideoToolbox (hardware and VT rate v1 settings reported by helper, prepared {plan})")
         };
-        Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality, guard: None, hold: None, video: Some(permit) })
+        let probe = Some(EncoderProbe { checked_packets: None, delay_bound_frames: opened.delay });
+        Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality, guard: None, probe, hold: None, video: Some(permit) })
     }
 }
 

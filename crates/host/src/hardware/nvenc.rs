@@ -173,16 +173,25 @@ impl Selection {
 pub(super) struct Movie<'a> {
     encoder: &'a VideoHelperEncoder,
     scene: Scene,
+    graphics: bool,
 }
 
 impl<'a> Movie<'a> {
-    pub fn new(encoder: &'a VideoHelperEncoder, job: &ExportJob) -> Self {
+    pub fn new(encoder: &'a VideoHelperEncoder, job: &ExportJob, _auto_screen: bool) -> Self {
         let scene = job.project.comp(job.item.comp).map_or(Scene::Unknown, |c| Scene::classify(job.project, c, &job.item.settings));
-        Self { encoder, scene }
+        #[cfg(target_os = "linux")]
+        let graphics = _auto_screen && job.project.comp(job.item.comp).is_some_and(|c| software::graphics(c, &job.item.settings));
+        #[cfg(not(target_os = "linux"))]
+        let graphics = false;
+        Self { encoder, scene, graphics }
     }
 }
 
 impl HardwareVideo for Movie<'_> {
+    fn accepts_odd_av1(&self) -> bool {
+        self.encoder.accepts_odd_av1()
+    }
+
     fn fallback_history(&self) -> bool {
         self.encoder.fallback_history()
     }
@@ -207,7 +216,7 @@ impl HardwareVideo for Movie<'_> {
         one_picture: &dyn Fn(Duration) -> bool,
         tail: &dyn Fn(Duration) -> u64,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
-        self.encoder.open_scene(r, stop, self.scene, one_picture, tail)
+        self.encoder.open_scene(r, stop, self.scene, self.graphics, one_picture, tail)
     }
 }
 
