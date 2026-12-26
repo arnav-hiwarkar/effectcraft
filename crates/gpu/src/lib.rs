@@ -103,6 +103,7 @@ use effectcraft_raster::yuv::Yuv420;
 use effectcraft_render::{Accelerator, FxStep, MovieBytes, MoviePack, Pending420, Renderer};
 use effectcraft_time::Tick;
 pub use wgpu;
+pub use yuv::PackedTraffic;
 #[cfg(not(target_arch = "wasm32"))]
 pub use yuv::lease::{PackedConsumer, PackedError, PackedFormat, PackedSubmission};
 
@@ -506,6 +507,16 @@ impl Accelerator for Gpu {
             "gpu transfers: {} uploads ({} bytes), {} readbacks ({} bytes) so far",
             t.uploads, t.upload_bytes, t.readbacks, t.readback_bytes
         );
+        if log::log_enabled!(target: "effectcraft_gpu", log::Level::Debug) {
+            let packed = self.ctx.packed_movie_traffic();
+            if let Some(bpp) = packed.bytes_per_pixel() {
+                log::debug!(
+                    target: "effectcraft_gpu",
+                    "packed movie producer so far {bpp:.3} B/px including {} copy bytes, excluding helper I/O, {packed:?}",
+                    packed.copy_bytes()
+                );
+            }
+        }
         self.ctx.trim_uploads();
         self.ctx.trim_pool();
     }

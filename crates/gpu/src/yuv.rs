@@ -20,7 +20,7 @@ mod surface;
 
 mod movie8;
 mod traffic;
-use traffic::PackedTraffic;
+pub use traffic::PackedTraffic;
 
 pub(crate) struct YuvPipe {
     bgl: wgpu::BindGroupLayout,
@@ -399,9 +399,13 @@ impl Pending<'_> {
     }
 
     fn finish_with<T>(self, read: impl FnOnce(&[u8], &mut u64) -> Result<T, String>) -> Option<T> {
-        let mut copied = 0;
-        let result = self.g.read_queued(self.map, |view| read(view, &mut copied));
-        self.pipe.copied(copied);
+        let result = self.g.read_queued(self.map, |view| {
+            let mut copied = 0;
+            let start = web_time::Instant::now();
+            let output = read(view, &mut copied);
+            self.pipe.copied(copied, start.elapsed());
+            output
+        });
         let planes = result.map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 readback: {err}")).ok()?;
         self.g.check_health().ok()?;
         self.slot.recycle(self.buffers);
@@ -584,7 +588,7 @@ fn submit<'a>(
     }
     e.submit();
     g.check_health().ok()?;
-    yp.submitted(size, active, loads, target);
+    yp.submitted(size, active, loads, u64::from(w) * u64::from(h), target);
     // queue_map installs the queue pin independently of the map callback.
     // The reservation also stays live through the host reader's unmap.
     let map = g.queue_map(buffers.mapped_buffer(), Arc::clone(&slot.pin))

@@ -277,6 +277,10 @@ struct JobState {
     delay: u64,
     /// Frames answered whose packets have not come.
     held: u64,
+    /// Successful input writes only, excluding slot waits, response reads,
+    /// packet writes, exchange reservation and helper-side work.
+    input_bytes: u128,
+    input_write_time: Duration,
 }
 
 pub struct VideoHelper<'a> {
@@ -526,7 +530,18 @@ impl<'a> VideoHelper<'a> {
         self.start_by = None;
         self.state.insert(
             job,
-            JobState { picture, surface, slots, flush, sent: VecDeque::new(), packets: VecDeque::new(), delay: u64::from(delay), held: 0 },
+            JobState {
+                picture,
+                surface,
+                slots,
+                flush,
+                sent: VecDeque::new(),
+                packets: VecDeque::new(),
+                delay: u64::from(delay),
+                held: 0,
+                input_bytes: 0,
+                input_write_time: Duration::ZERO,
+            },
         );
         Ok(Opened { job, surface, codec_config, delay, reorder, hardware, vt_quality_permille, bridge: self.bridge.take() })
     }
@@ -558,7 +573,14 @@ impl<'a> VideoHelper<'a> {
                 Err(e) => return Err(VideoError::Request(e.to_string())),
             }
         };
-        let sent = self.write_picture(job, frame, slot, input).and_then(|request| self.send(&request, self.opts.frame_timeout));
+        let start = Instant::now();
+        let sent = self.write_picture(job, frame, slot, input).and_then(|request| {
+            if let Some(st) = self.state.get_mut(&job) {
+                st.input_write_time = st.input_write_time.saturating_add(start.elapsed());
+                st.input_bytes += u128::from(st.picture.len);
+            }
+            self.send(&request, self.opts.frame_timeout)
+        });
         if matches!(sent, Err(VideoError::Request(_))) {
             // A local failure precedes dispatch. A pipe failure stops the helper instead.
             self.jobs.abandon_frame(job);
@@ -623,7 +645,15 @@ impl<'a> VideoHelper<'a> {
         self.alive()?;
         self.jobs.close(job).map_err(|e| VideoError::Request(e.to_string()))?;
         self.send(&VideoRequest::EncodeClose { job }, self.control_wait())?;
-        self.state.remove(&job);
+        if let Some(st) = self.state.remove(&job) {
+            log::debug!(
+                target: "effectcraft_helper_host",
+                "video exchange job {job} input {} bytes written in {} ns, {} logical read+write bytes on sender",
+                st.input_bytes,
+                st.input_write_time.as_nanos(),
+                2 * st.input_bytes
+            );
+        }
         self.vt = None;
         Ok(())
     }
