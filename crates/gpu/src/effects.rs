@@ -136,9 +136,14 @@ fn needs_cpu(steps: &[FxStep]) -> bool {
     steps.first().is_some_and(|s| !effectcraft_effects::catalog::gpu_supported(s.spec.id, &s.ctx))
 }
 
+pub(crate) enum ChainMode {
+    Atomic,
+    Prefix { original_input: bool },
+}
+
 /// Run a chain of GPU effects (one upload, one readback), quantising after each when `levels`
 /// is set. Deferred keys always describe the entire chain, even for prefix callers.
-pub(crate) fn run_chain(e: &mut Enc, chain: &[FxStep], buf: &Buf, levels: Option<f32>, partial: bool) -> Option<(usize, Buf)> {
+pub(crate) fn run_chain(e: &mut Enc, chain: &[FxStep], buf: &Buf, levels: Option<f32>, mode: ChainMode) -> Option<(usize, Buf)> {
     if !e.g.can_readback() || buf.img.is_empty() || needs_cpu(chain) {
         return None;
     }
@@ -157,8 +162,12 @@ pub(crate) fn run_chain(e: &mut Enc, chain: &[FxStep], buf: &Buf, levels: Option
     }
     let misses = deferred.as_ref().map(|d| d.misses());
     let mut b = GBuf { img: e.g.upload_image(&buf.img)?, offset: buf.offset, scale: buf.scale };
-    let done = advance(e, chain, &mut b, levels, false, None);
-    if done < chain.len() && (!partial || done == 0 || deferred.is_some()) {
+    // Only retain the upload if a composite in this run will actually need it.
+    // An upload after a CPU barrier may already include arbitrary effects.
+    let keep_original = matches!(mode, ChainMode::Prefix { original_input: true }) && chain.iter().any(|s| s.spec.id == "ec.channel.cccomposite");
+    let original = keep_original.then(|| b.clone());
+    let done = advance(e, chain, &mut b, levels, false, original.as_ref());
+    if done < chain.len() && (matches!(mode, ChainMode::Atomic) || done == 0 || deferred.is_some()) {
         return None;
     }
     if let (Some(d), Some(k)) = (&deferred, key) {
@@ -234,7 +243,7 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
         false
     }
 
-    fn gpu_prefix(&mut self, steps: &[FxStep]) -> usize {
+    fn gpu_prefix(&mut self, steps: &[FxStep], _original_input: bool) -> usize {
         if self.require_resident {
             // An isolated draw that declines restarts from its CPU source.
             return if self.gpu(steps) { steps.len() } else { 0 };

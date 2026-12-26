@@ -1409,7 +1409,8 @@ impl<'a> Renderer<'a> {
                 let mut rest = steps.as_slice();
                 while !rest.is_empty() {
                     let t0 = web_time::Instant::now();
-                    let done = target.gpu_prefix(rest).min(rest.len());
+                    let original_input = needs_original && k == 0 && rest.len() == steps.len();
+                    let done = target.gpu_prefix(rest, original_input).min(rest.len());
                     if done > 0 {
                         if let Some(v) = timing.as_deref_mut() {
                             let ms = t0.elapsed().as_secs_f64() * 1e3 / done as f64;
