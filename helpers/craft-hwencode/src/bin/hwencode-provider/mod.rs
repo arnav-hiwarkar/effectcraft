@@ -215,13 +215,14 @@ impl Open {
             }
             end = region.end(end, MAX_FILE).ok()?;
         }
-        let need = first.out.len.checked_mul(DELAY + 1)?;
-        (need <= end).then_some(need)
+        // For small pictures the output minimum can make the drain larger
+        // than both slots. Only the suffix needs extra space in that case.
+        first.out.len.checked_mul(DELAY + 1).filter(|need| *need <= MAX_FILE)
     }
 
     fn check_flush(&self, out: Region, end: u64, file_len: u64) -> Result<()> {
         if out.offset == 0 && end <= file_len && Some(out.len) == self.flush_reuse_bytes() {
-            out.end(0, end)?;
+            out.end(0, file_len)?;
         } else {
             // Old hosts and layouts with gaps require a disjoint region.
             out.end(end, file_len)?;
@@ -886,6 +887,21 @@ mod tests {
             for wrong in [len - 1, len + 1, u64::MAX] {
                 assert!(plan.check_flush(Region { offset: 0, len: wrong }, end, end).is_err());
             }
+            // Larger output reservations need the entire extra suffix.
+            let mut extended = plan.clone();
+            let mut at = 0;
+            for slot in &mut extended.slots {
+                slot.input.offset = at;
+                slot.out.offset = at + input;
+                slot.out.len = input / 2;
+                at = slot.out.offset + slot.out.len;
+            }
+            let larger = Region { offset: 0, len: extended.flush_reuse_bytes().unwrap() };
+            assert!(larger.len > at);
+            let used = extended.validate("qsv", at).unwrap();
+            assert!(extended.check_flush(larger, used, larger.len - 1).is_err());
+            assert!(extended.check_flush(larger, used, larger.len).is_ok());
+
             plan.slots[1].out.offset += 64;
             let padded = plan.validate("qsv", end + 64).unwrap();
             assert!(plan.check_flush(prefix, padded, padded).is_err());

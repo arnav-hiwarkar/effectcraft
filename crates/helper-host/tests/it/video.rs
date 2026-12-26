@@ -232,9 +232,9 @@ impl Fake {
     fn flush(&mut self, job: u64, out: Region) {
         if self.scenario.starts_with("drain_") {
             let end = self.slots.last().unwrap().out.end().unwrap();
-            let reused = self.is("drain_reuse");
+            let reused = self.is("drain_reuse") || self.is("drain_extend");
             assert_eq!(out.offset, if reused { 0 } else { end });
-            assert_eq!(out.len, 2 * self.slots[0].out.len);
+            assert_eq!(out.len, (2 + u64::from(self.is("drain_extend"))) * self.slots[0].out.len);
             assert_eq!(self.file.as_ref().unwrap().metadata().unwrap().len(), end.max(out.end().unwrap()));
         }
         let slow = self.is("slow_flush");
@@ -243,8 +243,13 @@ impl Fake {
         }
         let mut packets = vec![];
         if let Some((pts, bytes)) = self.held.take() {
-            self.write(out.offset, &bytes);
-            packets.push(PacketRef { offset: 0, len: bytes.len() as u64, pts: pts as i64, dts: pts as i64, key: pts == 0 });
+            let offset = match self.scenario.as_str() {
+                "drain_reuse" => self.slots[0].out.offset,
+                "drain_extend" => out.len - bytes.len() as u64,
+                _ => 0,
+            };
+            self.write(out.offset + offset, &bytes);
+            packets.push(PacketRef { offset, len: bytes.len() as u64, pts: pts as i64, dts: pts as i64, key: pts == 0 });
         }
         say(&VideoReply::EncodePackets { job, frame: None, packets: packets.clone() });
         if self.is("double_batch") {
@@ -274,6 +279,11 @@ impl Fake {
                 }
                 if self.is("drain_stale_probe") {
                     reply["live_probe"]["width"] = serde_json::json!(open.width + 2);
+                }
+                if self.is("drain_extend") {
+                    reply["delay"] = serde_json::json!(2);
+                    reply["probe_frames"] = serde_json::json!(5);
+                    reply["flush_reuse_bytes"] = serde_json::json!(3 * self.slots[0].out.len);
                 }
                 if self.is("drain_changed_delay") {
                     reply["delay"] = serde_json::json!(2);
@@ -834,8 +844,8 @@ fn check_retired_slots(exe: &Path) -> bool {
         let mut h = named(cmd)?;
         let p = EncodeParams { device: "nvenc".into(), ..params() };
         let job = h.open_encoder_bounded(&p, budget)?.job;
-        // Leave packets queued until finish. The flush overwrites input
-        // bytes, and earlier frame replies must remain independently owned.
+        // Leave packets queued until finish. The flush can overwrite a
+        // packet region, so frame replies must remain independently owned.
         for frame in 0..6 {
             let (y, u, v) = picture(frame);
             h.submit(job, &Picture { y: &y, u: &u, v: &v })?;
@@ -848,6 +858,13 @@ fn check_retired_slots(exe: &Path) -> bool {
         "video: reusing retired slots preserves all packets including the delayed tail",
         matches!(&legacy, Ok(packets) if packets.len() == 6) && reused == legacy,
         (&legacy, &reused),
+    );
+    let extended = run("drain_extend", 3 << 20);
+    let short = run("drain_extend", (3 << 20) - 1);
+    all &= check(
+        "video: a larger drain uses its last reserved byte and refuses a short budget before input",
+        extended.is_ok() && extended == legacy && matches!(short, Err(VideoError::Job { code: ErrorCode::Unsupported, .. })),
+        (&extended, &short),
     );
     for scenario in ["drain_legacy", "drain_wrong_len", "drain_stale_probe", "drain_changed_delay"] {
         let result = run(scenario, slots);

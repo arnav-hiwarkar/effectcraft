@@ -632,7 +632,6 @@ impl<'a> VideoHelper<'a> {
             && count == 2
             && in_len.is_multiple_of(64)
             && out_len.is_multiple_of(64)
-            && len <= end
             && opened.flush_reuse_bytes(p, picture.bit_depth) == Some(len);
         let flush = Region { offset: if reuse { 0 } else { end }, len };
         let reserved = match flush.end().map(|size| size.max(end)).filter(|size| *size <= max_exchange_bytes) {

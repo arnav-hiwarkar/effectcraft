@@ -166,6 +166,12 @@ Without this capability the host sends each picture in full.
   even while buffering output, the host can opt into at most two slots. This mode also bounds
   the aligned input, output and flush regions per job. If the reported delay makes the flush
   exceed that budget, the host cancels and closes the job before sending any pictures.
+- **Reusing frame slots at flush.** The process bridge can offer `flush_reuse_bytes` in
+  `encode.opened` for two contiguous slots starting at zero. The host requires a matching live
+  hardware probe and exactly `(delay + 1) × slot output length` bytes. It reserves the larger of
+  the slot span and flush length before frame zero. Only after every frame reply is copied out
+  can `encode.flush` use offset zero with that exact length. The helper verifies the layout and
+  file size again. Otherwise the host reserves a separate flush region after the slots.
 - **Replies are in frame order,** `error` replies included.
 - **Control lines** are at most 1 MiB including any stdout prefix and the final newline.
   The host rejects an overlong stdout line before reading its suffix as a new record.
@@ -280,9 +286,9 @@ dedicated to that export can instead be stopped immediately, dropping the whole 
 - **A stopped helper's exchange file is never reused.** A child of the helper can map the exchange
   file too, and on Unix it can leave the process group (`setsid`), so EffectCraft does not try to
   prove that every such process has exited. After a stop it drops the exchange file and gives the
-  next helper a new one, so a stray process can only write into a file nobody reads. Regions are
-  reused only inside one helper process that is still running, after `encode.flushed` or
-  `cancelled`.
+  next helper a new one, so a stray process can only write into a file nobody reads. Within
+  one live helper, reuse across jobs requires `encode.flushed` or `cancelled`. The negotiated
+  slot reuse above applies only to the same job's final flush.
 - **Stopping the helper is bounded.** EffectCraft kills the helper process and waits for it to
   exit for at most 5 s and only within the remaining startup budget during a probe. If the child
   is still running, a background thread waits to reap it so the next adapter can start. Processes the
@@ -340,9 +346,10 @@ The hook is whole-request-or-nothing, and the choice of encoder is made once, be
   honoured, and at the end samples = frames. The slice header parser uses a bounded prefix.
   Dependent HEVC segments require an earlier independent segment. Unsupported slice layouts
   fail closed. Header checks cannot establish reconstruction quality or achieved bitrate.
-- **Bounded memory.** At most 2 pictures in the exchange file (31 MiB at 4K, plus flush space of
-  `(delay + 1) × 3 MiB`), hard limit 256 MiB per job, refused before frame 1 if over. The file is
-  filled when reserved, so a full `/dev/shm` is a refusal, not a failure at frame 40.
+- **Bounded memory.** At most two input pictures in the exchange file, with a 256 MiB per-job
+  limit. At 3840×2160 Main10 with delay eight, negotiated reuse needs 62,208,000 bytes
+  instead of 118,195,200 bytes. The file is filled when reserved so a full `/dev/shm`
+  causes refusal before input.
 - **No hang.** Waits (hello, open, frame, flush) watch the stop flag every 50 ms; a stop kills
   the helper. Frame timeout 30 s; the whole of start-up shares one 30 s deadline for an export
   (not the 600 s load timeout: nobody waits 10 minutes before the first frame).
