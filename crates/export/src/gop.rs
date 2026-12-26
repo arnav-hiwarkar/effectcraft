@@ -4,6 +4,8 @@
 //! one stream: a movie's one decoder would restart at a keyframe on each jump.
 
 mod budget;
+#[cfg(not(target_arch = "wasm32"))]
+mod shards;
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -17,8 +19,11 @@ use crate::{Cx, Result};
 fn workers(om: &OutputModule, w: u32, h: u32, keyint: u64, total: u64, threads: usize) -> usize {
     // Bitrate controllers carry debt across keyframes, even for a closed GOP.
     let quality = match om.format {
-        OutputFormat::WebM if om.webm_codec == WebmVideoCodec::Vp9 => !om.webm_bitrate,
-        OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::WebM => om.codec.rate_control == RateControlMode::Quality,
+        OutputFormat::WebM => match om.webm_codec {
+            WebmVideoCodec::Vp9 => !om.webm_bitrate,
+            WebmVideoCodec::Av1 => om.codec.rate_control == RateControlMode::Quality,
+        },
+        OutputFormat::Hevc | OutputFormat::Av1 => om.codec.rate_control == RateControlMode::Quality,
         _ => false,
     };
     if !quality || keyint == 0 || total <= keyint {
@@ -44,12 +49,14 @@ pub(crate) struct Gops<E, P> {
     buffered: budget::Queued,
     /// Whether the encoders take whole GOPs in turn ([`Gops::batch`]).
     closed: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    shards: Option<shards::Shards<P>>,
 }
 
 /// The first error ends the stream. Discard future packets and their charges even if the
 /// caller holds on to the scheduler after an error or drops a suspended batch.
-struct Batch<'a, P> {
-    ready: &'a mut [VecDeque<(P, usize)>],
+struct Batch<'a, T> {
+    ready: &'a mut [VecDeque<T>],
     buffered: &'a mut budget::Queued,
     complete: bool,
 }
@@ -72,7 +79,11 @@ impl<E: Send, P: Send> Gops<E, P> {
         // Each lane holds a frame while it encodes, so the CPU frames-in-flight cap (#1615)
         // bounds the lanes too.
         let threads = rayon::current_num_threads().min(job.cpu_cap().unwrap_or(usize::MAX));
-        let n = if job.deferred() || job.draws_movies() { 1 } else { workers(job.output, w, h, keyint, frames.end - frames.start, threads) };
+        let n = if job.deferred() || job.draws_movies() || keyint == 0 || !frames.start.is_multiple_of(keyint) {
+            1
+        } else {
+            workers(job.output, w, h, keyint, frames.end.saturating_sub(frames.start), threads)
+        };
         let encoders: Vec<E> = (0..n).map(|_| make()).collect::<Result<_>>()?;
         Ok(Self {
             ready: encoders.iter().map(|_| VecDeque::new()).collect(),
@@ -82,6 +93,9 @@ impl<E: Send, P: Send> Gops<E, P> {
             total: frames.end,
             buffered: budget::Queued::new(n > 1),
             closed: n > 1,
+            #[cfg(not(target_arch = "wasm32"))]
+            shards: (n > 1 && std::env::var("EFFECTCRAFT_GOP_SHARDS").is_ok_and(|v| v == "1"))
+                .then(|| shards::Shards::new(frames, keyint, n, w, h)),
         })
     }
 
@@ -95,6 +109,8 @@ impl<E: Send, P: Send> Gops<E, P> {
             total: 0,
             buffered: budget::Queued::default(),
             closed: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            shards: None,
         }
     }
 
@@ -127,6 +143,10 @@ impl<E: Send, P: Send> Gops<E, P> {
         encode: impl Fn(&mut E, &F, u64) -> Result<(P, usize)> + Sync,
         mut progress: impl FnMut(u64) -> Result<()>,
     ) -> Result<Vec<P>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(shards) = &mut self.shards {
+            return shards.batch(&mut self.encoders, job, range, render, encode, progress).await;
+        }
         let count = if self.closed { self.encoders.len() as u64 } else { 1 };
         let lane = |k: u64| ((k / self.keyint).saturating_sub(self.start) % count) as usize;
         // Auto measures CPU and GPU on the first contiguous batch. Keep its
@@ -283,6 +303,8 @@ mod tests {
             total: 10,
             buffered: pool.queue(),
             closed: true,
+            #[cfg(not(target_arch = "wasm32"))]
+            shards: None,
         }
     }
 
