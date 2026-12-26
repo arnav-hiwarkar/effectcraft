@@ -1,0 +1,39 @@
+name: Cross-container AV1 pressure
+on:
+  push:
+    branches: [10wh/astra50-fanout2]
+permissions:
+  contents: read
+concurrency:
+  group: astra50-fanout2-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  parity:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Verify candidate, formatting and AV1 queue behaviour
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          rustfmt --edition 2024 --config skip_children=true --check crates/export/src/out/storage.rs crates/export/src/webm/cluster.rs crates/export/src/webm_av1/fanout.rs crates/export/tests/it/av1_fanout.rs
+          cargo test --locked -p effectcraft-export --lib --test it -- av1_fanout av1_ladder webm_av1::fanout a_refused_opus_track async_movies webm::cluster --nocapture
+      - name: Exercise ordered publication with async file workers
+        env:
+          EFFECTCRAFT_ASYNC_IO: '1'
+        run: |
+          cargo test --locked -p effectcraft-export --test it -- av1_fanout a_refused_opus_track --nocapture
+          cargo test --locked -p effectcraft-engine --lib -- render_queue::fanout
+          cargo check --locked -p effectcraft-host
+      - name: Lint export code and tests
+        run: cargo clippy --locked -p effectcraft-export --all-targets

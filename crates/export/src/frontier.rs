@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 
 use crate::{Channels, Comp, ExportError, Job, Progress, RenderLog, Report, io, wants_audio};
 
+mod adaptive;
+pub use adaptive::export_adaptive_async;
+
 mod audit;
 mod pictures;
 pub mod ranked;
