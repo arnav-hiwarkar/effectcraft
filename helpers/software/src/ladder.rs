@@ -153,17 +153,13 @@ pub fn encode(
     ivf_header(output, request)?;
     for run in &runs {
         process::check_cancel(cancel)?;
-        let local = Request { frames: run.frames, ..request };
+        // Both recipes use the same pinned aomenc. Keep the requested
+        // denominator in the receipt as well as in the process arguments.
+        let provider = if run.denominator == FULL { request.provider } else { Provider::AomAv1Superres(run.denominator) };
+        let local = Request { provider, frames: run.frames, ..request };
+        local.validate()?;
         let slots = ring::Slots::reusable(local, 32 << 20)?;
         let mut receipt = DrainReceipt::new(local, install.expected_sha256, slots.usage);
-        let denom = run.denominator;
-        if denom != FULL {
-            receipt.argv.splice(0..0, [
-                "--superres-mode=1".into(),
-                format!("--superres-denominator={denom}"),
-                format!("--superres-kf-denominator={denom}"),
-            ]);
-        }
         process::stream(
             &binary,
             &mut receipt,
