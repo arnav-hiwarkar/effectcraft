@@ -195,6 +195,49 @@ fn late_kernel_decline_keeps_the_completed_prefix() {
     }
 }
 
+/// The matte is CPU-only. The HDR setting on Lumetri declines within a
+/// GPU-capable run. Neither boundary should send an intervening grade
+/// across the bus, including when the stack starts with a CPU buffer.
+#[test]
+fn short_grades_between_cpu_effects_share_one_round_trip() {
+    let Some(g) = gpu() else { return };
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        let mut s = Scene::new(depth);
+        let mut layer = s.footage(77, 43);
+        s.effect(&mut layer, "ec.obsolete.mochashape", &[]);
+        s.effect(&mut layer, "ec.control.slider", &[]);
+        s.effect(&mut layer, "ec.color.lumetri", &[("highDynamicRange", Value::Bool(true))]);
+        s.effect(&mut layer, "ec.channel.invert", &[("blend", n(31.0))]);
+        s.effect(&mut layer, "ec.control.point", &[]);
+        s.effect(&mut layer, "ec.color.tint", &[("amount", n(48.0))]);
+        s.effect(&mut layer, "ec.color.lumetri", &[("highDynamicRange", Value::Bool(true))]);
+        s.effect(&mut layer, "ec.channel.invert", &[]);
+        s.effect(&mut layer, "ec.obsolete.mochashape", &[]);
+        s.push(layer);
+        let r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() }).with_accel(Some(g));
+        let ctx = r.eval_ctx(s.cid, Tick::ZERO).unwrap();
+        let layer = ctx.comp.layers.iter().next().unwrap();
+        let cpu = r.with_accel(None).layer_input(&ctx, layer, usize::MAX).unwrap();
+        let before = g.ctx.transfer_stats();
+        let host = r.layer_input(&ctx, layer, usize::MAX).unwrap();
+        let after = g.ctx.transfer_stats();
+        assert_eq!((after.uploads, after.readbacks), (before.uploads, before.readbacks));
+        assert_eq!(host.img, cpu.img);
+
+        let input = r.layer_input(&ctx, layer, 0).unwrap();
+        let src = g.ctx.upload_image(&input.img).unwrap();
+        let mut e = crate::context::Enc::new(&g.ctx);
+        let mut fx = crate::effects::GpuFx::new(&mut e, src, input.offset, input.scale, r.pipe().levels);
+        let before = g.ctx.transfer_stats();
+        r.run_layer_effects_on(&ctx, layer, &mut fx);
+        let (out, offset, scale) = fx.finish().unwrap();
+        let after = g.ctx.transfer_stats();
+        assert_eq!((after.uploads - before.uploads, after.readbacks - before.readbacks), (1, 1));
+        assert_eq!((offset, scale), (cpu.offset, cpu.scale));
+        assert_eq!(e.download(&out).unwrap(), cpu.img);
+    }
+}
+
 /// A second composite still needs the input from before inversion and padding.
 /// A missing explicit Top Layer forces the CPU route, which must see that same image.
 #[test]
