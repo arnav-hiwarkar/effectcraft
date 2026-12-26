@@ -999,7 +999,7 @@ impl<'a> Renderer<'a> {
             if !matte_bounds_safe(&matte, drawn, bounds) {
                 // A nonfinite matte can change even transparent pixels outside the
                 // crop. Restore them without evaluating the layer or matte twice.
-                iso = iso.crop(-i64::from(x), -i64::from(y), size.0, size.1);
+                iso = iso.into_crop(-i64::from(x), -i64::from(y), size.0, size.1);
                 (x, y) = (0, 0);
             }
             let (dx, dy) = (i64::from(x) - i64::from(mx), i64::from(y) - i64::from(my));
@@ -1202,7 +1202,7 @@ impl<'a> Renderer<'a> {
         if let Some((dx, dy)) =
             effectcraft_effects::adjustment_crop(adjusted.offset, o, (adjusted.img.width, adjusted.img.height), (canvas.width, canvas.height))
         {
-            adjusted.img = adjusted.img.crop(dx, dy, canvas.width, canvas.height);
+            adjusted.img = adjusted.img.into_crop(dx, dy, canvas.width, canvas.height);
         }
         if let Some(c) = self.pipe.to_blend() {
             color::convert(&mut adjusted.img, &c);
