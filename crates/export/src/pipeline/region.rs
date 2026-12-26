@@ -74,7 +74,7 @@ fn rotated_odd_crop_agrees_with_full_canvas_before_and_after_packing() {
         let source = full.ladder_source(full.comp().unwrap(), 3).unwrap();
         let shared = clipped.ladder_source(comp, 3).unwrap();
         assert!(shared == source, "ladder crop changed with clipping");
-        assert!(clipped.resize_cropped(shared, w, h) == expected);
+        assert!(clipped.resize_cropped(shared, expected.width, expected.height) == expected);
         let reference = input.pack(&full, comp, &expected, Channels::Rgb, w, h);
         let packed = clipped.cpu_sink_frames(comp, vec![3], (w, h), input);
         assert_eq!(packed[0].planes(bits, w, h).unwrap(), reference.planes(bits, w, h).unwrap());
