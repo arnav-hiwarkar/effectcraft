@@ -297,10 +297,8 @@ fn eligible(job: &Job<'_>, comp: &Comp) -> bool {
     let color = &job.project.settings;
     let rate = comp.frame_rate;
     job.accel.is_none()
-        && job.expr.is_none()
         && job.options.hardware.is_none()
         && job.options.kept.is_none()
-        && job.options.caches.is_none()
         && job.project.item(job.comp).is_some_and(|i| i.proxy.is_none())
         && !job.output.crop.enabled
         && !job.output.resize.enabled
@@ -328,6 +326,13 @@ fn eligible(job: &Job<'_>, comp: &Comp) -> bool {
 }
 
 fn native_plan<'a>(job: &'a Job<'_>, comp: &Comp) -> Option<ExportPlan<'a>> {
+    if job.expr.is_some() || job.options.caches.is_some() {
+        return None;
+    }
+    movie_plan(job, comp)
+}
+
+fn movie_plan<'a>(job: &'a Job<'_>, comp: &Comp) -> Option<ExportPlan<'a>> {
     if job.project.settings.bit_depth != BitDepth::Bpc8 || !eligible(job, comp) {
         return None;
     }
@@ -348,7 +353,7 @@ pub(crate) struct Card {
 /// since this path substitutes the actual solid colour for the rendered source.
 pub(crate) fn cards(job: &Job<'_>, previous: Option<u64>, frames: &[u64]) -> Option<Vec<Vec<Card>>> {
     let comp = job.project.comp(job.comp)?;
-    if !eligible(job, comp) || frames.is_empty() || frames.len() > MAX_FRAMES as usize || !job.output.format.is_movie() {
+    if job.expr.is_some() || job.options.caches.is_some() || !eligible(job, comp) || frames.is_empty() || frames.len() > MAX_FRAMES as usize || !job.output.format.is_movie() {
         return None;
     }
     let plan = ExportPlan::compile(job).ok()?;
@@ -389,8 +394,8 @@ pub(crate) fn cards(job: &Job<'_>, previous: Option<u64>, frames: &[u64]) -> Opt
 }
 
 /// A slot names one complete picture, never a coded sample. When supplied, the
-/// preceding movie picture occupies slot zero and needs no draw. GOP calls
-/// supply no predecessor and can request sparse indices in any order.
+/// retained picture occupies slot zero and needs no draw. GOP passes can
+/// request sparse indices in any order.
 pub(crate) struct ExactBatch {
     pub draw: Vec<u64>,
     pub slots: Vec<usize>,
@@ -399,30 +404,44 @@ pub(crate) struct ExactBatch {
 impl ExactBatch {
     pub fn new(job: &Job<'_>, previous: Option<u64>, frames: &[u64]) -> Option<Self> {
         let comp = job.project.comp(job.comp)?;
+        Self::classify(job, comp, native_plan(job, comp)?, previous, frames)
+    }
+
+    /// A queue attaches layer caches and an expression host even to generated
+    /// artwork. Neither is a source of proof. Require an expression-free tree
+    /// and keep the completed planes and packets private to this Cx.
+    pub(crate) fn for_pass(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64]) -> Option<Self> {
+        if !cx.options.strict_footage || cx.options.staged_timeline || !cx.sound() || cx.kept.is_some() {
+            return None;
+        }
+        let job = cx.job;
+        let comp = job.project.comp(job.comp)?;
+        Self::classify(job, comp, movie_plan(job, comp)?, previous, frames)
+    }
+
+    fn classify(job: &Job<'_>, comp: &Comp, plan: ExportPlan<'_>, previous: Option<u64>, frames: &[u64]) -> Option<Self> {
         if frames.is_empty() || frames.len() > MAX_FRAMES as usize || !job.output.format.is_movie() {
             return None;
         }
-        let plan = native_plan(job, comp)?;
         let mut inputs = Vec::new();
         inputs.try_reserve_exact(comp.layers.len()).ok()?;
         for (i, layer) in comp.layers.iter().enumerate() {
             if cancelled(job.options.stop) || comp.layers.iter().take(i).any(|l| l.id == layer.id) || !independent(layer) || !plain_properties(layer, true) {
                 return None;
             }
-            match layer.source {
+            let tint = match layer.source {
                 LayerSource::Solid { item } => {
                     let source = job.project.item(item)?;
                     let ItemKind::Solid(s) = &source.kind else { return None };
                     if source.proxy.is_some() || s.width == 0 || s.height == 0 || s.pixel_aspect != 1.0 || !s.color.iter().all(|v| (0.0..=1.0).contains(v)) {
                         return None;
                     }
+                    pointwise_stack(layer, &mut Hash128::default())?
                 }
-                LayerSource::Shape if fixed_shape(layer.props.sub("contents")?, 8, &mut 256) => {}
+                LayerSource::Shape if fixed_shape(layer.props.sub("contents")?, 8, &mut 256) => pointwise_stack(layer, &mut Hash128::default())?,
+                LayerSource::Text if fixed_title(job, comp, layer) => None,
                 _ => return None,
-            }
-            // The same flat, history-free colour kernels as the tile proof.
-            // Only the last Tint control may vary. The hash is never compared.
-            let tint = pointwise_stack(layer, &mut Hash128::default())?;
+            };
             let tr = layer.transform()?;
             inputs.push((layer, tr.get("position")?, tr.get("opacity")?, tint));
         }
@@ -487,6 +506,34 @@ impl ExactBatch {
         }
         Some(Self { draw, slots })
     }
+}
+
+/// Whole-picture equality permits spatial filters, unlike a tile proof.
+/// Only these two built-ins read a fixed local parameter set and no clock,
+/// files or neighbouring frames. Position and opacity are sampled separately.
+fn fixed_title(job: &Job<'_>, comp: &Comp, layer: &Layer) -> bool {
+    let (Some(text), Some(fx)) = (layer.props.sub("text"), layer.effects()) else { return false };
+    let fixed = |p: &Property| p.expr.is_none() && p.keys.is_empty() && !matches!(p.value, Value::Layer(_));
+    let flat = |g: &PropGroup| g.children.len() <= 24 && g.children.iter().all(|n| n.as_prop().is_some_and(fixed));
+    if text.children.len() != 5
+        || !matches!(text.kind, GroupKind::Plain)
+        || !text.get("sourceText").is_some_and(fixed)
+        || !text.get("perChar3d").is_some_and(|p| fixed(p) && matches!(p.value, Value::Bool(false)))
+        || !text.sub("animators").is_some_and(|g| g.children.is_empty())
+        || !text.sub("pathOptions").is_some_and(flat)
+        || !text.sub("moreOptions").is_some_and(flat)
+        || fx.children.len() > MAX_EFFECTS
+        || !fx.children.iter().all(|n| {
+            n.as_group().is_some_and(|g| {
+                matches!(&g.kind, GroupKind::Effect { effect } if matches!(effect.as_str(), "ec.perspective.dropshadow" | "ec.stylize.glow"))
+                    && flat(g)
+            })
+        })
+    {
+        return false;
+    }
+    let ctx = EvalCtx::new(job.project, job.comp, comp, Tick::ZERO);
+    effectcraft_render::text::plain_bundled_text(&ctx, layer)
 }
 
 /// Allow only known geometric primitives and paints. A negative list of
@@ -623,8 +670,8 @@ fn keys(p: &Property, valid: impl Fn(&Value) -> bool) -> bool {
 
 fn plain_properties(layer: &Layer, sample_opacity: bool) -> bool {
     let root = &layer.props;
-    let shape = matches!(layer.source, LayerSource::Shape);
-    if !matches!(root.kind, GroupKind::Plain) || root.children.len() != 4 + usize::from(shape) {
+    let content = matches!(layer.source, LayerSource::Shape | LayerSource::Text);
+    if !matches!(root.kind, GroupKind::Plain) || root.children.len() != 4 + usize::from(content) {
         return false;
     }
     // Require all four groups exactly once. No styles, remap, masks,
@@ -722,6 +769,61 @@ mod tests {
     use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
     use effectcraft_project::{Keyframe, Project, Solid, build};
     use effectcraft_time::FrameRate;
+
+    #[test]
+    fn queue_title_holds_require_static_effects_and_a_bundled_face() {
+        let rate = FrameRate::FPS_25;
+        let mut project = Project::default();
+        let mut comp = Comp::new(128, 64, rate, rate.tick_of(12));
+        let mut title = build::layer(&mut project, &comp, "Title", LayerSource::Text, (128, 64), None);
+        let Value::Text(doc) = &mut title.props.prop_mut("text/sourceText").unwrap().value else { panic!() };
+        doc.text = "Title".into();
+        let mut ids = build::Ids(&mut project.next_id);
+        for name in ["ec.perspective.dropshadow", "ec.stylize.glow"] {
+            let fx = effectcraft_effects::instantiate(effectcraft_effects::find(name).unwrap(), &mut ids, name, [128.0, 64.0]);
+            title.props.sub_mut("effects").unwrap().children.push(fx.into());
+        }
+        comp.layers.push(title);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let cache = effectcraft_render::LayerCache::new(1024);
+        let plan = |project: &Project| {
+            let job = Job {
+                project,
+                comp: id,
+                settings: &RenderSettings::default(),
+                output: &OutputModule::for_format(OutputFormat::Hevc),
+                path: "title.mp4",
+                expr: None,
+                footage: &effectcraft_render::NoFootage,
+                accel: None,
+                nested_switches: true,
+                sink: None,
+                options: crate::JobOptions {
+                    strict_footage: true,
+                    caches: Some(crate::JobCaches { cpu: &cache, gpu: &cache }),
+                    ..Default::default()
+                },
+            };
+            ExactBatch::for_pass(&crate::Cx::new(&job), Some(1), &[3, 4, 5])
+        };
+        assert!(plan(&project).unwrap().draw.is_empty());
+        let mut changed = project.clone();
+        let props = &mut changed.comp_mut(id).unwrap().layers[0].props;
+        props.prop_mut("effects/#1/softness").unwrap().keys = [(3, 0.0), (4, 10.0), (5, 0.0)]
+            .into_iter()
+            .map(|(i, v)| Keyframe::new(rate.tick_of(i), Value::Scalar(v)))
+            .collect();
+        assert!(plan(&changed).is_none());
+        let mut changed = project.clone();
+        let animator = build::text_animator(&mut build::Ids(&mut changed.next_id), "Animator", vec![]);
+        let props = &mut changed.comp_mut(id).unwrap().layers[0].props;
+        props.sub_mut("text").unwrap().sub_mut("animators").unwrap().children.push(animator.into());
+        assert!(plan(&changed).is_none());
+        let props = &mut project.comp_mut(id).unwrap().layers[0].props;
+        let Value::Text(doc) = &mut props.prop_mut("text/sourceText").unwrap().value else { panic!() };
+        doc.font = "External".into();
+        assert!(plan(&project).is_none());
+    }
 
     #[test]
     fn exact_batch_checks_every_layer_even_when_trimmed_and_rejects_untracked_reads() {
