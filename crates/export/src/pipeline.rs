@@ -373,6 +373,8 @@ struct GopHold {
     index: u64,
     to: Yuv420,
     picture: Arc<Frame420>,
+    /// What it was drawn from, for a job that keeps what it encodes.
+    files: Option<ReadFiles>,
     _reservation: Arc<dyn effectcraft_render::memory::MemoryHolder>,
 }
 
@@ -381,11 +383,11 @@ impl GopHold {
         budget.unwrap_or(usize::MAX).min(16 << 20)
     }
 
-    fn retain(index: u64, to: Yuv420, picture: &Arc<Frame420>, budget: Option<usize>) -> Option<Self> {
+    fn retain(index: u64, to: Yuv420, picture: &Arc<Frame420>, files: Option<ReadFiles>, budget: Option<usize>) -> Option<Self> {
         let Frame420::Bits8(p) = picture.as_ref() else { return None };
         let bytes = p.y.capacity().checked_add(p.u.capacity())?.checked_add(p.v.capacity())?;
         let reservation = crate::reuse::Reservation::admit(bytes, Some(Self::limit(budget)))?;
-        Some(Self { index, to, picture: Arc::clone(picture), _reservation: reservation })
+        Some(Self { index, to, picture: Arc::clone(picture), files, _reservation: reservation })
     }
 }
 
@@ -397,7 +399,7 @@ impl<T> Held<T> {
     }
 
     pub fn new() -> Held<T> {
-        let certify = !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_AFFINE").is_ok_and(|v| v == "1");
+        let certify = crate::switch::Exact::Affine.on();
         Held { last: Mutex::new(None), rects: DrawnRects::default(), looks: Mutex::default(), certify }
     }
 }
@@ -565,6 +567,8 @@ pub(crate) struct Cx<'a> {
     retained_gop_picture: Mutex<Option<GopHold>>,
     card_movers: std::sync::OnceLock<Option<Vec<effectcraft_project::LayerId>>>,
     exact_holds: bool,
+    /// One policy for every encoder lane, restart and retained group address.
+    pub(crate) av1_hold_requested: bool,
     pub(crate) splice_replay: bool,
     sparse_tiles: bool,
     cpu_sink: bool,
@@ -741,11 +745,8 @@ impl<'a> Cx<'a> {
             project,
             object_matte_warning: std::sync::Once::new(),
             caches,
-            effect_plan: (!cfg!(target_arch = "wasm32")
-                && job.options.strict_footage
-                && frame_times.is_none()
-                && std::env::var("EFFECTCRAFT_TESSERA_LICM").is_ok_and(|v| v == "1"))
-            .then(EffectPlan::default),
+            effect_plan: (!cfg!(target_arch = "wasm32") && job.options.strict_footage && frame_times.is_none() && crate::switch::Exact::EffectPlan.on())
+                .then(EffectPlan::default),
             number: JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             choice: Mutex::new(None),
             gpu_frames: Mutex::new(None),
@@ -755,11 +756,12 @@ impl<'a> Cx<'a> {
             cpu_frames: Mutex::new(None),
             free: Default::default(),
             gop_holds: Default::default(),
-            sparse_tiles: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_TILES").is_ok_and(|v| v == "1"),
+            sparse_tiles: crate::switch::Exact::Tiles.on(),
             retained_gop_picture: Mutex::default(),
             card_movers: Default::default(),
+            av1_hold_requested: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_AV1_HOLDS").is_ok_and(|v| v == "1"),
             splice_replay: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_SPLICE_REPLAY").is_ok_and(|v| v == "1"),
-            exact_holds: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_HOLDS").is_ok_and(|v| v == "1"),
+            exact_holds: crate::switch::Exact::Holds.on(),
             gpu_fused_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_FUSED_RESIZE").is_ok_and(|v| v == "1"),
             cpu_sink: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_SINK").is_ok_and(|v| v == "1"),
             frame_times,
@@ -964,6 +966,19 @@ impl<'a> Cx<'a> {
 
     pub fn comp(&self) -> Option<&Comp> {
         self.project.comp(self.job.comp)
+    }
+
+    pub(crate) fn av1_holds(&self) -> bool {
+        use effectcraft_project::render_queue::{CodecProfile, RateControlMode, WebmVideoCodec};
+
+        let output = self.output;
+        self.av1_hold_requested
+            && (output.format == OutputFormat::Av1 || (output.format == OutputFormat::WebM && output.webm_codec == WebmVideoCodec::Av1))
+            && output.codec.rate_control == RateControlMode::Quality
+            // A deep witness has a fallible per-lane reservation. Keep a
+            // retained group's policy independent of temporary memory pressure.
+            && (self.kept.is_none() || output.codec.profile == CodecProfile::Main)
+            && self.comp().is_some_and(|c| output.keyint(self.settings.rate(c).as_f64()) >= 3)
     }
 
     /// Whether the job's frames can read movie footage: a layer's, a nested comp's, a Media
@@ -2013,8 +2028,8 @@ impl<'a> Cx<'a> {
     /// attribute to another frame, temporal effects, shutter samples or expression evaluation.
     fn gop_hold_source(&self, comp: &Comp) -> bool {
         use effectcraft_project::{AutoOrient, FrameBlend, GroupKind, ItemKind, LayerSource, Node};
-        self.job.accel.is_none()
-            && self.job.options.hardware.is_none()
+        // (the caller checks that the CPU draws: an attached GPU does not matter)
+        self.job.options.hardware.is_none()
             && self.job.options.strict_footage
             && self.frame_times.is_none()
             && self.project.settings.bit_depth == BitDepth::Bpc8
@@ -2111,7 +2126,6 @@ impl<'a> Cx<'a> {
         (self.can_hold()
             && self.job.options.strict_footage
             && self.frame_times.is_none()
-            && self.kept.is_none()
             && self.choice()?.renderer == crate::JobRenderer::Cpu
             && std::ptr::eq(comp, self.comp()?)
             && (w, h) == (comp.width, comp.height)
@@ -2119,6 +2133,36 @@ impl<'a> Cx<'a> {
             && !to.dither
             && matches!(to.codes, Codes420::Eight | Codes420::EightMean))
         .then_some(to)
+    }
+
+    /// `draw` with the CPU `renderer`, noting what frame `k` was drawn from in a job that keeps
+    /// what it encodes.
+    fn drawn_noting<T>(&self, k: u64, renderer: &Renderer<'_>, draw: impl FnOnce(&Renderer<'_>) -> T) -> T {
+        let Some(log) = self.kept.as_ref().map(|k| k.log()) else { return draw(renderer) };
+        let out = {
+            let mut own = self.renderer_on(crate::JobRenderer::Cpu);
+            own.reads = Some(&log);
+            draw(&own)
+        };
+        self.note_reads(k, Some(log));
+        out
+    }
+
+    /// What each slot of an exact batch was drawn from: the carried picture, then the frames drawn.
+    fn slot_files(&self, carried: Option<Option<ReadFiles>>, drawn: &[u64]) -> Vec<Option<ReadFiles>> {
+        carried.into_iter().chain(drawn.iter().map(|&k| self.kept.as_ref()?.files(k))).collect()
+    }
+
+    /// A frame that shows a slot's picture was drawn from the slot's files. Where those are not
+    /// known the frame has no record, and what is encoded from it is not kept for a later export.
+    fn note_slots(&self, ks: &[u64], slots: &[usize], files: &[Option<ReadFiles>]) {
+        let Some(kept) = &self.kept else { return };
+        for (&k, &slot) in ks.iter().zip(slots) {
+            match files.get(slot).cloned().flatten() {
+                Some(files) => kept.note(k, files),
+                None => kept.forget(k),
+            }
+        }
     }
 
     /// Draw whole references through the same packed CPU path as shared().
@@ -2132,9 +2176,9 @@ impl<'a> Cx<'a> {
             last.as_ref()
                 .filter(|b| b.proof == Some(Proof::Whole(self.number)) && b.frame.checked_add(1) == Some(first))
                 .filter(|b| matches!(b.picture.as_ref(), Pixels::Yuv420(mode, Frame420::Bits8(p)) if *mode == to && p.fits(w, h)))
-                .map(|b| (b.frame, Arc::clone(&b.picture)))
+                .map(|b| (b.frame, Arc::clone(&b.picture), b.files.clone()))
         };
-        let batch = crate::cert::ExactBatch::new(self.job, carry.as_ref().map(|c| c.0), ks)?;
+        let batch = crate::cert::ExactBatch::for_pass(self, carry.as_ref().map(|c| c.0), ks)?;
         // Keep partial redraws for moving batches. A cold singleton can seed
         // the next window even under a one-frame admission cap.
         if (batch.draw.len() == ks.len() && (ks.len() > 1 || carry.is_some())) || !self.can_hold() {
@@ -2143,11 +2187,15 @@ impl<'a> Cx<'a> {
         self.caches.of(crate::JobRenderer::Cpu).next_batch();
         let draw = |k, _| {
             let FrameSample::Progressive(t) = self.job.settings.sample(comp, k) else { return None };
-            Some(renderer.comp_frame_cpu_packed(self.job.comp, t, Pack::Over(comp.background)))
+            let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
+            Some(self.drawn_noting(k, &renderer, |r| r.comp_frame_cpu_packed(self.job.comp, t, Pack::Over(comp.background))))
         };
+        let drawn = batch.draw.clone();
         let mut pictures = Vec::with_capacity(batch.draw.len() + usize::from(carry.is_some()));
-        if let Some((_, picture)) = carry {
+        let mut carried = None;
+        if let Some((_, picture, files)) = carry {
             pictures.push(picture);
+            carried = Some(files);
         }
         let made = self.render_frames(batch.draw, draw, |_, rgba| {
             let rgba = rgba?;
@@ -2161,7 +2209,10 @@ impl<'a> Cx<'a> {
             return None;
         }
         let out = batch.slots.iter().map(|&i| pictures.get(i).cloned()).collect::<Option<Vec<_>>>()?;
-        let last = Last { frame, proof: Some(Proof::Whole(self.number)), key: None, picture: Arc::clone(out.last()?), files: None };
+        let files = self.slot_files(carried, &drawn);
+        self.note_slots(ks, &batch.slots, &files);
+        let files = batch.slots.last().and_then(|&slot| files.get(slot).cloned().flatten());
+        let last = Last { frame, proof: Some(Proof::Whole(self.number)), key: None, picture: Arc::clone(out.last()?), files };
         *held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(last);
         Some(out)
     }
@@ -2173,13 +2224,9 @@ impl<'a> Cx<'a> {
 
         if to.codes == Codes420::Eight
             && !self.cpu_sink
-            && let Some(movers) = self.card_movers.get_or_init(|| {
-                if std::env::var("EFFECTCRAFT_TESSERA_CARD_HOLDS").is_ok_and(|v| v == "1") {
-                    self.timed(Stage::Render, || crate::cert::card_movers(self.job))
-                } else {
-                    None
-                }
-            })
+            && let Some(movers) = self
+                .card_movers
+                .get_or_init(|| if crate::switch::Exact::CardHolds.on() { self.timed(Stage::Render, || crate::cert::card_movers(self.job)) } else { None })
         {
             return self.timed(Stage::Render, || self.card_frames(comp, ks, to, movers));
         }
@@ -2213,6 +2260,7 @@ impl<'a> Cx<'a> {
             return None;
         }
         let input = Input::Yuv420(to);
+        let drawn = batch.draw.clone();
         let pictures = if batch.draw.is_empty() {
             Vec::new()
         } else if self.use_cpu_sink(Channels::Rgb, input) {
@@ -2235,6 +2283,8 @@ impl<'a> Cx<'a> {
             planes.push(Arc::new(frame));
         }
         let out = batch.slots.iter().map(|&i| planes.get(i).cloned().map(Pixels::Held420)).collect::<Option<Vec<_>>>()?;
+        let files = self.slot_files(carry.as_ref().map(|c| c.files.clone()), &drawn);
+        self.note_slots(ks, &batch.slots, &files);
         if hit {
             let reused = batch.slots.iter().filter(|&&s| s == 0).count();
             log::debug!(target: "effectcraft_export", "Certified GOP carry from {previous:?} supplied {reused} of {} pictures", ks.len());
@@ -2243,7 +2293,8 @@ impl<'a> Cx<'a> {
             drop(planes);
             drop(carry);
             let Pixels::Held420(picture) = out.get(i)? else { return None };
-            let retained = GopHold::retain(*ks.get(i)?, to, picture, self.options.cache_budget);
+            let files = batch.slots.get(i).and_then(|&slot| files.get(slot).cloned().flatten());
+            let retained = GopHold::retain(*ks.get(i)?, to, picture, files, self.options.cache_budget);
             *slot() = retained;
         }
         Some(out)
@@ -3279,7 +3330,7 @@ mod tests {
     }
 
     /// An accelerator that renders nothing itself (the tests only check whether frames are capped).
-    struct NoAccel;
+    pub(super) struct NoAccel;
     impl effectcraft_render::Accelerator for NoAccel {
         fn name(&self) -> String {
             "none".into()
@@ -4771,6 +4822,88 @@ mod tests {
         let reads = kept_cx.kept.as_ref().unwrap();
         assert_eq!(reads.files(0).unwrap().since(), reads.files(8).unwrap().since());
         assert!(reads.files(4).is_some());
+    }
+
+    /// The app attaches a GPU, layer caches and a disk cache to every export. A job that settled on
+    /// the CPU still reuses equal pictures, and each frame has a record of what it was drawn from.
+    #[test]
+    fn exact_holds_reach_a_queue_job_with_a_gpu_and_a_disk_cache_attached() {
+        use effectcraft_color::Label;
+        use effectcraft_project::render_queue::RenderSettings;
+        use effectcraft_project::{ItemKind, Keyframe, LayerSource, Value, build};
+        use effectcraft_render::{LayerCache, NoFootage, disk_cache::DiskCache, passes::block_on};
+        use effectcraft_time::FrameRate;
+
+        let rate = FrameRate::FPS_25;
+        let mut project = Project::default();
+        project.settings.gpu_acceleration = true;
+        let mut comp = Comp::new(32, 16, rate, Tick::from_seconds_f64(1.0));
+        let mut shape = build::layer(&mut project, &comp, "Card", LayerSource::Shape, (32, 16), None);
+        let ids = &mut build::Ids(&mut project.next_id);
+        let rect = build::shape_rect(ids, [13.0, 7.0], [0.0; 2], 0.0);
+        let fill = build::shape_fill(ids, [1.0, 0.0, 0.0, 1.0]);
+        let contents = shape.props.sub_mut("contents").unwrap();
+        contents.children.push(rect.into());
+        contents.children.push(fill.into());
+        shape.props.prop_mut("transform/opacity").unwrap().keys =
+            [(3, 100.0), (4, 0.0), (5, 100.0)].into_iter().map(|(k, v)| Keyframe::new(rate.tick_of(k), Value::Scalar(v))).collect();
+        comp.layers.push(shape);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let layers = LayerCache::new(1 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskCache::open(dir.path(), 1 << 20).unwrap();
+        let options = || crate::JobOptions {
+            strict_footage: true,
+            caches: Some(crate::JobCaches { cpu: &layers, gpu: &layers }),
+            kept: Some(disk.as_ref()),
+            ..Default::default()
+        };
+        let job = Job {
+            project: &project,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &OutputModule::for_format(OutputFormat::H264),
+            path: "out.mp4",
+            expr: None,
+            footage: &NoFootage,
+            accel: Some(&NoAccel),
+            nested_switches: true,
+            sink: None,
+            options: options(),
+        };
+        let settled = |renderer| {
+            let mut cx = Cx::new(&job);
+            cx.exact_holds = true;
+            cx.decide(Choice { renderer, gpu_ms: None, cpu_ms: None, why: "test" });
+            cx
+        };
+        let cx = settled(crate::JobRenderer::Cpu);
+        let comp = cx.comp().unwrap();
+        let size = (Channels::Rgb, comp.width, comp.height);
+        let to = Yuv420::default();
+        let held = Held::new();
+        let mut movie = block_on(cx.movie_frames(comp, vec![2, 3, 4], &held, size, Input::Yuv420(to)));
+        movie.extend(block_on(cx.movie_frames(comp, vec![5, 6], &held, size, Input::Yuv420(to))));
+        assert!(Arc::ptr_eq(&movie[0], &movie[1]) && Arc::ptr_eq(&movie[3], &movie[4]));
+        assert_ne!(movie[0].planes(8, comp.width, comp.height).unwrap(), movie[2].planes(8, comp.width, comp.height).unwrap(), "the pulse");
+        let mut gop = block_on(cx.gop_frames(comp, vec![16, 4, 8], size, Input::Yuv420(to), false));
+        gop.extend(block_on(cx.gop_frames(comp, vec![12], size, Input::Yuv420(to), false)));
+        let [Pixels::Held420(a), Pixels::Held420(pulse), Pixels::Held420(b), Pixels::Held420(later)] = gop.as_slice() else { panic!("missing GOP pictures") };
+        assert!(Arc::ptr_eq(a, b) && Arc::ptr_eq(a, later));
+        assert_ne!(a, pulse);
+
+        let mut full = cx.renderer();
+        full.cache = None;
+        let kept = cx.kept.as_ref().unwrap();
+        for (k, px) in (2..=6).zip(movie.iter().map(Arc::as_ref)).chain([16, 4, 8, 12].into_iter().zip(&gop)) {
+            let img = full.comp_frame(id, rate.tick_of(k as i64));
+            let expected = to.convert(&img.to_rgba8_over(comp.background), comp.width as usize, comp.height as usize);
+            assert_eq!(*px.planes(8, comp.width, comp.height).unwrap(), expected, "frame {k}");
+            assert!(kept.files(k).is_some(), "frame {k} has no record of its files");
+        }
+        let gpu = settled(crate::JobRenderer::Gpu);
+        assert!(crate::cert::ExactBatch::for_pass(&gpu, None, &[2, 3]).is_none(), "a GPU picture is not a CPU one");
+        assert!(crate::cert::ExactBatch::for_splice(&cx, &[2, 3]).is_none(), "replayed packets have no records");
     }
 
     #[test]

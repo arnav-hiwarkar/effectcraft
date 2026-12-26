@@ -371,7 +371,7 @@ impl Av1 {
 
     pub(crate) fn for_job(job: &crate::Cx<'_>, w: u32, h: u32, rate: FrameRate, codes: Codes) -> Result<Self> {
         let mut av1 = Self::new(w, h, rate, job.output, codes)?;
-        if !cfg!(target_arch = "wasm32") && job.kept.is_none() && std::env::var("EFFECTCRAFT_AV1_HOLDS").as_deref() == Ok("1") {
+        if job.av1_holds() {
             av1.hold = hold::Hold::new(&av1.enc, job.options.cache_budget);
         }
         Ok(av1)
