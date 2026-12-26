@@ -2132,6 +2132,32 @@ mod tests {
     }
 
     #[test]
+    fn packed_pairs_keep_global_spans_inside_a_reduced_source_window() {
+        let src = test_image(769, 385, 41);
+        let m = Mat3::layer_2d(vec2(662.5, 341.25), vec2(102.5, 89.25), vec2(-24.0, 24.0), 13.0);
+        let clip = Some(Rect::new(65.0, 84.0, 136.0, 95.0));
+        let opts = WarpOpts { clip, mode: BlendMode::Dissolve, seed: 31, ..Default::default() };
+        let fill = [11, 31, 67, 177];
+        let mut full = Image::filled(194, 95, crate::expand_u8(fill));
+        composite_warp_changed(&mut full, &src, &m, &opts, Some(255.0));
+        let known = Known { bytes: || None, clear: || None };
+        let Planned::Later(warp) = Warp::plan((194, 95), Borrowed(&src), known, &m, &opts, Some(255.0)) else { panic!("missing warp") };
+        assert!(warp.window.unwrap().origin.x > 0.0);
+        let layers = [*warp];
+        let mut bytes = vec![fill; 194 * 96];
+        let mut scratch = Vec::new();
+        for (i, pair) in bytes.chunks_exact_mut(388).enumerate().rev() {
+            let cols = draw_byte_pair_on(&layers, i * 2, fill, &mut scratch);
+            for (dst, row) in pair.chunks_exact_mut(194).zip(scratch.chunks_exact(cols.len().max(1))) {
+                dst[cols.clone()].copy_from_slice(row);
+            }
+        }
+        assert!(bytes.iter().any(|p| *p != fill));
+        assert!(bytes[..full.data.len()].iter().copied().map(crate::expand_u8).eq(full.data.iter().copied()));
+        assert!(bytes[full.data.len()..].iter().all(|p| *p == fill));
+    }
+
+    #[test]
     fn one_local_reduction_serves_a_clipped_shutter_without_leaking_into_the_next_draw() {
         let src = test_image(513, 259, 41);
         let pose = |x, angle, scale: f64| Mat3::layer_2d(vec2(x, 253.25), vec2(5.5, 3.75), vec2(-scale, scale), angle);

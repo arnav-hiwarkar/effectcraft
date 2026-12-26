@@ -67,7 +67,7 @@ pub(super) fn reduce<'a>(src: &Image, poses: impl Iterator<Item = (usize, &'a Ma
     // preserves their fractional bits. At the image edge the origin is zero.
     let axis = |n: u32, lo: f64, hi: f64| {
         let end = u64::from(n).div_ceil(factor);
-        let first = ((lo.floor() as u64).saturating_sub(3)).min(end);
+        let first = (lo.floor() as u64).saturating_sub(3).min(end);
         let last = (hi.ceil() as u64).saturating_add(3).min(end);
         if first >= last {
             return None;
@@ -77,7 +77,7 @@ pub(super) fn reduce<'a>(src: &Image, poses: impl Iterator<Item = (usize, &'a Ma
         let extent = u64::from(n.div_ceil(2));
         let begin = first.checked_mul(factor / 2)?;
         let stop = last.checked_mul(factor / 2)?.min(extent);
-        Some((first as u32, end as u32, begin as u32, (stop - begin) as u32))
+        Some((first as u32, end as u32, begin as u32, stop.checked_sub(begin)? as u32))
     };
     let (x, w, left, width) = axis(src.width, bounds.x0, bounds.x1)?;
     let (y, h, top, height) = axis(src.height, bounds.y0, bounds.y1)?;
