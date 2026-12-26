@@ -370,6 +370,11 @@ impl Buf {
             self.grow_left_top(l, t);
         }
     }
+    /// The same support as [`Buf::trim`], before expanding an RGBA8 canvas.
+    /// Inspect RGB too, even where alpha is zero.
+    pub fn byte_bounds(width: u32, pixels: &[[u8; 4]]) -> [u32; 4] {
+        drawn_rows(width, pixels, |p| *p != [0; 4])
+    }
     /// Window for [`Buf::trim`] given the half-open bounds of all nonzero channels.
     /// A renderer that knows the bounds before drawing can allocate just this window.
     pub fn trim_window((w, h): (u32, u32), [x0, y0, x1, y1]: [u32; 4]) -> Option<[u32; 4]> {
@@ -431,13 +436,16 @@ impl Buf {
 /// The rectangle `[x0, y0, x1, y1]` outside which every channel of `img` is zero (NaN is not). An
 /// opaque picture is known by its edges.
 fn drawn_rect(img: &Image) -> [u32; 4] {
-    let w = img.width.max(1) as usize;
-    let drawn = |p: &effectcraft_raster::Px| p.iter().any(|v| *v != 0.0);
-    let mut rows = img.data.chunks_exact(w);
+    drawn_rows(img.width, &img.data, |p| p.iter().any(|v| *v != 0.0))
+}
+
+fn drawn_rows<T>(width: u32, pixels: &[T], drawn: impl Fn(&T) -> bool + Copy) -> [u32; 4] {
+    let w = width.max(1) as usize;
+    let mut rows = pixels.chunks_exact(w);
     let Some(top) = rows.position(|row| row.iter().any(drawn)) else { return [0; 4] };
     let bottom = rows.rposition(|row| row.iter().any(drawn)).map_or(top + 1, |last| top + last + 2);
     let (mut left, mut right) = (w, 0);
-    for row in img.data.chunks_exact(w).take(bottom).skip(top) {
+    for row in pixels.chunks_exact(w).take(bottom).skip(top) {
         left = row[..left].iter().position(drawn).unwrap_or(left);
         right += row[right..].iter().rposition(drawn).map_or(0, |last| last + 1);
         if left == 0 && right == w {

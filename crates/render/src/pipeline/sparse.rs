@@ -20,8 +20,8 @@ impl Renderer<'_> {
         let a = self.drawn(item, comp, first, size);
         let b = mix.map(|(second, w)| (self.drawn(item, comp, second, size), w));
         let bounds = match &b {
-            Some((b, _)) => a.deferred_bounds().zip(b.deferred_bounds()).map(|(a, b)| crate::layers::join_rect(a, b)),
-            None => a.deferred_bounds(),
+            Some((b, _)) => a.compact_bounds().and_then(|a| b.compact_bounds().map(|b| crate::layers::join_rect(a, b))),
+            None => a.compact_bounds(),
         };
         let window = bounds.and_then(|r| Buf::trim_window(size, [r.x0, r.y0, r.x1, r.y1]));
         let finish = |canvas: Canvas| {

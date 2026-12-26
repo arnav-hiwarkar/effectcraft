@@ -266,13 +266,24 @@ impl Canvas {
         }
     }
 
-    /// Bound the whole picture only while deferred draws account for every
-    /// pixel. A flush or an inherited backdrop invalidates that proof.
-    pub(crate) fn deferred_bounds(&self) -> Option<PxRect> {
-        if self.img.is_some() || self.px.is_some() || self.shared.is_some() {
+    /// What can survive finishing this nested canvas. A previous flush may
+    /// have drawn outside every pending warp, and byte access can change
+    /// those pixels in place. Inspect the current backing before expansion.
+    pub(crate) fn compact_bounds(&self) -> Option<PxRect> {
+        if self.img.is_some() {
             return None;
         }
-        let mut rect = PxRect { x0: 0, y0: 0, x1: 0, y1: 0 };
+        let mut rect = if let Some(base) = self.px.as_ref().or(self.shared.as_deref()) {
+            // A shared base with pending draws finishes in float, as does
+            // a mixed-precision stack. Keep that exact full draw path.
+            if (self.shared.is_some() && !self.waiting.is_empty()) || !self.waiting.iter().all(Warp::draws_bytes) {
+                return None;
+            }
+            let [x0, y0, x1, y1] = Buf::byte_bounds(self.width, base);
+            PxRect { x0, y0, x1, y1 }
+        } else {
+            PxRect { x0: 0, y0: 0, x1: 0, y1: 0 }
+        };
         for warp in &self.waiting {
             let [x0, y0, x1, y1] = warp.write_bounds();
             rect = crate::layers::join_rect(rect, PxRect { x0, y0, x1, y1 });
