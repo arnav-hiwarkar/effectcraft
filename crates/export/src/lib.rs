@@ -44,6 +44,7 @@ mod deep;
 mod egraph;
 mod encode;
 pub mod exr_out;
+mod forecast;
 pub mod frontier;
 mod gop;
 pub mod grain;
@@ -101,7 +102,7 @@ use effectcraft_render::{ExprHost, FootageSource};
 
 pub use effectcraft_project::render_queue;
 pub use effectcraft_project::render_queue::StorageQuota;
-pub use hardware::{HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo, HevcOrder, av1_sample_is_key};
+pub use hardware::{HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo, HevcOrder, SharedI420, av1_sample_is_key};
 pub use intermediate::ProResIntermediate;
 pub use out::{Sink, SinkBudget};
 pub(crate) use pipeline::Cx;
@@ -466,7 +467,17 @@ async fn export_with_setup(
     if cancelled {
         return r;
     }
-    let timing = r.as_ref().ok().map(|rep| cx.timing(wall, rep.frames));
+    let timing = r.as_mut().ok().map(|rep| {
+        let mut timing = cx.timing(wall, rep.frames);
+        timing.movie = rep.timing.movie.take();
+        if timing.frames > 0
+            && timing.reused_frames == timing.frames
+            && let Some(movie) = &mut timing.movie
+        {
+            movie.choice = render_queue::EncoderChoice::CachedVideo;
+        }
+        timing
+    });
     if let Some(t) = &timing {
         log::info!(target: "effectcraft_export", "{}: {}", cx.job.options.label, t.summary());
     }
@@ -524,7 +535,8 @@ async fn export_with(cx: &Cx<'_>, progress: &mut dyn FnMut(&Progress) -> bool, t
         cx.planned_expr.get_or_init(|| plan.expression_graph(&cx.project, cx.job.comp, host));
     }
     let total = plan.frames();
-    let mut st = State { t0, total, done: 0, progress, vector_failure: &cx.vector_failure };
+    let movie = cx.output.format.is_movie().then(|| forecast::Movie::new(cx, comp));
+    let mut st = State { t0, total, done: 0, progress, vector_failure: &cx.vector_failure, movie };
     st.advance(0)?;
     let (w, h) = plan.coded_size();
     hardware::note_format(cx);
@@ -541,6 +553,7 @@ async fn export_with(cx: &Cx<'_>, progress: &mut dyn FnMut(&Progress) -> bool, t
         Writer::Sequence => sequence(cx, comp, w, h, &mut st).await?,
     };
     report.seconds = t0.elapsed().as_secs_f64();
+    report.timing.movie = st.movie.map(|movie| movie.finish(cx.passed_through.get().is_some()));
     report.frames = total;
     (report.width, report.height) = (w, h);
     Ok(report)
@@ -560,6 +573,7 @@ fn check_vector_draw(failure: &std::sync::OnceLock<String>) -> Result<()> {
 }
 
 pub(crate) struct State<'p> {
+    movie: Option<forecast::Movie>,
     vector_failure: &'p std::sync::OnceLock<String>,
     t0: Instant,
     total: u64,
@@ -578,7 +592,13 @@ impl State<'_> {
         peak::enforce()?;
         self.done += n;
         let p = self.snapshot();
-        if (self.progress)(&p) { Ok(()) } else { Err(ExportError::Cancelled) }
+        if !(self.progress)(&p) {
+            return Err(ExportError::Cancelled);
+        }
+        if let Some(movie) = self.movie.as_mut().filter(|movie| movie.observing()) {
+            movie.observe(&p, self.t0.elapsed().as_secs_f64());
+        }
+        Ok(())
     }
 }
 

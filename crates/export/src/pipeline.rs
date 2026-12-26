@@ -976,6 +976,7 @@ impl<'a> Cx<'a> {
             reused_frames,
             group_repeats,
             packet_replay,
+            movie: None,
             encoder: if let Some(method) = self.passed_through.get() {
                 format!("{}, intermediate passthrough ({method})", self.master_description())
             } else {
@@ -987,8 +988,12 @@ impl<'a> Cx<'a> {
                 if let Some(level) = self.pcm_level.get() {
                     label.push_str(&format!(", {level}"));
                 }
-                if frames > 0 && reused_frames == frames && matches!(self.hardware.get(), Some(Err(_))) && crate::hardware::takes(self.job.output.format) {
-                    label.push_str(", complete cached software video reused");
+                if reused_frames > 0 && matches!(self.hardware.get(), Some(Err(_))) && crate::hardware::takes(self.job.output.format) {
+                    if reused_frames == frames {
+                        label.push_str(", complete cached software video reused");
+                    } else if reused_frames < frames {
+                        label.push_str(&format!(", cached software groups reused for {reused_frames} of {frames} frames"));
+                    }
                 }
                 if let Some(choice) = self.h264_auto.get() {
                     label.push_str(&choice.summary());
