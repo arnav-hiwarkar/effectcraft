@@ -2,9 +2,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use craft_video::prores::{ChromaFormat, Frame};
-use effectcraft_project::render_queue::{Channels, OutputFormat, OutputModule};
+use effectcraft_project::render_queue::{Channels, FieldRender, OutputFormat, OutputModule};
 use effectcraft_project::{BitDepth, Comp};
-use effectcraft_render::{MasterFormat, MasterPlanes, MoviePack};
+use effectcraft_render::{MasterCrop, MasterFormat, MasterPlanes, MoviePack};
 use web_time::Instant;
 
 use super::{Cx, FrameSample, Input, Pixels, Stage};
@@ -33,7 +33,10 @@ impl Cx<'_> {
             && self.kept.get().is_none()
             && self.job.accel.is_some_and(|a| a.available())
             && self.choice().is_none_or(|c| c.renderer == crate::JobRenderer::Gpu)
-            && self.takes_planes(comp, size)
+            && !self.deferred()
+            && self.settings.field_render == FieldRender::Off
+            && !self.output.resize.enabled
+            && self.output.output_size(comp, self.settings) == size
             && std::env::var_os("EFFECTCRAFT_GPU_MASTER").is_none_or(|v| v != "0")
     }
 
@@ -83,7 +86,14 @@ impl Cx<'_> {
             a.fill(u16::MAX);
         }
         let dst = MasterPlanes { size: (w, h), format, y: &mut frame.y, cb: &mut frame.cb, cr: &mut frame.cr, alpha: frame.alpha.as_deref_mut() };
-        accel.comp_frame_master(&r, self.job.comp, time, to, dst)?;
+        let source = self.settings.output_size(comp);
+        let (top, left, _, _) = self.output.crop.edges(source.0, source.1, r.opts.scale);
+        if source == (w, h) && (left, top) == (0, 0) {
+            accel.comp_frame_master(&r, self.job.comp, time, to, dst)?;
+        } else {
+            let crop = MasterCrop { source, origin: (left, top) };
+            accel.comp_frame_master_crop(&r, self.job.comp, time, to, crop, dst)?;
+        }
         // As with Main 10, reject shifted words, impossible levels and
         // incomplete colour planes before any encoder sees this picture.
         // Use a reduction inside each block so a valid UHD frame does not

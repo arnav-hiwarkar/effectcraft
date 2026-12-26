@@ -145,6 +145,14 @@ pub enum MasterFormat {
     Yuv444p12,
 }
 
+/// Integer window on the completed render, in scaled composition pixels.
+/// The plane size gives the extent. Exterior samples are transparent black.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MasterCrop {
+    pub source: (u32, u32),
+    pub origin: (i32, i32),
+}
+
 /// Tight host planes owned by the encoder. Chroma has full height and
 /// either full width or ceil(width / 2). Only 444 can carry coverage.
 pub struct MasterPlanes<'a> {
@@ -230,6 +238,13 @@ pub trait Accelerator: Send + Sync {
     /// dither. The colour tolerance is one output code. Alpha uses the
     /// full 12-bit range. On a decline the caller discards the entire frame.
     fn comp_frame_master(&self, _r: &Renderer, _comp: ItemId, _t: Tick, _to: MoviePack, _dst: MasterPlanes<'_>) -> Option<()> {
+        None
+    }
+
+    /// Crop before the requested alpha conversion or chroma subsampling.
+    /// Separate admission keeps native-only accelerators from accepting
+    /// a shifted window whose dimensions happen to match the original.
+    fn comp_frame_master_crop(&self, _r: &Renderer, _comp: ItemId, _t: Tick, _to: MoviePack, _crop: MasterCrop, _dst: MasterPlanes<'_>) -> Option<()> {
         None
     }
 

@@ -3,12 +3,35 @@
 use effectcraft_project::ItemId;
 use effectcraft_project::render_queue::AlphaMode;
 use effectcraft_raster::yuv::Codes420;
-use effectcraft_render::{MasterFormat, MasterPlanes, MoviePack, Renderer};
+use effectcraft_render::{MasterCrop, MasterFormat, MasterPlanes, MoviePack, Renderer};
 use effectcraft_time::Tick;
 
 use super::{Conversion, Layout, MovieKernel, Pending, Target, YuvPipe, parameters, submit};
 use crate::context::{Enc, init_resource};
 use crate::walk;
+
+/// The output grid occupies the low halves of the first two uniform words.
+/// A nonzero high half selects a crop and bounds loads to the logical canvas,
+/// even when its pooled texture has a larger allocation. The third word
+/// holds the signed origin. The master shader derives pitch from output width.
+/// Keep all four values in the pool's canonical parameters for held canvases.
+fn window(params: &mut [u8; 32], (w, h): (u32, u32), crop: MasterCrop) -> Option<u64> {
+    let axis = |dst: u32, src: u32, origin: i32| {
+        let start = i64::from(origin);
+        let end = (start + i64::from(dst)).min(i64::from(src));
+        (end - start.max(0)).max(0) as u64
+    };
+    let (sw, sh) = crop.source;
+    let (x, y) = crop.origin;
+    if sw == 0 || sh == 0 || w.max(h) > u32::from(u16::MAX) {
+        return None;
+    }
+    params[2..4].copy_from_slice(&u16::try_from(sw).ok()?.to_le_bytes());
+    params[6..8].copy_from_slice(&u16::try_from(sh).ok()?.to_le_bytes());
+    params[8..10].copy_from_slice(&i16::try_from(x).ok()?.to_le_bytes());
+    params[10..12].copy_from_slice(&i16::try_from(y).ok()?.to_le_bytes());
+    Some(axis(w, sw, x) * axis(h, sh, y))
+}
 
 impl YuvPipe {
     fn master_pipe(&self, device: &wgpu::Device) -> Option<&wgpu::ComputePipeline> {
@@ -39,9 +62,12 @@ impl YuvPipe {
             .as_ref()
     }
 
-    fn master_kernel(&self, device: &wgpu::Device, to: MoviePack, dst: &MasterPlanes<'_>) -> Option<MovieKernel<'_>> {
+    fn master_kernel(&self, device: &wgpu::Device, to: MoviePack, crop: Option<MasterCrop>, dst: &MasterPlanes<'_>) -> Option<MovieKernel<'_>> {
         let limits = device.limits();
         let (w, h) = dst.size;
+        if w.max(h) > u32::from(u16::MAX) {
+            return None;
+        }
         let layout = Layout::new(w, h, Codes420::Ten.into(), &limits)?.movie();
         let full = dst.format == MasterFormat::Yuv444p12;
         let alpha = matches!(to, MoviePack::Rgba(_));
@@ -73,6 +99,12 @@ impl YuvPipe {
         }
         let mut params = parameters(layout, bg, Conversion::Main10);
         params[12] |= mode | (u8::from(full) << 4);
+        let (input_size, loads, patch) = match crop {
+            // Compositor damage is in source space. Even a same-size shifted
+            // window cannot use those coordinates for destination patches.
+            Some(crop) => (crop.source, window(&mut params, dst.size, crop)?, None),
+            None => (dst.size, pixels, Some(super::damage::Footprint::Master { full, alpha })),
+        };
         Some(MovieKernel {
             path: if full { super::Path::Master444 } else { super::Path::Master422 },
             pipe: self.master_pipe(device)?,
@@ -80,9 +112,9 @@ impl YuvPipe {
             params,
             size,
             active,
-            loads: pixels,
-            input_size: dst.size,
-            patch: Some(super::damage::Footprint::Master { full, alpha }),
+            loads,
+            input_size,
+            patch,
         })
     }
 }
@@ -123,12 +155,25 @@ impl Pending<'_> {
 
 impl crate::Gpu {
     pub(crate) fn render_master(&self, r: &Renderer, comp: ItemId, t: Tick, to: MoviePack, dst: MasterPlanes<'_>) -> Option<()> {
-        if cfg!(target_endian = "big") || r.opts.roi.is_some() || !self.ctx.can_wait() || walk::frame_size(r, comp, t)? != dst.size {
+        self.render_master_window(r, comp, t, to, None, dst)
+    }
+
+    pub(crate) fn render_master_window(
+        &self,
+        r: &Renderer,
+        comp: ItemId,
+        t: Tick,
+        to: MoviePack,
+        crop: Option<MasterCrop>,
+        dst: MasterPlanes<'_>,
+    ) -> Option<()> {
+        let source = crop.map_or(dst.size, |c| c.source);
+        if cfg!(target_endian = "big") || r.opts.roi.is_some() || !self.ctx.can_wait() || walk::frame_size(r, comp, t)? != source {
             return None;
         }
         self.ctx.check_health().ok()?;
         let yp = self.ctx.yuv_pipe()?;
-        let kernel = yp.master_kernel(&self.ctx.device, to, &dst)?;
+        let kernel = yp.master_kernel(&self.ctx.device, to, crop, &dst)?;
         let pending = {
             let mut e = Enc::new(&self.ctx);
             submit(&mut e, yp, kernel, Target::movie(&self.ctx.device), |e| walk::render(e, r, comp, t))?
@@ -164,7 +209,7 @@ mod tests {
             let mut cr = cb.clone();
             let mut alpha = matches!(to, MoviePack::Rgba(_)).then(|| y.clone());
             let dst = MasterPlanes { size: (w, h), format, y: &mut y, cb: &mut cb, cr: &mut cr, alpha: alpha.as_deref_mut() };
-            let kernel = yp.master_kernel(&g.ctx.device, to, &dst).unwrap();
+            let kernel = yp.master_kernel(&g.ctx.device, to, None, &dst).unwrap();
             let pending = submit(&mut Enc::new(&g.ctx), yp, kernel, Target::movie(&g.ctx.device), |_| Some(src.clone())).unwrap();
             pending.finish_master(dst).unwrap();
             (y, cb, cr, alpha)
