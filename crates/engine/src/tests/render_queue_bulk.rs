@@ -465,6 +465,53 @@ fn a_worker_failure_belongs_to_the_item_after_the_last_finished_one() {
 }
 
 #[test]
+fn a_worker_loss_skips_both_applied_and_pending_finishes_in_dispatch_order() {
+    use crate::offload::WorkerReply;
+    use crate::render_queue::ItemUpdate;
+
+    let (mut s, comps) = three_comps();
+    s.execute("renderQueue.add", json!({"comps": comps})).unwrap();
+    let [a, b, c] = [0, 1, 2].map(|i| s.project.render_queue[i].id);
+    let inbox = remote_job(&mut s, vec![b, b, a, c]);
+    for id in [b, a] {
+        inbox.push(WorkerReply::Item { update: ItemUpdate::Finished { id, status: RenderStatus::Done, seconds: 1.0, output: None, timing: None } });
+        if id == b {
+            s.poll_render();
+        }
+    }
+    inbox.push(WorkerReply::Failed { error: "worker exited".into() });
+    inbox.push(WorkerReply::Done);
+    s.poll_render();
+    let rows = &s.project.render_queue;
+    assert_eq!(rows[0].status, RenderStatus::Done);
+    assert_eq!(rows[1].status, RenderStatus::Done);
+    assert_eq!(rows[2].status, RenderStatus::Failed("worker exited".into()));
+}
+
+#[test]
+fn a_revised_finish_moves_behind_surviving_failures_across_polls() {
+    use crate::offload::WorkerReply;
+    use crate::render_queue::ItemUpdate;
+
+    let mut s = Session::default();
+    let inbox = remote_job(&mut s, (0..128).collect());
+    let finish = |id, status| inbox.push(WorkerReply::Item { update: ItemUpdate::Finished { id, status, seconds: 1.0, output: None, timing: None } });
+    finish(9, RenderStatus::Failed("obsolete".into()));
+    finish(2, RenderStatus::Failed("recovered".into()));
+    finish(85, RenderStatus::Failed("earliest surviving".into()));
+    s.poll_render();
+    s.events.clear();
+    for id in (0..128).rev().filter(|&id| id != 9 && id != 85) {
+        finish(id, RenderStatus::Done);
+    }
+    finish(9, RenderStatus::Failed("second failure".into()));
+    inbox.push(WorkerReply::Done);
+    s.poll_render();
+    let messages = toasts(&s);
+    assert!(messages.iter().any(|(m, error)| *error && m.contains("2 failed") && m.contains("earliest surviving")), "{messages:?}");
+}
+
+#[test]
 fn the_completion_toast_reports_a_failure_applied_by_an_earlier_poll() {
     use crate::offload::WorkerReply;
     use crate::render_queue::ItemUpdate;

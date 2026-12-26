@@ -9,6 +9,7 @@ mod period_packets;
 pub(crate) mod priors;
 mod rows;
 mod surface;
+mod vfr;
 
 use std::borrow::Cow;
 use std::io::Write;
@@ -144,18 +145,17 @@ impl Input {
     }
 
     pub(crate) fn pack(self, job: &Cx, comp: &Comp, img: &effectcraft_raster::Image, channels: Channels, w: u32, h: u32) -> Pixels {
-        // A compositor fallback already has the final float picture. With
-        // identity fit, flatten RGB in the 4:2:0 writer instead of allocating
-        // a frame of RGBA8. Match Cx::pixels' resolved render depth while
+        // A compositor fallback already has the final float picture. Flatten
+        // RGB and fit to codec dimensions in the same bounded runs.
+        // Match Cx::pixels' resolved render depth while
         // retaining the negotiated mode for later holds and patches.
         let depth = job.project.settings.bit_depth;
         if let Self::Yuv420(to) = self
             && channels == Channels::Rgb
-            && (img.width, img.height) == (w, h)
             && (to.codes != Codes420::Ten || depth == BitDepth::Bpc8)
         {
             let from_float = Yuv420 { dither: depth != BitDepth::Bpc8, ..to };
-            if let Some(frame) = from_float.over_pairs(img, comp.background) {
+            if let Some(frame) = from_float.over_pairs_fitted(img, comp.background, w, h) {
                 return Pixels::Yuv420(to, frame);
             }
         }
@@ -992,15 +992,29 @@ fn encode_batch<T: Sync>(
 }
 
 /// Distinct output ticks can sample the same source picture. Compare the final, packed
-/// ProRes inputs within a batch, without retaining any of the borrowed bytes.
+/// inputs within a batch, without retaining any of the borrowed bytes.
 #[derive(Default)]
-struct RgbaComparison {
+pub(crate) struct PackedComparison {
     skip: u8,
 }
 
-impl RgbaComparison {
+impl PackedComparison {
     fn equal(&mut self, a: &Pixels, b: &Pixels) -> bool {
         let (Pixels::Rgba(a), Pixels::Rgba(b)) = (a, b) else { return false };
+        self.equal_bytes(a, b)
+    }
+
+    /// Compare only owned final surfaces with identical packing. A mapped
+    /// lease can be reused by allocation identity but is never read here.
+    pub(crate) fn equal_surface(&mut self, a: &Pixels, b: &Pixels) -> bool {
+        match (a, b) {
+            (Pixels::ByteSurface(x, a), Pixels::ByteSurface(y, b)) if x == y => self.equal_bytes(a, b),
+            (Pixels::Surface(x, a), Pixels::Surface(y, b)) if x == y => self.equal_bytes(a, b),
+            _ => false,
+        }
+    }
+
+    fn equal_bytes(&mut self, a: &[u8], b: &[u8]) -> bool {
         if self.skip > 0 {
             self.skip -= 1;
             return false;
@@ -1080,7 +1094,7 @@ impl PacketRun {
 struct Repeats<'a> {
     producer: Option<&'a priors::Producer<'a>>,
     independent: bool,
-    compare: Option<RgbaComparison>,
+    compare: Option<PackedComparison>,
     /// The last batch's last picture with its sample, for a hold that goes on.
     last: Option<(Arc<Pixels>, Arc<Packet>)>,
 }
@@ -1091,7 +1105,7 @@ impl Repeats<'_> {
         Self {
             producer: None,
             independent: matches!(format, OutputFormat::ProRes | OutputFormat::Uncompressed),
-            compare: compare.then(RgbaComparison::default),
+            compare: compare.then(PackedComparison::default),
             last: None,
         }
     }
@@ -1208,9 +1222,8 @@ struct MovieAudio {
 }
 
 impl MovieTracks {
-    fn add(self, job: &Cx, comp: &Comp, encoder: &dyn VideoEncoder, mux: &mut Writer) -> Result<(usize, MovieAudio)> {
+    fn add(self, job: &Cx, comp: &Comp, mut entry: SampleEntry, media_start: Option<i64>, mux: &mut Writer) -> Result<(usize, MovieAudio)> {
         let Self { brand, w, h, total, rate, movie_ts, audio } = self;
-        let mut entry = encoder.sample_entry();
         if brand == Brand::Mov && job.settings.field_render != FieldRender::Off {
             let (fw, fh) = job.settings.output_size(comp);
             let (top, left, bottom, right) = job.output.crop.edges(fw, fh, job.settings.effective_scale(comp));
@@ -1225,7 +1238,7 @@ impl MovieTracks {
             }
         }
         let mut vcfg = TrackConfig::new(entry, rate.num as u32);
-        if let Some(start) = encoder.media_start() {
+        if let Some(start) = media_start {
             // An explicit edit: the convenience `media_start` edit would subtract the B-frame delay
             // from the media duration and drop the last frame.
             let frames_ts = u128::from(total) * rate.den as u128;
@@ -1678,6 +1691,9 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         check_movie_stop(job)?;
         let setup = prepare_movie(job, comp, w, h, st.total, try_external)?;
         let receipt = setup.external.as_ref().map(crate::hardware::Hardware::receipt);
+        if let Some(movie) = &mut st.movie {
+            movie.select(receipt.as_ref(), try_external);
+        }
         let result = movie_attempt(job, comp, st, &mut companions, setup).await;
         let result = match result {
             Ok(None) => continue,
@@ -1702,6 +1718,13 @@ async fn movie_attempt<'a>(
     companions: &mut Option<&mut dyn Av1Muxes>,
     setup: MovieSetup<'a>,
 ) -> Result<Option<Report>> {
+    if companions.is_none()
+        && job.hevc_vfr.is_some()
+        && let Some(holds) = job.timed(Stage::Render, || vfr::plan(job, &setup))
+    {
+        return holds.write(job, comp, st, setup).await.map(Some);
+    }
+    check_movie_stop(job)?;
     let fmt = job.output.format;
     let MovieSetup { tracks, channels, codes, span_end, mut cursor, samples, keyint, external, mut reuse, even, beside, limits, window } = setup;
     let MovieTracks { rate, brand, movie_ts, total, w, h, .. } = tracks;
@@ -1817,7 +1840,8 @@ async fn movie_attempt<'a>(
     let mux = Mp4Writer::new(&mut file, opts).map_err(mux_err);
     job.add_time(Stage::Write, t);
     let mut mux: Writer = mux?;
-    let (vt, mut audio) = tracks.add(job, comp, gops.first().as_ref(), &mut mux)?;
+    let first = gops.first();
+    let (vt, mut audio) = tracks.add(job, comp, first.sample_entry(), first.media_start(), &mut mux)?;
 
     if let Some(outputs) = companions.as_deref_mut()
         && let Some(private) = gops.first().webm_private()
@@ -2367,7 +2391,7 @@ mod tests {
 
     #[test]
     fn scattered_changes_pause_full_comparisons_then_allow_holds_again() {
-        let mut compare = RgbaComparison::default();
+        let mut compare = PackedComparison::default();
         let mut bytes = vec![0; 2048];
         let original = Pixels::Rgba(bytes.clone());
         bytes[1903] = 1;
@@ -2580,7 +2604,15 @@ mod tests {
             };
             let cx = Cx::new(&job);
             let to = Yuv420::from(codes);
-            for (channels, w, h) in [(Channels::Rgb, 258, 6), (Channels::Rgb, 256, 8), (Channels::Alpha, 258, 6)] {
+            for (channels, w, h) in [
+                (Channels::Rgb, 258, 6),
+                (Channels::Rgb, 256, 8),
+                (Channels::Rgb, 257, 5),
+                (Channels::Rgb, 260, 7),
+                (Channels::Rgb, 1, 1),
+                (Channels::Alpha, 258, 6),
+                (Channels::Alpha, 257, 7),
+            ] {
                 let rgba = cx.pixels(&img, &comp, channels, w, h);
                 let Pixels::Yuv420(mode, frame) = Input::Yuv420(to).pack(&cx, &comp, &img, channels, w, h) else { panic!("expected planes") };
                 assert_eq!(mode, to);
