@@ -1,0 +1,53 @@
+name: Delayed double exposure
+on:
+  push:
+    branches: [10wh/diag-delay]
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  compare:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: bench
+      - name: Verify and unpack the measured fork binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir evidence
+          repo=repos/arnav-hiwarkar/effectcraft/actions
+          gh api "$repo/jobs/160596460069" --jq '{id,run_id,run_attempt,head_sha,name,conclusion}' > evidence/build.json
+          jq -e '.id==160596460069 and .run_id==51942643700 and .run_attempt==1 and .head_sha=="03bec56907355febbcae70b06b7f8e2b18c24d8c" and .conclusion=="success"' evidence/build.json
+          gh api "$repo/jobs/160596460069/logs" > build.log
+          grep -F ' f76da53f59a68fb20c9d6edd3e37b1cb5f20c02f' build.log > evidence/source.txt
+          grep -F '03bec56907355febbcae70b06b7f8e2b18c24d8c:patches/allfast.patch' build.log >> evidence/source.txt
+          grep -F 'Compiling craft-video v0.1.0 (/tmp/lib/crates/video)' build.log >> evidence/source.txt
+          grep -F 'Artifact cli-main.zip successfully finalized. Artifact ID 17912907901' build.log >> evidence/source.txt
+          gh api "$repo/artifacts/17912907901/zip" > cli.zip
+          echo '7f22e1343166d4872dd2a0c6f079e20b8400413c5d030c447ee097c52539fe65  cli.zip' | sha256sum -c -
+          unzip -p cli.zip cli-main > cli-main
+          chmod 755 cli-main
+          sha256sum cli-main cli.zip bench/delay.py > evidence/digests.txt
+          echo "$GITHUB_SHA" > evidence/harness.txt
+      - name: Install runner tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy ffmpeg time libfontconfig1 libasound2t64
+          { nproc; free -m; lscpu; ffmpeg -version; } > evidence/host.txt
+      - name: Compare shared and separate paths on the same machine
+        run: |
+          set -eo pipefail
+          timeout --kill-after=30s 88m python3 -u bench/delay.py 2>&1 | tee evidence/run.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: delay-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence
+          if-no-files-found: error
