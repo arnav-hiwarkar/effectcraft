@@ -1,6 +1,10 @@
 # One switch for the exact features
 
-**Unmeasured. No speed claim.** The umbrella defaults off. Native [VP9 shared input replay](vp9-holds.md) and its certified parallel CPU inputs have a narrower default. Setting the umbrella to zero opts out unless a feature override wins.
+**Unmeasured. No speed claim.** The umbrella defaults off. Native exports draw pictures
+with the same key once per parallel group pass. Native [VP9 shared input replay](vp9-holds.md)
+can also reuse certified CPU inputs across passes. `EFFECTCRAFT_TESSERA_HOLDS=0` disables
+both sources of parallel picture sharing. `EFFECTCRAFT_TESSERA=0` opts out of all these
+defaults unless a feature override wins.
 
 `EFFECTCRAFT_TESSERA=1` turns on, for one process, the export features that are meant to leave the
 file unchanged: exact holds, card holds, tiles, affine holds, the effect plan, the AAC worker,
@@ -10,7 +14,12 @@ HEVC and AV1 period replay, group repeats, sequence repeats, PNG cycles and matt
 
 Not in it, on purpose:
 
-* the [CPU sink](sink.md) (`EFFECTCRAFT_TESSERA_SINK`), on by default for eligible RGB VP9 and opt-in elsewhere
+* the [CPU sink](sink.md) (`EFFECTCRAFT_TESSERA_SINK`), which can run alongside card holds.
+  With this variable unset, progressive 8-bpc RGB VP9 can use byte rows on a settled CPU
+  when output has no crop or resize. Native deep RGB Main10 planar jobs can pack cropped or
+  high-quality resized frames directly. Set it to `0` to compare with staged packing or `1` to also
+  enable the broader sink experiment. The encoder timing label counts successful direct Main10 packs,
+  including repeated work in separate passes. Unsupported geometry still uses staged packing.
 * parallel image sequences, which lost on 16-bit PNG and have no wide measurement
 * splice replay, even groups, encoder priors, saliency, AV1 holds and PNG levels, which change the file
 * GPU switches and the memory and process budgets, which need their own trials

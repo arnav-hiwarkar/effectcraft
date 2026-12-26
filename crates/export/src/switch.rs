@@ -64,9 +64,14 @@ impl Exact {
 
     /// A caller can opt into a narrower default without changing other
     /// writers. Both explicit overrides retain their usual precedence.
-    pub(crate) fn on_or(self, default: bool) -> bool {
+    fn on_or(self, default: bool) -> bool {
         let read = |name| std::env::var_os(name).map(|v| v == "1");
         !cfg!(target_arch = "wasm32") && decide(read(self.variable()), read("EFFECTCRAFT_TESSERA"), default)
+    }
+
+    /// For features with a narrow default that an explicit switch can disable.
+    pub fn allowed(self) -> bool {
+        self.on_or(true)
     }
 }
 

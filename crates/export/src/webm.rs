@@ -536,7 +536,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         log::debug!(target: "effectcraft_export", "WebM VP9 lossless alpha outside colour bitrate target");
     }
     let reuse = can_retain && std::env::var("EFFECTCRAFT_VP9_HOLDS").is_ok_and(|v| v == "1");
-    let shared = can_retain && crate::switch::Exact::Vp9Shared.on_or(true);
+    let shared = can_retain && crate::switch::Exact::Vp9Shared.allowed();
     let new_gops = |frames| crate::gop::Gops::new(job, cfg.keyframe_interval, w, h, frames, || Ok(Vp9Pair::new(&tracks, reuse, shared)));
     let mut gops = new_gops(0..st.total)?;
     let (span_start, span_end) = job.settings.span(comp);
@@ -575,7 +575,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     let admitted = gops.encoders().first().is_some_and(|p| p.shared.is_some());
     #[cfg(target_arch = "wasm32")]
     let admitted = false;
-    let certify = admitted && channels == Channels::Rgb && crate::switch::Exact::Holds.on_or(true);
+    let certify = admitted && channels == Channels::Rgb && crate::switch::Exact::Holds.allowed();
     log::debug!(
         target: "effectcraft_export",
         "WebM VP9 parallel={} packed={packed} shared={admitted} certify_rgb={certify} limited={} screen={} bitrate={} interval={}",

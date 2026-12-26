@@ -2,7 +2,8 @@
 
 On native CPU exports, progressive 8-bpc RGB VP9 defaults to deferred rows
 without output crop or resize. Set `EFFECTCRAFT_TESSERA_SINK=0` for a baseline.
-Other outputs and geometry optimizations opt in with `EFFECTCRAFT_TESSERA_SINK=1`. The common planar encoder input
+Eligible deep Main10 geometry also defaults on. Enable the broader experiment
+with `EFFECTCRAFT_TESSERA_SINK=1`. The common planar encoder input
 also uses bounded row pairs independently of that switch when it receives
 a float image for opaque RGB output, including VP9 mean-colour chroma.
 Both are unmeasured.
