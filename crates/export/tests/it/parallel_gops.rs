@@ -177,28 +177,32 @@ fn a_refused_opus_track_keeps_the_first_webm_and_one_pass_over_movie_footage() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct Moving(Mutex<Vec<u64>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FootageSource for Moving {
+    fn frame(&self, _: ItemId, _: &Footage, t: Tick) -> Option<Arc<Image>> {
+        let k = (t.0 / rate().frame_duration().0) as u64;
+        self.0.lock().unwrap().push(k);
+        let mut image = Image::new(W, H);
+        let mut seed = k as u32 + 1;
+        for p in &mut image.data {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let [r, g, b, _] = seed.to_be_bytes();
+            *p = [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0];
+        }
+        Some(Arc::new(image))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn av1_ladder_reads_each_moving_picture_once_and_preserves_independent_bitrate_debt() {
     use effectcraft_export::{JobOptions, export_av1_ladder};
     use effectcraft_render::passes::block_on;
     use std::fs;
 
-    #[derive(Default)]
-    struct Moving(Mutex<Vec<u64>>);
-    impl FootageSource for Moving {
-        fn frame(&self, _: ItemId, _: &Footage, t: Tick) -> Option<Arc<Image>> {
-            let k = (t.0 / rate().frame_duration().0) as u64;
-            self.0.lock().unwrap().push(k);
-            let mut image = Image::new(W, H);
-            let mut seed = k as u32 + 1;
-            for p in &mut image.data {
-                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                let [r, g, b, _] = seed.to_be_bytes();
-                *p = [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0];
-            }
-            Some(Arc::new(image))
-        }
-    }
     let dir = tempfile::tempdir().unwrap();
     let (project, comp) = project(FootageKind::Video, Shape::Layer);
     let movie = Moving::default();
@@ -231,4 +235,56 @@ fn av1_ladder_reads_each_moving_picture_once_and_preserves_independent_bitrate_d
     let delivered = fs::read(follower).unwrap();
     assert!(delivered != fs::read(master).unwrap(), "a copied high-rate stream is not a low-rate encode");
     assert!(delivered == fs::read(reference).unwrap());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn twelve_scaled_av1_rates_read_one_movie_and_match_continuous_encodes_across_a_keyframe() {
+    use std::fs;
+
+    use effectcraft_export::render_queue::{Resize, ResizeQuality, TimeSpan};
+    use effectcraft_export::{JobOptions, export_av1_ladder};
+    use effectcraft_render::passes::block_on;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (project, comp) = project(FootageKind::Video, Shape::Layer);
+    let movie = Moving::default();
+    let mut master = module(OutputFormat::WebM, WebmVideoCodec::Av1);
+    master.codec.rate_control = RateControlMode::Bitrate;
+    let resize = Resize { enabled: true, width: 47, height: 35, lock_aspect: false, quality: ResizeQuality::High };
+    let outputs: Vec<_> = (0..12).map(|i| OutputModule { bitrate_kbps: 50 + 50 * i, resize, ..master.clone() }).collect();
+    let paths: Vec<_> = outputs.iter().map(|o| dir.path().join(format!("{}.webm", o.bitrate_kbps))).collect();
+    let targets: Vec<_> = outputs.iter().zip(&paths).map(|(o, p)| (o, p.to_str().unwrap())).collect();
+    let path = dir.path().join("master.webm");
+    let settings = RenderSettings { time_span: TimeSpan::Custom { start: rate().tick_of(0), end: rate().tick_of(13) }, ..Default::default() };
+    let job = |output, path| Job {
+        project: &project,
+        footage: &movie,
+        expr: None,
+        accel: None,
+        comp,
+        settings: &settings,
+        output,
+        path,
+        sink: None,
+        nested_switches: true,
+        options: JobOptions { strict_footage: true, ..Default::default() },
+    };
+    let references: Vec<_> = paths.iter().map(|p| p.with_extension("solo.webm")).collect();
+    let workers = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    workers.install(|| {
+        let leader = job(&master, path.to_str().unwrap());
+        let (report, stages) = block_on(export_av1_ladder(&leader, &targets, &mut |_| true)).unwrap();
+        assert_eq!(stages.len(), outputs.len());
+        assert!(report.frames > u64::from(KEYINT));
+        assert_eq!(*movie.0.lock().unwrap(), (0..report.frames).collect::<Vec<_>>());
+        assert!(report.timing.encoder.ends_with(&format!(", {} scaled pictures packed", report.frames)), "{}", report.timing.encoder);
+        for ((stage, &(output, path)), reference) in stages.into_iter().zip(&targets).zip(&references) {
+            let delivered = stage.publish(None).unwrap();
+            assert_eq!(delivered.path, path);
+            export(&job(output, reference.to_str().unwrap()), &mut |_| true).unwrap();
+            assert!(fs::read(path).unwrap() == fs::read(reference).unwrap(), "wrong rate history for {path}");
+        }
+    });
+    assert!(fs::read(paths.first().unwrap()).unwrap() != fs::read(paths.last().unwrap()).unwrap());
 }

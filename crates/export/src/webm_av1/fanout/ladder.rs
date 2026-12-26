@@ -5,6 +5,7 @@ use effectcraft_project::Comp;
 use effectcraft_project::render_queue::{RateControlMode, ResizeQuality, WebmVideoCodec};
 use effectcraft_raster::Image;
 use effectcraft_time::{FrameRate, Tick};
+use rayon::prelude::{IntoParallelRefMutIterator, ParallelIterator};
 
 use super::{Block, MAX_GROUP_BYTES, StagedWebm, Writer, frame_ms, same_picture, targets, video_track};
 use crate::credits::{self, Permit, Stage};
@@ -43,6 +44,8 @@ struct Rung {
     share_opus: bool,
     scale: Option<usize>,
     kbps: u32,
+    packet_room: usize,
+    pending: Option<Packet>,
     group: Vec<Block>,
     mux: Vec<Permit>,
     _working_set: Option<Permit>,
@@ -97,7 +100,31 @@ impl Rung {
                 slot
             })
         });
-        Ok(Self { encoder, writer, share_opus, scale, kbps: output.bitrate_kbps, group: vec![], mux: vec![], _working_set: permit })
+        Ok(Self {
+            encoder,
+            writer,
+            share_opus,
+            scale,
+            kbps: output.bitrate_kbps,
+            packet_room: (work / 10) as usize,
+            pending: None,
+            group: vec![],
+            mux: vec![],
+            _working_set: permit,
+        })
+    }
+
+    fn encode(&mut self, scales: &[Scale], pixels: &Pixels, index: u64, key: bool, limit: usize) -> Option<Packet> {
+        let input = match self.scale {
+            Some(slot) => scales.get(slot)?.pixels.as_ref()?,
+            None => pixels,
+        };
+        let mut output = self.encoder.encode(input, index).ok()?;
+        let packet = output.pop()?;
+        if !output.is_empty() || packet.key != key || packet.cto != 0 || packet.data.is_empty() || packet.data.capacity() > limit {
+            return None;
+        }
+        Some(packet)
     }
 }
 
@@ -108,6 +135,8 @@ struct Ladder<'a> {
     seen: u64,
     scales: Vec<Scale>,
     packs: u64,
+    parallel_pictures: u64,
+    workers: Option<crate::resources::Grant>,
     active: Vec<Rung>,
     ready: Vec<StagedWebm>,
     remaining: usize,
@@ -116,6 +145,9 @@ struct Ladder<'a> {
 
 impl Ladder<'_> {
     fn truncate(&mut self, keep: usize) {
+        if keep == self.active.len() {
+            return;
+        }
         let slots = self.active.iter().take(keep).filter_map(|r| r.scale).max().map_or(0, |i| i + 1);
         self.scales.truncate(slots);
         self.active.truncate(keep);
@@ -166,37 +198,63 @@ impl Renditions for Ladder<'_> {
             return;
         }
         self.seen += 1;
-        // Retain only a complete prefix. No retries, channel waits or lock
-        // held across an encode. The queue will render the suffix normally.
-        let mut keep = 0;
-        for rung in &mut self.active {
-            if stopped(job) {
-                break;
+        // Reserve the workers once per mux group. Encoder and conversion
+        // storage already have their own permits. Refusal keeps the serial path.
+        if self.active.len() > 1 && self.active.first().is_some_and(|r| r.group.is_empty()) {
+            let width = self.active.len().min(rayon::current_num_threads()).min(job.cpu_cap().unwrap_or(usize::MAX));
+            if width > 1 {
+                self.workers = crate::resources::try_acquire(width, 0, 0);
             }
-            let input = match rung.scale {
-                Some(slot) => self.scales.get(slot).and_then(|s| s.pixels.as_ref()),
-                None => Some(pixels),
-            };
-            let Some(input) = input else { break };
-            let Ok(mut output) = job.timed(Phase::Encode, || rung.encoder.encode(input, index)) else { break };
-            let Some(packet) = output.pop() else { break };
-            let bytes = packet.data.capacity();
-            if !output.is_empty() || packet.key != leader.key || packet.cto != 0 || packet.data.is_empty() || bytes > self.remaining {
-                break;
-            }
-            if let Some(pool) = self.pool {
-                let ceiling = effectcraft_render::memory::Accountant::global().budget();
-                let Some(permit) = pool.acquire(&[(Stage::Mux, bytes)], ceiling) else { break };
-                rung.mux.push(permit);
-            }
-            self.remaining -= bytes;
-            rung.group.push(Block { ms: frame_ms(self.rate, index), track: 1, key: packet.key, data: packet.data, discard_ns: 0 });
-            keep += 1;
         }
+        let width = self.workers.as_ref().map_or(1, |g| g.reserved().workers);
+        let scales = &self.scales;
+        let mut keep = 0;
+        let mut parallel = false;
+        'batches: for batch in self.active.chunks_mut(width) {
+            // The codec's output size is unknown until its history advances.
+            // Split unused group space before dispatch. Near the limit, give
+            // each rung the whole remainder in turn to avoid needless refusals.
+            let limit = self.remaining / batch.len();
+            let concurrent = batch.len() > 1 && batch.iter().all(|r| r.packet_room <= limit);
+            if concurrent {
+                parallel = true;
+                job.timed(Phase::Encode, || {
+                    batch.par_iter_mut().for_each(|r| {
+                        if !stopped(job) {
+                            r.pending = r.encode(scales, pixels, index, leader.key, limit);
+                        }
+                    });
+                });
+            }
+            // Only the owner transfers packets into mux storage, in queue
+            // order. A failure drops the advanced suffix with its histories.
+            for rung in batch {
+                if stopped(job) {
+                    break 'batches;
+                }
+                let packet = if concurrent {
+                    rung.pending.take()
+                } else {
+                    job.timed(Phase::Encode, || rung.encode(scales, pixels, index, leader.key, self.remaining))
+                };
+                let Some(packet) = packet else { break 'batches };
+                let bytes = packet.data.capacity();
+                if let Some(pool) = self.pool {
+                    let ceiling = effectcraft_render::memory::Accountant::global().budget();
+                    let Some(permit) = pool.acquire(&[(Stage::Mux, bytes)], ceiling) else { break 'batches };
+                    rung.mux.push(permit);
+                }
+                self.remaining -= bytes;
+                rung.group.push(Block { ms: frame_ms(self.rate, index), track: 1, key: packet.key, data: packet.data, discard_ns: 0 });
+                keep += 1;
+            }
+        }
+        self.parallel_pictures += u64::from(parallel);
         self.truncate(keep);
     }
 
     fn drain(&mut self, job: &Cx, until: Tick, last: bool, leader: &[Block], mix: &mut crate::webm::OpusMix) {
+        self.workers = None;
         let mut keep = 0;
         for rung in &mut self.active {
             if stopped(job) || rung.group.is_empty() {
@@ -272,6 +330,8 @@ async fn run(
         seen: 0,
         scales: vec![],
         packs: 0,
+        parallel_pictures: 0,
+        workers: None,
         active: vec![],
         ready: vec![],
         remaining: MAX_GROUP_BYTES,
@@ -280,9 +340,10 @@ async fn run(
     let outputs = Fanout { packets: None, ladder: Some(&mut ladder) };
     let mut report = crate::export_with_setup(job, progress, crate::kept::RateReuse::Whole, false, outputs, |_| {}, |_| {}).await?;
     report.timing.encoder.push_str(&format!(
-        ", staged {} of {} AV1 ladder outputs, {} scaled pictures packed",
+        ", staged {} of {} AV1 ladder outputs, {} pictures dispatched in parallel, {} scaled pictures packed",
         ladder.ready.len(),
         ladder.targets.len(),
+        ladder.parallel_pictures,
         ladder.packs
     ));
     Ok((report, ladder.ready))
