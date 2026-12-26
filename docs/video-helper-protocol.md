@@ -66,6 +66,18 @@ helper answers with the usual fields plus a `video` object:
   Only this extension includes `cqp_probe`, three base64 strings holding complete disposable
   length-prefixed IDR/P/IDR samples, each at most 192 KiB decoded. Movie packets stay in the
   exchange file. The host parses both probe and movie headers against the returned hvcC.
+- The optional NVENC final still trial uses ordinary VBR with key interval at least two.
+  The host starts the trusted provider with `--nvenc-tail=300:282` for a 300-frame movie
+  ending in 282 identical pictures. Only that launch may return
+  `"nvenc_tail":{"frames":300,"held":282,"movie_inputs":19}` in `encode.opened`.
+  Require the exact named counts, with `2 <= held <= min(frames, 600)`,
+  `frames <= 4294967295` and `movie_inputs = frames - held + 1`. The receipt must
+  match the hardware session, profile, depth, bitrate and forced-IDR probe, with
+  one raw probe input, eleven coded probe frames, three checked packets, delay eight
+  and zero reorder. Omit AQ, comparison and quality controls. The first held picture
+  is a real input. The host submits all logical frames. The helper verifies every
+  subsequent picture against that input before releasing its output. A count or
+  picture mismatch fails the job, even if the encoder has already produced clones.
 - The experimental `nvenc_cq` control requires its own HEVC entry, Main or Main10, key interval
   at least two, zero `bitrate_kbps` and an `nvenc_cq` object with integer `quality` from 1 to 51
   and `peak_kbps` from 1 to 1,250,000. Omit `hevc_cqp` and `vt_quality_permille`. The bridge
@@ -148,6 +160,21 @@ same predecessor, slot, deadline and output rules as for a repeat. A
 successful patch becomes the next retained surface. A planar request
 breaks the chain. Bad input or a short read ends the job, including when
 an earlier span was already applied.
+
+A tuned AMF/QSV provider can return a slot while its writer still owns
+the complete validated picture. It must stop referencing the exchange
+input before the slot reply. No later write or successful flush may
+precede that write's success. A failure discovered after the slot reply
+fails the job. The optional `encode.flushed` field `amf_qsv_overlap_v1`
+reports integer counts `ready`, `ahead`, `dependent`, `fallback` and
+`wait_ns`. Each input after the first found a ready write, prepared a
+fresh read ahead, waited for a repeat or patch predecessor, or waited
+because spare storage was unavailable. These first four counts must
+sum to `max(frames - 1, 0)`. The host checks `frames` against the
+number of answered movie requests and bounds each kind of wait by the
+submitted input types. The last field sums time spent collecting writer
+results after a pending poll and during drain. Omission conveys no timing
+information.
 
 | `{"op":"encode.close","job":1}` | none | Free everything for the job. EffectCraft sends it after `encode.flushed` or `cancelled`, and frees or reuses the job's regions only then. If the helper was stopped first, there is no reply to wait for: the exchange file is dropped and its regions are never reused (see [stopping](#timeouts-and-errors)). |
 | `{"op":"cancel","job":1}` | `{"op":"cancelled","job":1}` | Stop now. After it sends `cancel`, EffectCraft ignores every reply for the job except `cancelled`, so replies for frames still in flight are not protocol breaks. The helper stops using the job's regions before it replies `cancelled`, and `cancelled` ends every frame of the job that is still outstanding. |
