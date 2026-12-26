@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 mod isolation;
 mod pressure;
 mod probe;
+mod reservation;
 
 use super::check_hello;
 use super::jobs::{Jobs, MAX_BYTES_IN_FLIGHT, MAX_FRAMES_IN_FLIGHT, SendError, Verdict};
@@ -188,6 +189,7 @@ pub struct BridgeReceipt {
     profile: String,
     bit_depth: u8,
     probe_frames: u32,
+    flush_reuse_bytes: Option<u64>,
     d3d11va_verified_frames: Option<u32>,
     #[serde(default, deserialize_with = "probe::named_object")]
     mf_compact: Option<probe::CompactProbe>,
@@ -595,6 +597,9 @@ impl<'a> VideoHelper<'a> {
         request_line(&VideoRequest::EncodeOpen(build(self.jobs.next_id()))).map_err(VideoError::Request)?;
         self.check_stop()?;
         let (device, surface, repeat_surface) = self.negotiate_input(p, picture, hevc)?;
+        let process_bridge = self.adapter.is_some()
+            && device.api.eq_ignore_ascii_case(&p.device)
+            && matches!(p.device.as_str(), "nvenc" | "qsv" | "vaapi" | "amf" | "mf");
         let nvenc = device.api.eq_ignore_ascii_case("nvenc");
         let videotoolbox = device.api.eq_ignore_ascii_case("VideoToolbox");
         let probe = self.adapter.as_ref().map(|a| a.check(&self.version, device, &build(0), self.start_wait())).transpose()?;
@@ -636,8 +641,16 @@ impl<'a> VideoHelper<'a> {
         }
         // Only the opened reply tells us how many outputs the encoder can hold.
         // Reserve the exact region finish will use before accepting the first input.
-        let flush = Region { offset: end, len: out_len.saturating_mul(u64::from(delay) + 1) };
-        let reserved = match flush.end().filter(|size| *size <= max_exchange_bytes) {
+        let len = out_len.saturating_mul(u64::from(delay) + 1);
+        // layout() inserts padding only at 64-byte boundaries. Refuse any
+        // gaps, even if another bridge claims that they are safe to write.
+        let reuse = process_bridge
+            && count == 2
+            && in_len.is_multiple_of(64)
+            && out_len.is_multiple_of(64)
+            && opened.flush_reuse_bytes(p, picture.bit_depth) == Some(len);
+        let flush = Region { offset: if reuse { 0 } else { end }, len };
+        let reserved = match flush.end().map(|size| size.max(end)).filter(|size| *size <= max_exchange_bytes) {
             Some(size) => self.grow(size),
             None => Err(over_budget()),
         };
@@ -775,6 +788,8 @@ impl<'a> VideoHelper<'a> {
         while self.state.get(&job).is_some_and(|st| !st.sent.is_empty()) {
             self.wait_for_reply(job)?;
         }
+        // apply() has copied every frame reply out of the slots. start_flush
+        // independently refuses outstanding frames before lending them back.
         let out = self.state.get(&job).ok_or_else(|| VideoError::Request("no such video job".into()))?.flush;
         self.jobs.start_flush(job, out).map_err(|e| VideoError::Request(e.to_string()))?;
         self.send(&VideoRequest::EncodeFlush { job, out }, self.opts.load_timeout)?;
@@ -1193,22 +1208,22 @@ impl<'a> VideoHelper<'a> {
     }
 
     fn grow(&mut self, len: u64) -> Result<(), VideoError> {
+        let started = Instant::now();
         let failed = |e| VideoError::Request(format!("can't reserve {} MiB for the frame exchange: {e}", len.div_ceil(1 << 20)));
         let mut at = self.exchange_file()?.seek(SeekFrom::End(0)).map_err(failed)?;
-        // Fill the file before handing it to the encoder. Revisit cancellation and
-        // the provider's share of startup time between writes, including flush space.
-        let zeros = vec![0; 1 << 20];
+        // Reserve real space before input. Check cancellation and the
+        // provider's remaining startup time between chunks, including flush.
+        let mut reservation = reservation::Growth::default();
         loop {
             self.check_stop()?;
             if self.start_by.is_some() && self.start_wait().is_zero() {
                 return Err(VideoError::Request("could not reserve the frame exchange in time".into()));
             }
             if at >= len {
+                reservation.report(started);
                 return Ok(());
             }
-            let n = zeros.len().min(usize::try_from(len - at).unwrap_or(zeros.len()));
-            self.exchange_file()?.write_all(zeros.get(..n).unwrap_or_default()).map_err(failed)?;
-            at += n as u64;
+            at += reservation.extend(self.exchange_file()?, at, len - at).map_err(failed)?;
         }
     }
 

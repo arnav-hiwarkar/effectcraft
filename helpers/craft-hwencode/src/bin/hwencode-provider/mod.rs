@@ -200,6 +200,36 @@ impl Open {
         Ok(end)
     }
 
+    // The frame handler owns its input bytes and finishes writing the
+    // slot's packets before replying. After the final reply the single
+    // request loop can lend this exact, gapless prefix to the drain.
+    fn flush_reuse_bytes(&self) -> Option<u64> {
+        let [first, second] = self.slots.as_slice() else { return None };
+        if first.out.len != second.out.len {
+            return None;
+        }
+        let mut end = 0;
+        for region in [first.input, first.out, second.input, second.out] {
+            if region.offset != end {
+                return None;
+            }
+            end = region.end(end, MAX_FILE).ok()?;
+        }
+        // For small pictures the output minimum can make the drain larger
+        // than both slots. Only the suffix needs extra space in that case.
+        first.out.len.checked_mul(DELAY + 1).filter(|need| *need <= MAX_FILE)
+    }
+
+    fn check_flush(&self, out: Region, end: u64, file_len: u64) -> Result<()> {
+        if out.offset == 0 && end <= file_len && Some(out.len) == self.flush_reuse_bytes() {
+            out.end(0, file_len)?;
+        } else {
+            // Old hosts and layouts with gaps require a disjoint region.
+            out.end(end, file_len)?;
+        }
+        Ok(())
+    }
+
     fn picture_len(&self) -> u64 {
         u64::from(self.width) * u64::from(self.height) * 3 / 2 * u64::from(self.sample_bytes())
     }
@@ -514,7 +544,7 @@ impl Job {
     }
 
     fn flush(&mut self, file: &File, out: Region) -> Result<Vec<Value>> {
-        out.end(self.end, file.metadata()?.len())?;
+        self.plan.check_flush(out, self.end, file.metadata()?.len())?;
         let by = Instant::now() + Duration::from_secs(20);
         match self.hold_frames {
             Some(n) if n != self.sent => return Err(invalid("incomplete held movie submissions")),
@@ -685,6 +715,9 @@ pub fn run() -> Result<()> {
                                 "checked_packets":job.received},
                             "profile":job.plan.profile,"bit_depth":job.plan.bit_depth,
                             "requested_rate":install.rate.receipt(&job.plan)});
+                        if let Some(len) = job.plan.flush_reuse_bytes() {
+                            reply["flush_reuse_bytes"] = json!(len);
+                        }
                         if let Some(mode) = install.modes.label() {
                             reply["requested_mode"] = json!(mode);
                             reply["probe_inputs"] = json!(install.probe_inputs(&job.plan));
@@ -831,6 +864,54 @@ mod tests {
         let mut quality = raw;
         quality["vt_quality_permille"] = json!(800);
         assert!(serde_json::from_value::<Request>(quality).is_err());
+    }
+
+    #[test]
+    fn only_the_exact_retired_prefix_can_overlap_frame_slots_on_drain() {
+        for (depth, profile) in [(8, "main"), (10, "main10")] {
+            let input = 3840u64 * 2160 * 3 / 2 * if depth == 10 { 2 } else { 1 };
+            let output = input / 4;
+            let step = input + output;
+            let mut plan: Open = serde_json::from_value(json!({
+                "job":1,"device":"qsv","codec":"hevc","profile":profile,"bit_depth":depth,
+                "width":3840,"height":2160,"rate":[30000,1001],"bitrate_kbps":25000,"keyint":60,
+                "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},
+                "slots":[
+                    {"in":{"offset":0,"len":input},"out":{"offset":input,"len":output}},
+                    {"in":{"offset":step,"len":input},"out":{"offset":step+input,"len":output}}
+                ]
+            }))
+            .unwrap();
+            let end = plan.validate("qsv", 2 * step).unwrap();
+            let len = (DELAY + 1) * output;
+            let prefix = Region { offset: 0, len };
+            assert_eq!(plan.flush_reuse_bytes(), Some(len));
+            assert!(plan.check_flush(prefix, end, end).is_ok());
+            assert!(plan.check_flush(Region { offset: end, len }, end, end + len).is_ok());
+            assert!(plan.check_flush(prefix, end, end - 1).is_err());
+            assert!(plan.check_flush(Region { offset: 1, len }, end, end).is_err());
+            for wrong in [len - 1, len + 1, u64::MAX] {
+                assert!(plan.check_flush(Region { offset: 0, len: wrong }, end, end).is_err());
+            }
+            // Larger output reservations need the entire extra suffix.
+            let mut extended = plan.clone();
+            let mut at = 0;
+            for slot in &mut extended.slots {
+                slot.input.offset = at;
+                slot.out.offset = at + input;
+                slot.out.len = input / 2;
+                at = slot.out.offset + slot.out.len;
+            }
+            let larger = Region { offset: 0, len: extended.flush_reuse_bytes().unwrap() };
+            assert!(larger.len > at);
+            let used = extended.validate("qsv", at).unwrap();
+            assert!(extended.check_flush(larger, used, larger.len - 1).is_err());
+            assert!(extended.check_flush(larger, used, larger.len).is_ok());
+
+            plan.slots[1].out.offset += 64;
+            let padded = plan.validate("qsv", end + 64).unwrap();
+            assert!(plan.check_flush(prefix, padded, padded).is_err());
+        }
     }
 
     #[test]
