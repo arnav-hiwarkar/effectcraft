@@ -20,21 +20,32 @@ pub(super) fn paint(bytes: &mut [u8], frame: u64) {
     }
 }
 
-fn check(mut output: impl Read, picture_len: usize) -> Result<()> {
-    // Check each plane independently. Sample across the entire frame, including
-    // the last row, while keeping the probe cheap on debug and 4K builds.
+// Round up to even NV12 dimensions. Scaling applies only to disposable
+// constant-colour markers. Full size and depth still come from the SPS.
+pub(super) fn readback(width: u32, height: u32) -> [u32; 2] {
+    [width, height].map(|n| n.div_ceil(8) * 2)
+}
+
+fn check(mut output: impl Read, picture_len: usize, compact: bool) -> Result<()> {
+    // Check every downloaded code after GPU scaling. The full-size
+    // control samples every 31st code across each plane.
+    let step = if compact { 1 } else { 31 };
     let mut bytes = vec![0; picture_len];
+    // Drain the remaining markers even on mismatch so a broken decoder
+    // pipe cannot mask the original sample error.
+    let mut changed = false;
     for [luma, u, v] in MARKERS {
         output.read_exact(&mut bytes)?;
         let (y, uv) = bytes.split_at(picture_len / 3 * 2);
         for (plane, stride, expected) in [(y, 1, luma), (uv, 2, u), (&uv[1..], 2, v)] {
-            let samples = plane.iter().step_by(stride * 31);
+            let samples = plane.iter().step_by(stride * step);
             let count = samples.len();
             let error: usize = samples.map(|&code| usize::from(code.abs_diff(expected))).sum();
-            if error > 12 * count {
-                return Err(invalid("D3D11 probe changed picture order or NV12 samples"));
-            }
+            changed |= error > 12 * count;
         }
+    }
+    if changed {
+        return Err(invalid("D3D11 probe changed picture order or NV12 samples"));
     }
     if output.read(&mut [0])? != 0 {
         return Err(invalid("extra D3D11 probe output"));
@@ -43,7 +54,7 @@ fn check(mut output: impl Read, picture_len: usize) -> Result<()> {
 }
 
 #[cfg(windows)]
-pub(super) fn verify(mut command: std::process::Command, plan: &super::Open, packets: Vec<u8>, by: std::time::Instant) -> Result<()> {
+pub(super) fn verify(mut command: std::process::Command, plan: &super::Open, packets: Vec<u8>, compact: bool, by: std::time::Instant) -> Result<()> {
     use std::io::Write;
     use std::process::Stdio;
     use std::thread;
@@ -53,18 +64,23 @@ pub(super) fn verify(mut command: std::process::Command, plan: &super::Open, pac
     command.args(["-nostdin", "-v", "quiet", "-nostats", "-xerror", "-noauto_conversion_filters", "-filter_threads", "1"]);
     command.args(["-hwaccel", "d3d11va", "-hwaccel_output_format", "d3d11", "-threads:v", "1", "-err_detect", "explode"]);
     command.args(["-protocol_whitelist", "pipe", "-f", plan.codec_name(), "-c:v", plan.codec_name(), "-i", "pipe:0"]);
-    command.args(["-map", "0:v:0", "-fps_mode", "passthrough", "-vf", "hwdownload,format=nv12"]);
+    let (filter, len) = if compact {
+        let [w, h] = readback(plan.width, plan.height);
+        (format!("scale_d3d11={w}:{h},hwdownload,format=nv12"), (w * h * 3 / 2) as usize)
+    } else {
+        ("hwdownload,format=nv12".to_owned(), plan.picture_len() as usize)
+    };
+    command.args(["-map", "0:v:0", "-fps_mode", "passthrough", "-vf", &filter]);
     command.args(["-c:v", "rawvideo", "-threads:v", "1", "-pix_fmt", "nv12", "-f", "rawvideo", "pipe:1"]);
     let mut child = super::encoder::Guard(command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?);
     let mut input = child.0.stdin.take().ok_or_else(|| invalid("missing D3D11 probe input"))?;
     let output = child.0.stdout.take().ok_or_else(|| invalid("missing D3D11 probe output"))?;
-    let len = plan.picture_len() as usize;
     let writer = thread::Builder::new().spawn(move || input.write_all(&packets))?;
-    let reader = thread::Builder::new().spawn(move || check(output, len))?;
+    let reader = thread::Builder::new().spawn(move || check(output, len, compact))?;
     // Share the existing open deadline and kill the child on any early return.
     loop {
         if Instant::now() >= by {
-            return Err(invalid("D3D11 probe timed out"));
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "D3D11 probe timed out"));
         }
         if let Some(status) = child.0.try_wait()? {
             if !status.success() {
@@ -84,6 +100,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compact_readback_stays_even_and_checks_the_reduced_extent() {
+        for [width, height] in [[128, 128], [1918, 1078], [1920, 1080], [3840, 2160], [4096, 2160]] {
+            let [w, h] = readback(width, height);
+            assert!(w.is_multiple_of(2) && h.is_multiple_of(2));
+            assert!(w * 4 >= width && h * 4 >= height && w * h * 10 < width * height);
+            let len = (w * h * 3 / 2) as usize;
+            let mut frames = vec![0; len * MARKERS.len()];
+            for (i, frame) in frames.chunks_exact_mut(len).enumerate() {
+                paint(frame, i as u64);
+            }
+            assert!(check(&frames[..], len, true).is_ok());
+            assert!(check(&frames[..], len + 2, true).is_err());
+            frames[len..len + len / 2].fill(16);
+            assert!(check(&frames[..], len, true).is_err());
+        }
+    }
+
+    #[test]
     fn lossy_round_trip_must_keep_three_distinct_pictures_and_chroma_order() {
         let len = 128 * 128 * 3 / 2;
         let mut frames = vec![0; len * MARKERS.len()];
@@ -93,16 +127,16 @@ mod tests {
                 *code += 3;
             }
         }
-        assert!(check(&frames[..], len).is_ok());
-        assert!(check(&frames[..frames.len() - 1], len).is_err());
+        assert!(check(&frames[..], len, false).is_ok());
+        assert!(check(&frames[..frames.len() - 1], len, false).is_err());
         let mut wrong = frames.clone();
         wrong.push(0);
-        assert!(check(&wrong[..], len).is_err());
+        assert!(check(&wrong[..], len, false).is_err());
         wrong.copy_within(0..len, len);
-        assert!(check(&wrong[..frames.len()], len).is_err());
+        assert!(check(&wrong[..frames.len()], len, false).is_err());
         for pair in frames[len * 2 / 3..len].chunks_exact_mut(2) {
             pair.swap(0, 1);
         }
-        assert!(check(&frames[..], len).is_err());
+        assert!(check(&frames[..], len, false).is_err());
     }
 }

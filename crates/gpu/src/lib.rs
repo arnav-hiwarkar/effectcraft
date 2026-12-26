@@ -526,6 +526,10 @@ impl Accelerator for Gpu {
         self.ctx.frame_memory()
     }
 
+    fn render_begin(&self) {
+        self.ctx.restart_frame_memory();
+    }
+
     fn render_end(&self) {
         let (hits, misses) = self.ctx.pool_stats();
         let pct = hits.saturating_mul(100) / hits.saturating_add(misses).max(1);

@@ -11,9 +11,12 @@ planar transport. This experiment connects those paths.
 Use a native CLI render with `--gpu` and an explicit trusted
 `--video-helper`. Use a GPU-enabled project and confirm which renderer
 actually ran. Set `EFFECTCRAFT_GPU_SURFACE_LEASE=1` for the export.
-By default the consumer borrows a staging map. To try borrowing storage
-directly, set `EFFECTCRAFT_GPU_DIRECT_MAP=1` before headless device
-creation. The direct path needs MAPPABLE_PRIMARY_BUFFERS on the device.
+Devices without MAPPABLE_PRIMARY_BUFFERS copy tight packed storage into
+a readback buffer and borrow it for the exchange write. To request direct
+storage mapping on a supported headless device, also set
+`EFFECTCRAFT_GPU_DIRECT_MAP=1` before device creation. Compare both
+routes on discrete GPUs. [wgpu's feature guide](https://docs.rs/wgpu/latest/wgpu/struct.Features.html#associatedconstant.MAPPABLE_PRIMARY_BUFFERS)
+warns that mapping primary buffers can be expensive on separate memory.
 Check the staging counters to distinguish these paths.
 The standalone host example alone does not attach a GPU.
 
@@ -45,7 +48,9 @@ view, unmaps once and only then returns the buffers to the matching pool
 generation. Cancellation discards pending buffers. A trim invalidates
 recycling without revoking an already completed picture. The common
 256 MiB pool admits at most two such slots, each charged at most 64 MiB
-including parameters. Keep room for planar input under backpressure.
+including parameters and any staging allocation. Two staged UHD P010
+pictures each need 49,766,400 bytes plus parameters. Keep room for
+planar input under backpressure.
 The opt-in queue caps lookahead at two. Record any lost overlap.
 
 The v1 host borrows the map for a synchronous exchange-file write. The
@@ -68,6 +73,27 @@ allocation, matching device and generation, compatible plane pitches,
 authenticated handle transport, producer completion and explicit encoder
 release before reuse. No such contract exists in v1.
 
+## Planar encoder inputs
+
+A native hardware GPU can fuse the final translated Normal layer
+when producing separate Y, U and V planes for a software encoder or
+when the hardware surface queue is full. This path requires no helper
+or surface lease. It preserves the existing low-aligned ten-bit words
+and the reader's removal of row padding. The semiplanar variant instead
+interleaves U and V and uses the high ten bits for P010. Both layouts
+can occupy the same number of bytes, so a reused allocation alone
+cannot identify the packing.
+
+Odd planar frames and mean-colour chroma keep the original conversion.
+Odd hardware surfaces are still refused. Software GPU adapters keep the
+ordinary renderer. Both layouts admit integer translations and bilinear
+pans. Each fractional axis adds one pixel to the filter footprint before
+clipping. The shader samples one texel for an aligned draw, two for a
+one-axis pan and four for diagonal motion. Exterior taps are transparent.
+Bicubic sampling, fractional nearest-neighbour placement, scaling,
+rotation, multiple shutter samples and an unavailable fused pipeline
+use the prepared layer in the original warp.
+
 ## Byte ledger
 
 For one fresh aligned picture, count reads and writes separately. Let A
@@ -86,6 +112,14 @@ held capacity add no copy by themselves.
 | File to VT input or scratch | 2A | 2A | 2A | 2A |
 | VT planar scratch to CoreVideo | 2A | 2A | 0 | 0 |
 | Through VT input, 8-bit / 10-bit | 32.5 / 49 | 29.5 / 43 | 26.5 / 37 | 23.5 / 31 |
+
+For the final translated Normal draw, compare the whole sequence
+from the backdrop onward. Fusing this draw into either packing kernel removes
+the full float canvas write and subsequent read, 32 logical bytes per
+pixel. A sole visible layer also saves the 16-byte transparent backdrop
+read. The blank texture can still be allocated and bound. Multilayer
+draws retain the backdrop read. The table starts at an already rendered
+canvas and excludes these savings.
 
 These are logical payload passes for the bundled VT helper at unchanged
 dimensions. Exclude allocation zeroing, validation scans, control traffic,

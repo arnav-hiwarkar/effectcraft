@@ -2,6 +2,7 @@
 import contextlib
 import hashlib
 import io
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -18,7 +19,28 @@ def digest(value):
 
 
 class GateTest(unittest.TestCase):
-    def trial(self, change, *, plan_for=expected_plan, receipt_for=None):
+    def test_hold_profile_isolated_even_after_export_failure(self):
+        def inspect(plan, root, side):
+            self.assertEqual(os.environ["EFFECTCRAFT_TESSERA_SINK"], "0")
+            self.assertEqual(os.environ["EFFECTCRAFT_TESSERA_HOLDS"],
+                             "1" if side == "plain" else "0")
+            self.assertEqual(os.environ["EFFECTCRAFT_TESSERA_CARD_HOLDS"],
+                             os.environ["EFFECTCRAFT_TESSERA_HOLDS"])
+            if side == "plain":
+                raise RuntimeError("export failed")
+            return {}
+
+        measure = ci_gate.with_holds(inspect)
+        with patch.dict(os.environ, {"EFFECTCRAFT_TESSERA_SINK": "1"}, clear=True):
+            original = dict(os.environ)
+            with self.assertRaises(RuntimeError):
+                measure(None, None, "plain")
+            self.assertEqual(dict(os.environ), original)
+            row = measure(None, None, "base")
+            self.assertEqual(row["switches"], ci_gate.hold_environment("base"))
+            self.assertEqual(dict(os.environ), original)
+
+    def trial(self, change, *, plan_for=expected_plan, receipt_for=None, holds_profile=False):
         # Use the pinned producer, substituting only the expensive subprocesses.
         sources = {name + ".ecproj": digest(name) for name in FRAMES}
         sources.update({"scene.mp4": digest("audio"), "photo.png": digest("photo")})
@@ -39,12 +61,23 @@ class GateTest(unittest.TestCase):
                        alpha_range=[0, 120], first_frame_luma_levels=512)
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             stack.enter_context(patch.multiple(census, REPORT=Path(tmp), plan_for=plan_for,
-                                               inputs=lambda: sources, export=export,
+                                               inputs=lambda: sources,
+                                               export=ci_gate.with_holds(export) if holds_profile else export,
                                                check_output=receipt_for or (lambda *_: receipt)))
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
-            code = ci_gate.run()
+            code = ci_gate.run(holds_profile)
             return code, read(Path(tmp) / "gate.json")
+
+    def test_hold_profile_remains_sensitive_to_card_slowdown(self):
+        def seed(scene, side, i, row):
+            if scene == "cards4k" and os.environ["EFFECTCRAFT_TESSERA_CARD_HOLDS"] == "1":
+                row["ns"] *= 2
+
+        code, report = self.trial(seed, holds_profile=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(list(report["held"]), ["cards4k"])
+        self.assertEqual(report["including_held"]["ns"]["worst"], "cards4k")
 
     def test_seeded_slowdown_survives_improvements_elsewhere(self):
         def seed(scene, side, i, row):
