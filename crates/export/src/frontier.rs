@@ -106,6 +106,13 @@ impl Outcome {
         self.published.last()
     }
 
+    /// Last movie known to be published strictly before an elapsed-time
+    /// cutoff. Pass the original budget to exclude a link that returned late,
+    /// even if the run stopped on a different error.
+    pub fn available_before(&self, cutoff: Duration) -> Option<&Publication> {
+        self.published.iter().rev().find(|movie| movie.elapsed < cutoff)
+    }
+
     pub fn delivery_fulfilled(&self) -> bool {
         matches!(self.status, Status::Delivered)
     }
