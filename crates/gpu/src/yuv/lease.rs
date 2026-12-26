@@ -182,7 +182,7 @@ impl Gpu {
                     return Err(PackedError::Unsupported);
                 }
                 consumer.validate(pipe, cancel)?;
-                let params = super::parameters(layout, bg, consumer.conversion);
+                let params = super::parameters(layout, bg, super::Conversion::Rgb8(consumer.conversion));
                 let buffers = Buffers::prepare(&g.device, layout.size(), params, cached, false).map_err(PackedError::Device)?;
                 let enc = super::record(&mut e, pipe, &img, layout, &buffers.output);
                 let result = consumer.record(enc, &buffers);

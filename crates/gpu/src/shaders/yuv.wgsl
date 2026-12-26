@@ -1,6 +1,6 @@
 // Finished frame → BT.709 limited-range 4:2:0 (Y, U, V planes of 8-bit codes, or of 10-bit codes
 // in 16-bit words), composited over the comp background: the GPU twin of
-// `effectcraft_raster::yuv::Yuv420::over`, operation for operation (same order of float
+// `effectcraft_raster::yuv::Yuv420::over` or export's deep `Source::pack` (same order of float
 // operations, the same rounding: `as u8` truncation of `x * 255 + 0.5`, `f32::round` half away
 // from zero).
 
@@ -17,6 +17,7 @@ struct YP {
 const TEN_BIT = 1u;
 const MEAN_COLOUR = 2u;
 const DITHER = 4u;
+const DEEP_RGB = 8u;
 
 fn has(flag: u32) -> bool {
     return (Y.size.w & flag) != 0u;
@@ -56,6 +57,13 @@ fn round_pos(x: f32) -> f32 {
 
 fn px(x: u32, y: u32) -> vec3<f32> {
     let p = textureLoad(frame, vec2<i32>(i32(x), i32(y)), 0);
+    if (has(DEEP_RGB)) {
+        // Source::pixel treats NaN coverage as transparent and NaN colour as black.
+        // Keep premultiplied colour until after compositing, then clamp once.
+        let a = select(clamp(p.w, 0.0, 1.0), 0.0, is_nan(p.w));
+        let rgb = clamp(p.xyz + Y.bg.xyz * (1.0 - a), vec3<f32>(0.0), vec3<f32>(1.0));
+        return select(rgb, vec3<f32>(0.0), vec3<bool>(is_nan(p.x), is_nan(p.y), is_nan(p.z)));
+    }
     // A NaN alpha makes every channel NaN on the CPU (k is NaN).
     let na = is_nan(p.w);
     let k = select(1.0 - clamp(p.w, 0.0, 1.0), 0.0, na);
@@ -75,6 +83,7 @@ fn luma(c: vec3<f32>) -> f32 {
 // The code of a value in 8-bit units.
 fn code(v: f32) -> u32 {
     if (has(TEN_BIT)) {
+        // Scaling the unrounded code by four gives Y = 64 + 876L and C = 512 + 896C'.
         return u32(clamp(round_pos(v * 4.0), 4.0, 1019.0));
     }
     return u32(clamp(round_pos(v), 1.0, 254.0));

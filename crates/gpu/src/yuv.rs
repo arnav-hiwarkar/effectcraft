@@ -4,10 +4,14 @@
 
 use std::sync::{Arc, Mutex, Weak};
 
+use effectcraft_project::ItemId;
 use effectcraft_raster::yuv::{Codes420, Frame420, Planes, Yuv420};
+use effectcraft_render::{Pending420, Renderer};
+use effectcraft_time::Tick;
 use wgpu::util::DeviceExt;
 
 use crate::context::{Enc, GpuImage};
+use crate::walk;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod lease;
@@ -283,7 +287,54 @@ impl Pending<'_> {
     }
 }
 
-fn parameters(layout: Layout, bg: [f32; 3], to: Yuv420) -> [u8; 32] {
+/// Ten-bit output can take either byte or floating-point RGB. Only the former
+/// has an RGB quantisation step that can be dithered.
+#[derive(Clone, Copy)]
+pub(crate) enum Conversion {
+    Rgb8(Yuv420),
+    Main10,
+}
+
+impl Conversion {
+    fn output(self) -> Yuv420 {
+        match self {
+            Self::Rgb8(to) => to,
+            Self::Main10 => Codes420::Ten.into(),
+        }
+    }
+}
+
+impl crate::Gpu {
+    pub(crate) fn start_planes(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3], conversion: Conversion) -> Option<Pending420<'_>> {
+        if matches!(conversion, Conversion::Main10) && !bg.into_iter().all(f32::is_finite) {
+            return None;
+        }
+        self.ctx.check_health().ok()?;
+        // The encoder expects the full frame dimensions, including both chroma planes.
+        if r.opts.roi.is_some() || !self.ctx.can_readback() || self.ctx.deferred.is_some() {
+            return None;
+        }
+        // Sizes the kernel can't take fall back before any GPU work, not after a render.
+        let (w, h) = walk::frame_size(r, comp, t)?;
+        Layout::new(w, h, conversion.output(), &self.ctx.device.limits())?;
+        let yp = self.ctx.yuv_pipe()?;
+        // The encoder goes before the wait: its textures return to the pool for the next frame.
+        let planes = {
+            let mut e = Enc::new(&self.ctx);
+            let img = walk::render(&mut e, r, comp, t)?;
+            start(&mut e, yp, &img, bg, conversion)?
+        };
+        Some(Pending420::new(move || {
+            let planes = planes.finish()?;
+            // A device fault seen while the frame recorded makes the planes untrustworthy.
+            self.ctx.check_health().ok()?;
+            Some(planes)
+        }))
+    }
+}
+
+fn parameters(layout: Layout, bg: [f32; 3], conversion: Conversion) -> [u8; 32] {
+    let to = conversion.output();
     let (w, h) = (layout.w, layout.h);
     let mut params = [0u8; 32];
     // (the flags of `yuv.wgsl`)
@@ -292,7 +343,7 @@ fn parameters(layout: Layout, bg: [f32; 3], to: Yuv420) -> [u8; 32] {
         Codes420::Ten => 1,
         Codes420::EightMean => 2,
     };
-    let flags = codes | (u32::from(to.dither) << 2);
+    let flags = codes | (u32::from(to.dither) << 2) | (u32::from(matches!(conversion, Conversion::Main10)) << 3);
     for (i, v) in [w, h, layout.stride, flags].into_iter().enumerate() {
         params[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
     }
@@ -326,15 +377,15 @@ fn record<'e>(e: &'e mut Enc<'_>, yp: &YuvPipe, img: &GpuImage, layout: Layout, 
 }
 
 /// Record the conversion of `img` over `bg` and submit it.
-pub(crate) fn start<'a>(e: &mut Enc<'a>, yp: &'a YuvPipe, img: &GpuImage, bg: [f32; 3], to: Yuv420) -> Option<Pending<'a>> {
+pub(crate) fn start<'a>(e: &mut Enc<'a>, yp: &'a YuvPipe, img: &GpuImage, bg: [f32; 3], conversion: Conversion) -> Option<Pending<'a>> {
     let (w, h) = (img.width, img.height);
     let g = e.g;
     if !g.can_wait() {
         return None;
     }
-    let layout = Layout::new(w, h, to, &g.device.limits())?;
+    let layout = Layout::new(w, h, conversion.output(), &g.device.limits())?;
     let size = layout.size();
-    let params = parameters(layout, bg, to);
+    let params = parameters(layout, bg, conversion);
     let (slot, cached) = match Slot::reserve(&yp.pool, size) {
         Some((slot, cached)) => (Some(slot), cached),
         None => (None, None),
@@ -363,7 +414,7 @@ pub(crate) mod tests {
     use effectcraft_raster::Image;
     use effectcraft_raster::yuv::{Codes420, Frame420, Yuv420};
 
-    use super::Layout;
+    use super::{Conversion, Layout};
     use crate::context::Enc;
 
     /// Every way an encoder takes its planes, below and above 8 bpc.
@@ -374,7 +425,7 @@ pub(crate) mod tests {
     /// `img` converted on the device and read back.
     pub(crate) fn convert(g: &crate::Gpu, yp: &super::YuvPipe, img: &Image, bg: [f32; 3], to: Yuv420) -> Option<Frame420> {
         let src = g.ctx.upload_image(img).expect("upload");
-        super::start(&mut Enc::new(&g.ctx), yp, &src, bg, to)?.finish()
+        super::start(&mut Enc::new(&g.ctx), yp, &src, bg, Conversion::Rgb8(to))?.finish()
     }
 
     /// Premultiplied noise with some out-of-range values, opaque pixels, exact 8-bit levels and
@@ -454,6 +505,62 @@ pub(crate) mod tests {
         }
     }
 
+    /// The CPU P010 writer uses the same float conversion as export's deep Source.
+    /// Compare after removing its six low padding bits and separating Cb and Cr.
+    pub(super) fn assert_main10(g: &crate::Gpu, got: &Frame420, img: &Image, bg: [f32; 3]) {
+        use effectcraft_raster::yuv::surface::{Colour, Format, Plane, Surface};
+        let (w, h) = (img.width as usize, img.height as usize);
+        let mut y = vec![0; 2 * w * h];
+        let mut uv = vec![0; 4 * w.div_ceil(2) * h.div_ceil(2)];
+        Surface {
+            format: Format::P010Le,
+            colour: Colour::BT709_LIMITED,
+            width: img.width,
+            height: img.height,
+            y: Plane { bytes: &mut y, stride: 2 * w },
+            uv: Plane { bytes: &mut uv, stride: 4 * w.div_ceil(2) },
+        }
+        .write_over(img, bg)
+        .unwrap();
+        assert!(got.fits(img.width, img.height));
+        let Frame420::Bits10(p) = got else { panic!("Main10 lost depth") };
+        let words = |bytes: &[u8]| u16::from_le_bytes([bytes[0], bytes[1]]) >> 6;
+        let tolerance = u16::from(!g.ctx.software);
+        for (name, plane, bytes, stride, max) in [
+            ("Y", &p.y, y.as_slice(), 2, 940),
+            ("U", &p.u, uv.as_slice(), 4, 960),
+            ("V", &p.v, &uv[2..], 4, 960),
+        ] {
+            for (i, (&code, src)) in plane.iter().zip(bytes.chunks(stride)).enumerate() {
+                let want = words(src);
+                assert!((64..=max).contains(&code) && code.abs_diff(want) <= tolerance, "{name}[{i}] got {code}, expected {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn main10_preserves_sub_byte_greys_and_matches_float_chroma_at_edges() {
+        let Some(g) = crate::tests::gpu() else { return };
+        let yp = super::YuvPipe::new(&g.ctx.device).unwrap();
+        let bg = [0.1, 0.3, 0.7];
+        for (w, h) in [(2, 1), (9, 3), (257, 131), (264, 150)] {
+            let mut img = noise(w, h, 75);
+            img.data[0] = [0.500, 0.500, 0.500, 1.0];
+            img.data[1] = [0.501, 0.501, 0.501, 1.0];
+            let src = g.ctx.upload_image(&img).unwrap();
+            let pack = |conversion| super::start(&mut Enc::new(&g.ctx), &yp, &src, bg, conversion).unwrap().finish().unwrap();
+            // Reuse a slot of identical dimensions across both kinds of ten-bit input.
+            let byte = Conversion::Rgb8(Codes420::Ten.into());
+            let Frame420::Bits10(old) = pack(byte) else { panic!("expected ten-bit output") };
+            assert_eq!(old.y[0], old.y[1]);
+            let deep = pack(Conversion::Main10);
+            assert_main10(g, &deep, &img, bg);
+            let Frame420::Bits10(p) = deep else { panic!("expected ten-bit output") };
+            assert!(p.y[0] < p.y[1]);
+            assert_eq!(pack(byte), Frame420::Bits10(old));
+        }
+    }
+
     #[test]
     fn abandoned_planes_stay_charged_until_queue_completion() {
         let pool = std::sync::Mutex::new(super::Pool::default());
@@ -474,7 +581,7 @@ pub(crate) mod tests {
         let submit = |seed, to: Yuv420, bg| {
             let img = noise(97, 61, seed);
             let src = g.ctx.upload_image(&img).unwrap();
-            let p = super::start(&mut Enc::new(&g.ctx), &yp, &src, bg, to).unwrap();
+            let p = super::start(&mut Enc::new(&g.ctx), &yp, &src, bg, Conversion::Rgb8(to)).unwrap();
             (p, to.over(&img, bg))
         };
         let eight = Yuv420::from(Codes420::Eight);
@@ -508,7 +615,7 @@ pub(crate) mod tests {
         let g = crate::Gpu::try_headless().unwrap();
         let yp = g.ctx.yuv_pipe().unwrap();
         let src = g.ctx.upload_image(&noise(97, 61, 7)).unwrap();
-        let submit = || super::start(&mut Enc::new(&g.ctx), yp, &src, [0.0; 3], Default::default());
+        let submit = || super::start(&mut Enc::new(&g.ctx), yp, &src, [0.0; 3], Conversion::Rgb8(Yuv420::default()));
         let pending = submit().unwrap();
         g.ctx.device_failure_notifier()("lost during packed readback".into());
         assert!(pending.finish().is_none());
@@ -541,7 +648,7 @@ pub(crate) mod tests {
             let submit = |seed| {
                 let img = noise(97, 61, seed);
                 let src = g.ctx.upload_image(&img).unwrap();
-                let p = super::start(&mut Enc::new(&g.ctx), &yp, &src, bg, to).unwrap();
+                let p = super::start(&mut Enc::new(&g.ctx), &yp, &src, bg, Conversion::Rgb8(to)).unwrap();
                 (p, to.over(&img, bg))
             };
             let mut pending = std::collections::VecDeque::new();
@@ -648,6 +755,23 @@ mod accel_tests {
     }
 
     #[test]
+    fn main10_reads_only_planes_from_a_deep_composition() {
+        let Some(g) = crate::tests::gpu() else { return };
+        let mut s = scene(97, 61);
+        s.p.settings.bit_depth = BitDepth::Bpc32;
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+        r.accel = Some(g);
+        let bg = [0.3, 0.7, 0.1];
+        let img = g.comp_frame(&r, s.cid, Tick::ZERO).unwrap();
+        let before = g.context().transfer_stats();
+        let got = g.comp_frame_main10(&r, s.cid, Tick::ZERO, bg).unwrap().finish().unwrap();
+        let after = g.context().transfer_stats();
+        super::tests::assert_main10(g, &got, &img, bg);
+        assert_eq!(after.readbacks - before.readbacks, 1);
+        assert!(after.readback_bytes - before.readback_bytes < u64::from(img.width * img.height) * 4);
+    }
+
+    #[test]
     fn comp_frame_yuv420_falls_back_when_pipeline_init_failed() {
         let Some(_) = crate::tests::gpu() else { return };
         let g = crate::Gpu::try_headless().expect("headless Gpu");
@@ -656,6 +780,7 @@ mod accel_tests {
         let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
         r.accel = Some(&g);
         assert!(g.comp_frame_yuv420(&r, s.cid, Tick::ZERO, [0.0; 3], Default::default()).is_none());
+        assert!(g.comp_frame_main10(&r, s.cid, Tick::ZERO, [0.0; 3]).is_none());
     }
 }
 
