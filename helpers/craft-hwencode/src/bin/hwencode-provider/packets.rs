@@ -6,18 +6,26 @@ use super::{Result, invalid};
 
 const MAX_PACKET: usize = 4 << 20;
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Packet {
+    pub bytes: Vec<u8>,
+    pub pts: i64,
+    pub dts: i64,
+}
+
 pub(super) struct Packets<M, B> {
     meta: M,
     bytes: B,
-    index: u64,
+    index: i64,
+    reorder: bool,
 }
 
 impl<M: BufRead, B: Read> Packets<M, B> {
-    pub fn new(meta: M, bytes: B) -> Self {
-        Self { meta, bytes, index: 0 }
+    pub fn new(meta: M, bytes: B, reorder: bool) -> Self {
+        Self { meta, bytes, index: 0, reorder }
     }
 
-    pub fn next(&mut self, size: [u32; 2], rate: [u32; 2], expected: &str) -> Result<Option<Vec<u8>>> {
+    pub fn next(&mut self, size: [u32; 2], rate: [u32; 2], expected: &str) -> Result<Option<Packet>> {
         let mut tb = false;
         let mut codec = false;
         let mut dimensions = false;
@@ -56,14 +64,14 @@ impl<M: BufRead, B: Read> Packets<M, B> {
             if self.index == 0 && !(tb && codec && dimensions) {
                 return Err(invalid("incomplete framecrc header"));
             }
-            let (len, checksum) = descriptor(&line, self.index)?;
+            let (len, checksum, pts, dts) = descriptor(&line, self.index, self.reorder)?;
             let mut packet = vec![0; len];
             self.bytes.read_exact(&mut packet)?;
             if adler(&packet) != checksum {
                 return Err(invalid("packet payload disagrees with metadata"));
             }
             self.index = self.index.checked_add(1).ok_or_else(|| invalid("too many pictures"))?;
-            return Ok(Some(packet));
+            return Ok(Some(Packet { bytes: packet, pts, dts }));
         }
         Err(invalid("too many metadata lines"))
     }
@@ -73,13 +81,15 @@ fn number(field: &str) -> Result<u64> {
     field.trim().parse().map_err(|_| invalid("invalid packet metadata"))
 }
 
-fn descriptor(line: &str, index: u64) -> Result<(usize, u32)> {
+fn descriptor(line: &str, index: i64, reorder: bool) -> Result<(usize, u32, i64, i64)> {
     let mut fields = line.split(',').map(str::trim);
-    let mut read = || number(fields.next().unwrap_or_default());
-    if read()? != 0 || read()? != index || read()? != index || read()? != 1 {
-        return Err(invalid("reordered, missing or mistimed packet"));
+    let mut read = || fields.next().unwrap_or_default().parse::<i64>().map_err(|_| invalid("invalid packet metadata"));
+    let (stream, dts, pts, duration) = (read()?, read()?, read()?, read()?);
+    let lead = i64::from(reorder);
+    if stream != 0 || dts != index - lead || pts < 0 || pts.abs_diff(index) > lead as u64 || duration != 1 {
+        return Err(invalid("missing or mistimed packet"));
     }
-    let len = read()?;
+    let len = number(fields.next().unwrap_or_default())?;
     if !(1..=MAX_PACKET as u64).contains(&len) {
         return Err(invalid("invalid packet size"));
     }
@@ -92,7 +102,7 @@ fn descriptor(line: &str, index: u64) -> Result<(usize, u32)> {
             return Err(invalid("unsupported packet flags"));
         }
     }
-    Ok((len as usize, sum))
+    Ok((len as usize, sum, pts, dts))
 }
 
 // The framecrc muxer starts both Adler accumulators at zero.
@@ -115,9 +125,19 @@ mod tests {
 
     #[test]
     fn reordered_dts_and_duplicate_pts_are_not_relabelled() {
-        assert!(descriptor("0,0,1,1,4,0x00000000", 1).is_err());
-        assert!(descriptor("0,1,0,1,4,0x00000000", 1).is_err());
-        assert!(descriptor("0,1,1,1,4294967296,0x00000000", 1).is_err());
+        assert!(descriptor("0,0,1,1,4,0x00000000", 1, false).is_err());
+        assert!(descriptor("0,1,0,1,4,0x00000000", 1, false).is_err());
+        assert!(descriptor("0,1,1,1,4294967296,0x00000000", 1, false).is_err());
+    }
+
+    #[test]
+    fn signed_decode_lead_survives_the_checksum_pairing() {
+        let meta = b"#tb 0: 1001/30000\n#codec_id 0: h264\n#dimensions 0: 128x128\n0,-1,0,1,3,0x000a0006\n";
+        let mut p = Packets::new(&meta[..], &[1, 2, 3][..], true);
+        let packet = p.next([128, 128], [30000, 1001], "h264").unwrap().unwrap();
+        assert_eq!((packet.pts, packet.dts), (0, -1));
+        assert!(descriptor("0,1,2,1,4,0x0", 1, true).is_err());
+        assert!(descriptor("0,0,3,1,4,0x0", 1, true).is_err());
     }
 
     #[test]
@@ -126,10 +146,10 @@ mod tests {
         let meta = format!("{header}0,0,0,1,3,0x000a0006\n");
         let next = |p: &mut Packets<&[u8], &[u8]>| p.next([128, 128], [30000, 1001], "h264");
         for bad in [&[1u8, 2][..], &[1, 2, 4]] {
-            assert!(next(&mut Packets::new(meta.as_bytes(), bad)).is_err());
+            assert!(next(&mut Packets::new(meta.as_bytes(), bad, false)).is_err());
         }
-        let mut p = Packets::new(meta.as_bytes(), &[1, 2, 3, 4][..]);
-        assert_eq!(next(&mut p).unwrap(), Some(vec![1, 2, 3]));
+        let mut p = Packets::new(meta.as_bytes(), &[1, 2, 3, 4][..], false);
+        assert_eq!(next(&mut p).unwrap(), Some(Packet { bytes: vec![1, 2, 3], pts: 0, dts: 0 }));
         assert!(next(&mut p).is_err());
     }
 
@@ -140,8 +160,8 @@ mod tests {
 #dimensions 0: 128x128
 0,0,0,1,3,0x000a0006
 ";
-        let packets = || Packets::new(&meta[..], &[1, 2, 3][..]);
+        let packets = || Packets::new(&meta[..], &[1, 2, 3][..], false);
         assert!(packets().next([128, 128], [30, 1], "h264").is_err());
-        assert_eq!(packets().next([128, 128], [30, 1], "hevc").unwrap(), Some(vec![1, 2, 3]));
+        assert_eq!(packets().next([128, 128], [30, 1], "hevc").unwrap(), Some(Packet { bytes: vec![1, 2, 3], pts: 0, dts: 0 }));
     }
 }

@@ -23,11 +23,6 @@ use encoder::{Encoder, Install};
 use picture::Picture;
 
 const DELAY: u64 = 8;
-// Retain enough pictures for a delayed encoder to return the initial IDR,
-// an ordinary picture, and a second forced IDR before any real submission.
-const FORCED_PROBE: u64 = 2;
-const PROBE_PACKETS: u64 = FORCED_PROBE + 1;
-const PREROLL: u64 = DELAY + PROBE_PACKETS;
 const MAX_FILE: u64 = 256 << 20;
 const MAX_LINE: u64 = 1 << 20;
 
@@ -238,6 +233,40 @@ impl Headers {
     }
 }
 
+/// At most one B between anchors. Seeing the next anchor early incurs
+/// exactly one debt, payable on the very next packet, even at drain.
+#[derive(Default)]
+struct Order {
+    missing: Option<u64>,
+    saw_b: bool,
+}
+
+impl Order {
+    fn accept(&mut self, index: u64, pts: i64, key: bool, b: bool, forced: bool) -> Result<()> {
+        let shown = u64::try_from(pts).map_err(|_| invalid("negative presentation time"))?;
+        if (forced && !key) || (key && (shown != index || self.missing.is_some())) {
+            return Err(invalid("missing or crossed IDR boundary"));
+        }
+        if let Some(missing) = self.missing.take() {
+            if !b || shown != missing {
+                return Err(invalid("missing B picture after its anchor"));
+            }
+            self.saw_b = true;
+        } else if b {
+            return Err(invalid("unexpected B picture without a future anchor"));
+        } else if shown == index + 1 {
+            self.missing = Some(index);
+        } else if shown != index {
+            return Err(invalid("unexpected picture order"));
+        }
+        Ok(())
+    }
+}
+
+fn movie_time(stamp: i64, preroll: u64, step: u32) -> Result<i64> {
+    stamp.checked_sub(preroll as i64).and_then(|n| n.checked_mul(i64::from(step))).ok_or_else(|| invalid("movie time overflow"))
+}
+
 struct Job {
     plan: Open,
     end: u64,
@@ -247,7 +276,9 @@ struct Job {
     sent: u64,
     // Counts probe packets too. Movie timestamps start at the next IDR.
     received: u64,
-    last_key: u64,
+    preroll: u64,
+    reorder: bool,
+    order: Order,
     bytes: u64,
 }
 
@@ -255,26 +286,35 @@ impl Job {
     fn open(install: &Install, plan: Open, file: &File) -> Result<Self> {
         let end = plan.validate(install.api, file.metadata()?.len())?;
         let by = Instant::now() + Duration::from_secs(15);
+        let reorder = install.reorder;
+        if reorder && plan.keyint < 3 {
+            return Err(invalid("a reordered group needs at least three pictures"));
+        }
+        let preroll = install.preroll();
         let mut encoder = Encoder::start(install, &plan)?;
         let mut picture = Picture::black(&plan);
-        for _ in 0..PREROLL {
+        for _ in 0..preroll {
             picture.bytes = encoder.write(picture.bytes, by)?;
         }
         let mut headers = if plan.codec == Codec::Hevc {
-            Headers::Hevc(hevc::Headers::default())
+            Headers::Hevc(hevc::Headers::new(reorder))
         } else {
-            Headers::Avc(avc::Headers::default())
+            Headers::Avc(avc::Headers::new(reorder))
         };
         // Probe a second, forced IDR before accepting user input. A driver
         // that emits an ordinary I picture or CRA cannot start this movie.
-        for index in 0..PROBE_PACKETS {
-            let sample = headers.sample(&encoder.packet(by)?, &plan)?;
-            if (index == 0 || index == FORCED_PROBE) && !sample.key {
-                return Err(invalid("encoder did not honor the probe IDR boundary"));
-            }
+        let mut order = Order::default();
+        let received = install.forced_probe() + 1;
+        for index in 0..received {
+            let packet = encoder.packet(by)?;
+            let sample = headers.sample(&packet.bytes, &plan)?;
+            order.accept(index, packet.pts, sample.key, sample.b, index == 0 || index == install.forced_probe())?;
+        }
+        if reorder && !order.saw_b {
+            return Err(invalid("no reordered B picture in the live probe"));
         }
         encoder.active()?;
-        Ok(Self { plan, end, encoder, headers, picture, sent: 0, received: PROBE_PACKETS, last_key: 0, bytes: 0 })
+        Ok(Self { plan, end, encoder, headers, picture, sent: 0, received, preroll, reorder, order, bytes: 0 })
     }
 
     fn frame(&mut self, file: &File, frame: u64, slot: usize, input: Input<'_>) -> Result<Vec<Value>> {
@@ -299,6 +339,9 @@ impl Job {
         let by = Instant::now() + Duration::from_secs(20);
         self.encoder.close_input(by)?;
         let batch = self.deliver(file, out, self.sent, by)?;
+        if self.order.missing.is_some() {
+            return Err(invalid("unfinished B picture pair at drain"));
+        }
         self.encoder.finish(by)?;
         Ok(batch)
     }
@@ -306,24 +349,25 @@ impl Job {
     fn deliver(&mut self, file: &File, out: Region, due: u64, by: Instant) -> Result<Vec<Value>> {
         let mut batch = Vec::new();
         let mut offset = 0u64;
-        while self.received < PREROLL + due {
+        while self.received < self.preroll + due {
             let packet = self.encoder.packet(by)?;
-            let sample = self.headers.sample(&packet, &self.plan)?;
+            let sample = self.headers.sample(&packet.bytes, &self.plan)?;
             let index = self.received;
             self.received += 1;
-            let Some(frame) = index.checked_sub(PREROLL) else { continue };
-            if sample.key {
-                self.last_key = frame;
-            } else if frame == 0 || frame - self.last_key >= u64::from(self.plan.keyint) {
-                return Err(invalid("missing required IDR"));
+            let frame = index.checked_sub(self.preroll);
+            let forced = frame.is_some_and(|n| n.is_multiple_of(u64::from(self.plan.keyint)));
+            self.order.accept(index, packet.pts, sample.key, sample.b, forced)?;
+            if frame.is_none() {
+                continue;
             }
             let len = sample.data.len() as u64;
             if len > out.len - offset {
                 return Err(io::Error::new(io::ErrorKind::FileTooLarge, "sample exceeds exchange region"));
             }
             file.write_all_at(&sample.data, out.offset + offset)?;
-            let pts = frame * u64::from(self.plan.rate[1]);
-            batch.push(json!({"offset":offset,"len":len,"pts":pts,"dts":pts,"key":sample.key}));
+            let pts = movie_time(packet.pts, self.preroll, self.plan.rate[1])?;
+            let dts = movie_time(packet.dts, self.preroll, self.plan.rate[1])?;
+            batch.push(json!({"offset":offset,"len":len,"pts":pts,"dts":dts,"key":sample.key}));
             offset += len;
             self.bytes = self.bytes.checked_add(len).ok_or_else(|| invalid("video byte count overflow"))?;
         }
@@ -408,8 +452,8 @@ pub fn run() -> Result<()> {
                     Ok(job) => {
                         let config = base64(&job.headers.record()?);
                         say(json!({"op":"encode.opened","job":id,"codec_config":config,
-                            "delay":DELAY,"reorder":0,"hardware":true,
-                            "provider":install.api,"probe_frames":PREROLL,
+                            "delay":DELAY,"reorder":u32::from(job.reorder),"hardware":true,
+                            "provider":install.api,"probe_frames":job.preroll,
                             "profile":job.plan.profile,"bit_depth":job.plan.bit_depth,
                             "requested_rate":install.rate.receipt(&job.plan)}))?;
                         active = Some(job);
@@ -466,6 +510,26 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_forced_cut_requires_the_previous_pair_to_close_before_the_idr() {
+        let mut order = Order::default();
+        order.accept(0, 0, true, false, true).unwrap();
+        order.accept(1, 2, false, false, false).unwrap();
+        assert!(order.accept(2, 2, true, false, true).is_err());
+        order.accept(2, 1, false, true, false).unwrap();
+        assert!(order.accept(3, 3, false, false, true).is_err());
+        order.accept(3, 3, true, false, true).unwrap();
+        assert!(order.saw_b);
+        assert!(order.accept(4, 3, false, true, false).is_err());
+    }
+
+    #[test]
+    fn trimming_probe_pictures_preserves_negative_dts_and_fractional_rate() {
+        let times = [(12, 11), (14, 12), (13, 13), (15, 14)];
+        let real = times.map(|(p, d)| (movie_time(p, 12, 1001).unwrap(), movie_time(d, 12, 1001).unwrap()));
+        assert_eq!(real, [(0, -1001), (2002, 0), (1001, 1001), (3003, 2002)]);
+    }
 
     #[test]
     fn open_pins_the_provider_and_separates_all_exchange_regions() {

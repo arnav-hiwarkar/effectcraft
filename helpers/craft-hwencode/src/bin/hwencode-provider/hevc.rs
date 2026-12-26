@@ -8,6 +8,7 @@ use super::{Result, invalid};
 pub(super) struct Headers {
     sets: [Vec<u8>; 3],
     config: Option<Config>,
+    reorder: bool,
 }
 
 struct Config {
@@ -19,7 +20,7 @@ struct Config {
 }
 
 impl Config {
-    fn parse([vps, sps, pps]: &[Vec<u8>; 3], [w, h]: [u32; 2], depth: u8) -> Result<Self> {
+    fn parse([vps, sps, pps]: &[Vec<u8>; 3], [w, h]: [u32; 2], depth: u8, reorder: bool) -> Result<Self> {
         if [vps, sps, pps].iter().any(|set| set.len() < 3) {
             return Err(invalid("missing HEVC parameter set"));
         }
@@ -52,9 +53,10 @@ impl Config {
             return Err(invalid("wrong HEVC bit depth or picture order width"));
         }
         s.get(1)?; // sub_layer_ordering_info_present_flag, only one layer
-        s.ue()?; // max_dec_pic_buffering_minus1
-        if s.ue()? != 0 {
-            return Err(invalid("HEVC picture reordering is unsupported"));
+        let buffering = s.ue()?;
+        let limit = s.ue()?;
+        if limit > buffering || limit != u32::from(reorder) {
+            return Err(invalid("HEVC reorder limit differs from the negotiated lead"));
         }
         let pps_id = p.ue()?;
         if pps_id > 63 || p.ue()? != sps_id {
@@ -66,7 +68,7 @@ impl Config {
         Ok(Self { ptl, depth_minus8, pps_id, output_flag, extra_bits })
     }
 
-    fn slice(&self, bytes: &[u8], idr: bool) -> Result<()> {
+    fn slice(&self, bytes: &[u8], idr: bool, reorder: bool) -> Result<bool> {
         let mut b = Bits::new(bytes);
         if b.get(1)? == 0 {
             return Err(invalid("expected first HEVC slice"));
@@ -78,14 +80,20 @@ impl Config {
             return Err(invalid("unknown HEVC slice PPS"));
         }
         b.get(self.extra_bits)?;
-        if b.ue()? != (if idr { 2 } else { 1 }) || (self.output_flag && b.get(1)? == 0) {
-            return Err(invalid("expected a visible HEVC IDR or P slice"));
+        let ty = b.ue()?;
+        let predicted_b = reorder && !idr && ty == 0;
+        if (!predicted_b && ty != (if idr { 2 } else { 1 })) || (self.output_flag && b.get(1)? == 0) {
+            return Err(invalid("unexpected HEVC slice type or hidden picture"));
         }
-        Ok(())
+        Ok(predicted_b)
     }
 }
 
 impl Headers {
+    pub fn new(reorder: bool) -> Self {
+        Self { reorder, ..Self::default() }
+    }
+
     pub fn record(&self) -> Result<Vec<u8>> {
         let cfg = self.config.as_ref().ok_or_else(|| invalid("missing HEVC configuration"))?;
         let mut record = vec![1];
@@ -105,6 +113,7 @@ impl Headers {
     pub fn sample(&mut self, packet: &[u8], size: [u32; 2], depth: u8) -> Result<Sample> {
         let mut data = Vec::with_capacity(packet.len());
         let mut key = None;
+        let mut b = false;
         let mut rest = packet;
         let mut count = 0;
         while !rest.is_empty() {
@@ -131,10 +140,10 @@ impl Headers {
                         if !idr {
                             return Err(invalid("expected HEVC IDR before predicted pictures"));
                         }
-                        self.config = Some(Config::parse(&self.sets, size, depth)?);
+                        self.config = Some(Config::parse(&self.sets, size, depth, self.reorder)?);
                     }
                     let cfg = self.config.as_ref().ok_or_else(|| invalid("missing HEVC configuration"))?;
-                    cfg.slice(&nal[2..], idr)?;
+                    b = cfg.slice(&nal[2..], idr, self.reorder)?;
                     key = Some(idr);
                 }
                 35 | 39 if key.is_none() => {}
@@ -145,7 +154,7 @@ impl Headers {
             data.extend_from_slice(&(nal.len() as u32).to_be_bytes());
             data.extend_from_slice(nal);
         }
-        Ok(Sample { data, key: key.ok_or_else(|| invalid("missing HEVC picture"))? })
+        Ok(Sample { data, b, key: key.ok_or_else(|| invalid("missing HEVC picture"))? })
     }
 }
 
