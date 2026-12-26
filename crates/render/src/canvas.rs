@@ -45,9 +45,12 @@ impl ByteRows<'_> {
         (self.canvas.width, self.canvas.height)
     }
 
-    /// The packed colour outside every layer's bounds.
+    /// Fill colour for omitted columns. With a populated base draw_pair
+    /// supplies every column. Its first pixel is only a candidate for
+    /// consumers that verify constant margins after drawing.
     pub fn background(&self) -> [u8; 4] {
-        let mut px = [[0; 4]];
+        let base = self.canvas.shared.as_deref().or(self.canvas.px.as_ref());
+        let mut px = [base.and_then(|pixels| pixels.first().copied()).unwrap_or_default()];
         self.to.convert(&mut px);
         px[0]
     }
