@@ -614,6 +614,47 @@ fn masks_mattes_and_preserve_transparency() {
 }
 
 #[test]
+fn intermediate_matte_size_changes_work_but_keeps_the_same_screen_pixels() {
+    let Some(g) = gpu() else { return };
+    // Both mattes are uniform over the entire small body. The large one
+    // forces full isolation after the body has already passed admission.
+    let draw = |size, position| {
+        let mut s = Scene::new(BitDepth::Bpc32);
+        let bg = s.solid([0.12, 0.21, 0.34], 97, 61);
+        s.push(bg);
+        let (w, h) = size;
+        let mut m = s.solid([0.23, 0.57, 0.91], w, h);
+        m.switches.video = false;
+        set(&mut m, "transform/position", position);
+        set(&mut m, "transform/opacity", Value::Scalar(61.0));
+        let mut body = s.footage(8, 6);
+        body.track_matte = Some(TrackMatte { layer: s.push(m), kind: MatteKind::LumaInverted });
+        body.blend_mode = BlendMode::Screen;
+        set(&mut body, "transform/position", v3(39.0, 24.0));
+        set(&mut body, "transform/opacity", Value::Scalar(73.0));
+        s.push(body);
+        let mut top = s.solid([0.42, 0.61, 0.79], 4, 4);
+        set(&mut top, "transform/position", v3(80.0, 20.0));
+        s.push(top);
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+        r.accel = Some(g);
+        let before = crate::ops::MATTE_PIXELS.with(std::cell::Cell::get);
+        let result = g.render(&r, s.cid, Tick::ZERO).unwrap();
+        let pixels = crate::ops::MATTE_PIXELS.with(std::cell::Cell::get) - before;
+        let cpu = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Cpu, ..opts() }).comp_frame_cpu(s.cid, Tick::ZERO);
+        check("intermediate matte", Some(diff(&cpu, &result, tolerance(BitDepth::Bpc32))), 0.0);
+        (result, pixels)
+    };
+    let (local, small) = draw((12, 10), v3(40.0, 24.0));
+    let (dense, large) = draw((97, 61), v3(48.5, 30.5));
+    assert!(small > 0 && small < large);
+    assert_eq!(local.data.len(), dense.data.len());
+    for (i, (a, b)) in local.data.iter().zip(&dense.data).enumerate() {
+        assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "pixel {i}");
+    }
+}
+
+#[test]
 fn motion_blur_accumulates_like_the_cpu() {
     for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
         let mut s = Scene::new(depth);
@@ -2599,6 +2640,56 @@ fn stale_sizes_do_not_starve_a_steady_size() {
     assert!(ctx.pool_retained_bytes() <= budget);
     assert!(ctx.pool_evictions() > 0, "the stale sizes were evicted");
     assert!(hits >= 18 && misses <= 2, "steady 300x300 calls after stale sizes: {hits} hits, {misses} misses");
+}
+
+#[test]
+fn frame_estimate_counts_reused_textures_but_leaves_idle_viewer_allocations_in_the_pool() {
+    let Some(g) = private_gpu(8 << 20) else { return };
+    let ctx = g.context();
+    let draw = |n| {
+        let mut enc = crate::context::Enc::lent(ctx);
+        let pictures: Vec<_> = (0..n).map(|_| enc.image(256, 256)).collect();
+        drop(pictures);
+    };
+    draw(1);
+    let one = ctx.pool_retained_bytes();
+    draw(3);
+    let all = ctx.pool_retained_bytes();
+    assert!(all > one && one > 0);
+    effectcraft_render::Accelerator::render_begin(&g);
+    assert_eq!(ctx.pool_frame_bytes(), all, "no sample yet");
+    draw(1);
+    draw(1);
+    assert_eq!(ctx.pool_frame_bytes(), one, "the same warm texture was returned twice");
+    assert_eq!(ctx.pool_retained_bytes(), all, "idle textures remain available");
+    draw(3);
+    assert_eq!(ctx.pool_frame_bytes(), all, "the larger working set counts as soon as it is used");
+
+    effectcraft_render::Accelerator::render_begin(&g);
+    draw(1);
+    assert_eq!(ctx.pool_frame_bytes(), one, "a new job measures afresh");
+    drop(crate::context::Enc::lent(ctx).image(1024, 1024));
+    assert_eq!(ctx.pool_frame_bytes(), all, "a texture too large to retain invalidates the discount");
+}
+
+#[test]
+fn software_frames_leave_viewer_evictions_for_the_gpu() {
+    let Some(g) = private_gpu(8 << 20) else { return };
+    let ctx = g.context();
+    let mut project = Project::default();
+    let comp = Comp::new(17, 13, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+    let id = project.add_item("Software", Label::Red, None, ItemKind::Comp(comp.into()));
+    let mut r = Renderer::new(&project, &effectcraft_render::NoFootage, RenderOpts::default());
+    r.accel = Some(&g);
+    let waits = ctx.pool_waits();
+    ctx.pool_charge_dying(1 << 20);
+    let image = effectcraft_render::passes::block_on(effectcraft_render::passes::comp_frame(&r, id, Tick::ZERO));
+    assert_eq!((image.width, image.height), (17, 13));
+    assert_eq!(ctx.pool_waits(), waits, "software work must not drain the shared queue");
+    r.opts.backend = Backend::Gpu;
+    let _ = effectcraft_render::passes::block_on(effectcraft_render::passes::comp_frame(&r, id, Tick::ZERO));
+    assert!(ctx.pool_waits() > waits, "the next GPU frame must still see the outstanding eviction");
+    ctx.pool_charge_dying(-(1 << 20));
 }
 
 #[test]

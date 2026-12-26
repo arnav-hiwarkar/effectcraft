@@ -53,11 +53,40 @@ timelines, deferred readbacks and per-frame logs stay out. H.264 and bitrate-con
 HEVC or AV1 require a complete matching built-in video history. A miss encodes that
 whole video in software.
 
+For a strict native file export, set `EFFECTCRAFT_CONTINUOUS_SPILL=1` to allow
+larger, complete H.264 and bitrate-controlled HEVC or AV1 MP4 histories. This also
+works with the built-in exporter alone. A configured helper must still decline at
+open and allow fallback history. The two switches are independent. A successful
+helper continues to supply every packet.
+
+On Unix, capture moves to a private file once the video payload exceeds the smaller
+of 64 MiB and the job's cache budget. The disk cache must have room for capture,
+publication and the output replacement. Other platforms retain ordinary buffered
+capture. A refused cache write leaves the export running. The sealed entry is
+limited to 1 GiB, 65,536 packets and 64 MiB per packet. The budget controls the
+buffered prefix, not total process memory.
+
+When a sealed entry exceeds that threshold, the reader validates the complete file
+and then checks each packet again as it muxes. The export retains its previous
+destination on cancellation or late validation failure. A successful replay reports
+`streamed complete video from disk`. This path trades extra disk traffic on capture
+and two reads on a hit for the chance to avoid rendering and encoding an unchanged
+movie. No speedup has been measured.
+
 Constant-quality HEVC and AV1 can also reuse independent groups. For example, an edit
 in the last group can leave the earlier groups intact. The ordinary software cache checks
 the encoder settings, sample description, frame keys and source records. The host still
 handles audio, track setup and staged publication. The receipt retains the refusal and
-distinguishes partial and complete cache hits. Warm and cold wall time remain unmeasured.
+distinguishes partial and complete cache hits.
+
+On a cold constant-quality HEVC fallback, the existing `EFFECTCRAFT_SPLICE_REPLAY=1`
+option can reuse equal groups of generated solids in the same CPU export. This includes
+a hidden solid used directly as an alpha matte. Every sample in the group must match
+the source group in layer activity and position, including the hidden matte. The proof
+excludes shutter sampling, expressions, adjustments and nested mattes. The packet
+planner still checks the rate mode and closed samples. An earlier disk hit
+takes precedence. The receipt counts packets muxed from this movie separately from
+frames loaded from disk. Warm and cold wall time remain unmeasured.
 
 ## Standalone fleet policy
 

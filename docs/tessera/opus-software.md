@@ -25,6 +25,8 @@ within the same low-delay contract. Realtime 10 tests whether faster
 search saves time after charging the pipes and trial. Neither is a default.
 The log identifies the requested mode. See the [separate BD comparisons](software-bd.md).
 
+For an existing noisy shot, see the [pinned scene estimate](grain.md#estimating-grain-on-a-noisy-shot).
+
 For screen graphics, match `--keyint` to the segment length. Read the
 [screen segment constraints and measurements](software-bd.md#screen-graphics-and-closed-segments)
 before trying loop reuse. The loop recipe can restart bitrate control.
@@ -94,23 +96,37 @@ interval. The first sample carries a sequence header and a shown key, as
 required for [AV1 random access in MP4](https://aomediacodec.github.io/av1-isobmff/).
 The normal stream and mux checks apply to every emitted packet.
 
-The host keeps at most 24 MiB of source samples and 8 MiB of encoded
+The host keeps at most 24 MiB for the input proof and 8 MiB of encoded
 payload in the seed. With process or stage accounting enabled the host
 reserves room before opening the trial, including up to another 8 MiB
 for a replay batch. The caller drains after each submission. The rebuilt
 prefix limit includes packets delayed until the final flush. The seed
-bounds exclude packet metadata, live transport
-buffers and mux output. Adjacent identical inputs share storage. Two
-distinct UHD pictures fit, three do not. Each complete candidate group
-must match all three planes of every frame before the host retimes and
-replays the packets. That can delay output by one interval. Rendering,
-input comparison, audio and writing the samples still cost time.
+bounds exclude frame and packet descriptors, live transport buffers and
+mux output.
+
+The host stores the first picture once. Each later plane shares that
+base, stores changed 128-byte blocks with their offsets or uses a full
+copy when smaller. Adjacent identical inputs share one entry. Two full
+3840×2160 pictures fit. A repeating title with small moving elements
+can fit many more pictures when most blocks are unchanged. The debug
+log reports admitted input proof bytes, including block offsets.
+
+Every frame must match all three planes before the host retimes and
+replays a complete group. Byte comparisons cover unchanged gaps and
+the final partial block. The exporter can omit a scan when the immutable
+input is the same allocation as two positions ago and both positions
+refer to one stored picture. An input retained this way may still need
+encoding after a later mismatch. Only the final loop replay count measures
+pictures served from encoded samples. Output can lag by one interval.
+Rendering, input comparison, audio and writing the samples still cost time.
 
 A first group larger than its requested bitrate times its duration is
 ineligible for replay. On a budget miss, changed picture or incomplete
 last group, one new pinned process encodes from the beginning of that
 group to the end of the movie. It receives any already matched prefix
-again. No further groups are replayed. A failed restart or excess buffered
+again. The host swaps each patch into the base for that submission and
+restores it afterwards without another full-frame scratch allocation.
+No further groups are replayed. A failed restart or excess buffered
 output during a prefix rebuild ends the export. The requested bitrate
 stays the same, but restarting rate control can change the bytes, file
 size and quality even when there are no hits. Check the host log for
@@ -118,17 +134,28 @@ the number of pictures replayed. The trial alone cannot predict it.
 
 ## Installed CLI input and drain
 
-The trial and the movie each own at most two tight I420 input buffers in
-the host-to-writer path. For 3840×2160 that is 24,883,200 sample bytes
-across both buffers, excluding the renderer, encoder and compressed
-packets. The Linux Kvazaar routes can pass an immutable, already packed
-8-bit picture through the existing slot. The host releases its writer
-reference after all three planes are written. Trials, conversions,
-unshared submissions, oversized allocations and rebuilt screen prefixes
-use owned buffers. The pipe still transfers the same bytes. The writer
-returns a buffer only after writing all three planes. This wakes a waiting producer
-without a fixed retry sleep. An outstanding picture still counts against
-the packet window until the parser accepts its output.
+The trial and movie each use at most two tight I420 slots in the
+host-to-writer path. At 3840×2160 that covers 24,883,200 sample bytes
+across both slots, excluding other renderer storage, the encoder and
+compressed packets.
+
+For ordinary libaom and Kvazaar movies the exporter can lend an immutable packed
+8-bit picture to a slot. The writer reads its three planes in place.
+The render log counts shared submissions within planar submissions.
+The same bytes still cross the pipe. The host uses private buffers for
+trials, replay, unshared inputs, conversions and pictures whose spare capacity would exceed the slot budget. No GPU
+mapping is lent. A writer credit returns only after all three planes
+have been written. An outstanding picture still counts against the
+packet window until the parser accepts its output.
+
+For AV1 the trial reads key status directly from each compressed
+packet. The live MP4 path reuses its allocation after validating a
+single shown picture. A leading empty temporal delimiter still costs
+an in-place shift. Check byte identity against the old path, including
+colour metadata and key timestamps. Compare sustained moving and
+footage UHD exports with short and heavily rendered controls. Record
+shared submissions, peak memory, process stalls and cold wall time
+together. This optimization is unmeasured.
 
 The receipt counts shared inputs and their logical bytes. A shared
 3840×2160 picture sent to Kvazaar avoids a 12,441,600-byte staging copy.

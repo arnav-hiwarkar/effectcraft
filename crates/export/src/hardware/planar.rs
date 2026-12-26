@@ -348,6 +348,42 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_submissions_keep_the_packed_owner_until_both_writes_finish() {
+        // Two concurrent submissions may refer to the very same packed
+        // picture. Returning the first credit must not release the second.
+        let frame = Frame420::Bits8(Planes { y: vec![16; 4], u: vec![81], v: vec![152] });
+        let picture = Arc::new(Pixels::Yuv420(Yuv420::default(), frame));
+        let first = SharedI420::new(&picture, 2, 2).unwrap();
+        let next = SharedI420::new(&picture, 2, 2).unwrap();
+        let weak = Arc::downgrade(&picture);
+        let original = first.planes().unwrap();
+        for (a, b) in original.into_iter().zip(next.planes().unwrap()) {
+            assert!(std::ptr::eq(a, b));
+        }
+        drop(picture);
+        drop(first);
+        assert!(weak.upgrade().is_some());
+        assert_eq!(next.planes().unwrap()[2], &[152]);
+        drop(next);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn pipe_slots_exclude_malformed_deep_and_oversized_allocations() {
+        let packed = |frame| Arc::new(Pixels::Yuv420(Yuv420::default(), frame));
+        let mut p = Planes { y: vec![16; 4], u: vec![81], v: vec![152] };
+        let valid = packed(Frame420::Bits8(p.clone()));
+        assert!(SharedI420::new(&valid, 2, 2).is_some());
+        assert!(SharedI420::new(&valid, 4, 2).is_none());
+        let odd = packed(Frame420::Bits8(Planes { y: vec![16; 6], u: vec![81; 2], v: vec![152; 2] }));
+        assert!(SharedI420::new(&odd, 3, 2).is_none());
+        p.v.reserve(256);
+        assert!(SharedI420::new(&packed(Frame420::Bits8(p)), 2, 2).is_none());
+        let deep = packed(Frame420::Bits10(Planes { y: vec![64; 4], u: vec![324], v: vec![608] }));
+        assert!(SharedI420::new(&deep, 2, 2).is_none());
+    }
+
+    #[test]
     fn alternating_pictures_require_the_exact_previous_generation() {
         let picture = || Arc::new(Pixels::Yuv420(Yuv420::default(), Frame420::Bits8(Planes::default())));
         let (a, b) = (picture(), picture());
