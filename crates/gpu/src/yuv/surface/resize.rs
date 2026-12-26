@@ -110,3 +110,19 @@ fn fused_resize_preserves_deep_ramp_across_uhd_row() {
         assert!(detail(&got) > detail(&control), "byte-derived control did not expose banding");
     }
 }
+
+#[test]
+fn fused_resize_declines_padded_source_before_submitting() {
+    let Some(gpu) = crate::tests::gpu() else { return };
+    let g = gpu.context();
+    let pipe = g.yuv_pipe().unwrap();
+    let resize = Some(SurfaceResize { size: (8, 4), quality: ResizeQuality::High });
+    let pipeline = pipe.surface_pipeline(&g.device, resize).unwrap();
+    let packing = Packing { target: Target::Staged, pipeline, resize };
+    let mut src = g.upload_image(&noise(18, 8, 91)).unwrap();
+    src.width = 16;
+    let before = g.packed_movie_traffic();
+    let pending = start_for(&mut Enc::new(g), pipe, (16, 8), BG, conversion(Format::P010Le), packing, |_| Some(src));
+    assert!(pending.is_none());
+    assert_eq!(before.submissions, g.packed_movie_traffic().submissions);
+}
