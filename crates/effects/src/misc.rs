@@ -156,7 +156,11 @@ pub fn blur_reach_xy(id: &str, params: &crate::Params, scale: f64) -> Option<[u3
         }
         // directional_blur samples from -length/2 through +length/2.
         // Include the neighbouring bilinear tap at either end of the segment.
-        return Some([angle.sin(), angle.cos()].map(|axis| ((axis.abs() * length * 0.5).ceil() as u32).saturating_add(1)));
+        let margin = |axis: f64| {
+            let reach = (axis.abs() * length * 0.5).ceil();
+            (reach < f64::from(u32::MAX)).then(|| reach as u32 + 1)
+        };
+        return Some([margin(angle.sin())?, margin(angle.cos())?]);
     }
     let radius = blur_reach(id, params, scale)?;
     let (x, y) = dims_xy(params.e("dimensions"));
@@ -1154,7 +1158,13 @@ mod tests {
 
     #[test]
     fn invalid_controls_cannot_shrink_adjustment_input_to_an_apparently_local_blur() {
-        for (id, key) in [("ec.blur.gaussian", "blurriness"), ("ec.blur.fastbox", "radius"), ("ec.blur.fastbox", "iterations")] {
+        for (id, key) in [
+            ("ec.blur.gaussian", "blurriness"),
+            ("ec.blur.fastbox", "radius"),
+            ("ec.blur.fastbox", "iterations"),
+            ("ec.blur.directional", "length"),
+            ("ec.blur.directional", "direction"),
+        ] {
             let mut params = crate::Params::default();
             for bad in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
                 params.values.insert(key.to_owned(), num(bad));
@@ -1165,6 +1175,21 @@ mod tests {
                 assert!(blur_reach_xy(id, &params, scale).is_none());
             }
         }
+    }
+
+    #[test]
+    fn directional_halo_follows_the_scaled_segment_and_declines_overflow() {
+        let mut params = crate::Params::default();
+        let id = "ec.blur.directional";
+        params.values.insert("length".into(), num(77.25));
+        params.values.insert("direction".into(), num(0.0));
+        let [x, y] = blur_reach_xy(id, &params, 0.5).unwrap();
+        assert!(x < y && f64::from(y) >= 77.25 / 4.0);
+        params.values.insert("direction".into(), num(90.0));
+        let [x, y] = blur_reach_xy(id, &params, 0.5).unwrap();
+        assert!(x > y && f64::from(x) >= 77.25 / 4.0);
+        params.values.insert("length".into(), num(2.0 * f64::from(u32::MAX)));
+        assert!(blur_reach_xy(id, &params, 1.0).is_none());
     }
 
     /// White left half, black right half (one vertical edge at x = 20).
