@@ -35,6 +35,48 @@ impl SourceWindow {
     }
 }
 
+/// Observe the actual local rasters before masks and composition-space transforms.
+/// Equality after the fact is an upper bound on reuse, never a cache key.
+fn probe_shutter_sources(mut sources: impl Iterator<Item = Buf>, requested: usize) -> Vec<Buf> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn same_raster(a: &Buf, b: &Buf) -> bool {
+        a.scale.to_bits() == b.scale.to_bits()
+            && a.offset.map(f64::to_bits) == b.offset.map(f64::to_bits)
+            && a.img.width == b.img.width
+            && a.img.height == b.img.height
+            && a.img.data.len() == b.img.data.len()
+            && a.img.data.iter().zip(&b.img.data).all(|(x, y)| x.map(f32::to_bits) == y.map(f32::to_bits))
+    }
+
+    static BATCHES: AtomicUsize = AtomicUsize::new(0);
+    const LIMIT: usize = 4096;
+    let batch = BATCHES.fetch_add(1, Ordering::Relaxed);
+    if batch >= LIMIT {
+        if batch == LIMIT {
+            let _ = writeln!(std::io::stderr().lock(), "shutter_sources truncated=true");
+        }
+        return sources.collect();
+    }
+
+    let mut bufs = Vec::with_capacity(requested);
+    let start = web_time::Instant::now();
+    bufs.extend(sources.by_ref().take(1));
+    let first_ns = start.elapsed().as_nanos();
+    let rest = web_time::Instant::now();
+    bufs.extend(sources);
+    let rest_ns = rest.elapsed().as_nanos();
+
+    let built = bufs.len();
+    let identical = built == requested && bufs.split_first().is_some_and(|(first, others)| others.iter().all(|b| same_raster(first, b)));
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "shutter_sources batch={batch} requested={requested} built={built} identical={identical} first_ns={first_ns} rest_ns={rest_ns}"
+    );
+    bufs
+}
+
 /// One CPU box blur, valid only within a single draw of an immutable composition.
 /// The same solid item and renderer imply the same dimensions, effective raster
 /// scale (including the solid pixel cap), bit depth and colour conversions.
@@ -422,7 +464,13 @@ impl<'a> Renderer<'a> {
     /// their bounds. Content that also changes its raster scale within the shutter, or would need
     /// an outsized buffer, is drawn once.
     pub(crate) fn blurred_source(&self, ctx: &EvalCtx, layer: &Layer, times: &[Tick]) -> Option<Buf> {
-        let bufs: Vec<Buf> = times.iter().filter_map(|t| self.source(&ctx.at(*t), layer)).collect();
+        static PROBE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("EFFECTCRAFT_SHUTTER_PROBE").is_some_and(|v| v == "1"));
+        let sources = times.iter().filter_map(|t| self.source(&ctx.at(*t), layer));
+        let bufs = if cfg!(not(target_arch = "wasm32")) && *PROBE && self.independent_2d(ctx, layer) && ctx.effects_in_comp(layer) {
+            probe_shutter_sources(sources, times.len())
+        } else {
+            sources.collect()
+        };
         let scale = bufs.first()?.scale;
         // Pixel = layer point × scale + offset: with the largest offset every buffer lands at
         // x + (off - its offset) ≥ 0.
