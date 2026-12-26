@@ -394,6 +394,35 @@ attaches the summary after validating the last sample batch. Helper
 measurements are self-reported and may overlap host waits. The receipt
 grants no new capability and cannot waive rate or bitstream checks.
 
+### VideoToolbox input slot reuse trial
+
+Set `EFFECTCRAFT_VT_SPARSE_INPUT=1` on the host to try fewer writes for
+hardware VideoToolbox jobs with negotiated NV12 or P010LE input of at
+least 1 MiB. The default keeps the full write. This changes no wire field.
+The helper still receives a complete picture at every `encode.surface`.
+
+The first upload fills the entire slot. For each 16 KiB block, the host
+records a four-byte pattern only if it repeats through the last byte.
+A subsequent upload to that same free slot can skip a block only after
+proving it has the same pattern throughout. This covers interleaved
+ten-bit UV pairs as well as luma. Unknown blocks always get written.
+Adjacent writes coalesce. More than eight runs or less than a quarter
+of the picture saved sends a single full write. A planar overwrite or
+write failure clears that slot's record. A retained repeat leaves it
+alone. Records last one job and rely on v1's output-only helper writes.
+
+With a queue receipt, the trial adds host bytes written, bytes reused in
+slots and input time including pattern comparisons. The two byte counts
+sum to the size of submitted uploads including planar frames. Retained
+repeats contribute to neither. The host debug log also carries the counts.
+The file reservation, full helper reads and CoreVideo allocation remain.
+
+For an A/B comparison, hold the encoder, input, depth and retained-repeat
+setting fixed. Compare reconstructed input bytes and timestamps first.
+Measure cold and sustained export time separately for flat moving titles,
+footage and textured effects. Pattern scans and additional seeks can cost
+more than the writes saved. No throughput improvement has been measured.
+
 ## Protocol v2
 
 ### Probe messages

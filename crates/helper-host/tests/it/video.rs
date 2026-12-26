@@ -77,7 +77,7 @@ impl Fake {
     }
 
     fn paired(&self) -> bool {
-        matches!(self.scenario.as_str(), "bounded" | "main10" | "nv12" | "p010le")
+        matches!(self.scenario.as_str(), "bounded" | "main10" | "nv12" | "p010le" | "vt_sparse")
     }
 
     fn read_byte(&mut self, at: u64) -> u8 {
@@ -116,7 +116,7 @@ impl Fake {
                 rate_control: vec!["vt_quality_permille".into()],
                 ..caps
             }],
-            "nv12" => vec![caps, EncodeCaps { repeat_surface: true, ..nv12 }],
+            "nv12" | "vt_sparse" => vec![caps, EncodeCaps { repeat_surface: true, ..nv12 }],
             "surface_refused" => vec![nv12],
             "p010le" => {
                 vec![EncodeCaps {
@@ -154,7 +154,15 @@ impl Fake {
             _ => vec![caps],
         };
         let driver = if self.is("new_driver") { "2.0" } else { "1.0" };
-        let (id, api) = if self.is("vt_single") || self.is("vt_capped") { ("vt:0", "VideoToolbox") } else if self.scenario.starts_with("drain_") { ("nvenc", "nvenc") } else { ("nvenc:0", "nvenc") };
+        let (id, api) = if self.is("vt_single") || self.is("vt_capped") {
+            ("vt:0", "VideoToolbox")
+        } else if self.is("vt_sparse") {
+            ("videotoolbox:0", "VideoToolbox")
+        } else if self.scenario.starts_with("drain_") {
+            ("nvenc", "nvenc")
+        } else {
+            ("nvenc:0", "nvenc")
+        };
         let device = Device { id: id.into(), name: "Fake GPU".into(), api: api.into(), driver: driver.into(), encode, decode: vec![] };
         let mut devices = vec![device.clone()];
         if self.is("two_devices") {
@@ -229,13 +237,21 @@ impl Fake {
         if self.is("surface_refused") {
             return say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::DeviceLost, message: "surface lost".into() });
         }
-        let valid = matches!((self.scenario.as_str(), layout), ("nv12", SurfaceLayout::Nv12) | ("p010le", SurfaceLayout::P010le));
+        let valid = matches!((self.scenario.as_str(), layout), ("nv12" | "vt_sparse", SurfaceLayout::Nv12) | ("p010le", SurfaceLayout::P010le));
         let input = self.slots.get(slot as usize).map(|s| s.input);
         let Some(bytes) = input.filter(|_| valid).and_then(|region| self.read_input(region)) else {
             return say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::Encoder, message: "bad surface request".into() });
         };
         if layout == SurfaceLayout::P010le && bytes.iter().step_by(2).any(|low| low & 63 != 0) {
             return say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::Encoder, message: "bad P010 padding".into() });
+        }
+        if self.is("vt_sparse") {
+            // The whole input exceeds one output slot. Compare it here and
+            // delay just a frame marker so the normal packet rules still apply.
+            if bytes != sparse_frame(frame as usize) {
+                return say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::Encoder, message: "stale VT slot bytes".into() });
+            }
+            return self.answer(job, frame, slot, vec![frame as u8]);
         }
         self.answer(job, frame, slot, bytes);
     }
@@ -281,6 +297,7 @@ impl Fake {
             self.write(out.offset + offset, &bytes);
             packets.push(PacketRef { offset, len: bytes.len() as u64, pts: pts as i64, dts: pts as i64, key: pts == 0 });
         }
+        let frames = packets.first().map(|p| p.pts + 1).unwrap_or_default();
         say(&VideoReply::EncodePackets { job, frame: None, packets: packets.clone() });
         if self.is("double_batch") {
             say(&VideoReply::EncodePackets { job, frame: None, packets });
@@ -290,6 +307,17 @@ impl Fake {
         }
         if self.is("vt_capped") {
             capped_receipt(job, true);
+        } else if self.is("vt_sparse") {
+            let reply = serde_json::json!({
+                "op":"encode.flushed", "job":job, "vt_frames":frames,
+                "vt_queue_v1":{
+                    "auto":false, "cap":1, "target":1, "trial":false, "peak":1,
+                    "forced":0, "forced_ns":0, "submit_ns":0, "pool_prefix":0, "pool_full":0, "pool_ns":0,
+                    "tail":1, "drain_ns":0, "windows":0, "sampled_depth":0, "sampled_mfps":0, "baseline_mfps":0
+                }
+            });
+            println!("{MAGIC}{reply}");
+            std::io::stdout().flush().unwrap();
         } else {
             say(&VideoReply::EncodeFlushed { job });
         }
@@ -394,7 +422,7 @@ impl Fake {
                     codec_config: "AQID".into(),
                     delay: 1,
                     reorder: Some(0),
-                    hardware: self.is("vt_quality") || self.is("vt_single"),
+                    hardware: self.is("vt_quality") || self.is("vt_single") || self.is("vt_sparse"),
                     vt_quality_permille: open.vt_quality_permille,
                 });
             }
@@ -616,6 +644,52 @@ fn main10_job(h: &mut VideoHelper) -> Result<bool, VideoError> {
     }
     let packets = h.finish(job)?;
     Ok(packets.len() == expected.len() && packets.iter().zip(expected).enumerate().all(|(i, (packet, bytes))| packet.pts == i as i64 && packet.data == bytes))
+}
+
+const SPARSE_PIXELS: usize = 1024 * 768;
+
+fn sparse_frame(frame: usize) -> Vec<u8> {
+    let mut picture = vec![128; SPARSE_PIXELS * 3 / 2];
+    picture[..SPARSE_PIXELS].fill(16 + (frame % 2) as u8);
+    picture[frame * 47_127] = 210;
+    picture[SPARSE_PIXELS + frame * 24_037] = 72;
+    picture
+}
+
+fn sparse_vt(exe: &Path) -> Result<bool, VideoError> {
+    blocklist::clear();
+    let mut cmd = command(exe, "vt_sparse");
+    cmd.env("EFFECTCRAFT_VT_SPARSE_INPUT", "1");
+    let mut h = VideoHelper::start_with(cmd, options(5_000)).map_err(VideoError::Helper)?;
+    let p = EncodeParams { device: "videotoolbox:0".into(), width: 1024, height: 768, ..params() };
+    let job = h.open_encoder_bounded(&p, 8 << 20)?.job;
+    for frame in 0..8 {
+        match frame {
+            3 => {
+                if !h.repeat_surface(job)? {
+                    return Ok(false);
+                }
+            }
+            4 => {
+                let data = vec![93; SPARSE_PIXELS];
+                let chroma = &data[..SPARSE_PIXELS / 4];
+                h.submit(job, &Picture { y: &data, u: chroma, v: chroma })?;
+            }
+            _ => h.submit_surface(job, &sparse_frame(frame))?,
+        }
+    }
+    let packets = h.finish(job)?;
+    let written = h.backpressure(job).and_then(|line| line.split_once("host input ")?.1.split_whitespace().next()?.parse::<usize>().ok());
+    Ok(written.is_some_and(|n| n > 0 && n < 7 * SPARSE_PIXELS * 3 / 2)
+        && packets.len() == 8
+        && packets.iter().enumerate().all(|(i, p)| {
+            let marker = match i {
+                3 => 2,
+                4 => 93,
+                _ => i as u8,
+            };
+            p.pts == i as i64 && p.dts == p.pts && p.data.last() == Some(&marker)
+        }))
 }
 
 fn mixed_surfaces(h: &mut VideoHelper, ten: bool) -> Result<bool, VideoError> {
@@ -971,6 +1045,9 @@ pub fn run_checks(exe: &Path) -> bool {
     let opened = h.as_mut().map(|h| h.open_encoder(&params()).map(|o| (o.codec_config, o.delay)));
     all &= check("video: opened gives the codec config and the delay", matches!(opened, Some(Ok((c, 1))) if c == [1, 2, 3]), "");
     drop(h);
+
+    let sparse = sparse_vt(exe);
+    all &= check("video: VT writes fewer bytes and preserves paired slots across repeat, planar and drain", matches!(sparse, Ok(true)), &sparse);
 
     let bounded = start(exe, "bounded", 5_000).map(|mut h| bounded_jobs(&mut h));
     all &= check("video: the exchange budget includes alignment and delayed output, and a refusal closes the job", matches!(bounded, Ok(Ok(true))), &bounded);
