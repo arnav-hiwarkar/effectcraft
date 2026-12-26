@@ -941,7 +941,8 @@ impl<'a> Cx<'a> {
             loaded_frames: self.repeat_loaded.load(std::sync::atomic::Ordering::Relaxed),
             first_miss: self.repeat_miss.get().copied(),
         });
-        let packet_replay = self.replay_plan.get().filter(|_| self.job.output.format == OutputFormat::Hevc).map(|&planned_frames| PacketReplay {
+        let in_movie = matches!(self.job.output.format, OutputFormat::Hevc | OutputFormat::WebM);
+        let packet_replay = self.replay_plan.get().filter(|_| in_movie).map(|&planned_frames| PacketReplay {
             planned_frames,
             muxed_frames: self.replay_written.load(std::sync::atomic::Ordering::Relaxed),
             first_miss: self.replay_miss.get().copied(),

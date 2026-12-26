@@ -7,6 +7,7 @@
 //! encoding the same input again gives the same packet AND the same next state.
 //! Recheck these assumptions on codec upgrades. Never apply this to rate debt.
 
+pub(super) mod cycles;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod shared;
 

@@ -139,6 +139,7 @@ pub(crate) fn el_str(out: &mut Vec<u8>, id: u32, s: &str) {
     el(out, id, s.as_bytes());
 }
 
+#[derive(Clone)]
 struct Frame {
     ms: i64,
     track: u64,
@@ -627,18 +628,34 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     let stream = Stream::new(job, comp, plan, || tracks.description(&codes));
     let mut runs = Runs::new(stream.as_ref(), total, 1);
     runs.repeat(gops.encoders().len());
+    let mut cycles = if can_retain && stream.is_none() && job.splice_replay {
+        job.timed(Stage::Render, || vp9::cycles::Cycles::new(job, comp, total, &tracks))
+    } else {
+        None
+    };
+    let mut pending_replay = 0;
     let mut i = 0;
     let mut pixels = Vec::new();
     while i < total {
-        let part = runs.next(i);
+        let mut part = runs.next(i);
+        let mut replay = None;
+        if let Some(store) = &mut cycles
+            && store.section(job, i, &mut part)?
+        {
+            replay = Some(store.replay(rate, i..window.movie_end(i, part.end))?);
+        }
         let end = window.movie_end(i, part.end);
         if part.fresh && (part.start, part.end) != (0, total) {
             gops = new_gops(part.start..part.end)?;
         }
         // Parallel GOPs render their own frames; a single stream renders one batch ahead.
-        let parallel = gops.parallel() || part.unit.is_some();
-        let kept = part.unit.is_some();
-        let encoded = if let Some(unit) = part.unit {
+        let kept = part.unit.is_some() || replay.is_some();
+        let parallel = gops.parallel() || kept;
+        let encoded = if let Some(frames) = replay {
+            pending_replay += end - i;
+            st.advance(end - i)?;
+            frames
+        } else if let Some(unit) = part.unit {
             let frames = cached_vp9(&tracks, rate, &mut unit.packets, part.start, i..end)?;
             st.advance(end - i)?;
             frames
@@ -672,6 +689,9 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
             pixels = next;
             encoded?
         };
+        if let Some(store) = cycles.as_mut().filter(|_| !kept) {
+            store.capture(job, i, &encoded);
+        }
         if let Some(stream) = stream.as_ref().filter(|_| !kept) {
             for f in &encoded {
                 stream.add(&f.data, f.alpha.as_deref(), f.key, 0, 0);
@@ -685,6 +705,9 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
             let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
             job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut frames, end >= total))?;
             job.timed(Stage::Write, || write_clusters(&mut file, &mut seg_len, &mut frames, Frame::packet))?;
+            if pending_replay != 0 {
+                job.wrote_replay(std::mem::take(&mut pending_replay));
+            }
             frames.clear();
         }
         if !parallel {
