@@ -86,3 +86,6 @@ fn malformed_or_excessive_rates_do_not_wrap_or_downgrade() {
 
 mod lifecycle;
 mod protocol;
+
+#[cfg(windows)]
+mod mf;

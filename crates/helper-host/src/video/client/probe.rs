@@ -42,8 +42,9 @@ impl NvencTrial {
 // Never downgrade a malformed extension to a legacy reply. Check the raw
 // receipt first with typed deserialization so duplicate fields also fail.
 pub(super) fn claims_bridge(json: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(json)
-        .is_ok_and(|v| ["requested_rate", "probe_frames", "live_probe", "requested_mode", "nvenc_trial"].iter().any(|key| v.get(key).is_some()))
+    serde_json::from_str::<serde_json::Value>(json).is_ok_and(|v| {
+        ["requested_rate", "probe_frames", "live_probe", "requested_mode", "nvenc_trial", "d3d11va_verified_frames"].iter().any(|key| v.get(key).is_some())
+    })
 }
 
 impl Opened {
@@ -90,7 +91,12 @@ impl Opened {
         } else {
             3 + self.reorder.min(1)
         };
-        if !self.hardware
+        // Only the Media Foundation trial verifies every forced-IDR packet
+        // by round-tripping it through the same D3D11 decoder session.
+        let mf = api.eq_ignore_ascii_case("mf");
+        if bridge.d3d11va_verified_frames != mf.then_some(checked_packets)
+            || (mf && (self.reorder != 0 || bridge.bit_depth != 8 || bridge.requested_intel.is_some() || bridge.requested_mode.is_some()))
+            || !self.hardware
             || p.vt_quality_permille.is_some()
             || !p.device.eq_ignore_ascii_case(api)
             || (codec, width, height, rate, keyint) != (p.codec, p.width, p.height, p.rate, p.keyint)

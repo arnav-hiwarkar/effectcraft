@@ -175,6 +175,7 @@ pub struct BridgeReceipt {
     profile: String,
     bit_depth: u8,
     probe_frames: u32,
+    d3d11va_verified_frames: Option<u32>,
     /// Optional operator-selected speed trial. Effective settings are unknown.
     pub requested_intel: Option<String>,
     requested_mode: Option<String>,
