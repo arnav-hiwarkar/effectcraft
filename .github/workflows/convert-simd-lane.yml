@@ -80,6 +80,7 @@ jobs:
               }
           }
           RS
+          cargo test --locked -p effectcraft-raster --lib paired_screen -- --nocapture
           cargo test --release --locked -p effectcraft-raster --lib -- --nocapture
           exe=$(find target/release/deps -type f -executable -name 'effectcraft_raster-*' -print -quit)
           objdump -Cd "$exe" | awk '
