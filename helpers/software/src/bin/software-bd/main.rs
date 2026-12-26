@@ -27,12 +27,12 @@ fn digest(s: &str, length: usize) -> bool {
 impl<'a> Run<'a> {
     fn parse(args: &'a [String]) -> Result<Self, &'static str> {
         let [helper, head, manifest] = args else {
-            return Err("usage: software-bd aom-av1|kvazaar HEAD MANIFEST_SHA256 < results.tsv");
+            return Err("usage: software-bd aom-av1|aom-av1-rt10|aom-av1-good6|kvazaar HEAD MANIFEST_SHA256 < results.tsv");
         };
         let baseline = match helper.as_str() {
-            "aom-av1" => "craft-av1",
+            "aom-av1" | "aom-av1-rt10" | "aom-av1-good6" => "craft-av1",
             "kvazaar" => "craft-hevc",
-            _ => return Err("expected aom-av1 or kvazaar"),
+            _ => return Err("unknown software encoder recipe"),
         };
         if !digest(head, 40) || !digest(manifest, 64) {
             return Err("need a full commit and paired experiment manifest SHA-256");
@@ -48,8 +48,28 @@ struct Scene {
     candidate: Vec<Point>,
 }
 
-#[derive(Default)]
+impl Scene {
+    fn compare(&self, plane: usize, av1: bool) -> Result<curve::Delta, &'static str> {
+        if av1 && self.base.iter().map(|p| p.kbps).ne(self.candidate.iter().map(|p| p.kbps)) {
+            return Err("unpaired AV1 bitrate targets");
+        }
+        let delta = curve::compare(&self.base, &self.candidate, plane)?;
+        if av1 {
+            // Four clustered knots can cover a tiny tail of the delivery range.
+            // compare already checked both curves have at least four points.
+            for ladder in [&self.base, &self.candidate] {
+                let span = ladder[ladder.len() - 1].quality[plane] - ladder[0].quality[plane];
+                if delta.high - delta.low < span * 0.5 {
+                    return Err("less than half the AV1 quality range overlaps");
+                }
+            }
+        }
+        Ok(delta)
+    }
+}
+
 struct Corpus {
+    av1: bool,
     scenes: BTreeMap<String, Scene>,
     refused: BTreeMap<String, String>,
 }
@@ -59,6 +79,10 @@ fn positive(s: &str) -> Result<u64, &'static str> {
 }
 
 impl Corpus {
+    fn new(run: &Run<'_>) -> Self {
+        Self { av1: run.baseline == "craft-av1", scenes: BTreeMap::new(), refused: BTreeMap::new() }
+    }
+
     fn add(&mut self, run: &Run<'_>, row: &str) -> Result<(), &'static str> {
         let fields: Vec<_> = row.split('\t').collect();
         let &[head, manifest, scene, case, actual, status, ref rest @ ..] = fields.as_slice() else {
@@ -139,7 +163,7 @@ fn evaluate(mut corpus: Corpus) -> Verdict {
         pair.base.sort_unstable_by_key(|p| p.kbps);
         pair.candidate.sort_unstable_by_key(|p| p.kbps);
         for (i, plane) in ["Y", "U", "V"].into_iter().enumerate() {
-            let delta = match curve::compare(&pair.base, &pair.candidate, i) {
+            let delta = match pair.compare(i, corpus.av1) {
                 Ok(delta) => delta,
                 Err(why) => {
                     eprintln!("HOLD {scene} {plane} {why}");
@@ -184,7 +208,7 @@ fn evaluate(mut corpus: Corpus) -> Verdict {
 fn report() -> Result<Verdict, String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let run = Run::parse(&args)?;
-    let mut corpus = Corpus::default();
+    let mut corpus = Corpus::new(&run);
     for (i, line) in io::stdin().lock().lines().enumerate() {
         corpus.add(&run, &line.map_err(|e| e.to_string())?).map_err(|why| format!("row {} {why}", i + 1))?;
     }
