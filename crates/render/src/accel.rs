@@ -255,6 +255,13 @@ pub trait Accelerator: Send + Sync {
     fn frame_memory(&self) -> Option<FrameMemory> {
         None
     }
+    /// An optional working-set estimate for GPU scheduling on shared memory
+    /// when no allocator report exists. The caller supplies the render canvas
+    /// before output crop or resize and must also check available host memory.
+    /// Keep estimates out of CPU measurements and the device allocator gate.
+    fn shared_frame_estimate(&self, _canvas: (u32, u32)) -> Option<FrameMemory> {
+        None
+    }
     /// Whether the accelerator can still render frames. `false` once it has stopped for good
     /// (its device was lost or retired): every frame it is asked for falls back to the CPU, so
     /// callers that limit frames in flight for it can stop doing so.
@@ -476,16 +483,17 @@ impl<'a> Renderer<'a> {
         Some(self.ctx(comp_id, self.project.comp(comp_id)?, t))
     }
 
+    /// The visibility switches are constant for a batch. In/out points
+    /// still have to be tested at each sample.
+    pub(crate) fn includes_video(&self, layer: &Layer, any_solo: bool) -> bool {
+        layer.has_video() && !layer.environment && (!any_solo || layer.switches.solo) && (self.opts.guides || !layer.switches.guide)
+    }
+
     /// The layers drawn at the context time, bottom to top (solo, guides and visibility
     /// applied).
     pub fn visible_layers(&self, ctx: &EvalCtx<'a>) -> Vec<&'a Layer> {
-        let (comp, t) = (ctx.comp, ctx.time);
-        let any_solo = comp.any_solo();
-        comp.layers
-            .iter()
-            .rev()
-            .filter(|l| l.is_active_at(t) && l.has_video() && !l.environment && (!any_solo || l.switches.solo) && (self.opts.guides || !l.switches.guide))
-            .collect()
+        let any_solo = ctx.comp.any_solo();
+        ctx.comp.layers.iter().rev().filter(|l| l.is_active_at(ctx.time) && self.includes_video(l, any_solo)).collect()
     }
 
     /// Draw a run of consecutive 3D layers into `canvas` (CPU).

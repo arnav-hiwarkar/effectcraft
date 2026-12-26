@@ -4,6 +4,7 @@
 //! Native CLI renders can explicitly name trusted executables in preference order.
 //! Normal sessions use [`crate::FileExporter`]. Projects cannot supply programs.
 
+mod hold;
 mod intel;
 mod intent;
 mod nvenc;
@@ -65,6 +66,7 @@ enum RatePolicy {
     Intent,
     FixedQp,
     NvencTarget,
+    HeldQp,
 }
 
 /// A trusted native helper. The command must name an absolute path and speak
@@ -128,11 +130,13 @@ impl VideoAdapter {
             "svt-av1",
             "svt-av1-grain8",
             "aom-av1",
+            "aom-av1-luma-grain",
             "aom-av1-rt10",
             "aom-av1-rt10-loop",
             "aom-av1-good6",
             "kvazaar",
             "kvazaar-intra",
+            "kvazaar-holds",
             "kvazaar-b8",
             "kvazaar-wpp",
             "kvazaar-tiles",
@@ -223,7 +227,12 @@ impl std::str::FromStr for VideoAdapter {
         // A mode fixes both the speed control and the rate policy. Keep
         // older, bitrate-only Intel selectors and generic CQP independent.
         if let Some((name, mode)) = api.split_once('-')
-            && let Some((preset, control)) = mode.strip_prefix("clone-").unwrap_or(mode).split_once('-')
+            && let Some((preset, control)) = mode
+                .strip_prefix("hold-")
+                .or_else(|| mode.strip_prefix("clone-"))
+                .or_else(|| mode.strip_prefix("b1-"))
+                .unwrap_or(mode)
+                .split_once('-')
             && let Some(provider @ (VideoProvider::Qsv | VideoProvider::Amf)) = VideoProvider::advertised(name)
         {
             let valid = match provider {
@@ -234,12 +243,19 @@ impl std::str::FromStr for VideoAdapter {
             if !valid {
                 return Err("expected QSV lp1..lp7 or std1..std7, or AMF speed, balanced or quality".into());
             }
-            let policy = match control {
-                "vbr" => RatePolicy::Intent,
-                "cqp" => RatePolicy::FixedQp,
+            // Hold replay lives above the helper. Its probe and receipt
+            // must still match the corresponding unmodified fixed-QP mode.
+            if mode.starts_with("b1-") && control != "vbr" {
+                return Err("B1 trials require VBR".into());
+            }
+            let policy = match (control, mode.starts_with("hold-")) {
+                ("vbr", false) => RatePolicy::Intent,
+                ("cqp", false) => RatePolicy::FixedQp,
+                ("cqp", true) => RatePolicy::HeldQp,
+                ("vbr", true) => return Err("held surface replay requires cqp".into()),
                 _ => return Err("expected vbr or cqp after the encoder preset".into()),
             };
-            return Ok(Self { mode: Some(mode.into()), policy, ..Self::at(provider, path.into())? });
+            return Ok(Self { mode: Some(mode.strip_prefix("hold-").unwrap_or(mode).into()), policy, ..Self::at(provider, path.into())? });
         }
         if let Some((name, suffix)) = api.split_once('-')
             && matches!(VideoProvider::advertised(name), Some(VideoProvider::Qsv | VideoProvider::Vaapi))
@@ -265,7 +281,7 @@ impl std::str::FromStr for VideoAdapter {
             VideoProvider::VideoToolbox
         } else {
             VideoProvider::advertised(api).ok_or(
-                "expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, svt-av1-grain8, aom-av1, aom-av1-rt10, aom-av1-rt10-loop, aom-av1-good6, kvazaar, kvazaar-intra, kvazaar-b8, kvazaar-wpp or kvazaar-tiles for the video helper",
+                "expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, svt-av1-grain8, aom-av1, aom-av1-luma-grain, aom-av1-rt10, aom-av1-rt10-loop, aom-av1-good6, kvazaar, kvazaar-intra, kvazaar-holds, kvazaar-b8, kvazaar-wpp or kvazaar-tiles for the video helper",
             )?
         };
         if provider == VideoProvider::MediaFoundation {
@@ -494,6 +510,10 @@ impl VideoHelperEncoder {
         if adapter.mode.is_some() && adapter.policy == RatePolicy::Intent && r.quality.is_some() {
             return Err(HardwareRefusal::Declined("VBR trials require an explicit bitrate".into()));
         }
+        let b1 = adapter.mode.as_deref().is_some_and(|mode| mode.starts_with("b1-"));
+        if b1 && r.keyint < 3 {
+            return Err(HardwareRefusal::Declined("B1 trials require a key interval of at least three".into()));
+        }
         if adapter.intel.is_some() && r.quality.is_some() {
             return Err(HardwareRefusal::Declined("low-power trials require an explicit bitrate".into()));
         }
@@ -504,7 +524,10 @@ impl VideoHelperEncoder {
             if self.vt_quality_permille.is_some() {
                 return Err(HardwareRefusal::Declined("rate intent conflicts with a raw VT point".into()));
             }
-            let plan = if adapter.policy == RatePolicy::FixedQp { intent::Plan::fixed(r)? } else { intent::Plan::new(r)? };
+            if adapter.policy == RatePolicy::HeldQp && r.keyint > 240 {
+                return Err(HardwareRefusal::Declined("held surface replay supports key intervals up to 240".into()));
+            }
+            let plan = if matches!(adapter.policy, RatePolicy::FixedQp | RatePolicy::HeldQp) { intent::Plan::fixed(r)? } else { intent::Plan::new(r)? };
             if adapter.provider == Some(VideoProvider::VideoToolbox) {
                 return self.open_calibrated_vt(adapter, &[plan.point(r)?], r, by, stop);
             }
@@ -546,11 +569,19 @@ impl VideoHelperEncoder {
         if let Some(q) = self.vt_quality_permille {
             command.arg(format!("--vt-quality-permille={q}"));
         }
+        // This export only opens one profile. Older helpers can ignore
+        // the hint and run full capability discovery as before.
+        if adapter.provider == Some(VideoProvider::VideoToolbox) {
+            command.env("EFFECTCRAFT_VT_PROBE_PROFILE", profile);
+        }
         if (adapter.probe || adapter.intel.is_some() || adapter.mode.is_some() || cq.is_some())
             && let Some(provider) = adapter.provider
         {
             command.env("EFFECTCRAFT_HW_PROVIDER", provider.name().to_ascii_lowercase());
         }
+        let mut video = (adapter.provider == Some(VideoProvider::VideoToolbox) || self.vt_quality_permille.is_some())
+            .then(vt::VideoPermit::acquire)
+            .transpose()?;
         let mut helper = if adapter.provider.is_some() {
             VideoHelper::start_adapter(command, self.options, by, stop)
         } else {
@@ -577,6 +608,18 @@ impl VideoHelperEncoder {
             }
             if (adapter.provider.is_some() && adapter.provider != api) || (self.vt_quality_permille.is_some() && api != Some(VideoProvider::VideoToolbox)) {
                 continue;
+            }
+            // An unpinned helper identifies its engines only in hello.
+            if api == Some(VideoProvider::VideoToolbox) && video.is_none() {
+                match vt::VideoPermit::acquire() {
+                    Ok(permit) => video = Some(permit),
+                    Err(busy) => {
+                        why = busy;
+                        continue;
+                    }
+                }
+            } else if api != Some(VideoProvider::VideoToolbox) {
+                video = None;
             }
             let params = EncodeParams {
                 device: device.id,
@@ -608,7 +651,7 @@ impl VideoHelperEncoder {
                 }
                 return self.try_adapter(adapter, r, by, stop, Some(control));
             }
-            let opened = match result {
+            let mut opened = match result {
                 Ok(opened) => opened,
                 Err(VideoError::Job { .. }) if cqp.is_some() && !helper.is_running() => {
                     return Err(HardwareRefusal::Declined("could not verify the fixed-QP receipt and IDR/P/IDR probe".into()));
@@ -630,6 +673,9 @@ impl VideoHelperEncoder {
                 helper.reject(&reason);
                 return Err(HardwareRefusal::Declined(reason));
             }
+            if b1 != opened.b1_requested() {
+                return Err(HardwareRefusal::Declined("B1 evidence and requested session differ".into()));
+            }
             let description = if let Some(provider) = adapter.provider {
                 if cqp.is_none()
                     && let Err(reason) = r.validate_configuration(&opened.codec_config, opened.reorder)
@@ -638,10 +684,19 @@ impl VideoHelperEncoder {
                     return Err(HardwareRefusal::Declined("invalid codec configuration or reorder depth".into()));
                 }
                 if let Some(mode) = &adapter.mode {
-                    if !opened.confirmed_mode(provider.name(), &params, r.bit_depth, mode, cqp) {
-                        return Err(HardwareRefusal::Declined("missing or inconsistent live encoder mode receipt".into()));
-                    }
-                    format!("{} (device #{}, {mode} requested, three probe packets checked, bytes may change)", provider.name(), index + 1)
+                    let proof = if b1 {
+                        let samples = opened
+                            .take_b1_probe(provider.name(), &params, r.bit_depth, mode)
+                            .ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent B1 VBR evidence".into()))?;
+                        r.validate_b1_probe(&opened.codec_config, &samples).map_err(HardwareRefusal::Declined)?;
+                        "four signed probe timestamps and IDR/P/B/IDR headers checked"
+                    } else {
+                        if !opened.confirmed_mode(provider.name(), &params, r.bit_depth, mode, cqp) {
+                            return Err(HardwareRefusal::Declined("missing or inconsistent live encoder mode receipt".into()));
+                        }
+                        "three probe packets checked"
+                    };
+                    format!("{} (device #{}, {mode} requested, {proof}, bytes may change)", provider.name(), index + 1)
                 } else if adapter.probe {
                     let evidence = if adapter.mf_hold {
                         opened.confirmed_held_mf(&params, r.frames)
@@ -697,8 +752,14 @@ impl VideoHelperEncoder {
                     .provider
                     .and_then(|provider| opened.bridge.as_ref()?.confirmed_request(provider.name(), profile, r.bit_depth, p.average))
                     .ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent provider rate receipt".into()))?;
+                let limits = if mode == "VBR" && adapter.mode.is_some() {
+                    let peak = p.average * 2;
+                    format!(", requested peak {peak} kbps and buffer {peak} kbits")
+                } else {
+                    String::new()
+                };
                 format!(
-                    "{description}, {}-bit, {mode} request {} kbps, 5% video size guard, no ROI requested, driver controls unverified",
+                    "{description}, {}-bit, {mode} request {} kbps{limits}, 5% video size guard, no ROI requested, driver controls unverified",
                     r.bit_depth, p.average
                 )
             } else if let Some(provider) = adapter.provider.filter(|p| *p != VideoProvider::VideoToolbox) {
@@ -715,7 +776,15 @@ impl VideoHelperEncoder {
             if let Some(selection) = selection {
                 description.push_str(&selection.describe());
             }
-            return Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality, guard: plan.map(intent::Plan::guard) });
+            let (description, hold) = if adapter.policy == RatePolicy::HeldQp {
+                if !opened.surface || !helper.supports_surface_repeat(opened.job) {
+                    return Err(HardwareRefusal::Declined("held surface replay requires negotiated semiplanar repeats".into()));
+                }
+                (format!("{description}, held surface GOP replay enabled"), Some(hold::Hold::new(r.keyint, r.rate[1])))
+            } else {
+                (description, None)
+            };
+            return Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality, guard: plan.map(intent::Plan::guard), hold, video });
         }
         Err(why)
     }
@@ -729,6 +798,9 @@ struct Job<'a> {
     bit_depth: u8,
     quality: Option<u8>,
     guard: Option<intent::Guard>,
+    hold: Option<hold::Hold>,
+    // Drop after the helper, including on failed open and cancellation.
+    video: Option<vt::VideoPermit>,
 }
 
 fn packets(from: Vec<EncodedPacket>) -> Vec<HardwarePacket> {
@@ -736,11 +808,18 @@ fn packets(from: Vec<EncodedPacket>) -> Vec<HardwarePacket> {
 }
 
 impl HardwareJob for Job<'_> {
+    fn prefers_early_submit(&self) -> bool {
+        self.video.is_some()
+    }
+
     fn description(&self) -> String {
         match self.opened.nvenc_observation() {
             Some(observation) => format!("{}, {observation}, quality unverified", self.description),
             None => self.description.clone(),
         }
+    }
+    fn backpressure(&self) -> Option<&str> {
+        self.helper.backpressure(self.opened.job)
     }
     fn on_hardware(&self) -> bool {
         self.opened.hardware && self.opened.bridge.is_none()
@@ -760,20 +839,43 @@ impl HardwareJob for Job<'_> {
     fn quality_intent(&self) -> Option<u8> {
         self.quality
     }
+    fn b1_vbr(&self) -> bool {
+        self.opened.b1_requested()
+    }
     fn fixed_luma_qp(&self) -> Option<u8> {
         self.guard.as_ref()?.fixed_luma_qp()
     }
     fn accepts_surface(&self) -> bool {
         self.opened.surface
     }
+    fn replayed_surfaces(&self) -> Option<u64> {
+        self.hold.as_ref().map(hold::Hold::replayed)
+    }
     fn submit_surface(&mut self, bytes: &[u8]) -> Result<(), ExportError> {
-        self.helper.submit_surface(self.opened.job, bytes).map_err(failure)
+        self.helper.submit_surface(self.opened.job, bytes).map_err(failure)?;
+        if let Some(hold) = &mut self.hold {
+            hold.uploaded(true)?;
+        }
+        Ok(())
     }
     fn repeat_surface(&mut self) -> Result<bool, ExportError> {
-        self.helper.repeat_surface(self.opened.job).map_err(failure)
+        if let Some(hold) = &mut self.hold
+            && hold.repeat()?
+        {
+            return Ok(true);
+        }
+        let accepted = self.helper.repeat_surface(self.opened.job).map_err(failure)?;
+        if accepted && let Some(hold) = &mut self.hold {
+            hold.submitted()?;
+        }
+        Ok(accepted)
     }
     fn submit10(&mut self, y: &[u16], u: &[u16], v: &[u16]) -> Result<(), ExportError> {
-        self.helper.submit10(self.opened.job, y, u, v).map_err(failure)
+        self.helper.submit10(self.opened.job, y, u, v).map_err(failure)?;
+        if let Some(hold) = &mut self.hold {
+            hold.uploaded(false)?;
+        }
+        Ok(())
     }
     fn codec_config(&self) -> &[u8] {
         &self.opened.codec_config
@@ -782,17 +884,37 @@ impl HardwareJob for Job<'_> {
         self.opened.reorder
     }
     fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<(), ExportError> {
-        self.helper.submit(self.opened.job, &Picture { y, u, v }).map_err(failure)
+        self.helper.submit(self.opened.job, &Picture { y, u, v }).map_err(failure)?;
+        if let Some(hold) = &mut self.hold {
+            hold.uploaded(false)?;
+        }
+        Ok(())
     }
     fn take_packets(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
-        let batch = self.helper.take_packets(self.opened.job).map_err(failure)?;
+        let batch = if let Some(hold) = &mut self.hold {
+            if let Some(packet) = hold.take_ready() {
+                vec![packet]
+            } else {
+                hold.receive(self.helper.take_packets(self.opened.job).map_err(failure)?, false)?
+            }
+        } else {
+            self.helper.take_packets(self.opened.job).map_err(failure)?
+        };
         if let Some(guard) = &mut self.guard {
             guard.observe(&batch, false)?;
         }
         Ok(packets(batch))
     }
     fn finish(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
-        let batch = self.helper.finish(self.opened.job).map_err(failure)?;
+        let batch = if let Some(hold) = &mut self.hold {
+            // Pick up any replies already waiting during a long hold before
+            // asking the helper to wait for the remaining frame deadlines.
+            let mut batch = self.helper.take_packets(self.opened.job).map_err(failure)?;
+            batch.extend(self.helper.finish(self.opened.job).map_err(failure)?);
+            hold.receive(batch, true)?
+        } else {
+            self.helper.finish(self.opened.job).map_err(failure)?
+        };
         if let Some(guard) = &mut self.guard {
             guard.observe(&batch, true)?;
         }
@@ -901,6 +1023,28 @@ fn tuned_sessions_decline_incompatible_rate_or_format_before_launch() {
         trial.command = Box::new(|| panic!("ineligible target quality started a helper"));
         let encoder = VideoHelperEncoder::from_adapters(vec![trial]).unwrap();
         assert!(matches!(encoder.open(&request, None), Err(HardwareRefusal::Declined(_))));
+    }
+    for bad in ["qsv-b1-lp7-cqp", "amf-b1-speed-cqp", "amf-clone-b1-speed-vbr", "qsv-b1-hold-lp7-vbr"] {
+        assert!(adapter(bad).is_err(), "{bad}");
+    }
+    for name in ["qsv-b1-lp7-vbr", "amf-b1-speed-vbr"] {
+        for request in [base, HardwareRequest { keyint: 2, quality: None, ..base }] {
+            let mut trial = adapter(name).unwrap();
+            trial.command = Box::new(|| panic!("ineligible B1 trial started a helper"));
+            let encoder = VideoHelperEncoder::from_adapters(vec![trial]).unwrap();
+            assert!(matches!(encoder.open(&request, None), Err(HardwareRefusal::Declined(_))));
+        }
+    }
+    for bad in ["qsv-hold-lp7-vbr", "amf-hold-speed-vbr", "qsv-hold-clone-lp7-cqp", "amf-clone-hold-speed-cqp"] {
+        assert!(adapter(bad).is_err(), "{bad}");
+    }
+    for name in ["qsv-hold-lp7-cqp", "amf-hold-speed-cqp"] {
+        for request in [HardwareRequest { keyint: 241, ..base }, HardwareRequest { quality: None, ..base }] {
+            let mut trial = adapter(name).unwrap();
+            trial.command = Box::new(|| panic!("ineligible replay started a helper"));
+            let encoder = VideoHelperEncoder::from_adapters(vec![trial]).unwrap();
+            assert!(matches!(encoder.open(&request, None), Err(HardwareRefusal::Declined(_))));
+        }
     }
     for preset in ["qsv-lp7", "qsv-std1", "amf-speed", "amf-balanced", "amf-quality", "qsv-clone-lp7", "amf-clone-speed"] {
         for (mode, request) in [

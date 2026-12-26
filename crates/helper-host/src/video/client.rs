@@ -12,6 +12,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel}
 use std::time::{Duration, Instant};
 
 mod isolation;
+mod pressure;
 mod probe;
 
 use super::check_hello;
@@ -196,6 +197,7 @@ pub struct BridgeReceipt {
     probe_inputs: Option<u32>,
     requested_rate: BridgeRate,
     cqp_probe: Option<[String; 3]>,
+    b1_probe: Option<[(i64, i64, String); 4]>,
 }
 
 #[derive(serde::Deserialize)]
@@ -223,6 +225,7 @@ impl BridgeReceipt {
     fn matches_cqp(&self, api: &str, profile: &str, depth: u8, qp: u8) -> bool {
         let rate = &self.requested_rate;
         self.matches_session(api, profile, depth)
+            && self.b1_probe.is_none()
             && matches!((profile, depth), ("main", 8) | ("main10", 10))
             && (1..=51).contains(&qp)
             && rate.mode == "cqp"
@@ -317,6 +320,7 @@ struct Shared {
 }
 
 struct JobState {
+    pressure: Option<pressure::Observed>,
     picture: PictureLayout,
     surface: bool,
     repeat_surface: bool,
@@ -344,6 +348,7 @@ pub struct VideoHelper<'a> {
     // Keep the proof across a pre-dispatch refusal that closes the job.
     undispatched: Option<u64>,
     vt: Option<vt::Trial>,
+    last_pressure: Option<(u64, String)>,
     bridge: Option<BridgeReceipt>,
     nvenc_trial: Option<std::ffi::OsString>,
     devices: Vec<Device>,
@@ -419,6 +424,7 @@ impl<'a> VideoHelper<'a> {
             state: HashMap::new(),
             undispatched: None,
             vt: None,
+            last_pressure: None,
             bridge: None,
             nvenc_trial,
             devices: vec![],
@@ -570,6 +576,7 @@ impl<'a> VideoHelper<'a> {
         self.check_stop()?;
         let (device, surface, repeat_surface) = self.negotiate_input(p, picture, hevc)?;
         let nvenc = device.api.eq_ignore_ascii_case("nvenc");
+        let videotoolbox = device.api.eq_ignore_ascii_case("VideoToolbox");
         let probe = self.adapter.as_ref().map(|a| a.check(&self.version, device, &build(0), self.start_wait())).transpose()?;
         let over_budget =
             || VideoError::Job { code: ErrorCode::Unsupported, message: format!("the video job needs more than {max_exchange_bytes} bytes of exchange space") };
@@ -581,6 +588,7 @@ impl<'a> VideoHelper<'a> {
         let plan = probe.as_ref().map(|probe| probe.plan);
         self.active_device = probe.map(|probe| probe.block_id);
         self.vt = vt;
+        self.last_pressure = None;
         self.bridge = None;
         let job = msg.job;
         NEXT_JOB.fetch_max(self.jobs.next_id(), std::sync::atomic::Ordering::Relaxed);
@@ -626,6 +634,7 @@ impl<'a> VideoHelper<'a> {
         self.state.insert(
             job,
             JobState {
+                pressure: (videotoolbox && hardware && reorder == 0).then(pressure::Observed::default),
                 picture,
                 surface,
                 repeat_surface,
@@ -668,6 +677,12 @@ impl<'a> VideoHelper<'a> {
         self.submit_input(job, Input::Surface(bytes))
     }
 
+    /// Retention is negotiated independently of surface upload support.
+    /// A new job has no previous surface yet, even when repeats are available.
+    pub fn supports_surface_repeat(&self, job: u64) -> bool {
+        self.state.get(&job).is_some_and(|state| state.repeat_surface)
+    }
+
     /// Submit another display tick for the last surface. False means the caller
     /// must upload the picture normally. A dispatched request is never retried.
     pub fn repeat_surface(&mut self, job: u64) -> Result<bool, VideoError> {
@@ -683,7 +698,13 @@ impl<'a> VideoHelper<'a> {
         let (frame, slot) = loop {
             match self.jobs.start_frame(job) {
                 Ok(x) => break x,
-                Err(SendError::Full) => self.wait_for_reply(job)?,
+                Err(SendError::Full) => {
+                    let start = Instant::now();
+                    self.wait_for_reply(job)?;
+                    if let Some(observed) = self.state.get_mut(&job).and_then(|st| st.pressure.as_mut()) {
+                        observed.slot_wait(start.elapsed());
+                    }
+                }
                 Err(e) => return Err(VideoError::Request(e.to_string())),
             }
         };
@@ -714,6 +735,11 @@ impl<'a> VideoHelper<'a> {
         self.alive()?;
         let st = self.drain(job)?;
         Ok(st.packets.drain(..).collect())
+    }
+
+    /// Helper-reported waits, only for this job's accepted flush reply.
+    pub fn backpressure(&self, job: u64) -> Option<&str> {
+        self.last_pressure.as_ref().filter(|(id, _)| *id == job).map(|(_, summary)| summary.as_str())
     }
 
     /// End the stream: waits for every frame, then returns all packets not taken yet, and closes
@@ -986,6 +1012,15 @@ impl<'a> VideoHelper<'a> {
                             }
                         }
                     }
+                    if let Verdict::Flushed { job } = &verdict
+                        && let Some(st) = self.state.get(job)
+                        && let Some(observed) = &st.pressure
+                    {
+                        self.last_pressure = match observed.summary(&receipt, st.delay, st.picture.len) {
+                            Ok(summary) => summary.map(|text| (*job, text)),
+                            Err(why) => return Err(self.broke(why.into())),
+                        };
+                    }
                     return Ok(Some(verdict));
                 }
             }
@@ -1017,6 +1052,9 @@ impl<'a> VideoHelper<'a> {
                 return Err(self.broke(why));
             };
             st.held = left;
+            if let Some(observed) = &mut st.pressure {
+                observed.packets(*frame, left, taken.len() as u64);
+            }
             st.packets.extend(taken);
             if frame.is_some() {
                 st.sent.pop_front();

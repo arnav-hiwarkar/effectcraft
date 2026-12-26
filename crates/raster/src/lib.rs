@@ -564,18 +564,22 @@ impl Image {
         let (w, sw) = (self.width as usize, src.width as usize);
         let (x0, y0) = (x0 as usize, y0 as usize);
         self.data[y0 * w..].par_chunks_mut(w).zip(src.data.par_chunks(sw)).enumerate().for_each(|(j, (d, s))| {
-            for (i, (dst, &sample)) in d[x0..].iter_mut().zip(s).enumerate() {
-                let mut sp = sample;
-                if sp[3] <= 0.0 && !mode.is_stencil() {
-                    continue;
-                }
-                for c in sp.iter_mut() {
-                    *c *= opacity;
-                }
-                let n = if matches!(mode, BlendMode::Dissolve | BlendMode::DancingDissolve) { hash_noise((x0 + i) as u32, (y0 + j) as u32, seed) } else { 0.5 };
-                *dst = blend_pixel(mode, *dst, sp, n);
-            }
+            Self::blend_span(&mut d[x0..], s, (x0, y0 + j), mode, opacity, seed);
         });
+    }
+
+    fn blend_span(d: &mut [Px], s: &[Px], (x0, y): (usize, usize), mode: BlendMode, opacity: f32, seed: u32) {
+        for (i, (dst, &sample)) in d.iter_mut().zip(s).enumerate() {
+            let mut sp = sample;
+            if sp[3] <= 0.0 && !mode.is_stencil() {
+                continue;
+            }
+            for c in sp.iter_mut() {
+                *c *= opacity;
+            }
+            let n = if matches!(mode, BlendMode::Dissolve | BlendMode::DancingDissolve) { hash_noise((x0 + i) as u32, y as u32, seed) } else { 0.5 };
+            *dst = blend_pixel(mode, *dst, sp, n);
+        }
     }
     /// Bounding box of non-transparent pixels (x0, y0, x1, y1), None if empty.
     pub fn alpha_bounds(&self) -> Option<(u32, u32, u32, u32)> {

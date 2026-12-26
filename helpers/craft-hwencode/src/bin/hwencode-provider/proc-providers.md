@@ -138,7 +138,11 @@ negative Windows return code, cannot establish a crash. A broken pipe or
 resource error is retryable. Invalid settings and rejected packet evidence
 still use the short-lived unsupported result.
 
-For the opt-in VBR experiment, set `EFFECTCRAFT_HW_BFRAMES=1`. A moving
+For the generic opt-in VBR experiment, set `EFFECTCRAFT_HW_BFRAMES=1`.
+For [tuned AMF or QSV](../../../../../docs/tessera/amf-qsv.md), leave it
+unset and use the `b1-` preset prefix. Only that named trial returns
+four complete length-prefixed probe samples with signed timing for
+independent host validation. A moving
 probe must demonstrate a reordered pair before a second forced IDR.
 The provider reports a one-frame decode lead and an eight-frame output
 delay. See the [timing and rejection procedure](../../../../../docs/tessera/bframes.md)

@@ -157,8 +157,12 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            restarts bitrate control and may change the output. Experimental.
                                            Linux kvazaar-intra@sha256:HEX requires --keyint 1 and requests
                                            experimental ultrafast all-intra HEVC for proxies. Output bytes may change.
+                                           Linux kvazaar-holds@sha256:HEX requires --keyint 1 and HEVC quality mode.
+                                           It reuses independent fixed-QP pictures for identical consecutive inputs.
                                            Linux svt-av1-grain8@sha256:HEX requests experimental denoise and
                                            AV1 film grain for noisy footage. This changes pixels and encoded bytes.
+                                           Linux aom-av1-luma-grain@sha256:HEX requests added AV1 luma grain
+                                           for clean masters. It changes displayed pixels and keeps all effects.
                                            Add -intent to the API name (e.g. vt-intent) to try an uncalibrated
                                            HEVC quality mapping or a guarded bitrate. A video size miss over
                                            5% aborts publication. This does not establish equal image quality.
@@ -181,7 +185,11 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            suffixes. VBR needs a bitrate. CQP needs HEVC quality. Both keep
                                            the 5% guard and require a live probe. Insert clone- before the
                                            preset (qsv-clone-lp7-cqp or amf-clone-speed-vbr) to send one
-                                           black frame for preroll. See docs/tessera/amf-qsv.md.
+                                           black frame for preroll. For HEVC CQP, hold- before the preset
+                                           (qsv-hold-lp7-cqp or amf-hold-speed-cqp) enables encoded replay
+                                           of repeated surfaces. For VBR, qsv-b1-lp7-vbr or amf-b1-speed-vbr
+                                           requests one B picture and checks the live reordered probe.
+                                           See docs/tessera/amf-qsv.md.
                                            --disk-cache: keep rendered layers and encoded frames in DIR, so
                                            the next render can reuse unchanged pictures. Bitrate-controlled
                                            video (including H.264) is reused only as a complete stream.

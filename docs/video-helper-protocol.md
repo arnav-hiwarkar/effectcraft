@@ -346,6 +346,31 @@ The hook is whole-request-or-nothing, and the choice of encoder is made once, be
   for frame 0, which is after frame 1 was submitted, so the export fails rather than falling
   back; that is the price of the check and it is stated here, not hidden).
 
+### VideoToolbox queue receipt
+
+For fixed or automatic bounded depth, the VideoToolbox helper adds an
+optional `vt_queue_v1` object beside `vt_frames` in `encode.flushed`.
+The unset control and older helpers may omit it. Only the zero-reorder
+hardware session on a VideoToolbox device reports this data to the export.
+The host verifies the frame count, open delay and observed packet backlog.
+A packet may wait for room in an exchange slot after its callback. Thus
+the callback backlog and tail may be smaller than the host's counts.
+
+| Fields | Meaning |
+|---|---|
+| `auto`, `cap`, `target`, `trial` | Automatic mode, hard delay, final soft target and whether its comparison is outstanding |
+| `peak`, `tail` | Maximum callbacks owed after submission processing and callbacks owed at entry to flush |
+| `submit_ns` | Time inside live frame submission calls after the initial IDR |
+| `forced`, `forced_ns` | Count and elapsed time of reply-window completion calls after the initial IDR |
+| `pool_prefix`, `pool_full`, `pool_ns` | Counts of selective and full completion calls for allocation pressure and their combined duration |
+| `drain_ns` | Final encoder drain duration before writing the tail to the exchange |
+| `windows`, `sampled_depth`, `sampled_mfps`, `baseline_mfps` | Completed sizing windows, latest sampled depth and throughput in thousandths of a frame per second, plus its comparison rate when available. Zero windows means no sample. |
+
+The host times waits for full exchange slots separately. The exporter
+attaches the summary after validating the last sample batch. Helper
+measurements are self-reported and may overlap host waits. The receipt
+grants no new capability and cannot waive rate or bitstream checks.
+
 ## Protocol v2
 
 ### Probe messages
