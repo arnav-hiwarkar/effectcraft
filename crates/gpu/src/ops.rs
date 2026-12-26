@@ -9,7 +9,7 @@ use effectcraft_raster::Sampling;
 use crate::context::{Enc, GpuImage, Params};
 
 mod shutter;
-pub(crate) use shutter::{Isolation, blend as blend_shutter};
+pub(crate) use shutter::{Isolation, Support, blend as blend_shutter};
 
 /// Index of a blend mode in `BlendMode::ALL` (the kernels' mode numbers).
 pub fn mode_id(m: BlendMode) -> u32 {
@@ -81,9 +81,7 @@ fn warp_into(
     levels: Option<f32>,
 ) -> Option<GpuImage> {
     let plan = warp_plan((dst.width, dst.height), (src.width, src.height), m, opts, accumulate, levels)?;
-    let img = plan.prefilter(e, src, reduced);
-    let mut out = e.scratch(dst.width, dst.height);
-    e.pixels("warp_blend", &plan.params, img, Some(dst), &out, None);
+    let mut out = plan.draw(e, dst, src, reduced);
     out.levels = levels;
     Some(out)
 }
@@ -95,6 +93,13 @@ pub(crate) struct WarpPlan {
 }
 
 impl WarpPlan {
+    pub(crate) fn draw(&self, e: &mut Enc, dst: &GpuImage, src: &GpuImage, reduced: &mut Vec<GpuImage>) -> GpuImage {
+        let img = self.prefilter(e, src, reduced);
+        let out = e.scratch(dst.width, dst.height);
+        e.pixels("warp_blend", &self.params, img, Some(dst), &out, None);
+        out
+    }
+
     pub fn prefilter<'a>(&self, e: &mut Enc, src: &'a GpuImage, reduced: &'a mut Vec<GpuImage>) -> &'a GpuImage {
         while reduced.len() < self.depth {
             reduced.push(half(e, reduced.last().unwrap_or(src)));
@@ -215,10 +220,19 @@ pub fn knockout(e: &mut Enc, canvas: &GpuImage, shape: &GpuImage) -> GpuImage {
 
 /// `styles::blend_beside_body`: the placed body and outside-Stroke ring shares, each blended
 /// against `backdrop` in its own mode and combined where they share a pixel.
-pub fn blend_beside(e: &mut Enc, backdrop: &GpuImage, body: &GpuImage, ring: &GpuImage, body_mode: BlendMode, ring_mode: BlendMode, seed: u32) -> GpuImage {
+pub fn blend_beside(
+    e: &mut Enc,
+    backdrop: &GpuImage,
+    body: &GpuImage,
+    ring: &GpuImage,
+    (body_mode, ring_mode): (BlendMode, BlendMode),
+    seed: u32,
+    origin: [u32; 2],
+) -> GpuImage {
     let (rows, stride) = e.image_rows(backdrop);
     let mut p = Params::default();
     p.u[0] = [mode_id(body_mode), mode_id(ring_mode), seed, stride];
+    p.u[1][..2].copy_from_slice(&origin);
     let out = e.scratch(backdrop.width, backdrop.height);
     e.pixels("blend_beside", &p, body, Some(ring), &out, Some(&rows));
     out

@@ -12,18 +12,58 @@ struct Shutter {
     plans: Vec<WarpPlan>,
 }
 
+/// Union of the kernel's clipped bounds including its filter halo. The
+/// workgroup rounding also limits how many sizes enter the texture pool.
+pub(crate) struct Support {
+    dst: (u32, u32),
+    bounds: [u32; 4],
+}
+
+impl Support {
+    pub(crate) fn new(dst: (u32, u32)) -> Option<Self> {
+        // Each half-integer pixel centre must be exactly representable.
+        (dst.0.max(dst.1) <= 1 << 23).then_some(Self { dst, bounds: [dst.0, dst.1, 0, 0] })
+    }
+
+    pub(crate) fn include(&mut self, plan: &WarpPlan) -> Option<()> {
+        if !plan.params.f[..3].iter().flatten().all(|v| v.is_finite()) {
+            return None;
+        }
+        let [x0, y0, x1, y1] = plan.params.f[4].map(|v| v as u32);
+        if x0 >= x1 || y0 >= y1 || x1 > self.dst.0 || y1 > self.dst.1 {
+            return None;
+        }
+        let [left, top, right, bottom] = self.bounds;
+        self.bounds = [
+            left.min(x0 / 16 * 16),
+            top.min(y0 / 16 * 16),
+            right.max(x1.next_multiple_of(16).min(self.dst.0)),
+            bottom.max(y1.next_multiple_of(16).min(self.dst.1)),
+        ];
+        let [_, _, w, h] = self.window()?;
+        let area = u64::from(w) * u64::from(h);
+        (area * 2 < u64::from(self.dst.0) * u64::from(self.dst.1)).then_some(())
+    }
+
+    pub(crate) fn window(&self) -> Option<[u32; 4]> {
+        let [x, y, right, bottom] = self.bounds;
+        if right <= x || bottom <= y {
+            return None;
+        }
+        Some([x, y, right - x, bottom - y])
+    }
+}
+
 fn plan(dst: (u32, u32), src: (u32, u32), placement: &Placement, opacity: f32) -> Option<Shutter> {
     let count = placement.matrices.len();
-    // The renderer caps shutter sampling at 64. Below 2^23 every
-    // half-integer pixel centre has an exact f32 representation.
-    if !(1..=64).contains(&count) || !opacity.is_finite() || dst.0.max(dst.1) > (1 << 23) {
+    if !(1..=64).contains(&count) || !opacity.is_finite() {
         return None;
     }
     let weight = (count > 1).then_some(1.0 / count as f32);
     // A lone sample uses the normal warp directly. Shutter opacity belongs
     // to the Normal blend after summation, even if only one sample lands.
     let (opacity, seed) = if count == 1 { (opacity, placement.seed) } else { (1.0, 0) };
-    let (mut left, mut top, mut right, mut bottom) = (dst.0, dst.1, 0u32, 0u32);
+    let mut support = Support::new(dst)?;
     let mut plans = Vec::new();
     for matrix in &placement.matrices {
         if !matrix.0.iter().flatten().all(|v| v.is_finite()) {
@@ -33,32 +73,14 @@ fn plan(dst: (u32, u32), src: (u32, u32), placement: &Placement, opacity: f32) -
         // Same skip as accumulate_warps. An offscreen or singular sample
         // contributes zero but keeps its share of the shutter duration.
         let Some(plan) = warp_plan(dst, src, matrix, opts, weight, None) else { continue };
-        if !plan.params.f[..3].iter().flatten().all(|v| v.is_finite()) {
-            return None;
-        }
-        // Use the kernel's own clipped bounds, including its filter halo.
-        // Round out to workgroups to keep the pool's set of sizes small.
-        let [x0, y0, x1, y1] = plan.params.f[4].map(|v| v as u32);
-        if x0 >= x1 || y0 >= y1 || x1 > dst.0 || y1 > dst.1 {
-            return None;
-        }
-        left = left.min(x0 / 16 * 16);
-        top = top.min(y0 / 16 * 16);
-        right = right.max(x1.next_multiple_of(16).min(dst.0));
-        bottom = bottom.max(y1.next_multiple_of(16).min(dst.1));
-        let area = u64::from(right - left) * u64::from(bottom - top);
-        if area * 2 >= u64::from(dst.0) * u64::from(dst.1) {
-            return None;
-        }
+        support.include(&plan)?;
         if plans.is_empty() {
             plans.try_reserve_exact(count).ok()?;
         }
         plans.push(plan);
     }
-    if plans.is_empty() {
-        return None;
-    }
-    Some(Shutter { origin: [left, top], size: (right - left, bottom - top), plans })
+    let [left, top, w, h] = support.window()?;
+    Some(Shutter { origin: [left, top], size: (w, h), plans })
 }
 
 pub(crate) fn blend(

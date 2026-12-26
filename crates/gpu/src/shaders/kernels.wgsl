@@ -40,8 +40,8 @@ fn warp_at(gid: vec2<u32>) {
     let flags = P.u[0].w;
     let b = P.f[4];
     var d = textureLoad(aux, vec2<i32>(x, y), 0);
-    // Cropped shutter sums have local storage and absolute sample centres.
-    // All other warps set the origin to zero.
+    // Cropped shutters and isolated style passes have local storage,
+    // absolute sample centres and absolute dissolve coordinates.
     let fx = f32(x + i32(P.u[1].x)) + 0.5;
     let fy = f32(y + i32(P.u[1].y)) + 0.5;
     if (fx < b.x || fy < b.y || fx > b.z || fy > b.w) {
@@ -88,7 +88,7 @@ fn warp_at(gid: vec2<u32>) {
     }
     var n = 0.5;
     if (mode == 1u || mode == 2u) {
-        n = hash_noise(u32(x), u32(y), seed);
+        n = hash_noise(gid.x + P.u[1].x, gid.y + P.u[1].y, seed);
     }
     store_warp(vec2<i32>(x, y), blend_pixel(mode, d, s, n));
 }
@@ -221,7 +221,7 @@ fn blend_beside(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureStore(out, p, d);
         return;
     }
-    let noise = hash_noise(gid.x, gid.y, P.u[0].z);
+    let noise = hash_noise(gid.x + P.u[1].x, gid.y + P.u[1].y, P.u[0].z);
     var o: vec4<f32>;
     if (body_mode == 1u || body_mode == 2u) {
         if (body.w > 0.0 && noise < body.w) {
