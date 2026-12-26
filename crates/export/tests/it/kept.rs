@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use effectcraft_color::Label;
+use effectcraft_export::h264_scene::{self, Tune};
 use effectcraft_export::render_queue::{AudioOutput, Channels, OutputFormat, OutputModule, RateControlMode, RenderSettings, TimeSpan, WebmVideoCodec, sequence_path};
 use effectcraft_export::{ExportError, Job, JobOptions, export, export_spliced};
 use effectcraft_keyframe::{Keyframe, Value};
@@ -74,6 +75,7 @@ enum Policy {
     Default,
     Continuous,
     Even,
+    Scene { even: bool, expected: Tune },
 }
 
 fn run_with_policy(dir: &Path, project: (&Project, ItemId), om: &OutputModule, kept: Option<&Arc<DiskCache>>, policy: Policy) -> (Vec<Vec<u8>>, u64) {
@@ -118,6 +120,10 @@ fn run_with_settings(
         Policy::Default => export(&job, &mut progress),
         Policy::Continuous => block_on(effectcraft_export::export_continuous_async(&job, &mut progress)),
         Policy::Even => block_on(effectcraft_export::export_even_groups_async(&job, &mut progress)),
+        Policy::Scene { even, expected } => block_on(h264_scene::export(&job, even, &mut progress)).map(|(report, selected)| {
+            assert_eq!(selected, expected);
+            report
+        }),
     }
     .unwrap();
     assert_eq!((done, report.frames), (FRAMES, FRAMES));
@@ -293,6 +299,40 @@ fn even_groups_make_an_edited_bitrate_movie_the_same_as_a_new_one() {
         assert!(even(&p, Some(&cache)) == (plain, FRAMES), "{name}: the edit undone");
         let decoded = run_with_policy(dir, (&changed, comp), &om, None, Policy::Continuous).0;
         same_pictures(name, dir, &decoded[0], &fresh[0]);
+    }
+}
+
+#[test]
+fn h264_scene_tuning_isolates_packets_and_checks_the_layer_after_motion() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (mixed, comp) = project(dir);
+    let mut graphics = mixed.clone();
+    graphics.comp_mut(comp).unwrap().layers.truncate(2);
+    let mut cards = graphics.clone();
+    cards.comp_mut(comp).unwrap().layers[1].props.prop_mut("transform/position").unwrap().keys.clear();
+    let mut still = cards.clone();
+    still.comp_mut(comp).unwrap().layers.remove(0);
+    let mut om = OutputModule::for_format(OutputFormat::H264);
+    om.keyframe_interval = KEYINT;
+    for (even, plain) in [(false, Policy::Continuous), (true, Policy::Even)] {
+        let scenes = [(&mixed, Tune::Standard), (&graphics, Tune::Animation), (&cards, Tune::Animation), (&still, Tune::StillImage)];
+        for (index, (scene, expected)) in scenes.into_iter().enumerate() {
+            let cache = DiskCache::open(dir.join(format!("scene-{even}-{index}")), 1 << 28).unwrap();
+            let render = |policy| run_with_policy(dir, (scene, comp), &om, Some(&cache), policy);
+            let original = render(plain).0;
+            let tuned = Policy::Scene { even, expected };
+            let (first, hits) = render(tuned);
+            if expected == Tune::Standard {
+                // Footage below the moving solids vetoes the entire recipe.
+                assert_eq!(hits, FRAMES);
+                assert!(first == original);
+            } else {
+                assert_eq!(hits, 0);
+            }
+            assert!(render(tuned) == (first, FRAMES));
+            assert!(render(plain) == (original, FRAMES));
+        }
     }
 }
 
