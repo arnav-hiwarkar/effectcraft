@@ -152,6 +152,10 @@ impl<'a> Movie<'a> {
 }
 
 impl HardwareVideo for Movie<'_> {
+    fn accepts_odd_av1(&self) -> bool {
+        self.encoder.accepts_odd_av1()
+    }
+
     fn fallback_history(&self) -> bool {
         self.encoder.fallback_history()
     }

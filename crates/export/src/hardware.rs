@@ -239,8 +239,9 @@ pub trait HardwareVideo: Send + Sync {
         false
     }
 
-    /// Permit strict file exports to retain and reuse whole built-in bitrate
-    /// streams after open declines. An accepted session stays isolated.
+    /// Permit strict file exports to reuse built-in video after open declines.
+    /// Bitrate streams stay whole. Constant-quality HEVC and AV1 may reuse
+    /// independent groups. An accepted session stays isolated.
     fn fallback_history(&self) -> bool {
         false
     }
