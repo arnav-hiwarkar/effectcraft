@@ -557,6 +557,7 @@ pub(crate) struct Cx<'a> {
     pub(crate) sequence_repeats: std::sync::atomic::AtomicU64,
     pub(crate) matte_hits: std::sync::atomic::AtomicU64,
     pub png: std::sync::OnceLock<crate::sequence_encode::Png>,
+    pub h264_auto: std::sync::OnceLock<crate::preset::Decision>,
     pub vector_failure: std::sync::OnceLock<String>,
     /// [`Renderer::partial`]
     partial: std::sync::atomic::AtomicBool,
@@ -775,6 +776,7 @@ impl<'a> Cx<'a> {
             sequence_repeats: Default::default(),
             matte_hits: Default::default(),
             png: Default::default(),
+            h264_auto: Default::default(),
             vector_failure: Default::default(),
             partial: Default::default(),
             job,
@@ -919,6 +921,14 @@ impl<'a> Cx<'a> {
                 let mut label = describe_encoder(self.job.output, self.hardware.get());
                 if frames > 0 && reused_frames == frames && matches!(self.hardware.get(), Some(Err(_))) && crate::hardware::takes(self.job.output.format) {
                     label.push_str(", complete cached software video reused");
+                }
+                if let Some(choice) = self.h264_auto.get() {
+                    label.push_str(&choice.summary());
+                } else if self.output.format == OutputFormat::H264
+                    && self.output.h264_preset == crate::render_queue::H264Preset::Auto
+                    && matches!(self.hardware.get(), Some(Ok(_)))
+                {
+                    label.push_str(", Auto accepted the configured provider's settings");
                 }
                 if let Some(png @ crate::sequence_encode::Png::Level(_)) = self.png.get() {
                     label.push_str(&format!(", {}", png.description()));

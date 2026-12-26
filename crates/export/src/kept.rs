@@ -713,6 +713,9 @@ impl<'c, 'a> Stream<'c, 'a> {
             audio_format: Default::default(),
             opus_bitrate_kbps: 0,
             opus_application: Default::default(),
+            // Auto may resolve differently under another worker grant. Match
+            // the concrete preset, including its frame reordering contract.
+            h264_preset: cx.h264_preset(),
             ..cx.output.clone()
         };
         let key = hash(|h| {
