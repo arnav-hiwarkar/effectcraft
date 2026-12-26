@@ -92,13 +92,14 @@ def encode(opts, work, path, source, start, frames, keyint, extra):
                  "--input-res", opts.size, "--input-csp", "i420",
                  "--input-depth", opts.depth, "--output-depth", opts.depth,
                  "--fps", str(opts.fps), "--seek", str(start), "--frames", str(frames),
-                 "--ctu", "64", "--no-threaded-me", "--no-open-gop", "--no-scenecut",
+                 "--ctu", "64", "--threaded-me" if opts.threaded_me else "--no-threaded-me",
+                 "--no-open-gop", "--no-scenecut",
                  "--keyint", str(keyint), "--repeat-headers", "--aud", "--no-progress",
                  *extra, "--input", source, "--output", path)
     log = result.stdout + result.stderr
     path.with_suffix(".log").write_text(log)
     require(path.stat().st_size and not re.search(
-        r"(?im)^.*(?:warning|error).*?(?:ml[- ]|onnx|model|vfr|depth|ctu).*?$", log),
+        r"(?im)^.*(?:warning|error).*?(?:ml[- ]|onnx|model|vfr|depth|ctu|threaded.me|qpfile)", log),
         f"empty stream or unsupported configuration, inspect {path.name} log")
 
 
@@ -303,6 +304,8 @@ def arguments():
     parser.add_argument("--pairs", type=int, default=5)
     parser.add_argument("--splice", type=int, default=16)
     parser.add_argument("--qp", type=int, default=27)
+    parser.add_argument("--threaded-me", action="store_true",
+                        help="enable threaded motion estimation on both arms for a separate control")
     opts = parser.parse_args()
     opts.source = opts.source.resolve(strict=True)
     opts.out = opts.out.resolve()
@@ -326,15 +329,29 @@ def arguments():
     return opts
 
 
+def input_digests(opts):
+    paths = [opts.source, opts.x265]
+    if not opts.timed:
+        paths.extend(sorted(opts.models.glob("x265_ctu_pred_qp*.onnx")))
+    hashes = {}
+    for path in paths:
+        with path.open("rb") as source:
+            hashes[str(path)] = hashlib.file_digest(source, "sha256").hexdigest()
+    return hashes
+
+
 def main():
     opts = arguments()
     opts.out.mkdir(mode=0o700)
     version = run(opts.out, opts.x265, "--version")
     require(re.search(r"HEVC encoder version 4\.4\b", version.stdout + version.stderr),
             "expected an installed x265 4.4 executable")
-    with opts.source.open("rb") as source:
-        digest = hashlib.file_digest(source, "sha256").hexdigest()
-    manifest = dict(vars(opts), sha256=digest, version=version.stdout + version.stderr)
+    require(re.search(r"\blibvmaf\s", ffmpeg(opts.out, "-filters").stdout),
+            "FFmpeg with libvmaf is required")
+    hashes = input_digests(opts)
+    manifest = dict(vars(opts), sha256=hashes, version=version.stdout + version.stderr,
+                    ffmpeg=run(opts.out, "ffmpeg", "-version").stdout,
+                    ffprobe=run(opts.out, "ffprobe", "-version").stdout)
     (opts.out / "manifest.json").write_text(json.dumps(manifest, default=str, indent=2))
     results = []
     for i in range(opts.pairs):
@@ -345,8 +362,7 @@ def main():
             pair[arm] = trial(opts, work, candidate)
             (work / "metrics.json").write_text(json.dumps(pair[arm], allow_nan=False))
         results.append(compare(pair["base"], pair["candidate"]))
-    with opts.source.open("rb") as source:
-        require(hashlib.file_digest(source, "sha256").hexdigest() == digest, "source changed")
+    require(input_digests(opts) == hashes, "source, helper or model files changed")
     speed = median(r["speedup"] for r in results)
     verdict = "review player seeks" if opts.timed else "review ML logs"
     if speed < 1.2 or any(r["reject"] for r in results):
