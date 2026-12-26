@@ -24,7 +24,7 @@ jobs:
         with:
           cache-on-failure: true
       - name: GPU shader and direct mapping
-        run: cargo test -p effectcraft-gpu --lib yuv:: -- --nocapture
+        run: 'cargo test -p effectcraft-gpu --lib yuv:: -- --nocapture'
       - name: Export admission and fallback
         if: success() || failure()
         run: cargo test -p effectcraft-export --lib packed_frames_overlap_in_order_and_shrink_to_one_under_pressure -- --nocapture
