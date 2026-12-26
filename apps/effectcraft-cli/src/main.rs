@@ -150,6 +150,9 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            Add -intent to the API name (e.g. vt-intent) to try an uncalibrated
                                            HEVC quality mapping or a guarded bitrate. A video size miss over
                                            5% aborts publication. This does not establish equal image quality.
+                                           For HEVC quality, nvenc-cqp, amf-cqp, qsv-cqp and vaapi-cqp try fixed
+                                           luma QP with probe and movie slice checks and the same 5% size guard.
+                                           ROI is off. Native driver settings remain unverified.
                                            --vt-quality-permille: try only vt at this point, keeping the original
                                            bitrate for software fallback. No other helper uses this quality scale.
                                            --disk-cache: keep rendered layers and encoded frames in DIR, so

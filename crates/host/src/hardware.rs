@@ -56,13 +56,20 @@ impl VideoProvider {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RatePolicy {
+    Plain,
+    Intent,
+    FixedQp,
+}
+
 /// A trusted native helper. The command must name an absolute path and speak
 /// the video helper protocol. No executable is discovered or fetched.
 pub struct VideoAdapter {
     provider: Option<VideoProvider>,
     command: Box<dyn Fn() -> Command + Send + Sync>,
     vt_points: Option<Vec<Point>>,
-    translate: bool,
+    policy: RatePolicy,
     /// Run this encoder program itself instead of a helper.
     #[cfg(target_os = "linux")]
     software: Option<software::Software>,
@@ -78,7 +85,7 @@ impl VideoAdapter {
             provider: None,
             command: Box::new(command),
             vt_points: None,
-            translate: false,
+            policy: RatePolicy::Plain,
             #[cfg(target_os = "linux")]
             software: None,
         }
@@ -152,15 +159,23 @@ impl std::str::FromStr for VideoAdapter {
         if let Some(adapter) = Self::software(api, path) {
             return adapter;
         }
-        let base = api.strip_suffix("-intent");
-        let api = base.unwrap_or(api);
+        let (api, policy) = if let Some(base) = api.strip_suffix("-intent") {
+            (base, RatePolicy::Intent)
+        } else if let Some(base) = api.strip_suffix("-cqp") {
+            (base, RatePolicy::FixedQp)
+        } else {
+            (api, RatePolicy::Plain)
+        };
         let provider = if api.eq_ignore_ascii_case("vt") {
             VideoProvider::VideoToolbox
         } else {
             VideoProvider::advertised(api).ok_or("expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, aom-av1 or kvazaar for the video helper")?
         };
+        if policy == RatePolicy::FixedQp && provider == VideoProvider::VideoToolbox {
+            return Err("fixed QP requires nvenc, amf, qsv or vaapi".into());
+        }
         let mut adapter = Self::at(provider, path.into())?;
-        adapter.translate = base.is_some();
+        adapter.policy = policy;
         Ok(adapter)
     }
 }
@@ -285,11 +300,11 @@ impl VideoHelperEncoder {
         if let Some(points) = &adapter.vt_points {
             return self.open_calibrated_vt(adapter, points, r, by, stop);
         }
-        let plan = if adapter.translate {
+        let plan = if adapter.policy != RatePolicy::Plain {
             if self.vt_quality_permille.is_some() {
                 return Err(HardwareRefusal::Declined("rate intent conflicts with a raw VT point".into()));
             }
-            let plan = intent::Plan::new(r)?;
+            let plan = if adapter.policy == RatePolicy::FixedQp { intent::Plan::fixed(r)? } else { intent::Plan::new(r)? };
             if adapter.provider == Some(VideoProvider::VideoToolbox) {
                 return self.open_calibrated_vt(adapter, &[plan.point(r)?], r, by, stop);
             }
@@ -299,6 +314,7 @@ impl VideoHelperEncoder {
         } else {
             None
         };
+        let cqp = plan.and_then(|p| p.cqp);
         let mut command = (adapter.command)();
         if let Some(q) = self.vt_quality_permille {
             command.arg(format!("--vt-quality-permille={q}"));
@@ -333,13 +349,17 @@ impl VideoHelperEncoder {
                 width: r.width,
                 height: r.height,
                 rate: r.rate,
-                bitrate_kbps: if self.vt_quality_permille.is_some() { 0 } else { plan.map_or(r.bitrate_kbps, |p| p.average) },
+                bitrate_kbps: if self.vt_quality_permille.is_some() || cqp.is_some() { 0 } else { plan.map_or(r.bitrate_kbps, |p| p.average) },
                 vt_quality_permille: self.vt_quality_permille,
                 profile: profile.into(),
                 keyint: r.keyint,
                 colour: Colour { primaries: r.primaries.into(), transfer: r.transfer.into(), matrix: r.matrix.into(), range: ColourRange::Limited },
             };
-            let opened = match helper.open_encoder_bounded(&params, MAX_EXCHANGE) {
+            let result = match cqp {
+                Some(qp) => helper.open_cqp_encoder_bounded(&params, qp, MAX_EXCHANGE),
+                None => helper.open_encoder_bounded(&params, MAX_EXCHANGE),
+            };
+            let mut opened = match result {
                 Ok(opened) => opened,
                 Err(e @ VideoError::Job { .. }) if helper.is_running() => {
                     why = adapter.refusal(e);
@@ -367,17 +387,30 @@ impl VideoHelperEncoder {
             } else {
                 format!("{} ({}, {}), helper {}", device.api, device.name, device.driver, helper.version())
             };
-            if Instant::now() >= by {
-                return Err(HardwareRefusal::Declined("the video helper did not open in time".into()));
-            }
-            let description = if let Some(p) = plan {
+            let description = if let (Some(p), Some(qp)) = (plan, cqp) {
+                let probe = adapter.provider.and_then(|provider| {
+                    opened.bridge.take()?.cqp_probe(provider.name(), profile, r.bit_depth, qp)
+                }).ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent fixed-QP probe receipt".into()))?;
+                if opened.reorder != 0 || r.validate_cqp_probe(&opened.codec_config, &probe).is_err() {
+                    helper.reject("unverified fixed-QP probe");
+                    return Err(HardwareRefusal::Declined("could not verify fixed luma QP in IDR/P/IDR probe".into()));
+                }
+                format!("{description}, fixed luma QP {qp} requested and observed in probe, 5% size guard around {} estimated video bytes, no ROI requested, driver controls unverified", p.bytes)
+            } else if let Some(p) = plan {
                 let mode = adapter.provider.and_then(|provider| {
                     opened.bridge.as_ref()?.confirmed_request(provider.name(), profile, r.bit_depth, p.average)
                 }).ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent provider rate receipt".into()))?;
-                format!("{description}, {}-bit, {mode} request {} kbps, 5% video size guard, driver controls unverified", r.bit_depth, p.average)
+                format!("{description}, {}-bit, {mode} request {} kbps, 5% video size guard, no ROI requested, driver controls unverified", r.bit_depth, p.average)
+            } else if let Some(provider) = adapter.provider.filter(|p| *p != VideoProvider::VideoToolbox) {
+                let mode = opened.bridge.as_ref().and_then(|receipt| receipt.confirmed_request(provider.name(), profile, r.bit_depth, r.bitrate_kbps));
+                let control = mode.unwrap_or("bitrate");
+                format!("{description}, {control} request {} kbps, no ROI requested, driver controls unverified", r.bitrate_kbps)
             } else {
                 description
             };
+            if Instant::now() >= by {
+                return Err(HardwareRefusal::Declined("the video helper did not open in time".into()));
+            }
             return Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality, guard: plan.map(intent::Plan::guard) });
         }
         Err(why)
@@ -413,6 +446,9 @@ impl HardwareJob for Job<'_> {
     }
     fn quality_intent(&self) -> Option<u8> {
         self.quality
+    }
+    fn fixed_luma_qp(&self) -> Option<u8> {
+        self.guard.as_ref()?.fixed_luma_qp()
     }
     fn accepts_surface(&self) -> bool {
         self.opened.surface

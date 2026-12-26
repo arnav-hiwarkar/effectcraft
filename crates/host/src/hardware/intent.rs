@@ -18,7 +18,8 @@ pub(super) struct Plan {
     pub average: u32,
     peak: u32,
     vt: Option<u16>,
-    bytes: u64,
+    pub cqp: Option<u8>,
+    pub bytes: u64,
     frames: u64,
 }
 
@@ -52,7 +53,16 @@ impl Plan {
             HardwareCodec::H264 => average * 2,
             HardwareCodec::Hevc => (average * 5).div_ceil(2),
         };
-        Ok(Self { average, peak, vt, bytes, frames: r.frames })
+        Ok(Self { average, peak, vt, cqp: None, bytes, frames: r.frames })
+    }
+
+    pub(super) fn fixed(r: &HardwareRequest) -> Result<Self, HardwareRefusal> {
+        let qp = r.hevc_cqp().filter(|_| r.keyint >= 2).ok_or_else(|| {
+            HardwareRefusal::Declined("fixed QP requires HEVC quality mode and a key interval of at least two".into())
+        })?;
+        // Keep the size estimate only for the publication guard. No bitrate
+        // or VT point is sent to the fixed-QP encoder.
+        Ok(Self { cqp: Some(qp), vt: None, ..Self::new(r)? })
     }
 
     pub(super) fn point(self, r: &HardwareRequest) -> Result<Point, HardwareRefusal> {
@@ -87,8 +97,12 @@ pub(super) struct Guard {
 }
 
 impl Guard {
+    pub(super) fn fixed_luma_qp(&self) -> Option<u8> {
+        self.plan.cqp
+    }
+
     pub(super) fn observe(&mut self, batch: &[EncodedPacket], last: bool) -> Result<(), ExportError> {
-        let failed = || ExportError::Encode("hardware output missed the requested frame count or video byte budget (5% tolerance)".into());
+        let failed = || ExportError::Encode("hardware video byte or frame count overflow".into());
         for packet in batch {
             self.frames = self.frames.checked_add(1).ok_or_else(failed)?;
             self.bytes = self.bytes.checked_add(packet.data.len() as u64).ok_or_else(failed)?;
@@ -96,7 +110,10 @@ impl Guard {
         if self.frames > self.plan.frames || (last && (self.frames != self.plan.frames
             || u128::from(self.bytes.abs_diff(self.plan.bytes)) * 20 > u128::from(self.plan.bytes)))
         {
-            return Err(failed());
+            return Err(ExportError::Encode(format!(
+                "hardware output missed the requested frame count or video byte budget (5% tolerance), observed {} frames and {} video bytes, expected {} frames and {} video bytes",
+                self.frames, self.bytes, self.plan.frames, self.plan.bytes
+            )));
         }
         Ok(())
     }
@@ -130,6 +147,17 @@ mod tests {
         assert_eq!(Plan::new(&avc).unwrap().average, r.bitrate_kbps);
         assert!(Plan::new(&HardwareRequest { bit_depth: 10, ..avc }).is_err());
         assert!(Plan::new(&HardwareRequest { frames: u64::MAX, rate: [1, u32::MAX], ..avc }).is_err());
+    }
+
+    #[test]
+    fn fixed_qp_preserves_the_byte_guard_and_never_reinterprets_bitrate() {
+        let r = request();
+        let plan = Plan::fixed(&r).unwrap();
+        assert_eq!(plan.guard().fixed_luma_qp(), r.hevc_cqp());
+        assert_eq!(plan.bytes, Plan::new(&r).unwrap().bytes);
+        assert!(Plan::fixed(&HardwareRequest { quality: None, ..r }).is_err());
+        assert!(Plan::fixed(&HardwareRequest { codec: HardwareCodec::H264, ..r }).is_err());
+        assert!(Plan::fixed(&HardwareRequest { keyint: 1, ..r }).is_err());
     }
 
     #[test]
