@@ -1153,8 +1153,8 @@ impl<'a> Renderer<'a> {
         // Bottom-to-top, with runs of consecutive 3D layers depth-sorted (farthest first).
         let mut visible = self.visible_layers(ctx);
         let blank_start = blank;
-        if blank && let Some((image, end)) = self.planned_backdrop(ctx, &visible) {
-            *canvas = Canvas::of(image);
+        if blank && let Some((background, end)) = self.planned_backdrop(ctx, &visible) {
+            *canvas = background;
             // A spatial adjustment has already consumed and rounded the canvas.
             return self.draw_visible(ctx, canvas, &visible[end..], false, false);
         }

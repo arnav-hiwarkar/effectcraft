@@ -303,13 +303,18 @@ fn eligible(job: &Job<'_>, comp: &Comp) -> bool {
     (1..=MAX_LAYERS).contains(&comp.layers.len()) && generated_canvas(job, comp)
 }
 
+/// Nothing but the CPU can draw this job, and nothing outside it takes what it encodes. Proofs
+/// that do not see the job's settled compositor, or do not note what a frame was drawn from,
+/// need this. The app attaches a GPU and a disk cache to every export.
+fn detached(job: &Job<'_>) -> bool {
+    job.accel.is_none() && job.options.kept.is_none()
+}
+
 fn generated_canvas(job: &Job<'_>, comp: &Comp) -> bool {
     let settings = job.settings;
     let color = &job.project.settings;
     let rate = comp.frame_rate;
-    job.accel.is_none()
-        && job.options.hardware.is_none()
-        && job.options.kept.is_none()
+    job.options.hardware.is_none()
         && job.project.item(job.comp).is_some_and(|i| i.proxy.is_none())
         && !job.output.crop.enabled
         && !job.output.resize.enabled
@@ -336,7 +341,7 @@ fn generated_canvas(job: &Job<'_>, comp: &Comp) -> bool {
 }
 
 fn native_plan<'a>(job: &'a Job<'_>, comp: &Comp) -> Option<ExportPlan<'a>> {
-    if job.expr.is_some() || job.options.caches.is_some() {
+    if job.expr.is_some() || job.options.caches.is_some() || !detached(job) {
         return None;
     }
     movie_plan(job, comp)
@@ -386,16 +391,11 @@ fn uniform_stack(layer: &Layer) -> bool {
         })
 }
 
-pub(crate) fn cards(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64]) -> Option<Vec<Vec<Card>>> {
+/// `reads` notes the files the poses are worked out from, if any.
+pub(crate) fn cards(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64], reads: Option<&effectcraft_render::reads::ReadLog>) -> Option<Vec<Vec<Card>>> {
     let job = cx.job;
     let comp = cx.comp()?;
-    if job.expr.is_some()
-        || job.options.caches.is_some()
-        || !eligible(job, comp)
-        || frames.is_empty()
-        || frames.len() > MAX_FRAMES as usize
-        || !job.output.format.is_movie()
-    {
+    if job.options.staged_timeline || !eligible(job, comp) || frames.is_empty() || frames.len() > MAX_FRAMES as usize || !job.output.format.is_movie() {
         return None;
     }
     let plan = ExportPlan::compile(job).ok()?;
@@ -404,7 +404,12 @@ pub(crate) fn cards(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64]) -
         return None;
     }
     let canvas = PxRect { x0: 0, y0: 0, x1: comp.width, y1: comp.height };
-    let renderer = cx.renderer_on(crate::JobRenderer::Cpu);
+    let mut renderer = cx.renderer_on(crate::JobRenderer::Cpu);
+    renderer.reads = reads;
+    renderer.expr = None;
+    // Keep one-pixel effect results out of a queue's caches and this job's effect plan.
+    renderer.cache = None;
+    renderer.effect_plan = None;
     let pipe = Pipe::of(&cx.project.settings);
     let mut sources = Vec::with_capacity(comp.layers.len());
     for (i, layer) in comp.layers.iter().enumerate() {
@@ -423,7 +428,7 @@ pub(crate) fn cards(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64]) -
         }
         let ctx = renderer.eval_ctx(job.comp, t)?;
         let mut pose = Vec::with_capacity(sources.len());
-        for &(ref source, mut pixel) in &sources {
+        for (source, color) in &sources {
             if source.layer.is_active_at(t) {
                 let (rect, opacity) = source.placement(&ctx, canvas)?;
                 if !(0.0..=1.0).contains(&opacity) {
@@ -431,6 +436,7 @@ pub(crate) fn cards(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64]) -
                 }
                 let opacity = opacity as f32;
                 if opacity > 0.0 && inside(rect, canvas) {
+                    let mut pixel = *color;
                     if !source.layer.effects()?.children.is_empty() {
                         pixel = renderer.uniform_effect_pixel(&ctx, source.layer, pixel)?;
                         // Keep the same finite, opaque input contract as a plain solid.
@@ -463,7 +469,9 @@ impl ExactBatch {
 
     /// A queue attaches layer caches and an expression host even to generated
     /// artwork. Neither is a source of proof. Require an expression-free tree
-    /// and keep the completed planes and packets private to this Cx.
+    /// and keep the completed planes and packets private to this Cx. An attached
+    /// GPU or disk cache is no obstacle once the job has settled on the CPU: the
+    /// caller notes what each reused picture was drawn from.
     pub(crate) fn for_pass(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64]) -> Option<Self> {
         Self::for_movie(cx, previous, frames, false)
     }
@@ -473,10 +481,14 @@ impl ExactBatch {
     }
 
     fn for_movie(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64], splice: bool) -> Option<Self> {
-        if !cx.options.strict_footage || cx.options.staged_timeline || !cx.sound() || cx.kept.is_some() {
+        if !cx.options.strict_footage || cx.options.staged_timeline || !cx.sound() {
             return None;
         }
         let job = cx.job;
+        // Replayed packets would leave the disk cache without their pictures' records.
+        if (splice && !detached(job)) || cx.choice()?.renderer != crate::JobRenderer::Cpu {
+            return None;
+        }
         let comp = job.project.comp(job.comp)?;
         Self::classify(job, comp, movie_plan(job, comp)?, previous, frames, splice)
     }

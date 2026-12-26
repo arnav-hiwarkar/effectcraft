@@ -296,6 +296,40 @@ mod tests {
     }
 
     #[test]
+    fn retained_av1_holds_cannot_supply_an_ordinary_export() {
+        use effectcraft_project::render_queue::{CodecProfile, WebmVideoCodec};
+
+        for format in [OutputFormat::Av1, OutputFormat::WebM] {
+            with_stream(|original, _| {
+                let mut output = OutputModule::for_format(format);
+                output.webm_codec = WebmVideoCodec::Av1;
+                output.codec.profile = CodecProfile::Main;
+                output.codec.rate_control = RateControlMode::Quality;
+                output.keyframe_interval = 3;
+                let job = Job {
+                    output: &output,
+                    options: JobOptions { strict_footage: true, kept: Some(original.kept.cache), ..Default::default() },
+                    ..*original.cx.job
+                };
+                let plan = StreamPlan::closed(output.codec.rate_control, 3, 5);
+                let retry = |enabled, seed| {
+                    let mut cx = Cx::new(&job);
+                    cx.av1_hold_requested = enabled;
+                    let stream = Stream::new(&cx, cx.comp().unwrap(), plan, || "same sequence header".into()).unwrap();
+                    if seed {
+                        capture(&stream, Some(ReadFiles::default()));
+                    }
+                    let mut runs = Runs::new(Some(&stream), 5, 1);
+                    runs.next(0).replay()
+                };
+                assert!(retry(true, true));
+                assert!(!retry(false, false));
+                assert!(retry(true, false));
+            });
+        }
+    }
+
+    #[test]
     fn retry_at_a_mux_failure_replays_only_a_complete_group_without_the_next_keyframe() {
         for submitted in [2, 3] {
             with_stream(|stream, _| {

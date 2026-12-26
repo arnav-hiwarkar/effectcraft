@@ -66,7 +66,7 @@ impl YuvPipe {
         t.texture_reads = t.texture_reads.saturating_add(loads * 16);
         t.storage_writes = t.storage_writes.saturating_add(size);
         t.padding = t.padding.saturating_add(size - active);
-        if target == Target::Staged {
+        if target.staged() {
             t.staging_reads = t.staging_reads.saturating_add(size);
             t.staging_writes = t.staging_writes.saturating_add(size);
         }
