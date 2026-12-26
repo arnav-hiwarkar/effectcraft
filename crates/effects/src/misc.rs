@@ -1111,20 +1111,6 @@ mod tests {
     use crate::{EffectEnv, run_fx};
 
     #[test]
-    fn huge_filter_margins_keep_the_clamped_origin_on_an_odd_strip() {
-        // Keep one side near the limit so even an unbounded margin costs a few rows.
-        let w = effectcraft_raster::MAX_PADDED_SIDE - 3;
-        let mut input = Image::new(w, 1);
-        input.set(w / 2, 0, [1.0; 4]);
-        for (id, key) in [("ec.blur.directional", "length"), ("ec.stylize.glow", "radius")] {
-            let out = run_fx(id, &[(key, num(1e30))], input.clone(), 0.0, EffectEnv::default());
-            assert!(out.img.width > w && out.img.height > 1);
-            assert_eq!(out.offset, [f64::from(out.img.width - w) / 2.0, f64::from(out.img.height - 1) / 2.0]);
-            assert!(out.img.data.iter().flatten().all(|v| v.is_finite()));
-        }
-    }
-
-    #[test]
     fn invalid_controls_cannot_shrink_adjustment_input_to_an_apparently_local_blur() {
         for (id, key) in [("ec.blur.gaussian", "blurriness"), ("ec.blur.fastbox", "radius"), ("ec.blur.fastbox", "iterations")] {
             let mut params = crate::Params::default();
@@ -1136,6 +1122,36 @@ mod tests {
             for scale in [0.0, -1.0, f64::NAN, f64::INFINITY] {
                 assert!(blur_reach_xy(id, &params, scale).is_none());
             }
+        }
+    }
+
+    #[test]
+    fn invalid_blur_inputs_cannot_authorize_a_partial_backdrop() {
+        for (id, key) in [("ec.blur.gaussian", "blurriness"), ("ec.blur.fastbox", "radius"), ("ec.blur.fastbox", "iterations")] {
+            let mut params = crate::Params::default();
+            for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                params.values.insert(key.into(), num(bad));
+                assert!(blur_reach(id, &params, 1.0).is_none(), "{id} {key} {bad}");
+            }
+            params.values.insert(key.into(), num(4.0));
+            assert!(blur_reach(id, &params, 1.0).is_some());
+            for scale in [0.0, -1.0, f64::INFINITY, f64::NAN] {
+                assert!(blur_reach(id, &params, scale).is_none(), "{id} {scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn huge_filter_margins_keep_the_clamped_origin_on_an_odd_strip() {
+        // Keep one side near the limit so even an unbounded margin costs a few rows.
+        let w = effectcraft_raster::MAX_PADDED_SIDE - 3;
+        let mut input = Image::new(w, 1);
+        input.set(w / 2, 0, [1.0; 4]);
+        for (id, key) in [("ec.blur.directional", "length"), ("ec.stylize.glow", "radius")] {
+            let out = run_fx(id, &[(key, num(1e30))], input.clone(), 0.0, EffectEnv::default());
+            assert!(out.img.width > w && out.img.height > 1);
+            assert_eq!(out.offset, [f64::from(out.img.width - w) / 2.0, f64::from(out.img.height - 1) / 2.0]);
+            assert!(out.img.data.iter().flatten().all(|v| v.is_finite()));
         }
     }
 
