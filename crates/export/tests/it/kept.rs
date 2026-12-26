@@ -65,10 +65,17 @@ fn edited(p: &Project, comp: ItemId) -> Project {
 
 /// The files written and the frames that came from an earlier export.
 fn run(dir: &Path, project: (&Project, ItemId), om: &OutputModule, kept: Option<&Arc<DiskCache>>) -> (Vec<Vec<u8>>, u64) {
-    run_with_policy(dir, project, om, kept, false)
+    run_with_policy(dir, project, om, kept, Policy::Groups)
 }
 
-fn run_with_policy(dir: &Path, (p, comp): (&Project, ItemId), om: &OutputModule, kept: Option<&Arc<DiskCache>>, continuous: bool) -> (Vec<Vec<u8>>, u64) {
+#[derive(Clone, Copy)]
+enum Policy {
+    Groups,
+    Continuous,
+    Even,
+}
+
+fn run_with_policy(dir: &Path, (p, comp): (&Project, ItemId), om: &OutputModule, kept: Option<&Arc<DiskCache>>, policy: Policy) -> (Vec<Vec<u8>>, u64) {
     let sequence = om.format.is_sequence();
     let path = dir.join(if sequence { "out_[#####].png" } else { "out.bin" });
     let path = path.to_str().unwrap();
@@ -92,10 +99,11 @@ fn run_with_policy(dir: &Path, (p, comp): (&Project, ItemId), om: &OutputModule,
         done = p.done;
         true
     };
-    let report = if continuous {
-        effectcraft_render::passes::block_on(effectcraft_export::export_continuous_async(&job, &mut progress))
-    } else {
-        export(&job, &mut progress)
+    let block_on = effectcraft_render::passes::block_on;
+    let report = match policy {
+        Policy::Groups => export(&job, &mut progress),
+        Policy::Continuous => block_on(effectcraft_export::export_continuous_async(&job, &mut progress)),
+        Policy::Even => block_on(effectcraft_export::export_even_groups_async(&job, &mut progress)),
     }
     .unwrap();
     assert_eq!((done, report.frames), (FRAMES, FRAMES));
@@ -205,7 +213,7 @@ fn continuous_rate_control_never_combines_independently_cached_groups() {
     for (name, om) in modules().into_iter().filter(|(name, om)| rated(om) || *name == "hevc") {
         let path = dir.join(name);
         let cache = DiskCache::open(&path, 1 << 30).unwrap();
-        let whole = |p: &Project, cache: &Arc<DiskCache>| run_with_policy(dir, (p, comp), &om, Some(cache), true);
+        let whole = |p: &Project, cache: &Arc<DiskCache>| run_with_policy(dir, (p, comp), &om, Some(cache), Policy::Continuous);
         // Even complete coverage by the explicit API's groups proves no common history.
         let original = run(dir, (&p, comp), &om, Some(&cache)).0;
         let first_hits = if rated(&om) { 0 } else { FRAMES };
@@ -218,6 +226,37 @@ fn continuous_rate_control_never_combines_independently_cached_groups() {
         assert!(whole(&changed, &cache) == (fresh.clone(), edit_hits), "{name}: edit");
         assert!(whole(&changed, &cache) == (fresh, FRAMES), "{name}: repeat edit");
         assert!(whole(&p, &cache) == (original, FRAMES), "{name}: undo");
+    }
+}
+
+/// With a rate control for each group, an edited bitrate movie is the one a new export writes,
+/// byte for byte, and only the group of the edit is encoded.
+#[test]
+fn even_groups_make_an_edited_bitrate_movie_the_same_as_a_new_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (p, comp) = project(dir);
+    let changed = edited(&p, comp);
+    // (the last group is one picture)
+    let keyint = 5;
+    let taken = |(name, _): &(&str, OutputModule)| name.starts_with("h264") || *name == "av1 bitrate";
+    for (name, om) in modules().into_iter().filter(taken) {
+        let om = OutputModule { keyframe_interval: keyint, ..om };
+        let cache = DiskCache::open(dir.join(name), 1 << 30).unwrap();
+        let even = |p: &Project, cache: Option<&Arc<DiskCache>>| run_with_policy(dir, (p, comp), &om, cache, Policy::Even);
+        // A continuous history must not stand in for these groups, nor lend them one.
+        let continuous = run_with_policy(dir, (&p, comp), &om, Some(&cache), Policy::Continuous).0;
+        let plain = even(&p, None).0;
+        assert!(even(&p, Some(&cache)) == (plain.clone(), 0), "{name}: the first export");
+        assert!(even(&p, Some(&cache)) == (plain.clone(), FRAMES), "{name}: again");
+        same_pictures(name, dir, &continuous[0], &plain[0]);
+
+        let fresh = even(&changed, None).0;
+        assert_ne!(plain, fresh, "{name}: the edit shows");
+        assert!(even(&changed, Some(&cache)) == (fresh.clone(), FRAMES - u64::from(keyint)), "{name}: after an edit");
+        assert!(even(&p, Some(&cache)) == (plain, FRAMES), "{name}: the edit undone");
+        let decoded = run_with_policy(dir, (&changed, comp), &om, None, Policy::Continuous).0;
+        same_pictures(name, dir, &decoded[0], &fresh[0]);
     }
 }
 
