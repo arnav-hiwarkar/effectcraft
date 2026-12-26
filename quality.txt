@@ -1,0 +1,12 @@
+moving-builtin-h264.mp4 | 3104909 bytes | h264,High,1920,1080,1,yuv420p,40,tv,bt709,bt709,bt709,30/1,12414292,60 | decode errors: none | PSNR y:53.904191 u:51.552808 v:56.771301 average:53.737189 min:53.544343 max:53.977822
+moving-builtin-hevc.mp4 | 3398695 bytes | hevc,Main,1920,1080,0,yuv420p,123,tv,bt709,bt709,bt709,30/1,13590708,60 | decode errors: none | PSNR y:54.086507 u:51.683865 v:57.267916 average:53.930436 min:53.413146 max:54.073063
+title-builtin-h264.mp4 | 1919304 bytes | h264,High,1920,1080,1,yuv420p,40,tv,bt709,bt709,bt709,30/1,2555760,180 | decode errors: none | PSNR y:62.167210 u:58.234877 v:55.109692 average:59.322247 min:58.673036 max:61.940966
+title-builtin-hevc.mp4 | 2047581 bytes | hevc,Main,1920,1080,0,yuv420p,123,tv,bt709,bt709,bt709,30/1,2728100,180 | decode errors: none | PSNR y:63.389689 u:58.573937 v:55.225639 average:59.841118 min:59.166348 max:61.940966
+title4k-builtin-h264.mp4 | 5459201 bytes | h264,High,3840,2160,1,yuv420p,51,tv,bt709,bt709,bt709,30/1,7275609,180 | decode errors: none | -
+title4k-builtin-hevc.mp4 | 5055736 bytes | hevc,Main,3840,2160,0,yuv420p,156,tv,bt709,bt709,bt709,30/1,6738970,180 | decode errors: none | -
+moving-vt-h264.mp4 | 595898 bytes | h264,High,1920,1080,0,yuv420p,40,tv,bt709,bt709,bt709,30/1,2379828,60 | decode errors: none | PSNR y:52.140943 u:49.670412 v:52.832138 average:51.714454 min:48.220190 max:52.333019
+moving-vt-hevc.mp4 | 714267 bytes | hevc,Main,1920,1080,0,yuv420p,123,tv,bt709,bt709,bt709,30/1,2853004,60 | decode errors: none | PSNR y:52.985019 u:50.773309 v:54.801057 average:52.757763 min:51.233755 max:53.362543
+title-vt-h264.mp4 | 390012 bytes | h264,High,1920,1080,0,yuv420p,40,tv,bt709,bt709,bt709,30/1,518110,180 | decode errors: none | PSNR y:54.800153 u:55.611897 v:53.772327 average:54.730835 min:53.115095 max:56.489938
+title-vt-hevc.mp4 | 360360 bytes | hevc,Main,1920,1080,0,yuv420p,123,tv,bt709,bt709,bt709,30/1,478474,180 | decode errors: none | PSNR y:56.286444 u:56.122302 v:54.351350 average:55.872582 min:54.656418 max:61.940966
+title4k-vt-h264.mp4 | 805359 bytes | h264,High,3840,2160,0,yuv420p,51,tv,bt709,bt709,bt709,30/1,1071906,180 | decode errors: none | -
+title4k-vt-hevc.mp4 | 859224 bytes | hevc,Main,3840,2160,0,yuv420p,156,tv,bt709,bt709,bt709,30/1,1143626,180 | decode errors: none | -
