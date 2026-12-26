@@ -26,7 +26,7 @@ impl Matte {
             || cx.sink.is_some()
             || cx.options.kept.is_some()
             || cx.options.staged_timeline
-            || std::env::var_os("EFFECTCRAFT_SEQUENCE_MATTE_REUSE").is_none_or(|v| v != "1")
+            || !crate::switch::Exact::MatteReuse.on()
         {
             return None;
         }

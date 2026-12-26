@@ -6,7 +6,7 @@ use effectcraft_color::BlendMode;
 use effectcraft_effects::Buf;
 use effectcraft_project::{ItemId, Layer, LayerSource, Quality};
 use effectcraft_raster::{Image, Sampling};
-use effectcraft_render::{EvalCtx, Renderer, styles};
+use effectcraft_render::{EvalCtx, Placement, Renderer, styles};
 use effectcraft_time::Tick;
 
 use crate::context::{Enc, GpuImage, init_resource};
@@ -73,15 +73,27 @@ impl YuvPipe {
 }
 
 pub(super) fn render(e: &mut Enc, pipe: &YuvPipe, r: &Renderer, comp: ItemId, t: Tick, size: (u32, u32)) -> Option<MovieInput> {
-    let mut composite = None;
-    let canvas = walk::render_with_tail(e, r, comp, t, |e, ctx, layer| {
-        composite = prepare(e, pipe, r, ctx, layer, size);
-        composite.is_some()
+    let mut tail = None;
+    let mut canvas = walk::render_with_tail(e, r, comp, t, |e, ctx, layer| {
+        tail = prepare(e, r, ctx, layer);
+        tail.is_some()
     })?;
+    let Some((at, src, opacity)) = tail else { return Some(canvas.into()) };
+    let levels = r.pipe().levels;
+    let composite = origin(&at, &src, size).and_then(|xy| pipe.composite_pipe(&e.g.device)?.bind(e, &src, size, xy, opacity.min(1.0), levels));
+    if composite.is_none() {
+        // A fractional transform or unavailable pipeline must not cause
+        // another frame request, upload or layer render.
+        canvas = walk::place_uploaded(e, &canvas, &src, &at, BlendMode::Normal, opacity, levels);
+        if let Some(levels) = levels {
+            canvas = crate::ops::quantize(e, &canvas, levels);
+        }
+    }
+    e.mem_gate();
     Some(MovieInput { canvas, composite })
 }
 
-fn prepare(e: &mut Enc, pipe: &YuvPipe, r: &Renderer, ctx: &EvalCtx, layer: &Layer, size: (u32, u32)) -> Option<Composite> {
+fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option<(Placement, GpuImage, f32)> {
     if !matches!(layer.source, LayerSource::Footage { .. } | LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text)
         || layer.switches.adjustment
         || layer.blend_mode != BlendMode::Normal
@@ -102,36 +114,38 @@ fn prepare(e: &mut Enc, pipe: &YuvPipe, r: &Renderer, ctx: &EvalCtx, layer: &Lay
     }
 
     // Use the same source selection as draw_picture / composite_layer.
-    // Reject non-integral transforms before allocating a GPU texture.
-    let place = |body: &Buf| {
-        let at = r.placement(ctx, layer, body);
-        let [m] = at.matrices.as_slice() else { return None };
-        let [[a, b, x], [c, d, y], last] = m.0;
-        if matches!(at.sampling, Sampling::Bicubic)
-            || [a, b, c, d] != [1.0, 0.0, 0.0, 1.0]
-            || last != [0.0, 0.0, 1.0]
-            || x.fract() != 0.0
-            || y.fract() != 0.0
-            || x >= f64::from(size.0)
-            || y >= f64::from(size.1)
-            || x <= -f64::from(body.img.width)
-            || y <= -f64::from(body.img.height)
-        {
+    let (at, src) = if let Some(p) = walk::picture(r, ctx, layer) {
+        if p.img.is_empty() {
             return None;
         }
-        Some([x as i32, y as i32])
-    };
-    let (origin, src) = if let Some(p) = walk::picture(r, ctx, layer) {
         let shape = Buf { img: Image { width: p.img.width, height: p.img.height, data: Vec::new() }, offset: [0.0; 2], scale: p.scale };
-        (place(&shape)?, e.g.upload_picture(&p.img, p.conversion)?)
+        (r.placement(ctx, layer, &shape), e.g.upload_picture(&p.img, p.conversion)?)
     } else {
         let st = r.styled_layer(ctx, layer)?;
-        if !st.plain {
+        if !st.plain || st.body.img.is_empty() {
             return None;
         }
-        (place(&st.body)?, e.g.upload_buf(&st.body)?)
+        (r.placement(ctx, layer, &st.body), e.g.upload_buf(&st.body)?)
     };
-    pipe.composite_pipe(&e.g.device)?.bind(e, &src, size, origin, opacity.min(1.0), r.pipe().levels)
+    Some((at, src, opacity))
+}
+
+fn origin(at: &Placement, src: &GpuImage, size: (u32, u32)) -> Option<[i32; 2]> {
+    let [m] = at.matrices.as_slice() else { return None };
+    let [[a, b, x], [c, d, y], last] = m.0;
+    if matches!(at.sampling, Sampling::Bicubic)
+        || [a, b, c, d] != [1.0, 0.0, 0.0, 1.0]
+        || last != [0.0, 0.0, 1.0]
+        || x.fract() != 0.0
+        || y.fract() != 0.0
+        || x >= f64::from(size.0)
+        || y >= f64::from(size.1)
+        || x <= -f64::from(src.width)
+        || y <= -f64::from(src.height)
+    {
+        return None;
+    }
+    Some([x as i32, y as i32])
 }
 
 impl CompositePipe {
@@ -170,7 +184,19 @@ mod tests {
     use effectcraft_keyframe::Value;
     use effectcraft_project::BitDepth;
     use effectcraft_raster::yuv::surface::Format;
-    use effectcraft_render::{Backend, RenderOpts};
+    use effectcraft_render::{Backend, FootageSource, RenderOpts};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Counted(AtomicUsize);
+
+    impl FootageSource for Counted {
+        fn frame(&self, item: ItemId, footage: &effectcraft_project::Footage, t: Tick) -> Option<Arc<Image>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Pattern.frame(item, footage, t)
+        }
+    }
 
     #[test]
     fn compare_clipped_footage_over_translucent_card_with_two_pass_output() {
@@ -194,7 +220,8 @@ mod tests {
             s.push(top);
             for (x, admitted) in [(13.0, true), (58.0, true), (30.25, false)] {
                 set(&mut s.p.comp_mut(s.cid).unwrap().layers[0], "transform/position", v3(x, 24.0));
-                let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+                let source = Counted::default();
+                let mut r = Renderer::new(&s.p, &source, RenderOpts { backend: Backend::Gpu, ..opts() });
                 r.accel = Some(gpu);
                 let pack = |fuse| {
                     // Exercise the same shader on adapters without direct mapping.
@@ -213,7 +240,9 @@ mod tests {
                     g.read_queued(pending.map, |view| Ok(view[..n].to_vec())).unwrap()
                 };
                 let expected = pack(false);
+                let requests = source.0.swap(0, Ordering::Relaxed);
                 let got = pack(true);
+                assert_eq!(source.0.load(Ordering::Relaxed), requests, "repeated source read at {x}");
                 assert_eq!(got, expected, "{depth:?} at {x}");
             }
         }
