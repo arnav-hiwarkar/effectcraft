@@ -46,6 +46,9 @@ fn colour_bars(w: u32, h: u32) -> Image {
 struct Key {
     path: Arc<str>,
     frame: i64,
+    /// Two imports can map the same frame ordinal to different native movie times.
+    /// Key both pending decodes and retained pixels by the time we actually ask for.
+    media_t: Option<Tick>,
     /// The alpha interpretation (bits 0–1), how float values are encoded (bits 2–4: sRGB, as
     /// stored, a 2.4 power curve, or an HLG or PQ picture's signal with either curve for other
     /// float footage), a placed PDF / Illustrator page's framing (bit 5,
@@ -989,8 +992,6 @@ impl Default for MediaPool {
 #[derive(Clone)]
 struct Loc {
     key: Key,
-    /// Media time for movies (`None`: an image file, `key.path`).
-    media_t: Option<Tick>,
     /// How float values are encoded (also in `key.interp`).
     float: FloatCurve,
 }
@@ -1112,7 +1113,7 @@ impl MediaPool {
     /// Keep a frame of `width` by `height` as the frame of `path` (tests of the footage budget).
     #[cfg(test)]
     pub(crate) fn keep_test_frame(&self, path: &str, width: u32, height: u32) {
-        let key = Key { path: path.into(), frame: 0, interp: 0, matte: [0; 3], size: (0, 0), nominal: (0, 0), rows: None, q8: false };
+        let key = Key { path: path.into(), frame: 0, media_t: None, interp: 0, matte: [0; 3], size: (0, 0), nominal: (0, 0), rows: None, q8: false };
         let budget = self.inner.budget();
         lock(&self.inner.cache).lru.insert(key, Pixels::F32(Arc::new(Image::new(width, height))), Arc::default(), budget);
     }
@@ -1791,14 +1792,14 @@ impl Inner {
             | (u8::from(footage.placed_page) << 5)
             | (u8::from(footage.mpeg_picture_clock) << 6);
         let matte = if footage.alpha == AlphaMode::Premultiplied { footage.premul_color.map(f32::to_bits) } else { [0; 3] };
-        let key = |path: &str, frame| Key { path: path.into(), frame, interp, matte, size: (0, 0), nominal: (0, 0), rows: None, q8: false };
+        let key = |path: &str, frame| Key { path: path.into(), frame, media_t: None, interp, matte, size: (0, 0), nominal: (0, 0), rows: None, q8: false };
         match footage.kind {
             FootageKind::Sequence if !footage.sequence.is_empty() => {
                 let i = Self::frame_index(footage.frame_rate, t, footage.sequence_frames(), footage.loop_count);
                 match footage.sequence_file_held(i) {
-                    Some(path) => Loc { key: key(path, 0), media_t: None, float },
+                    Some(path) => Loc { key: key(path, 0), float },
                     // No file at or before the frame: colour bars.
-                    None => Loc { key: key(PLACEHOLDER, ((footage.width as i64) << 32) | footage.height as i64), media_t: None, float },
+                    None => Loc { key: key(PLACEHOLDER, ((footage.width as i64) << 32) | footage.height as i64), float },
                 }
             }
             // A layer of a layered still is keyed by its layer index and size mode (smart objects
@@ -1806,9 +1807,9 @@ impl Inner {
             FootageKind::Still if footage.layer.is_some() || footage.page != 0 => {
                 let l = footage.layer.as_ref().map_or(0, |l| 1 + l.index as i64 * 2 + l.layer_size as i64 + if l.embedded.is_some() { 1 << 40 } else { 0 })
                     + ((footage.page as i64) << 42);
-                Loc { key: key(&footage.path, l), media_t: None, float }
+                Loc { key: key(&footage.path, l), float }
             }
-            FootageKind::Still | FootageKind::Sequence | FootageKind::Model | FootageKind::Data => Loc { key: key(&footage.path, 0), media_t: None, float },
+            FootageKind::Still | FootageKind::Sequence | FootageKind::Model | FootageKind::Data => Loc { key: key(&footage.path, 0), float },
             FootageKind::Video | FootageKind::Audio => {
                 let rate = footage.frame_rate;
                 let n = Self::frame_count(rate, footage.duration);
@@ -1819,7 +1820,7 @@ impl Inner {
                 // tolerates timestamps rounded either way.
                 let native = footage.native_rate.unwrap_or(rate);
                 let mt = native.tick_of(i) + Tick(native.frame_duration().0 / 4);
-                Loc { key: key(&footage.path, i), media_t: Some(mt), float }
+                Loc { key: Key { media_t: Some(mt), ..key(&footage.path, i) }, float }
             }
         }
     }
@@ -1840,7 +1841,7 @@ impl Inner {
     /// (not a movie) whose channels no effect reads.
     fn reads_rows(&self, footage: &Footage, t: Tick) -> bool {
         let loc = Self::locate(footage, t, FloatCurve::Srgb);
-        loc.media_t.is_none() && crate::exr_planes::is_exr(&loc.key.path) && lock(&self.aux_footage).plan(&footage.path).is_none()
+        loc.key.media_t.is_none() && crate::exr_planes::is_exr(&loc.key.path) && lock(&self.aux_footage).plan(&footage.path).is_none()
     }
 
     /// [`Inner::frame_at`] of only the rows `rows` of an OpenEXR frame whose channels no effect
@@ -1883,7 +1884,7 @@ impl Inner {
         }
         let mut loc = Self::locate(footage, t, float);
         loc.key.q8 = q8;
-        let movie = loc.media_t.is_some();
+        let movie = loc.key.media_t.is_some();
         loc.key.rows = rows.filter(|_| self.reads_rows(footage, t));
         // A still asked for at its own size is the unsized frame (one decode, one entry).
         if let Some(size) = size.filter(|s| movie || *s != (footage.width, footage.height)) {
@@ -1908,7 +1909,6 @@ impl Inner {
         let whole_nominal = if footage.placed_page { (footage.width, footage.height) } else { (0, 0) };
         let source = Loc {
             key: if movie { loc.key.clone() } else { Key { size: (0, 0), nominal: whole_nominal, ..loc.key.clone() } },
-            media_t: loc.media_t,
             float: loc.float,
         };
         let as_asked = source.key == loc.key;
@@ -2049,7 +2049,7 @@ impl Inner {
         }
         drop(c);
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let source = Loc { key: Key { size: (0, 0), nominal: (0, 0), ..loc.key.clone() }, media_t: None, float: loc.float };
+        let source = Loc { key: Key { size: (0, 0), nominal: (0, 0), ..loc.key.clone() }, float: loc.float };
         let (img, files) = self.run_decode(&source, footage);
         reads::note_all(&files);
         match img? {
@@ -2172,7 +2172,7 @@ impl Inner {
         // A codec can yield to Rayon while holding its source's decoder mutex. Keep later
         // roots for that source OUT of the work-stealing pool until this root finishes (#4074).
         // Carry the slot too: forget/reopen must not pair an old permit with a new decoder.
-        let source = loc.media_t.map(|_| lock(&self.sources).slot(&loc.key.path));
+        let source = loc.key.media_t.map(|_| lock(&self.sources).slot(&loc.key.path));
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(threads) = decode_threads()
             && threads.current_thread_index().is_none()
@@ -2230,7 +2230,7 @@ impl Inner {
                 return answer.map(|img| Pixels::F32(Arc::new(img)));
             }
         }
-        match loc.media_t {
+        match loc.key.media_t {
             None => self.decode_still(loc, footage).map(|img| Pixels::F32(Arc::new(img))),
             Some(_) => self.decode_media(loc, footage, source),
         }
@@ -2300,7 +2300,7 @@ impl Inner {
         let op = AlphaOp::of(footage, loc.float);
         let path = &loc.key.path;
         let f32 = |img| Pixels::F32(Arc::new(img));
-        match loc.media_t {
+        match loc.key.media_t {
             None => self.decode_still(loc, footage).map(f32),
             Some(mt) if gif_anim::is_animated(footage) => {
                 let anim = self.gif(path)?;
@@ -2413,7 +2413,7 @@ impl MediaPool {
             return None;
         }
         let loc = Inner::locate(footage, t, FloatCurve::Srgb);
-        if loc.media_t.is_some() || !crate::exr_planes::is_exr(&loc.key.path) {
+        if loc.key.media_t.is_some() || !crate::exr_planes::is_exr(&loc.key.path) {
             return None;
         }
         Some(loc.key.path)
@@ -3475,7 +3475,7 @@ mod tests {
     fn lru_respects_budget_and_recycles() {
         let mut c = Lru::default();
         let img = || Pixels::F32(Arc::new(Image::new(16, 16))); // 4 KiB + overhead
-        let k = |i| Key { path: "a".into(), frame: i, interp: 0, matte: [0; 3], size: (0, 0), nominal: (0, 0), rows: None, q8: false };
+        let k = |i| Key { path: "a".into(), frame: i, media_t: None, interp: 0, matte: [0; 3], size: (0, 0), nominal: (0, 0), rows: None, q8: false };
         let budget = 3 * (4096 + 64);
         for i in 0..10 {
             c.insert(k(i), img(), Arc::default(), budget);
@@ -3500,7 +3500,7 @@ mod tests {
         let px = 256 * std::mem::size_of::<Px>();
         {
             let mut c = lock(&pool.inner.cache);
-            let k = |i| Key { path: "a".into(), frame: i, interp: 0, matte: [0; 3], size: (0, 0), nominal: (0, 0), rows: None, q8: false };
+            let k = |i| Key { path: "a".into(), frame: i, media_t: None, interp: 0, matte: [0; 3], size: (0, 0), nominal: (0, 0), rows: None, q8: false };
             for i in 0..3 {
                 c.lru.insert(k(i), Pixels::F32(Arc::new(Image::new(16, 16))), Arc::default(), usize::MAX);
             }
@@ -3524,7 +3524,7 @@ mod tests {
         let pool = MediaPool::unregistered(usize::MAX);
         let holder = pool.memory_holder();
         let px = 256 * std::mem::size_of::<Px>();
-        let k = |i| Key { path: "a".into(), frame: i, interp: 0, matte: [0; 3], size: (0, 0), nominal: (0, 0), rows: None, q8: false };
+        let k = |i| Key { path: "a".into(), frame: i, media_t: None, interp: 0, matte: [0; 3], size: (0, 0), nominal: (0, 0), rows: None, q8: false };
         let held = Arc::new(Image::new(16, 16));
         let held_still = Arc::new(Image::new(8, 8));
         {
@@ -3584,7 +3584,7 @@ mod tests {
     #[test]
     fn lru_keeps_8_bit_frames_apart_at_a_quarter_of_the_bytes() {
         let mut c = Lru::default();
-        let k = |q8| Key { path: "a".into(), frame: 0, interp: 0, matte: [0; 3], size: (0, 0), nominal: (0, 0), rows: None, q8 };
+        let k = |q8| Key { path: "a".into(), frame: 0, media_t: None, interp: 0, matte: [0; 3], size: (0, 0), nominal: (0, 0), rows: None, q8 };
         c.insert(k(false), Pixels::F32(Arc::new(Image::new(16, 16))), Arc::default(), usize::MAX);
         c.insert(k(true), Pixels::Q8(Arc::new(Frame8 { width: 16, height: 16, rgba: vec![0; 16 * 16 * 4] })), Arc::default(), usize::MAX);
         assert!(matches!(c.get(&k(false)), Some((Pixels::F32(_), _))) && matches!(c.get(&k(true)), Some((Pixels::Q8(_), _))));
@@ -4128,7 +4128,7 @@ mod tests {
     /// the frame cache has moved on.
     #[test]
     fn recent_whole_stills_are_capped_and_expire() {
-        let key = |i| Key { path: "/s.exr".into(), frame: i, interp: 0, matte: [0; 3], size: (0, 0), nominal: (0, 0), rows: None, q8: false };
+        let key = |i| Key { path: "/s.exr".into(), frame: i, media_t: None, interp: 0, matte: [0; 3], size: (0, 0), nominal: (0, 0), rows: None, q8: false };
         let mut c = CacheState::default();
         // 64 KiB each (64 × 64 pixels of 16 bytes), a budget of 512 KiB: room for 4.
         for i in 0..6 {

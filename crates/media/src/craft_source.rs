@@ -6074,6 +6074,25 @@ mod tests {
     }
 
     #[test]
+    fn same_movie_ordinal_on_two_native_clocks_keeps_both_pictures() {
+        let movie = generated_h264_movie(24, 24, 0);
+        let pool = crate::MediaPool::new();
+        pool.set_read_ahead(false);
+        let (original, _) = pool.probe_and_add_bytes("clock.mp4", movie.bytes.clone(), false).unwrap();
+        let mut other = original.clone();
+        other.native_rate = Some(FrameRate::new(25, 2));
+        let t = original.frame_rate.tick_of(9);
+        let first = pool.frame_at(&original, t).unwrap();
+        let second = pool.frame_at(&other, t).unwrap();
+        let cold = crate::MediaPool::new();
+        cold.add_bytes("clock.mp4", movie.bytes);
+        let reference = cold.frame_at(&other, t).unwrap();
+        assert_ne!(first.get(0, 0), reference.get(0, 0));
+        assert_eq!(second.data, reference.data);
+        assert!(Arc::ptr_eq(&first, &pool.frame_at(&original, t).unwrap()));
+    }
+
+    #[test]
     fn sequential_h264_playback_keeps_the_running_decoder() {
         use std::sync::atomic::Ordering;
 
