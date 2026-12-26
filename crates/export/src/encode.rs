@@ -237,6 +237,7 @@ fn independent_sample(packets: &[Packet]) -> bool {
 
 struct ProRes {
     enc: craft_video::prores::Encoder,
+    frame: Option<craft_video::prores::Frame>,
     profile: craft_video::prores::Profile,
     w: u32,
     h: u32,
@@ -276,7 +277,7 @@ impl ProRes {
             let code = |c| u8::try_from(c).unwrap_or(2);
             cfg.color = craft_video::prores::ColorInfo { primaries: code(primaries), transfer: code(transfer), matrix: code(matrix) };
         }
-        ProRes { enc: craft_video::prores::Encoder::with_config(cfg), profile, w, h, alpha, colr }
+        ProRes { enc: craft_video::prores::Encoder::with_config(cfg), frame: None, profile, w, h, alpha, colr }
     }
     fn is_444(&self) -> bool {
         matches!(self.profile, craft_video::prores::Profile::P4444 | craft_video::prores::Profile::P4444Xq)
@@ -292,15 +293,22 @@ impl VideoEncoder for ProRes {
         entry
     }
     fn encode(&mut self, rgba: &[u8], _index: u64) -> Result<Vec<Packet>> {
-        let chroma = if self.is_444() { craft_video::prores::ChromaFormat::Yuv444 } else { craft_video::prores::ChromaFormat::Yuv422 };
-        let mut fr = craft_video::prores::Frame::new(self.w, self.h, chroma, 10, self.alpha).map_err(enc)?;
-        rgba_to_yuv_10(rgba, self.w as usize, self.h as usize, self.is_444(), &mut fr.y, &mut fr.cb, &mut fr.cr);
-        if let Some(a) = fr.alpha.as_mut() {
-            for (d, s) in a.iter_mut().zip(rgba.as_chunks::<4>().0.iter()) {
-                *d = ((s[3] as u32 * 1023 + 127) / 255) as u16;
-            }
+        let full = self.is_444();
+        let (w, h) = (self.w as usize, self.h as usize);
+        if w == 0 || h == 0 || rgba.len() / 4 / w < h {
+            return Err(ExportError::Encode("short frame".into()));
         }
-        let data = self.enc.encode(&fr).map_err(enc)?;
+        // Each worker encodes a fixed geometry. Frame::new fills every plane
+        // with black, only for conversion to overwrite every sample.
+        let fr = match &mut self.frame {
+            Some(fr) => fr,
+            slot => {
+                let chroma = if full { craft_video::prores::ChromaFormat::Yuv444 } else { craft_video::prores::ChromaFormat::Yuv422 };
+                slot.insert(craft_video::prores::Frame::new(self.w, self.h, chroma, 10, self.alpha).map_err(enc)?)
+            }
+        };
+        rgba_to_yuv_10(rgba, w, full, &mut fr.y, &mut fr.cb, &mut fr.cr, fr.alpha.as_deref_mut());
+        let data = self.enc.encode(fr).map_err(enc)?;
         Ok(vec![Packet { data, key: true, cto: 0 }])
     }
     fn flush(&mut self) -> Result<Vec<Packet>> {
@@ -316,47 +324,50 @@ fn prores_sample(code: f32) -> u16 {
     effectcraft_raster::whole((code + 0.5).clamp(4.0, 1019.0)) as u16
 }
 
-/// 10-bit luma and the chroma differences of a row, `N` pixels at a time.
-#[inline(always)]
-fn prores_row<const N: usize>(rgba: &[[u8; 4]], y: &mut [u16], u: &mut [f32], v: &mut [f32]) {
-    let out = y.as_chunks_mut::<N>().0.iter_mut().zip(u.as_chunks_mut::<N>().0.iter_mut().zip(v.as_chunks_mut::<N>().0));
-    for (src, (y, (u, v))) in rgba.as_chunks::<N>().0.iter().zip(out) {
-        [*u, *v] = luma_chroma(src, y, |l| prores_sample(64.0 + 876.0 * l));
-    }
-}
-
 /// BT.709 limited-range 10-bit 4:2:2 (horizontal chroma average) or 4:4:4 from RGBA8.
-fn rgba_to_yuv_10(rgba: &[u8], w: usize, h: usize, full_chroma: bool, y: &mut [u16], cb: &mut [u16], cr: &mut [u16]) {
-    let cw = if full_chroma { w } else { w.div_ceil(2) };
-    debug_assert!(y.len() >= w * h && rgba.len() >= w * h * 4);
-    y.par_chunks_mut(w).zip(cb.par_chunks_mut(cw).zip(cr.par_chunks_mut(cw))).enumerate().for_each(|(row, (yr, (cbr, crr)))| {
-        let src = rgba[row * w * 4..(row + 1) * w * 4].as_chunks::<4>().0;
-        let mut us = vec![0f32; w];
-        let mut vs = vec![0f32; w];
-        let blocks = w / BLOCK * BLOCK;
-        prores_row::<BLOCK>(&src[..blocks], &mut yr[..blocks], &mut us[..blocks], &mut vs[..blocks]);
-        prores_row::<1>(&src[blocks..], &mut yr[blocks..], &mut us[blocks..], &mut vs[blocks..]);
-        if !full_chroma && w.is_multiple_of(2) {
-            let half = |c: &[f32], out: &mut [u16]| {
-                for (o, [a, b]) in out.iter_mut().zip(c.as_chunks::<2>().0) {
-                    *o = prores_sample(512.0 + 896.0 * ((a + b) * 0.5));
+/// Keep chroma differences in a block on the stack, and expand alpha while
+/// the same source row is hot instead of reading the whole frame again.
+fn rgba_to_yuv_10(rgba: &[u8], w: usize, full: bool, y: &mut [u16], cb: &mut [u16], cr: &mut [u16], alpha: Option<&mut [u16]>) {
+    let cw = if full { w } else { w.div_ceil(2) };
+    let n = if full { BLOCK } else { BLOCK / 2 };
+    let rows = rgba.as_chunks::<4>().0.par_chunks_exact(w).zip(y.par_chunks_mut(w)).zip(cb.par_chunks_mut(cw).zip(cr.par_chunks_mut(cw)));
+    let convert = |src: &[[u8; 4]], y: &mut [u16], cb: &mut [u16], cr: &mut [u16]| {
+        for ((px, y), (cb, cr)) in src.chunks(BLOCK).zip(y.chunks_mut(BLOCK)).zip(cb.chunks_mut(n).zip(cr.chunks_mut(n))) {
+            // Repeat the last pixel for an unpaired 4:2:2 sample.
+            let padded;
+            let pixels = match px.first_chunk::<BLOCK>() {
+                Some(block) => block,
+                None => {
+                    padded = std::array::from_fn(|i| px[i.min(px.len() - 1)]);
+                    &padded
                 }
             };
-            half(&us, cbr);
-            half(&vs, crr);
-            return;
+            let mut luma = [0; BLOCK];
+            let [u, v] = luma_chroma(pixels, &mut luma, |l| prores_sample(64.0 + 876.0 * l));
+            y.copy_from_slice(&luma[..px.len()]);
+            for (dst, values) in [(cb, u), (cr, v)] {
+                if full {
+                    for (out, value) in dst.iter_mut().zip(values) {
+                        *out = prores_sample(512.0 + 896.0 * value);
+                    }
+                } else {
+                    for (out, [a, b]) in dst.iter_mut().zip(values.as_chunks::<2>().0) {
+                        *out = prores_sample(512.0 + 896.0 * ((a + b) * 0.5));
+                    }
+                }
+            }
         }
-        for cx in 0..cw {
-            let (u, v) = if full_chroma {
-                (us[cx], vs[cx])
-            } else {
-                let (a, b2) = (cx * 2, (cx * 2 + 1).min(w - 1));
-                ((us[a] + us[b2]) * 0.5, (vs[a] + vs[b2]) * 0.5)
-            };
-            cbr[cx] = prores_sample(512.0 + 896.0 * u);
-            crr[cx] = prores_sample(512.0 + 896.0 * v);
-        }
-    });
+    };
+    if let Some(a) = alpha {
+        rows.zip(a.par_chunks_mut(w)).for_each(|(((src, y), (cb, cr)), a)| {
+            convert(src, y, cb, cr);
+            for (out, p) in a.iter_mut().zip(src) {
+                *out = ((u32::from(p[3]) * 1023 + 127) / 255) as u16;
+            }
+        });
+    } else {
+        rows.for_each(|((src, y), (cb, cr))| convert(src, y, cb, cr));
+    }
 }
 
 enum Audio {
@@ -921,6 +932,22 @@ mod tests {
     }
 
     #[test]
+    fn prores_replaces_every_sample_including_alpha_between_frames() {
+        let make = || ProRes::new(37, 17, ProResProfile::Hq, Channels::Rgba, ColorInfo::Nclc { primaries: 1, transfer: 1, matrix: 1 });
+        let mut encoder = make();
+        encoder.encode(&[255; 37 * 17 * 4], 0).unwrap();
+        let pixels: Vec<u8> = (0..37 * 17).flat_map(|i| [i as u8, 0, (i / 17) as u8, (i * 3) as u8]).collect();
+        let actual = encoder.encode(&pixels, 1).unwrap();
+        let fresh = make().encode(&pixels, 0).unwrap();
+        assert!(actual[0].data == fresh[0].data);
+        let frame =
+            craft_video::prores::decode_frame_with(&actual[0].data, &craft_video::prores::DecodeOptions { bit_depth: Some(10), threads: false }).unwrap();
+        let alpha = frame.alpha.unwrap();
+        assert!(alpha.iter().copied().eq(pixels.chunks_exact(4).map(|p| (f32::from(p[3]) * 1023.0 / 255.0).round() as u16)));
+        assert!(encoder.encode(&pixels[1..], 2).is_err());
+    }
+
+    #[test]
     fn prores_planes_match_the_reference() {
         for (w, h, full) in [(1usize, 1usize, false), (17, 3, false), (64, 9, false), (50, 9, false), (37, 5, true), (512, 64, true)] {
             let mut seed = (w * 31 + h) as u32;
@@ -931,7 +958,7 @@ mod tests {
             let rgba: Vec<u8> = (0..w * h * 4).map(|_| next()).collect();
             let cw = if full { w } else { w.div_ceil(2) };
             let (mut y, mut cb, mut cr) = (vec![0u16; w * h], vec![0u16; cw * h], vec![0u16; cw * h]);
-            rgba_to_yuv_10(&rgba, w, h, full, &mut y, &mut cb, &mut cr);
+            rgba_to_yuv_10(&rgba, w, full, &mut y, &mut cb, &mut cr, None);
             let at = |x: usize, row: usize| {
                 let s = &rgba[(row * w + x) * 4..];
                 let (r, g, b) = (s[0] as f32 / 255.0, s[1] as f32 / 255.0, s[2] as f32 / 255.0);
@@ -1006,7 +1033,7 @@ mod tests {
         assert_eq!(y[1], 16);
         assert_eq!((u.len(), v.len()), (1, 1));
         let (mut y10, mut cb, mut cr) = (vec![0u16; 4], vec![0u16; 4], vec![0u16; 4]);
-        rgba_to_yuv_10(&rgba, 2, 2, true, &mut y10, &mut cb, &mut cr);
+        rgba_to_yuv_10(&rgba, 2, true, &mut y10, &mut cb, &mut cr, None);
         assert_eq!(y10[0], 940);
         assert_eq!(y10[1], 64);
         assert_eq!(cb[0], 512);
