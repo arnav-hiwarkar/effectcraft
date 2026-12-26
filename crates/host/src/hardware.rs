@@ -304,7 +304,10 @@ impl VideoHelperEncoder {
                 return Err(HardwareRefusal::Declined("the video helper did not open in time".into()));
             }
             let description = if let Some(p) = plan {
-                format!("{description}, {}-bit, translated average {} kbps, 5% video size guard, driver controls unverified", r.bit_depth, p.average)
+                let mode = adapter.provider.and_then(|provider| {
+                    opened.bridge.as_ref()?.confirmed_request(provider.name(), profile, r.bit_depth, p.average)
+                }).ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent provider rate receipt".into()))?;
+                format!("{description}, {}-bit, {mode} request {} kbps, 5% video size guard, driver controls unverified", r.bit_depth, p.average)
             } else {
                 description
             };

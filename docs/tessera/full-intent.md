@@ -33,3 +33,10 @@ through drain. Their API does not establish driver-side rate readback, CQP,
 strict CBR, native CRF or ROI. An explicit average translation can reject
 even a visually excellent static clip. Use a measured reference table where
 available. No estimate is evidence of equivalence to software.
+
+The Linux provider returns the profile, depth, adapter, preroll and requested
+rate in its open reply. Require that receipt for translated average jobs,
+including the matching one-second buffer and provider VBR or CBR relation.
+Bind it to this job only. An old helper omitting it can still take ordinary
+bitrate work. Refuse a translation before submission when the declaration
+is incomplete. This cannot independently verify a vendor driver.

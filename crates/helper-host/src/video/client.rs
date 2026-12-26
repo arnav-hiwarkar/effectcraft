@@ -138,7 +138,45 @@ impl Input<'_> {
     }
 }
 
+/// Rate request prepared by the operator's bridge. This is not a driver measurement.
+#[derive(serde::Deserialize)]
+pub struct BridgeReceipt {
+    provider: String,
+    profile: String,
+    bit_depth: u8,
+    probe_frames: u32,
+    requested_rate: BridgeRate,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BridgeRate {
+    mode: String,
+    average_kbps: u32,
+    peak_kbps: u32,
+    buffer_kbits: u32,
+    driver_readback: bool,
+}
+
+impl BridgeReceipt {
+    pub fn confirmed_request(&self, api: &str, profile: &str, depth: u8, average: u32) -> Option<&'static str> {
+        let rate = &self.requested_rate;
+        if !self.provider.eq_ignore_ascii_case(api) || self.profile != profile || self.bit_depth != depth
+            || !(3..=128).contains(&self.probe_frames) || rate.average_kbps != average || average == 0
+            || rate.buffer_kbits != rate.peak_kbps || rate.driver_readback
+        {
+            return None;
+        }
+        match rate.mode.as_str() {
+            "vbr" if rate.peak_kbps == average.checked_mul(2)? => Some("VBR"),
+            "cbr" if rate.peak_kbps == average => Some("CBR"),
+            _ => None,
+        }
+    }
+}
+
 pub struct Opened {
+    pub bridge: Option<BridgeReceipt>,
     pub job: u64,
     /// The `avcC` (H.264) or `hvcC` (HEVC) record for the MP4 sample entry.
     pub codec_config: Vec<u8>,
@@ -204,6 +242,7 @@ pub struct VideoHelper<'a> {
     jobs: Jobs,
     state: HashMap<u64, JobState>,
     vt: Option<vt::Trial>,
+    bridge: Option<BridgeReceipt>,
     devices: Vec<Device>,
     version: String,
     opts: Options,
@@ -274,6 +313,7 @@ impl<'a> VideoHelper<'a> {
             jobs: Jobs::new(first),
             state: HashMap::new(),
             vt: None,
+            bridge: None,
             devices: vec![],
             version: String::new(),
             opts,
@@ -380,6 +420,7 @@ impl<'a> VideoHelper<'a> {
         self.grow(end)?;
         let msg = self.jobs.open(build).map_err(|e| VideoError::Request(e.to_string()))?;
         self.vt = vt;
+        self.bridge = None;
         let job = msg.job;
         NEXT_JOB.fetch_max(self.jobs.next_id(), std::sync::atomic::Ordering::Relaxed);
         self.send(&VideoRequest::EncodeOpen(msg), self.start_wait())?;
@@ -416,7 +457,7 @@ impl<'a> VideoHelper<'a> {
             job,
             JobState { picture, slots, flush, sent: VecDeque::new(), packets: VecDeque::new(), delay: u64::from(delay), held: 0 },
         );
-        Ok(Opened { job, codec_config, delay, reorder, hardware, vt_quality_permille })
+        Ok(Opened { job, codec_config, delay, reorder, hardware, vt_quality_permille, bridge: self.bridge.take() })
     }
 
     /// Send one picture. Waits for a reply when the slot or byte limit is reached.
@@ -646,6 +687,11 @@ impl<'a> VideoHelper<'a> {
                 Verdict::Break(why) => return Err(self.broke(why)),
                 verdict => {
                     self.apply(&verdict)?;
+                    if matches!(&verdict, Verdict::Opened { .. }) && self.vt.is_none() {
+                        // Opening is serialized. Only an accepted, matching job reaches here.
+                        // Legacy v1 opens have no rate extension and may serve plain bitrate jobs.
+                        self.bridge = serde_json::from_str(&receipt).ok();
+                    }
                     if let Some(trial) = &mut self.vt
                         && let Err(why) = trial.observe(&verdict, &receipt)
                     {
@@ -982,6 +1028,23 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bridge_receipt_binds_the_requested_profile_and_rate() {
+        let mut receipt: BridgeReceipt = serde_json::from_value(serde_json::json!({
+            "provider":"vaapi", "profile":"main10", "bit_depth":10, "probe_frames":11,
+            "requested_rate":{"mode":"vbr","average_kbps":4000,"peak_kbps":8000,"buffer_kbits":8000,"driver_readback":false}
+        })).unwrap();
+        assert!(receipt.confirmed_request("VAAPI", "main10", 10, 4000).is_some());
+        assert!(receipt.confirmed_request("QSV", "main10", 10, 4000).is_none());
+        assert!(receipt.confirmed_request("VAAPI", "main", 8, 4000).is_none());
+        assert!(receipt.confirmed_request("VAAPI", "main10", 10, 8000).is_none());
+        receipt.requested_rate.mode = "cbr".into();
+        assert!(receipt.confirmed_request("VAAPI", "main10", 10, 4000).is_none());
+        receipt.requested_rate.peak_kbps = 4000;
+        receipt.requested_rate.buffer_kbits = 4000;
+        assert!(receipt.confirmed_request("VAAPI", "main10", 10, 4000).is_some());
+    }
 
     #[test]
     fn stop_polls_back_off_and_never_sleep_past_the_remaining_budget() {
