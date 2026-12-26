@@ -1297,6 +1297,49 @@ fn a_layer_out_of_sight_is_left_out_unless_its_effects_or_motion_reach_the_frame
     }
 }
 
+#[test]
+fn pointwise_adjustment_keeps_a_tile_and_samples_coverage_in_canvas_coordinates() {
+    use crate::canvas::{Canvas, PointPixels};
+
+    let (mut p, cid, comp) = setup();
+    let mut provider = solid(&mut p, &comp, [0.2, 0.65, 0.4], 13, 9);
+    provider.switches.video = false;
+    provider.props.prop_mut("transform/position").unwrap().value = Value::Vec3([127.25, 34.75, 0.0]);
+    let id = provider.id;
+    let mut grade = solid(&mut p, &comp, [0.0; 3], 200, 100);
+    grade.switches.adjustment = true;
+    grade.switches.motion_blur = true;
+    add_effect_200(&mut p, &mut grade, "ec.channel.invert", &[]);
+    p.comp_mut(cid).unwrap().enable_motion_blur = true;
+    p.comp_mut(cid).unwrap().layers.extend([grade.clone(), provider]);
+    let clip = crate::color::PxRect { x0: 107, y0: 21, x1: 154, y1: 54 };
+    let full = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let partial = Renderer { clip: Some(clip), ..full };
+    let ctx = full.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+    let mut backdrop = crate::Image::new(200, 100);
+    for (i, px) in backdrop.data.iter_mut().enumerate() {
+        *px = [(i % 97) as f32 / 200.0, 0.2, 0.4, 0.7];
+    }
+    let base = backdrop.crop(107, 21, 47, 33);
+    for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
+        grade.track_matte = Some(TrackMatte { layer: id, kind });
+        let coverage = partial.make_adjustment_matte(&ctx, &grade, (200, 100)).unwrap();
+        assert!(coverage.image.data.len() < base.data.len() / 2);
+        let mut expected = backdrop.clone();
+        full.draw_layer(&ctx, &grade, &mut expected, false);
+        let expected = expected.crop(107, 21, 47, 33);
+        assert_ne!(expected, base);
+        let mut tile = Canvas::clipped(200, 100, clip);
+        let (_, PointPixels::Floats(rows)) = tile.point_pixels(Some(clip)) else { panic!("expected float rows") };
+        rows.copy_from_slice(&base.data);
+        partial.draw_layer_reusing(&ctx, &grade, &mut tile, false, &mut None);
+        assert_eq!(tile.point_pixels(Some(clip)).0, Some(clip));
+        let got = tile.finish_part(clip);
+        assert_eq!(got.data.len(), expected.data.len());
+        assert!(got.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{kind:?}");
+    }
+}
+
 /// An inert mask forces an independently placed white adjustment foot.
 /// Compare it with the compact inverse, including rows wholly above/below
 /// the stored pixels and the first unmasked pixel to the right.

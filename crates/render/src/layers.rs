@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use effectcraft_raster::Stored;
 use effectcraft_raster::warp::{Known, Planned, Warp, WarpSource};
 
-use super::canvas::{Canvas, Source};
+use super::canvas::{Canvas, PointPixels, Source};
 use super::frames::adaptive_samples;
 use super::opts::{LayerTiming, Through};
 use super::pointwise::Channels;
@@ -1415,11 +1415,11 @@ impl<'a> Renderer<'a> {
         match canvas.bytes() {
             Some(px) => table.map_bytes(px, |row| {
                 let size = (row.len() as u32, 1);
-                self.adjust_in_bands(ctx, run, (row, size), None);
+                self.adjust_in_bands(ctx, run, (row, size), None, None);
             }),
             None => table.map_floats(&mut canvas.image().data, |row| {
                 let size = (row.len() as u32, 1);
-                self.adjust_in_bands(ctx, run, (row, size), None);
+                self.adjust_in_bands(ctx, run, (row, size), None, None);
             }),
         }
         true
@@ -1637,24 +1637,35 @@ impl<'a> Renderer<'a> {
 
     fn adjust_canvas(&self, ctx: &EvalCtx, run: &[(&Layer, f32)], canvas: &mut Canvas, matte: Option<&Coverage>) {
         let size = (canvas.width, canvas.height);
-        match canvas.bytes() {
-            Some(px) => self.adjust_in_bands(ctx, run, (px, size), matte),
-            None => self.adjust_in_bands(ctx, run, (&mut canvas.image().data, size), matte),
+        match canvas.point_pixels(self.clip) {
+            (window, PointPixels::Bytes(px)) => self.adjust_in_bands(ctx, run, (px, size), window, matte),
+            (window, PointPixels::Floats(px)) => self.adjust_in_bands(ctx, run, (px, size), window, matte),
         }
     }
 
     /// Pointwise adjustments over the drawn part of the canvas. A matte
     /// belongs to a single adjustment and always ends a full-coverage run.
-    fn adjust_in_bands<P: Stored>(&self, ctx: &EvalCtx, run: &[(&Layer, f32)], (canvas, (width, height)): (&mut [P], (u32, u32)), matte: Option<&Coverage>) {
-        let r = self.clip.unwrap_or(color::PxRect { x0: 0, y0: 0, x1: width, y1: height }).clamp_to(width, height);
+    fn adjust_in_bands<P: Stored>(
+        &self,
+        ctx: &EvalCtx,
+        run: &[(&Layer, f32)],
+        (canvas, (width, height)): (&mut [P], (u32, u32)),
+        window: Option<color::PxRect>,
+        matte: Option<&Coverage>,
+    ) {
+        let backing = window.unwrap_or(color::PxRect { x0: 0, y0: 0, x1: width, y1: height });
+        let r = self.clip.map_or(backing, |clip| clip.intersect(backing));
         // Where nothing is covered the canvas stays as it is.
         let r = matte.map_or(r, |m| m.rect().intersect(r));
         if r.x0 >= r.x1 || r.y0 >= r.y1 {
             return;
         }
-        let [x0, y0, x1, y1] = [r.x0, r.y0, r.x1, r.y1].map(|v| v as usize);
-        let stride = width as usize;
-        let band = (64 * 1024 / stride).max(1);
+        // Slice in backing coordinates. Keep the same logical band height
+        // and look up coverage in canvas coordinates even for a narrow tile.
+        let [x0, x1] = [r.x0, r.x1].map(|x| (x - backing.x0) as usize);
+        let [y0, y1] = [r.y0, r.y1].map(|y| (y - backing.y0) as usize);
+        let stride = (backing.x1 - backing.x0) as usize;
+        let band = (64 * 1024 / width as usize).max(1);
         // The effect result is independent of coverage even when the final
         // blend varies at every pixel. Compile up to, but excluding, that blend.
         let grade = match run {
@@ -1669,7 +1680,7 @@ impl<'a> Renderer<'a> {
         // The pointwise allowlist excludes effects that read mask paths.
         let anywhere = matte.is_none();
         canvas[y0 * stride..y1 * stride].par_chunks_mut(band * stride).enumerate().for_each(|(b, rows)| {
-            let top = y0 + b * band;
+            let top = r.y0 as usize + b * band;
             if anywhere && let Some(mut colours) = Colours::of(rows, stride, x0..x1) {
                 let n = colours.each.len();
                 for &(layer, opacity) in run {
@@ -1678,7 +1689,7 @@ impl<'a> Renderer<'a> {
                 colours.spread(rows, stride, x0..x1);
                 return;
             }
-            let matte = matte.map(|m| (m, top));
+            let matte = matte.map(|m| (m, r.x0 as usize, top));
             for &(layer, opacity) in run {
                 self.adjust_band(ctx, layer, rows, Band { stride, cols: x0..x1, matte, grade: grade.as_ref() }, opacity);
             }
@@ -1724,7 +1735,8 @@ impl<'a> Renderer<'a> {
             let mix = |p: &mut [f32; 4], a: &[f32; 4], coverage: f32| {
                 *p = mix_adjustment(*p, *a, layer.blend_mode, opacity, coverage);
             };
-            mix_covered_row(&mut row, adjusted, matte.map(|(m, top)| (m, top + j)), cols.start, mix);
+            let x = matte.map_or(0, |(_, x, _)| x);
+            mix_covered_row(&mut row, adjusted, matte.map(|(m, _, top)| (m, top + j)), x, mix);
             P::write(stored, &row, self.pipe.levels);
         }
     }
@@ -1906,8 +1918,8 @@ struct Band<'a> {
     cols: std::ops::Range<usize>,
     /// Optional channel table up to the layer blend.
     grade: Option<&'a Channels>,
-    /// Coverage and the first canvas row of this band.
-    matte: Option<(&'a Coverage, usize)>,
+    /// Coverage and the canvas origin of the selected columns in this band.
+    matte: Option<(&'a Coverage, usize, usize)>,
 }
 
 /// The colours of some rows. Where a pixel is made of that pixel alone, equal ones become equal
