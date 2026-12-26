@@ -21,6 +21,7 @@ struct Received {
 struct Probe {
     received: Mutex<Received>,
     refuse_at_group: bool,
+    refuse_finish: bool,
 }
 
 impl FragmentStream for Probe {
@@ -36,6 +37,13 @@ impl FragmentStream for Probe {
         let mut got = self.received.lock().unwrap();
         let len = got.data.len();
         got.boundaries.push((samples, len));
+        Ok(())
+    }
+
+    fn finish(&self) -> io::Result<()> {
+        if self.refuse_finish {
+            return Err(io::Error::other("receiver declined completion"));
+        }
         Ok(())
     }
 }
@@ -107,6 +115,11 @@ fn fast_start_prefix_and_final_samples_match_progressive_video() {
         om.audio = AudioOutput::Off;
         if name == "hevc" {
             om.codec.profile = effectcraft_export::render_queue::CodecProfile::Main10;
+        } else if name == "h264" {
+            om.resize.enabled = true;
+            om.resize.lock_aspect = false;
+            om.resize.width = 63;
+            om.resize.height = 47;
         }
         render(dir, (&p, id), &om, None, None).unwrap();
         let progressive = fs::read(&path).unwrap();
@@ -186,6 +199,32 @@ fn disconnect_reuses_whole_groups_and_delivers_only_a_verified_suffix() {
     prior.data.extend_from_slice(&suffix.data);
     assert!(prior.data == fs::read(&path).unwrap());
     render(dir, (&p, id), &om, None, Some(Default::default())).unwrap();
+    assert!(prior.data == fs::read(path).unwrap());
+}
+
+#[test]
+fn late_refusal_keeps_the_name_private_and_retry_needs_no_more_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (p, id) = project(dir);
+    let (_, mut om) = modules().into_iter().find(|(name, _)| *name == "av1").unwrap();
+    om.audio = AudioOutput::Off;
+    let first = Probe { refuse_finish: true, ..Default::default() };
+    let mode = FragmentedMp4 { stream: Some(&first) };
+    let error = render(dir, (&p, id), &om, None, Some(mode)).unwrap_err();
+    assert!(error.to_string().contains("declined completion"));
+    let path = dir.join("video.mp4");
+    assert!(!path.exists());
+
+    let prior = first.received.into_inner().unwrap();
+    let (samples, length) = *prior.boundaries.last().unwrap();
+    assert_eq!((samples, length), (FRAMES, prior.data.len()));
+    let next = Probe::default();
+    let retry = ResumingStream::new(prior.data.as_slice(), length as u64, samples, &next);
+    let mode = FragmentedMp4 { stream: Some(&retry) };
+    render(dir, (&p, id), &om, None, Some(mode)).unwrap();
+    let received = next.received.into_inner().unwrap();
+    assert!(received.data.is_empty() && received.boundaries.is_empty());
     assert!(prior.data == fs::read(path).unwrap());
 }
 
