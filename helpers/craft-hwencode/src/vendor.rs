@@ -208,7 +208,10 @@ fn nvenc(a: &mut ActualSettings, p: &Plan) {
         }
         ConstantQuality { level } | QualityCapped { level, .. } => {
             a.mode("VBR+CQ");
-            a.set("cq", quantizer(level, if p.codec == Codec::Av1 { 63.0 } else { 51.0 }));
+            // CQ zero asks the encoder to choose automatically. Keep
+            // the entire quality range explicit, even at the top end.
+            let max_cq = if p.codec == Codec::Av1 { 63.0 } else { 51.0 };
+            a.set("cq", quantizer(level, max_cq).max(1.0));
             if let QualityCapped { peak_kbps, .. } = p.rate_control {
                 a.set("maxBitRate", bps(peak_kbps));
             }
@@ -217,12 +220,15 @@ fn nvenc(a: &mut ActualSettings, p: &Plan) {
     let (preset, lookahead, aq, multipass) = match p.quality {
         Draft => ("P4", 0, false, "off"),
         Balanced => ("P6", 16, false, "qres"),
-        Quality | Archive => ("P7", 32, true, "fullres"),
+        Quality | Archive => ("P7", 31, true, "fullres"),
     };
     a.set("preset", preset);
-    a.set("rc-lookahead", lookahead);
+    // SDK 13.1 bounds lookahead by 31 minus the B-picture count.
+    // Pin an I/P structure rather than inheriting B pictures from a preset.
+    a.set("frameIntervalP", 1);
+    a.set("rc-lookahead", lookahead.min(p.keyint.saturating_sub(1)));
     a.set("spatialAQ", aq);
-    a.set("temporalAQ", aq);
+    a.set("temporalAQ", false);
     a.set("multipass", multipass);
 }
 

@@ -38,10 +38,9 @@ fn select<'a>(points: &'a [Point], r: &HardwareRequest) -> Result<&'a Point, Har
         HardwareCodec::Hevc => Codec::Hevc,
         HardwareCodec::Av1 => return Err(HardwareRefusal::Declined("VT rate v1 has no AV1".into())),
     };
-    let mut candidates = points.iter().filter(|p| {
+    let same_intent = points.iter().filter(|p| {
         p.project_quality == r.quality
             && p.bit_depth == r.bit_depth
-            && p.frames.is_none_or(|n| n == r.frames)
             && p.codec == codec
             && p.width == r.width
             && p.height == r.height
@@ -49,13 +48,17 @@ fn select<'a>(points: &'a [Point], r: &HardwareRequest) -> Result<&'a Point, Har
             && p.keyint == r.keyint
             && p.fallback_kbps == r.bitrate_kbps
     });
+    // An unguarded trial cannot stand in for a guarded calibration of
+    // the same intent when a trim changes the duration.
+    let guarded = same_intent.clone().any(|p| p.frames.is_some());
+    let mut candidates = same_intent.filter(|p| p.frames.is_none_or(|n| n == r.frames));
     let Some(point) = candidates.next() else {
         return Err(HardwareRefusal::Declined(format!(
             "no VT rate v1 calibration for {codec:?} {}x{} at {}/{}, key interval {}, {} kbps",
             r.width, r.height, r.rate[0], r.rate[1], r.keyint, r.bitrate_kbps
         )));
     };
-    if candidates.next().is_some() {
+    if (guarded && point.frames.is_none()) || candidates.next().is_some() {
         return Err(HardwareRefusal::Declined("ambiguous VT rate v1 calibration".into()));
     }
     Ok(point)
@@ -96,6 +99,11 @@ impl VideoHelperEncoder {
         let description = if point.offline() {
             format!(
                 "VideoToolbox (offline rate trial, project quality {:?}, fallback {} kbps, helper confirmed RealTime=false, PrioritizeEncodingSpeedOverQuality=false, prepared {plan})",
+                r.quality, r.bitrate_kbps
+            )
+        } else if let Some(q) = opened.vt_quality_permille {
+            format!(
+                "VideoToolbox (helper confirmed quality {q}/1000 and inactive average, project quality {:?}, fallback {} kbps, prepared {plan})",
                 r.quality, r.bitrate_kbps
             )
         } else {
@@ -165,6 +173,27 @@ mod tests {
         ] {
             assert!(select(points, &changed).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_trim_cannot_fall_through_to_an_unguarded_row_for_the_same_intent() -> Result<(), String> {
+        let mut row = calibration();
+        row["frames"] = json!(60);
+        row["match_video_bytes"] = json!(3_003_000);
+        let mixed = adapter(json!([calibration(), row]))?;
+        let points = mixed.vt_points.as_deref().ok_or("no points")?;
+        let trimmed = HardwareRequest { frames: 59, ..request() };
+        assert!(select(points, &trimmed).is_err());
+        assert!(select(points, &request()).is_err());
+
+        let mut shorter = row.clone();
+        shorter["frames"] = json!(59);
+        shorter["match_video_bytes"] = json!(2_900_000);
+        let guarded = adapter(json!([row, shorter]))?;
+        let points = guarded.vt_points.as_deref().ok_or("no points")?;
+        assert_eq!(select(points, &trimmed).map_err(|e| format!("{e:?}"))?.frames, Some(trimmed.frames));
+        assert_eq!(select(points, &request()).map_err(|e| format!("{e:?}"))?.frames, Some(request().frames));
         Ok(())
     }
 
