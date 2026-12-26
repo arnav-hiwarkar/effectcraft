@@ -227,8 +227,17 @@ pub trait HardwareVideo: Send + Sync {
 
 /// An encode job. Dropping it before [`HardwareJob::finish`] ends it at once.
 pub trait HardwareJob: Send {
+    /// Start the session with one picture while rendering the next batch.
+    /// Honoured only when a separate render budget was admitted.
+    fn prefers_early_submit(&self) -> bool {
+        false
+    }
     /// For the render log, e.g. "VA-API (Intel Iris Xe Graphics), helper 0.1.0".
     fn description(&self) -> String;
+    /// Optional provider-reported waits for the completed stream.
+    fn backpressure(&self) -> Option<&str> {
+        None
+    }
     /// Whether the encoder itself says that this job runs on video hardware.
     fn on_hardware(&self) -> bool;
     /// An external bridge can force an encoder API and check packets while
@@ -410,6 +419,7 @@ pub(crate) struct InputTraffic {
     depth: u8,
     direct: bool,
     output: OnceLock<String>,
+    backpressure: OnceLock<String>,
     render: BitDepth,
 }
 
@@ -458,7 +468,7 @@ pub(crate) struct Receipt {
 impl Receipt {
     pub fn summary(&self) -> String {
         let mut text = format!("{}, {}", self.description, self.traffic.summary());
-        if let Some(observed) = self.traffic.output.get() {
+        for observed in [self.traffic.output.get(), self.traffic.backpressure.get()].into_iter().flatten() {
             text.push_str(", ");
             text.push_str(observed);
         }
@@ -592,6 +602,10 @@ impl<'a> Hardware<'a> {
 }
 
 impl Hardware<'_> {
+    pub(crate) fn prefers_early_submit(&self) -> bool {
+        self.job.prefers_early_submit()
+    }
+
     pub(crate) fn receipt(&self) -> Receipt {
         let what = if self.job.on_hardware() {
             "hardware encoder"
@@ -620,6 +634,9 @@ impl Hardware<'_> {
             }
             if last {
                 self.samples.complete()?;
+                if let Some(waits) = self.job.backpressure() {
+                    let _ = self.traffic.backpressure.set(waits.to_owned());
+                }
                 if let Some(mut observed) = self.readback.summary(self.samples.submitted, self.rate) {
                     if let Some(reused) = self.job.reused_idrs() {
                         if self.cqp.is_none() || self.samples.keyint != 1 || u64::from(reused) >= self.samples.submitted {
