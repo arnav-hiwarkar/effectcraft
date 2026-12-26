@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use effectcraft_engine::project::render_queue::OutputFormat;
 #[cfg(not(target_arch = "wasm32"))]
-use effectcraft_engine::render_queue::{PlannedOutput, Publication};
+use effectcraft_engine::render_queue::{PlannedOutput, Publication, superres_ladder};
 use effectcraft_engine::{ExportJob, ExportResult, Exporter, Importer, Session};
 #[cfg(target_os = "linux")]
 pub use effectcraft_export::{credits, peak};
@@ -67,11 +67,6 @@ impl Importer for MediaImporter {
 #[derive(Default)]
 pub struct FileExporter {
     pub sink: Option<Arc<effectcraft_export::Sink>>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn superres_ladder() -> bool {
-    std::env::var("EFFECTCRAFT_AV1_LADDER").is_ok_and(|v| v == "1") && std::env::var("EFFECTCRAFT_AV1_LADDER_SUPERRES").is_ok_and(|v| v == "1")
 }
 
 impl Exporter for FileExporter {
