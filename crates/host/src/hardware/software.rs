@@ -61,7 +61,7 @@ fn pin(text: &str) -> Result<[u8; 32], String> {
 }
 
 impl Software {
-    /// The experimental grain recipe and shared SVT presets require a pin.
+    /// The experimental grain recipes and shared SVT presets require a pin.
     pub fn parse(api: &str, program: &str) -> Option<Result<Self, String>> {
         let (name, digest) = api.split_once('@').map_or((api, None), |(name, digest)| (name, Some(digest)));
         let name = name.to_ascii_lowercase();
@@ -73,6 +73,9 @@ impl Software {
         if (shared.is_some() || name == "svt-av1-grain8") && digest.is_none() {
             return Some(Err("the experimental SVT helper requires @sha256:HEX".into()));
         }
+        if name == "aom-av1-luma-grain" && digest.is_none() {
+            return Some(Err("the experimental luma grain helper requires @sha256:HEX".into()));
+        }
         let holds = name == "kvazaar-holds";
         if (name == "kvazaar-intra" || holds) && digest.is_none() {
             return Some(Err("the experimental all-intra HEVC helper requires @sha256:HEX".into()));
@@ -83,6 +86,7 @@ impl Software {
             "svt-av1" => Provider::SvtAv1P10,
             "svt-av1-grain8" => Provider::SvtAv1P10Grain8,
             "aom-av1" => Provider::AomAv1Realtime8,
+            "aom-av1-luma-grain" => Provider::AomAv1LumaGrain,
             "aom-av1-rt10" | "aom-av1-rt10-loop" => Provider::AomAv1Realtime10,
             "aom-av1-good6" => Provider::AomAv1Good6,
             "kvazaar" => Provider::KvazaarHevcFast,
@@ -110,6 +114,7 @@ impl Software {
             Provider::SvtAv1P10 => "SVT-AV1",
             Provider::SvtAv1P10Grain8 => "SVT-AV1 P10 (experimental denoise + film grain 8 requested, changes pixels)",
             Provider::AomAv1Realtime8 => "libaom (realtime 8 requested)",
+            Provider::AomAv1LumaGrain => "libaom (realtime 8, experimental added luma grain requested, changes pixels)",
             Provider::AomAv1Realtime10 => "libaom (realtime 10 requested)",
             Provider::AomAv1Good6 => "libaom (good 6 requested)",
             Provider::KvazaarHevcFast => "Kvazaar",
@@ -255,6 +260,7 @@ fn trial_request(whole: Request) -> Request {
     if matches!(
         whole.provider,
         Provider::AomAv1Realtime8
+            | Provider::AomAv1LumaGrain
             | Provider::AomAv1Realtime10
             | Provider::AomAv1Good6
             | Provider::KvazaarHevcFast
@@ -390,7 +396,7 @@ impl Samples {
             return r.hevc_configuration(vps, sps, pps);
         }
         let key = first.strip_prefix(&[0x12, 0]).unwrap_or(first);
-        if self.provider == Provider::SvtAv1P10Grain8 { r.av1_grain_configuration(key) } else { r.av1_configuration(key) }
+        if self.provider.requests_film_grain() { r.av1_grain_configuration(key) } else { r.av1_configuration(key) }
     }
 }
 
@@ -616,7 +622,7 @@ impl HardwareJob for Job<'_> {
         self.fixed_luma_qp().map(|_| self.stream.reused())
     }
     fn av1_film_grain(&self) -> bool {
-        self.samples.provider == Provider::SvtAv1P10Grain8
+        self.samples.provider.requests_film_grain()
     }
     fn codec_config(&self) -> &[u8] {
         &self.config
@@ -710,28 +716,31 @@ mod tests {
 
     #[test]
     fn film_grain_requires_explicit_pinned_av1_and_rejects_a_plain_trial() {
-        let parse = |name| Software::parse(name, "/opt/SvtAv1EncApp").unwrap();
-        assert!(parse("svt-av1-grain8").is_err());
-        let pinned = format!("svt-av1-grain8@sha256:{}", "ab".repeat(32));
-        let grain = parse(&pinned).unwrap();
         let av1 = request(HardwareCodec::Av1);
-        for bad in [
-            HardwareRequest { bit_depth: 10, ..av1 },
-            HardwareRequest { height: 81, ..av1 },
-            HardwareRequest { quality: Some(80), ..av1 },
-            HardwareRequest { transfer: 16, ..av1 },
-            HardwareRequest { codec: HardwareCodec::Hevc, ..av1 },
-        ] {
-            assert!(grain.request(&bad).is_err());
-        }
         let mut cfg = craft_video::av1::EncoderConfig::new(av1.width, av1.height, 30, 1);
         (cfg.color_primaries, cfg.transfer_characteristics, cfg.matrix_coefficients) = (1, 1, 1);
         let mut enc = craft_video::av1::Encoder::new(cfg).unwrap();
         let frame = craft_video::av1::Frame { y: &[96; 128 * 80], u: &[128; 64 * 40], v: &[128; 64 * 40], y_stride: 128, uv_stride: 64 };
         let key = enc.encode(&frame).unwrap().data;
-        let plain = parse("svt-av1").unwrap();
-        assert!(Samples::new(plain.request(&av1).unwrap().provider).configuration(&key, &av1).is_ok());
-        assert!(Samples::new(grain.request(&av1).unwrap().provider).configuration(&key, &av1).is_err());
+        for (plain, grain, path) in [("svt-av1", "svt-av1-grain8", "/opt/SvtAv1EncApp"), ("aom-av1", "aom-av1-luma-grain", "/opt/aomenc")] {
+            assert!(Software::parse(grain, path).unwrap().is_err());
+            let pin = "ab".repeat(32);
+            let parse = |api: &str| Software::parse(&format!("{api}@sha256:{pin}"), path).unwrap().unwrap();
+            let grain = parse(grain);
+            for bad in [
+                HardwareRequest { bit_depth: 10, ..av1 },
+                HardwareRequest { height: 81, ..av1 },
+                HardwareRequest { quality: Some(80), ..av1 },
+                HardwareRequest { transfer: 16, ..av1 },
+                HardwareRequest { codec: HardwareCodec::Hevc, ..av1 },
+            ] {
+                assert!(grain.request(&bad).is_err());
+            }
+            for encoder in [Software::parse(plain, path).unwrap().unwrap(), parse(plain)] {
+                assert!(Samples::new(encoder.request(&av1).unwrap().provider).configuration(&key, &av1).is_ok());
+            }
+            assert!(Samples::new(grain.request(&av1).unwrap().provider).configuration(&key, &av1).is_err());
+        }
     }
 
     #[test]

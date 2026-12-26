@@ -56,7 +56,7 @@ fn score() -> std::io::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use std::io::{self, Write};
+    use std::io::{self, Read, Write};
     use std::path::Path;
     use std::process::Command;
     use std::sync::atomic::AtomicBool;
@@ -67,16 +67,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(score()?);
     }
     let [_, path, pin, recipe, scene, rate]: [String; 6] =
-        std::env::args().collect::<Vec<_>>().try_into().map_err(|_| "expected PATH SHA256 plain|grain clean|noise KBPS or score")?;
+        std::env::args().collect::<Vec<_>>().try_into().map_err(|_| "expected PATH SHA256 plain|grain|aom|synth clean|noise|i420 KBPS or score")?;
     let provider = match recipe.as_str() {
         "plain" => Provider::SvtAv1P10,
         "grain" => Provider::SvtAv1P10Grain8,
-        _ => return Err("expected plain or grain".into()),
+        "aom" => Provider::AomAv1Realtime8,
+        "synth" => Provider::AomAv1LumaGrain,
+        _ => return Err("expected plain, grain, aom or synth".into()),
     };
-    let noisy = match scene.as_str() {
-        "clean" => false,
-        "noise" => true,
-        _ => return Err("expected clean or noise".into()),
+    let raw = match scene.as_str() {
+        "clean" | "noise" => None,
+        "i420" => {
+            let mut bytes = vec![0; 640 * 360 * 3 / 2 * 18];
+            let mut input = io::stdin().lock();
+            input.read_exact(&mut bytes)?;
+            if input.read(&mut [0])? != 0 {
+                return Err("extra I420 input".into());
+            }
+            Some(bytes)
+        }
+        _ => return Err("expected clean, noise or i420".into()),
     };
     let parse = |hex: &str| -> io::Result<[u8; 32]> {
         if !hex.is_ascii() || hex.len() != 64 {
@@ -93,6 +103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut output = io::stdout().lock();
     let mut seed = 1u32;
     let mut last_key = 0;
+    let mut offset = 0;
     let receipt = encode(
         request,
         install,
@@ -105,15 +116,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         &AtomicBool::new(false),
         |index| {
-            let y = chart(&mut seed, index, noisy);
+            if let Some(raw) = &raw {
+                let pixels = 640 * 360;
+                let frame = &raw[index as usize * (pixels * 3 / 2)..];
+                let (y, uv) = frame.split_at(pixels);
+                let (u, v) = uv[..pixels / 2].split_at(pixels / 4);
+                return Ok(I420 { pts: u64::from(index), y: y.to_vec(), u: u.to_vec(), v: v.to_vec() });
+            }
+            let y = chart(&mut seed, index, scene == "noise");
             Ok(I420 { pts: u64::from(index), y, u: vec![128; 320 * 180], v: vec![128; 320 * 180] })
         },
         |packet| {
             if packet.picture == effectcraft_software::Picture::Av1ShownKey {
                 last_key = packet.index;
+                if provider == Provider::AomAv1LumaGrain {
+                    eprintln!("key {last_key} {offset}");
+                }
             } else if packet.index - last_key >= request.keyint {
                 return Err(io::Error::other("missed the requested key interval"));
             }
+            offset += packet.bytes.len();
             output.write_all(&packet.bytes)
         },
     )?;
