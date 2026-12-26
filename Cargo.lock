@@ -3215,6 +3215,7 @@ dependencies = [
  "effectcraft-psd",
  "effectcraft-raster",
  "effectcraft-script",
+ "effectcraft-software",
  "effectcraft-svg",
  "exr",
  "gif",
@@ -3222,6 +3223,7 @@ dependencies = [
  "log",
  "rayon",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
 ]
 
@@ -3476,6 +3478,10 @@ dependencies = [
  "rayon",
  "sha2 0.10.9",
 ]
+
+[[package]]
+name = "effectcraft-software"
+version = "0.1.0"
 
 [[package]]
 name = "effectcraft-svg"

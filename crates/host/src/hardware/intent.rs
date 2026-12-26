@@ -60,6 +60,7 @@ impl Plan {
             (HardwareCodec::H264, _) => ("h264", "high"),
             (HardwareCodec::Hevc, 10) => ("hevc", "main10"),
             (HardwareCodec::Hevc, _) => ("hevc", "main"),
+            (HardwareCodec::Av1, _) => return Err(HardwareRefusal::Declined("VideoToolbox rate intent has no AV1".into())),
         };
         let mut value = serde_json::json!({
             "codec":codec, "profile":profile, "bit_depth":r.bit_depth, "width":r.width, "height":r.height,
