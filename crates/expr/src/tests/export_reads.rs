@@ -101,3 +101,86 @@ fn a_late_miss_cannot_reset_the_logical_pass_limit() {
     let error = planned.eval(&ctx, owner, prop, &prop.value_at(ctx.time)).unwrap_err();
     assert!(error.contains("too many property reads"), "{error}");
 }
+
+#[test]
+fn shutter_samples_of_a_solid_skip_restarts_but_charge_each_distinct_query() {
+    let mut f = fx();
+    f.set_expr(
+        f.a,
+        ROT,
+        "var b = thisComp.layer('B'), sum = 0;
+         for (var i = 0; i < 12; i++) {
+             var c = b.sampleImage([i - 3.25, 20], [2, 1], true, time - i * 0.001);
+             sum += c[2] * c[3];
+         }
+         sum",
+    );
+    let p = Arc::new(f.p);
+    let planned = Expressions.for_export(&p, f.cid).unwrap();
+    let read = |host: &dyn ExprHost| crate::sample::apart(|| run(host, &p, f.cid, f.a, ROT, 0.5));
+    let (expected, restarts, budget) = read(&Expressions);
+    let (actual, entries, charged) = read(planned.as_ref());
+    assert!(expected.as_f64() > 0.0);
+    assert_eq!(actual, expected);
+    assert_eq!(entries, 1);
+    assert!(entries < restarts);
+    assert_eq!(charged, budget);
+}
+
+#[test]
+fn a_masked_solid_can_only_skip_the_pre_effect_render() {
+    let mut f = fx();
+    f.set_expr(f.b, ROT, "thisComp.layer('A').sampleImage([2, 2], [0.5, 0.5], false)[3]");
+    f.set_expr(f.title, ROT, "thisComp.layer('A').sampleImage([2, 2], [0.5, 0.5], true)[3]");
+    let p = Arc::new(f.p);
+    let planned = Expressions.for_export(&p, f.cid).unwrap();
+    let compare = |owner| {
+        let read = |host: &dyn ExprHost| crate::sample::apart(|| run(host, &p, f.cid, owner, ROT, 0.5));
+        let baseline = read(&Expressions);
+        let actual = read(planned.as_ref());
+        assert_eq!(actual.0, baseline.0);
+        assert_eq!(actual.2, baseline.2);
+        actual
+    };
+    let pre = compare(f.b);
+    let post = compare(f.title);
+    assert!(pre.0.as_f64() > post.0.as_f64());
+    assert_eq!(pre.1, 1);
+    assert!(post.1 > pre.1);
+}
+
+#[test]
+fn solid_coverage_matches_rendered_pixel_bits_at_edges_and_the_work_cap() {
+    use super::{ItemKind, LayerSource, NoFootage, RenderOpts, Renderer};
+    use crate::sample::{apart, sample_image, uniform};
+
+    let mut f = fx();
+    let LayerSource::Solid { item } = f.p.comp(f.cid).unwrap().layer(f.b).unwrap().source else { panic!() };
+    let ItemKind::Solid(solid) = &mut f.p.item_mut(item).unwrap().kind else { panic!() };
+    solid.color = [0.123, 0.655, 0.876];
+    solid.width = 41;
+    solid.height = 37;
+
+    let ctx = EvalCtx::new(&f.p, f.cid, f.p.comp(f.cid).unwrap(), secs(0.25));
+    let layer = ctx.comp.layer(f.b).unwrap();
+    let renderer = Renderer::new(&f.p, &NoFootage, RenderOpts { motion_blur: false, ..Default::default() });
+    let grid = renderer.solid_grid(layer).unwrap();
+    apart(|| {
+        for post in [false, true] {
+            for (point, radius) in [
+                ([0.0, 0.0], [0.5, 0.5]),
+                ([40.875, 36.75], [0.1, 0.2]),
+                ([41.0, 37.0], [-2.5, -3.0]),
+                ([22.125, 19.75], [23.5, 20.25]),
+                ([-0.75, 4.0], [0.4, 0.0]),
+                ([1e300, -1e300], [1.0, 1.0]),
+                ([-2030.0, 4.5], [2070.0, 1.0]),
+                ([2.5, 2060.0], [0.0, 2090.0]),
+            ] {
+                let reference = sample_image(ctx, f.cid, layer, point, radius, post, 0.25).unwrap();
+                let direct = uniform(&grid, layer, point, radius, post).unwrap();
+                assert_eq!(direct.map(f32::to_bits), reference.map(f32::to_bits), "{point:?} {radius:?} post={post}");
+            }
+        }
+    });
+}

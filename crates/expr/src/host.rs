@@ -176,7 +176,7 @@ pub enum Resp {
 }
 
 impl Resp {
-    fn nums(v: impl IntoIterator<Item = f64>) -> Resp {
+    pub(crate) fn nums(v: impl IntoIterator<Item = f64>) -> Resp {
         Resp::List(v.into_iter().map(Resp::Num).collect())
     }
 }

@@ -41,6 +41,16 @@ pub struct FootagePicture {
     pub effect_offset: [f64; 2],
 }
 
+/// A solid's layer-space source before masks and effects. The buffer has
+/// zero offset and may be downscaled to respect the solid pixel budget.
+#[derive(Clone, Copy)]
+pub struct SolidGrid {
+    pub scale: f64,
+    pub width: u32,
+    pub height: u32,
+    pub pixel: [f32; 4],
+}
+
 /// How a decoded footage frame becomes a layer buffer ([`Renderer::footage_buf`]).
 enum FootageLayout {
     /// Its own pixels, at this buffer scale.
@@ -1533,25 +1543,32 @@ impl<'a> Renderer<'a> {
         self.source_with(ctx, layer, false)
     }
 
+    /// Resolve the same grid and working-space colour for full renders
+    /// and for expression queries that can avoid materializing the plane.
+    pub fn solid_grid(&self, layer: &Layer) -> Option<SolidGrid> {
+        let LayerSource::Solid { item } = layer.source else { return None };
+        let ItemKind::Solid(sol) = &self.project.item(item)?.kind else { return None };
+        let (scale, width, height) = solid_size(sol.width, sol.height, self.opts.scale);
+        let pixel = if layer.switches.adjustment {
+            [1.0; 4]
+        } else {
+            let mut c = sol.color;
+            if let Some(conv) = self.pipe.authored_in() {
+                c = conv.apply(c);
+            }
+            self.pipe.quantize_px([c[0], c[1], c[2], 1.0])
+        };
+        Some(SolidGrid { scale, width, height, pixel })
+    }
+
     /// [`Renderer::source`]; with `quantized`, footage that [`Renderer::prequantized_footage`]
     /// counts comes quantised to the project depth.
     fn source_with(&self, ctx: &EvalCtx, layer: &Layer, quantized: bool) -> Option<Buf> {
         let s = self.opts.scale;
         match &layer.source {
-            LayerSource::Solid { item } => {
-                let ItemKind::Solid(sol) = &self.project.item(*item)?.kind else { return None };
-                // One colour: a solid larger than MAX_SOLID_PIXELS is made at a lower scale (the
-                // buffer carries it) instead of allocating gigabytes for a uniform plane.
-                let (s, w, h) = solid_size(sol.width, sol.height, s);
-                if layer.switches.adjustment {
-                    return Some(Buf { img: Image::filled(w, h, [1.0; 4]), offset: [0.0; 2], scale: s });
-                }
-                let mut c = sol.color;
-                if let Some(conv) = self.pipe.authored_in() {
-                    c = conv.apply(c);
-                }
-                let px = self.pipe.quantize_px([c[0], c[1], c[2], 1.0]);
-                Some(Buf { img: Image::filled(w, h, px), offset: [0.0; 2], scale: s })
+            LayerSource::Solid { .. } => {
+                let SolidGrid { scale, width, height, pixel } = self.solid_grid(layer)?;
+                Some(Buf { img: Image::filled(width, height, pixel), offset: [0.0; 2], scale })
             }
             LayerSource::Comp { item } => self.kept_for_job(self.nested_source_key(ctx, layer), |r| r.nested_source(ctx, layer, *item)),
             LayerSource::Footage { item } => {

@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use effectcraft_keyframe::Value;
-use effectcraft_project::{AutoOrient, ItemId, Layer, LayerId, Project, Property, Uid};
-use effectcraft_render::{EvalCtx, ExprHost};
+use effectcraft_project::{AutoOrient, ItemId, Layer, LayerId, LayerSource, Project, Property, Uid};
+use effectcraft_render::{EvalCtx, ExprHost, NoFootage, RenderOpts, Renderer, SolidGrid};
 use effectcraft_time::Tick;
 
 use crate::host::{Req, Resolver, Resp, property_value, transform};
@@ -18,7 +18,12 @@ pub(crate) struct Graph {
     root: ItemId,
     indices: HashMap<LayerId, usize>,
     direct_transform: Vec<bool>,
+    // Allocate slots only on the first solid query, then resolve each
+    // requested source once across shutter samples and rendering workers.
+    grids: OnceLock<Vec<GridSlot>>,
 }
+
+type GridSlot = OnceLock<Option<SolidGrid>>;
 
 struct Planned {
     project: Arc<Project>,
@@ -71,7 +76,7 @@ fn compile(project: &Arc<Project>, root: ItemId) -> Option<Arc<Graph>> {
             false
         })
         .collect();
-    Some(Arc::new(Graph { project: Arc::clone(project), root, indices, direct_transform }))
+    Some(Arc::new(Graph { project: Arc::clone(project), root, indices, direct_transform, grids: OnceLock::new() }))
 }
 
 impl Graph {
@@ -91,7 +96,7 @@ impl Graph {
 
     pub(super) fn answer(&self, req: &Req) -> Option<Resp> {
         let (comp, layer, t) = match req {
-            Req::Value { comp, layer, t, .. } | Req::Xform { comp, layer, t } => (*comp, *layer, f64::from_bits(*t)),
+            Req::Value { comp, layer, t, .. } | Req::Xform { comp, layer, t } | Req::Sample { comp, layer, t, .. } => (*comp, *layer, f64::from_bits(*t)),
             _ => return None,
         };
         if comp != self.root.0 || !t.is_finite() {
@@ -100,6 +105,20 @@ impl Graph {
         let comp = self.project.comp(self.root)?;
         let &i = self.indices.get(&LayerId(layer))?;
         let layer = comp.layers.get(i)?;
+        if let Req::Sample { x, y, rx, ry, post, .. } = req {
+            if !matches!(layer.source, LayerSource::Solid { .. }) {
+                return None;
+            }
+            let grids = self.grids.get_or_init(|| (0..comp.layers.len()).map(|_| GridSlot::new()).collect());
+            let grid = grids.get(i)?.get_or_init(|| {
+                let opts = RenderOpts { motion_blur: false, ..Default::default() };
+                Renderer::new(&self.project, &NoFootage, opts).solid_grid(layer)
+            });
+            let point = [*x, *y].map(f64::from_bits);
+            let radius = [*rx, *ry].map(f64::from_bits);
+            let rgba = crate::sample::uniform(grid.as_ref()?, layer, point, radius, *post)?;
+            return Some(Resp::nums(rgba.map(f64::from)));
+        }
         // This context deliberately has no script host. Every accepted edge
         // must be independent of it, including the pre-expression self read.
         let ctx = EvalCtx::new(&self.project, self.root, comp, Tick::from_seconds_f64(t));
