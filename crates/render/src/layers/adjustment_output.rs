@@ -2,9 +2,17 @@
 //! effect stack has already run on its full, independently proven input.
 
 use super::color::PxRect;
-use super::{BlendMode, Buf, Coverage, Image, Layer, Region, Renderer, color, mix_adjustment};
+use super::{BlendMode, Coverage, Image, Layer, Region, Renderer, color, mix_adjustment, mix_covered_row};
 use effectcraft_raster::{Px, hash_noise};
 use rayon::prelude::*;
+
+/// The input rectangle and the pixel in the result that corresponds to
+/// its top left. A compact kernel result can use the coverage itself.
+pub(super) struct Backdrop {
+    pub(super) img: Image,
+    pub(super) seen: PxRect,
+    pub(super) shift: (i64, i64),
+}
 
 /// Translate one covered interval into result coordinates. Return its
 /// intersection with the image and the length of its transparent prefix.
@@ -25,28 +33,30 @@ impl Renderer<'_> {
         layer: &Layer,
         opacity: f32,
         matte: Option<&Coverage>,
-        (seen, origin): (PxRect, [f64; 2]),
-        mut adjusted: Buf,
+        result: Backdrop,
     ) -> Region {
-        let size = (seen.x1 - seen.x0, seen.y1 - seen.y0);
-        let img = &mut adjusted.img;
-        let result = (img.width, img.height);
-        let (dx, dy) = match effectcraft_effects::adjustment_crop(adjusted.offset, origin, result, size) {
-            Some(delta) => delta,
-            None if result == size => (0, 0),
-            None => return Region::Full,
-        };
+        let Backdrop { mut img, seen, shift: (dx, dy) } = result;
         let covered = matte.map_or(seen, Coverage::rect);
         let (x0, x1, left) = interval(covered.x0 - seen.x0, covered.x1 - seen.x0, dx, img.width);
         let (y0, y1, top) = interval(covered.y0 - seen.y0, covered.y1 - seen.y0, dy, img.height);
         if let Some(c) = self.pipe.to_blend() {
             // The transparent exterior is unchanged by colour conversion.
-            color::convert_rect(img, PxRect { x0, y0, x1, y1 }, &c);
+            color::convert_rect(&mut img, PxRect { x0, y0, x1, y1 }, &c);
         }
         let mode = layer.blend_mode;
         let seed = layer.id.0 as u32;
-        if mode != BlendMode::Normal && matte.is_none() && (dx, dy) == (0, 0) && result == size {
-            canvas.blend_from_at(img, covered.x0, covered.y0, mode, opacity, seed);
+        // For an inverted patch on a white canvas, only its stored samples
+        // need multiplication. Keep the plain blend for the opaque exterior.
+        if mode != BlendMode::Normal
+            && covered == seen
+            && (dx, dy) == (0, 0)
+            && (img.width, img.height) == (seen.x1 - seen.x0, seen.y1 - seen.y0)
+            && matte.is_none_or(|m| m.opaque_extent.is_some())
+        {
+            if let Some(m) = matte {
+                m.multiply(&mut img);
+            }
+            canvas.blend_from_at(&img, covered.x0, covered.y0, mode, opacity, seed);
             return Region::Rect(covered);
         }
 
@@ -55,7 +65,7 @@ impl Renderer<'_> {
         let cols = covered.x0 as usize..covered.x1 as usize;
         let rows = &mut canvas.data[covered.y0 as usize * stride..covered.y1 as usize * stride];
         rows.par_chunks_mut(stride).enumerate().for_each(|(j, row)| {
-            let mask = matte.map(|m| &m.image.data[j * m.image.width as usize..]);
+            let mask = matte.map(|m| (m, covered.y0 as usize + j));
             let src = if let Some(y) = j.checked_sub(top).filter(|&y| y < (y1 - y0) as usize) {
                 let start = (y0 as usize + y) * img.width as usize;
                 &img.data[start + x0 as usize..start + x1 as usize]
@@ -65,13 +75,14 @@ impl Renderer<'_> {
             let row = &mut row[cols.clone()];
             // Keep the common, fully backed Normal loop free of mode dispatch.
             if mode == BlendMode::Normal && src.len() == row.len() {
-                for (x, (dst, &pixel)) in row.iter_mut().zip(src).enumerate() {
-                    *dst = mix_adjustment(*dst, pixel, BlendMode::Normal, opacity, mask.map_or(1.0, |m| m[x][3]), 0.5);
-                }
+                mix_covered_row(row, src, mask, cols.start, |dst, pixel, alpha| {
+                    *dst = mix_adjustment(*dst, *pixel, BlendMode::Normal, opacity, alpha, 0.5);
+                });
                 return;
             }
+            let (start, patch) = mask.map_or((0, &[][..]), |(m, y)| m.row(y, cols.start, row.len()));
             let mix = |(i, dst): (usize, &mut Px), pixel| {
-                let alpha = mask.map_or(1.0, |m| m[i][3]);
+                let alpha = patch.get(i.wrapping_sub(start)).map_or(1.0, |m| m[3]);
                 let noise = if dissolve { hash_noise(covered.x0 + i as u32, covered.y0 + j as u32, seed) } else { 0.5 };
                 *dst = mix_adjustment(*dst, pixel, mode, opacity, alpha, noise);
             };
