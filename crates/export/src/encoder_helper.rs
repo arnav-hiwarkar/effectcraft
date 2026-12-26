@@ -1,4 +1,4 @@
-//! AV1 settings for an external encoder. No helper is launched or selected by export.
+//! Binary protocol and AV1 settings for an external encoder. No helper is launched or selected by export.
 
 use std::io;
 use std::ops::RangeInclusive;
@@ -6,6 +6,9 @@ use std::ops::RangeInclusive;
 use effectcraft_project::ProjectSettings;
 use effectcraft_project::render_queue::{OutputFormat, OutputModule, RateControlMode, WebmVideoCodec};
 use effectcraft_time::FrameRate;
+
+mod wire;
+pub use wire::{MAX_PACKET_BYTES, Message, PROTOCOL};
 
 const MAX_PRESET: u8 = 10;
 const MAX_CRF: u8 = 63;
