@@ -320,6 +320,24 @@ impl<'a> Hevc<'a> {
         }
         Ok(movie)
     }
+
+    /// ISO/IEC 14496-15 HEVCDecoderConfigurationRecord. Sample durations
+    /// are authoritative here. Leave avgFrameRate and constantFrameRate
+    /// unspecified, preserving temporal layers and the NAL length field.
+    pub(crate) fn variable_entry(&self) -> Option<SampleEntry> {
+        let mut record = self.enc.hvcc();
+        if self.enc.config().keyint != 1 || record.first() != Some(&1) {
+            return None;
+        }
+        let [hi, lo, flags] = record.get_mut(19..22)? else { return None };
+        *hi = 0;
+        *lo = 0;
+        *flags &= 0x3f;
+        let cfg = HevcConfig::parse(&record).ok()?;
+        let mut entry = SampleEntry::hevc(cfg, self.w.try_into().ok()?, self.h.try_into().ok()?);
+        crate::encode::tag_nclx_limited(&mut entry, self.codes);
+        Some(entry)
+    }
 }
 
 impl VideoEncoder for Hevc<'_> {
@@ -405,6 +423,17 @@ impl Hevc<'_> {
             _ => {
                 frame = pixels.planes(self.bits, self.w, self.h)?;
                 let shared = hints.and_then(|h| h.shared(pixels, index, (self.w, self.h)));
+                if self.bits == 8
+                    && self.gop.is_none()
+                    && let Some(still) = &mut self.still
+                    && still.repacked(&frame, &self.planes.buf, index, self.enc.config().keyint)
+                    && adjacent
+                {
+                    let regions = hints.map_or(&[][..], |h| h.regions((self.w, self.h), index, previous, self.enc.config().keyint));
+                    let packet = still.encode(&mut self.enc, &self.planes.buf, regions, source, true)?;
+                    self.previous = Some(index);
+                    return Ok(vec![packet]);
+                }
                 HevcPlanes::Borrowed(self.planes.prepare(&frame, shared))
             }
         };
