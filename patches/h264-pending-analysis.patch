@@ -1,0 +1,84 @@
+diff --git a/crates/video/src/h264/encode/lookahead.rs b/crates/video/src/h264/encode/lookahead.rs
+index 81c47e756e..bc73ed6414 100644
+--- a/crates/video/src/h264/encode/lookahead.rs
++++ b/crates/video/src/h264/encode/lookahead.rs
+@@ -55,6 +55,15 @@
+     {
+         (0..rows).map(f).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+     }
++}
++
++/// The fixed inter cost added to the prediction error of each block.
++const UNCHANGED: u64 = 8;
++
++/// An exact repeat starts the search at zero SAD. No other vector can improve it,
++/// so SATD is zero too and the fixed inter cost beats even the intra floor.
++pub fn complexity_of_repeat(intra: u64, blocks: usize) -> Complexity {
++    Complexity { intra, inter: blocks as u64 * UNCHANGED }
+ }
+ 
+ pub fn complexity(cur: &LowRes, prev: Option<&LowRes>) -> Complexity {
+@@ -119,7 +128,7 @@
+                 }
+                 let x = (x0 as i32 + bmv.0) as usize;
+                 let y = (y0 as i32 + bmv.1) as usize;
+-                let inter_c = satd(&cur.data[base..], cur.w, &p.data[y * p.w + x..], p.w, 8, 8) as u64 + 8;
++                let inter_c = satd(&cur.data[base..], cur.w, &p.data[y * p.w + x..], p.w, 8, 8) as u64 + UNCHANGED;
+                 cp += inter_c.min(intra_c);
+             } else {
+                 cp += intra_c;
+diff --git a/crates/video/src/h264/encode/mod.rs b/crates/video/src/h264/encode/mod.rs
+index 2ebe89d3e1..8c6935448a 100644
+--- a/crates/video/src/h264/encode/mod.rs
++++ b/crates/video/src/h264/encode/mod.rs
+@@ -785,18 +785,31 @@
+         Some(PassStats { frames: self.rc.pass1.clone(), fps: self.cfg.fps_num as f64 / self.cfg.fps_den as f64 })
+     }
+ 
+-    fn try_encode(&mut self, frame: Source, pts: i64) -> Result<Vec<Packet>, Error> {
+-        let src = self.import(frame)?;
+-        self.check_pts(pts)?;
++    fn analyse_input(&mut self, src: &Frame<P>) -> (Complexity, Vec<f32>) {
++        // Until the mini-GOP drains, its tail is the previous input in display order.
++        // Compare the imported planes, including edge replication but excluding unused borders.
++        // On equality prev_lowres is already current. The previous inter cost need not be.
++        if let Some(last) = self.pending.back() {
++            let same = |a: &picture::Plane<P>, b: &picture::Plane<P>| {
++                (0..a.h).all(|y| {
++                    let i = a.idx(0, y as isize);
++                    a.data[i..i + a.w] == b.data[i..i + a.w]
++                })
++            };
++            if same(&src.y, &last.frame.y) && same(&src.u, &last.frame.u) && same(&src.v, &last.frame.v) {
++                let cplx = lookahead::complexity_of_repeat(last.cplx.intra, self.params.mbw * self.params.mbh);
++                return (cplx, last.aq.clone());
++            }
++        }
+         let use_aq = self.cfg.aq_strength > 0.0 && !matches!(self.cfg.rate, RateControl::Qp(_));
+         let (mbw, mbh, strength, shift) = (self.params.mbw, self.params.mbh, self.cfg.aq_strength, self.depth.shift);
+         let prev = self.prev_lowres.take();
+         let analyse = || {
+-            let lowres = LowRes::new(&src, shift);
++            let lowres = LowRes::new(src, shift);
+             let cplx = lookahead::complexity(&lowres, prev.as_ref());
+             (lowres, cplx)
+         };
+-        let aq_of = || if use_aq { lookahead::aq_offsets(&src, mbw, mbh, strength, shift) } else { Vec::new() };
++        let aq_of = || if use_aq { lookahead::aq_offsets(src, mbw, mbh, strength, shift) } else { Vec::new() };
+         // the two analyses are independent: side by side, the pool's threads are not left idle
+         // at the end of each
+         #[cfg(feature = "threads")]
+@@ -804,6 +817,13 @@
+         #[cfg(not(feature = "threads"))]
+         let ((lowres, cplx), aq) = (analyse(), aq_of());
+         self.prev_lowres = Some(lowres);
++        (cplx, aq)
++    }
++
++    fn try_encode(&mut self, frame: Source, pts: i64) -> Result<Vec<Packet>, Error> {
++        let src = self.import(frame)?;
++        self.check_pts(pts)?;
++        let (cplx, aq) = self.analyse_input(&src);
+         let display = self.display_count;
+         self.display_count += 1;
+         self.display_pts.push_back(pts);
