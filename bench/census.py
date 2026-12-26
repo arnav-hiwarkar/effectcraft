@@ -3,7 +3,6 @@ import array
 import hashlib
 import json
 import os
-import statistics
 import subprocess
 import sys
 import tempfile
@@ -11,13 +10,11 @@ import traceback
 from fractions import Fraction
 from pathlib import Path
 
+from corpus import FRAMES, aggregate, comparison, expected_plan
 from repeat import BASE, HEAD, PROJ, CORPUS, REPS, decode, export, invoke, require, sha
 
 SIDES = ("base", "plain")
 REPORT = Path("report")
-FRAMES = dict(demo=300, title=180, cards=90, moving=60, grid=60, footage=60,
-              fractal=30, three=30, mattes=30, mblur=30, moving4k=30, cards4k=30,
-              alpha=60, deep=30, odd=60)
 
 
 def save(name, obj):
@@ -30,26 +27,15 @@ def inputs():
 
 def plan_for(scene):
     invoke(sys.executable, "tools/bench/gen.py", BASE, scene)
-    comp = "EffectCraft Intro" if scene == "demo" else "Main"
-    w, h = ((3840, 2160) if scene.endswith("4k") else
-            (1919, 1079) if scene == "odd" else (1920, 1080))
-    n = FRAMES[scene]
-    fps = Fraction(30000, 1001) if scene == "demo" else Fraction(30)
+    plan = expected_plan(scene)
+    comp, fps = plan["comp"], Fraction(plan["fps"])
     project = json.loads((PROJ / (scene + ".ecproj")).read_text())
     item, = [v["kind"] for v in project["items"].values() if v["name"] == comp]
     rate = item["frame_rate"]
-    require((item["width"], item["height"]) == (w, h), "source geometry")
+    require([item["width"], item["height"]] == plan["requested"], "source geometry")
     require(Fraction(rate["num"], rate["den"]) == fps, "source frame rate")
-    require(item["duration"] * fps == n * 254016000000, "source duration")
-    fmt = {"alpha": "png", "deep": "hevc"}.get(scene, "h264")
-    audio = scene == "footage"
-    opts = ["--audio", "on" if audio else "off", "--keyint", str(min(30, n // 3))]
-    if fmt == "png":
-        opts = ["--channels", "rgba"]
-    if fmt == "hevc":
-        opts += ["--profile", "main10", "--rate-control", "quality", "--video-quality", "70"]
-    return dict(scene=scene, comp=comp, frames=n, fps=str(fps), fmt=fmt, opts=opts,
-                width=w & ~1, height=h & ~1, requested=[w, h], audio=audio)
+    require(item["duration"] * fps == plan["frames"] * 254016000000, "source duration")
+    return plan
 
 
 def sample(*args):
@@ -110,10 +96,7 @@ def run_scene(scene):
             save(scene, data)
     if len(checked) != 1:
         issues.append("different file bytes, quality review needed")
-    result = {}
-    for metric in ("ns", "kib"):
-        before, after = (statistics.median(r[s][metric] for r in rows) for s in SIDES)
-        result[metric] = dict(base=before, head=after, ratio=before/after)
+    result = comparison(rows)
     if result["ns"]["ratio"] < 1:
         issues.append("elapsed regression")
     result["issues"] = issues
@@ -145,10 +128,7 @@ def main():
     summary = dict(diagnostic_only=True, scenes=results, held=failures)
     if len(results) == len(CORPUS):
         for metric in ("ns", "kib"):
-            ratios = {k: v[metric]["ratio"] for k, v in results.items()}
-            worst = min(ratios, key=ratios.get)
-            summary[metric] = dict(geomean=statistics.geometric_mean(ratios.values()),
-                                   worst=worst, worst_regression_pct=max(0, 100*(1/ratios[worst]-1)))
+            summary[metric] = aggregate(results, metric)
             print(metric, summary[metric])
     save("summary", summary)
     require(not failures, f"held scenes {failures}")
