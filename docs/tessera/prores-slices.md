@@ -7,7 +7,7 @@ A title can move every frame while most of its background repeats within each fr
 ## Admission and identity
 
 * Require a progressive picture with full 128-pixel-wide slices, at least 32 slices and at most 65,535. Replicate the last visible row at the bottom. Short right edges fall back.
-* The first row selects a candidate by content. Confirm all 16 rows, including every alpha sample, before sharing. An imperfect lookup can add work or force fallback. It cannot authorize sharing by hash alone.
+* The first row selects a candidate by content. Confirm all 16 rows, including every alpha sample, before sharing. Distinct interiors with a common first row use an additional lookup keyed by all remaining rows. Hash equality alone never authorizes reuse.
 * For byte input, gather RGBA and run the same block converter. For deep input, gather the existing 10-bit 4:2:2 or 12-bit 4:4:4 planes directly. Check plane lengths, alpha presence, bit depth and geometry. No rounding or intermediate RGB conversion is needed on the deep path.
 * Stop when representatives exceed one eighth of all slices or 512, whichever is smaller. This limits gathered RGBA to 4 MiB and a gathered 4:4:4:4 frame to 8 MiB. These bounds exclude the original input, index, codec scratch and output.
 * Compress the representatives with the original profile and settings and enough temporary rate allowance for the finest quantizer. Require quantizer 1 on every emitted slice. Rebuild the picture in raster order with native header writers, checked lengths and the original dimensions.

@@ -2,7 +2,7 @@
 //! one native encode. Only use the result if the full picture fits at q=1.
 //! See SMPTE RDD 36:2015 sections 4–5 and the rate proof in expand().
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 
 use craft_video::prores::{ChromaFormat, Encoder, Frame, FrameHeader, Interlace, PictureHeader};
 
@@ -39,24 +39,32 @@ fn plan<R: Eq + std::hash::Hash>(w: usize, h: usize, read: impl Fn(usize, usize)
         read(x, y)
     };
     let mut candidates = HashMap::<R, usize>::new();
+    // A line of background above a glyph often matches a completely blank
+    // slice. Keep the first candidate hot and index only its exceptions by
+    // the remaining rows. Every map key borrows the original picture.
+    let mut variants = HashMap::<(usize, [R; HEIGHT - 1]), usize>::new();
     let mut sources = Vec::new();
     let mut order = Vec::with_capacity(count);
     for slice in 0..count {
-        // Map equality proves the first row. Always check the other 15,
-        // including alpha. A collision only displaces a reuse opportunity.
-        let key = row(slice, 0);
-        if let Some(&slot) = candidates.get(&key)
-            && (1..HEIGHT).all(|dy| row(sources[slot], dy) == row(slice, dy))
-        {
-            order.push(slot);
-            continue;
+        let next = sources.len();
+        let slot = match candidates.entry(row(slice, 0)) {
+            Entry::Vacant(entry) => *entry.insert(next),
+            Entry::Occupied(entry) => {
+                let first = *entry.get();
+                if (1..HEIGHT).all(|dy| row(sources[first], dy) == row(slice, dy)) {
+                    first
+                } else {
+                    let tail = std::array::from_fn(|i| row(slice, i + 1));
+                    *variants.entry((first, tail)).or_insert(next)
+                }
+            }
+        };
+        if slot == next {
+            if next == limit {
+                return None;
+            }
+            sources.push(slice);
         }
-        if sources.len() == limit {
-            return None;
-        }
-        let slot = sources.len();
-        candidates.insert(key, slot);
-        sources.push(slice);
         order.push(slot);
     }
     let mut rows = Vec::with_capacity(sources.len() * HEIGHT);
@@ -290,6 +298,22 @@ mod tests {
         let first_slice = offset + ph.header_size + 2 * ph.num_slices;
         packet[first_slice + 1] = 2;
         assert!(deliver(&packet, usize::MAX).is_none());
+    }
+
+    #[test]
+    fn alternating_identical_first_rows_reuse_each_distinct_interior() {
+        let mut rgba = vec![0; ROW_BYTES * HEIGHT * 32];
+        for (i, slice) in rgba.chunks_exact_mut(ROW_BYTES * HEIGHT).enumerate() {
+            slice[ROW_BYTES * 7 + 3] = (i % 2) as u8;
+            slice[ROW_BYTES * 15 + 8] = (i % 4 / 2) as u8;
+        }
+        let Column { rows, order } = column(&rgba, WIDTH, 32 * HEIGHT).unwrap();
+        for (src, slot) in rgba.chunks_exact(ROW_BYTES * HEIGHT).zip(order) {
+            assert_eq!(rows[slot * HEIGHT..][..HEIGHT].concat(), src);
+        }
+        // One more distinct tail exceeds this picture's representative cap.
+        *rgba.last_mut().unwrap() = 1;
+        assert!(column(&rgba, WIDTH, 32 * HEIGHT).is_none());
     }
 
     #[test]
