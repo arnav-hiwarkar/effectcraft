@@ -175,6 +175,35 @@ fn nested_mix_keeps_a_materialized_second_frame() {
     assert_eq!(actual.img.data, expected.img.data);
 }
 
+/// A comp-sized solid trips the deferred memory limit but only a sliver
+/// lands on the last rows. Its bytes and the two cards all contribute.
+#[test]
+fn frame_mix_trims_a_flushed_byte_backdrop_before_expansion() {
+    use crate::{NoFootage, RenderOpts, Renderer};
+
+    let (mut p, cid, iid) = remapped_cards();
+    p.settings.bit_depth = effectcraft_project::BitDepth::Bpc8;
+    let inner = p.comp(iid).unwrap().clone();
+    let mut base = super::solid(&mut p, &inner, [0.8, 0.3, 0.1], inner.width, inner.height);
+    base.in_point = inner.frame_rate.tick_of(2);
+    base.props.prop_mut("transform/position").unwrap().value = Value::Vec3([744.5, 368.5, 0.0]);
+    p.comp_mut(iid).unwrap().layers.push(base);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+    let layer = &ctx.comp.layers[0];
+    let mut expected = r.nested_source(&ctx, layer, iid).unwrap();
+    let full = expected.img.data.len();
+    for (x, y) in [(203, 151), (510, 151), (512, 256)] {
+        assert!(expected.img.get(x, y)[3] > 0.0);
+    }
+    expected.trim();
+    let compact = Renderer { compact: r.compact_for(&ctx, layer), ..r };
+    let actual = compact.nested_source(&ctx, layer, iid).unwrap();
+    assert!(actual.img.data.len() < full);
+    assert_eq!(actual.offset, expected.offset);
+    assert_eq!(actual.img.data, expected.img.data);
+}
+
 #[test]
 fn echo_windows_survive_backward_scrubs_and_a_subpixel_second_neighbor() {
     use crate::{LayerCache, NoFootage, RenderOpts, Renderer};

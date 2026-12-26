@@ -336,6 +336,23 @@ pub(crate) fn exact_bytes(img: &Image) -> Option<Vec<[u8; 4]>> {
 }
 
 #[test]
+fn compact_precomp_reads_current_bytes_including_colour_under_zero_alpha() {
+    let mut canvas = Canvas::new(513, 257);
+    canvas.px = Some(vec![[0; 4]; 513 * 257]);
+    for i in [0, 513 * 257 - 1, 113 * 513 + 51] {
+        let pixels = canvas.bytes().unwrap();
+        pixels.fill([0; 4]);
+        pixels[i] = [0, 0, 1, 0];
+        let rect = canvas.compact_bounds().unwrap();
+        let (x, y) = ((i % 513) as u32, (i / 513) as u32);
+        assert_eq!(rect, PxRect { x0: x, y0: y, x1: x + 1, y1: y + 1 });
+    }
+    canvas.bytes().unwrap().fill([0; 4]);
+    let empty = canvas.compact_bounds().unwrap();
+    assert!(empty.x0 == empty.x1 && empty.y0 == empty.y1);
+}
+
+#[test]
 fn compact_rows_require_the_entire_raw_pair_to_match_the_background() {
     let width = 34;
     let fill = [37, 61, 80, 119];
