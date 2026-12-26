@@ -2890,6 +2890,36 @@ mod tests {
     }
 
     #[test]
+    fn stencil_writes_stop_at_the_consumer_even_when_a_shutter_settles() {
+        let src = test_image(19, 15, 4);
+        let base = test_image(77, 53, 63);
+        let pose = Mat3::translate(vec2(28.75, 14.5)) * Mat3::rotate_deg(19.0);
+        let missed = Mat3::translate(vec2(-150.0, 3.0));
+        let opts = WarpOpts { mode: BlendMode::StencilLuma, opacity: 0.7, ..Default::default() };
+        let limited = WarpOpts { clip: Some(Rect::new(17.0, 11.0, 58.0, 32.0)), ..opts };
+        for poses in [&[pose][..], &[pose, missed][..], &[missed, missed][..]] {
+            let mut full = base.clone();
+            let mut actual = base.crop(9, 7, 57, 35);
+            if let [matrix] = poses {
+                composite_warp(&mut full, &src, matrix, &opts);
+                let mut clipped = base.clone();
+                composite_warp(&mut clipped, &src, matrix, &limited);
+                actual = clipped.crop(9, 7, 57, 35);
+            } else {
+                let mut source = WarpSource::new(&src);
+                source.blend_shutter_changed(&mut full, poses, &opts, None).unwrap();
+                source.blend_shutter_at(&mut actual, (77, 53), (9, 7), poses, &limited, None).unwrap();
+            }
+            for y in 7..42 {
+                for x in 9..66 {
+                    let expected = if (17..58).contains(&x) && (11..32).contains(&y) { &full } else { &base };
+                    assert_eq!(actual.get(x - 9, y - 7), expected.get(x, y));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn clipped_shutters_apply_stencil_exteriors_but_keep_silhouette_gaps() {
         let src = test_image(43, 23, 9);
         let miss = Mat3::translate(vec2(-100.0, -50.0));
