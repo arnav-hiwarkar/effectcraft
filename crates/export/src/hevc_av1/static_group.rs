@@ -106,7 +106,12 @@ impl<'a> Replay<'a> {
     pub(super) fn observe(&mut self, frame: &Frame420, packet: &Packet) {
         let ordinal = self.next;
         self.next = (ordinal + 1) % self.interval;
-        if packet.keyframe != (ordinal == 0) || packet.data.len() > PACKET_ROOM {
+        if ordinal != 0 && self.seed.is_none() {
+            return;
+        }
+        // A sync flag alone does not establish an independently decodable
+        // key. Also require the sequence header and one shown picture.
+        if packet.keyframe != (ordinal == 0) || packet.data.len() > PACKET_ROOM || crate::av1_sample_is_key(&packet.data) != Ok(packet.keyframe) {
             self.seed = None;
             return;
         }
@@ -157,7 +162,11 @@ mod tests {
     fn input(profile: CodecProfile, edit: Option<usize>) -> Pixels {
         let mut p = Planes { y: vec![96u8; 17 * 15], u: vec![110; 9 * 8], v: vec![150; 9 * 8] };
         if let Some(i) = edit {
-            let plane = [&mut p.y, &mut p.u, &mut p.v][i].as_mut_slice();
+            let plane = match i {
+                0 => &mut p.y,
+                1 => &mut p.u,
+                _ => &mut p.v,
+            };
             *plane.last_mut().unwrap() += 80;
         }
         let frame = if profile == CodecProfile::Main10 {
@@ -242,6 +251,19 @@ mod tests {
         let changed = input(profile, None);
         assert_eq!(cached.encode(&changed, 7).unwrap()[0].data, fresh.encode(&changed, 7).unwrap()[0].data);
         assert_eq!(cached.replay.as_ref().unwrap().hits, 2);
+    }
+
+    #[test]
+    fn an_inter_picture_mislabeled_as_a_key_cannot_seed_replay() {
+        let profile = CodecProfile::Main;
+        let mut fresh = encoder(profile, 2, RateControlMode::Quality);
+        let mut replay = Replay::new(&fresh.enc, 4, None, None).unwrap();
+        let pixels = input(profile, None);
+        fresh.encode(&pixels, 0).unwrap();
+        let inter = fresh.encode(&pixels, 1).unwrap().pop().unwrap();
+        let Pixels::Held420(frame) = pixels else { unreachable!() };
+        replay.observe(&frame, &Packet { data: inter.data, keyframe: true });
+        assert!(replay.seed.is_none());
     }
 
     #[test]
