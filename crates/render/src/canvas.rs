@@ -23,8 +23,9 @@ impl AsRef<Image> for Source {
 pub(crate) struct Canvas {
     pub width: u32,
     pub height: u32,
-    /// What was drawn so far (nothing yet when neither is there): the pixels of an 8 bpc comp in
-    /// bytes, a quarter of the size, or an image.
+    /// Exactly one backing store, or none on a clear canvas. Keep an immutable
+    /// 8 bpc background shared until a draw actually needs a writable image.
+    shared: Option<Arc<Vec<[u8; 4]>>>,
     px: Option<Vec<[u8; 4]>>,
     img: Option<Image>,
     waiting: Vec<Warp<Source>>,
@@ -59,9 +60,17 @@ impl ByteRows<'_> {
             scratch.clear();
             return 0..0;
         }
-        let len = 2 * w as usize;
-        let base = self.canvas.px.as_ref().map(|px| &px[pair * len..][..len]);
-        let cols = effectcraft_raster::warp::draw_byte_pair(&self.canvas.waiting, 2 * pair, base, scratch);
+        let cols = if let Some(base) = self.canvas.shared.as_deref().or(self.canvas.px.as_ref()) {
+            // A retained adjustment or earlier byte flush can populate every column.
+            // Composite into both complete rows and pack only after blending.
+            let stride = 2 * w as usize;
+            scratch.clear();
+            scratch.extend_from_slice(&base[pair * stride..(pair + 1) * stride]);
+            effectcraft_raster::warp::draw_byte_pair_over(&self.canvas.waiting, 2 * pair, scratch);
+            0..w as usize
+        } else {
+            effectcraft_raster::warp::draw_byte_pair(&self.canvas.waiting, 2 * pair, scratch)
+        };
         self.to.convert(scratch);
         cols
     }
@@ -75,11 +84,19 @@ const WAITING_LAYERS: usize = 512;
 impl Canvas {
     /// A clear one.
     pub fn new(width: u32, height: u32) -> Canvas {
-        Canvas { width, height, px: None, img: None, waiting: Vec::new(), bytes: 0 }
+        Canvas { width, height, shared: None, px: None, img: None, waiting: Vec::new(), bytes: 0 }
     }
 
     pub fn of(img: Image) -> Canvas {
-        Canvas { width: img.width, height: img.height, px: None, img: Some(img), waiting: Vec::new(), bytes: 0 }
+        let canvas = Self::new(img.width, img.height);
+        Canvas { img: Some(img), ..canvas }
+    }
+
+    pub fn shared(width: u32, height: u32, px: Arc<Vec<[u8; 4]>>) -> Option<Canvas> {
+        if width == 0 || height == 0 || (width as usize).checked_mul(height as usize)? != px.len() {
+            return None;
+        }
+        Some(Canvas { shared: Some(px), ..Self::new(width, height) })
     }
 
     fn pixels(&self) -> usize {
@@ -103,9 +120,10 @@ impl Canvas {
         if waiting.is_empty() && to.is_none() {
             return;
         }
-        if waiting.iter().all(Warp::draws_bytes) && self.img.is_none() {
+        if waiting.iter().all(Warp::draws_bytes) && self.img.is_none() && (self.shared.is_none() || to.is_some()) {
             let pixels = self.pixels();
-            let px = self.px.get_or_insert_with(|| vec![[0; 4]; pixels]);
+            let base = self.shared.take();
+            let px = self.px.get_or_insert_with(|| base.map_or_else(|| vec![[0; 4]; pixels], Arc::unwrap_or_clone));
             draw_warps_bytes(px, self.width, &waiting, to);
         } else {
             draw_warps(self.as_image(), &waiting);
@@ -114,8 +132,12 @@ impl Canvas {
 
     /// What was drawn so far, as an image.
     fn as_image(&mut self) -> &mut Image {
-        let (w, h, px) = (self.width, self.height, self.px.take());
+        let (w, h, px, base) = (self.width, self.height, self.px.take(), self.shared.take());
         self.img.get_or_insert_with(|| {
+            if let Some(px) = base {
+                let data = px.par_iter().with_min_len(4096).map(|p| expand_u8(*p)).collect();
+                return Image { width: w, height: h, data };
+            }
             let mut img = Image::new(w, h);
             if let Some(px) = px {
                 img.data.par_iter_mut().zip(&px).with_min_len(4096).for_each(|(to, p)| *to = expand_u8(*p));
@@ -199,7 +221,7 @@ impl Canvas {
 }
 
 /// The pixels of an 8 bpc image in bytes; `None` if there is one they don't hold.
-fn exact_bytes(img: &Image) -> Option<Vec<[u8; 4]>> {
+pub(crate) fn exact_bytes(img: &Image) -> Option<Vec<[u8; 4]>> {
     let mut px = vec![[0; 4]; img.data.len()];
     let same = px.par_chunks_mut(4096).zip(img.data.par_chunks(4096)).all(|(to, from)| {
         let mut same = true;
