@@ -1653,8 +1653,19 @@ impl<'a> Cx<'a> {
     /// Finish before returning the render slot, including on a geometry miss.
     /// Only packed pictures can accumulate in a capped render window.
     fn cpu_sink_frames(&self, comp: &Comp, ks: Vec<u64>, (w, h): (u32, u32), input: Input) -> Vec<Pixels> {
+        let program = crate::egraph::Program::compile(
+            input,
+            self.project.settings.bit_depth,
+            self.job.output,
+            self.output_scale(),
+            self.job.settings.output_size(comp),
+            (w, h),
+        );
         let draw = |k, on| {
             let img = effectcraft_render::passes::block_on(self.render_sample(comp, k, on));
+            if let Some(pixels) = program.as_ref().and_then(|p| p.run(&img, comp.background)) {
+                return pixels;
+            }
             if let Input::Main10 { share_with_gop } = input
                 && let Some(p) = crate::deep::sink::main10(&img, comp.background, self.job.output, self.output_scale(), (w, h))
             {
