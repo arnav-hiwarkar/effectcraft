@@ -334,6 +334,61 @@ fn echo(ctx: &EffectCtx, b: Buf) -> Buf {
     echo_resampled(grid, &bufs, &times, &weights, op)
 }
 
+type EchoRect<'a> = Option<(&'a Image, usize, usize)>;
+
+fn echo_row(layer: EchoRect<'_>, y: usize) -> (usize, &[Px]) {
+    match layer {
+        Some((img, x, top)) if y >= top && y - top < img.height as usize => {
+            let width = img.width as usize;
+            let at = (y - top) * width;
+            (x, &img.data[at..at + width])
+        }
+        _ => (0, &[]),
+    }
+}
+
+/// Every skipped weight produces the same positive zero operand. Preserve
+/// Minimum and nonfinite arithmetic by running it until the accumulator
+/// stops changing, including the sign of zero, or the actual gap ends.
+fn echo_black(acc: &mut Px, gap: u16, op: u32) {
+    for _ in 0..gap {
+        let before = *acc;
+        echo_sample(acc, [0.0; 4], 1.0, op);
+        if before.map(f32::to_bits) == (*acc).map(f32::to_bits) {
+            break;
+        }
+    }
+}
+
+/// Each column remembers the next time due in this row only. An absent
+/// rectangle before, between or after samples is still a black contribution.
+fn sparse_echo(out: &mut Image, layers: &[(EchoRect<'_>, f32)], op: u32) {
+    let width = out.width as usize;
+    out.rows_mut().for_each_init(|| vec![0u16; width], |next, (y, row)| {
+        next.fill(0);
+        for (index, &(layer, weight)) in layers.iter().enumerate() {
+            let (left, src) = echo_row(layer, y);
+            let end = left + src.len();
+            for ((acc, due), &pixel) in row[left..end].iter_mut().zip(&mut next[left..end]).zip(src) {
+                if *due == 0 && op == 2 {
+                    *acc = [f32::MAX; 4];
+                }
+                echo_black(acc, index as u16 - *due, op);
+                echo_sample(acc, pixel, weight, op);
+                *due = index as u16 + 1;
+            }
+        }
+        for (acc, &due) in row.iter_mut().zip(next.iter()) {
+            // The initial transparent destination already represents a
+            // pixel outside every source, including for Minimum.
+            if due != 0 {
+                echo_black(acc, layers.len() as u16 - due, op);
+                *acc = echo_finish(*acc, op);
+            }
+        }
+    });
+}
+
 /// Each sample borrows its own rectangle. Duplicate times still contribute
 /// once per weight. Check every rectangle before touching the output so a
 /// fractional offset or a clipped union can use the original resampler.
@@ -364,19 +419,24 @@ fn echo_aligned(grid: &mut Buf, bufs: &[TimedBuffer], times: &[f64], weights: &[
         }
         layers.push((Some((&b.img, x as usize, y as usize)), weight));
     }
+    // Echo has at most 256 samples. Only pay for per-column tracking
+    // when repeated transparent passes dominate the aligned rectangles.
+    if matches!(op, 2..=5)
+        && (4..=256).contains(&layers.len())
+        && weights.iter().all(|w| w.is_finite() && w.is_sign_positive())
+    {
+        let covered: u64 = layers.iter().filter_map(|(layer, _)| layer.map(|(img, _, _)| img.data.len() as u64)).sum();
+        if covered * 4 <= grid.img.data.len() as u64 * layers.len() as u64 {
+            sparse_echo(&mut grid.img, &layers, op);
+            return true;
+        }
+    }
     grid.img.data.par_chunks_mut(grid.img.width as usize).enumerate().for_each(|(y, row)| {
         if op == 2 {
             row.fill([f32::MAX; 4]);
         }
         for &(layer, weight) in &layers {
-            let (left, src) = match layer {
-                Some((img, x, top)) if y >= top && y - top < img.height as usize => {
-                    let width = img.width as usize;
-                    let at = (y - top) * width;
-                    (x, &img.data[at..at + width])
-                }
-                _ => (0, &[][..]),
-            };
+            let (left, src) = echo_row(layer, y);
             let (before, rest) = row.split_at_mut(left);
             let (span, after) = rest.split_at_mut(src.len());
             // Minimum includes transparent neighbours. Screen and both
@@ -1411,6 +1471,34 @@ mod tests {
         let inputs = [(0, Some(Arc::new(point))), (1_000_000, Some(Arc::new(near)))];
         let result = echo_resampled(grid, &inputs, &[1.0, 0.0], &[0.25, 1.0], 0);
         assert_eq!(result.img.data, vec![[0.5; 4], [0.5; 4], [0.25; 4]]);
+    }
+
+    #[test]
+    fn sparse_echo_flushes_long_black_gaps_before_reentry_and_after_nonfinite_pixels() {
+        let part = |offset, pixel| Some(Arc::new(Buf { img: Image::filled(1, 1, pixel), offset, scale: 1.0 }));
+        let grid = Buf { img: Image::new(9, 3), offset: [0.0; 2], scale: 1.0 };
+        let bufs = [
+            (0, None),
+            (1_000_000, part([0.0; 2], [f32::INFINITY, -0.0, 0.2, 0.5])),
+            (2_000_000, part([-8.0, -2.0], [0.2, 0.6, 1.1, f32::INFINITY])),
+            (3_000_000, part([0.0; 2], [0.4, 0.8, -0.3, 0.4])),
+        ];
+        let mut times = [0.0; 256];
+        times[0] = 1.0;
+        times[1] = 2.0;
+        times[255] = 3.0;
+        let mut weights = [1.0; 256];
+        for gap_weight in [0.25, -0.0, f32::NAN] {
+            weights[100] = gap_weight;
+            for op in 2..=5 {
+                let mut actual = grid.clone();
+                assert!(echo_aligned(&mut actual, &bufs, &times, &weights, op));
+                let expected = echo_placed(place_frames(grid.clone(), &bufs, &times), &weights, op);
+                for (a, b) in actual.img.data.iter().flatten().zip(expected.img.data.iter().flatten()) {
+                    assert!(a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()), "operator {op}, got {a} instead of {b}");
+                }
+            }
+        }
     }
 
     #[test]
