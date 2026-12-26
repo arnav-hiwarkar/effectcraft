@@ -195,6 +195,15 @@ impl Input {
 }
 
 impl Pixels {
+    /// The same planes for another frame, where they are shared ones.
+    pub(crate) fn share(&self) -> Option<Self> {
+        match self {
+            Pixels::Held420(planes) => Some(Pixels::Held420(Arc::clone(planes))),
+            Pixels::Hevc10(planes) => Some(Pixels::Hevc10(Arc::clone(planes))),
+            _ => None,
+        }
+    }
+
     /// The RGBA bytes, taken when nothing else holds the frame.
     fn into_rgba(self: Arc<Self>) -> Option<Vec<u8>> {
         match Arc::try_unwrap(self) {
@@ -1614,6 +1623,7 @@ async fn movie_attempt<'a>(
     let mut gops = encoders.start(job, &tracks, workers, external)?;
     let MovieRuns { plan, stream, mut fresh_end, mut capture } = movie_runs(job, comp, &tracks, keyint, even, gops.first().as_ref())?;
     let mut runs = Runs::new(stream.as_ref(), total, plan.ahead(window.frames));
+    runs.repeat(gops.encoders().len());
     let first_run = Some(runs.next(0)).filter(|part| !part.replay()).map(|part| part.end.min(fresh_end));
     match first_run {
         Some(end) if end < total && brand == Brand::Mp4 => {
@@ -1778,7 +1788,7 @@ async fn movie_attempt<'a>(
             fresh_end = replay_groups(job, &mut i, total, &mut capture, |packet, taken| {
                 // A replay never enters the capture dictionary a second time.
                 write_video(&mut audio, &mut mux, std::slice::from_ref(packet), taken, &mut None)?;
-                job.wrote_replay();
+                job.wrote_replay(1);
                 audio_after(&mut audio, &mut mux, taken, &mut cursor)?;
                 st.advance(1)
             })?;

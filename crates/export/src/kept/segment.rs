@@ -12,10 +12,21 @@ const MAX_SNAPSHOTS: usize = 1 << 16;
 #[derive(Default)]
 pub(super) struct Proofs {
     snapshots: Vec<Sources>,
+    originals: std::collections::HashMap<u128, effectcraft_render::disk_cache::EntryFiles>,
     charged: u64,
 }
 
 impl Proofs {
+    /// Bound original stamps as well as reloaded ones. Without a record
+    /// the repeat is an ordinary cache miss, even if a write succeeded.
+    pub(super) fn remember(&mut self, key: u128, files: effectcraft_render::disk_cache::EntryFiles) {
+        let bytes = files.files().iter().map(|file| (std::mem::size_of_val(file) + file.path.len()) as u64).sum::<u64>();
+        if bytes <= LIST_BUDGET - self.charged && self.originals.len() < MAX_SNAPSHOTS && self.originals.try_reserve(1).is_ok() {
+            self.charged += bytes;
+            self.originals.insert(key, files);
+        }
+    }
+
     fn reserve(&mut self, bytes: u64) -> bool {
         self.snapshots.len() < MAX_SNAPSHOTS && bytes <= LIST_BUDGET - self.charged && self.snapshots.try_reserve(1).is_ok()
     }
@@ -121,7 +132,7 @@ impl Stream<'_, '_> {
     }
 
     /// All samples are owned before submission, so validate them in one pass.
-    pub(super) fn buffered_group(&self, read: Read) -> Option<EncodedUnit> {
+    pub(super) fn buffered_group(&self, read: Read, repeated: bool) -> Option<EncodedUnit> {
         let cache = self.kept.cache;
         let generation = cache.drop_generation();
         if cache.is_dropping() {
@@ -132,7 +143,11 @@ impl Stream<'_, '_> {
         if cache.drop_generation() != generation || cache.is_dropping() || !self.kept.replay_valid_revision() {
             return None;
         }
-        lock(&self.kept.segments).retain(sources)?;
+        let mut proofs = lock(&self.kept.segments);
+        if repeated && !sources.matches_files(proofs.originals.get(&read.key)?) {
+            return None;
+        }
+        proofs.retain(sources)?;
         Some(unit)
     }
 
@@ -252,6 +267,10 @@ mod tests {
     // Original synthetic packets exercise the cache and mux boundary only.
     // The export integration tests cover the software codecs and decoding.
     fn with_stream(test: impl FnOnce(&Stream<'_, '_>, &str)) {
+        with_frames(5, test);
+    }
+
+    fn with_frames(total: u64, test: impl FnOnce(&Stream<'_, '_>, &str)) {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("input");
         fs::write(&source, b"original").unwrap();
@@ -276,7 +295,7 @@ mod tests {
             options: JobOptions { strict_footage: true, kept: Some(&cache), ..Default::default() },
         };
         let cx = Cx::new(&job);
-        let stream = Stream::new(&cx, cx.comp().unwrap(), StreamPlan::mp4(&output, 3, 5), || "test".into()).unwrap();
+        let stream = Stream::new(&cx, cx.comp().unwrap(), StreamPlan::mp4(&output, 3, total), || "test".into()).unwrap();
         test(&stream, source.to_str().unwrap());
     }
 
@@ -293,6 +312,105 @@ mod tests {
         }
         stream.finish();
         stream.kept.cache.flush();
+    }
+
+    /// Groups of three frames that all show the same picture. Only the first is made, unless
+    /// what it was drawn from is not known: then all of them are, in one run.
+    #[test]
+    fn a_group_shown_again_is_read_back_and_a_lost_one_rejoins_the_rest() {
+        for known in [true, false] {
+            with_frames(9, |stream, _| {
+                let mut runs = Runs::new(Some(stream), 9, 1);
+                runs.plan_repeats(1);
+                let first = runs.next(0);
+                assert!(first.fresh);
+                assert_eq!((first.start, first.end), (0, 3));
+                for k in 0..3 {
+                    if known || k != 1 {
+                        stream.kept.note(k, ReadFiles::default());
+                    }
+                    stream.add(&[k as u8 + 1], None, k == 0, 0, k + 1);
+                }
+                assert!(runs.ended(3));
+                stream.finish();
+                // (not flushed: the reader waits for the writer)
+                if !known {
+                    let rest = runs.next(3);
+                    assert!(rest.fresh);
+                    assert_eq!((rest.start, rest.end), (3, 9));
+                    assert!(stream.cx.timing(0.0, 3).encoder.contains("planned 6 frames, loaded 0"));
+                    return;
+                }
+                for start in [3, 6] {
+                    let mut bytes = Vec::new();
+                    runs.next(start)
+                        .write_packets(|_, packet| {
+                            bytes.extend_from_slice(&packet.data);
+                            Ok(())
+                        })
+                        .unwrap();
+                    assert_eq!(bytes, [1, 2, 3]);
+                }
+                let label = stream.cx.timing(0.0, 9).encoder;
+                assert!(label.contains("planned 6 frames, loaded 6"), "{label}");
+                assert!(!label.contains("muxed"), "{label}");
+                assert_eq!(stream.kept.reused.load(Ordering::Relaxed), 0, "nothing came from an earlier export");
+                assert!(stream.kept.replay_valid());
+            });
+        }
+    }
+
+    #[test]
+    fn a_replacement_with_different_dependencies_cannot_supply_a_repeat() {
+        with_frames(6, |stream, source| {
+            let mut runs = Runs::new(Some(stream), 6, 1);
+            runs.plan_repeats(1);
+            assert_eq!(runs.next(0).end, 3);
+            for k in 0..3 {
+                let file = ReadFile::new(source, FileStamp::native(source).unwrap());
+                stream.kept.note(k, [file].into_iter().collect());
+                stream.add(&[k as u8 + 1], None, k == 0, 0, k + 1);
+            }
+            assert!(runs.ended(3));
+            stream.finish();
+            let cache = stream.kept.cache;
+            cache.flush();
+            let key = *lock(&stream.kept.done).iter().next().unwrap();
+            let unit = cache.get_encoded(key).unwrap();
+            assert!(cache.put_encoded(key, unit, &ReadFiles::default(), cache.drop_generation(), std::time::SystemTime::now()));
+            cache.flush();
+            assert!(cache.holds_encoded(key));
+            assert!(runs.next(3).fresh);
+            assert!(stream.cx.timing(0.0, 3).encoder.contains("planned 3 frames, loaded 0"));
+        });
+    }
+
+    #[test]
+    fn repeats_are_set_apart_only_where_no_round_of_groups_is_added() {
+        let rounds = |pieces: &[Piece], lanes: u64| -> u64 {
+            pieces.iter().filter(|p| matches!(p, Piece::Make { .. })).map(|p| (p.range().end - p.range().start).div_ceil(2).div_ceil(lanes)).sum()
+        };
+        for groups in 1..=9u32 {
+            // The last group is one frame short.
+            let total = u64::from(groups) * 2 - 1;
+            for bits in 0..1u32 << groups {
+                let again: Vec<bool> = (0..groups).map(|g| (bits >> g) & 1 == 1).collect();
+                for lanes in 1..=5 {
+                    let mut pieces = Vec::new();
+                    super::super::cut_repeats(0..total, 2, &again, lanes, &mut pieces);
+                    let mut at = 0;
+                    for piece in &pieces {
+                        assert_eq!(piece.range().start, at);
+                        at = piece.range().end;
+                        if let Piece::Again { start, .. } = piece {
+                            assert!(again[*start as usize / 2], "a new group was left out");
+                        }
+                    }
+                    assert_eq!(at, total);
+                    assert!(rounds(&pieces, lanes as u64) <= rounds(&[Piece::Make { start: 0, end: total }], lanes as u64), "{again:?} on {lanes}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -465,7 +583,7 @@ mod tests {
             let mut runs = Runs::new(Some(stream), 5, 1);
             let read = stream.group_read(runs.pieces[0]).unwrap();
             assert!(stream.segment(read).is_none());
-            assert!(stream.buffered_group(read).is_none());
+            assert!(stream.buffered_group(read, false).is_none());
             assert!(runs.next(0).fresh);
             assert!(runs.ended(3));
             assert!(runs.next(3).replay());

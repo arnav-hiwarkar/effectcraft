@@ -323,8 +323,19 @@ fn zero_mux_headroom_preserves_the_whole_prefix_and_opus_tail() {
         assert!(matches!(cancelled, Err(ExportError::Cancelled)));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         assert_eq!(credits::receipt().live, 0);
+        let before = credits::receipt();
+        assert!(before.fallbacks > 0 && before.unfunded == 0);
+        // Exercise mux pressure *after* admission too. An unfunded
+        // admission forbids all spare capacity, including async writes.
+        credits::set_stage_limit(Stage::Mux, usize::MAX);
         let start = std::time::Instant::now();
-        let (report, stages) = block_on(export_av1_fanout(&leader, &targets, &mut |_| true)).unwrap();
+        let (report, stages) = block_on(export_av1_fanout(&leader, &targets, &mut |p| {
+            if p.done > 0 {
+                credits::set_stage_limit(Stage::Mux, 0);
+            }
+            true
+        }))
+        .unwrap();
         assert_eq!(stages.len(), paths.len());
         assert!(paths.iter().all(|p| !p.exists()));
         for stage in stages {
@@ -332,7 +343,7 @@ fn zero_mux_headroom_preserves_the_whole_prefix_and_opus_tail() {
         }
         let shared = start.elapsed();
         let receipt = credits::receipt();
-        assert!(receipt.stage(Stage::Mux).denied > 0 && receipt.stage(Stage::Write).peak > 0);
+        assert!(receipt.stage(Stage::Mux).denied > before.stage(Stage::Mux).denied && receipt.stage(Stage::Write).peak > 0);
         assert_eq!(receipt.live, 0);
         let reference = dir.path().join("solo.mp4");
         let start = std::time::Instant::now();
