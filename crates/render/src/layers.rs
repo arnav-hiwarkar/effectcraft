@@ -200,10 +200,6 @@ impl<'a> Renderer<'a> {
     }
 
     /// Buffer pixel → output pixel matrix for the layer at the context time.
-    fn buf_matrix(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf) -> Mat3 {
-        self.window_matrix(ctx, layer, SourceWindow::of(buf))
-    }
-
     fn window_matrix(&self, ctx: &EvalCtx, layer: &Layer, window: SourceWindow) -> Mat3 {
         #[cfg(test)]
         WINDOW_MATRICES.with(|n| n.set(n.get() + 1));
@@ -264,12 +260,7 @@ impl<'a> Renderer<'a> {
         (outer, t.unwrap_or(ctx.time + shift))
     }
 
-    /// [`Self::buf_matrix`] for the motion-blur sub-sample `dt` seconds into the shutter: the
-    /// layer moves if it is motion blurred, the collapsed precomps above it if theirs are.
-    fn buf_matrix_at(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, dt: f64) -> Mat3 {
-        self.window_matrix_at(ctx, layer, SourceWindow::of(buf), dt)
-    }
-
+    /// Placement at `dt` seconds into the shutter, including any blurred enclosing precomps.
     fn window_matrix_at(&self, ctx: &EvalCtx, layer: &Layer, window: SourceWindow, dt: f64) -> Mat3 {
         if self.through_lost || self.links().next().is_none() {
             return self.window_matrix(&ctx.at(ctx.time + Tick::from_seconds_f64(dt)), layer, window);
@@ -489,6 +480,10 @@ impl<'a> Renderer<'a> {
     /// at least Samples Per Frame and at most the comp's Adaptive Sample Limit; a layer that
     /// does not move within the shutter is drawn once.
     fn mb_samples(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf) -> usize {
+        self.window_samples(ctx, layer, SourceWindow::of(buf))
+    }
+
+    fn window_samples(&self, ctx: &EvalCtx, layer: &Layer, window: SourceWindow) -> usize {
         if self.paired_effect_source_for(ctx, layer).is_some() || !self.blurred(ctx, layer) {
             return 1;
         }
@@ -496,7 +491,7 @@ impl<'a> Renderer<'a> {
         if self.independent_2d(ctx, layer) && layer.transform().is_some_and(|tr| !tr.any_animated()) {
             return 1;
         }
-        let travel = self.shutter_travel(ctx, layer, buf);
+        let travel = self.window_shutter_travel(ctx, layer, window);
         if travel < 1e-3 {
             return 1;
         }
@@ -534,10 +529,6 @@ impl<'a> Renderer<'a> {
 
     /// Largest distance (output pixels) a corner of the layer buffer moves during the shutter,
     /// measured along the path at a few points.
-    fn shutter_travel(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf) -> f64 {
-        self.window_shutter_travel(ctx, layer, SourceWindow::of(buf))
-    }
-
     fn window_shutter_travel(&self, ctx: &EvalCtx, layer: &Layer, window: SourceWindow) -> f64 {
         let shutter = self.shutter(ctx);
         Self::corner_travel(window, |i| self.window_matrix_at(ctx, layer, window, shutter.offset(i, SHUTTER_PROBES)))
@@ -546,17 +537,18 @@ impl<'a> Renderer<'a> {
     fn corner_travel(window: SourceWindow, mut matrix: impl FnMut(usize) -> Mat3) -> f64 {
         let (w, h) = (window.size[0] as f64, window.size[1] as f64);
         let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h), (w * 0.5, h * 0.5)];
-        let mut prev: Option<Vec<effectcraft_geom::Vec2>> = None;
-        let mut travel = vec![0.0f64; corners.len()];
-        for i in 0..SHUTTER_PROBES {
+        let mut points = |i| {
             let m = matrix(i);
-            let pts: Vec<_> = corners.iter().map(|&(x, y)| m.apply(vec2(x, y))).collect();
-            if let Some(p) = &prev {
-                for (k, (a, b)) in p.iter().zip(&pts).enumerate() {
-                    travel[k] += (b.x - a.x).hypot(b.y - a.y);
-                }
+            corners.map(|(x, y)| m.apply(vec2(x, y)))
+        };
+        let mut prev = points(0);
+        let mut travel = corners.map(|_| 0.0_f64);
+        for i in 1..SHUTTER_PROBES {
+            let pts = points(i);
+            for (k, (a, b)) in prev.iter().zip(&pts).enumerate() {
+                travel[k] += (b.x - a.x).hypot(b.y - a.y);
             }
-            prev = Some(pts);
+            prev = pts;
         }
         travel.into_iter().fold(0.0, f64::max)
     }
@@ -611,12 +603,42 @@ impl<'a> Renderer<'a> {
 
     fn placement_at(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, samples: usize) -> Placement {
         let (sampling, seed) = (self.sampling(layer), layer.id.0 as u32);
-        if samples <= 1 {
-            return Placement { matrices: vec![self.buf_matrix(ctx, layer, buf)], sampling, seed };
-        }
-        let sh = self.shutter(ctx);
-        let matrices = (0..samples).map(|i| self.buf_matrix_at(ctx, layer, buf, sh.offset(i, samples))).collect();
+        let matrices = self.placement_matrices(ctx, layer, SourceWindow::of(buf), samples).collect();
         Placement { matrices, sampling, seed }
+    }
+
+    fn placement_matrices<'b>(&'b self, ctx: &'b EvalCtx, layer: &'b Layer, window: SourceWindow, samples: usize) -> impl Iterator<Item = Mat3> + 'b {
+        let shutter = (samples > 1).then(|| self.shutter(ctx));
+        (0..samples.max(1)).map(move |i| {
+            if let Some(shutter) = shutter {
+                self.window_matrix_at(ctx, layer, window, shutter.offset(i, samples))
+            } else {
+                self.window_matrix(ctx, layer, window)
+            }
+        })
+    }
+
+    /// Compare the placement of an unprocessed 2D solid at two times without drawing its pixels.
+    /// This proves geometry only. The caller must separately prove visibility, opacity, source
+    /// and matte equality and exclude masks, styles, effects, proxies and expressions.
+    pub fn same_solid_placement(&self, ctx: &EvalCtx, layer: &Layer, other: Tick) -> bool {
+        let LayerSource::Solid { item } = layer.source else { return false };
+        let Some(ItemKind::Solid(solid)) = self.project.item(item).map(|i| &i.kind) else { return false };
+        if !self.independent_2d(ctx, layer) {
+            return false;
+        }
+        let (scale, w, h) = super::pipeline::solid_size(solid.width, solid.height, self.opts.scale);
+        let window = SourceWindow { size: [w, h], offset: [0.0; 2], scale };
+        let other = ctx.at(other);
+        let samples = self.window_samples(ctx, layer, window);
+        if samples == 0 || samples != self.window_samples(&other, layer, window) {
+            return false;
+        }
+        let first = self.placement_matrices(ctx, layer, window, samples);
+        let second = self.placement_matrices(&other, layer, window, samples);
+        first.zip(second).all(|(a, b)| {
+            a.0.iter().flatten().zip(b.0.iter().flatten()).all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits())
+        })
     }
 
     /// Draw a processed layer into `target` (transform, motion blur) with `mode`/`opacity`.
@@ -1119,9 +1141,11 @@ impl<'a> Renderer<'a> {
     pub(crate) fn make_adjustment_matte(&self, ctx: &EvalCtx, layer: &Layer, size: (u32, u32)) -> Option<Coverage> {
         let mut foot = self.source(ctx, layer)?;
         let _ = masks::apply(ctx, layer, &mut foot, self.mask_blur(ctx, layer));
+        // A declined crop must not evaluate a stateful transform a second time.
+        let placement = self.placement(ctx, layer, &foot);
         let whole = || {
             let mut image = Image::new(size.0, size.1);
-            self.place(ctx, layer, &foot, &mut image, BlendMode::Normal, 1.0);
+            self.place_changed(&placement, &foot, &mut image, PlacementBlend { mode: BlendMode::Normal, opacity: 1.0, quantize: None });
             self.apply_track_matte(ctx, layer, &mut image, None, None);
             Coverage { image, x: 0, y: 0 }
         };
@@ -1129,7 +1153,7 @@ impl<'a> Renderer<'a> {
         if layer.blend_mode.is_stencil() {
             return Some(whole());
         }
-        let Some(crop) = self.isolated_crop(size, &self.placement(ctx, layer, &foot), &foot, 1.0) else { return Some(whole().trimmed()) };
+        let Some(crop) = self.isolated_crop(size, &placement, &foot, 1.0) else { return Some(whole().trimmed()) };
         let matte = layer.track_matte.and_then(|tm| ctx.comp.layer(tm.layer).filter(|m| m.id != layer.id).map(|m| (m, tm.kind)));
         let (image, x, y) = match matte {
             Some(matte) => self.matte_crop(ctx, matte, crop, size),

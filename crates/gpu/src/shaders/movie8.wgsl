@@ -57,7 +57,8 @@ fn movie_pixel(x: u32, y: u32) -> vec4<f32> {
 // One invocation owns eight columns of two rows, including one complete
 // word in each chroma plane. RGBA has no row padding.
 @compute @workgroup_size(8, 8)
-fn movie8(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn movie8(@builtin(global_invocation_id) local_id: vec3<u32>) {
+    let gid = movie_invocation(local_id);
     let w = Y.size.x;
     let h = Y.size.y;
     let x0 = gid.x * 8u;
