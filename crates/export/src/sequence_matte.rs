@@ -24,7 +24,6 @@ impl Matte {
             || cx.output.channels != Channels::Alpha
             || !matches!(cx.output.format, OutputFormat::PngSequence | OutputFormat::ExrSequence)
             || cx.sink.is_some()
-            || cx.options.kept.is_some()
             || cx.options.staged_timeline
             || !crate::switch::Exact::MatteReuse.on()
         {
