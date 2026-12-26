@@ -469,13 +469,17 @@ enum PlaneSource {
 enum PendingPicture<'a> {
     Planar(Pending420<'a>),
     Mapped(Pending420<'a, effectcraft_render::SurfaceLease>),
+    SurfaceCopy(Pending420<'a, Vec<u8>>),
 }
 
 fn valid_surface(lease: &effectcraft_render::SurfaceLease, format: SurfaceFormat, (w, h): (u32, u32)) -> bool {
-    if lease.size != (w, h) || lease.format != format || w == 0 || h == 0 || !w.is_multiple_of(2) || !h.is_multiple_of(2) {
+    lease.size == (w, h) && lease.format == format && valid_surface_bytes(lease.bytes(), format, (w, h))
+}
+
+fn valid_surface_bytes(bytes: &[u8], format: SurfaceFormat, (w, h): (u32, u32)) -> bool {
+    if w == 0 || h == 0 || !w.is_multiple_of(2) || !h.is_multiple_of(2) {
         return false;
     }
-    let bytes = lease.bytes();
     let pixels = u64::from(w) * u64::from(h);
     let Some(samples) = pixels.checked_add(pixels / 2) else { return false };
     if format != SurfaceFormat::P010Le {
@@ -1938,12 +1942,16 @@ impl<'a> Cx<'a> {
     fn start_yuv420(&self, comp: &Comp, i: u64, size: (u32, u32), source: PlaneSource, on: crate::JobRenderer) -> Option<PendingPicture<'_>> {
         let FrameSample::Progressive(t) = self.job.settings.sample(comp, i) else { return None };
         if !self.takes_planes(comp, size) {
-            // Never retry at the unscaled planar dimensions. A declined lease
-            // must go through frame_on, including the CPU output-module filter.
+            // Retry only at the requested output size. A transient slot can
+            // keep the filter on the device even when both leases are pinned.
             let resize = self.surface_resize(comp, size, source)?;
             let PlaneSource::Surface(format) = source else { return None };
             let r = self.renderer_on(on);
-            return r.active_accel()?.comp_frame_resized_surface(&r, self.job.comp, t, comp.background, format, resize).map(PendingPicture::Mapped);
+            let accel = r.active_accel()?;
+            if let Some(surface) = accel.comp_frame_resized_surface(&r, self.job.comp, t, comp.background, format, resize) {
+                return Some(PendingPicture::Mapped(surface));
+            }
+            return accel.comp_frame_resized_surface_copy(&r, self.job.comp, t, comp.background, format, resize).map(PendingPicture::SurfaceCopy);
         }
         let r = self.renderer_on(on);
         let accel = r.active_accel()?;
@@ -1980,6 +1988,14 @@ impl<'a> Cx<'a> {
             PendingPicture::Planar(pending) => {
                 let p = pending.finish().filter(|p| p.fits(w, h) && source.accepts(p))?;
                 Pixels::Yuv420(source.output(), p)
+            }
+            PendingPicture::SurfaceCopy(pending) => {
+                let PlaneSource::Surface(format) = source else { return None };
+                let bytes = pending.finish()?;
+                if !valid_surface_bytes(&bytes, format, (w, h)) {
+                    return None;
+                }
+                Pixels::Surface(format, bytes)
             }
             PendingPicture::Mapped(pending) => {
                 let PlaneSource::Surface(format) = source else { return None };
@@ -4277,7 +4293,20 @@ mod tests {
                 assert_eq!(resize.quality, ResizeQuality::High);
                 let size = resize.size;
                 let bytes = (size.0 * size.1 * 3 / 2) as usize;
-                (k != 7).then(|| Pending420::new(move || Some(effectcraft_render::SurfaceLease { format, size, storage: Box::new(vec![k; bytes]) })))
+                (k != 7 && k != 9).then(|| Pending420::new(move || Some(effectcraft_render::SurfaceLease { format, size, storage: Box::new(vec![k; bytes]) })))
+            }
+            fn comp_frame_resized_surface_copy(
+                &self,
+                _: &Renderer,
+                _: effectcraft_project::ItemId,
+                t: Tick,
+                _: [f32; 3],
+                _: SurfaceFormat,
+                resize: SurfaceResize,
+            ) -> Option<Pending420<'_, Vec<u8>>> {
+                let k = FrameRate::FPS_25.frame_at(t) as u8;
+                let len = (resize.size.0 * resize.size.1 * 3 / 2) as usize;
+                (k == 9).then(|| Pending420::new(move || Some(vec![k; len])))
             }
             fn supports_effect(&self, _: &str) -> bool {
                 false
@@ -4397,6 +4426,13 @@ mod tests {
         })
         .unwrap();
         assert_eq!(sent, [6, 7, 8]);
+        cx.send_planes(comp, &[9], &Held::new(), (8, 4), input, |k, px| {
+            let Pixels::Surface(f, bytes) = px.as_ref() else { panic!("lost resized copy") };
+            assert_eq!(*f, format);
+            assert_eq!(bytes.as_slice(), &[k as u8; 8 * 4 * 3 / 2]);
+            true
+        })
+        .unwrap();
     }
 
     /// An accelerator whose planes come back converted to 4:2:0 after a short wait (the GPU).
