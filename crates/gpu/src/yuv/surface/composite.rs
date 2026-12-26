@@ -1,4 +1,4 @@
-//! Consume a final pixel-aligned Normal layer in the 4:2:0 packer. This
+//! Consume a final translated Normal layer in the 4:2:0 packer. This
 //! removes the intermediate RGBA32F write and read, even with a complex
 //! backdrop. Keep the ordinary walk available on every admission failure.
 
@@ -114,7 +114,7 @@ pub(super) fn render(e: &mut Enc, pipe: &YuvPipe, r: &Renderer, comp: ItemId, t:
         pipe.composite_pipe(&e.g.device, semiplanar)?.bind(e, &src, size, layer)
     });
     if composite.is_none() {
-        // A fractional transform or unavailable pipeline must not cause
+        // An unsupported transform or unavailable pipeline must not cause
         // another frame request, upload or layer render.
         canvas = walk::place_uploaded(e, &canvas, &src, &at, BlendMode::Normal, opacity, levels);
         if let Some(levels) = levels {
@@ -162,14 +162,15 @@ fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option<(P
     Some((at, src, opacity))
 }
 
-fn origin(at: &Placement, src: &GpuImage, size: (u32, u32)) -> Option<[i32; 2]> {
+fn origin(at: &Placement, src: &GpuImage, size: (u32, u32)) -> Option<[f32; 2]> {
     let [m] = at.matrices.as_slice() else { return None };
     let [[a, b, x], [c, d, y], last] = m.0;
     if matches!(at.sampling, Sampling::Bicubic)
         || [a, b, c, d] != [1.0, 0.0, 0.0, 1.0]
         || last != [0.0, 0.0, 1.0]
-        || x.fract() != 0.0
-        || y.fract() != 0.0
+        || !x.is_finite()
+        || !y.is_finite()
+        || (!matches!(at.sampling, Sampling::Bilinear) && (x.fract() != 0.0 || y.fract() != 0.0))
         || x >= f64::from(size.0)
         || y >= f64::from(size.1)
         || x <= -f64::from(src.width)
@@ -177,11 +178,12 @@ fn origin(at: &Placement, src: &GpuImage, size: (u32, u32)) -> Option<[i32; 2]> 
     {
         return None;
     }
-    Some([x as i32, y as i32])
+    // Match the precision of the inverse translation uploaded by warp_plan.
+    Some([x as f32, y as f32])
 }
 
 struct LayerInput {
-    origin: [i32; 2],
+    origin: [f32; 2],
     opacity: f32,
     levels: Option<f32>,
     clear: bool,
@@ -194,15 +196,19 @@ impl CompositePipe {
         if (extent.width, extent.height) != (src.width, src.height) {
             return None;
         }
+        // Each fractional axis extends the footprint by one pixel and
+        // requires two taps. Aligned axes need no interpolation.
+        let dx = u32::from(x.fract() != 0.0);
+        let dy = u32::from(y.fract() != 0.0);
         let params = [
-            x as u32,
-            y as u32,
+            x.to_bits(),
+            y.to_bits(),
             opacity.to_bits(),
             levels.unwrap_or(0.0).to_bits(),
             levels.map_or(0.0, |l| 1.0 / l).to_bits(),
             u32::from(clear),
-            0,
-            0,
+            dx,
+            dy,
         ];
         let uniform = e.g.buffer_init(Some("surface layer"), bytemuck::cast_slice(&params), wgpu::BufferUsages::UNIFORM);
         e.uses(src);
@@ -215,12 +221,13 @@ impl CompositePipe {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
             ],
         });
-        let span = |start: i32, len: u32, bound: u32| {
-            let start = i64::from(start);
-            (i64::from(bound).min(start + i64::from(len)) - start.max(0)).max(0) as u64
+        let span = |start: f32, len: u32, bound: u32| {
+            let end = start.ceil() as i64 + i64::from(len);
+            (i64::from(bound).min(end) - (start.floor() as i64).max(0)).max(0) as u64
         };
         let backdrop = if clear { 0 } else { u64::from(size.0) * u64::from(size.1) };
-        let loads = backdrop + span(x, src.width, size.0) * span(y, src.height, size.1);
+        let taps = u64::from((1 + dx) * (1 + dy));
+        let loads = backdrop + taps * span(x, src.width, size.0) * span(y, src.height, size.1);
         Some(Composite { semiplanar: self.semiplanar, pipeline: self.pipeline.clone(), group, loads })
     }
 }
@@ -275,8 +282,20 @@ mod tests {
             let mut top = s.footage(40, 24);
             set(&mut top, "transform/opacity", Value::Scalar(73.0));
             s.push(top);
-            for (x, admitted) in [(13.0, true), (f64::from(w) - 8.0, true), (30.25, false)] {
-                set(&mut s.p.comp_mut(s.cid).unwrap().layers[0], "transform/position", v3(x, 24.0));
+            // The 40x24 layer is anchored at (20, 12). Count the visible
+            // filter footprint, including transparent taps at either edge.
+            for (x, y, taps) in [
+                (13.0, 24.0, Some(33 * 22_u64)),
+                (f64::from(w) - 8.0, 24.0, Some(28 * 22)),
+                (30.25, 24.0, Some(41 * 22 * 2)),
+                (13.0, 24.25, Some(33 * 22 * 2)),
+                (1.25, 24.25, Some(22 * 22 * 4)),
+                (f64::from(w) - 1.25, 24.25, Some(22 * 22 * 4)),
+                (30.25, 24.0, None),
+            ] {
+                let layer = &mut s.p.comp_mut(s.cid).unwrap().layers[0];
+                layer.switches.sampling = if taps.is_some() { effectcraft_project::Sampling::Bilinear } else { effectcraft_project::Sampling::Bicubic };
+                set(layer, "transform/position", v3(x, y));
                 let source = Counted::default();
                 let mut r = Renderer::new(&s.p, &source, RenderOpts { backend: Backend::Gpu, ..opts() });
                 r.accel = Some(gpu);
@@ -286,7 +305,7 @@ mod tests {
                     let pending = start_for(&mut Enc::new(g), pipe, (w, 34), bg, conversion(format), packing, |e| {
                         if fuse {
                             let input = render(e, pipe, &r, s.cid, Tick::ZERO, (w, 34), true)?;
-                            assert_eq!(input.composite.is_some(), admitted, "{depth:?} at {x}");
+                            assert_eq!(input.composite.is_some(), taps.is_some(), "{depth:?} at {x},{y}");
                             Some(input)
                         } else {
                             walk::render(e, &r, s.cid, Tick::ZERO).map(MovieInput::from)
@@ -300,12 +319,13 @@ mod tests {
                 let before = g.packed_movie_traffic();
                 let got = pack(true);
                 let reads = g.packed_movie_traffic().texture_reads - before.texture_reads;
-                if admitted {
+                if let Some(taps) = taps {
                     let full = 16 * u64::from(w) * 34;
                     assert!(if backdrop { reads > full } else { reads < full });
+                    assert_eq!(reads, 16 * taps + if backdrop { full } else { 0 }, "{depth:?} at {x},{y}");
                 }
-                assert_eq!(source.0.load(Ordering::Relaxed), requests, "repeated source read at {x}");
-                assert_eq!(got, expected, "{depth:?} at {x}");
+                assert_eq!(source.0.load(Ordering::Relaxed), requests, "repeated source read at {x},{y}");
+                assert_eq!(got, expected, "{depth:?} at {x},{y}");
             }
         }
     }
@@ -320,12 +340,15 @@ mod tests {
         let bg = [0.17, 0.41, 0.83];
         // Exercise a partial luma word, a partial chroma word, a full
         // workgroup and both odd-axis fallbacks on translucent footage.
-        for (w, h) in [(66, 18), (70, 18), (128, 32), (67, 18), (68, 17)] {
+        for (w, h, pan) in [(66, 18, false), (70, 18, false), (70, 18, true), (128, 32, false), (67, 18, false), (68, 17, false)] {
             let mut s = Scene::new(BitDepth::Bpc32);
             s.comp.width = w;
             s.comp.height = h;
             *s.p.comp_mut(s.cid).unwrap() = s.comp.clone();
-            let top = s.footage(w, h);
+            let mut top = s.footage(w, h);
+            if pan {
+                set(&mut top, "transform/position", v3(34.3, 9.6));
+            }
             s.push(top);
             let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
             r.accel = Some(gpu);

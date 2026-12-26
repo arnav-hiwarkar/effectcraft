@@ -56,7 +56,7 @@ release before reuse. No such contract exists in v1.
 
 ## Planar encoder inputs
 
-A native hardware GPU can fuse the final pixel-aligned Normal layer
+A native hardware GPU can fuse the final translated Normal layer
 when producing separate Y, U and V planes for a software encoder or
 when the hardware surface queue is full. This path requires no helper
 or surface lease. It preserves the existing low-aligned ten-bit words
@@ -67,8 +67,13 @@ cannot identify the packing.
 
 Odd planar frames and mean-colour chroma keep the original conversion.
 Odd hardware surfaces are still refused. Software GPU adapters keep the
-ordinary renderer. A fractional transform or unavailable fused pipeline
-uses the prepared layer in the original warp.
+ordinary renderer. Both layouts admit integer translations and bilinear
+pans. Each fractional axis adds one pixel to the filter footprint before
+clipping. The shader samples one texel for an aligned draw, two for a
+one-axis pan and four for diagonal motion. Exterior taps are transparent.
+Bicubic sampling, fractional nearest-neighbour placement, scaling,
+rotation, multiple shutter samples and an unavailable fused pipeline
+use the prepared layer in the original warp.
 
 ## Byte ledger
 
@@ -89,7 +94,7 @@ held capacity add no copy by themselves.
 | VT planar scratch to CoreVideo | 2A | 2A | 0 | 0 |
 | Through VT input, 8-bit / 10-bit | 32.5 / 49 | 29.5 / 43 | 26.5 / 37 | 23.5 / 31 |
 
-For the final pixel-aligned Normal draw, compare the whole sequence
+For the final translated Normal draw, compare the whole sequence
 from the backdrop onward. Fusing this draw into either packing kernel removes
 the full float canvas write and subsequent read, 32 logical bytes per
 pixel. A sole visible layer also saves the 16-byte transparent backdrop
