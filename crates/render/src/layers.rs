@@ -686,8 +686,8 @@ impl<'a> Renderer<'a> {
         self.place_changed(&self.placement(ctx, layer, buf), buf, target, PlacementBlend { mode, opacity, quantize: None });
     }
 
-    /// [`Self::place`], returning the target pixels it changed when the warp tracked them (then
-    /// also quantised to `quantize` levels; see [`composite_warp_changed`]).
+    /// [`Self::place`], returning the target pixels it changed when tracked.
+    /// Only single-matrix warps also apply `quantize` in the same pass.
     fn place_changed(&self, pl: &Placement, buf: &Buf, target: &mut Image, blend: PlacementBlend) -> Option<[u32; 4]> {
         let PlacementBlend { mode, opacity, quantize } = blend;
         let opts = WarpOpts { sampling: pl.sampling, opacity, mode, seed: pl.seed, clip: self.clip.map(|c| c.to_rect()) };
@@ -696,8 +696,8 @@ impl<'a> Renderer<'a> {
         }
         // Sub-samples sum straight into one buffer (each warp is row-parallel).
         let mut source = WarpSource::new(&buf.img);
-        if source.blend_shutter(target, &pl.matrices, &opts) {
-            return None;
+        if let Some(changed) = source.blend_shutter_changed(target, &pl.matrices, &opts) {
+            return Some(changed);
         }
         // Like the whole shutter below, average all samples before applying opacity,
         // blend mode and the caller's eventual quantisation.
@@ -839,7 +839,7 @@ impl<'a> Renderer<'a> {
             return Region::Empty;
         }
         match self.place_changed(&pl, buf, canvas.image(), blend) {
-            Some(_) if quantize.is_some() => Region::Empty,
+            Some(_) if quantize.is_some() && pl.matrices.len() == 1 => Region::Empty,
             drawn => narrow(footprint, drawn),
         }
     }

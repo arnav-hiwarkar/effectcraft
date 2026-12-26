@@ -148,8 +148,15 @@ impl<'a> WarpSource<'a> {
     /// Accumulate an affine shutter in row scratch and blend each row once.
     /// A refusal leaves the target unchanged. The caller still owns quantisation.
     pub fn blend_shutter(&mut self, dst: &mut Image, matrices: &[Mat3], opts: &WarpOpts) -> bool {
+        self.blend_shutter_changed(dst, matrices, opts).is_some()
+    }
+
+    /// As [`Self::blend_shutter`], returning a half-open rectangle enclosing
+    /// all writes. An empty rectangle means a completed transparent shutter.
+    /// Only `None` requests fallback. Quantisation still belongs to the caller.
+    pub fn blend_shutter_changed(&mut self, dst: &mut Image, matrices: &[Mat3], opts: &WarpOpts) -> Option<[u32; 4]> {
         if matrices.len() < 2 || opts.mode.is_stencil() || opts.clip.is_some() || self.src.is_empty() {
-            return false;
+            return None;
         }
         // Finish planning every sample before touching the destination. A late
         // singular transform must send the *entire* shutter to the fallback.
@@ -158,16 +165,16 @@ impl<'a> WarpSource<'a> {
         let affine = |m: &Mat3| m.is_affine() && m.0.iter().flatten().all(|x| x.is_finite());
         for (m, count) in shutter_runs(matrices) {
             if !affine(m) {
-                return false;
+                return None;
             }
-            let Some(mut inv) = m.inverse().filter(affine) else { return false };
+            let mut inv = m.inverse().filter(affine)?;
             let Some(at) = Landing::new((dst.width, dst.height), self.src, m, None) else { continue };
             if at.cols.is_empty() || at.y.is_empty() {
                 continue;
             }
             let depth = warp_level(m, &mut inv, self.src.width, self.src.height);
             if !affine(&inv) {
-                return false;
+                return None;
             }
             let (img, tiles) = self.level_at(depth);
             let skip_clear = opts.sampling == Sampling::Bilinear && !is_whole_shift(&inv);
@@ -179,7 +186,7 @@ impl<'a> WarpSource<'a> {
         }
         let [left, top, right, bottom] = bounds;
         if samples.is_empty() {
-            return true;
+            return Some([0; 4]);
         }
         // All mip levels are stable now. Preserve each warp's sampling origin
         // and the original matrix order, including the weight of absent samples.
@@ -206,30 +213,38 @@ impl<'a> WarpSource<'a> {
         let k = 1.0 / matrices.len() as f32;
         let stride = dst.width as usize;
         let band = (bottom - top).div_ceil(rayon::current_num_threads().saturating_mul(4));
-        dst.data[top * stride..bottom * stride].par_chunks_mut(stride).enumerate().with_min_len(band).for_each_init(
-            || vec![[0.0; 4]; right - left],
-            |scratch, (i, dst)| {
-                let y = top + i;
-                // A diagonal sweep can span the canvas while covering only
-                // a few pixels on each row. Draw reports every scratch write,
-                // including samples that subsequently cancel in the sum.
-                let mut touched = RowSpan::NONE;
-                for (range, row, count) in &rows {
-                    if range.contains(&y) {
-                        let span = row.draw(y, scratch, left, &ShutterSum { weight: k, count: *count });
-                        touched.a = touched.a.min(span.a);
-                        touched.b = touched.b.max(span.b);
+        let changed = dst.data[top * stride..bottom * stride]
+            .par_chunks_mut(stride)
+            .enumerate()
+            .with_min_len(band)
+            .map_init(
+                || vec![[0.0; 4]; right - left],
+                |scratch, (i, dst)| {
+                    let y = top + i;
+                    // A diagonal sweep can span the canvas while covering only
+                    // a few pixels on each row. Draw reports every scratch write,
+                    // including samples that subsequently cancel in the sum.
+                    let mut touched = RowSpan::NONE;
+                    for (range, row, count) in &rows {
+                        if range.contains(&y) {
+                            let span = row.draw(y, scratch, left, &ShutterSum { weight: k, count: *count });
+                            touched.a = touched.a.min(span.a);
+                            touched.b = touched.b.max(span.b);
+                        }
                     }
-                }
-                let RowSpan { a, b } = touched;
-                if a < b {
-                    let sum = &mut scratch[a - left..b - left];
-                    Image::blend_span(&mut dst[a..b], sum, (a, y), opts.mode, opts.opacity, opts.seed);
-                    sum.fill([0.0; 4]);
-                }
-            },
-        );
-        true
+                    let RowSpan { a, b } = touched;
+                    if a < b {
+                        let sum = &mut scratch[a - left..b - left];
+                        Image::blend_span(&mut dst[a..b], sum, (a, y), opts.mode, opts.opacity, opts.seed);
+                        sum.fill([0.0; 4]);
+                        [a, y, b, y + 1]
+                    } else {
+                        [0; 4]
+                    }
+                },
+            )
+            .reduce(|| [0; 4], union);
+        Some(changed.map(|v| v as u32))
     }
 
     /// A small affine placement on transparent black and its canvas origin. One
@@ -1870,6 +1885,32 @@ mod tests {
                         "{mode:?} {sampling:?} {w}x{h}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn sparse_shutter_reports_only_the_painted_part_of_a_large_plane() {
+        let mut src = Image::new(321, 181);
+        for y in 86..95 {
+            for x in 154..167 {
+                src.data[y * 321 + x] = [0.25, 0.5, 0.75, 1.0];
+            }
+        }
+        let about = |angle, scale| {
+            Mat3::translate(vec2(160.0, 90.0)) * Mat3::rotate_deg(angle) * Mat3::scale(vec2(scale, scale)) * Mat3::translate(vec2(-160.0, -90.0))
+        };
+        let mats = [about(0.0, 1.0), about(38.0, 1.25), about(-13.0, 0.33)];
+        let mut dst = Image::new(321, 181);
+        let [l, t, r, b] = WarpSource::new(&src).blend_shutter_changed(&mut dst, &mats, &WarpOpts::default()).unwrap();
+        assert!(l < r && t < b && (r - l) * (b - t) < dst.width * dst.height / 4);
+        let mut reference = Image::new(dst.width, dst.height);
+        for m in &mats {
+            accumulate_warp(&mut reference, &src, m, Sampling::Bilinear, 1.0 / mats.len() as f32);
+        }
+        assert_eq!(dst.data, reference.data);
+        for (i, p) in dst.data.iter().enumerate() {
+            let (x, y) = (i as u32 % dst.width, i as u32 / dst.width);
+            assert!(p[3] == 0.0 || (l..r).contains(&x) && (t..b).contains(&y));
         }
     }
 
