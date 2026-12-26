@@ -543,3 +543,40 @@ fn echoes_of_a_mostly_empty_precomp_match_and_take_less_memory() {
     assert!(worst <= 1e-4, "{worst}");
     assert!(some < all, "{some} of {all} bytes");
 }
+
+#[test]
+fn odd_rotated_landings_cover_every_drawn_pixel_without_filling_offscreen_shutter_gaps() {
+    use effectcraft_geom::{Mat3, vec2};
+    use effectcraft_raster::{Sampling, WarpOpts, composite_warp};
+
+    let buf = crate::Buf { img: crate::Image::filled(17, 9, [0.7; 4]), offset: [0.0; 2], scale: 1.0 };
+    let (w, h) = (103, 57);
+    let bounds = |matrices| {
+        let at = crate::Placement { matrices, sampling: Sampling::Bicubic, seed: 0 };
+        crate::layers::land_rect(&at, &buf, w, h)
+    };
+    // Both rectangles are outside positive edges, but their union crosses the canvas.
+    let right = Mat3::translate(vec2(130.0, 2.0));
+    let below = Mat3::translate(vec2(2.0, 90.0));
+    let empty = bounds(vec![right, below]);
+    assert!(empty.x0 == empty.x1 || empty.y0 == empty.y1);
+    for (angle, x, y) in [(31.5, 5.25, 11.5), (-89.75, 101.5, 54.25), (151.0, 38.75, 33.5)] {
+        let m = Mat3::layer_2d(vec2(8.5, 4.5), vec2(x, y), vec2(-193.0, 71.0), angle);
+        let r = bounds(vec![right, m, below]);
+        assert_eq!(r, bounds(vec![m]));
+        let mut drawn = crate::Image::new(w, h);
+        composite_warp(&mut drawn, &buf.img, &m, &WarpOpts { sampling: Sampling::Bicubic, ..Default::default() });
+        assert!(drawn.data.iter().any(|p| p[3] > 0.0));
+        for (i, p) in drawn.data.iter().enumerate().filter(|(_, p)| p[3] != 0.0) {
+            let (x, y) = (i as u32 % w, i as u32 / w);
+            assert!(r.x0 <= x && x < r.x1 && r.y0 <= y && y < r.y1, "{p:?} at {x},{y} outside {r:?}");
+        }
+    }
+
+    // All four projected corners can be finite even when the horizon crosses the source.
+    let horizon = Mat3([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-0.125, 0.0, 1.0]]);
+    let overflow = Mat3::scale(vec2(f64::MAX, 1.0));
+    for m in [horizon, overflow, Mat3::translate(vec2(f64::NAN, 1.0))] {
+        assert_eq!(bounds(vec![m]), crate::color::PxRect { x0: 0, y0: 0, x1: w, y1: h });
+    }
+}
