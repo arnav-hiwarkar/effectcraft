@@ -74,6 +74,7 @@ fn pre_expression_self_reads_use_the_current_snapshot_only() {
 fn nested_reads_use_the_child_timeline_and_reject_replaced_projects() {
     let mut f = fx();
     f.set_expr(f.a, ROT, "var sum = 0; for (var i = 1; i <= 20; i++) sum += valueAtTime(time - i / 1000); sum");
+    f.p.comp_mut(f.cid).unwrap().layers.retain(|l| l.id == f.a);
     let mut outer = super::Comp::new(200, 100, super::FrameRate::FPS_30, secs(2.0));
     let child = build::layer(&mut f.p, &outer, "Nested", super::LayerSource::Comp { item: f.cid }, (200, 100), None);
     outer.layers.push(child);
@@ -87,6 +88,21 @@ fn nested_reads_use_the_child_timeline_and_reject_replaced_projects() {
     assert_eq!(entries, 1);
     assert!(entries < restarts);
     assert_eq!(charged, budget);
+
+    // Exercise the renderer's precomp handoff too. A copied snapshot or
+    // replaced host here would silently undo the improvement in a real job.
+    let draw = |host: &dyn ExprHost| {
+        let mut renderer = super::Renderer::new(&p, &super::NoFootage, super::RenderOpts { motion_blur: false, ..Default::default() });
+        renderer.expr = Some(host);
+        let before = SCRIPT_RUNS.with(|n| n.get());
+        let image = renderer.comp_frame(root, secs(0.5));
+        (image, SCRIPT_RUNS.with(|n| n.get()) - before)
+    };
+    let (reference, ordinary_runs) = draw(&Expressions);
+    let (rendered, planned_runs) = draw(planned.as_ref());
+    assert!(reference.data.iter().any(|pixel| pixel[3] > 0.0));
+    assert!(reference.data == rendered.data);
+    assert!(planned_runs > 0 && planned_runs < ordinary_runs);
 
     let mut edited = p.as_ref().clone();
     let rotation = edited.comp_mut(f.cid).unwrap().layer_mut(f.a).unwrap().props.prop_mut(ROT).unwrap();
