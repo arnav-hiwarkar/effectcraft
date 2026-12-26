@@ -185,6 +185,9 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            repeats one uploaded probe surface. Intel levels 1..7, no B
                                            frames. VBR needs bitrate and CQP needs HEVC quality. See
                                            docs/tessera/intel-low-power.md.
+                                           Linux vaapi-hold-probe requests one movie upload for a static
+                                           CPU picture over 2..600 bitrate frames. No B frames. A changed
+                                           submission ends the export. See docs/tessera/hardware.md.
                                            --disk-cache: keep rendered layers and encoded frames in DIR, so
                                            the next render can reuse unchanged pictures. Bitrate-controlled
                                            video (including H.264) is reused only as a complete stream.
