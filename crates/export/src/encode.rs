@@ -330,6 +330,13 @@ pub(crate) trait VideoEncoder: Send {
     /// This encoder will see at most one complete group on the scheduled grid.
     fn single_gop(&mut self, _keyint: u64) {}
     fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>>;
+    /// Preserve allocation identity through serial hardware submissions.
+    fn encode_shared(&mut self, pixels: &Arc<Pixels>, index: u64, hints: Option<&priors::Priors>) -> Result<Vec<Packet>> {
+        match hints {
+            Some(_) => self.encode_with_priors(pixels, index, hints),
+            None => self.encode(pixels, index),
+        }
+    }
     /// Advice is scoped to this input, before any reordering. Ignoring it is always valid.
     fn encode_with_priors(&mut self, pixels: &Pixels, index: u64, _hints: Option<&priors::Priors>) -> Result<Vec<Packet>> {
         self.encode(pixels, index)
@@ -1063,7 +1070,9 @@ impl Repeats<'_> {
     ) -> Result<()> {
         let producer = self.producer;
         if !self.independent {
-            return encode_batch(encoders, frames, |v, px, k| priors::submit(producer, v, px, start + k as u64), cap, encoded, |ps| emit(PacketRun::Once(ps)));
+            return encode_batch(encoders, frames, |v, px, k| priors::submit_shared(producer, v, px, start + k as u64), cap, encoded, |ps| {
+                emit(PacketRun::Once(ps))
+            });
         }
         let mut next = start;
         let mut runs = frames.chunk_by(|a, b| Arc::ptr_eq(a, b) || self.compare.as_mut().is_some_and(|c| c.equal(a, b))).peekable();
@@ -1279,7 +1288,7 @@ fn encode_reusing(
             slot.hit();
             continue;
         }
-        let mut ps = job.timed(Stage::Encode, || priors::submit(producer, encoder, &px, i + k as u64))?;
+        let mut ps = job.timed(Stage::Encode, || priors::submit_shared(producer, encoder, &px, i + k as u64))?;
         write_video(&ps)?;
         if let Some(slot) = &*reuse {
             *reuse = match ps.as_slice() {
@@ -1827,7 +1836,7 @@ async fn movie_attempt(
                         if k != next || k >= end {
                             return Err(enc("out-of-order packed frame"));
                         }
-                        let packets = job.timed(Stage::Encode, || priors::submit(producer.as_ref(), gops.first().as_mut(), &picture, k))?;
+                        let packets = job.timed(Stage::Encode, || priors::submit_shared(producer.as_ref(), gops.first().as_mut(), &picture, k))?;
                         next += 1;
                         write_video(&mut audio, &mut mux, &packets, next, &mut capture)?;
                     }
