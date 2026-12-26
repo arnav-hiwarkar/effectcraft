@@ -15,6 +15,13 @@ fn target_bytes(r: Request, frames: u32) -> u64 {
     u64::from(r.target_kbps) * 125 * u64::from(frames) * u64::from(r.fps_den) / u64::from(r.fps_num)
 }
 
+fn movie_fits(r: Request, seed: &[HardwarePacket]) -> bool {
+    let whole = u64::from(r.frames / r.keyint);
+    let tail = (r.frames % r.keyint) as usize;
+    let bytes: u64 = seed.iter().enumerate().map(|(i, p)| p.data.len() as u64 * (whole + u64::from(i < tail))).sum();
+    bytes <= target_bytes(r, r.frames)
+}
+
 pub(super) struct Plan {
     request: Request,
     remaining: usize,
@@ -141,10 +148,7 @@ impl Hold<'_> {
                 // The last partial group starts with a key. Even if the
                 // seed fits, repeating that prefix can exceed the movie's
                 // overall target. Check before replaying a single sample.
-                let whole = u64::from(r.frames / r.keyint);
-                let tail = (r.frames % r.keyint) as usize;
-                let bytes: u64 = self.seed.iter().enumerate().map(|(i, p)| p.data.len() as u64 * (whole + u64::from(i < tail))).sum();
-                if bytes > target_bytes(r, r.frames) {
+                if !movie_fits(r, &self.seed) {
                     return Err(invalid("replayed movie exceeds payload budget"));
                 }
             }
