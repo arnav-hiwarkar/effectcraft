@@ -260,7 +260,7 @@ impl Canvas {
     /// materialize a full backing just to read a few alpha values. A refusal
     /// leaves the crop untouched for the immediate float compositor.
     pub fn preserve_byte_alpha(&mut self, crop: &mut Image, x: u32, y: u32) -> bool {
-        if !self.draws_bytes() || (!self.waiting.is_empty() && self.px.is_none() && self.window.is_none()) {
+        if !self.draws_bytes() {
             return false;
         }
         let (w, h, (left, top)) = self.storage();
@@ -268,14 +268,30 @@ impl Canvas {
         if x > w || y > h || crop.width > w - x || crop.height > h - y {
             return false;
         }
-        // Pending draws may have changed alpha. Flush into the existing byte
-        // storage or a bounded window, with their original canvas origins.
-        self.draw_waiting(None);
+        // Flush into existing writable storage or a bounded window. With a
+        // shared or clear base, replay short stacks on just the requested
+        // spans. Limit duplicate work since the original queue still draws.
+        if self.px.is_some() || self.window.is_some() {
+            self.draw_waiting(None);
+        } else if self.waiting.len() > 8 || crop.data.len().saturating_mul(self.waiting.len()) > self.pixels() / 16 {
+            return false;
+        }
         let base = self.shared.as_deref().or(self.px.as_ref());
-        crop.rows_mut().for_each(|(j, row)| {
+        crop.rows_mut().for_each_init(Vec::new, |scratch, (j, row)| {
             let start = (y as usize + j) * w as usize + x as usize;
+            let mut span = base.map(|pixels| &pixels[start..start + row.len()]);
+            if !self.waiting.is_empty() {
+                scratch.clear();
+                if let Some(pixels) = span {
+                    scratch.extend_from_slice(pixels);
+                } else {
+                    scratch.resize(row.len(), [0; 4]);
+                }
+                effectcraft_raster::warp::draw_byte_span_over(&self.waiting, y as usize + j, x as usize, scratch);
+                span = Some(scratch.as_slice());
+            }
             for (i, p) in row.iter_mut().enumerate() {
-                let alpha = base.map_or(0.0, |pixels| expand_u8(pixels[start + i])[3]);
+                let alpha = span.map_or(0.0, |pixels| expand_u8(pixels[i])[3]);
                 for v in p {
                     *v *= alpha;
                 }
@@ -662,6 +678,46 @@ mod window_tests {
             for to in [Pack::Straight, Pack::Over([0.1, 0.3, 0.4]), Pack::Alpha] {
                 assert_eq!(render(true).pack_part(WINDOW, to), reference.packed(to));
             }
+        }
+    }
+
+    #[test]
+    fn preserve_replays_only_the_crop_over_shared_or_clear_pixels_without_consuming_draws() {
+        for shared in [false, true] {
+            let build = || {
+                let mut canvas = if shared {
+                    let pixels = vec![[12, 13, 15, 67]; SIZE.0 as usize * SIZE.1 as usize];
+                    Canvas::shared(SIZE.0, SIZE.1, Arc::new(pixels)).unwrap()
+                } else {
+                    Canvas::new(SIZE.0, SIZE.1)
+                };
+                for (mode, x) in [(BlendMode::Normal, 52.5), (BlendMode::Dissolve, 55.25)] {
+                    let img = Image::filled(19, 13, [0.18, 0.2, 0.31, 0.52]);
+                    let src = Source(Arc::new(Buf { img, offset: [0.0; 2], scale: 1.0 }));
+                    let known = Known { bytes: || None, clear: || None };
+                    let at = Mat3::translate(vec2(x, 31.75));
+                    let opts = WarpOpts { mode, seed: 71, ..Default::default() };
+                    let Planned::Later(warp) = Warp::plan(SIZE, src, known, &at, &opts, Some(255.0)) else { panic!("expected pending warp") };
+                    canvas.draw(*warp);
+                }
+                canvas
+            };
+            let reference = build().finish();
+            let mut canvas = build();
+            let mut large = Image::filled(40, 30, [1.0; 4]);
+            let untouched = large.clone();
+            assert!(!canvas.preserve_byte_alpha(&mut large, 43, 25));
+            assert_eq!(large, untouched);
+            for x in [49, 60] {
+                let mut crop = Image::filled(17, 13, [1.0; 4]);
+                assert!(canvas.preserve_byte_alpha(&mut crop, x, 29));
+                for (i, p) in crop.data.iter().enumerate() {
+                    let alpha = reference.get(i64::from(x) + (i % 17) as i64, 29 + (i / 17) as i64)[3];
+                    assert_eq!(p.map(f32::to_bits), [alpha.to_bits(); 4]);
+                }
+                assert!(canvas.px.is_none() && canvas.img.is_none());
+            }
+            assert_eq!(canvas.finish(), reference);
         }
     }
 
