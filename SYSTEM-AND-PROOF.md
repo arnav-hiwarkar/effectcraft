@@ -2,6 +2,43 @@
 
 This branch combines work for evaluation. No build, throughput, quality or peak-memory result is available for the combination. The performance goals remain 10× for first exports, 50× for unchanged and revised exports, and half the peak resident memory. Measure all three separately.
 
+## Choosing a path on the integrated branch
+
+These are development switches. The timing receipt and the final job status
+tell you which work was actually performed. All speed, memory and quality
+predictions below are unmeasured. The ordinary job runs without a daemon.
+
+| Workload | How to select it | Expected benefit and principal risk |
+| --- | --- | --- |
+| Repeated animation in a first export | Set `EFFECTCRAFT_SPLICE_REPLAY=1` and `EFFECTCRAFT_TESSERA_HOLDS=1` for [full closed HEVC groups](docs/tessera/m5-loop.md). Use strict CPU render, Main 8-bit constant quality, no disk history or external encoder. | Highest potential for a looping card. Matching pictures can skip rendering, conversion and encoding. One changed interior picture, failed proof or invalid packet must prevent that replay. Audio follows destination time. |
+| An edited bitrate movie | Use `EFFECTCRAFT_TESSERA_EVEN_GROUPS=1` on both exports with a dedicated disk cache for [H.264 or AV1 MP4](docs/tessera/opus-repeat.md). | Unchanged groups can survive an edit. Quiet and busy shots lose the ability to trade bits. Compare against a fresh export under the same policy and separately against continuous rate control. |
+| Returning poses or repeated masks | Enable [exact picture holds](docs/tessera/m5-holds.md) with `EFFECTCRAFT_TESSERA_HOLDS=1`. [Static adjustment coverage](docs/tessera/m5-licm.md) can persist within a CPU job. | Separate render savings from encoder time. Pose equivalence covers only supported generated artwork. Matte retention competes with other caches. |
+| Uneven closed groups | [Available encoder dispatch](docs/tessera/m5-segments.md) uses `EFFECTCRAFT_GOP_SHARDS=1`. | Reassign work when an encoder finishes. Ordered mux can still block on a slow first group. |
+| Device packing | On native headless devices, [request direct mapping](docs/tessera/m5-leases.md) with `EFFECTCRAFT_GPU_DIRECT_MAP=1`. | A supporting adapter can omit the explicit staging copy. Mapping still transfers data to owned host planes. Device placement may regress discrete GPUs. |
+| Hardware input | A matching provider advertises [surface layouts](docs/tessera/m5-transport.md). The [CPU sink](docs/tessera/m5-binding.md) can write NV12 or P010LE directly from a resolved canvas. | [VideoToolbox](docs/tessera/m5-vtsurface.md) can read straight into pitched planes. [Linux and Windows](docs/tessera/m5-vendor.md) can avoid UV interleaving. File transport remains. |
+| Operator-installed encoders | On Linux select [SVT-AV1, libaom or Kvazaar](docs/tessera/opus-software.md) explicitly with `--video-helper`. | Limited to supported 8-bit MP4 bitrate requests. Operator supplies the executable and handles licensing. Unsupported trials can decline before submission. |
+
+Read `rendered[].timing.encoder` or the queue's `last_timing.encoder` for
+planned and muxed in-movie replays or provider input layouts. Only
+`reused_frames` counts persistent encoded hits. A planned replay can fall
+back. A completed mux write still requires final publication. Input bytes
+describe payload size, excluding driver, file and staging traffic. There
+is no dedicated interactive forecast or cross-process GPU import here.
+
+[Hardware-decoded pictures](docs/tessera/opus-keys.md) stay out of software
+disk entries. File identity still uses size and modification time. A
+replacement preserving both can escape detection. Keep original media
+outside the managed cache directory. Neither the revised rate policy nor
+decoder isolation demonstrates a general solution to stale sources.
+
+For later evaluation, compare paired exports on a single runner for demo,
+titles, cards, moving graphics, footage, heavy effects, 4K, alpha, deep
+colour and odd dimensions. Report every class, geometric mean, worst case,
+decode and peak memory separately. Include a hidden one-frame change,
+nonrepeating sound, cancellation and a cold start. Reject on stale output,
+incorrect seek, timing or precision loss. A hardware comparison needs both
+quality and size. Time paid by speculative preparation counts toward work.
+
 ## Hardware and media integration, 27 December IST
 
 The source now includes an explicit route from deep composition through 10-bit
@@ -203,15 +240,15 @@ The [CPU tile certifier](docs/tessera/cert.md) can inspect a bounded range of op
 * [Bounded CPU extraction](docs/tessera/extract.md) inside `EFFECTCRAFT_TESSERA_SINK=1` selects among equivalent crop, composite and packing programs. Unsupported geometry or precision retains the ordinary path.
 * [Encoder priors](docs/tessera/arena-1.md) now reach WebM and the hardware submission boundary. VP9 can convert one verified identical row pair. External jobs may decline suggestions without a second submission.
 * [Sparse conversion](docs/tessera/arena-3.md) defers a full picture copy until a converted Y, U or V sample changes. It grants no permission to bypass the codec.
-* [Direct NV12 and P010LE packing](docs/tessera/arena-4.md) writes into caller-owned pitched planes. This is a raster API. An opaque float canvas alone requires 16 bytes per pixel of logical input. With even dimensions, writing NV12 makes the minimum 17.5 bytes per pixel, or 19 for P010. Achieving 12–16 requires avoiding the intermediate float canvas or changing its representation.
+* [Direct NV12 and P010LE packing](docs/tessera/arena-4.md) writes into caller-owned pitched planes. Matching hardware jobs can use the raster API directly. An opaque float canvas alone requires 16 bytes per pixel of logical input. With even dimensions, writing NV12 makes the minimum 17.5 bytes per pixel, or 19 for P010. Achieving 12–16 requires avoiding the intermediate float canvas or changing its representation.
 
 All counts and byte estimates in this section describe algorithms. There are no measurements of this combination.
 
 ### Repeated groups and helper transport
 
-* [Closed-group replay](docs/tessera/arena-2.md) with `EFFECTCRAFT_SPLICE_REPLAY=1` compares every interior sample of eligible generated solids. In A B A C A, both later A groups can use previously emitted packets. The renderer and encoder stop prefetch at each boundary. Missing packets, uncertain identity or invalid slice order resume fresh encoding. Only complete closed groups of silent software HEVC Main constant quality are candidates. This is within one cold export. A short tail stays fresh. PNG shares eligibility and reserves its period analysis memory before scanning.
+* [Closed-group replay](docs/tessera/arena-2.md) with `EFFECTCRAFT_SPLICE_REPLAY=1` compares every interior sample of eligible generated solids. In A B A C A, both later A groups can use previously emitted packets. The renderer and encoder stop prefetch at each boundary. Missing packets, uncertain identity or invalid slice order resume fresh encoding. Only complete closed groups of software HEVC Main constant quality are candidates. Splice mode advances audio separately. This is within one cold export. A short tail stays fresh. PNG shares eligibility and reserves its period analysis memory before scanning.
 * [VideoToolbox controls](docs/tessera/arena-5.md) in the standalone helper distinguish average rate from quality, read back requested properties and can reject a final video byte count outside a requested tolerance. The [host calibration mode](docs/tessera/proc-vt-intent.md) requests an exact plan and checks its receipts. Matching bytes alone cannot establish visual quality.
-* [Software producer ring](docs/tessera/arena-6.md) reuses two I420 slots across threads with separate write and packet credits. The provider process still receives pipes. Installed binary compatibility, cross-process shared memory and ordinary export routing remain open.
+* [Software producer ring](docs/tessera/arena-6.md) reuses two I420 slots across threads with separate write and packet credits. The provider process still receives pipes. The Linux MP4 route is available via an explicit program path. Installed binary compatibility and cross-process shared memory remain open.
 
 These changes have no combined runtime, quality or memory measurements.
 
@@ -234,7 +271,7 @@ These are development paths. The combined revision has no build, speed, quality 
 | [`EFFECTCRAFT_STAGE_CREDITS=1`](docs/tessera/proc-credits.md) | Atomically reserve estimated bytes from decode through write and shorten the render window under pressure | The original group and audio clocks stay fixed. The one-frame progress exception prevents a hard RSS guarantee. |
 | [`EFFECTCRAFT_PROCESS_RESOURCES=1`](docs/tessera/proc-resources.md) | Limit encoder workers, estimated memory, helper sessions and optional render overlap | `EFFECTCRAFT_PROCESS_SESSIONS=0` declines new hardware sessions in this mode. Refusal happens before opening a helper. |
 | [`EFFECTCRAFT_ASYNC_IO=1`](docs/tessera/proc-io.md) | Overlap bounded native movie writes with compute. Drain before seek, final sync and publication | The muxer controls header placement. Existing-file replacement preserves the inode with journaled rollback and remains vulnerable to a crash during final copy. |
-| [`EFFECTCRAFT_GOP_SHARDS=1`](docs/tessera/proc-shards.md) | Rotate existing closed-group encoders and reserve ordered progress for the head | Independent quality groups only. Global rate history and continuous helpers stay serial. |
+| [`EFFECTCRAFT_GOP_SHARDS=1`](docs/tessera/proc-shards.md) | Assign new groups to available encoders and reserve ordered progress for the head | Independent quality groups and eligible opt-in independent AV1 bitrate groups. Global rate history and continuous helpers stay serial. |
 | [`GpuActor::start`](docs/tessera/proc-actor.md) | Own the device and service asynchronous histogram readbacks even during idle periods | This consumer analyzes packed planes. It does not feed a hardware encoder. |
 | [Foreground registration](docs/tessera/proc-qos.md) | Public exports signal foreground activity through teardown. Shared schedulers arbitrate individual resource requests with aging. | The signal lets idle preparation yield. OS scheduling and third-party driver queues are outside this policy. |
 | [`render --warm-batch`](docs/tessera/proc-warm.md) | Amortize CLI process startup across bounded Unix jobs with inherited pipes and fresh sessions | GPU, project and helper state remain job-local. A failed acknowledgement never authorizes a retry. |
