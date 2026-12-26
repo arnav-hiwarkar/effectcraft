@@ -9,7 +9,7 @@ pub(crate) enum Input<'a> {
     Widened(&'a Planes<u16>, (u32, u32)),
 }
 
-impl Av1 {
+impl Av1<'_> {
     /// Called immediately after this tick's leader submission. A skipped
     /// display, a failed encode or another index cannot lend stale scratch.
     pub(crate) fn ladder_input<'a>(&'a self, pixels: &'a Pixels, index: u64) -> Input<'a> {

@@ -342,6 +342,15 @@ impl Yuv420 {
     /// coded size. Composite only real pixels over the background. Padding
     /// participates in chroma, samples beyond an odd coded edge do not.
     pub fn over_pairs_fitted(self, img: &crate::Image, bg: [f32; 3], w: u32, h: u32) -> Option<Frame420> {
+        if self.codes == Codes420::EightMean {
+            return None;
+        }
+        self.over_movie_fitted(img, bg, w, h)
+    }
+
+    /// Pack opaque movie input in bounded runs with the encoder's chroma convention.
+    /// Mean-colour VP9 repeats the coded edge, unlike difference-averaged planes.
+    pub fn over_movie_fitted(self, img: &crate::Image, bg: [f32; 3], w: u32, h: u32) -> Option<Frame420> {
         let size = (w as usize, h as usize);
         if img.is_empty() || (img.width as usize).checked_mul(img.height as usize)? != img.data.len() {
             return None;
@@ -353,7 +362,7 @@ impl Yuv420 {
         match self.codes {
             Codes420::Eight => Some(Frame420::Bits8(over_pairs(img, bg, self.dither, size, |x| crate::whole(x + 0.5) as u8))),
             Codes420::Ten => Some(Frame420::Bits10(over_pairs(img, bg, self.dither, size, |x| crate::whole(4.0 * x + 0.5) as u16))),
-            Codes420::EightMean => None,
+            Codes420::EightMean => Some(Frame420::Bits8(over_runs(img, bg, self.dither, size, mean_rows))),
         }
     }
 
@@ -390,6 +399,16 @@ fn over_pairs<T: Default + Copy + Send>(
     dither: bool,
     (w, h): (usize, usize),
     quantize: impl Fn(f32) -> T + Sync,
+) -> Planes<T> {
+    over_runs(img, bg, dither, (w, h), |src, len, stride, planes| packed_rows(src, len, stride, planes, &quantize))
+}
+
+fn over_runs<T: Default + Copy + Send>(
+    img: &crate::Image,
+    bg: [f32; 3],
+    dither: bool,
+    (w, h): (usize, usize),
+    write: impl Fn(&[[u8; 4]], usize, usize, [&mut [T]; 3]) + Sync,
 ) -> Planes<T> {
     const RUN: usize = 8 * BLOCK;
     let iw = img.width as usize;
@@ -435,7 +454,7 @@ fn over_pairs<T: Default + Copy + Send>(
             }
             let end = (x + take).div_ceil(2);
             let planes = [&mut ys[x..], &mut us[x / 2..end], &mut vs[x / 2..end]];
-            packed_rows(rgba.as_chunks::<4>().0, take, w, planes, &quantize);
+            write(rgba.as_chunks::<4>().0, take, w, planes);
             if repeat {
                 for row in ys.chunks_exact_mut(w) {
                     let sample = row[x];
@@ -461,10 +480,6 @@ pub fn rgba_to_yuv420_mean(rgba: &[u8], w: usize, h: usize) -> Planes<u8> {
         return p;
     }
     let px = rgba.as_chunks::<4>().0;
-    let colour = |p: &[u8; 4]| [UNIT8[p[0] as usize], UNIT8[p[1] as usize], UNIT8[p[2] as usize]];
-    let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-    // (limited-range codes are in 16..=240, where adding half and truncating rounds)
-    let code = |x: f32| crate::whole(x + 0.5) as u8;
     // Each Rayon job can borrow its last converted pair. Output chunks are
     // disjoint. The borrows end with the job. A single trailing row must
     // form its own chroma even when it matches the preceding top row.
@@ -480,25 +495,39 @@ pub fn rgba_to_yuv420_mean(rgba: &[u8], w: usize, h: usize) -> Planes<u8> {
             vr.copy_from_slice(v);
             return;
         }
-        for (y, p) in yr.iter_mut().zip(src) {
-            *y = code(16.0 + 219.0 * luma(colour(p)));
-        }
-        let (top, bottom) = src.split_at(w);
-        let bottom = if bottom.is_empty() { top } else { bottom };
-        for ((a, b), (u, v)) in top.chunks(2).zip(bottom.chunks(2)).zip(ur.iter_mut().zip(vr.iter_mut())) {
-            let mut mean = [0f32; 3];
-            for p in [a.first(), a.last(), b.first(), b.last()].into_iter().flatten() {
-                for (m, c) in mean.iter_mut().zip(colour(p)) {
-                    *m += c / 4.0;
-                }
-            }
-            let l = luma(mean);
-            *u = code(128.0 + 224.0 * ((mean[2] - l) / 1.8556));
-            *v = code(128.0 + 224.0 * ((mean[0] - l) / 1.5748));
-        }
+        mean_rows(src, w, w, [&mut *yr, &mut *ur, &mut *vr]);
         *previous = Some((src, yr, ur, vr));
     });
     p
+}
+
+/// Write a horizontal run from one or two tightly packed RGBA8 rows into
+/// a wider VP9 picture. Keep the four scaled additions in raster order.
+/// Supply `w` pixels per input row, a luma stride of at least `w`, and
+/// one chroma destination sample for each pair of columns (rounded up).
+pub fn mean_rows(src: &[[u8; 4]], w: usize, stride: usize, [yr, ur, vr]: [&mut [u8]; 3]) {
+    let colour = |p: &[u8; 4]| [UNIT8[p[0] as usize], UNIT8[p[1] as usize], UNIT8[p[2] as usize]];
+    let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    // (limited-range codes are in 16..=240, where adding half and truncating rounds)
+    let code = |x: f32| crate::whole(x + 0.5) as u8;
+    for (out, row) in yr.chunks_mut(stride).zip(src.chunks_exact(w)) {
+        for (y, p) in out.iter_mut().zip(row) {
+            *y = code(16.0 + 219.0 * luma(colour(p)));
+        }
+    }
+    let (top, bottom) = src.split_at(w);
+    let bottom = if bottom.is_empty() { top } else { bottom };
+    for ((a, b), (u, v)) in top.chunks(2).zip(bottom.chunks(2)).zip(ur.iter_mut().zip(vr.iter_mut())) {
+        let mut mean = [0f32; 3];
+        for p in [a.first(), a.last(), b.first(), b.last()].into_iter().flatten() {
+            for (m, c) in mean.iter_mut().zip(colour(p)) {
+                *m += c / 4.0;
+            }
+        }
+        let l = luma(mean);
+        *u = code(128.0 + 224.0 * ((mean[2] - l) / 1.8556));
+        *v = code(128.0 + 224.0 * ((mean[0] - l) / 1.5748));
+    }
 }
 
 #[test]

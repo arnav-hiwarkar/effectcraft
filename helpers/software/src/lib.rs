@@ -21,6 +21,8 @@ use std::sync::atomic::AtomicBool;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Provider {
     SvtAv1P10,
+    /// Request palette and intra block copy search for a graphics span.
+    SvtAv1P10Screen,
     /// Experimental denoise and decoder-side grain synthesis on noisy footage.
     SvtAv1P10Grain8,
     /// Denoise strength estimated from the opening picture of a noisy shot.
