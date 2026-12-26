@@ -72,6 +72,12 @@ impl Exact {
     pub fn on(self) -> bool {
         self.configured().unwrap_or(false)
     }
+
+    /// For a part of the feature that relies on nothing but what every export relies on already: on,
+    /// unless the feature or all of them are turned off.
+    pub fn allowed(self) -> bool {
+        self.configured().unwrap_or(true)
+    }
 }
 
 fn decide(own: Option<bool>, all: Option<bool>) -> bool {

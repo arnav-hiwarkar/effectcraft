@@ -125,3 +125,53 @@ fn no_replay_after_a_bad_drain_budget_generation_or_late_chroma_edit() -> io::Re
     }
     Ok(())
 }
+
+#[test]
+fn final_prefix_keeps_every_display_tick_and_decodes_from_its_own_key() -> io::Result<()> {
+    for frames in [7, 8] {
+        let (mut hold, _wire) = session(true, 8192)?;
+        hold.plan.request.frames = frames;
+        prime(&mut hold);
+        let mut packets = Vec::new();
+        for i in 2..frames {
+            hold.repeat_planar(u64::from(i - 2)).unwrap();
+            packets.extend(hold.take_packets().unwrap());
+        }
+        packets.extend(hold.finish().unwrap());
+        assert_eq!(packets.len(), frames as usize);
+        assert_eq!(hold.replayed_groups(), Some(1));
+        let mut continuous = Decoder::with_threads(1);
+        let mut seek = Decoder::with_threads(1);
+        for (i, p) in packets.iter().enumerate() {
+            let tick = i as i64 * 1001;
+            assert_eq!((p.pts, p.dts, p.key), (tick, tick, i % 3 == 0));
+            let picture = continuous.decode(&p.data).unwrap();
+            assert_eq!(picture.len(), 1);
+            if i >= 6 {
+                let from_key = seek.decode(&p.data).unwrap();
+                assert_eq!(from_key.len(), 1);
+                assert_eq!(picture[0].planes, from_key[0].planes);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_key_heavy_prefix_can_exceed_the_target_even_when_whole_groups_fit() {
+    let request = Request {
+        provider: Provider::SvtAv1P10,
+        width: 64,
+        height: 64,
+        frames: 6,
+        keyint: 3,
+        fps_num: 25,
+        fps_den: 1,
+        target_kbps: 50,
+        threads: 1,
+    };
+    let packet = |size, tick| HardwarePacket { data: vec![0; size], pts: tick, dts: tick, key: tick == 0 };
+    let seed = [packet(600, 0), packet(50, 1), packet(50, 2)];
+    assert!(movie_fits(request, &seed));
+    assert!(!movie_fits(Request { frames: 7, ..request }, &seed));
+}
