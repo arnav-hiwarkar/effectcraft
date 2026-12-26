@@ -12,13 +12,14 @@ use std::time::{Duration, Instant};
 use crate::{Channels, Comp, ExportError, Job, Progress, RenderLog, Report, io, wants_audio};
 
 mod adaptive;
-pub use adaptive::export_adaptive_async;
-
 mod audit;
+mod held;
 mod pictures;
 pub mod ranked;
 
+pub use adaptive::export_adaptive_async;
 pub use audit::{Audit, Observation};
+pub use held::{HeldPreview, export_held_async};
 pub(crate) use pictures::Pictures;
 
 /// A caller-selected complete export with a positive estimate including finalization.
@@ -103,6 +104,13 @@ impl Outcome {
     /// `Status::Delivered` fulfills the requested delivery within budget.
     pub fn frontier(&self) -> Option<&Publication> {
         self.published.last()
+    }
+
+    /// Last movie known to be published strictly before an elapsed-time
+    /// cutoff. Pass the original budget to exclude a link that returned late,
+    /// even if the run stopped on a different error.
+    pub fn available_before(&self, cutoff: Duration) -> Option<&Publication> {
+        self.published.iter().rev().find(|movie| movie.elapsed < cutoff)
     }
 
     pub fn delivery_fulfilled(&self) -> bool {
