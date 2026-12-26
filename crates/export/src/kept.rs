@@ -65,6 +65,8 @@ fn build() -> Option<u128> {
 pub(crate) struct Kept<'a> {
     pub rate_reuse: RateReuse,
     #[cfg(not(target_arch = "wasm32"))]
+    revision: Option<crate::speculate::Revision>,
+    #[cfg(not(target_arch = "wasm32"))]
     replay_sources: OnceLock<Sources>,
     cache: &'a DiskCache,
     build: u128,
@@ -100,17 +102,30 @@ impl<'a> Kept<'a> {
             f => f.is_sequence(),
         };
         // (a read may fail unnoticed when missing footage is allowed)
-        if !fits || !job.options.strict_footage || job.sink.is_some() || effectcraft_render::passes::is_deferred(job.accel) {
+        if !fits || !job.options.strict_footage || effectcraft_render::passes::is_deferred(job.accel) {
+            return None;
+        }
+        // Only the idle writer's private, bounded sink may capture packets.
+        // Its foreground reader must never populate the spool with misses.
+        #[cfg(not(target_arch = "wasm32"))]
+        let revision = crate::speculate::revision(cache);
+        #[cfg(not(target_arch = "wasm32"))]
+        let private = revision.is_some();
+        #[cfg(target_arch = "wasm32")]
+        let private = false;
+        if job.sink.is_some() && !private {
             return None;
         }
         Some(Kept {
             rate_reuse: RateReuse::Groups,
             #[cfg(not(target_arch = "wasm32"))]
+            revision,
+            #[cfg(not(target_arch = "wasm32"))]
             replay_sources: OnceLock::new(),
             cache,
             build: build()?,
             started: SystemTime::now(),
-            room: AtomicU64::new(cache.limit_bytes() / 4),
+            room: AtomicU64::new(if private && job.sink.is_none() { 0 } else { cache.limit_bytes() / 4 }),
             reused: AtomicU64::new(0),
             reads: Mutex::default(),
             done: Mutex::default(),
@@ -119,7 +134,7 @@ impl<'a> Kept<'a> {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn replay_valid(&self) -> bool {
-        self.replay_sources.get().is_none_or(|sources| sources.unchanged(self.cache))
+        self.revision.as_ref().is_none_or(crate::speculate::Revision::current) && self.replay_sources.get().is_none_or(|sources| sources.unchanged(self.cache))
     }
 
     /// Where a frame notes the files it reads.
@@ -585,6 +600,15 @@ impl<'c, 'a> Stream<'c, 'a> {
         self.total > 0 && self.total <= MAX_HISTORY_PACKETS / self.per_frame as u64
     }
 
+    /// Use the writer's exact address and alignment rules for idle admission.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn independent_action(&self, frames: Range<u64>) -> Option<u128> {
+        let on = self.cx.choice()?.renderer;
+        merkle::Fixed::new(self, on)?.index(&frames)?;
+        let keys = FrameKeys::new(&self.cx.renderer_on(on), self.cx.job.comp);
+        self.piece_key(frames, &keys, on)
+    }
+
     fn piece_key(&self, frames: Range<u64>, keys: &FrameKeys, on: JobRenderer) -> Option<u128> {
         let fixed = merkle::Fixed::new(self, on);
         if let Some(fixed) = fixed {
@@ -772,7 +796,12 @@ impl<'c, 'a> Stream<'c, 'a> {
 
     /// Recheck the size on the open handle and all dependencies on use.
     pub fn read(&self, read: Read) -> Option<EncodedUnit> {
-        self.kept.cache.get_encoded_with_limits(read.key, read.bytes, read.packets, MAX_PIECE)
+        let unit = self.kept.cache.get_encoded_with_limits(read.key, read.bytes, read.packets, MAX_PIECE)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.kept.revision.as_ref().is_some_and(|r| !r.current()) {
+            return None;
+        }
+        Some(unit)
     }
 
     /// `n` frames were taken from an earlier export.
@@ -884,6 +913,12 @@ impl<'c, 'a> Stream<'c, 'a> {
 
     fn store(&self, frames: Range<u64>, bytes: u64, files: &ReadFiles, enqueue: impl FnOnce(u128) -> bool) {
         let kept = self.kept;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(revision) = &kept.revision
+            && (!revision.current() || !files.is_complete() || files.is_partial() || files.is_unkeyed() || !files.is_empty())
+        {
+            return;
+        }
         if !self.cx.sound() || kept.room.load(Ordering::Relaxed) < bytes {
             return;
         }
