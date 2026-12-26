@@ -79,11 +79,6 @@ impl YuvPipe {
         t.held_pixels = t.held_pixels.saturating_add(pixels);
     }
 
-    pub(super) fn held(&self, pixels: u64) {
-        let mut t = self.traffic.lock().unwrap_or_else(PoisonError::into_inner);
-        t.held_pixels = t.held_pixels.saturating_add(pixels);
-    }
-
     pub(super) fn map_requested(&self, size: u64) {
         let mut t = self.traffic.lock().unwrap_or_else(PoisonError::into_inner);
         t.map_bytes = t.map_bytes.saturating_add(size);
