@@ -8,7 +8,6 @@ use super::canvas::Canvas;
 use super::footage::{FootageSource, RenderRead, continuously_rasterised};
 use super::frames::{blend_frames, cineon_frame, content_bounds, field_frame, frame_blend_mode, frame_position, frame_size, interpret_pixels, roi_inside};
 use super::fx_host::{FxHost, essential_overrides};
-use super::layers::Colours;
 use super::opts::{Collapse3d, LayerTiming, MAX_THROUGH, RenderOpts, Through};
 use super::reads::{ReadFiles, ReadLog};
 use super::{
@@ -18,7 +17,6 @@ use super::{
 };
 use effectcraft_keyframe::{Keyframe, Value};
 use effectcraft_project::LayerId;
-use effectcraft_raster::Px;
 use rayon::prelude::*;
 
 /// Coordinate space and stack range shared by CPU and accelerated effect evaluation.
@@ -1210,7 +1208,7 @@ impl<'a> Renderer<'a> {
                         },
                     })
                     .collect();
-                target.cpu(&mut |buf| self.apply_pointwise(&steps, buf));
+                target.cpu(&mut |buf| crate::pointwise::apply(self.pipe, &steps, buf));
                 previous_control = false;
                 k += run.len();
                 continue;
@@ -1237,38 +1235,6 @@ impl<'a> Renderer<'a> {
                 v.push((spec.id.to_string(), t0.elapsed().as_secs_f64() * 1e3));
             }
         }
-    }
-
-    /// Run effects that make each pixel of that pixel alone, each rounded to the project's depth:
-    /// all of them on a band of rows at a time, and once for each colour in it.
-    fn apply_pointwise(&self, steps: &[FxStep], mut buf: Buf) -> Buf {
-        let stride = buf.img.width as usize;
-        if buf.img.data.is_empty() {
-            return buf;
-        }
-        let band = (buf.img.height as usize).div_ceil(4 * rayon::current_num_threads()).max(32);
-        let (offset, scale) = (buf.offset, buf.scale);
-        buf.img.data.par_chunks_mut(band * stride).enumerate().for_each(|(b, rows)| {
-            let run = |data: Vec<Px>, width: usize| {
-                let img = Image { width: width as u32, height: (data.len() / width) as u32, data };
-                let part = Buf { img, offset: [offset[0], offset[1] - (b * band) as f64], scale };
-                let done = steps.iter().fold(part, |part, step| {
-                    let mut part = effectcraft_effects::apply(step.spec, &step.ctx, part);
-                    self.pipe.quantize(&mut part.img);
-                    part
-                });
-                done.img.data
-            };
-            match Colours::of(rows, stride, 0..stride) {
-                Some(mut colours) => {
-                    let n = colours.each.len();
-                    colours.each = run(colours.each, n);
-                    colours.spread(rows, stride, 0..stride);
-                }
-                None => rows.copy_from_slice(&run(rows.to_vec(), stride)),
-            }
-        });
-        buf
     }
 
     /// Source pixels of a layer in layer space (before masks/effects).

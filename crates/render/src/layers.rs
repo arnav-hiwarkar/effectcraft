@@ -1069,8 +1069,8 @@ impl<P: Stored> Colours<P> {
         let mut places = vec![0u32; 1 << bits];
         let (mut each, mut of) = (vec![first], Vec::with_capacity(all));
         let (mut last, mut at) = (first, 0);
-        for row in rows.chunks(stride) {
-            for p in &row[cols.clone()] {
+        for part in rows.chunks(stride).flat_map(|row| row[cols.clone()].chunks(1024)) {
+            for p in part {
                 if !last.same(*p) {
                     last = *p;
                     let place = &mut places[(p.mixed() >> (32 - bits)) as usize];
