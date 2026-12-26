@@ -128,6 +128,22 @@ enum Unit {
     Gop,
 }
 
+/// Keep open-refusal replay to the original hidden alpha case. The
+/// software-only splice planner also understands shutter samples, but a
+/// declined external request has not opted into that wider regime.
+pub(super) fn fallback_sources(comp: &Comp) -> bool {
+    comp.layers.len() <= MAX_LAYERS
+        && comp.layers.iter().all(|layer| {
+            !layer.switches.motion_blur
+                && layer.track_matte.is_none_or(|matte| {
+                    let mut sources = comp.layers.iter().filter(|source| source.id == matte.layer);
+                    matte.kind == effectcraft_project::MatteKind::Alpha
+                        && sources.next().is_some_and(|source| !source.switches.video && source.track_matte.is_none())
+                        && sources.next().is_none()
+                })
+        })
+}
+
 fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: bool) -> Option<u64> {
     let k = u64::from(keyint);
     if k == 0 || k > MAX_SEED.min(total / 2) || total > MAX_FRAMES || !running(job) {
@@ -394,11 +410,7 @@ fn splice_hits<T: Copy + PartialEq>(
     // alone lose that time as soon as an earlier group was replayed.
     let mut sources = storage::<(usize, u64)>(slots, &mut room)?;
     let mut inputs = storage::<T>((slots + 1).checked_mul(width)?, &mut room)?;
-    let mut history = if job.output.format == effectcraft_project::render_queue::OutputFormat::Hevc {
-        cycle::History::new(comp, total, k, slots, &mut room)
-    } else {
-        None
-    };
+    let mut history = cycle::History::new(comp, total, k, slots, &mut room);
     let shutter = (comp.enable_motion_blur && comp.layers.iter().any(moving_shutter)).then(|| job.renderer_on(crate::JobRenderer::Cpu));
     let mut remaining = 2 * MAX_FRAMES;
     let mut fresh = 0;
