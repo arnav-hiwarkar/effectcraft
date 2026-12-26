@@ -191,7 +191,7 @@ fn scaled_stills_match_rendered_coverage_and_background() {
         let bg = s.project.comp(id).unwrap().background;
         assert_eq!(pixels, if transparent { image.to_rgba8() } else { image.to_rgba8_over(bg) });
         if transparent {
-            assert!(pixels.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255));
+            assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0 && p[3] < 255));
         }
     }
 }
