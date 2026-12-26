@@ -536,7 +536,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         log::debug!(target: "effectcraft_export", "WebM VP9 lossless alpha outside colour bitrate target");
     }
     let reuse = can_retain && std::env::var("EFFECTCRAFT_VP9_HOLDS").is_ok_and(|v| v == "1");
-    let shared = can_retain && crate::switch::Exact::Vp9Shared.on();
+    let shared = can_retain && crate::switch::Exact::Vp9Shared.on_or(true);
     let new_gops = |frames| crate::gop::Gops::new(job, cfg.keyframe_interval, w, h, frames, || Ok(Vp9Pair::new(&tracks, reuse, shared)));
     let mut gops = new_gops(0..st.total)?;
     let (span_start, span_end) = job.settings.span(comp);
@@ -569,7 +569,14 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     let chroma = || neutral.get_or_init(|| vec![128u8; w.div_ceil(2) as usize * h.div_ceil(2) as usize]);
     let input = if alpha { Input::Rgba8 } else { Input::Yuv420(Codes420::EightMean.into()) };
     let packed = gops.parallel() && job.gpu_gop_planes();
-    let render = |ks| job.gop_frames(comp, ks, (channels, w, h), input, packed);
+    // Probe only when the actual worker can use immutable planes. A
+    // subsequent run has the same tracks and key interval as this one.
+    #[cfg(not(target_arch = "wasm32"))]
+    let certify = channels == Channels::Rgb && gops.encoders().first().is_some_and(|p| p.shared.is_some()) && crate::switch::Exact::Holds.on_or(true);
+    #[cfg(target_arch = "wasm32")]
+    let certify = false;
+    log::debug!(target: "effectcraft_export", "WebM VP9 parallel={} packed={packed} certify_rgb={certify} limited={}", gops.parallel(), window.limited());
+    let render = |ks| job.vp9_gop_frames(comp, ks, (channels, w, h), input, packed, certify);
     let held = crate::pipeline::Held::new();
     let batch_frames = |ks| job.movie_frames(comp, ks, &held, (channels, w, h), input);
     // The colour and alpha VP9 streams of frame `k`, side by side.

@@ -4,7 +4,9 @@ Native WebM export can reuse fixed-quality VP9 pictures. Bitrate control keeps i
 
 ## Shared pictures before conversion
 
-Use `EFFECTCRAFT_VP9_SHARED=1` or the umbrella `EFFECTCRAFT_TESSERA=1`. For a paired baseline set `EFFECTCRAFT_VP9_SHARED=0` and leave the renderer settings identical. Disable `EFFECTCRAFT_VP9_HOLDS` and `EFFECTCRAFT_VP9_SCREEN` in both arms. Those experiments take precedence when active.
+Native fixed-quality WebM defaults to shared input replay when the interval is at least four and the worker passes admission. The general Tessera switch still defaults off. Explicit `EFFECTCRAFT_TESSERA=0` disables this default and `EFFECTCRAFT_VP9_SHARED=1` overrides it. For a paired baseline set `EFFECTCRAFT_VP9_SHARED=0` and leave the renderer settings identical. Disable `EFFECTCRAFT_VP9_HOLDS` and `EFFECTCRAFT_VP9_SCREEN` in both arms. Those experiments take precedence when active.
+
+An admitted parallel RGB worker also requests certified CPU holds by default. This supplies a shared allocation across sparse scheduler passes, including one-picture passes. Unknown, edited or unretained poses still need draws. `EFFECTCRAFT_TESSERA_HOLDS=0` disables this source of sharing. To isolate codec savings, force `EFFECTCRAFT_TESSERA_HOLDS=1` in both arms. The broader GPU and serial hold experiments keep their existing defaults.
 
 The serial path can receive the same immutable RGBA or planar picture several times. Parallel workers can receive different wrappers around the same planar picture. A [weak reference](https://doc.rust-lang.org/std/sync/struct.Weak.html#method.ptr_eq) checks allocation identity without keeping the pixel vectors alive. A [copy-on-write edit](https://doc.rust-lang.org/std/sync/struct.Arc.html#method.make_mut) breaks the identity. Fresh allocations with equal pixels miss.
 

@@ -1,6 +1,6 @@
 # One switch for the exact features
 
-**Unmeasured. No speed claim.** Off by default.
+**Unmeasured. No speed claim.** The umbrella defaults off. Native [VP9 shared input replay](vp9-holds.md) and its certified parallel CPU inputs have a narrower default. Setting the umbrella to zero opts out unless a feature override wins.
 
 `EFFECTCRAFT_TESSERA=1` turns on, for one process, the export features that are meant to leave the
 file unchanged: exact holds, card holds, tiles, affine holds, the effect plan, the AAC worker,

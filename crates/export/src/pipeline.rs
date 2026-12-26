@@ -2968,6 +2968,29 @@ impl<'a> Cx<'a> {
         pictures
     }
 
+    /// Shared VP9 workers need the same allocation across sparse passes.
+    /// Opt into only the certified CPU path. The broader holds switch
+    /// already runs it and also controls the other compositors and codecs.
+    pub(crate) async fn vp9_gop_frames(
+        &self,
+        comp: &Comp,
+        ks: Vec<u64>,
+        size: (Channels, u32, u32),
+        input: Input,
+        packed: bool,
+        certify: bool,
+    ) -> Vec<Pixels> {
+        if certify
+            && !self.exact_holds
+            && !packed
+            && let Some(to) = self.exact_input(comp, size, input)
+            && let Some(pictures) = self.exact_gop(comp, &ks, to).await
+        {
+            return pictures;
+        }
+        self.gop_frames(comp, ks, size, input, packed).await
+    }
+
     /// The parallel GOP scheduler supplies independent indices and already owns the lookahead.
     /// Finish each request in its render slot, without a second queue.
     /// GPU rounding may differ, so leave jobs configured to keep encoded pictures on their
@@ -5785,6 +5808,32 @@ mod tests {
         other.exact_holds = true;
         let next = block_on(other.movie_frames(other.comp().unwrap(), vec![7], &held, size, Input::Yuv420(mean)));
         assert!(!Arc::ptr_eq(&repacked[0], &next[0]));
+
+        // The WebM worker must receive the same allocation across sparse
+        // passes even when general holds are off. A pulse still needs its
+        // own planes, and the opt-out must not consume the retained slot.
+        let web = Job {
+            output: &OutputModule::for_format(OutputFormat::WebM),
+            path: "out.webm",
+            options: crate::JobOptions { strict_footage: true, ..Default::default() },
+            ..job
+        };
+        let mut vp9 = Cx::new(&web);
+        vp9.exact_holds = false;
+        vp9.sparse_tiles = false;
+        vp9.gop_holds.set(false).unwrap();
+        let wave = |ks, certify| block_on(vp9.vp9_gop_frames(vp9.comp().unwrap(), ks, size, Input::Yuv420(mean), false, certify));
+        let first_wave = wave(vec![3, 8], true);
+        let second_wave = wave(vec![4, 9], true);
+        let [Pixels::Held420(left), Pixels::Held420(right)] = first_wave.as_slice() else { panic!("missing VP9 owners") };
+        let [Pixels::Held420(edit), Pixels::Held420(same)] = second_wave.as_slice() else { panic!("missing VP9 continuation") };
+        assert!(Arc::ptr_eq(left, right) && Arc::ptr_eq(right, same));
+        assert_ne!(edit, same);
+        for (k, held) in [(4, edit), (9, same)] {
+            let direct = wave(vec![k], false);
+            let [Pixels::Yuv420(_, frame)] = direct.as_slice() else { panic!("unexpected VP9 reuse") };
+            assert_eq!(held.as_ref(), frame);
+        }
 
         // The ordinary generated-art path also sees A B A in one scheduler
         // pass, and a kept export must record all three dependencies.
