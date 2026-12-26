@@ -18,7 +18,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TryS
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use effectcraft_export::{ExportError, HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest};
+use effectcraft_export::{ExportError, HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HevcOrder};
 use effectcraft_software::{I420, Install, Packet, Provider, Request};
 use sha2::{Digest, Sha256};
 
@@ -71,6 +71,7 @@ impl Software {
             "svt-av1" => Provider::SvtAv1P10,
             "aom-av1" => Provider::AomAv1Realtime8,
             "kvazaar" => Provider::KvazaarHevcFast,
+            "kvazaar-b8" => Provider::KvazaarHevcB8,
             _ => return None,
         };
         let program = PathBuf::from(program);
@@ -88,13 +89,14 @@ impl Software {
             Provider::SvtAv1P10 => "SVT-AV1",
             Provider::AomAv1Realtime8 => "libaom",
             Provider::KvazaarHevcFast => "Kvazaar",
+            Provider::KvazaarHevcB8 => "Kvazaar (closed B groups)",
         }
     }
 
     fn request(&self, r: &HardwareRequest) -> Result<Request, String> {
         let codec = match self.provider {
             Provider::SvtAv1P10 | Provider::AomAv1Realtime8 => HardwareCodec::Av1,
-            Provider::KvazaarHevcFast => HardwareCodec::Hevc,
+            Provider::KvazaarHevcFast | Provider::KvazaarHevcB8 => HardwareCodec::Hevc,
         };
         if r.codec != codec {
             return Err("does not make this format".into());
@@ -141,16 +143,19 @@ impl Software {
             // The adapter hashes the file it runs once more and compares.
             None => std::fs::File::open(&self.program).and_then(|mut f| digest(&mut f)).map_err(|_| declined("its program cannot be read".into()))?,
         };
-        let Trial { config, frames, samples } = self.trial(request, sha256, r, by, stop)?;
+        let Trial { config, frames, samples, groups } = self.trial(request, sha256, r, by, stop)?;
         let stream = Stream::start(request, self.program.clone(), sha256).map_err(|e| declined(format!("could not start: {e}")))?;
         let verified = if self.pin.is_some() { "pinned" } else { "not pinned" };
+        let timing = groups.as_ref().map_or_else(String::new, |g| {
+            format!(", decode lead {} frames, IDR every {} frames", g.order.reorder(), g.interval)
+        });
         let description = format!(
-            "{} (installed software encoder, sha256 {} {verified}), {} kbps requested, trial of {frames} frames passed{earlier}",
+            "{} (installed software encoder, sha256 {} {verified}), {} kbps requested, trial of {frames} frames passed{timing}{earlier}",
             self.name(),
             hex(&sha256),
             request.target_kbps,
         );
-        Ok(Box::new(Job { stream, config, stop, description, den: i64::from(request.fps_den), samples, rejected: false }))
+        Ok(Box::new(Job { stream, config, stop, description, den: i64::from(request.fps_den), samples, groups, rejected: false }))
     }
 
     fn trial(
@@ -192,7 +197,8 @@ fn trial_request(whole: Request) -> Request {
     if matches!(whole.provider, Provider::AomAv1Realtime8 | Provider::KvazaarHevcFast) && whole.frames <= whole.keyint {
         return Request { frames: whole.frames.min(2), ..whole };
     }
-    let keyint = whole.keyint.min(TRIAL_KEYINT);
+    // A B trial always needs one full reordered group and the next IDR.
+    let keyint = if whole.provider == Provider::KvazaarHevcB8 { TRIAL_KEYINT + 1 } else { whole.keyint.min(TRIAL_KEYINT) };
     Request { frames: keyint + 2, keyint, ..whole }
 }
 
@@ -202,6 +208,7 @@ struct Trial {
     config: Vec<u8>,
     frames: usize,
     samples: Samples,
+    groups: Option<BGroups>,
 }
 
 impl Trial {
@@ -218,8 +225,33 @@ impl Trial {
         }
         let first = packets.first().ok_or("its trial gave no pictures")?;
         let config = samples.configuration(&first.bytes, r).map_err(|e| format!("its trial is not the requested video: {e}"))?;
-        Ok(Self { config, frames: packets.len(), samples })
+        let groups = if request.provider == Provider::KvazaarHevcB8 {
+            let trial = HardwareRequest { frames: u64::from(request.frames), keyint: request.keyint, ..*r };
+            let mut order = HevcOrder::new(&trial, &config)?;
+            for packet in packets {
+                let (data, _) = samples.convert(&packet.bytes)?;
+                order.packet(data)?;
+            }
+            order.complete()?;
+            // A closed encoder may count the IDR separately from the predicted
+            // pictures. Require that same convention throughout the real movie.
+            let extra = (last_key as u32).checked_sub(request.period()).filter(|&n| n <= 1);
+            let Some(extra) = extra.filter(|_| order.saw_reordered_b()) else {
+                return Err("the trial did not show reordered B pictures and a closed IDR boundary".into());
+            };
+            let interval = Request { keyint: r.keyint, ..request }.period() + extra;
+            let movie = HardwareRequest { keyint: interval, ..*r };
+            Some(BGroups { order: HevcOrder::new(&movie, &config)?, interval })
+        } else {
+            None
+        };
+        Ok(Self { config, frames: packets.len(), samples, groups })
     }
+}
+
+struct BGroups {
+    order: HevcOrder,
+    interval: u32,
 }
 
 /// Annex B or IVF units to MP4 samples.
@@ -235,7 +267,7 @@ impl Samples {
     }
 
     fn convert(&mut self, bytes: &[u8]) -> Result<(Vec<u8>, bool), String> {
-        if self.provider != Provider::KvazaarHevcFast {
+        if !self.provider.is_hevc() {
             // The one unit an MP4 sample leaves out: an empty temporal delimiter at the start.
             let data = bytes.strip_prefix(&[0x12, 0]).unwrap_or(bytes);
             let key = effectcraft_export::av1_sample_is_key(data)?;
@@ -267,7 +299,7 @@ impl Samples {
     }
 
     fn configuration(&self, first: &[u8], r: &HardwareRequest) -> Result<Vec<u8>, String> {
-        if self.provider == Provider::KvazaarHevcFast {
+        if self.provider.is_hevc() {
             let [vps, sps, pps] = &self.sets;
             return r.hevc_configuration(vps, sps, pps);
         }
@@ -428,6 +460,7 @@ struct Job<'a> {
     description: String,
     den: i64,
     samples: Samples,
+    groups: Option<BGroups>,
     rejected: bool,
 }
 
@@ -437,9 +470,15 @@ impl Job<'_> {
         for packet in from {
             let (data, key) =
                 self.samples.convert(&packet.bytes).map_err(|why| ExportError::Encode(format!("the software encoder's picture {}: {why}", packet.index)))?;
-            // No recipe reorders pictures.
-            let at = i64::from(packet.index) * self.den;
-            out.push(HardwarePacket { data, pts: at, dts: at, key });
+            if let Some(groups) = &mut self.groups {
+                if key != packet.index.is_multiple_of(groups.interval) {
+                    return Err(ExportError::Encode("the HEVC encoder changed its forced IDR cadence".into()));
+                }
+                out.push(groups.order.packet(data).map_err(ExportError::Encode)?);
+            } else {
+                let at = i64::from(packet.index) * self.den;
+                out.push(HardwarePacket { data, pts: at, dts: at, key });
+            }
         }
         Ok(out)
     }
@@ -460,7 +499,7 @@ impl HardwareJob for Job<'_> {
         &self.config
     }
     fn reorder(&self) -> u32 {
-        0
+        self.groups.as_ref().map_or(0, |g| g.order.reorder())
     }
     fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<(), ExportError> {
         self.usable()?;
@@ -475,7 +514,11 @@ impl HardwareJob for Job<'_> {
     fn finish(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
         self.usable()?;
         let rest = self.stream.finish(Limits { stop: self.stop, by: None })?;
-        self.packets(rest)
+        let packets = self.packets(rest)?;
+        if let Some(groups) = &self.groups {
+            groups.order.complete().map_err(ExportError::Encode)?;
+        }
+        Ok(packets)
     }
     fn reject(&mut self, why: &str) {
         log::warn!(target: "effectcraft_host", "stopped the software encoder: {why}");
@@ -552,6 +595,20 @@ mod tests {
             assert!(short.frames > 1 && short.frames < group.frames);
             let long = trial_request(Request { frames: group.frames + 1, ..whole });
             assert!(long.frames > long.keyint && long.frames < group.frames);
+        }
+    }
+
+    #[test]
+    fn b_trial_must_observe_a_full_pair_of_idrs_even_for_a_short_movie() {
+        let encoder = Software::parse("kvazaar-b8", "/opt/kvazaar").unwrap().unwrap();
+        let r = request(HardwareCodec::Hevc);
+        assert!(encoder.request(&HardwareRequest { keyint: 8, ..r }).is_err());
+        for keyint in [9, 16, 17, 60, 100_000] {
+            let whole = encoder.request(&HardwareRequest { keyint, ..r }).unwrap();
+            assert!(whole.period() < keyint && whole.period().is_multiple_of(8));
+            let trial = trial_request(whole);
+            assert!(trial.validate().is_ok());
+            assert!(trial.frames > trial.period() + 1 && trial.frames > whole.frames);
         }
     }
 

@@ -171,6 +171,19 @@ mod tests {
     }
 
     #[test]
+    fn reordering_requires_explicit_picture_order_and_accepts_a_b_slice() {
+        let mut h = Headers::new(true);
+        assert!(h.sample(PROBE, [128, 128]).is_err());
+        let mut idr = PROBE.to_vec();
+        // Replace POC mode 2 with mode 0 and a four-bit POC field.
+        idr[9..13].copy_from_slice(&[0xe8, 0x20, 0x46, 0x40]);
+        let mut h = Headers::new(true);
+        assert!(h.sample(&idr, [128, 128]).unwrap().key);
+        let b = h.sample(&[0, 0, 1, 0x01, 0xa8, 1, 2, 3], [128, 128]).unwrap();
+        assert!(b.b && !b.key);
+    }
+
+    #[test]
     fn decline_wrong_geometry_depth_and_ambiguous_access_units() {
         let mut headers = Headers::default();
         assert!(headers.sample(PROBE, [128, 126]).is_err());

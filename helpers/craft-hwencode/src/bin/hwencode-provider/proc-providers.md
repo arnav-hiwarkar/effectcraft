@@ -76,7 +76,7 @@ other backends also receive an explicit mode. The `encode.opened` extension
 rate-property readback. The v1 adapter receives the host’s bitrate target
 and cannot independently select constant QP or interpret a software CRF.
 
-Startup writes eleven black frames and checks the first three, including
+By default startup writes eleven black frames and checks the first three, including
 a forced IDR on the third. Remaining probe packets are validated and discarded
 as output arrives. Require another IDR at movie frame zero, a single I-IDR or
 P slice per picture, matching frame timing and stable in-band parameter sets.
@@ -85,6 +85,12 @@ level and depth from the SPS and puts VPS/SPS/PPS in hvcC. It accepts one
 layer and one temporal level with no reordering. The host validates the full
 configuration before input. An open refusal permits host fallback. Failures
 after submission abort the export. The helper never selects software.
+
+For the opt-in VBR experiment, set `EFFECTCRAFT_HW_BFRAMES=1`. A moving
+probe must demonstrate a reordered pair before a second forced IDR.
+The provider reports a one-frame decode lead and an eight-frame output
+delay. See the [timing and rejection procedure](../../../../../docs/tessera/bframes.md)
+for the required packet order, controls and limitations.
 
 One reusable picture and, from the first planar frame, one reusable chroma
 buffer, at most 17 queued packet

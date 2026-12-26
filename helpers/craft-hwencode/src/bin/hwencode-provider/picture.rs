@@ -30,6 +30,18 @@ impl Picture {
         Self { bytes, chroma: Vec::new() }
     }
 
+    /// Give adaptive encoders motion during the B probe. Write only
+    /// the high luma byte of P010, preserving its low six padding bits.
+    pub fn probe_motion(&mut self, p: &Open, index: u64) {
+        let stride = p.sample_bytes() as usize;
+        let x = (index as usize * 4) % 64;
+        for row in self.bytes.chunks_exact_mut(p.width as usize * stride).take(p.height as usize) {
+            for (col, code) in row.iter_mut().skip(stride - 1).step_by(stride).take(80).enumerate() {
+                *code = if (x..x + 16).contains(&col) { 192 } else { 16 };
+            }
+        }
+    }
+
     pub fn read(&mut self, file: &File, plan: &Open, index: usize, input: Input<'_>) -> Result<Region> {
         match input {
             Input::Planar(planes) => {
