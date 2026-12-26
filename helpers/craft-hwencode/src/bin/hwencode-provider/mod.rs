@@ -472,7 +472,7 @@ impl Job {
                     return Err(invalid("unexpected IDR in NVENC comparison"));
                 }
                 order.accept(index, packet.pts, sample.key, sample.b, forced)?;
-                if install.modes.b1() {
+                if install.modes.b1() || (install.api == "mf" && reorder) {
                     // Keep the four complete samples below the v1 line limit
                     // after base64, including room for the configuration.
                     b1_bytes = b1_bytes.saturating_add(sample.data.len());
@@ -734,6 +734,7 @@ pub fn run() -> Result<()> {
                             reply["d3d11va_verified_frames"] = json!(job.received);
                             if let Some(pts) = job.order.first_b_pts {
                                 reply["mf_b_pts"] = json!(pts);
+                                reply["probe_inputs"] = json!(install.probe_inputs(&job.plan));
                             }
                             #[cfg(windows)]
                             if install.mf_compact {
@@ -764,7 +765,7 @@ pub fn run() -> Result<()> {
                                 reply["probe_inputs"] = json!(install.probe_inputs(&job.plan));
                             }
                         }
-                        if install.modes.b1() {
+                        if !job.b1_probe.is_empty() {
                             reply["b1_probe"] = json!(std::mem::take(&mut job.b1_probe));
                         }
                         if job.plan.hevc_cqp.is_some() {
