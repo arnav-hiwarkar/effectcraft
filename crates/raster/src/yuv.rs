@@ -322,11 +322,7 @@ fn over_pairs<T: Default + Copy + Send>(img: &crate::Image, bg: [f32; 3], dither
                 let src = &pair[start..start + len];
                 if dither {
                     for (i, (pixel, out)) in src.iter().zip(dst.as_chunks_mut::<4>().0).enumerate() {
-                        let k = 1.0 - pixel[3].clamp(0.0, 1.0);
-                        for c in 0..3 {
-                            out[c] = crate::dither_u8(pixel[c] + bg[c] * k, (x + i) as u32, (2 * cy + dy) as u32);
-                        }
-                        out[3] = 255;
+                        *out = crate::dither_over_at(*pixel, bg, (x + i) as u32, (2 * cy + dy) as u32);
                     }
                 } else {
                     crate::Pack::Over(bg).write(src, dst);
