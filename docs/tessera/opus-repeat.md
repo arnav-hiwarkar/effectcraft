@@ -12,8 +12,9 @@ do not show a stale picture. Stricter keys cannot fix that: the pictures' keys w
 
 Every product route has asked for one whole history since `cfd465f33`, so the hole
 is closed there. The price is that an edited bitrate movie reuses nothing. All
-software H.264 is a bitrate movie. `export` and `export_async` keep the old policy
-for library callers. No product code calls them.
+software H.264 is a bitrate movie. The library defaults `export` and `export_async`
+now share that policy. Only the explicit `export_spliced` comparison path retains
+the old behavior. Its groups cannot populate a continuous history.
 
 ## Hypothesis
 
