@@ -75,7 +75,7 @@ release before reuse. No such contract exists in v1.
 
 ## Planar encoder inputs
 
-A native hardware GPU can fuse the final translated Normal layer
+A native hardware GPU can fuse the final affine Normal layer
 when producing separate Y, U and V planes for a software encoder or
 when the hardware surface queue is full. This path requires no helper
 or surface lease. It preserves the existing low-aligned ten-bit words
@@ -93,9 +93,9 @@ pans. Bilinear filtering keeps all four taps, including neighbours
 with zero weight that can still produce NaNs. For small source buffers
 (up to 4096 pixels) with a verified safe channel range, aligned axes
 skip the second tap. Exterior taps are transparent.
-Bicubic sampling, fractional nearest-neighbour placement, scaling,
-rotation and an unavailable fused pipeline use the prepared layer
-in the original warp.
+Bicubic sampling, fractional nearest-neighbour placement, perspective
+and an unavailable fused pipeline use the prepared layer in the
+original warp.
 
 For a native GPU render with progressive RGB and an encoder taking
 separate planes, try `EFFECTCRAFT_GPU_PLANAR_RESIZE=1`. This is independent
@@ -112,13 +112,27 @@ byte-derived ten-bit codes for RGB8 and unquantized float input for
 deep Main10. The resized planar route can produce odd visible dimensions
 for a codec accepting them. Only semiplanar slots use tight CbCr sizing.
 
-## Translated shutter and track mattes
+## Affine shutters and track mattes
 
 For an unscaled movie conversion, the final plain Normal layer may move
-during the shutter. The GPU packer accepts up to 32 translations of one
-source. Every placement must intersect the canvas. A single unsupported
+during the shutter. The GPU packer accepts up to 32 placements of one
+source. Every placement needs a nonempty clipped footprint. A single unsupported
 sample sends the whole placement sequence to the ordinary compositor
 with its original divisor. Damage reuse gets the first opportunity.
+
+Translation, rotation, reflection, shear and scaling can share one
+bilinear shutter. The affine pipeline takes the same inverse rows and
+clipped rectangles as the ordinary warp. It requires a constant unit
+homogeneous divisor and no prefilter reduction. Logical foreground traffic
+counts four taps per pixel in each clipped rectangle, including transparent
+exterior taps. Actual texture reads may be lower.
+
+When consecutive placements have identical sampling records on the GPU,
+the shader reuses the preceding colour at that pixel. It retains each
+weighted addition in order. For example, 11 samples at one pose followed
+by 21 at another require two colour evaluations and 32 additions. A return
+to the first pose requires a fresh evaluation. The comparison includes
+clipping bounds for affine samples and filter axes for translations.
 
 Inside the union of the sample footprints, each output pixel accumulates
 the source in shutter order, including colour at zero alpha. The renderer
@@ -189,7 +203,7 @@ Exclude process-side reads, startup probes and device upload from this
 boundary. The application writes borrowed planes directly on little-endian
 hosts. Charge another 2A for the ten-bit swap on big-endian planar input.
 
-For the final translated Normal draw, compare the whole sequence
+For the final affine Normal draw, compare the whole sequence
 from the backdrop onward. Fusing this draw into either packing kernel removes
 the full float canvas write and subsequent read, 32 logical bytes per
 pixel. A sole visible layer also saves the 16-byte transparent backdrop
