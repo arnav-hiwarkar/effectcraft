@@ -28,6 +28,34 @@ early-exit patch alone, especially on noisy moving input where a partial
 sum might rarely reject. A kernel speedup cannot establish a whole-export
 speedup. The app's normal CI alone does not execute this patch.
 
+## Moving crops in lookahead
+
+The half-resolution search predicts scene cuts and rate control. Its
+eight-round diamond compares unweighted 8 × 8 SAD in the original order.
+Only a strictly smaller value changes the winner. A partial sum reaching
+the incumbent cannot win, since remaining terms are nonnegative. Every
+winning sum is complete. This preserves each next search centre, even
+if a later candidate ties on SAD but has a different SATD.
+
+At the first zero, no further candidate can win. The transformed residual
+is also zero. The fixed inter overhead is below the minimum intra cost, so
+use the existing unchanged-block cost even at a displaced position. This
+does **not** authorize skipping a coded picture, macroblock or rate term.
+No crop hint, speculative probe or change of radius is involved.
+
+For an interior block matching the first neighbour, the old diamond
+visited the centre, eight neighbours, then eight more around the new
+centre. The shortcut visits just the centre and that neighbour. This is
+a count of candidate visits in one case. It excludes intra analysis,
+encoding and rendering. No measured speedup follows from it.
+
+The probe includes a periodic crop with two exact winners, a copy with
+one changed sample at the end of a macroblock, and a translating ramp
+with a later-round match. Compare against the motion delta before the
+lookahead change, keeping the optional held-slice patch identical on
+both sides. Reject any differing picture decisions, packets or decoded
+samples. Track noisy input separately for extra branch overhead.
+
 ## Differential probe
 
 Use [the probe](h264_early_probe.rs) as the same standalone example in

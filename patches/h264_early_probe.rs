@@ -15,6 +15,14 @@ fn sample(scene: &str, x: usize, y: usize, t: usize) -> u8 {
         "title" => 210 * usize::from((52..94).contains(&y) && x % 25 < 16 && x % 9 > 1),
         "cards" => 50 * ((x / 64 + y / 36 + t / 5) % 5),
         "moving" | "4k" => 210 * usize::from((10 * t..10 * t + 80).contains(&x) && y % 200 < 80),
+        // Two-pixel stripes shift one half-resolution sample per frame.
+        // Both adjacent displacements are exact away from the crop edges.
+        "crop-tie" | "crop-edge" => {
+            let stripe = 180 * ((x / 2 + t) % 2);
+            if scene == "crop-edge" && t == 7 && (x, y) == (159, 95) { stripe + 32 } else { stripe }
+        }
+        // A six-pixel pan needs a second diamond round on the ramp.
+        "crop-ramp" => (x + 6 * t) % 200,
         "pan" => (3 * hash(pan / 5, y / 5) + hash(pan, y)) / 5,
         "noise" => hash(x + 4096 * t, y) * 7 / 8,
         "alpha" => (pan % 256 * 180 + (255 - pan % 256) * 30) / 255,
@@ -117,6 +125,9 @@ fn main() {
             _ => Balanced,
         };
         run(out, scene, 322, 182, 16, preset);
+    }
+    for scene in ["crop-tie", "crop-edge", "crop-ramp"] {
+        run(out, scene, 322, 182, 16, Balanced);
     }
     run(out, "4k", 3840, 2160, 4, Balanced);
 }
