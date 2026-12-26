@@ -57,3 +57,89 @@ ambiguous, unsupported or conflicting points decline hardware before input.
 Legacy `vt=/path`, `--vt-quality-permille` and ordered provider lists keep
 their existing behavior when used separately. No builds, checks, tests,
 benchmarks or CI were run for this lane.
+
+## Offline average with a frame QP ceiling
+
+**Opt-in, unmeasured.** Test whether the earlier quality loss came from
+underspending on complex frames. Keep the software export as the reference.
+Use one table per source and device. The lookup key has no content hash or
+device identity. Identical settings on two scenes do not establish that the
+same calibration is appropriate.
+
+For example, suppose that a Main10 software export produced 3,003,000
+video sample bytes over 60 frames at 30000/1001 fps. This illustrative
+trial requests 1.25 times those bytes and a maximum frame QP of 26.
+
+```text
+--video-helper 'vt-rate-v1={"program":"/absolute/path/to/helper","points":[{"codec":"hevc","profile":"main10","bit_depth":10,"width":3840,"height":2160,"rate":[30000,1001],"keyint":60,"fallback_kbps":15000,"project_quality":70,"frames":60,"match_video_bytes":3003000,"bitrate_kbps":15000,"max_kbps":54000,"max_frame_qp":26}]}'
+```
+
+Every row in this mode includes `max_frame_qp` (0–51), positive average
+and peak kbps, exact frame count and the **software** video sample sum.
+Exclude headers outside the samples, container overhead and audio. Keep the
+original fallback kbps. Include the exact project quality only for HEVC
+quality requests. Omit it for bitrate requests. Omit `vt_quality_permille`
+in both cases. The average and QP ceiling are an experimental translation
+of intent. The operator must establish visual parity independently.
+
+The `effectcraft-helper-host` example `vt_sweep` accepts the absolute path and
+one reference row. It prints a separate value for `--video-helper` on each
+line. Pass one line as one argument per run. It never launches the helper.
+
+```text
+vt_sweep /absolute/path/to/helper '{"codec":"hevc","profile":"main10","bit_depth":10,"width":3840,"height":2160,"rate":[30000,1001],"keyint":60,"fallback_kbps":15000,"project_quality":70,"frames":60,"match_video_bytes":3003000,"max_kbps":54000}'
+```
+
+The example holds the peak fixed while crossing QP ceilings 30, 26, 22
+and 18 with 100%, 110%, 120%, 125%, 135% and 150% of measured bytes.
+It rounds to whole kbps inside the window and drops duplicate rates.
+A peak below the largest requested average invalidates the sweep. Keep the
+original bitrate and quality trials as separate controls.
+
+Both sides require the nominal payload
+`bitrate_kbps × 125 × frames × den / num` to lie within 1.0–1.5 times
+the software payload. At drain the actual payload must be inside **both**
+that hard window and ±5% of the nominal payload. This intentionally rejects
+a static title that underspends and a noisy tail that exceeds the ceiling.
+A fractional cadence is compared before rounding. Each side counts delivered
+samples through the delayed tail. A helper total alone cannot pass.
+
+The helper checks hardware, profile, closed GOP, zero reorder, key interval,
+cadence, Rec. 709 properties, average, one-second limit, `RealTime=false`,
+[`PrioritizeEncodingSpeedOverQuality=false`](https://developer.apple.com/documentation/videotoolbox/kvtcompressionpropertykey_prioritizeencodingspeedoverquality)
+and [`MaxAllowedFrameQP`](https://developer.apple.com/documentation/videotoolbox/kvtcompressionpropertykey_maxallowedframeqp).
+It checks after preparation, first submission and trial output, then again
+after live drain. The host requires matching `vt_rate_v1` objects at open
+and flush, including `real_time=false`, `prioritize_speed=false` and the
+exact `max_frame_qp`. Missing keys or changed values fail the trial. A
+setter or readback refusal before input permits logged software fallback.
+After input the export must abort staging. Never count fallback as a VT win.
+Property readback cannot prove the QP of every encoded block.
+
+### How to disprove the hypothesis on a Mac
+
+Compare the same pre-encode planes and effective GOP. Before grading,
+check range, frame count, depth, colour, seeking, IDRs, PTS and DTS on an
+independent decode. Inspect actual QP distributions, luma and chroma edges,
+gradients and the worst frames. Reject visible damage or timing errors.
+As proposed parity gates, require mean PSNR loss ≤0.1 dB and worst 1% mean
+loss ≤0.5 dB per scene against software, using the same source planes.
+Reject the regime if no point has readback or parity needs over 1.5 times
+software bytes. A passing budget by itself proves neither parity nor speed.
+
+| Regime | Specific way to lose |
+| --- | --- |
+| Demo and heavy composites | Rendering dominates wall time even if the media engine wins. |
+| Title and cards, including holds | Sharp strokes ring or the lower byte bound fails. |
+| Moving graphics and footage | Cuts, texture and grain consume the peak or damage the tail. |
+| 4K and fractional cadence | Transfer, drain or rounding dominates short exports. |
+| HEVC Main10 | An 8-bit substitution, banding or different source planes invalidates the comparison. |
+| Alpha, odd size, other colour or unsupported profile | Ineligible. Preserve the existing refusal or compatible software path. Never drop alpha, crop or reduce depth. |
+
+Record per scene, codec, depth, size and device the input identity, requested
+and confirmed controls, refusal stage, delivered video bytes, ratio, mean and
+worst 1% PSNR and SSIM, time and peak process-tree memory. Alternate at least
+five whole exports per pair, with startup, probe, drain and publication.
+Report calibration cost separately, cold and warm medians, geometric mean,
+worst regression and refusals. Retain software if the whole export loses.
+No device result or speedup is claimed here.
