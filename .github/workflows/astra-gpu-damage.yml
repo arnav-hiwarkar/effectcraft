@@ -1,0 +1,35 @@
+name: GPU damage lane
+on:
+  push:
+    branches: ['10wh/astra20b-gpu-damage-composite']
+permissions:
+  contents: read
+jobs:
+  parity:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      EFFECTCRAFT_REQUIRE_GPU: '1'
+      XDG_RUNTIME_DIR: /tmp
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare software Vulkan
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy mesa-vulkan-drivers libfontconfig1-dev libfreetype-dev libasound2-dev
+      - name: Explicitly exclude the standalone helper workspace in this runner
+        run: |
+          sed -i 's|^exclude = \["helpers/\*"\]|exclude = ["helpers/*", "helpers/software"]|' Cargo.toml
+          git diff -- Cargo.toml
+          cargo fmt -p effectcraft-gpu --check
+      - name: Compare tiles against dense rendering
+        run: cargo test -p effectcraft-gpu --lib damage::tests -- --nocapture
+      - name: GPU crate lint
+        run: cargo clippy -p effectcraft-gpu --all-targets --no-deps
+      - name: GPU library regression suite
+        run: cargo test -p effectcraft-gpu --lib
