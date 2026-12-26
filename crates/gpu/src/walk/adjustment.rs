@@ -11,8 +11,8 @@ use crate::ops;
 
 #[derive(Default)]
 struct Reach {
-    halo: u32,
-    prefix: bool,
+    halo: [u32; 2],
+    prefix: [bool; 2],
 }
 
 impl Reach {
@@ -44,27 +44,27 @@ impl Reach {
             if effectcraft_render::cache::pointwise_effect(effect) && matches!(effect.as_str(), "ec.channel.invert" | "ec.color.levels" | "ec.color.tint") {
                 continue;
             }
-            // These kernels use exactly the radii in blur_reach. Do not
+            // These kernels use exactly the radii in blur_reach_xy. Do not
             // evaluate parameters of an unknown, potentially nonlocal effect.
             if !matches!(effect.as_str(), "ec.blur.gaussian" | "ec.blur.fastbox") {
                 return None;
             }
             let params = effectcraft_effects::flatten_params(group, &mut |p| ctx.value(layer, p));
             let scale = r.opts.scale;
-            if effect == "ec.blur.fastbox" {
-                let radius = params.f("radius") * scale;
-                if !radius.is_finite() || radius.fract() != 0.0 || !params.f("iterations").is_finite() {
+            let margins = effectcraft_effects::blur_reach_xy(effect, &params, scale)?;
+            let running = if effect == "ec.blur.fastbox" {
+                if (params.f("radius") * scale).fract() != 0.0 {
                     return None;
                 }
-                reach.prefix |= radius > 0.0;
+                true
             } else {
                 let sigma = params.f("blurriness") * 0.5 * scale;
-                if !sigma.is_finite() {
-                    return None;
-                }
-                reach.prefix |= !effectcraft_raster::gaussian_is_exact(sigma, sigma);
+                !effectcraft_raster::gaussian_is_exact(sigma, sigma)
+            };
+            for (axis, margin) in margins.into_iter().enumerate() {
+                reach.prefix[axis] |= running && margin > 0;
+                reach.halo[axis] = reach.halo[axis].checked_add(margin)?;
             }
-            reach.halo = reach.halo.checked_add(effectcraft_effects::blur_reach(effect, &params, scale)?)?;
         }
         Some(reach)
     }
@@ -74,12 +74,12 @@ impl Reach {
         // at blocks whose length depends on the radius. Preserve both starts
         // even for chains of different radii, including the sampled prefix
         // that supplies a later running sum.
-        let start = |v: u32| if self.prefix { 0 } else { v.saturating_sub(self.halo) };
+        let start = |v: u32, axis: usize| if self.prefix[axis] { 0 } else { v.saturating_sub(self.halo[axis]) };
         let input = PxRect {
-            x0: start(covered.x0),
-            y0: start(covered.y0),
-            x1: covered.x1.saturating_add(self.halo).min(w),
-            y1: covered.y1.saturating_add(self.halo).min(h),
+            x0: start(covered.x0, 0),
+            y0: start(covered.y0, 1),
+            x1: covered.x1.saturating_add(self.halo[0]).min(w),
+            y1: covered.y1.saturating_add(self.halo[1]).min(h),
         };
         let area = u64::from(input.x1 - input.x0) * u64::from(input.y1 - input.y0);
         (area < u64::from(w) * u64::from(h) / 2).then_some(input)
@@ -135,7 +135,7 @@ pub(super) fn cropped(
 
 #[cfg(test)]
 mod tests {
-    use effectcraft_keyframe::Keyframe;
+    use effectcraft_keyframe::{Keyframe, Value};
     use effectcraft_project::{BitDepth, MatteKind, TrackMatte};
     use effectcraft_render::{Backend, RenderOpts};
     use effectcraft_time::Tick;
@@ -160,12 +160,17 @@ mod tests {
         assert!(input.x0 > 0 && covered.x0 - input.x0 >= 3 + 6);
         assert!(input.y1 - covered.y1 >= 3 + 6);
         let mut fractional = layer.clone();
+        let mut horizontal = layer.clone();
+        s.effect(&mut horizontal, "ec.blur.fastbox", &[("radius", n(2.0)), ("dimensions", Value::Enum(1))]);
         s.effect(&mut fractional, "ec.blur.fastbox", &[("radius", n(1.5))]);
         s.effect(&mut layer, "ec.blur.fastbox", &[("radius", n(2.0)), ("iterations", n(3.0))]);
         let r = Renderer::new(&s.p, &Pattern, opts());
         let ctx = r.eval_ctx(s.cid, Tick::ZERO).unwrap();
         let plan = |l: &Layer| Reach::for_stack(&r, &ctx, l);
         assert!(plan(&fractional).is_none());
+        let strip = plan(&horizontal).unwrap().input(covered, (200, 100)).unwrap();
+        assert!(strip.x0 < input.x0 && strip.x1 > input.x1);
+        assert_eq!((strip.y0, strip.y1), (input.y0, input.y1));
         let reach = plan(&layer).unwrap();
         let prefix = reach.input(covered, (200, 100)).unwrap();
         assert_eq!((prefix.x0, prefix.y0), (0, 0));
@@ -187,6 +192,8 @@ mod tests {
             ("ec.color.levels", vec![("gamma", n(1.6))], BlendMode::Screen, BitDepth::Bpc16, false),
             ("ec.blur.gaussian", vec![("blurriness", n(3.0))], BlendMode::Screen, BitDepth::Bpc8, true),
             ("ec.blur.gaussian", vec![("blurriness", n(8.0))], BlendMode::Normal, BitDepth::Bpc16, false),
+            ("ec.blur.gaussian", vec![("blurriness", n(8.0)), ("dimensions", Value::Enum(2))], BlendMode::Screen, BitDepth::Bpc8, true),
+            ("ec.blur.fastbox", vec![("radius", n(2.0)), ("dimensions", Value::Enum(1))], BlendMode::Normal, BitDepth::Bpc16, false),
             ("ec.blur.fastbox", vec![("radius", n(2.0)), ("iterations", n(2.0))], BlendMode::Normal, BitDepth::Bpc8, false),
         ] {
             let mut s = Scene::new(depth);
