@@ -1,7 +1,6 @@
 //! Private WebM stages from shared packets or independent ladder encoders.
 //! Only a successful leader can hand stages to the queue.
 
-mod broadcast;
 mod ladder;
 pub use ladder::export_av1_ladder;
 
@@ -13,12 +12,11 @@ use craft_media::isobmff::WriteSample;
 use effectcraft_project::render_queue::{OpusApplication, WebmVideoCodec};
 use effectcraft_time::{FrameRate, Tick};
 
-use self::broadcast::Broadcast;
 use super::Block;
 use crate::admission::Window;
 use crate::credits::{self, Permit, Stage};
 use crate::encode::{Av1Muxes, output_codes};
-use crate::out::{Out, Written};
+use crate::out::{Broadcast, Out, Written};
 use crate::webm::cluster::{Packet as WebmPacket, write_clusters};
 use crate::webm::{OpusTrack, frame_ms, patch_segment, video_track, webm_head};
 use crate::{Channels, Cx, ExportError, Job, OutputFormat, OutputModule, Progress, RenderLog, Report, Result, io};
