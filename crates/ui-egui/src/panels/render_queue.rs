@@ -252,7 +252,13 @@ fn output_menu(it: &RenderQueueItem, available: &[OutputFormat], templates: &Ren
     }
     if o.channels == Channels::Rgba {
         v.push((mark(o.alpha_mode == AlphaMode::Straight, "Color: Straight (Unmatted)"), json!({"color": "straight"})));
-        v.push((mark(o.alpha_mode == AlphaMode::Premultiplied, "Color: Premultiplied (Matted)"), json!({"color": "premultiplied"})));
+        if !o.format.straight_alpha_only() {
+            v.push((mark(o.alpha_mode == AlphaMode::Premultiplied, "Color: Premultiplied (Matted)"), json!({"color": "premultiplied"})));
+        }
+    }
+    if o.format.integer_still_depth() {
+        v.push((mark(o.output_bits() == 8, "Bit Depth: 8 bpc"), json!({"stillBitDepth": 8})));
+        v.push((mark(o.output_bits() == 16, "Bit Depth: 16 bpc"), json!({"stillBitDepth": 16})));
     }
     match o.format {
         OutputFormat::ProRes => {

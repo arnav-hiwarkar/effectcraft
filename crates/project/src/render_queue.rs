@@ -599,10 +599,14 @@ pub enum OutputFormat {
     /// Uncompressed 8-bit RGB / ARGB (`raw `) in QuickTime (+ PCM audio), for handing to an
     /// external encoder.
     Uncompressed,
+    /// Lossless 8-bit RGB or straight RGBA. A matte uses three equal components.
+    QoiSequence,
+    /// Lossless modular JPEG XL, straight alpha, integer samples.
+    JxlSequence,
 }
 
 impl OutputFormat {
-    pub const ALL: [OutputFormat; 14] = [
+    pub const ALL: [OutputFormat; 16] = [
         OutputFormat::H264,
         OutputFormat::Hevc,
         OutputFormat::Av1,
@@ -610,6 +614,8 @@ impl OutputFormat {
         OutputFormat::Uncompressed,
         OutputFormat::WebM,
         OutputFormat::PngSequence,
+        OutputFormat::QoiSequence,
+        OutputFormat::JxlSequence,
         OutputFormat::JpegSequence,
         OutputFormat::TiffSequence,
         OutputFormat::ExrSequence,
@@ -625,11 +631,11 @@ impl OutputFormat {
         use OutputFormat::*;
         match self {
             Hevc | Av1 | WebM => &[8, 10],
-            PngSequence | TiffSequence => &[8, 16],
+            PngSequence | JxlSequence | TiffSequence => &[8, 16],
             ProRes => &[10, 12],
             ExrSequence => &[16, 32],
             Wav | Aiff => &[16, 24, 32],
-            H264 | Uncompressed | JpegSequence | TargaSequence | Gif => &[8],
+            H264 | Uncompressed | JpegSequence | QoiSequence | TargaSequence | Gif => &[8],
         }
     }
 
@@ -638,6 +644,8 @@ impl OutputFormat {
             OutputFormat::H264 => "H.264",
             OutputFormat::ProRes => "QuickTime (ProRes)",
             OutputFormat::PngSequence => "PNG Sequence",
+            OutputFormat::QoiSequence => "QOI Sequence",
+            OutputFormat::JxlSequence => "JPEG XL Lossless Sequence",
             OutputFormat::JpegSequence => "JPEG Sequence",
             OutputFormat::TiffSequence => "TIFF Sequence",
             OutputFormat::ExrSequence => "OpenEXR Sequence",
@@ -656,6 +664,8 @@ impl OutputFormat {
             OutputFormat::H264 => "mp4",
             OutputFormat::ProRes | OutputFormat::Uncompressed => "mov",
             OutputFormat::PngSequence => "png",
+            OutputFormat::QoiSequence => "qoi",
+            OutputFormat::JxlSequence => "jxl",
             OutputFormat::JpegSequence => "jpg",
             OutputFormat::TiffSequence => "tif",
             OutputFormat::ExrSequence => "exr",
@@ -670,8 +680,20 @@ impl OutputFormat {
     pub fn is_sequence(self) -> bool {
         matches!(
             self,
-            OutputFormat::PngSequence | OutputFormat::JpegSequence | OutputFormat::TiffSequence | OutputFormat::ExrSequence | OutputFormat::TargaSequence
+            OutputFormat::PngSequence
+                | OutputFormat::QoiSequence
+                | OutputFormat::JxlSequence
+                | OutputFormat::JpegSequence
+                | OutputFormat::TiffSequence
+                | OutputFormat::ExrSequence
+                | OutputFormat::TargaSequence
         )
+    }
+    pub fn straight_alpha_only(self) -> bool {
+        matches!(self, Self::QoiSequence | Self::JxlSequence)
+    }
+    pub fn integer_still_depth(self) -> bool {
+        matches!(self, Self::PngSequence | Self::JxlSequence | Self::TiffSequence)
     }
     pub fn is_movie(self) -> bool {
         matches!(self, OutputFormat::H264 | OutputFormat::ProRes | OutputFormat::Uncompressed | OutputFormat::WebM | OutputFormat::Hevc | OutputFormat::Av1)
@@ -692,7 +714,7 @@ impl OutputFormat {
         let even = |v: u32| if v < 2 { 2 } else { v & !1 };
         if matches!(self, OutputFormat::H264 | OutputFormat::Hevc) { (even(w), even(h)) } else { (w, h) }
     }
-    /// Parse a format name: `h264`, `mp4`, `prores`, `mov`, `uncompressed`, `png`, `jpeg`/`jpg`,
+    /// Parse a format name: `h264`, `mp4`, `prores`, `mov`, `uncompressed`, `png`, `qoi`, `jxl`, `jpeg`/`jpg`,
     /// `tiff`/`tif`, `exr`, `tga`/`targa`, `gif`, or a label.
     pub fn from_name(s: &str) -> Option<OutputFormat> {
         let n = s.trim().to_ascii_lowercase().replace([' ', '.', '-', '_'], "");
@@ -703,6 +725,8 @@ impl OutputFormat {
             "prores" | "mov" | "quicktime" | "quicktimeprores" => OutputFormat::ProRes,
             "uncompressed" | "quicktimeuncompressed" | "rawvideo" => OutputFormat::Uncompressed,
             "png" | "pngsequence" => OutputFormat::PngSequence,
+            "qoi" | "qoisequence" => OutputFormat::QoiSequence,
+            "jxl" | "jxlsequence" | "jpegxl" | "jpegxllosslesssequence" => OutputFormat::JxlSequence,
             "jpg" | "jpeg" | "jpegsequence" => OutputFormat::JpegSequence,
             "tif" | "tiff" | "tiffsequence" => OutputFormat::TiffSequence,
             "exr" | "exrsequence" | "openexr" | "openexrsequence" => OutputFormat::ExrSequence,
@@ -1283,7 +1307,7 @@ impl OpusApplication {
     }
 }
 
-/// Integer sample width in PNG and TIFF sequences. Existing modules keep their
+/// Integer sample width in PNG, JPEG XL and TIFF sequences. Existing modules keep their
 /// dithered 8-bit output even when the render depth is higher.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StillBitDepth {
@@ -1396,7 +1420,7 @@ impl OutputModule {
     /// Bits per colour channel (or per audio-only sample) written by this specific module.
     pub fn output_bits(&self) -> u32 {
         match self.format {
-            OutputFormat::PngSequence | OutputFormat::TiffSequence => match self.still_bit_depth {
+            format if format.integer_still_depth() => match self.still_bit_depth {
                 StillBitDepth::Bpc8 => 8,
                 StillBitDepth::Bpc16 => 16,
             },
@@ -1516,6 +1540,9 @@ impl OutputModule {
     pub fn set_format(&mut self, format: OutputFormat) {
         let old = self.format;
         self.format = format;
+        if format.straight_alpha_only() {
+            self.alpha_mode = AlphaMode::Straight;
+        }
         if !self.supports_alpha() && self.channels == Channels::Rgba {
             self.channels = Channels::Rgb;
         }
@@ -1575,7 +1602,7 @@ impl OutputModule {
             OutputFormat::H264 => format!("H.264 · {} kbps", self.bitrate_kbps),
             OutputFormat::ProRes => format!("{} · {ch}", self.effective_prores_profile().label()),
             OutputFormat::Hevc | OutputFormat::Av1 => format!("{} · {}", self.format.label(), self.codec_summary()),
-            OutputFormat::PngSequence | OutputFormat::TiffSequence if self.still_bit_depth == StillBitDepth::Bpc16 => {
+            format if format.integer_still_depth() && self.still_bit_depth == StillBitDepth::Bpc16 => {
                 format!("{} · 16 bpc · {ch}", self.format.label())
             }
             OutputFormat::ExrSequence => format!("{} · {} · {} · {ch}", self.format.label(), self.exr_compression_label(), self.exr_bit_depth.label()),

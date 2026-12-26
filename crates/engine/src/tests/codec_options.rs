@@ -431,6 +431,8 @@ fn format_depths_and_selected_depth_distinguish_main10_from_vp9() {
     assert_eq!(formats["webmBitDepths"]["vp9"], json!([8]));
     assert_eq!(formats["webmBitDepths"]["av1"], depths("Av1"));
     assert_eq!(depths("TargaSequence"), json!([8]));
+    assert_eq!(depths("QoiSequence"), json!([8]));
+    assert_eq!(depths("JxlSequence"), json!([8, 16]));
     assert_eq!(depths("Wav"), json!([16, 24, 32]));
     let a = s.execute("renderQueue.add", json!({"format":"webm","webmCodec":"av1","profile":"main10"})).unwrap();
     assert_eq!(a["outputBits"], 10);
@@ -447,7 +449,10 @@ fn sixteen_bit_sequences_are_opt_in_and_independent_of_render_depth() {
     assert_eq!(b["outputBits"], 16);
     let c = s.execute("render.addOutputModule", json!({"item":a["item"],"format":"tiff","stillBitDepth":16})).unwrap();
     assert_eq!(c["extraOutputs"][0]["outputBits"], 16);
-    for (format, depth) in [("png", 32), ("jpeg", 16), ("tga", 16)] {
+    let xl = s.execute("renderQueue.setOutputModule", json!({"item":a["item"],"format":"jxl","channels":"rgba","stillBitDepth":16})).unwrap();
+    assert_eq!(xl["outputBits"], 16);
+    assert!(s.execute("renderQueue.setOutputModule", json!({"item":a["item"],"color":"premultiplied"})).is_err());
+    for (format, depth) in [("png", 32), ("jpeg", 16), ("tga", 16), ("qoi", 16)] {
         assert!(s.execute("renderQueue.setOutputModule", json!({"item":a["item"],"format":format,"stillBitDepth":depth})).is_err());
     }
 }

@@ -50,6 +50,26 @@ impl Png {
     }
 }
 
+/// Modular lossless JPEG XL accepts the same native-endian deep samples
+/// as the PNG writer. Keep the render window in charge of concurrency.
+pub(crate) fn jxl(file: impl std::io::Write, data: &[u8], w: u32, h: u32, ct: ExtendedColorType) -> Result<()> {
+    use zune_core::{bit_depth::BitDepth, colorspace::ColorSpace, options::EncoderOptions};
+    use zune_jpegxl::JxlSimpleEncoder;
+
+    let (color, depth) = match ct {
+        ExtendedColorType::L8 => (ColorSpace::Luma, BitDepth::Eight),
+        ExtendedColorType::Rgb8 => (ColorSpace::RGB, BitDepth::Eight),
+        ExtendedColorType::Rgba8 => (ColorSpace::RGBA, BitDepth::Eight),
+        ExtendedColorType::L16 => (ColorSpace::Luma, BitDepth::Sixteen),
+        ExtendedColorType::Rgb16 => (ColorSpace::RGB, BitDepth::Sixteen),
+        ExtendedColorType::Rgba16 => (ColorSpace::RGBA, BitDepth::Sixteen),
+        _ => return Err(ExportError::Unsupported(format!("unsupported JPEG XL samples {ct:?}"))),
+    };
+    let options = EncoderOptions::new(w as usize, h as usize, color, depth).set_num_threads(1);
+    JxlSimpleEncoder::new(data, options).encode(file).map_err(|e| ExportError::Encode(format!("JPEG XL {e:?}")))?;
+    Ok(())
+}
+
 /// EXR owns the finished render. Reuse its allocation when no cropping or padding
 /// remains. The codec still owns scan-line order, compression and half rounding.
 pub(crate) fn linear_pixels(img: crate::Image, (w, h): (u32, u32), parallel: bool, convert: impl Fn([f32; 4]) -> [f32; 4] + Sync) -> Vec<[f32; 4]> {
@@ -133,6 +153,11 @@ mod tests {
         for (format, channels) in [
             (OutputFormat::PngSequence, Channels::Alpha),
             (OutputFormat::PngSequence, Channels::Rgb),
+            (OutputFormat::QoiSequence, Channels::Rgb),
+            (OutputFormat::QoiSequence, Channels::Rgba),
+            (OutputFormat::QoiSequence, Channels::Alpha),
+            (OutputFormat::JxlSequence, Channels::Rgba),
+            (OutputFormat::JxlSequence, Channels::Alpha),
             (OutputFormat::ExrSequence, Channels::Rgba),
             (OutputFormat::TargaSequence, Channels::Alpha),
             (OutputFormat::TargaSequence, Channels::Rgb),
@@ -161,6 +186,12 @@ mod tests {
             };
             let packed = encode(true)?;
             assert!(encode(false)? == packed, "different bytes for {format:?} {channels:?}");
+            if format == OutputFormat::QoiSequence {
+                let decoded = image::load_from_memory_with_format(&packed, image::ImageFormat::Qoi)?.into_rgba8();
+                let expected = cx.pixels(&img, cx.comp().ok_or(ExportError::NoComp)?, channels, size.0, size.1);
+                assert_eq!(decoded.dimensions(), size);
+                assert!(decoded.as_raw() == &expected);
+            }
             if format == OutputFormat::TargaSequence && channels == Channels::Alpha {
                 let decoded = image::load_from_memory_with_format(&packed, image::ImageFormat::Tga)?.into_luma8();
                 assert_eq!(decoded.dimensions(), size);

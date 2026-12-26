@@ -6,6 +6,7 @@
 //! | ProRes | QuickTime MOV | FilmCraft ProRes 422 Proxy/LT/422/HQ, 10-bit; 4444/4444 XQ 12-bit 4:4:4 | 4444 (16-bit alpha coding) | PCM 16/24-bit or 32-bit float, mono/stereo |
 //! | Uncompressed | QuickTime MOV (`raw `) | 8-bit RGB (depth 24, rows padded to even bytes) or ARGB (depth 32) | RGB + Alpha (straight or premultiplied) | PCM 16/24-bit or 32-bit float, mono/stereo |
 //! | PNG / JPEG / TIFF sequence | one file per frame | 8-bit, optionally 16-bit for PNG and TIFF | PNG, TIFF | — |
+//! | QOI / lossless JPEG XL sequence | one file per frame | 8-bit, optionally 16-bit for JPEG XL | straight | — |
 //! | OpenEXR sequence | one file per frame, scan lines | 32-bit float (default) or half float, linear light, premultiplied; compression None, RLE, ZIPS, ZIP (default), PIZ, PXR24, B44, B44A, DWAA, DWAB | yes | — |
 //! | Targa sequence | one file per frame | uncompressed 8-bit: 24-bit RGB, 32-bit RGB + Alpha (8 alpha bits), 8-bit grey for Alpha; top-left origin | yes (straight or premultiplied) | — |
 //! | Animated GIF | GIF89a | 256-colour palette per frame (NeuQuant) | 1-bit | — |
@@ -600,7 +601,8 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     // PNG16 already packs rows in parallel. Overlapping its compression
     // with more renders regressed all five matched-size probe pairs.
     let parallel = !cfg!(target_arch = "wasm32")
-        && (matches!(fmt, OutputFormat::ExrSequence | OutputFormat::TargaSequence) || (fmt == OutputFormat::PngSequence && cx.output.output_bits() == 8))
+        && (matches!(fmt, OutputFormat::ExrSequence | OutputFormat::TargaSequence | OutputFormat::QoiSequence)
+            || (matches!(fmt, OutputFormat::PngSequence | OutputFormat::JxlSequence) && cx.output.output_bits() == 8))
         && std::env::var_os("EFFECTCRAFT_SEQUENCE_PARALLEL").is_some_and(|v| v == "1");
     let png = sequence_encode::Png::for_format(fmt)?;
     let _ = cx.png.set(png);
@@ -974,7 +976,12 @@ fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, img: Im
 fn pixel_channels(output: StillOutput) -> Option<Channels> {
     match output.format {
         OutputFormat::JpegSequence if output.channels != Channels::Alpha => Some(Channels::Rgb),
-        OutputFormat::JpegSequence | OutputFormat::PngSequence | OutputFormat::TiffSequence | OutputFormat::TargaSequence => Some(output.channels),
+        OutputFormat::JpegSequence
+        | OutputFormat::PngSequence
+        | OutputFormat::QoiSequence
+        | OutputFormat::JxlSequence
+        | OutputFormat::TiffSequence
+        | OutputFormat::TargaSequence => Some(output.channels),
         _ => None,
     }
 }
@@ -990,8 +997,11 @@ fn write_pixels<W: std::io::Write + std::io::Seek>(file: &mut W, px: &[u8], outp
                 .write_image(&rgb, w, h, ExtendedColorType::Rgb8)
                 .map_err(|e| ExportError::Encode(e.to_string()))
         }
-        OutputFormat::PngSequence | OutputFormat::TiffSequence | OutputFormat::TargaSequence => {
-            let (data, ct) = match channels {
+        OutputFormat::PngSequence | OutputFormat::QoiSequence | OutputFormat::JxlSequence | OutputFormat::TiffSequence | OutputFormat::TargaSequence => {
+            // QOI has no grayscale header. The packed matte already holds
+            // identical R, G and B samples, with an opaque fourth byte.
+            let layout = if fmt == OutputFormat::QoiSequence && channels == Channels::Alpha { Channels::Rgb } else { channels };
+            let (data, ct) = match layout {
                 Channels::Rgba => return write_samples(file, px, ExtendedColorType::Rgba8, output),
                 Channels::Rgb if output.parallel => {
                     use rayon::prelude::*;
@@ -1019,6 +1029,8 @@ fn write_samples<W: std::io::Write + std::io::Seek>(file: &mut W, data: &[u8], c
     use image::ImageEncoder;
     match fmt {
         OutputFormat::PngSequence => output.png.write(file, data, w, h, ct),
+        OutputFormat::QoiSequence => image::codecs::qoi::QoiEncoder::new(file).write_image(data, w, h, ct).map_err(|e| ExportError::Encode(e.to_string())),
+        OutputFormat::JxlSequence => sequence_encode::jxl(file, data, w, h, ct),
         // The shared footerless writer: uncompressed, top-left origin, the alpha bits in the
         // image descriptor: 8 for RGB + Alpha, 0 otherwise.
         OutputFormat::TargaSequence => {

@@ -1,6 +1,6 @@
 [package]
 name = "effectcraft-export"
-description = "Render Queue jobs and output modules: H.264 MP4 (+AAC), ProRes and uncompressed MOV (+PCM) , HEVC / AV1 MP4 (+AAC) and WebM (VP9 or AV1) via craft-libs codecs, Opus via craft-audio, PNG/JPEG/TIFF/EXR/Targa sequences, animated GIF, WAV/AIFF"
+description = "Render Queue jobs and output modules: H.264 MP4 (+AAC), ProRes and uncompressed MOV (+PCM) , HEVC / AV1 MP4 (+AAC) and WebM (VP9 or AV1) via craft-libs codecs, Opus via craft-audio, PNG/QOI/JPEG XL/JPEG/TIFF/EXR/Targa sequences, animated GIF, WAV/AIFF"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -20,7 +20,10 @@ craft-media = { workspace = true }
 craft-gif = { workspace = true }
 craft-tga = { workspace = true }
 craft-exr = { workspace = true, features = ["decode"] }
-image = { workspace = true, features = ["png", "jpeg", "tiff", "exr", "tga"] }
+image = { workspace = true, features = ["png", "jpeg", "tiff", "exr", "tga", "qoi"] }
+zune-core = { version = "0.5.3", features = ["std"] }
+# The sequence admission window already parallelizes frames.
+zune-jpegxl = { version = "=0.5.2", default-features = false, features = ["std"] }
 rayon = { workspace = true }
 web-time = { workspace = true }
 thiserror = { workspace = true }

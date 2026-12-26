@@ -4,7 +4,7 @@
 use effectcraft_project::{BitDepth, Comp};
 use effectcraft_time::{FrameRate, Tick};
 
-use crate::render_queue::{Channels, FrameSample, OutputFormat, OutputModule, RenderSettings};
+use crate::render_queue::{AlphaMode, Channels, FrameSample, OutputFormat, OutputModule, RenderSettings};
 use crate::{ExportError, Job, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +53,9 @@ impl<'a> ExportPlan<'a> {
     /// Validate before any writer opens, even for direct jobs without a queue
     /// or a hardware provider. A matte is a picture, not an extra channel.
     pub(crate) fn validate_channels(&self) -> Result<()> {
+        if self.format().straight_alpha_only() && self.output.channels == Channels::Rgba && self.output.alpha_mode != AlphaMode::Straight {
+            return Err(ExportError::Unsupported(format!("{} requires straight alpha", self.format().label())));
+        }
         if !self.format().is_audio_only() && self.output.channels == Channels::Rgba && !self.output.supports_alpha() {
             let name = if self.format() == OutputFormat::WebM { "AV1 WebM" } else { self.format().label() };
             return Err(ExportError::Unsupported(format!("{name} cannot preserve an alpha channel")));
@@ -68,7 +71,7 @@ impl<'a> ExportPlan<'a> {
             F::Gif => Writer::Gif,
             F::Wav => Writer::Wav,
             F::Aiff => Writer::Aiff,
-            F::PngSequence | F::JpegSequence | F::TiffSequence | F::TargaSequence | F::ExrSequence => Writer::Sequence,
+            F::PngSequence | F::QoiSequence | F::JxlSequence | F::JpegSequence | F::TiffSequence | F::TargaSequence | F::ExrSequence => Writer::Sequence,
         };
         let (w, h) = settings.output_size(comp);
         let requested = output.frame_size(w, h, settings.effective_scale(comp));

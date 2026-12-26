@@ -4,9 +4,7 @@
 use std::sync::{Mutex, PoisonError};
 
 use effectcraft_project::Comp;
-#[cfg(any(test, not(target_arch = "wasm32")))]
-use effectcraft_project::render_queue::OutputFormat;
-use effectcraft_project::render_queue::{FieldRender, OutputModule, RenderSettings};
+use effectcraft_project::render_queue::{FieldRender, OutputFormat, OutputModule, RenderSettings};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::credits::{self, Permit, Pool, Stage};
@@ -121,10 +119,24 @@ struct FrameCost<'a> {
 }
 
 impl FrameCost<'_> {
+    // Extra full-frame space beyond ordinary packed conversion. QOI can
+    // use five bytes per RGBA pixel. JXL also holds modular group buffers.
+    fn still_scratch(&self) -> u64 {
+        let copies = match self.output.format {
+            OutputFormat::QoiSequence => 2,
+            OutputFormat::JxlSequence => 3 * u64::from(self.output.output_bits().div_ceil(8)),
+            _ => 0,
+        };
+        self.rgba.saturating_mul(copies)
+    }
+
     // Conversion plus the previous batch and its pending packets for
     // movies that render ahead. Preserve the legacy saturating estimate.
     fn legacy(&self) -> u64 {
-        self.decode.saturating_add(self.composite).saturating_add(self.rgba.saturating_mul(if self.output.format.is_movie() { 3 } else { 1 }))
+        self.decode
+            .saturating_add(self.composite)
+            .saturating_add(self.rgba.saturating_mul(if self.output.format.is_movie() { 3 } else { 1 }))
+            .saturating_add(self.still_scratch())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -149,7 +161,7 @@ impl FrameCost<'_> {
             (Stage::Decode, bytes(frames, self.decode)?),
             (Stage::Composite, bytes(frames, self.composite)?),
             (Stage::Convert, bytes(frames, picture)?),
-            (Stage::Encode, bytes(inputs, picture)?),
+            (Stage::Encode, bytes(inputs, picture.checked_add(self.still_scratch())?)?),
             (Stage::Mux, bytes(packets, picture)?),
             (Stage::Write, bytes(writes, picture)?),
         ])
