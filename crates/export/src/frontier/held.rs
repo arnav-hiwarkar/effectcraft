@@ -19,7 +19,7 @@ pub struct HeldPreview<'a> {
     pub estimate: Duration,
 }
 
-fn settings_at_stride(job: &Job<'_>, comp: &Comp, stride: u64) -> Option<RenderSettings> {
+pub(super) fn settings_at_stride(job: &Job<'_>, comp: &Comp, stride: u64) -> Option<RenderSettings> {
     let rate = job.settings.rate(comp);
     let slower = FrameRate::new(rate.num, rate.den.checked_mul(i64::try_from(stride).ok()?)?);
     if slower.num < slower.den || slower.den > i64::from(u32::MAX) {
