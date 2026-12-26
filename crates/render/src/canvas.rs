@@ -149,12 +149,26 @@ impl Canvas {
         (self.width as usize).saturating_mul(self.height as usize)
     }
 
+    fn fits_queue(&self, bytes: usize, layers: usize) -> bool {
+        let canvas = self.pixels().saturating_mul(size_of::<effectcraft_raster::Px>());
+        bytes < canvas / WAITING_PART && layers < WAITING_LAYERS
+    }
+
+    /// Can finish_part still draw the complete stack on a clear tile after
+    /// retaining one more isolated image? Respect both automatic flush limits.
+    pub(crate) fn can_defer_crop(&self, pixels: usize) -> bool {
+        let bytes = pixels.saturating_mul(size_of::<effectcraft_raster::Px>());
+        self.img.is_none()
+            && self.px.is_none()
+            && self.shared.is_none()
+            && self.fits_queue(self.bytes.saturating_add(bytes), self.waiting.len() + 1)
+    }
+
     /// Draw a layer on top, now or later.
     pub fn draw(&mut self, warp: Warp<Source>) {
         self.bytes = self.bytes.saturating_add(warp.bytes());
         self.waiting.push(warp);
-        let canvas = self.pixels().saturating_mul(size_of::<effectcraft_raster::Px>());
-        if self.bytes >= canvas / WAITING_PART || self.waiting.len() >= WAITING_LAYERS {
+        if !self.fits_queue(self.bytes, self.waiting.len()) {
             self.draw_waiting(None);
         }
     }

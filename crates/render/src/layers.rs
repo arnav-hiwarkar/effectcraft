@@ -763,9 +763,9 @@ impl<'a> Renderer<'a> {
         let matte = self.track_matte(ctx, layer);
         if matte.is_some() || layer.preserve_transparency {
             let size = (canvas.width, canvas.height);
-            // Flush pending placements first. An actual byte backing proves
-            // finite alpha without scanning or expanding the whole backdrop.
-            let bytes = canvas.bytes().is_some() && self.pipe.levels == Some(255.0);
+            // An actual byte backing proves finite alpha. Deep placements
+            // must stay deferred until we know the matte needs a backdrop.
+            let bytes = (self.pipe.levels == Some(255.0) || self.clip.is_none()) && canvas.bytes().is_some();
             // Zero times a nonfinite alpha can change even untouched pixels.
             let finite = !layer.preserve_transparency || bytes || finite_backdrop_alpha(canvas.image(), self.clip);
             // (a stencil's transparent pixels act on the canvas too)
@@ -775,20 +775,7 @@ impl<'a> Renderer<'a> {
                     None => self.isolated_crop(size, &pl, buf, 1.0, None),
                 };
                 if let Some(crop) = crop {
-                    // Only round inside the original quantisation footprint.
-                    // A nonfinite matte may have restored the whole canvas.
-                    if bytes
-                        && matches!(layer.blend_mode, BlendMode::Normal | BlendMode::Screen)
-                        && let Region::Rect(bounds) = footprint
-                        && let Some(px) = canvas.bytes()
-                        && blend_matted_bytes(px, size, &crop, self.clip.map_or(bounds, |c| c.intersect(bounds)), layer, opacity)
-                    {
-                        return Region::Empty;
-                    }
-                    let (iso, x, y) = crop;
-                    let bounds = [x, y, x + iso.width, y + iso.height];
-                    self.blend_matted_crop(layer, (iso, x, y), canvas.image(), opacity);
-                    return narrow(footprint, Some(bounds));
+                    return self.finish_plain_crop(canvas, crop, layer, opacity, footprint);
                 }
             }
             let canvas = canvas.image();
@@ -1118,6 +1105,54 @@ impl<'a> Renderer<'a> {
             });
         }
         (iso, x, y)
+    }
+
+    /// Consume one finished isolation without rounding outside the layer's
+    /// original footprint. A nonfinite matte can restore the full canvas.
+    fn finish_plain_crop(&self, canvas: &mut Canvas, (mut iso, x, y): (Image, u32, u32), layer: &Layer, opacity: f32, footprint: Region) -> Region {
+        if iso.is_empty() {
+            return Region::Empty;
+        }
+        let size = (canvas.width, canvas.height);
+        let rect = color::PxRect { x0: x, y0: y, x1: x + iso.width, y1: y + iso.height };
+        if let Region::Rect(bounds) = footprint
+            && rect.within(size.0, size.1)
+            && (iso.width, iso.height) != size
+            && self.clip.map_or(bounds, |c| c.intersect(bounds)).intersect(rect) == rect
+        {
+            if self.pipe.levels == Some(255.0)
+                && matches!(layer.blend_mode, BlendMode::Normal | BlendMode::Screen)
+                && let Some(px) = canvas.bytes()
+            {
+                blend_matted_bytes(px, size.0 as usize, &iso, (x, y), layer, opacity);
+                return Region::Empty;
+            }
+            if self.pipe.levels != Some(255.0)
+                && self.clip.is_some()
+                && self.depth == 0
+                && !layer.preserve_transparency
+                && self.profile.is_none()
+                && (0.0..=1.0).contains(&opacity)
+                && matches!(layer.blend_mode, BlendMode::Normal | BlendMode::Screen | BlendMode::Dissolve | BlendMode::DancingDissolve)
+                && canvas.can_defer_crop(iso.data.capacity())
+            {
+                // An integer placement reads the associated samples verbatim.
+                // Only the final blend and project rounding wait for the tile.
+                let buf = Arc::new(Buf { img: iso, offset: [0.0; 2], scale: 1.0 });
+                let at = Mat3::translate(vec2(f64::from(x), f64::from(y)));
+                let placed = Placement { matrices: vec![at], sampling: Sampling::Nearest, seed: layer.id.0 as u32 };
+                let blend = PlacementBlend { mode: layer.blend_mode, opacity, quantize: self.pipe.levels };
+                if let Some(warp) = self.later((&buf, None), size, &placed, blend) {
+                    if let Some(warp) = warp {
+                        canvas.draw(*warp);
+                    }
+                    return Region::Empty;
+                }
+                iso = Arc::unwrap_or_clone(buf).img;
+            }
+        }
+        self.blend_matted_crop(layer, (iso, x, y), canvas.image(), opacity);
+        narrow(footprint, Some([rect.x0, rect.y0, rect.x1, rect.y1]))
     }
 
     /// With Preserve Transparency the canvas alpha has already been checked.
@@ -1803,27 +1838,8 @@ fn warp_stack(
 /// Keep a byte backdrop in its original storage. The source already includes
 /// the matte. Preserve, test coverage, fade and blend in float, then apply the
 /// same single rounding as quantize_region. Both supported modes ignore noise.
-fn blend_matted_bytes(
-    canvas: &mut [[u8; 4]],
-    (w, h): (u32, u32),
-    (iso, x, y): &(Image, u32, u32),
-    bounds: color::PxRect,
-    layer: &Layer,
-    opacity: f32,
-) -> bool {
-    if iso.is_empty() {
-        return true;
-    }
-    let (x, y) = (*x, *y);
-    if (iso.width, iso.height) == (w, h)
-        || x < bounds.x0
-        || y < bounds.y0
-        || x.saturating_add(iso.width) > bounds.x1.min(w)
-        || y.saturating_add(iso.height) > bounds.y1.min(h)
-    {
-        return false;
-    }
-    let (stride, left) = (w as usize, x as usize);
+fn blend_matted_bytes(canvas: &mut [[u8; 4]], stride: usize, iso: &Image, (x, y): (u32, u32), layer: &Layer, opacity: f32) {
+    let left = x as usize;
     canvas[y as usize * stride..].par_chunks_mut(stride).zip(iso.data.par_chunks(iso.width as usize)).for_each(|(row, src)| {
         for (dst, &sample) in row[left..].iter_mut().zip(src) {
             let below = effectcraft_raster::expand_u8(*dst);
@@ -1835,7 +1851,6 @@ fn blend_matted_bytes(
             *dst = effectcraft_raster::quantize_px_u8(blended);
         }
     });
-    true
 }
 
 /// Check the entire requested backdrop, even pixels outside the isolated

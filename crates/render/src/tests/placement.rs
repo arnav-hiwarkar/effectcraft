@@ -681,6 +681,48 @@ fn echoes_of_a_mostly_empty_precomp_match_and_take_less_memory() {
 }
 
 #[test]
+fn deep_clipped_matte_finishes_on_the_requested_tile_over_deferred_artwork() {
+    use crate::canvas::Canvas;
+    use crate::color::{PxRect, Region};
+    use effectcraft_project::BitDepth;
+
+    let (mut p, id, comp) = setup();
+    let mut matte = solid(&mut p, &comp, [0.8, 0.41, 0.1], 15, 19);
+    matte.switches.video = false;
+    matte.props.prop_mut("transform/rotation").unwrap().value = Value::Scalar(27.0);
+    matte.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(64.0);
+    let mut fill = solid(&mut p, &comp, [0.88, 0.14, 0.31], 47, 31);
+    fill.track_matte = Some(TrackMatte { layer: matte.id, kind: MatteKind::AlphaInverted });
+    fill.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(71.0);
+    let mut below = solid(&mut p, &comp, [0.2, 0.6, 0.87], 37, 25);
+    below.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(43.0);
+    p.comp_mut(id).unwrap().layers.extend([matte, fill, below]);
+    let rect = PxRect { x0: 85, y0: 39, x1: 116, y1: 60 };
+
+    for depth in [BitDepth::Bpc16, BitDepth::Bpc32] {
+        p.settings.bit_depth = depth;
+        for mode in [BlendMode::Normal, BlendMode::Screen, BlendMode::Dissolve, BlendMode::DancingDissolve] {
+            p.comp_mut(id).unwrap().layers[1].blend_mode = mode;
+            let full = Renderer::new(&p, &NoFootage, RenderOpts::default()).comp_frame_cpu(id, Tick::ZERO);
+            let want = full.crop(i64::from(rect.x0), i64::from(rect.y0), rect.x1 - rect.x0, rect.y1 - rect.y0);
+            let mut clipped = Renderer::new(&p, &NoFootage, RenderOpts::default());
+            assert!(clipped.clip_output(id, rect));
+            let ctx = clipped.ctx(id, p.comp(id).unwrap(), Tick::ZERO);
+            let mut canvas = Canvas::new(comp.width, comp.height);
+            for i in [2, 1] {
+                let changed = clipped.draw_layer_reusing(&ctx, &ctx.comp.layers[i], &mut canvas, i == 2, &mut None);
+                assert_eq!(changed, Region::Empty);
+            }
+            assert!(canvas.can_defer_crop(0), "allocated a full canvas for {depth:?} {mode:?}");
+            let actual = canvas.finish_part(rect);
+            assert_eq!(actual.data.len(), want.data.len());
+            assert!(actual.data.iter().any(|p| p[3] != actual.data[0][3]));
+            assert!(actual.data.iter().zip(&want.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{depth:?} {mode:?}");
+        }
+    }
+}
+
+#[test]
 fn a_byte_backdrop_survives_matted_blends_at_the_bottom_right() {
     use crate::canvas::Canvas;
     use crate::color::Region;

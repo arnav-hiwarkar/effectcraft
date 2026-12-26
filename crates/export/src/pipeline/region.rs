@@ -161,6 +161,15 @@ fn clipped_matte_matches_full_fields_premultiplied_alpha_and_main10() {
         assert!(rgba.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255));
         assert!(rgba.chunks_exact(4).any(|p| p[3] != rgba[3]));
         if depth != BitDepth::Bpc8 {
+            let still = |img: &Image| {
+                crate::deep::Source { img, channels: Channels::Rgba, mode: AlphaMode::Premultiplied, bg: comp.background }.still(w, h).0
+            };
+            let deep = still(&actual);
+            assert_eq!(deep, still(&expected));
+            for pixel in deep.chunks_exact(8) {
+                let sample = |i: usize| u16::from_ne_bytes([pixel[i], pixel[i + 1]]);
+                assert!([0, 2, 4].into_iter().all(|i| sample(i) <= sample(6)));
+            }
             let input = Input::Main10 { share_with_gop: false };
             let (w, h) = output.output_size(comp, &settings);
             let reference = input.pack(&full, comp, &expected, Channels::Rgb, w, h);
