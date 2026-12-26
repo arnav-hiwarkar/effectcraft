@@ -101,7 +101,9 @@ pub fn pointwise_effect(id: &str) -> bool {
 /// Does the adjustment layer change each pixel by that pixel alone? (Not with expressions: each
 /// part of the picture would run them again, and they may keep state.)
 pub fn pointwise(layer: &Layer) -> bool {
-    layer.blend_mode == effectcraft_color::BlendMode::Normal
+    // Only Dissolve needs the canvas coordinates for its noise.
+    use effectcraft_color::BlendMode;
+    !matches!(layer.blend_mode, BlendMode::Dissolve | BlendMode::DancingDissolve)
         && layer.effects().is_none_or(|fx| {
             !layer.switches.effects
                 || !fx.any_prop(&mut |p| p.has_expression())
