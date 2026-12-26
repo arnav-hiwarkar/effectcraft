@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 
 use effectcraft_export::shot::ladder::{ErrorFrame, Segment, Setting};
 
@@ -34,6 +34,8 @@ pub(super) fn signaling(input: &Path, setting: Setting, frames: u64) -> Result<(
 
 fn trace(reader: impl BufRead, denom: u8, frames: u64) -> Result<()> {
     let mut sequence = false;
+    let mut first_shown = false;
+    let mut packets = 0_u64;
     let mut coded = 0;
     let mut displayed = 0;
     let mut scaled = 0;
@@ -43,28 +45,42 @@ fn trace(reader: impl BufRead, denom: u8, frames: u64) -> Result<()> {
         if !line.contains("[trace_headers @") {
             continue;
         }
+        // Ignore container extradata. Only an in-band sequence can establish
+        // a fresh decoder at an interior boundary of the joined movie.
+        if line.contains("Packet:") {
+            packets += 1;
+        }
+        if packets == 0 {
+            continue;
+        }
         let Some((field, value)) = line.rsplit_once(" = ") else { continue };
         let mut parts = field.split_whitespace().rev();
         let Some(name) = parts.nth(1) else { continue };
         let value = value.trim();
         match name {
             "enable_superres" => {
-                if value != if denom == 8 { "0" } else { "1" } {
+                if value != (if denom == 8 { "0" } else { "1" }) {
                     return Err("super-resolution sequence flag differs from request".into());
                 }
                 sequence = true;
             }
             "frame_type" => {
-                if !sequence || (coded == 0 && value != "0") {
+                if !sequence || (coded == 0 && (value != "0" || packets != 1)) {
                     return Err("segment does not start with a sequence and key picture".into());
+                }
+                if denom != 8 && (scaled != coded || denominators != coded) {
+                    return Err("missing scale evidence on a coded reference".into());
                 }
                 coded += 1_u64;
             }
             "show_existing_frame" if value == "1" && coded == 0 => return Err("segment depends on an earlier reference".into()),
-            "show_existing_frame" | "show_frame" if value == "1" => displayed += 1_u64,
+            "show_existing_frame" | "show_frame" if value == "1" => {
+                first_shown |= name == "show_frame" && coded == 1 && packets == 1;
+                displayed += 1_u64;
+            }
             "use_superres" if value == "1" => scaled += 1_u64,
             "coded_denom" => {
-                if value.parse::<u16>()? + 9 != u16::from(denom) {
+                if value.parse::<u8>()?.checked_add(9) != Some(denom) {
                     return Err("super-resolution denominator differs from request".into());
                 }
                 denominators += 1_u64;
@@ -73,7 +89,7 @@ fn trace(reader: impl BufRead, denom: u8, frames: u64) -> Result<()> {
         }
     }
     let expected = if denom == 8 { 0 } else { coded };
-    if !sequence || coded == 0 || displayed != frames || scaled != expected || denominators != expected {
+    if !sequence || !first_shown || packets != frames || displayed != frames || scaled != expected || denominators != expected {
         return Err("missing AV1 syntax evidence or inconsistent picture count and scaling".into());
     }
     Ok(())
@@ -158,6 +174,37 @@ fn append(file: &Path, out: &mut File, fmt: &Format, segment: &Segment, frames: 
     Ok(())
 }
 
+/// Check presentation order independently of the packet timestamps and the
+/// raw byte count. Two different display geometries can have the same area.
+fn presentation(input: &Path, fmt: &Format, shots: &[Segment], frames: u64) -> Result<()> {
+    let probe = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "frame=pts,key_frame,width,height,pix_fmt", "-of", "compact=p=0:nk=0"])
+        .arg(input)
+        .stdin(Stdio::null())
+        .output()?;
+    if !probe.status.success() || !probe.stderr.is_empty() {
+        return Err("failed to probe joined AV1 timeline".into());
+    }
+    let mut starts = shots.iter().map(|shot| shot.frames.start).peekable();
+    let mut count = 0_u64;
+    for line in std::str::from_utf8(&probe.stdout)?.lines().filter(|line| !line.is_empty()) {
+        let field = |name: &str| line.split('|').filter_map(|part| part.split_once('=')).find(|(key, _)| *key == name).map(|(_, value)| value);
+        if field("pts").and_then(|s| s.parse().ok()) != Some(count)
+            || field("width").and_then(|s| s.parse().ok()) != Some(fmt.w)
+            || field("height").and_then(|s| s.parse().ok()) != Some(fmt.h)
+            || field("pix_fmt") != Some(fmt.pixel_format())
+            || (starts.next_if_eq(&count).is_some() && field("key_frame") != Some("1"))
+        {
+            return Err(format!("unexpected displayed frame or missing shot key at {count}").into());
+        }
+        count += 1;
+    }
+    if count != frames || starts.next().is_some() {
+        return Err("incomplete displayed timeline".into());
+    }
+    Ok(())
+}
+
 pub(super) fn join(dir: &Path, fmt: &Format, segments: &[Segment], choices: &[usize], frames: u64, joined: &Path) -> Result<()> {
     let mut movie = File::create_new(joined)?;
     for (index, (shot, &slot)) in segments.iter().zip(choices).enumerate() {
@@ -168,6 +215,7 @@ pub(super) fn join(dir: &Path, fmt: &Format, segments: &[Segment], choices: &[us
     }
     movie.sync_all()?;
     drop(movie);
+    presentation(joined, fmt, segments, frames)?;
     let decoded = dir.join("joined.yuv");
     fmt.decode(joined, &decoded, frames)?;
     let mut whole = File::open(decoded)?;
@@ -188,4 +236,31 @@ pub(super) fn join(dir: &Path, fmt: &Format, segments: &[Segment], choices: &[us
         fs::remove_file(&separate)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_inter_scale_or_a_different_key_denom_cannot_pass_on_the_requested_flags() {
+        // Synthetic fields generated here from the AV1 syntax, no media fixture.
+        let line = |field, value| format!("[trace_headers @ test] 0 {field} bits = {value}\n");
+        let packet = "[trace_headers @ test] Packet: 1 bytes\n";
+        let prefix = format!("{packet}{}{}{}", line("enable_superres", 1), line("frame_type", 0), line("show_frame", 1));
+        let scale = format!("{}{}", line("use_superres", 1), line("coded_denom", 3));
+        let inter = format!("{packet}{}{}", line("frame_type", 1), line("show_frame", 1));
+        let complete = format!("{prefix}{scale}{inter}{scale}");
+        assert!(trace(complete.as_bytes(), 12, 2).is_ok());
+        assert!(trace(complete.as_bytes(), 10, 2).is_err());
+        assert!(trace(format!("{prefix}{scale}{inter}").as_bytes(), 12, 2).is_err());
+        assert!(trace(format!("{prefix}{scale}{scale}{inter}").as_bytes(), 12, 2).is_err());
+        assert!(trace(format!("{}{packet}{}", line("enable_superres", 0), line("frame_type", 0)).as_bytes(), 8, 1).is_err());
+    }
+
+    #[test]
+    fn plane_error_is_comparable_across_depths_and_refuses_high_bits() {
+        assert_eq!(mae(&[16, 30], &[18, 31], 8).unwrap(), mae(&[64, 0, 120, 0], &[72, 0, 124, 0], 10).unwrap());
+        assert!(mae(&[0, 4], &[0, 0], 10).is_err());
+    }
 }

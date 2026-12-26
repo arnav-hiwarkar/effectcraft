@@ -183,11 +183,15 @@ fn main() -> Result<()> {
     verify::join(dir, &fmt, &segments, &plan.trials, frames, &joined)?;
     let bytes = joined.metadata()?.len();
     let control = plan.control_bytes - 32 * (segments.len() as u128 - 1);
-    if u128::from(bytes) > control {
-        return Err("joined movie exceeds the uniform control".into());
+    let selected = plan.bytes - 32 * (segments.len() as u128 - 1);
+    if u128::from(bytes) != selected || selected > control {
+        return Err("joined size differs from the selection or exceeds the uniform control".into());
     }
     // Same-filesystem, no-clobber publication after the final decode.
     fs::hard_link(&joined, output)?;
+    if let Err(error) = staging.close() {
+        eprintln!("published output, temporary file cleanup failed: {error}");
+    }
     eprintln!("published frames={frames} bytes={bytes} uniform_bytes={control} switches={} total_ms={}", plan.switches, start.elapsed().as_millis());
     Ok(())
 }

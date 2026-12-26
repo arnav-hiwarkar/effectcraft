@@ -168,7 +168,10 @@ pub fn select(frames: u64, segments: &[Segment], guard: Guard) -> Result<Selecti
     let mut parents = Vec::with_capacity(segments.len());
     for (index, segment) in segments.iter().enumerate() {
         let control = segment.trials.first().ok_or(Error::Partition)?;
-        if segment.frames.start != cursor || segment.frames.end <= cursor || segment.frames.end > frames || control.setting.denom != 8
+        if segment.frames.start != cursor
+            || segment.frames.end <= cursor
+            || segment.frames.end > frames
+            || control.setting.denom != 8
             || *baseline.get_or_insert(control.setting) != control.setting
         {
             return Err(Error::Partition);
@@ -197,19 +200,23 @@ pub fn select(frames: u64, segments: &[Segment], guard: Guard) -> Result<Selecti
             let path = if previous.is_empty() {
                 Some(Path { cost: bytes, switches: 0, bytes, parent: 0 })
             } else {
-                previous.iter().enumerate().filter_map(|(parent, entry)| {
-                    let (left, prefix) = entry.as_ref()?;
-                    if !guard.joins(left, &candidate) {
-                        return None;
-                    }
-                    let switch = left.setting != candidate.setting;
-                    Some(Path {
-                        cost: prefix.cost + bytes + if switch { u128::from(guard.switch_penalty_bytes) } else { 0 },
-                        switches: prefix.switches + usize::from(switch),
-                        bytes: prefix.bytes + bytes,
-                        parent,
+                previous
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(parent, entry)| {
+                        let (left, prefix) = entry.as_ref()?;
+                        if !guard.joins(left, &candidate) {
+                            return None;
+                        }
+                        let switch = left.setting != candidate.setting;
+                        Some(Path {
+                            cost: prefix.cost + bytes + if switch { u128::from(guard.switch_penalty_bytes) } else { 0 },
+                            switches: prefix.switches + usize::from(switch),
+                            bytes: prefix.bytes + bytes,
+                            parent,
+                        })
                     })
-                }).min()
+                    .min()
             };
             next.push(path.map(|p| (candidate, p)));
         }
@@ -269,6 +276,18 @@ mod tests {
         assert_eq!(select(6, &shots, GUARD).unwrap().trials, [1, 0]);
         shots[0].trials[1].errors[1][2] = 600;
         assert_eq!(select(6, &shots, GUARD).unwrap().trials, [0, 1]);
+    }
+
+    #[test]
+    fn avoid_a_brief_quality_excursion_even_if_it_saves_bytes() {
+        let mut shots = [segment(0, 10, 10), segment(3, 10, 98), segment(6, 10, 10)];
+        shots[0].class = Class::Unknown;
+        shots[2].class = Class::Face;
+        let stable = select(9, &shots, GUARD).unwrap();
+        let unpenalized = select(9, &shots, Guard { switch_penalty_bytes: 0, ..GUARD }).unwrap();
+        assert!(stable.switches < unpenalized.switches);
+        assert!(stable.bytes > unpenalized.bytes);
+        assert_eq!(stable.bytes, stable.control_bytes);
     }
 
     #[test]
