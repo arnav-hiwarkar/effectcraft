@@ -626,7 +626,7 @@ impl ExactBatch {
             let tr = layer.transform()?;
             // Use the original stack index even if splice omitted an audio layer.
             let bit = 1u64 << (comp.layers.len() - 1 - i);
-            let rotation = tr.get("rotation").filter(|p| linked && p.is_animated());
+            let rotation = if linked { tr.get("rotation").filter(|p| p.is_animated()) } else { None };
             inputs.push((bit, layer, tr.get("position")?, tr.get("opacity")?, tint, rotation));
         }
 

@@ -69,10 +69,11 @@ enum Refusal {
 
 impl PeriodPackets {
     pub(super) fn new(job: &crate::Cx<'_>, comp: &effectcraft_project::Comp, total: u64, keyint: u32, splice: bool, codec: ReplayCodec) -> Option<Self> {
-        let master = job.output.format == OutputFormat::ProRes;
-        if master != matches!(codec, ReplayCodec::ProRes) || (master && (keyint != 1 || !period::master_candidate(job, comp, total))) {
-            return None;
-        }
+        let master = match (job.output.format, &codec) {
+            (OutputFormat::ProRes, ReplayCodec::ProRes) if keyint == 1 && period::master_candidate(job, comp, total) => true,
+            (OutputFormat::Hevc, ReplayCodec::Hevc) | (OutputFormat::Av1, ReplayCodec::Av1(_)) => false,
+            _ => return None,
+        };
         let budget = job.options.cache_budget;
         let bytes = budget.unwrap_or(MAX_SEED_BYTES).min(MAX_SEED_BYTES);
         let claim = Claim::new(bytes)?;

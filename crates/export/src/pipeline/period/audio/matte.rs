@@ -15,15 +15,24 @@ fn artwork(kind: MatteKind) -> (Project, ItemId) {
         let item = project.add_item(name, Default::default(), None, ItemKind::Solid(solid));
         build::layer(&mut project, &comp, name, LayerSource::Solid { item }, (64, 48), None)
     };
-    let mut matte = layer("Gate", [1.0; 3]);
+    let mut paint = layer("Red", [1.0, 0.0, 0.0]);
+    let back = layer("Blue", [0.0, 0.0, 1.0]);
+    let mut matte = if kind == MatteKind::Alpha {
+        layer("Gate", [1.0; 3])
+    } else {
+        let mut shape = build::layer(&mut project, &comp, "Gate", LayerSource::Shape, (64, 48), None);
+        let ids = &mut build::Ids(&mut project.next_id);
+        let contents = shape.props.sub_mut("contents").unwrap();
+        contents.children.push(build::shape_rect(ids, [48.0, 32.0], [0.0; 2], 0.0).into());
+        contents.children.push(build::shape_fill(ids, [1.0; 4]).into());
+        shape
+    };
     matte.switches.video = false;
     matte.props.prop_mut("transform/opacity").unwrap().keys =
         [(9, 100.0), (10, 0.0), (11, 100.0)].into_iter().map(|(k, v)| Keyframe::new(RATE.tick_of(k), Value::Scalar(v))).collect();
-    let mut paint = layer("Red", [1.0, 0.0, 0.0]);
     paint.track_matte = Some(TrackMatte { layer: matte.id, kind });
     paint.blend_mode = BlendMode::Screen;
     paint.preserve_transparency = true;
-    let back = layer("Blue", [0.0, 0.0, 1.0]);
     comp.layers.extend([matte, paint, back]);
     let id = project.add_item("Gate test", Default::default(), None, ItemKind::Comp(comp.into()));
     (project, id)
