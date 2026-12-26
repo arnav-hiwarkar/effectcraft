@@ -590,6 +590,8 @@ impl Accelerator for Gpu {
                     ("temporary surface", packed.temporary_surface),
                     ("RGBA", packed.rgba),
                     ("VP9 alpha", packed.vp9_alpha),
+                    ("master 4:2:2", packed.master_422),
+                    ("master 4:4:4", packed.master_444),
                 ] {
                     if let Some(bpp) = route.bytes_per_pixel() {
                         let copies = route.copy_bytes() as f64 / route.pixels as f64;

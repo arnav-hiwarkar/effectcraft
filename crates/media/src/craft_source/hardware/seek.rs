@@ -17,7 +17,10 @@ const MAX_PARKED: usize = 3;
 // since a held picture or a hit inside a window need not start a new batch.
 pub(super) struct Scan {
     last: usize,
-    backward: bool,
+    backward: usize,
+    // Source ordinals per slot in the active verified window. It can
+    // differ from the latest movement as soon as the user changes speed.
+    spacing: usize,
     held: Option<Held>,
 }
 
@@ -33,15 +36,15 @@ impl Drop for Held {
 }
 
 impl Scan {
-    fn advance(&mut self, target: usize) -> bool {
+    fn advance(&mut self, target: usize) -> usize {
         if self.last == target {
-            return false;
+            return 0;
         }
-        let backward = target.checked_add(1) == Some(self.last);
-        let continued = backward && self.backward;
+        let step = self.last.saturating_sub(target);
+        let continued = step == self.backward && step <= INITIAL_FRAMES;
         self.last = target;
-        self.backward = backward;
-        continued
+        self.backward = step;
+        if continued { step } else { 0 }
     }
 }
 
@@ -71,6 +74,20 @@ impl Window {
 }
 
 impl Batch {
+    // Decode only the prefix already required by this request. From the
+    // requested tail, walk back in source steps without crossing its IDR.
+    fn stepped_reverse(format: Format, track: &Track, target: usize, room: usize, slots: usize, step: usize) -> Option<Self> {
+        let mut run = Self::plan(format, track, target, room, slots.min(1), Transfer::SingleGopSurface)?;
+        let capacity = slots.min(INITIAL_FRAMES).min(room.min(WINDOW_LIMIT) / format.bytes());
+        let earlier = ((target - run.start) / step).min(capacity.checked_sub(1)?);
+        if earlier > 0 {
+            run.target = target - earlier * step;
+            run.download = run.target;
+            run.step = step;
+        }
+        Some(run)
+    }
+
     fn reverse(format: Format, track: &Track, target: usize, room: usize, slots: usize, sustained: bool) -> Option<Self> {
         // First prove the requested picture can be reached from its own IDR.
         let mut run = Self::plan(format, track, target, room, slots.min(1), Transfer::PooledSurface)?;
@@ -164,8 +181,17 @@ impl Route {
         Some((hit, forward || reverse))
     }
 
+    fn active_index(&self, target: usize) -> Option<usize> {
+        let distance = target.checked_sub(self.first)?;
+        let spacing = self.sync_scan.as_ref().map_or(1, |scan| scan.spacing);
+        if spacing == 1 {
+            return Some(distance);
+        }
+        distance.is_multiple_of(spacing).then_some(distance / spacing)
+    }
+
     pub(super) fn cached(&mut self, target: usize) -> Option<(Arc<VideoFrame>, bool)> {
-        if let Some(i) = target.checked_sub(self.first)
+        if let Some(i) = self.active_index(target)
             && let Some(hit) = self.frames.get(i).cloned()
         {
             if let Some(scan) = &mut self.sync_scan {
@@ -242,25 +268,30 @@ impl Route {
             return None;
         }
         let start = if backwards { target + 1 - kept } else { target };
-        Some(Batch { format, start, download: start, target: start, end: start + kept })
+        Some(Batch { format, start, download: start, target: start, end: start + kept, step: 1 })
     }
 
     // Two held layers can alternate disjoint offsets indefinitely. Retain
     // only the previously requested picture, never its speculative suffix.
     // The caller clears the remaining active frames before starting a decode.
     fn sync_demand(&mut self, format: Format, track: &Track, target: usize, room: usize, slots: usize) -> Option<Batch> {
-        let scan = self.sync_scan.get_or_insert(Scan { last: target, backward: false, held: None });
+        let scan = self.sync_scan.get_or_insert(Scan { last: target, backward: 0, spacing: 1, held: None });
         let previous = scan.last;
-        let continued = scan.advance(target);
+        let step = scan.advance(target);
+        let dense = scan.spacing == 1;
         let held = scan.held.take();
+        if step > 1 {
+            return Batch::stepped_reverse(format, track, target, room, slots, step);
+        }
         // A held hit updates scan.last without moving the active window.
         // Its stale edge is not evidence of a sequential IDR scan.
-        if held.as_ref().is_none_or(|h| h.ordinal != previous)
+        if dense
+            && held.as_ref().is_none_or(|h| h.ordinal != previous)
             && let Some(run) = self.adjacent_idrs(format, track, target, room, slots)
         {
             return Some(run);
         }
-        if continued {
+        if step == 1 {
             return Batch::reverse(format, track, target, room, slots, false);
         }
         // The first step back keeps the ordinary forward suffix for a return.
@@ -272,7 +303,7 @@ impl Route {
         let candidate = if held.as_ref().is_some_and(|h| h.ordinal == previous) {
             held
         } else if self.used.count_ones() == 1
-            && let Some(i) = previous.checked_sub(self.first)
+            && let Some(i) = self.active_index(previous)
             && i < self.frames.len()
         {
             self.used = 0;
@@ -330,14 +361,25 @@ impl Route {
     }
 
     pub(super) fn publish(&mut self, batch: Batch, track: &Track, target: usize, pictures: Vec<VideoFrame>) -> Option<Arc<VideoFrame>> {
-        let offset = target.checked_sub(batch.target)?;
+        if pictures.len() != batch.retained().len() {
+            return None;
+        }
+        let distance = target.checked_sub(batch.target)?;
+        if target >= batch.end || !distance.is_multiple_of(batch.step) {
+            return None;
+        }
+        let offset = distance / batch.step;
+        if let Some(scan) = &mut self.sync_scan {
+            scan.spacing = batch.step;
+        }
         self.first = batch.target;
         self.forward = !self.descending;
         self.used = 1 << offset;
         self.frames = pictures
             .into_iter()
-            .zip(&track.samples[batch.target..batch.end])
-            .map(|(mut frame, sample)| {
+            .zip(batch.retained())
+            .map(|(mut frame, index)| {
+                let sample = &track.samples[index];
                 frame.pts = Tick::from_units(sample.pts, i64::from(track.timescale));
                 Arc::new(frame)
             })
@@ -356,7 +398,7 @@ mod tests {
     // Simulate the verified pipe boundary with one distinct NV12 luma per
     // source ordinal. Exercise the real planner, cache and timestamp mapping.
     fn publish(route: &mut Route, track: &Track, batch: Batch, target: usize) -> Arc<VideoFrame> {
-        let bytes: Vec<_> = (batch.download..batch.end).flat_map(|i| [i as u8; 6]).collect();
+        let bytes: Vec<_> = batch.downloads().flat_map(|i| [i as u8; 6]).collect();
         let pictures = output::read(batch, &bytes[..]).unwrap().frames;
         route.publish(batch, track, target, pictures).unwrap()
     }
@@ -462,6 +504,89 @@ mod tests {
         assert!(route.cached(0).is_none());
         assert!(route.cached(15).is_none());
         check(track, 16, &route.cached(16).unwrap().0);
+    }
+
+    #[test]
+    fn reverse_retime_reuses_only_the_requested_cadence_with_original_planes_and_pts() {
+        let movie = generated_h264_movie(120, 120, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let mut route = Route::default();
+        let (mut starts, mut requests, mut wire, mut before) = (0, 0, 0, 0);
+        for target in (0..track.samples.len()).rev().step_by(2) {
+            requests += 1;
+            let old = Batch::plan(format, track, target, WINDOW_LIMIT, 16, Transfer::SingleGopSurface).unwrap();
+            before += old.end - old.download;
+            let frame = if let Some((hit, _)) = route.lookup(target, false) {
+                hit
+            } else {
+                let run = route.demand(format, track, target, WINDOW_LIMIT, 16, Transfer::SingleGopSurface).unwrap();
+                starts += 1;
+                wire += run.downloads().len();
+                if requests >= 3 {
+                    assert_eq!(run.end, target + 1);
+                    assert_eq!(run.start, track.sync_sample_before(target));
+                    let expected: Vec<_> = (run.start..=target).rev().step_by(2).take(16).collect();
+                    assert!(run.downloads().eq(expected.into_iter().rev()));
+                }
+                publish(&mut route, track, run, target)
+            };
+            check(track, target, &frame);
+            let held = route.lookup(target, false).unwrap().0;
+            assert!(Arc::ptr_eq(&frame, &held));
+            if requests >= 3 {
+                assert!(route.cached(target - 1).is_none(), "skipped ordinal aliased a verified picture");
+            }
+        }
+        assert!(starts * 10 <= requests, "{starts} launches for {requests} requests");
+        assert!(wire * 10 <= before, "{wire} downloads versus {before}");
+    }
+
+    #[test]
+    fn stepped_reverse_stops_at_idrs_and_discards_cadence_on_a_turn() {
+        let movie = generated_h264_movie(48, 16, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let mut route = Route::default();
+        let request = |route: &mut Route, target, slots| {
+            assert!(route.cached(target).is_none());
+            let run = route.demand(format, track, target, WINDOW_LIMIT, slots, Transfer::SingleGopSurface).unwrap();
+            check(track, target, &publish(route, track, run, target));
+            run
+        };
+        request(&mut route, 31, 16);
+        request(&mut route, 28, 16);
+        let run = request(&mut route, 25, 16);
+        assert!(run.downloads().eq([16, 19, 22, 25]));
+        assert!(route.cached(13).is_none());
+        check(track, 22, &route.cached(22).unwrap().0);
+        check(track, 25, &route.cached(25).unwrap().0);
+        // Off-grid backstep after the turn must read the real picture.
+        let fresh = request(&mut route, 24, 16);
+        assert_eq!(fresh.download, 24);
+        check(track, 25, &route.cached(25).unwrap().0);
+        request(&mut route, 22, 16);
+        let single = request(&mut route, 19, 1);
+        assert!(single.downloads().eq([19]));
+        route.clear();
+        assert_eq!(request(&mut route, 16, 16).download, 16);
+    }
+
+    #[test]
+    fn stepped_reverse_charges_selected_precision_and_all_compressed_references() {
+        let movie = generated_h264_movie(64, 64, 0);
+        let mut file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &mut file.tracks[0];
+        let format = Format { width: 3840, height: 2160, codec: Codec::Hevc, ten: true };
+        let run = Batch::stepped_reverse(format, track, 61, WINDOW_LIMIT, 16, 4).unwrap();
+        assert!(run.downloads().eq([57, 61]));
+        assert!(run.retained().len() * format.bytes() <= WINDOW_LIMIT);
+        assert!(Batch::stepped_reverse(format, track, 61, format.bytes() - 1, 16, 4).is_none());
+        // Even a compressed picture that will not be downloaded must fit.
+        track.samples[59].size = INPUT_LIMIT as u32;
+        assert!(Batch::stepped_reverse(format, track, 61, WINDOW_LIMIT, 16, 4).is_none());
     }
 
     #[test]
@@ -803,7 +928,7 @@ mod tests {
         let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
         let bytes = format.bytes();
         let mut route = Route { descending: true, ..Route::default() };
-        let active = Batch { format, start: 16, download: 16, target: 16, end: 24 };
+        let active = Batch { format, start: 16, download: 16, target: 16, end: 24, step: 1 };
         publish(&mut route, track, active, 23);
         for target in (18..23).rev() {
             let (frame, predict) = route.lookup(target, true).unwrap();
