@@ -319,6 +319,10 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
             let mut planes = |p: &Planes<u8>| color_enc.encode_frame(&p.y, &p.u, &p.v, false);
             let (color, a) = match px {
                 Pixels::Yuv420(_, Frame420::Bits8(p)) => (planes(p), None),
+                Pixels::Held420(frame) if !alpha => {
+                    let Frame420::Bits8(p) = frame.as_ref() else { return Err(planes_mismatch()) };
+                    (planes(p), None)
+                }
                 Pixels::Rgba(px) => {
                     let mut encode_color = || planes(&rgba_to_yuv420_mean(px, w as usize, h as usize));
                     let mut encode_alpha = || {

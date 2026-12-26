@@ -426,6 +426,8 @@ pub(crate) struct Cx<'a> {
     /// capped).
     cpu_frames: Mutex<Option<Option<usize>>>,
     free: std::sync::OnceLock<Option<u64>>,
+    /// Static eligibility only. Each GOP pass still checks the renderer and its own frame keys.
+    gop_holds: std::sync::OnceLock<bool>,
     /// (output frame, seconds) of every rendered frame (Plus Per Frame Info logs).
     pub frame_times: Option<Mutex<Vec<(u64, f64)>>>,
     /// Files written to an overflow folder.
@@ -596,6 +598,7 @@ impl<'a> Cx<'a> {
             gpu_fallback_frames: Default::default(),
             cpu_frames: Mutex::new(None),
             free: Default::default(),
+            gop_holds: Default::default(),
             frame_times,
             overflowed: Mutex::new(vec![]),
             written: Mutex::default(),
@@ -1554,11 +1557,91 @@ impl<'a> Cx<'a> {
         self.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Gpu) && std::env::var("EFFECTCRAFT_GPU_GOP_PLANES").is_ok_and(|v| v == "1")
     }
 
+    /// Keep this experiment to generated 2D artwork. In particular no file reads to repeat or
+    /// attribute to another frame, temporal effects, shutter samples or expression evaluation.
+    fn gop_hold_source(&self, comp: &Comp) -> bool {
+        use effectcraft_project::{AutoOrient, FrameBlend, GroupKind, ItemKind, LayerSource, Node};
+        self.job.accel.is_none()
+            && self.job.options.kept.is_none()
+            && self.job.options.hardware.is_none()
+            && self.job.options.strict_footage
+            && self.frame_times.is_none()
+            && self.project.settings.bit_depth == BitDepth::Bpc8
+            && !self.job.output.crop.enabled
+            && self.project.item(self.job.comp).is_some_and(|item| item.proxy.is_none())
+            && comp.layers.iter().all(|layer| {
+                let generated = match layer.source {
+                    LayerSource::Solid { item } => self.project.item(item).is_some_and(|i| i.proxy.is_none() && matches!(i.kind, ItemKind::Solid(_))),
+                    LayerSource::Text | LayerSource::Shape => true,
+                    _ => false,
+                };
+                generated
+                    && !layer.is_3d()
+                    && !layer.switches.adjustment
+                    && layer.track_matte.is_none()
+                    && layer.parent.is_none()
+                    && layer.auto_orient == AutoOrient::Off
+                    && !layer.switches.motion_blur
+                    && layer.switches.frame_blend == FrameBlend::Off
+                    && layer.masks().is_none_or(|m| m.children.is_empty())
+                    && !layer.props.any_prop(&mut |p| p.has_expression())
+                    && layer.props.children.iter().all(|node| match node {
+                        Node::Group(g) => g.match_id == "transform" || !g.any_animated(),
+                        Node::Prop(p) => !p.is_animated(),
+                    })
+                    && layer.effects().is_none_or(|fx| {
+                        fx.groups().all(|g| {
+                            matches!(&g.kind, GroupKind::Effect { effect } if matches!(effect.as_str(), "ec.stylize.glow" | "ec.perspective.dropshadow"))
+                        })
+                    })
+            })
+    }
+
+    /// Indices in this pass can be a key interval apart. Certify each of them individually.
+    /// Never patch from a neighbour or keep a picture for a later pass.
+    async fn held_gop_frames(&self, comp: &Comp, ks: &[u64], (w, h): (u32, u32), input: Input) -> Option<Vec<Pixels>> {
+        if !self.sound() || self.choice()?.renderer != crate::JobRenderer::Cpu || !self.takes_planes(comp, (w, h)) {
+            return None;
+        }
+        let runs = self.timed(Stage::Render, || self.runs(comp, ks));
+        if runs.len() == ks.len() || !self.sound() {
+            return None;
+        }
+        let firsts = runs.iter().map(|(_, run)| run.first().copied()).collect::<Option<Vec<_>>>()?;
+        let pictures = self.frames(comp, firsts, |_, img| input.pack(self, comp, &img, Channels::Rgb, w, h)).await;
+        if pictures.len() != runs.len() || !self.sound() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(ks.len());
+        for ((key, run), picture) in runs.into_iter().zip(pictures) {
+            if run.len() == 1 {
+                out.push(picture);
+            } else {
+                key?;
+                let Pixels::Yuv420(_, frame) = picture else { return None };
+                let shared = Arc::new(frame);
+                out.extend(run.iter().map(|_| Pixels::Held420(Arc::clone(&shared))));
+            }
+        }
+        (out.len() == ks.len()).then_some(out)
+    }
+
     /// The parallel GOP scheduler supplies independent indices and already owns the lookahead.
-    /// Finish each request in its render slot, without a second queue or cross-frame reuse.
+    /// Finish each request in its render slot, without a second queue.
     /// GPU rounding may differ, so leave jobs configured to keep encoded pictures on their
     /// original path. The cache key does not distinguish the two conversions.
     pub(crate) async fn gop_frames(&self, comp: &Comp, ks: Vec<u64>, (channels, w, h): (Channels, u32, u32), input: Input, packed: bool) -> Vec<Pixels> {
+        if !packed
+            && ks.len() > 1
+            && channels == Channels::Rgb
+            && matches!(input, Input::Yuv420(Yuv420 { codes: Codes420::Eight | Codes420::EightMean, dither: false }))
+            && *self.gop_holds.get_or_init(|| {
+                std::env::var("EFFECTCRAFT_GOP_HOLDS").is_ok_and(|v| v == "1") && self.timed(Stage::Render, || self.gop_hold_source(comp))
+            })
+            && let Some(pictures) = self.held_gop_frames(comp, &ks, (w, h), input).await
+        {
+            return pictures;
+        }
         let render = |_: u64, img: Image| input.pack(self, comp, &img, channels, w, h);
         if packed
             && self.job.options.kept.is_none()
