@@ -28,6 +28,7 @@ use web_time::Instant;
 pub(crate) use surface::ByteSurface;
 
 use crate::kept::{Runs, Stream, StreamPlan};
+use crate::out::{Broadcast, Out};
 use crate::pipeline::{Beside, Stage};
 use crate::reuse::Reuse;
 use crate::{Cx, ExportError, Report, Result, State, wants_audio};
@@ -317,6 +318,13 @@ impl crate::pipeline::Picture for Pixels {
 /// Only the software AV1 encoder exposes its WebM CodecPrivate. The muxes
 /// observe samples in MP4 write order, never in parallel GOP completion order.
 pub(crate) trait Av1Muxes: Send {
+    // Identical MP4s share the entire byte stream, including audio and
+    // backpatches. Other containers only observe video packets.
+    fn start_copies(&mut self, _job: &Cx) -> Vec<Out<'static>> {
+        Vec::new()
+    }
+    fn finish_copies(&mut self, _copies: Vec<Out<'static>>, _bytes: u64) {}
+
     fn open(&mut self, job: &Cx, av1c: &[u8]);
     fn sample(&mut self, job: &Cx, packet: WriteSample<'_>, window: &crate::admission::Window<'_>);
 }
@@ -344,7 +352,7 @@ pub(crate) trait VideoEncoder: Send {
     /// This encoder will see at most one complete group on the scheduled grid.
     fn single_gop(&mut self, _keyint: u64) {}
     fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>>;
-    /// Preserve allocation identity through serial hardware submissions.
+    /// Preserve allocation identity through serial submissions.
     fn encode_shared(&mut self, pixels: &Arc<Pixels>, index: u64, hints: Option<&priors::Priors>) -> Result<Vec<Packet>> {
         match hints {
             Some(_) => self.encode_with_priors(pixels, index, hints),
@@ -790,7 +798,7 @@ pub(crate) fn pcm_bytes(buf: &[f32], fmt: AudioFormat, big_endian: bool) -> Vec<
 
 // the movie
 
-type Writer<'f, 's> = Mp4Writer<&'f mut crate::out::Out<'s>>;
+type Writer<'f, 's> = Mp4Writer<&'f mut Broadcast<Out<'s>, Out<'static>>>;
 
 // Keep render batches and PCM interleaving unchanged. Estimate up to four concurrent
 // encodes within 192 MiB, falling back to serial for an oversized frame.
@@ -1586,7 +1594,7 @@ impl MovieEncoders {
         }
         Ok(match fmt {
             OutputFormat::H264 => Box::new(H264::new(w, h, rate, om, codes, threads)?),
-            OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::new(w, h, rate, om, codes, end, job.job.options.stop)?),
+            OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::for_job(job, w, h, rate, codes, end)?),
             OutputFormat::Av1 => Box::new(crate::hevc_av1::Av1::for_job(job, w, h, rate, codes)?),
             OutputFormat::Uncompressed => Box::new(crate::uncompressed::Raw::new(w, h, channels == Channels::Rgba)?),
             _ => Box::new(ProRes::new(w, h, om.effective_prores_profile(), channels, prores_colr(codes))),
@@ -1766,7 +1774,9 @@ async fn movie_attempt<'a>(
     };
 
     let path = job.place_stream(w, h, total, rate.as_f64(), with_audio);
-    let mut file = job.timed(Stage::Write, || job.create(&path))?;
+    let first = job.timed(Stage::Write, || job.create(&path))?;
+    let copies = companions.as_deref_mut().map_or_else(Vec::new, |outputs| outputs.start_copies(job));
+    let mut file = Broadcast { first, copies };
     let mut opts = WriterOptions::new(brand);
     opts.movie_timescale = movie_ts;
     let t = Instant::now();
@@ -1971,7 +1981,10 @@ async fn movie_attempt<'a>(
     finished?;
     #[cfg(not(target_arch = "wasm32"))]
     runs.finish_file()?;
-    let bytes = job.timed(Stage::Write, || file.finish())?;
+    let bytes = job.timed(Stage::Write, || file.first.finish())?;
+    if let Some(outputs) = companions {
+        job.timed(Stage::Write, || outputs.finish_copies(file.copies, bytes));
+    }
     Ok(Some(Report { path, frames: 0, width: w, height: h, seconds: 0.0, bytes, audio: with_audio, log: None, overflow: vec![], timing: Default::default() }))
 }
 
