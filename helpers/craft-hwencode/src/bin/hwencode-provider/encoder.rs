@@ -128,6 +128,14 @@ fn hold_length(api: &str, tuning: Option<&str>, reorder: bool) -> Result<Option<
     Ok(Some(frames))
 }
 
+fn vaapi_tail(value: &str, reorder: bool) -> Result<Tail> {
+    let tail = Tail::parse(value)?;
+    if reorder || tail.held == tail.frames {
+        return Err(invalid("VAAPI tail requires a prefix and zero B pictures"));
+    }
+    Ok(tail)
+}
+
 impl Install {
     pub fn load(tuning: Option<&str>) -> Result<Self> {
         let api = match env::var("EFFECTCRAFT_HW_PROVIDER").as_deref() {
@@ -197,6 +205,7 @@ impl Install {
         let trial = Trial::parse(env::var_os("EFFECTCRAFT_NVENC_TRIAL").as_deref(), api, rate, reorder)?;
         let explicit_rate = env::var_os("EFFECTCRAFT_HW_RATE").is_some();
         let tail = match (api, tuning) {
+            ("vaapi", Some(arg)) if arg.starts_with("--vaapi-tail=") => Some(vaapi_tail(&arg["--vaapi-tail=".len()..], reorder)?),
             ("nvenc", Some(arg)) if arg.starts_with("--nvenc-tail=") => {
                 if reorder || trial != Trial::Off || !matches!(rate, Rate::Vbr) {
                     return Err(invalid("NVENC tail requires VBR without B pictures or tuning"));
@@ -333,7 +342,7 @@ impl Install {
             };
             let mut filter = format!("{upload},loop=loop={copies}:size=1:start={start}");
             if let Some(tail) = self.tail {
-                // EOF follows the first movie picture. Clone only that final
+                // EOF follows the suffix anchor. Clone only that final
                 // uploaded surface, never the last black probe picture.
                 filter.push_str(&format!(",tpad=start_mode=clone:stop_mode=clone:stop={}", tail.held - 1));
             }
@@ -836,12 +845,21 @@ mod matrix_tests {
         assert!(hold_length("mf", arg, false).is_err());
         assert!(hold_length("vaapi", arg, true).is_err());
         assert!(hold_length("vaapi", Some("--mf-hold=120"), false).is_err());
-        for count in [2, 120, 600] {
-            let selector = format!("--vaapi-hold={count}");
+        assert!(vaapi_tail("300:282", true).is_err());
+        assert!(vaapi_tail("120:120", false).is_err());
+        for (frames, count) in [(2, 2), (120, 120), (600, 600), (300, 282), (610, 600)] {
+            let tail = if frames == count {
+                let selector = format!("--vaapi-hold={count}");
+                let n = hold_length("vaapi", Some(&selector), false).unwrap().unwrap();
+                Tail::new(n, n).unwrap()
+            } else {
+                vaapi_tail(&format!("{frames}:{count}"), false).unwrap()
+            };
+            assert_eq!(tail.inputs() + count - 1, frames);
             let install = Install {
                 modes: Modes::Bitrate,
                 mf_compact: false,
-                tail: hold_length("vaapi", Some(&selector), false).unwrap().map(|n| Tail::new(n, n).unwrap()),
+                tail: Some(tail),
                 api: "vaapi",
                 rate: Rate::Vbr,
                 trial: Trial::Off,

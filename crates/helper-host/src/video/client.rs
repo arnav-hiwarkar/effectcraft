@@ -269,14 +269,14 @@ impl BridgeReceipt {
             && !self.requested_rate.driver_readback
     }
 
-    fn vaapi_hold(&self) -> Option<u64> {
-        self.requested_vaapi.as_ref()?.hold_frames
+    fn has_vaapi_hold(&self) -> bool {
+        self.requested_vaapi.as_ref().is_some_and(probe::VaapiQueue::has_hold)
     }
 
     fn matches_cqp(&self, api: &str, profile: &str, depth: u8, qp: u8) -> bool {
         let rate = &self.requested_rate;
         self.matches_session(api, profile, depth)
-            && self.vaapi_hold().is_none()
+            && !self.has_vaapi_hold()
             && self.b1_probe.is_none()
             && matches!((profile, depth), ("main", 8) | ("main10", 10))
             && (1..=51).contains(&qp)
@@ -303,7 +303,7 @@ impl BridgeReceipt {
 
     pub fn confirmed_request(&self, api: &str, profile: &str, depth: u8, average: u32) -> Option<&'static str> {
         // A held VAAPI movie must be selected explicitly with its exact length.
-        if self.vaapi_hold().is_some() {
+        if self.has_vaapi_hold() {
             return None;
         }
         self.bitrate_request(api, profile, depth, average)
@@ -423,6 +423,7 @@ pub struct VideoHelper<'a> {
     mf_rate: Option<std::ffi::OsString>,
     vt_sparse_input: bool,
     nvenc_tail: Option<String>,
+    vaapi_hold: Option<String>,
     devices: Vec<Device>,
     version: String,
     opts: Options,
@@ -491,6 +492,11 @@ impl<'a> VideoHelper<'a> {
         let vt_depth = vt_layout::Depth::from_command(&cmd);
         let vt_sparse_input = isolation::setting(&cmd, "EFFECTCRAFT_VT_SPARSE_INPUT").as_deref() == Some(std::ffi::OsStr::new("1"));
         let nvenc_tail = cmd.get_args().find_map(|arg| arg.to_str()?.strip_prefix("--nvenc-tail=").map(str::to_owned));
+        let vaapi_hold = cmd
+            .get_args()
+            .filter_map(|arg| arg.to_str())
+            .find(|arg| arg.starts_with("--vaapi-hold=") || arg.starts_with("--vaapi-tail="))
+            .map(str::to_owned);
         let conn = spawn(&mut cmd).map_err(VideoError::Request)?;
         let first = NEXT_JOB.load(std::sync::atomic::Ordering::Relaxed);
         let shared = Some(Shared { exchange, file });
@@ -511,6 +517,7 @@ impl<'a> VideoHelper<'a> {
             mf_rate,
             vt_sparse_input,
             nvenc_tail,
+            vaapi_hold,
             devices: vec![],
             version: String::new(),
             opts,
@@ -713,6 +720,10 @@ impl<'a> VideoHelper<'a> {
             // contrast evidence. Refuse the job without blocking the device.
             self.stop(false);
             return Err(VideoError::Job { code: ErrorCode::Unsupported, message: "missing or inconsistent NVENC trial evidence".into() });
+        }
+        if !opened.matches_vaapi_hold(self.vaapi_hold.as_deref(), p, picture.bit_depth) {
+            self.stop(false);
+            return Err(VideoError::Job { code: ErrorCode::Unsupported, message: "missing or inconsistent VAAPI hold evidence".into() });
         }
         if mf && opened.bridge.is_some() && !opened.matches_mf_rate(self.mf_rate.as_deref(), p) {
             self.stop(false);

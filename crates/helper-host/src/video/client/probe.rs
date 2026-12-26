@@ -92,10 +92,18 @@ pub(super) struct VaapiQueue {
     surface: String,
     driver_readback: bool,
     #[serde(default, deserialize_with = "hold_frames")]
-    pub(super) hold_frames: Option<u64>,
+    hold_frames: Option<u64>,
+    #[serde(default, deserialize_with = "hold_frames")]
+    movie_frames: Option<u64>,
+    #[serde(default, deserialize_with = "hold_frames")]
+    movie_inputs: Option<u64>,
 }
 
 impl VaapiQueue {
+    pub(super) fn has_hold(&self) -> bool {
+        self.hold_frames.is_some() || self.movie_frames.is_some() || self.movie_inputs.is_some()
+    }
+
     fn matches(&self, p: &EncodeParams, depth: u8) -> bool {
         let Ok(layout) = PictureLayout::new(p.codec, &p.profile, p.width, p.height) else { return false };
         matches!((p.codec, p.profile.as_str(), depth), (Codec::H264, "high", 8) | (Codec::Hevc, "main", 8) | (Codec::Hevc, "main10", 10))
@@ -300,12 +308,32 @@ impl Opened {
         self.take_b1_samples()
     }
 
-    /// A single probe input and one movie input are separate contracts.
-    /// Bind the movie tail to the requested duration before submitting pixels.
+    pub(super) fn matches_vaapi_hold(&self, requested: Option<&str>, p: &EncodeParams, depth: u8) -> bool {
+        let Some(arg) = requested else {
+            return !self.bridge.as_ref().is_some_and(super::BridgeReceipt::has_vaapi_hold);
+        };
+        let Some(queue) = self.bridge.as_ref().and_then(|bridge| bridge.requested_vaapi.as_ref()) else { return false };
+        let Some(held) = queue.hold_frames else { return false };
+        match queue.movie_frames {
+            Some(frames) => arg == format!("--vaapi-tail={frames}:{held}") && self.confirmed_vaapi_tail(p, depth, frames, held).is_some(),
+            None => arg == format!("--vaapi-hold={held}") && self.confirmed_held_vaapi(p, depth, held).is_some(),
+        }
+    }
+
+    /// The original whole-movie hold has no prefix fields.
     pub fn confirmed_held_vaapi(&self, p: &EncodeParams, depth: u8, frames: u64) -> Option<(&'static str, u32)> {
+        self.confirmed_vaapi_tail(p, depth, frames, frames)
+    }
+
+    /// Bind the raw input count and finite suffix to this exact export.
+    pub fn confirmed_vaapi_tail(&self, p: &EncodeParams, depth: u8, frames: u64, held: u64) -> Option<(&'static str, u32)> {
         let bridge = self.bridge.as_ref()?;
-        if !(2..=600).contains(&frames)
-            || bridge.vaapi_hold() != Some(frames)
+        let queue = bridge.requested_vaapi.as_ref()?;
+        if !(2..=600).contains(&held)
+            || !(held..=u64::from(u32::MAX)).contains(&frames)
+            || queue.hold_frames != Some(held)
+            || queue.movie_frames != (frames != held).then_some(frames)
+            || queue.movie_inputs != (frames != held).then(|| frames - held + 1)
             || bridge.b1_probe.is_some()
             || bridge.nvenc_cq_probe.is_some()
             || bridge.requested_rate.nvenc_cq.is_some()
@@ -599,6 +627,27 @@ mod tests {
         let tuned = session(tuned);
         assert!(tuned.confirmed_held_vaapi(&p, 10, 120).is_none());
         assert!(!tuned.confirmed_mode("vaapi", &p, 10, "surface-lp1-vbr", None));
+        let mut suffix = receipt.clone();
+        suffix["requested_vaapi"]["movie_frames"] = json!(620);
+        suffix["requested_vaapi"]["movie_inputs"] = json!(501);
+        let partial = session(suffix.clone());
+        assert!(partial.matches_vaapi_hold(Some("--vaapi-tail=620:120"), &p, 10));
+        assert!(!partial.matches_vaapi_hold(Some("--vaapi-hold=120"), &p, 10));
+        assert!(!partial.matches_vaapi_hold(Some("--vaapi-tail=621:120"), &p, 10));
+        assert!(!partial.matches_vaapi_hold(None, &p, 10));
+        assert!(partial.confirmed_vaapi_tail(&p, 10, 620, 120).is_some());
+        assert!(partial.confirmed_vaapi_tail(&p, 10, 621, 120).is_none());
+        assert!(partial.confirmed_vaapi_tail(&p, 10, 620, 121).is_none());
+        assert!(partial.confirmed_held_vaapi(&p, 10, 120).is_none());
+        assert!(partial.confirmed_probe("vaapi", &p, 10).is_none());
+        for inputs in [json!(500), json!(502), json!(null)] {
+            let mut bad = suffix.clone();
+            bad["requested_vaapi"]["movie_inputs"] = inputs;
+            assert!(session(bad).confirmed_vaapi_tail(&p, 10, 620, 120).is_none());
+        }
+        suffix["requested_vaapi"].as_object_mut().unwrap().remove("hold_frames");
+        suffix["probe_inputs"] = json!(11);
+        assert!(session(suffix).confirmed_probe("vaapi", &p, 10).is_none());
         let mut ordinary = receipt;
         ordinary["requested_vaapi"].as_object_mut().unwrap().remove("hold_frames");
         ordinary["probe_inputs"] = json!(11);

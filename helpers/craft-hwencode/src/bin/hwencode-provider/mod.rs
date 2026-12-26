@@ -364,6 +364,9 @@ impl Job {
         plan.vaapi_queue = vaapi::Queue::negotiate(&plan, install.reorder, requested.as_deref().or(default))?;
         let by = Instant::now() + Duration::from_secs(15);
         let reorder = install.reorder;
+        if install.api == "vaapi" && install.tail.is_some() && plan.bitrate_kbps == 0 {
+            return Err(invalid("VAAPI hold requires bitrate"));
+        }
         if install.api == "nvenc" && install.tail.is_some() && (plan.bitrate_kbps == 0 || plan.keyint < 2) {
             return Err(invalid("NVENC tail requires bitrate and a predicted picture"));
         }
@@ -761,7 +764,11 @@ pub fn run() -> Result<()> {
                         if let Some(queue) = job.plan.vaapi_queue {
                             reply["requested_vaapi"] = queue.receipt(&job.plan);
                             if let Some(tail) = job.tail {
-                                reply["requested_vaapi"]["hold_frames"] = json!(tail.frames);
+                                reply["requested_vaapi"]["hold_frames"] = json!(tail.held);
+                                if tail.frames != tail.held {
+                                    reply["requested_vaapi"]["movie_frames"] = json!(tail.frames);
+                                    reply["requested_vaapi"]["movie_inputs"] = json!(tail.inputs());
+                                }
                                 reply["probe_inputs"] = json!(install.probe_inputs(&job.plan));
                             }
                         }
