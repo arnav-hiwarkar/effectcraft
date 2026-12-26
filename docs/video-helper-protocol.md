@@ -66,6 +66,18 @@ helper answers with the usual fields plus a `video` object:
   Only this extension includes `cqp_probe`, three base64 strings holding complete disposable
   length-prefixed IDR/P/IDR samples, each at most 192 KiB decoded. Movie packets stay in the
   exchange file. The host parses both probe and movie headers against the returned hvcC.
+- The experimental `nvenc_cq` control requires its own HEVC entry, Main or Main10, key interval
+  at least two, zero `bitrate_kbps` and an `nvenc_cq` object with integer `quality` from 1 to 51
+  and `peak_kbps` from 1 to 1,250,000. Omit `hevc_cqp` and `vt_quality_permille`. The bridge
+  echoes the object in `requested_rate`, with mode `vbr_cq`, zero `average_kbps`, matching
+  `peak_kbps`, one second of `buffer_kbits` and false `driver_readback`. Require hardware,
+  matching session and forced-IDR parameters, zero reorder, delay eight, `probe_inputs` one,
+  `probe_frames` eleven and three checked packets at open. The `nvenc_cq_probe` object holds
+  `comparison_quality` (49 for targets below 26, otherwise 4), plus `comparison` and `requested`
+  arrays of three IDR/P/IDR slice byte lengths each. The bridge repeats each trial, retaining
+  the last requested session. The host requires a higher total for the lower target number.
+  This evidence describes a size response. It cannot establish visual quality or read back
+  the device's rate controls.
 - The helper answers `describe` with no effects.
 - **Start-up order.** The helper starts its hardware APIs (CUDA, VA-API and others) on one thread,
   in a fixed order, before it answers `hello`. Starting NVENC and VA-API on two threads at once
