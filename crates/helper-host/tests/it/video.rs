@@ -1,7 +1,7 @@
 //! The video helper protocol end to end: a stand-in helper and the gate tests. The stand-in is
 //! this binary again, started with `--effectcraft-helper` and `EC_FAKE_VIDEO=<scenario>`; it
 //! "encodes" with a delay of one frame and answers each frame with a packet that holds the first
-//! sample of each plane of the picture it read, so the tests can see that the planes arrived.
+//! sample of each plane of the picture it read. The Main10 scenario echoes every byte.
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -14,7 +14,7 @@ use effectcraft_helper_host::blocklist;
 use effectcraft_helper_host::protocol::HELPER_ARG;
 use effectcraft_helper_host::video::client::{EncodeParams, EncodedPacket, Options, Picture, VideoError, VideoHelper};
 use effectcraft_helper_host::video::wire::{
-    Codec, Colour, ColourRange, Device, EncodeCaps, ErrorCode, MAGIC, PacketRef, Region, Slot, VideoHello, VideoReply, VideoRequest,
+    Codec, Colour, ColourRange, Device, EncodeCaps, ErrorCode, MAGIC, PacketRef, Plane, Region, Slot, VideoHello, VideoReply, VideoRequest,
 };
 
 use super::check;
@@ -22,6 +22,7 @@ use super::check;
 const SCENARIO: &str = "EC_FAKE_VIDEO";
 const WIDTH: u32 = 128;
 const HEIGHT: u32 = 64;
+const TEN_SIZE: [u32; 2] = [130, 66];
 
 pub fn is_fake() -> bool {
     std::env::var_os(SCENARIO).is_some()
@@ -41,7 +42,7 @@ struct Fake {
     file: Option<File>,
     slots: Vec<Slot>,
     held: Option<(u64, Vec<u8>)>,
-    /// `bounded` only: the reply to an even frame, sent once the next frame's request is here, so
+    /// In two-slot scenarios the reply to an even frame waits for the next frame's request, so
     /// the host gets no further unless it has two frames in flight.
     unsent: Option<VideoReply>,
 }
@@ -78,6 +79,12 @@ impl Fake {
             rate_control: vec!["bitrate".into()],
         };
         let encode = match self.scenario.as_str() {
+            "main10" => vec![EncodeCaps { codec: "hevc".into(), profiles: vec!["main10".into()], bit_depths: vec![10], ..caps }],
+            "split_main10" => vec![
+                EncodeCaps { codec: "hevc".into(), profiles: vec!["main10".into()], ..caps.clone() },
+                EncodeCaps { codec: "hevc".into(), profiles: vec!["main".into()], bit_depths: vec![10], ..caps.clone() },
+                EncodeCaps { profiles: vec!["main10".into()], bit_depths: vec![8, 10], ..caps },
+            ],
             "vt_quality" => vec![EncodeCaps { rate_control: vec!["vt_quality_permille".into()], ..caps }],
             "split_caps" => vec![
                 EncodeCaps { bit_depths: vec![10], ..caps.clone() },
@@ -98,7 +105,29 @@ impl Fake {
         say(&VideoReply::Hello { version: 1, name: "Fake video".into(), helper_version: "0.1.0".into(), loads: vec![], video });
     }
 
-    fn frame(&mut self, job: u64, frame: u64, slot: u32, plane_offsets: [u64; 3]) {
+    fn read_main10(&mut self, slot: u32, planes: [Plane; 3]) -> Option<Vec<u8>> {
+        let input = self.slots.get(slot as usize)?.input;
+        let [w, h] = TEN_SIZE;
+        let mut at = input.offset;
+        for (plane, size) in planes.into_iter().zip([[w, h], [w / 2, h / 2], [w / 2, h / 2]]) {
+            let stride = size[0] * 2;
+            let len = u64::from(stride) * u64::from(size[1]);
+            if plane.size != size || plane.stride != stride || plane.len != len || plane.offset != at {
+                return None;
+            }
+            at += len;
+        }
+        if at != input.end()? {
+            return None;
+        }
+        let mut bytes = vec![0; input.len as usize];
+        let file = self.file.as_mut()?;
+        file.seek(SeekFrom::Start(input.offset)).ok()?;
+        file.read_exact(&mut bytes).ok()?;
+        Some(bytes)
+    }
+
+    fn frame(&mut self, job: u64, frame: u64, slot: u32, planes: [Plane; 3]) {
         match (self.scenario.as_str(), frame) {
             ("crash_on_frame_2", 2) => std::process::exit(1),
             ("hang_on_frame_1", 1) => loop {
@@ -112,8 +141,15 @@ impl Fake {
             ("slow", _) => std::thread::sleep(Duration::from_millis(100)),
             _ => {}
         }
-        let first = plane_offsets.map(|at| self.read_byte(at));
-        let mine = vec![0, 0, 0, 4, frame as u8, first[0], first[1], first[2]];
+        let mine = if self.is("main10") {
+            let Some(bytes) = self.read_main10(slot, planes) else {
+                return say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::Encoder, message: "bad Main10 layout".into() });
+            };
+            bytes
+        } else {
+            let first = planes.map(|p| self.read_byte(p.offset));
+            vec![0, 0, 0, 4, frame as u8, first[0], first[1], first[2]]
+        };
         let Some(out) = self.slots.get(slot as usize).map(|s| s.out) else { return };
         let mut packets = vec![];
         if let Some((pts, bytes)) = self.held.replace((frame, mine)) {
@@ -122,7 +158,7 @@ impl Fake {
             packets.push(PacketRef { offset, len: bytes.len() as u64, pts: pts as i64, dts: pts as i64, key: pts == 0 });
         }
         let reply = VideoReply::EncodePackets { job, frame: Some(frame), packets };
-        if self.is("bounded") && frame.is_multiple_of(2) {
+        if (self.is("bounded") || self.is("main10")) && frame.is_multiple_of(2) {
             self.unsent = Some(reply);
             return;
         }
@@ -158,7 +194,12 @@ impl Fake {
             VideoRequest::EncodeOpen(open) if self.is("open_unsupported") => {
                 say(&VideoReply::Error { job: open.job, frame: None, code: ErrorCode::Unsupported, message: "no".into() });
             }
-            VideoRequest::EncodeOpen(open) if self.is("bounded") && (open.slots.len() != 2 || !self.slots.is_empty()) => {
+            VideoRequest::EncodeOpen(open)
+                if self.is("main10") && (open.codec != Codec::Hevc || open.profile != "main10" || open.bit_depth != 10 || [open.width, open.height] != TEN_SIZE) =>
+            {
+                say(&VideoReply::Error { job: open.job, frame: None, code: ErrorCode::Encoder, message: "wrong Main10 request".into() });
+            }
+            VideoRequest::EncodeOpen(open) if (self.is("bounded") || self.is("main10")) && (open.slots.len() != 2 || !self.slots.is_empty()) => {
                 say(&VideoReply::Error { job: open.job, frame: None, code: ErrorCode::Encoder, message: "wrong slot count or previous job still open".into() });
             }
             VideoRequest::EncodeOpen(open) => {
@@ -174,7 +215,7 @@ impl Fake {
                     vt_quality_permille: open.vt_quality_permille,
                 });
             }
-            VideoRequest::EncodeFrame { job, frame, slot, planes } => self.frame(job, frame, slot, planes.map(|p| p.offset)),
+            VideoRequest::EncodeFrame { job, frame, slot, planes } => self.frame(job, frame, slot, planes),
             VideoRequest::EncodeFlush { job, out } => self.flush(job, out),
             VideoRequest::Cancel { job } if self.is("cancel_spam") => {
                 let started = Instant::now();
@@ -287,12 +328,60 @@ fn bounded_jobs(h: &mut VideoHelper) -> Result<bool, VideoError> {
         }
     }
     let job = h.open_encoder_bounded(&p, budget)?.job;
+    let words = vec![0; pixels];
+    let chroma = &words[..pixels / 4];
+    if !matches!(h.submit10(job, &words, chroma, chroma), Err(VideoError::Request(_))) {
+        return Ok(false);
+    }
     let uv = vec![0; pixels / 4];
     for f in 0..6 {
         h.submit(job, &Picture { y: &vec![f; pixels], u: &uv, v: &uv })?;
     }
     let packets = h.finish(job)?;
     Ok(packets.len() == 6 && packets.iter().enumerate().all(|(i, packet)| packet.data.get(5) == Some(&(i as u8))))
+}
+
+fn main10_params() -> EncodeParams {
+    let [width, height] = TEN_SIZE;
+    EncodeParams { codec: Codec::Hevc, profile: "main10".into(), width, height, ..params() }
+}
+
+fn main10_job(h: &mut VideoHelper) -> Result<bool, VideoError> {
+    let p = main10_params();
+    let pixels = (p.width * p.height) as usize;
+    let budget = 2 * (pixels as u64 * 3).next_multiple_of(64) + (4 << 20);
+    if !matches!(h.open_encoder_bounded(&p, budget - 1), Err(VideoError::Job { code: ErrorCode::Unsupported, .. })) {
+        return Ok(false);
+    }
+    let job = h.open_encoder_bounded(&p, budget)?.job;
+    let eight = vec![0; pixels];
+    let uv = &eight[..pixels / 4];
+    if !matches!(h.submit(job, &Picture { y: &eight, u: uv, v: uv }), Err(VideoError::Request(_))) {
+        return Ok(false);
+    }
+    let mut expected = vec![];
+    for frame in 0..6usize {
+        // Distinct ramps change both bytes and exercise the extreme codes.
+        let ramp = |n: usize, bias: usize| (0..n).map(|i| ((i + bias + frame) % 1024) as u16).collect::<Vec<_>>();
+        let y = ramp(pixels, 0);
+        let u = ramp(pixels / 4, 255);
+        let mut v = ramp(pixels / 4, 767);
+        if frame == 0 {
+            if !matches!(h.submit10(job, &y, &u[1..], &v), Err(VideoError::Request(_))) {
+                return Ok(false);
+            }
+            let last = v.len() - 1;
+            let good = std::mem::replace(&mut v[last], 1024);
+            if !matches!(h.submit10(job, &y, &u, &v), Err(VideoError::Request(_))) {
+                return Ok(false);
+            }
+            v[last] = good;
+        }
+        h.submit10(job, &y, &u, &v)?;
+        expected.push(y.into_iter().chain(u).chain(v).flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+    }
+    let packets = h.finish(job)?;
+    Ok(packets.len() == expected.len() && packets.iter().zip(expected).enumerate().all(|(i, (packet, bytes))| packet.pts == i as i64 && packet.data == bytes))
 }
 
 fn failure(exe: &Path, scenario: &str, frame_timeout_ms: u64) -> Option<(VideoError, bool)> {
@@ -323,6 +412,12 @@ fn check_capabilities(exe: &Path) -> bool {
     let mut h = start(exe, "split_caps", 20_000).ok();
     let split = h.as_mut().and_then(|h| h.open_encoder(&params()).err());
     all &= check("video: one capability must cover the whole request", matches!(split, Some(VideoError::Job { code: ErrorCode::Unsupported, .. })), &split);
+    drop(h);
+
+    let mut h = start(exe, "split_main10", 20_000).ok();
+    let invalid = [main10_params(), EncodeParams { codec: Codec::H264, ..main10_params() }, EncodeParams { profile: "main".into(), ..main10_params() }];
+    let refused = invalid.iter().all(|p| matches!(h.as_mut().map(|h| h.open_encoder(p)), Some(Err(VideoError::Job { code: ErrorCode::Unsupported, .. }))));
+    all &= check("video: Main10 requires HEVC, profile and depth in the same capability", refused, refused);
     drop(h);
 
     let mut h = start(exe, "second_caps", 20_000).ok();
@@ -371,6 +466,9 @@ pub fn run_checks(exe: &Path) -> bool {
 
     let bounded = start(exe, "bounded", 5_000).map(|mut h| bounded_jobs(&mut h));
     all &= check("video: the exchange budget includes alignment and delayed output, and a refusal closes the job", matches!(bounded, Ok(Ok(true))), &bounded);
+
+    let main10 = start(exe, "main10", 5_000).map(|mut h| main10_job(&mut h));
+    all &= check("video: bounded Main10 preserves every Y, U and V word through slot reuse and drain", matches!(main10, Ok(Ok(true))), &main10);
 
     all &= check_capabilities(exe);
 
