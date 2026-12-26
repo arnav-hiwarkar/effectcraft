@@ -276,7 +276,9 @@ impl<'a> Renderer<'a> {
         if let (Some((a, before)), Some((b, after))) = (&old, &new)
             && a.to_bits() == b.to_bits()
             && before.matrices.len() == after.matrices.len()
-            && before.matrices.iter().zip(&after.matrices).all(|(x, y)| x.0 == y.0)
+            && before.matrices.iter().zip(&after.matrices).all(|(x, y)| {
+                x.0.iter().flatten().zip(y.0.iter().flatten()).all(|(u, v)| u.to_bits() == v.to_bits())
+            })
         {
             return Some(empty);
         }
