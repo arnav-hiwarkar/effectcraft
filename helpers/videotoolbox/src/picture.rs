@@ -164,8 +164,15 @@ impl Picture {
             Input::Repeat => return Err("cannot write a retained surface".into()),
         };
         read_rows(*reader, dst, stride, 0..row).map_err(|e| format!("cannot read surface plane {index}: {e}"))?;
-        if self.ten_bit && dst.chunks_exact(stride).any(|line| line[..row].as_chunks::<2>().0.iter().any(|word| word[0] & 0x3f != 0)) {
-            return Err(format!("expected high-aligned P010LE samples in plane {index}"));
+        if self.ten_bit {
+            for line in dst.chunks_exact(stride) {
+                // A single bit outside the ten-bit field survives OR. Keep
+                // the validity branch outside the inner loop on valid rows.
+                let low = line[..row].as_chunks::<2>().0.iter().fold(0_u8, |bits, word| bits | word[0]);
+                if low & 0x3f != 0 {
+                    return Err(format!("expected high-aligned P010LE samples in plane {index}"));
+                }
+            }
         }
         Ok(())
     }
@@ -179,9 +186,11 @@ impl Picture {
             read_rows(reader, dst, stride, 0..row).map_err(|e| format!("cannot read Y: {e}"))?;
             if self.ten_bit {
                 for line in dst.chunks_exact_mut(stride) {
+                    let mut bits = 0;
                     for word in line[..row].as_chunks_mut::<2>().0 {
-                        *word = p010(*word)?;
+                        *word = align(*word, &mut bits);
                     }
+                    validate_codes(bits)?;
                 }
             }
             return Ok(());
@@ -196,10 +205,12 @@ impl Picture {
             scratch.copy_from_slice(active);
             let (cb, cr) = scratch.split_at(half);
             if self.ten_bit {
+                let mut bits = 0;
                 for ((pair, u), v) in active.as_chunks_mut::<4>().0.iter_mut().zip(cb.as_chunks::<2>().0).zip(cr.as_chunks::<2>().0) {
-                    pair[..2].copy_from_slice(&p010(*u)?);
-                    pair[2..].copy_from_slice(&p010(*v)?);
+                    pair[..2].copy_from_slice(&align(*u, &mut bits));
+                    pair[2..].copy_from_slice(&align(*v, &mut bits));
                 }
+                validate_codes(bits)?;
             } else {
                 for ((pair, &u), &v) in active.as_chunks_mut::<2>().0.iter_mut().zip(cb).zip(cr) {
                     *pair = [u, v];
@@ -269,6 +280,22 @@ fn read_rows(reader: &mut dyn Read, dst: &mut [u8], stride: usize, active: std::
     Ok(())
 }
 
+// Accumulate before shifting so that a truncated high bit still rejects
+// the entire row. The destination stays exclusively locked until validation.
+fn align(sample: [u8; 2], bits: &mut u16) -> [u8; 2] {
+    let code = u16::from_le_bytes(sample);
+    *bits |= code;
+    (code << 6).to_le_bytes()
+}
+
+fn validate_codes(bits: u16) -> Result<(), String> {
+    if bits > 1023 {
+        return Err("expected a low-aligned ten-bit input sample".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn p010(sample: [u8; 2]) -> Result<[u8; 2], String> {
     let code = u16::from_le_bytes(sample);
     if code > 1023 {
@@ -389,9 +416,15 @@ mod tests {
             let mut dst = vec![0; TEN.plane_bytes(plane, 10).unwrap()];
             let mut short = &wire[start..end - 1];
             assert!(TEN.fill_plane(plane, 10, &mut dst, &mut Input::Planar(&mut short)).is_err());
-            wire[end - 2..end].copy_from_slice(&1024_u16.to_le_bytes());
-            let mut invalid = &wire[start..];
-            assert!(TEN.fill_plane(plane, 10, &mut dst, &mut Input::Planar(&mut invalid)).is_err());
+            let component_start = if plane == 0 { 0 } else { end - chroma };
+            for at in [component_start, end - 2] {
+                for bit in 10..16 {
+                    wire[at..at + 2].copy_from_slice(&(1_u16 << bit).to_le_bytes());
+                    let mut invalid = &wire[start..];
+                    assert!(TEN.fill_plane(plane, 10, &mut dst, &mut Input::Planar(&mut invalid)).is_err());
+                }
+                wire[at..at + 2].fill(0);
+            }
         }
     }
 
