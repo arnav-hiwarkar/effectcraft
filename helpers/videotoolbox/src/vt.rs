@@ -656,6 +656,15 @@ impl VtEncoder {
         Ok(())
     }
 
+    /// Exact quality jobs must also prove that no average took precedence.
+    /// Legacy diagnostic launches only require the original Quality check.
+    pub fn quality_readback(&self, q: u16) -> Result<u64, String> {
+        let number = |key: &CFString| self.property(key).and_then(|v| v.downcast_ref::<CFNumber>()?.as_f64());
+        // SAFETY: reading an immutable framework constant.
+        let average = unsafe { kVTCompressionPropertyKey_AverageBitRate };
+        crate::rate::quality_bits(q, number(&quality_key()), number(average))
+    }
+
     fn colour_properties() -> [(&'static CFString, &'static CFString, &'static str); 3] {
         // BT.709, like the pictures we convert: written to the stream's VUI
         // SAFETY: reading immutable framework constants.
