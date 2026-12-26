@@ -20,8 +20,8 @@ use effectcraft_engine::{ExportJob, ExportResult, Exporter};
 use effectcraft_helper_host::video::wire::{
     Codec, Device, EncodeCaps, EncodeOpen, ErrorCode, MAGIC, PacketRef, Plane, Region, Slot, VideoHello, VideoReply, VideoRequest,
 };
-use effectcraft_host::hardware::{HardwareExporter, VideoHelperEncoder};
 use effectcraft_host::FileExporter;
+use effectcraft_host::hardware::{HardwareExporter, VideoHelperEncoder};
 use effectcraft_project::{Comp, ItemId, ItemKind, LayerSource, Project, Solid, build};
 use effectcraft_time::FrameRate;
 
@@ -130,7 +130,9 @@ impl StandIn {
         match self.scenario.as_str() {
             "crash_at_open" => std::process::exit(3),
             "hang_at_open" => hang(),
-            "refuses" => return say(&VideoReply::Error { job: open.job, frame: None, code: ErrorCode::OutOfMemory, message: "all encoder sessions are in use".into() }),
+            "refuses" => {
+                return say(&VideoReply::Error { job: open.job, frame: None, code: ErrorCode::OutOfMemory, message: "all encoder sessions are in use".into() });
+            }
             _ => {}
         }
         // The other size of a helper that opens something else than it was asked for.
@@ -307,7 +309,13 @@ fn module(format: OutputFormat) -> OutputModule {
     om
 }
 
-fn export(with: &dyn Exporter, om: &OutputModule, path: &Path, stop: Option<&AtomicBool>, progress: &mut dyn FnMut(u64) -> bool) -> Result<ExportResult, String> {
+fn export(
+    with: &dyn Exporter,
+    om: &OutputModule,
+    path: &Path,
+    stop: Option<&AtomicBool>,
+    progress: &mut dyn FnMut(u64) -> bool,
+) -> Result<ExportResult, String> {
     let (project, comp) = project();
     let settings = RenderSettings { time_span: effectcraft_engine::project::render_queue::TimeSpan::LengthOfComp, ..Default::default() };
     let mut item = RenderQueueItem::new(1, comp);
@@ -355,7 +363,8 @@ fn earlier() -> (tempfile::TempDir, PathBuf) {
 }
 
 fn only_the_earlier_render(dir: &Path, path: &Path, what: &str) {
-    let names: Vec<_> = std::fs::read_dir(dir).expect("output folder").flatten().map(|e| e.file_name()).filter(|n| !n.to_string_lossy().ends_with(".log")).collect();
+    let names: Vec<_> =
+        std::fs::read_dir(dir).expect("output folder").flatten().map(|e| e.file_name()).filter(|n| !n.to_string_lossy().ends_with(".log")).collect();
     let movie = path.file_name().expect("a name");
     // (the render log of a failed export: `movie.mp4 Logs/`)
     assert!(names.iter().all(|n| n == movie || n.to_string_lossy().contains("Log")), "{what}: {names:?}");

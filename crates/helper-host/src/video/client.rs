@@ -202,7 +202,17 @@ impl<'a> VideoHelper<'a> {
         let conn = spawn(&mut cmd).map_err(VideoError::Request)?;
         let first = NEXT_JOB.load(std::sync::atomic::Ordering::Relaxed);
         let shared = Some(Shared { exchange, file });
-        let mut helper = VideoHelper { conn: Some(conn), shared, jobs: Jobs::new(first), state: HashMap::new(), devices: vec![], version: String::new(), opts, stop, start_by };
+        let mut helper = VideoHelper {
+            conn: Some(conn),
+            shared,
+            jobs: Jobs::new(first),
+            state: HashMap::new(),
+            devices: vec![],
+            version: String::new(),
+            opts,
+            stop,
+            start_by,
+        };
         helper.hello()?;
         Ok(helper)
     }
