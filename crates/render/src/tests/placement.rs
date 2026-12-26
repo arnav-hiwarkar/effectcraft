@@ -73,6 +73,54 @@ fn shutter_distinguishes_placement_from_animated_or_clock_driven_content() {
 }
 
 #[test]
+fn returning_artwork_keeps_the_quarter_shutter_crop_and_distinguishes_a_hold() {
+    let (mut p, cid, mut comp) = setup();
+    comp.enable_motion_blur = true;
+    comp.shutter_angle = 360.0;
+    comp.shutter_phase = 0.0;
+    comp.motion_blur_samples = 5;
+    let mut shape = build::layer(&mut p, &comp, "pulse", LayerSource::Shape, (0, 0), None);
+    shape.switches.motion_blur = true;
+    let quarter = Tick::from_seconds_f64(comp.frame_duration().seconds() / 4.0);
+    let mut ids = Ids(&mut p.next_id);
+    let mut rect = build::shape_rect(&mut ids, [11.0, 9.0], [0.0; 2], 0.0);
+    rect.prop_mut("position").unwrap().keys = vec![
+        Keyframe::new(Tick::ZERO, Value::Vec2([0.0; 2])),
+        Keyframe::new(quarter, Value::Vec2([42.0, 0.0])),
+        Keyframe::new(quarter + quarter, Value::Vec2([0.0; 2])),
+    ];
+    let fill = build::shape_fill(&mut ids, [1.0; 4]);
+    let group = build::shape_group(&mut ids, "pulse", vec![rect, fill]);
+    shape.props.sub_mut("contents").unwrap().children.push(group.into());
+    let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let ctx = EvalCtx::new(&p, cid, &comp, Tick::ZERO);
+    let held = ctx.at(comp.frame_duration());
+    let base = |at: &EvalCtx| crate::cache::layer_key(at, &shape, 1.0, false, false).unwrap();
+    let frame_key = base(&ctx);
+    assert_eq!(frame_key, base(&held));
+    crate::cache::LAYER_KEYS.set(0);
+    assert_ne!(r.content_key(&ctx, &shape, Some(frame_key)), r.content_key(&held, &shape, Some(frame_key)));
+    assert_eq!(crate::cache::LAYER_KEYS.get(), 0, "no rehash of the static artwork and its keyframe history");
+    assert!(r.content_times(&held, &shape).is_none());
+    let alpha = |at: &EvalCtx, x| {
+        let buf = r.masked_source(at, &shape).unwrap();
+        let (x, y) = buf.to_px([x, 0.0]);
+        buf.img.get(x as i64, y as i64)[3]
+    };
+    let excursion = alpha(&ctx, 42.0);
+    assert!(excursion > 0.0 && excursion < alpha(&ctx, 0.0));
+    assert_eq!(alpha(&held, 42.0), 0.0);
+
+    // The entire open shutter now sees the resting rectangle even though
+    // the nominal frame is at the peak of the excursion.
+    let mut delayed = comp.clone();
+    delayed.shutter_phase = 180.0;
+    let delayed = EvalCtx::new(&p, cid, &delayed, quarter);
+    assert!(alpha(&delayed, 0.0) > 0.99);
+    assert_eq!(alpha(&delayed, 42.0), 0.0);
+}
+
+#[test]
 fn only_coincident_opaque_solids_skip_sources_during_a_strict_export() {
     use crate::pipeline::MASKED_SOURCE_BUILDS;
     use effectcraft_raster::Pack;

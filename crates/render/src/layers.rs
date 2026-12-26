@@ -280,14 +280,22 @@ impl<'a> Renderer<'a> {
             return None;
         }
         let sh = self.shutter(ctx);
-        if sh.angle <= 0.0 || (self.independent_2d(ctx, layer) && cache::static_content(layer)) {
+        let independent = self.independent_2d(ctx, layer);
+        if sh.angle <= 0.0 || (independent && cache::static_content(layer)) {
             return None;
         }
         let n = if self.opts.draft { 4 } else { (sh.samples as usize).clamp(2, 64) };
         let times: Vec<Tick> = (0..n).map(|i| self.outer_at(ctx, sh.offset(i, n)).1).collect();
-        let key = |t: Tick| cache::layer_key(&ctx.at(t), layer, 1.0, false, false);
-        let k0 = key(*times.first()?)?;
-        let moves = [times.get(n / 2), times.last()].into_iter().flatten().any(|t| key(*t) != Some(k0));
+        let values = if independent { cache::shutter_values(layer) } else { None };
+        let key = |t: Tick| match &values {
+            Some(values) => Some(values(&ctx.at(t))),
+            None => cache::layer_key(&ctx.at(t), layer, 1.0, false, false),
+        };
+        // A brief excursion can return before the midpoint. The unblurred
+        // fallback draws at frame time, which can be outside the shutter.
+        let first = *times.first()?;
+        let k0 = key(first)?;
+        let moves = times.iter().copied().chain([ctx.time]).any(|t| t != first && key(t) != Some(k0));
         moves.then_some(times)
     }
 
@@ -421,6 +429,11 @@ impl<'a> Renderer<'a> {
         // comps above pass down, motion blur on) change those pixels, not just the layers' own.
         let k = if cache::reads_layers(ctx, layer) { cache::derive(k, self.nested_look()) } else { k };
         let Some(times) = self.effect_source_times(ctx, layer) else { return Some(k) };
+        if self.independent_2d(ctx, layer)
+            && let Some(values) = cache::shutter_values(layer)
+        {
+            return Some(times.iter().fold(cache::derive(k, 0x6d62_7673), |d, t| cache::derive(d, values(&ctx.at(*t)))));
+        }
         times.iter().try_fold(cache::derive(k, 0x6d62_6c72), |d, t| Some(cache::derive(d, cache::layer_key(&ctx.at(*t), layer, 1.0, false, false)?)))
     }
 

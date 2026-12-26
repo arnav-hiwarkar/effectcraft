@@ -1012,6 +1012,36 @@ fn hash_debug<H: KeyState>(h: &mut H, v: &impl std::fmt::Debug) {
     h.write_u8(0xff);
 }
 
+/// The varying part of a plain artwork key within one shutter. The frame
+/// key already covers structure, switches and keyframe history. The caller
+/// rules out inherited motion and overrides. Keep dependency graphs, mask
+/// timing and composition-space effects on the full key path.
+pub(super) fn shutter_values(layer: &Layer) -> Option<impl Fn(&EvalCtx) -> u64 + '_> {
+    if !matches!(layer.source, LayerSource::Shape | LayerSource::Text)
+        || layer.switches.adjustment
+        || layer.effects().is_some_and(|g| !g.children.is_empty())
+        || layer.masks().is_some_and(|g| !g.children.is_empty())
+    {
+        return None;
+    }
+    let clock = time_dependent(layer, false);
+    Some(move |ctx: &EvalCtx| {
+        let mut h = KeyHasher::start();
+        for c in &layer.props.children {
+            if let Node::Group(g) = c
+                && g.match_id != "transform"
+                && g.match_id != effectcraft_project::styles::GROUP
+            {
+                hash_values(&mut h, ctx, layer, g);
+            }
+        }
+        if clock {
+            layer.layer_time(ctx.time).0.hash(&mut h);
+        }
+        h.finish()
+    })
+}
+
 /// A sufficient condition for identical shape/text keys across the shutter. Only
 /// transform keys may vary, and without effects they are applied after the source.
 pub(super) fn static_content(layer: &Layer) -> bool {
