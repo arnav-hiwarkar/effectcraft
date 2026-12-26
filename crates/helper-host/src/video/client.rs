@@ -920,9 +920,18 @@ impl<'a> VideoHelper<'a> {
                         };
                     }
                     if let Some(trial) = &mut self.vt
-                        && let Err(why) = trial.observe(&verdict, &receipt)
+                        && let Err(rejection) = trial.observe(&verdict, &receipt)
                     {
-                        return Err(self.broke(why.into()));
+                        match rejection {
+                            vt::Rejection::Protocol(why) => return Err(self.broke(why.into())),
+                            vt::Rejection::Budget(why) => {
+                                // A valid encode can miss a calibration. Retire
+                                // queued work without charging a device crash.
+                                self.check_stop()?;
+                                self.stop(false);
+                                return Err(VideoError::Job { code: ErrorCode::Encoder, message: why.into() });
+                            }
+                        }
                     }
                     return Ok(Some(verdict));
                 }
