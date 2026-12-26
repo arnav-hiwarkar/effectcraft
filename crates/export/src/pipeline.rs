@@ -424,6 +424,7 @@ pub(crate) struct Cx<'a> {
     /// Files written to an overflow folder.
     pub overflowed: Mutex<Vec<String>>,
     written: Mutex<out::Written>,
+    hardware: std::sync::OnceLock<Result<crate::hardware::Receipt, String>>,
     pending: out::Pending,
     /// Busy time per stage, for the log's timing line (#3713).
     phases: Phases,
@@ -591,15 +592,32 @@ impl<'a> Cx<'a> {
             frame_times,
             overflowed: Mutex::new(vec![]),
             written: Mutex::default(),
+            hardware: Default::default(),
             pending: out::Pending::new(job.options.strict_sink_budget),
             phases: Phases::default(),
             // (a log of every frame's time wants every frame rendered)
-            kept: if job.options.log == RenderLog::PlusPerFrameInfo { None } else { crate::kept::Kept::new(job) },
+            // A helper owns all predictions and rate history. Never inspect or publish
+            // cached software packets on that request, even when open declines it.
+            kept: if job.options.log == RenderLog::PlusPerFrameInfo
+                || (job.options.hardware.is_some() && matches!(job.output.format, OutputFormat::H264 | OutputFormat::Hevc))
+            {
+                None
+            } else {
+                crate::kept::Kept::new(job)
+            },
         };
         if let Some(c) = cx.fixed_choice(std::env::var(RENDERER_ENV).ok().as_deref()) {
             cx.decide(c);
         }
         cx
+    }
+
+    pub(crate) fn note_hardware(&self, result: Result<crate::hardware::Receipt, String>) {
+        match &result {
+            Ok(receipt) => log::info!(target: "effectcraft_export", "{}: {}", self.options.label, receipt.description),
+            Err(why) => log::warn!(target: "effectcraft_export", "{}: hardware encoding was not used: {why}", self.options.label),
+        }
+        let _ = self.hardware.set(result);
     }
 
     /// Run `f` and add its time to `stage`'s busy time. Formats that encode and write outside
@@ -636,7 +654,7 @@ impl<'a> Cx<'a> {
             renderer: self.choice().map_or_else(|| "none was needed".to_string(), |c| self.describe(&c)),
             gpu_fallback_frames: self.gpu_fallback_frames.load(std::sync::atomic::Ordering::Relaxed),
             reused_frames: self.kept.as_ref().map_or(0, |k| k.reused.load(std::sync::atomic::Ordering::Relaxed)),
-            encoder: describe_encoder(self.job.output),
+            encoder: describe_encoder(self.job.output, self.hardware.get()),
         }
     }
 
@@ -1897,15 +1915,20 @@ impl<'a> Cx<'a> {
     }
 }
 
-/// The render log's account of the encoder: every encoder here is built in and runs on the
-/// CPU (no hardware encoder is used), with the codec settings of the Output Module.
-pub(crate) fn describe_encoder(om: &OutputModule) -> String {
+/// The encoder that ran. A software fallback bitrate never describes an active quality trial.
+fn describe_encoder(om: &OutputModule, hardware: Option<&Result<crate::hardware::Receipt, String>>) -> String {
     use effectcraft_project::render_queue::WebmVideoCodec;
     let rate = |om: &OutputModule| match om.codec.rate_control {
         effectcraft_project::render_queue::RateControlMode::Bitrate => format!("{} kbps", om.bitrate_kbps),
         effectcraft_project::render_queue::RateControlMode::Quality => format!("constant quality {}", om.codec.quality),
     };
     let mut label = om.format.label().to_string();
+    if let Some(Ok(receipt)) = hardware
+        && let Some(q) = receipt.vt_quality_permille
+    {
+        let profile = if om.format == OutputFormat::H264 { "High" } else { "Main" };
+        return format!("{label}, profile {profile}, VT quality {q}/1000, {}", receipt.description);
+    }
     let settings = match om.format {
         OutputFormat::H264 => format!(", {} kbps", om.bitrate_kbps),
         OutputFormat::Hevc | OutputFormat::Av1 => format!(", profile {}, {}", om.codec.profile.label(), rate(om)),
@@ -1918,7 +1941,11 @@ pub(crate) fn describe_encoder(om: &OutputModule) -> String {
         OutputFormat::WebM => format!(", {:?}{}", om.webm_codec, if om.webm_bitrate { format!(", {} kbps", om.bitrate_kbps) } else { String::new() }),
         _ => String::new(),
     };
-    format!("{label}{settings}, built-in software encoder (not a hardware encoder)")
+    match hardware {
+        Some(Ok(receipt)) => format!("{label}{settings}, {}", receipt.description),
+        Some(Err(why)) => format!("{label}{settings}, built-in software encoder (hardware encoding was not used: {why})"),
+        None => format!("{label}{settings}, built-in software encoder (not a hardware encoder)"),
+    }
 }
 
 /// The render log's account of a job's compositor: which, why, and what was measured.
@@ -2195,17 +2222,27 @@ mod tests {
     fn the_encoder_description_names_what_is_written() {
         use effectcraft_project::render_queue::{Channels, ProResProfile, WebmVideoCodec};
         let mut om = OutputModule { format: OutputFormat::ProRes, prores_profile: ProResProfile::Hq, channels: Channels::Rgb, ..OutputModule::default() };
-        let hq = describe_encoder(&om);
+        let hq = describe_encoder(&om, None);
         assert!(hq.contains(ProResProfile::Hq.label()) && !hq.contains("4444"), "{hq}");
         om.channels = Channels::Rgba;
-        let alpha = describe_encoder(&om);
+        let alpha = describe_encoder(&om, None);
         assert!(alpha.contains(ProResProfile::P4444.label()) && !alpha.contains(ProResProfile::Hq.label()), "{alpha}");
         let mut web = OutputModule { format: OutputFormat::WebM, webm_codec: WebmVideoCodec::Av1, ..OutputModule::default() };
-        let av1 = describe_encoder(&web);
+        let av1 = describe_encoder(&web, None);
         assert!(av1.starts_with("WebM (AV1 + Opus)") && !av1.contains("VP9") && av1.contains("profile"), "{av1}");
         web.webm_codec = WebmVideoCodec::Vp9;
-        let vp9 = describe_encoder(&web);
+        let vp9 = describe_encoder(&web, None);
         assert!(vp9.starts_with("WebM (VP9 + Opus)") && !vp9.contains("AV1"), "{vp9}");
+    }
+
+    #[test]
+    fn accepted_quality_is_distinct_from_the_fallback_rate() {
+        let om = OutputModule::for_format(OutputFormat::Hevc);
+        let confirmed = Ok(crate::hardware::Receipt { description: "hardware encoder: VideoToolbox".into(), vt_quality_permille: Some(825) });
+        let active = describe_encoder(&om, Some(&confirmed));
+        assert!(active.contains("VT quality 825/1000") && !active.contains("kbps"), "{active}");
+        let fallback = describe_encoder(&om, Some(&Err("quality unavailable".into())));
+        assert!(fallback.contains("quality unavailable") && fallback.contains("built-in software"), "{fallback}");
     }
 
     /// Dither may round a colour up while alpha rounds down; premultiplied colour stays at or

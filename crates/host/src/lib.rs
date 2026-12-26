@@ -13,6 +13,8 @@ use effectcraft_project::Footage;
 pub use effectcraft_script as script;
 
 pub mod app_dirs;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod hardware;
 
 struct MediaImporter;
 
@@ -85,7 +87,7 @@ impl Exporter for FileExporter {
         job: &'a ExportJob<'a>,
         progress: &'a mut dyn FnMut(u64, u64) -> bool,
     ) -> effectcraft_engine::render_queue::LocalFuture<'a, Result<ExportResult, String>> {
-        self.export_with(job, None, progress)
+        self.export_with(job, None, None, progress)
     }
 }
 
@@ -102,7 +104,7 @@ impl FileExporter {
         };
         let budget = effectcraft_export::SinkBudget::new(budget);
         let exporter = Self { sink: Some(Arc::new(sink)) };
-        let result = effectcraft_engine::render::passes::block_on(exporter.export_with(job, Some(&budget), progress));
+        let result = effectcraft_engine::render::passes::block_on(exporter.export_with(job, Some(&budget), None, progress));
         if budget.exceeded() {
             return Err(effectcraft_engine::render_queue::TIMELINE_MOVIES_TOO_LARGE.into());
         }
@@ -115,6 +117,7 @@ impl FileExporter {
         &'a self,
         job: &'a ExportJob<'a>,
         sink_budget: Option<&'a effectcraft_export::SinkBudget>,
+        hardware: Option<&'a dyn effectcraft_export::HardwareVideo>,
         progress: &'a mut dyn FnMut(u64, u64) -> bool,
     ) -> effectcraft_engine::render_queue::LocalFuture<'a, Result<ExportResult, String>> {
         Box::pin(async move {
@@ -147,6 +150,7 @@ impl FileExporter {
                     // Web delivery also needs memory for the transfer, archive and download blob.
                     strict_sink_budget: cfg!(target_arch = "wasm32").then_some(256 << 20),
                     sink_budget,
+                    hardware,
                 },
                 nested_switches: job.nested_switches,
             };
