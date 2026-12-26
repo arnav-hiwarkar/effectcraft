@@ -53,6 +53,16 @@ filesystem. Check allocated blocks separately from producer bytes, queue
 traffic and wall time. Dither and hidden RGB can make transparent pixels
 ineligible. Alternating gaps and data can increase the system call count.
 
+### Identical retries on Linux
+
+A single strict movie replacement can compare the entire locked destination
+against the synced private stage during the version scan. Exact equality
+allows publication to leave the destination and its modification time
+alone, without writing a second journal image. The original version,
+identity, link and stop checks still apply. A mismatch stops the comparison
+and restarts the regular backup. A difference near EOF can cost an extra
+read of nearly both files. This applies to compressed movies too.
+
 ### Replacing a sparse Linux movie
 
 Uncompressed MOV retries use sparse staging by default on Linux. Set
@@ -60,7 +70,7 @@ Uncompressed MOV retries use sparse staging by default on Linux. Set
 both synchronous and queued writers. The normal free-space reserve remains
 in force even if the filesystem can represent zero ranges as holes.
 
-The journal contains the staged movie followed by a complete logical copy
+For changed movies the journal contains the stage followed by a complete logical copy
 of the original. The locked backup pass skips zero blocks and explicitly
 sets the end of the file to preserve a trailing gap. It also compares each
 original block against the staged bytes when the lengths match. After the

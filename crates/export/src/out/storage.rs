@@ -592,6 +592,16 @@ struct OutputVersion {
 }
 
 fn snapshot(file: &mut File, mut backup: impl Write) -> io::Result<OutputVersion> {
+    scan_version(file, |bytes| {
+        backup.write_all(bytes)?;
+        Ok(true)
+    })?
+    .ok_or_else(|| io::Error::other("incomplete output snapshot"))
+}
+
+/// A visitor can decline a candidate on the first differing block. Only a
+/// complete scan under the usual metadata checks can return a version.
+fn scan_version(file: &mut File, mut visit: impl FnMut(&[u8]) -> io::Result<bool>) -> io::Result<Option<OutputVersion>> {
     use std::hash::{DefaultHasher, Hasher};
     let before = file.metadata()?;
     // Privileged processes can open a read-only file for writing. Respect the
@@ -607,15 +617,17 @@ fn snapshot(file: &mut File, mut backup: impl Write) -> io::Result<OutputVersion
     while left > 0 {
         let n = left.min(buf.len() as u64) as usize;
         file.read_exact(&mut buf[..n])?;
+        if !visit(&buf[..n])? {
+            return Ok(None);
+        }
         hash.write(&buf[..n]);
-        backup.write_all(&buf[..n])?;
         left -= n as u64;
     }
     let after = file.metadata()?;
     if after.permissions().readonly() || before.len() != after.len() || modified != after.modified()? {
         return Err(io::Error::other("output changed while being read"));
     }
-    Ok(OutputVersion { len: before.len(), modified, fingerprint: hash.finish() })
+    Ok(Some(OutputVersion { len: before.len(), modified, fingerprint: hash.finish() }))
 }
 
 // Unix sequences can easily outnumber the descriptor limit. Compare the
@@ -1345,8 +1357,20 @@ impl Written {
 
     fn backup(&self, dst: &mut File, spool: &mut File, staged: Range<u64>) -> io::Result<(OutputVersion, Install)> {
         #[cfg(target_os = "linux")]
-        if self.sparse_movie && matches!(self.replacements.as_slice(), [Replacement { start: 0, end: None, .. }]) {
-            return sparse::backup(dst, spool, staged.end);
+        if let [Replacement { start: 0, end: None, version, .. }] = self.replacements.as_slice() {
+            // The private stage is synced. If the locked file is already
+            // identical there is no write to undo. The caller still checks
+            // version, name, links and cancellation before accepting it.
+            if self.streams.len() == 1
+                && self.created.is_empty()
+                && version.len == staged.end
+                && let Some(saved) = sparse::identical(dst, spool, staged.end)?
+            {
+                return Ok((saved, Install::Changes(Vec::new())));
+            }
+            if self.sparse_movie {
+                return sparse::backup(dst, spool, staged.end);
+            }
         }
         Ok((snapshot(dst, spool)?, Install::Whole(staged)))
     }

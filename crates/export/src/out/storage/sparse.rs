@@ -1,5 +1,6 @@
-//! One raw movie in a fresh journal. The first image is the staged movie,
-//! the second is the entire locked original, including logical zeroes.
+//! Compare a single movie against its fresh journal before writing.
+//! For a changed raw movie the first image is the staged movie and the
+//! second is the entire locked original, including logical zeroes.
 //! Both publication and rollback may skip equal blocks. The complete
 //! second image remains available if recovery fails.
 use std::fs::File;
@@ -7,10 +8,27 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 
-use super::{Install, OutputVersion, snapshot};
+use super::{Install, OutputVersion, scan_version, snapshot};
 
 const MAX_RUNS: usize = 4096;
 static ZERO: [u8; 64 * 1024] = [0; 64 * 1024];
+
+/// Positional reads leave the journal at its append point for a normal
+/// backup after a mismatch. Never infer equality from a hash or timestamp.
+pub(super) fn identical(dst: &mut File, spool: &File, staged: u64) -> io::Result<Option<OutputVersion>> {
+    let mut scratch = vec![0; ZERO.len()];
+    let mut offset = 0;
+    let version = scan_version(dst, |bytes| {
+        if bytes.len() as u64 > staged - offset {
+            return Ok(false);
+        }
+        scratch.resize(bytes.len(), 0);
+        spool.read_exact_at(&mut scratch, offset)?;
+        offset += bytes.len() as u64;
+        Ok(scratch == bytes)
+    })?;
+    Ok(version.filter(|saved| saved.len == staged))
+}
 
 struct Backup<'a> {
     spool: &'a File,
@@ -129,6 +147,60 @@ mod tests {
         new[3 * n] = 4;
         new[50 * n + 1] = 5;
         (old, new)
+    }
+
+    #[test]
+    fn equal_movie_reuses_the_synced_stage_but_a_last_byte_edit_needs_full_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mp4");
+        let old = vec![0x73; ZERO.len() * 3 + 17];
+        for changed in [false, true] {
+            fs::write(&path, &old).unwrap();
+            let mut new = old.clone();
+            if changed {
+                *new.last_mut().unwrap() ^= 1;
+            }
+            let mut files = Written::default();
+            let mut out = files.movie(path.to_str().unwrap(), false).unwrap();
+            out.write_all(&new).unwrap();
+            out.finish().unwrap();
+            files
+                .publish_using(
+                    None,
+                    |_| {},
+                    |dst, spool, plan| {
+                        let len = new.len() as u64;
+                        if changed {
+                            assert!(matches!(&plan, Install::Whole(_)));
+                            let mut recovery = vec![0; old.len()];
+                            spool.read_exact_at(&mut recovery, len)?;
+                            assert!(recovery == old);
+                        } else {
+                            assert!(matches!(&plan, Install::Changes(ranges) if ranges.is_empty()));
+                            assert_eq!(spool.metadata()?.len(), len);
+                        }
+                        publish(dst, spool, plan)
+                    },
+                )
+                .unwrap();
+            assert!(fs::read(&path).unwrap() == new);
+        }
+    }
+
+    #[test]
+    fn matching_staged_bytes_cannot_hide_an_edit_after_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late.webm");
+        fs::write(&path, b"old").unwrap();
+        let stamp = fs::metadata(&path).unwrap().modified().unwrap();
+        let mut files = Written::default();
+        let mut out = files.movie(path.to_str().unwrap(), false).unwrap();
+        out.write_all(b"new").unwrap();
+        out.finish().unwrap();
+        fs::write(&path, b"new").unwrap();
+        File::options().write(true).open(&path).unwrap().set_modified(stamp).unwrap();
+        assert!(files.publish(None).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"new");
     }
 
     #[test]
