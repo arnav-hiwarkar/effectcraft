@@ -704,12 +704,13 @@ impl VtEncoder {
     fn new_buffer(&self) -> Result<CFRetained<CVImageBuffer>, String> {
         if let Some(pool) = &self.pool {
             return acquire(
-                self.pending(),
+                self.returned..self.submitted,
                 || pooled_buffer(pool, self.limit.as_deref()),
-                || {
-                    // No callback lock or source reference is held across completion.
-                    // SAFETY: this is the live session. An invalid time drains all submitted frames.
-                    require(unsafe { self.session.session.complete_frames(invalid_time()) }, "to relieve IOSurface pool pressure")
+                || self.ready(),
+                |index| {
+                    let until = index.map(|i| self.timestamp(i)).transpose()?.unwrap_or_else(invalid_time);
+                    // SAFETY: this is the live session. No callback lock or source reference is held.
+                    require(unsafe { self.session.session.complete_frames(until) }, "to relieve IOSurface pool pressure")
                 },
             );
         }
@@ -730,6 +731,15 @@ impl VtEncoder {
         unsafe { created_buffer(status, raw) }
     }
 
+    fn ready(&self) -> u64 {
+        self.session.shared.out.lock().unwrap_or_else(PoisonError::into_inner).len() as u64
+    }
+
+    fn timestamp(&self, index: u64) -> Result<CMTime, String> {
+        let ticks = i64::try_from(index).ok().and_then(|i| i.checked_mul(i64::from(self.config.frame_duration))).ok_or("frame index out of range")?;
+        Ok(cm_time(ticks, self.config.timescale))
+    }
+
     /// Submit picture number `index` and return the compressed frames that came out meanwhile.
     pub fn encode(&mut self, index: u64, input: Input<'_>) -> Result<Vec<VtPacket>, String> {
         if index != self.submitted {
@@ -737,9 +747,8 @@ impl VtEncoder {
         }
         let buffer = self.new_buffer()?;
         fill(&buffer, self.config, Some(input))?;
-        let step = i64::from(self.config.frame_duration);
-        let time = |i: u64| i64::try_from(i).ok().and_then(|i| i.checked_mul(step)).ok_or("frame index out of range");
-        let (pts, duration) = (cm_time(time(index)?, self.config.timescale), cm_time(step, self.config.timescale));
+        let pts = self.timestamp(index)?;
+        let duration = cm_time(i64::from(self.config.frame_duration), self.config.timescale);
         // SAFETY: the session and buffer are valid (VideoToolbox retains the buffer as long as it
         // needs it); no frame properties, refcon or info-flags out-pointer.
         let status = unsafe { self.session.session.encode_frame(&buffer, pts, duration, None, std::ptr::null_mut(), std::ptr::null_mut()) };
@@ -752,13 +761,9 @@ impl VtEncoder {
         self.submitted += 1;
         // Count callbacks before deciding to block. A failure in the queue
         // will be reported by drain. Never hold this mutex across a VT call.
-        let ready = if self.limit.is_some() && self.queue.required(self.submitted).is_some() {
-            self.session.shared.out.lock().unwrap_or_else(PoisonError::into_inner).len() as u64
-        } else {
-            0
-        };
+        let ready = if self.limit.is_some() && self.queue.required(self.submitted).is_some() { self.ready() } else { 0 };
         if let Some(i) = self.queue.force_through(self.submitted, self.returned + ready) {
-            let until = cm_time(time(i)?, self.config.timescale);
+            let until = self.timestamp(i)?;
             // SAFETY: the session is valid.
             require(unsafe { self.session.session.complete_frames(until) }, "to finish earlier frames")?;
         }
@@ -828,10 +833,16 @@ mod tests {
             let free_id = id(&next);
             assert_ne!(id(&held), free_id);
             assert!(take().unwrap().is_none());
-            let recycled = acquire(1, take, || {
-                drop(next);
-                Ok(())
-            })
+            let mut next = Some(next);
+            let recycled = acquire(
+                0..1,
+                take,
+                || 0,
+                |_| {
+                    drop(next.take().unwrap());
+                    Ok(())
+                },
+            )
             .unwrap();
             assert_eq!(id(&recycled), free_id);
             fill(&recycled, config, Some(Input::Planar(Picture::from(config).grey()))).unwrap();
