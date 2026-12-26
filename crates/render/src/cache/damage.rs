@@ -70,14 +70,71 @@ fn even(r: PxRect, w: u32, h: u32) -> PxRect {
     PxRect { x0: r.x0 & !1, y0: r.y0 & !1, x1: r.x1.next_multiple_of(2).min(w), y1: r.y1.next_multiple_of(2).min(h) }
 }
 
+/// Diagnostic only. Keep the grid local to one comparison, in the outer canvas's coordinates.
+#[derive(Default)]
+struct TileArea {
+    seen: Vec<bool>,
+    visits: u64,
+    pixels: u64,
+    limited: bool,
+}
+
+impl TileArea {
+    fn add(&mut self, r: PxRect, w: u32, h: u32) {
+        const SIDE: u32 = 64;
+        const MAX_CELLS: u64 = 65_536;
+        if self.limited {
+            return;
+        }
+        let cols = w.div_ceil(SIDE);
+        let cells = u64::from(cols) * u64::from(h.div_ceil(SIDE));
+        if r.x1 > w || r.y1 > h || cells > MAX_CELLS {
+            self.limited = true;
+            return;
+        }
+        let xs = r.x0 / SIDE..r.x1.div_ceil(SIDE);
+        let ys = r.y0 / SIDE..r.y1.div_ceil(SIDE);
+        self.visits += xs.len() as u64 * ys.len() as u64;
+        if self.visits > 4 * MAX_CELLS {
+            self.limited = true;
+            return;
+        }
+        if self.seen.is_empty() {
+            if self.seen.try_reserve_exact(cells as usize).is_err() {
+                self.limited = true;
+                return;
+            }
+            self.seen.resize(cells as usize, false);
+        }
+        for y in ys {
+            for x in xs.clone() {
+                let seen = &mut self.seen[(y * cols + x) as usize];
+                if !*seen {
+                    *seen = true;
+                    self.pixels += u64::from((w - x * SIDE).min(SIDE)) * u64::from((h - y * SIDE).min(SIDE));
+                }
+            }
+        }
+    }
+}
+
 impl<'a> Renderer<'a> {
     /// What of `comp`'s frame at `t` differs from its frame at `before`, in canvas pixels grown
     /// to even ones. Only for the CPU compositor.
     pub fn damage(&self, comp: effectcraft_project::ItemId, before: Tick, t: Tick, rects: &DrawnRects) -> Damage {
-        self.find_damage(comp, before, t, rects).unwrap_or(Damage::Whole)
+        self.find_damage(comp, before, t, rects, None).unwrap_or(Damage::Whole)
     }
 
-    fn find_damage(&self, comp: effectcraft_project::ItemId, before: Tick, t: Tick, rects: &DrawnRects) -> Option<Damage> {
+    /// As [`Self::damage`], also counting pixels in the union of the 64×64 tiles touched by
+    /// the contributing rectangles. This measures coverage, not pixel differences. No count
+    /// for a partial walk (including the area cutoff) or a grid past the diagnostic limits.
+    pub fn damage_with_tile_area(&self, comp: effectcraft_project::ItemId, before: Tick, t: Tick, rects: &DrawnRects) -> (Damage, Option<u64>) {
+        let mut tiles = TileArea::default();
+        let damage = self.find_damage(comp, before, t, rects, Some(&mut tiles)).unwrap_or(Damage::Whole);
+        (damage, (damage != Damage::Whole && !tiles.limited).then_some(tiles.pixels))
+    }
+
+    fn find_damage(&self, comp: effectcraft_project::ItemId, before: Tick, t: Tick, rects: &DrawnRects, mut tiles: Option<&mut TileArea>) -> Option<Damage> {
         // (the frame before may lack a picture that can be read by now)
         if self.partial.is_some_and(|p| p.load(std::sync::atomic::Ordering::Relaxed)) {
             return None;
@@ -99,6 +156,9 @@ impl<'a> Renderer<'a> {
         let mut all: Option<PxRect> = None;
         let mut add = |r: PxRect| -> Option<()> {
             if area(r) > 0 {
+                if let Some(grid) = tiles.as_deref_mut() {
+                    grid.add(r, w, h);
+                }
                 all = Some(all.map_or(r, |a| crate::layers::join_rect(a, r)));
             }
             // Copying the rest costs about as much as drawing it.
@@ -147,7 +207,7 @@ impl<'a> Renderer<'a> {
         if a.item != b.item || a.at != b.at || then.opacity(layer) != now.opacity(layer) {
             return None;
         }
-        let r = match b.sub.find_damage(b.item, a.time, b.time, rects)? {
+        let r = match b.sub.find_damage(b.item, a.time, b.time, rects, None)? {
             Damage::Nothing => PxRect { x0: 0, y0: 0, x1: 0, y1: 0 },
             Damage::Rect(r) => r,
             Damage::Whole => return None,

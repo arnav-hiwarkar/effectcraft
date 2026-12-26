@@ -344,6 +344,21 @@ impl Looks {
     }
 }
 
+/// Only complete damage walks with a changed rectangle contribute to the area totals.
+/// The job number is local to this process. Comparisons may finish out of order.
+fn log_tile_area(job: u64, first: u64, w: u32, h: u32, damage: Damage, tiles: Option<u64>) {
+    match (damage, tiles) {
+        (Damage::Rect(rect), Some(tile_px)) => {
+            let box_px = u64::from(rect.x1 - rect.x0) * u64::from(rect.y1 - rect.y0);
+            let frame_px = u64::from(w) * u64::from(h);
+            log::debug!(target: "effectcraft_export", "tiles64 job={job} frame={first} complete tile_px={tile_px} box_px={box_px} frame_px={frame_px}");
+        }
+        (Damage::Nothing, _) => log::debug!(target: "effectcraft_export", "tiles64 job={job} frame={first} unchanged"),
+        (Damage::Whole, _) => log::debug!(target: "effectcraft_export", "tiles64 job={job} frame={first} incomplete whole"),
+        _ => log::debug!(target: "effectcraft_export", "tiles64 job={job} frame={first} incomplete limit"),
+    }
+}
+
 struct Last<T> {
     frame: u64,
     /// [`Cx::held_key`]
@@ -970,6 +985,13 @@ impl<'a> Cx<'a> {
             FrameSample::Progressive(t) => Some(t),
             FrameSample::Fields { .. } => None,
         };
+        let count_tiles = renderer.is_some()
+            && log::log_enabled!(target: "effectcraft_export", log::Level::Debug)
+            && channels == Channels::Rgb
+            && w.is_multiple_of(2)
+            && h.is_multiple_of(2)
+            && self.job.output.output_bits() == 8
+            && std::env::var_os("EFFECTCRAFT_TILE_CENSUS").is_some_and(|v| v == "1");
         let damage = |i: usize| -> Damage {
             let (Some((key, run)), Some(r)) = (runs.get(i), renderer) else { return Damage::Whole };
             let Some(first) = run.first() else { return Damage::Nothing };
@@ -984,7 +1006,12 @@ impl<'a> Cx<'a> {
                 return Damage::Whole;
             }
             let (Some(then), Some(now)) = (time(first - 1), time(*first)) else { return Damage::Whole };
-            r.damage(self.job.comp, then, now, &held.rects)
+            if !count_tiles {
+                return r.damage(self.job.comp, then, now, &held.rects);
+            }
+            let (damage, tiles) = r.damage_with_tile_area(self.job.comp, then, now, &held.rects);
+            log_tile_area(self.number, *first, w, h, damage, tiles);
+            damage
         };
         let new: Vec<Damage> = if renderer.is_some() {
             self.render_frames((0..runs.len() as u64).collect(), |i, _| damage(i as usize), |_, d| d)
