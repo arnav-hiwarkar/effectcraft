@@ -173,12 +173,18 @@ pub(super) fn open<'a>(
     if accepted.as_slice() != hello.as_slice() {
         return Err(declined(bad("SVT open receipt mismatch")));
     }
-    let header = peer.payload(4096, by).map_err(declined)?;
-    let config = r.av1_configuration(&header).map_err(HardwareRefusal::Declined)?;
+    // Older sidecars returned the provisional sequence OBU alone. It can
+    // differ from in-band headers. Decline before accepting real pictures.
+    let probe = peer.payload(4096, by).map_err(declined)?;
+    let sample = probe.strip_prefix(&[0x12, 0]).unwrap_or(&probe);
+    if !av1_sample_is_key(sample).map_err(HardwareRefusal::Declined)? {
+        return Err(declined(bad("expected an SVT probe key frame")));
+    }
+    let config = r.av1_configuration(sample).map_err(HardwareRefusal::Declined)?;
     let description = format!(
-        "SVT-AV1 4.0.0 shared input (experimental, sha256 {}), P{}, parallelism {level}, {} kbps CBR requested{earlier}",
-        hex(&install.expected_sha256),
+        "SVT-AV1 4.0.0 shared input (experimental, one probe frame), svt-shm-p{}@sha256:{}, parallelism {level}, {} kbps CBR requested{earlier}",
         preset as u32,
+        hex(&install.expected_sha256),
         request.target_kbps,
     );
     Ok(Box::new(Job { peer, ring, config, description, den: i64::from(request.fps_den), ready: Vec::new(), ended: false }))
