@@ -47,14 +47,22 @@ no separate vendor property readback or proof of physical execution.
 The helper advertises candidate formats separately. Only a successful live
 probe establishes support for a particular request. All formats require
 progressive limited Rec. 709, even dimensions from 128×128 through 4096×2160
-and a positive bitrate. Supply tightly packed Y, U and V planes in order,
-with sample dimensions and byte strides. The helper interleaves U and V.
+and a positive bitrate. For `encode.frame`, supply tightly packed Y, U and V
+planes in order, with sample dimensions and byte strides. The helper
+interleaves U and V.
 
-| Codec and profile | Exchange | Encoder input |
+| Codec and profile | Planar exchange | Encoder input and optional surface |
 | --- | --- | --- |
 | H.264 High | 8-bit planar | NV12 |
 | HEVC Main | 8-bit planar | NV12 |
-| HEVC Main 10 | Explicit depth 10, low-aligned little-endian u16 | P010 LE, shifted left six bits |
+| HEVC Main 10 | Explicit depth 10, low-aligned little-endian u16 | P010 LE, high ten bits |
+
+On Linux and Windows, the matching hello entry lists `surface_formats`.
+Use `encode.surface` with the same job, frame and slot and replace `planes`
+with `"layout":"nv12"` or `"layout":"p010le"` as advertised. The whole input
+slot must contain tight Y followed by interleaved U,V at the same byte
+stride as Y. P010 LE requires six zero low bits in every word. Surface and
+planar frames may alternate without reopening or changing packet timing.
 
 The encoder must accept the specified format with automatic conversions
 disabled. QSV and VAAPI upload it to the selected device. NVENC and AMF
@@ -78,7 +86,8 @@ layer and one temporal level with no reordering. The host validates the full
 configuration before input. An open refusal permits host fallback. Failures
 after submission abort the export. The helper never selects software.
 
-One reusable picture and planar chroma buffer, at most 17 queued packet
+One reusable picture and, from the first planar frame, one reusable chroma
+buffer, at most 17 queued packet
 credits of 4 MiB each, plus bounded parsing and sample buffers. The host reserves the exchange separately.
 Driver and external program allocations remain outside this bound. Each request
 has a shared pipe wait budget, 15 seconds for open and 20 for frames or drain.

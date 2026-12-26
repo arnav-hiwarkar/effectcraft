@@ -16,7 +16,7 @@ use self::windows::FileExt;
 use std::time::{Duration, Instant};
 
 use craft_hwencode::{Codec, Colour, Profile, Range};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use encoder::{Encoder, Install};
@@ -67,6 +67,53 @@ struct Plane {
     stride: u32,
     size: [u32; 2],
     len: u64,
+}
+
+#[derive(Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Surface {
+    Nv12,
+    P010le,
+    Unsupported,
+}
+
+// Accept only strings, never a numeric variant index or externally tagged object.
+// Unknown names go through the ordinary per-frame error path.
+impl<'de> Deserialize<'de> for Surface {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct Layout;
+        impl serde::de::Visitor<'_> for Layout {
+            type Value = Surface;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a surface layout string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, name: &str) -> std::result::Result<Surface, E> {
+                Ok(match name {
+                    "nv12" => Surface::Nv12,
+                    "p010le" => Surface::P010le,
+                    _ => Surface::Unsupported,
+                })
+            }
+        }
+        d.deserialize_str(Layout)
+    }
+}
+
+impl Surface {
+    fn for_depth(depth: u8) -> Self {
+        match depth {
+            8 => Self::Nv12,
+            10 => Self::P010le,
+            _ => Self::Unsupported,
+        }
+    }
+}
+
+enum Input<'a> {
+    Planar(&'a [Plane; 3]),
+    Surface(Surface),
 }
 
 #[derive(Deserialize)]
@@ -121,7 +168,7 @@ impl Open {
         let mut end = 0;
         for slot in &self.slots {
             if slot.input.len != self.picture_len() {
-                return Err(invalid("expected tightly packed planar 4:2:0"));
+                return Err(invalid("expected tightly packed 4:2:0"));
             }
             end = slot.input.end(end, len)?;
             end = slot.out.end(end, len)?;
@@ -157,6 +204,8 @@ enum Request {
     Open(Open),
     #[serde(rename = "encode.frame")]
     Frame { job: u64, frame: u64, slot: usize, planes: [Plane; 3] },
+    #[serde(rename = "encode.surface")]
+    Surface { job: u64, frame: u64, slot: usize, layout: Surface },
     #[serde(rename = "encode.flush")]
     Flush { job: u64, out: Region },
     #[serde(rename = "cancel")]
@@ -228,14 +277,12 @@ impl Job {
         Ok(Self { plan, end, encoder, headers, picture, sent: 0, received: PROBE_PACKETS, last_key: 0, bytes: 0 })
     }
 
-    fn frame(&mut self, file: &File, frame: u64, slot: usize, planes: &[Plane; 3]) -> Result<Vec<Value>> {
+    fn frame(&mut self, file: &File, frame: u64, slot: usize, input: Input<'_>) -> Result<Vec<Value>> {
         if frame != self.sent || frame >= i64::MAX as u64 / u64::from(self.plan.rate[1]) {
             return Err(invalid("invalid input frame number"));
         }
-        let slot = self.plan.slot(slot, planes)?;
-        let out = slot.out;
         let by = Instant::now() + Duration::from_secs(20);
-        self.picture.read(file, slot.input.offset)?;
+        let out = self.picture.read(file, &self.plan, slot, input)?;
         self.picture.bytes = self.encoder.write(std::mem::take(&mut self.picture.bytes), by)?;
         self.sent += 1;
         // A write acknowledgement frees the host slot. Do not wait for a
@@ -307,6 +354,7 @@ fn say(reply: Value) -> Result<()> {
 fn hello(api: &str) -> Result<()> {
     let encode = FORMATS.map(|(codec, profile, depth)| json!({
         "codec":codec, "profiles":[profile], "bit_depths":[depth],
+        "surface_formats":[Surface::for_depth(depth)],
         "min_size":[128,128], "max_size":[4096,2160], "rate_control":["bitrate"]
     }));
     say(json!({
@@ -376,10 +424,16 @@ pub fn run() -> Result<()> {
             }
             Request::Close { job } if job == id && ended => break,
             Request::Shutdown => break,
-            Request::Frame { job, .. } | Request::Flush { job, .. } if job == id && id != 0 && !ended => {
+            Request::Frame { job, .. } | Request::Surface { job, .. } | Request::Flush { job, .. }
+                if job == id && id != 0 && !ended => {
                 let Some(j) = active.as_mut() else { continue };
                 let (frame, result) = match req {
-                    Request::Frame { frame, slot, planes, .. } => (Some(frame), j.frame(&file, frame, slot, &planes)),
+                    Request::Frame { frame, slot, planes, .. } => {
+                        (Some(frame), j.frame(&file, frame, slot, Input::Planar(&planes)))
+                    }
+                    Request::Surface { frame, slot, layout, .. } => {
+                        (Some(frame), j.frame(&file, frame, slot, Input::Surface(layout)))
+                    }
                     Request::Flush { out, .. } => (None, j.flush(&file, out)),
                     _ => return Err(invalid("unexpected video operation")),
                 };
