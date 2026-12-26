@@ -311,7 +311,6 @@ fn eligible(job: &Job<'_>, comp: &Comp) -> bool {
         && settings.effects == EffectsMode::Current
         && settings.resolution == 1.0
         && settings.effective_scale(comp) == 1.0
-        && color.bit_depth == BitDepth::Bpc8
         && color.working_space.is_none()
         && color.output_space.is_none()
         && !color.blend_linear
@@ -329,12 +328,64 @@ fn eligible(job: &Job<'_>, comp: &Comp) -> bool {
 }
 
 fn native_plan<'a>(job: &'a Job<'_>, comp: &Comp) -> Option<ExportPlan<'a>> {
-    if !eligible(job, comp) {
+    if job.project.settings.bit_depth != BitDepth::Bpc8 || !eligible(job, comp) {
         return None;
     }
     let plan = ExportPlan::compile(job).ok()?;
     let size = (comp.width, comp.height);
     (plan.requested_size() == size && plan.coded_size() == size && plan.render_depth() == BitDepth::Bpc8).then_some(plan)
+}
+
+/// One opaque, uniform source in top-to-bottom order, after project quantization.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Card {
+    pub rect: PxRect,
+    pub pixel: [f32; 4],
+}
+
+/// Unlike the byte-only affine certificate, a uniform source needs no precision
+/// reduction. Use the resolved render depth, and reject even pointwise effects
+/// since this path substitutes the actual solid colour for the rendered source.
+pub(crate) fn cards(job: &Job<'_>, previous: Option<u64>, frames: &[u64]) -> Option<Vec<Vec<Card>>> {
+    let comp = job.project.comp(job.comp)?;
+    if !eligible(job, comp) || frames.is_empty() || frames.len() > MAX_FRAMES as usize || !job.output.format.is_movie() {
+        return None;
+    }
+    let plan = ExportPlan::compile(job).ok()?;
+    let size = (comp.width, comp.height);
+    if plan.requested_size() != size || plan.coded_size() != size || !comp.width.is_multiple_of(2) || !comp.height.is_multiple_of(2) {
+        return None;
+    }
+    let canvas = PxRect { x0: 0, y0: 0, x1: comp.width, y1: comp.height };
+    let pipe = Pipe { levels: plan.render_depth().levels(), ..Pipe::of(&job.project.settings) };
+    let mut sources = Vec::with_capacity(comp.layers.len());
+    // Share the renderer eligibility walk. The digest plays no role in reuse.
+    let mut hash = Hash128::default();
+    for (i, layer) in comp.layers.iter().enumerate() {
+        if comp.layers.iter().take(i).any(|l| l.id == layer.id) || !layer.effects()?.children.is_empty() {
+            return None;
+        }
+        let source = Source::read(job, layer, &mut hash)?;
+        let [r, g, b] = source.color;
+        sources.push((source, pipe.quantize_px([r, g, b, 1.0])));
+    }
+    let mut poses = Vec::with_capacity(frames.len() + 1);
+    for index in previous.into_iter().chain(frames.iter().copied()) {
+        let FrameSample::Progressive(t) = plan.sample(index)? else { return None };
+        if cancelled(job.options.stop) || t < Tick::ZERO || t >= comp.duration {
+            return None;
+        }
+        let ctx = EvalCtx::new(job.project, job.comp, comp, t);
+        let mut pose = Vec::with_capacity(sources.len());
+        for (source, pixel) in &sources {
+            if source.layer.is_active_at(t) {
+                let (rect, _) = source.sample(&ctx, canvas, &mut hash)?;
+                pose.push(Card { rect, pixel: *pixel });
+            }
+        }
+        poses.push(pose);
+    }
+    Some(poses)
 }
 
 /// A slot names one complete picture, never a coded sample. When supplied, the
@@ -486,6 +537,7 @@ fn independent(layer: &Layer) -> bool {
 struct Source<'a> {
     layer: &'a Layer,
     size: (u32, u32),
+    color: [f32; 3],
     amount: Option<&'a Property>,
 }
 
@@ -512,7 +564,7 @@ impl<'a> Source<'a> {
             hash.write(&c.to_bits().to_le_bytes());
         }
         let amount = pointwise_stack(layer, hash)?;
-        Some(Self { layer, size: (solid.width, solid.height), amount })
+        Some(Self { layer, size: (solid.width, solid.height), color: solid.color, amount })
     }
 
     fn sample(&self, ctx: &EvalCtx<'_>, canvas: PxRect, hash: &mut Hash128) -> Option<(PxRect, f64)> {
