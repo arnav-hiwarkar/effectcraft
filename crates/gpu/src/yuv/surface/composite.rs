@@ -645,6 +645,60 @@ mod tests {
     }
 
     #[test]
+    fn movie_tail_uses_the_padded_blur_before_rotating_a_moving_layer() {
+        let Some(gpu) = gpu() else { return };
+        let g = gpu.context();
+        let pipe = g.yuv_pipe().unwrap();
+        let t = Tick::from_seconds_f64(0.25);
+        for (id, parameter, scale, matte) in [
+            ("ec.blur.gaussian", "blurriness", 130.0, false),
+            ("ec.blur.fastbox", "radius", -105.0, true),
+            ("ec.blur.gaussian", "blurriness", 25.0, true),
+        ] {
+            let mut s = Scene::new(BitDepth::Bpc32);
+            s.comp.enable_motion_blur = true;
+            s.comp.motion_blur_samples = 8;
+            s.comp.motion_blur_adaptive_limit = 16;
+            *s.p.comp_mut(s.cid).unwrap() = s.comp.clone();
+            let size = (s.comp.width, s.comp.height);
+            let mut top = s.footage(23, 17);
+            if matte {
+                let mut mask = s.solid([0.3, 0.7, 0.8], 53, 35);
+                mask.switches.video = false;
+                top.track_matte = Some(TrackMatte { layer: s.push(mask), kind: MatteKind::Luma });
+            }
+            s.effect(&mut top, id, &[(parameter, Value::Scalar(4.75)), ("repeatEdge", Value::Bool(false))]);
+            top.switches.motion_blur = true;
+            top.props.prop_mut("transform/position").unwrap().keys = vec![
+                Keyframe::new(Tick::ZERO, v3(17.25, 12.75)),
+                Keyframe::new(Tick::from_seconds_f64(0.5), v3(78.0, 51.0)),
+            ];
+            set(&mut top, "transform/rotation", Value::Scalar(31.0));
+            set(&mut top, "transform/scale", v3(scale, scale.abs()));
+            s.push(top);
+            let source = Counted::default();
+            let mut r = Renderer::new(&s.p, &source, RenderOpts { backend: Backend::Gpu, ..opts() });
+            r.accel = Some(gpu);
+            let pack = |fuse: bool| {
+                let pending = crate::yuv::start(&mut Enc::new(g), pipe, size, [0.2; 3], Conversion::Main10, |e| {
+                    if !fuse {
+                        return walk::render(e, &r, s.cid, t).map(MovieInput::from);
+                    }
+                    let input = render(e, pipe, &r, s.cid, t, size, Output::Planar)?;
+                    assert_eq!(input.composite.is_some(), scale.abs() >= 50.0, "{id} at {scale}%");
+                    Some(input)
+                })
+                .unwrap();
+                (pending.finish().unwrap(), source.0.swap(0, Ordering::Relaxed))
+            };
+            let (expected, reads) = pack(false);
+            let (actual, fused_reads) = pack(true);
+            assert_eq!(actual, expected, "{id} at {scale}%");
+            assert_eq!(fused_reads, reads, "repeated input for {id} at {scale}%");
+        }
+    }
+
+    #[test]
     fn shutter_bins_keep_every_filtered_edge_and_skip_empty_diagonal_regions() {
         let poses: [[u32; 4]; MAX_SHIFTS] = std::array::from_fn(|i| {
             let x = 7 + 32 * i as u32;
