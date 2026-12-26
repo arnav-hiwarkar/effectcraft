@@ -1,10 +1,3 @@
-// A single source, translated at each shutter sample. Each record is one
-// uniform slot. The order and weight match ops::accumulate_warps.
-struct Shift {
-    origin: vec2<f32>,
-    axes: vec2<u32>,
-}
-
 struct ShutterInput {
     opacity: f32,
     levels: f32,
@@ -27,14 +20,14 @@ fn shutter_pixel(pos: vec2<u32>) -> vec4<f32> {
     }
     if (shutter.count == 1u) {
         let shift = shutter.shifts[0];
-        return layer_pixel(pos, shift.origin, shift.axes);
+        return shutter_sample(pos, shift);
     }
     // Include hidden RGB in every sample. Opacity, matte and coverage
     // belong to the accumulated picture, never to individual samples.
     var sum = vec4<f32>(0.0);
     for (var i = 0u; i < shutter.count; i++) {
         let shift = shutter.shifts[i];
-        sum = sum + layer_pixel(pos, shift.origin, shift.axes) * shutter.weight;
+        sum = sum + shutter_sample(pos, shift) * shutter.weight;
     }
     return sum;
 }

@@ -28,6 +28,10 @@ fn layer_pixel(pos: vec2<u32>, origin: vec2<f32>, axes: vec2<u32>) -> vec4<f32> 
     // Preserve warp_at's pixel-centre arithmetic, including rounding near
     // the far edge, and sample_bilinear's transparent exterior taps.
     let center = vec2<f32>(pos) + vec2<f32>(0.5) - origin;
+    return layer_bilinear(center, dims, axes);
+}
+
+fn layer_bilinear(center: vec2<f32>, dims: vec2<i32>, axes: vec2<u32>) -> vec4<f32> {
     let coord = center - vec2<f32>(0.5);
     let base = vec2<i32>(floor(coord));
     let f = coord - floor(coord);

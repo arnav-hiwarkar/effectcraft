@@ -1,9 +1,10 @@
-//! Consume a final translated Normal layer in the movie packer. This
+//! Consume a final affine Normal layer in the movie packer. This
 //! removes the intermediate RGBA32F write and read, even with a complex
 //! backdrop. Keep the ordinary walk available on every admission failure.
 
 use effectcraft_color::BlendMode;
 use effectcraft_effects::Buf;
+use effectcraft_geom::Mat3;
 use effectcraft_project::{ItemId, Layer, LayerSource, MatteKind, Quality};
 use effectcraft_raster::yuv::Codes420;
 use effectcraft_raster::{Image, Sampling};
@@ -21,6 +22,31 @@ pub(in crate::yuv) enum Output {
     Bytes(MoviePack),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Variant {
+    Single,
+    Translated,
+    Affine,
+}
+
+impl Variant {
+    fn shader(self) -> &'static str {
+        match self {
+            Self::Single => include_str!("../../shaders/movie_layer.wgsl"),
+            Self::Translated => concat!(include_str!("../../shaders/movie_translate.wgsl"), include_str!("../../shaders/movie_shutter.wgsl")),
+            Self::Affine => concat!(include_str!("../../shaders/movie_affine.wgsl"), include_str!("../../shaders/movie_shutter.wgsl")),
+        }
+    }
+
+    fn words(self) -> usize {
+        match self {
+            Self::Single => 8,
+            Self::Translated => 12 + 4 * MAX_SHIFTS,
+            Self::Affine => 12 + 12 * MAX_SHIFTS,
+        }
+    }
+}
+
 pub(in crate::yuv) struct CompositePipe {
     semiplanar: bool,
     layout: wgpu::BindGroupLayout,
@@ -28,18 +54,19 @@ pub(in crate::yuv) struct CompositePipe {
 }
 
 impl YuvPipe {
-    fn composite_pipe(&self, device: &wgpu::Device, output: Output, extended: bool) -> Option<&CompositePipe> {
+    fn composite_pipe(&self, device: &wgpu::Device, output: Output, variant: Variant) -> Option<&CompositePipe> {
         let (index, entry, shader) = match output {
             Output::Planar => (0, "composite420", include_str!("../../shaders/yuv_composite.wgsl")),
             Output::Surface => (1, "composite420", include_str!("../../shaders/yuv_composite.wgsl")),
             Output::Bytes(_) => (2, "movie8", include_str!("../../shaders/movie8.wgsl")),
         };
         let semiplanar = matches!(output, Output::Surface);
-        // Compile the shutter loop independently of the single-sample path.
-        self.composite[index + 3 * usize::from(extended)]
+        // A driver declining the affine loop must leave translations usable.
+        let extended = variant != Variant::Single;
+        self.composite[index + 3 * variant as usize]
             .get_or_init(|| {
                 init_resource(device, "surface composite", || {
-                    let layer = if extended { include_str!("../../shaders/movie_shutter.wgsl") } else { include_str!("../../shaders/movie_layer.wgsl") };
+                    let layer = variant.shader();
                     let source = [include_str!("../../shaders/yuv.wgsl"), include_str!("../../shaders/movie_sample.wgsl"), layer, shader].join("\n");
                     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some("surface composite"),
@@ -120,8 +147,8 @@ pub(in crate::yuv) fn render(e: &mut Enc, pipe: &YuvPipe, r: &Renderer, comp: It
     let levels = r.pipe().levels;
     let repeat = matches!(output, Output::Bytes(MoviePack::Vp9Alpha(_)));
     let composite = draw.plan(size, levels, clear, repeat).and_then(|plan| {
-        let pipeline = pipe.composite_pipe(&e.g.device, output, draw.extended())?;
-        Some(pipeline.bind(e, &draw, plan))
+        let pipeline = pipe.composite_pipe(&e.g.device, output, plan.variant)?;
+        Some(pipeline.bind(e, &draw, &plan))
     });
     if composite.is_none() {
         // A declined plan must not request either picture twice.
@@ -189,7 +216,7 @@ fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, size: (u32, 
     Some(Draw { at, src, opacity, bounded, matte, preserve: layer.preserve_transparency })
 }
 
-fn origin(m: &effectcraft_geom::Mat3, sampling: Sampling, src: &GpuImage, size: (u32, u32)) -> Option<[f32; 2]> {
+fn origin(m: &Mat3, sampling: Sampling, src: &GpuImage, size: (u32, u32)) -> Option<[f32; 2]> {
     let [[a, b, x], [c, d, y], last] = m.0;
     if matches!(sampling, Sampling::Bicubic)
         || [a, b, c, d] != [1.0, 0.0, 0.0, 1.0]
@@ -213,13 +240,48 @@ fn origin(m: &effectcraft_geom::Mat3, sampling: Sampling, src: &GpuImage, size: 
 const MAX_SHIFTS: usize = 32;
 
 struct Plan {
-    words: [u32; 12 + 4 * MAX_SHIFTS],
+    variant: Variant,
+    words: [u32; 12 + 12 * MAX_SHIFTS],
     loads: u64,
 }
 
 impl Draw {
-    fn extended(&self) -> bool {
-        self.at.matrices.len() != 1 || self.matte.is_some() || self.preserve
+    fn variant(&self) -> Variant {
+        if self.at.matrices.iter().any(|m| {
+            let [[a, b, _], [c, d, _], _] = m.0;
+            [a, b, c, d] != [1.0, 0.0, 0.0, 1.0]
+        }) {
+            Variant::Affine
+        } else if self.at.matrices.len() != 1 || self.matte.is_some() || self.preserve {
+            Variant::Translated
+        } else {
+            Variant::Single
+        }
+    }
+
+    /// Copy the same inverse rows that warp_at would read. A single
+    /// prefiltered sample would require a different source texture.
+    fn affine(&self, m: &Mat3, size: (u32, u32)) -> Option<[u32; 12]> {
+        if !matches!(self.at.sampling, Sampling::Bilinear)
+            || m.0[2] != [0.0, 0.0, 1.0]
+            || !m.0.iter().flatten().all(|v| v.is_finite())
+            || size.0.max(size.1) > 1 << 23
+        {
+            return None;
+        }
+        let opts = ops::WarpOptions { sampling: self.at.sampling, mode: BlendMode::Normal, opacity: 1.0, seed: 0 };
+        let plan = ops::warp_plan(size, (self.src.width, self.src.height), m, opts, None, None)?;
+        let f = plan.params.f;
+        // Even the largest admitted half-integer centre must give a finite
+        // dot product. Preserve the original expression order in WGSL.
+        if plan.depth != 0 || f[2] != [0.0, 0.0, 1.0, 0.0] || !f[..2].iter().flatten().all(|v| v.abs() <= f32::MAX / 33_554_432.0) {
+            return None;
+        }
+        let mut record = [0; 12];
+        record[..4].copy_from_slice(&f[0].map(f32::to_bits));
+        record[4..8].copy_from_slice(&f[1].map(f32::to_bits));
+        record[8..].copy_from_slice(&f[4].map(|v| v as u32));
+        Some(record)
     }
 
     fn place(&self, e: &mut Enc, canvas: &GpuImage, levels: Option<f32>) -> GpuImage {
@@ -261,7 +323,8 @@ impl Draw {
                 }
             }
         };
-        let mut words = [0; 12 + 4 * MAX_SHIFTS];
+        let variant = self.variant();
+        let mut words = [0; 12 + 12 * MAX_SHIFTS];
         let q = levels.unwrap_or(0.0).to_bits();
         let inv = levels.map_or(0.0, |l| 1.0 / l).to_bits();
         let full = matches!(self.at.sampling, Sampling::Bilinear) && !self.bounded;
@@ -269,37 +332,55 @@ impl Draw {
         for (i, m) in self.at.matrices.iter().enumerate() {
             // Reject the entire sequence on a miss. Never renormalize
             // a subset of the shutter or switch sources between samples.
-            let [x, y] = origin(m, self.at.sampling, &self.src, size)?;
-            let dx = u32::from(full || x.fract() != 0.0);
-            let dy = u32::from(full || y.fract() != 0.0);
-            let span = |start: f32, len: u32, bound: u32, extra: u32| {
-                let first = start.ceil() as i64;
-                let lo = (first - i64::from(extra)).clamp(0, i64::from(bound)) as u32;
-                let hi = (first + i64::from(len)).clamp(0, i64::from(bound)) as u32;
-                let repeated = repeat && !bound.is_multiple_of(2) && lo < hi && hi == bound;
-                (lo, hi, u64::from(hi - lo) + u64::from(repeated))
+            let ([left, top, right, bottom], taps) = if variant == Variant::Affine {
+                let record = self.affine(m, size)?;
+                let base = 12 + 12 * i;
+                words[base..base + 12].copy_from_slice(&record);
+                ([record[8], record[9], record[10], record[11]], 4)
+            } else {
+                let [x, y] = origin(m, self.at.sampling, &self.src, size)?;
+                let dx = u32::from(full || x.fract() != 0.0);
+                let dy = u32::from(full || y.fract() != 0.0);
+                if variant == Variant::Single {
+                    words[..8].copy_from_slice(&[x.to_bits(), y.to_bits(), self.opacity.min(1.0).to_bits(), q, inv, u32::from(clear), dx, dy]);
+                } else {
+                    let base = 12 + 4 * i;
+                    words[base..base + 4].copy_from_slice(&[x.to_bits(), y.to_bits(), dx, dy]);
+                }
+                let span = |start: f32, len: u32, bound: u32, extra: u32| {
+                    let first = start.ceil() as i64;
+                    let lo = (first - i64::from(extra)).clamp(0, i64::from(bound)) as u32;
+                    let hi = (first + i64::from(len)).clamp(0, i64::from(bound)) as u32;
+                    (lo, hi)
+                };
+                let (left, right) = span(x, self.src.width, size.0, dx);
+                let (top, bottom) = span(y, self.src.height, size.1, dy);
+                ([left, top, right, bottom], (1 + dx) * (1 + dy))
             };
-            let (left, right, w) = span(x, self.src.width, size.0, dx);
-            let (top, bottom, h) = span(y, self.src.height, size.1, dy);
-            bounds = [bounds[0].min(left), bounds[1].min(top), bounds[2].max(right), bounds[3].max(bottom)];
-            loads += u64::from((1 + dx) * (1 + dy)) * w * h;
-            if !self.extended() {
-                words[..8].copy_from_slice(&[x.to_bits(), y.to_bits(), self.opacity.min(1.0).to_bits(), q, inv, u32::from(clear), dx, dy]);
-                return Some(Plan { words, loads });
+            if left >= right || top >= bottom || right > size.0 || bottom > size.1 {
+                return None;
             }
-            let base = 12 + 4 * i;
-            words[base..base + 4].copy_from_slice(&[x.to_bits(), y.to_bits(), dx, dy]);
+            bounds = [bounds[0].min(left), bounds[1].min(top), bounds[2].max(right), bounds[3].max(bottom)];
+            // Count logical taps over each clipped rectangle, including
+            // transparent exterior taps and the VP9 repeated edge.
+            let width = u64::from(right - left) + u64::from(repeat && !size.0.is_multiple_of(2) && right == size.0);
+            let height = u64::from(bottom - top) + u64::from(repeat && !size.1.is_multiple_of(2) && bottom == size.1);
+            loads += u64::from(taps) * width * height;
         }
-        words[..4].copy_from_slice(&[self.opacity.to_bits(), q, inv, (1.0 / n as f32).to_bits()]);
+        if variant == Variant::Single {
+            return Some(Plan { variant, words, loads });
+        }
+        let opacity = if n == 1 && self.matte.is_none() && !self.preserve { self.opacity.min(1.0) } else { self.opacity };
+        words[..4].copy_from_slice(&[opacity.to_bits(), q, inv, (1.0 / n as f32).to_bits()]);
         words[4..8].copy_from_slice(&[u32::from(clear), n as u32, u32::from(self.preserve), matte]);
         words[8..12].copy_from_slice(&bounds);
-        Some(Plan { words, loads })
+        Some(Plan { variant, words, loads })
     }
 }
 
 impl CompositePipe {
-    fn bind(&self, e: &Enc, draw: &Draw, plan: Plan) -> Composite {
-        let params = if draw.extended() { &plan.words[..] } else { &plan.words[..8] };
+    fn bind(&self, e: &Enc, draw: &Draw, plan: &Plan) -> Composite {
+        let params = &plan.words[..plan.variant.words()];
         let uniform = e.g.buffer_init(Some("surface layer"), bytemuck::cast_slice(params), wgpu::BufferUsages::UNIFORM);
         e.uses(&draw.src);
         let view = draw.src.texture.create_view(&Default::default());
@@ -316,7 +397,7 @@ impl CompositePipe {
         let group = e.g.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("surface layer"),
             layout: &self.layout,
-            entries: &entries[..if draw.extended() { 3 } else { 2 }],
+            entries: &entries[..if plan.variant == Variant::Single { 2 } else { 3 }],
         });
         Composite { semiplanar: self.semiplanar, pipeline: self.pipeline.clone(), group, loads: plan.loads, _matte: matte }
     }
@@ -351,15 +432,28 @@ mod tests {
         let g = gpu.context();
         let pipe = g.yuv_pipe().unwrap();
         let t = Tick::from_seconds_f64(0.25);
-        for (depth, samples, matte, preserve, rotate, surface) in [
-            (BitDepth::Bpc32, 16, None, false, false, false),
-            (BitDepth::Bpc8, 7, Some(MatteKind::Alpha), false, false, true),
-            (BitDepth::Bpc16, 16, Some(MatteKind::AlphaInverted), true, false, false),
-            (BitDepth::Bpc32, 32, Some(MatteKind::Luma), true, false, true),
-            (BitDepth::Bpc32, 1, Some(MatteKind::LumaInverted), false, false, false),
-            (BitDepth::Bpc32, 1, None, true, false, false),
-            (BitDepth::Bpc32, 33, Some(MatteKind::Alpha), true, false, false),
-            (BitDepth::Bpc32, 16, Some(MatteKind::Luma), false, true, true),
+        #[derive(Clone, Copy)]
+        enum Motion {
+            Pan,
+            Tilt,
+            Spin,
+            Mirror,
+            Reduce,
+        }
+        use Motion::*;
+        for (depth, samples, matte, preserve, motion, surface) in [
+            (BitDepth::Bpc32, 16, None, false, Pan, false),
+            (BitDepth::Bpc8, 7, Some(MatteKind::Alpha), false, Pan, true),
+            (BitDepth::Bpc16, 16, Some(MatteKind::AlphaInverted), true, Pan, false),
+            (BitDepth::Bpc32, 32, Some(MatteKind::Luma), true, Pan, true),
+            (BitDepth::Bpc32, 1, Some(MatteKind::LumaInverted), false, Pan, false),
+            (BitDepth::Bpc32, 1, None, true, Pan, false),
+            (BitDepth::Bpc32, 33, Some(MatteKind::Alpha), true, Pan, false),
+            (BitDepth::Bpc32, 16, Some(MatteKind::Luma), false, Tilt, true),
+            (BitDepth::Bpc32, 32, Some(MatteKind::AlphaInverted), true, Spin, false),
+            (BitDepth::Bpc16, 7, Some(MatteKind::Alpha), false, Spin, true),
+            (BitDepth::Bpc32, 1, None, false, Mirror, false),
+            (BitDepth::Bpc32, 16, Some(MatteKind::Luma), false, Reduce, true),
         ] {
             let mut s = Scene::new(depth);
             let size = if surface { (68, 34) } else { (67, 35) };
@@ -388,15 +482,29 @@ mod tests {
                 Keyframe::new(Tick::ZERO, v3(-6.0, 12.0)),
                 Keyframe::new(Tick::from_seconds_f64(0.5), v3(56.0, 23.25)),
             ];
-            if rotate {
-                set(&mut top, "transform/rotation", Value::Scalar(7.0));
+            match motion {
+                Pan => {}
+                Tilt => set(&mut top, "transform/rotation", Value::Scalar(7.0)),
+                Spin => {
+                    top.props.prop_mut("transform/rotation").unwrap().keys = vec![
+                        Keyframe::new(Tick::ZERO, Value::Scalar(-35.0)),
+                        Keyframe::new(Tick::from_seconds_f64(0.5), Value::Scalar(90.0)),
+                    ];
+                    set(&mut top, "transform/scale", v3(135.0, 80.0));
+                }
+                Mirror => set(&mut top, "transform/scale", v3(-120.0, 85.0)),
+                Reduce => set(&mut top, "transform/scale", v3(25.0, 25.0)),
             }
             s.push(top);
             let source = Counted::default();
             let mut r = Renderer::new(&s.p, &source, RenderOpts { backend: Backend::Gpu, ..opts() });
             r.accel = Some(gpu);
-            let admitted = !rotate && samples <= MAX_SHIFTS as u32;
-            let mode = if depth == BitDepth::Bpc32 { Conversion::Main10 } else { Conversion::Rgb8(Codes420::Eight.into()) };
+            let admitted = !matches!(motion, Reduce) && samples <= MAX_SHIFTS as u32;
+            let mode = if depth == BitDepth::Bpc32 {
+                Conversion::Main10
+            } else {
+                Conversion::Rgb8(effectcraft_raster::yuv::Yuv420 { codes: Codes420::Eight, dither: matches!(motion, Spin) })
+            };
             let pack = |fuse: bool| {
                 let (target, pipeline, output) = if surface {
                     (Target::StagedSurface, pipe.surface_pipeline(&g.device, None).unwrap(), Output::Surface)
@@ -427,6 +535,28 @@ mod tests {
             if admitted {
                 assert!(new < old, "no intermediate passes removed at {samples} {matte:?}");
             }
+        }
+    }
+
+    #[test]
+    fn affine_shutter_declines_an_unsupported_middle_sample_before_dispatch() {
+        let Some(gpu) = gpu() else { return };
+        let g = gpu.context();
+        let mirror = Mat3([[-1.0, 0.0, 16.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        let mut draw = Draw {
+            at: Placement { matrices: vec![Mat3::IDENTITY, mirror, Mat3::IDENTITY], sampling: Sampling::Bilinear, seed: 0 },
+            src: g.upload_image(&crate::tests::pattern(1, 16, 16)).unwrap(),
+            opacity: 0.8,
+            bounded: true,
+            matte: None,
+            preserve: false,
+        };
+        let plan = |draw: &Draw| draw.plan((17, 17), None, true, false);
+        assert!(plan(&draw).is_some());
+        for (row, column, value) in [(0, 0, 0.0), (0, 0, -0.125), (2, 0, 0.01), (1, 2, f64::NAN), (0, 2, -100.0)] {
+            draw.at.matrices[1] = mirror;
+            draw.at.matrices[1].0[row][column] = value;
+            assert!(plan(&draw).is_none(), "accepted {row},{column} = {value}");
         }
     }
 
