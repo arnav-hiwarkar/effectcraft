@@ -8,6 +8,7 @@
 //! The explicitly pinned SVT shared-memory helper instead provides its
 //! sequence header at open, before receiving real pictures.
 
+mod aom_loop;
 mod svt;
 
 use std::io;
@@ -30,6 +31,7 @@ const TRIAL_KEYINT: u32 = 8;
 pub(super) struct Software {
     provider: Provider,
     shared: Option<svt::Preset>,
+    loop_seed: bool,
     program: PathBuf,
     /// The program must have this SHA-256. Without one the export states what it ran.
     pin: Option<[u8; 32]>,
@@ -62,6 +64,10 @@ impl Software {
         let (name, digest) = api.split_once('@').map_or((api, None), |(name, digest)| (name, Some(digest)));
         let name = name.to_ascii_lowercase();
         let shared = svt::Preset::parse(&name);
+        let loop_seed = name == "aom-av1-rt10-loop";
+        if loop_seed && digest.is_none() {
+            return Some(Err("the experimental libaom loop helper requires @sha256:HEX".into()));
+        }
         if (shared.is_some() || name == "svt-av1-grain8") && digest.is_none() {
             return Some(Err("the experimental SVT helper requires @sha256:HEX".into()));
         }
@@ -74,7 +80,7 @@ impl Software {
             "svt-av1" => Provider::SvtAv1P10,
             "svt-av1-grain8" => Provider::SvtAv1P10Grain8,
             "aom-av1" => Provider::AomAv1Realtime8,
-            "aom-av1-rt10" => Provider::AomAv1Realtime10,
+            "aom-av1-rt10" | "aom-av1-rt10-loop" => Provider::AomAv1Realtime10,
             "aom-av1-good6" => Provider::AomAv1Good6,
             "kvazaar" => Provider::KvazaarHevcFast,
             "kvazaar-intra" => Provider::KvazaarHevcIntra,
@@ -87,12 +93,15 @@ impl Software {
         if !program.is_absolute() {
             return Some(Err("a software encoder needs an absolute executable path".into()));
         }
-        Some(digest.map(pin).transpose().map(|pin| Self { provider, program, pin, shared }))
+        Some(digest.map(pin).transpose().map(|pin| Self { provider, program, pin, shared, loop_seed }))
     }
 
     pub fn name(&self) -> &'static str {
         if self.shared.is_some() {
             return "SVT-AV1 shared input";
+        }
+        if self.loop_seed {
+            return "libaom (experimental realtime 10 loop, bitrate history may restart, bytes may change)";
         }
         match self.provider {
             Provider::SvtAv1P10 => "SVT-AV1",
@@ -136,6 +145,9 @@ impl Software {
             threads,
         };
         request.validate().map_err(|e| e.to_string())?;
+        if self.loop_seed {
+            aom_loop::validate(request)?;
+        }
         Ok(request)
     }
 
@@ -160,7 +172,8 @@ impl Software {
             None => std::fs::File::open(&self.program).and_then(|mut f| digest(&mut f)).map_err(|_| declined("its program cannot be read".into()))?,
         };
         let Trial { config, frames, samples, groups } = self.trial(request, sha256, r, by, stop)?;
-        let stream = Stream::start(request, self.program.clone(), sha256).map_err(|e| declined(format!("could not start: {e}")))?;
+        let first = if self.loop_seed { Request { frames: request.keyint, ..request } } else { request };
+        let stream = Stream::start(first, self.program.clone(), sha256).map_err(|e| declined(format!("could not start: {e}")))?;
         let verified = if self.pin.is_some() { "pinned" } else { "not pinned" };
         let timing = groups.as_ref().map_or_else(String::new, |g| format!(", decode lead {} frames, IDR every {} frames", g.order.reorder(), g.interval));
         let parallel = request.hevc_parallelism().map_or_else(String::new, |layout| {
@@ -176,7 +189,11 @@ impl Software {
             hex(&sha256),
             request.target_kbps,
         );
-        Ok(Box::new(Job { stream, config, stop, description, den: i64::from(request.fps_den), samples, groups, rejected: false }))
+        let job = Job { stream, config, stop, description, den: i64::from(request.fps_den), samples, groups, rejected: false };
+        if self.loop_seed {
+            return Ok(aom_loop::wrap(job, request, self.program.clone(), sha256));
+        }
+        Ok(Box::new(job))
     }
 
     fn trial(&self, whole: Request, sha256: [u8; 32], r: &HardwareRequest, by: Instant, stop: Option<&AtomicBool>) -> Result<Trial, HardwareRefusal> {
