@@ -1060,6 +1060,16 @@ mod tests {
                     noise: 0.4,
                     knocks_out: true,
                 }),
+                inner_shadow: Some(Shadow {
+                    mode: BlendMode::Multiply,
+                    color: [0.3; 3],
+                    opacity: 0.6,
+                    offset: [3.0, -2.5],
+                    spread: 0.25,
+                    size: 5.0,
+                    noise: 0.35,
+                    knocks_out: false,
+                }),
                 outer_glow: Some(Glow {
                     mode: BlendMode::Screen,
                     opacity: 0.7,
@@ -1113,5 +1123,20 @@ mod tests {
         assert!(out.body.img.get(322, 112)[3] > 0.0);
         content.img.set(0, 0, [1.0; 4]);
         assert!(render(&content).is_none(), "the two corners require the full extent");
+    }
+
+    #[test]
+    fn clipped_style_padding_cannot_be_recovered_by_cropping() {
+        // A crop could fit the halo, but the original image hits the side limit.
+        let width = effectcraft_raster::MAX_PADDED_SIDE - 2;
+        let mut content = Buf { img: Image::new(width, 3), offset: [0.0; 2], scale: 1.0 };
+        content.img.set(width / 2, 1, [1.0; 4]);
+        let styles = Styles {
+            stroke: Some(Stroke { mode: BlendMode::Normal, color: [1.0; 3], size: 12.0, opacity: 1.0, position: 0 }),
+            ..Styles::default()
+        };
+        let pad = reach(&styles).ceil() as u32 + 2;
+        assert!(content.trim_rect().is_some());
+        assert!(render_sparse(&styles, Blending::default(), 7, [f64::from(width), 3.0], &content, pad).is_none());
     }
 }
