@@ -85,7 +85,7 @@ impl PcmOutputs for Batch<'_> {
             match Writer::open(job, comp, output, path, samples, total) {
                 Ok(writer) => self.active.push(writer),
                 Err(error) => {
-                    log::info!("PCM staging stopped at {path}: {error}");
+                    log::info!("PCM staging open failed: {error}");
                     break;
                 }
             }
@@ -93,6 +93,9 @@ impl PcmOutputs for Batch<'_> {
     }
 
     fn encode(&mut self, job: &Cx, start: Tick, frames: usize, rate: u32) -> Result<Vec<u8>> {
+        if job.options.stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+            return Err(ExportError::Cancelled);
+        }
         let stereo = job.timed(Stage::Audio, || mix_channels(job, start, frames, rate, 2));
         let folded = OnceCell::new();
         let pack = |layout: Layout| {
@@ -140,6 +143,8 @@ impl PcmOutputs for Batch<'_> {
 
 /// Mix adjacent WAV and AIFF outputs of one queue item at the same sample
 /// rate. Publish the returned prefix in order and run any suffix normally.
+/// All stages use the leader's render span and must name fresh files in
+/// its directory. The leader's timing includes all mixing and stage writes.
 pub async fn export_pcm_fanout(
     job: &Job<'_>,
     followers: &[(&OutputModule, &str)],

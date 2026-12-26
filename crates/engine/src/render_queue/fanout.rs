@@ -69,7 +69,7 @@ impl Stages {
         }
         let enabled = match job.item.output.format {
             OutputFormat::Av1 => self.packets,
-            OutputFormat::Wav | OutputFormat::Aiff => self.pcm && job.kept.is_none(),
+            OutputFormat::Wav | OutputFormat::Aiff => self.pcm,
             OutputFormat::WebM => self.ladder && job.kept.is_none() && job.item.output.webm_codec == WebmVideoCodec::Av1,
             _ => false,
         };

@@ -356,7 +356,8 @@ pub(crate) fn targets<'a>(
         && options.hardware.is_none()
         // Cached MP4 samples also reach the packet muxes. A ladder needs
         // actual source images, which a cached WebM leader can skip.
-        && (options.kept.is_none() || job.output.format == OutputFormat::Av1)
+        // Kept::new never replays video for an audio-only job.
+        && (options.kept.is_none() || job.output.format == OutputFormat::Av1 || job.output.format.is_audio_only())
         && options.storage.is_none()
         && options.overflow.is_empty()
         && job.sink.is_none()
