@@ -152,7 +152,7 @@ const MAX_SOLID_LAYERS: usize = u64::BITS as usize;
 // These two built-in effects read only their own pixels. In particular,
 // accepting an arbitrary effect here could hide a required footage error.
 // The caller rejects animated properties and expressions on the whole layer.
-fn local_solid_blurs(layer: &Layer) -> bool {
+pub(super) fn local_blur_stack(layer: &Layer) -> bool {
     use effectcraft_project::{GroupKind, Node};
 
     let Some(effects) = layer.effects() else { return true };
@@ -978,20 +978,7 @@ impl<'a> Renderer<'a> {
             let full = Renderer { opts: RenderOpts { roi: None, ..self.opts }, ..*self }.comp_frame(comp_id, t);
             let (x0, y0) = ((r[0] * s).round() as i64, (r[1] * s).round() as i64);
             let (rw, rh) = (((r[2] * s).round() as u32).max(1), ((r[3] * s).round() as u32).max(1));
-            let mut out = Image::new(rw, rh);
-            for y in 0..rh as i64 {
-                let sy = y + y0;
-                if sy < 0 || sy >= full.height as i64 {
-                    continue;
-                }
-                for x in 0..rw as i64 {
-                    let sx = x + x0;
-                    if sx >= 0 && sx < full.width as i64 {
-                        out.data[(y * rw as i64 + x) as usize] = full.data[(sy * full.width as i64 + sx) as usize];
-                    }
-                }
-            }
-            return out;
+            return full.into_crop(x0, y0, rw, rh);
         }
         let (w, h) = match self.roi_offset() {
             Some((_, _, rw, rh)) => (rw, rh),
@@ -1005,7 +992,7 @@ impl<'a> Renderer<'a> {
         let mut canvas = if let Some(c) = clip { canvas.finish_part(c) } else { canvas.finish() };
         self.pipe.quantize_region(&mut canvas, Region::Empty, self.clip);
         if let Some(c) = self.clip.filter(|_| self.depth == 0 && clip.is_none()) {
-            canvas = canvas.crop(i64::from(c.x0), i64::from(c.y0), c.x1 - c.x0, c.y1 - c.y0);
+            canvas = canvas.into_crop(i64::from(c.x0), i64::from(c.y0), c.x1 - c.x0, c.y1 - c.y0);
         }
         // The canvas is already quantised after every layer; only re-encoding changes it.
         if let Some(c) = self.pipe.from_blend() {
@@ -1147,7 +1134,7 @@ impl<'a> Renderer<'a> {
                     || layer.layer_styles().is_some()
                     || layer.masks().is_some_and(|m| !m.children.is_empty())
                     || layer.props.any_animated()
-                    || (layer.effects().is_some_and(|fx| !fx.children.is_empty()) && !(allow_local_blurs && local_solid_blurs(layer)))
+                    || (layer.effects().is_some_and(|fx| !fx.children.is_empty()) && !(allow_local_blurs && local_blur_stack(layer)))
                     || !s.color.iter().all(|v| v.to_bits() <= 1.0f32.to_bits())
                 {
                     return false;
@@ -1458,6 +1445,10 @@ impl<'a> Renderer<'a> {
             None => std::sync::OnceLock::new(),
         });
         let host = FxHost { r: self, ctx, layer, origin, index: 0, original: original.as_ref(), aux: &Default::default() };
+        // Intermediate steps must materialize the halo for downstream
+        // readers. Only the last standalone CPU step may return less.
+        let mut window = window;
+        let output = window.as_mut().and_then(|w| w.output.take());
         let env = EffectEnv {
             adjustment_window: window,
             masks: &mask_shapes,
@@ -1636,7 +1627,12 @@ impl<'a> Renderer<'a> {
             k += 1;
             let params = pending.take().unwrap_or_else(|| self.effect_params(ctx, layer, g));
             let host = FxHost { index: i, ..host };
-            let env = EffectEnv { host: Some(&host), effect_index: i, ..env };
+            let mut env = EffectEnv { host: Some(&host), effect_index: i, ..env };
+            if k == stack.len()
+                && let Some(w) = &mut env.adjustment_window
+            {
+                w.output = output;
+            }
             let ectx = EffectCtx { params: &params, time: lt.seconds(), layer_size, seed: g.uid as u32, adjustment, env };
             previous_control = run_cpu(target, &FxStep { spec, ctx: ectx }, previous_control, timing.as_deref_mut());
         }
