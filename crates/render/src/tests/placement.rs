@@ -436,6 +436,46 @@ fn a_large_fill_and_small_moving_matte_match_independent_full_placements() {
     }
 }
 
+#[test]
+fn a_canvas_sized_matte_crossing_a_small_fill_matches_full_placement() {
+    for opacity in [0.0, 58.0, 100.0] {
+        let (mut p, cid, comp) = setup();
+        let mut matte = solid(&mut p, &comp, [0.63, 0.22, 0.08], 200, 100);
+        matte.switches.video = false;
+        matte.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(opacity);
+        matte.props.prop_mut("transform/position").unwrap().value = Value::Vec3([114.0, 50.0, 0.0]);
+        let mut fill = solid(&mut p, &comp, [0.41, 0.33, 0.19], 21, 19);
+        fill.props.prop_mut("transform/position").unwrap().value = Value::Vec3([14.5, 47.5, 0.0]);
+        fill.preserve_transparency = true;
+        fill.blend_mode = BlendMode::Screen;
+        p.comp_mut(cid).unwrap().layers.extend([matte, fill]);
+        for clip in [None, Some(crate::color::PxRect { x0: 9, y0: 42, x1: 190, y1: 94 })] {
+            let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+            r.clip = clip;
+            let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+            let provider = &ctx.comp.layers[0];
+            let buf = r.layer_buf(&ctx, provider).unwrap();
+            let mut mask = crate::Image::new(200, 100);
+            r.place(&ctx, provider, &buf, &mut mask, BlendMode::Normal, ctx.opacity(provider) as f32);
+            let mut layer = ctx.comp.layers[1].clone();
+            let st = r.styled_to_blend(r.styled(&ctx, &layer, None).unwrap());
+            let mut body = crate::Image::new(200, 100);
+            r.place(&ctx, &layer, &st.body, &mut body, BlendMode::Normal, 1.0);
+            for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
+                layer.track_matte = Some(TrackMatte { layer: provider.id, kind });
+                let mut actual = crate::Image::filled(200, 100, [0.1, 0.08, 0.14, 0.51]);
+                let mut full = actual.clone();
+                r.composite_iso_with(&ctx, &layer, body.clone(), &mut full, 1.0, Some(mask.clone()));
+                r.draw_layer(&ctx, &layer, &mut actual, false);
+                assert!(
+                    actual.data.iter().zip(&full.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
+                    "{kind:?}, opacity {opacity}, clip {clip:?}"
+                );
+            }
+        }
+    }
+}
+
 /// Only what an adjustment layer covers, and what its blur reads around that, is worked out.
 #[test]
 fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {

@@ -975,15 +975,38 @@ impl<'a> Renderer<'a> {
         WarpSource::new(&buf.img).isolated(size, &pl.matrices, &opts)
     }
 
+    /// Keep the warp in canvas coordinates when either side of the matte
+    /// supplies a tighter bound. Both callers require a single whole shift.
+    fn isolate_in(&self, size: (u32, u32), pl: &Placement, buf: &Buf, opacity: f32, support: color::PxRect) -> Option<(Image, u32, u32)> {
+        let clip = self.clip.map_or(support, |c| support.intersect(c));
+        let opts = WarpOpts { sampling: pl.sampling, opacity, clip: Some(clip.to_rect()), ..Default::default() };
+        WarpSource::new(&buf.img).isolated(size, &pl.matrices, &opts)
+    }
+
     /// A provider can be small even when its consumer needs a full canvas.
     /// Keep the origin and the written bounds in the provider's coordinates.
-    fn land_matte(&self, ctx: &EvalCtx, m: &Layer, size: (u32, u32)) -> (Coverage, Option<[u32; 4]>) {
+    fn land_matte(&self, ctx: &EvalCtx, m: &Layer, size: (u32, u32), needed: Option<color::PxRect>) -> (Coverage, Option<[u32; 4]>) {
         if m.is_active_at(ctx.time)
             && let Some(buf) = self.layer_buf(ctx, m)
         {
             let opacity = ctx.opacity(m) as f32;
             let pl = self.placement(ctx, m, &buf);
+            if pl.matrices.len() == 1 && opacity <= 0.0 {
+                return (Coverage { image: Image::new(0, 0), x: 0, y: 0 }, None);
+            }
             if let Some((image, x, y)) = self.isolated_crop(size, &pl, &buf, opacity) {
+                return (Coverage { image, x, y }, None);
+            }
+            // A full provider normally needs a finiteness scan outside the
+            // consumer. Check its source instead. With no interpolation and
+            // bounded inputs, neither over nor luma can produce a NaN there.
+            if let Some(support) = needed
+                && pl.whole_shift()
+                && (0.0..=1.0).contains(&opacity)
+                && buf.img.data.len() as u64 <= u64::from(size.0) * u64::from(size.1)
+                && buf.img.data.par_iter().all(|p| p.iter().all(|v| (0.0..=1.0).contains(v)))
+                && let Some((image, x, y)) = self.isolate_in(size, &pl, &buf, opacity, support)
+            {
                 return (Coverage { image, x, y }, None);
             }
             let mut image = Image::new(size.0, size.1);
@@ -1008,20 +1031,15 @@ impl<'a> Renderer<'a> {
         // At an integer shift the warp reads one source pixel. A finite
         // alpha times the positive matte's exterior zero cannot contribute.
         // Inverted exterior coverage is one, so it never narrows the body.
-        if crop.is_none()
-            && (!matches!(kind, MatteKind::Alpha | MatteKind::Luma)
-                || !matches!(pl.matrices.as_slice(), [m] if m.0[2] == [0.0, 0.0, 1.0] && Warp::<Source>::is_copy(m, &WarpOpts::default())))
-        {
+        if crop.is_none() && (!matches!(kind, MatteKind::Alpha | MatteKind::Luma) || !pl.whole_shift()) {
             return None;
         }
-        let (provider, drawn) = self.land_matte(ctx, m, size);
+        let needed = crop.as_ref().map(|(img, x, y)| color::PxRect { x0: *x, y0: *y, x1: *x + img.width, y1: *y + img.height });
+        let (provider, drawn) = self.land_matte(ctx, m, size, needed);
         let (mut iso, mut x, mut y) = crop.unwrap_or_else(|| {
-            let support = provider.rect();
-            let clip = self.clip.map_or(support, |c| support.intersect(c));
-            let opts = WarpOpts { sampling: pl.sampling, clip: Some(clip.to_rect()), ..Default::default() };
             if provider.image.data.len() < size.0 as usize * size.1 as usize
                 && buf.img.data.par_iter().all(|p| p[3].is_finite())
-                && let Some(cropped) = WarpSource::new(&buf.img).isolated(size, &pl.matrices, &opts)
+                && let Some(cropped) = self.isolate_in(size, pl, buf, 1.0, provider.rect())
             {
                 return cropped;
             }
@@ -1081,7 +1099,7 @@ impl<'a> Renderer<'a> {
             if let Some(mimg) = matte_img.filter(|i| i.width == img.width && i.height == img.height) {
                 zip_rect(img, &mimg, bounds, |p, q| apply_matte_pixel(p, *q, kind));
             } else {
-                let (provider, drawn) = self.land_matte(ctx, m, (img.width, img.height));
+                let (provider, drawn) = self.land_matte(ctx, m, (img.width, img.height), None);
                 bounds = bounds.filter(|&layer| provider.safe_outside(drawn, layer));
                 provider.apply_to(img, (0, 0), bounds, kind);
             }
@@ -1615,6 +1633,12 @@ pub struct Placement {
     pub sampling: effectcraft_raster::Sampling,
     /// Dissolve noise seed.
     pub seed: u32,
+}
+
+impl Placement {
+    fn whole_shift(&self) -> bool {
+        matches!(self.matrices.as_slice(), [m] if m.0[2] == [0.0, 0.0, 1.0] && Warp::<Source>::is_copy(m, &WarpOpts::default()))
+    }
 }
 
 /// The buffers of a styled layer placed at shared motion-blur sub-samples (see
