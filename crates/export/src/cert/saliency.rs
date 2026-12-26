@@ -52,7 +52,7 @@ impl<'a> Plan<'a> {
         let mut bounds = Vec::with_capacity(comp.layers.len());
         for (i, layer) in comp.layers.iter().enumerate() {
             if super::cancelled(job.options.stop)
-                || comp.layers[..i].iter().any(|other| other.id == layer.id)
+                || comp.layers.iter().take(i).any(|other| other.id == layer.id)
                 || !super::independent(layer)
                 || !super::transform_properties(layer, true, true)
                 || !layer.effects()?.children.is_empty()
