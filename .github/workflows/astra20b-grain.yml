@@ -24,7 +24,7 @@ jobs:
           for scene in noise clean; do
             for mode in grain plain; do
               file="$scene-$mode"
-              cargo run --manifest-path helpers/software/Cargo.toml --example grain_probe -- "$exe" "$pin" "$mode" "$scene" > "$file.obu"
+              cargo run --manifest-path helpers/software/Cargo.toml --example grain_probe -- "$exe" "$pin" "$mode" "$scene" 1200 > "$file.obu"
               for grain in 0 1; do
                 ffmpeg -v error -c:v libdav1d -filmgrain "$grain" -f obu -i "$file.obu" -pix_fmt yuv420p -f rawvideo "$file.$grain"
                 test "$(stat -c %s "$file.$grain")" = $((640 * 360 * 3 / 2 * 18))
@@ -34,6 +34,13 @@ jobs:
               else
                 cmp "$file.0" "$file.1"
               fi
+            done
+          done
+          probe=helpers/software/target/debug/examples/grain_probe
+          for rate in 300 600 900 1200 1800 2600 3600 5000 7000 10000 15000; do
+            for mode in plain grain; do
+              "$probe" "$exe" "$pin" "$mode" noise "$rate" > ladder.obu
+              ffmpeg -v error -c:v libdav1d -filmgrain 1 -f obu -i ladder.obu -pix_fmt yuv420p -f rawvideo - | "$probe" score
             done
           done
   admission:
@@ -46,5 +53,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: sudo apt-get update -qq && sudo apt-get install -qy libasound2-dev libfontconfig1-dev libxkbcommon-dev libwayland-dev
+      - run: sudo apt-get update -qq && sudo apt-get install -qy libasound2-dev libfontconfig1-dev libxkbcommon-dev libwayland-dev svt-av1 ffmpeg
       - run: cargo test -p effectcraft-export -p effectcraft-host --lib film_grain
+      - name: Export a demo through the pinned recipe and reject silent fallback
+        run: |
+          exe=$(command -v SvtAv1EncApp)
+          pin=$(sha256sum "$exe" | cut -d' ' -f1)
+          cargo run -p effectcraft-cli -- render --demo --comp "EffectCraft Intro" --format av1 --out demo.mp4 \
+            --start 0 --end 0.5 --resolution half --rate-control bitrate --bitrate 1200 --keyint 8 \
+            --video-helper "svt-av1-grain8@sha256:$pin=$exe" --json | tee receipt.json
+          grep -F "denoise + film grain 8 requested" receipt.json
+          grep -F "frames passed" receipt.json
+          ffmpeg -v error -xerror -c:v libdav1d -i demo.mp4 -map 0:v:0 -f null -
