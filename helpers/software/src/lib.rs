@@ -5,6 +5,9 @@
 mod packets;
 mod process;
 mod provider;
+mod ring;
+
+pub use ring::{CapabilityReceipt, PlanesMut, RingUsage, encode_into, probe};
 
 use std::fs::File;
 use std::io;
@@ -62,6 +65,7 @@ pub struct Install<'a> {
 }
 
 /// One owned, tightly packed 8-bit frame. PTS units are 1/fps_num seconds.
+#[derive(Default)]
 pub struct I420 {
     pub pts: u64,
     pub y: Vec<u8>,
@@ -108,6 +112,12 @@ pub struct DrainReceipt {
     pub requested: Request,
     pub executable_sha256: [u8; 32],
     pub argv: Vec<String>,
+    pub frames_written: u32,
+    pub input_bytes: u64,
+    pub ring: Option<RingUsage>,
+    /// Writer starts observed when the parser completed the first packet.
+    /// Includes scheduling and pipe buffering, not a codec delay readback.
+    pub starts_at_first_packet: u32,
     pub packets: u32,
     pub payload_bytes: u64,
     pub peak_outstanding: u32,
@@ -126,22 +136,55 @@ pub fn encode(
     install: Install<'_>,
     sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>,
     cancelled: &AtomicBool,
-    source: impl FnMut(u32) -> io::Result<I420>,
+    mut source: impl FnMut(u32) -> io::Result<I420>,
     consume: impl FnMut(Packet) -> io::Result<()>,
 ) -> io::Result<DrainReceipt> {
     request.validate()?;
+    run(
+        request,
+        install,
+        sha256,
+        cancelled,
+        ring::Slots::owned(),
+        |index, frame| {
+            *frame = source(index)?;
+            Ok(())
+        },
+        consume,
+    )
+}
+
+fn run(
+    request: Request,
+    install: Install<'_>,
+    sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>,
+    cancelled: &AtomicBool,
+    slots: ring::Slots,
+    fill: impl FnMut(u32, &mut I420) -> io::Result<()>,
+    consume: impl FnMut(Packet) -> io::Result<()>,
+) -> io::Result<DrainReceipt> {
     process::check_cancel(cancelled)?;
     let binary = provider::pinned(request.provider, &install, sha256)?;
-    let argv = request.argv();
     process::check_cancel(cancelled)?;
-    let mut receipt = DrainReceipt {
-        requested: request,
-        executable_sha256: install.expected_sha256,
-        argv,
-        packets: 0,
-        payload_bytes: 0,
-        peak_outstanding: 0,
-    };
-    process::stream(&binary, &mut receipt, cancelled, source, consume)?;
+    let mut receipt = DrainReceipt::new(request, install.expected_sha256, slots.usage);
+    process::stream(&binary, &mut receipt, cancelled, slots.free, fill, consume)?;
+    process::check_cancel(cancelled)?;
     Ok(receipt)
+}
+
+impl DrainReceipt {
+    fn new(request: Request, digest: [u8; 32], ring: Option<RingUsage>) -> Self {
+        Self {
+            requested: request,
+            executable_sha256: digest,
+            argv: request.argv(),
+            frames_written: 0,
+            input_bytes: 0,
+            ring,
+            starts_at_first_packet: 0,
+            packets: 0,
+            payload_bytes: 0,
+            peak_outstanding: 0,
+        }
+    }
 }
