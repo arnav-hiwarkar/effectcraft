@@ -73,6 +73,102 @@ fn shutter_distinguishes_placement_from_animated_or_clock_driven_content() {
 }
 
 #[test]
+fn only_coincident_opaque_solids_skip_sources_during_a_strict_export() {
+    use crate::pipeline::MASKED_SOURCE_BUILDS;
+    use effectcraft_raster::Pack;
+
+    let (mut p, cid, comp) = setup();
+    p.settings.bit_depth = effectcraft_project::BitDepth::Bpc8;
+    p.settings.working_space = None;
+    p.settings.blend_linear = false;
+    let mut front = solid(&mut p, &comp, [0.9, 0.1, 0.2], 70, 46);
+    let middle = solid(&mut p, &comp, [0.3, 0.8, 0.2], 70, 46);
+    let back = solid(&mut p, &comp, [0.1, 0.4, 0.7], 70, 46);
+    let reveal = comp.frame_rate.tick_of(1);
+    front.out_point = reveal;
+    p.comp_mut(cid).unwrap().layers.extend([front, middle, back]);
+
+    let draw = |p: &Project, t, builds: usize| {
+        let reference = Renderer::new(p, &NoFootage, RenderOpts::default()).comp_frame_cpu(cid, t);
+        let failure = Default::default();
+        let cache = crate::LayerCache::new(1 << 20);
+        let mut r = Renderer::new(p, &NoFootage, RenderOpts::default());
+        r.job = Some(1);
+        r.vector_failure = Some(&failure);
+        r.cache = Some(&cache);
+        MASKED_SOURCE_BUILDS.set(0);
+        let actual = r.comp_frame_cpu(cid, t);
+        assert_eq!(MASKED_SOURCE_BUILDS.get(), builds);
+        assert_eq!(actual.data.len(), reference.data.len());
+        assert!(actual.data.iter().zip(&reference.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)));
+        assert_eq!(r.comp_frame_cpu_packed(cid, t, Pack::Straight), reference.packed(Pack::Straight));
+        actual
+    };
+    let covered = draw(&p, Tick::ZERO, 1);
+    assert_eq!(covered.get(0, 0)[3], 0.0);
+    assert_ne!(covered.get(100, 50), draw(&p, reveal, 1).get(100, 50));
+
+    for (x, opacity) in [(101.0, 100.0), (100.25, 100.0), (100.0, 60.0)] {
+        let mut other = p.clone();
+        let front = &mut other.comp_mut(cid).unwrap().layers[0];
+        front.props.prop_mut("transform/position").unwrap().value = Value::Vec3([x, 50.0, 0.0]);
+        front.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(opacity);
+        assert_ne!(draw(&other, Tick::ZERO, 3).data, covered.data);
+    }
+    let mut wider = p.clone();
+    let bottom = solid(&mut wider, &comp, [0.1, 0.4, 0.7], 72, 46);
+    wider.comp_mut(cid).unwrap().layers[2] = bottom;
+    assert_ne!(draw(&wider, Tick::ZERO, 3).data, covered.data);
+    let mut duplicate = p.clone();
+    duplicate.comp_mut(cid).unwrap().layers[1].id = p.comp(cid).unwrap().layers[0].id;
+    assert_eq!(draw(&duplicate, Tick::ZERO, 3).data, covered.data);
+
+    let failure = Default::default();
+    let profile = Default::default();
+    let reads = crate::reads::ReadLog::new();
+    let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    r.job = Some(1);
+    r.vector_failure = Some(&failure);
+    r.profile = Some(&profile);
+    assert_eq!(r.comp_frame_cpu(cid, Tick::ZERO).data, covered.data);
+    assert_eq!(profile.lock().unwrap().len(), 3);
+    r.profile = None;
+    r.reads = Some(&reads);
+    MASKED_SOURCE_BUILDS.set(0);
+    assert_eq!(r.comp_frame_cpu(cid, Tick::ZERO).data, covered.data);
+    assert_eq!(MASKED_SOURCE_BUILDS.get(), 3);
+}
+
+#[test]
+fn an_opaque_solid_cannot_hide_a_required_movie_failure() {
+    use effectcraft_project::{Footage, FootageKind};
+    let (mut p, cid, comp) = setup();
+    p.settings.bit_depth = effectcraft_project::BitDepth::Bpc8;
+    let size = (comp.width, comp.height);
+    let cover = solid(&mut p, &comp, [1.0; 3], size.0, size.1);
+    let movie = Footage {
+        path: "missing.mp4".into(),
+        kind: FootageKind::Video,
+        has_video: true,
+        width: size.0,
+        height: size.1,
+        duration: comp.duration,
+        frame_rate: comp.frame_rate,
+        ..Default::default()
+    };
+    let item = p.add_item("Missing", Label::Aqua, None, ItemKind::Footage(movie));
+    let back = build::layer(&mut p, &comp, "Missing", LayerSource::Footage { item }, size, None);
+    p.comp_mut(cid).unwrap().layers.extend([cover, back]);
+    let failure = Default::default();
+    let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    r.job = Some(1);
+    r.vector_failure = Some(&failure);
+    let image = r.comp_frame_cpu(cid, Tick::ZERO);
+    assert_eq!(image.get(0, 0)[3], 1.0);
+    assert!(failure.get().is_some_and(|why| why.contains("missing.mp4")));
+}
+
+#[test]
 fn adjacent_box_blurs_share_only_matching_pixels_and_keep_separate_placements() {
     use crate::pipeline::MASKED_SOURCE_BUILDS;
     let (mut p, cid, comp) = setup();

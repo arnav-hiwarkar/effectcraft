@@ -979,6 +979,12 @@ impl<'a> Renderer<'a> {
     /// that arithmetic for a known quantised, finite stack: subtracting infinities,
     /// adding zero to -0 and round-tripping through blend space can all change bits.
     fn identity_adjustments(&self, ctx: &EvalCtx, visible: &[&Layer]) -> bool {
+        self.aligned_solids(ctx, visible, |_, _, _| true)
+    }
+
+    /// Independent, static, quantised solids. Test each opacity and translated rectangle
+    /// while its transform is available, stopping at the first mismatch.
+    fn aligned_solids(&self, ctx: &EvalCtx, visible: &[&Layer], mut accept: impl FnMut(&Layer, f64, (f64, f64, u32, u32)) -> bool) -> bool {
         self.depth == 0
             && self.pipe.levels.is_some()
             && !self.pipe.linear
@@ -1000,14 +1006,72 @@ impl<'a> Renderer<'a> {
                     || layer.effects().is_some_and(|fx| !fx.children.is_empty())
                     || layer.props.any_animated()
                     || !s.color.iter().all(|v| v.to_bits() <= 1.0f32.to_bits())
-                    || !(0.0..=1.0).contains(&ctx.opacity(layer))
                 {
+                    return false;
+                }
+                let opacity = ctx.opacity(layer);
+                if !(0.0..=1.0).contains(&opacity) {
                     return false;
                 }
                 // Only pixel-aligned translations of full-resolution solids.
                 let [[a, b, x], [c, d, y], _] = ctx.layer_to_comp(layer).0.0;
-                [a, b, c, d] == [1.0, 0.0, 0.0, 1.0] && x.fract() == 0.0 && y.fract() == 0.0 && solid_size(s.width, s.height, 1.0).0 == 1.0
+                [a, b, c, d] == [1.0, 0.0, 0.0, 1.0]
+                    && x.fract() == 0.0
+                    && y.fract() == 0.0
+                    && solid_size(s.width, s.height, 1.0).0 == 1.0
+                    && accept(layer, opacity, (x, y, s.width, s.height))
             })
+    }
+
+    /// On a blank CPU export canvas, identical solid rectangles overwrite each other
+    /// completely. A cold stack of N such layers needs one source and one warp. This
+    /// says nothing about the frequency of these stacks after held-picture reuse.
+    fn coincident_solids(&self, ctx: &EvalCtx, visible: &[&Layer], canvas: &Canvas) -> bool {
+        // Bound the duplicate-ID check even when almost all layers are hidden.
+        const MAX_LAYERS: usize = 64;
+        if self.job.is_none()
+            || ctx.comp.layers.len() > MAX_LAYERS
+            || self.vector_failure.is_none_or(|failure| failure.get().is_some())
+            || !self.top
+            || self.opts.backend != Backend::Cpu
+            || self.accel.is_some()
+            || self.profile.is_some()
+            || self.reads.is_some()
+            || self.partial.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+            || self.clip.is_some()
+            || self.part.is_some()
+            || self.opacity_mul != 1.0
+            || self.pipe.levels != Some(255.0)
+            || self.pipe.space.is_some()
+            || visible.iter().any(|l| !matches!(l.source, LayerSource::Solid { .. }) || l.switches.adjustment)
+        {
+            return false;
+        }
+        // A plain solid has zero buffer offset, so its layer matrix is its actual warp.
+        let mut rect = None;
+        let same = self.aligned_solids(ctx, visible, |layer, opacity, here| {
+            let (x, y, w, h) = here;
+            opacity == 1.0
+                && layer.switches.frame_blend == FrameBlend::Off
+                && layer.switches.sampling == effectcraft_project::Sampling::Bilinear
+                && w > 0
+                && h > 0
+                && x >= 0.0
+                && y >= 0.0
+                && x + f64::from(w) <= f64::from(canvas.width)
+                && y + f64::from(h) <= f64::from(canvas.height)
+                && rect.replace(here).is_none_or(|previous| previous == here)
+        });
+        if !same || self.footage.called_off() || self.cache.is_some_and(|cache| cache.persistent().is_some()) {
+            return false;
+        }
+        let mut ids = [0; MAX_LAYERS];
+        let ids = &mut ids[..ctx.comp.layers.len()];
+        for (id, layer) in ids.iter_mut().zip(ctx.comp.layers.iter()) {
+            *id = layer.id.0;
+        }
+        ids.sort_unstable();
+        ids.windows(2).all(|pair| pair[0] != pair[1])
     }
 
     /// Draw a comp's layers (bottom to top) into `canvas` (blending space).
@@ -1024,6 +1088,11 @@ impl<'a> Renderer<'a> {
         let mut skip_adjustments = None;
         let mut previous_blur = None;
         let mut i = 0;
+        if blank && visible.len() > 1 && self.coincident_solids(ctx, &visible, canvas) {
+            // Keep the covering layer's normal non-first-layer rounding.
+            i = visible.len() - 1;
+            blank = false;
+        }
         while i < visible.len() {
             if visible[i].switches.adjustment && *skip_adjustments.get_or_insert_with(|| blank_start && self.identity_adjustments(ctx, &visible)) {
                 blank = false;
