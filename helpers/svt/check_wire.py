@@ -22,7 +22,7 @@ def sequence(packet):
     return data[:data[1] + 2]
 
 
-def encode(exe, slots, width, height, frames, preset, pattern=None, reuse=False, bands=False):
+def encode(exe, slots, width, height, frames, preset, pattern=None, reuse=False, bands=False, samples=None):
     pixels = width * height
     stride = pixels * 3 // 2
     hello = struct.pack("<4s9I", b"SVT1", preset, width, height, 30000, 1001, frames, 1500, 8, 1)
@@ -103,6 +103,8 @@ def encode(exe, slots, width, height, frames, preset, pattern=None, reuse=False,
             assert settings == [str(preset).encode()] * 2, settings
             if bands and reuse:
                 assert slots * stride < uploaded < frames * stride
+            if samples is not None:
+                samples.extend(packets)
             return b"".join(packets), writes
         finally:
             proc.kill()
@@ -166,7 +168,13 @@ if __name__ == "__main__":
 
     # Static delivery reuses the complete closed group. Compare a continuous
     # independent decode with restarting at every key, including all chroma.
-    seed, _ = encode(sys.argv[1], 2, 320, 180, 8, 8, [0] * 8, reuse=True)
+    samples = []
+    seed, _ = encode(sys.argv[1], 2, 320, 180, 8, 8, [0] * 8, reuse=True, samples=samples)
     one = decoded(seed, 320, 180, 8, [0] * 8)
     assert decoded(seed * 3, 320, 180, 24, [0] * 24) == one * 3
+    for n in (1, 3, 7):
+        prefix = b"".join(samples[:n])
+        tail = decoded(prefix, 320, 180, n, [0] * n)
+        assert tail == one[:len(tail)]
+        assert decoded(seed * 2 + prefix, 320, 180, 16 + n, [0] * (16 + n)) == one * 2 + tail
     print("P8 static groups decode identically continuously and from sync", flush=True)
