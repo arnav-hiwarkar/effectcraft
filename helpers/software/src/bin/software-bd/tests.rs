@@ -17,8 +17,8 @@ fn experiment(helper: &str, with_controls: bool) -> Corpus {
         }
     }
     if with_controls {
-        for scene in REFUSALS {
-            corpus.add(&run, &format!("{}\t{}\t{scene}\t{:064x}\t{helper}\tdeclined", run.head, run.manifest, 20)).unwrap();
+        for (i, scene) in REFUSALS.into_iter().enumerate() {
+            corpus.add(&run, &format!("{}\t{}\t{scene}\t{:064x}\t{helper}\tdeclined", run.head, run.manifest, 20 + i)).unwrap();
         }
     }
     corpus
@@ -28,6 +28,9 @@ fn experiment(helper: &str, with_controls: bool) -> Corpus {
 fn a_full_win_needs_negative_controls_and_an_eligible_curve_for_every_plane() {
     assert_eq!(evaluate(experiment("aom-av1", true)), Verdict::Pass);
     assert_eq!(evaluate(experiment("aom-av1", false)), Verdict::Hold);
+    let mut reused = experiment("aom-av1", true);
+    reused.refused.insert("alpha".into(), reused.scenes["title"].case.clone());
+    assert_eq!(evaluate(reused), Verdict::Hold);
     let mut corpus = experiment("kvazaar", true);
     let scene = corpus.scenes.get_mut("title").unwrap();
     for point in &mut scene.candidate {

@@ -21,7 +21,7 @@ struct Run<'a> {
 }
 
 fn digest(s: &str, length: usize) -> bool {
-    s.len() == length && s.bytes().all(|b| b.is_ascii_hexdigit())
+    s.len() == length && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 impl<'a> Run<'a> {
@@ -51,7 +51,7 @@ struct Scene {
 #[derive(Default)]
 struct Corpus {
     scenes: BTreeMap<String, Scene>,
-    refused: BTreeSet<String>,
+    refused: BTreeMap<String, String>,
 }
 
 fn positive(s: &str) -> Result<u64, &'static str> {
@@ -68,9 +68,10 @@ impl Corpus {
             return Err("different build or experiment, or invalid case SHA-256");
         }
         if REFUSALS.contains(&scene) {
-            if actual != run.helper || status != "declined" || !rest.is_empty() || !self.refused.insert(scene.into()) {
+            if actual != run.helper || status != "declined" || !rest.is_empty() || self.refused.contains_key(scene) {
                 return Err("expected one explicit refusal per unsupported case");
             }
+            self.refused.insert(scene.into(), case.into());
             return Ok(());
         }
         if !SCENES.contains(&scene) || status != "verified" {
@@ -115,7 +116,12 @@ fn evaluate(mut corpus: Corpus) -> Verdict {
     let mut worst_rate = [f64::NEG_INFINITY; 3];
     let mut worst_speed = [f64::INFINITY; 3];
     for control in REFUSALS {
-        if !corpus.refused.contains(control) {
+        if let Some(case) = corpus.refused.get(control) {
+            if !cases.insert(case.clone()) {
+                eprintln!("HOLD {control} repeated case");
+                complete = false;
+            }
+        } else {
             eprintln!("HOLD {control} missing refusal");
             complete = false;
         }
