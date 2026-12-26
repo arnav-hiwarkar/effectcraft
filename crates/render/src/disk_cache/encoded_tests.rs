@@ -59,7 +59,7 @@ fn damaged_segments_miss_and_leave_the_good_segment_intact() {
     store(&dc, 1, 1, &ReadFiles::default());
     let good = dc.path(Kind::Encoded, 1);
     let original = fs::read(&good).unwrap();
-    for fault in ["payload", "checksum", "truncated", "short header", "wrong kind", "wrong format", "missing"] {
+    for fault in ["payload", "checksum", "truncated", "short header", "wrong kind", "wrong format", "short packet", "trailing byte", "missing"] {
         store(&dc, 2, 2, &ReadFiles::default());
         let path = dc.path(Kind::Encoded, 2);
         let mut data = fs::read(&path).unwrap();
@@ -72,6 +72,9 @@ fn damaged_segments_miss_and_leave_the_good_segment_intact() {
             // Seal these again so only the kind or format check can catch the mix-up.
             "wrong kind" => data = seal_format(Kind::Layer, FORMAT_ENCODED_FILES, &data[8..end]),
             "wrong format" => data = seal_format(Kind::Encoded, FORMAT_LAYER_FILES, &data[8..end]),
+            // A valid envelope must still contain exactly one complete piece.
+            "short packet" => data = seal_format(Kind::Encoded, FORMAT_ENCODED_FILES, &data[8..end - 1]),
+            "trailing byte" => data = seal_format(Kind::Encoded, FORMAT_ENCODED_FILES, &data[8..=end]),
             "missing" => fs::remove_file(&path).unwrap(),
             _ => unreachable!(),
         }
@@ -162,5 +165,57 @@ fn an_occupied_temporary_name_cannot_truncate_a_prior_output() {
     dc.flush();
     assert_eq!(fs::read(output).unwrap(), b"completed movie");
     assert_eq!(fs::read(tmp).unwrap(), b"completed movie");
+    assert_eq!(dc.get_encoded(1), Some(unit(1)));
+}
+
+#[test]
+fn a_failed_decode_cannot_unlink_a_concurrent_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path(), 1 << 20).unwrap();
+    store(&dc, 1, 1, &ReadFiles::default());
+    // Publish while the reader still holds the old bytes, then fail decoding them.
+    let result = dc.get_checked(Kind::Encoded, 1, FORMAT_ENCODED_FILES, None, |_| {
+        store(&dc, 1, 2, &ReadFiles::default());
+        None::<EncodedUnit>
+    });
+    assert!(result.is_none());
+    assert_eq!(dc.get_encoded(1), Some(unit(2)));
+}
+
+#[test]
+fn a_segment_needs_staging_space_above_the_disk_reserve() {
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path(), 1 << 20).unwrap();
+    store(&dc, 1, 1, &ReadFiles::default());
+    dc.set_max_bytes(dc.stats().bytes);
+    let total = 100 << 30;
+    dc.set_disk_space(Some((total, disk_reserve(total))));
+    // The replacement fits the quota, but even a temporary copy would breach the reserve.
+    dc.put_encoded(1, unit(2), &ReadFiles::default(), dc.drop_generation());
+    dc.flush();
+    assert_eq!(dc.get_encoded(1), Some(unit(1)));
+    dc.set_disk_space(None);
+    store(&dc, 1, 2, &ReadFiles::default());
+}
+
+#[test]
+fn refused_replacements_leave_a_good_piece_readable() {
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path(), 1 << 20).unwrap();
+    store(&dc, 1, 1, &ReadFiles::default());
+    let since = dc.drop_generation();
+    let mut partial = ReadFiles::default();
+    partial.mark_partial();
+    assert!(!dc.put_encoded(1, unit(2), &partial, since));
+    assert!(!dc.put_encoded(1, EncodedUnit::default(), &ReadFiles::default(), since));
+    let file = dir.path().join("source");
+    let path = file.to_str().unwrap();
+    fs::write(path, b"old").unwrap();
+    let mut stale = source(path);
+    stale.note_since(since);
+    dc.drop_files([path]);
+    dc.flush();
+    assert!(!dc.put_encoded(1, unit(2), &stale, dc.drop_generation()));
+    dc.flush();
     assert_eq!(dc.get_encoded(1), Some(unit(1)));
 }
