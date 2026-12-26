@@ -1318,6 +1318,11 @@ impl GpuContext {
         (budget > 0 && peak > 0 && frame > 0).then_some(effectcraft_render::FrameMemory { budget, peak, frame, reserve })
     }
 
+    /// Forget what earlier renders on this device needed, for [`Self::frame_memory`].
+    pub(crate) fn restart_frame_memory(&self) {
+        self.memcap.restart(self.allocated_bytes());
+    }
+
     /// Bytes held by wgpu's device allocator (`0` on backends that do not report).
     pub(crate) fn allocated_bytes(&self) -> u64 {
         self.device.generate_allocator_report().map_or(0, |r| r.total_allocated_bytes)
@@ -2221,11 +2226,11 @@ impl<'g> Enc<'g> {
         self.steps(1)
     }
 
-    /// Keep a conversion and its reader in one command buffer. A batch split
-    /// between them would submit the write before installing the completion pin.
-    pub(crate) fn record_pair(&mut self, img: &GpuImage) -> &mut wgpu::CommandEncoder {
+    /// Keep a conversion and all its readers in one command buffer. A batch
+    /// split would submit the write before installing the completion pin.
+    pub(crate) fn record_conversion(&mut self, img: &GpuImage, readers: usize) -> &mut wgpu::CommandEncoder {
         self.uses(img);
-        self.steps(2)
+        self.steps(1 + readers)
     }
 
     /// The encoder, to record `n` more steps (passes or copies) on: within this module only,

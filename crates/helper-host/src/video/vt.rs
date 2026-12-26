@@ -323,6 +323,20 @@ impl Trial {
         Ok(())
     }
 
+    pub(super) fn budget_message(&self, reason: &str) -> String {
+        let mut detail = format!("{reason} after {} video bytes in {} samples", self.bytes, self.frames);
+        if let Some(q) = self.expected.vt_quality_permille {
+            detail.push_str(&format!(", quality {q}/1000"));
+        }
+        if let (Some(frames), Some(bytes)) = (self.expected.frames, self.expected.match_video_bytes) {
+            detail.push_str(&format!(", reference {bytes} bytes in {frames} frames"));
+        }
+        if let Some([limit, _]) = self.expected.data_rate_limits {
+            detail.push_str(&format!(", peak {limit} bytes per second"));
+        }
+        detail
+    }
+
     fn confirm(&self, json: &str) -> Result<(), &'static str> {
         let prepared: Prepared = serde_json::from_str(json).map_err(|_| "missing or invalid VT rate v1 receipt")?;
         if prepared.vt_rate_v1 != self.expected || prepared.vt_quality_permille != self.expected.vt_quality_permille {
