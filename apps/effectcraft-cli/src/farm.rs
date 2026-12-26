@@ -98,6 +98,13 @@ impl Scene {
         self.pictures = Some(group_pictures(visits));
     }
 
+    // Bind the exact ordinal-to-timeline mapping, including the destinations
+    // of repeats. Internal renderer keys need not be portable across machines.
+    fn plan_digest(&self) -> io::Result<String> {
+        let plan = self.pictures.as_ref().ok_or_else(|| io::Error::other("missing farm picture plan"))?;
+        Ok(sha256::hex(&serde_json::to_vec(plan).map_err(io::Error::other)?))
+    }
+
     fn count(&self) -> usize {
         self.pictures.as_ref().map_or(self.frames, Vec::len)
     }
@@ -209,7 +216,7 @@ impl Sequence<'_> {
 
 // Rendezvous over a private, operator-authenticated mount. The digest pins the job
 // out of band. Anyone with access to the share can impersonate a participant.
-const PROFILE: &str = concat!("generated-png-v2/", env!("CARGO_PKG_VERSION"));
+const PROFILE: &str = concat!("generated-png-v3/", env!("CARGO_PKG_VERSION"));
 const MAX_PACKET: usize = 2048;
 const MAX_LEASE: usize = 24;
 const IDLE: Duration = Duration::from_secs(30);
@@ -245,6 +252,7 @@ impl<'a> Job<'a> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?;
         let manifest = json!({
             "profile": PROFILE, "comp": scene.id.0, "projectSha256": sha256::hex(bundle),
+            "planSha256": scene.plan_digest()?,
             "run": format!("{}-{}", now.as_nanos(), std::process::id())
         })
         .to_string();
@@ -266,7 +274,11 @@ impl<'a> Job<'a> {
         let id = job["comp"].as_u64().ok_or_else(|| io::Error::other("invalid farm composition"))?;
         let bundle = read_file(&dir.join("project.ecproj"), MAX_PROJECT)?;
         check_pin(&bundle, job["projectSha256"].as_str().unwrap_or_default())?;
-        let scene = Scene::open(&bundle, ItemId(id))?;
+        let mut scene = Scene::open(&bundle, ItemId(id))?;
+        scene.compact();
+        if job["planSha256"] != scene.plan_digest()? || dir.join("stop").try_exists()? {
+            return Err(io::Error::other("different picture plan or closed farm job"));
+        }
         fs::create_dir(dir.join("worker"))?;
         Ok((Self { dir, pin: pin.to_owned() }, scene))
     }
@@ -294,7 +306,7 @@ impl<'a> Job<'a> {
         let digest = scene.render(0)?.digest;
         let us = start.elapsed().as_micros().max(1);
         packet(self.dir, "ready", json!([self.pin, digest, us]))?;
-        let mut end = scene.frames;
+        let mut end = scene.count();
         let mut waiting = Instant::now();
         while !self.stopped()? {
             let Some(lease) = receive(self.dir, &format!("lease-{end}"))? else {
@@ -309,7 +321,7 @@ impl<'a> Job<'a> {
                 if self.stopped()? {
                     break;
                 }
-                let frame = scene.render(index)?;
+                let frame = scene.render_picture(index)?;
                 if self.stopped()? {
                     break;
                 }
@@ -325,7 +337,7 @@ impl<'a> Job<'a> {
     }
 }
 
-// Descending, non-overlapping ranges. The exclusive end doubles as a generation
+// Descending, non-overlapping picture ordinals. The exclusive end doubles as a generation
 // number. Neither side ever accepts a retry under the same lease.
 fn lease_start(lease: &Value, pin: &str, end: usize) -> io::Result<usize> {
     let begin = lease[2].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
@@ -420,7 +432,7 @@ impl<'a> Peer<'a> {
         let issued = Instant::now();
         packet(self.job.dir, &format!("lease-{end}"), json!([self.job.pin, end, begin]))?;
         // Render the first returned frame independently, in parallel with the worker.
-        let sample = Some(scene.render(end - 1)?);
+        let sample = Some(scene.render_picture(end - 1)?);
         self.lease = Some(Lease { begin, end, issued, progress: issued, sample });
         Ok(())
     }
@@ -455,7 +467,7 @@ impl<'a> Peer<'a> {
 // The host consumes a prefix and verifies a descending suffix. If it catches up
 // with the worker, race the remaining frames locally instead of blocking on it.
 fn export(scene: &Scene, sequence: &mut Sequence<'_>, peer: &mut Peer<'_>) -> io::Result<()> {
-    let (mut next, mut end) = (1, scene.frames);
+    let (mut next, mut end) = (1, scene.count());
     while next < end {
         if peer.fallback.is_none() {
             match peer.poll(scene, next, end) {
@@ -504,7 +516,7 @@ pub(super) fn run(cmd: &str, args: &Args) -> io::Result<Value> {
     let id = args.opt("--comp").and_then(|s| s.parse().ok()).ok_or_else(|| io::Error::other("expected numeric --comp"))?;
     let bundle = read_file(Path::new(project), MAX_PROJECT)?;
     let mut scene = Scene::open(&bundle, ItemId(id))?;
-    if cmd == "farm-compact" {
+    if matches!(cmd, "farm-compact" | "farm-host") {
         scene.compact();
     }
     fs::create_dir(out)?;
@@ -528,7 +540,7 @@ pub(super) fn run(cmd: &str, args: &Args) -> io::Result<Value> {
 #[cfg(test)]
 mod tests {
     use effectcraft_engine::color::Label;
-    use effectcraft_engine::project::{Comp, Solid, build};
+    use effectcraft_engine::project::{Comp, Keyframe, Solid, Value as PropertyValue, build};
 
     use super::*;
 
@@ -559,22 +571,38 @@ mod tests {
     fn corrupted_worker_frame_retries_only_the_uncommitted_interval() -> io::Result<()> {
         let rate = FrameRate::FPS_29_97;
         let mut project = Project::default();
-        let mut comp = Comp::new(17, 13, rate, rate.tick_of(12));
+        let mut comp = Comp::new(17, 13, rate, rate.tick_of(18));
         let solid = Solid { width: 17, height: 13, color: [1.0, 0.0, 0.0], pixel_aspect: 1.0 };
         let item = project.add_item("Card", Label::Red, None, ItemKind::Solid(solid));
         let mut layer = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (17, 13), None);
-        layer.in_point = rate.tick_of(6);
+        // Empty lead-in, moving card and held tail. Picture ordinals now
+        // diverge from timeline indices on both sides of the lease boundary.
+        layer.in_point = rate.tick_of(3);
+        let position = layer.props.prop_mut("transform/position").ok_or_else(|| io::Error::other("missing card position"))?;
+        position.keys = vec![
+            Keyframe::new(rate.tick_of(3), PropertyValue::Vec3([3.5, 6.5, 0.0])),
+            Keyframe::new(rate.tick_of(12), PropertyValue::Vec3([12.5, 6.5, 0.0])),
+        ];
         comp.layers.push(layer);
         let id = project.add_item("Main", Label::Sandstone, None, ItemKind::Comp(comp.into()));
         let bundle = project.to_json();
-        let scene = Scene::open(bundle.as_bytes(), id)?;
-        let end = scene.frames;
+        let mut scene = Scene::open(bundle.as_bytes(), id)?;
+        scene.compact();
+        let end = scene.count();
+        assert!(end >= 7 && end < scene.frames);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?;
         let root = std::env::temp_dir().join(format!("ec-farm-{}-{}", std::process::id(), now.as_nanos()));
         fs::create_dir(&root)?;
         let share = root.join("share");
         let host = Job::create(&share, &scene, bundle.as_bytes())?;
         assert!(Job::join(&share, "unrelated").is_err());
+        let original = fs::read(share.join("job.json"))?;
+        let mut changed: Value = serde_json::from_slice(&original).map_err(io::Error::other)?;
+        changed["planSha256"] = json!(sha256::hex(b"other partition"));
+        let changed = changed.to_string();
+        fs::write(share.join("job.json"), &changed)?;
+        assert!(Job::join(&share, &sha256::hex(changed.as_bytes())).is_err());
+        fs::write(share.join("job.json"), original)?;
         let (worker, remote) = Job::join(&share, &host.pin)?;
         assert!(Job::join(&share, &host.pin).is_err());
         packet(&share, "ready", json!([worker.pin, remote.render(0)?.digest, 1]))?;
@@ -582,16 +610,16 @@ mod tests {
         let mut peer = Peer::new(host, first.digest.clone(), 1);
         peer.offer(&scene, 1, end)?;
         for index in (end - 3..end).rev() {
-            worker.submit(index, end, remote.render(index)?)?;
+            worker.submit(index, end, remote.render_picture(index)?)?;
         }
         assert!(!share.join(format!("data-{}", end - 1)).try_exists()?);
         fs::write(share.join(format!("data-{}", end - 3)), b"truncated")?;
-        let mut sequence = Sequence { out: &root, hashes: vec![None; end] };
+        let mut sequence = Sequence { out: &root, hashes: vec![None; scene.frames] };
         sequence.write_picture(&scene, 0, first)?;
         export(&scene, &mut sequence, &mut peer)?;
         assert!(peer.accepted > 0 && peer.fallback.is_some() && worker.stopped()?);
         assert_ne!(sequence.hashes.first(), sequence.hashes.last());
-        for index in 0..end {
+        for index in 0..scene.frames {
             assert_eq!(fs::read(root.join(format!("frame-{index:06}.png")))?, scene.render(index)?.png);
         }
         fs::remove_dir_all(root)
