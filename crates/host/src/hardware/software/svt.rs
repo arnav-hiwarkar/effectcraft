@@ -321,7 +321,7 @@ mod tests {
 
     // Simulate replies left in the socket by a helper that exited cleanly.
     // A successful process exit by itself must never publish a partial movie.
-    fn session(frames: u32) -> io::Result<(Job<'static>, UnixStream)> {
+    pub(super) fn session(frames: u32) -> io::Result<(Job<'static>, UnixStream)> {
         let (wire, other) = UnixStream::pair()?;
         wire.set_read_timeout(Some(POLL))?;
         let child = Command::new("/bin/true").spawn()?;

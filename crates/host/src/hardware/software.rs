@@ -697,6 +697,29 @@ mod tests {
     }
 
     #[test]
+    fn static_svt_needs_a_pin_whole_groups_and_a_cpu_hold_before_startup() {
+        let parse = |api| Software::parse(api, "/unused/effectcraft-svt");
+        assert!(parse("svt-shm-p8-hold").is_some_and(|r| r.is_err()));
+        let api = format!("svt-shm-p8-hold@sha256:{}", "23".repeat(32));
+        let enc = parse(&api).unwrap().unwrap();
+        let av1 = HardwareRequest { frames: 600, keyint: 24, ..request(HardwareCodec::Av1) };
+        assert!(enc.request(&av1).is_ok());
+        for bad in [
+            HardwareRequest { frames: 24, ..av1 },
+            HardwareRequest { frames: 599, ..av1 },
+            HardwareRequest { frames: 624, ..av1 },
+            HardwareRequest { keyint: 1, ..av1 },
+            HardwareRequest { bit_depth: 10, ..av1 },
+            HardwareRequest { width: 127, ..av1 },
+            HardwareRequest { quality: Some(80), ..av1 },
+        ] {
+            assert!(enc.request(&bad).is_err());
+        }
+        let result = enc.open(&av1, Instant::now() + Duration::from_secs(1), None, "", &|_| false);
+        assert!(matches!(result, Err(HardwareRefusal::Declined(why)) if why.contains("static CPU picture")));
+    }
+
+    #[test]
     fn shared_input_requires_a_pin_and_preserves_the_av1_refusals() {
         let parse = |api| Software::parse(api, "/opt/effectcraft-svt");
         assert!(parse("svt-shm-p8").is_some_and(|r| r.is_err()));

@@ -212,3 +212,6 @@ impl HardwareJob for Hold<'_> {
         self.job.reject(why);
     }
 }
+
+#[cfg(test)]
+mod tests;
