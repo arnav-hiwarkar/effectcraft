@@ -5451,6 +5451,73 @@ index 0000000000..156f3d8988
 +        }
 +    }
 +}
+diff --git a/crates/video/src/prores/encode.rs b/crates/video/src/prores/encode.rs
+index f21d37ed50..6c9d9207df 100644
+--- a/crates/video/src/prores/encode.rs
++++ b/crates/video/src/prores/encode.rs
+@@ -146,10 +146,14 @@ impl Encoder {
+             bits_per_mb: self.bits_per_mb(),
+         };
+         let threads = cfg.threads;
++        let t0 = std::time::Instant::now();
+         let prepared: Vec<SliceData> = par_map(threads, &jobs, |&(x, row, sw)| prepare_slice(&src, x, row, sw));
++        let t1 = std::time::Instant::now();
+         let qs = choose_quantisers(&prepared, &src, mb_width * mb_height, threads);
++        let t2 = std::time::Instant::now();
+         let items: Vec<(&SliceData, u8)> = prepared.iter().zip(qs).collect();
+         let slices: Vec<Vec<u8>> = par_map(threads, &items, |&(sd, q)| write_slice(sd, q));
++        eprintln!("LABP prepare {} choose {} write {}", (t1 - t0).as_micros(), (t2 - t1).as_micros(), t2.elapsed().as_micros());
+ 
+         let hdr = FrameHeader {
+             header_size: 0,
+@@ -218,6 +222,7 @@ fn load_block(plane: &[u16], stride: usize, height: usize, x0: usize, y0: usize,
+ /// Rounding offsets for quantisation: nearest for DC, a slight dead zone for AC.
+ const AC_ROUND: f32 = 0.45;
+ 
++#[inline(always)]
+ fn quantise(coeffs: &[[f32; 64]], qmat_inv: &[f32; 64], out: &mut Vec<[i32; 64]>) {
+     out.clear();
+     for c in coeffs {
+@@ -233,6 +238,7 @@ fn quantise(coeffs: &[[f32; 64]], qmat_inv: &[f32; 64], out: &mut Vec<[i32; 64]>
+     }
+ }
+ 
++#[inline(always)]
+ fn encode_component<S: Sink>(s: &mut S, levels: &[[i32; 64]], scan: &[u8; 64]) {
+     let n = levels.len();
+     // DC
+@@ -344,6 +350,7 @@ fn prepare_slice(src: &Source, mb_x: usize, mb_y: usize, mbs: usize) -> SliceDat
+     SliceData { comps: [luma, cb, cr], alpha }
+ }
+ 
++#[inline(always)]
+ fn quantise_all(sd: &SliceData, q: u8, lv: &mut [Vec<[i32; 64]>; 3]) {
+     let inv = [1.0 / (4.0 * qscale(q) as f32); 64];
+     for (c, l) in sd.comps.iter().zip(lv.iter_mut()) {
+@@ -352,6 +359,7 @@ fn quantise_all(sd: &SliceData, q: u8, lv: &mut [Vec<[i32; 64]>; 3]) {
+ }
+ 
+ /// Coded DCT payload bits of a slice at quantiser `q` (components padded to bytes).
++#[inline(never)]
+ fn slice_bits(sd: &SliceData, q: u8) -> u64 {
+     let mut lv = [Vec::new(), Vec::new(), Vec::new()];
+     quantise_all(sd, q, &mut lv);
+@@ -407,6 +415,7 @@ fn choose_quantisers(slices: &[SliceData], src: &Source, total_mbs: usize, threa
+     let budget = (src.bits_per_mb as u64 * total_mbs as u64).saturating_sub(fixed);
+     let mut probes = Probes { slices, threads, tried: Vec::new() };
+     let qg = smallest_fitting(&mut |q| probes.total(q), budget);
++    eprintln!("LABQ {qg} last {} of {budget}", probes.tried.last().map_or(0, |t| t.2));
+     let mut qs = vec![qg; n];
+     let mut cur = probes.take(qg);
+     let total = cur.iter().sum::<u64>();
+@@ -433,6 +442,7 @@ fn choose_quantisers(slices: &[SliceData], src: &Source, total_mbs: usize, threa
+     qs
+ }
+ 
++#[inline(never)]
+ fn write_slice(sd: &SliceData, q: u8) -> Vec<u8> {
+     let mut lv = [Vec::new(), Vec::new(), Vec::new()];
+     quantise_all(sd, q, &mut lv);
 diff --git a/crates/video/src/vp9/encode/lf.rs b/crates/video/src/vp9/encode/lf.rs
 index 6b2b4206c5..75b307329a 100644
 --- a/crates/video/src/vp9/encode/lf.rs
@@ -5731,7 +5798,7 @@ index 25ba6d43e0..9604f86ebb 100644
              }
          }
 diff --git a/crates/video/src/vp9/encode/mod.rs b/crates/video/src/vp9/encode/mod.rs
-index cbd5a5256e..b787eda517 100644
+index cbd5a5256e..adac2a0c9f 100644
 --- a/crates/video/src/vp9/encode/mod.rs
 +++ b/crates/video/src/vp9/encode/mod.rs
 @@ -20,6 +20,8 @@
@@ -5783,7 +5850,15 @@ index cbd5a5256e..b787eda517 100644
      }
  }
  
-@@ -323,7 +326,7 @@ impl Vp9Encoder {
+@@ -294,6 +297,7 @@ impl Vp9Encoder {
+         if y.len() < luma || u.len() < chroma || v.len() < chroma {
+             return empty();
+         }
++        let t0 = std::time::Instant::now();
+         let key = self.is_key_due(force_key);
+         let qidx = self.pick_qidx(key);
+         let lossless = qidx == 0;
+@@ -323,7 +327,7 @@ impl Vp9Encoder {
              max_log2 += 1;
          }
          max_log2 -= 1;
@@ -5792,7 +5867,7 @@ index cbd5a5256e..b787eda517 100644
          let quant = Quant { dcq: DC_QLOOKUP[qidx as usize], acq: AC_QLOOKUP[qidx as usize], lossless, round_dc: 0.5, round_ac: 0.38 };
          let step = AC_QLOOKUP[qidx as usize] as f64 / 8.0;
          let lambda_sse = 0.35 * step * step;
-@@ -335,30 +338,34 @@ impl Vp9Encoder {
+@@ -335,30 +339,40 @@ impl Vp9Encoder {
                  .map(|r| std::array::from_fn::<_, 3, _>(|i| mc::RefPlane { data: &r[i].rec, stride: r[i].w, w: r[i].vis_w, h: r[i].vis_h }))
          };
          let prev = (!key && self.mvs.len() == mi_cols * mi_rows).then_some(&self.mvs[..]);
@@ -5817,6 +5892,7 @@ index cbd5a5256e..b787eda517 100644
 -        let (compressed, used) = probs::compressed_header(&defaults, &wanted, lossless, !key);
 -        let tiles: Vec<Vec<u8>> = writers.iter().map(|wr| wr.emit(&used)).collect();
 +        let phases = refs.as_ref().map(|r| mc::PhasePlanes::new(r[0], 48));
++        let t1 = std::time::Instant::now();
 +        let fp = tile::FrameParams {
 +            planes: &planes,
 +            tiles,
@@ -5831,6 +5907,7 @@ index cbd5a5256e..b787eda517 100644
 +            lambda_sse,
 +        };
 +        let tile::Coded { rec, mi, symbols } = tile::code(&fp);
++        let t2 = std::time::Instant::now();
 +        let tile_count = fp.tiles.len();
          drop(fp);
 -        // Loop filter: the level with the least error against the source.
@@ -5840,17 +5917,21 @@ index cbd5a5256e..b787eda517 100644
 +            plane.rec = rec;
 +        }
 +        let grid = (mi_rows, mi_cols);
++        let t3 = std::time::Instant::now();
 +        let filter = || {
 +            let level = if lossless || !self.cfg.loop_filter { 0 } else { filter_luma(&mut planes[0], &mi, grid, qidx, key) };
++            let luma = t3.elapsed().as_micros();
 +            let chroma = planes.iter_mut().enumerate().skip(1).collect();
 +            par::map(chroma, |(i, p): (usize, &mut Plane)| lf::filter_plane(&mut p.rec, p.w, i, &mi, grid, level));
-+            level
++            (level, luma, t3.elapsed().as_micros())
 +        };
-+        let (level, (compressed, tiles)) = par::join(filter, || write_tiles(&symbols, tile_count, lossless, key));
++        let ((level, luma, all), ((compressed, tiles), write)) =
++            par::join(filter, || (write_tiles(&symbols, tile_count, lossless, key), t3.elapsed().as_micros()));
++        let t4 = std::time::Instant::now();
          // Uncompressed header.
          let mut bw = BitWriter::new();
          bw.write_bits(2, 2); // frame_marker
-@@ -423,6 +430,9 @@ impl Vp9Encoder {
+@@ -423,82 +437,164 @@ impl Vp9Encoder {
          }
          // State for the next frame.
          self.mvs = mi.iter().map(|m| if m.inter { m.mv } else { Mv::ZERO }).collect();
@@ -5860,7 +5941,16 @@ index cbd5a5256e..b787eda517 100644
          self.reference = Some(planes);
          self.frames += 1;
          self.since_key = if key { 1 } else { self.since_key + 1 };
-@@ -431,74 +441,145 @@ impl Vp9Encoder {
+         self.rc_update(key, qidx, out.len());
++        eprintln!(
++            "LABV setup {} code {} filterluma {luma} filter {all} write {write} join {} rest {} bytes {}",
++            (t1 - t0).as_micros(),
++            (t2 - t1).as_micros(),
++            (t4 - t3).as_micros(),
++            t4.elapsed().as_micros(),
++            out.len()
++        );
+         EncodedFrame { data: out, key, q_idx: qidx, filter_level: level }
      }
  }
  
@@ -6059,7 +6149,7 @@ index cbd5a5256e..b787eda517 100644
  }
  
  /// The alpha channel as a luma plane (full range) with neutral chroma — the second VP9 stream of
-@@ -527,4 +608,82 @@ mod tests {
+@@ -527,4 +623,82 @@ mod tests {
          }
          assert!(!enc.encode_frame(&[128; 256], &[128; 64], &[128; 64], true).is_empty());
      }
