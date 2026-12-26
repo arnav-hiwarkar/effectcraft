@@ -57,6 +57,7 @@ impl Packets {
 }
 
 enum Proof {
+    Changed,
     Cold,
     Probe { packets: Packets, last: (Picture, Option<Picture>), permit: Permit },
     Stable { packets: Packets, _permit: Permit },
@@ -103,8 +104,10 @@ impl Shared {
         let current = Source::new(source.0, source.1);
         let repeated = self.previous.as_ref().zip(current.as_ref()).is_some_and(|(a, b)| a.same(b));
         self.previous = current;
-        if offset == 0 || !repeated {
+        if offset == 0 {
             self.proof = Proof::Cold;
+        } else if !repeated {
+            self.proof = Proof::Changed;
         }
         if offset == 0 && self.skipped {
             // The physical since-key counters lag the display clock. A fresh
@@ -120,8 +123,15 @@ impl Shared {
             return Ok(packets.timed(rate, k));
         }
         let frame = submit(color, alpha)?;
-        if repeated && offset > 0 && offset + 1 < interval && !matches!(self.proof, Proof::Declined) {
-            self.observe(color, alpha.as_ref(), &frame);
+        if repeated && offset > 0 {
+            // Ignore two-frame runs after edits (e.g. doubled footage).
+            // Reserve space only with room to confirm AND replay a packet.
+            match self.proof {
+                Proof::Changed => self.proof = Proof::Cold,
+                Proof::Cold if offset + 2 < interval => self.observe(color, alpha.as_ref(), &frame),
+                Proof::Probe { .. } if offset + 1 < interval => self.observe(color, alpha.as_ref(), &frame),
+                _ => {}
+            }
         }
         Ok(frame)
     }
@@ -268,7 +278,7 @@ mod tests {
         let mut edited = vec![255; 153];
         edited[152] = 0;
         let other = Arc::new(Pixels::Vp9Alpha(planes(), edited));
-        for k in 0..35 {
+        for k in 0..45 {
             if k == 6 {
                 // An unshared edit must invalidate the old proof even when
                 // the caller supplies the preceding allocation as a hint.
@@ -281,10 +291,16 @@ mod tests {
                 let Proof::Probe { last: (_, Some(matte)), .. } = &mut fast.shared.as_mut().unwrap().proof else { panic!("missing probe") };
                 matte[0][152] ^= 1;
             }
-            if k == 20 {
-                fast.shared.as_mut().unwrap().acquire = |_| None;
+            if k == 22 {
+                // Conversely, matching reconstructions alone do not prove
+                // identical motion maps. Require the actual packet too.
+                let Proof::Probe { packets, .. } = &mut fast.shared.as_mut().unwrap().proof else { panic!("missing probe") };
+                *packets.alpha.as_mut().unwrap().last_mut().unwrap() ^= 1;
             }
             if k == 30 {
+                fast.shared.as_mut().unwrap().acquire = |_| None;
+            }
+            if k == 40 {
                 owner = Arc::clone(&other);
             }
             let hit = compare(&mut fast, &mut direct, &owner, Some(&owner), k);
@@ -296,5 +312,20 @@ mod tests {
             }
         }
         assert_eq!(POOL.receipt().live, 0);
+    }
+
+    #[test]
+    fn doubled_frames_after_a_cut_and_short_tails_never_request_probe_storage() {
+        let cfg = tracks(false);
+        let mut direct = Vp9Pair::new(&cfg, false, false);
+        let mut fast = Vp9Pair::new(&cfg, false, true);
+        fast.shared.as_mut().unwrap().acquire = |_| panic!("no profitable probe");
+        let mut px = Pixels::Held420(Arc::new(Frame420::Bits8(planes())));
+        for k in 0..10 {
+            if matches!(k, 1 | 3 | 5 | 6) {
+                px = Pixels::Held420(Arc::new(Frame420::Bits8(planes())));
+            }
+            assert!(!compare(&mut fast, &mut direct, &px, None, k));
+        }
     }
 }
