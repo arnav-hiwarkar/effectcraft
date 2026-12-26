@@ -162,12 +162,18 @@ impl<'a> WarpSource<'a> {
     /// Accumulate an affine shutter in row scratch and blend each row once.
     /// A refusal leaves the target unchanged. The caller still owns quantisation.
     pub fn blend_shutter(&mut self, dst: &mut Image, matrices: &[Mat3], opts: &WarpOpts) -> bool {
+        self.blend_shutter_changed(dst, matrices, opts, None).is_some()
+    }
+
+    /// As in [`Self::blend_shutter`], returning a conservative half-open rectangle
+    /// of writes. When the canvas is already quantised to `levels`, restore that
+    /// invariant after blending each row. Never quantise the individual samples.
+    pub fn blend_shutter_changed(&mut self, dst: &mut Image, matrices: &[Mat3], opts: &WarpOpts, levels: Option<f32>) -> Option<[u32; 4]> {
         if opts.mode.is_stencil() || opts.clip.is_some() {
-            return false;
+            return None;
         }
-        let Some(plan) = self.plan_shutter((dst.width, dst.height), matrices, opts.sampling) else { return false };
-        self.draw_shutter(dst, (0, 0), plan, opts);
-        true
+        let plan = self.plan_shutter((dst.width, dst.height), matrices, opts.sampling)?;
+        Some(self.draw_shutter(dst, (0, 0), plan, opts, levels))
     }
 
     /// Render a moving layer or matte over transparent black. Keep only the
@@ -182,7 +188,7 @@ impl<'a> WarpSource<'a> {
         }
         let mut crop = Image::new(w as u32, h as u32);
         let opts = WarpOpts { sampling, opacity, ..Default::default() };
-        self.draw_shutter(&mut crop, (left, top), plan, &opts);
+        self.draw_shutter(&mut crop, (left, top), plan, &opts, None);
         Some((crop, left as u32, top as u32))
     }
 
@@ -215,10 +221,10 @@ impl<'a> WarpSource<'a> {
         Some(ShutterPlan { poses, bounds, weight: 1.0 / matrices.len() as f32 })
     }
 
-    fn draw_shutter(&mut self, dst: &mut Image, (ox, oy): (usize, usize), plan: ShutterPlan, opts: &WarpOpts) {
+    fn draw_shutter(&mut self, dst: &mut Image, (ox, oy): (usize, usize), plan: ShutterPlan, opts: &WarpOpts, levels: Option<f32>) -> [u32; 4] {
         let ShutterPlan { poses, bounds: [left, top, right, bottom], weight } = plan;
         if poses.is_empty() {
-            return;
+            return [0; 4];
         }
         for pose in &poses {
             let (img, tiles) = self.level_at(pose.depth);
@@ -250,28 +256,40 @@ impl<'a> WarpSource<'a> {
         }).collect();
         let stride = dst.width as usize;
         let band = (bottom - top).div_ceil(rayon::current_num_threads().saturating_mul(4));
-        dst.data[(top - oy) * stride..(bottom - oy) * stride].par_chunks_mut(stride).enumerate().with_min_len(band).for_each_init(
-            || vec![[0.0; 4]; right - left],
-            |scratch, (i, dst)| {
-                let y = top + i;
-                let mut span = RowSpan::NONE;
-                for (range, row, count) in &rows {
-                    if range.contains(&y) {
-                        let touched = row.draw(y, scratch, left, &ShutterSum { weight, count: *count });
-                        span.a = span.a.min(touched.a);
-                        span.b = span.b.max(touched.b);
+        dst.data[(top - oy) * stride..(bottom - oy) * stride]
+            .par_chunks_mut(stride)
+            .enumerate()
+            .with_min_len(band)
+            .map_init(
+                || vec![[0.0; 4]; right - left],
+                |scratch, (i, dst)| {
+                    let y = top + i;
+                    let mut span = RowSpan::NONE;
+                    for (range, row, count) in &rows {
+                        if range.contains(&y) {
+                            let touched = row.draw(y, scratch, left, &ShutterSum { weight, count: *count });
+                            span.a = span.a.min(touched.a);
+                            span.b = span.b.max(touched.b);
+                        }
                     }
-                }
-                // A rotated strip may span the entire canvas yet touch very few
-                // columns on this row. Include every filtered tap that wrote,
-                // even the faintest tails, and leave scratch clear for reuse.
-                if span.a < span.b {
+                    // A rotated strip may span the entire canvas yet touch very few
+                    // columns on this row. Include every filtered tap that wrote,
+                    // even the faintest tails, and leave scratch clear for reuse.
+                    if span.a >= span.b {
+                        return [0; 4];
+                    }
                     let sum = &mut scratch[span.a - left..span.b - left];
-                    Image::blend_span(&mut dst[span.a - ox..span.b - ox], sum, (span.a, y), opts.mode, opts.opacity, opts.seed);
+                    let out = &mut dst[span.a - ox..span.b - ox];
+                    Image::blend_span(out, sum, (span.a, y), opts.mode, opts.opacity, opts.seed);
+                    if let Some(l) = levels {
+                        crate::quantize_row(out, l);
+                    }
                     sum.fill([0.0; 4]);
-                }
-            },
-        );
+                    [span.a, y, span.b, y + 1]
+                },
+            )
+            .reduce(|| [0; 4], union)
+            .map(|v| v as u32)
     }
 
     /// A small affine placement on transparent black and its canvas origin. One
@@ -1875,6 +1893,46 @@ mod tests {
                 }
                 assert!(source.blend_shutter(&mut actual, &matrices, &opts));
                 assert!(actual.data.iter().zip(&expected.data).all(|(p, q)| p.map(f32::to_bits) == q.map(f32::to_bits)), "{sampling:?} {mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn shutter_rounds_only_after_blending_and_reports_all_changed_pixels() {
+        let src = test_image(13, 9, 17).crop(-37, -23, 97, 67);
+        let poses = [
+            Mat3::translate(vec2(7.75, 3.25)),
+            Mat3::translate(vec2(69.25, 9.0)) * Mat3::rotate_deg(58.0),
+            Mat3::translate(vec2(-250.0, 3.25)),
+        ];
+        let mut source = WarpSource::new(&src);
+        let mut sum = Image::new(119, 93);
+        for m in &poses {
+            accumulate_warp(&mut sum, &src, m, Sampling::Bilinear, 1.0 / poses.len() as f32);
+        }
+        for levels in [255.0, 32768.0] {
+            let mut base = test_image(sum.width, sum.height, 5);
+            let width = sum.width as usize;
+            for row in base.data.chunks_mut(width) {
+                crate::quantize_row(row, levels);
+            }
+            for mode in [BlendMode::Normal, BlendMode::Screen, BlendMode::DancingDissolve] {
+                let opts = WarpOpts { mode, opacity: 0.71, seed: 117, ..Default::default() };
+                let mut expected = base.clone();
+                expected.blend_from(&sum, mode, opts.opacity, opts.seed);
+                for row in expected.data.chunks_mut(width) {
+                    crate::quantize_row(row, levels);
+                }
+                let mut actual = base.clone();
+                let [l, t, r, b] = source.blend_shutter_changed(&mut actual, &poses, &opts, Some(levels)).unwrap();
+                assert!(l > 0 && t > 0 && r < sum.width && b < sum.height);
+                for (i, (p, q)) in actual.data.iter().zip(&expected.data).enumerate() {
+                    assert_eq!(p.map(f32::to_bits), q.map(f32::to_bits), "{levels} {mode:?} at {i}");
+                    if p != &base.data[i] {
+                        let (x, y) = ((i % width) as u32, (i / width) as u32);
+                        assert!((l..r).contains(&x) && (t..b).contains(&y));
+                    }
+                }
             }
         }
     }
