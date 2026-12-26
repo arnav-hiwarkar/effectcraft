@@ -1,3 +1,5 @@
+pub(crate) mod content;
+
 use rayon::iter::IntoParallelIterator;
 use std::cell::RefCell;
 
@@ -419,29 +421,6 @@ impl<'a> Renderer<'a> {
         Some(())
     }
 
-    /// The layer's source drawn at each of `times` and averaged (premultiplied) on the union of
-    /// their bounds. Content that also changes its raster scale within the shutter, or would need
-    /// an outsized buffer, is drawn once.
-    pub(crate) fn blurred_source(&self, ctx: &EvalCtx, layer: &Layer, times: &[Tick]) -> Option<Buf> {
-        let bufs: Vec<Buf> = times.iter().filter_map(|t| self.source(&ctx.at(*t), layer)).collect();
-        let scale = bufs.first()?.scale;
-        // Pixel = layer point × scale + offset: with the largest offset every buffer lands at
-        // x + (off - its offset) ≥ 0.
-        let off = [0, 1].map(|i| bufs.iter().map(|b| b.offset[i]).fold(f64::MIN, f64::max));
-        let w = bufs.iter().map(|b| off[0] - b.offset[0] + b.img.width as f64).fold(0.0, f64::max).ceil();
-        let h = bufs.iter().map(|b| off[1] - b.offset[1] + b.img.height as f64).fold(0.0, f64::max).ceil();
-        if bufs.iter().any(|b| (b.scale - scale).abs() > 1e-9) || !(w * h).is_finite() || w * h > (1u64 << 26) as f64 {
-            return self.source(ctx, layer);
-        }
-        let mut acc = Image::new(w as u32, h as u32);
-        let k = 1.0 / bufs.len() as f32;
-        for b in &bufs {
-            let m = Mat3::translate(vec2(off[0] - b.offset[0], off[1] - b.offset[1]));
-            effectcraft_raster::accumulate_warp(&mut acc, &b.img, &m, effectcraft_raster::Sampling::Bilinear, k);
-        }
-        Some(Buf { img: acc, offset: off, scale })
-    }
-
     /// A processed-layer cache key that also covers content motion blur (the averaged source
     /// depends on the content at every sub-sample).
     pub(crate) fn content_key(&self, ctx: &EvalCtx, layer: &Layer, key: Option<u64>) -> Option<u64> {
@@ -832,17 +811,18 @@ impl<'a> Renderer<'a> {
         }
         if self.paired_effect_motion(ctx, layer) {
             let canvas = canvas.image();
-            let backdrop = canvas.clone();
+            // The original canvas remains the immutable backdrop until every
+            // sample succeeds. Initialize the scratch image on its first use.
             let mut accumulated = Image::new(canvas.width, canvas.height);
-            let mut sample_canvas = backdrop.clone();
+            let mut sample_canvas = Image { width: canvas.width, height: canvas.height, data: Vec::new() };
             let sampled = self.sample_paired_effect_motion(ctx, layer, |sample, at, weight| {
-                sample_canvas.data.clone_from(&backdrop.data);
+                sample_canvas.data.clone_from(&canvas.data);
                 sample.draw_layer(at, layer, &mut sample_canvas, blank);
-                for (dst, src) in accumulated.data.iter_mut().zip(&sample_canvas.data) {
+                accumulated.data.par_iter_mut().zip(&sample_canvas.data).with_min_len(4096).for_each(|(dst, src)| {
                     for channel in 0..4 {
                         dst[channel] += src[channel] * weight;
                     }
-                }
+                });
                 Some(())
             });
             if sampled.is_some() {
