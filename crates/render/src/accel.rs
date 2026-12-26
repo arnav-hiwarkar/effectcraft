@@ -341,6 +341,13 @@ pub trait Accelerator: Send + Sync {
     /// thumbnails) don't, so they don't advance the pool's clock. Without it the pool never
     /// finds a stale size and keeps its first sizes, dropping newcomers.
     fn frame_end(&self) {}
+    /// A software frame finished without asking this accelerator for work.
+    /// Backends with a shared device can age their caches without waiting for
+    /// other users of the queue. A GPU attempt followed by CPU fallback still
+    /// calls [`Self::frame_end`].
+    fn cpu_frame_end(&self) {
+        self.frame_end();
+    }
     /// A render of many frames (an export) starts: [`Self::frame_memory`] measures its frames
     /// from here, not those the viewer or an earlier export rendered on the same device. Every
     /// job of a Render Queue run calls it.

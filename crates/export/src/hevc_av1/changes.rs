@@ -72,6 +72,17 @@ impl Changes {
         self.0.iter().map(|blocks| std::mem::size_of_val(blocks.as_ref())).sum()
     }
 
+    /// Test one changed block per affected plane before scanning the
+    /// unchanged background. A positive answer still requires matches().
+    pub(super) fn possible(&self, picture: &Planes<u16>) -> bool {
+        self.0.iter().zip([&picture.y, &picture.u, &picture.v]).all(|(blocks, plane)| {
+            let Some(first) = blocks.first() else { return true };
+            let Some(tail) = plane.get(first.offset..) else { return false };
+            let n = tail.len().min(WORDS);
+            n != 0 && tail[..n] == first.words[..n]
+        })
+    }
+
     pub(super) fn matches(&self, base: &Planes<u16>, picture: &Planes<u16>) -> bool {
         self.0.iter().zip([(&base.y, &picture.y), (&base.u, &picture.u), (&base.v, &picture.v)]).all(|(blocks, (a, b))| {
             if a.len() != b.len() {

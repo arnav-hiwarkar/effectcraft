@@ -173,7 +173,7 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            Linux kvazaar-intra@sha256:HEX requires --keyint 1 and requests
                                            experimental ultrafast all-intra HEVC for proxies. Output bytes may change.
                                            Linux kvazaar-holds@sha256:HEX requires --keyint 1 and HEVC quality mode.
-                                           It reuses independent fixed-QP pictures for identical consecutive inputs.
+                                           It can reuse up to two exact input states as independent fixed-QP pictures.
                                            Linux svt-av1-grain8@sha256:HEX requests experimental denoise and
                                            AV1 film grain for noisy footage. This changes pixels and encoded bytes.
                                            Linux svt-av1-scene-grain@sha256:HEX estimates one denoise level
@@ -186,6 +186,9 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            5% aborts publication. This does not establish equal image quality.
                                            For HEVC quality, nvenc-cqp, amf-cqp, qsv-cqp and vaapi-cqp try fixed
                                            luma QP with probe and movie slice checks and the same 5% size guard.
+                                           nvenc-tail-probe tries one CUDA upload for a static ending of up to 600
+                                           frames after a moving intro. CPU render, VBR, no B frames, keyint >= 2.
+                                           Every held picture must match. A late mismatch aborts the export.
                                            nvenc-auto uses composition metadata to try temporal AQ and up to three
                                            lookahead frames for bitrate jobs. Requires VBR, no B frames, keyint >= 7
                                            and no manual NVENC trial. Quality and speed are unmeasured.

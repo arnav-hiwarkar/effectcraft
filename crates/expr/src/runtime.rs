@@ -12,10 +12,13 @@ use effectcraft_keyframe::Value;
 use crate::host::{Key, KeyRead, KeySource, Req, Resp, secs};
 use crate::noise;
 
+mod scripts;
+
+use scripts::Scripts;
+
 const PRELUDE: &str = include_str!("prelude.js");
 /// Message of the error thrown when a request isn't answered yet (never shown to users).
 const PENDING: &str = "\u{1}effectcraft: pending host request";
-const MAX_SCRIPTS: usize = 4096;
 /// Loop iterations one script run may make (per function call): a run re-executes once per
 /// property it reads, so this bounds the time of every pass.
 pub const LOOP_LIMIT: u64 = 1_000_000;
@@ -110,7 +113,7 @@ thread_local! {
 
 struct Runtime {
     ctx: Context,
-    scripts: HashMap<String, Result<Script, String>>,
+    scripts: Scripts,
     begin: JsObject,
     finish: JsObject,
     /// The global names the prelude locks against rebinding (#2133), which an expression may
@@ -364,16 +367,14 @@ impl Runtime {
             .map_err(|e| format!("expression prelude: {e}"))?;
         let locked = locked.as_string().map(|s| s.to_std_string_escaped()).unwrap_or_default().split(' ').filter(|n| !n.is_empty()).map(String::from).collect();
         let finish = func(js_string!("__finish"), &mut ctx)?;
-        Ok(Runtime { ctx, scripts: HashMap::new(), begin, finish, locked })
+        Ok(Runtime { ctx, scripts: Scripts::default(), begin, finish, locked })
     }
 
     fn script(&mut self, text: &str) -> Result<Script, String> {
-        if let Some(s) = self.scripts.get(text) {
-            return s.clone();
-        }
-        if self.scripts.len() >= MAX_SCRIPTS {
-            self.scripts.clear();
-        }
+        self.scripts.get_or_insert_with(text, || Self::compile(text, &self.locked, &mut self.ctx))
+    }
+
+    fn compile(text: &str, locked: &HashSet<String>, ctx: &mut Context) -> Result<Script, String> {
         // A block keeps `let`/`const` local to one evaluation; `{` shares line 1 with the code so
         // error line numbers match the user's text. Errors are rethrown from the script's own
         // frame: boa leaves the stack of the inner frames behind when an exception leaves the
@@ -400,7 +401,7 @@ impl Runtime {
         // object (`(0,f)()`) was tried and dropped: it cannot tell them from the calls a `with` of
         // the user's own supplies a receiver to, and it broke private names (`this.#f()`).
         // The others run as before: `with` slows every name lookup in its body.
-        let own: HashSet<String> = crate::rewrite::written_names(text).into_iter().filter(|n| self.locked.contains(n)).collect();
+        let own: HashSet<String> = crate::rewrite::written_names(text).into_iter().filter(|n| locked.contains(n)).collect();
         let code = crate::rewrite::rewrite(text);
         let src = if own.is_empty() {
             format!("try{{{code}\n}}catch(__e){{throw __e}}")
@@ -410,9 +411,7 @@ impl Runtime {
             let props = sorted.iter().map(|n| format!("{n}:{{value:{n},writable:true,enumerable:true}}")).collect::<Vec<_>>().join(",");
             format!("try{{with(Object.create(null,{{{props}}})){{{code}\n}}}}catch(__e){{throw __e}}")
         };
-        let s = Script::parse(Source::from_bytes(src.as_bytes()), None, &mut self.ctx).map_err(|e| format_error(&e.to_string(), line_count(text)));
-        self.scripts.insert(text.to_string(), s.clone());
-        s
+        Script::parse(Source::from_bytes(src.as_bytes()), None, ctx).map_err(|e| format_error(&e.to_string(), line_count(text)))
     }
 
     fn run(&mut self, text: &str, b: &Begin) -> Run {

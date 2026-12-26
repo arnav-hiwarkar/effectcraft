@@ -17,7 +17,7 @@ mod planar;
 pub(crate) use obu::next as next_obu;
 
 pub use hevc_order::HevcOrder;
-pub use planar::SharedI420;
+pub use planar::{SharedI420, WeakI420};
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -256,6 +256,19 @@ pub trait HardwareVideo: Send + Sync {
         _one_picture: &dyn Fn(std::time::Duration) -> bool,
     ) -> std::result::Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         self.open(request, stop)
+    }
+
+    /// A provider able to stop raw writes after a changing intro can
+    /// request the bounded final run length, including its real anchor.
+    /// Zero means no usable hint. Every movie submission still occurs.
+    fn open_with_picture_hints<'a>(
+        &'a self,
+        request: &HardwareRequest,
+        stop: Option<&'a AtomicBool>,
+        one_picture: &dyn Fn(std::time::Duration) -> bool,
+        _tail: &dyn Fn(std::time::Duration) -> u64,
+    ) -> std::result::Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+        self.open_with_hold_hint(request, stop, one_picture)
     }
 
     /// Take the whole request or refuse it. `stop` is the export's stop request; every wait here and
@@ -580,7 +593,7 @@ impl InputTraffic {
         }
         let shared = self.shared_i420.load(Ordering::Relaxed);
         if shared != 0 {
-            summary.push_str(&format!(", {shared} shared I420 inputs ({} staging bytes avoided, pipe transfer remains)", u128::from(shared) * bytes));
+            summary.push_str(&format!(", {shared} shared I420 inputs ({} shared bytes, pipe traffic depends on replay)", u128::from(shared) * bytes));
         }
         if mapped != 0 {
             summary.push_str(&format!(", {mapped} from GPU mappings ({} bytes borrowed, helper transfer remains)", u128::from(mapped) * bytes));
@@ -624,7 +637,9 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
         };
         let hint = std::cell::OnceCell::new();
         let one_picture = |budget| *hint.get_or_init(|| cx.one_movie_picture(request.frames, budget));
-        let job = hook.open_with_hold_hint(&request, cx.job.options.stop, &one_picture)?;
+        let suffix = std::cell::OnceCell::new();
+        let tail = |budget| *suffix.get_or_init(|| cx.movie_tail(request.frames, budget));
+        let job = hook.open_with_picture_hints(&request, cx.job.options.stop, &one_picture, &tail)?;
         let hardware = Hardware::new(job, &request, codes, cx.project.settings.bit_depth).map_err(HardwareRefusal::Declined)?;
         #[cfg(not(target_arch = "wasm32"))]
         let hardware = Hardware { _grant: grant, ..hardware };
@@ -795,6 +810,8 @@ impl Hardware<'_> {
                     .map_err(|why| format!("invalid video slice header: {why}"))?;
                 if let Some(b1) = &mut self.b1 {
                     b1.observe(packet, slice.as_ref(), self.rate)?;
+                } else if self.job.uses_hardware_api() {
+                    self.readback.delivery(packet.data.len(), packet.cto, self.samples.reorder, self.rate);
                 }
             }
             if self.traffic.probe.is_some() {
@@ -1378,6 +1395,34 @@ mod tests {
         let weak = Arc::downgrade(&a);
         drop(a);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn held_surfaces_require_a_live_equal_picture_and_an_enabled_comparison() {
+        let owned = |last| {
+            let mut bytes = vec![16; 6144];
+            bytes[6143] = last;
+            Arc::new(Pixels::ByteSurface(ByteSurface::Nv12, bytes))
+        };
+        let (mut held, r) = delayed_surface_job(5, true);
+        let first = owned(128);
+        let next = owned(128);
+        held.encode_shared(&first, 0, None).unwrap();
+        held.encode_shared(&next, 1, None).unwrap();
+        drop(first);
+        held.encode_shared(&next, 2, None).unwrap();
+        // A changed final chroma byte and then an expired reference both
+        // require fresh uploads, even though the latter has equal bytes.
+        held.encode_shared(&owned(129), 3, None).unwrap();
+        held.encode_shared(&owned(129), 4, None).unwrap();
+        assert_eq!(held.traffic.surface.load(Ordering::Relaxed), 3);
+        assert_eq!(held.traffic.repeated.load(Ordering::Relaxed), 2);
+        assert_eq!(held.samples.submitted, r.frames);
+        let (mut ordinary, _) = delayed_surface_job(2, true);
+        ordinary.compare = None;
+        ordinary.encode_shared(&next, 0, None).unwrap();
+        ordinary.encode_shared(&owned(128), 1, None).unwrap();
+        assert_eq!(ordinary.traffic.repeated.load(Ordering::Relaxed), 0);
     }
 
     #[test]

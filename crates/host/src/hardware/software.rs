@@ -137,6 +137,9 @@ impl Software {
     }
 
     pub fn name(&self) -> &'static str {
+        if matches!(self.shared, Some(svt::Preset::P8Hold)) {
+            return "SVT-AV1 static group replay";
+        }
         if self.shared.is_some() {
             return "SVT-AV1 shared input";
         }
@@ -209,6 +212,11 @@ impl Software {
             threads,
         };
         request.validate().map_err(|e| e.to_string())?;
+        if matches!(self.shared, Some(svt::Preset::P8Hold))
+            && (request.frames > 600 || request.keyint < 2 || request.frames / request.keyint < 2 || !request.frames.is_multiple_of(request.keyint))
+        {
+            return Err("SVT hold needs at least two whole groups of two or more frames, at most 600 frames total".into());
+        }
         if self.loop_seed {
             aom_loop::validate(request)?;
         }
@@ -235,10 +243,20 @@ impl Software {
         stop: Option<&'a AtomicBool>,
         earlier: &str,
         graphics: bool,
+        one_picture: &dyn Fn(Duration) -> bool,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         let declined = HardwareRefusal::Declined;
         let (request, name) = self.tuned(self.request(r).map_err(declined)?, graphics);
         if let Some(preset) = self.shared {
+            if matches!(preset, svt::Preset::P8Hold) {
+                let proven = one_picture(by.saturating_duration_since(Instant::now()));
+                if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                    return Err(HardwareRefusal::Stopped);
+                }
+                if !proven || Instant::now() >= by {
+                    return Err(declined("SVT hold could not establish one static CPU picture within the startup budget".into()));
+                }
+            }
             let expected_sha256 = self.pin.ok_or_else(|| declined("missing SVT helper pin".into()))?;
             let install = Install { executable: &self.program, expected_sha256 };
             return svt::open(preset, install, request, r, by, stop, earlier);
@@ -273,7 +291,7 @@ impl Software {
             format!(", trial signalled 8/{d}, coded {coded_width}×{}, output {}×{}", r.height, r.width, r.height)
         });
         let rate = match request.provider.fixed_qp() {
-            Some(qp) => format!("fixed luma QP {qp}, exact adjacent holds eligible"),
+            Some(qp) => format!("fixed luma QP {qp}, up to two exact picture states eligible"),
             None => format!("{} kbps requested", request.target_kbps),
         };
         let description = format!(
@@ -372,7 +390,7 @@ impl Trial {
         let mut last_key = 0;
         for (i, packet) in packets.iter().enumerate() {
             let key = if request.provider.is_hevc() {
-                samples.convert(&packet.bytes)?.1
+                samples.convert_hevc(&packet.bytes)?.1
             } else {
                 // Borrow the trial packet. Only the live mux needs an owned sample.
                 effectcraft_export::av1_sample_is_key(av1_sample(&packet.bytes))?
@@ -396,7 +414,7 @@ impl Trial {
             let trial = HardwareRequest { frames: u64::from(request.frames), keyint: request.keyint, ..*r };
             let mut order = HevcOrder::new(&trial, &config)?;
             for packet in packets {
-                let (data, _) = samples.convert(&packet.bytes)?;
+                let (data, _) = samples.convert_hevc(&packet.bytes)?;
                 order.packet(data)?;
             }
             order.complete()?;
@@ -415,7 +433,7 @@ impl Trial {
         let probe = if request.provider.fixed_qp().is_some() {
             let mut first_idr = None;
             for packet in packets {
-                let (data, _) = samples.convert(&packet.bytes)?;
+                let (data, _) = samples.convert_hevc(&packet.bytes)?;
                 r.validate_intra_qp(&config, &data)?;
                 first_idr.get_or_insert(data);
             }
@@ -450,12 +468,20 @@ impl Samples {
         Self { provider, sets: Default::default() }
     }
 
-    fn convert(&mut self, bytes: &[u8]) -> Result<(Vec<u8>, bool), String> {
-        if !self.provider.is_hevc() {
-            let data = av1_sample(bytes);
-            let key = effectcraft_export::av1_sample_is_key(data)?;
-            return Ok((data.to_vec(), key));
+    fn live(&mut self, mut bytes: Vec<u8>) -> Result<(Vec<u8>, bool), String> {
+        if self.provider.is_hevc() {
+            return self.convert_hevc(&bytes);
         }
+        let body = av1_sample(&bytes);
+        let key = effectcraft_export::av1_sample_is_key(body)?;
+        let skip = bytes.len() - body.len();
+        if skip != 0 {
+            drop(bytes.drain(..skip));
+        }
+        Ok((bytes, key))
+    }
+
+    fn convert_hevc(&mut self, bytes: &[u8]) -> Result<(Vec<u8>, bool), String> {
         let mut data = Vec::with_capacity(bytes.len() + 16);
         let mut key = false;
         for nal in nals(bytes) {
@@ -735,11 +761,15 @@ struct Job<'a> {
 }
 
 impl Job<'_> {
-    fn packets(&mut self, from: Vec<Packet>) -> Result<Vec<HardwarePacket>, ExportError> {
+    fn packets(&mut self, batch: holds::Batch) -> Result<Vec<HardwarePacket>, ExportError> {
+        let from = match batch {
+            holds::Batch::Encoded(packets) => packets,
+            holds::Batch::Converted(packets) => return Ok(packets),
+        };
         let mut out = Vec::with_capacity(from.len());
         for packet in from {
             let (data, key) =
-                self.samples.convert(&packet.bytes).map_err(|why| ExportError::Encode(format!("the software encoder's picture {}: {why}", packet.index)))?;
+                self.samples.live(packet.bytes).map_err(|why| ExportError::Encode(format!("the software encoder's picture {}: {why}", packet.index)))?;
             if let Some(groups) = &mut self.groups {
                 if key != packet.index.is_multiple_of(groups.interval) {
                     return Err(ExportError::Encode("the HEVC encoder changed its forced IDR cadence".into()));
@@ -801,14 +831,15 @@ impl HardwareJob for Job<'_> {
         self.groups.as_ref().map_or(0, |g| g.order.reorder())
     }
     fn accepts_shared_i420(&self) -> bool {
-        self.samples.provider.is_hevc() && matches!(self.stream, Session::Running(holds::Session::Pipe { .. }))
+        // Held HEVC compares the immutable input itself. AV1 lending
+        // requires the ordinary pipe, outside loop and SVT transports.
+        matches!(self.stream, Session::Running(_)) && (self.samples.provider.is_hevc()
+            || (!matches!(self.samples.provider, Provider::SvtAv1P10 | Provider::SvtAv1P10Grain8 | Provider::SvtAv1SceneGrain(_))
+                && matches!(self.stream, Session::Running(holds::Session::Pipe { .. }))))
     }
     fn submit_shared_i420(&mut self, picture: SharedI420) -> Result<(), ExportError> {
         self.usable()?;
-        let Session::Running(holds::Session::Pipe { stream, .. }) = &mut self.stream else {
-            return Err(ExportError::Encode("cannot stage a shared picture in a held IDR session".into()));
-        };
-        stream.queue(Limits { stop: self.stop, by: None }, |_| Upload::Shared(picture, 0))?;
+        self.stream.active()?.submit(holds::Input::Shared(&picture), Limits { stop: self.stop, by: None }, &mut self.samples)?;
         Ok(())
     }
     fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<(), ExportError> {
@@ -825,7 +856,7 @@ impl HardwareJob for Job<'_> {
             self.stream = Session::Running(stream);
             self.samples.provider = provider;
         }
-        Ok(self.stream.active()?.submit([y, u, v], limits)?)
+        Ok(self.stream.active()?.submit(holds::Input::Planes([y, u, v]), limits, &mut self.samples)?)
     }
     fn take_packets(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
         self.usable()?;
@@ -870,6 +901,29 @@ mod tests {
         drop(recycle);
         let open = Limits { stop: None, by: None };
         assert!(matches!(stream.submit(open, |_| panic!("disconnected")), Err(Failure::Io(_))));
+    }
+
+    #[test]
+    fn static_svt_needs_a_pin_whole_groups_and_a_cpu_hold_before_startup() {
+        let parse = |api| Software::parse(api, "/unused/effectcraft-svt");
+        assert!(parse("svt-shm-p8-hold").is_some_and(|r| r.is_err()));
+        let api = format!("svt-shm-p8-hold@sha256:{}", "23".repeat(32));
+        let enc = parse(&api).unwrap().unwrap();
+        let av1 = HardwareRequest { frames: 600, keyint: 24, ..request(HardwareCodec::Av1) };
+        assert!(enc.request(&av1).is_ok());
+        for bad in [
+            HardwareRequest { frames: 24, ..av1 },
+            HardwareRequest { frames: 599, ..av1 },
+            HardwareRequest { frames: 624, ..av1 },
+            HardwareRequest { keyint: 1, ..av1 },
+            HardwareRequest { bit_depth: 10, ..av1 },
+            HardwareRequest { width: 127, ..av1 },
+            HardwareRequest { quality: Some(80), ..av1 },
+        ] {
+            assert!(enc.request(&bad).is_err());
+        }
+        let result = enc.open(&av1, Instant::now() + Duration::from_secs(1), None, "", false, &|_| false);
+        assert!(matches!(result, Err(HardwareRefusal::Declined(why)) if why.contains("static CPU picture")));
     }
 
     #[test]
@@ -1148,6 +1202,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn live_av1_keeps_the_packet_allocation_and_rejects_extra_delimiters() {
+        use craft_video::av1;
+
+        let mut encoder = av1::Encoder::new(av1::EncoderConfig::new(64, 64, 30, 1)).unwrap();
+        let mut samples = Samples::new(Provider::AomAv1Realtime10);
+        for level in [40, 90] {
+            let picture = av1::Frame { y: &[level; 4096], u: &[128; 1024], v: &[128; 1024], y_stride: 64, uv_stride: 32 };
+            let encoded = encoder.encode(&picture).unwrap();
+            for prefix in [&[][..], &[0x12, 0][..]] {
+                let input = [prefix, &encoded.data].concat();
+                let allocation = input.as_ptr();
+                let (converted, key) = samples.live(input).unwrap();
+                assert_eq!(converted.as_ptr(), allocation);
+                assert_eq!(converted, encoded.data);
+                assert_eq!(key, encoded.keyframe);
+            }
+            assert!(samples.live([&[0x12, 0, 0x12, 0][..], &encoded.data].concat()).is_err());
+        }
+        assert!(samples.live(vec![0x12, 0, 0x32, 2, 0x30]).is_err());
+    }
+
     /// The parameter sets of a real stream come out as the configuration, and its samples unchanged.
     #[test]
     fn annex_b_becomes_the_samples_and_configuration_of_the_same_movie() {
@@ -1172,7 +1248,7 @@ mod tests {
                 units.extend_from_slice(nal);
                 rest = tail;
             }
-            assert_eq!(samples.convert(&units), Ok((sample.data, sample.keyframe)), "picture {i}");
+            assert_eq!(samples.convert_hevc(&units), Ok((sample.data, sample.keyframe)), "picture {i}");
             if i == 0 {
                 first = units;
             }
@@ -1190,12 +1266,12 @@ mod tests {
         let mut changed = first.clone();
         let last = changed.iter().position(|&b| b == 0x44).expect("a PPS") + 2;
         changed[last] ^= 0x10;
-        assert!(samples.convert(&changed).is_err());
+        assert!(samples.convert_hevc(&changed).is_err());
 
         // The very first live IDR may already disagree with the separate trial process.
         let encoder = Software::parse("kvazaar", "/opt/kvazaar").unwrap().unwrap();
         let packet = Packet { index: 0, grid_pts: 0, picture: effectcraft_software::Picture::HevcIdr, bytes: first };
         let mut trial = Trial::from_packets(encoder.request(&r).unwrap(), &[packet], &r).unwrap();
-        assert!(trial.samples.convert(&changed).is_err());
+        assert!(trial.samples.convert_hevc(&changed).is_err());
     }
 }

@@ -8,7 +8,7 @@ use super::accel::{Accelerator, Backend, CpuFx, FxStep, FxTarget};
 use super::canvas::Canvas;
 use super::disk_cache::Frame8;
 use super::footage::{FootageSource, RenderRead, continuously_rasterised};
-use super::frames::{blend_frames, cineon_frame, content_bounds, field_frame, frame_blend_mode, frame_position, frame_size, interpret_pixels, roi_inside};
+use super::frames::{blend_frames, cineon_frame, content_bounds, field_with, frame_blend_mode, frame_position, frame_size, interpretation, map_image, roi_inside};
 use super::fx_host::{FxHost, essential_overrides, has_essential_overrides, instance_controls};
 use super::opts::{Collapse3d, LayerTiming, MAX_THROUGH, RenderOpts, Through};
 use super::reads::{ReadFiles, ReadLog};
@@ -1788,18 +1788,7 @@ impl<'a> Renderer<'a> {
         let c = self.pipe.media_in(f);
         match self.footage_layout(&img, w, h) {
             FootageLayout::Native { scale } => {
-                let img = match (quantized, &c) {
-                    // A blended frame may already own its pixels. Keep them when the
-                    // native float copy would neither transform nor quantise them.
-                    (_, None) if self.pipe.levels.is_none() => Arc::unwrap_or_clone(img),
-                    (true, _) => self.pipe.copy_converted(&img, c.as_ref()),
-                    (false, Some(c)) => {
-                        let mut img = (*img).clone();
-                        color::convert(&mut img, c);
-                        img
-                    }
-                    (false, None) => (*img).clone(),
-                };
+                let img = self.pipe.native_footage(img, c.as_ref(), quantized);
                 Buf { img, offset: [0.0; 2], scale }
             }
             FootageLayout::Resample { width, height, scale } => {
@@ -2072,7 +2061,7 @@ impl<'a> Renderer<'a> {
             let dominant_upper = f.fields == effectcraft_project::FieldOrder::UpperFirst;
             // Upper field = even lines (0, 2, …).
             let parity = if (i % 2 == 0) == dominant_upper { 0 } else { 1 };
-            return Some(Arc::new(interpret_pixels(&field_frame(&img, parity), f, self.pipe.linear_footage_space(f))));
+            return Some(Arc::new(field_with(&img, parity, interpretation(f, self.pipe.linear_footage_space(f)))));
         }
         // Interpretation is per pixel but not linear: it runs on the frame before resampling.
         let per_pixel = f.invert_alpha || f.linear_light_applies();
@@ -2082,7 +2071,7 @@ impl<'a> Renderer<'a> {
             Some(rows) => self.read(|| self.footage.frame_rows(item, f, t, size, self.pipe.float_curve(f), rows)).map(|img| cineon_frame(img, f))?,
             None => self.footage_frame_raw(ctx, layer, item, f, t, size)?,
         };
-        if per_pixel { Some(Arc::new(interpret_pixels(&img, f, self.pipe.linear_footage_space(f)))) } else { Some(img) }
+        if per_pixel { Some(Arc::new(map_image(img, interpretation(f, self.pipe.linear_footage_space(f))))) } else { Some(img) }
     }
 
     /// The footage frame at source time `t` after frame blending: the average of the source frames one comp frame spans, else a blend of the two neighbouring frames, else the plain frame.
@@ -2106,13 +2095,19 @@ impl<'a> Renderer<'a> {
                 }
                 // Log scans are converted before they blend: the conversion is not linear.
                 let ((a, b), files) = self.recorded(key, |r| {
-                    let frame = |i| r.required(|| r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(i), None, float))).map(|a| cineon_frame(a, f));
+                    let scan = super::frames::scan::Scan::new(f);
+                    let frame = |i| {
+                        let img = r.required(|| r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(i), None, float)))?;
+                        Some(match &scan {
+                            Some(scan) => scan.frame(img),
+                            None => img,
+                        })
+                    };
                     (frame(i), frame(i + 1))
                 });
                 if let (Some(a), Some(b)) = (&a, &b) {
                     let img = blend_frames(mode, a, b, w as f32);
-                    let _kept = self.keep(key, Arc::new(Buf { img: img.clone(), offset: [0.0; 2], scale: 1.0 }), &files);
-                    return Some(Arc::new(img));
+                    return Some(self.retain_blend(key, img, &files));
                 }
                 // Preview can use either neighbour, but never cache it as a complete blend, nor
                 // anything made from it (the layer's input, its buffers, a nested comp's): a
@@ -2125,6 +2120,16 @@ impl<'a> Renderer<'a> {
             }
         }
         self.read(|| self.footage.frame_with(item, f, t, size, float)).map(|img| cineon_frame(img, f))
+    }
+
+    /// Offer the original pixels to the cache. Take them back when storage
+    /// was refused or another worker won the race. In that race the current
+    /// render still uses its own pixels, with the usual combined read log.
+    pub(crate) fn retain_blend(&self, key: Option<u64>, img: Image, files: &Arc<ReadFiles>) -> Arc<Image> {
+        let Some(key) = key else { return Arc::new(img) };
+        let own = Arc::new(Buf { img, offset: [0.0; 2], scale: 1.0 });
+        drop(self.keep(Some(key), own.clone(), files));
+        Arc::new(Arc::unwrap_or_clone(own).img)
     }
 
     /// Is footage layer `layer` read in part ([`Renderer::footage_rows`]).
@@ -2161,9 +2166,9 @@ impl<'a> Renderer<'a> {
             let mut acc: Option<Image> = None;
             let mut total = 0.0;
             let mut complete = true;
+            let scan = super::frames::scan::Scan::new(f);
             for (j, w) in frames {
-                let Some(img) = r.required(|| r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(j), size, float))).map(|a| cineon_frame(a, f))
-                else {
+                let Some(img) = r.required(|| r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(j), size, float))) else {
                     complete = false;
                     r.note_picture_failure(f);
                     continue;
@@ -2173,11 +2178,15 @@ impl<'a> Renderer<'a> {
                     continue;
                 }
                 let wf = w as f32;
-                sum.data.par_iter_mut().zip(img.data.par_iter()).for_each(|(s, p)| {
-                    for (a, b) in s.iter_mut().zip(p) {
-                        *a += b * wf;
-                    }
-                });
+                if let Some(scan) = &scan {
+                    scan.accumulate(sum, &img, wf);
+                } else {
+                    sum.data.par_iter_mut().zip(img.data.par_iter()).for_each(|(s, p)| {
+                        for (a, b) in s.iter_mut().zip(p) {
+                            *a += b * wf;
+                        }
+                    });
+                }
                 total += w;
             }
             (acc, total, complete)
@@ -2203,10 +2212,9 @@ impl<'a> Renderer<'a> {
         // A later render (a strict one too) must retry every sample omitted from a preview: not
         // kept here, nor in the buffers made from it.
         if complete {
-            let _kept = self.keep(key, Arc::new(Buf { img: img.clone(), offset: [0.0; 2], scale: 1.0 }), &files);
-        } else {
-            self.note_partial();
+            return Some(self.retain_blend(key, img, &files));
         }
+        self.note_partial();
         Some(Arc::new(img))
     }
 

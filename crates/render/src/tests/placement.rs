@@ -2,6 +2,30 @@ use super::*;
 use crate::{EvalCtx, NoFootage, RenderOpts, Renderer};
 
 #[test]
+fn solid_geometry_tracks_the_drawn_adaptive_shutter_at_each_scale() {
+    let (mut project, id, mut comp) = setup();
+    comp.enable_motion_blur = true;
+    comp.motion_blur_samples = 2;
+    comp.motion_blur_adaptive_limit = 64;
+    let mut layer = solid(&mut project, &comp, [1.0; 3], 55, 33);
+    layer.switches.motion_blur = true;
+    layer.props.prop_mut("transform/position").unwrap().keys = vec![
+        Keyframe::new(Tick::ZERO, Value::Vec3([0.0; 3])),
+        Keyframe::new(comp.frame_rate.tick_of(2), Value::Vec3([128.0, 0.0, 0.0])),
+    ];
+    let ctx = EvalCtx::new(&project, id, &comp, comp.frame_rate.tick_of(1));
+    let samples = |scale| {
+        let r = Renderer::new(&project, &NoFootage, RenderOpts { scale, motion_blur: true, ..Default::default() });
+        let source = r.layer_source(&ctx, &layer).unwrap();
+        let actual = r.placement(&ctx, &layer, &source);
+        let planned = r.plain_solid_placement(&ctx, &layer).unwrap();
+        assert_eq!(planned.matrices, actual.matrices);
+        planned.matrices.len()
+    };
+    assert!(samples(1.0) > samples(0.25));
+}
+
+#[test]
 fn stationary_placement_still_follows_a_parent_or_separated_position() {
     let (mut p, cid, mut comp) = setup();
     comp.enable_motion_blur = true;
