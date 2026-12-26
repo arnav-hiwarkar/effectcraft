@@ -60,9 +60,9 @@ impl VideoProvider {
 /// A trusted native helper. The command must name an absolute path and speak
 /// the video helper protocol. No executable is discovered or fetched.
 pub struct VideoAdapter {
-    intel: Option<intel::Trial>,
     provider: Option<VideoProvider>,
     command: Box<dyn Fn() -> Command + Send + Sync>,
+    intel: Option<intel::Trial>,
     vt_points: Option<Vec<Point>>,
     translate: bool,
     /// Run this encoder program itself instead of a helper.
@@ -77,9 +77,9 @@ impl VideoAdapter {
 
     fn unnamed(command: impl Fn() -> Command + Send + Sync + 'static) -> Self {
         Self {
-            intel: None,
             provider: None,
             command: Box::new(command),
+            intel: None,
             vt_points: None,
             translate: false,
             #[cfg(target_os = "linux")]
@@ -281,6 +281,14 @@ impl VideoHelperEncoder {
             return software.open(r, by, stop, earlier);
         }
         let mut job = self.try_adapter(adapter, r, by, stop)?;
+        if let Some(trial) = adapter.intel {
+            let receipt = job.opened.bridge.as_ref().and_then(|b| b.requested_intel.as_deref());
+            let detail = trial
+                .describe(receipt, job.opened.reorder, adapter.provider == Some(VideoProvider::Qsv))
+                .ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent encoder trial receipt".into()))?;
+            job.description.push_str(", ");
+            job.description.push_str(&detail);
+        }
         job.description.push_str(earlier);
         Ok(Box::new(job))
     }
@@ -316,11 +324,11 @@ impl VideoHelperEncoder {
             None
         };
         let mut command = (adapter.command)();
-        if let Some(q) = self.vt_quality_permille {
-            command.arg(format!("--vt-quality-permille={q}"));
-        }
         if let Some(trial) = adapter.intel {
             command.arg(trial.argument());
+        }
+        if let Some(q) = self.vt_quality_permille {
+            command.arg(format!("--vt-quality-permille={q}"));
         }
         let mut helper = if adapter.provider.is_some() {
             VideoHelper::start_adapter(command, self.options, by, stop)
@@ -377,7 +385,7 @@ impl VideoHelperEncoder {
                 helper.reject(&reason);
                 return Err(HardwareRefusal::Declined(reason));
             }
-            let mut description = if let Some(provider) = adapter.provider {
+            let description = if let Some(provider) = adapter.provider {
                 if let Err(reason) = r.validate_configuration(&opened.codec_config, opened.reorder) {
                     helper.reject(&reason);
                     return Err(HardwareRefusal::Declined("invalid codec configuration or reorder depth".into()));
@@ -386,14 +394,6 @@ impl VideoHelperEncoder {
             } else {
                 format!("{} ({}, {}), helper {}", device.api, device.name, device.driver, helper.version())
             };
-            if let Some(trial) = adapter.intel {
-                let receipt = opened.bridge.as_ref().and_then(|b| b.requested_intel.as_deref());
-                let detail = trial
-                    .describe(receipt, opened.reorder, api == Some(VideoProvider::Qsv))
-                    .ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent encoder trial receipt".into()))?;
-                description.push_str(", ");
-                description.push_str(&detail);
-            }
             if Instant::now() >= by {
                 return Err(HardwareRefusal::Declined("the video helper did not open in time".into()));
             }

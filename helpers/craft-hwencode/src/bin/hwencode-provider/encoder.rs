@@ -19,7 +19,6 @@ use std::time::{Duration, Instant};
 use craft_hwencode::{Codec, Profile};
 use serde_json::{Value, json};
 
-use super::intel::Trial;
 use super::packets::{Packet, Packets};
 use super::{DELAY, Open, Result, invalid};
 
@@ -68,7 +67,7 @@ impl Rate {
 }
 
 pub(super) struct Install {
-    pub trial: Option<Trial>,
+    pub intel_trial: Option<super::intel::Trial>,
     pub api: &'static str,
     pub rate: Rate,
     pub reorder: bool,
@@ -140,10 +139,9 @@ impl Install {
             Ok("1") if matches!(rate, Rate::Vbr) => true,
             _ => return Err(invalid("expected 0 or 1 hardware B-frames, reordering requires VBR")),
         };
-        let trial = tuning.map(|value| Trial::parse(value, api, intel, reorder)).transpose()?;
         Ok(Self {
-            trial,
             api,
+            intel_trial: tuning.map(|value| super::intel::Trial::parse(value, api, intel, reorder)).transpose()?,
             reorder,
             rate,
             #[cfg(unix)]
@@ -197,7 +195,7 @@ impl Install {
             Profile::Main10 => "main10",
             _ => return Err(invalid("unsupported hardware profile")),
         };
-        if self.trial.is_some() && p.bitrate_kbps == 0 {
+        if self.intel_trial.is_some() && p.bitrate_kbps == 0 {
             return Err(invalid("encoder trial requires a bitrate"));
         }
         let pixels = if p.bit_depth == 10 { "p010le" } else { "nv12" };
@@ -225,7 +223,7 @@ impl Install {
             "amf" => c.args(["-usage", "lowlatency"]),
             _ => c.args(["-async_depth", "1"]),
         };
-        if let Some(trial) = self.trial {
+        if let Some(trial) = self.intel_trial {
             trial.apply(&mut c, self.api)?;
         }
         if self.reorder {

@@ -2,9 +2,9 @@ mod annex;
 mod avc;
 mod encoder;
 mod hevc;
-mod intel;
 mod packets;
 mod picture;
+mod intel;
 #[cfg(windows)]
 mod windows;
 
@@ -462,7 +462,7 @@ pub fn run() -> Result<()> {
                         let config = base64(&job.headers.record()?);
                         say(json!({"op":"encode.opened","job":id,"codec_config":config,
                             "delay":DELAY,"reorder":u32::from(job.reorder),"hardware":true,
-                            "requested_intel":install.trial.map(intel::Trial::label),
+                            "requested_intel":install.intel_trial.map(intel::Trial::label),
                             "provider":install.api,"probe_frames":job.preroll,
                             "profile":job.plan.profile,"bit_depth":job.plan.bit_depth,
                             "requested_rate":install.rate.receipt(&job.plan)}))?;
