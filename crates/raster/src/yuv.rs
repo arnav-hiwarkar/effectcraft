@@ -1,6 +1,8 @@
 //! BT.709 limited-range 4:2:0, the input of the H.264, HEVC, AV1 and VP9 exports. Shared by the
 //! export and by the GPU compositor's tests, which hold its kernel to these functions.
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod dispatch;
 pub mod surface;
 
 #[cfg(test)]
@@ -40,7 +42,7 @@ pub fn luma_chroma<T, const N: usize>(rgba: &[[u8; 4]; N], luma: &mut [T; N], co
 // Split 1/255 into an exact leading term and a small residual. A single
 // rounded reciprocal changes some half codes. The split matches division
 // for every byte and lets SIMD lanes normalize without indexed loads.
-#[cfg(any(test, target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(test, target_arch = "x86_64"))]
 #[inline(always)]
 fn unit(x: u8) -> f32 {
     let t = f32::from(x) * (1.0 / 256.0);
@@ -101,35 +103,25 @@ pub fn yuv420_row_pair_strided<T>(rgba: &[u8], y: &mut [T], stride: usize, u: &m
 }
 
 fn complete_cells<T>([top, bottom]: [&[[u8; 4]]; 2], [yt, yb]: [&mut [T]; 2], [u, v]: [&mut [T]; 2], quantize: &impl Fn(f32) -> T) {
-    let whole = top.len() / BLOCK * BLOCK;
-    if whole != 0 {
-        let src = [&top[..whole], &bottom[..whole]];
-        let dst = [&mut yt[..whole], &mut yb[..whole]];
-        let uv = [&mut u[..whole / 2], &mut v[..whole / 2]];
-        blocks(src, dst, uv, quantize);
-    }
+    let whole = blocks([top, bottom], [&mut *yt, &mut *yb], [&mut *u, &mut *v], quantize);
     let tail = [&top[whole..], &bottom[whole..]];
     let dst = [&mut yt[whole..], &mut yb[whole..]];
     rows::<T, 2>(tail, dst, [&mut u[whole / 2..], &mut v[whole / 2..]], quantize, |x| UNIT8[x as usize]);
 }
 
+/// Return the number of columns actually converted. The source rows bound
+/// every zip even for a patch inside a wider luma destination.
 #[inline]
-fn blocks<T>(src: [&[[u8; 4]]; 2], dst: [&mut [T]; 2], uv: [&mut [T]; 2], quantize: &impl Fn(f32) -> T) {
-    // Pulp caches detection and enters a target-feature function once for
-    // the entire run. Only loops inlined inside that boundary use AVX2/NEON.
+fn blocks<T>(src: [&[[u8; 4]]; 2], dst: [&mut [T]; 2], uv: [&mut [T]; 2], quantize: &impl Fn(f32) -> T) -> usize {
+    let width = src[0].len();
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    {
-        let arch = pulp::Arch::new();
-        if !matches!(arch, pulp::Arch::Scalar) {
-            // One vector of chroma per block, two vectors of luma per row.
-            const WIDTH: usize = if cfg!(target_arch = "aarch64") { BLOCK / 2 } else { BLOCK };
-            return arch.dispatch(
-                #[inline(always)]
-                || rows::<T, WIDTH>(src, dst, uv, quantize, unit),
-            );
-        }
+    if let Some(cpu) = dispatch::detect(width) {
+        return dispatch::planar(cpu, src, dst, uv, quantize);
     }
-    rows::<T, BLOCK>(src, dst, uv, quantize, |x| UNIT8[x as usize]);
+    if width >= BLOCK {
+        rows::<T, BLOCK>(src, dst, uv, quantize, |x| UNIT8[x as usize]);
+    }
+    width / BLOCK * BLOCK
 }
 
 /// [`yuv420_row_pair`] in blocks of `N` pixels (even).
@@ -159,13 +151,16 @@ pub fn rgba_to_yuv420(rgba: &[u8], w: usize, h: usize, y: &mut Vec<u8>, u: &mut 
 /// BT.709 limited-range 4:2:0 planes at `bits` (8 or 10) from RGBA8 (2×2 chroma average;
 /// alpha ignored). Chroma planes are `ceil(w/2)` × `ceil(h/2)`.
 pub fn rgba_to_yuv420_bits(rgba: &[u8], w: usize, h: usize, bits: u8, y: &mut Vec<u16>, u: &mut Vec<u16>, v: &mut Vec<u16>) {
-    let scale = (1u32 << (bits - 8)) as f32;
-    if matches!(bits, 8 | 10) {
-        // Scale before rounding. Limited range stays inside both code spaces.
-        convert(rgba, w, h, y, u, v, |x| crate::whole(x * scale + 0.5) as u16);
-    } else {
-        let (lo, hi) = (scale, 254.0 * scale + (scale - 1.0));
-        convert(rgba, w, h, y, u, v, |x| (x * scale + 0.5).clamp(lo, hi) as u16);
+    // Keep the two movie scales constant inside each target-feature loop.
+    // Limited-range codes fit both depths. Scale before rounding.
+    match bits {
+        8 => convert(rgba, w, h, y, u, v, |x| crate::whole(x + 0.5) as u16),
+        10 => convert(rgba, w, h, y, u, v, |x| crate::whole(4.0 * x + 0.5) as u16),
+        _ => {
+            let scale = (1u32 << (bits - 8)) as f32;
+            let (lo, hi) = (scale, 254.0 * scale + (scale - 1.0));
+            convert(rgba, w, h, y, u, v, |x| (x * scale + 0.5).clamp(lo, hi) as u16);
+        }
     }
 }
 

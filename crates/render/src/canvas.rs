@@ -45,8 +45,8 @@ impl ByteRows<'_> {
         (self.canvas.width, self.canvas.height)
     }
 
-    /// Fill colour for omitted columns. With a populated base the first
-    /// pixel proposes a fill, verified on both rows before omitting pixels.
+    /// Packed fill colour for omitted columns. A populated base uses
+    /// its first pixel, verified against both rows before omitting pixels.
     pub fn background(&self) -> [u8; 4] {
         let base = self.canvas.shared.as_deref().or(self.canvas.px.as_ref());
         let mut px = [base.and_then(|pixels| pixels.first().copied()).unwrap_or_default()];
@@ -57,26 +57,27 @@ impl ByteRows<'_> {
     /// Two tightly packed rows covering just the returned luma columns.
     /// The sides are even for 4:2:0. Other cells use [`Self::background`].
     pub fn draw_pair(&self, pair: usize, scratch: &mut Vec<[u8; 4]>) -> std::ops::Range<usize> {
-        self.draw(pair, scratch, false)
+        self.pair(pair, scratch, false)
     }
 
-    /// Like [`Self::draw_pair`], but also omit verified flat margins of
-    /// retained or flushed backgrounds. Use [`Self::background`] outside
-    /// the returned columns, even when scratch is empty.
-    pub fn draw_sparse_pair(&self, pair: usize, scratch: &mut Vec<[u8; 4]>) -> std::ops::Range<usize> {
-        self.draw(pair, scratch, true)
+    /// As [`Self::draw_pair`], but allow omitted background columns even on
+    /// a populated canvas. Fill them with [`Self::background`].
+    pub fn draw_pair_compact(&self, pair: usize, scratch: &mut Vec<[u8; 4]>) -> std::ops::Range<usize> {
+        self.pair(pair, scratch, true)
     }
 
-    fn draw(&self, pair: usize, scratch: &mut Vec<[u8; 4]>, sparse: bool) -> std::ops::Range<usize> {
+    fn pair(&self, pair: usize, scratch: &mut Vec<[u8; 4]>, compact: bool) -> std::ops::Range<usize> {
         let (w, h) = self.size();
-        if pair >= h as usize / 2 || w == 0 || !w.is_multiple_of(2) {
+        if w == 0 || pair >= h as usize / 2 || !w.is_multiple_of(2) {
             scratch.clear();
             return 0..0;
         }
         let cols = if let Some(base) = self.canvas.shared.as_deref().or(self.canvas.px.as_ref()) {
             let stride = 2 * w as usize;
             let pixels = &base[pair * stride..(pair + 1) * stride];
-            if sparse {
+            // Compare before packing. Deferred layers must blend with the
+            // premultiplied base, including any nonuniform interior.
+            if compact {
                 effectcraft_raster::warp::draw_sparse_byte_pair_over(&self.canvas.waiting, 2 * pair, pixels, base[0], scratch)
             } else {
                 scratch.clear();
@@ -286,6 +287,31 @@ pub(crate) fn exact_bytes(img: &Image) -> Option<Vec<[u8; 4]>> {
 }
 
 #[test]
+fn compact_rows_require_the_entire_raw_pair_to_match_the_background() {
+    let width = 34;
+    let fill = [37, 61, 80, 119];
+    let mut pixels = vec![fill; 6 * width];
+    // The last pixel of the second row lies beyond four complete blocks.
+    pixels[2 * width - 1][2] = 0;
+    // Uniform, but different from the fill used by the output planes.
+    pixels[2 * width..4 * width].fill([13, 27, 40, 91]);
+    let canvas = Canvas::shared(width as u32, 6, Arc::new(pixels)).unwrap();
+    let rows = canvas.byte_rows(Pack::Over([0.8, 0.2, 0.3])).unwrap();
+    let (mut full, mut compact) = (Vec::new(), Vec::new());
+    for i in 0..3 {
+        assert_eq!(rows.draw_pair(i, &mut full), 0..width);
+        let cols = rows.draw_pair_compact(i, &mut compact);
+        if i == 2 {
+            assert!(cols.is_empty() && compact.is_empty());
+            assert!(full.iter().all(|p| *p == rows.background()));
+        } else {
+            assert_eq!(cols, 0..width);
+            assert_eq!(compact, full);
+        }
+    }
+}
+
+#[test]
 fn sparse_rows_reconstruct_flushed_and_shared_translucent_bases() {
     let width = 130;
     let mut pixels = vec![[37, 61, 80, 119]; 6 * width];
@@ -301,7 +327,7 @@ fn sparse_rows_reconstruct_flushed_and_shared_translucent_bases() {
             let mut sparse = Vec::new();
             for pair in [2, 0, 1, 2] {
                 rows.draw_pair(pair, &mut full);
-                let cols = rows.draw_sparse_pair(pair, &mut sparse);
+                let cols = rows.draw_pair_compact(pair, &mut sparse);
                 assert_eq!(sparse.len(), 2 * cols.len());
                 assert_eq!(cols.is_empty(), pair == 0);
                 assert!(cols.len() < width && cols.start.is_multiple_of(2) && cols.end.is_multiple_of(2));

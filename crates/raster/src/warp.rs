@@ -844,6 +844,12 @@ pub fn draw_warps_region<S: AsRef<Image> + Sync>(mut warps: Vec<Warp<S>>, (x, y)
 /// Return the enclosing 4:2:0 cells as luma columns, with two tightly
 /// packed rows in scratch. An empty range means both rows are clear.
 pub fn draw_byte_pair<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, scratch: &mut Vec<[u8; 4]>) -> std::ops::Range<usize> {
+    draw_byte_pair_on(warps, top, [0; 4], scratch)
+}
+
+/// Like [`draw_byte_pair`], over a uniform premultiplied byte background.
+/// Both rows outside the returned columns retain `fill`.
+pub fn draw_byte_pair_on<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, fill: [u8; 4], scratch: &mut Vec<[u8; 4]>) -> std::ops::Range<usize> {
     let active = warps.iter().filter(|warp| warp.y.start < top.saturating_add(2) && top < warp.y.end);
     scratch.clear();
     let Some(cols) = active.clone().map(|warp| warp.cols.clone()).reduce(|a, b| a.start.min(b.start)..a.end.max(b.end)) else {
@@ -851,7 +857,7 @@ pub fn draw_byte_pair<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, scratch: &
     };
     let cells = (cols.start & !1)..cols.end.next_multiple_of(2);
     if !cells.is_empty() {
-        scratch.resize(2 * cells.len(), [0; 4]);
+        scratch.resize(2 * cells.len(), fill);
         for warp in active {
             warp.band(top, cells.start, scratch, cells.len());
         }
@@ -859,19 +865,18 @@ pub fn draw_byte_pair<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, scratch: &
     cells
 }
 
-/// Enclose all pixels that differ from `fill` in two equal length rows,
-/// retaining at least `required`. Stop at the first occupied block on each
-/// side. Every skipped block must match on both rows, including a short tail.
-pub fn byte_pair_content(pair: &[[u8; 4]], fill: [u8; 4], required: std::ops::Range<usize>) -> std::ops::Range<usize> {
+/// Enclose all pixels that differ from `fill` in two equal length rows.
+/// Stop at the first occupied block on each side. Every skipped block
+/// must match on both rows, including a short tail.
+pub fn byte_pair_content(pair: &[[u8; 4]], fill: [u8; 4]) -> std::ops::Range<usize> {
     const RUN: usize = 16;
     let width = pair.len() / 2;
     let (a, b) = pair.split_at(width);
     let blank = [fill; RUN];
     let mut changed = a.chunks(RUN).zip(b.chunks(RUN)).enumerate().filter_map(|(i, (top, bottom))| {
         let x = i * RUN;
-        let active = x < required.end && required.start < x + top.len();
         let bg = &blank[..top.len()];
-        (active || top != bg || bottom != bg).then_some(x)
+        (top != bg || bottom != bg).then_some(x)
     });
     let Some(first) = changed.next() else { return 0..0 };
     let last = changed.next_back().unwrap_or(first);
@@ -893,19 +898,20 @@ pub fn draw_sparse_byte_pair_over<S: AsRef<Image>>(
     if width == 0 || !base.len().is_multiple_of(4) {
         return 0..0;
     }
-    // If both edges already differ, no pending footprint can narrow
-    // the raw span. Dense footage needs only the original warp traversal.
-    if (base[0] != fill || base[width] != fill) && (base[width - 1] != fill || base[2 * width - 1] != fill) {
+    let changed = byte_pair_content(base, fill);
+    if changed.is_empty() {
+        return draw_byte_pair_on(warps, top, fill, scratch);
+    }
+    // Don't split short pairs or walk the stack twice for small margins.
+    // Four omitted blocks save at least 512 bytes of scratch writes.
+    if width - changed.len() < 64 {
         scratch.extend_from_slice(base);
         draw_byte_pair_over(warps, top, scratch);
         return 0..width;
     }
     let active = warps.iter().filter(|warp| warp.y.start < top.saturating_add(2) && top < warp.y.end);
-    let pending = active.clone().map(|warp| warp.cols.clone()).reduce(|a, b| a.start.min(b.start)..a.end.max(b.end));
-    let cols = byte_pair_content(base, fill, pending.unwrap_or(0..0));
-    if cols.is_empty() {
-        return cols;
-    }
+    let cols = active.clone().fold(changed, |a, warp| a.start.min(warp.cols.start)..a.end.max(warp.cols.end));
+    let cols = (cols.start & !1)..cols.end.next_multiple_of(2).min(width);
     if cols.len() == width {
         scratch.extend_from_slice(base);
     } else {
@@ -1437,11 +1443,18 @@ mod tests {
         let base = [37, 61, 80, 119];
         let mut over = vec![base; 160 * 32];
         draw_warps_bytes(&mut over, 160, &layers, None);
-        // Reconstruct in reverse to catch stale scratch on a blank pair.
-        // The moving copy and seeded blend both start at a nonzero column.
+        // The raw interior alternately encloses the warps or lies inside
+        // them. Reconstruct in reverse to catch stale scratch on a narrower pair.
+        let mut prior = vec![base; 160 * 32];
+        for (i, row) in prior.chunks_exact_mut(160).enumerate() {
+            let x = [36, 116, 64, 67][i % 4];
+            row[x][0] += 1;
+        }
+        let mut expected = prior.clone();
+        draw_warps_bytes(&mut expected, 160, &layers, None);
         let mut compact = Vec::new();
-        for (pair, expected) in over.chunks_exact(320).enumerate().rev() {
-            let cols = draw_sparse_byte_pair_over(&layers, pair * 2, &[base; 320], base, &mut compact);
+        for (pair, (pixels, expected)) in prior.chunks_exact(320).zip(expected.chunks_exact(320)).enumerate().rev() {
+            let cols = draw_sparse_byte_pair_over(&layers, pair * 2, pixels, base, &mut compact);
             assert_eq!(compact.len(), 2 * cols.len());
             assert!(cols.len() < 160);
             let mut restored = [base; 320];
@@ -1459,9 +1472,17 @@ mod tests {
                 assert_eq!(span, &row[cols]);
             }
         }
+        let mut scratch = Vec::new();
+        for (pair, rows) in over.chunks_exact(320).enumerate() {
+            let cols = draw_byte_pair_on(&layers, pair * 2, base, &mut scratch);
+            let mut rebuilt = [base; 320];
+            for (dst, src) in rebuilt.chunks_exact_mut(160).zip(scratch.chunks_exact(cols.len().max(1))) {
+                dst[cols.clone()].copy_from_slice(src);
+            }
+            assert_eq!(rebuilt.as_slice(), rows);
+        }
         let mut reference = vec![[0; 4]; 160 * 32];
         draw_warps_bytes(&mut reference, 160, &layers, None);
-        let mut scratch = Vec::new();
         for (pair, rows) in reference.chunks_exact(320).enumerate() {
             let cols = draw_byte_pair(&layers, pair * 2, &mut scratch);
             assert_eq!(scratch.len(), 2 * cols.len());

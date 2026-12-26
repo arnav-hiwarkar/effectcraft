@@ -443,6 +443,10 @@ mod tests {
         let receipt = cx.timing(1.0, 4);
         assert!(receipt.encoder.contains("planned 3 frames, muxed 1"));
         assert_eq!(receipt.reused_frames, 0);
+        assert!(receipt.group_repeats.is_none());
+        let replay = receipt.packet_replay.unwrap();
+        assert!(replay.muxed_frames < replay.planned_frames);
+        assert!(replay.first_miss.is_none(), "an interruption alone does not identify a refused group");
     }
 
     #[test]
