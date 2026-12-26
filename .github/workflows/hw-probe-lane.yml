@@ -26,7 +26,7 @@ jobs:
           sudo apt-get install -qy pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libasound2-dev
       - name: Host protocol and live receipt checks
         if: always()
-        run: cargo test -p effectcraft-helper-host --lib video::
+        run: 'cargo test -p effectcraft-helper-host --lib video::'
       - name: Render through the stand-in processes
         if: always()
-        run: cargo test -p effectcraft-host --test it hardware_video::
+        run: 'cargo test -p effectcraft-host --test it hardware_video::'
