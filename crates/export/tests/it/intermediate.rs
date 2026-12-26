@@ -8,7 +8,7 @@ use effectcraft_keyframe::Value;
 use effectcraft_media::MediaPool;
 use effectcraft_project::{BitDepth, ColorSpace, Comp, ItemId, ItemKind, LayerSource, Project, build};
 use effectcraft_render::passes::block_on;
-use effectcraft_time::Tick;
+use effectcraft_time::{FrameRate, Tick};
 
 fn job<'a>(p: &'a Project, comp: ItemId, pool: &'a MediaPool, settings: &'a RenderSettings, output: &'a OutputModule, path: &'a str) -> Job<'a> {
     Job {
@@ -60,6 +60,8 @@ fn imported_proxy_keeps_every_sample_and_a_profile_change_reencodes() {
     let j = job(&p, id, &pool, &settings, &output, path);
     let report = block_on(movie.export(&j, &mut |_| true)).unwrap();
     assert!(report.timing.encoder.contains("intermediate passthrough"));
+    assert!(!report.timing.encoder.contains("software encoder"));
+    assert!(report.timing.encode_seconds.is_none());
     let bytes = std::fs::read(&dest).unwrap();
     assert_eq!(bytes.as_slice(), movie.bytes().as_ref());
     let mov = craft_media::isobmff::open(bytes.as_slice()).unwrap();
@@ -98,10 +100,16 @@ fn one_changed_parameter_always_defeats_passthrough() {
     crop.crop.left = 1;
     crop.crop.right = -1;
     assert!(!copied(&p, &settings, &crop));
+    let mut resize = output.clone();
+    resize.resize.enabled = true;
+    resize.resize.width = crate::support::W;
+    resize.resize.height = crate::support::H;
+    assert!(!copied(&p, &settings, &resize));
     assert!(!copied(&p, &settings, &OutputModule { channels: Channels::Rgba, ..output.clone() }));
     assert!(!copied(&p, &settings, &OutputModule { audio: AudioOutput::On, ..output.clone() }));
     assert!(!copied(&p, &RenderSettings { field_render: FieldRender::UpperFirst, ..settings.clone() }, &output));
     assert!(!copied(&p, &RenderSettings { resolution: 0.5, ..settings.clone() }, &output));
+    assert!(!copied(&p, &RenderSettings { frame_rate: Some(FrameRate::new(99, 10)), ..settings.clone() }, &output));
     // Identical frame count and coded dimensions do not establish identity.
     let mut edited = p.clone();
     edited.settings.bit_depth = BitDepth::Bpc16;
@@ -116,14 +124,34 @@ fn one_changed_parameter_always_defeats_passthrough() {
     edited.comp_mut(id).unwrap().layers[0].start_time = Tick(1);
     assert!(!copied(&edited, &settings, &output));
     let mut edited = p.clone();
-    let comp = edited.comp_mut(id).unwrap();
-    let extra = build::layer(&mut Project::default(), comp, "Extra", LayerSource::Null, (0, 0), None);
-    comp.layers.push(extra);
+    let spec = effectcraft_effects::find("ec.generate.gradientramp").unwrap();
+    let effect = effectcraft_effects::instantiate(spec, &mut build::Ids(&mut edited.next_id), spec.name, [64.0, 48.0]);
+    edited.comp_mut(id).unwrap().layers[0].props.sub_mut("effects").unwrap().children.push(effect.into());
+    assert!(!copied(&edited, &settings, &output));
+    let mut edited = p.clone();
+    let extra = build::layer(&mut edited, p.comp(id).unwrap(), "Extra", LayerSource::Null, (0, 0), None);
+    edited.comp_mut(id).unwrap().layers.push(extra);
     assert!(!copied(&edited, &settings, &output));
     let mut edited = p.clone();
     let ItemKind::Footage(f) = &mut edited.item_mut(item).unwrap().kind else { panic!("expected footage") };
     f.loop_count = 2;
     assert!(!copied(&edited, &settings, &output));
+}
+
+#[test]
+fn neither_capture_nor_passthrough_can_exceed_the_sink_budget() {
+    let pool = MediaPool::new();
+    let settings = RenderSettings::default();
+    let output = proxy();
+    let (p, id) = crate::support::project(None);
+    let source = job(&p, id, &pool, &settings, &output, "source.mov");
+    assert!(matches!(block_on(ProResIntermediate::render(source, 1, &mut |_| true)), Err(ExportError::Io(_))));
+    let movie = make(&pool, &output);
+    let (p, id, _) = import(&pool, &movie, "clip.mov");
+    let mut j = job(&p, id, &pool, &settings, &output, "deliver.mov");
+    j.options.strict_sink_budget = Some(movie.bytes().len() as u64 - 1);
+    j.sink = Some(&|path, _| assert!(!path.ends_with(".mov"), "published oversized movie"));
+    assert!(matches!(block_on(movie.export(&j, &mut |_| true)), Err(ExportError::Io(_))));
 }
 
 #[test]
