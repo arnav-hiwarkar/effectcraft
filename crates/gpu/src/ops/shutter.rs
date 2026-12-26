@@ -6,6 +6,8 @@ use effectcraft_render::Placement;
 
 use super::{BlendMode, Enc, GpuImage, MatteKind, WarpOptions, WarpPlan, blend_at, blend_full, matte, warp_plan};
 
+mod batch;
+
 struct Shutter {
     origin: [u32; 2],
     size: (u32, u32),
@@ -78,7 +80,17 @@ pub(crate) fn blend(
     if placement.matrices.len() < 2 {
         return None;
     }
-    let Shutter { origin, size: (w, h), plans } = plan((dst.width, dst.height), (src.width, src.height), placement, 1.0)?;
+    // A broad shutter can still avoid all intermediate accumulation
+    // textures. Keep the original half-canvas cutoff for separate warps.
+    let size = (dst.width, dst.height);
+    let limit_area = !(4..=batch::MAX_POSES).contains(&placement.matrices.len());
+    let Shutter { origin, size: (w, h), plans } = plan_warps(size, (src.width, src.height), placement, 1.0, limit_area)?;
+    if let Some(acc) = batch::sum(e, src, &plans, origin, (w, h)) {
+        return Some(blend_at(e, dst, (&acc, origin), mode, opacity, placement.seed, levels));
+    }
+    if u64::from(w) * u64::from(h) * 2 >= u64::from(dst.width) * u64::from(dst.height) {
+        return None;
+    }
     log::trace!(
         target: "effectcraft_gpu",
         "shutter accumulator {w}x{h} at {origin:?} on {}x{}, {} active of {} samples",
@@ -130,7 +142,11 @@ impl<'a> Isolation<'a> {
     }
 
     pub(crate) fn draw(self, e: &mut Enc, clear: &GpuImage, origin: [u32; 2]) -> GpuImage {
-        let local = local_warps(e, self.src, self.crop.plans, origin, clear.clone());
+        let plans = self.crop.plans;
+        let local = match batch::sum(e, self.src, &plans, origin, (clear.width, clear.height)) {
+            Some(sum) => sum,
+            None => local_warps(e, self.src, plans, origin, clear.clone()),
+        };
         if self.at.matrices.len() == 1 {
             return local;
         }
