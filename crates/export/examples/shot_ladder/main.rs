@@ -1,9 +1,9 @@
 //! Native, offline AV1 experiment. See docs/tessera/shot-ladder.md.
 //! Never hand independent sequences to a continuous MP4 or WebM writer.
+mod reuse;
 mod verify;
 
 use std::fs::{self, File};
-use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -120,35 +120,28 @@ fn candidate(dir: &Path, segment: usize, trial: usize) -> PathBuf {
     dir.join(format!("s{segment}-t{trial}.ivf"))
 }
 
-fn measure(dir: &Path, fmt: &Format, source: &mut File, index: usize, segment: &mut Segment, qp: u8) -> Result<()> {
-    let raw = dir.join("source.yuv");
+fn measure(dir: &Path, fmt: &Format, raw: &Path, index: usize, segment: &mut Segment, qp: u8) -> Result<()> {
     let decoded = dir.join("trial.yuv");
     let count = segment.frames.end - segment.frames.start;
-    let bytes = count * fmt.frame_bytes() as u64;
-    if io::copy(&mut source.take(bytes), &mut File::create_new(&raw)?)? != bytes {
-        return Err("short input shot".into());
-    }
     for denom in [8, 10, 12, 14, 16] {
         for quantizer in [qp, qp + 4] {
             let setting = Setting { qp: quantizer, denom };
             let path = candidate(dir, index, segment.trials.len());
             let start = Instant::now();
-            fmt.encode(&raw, &path, setting)?;
+            fmt.encode(raw, &path, setting)?;
             let elapsed = start.elapsed();
             verify::signaling(&path, setting, count)?;
             fmt.decode(&path, &decoded, count)?;
-            let errors = verify::errors(fmt, &raw, &decoded, count)?;
+            let errors = verify::errors(fmt, raw, &decoded, count)?;
             fs::remove_file(&decoded)?;
             let bytes = path.metadata()?.len();
             eprintln!("trial shot={index} qp={quantizer} denom={denom} bytes={bytes} encode_us={}", elapsed.as_micros());
             segment.trials.push(Trial { setting, bytes, errors });
             if segment.class == Class::Unknown {
-                fs::remove_file(raw)?;
                 return Ok(());
             }
         }
     }
-    fs::remove_file(raw)?;
     Ok(())
 }
 
@@ -175,12 +168,17 @@ fn main() -> Result<()> {
     let parent = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let staging = tempfile::tempdir_in(parent.canonicalize()?)?;
     let dir = staging.path();
-    for (index, segment) in segments.iter_mut().enumerate() {
-        measure(dir, &fmt, &mut source, index, segment, qp)?;
-    }
+    let budget = match std::env::var("EFFECTCRAFT_SHOT_REUSE").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("0") => 0,
+        Ok("1") => 1 << 30,
+        _ => return Err("EFFECTCRAFT_SHOT_REUSE must be 0 or 1".into()),
+    };
+    let owners = reuse::sweep(dir, &mut source, fmt.frame_bytes() as u64, &mut segments, budget, |raw, index, shot| {
+        measure(dir, &fmt, raw, index, shot, qp)
+    })?;
     let plan = select(frames, &segments, GUARD)?;
     let joined = dir.join("joined.ivf");
-    verify::join(dir, &fmt, &segments, &plan.trials, frames, &joined)?;
+    verify::join(dir, &fmt, &segments, &owners, &plan.trials, frames, &joined)?;
     let bytes = joined.metadata()?.len();
     let control = plan.control_bytes - 32 * (segments.len() as u128 - 1);
     let selected = plan.bytes - 32 * (segments.len() as u128 - 1);
