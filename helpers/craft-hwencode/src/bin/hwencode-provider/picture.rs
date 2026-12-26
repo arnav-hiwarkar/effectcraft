@@ -1,7 +1,10 @@
 //! Exchange slots contain tightly packed planar Y, U, V. Only the encoder
 //! pipe consumes semiplanar NV12 or P010. Strides and offsets are in bytes.
 use std::fs::File;
+#[cfg(unix)]
 use std::os::unix::fs::FileExt;
+#[cfg(windows)]
+use super::windows::FileExt;
 
 use super::{Open, Result, invalid};
 

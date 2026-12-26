@@ -4,10 +4,15 @@ mod encoder;
 mod hevc;
 mod packets;
 mod picture;
+#[cfg(windows)]
+mod windows;
 
 use std::fs::File;
 use std::io::{self, BufRead, Read, Result, Write};
+#[cfg(unix)]
 use std::os::unix::fs::FileExt;
+#[cfg(windows)]
+use self::windows::FileExt;
 use std::time::{Duration, Instant};
 
 use craft_hwencode::{Codec, Colour, Profile, Range};

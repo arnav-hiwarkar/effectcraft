@@ -1,7 +1,12 @@
 use std::env;
+#[cfg(unix)]
 use std::fs::File;
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Write};
+#[cfg(unix)]
+use std::io::Read;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -64,8 +69,12 @@ impl Rate {
 pub(super) struct Install {
     pub api: &'static str,
     pub rate: Rate,
+    #[cfg(unix)]
     file: File,
+    #[cfg(unix)]
     node: Option<String>,
+    #[cfg(windows)]
+    program: super::windows::Program,
 }
 
 impl Install {
@@ -73,10 +82,14 @@ impl Install {
         let api = match env::var("EFFECTCRAFT_HW_PROVIDER").as_deref() {
             Ok("nvenc") => "nvenc",
             Ok("amf") => "amf",
+            #[cfg(unix)]
             Ok("vaapi") => "vaapi",
+            #[cfg(windows)]
+            Ok("vaapi") => return Err(invalid("VAAPI requires the Linux provider")),
             Ok("qsv") => "qsv",
             _ => return Err(invalid("select nvenc, amf, qsv or vaapi explicitly")),
         };
+        #[cfg(unix)]
         let node = if matches!(api, "qsv" | "vaapi") {
             let path = env::var("EFFECTCRAFT_HW_RENDER_NODE").map_err(|_| invalid("missing DRM render node"))?;
             let suffix = path.strip_prefix("/dev/dri/renderD").ok_or_else(|| invalid("expected a DRM render node"))?;
@@ -92,34 +105,62 @@ impl Install {
             None
         };
         let path = PathBuf::from(env::var_os("EFFECTCRAFT_HW_FFMPEG").ok_or_else(|| invalid("missing encoder path"))?);
-        if !path.is_absolute() || path.file_name().is_none_or(|n| n != "ffmpeg") {
-            return Err(invalid("expected the absolute path of a trusted ffmpeg executable"));
-        }
-        let before = path.symlink_metadata()?;
-        if !before.is_file() || before.mode() & 0o6022 != 0 || before.mode() & 0o111 == 0 {
-            return Err(invalid("expected a protected regular executable"));
-        }
-        let mut file = File::open(path)?;
-        let after = file.metadata()?;
-        let mut magic = [0; 4];
-        file.read_exact(&mut magic)?;
-        if &magic != b"\x7fELF" || (before.dev(), before.ino(), before.mode()) != (after.dev(), after.ino(), after.mode()) {
-            return Err(invalid("expected an unchanged native executable"));
-        }
+        #[cfg(windows)]
+        let program = super::windows::Program::open(path)?;
+        #[cfg(unix)]
+        let file = {
+            if !path.is_absolute() || path.file_name().is_none_or(|n| n != "ffmpeg") {
+                return Err(invalid("expected the absolute path of a trusted ffmpeg executable"));
+            }
+            let before = path.symlink_metadata()?;
+            if !before.is_file() || before.mode() & 0o6022 != 0 || before.mode() & 0o111 == 0 {
+                return Err(invalid("expected a protected regular executable"));
+            }
+            let mut file = File::open(path)?;
+            let after = file.metadata()?;
+            let mut magic = [0; 4];
+            file.read_exact(&mut magic)?;
+            if &magic != b"\x7fELF" || (before.dev(), before.ino(), before.mode()) != (after.dev(), after.ino(), after.mode()) {
+                return Err(invalid("expected an unchanged native executable"));
+            }
+            file
+        };
         let rate = match env::var("EFFECTCRAFT_HW_RATE").as_deref() {
             Err(env::VarError::NotPresent) | Ok("vbr") => Rate::Vbr,
             Ok("cbr") => Rate::Cbr,
             _ => return Err(invalid("expected vbr or cbr for hardware bitrate control")),
         };
-        Ok(Self { api, file, node, rate })
+        Ok(Self {
+            api,
+            rate,
+            #[cfg(unix)]
+            file,
+            #[cfg(unix)]
+            node,
+            #[cfg(windows)]
+            program,
+        })
     }
 
     fn command(&self, p: &Open) -> Result<Command> {
         // Keep this exact descriptor open across spawn. No shell, search,
         // inherited loader settings, plugins, user arguments or file output.
+        #[cfg(unix)]
         let mut c = Command::new(format!("/proc/self/fd/{}", self.file.as_raw_fd()));
+        #[cfg(unix)]
         c.current_dir("/").env_clear().env("LC_ALL", "C");
+        #[cfg(windows)]
+        let mut c = self.program.command();
         c.args(["-nostdin", "-v", "quiet", "-nostats", "-xerror", "-filter_threads", "1"]);
+        #[cfg(windows)]
+        let upload = self.api == "qsv";
+        #[cfg(windows)]
+        if upload {
+            c.args(["-init_hw_device", "qsv=hw:hw,child_device_type=d3d11va", "-filter_hw_device", "hw"]);
+        }
+        #[cfg(unix)]
+        let upload = self.node.is_some();
+        #[cfg(unix)]
         if let Some(node) = &self.node {
             let device = if self.api == "qsv" {
                 format!("qsv=hw:hw,child_device={node},child_device_type=vaapi")
@@ -140,7 +181,7 @@ impl Install {
         c.args(["-noauto_conversion_filters", "-probesize", "32", "-analyzeduration", "1", "-f", "rawvideo", "-pixel_format", pixels]);
         c.args(["-video_size", &format!("{}x{}", p.width, p.height), "-framerate", &format!("{}/{}", p.rate[0], p.rate[1])]);
         c.args(["-i", "pipe:0", "-map", "0:v:0", "-fps_mode", "passthrough"]);
-        if self.node.is_some() {
+        if upload {
             c.args(["-vf", "hwupload=extra_hw_frames=16"]);
         }
         c.args(["-c:v", &format!("{codec}_{}", self.api), "-profile:v", profile, "-bf", "0", "-g", &p.keyint.to_string()]);
