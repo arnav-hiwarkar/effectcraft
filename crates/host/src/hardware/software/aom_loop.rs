@@ -265,6 +265,10 @@ impl HardwareJob for Replay<'_> {
         false
     }
 
+    fn replayed_groups(&self) -> Option<u32> {
+        Some(self.repeated / self.request.keyint)
+    }
+
     fn codec_config(&self) -> &[u8] {
         self.active.codec_config()
     }

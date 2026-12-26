@@ -325,5 +325,5 @@ fn screen_loop_rebuilds_the_changed_group_from_its_first_picture() {
     }
     actual.extend(job.finish().unwrap());
     assert_eq!(actual, expected);
-    assert_eq!(job.repeated, r.keyint);
+    assert_eq!(job.replayed_groups(), Some(1));
 }

@@ -273,6 +273,11 @@ pub trait HardwareJob: Send {
     fn reused_idrs(&self) -> Option<u32> {
         None
     }
+    /// Complete groups replayed from the first closed group by an
+    /// installed software recipe. Excludes the seed and any rebuilt tail.
+    fn replayed_groups(&self) -> Option<u32> {
+        None
+    }
     /// Tight NV12 or P010LE at the negotiated depth. A job accepting
     /// surfaces must continue to accept ordinary planar pictures.
     fn accepts_surface(&self) -> bool {
@@ -626,6 +631,19 @@ impl Hardware<'_> {
                             return Err("invalid fixed-QP IDR reuse count".into());
                         }
                         observed.push_str(&format!(", helper reported {reused} repeated IDRs served without encoding"));
+                    }
+                    if let Some(groups) = self.job.replayed_groups() {
+                        let period = self.samples.keyint as u64;
+                        if self.job.uses_hardware_api()
+                            || self.samples.reorder != 0
+                            || !(2..=300).contains(&period)
+                            || self.samples.submitted / period < 2
+                            || u64::from(groups) >= self.samples.submitted / period
+                        {
+                            return Err("invalid software group replay count".into());
+                        }
+                        let frames = u64::from(groups) * period;
+                        observed.push_str(&format!(", helper reported {groups} replayed groups ({frames} frames)"));
                     }
                     let _ = self.traffic.output.set(observed);
                 }
