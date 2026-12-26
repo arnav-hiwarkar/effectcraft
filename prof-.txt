@@ -1,0 +1,21 @@
+    20.46%  lab      lab                [.] <craft_video::av1::encode::decide::Decider>::motion_search::{closure#4}
+    13.27%  lab      lab                [.] <craft_video::av1::encode::decide::Decider>::motion_search::{closure#3}
+     9.39%  lab      lab                [.] craft_video::av1::encode::pred::predict_inter
+     7.70%  lab      lab                [.] craft_video::av1::encode::transform::forward_2d
+     6.74%  lab      lab                [.] <craft_video::av1::encode::decide::Decider>::try_tx
+     5.20%  lab      lab                [.] <craft_video::av1::encode::pred::HalfPlanes>::band
+     3.90%  lab      lab                [.] craft_video::av1::encode::transform::inverse_2d_n::<5, 8>
+     3.37%  lab      lab                [.] <&mut craft_video::av1::encode::loopfilter::edges::{closure#0}::{closure#0} as core::ops::function::FnMut<(usize,)>>::call_mut
+     3.10%  lab      lab                [.] <craft_video::av1::encode::decide::Decider>::partition
+     2.90%  lab      lab                [.] <craft_video::av1::encode::decide::Decider>::sse
+     2.47%  lab      lab                [.] craft_video::av1::encode::decide::satd8
+     1.57%  lab      lab                [.] craft_video::av1::encode::loopfilter::filter
+     1.30%  lab      libc.so.6          [.] 0x0000000000198c53
+     1.04%  lab      libc.so.6          [.] 0x0000000000198c40
+     1.02%  lab      libc.so.6          [.] 0x000000000019973a
+     1.00%  lab      lab                [.] craft_video::av1::encode::transform::inverse_2d_n::<4, 8>
+     0.98%  lab      lab                [.] craft_video::av1::encode::pred::predict_intra
+     0.81%  lab      lab                [.] av1_lab::main
+     0.75%  lab      libc.so.6          [.] 0x0000000000198f89
+
+

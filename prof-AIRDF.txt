@@ -1,0 +1,22 @@
+    14.01%  lab      lab                [.] <craft_video::av1::encode::decide::Decider>::motion_search::{closure#4}
+    12.26%  lab      lab                [.] <craft_video::av1::encode::decide::Decider>::motion_search::{closure#3}
+     8.55%  lab      lab                [.] craft_video::av1::encode::pred::predict_inter
+     8.22%  lab      lab                [.] <craft_video::av1::encode::pred::HalfPlanes>::band
+     8.06%  lab      lab                [.] craft_video::av1::encode::transform::forward_2d
+     6.29%  lab      lab                [.] <craft_video::av1::encode::decide::Decider>::try_tx
+     5.90%  lab      lab                [.] craft_video::av1::encode::transform::inverse_2d_n::<5, 8>
+     5.68%  lab      lab                [.] <&mut craft_video::av1::encode::loopfilter::edges::{closure#0}::{closure#0} as core::ops::function::FnMut<(usize,)>>::call_mut
+     3.25%  lab      lab                [.] <craft_video::av1::encode::decide::Decider>::sse
+     2.31%  lab      lab                [.] craft_video::av1::encode::decide::satd8
+     2.16%  lab      lab                [.] craft_video::av1::encode::loopfilter::filter
+     2.15%  lab      lab                [.] <craft_video::av1::encode::decide::Decider>::partition
+     1.53%  lab      libc.so.6          [.] 0x000000000019973a
+     1.42%  lab      libc.so.6          [.] 0x0000000000198f89
+     1.26%  lab      lab                [.] av1_lab::main
+     1.12%  lab      lab                [.] <core::ops::range::Range<usize> as core::iter::traits::iterator::Iterator>::fold::<u64, core::iter::adapters::map::map_fold<usize, u64, u64, <craft_video::av1::encode::Encoder>::pick_filter_level::{closure#0}::{closure#0}::{closure#0}, <u64 as core::iter::traits::accum::Sum>::sum<core::iter::adapters::map::Map<core::ops::range::Range<usize>, <craft_video::av1::encode::Encoder>::pick_filter_level::{closure#0}::{closure#0}::{closure#0}>>::{closure#0}>::{closure#0}>
+     1.08%  lab      lab                [.] craft_video::av1::encode::pred::predict_intra
+     1.05%  lab      libc.so.6          [.] 0x0000000000198c53
+     0.88%  lab      libc.so.6          [.] 0x0000000000198c40
+     0.83%  lab      lab                [.] <alloc::vec::Vec<u16> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<u16, core::iter::adapters::map::Map<core::slice::iter::Iter<i16>, <craft_video::av1::encode::pred::HalfPlanes>::band::{closure#3}>>>::from_iter
+
+
