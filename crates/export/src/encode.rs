@@ -98,6 +98,8 @@ pub(crate) fn encode_gop_frame(enc: &mut dyn VideoEncoder, px: &Pixels, k: u64) 
 pub(crate) enum Pixels {
     Rgba(Vec<u8>),
     Yuv420(Yuv420, Frame420),
+    /// One packed picture shared by independent encoders in the same GOP scheduler pass.
+    Held420(Arc<Frame420>),
     /// The HEVC cache can keep the packed planes without retaining the float render.
     Hevc10(Arc<Planes<u16>>),
     ProRes(craft_video::prores::Result<Frame>),
@@ -149,6 +151,7 @@ impl Pixels {
     pub(crate) fn planes(&self, bits: u8, w: u32, h: u32) -> Result<Cow<'_, Frame420>> {
         let frame = match self {
             Pixels::Yuv420(_, frame) => Cow::Borrowed(frame),
+            Pixels::Held420(frame) => Cow::Borrowed(frame.as_ref()),
             Pixels::Rgba(rgba) => {
                 let to = Yuv420::from(if bits > 8 { Codes420::Ten } else { Codes420::Eight });
                 Cow::Owned(to.convert(rgba, w as usize, h as usize))
@@ -225,7 +228,7 @@ impl crate::pipeline::Picture for Pixels {
                 };
                 Some(Pixels::Yuv420(*to, patched))
             }
-            Pixels::Hevc10(_) | Pixels::ProRes(_) => None,
+            Pixels::Held420(_) | Pixels::Hevc10(_) | Pixels::ProRes(_) => None,
         }
     }
 }
