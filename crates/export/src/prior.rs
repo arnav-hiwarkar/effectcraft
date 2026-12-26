@@ -48,12 +48,26 @@ struct Edges {
 /// code, then finish directly in that copy without converting any pair twice.
 pub(crate) fn patch_small_avc(picture: &mut Arc<Pixels>, part: &[u8], rect: PxRect, w: u32) -> bool {
     let Pixels::Yuv420(to, frame) = picture.as_ref() else { return false };
-    // Keep larger shared draws on the parallel patcher.
-    if part.len() > 64 * 1024 {
-        return false;
-    }
+    let width = (rect.x1 - rect.x0) as usize;
     let mut out = Cow::Borrowed(frame);
-    if sparse::apply_eight(&mut out, part, rect, w, &mut [0; 3 * 256]).is_none() {
+    let applied = if width <= 256 && part.len() <= 64 * 1024 {
+        sparse::apply_eight(&mut out, part, rect, w, &mut [0; 3 * 256], true)
+    } else {
+        // Conservative damage can span a whole scanline. Bound the serial
+        // probe to 24 KiB of scratch and at most 1/64 of a larger picture
+        // beyond the small-patch budget. Leave changed bands to Rayon.
+        let Frame420::Bits8(prev) = frame else { return false };
+        if width > 8192 || part.len() > 512 * 1024 || (part.len() > 64 * 1024 && part.len() / 4 > prev.y.len() / 64) {
+            return false;
+        }
+        let mut scratch = Vec::new();
+        if scratch.try_reserve_exact(3 * width).is_err() {
+            return false;
+        }
+        scratch.resize(3 * width, 0);
+        sparse::apply_eight(&mut out, part, rect, w, &mut scratch, false)
+    };
+    if applied.is_none() {
         return false;
     }
     log::trace!(target: "effectcraft_export", "avc420 rect={rect:?} exclusive=false copied={}", matches!(out, Cow::Owned(_)));
@@ -236,6 +250,33 @@ mod tests {
         assert!(!picture.patch_avc(&part, PxRect { x0: 3, ..rect }, size, &mut probe));
         assert!(!picture.patch_avc(&part, rect, (260, 69), &mut probe));
         assert_eq!(picture.planes(8, size.0, size.1).unwrap().as_ref(), &before);
+    }
+
+    #[test]
+    fn wide_avc_damage_shares_equal_codes_and_rejects_a_final_chroma_change() {
+        let to = Yuv420::default();
+        let (w, h) = (3841, 1081);
+        let mut probe = Probe { mode: Some(Mode::Off), previous: None };
+        for rows in [2, 16] {
+            let rect = PxRect { x0: 2, y0: 1080 - rows, x1: 3840, y1: 1080 };
+            let mut rgba = vec![128; w * h * 4];
+            let mut picture = Arc::new(Pixels::Yuv420(to, to.convert(&rgba, w, h)));
+            let queued = Arc::clone(&picture);
+            let mut part = vec![128; 3838 * rows as usize * 4];
+            let end = part.len();
+            part[end - 1] = 0;
+            assert!(picture.patch_avc(&part, rect, (w as u32, h as u32), &mut probe));
+            assert!(Arc::ptr_eq(&queued, &picture));
+            part[end - 4..end - 1].copy_from_slice(&[135, 126, 128]);
+            assert!(!picture.patch_avc(&part, rect, (w as u32, h as u32), &mut probe));
+            assert!(Arc::ptr_eq(&queued, &picture));
+            let Pixels::Yuv420(_, original) = queued.as_ref() else { unreachable!() };
+            assert_eq!(original, &to.convert(&rgba, w, h));
+            crate::pipeline::patch(&mut rgba, &part, rect, w as u32, 4);
+            let Pixels::Yuv420(_, patched) = picture.patched(&part, rect, w as u32).unwrap() else { unreachable!() };
+            assert_ne!(&patched, original);
+            assert_eq!(patched, to.convert(&rgba, w, h));
+        }
     }
 
     #[test]

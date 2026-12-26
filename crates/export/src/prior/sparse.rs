@@ -102,7 +102,7 @@ impl Plan {
             }
             // Keep the direct Eight kernel and its raster-order chroma sum.
             if to.codes == Codes420::Eight {
-                apply_eight(&mut out, packed, t, w, &mut [0; 3 * WIDTH as usize])?;
+                apply_eight(&mut out, packed, t, w, &mut [0; 3 * WIDTH as usize], true)?;
             } else {
                 // Mean chroma and ten-bit rounding belong to the current converter.
                 let tile = to.convert(packed, width, height);
@@ -124,7 +124,8 @@ impl Plan {
 
 /// Stage just one row pair while testing equality. After the first miss the
 /// same kernel can write directly into the private copy, even within a tile.
-pub(super) fn apply_eight(out: &mut Cow<'_, Frame420>, packed: &[u8], t: PxRect, w: u32, scratch: &mut [u8]) -> Option<()> {
+/// With cloning disabled a mismatch returns immediately to the parallel patcher.
+pub(super) fn apply_eight(out: &mut Cow<'_, Frame420>, packed: &[u8], t: PxRect, w: u32, scratch: &mut [u8], clone_on_change: bool) -> Option<()> {
     let (stride, cw) = (w as usize, w.div_ceil(2) as usize);
     let width = t.x1.checked_sub(t.x0)? as usize;
     if width == 0 || !width.is_multiple_of(2) {
@@ -144,6 +145,9 @@ pub(super) fn apply_eight(out: &mut Cow<'_, Frame420>, packed: &[u8], t: PxRect,
         let (top, bottom) = luma.split_at(width);
         if top == &prev.y[y..y + width] && bottom == &prev.y[y + stride..][..width] && cb == &prev.u[c..][..width / 2] && cr == &prev.v[c..][..width / 2] {
             continue;
+        }
+        if !clone_on_change {
+            return None;
         }
         let Frame420::Bits8(dst) = out.to_mut() else { return None };
         dst.y[y..y + width].copy_from_slice(top);
