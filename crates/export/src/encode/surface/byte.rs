@@ -44,7 +44,7 @@ impl ByteSurface {
         Some(dst)
     }
 
-    fn pair(self, rows: (&[[u8; 4]], &[[u8; 4]]), y: &mut [u8], uv: &mut [u8], x: usize) {
+    fn pair(self, rows: (&[[u8; 4]], &[[u8; 4]]), y: &mut [u8], uv: &mut [u8], x: usize) -> Option<()> {
         match self {
             Self::Nv12 => write_pair(rows, y, uv, x, |v| [whole(v + 0.5) as u8]),
             // Scale before rounding. Widening a rounded YUV8 code loses information.
@@ -67,11 +67,11 @@ impl ByteSurface {
         let cell_stride = self.stride(2)?;
         let mut template = [0; 12];
         let (bg_y, bg_uv) = template[..3 * cell_stride].split_at_mut(2 * cell_stride);
-        self.pair((&blank, &blank), bg_y, bg_uv, 0);
+        self.pair((&blank, &blank), bg_y, bg_uv, 0)?;
         let bg_y = bg_y.repeat(w as usize / 2);
         let bg_uv = bg_uv.repeat(w as usize / 2);
         let pairs = y.par_chunks_exact_mut(2 * stride).zip(uv.par_chunks_exact_mut(stride));
-        pairs.enumerate().for_each_init(Vec::new, |scratch, (i, (y, uv))| {
+        pairs.enumerate().try_for_each_init(Vec::new, |scratch, (i, (y, uv))| {
             let cols = rows.draw_pair(i, scratch);
             let cols = crate::encode::rows::trim_pair(scratch, cols, fill);
             if cols.len() != w as usize {
@@ -79,9 +79,10 @@ impl ByteSurface {
                 uv.copy_from_slice(&bg_uv);
             }
             if !cols.is_empty() {
-                self.pair(scratch.split_at(cols.len()), y, uv, cols.start);
+                self.pair(scratch.split_at_checked(cols.len())?, y, uv, cols.start)?;
             }
-        });
+            Some(())
+        })?;
         Some(dst)
     }
 
@@ -119,19 +120,18 @@ impl ByteSurface {
             let band = ((end - top) / 2 / rayon::current_num_threads()).min(16);
             if band > 1 {
                 let bands = y.par_chunks_mut(2 * stride * band).zip(uv.par_chunks_mut(stride * band));
-                bands.zip(rgba.par_chunks(pair * band)).for_each(|((y, uv), src)| self.write_band(src, width, y, uv, stride));
+                bands.zip(rgba.par_chunks(pair * band)).try_for_each(|((y, uv), src)| self.write_band(src, width, y, uv, stride))?;
                 return Some(());
             }
         }
         let pairs = y.par_chunks_exact_mut(2 * stride).zip(uv.par_chunks_exact_mut(stride));
-        pairs.zip(rgba.par_chunks_exact(pair)).for_each(|((y, uv), src)| {
+        pairs.zip(rgba.par_chunks_exact(pair)).try_for_each(|((y, uv), src)| {
             let rows = src.as_chunks::<4>().0.split_at(width);
-            self.pair(rows, y, uv, x);
-        });
-        Some(())
+            self.pair(rows, y, uv, x)
+        })
     }
 
-    fn write_band(self, rgba: &[u8], width: usize, y: &mut [u8], uv: &mut [u8], stride: usize) {
+    fn write_band(self, rgba: &[u8], width: usize, y: &mut [u8], uv: &mut [u8], stride: usize) -> Option<()> {
         let mut previous: Option<(&[u8], &[u8], &[u8])> = None;
         let pairs = y.chunks_exact_mut(2 * stride).zip(uv.chunks_exact_mut(stride));
         for ((y, uv), src) in pairs.zip(rgba.chunks_exact(8 * width)) {
@@ -142,21 +142,22 @@ impl ByteSurface {
                 uv.copy_from_slice(chroma);
                 continue;
             }
-            self.pair(src.as_chunks::<4>().0.split_at(width), y, uv, 0);
+            self.pair(src.as_chunks::<4>().0.split_at(width), y, uv, 0)?;
             previous = Some((src, y, uv));
         }
+        Some(())
     }
 }
 
 #[inline]
-fn write_pair<const N: usize>(rows: (&[[u8; 4]], &[[u8; 4]]), y: &mut [u8], uv: &mut [u8], x: usize, code: impl Fn(f32) -> [u8; N]) {
+fn write_pair<const N: usize>(rows: (&[[u8; 4]], &[[u8; 4]]), y: &mut [u8], uv: &mut [u8], x: usize, code: impl Fn(f32) -> [u8; N]) -> Option<()> {
     let (a, b) = rows;
-    let end = x + a.len();
-    let (yt, yb) = y.split_at_mut(uv.len());
-    let yt = &mut yt.as_chunks_mut::<N>().0[x..end];
-    let yb = &mut yb.as_chunks_mut::<N>().0[x..end];
-    let uv = &mut uv.as_chunks_mut::<N>().0[x..end];
-    rgba8_pair([a, b], [yt, yb], uv, code);
+    let end = x.checked_add(a.len())?;
+    let (yt, yb) = y.split_at_mut_checked(uv.len())?;
+    let yt = yt.as_chunks_mut::<N>().0.get_mut(x..end)?;
+    let yb = yb.as_chunks_mut::<N>().0.get_mut(x..end)?;
+    let uv = uv.as_chunks_mut::<N>().0.get_mut(x..end)?;
+    rgba8_pair([a, b], [yt, yb], uv, code).ok()
 }
 
 #[cfg(test)]
