@@ -35,5 +35,49 @@ pub(super) fn over_body(size: (u32, u32), pl: &Placement, buf: &Buf, opacity: f3
     {
         return None;
     }
-    shutter(size, pl, buf, opacity, Some(body))
+    let window = shutter(size, pl, buf, opacity, Some(body))?;
+    #[cfg(test)]
+    super::MATTE_WINDOW_PIXELS.set(window.0.data.len());
+    Some(window)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vec2;
+    use effectcraft_raster::Sampling;
+
+    #[test]
+    fn clipped_shutter_keeps_the_weight_of_misses_and_refuses_unsafe_exteriors() {
+        let size = (127, 79);
+        let mut buf = Buf { img: Image::new(size.0, size.1), offset: [0.0; 2], scale: 1.0 };
+        for (i, px) in buf.img.data.iter_mut().enumerate() {
+            let v = (i % 43) as f32 / 50.0;
+            *px = [v, 0.2, v * 0.75, 0.9];
+        }
+        let body = PxRect { x0: 47, y0: 18, x1: 62, y1: 43 };
+        let a = Mat3::translate(vec2(-0.5, 1.25));
+        let b = Mat3::translate(vec2(0.125, -0.25)) * Mat3::rotate_deg(4.5);
+        // The last sample hits the canvas but misses the foreground.
+        let miss = Mat3::translate(vec2(80.0, 0.0));
+        let mut pl = Placement { matrices: vec![a, a, b, miss], sampling: Sampling::Nearest, seed: 0 };
+        for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
+            pl.sampling = sampling;
+            let opts = WarpOpts { sampling, opacity: 0.73, ..Default::default() };
+            let mut full = Image::new(size.0, size.1);
+            assert!(WarpSource::new(&buf.img).blend_shutter(&mut full, &pl.matrices, &opts));
+            assert!(shutter(size, &pl, &buf, opts.opacity, None).is_none());
+            let (crop, x, y) = over_body(size, &pl, &buf, opts.opacity, body).unwrap();
+            assert_eq!((x, y, x + crop.width, y + crop.height), (body.x0, body.y0, body.x1, body.y1));
+            let reference = full.crop(i64::from(x), i64::from(y), crop.width, crop.height);
+            assert!(reference.data.iter().any(|p| p[3] > 0.0));
+            assert!(crop.data.iter().zip(&reference.data).all(|(p, q)| p.map(f32::to_bits) == q.map(f32::to_bits)));
+        }
+        assert!(over_body(size, &pl, &buf, f32::NAN, body).is_none());
+        buf.img.data[0][1] = f32::NAN;
+        assert!(over_body(size, &pl, &buf, 1.0, body).is_none());
+        buf.img.data[0][1] = 0.2;
+        pl.matrices.push(Mat3::scale(vec2(0.0, 1.0)));
+        assert!(over_body(size, &pl, &buf, 1.0, body).is_none());
+    }
 }

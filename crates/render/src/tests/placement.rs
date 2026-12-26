@@ -543,3 +543,58 @@ fn echoes_of_a_mostly_empty_precomp_match_and_take_less_memory() {
     assert!(worst <= 1e-4, "{worst}");
     assert!(some < all, "{some} of {all} bytes");
 }
+
+#[test]
+fn moving_foreground_crossing_a_parented_blurred_matte_hole_matches_full_placement() {
+    let (mut p, cid, comp) = setup();
+    let travel = |from, to| {
+        vec![
+            Keyframe::new(Tick::ZERO, Value::Vec3([from, 50.0, 0.0])),
+            Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([to, 50.0, 0.0])),
+        ]
+    };
+    let mut parent = solid(&mut p, &comp, [1.0; 3], 200, 100);
+    parent.props.prop_mut("transform/position").unwrap().keys = travel(10.0, 190.0);
+    let mut matte = solid(&mut p, &comp, [0.1, 0.8, 0.6], 200, 100);
+    matte.parent = Some(parent.id);
+    matte.switches.motion_blur = true;
+    matte.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(84.0);
+    // Keep all four corners visible so trimming cannot remove the large placement.
+    let hole = build::mask(&mut Ids(&mut p.next_id), "Hole", ShapePath::rect([80.0, 50.0], 40.0, 52.0), MaskMode::Subtract, [255, 0, 0]);
+    matte.props.sub_mut("masks").unwrap().children.push(hole.into());
+    add_effect_200(&mut p, &mut matte, "ec.blur.gaussian", &[("blurriness", Value::Scalar(4.0))]);
+    let mut fill = solid(&mut p, &comp, [0.25, 0.4, 1.0], 29, 23);
+    fill.props.prop_mut("transform/position").unwrap().keys = travel(175.5, 25.0);
+    fill.switches.motion_blur = true;
+    add_effect(&mut p, &mut fill, "ec.blur.gaussian", [29.0, 23.0], &[("blurriness", Value::Scalar(3.0))]);
+    let c = p.comp_mut(cid).unwrap();
+    c.enable_motion_blur = true;
+    c.layers.extend([parent, matte, fill]);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(0.5));
+    let matte = &ctx.comp.layers[1];
+    let mut layer = ctx.comp.layers[2].clone();
+    let mb = r.layer_buf(&ctx, matte).unwrap();
+    assert!(r.placement(&ctx, matte, &mb).matrices.len() > 1);
+    let mut backdrop = crate::Image::new(200, 100);
+    backdrop.data.fill([0.2, 0.15, 0.1, 0.75]);
+    for kind in [MatteKind::Alpha, MatteKind::AlphaInverted, MatteKind::Luma, MatteKind::LumaInverted] {
+        layer.track_matte = Some(TrackMatte { layer: matte.id, kind });
+        for mode in [BlendMode::Normal, BlendMode::Screen] {
+            layer.blend_mode = mode;
+            layer.preserve_transparency = mode == BlendMode::Screen;
+            let (mut actual, mut full) = (backdrop.clone(), backdrop.clone());
+            let mut iso = crate::Image::new(200, 100);
+            let st = r.styled_to_blend(r.styled(&ctx, &layer, None).unwrap());
+            assert!(r.placement(&ctx, &layer, &st.body).matrices.len() > 1);
+            r.place(&ctx, &layer, &st.body, &mut iso, BlendMode::Normal, 1.0);
+            r.composite_iso(&ctx, &layer, iso, &mut full, ctx.opacity(&layer) as f32);
+            crate::layers::MATTE_WINDOW_PIXELS.set(0);
+            r.draw_layer(&ctx, &layer, &mut actual, false);
+            let placed = crate::layers::MATTE_WINDOW_PIXELS.get();
+            assert!(placed > 0 && placed < full.data.len(), "expected a smaller matte placement");
+            assert_ne!(full.data, backdrop.data);
+            assert!(actual.data.iter().zip(&full.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{kind:?} {mode:?}");
+        }
+    }
+}

@@ -19,6 +19,7 @@ use super::{
 
 #[cfg(test)]
 std::thread_local! {
+    pub(crate) static MATTE_WINDOW_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static WINDOW_MATRICES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
