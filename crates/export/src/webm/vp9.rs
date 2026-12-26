@@ -13,6 +13,52 @@ use craft_video::vp9::{EncodedFrame, EncoderConfig, Vp9Encoder};
 
 use crate::{ExportError, Result};
 
+/// Keep the auxiliary track on the colour clock, but never let the colour
+/// controller quantize coverage explicitly requested as lossless.
+pub(super) struct Tracks {
+    pub color: EncoderConfig,
+    pub alpha: Option<EncoderConfig>,
+}
+
+impl Tracks {
+    pub(super) fn new(color: EncoderConfig, alpha: bool, lossless_alpha: bool) -> Self {
+        let alpha = alpha.then(|| {
+            let mut cfg = color.clone();
+            if lossless_alpha {
+                cfg.quality = 100;
+                cfg.target_kbps = None;
+            }
+            cfg
+        });
+        Self { color, alpha }
+    }
+
+    pub(super) fn description(&self, codes: &impl std::fmt::Debug) -> String {
+        let mut description = format!("{codes:?}{:?}", self.color);
+        if let Some(alpha) = &self.alpha
+            && alpha != &self.color
+        {
+            description.push_str("|lossless-alpha-v1");
+        }
+        description
+    }
+
+    pub(super) fn validate(&self, index: u64, color: &EncodedFrame, alpha: Option<&EncodedFrame>) -> Result<()> {
+        let key = index.is_multiple_of(u64::from(self.color.keyframe_interval));
+        if color.is_empty() || color.key != key || self.alpha.is_some() != alpha.is_some() || alpha.is_some_and(|a| a.is_empty() || a.key != key) {
+            return Err(ExportError::Encode("empty or unsynchronised WebM VP9 packet".into()));
+        }
+        if let Some((cfg, packet)) = self.alpha.as_ref().zip(alpha)
+            && cfg.quality == 100
+            && cfg.target_kbps.is_none()
+            && (packet.q_idx != 0 || packet.filter_level != 0)
+        {
+            return Err(ExportError::Encode("VP9 coverage was not encoded losslessly".into()));
+        }
+        Ok(())
+    }
+}
+
 const PACKET_LIMIT: usize = 64 << 10;
 const PREFIX_LIMIT: usize = 4;
 
@@ -219,6 +265,40 @@ mod tests {
     use super::*;
     use craft_video::vp9::decode::Decoder;
     use rayon::prelude::*;
+
+    fn decoded_plane(plane: &craft_video::vp9::decode::Plane, stride: usize, width: usize, height: usize) -> Vec<u8> {
+        plane.as_u8().unwrap().chunks(stride).take(height).flat_map(|row| row[..width].iter().copied()).collect()
+    }
+
+    #[test]
+    fn exact_coverage_keeps_the_colour_controller_and_survives_key_resets() {
+        for target_kbps in [None, Some(50)] {
+            let cfg = EncoderConfig { width: 17, height: 9, quality: 38, target_kbps, keyframe_interval: 4, ..Default::default() };
+            let mut baseline = Vp9Encoder::new(cfg.clone());
+            let regular = Tracks::new(cfg.clone(), true, false);
+            let tracks = Tracks::new(cfg, true, true);
+            assert_ne!(regular.description(&()), tracks.description(&()));
+            let mut pair = super::super::Vp9Pair::new(&tracks, false);
+            let mut decoder = Decoder::with_threads(1);
+            let neutral = [128; 9 * 5];
+            for k in 0..11u64 {
+                let y = [40 + k as u8 * 9; 17 * 9];
+                let rgba: Vec<_> = (0..17 * 9).flat_map(|i| [0u8, 0, 0, ((i * 37 + k * 11) % 256) as u8]).collect();
+                let expected = baseline.encode_frame(&y, &neutral, &neutral, false);
+                let color = pair.color.encode(&y, &neutral, &neutral).unwrap();
+                let alpha = pair.alpha.as_mut().unwrap().encode_coverage(&rgba, &neutral).unwrap();
+                tracks.validate(k, &color, Some(&alpha)).unwrap();
+                assert_eq!(color.data, expected.data);
+                if expected.key {
+                    decoder = Decoder::with_threads(1);
+                }
+                let frames = decoder.decode(&alpha.data, k as i64).unwrap();
+                let [frame] = frames.as_slice() else { panic!("expected one coverage picture") };
+                assert_eq!(frame.pts, k as i64);
+                assert!(decoded_plane(&frame.y, frame.y_stride, 17, 9).into_iter().eq(rgba.as_chunks::<4>().0.iter().map(|p| p[3])));
+            }
+        }
+    }
 
     #[test]
     fn parallel_holds_match_serial_bytes_reconstruction_and_random_access() {

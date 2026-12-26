@@ -50,17 +50,17 @@ impl Drop for Vp9Pair {
 }
 
 impl Vp9Pair {
-    fn new(cfg: &craft_video::vp9::EncoderConfig, alpha: bool, reuse: bool) -> Self {
+    fn new(tracks: &vp9::Tracks, reuse: bool) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
-        let permit = vp9::Lane::scratch(cfg)
+        let permit = vp9::Lane::scratch(&tracks.color)
             .filter(|_| reuse)
-            .and_then(|bytes| crate::credits::try_acquire(crate::credits::Stage::Encode, bytes * (1 + usize::from(alpha))));
+            .and_then(|bytes| crate::credits::try_acquire(crate::credits::Stage::Encode, bytes * (1 + usize::from(tracks.alpha.is_some()))));
         #[cfg(not(target_arch = "wasm32"))]
         let reuse = permit.is_some();
-        let make = || vp9::Lane::new(cfg, reuse);
+        let make = |cfg| vp9::Lane::new(cfg, reuse);
         Self {
-            color: make(),
-            alpha: alpha.then(make),
+            color: make(&tracks.color),
+            alpha: tracks.alpha.as_ref().map(make),
             #[cfg(not(target_arch = "wasm32"))]
             _permit: permit,
         }
@@ -481,9 +481,15 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         frame_rate: fps,
         loop_filter: true,
     };
+    let lossless_alpha = alpha && std::env::var("EFFECTCRAFT_VP9_LOSSLESS_ALPHA").is_ok_and(|v| v == "1");
+    let tracks = vp9::Tracks::new(cfg, alpha, lossless_alpha);
+    let cfg = &tracks.color;
+    if lossless_alpha {
+        log::debug!(target: "effectcraft_export", "WebM VP9 lossless alpha outside colour bitrate target");
+    }
     let window = crate::admission::admit(job, comp, st.total);
     let reuse = !cfg!(target_arch = "wasm32") && !window.limited() && std::env::var("EFFECTCRAFT_VP9_HOLDS").is_ok_and(|v| v == "1");
-    let new_gops = |frames| crate::gop::Gops::new(job, cfg.keyframe_interval, w, h, frames, || Ok(Vp9Pair::new(&cfg, alpha, reuse)));
+    let new_gops = |frames| crate::gop::Gops::new(job, cfg.keyframe_interval, w, h, frames, || Ok(Vp9Pair::new(&tracks, reuse)));
     let mut gops = new_gops(0..st.total)?;
     let (span_start, span_end) = job.settings.span(comp);
     let mut audio = OpusTrack::new(job, span_start, span_end)?;
@@ -558,15 +564,13 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         };
         let color = color?;
         let coverage = a.transpose()?;
-        if color.is_empty() || coverage.as_ref().is_some_and(|packet| packet.is_empty() || packet.key != color.key) {
-            return Err(ExportError::Encode("empty or unsynchronised WebM VP9 packet".into()));
-        }
+        tracks.validate(k, &color, coverage.as_ref())?;
         let a = coverage.map(|packet| packet.data);
         Ok(Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a, discard_ns: 0 })
     };
     let beside = Beside::shared();
-    let plan = StreamPlan::vp9(&cfg, alpha, total);
-    let stream = Stream::new(job, comp, plan, || format!("{codes:?}{cfg:?}"));
+    let plan = StreamPlan::vp9(cfg, alpha, total);
+    let stream = Stream::new(job, comp, plan, || tracks.description(&codes));
     let mut runs = Runs::new(stream.as_ref(), total, 1);
     runs.repeat(gops.encoders().len());
     let mut i = 0;
