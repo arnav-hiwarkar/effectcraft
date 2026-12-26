@@ -14,7 +14,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::SystemTime;
 
 use effectcraft_project::Comp;
-use effectcraft_project::render_queue::{FrameSample, OutputFormat, OutputModule};
+use effectcraft_project::render_queue::{FrameSample, H264Preset, OutputFormat, OutputModule};
 use effectcraft_render::cache::FrameKeys;
 use effectcraft_render::disk_cache::{DiskCache, EncodedPacket, EncodedUnit, Hash128, Kind};
 use effectcraft_render::reads::{ReadFiles, ReadLog};
@@ -247,6 +247,10 @@ impl<'c, 'a> Stream<'c, 'a> {
         };
         let key = hash(|h| {
             h.write(&kept.build.to_le_bytes());
+            // Older one-frame movies cached the sample before the track's reorder edit.
+            if total == 1 && module.format == OutputFormat::H264 && module.h264_preset != H264Preset::Speed {
+                h.write(b"avc-singleton-edit-v2");
+            }
             // (the slices of an H.264 picture go by the cores)
             h.write_u64(std::thread::available_parallelism().map_or(1, usize::from) as u64);
             h.write(

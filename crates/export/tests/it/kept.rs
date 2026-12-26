@@ -187,6 +187,54 @@ fn a_second_export_writes_the_same_file_from_the_first_and_an_edit_costs_its_gro
     }
 }
 
+#[test]
+fn h264_single_picture_runs_are_presented_inside_the_movie_edit() {
+    use craft_media::isobmff::{TrackKind, open};
+    use effectcraft_export::render_queue::H264Preset;
+
+    let (project, comp) = crate::support::project(None);
+    let rate = FrameRate::FPS_29_97;
+    for h264_preset in [H264Preset::Speed, H264Preset::Balanced, H264Preset::Quality] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.mp4");
+        let output = OutputModule { h264_preset, keyframe_interval: 2, ..OutputModule::for_format(OutputFormat::H264) };
+        // First a whole one-frame movie, then a lone frame after a cached two-frame prefix.
+        // Reopen the cache each time so a replay must use the offsets saved on disk.
+        for (frames, hits) in [(1, None), (1, Some(0)), (1, Some(1)), (2, Some(0)), (3, Some(2)), (3, Some(3))] {
+            let cache = hits.map(|_| DiskCache::open(dir.path().join("cache"), 1 << 26).unwrap());
+            let time_span = TimeSpan::Custom { start: rate.tick_of(1), end: rate.tick_of(1 + frames) };
+            let job = Job {
+                project: &project,
+                footage: &MediaPool::new(),
+                expr: None,
+                accel: None,
+                comp,
+                settings: &RenderSettings { time_span, frame_rate: Some(rate), ..Default::default() },
+                output: &output,
+                path: path.to_str().unwrap(),
+                sink: None,
+                nested_switches: true,
+                options: JobOptions { strict_footage: true, kept: cache.as_deref(), ..Default::default() },
+            };
+            let report = export(&job, &mut |_| true).unwrap();
+            assert_eq!(report.timing.reused_frames, hits.unwrap_or(0), "{h264_preset:?} {frames} frames");
+            if let Some(cache) = &cache {
+                cache.flush();
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            let movie = open(bytes.as_slice()).unwrap();
+            let video = movie.tracks.iter().find(|t| t.kind == TrackKind::Video).unwrap();
+            assert_eq!(i64::from(video.timescale), rate.num);
+            let delay = if h264_preset == H264Preset::Speed { 0 } else { rate.den };
+            assert_eq!(video.edit_offset, -delay);
+            assert!(video.samples.iter().all(|s| i64::from(s.duration) == rate.den));
+            let mut shown: Vec<_> = video.samples.iter().map(|s| s.pts + video.edit_offset).collect();
+            shown.sort_unstable();
+            assert_eq!(shown, (0..frames).map(|i| i * rate.den).collect::<Vec<_>>(), "{h264_preset:?} {hits:?}");
+        }
+    }
+}
+
 /// H.264 starts groups where the picture changes, too: they are found where they start.
 #[test]
 fn h264_groups_that_start_at_a_cut_are_found_again() {
