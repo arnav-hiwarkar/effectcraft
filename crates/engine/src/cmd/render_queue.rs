@@ -438,10 +438,6 @@ fn apply_output(
         let f = OutputFormat::from_name(f).ok_or_else(|| bad(cmd, FORMATS))?;
         om.set_format(f);
     }
-    // Before Channels: the WebM codec decides whether alpha can be written, so an explicit
-    // `channels: rgba` with `webmCodec: av1` is refused rather than dropped (#166).
-    any |= apply_codec_options(om, p, cmd)?;
-    apply_channels_and_alpha(om, p, cmd)?;
     if let Some(q) = f_p(p, "quality") {
         om.quality = q.clamp(1.0, 100.0) as u8;
     }
@@ -453,9 +449,6 @@ fn apply_output(
     }
     if let Some(k) = uint_p(p, "keyframeInterval")? {
         om.keyframe_interval = k.min(100_000) as u32;
-    }
-    if let Some(pp) = str_p(p, "proresProfile") {
-        om.prores_profile = ProResProfile::from_name(pp).ok_or_else(|| bad(cmd, "proresProfile: proxy|lt|standard|hq|4444|4444xq"))?;
     }
     apply_exr(om, p, cmd)?;
     apply_crop(om, roi, p, cmd)?;
@@ -521,7 +514,10 @@ fn apply_output(
         // The format's extension exactly once (`Comp 2.mov.mov` → `Comp 2.mov`).
         om.output = om.format.with_extension(&om.output);
     }
-    // Output To can select the codec by extension. Check audio options only once it is known.
+    // Output To can select the format by extension. Check explicit profiles and
+    // channels against that final writer, including the selected WebM codec.
+    any |= apply_codec_options(om, p, cmd)?;
+    apply_channels_and_alpha(om, p, cmd)?;
     if let Some(r) = uint_fit::<u32>(p, "sampleRate")? {
         if om.format == OutputFormat::WebM && r != OPUS_RATE {
             refuse_audio(&mut skips, "sampleRate", bad(cmd, format!("WebM Opus requires sampleRate {OPUS_RATE} Hz")))?;
@@ -596,13 +592,26 @@ fn apply_codec_options(om: &mut OutputModule, p: &Value, cmd: &str) -> Result<bo
             "av1" => WebmVideoCodec::Av1,
             _ => return Err(bad(cmd, "webmCodec: vp9|av1")),
         };
-        if !om.supports_alpha() {
+        if om.channels == Channels::Rgba && !om.supports_alpha() {
             om.channels = Channels::Rgb;
         }
         any = true;
     }
-    if let Some(v) = str_p(p, "profile") {
-        om.codec.profile = CodecProfile::from_name(v).ok_or_else(|| bad(cmd, "profile: main|main10"))?;
+    // Dormant settings survive a format switch. Only reject a profile
+    // explicitly requested in this command that the writer would ignore.
+    if let Some(profile) = enum_p(p, "profile", cmd, CodecProfile::from_name, "main|main10")? {
+        let av1_webm = om.format == OutputFormat::WebM && om.webm_codec == WebmVideoCodec::Av1;
+        if !matches!(om.format, OutputFormat::Hevc | OutputFormat::Av1) && !av1_webm {
+            return Err(bad(cmd, "profile requires HEVC or AV1 output"));
+        }
+        om.codec.profile = profile;
+        any = true;
+    }
+    if let Some(profile) = enum_p(p, "proresProfile", cmd, ProResProfile::from_name, "proxy|lt|standard|hq|4444|4444xq")? {
+        if om.format != OutputFormat::ProRes {
+            return Err(bad(cmd, "proresProfile requires ProRes output"));
+        }
+        om.prores_profile = profile;
         any = true;
     }
     match p.get("level") {
@@ -718,9 +727,17 @@ fn item_json(s: &Session, it: &RenderQueueItem, index: usize) -> Value {
 /// [`Session::comp_for_queue`].
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "renderQueue.add";
+    let unqueue_existing = match p.get("unqueueExisting") {
+        None | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => {
+            not_rendering(s).map_err(EngineError::Other)?;
+            true
+        }
+        Some(_) => return Err(bad(C, "unqueueExisting: expected true or false")),
+    };
     let Some(list) = p.get("comps").filter(|v| !v.is_null()) else {
         let cid = s.comp_for_queue(p)?;
-        return add_one(s, cid, p);
+        return add_one(s, cid, p, unqueue_existing);
     };
     let list = list.as_array().ok_or_else(|| bad(C, "comps: [id|name, …]"))?;
     let mut cids = Vec::with_capacity(list.len().min(s.project.items.len()));
@@ -740,12 +757,14 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(o) = one.as_object_mut() {
         o.remove("comps");
     }
-    let added = super::app_more::grouped(s, "Add to Render Queue", |s| cids.iter().map(|cid| add_one(s, *cid, &one)).collect::<Result<Vec<_>>>())?;
+    let added = super::app_more::grouped(s, "Add to Render Queue", |s| {
+        cids.iter().enumerate().map(|(i, cid)| add_one(s, *cid, &one, unqueue_existing && i == 0)).collect::<Result<Vec<_>>>()
+    })?;
     let ids: Vec<Value> = added.iter().map(|v| v["item"].clone()).collect();
     Ok(json!({"items": added, "added": ids}))
 }
 
-fn add_one(s: &mut Session, cid: effectcraft_project::ItemId, p: &Value) -> Result<Value> {
+fn add_one(s: &mut Session, cid: effectcraft_project::ItemId, p: &Value, unqueue_existing: bool) -> Result<Value> {
     let mut it = RenderQueueItem::new(0, cid);
     // New items start from the Movie Default templates (Edit ▸ Templates).
     let templates = s.project.render_templates.clone();
@@ -771,7 +790,16 @@ fn add_one(s: &mut Session, cid: effectcraft_project::ItemId, p: &Value) -> Resu
         it.log = l;
     }
     let id = s.edit("Add to Render Queue", None, |proj, _| {
-        it.id = proj.render_queue.iter().map(|i| i.id).max().unwrap_or(0) + 1;
+        let last = proj.render_queue.iter().map(|i| i.id).max().unwrap_or(0);
+        it.id = last.checked_add(1).ok_or_else(|| bad("renderQueue.add", "render queue item ids exhausted"))?;
+        // The CLI requests just the new output. Fold the saved queue into this edit so
+        // even duplicate stored IDs are covered without cloning the project per item.
+        if unqueue_existing {
+            for old in proj.render_queue.iter_mut().filter(|item| item.is_queued()) {
+                old.render = false;
+                old.status = RenderStatus::Unqueued;
+            }
+        }
         let id = it.id;
         proj.render_queue.push(it);
         Ok(id)
@@ -1466,7 +1494,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Render Queue",
             ["Composition"],
             ["Cmd+M", "Cmd+Shift+/"],
-            "{comp?: id|name, comps?: [id|name, …] (one item each, one undo step), template?: Render Settings template, format?: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff, output?: path|template, log?: errorsOnly|plusSettings|plusPerFrameInfo, quality?: best|draft|1-100 (jpeg, webm), resolution?: full|half|third|quarter|scale, proxyUse?, effects?, solo?, guideLayers?, colorDepth?, frameBlending?, fieldRender?, pulldown?, motionBlur?, timeSpan?: workArea|comp|custom, start?: s, end?: s, duration?: s, frameRate?: fps|null, skipExisting?: bool, storageOverflow?: bool, channels?: rgb|rgba|alpha, color?, bitrate?: kbps, h264Preset?: speed|balanced|quality, webmBitrate?, keyframeInterval?, proresProfile?, exrCompression?, stillBitDepth?, exrBitDepth?, profile?, level?, rateControl?, webmCodec?, audioBitrate?: WebM Opus kbps, opusApplication?, crop?, resize?, audio?: auto|on|off, sampleRate?: Hz (WebM fixed at 48000), audioChannels?, audioFormat?, loop?: bool (values as in setRenderSettings / setOutputModule)}",
+            "{comp?: id|name, comps?: [id|name, …] (one item each, one undo step), unqueueExisting?: bool (uncheck previously queued items), template?: Render Settings template, format?: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff, output?: path|template, log?: errorsOnly|plusSettings|plusPerFrameInfo, quality?: best|draft|1-100 (jpeg, webm), resolution?: full|half|third|quarter|scale, proxyUse?, effects?, solo?, guideLayers?, colorDepth?, frameBlending?, fieldRender?, pulldown?, motionBlur?, timeSpan?: workArea|comp|custom, start?: s, end?: s, duration?: s, frameRate?: fps|null, skipExisting?: bool, storageOverflow?: bool, channels?: rgb|rgba|alpha, color?, bitrate?: kbps, h264Preset?: speed|balanced|quality, webmBitrate?, keyframeInterval?, proresProfile?, exrCompression?, stillBitDepth?, exrBitDepth?, profile?, level?, rateControl?, webmCodec?, audioBitrate?: WebM Opus kbps, opusApplication?, crop?, resize?, audio?: auto|on|off, sampleRate?: Hz (WebM fixed at 48000), audioChannels?, audioFormat?, loop?: bool (values as in setRenderSettings / setOutputModule)}",
             can_add,
             add
         ),

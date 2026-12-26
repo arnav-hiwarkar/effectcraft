@@ -54,6 +54,33 @@ fn comps_are_added_together_and_undone_together() {
 }
 
 #[test]
+fn adding_only_the_requested_outputs_preserves_saved_items_and_undo() {
+    let (mut s, comps) = three_comps();
+    s.execute("renderQueue.add", json!({"comps": comps})).unwrap();
+    let saved = &mut std::sync::Arc::make_mut(&mut s.project).render_queue;
+    saved[1].id = saved[0].id;
+    saved[2].render = false;
+    saved[2].status = RenderStatus::Done;
+    let before = saved.clone();
+
+    for bad in [json!({"unqueueExisting": "true"}), json!({"unqueueExisting": true, "format": "bogus"})] {
+        assert!(s.execute_checked("renderQueue.add", bad).is_err());
+        assert_eq!(s.project.render_queue, before);
+    }
+    for selection in [json!({"comp": comps[0]}), json!({"comps": [comps[0], comps[1]]})] {
+        let mut params = selection;
+        params["unqueueExisting"] = json!(true);
+        s.execute_checked("renderQueue.add", params).unwrap();
+        let (old, new) = s.project.render_queue.split_at(before.len());
+        assert!(old.iter().all(|item| !item.render));
+        assert_eq!(old[2], before[2]);
+        assert!(!new.is_empty() && new.iter().all(|item| item.is_queued()));
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(s.project.render_queue, before);
+    }
+}
+
+#[test]
 fn extra_module_descriptions_match_each_module_as_primary() {
     let (mut s, comps) = three_comps();
     s.execute("renderQueue.add", json!({"comps": comps})).unwrap();
