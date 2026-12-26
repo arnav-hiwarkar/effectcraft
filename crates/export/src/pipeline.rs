@@ -1261,6 +1261,7 @@ impl<'a> Cx<'a> {
             _ => self.job.expr,
         };
         r.accel = self.job.accel;
+        r.gpu_export = on == crate::JobRenderer::Gpu;
         r.cache = Some(self.caches.of(on));
         // (a read that fails unnoticed may make a picture a one-off)
         r.job = self.job.options.strict_footage.then_some(self.number);
