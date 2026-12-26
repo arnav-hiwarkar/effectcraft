@@ -401,6 +401,11 @@ pub(crate) fn run_no_aux(e: &mut Enc, entry: &str, p: &Params, mut b: GBuf, data
 
 // blurs
 
+/// Row interval between restarts of a vertical box sum with repeated edges.
+pub(crate) fn vertical_box_block(radius: usize) -> u32 {
+    radius.saturating_mul(4).clamp(32, 256) as u32
+}
+
 /// Horizontal passes with radii `rx`, then vertical passes with radii `ry` (raster::blur).
 pub(crate) fn box_passes(e: &mut Enc, img: &GpuImage, rx: &[usize], ry: &[usize], repeat: bool) -> GpuImage {
     let mut cur = img.clone();
@@ -417,7 +422,7 @@ pub(crate) fn box_passes(e: &mut Enc, img: &GpuImage, rx: &[usize], ry: &[usize]
         } else if !repeat && r + 1 >= cur.height as usize {
             cur.height.max(1)
         } else {
-            (4 * r).clamp(32, 256) as u32
+            vertical_box_block(r)
         };
         let (lines, n) = if vertical { (cur.width, cur.height) } else { (cur.height, cur.width) };
         let mut p = Params::default();

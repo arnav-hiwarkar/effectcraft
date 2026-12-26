@@ -12,7 +12,45 @@ use crate::ops;
 #[derive(Default)]
 struct Reach {
     halo: [u32; 2],
-    prefix: [bool; 2],
+    from_left: bool,
+    rows: Rows,
+}
+
+#[derive(Default)]
+enum Rows {
+    #[default]
+    Sampled,
+    Aligned { block: u32, extra: u32 },
+    FromTop,
+}
+
+impl Rows {
+    fn add_passes(&mut self, radius: usize, count: u32) {
+        if radius == 0 {
+            return;
+        }
+        // At row y the sum starts at floor(y / block) * block.
+        // Besides the radius, at most block - 1 earlier rows can
+        // influence its rounding. Account for this at every pass.
+        let block = crate::effects::vertical_box_block(radius);
+        let prior = match *self {
+            Self::Sampled => 0,
+            Self::Aligned { block: b, extra } if b == block => extra,
+            _ => {
+                *self = Self::FromTop;
+                return;
+            }
+        };
+        *self = Self::Aligned { block, extra: prior.saturating_add((block - 1).saturating_mul(count)) };
+    }
+
+    fn start(&self, top: u32) -> u32 {
+        match *self {
+            Self::Sampled => top,
+            Self::Aligned { block, extra } => top.saturating_sub(extra) / block * block,
+            Self::FromTop => 0,
+        }
+    }
 }
 
 impl Reach {
@@ -54,17 +92,27 @@ impl Reach {
             let params = effectcraft_effects::flatten_params(group, &mut |p| ctx.value(layer, p));
             let scale = r.opts.scale;
             let margins = effectcraft_effects::blur_reach_xy(effect, &params, scale)?;
-            let running = if effect == "ec.blur.fastbox" {
-                if (params.f("radius") * scale).fract() != 0.0 {
+            if effect == "ec.blur.fastbox" {
+                let radius = params.f("radius") * scale;
+                if radius.fract() != 0.0 {
                     return None;
                 }
-                true
+                reach.from_left |= margins[0] > 0;
+                if margins[1] > 0 {
+                    reach.rows.add_passes(radius as usize, params.f("iterations").round().clamp(1.0, 50.0) as u32);
+                }
             } else {
                 let sigma = params.f("blurriness") * 0.5 * scale;
-                !effectcraft_raster::gaussian_is_exact(sigma, sigma)
-            };
+                if !effectcraft_raster::gaussian_is_exact(sigma, sigma) {
+                    reach.from_left |= margins[0] > 0;
+                    if margins[1] > 0 {
+                        for radius in effectcraft_raster::box_radii(sigma, 3) {
+                            reach.rows.add_passes(radius, 1);
+                        }
+                    }
+                }
+            }
             for (axis, margin) in margins.into_iter().enumerate() {
-                reach.prefix[axis] |= running && margin > 0;
                 reach.halo[axis] = reach.halo[axis].checked_add(margin)?;
             }
         }
@@ -76,10 +124,9 @@ impl Reach {
         // at blocks whose length depends on the radius. Preserve both starts
         // even for chains of different radii, including the sampled prefix
         // that supplies a later running sum.
-        let start = |v: u32, axis: usize| if self.prefix[axis] { 0 } else { v.saturating_sub(self.halo[axis]) };
         let input = PxRect {
-            x0: start(covered.x0, 0),
-            y0: start(covered.y0, 1),
+            x0: if self.from_left { 0 } else { covered.x0.saturating_sub(self.halo[0]) },
+            y0: self.rows.start(covered.y0.saturating_sub(self.halo[1])),
             x1: covered.x1.saturating_add(self.halo[0]).min(w),
             y1: covered.y1.saturating_add(self.halo[1]).min(h),
         };
@@ -211,11 +258,60 @@ mod tests {
         assert_eq!((prefix.x0, prefix.y0), (0, 0));
         assert!(prefix.x1 >= input.x1 + 6 && prefix.y1 >= input.y1 + 6);
         assert!(reach.input(PxRect { x0: 180, y0: 80, x1: 199, y1: 100 }, (200, 100)).is_none());
+        let lower = PxRect { x0: 3760, y0: 2080, x1: 3840, y1: 2160 };
+        let strip = reach.input(lower, (3840, 2160)).unwrap();
+        assert_eq!(strip.x0, 0);
+        assert!(strip.y0 > 0 && strip.y0 < lower.y0);
+        assert!(strip.y0.is_multiple_of(crate::effects::vertical_box_block(2)));
+        let mut mixed = reach;
+        mixed.rows.add_passes(17, 1);
+        assert!(mixed.input(lower, (3840, 2160)).is_none());
         layer.blend_mode = BlendMode::StencilAlpha;
         assert!(plan(&layer).is_none());
         layer.blend_mode = BlendMode::Normal;
         layer.track_matte = Some(TrackMatte { layer: fractional.id, kind: MatteKind::AlphaInverted });
         assert!(plan(&layer).is_none());
+    }
+
+    #[test]
+    fn lower_adjustment_retains_the_vertical_sum_phase_through_multiple_effects() {
+        let Some(g) = gpu() else { return };
+        let mut s = Scene::new(BitDepth::Bpc16);
+        s.comp.height = 639;
+        s.p.comp_mut(s.cid).unwrap().height = s.comp.height;
+        let mut adj = s.solid([1.0; 3], 9, 7);
+        adj.switches.adjustment = true;
+        set(&mut adj, "transform/position", v3(58.25, 544.5));
+        s.effect(&mut adj, "ec.blur.gaussian", &[("blurriness", n(3.0))]);
+        s.effect(&mut adj, "ec.blur.gaussian", &[("blurriness", n(8.0))]);
+        s.effect(&mut adj, "ec.blur.fastbox", &[("radius", n(2.0)), ("iterations", n(2.0))]);
+        let id = s.push(adj);
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+        r.accel = Some(g);
+        let ctx = r.eval_ctx(s.cid, Tick::ZERO).unwrap();
+        let layer = ctx.comp.layer(id).unwrap();
+        let mut e = Enc::new(g.context());
+        let raw = g.context().upload_image(&pattern(21, 97, 639)).unwrap();
+        let levels = r.pipe().levels.unwrap();
+        let mut canvas = ops::quantize(&mut e, &raw, levels);
+        let foot = r.adjustment_footprint(&ctx, layer).unwrap();
+        let src = g.context().upload_buf(&foot).unwrap();
+        let at = r.placement(&ctx, layer, &foot);
+        let window = ops::Isolation::new(&canvas, &src, &at, 1.0).unwrap();
+        let input = Reach::for_stack(&r, &ctx, layer).unwrap().input(window.bounds(), (97, 639)).unwrap();
+        assert!(input.y0 > 0, "must exercise a translated vertical sum");
+        let clear = e.zeros(97, 639);
+        let matte = walk::place_uploaded(&mut e, &clear, &src, &at, BlendMode::Normal, 1.0, None);
+        let adjusted = walk::adjusted(&mut e, &r, &ctx, layer, &canvas, None).unwrap();
+        let full = walk::mix(&mut e, layer, &canvas, &adjusted, &matte, 0.83);
+        let full = ops::quantize(&mut e, &full, levels);
+        cropped(&mut e, &r, &ctx, layer, &mut canvas, window, 0.83).unwrap().unwrap();
+        let expected = e.download(&full).unwrap();
+        let actual = e.download(&canvas).unwrap();
+        assert_eq!(actual.data.len(), expected.data.len());
+        for (i, (a, b)) in actual.data.iter().zip(&expected.data).enumerate() {
+            assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "vertical sum at pixel {i}");
+        }
     }
 
     #[test]
