@@ -100,6 +100,7 @@ impl Grid {
                 v: vec![T::default(); cw * ch],
             }),
         };
+        let mut written = 0;
         for (j, ys) in self.y.windows(2).enumerate() {
             for (i, xs) in self.x.windows(2).enumerate() {
                 let c = j * sw + i;
@@ -114,6 +115,7 @@ impl Grid {
                         continue;
                     }
                 }
+                written += (xs[1] - xs[0]) * (ys[1] - ys[0]);
                 let dst = out.to_mut();
                 for cy in ys[0]..ys[1] {
                     let chroma = cy * cw + xs[0]..cy * cw + xs[1];
@@ -127,6 +129,13 @@ impl Grid {
                 }
             }
         }
+        log::trace!(
+            target: "effectcraft_export",
+            "tiles420 cells={} converted={} written={written} copied={}",
+            cw * ch,
+            src.u.len(),
+            previous.is_some() && written != 0,
+        );
         Some(out)
     }
 
@@ -222,9 +231,11 @@ impl Cx<'_> {
         // Validate every requested sample before allocating any full planes.
         let poses = cards(self.job, tail.as_ref().map(|b| b.frame), ks)?;
         let pipe = Pipe::of(&self.project.settings);
-        let mut old = tail.as_ref().map(|_| poses[0].as_slice());
+        let mut old = if tail.is_some() { Some(poses.first()?.as_slice()) } else { None };
         let mut picture = tail.map(|b| b.picture);
         let mut out = Vec::with_capacity(ks.len());
+        let mut held = 0;
+        let mut converted = 0;
         for now in poses.iter().skip(usize::from(old.is_some())) {
             if !self.can_hold() {
                 return None;
@@ -236,12 +247,26 @@ impl Cx<'_> {
                 if !mode.accepts(&small, img.width, img.height) {
                     return None;
                 }
-                picture = Some(grid.picture(small, picture.as_ref())?);
+                converted += img.data.len() / 4;
+                let next = grid.picture(small, picture.as_ref())?;
+                held += usize::from(picture.as_ref().is_some_and(|p| Arc::ptr_eq(p, &next)));
+                picture = Some(next);
+            } else {
+                held += 1;
             }
             out.push(Arc::clone(picture.as_ref()?));
             old = Some(now);
         }
-        self.can_hold().then_some((mode, out))
+        if !self.can_hold() || out.len() != ks.len() {
+            return None;
+        }
+        log::debug!(
+            target: "effectcraft_export",
+            "tiles420 first={first} frames={} held={held} cells={} converted={converted}",
+            out.len(),
+            u64::from(w / 2) * u64::from(h / 2) * out.len() as u64,
+        );
+        Some((mode, out))
     }
 }
 
@@ -360,6 +385,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn identical_geometry_cannot_carry_a_different_packer_or_job() {
+        let (project, id) = scene(BitDepth::Bpc8);
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let job = job(&project, id, &settings, &output);
+        let mut cx = Cx::new(&job);
+        cx.sparse_tiles = true;
+        let held = Held::new();
+        let render = |cx: &Cx<'_>, k, codes| {
+            let comp = cx.comp().unwrap();
+            let size = (Channels::Rgb, comp.width, comp.height);
+            block_on(cx.movie_frames(comp, vec![k], &held, size, Input::Yuv420(Yuv420::from(codes))))
+        };
+        let bytes = render(&cx, 5, Codes420::Eight);
+        let words = render(&cx, 6, Codes420::Ten);
+        assert!(!Arc::ptr_eq(&bytes[0], &words[0]));
+        assert!(matches!(words[0].as_ref(), Pixels::Yuv420(_, Frame420::Bits10(_))));
+        let mut other = Cx::new(&job);
+        other.sparse_tiles = true;
+        let fresh = render(&other, 7, Codes420::Ten);
+        assert!(!Arc::ptr_eq(&words[0], &fresh[0]));
     }
 
     #[test]
