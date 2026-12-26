@@ -223,3 +223,115 @@ impl Match {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request() -> Value {
+        json!({
+            "codec": "hevc", "profile": "main", "width": 3840, "height": 2160,
+            "bit_depth": 8, "rate": [30000, 1001], "keyint": 60, "bitrate_kbps": 15001
+        })
+    }
+
+    fn exact(plan: &Value) -> Result<Launch, String> {
+        Launch::parse(&format!("--vt-rate-v1={plan}"))
+    }
+
+    #[test]
+    fn exact_average_drops_only_the_unrequested_limit_and_binds_the_probe() {
+        let mut open = request();
+        let mode = exact(&open).unwrap();
+        let probe = mode.probe(VtCodec::Hevc).unwrap();
+        assert!(mode.probe(VtCodec::H264).is_none());
+        assert_eq!(probe.target.mode(), "bitrate");
+        assert_eq!(probe.receipt()["average_bps"], open["bitrate_kbps"].as_u64().unwrap() * 1000);
+        assert!(probe.max_bytes.is_none());
+        open.as_object_mut().unwrap().remove("bit_depth");
+        assert_eq!(mode.open(&open).unwrap().0, probe);
+        let old = Launch::Legacy(None).open(&open).unwrap().0;
+        assert_eq!(old.target, probe.target);
+        assert!(old.max_bytes.is_some());
+        for (key, changed) in [
+            ("bit_depth", json!(10)), ("width", json!(1920)), ("height", json!(1080)),
+            ("rate", json!([30, 1])), ("keyint", json!(120)), ("bitrate_kbps", json!(15000)),
+        ] {
+            let mut other = open.clone();
+            other[key] = changed;
+            assert!(mode.open(&other).is_err(), "{key}");
+        }
+        open["codec"] = json!("h264");
+        open["profile"] = json!("high");
+        assert!(mode.open(&open).is_err());
+    }
+
+    #[test]
+    fn quality_never_inherits_an_average_or_an_unrequested_maximum() {
+        let mut open = request();
+        open["codec"] = json!("h264");
+        open["profile"] = json!("high");
+        open["bitrate_kbps"] = json!(0);
+        open["vt_quality_permille"] = json!(825);
+        let legacy = Launch::parse("--vt-quality-permille=825").unwrap();
+        let (uncapped, _) = legacy.open(&open).unwrap();
+        assert!(uncapped.max_bytes.is_none());
+        assert_eq!(uncapped, exact(&open).unwrap().open(&open).unwrap().0);
+        let mut plan = open.clone();
+        plan["max_kbps"] = json!(20001);
+        let capped = exact(&plan).unwrap();
+        let (c, _) = capped.open(&open).unwrap();
+        assert_eq!(uncapped.target, c.target);
+        assert_eq!(c.receipt()["data_rate_limits"], json!([20001 * 1000 / 8, 1]));
+        assert!(c.receipt().get("average_bps").is_none());
+        assert!(capped.open(&plan).is_err());
+        open["vt_quality_permille"] = json!(826);
+        assert!(legacy.open(&open).is_err());
+        assert!(capped.open(&open).is_err());
+        open["bitrate_kbps"] = json!(1000);
+        assert!(exact(&open).is_err());
+    }
+
+    #[test]
+    fn impossible_and_unrepresentable_settings_are_refused() {
+        for (key, value) in [
+            ("max_kbps", json!(15000)), ("max_kbps", json!(u32::MAX)), ("bitrate_kbps", json!(u64::MAX)),
+            ("rate", json!([30, 0])), ("keyint", json!(u32::MAX)), ("bit_depth", json!(10)),
+            ("profile", json!("main10")), ("width", json!(1919)), ("match_video_bytes", json!(500)),
+        ] {
+            let mut plan = request();
+            plan[key] = value;
+            assert!(exact(&plan).is_err(), "{key}");
+        }
+    }
+
+    #[test]
+    fn exact_scalar_readback_allows_only_the_float_round_trip() {
+        for point in [0.001, 0.825, request_fps()] {
+            assert!(confirmed(Some(point), point));
+            assert!(confirmed(Some(f64::from(point as f32)), point));
+            assert!(!confirmed(Some(point + 1e-8), point));
+            assert!(!confirmed(Some(point - 0.001), point));
+            assert!(!confirmed(None, point));
+        }
+    }
+
+    fn request_fps() -> f64 {
+        VtConfig::read(&request()).unwrap().fps()
+    }
+
+    #[test]
+    fn match_requires_complete_video_and_both_size_bounds() {
+        let mut plan = request();
+        plan["frames"] = json!(120);
+        plan["match_video_bytes"] = json!(10000);
+        let (_, guard) = exact(&plan).unwrap().open(&request()).unwrap();
+        let guard = guard.unwrap();
+        assert!(guard.validate(119, 10000).is_err());
+        assert!(guard.validate(120, 9499).is_err());
+        assert!(guard.validate(120, 9500).is_ok());
+        assert!(guard.validate(120, 10500).is_ok());
+        assert!(guard.validate(120, 10501).is_err());
+        assert!(guard.validate(120, u64::MAX).is_err());
+    }
+}
