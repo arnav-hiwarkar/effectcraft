@@ -2,7 +2,7 @@
 //! Placement and matte sampling use the very same raster path as draw_adjustment.
 use effectcraft_project::GroupKind;
 
-use super::{BlendMode, Buf, EvalCtx, Image, Layer, LayerSource, Placement, Renderer, cache, color::PxRect};
+use super::{BlendMode, Buf, Coverage, EvalCtx, Image, Layer, LayerSource, Mat3, Placement, Renderer, cache, color::PxRect};
 
 impl Renderer<'_> {
     /// The trimmed coverage image, its absolute rectangle, and the rectangle
@@ -42,7 +42,21 @@ impl Renderer<'_> {
         if reach >= size.0.max(size.1) {
             return None;
         }
-        let crop = self.isolated_crop(size, placement, foot, 1.0)?;
+        // The normal isolation limit rejects a comp-sized source even if
+        // its masks leave a tiny footprint. At identity the source alpha
+        // bounds are already canvas coordinates. Keep the ordinary warp
+        // so sampling, clamping and blending remain the CPU's.
+        let crop = if (foot.img.width, foot.img.height) == size
+            && placement.matrices.as_slice() == [Mat3::IDENTITY]
+            && layer.track_matte.is_none()
+            && layer.masks().is_some_and(|m| m.groups().any(|g| g.enabled))
+        {
+            let [x0, y0, x1, y1] = Coverage::support(&foot.img).unwrap_or_default();
+            let clipped = Renderer { clip: Some(PxRect { x0, y0, x1, y1 }), ..*self };
+            clipped.isolated_crop(size, placement, foot, 1.0)?
+        } else {
+            self.isolated_crop(size, placement, foot, 1.0)?
+        };
         let matte = self.trim_adjustment(ctx, layer, crop, size);
         let covered = matte.rect();
         let input = PxRect {

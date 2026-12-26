@@ -155,3 +155,47 @@ fn only_a_private_working_canvas_can_take_a_patch_in_place() {
         }
     }
 }
+
+#[test]
+fn a_canvas_sized_masked_adjustment_uses_only_its_occupied_rectangle() {
+    use effectcraft_keyframe::ShapePath;
+    use effectcraft_project::MaskMode;
+    use effectcraft_project::build::{self, Ids};
+
+    let mut scene = Scene::new(BitDepth::Bpc32);
+    let mut layer = scene.solid([1.0; 3], 97, 61);
+    layer.switches.adjustment = true;
+    let path = ShapePath::ellipse([63.0, 20.0], 16.0, 12.0);
+    let mask = build::mask(&mut Ids(&mut scene.p.next_id), "Local mask", path, MaskMode::Add, [255, 255, 0]);
+    layer.props.sub_mut("masks").unwrap().children.push(mask.into());
+    scene.effect(&mut layer, "ec.channel.invert", &[]);
+    scene.push(layer);
+    let r = Renderer::new(&scene.p, &Pattern, opts());
+    let ctx = r.eval_ctx(scene.cid, Tick::ZERO).unwrap();
+    let layer = &ctx.comp.layers[0];
+    let (coverage, area, input) = window(&r, &ctx, layer).unwrap();
+    assert_eq!(area, input);
+    assert!(area.x0 > 0 && area.y0 > 0 && area.x1 < ctx.comp.width && area.y1 < ctx.comp.height);
+    let mut expected = Image::filled(ctx.comp.width, ctx.comp.height, [0.0, 0.0, 0.0, 1.0]);
+    r.draw_layer_cpu(&ctx, layer, &mut expected);
+    assert!(expected.get(63, 20)[0] > 0.9);
+    for y in 0..expected.height {
+        for x in 0..expected.width {
+            let alpha = coverage.get(i64::from(x) - i64::from(area.x0), i64::from(y) - i64::from(area.y0))[3];
+            assert!((expected.get(x.into(), y.into())[0] - alpha).abs() < 1e-6, "mask at {x},{y}");
+        }
+    }
+}
+
+#[test]
+fn contained_copies_and_padded_crops_overwrite_reused_texture_contents() {
+    let Some(g) = gpu() else { return };
+    let src = pattern(7, 53, 29);
+    let up = g.ctx.upload_image(&src).unwrap();
+    let mut enc = Enc::new(&g.ctx);
+    for (x, y) in [(2, 5), (-7, 2), (40, 21), (12, 12), (0, -50)] {
+        let image = enc.crop(&up, x, y, 23, 17);
+        let actual = enc.download(&image).unwrap();
+        assert!(actual.data == src.crop(x, y, 23, 17).data, "crop at {x},{y}");
+    }
+}
