@@ -2020,7 +2020,14 @@ impl<'a> Renderer<'a> {
                 }
                 // Log scans are converted before they blend: the conversion is not linear.
                 let ((a, b), files) = self.recorded(key, |r| {
-                    let frame = |i| r.required(|| r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(i), None, float))).map(|a| cineon_frame(a, f));
+                    let scan = super::frames::scan::Scan::new(f);
+                    let frame = |i| {
+                        let img = r.required(|| r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(i), None, float)))?;
+                        Some(match &scan {
+                            Some(scan) => scan.frame(img),
+                            None => img,
+                        })
+                    };
                     (frame(i), frame(i + 1))
                 });
                 if let (Some(a), Some(b)) = (&a, &b) {
@@ -2075,9 +2082,9 @@ impl<'a> Renderer<'a> {
             let mut acc: Option<Image> = None;
             let mut total = 0.0;
             let mut complete = true;
+            let scan = super::frames::scan::Scan::new(f);
             for (j, w) in frames {
-                let Some(img) = r.required(|| r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(j), size, float))).map(|a| cineon_frame(a, f))
-                else {
+                let Some(img) = r.required(|| r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(j), size, float))) else {
                     complete = false;
                     r.note_picture_failure(f);
                     continue;
@@ -2087,11 +2094,15 @@ impl<'a> Renderer<'a> {
                     continue;
                 }
                 let wf = w as f32;
-                sum.data.par_iter_mut().zip(img.data.par_iter()).for_each(|(s, p)| {
-                    for (a, b) in s.iter_mut().zip(p) {
-                        *a += b * wf;
-                    }
-                });
+                if let Some(scan) = &scan {
+                    scan.accumulate(sum, &img, wf);
+                } else {
+                    sum.data.par_iter_mut().zip(img.data.par_iter()).for_each(|(s, p)| {
+                        for (a, b) in s.iter_mut().zip(p) {
+                            *a += b * wf;
+                        }
+                    });
+                }
                 total += w;
             }
             (acc, total, complete)

@@ -1,3 +1,5 @@
+pub(crate) mod scan;
+
 use super::footage::NoFootage;
 use super::opts::RenderOpts;
 use super::{Arc, EvalCtx, Footage, FrameBlend, FrameRate, Image, ItemId, Layer, LayerSource, Project, Renderer, TICKS_PER_SECOND, Tick, shapes, text};
@@ -38,17 +40,25 @@ pub fn field_frame(img: &Image, parity: usize) -> Image {
 /// a decoded (premultiplied) frame of `f` to the Current Gamma. When the conversion does not
 /// apply, the frame is returned unchanged.
 pub fn cineon_frame(img: Arc<Image>, f: &Footage) -> Arc<Image> {
-    if !f.cineon_applies() {
-        return img;
+    match scan::Scan::new(f) {
+        Some(scan) => scan.frame(img),
+        None => img,
     }
-    let cs = f.cineon;
-    let mut out = (*img).clone();
-    out.data.par_iter_mut().for_each(|p| {
-        let a = p[3];
-        let c = if a > 1e-6 { [p[0] / a, p[1] / a, p[2] / a] } else { [0.0; 3] }.map(|v| cs.convert(v));
-        *p = [c[0] * a, c[1] * a, c[2] * a, a];
-    });
-    Arc::new(out)
+}
+
+/// A private decoded frame can become its own destination. For shared
+/// cache entries, write the transformed pixels to fresh storage in one pass.
+pub(crate) fn map_image(img: Arc<Image>, convert: impl Fn([f32; 4]) -> [f32; 4] + Sync) -> Image {
+    match Arc::try_unwrap(img) {
+        Ok(mut owned) => {
+            owned.data.par_iter_mut().with_min_len(4096).for_each(|p| *p = convert(*p));
+            owned
+        }
+        Err(shared) => {
+            let data = shared.data.par_iter().with_min_len(4096).map(|&p| convert(p)).collect();
+            Image { width: shared.width, height: shared.height, data }
+        }
+    }
 }
 
 /// A decoded (premultiplied) frame of `f`, read as [`crate::color::Pipe::analysis_float`] says,
