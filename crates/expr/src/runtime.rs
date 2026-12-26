@@ -27,10 +27,22 @@ const STACK_LIMIT: &str = "maximum stack size";
 /// Memoized host answers and pending misses of one expression evaluation.
 #[derive(Default)]
 pub struct Frame {
-    pub memo: HashMap<Req, Resp>,
+    pub memo: HashMap<Req, Answer>,
     pub misses: Vec<Req>,
     /// What this frame evaluates: an evaluation that needs itself is a cycle.
     pub owner: Option<Owner>,
+    /// Answers given ahead that the script asked for. Each saved a run, and counts as one towards
+    /// the limits: whether an expression reaches them must not depend on what its thread ran before.
+    pub foreseen: usize,
+}
+
+/// A host answer in a [`Frame`].
+pub struct Answer {
+    pub resp: Resp,
+    /// The script asked for it.
+    pub asked: bool,
+    /// It was given before the script asked ([`crate::foresee`]).
+    pub foreseen: bool,
 }
 
 /// One expression evaluation: the property (comp, layer, uid), the comp time and the text.
@@ -210,8 +222,15 @@ fn native_host(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
     let found = FRAMES.with(|f| {
         let mut f = f.borrow_mut();
         let frame = f.last_mut()?;
-        match frame.memo.get(&req) {
-            Some(r) => Some(r.clone()),
+        match frame.memo.get_mut(&req) {
+            Some(a) => {
+                if a.foreseen && !a.asked {
+                    frame.foreseen += 1;
+                    RUNS.with(|r| r.set(r.get().saturating_add(1)));
+                }
+                a.asked = true;
+                Some(a.resp.clone())
+            }
             None => {
                 frame.misses.push(req);
                 None
@@ -427,6 +446,8 @@ fn evaluate_in_time(script: &Script, ctx: &mut Context) -> Option<JsResult<JsVal
 
 #[cfg(test)]
 thread_local! {
+    /// Scripts this thread really ran ([`RUNS`] also counts the runs that answers given ahead saved).
+    pub static SCRIPT_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Test hook: this thread's time budget (tests of the run-count budget lift it so that a
     /// loaded machine cannot reach the clock first).
     pub static TIME_LIMIT: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(crate::MAX_TIME) };
@@ -588,6 +609,8 @@ fn position_line(msg: &str) -> Option<usize> {
 /// `__begin` with memoized answers, so nothing carries over. A script that really overflows the
 /// stack fails again on the fresh context and reports the error.
 pub fn run(text: &str, b: &Begin) -> Run {
+    #[cfg(test)]
+    SCRIPT_RUNS.with(|n| n.set(n.get() + 1));
     // Runs don't nest (other expressions are evaluated between runs), so one base suffices.
     STACK_BASE.with(|s| s.set(stack_here()));
     RUNTIME.with(|r| {

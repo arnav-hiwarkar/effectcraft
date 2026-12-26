@@ -41,21 +41,31 @@ fn main() -> io::Result<()> {
         }
         return Ok(());
     }
-    let [_, program, directory] = args.as_slice() else {
-        return Err(io::Error::other("expected absolute kvazaar executable and output directory"));
+    let (program, directory, intra) = match args.as_slice() {
+        [_, program, directory] => (program, directory, false),
+        [_, program, directory, flag] if flag == "--intra" => (program, directory, true),
+        _ => return Err(io::Error::other("expected absolute kvazaar executable, output directory and optional --intra")),
     };
     let executable = Path::new(program);
     let expected_sha256 = sha256(&mut File::open(executable)?)?;
-    for (name, provider, width, height, threads) in [
+    let parallel = [
         ("wpp", Provider::KvazaarHevcWpp, 1026, 514, 4),
         ("wide", Provider::KvazaarHevcTiles, 1024, 256, 2),
         ("grid", Provider::KvazaarHevcTiles, 1026, 514, 4),
         ("uhd", Provider::KvazaarHevcTiles, 3840, 2160, 8),
-    ] {
-        let request = Request { provider, width, height, fps_num: 30000, fps_den: 1001, frames: 6, target_kbps: 8000, keyint: 4, threads };
+    ];
+    let proxies = [
+        ("serial", Provider::KvazaarHevcIntra, 320, 192, 1),
+        ("overlap", Provider::KvazaarHevcIntra, 1026, 514, 2),
+        ("proxy4k", Provider::KvazaarHevcIntra, 3840, 2160, 4),
+    ];
+    let cases = if intra { &proxies[..] } else { &parallel[..] };
+    for &(name, provider, width, height, threads) in cases {
+        let keyint = if intra { 1 } else { 4 };
+        let request = Request { provider, width, height, fps_num: 30000, fps_den: 1001, frames: 6, target_kbps: 8000, keyint, threads };
         let dir = Path::new(directory);
         let mut full = File::create_new(dir.join(format!("{name}.hevc")))?;
-        let mut tail = File::create_new(dir.join(format!("{name}-tail.hevc")))?;
+        let mut tail = if intra { None } else { Some(File::create_new(dir.join(format!("{name}-tail.hevc")))?) };
         eprintln!("testing {name} {request:?}");
         let receipt = encode_into(
             request,
@@ -79,8 +89,12 @@ fn main() -> io::Result<()> {
                     return Err(io::Error::other("unexpected IDR cadence"));
                 }
                 full.write_all(&packet.bytes)?;
-                if packet.index >= request.keyint {
-                    tail.write_all(&packet.bytes)?;
+                if let Some(tail) = &mut tail {
+                    if packet.index >= request.keyint {
+                        tail.write_all(&packet.bytes)?;
+                    }
+                } else {
+                    File::create_new(dir.join(format!("{name}-{}.hevc", packet.index)))?.write_all(&packet.bytes)?;
                 }
                 Ok(())
             },

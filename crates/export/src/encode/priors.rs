@@ -259,11 +259,21 @@ impl<'a> Producer<'a> {
 /// as MP4 and distinguish delivery to the adapter from use by the codec.
 pub(crate) fn submit_av1(producer: Option<&Producer<'_>>, encoder: &mut dyn VideoEncoder, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {
     let Some(producer) = producer else { return encoder.encode(pixels, index) };
+    let hints = av1_hints(producer, pixels, index);
+    encoder.encode_with_priors(pixels, index, hints.as_ref())
+}
+
+fn av1_hints(producer: &Producer<'_>, pixels: &Pixels, index: u64) -> Option<Priors> {
     let hints = producer.for_frame(pixels, index);
     if hints.as_ref().is_some_and(|h| h.source.is_some()) {
         log::debug!(target: "effectcraft_export", "WebM AV1 search prior index={index} declined=unsupported");
     }
-    encoder.encode_with_priors(pixels, index, hints.as_ref())
+    hints
+}
+
+pub(crate) fn submit_av1_shared(producer: Option<&Producer<'_>>, encoder: &mut dyn VideoEncoder, pixels: &Arc<Pixels>, index: u64) -> Result<Vec<Packet>> {
+    let hints = producer.and_then(|p| av1_hints(p, pixels, index));
+    encoder.encode_shared(pixels, index, hints.as_ref())
 }
 
 pub(crate) fn submit_av1_gop(producer: Option<&Producer<'_>>, encoder: &mut dyn VideoEncoder, pixels: &Pixels, index: u64) -> Result<(Vec<Packet>, usize)> {
@@ -271,6 +281,11 @@ pub(crate) fn submit_av1_gop(producer: Option<&Producer<'_>>, encoder: &mut dyn 
         return super::encode_gop_frame(encoder, pixels, index);
     }
     submit_av1(producer, encoder, pixels, index).map(super::gop_packets)
+}
+
+pub(super) fn submit_shared(producer: Option<&Producer<'_>>, encoder: &mut dyn VideoEncoder, pixels: &Arc<Pixels>, index: u64) -> Result<Vec<Packet>> {
+    let hints = producer.and_then(|p| p.for_frame(pixels, index));
+    encoder.encode_shared(pixels, index, hints.as_ref())
 }
 
 pub(super) fn submit(producer: Option<&Producer<'_>>, encoder: &mut dyn VideoEncoder, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {

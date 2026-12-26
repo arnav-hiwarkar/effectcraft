@@ -759,6 +759,13 @@ pub fn render(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, s: f64) -> Buf
     render_in(ctx, layer, contents, s, None)
 }
 
+/// The width, height and offset of [`render`]'s buffer, without painting it.
+pub fn render_size(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, s: f64) -> (u32, u32, [f64; 2]) {
+    raster_bounds(ctx, layer, contents)
+        .and_then(|b| crate::text::raster_window(b.intersect(kurbo::Rect::new(-20000.0, -20000.0, 20000.0, 20000.0)), s, None))
+        .unwrap_or((1, 1, [0.0, 0.0]))
+}
+
 /// [`render`], only the part of the layer inside `clip` (layer space; the part the output shows,
 /// see `Renderer::raster_clip`).
 pub fn render_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, s: f64, clip: Option<kurbo::Rect>) -> Buf {

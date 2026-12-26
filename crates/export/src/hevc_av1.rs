@@ -263,9 +263,13 @@ impl VideoEncoder for Hevc<'_> {
     fn input(&self, depth: BitDepth) -> Input {
         if self.bits == 10 && depth != BitDepth::Bpc8 { Input::Main10 { share_with_gop: self.gop.is_some() } } else { Input::Yuv420(planes_of(self.bits)) }
     }
-    fn repeatable_interval(&self) -> Option<u32> {
+    fn repeatable_interval(&self, depth: BitDepth) -> Option<u32> {
         let cfg = self.enc.config();
-        (self.bits == 8 && matches!(cfg.rate, craft_video::hevc::RateControl::ConstantQp(_))).then_some(cfg.keyint)
+        // The exact pose proof covers the byte renderer. Main10 widens
+        // those same colours deterministically. A deep render instead
+        // converts float pixels directly and needs its own proof.
+        let covered = self.bits == 8 || (self.bits == 10 && depth == BitDepth::Bpc8);
+        (covered && matches!(cfg.rate, craft_video::hevc::RateControl::ConstantQp(_))).then_some(cfg.keyint)
     }
     fn single_gop(&mut self, keyint: u64) {
         // The cache interval comes from the effective encoder configuration.
@@ -371,8 +375,8 @@ impl Av1 {
 
     pub(crate) fn for_job(job: &crate::Cx<'_>, w: u32, h: u32, rate: FrameRate, codes: Codes) -> Result<Self> {
         let mut av1 = Self::new(w, h, rate, job.output, codes)?;
-        if !cfg!(target_arch = "wasm32") && job.kept.is_none() && std::env::var("EFFECTCRAFT_AV1_HOLDS").as_deref() == Ok("1") {
-            av1.hold = hold::Hold::new(&av1.enc, job.options.cache_budget);
+        if let Some(displays) = job.av1_holds() {
+            av1.hold = hold::Hold::new(&av1.enc, job.options.cache_budget, Arc::clone(displays));
         }
         Ok(av1)
     }
@@ -398,13 +402,21 @@ impl VideoEncoder for Av1 {
     fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {
         self.encode_with_priors(pixels, index, None)
     }
-    fn encode_with_priors(&mut self, pixels: &Pixels, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
-        let frame = pixels.planes(self.bits, self.w, self.h)?;
-        if let Some(hold) = &mut self.hold
-            && let Some(packet) = hold.display(&mut self.enc, index, &frame, &self.planes.buf)?
-        {
-            return Ok(vec![packet]);
+    fn encode_shared(&mut self, pixels: &Arc<Pixels>, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
+        let packets = self.encode_with_priors(pixels, index, hints)?;
+        if let Some(hold) = &mut self.hold {
+            hold.bind(pixels);
         }
+        Ok(packets)
+    }
+    fn encode_with_priors(&mut self, pixels: &Pixels, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
+        let frame = match &mut self.hold {
+            Some(hold) => match hold.decide(&mut self.enc, index, pixels, &self.planes.buf)? {
+                hold::Decision::Display(packet) => return Ok(vec![packet]),
+                hold::Decision::Encode(frame) => frame,
+            },
+            None => pixels.planes(self.bits, self.w, self.h)?,
+        };
         let w = self.w as usize;
         let shared = hints.and_then(|h| h.shared(pixels, index, (self.w, self.h)));
         let p = self.planes.prepare(&frame, shared);

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use effectcraft_project::render_queue::Channels;
 use effectcraft_project::{BitDepth, Comp};
 use effectcraft_raster::yuv::{Codes420, Frame420, Planes, Yuv420};
-use effectcraft_raster::{Image, over_pixel};
+use effectcraft_raster::{Image, dither_over_at, over_pixel, uniform_dither_over};
 use effectcraft_render::color::Pipe;
 
 use super::{Cx, Last, Proof};
@@ -19,6 +19,7 @@ use crate::encode::{Input, Pixels};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Bytes(Yuv420),
+    Dithered(Yuv420),
     Main10(bool),
 }
 
@@ -26,6 +27,7 @@ impl Mode {
     fn new(depth: BitDepth, input: Input) -> Option<Self> {
         match (depth, input) {
             (BitDepth::Bpc8, Input::Yuv420(to)) if !to.dither => Some(Self::Bytes(to)),
+            (BitDepth::Bpc16 | BitDepth::Bpc32, Input::Yuv420(to)) => Some(Self::Dithered(to)),
             (BitDepth::Bpc16 | BitDepth::Bpc32, Input::Main10 { share_with_gop }) => Some(Self::Main10(share_with_gop)),
             _ => None,
         }
@@ -33,7 +35,7 @@ impl Mode {
 
     fn accepts(self, pixels: &Pixels, w: u32, h: u32) -> bool {
         match (self, pixels) {
-            (Self::Bytes(to), Pixels::Yuv420(mode, frame)) => {
+            (Self::Bytes(to) | Self::Dithered(to), Pixels::Yuv420(mode, frame)) => {
                 to == *mode && (to.codes == Codes420::Ten) == matches!(frame, Frame420::Bits10(_)) && frame.fits(w, h)
             }
             (Self::Main10(false), Pixels::Yuv420(mode, Frame420::Bits10(p))) => *mode == Yuv420::from(Codes420::Ten) && p.fits(w, h),
@@ -84,6 +86,78 @@ impl Grid {
             }
         }
         img
+    }
+
+    /// A coordinate-dependent byte in any phase requires individual cells.
+    /// Split both axes of that tile. Include the previous pose: an old dither
+    /// pattern can agree at the origin and still need erasing elsewhere.
+    fn refine(&mut self, current: &Image, previous: Option<&Image>, bg: [f32; 3]) -> Option<bool> {
+        let mut split_x = vec![false; self.x.len() - 1];
+        let mut split_y = vec![false; self.y.len() - 1];
+        let stride = current.width as usize;
+        for img in previous.into_iter().chain([current]) {
+            for (index, &p) in img.data.iter().enumerate() {
+                if !uniform_dither_over(p, bg) {
+                    split_x[index % stride / 2] = true;
+                    split_y[index / stride / 2] = true;
+                }
+            }
+        }
+        let count = |axis: &[usize], split: &[bool]| -> usize {
+            axis.windows(2).zip(split).map(|(pair, &all)| if all { pair[1] - pair[0] } else { 1 }).sum()
+        };
+        let cols = count(&self.x, &split_x);
+        let rows = count(&self.y, &split_y);
+        // Cap the Cartesian product before allocating, even for disjoint
+        // one-pixel strips. Dense dither belongs on the regular renderer.
+        let canvas = self.x.last()?.checked_mul(*self.y.last()?)?;
+        if cols.checked_mul(rows)? > (canvas / 4).min(16_641) {
+            return None;
+        }
+        if cols == split_x.len() && rows == split_y.len() {
+            return Some(false);
+        }
+        let cuts = |axis: &[usize], split: &[bool]| {
+            let mut result = vec![0];
+            for (pair, &all) in axis.windows(2).zip(split) {
+                if all {
+                    result.extend(pair[0] + 1..pair[1]);
+                }
+                result.push(pair[1]);
+            }
+            result
+        };
+        self.x = cuts(&self.x, &split_x);
+        self.y = cuts(&self.y, &split_y);
+        Some(true)
+    }
+
+    fn dithered(&self, img: &Image, bg: [f32; 3]) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity(img.data.len() * 4);
+        for (j, row) in img.data.chunks_exact(img.width as usize).enumerate() {
+            let y = (2 * self.y[j / 2] + j % 2) as u32;
+            for (i, &pixel) in row.iter().enumerate() {
+                let x = (2 * self.x[i / 2] + i % 2) as u32;
+                rgba.extend(dither_over_at(pixel, bg, x, y));
+            }
+        }
+        rgba
+    }
+
+    fn convert(cx: &Cx<'_>, comp: &Comp, old: Option<&[Card]>, now: &[Card], mode: Mode, input: Input) -> Option<(Self, Pixels)> {
+        let pipe = Pipe::of(&cx.project.settings);
+        let mut grid = Self::new(comp.width, comp.height, old.unwrap_or_default(), now);
+        let mut img = grid.image(now, pipe);
+        let small = if matches!(mode, Mode::Dithered(_)) {
+            let prior = old.map(|cards| grid.image(cards, pipe));
+            if grid.refine(&img, prior.as_ref(), comp.background)? {
+                img = grid.image(now, pipe);
+            }
+            input.of_rgba8(grid.dithered(&img, comp.background), img.width, img.height)
+        } else {
+            input.pack(cx, comp, &img, Channels::Rgb, img.width, img.height)
+        };
+        mode.accepts(&small, img.width, img.height).then_some((grid, small))
     }
 
     /// Only the first differing code requires a private copy. On a complete
@@ -212,7 +286,6 @@ impl Cx<'_> {
         if !self.can_hold()
             || !self.job.options.strict_footage
             || self.frame_times.is_some()
-            || self.kept.is_some()
             || self.choice()?.renderer != crate::JobRenderer::Cpu
             || !std::ptr::eq(comp, self.comp()?)
             || (w, h) != (comp.width, comp.height)
@@ -223,8 +296,9 @@ impl Cx<'_> {
         let first = *ks.first()?;
         let tail = tail.filter(|b| b.proof == Some(Proof::Tiles(self.number, mode)) && b.frame.checked_add(1) == Some(first) && mode.accepts(&b.picture, w, h));
         // Validate every requested sample before allocating any full planes.
-        let poses = cards(self, tail.as_ref().map(|b| b.frame), ks)?;
-        let pipe = Pipe::of(&self.project.settings);
+        // Every pose of the pass is worked out here, the one held before it too.
+        let log = self.kept.get().map(|k| k.log());
+        let poses = cards(self, tail.as_ref().map(|b| b.frame), ks, log.as_ref())?;
         let mut old = if tail.is_some() { Some(poses.first()?.as_slice()) } else { None };
         let mut picture = tail.map(|b| b.picture);
         let mut out = Vec::with_capacity(ks.len());
@@ -235,13 +309,8 @@ impl Cx<'_> {
                 return None;
             }
             if old != Some(now.as_slice()) {
-                let grid = Grid::new(w, h, old.unwrap_or_default(), now);
-                let img = grid.image(now, pipe);
-                let small = input.pack(self, comp, &img, channels, img.width, img.height);
-                if !mode.accepts(&small, img.width, img.height) {
-                    return None;
-                }
-                converted += img.data.len() / 4;
+                let (grid, small) = Grid::convert(self, comp, old, now, mode, input)?;
+                converted += (grid.x.len() - 1) * (grid.y.len() - 1);
                 let next = grid.picture(small, picture.as_ref())?;
                 held += usize::from(picture.as_ref().is_some_and(|p| Arc::ptr_eq(p, &next)));
                 picture = Some(next);
@@ -253,6 +322,12 @@ impl Cx<'_> {
         }
         if !self.can_hold() || out.len() != ks.len() {
             return None;
+        }
+        if let (Some(kept), Some(log)) = (self.kept.get(), log) {
+            let files = log.into_files();
+            for &k in ks {
+                kept.note(k, files.clone());
+            }
         }
         log::debug!(
             target: "effectcraft_export",
@@ -379,6 +454,43 @@ mod tests {
         }
     }
 
+    /// As the app exports: a GPU, layer caches and a disk cache are attached.
+    #[test]
+    fn tiles_reach_a_queue_job_and_record_what_each_frame_was_drawn_from() {
+        let (mut project, id) = scene(BitDepth::Bpc8);
+        project.settings.gpu_acceleration = false;
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let layers = effectcraft_render::LayerCache::new(1 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = effectcraft_render::disk_cache::DiskCache::open(dir.path(), 1 << 20).unwrap();
+        let accel = crate::pipeline::tests::NoAccel;
+        let job = Job {
+            accel: Some(&accel),
+            options: JobOptions {
+                strict_footage: true,
+                caches: Some(crate::JobCaches { cpu: &layers, gpu: &layers }),
+                kept: Some(disk.as_ref()),
+                ..Default::default()
+            },
+            ..job(&project, id, &settings, &output)
+        };
+        let cx = Cx::new(&job);
+        let comp = cx.comp().unwrap();
+        let input = Input::Yuv420(Codes420::Eight.into());
+        let order = [5, 0, 3, 2, 4, 1];
+        let (_, pictures) = cx.tile_movie(comp, &order, None, (Channels::Rgb, comp.width, comp.height), input).unwrap();
+        let mut full = cx.renderer();
+        full.cache = None;
+        for (k, actual) in order.into_iter().zip(pictures) {
+            let image = full.comp_frame(id, comp.frame_rate.tick_of(k as i64));
+            let expected = input.pack(&cx, comp, &image, Channels::Rgb, comp.width, comp.height);
+            let (Pixels::Yuv420(_, got), Pixels::Yuv420(_, want)) = (actual.as_ref(), expected) else { panic!() };
+            assert_eq!(*got, want, "frame {k}");
+            assert!(cx.kept.get().unwrap().files(k).is_some(), "frame {k} has no record of its files");
+        }
+    }
+
     #[test]
     fn changing_only_an_interior_effect_matches_uncached_planes_at_each_render_depth() {
         let (mut project, id) = scene(BitDepth::Bpc8);
@@ -424,13 +536,62 @@ mod tests {
     }
 
     #[test]
+    fn queue_services_allow_a_uniform_4k_grade_but_an_expression_vetoes_it() {
+        struct Unused;
+        impl effectcraft_render::ExprHost for Unused {
+            fn eval(
+                &self,
+                _: &effectcraft_render::EvalCtx,
+                _: &effectcraft_project::Layer,
+                _: &effectcraft_project::Property,
+                _: &Value,
+            ) -> Result<Value, String> {
+                panic!("tile proof must not execute expressions");
+            }
+        }
+
+        let mut project = Project::default();
+        project.settings.bit_depth = BitDepth::Bpc32;
+        let rate = FrameRate::FPS_25;
+        let mut comp = Comp::new(3840, 2160, rate, rate.tick_of(8));
+        let solid = Solid { width: comp.width, height: comp.height, color: [0.734, 0.205, 0.461], pixel_aspect: 1.0 };
+        let item = project.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
+        let mut card = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (comp.width, comp.height), None);
+        let tint = effectcraft_effects::instantiate(
+            effectcraft_effects::find("ec.color.tint").unwrap(),
+            &mut build::Ids(&mut project.next_id),
+            "Tint",
+            [3840.0, 2160.0],
+        );
+        card.props.sub_mut("effects").unwrap().children.push(tint.into());
+        comp.layers.push(card);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let cache = effectcraft_render::LayerCache::new(1024);
+        let proof = |project: &Project| {
+            let mut job = job(project, id, &settings, &output);
+            job.options.caches = Some(crate::JobCaches { cpu: &cache, gpu: &cache });
+            job.expr = Some(&Unused);
+            cards(&Cx::new(&job), None, &[0], None)
+        };
+        let poses = proof(&project).unwrap();
+        let image = Grid::new(3840, 2160, &[], &poses[0]).image(&poses[0], Pipe::of(&project.settings));
+        assert!(image.data.len() < 3840 * 2160 / 10);
+        assert!(image.data.iter().all(|p| p[3] > 0.0));
+        project.comp_mut(id).unwrap().layers[0].props.prop_mut("effects/#1/amount").unwrap().expr =
+            Some(effectcraft_project::Expression { text: "time".into(), enabled: true });
+        assert!(proof(&project).is_none());
+    }
+
+    #[test]
     fn a_spatial_node_vetoes_even_an_inactive_layer_before_any_tile_is_published() {
         let (mut project, id) = scene(BitDepth::Bpc32);
         let settings = RenderSettings::default();
         let output = OutputModule::for_format(OutputFormat::Hevc);
         let admits = |project: &Project| {
             let job = job(project, id, &settings, &output);
-            cards(&Cx::new(&job), None, &[0, 1]).is_some()
+            cards(&Cx::new(&job), None, &[0, 1], None).is_some()
         };
         assert!(admits(&project));
         let blur =
@@ -480,7 +641,50 @@ mod tests {
     }
 
     #[test]
-    fn one_fractional_sample_or_coordinate_dependent_dither_declines_the_batch() {
+    fn sparse_dither_preserves_canvas_coordinates_and_erases_old_noise_on_a_cut() {
+        let rate = FrameRate::FPS_25;
+        let mut project = Project::default();
+        let mut comp = Comp::new(96, 48, rate, rate.tick_of(4));
+        comp.background = [0.0; 3];
+        // At (26, 10) the first cell rounds entirely to black, while
+        // later cells of the same card have lit pixels. Comparing only
+        // that first cell on the cut to black would leave a ghost.
+        let solid = Solid { width: 12, height: 8, color: [0.25 / 255.0; 3], pixel_aspect: 1.0 };
+        let item = project.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
+        let mut card = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (12, 8), None);
+        card.out_point = rate.tick_of(2);
+        card.props.prop_mut("transform/position").unwrap().keys = vec![
+            Keyframe::new(Tick::ZERO, Value::Vec3([32.0, 14.0, 0.0])),
+            Keyframe::new(rate.tick_of(1), Value::Vec3([63.0, 25.0, 0.0])),
+        ];
+        comp.layers.push(card);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let order = [0, 2, 1, 1, 0];
+        for color_depth in [ColorDepth::Bpc16, ColorDepth::Bpc32] {
+            let settings = RenderSettings { color_depth, ..Default::default() };
+            let job = job(&project, id, &settings, &output);
+            let cx = Cx::new(&job);
+            let comp = cx.comp().unwrap();
+            let mut full = cx.renderer();
+            full.cache = None;
+            for codes in [Codes420::Eight, Codes420::EightMean, Codes420::Ten] {
+                let input = Input::Yuv420(codes.into());
+                let (_, pictures) = cx.tile_movie(comp, &order, None, (Channels::Rgb, comp.width, comp.height), input).unwrap();
+                assert!(!Arc::ptr_eq(&pictures[0], &pictures[1]));
+                assert!(Arc::ptr_eq(&pictures[2], &pictures[3]));
+                for (k, actual) in order.into_iter().zip(pictures) {
+                    let img = full.comp_frame(id, rate.tick_of(k as i64));
+                    let expected = input.pack(&cx, comp, &img, Channels::Rgb, comp.width, comp.height);
+                    let (Pixels::Yuv420(_, got), Pixels::Yuv420(_, want)) = (actual.as_ref(), expected) else { panic!() };
+                    assert_eq!(*got, want, "depth {color_depth:?}, codes {codes:?}, frame {k}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_fractional_sample_or_dense_dither_declines_the_batch() {
         let (mut project, id) = scene(BitDepth::Bpc32);
         let settings = RenderSettings::default();
         let output = OutputModule::for_format(OutputFormat::Hevc);
