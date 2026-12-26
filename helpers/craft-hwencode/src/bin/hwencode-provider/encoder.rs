@@ -98,6 +98,7 @@ pub(super) struct Install {
     pub reorder: bool,
     pub trial: Trial,
     pub modes: Modes,
+    pub mf_compact: bool,
     #[cfg(unix)]
     file: File,
     #[cfg(unix)]
@@ -170,7 +171,9 @@ impl Install {
         };
         let trial = Trial::parse(env::var_os("EFFECTCRAFT_NVENC_TRIAL").as_deref(), api, rate, reorder)?;
         let explicit_rate = env::var_os("EFFECTCRAFT_HW_RATE").is_some();
+        let mf_compact = api == "mf" && tuning == Some("--mf-compact");
         let (intel_trial, modes) = match tuning {
+            Some(_) if mf_compact => (None, Modes::Bitrate),
             Some(arg) => {
                 if let Some(value) = arg.strip_prefix("--intel-tune=") {
                     (Some(super::intel::Trial::parse(value, api, intel, reorder)?), Modes::Bitrate)
@@ -189,6 +192,7 @@ impl Install {
             reorder,
             rate,
             modes,
+            mf_compact,
             #[cfg(unix)]
             file,
             #[cfg(unix)]
@@ -212,14 +216,20 @@ impl Install {
         self.forced_probe() + 1 + DELAY
     }
 
-    // Only the first, all-black picture can be expanded. All movie
-    // writes still correspond to exactly one packet each.
     fn probe_copies(&self) -> u64 {
-        if self.modes.clone_probe() { self.preroll() - 1 } else { 0 }
+        self.preroll() - self.probe_inputs()
     }
 
+    // Compact MF sends the coloured markers before looping black.
+    // Clone modes instead duplicate their first (black) input.
     pub fn probe_inputs(&self) -> u64 {
-        self.preroll() - self.probe_copies()
+        if self.mf_compact {
+            self.forced_probe() + 2
+        } else if self.modes.clone_probe() {
+            1
+        } else {
+            self.preroll()
+        }
     }
 
     fn command(&self, p: &Open, trial: Trial) -> Result<Command> {
@@ -263,9 +273,11 @@ impl Install {
         c.args(["-noauto_conversion_filters", "-probesize", "32", "-analyzeduration", "1", "-f", "rawvideo", "-pixel_format", pixels]);
         c.args(["-video_size", &format!("{}x{}", p.width, p.height), "-framerate", &format!("{}/{}", p.rate[0], p.rate[1])]);
         c.args(["-i", "pipe:0", "-map", "0:v:0", "-fps_mode", "passthrough"]);
-        if self.modes.clone_probe() {
-            // Expand the exact black input before QSV upload, with no
-            // colour conversion or time-base rounding in the helper.
+        if self.mf_compact {
+            let start = self.probe_inputs() - 1;
+            let copies = self.probe_copies();
+            c.args(["-vf", &format!("hwupload,format=d3d11,loop=loop={copies}:size=1:start={start}")]);
+        } else if self.modes.clone_probe() {
             let mut filter = format!("tpad=start={}:start_mode=clone:stop_mode=clone", self.probe_copies());
             if upload {
                 filter.push_str(",hwupload=extra_hw_frames=16");
@@ -362,12 +374,14 @@ impl Encoder {
         let (send, output) = mpsc::sync_channel(install.preroll().max(outstanding) as usize);
         let started = Arc::new(AtomicU64::new(0));
         let writes = started.clone();
-        // No credit before the first write. The clone filter may return
-        // its whole prefix before write_all returns, never a movie frame.
-        let mut copies = install.probe_copies();
+        let inputs = install.probe_inputs();
+        let copies = install.probe_copies();
         thread::Builder::new().spawn(move || {
-            for frame in frames {
-                writes.fetch_add(1 + std::mem::take(&mut copies), Ordering::Release);
+            for (ordinal, frame) in (1u64..).zip(frames) {
+                // Permit the loop's output only when its source write starts.
+                // Every subsequent raw input still earns exactly one packet.
+                let credit = if ordinal == inputs { 1 + copies } else { 1 };
+                writes.fetch_add(credit, Ordering::Release);
                 if let Err(e) = stdin.write_all(&frame) {
                     let _ = ack.send(Err(e));
                     return;
@@ -491,6 +505,7 @@ mod matrix_tests {
                 let modes = Modes::parse(&name, api, api == "qsv", false, Rate::Vbr, false).unwrap();
                 let install = Install {
                     modes,
+                    mf_compact: false,
                     api,
                     rate: Rate::Vbr,
                     trial: Trial::Off,
