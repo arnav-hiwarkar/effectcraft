@@ -218,7 +218,13 @@ impl HardwareJob for Replay<'_> {
         if self.submitted >= self.request.frames || (y.len(), u.len(), v.len()) != (pixels, pixels / 4, pixels / 4) {
             return Err(ExportError::Encode("unexpected libaom loop input".into()));
         }
-        self.next(y, u, v)?;
+        if let Err(error) = self.next(y, u, v) {
+            // A failed drain or prefix rebuild must not leave a partial
+            // batch available through take_packets, even on caller retry.
+            self.ended = true;
+            self.ready.clear();
+            return Err(error);
+        }
         self.submitted += 1;
         Ok(())
     }
@@ -247,3 +253,6 @@ impl HardwareJob for Replay<'_> {
         self.active.reject(why);
     }
 }
+
+#[cfg(test)]
+mod tests;
