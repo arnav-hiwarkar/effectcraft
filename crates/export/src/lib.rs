@@ -52,6 +52,8 @@ pub mod jnd;
 mod kept;
 pub mod lattice;
 mod out;
+#[cfg(target_os = "linux")]
+pub mod peak;
 mod pipeline;
 pub mod plan;
 mod png_cycle;
@@ -405,6 +407,14 @@ async fn export_with_setup(
     if r.is_ok() && cx.kept.as_ref().is_some_and(|kept| !kept.replay_valid()) {
         r = Err(io("source changed while replaying cached video"));
     }
+    // A delayed encoder or muxer can raise the high-water mark after
+    // the last progress report. Refuse before committing replacements.
+    #[cfg(target_os = "linux")]
+    if r.is_ok()
+        && let Err(e) = peak::enforce()
+    {
+        r = Err(e);
+    }
     if r.is_ok()
         && (job.sink.is_none() || job.options.strict_footage)
         && let Err(e) = cx.publish_replacements()
@@ -533,6 +543,8 @@ impl State<'_> {
     /// Count `n` more frames; `Err(Cancelled)` when the callback says stop.
     pub(crate) fn advance(&mut self, n: u64) -> Result<()> {
         check_vector_draw(self.vector_failure)?;
+        #[cfg(target_os = "linux")]
+        peak::enforce()?;
         self.done += n;
         let p = self.snapshot();
         if (self.progress)(&p) { Ok(()) } else { Err(ExportError::Cancelled) }
