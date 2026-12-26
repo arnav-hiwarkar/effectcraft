@@ -246,7 +246,7 @@ mod tests {
         }
     }
 
-    fn with_job(f: impl FnOnce(Cx<'_>)) {
+    pub(super) fn with_job(f: impl FnOnce(Cx<'_>)) {
         use effectcraft_project::{Comp, ItemKind, Project, render_queue::RenderSettings};
         use effectcraft_render::NoFootage;
         use effectcraft_time::{FrameRate, Tick};
