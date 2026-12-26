@@ -380,6 +380,23 @@ impl Buf {
         let (nw, nh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
         (nw != 0 && nh != 0 && u64::from(nw) * u64::from(nh) <= area - area / 4).then_some([x0, y0, x1, y1])
     }
+    /// Finish an image drawn into a conservative [`Buf::trim_window`] of a
+    /// zero-origin frame. Quantisation, cancellation or entirely transparent
+    /// inputs may leave less support than predicted. Apply the same savings
+    /// threshold as the full draw and anchor an empty result at frame zero.
+    pub fn from_trim_window(img: Image, (left, top): (u32, u32), frame: (u32, u32), scale: f64) -> Self {
+        let bounds = match drawn_rect(&img) {
+            [0, 0, 0, 0] => [0; 4],
+            [x, y, r, b] => [left.saturating_add(x), top.saturating_add(y), left.saturating_add(r), top.saturating_add(b)],
+        };
+        let [x, y, r, b] = Self::trim_window(frame, bounds).unwrap_or([0, 0, frame.0, frame.1]);
+        let img = if (left, top, img.width, img.height) == (x, y, r - x, b - y) {
+            img
+        } else {
+            img.crop(i64::from(x) - i64::from(left), i64::from(y) - i64::from(top), r - x, b - y)
+        };
+        Self { img, offset: [-f64::from(x), -f64::from(y)], scale }
+    }
     /// Drop transparent margins, when that saves a quarter of the pixels or more. What is left keeps
     /// its place and its pixel-grid phase (see [`Buf::align`]), with transparent pixels around the
     /// picture except where the buffer ended: it resamples and blurs as before.

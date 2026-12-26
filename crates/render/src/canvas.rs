@@ -260,6 +260,20 @@ impl Canvas {
         }
     }
 
+    /// Bound the whole picture only while deferred draws account for every
+    /// pixel. A flush or an inherited backdrop invalidates that proof.
+    pub(crate) fn deferred_bounds(&self) -> Option<PxRect> {
+        if self.img.is_some() || self.px.is_some() || self.shared.is_some() {
+            return None;
+        }
+        let mut rect = PxRect { x0: 0, y0: 0, x1: 0, y1: 0 };
+        for warp in &self.waiting {
+            let [x0, y0, x1, y1] = warp.write_bounds();
+            rect = crate::layers::join_rect(rect, PxRect { x0, y0, x1, y1 });
+        }
+        Some(rect)
+    }
+
     /// [`Canvas::finish`], only the pixels of `r`.
     pub fn finish_part(mut self, r: PxRect) -> Image {
         if let Some(part) = self.shared_part(r, None) {

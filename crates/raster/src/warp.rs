@@ -840,6 +840,12 @@ impl<S: AsRef<Image>> Warp<S> {
         self.quantize == Some(255.0)
     }
 
+    /// Half-open destination bounds of every write this deferred warp can
+    /// make, including filter support and the clip from planning.
+    pub fn write_bounds(&self) -> [u32; 4] {
+        [self.cols.start as u32, self.y.start as u32, self.cols.end as u32, self.y.end as u32]
+    }
+
     /// Draws what falls on the rows from `top` on in `band`, `width` pixels each.
     fn band<D: Dot>(&self, top: usize, left: usize, band: &mut [D], width: usize) {
         match self.opts.mode {

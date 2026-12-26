@@ -97,7 +97,7 @@ fn remapped_cards() -> (Project, ItemId, ItemId) {
     let mut outer = Comp::new(513, 257, rate, s(1.0));
     outer.enable_frame_blending = true;
     let mut inner = outer.clone();
-    for (i, x) in [1.0, 203.0, 511.0].into_iter().enumerate() {
+    for (i, x) in [1.0, 203.0, 510.5].into_iter().enumerate() {
         let mut card = super::solid(&mut p, &inner, [0.2, 0.5, 0.9], 12, 8);
         card.in_point = rate.tick_of(i as i64);
         card.out_point = rate.tick_of(i as i64 + 1);
@@ -152,18 +152,15 @@ fn echo_windows_survive_backward_scrubs_and_a_subpixel_second_neighbor() {
     use crate::{LayerCache, NoFootage, RenderOpts, Renderer};
 
     let (mut p, cid, iid) = remapped_cards();
-    let opts = RenderOpts { motion_blur: false, ..Default::default() };
+    let opts = RenderOpts::default();
     for fractional in [false, true] {
         if fractional {
-            p.comp_mut(iid).unwrap().layers[2].props.prop_mut("transform/position").unwrap().value = Value::Vec3([510.5, 151.0, 0.0]);
+            p.comp_mut(iid).unwrap().layers[2].props.prop_mut("transform/position").unwrap().value = Value::Vec3([510.5, 151.0 + 1.0 / 3.0, 0.0]);
         }
-        let mut full = p.clone();
-        // The shutter is disabled in both renders. Marking every card for
-        // motion blur forces the full nested draw before ordinary trim.
-        for card in full.comp_mut(iid).unwrap().layers.iter_mut() {
-            card.switches.motion_blur = true;
-        }
-        let reference = Renderer::new(&full, &NoFootage, opts);
+        // Profiled layers draw immediately onto a full canvas before trim.
+        let profile = std::sync::Mutex::new(Vec::new());
+        let mut reference = Renderer::new(&p, &NoFootage, opts);
+        reference.profile = Some(&profile);
         let cache = LayerCache::default();
         let mut r = Renderer::new(&p, &NoFootage, opts);
         r.job = Some(1);
