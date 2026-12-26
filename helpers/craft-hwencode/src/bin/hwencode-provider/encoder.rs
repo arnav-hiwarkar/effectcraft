@@ -222,14 +222,14 @@ impl Install {
         self.forced_probe() + 1 + DELAY
     }
 
-    // Only the first, all-black picture can be expanded. All movie
-    // writes still correspond to exactly one packet each.
-    fn probe_copies(&self) -> u64 {
-        if self.modes.clone_probe() { self.preroll() - 1 } else { 0 }
+    // Tuned clone modes repeat black. Each CQ session repeats one
+    // textured picture. Moving, AQ and lookahead probes need every input.
+    fn probe_copies(&self, p: &Open) -> u64 {
+        if self.modes.clone_probe() || p.nvenc_cq.is_some() { self.preroll() - 1 } else { 0 }
     }
 
-    pub fn probe_inputs(&self) -> u64 {
-        self.preroll() - self.probe_copies()
+    pub fn probe_inputs(&self, p: &Open) -> u64 {
+        self.preroll() - self.probe_copies(p)
     }
 
     fn command(&self, p: &Open, trial: Trial) -> Result<Command> {
@@ -267,16 +267,23 @@ impl Install {
             Profile::Main10 => "main10",
             _ => return Err(invalid("unsupported hardware profile")),
         };
-        self.modes.check(p.codec, p.hevc_cqp.is_some())?;
+        if p.nvenc_cq.is_some() {
+            if !self.supports_cq(p.codec) || trial != Trial::Off {
+                return Err(invalid("NVENC target quality conflicts with provider settings"));
+            }
+        } else {
+            self.modes.check(p.codec, p.hevc_cqp.is_some())?;
+        }
         let pixels = if p.bit_depth == 10 { "p010le" } else { "nv12" };
         // Fail when an installation cannot consume this format directly.
         c.args(["-noauto_conversion_filters", "-probesize", "32", "-analyzeduration", "1", "-f", "rawvideo", "-pixel_format", pixels]);
         c.args(["-video_size", &format!("{}x{}", p.width, p.height), "-framerate", &format!("{}/{}", p.rate[0], p.rate[1])]);
         c.args(["-i", "pipe:0", "-map", "0:v:0", "-fps_mode", "passthrough"]);
-        if self.modes.clone_probe() {
-            // Expand the exact black input before QSV upload, with no
-            // colour conversion or time-base rounding in the helper.
-            let mut filter = format!("tpad=start={}:start_mode=clone:stop_mode=clone", self.probe_copies());
+        let copies = self.probe_copies(p);
+        if copies > 0 {
+            // Expand the first input before any upload. Movie pictures
+            // still correspond one-to-one with raw writes.
+            let mut filter = format!("tpad=start={copies}:start_mode=clone:stop_mode=clone");
             if upload {
                 filter.push_str(",hwupload=extra_hw_frames=16");
             }
@@ -376,7 +383,7 @@ impl Encoder {
         let writes = started.clone();
         // No credit before the first write. The clone filter may return
         // its whole prefix before write_all returns, never a movie frame.
-        let mut copies = install.probe_copies();
+        let mut copies = install.probe_copies(p);
         thread::Builder::new().spawn(move || {
             for frame in frames {
                 writes.fetch_add(1 + std::mem::take(&mut copies), Ordering::Release);
@@ -490,6 +497,44 @@ mod matrix_tests {
     use crate::provider::{FORMATS, Surface};
 
     #[test]
+    fn cq_expands_only_the_static_prefix_and_keeps_the_movie_boundary() {
+        let install = Install {
+            modes: Modes::Default,
+            api: "nvenc",
+            rate: Rate::Vbr,
+            trial: Trial::Off,
+            intel_trial: None,
+            reorder: false,
+            file: File::open(std::env::current_exe().unwrap()).unwrap(),
+            node: None,
+        };
+        for (profile, depth) in [("main", 8), ("main10", 10)] {
+            let mut plan: Open = serde_json::from_value(json!({
+                "job":1,"device":"nvenc","codec":"hevc","profile":profile,"bit_depth":depth,
+                "width":3840,"height":2160,"rate":[30000,1001],"bitrate_kbps":0,"keyint":60,
+                "nvenc_cq":{"quality":19,"peak_kbps":35000},
+                "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},"slots":[]
+            }))
+            .unwrap();
+            let cmd = install.command(&plan, Trial::Off).unwrap();
+            let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+            let arg = |key: &str| args.windows(2).find(|p| p[0] == key).map(|p| p[1]).unwrap();
+            let filter = arg("-vf");
+            let copies = filter.split(':').next().unwrap().strip_prefix("tpad=start=").unwrap().parse::<u64>().unwrap();
+            assert!(filter.contains("start_mode=clone"));
+            assert_eq!(install.probe_inputs(&plan), 1);
+            assert_eq!(copies + 1, install.preroll());
+            assert!(arg("-force_key_frames").contains(&format!("gte(n,{})", copies + 1)));
+            assert_eq!((arg("-rc"), arg("-cq"), arg("-b:v"), arg("-maxrate:v")), ("vbr", "19", "0", "35000k"));
+            assert!(!args.contains(&"-qp"));
+            plan.nvenc_cq = None;
+            plan.bitrate_kbps = 12000;
+            assert_eq!(install.probe_inputs(&plan), install.preroll());
+            assert!(!install.command(&plan, Trial::Off).unwrap().get_args().any(|s| s == "-vf"));
+        }
+    }
+
+    #[test]
     fn advertised_modes_match_actual_commands_on_both_depths() {
         let mut cases = vec![("amf", "speed".to_string()), ("amf", "balanced".into()), ("amf", "quality".into())];
         for level in 1..=7 {
@@ -540,12 +585,12 @@ mod matrix_tests {
                         let filter = arg("-vf").unwrap_or_default();
                         if prefix.is_empty() {
                             assert!(!filter.contains("tpad"));
-                            assert_eq!(install.probe_inputs(), install.preroll());
+                            assert_eq!(install.probe_inputs(&plan), install.preroll());
                         } else {
                             let copies = filter.split(':').next().unwrap().strip_prefix("tpad=start=").unwrap().parse::<u64>().unwrap();
                             assert!(filter.contains("start_mode=clone"));
-                            assert_eq!(install.probe_inputs(), 1);
-                            assert_eq!(copies + install.probe_inputs(), install.preroll());
+                            assert_eq!(install.probe_inputs(&plan), 1);
+                            assert_eq!(copies + install.probe_inputs(&plan), install.preroll());
                         }
                         assert_eq!(filter.contains("hwupload"), api == "qsv");
                         assert_eq!(arg("-bf"), Some("0"));

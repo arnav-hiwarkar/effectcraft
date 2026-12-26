@@ -77,12 +77,14 @@ impl Opened {
             return rate.nvenc_cq.is_none() && bridge.nvenc_cq_probe.is_none() && rate.mode != "vbr_cq";
         };
         p.codec == Codec::Hevc
+            && matches!((p.profile.as_str(), depth), ("main", 8) | ("main10", 10))
             && p.bitrate_kbps == 0
             && p.keyint >= 2
             && self.delay == 8
             && self.reorder == 0
             && self.live_packets("nvenc", p) == Some(3)
             && bridge.matches_session("nvenc", &p.profile, depth)
+            && bridge.probe_inputs == Some(1)
             && bridge.requested_mode.is_none()
             && bridge.requested_intel.is_none()
             && bridge.nvenc_trial.is_none()
@@ -210,7 +212,7 @@ mod tests {
         };
         let target = NvencCq { quality: 18, peak_kbps: 30000 };
         let receipt = json!({
-            "provider":"nvenc","profile":"main10","bit_depth":10,"probe_frames":11,
+            "provider":"nvenc","profile":"main10","bit_depth":10,"probe_frames":11,"probe_inputs":1,
             "requested_rate":{"mode":"vbr_cq","nvenc_cq":target,"average_kbps":0,"peak_kbps":30000,"buffer_kbits":30000,"driver_readback":false},
             "live_probe":{"kind":"forced_idr","codec":"hevc","width":3840,"height":2160,"rate":[30000,1001],"keyint":60,"checked_packets":3},
             "nvenc_cq_probe":{"comparison_quality":49,"comparison":[101,15,100],"requested":[450,21,443]}
@@ -236,6 +238,8 @@ mod tests {
             ("/requested_rate/average_kbps", json!(12000)),
             ("/requested_rate/driver_readback", json!(true)),
             ("/live_probe/height", json!(1080)),
+            ("/probe_inputs", json!(11)),
+            ("/probe_inputs", json!(null)),
             ("/nvenc_cq_probe", json!(null)),
             ("/nvenc_cq_probe/comparison_quality", json!(4)),
             ("/nvenc_cq_probe/requested", json!([101,15,100])),
