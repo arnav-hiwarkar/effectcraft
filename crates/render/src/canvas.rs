@@ -289,7 +289,13 @@ impl Canvas {
 
     /// The bytes of [`Canvas::finish`]. The image need not exist for them, if all layers of an 8 bpc
     /// comp only had to be placed.
-    pub fn pack(mut self, to: Pack) -> Vec<u8> {
+    pub fn pack(self, to: Pack) -> Vec<u8> {
+        self.pack_with_image(to, |_| None).unwrap_or_else(std::convert::identity)
+    }
+
+    /// Offer only the image the normal packer would flatten. Keep the existing
+    /// byte draw first, including exact float backdrops with deferred byte warps.
+    pub fn pack_with_image<T>(mut self, to: Pack, consume: impl FnOnce(&Image) -> Option<T>) -> Result<T, Vec<u8>> {
         self.expand_window();
         let packed = self.waiting.iter().all(Warp::draws_bytes);
         if packed {
@@ -297,8 +303,11 @@ impl Canvas {
             self.draw_waiting(Some(to));
         }
         match self.px.take() {
-            Some(px) if packed => px.into_flattened(),
-            px => Canvas { px, ..self }.finish().packed(to),
+            Some(px) if packed => Err(px.into_flattened()),
+            px => {
+                let img = Canvas { px, ..self }.finish();
+                consume(&img).ok_or_else(|| img.packed(to))
+            }
         }
     }
 

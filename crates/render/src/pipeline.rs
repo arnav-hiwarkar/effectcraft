@@ -1080,25 +1080,40 @@ impl<'a> Renderer<'a> {
         to: effectcraft_raster::Pack,
         consume: impl FnOnce(&crate::ByteRows<'_>) -> Option<T>,
     ) -> Result<T, Vec<u8>> {
-        Err(match self.project.comp(comp_id) {
-            Some(comp) if self.output_as_drawn() => {
-                let (w, h) = frame_size(comp.width, comp.height, self.opts.scale);
-                match self.clip {
-                    None => {
-                        let canvas = self.drawn(comp_id, comp, t, (w, h));
-                        if self.pipe.levels == Some(255.0)
-                            && let Some(result) = canvas.byte_rows(to).as_ref().and_then(consume)
-                        {
-                            return Ok(result);
-                        }
-                        canvas.pack(to)
+        self.comp_frame_cpu_packed_with_image(comp_id, t, to, consume, |_| None)
+    }
+
+    /// As [`Self::comp_frame_cpu_packed_with`], also offer the final float image
+    /// when packing would otherwise materialize all its bytes. Never expand
+    /// a byte canvas for this callback. A refusal packs the same draw.
+    pub fn comp_frame_cpu_packed_with_image<T>(
+        &self,
+        comp_id: ItemId,
+        t: Tick,
+        to: effectcraft_raster::Pack,
+        consume: impl FnOnce(&crate::ByteRows<'_>) -> Option<T>,
+        image: impl FnOnce(&Image) -> Option<T>,
+    ) -> Result<T, Vec<u8>> {
+        if let Some(comp) = self.project.comp(comp_id)
+            && self.output_as_drawn()
+        {
+            let (w, h) = frame_size(comp.width, comp.height, self.opts.scale);
+            match self.clip {
+                None => {
+                    let canvas = self.drawn(comp_id, comp, t, (w, h));
+                    if self.pipe.levels == Some(255.0)
+                        && let Some(result) = canvas.byte_rows(to).as_ref().and_then(consume)
+                    {
+                        return Ok(result);
                     }
-                    Some(c) if c.within(w, h) => self.drawn(comp_id, comp, t, (w, h)).pack_part(c, to),
-                    Some(_) => self.comp_frame_cpu(comp_id, t).packed(to),
+                    return canvas.pack_with_image(to, image);
                 }
+                Some(c) if c.within(w, h) => return Err(self.drawn(comp_id, comp, t, (w, h)).pack_part(c, to)),
+                Some(_) => {}
             }
-            _ => self.comp_frame_cpu(comp_id, t).packed(to),
-        })
+        }
+        let img = self.comp_frame_cpu(comp_id, t);
+        image(&img).ok_or_else(|| img.packed(to))
     }
 
     /// A Normal, effect-free adjustment mixes the canvas with itself. Only elide

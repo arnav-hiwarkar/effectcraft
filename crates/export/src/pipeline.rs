@@ -425,6 +425,12 @@ pub(crate) trait Picture: Send + Sync + Sized {
         None
     }
 
+    /// An already materialized float image destined for ordinary undithered
+    /// RGBA8 over a background. Only opaque byte movie inputs can consume it.
+    fn from_byte_image(_input: Self::Packing, _img: &Image, _bg: [f32; 3], _size: (u32, u32)) -> Option<Self> {
+        None
+    }
+
     /// Apply a draw in frame order. Only movie planes can reuse an earlier patch.
     fn patch_frame(self: &Arc<Self>, part: Vec<u8>, rect: PxRect, (w, _): (u32, u32), _k: u64, _: &mut Self::History) -> Option<Arc<Self>> {
         self.patched(&part, rect, w).map(Arc::new)
@@ -1300,13 +1306,25 @@ impl<'a> Cx<'a> {
         Some(hit)
     }
 
-    /// Both live previews and freshly composited frames can supply row pairs
-    /// directly, with full packed bytes on refusal.
-    fn packed_with<T>(&self, r: &Renderer, t: Tick, to: Pack, consume: impl FnOnce(&effectcraft_render::ByteRows<'_>) -> Option<T>) -> Result<T, Vec<u8>> {
+    /// Only the deferred byte compositor is opt-in. If the renderer already
+    /// produced a float image, use the same bounded conversion as Input::pack.
+    fn packed_with<T>(
+        &self,
+        r: &Renderer,
+        t: Tick,
+        to: Pack,
+        rows: impl FnOnce(&effectcraft_render::ByteRows<'_>) -> Option<T>,
+        image: impl FnOnce(&Image, [f32; 3]) -> Option<T>,
+    ) -> Result<T, Vec<u8>> {
+        let bg = match to {
+            Pack::Over(bg) if r.opts.backend == Backend::Cpu && self.project.settings.bit_depth == BitDepth::Bpc8 => Some(bg),
+            _ => None,
+        };
+        let consume = |pair: &effectcraft_render::ByteRows<'_>| if self.cpu_sink && bg.is_some() { rows(pair) } else { None };
         if let Some(hit) = self.preview(r, t) {
             return hit.packed_with(to, consume);
         }
-        r.comp_frame_cpu_packed_with(self.job.comp, t, to, consume)
+        r.comp_frame_cpu_packed_with_image(self.job.comp, t, to, consume, |img| image(img, bg?))
     }
 
     fn packed_region(&self, r: &Renderer, t: Tick, rect: PxRect, to: Pack) -> Vec<u8> {
@@ -1533,7 +1551,7 @@ impl<'a> Cx<'a> {
             let draw = |k, _| {
                 let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
                 self.drawn_noting(k, renderer, |r| {
-                    self.packed_with(r, t, to, |rows| if self.cpu_sink { T::from_rows(input, rows, size) } else { None })
+                    self.packed_with(r, t, to, |rows| T::from_rows(input, rows, size), |img, bg| T::from_byte_image(input, img, bg, size))
                 })
             };
             let px = self.render_frames(vec![first], draw, |_, px| px.unwrap_or_else(|bytes| T::from_bytes(input, bytes, size))).pop()?;
@@ -1665,13 +1683,13 @@ impl<'a> Cx<'a> {
                             if let Some(view) = crop {
                                 return Err(self.packed_region(r, t, view.source, self.pack(comp, channels)));
                             }
-                            self.packed_with(r, t, self.pack(comp, channels), |rows| {
-                                if self.cpu_sink && channels == Channels::Rgb && on == crate::JobRenderer::Cpu {
-                                    T::from_rows(input, rows, (w, h))
-                                } else {
-                                    None
-                                }
-                            })
+                            self.packed_with(
+                                r,
+                                t,
+                                self.pack(comp, channels),
+                                |rows| T::from_rows(input, rows, (w, h)),
+                                |img, bg| T::from_byte_image(input, img, bg, (w, h)),
+                            )
                         })
                     }
                     None => Err(self.pixels(&self.frame_on(comp, k, on), comp, channels, w, h)),
@@ -2667,15 +2685,21 @@ impl<'a> Cx<'a> {
     /// will patch the resulting planes. Return ordinary RGBA on refusal
     /// so the caller retains its usual conversion scheduling.
     fn reference_420(&self, renderer: &Renderer<'_>, comp: &Comp, t: Tick, to: Yuv420) -> Result<Frame420, Vec<u8>> {
-        self.packed_with(renderer, t, Pack::Over(comp.background), |rows| {
-            if !self.cpu_sink {
-                return None;
-            }
-            match Pixels::from_rows(Input::Yuv420(to), rows, (comp.width, comp.height))? {
+        self.packed_with(
+            renderer,
+            t,
+            Pack::Over(comp.background),
+            |rows| match Pixels::from_rows(Input::Yuv420(to), rows, (comp.width, comp.height))? {
                 Pixels::Yuv420(_, planes) => Some(planes),
                 _ => None,
-            }
-        })
+            },
+            |img, bg| {
+                if to.dither || (img.width, img.height) != (comp.width, comp.height) {
+                    return None;
+                }
+                to.over_movie_fitted(img, bg, comp.width, comp.height)
+            },
+        )
     }
 
     /// Native references keep the same packed CPU path as shared().

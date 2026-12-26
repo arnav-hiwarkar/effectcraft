@@ -43,6 +43,54 @@ fn job<'a>(project: &'a Project, comp: ItemId, settings: &'a RenderSettings, out
 }
 
 #[test]
+fn strict_styled_movie_consumes_the_finished_float_image_without_a_byte_canvas() {
+    use crate::encode::ByteSurface;
+    use effectcraft_project::styles;
+
+    let (mut project, id) = artwork();
+    project.settings.bit_depth = BitDepth::Bpc8;
+    let mut next = project.next_id;
+    let comp = project.comp_mut(id).unwrap();
+    comp.width = 130;
+    comp.height = 74;
+    styles::add_style(&mut comp.layers[0], &mut build::Ids(&mut next), "dropShadow", &comp.global_light, true).unwrap();
+    project.next_id = next;
+    let settings = RenderSettings::default();
+    let output = OutputModule::for_format(OutputFormat::Hevc);
+    let mut job = job(&project, id, &settings, &output);
+    job.options.strict_footage = true;
+    job.accel = Some(&super::tests::NoAccel);
+    let choice = Mutex::new(Some(Backend::Cpu));
+    job.options.renderer = Some(&choice);
+    let mut cx = Cx::new(&job);
+    cx.cpu_sink = false;
+    cx.exact_holds = false;
+    cx.sparse_tiles = false;
+    let comp = cx.comp().unwrap();
+    let (w, h) = (comp.width, comp.height);
+    let r = cx.part_renderer(comp, w, h).unwrap();
+    let rgba = r.comp_frame_cpu_packed(id, Tick::ZERO, Pack::Over(comp.background));
+    for codes in [Codes420::Eight, Codes420::EightMean, Codes420::Ten] {
+        let to = Yuv420::from(codes);
+        let expected = to.convert(&rgba, w as usize, h as usize);
+        let actual = cx.reference_420(&r, comp, Tick::ZERO, to).expect("float reference should not stage RGBA");
+        assert_eq!(actual, expected);
+        let input = Input::Yuv420(to);
+        let frames = block_on(cx.movie_frames(comp, vec![0], &Held::new(), (Channels::Rgb, w, h), input));
+        assert!(matches!(frames[0].as_ref(), Pixels::Yuv420(mode, p) if *mode == to && *p == expected));
+    }
+    for layout in [ByteSurface::Nv12, ByteSurface::P010Le] {
+        let input = Input::ByteSurface(layout);
+        let Pixels::ByteSurface(_, expected) = input.of_rgba8(rgba.clone(), w, h) else { panic!("expected surface") };
+        let frames = block_on(cx.movie_frames(comp, vec![0], &Held::new(), (Channels::Rgb, w, h), input));
+        assert!(matches!(frames[0].as_ref(), Pixels::ByteSurface(mode, bytes) if *mode == layout && *bytes == expected));
+    }
+    let alpha = Pack::Straight;
+    let declined = cx.packed_with(&r, Tick::ZERO, alpha, |_| Some(()), |_, _| Some(()));
+    assert_eq!(declined, Err(r.comp_frame_cpu_packed(id, Tick::ZERO, alpha)));
+}
+
+#[test]
 fn rotated_odd_crop_agrees_with_full_canvas_before_and_after_packing() {
     let (mut project, id) = artwork();
     let edges = Crop { enabled: true, top: 13, left: 17, right: 47, bottom: 39, ..Default::default() };
