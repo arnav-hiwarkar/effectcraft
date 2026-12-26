@@ -6,7 +6,8 @@ size or decoded-quality gain has been established.
 
 The standalone VT helper probes one exact plan and reports prepared
 properties and final totals. The host now consumes these receipts and supports
-[Main10](full-vt10.md). An HEVC quality table must bind the project quality,
+[Main10](full-vt10.md). See [session admission and the engine probe plan](vt-scheduling.md)
+for concurrent exports. An HEVC quality table must bind the project quality,
 peak and reference size. The separate [automatic trial](full-intent.md) uses
 the project quality setting and does not infer a VT point from kbps.
 
@@ -148,9 +149,10 @@ No device result or speedup is claimed here.
 
 The standalone Mac helper reads `EFFECTCRAFT_VT_ASYNC_DEPTH` at startup.
 Leave it unset for the existing four-picture control. Set an integer from
-1 through 8 for the experiment. For example, set it to 4 to isolate the
-pool and callback policy before trying 8 on the same calibrated job.
-This is the maximum number of pictures still owed after a frame reply.
+1 through 8 for a fixed queue or use `auto` for live sizing. To isolate
+the effect of the pool and callback policy, compare 4 against the unset
+control before testing other depths on the same calibrated job.
+The depth limits the pictures still owed after a frame reply.
 The helper reports it in `encode.opened.delay`. Reordering remains zero.
 
 The experiment requires a session pool with IOSurface backing. CoreVideo
@@ -182,6 +184,47 @@ checks above for every depth. Reject a depth for pool starvation, timeout,
 order or quality failure, or no whole-export gain. A producer already
 slower than the encoder may see no gain. The queue test uses simulated
 ticks and cannot establish a hardware speedup.
+
+### Sizing the queue from live output
+
+Set `EFFECTCRAFT_VT_ASYNC_DEPTH=auto` in the helper's environment.
+The helper retains one continuous live stream. It advertises a fixed
+ceiling at open so the host can reserve the flush region once. The ceiling
+is the smaller of eight and the number of full active pictures in 128 MiB
+minus one for submission. At 3840×2160 this allows eight delayed NV12 or
+four delayed P010 pictures. If two sources cannot fit, the helper declines
+before live submission. The allowance excludes row padding, driver storage,
+packets and the host exchange file.
+
+Start with a target of one delayed picture. Exclude the first IDR and
+allow a ceiling's worth of warmup submissions after startup and each
+increase. For every 32 subsequent submissions, divide validated callback
+count, capped at 32, by elapsed wall time including producer gaps. This
+estimates sustainable delivery under the current load. It cannot measure
+hardware utilization. A trial doubles the target up to the ceiling when
+at least a quarter of submissions force earlier frames to complete and
+those calls occupy at least an eighth of elapsed time. Keep the increase
+only if the next window improves throughput by at least 5%. A plateau
+restores the prior target. Pool pressure stops exploration and rolls back
+any unfinished increase. The target affects the next submission. Existing
+debt and the final drain remain covered by the advertised ceiling.
+
+The render log reports the final target and ceiling, observed peak pending
+pictures, submission and completion times, pool recovery calls and drain
+tail. A target marked “trial” did not finish its comparison. The latest
+sampled rate and reference rate describe the last complete comparison when
+one exists. A host slot wait can overlap work in the helper, so adding
+the times would double-count work. See the
+[flush receipt](../video-helper-protocol.md#videotoolbox-queue-receipt).
+
+Compare against fixed depths 1, 2, 4 and 8, with equal rate and quality
+controls and at least five alternating whole exports per eligible scene.
+Include short titles and cards, slow demo and heavy renders, moving layers,
+decoded footage, UHD and Main10. A scene change can bias sequential windows.
+Verify first-frame and drain latency separately. Reject a gain that requires
+fallback, loses decoded quality, violates the output budget or disappears
+once startup and drain are included. Keep alpha and odd geometry on their
+existing paths. These thresholds are experimental and unmeasured.
 
 ## Calibrate a scalar quality point
 
@@ -237,10 +280,14 @@ zero reorder and uniform spacing, a half-open second contains at most
 expires before the next enters the sum. Capped scalar points requiring
 more than 65,536 retained sample lengths are unsupported.
 
-For a guarded point, reject as soon as the total exceeds 105% of the
-reference. With a peak, group the remaining packets by the same window
-length and allow even the last partial group the full one-second budget.
-If this optimistic total falls below 95%, no suffix can recover. This
+For a guarded scalar point, each remaining picture needs at least one byte
+because the protocol rejects empty samples. Reject when this minimum total
+exceeds 105% of the reference or the first burst leaves too little space
+for the rest of its window. Take the shorter of the clip and one second
+as the window length in pictures. After reserving one byte per picture,
+each remaining group can add at most the peak minus that window length.
+Even a partial tail fits inside a window ending at the last sample.
+If the optimistic total falls below 95%, no suffix can recover. This
 also catches impossible tables before launch. At 30000/1001 fps, 31
 pictures with a 1000-byte peak and a 2000-byte reference can still fit
 after a 900-byte opening picture. An 899-byte opener leaves at most

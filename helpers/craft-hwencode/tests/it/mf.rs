@@ -22,13 +22,18 @@ fn only_a_matching_d3d11_round_trip_can_release_movie_input() {
         ("vbr", true, true, 39),
         ("vbr", true, true, 40),
         ("vbr", true, true, 41),
+        ("b1", true, false, 1),
+        ("b1-ignored", false, false, 1),
     ] {
+        let reorder = mode.starts_with("b1");
+        let keyint = if mode == "b1-ignored" { 31 } else { 30 };
         let mut child = Command::new(env!("CARGO_BIN_EXE_hwencode-provider"))
             .arg("--effectcraft-helper")
             .args(compact.then_some(if count > 1 { "--mf-hold=40" } else { "--mf-compact" }))
+            .args(reorder.then_some("--mf-b1"))
             .env("EFFECTCRAFT_HW_PROVIDER", "mf")
             .env("EFFECTCRAFT_HW_FFMPEG", &peer)
-            .env("EFFECTCRAFT_HW_RATE", mode)
+            .env("EFFECTCRAFT_HW_RATE", if reorder { "vbr" } else { mode })
             .env_remove("EFFECTCRAFT_HW_BFRAMES")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -38,7 +43,7 @@ fn only_a_matching_d3d11_round_trip_can_release_movie_input() {
         for request in [
             json!({"op":"hello","version":1,"video":1,"frames":frames}),
             json!({"op":"encode.open","job":1,"device":"mf","codec":"h264","profile":"high",
-                    "width":128,"height":128,"rate":[30,1],"bitrate_kbps":1024,"keyint":30,
+                    "width":128,"height":128,"rate":[30,1],"bitrate_kbps":1024,"keyint":keyint,
                     "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},
                     "slots":[{"in":{"offset":0,"len":24576},"out":{"offset":24576,"len":4096}}]}),
             json!({"op":"encode.surface","job":1,"slot":0,"frame":0,"layout":"nv12"}),
@@ -67,9 +72,20 @@ fn only_a_matching_d3d11_round_trip_can_release_movie_input() {
             std::str::from_utf8(&output.stdout).unwrap().lines().map(|line| serde_json::from_str(line.strip_prefix("@ec-helper ").unwrap()).unwrap()).collect();
         let caps = replies[0]["video"]["devices"][0]["encode"].as_array().unwrap();
         assert!(!caps.is_empty() && caps.iter().all(|c| c["bit_depths"] == json!([8]) && c["rate_control"] == json!(["bitrate"])));
+        if reorder {
+            assert!(caps.iter().all(|c| c["codec"] == "h264"));
+        }
         if accepted {
             assert_eq!(replies[1]["op"], "encode.opened", "{replies:?}");
-            assert_eq!(replies[1]["d3d11va_verified_frames"], 3);
+            if reorder {
+                assert_eq!(replies[1]["mf_b_pts"], 1);
+                assert_eq!(replies[1]["d3d11va_verified_frames"], 4);
+                assert_eq!(replies[1]["reorder"], 1);
+                assert_eq!(replies[3]["packets"][0]["dts"], -1);
+            } else {
+                assert!(replies[1].get("mf_b_pts").is_none());
+                assert_eq!(replies[1]["d3d11va_verified_frames"], 3);
+            }
             if count > 1 {
                 assert_eq!(replies[1]["mf_compact"], json!({"inputs":4,"readback":[32,32],"hold_frames":40}));
                 if count != 40 {
@@ -103,7 +119,8 @@ fn only_a_matching_d3d11_round_trip_can_release_movie_input() {
         } else {
             assert_eq!(replies.len(), 2, "{replies:?}");
             assert_eq!(replies[1]["code"], "unsupported");
-            assert!(replies[1]["message"].as_str().unwrap().contains("NV12 samples"), "{replies:?}");
+            let reason = if reorder { "no reordered B picture" } else { "NV12 samples" };
+            assert!(replies[1]["message"].as_str().unwrap().contains(reason), "{replies:?}");
         }
     }
     std::fs::remove_dir_all(root).unwrap();
