@@ -224,9 +224,14 @@ impl BridgeReceipt {
             && !self.requested_rate.driver_readback
     }
 
+    fn vaapi_hold(&self) -> Option<u64> {
+        self.requested_vaapi.as_ref()?.hold_frames
+    }
+
     fn matches_cqp(&self, api: &str, profile: &str, depth: u8, qp: u8) -> bool {
         let rate = &self.requested_rate;
         self.matches_session(api, profile, depth)
+            && self.vaapi_hold().is_none()
             && self.b1_probe.is_none()
             && matches!((profile, depth), ("main", 8) | ("main10", 10))
             && (1..=51).contains(&qp)
@@ -252,6 +257,14 @@ impl BridgeReceipt {
     }
 
     pub fn confirmed_request(&self, api: &str, profile: &str, depth: u8, average: u32) -> Option<&'static str> {
+        // A held VAAPI movie must be selected explicitly with its exact length.
+        if self.vaapi_hold().is_some() {
+            return None;
+        }
+        self.bitrate_request(api, profile, depth, average)
+    }
+
+    fn bitrate_request(&self, api: &str, profile: &str, depth: u8, average: u32) -> Option<&'static str> {
         let rate = &self.requested_rate;
         if !self.matches_session(api, profile, depth)
             || rate.average_kbps != average
