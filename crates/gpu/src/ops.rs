@@ -216,6 +216,19 @@ pub fn adjust_mix(e: &mut Enc, canvas: &GpuImage, adjusted: &GpuImage, matte: &G
     out
 }
 
+/// Mix the covered pixels from the local effect input, skipping its halo.
+pub(crate) fn adjust_window(e: &mut Enc, canvas: &GpuImage, adjusted: &GpuImage, window: &effectcraft_render::AdjustmentWindow, opacity: f32) -> GpuImage {
+    let c = window.covered;
+    let mut p = Params::default();
+    p.u[0] = [c.x1 - c.x0, 1, window.input.x0, window.input.y0];
+    p.u[1] = [c.x0, c.y0, c.x1, c.y1];
+    p.f[0][0] = opacity;
+    let alpha = e.data(&window.alpha);
+    let out = e.scratch(canvas.width, canvas.height);
+    e.pixels("adjust_mix", &p, canvas, Some(adjusted), &out, Some(&alpha));
+    out
+}
+
 /// Clamp and quantise to `levels` steps (8/16 bpc).
 pub fn quantize(e: &mut Enc, img: &GpuImage, levels: f32) -> GpuImage {
     // Quantising is idempotent: an image a fused kernel already quantised stays as it is.

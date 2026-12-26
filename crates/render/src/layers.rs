@@ -1219,10 +1219,7 @@ impl<'a> Renderer<'a> {
             return Region::Empty;
         }
         // Effects that read around a pixel need the comp below beyond the layer as well.
-        let seen = self.adjustment_reach(ctx, layer).map_or(whole, |r| {
-            let (x1, y1) = (covered.x1.saturating_add(r), covered.y1.saturating_add(r));
-            color::PxRect { x0: covered.x0.saturating_sub(r), y0: covered.y0.saturating_sub(r), x1, y1 }.clamp_to(size.0, size.1)
-        });
+        let seen = self.adjustment_reach(ctx, layer).map_or(whole, |r| adjustment_input(covered, r, size));
         let (width, height) = (seen.x1 - seen.x0, seen.y1 - seen.y0);
         let canvas = canvas.image();
         let (ox, oy) = self.out_offset();
@@ -1278,6 +1275,51 @@ impl<'a> Renderer<'a> {
             }
         });
         Region::Rect(covered)
+    }
+
+    /// Shared with accelerators implementing the same pointwise, Gaussian and
+    /// box kernels as the CPU. Only prepare coverage for small generated
+    /// sources. No backdrop read or effect execution during admission.
+    pub fn adjustment_window(&self, ctx: &EvalCtx, layer: &Layer, size: (u32, u32)) -> Option<AdjustmentWindow> {
+        let simple = |l: &Layer| {
+            matches!(l.source, LayerSource::Solid { .. })
+                && !l.is_3d()
+                && !l.switches.collapse
+                && l.parent.is_none()
+                && !l.props.any_prop(&mut |p| p.has_expression())
+        };
+        if self.depth != 0
+            || self.opts.roi.is_some()
+            || self.clip.is_some()
+            || self.part.is_some()
+            || !layer.switches.adjustment
+            || layer.blend_mode != BlendMode::Normal
+            || !simple(layer)
+        {
+            return None;
+        }
+        if layer.track_matte.is_some() {
+            let (m, _) = self.track_matte(ctx, layer)?;
+            if !simple(m) || (m.switches.effects && m.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled))) {
+                return None;
+            }
+        }
+        let LayerSource::Solid { item } = layer.source else { return None };
+        let ItemKind::Solid(solid) = &self.project.item(item)?.kind else { return None };
+        let (_, w, h) = super::pipeline::solid_size(solid.width, solid.height, self.opts.scale);
+        if u64::from(w) * u64::from(h) > u64::from(size.0) * u64::from(size.1) / 4 {
+            return None;
+        }
+        // Only the coverage and kernel reach use the reference renderer.
+        // This also preserves CPU shutter weights, mask trimming and matte
+        // inversion outside the provider's own support.
+        let cpu = self.with_accel(None);
+        let reach = cpu.adjustment_reach(ctx, layer)?;
+        let matte = cpu.adjustment_matte(ctx, layer, size)?;
+        let covered = matte.rect();
+        let input = adjustment_input(covered, reach, size);
+        let alpha = matte.image.data.iter().map(|p| p[3]).collect();
+        Some(AdjustmentWindow { covered, input, alpha })
     }
 
     /// How many pixels of the comp below, around each it changes, the adjustment layer's effects
@@ -1418,6 +1460,19 @@ impl<'a> Renderer<'a> {
             P::write(stored, &row, self.pipe.levels);
         }
     }
+}
+
+/// A Normal adjustment's output coverage and the backdrop it needs. Both
+/// rectangles are in canvas pixels. Alpha is tightly packed over `covered`.
+pub struct AdjustmentWindow {
+    pub covered: color::PxRect,
+    pub input: color::PxRect,
+    pub alpha: Vec<f32>,
+}
+
+fn adjustment_input(covered: color::PxRect, reach: u32, size: (u32, u32)) -> color::PxRect {
+    let (x1, y1) = (covered.x1.saturating_add(reach), covered.y1.saturating_add(reach));
+    color::PxRect { x0: covered.x0.saturating_sub(reach), y0: covered.y0.saturating_sub(reach), x1, y1 }.clamp_to(size.0, size.1)
 }
 
 /// Where an adjustment layer acts: the alpha of `image`, at its origin on the canvas, and

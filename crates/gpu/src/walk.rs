@@ -626,34 +626,54 @@ fn draw_precomp(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas:
 /// the layer's blend mode when that isn't Normal. `None` = draw it on the CPU.
 fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas: &mut GpuImage) -> Option<()> {
     let opacity = r.layer_opacity(ctx, layer);
-    let Some(foot) = r.adjustment_footprint(ctx, layer) else { return Some(()) };
-    let (w, h) = (canvas.width, canvas.height);
-    let matte = place(e, r, ctx, layer, &foot, &e.zeros(w, h), BlendMode::Normal, 1.0, None)?;
-    let matte = track_matte(e, r, ctx, layer, matte, None)?;
+    let size = (canvas.width, canvas.height);
+    let window = r.adjustment_window(ctx, layer, size);
+    let (below, origin, matte) = if let Some(window) = &window {
+        if window.alpha.is_empty() {
+            return Some(());
+        }
+        let a = window.input;
+        let (w, h) = (a.x1 - a.x0, a.y1 - a.y0);
+        let limits = e.g.device.limits();
+        let bytes = u64::try_from(window.alpha.len().max(4)).ok()?.checked_mul(4)?;
+        if bytes > limits.max_storage_buffer_binding_size.min(limits.max_buffer_size) || !e.g.fits(w, h) {
+            return None;
+        }
+        log::trace!(target: "effectcraft_gpu", "adjustment input {a:?}, coverage {:?} on {size:?}", window.covered);
+        let input = if (w, h) == size { canvas.clone() } else { e.crop(canvas, i64::from(a.x0), i64::from(a.y0), w, h) };
+        (input, [-f64::from(a.x0), -f64::from(a.y0)], None)
+    } else {
+        let Some(foot) = r.adjustment_footprint(ctx, layer) else { return Some(()) };
+        let matte = place(e, r, ctx, layer, &foot, &e.zeros(size.0, size.1), BlendMode::Normal, 1.0, None)?;
+        (canvas.clone(), [0.0; 2], Some(track_matte(e, r, ctx, layer, matte, None)?))
+    };
+    let (w, h) = (below.width, below.height);
     let pipe = r.pipe();
     // Effects run in the working space, not the linear blending space.
     let below = match pipe.from_blend() {
-        Some(c) => ops::convert(e, canvas, &c),
-        None => canvas.clone(),
+        Some(c) => ops::convert(e, &below, &c),
+        None => below,
     };
-    let mut fx = crate::effects::GpuFx::new(e, below, [0.0; 2], r.opts.scale, pipe.levels);
+    let mut fx = crate::effects::GpuFx::new(e, below, origin, r.opts.scale, pipe.levels);
     r.run_effects_on(ctx, layer, true, &mut fx);
     let (mut adjusted, offset, _) = fx.finish()?;
     // An effect that changed the frame (Motion Tile's Output size): back onto the canvas.
-    if let Some((dx, dy)) = effectcraft_effects::adjustment_crop(offset, [0.0; 2], (adjusted.width, adjusted.height), (w, h)) {
+    if let Some((dx, dy)) = effectcraft_effects::adjustment_crop(offset, origin, (adjusted.width, adjusted.height), (w, h)) {
         adjusted = e.crop(&adjusted, dx, dy, w, h);
     }
     if adjusted.width != w || adjusted.height != h {
-        return Some(());
+        return None;
     }
     if let Some(c) = pipe.to_blend() {
         adjusted = ops::convert(e, &adjusted, &c);
     }
-    *canvas = if layer.blend_mode == BlendMode::Normal {
-        ops::adjust_mix(e, canvas, &adjusted, &matte, opacity)
+    *canvas = if let Some(window) = window {
+        ops::adjust_window(e, canvas, &adjusted, &window, opacity)
+    } else if layer.blend_mode == BlendMode::Normal {
+        ops::adjust_mix(e, canvas, &adjusted, matte.as_ref()?, opacity)
     } else {
         // The adjusted comp is a layer in that mode over the comp below (#2618).
-        let iso = ops::matte(e, &adjusted, &matte, effectcraft_project::MatteKind::Alpha);
+        let iso = ops::matte(e, &adjusted, matte.as_ref()?, effectcraft_project::MatteKind::Alpha);
         ops::blend_full(e, canvas, &iso, layer.blend_mode, opacity, layer.id.0 as u32, None)
     };
     Some(())
