@@ -547,7 +547,7 @@ fn convert_yuv<T: Sample, O: Store>(out: &mut [O], source: YuvSource<'_, T>, k: 
             match alpha {
                 // opaque: every alpha interpretation gives the colour itself
                 None => {
-                    let blocks = w / BLOCK * BLOCK;
+                    let blocks = row.len() / BLOCK * BLOCK;
                     let ((out, rest), (luma, luma_rest)) = (row.split_at_mut(blocks), yrow.split_at(blocks));
                     opaque_blocks::<T, O, BLOCK>(out, luma, [&uf[..blocks], &vf[..blocks]], k);
                     opaque_blocks::<T, O, 1>(rest, luma_rest, [&uf[blocks..], &vf[blocks..]], k);
@@ -802,7 +802,7 @@ mod tests {
     fn opaque_rows_match_single_pixels() {
         let bits =
             |f: VideoFrame| frame_to_image(&f, AlphaOp::new(AlphaMode::Ignore, [0.0; 3])).data.into_iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>();
-        for w in [1, 2, 15, 16, 17, 32, 47] {
+        for w in [1usize, 2, 15, 16, 17, 32, 47] {
             for chroma in [Chroma::C420, Chroma::C422, Chroma::C444] {
                 let (h, cw) = (6usize, w.div_ceil(1 << chroma.shifts().0));
                 let sizes = [w * h, cw * h.div_ceil(1 << chroma.shifts().1), cw * h.div_ceil(1 << chroma.shifts().1)];

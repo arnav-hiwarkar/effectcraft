@@ -186,7 +186,7 @@ fn over_background(p: &Px, bg: [f32; 3]) -> Px {
 #[inline(always)]
 fn dither_row(px: &[Px], out: &mut [u8], y: u32, f: impl Fn(&Px) -> Px) {
     let (out, _) = out.as_chunks_mut::<4>();
-    let blocks = px.len() / DITHERED * DITHERED;
+    let blocks = px.len().min(out.len()) / DITHERED * DITHERED;
     let ((px, px_rest), (out, out_rest)) = (px.split_at(blocks), out.split_at_mut(blocks));
     dither_blocks::<DITHERED>(px, out, [0, y], &f);
     dither_blocks::<1>(px_rest, out_rest, [blocks as u32, y], &f);
@@ -198,10 +198,10 @@ const DITHERED: usize = 8;
 /// [`dither_row`] in blocks of `N` pixels, from `(x, y)` on.
 #[inline(always)]
 fn dither_blocks<const N: usize>(px: &[Px], out: &mut [[u8; 4]], [x, y]: [u32; 2], f: &impl Fn(&Px) -> Px) {
-    for ((x, px), out) in (x..).step_by(N).zip(px.as_chunks::<N>().0).zip(out.as_chunks_mut::<N>().0) {
+    for (n, (px, out)) in px.as_chunks::<N>().0.iter().zip(out.as_chunks_mut::<N>().0).enumerate() {
         let mut up = [0.0; N];
         for (i, up) in up.iter_mut().enumerate() {
-            *up = dither_threshold(x + i as u32, y);
+            *up = dither_threshold(x + (n * N + i) as u32, y);
         }
         let mut codes = [[0; 4]; N];
         for ((codes, p), up) in codes.iter_mut().zip(px).zip(up) {
