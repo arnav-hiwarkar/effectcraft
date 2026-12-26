@@ -641,8 +641,13 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         let limit = cycle.as_ref().map_or(st.total, png_cycle::Cycle::frames);
         let end = (i + cx.choice().and_then(|_| cx.cpu_cap()).map_or(window.frames, |cap| window.frames.min(cap.max(1) as u64))).min(limit);
         let mut ks: Vec<u64> = (i..end).filter(|k| !(cx.settings.skip_existing && cx.frame_exists(&sequence_path(cx.path, f0 + *k as i64)))).collect();
-        if let Some(stream) = stream.as_ref().filter(|_| !earlier.is_empty()) {
-            // Files an earlier export kept are written as they are.
+        // Let the in-memory hold and period paths finish their own runs.
+        let recent = stream
+            .as_ref()
+            .filter(|s| cycle.is_none() && held.is_none() && s.can_repeat_files())
+            .map(|s| cx.timed(pipeline::Stage::Render, || s.recent_files(&ks, &earlier)))
+            .unwrap_or_default();
+        if let Some(stream) = stream.as_ref().filter(|_| !earlier.is_empty() || !recent.is_empty()) {
             let taken: Vec<Option<Result<u64>>> = cx.timed(pipeline::Stage::Render, || {
                 let write = |k: u64, data: &[u8]| {
                     let place = cx.place(&sequence_path(cx.path, f0 + k as i64), data.len() as u64);
@@ -655,11 +660,11 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                 let mut pending = ks.as_slice();
                 let mut results = Vec::with_capacity(ks.len());
                 while !pending.is_empty() {
-                    let batch = stream.schedule(pending.iter().map(|k| earlier.get(k).copied()));
+                    let batch = stream.schedule(pending.iter().map(|k| earlier.get(k).or_else(|| recent.get(k)).copied()));
                     let (frames, rest) = pending.split_at(batch.len());
                     pending = rest;
                     let writes = frames.par_iter().zip(batch.into_par_iter()).map(|(k, read)| {
-                        let unit = stream.read(read?)?;
+                        let unit = stream.read_file(read?, recent.contains_key(k))?;
                         write(*k, &unit.packets.first()?.data)
                     });
                     results.extend(writes.collect::<Vec<_>>());
@@ -671,7 +676,11 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                 match taken {
                     Some(written) => {
                         bytes += written?;
-                        stream.reused(1);
+                        if recent.contains_key(k) {
+                            cx.sequence_repeats.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        } else {
+                            stream.reused(1);
+                        }
                     }
                     None => rest.push(*k),
                 }

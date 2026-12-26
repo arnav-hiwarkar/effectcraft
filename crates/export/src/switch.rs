@@ -10,6 +10,8 @@
 pub(crate) enum Exact {
     /// Equal pictures are drawn once.
     Holds,
+    /// Read independent files already encoded in this sequence.
+    SequenceRepeats,
     /// Only what moves is drawn again, on stacks of still panels.
     CardHolds,
     /// Only the changed cells of a stack of solids are drawn again.
@@ -34,6 +36,7 @@ impl Exact {
     fn variable(self) -> &'static str {
         match self {
             Self::Holds => "EFFECTCRAFT_TESSERA_HOLDS",
+            Self::SequenceRepeats => "EFFECTCRAFT_TESSERA_SEQUENCE_REPEATS",
             Self::CardHolds => "EFFECTCRAFT_TESSERA_CARD_HOLDS",
             Self::Tiles => "EFFECTCRAFT_TESSERA_TILES",
             Self::Affine => "EFFECTCRAFT_TESSERA_AFFINE",

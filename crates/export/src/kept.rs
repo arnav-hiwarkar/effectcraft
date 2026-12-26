@@ -628,6 +628,8 @@ pub(crate) struct Stream<'c, 'a> {
     whole: bool,
     /// [`StreamPlan::even`]
     even: Option<TrackClock>,
+    /// Stop looking up this sequence's own writes after a source reload.
+    sequence_generation: Option<u64>,
     keys: OnceLock<StreamKeys>,
     open: Mutex<Open>,
 }
@@ -683,7 +685,14 @@ impl<'c, 'a> Stream<'c, 'a> {
                 format!("{module:?}|{:?}|{:?}|{:?}|{grid:?}|{placed}|{about}", cx.settings.field_render, cx.settings.rate(comp), comp.background).as_bytes(),
             );
         });
-        Some(Stream { cx, kept, comp, grid, per_frame, total, key, placed, whole, even, keys: OnceLock::new(), open: Mutex::default() })
+        let repeat = grid == Grid::Each
+            && cx.output.format.is_sequence()
+            && cx.sink.is_none()
+            && !cx.options.staged_timeline
+            && cx.frame_times.is_none()
+            && crate::switch::Exact::SequenceRepeats.on();
+        let sequence_generation = repeat.then(|| kept.cache.drop_generation());
+        Some(Stream { cx, kept, comp, grid, per_frame, total, key, placed, whole, even, sequence_generation, keys: OnceLock::new(), open: Mutex::default() })
     }
 
     fn frame_key(&self, keys: &FrameKeys, on: JobRenderer, k: u64) -> Option<u128> {
@@ -767,6 +776,13 @@ impl<'c, 'a> Stream<'c, 'a> {
     }
 
     fn piece_key(&self, frames: Range<u64>, keys: &FrameKeys, on: JobRenderer) -> Option<u128> {
+        // Independent files need no parallel collection or temporary vector.
+        // Both capture and a later same-job probe use this exact address.
+        if self.grid == Grid::Each && frames.end.checked_sub(frames.start) == Some(1) {
+            let mut h = self.started(frames.start);
+            h.write(&self.frame_key(keys, on, frames.start)?.to_le_bytes());
+            return Some(Self::ended(h, 1));
+        }
         let fixed = merkle::Fixed::new(self, on);
         if let Some(fixed) = fixed {
             fixed.index(&frames)?;
@@ -1000,6 +1016,55 @@ impl<'c, 'a> Stream<'c, 'a> {
         out
     }
 
+    pub fn can_repeat_files(&self) -> bool {
+        self.sequence_generation.is_some_and(|generation| self.kept.cache.drop_generation() == generation)
+    }
+
+    /// Revisit only misses in this admission window. A previous batch may
+    /// have queued a matching file since planning. The writer never waits
+    /// for us and we never flush it. Membership is only a hint, so these
+    /// pieces still go through schedule, sealed reads and publication checks.
+    pub fn recent_files(&self, frames: &[u64], earlier: &HashMap<u64, Piece>) -> HashMap<u64, Piece> {
+        let mut recent = HashMap::new();
+        let Some(plan) = self.keys.get() else { return recent };
+        // Changing the batch shape may change GPU packing. Leave that path alone.
+        if plan.on != JobRenderer::Cpu
+            || !self.cx.sound()
+            || !plan.frames.stable_inputs()
+            || self.cx.choice().is_none_or(|choice| choice.renderer != plan.on)
+            || lock(&self.kept.done).is_empty()
+        {
+            return recent;
+        }
+        for &start in frames {
+            if start >= self.total || earlier.contains_key(&start) {
+                continue;
+            }
+            let end = start + 1;
+            if let Some(key) = self.piece_key(start..end, &plan.frames, plan.on)
+                && lock(&self.kept.done).contains(&key)
+            {
+                recent.insert(start, Piece::Kept { start, end, key });
+            }
+        }
+        recent
+    }
+
+    /// A sequence file is a one-packet closed group. A same-job hit must
+    /// also match the exact source stamps retained when it was enqueued.
+    pub fn read_file(&self, read: Read, repeated: bool) -> Option<EncodedUnit> {
+        if !repeated {
+            return self.read(read);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let unit = self.buffered_group(read, true)?;
+            self.can_repeat_files().then_some(unit)
+        }
+        #[cfg(target_arch = "wasm32")]
+        None
+    }
+
     /// Schedule a nonempty prefix for any nonempty input. A missing
     /// file still occupies the position of its piece.
     pub fn schedule(&self, pieces: impl Iterator<Item = Option<Piece>>) -> Vec<Option<Read>> {
@@ -1197,7 +1262,7 @@ impl<'c, 'a> Stream<'c, 'a> {
                     return false;
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                if self.cx.repeats_planned()
+                if (self.cx.repeats_planned() || (self.sequence_generation.is_some() && on == JobRenderer::Cpu && keys.frames.stable_inputs()))
                     && let Some(original) = effectcraft_render::disk_cache::EntryFiles::of(files, None).and_then(|f| f.settled(kept.started))
                 {
                     lock(&kept.segments).remember(key, original);
