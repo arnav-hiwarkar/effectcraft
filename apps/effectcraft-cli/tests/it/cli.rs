@@ -849,6 +849,15 @@ fn render_refuses_two_items_on_one_file() {
         "--save-as",
         p,
     ]);
+    // An explicit export should ignore both conflicting items and leave the saved
+    // queue intact for the next invocation.
+    let single = root.join("single.gif");
+    let (code, v) = run_json(&["render", "--project", p, "--comp", "T", "--out", single.to_str().unwrap(), "--end", "0.1"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(single.is_file());
+    assert_eq!(v["rendered"].as_array().unwrap().len(), 1);
+    assert_eq!(std::fs::read(&out).unwrap(), b"EARLIER");
+
     let (code, v) = run_json(&["render", "--queue", "--project", p]);
     assert_eq!(code, 1, "{v}");
     let error = v["error"].as_str().unwrap();
@@ -1835,7 +1844,7 @@ fn guarded_export_requires_a_baseline_and_preserves_the_destination_on_refusal()
     let guarded = || {
         let exe = std::env::var_os("NEXTEST_BIN_EXE_effectcraft_export_mi").unwrap_or_else(|| env!("CARGO_BIN_EXE_effectcraft-export-mi").into());
         let mut command = Command::new(exe);
-        command.args(args).arg("--json").env_remove("EFFECTCRAFT_SYSTEM_PEAK_KIB");
+        command.args(args).arg("--json").env_remove("EFFECTCRAFT_SYSTEM_PEAK_KIB").env_remove("EFFECTCRAFT_STAGE_CREDITS");
         command
     };
     // A missing baseline is a usage error. A real reading over the
@@ -1858,6 +1867,12 @@ fn guarded_export_requires_a_baseline_and_preserves_the_destination_on_refusal()
     assert_eq!(memory["allocator"], "mimalloc");
     assert_eq!(memory["status"], "within_limit");
     assert!(memory["batch_budget_bytes"].is_u64());
+    let credits = &memory["credits"];
+    assert_eq!(credits["automatic"], true);
+    assert!(credits["stage_peak_bytes"]["composite"].as_u64().unwrap() > 0);
+    assert!(credits["peak_bytes"].as_u64().unwrap() <= memory["batch_budget_bytes"].as_u64().unwrap());
+    assert_eq!(credits["live_bytes"], 0);
+    assert_eq!(credits["unfunded"], 0);
     assert!(memory["peak_kib"].as_u64().unwrap() <= memory["limit_kib"].as_u64().unwrap());
     assert_eq!(std::fs::read(&out).unwrap(), original);
     let _ = std::fs::remove_dir_all(dir);

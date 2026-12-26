@@ -12,7 +12,10 @@ encoding. That is an operation count. Job time and quality are unmeasured.
 The existing solid dictionary retains its own restrictions. On a miss in
 eligibility, try a second rule when both EFFECTCRAFT_SPLICE_REPLAY=1 and
 EFFECTCRAFT_TESSERA_HOLDS=1 are set. Use only constant-QP, immediate,
-closed Main HEVC, native strict CPU rendering and exact pose dependencies.
+closed HEVC, native strict CPU rendering and exact pose dependencies.
+Main and Main 10 outputs can use the same certified 8-bpc render. Main 10
+keeps its ten-bit conversion and sample entry throughout the job. A deep
+render with direct float-to-ten-bit conversion stays outside this proof.
 Keep the eight most recent freshly encoded groups. Compare the destination
 with all surviving sources in one classification per chunk of at most 64
 samples total. Slot numbers are local to that call. Discard a source on
@@ -46,3 +49,37 @@ picture after the mux accepts the sample. Keep this count separate from
 disk hits in the render log and queue timing, even if a later storage
 refusal makes the rest of the movie fresh. A planned hit never proves
 that the file was delivered. Final status determines publication.
+
+## Long intros with animated solids
+
+The solid splice planner keeps the most recent whole fresh groups that fit
+in a 256-picture window. It continues looking after that window fills.
+Each recorded hit names an absolute fresh packet offset, so replacing
+a comparison slot cannot redirect earlier hits. A partial tail stays fresh.
+The separate whole-period experiment still needs a period of 256 pictures
+or fewer.
+
+For example, nine distinct introductory groups of 30 pictures followed by
+121 repeats of a new group have 130 groups in total. If every proof and
+packet check passes, ten groups need encoding. The other 120 still pay
+for planning, packet handling, destination audio and muxing. This is a
+work count. Wall time is unmeasured. On unique motion the planner now
+compares more inputs, up to the existing 4,096-picture limit.
+
+## Cold queue exports
+
+A GPU adapter and layer or disk caches may be attached. The compositor
+must already have selected the CPU before planning. An undecided or GPU
+job stays on its ordinary path. The period switch covers eligible solids.
+The splice switch also permits the broader exact comparison for supported
+shapes, fixed titles and audio-only layers when exact holds are enabled.
+Replayed pictures never replace audio from the destination timeline.
+
+The disk schedule wins whenever it supplies any part of the movie. Only
+one fresh run spanning the whole timeline can use in-movie replay. Seal
+disk capture before a repeated group and resume at the next fresh frame.
+Undrawn destinations have no record of source-file reads. Their packets
+go directly to the mux and are never published under new disk keys. An
+equivalent disk key may still match a fresh group on a later export.
+Compare cold, partly warm and fully warm jobs separately. A cold win may
+leave fewer distinct disk entries for an edited export.
