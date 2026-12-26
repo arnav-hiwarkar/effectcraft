@@ -1,5 +1,5 @@
 //! The raw video and framecrc pipes are independent. Pair them only after
-//! complete drain, including the pictures before the requested sample.
+//! complete drain. A trimmed run keeps the original fragment ordinals.
 use std::io::{self, Read};
 use std::sync::Arc;
 
@@ -12,6 +12,7 @@ use super::{Batch, CLOCK, Format};
 pub(super) struct Output {
     pub frames: Vec<VideoFrame>,
     sums: Vec<u32>,
+    first_ordinal: usize,
 }
 
 fn invalid() -> io::Error {
@@ -72,8 +73,8 @@ fn planes(format: Format, mut raw: Vec<u8>) -> io::Result<PixelData> {
 pub(super) fn read(batch: Batch, mut pipe: impl Read) -> io::Result<Output> {
     let format = batch.format;
     let mut frames = buffer(batch.end - batch.target)?;
-    let mut sums = buffer(batch.end - batch.start)?;
-    for index in batch.start..batch.end {
+    let mut sums = buffer(batch.end - batch.download)?;
+    for index in batch.download..batch.end {
         let mut raw = buffer(format.bytes())?;
         raw.resize(format.bytes(), 0);
         pipe.read_exact(&mut raw)?;
@@ -92,7 +93,7 @@ pub(super) fn read(batch: Batch, mut pipe: impl Read) -> io::Result<Output> {
     if pipe.read(&mut [0])? != 0 {
         return Err(invalid());
     }
-    Ok(Output { frames, sums })
+    Ok(Output { frames, sums, first_ordinal: batch.download - batch.start })
 }
 
 impl Output {
@@ -118,7 +119,7 @@ impl Output {
         if !headers.into_iter().all(|seen| seen) || !text.ends_with('\n') {
             return Err(invalid());
         }
-        for (ordinal, sum) in self.sums.into_iter().enumerate() {
+        for (ordinal, sum) in (self.first_ordinal..).zip(self.sums) {
             let mut fields = lines.next().ok_or_else(invalid)?.split(',').map(str::trim);
             for expected in [0, ordinal, ordinal, 1, format.bytes()] {
                 if fields.next().and_then(|s| s.parse::<usize>().ok()) != Some(expected) {
@@ -145,7 +146,7 @@ mod tests {
     use crate::craft_source::hardware::Codec;
 
     fn batch(ten: bool) -> Batch {
-        Batch { format: Format { width: 2, height: 2, codec: Codec::Hevc, ten }, start: 3, target: 4, end: 5 }
+        Batch { format: Format { width: 2, height: 2, codec: Codec::Hevc, ten }, start: 3, download: 3, target: 4, end: 5 }
     }
 
     // Two synthetic NV12 frames, including the preroll. Adler sums calculated
@@ -175,6 +176,18 @@ mod tests {
         }
         assert!(read(batch, &raw[..11]).is_err());
         assert!(read(batch, &[0; 13][..]).is_err());
+    }
+
+    #[test]
+    fn surface_trim_refuses_rebased_time_and_untrimmed_pixels() {
+        let batch = Batch { download: 4, ..batch(false) };
+        let raw: Vec<_> = (1..=12).collect();
+        let trimmed = RECEIPT.replace("0,0,0,1,6,0x00380015\n", "");
+        let decode = |text: &str| read(batch, &raw[6..])?.verify(batch.format, text.as_bytes());
+        assert_eq!(decode(&trimmed).unwrap().len(), 1);
+        assert!(decode(&trimmed.replace("0,1,1,", "0,0,0,")).is_err());
+        assert!(decode(RECEIPT).is_err());
+        assert!(read(batch, &raw[..]).is_err());
     }
 
     #[test]
