@@ -624,15 +624,15 @@ impl VideoEncoder for ProRes {
         self.encode_with_priors(pixels, index, None)
     }
     fn encode_with_priors(&mut self, pixels: &Pixels, index: u64, hints: Option<&priors::Priors>) -> Result<Vec<Packet>> {
+        if self.share_slices
+            && let Some(data) = prores_slices::encode(self, pixels)
+        {
+            return Ok(vec![Packet { data, key: true, cto: 0 }]);
+        }
         let converted;
         let frame = match pixels {
             Pixels::ProRes(frame) => frame.as_ref().map_err(enc)?,
             Pixels::Rgba(rgba) => {
-                if self.share_slices
-                    && let Some(data) = prores_slices::encode(self, rgba)
-                {
-                    return Ok(vec![Packet { data, key: true, cto: 0 }]);
-                }
                 let probe = hints.is_some_and(|p| p.index == index && p.size == (self.w, self.h) && p.repeated_rows.is_some());
                 converted = self.pack_rgba8(rgba, probe)?;
                 &converted

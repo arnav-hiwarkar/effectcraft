@@ -4,25 +4,25 @@
 
 use std::collections::HashMap;
 
-use craft_video::prores::{ChromaFormat, Encoder, Frame, FrameHeader, PictureHeader};
+use craft_video::prores::{ChromaFormat, Encoder, Frame, FrameHeader, Interlace, PictureHeader};
 
-use super::{ProRes, rgba_to_yuv_10};
+use super::{Pixels, ProRes, rgba_to_yuv_10};
 
 const WIDTH: usize = 128;
 const HEIGHT: usize = 16;
 const ROW_BYTES: usize = WIDTH * 4;
 
-struct Column {
-    // A narrow RGBA picture, one slice per macroblock row.
-    rgba: Vec<u8>,
+struct Column<R> {
+    // Borrow one strip of source rows per representative slice.
+    rows: Vec<R>,
     // Original raster order -> column slice.
     order: Vec<usize>,
 }
 
-fn column(rgba: &[u8], w: usize, h: usize) -> Option<Column> {
+fn plan<R: Eq + std::hash::Hash>(w: usize, h: usize, read: impl Fn(usize, usize) -> R) -> Option<Column<R>> {
     // No horizontal padding or shorter terminal slices. Every slice starts
     // on both a conversion block and a chroma-pair boundary.
-    if w == 0 || h == 0 || !w.is_multiple_of(WIDTH) || rgba.len() != w.checked_mul(h)?.checked_mul(4)? {
+    if w == 0 || h == 0 || !w.is_multiple_of(WIDTH) {
         return None;
     }
     let columns = w / WIDTH;
@@ -30,23 +30,22 @@ fn column(rgba: &[u8], w: usize, h: usize) -> Option<Column> {
     if !(32..=usize::from(u16::MAX)).contains(&count) {
         return None;
     }
-    // Cap the extra RGBA at 4 MiB, and stop early on dense footage. Keep
+    // Bound the column at 4 MiB RGBA8 or 8 MiB planar 4444. Keep
     // only indices until there is enough reuse to justify gathering pixels.
     let limit = (count / 8).min(512);
     let row = |slice: usize, dy: usize| {
         let x = slice % columns * WIDTH;
         let y = (slice / columns * HEIGHT + dy).min(h - 1);
-        let start = (y * w + x) * 4;
-        &rgba[start..start + ROW_BYTES]
+        read(x, y)
     };
-    let mut candidates = HashMap::<&[u8], usize>::new();
+    let mut candidates = HashMap::<R, usize>::new();
     let mut sources = Vec::new();
     let mut order = Vec::with_capacity(count);
     for slice in 0..count {
         // Map equality proves the first row. Always check the other 15,
         // including alpha. A collision only displaces a reuse opportunity.
         let key = row(slice, 0);
-        if let Some(&slot) = candidates.get(key)
+        if let Some(&slot) = candidates.get(&key)
             && (1..HEIGHT).all(|dy| row(sources[slot], dy) == row(slice, dy))
         {
             order.push(slot);
@@ -60,35 +59,85 @@ fn column(rgba: &[u8], w: usize, h: usize) -> Option<Column> {
         sources.push(slice);
         order.push(slot);
     }
-    let mut packed = Vec::with_capacity(sources.len() * ROW_BYTES * HEIGHT);
+    let mut rows = Vec::with_capacity(sources.len() * HEIGHT);
     for slice in sources {
         for dy in 0..HEIGHT {
-            packed.extend_from_slice(row(slice, dy));
+            rows.push(row(slice, dy));
         }
     }
-    Some(Column { rgba: packed, order })
+    Some(Column { rows, order })
 }
 
-pub(super) fn encode(parent: &ProRes, rgba: &[u8]) -> Option<Vec<u8>> {
+fn column(rgba: &[u8], w: usize, h: usize) -> Option<Column<&[u8]>> {
+    if rgba.len() != w.checked_mul(h)?.checked_mul(4)? {
+        return None;
+    }
+    plan(w, h, |x, y| {
+        let start = (y * w + x) * 4;
+        &rgba[start..start + ROW_BYTES]
+    })
+}
+
+fn planar(parent: &ProRes, input: &Frame) -> Option<(Frame, Vec<usize>)> {
+    let (w, h) = (input.width as usize, input.height as usize);
+    let pixels = w.checked_mul(h)?;
+    let dx = if input.chroma == ChromaFormat::Yuv444 { 1 } else { 2 };
+    let depth = if dx == 1 { 12 } else { 10 };
+    if (input.width, input.height) != (parent.w, parent.h) || input.chroma != parent.chroma() || input.interlace != Interlace::Progressive
+        || input.bit_depth != depth
+        || input.y.len() != pixels || input.cb.len() != pixels / dx || input.cr.len() != pixels / dx
+        || input.alpha.as_ref().map(Vec::len) != parent.alpha.then_some(pixels)
+    {
+        return None;
+    }
+    let Column { rows, order } = plan(w, h, |x, y| {
+        let i = y * w + x;
+        let c = i / dx..(i + WIDTH) / dx;
+        [&input.y[i..i + WIDTH], &input.cb[c.clone()], &input.cr[c], input.alpha.as_ref().map_or(&[][..], |a| &a[i..i + WIDTH])]
+    })?;
+    let mut f = Frame::new(WIDTH as u32, rows.len() as u32, input.chroma, input.bit_depth, parent.alpha).ok()?;
+    f.color = input.color;
+    f.aspect_ratio = input.aspect_ratio;
+    f.frame_rate_code = input.frame_rate_code;
+    for (row, [y, cb, cr, alpha]) in rows.into_iter().enumerate() {
+        let i = row * WIDTH;
+        let c = i / dx..(i + WIDTH) / dx;
+        f.y[i..i + WIDTH].copy_from_slice(y);
+        f.cb[c.clone()].copy_from_slice(cb);
+        f.cr[c].copy_from_slice(cr);
+        if let Some(a) = &mut f.alpha {
+            a[i..i + WIDTH].copy_from_slice(alpha);
+        }
+    }
+    Some((f, order))
+}
+
+pub(super) fn encode(parent: &ProRes, pixels: &Pixels) -> Option<Vec<u8>> {
     let width = u16::try_from(parent.w).ok()?;
     let height = u16::try_from(parent.h).ok()?;
     let mut cfg = parent.enc.config().clone();
     if cfg.log2_slice_mbs != 3 || (cfg.width, cfg.height) != (parent.w, parent.h) {
         return None;
     }
-    let Column { rgba, order } = column(rgba, width.into(), height.into())?;
-    let rows = rgba.len() / ROW_BYTES;
-    cfg.width = WIDTH as u32;
-    cfg.height = rows as u32;
-    // Give each 8-MB slice room for the full 16-bit slice length. This is
+    let (f, order) = match pixels {
+        Pixels::ProRes(Ok(input)) => planar(parent, input)?,
+        Pixels::Rgba(rgba) => {
+            let Column { rows, order } = column(rgba, width.into(), height.into())?;
+            let chroma = parent.chroma();
+            let mut f = Frame::new(WIDTH as u32, rows.len() as u32, chroma, 10, parent.alpha).ok()?;
+            rgba_to_yuv_10(&rows.concat(), (WIDTH, rows.len()), chroma == ChromaFormat::Yuv444, &mut f.y, &mut f.cb, &mut f.cr, f.alpha.as_deref_mut());
+            (f, order)
+        }
+        _ => return None,
+    };
+    cfg.width = f.width;
+    cfg.height = f.height;
+    // Give each eight-macroblock slice room for the full 16-bit length. This is
     // only the probe budget. The original encoder's target governs delivery.
     cfg.bits_per_mb = Some(1 << 16);
-    let chroma = parent.chroma();
-    let mut f = Frame::new(cfg.width, cfg.height, chroma, 10, parent.alpha).ok()?;
-    rgba_to_yuv_10(&rgba, (WIDTH, rows), chroma == ChromaFormat::Yuv444, &mut f.y, &mut f.cb, &mut f.cr, f.alpha.as_deref_mut());
     let encoded = Encoder::with_config(cfg).encode(&f).ok()?;
     let result = expand(&encoded, &order, width, height, parent.enc.target_frame_bytes())?;
-    log::debug!(target: "effectcraft_export", "ProRes encoded {} of {} slices at q=1", rows / HEIGHT, order.len());
+    log::debug!(target: "effectcraft_export", "ProRes encoded {} of {} slices at q=1", f.height as usize / HEIGHT, order.len());
     Some(result)
 }
 
@@ -149,7 +198,7 @@ fn expand(encoded: &[u8], order: &[usize], width: u16, height: u16, target: usiz
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encode::{Channels, ColorInfo, Pixels, ProResProfile, VideoEncoder};
+    use crate::encode::{Channels, ColorInfo, ProResProfile, VideoEncoder};
 
     fn encoder(profile: ProResProfile, w: u32, h: u32) -> ProRes {
         let channels = if profile.is_4444() { Channels::Rgba } else { Channels::Rgb };
@@ -166,15 +215,42 @@ mod tests {
         // and last visible alpha sample must survive deduplication and padding.
         rgba[(w * 46 + 19) * 4] = 220;
         *rgba.last_mut().unwrap() = 17;
+        let pixels = Pixels::Rgba(rgba);
         for profile in [Proxy, Lt, Standard, Hq, P4444, P4444Xq] {
             let mut enc = encoder(profile, w as u32, h as u32);
-            let compact = encode(&enc, &rgba).expect("sparse picture should fit at q=1");
+            let compact = encode(&enc, &pixels).expect("sparse picture should fit at q=1");
             enc.share_slices = false;
-            let reference = enc.encode(&Pixels::Rgba(rgba.clone()), 0).unwrap().remove(0);
+            let reference = enc.encode(&pixels, 0).unwrap().remove(0);
             assert_eq!(compact, reference.data, "{profile:?}");
             let decoded = craft_video::prores::decode_frame(&compact).unwrap();
             assert_eq!((decoded.width, decoded.height), (w as u32, h as u32));
             assert_eq!(decoded.alpha.is_some(), profile.is_4444());
+        }
+    }
+
+    #[test]
+    fn deep_column_keeps_low_chroma_and_alpha_bits() {
+        for profile in [ProResProfile::Standard, ProResProfile::P4444Xq] {
+            let mut enc = encoder(profile, 512, 123);
+            let depth = if enc.alpha { 12 } else { 10 };
+            let mut input = Frame::new(enc.w, enc.h, enc.chroma(), depth, enc.alpha).unwrap();
+            let index = 8 * input.chroma_width() as usize + 13;
+            input.cb[index] ^= 1;
+            if let Some(a) = &mut input.alpha {
+                *a.last_mut().unwrap() ^= 1;
+            }
+            let (gathered, order) = planar(&enc, &input).unwrap();
+            assert_ne!(order[0], order[1]);
+            assert_eq!(gathered.cb[8 * gathered.chroma_width() as usize + 13], input.cb[index]);
+            if let Some(a) = gathered.alpha {
+                assert_eq!(a.last(), input.alpha.as_ref().unwrap().last());
+            }
+            let pixels = Pixels::ProRes(Ok(input.clone()));
+            enc.share_slices = false;
+            let reference = enc.encode(&pixels, 0).unwrap().remove(0);
+            assert_eq!(encode(&enc, &pixels).unwrap(), reference.data);
+            input.cr.pop();
+            assert!(planar(&enc, &input).is_none());
         }
     }
 
@@ -189,9 +265,9 @@ mod tests {
             .collect();
         let rgba = block.repeat(32);
         let mut enc = encoder(ProResProfile::Proxy, WIDTH as u32, 32 * HEIGHT as u32);
-        assert_eq!(column(&rgba, WIDTH, 32 * HEIGHT).unwrap().rgba, block);
-        assert!(encode(&enc, &rgba).is_none());
+        assert_eq!(column(&rgba, WIDTH, 32 * HEIGHT).unwrap().rows.concat(), block);
         let pixels = Pixels::Rgba(rgba);
+        assert!(encode(&enc, &pixels).is_none());
         enc.share_slices = false;
         let reference = enc.encode(&pixels, 0).unwrap().remove(0);
         enc.share_slices = true;
