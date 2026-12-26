@@ -6,6 +6,7 @@ mod intel;
 mod nvenc;
 mod packets;
 mod picture;
+mod vaapi;
 #[cfg(windows)]
 mod windows;
 
@@ -131,6 +132,9 @@ struct Open {
     keyint: u32,
     colour: Colour,
     slots: Vec<Slot>,
+    // Chosen locally after validation, never accepted from the wire.
+    #[serde(skip)]
+    vaapi_queue: Option<vaapi::Queue>,
 }
 
 fn eight() -> u8 {
@@ -300,8 +304,9 @@ struct Job {
 }
 
 impl Job {
-    fn open(install: &Install, plan: Open, file: &File) -> Result<Self> {
+    fn open(install: &Install, mut plan: Open, file: &File) -> Result<Self> {
         let end = plan.validate(install.api, file.metadata()?.len())?;
+        plan.vaapi_queue = vaapi::Queue::negotiate(&plan, install.reorder, std::env::var_os("EFFECTCRAFT_VAAPI_ASYNC").as_deref())?;
         let by = Instant::now() + Duration::from_secs(15);
         let reorder = install.reorder;
         if reorder && plan.keyint < 3 {
@@ -541,6 +546,9 @@ pub fn run() -> Result<()> {
                             "requested_rate":install.rate.receipt(&job.plan)});
                         if let Some(receipt) = install.trial.receipt() {
                             reply["nvenc_trial"] = receipt;
+                        }
+                        if let Some(queue) = job.plan.vaapi_queue {
+                            reply["requested_vaapi"] = queue.receipt(&job.plan);
                         }
                         if job.plan.hevc_cqp.is_some() {
                             reply["cqp_probe"] = json!(std::mem::take(&mut job.cqp_probe));
