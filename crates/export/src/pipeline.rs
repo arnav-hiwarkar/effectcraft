@@ -518,6 +518,7 @@ pub(crate) struct Cx<'a> {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) frontier_pictures: Option<Arc<crate::frontier::Pictures>>,
     sequence_overlap: std::sync::atomic::AtomicU64,
+    pub(crate) matte_hits: std::sync::atomic::AtomicU64,
     pub png: std::sync::OnceLock<crate::sequence_encode::Png>,
     pub vector_failure: std::sync::OnceLock<String>,
     /// [`Renderer::partial`]
@@ -720,6 +721,7 @@ impl<'a> Cx<'a> {
         }
         let cx = Cx {
             sequence_overlap: Default::default(),
+            matte_hits: Default::default(),
             png: Default::default(),
             vector_failure: Default::default(),
             partial: Default::default(),
@@ -837,6 +839,10 @@ impl<'a> Cx<'a> {
                 let mut label = describe_encoder(self.job.output, self.hardware.get());
                 if let Some(png @ crate::sequence_encode::Png::Level(_)) = self.png.get() {
                     label.push_str(&format!(", {}", png.description()));
+                }
+                let hits = self.matte_hits.load(std::sync::atomic::Ordering::Relaxed);
+                if hits > 0 {
+                    label.push_str(&format!(", {hits} matte encodes reused"));
                 }
                 let scheduled = self.sequence_overlap.load(std::sync::atomic::Ordering::Relaxed);
                 if scheduled > 0 {

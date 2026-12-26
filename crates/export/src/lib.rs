@@ -65,6 +65,7 @@ pub mod qos;
 pub mod resources;
 mod reuse;
 mod sequence_encode;
+mod sequence_matte;
 #[doc(hidden)]
 pub use reuse::REUSE_HITS;
 pub mod shot;
@@ -602,6 +603,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     // A certified multi-picture period and the adjacent RGBA slot are mutually
     // exclusive. Otherwise keep the normal per-batch slot and hold behavior.
     let mut cycle = png_cycle::Cycle::new(cx, comp, st.total);
+    let matte = if cycle.is_none() { sequence_matte::Matte::new(cx, (w, h), st.total) } else { None };
     let mut reuse = if cycle.is_none() { reuse::Reuse::<Vec<u8>>::new(cx, w, h, st.total, window.frames) } else { None };
     let mut held: Option<reuse::HeldFile> = None;
     let mut previous_single = None;
@@ -706,14 +708,14 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         // The bytes of a last run long enough to go on in the next batch.
         let kept = std::sync::OnceLock::new();
         let last_run = runs.last().filter(|(_, run)| run.len() > 1 || seed).and_then(|(key, run)| Some(((*key)?, *run.first()?)));
-        let keep = |k: u64, data: Vec<u8>| {
+        let keep = |k: u64, data: std::borrow::Cow<'_, [u8]>| {
             if let Some(store) = &cycle {
-                store.keep(run_of(k), data);
+                store.keep(run_of(k), data.into_owned());
                 return;
             }
             if let Some((key, first)) = last_run
                 && first == k
-                && let Some(file) = reuse::HeldFile::new(key, data, seed, cx)
+                && let Some(file) = reuse::HeldFile::new(key, data.into_owned(), seed, cx)
             {
                 let _ = kept.set(file);
             }
@@ -726,11 +728,17 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         let output = StillOutput { format: fmt, channels, size: (w, h), quality: cx.output.quality, png, parallel };
         // Frames of 8-bit pixels that change in part take the rest from the frame before.
         let parts = pixel_channels(output).filter(|_| !streamed && reuse.is_none() && cx.draws_parts(comp, w, h));
-        let compress = |_: u64, img: Image| -> Result<Vec<u8>> {
+        let compress = |k: u64, img: Image| {
             check_vector_draw(&cx.vector_failure)?;
-            let mut buf = std::io::Cursor::new(Vec::new());
-            write_still(cx, &mut buf, img, comp, output)?;
-            Ok(buf.into_inner())
+            let encode = |img| {
+                let mut buf = std::io::Cursor::new(Vec::new());
+                write_still(cx, &mut buf, img, comp, output)?;
+                Ok(buf.into_inner())
+            };
+            match &matte {
+                Some(slot) => slot.encode(k, img, &cx.matte_hits, encode),
+                None => encode(img).map(std::borrow::Cow::Owned),
+            }
         };
         let written: Vec<Result<u64>> = if let Some(channels) = parts {
             let image = |_, img: effectcraft_raster::Image| cx.pixels(&img, comp, channels, w, h);
@@ -745,7 +753,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                         write_pixels(&mut buf, std::sync::Arc::unwrap_or_clone(px), output)?;
                         let data = buf.into_inner();
                         let n = write_all(run_of(*k), &data)?;
-                        keep(*k, data);
+                        keep(*k, data.into());
                         Ok(n)
                     })
                     .collect()
