@@ -231,7 +231,9 @@ impl EffectHost for FxHost<'_, '_, '_> {
         let t = self.layer.comp_time(Tick::from_seconds_f64(layer_time));
         let ctx = self.ctx.at(t);
         let sub = Renderer { compact: self.r.compact_for(&ctx, self.layer), ..self.r.nested() };
-        sub.layer_input(&ctx, self.layer, n).map(|b| (*b).clone())
+        // Uncached temporal inputs already belong to this read. Only copy
+        // pixels when another owner (such as the layer cache) still needs them.
+        sub.layer_input(&ctx, self.layer, n).map(Arc::unwrap_or_clone)
     }
 
     fn aux(&self) -> Option<Arc<effectcraft_raster::AuxChannels>> {
