@@ -100,7 +100,7 @@ fn run_with_policy(dir: &Path, (p, comp): (&Project, ItemId), om: &OutputModule,
         done = p.done;
         true
     };
-    let block_on = effectcraft_render::passes::block_on;
+    use effectcraft_render::passes::block_on;
     let report = match policy {
         Policy::Groups => export_spliced(&job, &mut progress),
         Policy::Default => export(&job, &mut progress),
