@@ -1,0 +1,255 @@
+46b4f4f5bf68db51e4081f41b676b5b7e2277d50
+warning: unused field `repository` in `workspace.package`
+  --> Cargo.toml:12:1
+   |
+12 | repository = "https://github.com/storytold/effectcraft"
+   | ^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_package_fields` is set to `warn` by default
+help: consider removing the field `workspace.package.repository`
+warning: workspace (manifest) generated 1 warning
+    Updating git repository `https://github.com/storytold/egui.git`
+    Updating git repository `https://github.com/storytold/craft-libs`
+    Updating git repository `https://github.com/storytold/winit.git`
+    Updating crates.io index
+    Updating git repository `https://github.com/storytold/filmcraft`
+    Updating git repository `https://github.com/storytold/cpal`
+    Updating git repository `https://github.com/storytold/craft-ai-integrations`
+ Downloading crates ...
+  Downloaded cpufeatures v0.2.17
+  Downloaded adler2 v2.0.1
+  Downloaded autocfg v1.5.1
+  Downloaded core_detect v1.0.0
+  Downloaded bytemuck v1.25.2
+  Downloaded cfg-if v1.0.5
+  Downloaded generic-array v0.14.7
+  Downloaded block-buffer v0.10.4
+  Downloaded multiversion_no_op v1.0.0
+  Downloaded bitflags v2.13.2
+  Downloaded crossbeam-deque v0.8.8
+  Downloaded num-integer v0.1.47
+  Downloaded zmij v1.0.23
+  Downloaded crossbeam-utils v0.8.23
+  Downloaded crypto-common v0.1.7
+  Downloaded crossbeam-epoch v0.9.21
+  Downloaded serde_json v1.0.154
+  Downloaded rawpointer v0.2.1
+  Downloaded scopeguard v1.2.0
+  Downloaded itoa v1.0.18
+  Downloaded simdutf8 v0.1.5
+  Downloaded syn v3.0.6
+  Downloaded sha2 v0.10.9
+  Downloaded num-complex v0.4.6
+  Downloaded rustversion v1.0.23
+  Downloaded serde_derive v1.0.229
+  Downloaded chrono v0.4.45
+  Downloaded unicode-ident v1.0.26
+  Downloaded version_check v0.9.5
+  Downloaded either v1.18.0
+  Downloaded matrixmultiply v0.3.11
+  Downloaded errno v0.3.14
+  Downloaded fastrand v2.5.0
+  Downloaded num-traits v0.2.19
+  Downloaded web-time v1.1.0
+  Downloaded md-5 v0.10.6
+  Downloaded serde_core v1.0.229
+  Downloaded digest v0.10.7
+  Downloaded quote v1.0.47
+  Downloaded rayon-core v1.13.0
+  Downloaded tempfile v3.27.0
+  Downloaded thiserror-impl v2.0.21
+  Downloaded once_cell v1.21.4
+  Downloaded proc-macro2 v1.0.107
+  Downloaded getrandom v0.4.3
+  Downloaded thiserror v2.0.21
+  Downloaded log v0.4.34
+  Downloaded miniz_oxide v0.9.1
+  Downloaded memchr v2.8.3
+  Downloaded typenum v1.20.1
+  Downloaded serde v1.0.229
+  Downloaded rayon v1.12.0
+  Downloaded ndarray v0.17.2
+  Downloaded rustix v1.1.6
+  Downloaded libc v0.2.189
+  Downloaded encoding_rs v0.8.42
+  Downloaded linux-raw-sys v0.12.1
+warning: profile package spec `filmcraft-av1` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+warning: profile package spec `filmcraft-dnx` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-dng`
+warning: profile package spec `filmcraft-h264` in profile `dev` did not match any packages
+warning: profile package spec `filmcraft-hevc` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-geom`
+warning: profile package spec `filmcraft-vp9` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.26
+   Compiling serde_core v1.0.229
+   Compiling version_check v0.9.5
+   Compiling generic-array v0.14.7
+   Compiling serde v1.0.229
+   Compiling crossbeam-utils v0.8.23
+   Compiling cfg-if v1.0.5
+   Compiling typenum v1.20.1
+   Compiling autocfg v1.5.1
+   Compiling crossbeam-epoch v0.9.21
+   Compiling syn v3.0.6
+   Compiling crossbeam-deque v0.8.8
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.7
+   Compiling rayon-core v1.13.0
+   Compiling digest v0.10.7
+   Compiling num-traits v0.2.19
+   Compiling either v1.18.0
+   Compiling zmij v1.0.23
+   Compiling serde_json v1.0.154
+   Compiling thiserror v2.0.21
+   Compiling rayon v1.12.0
+   Compiling md-5 v0.10.6
+   Compiling memchr v2.8.3
+   Compiling itoa v1.0.18
+   Compiling rustversion v1.0.23
+   Compiling libc v0.2.189
+   Compiling craft-cms v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling matrixmultiply v0.3.11
+   Compiling getrandom v0.4.3
+   Compiling rustix v1.1.6
+   Compiling encoding_rs v0.8.42
+   Compiling linux-raw-sys v0.12.1
+   Compiling bitflags v2.13.2
+   Compiling rawpointer v0.2.1
+   Compiling num-integer v0.1.47
+   Compiling num-complex v0.4.6
+   Compiling multiversion_no_op v1.0.0
+   Compiling adler2 v2.0.1
+   Compiling core_detect v1.0.0
+   Compiling scopeguard v1.2.0
+   Compiling fastrand v2.5.0
+   Compiling simdutf8 v0.1.5
+   Compiling once_cell v1.21.4
+   Compiling cpufeatures v0.2.17
+   Compiling tempfile v3.27.0
+   Compiling sha2 v0.10.9
+   Compiling ndarray v0.17.2
+   Compiling serde_derive v1.0.229
+   Compiling thiserror-impl v2.0.21
+   Compiling miniz_oxide v0.9.1
+   Compiling chrono v0.4.45
+   Compiling craft-codepage v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-mime v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-segment v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/segment)
+   Compiling web-time v1.1.0
+   Compiling log v0.4.34
+   Compiling bytemuck v1.25.2
+   Compiling craft-color v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-color-transform v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-geom v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/geom)
+   Compiling craft-time v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-ecproj-format v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-color v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/color)
+   Compiling effectcraft-keyframe v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/keyframe)
+   Compiling craft-media v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-exr v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-raster v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/raster)
+   Compiling effectcraft-project v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/project)
+   Compiling effectcraft-track v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/track)
+   Compiling effectcraft-effects v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/effects)
+   Compiling effectcraft-helper-host v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/helper-host)
+    Finished `test` profile [unoptimized] target(s) in 2m 09s
+     Running unittests src/lib.rs (target/debug/build/effectcraft-helper-host/5f9958dacba20bfb/out/effectcraft_helper_host-5f9958dacba20bfb)
+
+running 32 tests
+test blocklist::tests::effects_are_blocked_after_repeated_crashes ... ok
+test frames::tests::both_sides_see_the_same_pixels ... ok
+test protocol::tests::image_sizes_are_checked ... ok
+test tests::helper_programs_are_recognised_by_name ... ok
+test tests::missing_folders_find_nothing_and_loading_without_helpers_is_an_error ... ok
+test protocol::tests::replies_round_trip_and_other_output_is_ignored ... ok
+test video::client::tests::a_timeout_too_long_to_represent_does_not_panic ... ok
+test video::client::tests::planes_fill_the_picture_region_without_gaps ... ok
+test video::client::tests::slots_are_aligned_and_do_not_overlap ... ok
+test video::client::tests::base64_decodes_with_and_without_padding_and_refuses_other_characters ... ok
+test video::client::tests::stop_polls_back_off_and_never_sleep_past_the_remaining_budget ... ok
+test video::jobs::tests::a_delay_over_the_limit_is_a_break ... ok
+test video::jobs::tests::a_normal_job_runs_from_open_to_flushed ... ok
+test video::jobs::tests::adjacent_packets_stay_in_reply_order_even_when_stored_backwards ... ok
+test video::jobs::tests::a_packet_outside_its_region_is_a_break_but_packet_too_large_is_a_job_error ... ok
+test video::jobs::tests::an_unsent_frame_can_be_given_back_and_the_next_one_takes_its_place ... ok
+test video::jobs::tests::cancel_drops_late_replies_and_accepts_one_cancelled ... ok
+test video::jobs::tests::ended_jobs_are_dropped_and_never_issued_jobs_are_breaks ... ok
+test video::jobs::tests::frame_and_flush_packets_must_be_nonempty_and_disjoint_even_when_the_total_fits ... ok
+test video::jobs::tests::packets_that_together_exceed_their_region_are_a_break_even_if_each_fits ... ok
+test video::jobs::tests::replies_must_come_in_frame_order_and_match_a_frame_in_flight ... ok
+test video::jobs::tests::replies_nobody_asked_for_are_breaks ... ok
+test video::jobs::tests::the_budget_is_8_frames_and_256_mib_and_a_reply_frees_a_slot ... ok
+test video::jobs::tests::unusable_slots_are_refused_before_the_job_starts ... ok
+test video::jobs::tests::the_flush_has_one_batch_then_one_flushed_and_waits_for_every_frame ... ok
+test video::tests::a_hello_is_accepted_only_when_the_versions_fit_and_a_refusal_names_the_helper_version ... ok
+test video::tests::only_an_app_bundle_has_a_helpers_folder_beside_its_executable_folder ... ok
+test video::tests::effect_helper_scans_skip_the_video_helper ... ok
+test video::tests::the_video_helper_is_found_only_in_helpers_next_to_the_executable ... ok
+test video::wire::tests::the_documented_messages_parse ... ok
+test video::wire::tests::requests_use_the_documented_field_names ... ok
+test video::wire::tests::other_output_is_ignored_and_oversized_or_unknown_lines_are_errors ... ok
+
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/it/main.rs (target/debug/build/effectcraft-helper-host/b813c8fae0b1bdac/out/it-b813c8fae0b1bdac)
+ok   scan registers the helper's effects
+ok   helper warnings are reported
+ok   a second scan doesn't start it twice
+ok   list names the helper
+ok   invert renders
+ok   a helper's stderr is drained whatever it holds
+ok   padding grows the frame
+ok   input_at / params_at and parameter keyframe times round-trip
+ok   nested renders through one helper
+ok   concurrent renders
+ok   a crashing helper is an error
+ok   the helper restarts for the next render
+ok   a stopped helper restarts for a render without padding
+ok   repeat offenders are blocked
+ok   the block list is saved
+ok   retry clears the block list
+ok   a hanging helper times out
+ok   a helper that can't start doesn't block the effect
+ok   video: frames come back in order with the planes the helper read
+ok   video: opened gives the codec config and the delay
+ok   video: the exchange budget includes alignment and delayed output, and a refusal closes the job
+ok   video: settings the device can't do are refused and the helper is fine
+ok   video: one capability must cover the whole request
+ok   video: invalid settings leave a later matching capability usable
+ok   video: a picture over 256 MiB is refused before anything is allocated
+ok   video: an oversized encode.open is refused and the helper still works
+ok   video: hello_video_v2 is refused
+ok   video: hello_old_app is refused
+ok   video: hello_no_video is refused
+ok   video: a missing helper is an error
+ok   video: a crash fails the export and stops the helper
+ok   video: a hang is cut off by the frame timeout
+ok   video: holds_too_many is a protocol break
+ok   video: wrong_order is a protocol break
+ok   video: oob_packet is a protocol break
+ok   video: never_issued is a protocol break
+ok   video: double_batch is a protocol break
+ok   video: too_large ends the job only and is never counted as a stop
+ok   video: device_lost ends the job only and is never counted as a stop
+ok   video: an error answering encode.open is a job error
+ok   video: a second job is refused while one is open and accepted after finish or cancel
+ok   video: cancel drops late replies and the helper carries on
+ok   video: a flood of late replies does not keep a cancel waiting past its timeout
+ok   video: the flush batch and encode.flushed share one timeout
+ok   video: a helper that ignores cancel is stopped
+ok   video: after 3 stops the helper is turned off
+ok   video: retrying turns it back on
+   Doc-tests effectcraft_helper_host
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
