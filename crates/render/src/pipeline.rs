@@ -1269,7 +1269,36 @@ impl<'a> Renderer<'a> {
                 keep
             });
         }
-        self.draw_visible(ctx, canvas, &visible, blank, blank_start);
+        let size = (canvas.width, canvas.height);
+        let hidden = self.covered_below(ctx, &visible, size);
+        let (below, visible) = visible.split_at(hidden);
+        self.read_hidden(ctx, below);
+        if blank_start && self.draw_over_footage(ctx, canvas, visible) {
+            return;
+        }
+        self.draw_visible(ctx, canvas, visible, blank && hidden == 0, blank_start && hidden == 0);
+    }
+
+    /// Draw the footage that should hide the layers below it first, on a clear canvas. If each pixel
+    /// has turned out opaque they are not needed. Otherwise (it could not be read, say) `canvas` stays
+    /// clear, and `false`.
+    fn draw_over_footage(&self, ctx: &EvalCtx<'a>, canvas: &mut Canvas, visible: &[&'a Layer]) -> bool {
+        let size = (canvas.width, canvas.height);
+        let hidden = self.covered_by_footage(ctx, visible, size, false);
+        if hidden == 0 {
+            return false;
+        }
+        let (below, visible) = visible.split_at(hidden);
+        let (cover, above) = visible.split_at(1);
+        let mut own = Canvas::new(size.0, size.1);
+        self.draw_visible(ctx, &mut own, cover, false, false);
+        if !own.is_opaque(self.clip) {
+            return false;
+        }
+        self.read_hidden(ctx, below);
+        *canvas = own;
+        self.draw_visible(ctx, canvas, above, false, false);
+        true
     }
 
     pub(crate) fn draw_visible(&self, ctx: &EvalCtx<'a>, canvas: &mut Canvas, visible: &[&'a Layer], mut blank: bool, blank_start: bool) {
