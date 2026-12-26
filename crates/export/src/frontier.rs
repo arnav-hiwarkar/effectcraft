@@ -1,0 +1,373 @@
+//! Cooperative deadline export for native, separately named whole movies.
+//! Only a successful publication advances the frontier. A frame count never does.
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::{Channels, Comp, ExportError, Job, Progress, RenderLog, Report, export_continuous_async, io, wants_audio};
+
+/// A caller-selected complete export with a positive estimate including finalization.
+/// Estimates decide admission only. They never change the render or codec settings.
+pub struct Pass<'a> {
+    pub job: Job<'a>,
+    pub estimate: Duration,
+}
+
+/// One-shot cancellation shared across all passes. A concurrent cancel waits for
+/// any publication already committing. No publication can start after it returns.
+#[derive(Default)]
+pub struct Cancellation {
+    stopped: AtomicBool,
+    commit: Mutex<()>,
+}
+
+impl Cancellation {
+    pub fn cancel(&self) {
+        let _gate = self.commit.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.stopped.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Debug)]
+pub struct Publication {
+    /// Zero-based, in caller order. The delivery index is the number of previews.
+    pub index: usize,
+    pub report: Report,
+    /// Elapsed since the entire request began, sampled after publication.
+    pub elapsed: Duration,
+}
+
+/// Return false to stop. A published movie remains committed even if its
+/// notification requests a stop. There is no more work after delivery.
+pub enum Event<'a> {
+    Progress { index: usize, progress: &'a Progress },
+    Published(&'a Publication),
+}
+
+#[derive(Debug)]
+pub enum Status {
+    /// The requested delivery was published within budget.
+    Delivered,
+    /// No pass ran. The index identifies the offending input.
+    Invalid {
+        index: usize,
+        error: ExportError,
+    },
+    /// The next complete pass did not fit the remaining budget.
+    NotAdmitted {
+        estimate: Duration,
+        remaining: Duration,
+    },
+    Cancelled,
+    /// Includes a publication that began in time but returned late.
+    Deadline,
+    /// Export, validation or no-replace publication failed.
+    Failed(ExportError),
+}
+
+#[derive(Debug)]
+#[must_use]
+pub struct Outcome {
+    pub status: Status,
+    pub delivery_index: usize,
+    /// Successful publications in order, including any late commit.
+    pub published: Vec<Publication>,
+    pub elapsed: Duration,
+}
+
+impl Outcome {
+    /// Last complete movie, including on cancellation or failure. Only
+    /// `Status::Delivered` fulfills the requested delivery within budget.
+    pub fn frontier(&self) -> Option<&Publication> {
+        self.published.last()
+    }
+
+    pub fn delivery_fulfilled(&self) -> bool {
+        matches!(self.status, Status::Delivered)
+    }
+}
+
+struct Run<'a> {
+    start: Instant,
+    budget: Duration,
+    cancel: &'a Cancellation,
+    notify: &'a mut dyn FnMut(Event<'_>) -> bool,
+}
+
+impl Run<'_> {
+    fn remaining(&self, job: &Job<'_>) -> Result<Duration, Status> {
+        if self.cancel.stopped.load(Ordering::Acquire) || job.options.stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return Err(Status::Cancelled);
+        }
+        let left = self.budget.saturating_sub(self.start.elapsed());
+        if left.is_zero() { Err(Status::Deadline) } else { Ok(left) }
+    }
+
+    fn progress(&mut self, job: &Job<'_>, index: usize, progress: &Progress) -> Result<(), Status> {
+        self.remaining(job)?;
+        if !(self.notify)(Event::Progress { index, progress }) {
+            return Err(Status::Cancelled);
+        }
+        self.remaining(job)?;
+        Ok(())
+    }
+
+    async fn export(&mut self, index: usize, pass: Pass<'_>, destination: &Path) -> Result<Publication, Status> {
+        let remaining = self.remaining(&pass.job)?;
+        if pass.estimate > remaining {
+            return Err(Status::NotAdmitted { estimate: pass.estimate, remaining });
+        }
+
+        let stage = Stage::new(destination).map_err(Status::Failed)?;
+        let requested = pass.job.path;
+        let cancel = self.cancel;
+        let stop = pass.job.options.stop.or(Some(&cancel.stopped));
+        let job = Job { path: &stage.movie, options: crate::JobOptions { stop, ..pass.job.options }, ..pass.job };
+        self.remaining(&job)?;
+        let mut interrupted = None;
+        let result = export_continuous_async(&job, &mut |progress| {
+            if interrupted.is_none() {
+                interrupted = self.progress(&job, index, progress).err();
+            }
+            interrupted.is_none()
+        })
+        .await;
+        // Preserve real errors, including failures to clean up after a stop.
+        let mut report = match result {
+            Err(ExportError::Cancelled) => return Err(interrupted.unwrap_or(Status::Cancelled)),
+            Err(error) => return Err(Status::Failed(error)),
+            Ok(report) => report,
+        };
+        if let Some(reason) = interrupted {
+            return Err(reason);
+        }
+        self.remaining(&job)?;
+        stage.validate(&job, &report).map_err(Status::Failed)?;
+        if fresh_path(requested).map_err(Status::Failed)? != destination {
+            return Err(Status::Failed(io("movie destination changed during export")));
+        }
+        report.path = requested.to_owned();
+
+        // No callbacks or awaits inside this gate. A link creates the whole
+        // name or fails, even if another writer won it during the export.
+        let _gate = self.cancel.commit.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.remaining(&job)?;
+        fs::hard_link(&stage.movie, destination).map_err(|e| Status::Failed(io(e)))?;
+        Ok(Publication { index, report, elapsed: self.start.elapsed() })
+    }
+
+    async fn execute(&mut self, passes: Vec<Pass<'_>>, published: &mut Vec<Publication>) -> Status {
+        let Some(delivery) = passes.last() else {
+            return Status::Invalid { index: 0, error: invalid("missing delivery") };
+        };
+        let mut destinations = Vec::new();
+        let mut seen = HashSet::new();
+        for (index, pass) in passes.iter().enumerate() {
+            if let Err(reason) = self.remaining(&pass.job) {
+                return reason;
+            }
+            let target = match preflight(pass, &delivery.job) {
+                Ok(path) => path,
+                Err(error) => return Status::Invalid { index, error },
+            };
+            // Conservatively reject case-only differences even on a sensitive
+            // volume. A preview must not occupy the delivery name.
+            if !seen.insert(target.to_string_lossy().to_lowercase()) {
+                return Status::Invalid { index, error: invalid("each movie needs a different destination") };
+            }
+            destinations.push(target);
+        }
+
+        let count = passes.len();
+        for (index, (pass, destination)) in passes.into_iter().zip(destinations).enumerate() {
+            let publication = match self.export(index, pass, &destination).await {
+                Ok(p) => p,
+                Err(reason) => return reason,
+            };
+            let late = publication.elapsed >= self.budget;
+            let proceed = (self.notify)(Event::Published(&publication));
+            published.push(publication);
+            if late {
+                return Status::Deadline;
+            }
+            if !proceed && published.len() < count {
+                return Status::Cancelled;
+            }
+        }
+        Status::Delivered
+    }
+}
+
+/// Export previews from cheapest to most useful, then the explicit delivery.
+/// Supply no previews for direct delivery. Order and quality are the caller's
+/// choice. Every job must use strict footage, the same project, composition
+/// and nonempty span, and an unused native movie path in a stable, trusted
+/// directory supporting hard links. Diagnostic logs stay private to staging.
+/// Keep footage and other external inputs stable throughout the request.
+///
+/// The budget runs from first poll through publication, including preflight,
+/// previous passes and callbacks before the commit. Blocking
+/// work can run over. A job's own stop flag remains cooperative. Use
+/// [`Cancellation::cancel`] to synchronize a cross-thread stop with commit.
+pub async fn export_frontier_async<'a>(
+    mut previews: Vec<Pass<'a>>,
+    delivery: Pass<'a>,
+    budget: Duration,
+    cancel: &Cancellation,
+    notify: &mut dyn FnMut(Event<'_>) -> bool,
+) -> Outcome {
+    let mut run = Run { start: Instant::now(), budget, cancel, notify };
+    let delivery_index = previews.len();
+    previews.push(delivery);
+    let mut published = Vec::new();
+    let status = run.execute(previews, &mut published).await;
+    Outcome { status, delivery_index, published, elapsed: run.start.elapsed() }
+}
+
+fn invalid(reason: &str) -> ExportError {
+    ExportError::Unsupported(reason.into())
+}
+
+fn preflight(pass: &Pass<'_>, delivery: &Job<'_>) -> crate::Result<PathBuf> {
+    let job = &pass.job;
+    if pass.estimate.is_zero() {
+        return Err(invalid("a complete movie needs a positive time estimate"));
+    }
+    if !std::ptr::eq(job.project, delivery.project) || job.comp != delivery.comp {
+        return Err(invalid("movies must use the same project and composition"));
+    }
+    let comp = job.project.comp(job.comp).ok_or(ExportError::NoComp)?;
+    validate_span(job, delivery, comp)?;
+    if !job.output.format.is_movie() || !job.options.strict_footage || job.sink.is_some() || job.options.staged_timeline {
+        return Err(invalid("deadline export requires strict, single-file native movie jobs"));
+    }
+    if job.options.storage.is_some() || !job.options.overflow.is_empty() || job.options.log != RenderLog::ErrorsOnly {
+        return Err(invalid("deadline export does not support storage redirection or additional output logs"));
+    }
+    if job.output.channels == Channels::Rgba && !job.output.supports_alpha() {
+        return Err(invalid("the selected movie cannot store the requested alpha channel"));
+    }
+    fresh_path(job.path)
+}
+
+fn fresh_path(requested: &str) -> crate::Result<PathBuf> {
+    let path = Path::new(requested);
+    let name = path.file_name().and_then(|n| n.to_str()).filter(|n| !n.trim().is_empty() && requested.ends_with(*n));
+    let name = name.ok_or_else(|| invalid("missing movie file name"))?;
+    #[cfg(windows)]
+    if name.contains(':') || name.ends_with([' ', '.']) {
+        return Err(invalid("ambiguous movie file name"));
+    }
+    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let destination = folder.canonicalize().map_err(io)?.join(name);
+    match fs::symlink_metadata(&destination) {
+        Ok(_) => Err(io(format!("movie destination already exists: {requested}"))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(destination),
+        Err(e) => Err(io(e)),
+    }
+}
+
+fn validate_span(job: &Job<'_>, delivery: &Job<'_>, comp: &Comp) -> crate::Result<()> {
+    use effectcraft_project::limits::{MAX_FPS, MAX_SIZE, MIN_FPS};
+    if comp.duration.0 <= 0 || !(1..=MAX_SIZE).contains(&comp.width) || !(1..=MAX_SIZE).contains(&comp.height) {
+        return Err(invalid("invalid composition duration or dimensions"));
+    }
+    let (start, end) = job.settings.span(comp);
+    if start >= end || (start, end) != delivery.settings.span(comp) || job.settings.pulldown_origin.is_some() {
+        return Err(invalid("each job must cover the complete nonempty delivery span"));
+    }
+    let valid_rate = |rate: effectcraft_time::FrameRate| {
+        (1..=i64::from(u32::MAX)).contains(&rate.num) && (1..=i64::from(u32::MAX)).contains(&rate.den) && (MIN_FPS..=MAX_FPS).contains(&rate.as_f64())
+    };
+    if !valid_rate(comp.frame_rate) || job.settings.frame_rate.is_some_and(|rate| !valid_rate(rate)) || !(0.01..=4.0).contains(&job.settings.resolution) {
+        return Err(invalid("invalid movie frame rate or resolution"));
+    }
+    Ok(())
+}
+
+/// The exporter publishes inside this private directory. Keep the native
+/// streaming writer and caches, with no second movie-sized buffer or copy.
+struct Stage {
+    dir: PathBuf,
+    movie: String,
+    #[cfg(unix)]
+    identity: fs::File,
+    #[cfg(not(unix))]
+    identity: same_file::Handle,
+}
+
+impl Stage {
+    fn new(destination: &Path) -> crate::Result<Self> {
+        let parent = destination.parent().ok_or_else(|| invalid("missing movie folder"))?;
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let temp = builder.prefix(".effectcraft-frontier-").tempdir_in(parent).map_err(io)?;
+        let movie = temp.path().join("movie").into_os_string().into_string().map_err(|_| invalid("movie folder needs a UTF-8 path"))?;
+        #[cfg(unix)]
+        let identity = fs::File::open(temp.path()).map_err(io)?;
+        #[cfg(not(unix))]
+        let identity = same_file::Handle::from_path(temp.path()).map_err(io)?;
+        Ok(Self { dir: temp.keep(), movie, identity })
+    }
+
+    fn verify(&self) -> crate::Result<()> {
+        let meta = fs::symlink_metadata(&self.dir).map_err(io)?;
+        #[cfg(unix)]
+        let same = {
+            use std::os::unix::fs::MetadataExt;
+            let held = self.identity.metadata().map_err(io)?;
+            (meta.dev(), meta.ino()) == (held.dev(), held.ino())
+        };
+        #[cfg(not(unix))]
+        let same = self.identity == same_file::Handle::from_path(&self.dir).map_err(io)?;
+        if !meta.is_dir() || !same {
+            return Err(io("movie staging directory changed during export"));
+        }
+        Ok(())
+    }
+
+    fn validate(&self, job: &Job<'_>, report: &Report) -> crate::Result<()> {
+        self.verify()?;
+        let meta = fs::symlink_metadata(&self.movie).map_err(io)?;
+        let comp = job.project.comp(job.comp).ok_or(ExportError::NoComp)?;
+        if !meta.is_file() || report.path != self.movie || report.bytes == 0 || report.bytes != meta.len() || !report.overflow.is_empty() {
+            return Err(io("missing or inconsistent staged movie"));
+        }
+        if report.frames != job.settings.frame_count(comp)
+            || (report.width, report.height) != crate::output_size(comp, job.settings, job.output)
+            || report.audio != wants_audio(job)
+        {
+            return Err(invalid("movie does not match the requested frame count, dimensions or audio"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        // Never recursively remove a directory, or touch a requested destination.
+        if let Err(error) = self.verify() {
+            log::warn!("Cannot clean up staged movie: {error}");
+            return;
+        }
+        for path in [&self.movie, &crate::render_queue::log_path(&self.movie)] {
+            if let Err(error) = fs::remove_file(path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                log::warn!("Cannot remove {path}: {error}");
+            }
+        }
+        if let Err(error) = fs::remove_dir(&self.dir) {
+            log::warn!("Cannot remove {}: {error}", self.dir.display());
+        }
+    }
+}
