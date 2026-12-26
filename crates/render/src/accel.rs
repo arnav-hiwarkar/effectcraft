@@ -1,3 +1,4 @@
+use crate::packed::{PackedFrame, Request, Sink};
 use effectcraft_raster::yuv::{Frame420, Yuv420};
 
 use super::frames::content_bounds;
@@ -60,15 +61,15 @@ pub struct FxStep<'x> {
 
 /// A frame of 4:2:0 planes an accelerator works on ([`Accelerator::comp_frame_yuv420`]): its
 /// commands are with the device, so the caller can start another frame before it waits for this one.
-pub struct Pending420<'a>(Box<dyn FnOnce() -> Option<Frame420> + Send + 'a>);
+pub struct Pending420<'a, T = Frame420>(Box<dyn FnOnce() -> Option<T> + Send + 'a>);
 
-impl<'a> Pending420<'a> {
+impl<'a, T> Pending420<'a, T> {
     /// A frame that `finish` waits for.
-    pub fn new(finish: impl FnOnce() -> Option<Frame420> + Send + 'a) -> Self {
+    pub fn new(finish: impl FnOnce() -> Option<T> + Send + 'a) -> Self {
         Pending420(Box::new(finish))
     }
     /// Wait for the planes. `None`: the frame failed (render it on the CPU).
-    pub fn finish(self) -> Option<Frame420> {
+    pub fn finish(self) -> Option<T> {
         (self.0)()
     }
 }
@@ -95,6 +96,18 @@ pub trait Accelerator: Send + Sync {
     /// handled (the caller renders and converts on the CPU).
     fn comp_frame_yuv420(&self, _r: &Renderer, _comp: ItemId, _t: Tick, _bg: [f32; 3], _to: Yuv420) -> Option<Pending420<'_>> {
         None
+    }
+    /// Capacity including both device and staging buffers. Existing accelerators
+    /// can still supply their planar outputs through this interface.
+    fn packed_slots(&self, w: u32, h: u32, to: Request, budget: u64) -> usize {
+        let Sink::I420(codes) = to.sink else { return 0 };
+        self.yuv420_slots(w, h, Yuv420 { codes, dither: to.dither }, budget)
+    }
+    /// Like `comp_frame_yuv420`, with the layout and alpha treatment of `Request::convert`.
+    fn comp_frame_packed(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3], to: Request) -> Option<Pending420<'_, PackedFrame>> {
+        let Sink::I420(codes) = to.sink else { return None };
+        let pending = self.comp_frame_yuv420(r, comp, t, bg, Yuv420 { codes, dither: to.dither })?;
+        Some(Pending420::new(move || pending.finish().map(PackedFrame::I420)))
     }
     /// The accelerator implements effect `id` with the CPU effect's semantics.
     fn supports_effect(&self, id: &str) -> bool;
