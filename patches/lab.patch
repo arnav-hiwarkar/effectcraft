@@ -2938,7 +2938,7 @@ index 99264d9ef0..66e9979f56 100644
      }
  }
 diff --git a/crates/video/src/h264/encode/mod.rs b/crates/video/src/h264/encode/mod.rs
-index 2ebe89d3e1..c470cb6101 100644
+index 2ebe89d3e1..93d25afe41 100644
 --- a/crates/video/src/h264/encode/mod.rs
 +++ b/crates/video/src/h264/encode/mod.rs
 @@ -34,23 +34,26 @@ mod nal;
@@ -3525,7 +3525,7 @@ index 2ebe89d3e1..c470cb6101 100644
      results: Vec<SliceOut>,
  }
  
-@@ -1626,6 +1816,113 @@ mod tests {
+@@ -1626,6 +1816,114 @@ mod tests {
          assert_eq!(count_sei(&second[0]), 1);
      }
  
@@ -3611,6 +3611,7 @@ index 2ebe89d3e1..c470cb6101 100644
 +                for (i, (a, b)) in packets.iter().zip(&all_packets).enumerate() {
 +                    assert!((a.pts, a.dts, a.qp) == (b.pts, b.dts, b.qp) && a.data == b.data, "{cfg:?}: packet {i}, picture {}, differs", a.pts);
 +                }
++                assert_eq!(recon.len(), pictures.len());
 +                assert_eq!(recon.len(), all_recon.len());
 +                for (a, b) in recon.iter().zip(&all_recon) {
 +                    assert!(a.pts == b.pts && a.y == b.y && a.u == b.u && a.v == b.v, "{cfg:?}: picture {} is held differently", a.pts);
@@ -8908,10 +8909,10 @@ index 20996d60b5..8b23016763 100644
      fn forward_transforms_invert_the_decoder() {
          for ty in 0..4u8 {
 diff --git a/crates/video/tests/it/h264_encode/ffmpeg_oracle.rs b/crates/video/tests/it/h264_encode/ffmpeg_oracle.rs
-index d0c4fc06eb..c1a8f43377 100644
+index d0c4fc06eb..fb8d0c1f3d 100644
 --- a/crates/video/tests/it/h264_encode/ffmpeg_oracle.rs
 +++ b/crates/video/tests/it/h264_encode/ffmpeg_oracle.rs
-@@ -101,6 +101,58 @@ fn bit_exact_profiles_presets() {
+@@ -101,6 +101,59 @@ fn bit_exact_profiles_presets() {
      }
  }
  
@@ -8952,6 +8953,7 @@ index d0c4fc06eb..c1a8f43377 100644
 +            let path = out_dir("oracle").join(format!("{name}.h264"));
 +            std::fs::write(&path, &run.stream).unwrap();
 +            let (err, dec) = common::ffmpeg_decode_as(&path, "yuv420p10le");
++            assert_eq!(dec.len(), n * w * h * 3, "{name}: expected all 10-bit pictures");
 +            assert!(err.trim().is_empty(), "{name}: ffmpeg reported errors: {err}");
 +            let held: Vec<u8> = run.recon.iter().flat_map(|r| [&r.y[..], &r.u, &r.v].concat()).collect();
 +            assert!(dec == held, "{name}: decodes to something else");
