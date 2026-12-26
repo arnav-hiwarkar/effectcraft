@@ -184,3 +184,28 @@ fn solid_coverage_matches_rendered_pixel_bits_at_edges_and_the_work_cap() {
         }
     });
 }
+
+#[test]
+fn a_solid_read_inside_two_mask_renders_still_obeys_the_sampling_depth_limit() {
+    use super::{Expression, MaskMode, ShapePath, group_push};
+
+    let mut f = fx();
+    let mut mask = group_push(&mut f.p, |ids| build::mask(ids, "Mask", ShapePath::rect([10.0, 10.0], 10.0, 10.0), MaskMode::Add, [255, 0, 0]));
+    let opacity = |text: &str| Some(Expression { text: text.into(), enabled: true });
+    mask.prop_mut("opacity").unwrap().expr = opacity("100 * thisComp.layer('A').sampleImage([10, 10], [1, 1], false)[3]");
+    f.layer_mut(f.b).props.sub_mut("masks").unwrap().children.push(mask.into());
+    let outer = f.layer_mut(f.a).props.sub_mut("masks").unwrap().children[0].as_group_mut().unwrap();
+    outer.prop_mut("opacity").unwrap().expr = opacity("100 * thisComp.layer('B').sampleImage([10, 10])[3]");
+    // Both chains end at A's bare source. Only the longer one reaches the depth limit.
+    f.set_expr(f.title, ROT, "thisComp.layer('A').sampleImage([10, 10])[3]");
+    f.set_expr(f.shape, ROT, "thisComp.layer('B').sampleImage([10, 10])[3]");
+    let p = Arc::new(f.p);
+    let planned = Expressions.for_export(&p, f.cid).unwrap();
+    let compare = |owner| {
+        let read = |host: &dyn ExprHost| crate::sample::apart(|| run(host, &p, f.cid, owner, ROT, 0.5).0);
+        let expected = read(&Expressions);
+        assert_eq!(read(planned.as_ref()), expected);
+        expected.as_f64()
+    };
+    assert!(compare(f.title) < compare(f.shape));
+}
