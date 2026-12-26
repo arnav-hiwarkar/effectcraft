@@ -123,6 +123,47 @@ fn stop_and_late_files_preserve_committed_outputs_and_drop_private_stages() {
 }
 
 #[test]
+fn ladder_shares_nonadjacent_resizes_under_pressure_but_keeps_filters_and_rates_separate() {
+    use effectcraft_export::export_av1_ladder;
+    use effectcraft_export::render_queue::{Resize, ResizeQuality};
+
+    // Two held poses, with a hard edge entering between keyframes.
+    let dir = tempfile::tempdir().unwrap();
+    let (source, id) = project(None);
+    let pool = MediaPool::new();
+    let settings = RenderSettings::default();
+    let mut master = webm(&OutputModule::for_format(OutputFormat::Av1));
+    master.audio = AudioOutput::Off;
+    master.keyframe_interval = 3;
+    master.codec.rate_control = RateControlMode::Bitrate;
+    let high = Resize { enabled: true, width: 23, height: 17, lock_aspect: false, quality: ResizeQuality::High };
+    let low = Resize { quality: ResizeQuality::Low, ..high };
+    let outputs = [(50, high), (90, low), (150, high), (200, high)].map(|(bitrate_kbps, resize)| OutputModule { bitrate_kbps, resize, ..master.clone() });
+    let paths = ["first", "different-filter", "shared", "overflow"].map(|s| dir.path().join(format!("{s}.webm")));
+    let targets: Vec<_> = outputs.iter().zip(&paths).map(|(o, p)| (o, p.to_str().unwrap())).collect();
+    let path = dir.path().join("leader.webm");
+    let mut leader = job((&source, id), &pool, &settings, &master, &path);
+    // Room for three padded encoders, one bicubic resize with prefilter,
+    // and one bilinear resize. A second bicubic reservation would not fit.
+    let free = || Some(4 * (3 * 40 * 128 * 128 + 6 * 16 * 23 * 17));
+    leader.options.free_memory = Some(&free);
+    let (report, stages) = block_on(export_av1_ladder(&leader, &targets, &mut |_| true)).unwrap();
+    assert_eq!(stages.len(), 3);
+    assert!(paths.iter().all(|p| !p.exists()));
+    let (_, counts) = report.timing.encoder.rsplit_once(", ").unwrap();
+    let packs = counts.split_whitespace().next().unwrap().parse::<u64>().unwrap();
+    assert!(packs > 0 && packs < report.frames, "expected reuse across repeated frames and rates, got {counts}");
+    for (stage, (output, path)) in stages.into_iter().zip(targets) {
+        let delivered = stage.publish(None).unwrap();
+        assert_eq!(delivered.path, path);
+        let reference = Path::new(path).with_extension("solo.webm");
+        export(&job((&source, id), &pool, &settings, output, &reference), &mut |_| true).unwrap();
+        assert!(fs::read(path).unwrap() == fs::read(reference).unwrap(), "diverged at {path}");
+    }
+    assert!(!paths[3].exists());
+}
+
+#[test]
 fn ladder_matches_each_standalone_rate_resize_audio_and_odd_main10_matte() {
     use effectcraft_export::export_av1_ladder;
     use effectcraft_export::render_queue::{Channels, Resize, ResizeQuality};
@@ -241,14 +282,40 @@ fn ladder_shares_one_opus_mix_across_rates_but_keeps_distinct_recipes() {
     assert_eq!(fs::read(&path).unwrap(), fs::read(&reference).unwrap());
     let mixed = reads.frames.load(Ordering::Relaxed);
     eprintln!("ladder audio source frames: single={one} mixed={mixed} outputs={}", targets.len() + 1);
-    // The leader and eleven resized outputs share one mix. Changing any
-    // single active Opus input must use its own history. Off reads nothing.
-    assert_eq!(mixed, one * 4);
+    // Even distinct encoder histories use the same stereo mix. Off
+    // reads nothing. Check every independent recipe against its solo bytes.
+    assert_eq!(mixed, one);
     for (stage, (output, path)) in stages.into_iter().zip(targets) {
         stage.publish(None).unwrap();
         let reference = Path::new(path).with_extension("solo.webm");
         export(&job((&source.0, source.1), &reads.pool, &settings, output, &reference), &mut |_| true).unwrap();
         assert!(fs::read(path).unwrap() == fs::read(&reference).unwrap(), "Opus or picture mismatch for {path}");
+    }
+
+    // With a silent master, the first audible follower must seed the mix.
+    // A single worker must never wait for a second worker to do that.
+    let silent = OutputModule { audio: AudioOutput::Off, ..master };
+    for workers in [1, 3] {
+        let path = dir.path().join(format!("silent-master-{workers}.webm"));
+        let leader = job((&source.0, source.1), &reads, &settings, &silent, &path);
+        let variants: Vec<_> = (0..12).map(|i| OutputModule { opus_bitrate_kbps: 24 + i * 4, ..outputs[0].clone() }).collect();
+        let paths: Vec<_> = (0..variants.len()).map(|i| dir.path().join(format!("variant-{workers}-{i}.webm"))).collect();
+        let targets: Vec<_> = variants.iter().zip(&paths).map(|(o, path)| (o, path.to_str().unwrap())).collect();
+        reads.frames.store(0, Ordering::Relaxed);
+        rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap().install(|| {
+            let (report, stages) = block_on(export_av1_ladder(&leader, &targets, &mut |_| true)).unwrap();
+            assert!(!report.audio);
+            assert_eq!(stages.len(), targets.len());
+            assert_eq!(reads.frames.load(Ordering::Relaxed), one);
+            for stage in stages {
+                assert!(stage.publish(None).unwrap().audio);
+            }
+            // Compare with the same worker count so cluster boundaries agree.
+            let solo = dir.path().join(format!("variant-solo-{workers}.webm"));
+            export(&job((&source.0, source.1), &reads.pool, &settings, &variants[2], &solo), &mut |_| true).unwrap();
+            assert!(fs::read(&paths[2]).unwrap() == fs::read(solo).unwrap());
+            assert!(fs::read(paths.first().unwrap()).unwrap() != fs::read(paths.last().unwrap()).unwrap());
+        });
     }
 }
 
@@ -317,8 +384,19 @@ fn zero_mux_headroom_preserves_the_whole_prefix_and_opus_tail() {
         assert!(matches!(cancelled, Err(ExportError::Cancelled)));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         assert_eq!(credits::receipt().live, 0);
+        let before = credits::receipt();
+        assert!(before.fallbacks > 0 && before.unfunded == 0);
+        // Exercise mux pressure *after* admission too. An unfunded
+        // admission forbids all spare capacity, including async writes.
+        credits::set_stage_limit(Stage::Mux, usize::MAX);
         let start = std::time::Instant::now();
-        let (report, stages) = block_on(export_av1_fanout(&leader, &targets, &mut |_| true)).unwrap();
+        let (report, stages) = block_on(export_av1_fanout(&leader, &targets, &mut |p| {
+            if p.done > 0 {
+                credits::set_stage_limit(Stage::Mux, 0);
+            }
+            true
+        }))
+        .unwrap();
         assert_eq!(stages.len(), paths.len());
         assert!(paths.iter().all(|p| !p.exists()));
         for stage in stages {
@@ -326,7 +404,7 @@ fn zero_mux_headroom_preserves_the_whole_prefix_and_opus_tail() {
         }
         let shared = start.elapsed();
         let receipt = credits::receipt();
-        assert!(receipt.stage(Stage::Mux).denied > 0 && receipt.stage(Stage::Write).peak > 0);
+        assert!(receipt.stage(Stage::Mux).denied > before.stage(Stage::Mux).denied && receipt.stage(Stage::Write).peak > 0);
         assert_eq!(receipt.live, 0);
         let reference = dir.path().join("solo.mp4");
         let start = std::time::Instant::now();

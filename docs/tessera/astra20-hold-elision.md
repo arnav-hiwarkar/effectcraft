@@ -19,8 +19,8 @@ experiments opt-in. The numbers below count potential work, never wall time.
   in batches of up to 64 samples, including the last partial chunk. A timeout or an
   unknown leaves the remainder fresh. In Intro, A, A, Pulse, A, Pulse
   the last Pulse starts at output group 5 and reads fresh group 2.
-  Only the existing immediate Main HEVC constant-QP route with verified
-  packets can skip the encoder. No cadence change or dependent-sample
+  Only immediate constant-QP HEVC Main or Main 10 from a certified
+  8-bpc render with verified packets can skip the encoder. No cadence change or dependent-sample
   copying. A short final group stays fresh. Audio advances on output time.
   The existing solid dictionary remains the first choice when eligible.
 * Alternatively add `EFFECTCRAFT_TESSERA_CARD_HOLDS=1` to the holds switch

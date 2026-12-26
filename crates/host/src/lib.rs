@@ -12,7 +12,7 @@ use effectcraft_engine::project::render_queue::OutputFormat;
 use effectcraft_engine::render_queue::{PlannedOutput, Publication};
 use effectcraft_engine::{ExportJob, ExportResult, Exporter, Importer, Session};
 #[cfg(target_os = "linux")]
-pub use effectcraft_export::peak;
+pub use effectcraft_export::{credits, peak};
 use effectcraft_project::Footage;
 pub use effectcraft_script as script;
 
@@ -97,7 +97,9 @@ impl Exporter for FileExporter {
         let j = self.file_job(job, None, None);
         let targets: Vec<_> = followers.iter().map(|entry| (&entry.item.output, entry.path.as_str())).collect();
         let mut report = |p: &effectcraft_export::Progress| progress(p.done, p.total);
-        let result = if j.output.format == OutputFormat::WebM {
+        let result = if j.output.format.is_audio_only() {
+            effectcraft_engine::render::passes::block_on(effectcraft_export::export_pcm_fanout(&j, &targets, &mut report))
+        } else if j.output.format == OutputFormat::WebM {
             effectcraft_engine::render::passes::block_on(effectcraft_export::export_av1_ladder(&j, &targets, &mut report))
         } else if targets.first().is_some_and(|(output, _)| output.format == OutputFormat::Av1) {
             effectcraft_engine::render::passes::block_on(effectcraft_export::export_av1_copies(&j, &targets, &mut report))

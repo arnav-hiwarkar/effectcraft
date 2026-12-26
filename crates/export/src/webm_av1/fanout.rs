@@ -70,17 +70,22 @@ pub struct StagedMovie {
     report: Option<Report>,
 }
 
-/// Original name used by the WebM fanout and ladder APIs.
+/// Existing name for the AV1 WebM staging API.
+pub use StagedMovie as StagedFile;
 pub use StagedMovie as StagedWebm;
 
 impl StagedMovie {
+    pub(crate) fn open(report: Report) -> Result<(Out<'static>, Self)> {
+        let path = report.path.clone();
+        let mut stage = Self { recipe: None, written: Written::default(), report: Some(report) };
+        let file = stage.written.fresh_stream(&path)?;
+        Ok((file, stage))
+    }
+
     /// Use the queue slot's stop flag and ordinary failure diagnostic.
     pub fn publish_for(self, job: &Job<'_>) -> Result<Report> {
-        if self.report.as_ref().is_none_or(|r| r.path != job.path)
-            || self.recipe.as_deref().is_some_and(|output| output != job.output)
-            || job.sink.is_some()
-        {
-            return Err(io("staged movie does not match the queue slot"));
+        if self.report.as_ref().is_none_or(|r| r.path != job.path) || self.recipe.as_deref().is_some_and(|output| output != job.output) || job.sink.is_some() {
+            return Err(io("staged destination does not match the queue slot"));
         }
         let start = web_time::Instant::now();
         let result = self.publish(job.options.stop);
@@ -109,7 +114,7 @@ impl Drop for StagedMovie {
         if self.report.is_some()
             && let Some(why) = self.written.remove()
         {
-            log::warn!("queue fanout could not remove a private movie stage: {why}");
+            log::warn!("queue fanout could not remove a private output stage: {why}");
         }
     }
 }
@@ -136,17 +141,18 @@ impl Writer {
         let (head, size_pos, start) = webm_head(audio.duration_ms(rate, total), video, &audio);
         let (width, height) = output.output_size(comp, job.settings);
         let report = Report { path: path.into(), width, height, frames: total, audio: audio.enabled(), ..Default::default() };
-        let mut stage = StagedWebm { recipe: None, written: Written::default(), report: Some(report) };
-        let mut file = stage.written.fresh_stream(path)?;
+        let (mut file, stage) = StagedFile::open(report)?;
         file.write_all(&head).map_err(io)?;
         let soundtrack = audio.enabled().then_some((output.audio_channels, output.opus_bitrate_kbps, output.opus_application));
         Ok(Self { file, stage, audio, soundtrack, pending: None, size_pos, len: head.len() as u64 - start })
     }
 
-    fn group(&mut self, job: &Cx, video: &[Block], until: Tick, last: bool) -> Result<()> {
+    fn group(&mut self, job: &Cx, video: &[Block], until: Tick, last: bool, mix: &mut crate::webm::OpusMix) -> Result<()> {
         let mut sound = Vec::new();
-        self.audio.until(job, until, last, |ms, data, discard_ns| sound.push(Block { ms, track: 2, key: true, data, discard_ns }))?;
-        self.write_group(video, &sound)
+        job.timed(crate::pipeline::Stage::Audio, || {
+            self.audio.until_mixed(job, until, last, Some(mix), |ms, data, discard_ns| sound.push(Block { ms, track: 2, key: true, data, discard_ns }))
+        })?;
+        job.timed(crate::pipeline::Stage::Write, || self.write_group(video, &sound))
     }
 
     fn write_group<'a>(&mut self, video: &'a [Block], sound: impl IntoIterator<Item = &'a Block>) -> Result<()> {
@@ -336,7 +342,7 @@ impl Av1Muxes for Batch<'_> {
     }
 }
 
-fn targets<'a>(
+pub(crate) fn targets<'a>(
     job: &Job<'_>,
     followers: &[(&'a OutputModule, &'a str)],
     total: u64,
@@ -364,7 +370,8 @@ fn file_targets<'a>(
         && options.hardware.is_none()
         // Cached MP4 samples also reach the packet muxes. A ladder needs
         // actual source images, which a cached WebM leader can skip.
-        && (options.kept.is_none() || job.output.format == OutputFormat::Av1)
+        // Audio-only jobs never read encoded video from the attached cache.
+        && (options.kept.is_none() || job.output.format == OutputFormat::Av1 || job.output.format.is_audio_only())
         && job.sink.is_none()
         && fresh(job.path)
     {

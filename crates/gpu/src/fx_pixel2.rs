@@ -215,21 +215,20 @@ fn grow_bounds(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
 
 /// fit_buffer at equal scale on integral pixel centres. The displacement maps a
 /// destination pixel to its source, so a padded output starts at negative coordinates.
-/// Decline resampling or unsafe coordinates and let the CPU handle them.
-fn fit_original(e: &mut Enc, source: &GBuf, dest: &GBuf) -> Option<GpuImage> {
+/// Pass signed offsets to the composite kernel without allocating a fitted texture.
+fn original_grid(source: &GBuf, dest: &GBuf) -> Option<[u32; 4]> {
     if source.scale != dest.scale || !dest.scale.is_finite() || dest.scale < 1e-9 {
         return None;
     }
-    let shift = |axis: usize| {
+    let shift = |axis: usize, size: u32| {
         let delta = source.offset[axis] - dest.offset[axis];
-        (delta == f64::from(delta as i32)).then_some(i64::from(delta as i32))
+        // Never round a subpixel shift or overflow when adding a shader coordinate.
+        (delta == f64::from(delta as i32) && delta + f64::from(size) <= f64::from(i32::MAX)).then_some(delta as i32 as u32)
     };
-    let (x, y) = (shift(0)?, shift(1)?);
     let (w, h) = (dest.img.width, dest.img.height);
-    if (x, y) == (0, 0) && (w, h) == (source.img.width, source.img.height) {
-        return Some(source.img.clone());
-    }
-    Some(e.crop(&source.img, x, y, w, h))
+    let (x, y) = (shift(0, w)?, shift(1, h)?);
+    let aligned = (x, y) == (0, 0) && (w, h) == (source.img.width, source.img.height);
+    Some([if aligned { 1 } else { 2 }, x, y, 0])
 }
 
 /// The per-pixel effects of `fp2_point` (Cineon, HDR Compander and Highlight Compression, CC
@@ -277,12 +276,13 @@ pub(crate) fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf, saved: Opti
                 return None;
             }
             if let Some(source) = saved {
-                original = Some(fit_original(e, source, &b)?);
+                p.u[1] = original_grid(source, &b)?;
+                original = Some(source.img.clone());
             } else if let Some(source) = ctx.env.host.and_then(|h| h.original()) {
                 let fitted = effectcraft_effects::util::fit_buffer(source, b.img.width, b.img.height, b.offset, b.scale);
                 original = Some(e.g.upload_image(&fitted)?);
+                p.u[1][0] = 1;
             }
-            p.u[1][0] = original.is_some() as u32;
             let m = pr.e("compositeOriginal");
             let mode = if m == 1 { BlendMode::Normal } else { effectcraft_effects::cc_composite_mode(m) };
             p.u[0] = [6, (m == 1) as u32, mode_id(mode), pr.b("rgbOnly") as u32];
