@@ -214,14 +214,17 @@ pub(crate) fn webm_head(duration_ms: f64, video: &[u8], audio: &OpusTrack) -> (V
     (head, size_pos, seg_start)
 }
 
-pub(crate) fn finish_segment(job: &Cx, mut file: crate::out::Out<'_>, size_pos: u64, seg_len: u64) -> Result<u64> {
+pub(crate) fn finish_segment(job: &Cx, file: crate::out::Out<'_>, size_pos: u64, seg_len: u64) -> Result<u64> {
+    job.timed(Stage::Write, || patch_segment(file, size_pos, seg_len))
+}
+
+/// Companion muxes run inside the leader's sample write timer.
+pub(crate) fn patch_segment(mut file: crate::out::Out<'_>, size_pos: u64, seg_len: u64) -> Result<u64> {
     let size = cluster::segment_size(seg_len)?;
-    job.timed(Stage::Write, || -> Result<u64> {
-        file.seek(SeekFrom::Start(size_pos)).map_err(io)?;
-        file.write_all(&size).map_err(io)?;
-        file.seek(SeekFrom::End(0)).map_err(io)?;
-        file.finish()
-    })
+    file.seek(SeekFrom::Start(size_pos)).map_err(io)?;
+    file.write_all(&size).map_err(io)?;
+    file.seek(SeekFrom::End(0)).map_err(io)?;
+    file.finish()
 }
 
 /// Round once to the closest nanosecond. Both the codec delay and the discard

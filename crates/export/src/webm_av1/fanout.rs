@@ -10,10 +10,11 @@ use effectcraft_time::{FrameRate, Tick};
 
 use super::Block;
 use crate::admission::Window;
+use crate::credits::{self, Permit, Stage};
 use crate::encode::{Av1Muxes, Packet, output_codes};
 use crate::out::{Out, Written};
 use crate::webm::cluster::write_clusters;
-use crate::webm::{OpusTrack, finish_segment, frame_ms, video_track, webm_head};
+use crate::webm::{OpusTrack, frame_ms, patch_segment, video_track, webm_head};
 use crate::{Channels, Cx, ExportError, Job, OutputFormat, OutputModule, Progress, RenderLog, Report, Result, io};
 
 // Bound file handles and independent Opus states. Video payload is shared
@@ -62,6 +63,19 @@ pub struct StagedWebm {
 }
 
 impl StagedWebm {
+    /// Use the queue slot's stop flag and ordinary failure diagnostic.
+    pub fn publish_for(self, job: &Job<'_>) -> Result<Report> {
+        if self.report.as_ref().is_none_or(|r| r.path != job.path) || job.sink.is_some() {
+            return Err(io("staged WebM destination does not match the queue slot"));
+        }
+        let start = web_time::Instant::now();
+        let result = self.publish(job.options.stop);
+        if result.is_err() && !matches!(result, Err(ExportError::Cancelled)) {
+            let _ = Cx::new(job).write_log(&result, start.elapsed().as_secs_f64(), None);
+        }
+        result
+    }
+
     /// Commit just this file. A late arrival at the destination wins.
     pub fn publish(mut self, stop: Option<&AtomicBool>) -> Result<Report> {
         if let Err(error) = self.written.publish(stop) {
@@ -117,11 +131,13 @@ impl Writer {
         write_clusters(&mut self.file, &mut self.len, &mut blocks, |b| b.packet())
     }
 
-    fn finish(mut self, job: &Cx) -> Result<StagedWebm> {
-        let bytes = finish_segment(job, self.file, self.size_pos, self.len)?;
+    fn finish(mut self) -> Result<StagedWebm> {
+        let bytes = patch_segment(self.file, self.size_pos, self.len)?;
         let report = self.stage.report.as_mut().ok_or_else(|| io("missing WebM stage"))?;
         report.bytes = bytes;
         report.timing.frames = report.frames;
+        report.timing.encoder = "AV1 shared with MP4, muxed into WebM".into();
+        report.timing.renderer = "shared with MP4".into();
         Ok(self.stage)
     }
 }
@@ -133,8 +149,20 @@ struct Batch<'a> {
     seen: u64,
     bytes: usize,
     group: Vec<Block>,
+    permits: Vec<Permit>,
     active: Vec<Writer>,
     ready: Vec<StagedWebm>,
+    metered: bool,
+}
+
+impl Batch<'_> {
+    fn reserve(&mut self, bytes: usize) -> bool {
+        if self.metered {
+            let Some(permit) = credits::try_acquire(Stage::Mux, bytes) else { return false };
+            self.permits.push(permit);
+        }
+        true
+    }
 }
 
 impl Av1Muxes for Batch<'_> {
@@ -147,6 +175,9 @@ impl Av1Muxes for Batch<'_> {
         let codes = output_codes(&job.project.settings, job.output.channels);
         let video = video_track("V_AV1", Some(av1c), self.rate, w, h, false, codes);
         for &(output, path) in &self.targets {
+            if job.options.stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                break;
+            }
             match Writer::new(job, output, path, &video, self.rate, self.total) {
                 Ok(writer) => self.active.push(writer),
                 Err(e) => {
@@ -171,9 +202,11 @@ impl Av1Muxes for Batch<'_> {
             || packet.data.len() > MAX_GROUP_BYTES - self.bytes
             || !job.sound()
             || job.options.stop.is_some_and(|s| s.load(Ordering::Relaxed))
+            || !self.reserve(packet.data.len())
         {
             self.active.clear();
             self.group.clear();
+            self.permits.clear();
             return;
         }
         let ms = frame_ms(self.rate, self.seen);
@@ -201,9 +234,10 @@ impl Av1Muxes for Batch<'_> {
         }
         self.bytes = 0;
         self.group.clear();
+        self.permits.clear();
         if last {
             for writer in self.active.drain(..) {
-                match writer.finish(job) {
+                match writer.finish() {
                     Ok(stage) => self.ready.push(stage),
                     Err(e) => {
                         log::info!("queue fanout abandoned a WebM trailer: {e}");
@@ -259,7 +293,21 @@ pub async fn export_av1_fanout(
         return crate::export_continuous_async(job, progress).await.map(|report| (report, vec![]));
     }
     let rate = job.settings.rate(comp);
-    let mut batch = Batch { targets, rate, total, seen: 0, bytes: 0, group: vec![], active: vec![], ready: vec![] };
-    let report = crate::export_with_policy(job, progress, crate::kept::RateReuse::Whole, false, Some(&mut batch), |_| {}).await?;
+    let mut batch = Batch {
+        targets,
+        rate,
+        total,
+        seen: 0,
+        bytes: 0,
+        group: vec![],
+        permits: vec![],
+        active: vec![],
+        ready: vec![],
+        metered: credits::enabled(),
+    };
+    let mut report = crate::export_with_policy(job, progress, crate::kept::RateReuse::Whole, false, Some(&mut batch), |_| {}).await?;
+    if !batch.ready.is_empty() {
+        report.timing.encoder.push_str(&format!(", staged {} WebM outputs from {} shared AV1 frames", batch.ready.len(), batch.seen));
+    }
     Ok((report, batch.ready))
 }

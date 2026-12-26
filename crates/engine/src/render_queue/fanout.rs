@@ -4,7 +4,6 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use effectcraft_project::render_queue::{Channels, OutputFormat, OutputModule, RenderLog, WebmVideoCodec};
 use effectcraft_project::{FootageKind, GroupKind, ItemId, ItemKind, LayerSource, Node, Project};
@@ -47,7 +46,6 @@ impl Stages {
         work: &Work,
         job: &ExportJob,
         remaining: &[PlannedOutput],
-        stop: &AtomicBool,
         progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> Option<Result<ExportResult, String>> {
         if !self.enabled {
@@ -58,7 +56,7 @@ impl Stages {
             if !progress(0, total) || !progress(total, total) {
                 return Some(Err(CANCELLED.into()));
             }
-            let result = publish(stop);
+            let result = publish(job);
             if let Ok(output) = &result {
                 log::info!("queue fanout published {} shared AV1 frames", output.frames);
             }
