@@ -563,7 +563,7 @@ impl<'a> Renderer<'a> {
     ///
     /// A quantised buffer placed pixel-exactly (integer translation, Normal, 100%) over a blank
     /// canvas leaves exactly its own (quantised) pixels: nothing to re-quantise.
-    fn footprint(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, opacity: f32, blank: bool, pl: &Placement) -> Region {
+    fn footprint(&self, ctx: &EvalCtx, layer: &Layer, (buf, pl): (&Buf, &Placement), opacity: f32, blank: bool, size: (u32, u32)) -> Region {
         if layer.blend_mode.is_stencil() || pl.matrices.iter().any(|m| !m.is_affine()) {
             return Region::Full;
         }
@@ -578,16 +578,7 @@ impl<'a> Renderer<'a> {
         {
             return Region::Empty;
         }
-        let (w, h) = (buf.img.width as f64, buf.img.height as f64);
-        let mut covered: Option<color::PxRect> = None;
-        for m in &pl.matrices {
-            let c = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(x, y)| m.apply(vec2(x, y)));
-            let (x0, x1) = (c.iter().map(|p| p.x).fold(f64::INFINITY, f64::min), c.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max));
-            let (y0, y1) = (c.iter().map(|p| p.y).fold(f64::INFINITY, f64::min), c.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max));
-            let Some(r) = color::PxRect::covering(x0, y0, x1, y1, 3.0) else { return Region::Full };
-            covered = Some(covered.map_or(r, |o| color::PxRect { x0: o.x0.min(r.x0), y0: o.y0.min(r.y0), x1: o.x1.max(r.x1), y1: o.y1.max(r.y1) }));
-        }
-        covered.map_or(Region::Full, Region::Rect)
+        checked_landing(pl, buf, size).map_or(Region::Full, Region::Rect)
     }
 
     /// How a processed layer buffer lands in the output: one buffer → output matrix, or one per
@@ -766,7 +757,7 @@ impl<'a> Renderer<'a> {
         let pl = self.placement(ctx, layer, buf);
         // Pixels the warp tracks are quantised as it blends them (nothing left to do); the
         // footprint is still needed when it doesn't, or when no pixel needs quantising.
-        let footprint = self.footprint(ctx, layer, buf, opacity, blank, &pl);
+        let footprint = self.footprint(ctx, layer, (buf, &pl), opacity, blank, (canvas.width, canvas.height));
         let quantize = if footprint == Region::Empty { None } else { self.pipe.levels };
         let matte = self.track_matte(ctx, layer);
         if matte.is_some() || layer.preserve_transparency {
@@ -777,7 +768,7 @@ impl<'a> Renderer<'a> {
             // (a stencil's transparent pixels act on the canvas too)
             if finite
                 && !layer.blend_mode.is_stencil()
-                && let Some(crop) = self.isolated_crop(size, &pl, buf, 1.0)
+                && let Some(crop) = self.isolated_crop(size, &pl, buf, 1.0, None)
             {
                 self.blend_matted_crop(ctx, layer, matte, crop, canvas, opacity);
                 return footprint;
@@ -987,30 +978,44 @@ impl<'a> Renderer<'a> {
     }
 
     /// What [`Self::place_changed`] draws on transparent black in Normal mode, and its origin.
-    fn isolated_crop(&self, size: (u32, u32), pl: &Placement, buf: &Buf, opacity: f32) -> Option<(Image, u32, u32)> {
+    fn isolated_crop(
+        &self,
+        size: (u32, u32),
+        pl: &Placement,
+        buf: &Buf,
+        opacity: f32,
+        window: Option<color::PxRect>,
+    ) -> Option<(Image, u32, u32)> {
         if pl.matrices.len() != 1 {
-            // A shutter's weighted sum is blended after it, once.
-            let sum = WarpOpts { sampling: pl.sampling, ..Default::default() };
+            // The same consumer reads each shutter sample. Keep the full
+            // sample count as the denominator, even for clipped-away poses.
+            let sum = WarpOpts { sampling: pl.sampling, clip: window.map(|r| r.to_rect()), ..Default::default() };
             let (acc, x, y) = WarpSource::new(&buf.img).isolated(size, &pl.matrices, &sum)?;
             let mut img = Image::new(acc.width, acc.height);
             img.blend_from(&acc, BlendMode::Normal, opacity, 0);
             return Some((img, x, y));
         }
-        let opts = WarpOpts { sampling: pl.sampling, opacity, clip: self.clip.map(|c| c.to_rect()), ..Default::default() };
+        let clip = match (window, self.clip) {
+            (Some(a), Some(b)) => Some(a.intersect(b)),
+            (a, b) => a.or(b),
+        };
+        let opts = WarpOpts { sampling: pl.sampling, opacity, clip: clip.map(|c| c.to_rect()), ..Default::default() };
         WarpSource::new(&buf.img).isolated(size, &pl.matrices, &opts)
     }
 
     /// [`Self::apply_track_matte`] on a layer drawn alone at an origin of a canvas of `size`.
-    /// Keep the two landings independent. The matte may extend beyond the layer,
-    /// and an inverted matte still acts where its own picture is transparent.
+    /// Clip only the matte's destination. The layer stays intact so an
+    /// inverted matte still acts wherever its own picture is transparent.
     fn matte_crop(&self, ctx: &EvalCtx, (m, kind): (&Layer, MatteKind), crop: (Image, u32, u32), size: (u32, u32)) -> (Image, u32, u32) {
         let (mut iso, mut x, mut y) = crop;
+        let area = color::PxRect { x0: x, y0: y, x1: x.saturating_add(iso.width), y1: y.saturating_add(iso.height) };
         let (matte, mx, my, drawn) = if m.is_active_at(ctx.time)
             && let Some(buf) = self.layer_buf(ctx, m)
         {
             let mo = ctx.opacity(m) as f32;
             let pl = self.placement(ctx, m, &buf);
-            if let Some((img, left, top)) = self.isolated_crop(size, &pl, &buf, mo) {
+            let window = matte_window(size, area, &pl, &buf, mo);
+            if let Some((img, left, top)) = self.isolated_crop(size, &pl, &buf, mo, window) {
                 (img, left, top, None)
             } else {
                 let mut img = Image::new(size.0, size.1);
@@ -1020,7 +1025,7 @@ impl<'a> Renderer<'a> {
         } else {
             (Image::new(0, 0), 0, 0, None)
         };
-        let bounds = [x.saturating_sub(mx), y.saturating_sub(my), (x + iso.width).saturating_sub(mx), (y + iso.height).saturating_sub(my)];
+        let bounds = [x.saturating_sub(mx), y.saturating_sub(my), area.x1.saturating_sub(mx), area.y1.saturating_sub(my)];
         if !matte_bounds_safe(&matte, drawn, bounds) {
             // A nonfinite matte can change even transparent pixels outside the
             // crop. Restore them without evaluating the layer or matte twice.
@@ -1120,7 +1125,7 @@ impl<'a> Renderer<'a> {
         if layer.blend_mode.is_stencil() {
             return Some(whole());
         }
-        let Some(crop) = self.isolated_crop(size, &placement, &foot, 1.0) else { return Some(whole().trimmed()) };
+        let Some(crop) = self.isolated_crop(size, &placement, &foot, 1.0, None) else { return Some(whole().trimmed()) };
         let matte = layer.track_matte.and_then(|tm| ctx.comp.layer(tm.layer).filter(|m| m.id != layer.id).map(|m| (m, tm.kind)));
         let (image, x, y) = match matte {
             Some(matte) => self.matte_crop(ctx, matte, crop, size),
@@ -1684,6 +1689,28 @@ fn apply_matte_pixel(p: &mut [f32; 4], q: [f32; 4], kind: MatteKind) {
     }
 }
 
+/// A matte is pointwise *after* the warp. Use the consumer's pixel edges
+/// directly, leaving all filter taps, mip levels and row origins unchanged.
+/// A small or heavily minified matte is cheaper to place independently than
+/// to inspect the source for nonfinite values.
+pub(super) fn matte_window(size: (u32, u32), area: color::PxRect, pl: &Placement, buf: &Buf, opacity: f32) -> Option<color::PxRect> {
+    let pixels = |r: color::PxRect| u64::from(r.x1 - r.x0) * u64::from(r.y1 - r.y0);
+    if !area.within(size.0, size.1) || !(0.0..=1.0).contains(&opacity) || pl.matrices.iter().any(|m| !m.is_affine()) {
+        return None;
+    }
+    let landing = pixels(checked_landing(pl, buf, size)?);
+    if landing == 0 || pixels(area) > landing / 4 || (buf.img.data.len() as u64).div_ceil(2) > landing {
+        return None;
+    }
+    // Finite alone is insufficient: e.g. a difference between opposite
+    // f32 extremes overflows in bilerp. Leave ample headroom for box sums,
+    // 16 cubic taps, weighted shutter accumulation and conversion to luma.
+    let bounded = |p: &effectcraft_raster::Px| p.iter().all(|v| v.abs() <= 65536.0);
+    let data = &buf.img.data;
+    let safe = if data.len() < 16384 { data.iter().all(bounded) } else { data.par_chunks(4096).all(|chunk| chunk.iter().all(bounded)) };
+    safe.then_some(area)
+}
+
 /// A NaN matte factor turns even transparent black into NaNs. Check the matte's
 /// written region only if it extends beyond the isolated layer.
 fn matte_bounds_safe(matte: &Image, drawn: Option<[u32; 4]>, [x0, y0, x1, y1]: [u32; 4]) -> bool {
@@ -1762,21 +1789,33 @@ pub(crate) fn styled_rect(layer: &Layer, st: &StyledLayer, pl: &StyledPlacement,
 
 /// Canvas pixels (of `w` × `h`) that `buf` may cover at any of `at`'s sub-samples.
 pub(crate) fn land_rect(at: &Placement, buf: &Buf, w: u32, h: u32) -> color::PxRect {
-    let empty = color::PxRect { x0: 0, y0: 0, x1: 0, y1: 0 };
-    let (bw, bh) = (buf.img.width as f64, buf.img.height as f64);
-    let mut r = empty;
+    checked_landing(at, buf, (w, h)).unwrap_or(color::PxRect { x0: 0, y0: 0, x1: w, y1: h })
+}
+
+/// Half-open raster edges, including the last partial pixel at odd dimensions.
+/// Clip *each* sample before union so a jump between opposite offscreen
+/// edges does not add the entire span to the quantization or damage pass.
+fn checked_landing(at: &Placement, buf: &Buf, (w, h): (u32, u32)) -> Option<color::PxRect> {
+    let (bw, bh) = (f64::from(buf.img.width), f64::from(buf.img.height));
+    let mut r = color::PxRect { x0: 0, y0: 0, x1: 0, y1: 0 };
     for m in &at.matrices {
-        let c = [(0.0, 0.0), (bw, 0.0), (0.0, bh), (bw, bh)].map(|(x, y)| m.apply(vec2(x, y)));
-        let (x0, x1) = (c.iter().map(|p| p.x).fold(f64::INFINITY, f64::min), c.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max));
-        let (y0, y1) = (c.iter().map(|p| p.y).fold(f64::INFINITY, f64::min), c.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max));
-        // A corner at or behind the camera plane lands nowhere finite; the buffer may then
-        // cover any of the canvas, so do not narrow the work to a rectangle.
-        let Some(q) = color::PxRect::covering(x0, y0, x1, y1, 3.0) else {
-            return color::PxRect { x0: 0, y0: 0, x1: w, y1: h };
-        };
-        r = join_rect(r, q);
+        let mut bounds = effectcraft_geom::Rect::EMPTY;
+        let [a, b, c] = m.0[2];
+        for (x, y) in [(0.0, 0.0), (bw, 0.0), (0.0, bh), (bw, bh)] {
+            // The homogeneous divisor is linear. Four positive values rule
+            // out a horizon inside. Reject NaN before min/max can hide it.
+            let divisor = a * x + b * y + c;
+            let p = m.apply(vec2(x, y));
+            if !divisor.is_finite() || divisor <= 0.0 || !p.x.is_finite() || !p.y.is_finite() {
+                return None;
+            }
+            bounds.include(p);
+        }
+        // Retain the original raster margin and round out before clipping.
+        let sample = color::PxRect::covering(bounds.x0, bounds.y0, bounds.x1, bounds.y1, 3.0)?;
+        r = join_rect(r, sample.clamp_to(w, h));
     }
-    color::PxRect { x0: r.x0.min(w), y0: r.y0.min(h), x1: r.x1.min(w), y1: r.y1.min(h) }
+    Some(r)
 }
 
 /// The bounding rectangle of two rectangles (an empty one adds nothing).
@@ -1833,7 +1872,7 @@ fn average_samples(backdrop: &Image, samples: usize, rect: color::PxRect, draw: 
 /// A move by whole pixels and nothing else.
 fn whole_pixel_shift(m: &Mat3) -> bool {
     let k = &m.0;
-    let whole = |v: f64| v == v.round();
+    let whole = |v: f64| v.is_finite() && v == v.round();
     k[0][0] == 1.0 && k[1][1] == 1.0 && k[0][1] == 0.0 && k[1][0] == 0.0 && whole(k[0][2]) && whole(k[1][2])
 }
 
