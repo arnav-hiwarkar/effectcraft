@@ -7,7 +7,7 @@ use std::io::{self, BufRead};
 use std::path::Path;
 use std::process::ExitCode;
 
-use input::{Movie, Session};
+use input::{Backend, Movie, Session};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -80,6 +80,7 @@ struct Prediction {
 }
 
 struct Screen<'a> {
+    backend: Backend,
     models: &'a Path,
     target: Option<f64>,
     // A sample row and its full validation must be adjacent and name the same case.
@@ -107,7 +108,7 @@ impl Screen<'_> {
             ("full", Some(_), Some(prior)) if key == prior.key && clip.frames > prior.frames && trials.len() == 3 => {}
             _ => return Err("expected a retro pair or a sample ladder followed by its matching full pair".into()),
         }
-        let session = Session::new(self.models, &clip)?;
+        let session = Session::new(self.models, &clip, self.backend)?;
         let cpu = session.score(&clip, Path::new(cpu_path))?;
         let baseline = report("cpu", &cpu);
         let mut recipes = BTreeSet::new();
@@ -168,8 +169,13 @@ impl Screen<'_> {
 }
 
 fn run(args: &[String]) -> Result<bool> {
+    let (backend, args) = match args {
+        [flag, rest @ ..] if flag == "--filter" => (Backend::Filter, rest),
+        [flag, rest @ ..] if flag == "--parity" => (Backend::Parity, rest),
+        _ => (Backend::Staged, args),
+    };
     let [models, head, manifest, mode] = args else {
-        return Err("usage: software-bd --vt-v1 MODEL_DIR HEAD MANIFEST_SHA256 retro|93|95 < pairs.tsv".into());
+        return Err("usage: software-bd --vt-v1 [--filter|--parity] MODEL_DIR HEAD MANIFEST_SHA256 retro|93|95 < pairs.tsv".into());
     };
     if !super::digest(head, 40) || !super::digest(manifest, 64) {
         return Err("expected full application SHA and evidence manifest SHA-256".into());
@@ -180,8 +186,8 @@ fn run(args: &[String]) -> Result<bool> {
         "95" => Some(95.0),
         _ => return Err("expected retro, 93 or 95".into()),
     };
-    println!("VT vs CPU head={head} manifest={manifest} mode={mode}");
-    let mut screen = Screen { models: Path::new(models), target, selected: None };
+    println!("VT vs CPU head={head} manifest={manifest} mode={mode} backend={backend:?}");
+    let mut screen = Screen { backend, models: Path::new(models), target, selected: None };
     let mut complete = true;
     let mut count = 0;
     for line in io::stdin().lock().lines() {

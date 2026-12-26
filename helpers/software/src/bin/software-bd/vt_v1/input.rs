@@ -1,8 +1,9 @@
-//! Re-score completed files outside the export timer. One decoded movie on disk at a time.
+//! Re-score completed files outside the export timer, with or without a raw movie on disk.
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 use super::{Clip, Result};
 use crate::measure::{Source, read_vmaf};
@@ -64,11 +65,30 @@ fn payload(clip: &Clip<'_>, text: &str) -> Result<u64> {
     Ok(bytes)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Backend {
+    Staged,
+    Filter,
+    Parity,
+}
+
+fn require_parity(staged: &[f64], filtered: &[f64]) -> Result<()> {
+    if staged.len() != filtered.len() || staged.is_empty() {
+        return Err("different or empty VMAF timelines".into());
+    }
+    for (i, (a, b)) in staged.iter().zip(filtered).enumerate() {
+        if a != b {
+            return Err(format!("VMAF v1 mismatch at frame {i}: staged={a} filter={b}").into());
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct Session {
+    backend: Backend,
     dir: PathBuf,
     reference: PathBuf,
     bytes: u64,
-    model: String,
 }
 
 impl Drop for Session {
@@ -80,7 +100,7 @@ impl Drop for Session {
 }
 
 impl Session {
-    pub(super) fn new(models: &Path, clip: &Clip<'_>) -> Result<Self> {
+    pub(super) fn new(models: &Path, clip: &Clip<'_>, backend: Backend) -> Result<Self> {
         let (w, h) = clip.geometry();
         let source = Source::new(&w.to_string(), &h.to_string(), &clip.frames.to_string(), clip.reference)?;
         let (_, bytes) = source.sizes()?;
@@ -90,14 +110,20 @@ impl Session {
         }
         let filename = if source.is_uhd() { "vmaf_v1.0.16_1d5h_2160.json" } else { "vmaf_v1.0.16_3d0h.json" };
         let path = models.join(filename).canonicalize()?;
-        let model = path.to_str().filter(|s| !s.contains(':')).ok_or("model path must be UTF-8 without colons")?.to_owned();
+        if !path.is_file() {
+            return Err("expected a regular VMAF model file".into());
+        }
         let dir = std::env::temp_dir().join(format!("software-vt-v1-{}", std::process::id()));
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(&dir)?;
         println!("model={filename} geometry={w}x{h} frames={} fps={}", clip.frames, clip.fps);
-        Ok(Self { dir, reference, bytes, model })
+        let session = Self { backend, dir, reference, bytes };
+        // Both scorers see one snapshot. A fixed relative name keeps the
+        // operator's path out of the filter graph and CLI model syntax.
+        fs::copy(path, session.dir.join("v1.json"))?;
+        Ok(session)
     }
 
     pub(super) fn score(&self, clip: &Clip<'_>, path: &Path) -> Result<Movie> {
@@ -109,6 +135,7 @@ impl Session {
             "stream=codec_name,time_base,avg_frame_rate:",
             "frame=pts,duration,pkt_duration,pkt_size,width,height,pix_fmt,color_range,color_space,color_transfer,color_primaries"
         );
+        let start = Instant::now();
         let probe = Command::new("ffprobe")
             .args(["-v", "error", "-select_streams", "v", "-show_entries", entries, "-of", "compact=p=1:nk=0"])
             .arg(&path)
@@ -117,11 +144,37 @@ impl Session {
             return Err(format!("ffprobe failed on {}: {}", path.display(), String::from_utf8_lossy(&probe.stderr)).into());
         }
         let payload = payload(clip, std::str::from_utf8(&probe.stdout)?)?;
-        let raw = self.dir.join("decoded.yuv");
+        let probe_us = start.elapsed().as_micros();
+        let scores = match self.backend {
+            Backend::Staged => self.staged(clip, &path)?,
+            Backend::Filter => self.filtered(clip, &path)?,
+            Backend::Parity => {
+                let staged = self.staged(clip, &path)?;
+                let filtered = self.filtered(clip, &path)?;
+                require_parity(&staged, &filtered)?;
+                println!("VMAF parity confirmed for {} frame scores at CSV precision", staged.len());
+                filtered
+            }
+        };
+        println!("scoring probe_us={probe_us} total_us={}", start.elapsed().as_micros());
+        Ok(Movie { payload, scores })
+    }
+
+    fn read_scores(&self, frames: u32) -> Result<Vec<f64>> {
         let csv = self.dir.join("scores.csv");
+        let mut scores = Vec::new();
+        read_vmaf(BufReader::new(File::open(&csv)?), frames, "vt_v1", |s| scores.push(s))?;
+        // No subsequent run, including the parity path, can consume this output.
+        fs::remove_file(csv)?;
+        Ok(scores)
+    }
+
+    fn staged(&self, clip: &Clip<'_>, path: &Path) -> Result<Vec<f64>> {
+        let start = Instant::now();
+        let raw = self.dir.join("decoded.yuv");
         let decoded = Command::new("ffmpeg")
             .args(["-nostdin", "-v", "error", "-xerror", "-noautorotate", "-i"])
-            .arg(&path)
+            .arg(path)
             .args(["-map", "0:v:0", "-fps_mode", "passthrough", "-pix_fmt", "+yuv420p", "-f", "rawvideo"])
             .arg(&raw)
             .status()?;
@@ -130,22 +183,47 @@ impl Session {
         }
         let (w, h) = clip.geometry();
         let scored = Command::new("vmaf")
+            .current_dir(&self.dir)
             .arg("--reference")
             .arg(&self.reference)
-            .arg("--distorted")
-            .arg(&raw)
+            .args(["--distorted", "decoded.yuv"])
             .args(["--width", &w.to_string(), "--height", &h.to_string(), "--pixel_format", "420", "--bitdepth", "8"])
-            .args(["--model", &format!("path={}:name=vt_v1", self.model), "--csv", "--output"])
-            .arg(&csv)
+            .args(["--model", "path=v1.json:name=vt_v1", "--csv", "--output", "scores.csv"])
             .status()?;
         if !scored.success() {
             return Err("vmaf failed with the selected v1 model".into());
         }
-        let mut scores = Vec::new();
-        read_vmaf(BufReader::new(File::open(&csv)?), clip.frames, "vt_v1", |s| scores.push(s))?;
-        fs::remove_file(csv)?;
+        let scores = self.read_scores(clip.frames)?;
         fs::remove_file(raw)?;
-        Ok(Movie { payload, scores })
+        println!("staged decode_score_us={} raw_file_bytes={}", start.elapsed().as_micros(), self.bytes);
+        Ok(scores)
+    }
+
+    fn filtered(&self, clip: &Clip<'_>, path: &Path) -> Result<Vec<f64>> {
+        let start = Instant::now();
+        let (w, h) = clip.geometry();
+        // Both clocks already start at zero and were checked at exact rational
+        // cadence. Use one time base for framesync without retiming pictures.
+        // The doubled backslash passes a literal colon to the model parser.
+        const GRAPH: &str = concat!(
+            "[0:v:0]settb=AVTB[dist];[1:v:0]settb=AVTB[ref];",
+            r"[dist][ref]libvmaf=model=path=v1.json\\:name=vt_v1:",
+            "log_fmt=csv:log_path=scores.csv:shortest=1:repeatlast=0[v]"
+        );
+        let status = Command::new("ffmpeg")
+            .current_dir(&self.dir)
+            .args(["-nostdin", "-v", "error", "-xerror", "-noauto_conversion_filters", "-noautorotate", "-i"])
+            .arg(path)
+            .args(["-f", "rawvideo", "-pixel_format", "yuv420p", "-video_size", &format!("{w}x{h}"), "-framerate", clip.fps, "-i"])
+            .arg(&self.reference)
+            .args(["-filter_complex", GRAPH, "-map", "[v]", "-fps_mode", "passthrough", "-pix_fmt", "+yuv420p", "-f", "null", "-"])
+            .status()?;
+        if !status.success() {
+            return Err("direct VMAF v1 scoring failed, check FFmpeg libvmaf support and model compatibility".into());
+        }
+        let scores = self.read_scores(clip.frames)?;
+        println!("filter decode_score_us={} raw_file_bytes=0", start.elapsed().as_micros());
+        Ok(scores)
     }
 }
 
@@ -173,6 +251,21 @@ mod tests {
         ] {
             assert!(payload(&clip, &bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn parity_rejects_a_shifted_pulse_even_when_the_pooled_scores_match() {
+        let mut staged = [99.0; 40];
+        staged[10] = 63.0;
+        let mut shifted = staged;
+        shifted.swap(10, 11);
+        require_parity(&staged, &staged).unwrap();
+        assert!(require_parity(&staged, &shifted).is_err());
+        assert!(require_parity(&staged, &staged[..39]).is_err());
+        assert!(require_parity(&[], &[]).is_err());
+        shifted = staged;
+        shifted[39] -= 0.000001;
+        assert!(require_parity(&staged, &shifted).is_err());
     }
 
     #[test]
