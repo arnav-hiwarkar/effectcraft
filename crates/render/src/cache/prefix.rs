@@ -230,8 +230,9 @@ impl Renderer<'_> {
     /// multi-frame batch pays for preparation. A skipped job draws nothing here.
     pub fn prepare_effects(&self, comp: ItemId, times: &[Tick]) {
         let Some(plan) = self.effect_plan else { return };
-        let [a, b, ..] = times else { return };
-        if a == b || plan.started.load(Ordering::Relaxed) || !self.prefix_available() || plan.started.swap(true, Ordering::Relaxed) {
+        let [a, rest @ ..] = times else { return };
+        let Some(b) = rest.iter().take(7).find(|&t| t != a) else { return };
+        if plan.started.load(Ordering::Relaxed) || !self.prefix_available() || plan.started.swap(true, Ordering::Relaxed) {
             return;
         }
         let started = web_time::Instant::now();
@@ -302,14 +303,14 @@ impl Renderer<'_> {
                 break;
             }
             attempts += 1;
-            if let Some(prefix) = self.prepare_prefix(&ctx, &next, layer, first, &snapshot, &mut room) {
+            if let Some(prefix) = self.prepare_prefix(&ctx, times, layer, first, &snapshot, &mut room) {
                 prepared.push(prefix);
             }
         }
         let _ = plan.prepared.set(prepared);
     }
 
-    fn prepare_prefix(&self, ctx: &EvalCtx, next: &EvalCtx, layer: &Layer, first: usize, snapshot: &Arc<Comp>, room: &mut usize) -> Option<Prefix> {
+    fn prepare_prefix(&self, ctx: &EvalCtx, times: &[Tick], layer: &Layer, first: usize, snapshot: &Arc<Comp>, room: &mut usize) -> Option<Prefix> {
         let job = self.job?;
         let cache = self.cache?;
         let owner = snapshot.layers.as_arcs().iter().find(|l| std::ptr::eq(Arc::as_ptr(l), layer))?;
@@ -329,10 +330,18 @@ impl Renderer<'_> {
         // predicts demand. The static proof above holds even between these times.
         let blur = self.mb_on(ctx, layer);
         let final_key = |at: &EvalCtx| self.content_key(at, layer, layer_key(at, layer, scale, draft, blur));
-        let (a, b) = (final_key(ctx)?, final_key(next)?);
-        if a == b || cache.holds(a) || cache.holds(b) {
-            return None;
-        }
+        // A held radius or a buffer from the previous batch can occupy
+        // the first two slots. Require two distinct *missing* layer keys,
+        // examining only a bounded prefix of actual output demands.
+        let mut missing = times.iter().take(8).filter_map(|&time| {
+            let at = ctx.at(time);
+            if !layer.is_active_at(time) || at.opacity(layer) <= 0.0 {
+                return None;
+            }
+            final_key(&at).filter(|&key| !cache.holds(key))
+        });
+        let a = missing.next()?;
+        missing.find(|&key| key != a)?;
         let input = self.content_key(ctx, layer, input_key(ctx, layer, scale, draft, blur, first))?;
         // The normal input key omits the tail, but the tail determines whether the
         // source is covered. Include its policy in our separate job namespace.

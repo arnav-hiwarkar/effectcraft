@@ -25,9 +25,11 @@ prepare the source, masks and static effects through the last operation before
 the first animated or clock-driven effect. This is separate from adjustment
 coverage, shared precomps and whole-picture holds.
 
-The first eligible parallel batch supplies two requested times, including
-field times. They predict whether both demands will miss the finished-layer
-cache. Only structural inspection establishes invariance. A keyframed blur
+The first eligible parallel batch supplies up to eight requested times,
+including field times. Two distinct missing finished-layer keys justify
+preparation. Progressive movie batches plan before damage can cache these
+layers. If Auto selects the CPU, the unmeasured remainder of that batch is
+eligible after the choice. Only structural inspection establishes invariance. A keyframed blur
 with identical values at the first two times could move at the third.
 
 The renderer uses its ordinary layer-input draw in effect space. The complete

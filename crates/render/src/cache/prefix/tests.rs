@@ -131,6 +131,32 @@ fn prepared_blur_keeps_only_the_mask_window_and_the_static_filter_margin() {
 }
 
 #[test]
+fn warm_and_held_demands_do_not_hide_two_later_blur_misses() {
+    let (mut p, id) = sparse_blur();
+    let comp = p.comp_mut(id).unwrap();
+    let t = comp.frame_duration();
+    let end = t + t + t;
+    comp.layers[0].props.prop_mut("effects/#2/radius").unwrap().keys = vec![
+        Keyframe::new(Tick::ZERO, Value::Scalar(0.5)),
+        Keyframe::new(t, Value::Scalar(0.5)),
+        Keyframe::new(end, Value::Scalar(6.25)),
+    ];
+    let plan = EffectPlan::masked_blurs(comp).unwrap();
+    let cache = LayerCache::default();
+    let r = renderer(&p, &cache, &plan);
+    let ctx = r.eval_ctx(id, Tick::ZERO).unwrap();
+    let layer = &ctx.comp.layers[0];
+    let warm = r.content_buf(&ctx, layer).unwrap();
+    r.prepare_effects(id, &[Tick::ZERO, t, t + t, end]);
+    assert!(r.planned_input(&ctx, layer).is_some());
+    let reference = Renderer::new(&p, &NoFootage, r.opts);
+    assert_eq!(warm.img, reference.content_buf(&ctx.at(t), layer).unwrap().img);
+    for at in [t + t, end] {
+        assert_eq!(r.comp_frame_cpu(id, at), reference.comp_frame_cpu(id, at));
+    }
+}
+
+#[test]
 fn a_moving_solid_can_share_the_static_mask_before_its_first_animated_blur() {
     let (mut p, id) = sparse_blur();
     let comp = p.comp_mut(id).unwrap();

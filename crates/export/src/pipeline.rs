@@ -1383,6 +1383,30 @@ impl<'a> Cx<'a> {
         Some(files)
     }
 
+    /// Look ahead only at real output times. Field samples use the
+    /// interleaved list in draw_nested instead.
+    fn prepare_progressive(&self, renderer: &Renderer<'_>, demands: impl Iterator<Item = Tick>) {
+        let mut times = [Tick::ZERO; 8];
+        let mut n = 0;
+        for time in demands.take(times.len()) {
+            times[n] = time;
+            n += 1;
+        }
+        renderer.prepare_effects(self.job.comp, &times[..n]);
+    }
+
+    fn prepare_cpu_batch(&self, comp: &Comp, ks: &[u64]) {
+        if self.effect_plan.is_none() || ks.len() < 2 || self.job.settings.field_render != FieldRender::Off {
+            return;
+        }
+        let renderer = self.renderer_on(crate::JobRenderer::Cpu);
+        let demands = ks.iter().take(8).filter_map(|&k| match self.job.settings.sample(comp, k) {
+            FrameSample::Progressive(t) => Some(t),
+            FrameSample::Fields { .. } => None,
+        });
+        self.prepare_progressive(&renderer, demands);
+    }
+
     /// Draw once the nested comps that several of the frames `ks`, about to render side by side,
     /// show alike.
     fn draw_nested(&self, comp: &Comp, ks: &[u64]) {
@@ -1606,10 +1630,10 @@ impl<'a> Cx<'a> {
         // workers start. Prepare their common input before that first read.
         // A shared spatial adjustment can also make damage local.
         if let Some(r) = renderer.filter(|r| r.effect_plan.is_some())
-            && let [(_, first), (_, second), ..] = runs.as_slice()
-            && let (Some(a), Some(b)) = (first.first().copied().and_then(time), second.first().copied().and_then(time))
+            && runs.len() > 1
         {
-            r.prepare_effects(self.job.comp, &[a, b]);
+            let demands = runs.iter().take(8).filter_map(|(_, run)| run.first().copied().and_then(time));
+            self.prepare_progressive(r, demands);
         }
         let damage = |i: usize| -> Damage {
             let (Some((key, run)), Some(r)) = (runs.get(i), renderer) else { return Damage::Whole };
@@ -1769,6 +1793,13 @@ impl<'a> Cx<'a> {
             return draw(ks, on, &whole);
         }
         let rest: Vec<u64> = ks.iter().copied().filter(|k| !probed.iter().any(|(p, _)| p == k)).collect();
+        // draw_nested ran before Auto knew the compositor. Never prepare
+        // during timing or for the frames the winning probe already kept.
+        if on == crate::JobRenderer::Cpu
+            && let Some(comp) = self.comp()
+        {
+            self.prepare_cpu_batch(comp, &rest);
+        }
         let mut done: Vec<(u64, T)> = probed.into_par_iter().map(|(k, i)| (k, encode(k, i))).collect();
         done.extend(rest.iter().copied().zip(draw(rest.clone(), on, &whole)));
         // Back in `ks` order.
@@ -2686,6 +2717,7 @@ impl<'a> Cx<'a> {
     fn native_references(&self, comp: &Comp, ks: Vec<u64>, to: Yuv420) -> Option<Vec<Pixels>> {
         let (w, h) = (comp.width, comp.height);
         let renderer = self.part_renderer(comp, w, h)?;
+        self.prepare_cpu_batch(comp, &ks);
         let draw = |k, _| {
             let FrameSample::Progressive(t) = self.job.settings.sample(comp, k) else { return None };
             let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
