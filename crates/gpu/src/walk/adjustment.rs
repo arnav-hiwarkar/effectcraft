@@ -30,21 +30,23 @@ fn reach(ctx: &EvalCtx, layer: &Layer, scale: f64) -> Option<[u32; 2]> {
     }
     fx.groups().filter(|g| g.enabled).try_fold([0u32; 2], |[x, y], group| {
         let GroupKind::Effect { effect } = &group.kind else { return None };
-        if effectcraft_render::cache::pointwise_effect(effect) {
+        if effectcraft_render::cache::pointwise_effect(effect) || effectcraft_effects::audio_fx::is_audio_effect(effect) {
             return Some([x, y]);
+        }
+        // Both dst_findedges and its CPU fallback use a clamped 3x3 Sobel kernel.
+        if effect == "ec.stylize.findedges" {
+            return Some([x.checked_add(1)?, y.checked_add(1)?]);
         }
         if effect != "ec.blur.gaussian" {
             return None;
         }
         let params = effectcraft_effects::flatten_params(group, &mut |p| ctx.value(layer, p));
-        let amount = params.f("blurriness");
-        let sigma = amount.max(0.0) * 0.5 * scale;
-        let (kx, ky) = crate::effects::dims_xy(params.e("dimensions"));
-        let (sx, sy) = (sigma * kx, sigma * ky);
-        if !amount.is_finite() || !sigma.is_finite() || !effectcraft_raster::gaussian_is_exact(sx, sy) {
+        let sigma = params.f("blurriness").max(0.0) * 0.5 * scale;
+        if !effectcraft_raster::gaussian_is_exact(sigma, sigma) {
             return None;
         }
-        Some([x.checked_add((3.0 * sx).ceil() as u32)?, y.checked_add((3.0 * sy).ceil() as u32)?])
+        let [dx, dy] = effectcraft_effects::blur_reach_xy(effect, &params, scale)?;
+        Some([x.checked_add(dx)?, y.checked_add(dy)?])
     })
 }
 
@@ -198,6 +200,8 @@ mod tests {
         scene.effect(&mut layer, "ec.blur.gaussian", &horizontal);
         scene.effect(&mut layer, "ec.blur.gaussian", &[("blurriness", n(4.0)), ("dimensions", Value::Enum(2))]);
         assert_eq!(support(&scene, &layer, 1.0), Some([x * 2, x]));
+        scene.effect(&mut layer, "ec.stylize.findedges", &[]);
+        assert_eq!(support(&scene, &layer, 1.0), Some([x * 2 + 1, x + 1]));
         assert_eq!(support(&scene, &layer, 1.5), None);
         layer.blend_mode = BlendMode::StencilAlpha;
         assert_eq!(support(&scene, &layer, 1.0), None);
@@ -233,6 +237,9 @@ mod tests {
             set(&mut layer, "transform/opacity", n(73.0));
             scene.effect(&mut layer, "ec.blur.gaussian", &[("blurriness", n(3.5))]);
             scene.effect(&mut layer, "ec.color.tint", &[("amount", n(73.0))]);
+            if mode == BlendMode::Screen {
+                scene.effect(&mut layer, "ec.stylize.findedges", &[]);
+            }
             scene.effect(&mut layer, "ec.blur.gaussian", &[("blurriness", n(5.0))]);
             let id = scene.push(layer);
             let mut img = Image::new(97, 61);
