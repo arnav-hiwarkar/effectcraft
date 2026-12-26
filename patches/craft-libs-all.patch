@@ -5501,10 +5501,158 @@ index 0000000000..156f3d8988
 +    }
 +}
 diff --git a/crates/video/src/prores/encode.rs b/crates/video/src/prores/encode.rs
-index f21d37ed50..3ff78a2b23 100644
+index f21d37ed50..e99b742bdc 100644
 --- a/crates/video/src/prores/encode.rs
 +++ b/crates/video/src/prores/encode.rs
-@@ -386,27 +386,81 @@ impl Probes<'_> {
+@@ -218,32 +218,37 @@ fn load_block(plane: &[u16], stride: usize, height: usize, x0: usize, y0: usize,
+ /// Rounding offsets for quantisation: nearest for DC, a slight dead zone for AC.
+ const AC_ROUND: f32 = 0.45;
+
+-fn quantise(coeffs: &[[f32; 64]], qmat_inv: &[f32; 64], out: &mut Vec<[i32; 64]>) {
+-    out.clear();
+-    for c in coeffs {
+-        let mut l = [0i32; 64];
+-        let dc = c[0] * qmat_inv[0];
+-        l[0] = dc.round() as i32;
+-        for i in 1..64 {
+-            let v = c[i] * qmat_inv[i];
+-            let a = (v.abs() + AC_ROUND) as i32;
+-            l[i] = if v < 0.0 { -a } else { a };
+-        }
+-        out.push(l);
++/// A slice contains at most eight macroblocks, four blocks per plane
++/// each. One mask per frequency marks which blocks can ever code it.
++/// A coefficient that vanishes at the finest step vanishes at every
++/// coarser step, irrespective of the order of rate-control probes.
++struct Component {
++    blocks: Vec<[f32; 64]>,
++    active: [u32; 64],
++}
++
++impl Component {
++    fn new(blocks: Vec<[f32; 64]>) -> Self {
++        let inv = 1.0 / (4.0 * qscale(Q_MIN) as f32);
++        let mut active = [0; 64];
++        for (i, block) in blocks.iter().enumerate() {
++            for (mask, value) in active.iter_mut().zip(block) {
++                *mask |= u32::from((value * inv).abs() + AC_ROUND >= 1.0) << i;
++            }
++        }
++        Self { blocks, active }
+     }
+ }
+
+-fn encode_component<S: Sink>(s: &mut S, levels: &[[i32; 64]], scan: &[u8; 64]) {
+-    let n = levels.len();
+-    // DC
+-    let first = levels[0][0];
++fn encode_dc(s: &mut impl Sink, blocks: &[[f32; 64]], inv: f32) {
++    let first = (blocks[0][0] * inv).round() as i32;
+     let zz = if first >= 0 { (first as u32) << 1 } else { ((-(first as i64)) as u32) * 2 - 1 };
+     s.put_cw(FIRST_DC_CB, zz);
+     let mut prev = first;
+     let mut ctx = DC_CTX_INIT;
+     let mut sign = false;
+-    for blk in &levels[1..] {
+-        let dc = blk[0];
++    for blk in &blocks[1..] {
++        let dc = (blk[0] * inv).round() as i32;
+         let delta = dc - prev;
+         prev = dc;
+         let code = if delta == 0 {
+@@ -259,38 +264,41 @@ fn encode_component<S: Sink>(s: &mut S, levels: &[[i32; 64]], scan: &[u8; 64]) {
+         s.put_cw(DC_CB[ctx.min(6) as usize], code);
+         ctx = code;
+     }
+-    // AC, interleaved across blocks
+-    let mut run = 0u32;
++}
++
++/// Quantise directly into the counter or writer. Runs are distances in the
++/// original interleaved scan, including omitted blocks and whole frequencies.
++fn encode_component(s: &mut impl Sink, c: &Component, q: u8) {
++    let inv = 1.0 / (4.0 * qscale(q) as f32);
++    encode_dc(s, &c.blocks, inv);
++    let mut next = 0;
+     let mut run_ctx = RUN_CTX_INIT;
+     let mut lev_ctx = LEVEL_CTX_INIT;
+-    for &nat in &scan[1..] {
+-        let nat = nat as usize;
+-        for blk in levels.iter().take(n) {
+-            let l = blk[nat];
+-            if l == 0 {
+-                run += 1;
+-            } else {
++    for (pos, &nat) in SCAN_PROGRESSIVE[1..].iter().enumerate() {
++        let freq = nat as usize;
++        let mut mask = c.active[freq];
++        while mask != 0 {
++            let i = mask.trailing_zeros() as usize;
++            mask &= mask - 1;
++            let value = c.blocks[i][freq] * inv;
++            let a = (value.abs() + AC_ROUND) as i32 as u32;
++            if a != 0 {
++                let at = (pos * c.blocks.len() + i) as u32;
++                let run = at - next;
++                next = at + 1;
+                 s.put_cw(RUN_CB[run_ctx.min(15) as usize], run);
+                 run_ctx = run;
+-                let a = l.unsigned_abs();
+                 s.put_cw(LEVEL_CB[lev_ctx.min(9) as usize], a - 1);
+                 lev_ctx = a;
+-                s.put((l < 0) as u32, 1);
+-                run = 0;
++                s.put((value < 0.0) as u32, 1);
+             }
+         }
+     }
+ }
+
+-fn component_bits(levels: &[[i32; 64]]) -> u64 {
+-    let mut c = Counter::default();
+-    encode_component(&mut c, levels, &SCAN_PROGRESSIVE);
+-    c.0.div_ceil(8) * 8
+-}
+-
+ /// A slice's transformed blocks (Y, Cb, Cr) and its coded alpha.
+ struct SliceData {
+-    comps: [Vec<[f32; 64]>; 3],
++    comps: [Component; 3],
+     alpha: Option<Vec<u8>>,
+ }
+
+@@ -341,21 +349,19 @@ fn prepare_slice(src: &Source, mb_x: usize, mb_y: usize, mbs: usize) -> SliceDat
+     }
+     let [cb, cr] = chroma;
+     let alpha = src.alpha.then(|| encode_alpha_slice(src, x0, y0, mbs));
+-    SliceData { comps: [luma, cb, cr], alpha }
+-}
+-
+-fn quantise_all(sd: &SliceData, q: u8, lv: &mut [Vec<[i32; 64]>; 3]) {
+-    let inv = [1.0 / (4.0 * qscale(q) as f32); 64];
+-    for (c, l) in sd.comps.iter().zip(lv.iter_mut()) {
+-        quantise(c, &inv, l);
+-    }
++    SliceData { comps: [luma, cb, cr].map(Component::new), alpha }
+ }
+
+ /// Coded DCT payload bits of a slice at quantiser `q` (components padded to bytes).
+ fn slice_bits(sd: &SliceData, q: u8) -> u64 {
+-    let mut lv = [Vec::new(), Vec::new(), Vec::new()];
+-    quantise_all(sd, q, &mut lv);
+-    lv.iter().map(|l| component_bits(l)).sum()
++    sd.comps
++        .iter()
++        .map(|c| {
++            let mut bits = Counter::default();
++            encode_component(&mut bits, c, q);
++            bits.0.div_ceil(8) * 8
++        })
++        .sum()
+ }
+
+ /// Per-slice coded bits at the quantisers tried so far, so no quantiser is measured twice.
+@@ -386,27 +392,81 @@ impl Probes<'_> {
      }
  }
 
@@ -5531,11 +5679,8 @@ index f21d37ed50..3ff78a2b23 100644
 +        }
 +        lo = hi;
 +    }
- }
-
--/// Frame-level rate control: the smallest uniform quantiser whose frame fits the budget, then
--/// one step finer on as many slices as the remaining budget allows. Uniform quantisation
--/// approximately minimises frame MSE for a given size. Returns the slices' quantisers.
++}
++
 +/// The low endpoint missed and the high endpoint fits or is the fallback.
 +fn refine(total: &mut impl FnMut(u8) -> u64, budget: u64, mut lo: u8, mut hi: u8) -> u8 {
 +    while hi - lo > 1 {
@@ -5580,8 +5725,11 @@ index f21d37ed50..3ff78a2b23 100644
 +    } else {
 +        refine(&mut total, budget, guess + 1, Q_MAX)
 +    }
-+}
-+
+ }
+
+-/// Frame-level rate control: the smallest uniform quantiser whose frame fits the budget, then
+-/// one step finer on as many slices as the remaining budget allows. Uniform quantisation
+-/// approximately minimises frame MSE for a given size. Returns the slices' quantisers.
 +/// Frame-level rate control: a measured uniform quantiser, then one step
 +/// finer on as many slices as the remaining budget allows.
  fn choose_quantisers(slices: &[SliceData], src: &Source, total_mbs: usize, threads: bool) -> Vec<u8> {
@@ -5595,7 +5743,7 @@ index f21d37ed50..3ff78a2b23 100644
      let mut qs = vec![qg; n];
      let mut cur = probes.take(qg);
      let total = cur.iter().sum::<u64>();
-@@ -423,12 +477,17 @@ fn choose_quantisers(slices: &[SliceData], src: &Source, total_mbs: usize, threa
+@@ -423,27 +483,27 @@ fn choose_quantisers(slices: &[SliceData], src: &Source, total_mbs: usize, threa
              }
          }
      }
@@ -5619,7 +5767,27 @@ index f21d37ed50..3ff78a2b23 100644
      }
      qs
  }
-@@ -534,7 +593,7 @@ mod rate_tests {
+
+ fn write_slice(sd: &SliceData, q: u8) -> Vec<u8> {
+-    let mut lv = [Vec::new(), Vec::new(), Vec::new()];
+-    quantise_all(sd, q, &mut lv);
+-    let comps: Vec<Vec<u8>> = lv
+-        .iter()
+-        .map(|l| {
+-            let mut w = Writer::new();
+-            encode_component(&mut w, l, &SCAN_PROGRESSIVE);
+-            w.finish()
+-        })
+-        .collect();
++    let comps = sd.comps.each_ref().map(|c| {
++        let mut w = Writer::new();
++        encode_component(&mut w, c, q);
++        w.finish()
++    });
+     let hsize = sd.header_size();
+     let alpha = sd.alpha.as_deref().unwrap_or(&[]);
+     let mut out = Vec::with_capacity(hsize + comps.iter().map(Vec::len).sum::<usize>() + alpha.len());
+@@ -534,7 +594,7 @@ mod rate_tests {
 
      #[test]
      fn search_does_not_assume_quantiser_sizes_are_monotonic() {
@@ -5628,10 +5796,47 @@ index f21d37ed50..3ff78a2b23 100644
              &mut |q| match q {
                  1 => 70,
                  2 => 40,
-@@ -547,6 +606,47 @@ mod rate_tests {
+@@ -547,6 +607,86 @@ mod rate_tests {
          assert_eq!(got, 2);
      }
 
++    #[test]
++    fn sparse_trials_match_a_dense_interleaved_scan() {
++        for n in [1, 2, 8, 16, 32] {
++            let mut blocks = vec![[0.0; 64]; n];
++            for (i, block) in blocks.iter_mut().enumerate() {
++                block[0] = i as f32 * 31.5 - 100.0;
++                block[1] = [2.19, -2.2, 2.21][i % 3];
++                block[3 + i] = -100.0 * i as f32;
++            }
++            blocks[n - 1][63] = 2048.0;
++            let component = Component::new(blocks);
++            for q in [1, 2, 19, 128, 129, 224] {
++                let inv = 1.0 / (4.0 * qscale(q) as f32);
++                let mut dense = Writer::new();
++                encode_dc(&mut dense, &component.blocks, inv);
++                let (mut run, mut run_ctx, mut lev_ctx) = (0, RUN_CTX_INIT, LEVEL_CTX_INIT);
++                for &freq in &SCAN_PROGRESSIVE[1..] {
++                    for block in &component.blocks {
++                        let v = block[freq as usize] * inv;
++                        let level = (v.abs() + AC_ROUND) as u32;
++                        if level == 0 {
++                            run += 1;
++                            continue;
++                        }
++                        dense.put_cw(RUN_CB[run_ctx.min(15) as usize], run);
++                        dense.put_cw(LEVEL_CB[lev_ctx.min(9) as usize], level - 1);
++                        dense.put(u32::from(v < 0.0), 1);
++                        (run, run_ctx, lev_ctx) = (0, run, level);
++                    }
++                }
++                let mut sparse = Writer::new();
++                encode_component(&mut sparse, &component, q);
++                assert_eq!(sparse.finish(), dense.finish(), "{n} blocks, q={q}");
++            }
++        }
++    }
++
 +    #[test]
 +    fn noisy_frames_do_not_probe_every_quantiser() {
 +        for first_fit in Q_MIN..=Q_MAX + 1 {
@@ -5657,9 +5862,11 @@ index f21d37ed50..3ff78a2b23 100644
 +            .map(|i| {
 +                let mut sd = prepare_slice(&src, i, 0, 1);
 +                if !sample_indices(128).any(|sample| sample == i) {
-+                    for block in &mut sd.comps[0] {
++                    let mut blocks = sd.comps[0].blocks.clone();
++                    for block in &mut blocks {
 +                        block[1..].fill(80.0);
 +                    }
++                    sd.comps[0] = Component::new(blocks);
 +                }
 +                sd
 +            })

@@ -448,7 +448,10 @@ fn mov_workers(w: u32, h: u32, prores: Option<ProResProfile>, alpha: bool) -> us
         // also has a separate prepared copy at roughly 2 B/px.
         let packets = 2 * 2 + if alpha { 3 * 2 } else { 0 };
         let blocks = w.div_ceil(16) * h.div_ceil(16);
-        blocks.saturating_mul(256 * (planes + 12 + packets))
+        // The fork's sparse probes keep three 64-word masks per slice.
+        // After each run of eight macroblocks the tail can take three slices (4+2+1).
+        let slices = (w.div_ceil(128) + 2).min(w.div_ceil(16)) * h.div_ceil(16);
+        blocks.saturating_mul(256 * (planes + 12 + packets)).saturating_add(slices.saturating_mul(3 * 64 * 4))
     } else {
         // Raw RGB or ARGB packet, with even row stride.
         (w * if alpha { 4 } else { 3 }).next_multiple_of(2).saturating_mul(h)
