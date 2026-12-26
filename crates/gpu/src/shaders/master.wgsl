@@ -5,8 +5,23 @@ const UNMATTE = 32u;
 const MATTED = 64u;
 const ALPHA_ONLY = 128u;
 
+fn master_texel(x: u32, y: u32) -> vec4<f32> {
+    var pos = vec2<i32>(i32(x), i32(y));
+    let src = vec2<i32>(Y.size.xy >> vec2<u32>(16u));
+    if (src.x != 0) {
+        let left = bitcast<i32>(Y.size.z << 16u) >> 16u;
+        let top = bitcast<i32>(Y.size.z) >> 16u;
+        pos += vec2<i32>(left, top);
+        if (any(pos < vec2<i32>(0)) || any(pos >= src)) {
+            // Output padding is transparent before RGB compositing.
+            return vec4<f32>(0.0);
+        }
+    }
+    return textureLoad(frame, pos, 0);
+}
+
 fn master_pixel(x: u32, y: u32) -> vec4<f32> {
-    let p = textureLoad(frame, vec2<i32>(i32(x), i32(y)), 0);
+    let p = master_texel(x, y);
     let a = select(clamp(p.a, 0.0, 1.0), 0.0, is_nan(p.a));
     var rgb: vec3<f32>;
     if (has(ALPHA_ONLY)) {
@@ -33,9 +48,9 @@ fn master_pair(a: f32, b: f32) -> u32 {
 @compute @workgroup_size(8, 8)
 fn master(@builtin(global_invocation_id) local_id: vec3<u32>) {
     let gid = movie_invocation(local_id);
-    let w = Y.size.x;
-    let h = Y.size.y;
-    let pitch = Y.size.z / 2u;
+    let w = Y.size.x & 65535u;
+    let h = Y.size.y & 65535u;
+    let pitch = (w + 1u) / 2u;
     let plane = pitch * h;
     let c_pitch = (pitch + 1u) / 2u;
     let x0 = gid.x * 8u;

@@ -6,7 +6,7 @@ use effectcraft_project::{ItemId, Layer, LayerSource, MatteKind, Quality};
 use effectcraft_time::Tick;
 
 use crate::color::PxRect;
-use crate::layers::{apply_matte_pixel, join_rect, placement_rect, whole_pixel_shift};
+use crate::layers::{apply_matte_pixel, checked_grid_landing, join_rect, whole_pixel_shift};
 use crate::{EvalCtx, Image, Placement, Renderer, cache};
 
 const EMPTY: PxRect = PxRect { x0: 0, y0: 0, x1: 0, y1: 0 };
@@ -72,7 +72,7 @@ impl Renderer<'_> {
         if !placement.matrices.iter().all(|m| m.is_affine() && m.0.iter().flatten().all(|v| v.is_finite())) {
             return None;
         }
-        let rect = placement_rect(&placement, (grid.width, grid.height), w, h);
+        let rect = checked_grid_landing(&placement, (grid.width, grid.height), (w, h))?;
         Some(Landing { rect, placement, opacity })
     }
 
@@ -172,8 +172,7 @@ impl Renderer<'_> {
         }
         let buf = self.layer_buf(&ctx, matte)?;
         let pl = self.placement(&ctx, matte, &buf);
-        let clipped = Renderer { clip: Some(rect), ..*self };
-        let (mut mask, x, y) = clipped.isolated_crop(size, &pl, &buf, mo)?;
+        let (mut mask, x, y) = self.isolated_crop(size, &pl, &buf, mo, Some(rect))?;
         if mask.is_empty() {
             return Some(tile);
         }

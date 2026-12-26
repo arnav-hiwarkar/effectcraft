@@ -589,6 +589,106 @@ fn precomp_planning_skips_unrelated_expressions_but_tracks_late_visibility() {
     assert_eq!(frame, Renderer::new(&p, &NoFootage, r.opts).comp_frame(comp, times[3]));
 }
 
+/// A changing matte on a stationary screen-sized fill only changes pixels
+/// under the two shutter footprints, including when the matte disappears.
+#[test]
+fn moving_matte_patches_match_full_frames_at_odd_edges_and_on_exit() {
+    use effectcraft_color::BlendMode;
+    use effectcraft_project::{BitDepth, MatteKind, TrackMatte};
+
+    let at = |k| FrameRate::FPS_30.tick_of(k);
+    for (kind, depth, blurred) in [
+        (MatteKind::Alpha, BitDepth::Bpc8, true),
+        (MatteKind::Luma, BitDepth::Bpc16, false),
+        (MatteKind::AlphaInverted, BitDepth::Bpc16, true),
+        (MatteKind::LumaInverted, BitDepth::Bpc8, false),
+    ] {
+        let (mut p, cid, mut comp) = setup();
+        p.settings.bit_depth = depth;
+        comp.width = 201;
+        comp.height = 101;
+        comp.enable_motion_blur = blurred;
+        let mut matte = solid(&mut p, &comp, [0.1, 0.9, 0.3], 23, 17);
+        matte.switches.video = false;
+        matte.switches.motion_blur = blurred;
+        matte.out_point = at(5);
+        position(&mut matte, &[(at(0), 4.25), (at(4), 198.75)]);
+        let mut fill = solid(&mut p, &comp, [0.8, 0.4, 0.5], comp.width, comp.height);
+        fill.blend_mode = BlendMode::Screen;
+        fill.track_matte = Some(TrackMatte { layer: matte.id, kind });
+        let back = solid(&mut p, &comp, [0.2, 0.25, 0.4], comp.width, comp.height);
+        comp.layers.extend([fill, matte, back]);
+        *p.comp_mut(cid).unwrap() = comp;
+        let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+        let rects = DrawnRects::default();
+        let mut patched = r.comp_frame_cpu(cid, at(0));
+        for k in 1..=5 {
+            let full = r.comp_frame_cpu(cid, at(k));
+            assert_ne!(patched, full);
+            let Damage::Rect(c) = r.damage(cid, at(k - 1), at(k), &rects) else { panic!("no tile for {kind:?} at {k}") };
+            assert!(c.y0 > 0 && c.y1 < full.height);
+            assert_eq!((c.x0 | c.y0) & 1, 0);
+            assert!(c.x1 == full.width || c.x1 & 1 == 0);
+            let part = r.comp_region(cid, at(k), c);
+            assert_eq!(r.comp_region_packed(cid, at(k), c, Pack::Straight), part.packed(Pack::Straight));
+            for (j, row) in part.data.chunks_exact(part.width as usize).enumerate() {
+                let i = (c.y0 as usize + j) * patched.width as usize + c.x0 as usize;
+                patched.data[i..i + row.len()].copy_from_slice(row);
+            }
+            assert!(patched.data.iter().zip(&full.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{kind:?} at {k}");
+        }
+        assert_eq!(r.damage(cid, at(5), at(6), &rects), Damage::Nothing);
+    }
+}
+
+#[test]
+fn an_inverted_matte_cannot_bound_a_changing_fill() {
+    use effectcraft_project::{BitDepth, MatteKind, TrackMatte};
+
+    let (mut p, cid) = scene(|p, comp, layer| {
+        let mut matte = layer.clone();
+        matte.switches.video = false;
+        *layer = solid(p, comp, [0.8, 0.4, 0.5], comp.width, comp.height);
+        layer.track_matte = Some(TrackMatte { layer: matte.id, kind: MatteKind::AlphaInverted });
+        layer.props.prop_mut("transform/opacity").unwrap().keys =
+            vec![Keyframe::new(Tick::ZERO, Value::Scalar(100.0)), Keyframe::new(FrameRate::FPS_30.tick_of(2), Value::Scalar(50.0))];
+        comp.layers.push(matte);
+    });
+    p.settings.bit_depth = BitDepth::Bpc8;
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let next = FrameRate::FPS_30.tick_of(1);
+    assert_ne!(r.comp_frame_cpu(cid, Tick::ZERO).get(160, 50), r.comp_frame_cpu(cid, next).get(160, 50));
+    assert_eq!(r.damage(cid, Tick::ZERO, next, &DrawnRects::default()), Damage::Whole);
+}
+
+#[test]
+fn identical_matte_centres_do_not_hide_an_excursion_inside_the_shutter() {
+    use effectcraft_project::{BitDepth, MatteKind, TrackMatte};
+
+    let frame = FrameRate::FPS_30.tick_of(1);
+    let (mut p, cid) = scene(|p, comp, layer| {
+        comp.enable_motion_blur = true;
+        let mut matte = layer.clone();
+        matte.switches.video = false;
+        matte.switches.motion_blur = true;
+        let hold = |t, x| Keyframe::new(Tick(t), Value::Vec3([x, 50.0, 0.0])).hold();
+        matte.props.prop_mut("transform/position").unwrap().keys =
+            vec![hold(0, 30.0), hold(frame.0 + frame.0 / 32, 160.0), hold(frame.0 + frame.0 / 5, 30.0)];
+        *layer = solid(p, comp, [1.0; 3], comp.width, comp.height);
+        layer.track_matte = Some(TrackMatte { layer: matte.id, kind: MatteKind::Alpha });
+        comp.layers.push(matte);
+    });
+    p.settings.bit_depth = BitDepth::Bpc8;
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let before = r.comp_frame_cpu(cid, Tick::ZERO);
+    let after = r.comp_frame_cpu(cid, frame);
+    assert_ne!(before.get(160, 50), after.get(160, 50));
+    let Damage::Rect(c) = r.damage(cid, Tick::ZERO, frame, &DrawnRects::default()) else { panic!("lost the shutter excursion") };
+    assert!(c.x0 <= 30 && c.x1 > 160);
+    let tile = r.comp_region(cid, frame, c);
+    assert_eq!(tile, after.crop(i64::from(c.x0), i64::from(c.y0), c.x1 - c.x0, c.y1 - c.y0));
+}
+
 /// Equal center poses, different shutter motion, right-edge clipping, then
 /// first the provider and then the consumer dropping out of the composition.
 #[test]
@@ -666,9 +766,11 @@ fn a_hidden_shutter_matte_damages_both_landings_even_at_an_odd_edge() {
             let full = shifted.comp_frame(id, at(k));
             assert_eq!(shifted.comp_region(id, at(k), c), full.crop(i64::from(c.x0), i64::from(c.y0), c.x1 - c.x0, c.y1 - c.y0));
         }
-        // A blurred provider has no safe generic center key. Inversion
-        // must not reuse the positive-support shortcut.
-        p.comp_mut(id).unwrap().layers[1].track_matte.as_mut().unwrap().kind = MatteKind::AlphaInverted;
+        // A fixed fill can now use the inverted-matte proof. Move the
+        // fill too so pixels outside both provider footprints change.
+        let fill = &mut p.comp_mut(id).unwrap().layers[1];
+        fill.track_matte.as_mut().unwrap().kind = MatteKind::AlphaInverted;
+        position(fill, &[(at(0), 100.25), (at(1), 108.75)]);
         let inverted = Renderer::new(&p, &NoFootage, opts);
         assert_eq!(inverted.damage(id, at(0), at(1), &DrawnRects::default()), Damage::Whole);
     }

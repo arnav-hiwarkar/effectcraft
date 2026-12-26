@@ -189,16 +189,22 @@ impl<'a> Renderer<'a> {
             all.is_none_or(|a| area(a) * 4 < u64::from(w) * u64::from(h) * 3).then_some(())
         };
         for l in above {
-            // A matte's center key cannot describe its shutter. Try the
-            // geometric proof before walking the generic dependencies.
-            if l.track_matte.is_some()
-                && let Some(r) = self.matte_damage(&then, &now, l, (w, h))
-            {
-                add(r)?;
-                continue;
+            let present = below.iter().any(|b| b.id == l.id);
+            // A fixed fill permits even inverted mattes. Changing or
+            // entering fills need the positive pair's two-time bounds.
+            if l.track_matte.is_some() {
+                let damage = if present && !l.props.any_animated() {
+                    self.solid_matte_damage(&then, &now, l, (w, h))
+                } else {
+                    self.matte_damage(&then, &now, l, (w, h))
+                };
+                if let Some(r) = damage {
+                    add(r)?;
+                    continue;
+                }
             }
             let key = walk_now.alone(&now, l, blurred)?;
-            let old = if below.iter().any(|b| b.id == l.id) { Some(walk_then.alone(&then, l, blurred)?) } else { None };
+            let old = if present { Some(walk_then.alone(&then, l, blurred)?) } else { None };
             // A blurred layer shows its motion around the time, which its key does not hold.
             let moving = blurred && (l.switches.motion_blur || mask_motion_blur(l, true)) && animated(&now, l);
             if old == Some(key) && !moving {
@@ -236,6 +242,61 @@ impl<'a> Renderer<'a> {
             add(self.drawn_rect(&then, l, key, (!moving).then_some(rects), (w, h))?)?;
         }
         Some(all.map_or(Damage::Nothing, |r| Damage::Rect(even(r, w, h))))
+    }
+
+    /// Outside both matte landings the multiplier is unchanged, even for
+    /// inverted mattes. Only use that fact for a fixed fill visible at both
+    /// times. A blurred provider cannot be compared by its centre key.
+    fn solid_matte_damage(&self, then: &EvalCtx, now: &EvalCtx, fill: &Layer, (w, h): (u32, u32)) -> Option<PxRect> {
+        let (matte, _) = self.track_matte(now, fill)?;
+        let plain = |l: &Layer| {
+            matches!(l.source, LayerSource::Solid { .. })
+                && self.independent_2d(now, l)
+                && self.bounded(l)
+                && !l.switches.adjustment
+                && l.layer_styles().is_none()
+                && l.effects().is_none_or(|g| g.children.is_empty())
+                && l.masks().is_none_or(|g| g.children.is_empty())
+        };
+        if self.pipe.levels.is_none()
+            || self.active_accel().is_some()
+            || !plain(fill)
+            || fill.props.any_animated()
+            || !plain(matte)
+            || matte.track_matte.is_some()
+            || cache::has_expression(&matte.props)
+        {
+            return None;
+        }
+        // Use exactly the scaled grid of source_with, without allocating
+        // either solid's pixels. The dimensions also drive adaptive sampling.
+        let geometry = |l| {
+            let grid = self.solid_grid(l)?;
+            Some(Buf { img: Image { width: grid.width, height: grid.height, data: vec![] }, scale: grid.scale, offset: [0.0; 2] })
+        };
+        let buf = geometry(matte)?;
+        let empty = PxRect { x0: 0, y0: 0, x1: 0, y1: 0 };
+        let pose = |ctx: &EvalCtx| matte.is_active_at(ctx.time).then(|| (ctx.opacity(matte), self.placement(ctx, matte, &buf)));
+        let (a, b) = (pose(then), pose(now));
+        if let (Some((oa, pa)), Some((ob, pb))) = (&a, &b)
+            && oa.to_bits() == ob.to_bits()
+            && pa.matrices.len() == pb.matrices.len()
+            && pa.matrices.iter().zip(&pb.matrices).all(|(x, y)| {
+                x.0.iter().flatten().zip(y.0.iter().flatten()).all(|(u, v)| u.to_bits() == v.to_bits())
+            })
+        {
+            return Some(empty);
+        }
+        let mut changed = empty;
+        for (opacity, at) in [a, b].into_iter().flatten() {
+            if !opacity.is_finite() || !at.matrices.iter().all(|m| m.is_affine() && m.0.iter().flatten().all(|v| v.is_finite())) {
+                return None;
+            }
+            changed = crate::layers::join_rect(changed, crate::layers::land_rect(&at, &buf, w, h));
+        }
+        // A large provider must not enlarge the old small-fill bound.
+        let body = geometry(fill)?;
+        Some(changed.intersect(crate::layers::land_rect(&self.placement(now, fill, &body), &body, w, h)))
     }
 
     /// The canvas pixels that change with the comp shown by a precomp layer that is otherwise the
