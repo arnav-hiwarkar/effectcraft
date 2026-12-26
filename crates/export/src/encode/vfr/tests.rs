@@ -501,7 +501,7 @@ fn refused_hardware_preserves_a_hidden_matte_pulse_after_deep_crop() {
         },
     ))
     .unwrap();
-    let (encodes, samples) = counts.expect("duration writer admitted after open refusal");
+    let (encodes, samples, _) = counts.expect("duration writer admitted after open refusal");
     assert_eq!(encodes, 3);
     assert!(samples < report.frames);
     let file = File::open(&path).unwrap();
