@@ -991,3 +991,29 @@ fn cropped_style_stacks_match_full_backdrops_and_isolation_bitwise() {
         }
     }
 }
+
+#[test]
+fn empty_style_mix_skips_only_layers_that_leave_the_backdrop_intact() {
+    use crate::color::Region;
+    use effectcraft_color::BlendMode;
+    let (p, cid) = scene([0.5; 3], None, |p, c, layer| {
+        add(p, c, layer, "outerGlow");
+        layer.props.prop_mut("transform/position").unwrap().value = Value::Vec3([-256.5, 20.5, 0.0]);
+    });
+    let renderer = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let ctx = renderer.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+    let backdrop = Image::filled(200, 100, [0.1, 0.2, 0.3, 0.6]);
+    for mode in [BlendMode::Screen, BlendMode::StencilAlpha] {
+        let mut layer = ctx.comp.layers[0].clone();
+        layer.blend_mode = mode;
+        let mut actual = backdrop.clone();
+        let changed = renderer.draw_layer(&ctx, &layer, &mut actual, false);
+        if mode == BlendMode::Screen {
+            assert_eq!(changed, Region::Empty);
+            assert_eq!(actual, backdrop);
+        } else {
+            assert_ne!(changed, Region::Empty);
+            assert!(actual.data.iter().all(|p| p[3] == 0.0));
+        }
+    }
+}

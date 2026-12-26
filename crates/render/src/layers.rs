@@ -897,6 +897,12 @@ impl<'a> Renderer<'a> {
         let rect = self.clip.map_or(bounds, |c| bounds.intersect(c));
         let matte = self.track_matte(ctx, layer);
         let isolate = matte.is_some() || layer.preserve_transparency;
+        // The final non-isolated mix writes only this rectangle. Content,
+        // style properties and placement have already been evaluated. An
+        // isolated stack still owes the caller its matte evaluation.
+        if allow_crop && !isolate && (rect.x0 >= rect.x1 || rect.y0 >= rect.y1) {
+            return Region::Empty;
+        }
         if allow_crop
             && rect == bounds
             && (!isolate || self.clip.is_none())
