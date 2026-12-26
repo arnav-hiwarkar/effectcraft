@@ -1,5 +1,7 @@
 //! Exact input equality within one immutable export. The caller owns codec and packet eligibility.
 
+mod cycle;
+
 use std::sync::atomic::Ordering;
 
 use effectcraft_project::render_queue::FrameSample;
@@ -234,8 +236,12 @@ pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: b
         let slots = (MAX_SEED / k) as usize;
         let mut sources = storage::<usize>(slots, &mut room)?;
         let mut inputs = storage::<Sample>((slots + 1).checked_mul(width)?, &mut room)?;
+        let mut history = cycle::History::new(comp, total, k, slots, &mut room);
         let mut fresh = 0;
         for group in 0..total / k {
+            if !hits.is_empty() {
+                history = None;
+            }
             let at = group * k;
             let start = inputs.len();
             for i in at..at + k {
@@ -245,6 +251,9 @@ pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: b
                 for layer in &comp.layers {
                     inputs.push(sample(job, comp, layer, i)?);
                 }
+            }
+            if let Some(history) = &mut history {
+                history.record(&inputs[start..]);
             }
             let (dictionary, candidate) = inputs.split_at(start);
             if let Some(slot) = dictionary.chunks_exact(width).position(|prior| prior == candidate) {
@@ -261,6 +270,9 @@ pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: b
                 sources.push(fresh);
             }
             fresh += k as usize;
+        }
+        if hits.is_empty() && let Some(history) = history {
+            history.replay(&mut hits);
         }
     } else {
         let period = seed_frames(job, comp, total, k, Unit::Gop, &mut room)?;
