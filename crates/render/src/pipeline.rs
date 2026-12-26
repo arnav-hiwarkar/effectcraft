@@ -1195,7 +1195,10 @@ impl<'a> Renderer<'a> {
                 let steps: Vec<FxStep> = run
                     .iter()
                     .zip(&params)
-                    .map(|((i, g, s), params)| FxStep {
+                    // Controls pass through. Keep a leading one to round off-grid inputs.
+                    .enumerate()
+                    .filter(|(index, ((_, _, spec), _))| *index == 0 || !spec.id.starts_with("ec.control."))
+                    .map(|(_, ((i, g, s), params))| FxStep {
                         spec: s,
                         ctx: EffectCtx {
                             params,
