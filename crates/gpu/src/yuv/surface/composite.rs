@@ -22,7 +22,7 @@ pub(in crate::yuv) enum Output {
     Bytes(MoviePack),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Variant {
     Single,
     Translated,
@@ -182,9 +182,18 @@ pub(in crate::yuv) fn render(e: &mut Enc, pipe: &YuvPipe, r: &Renderer, comp: It
     }
     let composite = eligible.then(|| draw.plan(size, levels, clear, repeat)).flatten().and_then(|plan| {
         let pipeline = pipe.composite_pipe(&e.g.device, output, plan.variant)?;
+        log::trace!(
+            target: "effectcraft_gpu",
+            "movie composite {:?} on {size:?}, {} of {} poses, {} logical texture loads",
+            plan.variant,
+            if plan.variant == Variant::Single { 1 } else { plan.words[5] },
+            draw.at.matrices.len(),
+            plan.loads
+        );
         Some(pipeline.bind(e, &draw, &plan))
     });
     if composite.is_none() {
+        log::trace!(target: "effectcraft_gpu", "movie composite fallback {:?} on {size:?}", draw.variant());
         // A declined plan must not request either picture twice.
         if draw.src.texture.format() == wgpu::TextureFormat::Rgba8Unorm {
             draw.src = ops::quantize(e, &draw.src, 255.0);
@@ -237,7 +246,11 @@ fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, size: (u32, 
     let (at, src, bounded) = if let Some((frame, scale)) = walk::movie_levels(r, ctx, layer) {
         // Only a lone full-opacity layer can defer expansion to canvas_pixel.
         // The bind below also requires a single integer-aligned tap.
-        let src = if first && opacity >= 1.0 { e.g.upload_movie_texture(&frame)? } else { e.upload_levels(&frame)? };
+        let src = if first && opacity >= 1.0 && layer.blend_mode == BlendMode::Normal {
+            e.g.upload_movie_texture(&frame)?
+        } else {
+            e.upload_levels(&frame)?
+        };
         let shape = Buf { img: Image { width: src.width, height: src.height, data: Vec::new() }, offset: [0.0; 2], scale };
         // All four components come from bytes, so no NaN or overflow is possible.
         (r.placement(ctx, layer, &shape), src, true)
@@ -1131,14 +1144,16 @@ mod tests {
         s.push(top);
         let rgba = crate::tests::pattern(7, width, height).data.into_iter().flat_map(effectcraft_raster::quantize_px_u8).collect();
         let source = Levels(Arc::new(Frame8 { width, height, rgba }), AtomicUsize::new(0));
-        for (dx, opacity, angle, bytes) in [
-            (0.0, 100.0, 0.0, Some(4)),
-            (-3.0, 100.0, 0.0, Some(4)),
-            (0.25, 100.0, 0.0, Some(16)),
-            (0.0, 57.0, 0.0, Some(16)),
-            (0.0, 100.0, 17.0, None),
+        for (dx, opacity, angle, blend, bytes) in [
+            (0.0, 100.0, 0.0, BlendMode::Normal, Some(4)),
+            (-3.0, 100.0, 0.0, BlendMode::Normal, Some(4)),
+            (0.25, 100.0, 0.0, BlendMode::Normal, Some(16)),
+            (0.0, 57.0, 0.0, BlendMode::Normal, Some(16)),
+            (0.0, 100.0, 17.0, BlendMode::Normal, None),
+            (0.0, 100.0, 17.0, BlendMode::Screen, Some(16)),
         ] {
             let layer = &mut s.p.comp_mut(s.cid).unwrap().layers[0];
+            layer.blend_mode = blend;
             set(layer, "transform/position", v3(f64::from(width) * 0.5 + dx, f64::from(height) * 0.5));
             set(layer, "transform/opacity", Value::Scalar(opacity));
             set(layer, "transform/rotation", Value::Scalar(angle));

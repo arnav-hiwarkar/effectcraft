@@ -126,6 +126,7 @@ mod tests {
         use crate::tests::{Pattern, Scene, opts, set, v3};
         use crate::yuv::MovieInput;
         use crate::yuv::surface::composite::{Output, render};
+        use effectcraft_color::BlendMode;
         use effectcraft_keyframe::Value;
         use effectcraft_project::{BitDepth, MatteKind, TrackMatte};
         use effectcraft_render::{Backend, RenderOpts};
@@ -133,13 +134,15 @@ mod tests {
         let Some(gpu) = crate::tests::gpu() else { return };
         let g = gpu.context();
         let pipe = g.yuv_pipe().unwrap();
-        for (w, h, card, depth, matte) in [
-            (1, 1, false, BitDepth::Bpc8, false),
-            (65, 17, true, BitDepth::Bpc16, false),
-            (66, 18, false, BitDepth::Bpc32, false),
-            (3839, 17, true, BitDepth::Bpc32, false),
-            (67, 19, true, BitDepth::Bpc16, true),
-            (65, 17, false, BitDepth::Bpc32, true),
+        for (w, h, card, depth, matte, mode) in [
+            (1, 1, false, BitDepth::Bpc8, false, BlendMode::Normal),
+            (65, 17, true, BitDepth::Bpc16, false, BlendMode::Normal),
+            (66, 18, false, BitDepth::Bpc32, false, BlendMode::Normal),
+            (3839, 17, true, BitDepth::Bpc32, false, BlendMode::Normal),
+            (67, 19, true, BitDepth::Bpc16, true, BlendMode::Normal),
+            (65, 17, false, BitDepth::Bpc32, true, BlendMode::Normal),
+            (67, 19, true, BitDepth::Bpc32, true, BlendMode::Screen),
+            (65, 17, true, BitDepth::Bpc8, false, BlendMode::Screen),
         ] {
             let mut s = Scene::new(depth);
             s.comp.width = w;
@@ -151,6 +154,7 @@ mod tests {
                 s.push(base);
             }
             let mut top = s.footage(8, 6);
+            top.blend_mode = mode;
             if matte {
                 let mut mask = s.solid([0.8, 0.2, 0.5], 7, 7);
                 mask.switches.video = false;
@@ -184,7 +188,7 @@ mod tests {
                         let repeat = matches!(to, MoviePack::Vp9Alpha(_));
                         let columns = |n: u32, limit: u32| u64::from(n.min(limit)) + u64::from(repeat && !n.is_multiple_of(2));
                         let background = u64::from(card) * columns(w, w) * columns(h, h);
-                        // The 7x7 matte at (w-1, h-1) in these two odd
+                        // The 7x7 matte at (w-1, h-1) in these odd
                         // fixtures reaches the workgroup at (48, 0).
                         let mask = if matte { columns(w - 48, w - 48) * columns(h, h) } else { 0 };
                         assert_eq!(input.composite.as_ref()?.loads, background + mask + 4 * columns(w, 5) * columns(h, 4));
