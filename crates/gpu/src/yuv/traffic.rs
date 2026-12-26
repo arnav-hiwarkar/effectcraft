@@ -53,7 +53,7 @@ pub struct PackedTraffic {
     pub submitted_pixels: u64,
     /// Pixels mapped again without a packing dispatch or staging copy.
     pub held_pixels: u64,
-    /// Logical RGBA32F taps including repeated mean-colour edges and transparent filter taps.
+    /// Logical bytes from RGBA8 or RGBA32F taps including repeated mean-colour edges and transparent filter taps.
     pub texture_reads: u64,
     /// Includes the padding subset reported in `padding`.
     pub storage_writes: u64,
@@ -125,11 +125,11 @@ impl crate::GpuContext {
 }
 
 impl YuvPipe {
-    pub(super) fn submitted(&self, path: Path, size: u64, active: u64, loads: u64, pixels: u64, staged: u64) {
+    pub(super) fn submitted(&self, path: Path, size: u64, active: u64, read_bytes: u64, pixels: u64, staged: u64) {
         let mut t = self.traffic.lock().unwrap_or_else(PoisonError::into_inner);
         t.submissions = t.submissions.saturating_add(1);
         t.submitted_pixels = t.submitted_pixels.saturating_add(pixels);
-        t.texture_reads = t.texture_reads.saturating_add(loads * 16);
+        t.texture_reads = t.texture_reads.saturating_add(read_bytes);
         t.storage_writes = t.storage_writes.saturating_add(size);
         t.padding = t.padding.saturating_add(size - active);
         t.staging_reads = t.staging_reads.saturating_add(staged);
@@ -137,7 +137,7 @@ impl YuvPipe {
         let route = t.path(path);
         route.frames = route.frames.saturating_add(1);
         route.pixels = route.pixels.saturating_add(pixels);
-        route.texture_reads = route.texture_reads.saturating_add(loads * 16);
+        route.texture_reads = route.texture_reads.saturating_add(read_bytes);
         route.storage_writes = route.storage_writes.saturating_add(size);
         route.staging_payload = route.staging_payload.saturating_add(staged);
     }

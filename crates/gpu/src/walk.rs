@@ -478,11 +478,15 @@ pub(crate) static SHARED_PICTURES: std::sync::atomic::AtomicBool = std::sync::at
 
 /// Native movie levels are already in working space at the project depth.
 /// Placement and effect origins belong to the layer, never to the shared texture.
-pub(crate) fn byte_picture(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option<(GpuImage, f64)> {
+pub(crate) fn movie_levels(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option<(Arc<effectcraft_render::disk_cache::Frame8>, f64)> {
     if !SHARED_PICTURES.load(std::sync::atomic::Ordering::Relaxed) || r.profile.is_some() {
         return None;
     }
-    let (frame, scale) = r.movie_levels(ctx, layer)?;
+    r.movie_levels(ctx, layer)
+}
+
+fn byte_picture(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option<(GpuImage, f64)> {
+    let (frame, scale) = movie_levels(r, ctx, layer)?;
     Some((e.upload_levels(&frame)?, scale))
 }
 

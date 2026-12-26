@@ -608,6 +608,7 @@ struct Composite {
     pipeline: wgpu::ComputePipeline,
     group: wgpu::BindGroup,
     loads: u64,
+    bytes_per_load: u64,
 }
 
 impl From<GpuImage> for MovieInput {
@@ -657,9 +658,9 @@ fn submit<'a, I: Into<MovieInput>>(
         }
     }
     let reused = cached.is_some();
-    let (pipe, extra, loads) = match &composite {
-        Some(c) => (&c.pipeline, Some(c), c.loads),
-        None => (pipe, None, loads),
+    let (pipe, extra, read_bytes) = match &composite {
+        Some(c) => (&c.pipeline, Some(c), c.loads * c.bytes_per_load),
+        None => (pipe, None, loads * 16),
     };
     // A fused layer contributes more than the canvas. Never stamp it.
     let frame = if extra.is_none() { crate::damage::Frame::for_canvas(e, &img) } else { None };
@@ -692,8 +693,8 @@ fn submit<'a, I: Into<MovieInput>>(
     let pixels = u64::from(w) * u64::from(h);
     match work {
         damage::Work::Hold => yp.held(path, pixels),
-        damage::Work::Patch(p) => yp.submitted(path, p.writes, p.active, p.loads, pixels, staged),
-        damage::Work::Full => yp.submitted(path, size, active, loads, pixels, staged),
+        damage::Work::Patch(p) => yp.submitted(path, p.writes, p.active, p.loads * 16, pixels, staged),
+        damage::Work::Full => yp.submitted(path, size, active, read_bytes, pixels, staged),
     }
     // queue_map installs the queue pin independently of the map callback.
     // The reservation also stays live through the host reader's unmap.
