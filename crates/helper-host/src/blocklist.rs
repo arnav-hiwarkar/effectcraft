@@ -27,7 +27,7 @@ struct State {
     crashes: HashMap<String, u32>,
     blocked: Vec<String>,
     loaded: bool,
-    refused: HashMap<u64, Instant>,
+    refused: HashMap<u64, (Instant, ProbeFailure)>,
     retry_generation: u64,
 }
 
@@ -123,22 +123,52 @@ pub(crate) struct ProbeTicket {
     generation: u64,
 }
 
-pub(crate) fn begin_probe(plan: u64) -> Option<ProbeTicket> {
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ProbeFailure {
+    Unsupported,
+    TimedOut(Duration),
+}
+
+// Compare the next pre-reservation budget with time actually spent waiting
+// for a reply. Ignore sub-100 ms variation in child launch and file setup.
+fn budget_bucket(wait: Duration) -> u128 {
+    wait.as_nanos().div_ceil(100_000_000)
+}
+
+pub(crate) fn begin_probe(plan: u64, budget: Duration) -> Result<ProbeTicket, ProbeFailure> {
     let s = lock(state());
-    let cached = s.refused.get(&plan).is_some_and(|at| at.elapsed() < RETRY_AFTER);
-    (!cached).then_some(ProbeTicket { plan, generation: s.retry_generation })
+    if let Some(&(at, failure)) = s.refused.get(&plan)
+        && at.elapsed() < RETRY_AFTER
+    {
+        match failure {
+            ProbeFailure::TimedOut(waited) if budget_bucket(budget) > budget_bucket(waited) => {}
+            _ => return Err(failure),
+        }
+    }
+    Ok(ProbeTicket { plan, generation: s.retry_generation })
+}
+
+pub(crate) fn note_timeout(ticket: ProbeTicket, waited: Duration) {
+    // An almost exhausted share of startup time says little about a device.
+    if waited >= Duration::from_secs(1) {
+        remember(ticket, ProbeFailure::TimedOut(waited));
+    }
 }
 
 pub(crate) fn note_refusal(ticket: ProbeTicket) {
+    remember(ticket, ProbeFailure::Unsupported);
+}
+
+fn remember(ticket: ProbeTicket, failure: ProbeFailure) {
     let mut s = lock(state());
     // An open can take longer than the interval between two Settings scans.
     // A late reply from before Retry must not repopulate the cleared cache.
     if s.retry_generation != ticket.generation {
         return;
     }
-    s.refused.retain(|_, at| at.elapsed() < RETRY_AFTER);
+    s.refused.retain(|_, (at, _)| at.elapsed() < RETRY_AFTER);
     if s.refused.len() < MAX_REFUSALS {
-        s.refused.entry(ticket.plan).or_insert_with(Instant::now);
+        s.refused.entry(ticket.plan).or_insert_with(|| (Instant::now(), failure));
     }
 }
 
@@ -167,10 +197,10 @@ mod tests {
         assert!(is_blocked(id) && blocked().iter().any(|b| b == id));
         // Exercise both kinds of state with the same retry. Separate tests
         // clearing the process-wide block list could race each other.
-        let pending = begin_probe(7).unwrap();
+        let pending = begin_probe(7, Duration::ZERO).unwrap();
         clear();
         assert!(!is_blocked(id));
         note_refusal(pending);
-        assert!(begin_probe(7).is_some());
+        assert!(begin_probe(7, Duration::ZERO).is_ok());
     }
 }

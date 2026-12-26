@@ -558,12 +558,13 @@ fn apply_output(
     // The output path can switch the module to or from H.264.
     use effectcraft_project::render_queue::H264Preset;
     let preset = |s: &str| match s.to_ascii_lowercase().as_str() {
+        "auto" => Some(H264Preset::Auto),
         "speed" => Some(H264Preset::Speed),
         "balanced" => Some(H264Preset::Balanced),
         "quality" => Some(H264Preset::Quality),
         _ => None,
     };
-    if let Some(value) = enum_p(p, "h264Preset", cmd, preset, "speed|balanced|quality")? {
+    if let Some(value) = enum_p(p, "h264Preset", cmd, preset, "auto|speed|balanced|quality")? {
         if om.format != OutputFormat::H264 {
             return Err(bad(cmd, "h264Preset requires H.264 output"));
         }
@@ -666,10 +667,15 @@ fn requeue(it: &mut RenderQueueItem) {
     }
 }
 
-/// Report the effective track settings even for old templates and modules switched from PCM.
-/// Keep the saved PCM preference for switching back.
-fn report_audio(om: &OutputModule, module: &mut Value) {
+/// Report effective track settings alongside saved preferences. A switch
+/// back to RGB or PCM can restore the user's original profile or rate.
+fn report_tracks(om: &OutputModule, module: &mut Value) {
     match om.format {
+        OutputFormat::ProRes => {
+            let profile = om.effective_prores_profile();
+            module["effective_prores_profile"] = json!(profile);
+            module["chroma_subsampling"] = json!(if profile.is_4444() { "4:4:4" } else { "4:2:2" });
+        }
         OutputFormat::WebM => module["audio_sample_rate"] = json!(OPUS_RATE),
         OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 => module["aac_target_kbps"] = json!(om.aac_target_kbps()),
         _ => {}
@@ -693,11 +699,11 @@ fn item_json(s: &Session, it: &RenderQueueItem, index: usize) -> Value {
         o.insert("renderSettingsSummary".into(), json!(it.settings.summary()));
         o.insert("outputModuleSummary".into(), json!(it.output.summary()));
         if let Some(module) = o.get_mut("output") {
-            report_audio(&it.output, module);
+            report_tracks(&it.output, module);
         }
         if let Some(modules) = o.get_mut("extra_outputs").and_then(Value::as_array_mut) {
             for (om, module) in it.extra_outputs.iter().zip(modules) {
-                report_audio(om, module);
+                report_tracks(om, module);
             }
         }
         let extra: Vec<Value> = it
@@ -1140,6 +1146,8 @@ fn progress(s: &mut Session, _: &Value) -> Result<Value> {
             "fps": (p.total > 0 && p.done > 0 && p.output_elapsed > 0.0).then_some(p.done as f64 / p.output_elapsed),
             "elapsed": p.elapsed,
             "itemElapsed": p.item_elapsed,
+            "outputElapsed": p.output_elapsed,
+            "predictedFrameSeconds": p.remaining.filter(|_| stage == "Rendering").map(|left| p.output_elapsed + left),
             "remaining": p.remaining,
             "itemsDone": p.items_done,
             "itemsTotal": p.items_total,
@@ -1313,7 +1321,7 @@ fn templates_json(t: &RenderTemplates) -> Value {
         .iter()
         .map(|m| {
             let mut module = json!(m);
-            report_audio(m, &mut module);
+            report_tracks(m, &mut module);
             json!({"name": m.name, "builtin": RenderTemplates::is_builtin(TemplateKind::OutputModule, &m.name), "summary": format!("{} · {}", m.format.label(), m.channels.label()), "module": module})
         })
         .collect();
@@ -1492,7 +1500,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Render Queue",
             ["Composition"],
             ["Cmd+M", "Cmd+Shift+/"],
-            "{comp?: id|name, comps?: [id|name, …] (one item each, one undo step), unqueueExisting?: bool (uncheck previously queued items), template?: Render Settings template, format?: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff, output?: path|template, log?: errorsOnly|plusSettings|plusPerFrameInfo, quality?: best|draft|1-100 (jpeg, webm), resolution?: full|half|third|quarter|scale, proxyUse?, effects?, solo?, guideLayers?, colorDepth?, frameBlending?, fieldRender?, pulldown?, motionBlur?, timeSpan?: workArea|comp|custom, start?: s, end?: s, duration?: s, frameRate?: fps|null, skipExisting?: bool, storageOverflow?: bool, channels?: rgb|rgba|alpha, color?, bitrate?: kbps, h264Preset?: speed|balanced|quality, webmBitrate?, keyframeInterval?, proresProfile?, exrCompression?, stillBitDepth?, exrBitDepth?, profile?, level?, rateControl?, webmCodec?, audioBitrate?: WebM Opus kbps, opusApplication?, crop?, resize?, audio?: auto|on|off, sampleRate?: Hz (WebM fixed at 48000), audioChannels?, audioFormat?, loop?: bool (values as in setRenderSettings / setOutputModule)}",
+            "{comp?: id|name, comps?: [id|name, …] (one item each, one undo step), unqueueExisting?: bool (uncheck previously queued items), template?: Render Settings template, format?: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff, output?: path|template, log?: errorsOnly|plusSettings|plusPerFrameInfo, quality?: best|draft|1-100 (jpeg, webm), resolution?: full|half|third|quarter|scale, proxyUse?, effects?, solo?, guideLayers?, colorDepth?, frameBlending?, fieldRender?, pulldown?, motionBlur?, timeSpan?: workArea|comp|custom, start?: s, end?: s, duration?: s, frameRate?: fps|null, skipExisting?: bool, storageOverflow?: bool, channels?: rgb|rgba|alpha, color?, bitrate?: kbps, h264Preset?: auto|speed|balanced|quality, webmBitrate?, keyframeInterval?, proresProfile?, exrCompression?, stillBitDepth?, exrBitDepth?, profile?, level?, rateControl?, webmCodec?, audioBitrate?: WebM Opus kbps, opusApplication?, crop?, resize?, audio?: auto|on|off, sampleRate?: Hz (WebM fixed at 48000), audioChannels?, audioFormat?, loop?: bool (values as in setRenderSettings / setOutputModule)}",
             can_add,
             add
         ),
@@ -1520,7 +1528,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Output Module Settings...",
             [],
             None,
-            "{item?|index?|items?: [id, …], module?: n (1 = first), template?: name, format?: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff, channels?: rgb|rgba|alpha, color?: straight|premultiplied, quality?: 1-100, bitrate?: kbps, h264Preset?: speed|balanced|quality, webmBitrate?: bool, keyframeInterval?: frames (0 = auto), proresProfile?: proxy|lt|standard|hq|4444|4444xq, exrCompression?: none|rle|zips|zip|piz|pxr24|b44|b44a|dwaa|dwab (OpenEXR, scan lines; default zip; lossy: pxr24 on float, b44/b44a on half, dwaa/dwab), stillBitDepth?: 8|16 (PNG or TIFF, default 8), exrBitDepth?: half|float (OpenEXR; default float), profile?: main|main10 (HEVC/AV1), level?: auto|4.1, rateControl?: bitrate|quality, webmCodec?: vp9|av1, audioBitrate?: WebM Opus kbps, opusApplication?: audio|voice, crop?: bool|{useRoi?, roi?, top?, left?, bottom?, right?}, cropTop?, cropLeft?, cropBottom?, cropRight?, resize?: bool|{preset?, width?, height?, lockAspect?, quality?: low|high}, resizeWidth?, resizeHeight?, postRenderAction?: none|import|importAndReplace|setProxy, audio?: auto|on|off, sampleRate?: Hz (WebM fixed at 48000), audioChannels?: mono|stereo, audioFormat?: 16|24|32, loop?: bool, output?}",
+            "{item?|index?|items?: [id, …], module?: n (1 = first), template?: name, format?: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff, channels?: rgb|rgba|alpha, color?: straight|premultiplied, quality?: 1-100, bitrate?: kbps, h264Preset?: auto|speed|balanced|quality, webmBitrate?: bool, keyframeInterval?: frames (0 = auto), proresProfile?: proxy|lt|standard|hq|4444|4444xq, exrCompression?: none|rle|zips|zip|piz|pxr24|b44|b44a|dwaa|dwab (OpenEXR, scan lines; default zip; lossy: pxr24 on float, b44/b44a on half, dwaa/dwab), stillBitDepth?: 8|16 (PNG or TIFF, default 8), exrBitDepth?: half|float (OpenEXR; default float), profile?: main|main10 (HEVC/AV1), level?: auto|4.1, rateControl?: bitrate|quality, webmCodec?: vp9|av1, audioBitrate?: WebM Opus kbps, opusApplication?: audio|voice, crop?: bool|{useRoi?, roi?, top?, left?, bottom?, right?}, cropTop?, cropLeft?, cropBottom?, cropRight?, resize?: bool|{preset?, width?, height?, lockAspect?, quality?: low|high}, resizeWidth?, resizeHeight?, postRenderAction?: none|import|importAndReplace|setProxy, audio?: auto|on|off, sampleRate?: Hz (WebM fixed at 48000), audioChannels?: mono|stereo, audioFormat?: 16|24|32, loop?: bool, output?}",
             has_items,
             set_output_module
         ),

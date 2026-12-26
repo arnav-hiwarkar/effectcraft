@@ -249,3 +249,39 @@ fn reused_placement_matches_identity_parent_through_clipping_and_shutter_samplin
         assert_eq!(plain.data, draw(&p).data);
     }
 }
+
+#[test]
+fn a_blurred_layer_leaves_only_where_it_lands_to_requantise() {
+    use crate::color::Region;
+
+    let (mut p, cid, mut comp) = setup();
+    comp.enable_motion_blur = true;
+    let mut parent = solid(&mut p, &comp, [1.0; 3], 10, 10);
+    let mut layer = solid(&mut p, &comp, [1.0, 0.5, 0.0], 20, 10);
+    layer.switches.motion_blur = true;
+    let end = Tick::from_seconds_f64(1.0);
+    parent.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([0.0; 3])), Keyframe::new(end, Value::Vec3([180.0, 40.0, 0.0]))];
+    layer.props.prop_mut("transform/rotation").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Scalar(0.0)), Keyframe::new(end, Value::Scalar(300.0))];
+    let parent_id = parent.id;
+    comp.layers.push(parent);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let ctx = EvalCtx::new(&p, cid, &comp, Tick::from_seconds_f64(0.5));
+    let grey = crate::Image::filled(200, 100, [51.0 / 255.0, 51.0 / 255.0, 51.0 / 255.0, 1.0]);
+    for parent in [None, Some(parent_id)] {
+        layer.parent = parent;
+        for mode in [BlendMode::Normal, BlendMode::Screen, BlendMode::Dissolve] {
+            layer.blend_mode = mode;
+            let mut image = grey.clone();
+            let Region::Rect(left) = r.draw_layer(&ctx, &layer, &mut image, false) else { panic!("{mode:?} {parent:?}: the whole canvas") };
+            let left = left.clamp_to(200, 100);
+            assert!((left.x1 - left.x0) * (left.y1 - left.y0) < 200 * 100 / 4, "{mode:?} {parent:?}: {left:?}");
+            assert_ne!(image, grey, "{mode:?} {parent:?}: it lands on the canvas");
+            for (i, (now, before)) in image.data.iter().zip(&grey.data).enumerate() {
+                let (x, y) = (i as u32 % 200, i as u32 / 200);
+                assert!(now == before || (left.x0..left.x1).contains(&x) && (left.y0..left.y1).contains(&y), "{mode:?} {parent:?}: {x}, {y} outside {left:?}");
+            }
+        }
+    }
+}

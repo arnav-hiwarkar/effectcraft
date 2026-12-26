@@ -135,14 +135,27 @@ impl Renderer<'_> {
     pub fn shared_nested(&self, comp: ItemId, times: &[Tick]) -> Vec<(Tick, LayerId)> {
         use rayon::prelude::*;
         let (Some(_), Some(cache), Some(c)) = (self.job, self.cache, self.project.comp(comp)) else { return vec![] };
-        if !c.layers.iter().any(|l| matches!(l.source, LayerSource::Comp { .. })) {
+        if times.is_empty() || self.active_accel().is_some() || !c.layers.iter().any(|l| matches!(l.source, LayerSource::Comp { .. })) {
+            return vec![];
+        }
+        // Only precomp sources can yield either nested key. Choose the
+        // candidates once, before asking any layer for animated values.
+        let any_solo = c.any_solo();
+        let candidate = |l: &&Layer| {
+            matches!(l.source, LayerSource::Comp { .. })
+                && self.includes_video(l, any_solo)
+                && !l.switches.adjustment
+                && self.quality(l) != Quality::Wireframe
+                && !crate::fx_host::has_essential_overrides(l)
+        };
+        let candidates: Vec<_> = c.layers.iter().rev().filter(candidate).collect();
+        if candidates.is_empty() {
             return vec![];
         }
         let shown = |t: &Tick| -> Vec<(u64, Tick, LayerId)> {
             let ctx = self.ctx(comp, c, *t);
-            // (a wireframe shows no picture, and what it stands for may not be readable)
-            let drawn = |l: &&Layer| ctx.opacity(l) as f32 > 0.0 && self.quality(l) != Quality::Wireframe && self.collapsed(&ctx, l).is_none();
-            let layers = self.visible_layers(&ctx).into_iter().filter(drawn);
+            let drawn = |l: &&Layer| l.is_active_at(*t) && ctx.opacity(l) as f32 > 0.0 && self.collapsed(&ctx, l).is_none();
+            let layers = candidates.iter().copied().filter(drawn);
             layers.filter_map(|l| Some((self.nested_content_key(&ctx, l).or_else(|| self.nested_source_key(&ctx, l))?, *t, l.id))).collect()
         };
         let mut wanted: HashMap<u64, u32> = HashMap::new();
