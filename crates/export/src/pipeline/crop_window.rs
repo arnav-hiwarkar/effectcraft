@@ -1,7 +1,11 @@
 //! The renderer sees only real source pixels. Transparent padding is in
 //! output coordinates and must never participate in field selection.
 
-use super::{BitDepth, Image, PxRect};
+use craft_video::prores::ChromaFormat;
+use effectcraft_project::render_queue::{Channels, OutputFormat};
+
+use super::{BitDepth, Comp, Cx, Image, Input, Pixels, PxRect, Stage};
+use crate::deep::{Crop, Source};
 
 #[derive(Clone, Copy)]
 pub(super) struct Window {
@@ -43,11 +47,15 @@ impl Window {
         img.width == self.source.x1 - self.source.x0 && img.height == self.source.y1 - self.source.y0
     }
 
+    fn origin(self) -> (i32, i32) {
+        let (x, y) = self.offset;
+        (-(x as i32), -(y as i32))
+    }
+
     /// Place the source directly in the visible grid. Chroma phase is
     /// anchored to the output, including an odd left or top pad.
     pub(super) fn main10(self, img: &Image, bg: [f32; 3], coded: (u32, u32)) -> Option<effectcraft_raster::yuv::Planes<u16>> {
-        let (x, y) = self.offset;
-        crate::deep::sink::unscaled(img, bg, (-(x as i32), -(y as i32)), self.size, coded)
+        crate::deep::sink::unscaled(img, bg, self.origin(), self.size, coded)
     }
 
     pub(super) fn finish(self, img: Image) -> Image {
@@ -64,5 +72,46 @@ impl Window {
             dst[x as usize..][..src.len()].copy_from_slice(src);
         }
         out
+    }
+}
+
+impl Cx<'_> {
+    pub(super) fn use_master_crop(&self) -> bool {
+        self.cpu_sink
+            && self.output.format == OutputFormat::ProRes
+            && self.output.crop.enabled
+            && !self.output.resize.enabled
+            && self.project.settings.bit_depth != BitDepth::Bpc8
+            && self.frame_times.is_none()
+            && !self.deferred()
+            && self.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu)
+    }
+
+    /// Keep the original source and alpha precision until the existing
+    /// 4:2:2 or 4:4:4:4 conversion. Only packed planes leave the render slot.
+    pub(super) fn cropped_masters(&self, comp: &Comp, ks: Vec<u64>, (channels, w, h): (Channels, u32, u32), chroma: ChromaFormat) -> Vec<Pixels> {
+        let draw = |k, on| {
+            let (img, window) = effectcraft_render::passes::block_on(self.render_window(comp, k, on));
+            let (origin, visible) = match window {
+                Some(window) => (window.origin(), window.size),
+                None => {
+                    // A full draw can include adjustments, effects and footage.
+                    // Crop only after the renderer has resolved those inputs.
+                    let scale = self.output_scale();
+                    let (top, left, _, _) = self.output.crop.edges(img.width, img.height, scale);
+                    ((left, top), self.output.frame_size(img.width, img.height, scale))
+                }
+            };
+            if origin == (0, 0) && visible == (img.width, img.height) {
+                return Input::ProRes(chroma).pack(self, comp, &img, channels, w, h);
+            }
+            let crop = Crop { img: &img, origin, visible };
+            let source = Source { img: &crop, channels, mode: self.output.alpha_mode, bg: comp.background };
+            Pixels::ProRes(source.prores(w, h, chroma))
+        };
+        self.timed(Stage::Render, || {
+            self.draw_nested(comp, &ks);
+            self.render_frames(ks, draw, |_, pixels| pixels)
+        })
     }
 }

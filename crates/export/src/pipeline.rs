@@ -3086,6 +3086,7 @@ impl<'a> Cx<'a> {
             // Deferred readbacks (a browser worker) keep their pass-based path: no blocking there.
             (Some(source), _) if channels == Channels::Rgb && !self.deferred() => self.yuv420_frames(comp, ks, (w, h), source, std::convert::identity, render),
             (_, Input::ProRes(chroma)) if self.can_pack_master(comp, (w, h)) => self.master_frames(comp, ks, (channels, w, h), chroma),
+            (_, Input::ProRes(chroma)) if self.use_master_crop() => self.cropped_masters(comp, ks, (channels, w, h), chroma),
             _ => match self.movie_pack(comp, (channels, w, h), input) {
                 Some(to) => self.movie_bytes(comp, ks, (channels, w, h), to),
                 None => self.frames(comp, ks, render).await,

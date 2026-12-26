@@ -197,3 +197,41 @@ fn padded_regions_still_require_a_small_nonempty_local_draw() {
         assert!(matches!(sample, Sample::Full(_)), "{crop:?} adjustment {adjustment}");
     }
 }
+
+#[test]
+fn deep_master_crop_matches_materialized_fields_for_clipped_and_full_draws() {
+    use craft_video::prores::ChromaFormat::{Yuv422, Yuv444};
+
+    let (mut project, id) = artwork();
+    let settings = RenderSettings { field_render: FieldRender::LowerFirst, ..Default::default() };
+    let padded = Crop { enabled: true, top: 13, left: -1, right: 55, bottom: 39, ..Default::default() };
+    let wide = Crop { enabled: true, top: 1, left: 3, bottom: 3, right: 5, ..Default::default() };
+    for (depth, crop, channels, alpha_mode, chroma) in [
+        (BitDepth::Bpc16, padded, Channels::Rgb, AlphaMode::Straight, Yuv422),
+        (BitDepth::Bpc32, padded, Channels::Rgba, AlphaMode::Premultiplied, Yuv444),
+        (BitDepth::Bpc32, wide, Channels::Rgba, AlphaMode::Straight, Yuv444),
+        (BitDepth::Bpc16, wide, Channels::Alpha, AlphaMode::Straight, Yuv422),
+    ] {
+        project.settings.bit_depth = depth;
+        let output = OutputModule { crop, channels, alpha_mode, ..OutputModule::for_format(OutputFormat::ProRes) };
+        let job = job(&project, id, &settings, &output);
+        let mut full = Cx::new(&job);
+        full.clip_crop = false;
+        full.cpu_sink = false;
+        let comp = full.comp().unwrap();
+        let (w, h) = output.output_size(comp, &settings);
+        let input = Input::ProRes(chroma);
+        let expected = input.pack(&full, comp, &full.frame(comp, 3), channels, w, h);
+        let Pixels::ProRes(Ok(reference)) = expected else { panic!("expected deep master") };
+        for clip in [false, true] {
+            let mut direct = Cx::new(&job);
+            direct.clip_crop = clip;
+            direct.cpu_sink = true;
+            direct.decide_as_kept(crate::JobRenderer::Cpu);
+            assert!(direct.use_master_crop());
+            let frames = block_on(direct.movie_frames(direct.comp().unwrap(), vec![3], &Held::new(), (channels, w, h), input));
+            let Pixels::ProRes(Ok(actual)) = frames[0].as_ref() else { panic!("lost deep master") };
+            assert_eq!((&actual.y, &actual.cb, &actual.cr, &actual.alpha), (&reference.y, &reference.cb, &reference.cr, &reference.alpha));
+        }
+    }
+}
