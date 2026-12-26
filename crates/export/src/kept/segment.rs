@@ -150,6 +150,12 @@ impl Stream<'_, '_> {
 
     /// All samples are owned before submission, so validate them in one pass.
     pub(super) fn buffered_group(&self, read: Read, repeated: bool) -> Result<EncodedUnit, GroupMissStage> {
+        self.buffered_group_with_proof(read, repeated).map(|(unit, _)| unit)
+    }
+
+    /// A sequence keeping the bytes across callbacks must recheck the
+    /// evidence from this exact read, even after the disk entry is replaced.
+    pub(super) fn buffered_group_with_proof(&self, read: Read, repeated: bool) -> Result<(EncodedUnit, usize), GroupMissStage> {
         let cache = self.kept.cache;
         let generation = cache.drop_generation();
         if cache.is_dropping() {
@@ -164,8 +170,8 @@ impl Stream<'_, '_> {
         if repeated && !sources.matches_files(proofs.originals.get(&read.key).ok_or(GroupMissStage::OriginalMissing)?) {
             return Err(GroupMissStage::SourcesDiffer);
         }
-        proofs.retain(sources).ok_or(GroupMissStage::ProofBudget)?;
-        Ok(unit)
+        let proof = proofs.retain(sources).ok_or(GroupMissStage::ProofBudget)?;
+        Ok((unit, proof))
     }
 
     pub(super) fn segment(&self, Read { key, bytes, packets: count }: Read) -> Option<Box<Segment>> {
@@ -246,7 +252,7 @@ mod tests {
     use effectcraft_time::{FrameRate, Tick};
 
     use super::*;
-    use crate::kept::{Runs, StreamPlan};
+    use crate::kept::{RepeatFile, Runs, StreamPlan};
     use crate::{Cx, Job, JobOptions};
 
     #[test]
@@ -467,6 +473,43 @@ mod tests {
     }
 
     #[test]
+    fn first_export_loads_one_verified_file_across_repeat_windows_and_keeps_holes() {
+        with_frames(25, |original, _| {
+            let cache = original.kept.cache;
+            let output = OutputModule::for_format(OutputFormat::PngSequence);
+            let job = Job {
+                output: &output,
+                options: JobOptions { strict_footage: true, kept: Some(cache), ..Default::default() },
+                ..*original.cx.job
+            };
+            let cx = Cx::new(&job);
+            let mut stream = Stream::new(&cx, cx.comp().unwrap(), StreamPlan::independent(25), || "test".into()).unwrap();
+            stream.sequence_generation = Some(cache.drop_generation());
+            stream.kept.note(0, ReadFiles::default());
+            stream.put_file(&[0], &[7, 8]);
+            cache.flush();
+
+            let earlier = Default::default();
+            let mut replay = RepeatFile::default();
+            let before = cache.stats().hits;
+            for start in (1..25).step_by(3) {
+                let frames = [start, start + 1, start + 2];
+                let mut recent = stream.recent_files(&frames, &earlier);
+                // No capture for the middle destination. It must still be
+                // rendered even when both its neighbours have identical bytes.
+                recent.remove(&frames[1]);
+                let files = replay.batch(&stream, &frames, &earlier, &recent).unwrap();
+                assert_eq!(files, [Some(&[7, 8][..]), None, Some(&[7, 8][..])]);
+            }
+            assert_eq!(cache.stats().hits - before, 1);
+            let recent = stream.recent_files(&[24], &earlier);
+            let _ = cache.clear();
+            assert!(replay.batch(&stream, &[24], &earlier, &recent).is_none());
+            assert!(!stream.kept.replay_valid());
+        });
+    }
+
+    #[test]
     fn a_first_export_can_revisit_a_file_but_cannot_adopt_another_exports_sources() {
         with_stream(|original, source| {
             let cache = original.kept.cache;
@@ -500,14 +543,26 @@ mod tests {
                 assert!(probe(true).is_none());
                 probe(false).unwrap()
             };
+            let mut replay = RepeatFile::default();
+            let earlier = Default::default();
+            if cfg!(unix) {
+                assert_eq!(replay.batch(&stream, &[2], &earlier, &recent).unwrap(), [Some(&[7, 8][..])]);
+            }
             assert_eq!(replacement.packets[0].data, [7, 8]);
             replacement.packets[0].data[0] ^= 1;
             assert!(cache.put_encoded(key, replacement, &ReadFiles::default(), cache.drop_generation(), std::time::SystemTime::now()));
             cache.flush();
             assert!(cache.holds_encoded(key));
             assert!(probe(true).is_none());
+            if cfg!(unix) {
+                // A new reader must reject the replacement. The old reader
+                // still owns the original pixels and their original evidence.
+                assert!(RepeatFile::default().batch(&stream, &[4], &earlier, &recent).is_none());
+                assert_eq!(replay.batch(&stream, &[4], &earlier, &recent).unwrap(), [Some(&[7, 8][..])]);
+            }
             assert!(stream.kept.replay_valid());
             cache.drop_files([source]);
+            assert!(replay.batch(&stream, &[4], &earlier, &recent).is_none());
             assert!(!stream.can_repeat_files());
             assert!(!stream.kept.replay_valid(), "the first hit must keep its own evidence");
         });

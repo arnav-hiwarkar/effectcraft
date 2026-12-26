@@ -661,8 +661,8 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                     Some(cx.write_frame(&place, data))
                 };
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Some(files) = replay.batch(stream, &ks, &earlier) {
-                    return ks.par_iter().zip(files.into_par_iter()).map(|(&k, data)| write(k, data)).collect();
+                if let Some(files) = replay.batch(stream, &ks, &earlier, &recent) {
+                    return ks.par_iter().zip(files.into_par_iter()).map(|(&k, data)| write(k, data?)).collect();
                 }
                 let mut pending = ks.as_slice();
                 let mut results = Vec::with_capacity(ks.len());
