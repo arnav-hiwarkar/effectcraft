@@ -917,3 +917,68 @@ fn a_cached_styled_layer_lists_the_files_of_its_cached_buffers() {
     assert!(std::sync::Arc::ptr_eq(&hit.body, &first.body), "the cached body");
     assert!(!hit.files.is_complete(), "{:?}", hit.files);
 }
+
+#[test]
+fn cropped_style_stacks_match_full_backdrops_and_isolation_bitwise() {
+    use crate::color::Region;
+    use effectcraft_color::BlendMode;
+    use effectcraft_project::{MatteKind, TrackMatte};
+
+    let mut p = Project::default();
+    let mut comp = Comp::new(321, 181, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+    comp.enable_motion_blur = true;
+    (comp.shutter_angle, comp.shutter_phase) = (360.0, 0.0);
+    (comp.motion_blur_samples, comp.motion_blur_adaptive_limit) = (5, 5);
+    let mut matte = solid(&mut p, &comp, [0.3, 0.8, 0.6], 17, 35);
+    matte.switches.video = false;
+    let mut title = solid(&mut p, &comp, [0.7, 0.25, 0.4], 27, 13);
+    title.props.prop_mut("transform/rotation").unwrap().value = Value::Scalar(12.75);
+    title.props.prop_mut("transform/position").unwrap().keys = vec![
+        Keyframe::new(Tick::ZERO, Value::Vec3([147.5, 94.25, 0.0])),
+        Keyframe::new(FrameRate::FPS_30.tick_of(1), Value::Vec3([171.125, 87.5, 0.0])),
+    ];
+    for style in ["gradientOverlay", "outerGlow", "dropShadow"] {
+        add(&mut p, &comp, &mut title, style);
+    }
+    set(&mut title, "outerGlow/size", Value::Scalar(3.0));
+    set(&mut title, "dropShadow/size", Value::Scalar(2.0));
+    set(&mut title, "dropShadow/distance", Value::Scalar(7.0));
+    set(&mut title, "blendingOptions/advancedBlending/red", Value::Bool(false));
+    comp.layers.extend([matte, title]);
+    let cid = p.add_item("Cropped styles", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+    let mut backdrop = Image::new(321, 181);
+    for (i, px) in backdrop.data.iter_mut().enumerate() {
+        *px = [(i % 13) as f32 / 31.0, -0.0, 0.12, 0.53 + (i % 7) as f32 / 20.0];
+    }
+    for (moving, mode, preserve, masked) in [
+        (false, BlendMode::Normal, false, false),
+        (true, BlendMode::Screen, false, false),
+        (true, BlendMode::Multiply, true, false),
+        (true, BlendMode::Screen, false, true),
+        (false, BlendMode::Dissolve, false, false),
+        (false, BlendMode::StencilAlpha, false, false),
+    ] {
+        let mut layer = ctx.comp.layers[1].clone();
+        layer.switches.motion_blur = moving;
+        layer.blend_mode = mode;
+        layer.preserve_transparency = preserve;
+        layer.track_matte = masked.then_some(TrackMatte { layer: ctx.comp.layers[0].id, kind: MatteKind::LumaInverted });
+        let st = r.styled_to_blend(r.styled(&ctx, &layer, None).unwrap());
+        assert_eq!(r.styled_placement(&ctx, &layer, &st).samples > 1, moving);
+        let (mut actual, mut full) = (backdrop.clone(), backdrop.clone());
+        let changed = r.composite_styled(&ctx, &layer, &st, &mut actual, 0.61, true);
+        r.composite_styled(&ctx, &layer, &st, &mut full, 0.61, false);
+        if matches!(mode, BlendMode::Dissolve | BlendMode::StencilAlpha) {
+            assert_eq!(changed, Region::Full);
+        } else {
+            let Region::Rect(rect) = changed else { panic!("expected a compact style stack") };
+            assert!(rect.x0 > 0 && rect.y0 > 0 && rect.x1 < actual.width && rect.y1 < actual.height);
+        }
+        assert_ne!(full.data, backdrop.data);
+        for (i, (a, b)) in actual.data.iter().zip(&full.data).enumerate() {
+            assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "{mode:?}, preserve {preserve}, matte {masked}, pixel {i}");
+        }
+    }
+}
