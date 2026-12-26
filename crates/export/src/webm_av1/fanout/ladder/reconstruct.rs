@@ -76,3 +76,34 @@ pub(super) fn refine(source: &Image, output: &mut Image) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projection_reduces_error_at_a_bright_edge_without_clipping_hdr_or_changing_coverage() {
+        let mut source = Image::filled(3, 1, [0.0, 0.0, 0.0, 1.0]);
+        source.set(1, 0, [2.0, 1.0, 0.5, 1.0]);
+        let mut output = Image::filled(6, 1, [0.25, 0.125, 0.0, 1.0]);
+        output.set(2, 0, [1.0, 0.5, 0.25, 1.0]);
+        output.set(3, 0, [1.0, 0.5, 0.25, 1.0]);
+        let error = |image: &Image| {
+            source
+                .data
+                .iter()
+                .zip(image.data.chunks_exact(2))
+                .map(|(p, taps)| (p[0] - 0.5 * (taps[0][0] + taps[1][0])).abs())
+                .sum::<f32>()
+        };
+        let before = error(&output);
+        refine(&source, &mut output);
+        assert!(error(&output) < before);
+        assert!(output.data[2][0] > 1.0);
+        assert!(output.data.iter().all(|p| (0.0..=2.0).contains(&p[0]) && p[3] == 1.0));
+        output.set(2, 0, [0.1, 0.0, 0.0, 0.5]);
+        let edge = output.data[2..4].to_vec();
+        refine(&source, &mut output);
+        assert_eq!(output.data[2..4], edge);
+    }
+}

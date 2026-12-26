@@ -92,7 +92,9 @@ impl Rung {
         let codes = output_codes(&job.project.settings, output.channels);
         let encoder = Av1::new(w, h, rate, output, codes)?;
         let video = video_track("V_AV1", Some(&encoder.av1c()), rate, w, h, false, codes);
-        let writer = Writer::new(job, output, path, &video, rate, total)?;
+        let mut writer = Writer::new(job, output, path, &video, rate, total)?;
+        // Publication must still target this particular rate and resize.
+        writer.stage.recipe = Some(Box::new(output.clone()));
         // All rungs share a snapshot, span and admission clock. Opus always
         // mixes at 48 kHz, independent of the saved PCM format and rate.
         // Only share when both tracks are present and every encoder input
@@ -426,10 +428,12 @@ async fn run(
         && job.options.log == crate::RenderLog::ErrorsOnly
         && job.sink.is_none()
         && job.accel.is_none();
-    let reconstruct_leader = superres && job.output.resize.enabled && job.output.resize.quality == ResizeQuality::High && {
+    let reconstruct_leader = if superres && job.output.resize.enabled && job.output.resize.quality == ResizeQuality::High {
         let mut source = job.output.clone();
         source.resize.enabled = false;
         reconstruct::enlargement(source.output_size(comp, job.settings), job.output.output_size(comp, job.settings))
+    } else {
+        false
     };
     if targets.is_empty() && !reconstruct_leader {
         return crate::export_continuous_async(job, progress).await.map(|report| (report, vec![]));
