@@ -49,6 +49,8 @@ use crate::reads::ReadFiles;
 
 #[cfg(test)]
 mod encoded_tests;
+#[cfg(not(target_arch = "wasm32"))]
+mod encoded_writer;
 mod entry_files;
 pub use entry_files::{EntryFile, EntryFiles, EntryStamp};
 
@@ -423,6 +425,9 @@ impl Payload {
                     return;
                 }
                 let Some(len) = encoded_payload_len(&files, &unit) else { return };
+                #[cfg(not(target_arch = "wasm32"))]
+                cache.stage_entry(kind, key, len, |size| encoded_writer::prepare(size, key, format, files, unit));
+                #[cfg(target_arch = "wasm32")]
                 cache.write_entry(kind, key, format, len, |out| {
                     files.encode(out);
                     out.extend_from_slice(&key.to_le_bytes());
@@ -1062,8 +1067,13 @@ impl Hash128 {
     }
 }
 
+const CHECKSUM_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
 fn checksum(data: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    checksum_extend(CHECKSUM_SEED, data)
+}
+
+fn checksum_extend(mut h: u64, data: &[u8]) -> u64 {
     for &b in data {
         h ^= b as u64;
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
@@ -1824,6 +1834,20 @@ impl DiskCache {
 
     /// Append exactly `payload_len` bytes into the sealed entry after the size check.
     fn write_entry(&self, kind: Kind, key: u128, format: u8, payload_len: usize, append: impl FnOnce(&mut Vec<u8>)) {
+        use std::io::Write;
+
+        self.stage_entry(kind, key, payload_len, |_| {
+            let data = try_seal_format(kind, format, payload_len, append)?;
+            Some(move |file: &mut std::fs::File| file.write_all(&data))
+        });
+    }
+
+    /// Reserve memory before creating a stage. Only a complete, successful write
+    /// may replace an old file, and only the creator may clean up a failed stage.
+    fn stage_entry<W>(&self, kind: Kind, key: u128, payload_len: usize, prepare: impl FnOnce(usize) -> Option<W>)
+    where
+        W: FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+    {
         // (a folder being deleted takes nothing new: see `pending_name`)
         if (kind != Kind::Encoded && self.contains(kind, key)) || pending(&self.dir, kind) {
             return;
@@ -1835,36 +1859,36 @@ impl DiskCache {
             return;
         }
         // An entry that cannot fit would be evicted straight away (asked before it is sealed).
-        if payload_len.saturating_add(16) as u64 > self.limit_bytes() {
+        let Some(size) = payload_len.checked_add(16) else { return };
+        if size as u64 > self.limit_bytes() {
             return;
         }
         // (no memory for the sealed entry just now: it isn't written; a plane is decoded from its
         // file next time)
-        let Some(data) = try_seal_format(kind, format, payload_len, append) else { return };
+        let Some(write) = prepare(size) else { return };
         // Stage an encoded piece without evicting good entries for a write that
         // may still fail. Skip it if staging would eat into the disk reserve.
         if kind == Kind::Encoded {
             let cap = self.disk_cap.load(Ordering::Relaxed);
-            if cap != u64::MAX && self.stats().bytes.saturating_add(data.len() as u64) > cap {
+            if cap != u64::MAX && self.stats().bytes.saturating_add(size as u64) > cap {
                 return;
             }
         } else {
-            self.evict_to(self.limit_bytes().saturating_sub(data.len() as u64));
+            self.evict_to(self.limit_bytes().saturating_sub(size as u64));
         }
         let n = self.tmp_counter.fetch_add(1, Ordering::Relaxed);
         let tmp = parent.join(format!("{key:032x}.tmp.{}.{n}", std::process::id()));
         let written = if kind == Kind::Encoded {
             // Two caches opened on the same folder can choose the same name.
-            use std::io::Write;
             match std::fs::File::create_new(&tmp) {
-                Ok(mut file) => file.write_all(&data),
+                Ok(mut file) => write(&mut file),
                 Err(e) => {
                     self.write_failed(&e);
                     return;
                 }
             }
         } else {
-            std::fs::write(&tmp, &data)
+            std::fs::File::create(&tmp).and_then(|mut file| write(&mut file))
         };
         #[cfg(test)]
         self.at(At::WriteBeforePublish);
@@ -1877,11 +1901,11 @@ impl DiskCache {
             // The old index record now names the newly published file. Never
             // select that path as a victim while making room for its new size.
             self.forget(kind, key);
-            self.evict_to(self.limit_bytes().saturating_sub(data.len() as u64));
+            self.evict_to(self.limit_bytes().saturating_sub(size as u64));
         }
         self.writes.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut g) = self.index.lock() {
-            g.insert(kind, key, data.len() as u64);
+            g.insert(kind, key, size as u64);
         }
     }
 
@@ -2585,7 +2609,7 @@ fn unit_fits(unit: &EncodedUnit) -> bool {
     !unit.is_empty() && bytes <= MAX_ENTRY_BYTES
 }
 
-/// Size the source list, key and piece before reserving the single output buffer.
+/// Size the source list, key and piece before staging the entry.
 fn encoded_payload_len(files: &EntryFiles, unit: &EncodedUnit) -> Option<usize> {
     let list = files.files().iter().try_fold(4usize, |len, file| {
         // EntryFiles::encode writes a path length, the path, a tag and the stamp fields.
@@ -2603,6 +2627,7 @@ fn encoded_payload_len(files: &EntryFiles, unit: &EncodedUnit) -> Option<usize> 
 
 /// Append each packet after its length (`u32`), key flag, offset and place. Release its
 /// data as soon as it has been copied into the sealed entry.
+#[cfg(any(test, target_arch = "wasm32"))]
 fn encode_unit(out: &mut Vec<u8>, unit: EncodedUnit) {
     out.extend_from_slice(&(unit.packets.len() as u32).to_le_bytes());
     for p in unit.packets {
@@ -2631,7 +2656,7 @@ fn read_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
     (file.read(&mut [0]).ok()? == 0).then_some(bytes)
 }
 
-/// The piece [`encode_unit`] wrote; `None` when it is damaged.
+/// Decode the packet records, returning `None` when the piece is damaged.
 fn decode_unit(p: &[u8]) -> Option<EncodedUnit> {
     fn take<'a>(p: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
         let (head, rest) = p.split_at_checked(n)?;
@@ -2919,8 +2944,7 @@ thread_local! {
     /// Allocations [`zeroed`] refuses on this thread: those over this many bytes (tests: memory
     /// the system can't give).
     static NO_MEMORY_OVER: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
-    /// Sealed entries [`try_seal_format`] can't get memory for on this thread: those over this
-    /// many bytes (tests).
+    /// Refuse sealed entries above this logical file size on this thread, even when streamed.
     static NO_SEAL_OVER: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
     /// Called by [`DiskCache::link_frame`] on this thread with the cache and the key linked
     /// from, once the temporary file is made and before it is published (tests: what happens

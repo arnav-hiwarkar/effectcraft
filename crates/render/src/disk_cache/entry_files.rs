@@ -134,33 +134,43 @@ impl EntryFiles {
 
     /// Appends the list to `out` in little-endian binary form.
     pub(super) fn encode(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&(self.0.len() as u32).to_le_bytes());
+        self.encode_parts(|part| {
+            out.extend_from_slice(part);
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap_or_else(|never| match never {});
+    }
+
+    /// Append fields in the same order to a contiguous entry or a bounded writer.
+    pub(super) fn encode_parts<E>(&self, mut append: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
+        append(&(self.0.len() as u32).to_le_bytes())?;
         for f in &self.0 {
-            out.extend_from_slice(&(f.path.len() as u32).to_le_bytes());
-            out.extend_from_slice(f.path.as_bytes());
+            append(&(f.path.len() as u32).to_le_bytes())?;
+            append(f.path.as_bytes())?;
             match f.stamp {
                 EntryStamp::Native { len, modified } => {
-                    out.push(0);
-                    out.extend_from_slice(&len.to_le_bytes());
-                    out.push(u8::from(modified.is_some()));
-                    out.extend_from_slice(&modified.unwrap_or(0).to_le_bytes());
+                    append(&[0])?;
+                    append(&len.to_le_bytes())?;
+                    append(&[u8::from(modified.is_some())])?;
+                    append(&modified.unwrap_or(0).to_le_bytes())?;
                 }
                 EntryStamp::Virtual { len, hash } => {
-                    out.push(1);
-                    out.extend_from_slice(&len.to_le_bytes());
-                    out.extend_from_slice(&hash.to_le_bytes());
+                    append(&[1])?;
+                    append(&len.to_le_bytes())?;
+                    append(&hash.to_le_bytes())?;
                 }
-                EntryStamp::Missing => out.push(2),
+                EntryStamp::Missing => append(&[2])?,
                 EntryStamp::Settled { len, modified, changed, number } => {
-                    out.push(3);
-                    out.extend_from_slice(&len.to_le_bytes());
-                    out.push(u8::from(modified.is_some()));
-                    out.extend_from_slice(&modified.unwrap_or(0).to_le_bytes());
-                    out.extend_from_slice(&changed.to_le_bytes());
-                    out.extend_from_slice(&number.to_le_bytes());
+                    append(&[3])?;
+                    append(&len.to_le_bytes())?;
+                    append(&[u8::from(modified.is_some())])?;
+                    append(&modified.unwrap_or(0).to_le_bytes())?;
+                    append(&changed.to_le_bytes())?;
+                    append(&number.to_le_bytes())?;
                 }
             }
         }
+        Ok(())
     }
 
     /// The list at the start of `p` and what follows it; `None` when it is damaged.
