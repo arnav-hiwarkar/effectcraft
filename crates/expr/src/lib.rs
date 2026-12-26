@@ -268,8 +268,8 @@ fn evaluate_out(
         frame.graph = Some(std::sync::Arc::clone(graph));
     }
     for req in [Req::CompInfo { comp }, Req::LayerInfo { comp, layer: layer.id.0 }, Req::PropInfo { comp, layer: layer.id.0, path: path.clone() }] {
-        let resp = resolver.resolve(&req);
-        frame.memo.insert(req, runtime::Answer { resp, asked: false, foreseen: false });
+        let (resp, keys) = resolver.for_frame(&req);
+        frame.memo.insert(req, runtime::Answer { resp, keys, asked: false, foreseen: false });
     }
     let now = host::secs(begin.time);
     foresee::answer(&resolver, text, now, &mut frame);
@@ -298,11 +298,19 @@ fn evaluate_out(
             }
             Run::Pending => {
                 missed = true;
-                let misses = FRAMES.with(|f| f.borrow_mut().get_mut(depth).map(|fr| std::mem::take(&mut fr.misses)).unwrap_or_default());
+                let (misses, saved) = FRAMES.with(|f| {
+                    f.borrow_mut().get_mut(depth).map(|fr| (std::mem::take(&mut fr.misses), fr.foreseen)).unwrap_or_default()
+                });
                 for m in misses {
                     // May evaluate other expressions (nested frames above ours).
-                    let r = resolver.resolve(&m);
-                    FRAMES.with(|f| f.borrow_mut().get_mut(depth).map(|fr| fr.memo.insert(m, runtime::Answer { resp: r, asked: true, foreseen: false })));
+                    let (resp, keys) = resolver.for_frame(&m);
+                    let answer = runtime::Answer { resp, keys, asked: true, foreseen: false };
+                    FRAMES.with(|f| f.borrow_mut().get_mut(depth).map(|fr| fr.memo.insert(m, answer)));
+                }
+                // A late miss must not restart a script whose earlier direct
+                // reads already spent its remaining logical passes.
+                if pass + saved + 1 >= MAX_PASSES {
+                    break;
                 }
             }
         }

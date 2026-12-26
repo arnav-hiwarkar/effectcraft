@@ -772,46 +772,6 @@ mod matrix_tests {
     use crate::provider::{FORMATS, Surface};
 
     #[test]
-    fn cq_expands_only_the_static_prefix_and_keeps_the_movie_boundary() {
-        let install = Install {
-            modes: Modes::Default,
-            mf_compact: false,
-            hold_frames: None,
-            api: "nvenc",
-            rate: Rate::Vbr,
-            trial: Trial::Off,
-            intel_trial: None,
-            reorder: false,
-            file: File::open(std::env::current_exe().unwrap()).unwrap(),
-            node: None,
-        };
-        for (profile, depth) in [("main", 8), ("main10", 10)] {
-            let mut plan: Open = serde_json::from_value(json!({
-                "job":1,"device":"nvenc","codec":"hevc","profile":profile,"bit_depth":depth,
-                "width":3840,"height":2160,"rate":[30000,1001],"bitrate_kbps":0,"keyint":60,
-                "nvenc_cq":{"quality":19,"peak_kbps":35000},
-                "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},"slots":[]
-            }))
-            .unwrap();
-            let cmd = install.command(&plan, Trial::Off).unwrap();
-            let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
-            let arg = |key: &str| args.windows(2).find(|p| p[0] == key).map(|p| p[1]).unwrap();
-            let filter = arg("-vf");
-            let copies = filter.split(':').next().unwrap().strip_prefix("tpad=start=").unwrap().parse::<u64>().unwrap();
-            assert!(filter.contains("start_mode=clone"));
-            assert_eq!(install.probe_inputs(&plan), 1);
-            assert_eq!(copies + 1, install.preroll());
-            assert!(arg("-force_key_frames").contains(&format!("gte(n,{})", copies + 1)));
-            assert_eq!((arg("-rc"), arg("-cq"), arg("-b:v"), arg("-maxrate:v")), ("vbr", "19", "0", "35000k"));
-            assert!(!args.contains(&"-qp"));
-            plan.nvenc_cq = None;
-            plan.bitrate_kbps = 12000;
-            assert_eq!(install.probe_inputs(&plan), install.preroll());
-            assert!(!install.command(&plan, Trial::Off).unwrap().get_args().any(|s| s == "-vf"));
-        }
-    }
-
-    #[test]
     fn vaapi_hold_expands_only_the_final_uploaded_picture_and_requires_an_exact_count() {
         for count in ["0", "1", "601", "-1", "2,scale=1", "999999999999999999999"] {
             assert!(hold_length("vaapi", Some(&format!("--vaapi-hold={count}")), false).is_err());
@@ -910,6 +870,46 @@ mod matrix_tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn cq_expands_only_the_static_prefix_and_keeps_the_movie_boundary() {
+        let install = Install {
+            modes: Modes::Default,
+            mf_compact: false,
+            hold_frames: None,
+            api: "nvenc",
+            rate: Rate::Vbr,
+            trial: Trial::Off,
+            intel_trial: None,
+            reorder: false,
+            file: File::open(std::env::current_exe().unwrap()).unwrap(),
+            node: None,
+        };
+        for (profile, depth) in [("main", 8), ("main10", 10)] {
+            let mut plan: Open = serde_json::from_value(json!({
+                "job":1,"device":"nvenc","codec":"hevc","profile":profile,"bit_depth":depth,
+                "width":3840,"height":2160,"rate":[30000,1001],"bitrate_kbps":0,"keyint":60,
+                "nvenc_cq":{"quality":19,"peak_kbps":35000},
+                "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},"slots":[]
+            }))
+            .unwrap();
+            let cmd = install.command(&plan, Trial::Off).unwrap();
+            let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+            let arg = |key: &str| args.windows(2).find(|p| p[0] == key).map(|p| p[1]).unwrap();
+            let filter = arg("-vf");
+            let copies = filter.split(':').next().unwrap().strip_prefix("tpad=start=").unwrap().parse::<u64>().unwrap();
+            assert!(filter.contains("start_mode=clone"));
+            assert_eq!(install.probe_inputs(&plan), 1);
+            assert_eq!(copies + 1, install.preroll());
+            assert!(arg("-force_key_frames").contains(&format!("gte(n,{})", copies + 1)));
+            assert_eq!((arg("-rc"), arg("-cq"), arg("-b:v"), arg("-maxrate:v")), ("vbr", "19", "0", "35000k"));
+            assert!(!args.contains(&"-qp"));
+            plan.nvenc_cq = None;
+            plan.bitrate_kbps = 12000;
+            assert_eq!(install.probe_inputs(&plan), install.preroll());
+            assert!(!install.command(&plan, Trial::Off).unwrap().get_args().any(|s| s == "-vf"));
         }
     }
 
