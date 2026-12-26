@@ -1153,7 +1153,17 @@ impl Repeats<'_> {
         // A render window can end inside a hold even when the next renderer
         // returns a fresh allocation. Check the seam before the interior so
         // the full-comparison backoff sees changes in display order.
-        let mut equal = |a: &Arc<Pixels>, b: &Arc<Pixels>| Arc::ptr_eq(a, b) || self.compare.as_mut().is_some_and(|c| c.equal(a, b));
+        let mut equal = |a: &Arc<Pixels>, b: &Arc<Pixels>| {
+            Arc::ptr_eq(a, b)
+                || self.compare.as_mut().is_some_and(|c| {
+                    // Charge full-plane reads even when this batch never enters
+                    // encode_batch. Emitting the held packet is timed separately.
+                    let started = Instant::now();
+                    let same = c.equal(a, b);
+                    encoded(started);
+                    same
+                })
+        };
         let carry = self.last.take().and_then(|(picture, packet)| equal(&picture, frames.first()?).then_some(packet));
         let mut runs = frames.chunk_by(equal).peekable();
         if let (Some(packet), Some(run)) = (carry, runs.peek()) {
@@ -2414,6 +2424,25 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn deep_prores_holds_cross_batches_and_match_fresh_packets() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Counted<'a>(ProRes, &'a AtomicUsize);
+        impl VideoEncoder for Counted<'_> {
+            fn sample_entry(&self) -> SampleEntry {
+                self.0.sample_entry()
+            }
+            fn input(&self, depth: BitDepth) -> Input {
+                self.0.input(depth)
+            }
+            fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                self.0.encode(pixels, index)
+            }
+            fn flush(&mut self) -> Result<Vec<Packet>> {
+                self.0.flush()
+            }
+        }
+
         for (profile, depth, threads) in [
             (ProResProfile::Standard, BitDepth::Bpc16, 1),
             (ProResProfile::P4444Xq, BitDepth::Bpc32, 3),
@@ -2437,10 +2466,10 @@ mod tests {
                 .collect();
             let mut reference = make();
             let expected: Vec<_> = frames.iter().enumerate().map(|(i, p)| reference.encode(p, i as u64).unwrap().remove(0)).collect();
-            let mut encoders: Vec<Box<dyn VideoEncoder>> = vec![Box::new(make())];
+            let calls = AtomicUsize::new(0);
+            let mut encoders: Vec<Box<dyn VideoEncoder + '_>> = vec![Box::new(Counted(make(), &calls))];
             let mut repeats = Repeats::new(OutputFormat::ProRes, depth, true, threads);
             let mut actual = Vec::new();
-            let calls = std::cell::Cell::new(0);
             // Each batch has a live renderer tail, but no two inputs share an Arc.
             for range in [0..1, 1..11, 11..13] {
                 let batch = frames[range.clone()].to_vec();
@@ -2450,7 +2479,7 @@ mod tests {
                         &batch,
                         range.start as u64,
                         None,
-                        |_| calls.set(calls.get() + 1),
+                        |_| {},
                         |run| {
                             actual.extend(run.samples().flatten().cloned());
                             Ok(())
@@ -2459,7 +2488,7 @@ mod tests {
                     .unwrap();
             }
             // One serial submission for the hold and one for the low-bit change.
-            assert_eq!(calls.get(), 2);
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
             assert_eq!(actual.len(), expected.len());
             for (a, b) in actual.iter().zip(expected) {
                 assert_eq!((&a.data, a.key, a.cto), (&b.data, b.key, b.cto));
