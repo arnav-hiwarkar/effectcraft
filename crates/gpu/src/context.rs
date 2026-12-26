@@ -2008,27 +2008,39 @@ impl GpuContext {
         let img = self.upload_image(&buf.img)?;
         if let Ok(mut u) = self.uploads.lock() {
             let bytes = buf.img.data.len() * 16;
-            let now = u.clock;
-            if let Some(old) = u.map.insert(key, Upload { buf: Arc::downgrade(buf), img: img.clone(), bytes, last_use: now }) {
-                u.bytes -= old.bytes;
+            let budget = self.upload_budget();
+            // An entry larger than the cache would evict older layers and then itself.
+            // Still trim dead or over-budget entries below if the budget changed.
+            if bytes <= budget {
+                let now = u.clock;
+                if let Some(old) = u.map.insert(key, Upload { buf: Arc::downgrade(buf), img: img.clone(), bytes, last_use: now }) {
+                    u.bytes -= old.bytes;
+                }
+                u.bytes += bytes;
             }
-            u.bytes += bytes;
             // Drop textures of freed buffers at once (a layer whose buffer changes every frame
             // makes a new one each time, and nothing can hit the old one again), then the least
             // recently used over budget.
-            let budget = self.upload_budget();
             let dead: Vec<usize> = u.map.iter().filter(|(_, e)| e.buf.strong_count() == 0).map(|(k, _)| *k).collect();
             for k in dead {
                 if let Some(e) = u.map.remove(&k) {
                     u.bytes -= e.bytes;
                 }
             }
-            if u.bytes > budget && !self.upload_full_warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                log::warn!(
-                    target: "effectcraft_gpu",
-                    "GPU upload cache full ({} MB): evicting layer textures, which upload again when next used; a frame whose static layers exceed it re-uploads them every frame",
-                    budget >> 20
-                );
+            if (u.bytes > budget || bytes > budget) && !self.upload_full_warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                if u.bytes > budget {
+                    log::warn!(
+                        target: "effectcraft_gpu",
+                        "GPU upload cache full ({} MB): evicting layer textures, which upload again when next used; a frame whose static layers exceed it re-uploads them every frame",
+                        budget >> 20
+                    );
+                } else {
+                    log::warn!(
+                        target: "effectcraft_gpu",
+                        "Layer texture exceeds the GPU upload cache budget ({} MB) and will upload again when next used",
+                        budget >> 20
+                    );
+                }
             }
             let bytes = u.bytes;
             u.bytes = evict_uploads(&mut u.map, bytes, budget, |e| e.last_use, |e| e.bytes);
