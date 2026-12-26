@@ -4,6 +4,9 @@
 use crate::{Image, Px};
 use rayon::prelude::*;
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod native;
+
 #[cfg(test)]
 mod tests;
 
@@ -142,11 +145,26 @@ impl Surface<'_> {
         let uv = self.uv.rows(uv_samples, h.div_ceil(2), N).ok_or(WriteError::InvalidChromaPlane)?;
 
         // Checked source length bounds 2*w. Plane pitches fit isize, so 2*ys fits usize.
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let cpu = native::Cpu::try_new().filter(|_| w >= native::WIDTH);
         let pairs = img.data.par_chunks(2 * w).zip(y.par_chunks_mut(2 * ys)).zip(uv.par_chunks_mut(uvs));
         pairs.enumerate().for_each(|(cy, ((src, luma), chroma))| {
             let rows = if src.len() == w { 1 } else { 2 };
             let uv = &mut chroma.as_chunks_mut::<N>().0[..uv_samples];
-            for (cx, pair) in uv.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let start = 0;
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            let start = if rows == 2
+                && let Some(cpu) = cpu
+            {
+                let (top, bottom) = src.split_at(w);
+                let (yt, yb) = luma.split_at_mut(ys);
+                let dst = [yt.as_chunks_mut::<N>().0, yb.as_chunks_mut::<N>().0];
+                native::run(cpu, [top, bottom], dst, uv, (2 * cy) as u32, &rgb, &code);
+                w / native::WIDTH * native::WIDTH
+            } else {
+                start
+            };
+            for (cx, pair) in uv.as_chunks_mut::<2>().0.iter_mut().enumerate().skip(start / 2) {
                 let x = cx * 2;
                 let cols = (w - x).min(2);
                 let (mut cb, mut cr) = (0.0, 0.0);
