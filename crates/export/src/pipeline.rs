@@ -596,6 +596,9 @@ pub(crate) struct Cx<'a> {
     exact_holds: bool,
     /// One policy for every encoder lane, restart and retained group address.
     pub(crate) av1_displays: Option<Arc<std::sync::atomic::AtomicU64>>,
+    /// Opt-in only. Filled after a completed variable-duration MP4 with
+    /// (actual IDR encodes, written video samples).
+    pub(crate) hevc_vfr: Option<std::sync::OnceLock<(u64, u64)>>,
     pub(crate) splice_replay: bool,
     sparse_tiles: bool,
     clip_crop: bool,
@@ -802,6 +805,7 @@ impl<'a> Cx<'a> {
             retained_gop_picture: Mutex::default(),
             card_movers: Default::default(),
             av1_displays: (!cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_AV1_HOLDS").is_ok_and(|v| v == "1")).then(Default::default),
+            hevc_vfr: (!cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_HEVC_VFR").is_ok_and(|v| v == "1")).then(Default::default),
             splice_replay: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_SPLICE_REPLAY").is_ok_and(|v| v == "1"),
             exact_holds: crate::switch::Exact::Holds.on(),
             gpu_fused_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_FUSED_RESIZE").is_ok_and(|v| v == "1"),
@@ -939,6 +943,9 @@ impl<'a> Cx<'a> {
                 }
                 if let Some(png @ crate::sequence_encode::Png::Level(_)) = self.png.get() {
                     label.push_str(&format!(", {}", png.description()));
+                }
+                if let Some((encodes, samples)) = self.hevc_vfr.as_ref().and_then(|v| v.get()) {
+                    label.push_str(&format!(", VFR, {encodes} IDR encodes, {samples} video samples"));
                 }
                 if let Some(displays) = &self.av1_displays {
                     let skipped = displays.load(std::sync::atomic::Ordering::Relaxed);
