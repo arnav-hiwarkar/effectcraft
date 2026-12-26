@@ -135,7 +135,10 @@ may refuse. A `split` request fails explicitly. AVC cannot use it, and this
 bridge requires one slice and cannot establish parallel engine use for HEVC.
 
 Every session submits 15 disposable pictures of a textured background and
-a moving edge. A forced IDR at index six bounds the seven checked pictures.
+a moving edge. The same input allocation is reset between sessions after
+drain. Encoder state, packet order and headers are independent. A forced IDR
+at index six bounds the seven checked pictures. If the first control and
+treatment lengths are identical, the trial stops after those two sessions.
 Before accepting real input, compare the coded slice lengths for two controls
 and two treatments including the retained encoder. Refuse identical arms,
 unstable lengths, missing packets or late output. Ignore non-picture data
