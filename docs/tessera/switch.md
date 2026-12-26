@@ -26,7 +26,8 @@ The app attaches a GPU, layer caches and, by default, a disk cache to every expo
 |Tiles, card holds|Yes, on the same terms.|
 |Sequence repeats|Yes, for strict CPU image sequences with a disk cache. Each hit needs a file already stored in an earlier batch of this job.|
 |Group repeats|Yes, and only there: they need the disk cache. With a settled CPU renderer or a single GPU encoding lane.|
-|Affine holds, period and splice replay|No. They need a job with no GPU and no disk cache.|
+|Affine holds|Yes for movies settled on the CPU. The held picture carries its file record across batches.|
+|HEVC period and splice replay|Eligible generated artwork on a settled CPU when the disk cache has no reusable part of the movie.|
 |PNG cycles|Yes for proven loops of generated solids on the CPU when the disk cache supplies no frames. The first full period can start after Auto chooses the CPU.|
 |Matte reuse|Yes for native PNG and EXR alpha-only files. Each newly rendered frame keeps its own source record.|
 |Effect plan, AAC worker|Neither condition stops them.|
