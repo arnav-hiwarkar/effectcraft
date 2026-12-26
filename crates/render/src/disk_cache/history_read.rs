@@ -148,7 +148,21 @@ impl DiskCache {
     }
 }
 
+impl Record {
+    fn timing(&self) -> (bool, i32, u32) {
+        let [_, _, _, _, key, a, b, c, d, e, f, g, h] = self.header;
+        (key == 1, i32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h]))
+    }
+}
+
 impl HistoryReader {
+    /// Sync flag, composition offset and input count for each remaining packet.
+    /// Preflight a splice without reading payloads again. Packet delivery checks
+    /// that the header still matches the one indexed here.
+    pub fn timings(&self) -> impl ExactSizeIterator<Item = (bool, i32, u32)> + '_ {
+        self.records.as_slice().iter().map(Record::timing)
+    }
+
     /// Consume exactly one verified packet. A borrowed result cannot outlive
     /// the reusable buffer or be kept across the next call.
     pub fn packet(&mut self) -> io::Result<&EncodedPacket> {
@@ -167,9 +181,7 @@ impl HistoryReader {
         if checksum(&packet.data) != record.sum {
             return Err(invalid());
         }
-        packet.key = header[4] == 1;
-        packet.offset = i32::from_le_bytes(header[5..9].try_into().map_err(|_| invalid())?);
-        packet.after = u32::from_le_bytes(header[9..13].try_into().map_err(|_| invalid())?);
+        (packet.key, packet.offset, packet.after) = record.timing();
         let _ = self.records.next();
         Ok(packet)
     }

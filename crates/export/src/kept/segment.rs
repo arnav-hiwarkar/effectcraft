@@ -2,7 +2,7 @@
 //! dependencies. Keep each source snapshot until the job commits, even if
 //! another export replaces the cache entry under the same picture address.
 
-use super::{EncodedPacket, EncodedUnit, HistoryReader, Kept, MAX_FILE, MAX_PIECE, Ordering, Piece, Sources, Stream, history, lock};
+use super::{EncodedPacket, EncodedUnit, HistoryReader, Kept, MAX_FILE, MAX_PIECE, Ordering, Piece, Sources, Stream, TrackClock, history, lock};
 
 /// Charge streamed lists by their serialized size and buffered ones by their
 /// entries and paths. Bound the number of snapshots separately.
@@ -42,45 +42,43 @@ pub(super) struct Segment {
     bytes: u64,
     count: usize,
     per_frame: usize,
-    order: Order,
 }
 
-/// The order a closed group's pictures are shown in, checked as its samples pass.
+/// Every group must fill its own display interval under the *same* track
+/// edit. Inferring the delay from each IDR could hide a one-picture gap or
+/// overlap at a fresh/replayed seam, even with a perfect local permutation.
 enum Order {
-    /// As they are coded.
     Coded,
-    /// Reordered within the group, each `step` long.
-    Shown { step: i64, first: i64, seen: Vec<bool> },
+    Shown { clock: TrackClock, seen: Vec<bool>, taken: usize },
 }
 
 impl Order {
-    fn new(even: Option<i64>, pictures: usize) -> Option<Self> {
-        let Some(step) = even else { return Some(Self::Coded) };
+    fn new(even: Option<TrackClock>, pictures: usize) -> Option<Self> {
+        let Some(clock) = even else { return Some(Self::Coded) };
+        if clock.step <= 0 || (clock.delay != 0 && clock.delay != clock.step) {
+            return None;
+        }
         let mut seen = Vec::new();
         seen.try_reserve_exact(pictures).ok()?;
         seen.resize(pictures, false);
-        (step > 0).then_some(Self::Shown { step, first: 0, seen })
+        Some(Self::Shown { clock, seen, taken: 0 })
     }
 
-    /// Whether `p` may be sample `i` of the group. Every place taken once is a whole group.
-    fn takes(&mut self, i: usize, p: &EncodedPacket) -> bool {
-        let Self::Shown { step, first, seen } = self else {
-            return p.offset == 0 && p.after as usize == i + 1;
+    fn takes(&mut self, i: usize, offset: i32, after: u32) -> bool {
+        let Self::Shown { clock, seen, taken } = self else {
+            return offset == 0 && after as usize == i + 1;
         };
-        let offset = i64::from(p.offset);
-        if i == 0 {
-            // The key picture is shown first. Its offset is the delay the track's edit skips:
-            // none, or one frame.
-            if offset != 0 && offset != *step {
-                return false;
-            }
-            *first = offset;
-        }
-        let moved = offset - *first;
-        if offset < 0 || moved % *step != 0 || !(i + 1..=seen.len()).contains(&(p.after as usize)) {
+        let offset = i64::from(offset);
+        let after = after as usize;
+        if offset < 0 || (i == 0 && offset != clock.delay) || after < *taken || !(i + 1..=seen.len()).contains(&after) {
             return false;
         }
-        let place = usize::try_from(i as i64 + moved / *step).ok().and_then(|at| seen.get_mut(at));
+        *taken = after;
+        let moved = offset - clock.delay;
+        if moved % clock.step != 0 {
+            return false;
+        }
+        let place = usize::try_from(i as i64 + moved / clock.step).ok().and_then(|at| seen.get_mut(at));
         place.is_some_and(|seen| !std::mem::replace(seen, true))
     }
 }
@@ -115,7 +113,15 @@ impl Stream<'_, '_> {
         if cache.drop_generation() != generation || cache.is_dropping() || !self.kept.replay_valid_revision() {
             return None;
         }
-        Some(Box::new(Segment { cursor, bytes, count, per_frame: self.per_frame, order: Order::new(self.even, count)? }))
+        // Even oversized groups can fall back before submitting a prefix.
+        let mut order = Order::new(self.even, frames as usize)?;
+        for (i, (sync, offset, after)) in cursor.timings().enumerate() {
+            let picture = i / self.per_frame;
+            if sync != (picture == 0) || !order.takes(picture, offset, after) {
+                return None;
+            }
+        }
+        Some(Box::new(Segment { cursor, bytes, count, per_frame: self.per_frame }))
     }
 }
 
@@ -148,10 +154,6 @@ impl Segment {
         let mut payload = 0u64;
         for i in 0..self.count {
             let p = self.cursor.packet().map_err(crate::io)?;
-            let picture = i / self.per_frame;
-            if p.key != (picture == 0) || !self.order.takes(picture, p) {
-                return Err(crate::io("invalid closed group sample order"));
-            }
             payload += p.data.len() as u64;
             write(i as u64, p)?;
         }
@@ -203,14 +205,26 @@ mod tests {
     fn reordered_samples_must_fill_their_group_exactly() {
         // Shown as I P B B, each two units long, behind a delay of one frame.
         let group = |offsets: [i32; 4]| {
-            let mut order = Order::new(Some(2), 4).unwrap();
-            offsets.into_iter().enumerate().all(|(i, offset)| order.takes(i, &EncodedPacket { data: vec![1], key: i == 0, offset, after: 4 }))
+            let mut order = Order::new(Some(TrackClock { step: 2, delay: 2 }), 4).unwrap();
+            offsets.into_iter().enumerate().all(|(i, offset)| order.takes(i, offset, 4))
         };
         assert!(group([2, 6, 0, 0]));
         assert!(group([2, 2, 2, 2]));
-        for bad in [[2, 6, 0, 2], [2, 8, 0, 0], [4, 8, 2, 2], [2, 5, 0, 0], [2, 6, 0, -2]] {
+        for bad in [[0; 4], [2, 6, 0, 2], [2, 8, 0, 0], [4, 8, 2, 2], [2, 5, 0, 0], [2, 6, 0, -2]] {
             assert!(!group(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_tail_must_share_the_tracks_edit_and_audio_cannot_go_backwards() {
+        for delay in [0, 1001] {
+            let clock = Some(TrackClock { step: 1001, delay });
+            assert!(Order::new(clock, 1).unwrap().takes(0, delay as i32, 1));
+            assert!(!Order::new(clock, 1).unwrap().takes(0, 1001 - delay as i32, 1));
+        }
+        let mut order = Order::new(Some(TrackClock { step: 1, delay: 1 }), 3).unwrap();
+        assert!(order.takes(0, 1, 3));
+        assert!(!order.takes(1, 1, 2));
     }
 
     // Original synthetic packets exercise the cache and mux boundary only.
