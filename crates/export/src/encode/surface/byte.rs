@@ -1,5 +1,6 @@
-//! Finished, opaque RGB bytes from the 8-bpc compositor. The input has already
-//! been flattened over the background. No deep picture may use this path.
+//! Finished, opaque RGB bytes, already flattened over the background.
+//! A deep NV12 repair must also finish position-dependent dithering before
+//! entering the byte writer. Deep P010 never passes through this conversion.
 use effectcraft_raster::whole;
 use effectcraft_raster::yuv::Codes420;
 use effectcraft_raster::yuv::surface::rgba8_pair;

@@ -236,6 +236,49 @@ fn cropped_damage_reuses_misses_and_repaints_both_edges_on_the_output_grid() {
 }
 
 #[test]
+fn deep_nv12_repairs_dither_at_the_delivered_pixel_after_an_odd_crop() {
+    let (mut project, id) = artwork();
+    let layer = &mut project.comp_mut(id).unwrap().layers[0];
+    layer.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([32.0, 25.0, 100.0]);
+    layer.props.prop_mut("transform/position").unwrap().keys = [2.0, 4.0, 20.5, 27.25, 46.75, 66.0]
+        .into_iter()
+        .enumerate()
+        .map(|(k, x)| Keyframe::new(FrameRate::FPS_25.tick_of(k as i64), Value::Vec3([x, 26.5, 0.0])))
+        .collect();
+    let crop = Crop { enabled: true, top: 13, left: 17, right: 32, bottom: 36, ..Default::default() };
+    let output = OutputModule { crop, ..OutputModule::for_format(OutputFormat::Hevc) };
+    let settings = RenderSettings::default();
+    let format = SurfaceFormat::Nv12 { dither: true };
+    let input = Input::Surface { format, lease: false };
+    for depth in [BitDepth::Bpc16, BitDepth::Bpc32] {
+        project.settings.bit_depth = depth;
+        let mut job = job(&project, id, &settings, &output);
+        job.options.strict_footage = true;
+        let mut reference = Cx::new(&job);
+        reference.clip_crop = false;
+        let mut cx = Cx::new(&job);
+        cx.clip_crop = true;
+        let comp = cx.comp().unwrap();
+        let (w, h) = output.output_size(comp, &settings);
+        let held = Held::new();
+        let batch = |ks| block_on(cx.movie_frames(comp, ks, &held, (Channels::Rgb, w, h), input));
+        let mut frames = batch(vec![0]);
+        frames.extend(batch(vec![1, 2, 3]));
+        frames.extend(batch(vec![4, 5]));
+        assert_eq!(frames.len(), 6);
+        assert!(Arc::ptr_eq(&frames[0], &frames[1]), "off-crop motion should keep the deep surface");
+        for (k, actual) in frames.iter().enumerate() {
+            let comp = reference.comp().unwrap();
+            let image = reference.frame(comp, k as u64);
+            let expected = input.pack(&reference, comp, &image, Channels::Rgb, w, h);
+            let (Pixels::Surface(layout, got), Pixels::Surface(_, want)) = (&**actual, expected) else { panic!("lost deep surface") };
+            assert_eq!(*layout, format);
+            assert_eq!(got, &want, "{depth:?} frame {k}");
+        }
+    }
+}
+
+#[test]
 fn odd_padding_keeps_hdr_and_tiny_alpha_until_background_composition() {
     use crate::deep::Source;
 

@@ -411,6 +411,10 @@ impl<T> Held<T> {
     }
 }
 
+/// Full pictures retain their negotiated float-to-NV12 conversion. Only
+/// actual repairs need an intermediate rectangle of dithered RGB bytes.
+pub(crate) type Nv12Packer<T> = fn(&Cx<'_>, &Comp, &Image) -> T;
+
 /// A finished frame that can take over a part of another one.
 pub(crate) trait Picture: Send + Sync + Sized {
     type History: Default + Send;
@@ -418,6 +422,10 @@ pub(crate) trait Picture: Send + Sync + Sized {
 
     /// Can a crop be patched directly from independently packed RGBA8?
     fn crop_patches(input: Self::Packing) -> bool;
+
+    fn dithered_nv12(_input: Self::Packing) -> Option<Nv12Packer<Self>> {
+        None
+    }
 
     fn from_bytes(input: Self::Packing, rgba: Vec<u8>, size: (u32, u32)) -> Self;
 
@@ -1449,18 +1457,18 @@ impl<'a> Cx<'a> {
 
     /// Whether [`Cx::shared`] may draw frames in part.
     pub fn draws_parts(&self, comp: &Comp, w: u32, h: u32) -> bool {
-        self.shared_renderer(comp, w, h, true).is_some()
+        self.shared_renderer(comp, w, h, true, false).is_some()
     }
 
     /// Full-canvas consumers (row sinks, certified references and GOPs)
     /// rely on identical placement and output coordinates.
     fn part_renderer(&self, comp: &Comp, w: u32, h: u32) -> Option<Renderer<'_>> {
-        self.shared_renderer(comp, w, h, false).map(|(r, _)| r)
+        self.shared_renderer(comp, w, h, false, false).map(|(r, _)| r)
     }
 
     /// Keep the damage walker unclipped so it sees the old and new
     /// footprints in the same space. Only the actual draw gets the clip.
-    fn shared_renderer(&self, comp: &Comp, w: u32, h: u32, crops: bool) -> Option<(Renderer<'_>, Option<aperture::Aperture>)> {
+    fn shared_renderer(&self, comp: &Comp, w: u32, h: u32, crops: bool, deep_nv12: bool) -> Option<(Renderer<'_>, Option<aperture::Aperture>)> {
         let om = self.job.output;
         let scale = self.job.settings.effective_scale(comp);
         let on = self.choice()?.renderer;
@@ -1468,7 +1476,11 @@ impl<'a> Cx<'a> {
             || self.frame_times.is_some()
             || self.deferred()
             || (on == crate::JobRenderer::Gpu && self.job.accel.is_some())
-            || self.project.settings.bit_depth != BitDepth::Bpc8
+            || (self.project.settings.bit_depth != BitDepth::Bpc8 && !deep_nv12)
+            || (deep_nv12
+                && (on != crate::JobRenderer::Cpu
+                    || self.settings.field_render != FieldRender::Off
+                    || crate::encode::ByteSurface::Nv12.byte_len(w, h).is_none()))
             || (!om.format.is_movie() && om.output_bits() > 8)
             || om.resize.enabled
         {
@@ -1558,9 +1570,11 @@ impl<'a> Cx<'a> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
             .filter(|l| !matches!(l.proof, Some(Proof::Tiles(..))) && ks.first().is_some_and(|&first| l.frame.checked_add(1) == Some(first)));
-        let (plain, crop) = self.shared_renderer(comp, w, h, T::crop_patches(input)).unzip();
+        let deep = T::dithered_nv12(input).filter(|_| self.project.settings.bit_depth != BitDepth::Bpc8 && channels == Channels::Rgb);
+        let (plain, crop) = self.shared_renderer(comp, w, h, T::crop_patches(input) || deep.is_some(), deep.is_some()).unzip();
         let crop = crop.flatten();
-        if crop.is_none()
+        if deep.is_none()
+            && crop.is_none()
             && held.certify
             && channels == Channels::Rgb
             && (w, h) == (comp.width, comp.height)
@@ -1638,12 +1652,25 @@ impl<'a> Cx<'a> {
                     let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
                     let t = time(k)?;
                     let source = crop.map_or(rect, |view| view.canvas(rect));
+                    if deep.is_some() {
+                        return Some(logged(k, &|r| {
+                            let img = r.comp_region(self.job.comp, t, source);
+                            Err(img.to_rgba8_over_dithered_at(comp.background, rect.x0, rect.y0))
+                        }));
+                    }
                     Some(logged(k, &|r| Err(self.packed_region(r, t, source, self.pack(comp, channels)))))
                 }
                 None => Some(match time(k) {
                     Some(t) => {
                         let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
                         logged(k, &|r| {
+                            if let Some(pack) = deep {
+                                let img = match crop {
+                                    Some(view) => r.comp_region(self.job.comp, t, view.source),
+                                    None => r.comp_frame_cpu(self.job.comp, t),
+                                };
+                                return Ok(pack(self, comp, &img));
+                            }
                             if let Some(view) = crop {
                                 return Err(self.packed_region(r, t, view.source, self.pack(comp, channels)));
                             }

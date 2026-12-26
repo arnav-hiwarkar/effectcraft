@@ -513,7 +513,12 @@ impl Image {
     }
     /// [`Image::to_rgba8_over`] with the colour dithered ([`dither_u8`]).
     pub fn to_rgba8_over_dithered(&self, bg: [f32; 3]) -> Vec<u8> {
-        self.map_rgba8(|o, p, x, y| *o = dither_over_at(*p, bg, x, y))
+        self.to_rgba8_over_dithered_at(bg, 0, 0)
+    }
+    /// Preserve the output dither phase when repairing a rectangle. The
+    /// origin is relative to the delivered picture, after any crop.
+    pub fn to_rgba8_over_dithered_at(&self, bg: [f32; 3], left: u32, top: u32) -> Vec<u8> {
+        self.map_rgba8(|o, p, x, y| *o = dither_over_at(*p, bg, left.wrapping_add(x), top.wrapping_add(y)))
     }
     /// 8-bit RGBA, row-parallel.
     pub fn packed(&self, to: Pack) -> Vec<u8> {

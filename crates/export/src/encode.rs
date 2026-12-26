@@ -290,6 +290,14 @@ impl crate::pipeline::Picture for Pixels {
         matches!(input, Input::Rgba8 | Input::ByteSurface(_) | Input::Yuv420(Yuv420 { dither: false, .. }))
     }
 
+    fn dithered_nv12(input: Input) -> Option<crate::pipeline::Nv12Packer<Self>> {
+        let Input::Surface { format: SurfaceFormat::Nv12 { dither: true }, lease: false } = input else { return None };
+        Some(|job, comp, img| {
+            let input = Input::Surface { format: SurfaceFormat::Nv12 { dither: true }, lease: false };
+            input.pack(job, comp, img, Channels::Rgb, img.width, img.height)
+        })
+    }
+
     fn from_bytes(input: Input, rgba: Vec<u8>, (w, h): (u32, u32)) -> Self {
         input.of_rgba8(rgba, w, h)
     }
@@ -322,6 +330,11 @@ impl crate::pipeline::Picture for Pixels {
         match self {
             Pixels::Rgba(rgba) => rgba.patched(part, rect, w).map(Pixels::Rgba),
             Pixels::ByteSurface(layout, old) => layout.patch(old, part, rect, w).map(|bytes| Pixels::ByteSurface(*layout, bytes)),
+            Pixels::Surface(format @ SurfaceFormat::Nv12 { dither: true }, old) => {
+                // This repair has already passed through the same composite
+                // and dither as Surface::write_over. Keep its deep provenance.
+                ByteSurface::Nv12.patch(old, part, rect, w).map(|bytes| Pixels::Surface(*format, bytes))
+            }
             Pixels::Yuv420(to, frame) => {
                 if let (Codes420::Eight, Frame420::Bits8(old)) = (to.codes, frame)
                     && let Some(out) = patch_420_8(old, part, rect, w)
