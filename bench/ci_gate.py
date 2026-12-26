@@ -57,11 +57,11 @@ def hold_environment(side):
             "EFFECTCRAFT_TESSERA_HOLDS": enabled, "EFFECTCRAFT_TESSERA_CARD_HOLDS": enabled}
 
 
-def with_holds(export):
+def with_switches(export, environment):
     # The pinned producer runs each arm synchronously in a fresh process.
     # Scope switches to that call, outside the timer and away from generation.
     def measure(plan, root, side):
-        flags = hold_environment(side)
+        flags = environment(side)
         previous = {key: os.environ.get(key) for key in flags}
         try:
             os.environ.update(flags)
@@ -86,6 +86,10 @@ def evaluate(scene, data, holds_profile=False):
     # observations, including new ones from the verifier, remain blocking.
     legacy = {"elapsed regression", "plain/ns regression", "plain/kib regression"}
     holds = [issue for issue in issues if issue not in legacy]
+    return compare(data, REGIMES[scene], holds, hold_environment if holds_profile else None)
+
+
+def compare(data, regime, holds, environment):
     rows = data["rows"]
     scores = comparison(rows, paired=True)
     # Compare the three base-first and two candidate-first pairs separately.
@@ -99,8 +103,8 @@ def evaluate(scene, data, holds_profile=False):
                                         for pair in rows)
     for pair in rows:
         for side, row in pair.items():
-            if holds_profile:
-                require(row["switches"] == hold_environment(side), "wrong hold switches")
+            if environment:
+                require(row["switches"] == environment(side), "wrong comparison switches")
             timing = row["timing"]
             require(timing["renderer"].startswith("Software Rendering"), "expected CPU renderer")
             require("built-in software encoder (not a hardware encoder)" in timing["encoder"],
@@ -116,12 +120,12 @@ def evaluate(scene, data, holds_profile=False):
     decoded = {receipt["decoded"] for receipt in data["checks"].values()}
     output = ("identical bytes" if len(data["checks"]) == 1 else
               "identical decode" if len(decoded) == 1 else "different decode")
-    return dict(regime=REGIMES[scene], output=output, **scores), holds
+    return dict(regime=regime, output=output, **scores), holds
 
 
-def original_summary(scenes, metric):
+def subset_summary(scenes, metric, names):
     # Preserve the comparison with historical runs even as coverage grows.
-    ratios = {name: scenes[name][metric]["ratio"] for name in ORIGINAL}
+    ratios = {name: scenes[name][metric]["ratio"] for name in names}
     worst = min(ratios, key=ratios.get)
     return dict(geomean=statistics.geometric_mean(ratios.values()), worst=worst,
                 worst_ratio=ratios[worst], worst_regression_pct=max(0, 100 * (1 / ratios[worst] - 1)))
@@ -183,7 +187,7 @@ def run(holds_profile=False):
                   scenes=scenes, held=held, errors=errors)
     if not errors:
         report["including_held"] = {key: aggregate(scenes, key) for key in LIMITS}
-        report["original_including_held"] = {key: original_summary(scenes, key) for key in LIMITS}
+        report["original_including_held"] = {key: subset_summary(scenes, key, ORIGINAL) for key in LIMITS}
         report["tenfold_scenes"] = [name for name, scene in scenes.items()
                                     if name not in held and scene["ns"]["tenfold_pairs"] == census.REPS]
     census.save("gate", report)
@@ -194,30 +198,37 @@ def run(holds_profile=False):
     return 2 if errors else 1 if held else 0
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--holds", action="store_true", help="compare one head binary with holds off and on")
-    holds = parser.parse_args().holds
-    if holds:
+def prepare_run(profile=None, environment=None):
+    if profile:
         require(all(binary.samefile("dist/head") for binary in (census.BASE, census.HEAD)),
-                "both hold arms must use the head binary")
-        census.REPORT = Path("report/holds")
-        census.export = with_holds(census.export)
+                "both profile arms must use the head binary")
+        census.REPORT = Path("report") / profile
+        census.export = with_switches(census.export, environment)
     census.REPORT.mkdir()
     run_id = f"{os.environ['GITHUB_RUN_ID']}.{os.environ['GITHUB_RUN_ATTEMPT']}"
     manifest = dict(run=run_id, gate=Path("bench/gate.rev").read_text().strip(),
                     generator=os.environ["GENERATOR"], census=os.environ["CENSUS"])
     for side, binary, ref in (("base", census.BASE, "BASE_SHA"), ("head", census.HEAD, "GITHUB_SHA")):
-        prefix = Path("dist") / ("head" if holds else side)
-        if holds:
+        prefix = Path("dist") / ("head" if profile else side)
+        if profile:
             ref = "GITHUB_SHA"
         require(prefix.with_suffix(".rev").read_text().strip() == os.environ[ref], "wrong revision")
         require(prefix.with_suffix(".run").read_text().strip() == run_id, "mixed build attempts")
         manifest[side] = dict(revision=os.environ[ref], sha256=census.sha(binary))
-        if holds:
-            manifest[side]["switches"] = hold_environment("base" if side == "base" else "plain")
+        if profile:
+            manifest[side]["switches"] = environment("base" if side == "base" else "plain")
         census.invoke(binary, "--help")
     census.save("manifest", manifest)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--holds", action="store_true", help="compare one head binary with holds off and on")
+    holds = parser.parse_args().holds
+    if holds:
+        prepare_run("holds", hold_environment)
+    else:
+        prepare_run()
     return run(holds)
 
 

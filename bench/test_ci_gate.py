@@ -30,7 +30,7 @@ class GateTest(unittest.TestCase):
                 raise RuntimeError("export failed")
             return {}
 
-        measure = ci_gate.with_holds(inspect)
+        measure = ci_gate.with_switches(inspect, ci_gate.hold_environment)
         with patch.dict(os.environ, {"EFFECTCRAFT_TESSERA_SINK": "1"}, clear=True):
             original = dict(os.environ)
             with self.assertRaises(RuntimeError):
@@ -62,7 +62,7 @@ class GateTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             stack.enter_context(patch.multiple(census, REPORT=Path(tmp), plan_for=plan_for,
                                                inputs=lambda: sources,
-                                               export=ci_gate.with_holds(export) if holds_profile else export,
+                                               export=ci_gate.with_switches(export, ci_gate.hold_environment) if holds_profile else export,
                                                check_output=receipt_for or (lambda *_: receipt)))
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
