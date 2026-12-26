@@ -2524,12 +2524,14 @@ impl<'g> Enc<'g> {
     /// A `w` × `h` image showing `src` with its pixel (`x`, `y`) at the top-left, transparent
     /// where `src` doesn't reach (Image::crop).
     pub fn crop(&mut self, src: &GpuImage, x: i64, y: i64, w: u32, h: u32) -> GpuImage {
-        let dst = self.image(w, h);
         let span = |o: i64, n: u32, len: u32| {
-            let (a, b) = (o.max(0), (o + n as i64).min(len as i64));
+            let (a, b) = (o.max(0), o.saturating_add(i64::from(n)).min(i64::from(len)));
             (b > a).then(|| (a as u32, (a - o) as u32, (b - a) as u32))
         };
-        let (Some((sx, dx, cw)), Some((sy, dy, ch))) = (span(x, w, src.width), span(y, h, src.height)) else { return dst };
+        let (Some((sx, dx, cw)), Some((sy, dy, ch))) = (span(x, w, src.width), span(y, h, src.height)) else { return self.image(w, h) };
+        // An in-bounds copy overwrites the entire pooled texture. Only
+        // clipped copies need a clear for transparent padding.
+        let dst = if (cw, ch) == (w, h) { self.scratch(w, h) } else { self.image(w, h) };
         let enc = self.record(&[src, &dst]);
         enc.copy_texture_to_texture(
             wgpu::TexelCopyTextureInfo { texture: &src.texture, mip_level: 0, origin: wgpu::Origin3d { x: sx, y: sy, z: 0 }, aspect: wgpu::TextureAspect::All },
@@ -2869,6 +2871,23 @@ fn map_for_read(
         crate::readback::finish_map(r, &callback_mapping, ticket, || b.unmap(), || on_mapped(&b, &callback_mapping));
     });
     mapping
+}
+
+#[cfg(test)]
+#[test]
+fn texture_crops_overwrite_the_window_and_zero_only_the_padding() {
+    let Some(g) = crate::tests::gpu() else { return };
+    let mut e = Enc::new(g.context());
+    let img = crate::tests::pattern(7, 17, 13);
+    let src = g.context().upload_image(&img).unwrap();
+    for (x, y) in [(0, 0), (4, 3), (8, 6), (-2, 1), (1, -3), (10, 8), (17, 0), (0, 13)] {
+        let dst = e.crop(&src, x, y, 9, 7);
+        assert_eq!(e.download(&dst).unwrap().data, img.crop(x, y, 9, 7).data, "at ({x}, {y})");
+    }
+    for (x, y) in [(i64::MAX, 0), (0, i64::MIN)] {
+        let dst = e.crop(&src, x, y, 9, 7);
+        assert!(e.download(&dst).unwrap().data.iter().all(|p| *p == [0.0; 4]));
+    }
 }
 
 #[cfg(test)]
