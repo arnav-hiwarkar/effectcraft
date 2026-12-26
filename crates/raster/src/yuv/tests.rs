@@ -33,6 +33,37 @@ fn scalar(rgba: &[u8], w: usize, h: usize, scale: f32) -> Planes<u16> {
     p
 }
 
+// VP9 uses the mean of four colours, including replicated edge samples. Keep
+// this independent of the writer shared by the full, fitted and sparse paths.
+fn scalar_mean(rgba: &[u8], w: usize, h: usize) -> Planes<u8> {
+    let rgb = |x: usize, y: usize| {
+        let i = 4 * (y.min(h - 1) * w + x.min(w - 1));
+        [0, 1, 2].map(|c| f32::from(rgba[i + c]) / 255.0)
+    };
+    let luma = |[r, g, b]: [f32; 3]| 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let mut out = Planes::default();
+    for y in 0..h {
+        for x in 0..w {
+            out.y.push((16.0 + 219.0 * luma(rgb(x, y))).round() as u8);
+            if x.is_multiple_of(2) && y.is_multiple_of(2) {
+                let mut m = [0.0; 3];
+                for j in y..y + 2 {
+                    for i in x..x + 2 {
+                        let c = rgb(i, j);
+                        for k in 0..3 {
+                            m[k] += c[k] * 0.25;
+                        }
+                    }
+                }
+                let l = luma(m);
+                out.u.push((128.0 + 224.0 * ((m[2] - l) / 1.8556)).round() as u8);
+                out.v.push((128.0 + 224.0 * ((m[0] - l) / 1.5748)).round() as u8);
+            }
+        }
+    }
+    out
+}
+
 fn assert_fitted(img: &crate::Image, bg: [f32; 3], w: u32, h: u32) {
     let (iw, ih) = (img.width, img.height);
     for dither in [false, true] {
@@ -43,7 +74,8 @@ fn assert_fitted(img: &crate::Image, bg: [f32; 3], w: u32, h: u32) {
             fitted[(4 * y * w) as usize..][..n].copy_from_slice(&source[(4 * y * iw) as usize..][..n]);
         }
         let mean = Yuv420 { codes: Codes420::EightMean, dither };
-        let expected = mean.convert(&fitted, w as usize, h as usize);
+        let expected = Frame420::Bits8(scalar_mean(&fitted, w as usize, h as usize));
+        assert_eq!(mean.convert(&fitted, w as usize, h as usize), expected);
         assert_eq!(mean.over_movie_fitted(img, bg, w, h), Some(expected), "VP9 {iw}×{ih} to {w}×{h} {mean:?}");
         for codes in [Codes420::Eight, Codes420::Ten] {
             let mode = Yuv420 { codes, dither };
