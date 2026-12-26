@@ -260,7 +260,13 @@ fn independent_sample(packets: &[Packet]) -> bool {
     matches!(packets, [Packet { key: true, cto: 0, .. }])
 }
 
+mod dirty;
+
 struct ProRes {
+    // Private to this encoder: dimensions, chroma, alpha and bit depth cannot
+    // change underneath the retained planes, even with parallel MOV workers.
+    dirty: bool,
+    previous: Option<(Vec<u8>, craft_video::prores::Frame)>,
     enc: craft_video::prores::Encoder,
     profile: craft_video::prores::Profile,
     w: u32,
@@ -301,7 +307,9 @@ impl ProRes {
             let code = |c| u8::try_from(c).unwrap_or(2);
             cfg.color = craft_video::prores::ColorInfo { primaries: code(primaries), transfer: code(transfer), matrix: code(matrix) };
         }
-        ProRes { enc: craft_video::prores::Encoder::with_config(cfg), profile, w, h, alpha, colr }
+        // At most 24 MiB of retained pixels per worker (RGBA8 + four u16 planes).
+        let dirty = u64::from(w) * u64::from(h) <= 2_097_152 && std::env::var("EFFECTCRAFT_DIRTY_TILES").as_deref() == Ok("1");
+        ProRes { enc: craft_video::prores::Encoder::with_config(cfg), profile, w, h, alpha, colr, dirty, previous: None }
     }
     fn is_444(&self) -> bool {
         matches!(self.profile, craft_video::prores::Profile::P4444 | craft_video::prores::Profile::P4444Xq)
@@ -317,15 +325,22 @@ impl VideoEncoder for ProRes {
         entry
     }
     fn encode(&mut self, rgba: &[u8], _index: u64) -> Result<Vec<Packet>> {
-        let chroma = if self.is_444() { craft_video::prores::ChromaFormat::Yuv444 } else { craft_video::prores::ChromaFormat::Yuv422 };
-        let mut fr = craft_video::prores::Frame::new(self.w, self.h, chroma, 10, self.alpha).map_err(enc)?;
-        rgba_to_yuv_10(rgba, self.w as usize, self.h as usize, self.is_444(), &mut fr.y, &mut fr.cb, &mut fr.cr);
-        if let Some(a) = fr.alpha.as_mut() {
-            for (d, s) in a.iter_mut().zip(rgba.as_chunks::<4>().0.iter()) {
-                *d = ((s[3] as u32 * 1023 + 127) / 255) as u16;
+        let (w, h, full) = (self.w as usize, self.h as usize, self.is_444());
+        let keep = self.dirty && rgba.len() == w * h * 4;
+        let data = if let Some((old, fr)) = self.previous.as_mut().filter(|(old, _)| keep && old.len() == rgba.len()) {
+            dirty::update(rgba, old, w, full, dirty::Planes { y: &mut fr.y, cb: &mut fr.cb, cr: &mut fr.cr, alpha: fr.alpha.as_deref_mut() });
+            self.enc.encode(fr).map_err(enc)?
+        } else {
+            let chroma = if full { craft_video::prores::ChromaFormat::Yuv444 } else { craft_video::prores::ChromaFormat::Yuv422 };
+            let mut fr = craft_video::prores::Frame::new(self.w, self.h, chroma, 10, self.alpha).map_err(enc)?;
+            rgba_to_yuv_10(rgba, w, h, full, &mut fr.y, &mut fr.cb, &mut fr.cr);
+            if let Some(a) = fr.alpha.as_mut() {
+                prores_alpha(rgba, a);
             }
-        }
-        let data = self.enc.encode(&fr).map_err(enc)?;
+            let data = self.enc.encode(&fr).map_err(enc)?;
+            self.previous = keep.then(|| (rgba.to_vec(), fr));
+            data
+        };
         Ok(vec![Packet { data, key: true, cto: 0 }])
     }
     fn flush(&mut self) -> Result<Vec<Packet>> {
@@ -358,30 +373,41 @@ fn rgba_to_yuv_10(rgba: &[u8], w: usize, h: usize, full_chroma: bool, y: &mut [u
         let src = rgba[row * w * 4..(row + 1) * w * 4].as_chunks::<4>().0;
         let mut us = vec![0f32; w];
         let mut vs = vec![0f32; w];
-        let blocks = w / BLOCK * BLOCK;
-        prores_row::<BLOCK>(&src[..blocks], &mut yr[..blocks], &mut us[..blocks], &mut vs[..blocks]);
-        prores_row::<1>(&src[blocks..], &mut yr[blocks..], &mut us[blocks..], &mut vs[blocks..]);
-        if !full_chroma && w.is_multiple_of(2) {
-            let half = |c: &[f32], out: &mut [u16]| {
-                for (o, [a, b]) in out.iter_mut().zip(c.as_chunks::<2>().0) {
-                    *o = prores_sample(512.0 + 896.0 * ((a + b) * 0.5));
-                }
-            };
-            half(&us, cbr);
-            half(&vs, crr);
-            return;
-        }
-        for cx in 0..cw {
-            let (u, v) = if full_chroma {
-                (us[cx], vs[cx])
-            } else {
-                let (a, b2) = (cx * 2, (cx * 2 + 1).min(w - 1));
-                ((us[a] + us[b2]) * 0.5, (vs[a] + vs[b2]) * 0.5)
-            };
-            cbr[cx] = prores_sample(512.0 + 896.0 * u);
-            crr[cx] = prores_sample(512.0 + 896.0 * v);
-        }
+        prores_span(src, full_chroma, yr, cbr, crr, &mut us, &mut vs);
     });
+}
+
+fn prores_alpha(rgba: &[u8], alpha: &mut [u16]) {
+    for (d, s) in alpha.iter_mut().zip(rgba.as_chunks::<4>().0) {
+        *d = ((s[3] as u32 * 1023 + 127) / 255) as u16;
+    }
+}
+
+fn prores_span(src: &[[u8; 4]], full_chroma: bool, yr: &mut [u16], cbr: &mut [u16], crr: &mut [u16], us: &mut [f32], vs: &mut [f32]) {
+    let (w, cw) = (src.len(), cbr.len());
+    let blocks = w / BLOCK * BLOCK;
+    prores_row::<BLOCK>(&src[..blocks], &mut yr[..blocks], &mut us[..blocks], &mut vs[..blocks]);
+    prores_row::<1>(&src[blocks..], &mut yr[blocks..], &mut us[blocks..], &mut vs[blocks..]);
+    if !full_chroma && w.is_multiple_of(2) {
+        let half = |c: &[f32], out: &mut [u16]| {
+            for (o, [a, b]) in out.iter_mut().zip(c.as_chunks::<2>().0) {
+                *o = prores_sample(512.0 + 896.0 * ((a + b) * 0.5));
+            }
+        };
+        half(us, cbr);
+        half(vs, crr);
+        return;
+    }
+    for cx in 0..cw {
+        let (u, v) = if full_chroma {
+            (us[cx], vs[cx])
+        } else {
+            let (a, b2) = (cx * 2, (cx * 2 + 1).min(w - 1));
+            ((us[a] + us[b2]) * 0.5, (vs[a] + vs[b2]) * 0.5)
+        };
+        cbr[cx] = prores_sample(512.0 + 896.0 * u);
+        crr[cx] = prores_sample(512.0 + 896.0 * v);
+    }
 }
 
 enum Audio {
