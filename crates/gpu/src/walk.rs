@@ -533,7 +533,12 @@ fn composite_src(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, shape:
     let levels = r.pipe().levels;
     let track = r.track_matte(ctx, layer);
     if track.is_none() && !layer.preserve_transparency {
-        *canvas = place_uploaded(e, canvas, &src, &at, layer.blend_mode, opacity, levels);
+        if at.matrices.len() > 1 {
+            let sum = ops::shutter_sum(e, canvas, &src, &at);
+            ops::blend_window(e, canvas, &sum, layer.blend_mode, opacity, at.seed, levels);
+        } else {
+            *canvas = place_uploaded(e, canvas, &src, &at, layer.blend_mode, opacity, levels);
+        }
         return Some(());
     }
     // Plan the body first. Dense bodies keep the original evaluation order
@@ -553,9 +558,9 @@ fn composite_src(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, shape:
                 let mask = e.g.upload_buf(&buf)?;
                 let pos = r.placement(ctx, m, &buf);
                 if let Some(track) = ops::Isolation::new(canvas, &mask, &pos, mo)
-                    && let Some(out) = body.composite(e, canvas, (track, kind), layer.blend_mode, opacity, levels)
+                    && let Some(window) = body.matted(e, canvas, track, kind)
                 {
-                    *canvas = out;
+                    ops::blend_window(e, canvas, &window, layer.blend_mode, opacity, at.seed, levels);
                     return Some(());
                 }
                 Some((mask, pos, mo))
@@ -672,7 +677,7 @@ fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canv
     } else {
         // The adjusted comp is a layer in that mode over the comp below (#2618).
         let iso = ops::matte_windows(e, &adjusted, &matte, effectcraft_project::MatteKind::Alpha);
-        *canvas = ops::blend_at(e, canvas, (&iso.img, iso.origin), layer.blend_mode, opacity, layer.id.0 as u32, None);
+        ops::blend_window(e, canvas, &iso, layer.blend_mode, opacity, layer.id.0 as u32, None);
     }
     Some(())
 }
@@ -713,7 +718,7 @@ fn composite_iso_with(
     if layer.preserve_transparency {
         iso = Window::full(ops::preserve_window(e, &iso, canvas));
     }
-    *canvas = ops::blend_at(e, canvas, (&iso.img, iso.origin), layer.blend_mode, opacity, layer.id.0 as u32, levels);
+    ops::blend_window(e, canvas, &iso, layer.blend_mode, opacity, layer.id.0 as u32, levels);
     Some(())
 }
 
@@ -857,10 +862,6 @@ pub(crate) fn place_uploaded(
     if let [m] = pl.matrices.as_slice() {
         return ops::warp_q(e, target, src, m, ops::WarpOptions { sampling: pl.sampling, mode, opacity, seed: pl.seed }, None, levels);
     }
-    if let Some(blended) = ops::blend_shutter(e, target, src, pl, mode, opacity, levels) {
-        return blended;
-    }
-    let acc = e.zeros(target.width, target.height);
-    let acc = ops::accumulate_warps(e, acc, src, &pl.matrices, pl.sampling);
-    ops::blend_full(e, target, &acc, mode, opacity, pl.seed, levels)
+    let sum = ops::shutter_sum(e, target, src, pl);
+    ops::blend_at(e, target, (&sum.img, sum.origin), mode, opacity, pl.seed, levels)
 }

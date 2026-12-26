@@ -9,7 +9,7 @@ use effectcraft_raster::Sampling;
 use crate::context::{Enc, GpuImage, Params};
 
 mod shutter;
-pub(crate) use shutter::{Isolation, blend as blend_shutter, isolate};
+pub(crate) use shutter::{Isolation, isolate, shutter_sum};
 
 /// Index of a blend mode in `BlendMode::ALL` (the kernels' mode numbers).
 pub fn mode_id(m: BlendMode) -> u32 {
@@ -136,17 +136,45 @@ pub fn blend_full(e: &mut Enc, dst: &GpuImage, src: &GpuImage, mode: BlendMode, 
     blend_at(e, dst, (src, [0, 0]), mode, opacity, seed, levels)
 }
 
-pub(crate) fn blend_at(e: &mut Enc, dst: &GpuImage, (src, origin): (&GpuImage, [u32; 2]), mode: BlendMode, opacity: f32, seed: u32, levels: Option<f32>) -> GpuImage {
+fn blend_params(mode: BlendMode, opacity: f32, seed: u32, levels: Option<f32>) -> Params {
     let mut p = Params::default();
     p.u[0] = [mode_id(mode), 0, seed, 0];
+    p.f[0] = [opacity, levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v), 0.0];
+    p
+}
+
+pub(crate) fn blend_at(
+    e: &mut Enc,
+    dst: &GpuImage,
+    (src, origin): (&GpuImage, [u32; 2]),
+    mode: BlendMode,
+    opacity: f32,
+    seed: u32,
+    levels: Option<f32>,
+) -> GpuImage {
+    let mut p = blend_params(mode, opacity, seed, levels);
     if (src.width, src.height) != (dst.width, dst.height) {
         p.u[1] = [origin[0], origin[1], src.width, src.height];
     }
-    p.f[0] = [opacity, levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v), 0.0];
     let mut out = e.scratch(dst.width, dst.height);
     e.pixels("blend_full", &p, src, Some(dst), &out, None);
     out.levels = levels;
     out
+}
+
+/// A transparent miss leaves the backdrop untouched for non-stencil modes.
+/// Noise and backdrop samples still use absolute canvas coordinates.
+pub(crate) fn blend_window(e: &mut Enc, canvas: &mut GpuImage, src: &Window, mode: BlendMode, opacity: f32, seed: u32, levels: Option<f32>) {
+    if mode.is_stencil() || !patchable(e, canvas, src, levels) {
+        *canvas = blend_at(e, canvas, (&src.img, src.origin), mode, opacity, seed, levels);
+        return;
+    }
+    let mut p = blend_params(mode, opacity, seed, levels);
+    p.u[2][..2].copy_from_slice(&src.origin);
+    let patch = e.scratch(src.img.width, src.img.height);
+    e.pixels("blend_full", &p, &src.img, Some(canvas), &patch, None);
+    e.copy_into(&patch, canvas, src.origin[0], src.origin[1]);
+    canvas.levels = levels;
 }
 
 /// A canvas-aligned texture with transparent black everywhere outside.

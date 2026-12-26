@@ -1,10 +1,10 @@
 //! Keep each weighted warp local to the union of the samples' support.
-//! The last blend still visits every pixel, including transparent stencil
-//! misses and canvas pixels needing quantization.
+//! Stencil misses and backdrops requiring quantization still receive
+//! a full blend. A private rounded backdrop can receive just the patch.
 
 use effectcraft_render::Placement;
 
-use super::{BlendMode, Enc, GpuImage, MatteKind, WarpOptions, WarpPlan, Window, blend_at, blend_full, matte, warp_plan};
+use super::{BlendMode, Enc, GpuImage, MatteKind, WarpOptions, WarpPlan, Window, accumulate_warps, blend_full, matte, warp_plan};
 
 struct Shutter {
     origin: [u32; 2],
@@ -61,20 +61,14 @@ fn plan(dst: (u32, u32), src: (u32, u32), placement: &Placement, opacity: f32) -
     Some(Shutter { origin: [left, top], size: (right - left, bottom - top), plans })
 }
 
-pub(crate) fn blend(
-    e: &mut Enc,
-    dst: &GpuImage,
-    src: &GpuImage,
-    placement: &Placement,
-    mode: BlendMode,
-    opacity: f32,
-    levels: Option<f32>,
-) -> Option<GpuImage> {
-    // Finish admission before touching a texture or recording any commands.
-    if placement.matrices.len() < 2 {
-        return None;
-    }
-    let Shutter { origin, size: (w, h), plans } = plan((dst.width, dst.height), (src.width, src.height), placement, 1.0)?;
+/// Preserve the unblended sum until the caller knows whether the
+/// destination can take a patch or needs a new full-sized texture.
+pub(crate) fn shutter_sum(e: &mut Enc, dst: &GpuImage, src: &GpuImage, placement: &Placement) -> Window {
+    let crop = if placement.matrices.len() > 1 { plan((dst.width, dst.height), (src.width, src.height), placement, 1.0) } else { None };
+    let Some(Shutter { origin, size: (w, h), plans }) = crop else {
+        let clear = e.zeros(dst.width, dst.height);
+        return Window::full(accumulate_warps(e, clear, src, &placement.matrices, placement.sampling));
+    };
     log::trace!(
         target: "effectcraft_gpu",
         "shutter accumulator {w}x{h} at {origin:?} on {}x{}, {} active of {} samples",
@@ -82,7 +76,7 @@ pub(crate) fn blend(
     );
     let clear = e.image(w, h);
     let acc = local_warps(e, src, plans, origin, clear);
-    Some(blend_at(e, dst, (&acc, origin), mode, opacity, placement.seed, levels))
+    Window { img: acc, origin }
 }
 
 fn local_warps(e: &mut Enc, src: &GpuImage, plans: Vec<WarpPlan>, origin: [u32; 2], mut acc: GpuImage) -> GpuImage {
@@ -132,27 +126,18 @@ impl<'a> Isolation<'a> {
         blend_full(e, clear, &local, BlendMode::Normal, self.opacity, self.at.seed, None)
     }
 
-    pub(crate) fn composite(
-        self,
-        e: &mut Enc,
-        dst: &GpuImage,
-        (mask, kind): (Isolation<'_>, MatteKind),
-        mode: BlendMode,
-        opacity: f32,
-        levels: Option<f32>,
-    ) -> Option<GpuImage> {
+    pub(crate) fn matted(self, e: &mut Enc, dst: &GpuImage, mask: Isolation<'_>, kind: MatteKind) -> Option<Window> {
         let (origin, (w, h)) = shared_window((dst.width, dst.height), &self.crop, &mask.crop)?;
         log::trace!(
             target: "effectcraft_gpu",
             "isolated matte {w}x{h} at {origin:?} on {}x{}, {}+{} active samples",
             dst.width, dst.height, self.crop.plans.len(), mask.crop.plans.len()
         );
-        let seed = self.at.seed;
         let clear = e.image(w, h);
         let body = self.draw(e, &clear, origin);
         let mask = mask.draw(e, &clear, origin);
         let iso = matte(e, &body, &mask, kind);
-        Some(blend_at(e, dst, (&iso, origin), mode, opacity, seed, levels))
+        Some(Window { img: iso, origin })
     }
 }
 
@@ -265,7 +250,9 @@ mod tests {
                 let dense = ops::blend_full(&mut e, &dst, &iso, mode, 0.83, at.seed, levels);
                 let a = Isolation::new(&dst, &src, at, 1.0).unwrap();
                 let b = Isolation::new(&dst, &mask, pos, 0.71).unwrap();
-                let local = a.composite(&mut e, &dst, (b, kind), mode, 0.83, levels).unwrap();
+                let window = a.matted(&mut e, &dst, b, kind).unwrap();
+                let mut local = dst.clone();
+                ops::blend_window(&mut e, &mut local, &window, mode, 0.83, at.seed, levels);
                 let want = e.download(&dense).unwrap();
                 let got = e.download(&local).unwrap();
                 assert_eq!(want.data.len(), got.data.len());
@@ -318,7 +305,7 @@ mod tests {
             assert!(got.img.width < dst.width && got.img.height < dst.height);
             for mode in [BlendMode::Screen, BlendMode::Dissolve, BlendMode::StencilAlpha] {
                 let read = |e: &mut Enc, input: &Window| {
-                    let out = blend_at(e, &dst, (&input.img, input.origin), mode, 0.81, layer.seed, Some(255.0));
+                    let out = ops::blend_at(e, &dst, (&input.img, input.origin), mode, 0.81, layer.seed, Some(255.0));
                     e.download(&out).unwrap()
                 };
                 let expected = read(&mut e, &want);
@@ -332,6 +319,43 @@ mod tests {
             let a = e.download(&a).unwrap();
             let b = e.download(&b).unwrap();
             assert!(a.data.iter().zip(&b.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)));
+        }
+    }
+
+    #[test]
+    fn private_shutter_finish_retains_global_noise_and_dense_stencil_misses() {
+        let Some(gpu) = crate::tests::gpu() else { return };
+        let g = gpu.context();
+        let mut e = Enc::new(g);
+        let src = g.upload_image(&crate::tests::pattern(53, 31, 19)).unwrap();
+        let backdrop = g.upload_image(&crate::tests::pattern(19, 259, 133)).unwrap();
+        let pl = path(Sampling::Bilinear);
+        let clear = e.zeros(backdrop.width, backdrop.height);
+        let dense = ops::accumulate_warps(&mut e, clear, &src, &pl.matrices, pl.sampling);
+        let sum = shutter_sum(&mut e, &backdrop, &src, &pl);
+        assert!(sum.origin[0] > 0 && sum.origin[1] > 0);
+        for (mode, levels) in [
+            (BlendMode::Screen, None),
+            (BlendMode::Normal, Some(255.0)),
+            (BlendMode::Dissolve, Some(32768.0)),
+            (BlendMode::StencilAlpha, Some(255.0)),
+            (BlendMode::SilhouetteLuma, None),
+        ] {
+            let mut canvas = match levels {
+                Some(l) => ops::quantize(&mut e, &backdrop, l),
+                None => e.crop(&backdrop, 0, 0, backdrop.width, backdrop.height),
+            };
+            let old = canvas.texture.clone();
+            let reference = blend_full(&mut e, &canvas, &dense, mode, 0.81, pl.seed, levels);
+            ops::blend_window(&mut e, &mut canvas, &sum, mode, 0.81, pl.seed, levels);
+            assert_eq!(canvas.texture != old, mode.is_stencil(), "{mode:?}");
+            assert_eq!(canvas.levels, levels);
+            let want = e.download(&reference).unwrap();
+            let got = e.download(&canvas).unwrap();
+            assert_eq!(want.data.len(), got.data.len());
+            for (i, (a, b)) in want.data.iter().zip(&got.data).enumerate() {
+                assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "pixel {i}, {mode:?}");
+            }
         }
     }
 

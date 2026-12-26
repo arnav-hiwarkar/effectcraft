@@ -2519,7 +2519,7 @@ impl<'g> Enc<'g> {
         let Some(lease) = canvas._lease.as_mut().and_then(Arc::get_mut) else { return false };
         self.owner != UPLOAD_OWNER
             && lease.owner == self.owner
-            && lease.pool.as_ptr() == Arc::as_ptr(&self.g.pool)
+            && std::ptr::eq(lease.pool.as_ptr(), Arc::as_ptr(&self.g.pool))
             && lease.texture == canvas.texture
             && !*lease.escaped.get_mut()
     }
