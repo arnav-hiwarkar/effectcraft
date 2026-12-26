@@ -93,6 +93,45 @@ mod tests {
     }
 
     #[test]
+    fn edited_and_reverted_scripts_use_current_inputs_after_a_full_hot_sweep() -> Result<(), String> {
+        use super::super::{Begin, Out, Resp, Run, Runtime};
+
+        let mut rt = Runtime::new()?;
+        let value = Resp::Num(1.0);
+        let input = |time| Begin {
+            time,
+            value: &value,
+            comp: 1,
+            layer: 1,
+            path: "transform/rotation",
+            uid: 1,
+            index: 1.0,
+            frame_duration: 1.0 / 30.0,
+            text_sel: [1.0, 1.0],
+            selector: [100.0; 3],
+            evaluation: time,
+        };
+        let valid = "time * 2";
+        let invalid = "var a = 1;\nvar b = ;\na";
+        for time in [1.0, 2.0] {
+            assert!(matches!(rt.run(valid, &input(time)), Run::Done(Ok(Out::Num(x))) if x == time * 2.0));
+            assert!(rt.script(invalid).is_err());
+        }
+        for i in 2..MAX_SCRIPTS {
+            let text = format!("unused_{i}");
+            assert!(missed(&mut rt.scripts, &text));
+            assert!(!missed(&mut rt.scripts, &text));
+        }
+
+        // Every resident has been used. Admission must still terminate, and
+        // the original text must work with a new time even if it was evicted.
+        assert!(matches!(rt.run("time * 3", &input(3.0)), Run::Done(Ok(Out::Num(x))) if x == 9.0));
+        assert!(rt.script(invalid).is_err());
+        assert!(matches!(rt.run(valid, &input(4.0)), Run::Done(Ok(Out::Num(x))) if x == 8.0));
+        Ok(())
+    }
+
+    #[test]
     fn one_off_sources_do_not_displace_a_reused_script() {
         let mut scripts = Scripts::default();
         let hot = "time * 2";
