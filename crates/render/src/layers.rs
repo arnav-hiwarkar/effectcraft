@@ -438,6 +438,9 @@ impl<'a> Renderer<'a> {
     /// depends on the content at every sub-sample).
     pub(crate) fn content_key(&self, ctx: &EvalCtx, layer: &Layer, key: Option<u64>) -> Option<u64> {
         let k = self.mask_gate_key(ctx, layer, key)?;
+        // A later style or different placement policy can need the entire
+        // logical rectangle even when the effect parameters are unchanged.
+        let k = if self.compact_paint(ctx, layer) { cache::derive(k, 0x7061_696e_745f_7631) } else { k };
         // A layer that reads other layers through its effects' layer parameters gets them drawn
         // by this renderer: the switches it passes down (Switches Affect Nested Comps, what the
         // comps above pass down, motion blur on) change those pixels, not just the layers' own.
@@ -502,15 +505,15 @@ impl<'a> Renderer<'a> {
             && ctx.media_overrides.is_empty()
     }
 
-    /// Only placement is constant. Source animation and mask blur sample independently.
-    fn stationary_transform(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
-        self.independent_2d(ctx, layer) && layer.transform().is_some_and(|tr| !tr.any_animated())
-    }
-
     /// A single placement is guaranteed without probing the shutter. Source
     /// animation and mask blur still run independently of this decision.
     pub fn single_placement(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
         !self.blurred(ctx, layer) || self.stationary_transform(ctx, layer)
+    }
+
+    /// Only placement is constant. Source animation and mask blur sample independently.
+    fn stationary_transform(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
+        self.independent_2d(ctx, layer) && layer.transform().is_some_and(|tr| !tr.any_animated())
     }
 
     /// Motion-blur sub-samples for a layer buffer (1 = no motion blur). As in After Effects, a 2D

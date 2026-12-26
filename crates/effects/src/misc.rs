@@ -10,6 +10,8 @@ use crate::keying::spec;
 use crate::util::dims_xy;
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
+mod glow_runs;
+
 /// AE's Blurriness is roughly a radius; our Gaussian uses sigma = blurriness / 2.
 fn blur_sigma(blurriness: f64) -> f64 {
     blurriness.max(0.0) * 0.5
@@ -38,9 +40,9 @@ fn gaussian(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// Leave room for the outer tap and let Buf::pad enforce the image budget.
-// Saturate before narrowing, including on 32-bit targets.
-fn blur_pad(radius: usize, passes: usize) -> u32 {
+/// Leave room for the outer tap and let Buf::pad enforce the image budget.
+/// Saturate before narrowing, including on 32-bit targets.
+pub fn blur_pad(radius: usize, passes: usize) -> u32 {
     u32::try_from(radius.saturating_mul(passes)).unwrap_or(u32::MAX).saturating_add(1)
 }
 
@@ -364,13 +366,11 @@ fn glow(ctx: &EffectCtx, mut b: Buf) -> Buf {
     if !ctx.adjustment {
         b.pad(((radius * 1.5).ceil() as u32).saturating_add(2));
     }
-    // Bright pass.
-    let mut bright = b.img.clone();
-    bright.data.par_iter_mut().for_each(|px| {
+    // Generate the bright pass directly, without a full copy of the padded source.
+    let project = |px: &[f32; 4]| {
         let a = px[3];
         if a <= 0.0 {
-            *px = [0.0; 4];
-            return;
+            return [0.0; 4];
         }
         // Glow Based On: brightness from the colours, or from the alpha channel.
         let l = if alpha_based { a } else { luminance(px[0] / a, px[1] / a, px[2] / a) };
@@ -381,23 +381,23 @@ fn glow(ctx: &EffectCtx, mut b: Buf) -> Buf {
         if let Some(map) = &arbitrary {
             let t = glow_ab_t(l, looping, loops, phase, mid);
             let c = map.iter().map(|cv| cv.as_ref().map_or(t, |cv| cv.eval(t))).collect::<Vec<f32>>();
-            *px = [c[0] * k * a, c[1] * k * a, c[2] * k * a, ga];
+            [c[0] * k * a, c[1] * k * a, c[2] * k * a, ga]
         } else if use_colors {
             let t = glow_ab_t(l, looping, loops, phase, mid);
             let c = [ca[0] + (cb[0] - ca[0]) * t, ca[1] + (cb[1] - ca[1]) * t, ca[2] + (cb[2] - ca[2]) * t];
-            *px = [c[0] * k * a, c[1] * k * a, c[2] * k * a, ga];
+            [c[0] * k * a, c[1] * k * a, c[2] * k * a, ga]
         } else if alpha_based {
-            *px = [px[0] * k, px[1] * k, px[2] * k, ga];
+            [px[0] * k, px[1] * k, px[2] * k, ga]
         } else {
             // Original colours: each channel of the straight colour against the threshold.
             let c = [px[0] / a, px[1] / a, px[2] / a].map(|v| glow_bright_channel(v, thr) * a);
-            *px = [c[0], c[1], c[2], ga];
+            [c[0], c[1], c[2], ga]
         }
-    });
+    };
+    let bright = Image { width: b.img.width, height: b.img.height, data: b.img.data.par_iter().map(project).collect() };
     let s = glow_sigma(radius);
-    let blurred = gaussian_blur(&bright, s * kx, s * ky, false);
     let mode = ctx.params.e("operation");
-    b.img.data.par_iter_mut().zip(blurred.data.par_iter()).for_each(|(o, g)| {
+    glow_runs::composite(&mut b.img, &bright, s * kx, s * ky, |o, g| {
         // Intensity scales the glow's colour; with the colour channels its coverage stays.
         let g = [g[0] * intensity, g[1] * intensity, g[2] * intensity, if alpha_based { g[3] * intensity } else { g[3] }];
         match mode {
@@ -1492,6 +1492,22 @@ mod tests {
         }
         // The bright side of the edge moves 80 × its difference from the blur: far past 10 × the input.
         assert!(top.get(19, 4)[0] > 1000.0 * 10.0, "{:?}", top.get(19, 4));
+    }
+
+    #[test]
+    fn hostile_box_radii_keep_the_halo_and_normalize_repeated_edges() {
+        let halo = |radius, passes| crate::pad_within_budget(17, 13, blur_pad(radius, passes));
+        let full = crate::pad_within_budget(17, 13, u32::MAX);
+        assert!(full > halo(3, 2));
+        // Multiplication crossing the u32 boundary, the extra pixel at
+        // the limit, and multiplication overflowing even a native word.
+        for (radius, passes) in [(1usize << 30, 4), (u32::MAX as usize, 1), (usize::MAX / 2, 50)] {
+            assert_eq!(halo(radius, passes), full);
+        }
+        // On a half-white, half-black row both repeated ends dominate
+        // equally. A wrapped diameter or infinite fraction breaks this.
+        let row = blurred_row("ec.blur.fastbox", "radius", f64::MAX);
+        assert!(row.iter().all(|&v| (v - 0.5).abs() < 0.001), "{row:?}");
     }
 
     #[test]
