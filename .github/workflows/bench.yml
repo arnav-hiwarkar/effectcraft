@@ -13,8 +13,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: fast, ref: 10wh/all, flags: '', patch: craft-libs-all }
           - { name: parts, ref: 10wh/parts, flags: '', patch: craft-libs-all }
+          - { name: skip, ref: 10wh/skip, flags: '', patch: craft-libs-all }
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -68,7 +68,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { part: [parts-demo, parts-title, parts-moving, parts-cards] }
+      matrix: { part: [skip-demo, skip-title, skip-moving, skip-zoom] }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
