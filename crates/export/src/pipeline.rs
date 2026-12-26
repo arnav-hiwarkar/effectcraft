@@ -23,7 +23,7 @@ use effectcraft_render::cache::{Damage, DrawnRects, EffectPlan};
 use effectcraft_render::color::PxRect;
 use effectcraft_render::disk_cache::{PreviewCache, PreviewFrame};
 use effectcraft_render::reads::{ReadFiles, ReadLog};
-use effectcraft_render::{Backend, FrameMemory, LayerCache, MovieBytes, MoviePack, Pending420, RenderOpts, Renderer, SurfaceResize};
+use effectcraft_render::{Backend, Conversion420, FrameMemory, LayerCache, MovieBytes, MoviePack, Pending420, RenderOpts, Renderer, SurfaceResize};
 use effectcraft_time::Tick;
 use web_time::Instant;
 
@@ -545,6 +545,12 @@ impl Sample {
     }
 }
 
+#[derive(Clone, Copy)]
+enum GpuMemory {
+    Allocator(Option<FrameMemory>),
+    Shared(FrameMemory),
+}
+
 struct GpuLimit {
     frames: usize,
     reason: String,
@@ -590,7 +596,8 @@ pub(crate) struct Cx<'a> {
     /// [`Renderer::partial`]
     partial: std::sync::atomic::AtomicBool,
     pub job: &'a Job<'a>,
-    pub project: Project,
+    pub project: Arc<Project>,
+    pub(crate) planned_expr: std::sync::OnceLock<Option<Box<dyn effectcraft_render::ExprHost>>>,
     object_matte_warning: std::sync::Once,
     /// Processed layer buffers shared by the job's frames, as the viewer's layer cache: static
     /// and transform-only layers render once per job (the GPU compositor then uploads them
@@ -627,6 +634,7 @@ pub(crate) struct Cx<'a> {
     clip_crop: bool,
     cpu_sink: bool,
     gpu_fused_resize: bool,
+    gpu_planar_resize: bool,
     /// (output frame, seconds) of every rendered frame (Plus Per Frame Info logs).
     pub frame_times: Option<Mutex<Vec<(u64, f64)>>>,
     /// Files written to an overflow folder.
@@ -808,7 +816,8 @@ impl<'a> Cx<'a> {
             vector_failure: Default::default(),
             partial: Default::default(),
             job,
-            project,
+            project: Arc::new(project),
+            planned_expr: Default::default(),
             object_matte_warning: std::sync::Once::new(),
             caches,
             previews: job.options.kept.and_then(|cache| cache.previews.as_ref()),
@@ -830,6 +839,7 @@ impl<'a> Cx<'a> {
             av1_displays: (!cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_AV1_HOLDS").is_ok_and(|v| v == "1")).then(Default::default),
             splice_replay: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_SPLICE_REPLAY").is_ok_and(|v| v == "1"),
             exact_holds: crate::switch::Exact::Holds.on(),
+            gpu_planar_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_PLANAR_RESIZE").is_ok_and(|v| v == "1"),
             gpu_fused_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_FUSED_RESIZE").is_ok_and(|v| v == "1"),
             cpu_sink: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_SINK").is_ok_and(|v| v == "1"),
             frame_times,
@@ -1174,7 +1184,10 @@ impl<'a> Cx<'a> {
             r.vector_failure = Some(&self.vector_failure);
         }
         r.partial = Some(&self.partial);
-        r.expr = self.job.expr;
+        r.expr = match self.planned_expr.get() {
+            Some(Some(host)) => Some(host.as_ref()),
+            _ => self.job.expr,
+        };
         r.accel = self.job.accel;
         r.cache = Some(self.caches.of(on));
         // (a read that fails unnoticed may make a picture a one-off)
@@ -1721,7 +1734,7 @@ impl<'a> Cx<'a> {
             // The CPU's frames are held to what the job would render at once on it, from the
             // GPU frames just measured (#1615): uncapped, they could exhaust RAM here already.
             let caps = match on {
-                crate::JobRenderer::Gpu => Inflight { gpu: Some(self.gpu_inflight()), cpu: cpu_cap },
+                crate::JobRenderer::Gpu => Inflight { gpu: Some(self.gpu_inflight(None)), cpu: cpu_cap },
                 crate::JobRenderer::Cpu => Inflight { gpu: None, cpu: cpu_cap.or_else(|| self.auto_cpu_frames()) },
             };
             let t0 = Instant::now();
@@ -1792,7 +1805,17 @@ impl<'a> Cx<'a> {
     /// frames render on the CPU: no accelerator, a Software Only project, or a job that chose
     /// the CPU's compositor (#3335), whose frames render in parallel.
     fn gpu_cap(&self) -> Option<usize> {
-        (self.job.accel.is_some() && self.backend() == crate::JobRenderer::Gpu).then(|| self.gpu_inflight())
+        (self.job.accel.is_some() && self.backend() == crate::JobRenderer::Gpu).then(|| self.gpu_inflight(None))
+    }
+
+    fn gpu_memory(&self) -> GpuMemory {
+        let measured = self.job.accel.and_then(|a| a.frame_memory());
+        if measured.is_none()
+            && let Some(m) = self.shared_estimate()
+        {
+            return GpuMemory::Shared(m);
+        }
+        GpuMemory::Allocator(measured)
     }
 
     // Use the original render canvas even when the encoder sees a tiny crop.
@@ -1807,7 +1830,7 @@ impl<'a> Cx<'a> {
         Some(m)
     }
 
-    fn resolve_gpu_limit(&self) -> Option<GpuLimit> {
+    fn resolve_gpu_limit(&self, snapshot: Option<GpuMemory>) -> Option<GpuLimit> {
         let env = std::env::var(GPU_INFLIGHT_ENV).ok();
         if let Some((frames, reason)) = resolve_gpu_frames(env.as_deref(), self.job.options.gpu_frames, None) {
             return Some(GpuLimit { frames, reason, estimated: false });
@@ -1815,27 +1838,27 @@ impl<'a> Cx<'a> {
         if !self.gpu_rendered.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
         }
-        let measured = self.job.accel.and_then(|a| a.frame_memory());
-        if measured.is_none()
-            && let Some(m) = self.shared_estimate()
-        {
-            // No allocator back-pressure on this path. Limit speculative
-            // recording to one extra frame, even if three appear affordable.
-            let frames = auto_gpu_frames(Some(m)).min(2);
-            let reason = if m.frame == u64::MAX {
-                "Auto: no reliable shared memory estimate".into()
-            } else {
-                let available = m.budget.saturating_sub(m.peak).saturating_sub(m.reserve);
-                format!("Auto: shared memory estimate, {} MiB per frame, {} MiB available after reserves", m.frame >> 20, available >> 20)
-            };
-            return Some(GpuLimit { frames, reason, estimated: true });
-        }
-        resolve_gpu_frames(None, None, Some(measured)).map(|(frames, reason)| GpuLimit { frames, reason, estimated: false })
+        let m = match snapshot.unwrap_or_else(|| self.gpu_memory()) {
+            GpuMemory::Allocator(measured) => {
+                return resolve_gpu_frames(None, None, Some(measured)).map(|(frames, reason)| GpuLimit { frames, reason, estimated: false });
+            }
+            GpuMemory::Shared(m) => m,
+        };
+        // No allocator back-pressure on this path. Limit speculative
+        // recording to one extra frame, even if three appear affordable.
+        let frames = auto_gpu_frames(Some(m)).min(2);
+        let reason = if m.frame == u64::MAX {
+            "Auto: no reliable shared memory estimate".into()
+        } else {
+            let available = m.budget.saturating_sub(m.peak).saturating_sub(m.reserve);
+            format!("Auto: shared memory estimate, {} MiB per frame, {} MiB available after reserves", m.frame >> 20, available >> 20)
+        };
+        Some(GpuLimit { frames, reason, estimated: true })
     }
 
     /// Keep settings and allocator measurements stable. Revisit estimates
     /// between batches so later cuts or host pressure can reduce overlap.
-    fn gpu_inflight(&self) -> usize {
+    fn gpu_inflight(&self, snapshot: Option<GpuMemory>) -> usize {
         let lock = || self.gpu_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(limit) = &*lock()
             && !limit.estimated
@@ -1843,7 +1866,7 @@ impl<'a> Cx<'a> {
             return limit.frames;
         }
         // No GPU, allocator or system query under the render log lock.
-        let Some(limit) = self.resolve_gpu_limit() else { return GPU_INFLIGHT_DEFAULT };
+        let Some(limit) = self.resolve_gpu_limit(snapshot) else { return GPU_INFLIGHT_DEFAULT };
         let mut slot = lock();
         if let Some(previous) = &*slot
             && !previous.estimated
@@ -2001,20 +2024,24 @@ impl<'a> Cx<'a> {
             && om.crop.edges(w, h, scale) == (0, 0, 0, 0)
     }
 
-    /// A resized lease must match the visible frame exactly. A codec-rounded
+    /// A resized picture must match the visible frame exactly. A codec-rounded
     /// size is padding, not an instruction to stretch the image.
-    fn surface_resize(&self, comp: &Comp, size: (u32, u32), source: PlaneSource) -> Option<SurfaceResize> {
-        let PlaneSource::Surface(format) = source else { return None };
+    fn packed_resize(&self, comp: &Comp, size: (u32, u32), source: PlaneSource) -> Option<SurfaceResize> {
         let om = self.job.output;
-        if !self.gpu_fused_resize
-            || !om.resize.enabled
-            || self.deferred()
-            || self.job.settings.field_render != FieldRender::Off
-            || om.channels != Channels::Rgb
-            || !size.1.is_multiple_of(2)
-            || !size.0.is_multiple_of(if format == SurfaceFormat::P010Le { 2 } else { 4 })
-        {
+        if !om.resize.enabled || self.deferred() || self.job.settings.field_render != FieldRender::Off || om.channels != Channels::Rgb {
             return None;
+        }
+        match source {
+            PlaneSource::Surface(format) => {
+                let alignment = if format == SurfaceFormat::P010Le { 2 } else { 4 };
+                if !self.gpu_fused_resize || !size.1.is_multiple_of(2) || !size.0.is_multiple_of(alignment) {
+                    return None;
+                }
+            }
+            // Separate chroma planes pad the final word independently.
+            // A persisted frame key does not record the GPU filter.
+            _ if !self.gpu_planar_resize || self.job.accel.is_none() || self.kept.get().is_some() => return None,
+            _ => {}
         }
         let scale = self.job.settings.effective_scale(comp);
         let (w, h) = effectcraft_render::frame_size(comp.width, comp.height, scale);
@@ -2023,7 +2050,7 @@ impl<'a> Cx<'a> {
     }
 
     fn takes_picture(&self, comp: &Comp, size: (u32, u32), source: PlaneSource) -> bool {
-        self.takes_planes(comp, size) || self.surface_resize(comp, size, source).is_some()
+        self.takes_planes(comp, size) || self.packed_resize(comp, size, source).is_some()
     }
 
     /// Keep persistent Main10 encodes on the existing CPU conversion. Their key
@@ -2052,10 +2079,20 @@ impl<'a> Cx<'a> {
         if !self.takes_planes(comp, size) {
             // Retry only at the requested output size. A transient slot can
             // keep the filter on the device even when both leases are pinned.
-            let resize = self.surface_resize(comp, size, source)?;
-            let PlaneSource::Surface(format) = source else { return None };
+            let resize = self.packed_resize(comp, size, source)?;
             let r = self.renderer_on(on);
             let accel = r.active_accel()?;
+            let format = match source {
+                PlaneSource::Surface(format) => format,
+                planar => {
+                    let conversion = if let PlaneSource::Rgb8(to) = planar {
+                        Conversion420::Rgb8(Yuv420 { dither: self.project.settings.bit_depth != BitDepth::Bpc8, ..to })
+                    } else {
+                        Conversion420::Main10
+                    };
+                    return accel.comp_frame_resized_yuv420(&r, self.job.comp, t, comp.background, conversion, resize).map(PendingPicture::Planar);
+                }
+            };
             if let Some(surface) = accel.comp_frame_resized_surface(&r, self.job.comp, t, comp.background, format, resize) {
                 return Some(PendingPicture::Mapped(surface));
             }
@@ -2239,16 +2276,19 @@ impl<'a> Cx<'a> {
     /// Without a report or opt-in estimate use at most double buffering.
     fn plane_window(&self, (w, h): (u32, u32), to: Yuv420) -> (usize, usize) {
         let Some(accel) = self.job.accel else { return (1, 1) };
-        let caps = self.inflight();
-        let memory = accel.frame_memory();
-        if memory.is_none()
-            && let Some(estimate) = self.shared_estimate()
-        {
-            if !self.gpu_rendered.load(std::sync::atomic::Ordering::Relaxed) {
-                return (1, 1);
+        // Recorder and map admission must use the same pressure reading.
+        let snapshot = self.gpu_memory();
+        let gpu = (self.backend() == crate::JobRenderer::Gpu).then(|| self.gpu_inflight(Some(snapshot)));
+        let caps = Inflight { gpu, cpu: self.cpu_cap() };
+        let memory = match snapshot {
+            GpuMemory::Allocator(memory) => memory,
+            GpuMemory::Shared(estimate) => {
+                if !self.gpu_rendered.load(std::sync::atomic::Ordering::Relaxed) {
+                    return (1, 1);
+                }
+                return estimated_plane_window(estimate, caps, |room| accel.yuv420_slots(w, h, to, room));
             }
-            return estimated_plane_window(estimate, caps, |room| accel.yuv420_slots(w, h, to, room));
-        }
+        };
         let room = memory.map_or(u64::MAX, |m| if m.frame >= m.budget { 0 } else { m.budget.saturating_sub(m.peak).saturating_sub(m.reserve) });
         let max = if memory.is_some() { GPU_INFLIGHT_MAX } else { 2 };
         let depth = accel.yuv420_slots(w, h, to, room).min(max).min(caps.cpu.unwrap_or(max)).max(1);
@@ -4441,6 +4481,26 @@ mod tests {
                 let bytes = (size.0 * size.1 * 3 / 2) as usize;
                 (k != 7 && k != 9).then(|| Pending420::new(move || Some(effectcraft_render::SurfaceLease { format, size, storage: Box::new(vec![k; bytes]) })))
             }
+            fn comp_frame_resized_yuv420(
+                &self,
+                _: &Renderer,
+                _: effectcraft_project::ItemId,
+                t: Tick,
+                _: [f32; 3],
+                conversion: Conversion420,
+                resize: SurfaceResize,
+            ) -> Option<Pending420<'_>> {
+                assert!(matches!(conversion, Conversion420::Rgb8(Yuv420 { codes: Codes420::EightMean, dither: false })));
+                let k = FrameRate::FPS_25.frame_at(t) as u8;
+                let (w, h) = resize.size;
+                let y = (w * h) as usize;
+                let c = (w.div_ceil(2) * h.div_ceil(2)) as usize;
+                Some(Pending420::new(move || {
+                    // Malformed middle map must retry that frame alone.
+                    let len = if k == 7 { y - 1 } else { y };
+                    Some(Frame420::Bits8(effectcraft_raster::yuv::Planes { y: vec![k; len], u: vec![128; c], v: vec![128; c] }))
+                }))
+            }
             fn comp_frame_resized_surface_copy(
                 &self,
                 _: &Renderer,
@@ -4551,6 +4611,7 @@ mod tests {
         let format = SurfaceFormat::Nv12 { dither: false };
         let input = Input::Surface { format, lease: true };
         let source = cx.plane_source(input).unwrap();
+        cx.gpu_planar_resize = false;
         cx.gpu_fused_resize = false;
         assert!(!cx.takes_picture(cx.comp().unwrap(), (8, 4), source));
         cx.gpu_fused_resize = true;
@@ -4579,6 +4640,29 @@ mod tests {
             true
         })
         .unwrap();
+
+        cx.gpu_fused_resize = false;
+        cx.gpu_planar_resize = true;
+        let comp = cx.comp().unwrap();
+        let input = Input::Yuv420(Codes420::EightMean.into());
+        let source = cx.plane_source(input).unwrap();
+        assert!(cx.takes_picture(comp, (8, 4), source));
+        assert!(!cx.takes_picture(comp, (8, 6), source));
+        let mut seen = Vec::new();
+        cx.send_planes(comp, &[6, 7, 8], &Held::new(), (8, 4), input, |k, px| {
+            let Pixels::Yuv420(to, Frame420::Bits8(p)) = px.as_ref() else { panic!("lost resized planes") };
+            assert_eq!(to.codes, Codes420::EightMean);
+            assert_eq!((p.y.len(), p.u.len(), p.v.len()), (32, 8, 8));
+            if k == 7 {
+                assert!(p.y.iter().all(|&v| v >= 16));
+            } else {
+                assert_eq!(p.y.as_slice(), &[k as u8; 32]);
+            }
+            seen.push(k);
+            true
+        })
+        .unwrap();
+        assert_eq!(seen, [6, 7, 8]);
     }
 
     /// An accelerator whose planes come back converted to 4:2:0 after a short wait (the GPU).
@@ -5120,7 +5204,11 @@ mod tests {
         output.crop.right = 49;
         output.crop.bottom = 29;
         let free = AtomicUsize::new(4096);
-        let read = || Some(free.load(Ordering::Relaxed) as u64).filter(|&n| n != 0);
+        let samples = AtomicUsize::new(0);
+        let read = || {
+            samples.fetch_add(1, Ordering::Relaxed);
+            Some(free.load(Ordering::Relaxed) as u64).filter(|&n| n != 0)
+        };
         let renderer = Mutex::new(Some(Backend::Gpu));
         let job = Job {
             project: &p,
@@ -5143,7 +5231,9 @@ mod tests {
         assert_eq!(window(), (1, 1));
         cx.frame_on(comp, 0, crate::JobRenderer::Gpu);
         assert!(cx.gpu_cap().unwrap() > 1);
+        samples.store(0, Ordering::Relaxed);
         assert!(window().1 > 1);
+        assert_eq!(samples.load(Ordering::Relaxed), 1, "one pressure reading for both limits");
         // Half the free memory covers cache growth, one extra frame and two pairs.
         let pair_room = 2 * (128 + 256 + 2 * 64);
         free.store(pair_room, Ordering::Relaxed);

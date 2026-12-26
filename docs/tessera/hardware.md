@@ -128,6 +128,7 @@ Unused candidates are untested. The host does not cache success across exports.
 | --- | --- | --- |
 | `nvenc-probe`, `amf-probe` | Named hardware-only encoder, validated packets through the second IDR in the same process | NVENC GPU zero or AMF default requested |
 | `qsv-probe`, `vaapi-probe` | Same packet trial with hardware upload and explicit device selection | QSV hardware device requested, VAAPI Linux only |
+| `vaapi-hold-probe` | Live VAAPI probe, one input for preroll, matching queue and exact movie length | Linux only, one static CPU picture, 2–600 frames |
 | `vt-probe` | Exact VT rate-v1 trial, prepared hardware and settings reported by helper, final sample totals | macOS helper and driver readback trusted |
 
 Bridge `encode.opened` includes a `live_probe` object with `kind=forced_idr`,
@@ -144,3 +145,37 @@ live trial. A built-in fallback names the refused attempts. Inspect
 `rendered[].timing.encoder` before counting any hardware result. Changing
 encoders can change bytes and quality. No hardware throughput, quality or
 physical device result follows from the software stand-in tests.
+
+### One VAAPI upload for a held movie
+
+For a still title or a single static card on Linux, place
+`--video-helper vaapi-hold-probe=/opt/video/hwencode-provider` before
+`--video-helper vaapi-probe=/opt/video/hwencode-provider`. Use the same
+trusted FFmpeg installation and render node for both. This is a bitrate
+probe with zero B pictures. It accepts H.264 High or HEVC Main at 8 bits
+and HEVC Main 10. Keep fixed-QP and low-power trials separate.
+
+The first candidate needs a settled CPU renderer, strict footage handling,
+no individual frame timings and the same known picture key across all
+2–600 frames. A changed key or a missed startup budget declines the trial.
+The helper requests a finite loop of the first uploaded black picture to
+supply the eleven probe pictures. The host requires the same three checked
+packets and eight-picture delay, a matching upload queue, and the exact
+movie length in `requested_vaapi.hold_frames`.
+
+After the first real picture, the helper closes the encoder pipe. The
+[tpad filter](https://ffmpeg.org/ffmpeg-filters.html#tpad) requests copies
+of the last uploaded picture for the remaining movie frames. The host still
+submits each frame. Fresh NV12 and P010 LE surfaces must match the first
+picture byte for byte, including the low bits of each ten-bit sample. The
+comparison reads up to 64 KiB at a time. Planar submissions use a second
+packed picture. With `EFFECTCRAFT_RETAIN_SURFACE=1`, a valid reference to the
+same immutable surface also avoids the exchange write and comparison.
+A changed submission, wrong frame count or failed drain ends the export.
+
+For 120 UHD Main 10 frames the modeled raw movie pipe input falls from
+2,985,984,000 bytes to 24,883,200 bytes. Probe inputs are counted separately.
+The encoder still codes 120 pictures. Compare wall time through mux and
+drain against `vaapi-probe`, with identical retention settings, checking the
+first and last decoded pictures, GOP boundaries, colour and duration.
+Hardware compatibility, quality and speed remain unmeasured.

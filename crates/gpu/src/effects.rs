@@ -1,6 +1,8 @@
 //! GPU effects: the same steps as the CPU effects in `effectcraft-effects` (padding, blur
 //! radii, parameter conversions), with the pixel loops as compute kernels.
 
+use std::borrow::Cow;
+
 use effectcraft_effects::{Buf, EffectCtx};
 use effectcraft_raster::Sampling;
 use effectcraft_render::FxStep;
@@ -107,11 +109,28 @@ impl GBuf {
 
 /// Keep a handle to the last valid texture until the next effect and its depth
 /// conversion both succeed. Cloning a GBuf shares its GPU lease, not its pixels.
-fn advance(e: &mut Enc, chain: &[FxStep], b: &mut GBuf, levels: Option<f32>, resident_only: bool, original: Option<&GBuf>) -> usize {
+fn advance(
+    e: &mut Enc,
+    chain: &[FxStep],
+    b: &mut GBuf,
+    levels: Option<f32>,
+    resident_only: bool,
+    original: Option<&GBuf>,
+    mut uploaded: Option<Cow<'_, Buf>>,
+) -> usize {
     e.take_missing();
-    for (i, step) in chain.iter().enumerate() {
-        let run = |e: &mut Enc| apply(e, step.spec.id, &step.ctx, b.clone(), original);
-        let next = if resident_only { e.without_downloads(run) } else { run(e) };
+    let mut i = 0;
+    while let Some(step) = chain.get(i) {
+        // Only the first operation sees the pixels that were uploaded. Take
+        // them even for a multi-effect dispatch and release them immediately.
+        let tone_input = uploaded.take().filter(|_| crate::fx_tone::IDS.contains(&step.spec.id));
+        let (count, next) = if let Some((count, img)) = grade_chain(e, &chain[i..], &b.img, levels) {
+            (count, Some(GBuf { img, offset: b.offset, scale: b.scale }))
+        } else {
+            let run = |e: &mut Enc| apply(e, step.spec.id, &step.ctx, b.clone(), original, levels, tone_input.as_deref());
+            (1, if resident_only { e.without_downloads(run) } else { run(e) })
+        };
+        drop(tone_input);
         let Some(mut next) = next else {
             e.take_missing();
             return i;
@@ -127,6 +146,7 @@ fn advance(e: &mut Enc, chain: &[FxStep], b: &mut GBuf, levels: Option<f32>, res
             }
         }
         *b = next;
+        i += count;
     }
     chain.len()
 }
@@ -167,7 +187,8 @@ pub(crate) fn run_chain(e: &mut Enc, chain: &[FxStep], buf: &Buf, levels: Option
     // An upload after a CPU barrier may already include arbitrary effects.
     let keep_original = original_input && chain.iter().any(|s| s.spec.id == "ec.channel.cccomposite");
     let original = keep_original.then(|| b.clone());
-    let done = advance(e, chain, &mut b, levels, false, original.as_ref());
+    let input = deferred.is_none().then_some(Cow::Borrowed(buf));
+    let done = advance(e, chain, &mut b, levels, false, original.as_ref(), input);
     if done < chain.len() && (matches!(mode, ChainMode::Atomic) || done == 0 || deferred.is_some()) {
         return None;
     }
@@ -219,25 +240,25 @@ impl<'e, 'g> GpuFx<'e, 'g> {
         self.require_resident = true;
     }
 
-    fn upload_pending(&mut self) {
-        if let Some(buf) = self.host.take() {
-            self.b = self.e.g.upload_image(&buf.img).map(|img| GBuf { img, offset: buf.offset, scale: buf.scale });
-        }
+    fn upload_pending(&mut self) -> Option<Buf> {
+        let buf = self.host.take()?;
+        self.b = self.e.g.upload_image(&buf.img).map(|img| GBuf { img, offset: buf.offset, scale: buf.scale });
+        Some(buf)
     }
 
     /// The result: (image, offset, scale); `None` when a step failed.
     pub fn finish(mut self) -> Option<(GpuImage, [f64; 2], f64)> {
-        self.upload_pending();
+        drop(self.upload_pending());
         self.b.map(|b| (b.img, b.offset, b.scale))
     }
 }
 
 impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
     fn gpu(&mut self, steps: &[FxStep]) -> bool {
-        self.upload_pending();
+        let input = self.upload_pending().filter(|_| !self.require_resident && self.e.g.can_wait()).map(Cow::Owned);
         let Some(b) = &mut self.b else { return false };
         let original = b.clone();
-        if advance(self.e, steps, b, self.levels, self.require_resident, self.original.as_ref()) == steps.len() {
+        if advance(self.e, steps, b, self.levels, self.require_resident, self.original.as_ref(), input) == steps.len() {
             return true;
         }
         self.b = Some(original);
@@ -252,9 +273,9 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
         if needs_cpu(steps) {
             return 0;
         }
-        self.upload_pending();
+        let input = self.upload_pending().filter(|_| self.e.g.can_wait()).map(Cow::Owned);
         let Some(b) = &mut self.b else { return 0 };
-        advance(self.e, steps, b, self.levels, false, self.original.as_ref())
+        advance(self.e, steps, b, self.levels, false, self.original.as_ref(), input)
     }
 
     fn cpu(&mut self, f: &mut dyn FnMut(Buf) -> Buf) {
@@ -299,7 +320,7 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
     /// GBuf::cover, like `pad`: a bigger texture with the old one copied into place, no
     /// readback. Decline the stack if the device cannot cover all required pixels.
     fn cover(&mut self, size: [f64; 2]) {
-        self.upload_pending();
+        drop(self.upload_pending());
         let Some(mut b) = self.b.take() else { return };
         if b.cover(self.e, size).is_some() {
             self.b = Some(b);
@@ -309,7 +330,7 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
     /// [`effectcraft_effects::Buf::align`] on the device: a texture grown left/top, the old one
     /// copied in. Decline when the device cannot maintain the required phase.
     fn align(&mut self, size: [f64; 2]) {
-        self.upload_pending();
+        drop(self.upload_pending());
         let Some(b) = self.b.take() else { return };
         let out = match effectcraft_effects::align_plan(b.offset, b.scale, size, b.img.width, b.img.height) {
             Some((l, t)) if self.e.g.fits(b.img.width + l, b.img.height + t) => {
@@ -324,10 +345,13 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
     }
 }
 
-fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf, original: Option<&GBuf>) -> Option<GBuf> {
+fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf, original: Option<&GBuf>, levels: Option<f32>, tone_input: Option<&Buf>) -> Option<GBuf> {
     // Controls the kernels do not implement render on the CPU.
     if !effectcraft_effects::catalog::gpu_supported(id, ctx) {
         return None;
+    }
+    if tone_input.is_some() {
+        return crate::fx_tone::apply_with_input(e, id, ctx, b, tone_input);
     }
     match id {
         "ec.channel.cccomposite" => crate::fx_pixel2::point(e, id, ctx, b, original),
@@ -339,7 +363,7 @@ fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf, original: Option<&GBuf
         "ec.stylize.glow" => glow(e, ctx, b),
         "ec.perspective.dropshadow" => drop_shadow(e, ctx, b),
         "ec.distort.transform" => transform(e, ctx, b),
-        "ec.color.curves" => curves(e, ctx, b),
+        "ec.color.curves" => curves(e, ctx, b, levels),
         "ec.color.huesaturation" if !effectcraft_effects::huesat_ranges_identity(ctx) => crate::fx_tone::hue_saturation(e, ctx, b),
         "ec.color.levels" if !effectcraft_effects::levels_channels_identity(ctx) => crate::fx_tone::levels(e, ctx, b),
         "ec.channel.invert" if (4..=11).contains(&ctx.params.e("channel")) => crate::fx_tone::invert(e, ctx, b),
@@ -347,7 +371,7 @@ fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf, original: Option<&GBuf
         _ if id.starts_with("ec.control.") => Some(b),
         _ => match MODULES.iter().find(|(ids, _)| ids.contains(&id)) {
             Some((_, run)) => run(e, id, ctx, b),
-            None => pointwise(e, id, ctx, b),
+            None => pointwise(e, id, ctx, b, levels),
         },
     }
 }
@@ -610,7 +634,16 @@ fn transform(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
 
 // per-pixel
 
-fn curves(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+/// Round in the same pass that writes the effect. The normal post-step
+/// quantizer recognises the result, including on a later prefix decline.
+fn point_output(e: &mut Enc, mut b: GBuf, mut p: Params, data: Option<&wgpu::Buffer>, levels: Option<f32>) -> GBuf {
+    p.f[4] = [levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v), 0.0, 0.0];
+    b.img = kernel(e, "pointwise", &p, &b.img, None, data);
+    b.img.levels = levels;
+    b
+}
+
+fn curves(e: &mut Enc, ctx: &EffectCtx, b: GBuf, levels: Option<f32>) -> Option<GBuf> {
     let parsed = ["rgb", "red", "green", "blue", "alpha"].map(|id| effectcraft_effects::Curve::parse_natural(ctx.params.s(id)));
     if parsed.iter().all(Option::is_none) {
         return Some(b);
@@ -632,9 +665,7 @@ fn curves(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     p.u[0][0] = 8;
     p.f[0] = [offs[0], offs[1], offs[2], offs[3]];
     p.f[1][0] = offs[4];
-    let out = e.scratch(b.img.width, b.img.height);
-    e.pixels("pointwise", &p, &b.img, None, &out, Some(&buf));
-    Some(GBuf { img: out, ..b })
+    Some(point_output(e, b, p, Some(&buf), levels))
 }
 
 pub(crate) fn rgb(c: [f32; 4]) -> [f32; 4] {
@@ -647,7 +678,8 @@ pub(crate) fn op(code: u32) -> Params {
     p
 }
 
-fn pointwise(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+/// The same two vectors and mode feed a single effect or a resident run.
+fn grade_params(id: &str, ctx: &EffectCtx) -> Option<Params> {
     let f = |k: &str| ctx.params.f(k);
     let mut p = Params::default();
     match id {
@@ -655,8 +687,63 @@ fn pointwise(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
             p.u[0][0] = 1;
             p.f[0] = rgb(ctx.params.color("black"));
             p.f[1] = rgb(ctx.params.color("white"));
-            p.f[2][0] = f("amount") as f32 / 100.0;
+            p.f[0][3] = f("amount") as f32 / 100.0;
         }
+        "ec.channel.invert" => {
+            // The shader does the RGB channels and Alpha; HLS / YIQ use the tone kernel.
+            let ch = match ctx.params.e("channel") {
+                c @ 0..=3 => c,
+                effectcraft_effects::INVERT_ALPHA => 4,
+                _ => return None,
+            };
+            p.u[0] = [6, ch, 0, 0];
+            p.f[0][0] = 1.0 - f("blend") as f32 / 100.0;
+        }
+        "ec.generate.fill" => {
+            // Both callers preflight mask coverage through catalog::gpu_supported.
+            p.u[0] = [7, ctx.params.b("invert") as u32, 0, 0];
+            p.f[0] = ctx.params.color("color");
+            p.f[1][0] = f("opacity") as f32 / 100.0;
+        }
+        _ => return None,
+    }
+    Some(p)
+}
+
+/// Up to five grades in one uniform block. Each pixel keeps the intermediate
+/// premultiplied result in registers, including the depth rounding at every
+/// boundary. Other modes and unavailable pipelines use the normal dispatch.
+fn grade_chain(e: &mut Enc, steps: &[FxStep], src: &GpuImage, levels: Option<f32>) -> Option<(usize, GpuImage)> {
+    if steps.len() < 2 {
+        return None;
+    }
+    let mut p = Params::default();
+    let mut count = 0;
+    for (i, step) in steps.iter().take(5).enumerate() {
+        let Some(grade) = grade_params(step.spec.id, &step.ctx) else { break };
+        if !effectcraft_effects::catalog::gpu_supported(step.spec.id, &step.ctx) {
+            break;
+        }
+        p.u[1 + i / 4][i % 4] = grade.u[0][0] | (grade.u[0][1] << 8);
+        p.f[2 * i] = grade.f[0];
+        p.f[2 * i + 1] = grade.f[1];
+        count += 1;
+    }
+    if count < 2 || !e.g.has_kernel("grade_chain") {
+        return None;
+    }
+    p.u[0][0] = count as u32;
+    p.f[10] = [levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v), 0.0, 0.0];
+    let mut out = kernel(e, "grade_chain", &p, src, None, None);
+    out.levels = levels;
+    Some((count, out))
+}
+
+fn pointwise(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf, levels: Option<f32>) -> Option<GBuf> {
+    let f = |k: &str| ctx.params.f(k);
+    let mut p = Params::default();
+    match id {
+        "ec.color.tint" | "ec.channel.invert" | "ec.generate.fill" => p = grade_params(id, ctx)?,
         "ec.color.brightnesscontrast" => {
             let br = f("brightness") as f32 / 100.0;
             let ct = f("contrast") as f32 / 100.0;
@@ -700,25 +787,6 @@ fn pointwise(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
                 p.f[1][i] = s[i].1;
                 p.f[2][i] = s[i].2;
             }
-        }
-        "ec.channel.invert" => {
-            // The shader does the RGB channels and Alpha; HLS / YIQ inversions run on the CPU.
-            let ch = match ctx.params.e("channel") {
-                c @ 0..=3 => c,
-                effectcraft_effects::INVERT_ALPHA => 4,
-                _ => return None,
-            };
-            p.u[0] = [6, ch, 0, 0];
-            p.f[0][0] = 1.0 - f("blend") as f32 / 100.0;
-        }
-        "ec.generate.fill" => {
-            // Fill Mask / All Masks render on the CPU.
-            if effectcraft_effects::fill_uses_masks(ctx) {
-                return None;
-            }
-            p.u[0] = [7, ctx.params.b("invert") as u32, 0, 0];
-            p.f[0] = ctx.params.color("color");
-            p.f[1][0] = f("opacity") as f32 / 100.0;
         }
         "ec.generate.gradientramp" => {
             let s = b.to_px(ctx.params.v2("start"));
@@ -774,7 +842,5 @@ fn pointwise(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
         }
         _ => return None,
     }
-    let out = e.scratch(b.img.width, b.img.height);
-    e.pixels("pointwise", &p, &b.img, None, &out, None);
-    Some(GBuf { img: out, ..b })
+    Some(point_output(e, b, p, None, levels))
 }

@@ -16,12 +16,13 @@ type Pictures = io::Result<Vec<VideoFrame>>;
 
 pub(super) struct Pending {
     pub(super) batch: Batch,
+    pub(super) reverse: bool,
     stop: Arc<AtomicBool>,
     output: Receiver<Pictures>,
 }
 
 impl Pending {
-    pub(super) fn start(batch: Batch, decode: impl FnOnce(&AtomicBool) -> Pictures + Send + 'static) -> io::Result<Self> {
+    pub(super) fn start(batch: Batch, reverse: bool, decode: impl FnOnce(&AtomicBool) -> Pictures + Send + 'static) -> io::Result<Self> {
         let (sender, output) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let signal = stop.clone();
@@ -34,12 +35,15 @@ impl Pending {
                 }
             });
         })?;
-        Ok(Self { batch, stop, output })
+        Ok(Self { batch, reverse, stop, output })
     }
 
     pub(super) fn matches(&self, target: usize, room: usize, slots: usize) -> bool {
         let count = self.batch.end - self.batch.target;
-        self.batch.target == target && count <= slots && count * self.batch.format.bytes() <= room
+        // The helper always emits ascending ordinals. Reverse playback
+        // must enter at the verified tail, never at the first wire picture.
+        let entry = if self.reverse { self.batch.end - 1 } else { self.batch.target };
+        entry == target && count <= slots && count * self.batch.format.bytes() <= room
     }
 
     pub(super) fn finish(self) -> Pictures {
@@ -87,7 +91,7 @@ mod tests {
         assert!(!route.record_hit(3));
         let PixelData::Yuv8 { planes, .. } = &picture.data else { panic!("expected NV12") };
         let originals = planes.each_ref().map(Arc::downgrade);
-        let job = Pending::start(batch, move |_| Ok(vec![picture])).unwrap();
+        let job = Pending::start(batch, false, move |_| Ok(vec![picture])).unwrap();
         assert!(!job.matches(3, 6, 1));
         assert!(!job.matches(4, 5, 1));
         assert!(!job.matches(4, 6, 0));
@@ -106,7 +110,7 @@ mod tests {
     fn seek_retires_worker_and_cancelled_request_cannot_publish() {
         let (release, wait) = mpsc::channel();
         let (report, result) = mpsc::channel();
-        let job = Pending::start(batch(), move |signal| {
+        let job = Pending::start(batch(), false, move |signal| {
             wait.recv().unwrap();
             report.send(signal.load(Ordering::Acquire)).unwrap();
             Ok(Vec::new())
@@ -120,7 +124,7 @@ mod tests {
         let flag = Arc::new(AtomicBool::new(false));
         let (release, wait) = mpsc::channel();
         let job = with_cancel(&flag, || {
-            Pending::start(batch(), move |_| {
+            Pending::start(batch(), false, move |_| {
                 wait.recv().unwrap();
                 assert!(cancelled());
                 Ok(Vec::new())
