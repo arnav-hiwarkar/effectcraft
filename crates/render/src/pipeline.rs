@@ -4,6 +4,8 @@ std::thread_local! {
     pub(crate) static MASKED_SOURCE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+mod sparse;
+
 use super::accel::{Accelerator, Backend, CpuFx, FxStep, FxTarget};
 use super::canvas::Canvas;
 use super::footage::{FootageSource, RenderRead, continuously_rasterised};
@@ -1727,15 +1729,23 @@ impl<'a> Renderer<'a> {
         let sub = Renderer { clip: part, ..sub };
         // Frame blending between the nested comp's frames (time-stretched/remapped).
         let mode = frame_blend_mode(ctx, layer);
+        let compact = self.compacts(ctx, layer) && matches!(mode, FrameBlend::Off | FrameBlend::FrameMix) && !layer.masks().is_some_and(|m| !m.children.is_empty());
         if mode != FrameBlend::Off
             && let Some(nc) = self.project.comp(item)
         {
             let (i, w) = frame_position(lt, nc.frame_rate);
             if w > 1e-6 {
-                let a = sub.comp_frame(item, nc.frame_rate.tick_of(i));
-                let b = sub.comp_frame(item, nc.frame_rate.tick_of(i + 1));
+                let (first, second) = (nc.frame_rate.tick_of(i), nc.frame_rate.tick_of(i + 1));
+                if compact && let Some(buf) = sub.sparse_nested(item, first, Some((second, w as f32))) {
+                    return Some(buf);
+                }
+                let a = sub.comp_frame(item, first);
+                let b = sub.comp_frame(item, second);
                 return Some(Buf { img: blend_frames(mode, &a, &b, w as f32), offset: [0.0; 2], scale: bs });
             }
+        }
+        if compact && let Some(buf) = sub.sparse_nested(item, lt, None) {
+            return Some(buf);
         }
         Some(Buf { img: sub.comp_frame(item, lt), offset: [0.0; 2], scale: bs })
     }

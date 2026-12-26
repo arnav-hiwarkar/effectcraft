@@ -181,10 +181,16 @@ impl Renderer<'_> {
         }
     }
 
-    /// A layer whose effects read it at other times has a picture for each of them: they are made
-    /// without transparent margins where its effects allow it ([`Renderer::trims`]).
+    /// Temporal inputs and small solid stacks can drop transparent margins before
+    /// effects. Keep those pictures separate from callers needing the entire layer.
     pub(crate) fn compact_for(&self, ctx: &EvalCtx, layer: &Layer) -> Option<(ItemId, LayerId)> {
-        (reads_other_times(layer, None) && self.trims(ctx, layer)).then_some((ctx.comp_id, layer.id))
+        let solids = || {
+            let LayerSource::Comp { item } = layer.source else { return false };
+            layer.layer_styles().is_none()
+                && !layer.masks().is_some_and(|m| !m.children.is_empty())
+                && self.project.comp(item).is_some_and(|c| c.layers.len() <= 16 && c.layers.iter().all(|l| matches!(l.source, LayerSource::Solid { .. })))
+        };
+        ((reads_other_times(layer, None) || solids()) && self.trims(ctx, layer)).then_some((ctx.comp_id, layer.id))
     }
 
     pub(crate) fn compacts(&self, ctx: &EvalCtx, layer: &Layer) -> bool {

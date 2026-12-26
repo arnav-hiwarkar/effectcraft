@@ -370,20 +370,26 @@ impl Buf {
             self.grow_left_top(l, t);
         }
     }
+    /// Window for [`Buf::trim`] given the half-open bounds of all nonzero channels.
+    /// A renderer that knows the bounds before drawing can allocate just this window.
+    pub fn trim_window((w, h): (u32, u32), [x0, y0, x1, y1]: [u32; 4]) -> Option<[u32; 4]> {
+        let from = |v: u32| v.saturating_sub(2) / GRID_ALIGN * GRID_ALIGN;
+        let to = |v: u32, end: u32| v.saturating_add(2).div_ceil(GRID_ALIGN).saturating_mul(GRID_ALIGN).min(end);
+        let (x0, y0, x1, y1) = (from(x0), from(y0), to(x1, w), to(y1, h));
+        let area = u64::from(w) * u64::from(h);
+        let (nw, nh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+        (nw != 0 && nh != 0 && u64::from(nw) * u64::from(nh) <= area - area / 4).then_some([x0, y0, x1, y1])
+    }
     /// Drop transparent margins, when that saves a quarter of the pixels or more. What is left keeps
     /// its place and its pixel-grid phase (see [`Buf::align`]), with transparent pixels around the
     /// picture except where the buffer ended: it resamples and blurs as before.
     pub fn trim(&mut self) {
         let (w, h) = (self.img.width, self.img.height);
-        let [x0, y0, x1, y1] = drawn_rect(&self.img);
-        let from = |v: u32| v.saturating_sub(2) / GRID_ALIGN * GRID_ALIGN;
-        let to = |v: u32, end: u32| v.saturating_add(2).div_ceil(GRID_ALIGN).saturating_mul(GRID_ALIGN).min(end);
-        let (x0, y0, x1, y1) = (from(x0), from(y0), to(x1, w), to(y1, h));
-        let area = self.img.data.len();
-        let (nw, nh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
-        if nw == 0 || nh == 0 || nw as usize * nh as usize > area - area / 4 {
+        if u64::from(w) * u64::from(h) != self.img.data.len() as u64 {
             return;
         }
+        let Some([x0, y0, x1, y1]) = Self::trim_window((w, h), drawn_rect(&self.img)) else { return };
+        let (nw, nh) = (x1 - x0, y1 - y0);
         let mut data = Vec::with_capacity(nw as usize * nh as usize);
         for row in self.img.data.chunks_exact(w as usize).take(y1 as usize).skip(y0 as usize) {
             data.extend_from_slice(&row[x0 as usize..x1 as usize]);
