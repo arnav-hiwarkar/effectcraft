@@ -287,6 +287,94 @@ fn prores_promoted_to_4444_retains_fine_coverage() {
     assert!(a < b, "decoded alpha {a} did not increase at {b}");
 }
 
+/// Two alternating positions, interrupted by a third pose differing from
+/// the second only in opacity. Its next visit follows ordinary repeats.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn deep_prores_revisits_match_fresh_samples_and_pcm_across_a_late_alpha_edit() {
+    use craft_media::isobmff::{TrackKind, open};
+    use effectcraft_keyframe::{Keyframe, Value};
+
+    let dir = out_dir("prores-revisits");
+    let rate = FrameRate::FPS_29_97;
+    let frames = 48;
+    let mut project = Project::default();
+    project.settings.bit_depth = effectcraft_project::BitDepth::Bpc32;
+    let mut comp = Comp::new(33, 17, rate, rate.tick_of(frames));
+    let solid = Solid { color: [1.0, 0.0, 0.0], width: 8, height: 8, pixel_aspect: 1.0 };
+    let item = project.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
+    let mut layer = build::layer(&mut project, &comp, "Moving", LayerSource::Solid { item }, (8, 8), None);
+    layer.switches.motion_blur = false;
+    layer.props.prop_mut("transform/position").unwrap().keys = (0..frames)
+        .map(|i| Keyframe::new(rate.tick_of(i), Value::Vec3([if i % 2 == 0 { 9.0 } else { 23.0 }, 8.0, 0.0])))
+        .collect();
+    layer.props.prop_mut("transform/opacity").unwrap().keys = (0..frames)
+        .map(|i| Keyframe::new(rate.tick_of(i), Value::Scalar(if matches!(i, 31 | 43) { 50.05 } else { 50.01 })))
+        .collect();
+    comp.layers.push(layer);
+    let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    for channels in [Channels::Rgba, Channels::Rgb, Channels::Alpha] {
+        let output = OutputModule {
+            channels,
+            audio: AudioOutput::On,
+            prores_profile: ProResProfile::Hq,
+            ..OutputModule::for_format(OutputFormat::ProRes)
+        };
+        let render = |strict_footage| {
+            let path = dir.join(format!("{channels:?}-{strict_footage}.mov"));
+            let job = Job {
+                project: &project,
+                comp: id,
+                settings: &settings(),
+                output: &output,
+                path: path.to_str().unwrap(),
+                expr: None,
+                footage: &NoFootage,
+                accel: None,
+                nested_switches: true,
+                sink: None,
+                options: effectcraft_export::JobOptions { strict_footage, cache_budget: Some(1 << 20), ..Default::default() },
+            };
+            let mut done = 0;
+            let report = export(&job, &mut |p| {
+                assert!(p.done >= done);
+                done = p.done;
+                true
+            })
+            .unwrap();
+            assert_eq!(done, frames as u64);
+            assert!(report.audio);
+            if strict_footage {
+                let replay = report.timing.packet_replay.unwrap();
+                assert_eq!(replay.muxed_frames, report.frames - 3);
+                assert_eq!(replay.muxed_frames, replay.planned_frames);
+                assert!(replay.first_miss.is_none());
+                assert!(report.timing.encoder.contains(&format!("{} sample headers checked", report.frames)));
+            } else {
+                assert!(report.timing.packet_replay.is_none());
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            let movie = open(bytes.as_slice()).unwrap();
+            [TrackKind::Video, TrackKind::Audio].map(|kind| {
+                let track = movie.tracks.iter().find(|tr| tr.kind == kind).unwrap();
+                let samples = track.samples.iter().map(|s| {
+                    let data = &bytes[s.offset as usize..][..s.size as usize];
+                    (s.pts, s.duration, data.to_vec())
+                });
+                (track.timescale, track.edit_offset, samples.collect::<Vec<_>>())
+            })
+        };
+        let fresh = render(false);
+        let replayed = render(true);
+        assert_eq!(fresh, replayed, "{channels:?}");
+        if channels == Channels::Rgba {
+            let video = &replayed[0].2;
+            assert_ne!(video[1].2, video[31].2);
+            assert_eq!(video[31].2, video[43].2);
+        }
+    }
+}
+
 /// Checks stored alpha run codewords in exported MOVs across both 4444 profiles,
 /// without relying on permissive decoders.
 #[test]

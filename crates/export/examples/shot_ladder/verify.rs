@@ -1,5 +1,6 @@
+use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -205,26 +206,55 @@ fn presentation(input: &Path, fmt: &Format, shots: &[Segment], frames: u64) -> R
     Ok(())
 }
 
-pub(super) fn join(dir: &Path, fmt: &Format, segments: &[Segment], choices: &[usize], frames: u64, joined: &Path) -> Result<()> {
+pub(super) fn join(dir: &Path, fmt: &Format, segments: &[Segment], owners: &[usize], choices: &[usize], frames: u64, joined: &Path) -> Result<()> {
+    if owners.len() != segments.len() || choices.len() != segments.len() {
+        return Err("incomplete shot selection".into());
+    }
+    let selected = segments.iter().zip(owners).zip(choices).map(|((shot, &owner), &slot)| (shot, owner, slot));
     let mut movie = File::create_new(joined)?;
-    for (index, (shot, &slot)) in segments.iter().zip(choices).enumerate() {
+    for (shot, owner, slot) in selected.clone() {
         let setting = shot.trials[slot].setting;
         let width = setting.coded_width(fmt.w as u32).ok_or("invalid AV1 denominator")?;
         eprintln!("selected {:?} {setting:?} coded={width}x{} class={:?}", shot.frames, fmt.h, shot.class);
-        append(&candidate(dir, index, slot), &mut movie, fmt, shot, frames)?;
+        append(&candidate(dir, owner, slot), &mut movie, fmt, shot, frames)?;
     }
     movie.sync_all()?;
     drop(movie);
     presentation(joined, fmt, segments, frames)?;
     let decoded = dir.join("joined.yuv");
     fmt.decode(joined, &decoded, frames)?;
+    compare(&decoded, fmt.frame_bytes(), selected, |owner, slot, count, output| {
+        fmt.decode(&candidate(dir, owner, slot), output, count)
+    })
+}
+
+// The first occurrence of each selected IVF must match a standalone decode.
+// Later occurrences must match that verified range in the joined file. A
+// different slot of the same source still needs its own independent decode.
+fn compare<'a>(
+    decoded: &Path,
+    frame_bytes: usize,
+    selected: impl Iterator<Item = (&'a Segment, usize, usize)>,
+    mut decode: impl FnMut(usize, usize, u64, &Path) -> Result<()>,
+) -> Result<()> {
     let mut whole = File::open(decoded)?;
-    let separate = dir.join("separate.yuv");
-    let mut a = vec![0; fmt.frame_bytes()];
-    let mut b = vec![0; fmt.frame_bytes()];
-    for (index, (shot, &slot)) in segments.iter().zip(choices).enumerate() {
-        fmt.decode(&candidate(dir, index, slot), &separate, shot.frames.end - shot.frames.start)?;
-        let mut part = File::open(&separate)?;
+    let separate = decoded.with_file_name("separate.yuv");
+    let mut verified = BTreeMap::new();
+    let mut a = vec![0; frame_bytes];
+    let mut b = vec![0; frame_bytes];
+    for (shot, owner, slot) in selected {
+        let count = shot.frames.end - shot.frames.start;
+        let key = (owner, slot, count);
+        let prior = verified.get(&key).copied();
+        let mut part = if let Some(offset) = prior {
+            // A cloned descriptor would share the sequential reader's cursor.
+            let mut earlier = File::open(decoded)?;
+            earlier.seek(SeekFrom::Start(offset))?;
+            earlier
+        } else {
+            decode(owner, slot, count, &separate)?;
+            File::open(&separate)?
+        };
         for frame in shot.frames.clone() {
             whole.read_exact(&mut a)?;
             part.read_exact(&mut b)?;
@@ -232,9 +262,13 @@ pub(super) fn join(dir: &Path, fmt: &Format, segments: &[Segment], choices: &[us
                 return Err(format!("joined decode changed picture {frame}").into());
             }
         }
-        drop(part);
-        fs::remove_file(&separate)?;
+        if prior.is_none() {
+            drop(part);
+            fs::remove_file(&separate)?;
+            verified.insert(key, shot.frames.start * frame_bytes as u64);
+        }
     }
+    eprintln!("standalone_decodes={}", verified.len());
     Ok(())
 }
 

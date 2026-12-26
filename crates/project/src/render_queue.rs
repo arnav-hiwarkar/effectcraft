@@ -1348,7 +1348,8 @@ pub enum H264Preset {
     Balanced,
     Quality,
     /// Accept a configured external encoder, or choose software effort once
-    /// from the scene, nominal rate and available slice workers.
+    /// from the scene, nominal rate and available slice workers. Independent
+    /// groups can compare both presets on recurring generated graphics.
     Auto,
 }
 
@@ -1660,7 +1661,7 @@ pub enum GroupMissStage {
     ProofBudget,
 }
 
-/// In-memory HEVC packet replay. Only successful mux submissions count.
+/// In-memory H.264 or HEVC group or ProRes picture replay. Only successful mux submissions count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PacketReplay {
     pub planned_frames: u64,
