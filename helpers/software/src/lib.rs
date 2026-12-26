@@ -26,7 +26,14 @@ pub enum Provider {
     AomAv1LumaGrain,
     AomAv1Realtime10,
     AomAv1Good6,
+    AomAv1Realtime8Screen,
+    AomAv1Realtime10Screen,
+    AomAv1Good6Screen,
+    /// Good 6 with the same fixed denominator for every key and inter picture.
+    AomAv1Superres(u8),
     KvazaarHevcFast,
+    /// Main screen content with periodic closed IDRs and no fractional search.
+    KvazaarHevcScreen,
     /// Ultrafast all-IDR proxy encoding. Requires a one-picture key interval.
     KvazaarHevcIntra,
     /// Independent fixed-QP IDRs for exact repeated inputs, without rate control.
@@ -38,6 +45,13 @@ pub enum Provider {
 }
 
 impl Provider {
+    pub fn superres_denom(self) -> Option<u8> {
+        match self {
+            Self::AomAv1Superres(d) => Some(d),
+            _ => None,
+        }
+    }
+
     pub fn requests_film_grain(self) -> bool {
         matches!(self, Self::SvtAv1P10Grain8 | Self::AomAv1LumaGrain)
     }
@@ -45,7 +59,13 @@ impl Provider {
     pub fn is_hevc(self) -> bool {
         matches!(
             self,
-            Self::KvazaarHevcFast | Self::KvazaarHevcIntra | Self::KvazaarHevcFixed(_) | Self::KvazaarHevcB8 | Self::KvazaarHevcWpp | Self::KvazaarHevcTiles
+            Self::KvazaarHevcFast
+                | Self::KvazaarHevcScreen
+                | Self::KvazaarHevcIntra
+                | Self::KvazaarHevcFixed(_)
+                | Self::KvazaarHevcB8
+                | Self::KvazaarHevcWpp
+                | Self::KvazaarHevcTiles
         )
     }
 
@@ -117,10 +137,22 @@ impl Request {
         if self.provider == Provider::KvazaarHevcB8 { self.keyint.saturating_sub(1) / 8 * 8 } else { self.keyint }
     }
 
+    /// Samples in one chroma plane of the full input, before AV1 scaling.
+    pub fn chroma_samples(self) -> usize {
+        (self.width.div_ceil(2) as usize).saturating_mul(self.height.div_ceil(2) as usize)
+    }
+
     /// Only progressive, opaque, limited-range BT.709 I420 is representable.
     pub fn validate(self) -> io::Result<()> {
-        if !(64..=4096).contains(&self.width) || !(64..=2160).contains(&self.height) || !self.width.is_multiple_of(2) || !self.height.is_multiple_of(2) {
-            return Err(invalid("expected even I420 dimensions in 64..4096 by 64..2160"));
+        if !(64..=4096).contains(&self.width) || !(64..=2160).contains(&self.height) {
+            return Err(invalid("expected I420 dimensions in 64..4096 by 64..2160"));
+        }
+        if let Provider::AomAv1Superres(denom) = self.provider {
+            if !(9..=16).contains(&denom) {
+                return Err(invalid("expected a fixed AV1 denominator in 9..16"));
+            }
+        } else if !self.width.is_multiple_of(2) || !self.height.is_multiple_of(2) {
+            return Err(invalid("this recipe requires even I420 dimensions"));
         }
         if !(1..=1001).contains(&self.fps_den) || !(self.fps_den..=120 * self.fps_den).contains(&self.fps_num) {
             return Err(invalid("expected 1..120 fps with denominator 1..1001"));
@@ -175,13 +207,31 @@ pub struct I420 {
     pub v: Vec<u8>,
 }
 
-impl I420 {
+/// A tightly packed picture with an owner that can move to the pipe writer.
+/// The view must remain identical until ownership returns to the producer.
+pub trait InputPicture: Send {
+    fn view(&self) -> io::Result<InputView<'_>>;
+}
+
+pub struct InputView<'a> {
+    pub pts: u64,
+    pub planes: [&'a [u8]; 3],
+}
+
+impl InputPicture for I420 {
+    fn view(&self) -> io::Result<InputView<'_>> {
+        Ok(InputView { pts: self.pts, planes: [&self.y, &self.u, &self.v] })
+    }
+}
+
+impl InputView<'_> {
     fn validate(&self, request: Request, index: u32) -> io::Result<()> {
         let pixels = (request.width * request.height) as usize;
         if self.pts != u64::from(index) * u64::from(request.fps_den) {
             return Err(invalid("input PTS off the zero-based frame grid"));
         }
-        if (self.y.len(), self.u.len(), self.v.len()) != (pixels, pixels / 4, pixels / 4) {
+        let chroma = request.chroma_samples();
+        if self.planes.map(<[u8]>::len) != [pixels, chroma, chroma] {
             return Err(invalid("incorrect I420 plane lengths"));
         }
         Ok(())
@@ -264,7 +314,20 @@ pub fn encode_recycling(
     install: Install<'_>,
     sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>,
     cancelled: &AtomicBool,
-    mut source: impl FnMut(u32, I420) -> io::Result<I420>,
+    source: impl FnMut(u32, I420) -> io::Result<I420>,
+    consume: impl FnMut(Packet) -> io::Result<()>,
+) -> io::Result<DrainReceipt> {
+    encode_pictures(request, install, sha256, cancelled, source, consume)
+}
+
+/// As [encode_recycling], allowing an immutable shared picture in the same
+/// writer slot. The initial credit contains a default, unfilled picture.
+pub fn encode_pictures<F: InputPicture + Default>(
+    request: Request,
+    install: Install<'_>,
+    sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>,
+    cancelled: &AtomicBool,
+    mut source: impl FnMut(u32, F) -> io::Result<F>,
     consume: impl FnMut(Packet) -> io::Result<()>,
 ) -> io::Result<DrainReceipt> {
     request.validate()?;
@@ -282,13 +345,13 @@ pub fn encode_recycling(
     )
 }
 
-fn run(
+fn run<F: InputPicture>(
     request: Request,
     install: Install<'_>,
     sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>,
     cancelled: &AtomicBool,
-    slots: ring::Slots,
-    fill: impl FnMut(u32, &mut I420) -> io::Result<()>,
+    slots: ring::Slots<F>,
+    fill: impl FnMut(u32, &mut F) -> io::Result<()>,
     consume: impl FnMut(Packet) -> io::Result<()>,
 ) -> io::Result<DrainReceipt> {
     process::check_cancel(cancelled)?;
