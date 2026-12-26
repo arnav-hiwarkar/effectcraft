@@ -44,6 +44,85 @@ pub(super) fn plan<'a>(job: &Cx<'a>, setup: &MovieSetup<'_>) -> Option<Holds<'a>
     if group < 8 {
         return None;
     }
+    let lengths = event_runs(job, total, group).or_else(|| sampled_runs(job, total, group))?;
+    if lengths.len() as u64 * 8 > total {
+        return None;
+    }
+    if !job.sound() || check_movie_stop(job).is_err() {
+        return None;
+    }
+    let mut output = job.output.clone();
+    output.keyframe_interval = 1;
+    // Disable the encoder's GOP dictionary and fixed-reference shortcuts.
+    // Every submission must independently reset the decoder.
+    let encoder = Hevc::new(w, h, rate, &output, setup.codes, 1, job.options.stop).ok()?;
+    let entry = encoder.variable_entry()?;
+    let returns = poses::Returns::plan(job, &lengths);
+    Some(Holds { encoder, entry, lengths, returns, group })
+}
+
+// A static stack can still flash for a single frame. Inspect the actual
+// export clock, including subranges and rate conversion, before collapsing
+// any work. Layer entry and exit are the only allowed sources of change.
+fn event_runs(job: &Cx<'_>, total: u64, group: u32) -> Option<Vec<u32>> {
+    use effectcraft_project::render_queue::FrameSample;
+    use effectcraft_time::Tick;
+
+    let comp = job.comp()?;
+    if total <= 2 * u64::from(group) || !(1..=crate::cert::MAX_LAYERS).contains(&comp.layers.len()) {
+        return None;
+    }
+    // Validate the bounded generated-layer schema before traversing any
+    // property tree. This also rejects clock-dependent procedural effects.
+    let first = crate::cert::ExactBatch::for_durations(job, None, &[0])?;
+    let mut edges = Vec::with_capacity(2 * comp.layers.len());
+    for layer in &comp.layers {
+        if layer.props.any_prop(&mut |p| p.is_animated() || p.expr.is_some()) {
+            return None;
+        }
+        // Every admitted sample lies between these two checked endpoints.
+        0_i64.checked_sub(layer.start_time.0)?;
+        comp.duration.0.checked_sub(layer.start_time.0)?;
+        edges.extend([layer.in_point, layer.out_point]);
+    }
+    edges.sort_unstable();
+    let clock = crate::plan::ExportPlan::compile(job.job).ok()?;
+    let mut starts = Vec::with_capacity(edges.len() + 2);
+    let mut next = 0;
+    let mut last = Tick::ZERO;
+    for index in 0..total {
+        if index.is_multiple_of(64) && check_movie_stop(job).is_err() {
+            return None;
+        }
+        let FrameSample::Progressive(t) = clock.sample(index)? else { return None };
+        if t < last || t >= comp.duration {
+            return None;
+        }
+        last = t;
+        if index == 0 || edges.get(next).is_some_and(|edge| *edge <= t) {
+            starts.push(index);
+            // Several edges may fall between adjacent output samples.
+            while edges.get(next).is_some_and(|edge| *edge <= t) {
+                next += 1;
+            }
+        }
+    }
+    let proof = if starts.len() == 1 { first } else { crate::cert::ExactBatch::for_durations(job, None, &starts)? };
+    if proof.slots.len() != starts.len() {
+        return None;
+    }
+    starts.push(total);
+    let mut lengths = Vec::with_capacity(proof.slots.len());
+    let mut at = 0;
+    for run in proof.slots.chunk_by(|a, b| a == b) {
+        let end = at + run.len();
+        lengths.push(u32::try_from(starts[end] - starts[at]).ok()?);
+        at = end;
+    }
+    Some(lengths)
+}
+
+fn sampled_runs(job: &Cx<'_>, total: u64, group: u32) -> Option<Vec<u32>> {
     let mut lengths = Vec::<u32>::new();
     let mut start = 0u64;
     while start < total {
@@ -70,17 +149,7 @@ pub(super) fn plan<'a>(job: &Cx<'a>, setup: &MovieSetup<'_>) -> Option<Holds<'a>
         }
         start = end;
     }
-    if !job.sound() || check_movie_stop(job).is_err() {
-        return None;
-    }
-    let mut output = job.output.clone();
-    output.keyframe_interval = 1;
-    // Disable the encoder's GOP dictionary and fixed-reference shortcuts.
-    // Every submission must independently reset the decoder.
-    let encoder = Hevc::new(w, h, rate, &output, setup.codes, 1, job.options.stop).ok()?;
-    let entry = encoder.variable_entry()?;
-    let returns = poses::Returns::plan(job, &lengths);
-    Some(Holds { encoder, entry, lengths, returns, group })
+    Some(lengths)
 }
 
 /// Preserve the native grid for readers that estimate it from the median
