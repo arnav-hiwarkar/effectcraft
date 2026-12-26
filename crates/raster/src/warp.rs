@@ -177,20 +177,17 @@ impl<'a> WarpSource<'a> {
         (img, clear)
     }
 
-    /// Accumulate an affine shutter in row scratch and blend each row once.
+    /// Accumulate an unclipped, non-stencil affine shutter in row scratch.
     /// A refusal leaves the target unchanged. The caller still owns quantisation.
     pub fn blend_shutter(&mut self, dst: &mut Image, matrices: &[Mat3], opts: &WarpOpts) -> bool {
-        self.blend_shutter_changed(dst, matrices, opts, None).is_some()
+        opts.clip.is_none() && !opts.mode.is_stencil() && self.blend_shutter_changed(dst, matrices, opts, None).is_some()
     }
 
-    /// As in [`Self::blend_shutter`], returning a conservative half-open rectangle
+    /// Also accepts clips and stencils, returning a conservative half-open rectangle
     /// of writes. When the canvas is already quantised to `levels`, restore that
     /// invariant after blending each row. Never quantise the individual samples.
     pub fn blend_shutter_changed(&mut self, dst: &mut Image, matrices: &[Mat3], opts: &WarpOpts, levels: Option<f32>) -> Option<[u32; 4]> {
-        if opts.mode.is_stencil() || opts.clip.is_some() {
-            return None;
-        }
-        let plan = self.plan_shutter((dst.width, dst.height), matrices, opts.sampling, None)?;
+        let plan = self.plan_shutter((dst.width, dst.height), matrices, opts.sampling, opts.clip)?;
         Some(self.draw_shutter(dst, (0, 0), plan, opts, levels))
     }
 
@@ -263,8 +260,14 @@ impl<'a> WarpSource<'a> {
     }
 
     fn draw_shutter(&mut self, dst: &mut Image, (ox, oy): (usize, usize), plan: ShutterPlan, opts: &WarpOpts, levels: Option<f32>) -> [u32; 4] {
-        let ShutterPlan { poses, bounds: [left, top, right, bottom], weight } = plan;
-        if poses.is_empty() {
+        let ShutterPlan { poses, bounds, weight } = plan;
+        // Stencil multiplies the backdrop by coverage, even in empty rows and
+        // gaps between poses. Silhouette multiplies by one there, except when
+        // zero times a non-finite opacity produces NaN. Keep blend_span's
+        // actual arithmetic for signed zero, over-range and non-finite pixels.
+        let exterior = matches!(opts.mode, BlendMode::StencilAlpha | BlendMode::StencilLuma) || (opts.mode.is_stencil() && !opts.opacity.is_finite());
+        let [left, top, right, bottom] = if exterior { destination_bounds(dst, opts.clip) } else { bounds };
+        if left >= right || top >= bottom {
             return [0; 4];
         }
         let mut partial = self.shutter_source(poses.iter().map(|p| (p.depth, &p.inv, &p.at)));
@@ -304,7 +307,7 @@ impl<'a> WarpSource<'a> {
             || (vec![[0.0; 4]; right - left], Vec::<RowSpan>::new()),
             |(scratch, spans), (i, dst)| {
                 let y = top + i;
-                let mut changed = RowSpan::NONE;
+                let mut changed = if exterior { RowSpan { a: left, b: right } } else { RowSpan::NONE };
                 for (range, row, count) in &rows {
                     if range.contains(&y) {
                         let writes = row.draw(y, scratch, left, &ShutterSum { weight, count: *count });
@@ -1402,17 +1405,22 @@ impl Landing {
     }
 }
 
+fn destination_bounds(dst: &Image, clip: Option<Rect>) -> [usize; 4] {
+    let (w, h) = (dst.width as f64, dst.height as f64);
+    let area = clip.map_or(Rect::from_size(w, h), |c| c.intersect(&Rect::from_size(w, h)));
+    let x0 = area.x0.clamp(0.0, w) as usize;
+    let x1 = (area.x1.clamp(0.0, w) as usize).max(x0);
+    let y0 = area.y0.clamp(0.0, h) as usize;
+    let y1 = (area.y1.clamp(0.0, h) as usize).max(y0);
+    [x0, y0, x1, y1]
+}
+
 /// What a warp that lands on no pixel of `dst` leaves there. A stencil clears what lies below it
 /// (the layer covers nothing, so nothing shows through), inside `clip` when one is set, so it
 /// changes the whole destination (`None`); any other mode keeps the destination.
 fn miss(dst: &mut Image, mode: BlendMode, clip: Option<Rect>) -> Option<[u32; 4]> {
     if matches!(mode, BlendMode::StencilAlpha | BlendMode::StencilLuma) {
-        let (w, h) = (dst.width as f64, dst.height as f64);
-        let area = clip.map_or(Rect::from_size(w, h), |c| c.intersect(&Rect::from_size(w, h)));
-        let x0 = area.x0.clamp(0.0, w) as usize;
-        let x1 = (area.x1.clamp(0.0, w) as usize).max(x0);
-        let y0 = area.y0.clamp(0.0, h) as usize;
-        let y1 = (area.y1.clamp(0.0, h) as usize).max(y0);
+        let [x0, y0, x1, y1] = destination_bounds(dst, clip);
         let stride = dst.width as usize;
         dst.data.par_chunks_mut(stride.max(1)).enumerate().skip(y0).take(y1.saturating_sub(y0)).for_each(|(_, row)| {
             row[x0..x1].fill([0.0; 4]);
@@ -2551,6 +2559,55 @@ mod tests {
         assert!(empty.is_empty());
         assert!(source.blend_shutter(&mut dst, &[miss, miss], &WarpOpts::default()));
         assert_eq!(original, dst);
+    }
+
+    #[test]
+    fn clipped_shutters_apply_stencil_exteriors_but_keep_silhouette_gaps() {
+        let src = test_image(43, 23, 9);
+        let miss = Mat3::translate(vec2(-100.0, -50.0));
+        let a = Mat3::translate(vec2(8.25, 7.75)) * Mat3::rotate_deg(31.0);
+        let b = Mat3::translate(vec2(101.5, 19.25)) * Mat3::scale(vec2(-0.23, 0.23));
+        let mut source = WarpSource::new(&src);
+        let mut base = test_image(123, 55, 23);
+        let clip = Rect::new(5.0, 4.0, 111.0, 49.0);
+        let (w, h) = (base.width, base.height);
+        // Exercise the actual multiply-by-zero semantics on untouched pixels.
+        base.set(57, 10, [-2.0, 1.5, 0.1, 0.75]);
+        for poses in [[miss, a, a, b], [miss; 4]] {
+            let mut sum = Image::new(w, h);
+            for m in &poses {
+                accumulate_warp(&mut sum, &src, m, Sampling::Bicubic, 1.0 / poses.len() as f32);
+            }
+            for levels in [None, Some(255.0), Some(32768.0)] {
+                let mut initial = base.clone();
+                if let Some(l) = levels {
+                    crate::quantize_row(&mut initial.data, l);
+                }
+                for mode in [BlendMode::StencilAlpha, BlendMode::StencilLuma, BlendMode::SilhouetteAlpha, BlendMode::SilhouetteLuma, BlendMode::Dissolve] {
+                    let opts = WarpOpts { sampling: Sampling::Bicubic, opacity: 0.69, mode, seed: 47, clip: Some(clip) };
+                    let mut full = initial.clone();
+                    full.blend_from(&sum, mode, opts.opacity, opts.seed);
+                    if let Some(l) = levels {
+                        crate::quantize_row(&mut full.data, l);
+                    }
+                    let mut actual = initial.clone();
+                    let [x0, y0, x1, y1] = source.blend_shutter_changed(&mut actual, &poses, &opts, levels).unwrap();
+                    for (i, p) in actual.data.iter().enumerate() {
+                        let (x, y) = (i as u32 % w, i as u32 / w);
+                        let inside = (5..111).contains(&x) && (4..49).contains(&y);
+                        let expected = if inside { full.data[i] } else { initial.data[i] };
+                        assert_eq!(p.map(f32::to_bits), expected.map(f32::to_bits), "{mode:?} {levels:?} at {x},{y}");
+                        if expected != initial.data[i] {
+                            assert!((x0..x1).contains(&x) && (y0..y1).contains(&y));
+                        }
+                    }
+                }
+            }
+        }
+        let opts = WarpOpts { mode: BlendMode::StencilLuma, clip: Some(clip), ..Default::default() };
+        let mut actual = base.clone();
+        assert!(source.blend_shutter_changed(&mut actual, &[a, Mat3::scale(vec2(0.0, 1.0))], &opts, None).is_none());
+        assert_eq!(actual, base);
     }
 
     #[test]
