@@ -487,14 +487,14 @@ fn mixed_surfaces(h: &mut VideoHelper, ten: bool) -> Result<bool, VideoError> {
     let budget = 2 * (len as u64).next_multiple_of(64) + (4 << 20);
     let transfer = std::mem::replace(&mut p.colour.transfer, 16);
     let planar = h.open_encoder_bounded(&p, budget)?;
-    if planar.surface || !matches!(h.submit_surface(planar.job, &vec![0; len]), Err(VideoError::Request(_))) {
+    if planar.surface || h.supports_surface_repeat(planar.job) || !matches!(h.submit_surface(planar.job, &vec![0; len]), Err(VideoError::Request(_))) {
         return Ok(false);
     }
     h.cancel(planar.job)?;
     p.colour.transfer = transfer;
     let opened = h.open_encoder_bounded(&p, budget)?;
     let job = opened.job;
-    if !opened.surface || !matches!(h.submit_surface(planar.job, &vec![0; len]), Err(VideoError::Request(_))) {
+    if !opened.surface || !h.supports_surface_repeat(job) || !matches!(h.submit_surface(planar.job, &vec![0; len]), Err(VideoError::Request(_))) {
         return Ok(false);
     }
     if h.repeat_surface(job)? {

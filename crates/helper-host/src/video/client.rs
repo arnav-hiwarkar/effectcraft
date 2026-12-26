@@ -188,6 +188,7 @@ pub struct BridgeReceipt {
     probe_inputs: Option<u32>,
     requested_rate: BridgeRate,
     cqp_probe: Option<[String; 3]>,
+    b1_probe: Option<[(i64, i64, String); 4]>,
 }
 
 #[derive(serde::Deserialize)]
@@ -213,6 +214,7 @@ impl BridgeReceipt {
     fn matches_cqp(&self, api: &str, profile: &str, depth: u8, qp: u8) -> bool {
         let rate = &self.requested_rate;
         self.matches_session(api, profile, depth)
+            && self.b1_probe.is_none()
             && matches!((profile, depth), ("main", 8) | ("main10", 10))
             && (1..=51).contains(&qp)
             && rate.mode == "cqp"
@@ -651,6 +653,12 @@ impl<'a> VideoHelper<'a> {
     /// Planar and surface pictures share a frame sequence and may alternate in one job.
     pub fn submit_surface(&mut self, job: u64, bytes: &[u8]) -> Result<(), VideoError> {
         self.submit_input(job, Input::Surface(bytes))
+    }
+
+    /// Retention is negotiated independently of surface upload support.
+    /// A new job has no previous surface yet, even when repeats are available.
+    pub fn supports_surface_repeat(&self, job: u64) -> bool {
+        self.state.get(&job).is_some_and(|state| state.repeat_surface)
     }
 
     /// Submit another display tick for the last surface. False means the caller

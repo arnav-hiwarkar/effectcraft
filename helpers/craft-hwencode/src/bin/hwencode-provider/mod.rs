@@ -307,6 +307,7 @@ struct Job {
     mf_hold: Option<u64>,
     scratch: Option<Picture>,
     cqp_probe: Vec<String>,
+    b1_probe: Vec<(i64, i64, String)>,
     sent: u64,
     // Counts probe packets too. Movie timestamps start at the next IDR.
     received: u64,
@@ -369,6 +370,8 @@ impl Job {
         // Probe a second, forced IDR before accepting user input. A driver
         // that emits an ordinary I picture or CRA cannot start this movie.
         let mut cqp_probe = Vec::new();
+        let mut b1_probe = Vec::new();
+        let mut b1_bytes = 0usize;
         let mut order = Order::default();
         let received = install.forced_probe() + 1;
         let mut trace = Trace::default();
@@ -403,6 +406,15 @@ impl Job {
                     return Err(invalid("unexpected IDR in NVENC comparison"));
                 }
                 order.accept(index, packet.pts, sample.key, sample.b, forced)?;
+                if install.modes.b1() {
+                    // Keep the four complete samples below the v1 line limit
+                    // after base64, including room for the configuration.
+                    b1_bytes = b1_bytes.saturating_add(sample.data.len());
+                    if b1_bytes > 512 * 1024 {
+                        return Err(invalid("reordered VBR probe too large"));
+                    }
+                    b1_probe.push((packet.pts, packet.dts, base64(&sample.data)));
+                }
                 if plan.hevc_cqp.is_some() {
                     // Fit three complete black samples plus config in one v1
                     // reply. Never truncate a sample to make a probe pass.
@@ -424,7 +436,7 @@ impl Job {
         }
         encoder.active(by)?;
         let mf_hold = install.mf_hold;
-        let job = Self { plan, end, encoder, headers, picture, mf_hold, scratch: None, cqp_probe, sent: 0, received, preroll, reorder, order, bytes: 0 };
+        let job = Self { plan, end, encoder, headers, picture, mf_hold, scratch: None, cqp_probe, b1_probe, sent: 0, received, preroll, reorder, order, bytes: 0 };
         Ok((job, trace))
     }
 
@@ -647,6 +659,9 @@ pub fn run() -> Result<()> {
                         }
                         if let Some(queue) = job.plan.vaapi_queue {
                             reply["requested_vaapi"] = queue.receipt(&job.plan);
+                        }
+                        if install.modes.b1() {
+                            reply["b1_probe"] = json!(std::mem::take(&mut job.b1_probe));
                         }
                         if job.plan.hevc_cqp.is_some() {
                             reply["cqp_probe"] = json!(std::mem::take(&mut job.cqp_probe));
