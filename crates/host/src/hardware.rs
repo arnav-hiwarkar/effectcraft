@@ -75,6 +75,7 @@ pub struct VideoAdapter {
     probe: bool,
     mf_compact: bool,
     nvenc_auto: bool,
+    nvenc_tail: bool,
     mf_hold: bool,
     provider: Option<VideoProvider>,
     command: Box<dyn Fn() -> Command + Send + Sync>,
@@ -103,6 +104,7 @@ impl VideoAdapter {
             probe: false,
             mf_compact: false,
             nvenc_auto: false,
+            nvenc_tail: false,
             mf_hold: false,
             provider: None,
             command: Box::new(command),
@@ -201,6 +203,9 @@ impl std::str::FromStr for VideoAdapter {
     fn from_str(spec: &str) -> Result<Self, String> {
         let (api, path) = spec.split_once('=').ok_or("expected API=ABSOLUTE_PATH for the video helper")?;
         if let Some(name) = api.strip_suffix("-probe") {
+            if name.eq_ignore_ascii_case("nvenc-tail") {
+                return Ok(Self { nvenc_tail: true, probe: true, ..Self::at(VideoProvider::Nvenc, path.into())? });
+            }
             let mf_hold = name.eq_ignore_ascii_case("mf-hold");
             let mf_compact = mf_hold || name.eq_ignore_ascii_case("mf-compact");
             let provider = if mf_compact {
@@ -364,7 +369,17 @@ impl HardwareVideo for VideoHelperEncoder {
         stop: Option<&'a AtomicBool>,
         one_picture: &dyn Fn(Duration) -> bool,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
-        self.open_scene(r, stop, nvenc::Scene::Unknown, one_picture)
+        self.open_with_picture_hints(r, stop, one_picture, &|_| 0)
+    }
+
+    fn open_with_picture_hints<'a>(
+        &'a self,
+        r: &HardwareRequest,
+        stop: Option<&'a AtomicBool>,
+        one_picture: &dyn Fn(Duration) -> bool,
+        tail: &dyn Fn(Duration) -> u64,
+    ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+        self.open_scene(r, stop, nvenc::Scene::Unknown, one_picture, tail)
     }
 }
 
@@ -375,6 +390,7 @@ impl VideoHelperEncoder {
         stop: Option<&'a AtomicBool>,
         scene: nvenc::Scene,
         one_picture: &dyn Fn(Duration) -> bool,
+        tail: &dyn Fn(Duration) -> u64,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         running(stop)?;
         if self.vt_quality_permille.is_some_and(|q| !(1..=1000).contains(&q)) {
@@ -417,7 +433,9 @@ impl VideoHelperEncoder {
                 }
             }
             let earlier = if declined.is_empty() { String::new() } else { format!(", earlier attempts declined ({})", declined.join(", ")) };
-            let result = self.try_any(adapter, r, by, stop, &earlier, scene);
+            let launch = nvenc::Launch::choose(adapter, r, scene, tail, by);
+            running(stop)?;
+            let result = launch.and_then(|launch| self.try_any(adapter, r, by, stop, &earlier, launch));
             running(stop)?;
             match result {
                 Ok(job) => return Ok(job),
@@ -440,14 +458,13 @@ impl VideoHelperEncoder {
         by: Instant,
         stop: Option<&'a AtomicBool>,
         earlier: &str,
-        scene: nvenc::Scene,
+        launch: nvenc::Launch,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         #[cfg(target_os = "linux")]
         if let Some(software) = &adapter.software {
             return software.open(r, by, stop, earlier);
         }
-        let selection = if adapter.nvenc_auto { Some(scene.select(r)?) } else { None };
-        let mut job = self.try_adapter(adapter, r, by, stop, selection)?;
+        let mut job = self.try_adapter(adapter, r, by, stop, launch)?;
         if let Some(trial) = adapter.intel {
             let receipt = job.opened.bridge.as_ref().and_then(|b| b.requested_intel.as_deref());
             let detail = trial
@@ -475,9 +492,14 @@ impl VideoHelperEncoder {
         r: &HardwareRequest,
         by: Instant,
         stop: Option<&'a AtomicBool>,
-        selection: Option<nvenc::Selection>,
+        launch: nvenc::Launch,
     ) -> Result<Job<'a>, HardwareRefusal> {
         use VideoError::{CachedTimeout, CachedUnsupported, DeviceBlocked};
+
+        let selection = match launch {
+            nvenc::Launch::Auto(selection) => Some(selection),
+            _ => None,
+        };
 
         let (codec, profile) = match (r.codec, r.bit_depth) {
             (HardwareCodec::H264, _) => (Codec::H264, "high"),
@@ -542,18 +564,22 @@ impl VideoHelperEncoder {
             (RatePolicy::NvencTarget, Some(p)) => Some(p.nvenc_target(r)?),
             _ => None,
         };
-        if selection.is_some()
+        if !matches!(launch, nvenc::Launch::Ordinary)
             && (std::env::var_os("EFFECTCRAFT_NVENC_TRIAL").is_some()
                 || std::env::var_os("EFFECTCRAFT_HW_RATE").is_some_and(|rate| rate != "vbr")
                 || std::env::var_os("EFFECTCRAFT_HW_BFRAMES").is_some_and(|count| count != "0"))
         {
-            return Err(HardwareRefusal::Declined("scene tuning requires VBR without B pictures or a manual NVENC trial".into()));
+            return Err(HardwareRefusal::Declined("NVENC trial requires VBR without B pictures or a manual NVENC override".into()));
         }
         let mut command = (adapter.command)();
         if let Some(selection) = selection {
             // The helper client snapshots this child setting for the probe
             // cache key and checks its exact receipt before returning a job.
             command.env("EFFECTCRAFT_NVENC_TRIAL", selection.trial).env("EFFECTCRAFT_HW_RATE", "vbr").env("EFFECTCRAFT_HW_BFRAMES", "0");
+        }
+        if let nvenc::Launch::Tail(held) = launch {
+            command.arg(format!("--nvenc-tail={}:{held}", r.frames));
+            command.env("EFFECTCRAFT_HW_RATE", "vbr").env("EFFECTCRAFT_HW_BFRAMES", "0");
         }
         if let Some(trial) = adapter.intel {
             command.arg(trial.argument());
@@ -649,7 +675,7 @@ impl VideoHelperEncoder {
                 if Instant::now() >= by {
                     return Err(HardwareRefusal::Declined("no startup time remaining for the NVENC control".into()));
                 }
-                return self.try_adapter(adapter, r, by, stop, Some(control));
+                return self.try_adapter(adapter, r, by, stop, nvenc::Launch::Auto(control));
             }
             let mut opened = match result {
                 Ok(opened) => opened,
@@ -698,7 +724,9 @@ impl VideoHelperEncoder {
                     };
                     format!("{} (device #{}, {mode} requested, {proof}, bytes may change)", provider.name(), index + 1)
                 } else if adapter.probe {
-                    let evidence = if adapter.mf_hold {
+                    let evidence = if adapter.nvenc_tail {
+                        opened.confirmed_nvenc_tail(&params, r.bit_depth)
+                    } else if adapter.mf_hold {
                         opened.confirmed_held_mf(&params, r.frames)
                     } else if adapter.mf_compact {
                         opened.confirmed_compact_mf(&params)
@@ -775,6 +803,9 @@ impl VideoHelperEncoder {
             let mut description = description;
             if let Some(selection) = selection {
                 description.push_str(&selection.describe());
+            }
+            if let nvenc::Launch::Tail(held) = launch {
+                description.push_str(&format!(", CUDA end hold requested for {held} frames, {} raw movie inputs planned", r.frames - held + 1));
             }
             let (description, hold) = if adapter.policy == RatePolicy::HeldQp {
                 if !opened.surface || !helper.supports_surface_repeat(opened.job) {

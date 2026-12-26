@@ -6,6 +6,42 @@ use effectcraft_project::{Comp, FootageKind, ItemKind, LayerSource, Project};
 
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) enum Launch {
+    Ordinary,
+    Auto(Selection),
+    Tail(u64),
+}
+
+impl Launch {
+    pub fn choose(
+        adapter: &VideoAdapter,
+        r: &HardwareRequest,
+        scene: Scene,
+        hint: &dyn Fn(Duration) -> u64,
+        by: Instant,
+    ) -> Result<Self, HardwareRefusal> {
+        if adapter.nvenc_auto {
+            return scene.select(r).map(Self::Auto);
+        }
+        if !adapter.nvenc_tail {
+            return Ok(Self::Ordinary);
+        }
+        if r.quality.is_some()
+            || r.keyint < 2
+            || !(2..=u64::from(u32::MAX)).contains(&r.frames)
+            || !matches!((r.codec, r.bit_depth), (HardwareCodec::H264, 8) | (HardwareCodec::Hevc, 8 | 10))
+        {
+            return Err(HardwareRefusal::Declined("NVENC end hold needs H.264 or HEVC bitrate with a predicted picture".into()));
+        }
+        let held = hint(by.saturating_duration_since(Instant::now()));
+        if !(2..=r.frames.min(600)).contains(&held) || Instant::now() >= by {
+            return Err(HardwareRefusal::Declined("NVENC could not establish a static end within the startup budget".into()));
+        }
+        Ok(Self::Tail(held))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Scene {
     Unknown,
@@ -161,7 +197,17 @@ impl HardwareVideo for Movie<'_> {
         stop: Option<&'a AtomicBool>,
         one_picture: &dyn Fn(Duration) -> bool,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
-        self.encoder.open_scene(r, stop, self.scene, one_picture)
+        self.open_with_picture_hints(r, stop, one_picture, &|_| 0)
+    }
+
+    fn open_with_picture_hints<'a>(
+        &'a self,
+        r: &HardwareRequest,
+        stop: Option<&'a AtomicBool>,
+        one_picture: &dyn Fn(Duration) -> bool,
+        tail: &dyn Fn(Duration) -> u64,
+    ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+        self.encoder.open_scene(r, stop, self.scene, one_picture, tail)
     }
 }
 
@@ -225,6 +271,15 @@ mod tests {
             transfer: 1,
             matrix: 1,
         };
+        let path = std::env::current_exe().unwrap();
+        let adapter = format!("nvenc-tail-probe={}", path.display()).parse::<VideoAdapter>().unwrap();
+        let by = Instant::now() + Duration::from_secs(60);
+        let request = HardwareRequest { frames: 300, ..r };
+        let plan = |held| Launch::choose(&adapter, &request, Scene::Unknown, &|_| held, by);
+        assert!(matches!(plan(282), Ok(Launch::Tail(282))));
+        assert!(plan(1).is_err() && plan(301).is_err());
+        let quality = HardwareRequest { quality: Some(70), ..request };
+        assert!(Launch::choose(&adapter, &quality, Scene::Unknown, &|_| panic!("quality must decline before the scan"), by).is_err());
         let short = HardwareRequest { frames: 30, ..r };
         for class in [Scene::Detail, Scene::Graphics, Scene::Footage, Scene::Overlay] {
             assert_eq!(class.select(&short).unwrap().trial, "control");
