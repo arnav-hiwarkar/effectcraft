@@ -1,7 +1,9 @@
 # CPU movie output in row pairs
 
-Base `cf5ad2510`. Source proposal, unmeasured. Enable with
-`EFFECTCRAFT_TESSERA_SINK=1` on native CPU exports. Leave off by default.
+The deferred compositor and geometry optimizations are opt-in on native CPU
+exports with `EFFECTCRAFT_TESSERA_SINK=1`. The common planar encoder input
+also uses bounded row pairs independently of that switch when it receives
+a matching even-sized float image for opaque RGB output. Both are unmeasured.
 
 ## Theory
 
@@ -21,8 +23,8 @@ For a crop or resize with P output pixels, eliminating that image removes
 work. The original render and the final planes still exist. An unchanged
 Main10 frame has **zero** extra full images to delete.
 
-A separate route from floats through byte RGB to 4:2:0 can keep those bytes
-in a bounded block of two rows. This removes the 4P-byte RGBA8 allocation
+For ordinary H.264, HEVC and AV1 planar input, `Input::pack` keeps intermediate
+RGBA8 in two runs of up to 128 pixels. This removes the 4P-byte RGBA8 allocation
 while preserving byte rounding and position-dependent dither. It still
 computes the bytes. A byte render destined for ten-bit storage has only
 byte source precision. Never direct true Main10 through this route. Keep

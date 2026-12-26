@@ -1,24 +1,48 @@
 //! A delay is the maximum number of pictures still owed after a frame reply.
 //! It is independent of both the exchange slot count and codec reordering.
 #[derive(Clone, Copy, Debug)]
-pub struct Queue(Option<u8>);
+pub enum Queue {
+    Legacy,
+    Fixed(u8),
+    Auto(u8),
+}
 
 impl Queue {
     pub fn parse(value: Option<&str>) -> Result<Self, String> {
-        let Some(value) = value else { return Ok(Self(None)) };
+        let Some(value) = value else { return Ok(Self::Legacy) };
+        if value == "auto" {
+            return Ok(Self::Auto(8));
+        }
         match value.parse::<u8>() {
-            Ok(n @ 1..=8) => Ok(Self(Some(n))),
-            _ => Err("EFFECTCRAFT_VT_ASYNC_DEPTH must be 1..8".into()),
+            Ok(n @ 1..=8) => Ok(Self::Fixed(n)),
+            _ => Err("EFFECTCRAFT_VT_ASYNC_DEPTH must be auto or 1..8".into()),
         }
     }
 
+    // Reserve one extra source for submission. This bounds active plane
+    // bytes only. CoreVideo pitch, packets and driver memory are separate.
+    pub fn for_picture(self, bytes: usize) -> Result<Self, String> {
+        let Self::Auto(max) = self else { return Ok(self) };
+        let sources = (128_usize << 20).checked_div(bytes).unwrap_or(0);
+        if sources < 2 {
+            return Err("VT auto depth needs room for two active sources in 128 MiB".into());
+        }
+        Ok(Self::Auto((sources - 1).min(usize::from(max)) as u8))
+    }
+
     pub fn delay(self) -> u64 {
-        u64::from(self.0.unwrap_or(4))
+        match self {
+            Self::Legacy => 4,
+            Self::Fixed(n) | Self::Auto(n) => u64::from(n),
+        }
     }
 
     // Allow the next submission even if VT holds every delayed source.
     pub fn threshold(self) -> Option<i32> {
-        self.0.map(|depth| i32::from(depth) + 1)
+        match self {
+            Self::Legacy => None,
+            Self::Fixed(n) | Self::Auto(n) => Some(i32::from(n) + 1),
+        }
     }
 
     /// Index of the last picture we must have before replying. Frame zero
@@ -28,7 +52,7 @@ impl Queue {
     }
 
     pub fn force_through(self, submitted: u64, returned: u64) -> Option<u64> {
-        self.required(submitted).filter(|&index| self.0.is_none() || returned <= index)
+        self.required(submitted).filter(|&index| matches!(self, Self::Legacy) || returned <= index)
     }
 
     pub fn check(self, submitted: u64, returned: u64) -> Result<(), String> {
