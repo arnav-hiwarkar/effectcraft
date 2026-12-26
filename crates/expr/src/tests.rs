@@ -1774,11 +1774,7 @@ fn source_rect_at_time() {
     assert!((s[0] + 31.0).abs() < 2.0 && (s[1] + 16.0).abs() < 2.0 && (s[2] - 62.0).abs() < 3.0, "{s:?}");
 }
 
-#[test]
-fn source_dimensions_follow_media_replacement() {
-    let mut p = Project::default();
-    let comp = Comp::new(200, 100, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
-    let cid = p.add_item("Main", Label::Sandstone, None, ItemKind::Comp(comp.clone().into()));
+fn replacement_clip(p: &mut Project, comp: &Comp) -> (Layer, ItemId) {
     let footage = |p: &mut Project, name: &str, width, height| {
         p.add_item(
             name,
@@ -1794,9 +1790,17 @@ fn source_dimensions_follow_media_replacement() {
             }),
         )
     };
-    let original = footage(&mut p, "original.png", 100, 80);
-    let replacement = footage(&mut p, "replacement.png", 30, 40);
-    let mut l = build::layer(&mut p, &comp, "Clip", LayerSource::Footage { item: original }, (100, 80), None);
+    let original = footage(p, "original.png", 100, 80);
+    let replacement = footage(p, "replacement.png", 30, 40);
+    (build::layer(p, comp, "Clip", LayerSource::Footage { item: original }, (100, 80), None), replacement)
+}
+
+#[test]
+fn source_dimensions_follow_media_replacement() {
+    let mut p = Project::default();
+    let comp = Comp::new(200, 100, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+    let cid = p.add_item("Main", Label::Sandstone, None, ItemKind::Comp(comp.clone().into()));
+    let (mut l, replacement) = replacement_clip(&mut p, &comp);
     l.props.prop_mut(ROT).unwrap().expr =
         Some(Expression { text: "thisLayer.width + thisLayer.height + thisLayer.source.width + sourceRectAtTime().width".into(), enabled: true });
     let lid = l.id;
@@ -1816,6 +1820,52 @@ fn source_dimensions_follow_media_replacement() {
         reads: None,
     };
     assert_eq!(ctx.value(l, l.props.prop(ROT).unwrap()), Value::Scalar(130.0));
+}
+
+#[test]
+fn selector_cache_distinguishes_sibling_media_read_only_after_the_first_character() {
+    let mut f = fx();
+    let comp = f.p.comp(f.cid).unwrap().clone();
+    let (clip, replacement) = replacement_clip(&mut f.p, &comp);
+    let media = [effectcraft_render::MediaOverride::new(clip.id, replacement)];
+    f.p.comp_mut(f.cid).unwrap().layers.push(clip);
+    let animator = group_push(&mut f.p, |ids| {
+        let mut props = build::text_anim_props(ids, "opacity", false);
+        for p in &mut props {
+            p.value = Value::Scalar(0.0);
+        }
+        let mut animator = build::text_animator(ids, "Animator 1", props);
+        let selector = build::expression_selector(ids, "Expression Selector 1");
+        animator.sub_mut("selectors").unwrap().children.push(selector.into());
+        animator
+    });
+    f.layer_mut(f.title).props.group_mut("text/animators").unwrap().children.push(animator.into());
+    let path = "text/animators/#1/selectors/#2/amount";
+    f.set_expr(f.title, path, "textIndex == 1 ? 0 : thisComp.layer('Clip').source.width");
+    let c = f.p.comp(f.cid).unwrap();
+    let title = c.layer(f.title).unwrap();
+    let base = EvalCtx { expr: Some(&Expressions), ..EvalCtx::new(&f.p, f.cid, c, Tick::ZERO) };
+    let swapped = EvalCtx { media_overrides: &media, ..base };
+    let amount = title.props.prop(path).unwrap();
+    assert_eq!(base.value(title, amount), swapped.value(title, amount));
+
+    for input in [false, true] {
+        let draw = |r: &Renderer<'_>, ctx: &EvalCtx<'_>| {
+            if input { r.layer_input(ctx, title, 0).unwrap() } else { r.layer_content(ctx, title).unwrap() }
+        };
+        let cache = effectcraft_render::LayerCache::default();
+        let mut r = Renderer::new(&f.p, &NoFootage, RenderOpts::default());
+        r.expr = Some(&Expressions);
+        let first = draw(&r, &base);
+        let second = draw(&r, &swapped);
+        assert!(first.img.data != second.img.data, "later glyphs must respond to the replacement");
+
+        r.cache = Some(&cache);
+        let original = draw(&r, &base);
+        assert!(original.img.data == first.img.data);
+        assert!(draw(&r, &swapped).img.data == second.img.data, "stale selector pixels, input={input}");
+        assert!(std::sync::Arc::ptr_eq(&original, &draw(&r, &base)), "the original instance should still hit");
+    }
 }
 
 // ---- colour -----------------------------------------------------------------------------------

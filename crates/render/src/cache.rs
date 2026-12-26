@@ -1079,11 +1079,18 @@ fn hash_blend_spans(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer) {
     }
 }
 
-/// Feed every property of `g` that can change over time (keyframes or expression) as its value
-/// at the context time. The static structure is hashed separately.
 /// Mix the collapsed-instance overrides that target `layer` into a cache key. They replace values
 /// without editing the layer, so a key without them would reuse another instance's buffer.
 fn hash_overrides(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer) {
+    // hash_values sees only the first character. Later characters can branch on textIndex
+    // and read any sibling's replacement media or overridden key history. Two instances
+    // can share a layer tick while the expression sees different composition times.
+    if per_character_expressions(layer) {
+        ctx.time.0.hash(h);
+        ctx.expr.is_some().hash(h);
+        hash_debug(h, &ctx.property_overrides);
+        hash_debug(h, &ctx.media_overrides);
+    }
     for o in ctx.property_overrides.iter().filter(|o| o.layer == layer.id) {
         o.prop.hash(h);
         o.font.hash(h);
@@ -1101,6 +1108,8 @@ fn hash_overrides(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer) {
     }
 }
 
+/// Feed every property of `g` that can change over time (keyframes or expression) as its value
+/// at the context time. The static structure is hashed separately.
 fn hash_values<H: KeyState>(h: &mut H, ctx: &EvalCtx, layer: &Layer, g: &PropGroup) {
     for c in &g.children {
         match c {
