@@ -78,6 +78,14 @@ writes. The earlier-export count stays separate. Compare both a recurring
 scene and continuous motion. Each new address can cost an extra key walk and
 source checks, and replay still pays for disk reads and destination writes.
 
+On a fully cached CPU PNG sequence, the same switch can retain two to eight
+recurring pictures when the number of runs is at least ten times the number
+of distinct pictures. Returns can happen in any order. Each picture is read
+on first use and charged against a combined 64 MiB limit or the smaller job
+budget. Each batch rechecks the original source records. A failed read or
+reservation returns the job to ordinary cache reads. Each frame still gets
+its own file, and these hits count toward earlier-export reuse.
+
 ## Image sequence controls
 
 Use `EFFECTCRAFT_PNG_CYCLE=1` to isolate PNG8 cycles. The proof checks every requested

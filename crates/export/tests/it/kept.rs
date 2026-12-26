@@ -839,3 +839,77 @@ fn repeat_sequence_reload_between_batches_revokes_held_bytes_before_publication(
         assert_eq!(std::fs::read(sequence_path(path, k as i64)).unwrap(), *bytes);
     }
 }
+
+#[test]
+fn warm_png_revisits_read_each_pose_once_and_keep_destinations_independent() {
+    if std::env::var_os("EFFECTCRAFT_WARM_PNG_CHILD").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "kept::warm_png_revisits_read_each_pose_once_and_keep_destinations_independent", "--nocapture"])
+            .env("EFFECTCRAFT_WARM_PNG_CHILD", "1")
+            .env("EFFECTCRAFT_TESSERA_SEQUENCE_REPEATS", "1")
+            .env("EFFECTCRAFT_PNG_CYCLE", "0")
+            .env("RAYON_NUM_THREADS", "2")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let (mut project, comp) = project(dir);
+    let scene = project.comp_mut(comp).unwrap();
+    scene.layers.remove(0);
+    // Keep the decoded backing plate. A single hold reverses the phase
+    // halfway through, so replaying an inferred period loses the edit.
+    scene.layers[0].props.prop_mut("transform/position").unwrap().keys = (0..FRAMES)
+        .map(|k| {
+            let x = if k.is_multiple_of(2) == (k < 13) { 6.0 } else { 53.0 };
+            Keyframe::new(at(k as i64), Value::Vec3([x, 24.0, 0.0]))
+        })
+        .collect();
+    let cache = DiskCache::open(dir.join("cache"), 1 << 28).unwrap();
+    let om = OutputModule::for_format(OutputFormat::PngSequence);
+    let render = |kept| run_with_policy(dir, (&project, comp), &om, kept, Policy::Default);
+    let reference = render(None).0;
+    assert_ne!(reference[0], reference[1]);
+    assert_eq!(reference[0], reference[13]);
+    assert!(render(Some(&cache)) == (reference.clone(), 0));
+    let before = cache.stats().hits;
+    assert!(render(Some(&cache)) == (reference.clone(), FRAMES));
+    assert_eq!(cache.stats().hits - before, 2, "one sealed read for each independent PNG");
+
+    let pattern = dir.join("out_[#####].png");
+    let path = pattern.to_str().unwrap();
+    std::fs::write(sequence_path(path, 0), b"edited separately").unwrap();
+    assert_eq!(std::fs::read(sequence_path(path, 13)).unwrap(), reference[13]);
+    assert!(render(Some(&cache)) == (reference.clone(), FRAMES));
+
+    // A source reload after the first window must invalidate the original
+    // proof and leave the published sequence intact.
+    let job = Job {
+        project: &project,
+        footage: &MediaPool::new(),
+        expr: None,
+        accel: None,
+        comp,
+        settings: &RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
+        output: &om,
+        path,
+        sink: None,
+        nested_switches: true,
+        options: JobOptions { strict_footage: true, kept: Some(&cache), ..Default::default() },
+    };
+    let mut dropped = false;
+    let result = export(&job, &mut |progress| {
+        if !dropped && progress.done > 0 && progress.done < FRAMES {
+            cache.drop_files([dir.join("back.png").to_str().unwrap()]);
+            dropped = true;
+        }
+        true
+    });
+    assert!(dropped);
+    assert!(result.unwrap_err().to_string().contains("source changed while replaying"));
+    for (k, bytes) in reference.iter().enumerate() {
+        assert_eq!(std::fs::read(sequence_path(path, k as i64)).unwrap(), *bytes);
+    }
+}
