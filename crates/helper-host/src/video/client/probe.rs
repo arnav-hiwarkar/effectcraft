@@ -75,13 +75,34 @@ pub(super) fn compact_object<'de, D: serde::Deserializer<'de>>(d: D) -> Result<O
 // receipt first with typed deserialization so duplicate fields also fail.
 pub(super) fn claims_bridge(json: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(json).is_ok_and(|v| {
-        ["requested_rate", "probe_frames", "probe_inputs", "b1_probe", "live_probe", "requested_mode", "nvenc_trial", "d3d11va_verified_frames", "mf_compact"]
-            .iter()
-            .any(|key| v.get(key).is_some())
+        [
+            "requested_rate",
+            "probe_frames",
+            "probe_inputs",
+            "b1_probe",
+            "live_probe",
+            "requested_mode",
+            "nvenc_trial",
+            "d3d11va_verified_frames",
+            "mf_compact",
+            "flush_reuse_bytes",
+        ]
+        .iter()
+        .any(|key| v.get(key).is_some())
     })
 }
 
 impl Opened {
+    pub(super) fn flush_reuse_bytes(&self, p: &EncodeParams, depth: u8) -> Option<u64> {
+        let bridge = self.bridge.as_ref()?;
+        let bytes = bridge.flush_reuse_bytes?;
+        if !bridge.matches_session(&p.device, &p.profile, depth) {
+            return None;
+        }
+        self.live_packets(&p.device, p)?;
+        Some(bytes)
+    }
+
     pub(super) fn matches_nvenc_trial(&self, requested: Option<&std::ffi::OsStr>, p: &EncodeParams, depth: u8) -> bool {
         let reported = self.bridge.as_ref().and_then(|bridge| bridge.nvenc_trial.as_ref());
         match (requested, reported) {

@@ -124,7 +124,8 @@ impl Fake {
             _ => vec![caps],
         };
         let driver = if self.is("new_driver") { "2.0" } else { "1.0" };
-        let device = Device { id: "nvenc:0".into(), name: "Fake GPU".into(), api: "nvenc".into(), driver: driver.into(), encode, decode: vec![] };
+        let id = if self.scenario.starts_with("drain_") { "nvenc" } else { "nvenc:0" };
+        let device = Device { id: id.into(), name: "Fake GPU".into(), api: "nvenc".into(), driver: driver.into(), encode, decode: vec![] };
         let mut devices = vec![device.clone()];
         if self.is("two_devices") {
             devices.push(Device { id: "nvenc:1".into(), ..device });
@@ -229,6 +230,13 @@ impl Fake {
     }
 
     fn flush(&mut self, job: u64, out: Region) {
+        if self.scenario.starts_with("drain_") {
+            let end = self.slots.last().unwrap().out.end().unwrap();
+            let reused = self.is("drain_reuse");
+            assert_eq!(out.offset, if reused { 0 } else { end });
+            assert_eq!(out.len, 2 * self.slots[0].out.len);
+            assert_eq!(self.file.as_ref().unwrap().metadata().unwrap().len(), end.max(out.end().unwrap()));
+        }
         let slow = self.is("slow_flush");
         if slow {
             std::thread::sleep(Duration::from_millis(300));
@@ -251,6 +259,29 @@ impl Fake {
     fn handle(&mut self, request: VideoRequest) -> bool {
         match request {
             VideoRequest::Hello { frames, .. } => self.hello(&frames),
+            VideoRequest::EncodeOpen(open) if self.scenario.starts_with("drain_") => {
+                self.slots = open.slots;
+                let mut reply = serde_json::json!({
+                    "op":"encode.opened", "job":open.job, "codec_config":"AQID", "delay":1, "reorder":0, "hardware":true,
+                    "provider":"nvenc", "profile":open.profile, "bit_depth":open.bit_depth, "probe_frames":4,
+                    "live_probe":{"kind":"forced_idr","codec":open.codec,"width":open.width,"height":open.height,
+                                  "rate":open.rate,"keyint":open.keyint,"checked_packets":3},
+                    "requested_rate":{"mode":"cbr","average_kbps":5000,"peak_kbps":5000,"buffer_kbits":5000,"driver_readback":false}
+                });
+                if !self.is("drain_legacy") {
+                    let excess = u64::from(self.is("drain_wrong_len"));
+                    reply["flush_reuse_bytes"] = serde_json::json!(2 * self.slots[0].out.len + excess);
+                }
+                if self.is("drain_stale_probe") {
+                    reply["live_probe"]["width"] = serde_json::json!(open.width + 2);
+                }
+                if self.is("drain_changed_delay") {
+                    reply["delay"] = serde_json::json!(2);
+                }
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "{MAGIC}{reply}");
+                let _ = out.flush();
+            }
             VideoRequest::EncodeOpen(open) if self.is("cqp") => {
                 // Opaque synthetic config and probe bytes. Echo the actual wire
                 // values so a lost QP or a leaked bitrate fails negotiation.
@@ -794,10 +825,46 @@ fn check_probe_refusals(exe: &Path) -> bool {
     all
 }
 
+fn check_retired_slots(exe: &Path) -> bool {
+    blocklist::clear();
+    let slots = 2 * (u64::from(WIDTH * HEIGHT) * 3 / 2 + (1 << 20));
+    let run = |scenario: &str, budget| -> Result<Vec<EncodedPacket>, VideoError> {
+        let mut cmd = command(exe, scenario);
+        cmd.env_remove("EFFECTCRAFT_NVENC_TRIAL");
+        let mut h = named(cmd)?;
+        let p = EncodeParams { device: "nvenc".into(), ..params() };
+        let job = h.open_encoder_bounded(&p, budget)?.job;
+        // Leave packets queued until finish. The flush overwrites input
+        // bytes, and earlier frame replies must remain independently owned.
+        for frame in 0..6 {
+            let (y, u, v) = picture(frame);
+            h.submit(job, &Picture { y: &y, u: &u, v: &v })?;
+        }
+        h.finish(job)
+    };
+    let legacy = run("drain_legacy", slots + (2 << 20));
+    let reused = run("drain_reuse", slots);
+    let mut all = check(
+        "video: reusing retired slots preserves all packets including the delayed tail",
+        matches!(&legacy, Ok(packets) if packets.len() == 6) && reused == legacy,
+        (&legacy, &reused),
+    );
+    for scenario in ["drain_legacy", "drain_wrong_len", "drain_stale_probe", "drain_changed_delay"] {
+        let result = run(scenario, slots);
+        all &= check(
+            "video: only a matching live drain receipt can avoid separate flush space",
+            matches!(result, Err(VideoError::Job { code: ErrorCode::Unsupported, .. })),
+            (scenario, &result),
+        );
+    }
+    all
+}
+
 pub fn run_checks(exe: &Path) -> bool {
     let mut all = check_probe_isolation(exe);
     all &= check_malformed_probes(exe);
     all &= check_probe_refusals(exe);
+    all &= check_retired_slots(exe);
 
     // A job: more frames than fit in flight, so the helper's pace sets ours.
     let mut h = start(exe, "ok", 20_000).ok();
