@@ -257,6 +257,7 @@ fn short_grades_between_cpu_effects_share_one_round_trip() {
         s.effect(&mut layer, "ec.control.point", &[]);
         s.effect(&mut layer, "ec.color.tint", &[("amount", n(48.0))]);
         s.effect(&mut layer, "ec.color.lumetri", &[("highDynamicRange", Value::Bool(true))]);
+        s.effect(&mut layer, "ec.color.cckernel", &[("offset", n(0.15)), ("blendWithOriginal", n(35.0))]);
         s.effect(&mut layer, "ec.channel.invert", &[]);
         s.effect(&mut layer, "ec.obsolete.mochashape", &[]);
         s.push(layer);
@@ -281,6 +282,21 @@ fn short_grades_between_cpu_effects_share_one_round_trip() {
         assert_eq!((after.uploads - before.uploads, after.readbacks - before.readbacks), (1, 1));
         assert_eq!((offset, scale), (cpu.offset, cpu.scale));
         assert_eq!(e.download(&out).unwrap(), cpu.img);
+    }
+}
+
+#[test]
+fn a_masked_fill_ends_a_resident_grade_run() {
+    let stack = [
+        ("ec.channel.invert", vec![]),
+        ("ec.color.tint", vec![("amount", n(40.0))]),
+        ("ec.generate.fill", vec![("allMasks", Value::Bool(true)), ("invert", Value::Bool(true))]),
+        ("ec.channel.invert", vec![("blend", n(17.0))]),
+        ("ec.color.cccolorneutralizer", vec![("view", Value::Enum(1)), ("midtonesBalance", c(0.3, 0.7, 0.5))]),
+    ];
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
+        let s = adjustment_scene(depth, &stack, true);
+        check("masked fill between grades", compare_at(&s, opts(), Tick::ZERO), 0.0);
     }
 }
 
