@@ -35,12 +35,16 @@ use crate::reads::ReadFiles;
 mod across;
 mod damage;
 mod dependencies;
+#[cfg(not(target_arch = "wasm32"))]
+mod finished;
 mod held;
 mod nested;
 
 pub use across::FrameKeys;
 pub(crate) use damage::pointwise;
 pub use damage::{Damage, DrawnRects};
+#[cfg(not(target_arch = "wasm32"))]
+pub use finished::QueueBlur;
 
 /// Thread-safe, memory-budgeted cache of processed layer buffers, optionally backed by the
 /// persistent [`DiskCache`](crate::disk_cache::DiskCache): a memory miss reads the disk, and
@@ -49,6 +53,9 @@ pub use damage::{Damage, DrawnRects};
 /// unchanged, #3184).
 pub struct LayerCache {
     inner: Mutex<Inner>,
+    // A session may own one completed queue buffer. Viewer lookups never see it.
+    #[cfg(not(target_arch = "wasm32"))]
+    finished: Mutex<Option<Box<finished::Slot>>>,
     disk: Mutex<Option<Arc<crate::disk_cache::DiskCache>>>,
     /// Another persistent store when there is no disk cache (the browser's, [`PrefetchStore`]).
     store: Mutex<Option<Arc<dyn LayerStore>>>,
@@ -244,6 +251,8 @@ impl LayerCache {
     /// A cache holding at most `budget` bytes of pixels.
     pub fn new(budget: usize) -> LayerCache {
         LayerCache {
+            #[cfg(not(target_arch = "wasm32"))]
+            finished: Mutex::new(None),
             inner: Mutex::new(Inner {
                 map: HashMap::new(),
                 order: Default::default(),
@@ -666,12 +675,18 @@ impl LayerCache {
     /// Change the memory budget (evicts least-recently used entries when shrinking).
     pub fn set_budget(&self, budget: usize) {
         let Ok(mut g) = self.inner.lock() else { return };
+        #[cfg(not(target_arch = "wasm32"))]
+        if budget < g.budget {
+            self.discard_queue_blur();
+        }
         g.budget = budget;
         g.evict_to(budget);
     }
 
     pub fn clear(&self) {
         if let Ok(mut g) = self.inner.lock() {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.discard_queue_blur();
             g.map.clear();
             g.order.clear();
             g.evicted.clear();
