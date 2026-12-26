@@ -86,6 +86,16 @@ pub(crate) fn conditional(id: &str, has_masks: bool) -> Option<fn(&crate::Params
         "ec.blur.gaussian" => |p| p.f("blurriness") == 0.0,
         "ec.blur.fastbox" => |p| p.f("radius") == 0.0,
         "ec.blur.directional" => |p| p.f("length") == 0.0,
+        _ => return conditional_adjustment(id, has_masks),
+    };
+    Some(check)
+}
+
+/// Non-spatial instances that may also operate on only the covered backdrop.
+/// Blur kernels have a separate reach proof even when the amount looks zero.
+/// This is a single-sample decision, never a cross-frame damage certificate.
+pub(crate) fn conditional_adjustment(id: &str, has_masks: bool) -> Option<fn(&crate::Params) -> bool> {
+    let check: fn(&crate::Params) -> bool = match id {
         "ec.generate.fill" if !has_masks => |_| true,
         "ec.generate.fill" => |p| !p.b("allMasks") && p.f("fillMask") < 1.0,
         "ec.channel.setchannels" => |p| ["sourceLayer1", "sourceLayer2", "sourceLayer3", "sourceLayer4"].iter().all(|k| own(p, k)),

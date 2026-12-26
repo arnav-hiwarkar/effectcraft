@@ -404,6 +404,8 @@ fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
     let stacks = [
         (vec![], 0.0),
         (vec![("ec.channel.invert", vec![])], 0.0),
+        (vec![("ec.generate.fill", vec![("opacity", Value::Scalar(40.0))])], 0.0),
+        (vec![blur(4.0), ("ec.key.luma", vec![("threshold", Value::Scalar(120.0))]), blur(3.0)], 0.0),
         (vec![blur(4.0), ("ec.channel.invert", vec![]), blur(5.0)], 0.0),
         (vec![blur(14.0), ("ec.blur.fastbox", vec![("radius", Value::Scalar(2.5)), ("iterations", Value::Scalar(3.0))])], 1e-5),
     ];

@@ -19,6 +19,7 @@ use super::{
 #[cfg(test)]
 std::thread_local! {
     pub(crate) static WINDOW_MATRICES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static ADJUSTMENT_INPUT: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
 }
 
 /// Bounded path probes shared by ordinary placement and paired effect-domain travel.
@@ -1219,7 +1220,10 @@ impl<'a> Renderer<'a> {
             return Region::Empty;
         }
         // Effects that read around a pixel need the comp below beyond the layer as well.
-        let seen = self.adjustment_reach(ctx, layer).map_or(whole, |r| {
+        // A full adjustment cannot save an input pixel. Avoid flattening
+        // (potentially large) effect parameters a second time just to prove that.
+        let reach = if covered == whole { None } else { self.adjustment_reach(ctx, layer) };
+        let seen = reach.map_or(whole, |r| {
             let (x1, y1) = (covered.x1.saturating_add(r), covered.y1.saturating_add(r));
             color::PxRect { x0: covered.x0.saturating_sub(r), y0: covered.y0.saturating_sub(r), x1, y1 }.clamp_to(size.0, size.1)
         });
@@ -1228,6 +1232,8 @@ impl<'a> Renderer<'a> {
         let (ox, oy) = self.out_offset();
         let o = [-ox - f64::from(seen.x0), -oy - f64::from(seen.y0)];
         let img = if seen == whole { canvas.clone() } else { canvas.crop(i64::from(seen.x0), i64::from(seen.y0), width, height) };
+        #[cfg(test)]
+        ADJUSTMENT_INPUT.set(Some((img.width, img.height)));
         let mut below = Buf { img, offset: o, scale: self.opts.scale };
         // Effects run in the working space, not the linear blending space.
         if let Some(c) = self.pipe.from_blend() {
@@ -1287,9 +1293,12 @@ impl<'a> Renderer<'a> {
             return Some(0);
         }
         let Some(fx) = layer.effects().filter(|_| layer.switches.effects) else { return Some(0) };
-        if self.active_accel().is_some() || fx.any_prop(&mut |p| p.has_expression()) {
+        if self.active_accel().is_some() || !self.opts.scale.is_finite() || self.opts.scale <= 0.0 || fx.any_prop(&mut |p| p.has_expression()) {
             return None;
         }
+        // Conservative superset of masks::shapes without evaluating paths or
+        // expressions. Even a mask excluded from coverage can drive Fill.
+        let has_masks = layer.masks().is_some_and(|m| m.groups().any(|g| g.enabled));
         // Each effect reads what the one before it made.
         fx.groups().filter(|g| g.enabled).try_fold(0u32, |reach, g| {
             let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { return None };
@@ -1297,7 +1306,12 @@ impl<'a> Renderer<'a> {
                 return Some(reach);
             }
             let params = effectcraft_effects::flatten_params(g, &mut |p| ctx.value(layer, p));
-            Some(reach.saturating_add(effectcraft_effects::blur_reach(effect, &params, self.opts.scale)?))
+            // Use the same live parameter predicates as CPU effect fusion.
+            // One spatial or host-dependent step invalidates the entire crop.
+            if crate::pointwise::conditional_adjustment(effect, has_masks).is_some_and(|accept| accept(&params)) {
+                return Some(reach);
+            }
+            reach.checked_add(effectcraft_effects::blur_reach(effect, &params, self.opts.scale)?)
         })
     }
 
