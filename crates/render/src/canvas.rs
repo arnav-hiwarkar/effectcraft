@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use effectcraft_effects::Buf;
-use effectcraft_raster::warp::{Warp, draw_warps, draw_warps_bytes};
+use effectcraft_raster::warp::{Warp, draw_warps_at, draw_warps_bytes_at};
 use effectcraft_raster::{Image, Pack, expand_u8, quantize_px_u8};
 use rayon::prelude::*;
 
@@ -19,10 +19,13 @@ impl AsRef<Image> for Source {
 }
 
 /// An image that layers are drawn on, from the bottom up. Those that only have to be placed wait
-/// until something needs the pixels, and are then all drawn together: see [`draw_warps`].
+/// until something needs the pixels, and are then all drawn together: see [`draw_warps_at`].
 pub(crate) struct Canvas {
     pub width: u32,
     pub height: u32,
+    /// Logical dimensions never change during placement. A clear canvas can
+    /// back only the clipped writes, even when the waiting budget forces a draw.
+    window: Option<PxRect>,
     /// Exactly one backing store, or none on a clear canvas. Keep an immutable
     /// 8 bpc background shared until a draw actually needs a writable image.
     shared: Option<Arc<Vec<[u8; 4]>>>,
@@ -84,11 +87,10 @@ impl<'a> ByteRows<'a> {
         if w >= 256
             && w.is_multiple_of(2)
             && pair < h as usize / 2
-            && self.canvas.waiting.len() >= 2
-            && self.canvas.px.is_none()
-            && self.canvas.shared.is_none()
+            && self.waiting.len() >= 2
+            && self.base.is_none()
         {
-            let spans = effectcraft_raster::warp::draw_byte_pair_runs(&self.canvas.waiting, 2 * pair, w as usize, scratch);
+            let spans = effectcraft_raster::warp::draw_byte_pair_runs(self.waiting, 2 * pair, w as usize, scratch);
             self.to.convert(scratch);
             return spans;
         }
@@ -130,7 +132,51 @@ const WAITING_LAYERS: usize = 512;
 impl Canvas {
     /// A clear one.
     pub fn new(width: u32, height: u32) -> Canvas {
-        Canvas { width, height, shared: None, px: None, img: None, waiting: Vec::new(), bytes: 0 }
+        Canvas { width, height, window: None, shared: None, px: None, img: None, waiting: Vec::new(), bytes: 0 }
+    }
+
+    pub fn clipped(width: u32, height: u32, rect: PxRect) -> Canvas {
+        let mut canvas = Self::new(width, height);
+        if rect.within(width, height) {
+            let area = u64::from(rect.x1 - rect.x0) * u64::from(rect.y1 - rect.y0);
+            if area > 0 && area <= u64::from(width) * u64::from(height) / 4 {
+                canvas.window = Some(rect);
+            }
+        }
+        canvas
+    }
+
+    fn storage(&self) -> (u32, u32, (u32, u32)) {
+        match self.window {
+            Some(r) => (r.x1 - r.x0, r.y1 - r.y0, (r.x0, r.y0)),
+            None => (self.width, self.height, (0, 0)),
+        }
+    }
+
+    /// A caller needs unrestricted writes or a different output rectangle.
+    /// Only completed draws need moving. Pending layers still use global coordinates.
+    fn expand_window(&mut self) {
+        let Some(r) = self.window.take() else { return };
+        let stride = self.width as usize;
+        if let Some(part) = self.px.take() {
+            self.px = Some(expanded(&part, r, stride, self.height as usize));
+        } else if let Some(part) = self.img.take() {
+            let data = expanded(&part.data, r, stride, self.height as usize);
+            self.img = Some(Image { width: self.width, height: self.height, data });
+        }
+    }
+
+    /// Finish outstanding draws at their original coordinates before treating
+    /// the window as a standalone image.
+    fn finish_window(&mut self, rect: PxRect) -> bool {
+        if self.window != Some(rect) {
+            self.expand_window();
+            return false;
+        }
+        self.draw_waiting(None);
+        (self.width, self.height) = (rect.x1 - rect.x0, rect.y1 - rect.y0);
+        self.window = None;
+        true
     }
 
     pub fn of(img: Image) -> Canvas {
@@ -151,6 +197,9 @@ impl Canvas {
 
     /// Draw a layer on top, now or later.
     pub fn draw(&mut self, warp: Warp<Source>) {
+        if self.window.is_some_and(|r| !warp.writes_inside([r.x0, r.y0, r.x1, r.y1])) {
+            self.expand_window();
+        }
         self.bytes = self.bytes.saturating_add(warp.bytes());
         self.waiting.push(warp);
         let canvas = self.pixels().saturating_mul(size_of::<effectcraft_raster::Px>());
@@ -166,19 +215,21 @@ impl Canvas {
         if waiting.is_empty() && to.is_none() {
             return;
         }
+        let (w, h, origin) = self.storage();
         if waiting.iter().all(Warp::draws_bytes) && self.img.is_none() && (self.shared.is_none() || to.is_some()) {
-            let pixels = self.pixels();
+            let pixels = (w as usize).saturating_mul(h as usize);
             let base = self.shared.take();
             let px = self.px.get_or_insert_with(|| base.map_or_else(|| vec![[0; 4]; pixels], Arc::unwrap_or_clone));
-            draw_warps_bytes(px, self.width, &waiting, to);
+            draw_warps_bytes_at(px, w, origin, &waiting, to);
         } else {
-            draw_warps(self.as_image(), &waiting);
+            draw_warps_at(self.as_image(), origin, &waiting);
         }
     }
 
     /// What was drawn so far, as an image.
     fn as_image(&mut self) -> &mut Image {
-        let (w, h, px, base) = (self.width, self.height, self.px.take(), self.shared.take());
+        let (w, h, _) = self.storage();
+        let (px, base) = (self.px.take(), self.shared.take());
         self.img.get_or_insert_with(|| {
             if let Some(px) = base {
                 let data = px.par_iter().with_min_len(4096).map(|p| expand_u8(*p)).collect();
@@ -194,18 +245,20 @@ impl Canvas {
 
     /// All that was drawn so far, if it is kept in bytes.
     pub fn bytes(&mut self) -> Option<&mut [[u8; 4]]> {
+        self.expand_window();
         self.draw_waiting(None);
         self.px.as_deref_mut()
     }
 
     /// The image with all that was drawn so far.
     pub fn image(&mut self) -> &mut Image {
+        self.expand_window();
         self.draw_waiting(None);
         self.as_image()
     }
 
     pub fn byte_rows(&self, to: Pack) -> Option<ByteRows<'_>> {
-        (self.img.is_none() && self.waiting.iter().all(Warp::draws_bytes)).then_some(ByteRows {
+        (self.window.is_none() && self.img.is_none() && self.waiting.iter().all(Warp::draws_bytes)).then_some(ByteRows {
             size: (self.width, self.height),
             base: self.shared.as_deref().or(self.px.as_ref()).map(Vec::as_slice),
             waiting: &self.waiting,
@@ -216,6 +269,7 @@ impl Canvas {
     /// The bytes of [`Canvas::finish`]. The image need not exist for them, if all layers of an 8 bpc
     /// comp only had to be placed.
     pub fn pack(mut self, to: Pack) -> Vec<u8> {
+        self.expand_window();
         let packed = self.waiting.iter().all(Warp::draws_bytes);
         if packed {
             self.use_bytes();
@@ -227,21 +281,23 @@ impl Canvas {
         }
     }
 
-    /// Seed a dirty span directly from the backdrop. Keep the original
-    /// coordinates for interpolation and seeded blends.
-    fn shared_part(&self, r: PxRect, to: Option<Pack>) -> Option<Vec<[u8; 4]>> {
-        let base = self.shared.as_ref()?;
-        if !r.within(self.width, self.height) || r.x0 == r.x1 || !self.waiting.iter().all(Warp::draws_bytes) {
+    /// Seed a dirty span from transparent black or either byte backing.
+    /// Keep the original coordinates for interpolation and seeded blends.
+    fn byte_part(&self, r: PxRect, to: Option<Pack>) -> Option<Vec<[u8; 4]>> {
+        if self.img.is_some() || !r.within(self.width, self.height) || r.x0 == r.x1 || !self.waiting.iter().all(Warp::draws_bytes) {
             return None;
         }
+        let base = self.shared.as_deref().or(self.px.as_ref());
         let stride = self.width as usize;
         let left = r.x0 as usize;
         let width = (r.x1 - r.x0) as usize;
         let mut part = vec![[0; 4]; width * (r.y1 - r.y0) as usize];
         part.par_chunks_exact_mut(width).enumerate().for_each(|(i, dst)| {
             let y = r.y0 as usize + i;
-            let start = y * stride + left;
-            dst.copy_from_slice(&base[start..start + width]);
+            if let Some(base) = base {
+                let start = y * stride + left;
+                dst.copy_from_slice(&base[start..start + width]);
+            }
             effectcraft_raster::warp::draw_byte_span_over(&self.waiting, y, left, dst);
             if let Some(to) = to {
                 to.convert(dst);
@@ -252,18 +308,15 @@ impl Canvas {
 
     /// The bytes of [`Canvas::finish_part`].
     pub fn pack_part(mut self, r: PxRect, to: Pack) -> Vec<u8> {
-        if let Some(part) = self.shared_part(r, Some(to)) {
+        if self.finish_window(r) {
+            return self.pack(to);
+        }
+        if let Some(part) = self.byte_part(r, Some(to)) {
             return part.into_flattened();
         }
-        self.draw_waiting(None);
-        let Some(px) = self.px.take() else { return self.finish_part(r).packed(to) };
-        let (from, width) = (self.width.max(1) as usize, (r.x1 - r.x0) as usize);
-        let mut part = vec![[0; 4]; width * (r.y1 - r.y0) as usize];
-        part.par_chunks_mut(width.max(1)).zip(px.par_chunks_exact(from).skip(r.y0 as usize)).for_each(|(part, row)| {
-            part.copy_from_slice(&row[r.x0 as usize..][..width]);
-            to.convert(part);
-        });
-        part.into_flattened()
+        // Let finish_part rasterize a deferred float stack into the tile
+        // before any draw_waiting call materializes a full canvas.
+        self.finish_part(r).packed(to)
     }
 
     /// Keep the image in bytes if they hold all of it, for the layers that wait: those are then drawn
@@ -278,7 +331,10 @@ impl Canvas {
 
     /// [`Canvas::finish`], only the pixels of `r`.
     pub fn finish_part(mut self, r: PxRect) -> Image {
-        if let Some(part) = self.shared_part(r, None) {
+        if self.finish_window(r) {
+            return self.finish();
+        }
+        if self.shared.is_some() && let Some(part) = self.byte_part(r, None) {
             let data = part.into_par_iter().with_min_len(4096).map(expand_u8).collect();
             return Image { width: r.x1 - r.x0, height: r.y1 - r.y0, data };
         }
@@ -304,6 +360,16 @@ impl Canvas {
     pub fn finish(mut self) -> Image {
         std::mem::take(self.image())
     }
+}
+
+fn expanded<T: Copy + Default>(part: &[T], r: PxRect, stride: usize, height: usize) -> Vec<T> {
+    let mut full = vec![T::default(); stride * height];
+    let width = (r.x1 - r.x0) as usize;
+    for (y, row) in part.chunks_exact(width).enumerate() {
+        let start = (r.y0 as usize + y) * stride + r.x0 as usize;
+        full[start..start + width].copy_from_slice(row);
+    }
+    full
 }
 
 /// The pixels of an 8 bpc image in bytes; `None` if there is one they don't hold.
@@ -373,6 +439,124 @@ fn sparse_rows_reconstruct_flushed_and_shared_translucent_bases() {
                 }
                 assert_eq!(restored, full);
             }
+        }
+    }
+}
+
+#[test]
+fn packed_damage_keeps_the_backdrop_and_dissolve_phase_across_odd_edges() {
+    use effectcraft_color::BlendMode;
+    use effectcraft_geom::{Mat3, vec2};
+    use effectcraft_raster::WarpOpts;
+    use effectcraft_raster::warp::{Known, Planned};
+
+    let size = (113, 63);
+    let mut base = vec![[21, 17, 59, 101]; 113 * 63];
+    for (i, px) in base.iter_mut().enumerate() {
+        px[0] = (i % 89) as u8;
+    }
+    let base = Arc::new(base);
+    let source = Arc::new(Buf { img: Image::filled(23, 13, [0.35, 0.08, 0.25, 0.63]), scale: 1.0, offset: [0.0; 2] });
+    let opts = WarpOpts { mode: BlendMode::Dissolve, seed: 457, opacity: 0.85, ..Default::default() };
+    let at = Mat3::translate(vec2(91.5, 49.25)) * Mat3::rotate_deg(9.0);
+    for levels in [Some(255.0), None] {
+        let draw = |backdrop| {
+            let mut canvas = Canvas::new(size.0, size.1);
+            match backdrop {
+                1 => canvas.px = Some((*base).clone()),
+                2 => canvas.shared = Some(Arc::clone(&base)),
+                _ => {}
+            }
+            let known = Known { bytes: || None, clear: || None };
+            let Planned::Later(warp) = Warp::plan(size, Source(Arc::clone(&source)), known, &at, &opts, levels) else { panic!("expected a deferred warp") };
+            canvas.draw(*warp);
+            canvas
+        };
+        for backdrop in 0..=2 {
+            let full = draw(backdrop).finish();
+            for r in [PxRect { x0: 95, y0: 51, x1: 113, y1: 63 }, PxRect { x0: 5, y0: 3, x1: 12, y1: 8 }] {
+                let part = full.crop(i64::from(r.x0), i64::from(r.y0), r.x1 - r.x0, r.y1 - r.y0);
+                for to in [Pack::Straight, Pack::Premultiplied, Pack::Alpha, Pack::Over([0.8, 0.1, 0.3])] {
+                    let canvas = draw(backdrop);
+                    let expected = part.packed(to);
+                    if levels.is_some() {
+                        assert_eq!(canvas.byte_part(r, Some(to)).unwrap().into_flattened(), expected);
+                    }
+                    assert_eq!(canvas.pack_part(r, to), expected);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    use effectcraft_color::BlendMode;
+    use effectcraft_geom::{Mat3, vec2};
+    use effectcraft_raster::warp::{Known, Planned, WarpOpts};
+
+    const SIZE: (u32, u32) = (159, 107);
+    const WINDOW: PxRect = PxRect { x0: 37, y0: 19, x1: 100, y1: 68 };
+
+    fn draw(canvas: &mut Canvas, clip: Option<PxRect>, levels: Option<f32>, dissolve: bool) {
+        // Each source independently exceeds the waiting budget. Use a gradient
+        // so a local-coordinate sampling error cannot pass on uniform colour.
+        let mut img = Image::new(SIZE.0, SIZE.1);
+        for (i, pixel) in img.data.iter_mut().enumerate() {
+            *pixel = [(i % 101) as f32 / 200.0, (i % 71) as f32 / 128.0, 0.2, 0.6];
+        }
+        let source = Source(Arc::new(Buf { img, offset: [0.0; 2], scale: 1.0 }));
+        let known = Known { bytes: || None, clear: || None };
+        let mode = if dissolve { BlendMode::DancingDissolve } else { BlendMode::Normal };
+        let opts = WarpOpts { mode, seed: 83, opacity: 0.72, clip: clip.map(PxRect::to_rect), ..Default::default() };
+        let m = Mat3::translate(vec2(7.25, -6.75)) * Mat3::rotate_deg(11.0) * Mat3::scale(vec2(0.83, 1.32));
+        let Planned::Later(warp) = Warp::plan(SIZE, source, known, &m, &opts, levels) else { panic!("expected affine draw") };
+        canvas.draw(*warp);
+    }
+
+    #[test]
+    fn early_draws_reuse_only_the_odd_window_and_keep_global_sampling() {
+        for levels in [Some(255.0), Some(32768.0), None] {
+            let render = |small| {
+                let mut canvas = if small { Canvas::clipped(SIZE.0, SIZE.1, WINDOW) } else { Canvas::new(SIZE.0, SIZE.1) };
+                let clip = small.then_some(WINDOW);
+                draw(&mut canvas, clip, Some(255.0), false);
+                if small {
+                    assert_eq!(canvas.px.as_ref().unwrap().len(), 63 * 49);
+                }
+                draw(&mut canvas, clip, levels, true);
+                if small {
+                    let count = canvas.img.as_ref().map_or_else(|| canvas.px.as_ref().unwrap().len(), |img| img.data.len());
+                    assert_eq!(count, 63 * 49);
+                }
+                canvas
+            };
+            let reference = render(false).finish().crop(37, 19, 63, 49);
+            let actual = render(true).finish_part(WINDOW);
+            assert!(actual == reference);
+            for to in [Pack::Straight, Pack::Over([0.1, 0.3, 0.4]), Pack::Alpha] {
+                assert_eq!(render(true).pack_part(WINDOW, to), reference.packed(to));
+            }
+        }
+    }
+
+    #[test]
+    fn full_access_recovers_the_transparent_exterior_before_unclipped_writes() {
+        for levels in [Some(255.0), None] {
+            let mut small = Canvas::clipped(SIZE.0, SIZE.1, WINDOW);
+            let mut full = Canvas::new(SIZE.0, SIZE.1);
+            for canvas in [&mut small, &mut full] {
+                draw(canvas, Some(WINDOW), levels, false);
+            }
+            assert!(small.byte_rows(Pack::Straight).is_none());
+            if levels.is_some() {
+                assert_eq!(small.bytes().unwrap(), full.bytes().unwrap());
+            }
+            for canvas in [&mut small, &mut full] {
+                draw(canvas, None, levels, true);
+            }
+            assert!(small.finish() == full.finish());
         }
     }
 }

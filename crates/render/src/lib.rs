@@ -52,7 +52,8 @@ mod pipeline;
 mod pointwise;
 
 pub use accel::{
-    Accelerator, Backend, Conversion420, FrameMemory, FxStep, FxTarget, MasterFormat, MasterPlanes, MovieBytes, MoviePack, Pending420, SurfaceLease, SurfaceResize,
+    Accelerator, Backend, Conversion420, FrameMemory, FxStep, FxTarget, MasterCrop, MasterFormat, MasterPlanes, MovieBytes, MoviePack, Pending420, SurfaceLease,
+    SurfaceResize,
 };
 pub use footage::{
     CancellableFootage, FloatCurve, FootageSource, LocalizeConfig, LocalizeReport, NoFootage, RenderRead, continuously_rasterised, is_vector_footage,
