@@ -15,10 +15,10 @@ pub static REUSE_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 
 /// Non-evictable while the encoder borrows the bytes. Reserve the peak, including
 /// any staged replacement, so other caches can give way as they grow.
-struct Reservation(usize);
+pub(crate) struct Reservation(usize);
 
 impl Reservation {
-    fn admit(bytes: usize, budget: Option<usize>) -> Option<Arc<dyn MemoryHolder>> {
+    pub(crate) fn admit(bytes: usize, budget: Option<usize>) -> Option<Arc<dyn MemoryHolder>> {
         if budget.is_some_and(|limit| bytes > limit) {
             return None;
         }
