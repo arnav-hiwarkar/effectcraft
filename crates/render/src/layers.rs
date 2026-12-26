@@ -678,7 +678,7 @@ impl<'a> Renderer<'a> {
         }
         // Like the whole shutter below, average all samples before applying opacity,
         // blend mode and the caller's eventual quantisation.
-        let sum = WarpOpts { sampling: pl.sampling, ..Default::default() };
+        let sum = WarpOpts { sampling: pl.sampling, clip: opts.clip, ..Default::default() };
         if !mode.is_stencil()
             && let Some((acc, x, y)) = source.isolated((target.width, target.height), &pl.matrices, &sum)
         {
@@ -996,15 +996,15 @@ impl<'a> Renderer<'a> {
         opacity: f32,
         window: Option<color::PxRect>,
     ) -> Option<(Image, u32, u32)> {
-        if pl.matrices.len() != 1 {
-            return WarpSource::new(&buf.img).isolated_shutter_window(
-                size, &pl.matrices, pl.sampling, opacity, window.map(|r| r.to_rect()),
-            );
-        }
         let clip = match (window, self.clip) {
             (Some(a), Some(b)) => Some(a.intersect(b)),
             (a, b) => a.or(b),
         };
+        if pl.matrices.len() != 1 {
+            return WarpSource::new(&buf.img).isolated_shutter_window(
+                size, &pl.matrices, pl.sampling, opacity, clip.map(|r| r.to_rect()),
+            );
+        }
         let opts = WarpOpts { sampling: pl.sampling, opacity, clip: clip.map(|c| c.to_rect()), ..Default::default() };
         WarpSource::new(&buf.img).isolated(size, &pl.matrices, &opts)
     }

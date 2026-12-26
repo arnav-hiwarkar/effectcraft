@@ -776,3 +776,37 @@ fn a_rotating_matte_clipped_to_an_odd_card_matches_a_full_canvas() {
         }
     }
 }
+
+/// An odd damage tile cuts through the trajectory. Some samples miss the
+/// tile completely. Both direct and isolated draws must preserve their weight.
+#[test]
+fn clipped_shutters_keep_the_full_sampling_grid_and_leave_the_rest_untouched() {
+    let (p, cid) = held::scene(|_, comp, layer| {
+        comp.enable_motion_blur = true;
+        layer.switches.motion_blur = true;
+        layer.blend_mode = BlendMode::Screen;
+        held::position(layer, &[(Tick::ZERO, 10.25), (FrameRate::FPS_30.tick_of(2), 190.75)]);
+    });
+    let full = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let tile = crate::color::PxRect { x0: 113, y0: 37, x1: 129, y1: 58 };
+    let clipped = Renderer { clip: Some(tile), ..full };
+    let ctx = full.ctx(cid, p.comp(cid).unwrap(), FrameRate::FPS_30.tick_of(1));
+    let mut layer = ctx.comp.layers[0].clone();
+    let buf = full.layer_source(&ctx, &layer).unwrap();
+    assert!(full.placement(&ctx, &layer, &buf).matrices.len() > 1);
+    let background = crate::Image::filled(200, 100, [0.1, 0.2, 0.3, 0.55]);
+    for preserve in [false, true] {
+        layer.preserve_transparency = preserve;
+        let mut expected = background.clone();
+        let mut actual = background.clone();
+        full.draw_layer(&ctx, &layer, &mut expected, false);
+        clipped.draw_layer(&ctx, &layer, &mut actual, false);
+        assert_ne!(actual, background);
+        for (i, pixel) in actual.data.iter().enumerate() {
+            let (x, y) = (i as u32 % actual.width, i as u32 / actual.width);
+            let inside = (tile.x0..tile.x1).contains(&x) && (tile.y0..tile.y1).contains(&y);
+            let want = if inside { expected.data[i] } else { background.data[i] };
+            assert_eq!(pixel.map(f32::to_bits), want.map(f32::to_bits), "{x},{y} preserve={preserve}");
+        }
+    }
+}
