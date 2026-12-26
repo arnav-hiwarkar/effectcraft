@@ -355,7 +355,7 @@ impl<'a> Resolver<'a> {
             reads: self.ctx.reads,
         })
     }
-    fn prop(&self, c: u64, l: u64, path: &str) -> Option<(&'a Layer, &'a Property)> {
+    pub(crate) fn prop(&self, c: u64, l: u64, path: &str) -> Option<(&'a Layer, &'a Property)> {
         let layer = self.layer(c, l)?;
         if c == self.own.comp && l == self.own.layer.id.0 && path == self.own.path {
             return Some((layer, self.own.prop));
@@ -551,12 +551,12 @@ impl<'a> Resolver<'a> {
                     }
                     LayerSource::Shape => {
                         let contents = l.props.sub("contents")?;
-                        let buf = effectcraft_render::shapes::render(&ctx, l, contents, 1.0);
-                        if buf.img.width <= 4 {
+                        let (w, h, offset) = effectcraft_render::shapes::render_size(&ctx, l, contents, 1.0);
+                        if w <= 4 {
                             [0.0; 4]
                         } else {
-                            // `render` pads its buffer by 2 px on each side.
-                            [2.0 - buf.offset[1], 2.0 - buf.offset[0], buf.img.width as f64 - 4.0, buf.img.height as f64 - 4.0]
+                            // `render_size` is a buffer padded by 2 px on each side.
+                            [2.0 - offset[1], 2.0 - offset[0], w as f64 - 4.0, h as f64 - 4.0]
                         }
                     }
                     _ => {
