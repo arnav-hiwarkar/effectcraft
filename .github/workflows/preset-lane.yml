@@ -24,4 +24,4 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      - run: cargo test -p effectcraft-export --lib frontier::
+      - run: cargo test -p effectcraft-export --lib "frontier::"
