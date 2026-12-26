@@ -256,6 +256,20 @@ impl Image {
     }
     /// Bilinear with edge pixels repeated outside the image.
     #[inline]
+    /// The alpha of [`Image::sample_bilinear`], without sampling the colour.
+    pub fn sample_bilinear_alpha(&self, x: f64, y: f64) -> f32 {
+        if !x.is_finite() || !y.is_finite() {
+            return 0.0;
+        }
+        let (fx, fy) = (x - 0.5, y - 0.5);
+        let (x0, y0) = (fx.floor(), fy.floor());
+        let (tx, ty) = ((fx - x0) as f32, (fy - y0) as f32);
+        let (x0, y0) = (x0 as i64, y0 as i64);
+        let a = |dx: i64, dy: i64| self.get(x0.saturating_add(dx), y0.saturating_add(dy))[3];
+        let top = a(0, 0) + (a(1, 0) - a(0, 0)) * tx;
+        let bot = a(0, 1) + (a(1, 1) - a(0, 1)) * tx;
+        top + (bot - top) * ty
+    }
     pub fn sample_bilinear_clamped(&self, x: f64, y: f64) -> Px {
         let fx = x - 0.5;
         let fy = y - 0.5;

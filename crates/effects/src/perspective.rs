@@ -8,7 +8,7 @@
 use effectcraft_color::space::mul;
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
-use effectcraft_raster::{Image, Px, gaussian_blur};
+use effectcraft_raster::{Image, Mask, Px, gaussian_blur, gaussian_blur_mask};
 use rayon::prelude::*;
 
 use crate::util::{Plane, gauss_plane, layer_rect, norm3, premul, smoothstep, unpremul};
@@ -126,6 +126,36 @@ fn radial_shadow(ctx: &EffectCtx, mut b: Buf) -> Buf {
         b.pad((grow + soft * 1.5).ceil() as u32 + 1);
     }
     let l = b.to_px(lp0);
+    // No colour influence (the default): the shadow is one solid colour, so its alpha is the
+    // whole picture and one plane blurs instead of four (see Drop Shadow).
+    if influence == 0.0 && color.iter().all(|c| c.is_finite()) {
+        let (w, h) = (b.img.width, b.img.height);
+        let mut mask = Mask::new(w, h, 0.0);
+        let finite = mask.data.par_chunks_mut(w.max(1) as usize).enumerate().map(|(y, row)| {
+            let mut finite = true;
+            for (x, o) in row.iter_mut().enumerate() {
+                let (qx, qy) = (x as f64 + 0.5, y as f64 + 0.5);
+                let sa = b.img.sample_bilinear_alpha(l.0 + (qx - l.0) / k, l.1 + (qy - l.1) / k);
+                let mut a = if glass { (sa * (1.0 - sa) * 4.0).clamp(0.0, 1.0) } else { sa };
+                a *= opacity * color[3];
+                *o = a;
+                finite &= a.is_finite();
+            }
+            finite
+        });
+        if finite.reduce(|| true, |a, b| a & b) {
+            let mask = if soft > 0.0 { gaussian_blur_mask(&mask, soft * 0.5, soft * 0.5) } else { mask };
+            b.img.data.par_iter_mut().zip(&mask.data).with_min_len(4096).for_each(|(o, &s)| {
+                *o = if only {
+                    [color[0] * s, color[1] * s, color[2] * s, s]
+                } else {
+                    let kk = 1.0 - o[3];
+                    [o[0] + color[0] * s * kk, o[1] + color[1] * s * kk, o[2] + color[2] * s * kk, o[3] + s * kk]
+                };
+            });
+            return b;
+        }
+    }
     let src = b.img.clone();
     let mut sh = Image::new(src.width, src.height);
     sh.rows_mut().for_each(|(y, row)| {
