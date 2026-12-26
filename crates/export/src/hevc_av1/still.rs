@@ -12,8 +12,9 @@ use effectcraft_render::memory::MemoryHolder;
 use super::{ExportError, Packet, Pixels, Region, Result, enc_err, encode_hevc};
 use crate::reuse::Reservation;
 
+/// This identity lookup is independent of the widened input comparison.
 /// A weak owner prevents address recycling without holding the sample storage.
-/// Fresh allocations need a separate comparison against the widened input.
+/// Repacking identical pixels in a different allocation just misses.
 pub(super) enum Source {
     Packed(Weak<Frame420>),
     Deep(Weak<Planes<u16>>),
@@ -98,9 +99,12 @@ impl Still {
     /// Called immediately before preparing this Main input. Either every
     /// sample matches or prepare replaces the scratch with the new picture.
     /// A lane gap, cached group or early identity replay breaks the chain.
-    pub(super) fn repacked(&mut self, frame: &Frame420, words: &Planes<u16>, index: u64, keyint: u32) -> bool {
+    pub(super) fn repacked(&mut self, frame: &Frame420, words: &Planes<u16>, source: Option<&Source>, index: u64, keyint: u32) -> bool {
         let last = self.widened.replace(index);
-        self.shown != 0 && self.shown < keyint && last.and_then(|i| i.checked_add(1)) == Some(index) && super::hold::same(frame, words)
+        self.shown != 0
+            && self.shown < keyint
+            && last.and_then(|i| i.checked_add(1)) == Some(index)
+            && (self.repeated(source) || super::hold::same(frame, words))
     }
 
     /// With no group cache to populate we can return before widening. Only
@@ -283,62 +287,6 @@ mod tests {
     }
 
     #[test]
-    fn exact_reference_needs_only_packet_space_but_a_one_bit_mismatch_needs_a_snapshot() {
-        for profile in [CodecProfile::Main, CodecProfile::Main10] {
-            let mut trial = movie(profile, 12, 10);
-            let mut plain = movie(profile, 12, 10);
-            // Less than the 16x16 reference, enough for a flat P packet.
-            let budget = Some(512);
-            trial.still = Some(Still::new(&trial.enc, budget).unwrap());
-            let flat = input(profile, 0);
-            for i in 0..10 {
-                compare(&mut trial, &mut plain, &flat, i);
-            }
-            let state = trial.still.as_ref().unwrap();
-            assert!(state.coded < state.shown);
-            let [y, u, v] = trial.enc.last_reconstruction().unwrap().clone();
-            let mut different = Planes { y, u, v };
-            *different.v.last_mut().unwrap() ^= 1;
-            assert!(snapshot(&trial.enc, &different, budget).is_none());
-            let saved = snapshot(&trial.enc, &different, None).unwrap();
-            assert!(saved.matches(trial.enc.last_reconstruction().unwrap()));
-        }
-    }
-
-    #[test]
-    fn repacked_main_holds_match_continuous_encoding_through_pulses_and_lane_gaps() {
-        let mut trial = movie(CodecProfile::Main, 40, 47);
-        let mut plain = movie(CodecProfile::Main, 40, 47);
-        trial.still = Some(Still::new(&trial.enc, None).unwrap());
-        for i in 0..47 {
-            // No shared owner, even across the long flat run. A new allocation
-            // and identical luma must never hide a one-code chroma change.
-            let mut p = Planes { y: vec![128u8; 256], u: vec![128; 64], v: vec![128; 64] };
-            match i {
-                20 => p.y[255] ^= 1,
-                25 => p.u[63] ^= 1,
-                30 => p.v[63] ^= 1,
-                _ => {}
-            }
-            let index = if i < 16 { i } else { i + 40 };
-            let pixels = Pixels::Yuv420(Yuv420::default(), Frame420::Bits8(p));
-            let before = trial.still.as_ref().unwrap().coded;
-            let actual = trial.encode(&pixels, index).unwrap();
-            let expected = plain.encode(&pixels, index).unwrap();
-            let ([a], [b]) = (actual.as_slice(), expected.as_slice()) else { panic!("expected one sample") };
-            assert_eq!((&a.data, a.key, a.cto), (&b.data, b.key, b.cto), "display index {index}");
-            assert_eq!(trial.enc.last_reconstruction(), plain.enc.last_reconstruction());
-            let state = trial.still.as_ref().unwrap();
-            match i {
-                15 => assert!(state.coded < state.shown, "freshly packed identical samples did not bypass the codec"),
-                16 | 20 | 21 | 25 | 26 | 30 | 31 => assert!(state.coded > before, "gap or changed sample reused a slice"),
-                40 => assert!(a.key && state.coded < before, "missed the IDR after retiming"),
-                _ => {}
-            }
-        }
-    }
-
-    #[test]
     fn holds_retime_through_a_gap_chroma_change_and_original_idr() {
         for profile in [CodecProfile::Main, CodecProfile::Main10] {
             let mut trial = movie(profile, 40, 45);
@@ -423,5 +371,61 @@ mod tests {
         let state = trial.still.as_ref().unwrap();
         assert_eq!(state.coded, state.shown);
         assert!(state.stable.is_none());
+    }
+
+    #[test]
+    fn exact_reference_needs_only_packet_space_but_a_one_bit_mismatch_needs_a_snapshot() {
+        for profile in [CodecProfile::Main, CodecProfile::Main10] {
+            let mut trial = movie(profile, 12, 10);
+            let mut plain = movie(profile, 12, 10);
+            // Less than the 16x16 reference, enough for a flat P packet.
+            let budget = Some(512);
+            trial.still = Some(Still::new(&trial.enc, budget).unwrap());
+            let flat = input(profile, 0);
+            for i in 0..10 {
+                compare(&mut trial, &mut plain, &flat, i);
+            }
+            let state = trial.still.as_ref().unwrap();
+            assert!(state.coded < state.shown);
+            let [y, u, v] = trial.enc.last_reconstruction().unwrap().clone();
+            let mut different = Planes { y, u, v };
+            *different.v.last_mut().unwrap() ^= 1;
+            assert!(snapshot(&trial.enc, &different, budget).is_none());
+            let saved = snapshot(&trial.enc, &different, None).unwrap();
+            assert!(saved.matches(trial.enc.last_reconstruction().unwrap()));
+        }
+    }
+
+    #[test]
+    fn repacked_main_holds_match_continuous_encoding_through_pulses_and_lane_gaps() {
+        let mut trial = movie(CodecProfile::Main, 40, 47);
+        let mut plain = movie(CodecProfile::Main, 40, 47);
+        trial.still = Some(Still::new(&trial.enc, None).unwrap());
+        for i in 0..47 {
+            // No shared owner, even across the long flat run. A new allocation
+            // and identical luma must never hide a one-code chroma change.
+            let mut p = Planes { y: vec![128u8; 256], u: vec![128; 64], v: vec![128; 64] };
+            match i {
+                20 => p.y[255] ^= 1,
+                25 => p.u[63] ^= 1,
+                30 => p.v[63] ^= 1,
+                _ => {}
+            }
+            let index = if i < 16 { i } else { i + 40 };
+            let pixels = Pixels::Yuv420(Yuv420::default(), Frame420::Bits8(p));
+            let before = trial.still.as_ref().unwrap().coded;
+            let actual = trial.encode(&pixels, index).unwrap();
+            let expected = plain.encode(&pixels, index).unwrap();
+            let ([a], [b]) = (actual.as_slice(), expected.as_slice()) else { panic!("expected one sample") };
+            assert_eq!((&a.data, a.key, a.cto), (&b.data, b.key, b.cto), "display index {index}");
+            assert_eq!(trial.enc.last_reconstruction(), plain.enc.last_reconstruction());
+            let state = trial.still.as_ref().unwrap();
+            match i {
+                15 => assert!(state.coded < state.shown, "freshly packed identical samples did not bypass the codec"),
+                16 | 20 | 21 | 25 | 26 | 30 | 31 => assert!(state.coded > before, "gap or changed sample reused a slice"),
+                40 => assert!(a.key && state.coded < before, "missed the IDR after retiming"),
+                _ => {}
+            }
+        }
     }
 }
