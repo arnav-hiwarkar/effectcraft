@@ -57,18 +57,19 @@ fn pin(text: &str) -> Result<[u8; 32], String> {
 }
 
 impl Software {
-    /// CLI encoders take an optional pin. The shared SVT presets require one.
+    /// The experimental grain recipe and shared SVT presets require a pin.
     pub fn parse(api: &str, program: &str) -> Option<Result<Self, String>> {
         let (name, digest) = api.split_once('@').map_or((api, None), |(name, digest)| (name, Some(digest)));
         let name = name.to_ascii_lowercase();
         let shared = svt::Preset::parse(&name);
-        if shared.is_some() && digest.is_none() {
+        if (shared.is_some() || name == "svt-av1-grain8") && digest.is_none() {
             return Some(Err("the experimental SVT helper requires @sha256:HEX".into()));
         }
         let provider = match name.as_str() {
             // Share the existing SVT input validation. Only the CLI uses its argv.
             _ if shared.is_some() => Provider::SvtAv1P10,
             "svt-av1" => Provider::SvtAv1P10,
+            "svt-av1-grain8" => Provider::SvtAv1P10Grain8,
             "aom-av1" => Provider::AomAv1Realtime8,
             "kvazaar" => Provider::KvazaarHevcFast,
             "kvazaar-wpp" => Provider::KvazaarHevcWpp,
@@ -89,6 +90,7 @@ impl Software {
         }
         match self.provider {
             Provider::SvtAv1P10 => "SVT-AV1",
+            Provider::SvtAv1P10Grain8 => "SVT-AV1 P10 (experimental denoise + film grain 8 requested, changes pixels)",
             Provider::AomAv1Realtime8 => "libaom",
             Provider::KvazaarHevcFast => "Kvazaar",
             Provider::KvazaarHevcWpp => "Kvazaar (wavefront)",
@@ -324,7 +326,8 @@ impl Samples {
             let [vps, sps, pps] = &self.sets;
             return r.hevc_configuration(vps, sps, pps);
         }
-        r.av1_configuration(first.strip_prefix(&[0x12, 0]).unwrap_or(first))
+        let key = first.strip_prefix(&[0x12, 0]).unwrap_or(first);
+        if self.provider == Provider::SvtAv1P10Grain8 { r.av1_grain_configuration(key) } else { r.av1_configuration(key) }
     }
 }
 
@@ -516,6 +519,9 @@ impl HardwareJob for Job<'_> {
     fn on_hardware(&self) -> bool {
         false
     }
+    fn av1_film_grain(&self) -> bool {
+        self.samples.provider == Provider::SvtAv1P10Grain8
+    }
     fn codec_config(&self) -> &[u8] {
         &self.config
     }
@@ -588,6 +594,31 @@ mod tests {
             transfer: 1,
             matrix: 1,
         }
+    }
+
+    #[test]
+    fn film_grain_requires_explicit_pinned_av1_and_rejects_a_plain_trial() {
+        let parse = |name| Software::parse(name, "/opt/SvtAv1EncApp").unwrap();
+        assert!(parse("svt-av1-grain8").is_err());
+        let grain = parse(&format!("svt-av1-grain8@sha256:{}", "ab".repeat(32))).unwrap();
+        let av1 = request(HardwareCodec::Av1);
+        for bad in [
+            HardwareRequest { bit_depth: 10, ..av1 },
+            HardwareRequest { height: 81, ..av1 },
+            HardwareRequest { quality: Some(80), ..av1 },
+            HardwareRequest { transfer: 16, ..av1 },
+            HardwareRequest { codec: HardwareCodec::Hevc, ..av1 },
+        ] {
+            assert!(grain.request(&bad).is_err());
+        }
+        let mut cfg = craft_video::av1::EncoderConfig::new(av1.width, av1.height, 30, 1);
+        (cfg.color_primaries, cfg.transfer_characteristics, cfg.matrix_coefficients) = (1, 1, 1);
+        let mut enc = craft_video::av1::Encoder::new(cfg).unwrap();
+        let frame = craft_video::av1::Frame { y: &[96; 128 * 80], u: &[128; 64 * 40], v: &[128; 64 * 40], y_stride: 128, uv_stride: 64 };
+        let key = enc.encode(&frame).unwrap().data;
+        let plain = parse("svt-av1").unwrap();
+        assert!(Samples::new(plain.request(&av1).unwrap().provider).configuration(&key, &av1).is_ok());
+        assert!(Samples::new(grain.request(&av1).unwrap().provider).configuration(&key, &av1).is_err());
     }
 
     #[test]

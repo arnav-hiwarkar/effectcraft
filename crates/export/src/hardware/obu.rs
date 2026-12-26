@@ -81,7 +81,7 @@ fn sequence_unit(sample: &[u8]) -> Result<Option<&[u8]>, String> {
 
 /// The `av1C` record for the movie that starts with `sample`, if its sequence header is what `r`
 /// asks for.
-pub(super) fn configuration(sample: &[u8], r: &HardwareRequest) -> Result<Av1Config, String> {
+pub(super) fn configuration(sample: &[u8], r: &HardwareRequest, grain: bool) -> Result<Av1Config, String> {
     let unit = sequence_unit(sample)?.ok_or("it has no sequence header")?;
     let (_, payload) = next(&mut &unit[..])?;
     let s = SequenceHeader::parse(payload).map_err(|e| e.to_string())?;
@@ -101,8 +101,11 @@ pub(super) fn configuration(sample: &[u8], r: &HardwareRequest) -> Result<Av1Con
     if c.color_range || codes.into_iter().any(|(got, wanted)| got != 2 && got != wanted) {
         return Err("the stream contradicts the requested colour or range".into());
     }
-    if s.film_grain_params_present {
-        return Err("it adds film grain".into());
+    if grain && (r.codec != super::HardwareCodec::Av1 || r.bit_depth != 8 || r.quality.is_some() || (r.primaries, r.transfer, r.matrix) != (1, 1, 1)) {
+        return Err("film grain requires 8-bit Rec. 709 AV1 at a requested bitrate".into());
+    }
+    if s.film_grain_params_present != grain {
+        return Err(if grain { "missing requested AV1 film grain signaling" } else { "it adds film grain" }.into());
     }
     let level = s.seq_level_idx[0];
     Ok(Av1Config {
@@ -175,7 +178,7 @@ mod tests {
             let mut enc = encoder(w, h, |_| ());
             let [key, inter] = two_samples(&mut enc);
             assert_eq!((picture(&key), picture(&inter)), (Ok(true), Ok(false)));
-            let config = configuration(&key, &request(w, h)).expect("configuration");
+            let config = configuration(&key, &request(w, h), false).expect("configuration");
             assert_eq!(config.to_bytes(), enc.av1c(), "{w}x{h}");
             assert!(validate(&config.config_obus, &key).is_ok() && validate(&config.config_obus, &inter).is_ok());
         }
@@ -184,19 +187,42 @@ mod tests {
     #[test]
     fn a_stream_that_is_not_what_was_asked_for_is_refused() {
         let [key, inter] = two_samples(&mut encoder(64, 64, |_| ()));
-        assert!(configuration(&key, &request(64, 80)).is_err());
-        assert!(configuration(&inter, &request(64, 64)).is_err());
-        assert!(configuration(&key, &HardwareRequest { bit_depth: 10, ..request(64, 64) }).is_err());
+        assert!(configuration(&key, &request(64, 80), false).is_err());
+        assert!(configuration(&inter, &request(64, 64), false).is_err());
+        assert!(configuration(&key, &HardwareRequest { bit_depth: 10, ..request(64, 64) }, false).is_err());
         let [other, _] = two_samples(&mut encoder(64, 64, |cfg| cfg.matrix_coefficients = 9));
-        assert!(configuration(&other, &request(64, 64)).is_err());
-        let sequence = configuration(&key, &request(64, 64)).expect("configuration").config_obus;
+        assert!(configuration(&other, &request(64, 64), false).is_err());
+        let sequence = configuration(&key, &request(64, 64), false).expect("configuration").config_obus;
         assert!(validate(&sequence, &other).is_err());
+    }
+
+    #[test]
+    fn film_grain_must_match_the_recipe_at_trial_open_and_later_keys() {
+        let r = request(64, 64);
+        let [key, _] = two_samples(&mut encoder(64, 64, |_| ()));
+        let plain = r.av1_configuration(&key).unwrap();
+        assert!(r.av1_grain_configuration(&key).is_err());
+        assert!(r.configuration(&plain, 0, true).is_err());
+
+        // Only change the sequence header under test. The last syntax bit
+        // immediately precedes the trailing one and byte alignment zeros.
+        let mut unit = sequence_unit(&key).unwrap().unwrap().to_vec();
+        let last = unit.len() - 1;
+        let shift = unit[last].trailing_zeros() + 1;
+        unit[last - (shift / 8) as usize] |= 1 << (shift % 8);
+        assert!(r.av1_configuration(&unit).is_err());
+        let grain = r.av1_grain_configuration(&unit).unwrap();
+        assert!(r.validate_configuration(&grain, 0).is_err());
+        assert!(r.configuration(&grain, 1, true).is_err());
+        assert!(r.configuration(&grain, 0, true).is_ok());
+        assert!(validate(&unit, &key).is_err());
+        assert!(HardwareRequest { quality: Some(80), ..r }.av1_grain_configuration(&unit).is_err());
     }
 
     #[test]
     fn a_sample_is_one_shown_picture() {
         let [key, inter] = two_samples(&mut encoder(64, 64, |_| ()));
-        let sequence = configuration(&key, &request(64, 64)).expect("configuration").config_obus;
+        let sequence = configuration(&key, &request(64, 64), false).expect("configuration").config_obus;
         let bad: [Vec<u8>; 7] = [
             vec![],
             sequence.clone(),
