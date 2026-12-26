@@ -120,16 +120,16 @@ impl Software {
             // The adapter hashes the file it runs once more and compares.
             None => std::fs::File::open(&self.program).and_then(|mut f| digest(&mut f)).map_err(|_| declined("its program cannot be read".into()))?,
         };
-        let (config, samples) = self.trial(request, sha256, r, by, stop)?;
+        let Trial { config, frames, samples } = self.trial(request, sha256, r, by, stop)?;
         let stream = Stream::start(request, self.program.clone(), sha256).map_err(|e| declined(format!("could not start: {e}")))?;
         let verified = if self.pin.is_some() { "pinned" } else { "not pinned" };
         let description = format!(
-            "{} (installed software encoder, sha256 {} {verified}), {} kbps requested, trial of {samples} frames passed{earlier}",
+            "{} (installed software encoder, sha256 {} {verified}), {} kbps requested, trial of {frames} frames passed{earlier}",
             self.name(),
             &hex(&sha256)[..16],
             request.target_kbps,
         );
-        Ok(Box::new(Job { stream, config, stop, description, den: i64::from(request.fps_den), samples: Samples::new(request.provider), rejected: false }))
+        Ok(Box::new(Job { stream, config, stop, description, den: i64::from(request.fps_den), samples, rejected: false }))
     }
 
     fn trial(
@@ -139,7 +139,7 @@ impl Software {
         r: &HardwareRequest,
         by: Instant,
         stop: Option<&AtomicBool>,
-    ) -> Result<(Vec<u8>, usize), HardwareRefusal> {
+    ) -> Result<Trial, HardwareRefusal> {
         let declined = |why: String| HardwareRefusal::Declined(why);
         let failed = |e: Failure| match e {
             Failure::Stopped => HardwareRefusal::Stopped,
@@ -162,19 +162,33 @@ impl Software {
             packets.extend(stream.ready().map_err(failed)?);
         }
         packets.extend(stream.finish(limits).map_err(failed)?);
+        Trial::from_packets(request, &packets, r).map_err(declined)
+    }
+}
+
+/// The live session must keep the trial's parameter sets. Kvazaar's sets are
+/// stripped before muxing, so the export cannot compare them with hvcC later.
+struct Trial {
+    config: Vec<u8>,
+    frames: usize,
+    samples: Samples,
+}
+
+impl Trial {
+    fn from_packets(request: Request, packets: &[Packet], r: &HardwareRequest) -> Result<Self, String> {
         let mut samples = Samples::new(request.provider);
         let mut last_key = 0;
         for (i, packet) in packets.iter().enumerate() {
-            let (_, key) = samples.convert(&packet.bytes).map_err(declined)?;
+            let (_, key) = samples.convert(&packet.bytes)?;
             if key {
                 last_key = i;
-            } else if i - last_key >= keyint as usize {
-                return Err(declined("this build does not keep the requested key frame distance".into()));
+            } else if i - last_key >= request.keyint as usize {
+                return Err("this build does not keep the requested key frame distance".into());
             }
         }
-        let first = packets.first().ok_or_else(|| declined("its trial gave no pictures".into()))?;
-        let config = samples.configuration(&first.bytes, r).map_err(|e| declined(format!("its trial is not the requested video: {e}")))?;
-        Ok((config, packets.len()))
+        let first = packets.first().ok_or("its trial gave no pictures")?;
+        let config = samples.configuration(&first.bytes, r).map_err(|e| format!("its trial is not the requested video: {e}"))?;
+        Ok(Self { config, frames: packets.len(), samples })
     }
 }
 
@@ -530,9 +544,15 @@ mod tests {
             (config.general_profile_idc, config.general_level_idc, config.general_constraint_indicator_flags)
         );
         // A set that changes in the middle of the movie would need a second sample description.
-        let mut changed = first;
+        let mut changed = first.clone();
         let last = changed.iter().position(|&b| b == 0x44).expect("a PPS") + 2;
         changed[last] ^= 0x10;
         assert!(samples.convert(&changed).is_err());
+
+        // The very first live IDR may already disagree with the separate trial process.
+        let encoder = Software::parse("kvazaar", "/opt/kvazaar").unwrap().unwrap();
+        let packet = Packet { index: 0, grid_pts: 0, picture: effectcraft_software::Picture::HevcIdr, bytes: first };
+        let mut trial = Trial::from_packets(encoder.request(&r).unwrap(), &[packet], &r).unwrap();
+        assert!(trial.samples.convert(&changed).is_err());
     }
 }
