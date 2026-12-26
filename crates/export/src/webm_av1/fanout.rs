@@ -372,12 +372,12 @@ fn file_targets<'a>(
     let options = &job.options;
     let mut targets: Vec<(&OutputModule, &str)> = Vec::new();
     if total > 0
-        && options.strict_footage
+        && (options.strict_footage || ladder::generated_queue(job))
         && options.log == RenderLog::ErrorsOnly
         && !job.settings.skip_existing
         && !options.staged_timeline
         && options.hardware.is_none()
-        // The WebM ladder restricts retained jobs to exact video matches.
+        // The WebM ladder gates independent rates on a fully live stream.
         && (options.kept.is_none() || matches!(job.output.format, OutputFormat::Av1 | OutputFormat::WebM) || job.output.format.is_audio_only())
         && job.sink.is_none()
         && fresh(job.path)

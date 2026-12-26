@@ -350,3 +350,35 @@ These are development paths. The combined revision has no build, speed, quality 
 The MP4 handoff starts after renderer selection on an eligible serial RGB 4:2:0 stream. The GPU produces mapped pictures in order. A one-picture channel bounds the handoff, the encode pool submits each picture with its optional priors, and the normal writer retains the track clock. Replay, shared cache provenance, deferred rendering, and parallel GOP work have separate paths. Queue fences protect abandoned maps. The CPU fallback remains available for a failed render. Once the encoder accepts input its stream cannot switch providers.
 
 For later proof, compare at least ten scene classes on the same runner, including motion, noise, dense effects, titles, transparent edges, deep colour, odd dimensions, repeated pictures, long GOPs and cold external media. Report every scene, geometric mean, worst case, decoded timing and quality, and combined peak memory including children. Test cancellation, contention and storage failure before recommending a default. No aggregate speedup follows by multiplying isolated stage estimates.
+
+## Bounded work on the export path
+
+These are development paths. The combined revision has no measured timing,
+memory, quality or compatibility result. Each row names the work that can
+disappear and the work a whole-export measurement must still include.
+
+| Regime and control | What can be omitted | What still runs or rules out reuse |
+|---|---|---|
+| [HEVC MP4 quality holds](docs/tessera/hevc-vfr.md), opt in with `EFFECTCRAFT_HEVC_VFR=1` | Classify generated titles at layer and Hold-key boundaries. Render and encode an independent picture for each new pose. One pose can span many seek intervals. | Check every output timestamp. Mix audio on the original clock, write samples at the seek boundaries and finish the file. Use constant rate for clients that count compressed samples as frames. |
+| [AV1 constant-quality groups](docs/tessera/av1-static-groups.md), opt in with `EFFECTCRAFT_AV1_GROUP_REPLAY=1` | Replay a key-aligned group when corresponding packed pictures match. A reversible change history can cover a moving loop. | Rendering, comparison and muxing remain. A late edit can require reconstructing the prefix. Stop on a reconstructed packet mismatch. Held-inter mode takes precedence. |
+| [Parallel picture sharing](docs/tessera/switch.md), compare with `EFFECTCRAFT_TESSERA_HOLDS=0` | Within one pass, draw equal strict RGB pictures once on a settled CPU or GPU. Keep read records for each destination. | Compute picture keys and submit each required frame. Exclude dithered planes, missing keys and per-frame logging. This grants no persistent cache hit. |
+| [CPU packing](docs/tessera/sink.md), compare with `EFFECTCRAFT_TESSERA_SINK=0` | Eligible native deep crops and high-quality resizes can finish in the Main10 writer. Opt in with `1` for broader row packing, including eligible VP9 and semiplanar inputs. | Keep the requested depth, colour matrix and odd-edge rules. A fresh row draw does not authorize reuse. Count memory spent on the original canvas, staging, scratch and retained pictures separately. |
+| Native GPU rendering, compare with `EFFECTCRAFT_GPU_DAMAGE=0` | Retain a generated backdrop and restrict selected shutter and matte work to covered tiles or rows. Nested schedules cannot replace root history. | Unsupported layers still render. Inverted mattes keep their exterior. Report device transfers and comparison costs, including copied baselines. A mapped read still consumes bandwidth. |
+| [WebM renditions](docs/tessera/av1-ladder.md) | Compatible live outputs can share drawing and scaling. Matching video can share packets. | Different bitrates require independent encoder histories. Count every requested output, soundtrack and final file. |
+
+For a ten-minute 30 fps fixed card, the HEVC event planner can replace 600
+classification batches with one. A stepped title needs an initial schema
+check and up to 64 representatives in a second batch. A denser track falls
+back to sampling. The 18,000 clock visits remain in either case. Check the
+finished encoder description for the proof actually used, IDR calls and
+video sample count. A request can finish without using variable durations.
+
+A candidate for a tenfold whole-export gain must eliminate at least 90% of
+the original wall time including any new overhead. Compare paired runs at
+the same settings and input, cold and warm separately. Include demo, title,
+cards, motion, footage, heavy effects, 4K, alpha, 10-bit and odd geometry.
+Report per-scene wall time, geometric mean, worst regression, peak RSS,
+independent decode, size and quality. Include late edits, a one-frame pulse,
+backward seeks, transparent edges, nested expressions and a refused memory
+reservation. Reject stale pixels, lost reads, changed timing or a silent
+depth downgrade even when the speed target is met.
