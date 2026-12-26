@@ -326,6 +326,25 @@ mod tests {
     }
 
     #[test]
+    fn matching_rounded_boxes_do_not_turn_fractional_motion_into_chroma_aligned_motion() {
+        let previous = [16.25, 8.25];
+        let current = [18.3125, 8.25];
+        let before = PxRect { x0: 16, y0: 8, x1: 49, y1: 33 };
+        let source = SolidPrior {
+            layer: effectcraft_project::LayerId(1),
+            region: Some(PxRect { x0: 18, x1: 51, ..before }),
+            transition: Transition::between(previous, current),
+            qp_delta: Some(-1),
+            confidence: Confidence::Analytic,
+        };
+        let mut out = Vec::new();
+        solid(&mut out, (96, 64), source, before);
+        assert!(out.iter().all(|&(_, mv, _)| mv == [0, 0]));
+        assert!(Transition::between(previous, [16.3125, 8.25]).is_none());
+        assert!(matches!(Transition::between(previous, [18.5, 8.25]), Some(Transition::Motion { .. })));
+    }
+
+    #[test]
     fn cuts_and_misaligned_chroma_cannot_authorize_foreground_search() {
         let size = (96, 64);
         let before = PxRect { x0: 16, y0: 8, x1: 48, y1: 32 };

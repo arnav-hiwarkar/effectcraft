@@ -63,11 +63,12 @@ impl Transition {
         if previous == current {
             return Some(Self::Still);
         }
-        let component = |delta: f64| (delta.abs() <= 64.0).then(|| (delta * 4.0).round() as i16);
+        // A rounded vector can look chroma-aligned even when the actual
+        // translation is fractional and both covering boxes happen to fit.
+        let component = |delta: f64| (delta.abs() <= 64.0 && (delta * 4.0).fract() == 0.0).then_some((delta * 4.0) as i16);
         let dx = component(previous[0] - current[0])?;
         let dy = component(previous[1] - current[1])?;
-        // Rounding sub-quarter motion to zero does not establish a hold.
-        (dx != 0 || dy != 0).then_some(Self::Motion { dx, dy })
+        Some(Self::Motion { dx, dy })
     }
 }
 
