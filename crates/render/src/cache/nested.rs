@@ -26,6 +26,12 @@ enum PictureUse {
     ReadCompact,
 }
 
+// Mask feather can be rasterised on a coarse grid whose step and phase
+// depend on the original canvas. Trim masked layers only after masks::apply.
+fn trim_before_masks(layer: &Layer) -> bool {
+    layer.masks().is_none_or(|m| m.children.is_empty())
+}
+
 /// A precomp layer whose picture lands on whole pixels as it is: no masks, effects, styles, matte,
 /// scaling or blur.
 pub(super) struct Plain<'a> {
@@ -188,7 +194,7 @@ impl Renderer<'_> {
             layers
                 .filter_map(|l| {
                     let key = self.nested_content_key(&ctx, l).or_else(|| {
-                        if self.compact_for(&ctx, l).is_some() {
+                        if trim_before_masks(l) && self.compact_for(&ctx, l).is_some() {
                             self.picture_key(&ctx, l, PictureUse::PlanCompact)
                         } else {
                             self.nested_source_key(&ctx, l)
@@ -233,7 +239,7 @@ impl Renderer<'_> {
 
     /// The key to keep [`Self::nested_buf`] under.
     pub(crate) fn nested_buf_key(&self, ctx: &EvalCtx, layer: &Layer) -> Option<u64> {
-        if self.compacts(ctx, layer) {
+        if self.compacts(ctx, layer) && trim_before_masks(layer) {
             // compact_for already established a temporal reader. No twin/hold probe needed.
             return self.picture_key(ctx, layer, PictureUse::ReadCompact);
         }
@@ -243,7 +249,7 @@ impl Renderer<'_> {
     /// [`Renderer::nested_source`], as [`Renderer::compact`] says.
     pub(crate) fn nested_buf(&self, ctx: &EvalCtx, layer: &Layer, item: ItemId) -> Option<Buf> {
         let mut buf = self.nested_source(ctx, layer, item)?;
-        if self.compacts(ctx, layer) {
+        if self.compacts(ctx, layer) && trim_before_masks(layer) {
             buf.trim();
         }
         Some(buf)

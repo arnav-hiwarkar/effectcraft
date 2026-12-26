@@ -249,3 +249,32 @@ fn the_smooth_feather_falloff_matches_after_effects() {
         println!("feather {f}: largest deviation from After Effects {:.2}/255", worst * 255.0);
     }
 }
+
+#[test]
+fn echo_trims_a_masked_precomp_after_sampling_the_original_feather_grid() {
+    use crate::{NoFootage, RenderOpts, Renderer};
+
+    let (mut p, cid, outer) = super::setup();
+    let mut inner = outer.clone();
+    let mut dot = solid(&mut p, &inner, [1.0; 3], 15, 11);
+    // The raw trim starts at x=128, out of phase with the feather's three-pixel grid.
+    dot.props.prop_mut("transform/position").unwrap().value = Value::Vec3([150.0, 30.0, 0.0]);
+    inner.layers.push(dot);
+    let item = p.add_item("Inner", Label::Red, None, ItemKind::Comp(inner.into()));
+    let mut pre = build::layer(&mut p, &outer, "Pre", LayerSource::Comp { item }, (200, 100), None);
+    add_mask(&mut p, &mut pre, ShapePath::rect([60.5, 50.0], 142.0, 100.0), [180.0, 0.0], false);
+    super::add_effect_200(&mut p, &mut pre, "ec.time.echo", &[]);
+    p.comp_mut(cid).unwrap().layers.push(pre);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+    let layer = &ctx.comp.layers[0];
+    let mut expected = r.masked_source(&ctx, layer).unwrap();
+    assert!(expected.img.data.iter().any(|px| px[3] > 0.0 && px[3] < 1.0));
+    let full = expected.img.data.len();
+    expected.trim();
+    let history = Renderer { compact: r.compact_for(&ctx, layer), ..r };
+    let actual = history.layer_input(&ctx, layer, 0).unwrap();
+    assert!(actual.img.data.len() < full);
+    assert_eq!(actual.offset, expected.offset);
+    assert!(actual.img == expected.img, "the crop shifted mask sampling");
+}
