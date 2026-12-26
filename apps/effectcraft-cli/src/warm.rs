@@ -252,3 +252,70 @@ fn decode(reply: &Value, id: usize) -> io::Result<(&Value, bool)> {
         _ => Err(invalid("missing or invalid export receipt")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{AtomicBool, IDLE, Inbox, Session, admit, decode, hello, job, send};
+    use serde_json::json;
+    use std::io::{self, Cursor};
+
+    #[test]
+    fn batch_cannot_dispatch_or_relax_a_render() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["one.ecproj".to_owned(), "--out".to_owned(), "one.mp4".to_owned()];
+            argv.extend(extra.iter().map(|s| s.to_string()));
+            job(&argv)
+        };
+        assert!(parse(&["--comp", "Main", "--video-helper", "vt=/adapter", "--video-helper", "qsv=/fallback"]).is_ok());
+        for extra in [
+            &["exec", "file.open"][..],
+            &["mcp"],
+            &["--queue"],
+            &["--allow-missing"],
+            &["--allow-missing-effects"],
+            &["--bridge", "9877"],
+            &["--automation-write-root", "/"],
+            &["--save-as", "other.ecproj"],
+            &["--out", "other.mp4"],
+            &["--fps", "NaN"],
+            &["--demo"],
+        ] {
+            assert!(parse(extra).is_err(), "{extra:?}");
+        }
+    }
+
+    #[test]
+    fn handshake_binds_the_full_batch_and_requests_cannot_supply_new_arguments() -> io::Result<()> {
+        let mut data = Vec::new();
+        send(&mut data, &hello(&["a.ecproj".into(), "--out=a.mp4".into()], 0)?)?;
+        send(&mut data, &json!(["render", 1, "--allow-missing"]))?;
+        let input = Inbox::open(Cursor::new(data))?;
+        assert!(input.require(&hello(&["a.ecproj".into(), "--out=b.mp4".into()], 0)?, IDLE).is_err());
+        assert!(input.require(&json!(["render", 1]), IDLE).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stale_or_partial_success_cannot_advance_the_batch() {
+        let receipt = json!([1, "retire", {"rendered": [{"output": "a.mp4"}]}]);
+        assert!(matches!(decode(&receipt, 1), Ok((_, true))));
+        assert!(decode(&receipt, 2).is_err());
+        assert!(decode(&json!([2, "done", {"rendered": []}]), 2).is_err());
+        assert!(decode(&json!([2, "error", "flush failed"]), 2).is_err());
+    }
+
+    #[test]
+    fn admission_rejects_old_queue_items_disconnection_and_oversize_jobs() -> Result<(), String> {
+        let mut s = Session::default();
+        s.execute("comp.new", json!({"name":"Main","frameRate":30,"duration":600})).map_err(|e| e.to_string())?;
+        s.execute("renderQueue.add", json!({"output":"long.gif"})).map_err(|e| e.to_string())?;
+        let connected = AtomicBool::new(false);
+        assert!(admit(&s, &connected).is_err());
+        s.execute("renderQueue.add", json!({"output":"short.gif","start":0,"end":1})).map_err(|e| e.to_string())?;
+        assert!(admit(&s, &connected).is_err());
+        s.execute("renderQueue.setRender", json!({"index":1,"render":false})).map_err(|e| e.to_string())?;
+        assert!(admit(&s, &connected).is_ok());
+        assert!(admit(&s, &AtomicBool::new(true)).is_err());
+        Ok(())
+    }
+}

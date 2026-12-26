@@ -91,3 +91,26 @@ impl Inbox {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_BYTES, read, send};
+    use serde_json::json;
+    use std::io;
+
+    #[test]
+    fn truncation_is_not_clean_eof_and_oversize_never_writes_a_header() -> io::Result<()> {
+        let mut frame = Vec::new();
+        send(&mut frame, &json!(["render", 1]))?;
+        assert!(read(&mut &frame[..0])?.is_none());
+        for end in 1..frame.len() {
+            assert!(read(&mut &frame[..end]).is_err());
+        }
+        let length = u32::MAX.to_be_bytes();
+        assert!(matches!(read(&mut &length[..]), Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        frame.clear();
+        assert!(send(&mut frame, &json!("x".repeat(MAX_BYTES))).is_err());
+        assert!(frame.is_empty());
+        Ok(())
+    }
+}
