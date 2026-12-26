@@ -155,7 +155,10 @@ Without this capability the host sends each picture in full.
   the aligned input, output and flush regions per job. If the reported delay makes the flush
   exceed that budget, the host cancels and closes the job before sending any pictures.
 - **Replies are in frame order,** `error` replies included.
-- **Control lines** are at most 1 MiB. Pictures and packets never go through the pipe.
+- **Control lines** are at most 1 MiB including any stdout prefix and the final newline.
+  The host rejects an overlong stdout line before reading its suffix as a new record.
+  The reply after the marker must be UTF-8. A driver can print other bytes before the
+  marker. EOF cannot complete an unterminated reply. Pictures and packets never go through the pipe.
 
 ### A normal job
 

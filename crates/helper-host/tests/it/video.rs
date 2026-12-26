@@ -14,7 +14,7 @@ use effectcraft_helper_host::blocklist;
 use effectcraft_helper_host::protocol::HELPER_ARG;
 use effectcraft_helper_host::video::client::{EncodeParams, EncodedPacket, Options, Picture, VideoError, VideoHelper};
 use effectcraft_helper_host::video::wire::{
-    Codec, Colour, ColourRange, Device, EncodeCaps, ErrorCode, MAGIC, PacketRef, Plane, Region, Slot, SurfaceLayout, VideoHello, VideoReply, VideoRequest,
+    Codec, Colour, ColourRange, Device, EncodeCaps, ErrorCode, MAGIC, MAX_LINE, PacketRef, Plane, Region, Slot, SurfaceLayout, VideoHello, VideoReply, VideoRequest,
 };
 
 use super::check;
@@ -264,6 +264,25 @@ impl Fake {
                 let mut out = std::io::stdout().lock();
                 let _ = writeln!(out, "{MAGIC}{reply}");
                 let _ = out.flush();
+            }
+            VideoRequest::EncodeOpen(open) if self.scenario.starts_with("malformed_") => {
+                let mut bytes = format!(r#"{MAGIC}{{"op":"encode.opened","job":{},"codec_config":"AQID","delay":1,"extra":""#, open.job).into_bytes();
+                match self.scenario.as_str() {
+                    "malformed_utf8" => bytes.push(0xff),
+                    "malformed_oversize" => {
+                        let _ = std::io::stdout().lock().write_all(&vec![b'x'; MAX_LINE + 1]);
+                    }
+                    "malformed_eof" => {}
+                    _ => unreachable!(),
+                }
+                bytes.extend_from_slice(b"\"}");
+                if !self.is("malformed_eof") {
+                    bytes.push(b'\n');
+                }
+                let mut out = std::io::stdout().lock();
+                let _ = out.write_all(&bytes);
+                let _ = out.flush();
+                return false;
             }
             VideoRequest::EncodeOpen(_) if self.is("crash_at_open") => std::process::exit(3),
             VideoRequest::EncodeOpen(open) if self.is("busy") => {
@@ -707,6 +726,24 @@ fn check_probe_isolation(exe: &Path) -> bool {
     all
 }
 
+fn check_malformed_probes(exe: &Path) -> bool {
+    blocklist::clear();
+    let mut all = true;
+    for (scenario, why) in [("malformed_eof", "newline"), ("malformed_utf8", "UTF-8"), ("malformed_oversize", "line limit")] {
+        let result = probe(exe, scenario, &params());
+        all &= check(
+            "video: broken probe framing stops the child before a job is accepted",
+            matches!(&result, Err(VideoError::Helper(reason)) if reason.contains(why)),
+            (scenario, &result),
+        );
+    }
+    let blocked = probe(exe, "ok", &params());
+    let fresh = probe(exe, "new_driver", &params());
+    all &= check("video: malformed opens only block the failing driver", blocked == Err(VideoError::DeviceBlocked) && fresh.is_ok(), (&blocked, &fresh));
+    blocklist::clear();
+    all
+}
+
 fn check_probe_refusals(exe: &Path) -> bool {
     blocklist::clear();
     let busy = probe(exe, "busy", &params());
@@ -759,6 +796,7 @@ fn check_probe_refusals(exe: &Path) -> bool {
 
 pub fn run_checks(exe: &Path) -> bool {
     let mut all = check_probe_isolation(exe);
+    all &= check_malformed_probes(exe);
     all &= check_probe_refusals(exe);
 
     // A job: more frames than fit in flight, so the helper's pace sets ours.

@@ -19,7 +19,7 @@ use super::jobs::{Jobs, MAX_BYTES_IN_FLIGHT, MAX_FRAMES_IN_FLIGHT, SendError, Ve
 use super::vt;
 use super::wire::{
     Codec, Colour, ColourRange, Device, EncodeOpen, ErrorCode, HELPER_ARG, MAX_LINE, PictureLayout, Region, Slot, SurfaceLayout, VIDEO_VERSION, VideoReply,
-    VideoRequest, parse_with_json, request_line,
+    VideoRequest, parse_stdout, request_line,
 };
 use crate::blocklist;
 use crate::frames::Exchange;
@@ -1223,24 +1223,22 @@ fn spawn(cmd: &mut Command) -> Result<Conn, String> {
                     let _ = tx.send(Line::Closed);
                     return;
                 }
-                Ok(_) => {
-                    let line = String::from_utf8_lossy(&buf);
-                    match parse_with_json(&line) {
-                        Some(reply) => {
-                            let reply = reply.map(|(reply, json)| {
-                                let receipt = match &reply {
-                                    VideoReply::EncodeOpened { .. } | VideoReply::EncodeFlushed { .. } => json.to_owned(),
-                                    _ => String::new(),
-                                };
-                                Incoming { reply, receipt }
-                            });
-                            if tx.send(Line::Reply(reply)).is_err() {
-                                return;
-                            }
+                Ok(_) => match parse_stdout(&buf) {
+                    Some(reply) => {
+                        let reply = reply.map(|(reply, json)| {
+                            let receipt = match &reply {
+                                VideoReply::EncodeOpened { .. } | VideoReply::EncodeFlushed { .. } => json.to_owned(),
+                                _ => String::new(),
+                            };
+                            Incoming { reply, receipt }
+                        });
+                        let broken = reply.is_err();
+                        if tx.send(Line::Reply(reply)).is_err() || broken {
+                            return;
                         }
-                        None => log::info!("video helper: {}", line.trim_end()),
                     }
-                }
+                    None => log::info!("video helper: {}", String::from_utf8_lossy(&buf).trim_end()),
+                },
             }
         }
     });
