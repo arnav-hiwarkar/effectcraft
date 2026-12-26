@@ -363,11 +363,13 @@ fn clipped_matte_matches_full_fields_premultiplied_alpha_and_main10() {
 
     let (mut project, id) = matte_artwork();
     let crop = Crop { enabled: true, top: 13, left: 23, right: 47, bottom: 39, ..Default::default() };
-    for (kind, depth, field_render, preserve, mode) in [
-        (MatteKind::Alpha, BitDepth::Bpc8, FieldRender::Off, false, BlendMode::Normal),
-        (MatteKind::Luma, BitDepth::Bpc16, FieldRender::UpperFirst, false, BlendMode::Normal),
-        (MatteKind::AlphaInverted, BitDepth::Bpc32, FieldRender::LowerFirst, true, BlendMode::Screen),
-        (MatteKind::LumaInverted, BitDepth::Bpc32, FieldRender::Off, false, BlendMode::Normal),
+    let padded = Crop { left: -1, right: 56, ..crop };
+    for (kind, depth, field_render, preserve, mode, crop) in [
+        (MatteKind::Alpha, BitDepth::Bpc8, FieldRender::Off, false, BlendMode::Normal, crop),
+        (MatteKind::Luma, BitDepth::Bpc16, FieldRender::UpperFirst, false, BlendMode::Normal, crop),
+        (MatteKind::AlphaInverted, BitDepth::Bpc32, FieldRender::LowerFirst, true, BlendMode::Screen, crop),
+        (MatteKind::LumaInverted, BitDepth::Bpc32, FieldRender::Off, false, BlendMode::Normal, crop),
+        (MatteKind::Alpha, BitDepth::Bpc16, FieldRender::LowerFirst, false, BlendMode::Screen, padded),
     ] {
         project.settings.bit_depth = depth;
         let layers = &mut project.comp_mut(id).unwrap().layers;

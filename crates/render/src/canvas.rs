@@ -257,6 +257,18 @@ impl Canvas {
         })
     }
 
+    pub(crate) fn window(&self) -> Option<PxRect> {
+        self.window
+    }
+
+    /// Resolve the backdrop without expanding it. The image starts at the
+    /// returned origin, so only operations local to this clip may use it.
+    pub(crate) fn window_image(&mut self, clip: Option<PxRect>) -> Option<(PxRect, &mut Image)> {
+        let rect = self.window.filter(|&r| Some(r) == clip)?;
+        self.draw_waiting(None);
+        Some((rect, self.as_image()))
+    }
+
     /// All that was drawn so far, if it is kept in bytes.
     pub fn bytes(&mut self) -> Option<&mut [[u8; 4]]> {
         self.expand_window();

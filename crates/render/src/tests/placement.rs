@@ -754,6 +754,74 @@ fn deep_clipped_matte_finishes_on_the_requested_tile_over_deferred_artwork() {
 }
 
 #[test]
+fn matte_and_preserve_keep_a_flushed_window_in_canvas_coordinates() {
+    use crate::canvas::Canvas;
+    use crate::color::{PxRect, Region};
+    use effectcraft_project::BitDepth;
+
+    let (mut p, id, comp) = setup();
+    // The source alone exceeds the waiting budget. Its partial opacity
+    // distinguishes preserving the backdrop from treating it as opaque.
+    let mut base = solid(&mut p, &comp, [0.62, 0.08, 0.41], comp.width, comp.height);
+    base.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(47.0);
+    let mut matte = solid(&mut p, &comp, [0.24, 0.65, 0.73], 13, 9);
+    matte.switches.video = false;
+    matte.props.prop_mut("transform/rotation").unwrap().value = Value::Scalar(17.0);
+    let mut fill = solid(&mut p, &comp, [0.14, 0.76, 0.83], 11, 9);
+    fill.props.prop_mut("transform/position").unwrap().value = Value::Vec3([108.25, 50.25, 0.0]);
+    fill.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(78.0);
+    fill.track_matte = Some(TrackMatte { layer: matte.id, kind: MatteKind::LumaInverted });
+    p.comp_mut(id).unwrap().layers.extend([matte, fill, base]);
+    let rect = PxRect { x0: 91, y0: 45, x1: 113, y1: 58 };
+
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        p.settings.bit_depth = depth;
+        for (mode, preserve) in [(BlendMode::Dissolve, false), (BlendMode::Screen, true), (BlendMode::Normal, true)] {
+            let fill = &mut p.comp_mut(id).unwrap().layers[1];
+            fill.blend_mode = mode;
+            fill.preserve_transparency = preserve;
+            let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+            let full = r.comp_frame_cpu(id, Tick::ZERO);
+            let want = full.crop(i64::from(rect.x0), i64::from(rect.y0), rect.x1 - rect.x0, rect.y1 - rect.y0);
+            assert!(r.clip_output(id, rect));
+            let ctx = r.ctx(id, p.comp(id).unwrap(), Tick::ZERO);
+            let mut canvas = Canvas::clipped(comp.width, comp.height, rect);
+            for i in [2, 1] {
+                let changed = r.draw_layer_reusing(&ctx, &ctx.comp.layers[i], &mut canvas, i == 2, &mut None);
+                assert_eq!(changed, Region::Empty);
+                assert_eq!(canvas.window(), Some(rect), "expanded for {depth:?} {mode:?}");
+            }
+            let actual = canvas.finish_part(rect);
+            assert_eq!(actual.data.len(), want.data.len());
+            assert!(actual.data.iter().any(|p| p[3] != actual.data[0][3]));
+            assert!(actual.data.iter().zip(&want.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{depth:?} {mode:?}");
+        }
+    }
+}
+
+#[test]
+fn preserve_checks_the_far_corner_of_the_backdrop_before_rebasing() {
+    use crate::canvas::Canvas;
+    use crate::color::PxRect;
+
+    let (mut p, id, comp) = setup();
+    let mut fill = solid(&mut p, &comp, [0.7, 0.3, 0.1], 5, 5);
+    fill.preserve_transparency = true;
+    p.comp_mut(id).unwrap().layers.push(fill);
+    let rect = PxRect { x0: 91, y0: 45, x1: 113, y1: 58 };
+    let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    assert!(r.clip_output(id, rect));
+    let ctx = r.ctx(id, p.comp(id).unwrap(), Tick::ZERO);
+    let mut canvas = Canvas::clipped(comp.width, comp.height, rect);
+    let (_, tile) = canvas.window_image(Some(rect)).unwrap();
+    *tile.data.last_mut().unwrap() = [0.25, 0.5, 0.75, f32::NAN];
+    let _ = r.draw_layer_reusing(&ctx, &ctx.comp.layers[0], &mut canvas, false, &mut None);
+    // Transparent black times NaN affects even RGB beyond the small fill.
+    let actual = canvas.finish_part(rect);
+    assert!(actual.data.last().unwrap().iter().all(|v| v.is_nan()));
+}
+
+#[test]
 fn a_byte_backdrop_survives_matted_blends_at_the_bottom_right() {
     use crate::canvas::Canvas;
     use crate::color::Region;

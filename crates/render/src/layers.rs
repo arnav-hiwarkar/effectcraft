@@ -816,11 +816,18 @@ impl<'a> Renderer<'a> {
         let matte = self.track_matte(ctx, layer);
         if matte.is_some() || layer.preserve_transparency {
             let size = (canvas.width, canvas.height);
-            // An actual byte backing proves finite alpha. Deep placements
-            // must stay deferred until we know the matte needs a backdrop.
-            let bytes = (self.pipe.levels == Some(255.0) || self.clip.is_none()) && canvas.bytes().is_some();
-            // Zero times a nonfinite alpha can change even untouched pixels.
-            let finite = !layer.preserve_transparency || bytes || finite_backdrop_alpha(canvas.image(), self.clip);
+            // Unrestricted byte access would expand a compact destination.
+            // Preserve must see finite alpha even outside the isolation, since
+            // zero times a nonfinite alpha can change transparent black.
+            // On a full frame release pending sources before isolating another.
+            let full_bytes = self.clip.is_none() && canvas.bytes().is_some();
+            let finite = if !layer.preserve_transparency || full_bytes {
+                true
+            } else if let Some((_, tile)) = canvas.window_image(self.clip) {
+                finite_backdrop_alpha(tile, None)
+            } else {
+                canvas.bytes().is_some() || finite_backdrop_alpha(canvas.image(), self.clip)
+            };
             // (a stencil's transparent pixels act on the canvas too)
             if finite && !layer.blend_mode.is_stencil() {
                 let crop = match matte {
@@ -1178,21 +1185,32 @@ impl<'a> Renderer<'a> {
             && (iso.width, iso.height) != size
             && self.clip.map_or(bounds, |c| c.intersect(bounds)).intersect(rect) == rect
         {
-            if self.pipe.levels == Some(255.0)
-                && matches!(layer.blend_mode, BlendMode::Normal | BlendMode::Screen)
+            let unseeded = matches!(layer.blend_mode, BlendMode::Normal | BlendMode::Screen);
+            if unseeded
+                && layer.preserve_transparency
+                && let Some((window, tile)) = canvas.window_image(self.clip)
+            {
+                // The containment proof above covers every backdrop read.
+                let local = (iso, x - window.x0, y - window.y0);
+                let changed = self.blend_matted_crop(layer, local, tile, opacity);
+                self.pipe.quantize_region(tile, changed, None);
+                return Region::Empty;
+            }
+            if unseeded
+                && self.pipe.levels == Some(255.0)
+                && canvas.window().is_none()
                 && let Some(px) = canvas.bytes()
             {
                 blend_matted_bytes(px, size.0 as usize, &iso, (x, y), layer, opacity);
                 return Region::Empty;
             }
-            if self.pipe.levels != Some(255.0)
-                && self.clip.is_some()
+            if self.clip.is_some()
                 && self.depth == 0
                 && !layer.preserve_transparency
                 && self.profile.is_none()
                 && (0.0..=1.0).contains(&opacity)
-                && matches!(layer.blend_mode, BlendMode::Normal | BlendMode::Screen | BlendMode::Dissolve | BlendMode::DancingDissolve)
-                && canvas.can_defer_crop(iso.data.capacity())
+                && (unseeded || matches!(layer.blend_mode, BlendMode::Dissolve | BlendMode::DancingDissolve))
+                && (canvas.window() == self.clip || (self.pipe.levels != Some(255.0) && canvas.can_defer_crop(iso.data.capacity())))
             {
                 // An integer placement reads the associated samples verbatim.
                 // Only the final blend and project rounding wait for the tile.
