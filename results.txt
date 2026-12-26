@@ -1,0 +1,181 @@
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+timing: export took 1.81 s for 60 frames (33.23 frames/s). Busy time per stage (the stages
+map 0x55555762d000 0x20d8000, segment 0x20d8700 0x00000000020d9700
+samples 6626, in the program 5447
+## functions
+  5.1%  raster/src/blur/strips.rs 
+  3.6%  raster/src/warp.rs sample_bilinear_fast
+  2.6%  raster/src/lib.rs round_half_up
+  2.5%  raster/src/warp.rs bilerp
+  2.1%  video/src/h264/encode/cabac.rs decision
+  2.1%  raster/src/warp.rs sample
+  2.1%  effects/src/misc.rs {closure#0}
+  1.9%  video/src/h264/encode/dsp.rs 
+  1.9%  raster/src/blur.rs {closure#2}
+  1.8%  video/src/h264/encode/dsp.rs satd_strip
+  1.8%  raster/src/blur/strips.rs {closure#1}
+  1.7%  render/src/layers.rs spread
+  1.7%  raster/src/lib.rs bilinear_inside
+  1.6%  raster/src/over.rs {closure#0}
+  1.4%  video/src/h264/encode/cabac_mb.rs 
+  1.3%  video/src/h264/encode/dsp.rs block_var
+  1.3%  raster/src/lib.rs whole
+  1.2%  video/src/h264/encode/picture.rs hpel_rows
+  1.1%  video/src/h264/encode/picture.rs mc_luma_w
+  1.1%  raster/src/blur.rs {closure#3}
+  1.1%  raster/src/lib.rs sample_bilinear
+  1.1%  effects/src/color2.rs eval
+  1.0%  video/src/h264/encode/lookahead.rs {closure#0}
+  1.0%  video/src/h264/encode/dsp.rs sad_n
+  1.0%  video/src/h264/encode/picture.rs mc_chroma_w
+  0.9%  render/src/layers.rs of
+  0.9%  raster/src/yuv.rs {closure_env#0}>
+  0.9%  raster/src/warp.rs {closure#0}
+  0.8%  video/src/h264/encode/slice/residual.rs code_luma4
+  0.7%  video/src/h264/encode/dsp.rs {closure#0}
+  0.7%  video/src/h264/encode/dsp.rs satd_strip_narrow
+  0.7%  render/src/shapes.rs {closure#0}
+  0.7%  effects/src/misc.rs {closure#1}
+  0.7%  video/src/h264/encode/cabac.rs renorm
+  0.6%  raster/src/over.rs put
+  0.6%  video/src/h264/encode/cabac.rs put_byte
+  0.6%  raster/src/blur/strips.rs {closure#2}
+  0.6%  (library) effectcraft_raster::over::quantize_part (.llvm.17308389185133098127)
+  0.6%  video/src/h264/encode/transform.rs quant4
+  0.6%  video/src/h264/encode/slice/motion.rs first
+  0.6%  raster/src/warp.rs is_clear
+  0.6%  raster/src/over.rs quantize_part (.llvm.17308389185133098127)
+  0.6%  raster/src/over.rs over_bytes
+  0.5%  raster/src/over.rs same
+  0.5%  raster/src/blur/strips.rs {closure#0}
+## lines
+  3.0%  raster/src/blur/strips.rs:45
+  1.8%  raster/src/blur.rs:249
+  1.7%  render/src/layers.rs:1081
+  1.4%  effects/src/misc.rs:352
+  1.3%  raster/src/warp.rs:0
+  1.3%  raster/src/blur/strips.rs:44
+  1.2%  raster/src/lib.rs:81
+  1.1%  raster/src/warp.rs:538
+  1.1%  raster/src/warp.rs:165
+  1.0%  raster/src/warp.rs:163
+  1.0%  video/src/h264/encode/dsp.rs:192
+  0.9%  raster/src/warp.rs:289
+  0.9%  video/src/h264/encode/dsp.rs:96
+  0.9%  video/src/h264/encode/dsp.rs:194
+  0.8%  raster/src/lib.rs:99
+  0.8%  raster/src/blur.rs:268
+  0.7%  raster/src/lib.rs:80
+  0.7%  raster/src/warp.rs:299
+  0.7%  effects/src/misc.rs:373
+  0.7%  raster/src/lib.rs:220
+  0.6%  video/src/h264/encode/dsp.rs:182
+  0.6%  effects/src/color2.rs:148
+  0.6%  video/src/h264/encode/dsp.rs:160
+  0.6%  effects/src/misc.rs:353
+  0.6%  raster/src/lib.rs:76
+  0.6%  raster/src/yuv.rs:34
+  0.6%  video/src/h264/encode/picture.rs:174
+  0.5%  raster/src/over.rs:210
+  0.5%  raster/src/lib.rs:143
+  0.5%  video/src/h264/encode/transform.rs:240
+  0.5%  raster/src/over.rs:162
+  0.5%  video/src/h264/encode/cabac.rs:105
+  0.5%  render/src/layers.rs:1062
+  0.5%  raster/src/over.rs:59
+  0.5%  raster/src/lib.rs:256
+  0.5%  video/src/h264/encode/pixel.rs:54
+  0.5%  video/src/h264/encode/picture.rs:310
+  0.4%  raster/src/warp.rs:164
+  0.4%  raster/src/warp.rs:535
+  0.4%  video/src/h264/encode/dsp.rs:195
+  0.4%  raster/src/lib.rs:98
+  0.4%  video/src/h264/encode/picture.rs:259
+  0.4%  raster/src/over.rs:150
+  0.4%  raster/src/over.rs:87
+  0.4%  video/src/h264/encode/dsp.rs:157
+  0.4%  raster/src/over.rs:287
+  0.4%  video/src/h264/encode/cabac.rs:75
+  0.4%  video/src/h264/encode/picture.rs:301
+  0.4%  render/src/layers.rs:1061
+  0.4%  video/src/h264/encode/slice/residual.rs:0
+  0.4%  video/src/h264/encode/dsp.rs:31
+  0.4%  raster/src/blur/strips.rs:119
+  0.4%  video/src/h264/encode/dsp.rs:100
+  0.3%  raster/src/blur/strips.rs:70
+  0.3%  raster/src/warp.rs:505
+  0.3%  video/src/h264/encode/dsp.rs:37
+  0.3%  raster/src/warp.rs:208
+  0.3%  video/src/h264/encode/slice/motion.rs:37
+  0.3%  effects/src/util.rs:300
+  0.3%  video/src/h264/encode/cabac.rs:115
+## chains
+  3.0%  :45
+  1.8%  {closure#2}:249
+  1.7%  spread:1081 < {closure#3}:1000
+  1.4%  {closure#0}:352
+  1.3%  :44
+  0.9%  satd_strip:96 < :164
+  0.8%  {closure#3}:268
+  0.8%  round_half_up:81 < {closure#0}:91 < {closure#4}:91 < steps:92
+  0.7%  {closure#1}:373
+  0.7%  bilinear_inside:220 < sample_bilinear:237
+  0.6%  sample_bilinear_fast:0 < sample:540 < Each>:478 < Each>:568
+  0.6%  block_var:194 < {closure#0}:159 < {closure#1}:170
+  0.6%  sample:538 < Each>:478 < Each>:568
+  0.6%  eval:148 < {closure#0}:187 < ev:187 < {closure#0}:200
+  0.6%  sample_bilinear_fast:299 < sample:540 < draw:478 < rows:691
+  0.6%  {closure#0}:353
+  0.6%  hpel_rows:174 < {closure#2}:95 < {closure#3}:106
+  0.5%  sample:538 < draw:478 < rows:691 < band:664
+  0.5%  {closure_env#0}>:34 < rows:76 < yuv420_row_pair:65 < {closure#1}:95
+  0.5%  :192
+  0.5%  same:210 < spread:1078 < {closure#3}:1000
+  0.5%  bilerp:163 < sample_bilinear_fast:299 < sample:540 < draw:478
+  0.5%  round_half_up:76 < {closure#0}:91 < {closure#4}:91 < steps:92
+  0.5%  {closure#0}:160 < :160
+  0.5%  sample_bilinear_fast:289 < sample:540 < Each>:478 < Each>:568
+  0.5%  decision:105
+  0.5%  sample_bilinear_fast:0 < sample:540 < draw:478 < rows:691
+  0.5%  of:1062 < {closure#3}:995
+  0.5%  round_half_up:80 < {closure#0}:91 < {closure#4}:91 < steps:92
+  0.5%  convert:143
+  0.5%  quantize_part (.llvm.17308389185133098127):162
+  0.5%  {closure#0}:59 < {closure#0}:59 < load:59 < :131
+  0.5%  sample_bilinear:256
+  0.5%  ad:54 < {closure#0}:11 < sad:11 < {closure#1}:116
+  0.4%  sample_bilinear_fast:289 < sample:540 < draw:478 < rows:691
+  0.4%  :157
+  0.4%  block_var:192 < {closure#0}:159 < {closure#1}:170
+  0.4%  renorm:75 < decision:114
+  0.4%  bilerp:165 < sample_bilinear_fast:299 < sample:540 < draw:478
+  0.4%  bilerp:165 < bilinear_inside:226 < sample_bilinear:237
+  0.4%  {closure#0}:87 < {closure#0}:91 < {closure#4}:91 < steps:92
+  0.4%  of:1061 < {closure#3}:995
+  0.4%  bilerp:163 < sample_bilinear_fast:299 < sample:540 < Each>:478
+  0.4%  {closure#1}:119
+  0.4%  satd_strip:100 < :164
+  0.3%  whole:99 < {closure#0}:71
+  0.3%  :0
+  0.3%  bilerp:165 < sample_bilinear_fast:299 < sample:540 < Each>:478
+  0.3%  {closure#2}:300 < {closure#2}:201
+  0.3%  decision:115
+  0.3%  mc_luma_w:259 < mc_luma:242
+  0.3%  eval:146 < {closure#0}:187 < ev:187 < {closure#0}:200
+  0.3%  {closure#0}:24 < {closure#1}:31
+  0.3%  commit:71 < encode_mb:36
+  0.3%  sad_n:37 < sad16:19 < {closure#0}:65
+  0.3%  bilinear_inside:226 < sample_bilinear:237
+  0.3%  {closure#2}:130
+  0.3%  :40
+  0.3%  sad_n:31 < sad16:19 < {closure#0}:65
+  0.3%  {closure#1}:78
