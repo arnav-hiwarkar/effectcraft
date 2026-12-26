@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use effectcraft_color::Label;
-use effectcraft_export::render_queue::{AudioOutput, Channels, FieldRender, OutputFormat, OutputModule, ProResProfile, RenderSettings};
+use effectcraft_export::render_queue::{AudioOutput, Channels, FieldRender, OutputFormat, OutputModule, ProResProfile, RenderSettings, TimeSpan};
 use effectcraft_export::{ExportError, Job, JobOptions, ProResIntermediate};
 use effectcraft_keyframe::Value;
 use effectcraft_media::MediaPool;
@@ -45,6 +45,25 @@ fn import(pool: &MediaPool, movie: &ProResIntermediate, path: &str) -> (Project,
     c.layers.push(build::layer(&mut p, &c, "Source", LayerSource::Footage { item }, (c.width, c.height), None));
     let id = p.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(c.into()));
     (p, id, item)
+}
+
+#[test]
+fn fractional_proxy_duration_survives_the_movie_clock() {
+    let pool = MediaPool::new();
+    let output = proxy();
+    let settings = RenderSettings::default();
+    let (mut p, id) = crate::support::project(None);
+    let rate = FrameRate::FPS_29_97;
+    let comp = p.comp_mut(id).unwrap();
+    comp.frame_rate = rate;
+    comp.duration = rate.tick_of(7);
+    comp.work_area = (Tick::ZERO, comp.duration);
+    let source = job(&p, id, &pool, &settings, &output, "fractional.mov");
+    let clip = block_on(ProResIntermediate::render(source, 1 << 20, &mut |_| true)).unwrap();
+    let bytes = clip.bytes();
+    let mov = craft_media::isobmff::open(bytes.as_ref()).unwrap();
+    assert_eq!(mov.duration * rate.num as u64, 7 * rate.den as u64 * u64::from(mov.timescale));
+    assert_eq!(mov.tracks[0].tkhd_duration, mov.duration);
 }
 
 #[test]
@@ -195,4 +214,160 @@ fn cancellation_and_late_source_replacement_leave_the_destination_intact() {
     .unwrap_err();
     assert!(error.to_string().contains("Source changed"), "{error}");
     assert_eq!(std::fs::read(&dest).unwrap(), b"previous");
+}
+
+#[test]
+fn trimmed_intermediate_rebases_the_clock_without_changing_a_sample() {
+    let pool = MediaPool::new();
+    let output = proxy();
+    let settings = RenderSettings::default();
+    let (mut p, id) = crate::support::project(None);
+    let rate = FrameRate::FPS_29_97;
+    // The complete 30-frame movie fits a millisecond clock. Neither cut does.
+    let comp = p.comp_mut(id).unwrap();
+    comp.frame_rate = rate;
+    comp.duration = rate.tick_of(30);
+    comp.work_area = (Tick::ZERO, comp.duration);
+    comp.layers[0].in_point = rate.tick_of(5);
+    comp.layers[0].out_point = rate.tick_of(29);
+    let source = job(&p, id, &pool, &settings, &output, "source.mov");
+    let clip = block_on(ProResIntermediate::render(source, 1 << 20, &mut |_| true)).unwrap();
+    let original = clip.bytes();
+    let movie = craft_media::isobmff::open(original.as_ref()).unwrap();
+    let (mut p, id, _) = import(&pool, &clip, "clip.mov");
+    p.comp_mut(id).unwrap().work_area = (rate.tick_of(3), rate.tick_of(8));
+    let tail = TimeSpan::Custom { start: rate.tick_of(28), end: rate.tick_of(30) };
+    for (time_span, range) in [(TimeSpan::WorkArea, 3..8), (tail, 28..30)] {
+        let settings = RenderSettings { time_span, ..Default::default() };
+        let delivered = Arc::new(std::sync::OnceLock::new());
+        let captured = delivered.clone();
+        let sink = move |path: &str, bytes: Vec<u8>| {
+            if path.ends_with(".mov") {
+                assert!(captured.set(bytes).is_ok());
+            }
+        };
+        let mut j = job(&p, id, &pool, &settings, &output, "cut.mov");
+        j.sink = Some(&sink);
+        j.options.strict_sink_budget = Some(original.len() as u64 - 1);
+        let report = block_on(clip.export(&j, &mut |_| true)).unwrap();
+        assert!(report.timing.encoder.contains("remuxed original samples"), "{:?}", report.timing);
+        assert!(report.timing.encode_seconds.is_none());
+        let bytes = delivered.get().unwrap().as_slice();
+        let cut = craft_media::isobmff::open(bytes).unwrap();
+        let video = &cut.tracks[0];
+        assert_eq!(video.entries, movie.tracks[0].entries);
+        assert_eq!(video.timescale, movie.tracks[0].timescale);
+        assert_eq!(video.samples.len(), range.len());
+        assert_eq!(report.frames, range.len() as u64);
+        assert_eq!(cut.duration * rate.num as u64, report.frames * rate.den as u64 * u64::from(cut.timescale));
+        assert_eq!(video.tkhd_duration, cut.duration);
+        assert!(video.edits.is_empty());
+        for (i, src) in range.enumerate() {
+            let s = &video.samples[i];
+            assert!(s.is_sync);
+            assert_eq!(s.pts, i as i64 * rate.den);
+            assert_eq!(s.dts, s.pts);
+            assert_eq!(i64::from(s.duration), rate.den);
+            assert_eq!(cut.read_sample(bytes, 0, i).unwrap(), movie.read_sample(original.as_ref(), 0, src).unwrap());
+        }
+        assert_ne!(cut.read_sample(bytes, 0, 0).unwrap(), cut.read_sample(bytes, 0, video.samples.len() - 1).unwrap());
+        j.options.strict_sink_budget = Some(report.bytes - 1);
+        assert!(matches!(block_on(clip.export(&j, &mut |_| true)), Err(ExportError::Io(_))));
+    }
+}
+
+#[test]
+fn a_trim_still_requires_frame_boundaries_and_an_unchanged_layer_and_source() {
+    let pool = MediaPool::new();
+    let settings = RenderSettings::default();
+    let output = proxy();
+    let clip = make(&pool, &output);
+    let (mut p, id, _) = import(&pool, &clip, "clip.mov");
+    let rate = p.comp(id).unwrap().frame_rate;
+    let start = rate.tick_of(3);
+    let end = rate.tick_of(7);
+    for span in [(start + Tick(1), end), (start, end - Tick(1)), (start, start)] {
+        p.comp_mut(id).unwrap().work_area = span;
+        let mut j = job(&p, id, &pool, &settings, &output, "cut.mov");
+        j.sink = Some(&|_, _| {});
+        let report = block_on(clip.export(&j, &mut |_| true)).unwrap();
+        assert!(!report.timing.encoder.contains("passthrough"));
+    }
+    p.comp_mut(id).unwrap().work_area = (start, end);
+    let mut edited = p.clone();
+    edited.comp_mut(id).unwrap().layers[0].start_time = rate.tick_of(1);
+    let mut changed = job(&edited, id, &pool, &settings, &output, "cut.mov");
+    changed.sink = Some(&|_, _| {});
+    assert!(!block_on(clip.export(&changed, &mut |_| true)).unwrap().timing.encoder.contains("passthrough"));
+
+    let mut j = job(&p, id, &pool, &settings, &output, "cut.mov");
+    j.sink = Some(&|path, _| assert!(!path.ends_with(".mov"), "published a cancelled or stale cut"));
+    assert!(matches!(block_on(clip.export(&j, &mut |p| p.done < p.total)), Err(ExportError::Cancelled)));
+    let error = block_on(clip.export(&j, &mut |p| {
+        if p.done == p.total {
+            pool.add_bytes("clip.mov", Arc::from([0u8]));
+        }
+        true
+    }))
+    .unwrap_err();
+    assert!(error.to_string().contains("Source changed"), "{error}");
+}
+
+#[test]
+fn straight_cuts_follow_timeline_order_even_when_the_output_has_the_original_length() {
+    let pool = MediaPool::new();
+    let output = proxy();
+    let clip = make(&pool, &output);
+    let original = clip.bytes();
+    let source = craft_media::isobmff::open(original.as_ref()).unwrap();
+    let (mut p, id, item) = import(&pool, &clip, "source.mov");
+    let c = p.comp(id).unwrap().clone();
+    let at = |i| c.frame_rate.tick_of(i);
+    let mut cut = |name, start, end, offset| {
+        let mut layer = build::layer(&mut p, &c, name, LayerSource::Footage { item }, (c.width, c.height), None);
+        layer.in_point = at(start);
+        layer.out_point = at(end);
+        layer.start_time = at(offset);
+        layer
+    };
+    // Stack order deliberately differs from presentation order. Use the same
+    // bright section twice with the dark opening inserted in between.
+    let layers = vec![cut("End", 8, 12, 3), cut("Start", 0, 4, -5), cut("Middle", 4, 8, 4)];
+    p.comp_mut(id).unwrap().layers = layers.into();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cuts.mov");
+    let run = |p: &Project| {
+        let settings = RenderSettings::default();
+        let j = job(p, id, &pool, &settings, &output, path.to_str().unwrap());
+        block_on(clip.export(&j, &mut |_| true)).unwrap().timing.encoder
+    };
+    assert!(run(&p).contains("remuxed original samples"));
+    let bytes = std::fs::read(&path).unwrap();
+    let movie = craft_media::isobmff::open(bytes.as_slice()).unwrap();
+    assert_eq!(movie.tracks[0].samples.len(), source.tracks[0].samples.len());
+    for (i, src) in (5..9).chain(0..4).chain(5..9).enumerate() {
+        assert_eq!(movie.read_sample(bytes.as_slice(), 0, i).unwrap(), source.read_sample(original.as_ref(), 0, src).unwrap());
+    }
+
+    // A gap, overlap, fractional shift, source overrun or edit on a later
+    // layer must not pass on the strength of the first layer's identity.
+    for start in [3, 5] {
+        let mut edited = p.clone();
+        edited.comp_mut(id).unwrap().layers[2].in_point = at(start);
+        assert!(!run(&edited).contains("passthrough"));
+    }
+    for offset in [Tick(1), at(-6)] {
+        let mut edited = p.clone();
+        edited.comp_mut(id).unwrap().layers[2].start_time = offset;
+        assert!(!run(&edited).contains("passthrough"));
+    }
+    let mut edited = p.clone();
+    edited.comp_mut(id).unwrap().layers[2].props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(50.0);
+    assert!(!run(&edited).contains("passthrough"));
+
+    for layer in &mut p.comp_mut(id).unwrap().layers {
+        layer.start_time = Tick::ZERO;
+    }
+    assert!(run(&p).contains("original MOV bytes"));
+    assert_eq!(std::fs::read(path).unwrap(), original.as_ref());
 }

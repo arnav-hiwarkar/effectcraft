@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel};
 use std::time::{Duration, Instant};
 
+mod isolation;
 mod probe;
 
 use super::check_hello;
@@ -73,6 +74,10 @@ pub enum VideoError {
         code: ErrorCode,
         message: String,
     },
+    /// This device and driver have repeatedly stopped a named helper.
+    DeviceBlocked,
+    /// The same plan was recently refused by this device.
+    CachedUnsupported,
     /// The helper crashed, hung or broke the protocol and has been stopped.
     Helper(String),
     Request(String),
@@ -85,6 +90,8 @@ impl std::fmt::Display for VideoError {
         match self {
             VideoError::Job { code, message } => write!(f, "the video encoder refused the job ({code:?}): {message}"),
             VideoError::Helper(why) | VideoError::Request(why) => f.write_str(why),
+            VideoError::DeviceBlocked => f.write_str("video device blocked after repeated helper failures, retry in Settings"),
+            VideoError::CachedUnsupported => f.write_str("video probe recently refused these settings as unsupported"),
             VideoError::Stopped => f.write_str("stopped"),
         }
     }
@@ -118,6 +125,7 @@ enum Input<'a> {
     Eight([&'a [u8]; 3]),
     Ten([&'a [u16]; 3]),
     Surface(&'a [u8]),
+    Repeat(u64),
 }
 
 impl Input<'_> {
@@ -126,6 +134,9 @@ impl Input<'_> {
         let (depth, lengths) = match self {
             Self::Eight(data) => (8, data.map(|p| p.len() as u64)),
             Self::Ten(data) => (10, data.map(|p| p.len() as u64)),
+            Self::Repeat(previous) => {
+                return if state.previous_surface == Some(*previous) { Ok(()) } else { Err(VideoError::Request("no matching retained surface".into())) };
+            }
             Self::Surface(bytes) => {
                 let format = layout.surface_layout();
                 if !state.surface {
@@ -159,12 +170,16 @@ impl Input<'_> {
 #[derive(serde::Deserialize)]
 pub struct BridgeReceipt {
     live_probe: Option<probe::LiveProbe>,
+    nvenc_trial: Option<probe::NvencTrial>,
     provider: String,
     profile: String,
     bit_depth: u8,
     probe_frames: u32,
+    d3d11va_verified_frames: Option<u32>,
     /// Optional operator-selected speed trial. Effective settings are unknown.
     pub requested_intel: Option<String>,
+    requested_mode: Option<String>,
+    probe_inputs: Option<u32>,
     requested_rate: BridgeRate,
     cqp_probe: Option<[String; 3]>,
 }
@@ -189,17 +204,20 @@ impl BridgeReceipt {
             && !self.requested_rate.driver_readback
     }
 
+    fn matches_cqp(&self, api: &str, profile: &str, depth: u8, qp: u8) -> bool {
+        let rate = &self.requested_rate;
+        self.matches_session(api, profile, depth)
+            && matches!((profile, depth), ("main", 8) | ("main10", 10))
+            && (1..=51).contains(&qp)
+            && rate.mode == "cqp"
+            && rate.hevc_cqp == Some(qp)
+            && (rate.average_kbps, rate.peak_kbps, rate.buffer_kbits) == (0, 0, 0)
+    }
+
     /// Bind the requested control to this open. The caller must still parse
     /// the three length-prefixed samples and enforce QP throughout the job.
     fn cqp_probe(&self, api: &str, profile: &str, depth: u8, qp: u8) -> Option<[Vec<u8>; 3]> {
-        let rate = &self.requested_rate;
-        if !self.matches_session(api, profile, depth)
-            || !matches!((profile, depth), ("main", 8) | ("main10", 10))
-            || !(1..=51).contains(&qp)
-            || rate.mode != "cqp"
-            || rate.hevc_cqp != Some(qp)
-            || (rate.average_kbps, rate.peak_kbps, rate.buffer_kbits) != (0, 0, 0)
-        {
+        if !self.matches_cqp(api, profile, depth, qp) {
             return None;
         }
         let decode = |s: &String| {
@@ -285,6 +303,8 @@ struct Shared {
 struct JobState {
     picture: PictureLayout,
     surface: bool,
+    repeat_surface: bool,
+    previous_surface: Option<u64>,
     slots: Vec<Slot>,
     flush: Region,
     sent: VecDeque<Instant>,
@@ -300,12 +320,16 @@ struct JobState {
 
 pub struct VideoHelper<'a> {
     conn: Option<Conn>,
-    block_id: String,
+    adapter: Option<isolation::Adapter>,
+    active_device: Option<String>,
     shared: Option<Shared>,
     jobs: Jobs,
     state: HashMap<u64, JobState>,
+    // Keep the proof across a pre-dispatch refusal that closes the job.
+    undispatched: Option<u64>,
     vt: Option<vt::Trial>,
     bridge: Option<BridgeReceipt>,
+    nvenc_trial: Option<std::ffi::OsString>,
     devices: Vec<Device>,
     version: String,
     opts: Options,
@@ -327,7 +351,7 @@ impl VideoHelper<'static> {
 
     /// For a prepared command (tests give the stand-in helper its settings in the environment).
     pub fn start_with(cmd: Command, opts: Options) -> Result<Self, String> {
-        VideoHelper::launch(cmd, opts, None, None, BLOCK_ID.into()).map_err(|e| e.to_string())
+        VideoHelper::launch(cmd, opts, None, None, None).map_err(|e| e.to_string())
     }
 }
 
@@ -335,30 +359,26 @@ impl<'a> VideoHelper<'a> {
     /// For an export the user can `stop` at any time, also while the helper hangs. The helper has
     /// `start_timeout` in all to say hello and open the first job.
     pub fn start_for_export(cmd: Command, opts: Options, start_timeout: Duration, stop: Option<&'a AtomicBool>) -> Result<Self, VideoError> {
-        VideoHelper::launch(cmd, opts, Some(deadline(start_timeout)), stop, BLOCK_ID.into())
+        VideoHelper::launch(cmd, opts, Some(deadline(start_timeout)), stop, None)
     }
 
     /// Start one explicitly named adapter. Never persist a local program path in the block list.
     /// Legacy launches share crash accounting. A bridge explicitly bound to an API
     /// by the caller must not disable the other APIs on the same executable.
     pub fn start_adapter(cmd: Command, opts: Options, start_by: Instant, stop: Option<&'a AtomicBool>) -> Result<Self, VideoError> {
-        use std::hash::{DefaultHasher, Hash, Hasher};
-
-        let path = Path::new(cmd.get_program());
-        if !path.is_absolute() {
-            return Err(VideoError::Request("a video adapter needs an absolute executable path".into()));
-        }
-        let mut key = DefaultHasher::new();
-        path.canonicalize().as_deref().unwrap_or(path).hash(&mut key);
-        if let Some((_, Some(api))) = cmd.get_envs().find(|(name, _)| *name == "EFFECTCRAFT_HW_PROVIDER") {
-            api.hash(&mut key);
-        }
-        let block_id = format!("{BLOCK_ID}-{:016x}", key.finish());
-        Self::launch(cmd, opts, Some(start_by), stop, block_id)
+        let adapter = isolation::Adapter::new(&cmd)?;
+        Self::launch(cmd, opts, Some(start_by), stop, Some(adapter))
     }
 
-    fn launch(mut cmd: Command, opts: Options, start_by: Option<Instant>, stop: Option<&'a AtomicBool>, block_id: String) -> Result<Self, VideoError> {
-        if blocklist::is_blocked(&block_id) {
+    fn launch(
+        mut cmd: Command,
+        opts: Options,
+        start_by: Option<Instant>,
+        stop: Option<&'a AtomicBool>,
+        adapter: Option<isolation::Adapter>,
+    ) -> Result<Self, VideoError> {
+        let block_id = adapter.as_ref().map_or(BLOCK_ID, isolation::Adapter::launch_id);
+        if blocklist::is_blocked(block_id) {
             return Err(VideoError::Helper("the video helper was turned off after it stopped 3 times; retry it in Settings".into()));
         }
         let failed = |what: &str, e: std::io::Error| VideoError::Request(format!("can't {what} the frame exchange file: {e}"));
@@ -370,17 +390,21 @@ impl<'a> VideoHelper<'a> {
         if start_by.is_some_and(|by| Instant::now() >= by) {
             return Err(VideoError::Request("no time left to start the video helper".into()));
         }
+        let nvenc_trial = isolation::setting(&cmd, "EFFECTCRAFT_NVENC_TRIAL");
         let conn = spawn(&mut cmd).map_err(VideoError::Request)?;
         let first = NEXT_JOB.load(std::sync::atomic::Ordering::Relaxed);
         let shared = Some(Shared { exchange, file });
         let mut helper = VideoHelper {
             conn: Some(conn),
-            block_id,
+            adapter,
+            active_device: None,
             shared,
             jobs: Jobs::new(first),
             state: HashMap::new(),
+            undispatched: None,
             vt: None,
             bridge: None,
+            nvenc_trial,
             devices: vec![],
             version: String::new(),
             opts,
@@ -516,7 +540,10 @@ impl<'a> VideoHelper<'a> {
         };
         // A request that can't be written is found before the job, the ids and the regions exist.
         request_line(&VideoRequest::EncodeOpen(build(self.jobs.next_id()))).map_err(VideoError::Request)?;
-        let surface = self.negotiate_input(p, picture, hevc_cqp)?;
+        self.check_stop()?;
+        let (device, surface, repeat_surface) = self.negotiate_input(p, picture, hevc_cqp)?;
+        let nvenc = device.api.eq_ignore_ascii_case("nvenc");
+        let probe = self.adapter.as_ref().map(|a| a.check(&self.version, device, &build(0))).transpose()?;
         let over_budget =
             || VideoError::Job { code: ErrorCode::Unsupported, message: format!("the video job needs more than {max_exchange_bytes} bytes of exchange space") };
         if end > max_exchange_bytes {
@@ -524,6 +551,8 @@ impl<'a> VideoHelper<'a> {
         }
         self.grow(end)?;
         let msg = self.jobs.open(build).map_err(|e| VideoError::Request(e.to_string()))?;
+        let plan = probe.as_ref().map(|probe| probe.plan);
+        self.active_device = probe.map(|probe| probe.block_id);
         self.vt = vt;
         self.bridge = None;
         let job = msg.job;
@@ -534,13 +563,21 @@ impl<'a> VideoHelper<'a> {
                 Some(Verdict::Opened { job: j, codec_config, delay, reorder, hardware, vt_quality_permille }) if j == job => {
                     break (codec_config, delay, reorder, hardware, vt_quality_permille);
                 }
-                Some(other) => self.unexpected(job, other)?,
+                Some(other) => self.open_reply_error(job, other, plan)?,
                 None => return Err(self.broke("the video helper did not answer encode.open in time".into())),
             }
         };
         let Some(codec_config) = base64_decode(&config) else {
             return Err(self.broke("the video helper sent a codec_config that is not base64".into()));
         };
+        let opened = Opened { job, surface, codec_config, delay, reorder, hardware, vt_quality_permille, bridge: self.bridge.take() };
+        let requested = if nvenc { self.nvenc_trial.as_deref() } else { None };
+        if !opened.matches_nvenc_trial(requested, p, picture.bit_depth) {
+            // A legacy bridge can ignore the setting or lack the new
+            // contrast evidence. Refuse the job without blocking the device.
+            self.stop(false);
+            return Err(VideoError::Job { code: ErrorCode::Unsupported, message: "missing or inconsistent NVENC trial evidence".into() });
+        }
         // Only the opened reply tells us how many outputs the encoder can hold.
         // Reserve the exact region finish will use before accepting the first input.
         let flush = Region { offset: end, len: out_len.saturating_mul(u64::from(delay) + 1) };
@@ -563,6 +600,8 @@ impl<'a> VideoHelper<'a> {
             JobState {
                 picture,
                 surface,
+                repeat_surface,
+                previous_surface: None,
                 slots,
                 flush,
                 sent: VecDeque::new(),
@@ -573,7 +612,15 @@ impl<'a> VideoHelper<'a> {
                 input_write_time: Duration::ZERO,
             },
         );
-        Ok(Opened { job, surface, codec_config, delay, reorder, hardware, vt_quality_permille, bridge: self.bridge.take() })
+        self.undispatched = Some(job);
+        Ok(opened)
+    }
+
+    /// After a failed submit, the caller can discard this session and restart
+    /// only if no input request could have reached the helper. A failed pipe
+    /// write is ambiguous, even if no acknowledgement or packet arrived.
+    pub fn no_input_dispatched(&self, job: u64) -> bool {
+        self.undispatched == Some(job)
     }
 
     /// Send one picture. Waits for a reply when the slot or byte limit is reached.
@@ -593,6 +640,15 @@ impl<'a> VideoHelper<'a> {
         self.submit_input(job, Input::Surface(bytes))
     }
 
+    /// Submit another display tick for the last surface. False means the caller
+    /// must upload the picture normally. A dispatched request is never retried.
+    pub fn repeat_surface(&mut self, job: u64) -> Result<bool, VideoError> {
+        self.alive()?;
+        let Some(previous) = self.drain(job)?.previous_surface else { return Ok(false) };
+        self.submit_input(job, Input::Repeat(previous))?;
+        Ok(true)
+    }
+
     fn submit_input(&mut self, job: u64, input: Input<'_>) -> Result<(), VideoError> {
         self.alive()?;
         input.validate(self.drain(job)?)?;
@@ -603,12 +659,15 @@ impl<'a> VideoHelper<'a> {
                 Err(e) => return Err(VideoError::Request(e.to_string())),
             }
         };
+        let surface = matches!(input, Input::Surface(_) | Input::Repeat(_));
+        let upload = !matches!(input, Input::Repeat(_));
         let start = Instant::now();
         let sent = self.write_picture(job, frame, slot, input).and_then(|request| {
-            if let Some(st) = self.state.get_mut(&job) {
+            if upload && let Some(st) = self.state.get_mut(&job) {
                 st.input_write_time = st.input_write_time.saturating_add(start.elapsed());
                 st.input_bytes += u128::from(st.picture.len);
             }
+            self.undispatched = None;
             self.send(&request, self.opts.frame_timeout)
         });
         if matches!(sent, Err(VideoError::Request(_))) {
@@ -617,6 +676,7 @@ impl<'a> VideoHelper<'a> {
         }
         sent?;
         if let Some(st) = self.state.get_mut(&job) {
+            st.previous_surface = (surface && st.repeat_surface).then_some(frame);
             st.sent.push_back(Instant::now());
         }
         Ok(())
@@ -685,6 +745,7 @@ impl<'a> VideoHelper<'a> {
             );
         }
         self.vt = None;
+        self.active_device = None;
         Ok(())
     }
 
@@ -693,7 +754,7 @@ impl<'a> VideoHelper<'a> {
     }
 
     /// Reject unsupported jobs, otherwise report whether this job also accepts surfaces.
-    fn negotiate_input(&self, p: &EncodeParams, picture: PictureLayout, hevc_cqp: Option<u8>) -> Result<bool, VideoError> {
+    fn negotiate_input(&self, p: &EncodeParams, picture: PictureLayout, hevc_cqp: Option<u8>) -> Result<(&Device, bool, bool), VideoError> {
         let depth = picture.bit_depth;
         let refuse = |why: String| Err(VideoError::Job { code: ErrorCode::Unsupported, message: why });
         let codec = match p.codec {
@@ -737,7 +798,16 @@ impl<'a> VideoHelper<'a> {
         }
         let layout = picture.surface_layout().name();
         let colour = p.colour;
-        Ok((colour.primaries, colour.transfer, colour.matrix) == (1, 1, 1) && matching.any(|caps| caps.surface_formats.iter().any(|format| format == layout)))
+        let mut surface = false;
+        if (colour.primaries, colour.transfer, colour.matrix) == (1, 1, 1) {
+            for caps in matching.filter(|caps| caps.surface_formats.iter().any(|format| format == layout)) {
+                surface = true;
+                if caps.repeat_surface {
+                    return Ok((device, true, true));
+                }
+            }
+        }
+        Ok((device, surface, false))
     }
 
     fn wait_for_reply(&mut self, job: u64) -> Result<(), VideoError> {
@@ -760,6 +830,19 @@ impl<'a> VideoHelper<'a> {
             self.unexpected(job, v)?;
         }
         self.state.get_mut(&job).ok_or_else(|| VideoError::Request("no such video job".into()))
+    }
+
+    // Only cache an actual open refusal after cancel and close succeeded.
+    // Local budget, resource and protocol failures must be retried live.
+    fn open_reply_error(&mut self, job: u64, verdict: Verdict, plan: Option<u64>) -> Result<(), VideoError> {
+        let result = self.unexpected(job, verdict);
+        if let Some(plan) = plan
+            && matches!(result, Err(VideoError::Job { code: ErrorCode::Unsupported, .. }))
+            && self.is_running()
+        {
+            blocklist::note_refusal(plan);
+        }
+        result
     }
 
     /// A refused job is cancelled and closed; the other verdicts need nothing here, their effect
@@ -845,9 +928,18 @@ impl<'a> VideoHelper<'a> {
                         };
                     }
                     if let Some(trial) = &mut self.vt
-                        && let Err(why) = trial.observe(&verdict, &receipt)
+                        && let Err(rejection) = trial.observe(&verdict, &receipt)
                     {
-                        return Err(self.broke(why.into()));
+                        match rejection {
+                            vt::Rejection::Protocol(why) => return Err(self.broke(why.into())),
+                            vt::Rejection::Budget(why) => {
+                                // A valid encode can miss a calibration. Retire
+                                // queued work without charging a device crash.
+                                self.check_stop()?;
+                                self.stop(false);
+                                return Err(VideoError::Job { code: ErrorCode::Encoder, message: why.into() });
+                            }
+                        }
                     }
                     return Ok(Some(verdict));
                 }
@@ -905,7 +997,8 @@ impl<'a> VideoHelper<'a> {
             Ok(Line::Reply(Err(why))) => Err(self.broke(why)),
             Err(RecvTimeoutError::Timeout) => Ok(None),
             Ok(Line::Closed) | Err(RecvTimeoutError::Disconnected) => {
-                std::thread::sleep(Duration::from_millis(50));
+                // EOF already failed the protocol. Do not spend the next
+                // adapter's startup budget waiting for a nicer diagnostic.
                 let status = match conn.child.try_wait() {
                     Ok(Some(s)) => s.to_string(),
                     _ => "closed its output".into(),
@@ -954,11 +1047,20 @@ impl<'a> VideoHelper<'a> {
         self.shared = None;
         let _ = conn.child.kill();
         let started = Instant::now();
-        let stopped = poll_exit(|| matches!(conn.child.try_wait(), Ok(None)), || self.opts.stop_wait.saturating_sub(started.elapsed()), std::thread::sleep);
+        let wait = self.start_by.map_or(self.opts.stop_wait, |by| self.opts.stop_wait.min(by.saturating_duration_since(started)));
+        let stopped = poll_exit(|| matches!(conn.child.try_wait(), Ok(None)), || wait.saturating_sub(started.elapsed()), std::thread::sleep);
         if !stopped {
-            log::warn!("video helper: still running {} s after it was killed; giving up on it", self.opts.stop_wait.as_secs());
+            // Dropping Child does not reap it. Keep a slow exit off the
+            // export thread, including when the probe exhausted its budget.
+            let mut child = conn.child;
+            if let Err(e) = std::thread::Builder::new().name("video-helper-reap".into()).spawn(move || {
+                let _ = child.wait();
+            }) {
+                log::warn!("video helper: could not wait for the killed child: {e}");
+            }
         }
-        if count && blocklist::note_crash(&self.block_id) {
+        let id = self.active_device.as_deref().or_else(|| self.adapter.as_ref().map(isolation::Adapter::launch_id)).unwrap_or(BLOCK_ID);
+        if count && blocklist::note_crash(id) {
             log::warn!("video helper: stopped {} times, turned off", blocklist::CRASH_LIMIT);
         }
     }
@@ -994,6 +1096,7 @@ impl<'a> VideoHelper<'a> {
             return Err(VideoError::Request("the picture does not fit the reserved slot".into()));
         };
         match input {
+            Input::Repeat(previous) => return Ok(VideoRequest::RepeatSurface { job, frame, slot, previous }),
             Input::Surface(bytes) => {
                 self.write_at(planes[0].offset, bytes)?;
                 return Ok(VideoRequest::EncodeSurface { job, frame, slot, layout: picture.surface_layout() });

@@ -470,7 +470,12 @@ impl Accelerator for Gpu {
 
     fn effects(&self, chain: &[FxStep], buf: &Buf, levels: Option<f32>) -> Option<Buf> {
         self.ctx.check_health().ok()?;
-        effects::run_chain(&mut Enc::lent(&self.ctx), chain, buf, levels)
+        effects::run_chain(&mut Enc::lent(&self.ctx), chain, buf, levels, effects::ChainMode::Atomic).map(|(_, out)| out)
+    }
+
+    fn effects_prefix(&self, chain: &[FxStep], buf: &Buf, levels: Option<f32>, original_input: bool) -> Option<(usize, Buf)> {
+        self.ctx.check_health().ok()?;
+        effects::run_chain(&mut Enc::lent(&self.ctx), chain, buf, levels, effects::ChainMode::Prefix { original_input })
     }
 
     fn raster_3d(&self, scene: &effectcraft_render::three_d::adv::Scene) -> Option<effectcraft_render::three_d::adv::Target> {

@@ -24,8 +24,9 @@ submission order, audio or timestamps.
    equal to the canvas, progressive samples, ordinary Normal blending,
    unit-scale solids, whole translations and finite unit colours. Validate
    keyed position and opacity. Exclude dependencies such as parents, masks,
-   effects, fields, shutter reads, expressions, proxies, external media,
-   retained exports and shared caches. Limit to 16 layers, 256 keys per
+   spatial effects, fields, shutter reads, expressions, proxies, external media,
+   and retained exports. A queue may supply a cache and expression host.
+   The proof detaches both services. Limit to 16 layers, 256 keys per
    animated property and 64 requests plus a possible movie predecessor.
 2. Evaluate each requested time. Translate both ends of each footprint
    before clipping. For each edge e insert floor(e/2) and ceil(e/2) in
@@ -35,7 +36,15 @@ submission order, audio or timestamps.
    edges isolate a mixed cell. Omitting the old cuts could leave an entire
    vacated rectangle undetected.
 3. On the compact image, quantize the authored solid to the resolved render
-   depth. Multiply by layer opacity, composite bottom to top with the normal
+   depth. For an enabled, flat stack of up to eight unconditional pointwise
+   effects, run the actual CPU stack once on that solid pixel at the requested
+   time. Each step reads only that input pixel, its bounded numeric or boolean
+   parameters and frame context. By induction every position in the solid has
+   the same result, including rounding after every effect. A full-size solid
+   already covers its domain, so the representative needs no buffer growth.
+   Reject a final pixel outside finite opaque unit RGBA. A parameter change
+   alone can invalidate a tile even if all footprints stay fixed.
+   Multiply by layer opacity, composite bottom to top with the normal
    raster operation, and round after each blend at that same depth. An opaque
    source replaces its finite backdrop. Composite the background through the
    negotiated packer. A byte project keeps its normal RGBA8 conversion even
@@ -61,7 +70,7 @@ submission order, audio or timestamps.
 | Demo and text titles | Decline text, shapes and nested comps. Eligibility still costs time. |
 | Cards | Best candidate for translated solids and fades. Shape cards, rounded masks or shadows decline. No assumption that a named benchmark qualifies. |
 | Moving | Separate old and new edges handle large jumps and partly clipped slides. Fractional placement or a source beyond the admitted bounds declines. |
-| Footage and heavy effects | Decline. No file or temporal read can be hidden. |
+| Footage and heavy effects | Decline media, spatial and temporal dependencies. Flat pointwise grades on solids can qualify. |
 | 4K | Fewer colour calculations can matter. A changed frame still needs full planar storage and usually a copy. |
 | Alpha | Layer opacity participates in the RGB composite. Alpha and RGBA outputs retain their existing routes. |
 | 10-bit | Native Main10 and byte-derived Ten take separate paths. One changed low bit must survive. |
@@ -80,7 +89,8 @@ can lose to parallel full draws, particularly on tiny or dense scenes.
 The added tests compare against uncached full draws, including an occluded
 fade, a sub-byte pulse in the last pixel, sliding edges, chroma-only changes,
 reordered requests and carry across a batch boundary. They also exercise
-refusals and job or converter changes. These tests have not run.
+refusals, job or converter changes, and animated grades inside a stack at
+multiple render depths. The tests do not time a complete export.
 
 For a later paired comparison, use `RUST_LOG=effectcraft_export=debug`
 to identify admitted batches. The `tiles420` line reports requested frames,

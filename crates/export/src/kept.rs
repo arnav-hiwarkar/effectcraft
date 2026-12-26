@@ -412,6 +412,49 @@ fn cut_search_keeps_the_longest_hits_and_makes_the_entire_unsearched_suffix() {
     assert_eq!(Stream::cut_with_budget(grid, &frames, &have, 9, started), [kept(0, 2), Piece::Make { start: 2, end: 9 }]);
 }
 
+#[test]
+fn repeat_preflight_preserves_every_position_across_holds_misses_and_cuts() {
+    // Exhaust 5-run histories of fresh frames, stale entries and two hit
+    // keys. Rebuild the expected timeline without using the run partition.
+    for mut code in 0..4usize.pow(5) {
+        let mut timeline = Vec::new();
+        for width in [1, 32, 2, 19, 1] {
+            timeline.extend(std::iter::repeat_n(code % 4, width));
+            code /= 4;
+        }
+        let pieces = timeline
+            .iter()
+            .enumerate()
+            .map(|(i, &key)| {
+                let start = i as u64;
+                if key == 0 { Piece::Make { start, end: start + 1 } } else { Piece::Kept { start, end: start + 1, key: key as u128 } }
+            })
+            .collect();
+        let probes = AtomicU64::default();
+        let plan = Stream::checked(pieces, |key| {
+            probes.fetch_add(1, Ordering::Relaxed);
+            key != 1
+        });
+        let mut cursor = 0;
+        for piece in plan {
+            let range = piece.range();
+            assert_eq!(range.start, cursor);
+            for frame in range.clone() {
+                let key = timeline[frame as usize];
+                let hit = match piece {
+                    Piece::Make { .. } => None,
+                    Piece::Kept { key, .. } => Some(key),
+                };
+                assert_eq!(hit, (key >= 2).then_some(key as u128));
+            }
+            cursor = range.end;
+        }
+        assert_eq!(cursor as usize, timeline.len());
+        let expected = timeline.chunk_by(|a, b| a == b).filter(|r| r[0] != 0).count();
+        assert_eq!(probes.into_inner() as usize, expected);
+    }
+}
+
 /// Allow for the dependency list, packet headers and file envelope in
 /// addition to MAX_PIECE. Unusually large entries are ordinary cache misses.
 const MAX_FILE: u64 = 96 << 20;
@@ -572,6 +615,11 @@ impl<'c, 'a> Stream<'c, 'a> {
         };
         let key = hash(|h| {
             h.write(&kept.build.to_le_bytes());
+            // Displaying LAST freezes the inter reconstruction and its CDFs.
+            // The sample entry alone cannot distinguish these two encodes.
+            if cx.av1_holds() {
+                h.write(b"av1-display-last-v1");
+            }
             if whole {
                 h.write(b"single-rate-history-v1");
                 h.write_u64(total);
@@ -745,7 +793,7 @@ impl<'c, 'a> Stream<'c, 'a> {
                 Some(f) => f.cut(&frames, &have, actions.as_mut()),
                 None => self.cut(&frames, &have),
             };
-            let pieces = self.checked(candidates);
+            let pieces = Self::checked(candidates, |key| self.kept.cache.holds_encoded(key));
             let kept: u64 = pieces.iter().filter(|p| matches!(p, Piece::Kept { .. })).map(|p| p.range().end - p.range().start).sum();
             (kept, StreamKeys { on, frames: keys, actions }, pieces)
         };
@@ -828,12 +876,19 @@ impl<'c, 'a> Stream<'c, 'a> {
     }
 
     /// `pieces` without those whose source files changed.
-    fn checked(&self, pieces: Vec<Piece>) -> Vec<Piece> {
+    /// A long hold needs just one header probe. This is a planning hint
+    /// only. Keep every position and verify each payload and its sources
+    /// again when reading, even if an earlier occurrence was a hit.
+    fn checked(pieces: Vec<Piece>, holds: impl Fn(u128) -> bool + Sync) -> Vec<Piece> {
+        let same = |a: &Piece, b: &Piece| matches!((a, b), (Piece::Kept { key: x, .. }, Piece::Kept { key: y, .. }) if x == y);
         let good: Vec<bool> = pieces
-            .par_iter()
-            .map(|p| match p {
-                Piece::Make { .. } => true,
-                Piece::Kept { key, .. } => self.kept.cache.holds_encoded(*key),
+            .par_chunk_by(same)
+            .flat_map_iter(|run| {
+                let valid = match run.first() {
+                    Some(Piece::Kept { key, .. }) => holds(*key),
+                    _ => true,
+                };
+                std::iter::repeat_n(valid, run.len())
             })
             .collect();
         let mut out: Vec<Piece> = Vec::with_capacity(pieces.len());
@@ -932,12 +987,14 @@ impl<'c, 'a> Stream<'c, 'a> {
                 #[cfg(not(target_arch = "wasm32"))]
                 if alpha.is_none() && open.epoch.is_some() {
                     let after = self.after(&open, taken);
-                    if open.append_history(self, data, key, offset, after).is_some() {
-                        return;
+                    if open.append_history(self, data, key, offset, after).is_none() {
+                        open.refuse_history();
                     }
+                } else {
+                    open.refuse_history();
                 }
+                #[cfg(target_arch = "wasm32")]
                 open.refuse_history();
-                return;
             }
         }
         if open.bytes > MAX_PIECE {
@@ -948,8 +1005,12 @@ impl<'c, 'a> Stream<'c, 'a> {
                 open.packets.push(EncodedPacket { data: bytes.to_vec(), key, offset, after });
             }
         }
+        // Do not wait for the next keyframe to seal a known closed group.
+        // A stop or a mux failure at this boundary can otherwise lose a whole
+        // GOP. Continuous rate histories and early cuts still need finish().
+        let complete = self.grid == Grid::Each || (self.independent() && self.capture_frames(open.start) == Some(open.frames));
         drop(open);
-        if self.grid == Grid::Each {
+        if complete {
             self.finish();
         }
     }

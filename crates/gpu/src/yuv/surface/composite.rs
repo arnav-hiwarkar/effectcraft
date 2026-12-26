@@ -228,7 +228,7 @@ mod tests {
                 r.accel = Some(gpu);
                 let pack = |fuse| {
                     // Exercise the same shader on adapters without direct mapping.
-                    let packing = Packing { target: Target::Surface { staged: true }, pipeline, resize: None };
+                    let packing = Packing { target: Target::StagedSurface, pipeline, resize: None };
                     let pending = start_for(&mut Enc::new(g), pipe, (w, 34), bg, conversion(format), packing, |e| {
                         if fuse {
                             let input = render(e, pipe, &r, s.cid, Tick::ZERO, (w, 34))?;
@@ -258,11 +258,13 @@ mod tests {
         let pipeline = pipe.surface_pipeline(&g.device, None).unwrap();
         for format in [Format::Nv12 { dither: false }, Format::P010Le] {
             for size in [(67, 34), (68, 33), (1, 1), (3840, 2159)] {
-                let packing = Packing { target: Target::Surface { staged: true }, pipeline, resize: None };
-                let pending = start_for(&mut Enc::new(g), pipe, size, [0.0; 3], conversion(format), packing, |_| -> Option<MovieInput> {
-                    panic!("odd surface reached the compositor")
-                });
-                assert!(pending.is_none());
+                for target in [Target::Surface, Target::StagedSurface] {
+                    let packing = Packing { target, pipeline, resize: None };
+                    let pending = start_for(&mut Enc::new(g), pipe, size, [0.0; 3], conversion(format), packing, |_| -> Option<MovieInput> {
+                        panic!("odd surface reached the compositor")
+                    });
+                    assert!(pending.is_none());
+                }
             }
         }
     }

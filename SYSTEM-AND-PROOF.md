@@ -1,6 +1,28 @@
 # TESSERA export development snapshot
 
-This branch combines work for evaluation. No build, throughput, quality or peak-memory result is available for the combination. The performance goals remain 10× for first exports, 50× for unchanged and revised exports, and half the peak resident memory. Measure all three separately.
+This branch combines work for evaluation. Fork CI and the export regression workflow report on specific revisions. Match their head SHAs to the build before interpreting any result. The performance goals remain 10× for first exports, 50× for unchanged and revised exports, and half the peak resident memory. Measure all three separately.
+
+## Verifying a revision
+
+Run the fork CI workflow on `10wh/all`. A push to that branch also starts
+the [export comparison](.github/workflows/export-bench-gate.yml). It builds
+the historical reference and candidate, then alternates five cold CPU
+pairs per scene on one runner. The reference at `a7e813c8e` needs two
+recorded build corrections for the helper workspace and worker callback.
+The candidate must build from its committed sources.
+
+The report separates the original 15 scenes from the full 20 scenes, including motion, 4K, alpha, Main10 and
+odd dimensions. Inspect the manifest, decoded outputs, per-scene medians,
+geometric mean and worst regression together. A partial run cannot
+establish a combined gain. The cold comparison does not establish deep
+source precision, device quality, or warm revision performance.
+
+With `EFFECTCRAFT_GOP_HOLDS=1` eligible generated artwork can now share
+a returning pose across nonadjacent requests in one parallel CPU batch.
+A request with an unknown picture key keeps its own render slot. Kept
+exports copy the representative frame's read log to every duplicate.
+The encoder still receives every frame in order. Reject this optimization
+on any plane mismatch, missing source record or sustained dense slowdown.
 
 ## Choosing a path on the integrated branch
 

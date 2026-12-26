@@ -2,6 +2,10 @@
 //! movie writer (`hvc1` / `av01` sample entries) and AV1 in WebM, configured from the Output
 //! Module's [`VideoCodecOptions`].
 
+mod changes;
+mod hold;
+
+use changes::Changes;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -62,6 +66,8 @@ type StockResult = std::result::Result<(Vec<u8>, bool, Option<usize>), String>;
 /// is linked, Rust prefers its inherent method for nonempty proposals. Use
 /// the ordinary entry point explicitly for empty input and cache catch-up.
 trait StockHevc {
+    const RENDER_HINTS: bool = false;
+
     fn encode_with_render_hints(&mut self, frame: &craft_video::hevc::Frame<'_>, regions: &[Region]) -> StockResult;
 }
 
@@ -69,6 +75,12 @@ impl StockHevc for craft_video::hevc::Encoder {
     fn encode_with_render_hints(&mut self, frame: &craft_video::hevc::Frame<'_>, _: &[Region]) -> StockResult {
         self.encode(frame).map(|p| (p.data, p.keyframe, None)).map_err(|e| e.to_string())
     }
+}
+
+/// The optional codec advertises the same capability alongside its inherent
+/// encode method. Never build a per-picture search plane for the stock pin.
+pub(crate) fn render_hints_available() -> bool {
+    craft_video::hevc::Encoder::RENDER_HINTS
 }
 
 fn encode_hevc(p: &Planes<u16>, enc: &mut craft_video::hevc::Encoder, w: usize, regions: &[Region]) -> Result<Packet> {
@@ -111,10 +123,30 @@ impl HevcPlanes<'_> {
 }
 
 struct CachedFrame {
+    // Either the complete input or the first picture that changes refer to.
     input: Arc<Planes<u16>>,
+    changes: Option<Arc<Changes>>,
     packet: Packet,
-    // Cumulative payload size, so truncating to a matching prefix also restores the budget.
+    // Cumulative payload and any reconstruction scratch reservation, so truncating to a matching prefix also restores the budget.
     bytes: usize,
+}
+
+impl CachedFrame {
+    fn matches(&self, p: &Planes<u16>) -> bool {
+        match &self.changes {
+            Some(changes) => changes.matches(&self.input, p),
+            None => self.input.as_ref() == p,
+        }
+    }
+
+    fn reconstruct<'a>(&'a self, scratch: &'a mut Planes<u16>) -> &'a Planes<u16> {
+        if let Some(changes) = &self.changes {
+            changes.restore(&self.input, scratch);
+            scratch
+        } else {
+            &self.input
+        }
+    }
 }
 
 /// Just the preceding complete GOP, replaced in place on a miss. All settings and the
@@ -152,15 +184,28 @@ impl GopCache {
         let p = picture.planes();
         let last = self.frames.last();
         let mut bytes = last.map_or(0, |f| f.bytes).saturating_add(packet.data.len());
-        let held = last.filter(|f| f.input.as_ref() == p);
-        if held.is_none() {
-            bytes = bytes.saturating_add((p.y.len() + p.u.len() + p.v.len()) * size_of::<u16>());
-        }
-        if bytes > budget {
+        let Some(available) = budget.checked_sub(bytes) else { return false };
+        let full = (p.y.len() + p.u.len() + p.v.len()) * size_of::<u16>();
+        // Reserve a single reusable catch-up picture with the first patch.
+        let reserve = if self.frames.iter().any(|f| f.changes.is_some()) { 0 } else { full };
+        let (input, changes) = if let Some(held) = last.filter(|f| f.matches(p)) {
+            (Arc::clone(&held.input), held.changes.clone())
+        } else if let Some(first) = self.frames.first()
+            // Avoid scanning small groups that fit already. Give up quickly
+            // on dense motion. A full picture may still fit after a hold.
+            && full > budget / self.interval as usize
+            && let Some(room) = available.checked_sub(reserve)
+            && let Some(delta) = Changes::between(&first.input, p, room.min(full / 16))
+        {
+            bytes += reserve + delta.bytes();
+            (Arc::clone(&first.input), Some(Arc::new(delta)))
+        } else if full <= available {
+            bytes += full;
+            (picture.retain(), None)
+        } else {
             return false;
-        }
-        let input = held.map_or_else(|| picture.retain(), |f| Arc::clone(&f.input));
-        self.frames.push(CachedFrame { input, packet: packet.clone(), bytes });
+        };
+        self.frames.push(CachedFrame { input, changes, packet: packet.clone(), bytes });
         true
     }
 }
@@ -254,18 +299,19 @@ impl VideoEncoder for Hevc<'_> {
                 self.gop = None;
             } else if gop.frames.len() == gop.interval as usize {
                 let pos = (index % gop.interval) as usize;
-                if gop.frames[pos].input.as_ref() == p {
+                if gop.frames[pos].matches(p) {
                     if pos + 1 == gop.frames.len() {
                         gop.misses = 0;
                     }
                     return Ok(vec![gop.frames[pos].packet.clone()]);
                 }
                 // No progress call can interrupt this catch-up, so it watches the stop request.
+                let mut scratch = Planes::default();
                 for f in &gop.frames[..pos] {
                     if self.stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
                         return Err(ExportError::Cancelled);
                     }
-                    encode_hevc(&f.input, &mut self.enc, w, &[])?;
+                    encode_hevc(f.reconstruct(&mut scratch), &mut self.enc, w, &[])?;
                 }
                 gop.frames.truncate(pos);
                 gop.misses += 1;
@@ -296,6 +342,7 @@ pub(crate) struct Av1 {
     bits: u8,
     codes: Codes,
     planes: Words,
+    hold: Option<hold::Hold>,
 }
 
 /// The AV1 encoder settings for an output module.
@@ -319,7 +366,15 @@ impl Av1 {
         (cfg.color_primaries, cfg.transfer_characteristics, cfg.matrix_coefficients) = (codes.primaries, codes.transfer, codes.matrix);
         let bits = cfg.bit_depth;
         let enc = craft_video::av1::Encoder::new(cfg).map_err(enc_err)?;
-        Ok(Av1 { enc, w, h, bits, codes, planes: Words::default() })
+        Ok(Av1 { enc, w, h, bits, codes, planes: Words::default(), hold: None })
+    }
+
+    pub(crate) fn for_job(job: &crate::Cx<'_>, w: u32, h: u32, rate: FrameRate, codes: Codes) -> Result<Self> {
+        let mut av1 = Self::new(w, h, rate, job.output, codes)?;
+        if job.av1_holds() {
+            av1.hold = hold::Hold::new(&av1.enc, job.options.cache_budget);
+        }
+        Ok(av1)
     }
     /// The `av1C` record (also the WebM CodecPrivate).
     pub(crate) fn av1c(&self) -> Vec<u8> {
@@ -345,11 +400,19 @@ impl VideoEncoder for Av1 {
     }
     fn encode_with_priors(&mut self, pixels: &Pixels, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
         let frame = pixels.planes(self.bits, self.w, self.h)?;
+        if let Some(hold) = &mut self.hold
+            && let Some(packet) = hold.display(&mut self.enc, index, &frame, &self.planes.buf)?
+        {
+            return Ok(vec![packet]);
+        }
         let w = self.w as usize;
         let shared = hints.and_then(|h| h.shared(pixels, index, (self.w, self.h)));
         let p = self.planes.prepare(&frame, shared);
-        let frame = craft_video::av1::Frame { y: &p.y, u: &p.u, v: &p.v, y_stride: w, uv_stride: w.div_ceil(2) };
-        let pk = self.enc.encode(&frame).map_err(enc_err)?;
+        let input = craft_video::av1::Frame { y: &p.y, u: &p.u, v: &p.v, y_stride: w, uv_stride: w.div_ceil(2) };
+        let pk = self.enc.encode(&input).map_err(enc_err)?;
+        if let Some(hold) = &mut self.hold {
+            hold.observe(index, &pk, &frame, &mut self.planes.buf);
+        }
         Ok(vec![Packet { data: pk.data, key: pk.keyframe, cto: 0 }])
     }
     fn flush(&mut self) -> Result<Vec<Packet>> {
@@ -521,6 +584,53 @@ mod tests {
         packet.key = false;
         assert!(cache.remember(HevcPlanes::Borrowed(&input()), &packet, budget));
         assert!(!cache.remember(HevcPlanes::Borrowed(&input()), &packet, budget));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn sparse_gop_replay_and_chroma_divergence_match_continuous_packets() {
+        let mut om = OutputModule::for_format(effectcraft_project::render_queue::OutputFormat::Hevc);
+        om.codec.rate_control = RateControlMode::Quality;
+        om.codec.profile = CodecProfile::Main10;
+        om.keyframe_interval = 6;
+        let codes = Codes { primaries: 1, transfer: 1, matrix: 1 };
+        let mut movie = Hevc::new(128, 80, FrameRate::new(30, 1), &om, codes, 18, None).unwrap();
+        let mut reference = craft_video::hevc::Encoder::new(movie.enc.config().clone()).unwrap();
+        // Scale the budget down to three full pictures, including scratch.
+        let budget = 3 * 128 * 80 * 3;
+        let mut cache = GopCache::new(movie.enc.config(), 18).unwrap();
+        for i in 0..18 {
+            let mut p = Planes { y: vec![96; 128 * 80], u: vec![512; 64 * 40], v: vec![512; 64 * 40] };
+            let pos = i % 6;
+            p.y[pos * 128..pos * 128 + 18].fill(800);
+            p.u[pos] += pos as u16;
+            p.v[63] += u16::from(i == 17);
+            let frame = craft_video::hevc::Frame { y: &p.y, u: &p.u, v: &p.v, y_stride: 128, uv_stride: 64 };
+            let expected = reference.encode(&frame).unwrap();
+            let p = Arc::new(p);
+            let packets = movie.encode(&Pixels::Hevc10(Arc::clone(&p)), i as u64).unwrap();
+            assert_eq!(packets.len(), 1);
+            let actual = &packets[0];
+            assert_eq!((&actual.data, actual.key, actual.cto), (&expected.data, expected.keyframe, 0), "picture {i}");
+            if i < 6 {
+                assert!(cache.remember(HevcPlanes::Shared(&p), actual, budget));
+                if i == 5 {
+                    std::mem::swap(movie.gop.as_mut().unwrap(), &mut cache);
+                }
+            }
+        }
+        // The second group hit in full. The last required five catch-up
+        // submissions and a fresh encode even for a one-code chroma change.
+        let p = Planes { y: vec![96; 128 * 80], u: vec![512; 64 * 40], v: vec![512; 64 * 40] };
+        let probe = craft_video::hevc::Frame { y: &p.y, u: &p.u, v: &p.v, y_stride: 128, uv_stride: 64 };
+        assert_eq!(movie.enc.encode(&probe).unwrap().pts, 12);
+        assert!(movie.gop.as_ref().unwrap().frames.last().unwrap().matches(&{
+            let mut last = p;
+            last.y[640..658].fill(800);
+            last.u[5] += 5;
+            last.v[63] += 1;
+            last
+        }));
     }
 
     #[test]

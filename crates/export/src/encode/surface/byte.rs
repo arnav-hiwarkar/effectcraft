@@ -43,6 +43,45 @@ impl ByteSurface {
         Some(dst)
     }
 
+    fn pair(self, rows: (&[[u8; 4]], &[[u8; 4]]), y: &mut [u8], uv: &mut [u8], x: usize) {
+        match self {
+            Self::Nv12 => write_pair(rows, y, uv, x, |v| [whole(v + 0.5) as u8]),
+            // Scale before rounding. Widening a rounded YUV8 code loses information.
+            Self::P010Le => write_pair(rows, y, uv, x, |v| ((whole(4.0 * v + 0.5) as u16) << 6).to_le_bytes()),
+        }
+    }
+
+    pub(in crate::encode) fn pack_rows(self, rows: &effectcraft_render::ByteRows<'_>) -> Option<Vec<u8>> {
+        let (w, h) = rows.size();
+        let stride = self.stride(w)?;
+        let len = self.byte_len(w, h)?;
+        let mut dst = Vec::new();
+        dst.try_reserve_exact(len).ok()?;
+        dst.resize(len, 0);
+        let (y, uv) = dst.split_at_mut(len / 3 * 2);
+        // Convert one background cell. Repeat its high-aligned words as
+        // bytes so P010 and NV12 use the same copy operation at any pitch.
+        let blank = [rows.background(); 2];
+        let cell_stride = self.stride(2)?;
+        let mut template = [0; 12];
+        let (bg_y, bg_uv) = template[..3 * cell_stride].split_at_mut(2 * cell_stride);
+        self.pair((&blank, &blank), bg_y, bg_uv, 0);
+        let bg_y = bg_y.repeat(w as usize / 2);
+        let bg_uv = bg_uv.repeat(w as usize / 2);
+        let pairs = y.par_chunks_exact_mut(2 * stride).zip(uv.par_chunks_exact_mut(stride));
+        pairs.enumerate().for_each_init(Vec::new, |scratch, (i, (y, uv))| {
+            let cols = rows.draw_pair(i, scratch);
+            if cols.len() != w as usize {
+                y.copy_from_slice(&bg_y);
+                uv.copy_from_slice(&bg_uv);
+            }
+            if !cols.is_empty() {
+                self.pair(scratch.split_at(cols.len()), y, uv, cols.start);
+            }
+        });
+        Some(dst)
+    }
+
     pub(in crate::encode) fn patch(self, old: &[u8], rgba: &[u8], rect: PxRect, w: u32) -> Option<Vec<u8>> {
         // Earlier held frames may still be queued for submission.
         let mut dst = old.to_vec();
@@ -72,11 +111,7 @@ impl ByteSurface {
         let uv = uv[top / 2 * stride..end / 2 * stride].par_chunks_exact_mut(stride);
         y.zip(uv).zip(rgba.par_chunks_exact(pair)).for_each(|((y, uv), src)| {
             let rows = src.as_chunks::<4>().0.split_at(width);
-            match self {
-                Self::Nv12 => write_pair(rows, y, uv, x, |v| [whole(v + 0.5) as u8]),
-                // Scale before rounding. Widening a rounded YUV8 code loses information.
-                Self::P010Le => write_pair(rows, y, uv, x, |v| ((whole(4.0 * v + 0.5) as u16) << 6).to_le_bytes()),
-            }
+            self.pair(rows, y, uv, x);
         });
         Some(())
     }

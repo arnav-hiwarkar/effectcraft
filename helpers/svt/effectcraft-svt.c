@@ -84,14 +84,70 @@ static void open_stream(void) {
     cfg.look_ahead_distance = 0;
     require(svt_av1_enc_set_parameter(encoder, &cfg) == EB_ErrorNone);
     require(svt_av1_enc_init(encoder) == EB_ErrorNone);
-    EbBufferHeaderType *header = NULL;
-    require(svt_av1_enc_stream_header(encoder, &header) == EB_ErrorNone);
-    require(header && header->p_buffer && header->n_filled_len && header->n_filled_len <= 4096);
-    // Echo the accepted request. This is not an effective-settings readback.
+}
+
+static void submit(uint8_t *base, uint32_t i) {
+    uint32_t w = plan[WIDTH], y = w * plan[HEIGHT], stride = y + y / 2;
+    EbSvtIOFormat image = {
+        .luma = base, .cb = base + y, .cr = base + y + y / 4,
+        .y_stride = w, .cb_stride = w / 2, .cr_stride = w / 2
+    };
+    EbBufferHeaderType input = {
+        .size = sizeof input, .p_buffer = (uint8_t *)&image,
+        .n_filled_len = stride, .n_alloc_len = stride,
+        .pts = i, .pic_type = EB_AV1_INVALID_PICTURE
+    };
+    // The pinned API imports the picture during this call. A backend
+    // retaining the source pointers would need a separate release hook.
+    require(svt_av1_enc_send_picture(encoder, &input) == EB_ErrorNone);
+}
+
+static void end_input(void) {
+    EbBufferHeaderType eos = { .size = sizeof eos, .flags = EB_BUFFERFLAG_EOS };
+    require(svt_av1_enc_send_picture(encoder, &eos) == EB_ErrorNone);
+}
+
+static void close_stream(void) {
+    require(svt_av1_enc_deinit(encoder) == EB_ErrorNone);
+    require(svt_av1_enc_deinit_handle(encoder) == EB_ErrorNone);
+    encoder = NULL;
+}
+
+static EbBufferHeaderType *receive_packet(int done, int *eos) {
+    EbBufferHeaderType *out = NULL;
+    require(svt_av1_enc_get_packet(encoder, &out, done) == EB_ErrorNone && out);
+    require(!(out->flags & (EB_BUFFERFLAG_ERROR_MASK | EB_BUFFERFLAG_SHOW_EXT | EB_BUFFERFLAG_IS_ALT_REF)));
+    *eos = (out->flags & EB_BUFFERFLAG_EOS) != 0;
+    require(out->n_filled_len ? out->p_buffer != NULL : *eos);
+    return out;
+}
+
+// SVT 4.0.0's pre-input stream_header can differ from the actual sequence
+// OBU. Probe one flat picture with identical settings in a separate instance.
+// The new slots are zero-filled and the host waits for the open receipt.
+// The host extracts av1C and still requires all real sequence OBUs to match.
+static void probe_and_open(uint8_t *slots) {
+    uint8_t sample[4096];
+    uint32_t length = 0;
+    open_stream();
+    submit(slots, 0);
+    end_input();
+    int eos = 0;
+    while (!eos) {
+        EbBufferHeaderType *out = receive_packet(1, &eos);
+        if (out->n_filled_len) {
+            require(!length && !out->pts && out->n_filled_len <= sizeof sample);
+            length = out->n_filled_len;
+            memcpy(sample, out->p_buffer, length);
+        }
+        svt_av1_enc_release_out_buffer(&out);
+    }
+    require(length);
+    close_stream();
+    open_stream();
     for (unsigned i = 0; i < WORDS; ++i) send_word(plan[i]);
-    send_word(header->n_filled_len);
-    send_bytes(header->p_buffer, header->n_filled_len);
-    require(svt_av1_enc_stream_header_release(header) == EB_ErrorNone);
+    send_word(length);
+    send_bytes(sample, length);
 }
 
 // The low-delay receive API may block. Keep input moving while it does.
@@ -106,14 +162,10 @@ static void *drain(void *unused) {
     uint32_t count = 0;
     int eos = 0;
     while (!eos) {
-        EbBufferHeaderType *out = NULL;
-        EbErrorType result = svt_av1_enc_get_packet(encoder, &out, count == plan[FRAMES]);
-        require(result == EB_ErrorNone && out);
-        require(!(out->flags & (EB_BUFFERFLAG_ERROR_MASK | EB_BUFFERFLAG_SHOW_EXT | EB_BUFFERFLAG_IS_ALT_REF)));
-        eos = (out->flags & EB_BUFFERFLAG_EOS) != 0;
+        EbBufferHeaderType *out = receive_packet(count == plan[FRAMES], &eos);
         if (out->n_filled_len) {
             require(count < plan[FRAMES] && out->pts == (int64_t)count);
-            require(out->p_buffer && out->n_filled_len <= (16u << 20));
+            require(out->n_filled_len <= (16u << 20));
             require(!pthread_mutex_lock(&lock));
             while (consumed <= count) require(!pthread_cond_wait(&released, &lock));
             send_word(PACKET);
@@ -121,8 +173,6 @@ static void *drain(void *unused) {
             send_word(out->n_filled_len);
             send_bytes(out->p_buffer, out->n_filled_len);
             require(!pthread_mutex_unlock(&lock));
-        } else {
-            require(eos);
         }
         svt_av1_enc_release_out_buffer(&out);
     }
@@ -143,40 +193,34 @@ int main(void) {
     require(plan[FRAMES] && plan[FRAMES] <= 10000000 && plan[KEYINT] && plan[KEYINT] <= 100000);
     require(plan[KBPS] >= 50 && plan[KBPS] <= 100000 && (plan[LEVEL] == 1 || plan[LEVEL] == 2));
     uint32_t y = w * h, stride = y + y / 2;
+#ifdef SVT_TEST_KEEP_SLOTS
+    // No-reuse oracle only. Keep every input intact through deinit.
+    require(plan[FRAMES] <= 18);
+    const uint32_t slot_count = plan[FRAMES];
+#else
+    const uint32_t slot_count = 2;
+#endif
     struct stat st;
-    require(!fstat(STDIN_FILENO, &st) && S_ISREG(st.st_mode) && st.st_size == 2 * stride);
-    uint8_t *slots = mmap(NULL, 2 * stride, PROT_READ, MAP_SHARED, STDIN_FILENO, 0);
+    require(!fstat(STDIN_FILENO, &st) && S_ISREG(st.st_mode) && st.st_size == slot_count * stride);
+    uint8_t *slots = mmap(NULL, slot_count * stride, PROT_READ, MAP_SHARED, STDIN_FILENO, 0);
     require(slots != MAP_FAILED);
-    open_stream();
+    probe_and_open(slots);
     pthread_t reader;
     require(!pthread_create(&reader, NULL, drain, NULL));
     for (uint32_t i = 0; i < plan[FRAMES]; ++i) {
         require(receive_word() == i);
-        uint8_t *base = slots + (i % 2) * stride;
-        EbSvtIOFormat image = {
-            .luma = base, .cb = base + y, .cr = base + y + y / 4,
-            .y_stride = w, .cb_stride = w / 2, .cr_stride = w / 2
-        };
-        EbBufferHeaderType input = {
-            .size = sizeof input, .p_buffer = (uint8_t *)&image,
-            .n_filled_len = stride, .n_alloc_len = stride,
-            .pts = i, .pic_type = EB_AV1_INVALID_PICTURE
-        };
-        // The pinned API imports the picture during this call. A backend
-        // retaining the source pointers would need a separate release hook.
-        require(svt_av1_enc_send_picture(encoder, &input) == EB_ErrorNone);
+        uint8_t *base = slots + (i % slot_count) * stride;
+        submit(base, i);
         require(!pthread_mutex_lock(&lock));
         send_word(CONSUMED);
         send_word(consumed++);
         require(!pthread_cond_signal(&released));
         require(!pthread_mutex_unlock(&lock));
     }
-    EbBufferHeaderType eos = { .size = sizeof eos, .flags = EB_BUFFERFLAG_EOS };
-    require(svt_av1_enc_send_picture(encoder, &eos) == EB_ErrorNone);
+    end_input();
     require(!pthread_join(reader, NULL));
-    require(svt_av1_enc_deinit(encoder) == EB_ErrorNone);
-    require(svt_av1_enc_deinit_handle(encoder) == EB_ErrorNone);
-    require(!munmap(slots, 2 * stride));
+    close_stream();
+    require(!munmap(slots, slot_count * stride));
     send_word(END);
     send_word(consumed);
     return 0;

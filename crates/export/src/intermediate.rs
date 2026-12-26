@@ -1,12 +1,14 @@
-//! Opt-in whole-movie reuse. Only a completed export can mint an intermediate.
+//! Opt-in whole-movie and frame-range reuse. Only a completed export can mint an intermediate.
 //! Keep its exact settings alongside its bytes: a MOV cannot tell us, for example,
 //! the working depth of the composition that produced it.
 
 use std::io::Write;
+use std::ops::Range;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
-use effectcraft_project::{Comp, ItemKind, LayerSource, Project, ProjectSettings, build};
+use craft_media::isobmff::{self, Brand, Mp4Writer, Sample, TrackConfig, TrackKind, WriteSample, WriterOptions};
+use effectcraft_project::{Comp, ItemKind, Layer, LayerSource, Project, ProjectSettings, build};
 use effectcraft_time::{FrameRate, Tick};
 
 use crate::pipeline::Stage;
@@ -66,7 +68,8 @@ impl ProResIntermediate {
     }
 
     /// Export an imported intermediate. A strict job with an untouched source
-    /// and identical output can preserve all its original compressed samples.
+    /// and identical output can preserve the original compressed samples of
+    /// the entire movie, a frame-aligned range or straight cuts of that movie.
     /// Any miss uses the ordinary export pipeline. The timing receipt identifies
     /// passthrough separately from an encode or a disk-cache hit.
     pub async fn export(&self, job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
@@ -82,32 +85,31 @@ impl ProResIntermediate {
         .await
     }
 
-    fn matches(&self, job: &Job<'_>, comp: &Comp) -> bool {
+    fn matches_recipe(&self, job: &Job<'_>) -> bool {
         let (w, h) = self.size;
-        if !job.options.strict_footage
-            || job.options.staged_timeline
-            || job.options.hardware.is_some()
-            || job.options.log == RenderLog::PlusPerFrameInfo
-            || *job.output != self.output
-            || *job.settings != self.settings
-            || job.project.settings != self.project
-            || job.nested_switches != self.nested_switches
-            || self.project.working_space.is_some()
-            || self.project.output_space.is_some()
-            || self.output.channels != Channels::Rgb
-            || self.output.prores_profile.is_4444()
-            || self.output.crop.enabled
-            || self.output.resize.enabled
-            || !w.is_multiple_of(2)
-            || !h.is_multiple_of(2)
-            || !matches!(self.settings.time_span, TimeSpan::WorkArea | TimeSpan::LengthOfComp)
-            || self.settings != (RenderSettings { time_span: self.settings.time_span, ..Default::default() })
-            || comp.layers.len() != 1
-            || job.project.item(job.comp).is_none_or(|item| item.proxy.is_some())
-        {
-            return false;
-        }
-        let layer = &comp.layers[0];
+        job.options.strict_footage
+            && !job.options.staged_timeline
+            && job.options.hardware.is_none()
+            && job.options.log != RenderLog::PlusPerFrameInfo
+            && *job.output == self.output
+            && *job.settings == (RenderSettings { time_span: job.settings.time_span, ..self.settings.clone() })
+            && job.project.settings == self.project
+            && job.nested_switches == self.nested_switches
+            && self.project.working_space.is_none()
+            && self.project.output_space.is_none()
+            && self.output.channels == Channels::Rgb
+            && !self.output.prores_profile.is_4444()
+            && !self.output.crop.enabled
+            && !self.output.resize.enabled
+            && w.is_multiple_of(2)
+            && h.is_multiple_of(2)
+            && matches!(self.settings.time_span, TimeSpan::WorkArea | TimeSpan::LengthOfComp)
+            && self.settings == (RenderSettings { time_span: self.settings.time_span, ..Default::default() })
+            && job.project.item(job.comp).is_some_and(|item| item.proxy.is_none())
+    }
+
+    fn matches_source(&self, job: &Job<'_>, comp: &Comp) -> bool {
+        let Some(layer) = comp.layers.first() else { return false };
         let LayerSource::Footage { item } = layer.source else { return false };
         let Some(source) = job.project.item(item).filter(|i| i.proxy.is_none()) else { return false };
         let ItemKind::Footage(f) = &source.kind else { return false };
@@ -123,47 +125,184 @@ impl ProResIntermediate {
         {
             return false;
         }
-        // Build the exact identity layer, including the entire property tree.
-        // Unknown additions, expressions and animation all cause a miss. Only
-        // accept the builder's original contiguous IDs and leave ample room
-        // for its allocations even when the file contains extreme IDs.
-        if layer.id.0 > u64::MAX / 2 {
-            return false;
+        job.footage.matches_movie(item, f, &self.movie)
+    }
+
+    fn plain_layers(&self, job: &Job<'_>, comp: &Comp) -> bool {
+        let Some(first) = comp.layers.first() else { return false };
+        let LayerSource::Footage { item } = first.source else { return false };
+        let Some(source) = job.project.item(item) else { return false };
+        let mut expected = Comp::new(self.size.0, self.size.1, self.rate, comp.duration);
+        expected.work_area = comp.work_area;
+        // Rebuild each layer against the same empty comp. Only its timing
+        // may differ. Check the entire tree, including all switches, IDs,
+        // effects, expressions and any future additions to the layer model.
+        let mut project = Project::default();
+        for layer in &comp.layers {
+            if layer.source != first.source || layer.id.0 > u64::MAX / 2 {
+                return false;
+            }
+            project.next_id = layer.id.0;
+            let mut plain = build::layer(&mut project, &expected, &layer.name, layer.source.clone(), self.size, None);
+            plain.label = source.label;
+            plain.start_time = layer.start_time;
+            plain.in_point = layer.in_point;
+            plain.out_point = layer.out_point;
+            if *layer != plain {
+                return false;
+            }
         }
-        let mut expected = Comp::new(w, h, self.rate, f.duration);
-        let mut project = Project { next_id: layer.id.0, ..Default::default() };
-        let mut plain = build::layer(&mut project, &expected, &layer.name, layer.source.clone(), self.size, None);
-        plain.label = source.label;
-        expected.layers.push(plain);
-        *comp == expected && job.footage.matches_movie(item, f, &self.movie)
+        expected.layers = comp.layers.clone();
+        *comp == expected
+    }
+
+    fn frame(&self, t: Tick) -> Option<usize> {
+        let index = self.rate.frame_at(t);
+        usize::try_from(index).ok().filter(|_| self.rate.tick_of(index) == t)
+    }
+
+    fn source_range(&self, layer: &Layer, start: Tick, end: Tick) -> Option<Range<usize>> {
+        // With fractional ticks per frame, subtracting a rounded offset
+        // could cross a sample boundary somewhere inside the cut.
+        let offset = layer.start_time;
+        if offset != Tick::ZERO && (self.rate.frame_duration() != self.rate.tick_of(1) || self.rate.snap(offset) != offset) {
+            return None;
+        }
+        let source = |t: Tick| self.frame(Tick(t.0.checked_sub(offset.0)?));
+        // Refuse any layer that relies on clamping or looping at either end,
+        // even if the output work area happens to hide the overrun.
+        source(layer.in_point)?;
+        if source(layer.out_point)? as u64 > self.frames {
+            return None;
+        }
+        Some(source(start)?..source(end)?)
+    }
+
+    fn cuts(&self, comp: &Comp, span: (Tick, Tick), total: u64) -> Option<Vec<Range<usize>>> {
+        let (mut cursor, end) = span;
+        let frames = self.frame(end)?.checked_sub(self.frame(cursor)?)?;
+        if frames == 0 || frames as u64 != total {
+            return None;
+        }
+        let mut layers: Vec<_> = comp.layers.iter().collect();
+        layers.sort_unstable_by_key(|layer| layer.in_point);
+        let mut cuts: Vec<Range<usize>> = Vec::new();
+        for layer in layers {
+            let start = layer.in_point.max(span.0);
+            let stop = layer.out_point.min(end);
+            if start >= stop {
+                continue;
+            }
+            // Exactly one picture must cover every instant. Sorting by
+            // timeline position makes stack order irrelevant for hard cuts.
+            if start != cursor {
+                return None;
+            }
+            let range = self.source_range(layer, start, stop)?;
+            if let Some(last) = cuts.last_mut()
+                && last.end == range.start
+            {
+                last.end = range.end;
+            } else {
+                cuts.push(range);
+            }
+            cursor = stop;
+        }
+        (cursor == end).then_some(cuts)
+    }
+
+    fn payload(&self, sample: &Sample) -> Option<&[u8]> {
+        let start = usize::try_from(sample.offset).ok()?;
+        self.movie.get(start..start.checked_add(sample.size as usize)?)
+    }
+
+    // Only our own progressive, constant-rate output can reach here. Check the
+    // actual table before opening a destination so an unexpected edit, delay
+    // or sample description change falls back to ordinary rendering.
+    fn remux(&self, cx: &Cx<'_>, path: &str, cuts: &[Range<usize>]) -> Result<Option<u64>> {
+        let Ok(movie) = isobmff::open(self.movie.as_ref()) else { return Ok(None) };
+        let [track] = movie.tracks.as_slice() else { return Ok(None) };
+        let [entry] = track.entries.as_slice() else { return Ok(None) };
+        if track.kind != TrackKind::Video
+            || !track.edits.is_empty()
+            || i64::from(track.timescale) != self.rate.num
+            || track.samples.len() as u64 != self.frames
+        {
+            return Ok(None);
+        }
+        let mut runs = Vec::with_capacity(cuts.len());
+        for range in cuts {
+            let Some(samples) = track.samples.get(range.clone()) else { return Ok(None) };
+            if range.clone().zip(samples).any(|(index, s)| {
+                !s.is_sync
+                    || s.description_index != 1
+                    || s.size == 0
+                    || i64::from(s.duration) != self.rate.den
+                    || s.pts != s.dts
+                    || (index as i64).checked_mul(self.rate.den) != Some(s.dts)
+                    || self.payload(s).is_none()
+            }) {
+                return Ok(None);
+            }
+            runs.push(samples);
+        }
+
+        // The source movie clock may fit its total duration but round the
+        // shorter cut. The native track clock represents every frame exactly.
+        let mut opts = WriterOptions::new(Brand::Mov);
+        opts.movie_timescale = track.timescale;
+        let mut file = cx.create(path)?;
+        let mut mux = Mp4Writer::new(&mut file, opts).map_err(io)?;
+        let video = mux.add_track(TrackConfig::new(entry.clone(), track.timescale)).map_err(io)?;
+        for sample in runs.into_iter().flatten() {
+            if stopped(cx) {
+                return Err(ExportError::Cancelled);
+            }
+            let data = self.payload(sample).ok_or_else(|| io("Missing intermediate sample"))?;
+            mux.write_sample(video, WriteSample { data, duration: sample.duration, composition_offset: 0, is_sync: true }).map_err(io)?;
+        }
+        mux.finish().map_err(io)?;
+        file.finish().map(Some)
     }
 
     pub(crate) fn try_copy(&self, cx: &Cx<'_>, comp: &Comp, st: &mut State<'_>) -> Result<Option<Report>> {
-        if st.total != self.frames || !self.matches(cx.job, comp) {
+        if !self.matches_recipe(cx.job) || !self.plain_layers(cx.job, comp) {
             return Ok(None);
         }
-        let stopped = || cx.options.stop.is_some_and(|flag| flag.load(Ordering::Relaxed));
+        let Some(cuts) = self.cuts(comp, cx.settings.span(comp), st.total) else { return Ok(None) };
+        if !self.matches_source(cx.job, comp) {
+            return Ok(None);
+        }
         let (w, h) = self.size;
         let path = cx.place_stream(w, h, st.total, self.rate.as_f64(), false);
+        let whole = matches!(cuts.as_slice(), [range] if range.start == 0 && range.end as u64 == self.frames);
         let bytes = cx.timed(Stage::Write, || {
+            if !whole {
+                return self.remux(cx, &path, &cuts);
+            }
             let mut file = cx.create(&path)?;
             file.check_size(self.movie.len() as u64)?;
             for part in self.movie.chunks(1 << 20) {
-                if stopped() {
+                if stopped(cx) {
                     return Err(ExportError::Cancelled);
                 }
                 file.write_all(part).map_err(io)?;
             }
-            file.finish()
+            file.finish().map(Some)
         })?;
-        st.advance(self.frames)?;
-        if stopped() {
+        let Some(bytes) = bytes else { return Ok(None) };
+        st.advance(st.total)?;
+        if stopped(cx) {
             return Err(ExportError::Cancelled);
         }
-        if !self.matches(cx.job, comp) {
+        if !self.matches_source(cx.job, comp) {
             return Err(io("Source changed while copying the intermediate"));
         }
-        let _ = cx.passed_through.set(());
+        let _ = cx.passed_through.set(if whole { "original MOV bytes" } else { "remuxed original samples" });
         Ok(Some(Report { path, bytes, ..Default::default() }))
     }
+}
+
+fn stopped(cx: &Cx<'_>) -> bool {
+    cx.options.stop.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }

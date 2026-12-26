@@ -42,6 +42,7 @@ const MODULES: &[(&[&str], FxApply)] = &[
 ];
 
 /// A layer buffer on the GPU (see [`Buf`]).
+#[derive(Clone)]
 pub(crate) struct GBuf {
     pub img: GpuImage,
     pub offset: [f64; 2],
@@ -104,10 +105,46 @@ impl GBuf {
     }
 }
 
+/// Keep a handle to the last valid texture until the next effect and its depth
+/// conversion both succeed. Cloning a GBuf shares its GPU lease, not its pixels.
+fn advance(e: &mut Enc, chain: &[FxStep], b: &mut GBuf, levels: Option<f32>, resident_only: bool, original: Option<&GBuf>) -> usize {
+    e.take_missing();
+    for (i, step) in chain.iter().enumerate() {
+        let run = |e: &mut Enc| apply(e, step.spec.id, &step.ctx, b.clone(), original);
+        let next = if resident_only { e.without_downloads(run) } else { run(e) };
+        let Some(mut next) = next else {
+            e.take_missing();
+            return i;
+        };
+        e.mem_gate();
+        if e.take_missing() {
+            return i;
+        }
+        if let Some(l) = levels {
+            next.img = ops::quantize(e, &next.img, l);
+            if e.take_missing() {
+                return i;
+            }
+        }
+        *b = next;
+    }
+    chain.len()
+}
+
+/// Skip speculative uploads when the first step already requires CPU controls.
+fn needs_cpu(steps: &[FxStep]) -> bool {
+    steps.first().is_some_and(|s| !effectcraft_effects::catalog::gpu_supported(s.spec.id, &s.ctx))
+}
+
+pub(crate) enum ChainMode {
+    Atomic,
+    Prefix { original_input: bool },
+}
+
 /// Run a chain of GPU effects (one upload, one readback), quantising after each when `levels`
-/// is set. `None` when anything cannot run here.
-pub(crate) fn run_chain(e: &mut Enc, chain: &[FxStep], buf: &Buf, levels: Option<f32>) -> Option<Buf> {
-    if !e.g.can_readback() || buf.img.is_empty() {
+/// is set. Deferred keys always describe the entire chain, even for prefix callers.
+pub(crate) fn run_chain(e: &mut Enc, chain: &[FxStep], buf: &Buf, levels: Option<f32>, mode: ChainMode) -> Option<(usize, Buf)> {
+    if !e.g.can_readback() || buf.img.is_empty() || needs_cpu(chain) {
         return None;
     }
     // Deferred readbacks (a browser worker): served by key once the bytes arrived.
@@ -115,41 +152,38 @@ pub(crate) fn run_chain(e: &mut Enc, chain: &[FxStep], buf: &Buf, levels: Option
     let key = deferred.as_ref().map(|_| crate::deferred::chain_key(chain, buf, levels));
     if let (Some(d), Some(k)) = (&deferred, key) {
         match d.lookup(k) {
-            crate::deferred::Lookup::Ready(r) => return r.and_then(readback_buf),
+            crate::deferred::Lookup::Ready(r) => return r.and_then(readback_buf).map(|out| (chain.len(), out)),
             crate::deferred::Lookup::InFlight => {
                 d.miss();
-                return Some(buf.clone());
+                return Some((chain.len(), buf.clone()));
             }
             crate::deferred::Lookup::Absent => {}
         }
     }
     let misses = deferred.as_ref().map(|d| d.misses());
     let mut b = GBuf { img: e.g.upload_image(&buf.img)?, offset: buf.offset, scale: buf.scale };
-    e.take_missing();
-    for step in chain {
-        b = apply(e, step.spec.id, &step.ctx, b)?;
-        e.mem_gate();
-        if e.take_missing() {
-            return None;
-        }
-        if let Some(l) = levels {
-            b.img = ops::quantize(e, &b.img, l);
-        }
+    // Only retain the upload if a composite in this run will actually need it.
+    // An upload after a CPU barrier may already include arbitrary effects.
+    let keep_original = matches!(mode, ChainMode::Prefix { original_input: true }) && chain.iter().any(|s| s.spec.id == "ec.channel.cccomposite");
+    let original = keep_original.then(|| b.clone());
+    let done = advance(e, chain, &mut b, levels, false, original.as_ref());
+    if done < chain.len() && (matches!(mode, ChainMode::Atomic) || done == 0 || deferred.is_some()) {
+        return None;
     }
     if let (Some(d), Some(k)) = (&deferred, key) {
         // Data the kernels fetched through the effect host missed meanwhile: not genuine.
         if Some(d.misses()) != misses {
             d.miss();
-            return Some(buf.clone());
+            return Some((chain.len(), buf.clone()));
         }
         // The placeholder (the input) keeps this pass cheap; the next pass gets the result.
         return match e.read_keyed(&b.img, k, b.offset, b.scale) {
-            Some(r) => r.and_then(readback_buf),
-            None => Some(buf.clone()),
+            Some(r) => r.and_then(readback_buf).map(|out| (chain.len(), out)),
+            None => Some((chain.len(), buf.clone())),
         };
     }
     let img = e.download(&b.img)?;
-    Some(Buf { img, offset: b.offset, scale: b.scale })
+    Some((done, Buf { img, offset: b.offset, scale: b.scale }))
 }
 
 /// A layer buffer from deferred readback bytes (RGBA f32).
@@ -167,13 +201,15 @@ pub(crate) struct GpuFx<'e, 'g> {
     // At most one copy is live. Neither means a failed step.
     b: Option<GBuf>,
     host: Option<Buf>,
+    // A shared lease on the pre-effect texture, taken after cover or alignment.
+    original: Option<GBuf>,
     levels: Option<f32>,
     require_resident: bool,
 }
 
 impl<'e, 'g> GpuFx<'e, 'g> {
     pub fn new(e: &'e mut Enc<'g>, img: GpuImage, offset: [f64; 2], scale: f64, levels: Option<f32>) -> Self {
-        GpuFx { e, b: Some(GBuf { img, offset, scale }), host: None, levels, require_resident: false }
+        GpuFx { e, b: Some(GBuf { img, offset, scale }), host: None, original: None, levels, require_resident: false }
     }
 
     /// The caller can restart on its original CPU buffer if any step declines. Avoid
@@ -198,25 +234,26 @@ impl<'e, 'g> GpuFx<'e, 'g> {
 impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
     fn gpu(&mut self, steps: &[FxStep]) -> bool {
         self.upload_pending();
-        let Some(b) = &self.b else { return false };
-        let mut cur = GBuf { img: b.img.clone(), offset: b.offset, scale: b.scale };
-        self.e.take_missing();
-        for step in steps {
-            let run = |e: &mut Enc| apply(e, step.spec.id, &step.ctx, cur);
-            let next = if self.require_resident { self.e.without_downloads(run) } else { run(self.e) };
-            let Some(next) = next else { return false };
-            self.e.mem_gate();
-            // A kernel the device couldn't build: the effects render on the CPU (#613).
-            if self.e.take_missing() {
-                return false;
-            }
-            cur = next;
-            if let Some(l) = self.levels {
-                cur.img = ops::quantize(self.e, &cur.img, l);
-            }
+        let Some(b) = &mut self.b else { return false };
+        let original = b.clone();
+        if advance(self.e, steps, b, self.levels, self.require_resident, self.original.as_ref()) == steps.len() {
+            return true;
         }
-        self.b = Some(cur);
-        true
+        self.b = Some(original);
+        false
+    }
+
+    fn gpu_prefix(&mut self, steps: &[FxStep], _original_input: bool) -> usize {
+        if self.require_resident {
+            // An isolated draw that declines restarts from its CPU source.
+            return if self.gpu(steps) { steps.len() } else { 0 };
+        }
+        if needs_cpu(steps) {
+            return 0;
+        }
+        self.upload_pending();
+        let Some(b) = &mut self.b else { return 0 };
+        advance(self.e, steps, b, self.levels, false, self.original.as_ref())
     }
 
     fn cpu(&mut self, f: &mut dyn FnMut(Buf) -> Buf) {
@@ -237,6 +274,25 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
         // device size check even if a later effect would shrink the image.
         let out = f(input);
         self.host = self.e.g.fits(out.img.width, out.img.height).then_some(out);
+    }
+
+    fn capture_original(&mut self) -> Option<Buf> {
+        self.original = self.b.clone();
+        self.host.clone()
+    }
+
+    fn read_original(&mut self) -> Option<Buf> {
+        let source = self.original.as_ref()?;
+        if !self.require_resident
+            && (self.b.is_some() || self.host.is_some())
+            && let Some(img) = self.e.download(&source.img)
+        {
+            return Some(Buf { img, offset: source.offset, scale: source.scale });
+        }
+        // A composite without the original would silently use its current input.
+        self.b = None;
+        self.host = None;
+        None
     }
 
     /// GBuf::cover, like `pad`: a bigger texture with the old one copied into place, no
@@ -267,12 +323,13 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
     }
 }
 
-fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf, original: Option<&GBuf>) -> Option<GBuf> {
     // Controls the kernels do not implement render on the CPU.
     if !effectcraft_effects::catalog::gpu_supported(id, ctx) {
         return None;
     }
     match id {
+        "ec.channel.cccomposite" => crate::fx_pixel2::point(e, id, ctx, b, original),
         "ec.blur.gaussian" => gaussian(e, ctx, b),
         "ec.blur.fastbox" => box_blur(e, ctx, b),
         "ec.blur.directional" => directional(e, ctx, b),

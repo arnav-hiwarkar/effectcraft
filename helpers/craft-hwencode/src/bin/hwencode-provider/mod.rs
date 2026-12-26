@@ -3,9 +3,13 @@ mod avc;
 mod encoder;
 mod hevc;
 mod intel;
+#[cfg(any(windows, test))]
+mod mf;
+mod modes;
 mod nvenc;
 mod packets;
 mod picture;
+mod vaapi;
 #[cfg(windows)]
 mod windows;
 
@@ -112,6 +116,7 @@ impl Surface {
 enum Input<'a> {
     Planar(&'a [Plane; 3]),
     Surface(Surface),
+    Repeat { previous: u64, frame: u64 },
 }
 
 #[derive(Clone, Deserialize)]
@@ -131,6 +136,9 @@ struct Open {
     keyint: u32,
     colour: Colour,
     slots: Vec<Slot>,
+    // Chosen locally after validation, never accepted from the wire.
+    #[serde(skip)]
+    vaapi_queue: Option<vaapi::Queue>,
 }
 
 fn eight() -> u8 {
@@ -138,6 +146,10 @@ fn eight() -> u8 {
 }
 
 const FORMATS: [(Codec, Profile, u8); 3] = [(Codec::H264, Profile::High, 8), (Codec::Hevc, Profile::Main, 8), (Codec::Hevc, Profile::Main10, 10)];
+
+fn formats(api: &str) -> impl Iterator<Item = (Codec, Profile, u8)> {
+    FORMATS.into_iter().filter(move |&(_, _, depth)| api != "mf" || depth == 8)
+}
 
 impl Open {
     fn codec_name(&self) -> &'static str {
@@ -157,7 +169,8 @@ impl Open {
         }
         let colour = Colour { primaries: 1, transfer: 1, matrix: 1, range: Range::Limited };
         if self.device != api
-            || !FORMATS.contains(&(self.codec, self.profile, self.bit_depth))
+            || !formats(api).any(|f| f == (self.codec, self.profile, self.bit_depth))
+            || (api == "mf" && self.hevc_cqp.is_some())
             || self.colour != colour
             || !(128..=4096).contains(&self.width)
             || !(128..=2160).contains(&self.height)
@@ -213,6 +226,8 @@ enum Request {
     Frame { job: u64, frame: u64, slot: usize, planes: [Plane; 3] },
     #[serde(rename = "encode.surface")]
     Surface { job: u64, frame: u64, slot: usize, layout: Surface },
+    #[serde(rename = "encode.repeat_surface")]
+    Repeat { job: u64, frame: u64, slot: usize, previous: u64 },
     #[serde(rename = "encode.flush")]
     Flush { job: u64, out: Region },
     #[serde(rename = "cancel")]
@@ -300,8 +315,9 @@ struct Job {
 }
 
 impl Job {
-    fn open(install: &Install, plan: Open, file: &File) -> Result<Self> {
+    fn open(install: &Install, mut plan: Open, file: &File) -> Result<Self> {
         let end = plan.validate(install.api, file.metadata()?.len())?;
+        plan.vaapi_queue = vaapi::Queue::negotiate(&plan, install.reorder, std::env::var_os("EFFECTCRAFT_VAAPI_ASYNC").as_deref())?;
         let by = Instant::now() + Duration::from_secs(15);
         let reorder = install.reorder;
         if reorder && plan.keyint < 3 {
@@ -314,33 +330,41 @@ impl Job {
             return Err(invalid("NVENC trial needs a GOP longer than the probe cut"));
         }
         if matches!(install.trial, Trial::Off | Trial::Control) {
-            return Self::probe(install, plan, end, by, install.trial, false).map(|(job, _)| job);
+            return Self::probe(install, plan, end, by, install.trial, false, None).map(|(job, _)| job);
         }
+        let mut recycled = None;
         let expected = install.trial.reference(|trial, alternate| {
-            let (mut job, trace) = Self::probe(install, plan.clone(), end, by, trial, alternate)?;
+            let (mut job, trace) = Self::probe(install, plan.clone(), end, by, trial, alternate, recycled.take())?;
             // No movie input exists. Validate the trailing preroll and exit
             // without reserving or writing any exchange output.
             job.encoder.close_input(by)?;
             job.deliver(file, Region { offset: 0, len: 0 }, 0, by)?;
             job.encoder.finish(by)?;
+            // No movie input or retained surface has touched this picture.
+            // Frame zero restores all luma. UV and P010 padding stay neutral.
+            recycled = Some(job.picture);
             Ok(trace)
         })?;
-        let (job, live) = Self::probe(install, plan, end, by, install.trial, false)?;
+        let (job, live) = Self::probe(install, plan, end, by, install.trial, false, recycled)?;
         if live != expected {
             return Err(invalid("live NVENC probe did not reproduce the trial"));
         }
         Ok(job)
     }
 
-    fn probe(install: &Install, plan: Open, end: u64, by: Instant, trial: Trial, alternate: bool) -> Result<(Self, Trace)> {
+    fn probe(install: &Install, plan: Open, end: u64, by: Instant, trial: Trial, alternate: bool, recycled: Option<Picture>) -> Result<(Self, Trace)> {
         if Instant::now() >= by {
             return Err(invalid("encoder probe deadline exceeded"));
         }
         let reorder = install.reorder;
         let preroll = install.preroll();
         let mut encoder = Encoder::start(install, &plan, trial)?;
-        let mut picture = Picture::black(&plan);
-        for frame in 0..preroll {
+        let mut picture = recycled.unwrap_or_else(|| Picture::black(&plan));
+        for frame in 0..install.probe_inputs() {
+            #[cfg(windows)]
+            if install.api == "mf" {
+                mf::paint(&mut picture.bytes, frame);
+            }
             if trial != Trial::Off {
                 nvenc::paint(&mut picture.bytes, &plan, frame as usize, alternate);
             } else if reorder {
@@ -355,11 +379,21 @@ impl Job {
         let mut order = Order::default();
         let received = install.forced_probe() + 1;
         let mut trace = Trace::default();
+        #[cfg(windows)]
+        let mut annex_b = Vec::new();
         for index in 0..received {
             let packet = encoder.packet(by)?;
             let sample = headers.sample(&packet.bytes, &plan)?;
+            #[cfg(windows)]
+            if install.api == "mf" {
+                annex_b.extend_from_slice(&packet.bytes);
+            }
             trace[index as usize] = sample.slice_len;
-            order.accept(index, packet.pts, sample.key, sample.b, index == 0 || index == install.forced_probe())?;
+            let forced = index == 0 || index == install.forced_probe();
+            if trial != Trial::Off && sample.key && !forced {
+                return Err(invalid("unexpected IDR in NVENC comparison"));
+            }
+            order.accept(index, packet.pts, sample.key, sample.b, forced)?;
             if plan.hevc_cqp.is_some() {
                 // Fit three complete black samples plus config in one v1
                 // reply. Never truncate a sample to make a probe pass.
@@ -371,6 +405,10 @@ impl Job {
         }
         if reorder && !order.saw_b {
             return Err(invalid("no reordered B picture in the live probe"));
+        }
+        #[cfg(windows)]
+        if install.api == "mf" {
+            mf::verify(install.program.command(), &plan, annex_b, by)?;
         }
         encoder.active()?;
         Ok((Self { plan, end, encoder, headers, picture, cqp_probe, sent: 0, received, preroll, reorder, order, bytes: 0 }, trace))
@@ -459,17 +497,19 @@ fn say(reply: Value) -> Result<()> {
 
 fn hello(install: &Install) -> Result<()> {
     let api = install.api;
-    let encode = FORMATS.map(|(codec, profile, depth)| {
-        let mut modes = vec!["bitrate"];
-        if codec == Codec::Hevc && install.allow_cqp {
-            modes.push("hevc_cqp");
-        }
-        json!({
-            "codec":codec, "profiles":[profile], "bit_depths":[depth],
-            "surface_formats":[Surface::for_depth(depth)],
-            "min_size":[128,128], "max_size":[4096,2160], "rate_control":modes
+    let encode: Vec<_> = formats(api)
+        .filter_map(|(codec, profile, depth)| {
+            let modes = install.modes.controls(codec);
+            if modes.is_empty() {
+                return None;
+            }
+            Some(json!({
+                "codec":codec, "profiles":[profile], "bit_depths":[depth],
+                "surface_formats":[Surface::for_depth(depth)], "repeat_surface":true,
+                "min_size":[128,128], "max_size":[4096,2160], "rate_control":modes
+            }))
         })
-    });
+        .collect();
     say(json!({
         "op":"hello", "version":1, "name":"External H.264 and HEVC provider",
         "helper_version":env!("CARGO_PKG_VERSION"), "loads":[],
@@ -501,7 +541,7 @@ pub fn run() -> Result<()> {
     let trial = args.next();
     let tuning = match trial.as_deref() {
         None => None,
-        Some(arg) if args.next().is_none() => Some(arg.to_str().and_then(|s| s.strip_prefix("--intel-tune=")).ok_or_else(|| invalid("invalid encoder trial"))?),
+        Some(arg) if args.next().is_none() => Some(arg.to_str().ok_or_else(|| invalid("invalid encoder trial"))?),
         _ => return Err(invalid("unexpected helper arguments")),
     };
     let install = Install::load(tuning)?;
@@ -539,8 +579,18 @@ pub fn run() -> Result<()> {
                                 "checked_packets":job.received},
                             "profile":job.plan.profile,"bit_depth":job.plan.bit_depth,
                             "requested_rate":install.rate.receipt(&job.plan)});
+                        if let Some(mode) = install.modes.label() {
+                            reply["requested_mode"] = json!(mode);
+                            reply["probe_inputs"] = json!(install.probe_inputs());
+                        }
+                        if install.api == "mf" {
+                            reply["d3d11va_verified_frames"] = json!(job.received);
+                        }
                         if let Some(receipt) = install.trial.receipt() {
                             reply["nvenc_trial"] = receipt;
+                        }
+                        if let Some(queue) = job.plan.vaapi_queue {
+                            reply["requested_vaapi"] = queue.receipt(&job.plan);
                         }
                         if job.plan.hevc_cqp.is_some() {
                             reply["cqp_probe"] = json!(std::mem::take(&mut job.cqp_probe));
@@ -558,11 +608,14 @@ pub fn run() -> Result<()> {
             }
             Request::Close { job } if job == id && ended => break,
             Request::Shutdown => break,
-            Request::Frame { job, .. } | Request::Surface { job, .. } | Request::Flush { job, .. } if job == id && id != 0 && !ended => {
+            Request::Frame { job, .. } | Request::Surface { job, .. } | Request::Repeat { job, .. } | Request::Flush { job, .. }
+                if job == id && id != 0 && !ended =>
+            {
                 let Some(j) = active.as_mut() else { continue };
                 let (frame, result) = match req {
                     Request::Frame { frame, slot, planes, .. } => (Some(frame), j.frame(&file, frame, slot, Input::Planar(&planes))),
                     Request::Surface { frame, slot, layout, .. } => (Some(frame), j.frame(&file, frame, slot, Input::Surface(layout))),
+                    Request::Repeat { frame, slot, previous, .. } => (Some(frame), j.frame(&file, frame, slot, Input::Repeat { previous, frame })),
                     Request::Flush { out, .. } => (None, j.flush(&file, out)),
                     _ => return Err(invalid("unexpected video operation")),
                 };
@@ -637,6 +690,34 @@ mod tests {
         let mut quality = raw;
         quality["vt_quality_permille"] = json!(800);
         assert!(serde_json::from_value::<Request>(quality).is_err());
+    }
+
+    #[test]
+    fn mf_never_downgrades_deep_or_fixed_qp_and_accepts_even_uhd() {
+        let mut plan: Open = serde_json::from_value(json!({
+            "job":1,"device":"mf","codec":"hevc","profile":"main",
+            "width":3840,"height":2160,"rate":[30000,1001],"bitrate_kbps":25000,"keyint":60,
+            "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},
+            "slots":[{"in":{"offset":0,"len":12441600},"out":{"offset":12441600,"len":4096}}]
+        }))
+        .unwrap();
+        assert!(plan.validate("mf", MAX_FILE).is_ok());
+        plan.bitrate_kbps = 0;
+        plan.hevc_cqp = Some(24);
+        assert!(plan.validate("mf", MAX_FILE).is_err());
+        plan.hevc_cqp = None;
+        plan.bitrate_kbps = 25000;
+        plan.width -= 1;
+        plan.slots[0].input.len = plan.picture_len();
+        assert!(plan.validate("mf", MAX_FILE).is_err());
+        plan.width += 1;
+        plan.profile = Profile::Main10;
+        plan.bit_depth = 10;
+        plan.slots[0].input.len = plan.picture_len();
+        plan.slots[0].out.offset = plan.picture_len();
+        assert!(plan.validate("mf", MAX_FILE).is_err());
+        plan.device = "qsv".into();
+        assert!(plan.validate("qsv", MAX_FILE).is_ok());
     }
 
     #[test]

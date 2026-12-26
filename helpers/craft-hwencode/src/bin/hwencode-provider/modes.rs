@@ -1,0 +1,143 @@
+//! Closed operator choices. A row describes a possible request, not a
+//! successful device query. Keep hello and the pre-spawn check in sync.
+use std::process::Command;
+
+use super::{Codec, Result, encoder::Rate, intel, invalid};
+
+#[derive(Clone, Copy)]
+pub(super) enum Modes {
+    Default,
+    Bitrate,
+    Tuned { tune: Tune, cqp: bool, clone_probe: bool },
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Tune {
+    Amf(&'static str),
+    Qsv(intel::Trial),
+}
+
+impl Tune {
+    fn label(self) -> String {
+        match self {
+            Self::Amf(preset) => preset.into(),
+            Self::Qsv(trial) => trial.label(),
+        }
+    }
+}
+
+impl Modes {
+    pub fn parse(value: &str, api: &str, intel: bool, reorder: bool, rate: Rate, explicit_rate: bool) -> Result<Self> {
+        if reorder {
+            return Err(invalid("encoder modes require zero B pictures"));
+        }
+        let (value, clone_probe) = match value.strip_prefix("clone-") {
+            Some(mode) => (mode, true),
+            None => (value, false),
+        };
+        let (preset, control) = value.split_once('-').ok_or_else(|| invalid("missing rate mode"))?;
+        let tune = match (api, preset) {
+            ("qsv", _) => Tune::Qsv(intel::Trial::parse(preset, api, intel, reorder)?),
+            ("amf", "speed") => Tune::Amf("speed"),
+            ("amf", "balanced") => Tune::Amf("balanced"),
+            ("amf", "quality") => Tune::Amf("quality"),
+            _ => return Err(invalid("unsupported encoder mode or API")),
+        };
+        let cqp = match control {
+            "vbr" if matches!(rate, Rate::Vbr) => false,
+            "cqp" if !explicit_rate => true,
+            _ => return Err(invalid("unsupported or conflicting encoder rate mode")),
+        };
+        Ok(Self::Tuned { tune, cqp, clone_probe })
+    }
+
+    pub fn clone_probe(self) -> bool {
+        matches!(self, Self::Tuned { clone_probe: true, .. })
+    }
+
+    pub fn controls(self, codec: Codec) -> &'static [&'static str] {
+        match (self, codec) {
+            (Self::Tuned { cqp: true, .. }, Codec::Hevc) => &["hevc_cqp"],
+            (Self::Tuned { cqp: true, .. }, _) => &[],
+            (Self::Default, Codec::Hevc) => &["bitrate", "hevc_cqp"],
+            _ => &["bitrate"],
+        }
+    }
+
+    pub fn check(self, codec: Codec, fixed: bool) -> Result<()> {
+        let control = if fixed { "hevc_cqp" } else { "bitrate" };
+        if !self.controls(codec).contains(&control) {
+            return Err(invalid("rate control unavailable for this codec and encoder mode"));
+        }
+        Ok(())
+    }
+
+    pub fn label(self) -> Option<String> {
+        match self {
+            Self::Tuned { tune, cqp, clone_probe } => {
+                let prefix = if clone_probe { "clone-" } else { "" };
+                let control = if cqp { "cqp" } else { "vbr" };
+                Some(format!("{prefix}{}-{control}", tune.label()))
+            }
+            Self::Default | Self::Bitrate => None,
+        }
+    }
+
+    pub fn apply(self, command: &mut Command) -> Result<()> {
+        match self {
+            Self::Tuned { tune: Tune::Amf(preset), .. } => {
+                // AMF's quality/speed preset is independent of usage. There
+                // is no equivalent of QSV's low_power switch here.
+                command.args(["-quality", preset]);
+            }
+            Self::Tuned { tune: Tune::Qsv(trial), .. } => trial.apply(command, "qsv")?,
+            Self::Default | Self::Bitrate => {}
+        }
+        Ok(())
+    }
+
+    pub fn qsv_depth(self) -> &'static str {
+        // Leave room for upload and driver latency inside the existing
+        // eight-picture delivery bound. Never enlarge the host exchange.
+        match self {
+            Self::Tuned { tune: Tune::Qsv(_), .. } => "4",
+            _ => "1",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_cross_vendor_modes_reordering_and_conflicting_rate_overrides() {
+        let parse =
+            |api: &str, name: &str, intel, reorder, rate: Option<Rate>| Modes::parse(name, api, intel, reorder, rate.unwrap_or(Rate::Vbr), rate.is_some());
+        for (api, name) in [
+            ("qsv", "speed-cqp"),
+            ("amf", "lp1-vbr"),
+            ("vaapi", "std1-cqp"),
+            ("nvenc", "quality-vbr"),
+            ("qsv", "lp7-cbr"),
+            ("amf", "speed-vbr-extra"),
+            ("amf", "speed-cqp "),
+            ("qsv", "clone-clone-lp1-cqp"),
+            ("nvenc", "clone-speed-vbr"),
+            ("mf", "clone-speed-vbr"),
+            ("vaapi", "clone-std7-cqp"),
+        ] {
+            assert!(parse(api, name, true, false, None).is_err());
+        }
+        assert!(parse("qsv", "lp7-cqp", false, false, None).is_err());
+        for (api, preset) in [("amf", "balanced"), ("qsv", "std4")] {
+            for mode in ["vbr", "cqp"] {
+                let name = format!("{preset}-{mode}");
+                assert!(parse(api, &name, true, true, None).is_err());
+                assert!(parse(api, &format!("clone-{name}"), true, true, None).is_err());
+                assert!(parse(api, &name, true, false, Some(Rate::Cbr)).is_err());
+                assert_eq!(parse(api, &name, true, false, Some(Rate::Vbr)).is_ok(), mode == "vbr");
+            }
+        }
+    }
+}

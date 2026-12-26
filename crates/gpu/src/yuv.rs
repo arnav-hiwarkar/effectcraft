@@ -190,7 +190,9 @@ enum Target {
     Staged,
     Direct,
     #[cfg(not(target_arch = "wasm32"))]
-    Surface { staged: bool },
+    Surface,
+    #[cfg(not(target_arch = "wasm32"))]
+    StagedSurface,
     #[cfg(not(target_arch = "wasm32"))]
     Compute(u64),
 }
@@ -201,23 +203,25 @@ impl Target {
     }
 
     fn staged(self) -> bool {
-        match self {
-            Self::Staged => true,
-            Self::Direct => false,
-            #[cfg(not(target_arch = "wasm32"))]
-            Self::Surface { staged } => staged,
-            #[cfg(not(target_arch = "wasm32"))]
-            Self::Compute(_) => false,
+        #[cfg(not(target_arch = "wasm32"))]
+        if self == Self::StagedSurface {
+            return true;
         }
+        self == Self::Staged
     }
 
     fn usage(self) -> wgpu::BufferUsages {
         use wgpu::BufferUsages as Usage;
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Self::Compute(_) = self {
-            return Usage::STORAGE;
+        match self {
+            Self::Staged => Usage::STORAGE | Usage::COPY_SRC,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::StagedSurface => Self::Staged.usage(),
+            Self::Direct => Usage::STORAGE | Usage::MAP_READ,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Surface => Usage::STORAGE | Usage::MAP_READ,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Compute(_) => Usage::STORAGE,
         }
-        Usage::STORAGE | if self.staged() { Usage::COPY_SRC } else { Usage::MAP_READ }
     }
 
     fn charge(self, size: u64) -> Option<u64> {
@@ -237,7 +241,16 @@ struct Output {
     params: [u8; 32],
 }
 
+// The stamp follows this allocation through the pool. It is visible only
+// after successful completion, view release and unmap. A Weak does not keep
+// the old canvas (or a texture pool lease) alive.
+struct Packed {
+    frame: Weak<crate::damage::Frame>,
+    pipeline: wgpu::ComputePipeline,
+}
+
 struct Buffers {
+    packed: Option<Packed>,
     output: Output,
     staging: Option<wgpu::Buffer>,
 }
@@ -264,7 +277,7 @@ impl Buffers {
                 usage: wgpu::BufferUsages::UNIFORM,
             });
             if let Some((storage, staging)) = cached {
-                return Self { output: Output { storage, uniform, params }, staging };
+                return Self { packed: None, output: Output { storage, uniform, params }, staging };
             }
             let storage = device.create_buffer(&wgpu::BufferDescriptor { label: Some("yuv420 out"), size, usage: target.usage(), mapped_at_creation: false });
             let staging = target.staged().then(|| {
@@ -275,7 +288,7 @@ impl Buffers {
                     mapped_at_creation: false,
                 })
             });
-            Self { output: Output { storage, uniform, params }, staging }
+            Self { packed: None, output: Output { storage, uniform, params }, staging }
         })
     }
 }
@@ -324,7 +337,7 @@ impl Slot {
         // A completed encoder mapping can outlive this batch. Leave a
         // regular slot and the overflow available for planar fallback.
         #[cfg(not(target_arch = "wasm32"))]
-        if matches!(target, Target::Surface { .. }) && (pool.busy.len() >= SLOTS - 1 || bytes > POOL_BYTES / (SLOTS as u64 + 1)) {
+        if matches!(target, Target::Surface | Target::StagedSurface) && (pool.busy.len() >= SLOTS - 1 || bytes > POOL_BYTES / (SLOTS as u64 + 1)) {
             return None;
         }
         let overflow = pool.busy.len() >= SLOTS;
@@ -482,7 +495,7 @@ fn record<'e>(
     layout: Layout,
     output: &Output,
     pipeline: &wgpu::ComputePipeline,
-    layer: Option<&wgpu::BindGroup>,
+    extra: Option<&wgpu::BindGroup>,
 ) -> &'e mut wgpu::CommandEncoder {
     let g = e.g;
     let view = img.texture.create_view(&Default::default());
@@ -500,7 +513,7 @@ fn record<'e>(
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("yuv420"), timestamp_writes: None });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &group, &[]);
-        let (x, y) = if let Some(layer) = layer {
+        let (x, y) = if let Some(layer) = extra {
             pass.set_bind_group(1, layer, &[]);
             layout.composite_groups()
         } else {
@@ -552,7 +565,7 @@ fn start_for<'a, I: Into<MovieInput>>(
     let layout = Layout::new(ow, oh, conversion.output(), &g.device.limits())?.movie();
     let size = match target {
         #[cfg(not(target_arch = "wasm32"))]
-        Target::Surface { .. } => {
+        Target::Surface | Target::StagedSurface => {
             if resize.is_none() && layout.composite_groups().0 > g.device.limits().max_compute_workgroups_per_dimension {
                 return None;
             }
@@ -633,19 +646,34 @@ fn submit<'a, I: Into<MovieInput>>(
         }
     }
     let reused = cached.is_some();
-    let buffers =
+    let mut buffers =
         Buffers::prepare(&g.device, size, params, cached, target).map_err(|err| log::warn!(target: "effectcraft_gpu", "yuv420 buffers: {err}")).ok()?;
-    let (pipe, layer, loads) = match &composite {
+    let (pipe, extra, loads) = match &composite {
         Some(c) => (&c.pipeline, Some(&c.group), loads + c.loads),
         None => (pipe, None, loads),
     };
-    let encoder = record(e, yp, &img, layout, &buffers.output, pipe, layer);
-    if let Some(staging) = &buffers.staging {
-        encoder.copy_buffer_to_buffer(&buffers.output.storage, 0, staging, 0, size);
+    // A fused layer contributes more than the canvas. Never stamp it.
+    // prepare discarded the stamp if any uniform bit changed. Check the
+    // pipeline too: direct planar and semiplanar buffers can share a size,
+    // usage and uniforms but have entirely different word layouts.
+    let frame = if extra.is_none() { crate::damage::Frame::for_canvas(e, &img) } else { None };
+    let packed = frame.as_ref().map(|f| Packed { frame: Arc::downgrade(f), pipeline: pipe.clone() });
+    let held = matches!((&buffers.packed, &packed), (Some(old), Some(new)) if old.pipeline == new.pipeline && old.frame.ptr_eq(&new.frame));
+    buffers.packed = packed;
+    if !held {
+        let encoder = record(e, yp, &img, layout, &buffers.output, pipe, extra);
+        if let Some(staging) = &buffers.staging {
+            encoder.copy_buffer_to_buffer(&buffers.output.storage, 0, staging, 0, size);
+        }
     }
     e.submit();
     g.check_health().ok()?;
-    yp.submitted(size, active, loads, u64::from(w) * u64::from(h), target);
+    let pixels = u64::from(w) * u64::from(h);
+    if held {
+        yp.held(pixels);
+    } else {
+        yp.submitted(size, active, loads, pixels, target);
+    }
     // queue_map installs the queue pin independently of the map callback.
     // The reservation also stays live through the host reader's unmap.
     let map = g.queue_map(buffers.mapped_buffer(), Arc::clone(&slot.pin)).map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 map: {err}")).ok()?;
