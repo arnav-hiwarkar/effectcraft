@@ -507,12 +507,16 @@ fn encode_batch(
     Ok(())
 }
 
+// A repeated MOV sample can be many MiB. The first batch waits for the
+// tracks and the last picture can cross batches, so share the payload.
+type Samples = Arc<Vec<Packet>>;
+
 /// Encodes a picture that several frames share ([`Cx::shared`]) once, in a codec whose samples
 /// stand alone; elsewhere every frame passes through the encoder.
 struct Repeats {
     independent: bool,
     /// The last batch's last picture with its sample, for a hold that goes on.
-    last: Option<(Arc<Pixels>, Packet)>,
+    last: Option<(Arc<Pixels>, Samples)>,
 }
 
 impl Repeats {
@@ -524,10 +528,10 @@ impl Repeats {
         start: u64,
         cap: Option<usize>,
         encoded: impl Fn(Instant),
-        mut emit: impl FnMut(Vec<Packet>) -> Result<()>,
+        mut emit: impl FnMut(Samples) -> Result<()>,
     ) -> Result<()> {
         if !self.independent {
-            return encode_batch(encoders, frames, start, cap, encoded, emit);
+            return encode_batch(encoders, frames, start, cap, encoded, |ps| emit(Arc::new(ps)));
         }
         let mut runs = frames.chunk_by(Arc::ptr_eq).peekable();
         let last = self.last.take();
@@ -535,7 +539,7 @@ impl Repeats {
             && Arc::ptr_eq(picture, &run[0])
         {
             for _ in *run {
-                emit(vec![packet.clone()])?;
+                emit(Arc::clone(packet))?;
             }
             runs.next();
             if runs.peek().is_none() {
@@ -549,15 +553,13 @@ impl Repeats {
         encode_batch(encoders, &pictures, start, cap, encoded, |packets| {
             let run = runs[done];
             done += 1;
+            let packets = Arc::new(packets);
             // Held on only while another frame may still show it.
-            if done == runs.len()
-                && let [packet] = packets.as_slice()
-                && Arc::strong_count(&run[0]) > run.len()
-            {
-                self.last = Some((run[0].clone(), packet.clone()));
+            if done == runs.len() && packets.len() == 1 && Arc::strong_count(&run[0]) > run.len() {
+                self.last = Some((run[0].clone(), Arc::clone(&packets)));
             }
             for _ in 1..run.len() {
-                emit(packets.clone())?;
+                emit(Arc::clone(&packets))?;
             }
             emit(packets)
         })
@@ -586,7 +588,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let batch = batch_size();
     let prores = (fmt == OutputFormat::ProRes).then_some(job.output.prores_profile);
     // Frame reuse compares each frame with the previous one, so its frames encode one at a time.
-    let mut reuse = Reuse::<Packet>::new(job, w, h, total);
+    let mut reuse = Reuse::<Samples>::new(job, w, h, total);
     let workers =
         if brand == Brand::Mov && reuse.is_none() { mov_workers(w, h, prores, channels == Channels::Rgba).min(st.total.clamp(1, batch) as usize) } else { 1 };
     let mut encoders = (0..workers).map(|_| make_encoder()).collect::<Result<Vec<_>>>()?;
@@ -607,7 +609,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let next_end = (first_end + batch).min(total);
     let cap = encode_cap();
     let (pending, mut ready) = job
-        .beside(beside, batch_frames((first_end..next_end).collect()), || -> Result<Vec<Packet>> {
+        .beside(beside, batch_frames((first_end..next_end).collect()), || -> Result<Vec<Samples>> {
             let mut pending = Vec::new();
             repeats.encode(&mut encoders, &first, 0, cap, encoded, |ps| {
                 // This closure is the slot's only user and runs batches sequentially,
@@ -615,7 +617,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
                 if reuse.is_some() && !independent_sample(&ps) {
                     reuse = None;
                 }
-                pending.extend(ps);
+                pending.push(ps);
                 Ok(())
             })?;
             Ok(pending)
@@ -626,7 +628,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     // pairs now so they never extend an input's lifetime through track setup.
     let seed = reuse.as_ref().and_then(|_| {
         let rgba = first.pop()?.into_rgba()?;
-        Reuse::<Packet>::fits(rgba.capacity(), pending.last()?.data.capacity()).then_some(rgba)
+        Reuse::<Samples>::fits(rgba.capacity(), pending.last()?.first()?.data.capacity()).then_some(rgba)
     });
     drop(first);
     st.advance(first_end)?;
@@ -731,10 +733,10 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         })
     };
     let frame_end_time = |k: u64| -> Tick { if k >= total { span_end } else { job.settings.frame_time(comp, k) } };
-    job.timed(Stage::Write, || write_video(&mut mux, &pending))?;
+    job.timed(Stage::Write, || pending.iter().try_for_each(|ps| write_video(&mut mux, ps)))?;
     reuse = match (reuse, seed) {
         (Some(slot), Some(rgba)) => pending.pop().and_then(|packet| {
-            let capacity = packet.data.capacity();
+            let capacity = packet.first()?.data.capacity();
             slot.replacement(rgba, packet, capacity)
         }),
         _ => None,
@@ -754,17 +756,17 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
                         if let (Some(slot), Pixels::Rgba(rgba)) = (&mut reuse, &*px)
                             && let Some(packet) = job.timed(Stage::Encode, || slot.lookup(rgba))
                         {
-                            job.timed(Stage::Write, || write_video(&mut mux, std::slice::from_ref(packet)))?;
+                            job.timed(Stage::Write, || write_video(&mut mux, packet))?;
                             slot.hit();
                             continue;
                         }
-                        let mut ps = job.timed(Stage::Encode, || encode_pixels(encoders[0].as_mut(), &px, i + k as u64))?;
+                        let ps = job.timed(Stage::Encode, || encode_pixels(encoders[0].as_mut(), &px, i + k as u64))?;
                         job.timed(Stage::Write, || write_video(&mut mux, &ps))?;
                         if let Some(slot) = &reuse {
                             reuse = match ps.as_slice() {
                                 [packet] if independent_sample(&ps) => {
                                     let capacity = packet.data.capacity();
-                                    ps.pop().zip(px.into_rgba()).and_then(|(p, rgba)| slot.replacement(rgba, p, capacity))
+                                    px.into_rgba().and_then(|rgba| slot.replacement(rgba, Arc::new(ps), capacity))
                                 }
                                 _ => None,
                             };
@@ -856,6 +858,33 @@ mod tests {
         fn flush(&mut self) -> Result<Vec<Packet>> {
             Ok(vec![])
         }
+    }
+
+    #[test]
+    fn held_mov_samples_share_the_payload_across_batches_and_stop_at_a_cut() {
+        let mut encoders: Vec<Box<dyn VideoEncoder>> = vec![Box::new(Numbered(0))];
+        let mut repeats = Repeats { independent: true, last: None };
+        let a = Arc::new(Pixels::Rgba(vec![0; 4]));
+        let b = Arc::new(Pixels::Rgba(vec![255; 4]));
+        let mut samples = Vec::new();
+        for (i, frames) in [[a.clone(), a.clone()], [a, b]].into_iter().enumerate() {
+            repeats
+                .encode(
+                    &mut encoders,
+                    &frames,
+                    (i * 2) as u64,
+                    None,
+                    |_| {},
+                    |ps| {
+                        samples.push(ps);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(samples.len(), 4);
+        assert!(samples[..3].iter().all(|p| Arc::ptr_eq(&samples[0], p)));
+        assert_ne!(samples[0][0].data, samples[3][0].data);
     }
 
     #[test]
