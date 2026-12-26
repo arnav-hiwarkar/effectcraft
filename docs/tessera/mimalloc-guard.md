@@ -1,0 +1,43 @@
+# Linux export allocator experiment
+
+**Unmeasured on this branch.** The hypothesis is that recycling large Rust buffers saves enough page faults to improve a fresh CPU export. The cost may be resident pages held after a frame is freed. Reject a run on any peak above 120% of its paired system baseline, unavailable telemetry, incorrect output or a lost speed advantage. An earlier unconditional allocator experiment had reported memory regressions over that limit.
+
+## Opt in
+
+The optional Cargo feature `mimalloc-export` adds the Linux executable `effectcraft-export-mi`. Only that executable installs mimalloc. The normal CLI stays on the system allocator even with all features enabled. The desktop, web build and warm workers retain their allocators. The experimental executable requires a positive system peak in KiB and accepts only a strict, unsegmented, one-shot `render --out` job. Missing, malformed or overflowing baselines are usage errors.
+
+For a future paired run, build both executables together and give each a fresh output path. The example uses a shell and jq to transfer the successful baseline.
+
+```sh
+set -eu
+cargo build --release -p effectcraft-cli --features mimalloc-export --bins
+target/release/effectcraft-cli render --demo --out system.mp4 --peak-rss --json > system.json
+peak=$(jq -er '.memory | select(.allocator == "system" and .status == "baseline") | .peak_kib' system.json)
+EFFECTCRAFT_SYSTEM_PEAK_KIB="$peak" target/release/effectcraft-export-mi render --demo --out candidate.mp4 --json > candidate.json
+```
+
+The baseline is supplied by the operator. The binary cannot verify that it came from the same job. Match the build, machine, worker count, project and source revisions, settings, cache state, destination conditions and backend. Use separate empty cache directories for cold trials. Pair repeat exports separately. An inflated or stale baseline invalidates the comparison.
+
+## What the guard covers
+
+- The receipt appears as `memory` in JSON or a `memory:` line on stderr. It reports Linux process `VmHWM` in KiB from startup through queue drain and cache flush. External encoder processes, device memory and work after this point are outside the metric.
+- The candidate computes `limit_kib = system_peak_kib + floor(system_peak_kib / 5)`. Equality is allowed. The frame window uses the smaller of the normal byte budget and the remaining headroom against the recorded peak. The effective estimate is `batch_budget_bytes`, null if no frame window was requested. A one-frame floor remains. Already released pages can make admission conservative.
+- The process checks before startup of the render, while waiting, on batch progress, inside the publication and rollback path, and at drain. Losing the reading or exceeding the limit is sticky. A refusal returns a failure status with `unavailable` or `exceeded`. An unrelated export error can still have `within_limit`. Require a successful exit and a complete output.
+- This is cooperative. A single allocation can overshoot, and an OS kill can preempt reporting. Publication checks use the existing cleanup and replacement journal. A violation first detected after the journal closes fails the run and may leave a completed output. Keep experimental outputs separate. There is no automatic retry or mid-process allocator switch.
+
+## How to disprove the hypothesis
+
+First use a 1 KiB baseline against an existing file. Expect a refusal, a peak above the limit, and the original file intact. At the arithmetic boundary, a 1003 KiB baseline admits 1203 and rejects 1204. A later lower reading must preserve the rejection. Simulate missing telemetry and verify that no later successful read clears the error.
+
+For each regime alternate the two process orders, measure external elapsed time, minor faults and peak RSS, then compare per-scene medians, geometric mean speedup, worst regression and all refusals. Retain failed rows. Compare decoded frames, alpha, depth, dimensions, timestamps and audio. Investigate any byte differences for a deterministic encoder.
+
+| Regime | Expected leverage and reason to reject |
+|---|---|
+| Demo and heavy effects | Mixed or compute-bound. The saved faults may be smaller than the cost of narrower batches. |
+| Title and cards | Held frames may already escape most allocations. Compare animated cards separately. |
+| Moving and 4K | Strongest candidate for page reuse. Repeated large surfaces can also exhaust headroom in one batch. |
+| Footage | Decode and cache residency compete with the allocator. Count child processes separately. |
+| Alpha and 10-bit | Wider surfaces increase the cost of one frame. Verify transparency, deep values and output profile independently. |
+| Odd geometry | Check crop, padding, stride and the final row against the same format on the ordinary CLI. |
+
+A tenfold gain from page reuse alone would require eliminating at least 90% of baseline elapsed time. Look for that only in a demonstrated page-fault or reclaim bottleneck. More retained pages can worsen reclaim. No broad cold-export speedup is established.
