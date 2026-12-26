@@ -57,9 +57,12 @@ The v1 host borrows the map for a synchronous exchange-file write. The
 helper reads its own slot and may retain its encoder input independently.
 Leases eliminate the owned producer copy. Temporary pictures pay it.
 
-With `EFFECTCRAFT_RETAIN_SURFACE=1` and negotiated `repeat_surface`,
-consecutive submissions sharing the same immutable picture can use
-`encode.repeat_surface`. The host keeps only a weak identity. A different
+With negotiated `repeat_surface`, consecutive submissions sharing the same
+immutable picture can use `encode.repeat_surface`. The VT host enables this
+by default and [also compares owned surfaces](vt-scheduling.md#equal-pictures).
+Use `EFFECTCRAFT_RETAIN_SURFACE=0` for the VT full-upload control. Other
+providers can opt into identity reuse with `EFFECTCRAFT_RETAIN_SURFACE=1`.
+The host keeps only a weak identity. A different
 picture, planar input or new job breaks the chain. Each repeat takes its
 own display timestamp, output slot and acknowledgement. VideoToolbox
 resubmits its retained pixel buffer. The pipe bridge reuses its last
