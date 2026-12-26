@@ -28,6 +28,7 @@ use web_time::Instant;
 pub(crate) use surface::ByteSurface;
 
 use crate::kept::{Runs, Stream, StreamPlan};
+use crate::out::{Broadcast, Out};
 use crate::pipeline::{Beside, Stage};
 use crate::reuse::Reuse;
 use crate::{Cx, ExportError, Report, Result, State, wants_audio};
@@ -317,6 +318,13 @@ impl crate::pipeline::Picture for Pixels {
 /// Only the software AV1 encoder exposes its WebM CodecPrivate. The muxes
 /// observe samples in MP4 write order, never in parallel GOP completion order.
 pub(crate) trait Av1Muxes: Send {
+    // Identical MP4s share the entire byte stream, including audio and
+    // backpatches. Other containers only observe video packets.
+    fn start_copies(&mut self, _job: &Cx) -> Vec<Out<'static>> {
+        Vec::new()
+    }
+    fn finish_copies(&mut self, _copies: Vec<Out<'static>>, _bytes: u64) {}
+
     fn open(&mut self, job: &Cx, av1c: &[u8]);
     fn sample(&mut self, job: &Cx, packet: WriteSample<'_>, window: &crate::admission::Window<'_>);
 }
@@ -335,6 +343,11 @@ pub(crate) trait VideoEncoder: Send {
     /// Only immediate, closed groups with no rate history may be replayed in this movie.
     fn repeatable_interval(&self, _depth: BitDepth) -> Option<u32> {
         None
+    }
+    /// Only before any submission. Opt in if the encoder can be made
+    /// equivalent to a fresh one constructed for a shorter initial run.
+    fn shorten_unstarted(&mut self, _end: u64) -> bool {
+        false
     }
     /// This encoder will see at most one complete group on the scheduled grid.
     fn single_gop(&mut self, _keyint: u64) {}
@@ -785,7 +798,7 @@ pub(crate) fn pcm_bytes(buf: &[f32], fmt: AudioFormat, big_endian: bool) -> Vec<
 
 // the movie
 
-type Writer<'f, 's> = Mp4Writer<&'f mut crate::out::Out<'s>>;
+type Writer<'f, 's> = Mp4Writer<&'f mut Broadcast<Out<'s>, Out<'static>>>;
 
 // Keep render batches and PCM interleaving unchanged. Estimate up to four concurrent
 // encodes within 192 MiB, falling back to serial for an oversized frame.
@@ -1536,6 +1549,7 @@ fn replay_groups(
     Ok(end)
 }
 
+type MovieOpening<'a> = crate::gop::Opening<Box<dyn VideoEncoder + 'a>>;
 type MovieGops<'a> = crate::gop::Gops<Box<dyn VideoEncoder + 'a>, Vec<Packet>>;
 
 /// Fixed across fresh runs, including restarts on the far side of a cached group.
@@ -1587,25 +1601,43 @@ impl MovieEncoders {
         })
     }
 
-    fn groups<'a>(&self, job: &Cx<'a>, frames: std::ops::Range<u64>) -> Result<MovieGops<'a>> {
+    fn opening<'a>(&self, job: &Cx<'a>, frames: std::ops::Range<u64>, first: Option<Box<dyn VideoEncoder + 'a>>) -> Result<MovieOpening<'a>> {
         let end = frames.end;
+        let make = || first.map_or_else(|| self.make(job, end), Ok);
         if self.gop_pool == usize::MAX || (self.gop_pool > 0 && rayon::current_num_threads() <= self.gop_pool) {
-            crate::gop::Gops::new(job, self.keyint, self.w, self.h, frames, || self.make(job, end))
+            crate::gop::Opening::new(job, self.keyint, self.w, self.h, frames, make)
         } else {
-            Ok(crate::gop::Gops::serial(vec![self.make(job, end)?]))
+            Ok(crate::gop::Opening::serial(vec![make()?]))
         }
     }
 
-    fn start<'a>(&self, job: &Cx<'a>, tracks: &MovieTracks, workers: usize, external: Option<crate::hardware::Hardware<'a>>) -> Result<MovieGops<'a>> {
+    fn groups<'a>(&self, job: &Cx<'a>, frames: std::ops::Range<u64>) -> Result<MovieGops<'a>> {
+        let end = frames.end;
+        self.opening(job, frames, None)?.finish(true, || self.make(job, end))
+    }
+
+    fn initial_run<'a>(&self, job: &Cx<'a>, tracks: &MovieTracks, opening: MovieOpening<'a>, fresh: Option<u64>) -> Result<MovieGops<'a>> {
+        if tracks.brand == Brand::Mp4
+            && let Some(end) = fresh.filter(|&end| end < tracks.total)
+        {
+            // Recompute the lane count for the actual prefix. Never carry
+            // a rate controller or a submitted picture across a replay seam.
+            let first = opening.into_first().and_then(|mut encoder| encoder.shorten_unstarted(end).then_some(encoder));
+            return self.opening(job, 0..end, first)?.finish(true, || self.make(job, end));
+        }
+        opening.finish(fresh.is_some(), || self.make(job, tracks.total))
+    }
+
+    fn start<'a>(&self, job: &Cx<'a>, tracks: &MovieTracks, workers: usize, external: Option<crate::hardware::Hardware<'a>>) -> Result<MovieOpening<'a>> {
         if let Some(encoder) = external {
             // The helper owns one continuous stream. Admission excluded replay before open.
             let stream: Box<dyn VideoEncoder + '_> = Box::new(encoder);
-            Ok(crate::gop::Gops::serial(vec![stream]))
+            Ok(crate::gop::Opening::serial(vec![stream]))
         } else if tracks.brand == Brand::Mov {
             // MOV frames are independent.
-            Ok(crate::gop::Gops::serial((0..workers).map(|_| self.make(job, tracks.total)).collect::<Result<Vec<_>>>()?))
+            Ok(crate::gop::Opening::serial((0..workers).map(|_| self.make(job, tracks.total)).collect::<Result<Vec<_>>>()?))
         } else {
-            self.groups(job, 0..tracks.total)
+            self.opening(job, 0..tracks.total, None)
         }
     }
 }
@@ -1648,26 +1680,24 @@ async fn movie_attempt<'a>(
     let with_audio = tracks.audio.is_some();
     let workers = limits.mov;
     let encoders = MovieEncoders { w, h, rate, codes, channels, keyint, even, threads: limits.h264, gop_pool: limits.gop_pool };
-    let mut gops = encoders.start(job, &tracks, workers, external)?;
-    let (plan, stream) = movie_stream(job, comp, &tracks, keyint, even, gops.first().as_ref());
+    let opening = encoders.start(job, &tracks, workers, external)?;
+    let (plan, stream) = movie_stream(job, comp, &tracks, keyint, even, opening.first()?.as_ref());
     check_movie_stop(job)?;
     let mut runs = Runs::new(stream.as_ref(), total, plan.ahead(window.frames));
-    runs.repeat(gops.encoders().len());
-    let MovieRuns { first_run, mut fresh_end, mut capture } = movie_runs(job, comp, &tracks, keyint, gops.first().as_ref(), &mut runs)?;
-    match first_run {
-        Some(end) if end < total && brand == Brand::Mp4 => {
-            drop(gops);
-            gops = encoders.groups(job, 0..end)?;
-        }
-        Some(_) => {}
-        None => reuse = None,
+    runs.repeat(opening.lanes());
+    let MovieRuns { first_run, mut fresh_end, mut capture } = movie_runs(job, comp, &tracks, keyint, opening.first()?.as_ref(), &mut runs)?;
+    let replay_parallel = first_run.is_none() && opening.parallel();
+    let mut gops = encoders.initial_run(job, &tracks, opening, first_run)?;
+    if first_run.is_none() {
+        reuse = None;
     }
     // Choose Main10 plane sharing before trimming. This input serves every
     // lane, including later fresh runs with different cache opportunities.
     let input = gops.first().input(job.project.settings.bit_depth);
     let run_end = first_run.unwrap_or(0);
     trim_gop_caches(fmt, gops.encoders(), 0..run_end, keyint);
-    let packed = gops.parallel() && job.gpu_gop_planes();
+    // Preserve the original packing choice for a later fresh run after replay.
+    let packed = (replay_parallel || gops.parallel()) && job.gpu_gop_planes();
     let render = |ks| job.gop_frames(comp, ks, (channels, w, h), input, packed);
     let held = crate::pipeline::Held::new();
     let batch_frames = async |ks: Vec<u64>| {
@@ -1744,7 +1774,9 @@ async fn movie_attempt<'a>(
     };
 
     let path = job.place_stream(w, h, total, rate.as_f64(), with_audio);
-    let mut file = job.timed(Stage::Write, || job.create(&path))?;
+    let first = job.timed(Stage::Write, || job.create(&path))?;
+    let copies = companions.as_deref_mut().map_or_else(Vec::new, |outputs| outputs.start_copies(job));
+    let mut file = Broadcast { first, copies };
     let mut opts = WriterOptions::new(brand);
     opts.movie_timescale = movie_ts;
     let t = Instant::now();
@@ -1949,7 +1981,10 @@ async fn movie_attempt<'a>(
     finished?;
     #[cfg(not(target_arch = "wasm32"))]
     runs.finish_file()?;
-    let bytes = job.timed(Stage::Write, || file.finish())?;
+    let bytes = job.timed(Stage::Write, || file.first.finish())?;
+    if let Some(outputs) = companions {
+        job.timed(Stage::Write, || outputs.finish_copies(file.copies, bytes));
+    }
     Ok(Some(Report { path, frames: 0, width: w, height: h, seconds: 0.0, bytes, audio: with_audio, log: None, overflow: vec![], timing: Default::default() }))
 }
 
