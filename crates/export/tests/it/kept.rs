@@ -282,3 +282,27 @@ fn a_cancelled_export_leaves_whole_pieces_only() {
         }
     }
 }
+
+#[test]
+fn replaying_a_webm_group_across_many_clusters_keeps_every_payload() {
+    // Two frames per mux group. A seven-frame GOP ends inside a group
+    // and the next batch resumes partway through the following GOP.
+    rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap().install(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let (p, comp) = project(dir);
+        for codec in [WebmVideoCodec::Vp9, WebmVideoCodec::Av1] {
+            let mut om = OutputModule::for_format(OutputFormat::WebM);
+            om.webm_codec = codec;
+            om.keyframe_interval = 7;
+            if codec == WebmVideoCodec::Vp9 {
+                om.channels = Channels::Rgba;
+            }
+            let cache = DiskCache::open(dir.join(format!("{codec:?}")), 1 << 28).unwrap();
+            let original = run(dir, (&p, comp), &om, Some(&cache));
+            let replay = run(dir, (&p, comp), &om, Some(&cache));
+            assert_eq!(replay.1, FRAMES);
+            assert!(original.0 == replay.0, "{codec:?} changed when replayed across cluster boundaries");
+        }
+    });
+}

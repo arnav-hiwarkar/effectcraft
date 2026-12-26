@@ -494,8 +494,9 @@ pub(crate) struct Part<'r> {
     pub end: u64,
     /// A run to make starts here, a stream of its own.
     pub fresh: bool,
-    /// What an earlier export kept of it.
-    pub unit: Option<&'r EncodedUnit>,
+    /// WebM moves payloads out as each frame reaches its cluster. Keep
+    /// packet slots in place for later batches from the same group.
+    pub unit: Option<&'r mut EncodedUnit>,
 }
 
 /// Goes through the pieces of an output: those that are kept, and between them the runs to make.
@@ -525,7 +526,11 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
             && let Some(piece) = self.pieces.pop_front()
         {
             self.now = piece.range();
-            self.unit = self.stream.and_then(|s| self.take(s, &piece));
+            // Release the last group before a refill allocates the next.
+            self.unit = None;
+            if matches!(piece, Piece::Kept { .. }) {
+                self.unit = self.stream.and_then(|s| self.take(s, &piece));
+            }
             fresh = self.unit.is_none();
             self.making = fresh;
             match (self.stream, fresh) {
@@ -534,7 +539,7 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
                 (None, _) => {}
             }
         }
-        Part { start: self.now.start, end: self.now.end, fresh, unit: self.unit.as_ref() }
+        Part { start: self.now.start, end: self.now.end, fresh, unit: self.unit.as_mut() }
     }
 
     fn take(&mut self, stream: &Stream, piece: &Piece) -> Option<EncodedUnit> {

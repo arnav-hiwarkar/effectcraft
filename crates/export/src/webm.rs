@@ -383,16 +383,16 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         let kept = part.unit.is_some();
         let encoded = if let Some(unit) = part.unit {
             let per_frame = 1 + usize::from(alpha);
-            let packets = unit.packets.chunks_exact(per_frame).skip((i - part.start) as usize);
+            let packets = unit.packets.chunks_exact_mut(per_frame).skip((i - part.start) as usize);
             let frames = (i..end).zip(packets).filter_map(|(k, ps)| {
-                let (color, a) = (ps.first()?, ps.get(1));
+                let (color, rest) = ps.split_first_mut()?;
                 Some(Frame {
                     ms: frame_ms(k),
                     track: 1,
                     key: color.key,
                     prev_ms: (k > 0).then(|| frame_ms(k - 1)),
-                    data: color.data.clone(),
-                    alpha: a.map(|a| a.data.clone()),
+                    data: std::mem::take(&mut color.data),
+                    alpha: rest.first_mut().map(|a| std::mem::take(&mut a.data)),
                 })
             });
             let frames = frames.collect();
