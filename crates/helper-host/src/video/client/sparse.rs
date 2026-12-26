@@ -1,12 +1,38 @@
-//! Host-only VT trial. The v1 helper reads a complete picture and writes only
+//! Host-side VT uploads. The v1 helper reads a complete picture and writes only
 //! output regions. Once acknowledged, each input slot still holds its own bytes.
 //! A four-byte period covers flat NV12 and P010 luma and interleaved chroma.
 
 const BLOCK: usize = 16 << 10;
 const MAX_RUNS: usize = 8;
 
+#[derive(Clone, Copy)]
+pub(super) enum Mode {
+    Full,
+    Auto,
+    Scan,
+}
+
+impl Mode {
+    pub(super) fn from_setting(setting: Option<&std::ffi::OsStr>) -> Self {
+        match setting {
+            None => Self::Auto,
+            Some(v) if v == "auto" => Self::Auto,
+            Some(v) if v == "1" => Self::Scan,
+            _ => Self::Full,
+        }
+    }
+
+    pub(super) fn slots(self, count: usize) -> Vec<Slot> {
+        if matches!(self, Self::Full) {
+            return Vec::new();
+        }
+        (0..count).map(|_| Slot { screen: matches!(self, Self::Auto), ..Slot::default() }).collect()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Slot {
+    screen: bool,
     patterns: Vec<Option<[u8; 4]>>,
     len: usize,
 }
@@ -18,6 +44,27 @@ fn pattern(block: &[u8]) -> Option<[u8; 4]> {
     (rest == &block[..rest.len()]).then_some(*head)
 }
 
+// Rejection only. Avoid a full pattern scan on textured footage. Even if
+// all probes are flat, each block must still prove every byte independently.
+fn likely_flat(bytes: &[u8]) -> bool {
+    const PROBES: usize = 16;
+    let stride = bytes.len() / (PROBES + 1);
+    if stride < 64 {
+        return false;
+    }
+    let mut misses = 0;
+    for i in 1..=PROBES {
+        let start = stride * i;
+        if pattern(&bytes[start..start + 64]).is_none() {
+            misses += 1;
+            if misses > PROBES / 4 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 impl Slot {
     pub(super) fn invalidate(&mut self) {
         self.patterns.clear();
@@ -27,6 +74,12 @@ impl Slot {
     /// Return actual successful write volume. On failure even the first run
     /// may have partially changed the file, so forget all proofs for this slot.
     pub(super) fn write<E>(&mut self, bytes: &[u8], mut send: impl FnMut(usize, &[u8]) -> Result<(), E>) -> Result<usize, E> {
+        if self.screen && !likely_flat(bytes) {
+            // The full write replaces the slot, even on a partial failure.
+            self.invalidate();
+            send(0, bytes)?;
+            return Ok(bytes.len());
+        }
         if self.len != bytes.len() {
             self.invalidate();
             self.patterns.resize(bytes.len().div_ceil(BLOCK), None);
@@ -57,8 +110,9 @@ impl Slot {
                 fragmented = true;
             }
         }
-        // One sequential write if we cannot avoid at least a quarter of it.
-        if fragmented || dirty > bytes.len() - bytes.len() / 4 {
+        // Require a larger saving before splitting an ordinary export.
+        let limit = if self.screen { bytes.len() / 4 } else { bytes.len() - bytes.len() / 4 };
+        if fragmented || dirty > limit {
             runs[0] = (0, bytes.len());
             count = 1;
             dirty = bytes.len();
@@ -91,6 +145,23 @@ mod tests {
         assert_eq!(file, frame);
         assert_eq!(reported, volume);
         (writes, volume)
+    }
+
+    #[test]
+    fn automatic_upload_forgets_old_blocks_when_footage_interrupts_a_title() {
+        let mut slots = Mode::from_setting(None).slots(1);
+        let slot = &mut slots[0];
+        let mut flat = vec![16; 80 * BLOCK];
+        let mut file = vec![0; flat.len()];
+        upload(slot, &mut file, &flat);
+        // The changed byte is outside every density probe.
+        flat[BLOCK - 1] += 1;
+        let (_, written) = upload(slot, &mut file, &flat);
+        assert!(written > 0 && written * 10 < flat.len());
+        let dense: Vec<_> = (0..flat.len()).map(|i| i as u8).collect();
+        assert_eq!(upload(slot, &mut file, &dense), (1, dense.len()));
+        assert_eq!(upload(slot, &mut file, &flat), (1, flat.len()));
+        assert!(upload(slot, &mut file, &flat).1 < flat.len());
     }
 
     #[test]

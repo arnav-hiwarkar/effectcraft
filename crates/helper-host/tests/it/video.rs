@@ -689,10 +689,14 @@ fn sparse_frame(frame: usize) -> Vec<u8> {
     picture
 }
 
-fn sparse_vt(exe: &Path) -> Result<bool, VideoError> {
+fn sparse_vt(exe: &Path, setting: Option<&str>) -> Result<bool, VideoError> {
     blocklist::clear();
     let mut cmd = command(exe, "vt_sparse");
-    cmd.env("EFFECTCRAFT_VT_SPARSE_INPUT", "1");
+    if let Some(value) = setting {
+        cmd.env("EFFECTCRAFT_VT_SPARSE_INPUT", value);
+    } else {
+        cmd.env_remove("EFFECTCRAFT_VT_SPARSE_INPUT");
+    }
     let mut h = VideoHelper::start_with(cmd, options(5_000)).map_err(VideoError::Helper)?;
     let p = EncodeParams { device: "videotoolbox:0".into(), width: 1024, height: 768, ..params() };
     let job = h.open_encoder_bounded(&p, 8 << 20)?.job;
@@ -713,7 +717,12 @@ fn sparse_vt(exe: &Path) -> Result<bool, VideoError> {
     }
     let packets = h.finish(job)?;
     let written = h.backpressure(job).and_then(|line| line.split_once("host input ")?.1.split_whitespace().next()?.parse::<usize>().ok());
-    Ok(written.is_some_and(|n| n > 0 && n < 7 * SPARSE_PIXELS * 3 / 2)
+    let volume_ok = if setting == Some("0") {
+        written.is_none() && h.backpressure(job).is_some()
+    } else {
+        written.is_some_and(|n| n > 0 && n < 7 * SPARSE_PIXELS * 3 / 2)
+    };
+    Ok(volume_ok
         && packets.len() == 8
         && packets.iter().enumerate().all(|(i, p)| {
             let marker = match i {
@@ -1117,8 +1126,10 @@ pub fn run_checks(exe: &Path) -> bool {
     all &= check("video: opened gives the codec config and the delay", matches!(opened, Some(Ok((c, 1))) if c == [1, 2, 3]), "");
     drop(h);
 
-    let sparse = sparse_vt(exe);
-    all &= check("video: VT writes fewer bytes and preserves paired slots across repeat, planar and drain", matches!(sparse, Ok(true)), &sparse);
+    for setting in [None, Some("1"), Some("0")] {
+        let sparse = sparse_vt(exe, setting);
+        all &= check("video: VT upload policy preserves paired slots across repeat, planar and drain", matches!(sparse, Ok(true)), (setting, &sparse));
+    }
 
     let bounded = start(exe, "bounded", 5_000).map(|mut h| bounded_jobs(&mut h));
     all &= check("video: the exchange budget includes alignment and delayed output, and a refusal closes the job", matches!(bounded, Ok(Ok(true))), &bounded);

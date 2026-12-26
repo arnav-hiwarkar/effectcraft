@@ -421,7 +421,7 @@ pub struct VideoHelper<'a> {
     bridge: Option<BridgeReceipt>,
     nvenc_trial: Option<std::ffi::OsString>,
     mf_rate: Option<std::ffi::OsString>,
-    vt_sparse_input: bool,
+    vt_sparse_input: sparse::Mode,
     nvenc_tail: Option<String>,
     devices: Vec<Device>,
     version: String,
@@ -489,7 +489,7 @@ impl<'a> VideoHelper<'a> {
         let nvenc_trial = isolation::setting(&cmd, "EFFECTCRAFT_NVENC_TRIAL");
         let mf_rate = isolation::setting(&cmd, "EFFECTCRAFT_HW_RATE");
         let vt_depth = vt_layout::Depth::from_command(&cmd);
-        let vt_sparse_input = isolation::setting(&cmd, "EFFECTCRAFT_VT_SPARSE_INPUT").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let vt_sparse_input = sparse::Mode::from_setting(isolation::setting(&cmd, "EFFECTCRAFT_VT_SPARSE_INPUT").as_deref());
         let nvenc_tail = cmd.get_args().find_map(|arg| arg.to_str()?.strip_prefix("--nvenc-tail=").map(str::to_owned));
         let conn = spawn(&mut cmd).map_err(VideoError::Request)?;
         let first = NEXT_JOB.load(std::sync::atomic::Ordering::Relaxed);
@@ -753,8 +753,8 @@ impl<'a> VideoHelper<'a> {
         let tuned_amf_qsv = hardware
             && patch_api
             && opened.bridge.as_ref().is_some_and(|b| b.requested_mode.is_some() && b.provider.eq_ignore_ascii_case(&p.device));
-        let sparse = if self.vt_sparse_input && videotoolbox && hardware && surface && in_len >= 1 << 20 {
-            slots.iter().map(|_| sparse::Slot::default()).collect()
+        let sparse = if videotoolbox && hardware && surface && in_len >= 1 << 20 {
+            self.vt_sparse_input.slots(slots.len())
         } else {
             Vec::new()
         };
