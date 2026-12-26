@@ -1037,13 +1037,16 @@ impl<'a> Renderer<'a> {
 
     /// All layers of `comp`, on a canvas of their own.
     fn drawn(&self, comp_id: ItemId, comp: &'a Comp, t: Tick, (w, h): (u32, u32)) -> Canvas {
-        let mut canvas = Canvas::new(w, h);
         let ctx = self.ctx(comp_id, comp, t);
         let checks = CycleChecks::default();
         // A backdrop proved fixed during damage analysis can be evicted
         // before drawing. Rebuild spatial inputs in full on a miss. The
         // caller still crops the final canvas to the requested rectangle.
         let clip = self.clip.filter(|_| self.depth != 0 || !comp.layers.iter().any(|l| l.switches.adjustment && !cache::pointwise(l)));
+        let mut canvas = match clip {
+            Some(rect) if self.depth == 0 => Canvas::clipped(w, h, rect),
+            _ => Canvas::new(w, h),
+        };
         Renderer { clip, cycle_checks: self.cycle_checks.or(Some(&checks)), ..*self }.draw_comp(&ctx, &mut canvas, true);
         canvas
     }
@@ -1070,7 +1073,7 @@ impl<'a> Renderer<'a> {
         {
             let size = frame_size(comp.width, comp.height, self.opts.scale);
             let canvas = self.drawn(comp_id, comp, t, size);
-            if let Some(result) = canvas.byte_rows(effectcraft_raster::Pack::Over(bg)).and_then(consume) {
+            if let Some(result) = canvas.byte_rows(effectcraft_raster::Pack::Over(bg)).as_ref().and_then(consume) {
                 return Ok(result);
             }
             let mut image = canvas.finish();
@@ -1103,7 +1106,7 @@ impl<'a> Renderer<'a> {
                     None => {
                         let canvas = self.drawn(comp_id, comp, t, (w, h));
                         if self.pipe.levels == Some(255.0)
-                            && let Some(result) = canvas.byte_rows(to).and_then(consume)
+                            && let Some(result) = canvas.byte_rows(to).as_ref().and_then(consume)
                         {
                             return Ok(result);
                         }
@@ -1274,7 +1277,36 @@ impl<'a> Renderer<'a> {
                 keep
             });
         }
-        self.draw_visible(ctx, canvas, &visible, blank, blank_start);
+        let size = (canvas.width, canvas.height);
+        let hidden = self.covered_below(ctx, &visible, size);
+        let (below, visible) = visible.split_at(hidden);
+        self.read_hidden(ctx, below);
+        if blank_start && self.draw_over_footage(ctx, canvas, visible) {
+            return;
+        }
+        self.draw_visible(ctx, canvas, visible, blank && hidden == 0, blank_start && hidden == 0);
+    }
+
+    /// Draw the footage that should hide the layers below it first, on a clear canvas. If each pixel
+    /// has turned out opaque they are not needed. Otherwise (it could not be read, say) `canvas` stays
+    /// clear, and `false`.
+    fn draw_over_footage(&self, ctx: &EvalCtx<'a>, canvas: &mut Canvas, visible: &[&'a Layer]) -> bool {
+        let size = (canvas.width, canvas.height);
+        let hidden = self.covered_by_footage(ctx, visible, size, false);
+        if hidden == 0 {
+            return false;
+        }
+        let (below, visible) = visible.split_at(hidden);
+        let (cover, above) = visible.split_at(1);
+        let mut own = Canvas::new(size.0, size.1);
+        self.draw_visible(ctx, &mut own, cover, false, false);
+        if !own.is_opaque(self.clip) {
+            return false;
+        }
+        self.read_hidden(ctx, below);
+        *canvas = own;
+        self.draw_visible(ctx, canvas, above, false, false);
+        true
     }
 
     pub(crate) fn draw_visible(&self, ctx: &EvalCtx<'a>, canvas: &mut Canvas, visible: &[&'a Layer], mut blank: bool, blank_start: bool) {

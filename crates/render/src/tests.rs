@@ -6,6 +6,7 @@ use effectcraft_time::{FrameRate, Tick};
 
 use crate::render_frame;
 
+mod adjustment_reach;
 mod audio_fx;
 mod auto;
 mod aux_channels;
@@ -13,6 +14,7 @@ mod collapse;
 mod color;
 mod drop_shadow_cover;
 mod fill_cover;
+mod footage_cover;
 mod footage_size;
 mod frame_blend;
 mod frame_key;

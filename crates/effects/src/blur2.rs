@@ -22,6 +22,23 @@ fn plum(p: Px) -> f32 {
 
 // Bilateral / Smart Blur
 
+/// CPU adjustment input margin in buffer pixels. The sampling stride changes
+/// with radius, but every tap stays in [-ceil(r), ceil(r)] on each axis.
+/// Smart Blur can apply a 3×3 Sobel pass even when it skips the first filter.
+pub fn edge_blur_reach(id: &str, params: &crate::Params, scale: f64) -> Option<u32> {
+    let sobel = match id {
+        "ec.blur.bilateral" => false,
+        "ec.blur.smart" => params.e("mode") != 0,
+        _ => return None,
+    };
+    let radius = params.f("radius") * scale;
+    if !scale.is_finite() || scale <= 0.0 || !(0.0..=f64::from(effectcraft_raster::MAX_PADDED_SIDE)).contains(&radius) {
+        return None;
+    }
+    let support = if radius < 0.5 { 0 } else { radius.ceil() as u32 };
+    support.checked_add(u32::from(sobel))
+}
+
 /// Edge-preserving neighbourhood average. `hard` = box spatial kernel + hard luminance range test
 /// (Smart Blur); otherwise Gaussian spatial × Gaussian range weights (bilateral filter, Tomasi &
 /// Manduchi 1998). Large radii are sampled on a stride to stay fast.
@@ -83,49 +100,38 @@ fn bilateral(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-/// Sobel gradient magnitude of premultiplied luminance.
-fn sobel(img: &Image) -> Plane {
-    let l = Plane::from_image(img, plum);
-    let mut out = Plane::new(l.w, l.h);
-    if l.w == 0 {
-        return out;
+/// Only premultiplied luminance is read across pixels. Keep it immutable
+/// while applying the Sobel threshold directly to the filtered image.
+fn smart_edges(img: &mut Image, threshold: f32, edge_only: bool) {
+    if img.is_empty() {
+        return;
     }
-    out.data.par_chunks_mut(l.w).enumerate().for_each(|(y, row)| {
+    let l = Plane::from_image(img, plum);
+    img.data.par_chunks_mut(l.w).enumerate().for_each(|(y, row)| {
         let y = y as i64;
-        for (x, o) in row.iter_mut().enumerate() {
+        for (x, px) in row.iter_mut().enumerate() {
             let x = x as i64;
             let g = |dx: i64, dy: i64| l.get_clamped(x + dx, y + dy);
             let gx = g(1, -1) + 2.0 * g(1, 0) + g(1, 1) - g(-1, -1) - 2.0 * g(-1, 0) - g(-1, 1);
             let gy = g(-1, 1) + 2.0 * g(0, 1) + g(1, 1) - g(-1, -1) - 2.0 * g(0, -1) - g(1, -1);
-            *o = (gx * gx + gy * gy).sqrt() * 0.25;
+            let on = (gx * gx + gy * gy).sqrt() * 0.25 > threshold;
+            if on || edge_only {
+                *px = premul([if on { 1.0 } else { 0.0 }; 3], px[3]);
+            }
         }
     });
-    out
 }
 
 fn smart_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let r = ctx.params.f("radius") * b.scale;
     let thr = ctx.params.f("threshold") as f32 / 100.0;
     let mode = ctx.params.e("mode");
-    let blurred = if r >= 0.5 { edge_preserving(&b.img, r, thr, true) } else { b.img.clone() };
-    if mode == 0 {
-        b.img = blurred;
-        return b;
+    if r >= 0.5 {
+        b.img = edge_preserving(&b.img, r, thr, true);
     }
-    let edges = sobel(&blurred);
-    let et = thr.max(0.01) * 0.5;
-    let mut out = blurred;
-    out.data.par_iter_mut().zip(edges.data.par_iter()).for_each(|(px, &e)| {
-        let a = px[3];
-        let on = e > et;
-        if mode == 1 {
-            let v = if on { 1.0 } else { 0.0 };
-            *px = premul([v; 3], a);
-        } else if on {
-            *px = premul([1.0; 3], a);
-        }
-    });
-    b.img = out;
+    if mode != 0 {
+        smart_edges(&mut b.img, thr.max(0.01) * 0.5, mode == 1);
+    }
     b
 }
 
@@ -834,6 +840,48 @@ mod tests {
         let jump_g = g.get(16, 8)[0] - g.get(15, 8)[0];
         assert!(jump_b > 0.7, "{jump_b}");
         assert!(jump_b > jump_g + 0.3);
+    }
+
+    #[test]
+    fn smart_edges_read_only_the_unmodified_filtered_neighborhood() {
+        for (w, h) in [(1, 13), (17, 1), (21, 15)] {
+            let mut img = Image::new(w, h);
+            for (i, p) in img.data.iter_mut().enumerate() {
+                let v = |k: usize| ((i * k) % 29) as f32 / 28.0;
+                *p = premul([v(5), v(7), v(2)], v(3));
+            }
+            for radius in [0.0, 2.5, 7.25] {
+                let params = [("radius", num(radius)), ("threshold", num(40.0))];
+                let filtered = run("ec.blur.smart", &img, &params).img;
+                if radius == 0.0 {
+                    assert_eq!(filtered, img);
+                }
+                for mode in [1, 2] {
+                    let mut settings = params.to_vec();
+                    settings.push(("mode", Value::Enum(mode)));
+                    let result = run("ec.blur.smart", &img, &settings).img;
+                    for y in 0..i64::from(h) {
+                        for x in 0..i64::from(w) {
+                            let sample = |dx: i64, dy: i64| plum(filtered.get_clamped(x + dx, y + dy));
+                            let derivative = |f: &dyn Fn(i64, i64) -> f32| {
+                                f(1, -1) + 2.0 * f(1, 0) + f(1, 1) - f(-1, -1) - 2.0 * f(-1, 0) - f(-1, 1)
+                            };
+                            let dx = derivative(&sample);
+                            let dy = derivative(&|i, j| sample(j, i));
+                            let p = filtered.get(x, y);
+                            let expected = if (dx * dx + dy * dy).sqrt() * 0.25 > 0.2 {
+                                [p[3]; 4]
+                            } else if mode == 1 {
+                                [0.0, 0.0, 0.0, p[3]]
+                            } else {
+                                p
+                            };
+                            assert_eq!(result.get(x, y), expected, "radius {radius}, mode {mode}, ({x},{y})");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
