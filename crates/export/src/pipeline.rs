@@ -783,6 +783,48 @@ impl<'a> Cx<'a> {
         runs
     }
 
+    /// Whole stills can use the byte canvas even when frame reuse is disabled
+    /// (non-strict jobs), or a sink must charge each writer as it grows. Leave
+    /// renderer probes, deferred passes and frame logging on the regular path.
+    pub(super) async fn still_frames<T: Send>(
+        &self,
+        comp: &Comp,
+        ks: Vec<u64>,
+        output: crate::StillOutput,
+        encode: impl Fn(u64, crate::StillFrame) -> T + Sync + Send,
+    ) -> Vec<T> {
+        use crate::StillFrame;
+        let (w, h) = output.size;
+        let channels = crate::pixel_channels(output);
+        if let Some(channels) = channels
+            && self.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu)
+            && self.frame_times.is_none()
+            && self.project.settings.bit_depth == BitDepth::Bpc8
+            && self.direct_size(comp, (w, h))
+        {
+            let t = Instant::now();
+            self.draw_nested(comp, &ks);
+            let render = |k, on| {
+                let FrameSample::Progressive(at) = self.job.settings.sample(comp, k) else {
+                    return self.pixels(&self.frame_on(comp, k, on), comp, channels, w, h);
+                };
+                let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
+                self.renderer_on(on).comp_frame_cpu_packed(self.job.comp, at, self.pack(comp, channels))
+            };
+            let frames = self.render_frames(ks, render, |k, px| encode(k, StillFrame::Packed(px)));
+            self.phases.add(Stage::Render, t);
+            return frames;
+        }
+        self.frames(comp, ks, |k, img| {
+            let frame = match channels {
+                Some(c) => StillFrame::Packed(self.pixels(&img, comp, c, w, h)),
+                None => StillFrame::Float(img),
+            };
+            encode(k, frame)
+        })
+        .await
+    }
+
     /// Whether [`Cx::shared`] may draw frames in part.
     pub fn draws_parts(&self, comp: &Comp, w: u32, h: u32) -> bool {
         self.part_renderer(comp, w, h).is_some()
@@ -1196,10 +1238,10 @@ impl<'a> Cx<'a> {
         img
     }
 
-    /// Whether the job's frames can come from the accelerator as an encoder's 4:2:0 planes at
+    /// Whether a frame can go directly from the compositor to packed output at
     /// `w`×`h`: they need nothing done after the render (progressive, no crop or resize, rendered
     /// at exactly `w`×`h`), and waiting for the device is possible.
-    fn takes_planes(&self, comp: &Comp, (w, h): (u32, u32)) -> bool {
+    fn direct_size(&self, comp: &Comp, (w, h): (u32, u32)) -> bool {
         let om = self.job.output;
         let scale = self.job.settings.effective_scale(comp);
         let size = |n: u32| ((n as f64 * scale).round() as u32).max(1);
@@ -1215,7 +1257,7 @@ impl<'a> Cx<'a> {
     /// with [`Cx::frame`].
     fn start_yuv420(&self, comp: &Comp, i: u64, size: (u32, u32), to: Yuv420, on: crate::JobRenderer) -> Option<Pending420<'_>> {
         let FrameSample::Progressive(t) = self.job.settings.sample(comp, i) else { return None };
-        if !self.takes_planes(comp, size) {
+        if !self.direct_size(comp, size) {
             return None;
         }
         // Above 8 bpc the colour is dithered on its way to 8 bits, as in `Cx::pixels` (#2022). The
@@ -1277,7 +1319,7 @@ impl<'a> Cx<'a> {
             |k, on| finish(k, on, start(k, on)),
             convert,
             |mut ks, on, whole| {
-                let ahead = || self.frame_times.is_none() && self.takes_planes(comp, size) && self.room_ahead(size, to);
+                let ahead = || self.frame_times.is_none() && self.direct_size(comp, size) && self.room_ahead(size, to);
                 if !ahead() {
                     return whole(ks);
                 }
@@ -2568,6 +2610,47 @@ mod tests {
             let c = cx.comp().unwrap();
             cx.frame_on(c, 0, crate::JobRenderer::Gpu);
             assert_eq!(cx.gpu_cap(), Some(want), "setting {pref:?}");
+        }
+    }
+
+    #[test]
+    fn whole_stills_match_the_float_render_with_and_without_padding() {
+        use crate::{StillFrame, StillOutput};
+        use effectcraft_color::Label;
+        use effectcraft_project::{ItemKind, LayerSource, Solid, build};
+        use effectcraft_time::FrameRate;
+
+        let mut p = Project::default();
+        let mut comp = Comp::new(35, 23, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        comp.background = [0.3, 0.6, 0.9];
+        let solid = Solid { color: [0.8, 0.2, 0.1], width: 13, height: 9, pixel_aspect: 1.0 };
+        let item = p.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
+        let layer = build::layer(&mut p, &comp, "Solid", LayerSource::Solid { item }, (13, 9), None);
+        comp.layers.push(layer);
+        let cid = p.add_item("Comp", Label::Red, None, ItemKind::Comp(comp.into()));
+        let job = Job {
+            project: &p,
+            footage: &effectcraft_render::NoFootage,
+            expr: None,
+            accel: None,
+            comp: cid,
+            settings: &crate::RenderSettings::default(),
+            output: &OutputModule::for_format(OutputFormat::PngSequence),
+            path: "frame.png",
+            sink: None,
+            nested_switches: true,
+            options: Default::default(),
+        };
+        let cx = Cx::new(&job);
+        let comp = cx.comp().unwrap();
+        let img = cx.frame(comp, 0);
+        for channels in [Channels::Rgba, Channels::Alpha, Channels::Rgb] {
+            for (w, h) in [(35, 23), (36, 24)] {
+                let out = StillOutput { format: OutputFormat::PngSequence, channels, size: (w, h), quality: 90 };
+                let frames = effectcraft_render::passes::block_on(cx.still_frames(comp, vec![0], out, |_, frame| frame));
+                let [StillFrame::Packed(px)] = frames.as_slice() else { panic!("missing still") };
+                assert_eq!(px, &cx.pixels(&img, comp, channels, w, h));
+            }
         }
     }
 

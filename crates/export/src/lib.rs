@@ -502,39 +502,40 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                     .collect()
             })
         } else {
-            cx.frames(comp, ks, |k, img| {
+            cx.still_frames(comp, ks, output, |k, frame| {
                 // Do not open a file for a failed draw.
                 check_vector_draw(&cx.vector_failure)?;
                 let path = sequence_path(cx.path, f0 + k as i64);
                 if cx.sink.is_some() && cx.options.strict_footage {
                     // Charge parallel encoders as they grow, before holding a complete frame.
                     let mut file = cx.create(&path)?;
-                    write_still(cx, &mut file, &img, comp, output)?;
+                    write_still(cx, &mut file, &frame, comp, output)?;
                     if let out::Out::Mem { path, cur, .. } = &mut file {
                         *path = cx.place(path, cur.get_ref().len() as u64);
                     }
                     return file.finish();
                 }
-                if let Some(slot) = &reuse {
-                    let rgba = cx.pixels(&img, comp, channels, w, h);
+                if let (Some(slot), StillFrame::Packed(rgba)) = (&reuse, &frame) {
                     let write = |data: &[u8]| write_all(run_of(k), data);
-                    if let Some(data) = slot.lookup(&rgba) {
+                    if let Some(data) = slot.lookup(rgba) {
                         let n = write(data)?;
                         hit.store(true, std::sync::atomic::Ordering::Relaxed);
                         return Ok(n);
                     }
                     let mut data = Vec::new();
-                    write_png(&mut data, &rgba, w, h, image::ExtendedColorType::Rgba8)?;
+                    write_png(&mut data, rgba, w, h, image::ExtendedColorType::Rgba8)?;
                     let n = write(&data)?;
                     if Some(k) == last {
                         let fits = reuse::Reuse::<Vec<u8>>::fits(rgba.capacity(), data.capacity());
-                        let _ = staged.set(fits.then_some((rgba, data)));
+                        if let StillFrame::Packed(rgba) = frame {
+                            let _ = staged.set(fits.then_some((rgba, data)));
+                        }
                     }
                     return Ok(n);
                 }
                 // Encode in memory first: the storage hook decides where it fits.
                 let mut buf = std::io::Cursor::new(Vec::new());
-                write_still(cx, &mut buf, &img, comp, output)?;
+                write_still(cx, &mut buf, &frame, comp, output)?;
                 let data = buf.into_inner();
                 let n = write_all(run_of(k), &data)?;
                 keep(k, data);
@@ -590,10 +591,15 @@ fn write_png(file: impl std::io::Write, data: &[u8], w: u32, h: u32, ct: image::
     image::codecs::png::PngEncoder::new(file).write_image(data, w, h, ct).map_err(|e| ExportError::Encode(e.to_string()))
 }
 
-fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, img: &Image, comp: &Comp, output: StillOutput) -> Result<()> {
+enum StillFrame {
+    Packed(Vec<u8>),
+    Float(Image),
+}
+
+fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, frame: &StillFrame, comp: &Comp, output: StillOutput) -> Result<()> {
     let StillOutput { format: fmt, channels, size: (w, h), .. } = output;
-    match fmt {
-        OutputFormat::ExrSequence => {
+    match frame {
+        StillFrame::Float(img) if fmt == OutputFormat::ExrSequence => {
             // Linear light, premultiplied (the EXR convention); RGB keeps alpha = 1 over the background.
             // Colour is floored at 0 but not capped at 1: a 32 bpc frame's over-range values survive (#339).
             // The frame was rendered without the HDR step (`RenderOpts::skip_hdr_step`) and is
@@ -630,10 +636,8 @@ fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, img: &I
             exr_out::write_rgba(file, &data, (w as usize, h as usize), (om.exr_compression, om.exr_bit_depth), chroma)
                 .map_err(|e| ExportError::Encode(e.to_string()))
         }
-        _ => {
-            let channels = pixel_channels(output).ok_or_else(|| ExportError::Unsupported(format!("{} is not a still format", fmt.label())))?;
-            write_pixels(file, &cx.pixels(img, comp, channels, w, h), output)
-        }
+        StillFrame::Packed(px) => write_pixels(file, px, output),
+        StillFrame::Float(_) => Err(ExportError::Unsupported(format!("{} is not a still format", fmt.label()))),
     }
 }
 
