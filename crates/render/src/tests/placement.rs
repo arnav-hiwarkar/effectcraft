@@ -1012,6 +1012,61 @@ fn small_matte_limits_a_large_fill_only_for_positive_modes() {
     }
 }
 
+/// A half-frame shutter already fits in an isolated image. Its positive
+/// matte should still limit both the shutter and the final rounding pass.
+#[test]
+fn an_isolatable_shutter_uses_the_smaller_positive_matte() {
+    use crate::color::Region;
+
+    let (mut p, cid, comp) = setup();
+    let mut matte = solid(&mut p, &comp, [0.19, 0.61, 0.37], 13, 9);
+    matte.switches.video = false;
+    matte.props.prop_mut("transform/position").unwrap().value = Value::Vec3([34.75, 43.25, 0.0]);
+    matte.out_point = Tick::from_seconds_f64(0.75);
+    let mut card = solid(&mut p, &comp, [0.36, 0.25, 0.78], 131, 69);
+    card.switches.motion_blur = true;
+    card.blend_mode = BlendMode::Screen;
+    card.props.prop_mut("transform/position").unwrap().keys = vec![
+        Keyframe::new(Tick::ZERO, Value::Vec3([25.5, 45.25, 0.0])),
+        Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([174.5, 55.25, 0.0])),
+    ];
+    let c = p.comp_mut(cid).unwrap();
+    c.enable_motion_blur = true;
+    c.layers.extend([matte, card]);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    for time in [0.5, 0.8] {
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(time));
+        let provider = &ctx.comp.layers[0];
+        let mut mask = crate::Image::new(200, 100);
+        if provider.is_active_at(ctx.time) {
+            let buf = r.layer_buf(&ctx, provider).unwrap();
+            r.place(&ctx, provider, &buf, &mut mask, BlendMode::Normal, 1.0);
+        }
+        let mut layer = ctx.comp.layers[1].clone();
+        let st = r.styled_to_blend(r.styled(&ctx, &layer, None).unwrap());
+        assert!(r.placement(&ctx, &layer, &st.body).matrices.len() > 1);
+        let mut body = crate::Image::new(200, 100);
+        r.place(&ctx, &layer, &st.body, &mut body, BlendMode::Normal, 1.0);
+        for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
+            layer.track_matte = Some(TrackMatte { layer: provider.id, kind });
+            let mut actual = crate::Image::filled(200, 100, [0.12, 0.08, 0.21, 0.55]);
+            let mut full = actual.clone();
+            r.composite_iso_with(&ctx, &layer, body.clone(), &mut full, 1.0, Some(mask.clone()));
+            let region = r.draw_layer(&ctx, &layer, &mut actual, false);
+            assert!(actual.data.iter().zip(&full.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{kind:?} at {time}");
+            if matches!(kind, MatteKind::Alpha | MatteKind::Luma) {
+                if provider.is_active_at(ctx.time) {
+                    assert!(matches!(region, Region::Rect(r) if r.x1 < 60 && r.y1 < 60));
+                } else {
+                    assert_eq!(region, Region::Empty);
+                }
+            } else {
+                assert!(matches!(region, Region::Rect(r) if r.x1 > 150));
+            }
+        }
+    }
+}
+
 /// An odd damage tile cuts through the trajectory. Some samples miss the
 /// tile completely. Both direct and isolated draws must preserve their weight.
 #[test]
