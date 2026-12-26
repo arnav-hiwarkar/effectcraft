@@ -54,6 +54,13 @@ fn adjustment_halos_add_at_the_clipped_edge_and_decline_spatial_remapping() {
     let adj = screen.p.comp_mut(screen.cid).unwrap().layers.find_mut(|l| l.switches.adjustment).unwrap();
     adj.blend_mode = effectcraft_color::BlendMode::Screen;
     assert!(plan(&screen).is_none());
+    let mut dense = edge_adjustment(BitDepth::Bpc32, &[]);
+    let mut provider = dense.solid([1.0; 3], 97, 61);
+    provider.switches.video = false;
+    let id = dense.push(provider);
+    let adj = dense.p.comp_mut(dense.cid).unwrap().layers.find_mut(|l| l.switches.adjustment).unwrap();
+    adj.track_matte = Some(TrackMatte { layer: id, kind: MatteKind::Alpha });
+    assert!(plan(&dense).is_none());
 }
 
 #[test]
