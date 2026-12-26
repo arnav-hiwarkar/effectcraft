@@ -155,6 +155,9 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            Linux aom-av1-rt10-loop@sha256:HEX replays matching AV1 keyframe groups.
                                            Requires at least two complete groups of 2 to 300 frames. A mismatch
                                            restarts bitrate control and may change the output. Experimental.
+                                           Linux kvazaar-screen@sha256:HEX requests transform skip and integer
+                                           motion search at --bitrate. Each --keyint segment starts with a full IDR.
+                                           Experimental for screen graphics. Output bytes and quality may change.
                                            Linux kvazaar-intra@sha256:HEX requires --keyint 1 and requests
                                            experimental ultrafast all-intra HEVC for proxies. Output bytes may change.
                                            Linux kvazaar-holds@sha256:HEX requires --keyint 1 and HEVC quality mode.

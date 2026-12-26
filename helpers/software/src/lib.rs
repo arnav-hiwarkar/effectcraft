@@ -24,6 +24,8 @@ pub enum Provider {
     AomAv1Realtime10,
     AomAv1Good6,
     KvazaarHevcFast,
+    /// Main screen content with periodic closed IDRs and no fractional search.
+    KvazaarHevcScreen,
     /// Ultrafast all-IDR proxy encoding. Requires a one-picture key interval.
     KvazaarHevcIntra,
     /// Independent fixed-QP IDRs for exact repeated inputs, without rate control.
@@ -38,7 +40,13 @@ impl Provider {
     pub fn is_hevc(self) -> bool {
         matches!(
             self,
-            Self::KvazaarHevcFast | Self::KvazaarHevcIntra | Self::KvazaarHevcFixed(_) | Self::KvazaarHevcB8 | Self::KvazaarHevcWpp | Self::KvazaarHevcTiles
+            Self::KvazaarHevcFast
+                | Self::KvazaarHevcScreen
+                | Self::KvazaarHevcIntra
+                | Self::KvazaarHevcFixed(_)
+                | Self::KvazaarHevcB8
+                | Self::KvazaarHevcWpp
+                | Self::KvazaarHevcTiles
         )
     }
 

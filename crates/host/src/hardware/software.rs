@@ -73,6 +73,9 @@ impl Software {
         if (shared.is_some() || name == "svt-av1-grain8") && digest.is_none() {
             return Some(Err("the experimental SVT helper requires @sha256:HEX".into()));
         }
+        if name == "kvazaar-screen" && digest.is_none() {
+            return Some(Err("the experimental screen HEVC helper requires @sha256:HEX".into()));
+        }
         let holds = name == "kvazaar-holds";
         if (name == "kvazaar-intra" || holds) && digest.is_none() {
             return Some(Err("the experimental all-intra HEVC helper requires @sha256:HEX".into()));
@@ -86,6 +89,7 @@ impl Software {
             "aom-av1-rt10" | "aom-av1-rt10-loop" => Provider::AomAv1Realtime10,
             "aom-av1-good6" => Provider::AomAv1Good6,
             "kvazaar" => Provider::KvazaarHevcFast,
+            "kvazaar-screen" => Provider::KvazaarHevcScreen,
             "kvazaar-intra" | "kvazaar-holds" => Provider::KvazaarHevcIntra,
             "kvazaar-wpp" => Provider::KvazaarHevcWpp,
             "kvazaar-tiles" => Provider::KvazaarHevcTiles,
@@ -113,6 +117,7 @@ impl Software {
             Provider::AomAv1Realtime10 => "libaom (realtime 10 requested)",
             Provider::AomAv1Good6 => "libaom (good 6 requested)",
             Provider::KvazaarHevcFast => "Kvazaar",
+            Provider::KvazaarHevcScreen => "Kvazaar (experimental screen, transform skip requested, integer motion search)",
             Provider::KvazaarHevcIntra if self.holds => "Kvazaar (experimental held IDRs, output bytes may change)",
             Provider::KvazaarHevcIntra | Provider::KvazaarHevcFixed(_) => "Kvazaar (experimental ultrafast all-intra, output bytes may change)",
             Provider::KvazaarHevcWpp => "Kvazaar (wavefront)",
@@ -187,7 +192,11 @@ impl Software {
         let first = if self.loop_seed { Request { frames: request.keyint, ..request } } else { request };
         let stream = holds::Session::start(first, self.program.clone(), sha256).map_err(|e| declined(format!("could not start: {e}")))?;
         let verified = if self.pin.is_some() { "pinned" } else { "not pinned" };
-        let timing = groups.as_ref().map_or_else(String::new, |g| format!(", decode lead {} frames, IDR every {} frames", g.order.reorder(), g.interval));
+        let timing = if request.provider == Provider::KvazaarHevcScreen {
+            format!(", full IDR refresh every {} frames", request.keyint)
+        } else {
+            groups.as_ref().map_or_else(String::new, |g| format!(", decode lead {} frames, IDR every {} frames", g.order.reorder(), g.interval))
+        };
         let parallel = request.hevc_parallelism().map_or_else(String::new, |layout| {
             let mode = match layout {
                 HevcParallelism::Wavefront { .. } => "WPP".to_owned(),
@@ -258,6 +267,7 @@ fn trial_request(whole: Request) -> Request {
             | Provider::AomAv1Realtime10
             | Provider::AomAv1Good6
             | Provider::KvazaarHevcFast
+            | Provider::KvazaarHevcScreen
             | Provider::KvazaarHevcWpp
             | Provider::KvazaarHevcTiles
     ) && whole.frames <= whole.keyint
