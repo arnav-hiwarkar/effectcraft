@@ -13,9 +13,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: base, ref: 10wh/base, flags: '' }
           - { name: fast, ref: 10wh/all, flags: '', patch: craft-libs-all }
-          - { name: mi, ref: 10wh/mimalloc, flags: '', patch: craft-libs-all }
+          - { name: touch, ref: 10wh/touch, flags: '', patch: craft-libs-all }
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -69,7 +68,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { part: [now-demo, now-grid, now-title, now-moving, now-moving4k, now-cards, now-cards4k, now-zoom, nowc-demo, nowc-moving, nowc-cards] }
+      matrix: { part: [touch-cards4k, touch-moving4k, touch-demo, touch-cards] }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
