@@ -144,7 +144,7 @@ mod tests {
         let input: Vec<_> = (0..w * h).map(|i| [i as u8, (i / w) as u8, (i / 11) as u8, (i * 3) as u8]).collect();
         for alpha in [false, true] {
             let mut raw = Raw::new(w, h, alpha).unwrap();
-            let packets = raw.encode(input.as_flattened(), 0).unwrap();
+            let packets = raw.encode(&Pixels::Rgba(input.as_flattened().to_vec()), 0).unwrap();
             let mut expected = Vec::new();
             for row in input.chunks_exact(w as usize) {
                 for p in row {
@@ -158,7 +158,7 @@ mod tests {
                 }
             }
             assert!(packets[0].data == expected);
-            assert!(raw.encode(&input.as_flattened()[1..], 1).is_err());
+            assert!(raw.encode(&Pixels::Rgba(input.as_flattened()[1..].to_vec()), 1).is_err());
         }
     }
 
