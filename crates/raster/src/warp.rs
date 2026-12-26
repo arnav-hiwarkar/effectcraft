@@ -1023,16 +1023,17 @@ pub fn draw_byte_pair_on<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, fill: [
 }
 
 /// Draw a clear byte pair as up to two consecutive pairs of tightly packed
-/// rows. Group by landing start so no warp is split or drawn twice. A warp
+/// rows. Group by pair start so no warp is split or drawn twice. A warp
 /// crossing the midpoint can close the gap. The canvas width must be even.
 pub fn draw_byte_pair_runs<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, width: usize, scratch: &mut Vec<[u8; 4]>) -> [std::ops::Range<usize>; 2] {
     let active = warps.iter().filter(|warp| warp.y.start < top.saturating_add(2) && top < warp.y.end && !warp.cols.is_empty());
     let mut runs = [0usize..0, 0..0];
     for warp in active.clone() {
-        let cols = &mut runs[usize::from(warp.cols.start >= width / 2)];
-        let start = warp.cols.start & !1;
+        let Some(pair) = warp.pair_columns(top) else { continue };
+        let cols = &mut runs[usize::from(pair.start >= width / 2)];
+        let start = pair.start & !1;
         cols.start = if cols.is_empty() { start } else { cols.start.min(start) };
-        cols.end = cols.end.max(warp.cols.end.next_multiple_of(2));
+        cols.end = cols.end.max(pair.end.min(width).next_multiple_of(2));
     }
     scratch.clear();
     let [mut left, mut right] = runs;
@@ -1049,7 +1050,11 @@ pub fn draw_byte_pair_runs<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, width
     scratch.resize(2 * (left.len() + right.len()), [0; 4]);
     let (a, b) = scratch.split_at_mut(2 * left.len());
     for warp in active {
-        if !right.is_empty() && warp.cols.start >= right.start {
+        // A diagonal can start on the left of the canvas but land entirely
+        // on the right here. Only recompute when the box straddles the cut.
+        if !right.is_empty()
+            && (warp.cols.start >= right.start || (warp.cols.end > right.start && warp.pair_columns(top).is_some_and(|p| p.start >= right.start)))
+        {
             warp.band(top, right.start, b, right.len());
         } else {
             warp.band(top, left.start, a, left.len());
@@ -1682,7 +1687,7 @@ mod tests {
                 }
                 let mut expected = base.clone();
                 draw_warps_bytes(&mut expected, 512, &layers, None);
-                assert_ne!(expected, base);
+                assert!(expected != base);
                 // The synthetic last row is clear padding for the odd canvas.
                 base.resize(512 * 320, fill);
                 expected.resize(512 * 320, fill);
@@ -1701,6 +1706,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_diagonal_crossing_the_canvas_can_occupy_only_the_right_run() {
+        let stripe = Image::filled(513, 7, [0.25, 0.0, 0.5, 0.75]);
+        let marker = Image::filled(13, 17, [0.0, 0.5, 0.0, 0.5]);
+        let diagonal = Mat3::translate(vec2(257.5, 159.5)) * Mat3::rotate_deg(31.0) * Mat3::translate(vec2(-256.5, -3.5));
+        let mut layers = Vec::new();
+        for (src, m) in [(&stripe, diagonal), (&marker, Mat3::translate(vec2(15.5, 245.0)))] {
+            let known = Known { bytes: || None, clear: || None };
+            let Planned::Later(warp) = Warp::plan((514, 320), Borrowed(src), known, &m, &WarpOpts::default(), Some(255.0)) else {
+                panic!("expected deferred placement")
+            };
+            layers.push(*warp);
+        }
+        let mut expected = vec![[0; 4]; 514 * 320];
+        draw_warps_bytes(&mut expected, 514, &layers, None);
+        let mut scratch = Vec::new();
+        let [a, b] = draw_byte_pair_runs(&layers, 248, 514, &mut scratch);
+        assert!(!a.is_empty() && !b.is_empty() && a.end < b.start && layers[0].cols.start < b.start);
+        let (left, right) = scratch.split_at(2 * a.len());
+        let mut rebuilt = [[0; 4]; 1028];
+        for (cols, pixels) in [(a, left), (b, right)] {
+            assert!(pixels.iter().any(|p| p[3] != 0));
+            for (dst, row) in rebuilt.chunks_exact_mut(514).zip(pixels.chunks_exact(cols.len())) {
+                dst[cols.clone()].copy_from_slice(row);
+            }
+        }
+        assert!(rebuilt.as_slice() == &expected[248 * 514..250 * 514]);
     }
 
     #[test]
