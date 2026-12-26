@@ -19,7 +19,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use effectcraft_export::{ExportError, HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HevcOrder};
-use effectcraft_software::{I420, Install, Packet, Provider, Request};
+use effectcraft_software::{HevcParallelism, I420, Install, Packet, Provider, Request};
 use sha2::{Digest, Sha256};
 
 const POLL: Duration = Duration::from_millis(20);
@@ -71,6 +71,8 @@ impl Software {
             "svt-av1" => Provider::SvtAv1P10,
             "aom-av1" => Provider::AomAv1Realtime8,
             "kvazaar" => Provider::KvazaarHevcFast,
+            "kvazaar-wpp" => Provider::KvazaarHevcWpp,
+            "kvazaar-tiles" => Provider::KvazaarHevcTiles,
             "kvazaar-b8" => Provider::KvazaarHevcB8,
             _ => return None,
         };
@@ -89,15 +91,14 @@ impl Software {
             Provider::SvtAv1P10 => "SVT-AV1",
             Provider::AomAv1Realtime8 => "libaom",
             Provider::KvazaarHevcFast => "Kvazaar",
+            Provider::KvazaarHevcWpp => "Kvazaar (wavefront)",
+            Provider::KvazaarHevcTiles => "Kvazaar (tiles)",
             Provider::KvazaarHevcB8 => "Kvazaar (closed B groups)",
         }
     }
 
     fn request(&self, r: &HardwareRequest) -> Result<Request, String> {
-        let codec = match self.provider {
-            Provider::SvtAv1P10 | Provider::AomAv1Realtime8 => HardwareCodec::Av1,
-            Provider::KvazaarHevcFast | Provider::KvazaarHevcB8 => HardwareCodec::Hevc,
-        };
+        let codec = if self.provider.is_hevc() { HardwareCodec::Hevc } else { HardwareCodec::Av1 };
         if r.codec != codec {
             return Err("does not make this format".into());
         }
@@ -149,8 +150,15 @@ impl Software {
         let timing = groups.as_ref().map_or_else(String::new, |g| {
             format!(", decode lead {} frames, IDR every {} frames", g.order.reorder(), g.interval)
         });
+        let parallel = request.hevc_parallelism().map_or_else(String::new, |layout| {
+            let mode = match layout {
+                HevcParallelism::Wavefront { .. } => "WPP".to_owned(),
+                HevcParallelism::Tiles { columns, rows } => format!("{columns}x{rows} uniform tiles"),
+            };
+            format!(", trial signalled {mode}, {} workers requested, output bytes may change", layout.workers())
+        });
         let description = format!(
-            "{} (installed software encoder, sha256 {} {verified}), {} kbps requested, trial of {frames} frames passed{timing}{earlier}",
+            "{} (installed software encoder, sha256 {} {verified}), {} kbps requested, trial of {frames} frames passed{timing}{parallel}{earlier}",
             self.name(),
             hex(&sha256),
             request.target_kbps,
@@ -194,7 +202,7 @@ impl Software {
 fn trial_request(whole: Request) -> Request {
     // For a single group there is no second key deadline to probe. Keep
     // the real period and exercise an inter picture if the movie has one.
-    if matches!(whole.provider, Provider::AomAv1Realtime8 | Provider::KvazaarHevcFast) && whole.frames <= whole.keyint {
+    if matches!(whole.provider, Provider::AomAv1Realtime8 | Provider::KvazaarHevcFast | Provider::KvazaarHevcWpp | Provider::KvazaarHevcTiles) && whole.frames <= whole.keyint {
         return Request { frames: whole.frames.min(2), ..whole };
     }
     // A B trial always needs one full reordered group and the next IDR.
@@ -225,6 +233,13 @@ impl Trial {
         }
         let first = packets.first().ok_or("its trial gave no pictures")?;
         let config = samples.configuration(&first.bytes, r).map_err(|e| format!("its trial is not the requested video: {e}"))?;
+        if let Some(layout) = request.hevc_parallelism() {
+            let tiles = match layout {
+                HevcParallelism::Wavefront { .. } => None,
+                HevcParallelism::Tiles { columns, rows } => Some([columns, rows]),
+            };
+            r.validate_hevc_parallelism(&config, tiles)?;
+        }
         let groups = if request.provider == Provider::KvazaarHevcB8 {
             let trial = HardwareRequest { frames: u64::from(request.frames), keyint: request.keyint, ..*r };
             let mut order = HevcOrder::new(&trial, &config)?;
