@@ -1726,7 +1726,7 @@ fn replay_groups(
     }
     let mut end = total;
     loop {
-        if !job.sound() || job.choice().is_none_or(|c| c.renderer != crate::JobRenderer::Cpu) {
+        if !job.sound() || job.choice().is_none_or(|c| c.renderer != crate::JobRenderer::Cpu && !job.live_gpu_master()) {
             if store.has_pending() {
                 let _ = job.replay_miss.set(crate::render_queue::ReplayMiss::RenderState);
             }

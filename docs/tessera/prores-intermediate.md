@@ -153,7 +153,7 @@ copy method separately.
 
 ## Repeated poses within one export
 
-For a strict native CPU export of animated solids, the exporter can remember
+For a strict native export of animated solids, the exporter can remember
 compressed pictures from earlier in the same MOV. For example, when a card
 alternates between two positions, the third picture can use the first
 packet. Each display time still gets its own sample. PCM audio keeps its
@@ -167,6 +167,12 @@ Screen blend and track mattes are supported. Hidden providers participate
 in the comparison. Moving shutters require matching placement matrices
 at every exposure sample and fixed full layer opacity. The planner declines
 expressions, effects, masks, footage and resize.
+
+GPU replay requires accepted deep planes on a live device. A float retry
+ends replay for that GPU export. Shutters require a CPU choice before
+planning. For longer Auto jobs the planner leaves the warm-up and both
+timed sets in the fresh stream. Jobs below the measurement threshold can
+reuse a returning pose immediately after the seed pictures.
 
 A wholly fresh foreground disk export can replay poses within the MOV.
 Only freshly drawn frames populate the disk cache, at their original display

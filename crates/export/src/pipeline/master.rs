@@ -46,6 +46,14 @@ impl Cx<'_> {
             && self.output.output_size(comp, self.settings) == size
     }
 
+    /// Recheck at every replay boundary, after Auto and any float retry.
+    pub(crate) fn live_gpu_master(&self) -> bool {
+        self.output.format == OutputFormat::ProRes
+            && self.master.packed.load(Ordering::Relaxed) > 0
+            && self.master.retried.load(Ordering::Relaxed) == 0
+            && self.job.accel.is_some_and(|a| a.available())
+    }
+
     fn master_crop(&self, comp: &Comp, size: (u32, u32)) -> Option<MasterCrop> {
         let source = self.settings.output_size(comp);
         let (top, left, _, _) = self.output.crop.edges(source.0, source.1, self.settings.effective_scale(comp));

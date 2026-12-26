@@ -356,14 +356,17 @@ pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: b
 /// its actual scalar bits alongside position and visibility before packing.
 /// Depth and alpha interpretation stay fixed for the entire MOV.
 pub(crate) fn master_candidate(job: &Cx<'_>, comp: &Comp, total: u64) -> bool {
+    let cpu = job.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu);
     if !(3..=MAX_FRAMES).contains(&total)
         || job.comp().is_none_or(|c| !std::ptr::eq(c, comp))
         || job.settings.frame_count(comp) != total
         || job.settings.field_render != effectcraft_project::render_queue::FieldRender::Off
-        || job.choice().is_none_or(|c| c.renderer != crate::JobRenderer::Cpu)
+        || !(1..=MAX_LAYERS).contains(&comp.layers.len())
+        // A GPU trial must target the actual deep planes. Exposure
+        // comparison currently models only the CPU's placement matrices.
+        || (!cpu && (!job.can_pack_master(comp, job.output.output_size(comp, job.settings)) || comp.layers.iter().any(|l| l.switches.motion_blur)))
         || comp.renderer != Renderer::Classic3D
         || comp.essential.is_some()
-        || !(1..=MAX_LAYERS).contains(&comp.layers.len())
         // Screen and matte providers participate in the same ordered
         // comparison, including providers with their video switch off.
         // For a shutter use the stricter transform proof (fixed opacity)
@@ -380,7 +383,7 @@ pub(crate) fn master_candidate(job: &Cx<'_>, comp: &Comp, total: u64) -> bool {
 
 pub(crate) fn master_hits(job: &Cx<'_>, comp: &Comp, total: u64, room: usize) -> Option<Vec<Hit>> {
     let started = web_time::Instant::now();
-    let hits = splice_hits(job, comp, total, 1, room, |layer, i| {
+    let mut hits = splice_hits(job, comp, total, 1, room, |layer, i| {
         // Poll the clock at block boundaries. Cancellation and render
         // integrity are checked separately on every sample.
         if i != 0 && i.is_multiple_of(64) && started.elapsed() >= std::time::Duration::from_millis(50) {
@@ -393,9 +396,35 @@ pub(crate) fn master_hits(job: &Cx<'_>, comp: &Comp, total: u64, room: usize) ->
         let Value::Scalar(alpha) = ctx.value(layer, tr.get("opacity")?) else { return None };
         (alpha.is_finite() && pos.iter().all(|x| x.is_finite())).then(|| (layer.is_active_at(t), pos.map(f64::to_bits), alpha.to_bits()))
     })?;
-    // Ordinary adjacent holds already share a packet. Avoid splitting the
-    // render window for a handful of hits or for a single static picture.
-    (hits.len() * 2 >= total as usize && hits.iter().any(|h| h.source + 1 < h.captured)).then_some(hits)
+    // Ordinary adjacent holds already share a packet. Decide this before
+    // reserving Auto's prefix, which can make adjacent poses look distant.
+    if !hits.iter().any(|h| h.source + 1 < h.captured) {
+        return None;
+    }
+    if job.choice().is_none() && total >= super::PROBE_MIN_JOB {
+        keep_probe_fresh(&mut hits);
+    }
+    (hits.len() * 2 >= total as usize).then_some(hits)
+}
+
+/// Preserve the warm-up and both timed sets even when the first two
+/// pictures already repeat. Shorter batch limits still apply as usual.
+fn keep_probe_fresh(hits: &mut Vec<Hit>) {
+    let prefix = 1 + super::PROBE_FRAMES + super::PROBE_CPU_FRAMES;
+    let n = hits.partition_point(|h| h.at < prefix as u64);
+    let (forced, later) = hits.split_at_mut(n);
+    for hit in later {
+        // Reinsert each skipped picture into fresh mux order, from left
+        // to right. Sources in the prefix may precede some insertions.
+        for prior in forced.iter() {
+            if prior.at > hit.source as u64 {
+                break;
+            }
+            hit.source += 1;
+        }
+        hit.captured += n;
+    }
+    hits.drain(..n);
 }
 
 fn splice_hits<T: Copy + PartialEq>(
@@ -508,6 +537,32 @@ mod tests {
     use effectcraft_project::{Project, Solid, build};
     use effectcraft_render::NoFootage;
     use effectcraft_time::FrameRate;
+
+    #[test]
+    fn probe_duplicates_leave_later_hits_pointing_to_the_original_fresh_poses() {
+        let prefix = 1 + super::super::PROBE_FRAMES + super::super::PROBE_CPU_FRAMES;
+        // A A B A A ... | C B C A. The last four pictures exercise
+        // sources before, within and after reinserted Auto duplicates.
+        let mut poses = vec!['A'; prefix];
+        poses[2] = 'B';
+        poses.extend(['C', 'B', 'C', 'A']);
+        let mut hits = Vec::new();
+        let mut fresh = Vec::new();
+        for (at, &pose) in poses.iter().enumerate() {
+            if let Some(source) = fresh.iter().position(|&p| p == pose) {
+                hits.push(Hit { at: at as u64, source, captured: fresh.len() });
+            } else {
+                fresh.push(pose);
+            }
+        }
+        keep_probe_fresh(&mut hits);
+        assert_eq!(hits.len(), 3);
+        for hit in hits {
+            assert!(hit.at > prefix as u64);
+            assert_eq!(hit.captured, prefix + 1);
+            assert_eq!(poses[hit.source], poses[hit.at as usize]);
+        }
+    }
 
     #[test]
     fn a_trim_creates_new_master_poses_and_motion_blur_disables_the_proof() {

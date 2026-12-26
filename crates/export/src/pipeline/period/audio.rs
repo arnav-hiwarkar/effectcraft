@@ -70,6 +70,72 @@ fn job<'a>(project: &'a Project, comp: ItemId, settings: &'a RenderSettings, out
 }
 
 #[test]
+fn short_auto_master_replays_only_after_the_device_accepts_the_seed() {
+    use effectcraft_project::render_queue::Channels;
+    use effectcraft_project::{BitDepth, Keyframe, Value};
+    use effectcraft_render::{Accelerator, MasterPlanes, MoviePack, Renderer};
+
+    struct Device(bool);
+    impl Accelerator for Device {
+        fn name(&self) -> String {
+            "coverage".into()
+        }
+        fn comp_frame(&self, _: &Renderer, _: ItemId, _: Tick) -> Option<Image> {
+            None
+        }
+        fn comp_frame_master(&self, _: &Renderer, _: ItemId, t: Tick, _: MoviePack, dst: MasterPlanes<'_>) -> Option<()> {
+            let even = RATE.frame_at(t) % 2 == 0;
+            if !even && !self.0 {
+                return None;
+            }
+            dst.y.fill(256);
+            dst.cb.fill(2048);
+            dst.cr.fill(2048);
+            dst.alpha?.fill(if even { 1024 } else { 3071 });
+            Some(())
+        }
+        fn supports_effect(&self, _: &str) -> bool {
+            false
+        }
+        fn effects(&self, _: &[effectcraft_render::FxStep], _: &effectcraft_effects::Buf, _: Option<f32>) -> Option<effectcraft_effects::Buf> {
+            None
+        }
+    }
+    let (mut project, id, _) = scene();
+    project.settings.gpu_acceleration = true;
+    project.settings.bit_depth = BitDepth::Bpc16;
+    let comp = project.comp_mut(id).unwrap();
+    comp.work_area = (Tick::ZERO, RATE.tick_of(8));
+    comp.layers.truncate(1);
+    let pulse = &mut comp.layers[0];
+    (pulse.in_point, pulse.out_point) = comp.work_area;
+    pulse.props.prop_mut("transform/opacity").unwrap().keys =
+        (0..8).map(|i| Keyframe::new(RATE.tick_of(i), Value::Scalar(if i % 2 == 0 { 25.0 } else { 75.0 }))).collect();
+    let output = OutputModule { channels: Channels::Rgba, audio: AudioOutput::Off, ..OutputModule::for_format(OutputFormat::ProRes) };
+    let settings = RenderSettings { time_span: effectcraft_project::render_queue::TimeSpan::WorkArea, ..Default::default() };
+    let dir = tempfile::tempdir().unwrap();
+    for accept in [true, false] {
+        let path = dir.path().join(format!("coverage-{accept}.mov"));
+        let device = Device(accept);
+        let mut job = job(&project, id, &settings, &output, path.to_str().unwrap());
+        job.accel = Some(&device);
+        let report = crate::export(&job, &mut |_| true).unwrap();
+        let replay = report.timing.packet_replay.unwrap();
+        assert_eq!(replay.planned_frames, report.frames - 2);
+        assert_eq!(replay.muxed_frames, if accept { replay.planned_frames } else { 0 });
+        let bytes = std::fs::read(path).unwrap();
+        let movie = open(bytes.as_slice()).unwrap();
+        let samples = &movie.tracks[0].samples;
+        let packet = |i: usize| &bytes[samples[i].offset as usize..][..samples[i].size as usize];
+        assert_eq!(samples.len() as u64, report.frames);
+        assert!(packet(0) != packet(1));
+        for i in 2..samples.len() {
+            assert!(packet(i) == packet(i % 2));
+        }
+    }
+}
+
+#[test]
 fn cold_hevc_seeks_cross_replayed_groups_and_the_fresh_tail() {
     use effectcraft_project::{Keyframe, Value};
 
