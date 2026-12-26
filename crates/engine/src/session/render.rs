@@ -208,12 +208,24 @@ impl Session {
         let c = self.project.comp(comp).ok_or(EngineError::NoComp)?;
         let long = c.width.max(c.height).max(1) as f64;
         let scale = if max_side == 0 { 1.0 } else { (max_side as f64 / long).min(1.0) };
+        self.render_still(comp, t, scale, transparent)
+    }
+
+    /// Save Frame, Copy Frame and automation all hand out the same RGBA8.
+    /// Keep Auto's accelerator choice and the once-per-frame matte warning.
+    pub(crate) fn render_still(&self, comp: ItemId, t: Tick, scale: f64, transparent: bool) -> Result<(u32, u32, Vec<u8>)> {
+        use effectcraft_raster::Pack;
+        let c = self.project.comp(comp).ok_or(EngineError::NoComp)?;
+        let pack = if transparent { Pack::Straight } else { Pack::Over(c.background) };
         let warning = std::sync::Once::new();
         let mut renderer = self.renderer(RenderOpts { scale, backend: effectcraft_render::Backend::Auto, ..Default::default() });
         renderer.object_matte_warning = Some(&warning);
+        if renderer.active_accel().is_none() && self.project.settings.bit_depth == effectcraft_project::BitDepth::Bpc8 {
+            let (w, h) = effectcraft_render::frame_size(c.width, c.height, scale);
+            return Ok((w, h, renderer.comp_frame_cpu_packed(comp, t, pack)));
+        }
         let img = renderer.comp_frame(comp, t);
-        let rgba = if transparent { img.to_rgba8() } else { img.to_rgba8_over(c.background) };
-        Ok((img.width, img.height, rgba))
+        Ok((img.width, img.height, img.packed(pack)))
     }
 
     /// Make the media layer and the layer cache let go of what they decoded from `footage`'s
