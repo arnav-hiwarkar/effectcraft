@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use super::modes::Modes;
 use super::nvenc::{self, Trial};
 use super::packets::{Packet, Packets};
+use super::tail::Tail;
 use super::{DELAY, Open, Result, invalid};
 
 #[derive(Clone, Copy)]
@@ -105,7 +106,7 @@ pub(super) struct Install {
     pub trial: Trial,
     pub modes: Modes,
     pub mf_compact: bool,
-    pub mf_hold: Option<u64>,
+    pub tail: Option<Tail>,
     #[cfg(unix)]
     file: File,
     #[cfg(unix)]
@@ -182,13 +183,22 @@ impl Install {
         };
         let trial = Trial::parse(env::var_os("EFFECTCRAFT_NVENC_TRIAL").as_deref(), api, rate, reorder)?;
         let explicit_rate = env::var_os("EFFECTCRAFT_HW_RATE").is_some();
-        let mf_hold = match tuning.and_then(|s| s.strip_prefix("--mf-hold=")) {
-            Some(n) if api == "mf" => Some(n.parse::<u64>().ok().filter(|n| (2..=600).contains(n)).ok_or_else(|| invalid("invalid MF hold length"))?),
+        let tail = match (api, tuning) {
+            ("mf", Some(arg)) if arg.starts_with("--mf-hold=") => {
+                let n = arg["--mf-hold=".len()..].parse().map_err(|_| invalid("invalid MF hold length"))?;
+                Some(Tail::new(n, n)?)
+            }
+            ("nvenc", Some(arg)) if arg.starts_with("--nvenc-tail=") => {
+                if reorder || trial != Trial::Off || !matches!(rate, Rate::Vbr) {
+                    return Err(invalid("NVENC tail requires VBR without B pictures or tuning"));
+                }
+                Some(Tail::parse(&arg["--nvenc-tail=".len()..])?)
+            }
             _ => None,
         };
-        let mf_compact = api == "mf" && (tuning == Some("--mf-compact") || mf_hold.is_some());
+        let mf_compact = api == "mf" && (tuning == Some("--mf-compact") || tail.is_some());
         let (intel_trial, modes) = match tuning {
-            Some(_) if mf_compact || mf_b1 => (None, Modes::Bitrate),
+            Some(_) if mf_compact || mf_b1 || tail.is_some() => (None, Modes::Bitrate),
             Some(arg) => {
                 if let Some(value) = arg.strip_prefix("--intel-tune=") {
                     (Some(super::intel::Trial::parse(value, api, intel, reorder)?), Modes::Bitrate)
@@ -208,7 +218,7 @@ impl Install {
             rate,
             modes,
             mf_compact,
-            mf_hold,
+            tail,
             #[cfg(unix)]
             file,
             #[cfg(unix)]
@@ -245,7 +255,7 @@ impl Install {
     pub fn probe_inputs(&self, p: &Open) -> u64 {
         if self.mf_compact {
             self.forced_probe() + 2
-        } else if self.modes.clone_probe() || p.nvenc_cq.is_some() {
+        } else if self.modes.clone_probe() || p.nvenc_cq.is_some() || self.tail.is_some() {
             1
         } else {
             self.preroll()
@@ -303,11 +313,20 @@ impl Install {
             let start = self.probe_inputs(p) - 1;
             let copies = self.probe_copies(p);
             let mut filter = format!("hwupload,format=d3d11,loop=loop={copies}:size=1:start={start}");
-            if let Some(frames) = self.mf_hold {
+            if let Some(tail) = self.tail {
                 // EOF follows the first movie picture. Clone only that final
                 // uploaded surface, never the last black probe picture.
-                filter.push_str(&format!(",tpad=start_mode=clone:stop_mode=clone:stop={}", frames - 1));
+                filter.push_str(&format!(",tpad=start_mode=clone:stop_mode=clone:stop={}", tail.held - 1));
             }
+            c.arg("-vf").arg(filter);
+        } else if let Some(tail) = self.tail {
+            // Clone on the CUDA side of upload. The first raw input is
+            // black, the last is the actual final movie picture.
+            let filter = format!(
+                "hwupload_cuda=device=0,tpad=start={}:start_mode=clone:stop={}:stop_mode=clone",
+                self.probe_copies(p),
+                tail.held - 1
+            );
             c.arg("-vf").arg(filter);
         } else if self.modes.clone_probe() || p.nvenc_cq.is_some() {
             let mut filter = format!("tpad=start={}:start_mode=clone:stop_mode=clone", self.probe_copies(p));
@@ -485,7 +504,7 @@ impl Encoder {
         let writes = started.clone();
         let inputs = install.probe_inputs(p);
         let copies = install.probe_copies(p);
-        let held = install.mf_hold;
+        let tail = install.tail;
         thread::Builder::new().spawn(move || {
             for (ordinal, frame) in (1u64..).zip(frames) {
                 // Permit the loop's output only when its source write starts.
@@ -497,10 +516,12 @@ impl Encoder {
                     return;
                 }
                 // tpad cannot release clones until stdin closes. Grant them
-                // only after the sole movie write succeeds. The bounded
-                // output channel can backpressure the child after EOF.
-                if let Some(frames) = held.filter(|_| ordinal == inputs + 1) {
-                    writes.fetch_add(frames - 1, Ordering::Release);
+                // only once the final raw movie input has been written.
+                if let Some(tail) = tail {
+                    let extra = tail.extra_credit(ordinal, inputs);
+                    if extra > 0 {
+                        writes.fetch_add(extra, Ordering::Release);
+                    }
                 }
                 if ack.send(Ok(Some(frame))).is_err() {
                     return;
@@ -709,11 +730,46 @@ mod matrix_tests {
     use crate::provider::{FORMATS, Surface};
 
     #[test]
+    fn nvenc_clones_the_last_uploaded_movie_frame_after_the_unmodified_intro() {
+        let tail = Tail::new(300, 282).unwrap();
+        let install = Install {
+            modes: Modes::Bitrate,
+            mf_compact: false,
+            tail: Some(tail),
+            api: "nvenc",
+            rate: Rate::Vbr,
+            trial: Trial::Off,
+            intel_trial: None,
+            reorder: false,
+            file: File::open(std::env::current_exe().unwrap()).unwrap(),
+            node: None,
+        };
+        for (codec, profile, depth) in FORMATS {
+            let plan: Open = serde_json::from_value(json!({
+                "job":1,"device":"nvenc","codec":codec,"profile":profile,"bit_depth":depth,
+                "width":3840,"height":2160,"rate":[30000,1001],"bitrate_kbps":18000,"keyint":60,
+                "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},"slots":[]
+            }))
+            .unwrap();
+            let cmd = install.command(&plan, Trial::Off).unwrap();
+            let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+            let filter = args.windows(2).find(|pair| pair[0] == "-vf").unwrap()[1];
+            let (upload, pad) = filter.split_once(',').unwrap();
+            assert!(upload.starts_with("hwupload_cuda="));
+            assert!(pad.contains("start_mode=clone") && pad.contains("stop_mode=clone"));
+            let count = |prefix: &str| pad.split(':').find_map(|s| s.strip_prefix(prefix)).unwrap().parse::<u64>().unwrap();
+            assert_eq!(count("tpad=start=") + install.probe_inputs(&plan), install.preroll());
+            assert_eq!(count("stop=") + tail.inputs(), tail.frames);
+            assert!(install.probe_inputs(&plan) + tail.inputs() < (install.preroll() + tail.frames) / 10);
+        }
+    }
+
+    #[test]
     fn cq_expands_only_the_static_prefix_and_keeps_the_movie_boundary() {
         let install = Install {
             modes: Modes::Default,
             mf_compact: false,
-            mf_hold: None,
+            tail: None,
             api: "nvenc",
             rate: Rate::Vbr,
             trial: Trial::Off,
@@ -764,7 +820,7 @@ mod matrix_tests {
                 let install = Install {
                     modes,
                     mf_compact: false,
-                    mf_hold: None,
+                    tail: None,
                     api,
                     rate: Rate::Vbr,
                     trial: Trial::Off,

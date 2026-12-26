@@ -53,7 +53,7 @@ impl Picture {
         let next = scratch.get_or_insert_with(|| Self::black(plan));
         let out = next.read(file, plan, index, input)?;
         if next.bytes != self.bytes {
-            return Err(invalid("MF held movie picture changed"));
+            return Err(invalid("held movie picture changed"));
         }
         self.retained = next.retained;
         Ok(out)
@@ -206,14 +206,18 @@ mod tests {
             assert_eq!(out.offset, plan.slots[slot].out.offset);
             assert_eq!(picture.bytes, oracle.bytes);
             assert_eq!(picture.chroma.capacity(), 0);
-            if !ten {
+            {
                 let mut scratch = None;
                 picture.verify_hold(&mut scratch, &file, &plan, 0, repeat())?;
                 assert!(scratch.is_none());
                 picture.verify_hold(&mut scratch, &file, &plan, 0, Input::Planar(&planes))?;
                 assert!(picture.verify_hold(&mut scratch, &file, &plan, 0, repeat()).is_err());
                 picture.verify_hold(&mut scratch, &file, &plan, slot, Input::Surface(layout))?;
-                file.write_all_at(&[oracle.bytes[len as usize - 1] ^ 1], at + len - 1)?;
+                // Flip the least significant *sample* bit of the last
+                // chroma value. Valid P010 padding must not hide the change.
+                let offset = if ten { len - 2 } else { len - 1 };
+                let mask = if ten { 0x40 } else { 1 };
+                file.write_all_at(&[oracle.bytes[offset as usize] ^ mask], at + offset)?;
                 assert!(picture.verify_hold(&mut scratch, &file, &plan, slot, Input::Surface(layout)).is_err());
                 assert_eq!(picture.bytes, oracle.bytes);
                 file.write_all_at(&oracle.bytes, at)?;
