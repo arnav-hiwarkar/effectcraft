@@ -2289,7 +2289,7 @@ fn describe_encoder(om: &OutputModule, hardware: Option<&Result<crate::hardware:
         && let Some((scale, q)) = receipt.quality_point
     {
         let profile = if om.format == OutputFormat::H264 { "High" } else { om.codec.profile.label() };
-        return format!("{label}, profile {profile}, {scale} {q}/1000, {}", receipt.description);
+        return format!("{label}, profile {profile}, {scale} {q}/1000, {}", receipt.summary());
     }
     let settings = match om.format {
         OutputFormat::H264 => format!(", {} kbps", om.bitrate_kbps),
@@ -2304,7 +2304,7 @@ fn describe_encoder(om: &OutputModule, hardware: Option<&Result<crate::hardware:
         _ => String::new(),
     };
     match hardware {
-        Some(Ok(receipt)) => format!("{label}{settings}, {}", receipt.description),
+        Some(Ok(receipt)) => format!("{label}{settings}, {}", receipt.summary()),
         Some(Err(why)) => format!("{label}{settings}, built-in software encoder (hardware encoding was not used: {why})"),
         None => format!("{label}{settings}, built-in software encoder (not a hardware encoder)"),
     }
@@ -2600,7 +2600,7 @@ mod tests {
     #[test]
     fn accepted_quality_is_distinct_from_the_fallback_rate() {
         let mut om = OutputModule::for_format(OutputFormat::Hevc);
-        let confirmed = Ok(crate::hardware::Receipt { description: "hardware encoder: VideoToolbox".into(), quality_point: Some(("VT quality", 825)) });
+        let confirmed = Ok(crate::hardware::Receipt { description: "hardware encoder: VideoToolbox".into(), traffic: Default::default(), quality_point: Some(("VT quality", 825)) });
         let active = describe_encoder(&om, Some(&confirmed));
         assert!(active.contains("VT quality 825/1000") && !active.contains("kbps"), "{active}");
         om.codec.profile = effectcraft_project::render_queue::CodecProfile::Main10;

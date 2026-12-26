@@ -10,7 +10,8 @@
 mod headers;
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use craft_media::bitstream::unescape_rbsp;
 use craft_media::isobmff::{AvcConfig, HevcConfig, HevcSps, SampleEntry};
@@ -222,9 +223,51 @@ fn request(cx: &Cx, w: u32, h: u32, rate: FrameRate, codes: Codes) -> std::resul
     Ok(HardwareRequest { codec, bit_depth, quality, frames, width: w, height: h, rate: [num, den], bitrate_kbps, keyint, primaries, transfer, matrix })
 }
 
+/// Count successful input submissions. Payload does not measure host copies,
+/// device reads, driver bandwidth or packet bytes.
+#[derive(Default)]
+pub(crate) struct InputTraffic {
+    planar: AtomicU64,
+    surface: AtomicU64,
+    expected: u64,
+    pixels: u64,
+    depth: u8,
+    direct: bool,
+}
+
+impl InputTraffic {
+    fn new(r: &HardwareRequest, direct: bool) -> Self {
+        Self {
+            expected: r.frames, pixels: u64::from(r.width) * u64::from(r.height),
+            depth: r.bit_depth, direct, ..Self::default()
+        }
+    }
+
+    fn summary(&self) -> String {
+        let planar = self.planar.load(Ordering::Relaxed);
+        let surface = self.surface.load(Ordering::Relaxed);
+        let accepted = u128::from(planar) + u128::from(surface);
+        let (layout, bpp, bytes) = if self.depth == 10 {
+            ("P010LE", "3", u128::from(self.pixels) * 3)
+        } else {
+            ("NV12", "1.5", u128::from(self.pixels) * 3 / 2)
+        };
+        let offered = if self.direct { "planar or semiplanar" } else { "planar" };
+        format!("planned {} frames at {} bits ({offered}), submitted {planar} planar and {surface} {layout}, {} input bytes ({bpp} B/px)",
+            self.expected, self.depth, accepted * bytes)
+    }
+}
+
 pub(crate) struct Receipt {
+    pub traffic: Arc<InputTraffic>,
     pub description: String,
     pub quality_point: Option<(&'static str, u16)>,
+}
+
+impl Receipt {
+    pub fn summary(&self) -> String {
+        format!("{}, {}", self.description, self.traffic.summary())
+    }
 }
 
 /// The hardware encoder of this movie, or `None`: the built-in one runs, and the log says why.
@@ -260,7 +303,7 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
         Ok(hardware) => {
             let what = if hardware.job.on_hardware() { "hardware encoder" } else { "external encoder (it does not say that it is hardware)" };
             let description = format!("{what}: {}", hardware.job.description());
-            cx.note_hardware(Ok(Receipt { description, quality_point: hardware.job.quality_point() }));
+            cx.note_hardware(Ok(Receipt { description, traffic: hardware.traffic.clone(), quality_point: hardware.job.quality_point() }));
             Ok(Some(hardware))
         }
         Err(HardwareRefusal::Declined(why)) => {
@@ -273,6 +316,7 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
 
 pub(crate) struct Hardware<'a> {
     job: Box<dyn HardwareJob + 'a>,
+    traffic: Arc<InputTraffic>,
     bit_depth: u8,
     width: u32,
     height: u32,
@@ -310,6 +354,7 @@ impl<'a> Hardware<'a> {
         tag_nclx_limited(&mut entry, codes);
         let samples = Samples::new(r, reorder);
         Ok(Hardware {
+            traffic: Arc::new(InputTraffic::new(r, job.accepts_surface())),
             job,
             bit_depth: r.bit_depth,
             width: r.width,
@@ -394,6 +439,7 @@ impl VideoEncoder for Hardware<'_> {
                 return Err(planes_mismatch());
             }
             self.job.submit_surface(bytes)?;
+            self.traffic.surface.fetch_add(1, Ordering::Relaxed);
             self.samples.submitted += 1;
             let packets = self.job.take_packets()?;
             return self.checked(packets, false);
@@ -401,12 +447,12 @@ impl VideoEncoder for Hardware<'_> {
         let frame = pixels.planes(self.bit_depth, self.width, self.height)?;
         if let Frame420::Bits10(p) = &*frame {
             self.job.submit10(&p.y, &p.u, &p.v)?;
+            self.traffic.planar.fetch_add(1, Ordering::Relaxed);
             self.samples.submitted += 1;
             let packets = self.job.take_packets()?;
             return self.checked(packets, false);
         }
         let Frame420::Bits8(p) = &*frame else { return Err(planes_mismatch()) };
-        self.samples.submitted += 1;
         if let Some(source) = hints.and_then(|h| analytic_prior(h, index, (self.width, self.height))) {
             let motion = match source.transition {
                 Some(Transition::Motion { dx, dy }) => Some([dx, dy]),
@@ -423,6 +469,8 @@ impl VideoEncoder for Hardware<'_> {
             }
             self.job.submit(&p.y, &p.u, &p.v)?;
         }
+        self.samples.submitted += 1;
+        self.traffic.planar.fetch_add(1, Ordering::Relaxed);
         let packets = self.job.take_packets()?;
         self.checked(packets, false)
     }
