@@ -8,6 +8,7 @@
 //! hardware side returns is trusted: its configuration must show the picture that was asked for, and
 //! each sample is checked before it is written ([`Samples`]).
 
+mod b1;
 mod headers;
 mod hevc_order;
 mod obu;
@@ -272,6 +273,11 @@ pub trait HardwareJob: Send {
     fn quality_intent(&self) -> Option<u8> {
         None
     }
+    /// A verified single-slice VBR session with one frame of decode lead.
+    /// Enforce the same picture-order contract on movie samples.
+    fn b1_vbr(&self) -> bool {
+        false
+    }
     /// If present, every HEVC slice must carry this luma QP and the
     /// parameter sets must exclude local QP changes.
     fn fixed_luma_qp(&self) -> Option<u8> {
@@ -299,6 +305,11 @@ pub trait HardwareJob: Send {
     /// index. False consumes nothing and requests a normal upload.
     fn repeat_surface(&mut self) -> Result<bool> {
         Ok(false)
+    }
+    /// Some opts into retained input and counts how many of those repeat
+    /// submissions were fulfilled without sending a picture to the encoder.
+    fn replayed_surfaces(&self) -> Option<u64> {
+        None
     }
     /// Whether this provider retains the two most recent planar inputs.
     fn retains_planar_pair(&self) -> bool {
@@ -534,6 +545,7 @@ pub(crate) struct Hardware<'a> {
     entry: SampleEntry,
     headers: Headers,
     readback: Readback,
+    b1: Option<b1::Output>,
     cqp: Option<u8>,
     rate: [u32; 2],
     samples: Samples,
@@ -570,6 +582,9 @@ impl<'a> Hardware<'a> {
             return Err(why.into());
         }
         let reorder = job.reorder();
+        if job.b1_vbr() && (reorder != 1 || r.quality.is_some() || r.codec == HardwareCodec::Av1 || r.keyint < 3) {
+            return Err("conflicting B1 VBR request".into());
+        }
         let grain = job.av1_film_grain();
         if grain && job.uses_hardware_api() {
             let why = "film grain requires an explicit software recipe";
@@ -587,7 +602,11 @@ impl<'a> Hardware<'a> {
         tag_nclx_limited(&mut entry, codes);
         let samples = Samples::new(r, reorder);
         Ok(Hardware {
-            previous: (job.accepts_surface() && job.uses_hardware_api() && std::env::var("EFFECTCRAFT_RETAIN_SURFACE").is_ok_and(|v| v == "1")).then(Weak::new),
+            b1: job.b1_vbr().then(b1::Output::default),
+            previous: (job.accepts_surface()
+                && job.uses_hardware_api()
+                && (job.replayed_surfaces().is_some() || std::env::var("EFFECTCRAFT_RETAIN_SURFACE").is_ok_and(|v| v == "1")))
+            .then(Weak::new),
             planar: (r.bit_depth == 8 && !job.accepts_surface() && job.retains_planar_pair()).then(planar::Pair::default),
             traffic: Arc::new(InputTraffic::new(r, job.accepts_surface(), render)),
             job,
@@ -635,7 +654,13 @@ impl Hardware<'_> {
         let checked = self.samples.check(packets).and_then(|packets| {
             for (i, packet) in packets.iter().enumerate() {
                 let keep_prior = self.samples.reorder > 0 && (!first || i != 0);
-                self.headers.parse(&packet.data, &mut self.readback, self.cqp, keep_prior).map_err(|why| format!("invalid video slice header: {why}"))?;
+                let slice = self
+                    .headers
+                    .parse(&packet.data, &mut self.readback, self.cqp, keep_prior)
+                    .map_err(|why| format!("invalid video slice header: {why}"))?;
+                if let Some(b1) = &mut self.b1 {
+                    b1.observe(packet, slice.as_ref(), self.rate)?;
+                }
             }
             if last {
                 self.samples.complete()?;
@@ -643,6 +668,12 @@ impl Hardware<'_> {
                     let _ = self.traffic.backpressure.set(waits.to_owned());
                 }
                 if let Some(mut observed) = self.readback.summary(self.samples.submitted, self.rate) {
+                    if let Some(b1) = &self.b1 {
+                        b1.append(&mut observed);
+                    }
+                    if let Some(count) = self.job.replayed_surfaces() {
+                        observed.push_str(&format!(", {count} retained frames replayed without encoder submission"));
+                    }
                     if let Some(reused) = self.job.reused_idrs() {
                         if self.cqp.is_none() || self.samples.keyint != 1 || u64::from(reused) >= self.samples.submitted {
                             return Err("invalid fixed-QP IDR reuse count".into());
@@ -813,6 +844,13 @@ impl VideoEncoder for Hardware<'_> {
         self.checked(packets, false)
     }
     fn flush(&mut self) -> Result<Vec<Packet>> {
+        // A helper could return one valid sample per input for a truncated
+        // render. Catch that upstream error before drain, without blaming
+        // the device or accepting the prefix as the requested movie.
+        let (submitted, expected) = (self.samples.submitted, self.traffic.expected);
+        if submitted != expected {
+            return Err(ExportError::Encode(format!("submitted {submitted} frames for a hardware stream of {expected} frames")));
+        }
         let rest = self.job.finish()?;
         self.checked(rest, true)
     }
@@ -1089,8 +1127,11 @@ mod tests {
             transfer: 1,
             matrix: 1,
         };
-        let job = Keeper { config };
-        let mut hw = Hardware::new(Box::new(job), &r, Codes { primaries: 1, transfer: 1, matrix: 1 }, BitDepth::Bpc8).unwrap();
+        let make = || {
+            let job = Keeper { config: config.clone() };
+            Hardware::new(Box::new(job), &r, Codes { primaries: 1, transfer: 1, matrix: 1 }, BitDepth::Bpc8).unwrap()
+        };
+        let mut hw = make();
         hw.previous = Some(Weak::new());
         let mapped = |byte: u8| {
             Arc::new(Pixels::Mapped(effectcraft_render::SurfaceLease {
@@ -1101,6 +1142,12 @@ mod tests {
         };
         let a = mapped(16);
         let b = mapped(17);
+        // Draining a prefix must fail locally, even for a delayed provider
+        // that has issued no packets. Keeper panics on finish or rejection.
+        let mut short = make();
+        short.encode_shared(&a, 0, None).unwrap();
+        assert!(matches!(short.flush(), Err(ExportError::Encode(_))));
+        drop(short);
         for (k, picture) in [&a, &a, &b, &a, &a].into_iter().enumerate() {
             hw.encode_shared(picture, k as u64, None).unwrap();
         }

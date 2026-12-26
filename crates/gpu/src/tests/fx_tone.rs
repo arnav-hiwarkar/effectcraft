@@ -419,6 +419,34 @@ fn levels_ic_is_finite_at_the_ends_of_its_ranges() {
 }
 
 #[test]
+fn automatic_grades_measure_the_upload_only_before_the_first_edit() {
+    use effectcraft_render::{Accelerator, FxStep};
+    let Some(g) = super::gpu() else { return };
+    let input = effectcraft_effects::Buf { img: super::pattern(7, 71, 45), offset: [0.0; 2], scale: 1.0 };
+    let ids = ["ec.color.autolevels", "ec.color.equalize"];
+    let params = ids.map(|id| super::particles::params(id, &[]));
+    let chain = [0, 1].map(|i| FxStep {
+        spec: effectcraft_effects::find(ids[i]).unwrap(),
+        ctx: effectcraft_effects::EffectCtx {
+            params: &params[i],
+            time: 0.0,
+            layer_size: [71.0, 45.0],
+            seed: 0,
+            adjustment: false,
+            env: Default::default(),
+        },
+    });
+    let before = g.ctx.transfer_stats();
+    let first = g.effects(&chain[..1], &input, None).unwrap();
+    let separate = g.effects(&chain[1..], &first, None).unwrap();
+    let middle = g.ctx.transfer_stats();
+    assert_eq!(middle.readbacks - before.readbacks, 2, "each standalone grade reads only its output");
+    let together = g.effects(&chain, &input, None).unwrap();
+    assert_eq!(g.ctx.transfer_stats().readbacks - middle.readbacks, 2, "measure the modified texture, then read the output");
+    assert_eq!(together.img, separate.img);
+}
+
+#[test]
 fn zero_equalize_keeps_input_resident() {
     let Some((extra, _)) = super::effect_readback_bytes("ec.color.equalize", &[("amount", n(0.0))]) else { return };
     assert_eq!(extra, 0);

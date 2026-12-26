@@ -54,6 +54,12 @@ impl crate::Renderer<'_> {
 
 /// Expression evaluation hook (implemented by `effectcraft-expr`).
 pub trait ExprHost: Send + Sync {
+    /// Optionally bind a dependency graph to one immutable export snapshot.
+    /// The original host handles jobs for which no specialization is available.
+    fn for_export(&self, _project: &std::sync::Arc<Project>, _comp: ItemId) -> Option<Box<dyn ExprHost>> {
+        None
+    }
+
     /// Evaluate the expression of `prop` (on `layer`, comp time `t`), given the keyframed value.
     fn eval(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, value: &Value) -> Result<Value, String>;
     /// Whether evaluating the expression of `prop` (on `layer`, at `ctx.time`) meets a cycle through
