@@ -23,9 +23,8 @@ impl Renderer<'_> {
 
     /// A single whole-pixel translation must cover even the padding added for
     /// chroma. Otherwise a copied source pixel would replace a sampled edge.
-    pub(crate) fn covering_pixel(&self, ctx: &EvalCtx, layer: &Layer, rect: PxRect) -> Option<[f32; 4]> {
-        let grid = self.solid_grid(layer)?;
-        let placement = self.plain_solid_placement(ctx, layer)?;
+    pub(crate) fn covering_pixel(&self, ctx: &EvalCtx, layer: &Layer, grid: crate::SolidGrid, rect: PxRect) -> Option<[f32; 4]> {
+        let placement = self.solid_grid_placement(ctx, layer, grid);
         let [m] = placement.matrices.as_slice() else { return None };
         let spans = |at: f64, length: u32, lo: u32, hi: u32| at <= f64::from(lo) && at + f64::from(length) >= f64::from(hi);
         (m.is_affine()
@@ -58,7 +57,7 @@ impl Renderer<'_> {
         if !(0.0..=1.0).contains(&opacity) {
             return None;
         }
-        let pixel = self.covering_pixel(ctx, matte, area)?;
+        let pixel = self.covering_pixel(ctx, matte, self.solid_grid(matte)?, area)?;
         Some(pixel.map(|v| v * opacity))
     }
 }

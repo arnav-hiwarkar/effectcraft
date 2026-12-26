@@ -53,7 +53,7 @@ impl Renderer<'_> {
         if !grid.pixel.iter().all(|v| v.is_finite()) || !(0.0..=1.0).contains(&opacity) {
             return None;
         }
-        let placement = self.plain_solid_placement(ctx, layer)?;
+        let placement = self.solid_grid_placement(ctx, layer, grid);
         if !placement.matrices.iter().all(|m| m.is_affine() && m.0.iter().flatten().all(|v| v.is_finite())) {
             return None;
         }
@@ -63,7 +63,7 @@ impl Renderer<'_> {
 
     /// The matte can be active even with its video switch off. It can
     /// also have its own motion blur, which a center-time key cannot see.
-    pub(super) fn matte_damage(&self, then: &EvalCtx, now: &EvalCtx, layer: &Layer, size: (u32, u32)) -> Option<PxRect> {
+    pub(super) fn changing_fill_damage(&self, then: &EvalCtx, now: &EvalCtx, layer: &Layer, size: (u32, u32)) -> Option<PxRect> {
         let (matte, kind) = self.solid_pair(now, layer)?;
         let inverted = matches!(kind, MatteKind::AlphaInverted | MatteKind::LumaInverted);
         let evaluate = |ctx: &EvalCtx| {
@@ -76,13 +76,14 @@ impl Renderer<'_> {
         };
         let old = evaluate(then)?;
         let new = evaluate(now)?;
+        let same_mask = |a: &Option<Landing>, b: &Option<Landing>| match (a, b) {
+            (Some(a), Some(b)) => a.same(b),
+            (None, None) => true,
+            _ => false,
+        };
         if let (Some((a, b)), Some((c, d))) = (&old, &new)
             && a.same(c)
-            && (match (b, d) {
-                (Some(b), Some(d)) => b.same(d),
-                (None, None) => true,
-                _ => false,
-            })
+            && same_mask(b, d)
         {
             return Some(EMPTY);
         }
@@ -100,7 +101,7 @@ impl Renderer<'_> {
     fn patch_foreground(&self, ctx: &EvalCtx, layer: &Layer, rect: PxRect, size: (u32, u32)) -> Option<(Image, u32, u32)> {
         let grid = self.solid_grid(layer)?;
         if u64::from(grid.width) * u64::from(grid.height) > u64::from(size.0) * u64::from(size.1) / 2 {
-            let pixel = self.covering_pixel(ctx, layer, rect)?;
+            let pixel = self.covering_pixel(ctx, layer, grid, rect)?;
             return Some((Image::filled(rect.x1 - rect.x0, rect.y1 - rect.y0, pixel), rect.x0, rect.y0));
         }
         let buf = self.layer_buf(ctx, layer)?;
@@ -131,7 +132,7 @@ impl Renderer<'_> {
         if positive
             && grid.width >= rect.x1 - rect.x0
             && grid.height >= rect.y1 - rect.y0
-            && let Some(fill) = self.covering_pixel(ctx, layer, rect)
+            && let Some(fill) = self.covering_pixel(ctx, layer, grid, rect)
         {
             if let Some(q) = self.uniform_matte_pixel(ctx, matte, rect) {
                 let mut pixel = fill;
@@ -190,7 +191,7 @@ impl Renderer<'_> {
             if back.track_matte.is_some() || back.blend_mode != BlendMode::Normal || !self.plain_matte_solid(&ctx, back) || self.layer_opacity(&ctx, back) != 1.0 {
                 return None;
             }
-            self.covering_pixel(&ctx, back, rect)?
+            self.covering_pixel(&ctx, back, self.solid_grid(back)?, rect)?
         } else {
             [0.0; 4]
         };

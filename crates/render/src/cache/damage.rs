@@ -192,11 +192,11 @@ impl<'a> Renderer<'a> {
             let present = below.iter().any(|b| b.id == l.id);
             // With a fixed fill only the provider can change. Otherwise
             // include both fill footprints, even outside an inverted matte.
-            if l.track_matte.is_some() {
+            if l.track_matte.is_some() && matches!(l.source, LayerSource::Solid { .. }) {
                 let damage = if present && !l.props.any_animated() {
                     self.solid_matte_damage(&then, &now, l, (w, h))
                 } else {
-                    self.matte_damage(&then, &now, l, (w, h))
+                    self.changing_fill_damage(&then, &now, l, (w, h))
                 };
                 if let Some(r) = damage {
                     add(r)?;
@@ -232,7 +232,7 @@ impl<'a> Renderer<'a> {
                 return None;
             }
             if l.track_matte.is_some()
-                && let Some(r) = self.matte_damage(&then, &now, l, (w, h))
+                && let Some(r) = self.changing_fill_damage(&then, &now, l, (w, h))
             {
                 add(r)?;
                 continue;
@@ -261,7 +261,6 @@ impl<'a> Renderer<'a> {
         if self.pipe.levels.is_none()
             || self.active_accel().is_some()
             || !plain(fill)
-            || fill.props.any_animated()
             || !plain(matte)
             || matte.track_matte.is_some()
             || cache::has_expression(&matte.props)
@@ -270,13 +269,9 @@ impl<'a> Renderer<'a> {
         }
         // Use exactly the scaled grid of source_with, without allocating
         // either solid's pixels. The dimensions also drive adaptive sampling.
-        let geometry = |l| {
-            let grid = self.solid_grid(l)?;
-            Some(Buf { img: Image { width: grid.width, height: grid.height, data: vec![] }, scale: grid.scale, offset: [0.0; 2] })
-        };
-        let buf = geometry(matte)?;
+        let grid = self.solid_grid(matte)?;
         let empty = PxRect { x0: 0, y0: 0, x1: 0, y1: 0 };
-        let pose = |ctx: &EvalCtx| matte.is_active_at(ctx.time).then(|| (ctx.opacity(matte), self.placement(ctx, matte, &buf)));
+        let pose = |ctx: &EvalCtx| matte.is_active_at(ctx.time).then(|| (ctx.opacity(matte), self.solid_grid_placement(ctx, matte, grid)));
         let (a, b) = (pose(then), pose(now));
         if let (Some((oa, pa)), Some((ob, pb))) = (&a, &b)
             && oa.to_bits() == ob.to_bits()
@@ -292,11 +287,13 @@ impl<'a> Renderer<'a> {
             if !opacity.is_finite() || !at.matrices.iter().all(|m| m.is_affine() && m.0.iter().flatten().all(|v| v.is_finite())) {
                 return None;
             }
-            changed = crate::layers::join_rect(changed, crate::layers::land_rect(&at, &buf, w, h));
+            let r = crate::layers::checked_grid_landing(&at, (grid.width, grid.height), (w, h))?;
+            changed = crate::layers::join_rect(changed, r);
         }
         // A large provider must not enlarge the old small-fill bound.
-        let body = geometry(fill)?;
-        Some(changed.intersect(crate::layers::land_rect(&self.placement(now, fill, &body), &body, w, h)))
+        let body = self.solid_grid(fill)?;
+        let at = self.solid_grid_placement(now, fill, body);
+        Some(changed.intersect(crate::layers::checked_grid_landing(&at, (body.width, body.height), (w, h))?))
     }
 
     /// The canvas pixels that change with the comp shown by a precomp layer that is otherwise the

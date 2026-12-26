@@ -600,9 +600,14 @@ impl<'a> Renderer<'a> {
         {
             return None;
         }
-        let grid = self.solid_grid(layer)?;
+        Some(self.solid_grid_placement(ctx, layer, self.solid_grid(layer)?))
+    }
+
+    /// Placement for an already validated, unprocessed solid. Reuse the
+    /// caller's grid for both adaptive sampling and coverage.
+    pub(crate) fn solid_grid_placement(&self, ctx: &EvalCtx, layer: &Layer, grid: crate::SolidGrid) -> Placement {
         let window = SourceWindow { size: [grid.width, grid.height], offset: [0.0; 2], scale: grid.scale };
-        Some(self.window_placement(ctx, layer, window))
+        self.window_placement(ctx, layer, window)
     }
 
     fn window_placement(&self, ctx: &EvalCtx, layer: &Layer, window: SourceWindow) -> Placement {
@@ -1987,7 +1992,7 @@ fn covers_canvas(m: &Mat3, [w, h]: [u32; 2], (width, height): (u32, u32)) -> boo
 }
 
 /// A move by whole pixels and nothing else.
-pub(crate) fn whole_pixel_shift(m: &Mat3) -> bool {
+fn whole_pixel_shift(m: &Mat3) -> bool {
     let k = &m.0;
     let whole = |v: f64| v.is_finite() && v == v.round();
     k[0][0] == 1.0 && k[1][1] == 1.0 && k[0][1] == 0.0 && k[1][0] == 0.0 && whole(k[0][2]) && whole(k[1][2])
