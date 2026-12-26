@@ -622,8 +622,14 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     // Preserve the cache's selected files, including when only part of the
     // sequence is warm. A cold cache can capture the proven repeats.
     let try_cycle = fmt == OutputFormat::PngSequence && earlier.is_empty() && switch::Exact::PngCycle.on();
-    let mut after_probe = try_cycle && cx.choice().is_none();
-    let mut cycle = if try_cycle && !after_probe { png_cycle::Cycle::new(cx, comp, st.total, 0) } else { None };
+    let try_poses = earlier.is_empty() && channels == Channels::Rgb && switch::Exact::SequencePoses.on();
+    let capture = |start, total| {
+        use png_cycle::{Capture, Cycle};
+        let cycle = if try_cycle { Cycle::new(cx, comp, total, start, Capture::Period) } else { None };
+        cycle.or_else(|| if try_poses { Cycle::new(cx, comp, total, start, Capture::Poses) } else { None })
+    };
+    let mut after_probe = (try_cycle || try_poses) && cx.choice().is_none();
+    let mut cycle = if after_probe { None } else { capture(0, st.total) };
     let matte = if cycle.is_none() { sequence_matte::Matte::new(cx, (w, h), st.total, png) } else { None };
     let mut reuse = if cycle.is_none() { reuse::Reuse::<Vec<u8>>::new(cx, w, h, st.total, window.frames) } else { None };
     let mut held: Option<reuse::HeldFile> = None;
@@ -639,7 +645,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         if after_probe && cx.choice().is_some() {
             after_probe = false;
             if matte.is_none() && reuse.is_none() {
-                cycle = png_cycle::Cycle::new(cx, comp, st.total, i);
+                cycle = capture(i, st.total);
             }
         }
         if let Some(seed) = cycle.take_if(|store| i == store.end())

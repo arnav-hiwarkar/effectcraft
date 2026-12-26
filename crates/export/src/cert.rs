@@ -519,8 +519,28 @@ pub(crate) struct ExactBatch {
 
 impl ExactBatch {
     pub fn new(job: &Job<'_>, previous: Option<u64>, frames: &[u64]) -> Option<Self> {
+        if !job.output.format.is_movie() {
+            return None;
+        }
         let comp = job.project.comp(job.comp)?;
         Self::classify(job, comp, native_plan(job, comp)?, previous, frames, false)
+    }
+
+    /// Compare full, native-size RGB pictures only. Independent stills
+    /// supply no audio exception, retained canvas or affine approximation.
+    pub(crate) fn for_sequence(cx: &crate::Cx<'_>, frames: &[u64]) -> Option<Self> {
+        if !cx.output.format.is_sequence()
+            || !cx.options.strict_footage
+            || cx.options.staged_timeline
+            || cx.frame_times.is_some()
+            || cx.deferred()
+            || cx.choice()?.renderer != crate::JobRenderer::Cpu
+            || !cx.sound()
+        {
+            return None;
+        }
+        let comp = cx.comp()?;
+        Self::classify(cx.job, comp, movie_plan(cx.job, comp)?, None, frames, false)
     }
 
     /// A queue attaches layer caches and an expression host even to generated
@@ -548,7 +568,7 @@ impl ExactBatch {
     }
 
     fn for_movie(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64], splice: bool) -> Option<Self> {
-        if !cx.options.strict_footage || cx.options.staged_timeline || !cx.sound() {
+        if !cx.output.format.is_movie() || !cx.options.strict_footage || cx.options.staged_timeline || !cx.sound() {
             return None;
         }
         let job = cx.job;
@@ -576,7 +596,7 @@ impl ExactBatch {
     }
 
     fn classify(job: &Job<'_>, comp: &Comp, plan: ExportPlan<'_>, previous: Option<u64>, frames: &[u64], splice: bool) -> Option<Self> {
-        if frames.is_empty() || frames.len() > MAX_FRAMES as usize || !job.output.format.is_movie() {
+        if frames.is_empty() || frames.len() > MAX_FRAMES as usize {
             return None;
         }
         let mut inputs = Vec::new();

@@ -30,6 +30,8 @@ pub(crate) enum Exact {
     GroupRepeats,
     /// PNG files that repeat are written again without encoding them.
     PngCycle,
+    /// Cold independent files whose generated poses return in any order.
+    SequencePoses,
     /// An alpha matte that does not change is encoded once.
     MatteReuse,
 }
@@ -48,6 +50,7 @@ impl Exact {
             Self::PeriodReplay => "EFFECTCRAFT_PERIOD_REPLAY",
             Self::GroupRepeats => "EFFECTCRAFT_TESSERA_REPEATS",
             Self::PngCycle => "EFFECTCRAFT_PNG_CYCLE",
+            Self::SequencePoses => "EFFECTCRAFT_SEQUENCE_POSES",
             Self::MatteReuse => "EFFECTCRAFT_SEQUENCE_MATTE_REUSE",
         }
     }

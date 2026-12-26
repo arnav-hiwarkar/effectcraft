@@ -1,4 +1,5 @@
-//! Keep compressed outputs by their position in one exactly witnessed period.
+//! Keep independent files from a proven period or a short prefix containing
+//! every generated pose. Reuse never depends on a destination path.
 //! Slots are filled in parallel only after the corresponding writes succeed.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,6 +11,56 @@ use effectcraft_render::reads::ReadFiles;
 use crate::{Comp, Cx, ExportError, OutputFormat, Result, State, kept, pipeline, reuse::Reservation, sequence_path};
 
 const MAX_BYTES: usize = 16 << 20;
+
+pub(crate) enum Capture {
+    Period,
+    Poses,
+}
+
+/// The classification numbers are local to one batch. Present the same
+/// prefix alongside every window and store the absolute first appearance
+/// relative to the start. A new pose even at the last frame vetoes replay.
+fn poses(cx: &Cx<'_>, total: u64, start: u64, room: usize) -> Option<(u64, Vec<u8>)> {
+    const PREFIX: usize = 8;
+    let count = usize::try_from(total.checked_sub(start)?).ok()?;
+    if !(20..=4096).contains(&count) || room < 256 << 10 || cx.settings.frame_count(cx.comp()?) != total {
+        return None;
+    }
+    let mut map = Vec::new();
+    map.try_reserve_exact(count).ok()?;
+    let mut indices = [0; 64];
+    for (i, frame) in indices[..PREFIX].iter_mut().enumerate() {
+        *frame = start + i as u64;
+    }
+    let mut seed = 0;
+    let mut runs = 0;
+    while map.len() < count {
+        let next = map.len().max(PREFIX);
+        let n = (count - next).min(indices.len() - PREFIX);
+        for (j, frame) in indices[PREFIX..PREFIX + n].iter_mut().enumerate() {
+            *frame = start + (next + j) as u64;
+        }
+        let batch = crate::cert::ExactBatch::for_sequence(cx, &indices[..PREFIX + n])?;
+        if batch.slots.len() != PREFIX + n {
+            return None;
+        }
+        let skip = if map.is_empty() { 0 } else { PREFIX };
+        for &slot in &batch.slots[skip..] {
+            let offset = batch.draw.get(slot)?.checked_sub(start)?;
+            if offset >= PREFIX as u64 {
+                return None;
+            }
+            seed = seed.max(offset + 1);
+            let position = offset as u8;
+            if map.last() != Some(&position) {
+                runs += 1;
+            }
+            map.push(position);
+        }
+    }
+    // A static canvas is already served by the adjacent file hold.
+    (seed >= 2 && runs >= seed * 10 && cx.sound()).then_some((seed, map))
+}
 
 #[derive(Default)]
 struct Slot {
@@ -26,15 +77,16 @@ struct Frame<'a> {
 pub(crate) struct Cycle {
     start: u64,
     slots: Vec<Slot>,
+    poses: Option<Vec<u8>>,
     track_reads: bool,
     remaining: AtomicUsize,
     _reservation: Arc<dyn MemoryHolder>,
 }
 
 impl Cycle {
-    pub fn new(cx: &Cx<'_>, comp: &Comp, total: u64, start: u64) -> Option<Self> {
+    pub fn new(cx: &Cx<'_>, comp: &Comp, total: u64, start: u64, capture: Capture) -> Option<Self> {
         if cfg!(target_arch = "wasm32")
-            || cx.output.format != OutputFormat::PngSequence
+            || !std::ptr::eq(cx.comp()?, comp)
             || cx.sink.is_some()
             || cx.deferred()
             || cx.settings.skip_existing
@@ -49,7 +101,23 @@ impl Cycle {
             return None;
         }
         let reservation = Reservation::admit(bytes, budget)?;
-        let frames = pipeline::period::image_period(cx, comp, total, bytes)?;
+        let (frames, poses) = match capture {
+            Capture::Period if cx.output.format == OutputFormat::PngSequence => (pipeline::period::image_period(cx, comp, total, bytes)?, None),
+            Capture::Poses if matches!(
+                cx.output.format,
+                OutputFormat::PngSequence
+                    | OutputFormat::PngLibdeflateSequence
+                    | OutputFormat::QoiSequence
+                    | OutputFormat::JxlSequence
+                    | OutputFormat::TiffSequence
+                    | OutputFormat::TargaSequence
+            ) => {
+                let (frames, map) = poses(cx, total, start, bytes)?;
+                (frames, Some(map))
+            }
+            _ => return None,
+        };
+        let bytes = bytes.checked_sub(poses.as_ref().map_or(0, Vec::capacity))?;
         // The existing adjacent hold path covers a single picture.
         if !(2..=256).contains(&frames) || frames >= total.checked_sub(start)? {
             return None;
@@ -60,7 +128,7 @@ impl Cycle {
         let index_bytes = (frames as usize).checked_mul(size_of::<Frame<'_>>())?;
         let remaining = bytes.checked_sub(slots_bytes)?.checked_sub(index_bytes)?;
         slots.resize_with(frames as usize, Slot::default);
-        Some(Self { start, slots, track_reads: cx.kept.get().is_some(), remaining: AtomicUsize::new(remaining), _reservation: reservation })
+        Some(Self { start, slots, poses, track_reads: cx.kept.get().is_some(), remaining: AtomicUsize::new(remaining), _reservation: reservation })
     }
 
     pub fn end(&self) -> u64 {
@@ -129,8 +197,18 @@ impl Cycle {
         }
         let Some(files) = self.complete() else { return Ok(None) };
         let mut bytes = 0;
-        cx.plan_replay(st.total - self.end());
-        for (i, frame) in (self.end()..st.total).zip(files.iter().cycle()) {
+        if let Some(map) = &self.poses {
+            if map.len() as u64 != st.total - self.start || map.iter().any(|&index| index as usize >= files.len()) {
+                return Ok(None);
+            }
+        } else {
+            cx.plan_replay(st.total - self.end());
+        }
+        for (i, periodic) in (self.end()..st.total).zip(files.iter().cycle()) {
+            let frame = match &self.poses {
+                Some(map) => &files[map[(i - self.start) as usize] as usize],
+                None => periodic,
+            };
             if cx.options.stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
                 return Err(ExportError::Cancelled);
             }
@@ -142,7 +220,11 @@ impl Cycle {
                 }
                 cx.write_frame(&cx.place(&path, frame.data.len() as u64), frame.data)
             })?;
-            cx.wrote_replay(1);
+            if self.poses.is_some() {
+                cx.sequence_repeats.fetch_add(1, Ordering::Relaxed);
+            } else {
+                cx.wrote_replay(1);
+            }
             st.advance(1)?;
         }
         Ok(Some(bytes))
@@ -200,7 +282,7 @@ mod tests {
             let cx = Cx::new(&job);
             // The first frame went to an Auto probe. Seed B C A, then
             // deliver B C A B, including the one-frame final suffix.
-            let cycle = Cycle::new(&cx, cx.comp().unwrap(), 8, 1);
+            let cycle = Cycle::new(&cx, cx.comp().unwrap(), 8, 1, Capture::Period);
             if last == 24.0 {
                 assert!(cycle.is_none(), "one changed tail sample must invalidate replay");
                 continue;
