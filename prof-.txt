@@ -1,0 +1,21 @@
+    23.65%  lab      lab                [.] craft_video::hevc::encode::frame::satd_strip
+    12.03%  lab      lab                [.] craft_video::hevc::encode::transform::forward
+     8.90%  lab      lab                [.] <craft_video::hevc::encode::me::MeRef>::sad::<<craft_video::hevc::encode::frame::FrameCoder>::motion_search::{closure#2}::{closure#1}>
+     5.82%  lab      lab                [.] craft_video::hevc::encode::transform::inverse
+     4.27%  lab      lab                [.] <craft_video::hevc::encode::me::MeRef>::approx_pred
+     4.15%  lab      lab                [.] craft_video::hevc::encode::me::half_samples
+     3.25%  lab      lab                [.] <craft_video::hevc::encode::frame::FrameCoder>::code_tb
+     3.22%  lab      lab                [.] craft_video::hevc::encode::inter::mc_luma
+     2.98%  lab      lab                [.] craft_video::hevc::encode::transform::quantize
+     2.79%  lab      lab                [.] craft_video::hevc::encode::intra::predict
+     1.77%  lab      lab                [.] <craft_video::hevc::encode::frame::FrameCoder>::try_mode
+     1.57%  lab      lab                [.] <craft_video::hevc::encode::frame::FrameCoder>::decide
+     1.38%  lab      lab                [.] hevc_lab::main
+     1.36%  lab      lab                [.] craft_video::hevc::encode::frame::residual_coding::<craft_video::hevc::encode::cabac::Estimator>
+     1.24%  lab      libc.so.6          [.] 0x00000000001a1653
+     1.17%  lab      lab                [.] craft_video::hevc::encode::inter::mc_chroma
+     0.98%  lab      lab                [.] <craft_video::hevc::encode::frame::FrameCoder>::motion_search::{closure#5}
+     0.84%  lab      lab                [.] craft_video::hevc::encode::transform::sign_hiding
+     0.74%  lab      lab                [.] core::array::try_from_fn::<core::ops::try_trait::NeverShortCircuit<i32>, 16, <core::ops::try_trait::NeverShortCircuit<i32>>::wrap_mut_1<usize, craft_video::hevc::encode::frame::residual_coding<craft_video::hevc::encode::cabac::CabacEncoder>::{closure#0}::{closure#1}>::{closure#0}>
+
+
