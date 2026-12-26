@@ -760,11 +760,22 @@ fn place_src(
     opacity: f32,
     levels: Option<f32>,
 ) -> Option<GpuImage> {
-    let pl = r.placement(ctx, layer, buf);
+    Some(place_uploaded(e, target, &src, &r.placement(ctx, layer, buf), mode, opacity, levels))
+}
+
+pub(crate) fn place_uploaded(
+    e: &mut Enc,
+    target: &GpuImage,
+    src: &GpuImage,
+    pl: &effectcraft_render::Placement,
+    mode: BlendMode,
+    opacity: f32,
+    levels: Option<f32>,
+) -> GpuImage {
     if let [m] = pl.matrices.as_slice() {
-        return Some(ops::warp_q(e, target, &src, m, ops::WarpOptions { sampling: pl.sampling, mode, opacity, seed: pl.seed }, None, levels));
+        return ops::warp_q(e, target, src, m, ops::WarpOptions { sampling: pl.sampling, mode, opacity, seed: pl.seed }, None, levels);
     }
     let acc = e.zeros(target.width, target.height);
-    let acc = ops::accumulate_warps(e, acc, &src, &pl.matrices, pl.sampling);
-    Some(ops::blend_full(e, target, &acc, mode, opacity, pl.seed, levels))
+    let acc = ops::accumulate_warps(e, acc, src, &pl.matrices, pl.sampling);
+    ops::blend_full(e, target, &acc, mode, opacity, pl.seed, levels)
 }
