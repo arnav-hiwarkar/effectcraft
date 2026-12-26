@@ -1518,7 +1518,9 @@ impl<'a> Renderer<'a> {
         }
         let count = (canvas.width as usize).saturating_mul(canvas.height as usize);
         let alphas = if self.pipe.levels == Some(255.0) && count >= 4096 {
-            match canvas.bytes() {
+            // A prepared backdrop may still be a shared byte plane. Detach
+            // it for this grade instead of promoting it just to read alpha.
+            match canvas.adjustment_bytes() {
                 Some(px) => Channels::alphas(px, |p| p[3]),
                 None => Channels::alphas(&canvas.image().data, |p| (p[3] * 255.0 + 0.5) as u8),
             }
@@ -1536,7 +1538,8 @@ impl<'a> Renderer<'a> {
         };
         // A miss is a compact row of original pixels. With full coverage the
         // adjustment has no spatial inputs, including at the layer boundaries.
-        match canvas.bytes() {
+        let pixels = if self.pipe.levels == Some(255.0) { canvas.adjustment_bytes() } else { canvas.bytes() };
+        match pixels {
             Some(px) => table.map_bytes(px, |row| {
                 let size = (row.len() as u32, 1);
                 self.adjust_in_bands(ctx, run, (row, size), None);
@@ -1796,7 +1799,7 @@ impl<'a> Renderer<'a> {
 
     fn adjust_canvas(&self, ctx: &EvalCtx, run: &[(&Layer, f32)], canvas: &mut Canvas, matte: Option<&Coverage>) {
         let size = (canvas.width, canvas.height);
-        let bytes = if matte.is_some() && self.pipe.levels == Some(255.0) && self.clip.is_none() { canvas.adjustment_bytes() } else { canvas.bytes() };
+        let bytes = if self.pipe.levels == Some(255.0) && self.clip.is_none() { canvas.adjustment_bytes() } else { canvas.bytes() };
         match bytes {
             Some(px) => self.adjust_in_bands(ctx, run, (px, size), matte),
             None => self.adjust_in_bands(ctx, run, (&mut canvas.image().data, size), matte),

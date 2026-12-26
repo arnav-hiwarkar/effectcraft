@@ -448,6 +448,54 @@ fn deferred_pairs_start_with_the_adjusted_background_even_outside_the_mover() {
 }
 
 #[test]
+fn full_grades_over_a_prepared_backdrop_reach_the_movie_row_consumer() {
+    use effectcraft_raster::Pack;
+
+    for effect in ["ec.channel.invert", "ec.color.tint"] {
+        let (mut p, id) = adjusted("ec.channel.invert");
+        p.settings.bit_depth = BitDepth::Bpc8;
+        let mut comp = p.comp(id).unwrap().clone();
+        (comp.width, comp.height) = (98, 68);
+        let solid = Solid { color: [1.0; 3], width: comp.width, height: comp.height, pixel_aspect: 1.0 };
+        let item = p.add_item("Full grade", Label::Red, None, ItemKind::Solid(solid));
+        let mut layer = build::layer(&mut p, &comp, "Full grade", LayerSource::Solid { item }, (comp.width, comp.height), None);
+        layer.switches.adjustment = true;
+        let spec = effectcraft_effects::find(effect).unwrap();
+        let group = effectcraft_effects::instantiate(spec, &mut build::Ids(&mut p.next_id), spec.name, [98.0, 68.0]);
+        layer.props.sub_mut("effects").unwrap().children.push(group.into());
+        // Above the cached spatial adjustment and below the moving accent.
+        comp.layers.insert(1, layer);
+        let t = comp.frame_duration();
+        *p.comp_mut(id).unwrap() = comp;
+        let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+        let r = renderer(&p, &cache, &plan);
+        r.prepare_effects(id, &[Tick::ZERO, t]);
+        let ctx = r.eval_ctx(id, t).unwrap();
+        let visible = r.visible_layers(&ctx);
+        let (held, end) = r.planned_backdrop(&ctx, &visible).unwrap();
+        assert!(visible[end].switches.adjustment);
+        let bg = [0.15, 0.26, 0.8];
+        let before = held.pack(Pack::Over(bg));
+        let reference = Renderer::new(&p, &NoFootage, r.opts);
+        for at in [t, Tick::ZERO, t] {
+            let got = r.comp_frame_cpu_over_with(id, at, bg, |rows| {
+                let mut packed = Vec::new();
+                let mut scratch = Vec::new();
+                for pair in 0..rows.size().1 as usize / 2 {
+                    assert_eq!(rows.draw_pair(pair, &mut scratch), 0..rows.size().0 as usize);
+                    packed.extend_from_slice(scratch.as_flattened());
+                }
+                Some(packed)
+            });
+            let want = reference.comp_frame_cpu_packed(id, at, Pack::Over(bg));
+            assert_eq!(got.unwrap(), want, "{effect} at {at:?}");
+        }
+        let (held, _) = r.planned_backdrop(&ctx, &visible).unwrap();
+        assert_eq!(held.pack(Pack::Over(bg)), before);
+    }
+}
+
+#[test]
 fn a_borrowed_background_survives_eviction_only_for_the_current_draw() {
     use crate::memory::MemoryHolder;
     use effectcraft_raster::Pack;

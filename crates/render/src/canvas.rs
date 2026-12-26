@@ -250,14 +250,14 @@ impl Canvas {
         self.px.as_deref_mut()
     }
 
-    /// A local 8 bpc adjustment needs a writable backdrop. Detach a shared
+    /// An 8 bpc adjustment needs a writable backdrop. Detach a shared
     /// backing once, keeping deferred draws in bytes when each rounds to 8 bpc.
     /// Never round a float backdrop or an outstanding full-precision draw.
     pub fn adjustment_bytes(&mut self) -> Option<&mut [[u8; 4]]> {
         if self.img.is_some() || !self.waiting.iter().all(Warp::draws_bytes) {
             return None;
         }
-        // Both adjustment callers index by the full canvas stride.
+        // Adjustments index by the full canvas stride.
         self.expand_window();
         if let Some(shared) = self.shared.take() {
             self.px = Some(Arc::unwrap_or_clone(shared));
