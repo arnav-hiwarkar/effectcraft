@@ -59,6 +59,7 @@ impl DeadlineExporter {
                     "width": report.width, "height": report.height, "frames": report.frames,
                     "fps": [rate.num, if half { rate.den * 2 } else { rate.den }],
                     "audio": report.audio, "bytes": report.bytes, "halfRate": half,
+                    "cycleFrames": movie.cycle_frames,
                     "publishedSeconds": movie.elapsed.as_secs_f64(), "onTime": movie.elapsed < self.budget,
                 });
                 (self.announce)(&item);
