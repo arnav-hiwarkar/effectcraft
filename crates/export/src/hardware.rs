@@ -16,6 +16,7 @@ use craft_media::bitstream::unescape_rbsp;
 use craft_media::isobmff::{AvcConfig, HevcConfig, HevcSps, SampleEntry};
 use effectcraft_project::BitDepth;
 use effectcraft_project::render_queue::{Channels, FieldRender, H264Preset, OutputFormat, RateControlMode};
+use effectcraft_raster::yuv::surface::Format as SurfaceFormat;
 use effectcraft_raster::yuv::{Codes420, Frame420, Yuv420};
 use effectcraft_render::color::PxRect;
 use effectcraft_time::FrameRate;
@@ -112,6 +113,14 @@ pub trait HardwareJob: Send {
     }
     fn quality_intent(&self) -> Option<u8> {
         None
+    }
+    /// Tight NV12 or P010LE at the negotiated depth. A job accepting
+    /// surfaces must continue to accept ordinary planar pictures.
+    fn accepts_surface(&self) -> bool {
+        false
+    }
+    fn submit_surface(&mut self, _bytes: &[u8]) -> Result<()> {
+        Err(ExportError::Unsupported("no semiplanar transport".into()))
     }
     /// Low-aligned planar 10-bit codes in the same order as submit.
     fn submit10(&mut self, _y: &[u16], _u: &[u16], _v: &[u16]) -> Result<()> {
@@ -359,6 +368,13 @@ impl VideoEncoder for Hardware<'_> {
         self.entry.clone()
     }
     fn input(&self, depth: BitDepth) -> Input {
+        if self.job.accepts_surface() {
+            match (self.bit_depth, depth) {
+                (8, _) => return Input::Surface(SurfaceFormat::Nv12 { dither: depth != BitDepth::Bpc8 }),
+                (10, BitDepth::Bpc16 | BitDepth::Bpc32) => return Input::Surface(SurfaceFormat::P010Le),
+                _ => {}
+            }
+        }
         match (self.bit_depth, depth) {
             (10, BitDepth::Bpc8) => Input::Yuv420(Codes420::Ten.into()),
             (10, _) => Input::Main10 { share_with_gop: false },
@@ -372,6 +388,15 @@ impl VideoEncoder for Hardware<'_> {
         // Even on a held frame the helper must receive its own picture and timestamp.
         if index != self.samples.submitted {
             return Err(ExportError::Encode("hardware stream skipped or repeated a frame index".into()));
+        }
+        if let Pixels::Surface(layout, bytes) = pixels {
+            if !self.job.accepts_surface() || (*layout == SurfaceFormat::P010Le) != (self.bit_depth == 10) {
+                return Err(planes_mismatch());
+            }
+            self.job.submit_surface(bytes)?;
+            self.samples.submitted += 1;
+            let packets = self.job.take_packets()?;
+            return self.checked(packets, false);
         }
         let frame = pixels.planes(self.bit_depth, self.width, self.height)?;
         if let Frame420::Bits10(p) = &*frame {

@@ -3,6 +3,7 @@
 //! craft-media's ISO BMFF / QuickTime writer.
 
 mod period_packets;
+mod surface;
 pub(crate) mod priors;
 
 use std::borrow::Cow;
@@ -13,6 +14,7 @@ use craft_media::isobmff::{Brand, CodecConfig, ColorInfo, FieldInfo, FourCc, Mp4
 use craft_video::prores::{ChromaFormat, Frame};
 use effectcraft_project::render_queue::{AudioFormat, Channels, FieldRender, H264Preset, OutputFormat, OutputModule, ProResProfile, ResizeQuality};
 use effectcraft_project::{BitDepth, Comp, ProjectSettings};
+use effectcraft_raster::yuv::surface::Format as SurfaceFormat;
 use effectcraft_raster::yuv::{BLOCK, Codes420, Frame420, Planes, Yuv420, luma_chroma};
 use effectcraft_render::color::PxRect;
 use effectcraft_time::{FrameRate, Tick};
@@ -88,6 +90,7 @@ pub(crate) enum Input {
     Main10 {
         share_with_gop: bool,
     },
+    Surface(SurfaceFormat),
     ProRes(ChromaFormat),
 }
 
@@ -103,6 +106,7 @@ fn gop_packets(packets: Vec<Packet>) -> (Vec<Packet>, usize) {
 /// A frame for the movie encoder.
 pub(crate) enum Pixels {
     Rgba(Vec<u8>),
+    Surface(SurfaceFormat, Vec<u8>),
     Yuv420(Yuv420, Frame420),
     /// One packed picture shared by independent encoders in the same GOP scheduler pass.
     Held420(Arc<Frame420>),
@@ -112,6 +116,16 @@ pub(crate) enum Pixels {
 }
 
 impl Input {
+    /// GPU accelerators may still return their native three planes. A CPU
+    /// retry must retain the original float conversion for deep sources.
+    pub(crate) fn planar(self) -> Self {
+        match self {
+            Self::Surface(SurfaceFormat::Nv12 { .. }) => Self::Yuv420(Yuv420::default()),
+            Self::Surface(SurfaceFormat::P010Le) => Self::Main10 { share_with_gop: false },
+            other => other,
+        }
+    }
+
     pub(crate) fn pack(self, job: &Cx, comp: &Comp, img: &effectcraft_raster::Image, channels: Channels, w: u32, h: u32) -> Pixels {
         let source = crate::deep::Source { img, channels, mode: job.output.alpha_mode, bg: comp.background };
         match self {
@@ -125,6 +139,13 @@ impl Input {
                     Pixels::Hevc10(Arc::new(p))
                 } else {
                     Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p))
+                }
+            }
+            Self::Surface(format) => {
+                if channels == Channels::Rgb && let Some(bytes) = surface::pack(img, comp.background, format, w, h) {
+                    Pixels::Surface(format, bytes)
+                } else {
+                    self.planar().pack(job, comp, img, channels, w, h)
                 }
             }
             Self::ProRes(chroma) => Pixels::ProRes(source.prores(w, h, chroma)),
@@ -162,7 +183,7 @@ impl Pixels {
                 let to = Yuv420::from(if bits > 8 { Codes420::Ten } else { Codes420::Eight });
                 Cow::Owned(to.convert(rgba, w as usize, h as usize))
             }
-            Pixels::Hevc10(_) | Pixels::ProRes(_) => return Err(planes_mismatch()),
+            Pixels::Surface(..) | Pixels::Hevc10(_) | Pixels::ProRes(_) => return Err(planes_mismatch()),
         };
         if matches!(*frame, Frame420::Bits10(_)) == (bits > 8) { Ok(frame) } else { Err(planes_mismatch()) }
     }
@@ -234,7 +255,7 @@ impl crate::pipeline::Picture for Pixels {
                 };
                 Some(Pixels::Yuv420(*to, patched))
             }
-            Pixels::Held420(_) | Pixels::Hevc10(_) | Pixels::ProRes(_) => None,
+            Pixels::Held420(_) | Pixels::Surface(..) | Pixels::Hevc10(_) | Pixels::ProRes(_) => None,
         }
     }
 }
@@ -1238,7 +1259,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     repeats.producer = producer.as_ref();
     // Only a dedicated encode pool can wait for maps. Never cross a replay
     // boundary, or use this handoff for a job that must retain input read logs.
-    let streaming = || match input {
+    let streaming = || match input.planar() {
         Input::Yuv420(_) | Input::Main10 { .. }
             if brand == Brand::Mp4 && channels == Channels::Rgb && job.options.kept.is_none()
                 && window.frames > 1 && job.stream_planes(beside, comp, (w, h), input) => Some(input),

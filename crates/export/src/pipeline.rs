@@ -1519,7 +1519,7 @@ impl<'a> Cx<'a> {
     /// Keep persistent Main10 encodes on the existing CPU conversion. Their key
     /// does not distinguish the rounding at a GPU half-code boundary.
     fn plane_source(&self, input: Input) -> Option<PlaneSource> {
-        match input {
+        match input.planar() {
             Input::Yuv420(to) => Some(PlaneSource::Rgb8(to)),
             Input::Main10 { .. } if self.project.settings.bit_depth != BitDepth::Bpc8 && self.kept.is_none() && self.job.accel.is_some() => {
                 Some(PlaneSource::Main10)
