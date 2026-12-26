@@ -49,20 +49,43 @@ fn set_channels(ctx: &EffectCtx, mut b: Buf) -> Buf {
         if let Some(index) = sources.iter().position(|(key, _)| *key == selection) {
             return Some(index);
         }
-        // `fit_layer` samples a same-sized layer at this buffer's own points only.
-        let within = crate::buffer_extent(b.offset, b.scale, b.img.width, b.img.height);
-        let image = ctx.layer_param_within(id, true, within).map(|other| crate::util::fit_layer(ctx, &b, &other, stretch));
-        sources.push((selection, image));
+        sources.push((selection, id));
         Some(sources.len() - 1)
     });
-    if sources.iter().all(|(_, image)| image.is_none()) {
+    if sources.is_empty() {
         route(&mut b, s);
         return b;
     }
-    let own = b.img.clone();
+    let within = crate::buffer_extent(b.offset, b.scale, b.img.width, b.img.height);
+    let resolve = |id| ctx.layer_param_within(id, true, within);
+    if let [(_, id)] = sources.as_slice() {
+        // One external image can supply several channels. Fit and unpremultiply
+        // it once per pixel while the original destination is still available.
+        if let Some(layer) = resolve(*id) {
+            combine_pixels(ctx, &mut b, Some(layer), stretch, |px, other| {
+                let own = unpremul(px);
+                let source = unpremul(other);
+                let v: [f32; 4] = std::array::from_fn(|k| {
+                    let (c, a) = if layers[k].is_some() { source } else { own };
+                    pick(s[k], c, a)
+                });
+                premul([v[0], v[1], v[2]], v[3].clamp(0.0, 1.0))
+            });
+        } else {
+            route(&mut b, s);
+        }
+        return b;
+    }
+    // Release each potentially much larger provider before fetching the
+    // next. Retain only destination-sized samples for multiple sources.
+    let fitted: Vec<_> = sources.into_iter().map(|(_, id)| resolve(id).map(|other| crate::util::fit_layer(ctx, &b, &other, stretch))).collect();
+    if fitted.iter().all(Option::is_none) {
+        route(&mut b, s);
+        return b;
+    }
     b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
         let v: [f32; 4] = std::array::from_fn(|k| {
-            let q = layers[k].and_then(|index| sources[index].1.as_ref()).map_or(own.data[i], |image| image.data[i]);
+            let q = layers[k].and_then(|index| fitted[index].as_ref()).map_or(*px, |image| image.data[i]);
             let (c, a) = unpremul(q);
             pick(s[k], c, a)
         });
@@ -657,6 +680,31 @@ mod tests {
         let env = crate::EffectEnv { host: Some(&host), ..Default::default() };
         let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [img.width as f64, img.height as f64], seed: 1, adjustment: true, env };
         apply(s, &ctx, Buf { img, offset: [0.0, 0.0], scale: 1.0 }).img
+    }
+
+    #[test]
+    fn sharing_one_provider_matches_independently_fitted_channels() {
+        // OneLayer returns the same pixels for Source and Effects & Masks.
+        // Distinct selections force the independently fitted reference path.
+        let other = crate::util::gen_image(5, 3, |x, y| {
+            let a = (x + y) as f32 / 8.0;
+            premul([x as f32 / 4.0, 0.5, 0.7], a)
+        });
+        for stretch in [false, true] {
+            let render = |mode| {
+                let controls = [
+                    ("sourceLayer1", Value::Layer(Some(7))),
+                    ("sourceLayer4", Value::Layer(Some(7))),
+                    ("sourceLayer1Source", Value::Enum(0)),
+                    ("sourceLayer4Source", Value::Enum(mode)),
+                    ("stretchLayersToFit", Value::Bool(stretch)),
+                ];
+                run_host("ec.channel.setchannels", &controls, sample(), other.clone())
+            };
+            let shared = render(0);
+            assert_ne!(shared.data, sample().data);
+            assert_eq!(shared.data, render(2).data);
+        }
     }
 
     #[test]
