@@ -83,3 +83,108 @@ pub(super) fn draw(e: &mut Enc, src: &GpuImage, plans: &mut [WarpPlan], origin: 
     let [sum, _] = targets;
     Some(sum)
 }
+
+#[cfg(test)]
+mod tests {
+    use effectcraft_color::BlendMode;
+    use effectcraft_geom::{Mat3, vec2};
+    use effectcraft_project::MatteKind;
+    use effectcraft_raster::{Image, Sampling};
+    use effectcraft_render::Placement;
+
+    use super::super::{blend, plan, plan_warps};
+    use super::*;
+    use crate::ops;
+
+    fn sweep() -> Placement {
+        let mut matrices = Vec::new();
+        for i in 0..40 {
+            let step = f64::from(i);
+            let at = Mat3::translate(vec2(17.25 + 12.1 * step, 17.75 + 6.4 * step));
+            matrices.push(if i == 12 { at * Mat3::scale(vec2(0.125, 0.125)) } else { at });
+        }
+        matrices.push(Mat3::translate(vec2(-80.0, 90.0)));
+        matrices.push(Mat3::translate(vec2(19.5, 21.25)));
+        Placement { matrices, sampling: Sampling::Bicubic, seed: 39 }
+    }
+
+    #[test]
+    fn tile_history_matches_every_intersecting_pose_and_finishes_in_target_zero() {
+        let pl = sweep();
+        let size = (513, 273);
+        assert!(plan(size, (31, 19), &pl, 1.0).is_none());
+        let crop = plan_warps(size, (31, 19), &pl, 1.0, true).unwrap();
+        assert!(crop.plans.len() < pl.matrices.len());
+        assert!(crop.plans.iter().any(|p| p.depth > 0));
+        let lists = routes(&crop.plans, crop.origin, crop.size).unwrap();
+        let cols = crop.size.0.div_ceil(SIDE);
+        let rows = crop.size.1.div_ceil(SIDE);
+        let mut history = vec![Vec::new(); (cols * rows) as usize];
+        for (i, pair) in lists.iter().enumerate() {
+            for (target, list) in pair.iter().enumerate() {
+                for xy in list.chunks_exact(2) {
+                    let tile = (xy[1] as u32 / SIDE) * cols + xy[0] as u32 / SIDE;
+                    history[tile as usize].push((i, target));
+                }
+            }
+        }
+        assert!(history.iter().any(Vec::is_empty));
+        assert!(history.iter().any(|v| v.len() > 2));
+        for (tile, visits) in history.iter().enumerate() {
+            let x = crop.origin[0] + tile as u32 % cols * SIDE;
+            let y = crop.origin[1] + tile as u32 / cols * SIDE;
+            let expected = crop.plans.iter().enumerate().filter_map(|(i, p)| {
+                let [l, t, r, b] = p.params.f[4].map(|v| v as u32);
+                (x < r && x + SIDE > l && y < b && y + SIDE > t).then_some(i)
+            });
+            assert!(visits.iter().map(|v| v.0).eq(expected));
+            for (j, &(_, target)) in visits.iter().rev().enumerate() {
+                assert_eq!(target, j % 2);
+            }
+        }
+        assert!(routes(&crop.plans, crop.origin, (4096, 4096)).is_none());
+        assert!(routes(&crop.plans[..2], crop.origin, crop.size).is_none());
+        let still = Placement { matrices: vec![Mat3::IDENTITY; 64], ..pl };
+        let dense = plan((1024, 1024), (319, 220), &still, 1.0).unwrap();
+        assert!(routes(&dense.plans, dense.origin, dense.size).is_none());
+    }
+
+    #[test]
+    fn tiled_sweep_matches_dense_shutter_through_inverted_matte_and_screen() {
+        let Some(gpu) = crate::tests::gpu() else { return };
+        let g = gpu.context();
+        let mut e = Enc::new(g);
+        let mut img = Image::new(31, 19);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            let a = (i % 17) as f32 / 16.0;
+            *p = [a * 0.7, a * 0.2, a * 0.9, a];
+        }
+        let src = g.upload_image(&img).unwrap();
+        let pl = sweep();
+        for (w, h) in [(513, 273), (753, 453)] {
+            let dst = g.upload_image(&Image::filled(w, h, [0.2, 0.3, 0.1, 0.47])).unwrap();
+            let clear = e.zeros(w, h);
+            let sum = ops::accumulate_warps(&mut e, clear.clone(), &src, &pl.matrices, pl.sampling);
+            let dense = ops::blend_full(&mut e, &clear, &sum, BlendMode::Normal, 0.81, pl.seed, None);
+            let tiled = blend(&mut e, &clear, &src, &pl, BlendMode::Normal, 0.81, None);
+            if !g.has_kernel("warp_tiles") && w == 513 {
+                assert!(tiled.is_none());
+                continue;
+            }
+            let tiled = tiled.unwrap();
+            let finish = |e: &mut Enc, body: &GpuImage| {
+                let iso = ops::matte(e, body, &dst, MatteKind::LumaInverted);
+                ops::blend_full(e, &dst, &iso, BlendMode::Screen, 0.79, pl.seed, Some(32768.0))
+            };
+            for (a, b) in [(dense.clone(), tiled.clone()), (finish(&mut e, &dense), finish(&mut e, &tiled))] {
+                let want = e.download(&a).unwrap();
+                let got = e.download(&b).unwrap();
+                assert!(want.data.iter().any(|p| p[3] > 0.0));
+                assert_eq!(want.data.len(), got.data.len());
+                for (i, (x, y)) in want.data.iter().zip(&got.data).enumerate() {
+                    assert_eq!(x.map(f32::to_bits), y.map(f32::to_bits), "width {w}, pixel {i}");
+                }
+            }
+        }
+    }
+}
