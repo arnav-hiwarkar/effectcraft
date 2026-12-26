@@ -1075,11 +1075,13 @@ impl Repeats<'_> {
             });
         }
         let mut next = start;
-        let mut runs = frames.chunk_by(|a, b| Arc::ptr_eq(a, b) || self.compare.as_mut().is_some_and(|c| c.equal(a, b))).peekable();
-        if let (Some((picture, packet)), Some(run)) = (self.last.take(), runs.peek())
-            && Arc::ptr_eq(&picture, &run[0])
-        {
-            drop(picture);
+        // A render window can end inside a hold even when the next renderer
+        // returns a fresh allocation. Check the seam before the interior so
+        // the full-comparison backoff sees changes in display order.
+        let mut equal = |a: &Arc<Pixels>, b: &Arc<Pixels>| Arc::ptr_eq(a, b) || self.compare.as_mut().is_some_and(|c| c.equal(a, b));
+        let carry = self.last.take().and_then(|(picture, packet)| equal(&picture, frames.first()?).then_some(packet));
+        let mut runs = frames.chunk_by(equal).peekable();
+        if let (Some(packet), Some(run)) = (carry, runs.peek()) {
             emit(PacketRun::Held(Arc::clone(&packet), run.len()))?;
             next += run.len() as u64;
             runs.next();
@@ -2139,6 +2141,41 @@ mod tests {
         ] {
             assert_eq!(workers(&mut Repeats::new(format, depth, strict, threads), &[picture(1), picture(1)]), [0, 1]);
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn prores_holds_cross_single_picture_batches_until_an_unprobed_alpha_change() {
+        let mut encoders: Vec<Box<dyn VideoEncoder>> = vec![Box::new(Numbered(0))];
+        let mut repeats = Repeats::new(OutputFormat::ProRes, BitDepth::Bpc8, true, 2);
+        let mut indices = Vec::new();
+        let hold = 12;
+        for index in 0..=hold {
+            let mut bytes = vec![255; 2048];
+            if index == hold {
+                bytes[1903] = 254;
+            }
+            // The renderer owns the tail past this encode, but each frame
+            // comes from a distinct allocation, including the last change.
+            let tail = Arc::new(Pixels::Rgba(bytes));
+            let frames = [Arc::clone(&tail)];
+            repeats
+                .encode(
+                    &mut encoders,
+                    &frames,
+                    index,
+                    None,
+                    |_| {},
+                    |run| {
+                        indices.extend(run.samples().map(|ps| u64::from(ps[0].data[1])));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(indices.len() as u64, hold + 1);
+        assert!(indices[..hold as usize].iter().all(|&k| k == 0));
+        assert_eq!(indices.last(), Some(&hold));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
