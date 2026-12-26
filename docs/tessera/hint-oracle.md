@@ -109,3 +109,5 @@ The existing search promotion threshold is 1.3× broad encode geometric mean.
 A tenfold wall-time win would require removing at least 90% of baseline
 time even with zero guard cost. These paths retain rendering and most codec
 work. There is no evidence for that regime here.
+
+See [text and artwork protection](saliency-roi.md) for the optional contrast-checked fallback when the analytic search plane is empty.

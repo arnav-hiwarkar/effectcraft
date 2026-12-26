@@ -107,9 +107,72 @@ pub(super) fn plane(producer: &super::Producer<'_>, index: u64, pair: Option<(So
     out
 }
 
+/// Only fill a gap in the analytic oracle. Zero motion is a candidate, never
+/// an assertion about the reference. Both strengths require exact Y, Cb and Cr.
+/// The codec accepts at most twenty regions and has no regional QP syntax.
+pub(super) fn protect(plan: &crate::cert::saliency::Plan<'_>, pixels: &super::Pixels, (width, height): (u32, u32), index: u64, out: &mut Vec<Region>) {
+    use super::Pixels;
+    let key = crate::jnd::FrameKey { index, width, height };
+    let map = match pixels {
+        Pixels::Yuv420(_, p) => plan.propose(key, p),
+        Pixels::Held420(p) => plan.propose(key, p),
+        Pixels::Hevc10(p) => plan.deep(key, p),
+        _ => None,
+    };
+    if let Some(deltas) = map.as_ref().and_then(|m| m.deltas(key)) {
+        runs(out, key, deltas);
+        log::debug!(target: "effectcraft_export", "saliency index={index} protected_search_regions={} regional_qp_applied=false", out.len());
+    }
+}
+
+fn runs(out: &mut Vec<Region>, key: crate::jnd::FrameKey, deltas: &[i8]) {
+    use crate::jnd::BLOCK;
+    let Ok((cols, rows)) = key.grid() else { return };
+    if deltas.len() != (cols * rows) as usize {
+        return;
+    }
+    // Text gets first use of the limited slots. Never bridge a neutral cell.
+    for priority in [-2, -1] {
+        for (row, line) in deltas.chunks_exact(cols as usize).enumerate() {
+            let y0 = row as u32 * BLOCK;
+            let mut start = 0;
+            while start < line.len() {
+                if out.len() >= 20 {
+                    return;
+                }
+                if line[start] != priority {
+                    start += 1;
+                    continue;
+                }
+                let mut end = start + 1;
+                while end < line.len() && line[end] == priority {
+                    end += 1;
+                }
+                let rect = PxRect { x0: start as u32 * BLOCK, y0, x1: (end as u32 * BLOCK).min(key.width), y1: (y0 + BLOCK).min(key.height) };
+                push(out, rect, [0, 0], -1);
+                start = end;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_slots_prioritize_text_and_never_span_a_neutral_block() {
+        let key = crate::jnd::FrameKey { index: 1, width: 72, height: 16 * 24 };
+        let mut cells = [-1; 5 * 24];
+        cells[115..].copy_from_slice(&[-2, -2, 0, -2, -2]);
+        let mut out = Vec::new();
+        runs(&mut out, key, &cells);
+        assert!(out.len() <= 20);
+        let edge = 23 * 16;
+        assert!(out.iter().any(|&([l, t, r, _], _, q)| t == edge && l == 0 && r == 32 && q < 0));
+        assert!(out.iter().any(|&([l, t, r, _], _, q)| t == edge && l == 48 && r == 72 && q < 0));
+        assert!(out.iter().all(|&([l, t, r, _], mv, _)| mv == [0, 0] && (t != edge || l >= 48 || r <= 32)));
+    }
 
     #[test]
     fn motion_avoids_vacated_pixels_and_does_not_cross_a_lane_gap() {
