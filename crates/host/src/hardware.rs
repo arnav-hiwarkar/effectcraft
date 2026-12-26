@@ -466,6 +466,11 @@ impl VideoHelperEncoder {
         if let Some(q) = self.vt_quality_permille {
             command.arg(format!("--vt-quality-permille={q}"));
         }
+        // This export only opens one profile. Older helpers can ignore
+        // the hint and run full capability discovery as before.
+        if adapter.provider == Some(VideoProvider::VideoToolbox) {
+            command.env("EFFECTCRAFT_VT_PROBE_PROFILE", profile);
+        }
         if (adapter.probe || adapter.intel.is_some() || adapter.mode.is_some())
             && let Some(provider) = adapter.provider
         {

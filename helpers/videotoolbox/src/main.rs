@@ -268,8 +268,9 @@ mod helper {
     fn probe_codecs(mode: Launch, queue: Queue, _lease: VideoLease) -> (Vec<Value>, Probes) {
         let mut encode = vec![];
         let mut offered = Probes::default();
-        for codec in VtCodec::ALL {
-            let Some(probe) = mode.probe(codec) else { continue };
+        let profile = std::env::var("EFFECTCRAFT_VT_PROBE_PROFILE").ok();
+        for probe in mode.probes(profile.as_deref()) {
+            let codec = probe.codec;
             let (name, profile) = codec.names();
             let size = [probe.width, probe.height];
             let (min, max) = match mode {
