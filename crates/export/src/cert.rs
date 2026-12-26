@@ -349,15 +349,17 @@ fn generated_source(job: &Job<'_>, comp: &Comp) -> bool {
     !job.output.crop.enabled && generated_inputs(job, comp)
 }
 
+// Tile geometry is on the native grid. Exposure proofs may instead work
+// at preview scale, but still require an uncropped canvas.
 fn generated_inputs(job: &Job<'_>, comp: &Comp) -> bool {
-    job.settings.resolution == 1.0 && job.settings.effective_scale(comp) == 1.0 && generated_common(job, comp)
+    job.settings.resolution == 1.0 && job.settings.effective_scale(comp) == 1.0 && generated_base(job, comp)
 }
 
 fn generated_settings(job: &Job<'_>, comp: &Comp) -> bool {
-    !job.output.crop.enabled && generated_common(job, comp)
+    !job.output.crop.enabled && generated_base(job, comp)
 }
 
-fn generated_common(job: &Job<'_>, comp: &Comp) -> bool {
+fn generated_base(job: &Job<'_>, comp: &Comp) -> bool {
     let settings = job.settings;
     let color = &job.project.settings;
     let rate = comp.frame_rate;

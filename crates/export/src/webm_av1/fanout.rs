@@ -148,12 +148,12 @@ impl Writer {
         Ok(Self { file, stage, audio, soundtrack, pending: None, size_pos, len: head.len() as u64 - start })
     }
 
-    fn group(&mut self, job: &Cx, video: &[Block], until: Tick, last: bool, mix: &mut crate::webm::OpusMix) -> Result<()> {
+    fn audio_group(&mut self, job: &Cx, until: Tick, last: bool, mix: &mut crate::webm::OpusMix) -> Result<Vec<Block>> {
         let mut sound = Vec::new();
         job.timed(crate::pipeline::Stage::Audio, || {
             self.audio.until_mixed(job, until, last, Some(mix), |ms, data, discard_ns| sound.push(Block { ms, track: 2, key: true, data, discard_ns }))
         })?;
-        job.timed(crate::pipeline::Stage::Write, || self.write_group(video, &sound))
+        Ok(sound)
     }
 
     fn write_group<'a>(&mut self, video: &'a [Block], sound: impl IntoIterator<Item = &'a Block>) -> Result<()> {
@@ -377,10 +377,8 @@ fn file_targets<'a>(
         && !job.settings.skip_existing
         && !options.staged_timeline
         && options.hardware.is_none()
-        // Cached MP4 samples also reach the packet muxes. A ladder needs
-        // actual source images, which a cached WebM leader can skip.
-        // Audio-only jobs never read encoded video from the attached cache.
-        && (options.kept.is_none() || job.output.format == OutputFormat::Av1 || job.output.format.is_audio_only())
+        // The WebM ladder restricts retained jobs to exact video matches.
+        && (options.kept.is_none() || matches!(job.output.format, OutputFormat::Av1 | OutputFormat::WebM) || job.output.format.is_audio_only())
         && job.sink.is_none()
         && fresh(job.path)
     {
