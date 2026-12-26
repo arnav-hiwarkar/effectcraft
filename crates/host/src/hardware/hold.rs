@@ -139,11 +139,18 @@ impl Hold {
             self.parked.append(&mut batch);
             batch = std::mem::take(&mut self.parked);
         }
-        for i in 0..batch.len() {
-            let packet = &batch[i];
-            if self.taken >= self.sent || packet.pts != self.stamp(0)? || packet.pts != packet.dts {
+        // Preflight the entire combined reply before an IDR can park its
+        // tail. Future submissions must never legitimize an early packet.
+        let pending = self.sent.checked_sub(self.taken).ok_or_else(overflow)?;
+        if batch.len() as u64 > pending {
+            return Err(ExportError::Encode("excess physical packets in held video".into()));
+        }
+        for (i, packet) in batch.iter().enumerate() {
+            if packet.pts != self.stamp(i as u64)? || packet.pts != packet.dts {
                 return Err(ExportError::Encode("invalid physical packet order in held video".into()));
             }
+        }
+        for i in 0..batch.len() {
             if !last && self.start.is_some_and(|start| self.taken >= start) && self.capture(&batch[i..]) {
                 self.parked = batch.split_off(i);
                 break;
@@ -240,6 +247,21 @@ mod tests {
             assert_eq!(batch.len(), 3);
             assert!(!hold.repeat().unwrap());
         }
+    }
+
+    #[test]
+    fn parking_cannot_hide_an_early_or_mistimed_tail_until_a_later_submission() {
+        let batch = || vec![packet(0, true, 0), packet(1, false, 1), packet(2, true, 2), packet(3, false, 3)];
+        let mut short = run(3);
+        assert!(short.receive(batch(), false).is_err());
+        assert!(!short.repeat().unwrap());
+        let mut bad = batch();
+        bad[3].dts -= 1;
+        assert!(run(4).receive(bad, false).is_err());
+        let mut delayed = run(4);
+        delayed.receive(batch(), false).unwrap();
+        delayed.uploaded(true).unwrap();
+        assert!(delayed.receive(vec![packet(4, true, 4), packet(5, false, 5)], false).is_err());
     }
 
     #[test]

@@ -620,8 +620,8 @@ impl VideoHelperEncoder {
                 return Err(HardwareRefusal::Declined("the video helper did not open in time".into()));
             }
             let (description, hold) = if adapter.policy == RatePolicy::HeldQp {
-                if !opened.surface {
-                    return Err(HardwareRefusal::Declined("held surface replay requires semiplanar input".into()));
+                if !opened.surface || !helper.supports_surface_repeat(opened.job) {
+                    return Err(HardwareRefusal::Declined("held surface replay requires negotiated semiplanar repeats".into()));
                 }
                 (format!("{description}, held surface GOP replay enabled"), Some(hold::Hold::new(r.keyint, r.rate[1])))
             } else {

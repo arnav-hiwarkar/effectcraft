@@ -642,6 +642,12 @@ impl<'a> VideoHelper<'a> {
         self.submit_input(job, Input::Surface(bytes))
     }
 
+    /// Retention is negotiated independently of surface upload support.
+    /// A new job has no previous surface yet, even when repeats are available.
+    pub fn supports_surface_repeat(&self, job: u64) -> bool {
+        self.state.get(&job).is_some_and(|state| state.repeat_surface)
+    }
+
     /// Submit another display tick for the last surface. False means the caller
     /// must upload the picture normally. A dispatched request is never retried.
     pub fn repeat_surface(&mut self, job: u64) -> Result<bool, VideoError> {
