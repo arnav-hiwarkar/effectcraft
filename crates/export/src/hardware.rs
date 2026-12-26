@@ -191,6 +191,12 @@ pub enum HardwareRefusal {
 }
 
 pub trait HardwareVideo: Send + Sync {
+    /// Permit strict file exports to retain and reuse whole built-in bitrate
+    /// streams after open declines. An accepted session stays isolated.
+    fn fallback_history(&self) -> bool {
+        false
+    }
+
     /// Take the whole request or refuse it. `stop` is the export's stop request; every wait here and
     /// in the job must watch it.
     fn open<'a>(&'a self, request: &HardwareRequest, stop: Option<&'a AtomicBool>) -> std::result::Result<Box<dyn HardwareJob + 'a>, HardwareRefusal>;
@@ -444,6 +450,11 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
     match opened {
         Ok(hardware) => Ok(Some(hardware)),
         Err(HardwareRefusal::Declined(why)) => {
+            // No provider survived open and no source was drawn. Never arm
+            // this on a later submit failure, even before its first send.
+            if hook.fallback_history() {
+                crate::kept::enable_fallback_history(cx);
+            }
             cx.note_hardware(Err(why));
             Ok(None)
         }

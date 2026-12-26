@@ -228,7 +228,8 @@ pub struct JobOptions<'a> {
     /// without replacing that error. File-system jobs ignore the budget.
     pub sink_budget: Option<&'a SinkBudget>,
     /// Explicit host hook for one external H.264, HEVC or AV1 stream. Normal jobs leave this unset.
-    /// Encoded packet storage is disabled for the whole request, including pre-input fallback.
+    /// Packet storage stays off unless the host permits complete built-in
+    /// histories after an open refusal, before any rendering or input.
     pub hardware: Option<&'a dyn HardwareVideo>,
 }
 
@@ -406,7 +407,7 @@ async fn export_with_setup(
     let mut cx = Cx::new(job);
     cx.even_groups = even_groups;
     prepare(&mut cx);
-    if let Some(kept) = &mut cx.kept {
+    if let Some(kept) = cx.kept.get_mut() {
         kept.rate_reuse = policy;
     }
     // A job of a Render Queue run leaves the pooled working textures warm for the next one.
@@ -423,7 +424,7 @@ async fn export_with_setup(
         r = r.and(Err(error));
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if r.is_ok() && cx.kept.as_ref().is_some_and(|kept| !kept.replay_valid()) {
+    if r.is_ok() && cx.kept.get().is_some_and(|kept| !kept.replay_valid()) {
         r = Err(io("source changed while replaying cached video"));
     }
     if r.is_ok()

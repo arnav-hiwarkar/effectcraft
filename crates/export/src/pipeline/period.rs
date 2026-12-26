@@ -117,7 +117,7 @@ fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32) -> Opti
     if !std::ptr::eq(job.comp()?, comp)
         || job.settings.frame_count(comp) != total
         || job.choice()?.renderer != crate::JobRenderer::Cpu
-        || job.kept.is_some()
+        || job.kept.get().is_some()
         || job.options.caches.is_some()
         || comp.renderer != Renderer::Classic3D
         || comp.essential.is_some()
@@ -153,7 +153,7 @@ fn certified_runs(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, mut room: 
         || !std::ptr::eq(job.comp()?, comp)
         || !job.options.strict_footage
         || job.frame_times.is_some()
-        || job.kept.is_some()
+        || job.kept.get().is_some()
         || job.choice()?.renderer != crate::JobRenderer::Cpu
     {
         return None;
