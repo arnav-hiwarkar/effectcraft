@@ -1,0 +1,171 @@
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+always [madvise] never
+timing: export took 2.02 s for 180 frames (89.02 frames/s). Busy time per stage (the stage
+#### title h264
+samples 3240
+encoder 83.4%, compositing 6.5%, other 4.9%, find_damage 2.7%, export 1.4%, layer pictures 1.2%
+## nearest named function
+ 37.1%  craft_video::h264::encode::slice::SliceEnc
+  7.6%  craft_video::h264::encode::picture::build_hpel
+  7.3%  craft_video::h264::encode::dsp::satd
+  6.1%  craft_video::h264::encode::lookahead::aq_offsets
+  5.7%  craft_video::h264::encode::Core
+  3.7%  render::canvas::Source
+  3.5%  craft_video::h264::encode::dsp::block_var
+  3.3%  craft_video::h264::encode::picture::RefPic
+  2.4%  <craft_video::h264::encode::lookahead::LowRes>::new
+  2.4%  <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::decision
+  2.1%  craft_video::h264::encode::deblock::bs_inter
+  1.9%  raster::over::over_part
+  1.6%  craft_video::h264::encode::lookahead::complexity
+  1.4%  craft_video::h264::encode::cabac::CabacEncoder
+  1.2%  finish_task_switch.isra.0
+  1.0%  craft_video::h264::encode::transform::fdct8
+  0.9%  raster::yuv::rgba_to_yuv420
+  0.9%  <render::Renderer>::source_with
+  0.5%  <[u8; 4] as raster::over::Dot>::put
+  0.5%  __sched_yield
+  0.5%  raster::blur::strips::pass
+  0.4%  <render::canvas::Canvas>::pack_part
+  0.4%  effects::misc::drop_shadow
+  0.4%  <render::canvas::Canvas>::draw
+  0.4%  craft_video::h264::encode::dsp::sad16
+  0.4%  craft_video::h264::encode::slice::SliceOut
+  0.3%  <raster::Image>::sample_bilinear
+  0.3%  raster::blur::strips::cols
+  0.3%  __schedule
+  0.3%  do_sched_yield
+  0.3%  <effects::Buf>::pad
+  0.3%  do_syscall_64
+  0.3%  effects::misc::glow
+  0.3%  craft_video::h264::encode::lookahead::Complexity
+## own time and callers
+ 32.3%  craft_video::h264::encode::slice::SliceEnc  <=  craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  7.0%  craft_video::h264::encode::dsp::satd  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  5.2%  craft_video::h264::encode::picture::build_hpel  <=  
+  4.2%  [unknown]  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  3.3%  craft_video::h264::encode::picture::RefPic  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  3.2%  craft_video::h264::encode::lookahead::aq_offsets  <=  
+  2.6%  [unknown]  <=  craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  2.4%  render::canvas::Source  <=  <render::canvas::Canvas>::draw_waiting < <render::canvas::Canvas>::draw < <render::Renderer>::draw_layer_on
+  2.4%  <craft_video::h264::encode::lookahead::LowRes>::new  <=  craft_video::h264::encode::lookahead::Complexity
+  2.3%  craft_video::h264::encode::lookahead::aq_offsets  <=  craft_video::h264::encode::Core
+  2.2%  <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::decision  <=  craft_video::h264::encode::cabac::CabacEncoder < craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core
+  2.1%  craft_video::h264::encode::deblock::bs_inter  <=  craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  2.0%  craft_video::h264::encode::dsp::block_var  <=  craft_video::h264::encode::lookahead::aq_offsets
+  1.8%  craft_video::h264::encode::picture::build_hpel  <=  craft_video::h264::encode::Core < craft_video::h264::encode::picture::Plane
+  1.4%  craft_video::h264::encode::cabac::CabacEncoder  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  1.3%  craft_video::h264::encode::dsp::block_var  <=  craft_video::h264::encode::lookahead::aq_offsets < craft_video::h264::encode::Core
+  1.2%  finish_task_switch.isra.0  <=  
+  1.2%  [unknown]  <=  craft_video::h264::encode::Core
+  1.1%  raster::over::over_part  <=  raster::warp::Over < render::canvas::Source < <render::canvas::Canvas>::draw_waiting
+  1.0%  craft_video::h264::encode::transform::fdct8  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  0.8%  raster::yuv::rgba_to_yuv420  <=  
+  0.8%  craft_video::h264::encode::lookahead::complexity  <=  craft_video::h264::encode::lookahead::Complexity
+  0.8%  craft_video::h264::encode::Core  <=  craft_video::h264::encode::slice::SliceOut
+  0.7%  PAGE FAULT  <=  <render::Renderer>::source_with < <render::Renderer>::masked_source < <render::Renderer>::content_buf_timed < <render::Renderer>::styled
+  0.6%  render::canvas::Source  <=  <render::canvas::Canvas>::draw_waiting < <render::Renderer>::comp_frame_cpu_packed < <render::Renderer>::comp_region_packed
+  0.5%  <[u8; 4] as raster::over::Dot>::put  <=  raster::over::over_part < raster::warp::Over < render::canvas::Source
+  0.5%  __sched_yield  <=  
+  0.4%  render::canvas::Source  <=  
+  0.4%  craft_video::h264::encode::dsp::sad16  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  0.3%  __schedule  <=  
+  0.3%  raster::over::over_part  <=  raster::warp::Over < render::canvas::Source
+  0.3%  do_sched_yield  <=  
+  0.3%  [unknown]  <=  <render::canvas::Canvas>::draw < <render::Renderer>::draw_layer_on < <render::Renderer>::draw_comp < <render::Renderer>::drawn
+  0.3%  craft_video::h264::encode::lookahead::aq_offsets  <=  craft_video::h264::encode::lookahead::Complexity
+  0.3%  do_syscall_64  <=  
+  0.3%  malloc  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  0.3%  craft_video::h264::encode::lookahead::complexity  <=  
+  0.2%  PAGE FAULT  <=  raster::over::over_part < raster::warp::Over < render::canvas::Source < <render::canvas::Canvas>::draw_waiting
+  0.2%  craft_video::h264::encode::dsp::satd  <=  craft_video::h264::encode::lookahead::complexity < craft_video::h264::encode::lookahead::Complexity
+  0.2%  craft_video::h264::encode::transform::idct8  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+timing: export took 0.42 s for 180 frames (428.53 frames/s). Busy time per stage (the stag
+#### title png
+samples 683
+compositing 40.1%, export 34.8%, find_damage 11.6%, other 7.3%, layer pictures 6.1%
+## nearest named function
+ 27.4%  export::write_pixels
+ 20.9%  render::canvas::Source
+ 11.3%  raster::over::over_part
+  4.1%  <render::Renderer>::source_with
+  4.0%  <render::canvas::Canvas>::draw
+  3.1%  export::sequence
+  1.8%  effects::misc::drop_shadow
+  1.6%  <raster::Image>::sample_bilinear
+  1.6%  effects::misc::glow
+  1.6%  <[u8; 4] as raster::over::Dot>::put
+  1.5%  raster::blur::strips::pass
+  1.5%  raster::blur::strips::cols
+  1.5%  <render::canvas::Canvas>::pack_part
+  1.5%  raster::warp::bytes_row
+  1.3%  <raster::over::Bytes>::new
+  1.2%  render::text::draw_glyphs
+  1.2%  <effects::Buf>::pad
+  1.2%  raster::blur::strips::rows
+  1.0%  raster::over::quantize_part
+  1.0%  export::ExportError
+  0.9%  render::disk_cache::Frame8
+  0.9%  <raster::Pack>::convert
+  0.9%  <export::pipeline::Cx>::write_frame
+  0.7%  raster::warp::Over
+  0.6%  <render::Renderer>::run_effect_stack
+  0.6%  <render::cache::KeyHasher as core::fmt::Write>::write_str
+  0.4%  <export::out::storage::Written>::open
+  0.4%  <keyframe::SpatialSeg>::arc
+  0.3%  <effects::Buf>::align
+  0.3%  raster::blur::gaussian_blur
+  0.3%  <render::cache::LayerCache>::kept
+  0.3%  <render::Renderer>::comp_region_packed
+  0.3%  finish_task_switch.isra.0
+  0.1%  PAGE FAULT
+## own time and callers
+ 16.1%  render::canvas::Source  <=  <render::canvas::Canvas>::draw_waiting < <render::canvas::Canvas>::draw < <render::Renderer>::draw_layer_on
+  8.2%  export::write_pixels  <=  export::sequence < export::ExportError
+  7.8%  raster::over::over_part  <=  raster::warp::Over < render::canvas::Source < <render::canvas::Canvas>::draw_waiting
+  7.8%  png::filter::filter_internal  <=  export::write_pixels < export::sequence < export::ExportError
+  6.7%    <=  export::write_pixels < export::sequence < export::ExportError
+  4.0%  [unknown]  <=  <render::canvas::Canvas>::draw < <render::Renderer>::draw_layer_on < <render::Renderer>::draw_comp < <render::Renderer>::drawn
+  3.5%  PAGE FAULT  <=  <render::Renderer>::source_with < <render::Renderer>::masked_source < <render::Renderer>::content_buf_timed < <render::Renderer>::styled
+  3.1%  png::filter::filter  <=  export::write_pixels < export::sequence < export::ExportError
+  2.3%  render::canvas::Source  <=  <render::canvas::Canvas>::draw_waiting < <render::Renderer>::comp_frame_cpu_packed < <render::Renderer>::comp_region_packed
+  1.9%  [unknown]  <=  export::sequence < export::export_with < <host::FileExporter>::export_with < engine::render_queue::run_work
+  1.8%  PAGE FAULT  <=  raster::over::over_part < raster::warp::Over < render::canvas::Source < <render::canvas::Canvas>::draw_waiting
+  1.6%  <[u8; 4] as raster::over::Dot>::put  <=  raster::over::over_part < raster::warp::Over < render::canvas::Source
+  1.5%  raster::warp::bytes_row  <=  render::canvas::Source < <render::canvas::Canvas>::draw_waiting < <render::canvas::Canvas>::draw
+  1.2%  PAGE FAULT  <=  render::text::draw_glyphs < render::text::render_in < <render::Renderer>::source_with < <render::Renderer>::masked_source
+  1.2%  PAGE FAULT  <=  export::sequence < export::export_with < <host::FileExporter>::export_with < engine::render_queue::run_work
+  1.2%  render::canvas::Source  <=  
+  1.0%  effects::misc::drop_shadow  <=  <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu < <render::Renderer>::effect_space_stack
+  0.9%  raster::over::over_part  <=  raster::warp::Over < render::canvas::Source
+  0.9%  [unknown]  <=  export::ExportError
+  0.7%  <raster::Image>::sample_bilinear  <=  effects::misc::drop_shadow < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  0.7%  raster::blur::strips::pass  <=  raster::blur::strips::cols < raster::blur::box_passes < raster::blur::gaussian_blur
+  0.7%  PAGE FAULT  <=  export::write_pixels < export::sequence < export::ExportError
+  0.7%  <raster::over::Bytes>::new  <=  <render::Renderer>::later < <render::Renderer>::draw_layer_on < <render::Renderer>::draw_comp
+  0.6%  raster::blur::strips::pass  <=  raster::blur::strips::rows < raster::blur::box_passes < raster::blur::gaussian_blur
+  0.6%  PAGE FAULT  <=  <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu < <render::Renderer>::effect_space_stack < <render::Renderer>::content_buf_timed
+  0.6%  effects::misc::glow  <=  <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu < <render::Renderer>::effect_space_stack
+  0.6%    <=  <render::Renderer>::source_with < <render::Renderer>::masked_source < <render::Renderer>::content_buf_timed < <render::Renderer>::styled
+  0.6%  PAGE FAULT  <=  raster::over::over_part < raster::warp::Over < render::canvas::Source
+  0.6%  <raster::over::Bytes>::new  <=  
+  0.6%  [unknown]  <=  <render::canvas::Canvas>::pack_part < <render::Renderer>::comp_frame_cpu_packed < <render::Renderer>::comp_region_packed < export::webm::webm
+  0.6%  <raster::Image>::sample_bilinear  <=  render::canvas::Source < <render::canvas::Canvas>::draw_waiting < <render::canvas::Canvas>::draw
+  0.6%  <raster::Pack>::convert  <=  <render::canvas::Canvas>::pack_part < <render::Renderer>::comp_frame_cpu_packed < <render::Renderer>::comp_region_packed
+  0.4%  PAGE FAULT  <=  <effects::Buf>::pad < effects::misc::drop_shadow < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  0.4%  PAGE FAULT  <=  <effects::Buf>::pad < effects::misc::glow < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  0.4%  raster::blur::strips::cols  <=  
+  0.4%  raster::blur::strips::cols  <=  raster::blur::box_passes < raster::blur::gaussian_blur < effects::misc::glow
+  0.4%  PAGE FAULT  <=  <render::canvas::Canvas>::pack_part < <render::Renderer>::comp_frame_cpu_packed < <render::Renderer>::comp_region_packed < export::webm::webm
+  0.4%  simd_adler32::imp::avx2::imp::update_imp  <=  export::write_pixels < export::sequence < export::ExportError
+  0.4%  raster::warp::Over  <=  render::canvas::Source < <render::canvas::Canvas>::draw_waiting < <render::canvas::Canvas>::draw
+  0.4%  <render::cache::KeyHasher as core::fmt::Write>::write_str  <=  <&project::props::Property as core::fmt::Debug>::fmt < project::props::Node < <project::props::PropGroup as core::fmt::Debug>::fmt
