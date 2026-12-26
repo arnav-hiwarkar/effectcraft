@@ -1,0 +1,124 @@
+warning: unused field `repository` in `workspace.package`
+  --> Cargo.toml:11:1
+   |
+11 | repository = "https://github.com/storytold/effectcraft"
+   | ^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_package_fields` is set to `warn` by default
+help: consider removing the field `workspace.package.repository`
+warning: workspace (manifest) generated 1 warning
+    Updating git repository `https://github.com/storytold/egui.git`
+    Updating git repository `https://github.com/storytold/craft-libs`
+    Updating git repository `https://github.com/storytold/winit.git`
+    Updating crates.io index
+    Updating git repository `https://github.com/storytold/filmcraft`
+    Updating git repository `https://github.com/storytold/cpal`
+    Updating git repository `https://github.com/storytold/craft-ai-integrations`
+ Downloading crates ...
+  Downloaded block-buffer v0.10.4
+  Downloaded cfg-if v1.0.5
+  Downloaded bitflags v2.13.2
+  Downloaded crossbeam-deque v0.8.8
+  Downloaded crossbeam-epoch v0.9.21
+  Downloaded generic-array v0.14.7
+  Downloaded memchr v2.8.3
+  Downloaded version_check v0.9.5
+  Downloaded errno v0.3.14
+  Downloaded tempfile v3.27.0
+  Downloaded md-5 v0.10.6
+  Downloaded crypto-common v0.1.7
+  Downloaded digest v0.10.7
+  Downloaded either v1.18.0
+  Downloaded fastrand v2.5.0
+  Downloaded zmij v1.0.23
+  Downloaded itoa v1.0.18
+  Downloaded quote v1.0.47
+  Downloaded unicode-ident v1.0.26
+  Downloaded once_cell v1.21.4
+  Downloaded getrandom v0.4.3
+  Downloaded proc-macro2 v1.0.107
+  Downloaded serde_derive v1.0.229
+  Downloaded crossbeam-utils v0.8.23
+  Downloaded rayon-core v1.13.0
+  Downloaded serde_core v1.0.229
+  Downloaded serde v1.0.229
+  Downloaded typenum v1.20.1
+  Downloaded serde_json v1.0.154
+  Downloaded rayon v1.12.0
+  Downloaded syn v3.0.6
+  Downloaded rustix v1.1.6
+  Downloaded libc v0.2.189
+  Downloaded linux-raw-sys v0.12.1
+warning: profile package spec `filmcraft-av1` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+warning: profile package spec `filmcraft-dnx` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-dng`
+warning: profile package spec `filmcraft-h264` in profile `dev` did not match any packages
+warning: profile package spec `filmcraft-hevc` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-geom`
+warning: profile package spec `filmcraft-vp9` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling version_check v0.9.5
+   Compiling unicode-ident v1.0.26
+   Compiling crossbeam-utils v0.8.23
+   Compiling generic-array v0.14.7
+   Compiling serde_core v1.0.229
+   Compiling crossbeam-epoch v0.9.21
+   Compiling typenum v1.20.1
+   Compiling serde v1.0.229
+   Compiling syn v3.0.6
+   Compiling crossbeam-deque v0.8.8
+   Compiling rayon-core v1.13.0
+   Compiling cfg-if v1.0.5
+   Compiling crypto-common v0.1.7
+   Compiling block-buffer v0.10.4
+   Compiling digest v0.10.7
+   Compiling either v1.18.0
+   Compiling libc v0.2.189
+   Compiling zmij v1.0.23
+   Compiling rayon v1.12.0
+   Compiling md-5 v0.10.6
+   Compiling getrandom v0.4.3
+   Compiling serde_json v1.0.154
+   Compiling rustix v1.1.6
+   Compiling bitflags v2.13.2
+   Compiling linux-raw-sys v0.12.1
+   Compiling memchr v2.8.3
+   Compiling itoa v1.0.18
+   Compiling craft-cms v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling fastrand v2.5.0
+   Compiling once_cell v1.21.4
+   Compiling tempfile v3.27.0
+   Compiling serde_derive v1.0.229
+   Compiling craft-color v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-exr v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-geom v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/geom)
+   Compiling craft-color-transform v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-color v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/color)
+   Compiling effectcraft-raster v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/raster)
+error[E0061]: this method takes 2 arguments but 1 argument was supplied
+   --> crates/raster/src/yuv.rs:239:41
+    |
+239 |         let rgba = if self.dither { img.to_rgba8_over_dithered(bg) } else { img.to_rgba8_over(bg) };
+    |                                         ^^^^^^^^^^^^^^^^^^^^^^---- argument #2 of type `[u32; 2]` is missing
+    |
+note: method defined here
+   --> crates/raster/src/lib.rs:480:12
+    |
+480 |     pub fn to_rgba8_over_dithered(&self, bg: [f32; 3], at: [u32; 2]) -> Vec<u8> {
+    |            ^^^^^^^^^^^^^^^^^^^^^^                      ------------
+help: provide the argument
+    |
+239 |         let rgba = if self.dither { img.to_rgba8_over_dithered(bg, /* [u32; 2] */) } else { img.to_rgba8_over(bg) };
+    |                                                                  ++++++++++++++++
+
+For more information about this error, try `rustc --explain E0061`.
+error: could not compile `effectcraft-raster` (lib) due to 1 previous error
+warning: build failed, waiting for other jobs to finish...
+error: could not compile `effectcraft-raster` (lib test) due to 1 previous error
