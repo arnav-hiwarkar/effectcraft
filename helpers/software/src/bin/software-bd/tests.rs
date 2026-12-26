@@ -26,17 +26,17 @@ fn experiment(helper: &str, with_controls: bool) -> Corpus {
 
 #[test]
 fn a_full_win_needs_negative_controls_and_an_eligible_curve_for_every_plane() {
-    assert_eq!(evaluate(experiment("aom-av1", true)), Verdict::Pass);
-    assert_eq!(evaluate(experiment("aom-av1", false)), Verdict::Hold);
+    assert_eq!(evaluate(experiment("aom-av1", true), Mode::Promotion), Verdict::Pass);
+    assert_eq!(evaluate(experiment("aom-av1", false), Mode::Promotion), Verdict::Hold);
     let mut reused = experiment("aom-av1", true);
     reused.refused.insert("alpha".into(), reused.scenes["title"].case.clone());
-    assert_eq!(evaluate(reused), Verdict::Hold);
+    assert_eq!(evaluate(reused, Mode::Promotion), Verdict::Hold);
     let mut corpus = experiment("kvazaar", true);
     let scene = corpus.scenes.get_mut("title").unwrap();
     for point in &mut scene.candidate {
         point.quality[1] -= 10.0;
     }
-    assert_eq!(evaluate(corpus), Verdict::Hold);
+    assert_eq!(evaluate(corpus, Mode::Promotion), Verdict::Hold);
 }
 
 #[test]
@@ -44,10 +44,10 @@ fn one_dominated_scene_survives_a_strong_geometric_mean() {
     let mut corpus = experiment("kvazaar", true);
     let scene = corpus.scenes.get_mut("heavy").unwrap();
     for point in &mut scene.candidate {
-        point.micros *= 5;
+        point.micros = point.micros.map(|t| t * 5);
         point.bytes *= 3;
     }
-    assert_eq!(evaluate(corpus), Verdict::Kill);
+    assert_eq!(evaluate(corpus, Mode::Promotion), Verdict::Kill);
 }
 
 #[test]
@@ -66,4 +66,35 @@ fn fallback_and_unpaired_measurements_cannot_enter_a_curve() {
     ] {
         assert!(corpus.add(&run, &bad).is_err());
     }
+}
+
+#[test]
+fn a_single_perceptual_regression_vetoes_equal_psnr_without_timing_claims() {
+    let args = ["--quality".into(), "base".into(), "trial".into(), "a".repeat(40), "b".repeat(64)];
+    let run = Run::parse(&args).unwrap();
+    let mut corpus = Corpus::default();
+    for (i, scene) in SCENES.into_iter().enumerate() {
+        let prefix = format!("{}\t{}\t{scene}\t{i:064x}", run.head, run.manifest);
+        for level in 0..6 {
+            let q = f64::from(level);
+            for route in [run.baseline, run.helper] {
+                let row = format!("{prefix}\t{route}\tverified\t{}\t{}\t128\t128\t2\tref\tdecoded", 100 << level, 2000 << level);
+                corpus.add_with(&run, &row, |_, _| Ok(vec![30.0 + q, 32.0 + q, 34.0 + q, 80.0 + q, q - 2.0])).unwrap();
+                assert!(corpus.add_with(&run, &row.replace("ref", "other"), |_, _| panic!("changed input admitted")).is_err());
+            }
+        }
+    }
+    for (i, scene) in REFUSALS.into_iter().enumerate() {
+        corpus.add(&run, &format!("{}\t{}\t{scene}\t{:064x}\ttrial\tdeclined", run.head, run.manifest, 20 + i)).unwrap();
+    }
+    assert_eq!(evaluate(corpus.clone(), run.mode), Verdict::Pass);
+    for index in [3, 4] {
+        let mut worse = corpus.clone();
+        for point in &mut worse.scenes.get_mut("title").unwrap().candidate {
+            point.quality[index] -= 1.0;
+        }
+        assert_eq!(evaluate(worse, run.mode), Verdict::Regression);
+    }
+    corpus.scenes.get_mut("moving4k").unwrap().base.truncate(3);
+    assert_eq!(evaluate(corpus, run.mode), Verdict::Hold);
 }
