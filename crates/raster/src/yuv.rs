@@ -139,13 +139,16 @@ pub fn rgba_to_yuv420(rgba: &[u8], w: usize, h: usize, y: &mut Vec<u8>, u: &mut 
 /// BT.709 limited-range 4:2:0 planes at `bits` (8 or 10) from RGBA8 (2×2 chroma average;
 /// alpha ignored). Chroma planes are `ceil(w/2)` × `ceil(h/2)`.
 pub fn rgba_to_yuv420_bits(rgba: &[u8], w: usize, h: usize, bits: u8, y: &mut Vec<u16>, u: &mut Vec<u16>, v: &mut Vec<u16>) {
-    let scale = (1u32 << (bits - 8)) as f32;
-    if matches!(bits, 8 | 10) {
-        // Scale before rounding. Limited range stays inside both code spaces.
-        convert(rgba, w, h, y, u, v, |x| crate::whole(x * scale + 0.5) as u16);
-    } else {
-        let (lo, hi) = (scale, 254.0 * scale + (scale - 1.0));
-        convert(rgba, w, h, y, u, v, |x| (x * scale + 0.5).clamp(lo, hi) as u16);
+    // Pass constant scales into the vector loop. A captured dynamic scale
+    // inhibits vectorization on AArch64. Scale before rounding in both cases.
+    match bits {
+        8 => convert(rgba, w, h, y, u, v, |x| crate::whole(x + 0.5) as u16),
+        10 => convert(rgba, w, h, y, u, v, |x| crate::whole(4.0 * x + 0.5) as u16),
+        _ => {
+            let scale = (1u32 << (bits - 8)) as f32;
+            let (lo, hi) = (scale, 254.0 * scale + (scale - 1.0));
+            convert(rgba, w, h, y, u, v, |x| (x * scale + 0.5).clamp(lo, hi) as u16);
+        }
     }
 }
 
