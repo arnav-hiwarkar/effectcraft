@@ -13,9 +13,11 @@
 //! alpha-shaped and coloured shadows through Light Transmission); Shadow Diffusion softens them
 //! with a penumbra that grows with the distance between caster and receiver.
 
+mod matte;
 mod penumbra;
 mod shadows;
 
+use matte::{ScreenMatte, matte_for};
 use penumbra::FlatMap;
 use shadows::Shadows;
 use std::collections::HashSet;
@@ -24,7 +26,7 @@ use std::sync::{Arc, OnceLock};
 use effectcraft_color::{BlendMode, blend_pixel};
 use effectcraft_effects::Buf;
 use effectcraft_geom::{Mat3, Mat4, Vec3, vec3};
-use effectcraft_project::{Layer, LayerId, LightKind, MatteKind, limits};
+use effectcraft_project::{Layer, LayerId, LightKind, limits};
 use effectcraft_raster::{Image, Px, hash_noise};
 use effectcraft_time::Tick;
 use rayon::prelude::*;
@@ -66,8 +68,8 @@ pub(crate) struct Item<'a> {
     opacity: f32,
     /// Drawn (false for "Casts Shadows: Only" and shadow-only casters outside the run).
     draw: bool,
-    /// Screen-space track matte factor (output size).
-    matte: Option<Arc<Vec<f32>>>,
+    /// Screen-space factors shared by every plane of this layer.
+    matte: Option<Arc<ScreenMatte>>,
     preserve: bool,
     /// World → layer (for shadow rays) and the buffer's layer-space bounds.
     winv: Mat4,
@@ -484,43 +486,6 @@ fn dof_blur(cam: &CameraState, dof: &super::camera::Dof, world: Mat4, buf: Arc<B
     Arc::new(Buf { img: super::bokeh::progressive_blur(&pbuf.img, &dof.iris, &pr), offset: pbuf.offset, scale: pbuf.scale })
 }
 
-/// Screen-space track matte factor for a layer, or None.
-fn matte_for(r: &Renderer, ctx: &EvalCtx, layer: &Layer, out: (u32, u32)) -> Option<Arc<Vec<f32>>> {
-    let tm = layer.track_matte?;
-    let m = ctx.comp.layer(tm.layer).filter(|m| m.id != layer.id)?;
-    let mut img = Image::new(out.0, out.1);
-    if m.is_active_at(ctx.time) {
-        if m.is_3d() {
-            // Render the matte plane alone (its own matte is ignored).
-            let mut solo = m.clone();
-            solo.track_matte = None;
-            solo.preserve_transparency = false;
-            solo.blend_mode = BlendMode::Normal;
-            let its = prepare_all(r, ctx, &solo, 0, out, true, None);
-            if !its.is_empty() {
-                let lights = scene_lights(ctx);
-                composite(&mut img, &its, &lights, &[], m.id.0 as u32);
-            }
-        } else if let Some(mb) = r.layer_buf(ctx, m) {
-            r.place(ctx, m, &mb, &mut img, BlendMode::Normal, ctx.opacity(m) as f32);
-        }
-    }
-    Some(Arc::new(
-        img.data
-            .par_iter()
-            .map(|q| {
-                match tm.kind {
-                    MatteKind::Alpha => q[3],
-                    MatteKind::AlphaInverted => 1.0 - q[3],
-                    MatteKind::Luma => effectcraft_color::luminance(q[0], q[1], q[2]),
-                    MatteKind::LumaInverted => 1.0 - effectcraft_color::luminance(q[0], q[1], q[2]),
-                }
-                .clamp(0.0, 1.0)
-            })
-            .collect(),
-    ))
-}
-
 /// Lights used for shading: none in Draft 3D (which also turns off shadows and depth of field).
 fn scene_lights(ctx: &EvalCtx) -> Vec<LightState> {
     if ctx.comp.draft_3d { vec![] } else { lights_at(ctx) }
@@ -718,7 +683,7 @@ fn composite(canvas: &mut Image, items: &[Item], lights: &[LightState], casters:
                         if let Some((z, px)) = fragment(it, x as f64 + 0.5, y as f64 + 0.5, lights, &shadows) {
                             let px = match &it.matte {
                                 Some(m) => {
-                                    let f = m[y * w + x];
+                                    let f = m.factor(x, y, w);
                                     [px[0] * f, px[1] * f, px[2] * f, px[3] * f]
                                 }
                                 None => px,
@@ -969,7 +934,7 @@ pub(crate) fn gpu_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u3
             mat: it.mat,
             opacity: it.opacity,
             draw: it.draw,
-            matte: it.matte,
+            matte: it.matte.map(|m| m.dense(out)),
             preserve: it.preserve,
             winv: it.winv,
             bounds: it.bounds,

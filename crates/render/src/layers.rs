@@ -994,7 +994,7 @@ impl<'a> Renderer<'a> {
 
     /// Retain the actual matte pixels, including RGB at zero alpha.
     /// A declined crop reuses the evaluated buffer and shutter transforms.
-    fn placed_matte(&self, ctx: &EvalCtx, m: &Layer, size: (u32, u32)) -> (Coverage, Option<[u32; 4]>) {
+    pub(crate) fn placed_matte(&self, ctx: &EvalCtx, m: &Layer, size: (u32, u32)) -> (Coverage, Option<[u32; 4]>) {
         if m.is_active_at(ctx.time)
             && let Some(buf) = self.layer_buf(ctx, m)
         {
@@ -1457,8 +1457,8 @@ impl<'a> Renderer<'a> {
     }
 }
 
-/// Where an adjustment layer acts: the alpha of `image`, at its origin on the canvas, and
-/// nowhere else.
+/// A placed image, transparent black outside its canvas-space rectangle.
+/// Adjustments read alpha alone. A track matte can also read the RGB channels.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Coverage {
     pub(crate) image: Image,
@@ -1467,7 +1467,7 @@ pub(crate) struct Coverage {
 }
 
 impl Coverage {
-    fn rect(&self) -> color::PxRect {
+    pub(crate) fn rect(&self) -> color::PxRect {
         color::PxRect { x0: self.x, y0: self.y, x1: self.x + self.image.width, y1: self.y + self.image.height }
     }
 
@@ -1669,14 +1669,19 @@ fn warp_stack(
     }
 }
 
-fn apply_matte_pixel(p: &mut [f32; 4], q: [f32; 4], kind: MatteKind) {
-    let k = match kind {
+#[inline]
+pub(crate) fn matte_factor(q: [f32; 4], kind: MatteKind) -> f32 {
+    match kind {
         MatteKind::Alpha => q[3],
         MatteKind::AlphaInverted => 1.0 - q[3],
         MatteKind::Luma => effectcraft_color::luminance(q[0], q[1], q[2]),
         MatteKind::LumaInverted => 1.0 - effectcraft_color::luminance(q[0], q[1], q[2]),
     }
-    .clamp(0.0, 1.0);
+    .clamp(0.0, 1.0)
+}
+
+fn apply_matte_pixel(p: &mut [f32; 4], q: [f32; 4], kind: MatteKind) {
+    let k = matte_factor(q, kind);
     for c in p.iter_mut() {
         *c *= k;
     }
