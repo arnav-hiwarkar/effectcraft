@@ -1,0 +1,29 @@
+name: Audio parallel lane
+on:
+  push:
+    branches: [10wh/astra20b-audio-parallel-mux]
+permissions:
+  contents: read
+jobs:
+  audio:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      RAYON_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Exclude standalone helper workspace in runner checkout
+        run: sed -i 's|^exclude = \["helpers/\*"\]|exclude = ["helpers/software", "helpers/*"]|' Cargo.toml
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - run: cargo test -p effectcraft-export --lib aac
+      - run: cargo test -p effectcraft-export --test it mp4_aac
+        env:
+          EFFECTCRAFT_PARALLEL_AAC: '1'
