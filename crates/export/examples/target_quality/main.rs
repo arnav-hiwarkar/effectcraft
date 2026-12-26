@@ -81,23 +81,31 @@ impl Clip {
     fn compare(&self, cpu: &str, vt: &str) -> Result<()> {
         let dir = tempfile::tempdir()?;
         self.validate(&self.reference, self.frames())?;
-        for (label, path) in [("CPU", cpu), ("VT", vt)] {
-            let decoded = Path::new(path).canonicalize()?;
-            if decoded == self.reference {
-                return Err("expected a separate decoded file".into());
-            }
-            let frames = self.score(&self.reference, &decoded, self.frames(), dir.path())?;
-            self.pool(frames, label)?;
+        let cpu = Path::new(cpu).canonicalize()?;
+        let vt = Path::new(vt).canonicalize()?;
+        if cpu == vt || cpu == self.reference || vt == self.reference {
+            return Err("expected distinct reference, CPU and VT files".into());
         }
+        let evaluate = |label, decoded: &Path| {
+            let frames = self.score(&self.reference, decoded, self.frames(), dir.path())?;
+            self.pool(frames, label)
+        };
+        let (base, cpu_shots) = evaluate("CPU", &cpu)?;
+        let (candidate, vt_shots) = evaluate("VT", &vt)?;
+        for ((span, a), b) in self.shots.iter().zip(cpu_shots).zip(vt_shots) {
+            println!("VT-CPU shot={span:?} mean={:+.4} worst_five={:+.4}", b.mean - a.mean, b.worst_five - a.worst_five);
+        }
+        println!("VT-CPU full mean={:+.4} worst_five={:+.4}", candidate.mean - base.mean, candidate.worst_five - base.worst_five);
         println!("Measurement only. Provider, timing and frame alignment require separate evidence.");
         Ok(())
     }
 
-    fn probe(&self, samples: &[sample::Window], recipe: Recipe, root: &Path) -> Result<Probe> {
+    fn probe(&self, samples: &[sample::Window], recipe: Recipe, root: &Path, budget: &impl Fn() -> Result<()>) -> Result<Probe> {
         let mut measured = Vec::with_capacity(samples.len());
         let mut encode = Duration::ZERO;
         let mut bytes = 0;
         for sample in samples {
+            budget()?;
             let dir = tempfile::tempdir_in(root)?;
             let trial = self.run(&sample.raw, sample.frames, recipe, dir.path())?;
             let mut frames = trial.frames;
@@ -126,7 +134,16 @@ impl Clip {
         let dir = tempfile::tempdir_in(parent)?;
         self.validate(&self.reference, self.frames())?;
         let samples = self.windows(dir.path())?;
-        let pick = search(self.target, self.shots.len(), |recipe| self.probe(&samples, recipe, dir.path()))?;
+        // Even a zero-time full encode cannot save more than the baseline.
+        // Reject as soon as the search alone makes the cost gate impossible.
+        let budget = || -> Result<()> {
+            if start.elapsed().as_nanos() * 100 >= baseline.as_nanos() * 15 {
+                return Err("search exhausted 15% of baseline before full verification".into());
+            }
+            Ok(())
+        };
+        let pick = search(self.target, self.shots.len(), |recipe| self.probe(&samples, recipe, dir.path(), &budget))?;
+        budget()?;
         let search_time = start.elapsed();
         println!("sample winner {:?} search_us={}", pick.recipe, search_time.as_micros());
         let trial = self.run(&self.reference, self.frames(), pick.recipe, dir.path())?;
