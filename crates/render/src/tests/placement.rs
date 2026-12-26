@@ -384,6 +384,43 @@ fn a_small_matted_or_preserving_layer_matches_the_whole_canvas_bit_for_bit() {
     }
 }
 
+#[test]
+fn adjustment_reach_composes_axes_and_refuses_a_single_unbounded_step() {
+    let (mut p, cid, comp) = setup();
+    let mut base = solid(&mut p, &comp, [1.0; 3], 31, 9);
+    base.switches.adjustment = true;
+    let x = [("blurriness", Value::Scalar(4.0)), ("dimensions", Value::Enum(1))];
+    let y = [("radius", Value::Scalar(2.5)), ("iterations", Value::Scalar(3.0)), ("dimensions", Value::Enum(2))];
+    let mut horizontal = base.clone();
+    add_effect_200(&mut p, &mut horizontal, "ec.blur.gaussian", &x);
+    let mut vertical = base.clone();
+    add_effect_200(&mut p, &mut vertical, "ec.blur.fastbox", &y);
+    let mut mixed = horizontal.clone();
+    add_effect_200(&mut p, &mut mixed, "ec.channel.invert", &[]);
+    add_effect_200(&mut p, &mut mixed, "ec.blur.fastbox", &y);
+    add_effect_200(&mut p, &mut mixed, "ec.blur.gaussian", &x);
+    let reach = |p: &Project, layer: &effectcraft_project::Layer| {
+        let r = Renderer::new(p, &NoFootage, RenderOpts { scale: 0.5, ..Default::default() });
+        r.adjustment_reach(&EvalCtx::new(p, cid, &comp, Tick::ZERO), layer)
+    };
+    let [rx, no_y] = reach(&p, &horizontal).unwrap();
+    let [no_x, ry] = reach(&p, &vertical).unwrap();
+    assert!(rx > 0 && no_y == 0 && no_x == 0 && ry > 0);
+    assert_eq!(reach(&p, &mixed), Some([rx * 2, ry]));
+
+    // A layer padding rule or a zero default is not proof of a finite adjustment kernel.
+    for spec in effectcraft_effects::registry() {
+        let id = spec.id;
+        if matches!(id, "ec.blur.gaussian" | "ec.blur.fastbox") || !(id.starts_with("ec.blur.") || id.contains("glow") || id.contains("displace")) {
+            continue;
+        }
+        let mut layer = mixed.clone();
+        add_effect_200(&mut p, &mut layer, id, &[]);
+        add_effect_200(&mut p, &mut layer, "ec.blur.gaussian", &x);
+        assert!(reach(&p, &layer).is_none(), "{id} should use the whole backdrop");
+    }
+}
+
 /// Only what an adjustment layer covers, and what its blur reads around that, is worked out.
 #[test]
 fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
