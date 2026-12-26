@@ -17,8 +17,12 @@ use serde_json::{Value, json};
 use encoder::{Encoder, Install};
 use picture::Picture;
 
-const PREROLL: u64 = 8;
 const DELAY: u64 = 8;
+// Retain enough pictures for a delayed encoder to return the initial IDR,
+// an ordinary picture, and a second forced IDR before any real submission.
+const FORCED_PROBE: u64 = 2;
+const PROBE_PACKETS: u64 = FORCED_PROBE + 1;
+const PREROLL: u64 = DELAY + PROBE_PACKETS;
 const MAX_FILE: u64 = 256 << 20;
 const MAX_LINE: u64 = 1 << 20;
 
@@ -209,13 +213,14 @@ impl Job {
         };
         // Probe a second, forced IDR before accepting user input. A driver
         // that emits an ordinary I picture or CRA cannot start this movie.
-        for _ in 0..2 {
-            if !headers.sample(&encoder.packet(by)?, &plan)?.key {
+        for index in 0..PROBE_PACKETS {
+            let sample = headers.sample(&encoder.packet(by)?, &plan)?;
+            if (index == 0 || index == FORCED_PROBE) && !sample.key {
                 return Err(invalid("encoder did not honor the probe IDR boundary"));
             }
         }
         encoder.active()?;
-        Ok(Self { plan, end, encoder, headers, picture, sent: 0, received: 2, last_key: 0, bytes: 0 })
+        Ok(Self { plan, end, encoder, headers, picture, sent: 0, received: PROBE_PACKETS, last_key: 0, bytes: 0 })
     }
 
     fn frame(&mut self, file: &File, frame: u64, slot: usize, planes: &[Plane; 3]) -> Result<Vec<Value>> {

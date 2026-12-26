@@ -15,7 +15,7 @@ use craft_hwencode::{Codec, Profile};
 use serde_json::{Value, json};
 
 use super::packets::Packets;
-use super::{DELAY, Open, PREROLL, Result, invalid};
+use super::{DELAY, FORCED_PROBE, Open, PREROLL, Result, invalid};
 
 #[derive(Clone, Copy)]
 pub(super) enum Rate {
@@ -48,15 +48,16 @@ impl Rate {
         if matches!(self, Self::Cbr) {
             c.args(["-minrate:v", &avg]);
         }
-        match (api, self) {
-            ("nvenc", Self::Vbr) => c.args(["-rc", "vbr"]),
-            ("amf", Self::Vbr) => c.args(["-rc", "vbr_peak"]),
-            ("nvenc" | "amf", Self::Cbr) => c.args(["-rc", "cbr"]),
-            ("vaapi", Self::Vbr) => c.args(["-rc_mode", "VBR"]),
-            ("vaapi", Self::Cbr) => c.args(["-rc_mode", "CBR"]),
+        let mode = match (api, self) {
+            ("nvenc", Self::Vbr) => ["-rc", "vbr"],
+            ("amf", Self::Vbr) => ["-rc", "vbr_peak"],
+            ("nvenc" | "amf", Self::Cbr) => ["-rc", "cbr"],
+            ("vaapi", Self::Vbr) => ["-rc_mode", "VBR"],
+            ("vaapi", Self::Cbr) => ["-rc_mode", "CBR"],
             // QSV selects CBR for equal target and peak, VBR otherwise.
-            _ => c,
+            _ => return,
         };
+        c.args(mode);
     }
 }
 
@@ -146,7 +147,7 @@ impl Install {
         self.rate.apply(&mut c, self.api, p.bitrate_kbps);
         // Exercise forced intra behavior during probe, at movie start and
         // every movie GOP. Validate actual IDR NALs independently.
-        let force = format!("expr:eq(n,1)+gte(n,{PREROLL})*eq(mod(n-{PREROLL},{}),0)", p.keyint);
+        let force = format!("expr:eq(n,{FORCED_PROBE})+gte(n,{PREROLL})*eq(mod(n-{PREROLL},{}),0)", p.keyint);
         c.args(["-force_key_frames", &force]);
         c.args(["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]);
         match self.api {
@@ -203,7 +204,8 @@ impl Encoder {
         let (ack, written) = mpsc::sync_channel(1);
         // Even while the main thread waits for a write, every issued picture
         // including the current one has room for a full packet.
-        let (send, output) = mpsc::sync_channel((PREROLL + DELAY + 1) as usize);
+        let outstanding = PREROLL - super::PROBE_PACKETS + DELAY + 1;
+        let (send, output) = mpsc::sync_channel(PREROLL.max(outstanding) as usize);
         let started = Arc::new(AtomicU64::new(0));
         let writes = started.clone();
         thread::Builder::new().spawn(move || {
@@ -276,6 +278,40 @@ impl Encoder {
                 Some(_) => return Err(invalid("encoder failed on drain")),
                 None if Instant::now() >= by => return Err(invalid("encoder did not exit")),
                 None => thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vbr_preserves_average_and_cbr_removes_peak_headroom() {
+        for api in ["qsv", "nvenc", "vaapi", "amf"] {
+            for mode in [Rate::Vbr, Rate::Cbr] {
+                let mut command = Command::new("ffmpeg");
+                let target = 12345;
+                mode.apply(&mut command, api, target);
+                let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
+                let kbps = |name: &str| {
+                    args.windows(2).find(|pair| pair[0] == name)
+                        .map(|pair| pair[1].strip_suffix('k').unwrap().parse::<u32>().unwrap())
+                };
+                let peak = kbps("-maxrate:v").unwrap();
+                assert_eq!(kbps("-b:v"), Some(target));
+                assert_eq!(kbps("-bufsize:v"), Some(peak));
+                match mode {
+                    Rate::Vbr => {
+                        assert!(peak > target);
+                        assert_eq!(kbps("-minrate:v"), None);
+                    }
+                    Rate::Cbr => {
+                        assert_eq!(peak, target);
+                        assert_eq!(kbps("-minrate:v"), Some(target));
+                    }
+                }
             }
         }
     }

@@ -1,4 +1,4 @@
-# Lane 10 · Linux H.264 provider experiment
+# Lane 10 · Linux H.264 and HEVC provider experiment
 
 Hypothesis, unmeasured. A sustained, explicit hardware session may recover CPU time on
 encode-bound jobs at the price of a probe, frame copies and two process boundaries.
@@ -9,7 +9,7 @@ without a repeatable wall-time gain on long encode-bound clips at comparable qua
 
 The host requires a live session before it accepts a matching API. It unlinks the
 exchange file immediately after hello, reserves drain space from declared delay and
-validates avcC and slice headers itself. An encoder listing proves none of this.
+validates avcC or hvcC and slice headers itself. An encoder listing proves none of this.
 Use the same session to encode disposable black pictures and demand a fresh IDR at
 the real boundary. Require packet timing and byte counts alongside Annex B. A pipe
 can fill in either direction. Read independently, bound both credits, close input,
@@ -35,7 +35,7 @@ The implementation restricts QSV to Intel and VAAPI to Intel or AMD. NVENC
 selects GPU zero and AMF uses its own default. One provider per launch environment.
 
 Supply a trusted immutable native ELF installation with the relevant hardware
-encoder, tee, framecrc and H.264 muxers and NV12 conversion. The executable must
+encoder, tee, framecrc and the corresponding H.264 or HEVC muxer. The executable must
 be named ffmpeg, without a final symlink, set-id bits or group/world write bits.
 The helper executes the open descriptor through procfs, with a cleared environment.
 It does not authenticate its contents, libraries or drivers. No binary is bundled.
@@ -44,17 +44,42 @@ reports hardware when that explicit encoder has emitted a validated probe IDR in
 the still-running process. This trusts the installed encoder contract. There is
 no separate vendor property readback or proof of physical execution.
 
-Only progressive H.264 High, 8-bit limited Rec. 709 I420, bitrate mode and even
-128×128 through 4096×2160 are candidates. Startup writes eight black frames and
-checks the first packet. The remaining probe packets are validated and discarded
-as output arrives. The encoder must honor the forced IDR at movie frame zero,
-emit a single I-IDR or P slice per packet, preserve frame timing, provide in-band
-SPS/PPS and keep them stable. Failures after submission abort the export.
-The helper never selects a software encoder. The existing host retains its
-pre-submission fallback. HEVC, multi-slice streams and reordering are excluded.
+The helper advertises candidate formats separately. Only a successful live
+probe establishes support for a particular request. All formats require
+progressive limited Rec. 709, even dimensions from 128×128 through 4096×2160
+and a positive bitrate. Supply tightly packed Y, U and V planes in order,
+with sample dimensions and byte strides. The helper interleaves U and V.
 
-One reusable picture, at most 17 queued packet credits of 4 MiB each, plus
-bounded parsing and sample buffers. The host reserves the exchange separately.
+| Codec and profile | Exchange | Encoder input |
+| --- | --- | --- |
+| H.264 High | 8-bit planar | NV12 |
+| HEVC Main | 8-bit planar | NV12 |
+| HEVC Main 10 | Explicit depth 10, low-aligned little-endian u16 | P010 LE, shifted left six bits |
+
+The encoder must accept the specified format with automatic conversions
+disabled. QSV and VAAPI upload it to the selected device. NVENC and AMF
+receive system-memory frames. No shared GPU handles cross the process boundary.
+
+The default `EFFECTCRAFT_HW_RATE=vbr` requests the host target, twice that
+target as the peak, and one second of peak-rate buffering. Use `cbr` for
+equal minimum, average and peak. QSV selects the mode from the rates. The
+other backends also receive an explicit mode. The `encode.opened` extension
+`requested_rate` records these arguments in kbit/s and kbits. There is no
+rate-property readback. The v1 adapter receives the host’s bitrate target
+and cannot independently select constant QP or interpret a software CRF.
+
+Startup writes eleven black frames and checks the first three, including
+a forced IDR on the third. Remaining probe packets are validated and discarded
+as output arrives. Require another IDR at movie frame zero, a single I-IDR or
+P slice per picture, matching frame timing and stable in-band parameter sets.
+For HEVC the helper extracts the profile, compatibility, constraints, tier,
+level and depth from the SPS and puts VPS/SPS/PPS in hvcC. It accepts one
+layer and one temporal level with no reordering. The host validates the full
+configuration before input. An open refusal permits host fallback. Failures
+after submission abort the export. The helper never selects software.
+
+One reusable picture and planar chroma buffer, at most 17 queued packet
+credits of 4 MiB each, plus bounded parsing and sample buffers. The host reserves the exchange separately.
 Driver and external program allocations remain outside this bound. Each request
 has a shared pipe wait budget, 15 seconds for open and 20 for frames or drain.
 Cancel is processed between requests. Force-killing the helper bypasses its
