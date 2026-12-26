@@ -5,7 +5,7 @@ use effectcraft_project::Comp;
 use effectcraft_project::render_queue::{RateControlMode, ResizeQuality, WebmVideoCodec};
 use effectcraft_raster::Image;
 use effectcraft_time::{FrameRate, Tick};
-use rayon::prelude::{IntoParallelIterator, IntoParallelRefMutIterator, ParallelIterator};
+use rayon::prelude::{IntoParallelRefMutIterator, ParallelIterator};
 
 use super::{Block, MAX_GROUP_BYTES, StagedWebm, Writer, frame_ms, same_picture, targets, video_track};
 use crate::credits::{self, Permit, Stage};
@@ -165,17 +165,23 @@ impl EncodedAudio {
             return None;
         }
         let mix = &*mix;
-        let tracks: Vec<_> = rungs.iter_mut().map(|r| independent(r).then_some(&mut r.writer.audio)).collect();
-        let packets = job.timed(Phase::Audio, || {
-            tracks
-                .into_par_iter()
-                .map(|track| {
+        let mut packets: Vec<_> = (0..rungs.len()).map(|_| None).collect();
+        // A grant accounts for workers but does not resize the Rayon pool.
+        // Pair each track with its queue slot before skipping shared tracks.
+        let mut tracks: Vec<_> = rungs
+            .iter_mut()
+            .zip(&mut packets)
+            .filter(|(r, _)| independent(r))
+            .map(|(r, slot)| (&mut r.writer.audio, slot))
+            .collect();
+        job.timed(Phase::Audio, || {
+            for batch in tracks.chunks_mut(width) {
+                batch.par_iter_mut().for_each(|(track, slot)| {
                     let mut sound = Vec::new();
                     let push = |ms, data, discard_ns| sound.push(Block { ms, track: 2, key: true, data, discard_ns });
-                    let result = track?.encode_shared(mix, until, last, push)?;
-                    Some(result.map(|()| sound))
-                })
-                .collect()
+                    **slot = track.encode_shared(mix, until, last, push).map(|result| result.map(|()| sound));
+                });
+            }
         });
         Some(Self { packets, _grant: grant, _mux: mux })
     }

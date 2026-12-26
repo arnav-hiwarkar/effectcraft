@@ -310,10 +310,13 @@ fn ladder_shares_one_opus_mix_across_rates_but_keeps_distinct_recipes() {
             for stage in stages {
                 assert!(stage.publish(None).unwrap().audio);
             }
-            // Compare with the same worker count so cluster boundaries agree.
-            let solo = dir.path().join(format!("variant-solo-{workers}.webm"));
-            export(&job((&source.0, source.1), &reads.pool, &settings, &variants[2], &solo), &mut |_| true).unwrap();
-            assert!(fs::read(&paths[2]).unwrap() == fs::read(solo).unwrap());
+            // Compare both the first and final worker batches at the same
+            // pool size so cluster boundaries agree.
+            for index in [2, variants.len() - 1] {
+                let solo = dir.path().join(format!("variant-solo-{workers}-{index}.webm"));
+                export(&job((&source.0, source.1), &reads.pool, &settings, &variants[index], &solo), &mut |_| true).unwrap();
+                assert!(fs::read(&paths[index]).unwrap() == fs::read(solo).unwrap());
+            }
             assert!(fs::read(paths.first().unwrap()).unwrap() != fs::read(paths.last().unwrap()).unwrap());
         });
     }
