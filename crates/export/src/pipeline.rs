@@ -13,6 +13,7 @@ use effectcraft_raster::yuv::{Codes420, Frame420, Yuv420};
 use effectcraft_raster::{Image, Pack};
 use effectcraft_render::cache::{Damage, DrawnRects};
 use effectcraft_render::color::PxRect;
+use effectcraft_render::reads::{ReadFiles, ReadLog};
 use effectcraft_render::{Backend, LayerCache, Pending420, RenderOpts, Renderer};
 use effectcraft_time::Tick;
 use web_time::Instant;
@@ -348,6 +349,8 @@ struct Last<T> {
     /// [`Cx::held_key`]
     key: Option<u64>,
     picture: Arc<T>,
+    /// What it was drawn from, for a job that keeps what it encodes.
+    files: Option<ReadFiles>,
 }
 
 impl<T> Held<T> {
@@ -424,6 +427,8 @@ pub(crate) struct Cx<'a> {
     pending: out::Pending,
     /// Busy time per stage, for the log's timing line (#3713).
     phases: Phases,
+    /// What earlier exports encoded, and this one ([`crate::kept`]).
+    pub(crate) kept: Option<crate::kept::Kept<'a>>,
 }
 
 /// The stages of a job whose busy time is measured.
@@ -588,6 +593,8 @@ impl<'a> Cx<'a> {
             written: Mutex::default(),
             pending: out::Pending::new(job.options.strict_sink_budget),
             phases: Phases::default(),
+            // (a log of every frame's time wants every frame rendered)
+            kept: if job.options.log == RenderLog::PlusPerFrameInfo { None } else { crate::kept::Kept::new(job) },
         };
         if let Some(c) = cx.fixed_choice(std::env::var(RENDERER_ENV).ok().as_deref()) {
             cx.decide(c);
@@ -628,6 +635,7 @@ impl<'a> Cx<'a> {
             frames_per_second: if wall > 0.0 { frames as f64 / wall } else { 0.0 },
             renderer: self.choice().map_or_else(|| "none was needed".to_string(), |c| self.describe(&c)),
             gpu_fallback_frames: self.gpu_fallback_frames.load(std::sync::atomic::Ordering::Relaxed),
+            reused_frames: self.kept.as_ref().map_or(0, |k| k.reused.load(std::sync::atomic::Ordering::Relaxed)),
             encoder: describe_encoder(self.job.output),
         }
     }
@@ -691,6 +699,19 @@ impl<'a> Cx<'a> {
         log::info!(target: "effectcraft_export", "{}: {}", self.job.options.label, self.describe(&c));
     }
 
+    /// Settle on the compositor that drew the frames taken from an earlier export, for the rest to
+    /// match them.
+    pub(crate) fn decide_as_kept(&self, renderer: crate::JobRenderer) {
+        self.decide(Choice { renderer, gpu_ms: None, cpu_ms: None, why: "as the frames taken from an earlier export" });
+    }
+
+    /// Whether every frame so far is what its key says: none was made without a picture it needs,
+    /// or on another compositor.
+    pub(crate) fn sound(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.vector_failure.get().is_none() && !self.partial.load(Relaxed) && self.gpu_fallback_frames.load(Relaxed) == 0
+    }
+
     /// [`describe_choice`] with the GPU adapter attached to a GPU project's job, so a log shows
     /// which device was measured. It describes the choice made at the start: a later fallback to
     /// the CPU is counted apart ([`Cx::timing`]).
@@ -742,7 +763,7 @@ impl<'a> Cx<'a> {
     }
 
     /// [`Cx::renderer`] on compositor `on`, with that compositor's layer cache.
-    fn renderer_on(&self, on: crate::JobRenderer) -> Renderer<'_> {
+    pub(crate) fn renderer_on(&self, on: crate::JobRenderer) -> Renderer<'_> {
         let s = self.job.settings;
         // The whole job renders on one compositor (the project's, or the faster one measured on
         // the first frames, #3335), not on whichever compositor Auto timed faster for each
@@ -783,9 +804,11 @@ impl<'a> Cx<'a> {
     }
 
     /// A frame at `t`, and whether the CPU rendered it because the GPU was lost meanwhile.
-    async fn render_at(&self, t: Tick, on: crate::JobRenderer) -> (Image, bool) {
+    async fn render_at(&self, t: Tick, on: crate::JobRenderer, reads: Option<&ReadLog>) -> (Image, bool) {
+        let mut r = self.renderer_on(on);
+        r.reads = reads;
         // With deferred GPU readbacks (a browser worker) the frame renders in passes.
-        effectcraft_render::passes::comp_frame_noting_gpu_loss(&self.renderer_on(on), self.job.comp, t).await
+        effectcraft_render::passes::comp_frame_noting_gpu_loss(&r, self.job.comp, t).await
     }
 
     /// Whether frames render in passes (an accelerator with deferred readbacks).
@@ -951,23 +974,33 @@ impl<'a> Cx<'a> {
         let draw: Vec<(u64, Damage)> =
             runs.iter().zip(&new).filter(|(_, d)| **d != Damage::Nothing).filter_map(|((_, run), d)| Some((*run.first()?, *d))).collect();
         let ks_new: Vec<u64> = draw.iter().map(|(k, _)| *k).collect();
-        let drawn: Vec<Option<Drawn<T>>> = if let Some(r) = &plain {
+        let drawn: Vec<Option<Drawn<T>>> = if let (Some(r), Some(on)) = (&plain, self.choice().map(|c| c.renderer)) {
             self.draw_nested(comp, &ks_new);
             // (parts and whole frames side by side: one after the other would leave cores idle)
             let part_of = |k: u64| draw.iter().find_map(|(first, d)| if let Damage::Rect(rect) = d { (*first == k).then_some(*rect) } else { None });
+            let logged = |k: u64, draw: &dyn Fn(&Renderer) -> Vec<u8>| {
+                let Some(log) = self.kept.as_ref().map(|k| k.log()) else { return draw(r) };
+                let px = {
+                    let mut own = self.renderer_on(on);
+                    own.reads = Some(&log);
+                    draw(&own)
+                };
+                self.note_reads(k, Some(log));
+                px
+            };
             let pixels = |k: u64, on| match part_of(k) {
                 Some(rect) => {
                     let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
                     let t = time(k)?;
-                    Some(match self.pack(comp, channels) {
+                    Some(logged(k, &|r| match self.pack(comp, channels) {
                         Some(to) => r.comp_region_packed(self.job.comp, t, rect, to),
                         None => self.pixels(&r.comp_region(self.job.comp, t, rect), comp, channels, rect.x1 - rect.x0, rect.y1 - rect.y0),
-                    })
+                    }))
                 }
                 None => Some(match (time(k), self.pack(comp, channels)) {
                     (Some(t), Some(to)) => {
                         let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
-                        r.comp_frame_cpu_packed(self.job.comp, t, to)
+                        logged(k, &|r| r.comp_frame_cpu_packed(self.job.comp, t, to))
                     }
                     _ => self.pixels(&self.frame_on(comp, k, on), comp, channels, w, h),
                 }),
@@ -985,7 +1018,8 @@ impl<'a> Cx<'a> {
             render(ks_new).await.into_iter().map(|picture| Some(Drawn::Whole(picture))).collect()
         };
         let mut drawn = drawn.into_iter();
-        let mut last = before.map(|b| b.picture);
+        let (mut last, files) = before.map(|b| (b.picture, b.files)).unzip();
+        let mut files = files.flatten();
         let mut out = Vec::with_capacity(ks.len());
         for ((_, run), new) in runs.iter().zip(&new) {
             if *new != Damage::Nothing {
@@ -995,10 +1029,28 @@ impl<'a> Cx<'a> {
                     _ => None,
                 };
             }
+            if let (Some(kept), Some(first)) = (&self.kept, run.first()) {
+                // A frame shown again or drawn in part is made of the one before, too.
+                files = match (new, kept.files(*first), files) {
+                    (Damage::Nothing, _, before) => before,
+                    (Damage::Rect(_), Some(mut part), Some(before)) => {
+                        part.extend(&before);
+                        Some(part)
+                    }
+                    (Damage::Whole, whole, _) => whole,
+                    _ => None,
+                };
+                for (k, files) in run.iter().zip(std::iter::repeat(&files)) {
+                    match files {
+                        Some(files) => kept.note(*k, files.clone()),
+                        None => kept.forget(*k),
+                    }
+                }
+            }
             out.extend(run.iter().filter_map(|_| last.clone()));
         }
         if let (Some(picture), Some(frame), Some((key, _))) = (last, ks.last(), runs.last()) {
-            *held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Last { frame: *frame, key: *key, picture });
+            *held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Last { frame: *frame, key: *key, picture, files });
         }
         out
     }
@@ -1275,18 +1327,20 @@ impl<'a> Cx<'a> {
     async fn frame_async_on(&self, comp: &Comp, i: u64, on: crate::JobRenderer) -> Image {
         let t0 = Instant::now();
         let gpu = on == crate::JobRenderer::Gpu && self.job.accel.is_some();
+        let log = self.kept.as_ref().map(|k| k.log());
         let (img, lost) = match self.job.settings.sample(comp, i) {
-            FrameSample::Progressive(t) => self.render_at(t, on).await,
+            FrameSample::Progressive(t) => self.render_at(t, on, log.as_ref()).await,
             FrameSample::Fields { first, second, upper_first } => {
-                let (a, lost) = self.render_at(first, on).await;
+                let (a, lost) = self.render_at(first, on, log.as_ref()).await;
                 if second == first {
                     (a, lost)
                 } else {
-                    let (b, lost_b) = self.render_at(second, on).await;
+                    let (b, lost_b) = self.render_at(second, on, log.as_ref()).await;
                     (interleave(a, &b, upper_first), lost || lost_b)
                 }
             }
         };
+        self.note_reads(i, log);
         if gpu {
             self.gpu_rendered.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1301,6 +1355,13 @@ impl<'a> Cx<'a> {
             ft.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((i, t0.elapsed().as_secs_f64()));
         }
         img
+    }
+
+    /// Output frame `i` was drawn from the files of `log`.
+    fn note_reads(&self, i: u64, log: Option<ReadLog>) {
+        if let (Some(kept), Some(log)) = (&self.kept, log) {
+            kept.note(i, log.into_files());
+        }
     }
 
     /// Whether the job's frames can come from the accelerator as an encoder's 4:2:0 planes at
@@ -1329,7 +1390,15 @@ impl<'a> Cx<'a> {
         // project's depth already includes Render Settings ▸ Color Depth.
         let to = Yuv420 { dither: self.project.settings.bit_depth != BitDepth::Bpc8, ..to };
         let r = self.renderer_on(on);
-        r.active_accel()?.comp_frame_yuv420(&r, self.job.comp, t, comp.background, to)
+        let accel = r.active_accel()?;
+        let Some(log) = self.kept.as_ref().map(|k| k.log()) else { return accel.comp_frame_yuv420(&r, self.job.comp, t, comp.background, to) };
+        let planes = {
+            let mut r = self.renderer_on(on);
+            r.reads = Some(&log);
+            accel.comp_frame_yuv420(&r, self.job.comp, t, comp.background, to)
+        };
+        self.note_reads(i, Some(log));
+        planes
     }
 
     /// Wait for the planes [`Cx::start_yuv420`] started at `t0`.

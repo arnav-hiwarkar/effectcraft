@@ -134,14 +134,14 @@ pub struct EncodedPacket {
     pub key: bool,
     /// Presentation less decoding time, in the track's timescale.
     pub offset: i32,
+    /// How many of the piece's frames, and of those after them, the encoder had taken when this
+    /// was written (`u32::MAX`: written last, after the stream's end).
+    pub after: u32,
 }
 
 /// A piece of an exported stream that decodes alone, as the encoder made it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EncodedUnit {
-    /// What the stream it is part of says of itself outside its samples (a movie's decoder
-    /// configuration): pieces go together only when it is the same.
-    pub stream: Vec<u8>,
     pub packets: Vec<EncodedPacket>,
 }
 
@@ -2166,6 +2166,14 @@ impl DiskCache {
         self.get_checked(Kind::Encoded, key, FORMAT_ENCODED_FILES, None, decode_unit).map(|(unit, _)| unit)
     }
 
+    /// Whether [`DiskCache::get_encoded`] has a piece, by the head of its entry: its source files
+    /// are looked at, its packets are not. (It may be gone or found damaged when it is read.)
+    pub fn holds_encoded(&self, key: u128) -> bool {
+        let drops = self.drops_now();
+        self.contains(Kind::Encoded, key)
+            && self.entry_files(Kind::Encoded, key).is_some_and(|files| !self.made_of_dropped(&files, &drops) && files.unchanged(None))
+    }
+
     /// Queue a piece of an exported stream for writing with the source files its pictures were
     /// made of, whose reads started at drop generation `since`. `false`: not stored (a file that
     /// was dropped since, a list that can't be checked later, a picture made without a file it
@@ -2465,21 +2473,20 @@ pub fn read_layer_entry(data: &[u8]) -> Option<(Buf, EntryFiles)> {
 
 /// Whether an entry can hold `unit`.
 fn unit_fits(unit: &EncodedUnit) -> bool {
-    let bytes = unit.packets.len().saturating_mul(16).saturating_add(unit.len()).saturating_add(unit.stream.len());
+    let bytes = unit.packets.len().saturating_mul(16).saturating_add(unit.len());
     !unit.is_empty() && bytes <= MAX_ENTRY_BYTES
 }
 
-/// The piece as an entry keeps it: the stream's description, then the packets, each after its
-/// length (`u32`), key flag and offset.
+/// The piece as an entry keeps it: the packets, each after its length (`u32`), key flag, offset
+/// and place.
 fn encode_unit(unit: &EncodedUnit) -> Vec<u8> {
-    let mut out = Vec::with_capacity(unit.len() + unit.stream.len() + unit.packets.len() * 9 + 8);
-    out.extend_from_slice(&(unit.stream.len() as u32).to_le_bytes());
-    out.extend_from_slice(&unit.stream);
+    let mut out = Vec::with_capacity(unit.len() + unit.packets.len() * 13 + 4);
     out.extend_from_slice(&(unit.packets.len() as u32).to_le_bytes());
     for p in &unit.packets {
         out.extend_from_slice(&(p.data.len() as u32).to_le_bytes());
         out.push(u8::from(p.key));
         out.extend_from_slice(&p.offset.to_le_bytes());
+        out.extend_from_slice(&p.after.to_le_bytes());
         out.extend_from_slice(&p.data);
     }
     out
@@ -2496,8 +2503,6 @@ fn decode_unit(p: &[u8]) -> Option<EncodedUnit> {
         Some(u32::from_le_bytes(take(p, 4)?.try_into().ok()?))
     }
     let mut p = p;
-    let len = number(&mut p)? as usize;
-    let stream = take(&mut p, len)?.to_vec();
     let count = number(&mut p)?;
     let mut packets = Vec::new();
     for _ in 0..count {
@@ -2508,9 +2513,10 @@ fn decode_unit(p: &[u8]) -> Option<EncodedUnit> {
             _ => return None,
         };
         let offset = number(&mut p)? as i32;
-        packets.push(EncodedPacket { data: take(&mut p, len)?.to_vec(), key, offset });
+        let after = number(&mut p)?;
+        packets.push(EncodedPacket { data: take(&mut p, len)?.to_vec(), key, offset, after });
     }
-    (p.is_empty() && !packets.is_empty()).then_some(EncodedUnit { stream, packets })
+    (p.is_empty() && !packets.is_empty()).then_some(EncodedUnit { packets })
 }
 
 /// The disk key of a segmentation: its chain key and scale.
@@ -3225,8 +3231,10 @@ mod tests {
         let files = |stamp| -> ReadFiles { [ReadFile::new(path.as_str(), stamp)].into_iter().collect() };
         let now = || files(FileStamp::native(&path).unwrap());
         let unit = EncodedUnit {
-            stream: vec![1, 2, 3],
-            packets: vec![EncodedPacket { data: vec![7; 300], key: true, offset: 2 }, EncodedPacket { data: vec![], key: false, offset: -1 }],
+            packets: vec![
+                EncodedPacket { data: vec![7; 300], key: true, offset: 2, after: 3 },
+                EncodedPacket { data: vec![], key: false, offset: -1, after: u32::MAX },
+            ],
         };
         let cache = dir.path().join("cache");
         let dc = DiskCache::open(&cache, 1 << 30).unwrap();
@@ -3243,6 +3251,7 @@ mod tests {
         let dc = DiskCache::open(&cache, 1 << 30).unwrap();
         assert_eq!(dc.get_encoded(1), Some(unit.clone()));
         std::fs::write(&path, b"aaa").unwrap();
+        assert!(!dc.holds_encoded(1) && dc.holds_encoded(2));
         assert_eq!(dc.get_encoded(1), None, "its file changed");
         assert_eq!(dc.get_encoded(2), Some(unit.clone()));
         // Reload Footage: made of the file as it was before.

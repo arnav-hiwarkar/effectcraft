@@ -10,6 +10,8 @@ mod h264_gpu_yuv;
 mod hevc_av1_roundtrip;
 mod hevc_encoder;
 #[cfg(not(target_arch = "wasm32"))]
+mod kept;
+#[cfg(not(target_arch = "wasm32"))]
 mod mov_audio_sample_positions;
 mod mov_field_order;
 mod movie_bytes;

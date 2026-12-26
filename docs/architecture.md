@@ -317,6 +317,10 @@ checksummed) and survive restarts. The design (#3184):
 Frame entries are 8-bit RGBA, or for 32 bpc viewer frames half floats with their bytes shuffled
 into planes before LZ4 (the entry header's format byte tells them apart; the render options in
 the key keep the two kinds apart). LRU eviction keeps the cache under the size limit.
+An export keeps what it encoded there too (`export::kept`), for the next one: files of a sequence
+and ProRes frames one by one, other movies in closed groups. A piece's key is made of the keys of
+its frames' pictures (`Renderer::frame_key`: a frame's own content at its own time, so an edit
+elsewhere in time keeps it) and the output settings; its files are checked as above.
 `cache.diskStats` reports usage and the timeline draws disk-only frames in blue.
 
 Edit ▸ Purge clears the index and sets the entry folders aside. Window ▸ Progress tracks

@@ -38,6 +38,8 @@ pub(crate) struct Gops<E, P> {
     /// Packets each encoder has made ahead of the muxer, by encoder.
     ready: Vec<VecDeque<(P, usize)>>,
     keyint: u64,
+    /// The stream's first group, in the output.
+    start: u64,
     total: u64,
     buffered: usize,
     /// Whether the encoders take whole GOPs in turn ([`Gops::batch`]).
@@ -45,19 +47,28 @@ pub(crate) struct Gops<E, P> {
 }
 
 impl<E: Send, P: Send> Gops<E, P> {
-    pub fn new(job: &Cx, keyint: u32, w: u32, h: u32, total: u64, make: impl Fn() -> Result<E>) -> Result<Self> {
+    /// For a stream of the output `frames`, which start with a key frame.
+    pub fn new(job: &Cx, keyint: u32, w: u32, h: u32, frames: Range<u64>, make: impl Fn() -> Result<E>) -> Result<Self> {
         let keyint = u64::from(keyint);
         // Each lane holds a frame while it encodes, so the CPU frames-in-flight cap (#1615)
         // bounds the lanes too.
         let threads = rayon::current_num_threads().min(job.cpu_cap().unwrap_or(usize::MAX));
-        let n = if job.deferred() || job.draws_movies() { 1 } else { workers(job.output, w, h, keyint, total, threads) };
+        let n = if job.deferred() || job.draws_movies() { 1 } else { workers(job.output, w, h, keyint, frames.end - frames.start, threads) };
         let encoders: Vec<E> = (0..n).map(|_| make()).collect::<Result<_>>()?;
-        Ok(Self { ready: encoders.iter().map(|_| VecDeque::new()).collect(), encoders, keyint: keyint.max(1), total, buffered: 0, closed: n > 1 })
+        Ok(Self {
+            ready: encoders.iter().map(|_| VecDeque::new()).collect(),
+            encoders,
+            keyint: keyint.max(1),
+            start: frames.start / keyint.max(1),
+            total: frames.end,
+            buffered: 0,
+            closed: n > 1,
+        })
     }
 
     /// Encoders that frames reach by a caller's own scheme (not [`Gops::batch`]).
     pub fn serial(encoders: Vec<E>) -> Self {
-        Self { ready: encoders.iter().map(|_| VecDeque::new()).collect(), encoders, keyint: 1, total: 0, buffered: 0, closed: false }
+        Self { ready: encoders.iter().map(|_| VecDeque::new()).collect(), encoders, keyint: 1, start: 0, total: 0, buffered: 0, closed: false }
     }
 
     pub fn parallel(&self) -> bool {
@@ -73,7 +84,7 @@ impl<E: Send, P: Send> Gops<E, P> {
     }
 
     /// Return the original mux batch, even when it cuts across GOPs. All calls
-    /// consume consecutive ranges starting at zero. An encoder is reused only
+    /// consume consecutive ranges from the stream's first frame. An encoder is reused only
     /// after a full GOP, so its next frame is naturally a keyframe.
     ///
     /// `progress` is told how many more frames are encoded, those kept for later calls
@@ -89,7 +100,7 @@ impl<E: Send, P: Send> Gops<E, P> {
         mut progress: impl FnMut(u64) -> Result<()>,
     ) -> Result<Vec<P>> {
         let count = if self.closed { self.encoders.len() as u64 } else { 1 };
-        let lane = |k: u64| (k / self.keyint % count) as usize;
+        let lane = |k: u64| ((k / self.keyint).saturating_sub(self.start) % count) as usize;
         // Auto measures CPU and GPU on the first contiguous batch. Keep its
         // sample frames and assign each to the encoder that will continue it.
         if !self.parallel() || job.choice().is_none() {
@@ -206,7 +217,7 @@ mod tests {
         let cx = Cx::new(&job);
         let comp = cx.comp().unwrap();
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
-        let mut gops = pool.install(|| Gops::new(&cx, 4, 16, 16, 13, || Ok(Vec::new()))).unwrap();
+        let mut gops = pool.install(|| Gops::new(&cx, 4, 16, 16, 0..13, || Ok(Vec::new()))).unwrap();
         let encode = |seen: &mut Vec<u64>, _: &Vec<u8>, k| {
             if k == 12 {
                 return Err(crate::ExportError::Encode("last GOP failed".into()));

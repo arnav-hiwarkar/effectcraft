@@ -143,6 +143,7 @@ impl FileExporter {
                     free_memory: Some(&free_memory),
                     recent_free_memory: Some(&recent_free_memory),
                     cache_budget: job.cache_budget,
+                    kept: job.kept,
                     // Web delivery also needs memory for the transfer, archive and download blob.
                     strict_sink_budget: cfg!(target_arch = "wasm32").then_some(256 << 20),
                     sink_budget,

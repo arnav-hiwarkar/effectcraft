@@ -26,7 +26,8 @@
 //! the encoder in order. They share the job's layer cache, as viewer frames share the viewer's:
 //! static and transform-only layers render once per job. Progress is reported after each batch (and, while closed GOPs
 //! encode in parallel, after each pass over them, counting the frames encoded) through a callback that can cancel
-//! the job by returning `false`. Codecs and the MP4/MOV muxer are FilmCraft's pure-Rust crates
+//! the job by returning `false`. With [`JobOptions::kept`], frames and closed groups of frames that an earlier job encoded
+//! from the same pictures with the same settings are taken from the disk cache instead. Codecs and the MP4/MOV muxer are FilmCraft's pure-Rust crates
 //! (plan ADR 0001); nothing outside this crate touches them.
 //!
 //! H.264 requires even dimensions: odd output sizes are cropped by one pixel (padded when the
@@ -40,6 +41,7 @@ mod encode;
 pub mod exr_out;
 mod gop;
 mod hevc_av1;
+mod kept;
 mod out;
 mod pipeline;
 mod reuse;
@@ -174,6 +176,10 @@ pub struct JobOptions<'a> {
     /// in the memory accountant's common budget, so together with the other caches they stay
     /// within it. `None`: [`CACHE_BUDGET`].
     pub cache_budget: Option<usize>,
+    /// Where the job keeps what it encodes, and finds what earlier jobs did: frames and groups of
+    /// frames whose pictures and output settings are the same are taken from there. Used by
+    /// strict jobs that write files; see [`RenderTiming::reused_frames`].
+    pub kept: Option<&'a effectcraft_render::disk_cache::DiskCache>,
     /// Most bytes a strict job with a [`Sink`] may hold before its module succeeds, counting
     /// files still being encoded (`None`: no limit). Going past it fails the job with no
     /// media delivery. Diagnostic logs, non-strict jobs and file-system jobs are exempt.
@@ -454,6 +460,9 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     // pair until every write has succeeded and the replacement can take over.
     let mut reuse = reuse::Reuse::<Vec<u8>>::new(cx, w, h, st.total, window.frames);
     let mut held: Option<(u64, Vec<u8>)> = None;
+    let stream = kept::Stream::new(cx, comp, kept::Grid::Each, false, 1, st.total, "");
+    let earlier: std::collections::HashMap<u64, kept::Piece> =
+        stream.iter().flat_map(|s| s.pieces()).filter(|p| matches!(p, kept::Piece::Kept { .. })).map(|p| (p.range().start, p)).collect();
     let pictures = pipeline::Held::new();
     let mut bytes = 0u64;
     let mut i = 0;
@@ -461,13 +470,40 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         // (finished pictures count towards the frames held at once, too; the compositor is chosen
         // by timing the first frames, which takes all of them)
         let end = (i + cx.choice().and_then(|_| cx.cpu_cap()).map_or(window.frames, |cap| window.frames.min(cap.max(1) as u64))).min(st.total);
-        let ks: Vec<u64> = (i..end).filter(|k| !(cx.settings.skip_existing && cx.frame_exists(&sequence_path(cx.path, f0 + *k as i64)))).collect();
+        let mut ks: Vec<u64> = (i..end).filter(|k| !(cx.settings.skip_existing && cx.frame_exists(&sequence_path(cx.path, f0 + *k as i64)))).collect();
+        if let Some(stream) = stream.as_ref().filter(|_| !earlier.is_empty()) {
+            // Files an earlier export kept are written as they are.
+            let taken: Vec<Option<Result<u64>>> = cx.timed(pipeline::Stage::Render, || {
+                ks.par_iter()
+                    .map(|k| {
+                        let unit = stream.read(earlier.get(k)?)?;
+                        let data = &unit.packets.first()?.data;
+                        let place = cx.place(&sequence_path(cx.path, f0 + *k as i64), data.len() as u64);
+                        Some(cx.write_frame(&place, data))
+                    })
+                    .collect()
+            });
+            let mut rest = Vec::new();
+            for (k, taken) in ks.iter().zip(taken) {
+                match taken {
+                    Some(written) => {
+                        bytes += written?;
+                        stream.reused(1);
+                    }
+                    None => rest.push(*k),
+                }
+            }
+            ks = rest;
+        }
         let all = ks.clone();
         // Frames that show one picture are one file's bytes, written once per frame. (A strict
         // job into memory writes as it encodes, each file on its own budget.)
         let streamed = cx.sink.is_some() && cx.options.strict_footage;
         let runs = if streamed { ks.iter().map(|k| (None, vec![*k])).collect() } else { cx.timed(pipeline::Stage::Render, || cx.runs(comp, &ks)) };
         let write_all = |run: &[u64], data: &[u8]| -> Result<u64> {
+            if let Some(stream) = &stream {
+                stream.put_file(run, data);
+            }
             run.iter().map(|k| cx.write_frame(&cx.place(&sequence_path(cx.path, f0 + *k as i64), data.len() as u64), data)).sum()
         };
         let going_on = held.take().filter(|(key, _)| runs.first().is_some_and(|(k, _)| *k == Some(*key)));

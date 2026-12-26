@@ -30,6 +30,11 @@ impl Window<'_> {
         (start + self.frames.min(remaining)).min(total)
     }
 
+    /// The next boundary after frame `start` ([`Window::ends_group`]); `None` at the end.
+    pub fn next_end(&self, start: u64, total: u64) -> Option<u64> {
+        (start < total).then(|| ((start / self.group + 1) * self.group).min(total))
+    }
+
     pub fn ends_group(&self, end: u64, total: u64) -> bool {
         end == total || end.is_multiple_of(self.group)
     }

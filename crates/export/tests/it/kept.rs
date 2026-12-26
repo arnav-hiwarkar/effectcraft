@@ -1,0 +1,284 @@
+//! An export takes what an earlier one encoded from the disk cache ([`JobOptions::kept`]): the
+//! same file again, and after an edit the one that a whole new export would write.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use effectcraft_color::Label;
+use effectcraft_export::render_queue::{Channels, OutputFormat, OutputModule, RateControlMode, RenderSettings, TimeSpan, WebmVideoCodec, sequence_path};
+use effectcraft_export::{ExportError, Job, JobOptions, export};
+use effectcraft_keyframe::{Keyframe, Value};
+use effectcraft_media::MediaPool;
+use effectcraft_project::{Comp, ItemId, ItemKind, LayerSource, Project, Solid, build};
+use effectcraft_render::disk_cache::DiskCache;
+use effectcraft_time::{FrameRate, Tick};
+
+use crate::support::{H, W, write_tone};
+
+const FRAMES: u64 = 26;
+const KEYINT: u32 = 6;
+
+fn at(k: i64) -> Tick {
+    FrameRate::new(10, 1).tick_of(k)
+}
+
+/// A bar that moves all the time over a picture file, and a square that shows in frames 8 and 9:
+/// in the second group.
+fn project(dir: &Path) -> (Project, ItemId) {
+    let mut p = Project::default();
+    let mut comp = Comp::new(W, H, FrameRate::new(10, 1), at(FRAMES as i64));
+    let mut solid = |comp: &Comp, color, w, h| {
+        let item = p.add_item("Solid", Label::Red, None, ItemKind::Solid(Solid { color, width: w, height: h, pixel_aspect: 1.0 }));
+        build::layer(&mut p, comp, "Solid", LayerSource::Solid { item }, (w, h), None)
+    };
+    let mut bar = solid(&comp, [0.9, 0.7, 0.1], 10, H);
+    bar.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(at(0), Value::Vec3([5.0, 24.0, 0.0])), Keyframe::new(at(FRAMES as i64), Value::Vec3([60.0, 24.0, 0.0]))];
+    let mut square = solid(&comp, [0.1, 0.2, 0.9], 16, 16);
+    (square.in_point, square.out_point) = (at(8), at(10));
+    comp.layers.extend([square, bar]);
+    write_tone(&dir.join("tone.wav"), FRAMES as f64 / 10.0);
+    picture(dir, 40);
+    for name in ["tone.wav", "back.png"] {
+        let f = effectcraft_media::probe(&dir.join(name)).unwrap();
+        let size = (f.width, f.height);
+        let item = p.add_item(name, Label::SeaFoam, None, ItemKind::Footage(f));
+        let l = build::layer(&mut p, &comp, name, LayerSource::Footage { item }, size, None);
+        comp.layers.push(l);
+    }
+    let id = p.add_item("Comp 1", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    (p, id)
+}
+
+fn picture(dir: &Path, level: u8) {
+    image::RgbaImage::from_fn(W, H, |x, y| image::Rgba([level, (x * 3) as u8, (y * 5) as u8, 255])).save(dir.join("back.png")).unwrap();
+}
+
+/// The square in another colour.
+fn edited(p: &Project, comp: ItemId) -> Project {
+    let mut p = p.clone();
+    let LayerSource::Solid { item } = p.comp(comp).unwrap().layers[0].source else { panic!() };
+    let ItemKind::Solid(s) = &mut p.items.get_mut(&item).unwrap().kind else { panic!() };
+    s.color = [0.9, 0.1, 0.2];
+    p
+}
+
+/// The files written and the frames that came from an earlier export.
+fn run(dir: &Path, (p, comp): (&Project, ItemId), om: &OutputModule, kept: Option<&Arc<DiskCache>>) -> (Vec<Vec<u8>>, u64) {
+    let sequence = om.format.is_sequence();
+    let path = dir.join(if sequence { "out_[#####].png" } else { "out.bin" });
+    let path = path.to_str().unwrap();
+    let job = Job {
+        project: p,
+        // (nothing decoded before stays)
+        footage: &MediaPool::new(),
+        expr: None,
+        accel: None,
+        comp,
+        settings: &RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
+        output: om,
+        path,
+        sink: None,
+        nested_switches: true,
+        options: JobOptions { strict_footage: true, kept: kept.map(|c| &**c), ..Default::default() },
+    };
+    let mut done = 0;
+    let report = export(&job, &mut |p| {
+        assert!(p.done >= done);
+        done = p.done;
+        true
+    })
+    .unwrap();
+    assert_eq!((done, report.frames), (FRAMES, FRAMES));
+    if let Some(cache) = kept {
+        cache.flush();
+    }
+    let paths = if sequence { (0..FRAMES).map(|k| sequence_path(path, k as i64)).collect() } else { vec![path.to_string()] };
+    let files: Vec<Vec<u8>> = paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    assert_eq!(report.bytes, files.iter().map(|f| f.len() as u64).sum::<u64>());
+    (files, report.timing.reused_frames)
+}
+
+fn modules() -> Vec<(&'static str, OutputModule)> {
+    let module = |format, edit: &dyn Fn(&mut OutputModule)| {
+        let mut om = OutputModule::for_format(format);
+        om.keyframe_interval = KEYINT;
+        om.codec.rate_control = RateControlMode::Quality;
+        edit(&mut om);
+        om
+    };
+    let webm = |codec| move |om: &mut OutputModule| om.webm_codec = codec;
+    vec![
+        ("png", module(OutputFormat::PngSequence, &|_| {})),
+        ("prores", module(OutputFormat::ProRes, &|_| {})),
+        ("hevc", module(OutputFormat::Hevc, &|_| {})),
+        ("av1", module(OutputFormat::Av1, &|_| {})),
+        ("vp9", module(OutputFormat::WebM, &webm(WebmVideoCodec::Vp9))),
+        ("vp9 alpha", module(OutputFormat::WebM, &|om| om.channels = Channels::Rgba)),
+        ("webm av1", module(OutputFormat::WebM, &webm(WebmVideoCodec::Av1))),
+        ("h264", module(OutputFormat::H264, &|_| {})),
+        ("h264 without B-frames", module(OutputFormat::H264, &|om| om.h264_preset = effectcraft_export::render_queue::H264Preset::Speed)),
+        ("hevc bitrate", module(OutputFormat::Hevc, &|om| om.codec.rate_control = RateControlMode::Bitrate)),
+        ("av1 bitrate", module(OutputFormat::Av1, &|om| om.codec.rate_control = RateControlMode::Bitrate)),
+        ("vp9 bitrate", module(OutputFormat::WebM, &|om| om.webm_bitrate = true)),
+    ]
+}
+
+/// A rate control carries over from group to group, so a group made on its own differs from the
+/// same one in a whole stream.
+fn rated(om: &OutputModule) -> bool {
+    match om.format {
+        OutputFormat::H264 => true,
+        OutputFormat::WebM if om.webm_codec == WebmVideoCodec::Vp9 => om.webm_bitrate,
+        OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::WebM => om.codec.rate_control == RateControlMode::Bitrate,
+        _ => false,
+    }
+}
+
+/// `b` shows what `a` does, frame by frame, as our decoders and FFmpeg see them.
+fn same_pictures(what: &str, dir: &Path, a: &[u8], b: &[u8]) {
+    let (pa, pb) = (dir.join("a.mp4"), dir.join("b.mp4"));
+    std::fs::write(&pa, a).unwrap();
+    std::fs::write(&pb, b).unwrap();
+    let (fa, fb) = (effectcraft_media::probe(&pa).unwrap(), effectcraft_media::probe(&pb).unwrap());
+    assert_eq!((fa.duration, fa.frame_rate), (fb.duration, fb.frame_rate), "{what}");
+    let pool = MediaPool::new();
+    for k in 0..FRAMES as i64 {
+        let (a, b) = (pool.frame_at(&fa, at(k)).unwrap(), pool.frame_at(&fb, at(k)).unwrap());
+        let off = a.data.iter().zip(&b.data).map(|(a, b)| (0..3).map(|c| (a[c] - b[c]).abs()).sum::<f32>()).sum::<f32>() / a.data.len() as f32;
+        assert!(off < 0.05, "{what}: frame {k} is off by {off}");
+    }
+    let out = std::process::Command::new("ffmpeg").args(["-v", "error", "-xerror", "-i"]).arg(&pb).args(["-f", "null", "-"]).output();
+    match out {
+        Ok(out) => assert!(out.status.success() && out.stderr.is_empty(), "{what}: {}", String::from_utf8_lossy(&out.stderr)),
+        Err(_) => crate::ffmpeg_skip("ffmpeg not found: skipping the oracle"),
+    }
+}
+
+#[test]
+fn a_second_export_writes_the_same_file_from_the_first_and_an_edit_costs_its_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (p, comp) = project(dir);
+    let changed = edited(&p, comp);
+    for (name, om) in modules() {
+        let cache = DiskCache::open(dir.join(format!("cache {name}")), 1 << 30).unwrap();
+        let plain = run(dir, (&p, comp), &om, None);
+        assert_eq!(plain.1, 0);
+        assert!(run(dir, (&p, comp), &om, Some(&cache)) == (plain.0.clone(), 0), "{name}: the first export");
+        // In a new session.
+        drop(cache);
+        let cache = DiskCache::open(dir.join(format!("cache {name}")), 1 << 30).unwrap();
+        assert!(run(dir, (&p, comp), &om, Some(&cache)) == (plain.0.clone(), FRAMES), "{name}: the second export");
+
+        let whole = run(dir, (&changed, comp), &om, None).0;
+        let (part, reused) = run(dir, (&changed, comp), &om, Some(&cache));
+        let made = if om.format.is_sequence() || om.format == OutputFormat::ProRes { 2 } else { u64::from(KEYINT) };
+        assert_eq!(reused, FRAMES - made, "{name}");
+        assert_ne!(plain.0, whole, "{name}: the edit shows");
+        if rated(&om) {
+            same_pictures(name, dir, &whole[0], &part[0]);
+        } else {
+            assert!(whole == part, "{name}: after an edit");
+        }
+        // Both versions are there now.
+        assert!(run(dir, (&changed, comp), &om, Some(&cache)) == (part, FRAMES), "{name}: again");
+        assert!(run(dir, (&p, comp), &om, Some(&cache)) == (plain.0, FRAMES), "{name}: the edit undone");
+    }
+}
+
+/// H.264 starts groups where the picture changes, too: they are found where they start.
+#[test]
+fn h264_groups_that_start_at_a_cut_are_found_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (mut p, comp) = project(dir);
+    let mut c = p.comp(comp).unwrap().clone();
+    let item = p.add_item("Cut", Label::Red, None, ItemKind::Solid(Solid { color: [1.0; 3], width: W, height: H, pixel_aspect: 1.0 }));
+    let mut cut = build::layer(&mut p, &c, "Cut", LayerSource::Solid { item }, (W, H), None);
+    cut.in_point = at(17);
+    c.layers.insert(1, cut);
+    *p.comp_mut(comp).unwrap() = c;
+    let om = OutputModule { keyframe_interval: 100, ..OutputModule::for_format(OutputFormat::H264) };
+    let cache = DiskCache::open(dir.join("cache"), 1 << 30).unwrap();
+    let first = run(dir, (&p, comp), &om, Some(&cache));
+    assert!(run(dir, (&p, comp), &om, Some(&cache)) == (first.0, FRAMES));
+    let changed = edited(&p, comp);
+    let (part, reused) = run(dir, (&changed, comp), &om, Some(&cache));
+    assert!(reused >= FRAMES - 17 && reused < FRAMES, "{reused}");
+    same_pictures("cut", dir, &run(dir, (&changed, comp), &om, None).0[0], &part[0]);
+}
+
+#[test]
+fn what_no_longer_holds_is_made_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (p, comp) = project(dir);
+    for (name, om) in modules().into_iter().filter(|(name, _)| ["png", "prores", "vp9", "h264"].contains(name)) {
+        let folder = dir.join(format!("cache {name}"));
+        let cache = DiskCache::open(&folder, 1 << 30).unwrap();
+        let first = run(dir, (&p, comp), &om, Some(&cache)).0;
+
+        // Damaged past the head that a look before the export reads.
+        let folders = std::fs::read_dir(folder.join("encoded")).unwrap();
+        for path in folders.flat_map(|sub| std::fs::read_dir(sub.unwrap().path()).unwrap()).map(|file| file.unwrap().path()) {
+            let mut data = std::fs::read(&path).unwrap();
+            let end = data.len() - 12;
+            data[end] ^= 1;
+            std::fs::write(&path, data).unwrap();
+        }
+        let (again, reused) = run(dir, (&p, comp), &om, Some(&cache));
+        assert_eq!(reused, 0, "{name}: damaged");
+        if rated(&om) {
+            same_pictures(name, dir, &first[0], &again[0]);
+        } else {
+            assert!(first == again, "{name}: damaged");
+        }
+
+        // Another quality.
+        let other = OutputModule { quality: 40, bitrate_kbps: 300, prores_profile: effectcraft_export::render_queue::ProResProfile::Lt, ..om.clone() };
+        assert_eq!(run(dir, (&p, comp), &other, Some(&cache)).1, 0, "{name}: other settings");
+
+        // The picture file changes behind the project's back.
+        assert_eq!(run(dir, (&p, comp), &om, Some(&cache)).1, FRAMES, "{name}");
+        picture(dir, 200);
+        let (new, reused) = run(dir, (&p, comp), &om, Some(&cache));
+        assert_eq!(reused, 0, "{name}: a changed file");
+        assert!(new == run(dir, (&p, comp), &om, None).0, "{name}: a changed file");
+        picture(dir, 40);
+    }
+}
+
+#[test]
+fn a_cancelled_export_leaves_whole_pieces_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (p, comp) = project(dir);
+    for (name, om) in modules().into_iter().filter(|(name, _)| ["prores", "hevc", "h264"].contains(name)) {
+        let cache = DiskCache::open(dir.join(format!("cache {name}")), 1 << 30).unwrap();
+        let path = dir.join("cancelled.bin");
+        let job = Job {
+            project: &p,
+            footage: &MediaPool::new(),
+            expr: None,
+            accel: None,
+            comp,
+            settings: &RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
+            output: &om,
+            path: path.to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { strict_footage: true, kept: Some(&cache), ..Default::default() },
+        };
+        assert!(matches!(export(&job, &mut |p| p.done < FRAMES / 2), Err(ExportError::Cancelled)), "{name}");
+        cache.flush();
+        let whole = run(dir, (&p, comp), &om, None).0;
+        let (after, reused) = run(dir, (&p, comp), &om, Some(&cache));
+        assert!(reused < FRAMES, "{name}: {reused}");
+        if rated(&om) {
+            same_pictures(name, dir, &whole[0], &after[0]);
+        } else {
+            assert!(whole == after, "{name}");
+        }
+    }
+}

@@ -7,10 +7,12 @@
 use std::io::Write;
 
 use effectcraft_project::Comp;
-use effectcraft_project::render_queue::Channels;
+use effectcraft_project::render_queue::{Channels, RateControlMode};
+use effectcraft_render::disk_cache::EncodedPacket;
 use effectcraft_time::Tick;
 
-use crate::encode::{VideoEncoder, encode_gop_frame};
+use crate::encode::{Packet, VideoEncoder, encode_gop_frame};
+use crate::kept::{Grid, Runs, Stream};
 use crate::pipeline::{Beside, Stage};
 use crate::webm::{CLUSTER, OpusTrack, el, el_uint, finish_segment, frame_ms, video_track, vint, webm_head};
 use crate::{Cx, Report, Result, State, io, wants_audio};
@@ -40,10 +42,19 @@ fn cluster(blocks: &mut [Block]) -> Vec<u8> {
     out
 }
 
+/// Keep the next frame for a later export.
+fn keep(stream: &Option<Stream<'_, '_>>, p: &Packet) {
+    if let Some(stream) = stream {
+        stream.add(&[EncodedPacket { data: p.data.clone(), key: p.key, offset: 0, after: 0 }], 0);
+    }
+}
+
 pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) -> Result<Report> {
     let rate = job.settings.rate(comp);
     let codes = crate::encode::output_codes(&job.project.settings, job.output.channels);
-    let mut gops = crate::gop::Gops::new(job, job.output.keyint(rate.as_f64()), w, h, st.total, || crate::hevc_av1::Av1::new(w, h, rate, job.output, codes))?;
+    let keyint = job.output.keyint(rate.as_f64());
+    let new_gops = |frames| crate::gop::Gops::new(job, keyint, w, h, frames, || crate::hevc_av1::Av1::new(w, h, rate, job.output, codes));
+    let mut gops = new_gops(0..st.total)?;
     let with_audio = wants_audio(job);
     let (span_start, span_end) = job.settings.span(comp);
     let mut audio = OpusTrack::new(job, with_audio, span_start)?;
@@ -83,28 +94,45 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     let held = crate::pipeline::Held::new();
     let batch_frames = |ks| job.movie_frames(comp, ks, &held, (channels, w, h), input);
     let beside = Beside::shared();
-    // Parallel GOPs render their own frames; a single stream renders one batch ahead.
-    let parallel = gops.parallel();
+    let placed = job.output.codec.rate_control == RateControlMode::Bitrate;
+    let stream = Stream::new(job, comp, Grid::Every(keyint.into()), placed, 1, total, &format!("{codes:?}{:?}", gops.first().av1c()));
+    let mut runs = Runs::new(stream.as_ref(), total, 1);
     let mut i = 0;
-    let mut end = window.movie_end(0, total);
-    let mut pixels = if parallel { Vec::new() } else { batch_frames((i..end).collect()).await };
+    let mut pixels = Vec::new();
     while i < total {
-        let next_end = window.movie_end(end, total);
-        if parallel {
+        let part = runs.next(i);
+        let end = window.movie_end(i, part.end);
+        if part.fresh && (part.start, part.end) != (0, total) {
+            gops = new_gops(part.start..part.end)?;
+        }
+        // Parallel GOPs render their own frames; a single stream renders one batch ahead.
+        let parallel = gops.parallel() || part.unit.is_some();
+        if let Some(unit) = part.unit {
+            for (k, p) in (i..end).zip(unit.packets.iter().skip((i - part.start) as usize)) {
+                blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, data: p.data.clone() });
+            }
+            st.advance(end - i)?;
+        } else if parallel {
             let packets = gops.batch(job, comp, i..end, render, |enc, px, k| encode_gop_frame(enc, px, k), |n| st.advance(n)).await?;
             for (k, ps) in (i..end).zip(packets) {
                 for p in ps {
+                    keep(&stream, &p);
                     blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, data: p.data });
                 }
             }
         } else {
             // Keep the inter-frame encoder in order while rendering one batch ahead.
+            let next_end = window.movie_end(end, part.end);
+            if pixels.is_empty() {
+                pixels = batch_frames((i..end).collect()).await;
+            }
             let venc = gops.first();
             let ready = std::mem::take(&mut pixels);
             let encode = || -> Result<()> {
                 for (j, px) in ready.into_iter().enumerate() {
                     let k = i + j as u64;
                     for p in job.timed(Stage::Encode, || venc.encode(&px, k))? {
+                        keep(&stream, &p);
                         blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, data: p.data });
                     }
                 }
@@ -113,6 +141,11 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
             let (encoded, next) = job.beside(beside, batch_frames((end..next_end).collect()), encode).await?;
             encoded?;
             pixels = next;
+        }
+        if end == part.end
+            && let Some(stream) = &stream
+        {
+            stream.finish();
         }
         if window.ends_group(end, total) {
             let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
@@ -123,7 +156,6 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
             st.advance(end - i)?;
         }
         i = end;
-        end = next_end;
     }
     if total == 0 {
         job.timed_if(with_audio, Stage::Audio, || audio_until(span_end, &mut blocks, true))?;

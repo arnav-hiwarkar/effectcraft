@@ -1609,6 +1609,26 @@ fn render_without_progress_writes_no_progress_lines() {
     assert!(!stderr.lines().any(|l| l.starts_with("progress")), "{stderr}");
 }
 
+/// A second `render --disk-cache DIR` in another process takes what the first encoded.
+#[test]
+fn render_disk_cache_reuses_an_earlier_export() {
+    let root = tmp("render-disk-cache");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let project = root.join("x.ecproj");
+    let p = project.to_str().unwrap();
+    ok_json(&["run", "comp.new", r#"{"name":"T","width":64,"height":36,"duration":1}"#, "layer.newSolid", "{}", "--empty", "--save-as", p]);
+    let (out, cache) = (root.join("t.mp4"), root.join("cache"));
+    let render = || {
+        let reply = ok_json(&["render", "--project", p, "--comp", "T", "--disk-cache", cache.to_str().unwrap(), "--out", out.to_str().unwrap()]);
+        let timing = &reply["rendered"][0]["timing"];
+        (std::fs::read(&out).unwrap(), timing["frames"].as_u64().unwrap(), timing["reused_frames"].as_u64().unwrap_or(0))
+    };
+    let (first, frames, reused) = render();
+    assert_eq!(reused, 0);
+    assert!(render() == (first, frames, frames));
+}
+
 /// `render --exr-compression C --exr-depth half` writes OpenEXR frames with that compression and
 /// half-float channels (#2911); an unknown value is an error naming the parameter.
 #[test]

@@ -69,6 +69,8 @@ pub struct ExportJob<'a> {
     /// What each of a one-off export's own two layer caches may hold
     /// ([`Session::export_cache_budget`], #3941); `None`: the exporter's default.
     pub cache_budget: Option<usize>,
+    /// Where an export keeps what it encoded, for the next one: the session's disk cache.
+    pub kept: Option<&'a effectcraft_render::disk_cache::DiskCache>,
 }
 
 /// What the jobs of one Render Queue run keep between them (#3335): a layer cache per
@@ -578,6 +580,8 @@ struct Work {
     gpu_frames: Option<usize>,
     /// What each of the run's two layer caches may hold ([`Session::export_cache_budget`]).
     cache_budget: usize,
+    /// The session's disk cache ([`ExportJob::kept`]).
+    disk_cache: Option<std::sync::Arc<effectcraft_render::disk_cache::DiskCache>>,
 }
 
 /// Where a relative render output goes when there is no default folder and the project is unsaved:
@@ -621,6 +625,7 @@ pub(crate) async fn run_items(
         nested_switches: s.prefs.general.switches_affect_nested_comps,
         gpu_frames: s.prefs.memory.gpu_frames(),
         cache_budget: s.export_cache_budget(),
+        disk_cache: s.disk_cache.clone(),
     };
     run_work(work, shared, notify).await;
 }
@@ -749,6 +754,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 object_matte_warning: Some(&object_matte_warning),
                 gpu_frames: w.gpu_frames,
                 cache_budget: Some(w.cache_budget),
+                kept: w.disk_cache.as_deref(),
             };
             let rr = w
                 .exporter
@@ -1314,6 +1320,7 @@ impl Session {
             nested_switches: self.prefs.general.switches_affect_nested_comps,
             gpu_frames: self.prefs.memory.gpu_frames(),
             cache_budget: self.export_cache_budget(),
+            disk_cache: self.disk_cache.clone(),
         };
         let shared = Arc::new(JobShared::default());
         if wait {

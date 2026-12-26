@@ -1659,6 +1659,9 @@ pub struct RenderTiming {
     /// unavailable after the job started (0: none).
     #[serde(skip_serializing_if = "is_zero")]
     pub gpu_fallback_frames: u64,
+    /// Frames taken as an earlier export encoded them, from the disk cache (0: none).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub reused_frames: u64,
     /// The encoder: name, software or hardware, codec settings.
     pub encoder: String,
 }
@@ -1701,8 +1704,12 @@ impl RenderTiming {
             (n, 0) => format!(". Later GPU fallback: {n} frames rendered on the CPU after the GPU became unavailable"),
             (n, m) => format!(". Later GPU fallback: {n} of {m} frames rendered on the CPU after the GPU became unavailable"),
         };
+        let reused = match self.reused_frames {
+            0 => String::new(),
+            n => format!(". Taken from an earlier export: {n} frames"),
+        };
         format!(
-            "{head}. Busy time per stage (the stages overlap, so this is not a sum): {stages}. Initial compositor: {}{fallback}. Encoder: {}",
+            "{head}. Busy time per stage (the stages overlap, so this is not a sum): {stages}. Initial compositor: {}{fallback}{reused}. Encoder: {}",
             self.renderer, self.encoder
         )
     }

@@ -124,7 +124,7 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
          [--jpeg-quality N] [--bitrate KBPS] [--prores PROFILE] [--audio auto|on|off]
          [--profile main|main10] [--level auto|4.1] [--rate-control bitrate|quality] [--video-quality N]
          [--keyint FRAMES] [--webm-codec vp9|av1] [--audio-bitrate KBPS] [--opus-app audio|voice]
-         [--exr-compression C] [--exr-depth half|float] [--allow-missing] | --queue
+         [--exr-compression C] [--exr-depth half|float] [--allow-missing] [--disk-cache DIR] | --queue
                                            (formats h264|hevc|av1|prores|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff;
                                            --profile..--video-quality: HEVC / AV1, --keyint: H.264 / HEVC / AV1 / WebM;
                                            --audio-bitrate/--opus-app: WebM Opus only (MP4 AAC targets 160 kbps per channel);
@@ -134,6 +134,8 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            a relative --out is relative to the working directory
                                            --allow-missing: render an item whose footage is missing or unreadable
                                            anyway (it fails with exit 1 otherwise)
+                                           --disk-cache: keep rendered layers and encoded frames in DIR, so
+                                           the next render with it takes what did not change from there
                                            --progress: progress lines on stderr when it is not a terminal
                                            (progress <frames done> <total> <seconds elapsed> <seconds left|->)
                                            Counts frames per output across the queue and seconds since job start.
@@ -225,6 +227,7 @@ const VALUED: &[&str] = &[
     "--opus-app",
     "--exr-compression",
     "--exr-depth",
+    "--disk-cache",
     // mcp
     "--automation-read-root",
     "--automation-write-root",
@@ -1054,6 +1057,14 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
         return usage_err("render runs headless; use `exec renderQueue.add` / `renderQueue.render` with --bridge");
     }
     let mut s = session(args)?;
+    if let Some(folder) = args.opt("--disk-cache") {
+        s.prefs.disk.disk_cache_folder = from_cwd(folder)?;
+        s.prefs.disk.disk_cache_enabled = true;
+        s.configure_disk_cache();
+        if s.disk_cache.is_none() {
+            return Err(Failure::Error(format!("render: cannot open the disk cache {folder}")));
+        }
+    }
     if let Some(gpu) = &s.accel {
         note!("GPU adapter: {}", gpu.name());
     }
@@ -1155,6 +1166,10 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
     let started = std::time::Instant::now();
     s.execute("renderQueue.render", json!({"wait": false, "allowMissing": args.flag("--allow-missing")})).map_err(err)?;
     let total = wait_for_render(&mut s, &attempted, progress, started);
+    if let Some(cache) = &s.disk_cache {
+        // (what is still queued would be lost with the process)
+        cache.flush();
+    }
     let mut results = vec![];
     let mut failed = vec![];
     for it in s.project.render_queue.iter().filter(|i| attempted.contains(&i.id)) {
