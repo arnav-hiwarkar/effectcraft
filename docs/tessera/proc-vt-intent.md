@@ -27,3 +27,33 @@ Include startup, drain, publication and process-tree peak memory. Inject
 wrong depth, ambiguous calibration, changed rate properties, missing final
 totals, late byte drift and cancellation. Reject any fallback after input,
 partial publication or damage to an existing destination.
+
+## Operator selection
+
+Use one inline table as a single argument to native CLI render. This
+hypothetical example is **not a measured calibration**. Replace the path
+and the numbers with the trusted helper and independently chosen points.
+
+```text
+--video-helper 'vt-rate-v1={"program":"/absolute/path/to/helper","points":[{"codec":"hevc","profile":"main","bit_depth":8,"width":3840,"height":2160,"rate":[30000,1001],"keyint":60,"fallback_kbps":15000,"bitrate_kbps":0,"vt_quality_permille":825,"max_kbps":20000,"frames":120,"match_video_bytes":6000000},{"codec":"h264","profile":"high","bit_depth":8,"width":1920,"height":1080,"rate":[24,1],"keyint":48,"fallback_kbps":12000,"bitrate_kbps":12000,"frames":240,"match_video_bytes":15000000}]}'
+```
+
+Use the original export bitrate for `fallback_kbps`. Exactly one row must
+match codec, dimensions, rational fps, effective key interval and fallback
+bitrate. Profile and depth must agree with H.264 High or HEVC Main at 8 bits.
+Use zero `bitrate_kbps` and an explicit `vt_quality_permille` from 1 to 1000
+for quality, or the original positive bitrate without quality for average.
+The helper receives the selected row without the fallback key. An omitted
+`max_kbps` requests no helper-imposed burst limit. Supply `frames` and
+`match_video_bytes` together for a ±5% size guard, or omit both for an
+unguarded trial. Even unguarded trials must confirm the exact properties
+and both final totals. The prepared receipt in the export description
+records the requested guard. The client logs validated sample totals on
+flush. Size matching does not establish visual parity.
+
+The table is limited to 128 points and 64 KiB. A malformed table or a
+mixed list of exact and legacy adapters is a configuration error. Missing,
+ambiguous, unsupported or conflicting points decline hardware before input.
+Legacy `vt=/path`, `--vt-quality-permille` and ordered provider lists keep
+their existing behavior when used separately. No builds, checks, tests,
+benchmarks or CI were run for this lane.
