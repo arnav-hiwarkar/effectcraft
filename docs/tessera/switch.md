@@ -59,7 +59,54 @@ packet and source validation. Another writer may have published the same key. Lo
 can still be cancelled before delivery. Only the separate HEVC packet replay path counts
 samples handed to the muxer.
 
-### Reading repeat receipts
+## Sequence repeats
+
+`EFFECTCRAFT_TESSERA_SEQUENCE_REPEATS=1` lets a first export reuse a picture that
+returns after a cut or at irregular intervals. The lookup covers PNG, Targa,
+TIFF, JPEG and EXR. It runs after renderer selection on eligible CPU jobs.
+It leaves in-memory holds, active PNG cycles and per-frame logging alone.
+
+At each batch, earlier exports keep priority. For a remaining picture, the
+writer's full frame and output key must match a previous capture in this job.
+The reader checks the sealed file, packet layout and original source stamps.
+If the write is still pending or any check fails, the picture renders normally.
+A reload stops new same-job lookups. The export validates the sources of
+files already used again before publishing replacements.
+
+The encoder label counts files reused within this sequence after successful
+writes. The earlier-export count stays separate. Compare both a recurring
+scene and continuous motion. Each new address can cost an extra key walk and
+source checks, and replay still pays for disk reads and destination writes.
+
+On a fully warm CPU sequence the same switch also recognizes two to eight
+distinct files when the number of runs is at least ten times the number of
+files. Every position must name a complete file. The planner checks each
+distinct header once and the reader loads each file on its first use. The
+set shares a 64 MiB limit and respects smaller job budgets. Each batch
+rechecks the original source snapshots of the files it uses. If the set
+does not fit, ordinary cache reads resume. Destination files stay independent.
+
+## Image sequence controls
+
+Use `EFFECTCRAFT_PNG_CYCLE=1` to isolate PNG8 cycles. The proof checks every requested
+frame, including a partial final repetition. A missing or incomplete source record on a
+cached job cancels replay. The encoder description reports planned and written repeats
+separately from files reused from an earlier export.
+
+Use `EFFECTCRAFT_SEQUENCE_MATTE_REUSE=1` to isolate alpha-only compression reuse. PNG8
+compares every final gray sample, including partial CPU draws. PNG16 and EXR compare
+the rendered float coverage bits. Workers can encode independently while the first
+file is still being prepared. The encoder description counts actual matches. These
+jobs still render the source and write each requested file.
+
+The `sequence_probe` example accepts a new output directory, output mode, scene and
+optional `4k` size. Compare `rgb cards` with `rgb pulse` for a 31-frame loop and a
+changed last frame. Compare `matte covered`, `matte footage` and `matte title` for
+moving color over an opaque solid, a decoded generated PNG and text. Each uses the
+CPU compositor and a fresh disk cache. The reported export time excludes setup and
+the final cache flush. Check whole-process time as well as file identity.
+
+## Reading repeat receipts
 
 In `effectcraft-cli render --json`, read `rendered[].timing` for the first output.
 In a queue reply, read `items[].last_outputs[].receipt.timing` for each successful
@@ -83,45 +130,6 @@ separately.
 |`CacheChanged`, `Read`, `PacketTiming`|Check invalidation during the read, entry and dependency validation, or sample order and timing.|
 |`OriginalMissing`, `SourcesDiffer`, `ProofBudget`|Check original stamp availability, changed dependencies, or the snapshot retention budget.|
 |`Storage`, `Capture`, `RenderState`, `GroupUnavailable`|Check HEVC packet storage, captured packet layout, continued CPU render eligibility, or completeness of the selected group.|
-
-## Sequence repeats
-
-`EFFECTCRAFT_TESSERA_SEQUENCE_REPEATS=1` lets a first export reuse a picture that
-returns after a cut or at irregular intervals. The lookup covers PNG, Targa,
-TIFF, JPEG and EXR. It runs after renderer selection on eligible CPU jobs.
-It leaves in-memory holds, active PNG cycles and per-frame logging alone.
-
-At each batch, earlier exports keep priority. For a remaining picture, the
-writer's full frame and output key must match a previous capture in this job.
-The reader checks the sealed file, packet layout and original source stamps.
-If the write is still pending or any check fails, the picture renders normally.
-A reload stops new same-job lookups. The export validates the sources of
-files already used again before publishing replacements.
-
-The encoder label counts files reused within this sequence after successful
-writes. The earlier-export count stays separate. Compare both a recurring
-scene and continuous motion. Each new address can cost an extra key walk and
-source checks, and replay still pays for disk reads and destination writes.
-
-## Image sequence controls
-
-Use `EFFECTCRAFT_PNG_CYCLE=1` to isolate PNG8 cycles. The proof checks every requested
-frame, including a partial final repetition. A missing or incomplete source record on a
-cached job cancels replay. The encoder description reports planned and written repeats
-separately from files reused from an earlier export.
-
-Use `EFFECTCRAFT_SEQUENCE_MATTE_REUSE=1` to isolate alpha-only compression reuse. PNG8
-compares every final gray sample, including partial CPU draws. PNG16 and EXR compare
-the rendered float coverage bits. Workers can encode independently while the first
-file is still being prepared. The encoder description counts actual matches. These
-jobs still render the source and write each requested file.
-
-The `sequence_probe` example accepts a new output directory, output mode, scene and
-optional `4k` size. Compare `rgb cards` with `rgb pulse` for a 31-frame loop and a
-changed last frame. Compare `matte covered`, `matte footage` and `matte title` for
-moving color over an opaque solid, a decoded generated PNG and text. Each uses the
-CPU compositor and a fresh disk cache. The reported export time excludes setup and
-the final cache flush. Check whole-process time as well as file identity.
 
 ## To compare
 
