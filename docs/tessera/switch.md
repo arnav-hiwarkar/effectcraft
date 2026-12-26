@@ -5,7 +5,7 @@ PNG cycles, generated sequence poses and matte reuse by default.
 `EFFECTCRAFT_TESSERA=0` disables these defaults. A feature's own switch
 still has priority.
 
-Frames in one parallel group pass that share a picture key also draw
+Eligible strict RGB frames in one parallel group pass that share a picture key also draw
 once by default. Set `EFFECTCRAFT_TESSERA_HOLDS=0` or `EFFECTCRAFT_TESSERA=0`
 to turn that off.
 
@@ -33,7 +33,7 @@ The app attaches a GPU, layer caches and, by default, a disk cache to every expo
 |Feature|Runs in such a job|
 |---|---|
 |Exact holds, one stream|Yes, once the job has settled on the CPU. Each reused picture passes on the record of the files it was drawn from.|
-|Exact holds, parallel groups|Yes, on the CPU and on the GPU, for any comp. The frames that one pass asks for are grouped by the renderer's picture key and each picture is drawn once. 4:2:0 encoder input only, so not ProRes or VP9 with alpha.|
+|Exact holds, parallel groups|Settled CPU or GPU jobs with strict footage and undithered RGB-to-4:2:0 input can group a pass by picture key. Missing keys require their own draws. Per-frame logging, ProRes and VP9 with alpha stay on the ordinary path.|
 |Tiles, card holds|Yes, on the same terms.|
 |Generated poses|Yes for a cold or absent disk cache after the CPU is selected. Every pose must match a picture in the first eight positions.|
 |Sequence repeats|Yes, for strict CPU image sequences with a disk cache. Each hit needs a file already stored in an earlier batch of this job.|
