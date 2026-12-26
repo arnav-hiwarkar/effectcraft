@@ -1027,14 +1027,19 @@ impl<'a> Cx<'a> {
         self.beside(beside, self.frames(comp, ks, f), encode).await
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn complete_frames(&self) -> bool {
+        !self.partial.load(std::sync::atomic::Ordering::Relaxed) && self.vector_failure.get().is_none()
+    }
+
     /// Run `encode` on `beside`'s threads while `frames` renders the next batch. With deferred
     /// readbacks, or where no encode thread could be started, `encode` runs first.
     pub async fn beside<T: Send, A: Send>(
         &self,
         beside: &Beside,
-        frames: impl std::future::Future<Output = Vec<T>>,
+        frames: impl std::future::Future<Output = T>,
         encode: impl FnOnce() -> A + Send,
-    ) -> crate::Result<(A, Vec<T>)> {
+    ) -> crate::Result<(A, T)> {
         match &beside.0 {
             Some(pool) if !self.deferred() => {
                 let mut done = None;

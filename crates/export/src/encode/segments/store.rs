@@ -41,7 +41,7 @@ impl Store {
         let root = root.join("effectcraft-prores-v1");
         fs::DirBuilder::new().mode(0o700).recursive(true).create(&root)?;
         let lock = File::open(&root)?;
-        lock.try_lock()?;
+        lock.try_lock().map_err(io::Error::other)?;
         let mut entries = Vec::new();
         for entry in fs::read_dir(&root)? {
             let entry = entry?;
@@ -106,6 +106,15 @@ impl Store {
         let mut data = vec![0; size as usize];
         file.read_exact(&mut data).ok()?;
         (checksum(key, &data) == digest).then_some(data)
+    }
+
+    pub fn invalidate(&self, key: Key) {
+        let id = slot(key);
+        if let Ok(mut index) = self.index.lock()
+            && fs::remove_file(self.root.join(entry_name(id))).is_ok()
+        {
+            index.remove(Kind::Frame, id);
+        }
     }
 
     pub fn put(&self, key: Key, data: &[u8]) -> io::Result<()> {

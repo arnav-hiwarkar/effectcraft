@@ -261,7 +261,7 @@ fn independent_sample(packets: &[Packet]) -> bool {
 }
 
 mod dirty;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 mod segments;
 
 struct ProRes {
@@ -606,7 +606,63 @@ impl Repeats {
     }
 }
 
+#[derive(Default)]
+struct Batch {
+    frames: Vec<Arc<Pixels>>,
+    #[cfg(target_os = "linux")]
+    plan: Option<segments::Plan>,
+}
+
+impl Batch {
+    fn plain(frames: Vec<Arc<Pixels>>) -> Self {
+        Self {
+            frames,
+            #[cfg(target_os = "linux")]
+            plan: None,
+        }
+    }
+
+    fn encode(
+        &mut self,
+        repeats: &mut Repeats,
+        encoders: &mut [Box<dyn VideoEncoder + '_>],
+        start: u64,
+        cap: Option<usize>,
+        encoded: impl Fn(Instant),
+        emit: impl FnMut(Vec<Packet>) -> Result<()>,
+    ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(mut plan) = self.plan.take() {
+            plan.check(self.frames.len())?;
+            let mut emit = emit;
+            repeats.encode(encoders, &self.frames, start, cap, encoded, |ps| plan.fresh(ps, &mut emit))?;
+            return plan.finish(emit);
+        }
+        repeats.encode(encoders, &self.frames, start, cap, encoded, emit)
+    }
+}
+
 pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) -> Result<Report> {
+    movie_with_cache(
+        job,
+        comp,
+        w,
+        h,
+        st,
+        #[cfg(target_os = "linux")]
+        segments::Cache::configured(job, comp, (w, h)),
+    )
+    .await
+}
+
+async fn movie_with_cache(
+    job: &Cx<'_>,
+    comp: &Comp,
+    w: u32,
+    h: u32,
+    st: &mut State<'_>,
+    #[cfg(target_os = "linux")] cache: Option<Arc<segments::Cache>>,
+) -> Result<Report> {
     let rate = job.settings.rate(comp);
     let fmt = job.output.format;
     let channels = match job.output.channels {
@@ -628,7 +684,11 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let batch = batch_size();
     let prores = (fmt == OutputFormat::ProRes).then_some(job.output.prores_profile);
     // Frame reuse compares each frame with the previous one, so its frames encode one at a time.
-    let mut reuse = Reuse::<Packet>::new(job, w, h, total);
+    #[cfg(target_os = "linux")]
+    let segmented = cache.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let segmented = false;
+    let mut reuse = if segmented { None } else { Reuse::<Packet>::new(job, w, h, total) };
     let workers =
         if brand == Brand::Mov && reuse.is_none() { mov_workers(w, h, prores, channels == Channels::Rgba).min(st.total.clamp(1, batch) as usize) } else { 1 };
     let mut encoders = (0..workers).map(|_| make_encoder()).collect::<Result<Vec<_>>>()?;
@@ -640,11 +700,18 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     // Deferred readbacks (a browser worker) keep their pass-based path: no blocking there.
     let gpu_yuv = yuv && channels == Channels::Rgb && !job.deferred();
     let held = crate::pipeline::Held::new();
-    let batch_frames = async |ks: Vec<u64>| -> Vec<Arc<Pixels>> {
+    let draw = async |ks: Vec<u64>| -> Vec<Arc<Pixels>> {
         job.shared(comp, ks, &held, (channels, w, h), make, async |ks| {
             if gpu_yuv { job.h264_frames(comp, ks, w, h, |p| Pixels::Yuv420(Yuv420::Packed(p)), render) } else { job.frames(comp, ks, render).await }
         })
         .await
+    };
+    let batch_frames = async |ks: Vec<u64>| -> Batch {
+        #[cfg(target_os = "linux")]
+        if let Some(cache) = &cache {
+            return cache.batch(job, comp, ks, &draw).await;
+        }
+        Batch::plain(draw(ks).await)
     };
     // Read as each batch is encoded: Auto's CPU cap settles only once frames have rendered.
     let encode_cap = || if workers > 1 { window_cap(workers, batch as usize, job.cpu_cap()) } else { None };
@@ -656,13 +723,13 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     // Each batch encodes while the next one renders.
     let first_end = batch.min(total);
     let mut repeats = Repeats { independent: brand == Brand::Mov, last: None };
-    let mut first: Vec<Arc<Pixels>> = batch_frames((0..first_end).collect()).await;
+    let mut first = batch_frames((0..first_end).collect()).await;
     let next_end = (first_end + batch).min(total);
     let cap = encode_cap();
     let (pending, mut ready) = job
         .beside(beside, batch_frames((first_end..next_end).collect()), || -> Result<Vec<Packet>> {
             let mut pending = Vec::new();
-            repeats.encode(&mut encoders, &first, 0, cap, encoded, |ps| {
+            first.encode(&mut repeats, &mut encoders, 0, cap, encoded, |ps| {
                 // This closure is the slot's only user and runs batches sequentially,
                 // whatever pool it lands in; admission already required one render worker.
                 if reuse.is_some() && !independent_sample(&ps) {
@@ -678,7 +745,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     // Keep only the last input until its sample is written. Reject oversized
     // pairs now so they never extend an input's lifetime through track setup.
     let seed = reuse.as_ref().and_then(|_| {
-        let rgba = first.pop()?.into_rgba()?;
+        let rgba = first.frames.pop()?.into_rgba()?;
         Reuse::<Packet>::fits(rgba.capacity(), pending.last()?.data.capacity()).then_some(rgba)
     });
     drop(first);
@@ -798,12 +865,12 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     while i < total {
         let end = (i + batch).min(total);
         let next_end = (end + batch).min(total);
-        let frames = std::mem::take(&mut ready);
+        let mut frames = std::mem::take(&mut ready);
         let cap = encode_cap();
         let (done, next) = job
             .beside(beside, batch_frames((end..next_end).collect()), || -> Result<()> {
                 if reuse.is_some() {
-                    for (k, px) in frames.into_iter().enumerate() {
+                    for (k, px) in frames.frames.into_iter().enumerate() {
                         if let (Some(slot), Pixels::Rgba(rgba)) = (&mut reuse, &*px)
                             && let Some(packet) = job.timed(Stage::Encode, || slot.lookup(rgba))
                         {
@@ -824,7 +891,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
                         }
                     }
                 } else {
-                    repeats.encode(&mut encoders, &frames, i, cap, encoded, |ps| job.timed(Stage::Write, || write_video(&mut mux, &ps)))?;
+                    frames.encode(&mut repeats, &mut encoders, i, cap, encoded, |ps| job.timed(Stage::Write, || write_video(&mut mux, &ps)))?;
                 }
                 audio_until(&mut mux, frame_end_time(end), &mut cursor)
             })
