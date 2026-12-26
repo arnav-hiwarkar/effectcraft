@@ -117,6 +117,8 @@ impl VideoAdapter {
             "svt-av1",
             "svt-av1-grain8",
             "aom-av1",
+            "aom-av1-rt10",
+            "aom-av1-good6",
             "kvazaar",
             "kvazaar-b8",
             "kvazaar-wpp",
@@ -213,7 +215,7 @@ impl std::str::FromStr for VideoAdapter {
             VideoProvider::VideoToolbox
         } else {
             VideoProvider::advertised(api).ok_or(
-                "expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, svt-av1-grain8, aom-av1, kvazaar, kvazaar-b8, kvazaar-wpp or kvazaar-tiles for the video helper",
+                "expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, svt-av1-grain8, aom-av1, aom-av1-rt10, aom-av1-good6, kvazaar, kvazaar-b8, kvazaar-wpp or kvazaar-tiles for the video helper",
             )?
         };
         if policy == RatePolicy::FixedQp && provider == VideoProvider::VideoToolbox {

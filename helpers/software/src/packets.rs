@@ -26,7 +26,9 @@ pub(super) fn read(request: Request, stream: impl BufRead, mut consume: impl FnM
         Ok(())
     };
     match request.provider {
-        Provider::SvtAv1P10 | Provider::SvtAv1P10Grain8 | Provider::AomAv1Realtime8 => av1::ivf(request, stream, &mut emit)?,
+        Provider::SvtAv1P10 | Provider::SvtAv1P10Grain8 | Provider::AomAv1Realtime8 | Provider::AomAv1Realtime10 | Provider::AomAv1Good6 => {
+            av1::ivf(request, stream, &mut emit)?
+        }
         Provider::KvazaarHevcFast | Provider::KvazaarHevcB8 | Provider::KvazaarHevcWpp | Provider::KvazaarHevcTiles => hevc::annex_b(stream, &mut emit)?,
     }
     if index != request.frames {

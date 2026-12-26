@@ -71,6 +71,8 @@ impl Software {
             "svt-av1" => Provider::SvtAv1P10,
             "svt-av1-grain8" => Provider::SvtAv1P10Grain8,
             "aom-av1" => Provider::AomAv1Realtime8,
+            "aom-av1-rt10" => Provider::AomAv1Realtime10,
+            "aom-av1-good6" => Provider::AomAv1Good6,
             "kvazaar" => Provider::KvazaarHevcFast,
             "kvazaar-wpp" => Provider::KvazaarHevcWpp,
             "kvazaar-tiles" => Provider::KvazaarHevcTiles,
@@ -91,7 +93,9 @@ impl Software {
         match self.provider {
             Provider::SvtAv1P10 => "SVT-AV1",
             Provider::SvtAv1P10Grain8 => "SVT-AV1 P10 (experimental denoise + film grain 8 requested, changes pixels)",
-            Provider::AomAv1Realtime8 => "libaom",
+            Provider::AomAv1Realtime8 => "libaom (realtime 8 requested)",
+            Provider::AomAv1Realtime10 => "libaom (realtime 10 requested)",
+            Provider::AomAv1Good6 => "libaom (good 6 requested)",
             Provider::KvazaarHevcFast => "Kvazaar",
             Provider::KvazaarHevcWpp => "Kvazaar (wavefront)",
             Provider::KvazaarHevcTiles => "Kvazaar (tiles)",
@@ -199,8 +203,15 @@ impl Software {
 fn trial_request(whole: Request) -> Request {
     // For a single group there is no second key deadline to probe. Keep
     // the real period and exercise an inter picture if the movie has one.
-    if matches!(whole.provider, Provider::AomAv1Realtime8 | Provider::KvazaarHevcFast | Provider::KvazaarHevcWpp | Provider::KvazaarHevcTiles)
-        && whole.frames <= whole.keyint
+    if matches!(
+        whole.provider,
+        Provider::AomAv1Realtime8
+            | Provider::AomAv1Realtime10
+            | Provider::AomAv1Good6
+            | Provider::KvazaarHevcFast
+            | Provider::KvazaarHevcWpp
+            | Provider::KvazaarHevcTiles
+    ) && whole.frames <= whole.keyint
     {
         return Request { frames: whole.frames.min(2), ..whole };
     }
@@ -628,7 +639,9 @@ mod tests {
 
     #[test]
     fn trial_crosses_a_second_key_only_when_the_movie_needs_it() {
-        for (api, codec) in [("aom-av1", HardwareCodec::Av1), ("kvazaar", HardwareCodec::Hevc)] {
+        for (api, codec) in
+            [("aom-av1", HardwareCodec::Av1), ("aom-av1-rt10", HardwareCodec::Av1), ("aom-av1-good6", HardwareCodec::Av1), ("kvazaar", HardwareCodec::Hevc)]
+        {
             let encoder = Software::parse(api, "/opt/enc").unwrap().unwrap();
             let whole = encoder.request(&request(codec)).unwrap();
             let single = Request { frames: 1, ..whole };
@@ -668,8 +681,12 @@ mod tests {
             HardwareRequest { quality: Some(70), ..av1 },
             HardwareRequest { matrix: 9, ..av1 },
             HardwareRequest { height: 82, width: 32, ..av1 },
+            HardwareRequest { width: 1919, ..av1 },
+            HardwareRequest { height: 1079, ..av1 },
         ] {
-            assert!(encoder("aom-av1").request(&r).is_err(), "{r:?}");
+            for api in ["aom-av1", "aom-av1-rt10", "aom-av1-good6"] {
+                assert!(encoder(api).request(&r).is_err(), "{api} {r:?}");
+            }
         }
     }
 
