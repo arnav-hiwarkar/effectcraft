@@ -490,11 +490,32 @@ fn uniform_stack(layer: &Layer) -> bool {
         })
 }
 
+/// Reject unrelated exports once, before any batch locks a retained
+/// picture or evaluates the layer stack. This never authorizes a draw.
+pub(crate) fn tile_candidate(job: &Job<'_>) -> bool {
+    if job.options.staged_timeline || !job.output.format.is_movie() || job.output.resize.enabled || job.output.channels != Channels::Rgb {
+        return false;
+    }
+    let Some(comp) = job.project.comp(job.comp) else { return false };
+    (1..=MAX_LAYERS).contains(&comp.layers.len())
+        && generated_inputs(job, comp)
+        && comp.layers.iter().all(|layer| matches!(layer.source, LayerSource::Solid { .. }) || tile_soundtrack(job, comp, layer))
+}
+
+fn tile_soundtrack(job: &Job<'_>, comp: &Comp, layer: &Layer) -> bool {
+    let LayerSource::Footage { item } = layer.source else { return false };
+    // A file with audio can still have a picture, a proxy, or a consumer
+    // through a matte link. Reject all three even when trimmed or hidden.
+    job.project.item(item).is_some_and(|i| matches!(&i.kind, ItemKind::Footage(f) if f.kind == effectcraft_project::FootageKind::Audio))
+        && soundtrack(job, layer)
+        && !comp.layers.iter().any(|l| l.track_matte.is_some_and(|m| m.layer == layer.id))
+}
+
 /// `reads` notes the files the poses are worked out from, if any.
 /// Unlike packet reuse, this proof only supplies the negotiated picture to
 /// the current encoder. A hardware hook can stay attached even on retry.
-/// Every source must pass solid_content before we sample any time. This
-/// also excludes all fallible media reads when strict footage is off.
+/// Every picture must pass solid_content before we sample any time.
+/// A plain audio track has no picture reads and stays on the audio clock.
 pub(crate) fn cards(
     cx: &crate::Cx<'_>,
     previous: Option<u64>,
@@ -531,10 +552,16 @@ pub(crate) fn cards(
     let mut sources = Vec::with_capacity(comp.layers.len());
     let mut has_ramp = false;
     for (i, layer) in comp.layers.iter().enumerate() {
+        if comp.layers.iter().take(i).any(|l| l.id == layer.id) {
+            return None;
+        }
+        if tile_soundtrack(job, comp, layer) {
+            continue;
+        }
         let ramp = ramp_stack(layer);
         // One strip per pose bounds retained samples across the batch.
         let allowed = if ramp { !has_ramp } else { uniform_stack(layer) };
-        if !allowed || comp.layers.iter().take(i).any(|l| l.id == layer.id) {
+        if !allowed {
             return None;
         }
         has_ramp |= ramp;
@@ -549,6 +576,9 @@ pub(crate) fn cards(
         let source = Source::solid_content(job, layer, true)?;
         let [r, g, b] = source.color;
         sources.push((source, pipe.quantize_px([r, g, b, 1.0]), ramp));
+    }
+    if sources.is_empty() {
+        return None;
     }
     let mut poses = Vec::with_capacity(frames.len() + 1);
     for index in previous.into_iter().chain(frames.iter().copied()) {

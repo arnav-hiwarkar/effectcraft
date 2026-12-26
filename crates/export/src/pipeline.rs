@@ -863,7 +863,7 @@ impl<'a> Cx<'a> {
             cpu_frames: Mutex::new(None),
             free: Default::default(),
             gop_holds: Default::default(),
-            sparse_tiles: crate::switch::Exact::Tiles.on(),
+            sparse_tiles: crate::switch::Exact::Tiles.on() && crate::cert::tile_candidate(job),
             clip_crop: job.output.crop.enabled && crate::switch::Exact::Crop.on(),
             retained_gop_picture: Mutex::default(),
             card_movers: Default::default(),

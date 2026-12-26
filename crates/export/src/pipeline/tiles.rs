@@ -682,6 +682,55 @@ mod tests {
     }
 
     /// As the app exports: a GPU, layer caches and a disk cache are attached.
+    #[test]
+    fn native_dispatch_keeps_an_independent_soundtrack_out_of_the_picture() {
+        use effectcraft_project::{Footage, FootageKind};
+
+        let (mut project, id) = scene(BitDepth::Bpc8);
+        let comp = project.comp(id).unwrap().clone();
+        let track = Footage { kind: FootageKind::Audio, duration: comp.duration, has_audio: true, has_video: false, ..Default::default() };
+        let item = project.add_item("Audio", Label::Red, None, ItemKind::Footage(track));
+        let layer = build::layer(&mut project, &comp, "Audio", LayerSource::Footage { item }, (0, 0), None);
+        let provider = layer.id;
+        project.comp_mut(id).unwrap().layers.push(layer);
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let input = Input::Yuv420(Codes420::Eight.into());
+        {
+            // Exercise the queue default without forcing the switch in Cx.
+            let job = job(&project, id, &settings, &output);
+            let cx = Cx::new(&job);
+            let comp = cx.comp().unwrap();
+            let held = Held::new();
+            let size = (Channels::Rgb, comp.width, comp.height);
+            let frames = block_on(cx.movie_frames(comp, vec![0, 1, 2], &held, size, input));
+            let tiled = held.last.lock().unwrap().as_ref().is_some_and(|p| matches!(p.proof, Some(Proof::Tiles(..))));
+            assert_eq!(tiled, crate::switch::Exact::Tiles.on());
+            let mut full = cx.renderer();
+            full.cache = None;
+            for (k, actual) in frames.iter().enumerate() {
+                let img = full.comp_frame(id, comp.frame_rate.tick_of(k as i64));
+                let expected = input.pack(&cx, comp, &img, Channels::Rgb, comp.width, comp.height);
+                assert_eq!(*actual.planes(8, comp.width, comp.height).unwrap(), *expected.planes(8, comp.width, comp.height).unwrap());
+            }
+        }
+        let eligible = |project: &Project| {
+            let job = job(project, id, &settings, &output);
+            let cx = Cx::new(&job);
+            let comp = cx.comp().unwrap();
+            let accepted = cx.tile_movie(comp, &[0], None, (Channels::Rgb, comp.width, comp.height), input).is_some();
+            assert_eq!(accepted, crate::cert::tile_candidate(&job));
+            accepted
+        };
+        assert!(eligible(&project));
+        project.comp_mut(id).unwrap().layers[0].track_matte = Some(TrackMatte { layer: provider, kind: MatteKind::Alpha });
+        assert!(!eligible(&project));
+        project.comp_mut(id).unwrap().layers[0].track_matte = None;
+        let ItemKind::Footage(f) = &mut project.item_mut(item).unwrap().kind else { panic!() };
+        f.has_video = true;
+        assert!(!eligible(&project));
+    }
+
     struct Attached;
 
     impl crate::HardwareVideo for Attached {

@@ -10,9 +10,11 @@ A stack of flat rectangles can have millions of pixels but very few distinct
 cold CPU export, including deep Main10. No build, parity, quality or speed
 result is available.
 
-Set `EFFECTCRAFT_TESSERA_TILES=1` for the native experiment. The default
-is off. The group switch `EFFECTCRAFT_TESSERA=1` also enables tiles unless
-overridden by the individual switch. It applies to individual movie batches
+Native jobs try this path automatically for generated stacks. An
+unconnected, unproxied audio-only layer is permitted. It supplies no
+picture and its audio remains on the original timeline. Set
+`EFFECTCRAFT_TESSERA_TILES=0` or `EFFECTCRAFT_TESSERA=0` to opt out.
+The individual setting wins. It applies to individual movie batches
 and independent GOP passes.
 The existing exact GOP experiment gets first refusal if both are on.
 One unproven sample declines the tile batch. The ordinary export paths
@@ -28,7 +30,7 @@ submission order, audio or timestamps.
    for isolated Screen described below. Validate
    keyed position and opacity. Exclude dependencies such as parents, masks,
    neighbourhood effects, fields, shutter reads, expressions, proxies and external
-   media. Since this leaves no fallible footage read, strict footage can be
+   picture sources. Since this leaves no fallible footage read, strict footage can be
    off. A queue may have an accelerator attached if it settled on CPU.
    The encoder hook can remain attached even on software retry.
    The proof detaches layer caches and the expression host. A retained export
