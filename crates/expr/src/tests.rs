@@ -1822,13 +1822,9 @@ fn source_dimensions_follow_media_replacement() {
     assert_eq!(ctx.value(l, l.props.prop(ROT).unwrap()), Value::Scalar(130.0));
 }
 
-#[test]
-fn selector_cache_distinguishes_sibling_media_read_only_after_the_first_character() {
-    let mut f = fx();
-    let comp = f.p.comp(f.cid).unwrap().clone();
-    let (clip, replacement) = replacement_clip(&mut f.p, &comp);
-    let media = [effectcraft_render::MediaOverride::new(clip.id, replacement)];
-    f.p.comp_mut(f.cid).unwrap().layers.push(clip);
+const SELECTOR_AMOUNT: &str = "text/animators/#1/selectors/#2/amount";
+
+fn opacity_selector(f: &mut Fx, expression: &str) {
     let animator = group_push(&mut f.p, |ids| {
         let mut props = build::text_anim_props(ids, "opacity", false);
         for p in &mut props {
@@ -1840,14 +1836,31 @@ fn selector_cache_distinguishes_sibling_media_read_only_after_the_first_characte
         animator
     });
     f.layer_mut(f.title).props.group_mut("text/animators").unwrap().children.push(animator.into());
-    let path = "text/animators/#1/selectors/#2/amount";
-    f.set_expr(f.title, path, "textIndex == 1 ? 0 : thisComp.layer('Clip').source.width");
+    f.set_expr(f.title, SELECTOR_AMOUNT, expression);
+}
+
+#[test]
+fn selector_cache_distinguishes_sibling_media_read_only_after_the_first_character() {
+    let mut f = fx();
+    let comp = f.p.comp(f.cid).unwrap().clone();
+    let (clip, replacement) = replacement_clip(&mut f.p, &comp);
+    let media = [effectcraft_render::MediaOverride::new(clip.id, replacement)];
+    f.p.comp_mut(f.cid).unwrap().layers.push(clip);
+    opacity_selector(&mut f, "textIndex == 1 ? 0 : thisComp.layer('Clip').source.width");
+    let spec = effectcraft_effects::find("ec.channel.setmatte").unwrap();
+    let mut matte = group_push(&mut f.p, |ids| effectcraft_effects::instantiate(spec, ids, spec.name, [20.0, 20.0]));
+    matte.prop_mut("takeMatteFromLayer").unwrap().value = Value::Layer(Some(f.title.0));
+    f.layer_mut(f.a).props.sub_mut("effects").unwrap().children.push(matte.into());
     let c = f.p.comp(f.cid).unwrap();
     let title = c.layer(f.title).unwrap();
     let base = EvalCtx { expr: Some(&Expressions), ..EvalCtx::new(&f.p, f.cid, c, Tick::ZERO) };
     let swapped = EvalCtx { media_overrides: &media, ..base };
-    let amount = title.props.prop(path).unwrap();
+    let amount = title.props.prop(SELECTOR_AMOUNT).unwrap();
     assert_eq!(base.value(title, amount), swapped.value(title, amount));
+    // A hit on the effect owner would bypass even a correctly keyed text layer.
+    let owner = c.layer(f.a).unwrap();
+    let key = |ctx: &EvalCtx<'_>| effectcraft_render::cache::layer_key(ctx, owner, 1.0, false, false).unwrap();
+    assert_ne!(key(&base), key(&swapped));
 
     for input in [false, true] {
         let draw = |r: &Renderer<'_>, ctx: &EvalCtx<'_>| {
@@ -1866,6 +1879,55 @@ fn selector_cache_distinguishes_sibling_media_read_only_after_the_first_characte
         assert!(draw(&r, &swapped).img.data == second.img.data, "stale selector pixels, input={input}");
         assert!(std::sync::Arc::ptr_eq(&original, &draw(&r, &base)), "the original instance should still hit");
     }
+}
+
+#[test]
+fn collapsed_titles_keep_distinct_selector_histories_at_the_same_current_value() {
+    use effectcraft_project::essential::{self, EgControl, EgKind, EssentialGraphics};
+
+    let mut f = fx();
+    opacity_selector(&mut f, "textIndex == 1 ? 0 : thisComp.layer('A').transform.opacity.valueAtTime(0)");
+    let inner = f.p.comp_mut(f.cid).unwrap();
+    inner.layers.retain(|l| l.id == f.a || l.id == f.title);
+    let a = inner.layer_mut(f.a).unwrap();
+    a.switches.video = false;
+    let prop = a.props.prop(OPA).unwrap().uid;
+    inner.essential = Some(EssentialGraphics {
+        controls: vec![EgControl {
+            id: 1,
+            name: "Opacity".into(),
+            kind: EgKind::Property { layer: f.a, prop, links: vec![] },
+            as_type: None,
+        }],
+        ..Default::default()
+    });
+
+    // Side by side on transparent, odd-sized output. Both controls end at 50%.
+    let mut outer = Comp::new(401, 101, FrameRate::FPS_30, secs(2.0));
+    for (x, start) in [(100.0, 0.0), (300.0, 100.0)] {
+        let mut copy = build::layer(&mut f.p, &outer, "Copy", LayerSource::Comp { item: f.cid }, (200, 100), None);
+        copy.switches.collapse = true;
+        copy.props.prop_mut("transform/anchor").unwrap().value = Value::Vec3([100.0, 50.0, 0.0]);
+        copy.props.prop_mut(POS).unwrap().value = Value::Vec3([x, 50.0, 0.0]);
+        let group = group_push(&mut f.p, |ids| {
+            let mut control = ids.prop(&essential::match_id(1), "Opacity", Value::Scalar(50.0));
+            control.keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(start)), Keyframe::new(secs(1.0), Value::Scalar(50.0))];
+            let mut group = ids.group(essential::GROUP, "Essential Properties");
+            group.kind = GroupKind::Essential { overridden: vec![control.uid] };
+            group.children.push(control.into());
+            group
+        });
+        copy.props.children.push(group.into());
+        outer.layers.push(copy);
+    }
+    let id = f.p.add_item("Outer", Label::Sandstone, None, ItemKind::Comp(outer.into()));
+    let cache = effectcraft_render::LayerCache::default();
+    let mut r = Renderer::new(&f.p, &NoFootage, RenderOpts::default());
+    r.expr = Some(&Expressions);
+    let expected = r.comp_frame(id, secs(1.0));
+    assert!(expected.data.chunks_exact(401).any(|row| row[..200] != row[200..400]), "different histories must change the glyphs");
+    r.cache = Some(&cache);
+    assert!(r.comp_frame(id, secs(1.0)).data == expected.data, "one copy reused the other's history");
 }
 
 // ---- colour -----------------------------------------------------------------------------------
