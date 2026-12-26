@@ -78,6 +78,25 @@ fn assert_same_samples(progressive: &[u8], fragmented: &[u8]) {
     }
 }
 
+fn first_picture(path: &Path, bytes: &[u8]) -> Option<Vec<u8>> {
+    fs::write(path, bytes).unwrap();
+    let decoded = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-xerror", "-threads", "1", "-i"])
+        .arg(path)
+        .args(["-frames:v", "1", "-pix_fmt", "rgba", "-threads", "1", "-f", "rawvideo", "-"])
+        .output();
+    let output = match decoded {
+        Ok(out) => out,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            crate::ffmpeg_skip("ffmpeg missing for first fragment decode");
+            return None;
+        }
+        Err(err) => panic!("cannot launch decoder: {err}"),
+    };
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    Some(output.stdout)
+}
+
 #[test]
 fn fast_start_prefix_and_final_samples_match_progressive_video() {
     let dir = tempfile::tempdir().unwrap();
@@ -113,6 +132,12 @@ fn fast_start_prefix_and_final_samples_match_progressive_video() {
         }
         assert_eq!(got.boundaries[1].0, 1);
         assert_same_samples(&progressive, &got.data);
+        let probe = dir.join("probe.mp4");
+        if let Some(expected) = first_picture(&probe, &progressive) {
+            let first = first_picture(&probe, &got.data[..got.boundaries[1].1]).unwrap();
+            assert_eq!(first.len(), report.width as usize * report.height as usize * 4);
+            assert!(first == expected, "{name} first picture differs from progressive output");
+        }
     }
 }
 

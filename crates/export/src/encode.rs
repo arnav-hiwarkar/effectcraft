@@ -1738,7 +1738,8 @@ async fn movie_attempt<'a>(
     repeats.producer = producer.as_ref();
     let streaming = || encoders.streaming(job, comp, beside, input, brand, window.frames);
     // Single-stream encoders overlap each batch with the next render.
-    let first_end = window.movie_end(0, run_end);
+    let opening_end = fragment::opening_end(job, using_external, run_end);
+    let first_end = window.movie_end(0, opening_end);
     let cq = |enc: &mut Box<dyn VideoEncoder + '_>, px: &Pixels, k| priors::submit(producer.as_ref(), enc.as_mut(), px, k).map(gop_packets);
     let (mut pending, mut ready, seed) = if first_run.is_none() {
         (Vec::new(), Vec::new(), None)
@@ -1747,7 +1748,7 @@ async fn movie_attempt<'a>(
         (vec![PacketRun::Once(packets.into_iter().flatten().collect())], Vec::new(), None)
     } else {
         let first: Vec<Arc<Pixels>> = batch_frames((0..first_end).collect()).await;
-        let next_end = if streaming().is_some() { first_end } else { window.movie_end(first_end, run_end) };
+        let next_end = if streaming().is_some() { first_end } else { window.movie_end(first_end, opening_end) };
         let cap = encode_cap();
         let (pending, ready) = job
             .beside(beside, next_frames((first_end..next_end).collect()), || -> Result<Vec<PacketRun>> {

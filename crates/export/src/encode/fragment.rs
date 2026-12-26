@@ -99,6 +99,21 @@ pub struct FragmentedMp4<'a> {
     pub stream: Option<&'a dyn FragmentStream>,
 }
 
+/// Let the first picture reach a live reader before the next render window.
+/// Only shorten startup for built-in encoders that return a packet on the
+/// first submission. Auto still gets its original calibration batch.
+pub(super) fn opening_end(job: &crate::Cx, external: bool, run_end: u64) -> u64 {
+    if job.options.fragmented_mp4.is_some_and(|mode| mode.stream.is_some())
+        && !external
+        && matches!(job.output.format, OutputFormat::Hevc | OutputFormat::Av1)
+        && job.choice().is_some()
+    {
+        run_end.min(1)
+    } else {
+        run_end
+    }
+}
+
 pub(crate) fn validate(job: &Job, total: u64) -> crate::Result<()> {
     if job.options.fragmented_mp4.is_none() {
         return Ok(());
