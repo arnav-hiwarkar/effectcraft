@@ -1209,7 +1209,8 @@ fn render_job(args: &Args, disconnected: Option<&AtomicBool>) -> Result<Value, F
     if !args.flag("--queue") {
         let Some(out) = args.opt("--out") else { return usage_err("render: --out FILE is required (or --queue)") };
         let out = &from_cwd(out)?;
-        let mut p = json!({"output": out});
+        // Keep the saved queue out of the render in the same edit that adds our item.
+        let mut p = json!({"output": out, "unqueueExisting": true});
         if let Some(c) = args.opt("--comp") {
             p["comp"] = json!(c);
         }
@@ -1265,10 +1266,6 @@ fn render_job(args: &Args, disconnected: Option<&AtomicBool>) -> Result<Value, F
             if let Some(v) = args.num(flag)? {
                 p[key] = json!(v);
             }
-        }
-        // Render exactly this item: unqueue whatever the project's queue already holds.
-        for k in 0..s.project.render_queue.len() {
-            let _ = s.execute("renderQueue.setRender", json!({"index": k + 1, "render": false}));
         }
         let r = s.execute("renderQueue.add", p).map_err(err)?;
         #[cfg(unix)]

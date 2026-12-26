@@ -60,7 +60,7 @@ impl Cycle {
         let index_bytes = (frames as usize).checked_mul(size_of::<Frame<'_>>())?;
         let remaining = bytes.checked_sub(slots_bytes)?.checked_sub(index_bytes)?;
         slots.resize_with(frames as usize, Slot::default);
-        Some(Self { start, slots, track_reads: cx.kept.is_some(), remaining: AtomicUsize::new(remaining), _reservation: reservation })
+        Some(Self { start, slots, track_reads: cx.kept.get().is_some(), remaining: AtomicUsize::new(remaining), _reservation: reservation })
     }
 
     pub fn end(&self) -> u64 {
@@ -77,7 +77,7 @@ impl Cycle {
     pub fn note_reads(&self, cx: &Cx, run: &[u64]) {
         if let Some(&first) = run.first()
             && let Some(index) = self.index(first)
-            && let Some(files) = cx.kept.as_ref().and_then(|kept| kept.files(first))
+            && let Some(files) = cx.kept.get().and_then(|kept| kept.files(first))
             && files.is_complete()
             && files.is_empty()
             && !files.is_partial()
@@ -136,7 +136,7 @@ impl Cycle {
             }
             let path = sequence_path(cx.path, f0 + i as i64);
             bytes += cx.timed(pipeline::Stage::Render, || {
-                if let (Some(stream), Some(kept), Some(reads)) = (stream, &cx.kept, frame.reads) {
+                if let (Some(stream), Some(kept), Some(reads)) = (stream, cx.kept.get(), frame.reads) {
                     kept.note(i, reads.clone());
                     stream.put_file(&[i], frame.data);
                 }
@@ -207,7 +207,7 @@ mod tests {
             }
             let cycle = cycle.unwrap();
             assert_eq!(cycle.end(), 4);
-            let kept = cx.kept.as_ref().unwrap();
+            let kept = cx.kept.get().unwrap();
             let mut originals = Vec::new();
             for i in 1..cycle.end() {
                 let mut files = kept.log().into_files();
@@ -230,7 +230,7 @@ mod tests {
             let bytes = cycle.replay(&cx, Some(&stream), &mut state, -2).unwrap();
             assert_eq!(state.done, state.total);
             let tail: Vec<_> = (2..6).map(|n| std::fs::read(sequence_path(&path, n)).unwrap()).collect();
-            assert_eq!(bytes, Some(tail.iter().map(|file| file.len() as u64).sum()));
+            assert_eq!(bytes, Some(tail.iter().map(|file| file.len() as u64).sum::<u64>()));
             assert_eq!(&tail[..3], originals.as_slice());
             assert_eq!(tail[3], originals[0]);
             assert!(!std::path::Path::new(&sequence_path(&path, 6)).exists());

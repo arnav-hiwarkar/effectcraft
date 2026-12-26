@@ -223,7 +223,7 @@ impl Cx<'_> {
         let tail = tail.filter(|b| b.proof == Some(Proof::Tiles(self.number, mode)) && b.frame.checked_add(1) == Some(first) && mode.accepts(&b.picture, w, h));
         // Validate every requested sample before allocating any full planes.
         // Every pose of the pass is worked out here, the one held before it too.
-        let log = self.kept.as_ref().map(|k| k.log());
+        let log = self.kept.get().map(|k| k.log());
         let poses = cards(self, tail.as_ref().map(|b| b.frame), ks, log.as_ref())?;
         let pipe = Pipe::of(&self.project.settings);
         let mut old = if tail.is_some() { Some(poses.first()?.as_slice()) } else { None };
@@ -255,7 +255,7 @@ impl Cx<'_> {
         if !self.can_hold() || out.len() != ks.len() {
             return None;
         }
-        if let (Some(kept), Some(log)) = (&self.kept, log) {
+        if let (Some(kept), Some(log)) = (self.kept.get(), log) {
             let files = log.into_files();
             for &k in ks {
                 kept.note(k, files.clone());
@@ -419,7 +419,7 @@ mod tests {
             let expected = input.pack(&cx, comp, &image, Channels::Rgb, comp.width, comp.height);
             let (Pixels::Yuv420(_, got), Pixels::Yuv420(_, want)) = (actual.as_ref(), expected) else { panic!() };
             assert_eq!(*got, want, "frame {k}");
-            assert!(cx.kept.as_ref().unwrap().files(k).is_some(), "frame {k} has no record of its files");
+            assert!(cx.kept.get().unwrap().files(k).is_some(), "frame {k} has no record of its files");
         }
     }
 
