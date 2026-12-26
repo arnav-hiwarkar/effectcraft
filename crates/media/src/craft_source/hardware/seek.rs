@@ -253,7 +253,11 @@ impl Route {
         let previous = scan.last;
         let continued = scan.advance(target);
         let held = scan.held.take();
-        if let Some(run) = self.adjacent_idrs(format, track, target, room, slots) {
+        // A held hit updates scan.last without moving the active window.
+        // Its stale edge is not evidence of a sequential IDR scan.
+        if held.as_ref().is_none_or(|h| h.ordinal != previous)
+            && let Some(run) = self.adjacent_idrs(format, track, target, room, slots)
+        {
             return Some(run);
         }
         if continued {
@@ -528,6 +532,26 @@ mod tests {
         request(&mut route, 21, 16);
         route.clear();
         assert_eq!(request(&mut route, 20, 16).download, 20);
+    }
+
+    #[test]
+    fn a_held_hit_does_not_start_a_reverse_scan_at_the_inactive_position() {
+        let movie = generated_h264_movie(64, 1, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let mut route = Route::default();
+        let demand = |route: &mut Route, target| route.demand(format, track, target, WINDOW_LIMIT, 16, Transfer::SingleGopSurface).unwrap();
+        let run = demand(&mut route, 0);
+        let first = publish(&mut route, track, run, 0);
+        let run = demand(&mut route, 32);
+        let old = Arc::downgrade(&publish(&mut route, track, run, 32));
+        assert!(Arc::ptr_eq(&first, &route.cached(0).unwrap().0));
+        let run = demand(&mut route, 31);
+        assert_eq!(run.download..run.end, 31..32);
+        check(track, 31, &publish(&mut route, track, run, 31));
+        assert!(Arc::ptr_eq(&first, &route.cached(0).unwrap().0));
+        assert!(old.upgrade().is_none());
     }
 
     #[test]
