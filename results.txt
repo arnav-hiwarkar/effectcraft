@@ -1,0 +1,14 @@
+movinglong 0 
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+short          demo      av1    wall   63.51 user  228.21 sys   3.05 rss   1117MB flt     791k n1 11.47MB 1e4efe3dbe | export took 63.47 s for 300 frames (4.73 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 12.03 s, encoder 
+timing: export took 62.43 s for 300 frames (4.81 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 11.57 s, encoder 62.21 s, writing output 0.01 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: AV1, profile Main, 10000 kbps, built-in software encoder (not a hardware encoder)
+no samples: []
