@@ -147,6 +147,30 @@ pub struct MediaOverride {
 // One bit per writer and two column bits per writer (its left and right edges).
 const MAX_SOLID_LAYERS: usize = u64::BITS as usize;
 
+// These two built-in effects read only their own pixels. In particular,
+// accepting an arbitrary effect here could hide a required footage error.
+// The caller rejects animated properties and expressions on the whole layer.
+fn local_solid_blurs(layer: &Layer) -> bool {
+    use effectcraft_project::{GroupKind, Node};
+
+    let Some(effects) = layer.effects() else { return true };
+    effects.children.iter().all(|node| {
+        let Node::Group(group) = node else { return false };
+        let GroupKind::Effect { effect } = &group.kind else { return false };
+        let number = |name, lo, hi| {
+            group.get(name).is_some_and(|p| matches!(p.value, Value::Scalar(n) if (lo..=hi).contains(&n)))
+        };
+        let known = match effect.as_str() {
+            "ec.blur.gaussian" => group.children.len() == 3 && number("blurriness", 0.0, 30000.0),
+            "ec.blur.fastbox" => group.children.len() == 4 && number("radius", 0.0, 3000.0) && number("iterations", 1.0, 50.0),
+            _ => false,
+        };
+        known
+            && group.get("dimensions").is_some_and(|p| matches!(p.value, Value::Enum(0..=2)))
+            && group.get("repeatEdge").is_some_and(|p| matches!(p.value, Value::Bool(_)))
+    })
+}
+
 /// Bit i is set when rectangle i owns at least one pixel after all later
 /// rectangles overwrite it. Supply up to 64 nonempty, opaque rectangles in
 /// bottom-to-top order. The caller establishes opacity and pixel alignment.
@@ -1087,12 +1111,18 @@ impl<'a> Renderer<'a> {
     /// that arithmetic for a known quantised, finite stack: subtracting infinities,
     /// adding zero to -0 and round-tripping through blend space can all change bits.
     fn identity_adjustments(&self, ctx: &EvalCtx, visible: &[&Layer]) -> bool {
-        self.aligned_solids(ctx, visible, |_, _, _| true)
+        self.aligned_solids(ctx, visible, false, |_, _, _| true)
     }
 
     /// Independent, static, quantised solids. Test each opacity and translated rectangle
     /// while its transform is available, stopping at the first mismatch.
-    fn aligned_solids(&self, ctx: &EvalCtx, visible: &[&Layer], mut accept: impl FnMut(&Layer, f64, (f64, f64, u32, u32)) -> bool) -> bool {
+    fn aligned_solids(
+        &self,
+        ctx: &EvalCtx,
+        visible: &[&Layer],
+        allow_local_blurs: bool,
+        mut accept: impl FnMut(&Layer, f64, (f64, f64, u32, u32)) -> bool,
+    ) -> bool {
         self.depth == 0
             && self.pipe.levels.is_some()
             && !self.pipe.linear
@@ -1111,8 +1141,8 @@ impl<'a> Renderer<'a> {
                     || layer.preserve_transparency
                     || layer.layer_styles().is_some()
                     || layer.masks().is_some_and(|m| !m.children.is_empty())
-                    || layer.effects().is_some_and(|fx| !fx.children.is_empty())
                     || layer.props.any_animated()
+                    || (layer.effects().is_some_and(|fx| !fx.children.is_empty()) && !(allow_local_blurs && local_solid_blurs(layer)))
                     || !s.color.iter().all(|v| v.to_bits() <= 1.0f32.to_bits())
                 {
                     return false;
@@ -1153,11 +1183,19 @@ impl<'a> Renderer<'a> {
         {
             return None;
         }
-        // A plain solid has zero buffer offset, so its layer matrix is its actual warp.
+        // Blur can spill beyond a solid's nominal extent. Never feed a
+        // blurred source rectangle into the general rectangle union proof.
+        let (front, below) = visible.split_last()?;
+        let has_effects = |layer: &&Layer| layer.effects().is_some_and(|fx| !fx.children.is_empty());
+        if has_effects(front) {
+            return None;
+        }
+        let blurred = below.iter().any(has_effects);
+        // Only the unfiltered front solid can prove full coverage here.
         let mut rects = [color::PxRect { x0: 0, y0: 0, x1: 0, y1: 0 }; MAX_SOLID_LAYERS];
         let mut count = 0;
         let mut coincident = true;
-        let eligible = self.aligned_solids(ctx, visible, |layer, opacity, (x, y, w, h)| {
+        let eligible = self.aligned_solids(ctx, visible, blurred, |layer, opacity, (x, y, w, h)| {
             if opacity != 1.0
                 || layer.switches.frame_blend != FrameBlend::Off
                 || layer.switches.sampling != effectcraft_project::Sampling::Bilinear
@@ -1169,6 +1207,9 @@ impl<'a> Renderer<'a> {
                 || y + f64::from(h) > f64::from(canvas.height)
             {
                 return false;
+            }
+            if blurred {
+                return !std::ptr::eq(layer, *front) || (x == 0.0 && y == 0.0 && w == canvas.width && h == canvas.height);
             }
             // aligned_solids proved integral translations, and both ends fit above.
             let (x0, y0) = (x as u32, y as u32);
@@ -1195,7 +1236,7 @@ impl<'a> Renderer<'a> {
         if ids.windows(2).any(|pair| pair[0] == pair[1]) {
             return None;
         }
-        Some(if coincident { 1u64 << (count - 1) } else { solid_writers(&rects[..count]) })
+        Some(if blurred || coincident { 1u64 << (visible.len() - 1) } else { solid_writers(&rects[..count]) })
     }
 
     /// Draw a comp's layers (bottom to top) into `canvas` (blending space).
