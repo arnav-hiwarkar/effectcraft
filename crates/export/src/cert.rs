@@ -473,7 +473,7 @@ impl ExactBatch {
     }
 
     fn for_movie(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64], splice: bool) -> Option<Self> {
-        if !cx.options.strict_footage || cx.options.staged_timeline || !cx.sound() || cx.kept.is_some() {
+        if !cx.options.strict_footage || cx.options.staged_timeline || !cx.sound() || cx.kept.get().is_some() {
             return None;
         }
         let job = cx.job;

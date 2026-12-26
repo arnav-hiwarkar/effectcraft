@@ -212,7 +212,7 @@ impl Cx<'_> {
         if !self.can_hold()
             || !self.job.options.strict_footage
             || self.frame_times.is_some()
-            || self.kept.is_some()
+            || self.kept.get().is_some()
             || self.choice()?.renderer != crate::JobRenderer::Cpu
             || !std::ptr::eq(comp, self.comp()?)
             || (w, h) != (comp.width, comp.height)

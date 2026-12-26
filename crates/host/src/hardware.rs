@@ -265,6 +265,8 @@ pub struct VideoHelperEncoder {
     pub options: Options,
     /// Opt in to the VT helper experiment. The original bitrate remains the software fallback.
     pub vt_quality_permille: Option<u16>,
+    /// Allow complete cached software video after a pre-render open refusal.
+    pub fallback_history: bool,
     /// Shared across every startup attempt for this movie.
     pub start_timeout: Duration,
 }
@@ -289,7 +291,14 @@ impl VideoHelperEncoder {
 
     fn configured(adapters: Vec<VideoAdapter>) -> Self {
         let load_timeout = Duration::from_secs(60);
-        Self { adapters, options: Options { load_timeout, ..Options::default() }, start_timeout: Duration::from_secs(30), vt_quality_permille: None }
+        let fallback_history = std::env::var("EFFECTCRAFT_FALLBACK_HISTORY").is_ok_and(|v| v == "1");
+        Self {
+            adapters,
+            options: Options { load_timeout, ..Options::default() },
+            start_timeout: Duration::from_secs(30),
+            vt_quality_permille: None,
+            fallback_history,
+        }
     }
 }
 
@@ -305,6 +314,10 @@ fn failure(e: VideoError) -> ExportError {
 }
 
 impl HardwareVideo for VideoHelperEncoder {
+    fn fallback_history(&self) -> bool {
+        self.fallback_history
+    }
+
     fn open<'a>(&'a self, r: &HardwareRequest, stop: Option<&'a AtomicBool>) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         running(stop)?;
         if self.vt_quality_permille.is_some_and(|q| !(1..=1000).contains(&q)) {

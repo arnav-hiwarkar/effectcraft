@@ -582,7 +582,8 @@ pub(crate) struct Cx<'a> {
     /// Busy time per stage, for the log's timing line (#3713).
     phases: Phases,
     /// What earlier exports encoded, and this one ([`crate::kept`]).
-    pub(crate) kept: Option<crate::kept::Kept<'a>>,
+    /// External requests leave this empty until an eligible open refusal.
+    pub(crate) kept: std::sync::OnceLock<crate::kept::Kept<'a>>,
 }
 
 /// The stages of a job whose busy time is measured.
@@ -775,13 +776,11 @@ impl<'a> Cx<'a> {
             passed_through: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             frontier_pictures: None,
-            // (a log of every frame's time wants every frame rendered)
-            // A helper owns all predictions and rate history. Never inspect or publish
-            // cached software packets on that request, even when open declines it.
+            // Only built-in encoders may inspect or publish cached packets.
             kept: if job.options.log == RenderLog::PlusPerFrameInfo || (job.options.hardware.is_some() && crate::hardware::takes(job.output.format)) {
-                None
+                Default::default()
             } else {
-                crate::kept::Kept::new(job)
+                crate::kept::Kept::new(job).map_or_else(Default::default, std::sync::OnceLock::from)
             },
         };
         if let Some(c) = cx.fixed_choice(std::env::var(RENDERER_ENV).ok().as_deref()) {
@@ -833,6 +832,7 @@ impl<'a> Cx<'a> {
 
     /// Where the job's time went, for the render log and the [`crate::Report`].
     pub(crate) fn timing(&self, wall: f64, frames: u64) -> RenderTiming {
+        let reused_frames = self.kept.get().map_or(0, |k| k.reused.load(std::sync::atomic::Ordering::Relaxed));
         RenderTiming {
             wall_seconds: wall,
             render_seconds: self.phases.seconds(Stage::Render),
@@ -844,11 +844,14 @@ impl<'a> Cx<'a> {
             frames_per_second: if wall > 0.0 { frames as f64 / wall } else { 0.0 },
             renderer: self.choice().filter(|_| self.passed_through.get().is_none()).map_or_else(|| "none was needed".to_string(), |c| self.describe(&c)),
             gpu_fallback_frames: self.gpu_fallback_frames.load(std::sync::atomic::Ordering::Relaxed),
-            reused_frames: self.kept.as_ref().map_or(0, |k| k.reused.load(std::sync::atomic::Ordering::Relaxed)),
+            reused_frames,
             encoder: if let Some(method) = self.passed_through.get() {
                 format!("{}, intermediate passthrough ({method})", self.job.output.prores_profile.label())
             } else {
                 let mut label = describe_encoder(self.job.output, self.hardware.get());
+                if frames > 0 && reused_frames == frames && matches!(self.hardware.get(), Some(Err(_))) && crate::hardware::takes(self.job.output.format) {
+                    label.push_str(", complete cached software video reused");
+                }
                 if let Some(png @ crate::sequence_encode::Png::Level(_)) = self.png.get() {
                     label.push_str(&format!(", {}", png.description()));
                 }
@@ -1172,7 +1175,7 @@ impl<'a> Cx<'a> {
     /// One immutable picture for the entire interval. Both shared callers keep
     /// their packer fixed for the life of Held. No converted sample changes place.
     fn certified_picture<T: Picture>(&self, comp: &Comp, ks: &[u64], before: Option<&Last<T>>, renderer: &Renderer<'_>, input: T::Packing) -> Option<Last<T>> {
-        if !self.can_hold() || self.kept.is_some() || !std::ptr::eq(comp, self.comp()?) || self.choice()?.renderer != crate::JobRenderer::Cpu {
+        if !self.can_hold() || self.kept.get().is_some() || !std::ptr::eq(comp, self.comp()?) || self.choice()?.renderer != crate::JobRenderer::Cpu {
             return None;
         }
         let first = *ks.first()?;
@@ -1279,7 +1282,7 @@ impl<'a> Cx<'a> {
             // (parts and whole frames side by side: one after the other would leave cores idle)
             let part_of = |k: u64| draw.iter().find_map(|(first, d)| if let Damage::Rect(rect) = d { (*first == k).then_some(*rect) } else { None });
             let logged = |k: u64, draw: &dyn Fn(&Renderer) -> Result<T, Vec<u8>>| {
-                let Some(log) = self.kept.as_ref().map(|k| k.log()) else { return draw(r) };
+                let Some(log) = self.kept.get().map(|k| k.log()) else { return draw(r) };
                 let px = {
                     let mut own = self.renderer_on(on);
                     own.reads = Some(&log);
@@ -1340,7 +1343,7 @@ impl<'a> Cx<'a> {
             if !matches!(new, Damage::Rect(_)) || run.len() != 1 || last.is_none() {
                 history = T::History::default();
             }
-            if let (Some(kept), Some(first)) = (&self.kept, run.first()) {
+            if let (Some(kept), Some(first)) = (self.kept.get(), run.first()) {
                 // A frame shown again or drawn in part is made of the one before, too.
                 files = match (new, kept.files(*first), files) {
                     (Damage::Nothing, _, before) => before,
@@ -1647,7 +1650,7 @@ impl<'a> Cx<'a> {
     /// Keep field weaving and dependency accounting common to both output paths.
     async fn render_sample(&self, comp: &Comp, i: u64, on: crate::JobRenderer) -> Image {
         let gpu = on == crate::JobRenderer::Gpu && self.job.accel.is_some();
-        let log = self.kept.as_ref().map(|k| k.log());
+        let log = self.kept.get().map(|k| k.log());
         let (img, lost) = match self.job.settings.sample(comp, i) {
             FrameSample::Progressive(t) => self.render_at(t, on, log.as_ref()).await,
             FrameSample::Fields { first, second, upper_first } => {
@@ -1675,7 +1678,7 @@ impl<'a> Cx<'a> {
 
     /// Output frame `i` was drawn from the files of `log`.
     fn note_reads(&self, i: u64, log: Option<ReadLog>) {
-        if let (Some(kept), Some(log)) = (&self.kept, log) {
+        if let (Some(kept), Some(log)) = (self.kept.get(), log) {
             kept.note(i, log.into_files());
         }
     }
@@ -1723,7 +1726,7 @@ impl<'a> Cx<'a> {
     /// does not distinguish the rounding at a GPU half-code boundary.
     fn plane_source(&self, input: Input) -> Option<PlaneSource> {
         if let Input::Surface { format, lease: true } = input
-            && self.kept.is_none()
+            && self.kept.get().is_none()
             && self.job.accel.is_some()
             && (format != SurfaceFormat::P010Le || self.project.settings.bit_depth != BitDepth::Bpc8)
         {
@@ -1731,7 +1734,7 @@ impl<'a> Cx<'a> {
         }
         match input.planar() {
             Input::Yuv420(to) => Some(PlaneSource::Rgb8(to)),
-            Input::Main10 { .. } if self.project.settings.bit_depth != BitDepth::Bpc8 && self.kept.is_none() && self.job.accel.is_some() => {
+            Input::Main10 { .. } if self.project.settings.bit_depth != BitDepth::Bpc8 && self.kept.get().is_none() && self.job.accel.is_some() => {
                 Some(PlaneSource::Main10)
             }
             _ => None,
@@ -1765,7 +1768,7 @@ impl<'a> Cx<'a> {
         // Above 8 bpc the colour is dithered on its way to 8 bits, as in `Cx::pixels` (#2022). The
         // project's depth already includes Render Settings ▸ Color Depth.
         let to = Yuv420 { dither: self.project.settings.bit_depth != BitDepth::Bpc8, ..to };
-        let Some(log) = self.kept.as_ref().map(|k| k.log()) else {
+        let Some(log) = self.kept.get().map(|k| k.log()) else {
             return accel.comp_frame_yuv420(&r, self.job.comp, t, comp.background, to).map(PendingPicture::Planar);
         };
         let planes = {
@@ -2089,7 +2092,7 @@ impl<'a> Cx<'a> {
             }
             shared.push(Arc::new(Frame420::Bits8(planes)));
         }
-        if let Some(kept) = &self.kept {
+        if let Some(kept) = self.kept.get() {
             // Snapshot before recording any duplicates. A missing read log
             // cannot stand in for a known empty one, even on generated art.
             let files = firsts.iter().map(|&k| kept.files(k)).collect::<Option<Vec<_>>>()?;
@@ -2111,7 +2114,7 @@ impl<'a> Cx<'a> {
         (self.can_hold()
             && self.job.options.strict_footage
             && self.frame_times.is_none()
-            && self.kept.is_none()
+            && self.kept.get().is_none()
             && self.choice()?.renderer == crate::JobRenderer::Cpu
             && std::ptr::eq(comp, self.comp()?)
             && (w, h) == (comp.width, comp.height)
@@ -4768,7 +4771,7 @@ mod tests {
         let [Pixels::Held420(left), Pixels::Held420(middle), Pixels::Held420(right)] = batch.as_slice() else { panic!("missing kept poses") };
         assert!(Arc::ptr_eq(left, right));
         assert_eq!((left, middle, right), (a, b, c));
-        let reads = kept_cx.kept.as_ref().unwrap();
+        let reads = kept_cx.kept.get().unwrap();
         assert_eq!(reads.files(0).unwrap().since(), reads.files(8).unwrap().since());
         assert!(reads.files(4).is_some());
     }

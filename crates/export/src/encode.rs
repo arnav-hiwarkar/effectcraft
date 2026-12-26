@@ -1535,12 +1535,12 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
 
 /// None only for a proven pre-dispatch refusal, before progress, output or
 /// companions. A missing first packet says nothing about submitted input.
-async fn movie_attempt(
-    job: &Cx<'_>,
+async fn movie_attempt<'a>(
+    job: &Cx<'a>,
     comp: &Comp,
     st: &mut State<'_>,
     companions: &mut Option<&mut dyn Av1Muxes>,
-    setup: MovieSetup<'_>,
+    setup: MovieSetup<'a>,
 ) -> Result<Option<Report>> {
     let fmt = job.output.format;
     let MovieSetup { tracks, channels, codes, span_end, mut cursor, samples, keyint, external, mut reuse, even, beside, limits, window } = setup;
