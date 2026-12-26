@@ -78,9 +78,7 @@ pub(super) fn matte_for(r: &Renderer, ctx: &EvalCtx, layer: &Layer, out: (u32, u
     let tm = layer.track_matte?;
     let m = ctx.comp.layer(tm.layer).filter(|m| m.id != layer.id)?;
     let (img, x, y) = if !m.is_3d() {
-        let (landing, _) = r.placed_matte(ctx, m, out);
-        let rect = landing.rect();
-        (landing.image, rect.x0, rect.y0)
+        r.matte_landing(ctx, m, out)
     } else if m.is_active_at(ctx.time) {
         // A projected provider still needs its own camera and lighting.
         let mut solo = m.clone();
