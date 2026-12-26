@@ -543,3 +543,53 @@ fn echoes_of_a_mostly_empty_precomp_match_and_take_less_memory() {
     assert!(worst <= 1e-4, "{worst}");
     assert!(some < all, "{some} of {all} bytes");
 }
+
+#[test]
+fn a_parented_matte_shutter_keeps_the_blurred_mask_edge_on_a_moving_fill() {
+    use effectcraft_project::Sampling;
+
+    let (mut p, cid, comp) = setup();
+    let end = Tick::from_seconds_f64(1.0);
+    let moving = |from, to| vec![Keyframe::new(Tick::ZERO, Value::Vec3(from)), Keyframe::new(end, Value::Vec3(to))];
+    let mut parent = solid(&mut p, &comp, [1.0; 3], 200, 100);
+    parent.switches.video = false;
+    parent.props.prop_mut("transform/position").unwrap().keys = moving([5.25, 30.0, 0.0], [195.25, 70.0, 0.0]);
+    let mut matte = solid(&mut p, &comp, [0.9, 0.5, 0.1], 200, 100);
+    matte.parent = Some(parent.id);
+    matte.switches.video = false;
+    matte.switches.motion_blur = true;
+    matte.switches.sampling = Sampling::Bicubic;
+    matte.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(71.0);
+    let hole = build::mask(&mut Ids(&mut p.next_id), "Hole", ShapePath::rect([70.0, 50.0], 60.5, 64.0), MaskMode::Subtract, [0; 3]);
+    matte.props.sub_mut("masks").unwrap().children.push(hole.into());
+    add_effect_200(&mut p, &mut matte, "ec.blur.gaussian", &[("blurriness", Value::Scalar(5.0))]);
+    let mut fill = solid(&mut p, &comp, [0.1, 0.4, 0.8], 25, 13);
+    fill.switches.motion_blur = true;
+    fill.props.prop_mut("transform/position").unwrap().keys = moving([151.5, 40.0, 0.0], [48.0, 60.0, 0.0]);
+    let c = p.comp_mut(cid).unwrap();
+    c.enable_motion_blur = true;
+    c.layers.extend([parent, matte, fill]);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(0.5));
+    let matte = &ctx.comp.layers[1];
+    let mut layer = ctx.comp.layers[2].clone();
+    for l in [matte, &layer] {
+        assert!(r.placement(&ctx, l, &r.layer_buf(&ctx, l).unwrap()).matrices.len() > 1);
+    }
+    let backdrop = crate::Image::filled(200, 100, [0.2, -0.0, -0.1, 0.63]);
+    for kind in [MatteKind::Alpha, MatteKind::AlphaInverted, MatteKind::Luma, MatteKind::LumaInverted] {
+        layer.track_matte = Some(TrackMatte { layer: matte.id, kind });
+        for (mode, preserve) in [(BlendMode::Normal, false), (BlendMode::Screen, true)] {
+            layer.blend_mode = mode;
+            layer.preserve_transparency = preserve;
+            let (mut actual, mut full) = (backdrop.clone(), backdrop.clone());
+            let mut iso = crate::Image::new(200, 100);
+            let st = r.styled_to_blend(r.styled(&ctx, &layer, None).unwrap());
+            r.place(&ctx, &layer, &st.body, &mut iso, BlendMode::Normal, 1.0);
+            r.composite_iso(&ctx, &layer, iso, &mut full, ctx.opacity(&layer) as f32);
+            r.draw_layer(&ctx, &layer, &mut actual, false);
+            assert_ne!(full.data, backdrop.data);
+            assert!(actual.data.iter().zip(&full.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{kind:?} {mode:?}");
+        }
+    }
+}

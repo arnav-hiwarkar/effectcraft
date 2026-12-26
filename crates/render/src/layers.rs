@@ -964,12 +964,7 @@ impl<'a> Renderer<'a> {
     /// What [`Self::place_changed`] draws on transparent black in Normal mode, and its origin.
     fn isolated_crop(&self, size: (u32, u32), pl: &Placement, buf: &Buf, opacity: f32) -> Option<(Image, u32, u32)> {
         if pl.matrices.len() != 1 {
-            // A shutter's weighted sum is blended after it, once.
-            let sum = WarpOpts { sampling: pl.sampling, ..Default::default() };
-            let (acc, x, y) = WarpSource::new(&buf.img).isolated(size, &pl.matrices, &sum)?;
-            let mut img = Image::new(acc.width, acc.height);
-            img.blend_from(&acc, BlendMode::Normal, opacity, 0);
-            return Some((img, x, y));
+            return shutter_crop(size, pl, &buf.img, opacity, None);
         }
         let opts = WarpOpts { sampling: pl.sampling, opacity, clip: self.clip.map(|c| c.to_rect()), ..Default::default() };
         WarpSource::new(&buf.img).isolated(size, &pl.matrices, &opts)
@@ -985,7 +980,11 @@ impl<'a> Renderer<'a> {
         {
             let mo = ctx.opacity(m) as f32;
             let pl = self.placement(ctx, m, &buf);
-            if let Some((img, left, top)) = self.isolated_crop(size, &pl, &buf, mo) {
+            // Only restrict the final warp. Both buffers already include masks and
+            // effect reach, and both placements include the full parent motion.
+            let window = color::PxRect { x0: x, y0: y, x1: x + iso.width, y1: y + iso.height };
+            let isolated = self.isolated_crop(size, &pl, &buf, mo).or_else(|| matte_shutter_crop(size, &pl, &buf.img, mo, window));
+            if let Some((img, left, top)) = isolated {
                 (img, left, top, None)
             } else {
                 let mut img = Image::new(size.0, size.1);
@@ -1632,6 +1631,42 @@ fn warp_stack(
     }
 }
 
+/// Keep the original sampling origin and denominator, even for shutter
+/// samples missing the window entirely. Apply opacity once after averaging.
+fn shutter_crop(size: (u32, u32), pl: &Placement, src: &Image, opacity: f32, window: Option<color::PxRect>) -> Option<(Image, u32, u32)> {
+    let sum = WarpOpts { sampling: pl.sampling, clip: window.map(color::PxRect::to_rect), ..Default::default() };
+    let (acc, x, y) = WarpSource::new(src).isolated(size, &pl.matrices, &sum)?;
+    let mut img = Image::new(acc.width, acc.height);
+    img.blend_from(&acc, BlendMode::Normal, opacity, 0);
+    Some((img, x, y))
+}
+
+/// A large matte shutter refused ordinary isolation. A small foreground only
+/// needs the matte within its own landing, provided the omitted pixels cannot
+/// turn transparent black into NaNs (see `matte_bounds_safe`).
+fn matte_shutter_crop(size: (u32, u32), pl: &Placement, src: &Image, opacity: f32, window: color::PxRect) -> Option<(Image, u32, u32)> {
+    let area = u64::from(size.0) * u64::from(size.1);
+    if pl.matrices.len() < 2
+        || !(0.0..=1.0).contains(&opacity)
+        || !window.within(size.0, size.1)
+        || u64::from(window.x1 - window.x0) * u64::from(window.y1 - window.y0) > area / 4
+        || u64::from(src.width) * u64::from(src.height) > area.saturating_mul(2)
+    {
+        return None;
+    }
+    // Bound both directions to leave headroom for pixel coordinates. Even
+    // finite f32 channels near MAX can overflow during interpolation. Allow
+    // the full half-float range, including HDR, with ample room for filtering,
+    // shutter summation, Normal over transparent black and luma in f32.
+    let bounded = |m: &Mat3| m.is_affine() && m.0.iter().flatten().all(|v| v.abs() <= 1e12);
+    if !pl.matrices.iter().all(|m| bounded(m) && m.inverse().as_ref().is_some_and(bounded))
+        || !src.data.par_iter().with_min_len(4096).all(|p| p.iter().all(|v| v.abs() <= 65_504.0))
+    {
+        return None;
+    }
+    shutter_crop(size, pl, src, opacity, Some(window))
+}
+
 fn apply_matte_pixel(p: &mut [f32; 4], q: [f32; 4], kind: MatteKind) {
     let k = match kind {
         MatteKind::Alpha => q[3],
@@ -1813,5 +1848,34 @@ fn narrow(footprint: Region, drawn: Option<[u32; 4]>) -> Region {
             let q = color::PxRect { x0: r.x0.max(f.x0), y0: r.y0.max(f.y0), x1: r.x1.min(f.x1), y1: r.y1.min(f.y1) };
             if q.x0 >= q.x1 || q.y0 >= q.y1 { Region::Empty } else { Region::Rect(q) }
         }
+    }
+}
+
+#[cfg(test)]
+mod matte_shutter_tests {
+    use super::*;
+
+    #[test]
+    fn missed_samples_still_count_and_unsafe_pixels_outside_the_window_force_full_placement() {
+        let mut src = Image::filled(101, 57, [0.3, 0.5, 0.7, 1.0]);
+        let mut pl = Placement {
+            matrices: vec![Mat3::IDENTITY, Mat3::translate(vec2(80.0, 0.0))],
+            sampling: effectcraft_raster::Sampling::Bilinear,
+            seed: 0,
+        };
+        let size = (src.width, src.height);
+        let window = color::PxRect { x0: 34, y0: 13, x1: 48, y1: 22 };
+        assert!(shutter_crop(size, &pl, &src, 0.75, None).is_none());
+        let (small, x, y) = matte_shutter_crop(size, &pl, &src, 0.75, window).unwrap();
+        assert!(x >= window.x0 && y >= window.y0 && x + small.width <= window.x1 && y + small.height <= window.y1);
+        assert!(!small.is_empty());
+        assert!(small.data.iter().all(|p| p[3] == 0.75 * 0.5));
+        for bad in [f32::NAN, f32::INFINITY, f32::MAX] {
+            src.data[0][1] = bad;
+            assert!(matte_shutter_crop(size, &pl, &src, 0.75, window).is_none());
+        }
+        src.data[0][1] = 0.5;
+        pl.matrices.push(Mat3::scale(vec2(0.0, 1.0)));
+        assert!(matte_shutter_crop(size, &pl, &src, 0.75, window).is_none());
     }
 }
