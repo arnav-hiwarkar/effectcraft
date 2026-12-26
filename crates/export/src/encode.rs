@@ -7,6 +7,7 @@ mod aac_worker;
 mod even;
 mod period_packets;
 pub(crate) mod priors;
+mod rows;
 mod surface;
 
 use std::borrow::Cow;
@@ -250,6 +251,15 @@ pub(crate) fn patch_420_8(old: &Planes<u8>, part: &[u8], rect: PxRect, w: u32) -
 
 impl crate::pipeline::Picture for Pixels {
     type History = crate::prior::Probe;
+    type Packing = Input;
+
+    fn from_bytes(input: Input, rgba: Vec<u8>, (w, h): (u32, u32)) -> Self {
+        input.of_rgba8(rgba, w, h)
+    }
+
+    fn from_rows(input: Input, rows: &effectcraft_render::ByteRows<'_>, size: (u32, u32)) -> Option<Self> {
+        rows::pack(input, rows, size)
+    }
 
     fn patch_frame(self: &Arc<Self>, part: Vec<u8>, rect: PxRect, size: (u32, u32), k: u64, history: &mut Self::History) -> Option<Arc<Self>> {
         if !matches!(self.as_ref(), Pixels::Yuv420(..)) {
@@ -303,6 +313,11 @@ pub(crate) trait Av1Muxes: Send {
 }
 
 pub(crate) trait VideoEncoder: Send {
+    /// Affirmative transport evidence after an external encoder error only.
+    fn no_input_dispatched(&self) -> bool {
+        false
+    }
+
     fn webm_private(&self) -> Option<Vec<u8>> {
         None
     }
@@ -1155,6 +1170,22 @@ impl MovieAudio {
         Ok(())
     }
 
+    fn finish(&mut self, job: &Cx, mux: &mut Writer, samples: u64) -> Result<()> {
+        self.drain(job, mux)?;
+        // Each write is timed before its error is passed on: a failed export's line keeps the time.
+        if let Some((Audio::Aac(e), at)) = self.track.as_mut() {
+            audio_step(job, mux, *at, || {
+                let tail = e.flush();
+                let expected = (samples + u64::from(e.priming_samples())).div_ceil(u64::from(AAC_FRAME));
+                if e.stats().frames != expected {
+                    return Err(enc("AAC drain does not cover the selected edit and priming exactly"));
+                }
+                Ok(tail.into_iter().map(|au| (au, AAC_FRAME)).collect())
+            })?;
+        }
+        Ok(())
+    }
+
     fn until(&mut self, job: &Cx, mux: &mut Writer, until: Tick, cursor: &mut i64) -> Result<()> {
         let (sr, chans, afmt) = (self.sr, self.chans, self.afmt);
         if self.track.is_none() {
@@ -1240,7 +1271,7 @@ struct MovieSetup<'a> {
     window: crate::admission::Window<'static>,
 }
 
-fn prepare_movie<'a>(job: &Cx<'a>, comp: &Comp, w: u32, h: u32, total: u64) -> Result<MovieSetup<'a>> {
+fn prepare_movie<'a>(job: &Cx<'a>, comp: &Comp, w: u32, h: u32, total: u64, try_external: bool) -> Result<MovieSetup<'a>> {
     let rate = job.settings.rate(comp);
     let fmt = job.output.format;
     let channels = match job.output.channels {
@@ -1263,10 +1294,20 @@ fn prepare_movie<'a>(job: &Cx<'a>, comp: &Comp, w: u32, h: u32, total: u64) -> R
     let samples = (span_end.to_units_floor(i64::from(sr)) - cursor).max(0) as u64;
     let with_audio = requested && samples > 0;
     let movie_ts = movie_clock(rate, with_audio.then_some(sr))?;
+    // Silent ProRes has no track edit. Keep the original MOV header clock
+    // when it represents the complete duration exactly. Sample timing always
+    // uses the native track clock, including for fractional frame rates.
+    let movie_ts = if fmt == OutputFormat::ProRes && !with_audio {
+        let default = WriterOptions::new(brand).movie_timescale;
+        let ticks = u128::from(total) * rate.den as u128 * u128::from(default);
+        if ticks.is_multiple_of(rate.num as u128) { default } else { movie_ts }
+    } else {
+        movie_ts
+    };
     let prepared = with_audio.then(|| prepare_audio(brand, job.output, samples, movie_ts)).transpose()?;
     let prores = (fmt == OutputFormat::ProRes).then_some(job.output.effective_prores_profile());
     let keyint = job.output.keyint(rate.as_f64());
-    let external = crate::hardware::open(job, w, h, rate, codes)?;
+    let external = if try_external { crate::hardware::open(job, w, h, rate, codes)? } else { None };
     // Frame reuse compares each frame with the previous one, so its frames encode one at a time.
     let reuse = if external.is_none() { Reuse::<Packet>::new(job, w, h, total, window.frames) } else { None };
     let mov = if brand == Brand::Mov && reuse.is_none() {
@@ -1350,7 +1391,7 @@ fn movie_runs<'c, 'a>(job: &'c Cx<'a>, comp: &'c Comp, tracks: &MovieTracks, key
         && job.options.kept.is_none()
         && job.options.hardware.is_none()
         && encoder.repeatable_interval() == Some(keyint)
-        && let Some(store) = job.timed(Stage::Render, || period_packets::PeriodPackets::new(job, comp, total, keyint, splice))
+        && let Some(mut store) = job.timed(Stage::Render, || period_packets::PeriodPackets::new(job, comp, total, keyint, splice))
         && let Some(end) = store.next_hit()
     {
         fresh_end = end;
@@ -1389,30 +1430,40 @@ fn replay_groups(
     Ok(total)
 }
 
-/// The last AAC packets, which must cover the selected edit exactly.
-fn finish_aac(job: &Cx, mux: &mut Writer, audio: &mut MovieAudio, samples: u64) -> Result<()> {
-    let Some((Audio::Aac(e), at)) = audio.track.as_mut() else { return Ok(()) };
-    audio_step(job, mux, *at, || {
-        let tail = e.flush();
-        let expected = (samples + u64::from(e.priming_samples())).div_ceil(u64::from(AAC_FRAME));
-        if e.stats().frames != expected {
-            return Err(enc("AAC drain does not cover the selected edit and priming exactly"));
-        }
-        Ok(tail.into_iter().map(|au| (au, AAC_FRAME)).collect())
-    })
+type MovieGops<'a> = crate::gop::Gops<Box<dyn VideoEncoder + 'a>, Vec<Packet>>;
+
+/// Fixed across fresh runs, including restarts on the far side of a cached group.
+/// Keep the original thread limits even if the caller resumes on a different pool.
+struct MovieEncoders {
+    w: u32,
+    h: u32,
+    rate: FrameRate,
+    codes: Codes,
+    channels: Channels,
+    keyint: u32,
+    even: bool,
+    threads: Option<usize>,
+    gop_pool: usize,
 }
 
-pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>, mut companions: Option<&mut dyn Av1Muxes>) -> Result<Report> {
-    let total = st.total;
-    let fmt = job.output.format;
-    let MovieSetup { tracks, channels, codes, span_end, mut cursor, samples, keyint, external, mut reuse, even, beside, limits, window } =
-        prepare_movie(job, comp, w, h, total)?;
-    let MovieTracks { rate, brand, movie_ts, .. } = tracks;
-    let with_audio = tracks.audio.is_some();
-    let workers = limits.mov;
-    let make_encoder = |end: u64| -> Result<Box<dyn VideoEncoder + '_>> {
+impl MovieEncoders {
+    // Check on each batch because the render backend can change after admission.
+    // The handoff needs a dedicated encoder pool and cannot retain input read logs.
+    fn streaming(&self, job: &Cx, comp: &Comp, beside: &Beside, input: Input, brand: Brand, frames: u64) -> Option<Input> {
+        (matches!(input.planar(), Input::Yuv420(_) | Input::Main10 { .. })
+            && brand == Brand::Mp4
+            && self.channels == Channels::Rgb
+            && job.options.kept.is_none()
+            && frames > 1
+            && job.stream_planes(beside, comp, (self.w, self.h), input))
+        .then_some(input)
+    }
+
+    fn make<'a>(&self, job: &Cx<'a>, end: u64) -> Result<Box<dyn VideoEncoder + 'a>> {
+        let Self { w, h, rate, codes, channels, keyint, even, threads, .. } = *self;
+        let om = job.job.output;
+        let fmt = om.format;
         if even {
-            let (om, threads) = (job.output, limits.h264);
             let make: even::Make<'_> = Box::new(move || -> Result<Box<dyn VideoEncoder + '_>> {
                 Ok(match fmt {
                     OutputFormat::H264 => Box::new(H264::one_group(w, h, rate, om, codes, threads)?),
@@ -1422,40 +1473,83 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
             return Ok(Box::new(even::EvenGroups::new(make, keyint, end)?));
         }
         Ok(match fmt {
-            OutputFormat::H264 => Box::new(H264::new(w, h, rate, job.output, codes, limits.h264)?),
-            OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::new(w, h, rate, job.output, codes, end, job.job.options.stop)?),
-            OutputFormat::Av1 => Box::new(crate::hevc_av1::Av1::new(w, h, rate, job.output, codes)?),
+            OutputFormat::H264 => Box::new(H264::new(w, h, rate, om, codes, threads)?),
+            OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::new(w, h, rate, om, codes, end, job.job.options.stop)?),
+            OutputFormat::Av1 => Box::new(crate::hevc_av1::Av1::for_job(job, w, h, rate, codes)?),
             OutputFormat::Uncompressed => Box::new(crate::uncompressed::Raw::new(w, h, channels == Channels::Rgba)?),
-            _ => Box::new(ProRes::new(w, h, job.output.effective_prores_profile(), channels, prores_colr(codes))),
+            _ => Box::new(ProRes::new(w, h, om.effective_prores_profile(), channels, prores_colr(codes))),
         })
-    };
-    let new_gops = |frames: std::ops::Range<u64>| {
-        // A restart on a larger Rayon pool could otherwise exceed the
-        // original lane reservation. Never change lanes within a run.
-        if limits.gop_pool == usize::MAX || (limits.gop_pool > 0 && rayon::current_num_threads() <= limits.gop_pool) {
-            crate::gop::Gops::new(job, keyint, w, h, frames.clone(), || make_encoder(frames.end))
+    }
+
+    fn groups<'a>(&self, job: &Cx<'a>, frames: std::ops::Range<u64>) -> Result<MovieGops<'a>> {
+        let end = frames.end;
+        if self.gop_pool == usize::MAX || (self.gop_pool > 0 && rayon::current_num_threads() <= self.gop_pool) {
+            crate::gop::Gops::new(job, self.keyint, self.w, self.h, frames, || self.make(job, end))
         } else {
-            Ok(crate::gop::Gops::serial(vec![make_encoder(frames.end)?]))
+            Ok(crate::gop::Gops::serial(vec![self.make(job, end)?]))
         }
-    };
-    // MP4 takes whole closed GOPs in turn where it can ([`crate::gop`]); MOV frames are independent.
-    let mut gops = if let Some(encoder) = external {
-        // The helper has a single continuous state. Cx excluded packet replay before open,
-        // so the only run spans the entire movie and cannot restart on a software encoder.
-        let stream: Box<dyn VideoEncoder + '_> = Box::new(encoder);
-        crate::gop::Gops::serial(vec![stream])
-    } else if brand == Brand::Mov {
-        crate::gop::Gops::serial((0..workers).map(|_| make_encoder(total)).collect::<Result<Vec<_>>>()?)
-    } else {
-        new_gops(0..total)?
-    };
+    }
+
+    fn start<'a>(&self, job: &Cx<'a>, tracks: &MovieTracks, workers: usize, external: Option<crate::hardware::Hardware<'a>>) -> Result<MovieGops<'a>> {
+        if let Some(encoder) = external {
+            // The helper owns one continuous stream. Admission excluded replay before open.
+            let stream: Box<dyn VideoEncoder + '_> = Box::new(encoder);
+            Ok(crate::gop::Gops::serial(vec![stream]))
+        } else if tracks.brand == Brand::Mov {
+            // MOV frames are independent.
+            Ok(crate::gop::Gops::serial((0..workers).map(|_| self.make(job, tracks.total)).collect::<Result<Vec<_>>>()?))
+        } else {
+            self.groups(job, 0..tracks.total)
+        }
+    }
+}
+
+pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>, mut companions: Option<&mut dyn Av1Muxes>) -> Result<Report> {
+    // A declined attempt has dropped the provider, grants, speculative frames
+    // and GPU leases. Readmit from scratch for the built-in encoder's input.
+    for try_external in [true, false] {
+        check_movie_stop(job)?;
+        let setup = prepare_movie(job, comp, w, h, st.total, try_external)?;
+        let receipt = setup.external.as_ref().map(crate::hardware::Hardware::receipt);
+        let result = movie_attempt(job, comp, st, &mut companions, setup).await;
+        let result = match result {
+            Ok(None) => continue,
+            Ok(Some(report)) => Ok(report),
+            Err(error) => Err(error),
+        };
+        // Also retain the attempted encoder in diagnostics on terminal failure.
+        if let Some(receipt) = receipt {
+            job.note_hardware(Ok(receipt));
+        }
+        return result;
+    }
+    Err(enc("built-in movie encoder declined the export"))
+}
+
+/// None only for a proven pre-dispatch refusal, before progress, output or
+/// companions. A missing first packet says nothing about submitted input.
+async fn movie_attempt(
+    job: &Cx<'_>,
+    comp: &Comp,
+    st: &mut State<'_>,
+    companions: &mut Option<&mut dyn Av1Muxes>,
+    setup: MovieSetup<'_>,
+) -> Result<Option<Report>> {
+    let fmt = job.output.format;
+    let MovieSetup { tracks, channels, codes, span_end, mut cursor, samples, keyint, external, mut reuse, even, beside, limits, window } = setup;
+    let MovieTracks { rate, brand, movie_ts, total, w, h, .. } = tracks;
+    let using_external = external.is_some();
+    let with_audio = tracks.audio.is_some();
+    let workers = limits.mov;
+    let encoders = MovieEncoders { w, h, rate, codes, channels, keyint, even, threads: limits.h264, gop_pool: limits.gop_pool };
+    let mut gops = encoders.start(job, &tracks, workers, external)?;
     let MovieRuns { plan, stream, mut fresh_end, mut capture } = movie_runs(job, comp, &tracks, keyint, even, gops.first().as_ref())?;
     let mut runs = Runs::new(stream.as_ref(), total, plan.ahead(window.frames));
     let first_run = Some(runs.next(0)).filter(|part| !part.replay()).map(|part| part.end.min(fresh_end));
     match first_run {
         Some(end) if end < total && brand == Brand::Mp4 => {
             drop(gops);
-            gops = new_gops(0..end)?;
+            gops = encoders.groups(job, 0..end)?;
         }
         Some(_) => {}
         None => reuse = None,
@@ -1497,20 +1591,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let producer = priors::Producer::new(job, comp, (w, h));
     let mut repeats = Repeats::new(fmt, job.project.settings.bit_depth, job.options.strict_footage, rayon::current_num_threads());
     repeats.producer = producer.as_ref();
-    // Only a dedicated encode pool can wait for maps. Never cross a replay
-    // boundary, or use this handoff for a job that must retain input read logs.
-    let streaming = || match input.planar() {
-        Input::Yuv420(_) | Input::Main10 { .. }
-            if brand == Brand::Mp4
-                && channels == Channels::Rgb
-                && job.options.kept.is_none()
-                && window.frames > 1
-                && job.stream_planes(beside, comp, (w, h), input) =>
-        {
-            Some(input)
-        }
-        _ => None,
-    };
+    let streaming = || encoders.streaming(job, comp, beside, input, brand, window.frames);
     // Single-stream encoders overlap each batch with the next render.
     let first_end = window.movie_end(0, run_end);
     let cq = |enc: &mut Box<dyn VideoEncoder + '_>, px: &Pixels, k| priors::submit(producer.as_ref(), enc.as_mut(), px, k).map(gop_packets);
@@ -1538,6 +1619,14 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
                 Ok(pending)
             })
             .await?;
+        if let Err(ExportError::Encode(why)) = &pending
+            && using_external
+            && gops.first().no_input_dispatched()
+        {
+            check_movie_stop(job)?;
+            job.note_hardware(Err(format!("before first frame dispatch: {why}")));
+            return Ok(None);
+        }
         let pending = pending?;
         // Keep only the last input until its sample is written. Reject oversized
         // pairs now so they never extend an input's lifetime through track setup.
@@ -1560,7 +1649,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let mut mux: Writer = mux?;
     let (vt, mut audio) = tracks.add(job, comp, gops.first().as_ref(), &mut mux)?;
 
-    if let Some(outputs) = &mut companions
+    if let Some(outputs) = companions.as_deref_mut()
         && let Some(private) = gops.first().webm_private()
     {
         outputs.open(job, &private);
@@ -1576,7 +1665,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
                     }
                     mux.write_sample(vt, WriteSample { data: &p.data, duration: rate.den as u32, composition_offset: p.cto, is_sync: p.key })
                         .map_err(mux_err)?;
-                    if let Some(outputs) = &mut companions {
+                    if let Some(outputs) = companions.as_deref_mut() {
                         outputs.sample(job, p, &window);
                     }
                 }
@@ -1597,7 +1686,8 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         Ok(())
     };
     write_video(&mut audio, &mut mux, &pending, first_end, &mut capture)?;
-    reuse = reuse.zip(seed).zip(pending.pop()).and_then(|((slot, rgba), packet)| {
+    reuse = reuse.zip(seed).and_then(|(slot, rgba)| {
+        let packet = pending.pop()?;
         let capacity = packet.data.capacity();
         slot.replacement(rgba, packet, capacity)
     });
@@ -1630,10 +1720,10 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
                 // Run the ordinary final flush through runs.ended(total).
                 continue;
             }
-            // On any refusal restart fresh through EOF. Otherwise both types of
+            // Invalid packets restart fresh through EOF. Both types of
             // prefetch must stop at the next hit, even after a multi-batch miss.
             drop(gops);
-            gops = new_gops(i..fresh_end)?;
+            gops = encoders.groups(job, i..fresh_end)?;
             trim_gop_caches(fmt, gops.encoders(), i..fresh_end, keyint);
         }
         let mut part = runs.next(i);
@@ -1641,9 +1731,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
             let (start, end) = (part.start, part.end);
             let mut advanced = 0;
             part.write_packets(|index, p| {
-                if job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
-                    return Err(ExportError::Cancelled);
-                }
+                check_movie_stop(job)?;
                 // The sound that came before it when it was made comes before it now. (What was
                 // last in a shorter output need not be last in this one.)
                 let taken = if p.after == u32::MAX { end } else { (start + u64::from(p.after)).saturating_sub(1) };
@@ -1667,7 +1755,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         }
         if part.fresh && brand == Brand::Mp4 {
             drop(gops);
-            gops = new_gops(part.start..part.end)?;
+            gops = encoders.groups(job, part.start..part.end)?;
             trim_gop_caches(fmt, gops.encoders(), part.start..part.end, keyint);
         }
         let run_end = part.end.min(fresh_end);
@@ -1737,9 +1825,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     }
     audio_after(&mut audio, &mut mux, total, &mut cursor)?;
     audio.until(job, &mut mux, span_end, &mut cursor)?;
-    audio.drain(job, &mut mux)?;
-    // Each write is timed before its error is passed on: a failed export's line keeps the time.
-    finish_aac(job, &mut mux, &mut audio, samples)?;
+    audio.finish(job, &mut mux, samples)?;
     let t = Instant::now();
     let finished = mux.finish().map_err(mux_err).and_then(|out| out.flush().map_err(mux_err));
     job.add_time(Stage::Write, t);
@@ -1747,7 +1833,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     #[cfg(not(target_arch = "wasm32"))]
     runs.finish_file()?;
     let bytes = job.timed(Stage::Write, || file.finish())?;
-    Ok(Report { path, frames: 0, width: w, height: h, seconds: 0.0, bytes, audio: with_audio, log: None, overflow: vec![], timing: Default::default() })
+    Ok(Some(Report { path, frames: 0, width: w, height: h, seconds: 0.0, bytes, audio: with_audio, log: None, overflow: vec![], timing: Default::default() }))
 }
 
 #[cfg(test)]
