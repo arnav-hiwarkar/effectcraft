@@ -7,8 +7,7 @@ case $1 in flow*|bytes*|cm*) sudo apt-get install -qy ffmpeg >/dev/null; bash $D
 python3 $D/gen.py $BENCH/cli-base
 case $1 in
 bytes-*)
-  for rep in 1 2 3 4 5; do for f in h264 png prores; do for b in all bytes; do $R $b cli-$b ${1#bytes-} $f; done; done; done
-  for f in webm hevc; do for b in all bytes; do $R $b cli-$b ${1#bytes-} $f; done; done;;
+  for rep in 1 2 3 4 5; do for f in h264 png; do for b in all bytes; do $R $b cli-$b ${1#bytes-} $f; done; done; done;;
 cm-*)
   p=${1#*-}; S=(--project $BENCH/proj/$p.ecproj --comp Main); P=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-*tools*/perf 2>/dev/null | head -1); P=${P:-perf}
   for rep in 1 2 3; do for f in h264 png; do for b in all bytes; do $R $b cli-$b $p $f; done; done; done

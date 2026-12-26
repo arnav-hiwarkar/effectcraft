@@ -69,7 +69,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { part: [bytes-clip, bytes-clippr, bytes-clip10, bytes-clip4k, bytes-edit, bytes-pip, bytes-moving, bytes-cards, bytes-edit16, cm-clipcm, cm-editcm, cm-editlin, cm-cardscm] }
+      matrix: { part: [bytes-clip, bytes-clippr, bytes-clip10, bytes-clip4k, bytes-edit, bytes-pip, bytes-moving, cm-clipcm, cm-editlin] }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
