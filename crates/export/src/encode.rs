@@ -1429,16 +1429,21 @@ fn check_movie_stop(job: &Cx) -> Result<()> {
     Ok(())
 }
 
-struct MovieRuns<'c, 'a> {
-    plan: StreamPlan,
-    stream: Option<Stream<'c, 'a>>,
+struct MovieRuns {
+    first_run: Option<u64>,
     fresh_end: u64,
     capture: Option<period_packets::PeriodPackets>,
 }
 
-fn movie_runs<'c, 'a>(job: &'c Cx<'a>, comp: &'c Comp, tracks: &MovieTracks, keyint: u32, even: bool, encoder: &dyn VideoEncoder) -> Result<MovieRuns<'c, 'a>> {
-    let MovieTracks { brand, w, h, rate, total, .. } = *tracks;
-    let fmt = job.output.format;
+fn movie_stream<'c, 'a>(
+    job: &'c Cx<'a>,
+    comp: &'c Comp,
+    tracks: &MovieTracks,
+    keyint: u32,
+    even: bool,
+    encoder: &dyn VideoEncoder,
+) -> (StreamPlan, Option<Stream<'c, 'a>>) {
+    let MovieTracks { brand, rate, total, .. } = *tracks;
     // What an earlier export encoded is taken from there. The rest is made in runs, each a stream
     // of its own: a closed group needs nothing before it.
     let plan = if brand == Brand::Mov {
@@ -1449,8 +1454,16 @@ fn movie_runs<'c, 'a>(job: &'c Cx<'a>, comp: &'c Comp, tracks: &MovieTracks, key
         StreamPlan::mp4(job.output, keyint, total)
     };
     let stream = Stream::new(job, comp, plan, || format!("{:?}", encoder.sample_entry()));
+    (plan, stream)
+}
 
+fn movie_runs(job: &Cx, comp: &Comp, tracks: &MovieTracks, keyint: u32, encoder: &dyn VideoEncoder, runs: &mut Runs<'_, '_, '_>) -> Result<MovieRuns> {
+    let MovieTracks { w, h, rate, total, .. } = *tracks;
+    let fmt = job.output.format;
     check_movie_stop(job)?;
+    // A disk replay takes precedence. Mixing the two schedules would shift
+    // the absolute fresh packet offsets used by the in-movie dictionary.
+    let first = Some(runs.next(0)).filter(|part| !part.replay()).map(|part| part.end);
     // Plan before either the parallel scheduler or serial render window can cross a hit.
     // Keep the boundary even if storage is abandoned before reaching it.
     let mut fresh_end = total;
@@ -1465,8 +1478,11 @@ fn movie_runs<'c, 'a>(job: &'c Cx<'a>, comp: &'c Comp, tracks: &MovieTracks, key
         && u16::try_from(w).is_ok()
         && u16::try_from(h).is_ok()
         && (splice || !wants_audio(job))
-        && stream.is_none()
-        && job.options.kept.is_none()
+        && first == Some(total)
+        && job.output.channels == Channels::Rgb
+        && !job.options.staged_timeline
+        && job.sink.is_none()
+        && (job.options.kept.is_none() || runs.allows_local_splice())
         && job.options.hardware.is_none()
         && encoder.repeatable_interval(job.project.settings.bit_depth) == Some(keyint)
         && let Some(mut store) = job.timed(Stage::Render, || period_packets::PeriodPackets::new(job, comp, total, keyint, splice))
@@ -1476,7 +1492,7 @@ fn movie_runs<'c, 'a>(job: &'c Cx<'a>, comp: &'c Comp, tracks: &MovieTracks, key
         capture = Some(store);
     }
     check_movie_stop(job)?;
-    Ok(MovieRuns { plan, stream, fresh_end, capture })
+    Ok(MovieRuns { first_run: first.map(|end| end.min(fresh_end)), fresh_end, capture })
 }
 
 fn replay_groups(
@@ -1484,9 +1500,17 @@ fn replay_groups(
     at: &mut u64,
     total: u64,
     capture: &mut Option<period_packets::PeriodPackets>,
+    stream: Option<&Stream<'_, '_>>,
     mut emit: impl FnMut(&Packet, u64) -> Result<()>,
 ) -> Result<u64> {
     let Some(mut store) = capture.take() else { return Ok(total) };
+    // No draw means no new source-file record. Seal the last fresh group,
+    // leave this replay out of disk history, then resume at the actual
+    // timeline index, even when a storage refusal ends replay early.
+    if let Some(stream) = stream {
+        stream.finish();
+    }
+    let mut end = total;
     while job.sound()
         && job.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu)
         && let Some(next) = store.next_hit()
@@ -1494,7 +1518,8 @@ fn replay_groups(
         if next > *at {
             // Keep the dictionary across fresh groups, e.g. C in A B A C A.
             *capture = Some(store);
-            return Ok(next);
+            end = next;
+            break;
         }
         let Some(packets) = store.take_group(*at) else { break };
         let start = *at;
@@ -1505,7 +1530,10 @@ fn replay_groups(
         }
         log::debug!(target: "effectcraft_export", "Replayed closed HEVC group {start}..{} from this export", *at);
     }
-    Ok(total)
+    if let Some(stream) = stream {
+        stream.begin(*at);
+    }
+    Ok(end)
 }
 
 type MovieGops<'a> = crate::gop::Gops<Box<dyn VideoEncoder + 'a>, Vec<Packet>>;
@@ -1621,10 +1649,11 @@ async fn movie_attempt<'a>(
     let workers = limits.mov;
     let encoders = MovieEncoders { w, h, rate, codes, channels, keyint, even, threads: limits.h264, gop_pool: limits.gop_pool };
     let mut gops = encoders.start(job, &tracks, workers, external)?;
-    let MovieRuns { plan, stream, mut fresh_end, mut capture } = movie_runs(job, comp, &tracks, keyint, even, gops.first().as_ref())?;
+    let (plan, stream) = movie_stream(job, comp, &tracks, keyint, even, gops.first().as_ref());
+    check_movie_stop(job)?;
     let mut runs = Runs::new(stream.as_ref(), total, plan.ahead(window.frames));
     runs.repeat(gops.encoders().len());
-    let first_run = Some(runs.next(0)).filter(|part| !part.replay()).map(|part| part.end.min(fresh_end));
+    let MovieRuns { first_run, mut fresh_end, mut capture } = movie_runs(job, comp, &tracks, keyint, gops.first().as_ref(), &mut runs)?;
     match first_run {
         Some(end) if end < total && brand == Brand::Mp4 => {
             drop(gops);
@@ -1796,9 +1825,10 @@ async fn movie_attempt<'a>(
         if i == fresh_end {
             // No queued pictures straddle this IDR. The software HEVC encoder emits
             // immediately and has no delayed samples to drain at an intermediate seam.
-            fresh_end = replay_groups(job, &mut i, total, &mut capture, |packet, taken| {
-                // A replay never enters the capture dictionary a second time.
-                write_video(&mut audio, &mut mux, Video::Encoded(std::slice::from_ref(packet), taken), &mut None)?;
+            fresh_end = replay_groups(job, &mut i, total, &mut capture, stream.as_ref(), |packet, taken| {
+                // Replayed packets already have a source and must never re-enter either capture.
+                let sample = WriteSample { data: &packet.data, duration: rate.den as u32, composition_offset: packet.cto, is_sync: packet.key };
+                write_video(&mut audio, &mut mux, Video::Cached(sample), &mut None)?;
                 job.wrote_replay(1);
                 audio_after(&mut audio, &mut mux, taken, &mut cursor)?;
                 st.advance(1)

@@ -46,6 +46,24 @@ pub(super) struct CompactProbe {
     readback: [u32; 2],
 }
 
+// Require named units for the compact probe. Deserializing the struct
+// directly would also accept an unlabelled positional array.
+pub(super) fn compact_object<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<CompactProbe>, D::Error> {
+    struct Object;
+    impl<'de> serde::de::Visitor<'de> for Object {
+        type Value = Option<CompactProbe>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a compact MF probe object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            serde::Deserialize::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Some)
+        }
+    }
+    d.deserialize_map(Object)
+}
+
 // Never downgrade a malformed extension to a legacy reply. Check the raw
 // receipt first with typed deserialization so duplicate fields also fail.
 pub(super) fn claims_bridge(json: &str) -> bool {
@@ -268,6 +286,11 @@ mod tests {
         assert!(session(&receipt).confirmed_compact_mf(&params).is_none());
         receipt["mf_compact"] = json!({"inputs":4,"readback":[480,270]});
         assert!(session(&receipt).confirmed_compact_mf(&params).is_some());
+        for malformed in [json!([4, [480, 270]]), json!(null)] {
+            let mut bad = receipt.clone();
+            bad["mf_compact"] = malformed;
+            assert!(serde_json::from_value::<super::super::BridgeReceipt>(bad).is_err());
+        }
         let mut conflicting = receipt.clone();
         conflicting["probe_inputs"] = json!(1);
         assert!(session(&conflicting).confirmed_compact_mf(&params).is_none());
