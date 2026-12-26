@@ -167,6 +167,8 @@ class GateTest(unittest.TestCase):
         self.assertNotIn("original_including_held", report)
         self.assertNotIn("previous_including_held", report)
         self.assertNotIn("before_mattes_including_held", report)
+        self.assertNotIn("before_adjustments_including_held", report)
+        self.assertNotIn("adjustment_cost", report)
         self.assertNotIn("matte_cost", report)
         self.assertNotIn("tenfold_scenes", report)
         self.assertNotIn("Geomean", ci_gate.summary(report))
@@ -294,6 +296,44 @@ class GateTest(unittest.TestCase):
         plane[centre - 60:centre - 50] = plane[centre + 50:centre + 60] = bytes(10)
         with self.assertRaisesRegex(ValueError, "wrong rig scale"):
             expression_scenes.layout("rig", 15, plane, 1920)
+
+    def test_batching_requires_stable_equivalent_adjustments_and_a_visible_change(self):
+        def costly(scene, side, i, row):
+            if scene == "rigmasked":
+                row["ns"] *= 12 if side == "base" else 3
+
+        def receipt(plan, path):
+            kind = "inverted" if plan["scene"] in expression_scenes.ADJUSTMENTS else "plain"
+            return dict(decoded=digest(kind), pcm_sha256=digest("audio"),
+                        alpha_range=[0, 120], first_frame_luma_levels=512,
+                        sample_frames=list(expression_scenes.SAMPLES), sample_widths=[60, 90, 120, 60])
+
+        code, report = self.trial(costly, receipt_for=receipt)
+        self.assertEqual(code, 0)
+        self.assertTrue(report["adjustment_cost"]["base"]["tenfold_batching"])
+        self.assertFalse(report["adjustment_cost"]["head"]["tenfold_batching"])
+        self.assertNotIn("rigmasked", report["tenfold_scenes"])
+        self.assertGreater(report["including_held"]["ns"]["geomean"],
+                           report["before_adjustments_including_held"]["ns"]["geomean"])
+
+        def different(plan, path):
+            result = receipt(plan, path)
+            if plan["scene"] == "rigunion":
+                result["decoded"] = digest("lost a rectangle")
+            return result
+
+        def held_control(scene, side, i, row):
+            costly(scene, side, i, row)
+            if scene == "rigsharp" and side == "plain":
+                row["kib"] *= 2
+
+        _, mismatch = self.trial(costly, receipt_for=different)
+        _, invisible = self.trial(costly)
+        code, held = self.trial(held_control, receipt_for=receipt)
+        self.assertEqual(code, 1)
+        for invalid in (mismatch, invisible, held):
+            self.assertIn("withheld", invalid["adjustment_cost"])
+            self.assertNotIn("base", invalid["adjustment_cost"])
 
     def test_adjustment_layout_rejects_missing_regions_spill_and_untouched_tiles(self):
         rows = expression_scenes.PATCH_ROWS

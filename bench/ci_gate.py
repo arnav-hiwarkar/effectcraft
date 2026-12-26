@@ -43,6 +43,7 @@ EXTRA = {
 }
 PREVIOUS = list(ORIGINAL) + list(EXTRA)
 BEFORE_MATTES = PREVIOUS + list(expression_scenes.EXPRESSION_SCENES)
+BEFORE_ADJUSTMENTS = BEFORE_MATTES + list(expression_scenes.MATTE_SCENES)
 require(list(ORIGINAL) == list(FRAMES) == census.CORPUS and not EXTRA.keys() & FRAMES.keys()
         and not expression_scenes.SCENES.keys().intersection(PREVIOUS),
         "unexpected pinned corpus")
@@ -170,6 +171,27 @@ def matte_cost(scenes, held, decodes):
     return result
 
 
+def adjustment_cost(scenes, held, decodes):
+    # Require a single stable decode shared by all three adjustment projects.
+    # The ungraded rig is only a cost reference and must look different.
+    names = ("rigsharp", "rigsmall", "rigmasked", "rigunion")
+    if any(name in held for name in names):
+        return {"withheld": "an adjustment or its control was held"}
+    if any(len(decodes[name]) != 1 for name in names):
+        return {"withheld": "unstable adjustment or control decode"}
+    if not decodes["rigsmall"] == decodes["rigmasked"] == decodes["rigunion"]:
+        return {"withheld": "adjustment movies decode differently"}
+    if decodes["rigunion"] == decodes["rigsharp"]:
+        return {"withheld": "adjustments did not change the decoded movie"}
+    result = {}
+    for side in ("base", "head"):
+        sharp, small, masked, union = (scenes[name]["ns"][side] for name in names)
+        result[side] = dict(small_over_sharp=small / sharp, masked_over_sharp=masked / sharp,
+                            union_over_sharp=union / sharp, masked_over_union=masked / union,
+                            tenfold_batching=masked >= 10 * union)
+    return result
+
+
 def summary(report):
     lines = [f"## Fresh-process CPU export · {report['comparison']} · {report['status']}",
              "Five alternating pairs per scene, disk cache off. Ratios above 1 favour the candidate.",
@@ -191,7 +213,8 @@ def summary(report):
                   "|---|---|---:|---|---:|"]
         for key, coverage in (("original_including_held", "Original 15"),
                               ("previous_including_held", "Previous 20"),
-                              ("before_mattes_including_held", "Previous 23"), ("including_held", "All scenes")):
+                              ("before_mattes_including_held", "Previous 23"),
+                              ("before_adjustments_including_held", "Previous 26"), ("including_held", "All scenes")):
             for metric, label in (("ns", "Wall"), ("kib", "Peak RSS")):
                 s = report[key][metric]
                 lines.append(f"| {coverage} | {label} | {s['geomean']:.4f} | "
@@ -216,6 +239,17 @@ def summary(report):
                 flag = " (over 5×)" if cost["over_fivefold"] else ""
                 lines.append(f"| {side} | {cost['matte_over_sharp']:.3f}× | {cost['matte_blur_over_blur']:.3f}× | "
                              f"{cost['combined_over_sharp']:.3f}×{flag} |")
+        adjustment = report["adjustment_cost"]
+        if "withheld" in adjustment:
+            lines.append(f"\nAdjustment comparison withheld because {adjustment['withheld']}.")
+        else:
+            lines += ["", "Adjustment cost from separate wall medians. Above 1 means slower. "
+                      "The plain rig has no inversion. The last column compares identical decoded movies.",
+                      "", "| Build | Small / plain | Masked / plain | Union / plain | Five masked passes / one |",
+                      "|---|---:|---:|---:|---:|"]
+            for side, cost in adjustment.items():
+                lines.append(f"| {side} | {cost['small_over_sharp']:.3f}× | {cost['masked_over_sharp']:.3f}× | "
+                             f"{cost['union_over_sharp']:.3f}× | {cost['masked_over_union']:.3f}× |")
     return "\n".join(lines) + "\n"
 
 
@@ -249,10 +283,14 @@ def run(holds_profile=False):
     if not errors:
         report["slider_over_keyed"] = rig_cost(scenes, held, decodes)
         report["matte_cost"] = matte_cost(scenes, held, decodes)
+        report["adjustment_cost"] = adjustment_cost(scenes, held, decodes)
         report["including_held"] = {key: aggregate(scenes, key) for key in LIMITS}
         report["original_including_held"] = {key: subset_summary(scenes, key, ORIGINAL) for key in LIMITS}
         report["previous_including_held"] = {key: subset_summary(scenes, key, PREVIOUS) for key in LIMITS}
         report["before_mattes_including_held"] = {key: subset_summary(scenes, key, BEFORE_MATTES) for key in LIMITS}
+        report["before_adjustments_including_held"] = {
+            key: subset_summary(scenes, key, BEFORE_ADJUSTMENTS) for key in LIMITS
+        }
         report["tenfold_scenes"] = [name for name, scene in scenes.items()
                                     if name not in held and scene["ns"]["tenfold_pairs"] == census.REPS]
     census.save("gate", report)
