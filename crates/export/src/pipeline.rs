@@ -1708,6 +1708,11 @@ impl<'a> Cx<'a> {
         self.written().ensure_room_for(folder, originals)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn replacement_bytes(&self, folder: &std::path::Path) -> Option<u64> {
+        self.written().replacement_bytes(folder)
+    }
+
     fn written(&self) -> std::sync::MutexGuard<'_, out::Written> {
         self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }

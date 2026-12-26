@@ -15,7 +15,7 @@ use super::VirtualFileId;
 use crate::reads::{FileStamp, MAX_READ_FILES, ReadFile, ReadFiles};
 
 /// Longest path an entry stores (bytes): a longer one is not a path this app opened.
-const MAX_PATH_BYTES: usize = 1 << 16;
+pub(super) const MAX_PATH_BYTES: usize = 1 << 16;
 
 /// Count, then length, path, tag and at most a full native stamp per file.
 pub(super) const MAX_LIST_BYTES: usize = 4 + MAX_READ_FILES * (4 + MAX_PATH_BYTES + 1 + 8 + 1 + 16 + 16 + 8);
