@@ -646,6 +646,8 @@ pub(crate) struct Cx<'a> {
     sparse_tiles: bool,
     clip_crop: bool,
     cpu_sink: bool,
+    main10_geometry: bool,
+    main10_packs: std::sync::atomic::AtomicU64,
     gpu_fused_resize: bool,
     gpu_planar_resize: bool,
     /// (output frame, seconds) of every rendered frame (Plus Per Frame Info logs).
@@ -654,6 +656,8 @@ pub(crate) struct Cx<'a> {
     pub overflowed: Mutex<Vec<String>>,
     written: Mutex<out::Written>,
     hardware: std::sync::OnceLock<Result<crate::hardware::Receipt, String>>,
+    /// Only a refusal at open precedes all speculative drawing and submission.
+    pub(crate) hardware_open_refused: std::sync::OnceLock<()>,
     // Intra-movie replay has no relationship to the disk cache hit counter.
     repeat_plan: std::sync::OnceLock<u64>,
     repeat_loaded: std::sync::atomic::AtomicU64,
@@ -816,8 +820,19 @@ fn stream_bytes(om: &OutputModule, w: u32, h: u32, frames: u64, fps: f64, with_a
 
 impl<'a> Cx<'a> {
     pub fn new(job: &'a Job<'a>) -> Cx<'a> {
+        Self::with_sink_setting(job, std::env::var_os("EFFECTCRAFT_TESSERA_SINK").map(|v| v == "1"))
+    }
+
+    fn with_sink_setting(job: &'a Job<'a>, sink: Option<bool>) -> Cx<'a> {
         let project = render_project(job.project, job.settings, job.options.project_snapshot);
         let frame_times = (job.options.log == RenderLog::PlusPerFrameInfo).then(|| Mutex::new(Vec::new()));
+        let resize = job.output.resize;
+        // The native Main10 writer can apply geometry in the final float-to-code
+        // pass. Keep the other sink experiments separate and honour an opt-out.
+        let main10_geometry = !cfg!(target_arch = "wasm32")
+            && sink.is_none()
+            && (job.output.crop.enabled || resize.enabled)
+            && (!resize.enabled || resize.quality == ResizeQuality::High);
         let caches = match job.options.caches {
             Some(c) => Caches::Run(c),
             None => {
@@ -874,11 +889,14 @@ impl<'a> Cx<'a> {
             exact_holds: crate::switch::Exact::Holds.on(),
             gpu_planar_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_PLANAR_RESIZE").is_ok_and(|v| v == "1"),
             gpu_fused_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_FUSED_RESIZE").is_ok_and(|v| v == "1"),
-            cpu_sink: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_SINK").is_ok_and(|v| v == "1"),
+            cpu_sink: !cfg!(target_arch = "wasm32") && sink == Some(true),
+            main10_geometry,
+            main10_packs: Default::default(),
             frame_times,
             overflowed: Mutex::new(vec![]),
             written: Mutex::default(),
             hardware: Default::default(),
+            hardware_open_refused: Default::default(),
             repeat_plan: Default::default(),
             repeat_loaded: Default::default(),
             repeat_miss: Default::default(),
@@ -1048,6 +1066,10 @@ impl<'a> Cx<'a> {
                     label.push_str(&format!(", VFR, {encodes} IDR encodes, {samples} video samples, duration proof by {proof}"));
                 } else if self.output.format == OutputFormat::Hevc && self.hevc_vfr.is_some() && frames > 0 {
                     label.push_str(", variable durations requested but unused");
+                }
+                let packs = self.main10_packs.load(std::sync::atomic::Ordering::Relaxed);
+                if packs > 0 {
+                    label.push_str(&format!(", {packs} direct CPU Main10 packs"));
                 }
                 if let Some(displays) = &self.av1_displays {
                     let skipped = displays.load(std::sync::atomic::Ordering::Relaxed);
@@ -2834,7 +2856,7 @@ impl<'a> Cx<'a> {
     /// Admit only a settled CPU job. Leave Auto measurements, deferred passes,
     /// per-frame render timings and non-RGB channel policies on the original path.
     fn use_cpu_sink(&self, channels: Channels, input: Input) -> bool {
-        self.cpu_sink
+        (self.cpu_sink || (self.main10_geometry && matches!(input, Input::Main10 { .. })))
             && channels == Channels::Rgb
             && self.frame_times.is_none()
             && !self.deferred()
@@ -2845,6 +2867,11 @@ impl<'a> Cx<'a> {
                 Input::Yuv420(to) => to.codes == Codes420::Eight || self.project.settings.bit_depth == BitDepth::Bpc8,
                 _ => false,
             }
+    }
+
+    fn main10_picture(&self, planes: effectcraft_raster::yuv::Planes<u16>, share_with_gop: bool) -> Pixels {
+        self.main10_packs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if share_with_gop { Pixels::Hevc10(Arc::new(planes)) } else { Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(planes)) }
     }
 
     /// GOP requests can bypass shared(), including sparse and reordered
@@ -2863,7 +2890,7 @@ impl<'a> Cx<'a> {
             let Some(p) = window.main10(&img, comp.background, self.job.output.resize, visible, size) else {
                 return Err(Sample::Cropped { visible, img: window.finish(img) });
             };
-            return Ok(if share_with_gop { Pixels::Hevc10(Arc::new(p)) } else { Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p)) });
+            return Ok(self.main10_picture(p, share_with_gop));
         }
         if on == crate::JobRenderer::Cpu
             && matches!(input, Input::ByteSurface(_) | Input::Yuv420(Yuv420 { dither: false, .. }))
@@ -2912,7 +2939,7 @@ impl<'a> Cx<'a> {
                     Sample::Cropped { img, visible } => crate::deep::sink::main10_region(img, comp.background, om.resize, (0, 0, 0, 0), *visible, (w, h)),
                 };
                 if let Some(p) = planes {
-                    return if share_with_gop { Pixels::Hevc10(Arc::new(p)) } else { Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p)) };
+                    return self.main10_picture(p, share_with_gop);
                 }
             }
             let img = sample.finish(self);
