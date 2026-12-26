@@ -32,6 +32,9 @@ def moving(w,h,n=12,d=2.0):
         if i%3==1: c+=[fx('ec.perspective.dropshadow'),st('effects/#1/softness',20*s)]
     c+=[('layer.newAdjustment',dict(name='Grade')),fx('ec.color.curves'),st('effects/#1/rgb','0,0.03 0.5,0.52 1,0.97')]
     return c
+def levels(w,h):
+    # the cards with a Levels grade over them
+    return cards(w,h)+[('layer.newAdjustment',dict(name='Grade')),fx('ec.color.levels'),st('effects/#1/gamma',1.2),st('effects/#1/inBlack',0.03)]
 def cards(w,h,n=14,d=3.0):
     # A usual layout: a still background, panels, captions and shadows, with two moving layers on top.
     s=w/1920; c=[comp('Main',w,h,d),('layer.newSolid',dict(name='BG',color='#203048'))]
@@ -59,5 +62,5 @@ def grid(w,h,d=2.0):
     c=nest(moving(w,h,6,d),w,h,d)
     for i in range(9): c+=[('layer.addItem',dict(item='Board')),st('transform/scale',[32,32,100]),st('transform/position',[w*(i%3+0.5)/3,h*(i//3+0.5)/3,0])]
     return c
-P=dict(zoom=zoom(1920,1080),zoom4k=zoom(3840,2160,1.0),grid=grid(1920,1080),cards=cards(1920,1080),cards4k=cards(3840,2160,14,1.0),title=title(1920,1080),title4k=title(3840,2160),moving=moving(1920,1080),moving4k=moving(3840,2160,12,0.6),titlemb=title(1920,1080,True))
+P=dict(levels=levels(1920,1080),zoom=zoom(1920,1080),zoom4k=zoom(3840,2160,1.0),grid=grid(1920,1080),cards=cards(1920,1080),cards4k=cards(3840,2160,14,1.0),title=title(1920,1080),title4k=title(3840,2160),moving=moving(1920,1080),moving4k=moving(3840,2160,12,0.6),titlemb=title(1920,1080,True))
 for n in sys.argv[2:] or P: build(n,P[n])

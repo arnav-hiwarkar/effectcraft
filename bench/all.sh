@@ -36,6 +36,8 @@ all-*)
   for rep in 1 2 3; do for p in $ps; do for f in $fs; do for b in base basev2 all allv3; do $R $b cli-$b $p $f; done; done; done; done;;
 head-*)
   for rep in 1 2 3; do for f in h264 prores png; do for b in base all h264; do $R $b cli-$b ${1#head-} $f; done; done; done;;
+grade-*)
+  for rep in 1 2 3 4 5; do for f in png h264; do for b in fast grade; do $R $b cli-$b ${1#grade-} $f; done; done; done;;
 touch-*)
   for rep in 1 2 3 4 5; do for f in png h264; do for b in fast touch; do $R $b cli-$b ${1#touch-} $f; done; done; done;;
 now-*)
