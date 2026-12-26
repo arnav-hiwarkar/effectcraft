@@ -3,6 +3,9 @@
 
 pub mod surface;
 
+#[cfg(test)]
+mod tests;
+
 use rayon::prelude::*;
 
 /// `v / 255` for every 8-bit `v` (the same values as dividing).
@@ -31,9 +34,24 @@ pub const BLOCK: usize = 16;
 /// Cr differences (-0.5 to 0.5).
 #[inline(always)]
 pub fn luma_chroma<T, const N: usize>(rgba: &[[u8; 4]; N], luma: &mut [T; N], code: impl Fn(f32) -> T) -> [[f32; N]; 2] {
+    matrix(rgba, luma, code, |x| UNIT8[x as usize])
+}
+
+// Split 1/255 into an exact leading term and a small residual. A single
+// rounded reciprocal changes some half codes. The split matches division
+// for every byte and lets SIMD lanes normalize without indexed loads.
+#[cfg(any(test, target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+fn unit(x: u8) -> f32 {
+    let v = f32::from(x);
+    v * (1.0 / 256.0) + v * (1.0 / (255.0 * 256.0))
+}
+
+#[inline(always)]
+fn matrix<T, const N: usize>(rgba: &[[u8; 4]; N], luma: &mut [T; N], code: impl Fn(f32) -> T, normalize: impl Fn(u8) -> f32) -> [[f32; N]; 2] {
     let (mut r, mut g, mut b) = ([0.0; N], [0.0; N], [0.0; N]);
     for i in 0..N {
-        [r[i], g[i], b[i]] = [UNIT8[rgba[i][0] as usize], UNIT8[rgba[i][1] as usize], UNIT8[rgba[i][2] as usize]];
+        [r[i], g[i], b[i]] = [normalize(rgba[i][0]), normalize(rgba[i][1]), normalize(rgba[i][2])];
     }
     let mut chroma = [[0.0; N]; 2];
     for i in 0..N {
@@ -74,23 +92,52 @@ pub fn rgba_to_yuv420_pair(rgba: &[u8], y: &mut [u8], stride: usize, u: &mut [u8
 
 fn row_pair<T>(rgba: &[u8], y: &mut [T], stride: usize, u: &mut [T], v: &mut [T], quantize: impl Fn(f32) -> T) {
     let pixels = rgba.as_chunks::<4>().0;
-    let w = pixels.len() / 2;
-    let (top, bottom) = pixels.split_at(w);
+    let (top, bottom) = pixels.split_at(pixels.len() / 2);
     let (yt, yb) = y.split_at_mut(stride);
-    let (yt, yb) = (&mut yt[..w], &mut yb[..w]);
-    let whole = w / BLOCK * BLOCK;
-    rows::<T, BLOCK>([&top[..whole], &bottom[..whole]], [&mut yt[..whole], &mut yb[..whole]], [&mut u[..whole / 2], &mut v[..whole / 2]], &quantize);
-    rows::<T, 2>([&top[whole..], &bottom[whole..]], [&mut yt[whole..], &mut yb[whole..]], [&mut u[whole / 2..], &mut v[whole / 2..]], &quantize);
+    complete_cells([top, bottom], [yt, yb], [u, v], &quantize);
+}
+
+fn complete_cells<T>([top, bottom]: [&[[u8; 4]]; 2], [yt, yb]: [&mut [T]; 2], [u, v]: [&mut [T]; 2], quantize: &impl Fn(f32) -> T) {
+    let whole = top.len() / BLOCK * BLOCK;
+    if whole != 0 {
+        let src = [&top[..whole], &bottom[..whole]];
+        let dst = [&mut yt[..whole], &mut yb[..whole]];
+        let uv = [&mut u[..whole / 2], &mut v[..whole / 2]];
+        // Pulp caches detection and enters a target-feature function for the
+        // entire run. Keep the fixed-size loops inlined inside that boundary.
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let arch = pulp::Arch::new();
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if !matches!(arch, pulp::Arch::Scalar) {
+            arch.dispatch(
+                #[inline(always)]
+                || rows::<T, BLOCK>(src, dst, uv, quantize, unit),
+            );
+        } else {
+            rows::<T, BLOCK>(src, dst, uv, quantize, |x| UNIT8[x as usize]);
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        rows::<T, BLOCK>(src, dst, uv, quantize, |x| UNIT8[x as usize]);
+    }
+    rows::<T, 2>([&top[whole..], &bottom[whole..]], [&mut yt[whole..], &mut yb[whole..]], [&mut u[whole / 2..], &mut v[whole / 2..]], quantize, |x| {
+        UNIT8[x as usize]
+    });
 }
 
 /// [`yuv420_row_pair`] in blocks of `N` pixels (even).
 #[inline(always)]
-fn rows<T, const N: usize>([top, bottom]: [&[[u8; 4]]; 2], [yt, yb]: [&mut [T]; 2], [u, v]: [&mut [T]; 2], quantize: &impl Fn(f32) -> T) {
+fn rows<T, const N: usize>(
+    [top, bottom]: [&[[u8; 4]]; 2],
+    [yt, yb]: [&mut [T]; 2],
+    [u, v]: [&mut [T]; 2],
+    quantize: &impl Fn(f32) -> T,
+    normalize: impl Fn(u8) -> f32 + Copy,
+) {
     let src = top.as_chunks::<N>().0.iter().zip(bottom.as_chunks::<N>().0);
     let luma = yt.as_chunks_mut::<N>().0.iter_mut().zip(yb.as_chunks_mut::<N>().0);
     for (((a, b), (ya, yb)), (u, v)) in src.zip(luma).zip(u.chunks_exact_mut(N / 2).zip(v.chunks_exact_mut(N / 2))) {
         let code = |l| quantize(16.0 + 219.0 * l);
-        let (a, b) = (luma_chroma(a, ya, code), luma_chroma(b, yb, code));
+        let (a, b) = (matrix(a, ya, code, normalize), matrix(b, yb, code, normalize));
         chroma(&a[0], &b[0], u, quantize);
         chroma(&a[1], &b[1], v, quantize);
     }

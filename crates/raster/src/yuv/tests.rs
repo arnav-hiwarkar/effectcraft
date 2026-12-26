@@ -1,0 +1,104 @@
+use super::{Planes, rgba_to_yuv420, rgba_to_yuv420_bits, rgba_to_yuv420_pair, unit};
+
+#[test]
+fn split_reciprocal_matches_division_for_every_input_byte() {
+    for x in 0..=255u8 {
+        assert_eq!(unit(x).to_bits(), (f32::from(x) / 255.0).to_bits(), "byte {x}");
+    }
+}
+
+// Independent reference. Divide each channel directly, sum differences in
+// raster order, count only real pixels, and round after scaling to depth.
+fn scalar(rgba: &[u8], w: usize, h: usize, scale: f32) -> Planes<u16> {
+    let code = |x: f32| (x * scale).round() as u16;
+    let mut p = Planes { y: vec![0; w * h], ..Planes::default() };
+    for y in (0..h).step_by(2) {
+        for x in (0..w).step_by(2) {
+            let (mut cb, mut cr, mut n) = (0.0, 0.0, 0.0);
+            for row in y..h.min(y + 2) {
+                for col in x..w.min(x + 2) {
+                    let i = row * w + col;
+                    let [r, g, b] = [0, 1, 2].map(|c| f32::from(rgba[4 * i + c]) / 255.0);
+                    let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                    p.y[i] = code(16.0 + 219.0 * l);
+                    cb += (b - l) / 1.8556;
+                    cr += (r - l) / 1.5748;
+                    n += 1.0;
+                }
+            }
+            p.u.push(code(128.0 + 224.0 * cb / n));
+            p.v.push(code(128.0 + 224.0 * cr / n));
+        }
+    }
+    p
+}
+
+fn picture(w: usize, h: usize) -> Vec<u8> {
+    let mut seed = 123456789u32;
+    let mut rgba = Vec::with_capacity(4 * w * h);
+    for y in 0..h {
+        for x in 0..w {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let [r, g, b, a] = seed.to_le_bytes();
+            let rgb = match (x / 2, y / 2) {
+                (0, 0) => [166, 168, 0],
+                (1, 0) => [127, 60, 56],
+                (2, 0) => [77, 76, 0],
+                _ => [r, g, b],
+            };
+            rgba.extend_from_slice(&rgb);
+            rgba.push(a);
+        }
+    }
+    rgba
+}
+
+#[test]
+fn planar_codes_match_scalar_on_ties_noise_and_incomplete_cells() {
+    for (w, h) in [(1, 1), (1, 5), (15, 2), (16, 2), (17, 3), (30, 4), (34, 5), (128, 6), (1919, 7), (3840, 32)] {
+        let rgba = picture(w, h);
+        let mut bytes = Planes::default();
+        rgba_to_yuv420(&rgba, w, h, &mut bytes.y, &mut bytes.u, &mut bytes.v);
+        for bits in [8, 10] {
+            let reference = scalar(&rgba, w, h, if bits == 8 { 1.0 } else { 4.0 });
+            let mut p = Planes::default();
+            rgba_to_yuv420_bits(&rgba, w, h, bits, &mut p.y, &mut p.u, &mut p.v);
+            for (plane, got, want, byte) in [("Y", p.y, reference.y, &bytes.y), ("U", p.u, reference.u, &bytes.u), ("V", p.v, reference.v, &bytes.v)] {
+                assert_eq!(got.len(), want.len());
+                if bits == 8 {
+                    assert_eq!(byte.len(), want.len());
+                }
+                for (i, expected) in want.into_iter().enumerate() {
+                    assert_eq!(got[i], expected, "{w}x{h} {bits}-bit {plane}[{i}]");
+                    if bits == 8 {
+                        assert_eq!(u16::from(byte[i]), expected, "{w}x{h} byte {plane}[{i}]");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn converted_patch_preserves_neighbours_at_every_block_remainder() {
+    for w in (2..=66).step_by(2) {
+        let mut src = vec![0];
+        src.extend(picture(w, 2));
+        let expected = scalar(&src[1..], w, 2, 1.0);
+        let stride = w + 9;
+        let mut y = vec![0; 2 * stride];
+        let (mut u, mut v) = (vec![0; stride / 2], vec![0; stride / 2]);
+        rgba_to_yuv420_pair(&src[1..], &mut y[3..], stride, &mut u[1..], &mut v[1..]);
+        for (actual, start, codes) in
+            [(&y[..stride], 3, &expected.y[..w]), (&y[stride..], 3, &expected.y[w..]), (&u[..], 1, &expected.u[..]), (&v[..], 1, &expected.v[..])]
+        {
+            let mut want = vec![0; actual.len()];
+            for (dst, &code) in want[start..].iter_mut().zip(codes) {
+                *dst = code as u8;
+            }
+            assert_eq!(actual, want, "width {w}");
+        }
+    }
+}
