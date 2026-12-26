@@ -13,7 +13,7 @@ use effectcraft_project::render_queue::{
 use effectcraft_project::{BitDepth, Comp, Project};
 use effectcraft_raster::yuv::{Codes420, Frame420, Yuv420};
 use effectcraft_raster::{Image, Pack};
-use effectcraft_render::cache::{Damage, DrawnRects};
+use effectcraft_render::cache::{Damage, DrawnRects, EffectPlan};
 use effectcraft_render::color::PxRect;
 use effectcraft_render::reads::{ReadFiles, ReadLog};
 use effectcraft_render::{Backend, LayerCache, Pending420, RenderOpts, Renderer};
@@ -453,6 +453,7 @@ pub(crate) struct Cx<'a> {
     /// and transform-only layers render once per job (the GPU compositor then uploads them
     /// once). One per compositor; the job's own (dropped with it) or a Render Queue run's.
     caches: Caches<'a>,
+    effect_plan: Option<EffectPlan>,
     /// This job's own ([`Renderer::job`]).
     number: u64,
     /// The compositor the job renders on, once chosen ([`Cx::backend`]).
@@ -640,6 +641,11 @@ impl<'a> Cx<'a> {
             project,
             object_matte_warning: std::sync::Once::new(),
             caches,
+            effect_plan: (!cfg!(target_arch = "wasm32")
+                && job.options.strict_footage
+                && frame_times.is_none()
+                && std::env::var("EFFECTCRAFT_TESSERA_LICM").is_ok_and(|v| v == "1"))
+            .then(EffectPlan::default),
             number: JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             choice: Mutex::new(None),
             gpu_frames: Mutex::new(None),
@@ -897,6 +903,9 @@ impl<'a> Cx<'a> {
         r.cache = Some(self.caches.of(on));
         // (a read that fails unnoticed may make a picture a one-off)
         r.job = self.job.options.strict_footage.then_some(self.number);
+        if on == crate::JobRenderer::Cpu {
+            r.effect_plan = self.effect_plan.as_ref();
+        }
         r.object_matte_warning = self.job.options.object_matte_warning.or(Some(&self.object_matte_warning));
         r
     }
@@ -951,6 +960,7 @@ impl<'a> Cx<'a> {
             })
             .flatten()
             .collect();
+        r.prepare_effects(self.job.comp, &times);
         let shared = r.shared_nested(self.job.comp, &times);
         let draw = |i: u64| {
             if let Some(layer) = shared.get(i as usize) {
