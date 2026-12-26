@@ -101,7 +101,8 @@ mod tests {
 
     #[test]
     fn rejects_cross_vendor_modes_reordering_and_conflicting_rate_overrides() {
-        let parse = |api, name, intel, reorder, rate: Option<Rate>| Modes::parse(name, api, intel, reorder, rate.unwrap_or(Rate::Vbr), rate.is_some());
+        let parse =
+            |api: &str, name: &str, intel, reorder, rate: Option<Rate>| Modes::parse(name, api, intel, reorder, rate.unwrap_or(Rate::Vbr), rate.is_some());
         for (api, name) in [
             ("qsv", "speed-cqp"),
             ("amf", "lp1-vbr"),
