@@ -1119,7 +1119,7 @@ impl MovieTracks {
         };
         #[cfg(not(target_arch = "wasm32"))]
         let worker = if matches!(track, Some((Audio::Aac(_), _)))
-            && std::env::var("EFFECTCRAFT_PARALLEL_AAC").is_ok_and(|v| v == "1")
+            && crate::switch::Exact::ParallelAac.on()
             && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
         {
             aac_worker::Worker::start(usize::from(job.output.audio_channels))
@@ -1340,7 +1340,7 @@ fn movie_runs<'c, 'a>(job: &'c Cx<'a>, comp: &'c Comp, tracks: &MovieTracks, key
     if fmt == OutputFormat::Hevc
         && keyint > 0
         && !cfg!(target_arch = "wasm32")
-        && (splice || std::env::var("EFFECTCRAFT_PERIOD_REPLAY").is_ok_and(|v| v == "1"))
+        && (splice || crate::switch::Exact::PeriodReplay.on())
         && (1..=i64::from(u32::MAX)).contains(&rate.num)
         && (1..=i64::from(u32::MAX)).contains(&rate.den)
         && u16::try_from(w).is_ok()
