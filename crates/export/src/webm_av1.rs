@@ -13,7 +13,8 @@ use effectcraft_time::Tick;
 use crate::encode::{Packet, VideoEncoder, encode_gop_frame};
 use crate::kept::{Runs, Stream, StreamPlan};
 use crate::pipeline::{Beside, Stage};
-use crate::webm::{CLUSTER, OpusTrack, el, el_uint, finish_segment, frame_ms, video_track, vint, webm_head};
+use crate::webm::cluster::{Packet as WebmPacket, write_cluster};
+use crate::webm::{OpusTrack, finish_segment, frame_ms, video_track, webm_head};
 use crate::{Cx, Report, Result, State, io, wants_audio};
 
 struct Block {
@@ -23,22 +24,10 @@ struct Block {
     data: Vec<u8>,
 }
 
-fn cluster(blocks: &mut [Block]) -> Vec<u8> {
-    blocks.sort_by_key(|b| (b.ms, b.track));
-    let base = blocks.first().map_or(0, |b| b.ms);
-    let mut body = vec![];
-    el_uint(&mut body, 0xE7, base.max(0) as u64);
-    for b in blocks.iter() {
-        let rel = (b.ms - base).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
-        let mut p = vint(b.track);
-        p.extend_from_slice(&rel.to_be_bytes());
-        p.push(if b.key { 0x80 } else { 0x00 });
-        p.extend_from_slice(&b.data);
-        el(&mut body, 0xA3, &p);
+impl Block {
+    fn packet(&self) -> WebmPacket<'_> {
+        WebmPacket { ms: self.ms, track: self.track, key: self.key, prev_ms: None, data: &self.data, alpha: None }
     }
-    let mut out = vec![];
-    el(&mut out, CLUSTER, &body);
-    out
 }
 
 /// Keep the next frame for a later export.
@@ -78,9 +67,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     let window = crate::admission::admit(job, comp, st.total);
     let flush_blocks = |blocks: &mut Vec<Block>, file: &mut crate::out::Out, seg_len: &mut u64| -> Result<()> {
         if !blocks.is_empty() {
-            let c = cluster(blocks);
-            file.write_all(&c).map_err(io)?;
-            *seg_len += c.len() as u64;
+            write_cluster(file, seg_len, blocks, Block::packet)?;
             blocks.clear();
         }
         Ok(())

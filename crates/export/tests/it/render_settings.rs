@@ -607,6 +607,50 @@ fn strict_export_waits_for_success_before_delivering_files_to_a_sink() {
     }
 }
 
+/// Include a fractional-rate Opus tail. A Segment rewrite must cost no
+/// additional budget, and a refusal during the last packet must not publish.
+#[test]
+fn webm_patches_the_segment_within_the_exact_sink_budget() {
+    // Two frame positions per cluster, with Opus packets on both sides of the boundary.
+    rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap().install(webm_budget_cases);
+}
+
+fn webm_budget_cases() {
+    let (p, cid) = project(FrameRate::new(30_000, 1001), |_, _| {});
+    let settings = custom(0.0, 0.117);
+    for (codec, channels) in [(WebmVideoCodec::Vp9, Channels::Rgba), (WebmVideoCodec::Av1, Channels::Rgb)] {
+        let mut output = OutputModule::for_format(OutputFormat::WebM);
+        output.webm_codec = codec;
+        output.channels = channels;
+        output.audio = AudioOutput::On;
+        let render = |strict_sink_budget, cancel| {
+            let opts = JobOptions { strict_footage: true, strict_sink_budget, ..Default::default() };
+            run_with(&p, cid, &settings, &output, "clip.webm", opts, cancel)
+        };
+        let (result, files) = render(None, false);
+        let size = result.unwrap().bytes;
+        let files = files.lock().unwrap();
+        assert_eq!(files.len(), 1);
+        let movie = &files[0].1;
+        assert_eq!(movie.len() as u64, size);
+        let pos = movie.windows(4).position(|id| id == [0x18, 0x53, 0x80, 0x67]).unwrap() + 4;
+        let patched = u64::from_be_bytes(movie[pos..pos + 8].try_into().unwrap());
+        assert_eq!(patched, (1 << 56) | (size - pos as u64 - 8));
+
+        let (exact, delivered) = render(Some(size), false);
+        assert_eq!(exact.unwrap().bytes, size);
+        assert_eq!(*delivered.lock().unwrap(), *files);
+
+        let (short, refused) = render(Some(size - 1), false);
+        assert!(short.unwrap_err().contains("output module needs more than"));
+        assert!(refused.lock().unwrap().iter().all(|(path, _)| path.ends_with("_RenderLog.txt")));
+
+        let (cancelled, pending) = render(None, true);
+        assert_eq!(cancelled.unwrap_err(), "cancelled");
+        assert!(pending.lock().unwrap().is_empty());
+    }
+}
+
 /// A strict sink job holds its module until it succeeds, so a host with little memory (the web
 /// app) caps what it holds: one byte past the cap fails the job, files still being encoded
 /// included, and nothing is delivered. Non-strict jobs deliver as they go and are not capped.
