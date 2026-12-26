@@ -169,6 +169,7 @@ mod tests {
             let size = (w, 34);
             let src = g.upload_image(&noise(w, 34, w)).unwrap();
             let mode = conversion(format);
+            let start = g.packed_movie_traffic();
             let planar = start_image(&mut Enc::new(g), pipe, &src, bg, mode).unwrap().finish().unwrap();
             let expected = match planar {
                 Frame420::Bits8(p) => p.y.into_iter().chain(p.u.into_iter().zip(p.v).flat_map(|(u, v)| [u, v])).collect::<Vec<_>>(),
@@ -183,7 +184,11 @@ mod tests {
             let held = a.lease(format).unwrap();
             assert_eq!(held.bytes(), expected);
             assert!(submit().is_none());
-            assert_eq!(g.packed_movie_traffic().host_writes, before.host_writes);
+            let after = g.packed_movie_traffic();
+            assert_eq!(after.copy_bytes(), before.copy_bytes());
+            assert_eq!(after.leased_bytes - before.leased_bytes, 2 * expected.len() as u64);
+            assert_eq!(after.storage_writes - before.storage_writes, after.leased_bytes - before.leased_bytes);
+            assert!(before.copy_bytes() > start.copy_bytes());
             drop(held);
             let next = submit().unwrap();
             assert_eq!(next.buffers.output.storage, first);

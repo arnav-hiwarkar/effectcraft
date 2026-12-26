@@ -14,6 +14,7 @@ use super::{Conversion, Layout, Target, YuvPipe};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PackedTraffic {
     pub submissions: u64,
+    pub submitted_pixels: u64,
     /// Logical RGBA32F texture loads including repeated mean-colour edges.
     pub texture_reads: u64,
     /// Includes the padding subset reported in `padding`.
@@ -28,9 +29,28 @@ pub struct PackedTraffic {
     /// Active bytes read from the mapping and written into owned host planes.
     pub host_reads: u64,
     pub host_writes: u64,
+    /// Summed elapsed time allocating and copying owned planes. Excludes
+    /// waiting for the map and can overlap other frames or downstream work.
+    pub host_copy_ns: u64,
     /// Completed tight mappings handed to the consumer. No owned host
     /// plane copy. A held picture may be submitted more than once.
     pub leased_bytes: u64,
+    pub leased_frames: u64,
+}
+
+impl PackedTraffic {
+    /// Explicit copy traffic on the producer side only. Count both ends
+    /// of each copy. A map or lease is an address range, never a copy.
+    pub fn copy_bytes(&self) -> u128 {
+        [self.staging_reads, self.staging_writes, self.host_reads, self.host_writes].into_iter().map(u128::from).sum()
+    }
+
+    /// From final RGBA texture loads through packed output delivery.
+    /// The denominator includes abandoned submissions. Excludes helper I/O.
+    pub fn bytes_per_pixel(&self) -> Option<f64> {
+        let bytes = u128::from(self.texture_reads) + u128::from(self.storage_writes) + self.copy_bytes();
+        (self.submitted_pixels != 0).then(|| bytes as f64 / self.submitted_pixels as f64)
+    }
 }
 
 impl crate::GpuContext {
@@ -50,6 +70,7 @@ impl YuvPipe {
         let loads = if conversion.output().codes == Codes420::EightMean { cells * 4 } else { pixels };
         let active = (pixels + cells * 2) * u64::from(layout.sample);
         t.submissions = t.submissions.saturating_add(1);
+        t.submitted_pixels = t.submitted_pixels.saturating_add(pixels);
         t.texture_reads = t.texture_reads.saturating_add(loads * 16);
         t.storage_writes = t.storage_writes.saturating_add(size);
         t.padding = t.padding.saturating_add(size - active);
@@ -68,10 +89,12 @@ impl YuvPipe {
     pub(super) fn leased(&self, size: u64) {
         let mut t = self.traffic.lock().unwrap_or_else(PoisonError::into_inner);
         t.leased_bytes = t.leased_bytes.saturating_add(size);
+        t.leased_frames = t.leased_frames.saturating_add(1);
     }
 
-    pub(super) fn copied(&self, size: u64) {
+    pub(super) fn copied(&self, size: u64, elapsed: std::time::Duration) {
         let mut t = self.traffic.lock().unwrap_or_else(PoisonError::into_inner);
+        t.host_copy_ns = t.host_copy_ns.saturating_add(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
         t.host_reads = t.host_reads.saturating_add(size);
         t.host_writes = t.host_writes.saturating_add(size);
     }

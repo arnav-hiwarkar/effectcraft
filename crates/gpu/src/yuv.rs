@@ -19,7 +19,7 @@ pub(crate) mod lease;
 mod surface;
 
 mod traffic;
-use traffic::PackedTraffic;
+pub use traffic::PackedTraffic;
 
 pub(crate) struct YuvPipe {
     bgl: wgpu::BindGroupLayout,
@@ -388,14 +388,16 @@ impl Pending<'_> {
         let l = self.layout;
         let mut copied = 0;
         let read = |view: &[u8]| {
-            Ok(if l.sample == 2 {
-                Frame420::Bits10(l.read_counted(view, &mut copied)?)
+            let start = web_time::Instant::now();
+            let planes = if l.sample == 2 {
+                l.read_counted(view, &mut copied).map(Frame420::Bits10)
             } else {
-                Frame420::Bits8(l.read_counted(view, &mut copied)?)
-            })
+                l.read_counted(view, &mut copied).map(Frame420::Bits8)
+            };
+            self.pipe.copied(copied, start.elapsed());
+            planes
         };
         let result = self.g.read_queued(self.map, read);
-        self.pipe.copied(copied);
         let planes = result.map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 readback: {err}")).ok()?;
         self.g.check_health().ok()?;
         self.slot.recycle(self.buffers);
