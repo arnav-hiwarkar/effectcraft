@@ -14,10 +14,16 @@ fn only_a_matching_d3d11_round_trip_can_release_movie_input() {
     assert!(status.success());
     let frames = root.join("frames");
     std::fs::write(&frames, [0u8; 32768]).unwrap();
-    for (mode, accepted, compact) in [("vbr", true, false), ("cbr", false, false), ("vbr", true, true), ("cbr", false, true)] {
+    for (mode, accepted, compact, count) in [
+        ("vbr", true, false, 1),
+        ("cbr", false, false, 1),
+        ("vbr", true, true, 1),
+        ("cbr", false, true, 1),
+        ("vbr", true, true, 40),
+    ] {
         let mut child = Command::new(env!("CARGO_BIN_EXE_hwencode-provider"))
             .arg("--effectcraft-helper")
-            .args(compact.then_some("--mf-compact"))
+            .args(compact.then_some(if count > 1 { "--mf-hold=40" } else { "--mf-compact" }))
             .env("EFFECTCRAFT_HW_PROVIDER", "mf")
             .env("EFFECTCRAFT_HW_FFMPEG", &peer)
             .env("EFFECTCRAFT_HW_RATE", mode)
@@ -34,6 +40,18 @@ fn only_a_matching_d3d11_round_trip_can_release_movie_input() {
                     "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},
                     "slots":[{"in":{"offset":0,"len":24576},"out":{"offset":24576,"len":4096}}]}),
             json!({"op":"encode.surface","job":1,"slot":0,"frame":0,"layout":"nv12"}),
+        ] {
+            writeln!(input, "{request}").unwrap();
+        }
+        for frame in 1..count {
+            let request = if frame == 2 {
+                json!({"op":"encode.surface","job":1,"slot":0,"frame":frame,"layout":"nv12"})
+            } else {
+                json!({"op":"encode.repeat_surface","job":1,"slot":0,"frame":frame,"previous":frame-1})
+            };
+            writeln!(input, "{request}").unwrap();
+        }
+        for request in [
             json!({"op":"encode.flush","job":1,"out":{"offset":28672,"len":4096}}),
             json!({"op":"shutdown"}),
         ] {
@@ -49,6 +67,19 @@ fn only_a_matching_d3d11_round_trip_can_release_movie_input() {
         if accepted {
             assert_eq!(replies[1]["op"], "encode.opened", "{replies:?}");
             assert_eq!(replies[1]["d3d11va_verified_frames"], 3);
+            if count > 1 {
+                assert_eq!(replies[1]["mf_compact"], json!({"inputs":4,"readback":[32,32],"hold_frames":count}));
+                let packets: Vec<_> = replies[2..=count + 2].iter().flat_map(|r| r["packets"].as_array().unwrap()).collect();
+                assert_eq!(packets.len(), count);
+                for (index, packet) in packets.iter().enumerate() {
+                    assert_eq!(packet["pts"], index);
+                    assert_eq!(packet["dts"], index);
+                    assert_eq!(packet["key"], index % 30 == 0);
+                }
+                assert_eq!(replies[count + 3]["op"], "encode.flushed");
+                assert_eq!(replies[count + 3]["frames"], count);
+                continue;
+            }
             if compact {
                 assert_eq!(replies[1]["mf_compact"], json!({"inputs":4,"readback":[32,32]}));
             } else {
