@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, hash_map::Entry};
 
-use craft_video::prores::{ChromaFormat, Encoder, Frame, FrameHeader, Interlace, PictureHeader};
+use craft_video::prores::{AlphaType, ChromaFormat, Encoder, Frame, FrameHeader, Interlace, PictureHeader};
 
 use super::{Pixels, ProRes, rgba_to_yuv_10};
 
@@ -149,12 +149,35 @@ pub(super) fn encode(parent: &ProRes, pixels: &Pixels) -> Option<Vec<u8>> {
     Some(result)
 }
 
-// The pinned native encoder tries q=1 first. It charges the frame, picture,
-// table and slice headers plus byte-padded colour components. Counting *all*
-// bytes here also charges alpha, so a fit proves the full encode would select
-// q=1. At this minimum there is no finer redistribution. The column's slice
-// sizes already satisfy the same per-slice limit. Changing native rate control
-// requires rechecking this argument and the packet equivalence tests.
+// The native frame target charges headers and padded colour, excluding
+// lossless alpha. Only discount alpha for the exact layout we produce:
+// three explicit colour lengths followed by a nonempty alpha payload.
+fn charged_bytes(slice: &[u8], alpha: AlphaType) -> Option<usize> {
+    let &[tag, q, ..] = slice else { return None };
+    if q != 1 {
+        return None;
+    }
+    match alpha {
+        AlphaType::None if tag == 6 << 3 && slice.len() >= 6 => Some(slice.len()),
+        AlphaType::Bits16 if tag == 8 << 3 => {
+            let mut charged = 8usize;
+            for &size in slice.get(2..8)?.as_chunks::<2>().0 {
+                let length = usize::from(u16::from_be_bytes(size));
+                if length == 0 {
+                    return None;
+                }
+                charged = charged.checked_add(length)?;
+            }
+            (charged < slice.len()).then_some(charged)
+        }
+        _ => None,
+    }
+}
+
+// The pinned native encoder tries q=1 first. At this minimum there is
+// no finer redistribution. The column's complete slices including alpha
+// already satisfy the same 16-bit length limit. Changing native rate
+// control requires rechecking this proof and the packet equivalence tests.
 fn expand(encoded: &[u8], order: &[usize], width: u16, height: u16, target: usize) -> Option<Vec<u8>> {
     let (mut header, offset, end) = FrameHeader::parse(encoded).ok()?;
     let picture = encoded.get(offset..end)?;
@@ -169,19 +192,19 @@ fn expand(encoded: &[u8], order: &[usize], width: u16, height: u16, target: usiz
     let mut slices = Vec::with_capacity(ph.num_slices);
     for &size in lengths.as_chunks::<2>().0 {
         let (slice, rest) = payload.split_at_checked(usize::from(u16::from_be_bytes(size)))?;
-        if slice.len() < 6 || slice[1] != 1 {
-            return None;
-        }
-        slices.push(slice);
+        slices.push((slice, charged_bytes(slice, header.alpha)?));
         payload = rest;
     }
     if !payload.is_empty() {
         return None;
     }
     let mut total = offset + ph.header_size + 2 * order.len();
+    let mut charged = total;
     for &slot in order {
-        total = total.checked_add(slices.get(slot)?.len())?;
-        if total > target {
+        let &(slice, cost) = slices.get(slot)?;
+        total = total.checked_add(slice.len())?;
+        charged = charged.checked_add(cost)?;
+        if charged > target {
             return None;
         }
     }
@@ -189,16 +212,17 @@ fn expand(encoded: &[u8], order: &[usize], width: u16, height: u16, target: usiz
     header.height = height;
     ph.num_slices = order.len();
     ph.picture_size = total - offset;
+    let frame_size = u32::try_from(total).ok()?;
     let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(&u32::try_from(total).ok()?.to_be_bytes());
+    out.extend_from_slice(&frame_size.to_be_bytes());
     out.extend_from_slice(&encoded[4..8]);
     out.extend_from_slice(&header.write());
     ph.write(&mut out);
     for &slot in order {
-        out.extend_from_slice(&(slices[slot].len() as u16).to_be_bytes());
+        out.extend_from_slice(&(slices[slot].0.len() as u16).to_be_bytes());
     }
     for &slot in order {
-        out.extend_from_slice(slices[slot]);
+        out.extend_from_slice(slices[slot].0);
     }
     (out.len() == total).then_some(out)
 }
@@ -260,6 +284,25 @@ mod tests {
             input.cr.pop();
             assert!(planar(&enc, &input).is_none());
         }
+    }
+
+    #[test]
+    fn detailed_alpha_can_exceed_the_colour_budget_without_changing_quantisation() {
+        let mut enc = encoder(ProResProfile::P4444, WIDTH as u32, 32 * HEIGHT as u32);
+        let block: Vec<_> = (0..WIDTH * HEIGHT).flat_map(|i| [23, 81, 19, (i * 73) as u8]).collect();
+        let pixels = Pixels::Rgba(block.repeat(32));
+        enc.share_slices = false;
+        let native = enc.encode(&pixels, 0).unwrap().remove(0);
+        assert!(native.data.len() > enc.enc.target_frame_bytes());
+        let compact = encode(&enc, &pixels).expect("repeated lossless alpha does not consume the colour budget");
+        assert_eq!(compact, native.data);
+
+        let (_, offset, _) = FrameHeader::parse(&compact).unwrap();
+        let ph = PictureHeader::parse(&compact[offset..]).unwrap();
+        let first = offset + ph.header_size + 2 * ph.num_slices;
+        let mut broken = compact;
+        broken[first + 6..first + 8].copy_from_slice(&u16::MAX.to_be_bytes());
+        assert!(expand(&broken, &[0; 32], WIDTH as u16, (32 * HEIGHT) as u16, usize::MAX).is_none());
     }
 
     #[test]
