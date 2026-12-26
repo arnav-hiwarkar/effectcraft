@@ -163,9 +163,13 @@ impl Picture {
             Input::Surface(reader) => reader,
             Input::Repeat => return Err("cannot write a retained surface".into()),
         };
-        read_rows(*reader, dst, stride, 0..row).map_err(|e| format!("cannot read surface plane {index}: {e}"))?;
-        if self.ten_bit {
-            for line in dst.chunks_exact(stride) {
+        let failed = |e| format!("cannot read surface plane {index}: {e}");
+        if !self.ten_bit {
+            return read_rows(*reader, dst, stride, 0..row).map_err(failed);
+        }
+        for band in main10_bands(dst, stride, row) {
+            read_rows(*reader, band, stride, 0..row).map_err(failed)?;
+            for line in band.chunks_exact(stride) {
                 // A single bit outside the ten-bit field survives OR. Keep
                 // the validity branch outside the inner loop on valid rows.
                 let low = line[..row].as_chunks::<2>().0.iter().fold(0_u8, |bits, word| bits | word[0]);
@@ -183,9 +187,13 @@ impl Picture {
     fn read_planar(self, reader: &mut dyn Read, index: usize, stride: usize, dst: &mut [u8]) -> Result<(), String> {
         let row = self.row_bytes();
         if index == 0 {
-            read_rows(reader, dst, stride, 0..row).map_err(|e| format!("cannot read Y: {e}"))?;
-            if self.ten_bit {
-                for line in dst.chunks_exact_mut(stride) {
+            let failed = |e| format!("cannot read Y: {e}");
+            if !self.ten_bit {
+                return read_rows(reader, dst, stride, 0..row).map_err(failed);
+            }
+            for band in main10_bands(dst, stride, row) {
+                read_rows(reader, band, stride, 0..row).map_err(failed)?;
+                for line in band.chunks_exact_mut(stride) {
                     let mut bits = 0;
                     for word in line[..row].as_chunks_mut::<2>().0 {
                         *word = align(*word, &mut bits);
@@ -257,17 +265,31 @@ impl Picture {
     }
 }
 
+const PITCHED_ROWS: usize = 64;
+
+// Keep validation (or the planar luma shift) close to the write into
+// CoreVideo. For padded planes use the existing vectored I/O boundary.
+// The caller has already checked the pitch and the whole mapping.
+fn main10_bands(dst: &mut [u8], stride: usize, row: usize) -> impl Iterator<Item = &mut [u8]> {
+    let rows = if stride == row { ((512 << 10) / stride).max(1) } else { PITCHED_ROWS };
+    dst.chunks_mut(stride.saturating_mul(rows))
+}
+
 /// Read the selected range in each row, skipping all other bytes and padding.
 fn read_rows(reader: &mut dyn Read, dst: &mut [u8], stride: usize, active: std::ops::Range<usize>) -> io::Result<()> {
     if active == (0..stride) {
         return reader.read_exact(dst);
     }
-    const BATCH: usize = 64;
-    let mut slices = Vec::with_capacity(BATCH);
-    for batch in dst.chunks_mut(stride.saturating_mul(BATCH)) {
-        slices.clear();
-        slices.extend(batch.chunks_exact_mut(stride).map(|line| IoSliceMut::new(&mut line[active.clone()])));
-        let mut rest = slices.as_mut_slice();
+    for batch in dst.chunks_mut(stride.saturating_mul(PITCHED_ROWS)) {
+        let mut rows = batch.chunks_exact_mut(stride);
+        let count = rows.len();
+        // Stack descriptors avoid a heap allocation per validation band.
+        // Only live descriptors are passed on, including in a short tail.
+        let mut slices: [_; PITCHED_ROWS] = std::array::from_fn(|_| {
+            let bytes = rows.next().map(|line| &mut line[active.clone()]).unwrap_or_default();
+            IoSliceMut::new(bytes)
+        });
+        let mut rest = &mut slices[..count];
         while !rest.is_empty() {
             match reader.read_vectored(rest) {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
@@ -477,6 +499,50 @@ mod tests {
                 }
             }
             assert!(TEN.fill_plane(index, 8, &mut dst, &mut Input::Surface(&mut &data[1..])).is_err());
+        }
+    }
+
+    #[test]
+    fn main10_validation_stops_at_a_bad_band_and_preserves_the_last_row() {
+        // Both planes cross the tight read boundary and at least two
+        // vectored batches. The final UV row is a short batch.
+        let picture = Picture { width: 2048, height: 262, ten_bit: true };
+        let row = picture.row_bytes();
+        for (index, planar) in [(0, false), (1, false), (0, true)] {
+            let len = picture.plane_bytes(index, row).unwrap();
+            let mut wire = Vec::with_capacity(len + 2);
+            let mut expected = Vec::with_capacity(len);
+            for i in 0..len / 2 {
+                let code = ((i * 37 + i / 2048) % 1024) as u16;
+                wire.extend((if planar { code } else { code << 6 }).to_le_bytes());
+                expected.extend((code << 6).to_le_bytes());
+            }
+            wire.extend([0xab, 0xcd]);
+            for stride in [row, row + 6] {
+                let mut dst = vec![0xff; picture.plane_bytes(index, stride).unwrap()];
+                let fill = |src: &mut &[u8], dst: &mut [u8]| {
+                    let mut input = if planar { Input::Planar(src) } else { Input::Surface(src) };
+                    picture.fill_plane(index, stride, dst, &mut input)
+                };
+                let mut src = wire.as_slice();
+                fill(&mut src, &mut dst).unwrap();
+                assert_eq!(src, &[0xab, 0xcd]);
+                for (line, want) in dst.chunks_exact(stride).zip(expected.chunks_exact(row)) {
+                    assert_eq!(&line[..row], want);
+                    assert!(line[row..].iter().all(|&b| b == 0xff));
+                }
+                let (byte, mask) = if planar { (1, 0x04) } else { (0, 0x01) };
+                for start in [0, len - 2] {
+                    wire[start + byte] ^= mask;
+                    let mut src = wire.as_slice();
+                    assert!(fill(&mut src, &mut dst).is_err());
+                    if start == 0 {
+                        assert!(src.len() > 2, "read the entire plane before rejecting the first band");
+                    }
+                    wire[start + byte] ^= mask;
+                }
+                assert!(fill(&mut &wire[..len - 1], &mut dst).is_err());
+            }
         }
     }
 
