@@ -438,10 +438,6 @@ fn apply_output(
         let f = OutputFormat::from_name(f).ok_or_else(|| bad(cmd, FORMATS))?;
         om.set_format(f);
     }
-    // Before Channels: the WebM codec decides whether alpha can be written, so an explicit
-    // `channels: rgba` with `webmCodec: av1` is refused rather than dropped (#166).
-    any |= apply_codec_options(om, p, cmd)?;
-    apply_channels_and_alpha(om, p, cmd)?;
     if let Some(q) = f_p(p, "quality") {
         om.quality = q.clamp(1.0, 100.0) as u8;
     }
@@ -453,9 +449,6 @@ fn apply_output(
     }
     if let Some(k) = uint_p(p, "keyframeInterval")? {
         om.keyframe_interval = k.min(100_000) as u32;
-    }
-    if let Some(pp) = str_p(p, "proresProfile") {
-        om.prores_profile = ProResProfile::from_name(pp).ok_or_else(|| bad(cmd, "proresProfile: proxy|lt|standard|hq|4444|4444xq"))?;
     }
     apply_exr(om, p, cmd)?;
     apply_crop(om, roi, p, cmd)?;
@@ -521,7 +514,10 @@ fn apply_output(
         // The format's extension exactly once (`Comp 2.mov.mov` → `Comp 2.mov`).
         om.output = om.format.with_extension(&om.output);
     }
-    // Output To can select the codec by extension. Check audio options only once it is known.
+    // Output To can select the format by extension. Check explicit profiles and
+    // channels against that final writer, including the selected WebM codec.
+    any |= apply_codec_options(om, p, cmd)?;
+    apply_channels_and_alpha(om, p, cmd)?;
     if let Some(r) = uint_fit::<u32>(p, "sampleRate")? {
         if om.format == OutputFormat::WebM && r != OPUS_RATE {
             refuse_audio(&mut skips, "sampleRate", bad(cmd, format!("WebM Opus requires sampleRate {OPUS_RATE} Hz")))?;
@@ -596,13 +592,26 @@ fn apply_codec_options(om: &mut OutputModule, p: &Value, cmd: &str) -> Result<bo
             "av1" => WebmVideoCodec::Av1,
             _ => return Err(bad(cmd, "webmCodec: vp9|av1")),
         };
-        if !om.supports_alpha() {
+        if om.channels == Channels::Rgba && !om.supports_alpha() {
             om.channels = Channels::Rgb;
         }
         any = true;
     }
-    if let Some(v) = str_p(p, "profile") {
-        om.codec.profile = CodecProfile::from_name(v).ok_or_else(|| bad(cmd, "profile: main|main10"))?;
+    // Dormant settings survive a format switch. Only reject a profile
+    // explicitly requested in this command that the writer would ignore.
+    if let Some(profile) = enum_p(p, "profile", cmd, CodecProfile::from_name, "main|main10")? {
+        let av1_webm = om.format == OutputFormat::WebM && om.webm_codec == WebmVideoCodec::Av1;
+        if !matches!(om.format, OutputFormat::Hevc | OutputFormat::Av1) && !av1_webm {
+            return Err(bad(cmd, "profile requires HEVC or AV1 output"));
+        }
+        om.codec.profile = profile;
+        any = true;
+    }
+    if let Some(profile) = enum_p(p, "proresProfile", cmd, ProResProfile::from_name, "proxy|lt|standard|hq|4444|4444xq")? {
+        if om.format != OutputFormat::ProRes {
+            return Err(bad(cmd, "proresProfile requires ProRes output"));
+        }
+        om.prores_profile = profile;
         any = true;
     }
     match p.get("level") {
