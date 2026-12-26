@@ -1,0 +1,14 @@
+movinglong 0 
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+short          title     h264   wall    2.63 user    7.53 sys   0.53 rss    228MB flt     110k n1 2.01MB 5c0f2f2f10 | export took 2.52 s for 180 frames (71.36 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.40 s, encoder 2
+timing: export took 2.60 s for 180 frames (69.28 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.39 s, encoder 2.49 s, writing output 0.00 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: H.264, 15000 kbps, built-in software encoder (not a hardware encoder)
+no samples
