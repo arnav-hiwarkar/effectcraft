@@ -133,6 +133,15 @@ fn is_default_depth(depth: &u8) -> bool {
     *depth == default_depth()
 }
 
+/// Positive NVENC HEVC target quality with a separate peak. No average
+/// bitrate is implied and zero (automatic) is never a target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NvencCq {
+    pub quality: u8,
+    pub peak_kbps: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EncodeOpen {
     pub job: u64,
@@ -145,6 +154,8 @@ pub struct EncodeOpen {
     /// HEVC fixed luma QP requires separate advertisement and probe samples.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hevc_cqp: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nvenc_cq: Option<NvencCq>,
     /// Experimental VT quality replaces bitrate. A quality job puts zero in bitrate_kbps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vt_quality_permille: Option<u16>,
@@ -374,6 +385,7 @@ mod tests {
             rate: [30, 1],
             bitrate_kbps: 15_000,
             hevc_cqp: None,
+            nvenc_cq: None,
             vt_quality_permille: None,
             profile: "high".into(),
             bit_depth: 8,

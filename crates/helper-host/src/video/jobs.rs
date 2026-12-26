@@ -431,6 +431,7 @@ mod tests {
             rate: [30, 1],
             bitrate_kbps: 15_000,
             hevc_cqp: None,
+            nvenc_cq: None,
             vt_quality_permille: None,
             profile: "high".into(),
             bit_depth: 8,

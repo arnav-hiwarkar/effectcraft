@@ -22,7 +22,7 @@ use effectcraft_engine::{ExportJob, ExportResult, Exporter};
 use effectcraft_export::{ExportError, HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo};
 use effectcraft_helper_host::video::client::{EncodeParams, EncodedPacket, Opened, Options, Picture, VideoError, VideoHelper};
 use effectcraft_helper_host::video::vt::Point;
-use effectcraft_helper_host::video::wire::{Codec, Colour, ColourRange, HELPER_ARG};
+use effectcraft_helper_host::video::wire::{Codec, Colour, ColourRange, HELPER_ARG, NvencCq};
 
 use crate::FileExporter;
 
@@ -63,6 +63,7 @@ enum RatePolicy {
     Plain,
     Intent,
     FixedQp,
+    NvencTarget,
 }
 
 /// A trusted native helper. The command must name an absolute path and speak
@@ -196,6 +197,9 @@ impl std::str::FromStr for VideoAdapter {
                 return Err("mf-probe requires Windows".into());
             }
             return Ok(Self { probe: true, ..Self::at(provider, path.into())? });
+        }
+        if api.eq_ignore_ascii_case("nvenc-cq") {
+            return Ok(Self { policy: RatePolicy::NvencTarget, ..Self::at(VideoProvider::Nvenc, path.into())? });
         }
         if api.eq_ignore_ascii_case("vt-rate-v1") {
             return Self::calibrated_vt(path);
@@ -431,6 +435,10 @@ impl VideoHelperEncoder {
             None
         };
         let cqp = plan.and_then(|p| p.cqp);
+        let cq = match (adapter.policy, plan) {
+            (RatePolicy::NvencTarget, Some(p)) => Some(p.nvenc_target(r)?),
+            _ => None,
+        };
         let mut command = (adapter.command)();
         if let Some(trial) = adapter.intel {
             command.arg(trial.argument());
@@ -441,7 +449,7 @@ impl VideoHelperEncoder {
         if let Some(q) = self.vt_quality_permille {
             command.arg(format!("--vt-quality-permille={q}"));
         }
-        if (adapter.probe || adapter.intel.is_some() || adapter.mode.is_some())
+        if (adapter.probe || adapter.intel.is_some() || adapter.mode.is_some() || cq.is_some())
             && let Some(provider) = adapter.provider
         {
             command.env("EFFECTCRAFT_HW_PROVIDER", provider.name().to_ascii_lowercase());
@@ -479,15 +487,17 @@ impl VideoHelperEncoder {
                 width: r.width,
                 height: r.height,
                 rate: r.rate,
-                bitrate_kbps: if self.vt_quality_permille.is_some() || cqp.is_some() { 0 } else { plan.map_or(r.bitrate_kbps, |p| p.average) },
+                bitrate_kbps: if self.vt_quality_permille.is_some() || cqp.is_some() || cq.is_some() { 0 } else { plan.map_or(r.bitrate_kbps, |p| p.average) },
                 vt_quality_permille: self.vt_quality_permille,
                 profile: profile.into(),
                 keyint: r.keyint,
                 colour: Colour { primaries: r.primaries.into(), transfer: r.transfer.into(), matrix: r.matrix.into(), range: ColourRange::Limited },
             };
-            let result = match cqp {
-                Some(qp) => helper.open_cqp_encoder_bounded(&params, qp, MAX_EXCHANGE, |config, samples| r.validate_cqp_probe(config, samples).is_ok()),
-                None => helper.open_encoder_bounded(&params, MAX_EXCHANGE),
+            let result = match (cqp, cq) {
+                (Some(qp), None) => helper.open_cqp_encoder_bounded(&params, qp, MAX_EXCHANGE, |config, samples| r.validate_cqp_probe(config, samples).is_ok()),
+                (None, Some(target)) => helper.open_nvenc_cq(&params, target, MAX_EXCHANGE),
+                (None, None) => helper.open_encoder_bounded(&params, MAX_EXCHANGE),
+                _ => return Err(HardwareRefusal::Declined("conflicting HEVC rate controls".into())),
             };
             let opened = match result {
                 Ok(opened) => opened,
@@ -558,7 +568,12 @@ impl VideoHelperEncoder {
             if Instant::now() >= by {
                 return Err(HardwareRefusal::Declined("the video helper did not open in time".into()));
             }
-            let description = if let (Some(p), Some(qp)) = (plan, cqp) {
+            let description = if let (Some(p), Some(target)) = (plan, cq) {
+                format!(
+                    "{description}, HEVC VBR target quality {} requested, peak {} kbps requested, repeatable probe size response, 5% guard around {} estimated video bytes, quality and driver settings unverified",
+                    target.quality, target.peak_kbps, p.bytes
+                )
+            } else if let (Some(p), Some(qp)) = (plan, cqp) {
                 format!(
                     "{description}, fixed luma QP {qp} requested and observed in probe, 5% size guard around {} estimated video bytes, no ROI requested, driver controls unverified",
                     p.bytes
@@ -747,6 +762,16 @@ fn tuned_sessions_decline_incompatible_rate_or_format_before_launch() {
         transfer: 1,
         matrix: 1,
     };
+    for request in [
+        HardwareRequest { quality: None, ..base },
+        HardwareRequest { keyint: 1, ..base },
+        HardwareRequest { codec: HardwareCodec::H264, bit_depth: 8, ..base },
+    ] {
+        let mut trial = adapter("nvenc-cq").unwrap();
+        trial.command = Box::new(|| panic!("ineligible target quality started a helper"));
+        let encoder = VideoHelperEncoder::from_adapters(vec![trial]).unwrap();
+        assert!(matches!(encoder.open(&request, None), Err(HardwareRefusal::Declined(_))));
+    }
     for preset in ["qsv-lp7", "qsv-std1", "amf-speed", "amf-balanced", "amf-quality"] {
         for (mode, request) in [
             ("vbr", base),
