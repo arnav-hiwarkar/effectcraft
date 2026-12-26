@@ -1,5 +1,7 @@
 //! Unseeded radial blur. Every pixel uses the same ordered set of poses.
 
+use std::ops::Range;
+
 use rayon::prelude::*;
 
 use super::{RADIAL_BLUR_SAMPLES, radial_blur_spin_degrees, radial_blur_zoom_scale};
@@ -28,6 +30,79 @@ impl Grid {
         // Samples outside the picture repeat its edge (cases 713, 829).
         (sx.clamp(0.5, self.max.0), sy.clamp(0.5, self.max.1))
     }
+
+    /// At a fixed pose and row, both coordinates are monotone in x, even
+    /// after edge repetition. Keep the intersection of their bilinear supports.
+    fn columns(&self, pose: Pose, y: usize, width: usize, [x0, y0, x1, y1]: [u32; 4]) -> Range<usize> {
+        let xs = clip_axis(0..width, y0, y1, |x| self.sample_at(pose, x, y).1);
+        clip_axis(xs, x0, x1, |x| self.sample_at(pose, x, y).0)
+    }
+}
+
+/// Search actual sample positions instead of dividing by a tiny rotation
+/// coefficient. A zero zoom scale or a clamped edge can make a whole row constant.
+fn clip_axis(mut cols: Range<usize>, start: u32, end: u32, coordinate: impl Fn(usize) -> f64) -> Range<usize> {
+    if cols.is_empty() {
+        return cols;
+    }
+    // The two taps are floor(p - 0.5) and its successor. Include a neighbour
+    // even at zero weight because it can contain NaN.
+    let tap = |x| coordinate(x) - 0.5;
+    let (first, last) = (tap(cols.start), tap(cols.end - 1));
+    if !first.is_finite() || !last.is_finite() {
+        return cols;
+    }
+    let (lo, hi) = (f64::from(start) - 1.0, f64::from(end));
+    let before = |p: f64| if first <= last { p < lo } else { p >= hi };
+    let after = |p: f64| if first <= last { p >= hi } else { p < lo };
+    if before(last) || after(first) {
+        return 0..0;
+    }
+    if before(first) {
+        cols.start = partition(cols.clone(), |x| before(tap(x)));
+    }
+    if after(last) {
+        cols.end = partition(cols.clone(), |x| !after(tap(x)));
+    }
+    cols
+}
+
+fn partition(mut cols: Range<usize>, left: impl Fn(usize) -> bool) -> usize {
+    while cols.start < cols.end {
+        let mid = cols.start + cols.len() / 2;
+        if left(mid) {
+            cols.start = mid + 1;
+        } else {
+            cols.end = mid;
+        }
+    }
+    cols.start
+}
+
+fn sparse(img: &Image, grid: &Grid, poses: &[Pose; RADIAL_BLUR_SAMPLES], bounds: [u32; 4], out: &mut Image) {
+    out.rows_mut().for_each(|(y, row)| {
+        let (mut left, mut right) = (row.len(), 0);
+        for &pose in poses {
+            let cols = grid.columns(pose, y, row.len(), bounds);
+            if cols.is_empty() {
+                continue;
+            }
+            left = left.min(cols.start);
+            right = right.max(cols.end);
+            for (x, acc) in cols.clone().zip(&mut row[cols]) {
+                let (sx, sy) = grid.sample_at(pose, x, y);
+                let p = img.sample_bilinear(sx, sy);
+                for ch in 0..4 {
+                    acc[ch] += p[ch];
+                }
+            }
+        }
+        if left < right {
+            for px in &mut row[left..right] {
+                *px = px.map(|v| v / RADIAL_BLUR_SAMPLES as f32);
+            }
+        }
+    });
 }
 
 /// Radial blur around `center`: spin (degrees) or zoom (`amount` as a fraction of distance).
@@ -45,6 +120,17 @@ pub fn radial_blur(img: &Image, center: (f64, f64), amount: f64, zoom: bool) -> 
     });
     let grid = Grid { center, max: (f64::from(img.width) - 0.5, f64::from(img.height) - 0.5) };
     let mut out = Image::new(img.width, img.height);
+    // Narrow rows have little work to amortize the two crossing searches.
+    if img.width >= 32 && amount.is_finite() && center.0.is_finite() && center.1.is_finite() {
+        let bounds @ [x0, y0, x1, y1] = img.drawn_rect();
+        if x0 == x1 || y0 == y1 {
+            return out;
+        }
+        if u64::from(x1 - x0) * u64::from(y1 - y0) <= img.data.len() as u64 / 4 {
+            sparse(img, &grid, &poses, bounds, &mut out);
+            return out;
+        }
+    }
     out.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
             let mut acc = [0.0f32; 4];
@@ -103,6 +189,38 @@ mod tests {
         assert_eq!((got.width, got.height), (want.width, want.height));
         for (i, (a, b)) in got.data.iter().flatten().zip(want.data.iter().flatten()).enumerate() {
             assert!(a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()), "channel {i} at {center:?}, amount {amount}, zoom {zoom}");
+        }
+    }
+
+    #[test]
+    fn sparse_spins_and_zooms_keep_repeated_edges_and_zero_scale_samples() {
+        for (x, y) in [(0, 0), (25, 14), (49, 28)] {
+            let mut img = Image::new(53, 31);
+            img.set(x, y, [0.75, -0.5, 1.0, 0.0]);
+            img.set(x + 1, y + 1, [0.0, f32::NAN, 0.25, 0.5]);
+            img.set(x + 3, y + 2, [0.0, 0.0, 0.0, 1e-9]);
+            let center = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+            compare(&img, center, 2.0, true);
+            compare(&img, center, -10.0, true);
+            compare(&img, (14.75, 29.125), 180.0, false);
+            compare(&img, (-43.25, 61.75), -359.999999, false);
+            compare(&img, (1e120, -1e120), 90.0, false);
+        }
+    }
+
+    #[test]
+    fn a_sparse_rotation_keeps_every_contributing_tap_and_skips_clear_columns() {
+        let grid = Grid { center: (100.5, 53.5), max: (200.5, 106.5) };
+        let pose = Pose::Spin(0.6, 0.8);
+        let mut img = Image::new(201, 107);
+        img.set(100, 53, [1.0; 4]);
+        let cols = grid.columns(pose, 53, img.width as usize, img.drawn_rect());
+        assert!(cols.len() < img.width as usize / 2);
+        for x in 0..img.width as usize {
+            let (sx, sy) = grid.sample_at(pose, x, 53);
+            if img.sample_bilinear(sx, sy)[3] != 0.0 {
+                assert!(cols.contains(&x));
+            }
         }
     }
 
