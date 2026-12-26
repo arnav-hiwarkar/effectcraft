@@ -1620,7 +1620,7 @@ fn movie_runs(job: &Cx, comp: &Comp, tracks: &MovieTracks, keyint: u32, encoder:
         && !job.options.staged_timeline
         && job.sink.is_none()
         && (job.options.kept.is_none() || runs.allows_local_splice())
-        && job.options.hardware.is_none()
+        && job.allows_builtin_replay(comp)
         && encoder.repeatable_interval(job.project.settings.bit_depth) == Some(keyint)
         && let Some(mut store) = job.timed(Stage::Render, || period_packets::PeriodPackets::new(job, comp, total, keyint, splice))
         && let Some(end) = store.next_hit()
