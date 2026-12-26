@@ -1,6 +1,6 @@
 //! A full-cover solid needs no source raster or isolated canvas. Its
 //! provider is still processed and placed by the ordinary matte renderer.
-use effectcraft_raster::{Pack, Px, Stored};
+use effectcraft_raster::{Pack, Px, Sampling, Stored};
 use rayon::prelude::*;
 
 use super::{
@@ -29,14 +29,8 @@ impl Renderer<'_> {
         let grid = self.solid_grid(layer)?;
         let window = SourceWindow { size: [grid.width, grid.height], offset: [0.0; 2], scale: grid.scale };
         let pl = self.window_placement(ctx, layer, window);
-        let [m] = pl.matrices.as_slice() else { return None };
         let size = (canvas.width, canvas.height);
-        if m.0[2] != [0.0, 0.0, 1.0] || !covers_canvas(m, window.size, size) {
-            return None;
-        }
-        // Match the whole-shift sampler and its Normal placement on black.
-        let sample = if pl.sampling == effectcraft_raster::Sampling::Bicubic { grid.pixel.map(|c| c.max(0.0)) } else { grid.pixel };
-        let pixel = effectcraft_raster::over_pixel([0.0; 4], sample);
+        let pixel = constant_landing(&pl, grid.pixel, window.size, size)?;
         // No decline after evaluating the provider. It may contain expressions.
         let (image, x, y) = self.matte_landing(ctx, provider, size);
         let mask = Coverage::placed(image, x, y);
@@ -67,7 +61,7 @@ impl Renderer<'_> {
             let buf = Arc::new(Buf { img, offset: [0.0; 2], scale: 1.0 });
             let placement = Placement {
                 matrices: vec![Mat3::translate(vec2(f64::from(x), f64::from(y)))],
-                sampling: effectcraft_raster::Sampling::Nearest,
+                sampling: Sampling::Nearest,
                 seed: pl.seed,
             };
             let blend = PlacementBlend { mode: layer.blend_mode, opacity, quantize: self.pipe.levels };
@@ -99,6 +93,43 @@ impl Renderer<'_> {
         });
         Some(Region::Rect(area))
     }
+}
+
+/// Every temporal sample must see the same constant source. A translated
+/// nearest or bilinear sample can use four identical finite taps. Leave a
+/// whole pixel of overscan for fractional positions on each axis.
+fn constant_landing(pl: &Placement, pixel: Px, source: [u32; 2], size: (u32, u32)) -> Option<Px> {
+    let inside = |shift: f64, extent: u32, view: u32| shift <= -1.0 && shift + f64::from(extent) >= f64::from(view) + 1.0;
+    let covered = |m: &Mat3| {
+        let [a, b, c] = m.0;
+        c == [0.0, 0.0, 1.0]
+            && (covers_canvas(m, source, size)
+                || (matches!(pl.sampling, Sampling::Nearest | Sampling::Bilinear)
+                    && a[0] == 1.0
+                    && a[1] == 0.0
+                    && b[0] == 0.0
+                    && b[1] == 1.0
+                    && inside(a[2], source[0], size.0)
+                    && inside(b[2], source[1], size.1)))
+    };
+    let count = pl.matrices.len();
+    if count == 0 || !pixel.iter().all(|v| v.is_finite()) || !pl.matrices.iter().all(covered) {
+        return None;
+    }
+    // Whole-shift bicubic clamps negatives. A shutter adds each rounded
+    // contribution in order, so even a uniform fill can differ from one pose.
+    let mut sample = if pl.sampling == Sampling::Bicubic { pixel.map(|c| c.max(0.0)) } else { pixel };
+    if count > 1 {
+        let weight = 1.0 / count as f32;
+        let delta = sample.map(|v| v * weight);
+        sample = [0.0; 4];
+        for _ in 0..count {
+            for i in 0..4 {
+                sample[i] += delta[i];
+            }
+        }
+    }
+    Some(effectcraft_raster::over_pixel([0.0; 4], sample))
 }
 
 struct Fill<'a> {

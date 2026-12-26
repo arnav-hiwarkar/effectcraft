@@ -133,3 +133,37 @@ fn a_borrowed_backdrop_stays_immutable_and_odd_clips_keep_noise_coordinates() {
         assert_eq!(canvas.finish_part(clip).data, expected.data, "{kind:?} clipped");
     }
 }
+
+#[test]
+fn only_interior_translation_shutters_can_skip_the_solid_plane() {
+    use effectcraft_project::Sampling;
+
+    let (mut p, cid, comp) = setup();
+    let mut matte = solid(&mut p, &comp, [0.05, 0.45, 0.62], 25, 23);
+    matte.switches.video = false;
+    let mut fill = solid(&mut p, &comp, [0.19, 0.47, 0.85], 260, 140);
+    fill.track_matte = Some(TrackMatte { layer: matte.id, kind: MatteKind::LumaInverted });
+    fill.switches.motion_blur = true;
+    let c = p.comp_mut(cid).unwrap();
+    c.enable_motion_blur = true;
+    c.layers.extend([matte, fill]);
+    let t = Tick::from_seconds_f64(0.5);
+    for (center, sampling, interior) in [(100.25, Sampling::Bilinear, true), (130.25, Sampling::Bilinear, false), (100.25, Sampling::Bicubic, false)] {
+        let fill = &mut p.comp_mut(cid).unwrap().layers[1];
+        fill.switches.sampling = sampling;
+        fill.props.prop_mut("transform/position").unwrap().keys = vec![
+            Keyframe::new(Tick::ZERO, Value::Vec3([center - 95.0, 47.25, 0.0])),
+            Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([center + 95.0, 52.25, 0.0])),
+        ];
+        let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), t);
+        let layer = &ctx.comp.layers[1];
+        assert!(r.plain_solid_placement(&ctx, layer).unwrap().matrices.len() > 1);
+        let mut actual = Image::filled(200, 100, [0.23, 0.21, 0.08, 0.57]);
+        let expected = reference(&r, &ctx, actual.clone());
+        MASKED_SOURCE_BUILDS.set(0);
+        r.draw_layer(&ctx, layer, &mut actual, false);
+        assert_eq!(MASKED_SOURCE_BUILDS.get(), if interior { 1 } else { 2 }, "{center} {sampling:?}");
+        assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{center} {sampling:?}");
+    }
+}
