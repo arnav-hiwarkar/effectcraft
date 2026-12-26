@@ -86,9 +86,13 @@ candidate caps lookahead at 31 and below the group length, with spatial
 AQ alone at higher effort. These candidates do not configure this process
 provider or establish driver support.
 
-By default startup writes eleven black frames and checks the first three, including
-a forced IDR on the third. Remaining probe packets are validated and discarded
-as output arrives. Require another IDR at movie frame zero, a single I-IDR or
+A successful default startup writes eleven black frames and checks the first
+three packets, including a forced IDR on the third. The helper examines ready
+packets between writes and during blocked writes. Invalid early output can
+stop the probe before the remaining pictures cross the pipe. Empty queues
+during startup are normal. After the last write, the helper waits for any
+outstanding checks under the same deadline. Remaining probe packets are
+validated and discarded as output arrives. Require another IDR at movie frame zero, a single I-IDR or
 P slice per picture, matching frame timing and stable in-band parameter sets.
 For HEVC the helper extracts the profile, compatibility, constraints, tier,
 level and depth from the SPS and puts VPS/SPS/PPS in hvcC. It accepts one

@@ -3,7 +3,7 @@ use std::env;
 use std::fs::File;
 #[cfg(unix)]
 use std::io::Read;
-use std::io::{BufReader, Write};
+use std::io::{self, BufReader, Write};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
@@ -357,7 +357,49 @@ pub(super) struct Encoder {
 }
 
 fn receive<T>(rx: &Receiver<Output<T>>, by: Instant) -> Output<T> {
-    rx.recv_timeout(by.saturating_duration_since(Instant::now())).map_err(|_| invalid("encoder stopped or stalled"))?
+    rx.recv_timeout(by.saturating_duration_since(Instant::now())).map_err(|e| match e {
+        mpsc::RecvTimeoutError::Timeout => io::Error::new(io::ErrorKind::TimedOut, "encoder stalled"),
+        mpsc::RecvTimeoutError::Disconnected => invalid("encoder stopped"),
+    })?
+}
+
+// The reader can already know the probe failed while the writer is
+// blocked on the next picture. Check both without waiting for a packet
+// the driver may legitimately delay until the end of preroll.
+fn probe_write(
+    written: &Receiver<Output<Vec<u8>>>,
+    output: &Receiver<Output<Packet>>,
+    by: Instant,
+    pending: &mut std::ops::Range<u64>,
+    mut check: impl FnMut(u64, Packet) -> Result<()>,
+) -> Result<Vec<u8>> {
+    let mut picture = None;
+    loop {
+        while !pending.is_empty() {
+            let packet = match output.try_recv() {
+                Ok(packet) => packet?.ok_or_else(|| invalid("encoder lost probe pictures"))?,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => return Err(invalid("encoder stopped during probe")),
+            };
+            check(pending.start, packet)?;
+            pending.start += 1;
+        }
+        // Recheck packets queued during the write before sending another
+        // picture. Leave all later packets in order for movie delivery.
+        if let Some(bytes) = picture {
+            return Ok(bytes);
+        }
+        let left = by.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "encoder probe stalled"));
+        }
+        let wait = if pending.is_empty() { left } else { left.min(Duration::from_millis(10)) };
+        match written.recv_timeout(wait) {
+            Ok(ack) => picture = Some(ack?.ok_or_else(|| invalid("picture pipe closed early"))?),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(invalid("picture writer stopped")),
+        }
+    }
 }
 
 impl Encoder {
@@ -423,9 +465,34 @@ impl Encoder {
         Ok(())
     }
 
+    fn submit(&self, frame: Vec<u8>) -> Result<()> {
+        self.input.as_ref().ok_or_else(|| invalid("input already closed"))?.try_send(frame).map_err(|_| invalid("picture writer unavailable"))
+    }
+
     pub fn write(&self, frame: Vec<u8>, by: Instant) -> Result<Vec<u8>> {
-        self.input.as_ref().ok_or_else(|| invalid("input already closed"))?.try_send(frame).map_err(|_| invalid("picture writer unavailable"))?;
+        self.submit(frame)?;
         receive(&self.written, by)?.ok_or_else(|| invalid("picture pipe closed early"))
+    }
+
+    pub fn preroll(
+        &self,
+        picture: &mut super::Picture,
+        frames: u64,
+        checks: u64,
+        by: Instant,
+        mut paint: impl FnMut(&mut super::Picture, u64),
+        mut check: impl FnMut(u64, Packet) -> Result<()>,
+    ) -> Result<()> {
+        let mut pending = 0..checks;
+        for frame in 0..frames {
+            paint(picture, frame);
+            self.submit(std::mem::take(&mut picture.bytes))?;
+            picture.bytes = probe_write(&self.written, &self.output, by, &mut pending, &mut check)?;
+        }
+        for index in pending {
+            check(index, self.packet(by)?)?;
+        }
+        Ok(())
     }
 
     pub fn packet(&self, by: Instant) -> Result<Packet> {
@@ -458,6 +525,40 @@ impl Encoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rejected_packet_ends_preroll_even_if_the_picture_writer_is_stuck() {
+        let (_writer, written) = mpsc::channel();
+        let (reader, output) = mpsc::channel();
+        reader.send(Ok(Some(Packet { bytes: vec![1], pts: 0, dts: 0 }))).unwrap();
+        let mut pending = 0..3;
+        let by = Instant::now() + Duration::from_secs(1);
+        let error = probe_write(&written, &output, by, &mut pending, |_, _| Err(invalid("not an IDR"))).unwrap_err();
+        assert_eq!(error.to_string(), "not an IDR");
+    }
+
+    #[test]
+    fn delayed_probe_checks_resume_in_order_and_leave_the_drain_tail_queued() {
+        let (writer, written) = mpsc::channel();
+        let (reader, output) = mpsc::channel();
+        let by = Instant::now() + Duration::from_secs(5);
+        let mut pending = 0..3;
+        let mut seen = Vec::new();
+        for batch in [0..0, 0..1, 1..4] {
+            for pts in batch {
+                reader.send(Ok(Some(Packet { bytes: vec![1], pts, dts: pts }))).unwrap();
+            }
+            writer.send(Ok(Some(vec![4, 5]))).unwrap();
+            let returned = probe_write(&written, &output, by, &mut pending, |index, packet| {
+                seen.push((index, packet.pts));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(returned, [4, 5]);
+        }
+        assert_eq!(seen, [(0, 0), (1, 1), (2, 2)]);
+        assert_eq!(output.try_recv().unwrap().unwrap().unwrap().pts, 3);
+    }
 
     #[test]
     fn vbr_preserves_average_and_cbr_removes_peak_headroom() {
