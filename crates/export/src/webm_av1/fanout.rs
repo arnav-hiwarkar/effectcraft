@@ -130,8 +130,12 @@ impl Writer {
     fn group(&mut self, job: &Cx, video: &[Block], until: Tick, last: bool) -> Result<()> {
         let mut sound = Vec::new();
         self.audio.until(job, until, last, |ms, data, discard_ns| sound.push(Block { ms, track: 2, key: true, data, discard_ns }))?;
+        self.write_group(video, &sound)
+    }
+
+    fn write_group<'a>(&mut self, video: &'a [Block], sound: impl IntoIterator<Item = &'a Block>) -> Result<()> {
         // Sorting the borrowed list cannot affect another track's interleave.
-        let mut blocks: Vec<_> = video.iter().chain(&sound).collect();
+        let mut blocks: Vec<_> = video.iter().chain(sound).collect();
         write_clusters(&mut self.file, &mut self.len, &mut blocks, |b| b.packet())
     }
 
