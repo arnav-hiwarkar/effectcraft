@@ -544,6 +544,14 @@ fn start_for<'a>(
     if (img.width, img.height) != (w, h) || !g.can_wait() {
         return None;
     }
+    // Filter centres use textureDimensions. A padded allocation could pull
+    // stale texels into the image even when the logical size matches.
+    if resize.is_some() {
+        let extent = img.texture.size();
+        if (extent.width, extent.height) != (w, h) {
+            return None;
+        }
+    }
     let reused = cached.is_some();
     let buffers = Buffers::prepare(&g.device, size, params, cached, target)
         .map_err(|err| log::warn!(target: "effectcraft_gpu", "yuv420 buffers: {err}"))
