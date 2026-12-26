@@ -3052,7 +3052,7 @@ index ce63d316dc..d630752a18 100644
              }
          }
 diff --git a/crates/video/src/hevc/encode/frame.rs b/crates/video/src/hevc/encode/frame.rs
-index 349457edc0..9c39ce9274 100644
+index 349457edc0..902b9e2e8d 100644
 --- a/crates/video/src/hevc/encode/frame.rs
 +++ b/crates/video/src/hevc/encode/frame.rs
 @@ -2,6 +2,8 @@
@@ -3091,7 +3091,7 @@ index 349457edc0..9c39ce9274 100644
      w4: usize,
      wctb: usize,
      hctb: usize,
-@@ -131,15 +144,49 @@ pub struct FrameCoder<'a> {
+@@ -131,7 +144,12 @@ pub struct FrameCoder<'a> {
      qp_c: i32,
      lambda: f64,
      lambda_sad: f64,
@@ -3105,15 +3105,7 @@ index 349457edc0..9c39ce9274 100644
      pub rec: [Vec<u16>; 3],
      refp: Option<&'a [Vec<u16>; 3]>,
      me: Option<&'a MeRef>,
--    blk: Vec<Blk>,
-+    /// Block state of the picture before.
-+    before: Option<&'a [Blk]>,
-+    /// The depth from which a CTU's blocks are looked for: [`Self::least_depth`].
-+    least_depth: u8,
-+    /// Where the last motion search at each depth was, and what it found.
-+    found: [Option<Found>; 4],
-+    pub blk: Vec<Blk>,
-     tbs: Vec<Tb>,
+@@ -140,6 +158,18 @@ pub struct FrameCoder<'a> {
      coefs: Vec<i32>,
      pred: Vec<i16>,
      scratch: [Vec<i32>; 2],
@@ -3122,43 +3114,17 @@ index 349457edc0..9c39ce9274 100644
 +    quiet: [[[u64; 2]; 4]; 2],
 +}
 +
-+/// The vector a motion search found for the n x n block at (x, y).
-+#[derive(Clone, Copy)]
-+struct Found {
-+    x: usize,
-+    y: usize,
-+    n: usize,
-+    mv: [i16; 2],
-+}
-+
 +/// The best coding of a quadtree node so far.
 +struct Best {
 +    cost: f64,
 +    est: Estimator,
 +    mode: CuMode,
-+    /// Whether it has no levels at all.
-+    bare: bool,
 +    /// Its samples and block state; `None` while the picture itself still holds them.
 +    snap: Option<Snap>,
  }
  
  #[inline]
-@@ -156,7 +203,13 @@ fn morton(x: u32, y: u32) -> u32 {
- const COARSE_MODES: [u32; 11] = [0, 1, 2, 6, 10, 14, 18, 22, 26, 30, 34];
- 
- impl<'a> FrameCoder<'a> {
--    pub fn new(config: FrameConfig, src: &'a [Vec<u16>; 3], refp: Option<&'a [Vec<u16>; 3]>, me: Option<&'a MeRef>) -> Self {
-+    pub fn new(
-+        config: FrameConfig,
-+        src: &'a [Vec<u16>; 3],
-+        refp: Option<&'a [Vec<u16>; 3]>,
-+        me: Option<&'a MeRef>,
-+        before: Option<&'a [Blk]>,
-+    ) -> Self {
-         let FrameConfig { bit_depth: bd, width: w, height: h, kind, slice_qp } = config;
-         let off = 6 * (bd as i32 - 8);
-         let qpi = slice_qp.clamp(-off, 57);
-@@ -169,7 +222,6 @@ impl<'a> FrameCoder<'a> {
+@@ -169,7 +199,6 @@ impl<'a> FrameCoder<'a> {
              w,
              h,
              cw: w / 2,
@@ -3166,7 +3132,7 @@ index 349457edc0..9c39ce9274 100644
              w4: w / 4,
              wctb: w.div_ceil(ctb),
              hctb: h.div_ceil(ctb),
-@@ -179,16 +231,69 @@ impl<'a> FrameCoder<'a> {
+@@ -179,16 +208,65 @@ impl<'a> FrameCoder<'a> {
              qp_c,
              lambda,
              lambda_sad: lambda.sqrt(),
@@ -3178,9 +3144,6 @@ index 349457edc0..9c39ce9274 100644
 +            rec: Default::default(),
              refp,
              me,
-+            before,
-+            least_depth: 0,
-+            found: [None; 4],
 +            blk: Vec::new(),
 +            tbs: Vec::with_capacity(16),
 +            coefs: Vec::with_capacity(64 * 64 * 2),
@@ -3206,7 +3169,6 @@ index 349457edc0..9c39ce9274 100644
              coefs: Vec::with_capacity(64 * 64 * 2),
              pred: vec![0; 64 * 64],
              scratch: [vec![0; 32 * 32], vec![0; 32 * 32]],
-+            least_depth: 0,
 +            ..*self
 +        }
 +    }
@@ -3238,7 +3200,7 @@ index 349457edc0..9c39ce9274 100644
      }
  
      // ---------------------------------------------------------------------------------------
-@@ -279,21 +384,63 @@ impl<'a> FrameCoder<'a> {
+@@ -279,21 +357,48 @@ impl<'a> FrameCoder<'a> {
      // ---------------------------------------------------------------------------------------
      // picture loop
  
@@ -3261,24 +3223,9 @@ index 349457edc0..9c39ce9274 100644
 +        (self.hctb, self.wctb)
 +    }
 +
-+    /// The least depth next to the CTU at (x, y), to its left and above, and in its place in the
-+    /// picture before: larger blocks rarely win. (Smaller ones do, where something new appears.)
-+    fn least_depth(&self, x: usize, y: usize) -> u8 {
-+        let Some(before) = self.before.filter(|_| self.kind == SliceKind::P && x > 0 && y > 0) else { return 0 };
-+        let n = 1usize << (LOG2_CTB - 2);
-+        let (bx, by, top) = (x / 4, y / 4, self.top / 4);
-+        let (cols, rows) = (n.min(self.w4 - bx), n.min(self.h / 4 - by));
-+        let left = (by..by + rows).map(|r| &self.blk[r * self.w4 + bx - 1]);
-+        let above = &self.blk[(by - 1) * self.w4 + bx..][..cols];
-+        let then = (top + by..top + by + rows).flat_map(|r| &before[r * self.w4 + bx..][..cols]);
-+        left.chain(above).chain(then).map(|b| b.depth).min().unwrap_or(0)
-+    }
-+
 +    /// Codes the CTU at column `c` of the last row here into `enc`, without what ends it.
 +    pub fn code_ctu(&mut self, c: usize, enc: &mut CabacEncoder) {
 +        let node = TreeNode { x: c << LOG2_CTB, y: (self.hctb - 1) << LOG2_CTB, log2: LOG2_CTB, depth: 0 };
-+        self.least_depth = self.least_depth(node.x, node.y);
-+        self.found = [None; 4];
 +        let mut est = Estimator::new(enc.ctx);
 +        let mut decs = Vec::with_capacity(64);
 +        self.decide(node, f64::INFINITY, &mut est, &mut decs);
@@ -3316,7 +3263,7 @@ index 349457edc0..9c39ce9274 100644
      }
  
      fn write_split<S: Sink>(&self, s: &mut S, x: usize, y: usize, depth: u32, split: bool) {
-@@ -325,8 +472,14 @@ impl<'a> FrameCoder<'a> {
+@@ -325,8 +430,14 @@ impl<'a> FrameCoder<'a> {
          }
          if leaf {
              *idx += 1;
@@ -3333,7 +3280,7 @@ index 349457edc0..9c39ce9274 100644
          } else {
              for child in node.children() {
                  self.write_cq(enc, child, decs, idx);
-@@ -336,12 +489,14 @@ impl<'a> FrameCoder<'a> {
+@@ -336,12 +447,14 @@ impl<'a> FrameCoder<'a> {
  
      #[inline]
      fn cost(&self, dist: u64, bits: u64) -> f64 {
@@ -3352,14 +3299,11 @@ index 349457edc0..9c39ce9274 100644
          if x >= self.w || y >= self.h {
              return 0.0;
          }
-@@ -349,60 +504,66 @@ impl<'a> FrameCoder<'a> {
-         let inside = x + n <= self.w && y + n <= self.h;
+@@ -350,59 +463,55 @@ impl<'a> FrameCoder<'a> {
          let can_split = log2 > LOG2_MIN_CB;
          let base = est.bits;
--        let leaf_ok = inside && (self.kind == SliceKind::P || log2 <= LOG2_MAX_TB);
+         let leaf_ok = inside && (self.kind == SliceKind::P || log2 <= LOG2_MAX_TB);
 -        let mut best: Option<(f64, Estimator, Snap, CuMode)> = None;
-+        let too_large = can_split && (depth as u8) < self.least_depth;
-+        let leaf_ok = inside && !too_large && (self.kind == SliceKind::P || log2 <= LOG2_MAX_TB);
 +        let mut best: Option<Best> = None;
          if leaf_ok {
              let mut e0 = est.clone();
@@ -3380,40 +3324,27 @@ index 349457edc0..9c39ce9274 100644
                  let (midx, msatd) = self.best_merge(x, y, n, &merge);
 -                try_mode(self, CuMode::Skip { idx: midx as u8 }, &mut best);
 -                try_mode(self, CuMode::Merge { idx: midx as u8 }, &mut best);
--                let amvp = self.amvp(x, y, n);
--                let (mv, mvp, asatd) = self.motion_search(x, y, n, &amvp, &merge);
--                if mv != merge[midx] {
--                    try_mode(self, CuMode::Amvp { mv, mvp }, &mut best);
 +                // (always to the end: what is tried next depends on whether a skip is the best)
 +                self.try_mode(node, CuMode::Skip { idx: midx as u8 }, &e0, base, f64::INFINITY, &mut best);
 +                // (with no levels at all, a merge is that skip again)
-+                inter_satd = msatd;
-+                // (and no other vector does better by enough to pay for its bits)
 +                if !self.leaves_no_levels(x, y, log2) {
-+                    let amvp = self.amvp(x, y, n);
-+                    let (mv, mvp, asatd) = self.motion_search(x, y, n, &amvp, &merge);
-+                    self.found[depth as usize] = Some(Found { x, y, n, mv });
-+                    // Only the better prediction is worth a full trial, or both when they are close.
-+                    let close = |satd: u64| satd.saturating_add(satd / 10);
-+                    if mv == merge[midx] || msatd <= close(asatd) {
-+                        self.try_mode(node, CuMode::Merge { idx: midx as u8 }, &e0, base, f64::INFINITY, &mut best);
-+                    }
-+                    if mv != merge[midx] && asatd < close(msatd) {
-+                        self.try_mode(node, CuMode::Amvp { mv, mvp }, &e0, base, f64::INFINITY, &mut best);
-+                    }
-+                    inter_satd = msatd.min(asatd);
++                    self.try_mode(node, CuMode::Merge { idx: midx as u8 }, &e0, base, f64::INFINITY, &mut best);
++                }
+                 let amvp = self.amvp(x, y, n);
+                 let (mv, mvp, asatd) = self.motion_search(x, y, n, &amvp, &merge);
+                 if mv != merge[midx] {
+-                    try_mode(self, CuMode::Amvp { mv, mvp }, &mut best);
++                    self.try_mode(node, CuMode::Amvp { mv, mvp }, &e0, base, f64::INFINITY, &mut best);
                  }
--                inter_satd = msatd.min(asatd);
+                 inter_satd = msatd.min(asatd);
              }
 -            if log2 <= LOG2_MAX_TB && !matches!(best, Some((_, _, _, CuMode::Skip { .. }))) {
 +            if log2 <= LOG2_MAX_TB && !matches!(best, Some(Best { mode: CuMode::Skip { .. }, .. })) {
                  let (mode, satd) = self.search_intra_mode(x, y, log2);
                  if satd < inter_satd {
 -                    try_mode(self, CuMode::Intra { nxn: false, modes: [mode as u8; 4] }, &mut best);
--                    if log2 == LOG2_MIN_CB {
 +                    self.try_mode(node, CuMode::Intra { nxn: false, modes: [mode as u8; 4] }, &e0, base, limit, &mut best);
-+                    // (four predictions gain nothing where one leaves nothing to code)
-+                    if log2 == LOG2_MIN_CB && best.as_ref().is_none_or(|b| !b.bare) {
+                     if log2 == LOG2_MIN_CB {
 +                        self.keep(x, y, n, &mut best);
                          let modes = self.search_nxn_modes(x, y);
 -                        try_mode(self, CuMode::Intra { nxn: true, modes }, &mut best);
@@ -3426,8 +3357,7 @@ index 349457edc0..9c39ce9274 100644
 -            }
          }
 -        let early = matches!(best, Some((_, _, _, CuMode::Skip { .. })));
-+        // Nothing is left to code: smaller blocks would only cost more syntax.
-+        let early = best.as_ref().is_some_and(|b| b.bare);
++        let early = matches!(best, Some(Best { mode: CuMode::Skip { .. }, .. }));
          if can_split && (!leaf_ok || !early) {
 +            self.keep(x, y, n, &mut best);
              let mut e = est.clone();
@@ -3448,7 +3378,7 @@ index 349457edc0..9c39ce9274 100644
                  if cost >= limit {
                      break;
                  }
-@@ -413,13 +574,82 @@ impl<'a> FrameCoder<'a> {
+@@ -413,13 +522,81 @@ impl<'a> FrameCoder<'a> {
                  return cost;
              }
          }
@@ -3490,8 +3420,7 @@ index 349457edc0..9c39ce9274 100644
 +        let Some((mode, dist)) = self.encode_cu(&mut est, node, mode, |dist| cost(dist, e0) >= limit) else { return };
 +        let cost = cost(dist, &est);
 +        if cost < limit {
-+            let bare = self.tbs.iter().all(|t| !t.nz);
-+            *best = Some(Best { cost, est, mode, bare, snap: None });
++            *best = Some(Best { cost, est, mode, snap: None });
 +        }
 +    }
 +
@@ -3538,7 +3467,7 @@ index 349457edc0..9c39ce9274 100644
      }
  
      // ---------------------------------------------------------------------------------------
-@@ -439,7 +669,8 @@ impl<'a> FrameCoder<'a> {
+@@ -439,7 +616,8 @@ impl<'a> FrameCoder<'a> {
  
      /// Predict, transform, quantise and reconstruct one CU and write its syntax into `s`.
      /// Returns the effective mode (a residual-free merge becomes a skip) and the SSE.
@@ -3548,7 +3477,7 @@ index 349457edc0..9c39ce9274 100644
          let n = 1usize << log2;
          self.tbs.clear();
          self.coefs.clear();
-@@ -454,6 +685,7 @@ impl<'a> FrameCoder<'a> {
+@@ -454,6 +632,7 @@ impl<'a> FrameCoder<'a> {
                      b.ipm = modes[0];
                  });
                  self.mark_edges(x, y, log2);
@@ -3556,7 +3485,7 @@ index 349457edc0..9c39ce9274 100644
                  if nxn {
                      let h = n / 2;
                      for k in 1..4 {
-@@ -462,13 +694,16 @@ impl<'a> FrameCoder<'a> {
+@@ -462,13 +641,16 @@ impl<'a> FrameCoder<'a> {
                      }
                      for k in 0..4 {
                          let (px, py) = (x + (k & 1) * h, y + (k >> 1) * h);
@@ -3576,7 +3505,7 @@ index 349457edc0..9c39ce9274 100644
                  }
                  if p_slice {
                      s.decision(CU_SKIP + skip_ctx, 0);
-@@ -481,7 +716,7 @@ impl<'a> FrameCoder<'a> {
+@@ -481,7 +663,7 @@ impl<'a> FrameCoder<'a> {
                  s.decision(INTRA_CHROMA, 0); // intra_chroma_pred_mode 4 (DM)
                  let mut ti = 0;
                  self.write_tt(s, TreeNode { x, y, log2, depth: 0 }, TransformState { blk_idx: 0, parent: [true, true], intra: true, nxn }, &mut ti);
@@ -3585,7 +3514,7 @@ index 349457edc0..9c39ce9274 100644
              }
              _ => {
                  let mv = match mode {
-@@ -502,8 +737,8 @@ impl<'a> FrameCoder<'a> {
+@@ -502,8 +684,8 @@ impl<'a> FrameCoder<'a> {
                  self.predict_inter(x, y, n, mv);
                  let mut eff = mode;
                  let mut root = false;
@@ -3595,7 +3524,7 @@ index 349457edc0..9c39ce9274 100644
                      root = self.tbs.iter().any(|t| t.nz);
                      if !root && let CuMode::Merge { idx } = mode {
                          // rqt_root_cbf would be inferred: code a skipped CU instead
-@@ -552,42 +787,38 @@ impl<'a> FrameCoder<'a> {
+@@ -552,42 +734,38 @@ impl<'a> FrameCoder<'a> {
                      // Handled by the arm above.
                      CuMode::Intra { .. } => {}
                  }
@@ -3652,7 +3581,7 @@ index 349457edc0..9c39ce9274 100644
          let n = 1usize << log2;
          let stride = if c == 0 { self.w } else { self.cw };
          if let Some(m) = intra_mode {
-@@ -595,15 +826,21 @@ impl<'a> FrameCoder<'a> {
+@@ -595,15 +773,21 @@ impl<'a> FrameCoder<'a> {
              let bd = self.bd;
              predict_from_refs(&refs, c, m, n, bd, &mut self.rec[c][y * stride + x..], stride);
          }
@@ -3678,7 +3607,7 @@ index 349457edc0..9c39ce9274 100644
          let dst = intra && c == 0 && n == 4;
          transform::forward(&r[..n * n], &mut coef[..n * n], n, dst, self.bd);
          let qp = if c == 0 { self.qp_y } else { self.qp_c };
-@@ -623,11 +860,10 @@ impl<'a> FrameCoder<'a> {
+@@ -623,11 +807,10 @@ impl<'a> FrameCoder<'a> {
              transform::dequantize(lv, d, n, qp, self.bd);
              transform::inverse(d, n, dst, self.bd);
              let max = (1i32 << self.bd) - 1;
@@ -3693,7 +3622,7 @@ index 349457edc0..9c39ce9274 100644
                  }
              }
          }
-@@ -636,6 +872,7 @@ impl<'a> FrameCoder<'a> {
+@@ -636,6 +819,7 @@ impl<'a> FrameCoder<'a> {
              self.fill(x, y, n, |b| b.flags |= F_CBF);
          }
          self.tbs.push(Tb { c: c as u8, lx: lpos.0 as u32, ly: lpos.1 as u32, log2, nz, off, scan });
@@ -3701,7 +3630,7 @@ index 349457edc0..9c39ce9274 100644
      }
  
      /// Reference samples (substituted, unfiltered) of an intra block, as in 8.4.4.2.1 / 8.4.4.2.2.
-@@ -901,12 +1138,20 @@ impl<'a> FrameCoder<'a> {
+@@ -901,12 +1085,20 @@ impl<'a> FrameCoder<'a> {
          // Inter modes are only tried in P slices, which have a reference picture.
          let Some(refp) = self.refp else { return };
          for c in 0..3 {
@@ -3725,7 +3654,7 @@ index 349457edc0..9c39ce9274 100644
              }
              inter::put_uni(&self.pred, pn, pn, self.bd, &mut self.rec[c][py * pw + px..], pw);
          }
-@@ -924,11 +1169,9 @@ impl<'a> FrameCoder<'a> {
+@@ -924,11 +1116,9 @@ impl<'a> FrameCoder<'a> {
              if list[..i].contains(&mv) {
                  continue;
              }
@@ -3740,7 +3669,7 @@ index 349457edc0..9c39ce9274 100644
              }
          }
          best
-@@ -937,28 +1180,50 @@ impl<'a> FrameCoder<'a> {
+@@ -937,28 +1127,37 @@ impl<'a> FrameCoder<'a> {
      /// Integer then fractional motion search. Returns (mv, mvp index, SATD cost).
      fn motion_search(&self, x: usize, y: usize, n: usize, amvp: &[[i16; 2]; 2], merge: &[[i16; 2]; MAX_MERGE_CAND]) -> ([i16; 2], u8, u64) {
          let Some(me) = self.me else { return (amvp[0], 0, u64::MAX / 4) };
@@ -3780,24 +3709,11 @@ index 349457edc0..9c39ce9274 100644
          // square pattern search with decreasing steps
          let mut step = 16;
 -        while step >= 1 {
-+        // What the blocks around this one were searched for is near.
-+        let around = |f: &&Found| f.n > n && (f.x..f.x + f.n).contains(&x) && (f.y..f.y + f.n).contains(&y);
-+        if let Some(f) = self.found.iter().flatten().rfind(around) {
-+            step = 2;
-+            let v = clamp_i(f.mv.map(|v| (v as i32 + 2) >> 2));
-+            if let Some(c) = sad_cost(v, best_cost) {
-+                (best, best_cost) = (v, c);
-+            }
-+            // Unless nothing there fits: this block may move on its own.
-+            if best_cost > 2.0 * ls * (n * n) as f64 {
-+                step = 16;
-+            }
-+        }
 +        while step >= 1 && best_cost > least {
              let mut moved = true;
              let mut iters = 0;
              while moved && iters < 4 {
-@@ -970,8 +1235,7 @@ impl<'a> FrameCoder<'a> {
+@@ -970,8 +1169,7 @@ impl<'a> FrameCoder<'a> {
                      if v == center {
                          continue;
                      }
@@ -3807,7 +3723,7 @@ index 349457edc0..9c39ce9274 100644
                          best_cost = c;
                          best = v;
                          moved = true;
-@@ -982,18 +1246,21 @@ impl<'a> FrameCoder<'a> {
+@@ -982,18 +1180,21 @@ impl<'a> FrameCoder<'a> {
          }
          // fractional refinement with SATD on the approximate interpolated planes
          let mut buf = vec![0u16; n * n];
@@ -3835,7 +3751,7 @@ index 349457edc0..9c39ce9274 100644
                      bc = c;
                      bq = v;
                  }
-@@ -1012,22 +1279,27 @@ impl<'a> FrameCoder<'a> {
+@@ -1012,22 +1213,27 @@ impl<'a> FrameCoder<'a> {
          let mpm = self.mpm(x, y);
          let mut buf = vec![0u16; n * n];
          let src = &self.src[0][y * self.w + x..];
@@ -3868,7 +3784,7 @@ index 349457edc0..9c39ce9274 100644
                      best = (m, c);
                  }
              }
-@@ -1038,8 +1310,7 @@ impl<'a> FrameCoder<'a> {
+@@ -1038,8 +1244,7 @@ impl<'a> FrameCoder<'a> {
                  for m in [center - d, center + d] {
                      if (2..=34).contains(&m) && !tried[m as usize] {
                          tried[m as usize] = true;
@@ -3878,7 +3794,7 @@ index 349457edc0..9c39ce9274 100644
                              best = (m as u32, c);
                          }
                      }
-@@ -1092,6 +1363,11 @@ fn scan_idx_for_mode(m: u32) -> u8 {
+@@ -1092,6 +1297,11 @@ fn scan_idx_for_mode(m: u32) -> u8 {
      }
  }
  
@@ -3890,7 +3806,7 @@ index 349457edc0..9c39ce9274 100644
  /// Approximate bits of one motion vector difference component.
  fn mvd_bits(v: i32) -> f64 {
      if v == 0 { 1.0 } else { (2 * (32 - (v.unsigned_abs()).leading_zeros()) + 1) as f64 }
-@@ -1184,8 +1460,29 @@ fn last_prefix(v: u32) -> (u32, u32, u32) {
+@@ -1184,8 +1394,29 @@ fn last_prefix(v: u32) -> (u32, u32, u32) {
      }
  }
  
@@ -3921,7 +3837,7 @@ index 349457edc0..9c39ce9274 100644
      let (xs, ys) = group;
      let (xp, yp) = pos;
      let (xc, yc) = (xs * 4 + xp, ys * 4 + yp);
-@@ -1236,9 +1533,10 @@ fn significance_context(group: (usize, usize), pos: (usize, usize), log2: u32, p
+@@ -1236,9 +1467,10 @@ fn significance_context(group: (usize, usize), pos: (usize, usize), log2: u32, p
      }
  }
  
@@ -3934,7 +3850,7 @@ index 349457edc0..9c39ce9274 100644
      let abs_at = |k: usize| at(sig[k] as usize).unsigned_abs();
      let mut ctx_set = if i == 0 || c > 0 { 0 } else { 2 };
      if *prev_g1 == Some(0) {
-@@ -1303,18 +1601,16 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
+@@ -1303,18 +1535,16 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
      let sb_w = 1usize << log2sb;
      let sb_scan = scan_order(log2sb, scan_idx);
      let pos_scan = &SCAN_4[scan_idx];
@@ -3962,7 +3878,7 @@ index 349457edc0..9c39ce9274 100644
      // Callers only code blocks with a nonzero level (coded_block_flag = 1).
      let Some((last_sb, last_pos)) = last else { return };
      let lx = sb_scan[last_sb].0 as u32 * 4 + pos_scan[last_pos].0 as u32;
-@@ -1346,8 +1642,9 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
+@@ -1346,8 +1576,9 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
          let right = if xs + 1 < sb_w { csbf[ys * 8 + xs + 1] } else { 0 };
          let below = if ys + 1 < sb_w { csbf[(ys + 1) * 8 + xs] } else { 0 };
          let mut infer_dc = false;
@@ -3973,7 +3889,7 @@ index 349457edc0..9c39ce9274 100644
              let inc = (right | below).min(1) as usize + if c > 0 { 2 } else { 0 };
              s.decision(CODED_SUB_BLOCK + inc, has as u32);
              csbf[ys * 8 + xs] = has as u8;
-@@ -1368,15 +1665,13 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
+@@ -1368,15 +1599,13 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
              15
          };
          let prev_csbf = right + (below << 1);
@@ -3992,7 +3908,7 @@ index 349457edc0..9c39ce9274 100644
                  if v {
                      sig[nsig] = p as u8;
                      nsig += 1;
-@@ -1392,22 +1687,32 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
+@@ -1392,22 +1621,32 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
          if nsig == 0 {
              continue;
          }
@@ -4032,7 +3948,7 @@ index 349457edc0..9c39ce9274 100644
  }
  
  fn satd4(src: &[u16], ss: usize, pred: &[u16], ps: usize) -> u32 {
-@@ -1435,46 +1740,74 @@ fn satd4(src: &[u16], ss: usize, pred: &[u16], ps: usize) -> u32 {
+@@ -1435,46 +1674,74 @@ fn satd4(src: &[u16], ss: usize, pred: &[u16], ps: usize) -> u32 {
      ((sum + 1) >> 1) as u32
  }
  
@@ -4623,7 +4539,7 @@ index bd98d339c1..004bfd377c 100644
 +    }
 +}
 diff --git a/crates/video/src/hevc/encode/mod.rs b/crates/video/src/hevc/encode/mod.rs
-index bdbc9cdb50..bd6c0ae506 100644
+index bdbc9cdb50..757458bf3c 100644
 --- a/crates/video/src/hevc/encode/mod.rs
 +++ b/crates/video/src/hevc/encode/mod.rs
 @@ -3,7 +3,7 @@
@@ -4667,24 +4583,22 @@ index bdbc9cdb50..bd6c0ae506 100644
  /// HEVC encoder. Pictures come out in input order (no reordering: I and P only).
  pub struct Encoder {
      cfg: EncoderConfig,
-@@ -220,7 +235,10 @@ pub struct Encoder {
+@@ -220,7 +235,8 @@ pub struct Encoder {
      /// `pts` of the previous picture.
      last_pts: Option<i64>,
      reference: Option<[Vec<u16>; 3]>,
 -    recon: Option<[Vec<u16>; 3]>,
-+    /// Block state of the previous picture.
-+    blk: Vec<frame::Blk>,
 +    /// `reference` without its padding, made when asked for.
 +    recon: std::sync::OnceLock<[Vec<u16>; 3]>,
      rc: Option<RateCtl>,
  }
  
-@@ -279,13 +297,22 @@ impl Encoder {
+@@ -279,13 +295,22 @@ impl Encoder {
          };
          let sets = [params::vps(&seq), params::sps(&seq), params::pps()];
          let rc = kbps.map(|k| RateCtl::new(k, &cfg));
 -        Ok(Encoder { cfg, seq, sets, frames: 0, poc: 0, last_pts: None, reference: None, recon: None, rc })
-+        Ok(Encoder { cfg, seq, sets, frames: 0, poc: 0, last_pts: None, reference: None, blk: Vec::new(), recon: Default::default(), rc })
++        Ok(Encoder { cfg, seq, sets, frames: 0, poc: 0, last_pts: None, reference: None, recon: Default::default(), rc })
      }
  
      pub fn config(&self) -> &EncoderConfig {
@@ -4703,7 +4617,7 @@ index bdbc9cdb50..bd6c0ae506 100644
      /// VPS, SPS, PPS NAL units (2-byte NAL header, emulation prevention, no start codes or length
      /// prefixes).
      pub fn parameter_sets(&self) -> [Vec<u8>; 3] {
-@@ -311,7 +338,13 @@ impl Encoder {
+@@ -311,7 +336,13 @@ impl Encoder {
      /// `[Y, Cb, Cr]` with strides `width` and `width / 2`. For tests.
      #[doc(hidden)]
      pub fn last_reconstruction(&self) -> Option<&[Vec<u16>; 3]> {
@@ -4718,21 +4632,18 @@ index bdbc9cdb50..bd6c0ae506 100644
      }
  
      /// Copy the input into coded-size planes, replicating the right / bottom edges.
-@@ -372,7 +405,12 @@ impl Encoder {
-         let kind = if idr { SliceKind::I } else { SliceKind::P };
-         let me = if idr { None } else { self.reference.as_ref().map(|r| me::MeRef::new(&r[0], w, h, bd)) };
+@@ -374,6 +405,10 @@ impl Encoder {
          let refp = if idr { None } else { self.reference.as_ref() };
--        let mut fc = FrameCoder::new(frame::FrameConfig { bit_depth: bd, width: w, height: h, kind, slice_qp: qp }, &src, refp, me.as_ref());
-+        let before = (!idr).then_some(&self.blk[..]);
-+        let mut fc = FrameCoder::new(frame::FrameConfig { bit_depth: bd, width: w, height: h, kind, slice_qp: qp }, &src, refp, me.as_ref(), before);
-+
+         let mut fc = FrameCoder::new(frame::FrameConfig { bit_depth: bd, width: w, height: h, kind, slice_qp: qp }, &src, refp, me.as_ref());
+ 
 +        let substreams: Vec<_> =
 +            wavefront::picture(&mut fc, cabac::init_contexts(qp, if idr { 0 } else { 1 })).iter().map(|bytes| escape_rbsp(bytes)).collect();
 +        fc.deblock();
- 
++
          // slice_segment_header() (7.3.6.1)
          let mut bw = BitWriter::new();
-@@ -389,30 +427,27 @@ impl Encoder {
+         bw.write_bits(1, 1); // first_slice_segment_in_pic_flag
+@@ -389,30 +424,26 @@ impl Encoder {
              bw.write_ue(5 - MAX_MERGE_CAND as u32); // five_minus_max_num_merge_cand
          }
          bw.write_se(qp - 26); // slice_qp_delta (init_qp = 26)
@@ -4771,7 +4682,6 @@ index bdbc9cdb50..bd6c0ae506 100644
 -            (0..h).flat_map(|y| p[y * stride..y * stride + w].iter().copied()).collect()
 -        };
 -        self.recon = Some([crop(&rec[0], w, ow, oh), crop(&rec[1], w / 2, ow / 2, oh / 2), crop(&rec[2], w / 2, ow / 2, oh / 2)]);
-+        self.blk = std::mem::take(&mut fc.blk);
 +        self.recon = Default::default();
          self.reference = Some(rec);
          self.frames += 1;
@@ -5541,6 +5451,768 @@ index 0000000000..156f3d8988
 +        }
 +    }
 +}
+diff --git a/crates/video/src/prores/bits.rs b/crates/video/src/prores/bits.rs
+index d988c63d1a..d9c213bd9a 100644
+--- a/crates/video/src/prores/bits.rs
++++ b/crates/video/src/prores/bits.rs
+@@ -172,7 +172,8 @@ impl Sink for Counter {
+ /// MSB-first bit writer.
+ #[derive(Default)]
+ pub(crate) struct Writer {
+-    pub buf: Vec<u8>,
++    buf: Vec<u8>,
++    /// The last bits, fewer than 32 between calls.
+     acc: u64,
+     n: u32,
+ }
+@@ -183,10 +184,9 @@ impl Writer {
+     }
+     /// Pad with zero bits to a byte boundary and return the bytes.
+     pub fn finish(mut self) -> Vec<u8> {
+-        if self.n > 0 {
+-            let pad = 8 - self.n;
+-            self.put(0, pad);
+-        }
++        let bytes = self.n.div_ceil(8);
++        let last = ((self.acc << (bytes * 8 - self.n)) as u32).to_be_bytes();
++        self.buf.extend_from_slice(&last[4 - bytes as usize..]);
+         self.buf
+     }
+ }
+@@ -201,11 +201,11 @@ impl Sink for Writer {
+         let v = (val as u64) & ((1u64 << bits) - 1);
+         self.acc = (self.acc << bits) | v;
+         self.n += bits;
+-        while self.n >= 8 {
+-            self.n -= 8;
+-            self.buf.push((self.acc >> self.n) as u8);
++        if self.n >= 32 {
++            self.n -= 32;
++            self.buf.extend_from_slice(&((self.acc >> self.n) as u32).to_be_bytes());
++            self.acc &= (1u64 << self.n) - 1;
+         }
+-        self.acc &= (1u64 << self.n) - 1;
+     }
+ 
+     fn put_cw(&mut self, cb: Codebook, val: u32) {
+@@ -213,17 +213,18 @@ impl Sink for Writer {
+         let rice = cb.rice as u32;
+         let rice_span = (rq + 1) << rice;
+         if val < rice_span {
+-            let q = val >> rice;
+-            // q zeros, a one, then `rice` low bits
+-            self.put(0, q);
+-            self.put(1, 1);
+-            self.put(val & ((1 << rice) - 1), rice);
++            // `val >> rice` zeros, a one, then `rice` low bits
++            self.put((1 << rice) | (val & ((1 << rice) - 1)), (val >> rice) + 1 + rice);
+         } else {
+             let exp = cb.exp as u32;
+             let v = (val - rice_span) as u64 + (1u64 << exp);
+             let nbits = 64 - v.leading_zeros();
+             let n = nbits - exp - 1;
+             let zeros = rq + 1 + n;
++            if zeros + nbits <= 32 {
++                self.put(v as u32, zeros + nbits);
++                return;
++            }
+             self.put(0, zeros.min(32));
+             if zeros > 32 {
+                 self.put(0, zeros - 32);
+diff --git a/crates/video/src/prores/dct.rs b/crates/video/src/prores/dct.rs
+index 4c4774e790..1c5ee2f9b0 100644
+--- a/crates/video/src/prores/dct.rs
++++ b/crates/video/src/prores/dct.rs
+@@ -70,17 +70,27 @@ pub(crate) fn idct8x8(block: &mut [f32; 64]) {
+     }
+ }
+ 
++/// [`BASIS`] by sample: a row's eight sums grow side by side.
++const BY_SAMPLE: [[f32; 8]; 8] = {
++    let mut t = [[0f32; 8]; 8];
++    let mut i = 0;
++    while i < 64 {
++        t[i % 8][i / 8] = BASIS[i / 8][i % 8];
++        i += 1;
++    }
++    t
++};
++
+ /// In-place forward DCT (samples in, coefficients out; same layout as [`idct8x8`]).
+ pub(crate) fn fdct8x8(block: &mut [f32; 64]) {
+     let mut t = [[0f32; 8]; 8];
+     // Horizontal: t[y][u] = Σ_x f[y][x] · B[u][x]
+     for y in 0..8 {
+-        for u in 0..8 {
+-            let mut s = 0f32;
+-            for x in 0..8 {
+-                s += block[y * 8 + x] * BASIS[u][x];
++        for x in 0..8 {
++            let f = block[y * 8 + x];
++            for u in 0..8 {
++                t[y][u] += f * BY_SAMPLE[x][u];
+             }
+-            t[y][u] = s;
+         }
+     }
+     // Vertical: F[v][u] = Σ_y t[y][u] · B[v][y]
+diff --git a/crates/video/src/prores/encode.rs b/crates/video/src/prores/encode.rs
+index f21d37ed50..614f349ebc 100644
+--- a/crates/video/src/prores/encode.rs
++++ b/crates/video/src/prores/encode.rs
+@@ -6,6 +6,7 @@ use crate::prores::header::{FRAME_ID, FrameHeader, PictureHeader, row_slice_widt
+ use crate::prores::tables::{DC_CB, DC_CTX_INIT, FIRST_DC_CB, LEVEL_CB, LEVEL_CTX_INIT, RUN_CB, RUN_CTX_INIT, SCAN_PROGRESSIVE, qscale};
+ use crate::prores::{AlphaType, ChromaFormat, ColorInfo, Error, Frame, Interlace, Profile, Result};
+ use craft_media::{CodecId, CodecParams};
++use std::sync::atomic::{AtomicU64, Ordering};
+ 
+ /// Encoder configuration.
+ #[derive(Debug, Clone, PartialEq, Eq)]
+@@ -147,9 +148,7 @@ impl Encoder {
+         };
+         let threads = cfg.threads;
+         let prepared: Vec<SliceData> = par_map(threads, &jobs, |&(x, row, sw)| prepare_slice(&src, x, row, sw));
+-        let qs = choose_quantisers(&prepared, &src, mb_width * mb_height, threads);
+-        let items: Vec<(&SliceData, u8)> = prepared.iter().zip(qs).collect();
+-        let slices: Vec<Vec<u8>> = par_map(threads, &items, |&(sd, q)| write_slice(sd, q));
++        let slices = code_slices(prepared, &src, mb_width * mb_height, threads);
+ 
+         let hdr = FrameHeader {
+             header_size: 0,
+@@ -200,16 +199,23 @@ struct Source<'a> {
+     bits_per_mb: u32,
+ }
+ 
+-/// Load an 8×8 block (edge-replicated) into the 12-bit signed domain and transform it.
+-fn load_block(plane: &[u16], stride: usize, height: usize, x0: usize, y0: usize, scale: f32) -> [f32; 64] {
+-    let mut b = [0f32; 64];
+-    for yy in 0..8 {
++/// The samples of an 8×8 block, repeating the plane's last column and row past them.
++fn samples(plane: &[u16], stride: usize, height: usize, x0: usize, y0: usize) -> [[u16; 8]; 8] {
++    std::array::from_fn(|yy| {
+         let y = (y0 + yy).min(height - 1);
+         let row = &plane[y * stride..(y + 1) * stride];
+-        for xx in 0..8 {
+-            let x = (x0 + xx).min(stride - 1);
+-            b[yy * 8 + xx] = row[x] as f32 * scale - 2048.0;
++        match row.get(x0..).and_then(|r| r.first_chunk::<8>()) {
++            Some(inside) => *inside,
++            None => std::array::from_fn(|xx| row[(x0 + xx).min(stride - 1)]),
+         }
++    })
++}
++
++/// Samples in the 12-bit signed domain, transformed.
++fn transform(px: &[[u16; 8]; 8], scale: f32) -> [f32; 64] {
++    let mut b = [0f32; 64];
++    for (b, &s) in b.iter_mut().zip(px.as_flattened()) {
++        *b = s as f32 * scale - 2048.0;
+     }
+     fdct8x8(&mut b);
+     b
+@@ -218,90 +224,210 @@ fn load_block(plane: &[u16], stride: usize, height: usize, x0: usize, y0: usize,
+ /// Rounding offsets for quantisation: nearest for DC, a slight dead zone for AC.
+ const AC_ROUND: f32 = 0.45;
+ 
+-fn quantise(coeffs: &[[f32; 64]], qmat_inv: &[f32; 64], out: &mut Vec<[i32; 64]>) {
+-    out.clear();
+-    for c in coeffs {
+-        let mut l = [0i32; 64];
+-        let dc = c[0] * qmat_inv[0];
+-        l[0] = dc.round() as i32;
+-        for i in 1..64 {
+-            let v = c[i] * qmat_inv[i];
+-            let a = (v.abs() + AC_ROUND) as i32;
+-            l[i] = if v < 0.0 { -a } else { a };
+-        }
+-        out.push(l);
+-    }
++/// What a coefficient is multiplied by to quantise it.
++fn step_inverse(q: u8) -> f32 {
++    1.0 / (4.0 * qscale(q) as f32)
+ }
+ 
+-fn encode_component<S: Sink>(s: &mut S, levels: &[[i32; 64]], scan: &[u8; 64]) {
+-    let n = levels.len();
+-    // DC
+-    let first = levels[0][0];
+-    let zz = if first >= 0 { (first as u32) << 1 } else { ((-(first as i64)) as u32) * 2 - 1 };
+-    s.put_cw(FIRST_DC_CB, zz);
+-    let mut prev = first;
+-    let mut ctx = DC_CTX_INIT;
+-    let mut sign = false;
+-    for blk in &levels[1..] {
+-        let dc = blk[0];
+-        let delta = dc - prev;
+-        prev = dc;
+-        let code = if delta == 0 {
+-            sign = false;
+-            0
+-        } else {
+-            let neg = delta < 0;
+-            let mag = delta.unsigned_abs();
+-            let c = if neg != sign { 2 * mag - 1 } else { 2 * mag };
+-            sign = neg;
+-            c
+-        };
+-        s.put_cw(DC_CB[ctx.min(6) as usize], code);
+-        ctx = code;
+-    }
+-    // AC, interleaved across blocks
+-    let mut run = 0u32;
+-    let mut run_ctx = RUN_CTX_INIT;
+-    let mut lev_ctx = LEVEL_CTX_INIT;
+-    for &nat in &scan[1..] {
+-        let nat = nat as usize;
+-        for blk in levels.iter().take(n) {
+-            let l = blk[nat];
+-            if l == 0 {
+-                run += 1;
++/// The size of an AC coefficient's level. It never grows with the quantiser.
++#[inline(always)]
++fn ac_level(value: f32, inv: f32) -> u32 {
++    ((value * inv).abs() + AC_ROUND) as i32 as u32
++}
++
++/// An AC coefficient and its place in the order of coding (scan position by scan position, each
++/// through all blocks).
++#[derive(Clone, Copy, Default)]
++struct Coef {
++    at: u32,
++    value: f32,
++}
++
++/// Most blocks of a component of a slice, and most AC coefficients.
++const MAX_BLOCKS: usize = 32;
++const MAX_AC: usize = 63 * MAX_BLOCKS;
++
++/// A component's transformed blocks: all DC coefficients, and the AC coefficients that some
++/// quantisers keep. The others are zero at each of those, so nothing is coded for them.
++#[derive(Default)]
++struct Component {
++    dc: Vec<f32>,
++    ac: Vec<Coef>,
++    /// Those of `ac` that the last quantiser counted keeps ([`SliceData::probe`]).
++    kept: Vec<Coef>,
++}
++
++impl Component {
++    /// The blocks whose top left corners are `at`.
++    fn load(plane: &[u16], stride: usize, height: usize, scale: f32, at: impl Iterator<Item = (usize, usize)>) -> Component {
++        let keeps = |v: f32| (v * step_inverse(Q_MIN)).abs() + AC_ROUND >= 1.0;
++        let mut dc = Vec::with_capacity(MAX_BLOCKS);
++        let mut blocks = [[0f32; 64]; MAX_BLOCKS];
++        // Blocks with AC coefficients to code: which, how many.
++        let (mut busy, mut n) = ([0usize; MAX_BLOCKS], 0);
++        // The DC coefficient of the last block of one colour that has no such AC coefficient.
++        let mut flat: Option<(u16, f32)> = None;
++        for (x, y) in at.take(MAX_BLOCKS) {
++            let px = samples(plane, stride, height, x, y);
++            let first = px[0][0];
++            let one_colour = px.as_flattened().iter().fold(0, |d, s| d | (s ^ first)) == 0;
++            if let Some((colour, value)) = flat
++                && one_colour
++                && colour == first
++            {
++                dc.push(value);
++                continue;
++            }
++            let block = transform(&px, scale);
++            if block[1..].iter().fold(false, |any, &v| any | keeps(v)) {
++                blocks[dc.len()] = block;
++                busy[n] = dc.len();
++                n += 1;
++            } else if one_colour {
++                flat = Some((first, block[0]));
++            }
++            dc.push(block[0]);
++        }
++        // (each is written, and stays if it is kept)
++        let (mut list, mut len) = ([Coef::default(); MAX_AC + 1], 0);
++        for (pos, &nat) in SCAN_PROGRESSIVE[1..].iter().enumerate() {
++            for &b in &busy[..n] {
++                let value = blocks[b][nat as usize];
++                list[len] = Coef { at: (pos * dc.len() + b) as u32, value };
++                len += keeps(value) as usize;
++            }
++        }
++        Component { dc, ac: list[..len].to_vec(), kept: Vec::new() }
++    }
++
++    /// Codes the component at quantiser `q`, and shows `kept` the AC coefficients `q` keeps.
++    #[inline(always)]
++    fn code<S: Sink>(&self, s: &mut S, q: u8, mut kept: impl FnMut(Coef)) {
++        let inv = step_inverse(q);
++        let mut levels = self.dc.iter().map(|&v| (v * inv).round() as i32);
++        let Some(first) = levels.next() else { return };
++        let zz = if first >= 0 { (first as u32) << 1 } else { ((-(first as i64)) as u32) * 2 - 1 };
++        s.put_cw(FIRST_DC_CB, zz);
++        let mut prev = first;
++        let mut ctx = DC_CTX_INIT;
++        let mut sign = false;
++        for dc in levels {
++            let delta = dc - prev;
++            prev = dc;
++            let code = if delta == 0 {
++                sign = false;
++                0
+             } else {
+-                s.put_cw(RUN_CB[run_ctx.min(15) as usize], run);
+-                run_ctx = run;
+-                let a = l.unsigned_abs();
+-                s.put_cw(LEVEL_CB[lev_ctx.min(9) as usize], a - 1);
+-                lev_ctx = a;
+-                s.put((l < 0) as u32, 1);
+-                run = 0;
++                let neg = delta < 0;
++                let mag = delta.unsigned_abs();
++                let c = if neg != sign { 2 * mag - 1 } else { 2 * mag };
++                sign = neg;
++                c
++            };
++            s.put_cw(DC_CB[ctx.min(6) as usize], code);
++            ctx = code;
++        }
++        // AC, interleaved across blocks
++        let mut next = 0;
++        let mut run_ctx = RUN_CTX_INIT;
++        let mut lev_ctx = LEVEL_CTX_INIT;
++        for &c in &self.ac {
++            let a = ac_level(c.value, inv);
++            if a == 0 {
++                continue;
+             }
++            let run = c.at - next;
++            next = c.at + 1;
++            s.put_cw(RUN_CB[run_ctx.min(15) as usize], run);
++            run_ctx = run;
++            s.put_cw(LEVEL_CB[lev_ctx.min(9) as usize], a - 1);
++            lev_ctx = a;
++            s.put((c.value < 0.0) as u32, 1);
++            kept(c);
+         }
+     }
+ }
+ 
+-fn component_bits(levels: &[[i32; 64]]) -> u64 {
+-    let mut c = Counter::default();
+-    encode_component(&mut c, levels, &SCAN_PROGRESSIVE);
+-    c.0.div_ceil(8) * 8
+-}
+-
+ /// A slice's transformed blocks (Y, Cb, Cr) and its coded alpha.
+ struct SliceData {
+-    comps: [Vec<[f32; 64]>; 3],
++    comps: [Component; 3],
+     alpha: Option<Vec<u8>>,
++    /// The quantiser that `Component::kept` belongs to (0: none).
++    kept_at: u8,
+ }
+ 
++/// The coded components of a slice.
++type Coded = [Vec<u8>; 3];
++
+ impl SliceData {
+     fn header_size(&self) -> usize {
+         if self.alpha.is_some() { 8 } else { 6 }
+     }
++
+     /// Largest DCT payload (bits) that keeps every 16-bit size field valid.
+     fn limit_bits(&self) -> u64 {
+         (65535 - self.header_size() - self.alpha.as_ref().map_or(0, Vec::len)) as u64 * 8
+     }
++
++    /// Coded DCT payload bits at quantiser `q` (components padded to bytes).
++    fn bits(&self, q: u8) -> u64 {
++        let count = |c: &Component| {
++            let mut n = Counter::default();
++            c.code(&mut n, q, |_| ());
++            n.0.div_ceil(8) * 8
++        };
++        self.comps.iter().map(count).sum()
++    }
++
++    /// [`SliceData::bits`] in a search through growing quantisers: each looks only at what the
++    /// one before it kept. Quantisers from the last but one asked for can still be used after.
++    fn probe(&mut self, q: u8) -> u64 {
++        if q <= self.kept_at {
++            return self.bits(q);
++        }
++        let first = self.kept_at == 0;
++        self.kept_at = q;
++        let mut bits = 0;
++        for c in &mut self.comps {
++            if !first {
++                std::mem::swap(&mut c.ac, &mut c.kept);
++            }
++            let mut kept = std::mem::take(&mut c.kept);
++            kept.clear();
++            let mut n = Counter::default();
++            c.code(&mut n, q, |k| kept.push(k));
++            c.kept = kept;
++            bits += n.0.div_ceil(8) * 8;
++        }
++        bits
++    }
++
++    fn code(&self, q: u8) -> Coded {
++        std::array::from_fn(|i| {
++            let mut w = Writer::new();
++            self.comps[i].code(&mut w, q, |_| ());
++            w.finish()
++        })
++    }
++
++    /// The slice's bytes from its components coded at `q`.
++    fn assemble(&self, q: u8, comps: &Coded) -> Vec<u8> {
++        let hsize = self.header_size();
++        let alpha = self.alpha.as_deref().unwrap_or(&[]);
++        let mut out = Vec::with_capacity(hsize + comps.iter().map(Vec::len).sum::<usize>() + alpha.len());
++        out.push((hsize as u8) << 3);
++        out.push(q);
++        out.extend_from_slice(&(comps[0].len() as u16).to_be_bytes());
++        out.extend_from_slice(&(comps[1].len() as u16).to_be_bytes());
++        if self.alpha.is_some() {
++            out.extend_from_slice(&(comps[2].len() as u16).to_be_bytes());
++        }
++        for c in comps {
++            out.extend_from_slice(c);
++        }
++        out.extend_from_slice(alpha);
++        out
++    }
+ }
+ 
+ fn par_map<T: Sync, R: Send>(threads: bool, items: &[T], f: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
+@@ -314,75 +440,92 @@ fn par_map<T: Sync, R: Send>(threads: bool, items: &[T], f: impl Fn(&T) -> R + S
+     items.iter().map(f).collect()
+ }
+ 
++fn par_map_mut<T: Send, R: Send>(threads: bool, items: &mut [T], f: impl Fn(&mut T) -> R + Sync + Send) -> Vec<R> {
++    #[cfg(feature = "threads")]
++    if threads {
++        use rayon::prelude::*;
++        // (a slice may take less than a microsecond)
++        return items.par_iter_mut().with_min_len(8).map(f).collect();
++    }
++    let _ = threads;
++    items.iter_mut().map(f).collect()
++}
++
+ fn prepare_slice(src: &Source, mb_x: usize, mb_y: usize, mbs: usize) -> SliceData {
+     let f = src.frame;
+     let x0 = mb_x * 16;
+     let y0 = mb_y * 16;
+-    let mut luma = Vec::with_capacity(4 * mbs);
+-    for mb in 0..mbs {
+-        for i in 0..4 {
+-            luma.push(load_block(&f.y, src.w, src.h, x0 + mb * 16 + (i & 1) * 8, y0 + (i >> 1) * 8, src.scale));
+-        }
+-    }
+-    let mut chroma = [Vec::with_capacity(4 * mbs), Vec::with_capacity(4 * mbs)];
+-    for (k, plane) in [&f.cb, &f.cr].into_iter().enumerate() {
+-        for mb in 0..mbs {
+-            if src.chroma444 {
+-                // 4:4:4 chroma block order within a macroblock: TL, BL, TR, BR.
+-                for i in 0..4 {
+-                    chroma[k].push(load_block(plane, src.cw, src.h, x0 + mb * 16 + (i >> 1) * 8, y0 + (i & 1) * 8, src.scale));
+-                }
+-            } else {
+-                for i in 0..2 {
+-                    chroma[k].push(load_block(plane, src.cw, src.h, mb_x * 8 + mb * 8, y0 + i * 8, src.scale));
+-                }
+-            }
++    let luma = (0..mbs * 4).map(|i| (x0 + (i >> 2) * 16 + (i & 1) * 8, y0 + (i >> 1 & 1) * 8));
++    let luma = Component::load(&f.y, src.w, src.h, src.scale, luma);
++    let chroma = |plane: &[u16]| {
++        if src.chroma444 {
++            // 4:4:4 chroma block order within a macroblock: TL, BL, TR, BR.
++            let at = (0..mbs * 4).map(|i| (x0 + (i >> 2) * 16 + (i >> 1 & 1) * 8, y0 + (i & 1) * 8));
++            Component::load(plane, src.cw, src.h, src.scale, at)
++        } else {
++            Component::load(plane, src.cw, src.h, src.scale, (0..mbs * 2).map(|i| (mb_x * 8 + (i >> 1) * 8, y0 + (i & 1) * 8)))
+         }
+-    }
+-    let [cb, cr] = chroma;
++    };
++    let comps = [luma, chroma(&f.cb), chroma(&f.cr)];
+     let alpha = src.alpha.then(|| encode_alpha_slice(src, x0, y0, mbs));
+-    SliceData { comps: [luma, cb, cr], alpha }
++    SliceData { comps, alpha, kept_at: 0 }
+ }
+ 
+-fn quantise_all(sd: &SliceData, q: u8, lv: &mut [Vec<[i32; 64]>; 3]) {
+-    let inv = [1.0 / (4.0 * qscale(q) as f32); 64];
+-    for (c, l) in sd.comps.iter().zip(lv.iter_mut()) {
+-        quantise(c, &inv, l);
+-    }
++/// Bits spent on a frame by slices worked on side by side.
++struct Spent {
++    bits: AtomicU64,
++    budget: u64,
+ }
+ 
+-/// Coded DCT payload bits of a slice at quantiser `q` (components padded to bytes).
+-fn slice_bits(sd: &SliceData, q: u8) -> u64 {
+-    let mut lv = [Vec::new(), Vec::new(), Vec::new()];
+-    quantise_all(sd, q, &mut lv);
+-    lv.iter().map(|l| component_bits(l)).sum()
++impl Spent {
++    fn new(budget: u64) -> Spent {
++        Spent { bits: AtomicU64::new(0), budget }
++    }
++
++    /// Whether the frame is known not to fit: the rest of its slices need no look.
++    fn over(&self) -> bool {
++        self.bits.load(Ordering::Relaxed) > self.budget
++    }
++
++    fn add(&self, bits: u64) {
++        self.bits.fetch_add(bits, Ordering::Relaxed);
++    }
++
++    fn total(self) -> u64 {
++        self.bits.into_inner()
++    }
+ }
+ 
+-/// Per-slice coded bits at the quantisers tried so far, so no quantiser is measured twice.
++/// Per-slice coded bits at the last two quantisers tried. `None` for slices that were not
++/// measured, because those before them were over the budget already.
+ struct Probes<'a> {
+-    slices: &'a [SliceData],
++    slices: &'a mut [SliceData],
+     threads: bool,
+-    tried: Vec<(u8, Vec<u64>, u64)>,
++    budget: u64,
++    last: (u8, Vec<Option<u64>>),
++    before: (u8, Vec<Option<u64>>),
+ }
+ 
+ impl Probes<'_> {
+-    /// The frame's coded bits at `q` (the sum over slices).
++    /// The frame's coded bits at `q` (the sum over slices), or some number over the budget.
+     fn total(&mut self, q: u8) -> u64 {
+-        if let Some((_, _, t)) = self.tried.iter().find(|(tq, _, _)| *tq == q) {
+-            return *t;
+-        }
+-        let v = par_map(self.threads, self.slices, |sd| slice_bits(sd, q));
+-        let t = v.iter().sum();
+-        self.tried.push((q, v, t));
+-        t
+-    }
+-
+-    /// The per-slice bits at `q`, measuring them if `q` was not tried yet.
++        let spent = Spent::new(self.budget);
++        let bits = par_map_mut(self.threads, self.slices, |sd| {
++            (!spent.over()).then(|| {
++                let bits = sd.probe(q);
++                spent.add(bits);
++                bits
++            })
++        });
++        self.before = std::mem::replace(&mut self.last, (q, bits));
++        spent.total()
++    }
++
++    /// The per-slice bits at `q`, measuring those not measured yet.
+     fn take(&mut self, q: u8) -> Vec<u64> {
+-        match self.tried.iter().position(|(tq, _, _)| *tq == q) {
+-            Some(i) => self.tried.swap_remove(i).1,
+-            None => par_map(self.threads, self.slices, |sd| slice_bits(sd, q)),
+-        }
++        let known = [&mut self.last, &mut self.before].into_iter().find(|(tried, _)| *tried == q).map(|(_, bits)| std::mem::take(bits));
++        let slices: Vec<(&SliceData, Option<u64>)> = self.slices.iter().zip(known.into_iter().flatten().chain(std::iter::repeat(None))).collect();
++        par_map(self.threads, &slices, |(sd, bits)| bits.unwrap_or_else(|| sd.bits(q)))
+     }
+ }
+ 
+@@ -397,21 +540,45 @@ fn smallest_fitting(total: &mut impl FnMut(u8) -> u64, budget: u64) -> u8 {
+     Q_MAX
+ }
+ 
++/// The slices coded at the finest quantiser, if the frame then fits `budget` and each slice its
++/// size fields.
++fn code_finest(slices: &[SliceData], budget: u64, threads: bool) -> Option<Vec<Vec<u8>>> {
++    // (at least a bit each for a coefficient's run, level and sign)
++    let least: u64 = slices.iter().flat_map(|sd| &sd.comps).map(|c| 3 * c.ac.len() as u64).sum();
++    if least > budget {
++        return None;
++    }
++    let spent = Spent::new(budget);
++    let coded = par_map(threads, slices, |sd| {
++        if spent.over() {
++            return None;
++        }
++        let comps = sd.code(Q_MIN);
++        let bits = 8 * comps.iter().map(Vec::len).sum::<usize>() as u64;
++        spent.add(bits);
++        (bits <= sd.limit_bits()).then(|| sd.assemble(Q_MIN, &comps))
++    });
++    if spent.over() { None } else { coded.into_iter().collect() }
++}
++
+ /// Frame-level rate control: the smallest uniform quantiser whose frame fits the budget, then
+ /// one step finer on as many slices as the remaining budget allows. Uniform quantisation
+-/// approximately minimises frame MSE for a given size. Returns the slices' quantisers.
+-fn choose_quantisers(slices: &[SliceData], src: &Source, total_mbs: usize, threads: bool) -> Vec<u8> {
++/// approximately minimises frame MSE for a given size. Returns the coded slices.
++fn code_slices(mut slices: Vec<SliceData>, src: &Source, total_mbs: usize, threads: bool) -> Vec<Vec<u8>> {
+     let n = slices.len();
+     let hsize = slices.first().map_or(6, SliceData::header_size);
+     let fixed = 8 * (8 + 20 + 8 + n * (2 + hsize)) as u64;
+     let budget = (src.bits_per_mb as u64 * total_mbs as u64).saturating_sub(fixed);
+-    let mut probes = Probes { slices, threads, tried: Vec::new() };
++    if let Some(coded) = code_finest(&slices, budget, threads) {
++        return coded;
++    }
++    let mut probes = Probes { slices: &mut slices, threads, budget, last: (0, Vec::new()), before: (0, Vec::new()) };
+     let qg = smallest_fitting(&mut |q| probes.total(q), budget);
+-    let mut qs = vec![qg; n];
+     let mut cur = probes.take(qg);
+     let total = cur.iter().sum::<u64>();
++    let mut qs = vec![qg; n];
+     if qg > Q_MIN && total < budget {
+-        // usually measured already: the search's last quantiser that did not fit
++        // measured in part already: the search's last quantiser that did not fit
+         let finer = probes.take(qg - 1);
+         let mut left = budget - total;
+         for (((sd, f), c), q) in slices.iter().zip(&finer).zip(cur.iter_mut()).zip(qs.iter_mut()) {
+@@ -427,38 +594,11 @@ fn choose_quantisers(slices: &[SliceData], src: &Source, total_mbs: usize, threa
+     for ((sd, q), c) in slices.iter().zip(qs.iter_mut()).zip(cur.iter_mut()) {
+         while *c > sd.limit_bits() && *q < Q_MAX {
+             *q += 1;
+-            *c = slice_bits(sd, *q);
++            *c = sd.bits(*q);
+         }
+     }
+-    qs
+-}
+-
+-fn write_slice(sd: &SliceData, q: u8) -> Vec<u8> {
+-    let mut lv = [Vec::new(), Vec::new(), Vec::new()];
+-    quantise_all(sd, q, &mut lv);
+-    let comps: Vec<Vec<u8>> = lv
+-        .iter()
+-        .map(|l| {
+-            let mut w = Writer::new();
+-            encode_component(&mut w, l, &SCAN_PROGRESSIVE);
+-            w.finish()
+-        })
+-        .collect();
+-    let hsize = sd.header_size();
+-    let alpha = sd.alpha.as_deref().unwrap_or(&[]);
+-    let mut out = Vec::with_capacity(hsize + comps.iter().map(Vec::len).sum::<usize>() + alpha.len());
+-    out.push((hsize as u8) << 3);
+-    out.push(q);
+-    out.extend_from_slice(&(comps[0].len() as u16).to_be_bytes());
+-    out.extend_from_slice(&(comps[1].len() as u16).to_be_bytes());
+-    if sd.alpha.is_some() {
+-        out.extend_from_slice(&(comps[2].len() as u16).to_be_bytes());
+-    }
+-    for c in &comps {
+-        out.extend_from_slice(c);
+-    }
+-    out.extend_from_slice(alpha);
+-    out
++    let items: Vec<(&SliceData, u8)> = slices.iter().zip(qs).collect();
++    par_map(threads, &items, |&(sd, q)| sd.assemble(q, &sd.code(q)))
+ }
+ 
+ /// Encode the slice's alpha samples (16-bit coding) in raster order over its 16 lines.
+@@ -547,6 +687,92 @@ mod rate_tests {
+         assert_eq!(got, 2);
+     }
+ 
++    /// Levels of every coefficient of every block at `q`, and the bits they take: the coding as
++    /// RDD 36 writes it down, without leaving out a coefficient.
++    fn coded_plainly(blocks: &[[f32; 64]], q: u8) -> Vec<u8> {
++        let inv = step_inverse(q);
++        let mut s = Writer::new();
++        let dc = Component { dc: blocks.iter().map(|b| b[0]).collect(), ..Default::default() };
++        dc.code(&mut s, q, |_| ());
++        let (mut run, mut run_ctx, mut lev_ctx) = (0, RUN_CTX_INIT, LEVEL_CTX_INIT);
++        for &nat in &SCAN_PROGRESSIVE[1..] {
++            for b in blocks {
++                let v = b[nat as usize] * inv;
++                let a = (v.abs() + AC_ROUND) as u32;
++                if a == 0 {
++                    run += 1;
++                    continue;
++                }
++                s.put_cw(RUN_CB[run_ctx.min(15) as usize], run);
++                s.put_cw(LEVEL_CB[lev_ctx.min(9) as usize], a - 1);
++                s.put((v < 0.0) as u32, 1);
++                (run_ctx, lev_ctx, run) = (run, a, 0);
++            }
++        }
++        s.finish()
++    }
++
++    /// Whatever part of the slices the search looks at, the frame is the one an encoder makes
++    /// that measures all of every slice at each quantiser.
++    #[test]
++    fn the_search_leaves_out_nothing_that_matters() {
++        let (w, h, mbs) = (256usize, 48usize, 8);
++        let mut seed = 11u32;
++        let mut noise = || {
++            seed ^= seed << 13;
++            seed ^= seed >> 17;
++            seed ^= seed << 5;
++            seed
++        };
++        let mut searched = Vec::new();
++        for detail in [1, 60, 900] {
++            let mut f = Frame::new(w as u32, h as u32, ChromaFormat::Yuv422, 10, false).unwrap();
++            for (i, s) in f.y.iter_mut().enumerate() {
++                // one colour on the left, noise on the right, an edge between
++                *s = if i % w < 100 { 500 } else { (60 + noise() % detail) as u16 };
++            }
++            for (i, (b, r)) in f.cb.iter_mut().zip(&mut f.cr).enumerate() {
++                *b = if i % (w / 2) < 70 { 512 } else { (400 + noise() % detail.min(300)) as u16 };
++                *r = 300 + (i / 64) as u16;
++            }
++            let jobs: Vec<(usize, usize)> = (0..h / 16).flat_map(|y| (0..w / 16 / mbs).map(move |x| (x * mbs, y))).collect();
++            for bits_per_mb in [20, 60, 150, 400, 2000] {
++                let src = Source { frame: &f, w, h, cw: w / 2, chroma444: false, scale: 4.0, alpha: false, bits_per_mb };
++                let slices: Vec<SliceData> = jobs.iter().map(|&(x, y)| prepare_slice(&src, x, y, mbs)).collect();
++                let n = slices.len();
++                let all: Vec<[Vec<[f32; 64]>; 3]> = jobs
++                    .iter()
++                    .map(|&(x, y)| {
++                        let block = |p: &[u16], stride, x, y| transform(&samples(p, stride, h, x, y), 4.0);
++                        let chroma = |p| (0..mbs * 2).map(|i| block(p, w / 2, x * 8 + i / 2 * 8, y * 16 + i % 2 * 8)).collect();
++                        let luma = (0..mbs * 4).map(|i| block(&f.y, w, x * 16 + i / 4 * 16 + i % 2 * 8, y * 16 + i / 2 % 2 * 8)).collect();
++                        [luma, chroma(&f.cb), chroma(&f.cr)]
++                    })
++                    .collect();
++                let coded = |i: usize, q| -> Coded { std::array::from_fn(|c| coded_plainly(&all[i][c], q)) };
++                let size = |i: usize, q| coded(i, q).iter().map(Vec::len).sum::<usize>() as u64 * 8;
++                let budget = (u64::from(bits_per_mb) * (w * h / 256) as u64).saturating_sub(8 * (36 + n * 8) as u64);
++                let total = |q| (0..n).map(|i| size(i, q)).sum::<u64>();
++                let q = (Q_MIN..=Q_MAX).find(|&q| total(q) <= budget).unwrap_or(Q_MAX);
++                let mut left = budget.saturating_sub(total(q));
++                let finer = q > Q_MIN && left > 0;
++                let expected: Vec<Vec<u8>> = (0..n)
++                    .map(|i| {
++                        let more = if finer { size(i, q - 1).saturating_sub(size(i, q)) } else { u64::MAX };
++                        let q = if more <= left { q - 1 } else { q };
++                        left -= if more <= left { more } else { 0 };
++                        slices[i].assemble(q, &coded(i, q))
++                    })
++                    .collect();
++                searched.push(q);
++                assert!(code_slices(slices, &src, w * h / 256, true) == expected, "detail {detail}, {bits_per_mb} bits, quantiser {q}");
++            }
++        }
++        searched.sort_unstable();
++        searched.dedup();
++        assert!(searched[0] == Q_MIN && searched.len() > 4, "the cases must need searches of many lengths: {searched:?}");
++    }
++
+     /// Two frames, the second encoded after very different content: the encoder's memory of the
+     /// previous quantiser changes the work, not the stream.
+     #[test]
 diff --git a/crates/video/src/vp9/encode/lf.rs b/crates/video/src/vp9/encode/lf.rs
 index 6b2b4206c5..75b307329a 100644
 --- a/crates/video/src/vp9/encode/lf.rs
@@ -7108,10 +7780,10 @@ index 20996d60b5..8b23016763 100644
      fn forward_transforms_invert_the_decoder() {
          for ty in 0..4u8 {
 diff --git a/crates/video/tests/it/hevc/main.rs b/crates/video/tests/it/hevc/main.rs
-index 499b989865..6834c6370f 100644
+index 499b989865..e9dd2cf1ca 100644
 --- a/crates/video/tests/it/hevc/main.rs
 +++ b/crates/video/tests/it/hevc/main.rs
-@@ -2,7 +2,115 @@
+@@ -2,7 +2,75 @@
  
  use std::process::Command;
  
@@ -7185,50 +7857,10 @@ index 499b989865..6834c6370f 100644
 +    let on = |threads: usize| rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| encode(w, h, &frames));
 +    assert!(on(1) == on(4));
 +}
-+
-+/// Luma with detail that is nowhere the same, at the place `shows` gives for a sample; flat grey
-+/// where it gives none.
-+fn patches(w: usize, h: usize, shows: impl Fn(usize, usize) -> Option<(usize, usize)>) -> Vec<u16> {
-+    let detail = |x: usize, y: usize| ((y / 3 * 641 + x / 3) as u32).wrapping_mul(0x9e37_79b9).rotate_left(13).wrapping_mul(0x85eb_ca6b) >> 25;
-+    let luma = (0..w * h).map(|i| shows(i % w, i / w).map_or(90, |(x, y)| 40 + (detail(x, y) & 127) as u16));
-+    luma.chain(vec![128; w * h / 2]).collect()
-+}
-+
-+/// The bytes of the last of `frames` as coded after the others, and as coded alone.
-+fn last_after_and_alone(w: usize, h: usize, frames: &[Vec<u16>]) -> (usize, usize) {
-+    let bytes = |frames: &[Vec<u16>]| encode(w, h, frames).0.len();
-+    let (before, last) = frames.split_at(frames.len() - 1);
-+    (bytes(frames) - bytes(before), bytes(last))
-+}
-+
-+/// Something detailed that appears where all was flat is not coded worse for its flat surroundings.
-+#[test]
-+fn what_appears_costs_no_more_than_alone() {
-+    let (w, h) = (320, 256);
-+    let flat = patches(w, h, |_, _| None);
-+    let shown = patches(w, h, |x, y| ((140..180).contains(&x) && (140..180).contains(&y)).then_some((x, y)));
-+    let (after, alone) = last_after_and_alone(w, h, &[flat.clone(), flat, shown]);
-+    assert!(after <= alone + alone / 20, "{after} bytes, {alone} alone");
-+}
-+
-+/// Small parts of a still picture that each move another way are found where they were.
-+#[test]
-+fn parts_that_move_apart_are_found() {
-+    let (w, h) = (320, 256);
-+    let still = patches(w, h, |x, y| Some((x, y)));
-+    // (one 16x16 block in each 64x64, from a place 16 samples away in one of four directions)
-+    let moved = patches(w, h, |x, y| {
-+        let part = (16..32).contains(&(x % 64)) && (16..32).contains(&(y % 64));
-+        let (dx, dy) = [(0, 16), (32, 16), (16, 0), (16, 32)][(x / 64 + y / 64) % 4];
-+        Some(if part { (x + dx - 16, y + dy - 16) } else { (x, y) })
-+    });
-+    let (after, alone) = last_after_and_alone(w, h, &[still, moved]);
-+    assert!(after * 20 < alone, "{after} bytes, {alone} alone");
-+}
  
  /// The VUI carries the configured colour description, and BT.709 when none is set.
  #[test]
-@@ -16,20 +124,9 @@ fn colour_description_reaches_the_vui() {
+@@ -16,20 +84,9 @@ fn colour_description_reaches_the_vui() {
              (cfg.colour_primaries, cfg.transfer_characteristics, cfg.matrix_coeffs) = (p, t, m);
          }
          let mut enc = Encoder::new(cfg).unwrap();
