@@ -210,13 +210,22 @@ impl<'a> WarpSource<'a> {
             || vec![[0.0; 4]; right - left],
             |scratch, (i, dst)| {
                 let y = top + i;
-                scratch.fill([0.0; 4]);
+                let mut span = RowSpan::NONE;
                 for (range, row, count) in &rows {
                     if range.contains(&y) {
-                        row.draw(y, scratch, left, &ShutterSum { weight: k, count: *count });
+                        let touched = row.draw(y, scratch, left, &ShutterSum { weight: k, count: *count });
+                        span.a = span.a.min(touched.a);
+                        span.b = span.b.max(touched.b);
                     }
                 }
-                Image::blend_span(&mut dst[left..right], scratch, (left, y), opts.mode, opts.opacity, opts.seed);
+                // A rotated strip may span the entire canvas yet touch very few
+                // columns on this row. Include every filtered tap that wrote,
+                // even the faintest tails, and leave scratch clear for reuse.
+                if span.a < span.b {
+                    let sum = &mut scratch[span.a - left..span.b - left];
+                    Image::blend_span(&mut dst[span.a..span.b], sum, (span.a, y), opts.mode, opts.opacity, opts.seed);
+                    sum.fill([0.0; 4]);
+                }
             },
         );
         true
@@ -1783,6 +1792,40 @@ mod tests {
                     assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
                         "{mode:?} {sampling:?} {w}x{h}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn rotating_shutter_keeps_faint_blur_tails_and_clears_scratch_between_rows() {
+        let mut stripe = Image::new(139, 27);
+        for x in 10..129 {
+            let a = if x < 41 { 1e-8 } else { 0.75 };
+            stripe.data[13 * 139 + x] = [a, a * 0.5, 0.0, a];
+        }
+        let src = crate::gaussian_blur(&stripe, 2.25, 2.25, false);
+        let pose = Mat3::translate(vec2(43.25, 1.5)) * Mat3::rotate_deg(43.0) * Mat3::scale(vec2(1.45, 0.9));
+        let matrices = [
+            pose,
+            pose,
+            Mat3::translate(vec2(201.5, 44.25)) * Mat3::rotate_deg(-24.0) * Mat3::scale(vec2(-0.35, 0.35)),
+            Mat3::translate(vec2(100.0, 44.0)),
+            Mat3::translate(vec2(-500.0, 0.0)),
+        ];
+        let mut source = WarpSource::new(&src);
+        for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
+            let mut sum = Image::new(235, 177);
+            for m in &matrices {
+                accumulate_warp(&mut sum, &src, m, sampling, 1.0 / matrices.len() as f32);
+            }
+            assert!(sum.data.iter().any(|p| p[3] > 0.0 && p[3] < 1e-6));
+            for mode in [BlendMode::Normal, BlendMode::Screen, BlendMode::Dissolve] {
+                let opts = WarpOpts { sampling, mode, opacity: 0.73, seed: 83, clip: None };
+                let mut expected = if mode == BlendMode::Normal { Image::new(235, 177) } else { test_image(235, 177, 41) };
+                let mut actual = expected.clone();
+                expected.blend_from(&sum, mode, opts.opacity, opts.seed);
+                assert!(source.blend_shutter(&mut actual, &matrices, &opts));
+                assert!(actual.data.iter().zip(&expected.data).all(|(p, q)| p.map(f32::to_bits) == q.map(f32::to_bits)), "{sampling:?} {mode:?}");
             }
         }
     }
