@@ -82,3 +82,72 @@ A receiver accepts only a complete, understood record and returns the exact
 stored text. A short write, stale record, unknown version, missing receiver
 or error cannot yield `MetadataStored`. Even a matching acknowledgement says
 nothing about whether a player can reproduce the effect.
+
+## Adding output texture to a clean master
+
+For an AV1 MP4 file on Linux, choose a trusted, separately installed
+`aomenc` and pin the executable. Replace `HEX` with its 64-digit SHA-256.
+
+```
+--format av1 --rate-control bitrate --bitrate 4000 --keyint 60
+--video-helper aom-av1-luma-grain@sha256:HEX=/usr/bin/aomenc
+```
+
+Choose this only when the desired look is **new** grain across the final
+picture, including titles. The render still runs every authored effect.
+Existing grain stacks with this texture. For already noisy footage the
+separate `svt-av1-grain8` experiment estimates noise and denoises pixels.
+No recipe reads the descriptive record above or turns itself on.
+
+The luma recipe uses the same realtime 8, one-pass CBR, zero-lag settings
+as `aom-av1`. An original [grain table](https://docs.rs/av1-grain/latest/av1_grain/fn.parse_grain_table.html)
+requests overlapping, uncorrelated luma noise, tapered near limited-range
+black and white. One segment covers the movie. The encoder controls seed
+progression. The renderer and encoder input stay clean if the source is
+clean. Decoders that skip synthesis show the base picture.
+
+The [software helper limits](opus-software.md) apply, including progressive
+RGB, even 8-bit 4:2:0, Rec. 709 and a bitrate request. Each process needs a
+writable temporary directory and access to its parent's open table through
+Linux procfs. The file is unlinked before the table is written. The executable
+pin does not cover dynamic libraries. Inspect `timing.encoder` for the actual
+choice. A declined trial may fall back to an encoder without this texture.
+Once input starts a failed encode aborts the export. The trial and movie
+checks require sequence permission for grain. Per-frame synthesis and
+player support require separate verification.
+
+### Falsification
+
+For an independent check, use the built Linux `grain_probe` example and
+FFmpeg with libdav1d. Supply a decimal kbps target. The optional final
+argument is a tightly packed 18-frame 640×360 I420 file at 30 fps with
+midtones throughout. The default input is a moving two-tone edge.
+
+```
+python3 helpers/software/tests/luma_grain.py /path/to/grain_probe /usr/bin/aomenc HEX 4000
+```
+
+Compare three encodes at each target. First measure clean realtime 8.
+Decode the synthesis stream twice, toggling grain. Transfer only the
+display delta to the original source and encode that baked target with
+plain realtime 8. This avoids baking base compression errors into the
+reference. The reference depends on the candidate's noise pattern and
+is specific to this experiment. It cannot establish perceptual parity
+with an independently authored look.
+
+Reject missing or frozen grain, changed chroma during synthesis, unexpected
+grain in either control, missing frames and restart mismatches. Inspect
+the RMS range for pumping, the clean and base errors for detail loss and
+the displayed errors against the shared target. A small baked payload
+may just mean the encoder destroyed the noise. Reject a 10× payload claim
+if baked bytes divided by synthesis bytes is below ten, or if the intended
+texture or structure is lost. Payload excludes MP4 overhead and audio.
+
+For a speed claim, separately time cold exports through final publication
+at matched output quality, including trial, render, conversion, mux and
+drain. A 10× gain is impossible if unaffected work alone takes over 10%
+of the original critical path. Measure short demo startup, sharp titles,
+static cards, moving edges, clean and noisy footage, render-heavy effects
+and full 4K independently. Treat alpha, Main10 and odd coded dimensions
+as refusal controls. No whole-export speed or matched-quality savings
+have been established.
