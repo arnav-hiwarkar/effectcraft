@@ -1097,16 +1097,7 @@ impl<'a> Renderer<'a> {
             return self.mask_crop(ctx, (m, kind), crop, size);
         }
         let (matte, mx, my) = self.matte_landing(ctx, m, size);
-        // Only a complete provider includes the exterior needed to
-        // restrict an inverted fill. A small positive provider needs
-        // no scan: zero outside its landing already proves the limit.
-        let limit = if (matte.width, matte.height) == size {
-            matte::support(&matte, kind)
-        } else if matches!(kind, MatteKind::Alpha | MatteKind::Luma) {
-            Some(color::PxRect { x0: mx, y0: my, x1: mx + matte.width, y1: my + matte.height })
-        } else {
-            None
-        };
+        let limit = matte::limit(&matte, mx, my, kind, size);
         let crop = limit
             .filter(|_| finite_warp_alpha(pl, &buf.img))
             .and_then(|r| self.isolated_crop(size, pl, buf, 1.0, Some(r)))

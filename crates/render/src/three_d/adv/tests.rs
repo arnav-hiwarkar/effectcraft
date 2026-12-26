@@ -1204,14 +1204,15 @@ fn projected_layers_keep_canvas_coordinates_for_2d_and_3d_mattes() {
     use effectcraft_project::{MatteKind, TrackMatte};
 
     let size = (121, 91);
-    for projected in [false, true] {
+    for (projected, large) in [(false, false), (true, false), (false, true), (true, true)] {
         let (mut p, cid) = project(size.0, size.1);
-        let fill = solid(&mut p, [0.8, 0.4, 0.7], 39, 25);
+        let (w, h) = if large { (159, 113) } else { (39, 25) };
+        let fill = solid(&mut p, [0.8, 0.4, 0.7], w, h);
         let provider = solid(&mut p, [0.1, 0.6, 0.9], 21, 17);
         add(&mut p, cid, LayerSource::Solid { item: fill }, |l| {
             l.switches.three_d = true;
             set(l, "transform/position", Value::Vec3([73.25, 48.5, 0.0]));
-            set(l, "transform/anchor", Value::Vec3([19.5, 12.5, 0.0]));
+            set(l, "transform/anchor", Value::Vec3([f64::from(w) / 2.0, f64::from(h) / 2.0, 0.0]));
         });
         add(&mut p, cid, LayerSource::Solid { item: provider }, |l| {
             l.switches.three_d = projected;
@@ -1232,7 +1233,8 @@ fn projected_layers_keep_canvas_coordinates_for_2d_and_3d_mattes() {
             image
         };
         let crop = layer_window(&r, &ctx, &[&layer], size).unwrap();
-        assert!(crop.x > 0 && crop.y > 0 && !crop.image.is_empty());
+        assert!(!crop.image.is_empty());
+        assert_eq!(crop.x > 0 && crop.y > 0, !large);
         for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
             layer.track_matte = Some(TrackMatte { layer: ctx.comp.layers[0].id, kind });
             for mode in [BlendMode::Screen, BlendMode::Dissolve, BlendMode::StencilAlpha] {
@@ -1244,7 +1246,7 @@ fn projected_layers_keep_canvas_coordinates_for_2d_and_3d_mattes() {
                 r.composite_iso_with(&ctx, &layer, full(&layer), &mut expected, 1.0, mask);
                 draw_run(&r, &ctx, &[&layer], &mut actual);
                 for (i, (a, b)) in actual.data.iter().zip(&expected.data).enumerate() {
-                    assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "{projected} {kind:?} {mode:?} at {i}");
+                    assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "projected {projected}, large {large}, {kind:?} {mode:?} at {i}");
                 }
             }
         }
