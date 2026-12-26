@@ -1378,6 +1378,27 @@ mod tests {
         assert_eq!(super::live_times(&ctx, &pr, 400.0), (31.0, Some(72.0)), "a finished job stands still");
     }
 
+    #[test]
+    fn lossless_sequence_choices_follow_the_exporter_and_selected_channels() {
+        use effectcraft_engine::project::render_queue::{Channels, OutputFormat, OutputModule, RenderQueueItem};
+        use effectcraft_engine::project::{ItemId, render_templates::RenderTemplates};
+
+        let mut item = RenderQueueItem::new(1, ItemId(1));
+        let available = [OutputFormat::QoiSequence, OutputFormat::JxlSequence];
+        let actions = |item: &RenderQueueItem| {
+            super::output_menu(item, &available, &RenderTemplates::default()).into_iter().map(|(_, params)| params).collect::<Vec<_>>()
+        };
+        item.output = OutputModule { channels: Channels::Rgba, ..OutputModule::for_format(OutputFormat::QoiSequence) };
+        let qoi = actions(&item);
+        assert!(qoi.iter().any(|p| p["format"] == "JxlSequence"));
+        assert!(!qoi.iter().any(|p| p["format"] == "PngLibdeflateSequence" || p["color"] == "premultiplied" || p["stillBitDepth"] == 16));
+        item.output.set_format(OutputFormat::JxlSequence);
+        let xl = actions(&item);
+        assert!(xl.iter().any(|p| p["stillBitDepth"] == 16));
+        assert!(xl.iter().any(|p| p["channels"] == "alpha"));
+        assert!(!xl.iter().any(|p| p["color"] == "premultiplied"));
+    }
+
     /// #2911: an OpenEXR module's menu offers every compression and both bit depths, ticks the
     /// current ones and marks the methods that are lossy at the current depth; other formats
     /// don't show them.

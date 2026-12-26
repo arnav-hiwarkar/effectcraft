@@ -62,8 +62,8 @@ samples handed to the muxer.
 ## Sequence repeats
 
 `EFFECTCRAFT_TESSERA_SEQUENCE_REPEATS=1` lets a first export reuse a picture that
-returns after a cut or at irregular intervals. The lookup covers PNG, Targa,
-TIFF, JPEG and EXR. It runs after renderer selection on eligible CPU jobs.
+returns after a cut or at irregular intervals. The lookup covers PNG, QOI,
+JPEG XL, Targa, TIFF, JPEG and EXR. It runs after renderer selection on eligible CPU jobs.
 It leaves in-memory holds, active PNG cycles and per-frame logging alone.
 
 At each batch, earlier exports keep priority. For a remaining picture, the
@@ -86,6 +86,32 @@ set shares a 64 MiB limit and respects smaller job budgets. Each batch
 rechecks the original source snapshots of the files it uses. If the set
 does not fit, ordinary cache reads resume. Destination files stay independent.
 
+## Lossless image sequences
+
+Choose a format from the Output Module menu or use the same value with
+`effectcraft-cli render --format` or the `renderQueue.add` command. These
+choices work independently of the Tessera switch.
+
+| Format argument | Files | Stored samples | Alpha |
+| --- | --- | --- | --- |
+| `png` | .png | 8 or 16 bits | Straight, premultiplied or gray matte |
+| `png-libdeflate` | .png | 8 or 16 bits | Same choices as ordinary PNG |
+| `qoi` | .qoi | 8 bits | Straight or gray matte in RGB |
+| `jxl` | .jxl | 8 or 16 bits | Straight or gray matte |
+
+The CLI takes `--channels rgb`, `--channels rgba` or `--channels alpha`.
+Select 16 bits with `--still-depth 16` or `"stillBitDepth": 16` in a queue
+command. QOI always uses eight bits. Lossless refers to the packed integer
+samples. Float values outside the display range are clipped. Use linear EXR
+for a floating-point handoff. Confirm that the receiving application decodes
+the chosen format and preserves alpha.
+
+A .png path selects ordinary PNG by default. The explicit libdeflate writer
+requires a native build, uses level 1 and ignores `EFFECTCRAFT_PNG_LEVEL`.
+It buffers a whole filtered frame and one compressed stream. It uses Sub
+filtering and Up for identical adjacent rows. The two PNG writers keep
+separate disk cache entries even when the output extension matches.
+
 ## Image sequence controls
 
 Use `EFFECTCRAFT_PNG_CYCLE=1` to isolate PNG8 cycles. The proof checks every requested
@@ -100,11 +126,23 @@ file is still being prepared. The encoder description counts actual matches. The
 jobs still render the source and write each requested file.
 
 The `sequence_probe` example accepts a new output directory, output mode, scene and
-optional `4k` size. Compare `rgb cards` with `rgb pulse` for a 31-frame loop and a
+optional size (`odd`, `hd`, `4k`) and frame count. Compare `rgb cards` with `rgb pulse` for a 31-frame loop and a
 changed last frame. Compare `matte covered`, `matte footage` and `matte title` for
 moving color over an opaque solid, a decoded generated PNG and text. Each uses the
 CPU compositor and a fresh disk cache. The reported export time excludes setup and
 the final cache flush. Check whole-process time as well as file identity.
+
+For a cold 100-frame comparison use separate empty destinations for
+`png moving hd 100`, `png-libdeflate moving hd 100`, `qoi moving hd 100`
+and `jxl moving hd 100`. Repeat with `4k`, then compare `png16`,
+`png-libdeflate16` and `jxl16` on the same input. These modes write RGBA.
+Append `-rgb` or `-matte` before the depth suffix to change channels.
+Use `fixed` for a 1024-level coverage ramp, `cut` for a last-pixel change,
+and `grain` and `heavy` for less compressible and compute-heavy controls.
+Compare decoded samples against ordinary PNG using an independent decoder
+at the original depth. Check all three gray components for QOI mattes.
+Report total bytes, wall time and peak memory. The sequence timer includes
+rendering and file writes, so it cannot isolate codec throughput.
 
 ## Reading repeat receipts
 
