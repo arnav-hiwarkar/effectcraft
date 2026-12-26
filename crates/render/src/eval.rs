@@ -318,6 +318,12 @@ impl<'a> EvalCtx<'a> {
         self.project_world(layer, self.world_matrix(layer))
     }
 
+    /// Comp and world mappings from one evaluation of the parent chain.
+    pub fn layer_matrices(&self, layer: &Layer) -> (Mat3, Mat4) {
+        let world = self.world_matrix(layer);
+        (self.project_world(layer, world).0, world)
+    }
+
     fn project_world(&self, layer: &Layer, world: Mat4) -> (Mat3, f64) {
         if layer.is_3d() {
             let (cam, _, _) = self.camera();

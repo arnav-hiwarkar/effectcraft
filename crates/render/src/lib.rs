@@ -70,7 +70,7 @@ pub use layers::{Placement, StyledLayer, StyledPlacement};
 pub(crate) use opts::Collapse3d;
 pub use opts::{LayerTiming, RenderOpts};
 use opts::{MAX_THROUGH, Through};
-pub use pipeline::{Collapsed, FootagePicture, MediaOverride, PropertyOverride, opaque_writers};
+pub use pipeline::{Collapsed, FootagePicture, MediaOverride, PropertyOverride, SolidGrid, opaque_writers};
 
 /// The deepest nested comp whose precomp layers still collapse their transformations: a layer
 /// with Collapse Transformations in a comp nested deeper than this is rendered flattened.
