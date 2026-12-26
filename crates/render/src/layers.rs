@@ -978,13 +978,14 @@ impl<'a> Renderer<'a> {
         }
         // Scratch for the knockout shape and the body/ring shares, reused across sub-samples
         // and only cleared inside `rect` (the only pixels they are drawn on).
-        let beside = st.passes.iter().any(|(_, b)| b.coverage == styles::PassCoverage::BodyGap);
+        let split = !isolate && matches!(layer.blend_mode, BlendMode::Dissolve | BlendMode::DancingDissolve);
+        let beside = !split && st.passes.iter().any(|(_, b)| b.coverage == styles::PassCoverage::BodyGap);
         let scratch = RefCell::new((
-            if bl.knockout > 0 || beside { Image::new(w, h) } else { Image::new(0, 0) },
+            if (!isolate && bl.knockout > 0) || beside { Image::new(w, h) } else { Image::new(0, 0) },
             if beside { Image::new(w, h) } else { Image::new(0, 0) },
         ));
         if isolate {
-            let iso = average_samples(&Image::new(w, h), pl.samples, rect, |i, img| {
+            let iso = average_samples(Backdrop::Clear(w, h), pl.samples, rect, |i, img| {
                 warp_stack(img, st, &pl, i, BlendMode::Normal, rect, &mut scratch.borrow_mut());
             });
             self.composite_iso(ctx, layer, iso, canvas, opacity);
@@ -995,16 +996,16 @@ impl<'a> Renderer<'a> {
                 knock_out(img, &st.content, &pl.content, i, &mut scratch.borrow_mut().0, rect);
             }
         };
-        let tmp = if matches!(layer.blend_mode, BlendMode::Dissolve | BlendMode::DancingDissolve) {
-            let mut below = average_samples(canvas, pl.samples, rect, |i, img| {
+        let tmp = if split {
+            let mut below = average_samples(Backdrop::Canvas(canvas), pl.samples, rect, |i, img| {
                 knock(i, img);
                 warp_passes(img, st, &pl, i);
             });
-            let body = average_samples(&Image::new(w, h), pl.samples, rect, |i, img| warp_sample(img, &st.body, &pl.body, i, BlendMode::Normal));
+            let body = average_samples(Backdrop::Clear(w, h), pl.samples, rect, |i, img| warp_sample(img, &st.body, &pl.body, i, BlendMode::Normal));
             below.blend_from(&body, layer.blend_mode, 1.0, pl.body.seed);
             below
         } else {
-            average_samples(canvas, pl.samples, rect, |i, img| {
+            average_samples(Backdrop::Canvas(canvas), pl.samples, rect, |i, img| {
                 knock(i, img);
                 warp_stack(img, st, &pl, i, layer.blend_mode, rect, &mut scratch.borrow_mut());
             })
@@ -2009,42 +2010,63 @@ pub(crate) fn join_rect(a: color::PxRect, b: color::PxRect) -> color::PxRect {
     color::PxRect { x0: a.x0.min(b.x0), y0: a.y0.min(b.y0), x1: a.x1.max(b.x1), y1: a.y1.max(b.y1) }
 }
 
-/// The average of `draw`'s result over `samples` motion-blur sub-samples of `backdrop`. `draw`
-/// changes pixels only inside `rect`, so outside it every sample is the backdrop, and so is the
-/// average. Inside it each sample is drawn on the backdrop and summed plainly (a sum keeps the
-/// colour of a pixel whose alpha is zero, which an accumulating warp would drop).
-fn average_samples(backdrop: &Image, samples: usize, rect: color::PxRect, draw: impl Fn(usize, &mut Image)) -> Image {
-    let mut out = backdrop.clone();
+#[derive(Clone, Copy)]
+enum Backdrop<'a> {
+    Canvas(&'a Image),
+    Clear(u32, u32),
+}
+
+/// Draw a complete pose directly for a still. For a shutter, accumulate
+/// only the requested rectangle into the result, leaving the original
+/// backdrop outside it even if a warp draws past the damage clip.
+fn average_samples(backdrop: Backdrop<'_>, samples: usize, rect: color::PxRect, draw: impl Fn(usize, &mut Image)) -> Image {
+    let mut sample = match backdrop {
+        Backdrop::Canvas(img) => img.clone(),
+        Backdrop::Clear(w, h) => Image::new(w, h),
+    };
     if samples <= 1 {
-        draw(0, &mut out);
-        return out;
+        draw(0, &mut sample);
+        return sample;
     }
     if rect.x0 >= rect.x1 || rect.y0 >= rect.y1 {
-        return out;
+        return sample;
     }
-    let w = backdrop.width as usize;
-    let (cols, rows) = (rect.x0 as usize..rect.x1 as usize, rect.y0 as usize..rect.y1 as usize);
-    let mut sample = backdrop.clone();
-    let mut acc = vec![[0.0f32; 4]; cols.len() * rows.len()];
+    let w = sample.width as usize;
+    let cols = rect.x0 as usize..rect.x1 as usize;
+    let rows = rect.y0 as usize * w..rect.y1 as usize * w;
+    let mut out = Image::new(sample.width, sample.height);
+    if let Backdrop::Canvas(img) = backdrop {
+        out.data[..rows.start].copy_from_slice(&img.data[..rows.start]);
+        out.data[rows.end..].copy_from_slice(&img.data[rows.end..]);
+        if cols.len() < w {
+            out.data[rows.clone()].par_chunks_mut(w).zip(img.data[rows.clone()].par_chunks(w)).for_each(|(dst, src)| {
+                dst[..cols.start].copy_from_slice(&src[..cols.start]);
+                dst[cols.end..].copy_from_slice(&src[cols.end..]);
+            });
+        }
+    }
     let k = 1.0 / samples as f32;
     for i in 0..samples {
-        for y in rows.clone() {
-            let span = y * w + cols.start..y * w + cols.end;
-            sample.data[span.clone()].copy_from_slice(&backdrop.data[span]);
-        }
         draw(i, &mut sample);
-        acc.par_chunks_mut(cols.len()).enumerate().for_each(|(j, acc_row)| {
-            let span = (rows.start + j) * w + cols.start..(rows.start + j) * w + cols.end;
-            acc_row.iter_mut().zip(&sample.data[span]).for_each(|(a, p)| {
+        out.data[rows.clone()].par_chunks_mut(w).zip(sample.data[rows.clone()].par_chunks_mut(w)).enumerate().for_each(|(j, (dst, src))| {
+            let span = &mut src[cols.clone()];
+            // Plain summation retains colour under zero alpha. Restore
+            // the pose buffer while its row is hot, except after the last.
+            for (a, p) in dst[cols.clone()].iter_mut().zip(span.iter()) {
                 for c in 0..4 {
                     a[c] += p[c] * k;
                 }
-            });
+            }
+            if i + 1 < samples {
+                match backdrop {
+                    Backdrop::Canvas(img) => {
+                        let start = rows.start + j * w + cols.start;
+                        span.copy_from_slice(&img.data[start..start + cols.len()]);
+                    }
+                    Backdrop::Clear(..) => span.fill([0.0; 4]),
+                }
+            }
         });
-    }
-    for (j, y) in rows.enumerate() {
-        let span = y * w + cols.start..y * w + cols.end;
-        out.data[span].copy_from_slice(&acc[j * cols.len()..(j + 1) * cols.len()]);
     }
     out
 }
