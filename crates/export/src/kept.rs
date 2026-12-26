@@ -407,7 +407,7 @@ fn cut_misses_reserve_entire_windows_even_for_unknown_frames() {
     let grid = Grid::Cuts(u32::MAX.into());
     for frames in [[Some(7); 6], [None; 6]] {
         let mut starts = Vec::new();
-        let pieces = Stream::cut_with_budget(grid, &frames, &HashSet::from([0]), 6 + 5, |start| {
+        let pieces = Stream::cut_with_budget(grid, &frames, &|key| key == 0, 6 + 5, |start| {
             starts.push(start);
             Hash128::default()
         });
@@ -431,7 +431,8 @@ fn cut_search_keeps_the_longest_hits_and_makes_the_entire_unsearched_suffix() {
         Stream::ended(h, end - start)
     };
     let kept = |start, end| Piece::Kept { start, end, key: key(start, end) };
-    let have = HashSet::from([key(0, 2), key(0, 3), key(5, 8), key(8, 9)]);
+    let keys = HashSet::from([key(0, 2), key(0, 3), key(5, 8), key(8, 9)]);
+    let have = |key| keys.contains(&key);
     let mut frames = [Some(7); 9];
     let grid = Grid::Cuts(9);
     let plan = |grid, budget| Stream::cut_with_budget(grid, &frames, &have, budget, started);
@@ -818,10 +819,18 @@ impl<'c, 'a> Stream<'c, 'a> {
         if self.total == 0 || self.total > MAX_FRAMES {
             return all;
         }
-        let have: HashSet<u128> = self.kept.cache.keys(Kind::Encoded).into_iter().collect();
-        if have.is_empty() {
+        let cache = self.kept.cache;
+        if !cache.has_encoded() {
             return all;
         }
+        // Fixed grids make one membership probe per output unit. Avoid
+        // copying the entire cache, even for a one-picture export. Variable
+        // cuts can make millions of overlapping probes, so snapshot once.
+        let cuts = matches!(self.grid, Grid::Cuts(_)).then(|| cache.keys(Kind::Encoded).into_iter().collect::<HashSet<_>>());
+        let have = |key| match &cuts {
+            Some(keys) => keys.contains(&key),
+            None => cache.contains(Kind::Encoded, key),
+        };
         let choice = self.cx.choice();
         let on = |on: JobRenderer| {
             let keys = FrameKeys::new(&self.cx.renderer_on(on), self.cx.job.comp);
@@ -900,12 +909,12 @@ impl<'c, 'a> Stream<'c, 'a> {
     }
 
     /// The output cut into the pieces of `have` and the rest.
-    fn cut(&self, frames: &[Option<u128>], have: &HashSet<u128>) -> Vec<Piece> {
+    fn cut(&self, frames: &[Option<u128>], have: &impl Fn(u128) -> bool) -> Vec<Piece> {
         // Each renderer gets its own allowance, even if the first one found nothing.
         Self::cut_with_budget(self.grid, frames, have, 8 * MAX_FRAMES, |start| self.started(start))
     }
 
-    fn cut_with_budget(grid: Grid, frames: &[Option<u128>], have: &HashSet<u128>, budget: u64, mut started: impl FnMut(u64) -> Hash128) -> Vec<Piece> {
+    fn cut_with_budget(grid: Grid, frames: &[Option<u128>], have: &impl Fn(u128) -> bool, budget: u64, mut started: impl FnMut(u64) -> Hash128) -> Vec<Piece> {
         Self::cut_by(grid, frames.len() as u64, budget, |start| Self::piece_at(grid, start, frames, have, started(start)))
     }
 
@@ -939,7 +948,7 @@ impl<'c, 'a> Stream<'c, 'a> {
         pieces
     }
 
-    fn piece_at(grid: Grid, start: u64, frames: &[Option<u128>], have: &HashSet<u128>, mut h: Hash128) -> Option<(u64, u128)> {
+    fn piece_at(grid: Grid, start: u64, frames: &[Option<u128>], have: &impl Fn(u128) -> bool, mut h: Hash128) -> Option<(u64, u128)> {
         let frames = frames.get(start as usize..)?;
         let (shortest, longest) = match grid {
             Grid::Each => (1, 1),
@@ -952,7 +961,7 @@ impl<'c, 'a> Stream<'c, 'a> {
             h.write(&frame.to_le_bytes());
             if n >= shortest {
                 let key = Self::ended(h, n);
-                if have.contains(&key) {
+                if have(key) {
                     found = Some((start + n, key));
                 }
             }
