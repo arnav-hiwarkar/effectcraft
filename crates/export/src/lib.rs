@@ -63,6 +63,7 @@ pub mod qos;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod resources;
 mod reuse;
+mod sequence_encode;
 #[doc(hidden)]
 pub use reuse::REUSE_HITS;
 pub mod shot;
@@ -569,6 +570,8 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         Channels::Rgba if !fmt.supports_alpha() => Channels::Rgb,
         c => c,
     };
+    let png = sequence_encode::Png::for_format(fmt)?;
+    let _ = cx.png.set(png);
     cx.check_replacement_room(f0, st.total)?;
     let window = admission::admit(cx, comp, st.total);
     // A certified multi-picture period and the adjacent RGBA slot are mutually
@@ -577,7 +580,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     let mut reuse = if cycle.is_none() { reuse::Reuse::<Vec<u8>>::new(cx, w, h, st.total, window.frames) } else { None };
     let mut held: Option<reuse::HeldFile> = None;
     let mut previous_single = None;
-    let stream = kept::Stream::new(cx, comp, kept::StreamPlan::independent(st.total), String::new);
+    let stream = kept::Stream::new(cx, comp, kept::StreamPlan::independent(st.total), || png.description());
     let earlier: std::collections::HashMap<u64, kept::Piece> =
         stream.iter().flat_map(|s| s.pieces()).filter(|p| matches!(p, kept::Piece::Kept { .. })).map(|p| (p.range().start, p)).collect();
     let pictures = pipeline::Held::new();
@@ -695,7 +698,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         let hit = std::sync::atomic::AtomicBool::new(false);
         // The last frame's pixels and PNG when it missed (`None` inside: too large to keep).
         let staged = std::sync::OnceLock::new();
-        let output = StillOutput { format: fmt, channels, size: (w, h), quality: cx.output.quality };
+        let output = StillOutput { format: fmt, channels, size: (w, h), quality: cx.output.quality, png };
         // Frames of 8-bit pixels that change in part take the rest from the frame before.
         let parts = pixel_channels(output).filter(|_| !streamed && reuse.is_none() && cx.draws_parts(comp, w, h));
         let written: Vec<Result<u64>> = if let Some(channels) = parts {
@@ -739,7 +742,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                         return Ok(n);
                     }
                     let mut data = Vec::new();
-                    write_png(&mut data, &rgba, w, h, image::ExtendedColorType::Rgba8)?;
+                    png.write(&mut data, &rgba, w, h, image::ExtendedColorType::Rgba8)?;
                     let n = write(&data)?;
                     if Some(k) == last {
                         let fits = reuse::Reuse::<Vec<u8>>::fits(rgba.capacity(), data.capacity());
@@ -798,11 +801,7 @@ struct StillOutput {
     channels: Channels,
     size: (u32, u32),
     quality: u8,
-}
-
-fn write_png(file: impl std::io::Write, data: &[u8], w: u32, h: u32, ct: image::ExtendedColorType) -> Result<()> {
-    use image::ImageEncoder;
-    image::codecs::png::PngEncoder::new(file).write_image(data, w, h, ct).map_err(|e| ExportError::Encode(e.to_string()))
+    png: sequence_encode::Png,
 }
 
 fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, img: &Image, comp: &Comp, output: StillOutput) -> Result<()> {
@@ -868,7 +867,7 @@ fn pixel_channels(output: StillOutput) -> Option<Channels> {
 
 /// Write one image file from its pixels ([`pixel_channels`]).
 fn write_pixels<W: std::io::Write + std::io::Seek>(file: &mut W, px: Vec<u8>, output: StillOutput) -> Result<()> {
-    let StillOutput { format: fmt, channels, size: (w, h), quality } = output;
+    let StillOutput { format: fmt, channels, size: (w, h), quality, .. } = output;
     use image::{ExtendedColorType, ImageEncoder};
     match fmt {
         OutputFormat::JpegSequence => {
@@ -894,7 +893,7 @@ fn write_samples<W: std::io::Write + std::io::Seek>(file: &mut W, data: &[u8], c
     let StillOutput { format: fmt, channels, size: (w, h), .. } = output;
     use image::ImageEncoder;
     match fmt {
-        OutputFormat::PngSequence => write_png(file, data, w, h, ct),
+        OutputFormat::PngSequence => output.png.write(file, data, w, h, ct),
         // The shared footerless writer: uncompressed, top-left origin, the alpha bits in the
         // image descriptor: 8 for RGB + Alpha, 0 otherwise.
         OutputFormat::TargaSequence => {

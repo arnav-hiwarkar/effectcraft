@@ -510,6 +510,7 @@ pub(crate) struct Cx<'a> {
     pub even_groups: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) frontier_pictures: Option<Arc<crate::frontier::Pictures>>,
+    pub png: std::sync::OnceLock<crate::sequence_encode::Png>,
     pub vector_failure: std::sync::OnceLock<String>,
     /// [`Renderer::partial`]
     partial: std::sync::atomic::AtomicBool,
@@ -704,6 +705,7 @@ impl<'a> Cx<'a> {
             caches.of(r).set_gate(job.accel.and_then(|a| a.miss_gate()));
         }
         let cx = Cx {
+            png: Default::default(),
             vector_failure: Default::default(),
             partial: Default::default(),
             job,
@@ -808,6 +810,9 @@ impl<'a> Cx<'a> {
             reused_frames: self.kept.as_ref().map_or(0, |k| k.reused.load(std::sync::atomic::Ordering::Relaxed)),
             encoder: {
                 let mut label = describe_encoder(self.job.output, self.hardware.get());
+                if let Some(png @ crate::sequence_encode::Png::Level(_)) = self.png.get() {
+                    label.push_str(&format!(", {}", png.description()));
+                }
                 if let Some(planned) = self.replay_plan.get() {
                     let written = self.replay_written.load(std::sync::atomic::Ordering::Relaxed);
                     label.push_str(&format!(", in-movie replay planned {planned} frames, muxed {written}"));
@@ -2623,6 +2628,7 @@ fn describe_encoder(om: &OutputModule, hardware: Option<&Result<crate::hardware:
         OutputFormat::H264 => format!(", {} kbps", om.bitrate_kbps),
         OutputFormat::Hevc | OutputFormat::Av1 => format!(", profile {}, {}", om.codec.profile.label(), rate(om)),
         OutputFormat::ProRes => format!(", profile {}", om.effective_prores_profile().label()),
+        OutputFormat::ExrSequence => format!(", {}, {}", om.exr_compression_label(), om.exr_bit_depth.label()),
         // (WebM carries VP9 or AV1: the log names the one that is written)
         OutputFormat::WebM if om.webm_codec == WebmVideoCodec::Av1 => {
             label = "WebM (AV1 + Opus)".to_string();
