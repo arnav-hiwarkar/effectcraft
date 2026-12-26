@@ -85,7 +85,6 @@ pub fn luminance(r: f32, g: f32, b: f32) -> f32 {
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
-/// RGB (0..1) → HSL with h in 0..1.
 /// `v.rem_euclid(1.0)`, bit for bit, without the library call where one step is enough.
 #[inline(always)]
 pub fn wrap_turn(v: f32) -> f32 {
@@ -102,6 +101,7 @@ pub fn wrap_turn(v: f32) -> f32 {
     }
 }
 
+/// RGB (0..1) → HSL with h in 0..1.
 pub fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
