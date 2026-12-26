@@ -31,6 +31,10 @@ pub struct Request {
     pub fps_den: u32,
     pub frames: u32,
     pub target_kbps: u32,
+    /// The most frames from one key picture to the next.
+    pub keyint: u32,
+    /// Worker threads the encoder may start, where its CLI takes a number.
+    pub threads: u32,
 }
 
 impl Request {
@@ -53,6 +57,12 @@ impl Request {
         }
         if !(50..=100_000).contains(&self.target_kbps) {
             return Err(invalid("expected a target of 50..100000 decimal kbps"));
+        }
+        if !(1..=100_000).contains(&self.keyint) {
+            return Err(invalid("expected a key picture every 1..100000 frames"));
+        }
+        if !(1..=64).contains(&self.threads) {
+            return Err(invalid("expected 1..64 encoder threads"));
         }
         Ok(())
     }

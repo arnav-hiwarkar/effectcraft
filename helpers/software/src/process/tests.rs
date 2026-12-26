@@ -12,6 +12,8 @@ fn request(frames: u32) -> Request {
         fps_den: 1001,
         frames,
         target_kbps: 1000,
+        keyint: 60,
+        threads: 1,
     }
 }
 
