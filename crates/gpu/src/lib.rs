@@ -98,6 +98,7 @@ use effectcraft_effects::Buf;
 use effectcraft_project::ItemId;
 use effectcraft_raster::Image;
 use effectcraft_raster::yuv::Yuv420;
+use effectcraft_render::packed::{PackedFrame, Request};
 use effectcraft_render::{Accelerator, FxStep, Pending420, Renderer};
 use effectcraft_time::Tick;
 pub use wgpu;
@@ -418,8 +419,24 @@ impl Accelerator for Gpu {
     }
 
     fn comp_frame_yuv420(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3], to: Yuv420) -> Option<Pending420<'_>> {
+        let pending = self.comp_frame_packed(r, comp, t, bg, to.into())?;
+        Some(Pending420::new(move || {
+            let PackedFrame::I420(p) = pending.finish()? else { return None };
+            Some(p)
+        }))
+    }
+
+    fn packed_slots(&self, w: u32, h: u32, to: Request, budget: u64) -> usize {
+        yuv::Layout::new(w, h, to, &self.ctx.device.limits()).map_or(0, |l| l.slots(budget))
+    }
+
+    fn comp_frame_packed(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3], to: Request) -> Option<Pending420<'_, PackedFrame>> {
         self.ctx.check_health().ok()?;
-        // The encoder expects the full frame dimensions, including both chroma planes.
+        // Decline non-finite backgrounds before recording. Arithmetic involving
+        // infinity or NaN can be simplified differently on a device.
+        if !bg.iter().all(|c| c.is_finite()) {
+            return None;
+        }
         if r.opts.roi.is_some() || !self.ctx.can_readback() || self.ctx.deferred.is_some() {
             return None;
         }
@@ -431,14 +448,9 @@ impl Accelerator for Gpu {
         let planes = {
             let mut e = Enc::new(&self.ctx);
             let img = walk::render(&mut e, r, comp, t)?;
-            yuv::start(&mut e, slot, &img, bg, to)?
+            yuv::start(&mut e, slot, &img, bg)?
         };
-        Some(Pending420::new(move || {
-            let planes = planes.finish(&self.ctx)?;
-            // A device fault seen while the frame recorded makes the planes untrustworthy.
-            self.ctx.check_health().ok()?;
-            Some(planes)
-        }))
+        Some(Pending420::new(move || planes.packed(&self.ctx)))
     }
 
     fn supports_effect(&self, id: &str) -> bool {

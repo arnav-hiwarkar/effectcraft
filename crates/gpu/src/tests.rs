@@ -2128,6 +2128,12 @@ fn upload_budget_bounds_the_layer_textures_kept() {
     let (b, up_fits) = frame(&fits, 1);
     // A budget smaller than the two 640 KB footprints: each upload evicts the other.
     g.ctx.set_upload_budget(1 << 20);
+    let layer = |side| Arc::new(effectcraft_effects::Buf { img: Image::new(side, side), offset: [0.0; 2], scale: 1.0 });
+    let (small, oversized) = (layer(64), layer(300));
+    let cached = g.ctx.upload_buf(&small).unwrap();
+    drop(g.ctx.upload_buf(&oversized).unwrap());
+    assert_eq!(cached.texture, g.ctx.upload_buf(&small).unwrap().texture, "an uncacheable layer flushed a reusable upload");
+    drop((small, cached));
     let tight = effectcraft_render::cache::LayerCache::new(64 << 20);
     let _ = frame(&tight, 0);
     let (c, up) = frame(&tight, 1);
@@ -2337,6 +2343,33 @@ fn resident_effects_decline_incomplete_coverage() {
             assert_eq!(fx.finish().map(|(img, _, _)| img.width), (width <= 64).then_some(width));
         }
     }
+}
+
+#[test]
+fn consecutive_cpu_effects_cross_once_and_keep_their_order() {
+    use effectcraft_render::FxTarget;
+    let Some(g) = gpu() else { return };
+    let mut e = crate::context::Enc::new(&g.ctx);
+    let src = g.ctx.upload_image(&Image::filled(17, 9, [0.25; 4])).unwrap();
+    let before = g.ctx.transfer_stats();
+    let mut fx = crate::effects::GpuFx::new(&mut e, src, [1.0, 2.0], 0.5, None);
+    fx.cpu(&mut |mut b| {
+        b.img.data[0][0] += 0.5;
+        b.offset[0] += 1.0;
+        b
+    });
+    fx.cpu(&mut |mut b| {
+        b.img.data[0][0] *= 0.5;
+        b.offset[1] += b.offset[0];
+        b
+    });
+    let (result, offset, scale) = fx.finish().unwrap();
+    let after = g.ctx.transfer_stats();
+    assert_eq!((after.readbacks - before.readbacks, after.uploads - before.uploads), (1, 1));
+    assert_eq!((offset, scale), ([2.0, 4.0], 0.5));
+    let mut want = Image::filled(17, 9, [0.25; 4]);
+    want.data[0][0] = 0.375;
+    assert_eq!(e.download(&result).unwrap(), want);
 }
 
 #[test]

@@ -875,6 +875,7 @@ pub(crate) fn device_descriptor(required_limits: wgpu::Limits) -> wgpu::DeviceDe
 /// ticket, even if nothing ever polls the device again.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct QueuedMap {
+    owner: Arc<crate::readback::Readbacks>,
     buffer: wgpu::Buffer,
     mapping: Arc<crate::readback::Mapping>,
     ticket: crate::readback::Ticket,
@@ -887,7 +888,7 @@ impl Drop for QueuedMap {
         if self.ticket.active() {
             self.ticket.clone().complete(Err("GPU readback cancelled".into()));
         }
-        self.mapping.unmap(|| self.buffer.unmap());
+        let _ = self.owner.driver_call(|| self.mapping.unmap(|| self.buffer.unmap()));
     }
 }
 
@@ -1359,7 +1360,7 @@ impl GpuContext {
         // (made inside: a context retired meanwhile must still cancel the map)
         self.readbacks.run_device(|| {
             let mapping = map_for_read(buffer, ticket.clone(), |_, _| Ok(Vec::new()));
-            QueuedMap { buffer: buffer.clone(), mapping, ticket, rx }
+            QueuedMap { owner: self.readbacks.clone(), buffer: buffer.clone(), mapping, ticket, rx }
         })
     }
 
@@ -1367,8 +1368,13 @@ impl GpuContext {
     pub(crate) fn read_queued<R>(&self, map: QueuedMap, read: impl FnOnce(&[u8]) -> Result<R, String>) -> Result<R, String> {
         map.ticket.begin_wait();
         self.wait_mapped(&map.rx)??;
-        let view = map.buffer.get_mapped_range(..).map_err(|e| format!("GPU mapped range: {e}"))?;
-        read(&view)
+        let view = self.readbacks.run_device(|| map.buffer.get_mapped_range(..))?.map_err(|e| format!("GPU mapped range: {e}"))?;
+        let result = read(&view);
+        drop(view);
+        drop(map);
+        // An unmap failure also rules out reuse of the staging buffer.
+        self.readbacks.check()?;
+        result
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -1937,15 +1943,19 @@ impl GpuContext {
         let img = self.upload_image(&buf.img)?;
         if let Ok(mut u) = self.uploads.lock() {
             let bytes = buf.img.data.len() * 16;
-            let now = u.clock;
-            if let Some(old) = u.map.insert(key, Upload { buf: Arc::downgrade(buf), img: img.clone(), bytes, last_use: now }) {
-                u.bytes -= old.bytes;
+            let budget = self.upload_budget();
+            // A single oversized export layer would evict the entire shared
+            // cache (including preview layers) and then be evicted itself.
+            if bytes <= budget {
+                let now = u.clock;
+                if let Some(old) = u.map.insert(key, Upload { buf: Arc::downgrade(buf), img: img.clone(), bytes, last_use: now }) {
+                    u.bytes -= old.bytes;
+                }
+                u.bytes += bytes;
             }
-            u.bytes += bytes;
             // Drop textures of freed buffers at once (a layer whose buffer changes every frame
             // makes a new one each time, and nothing can hit the old one again), then the least
             // recently used over budget.
-            let budget = self.upload_budget();
             let dead: Vec<usize> = u.map.iter().filter(|(_, e)| e.buf.strong_count() == 0).map(|(k, _)| *k).collect();
             for k in dead {
                 if let Some(e) = u.map.remove(&k) {
@@ -2426,7 +2436,9 @@ impl<'g> Enc<'g> {
                 s.retain(|k, _| *k == size);
             }
             let v = s.entry(size).or_default();
-            if v.len() < 2 && size <= STAGING_BUDGET {
+            // Two simultaneous downloads can return buffers of the same
+            // size. Retaining that size above did not make the first free.
+            if v.len() < 2 && size <= STAGING_BUDGET / (v.len() as u64 + 1) {
                 v.push(buf);
             }
         }

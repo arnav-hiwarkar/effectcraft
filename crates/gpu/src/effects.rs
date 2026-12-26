@@ -161,17 +161,19 @@ fn readback_buf(r: crate::deferred::Readback) -> Option<Buf> {
 }
 
 /// An effect stack running on a GPU-resident image (adjustment layers): GPU chains stay on
-/// the device; CPU effects read the image back, run, and upload the result.
+/// the device. Consecutive CPU effects share one download and one upload.
 pub(crate) struct GpuFx<'e, 'g> {
     e: &'e mut Enc<'g>,
+    // At most one copy is live. Neither means a failed step.
     b: Option<GBuf>,
+    host: Option<Buf>,
     levels: Option<f32>,
     require_resident: bool,
 }
 
 impl<'e, 'g> GpuFx<'e, 'g> {
     pub fn new(e: &'e mut Enc<'g>, img: GpuImage, offset: [f64; 2], scale: f64, levels: Option<f32>) -> Self {
-        GpuFx { e, b: Some(GBuf { img, offset, scale }), levels, require_resident: false }
+        GpuFx { e, b: Some(GBuf { img, offset, scale }), host: None, levels, require_resident: false }
     }
 
     /// The caller can restart on its original CPU buffer if any step declines. Avoid
@@ -180,14 +182,22 @@ impl<'e, 'g> GpuFx<'e, 'g> {
         self.require_resident = true;
     }
 
+    fn upload_pending(&mut self) {
+        if let Some(buf) = self.host.take() {
+            self.b = self.e.g.upload_image(&buf.img).map(|img| GBuf { img, offset: buf.offset, scale: buf.scale });
+        }
+    }
+
     /// The result: (image, offset, scale); `None` when a step failed.
-    pub fn finish(self) -> Option<(GpuImage, [f64; 2], f64)> {
+    pub fn finish(mut self) -> Option<(GpuImage, [f64; 2], f64)> {
+        self.upload_pending();
         self.b.map(|b| (b.img, b.offset, b.scale))
     }
 }
 
 impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
     fn gpu(&mut self, steps: &[FxStep]) -> bool {
+        self.upload_pending();
         let Some(b) = &self.b else { return false };
         let mut cur = GBuf { img: b.img.clone(), offset: b.offset, scale: b.scale };
         self.e.take_missing();
@@ -210,19 +220,29 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
     }
 
     fn cpu(&mut self, f: &mut dyn FnMut(Buf) -> Buf) {
-        let Some(b) = self.b.take() else { return };
         if self.require_resident {
-            // Leave b empty so finish() declines the whole speculative stack.
+            self.b = None;
+            self.host = None;
             return;
         }
-        let Some(img) = self.e.download(&b.img) else { return };
-        let out = f(Buf { img, offset: b.offset, scale: b.scale });
-        self.b = self.e.g.upload_image(&out.img).map(|img| GBuf { img, offset: out.offset, scale: out.scale });
+        let input = match self.host.take() {
+            Some(buf) => buf,
+            None => {
+                let Some(b) = self.b.take() else { return };
+                let Some(img) = self.e.download(&b.img) else { return };
+                Buf { img, offset: b.offset, scale: b.scale }
+            }
+        };
+        // The renderer still quantises inside each callback. Preserve the
+        // device size check even if a later effect would shrink the image.
+        let out = f(input);
+        self.host = self.e.g.fits(out.img.width, out.img.height).then_some(out);
     }
 
     /// GBuf::cover, like `pad`: a bigger texture with the old one copied into place, no
     /// readback. Decline the stack if the device cannot cover all required pixels.
     fn cover(&mut self, size: [f64; 2]) {
+        self.upload_pending();
         let Some(mut b) = self.b.take() else { return };
         if b.cover(self.e, size).is_some() {
             self.b = Some(b);
@@ -232,6 +252,7 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
     /// [`effectcraft_effects::Buf::align`] on the device: a texture grown left/top, the old one
     /// copied in. Decline when the device cannot maintain the required phase.
     fn align(&mut self, size: [f64; 2]) {
+        self.upload_pending();
         let Some(b) = self.b.take() else { return };
         let out = match effectcraft_effects::align_plan(b.offset, b.scale, size, b.img.width, b.img.height) {
             Some((l, t)) if self.e.g.fits(b.img.width + l, b.img.height + t) => {

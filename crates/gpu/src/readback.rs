@@ -215,16 +215,22 @@ impl Readbacks {
     /// hold the retirement lock across them. Reject results if retirement races the call.
     pub(crate) fn run_device<T>(&self, run: impl FnOnce() -> T) -> Result<T, Error> {
         self.check()?;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).map_err(|panic| {
+        let result = self.driver_call(run)?;
+        self.check()?;
+        Ok(result)
+    }
+
+    // Unmapping is required even after retirement. Keep a driver panic in
+    // QueuedMap::drop from aborting a thread already unwinding an export.
+    pub(crate) fn driver_call<T>(&self, run: impl FnOnce() -> T) -> Result<T, Error> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).map_err(|panic| {
             let detail =
                 panic.downcast_ref::<String>().map(String::as_str).or_else(|| panic.downcast_ref::<&str>().copied()).unwrap_or("internal driver error");
             let error = format!("GPU operation failed ({detail}); context retired");
             self.retire(error.clone());
             log::error!("{error}");
             error
-        })?;
-        self.check()?;
-        Ok(result)
+        })
     }
 
     pub(crate) fn start(self: &Arc<Self>, done: impl FnOnce(Result<Vec<u8>, Error>) + wgpu::WasmNotSend + 'static) -> Result<Ticket, Error> {
@@ -530,6 +536,23 @@ mod tests {
         assert!(rx.recv().unwrap().is_err());
         ticket.complete(Ok(vec![]));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), panic = "unwind"))]
+    #[test]
+    fn cleanup_failure_retires_other_exports_and_still_allows_unmap() {
+        let me = Readbacks::new().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ticket = me.queue(move |result| tx.send(result).unwrap()).unwrap();
+        let failed: Result<(), _> = me.driver_call(|| panic!("unmap failed"));
+        assert!(failed.is_err() && me.check().is_err());
+        assert!(!ticket.active());
+        assert!(rx.try_recv().unwrap().is_err());
+        ticket.complete(Ok(vec![]));
+        assert!(rx.try_recv().is_err());
+        let mut cleaned = false;
+        me.driver_call(|| cleaned = true).unwrap();
+        assert!(cleaned);
     }
 
     #[test]

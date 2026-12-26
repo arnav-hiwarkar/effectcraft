@@ -1,8 +1,9 @@
-//! Export frames converted on the device to the encoder's 4:2:0 planes ([`Yuv420`], see
+//! Export frames converted on the device to 4:2:0 planes or packed RGBA8 (see
 //! `shaders/yuv.wgsl`): a 4K frame reads back 12 MB of planes (25 MB at 10 bits) instead of
 //! 133 MB of RGBA f32, and the CPU skips packing it to RGBA8 and converting that.
 
-use effectcraft_raster::yuv::{Codes420, Frame420, Planes, Yuv420};
+use effectcraft_raster::yuv::{Codes420, Frame420, Planes};
+use effectcraft_render::packed::{PackedFrame, RING_BYTES, RING_SLOTS, Request, RgbaMode, Sink};
 use wgpu::util::DeviceExt;
 
 use crate::context::{Enc, GpuImage};
@@ -59,7 +60,7 @@ impl YuvPipe {
     }
 }
 
-/// Where the planes of a frame are in the kernel's buffer: Y, then U and V, each row padded to
+/// Where the planes of a frame are in the kernel's buffer, each row padded to
 /// whole invocations (8 luma samples).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Layout {
@@ -69,16 +70,28 @@ pub(crate) struct Layout {
     stride: u32,
     /// Bytes of a sample.
     sample: u32,
+    to: Request,
+    bytes: u64,
 }
 
 impl Layout {
     /// `None`: an empty frame, or one whose buffer or dispatch is larger than `limits` allow.
-    pub(crate) fn new(w: u32, h: u32, to: Yuv420, limits: &wgpu::Limits) -> Option<Layout> {
-        let l = Layout { w, h, stride: w.checked_next_multiple_of(8)?, sample: if to.codes == Codes420::Ten { 2 } else { 1 } };
-        let size = l.size();
+    pub(crate) fn new(w: u32, h: u32, to: impl Into<Request>, limits: &wgpu::Limits) -> Option<Layout> {
+        let to = to.into();
+        // The shader packs successive bytes into low-to-high bits of a word.
+        if cfg!(target_endian = "big") {
+            return None;
+        }
+        let size = to.sink.buffer_bytes(w, h)?;
+        let sample = match to.sink {
+            Sink::P010 | Sink::I420(Codes420::Ten) => 2,
+            Sink::Rgba8(_) => 4,
+            _ => 1,
+        };
+        let l = Layout { w, h, stride: w.checked_next_multiple_of(8)?, sample, to, bytes: size };
         let (x, y) = l.groups();
-        (w > 0
-            && h > 0
+        (w.max(h) <= limits.max_texture_dimension_2d
+            && size <= RING_BYTES / 2
             && size <= limits.max_storage_buffer_binding_size
             && size <= limits.max_buffer_size
             && x.max(y) <= limits.max_compute_workgroups_per_dimension)
@@ -97,12 +110,31 @@ impl Layout {
     }
 
     pub(crate) fn size(self) -> u64 {
+        self.bytes
+    }
+
+    fn read(self, view: &[u8]) -> Result<PackedFrame, String> {
         let (y, c) = self.planes();
-        y + 2 * c
+        let (y, c) = (y as usize, c as usize);
+        let row = (self.stride * self.sample) as usize;
+        let width = (self.w * self.sample) as usize;
+        let height = self.h as usize;
+        let plane = |from: usize, len: usize| view.get(from..from + len).ok_or("short GPU readback");
+        let luma = plane(0, y)?;
+        let ch = height.div_ceil(2);
+        use crate::readback::rows;
+        Ok(match self.to.sink {
+            Sink::Rgba8(_) => PackedFrame::Rgba8(rows(luma, width, row, height)?),
+            Sink::Nv12 => PackedFrame::Nv12 { y: rows(luma, width, row, height)?, uv: rows(plane(y, 2 * c)?, width, row, ch)? },
+            Sink::P010 => PackedFrame::P010 { y: rows(luma, width, row, height)?, uv: rows(plane(y, 2 * c)?, width, row, ch)? },
+            Sink::I420(Codes420::Ten) => PackedFrame::I420(Frame420::Bits10(self.planar(view)?)),
+            Sink::I420(_) => PackedFrame::I420(Frame420::Bits8(self.planar(view)?)),
+            Sink::Vp9Alpha { .. } => PackedFrame::Vp9Alpha { colour: self.planar(view)?, alpha: rows(plane(y + 2 * c, y)?, width, row, height)? },
+        })
     }
 
     /// The planes in `view` without their padding, copied once.
-    fn read<T: bytemuck::Pod>(self, view: &[u8]) -> Result<Planes<T>, String> {
+    fn planar<T: bytemuck::Pod>(self, view: &[u8]) -> Result<Planes<T>, String> {
         let (y, c) = self.planes();
         let (y, c) = (y as usize, c as usize);
         let row = (self.stride * self.sample) as usize;
@@ -115,14 +147,9 @@ impl Layout {
     }
 }
 
-// Count both copies, including padded rows. At 4K even three 10-bit pairs fit;
-// at 8K only one does. The tiny uniform is constant for a given output.
-const RING_BYTES: u64 = 256 << 20;
-const SLOTS: usize = 3;
-
 impl Layout {
     pub(crate) fn slots(self, budget: u64) -> usize {
-        (budget.min(RING_BYTES) / self.size() / 2).min(SLOTS as u64) as usize
+        (budget.min(RING_BYTES) / self.size() / 2).min(RING_SLOTS as u64) as usize
     }
 }
 
@@ -160,11 +187,11 @@ impl YuvPipe {
     pub(crate) fn reserve(&self, layout: Layout) -> Option<Slot<'_>> {
         let mut ring = self.ring.lock().ok()?;
         let bytes = layout.size().checked_mul(2)?;
-        if ring.busy >= SLOTS || bytes > RING_BYTES.saturating_sub(ring.busy_bytes) {
+        if ring.busy >= RING_SLOTS || bytes > RING_BYTES.saturating_sub(ring.busy_bytes) {
             return None;
         }
         let buffers = ring.free.iter().position(|b| b.out.size() == layout.size()).map(|i| ring.free.swap_remove(i));
-        while ring.busy + ring.free.len() >= SLOTS || ring.bytes() + bytes > RING_BYTES {
+        while ring.busy + ring.free.len() >= RING_SLOTS || ring.bytes() + bytes > RING_BYTES {
             ring.free.pop()?;
         }
         ring.busy += 1;
@@ -207,36 +234,50 @@ pub(crate) struct Pending<'a> {
 }
 
 impl Pending<'_> {
-    pub(crate) fn finish(mut self, g: &crate::GpuContext) -> Option<Frame420> {
+    #[cfg(test)]
+    fn finish(self, g: &crate::GpuContext) -> Option<Frame420> {
+        let PackedFrame::I420(p) = self.packed(g)? else { return None };
+        Some(p)
+    }
+
+    pub(crate) fn packed(mut self, g: &crate::GpuContext) -> Option<PackedFrame> {
         let l = self.slot.layout;
         g.transfers.count(false, l.size() as usize);
-        let planes = g
-            .read_queued(self.map, |view| Ok(if l.sample == 2 { Frame420::Bits10(l.read(view)?) } else { Frame420::Bits8(l.read(view)?) }))
-            .map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 readback: {err}"))
-            .ok()?;
+        let planes = g.read_queued(self.map, |view| l.read(view)).map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 readback: {err}")).ok()?;
+        g.check_health().ok()?;
         self.slot.reusable = true;
         Some(planes)
     }
 }
 
 /// Record the conversion of `img` over `bg` and submit it.
-pub(crate) fn start<'a>(e: &mut Enc, mut slot: Slot<'a>, img: &GpuImage, bg: [f32; 3], to: Yuv420) -> Option<Pending<'a>> {
+pub(crate) fn start<'a>(e: &mut Enc, mut slot: Slot<'a>, img: &GpuImage, bg: [f32; 3]) -> Option<Pending<'a>> {
     let (w, h) = (img.width, img.height);
     let g = e.g;
     let yp = slot.pipe;
     let layout = slot.layout;
-    if (w, h) != (layout.w, layout.h) || (to.codes == Codes420::Ten) != (layout.sample == 2) {
+    if (w, h) != (layout.w, layout.h) {
         return None;
     }
     let size = layout.size();
     let mut params = [0u8; 32];
     // (the flags of `yuv.wgsl`)
-    let codes = match to.codes {
-        Codes420::Eight => 0,
-        Codes420::Ten => 1,
-        Codes420::EightMean => 2,
+    let mode = |mode| match mode {
+        RgbaMode::Over => 0,
+        RgbaMode::Straight => 32,
+        RgbaMode::Premultiplied => 64,
+        RgbaMode::Matte => 128,
     };
-    let flags = codes | (u32::from(to.dither) << 2);
+    let format = match layout.to.sink {
+        Sink::I420(Codes420::Eight) => 0,
+        Sink::I420(Codes420::Ten) => 1,
+        Sink::I420(Codes420::EightMean) => 2,
+        Sink::Nv12 => 8,
+        Sink::P010 => 8 | 1,
+        Sink::Vp9Alpha { premultiplied } => 2 | 16 | mode(if premultiplied { RgbaMode::Premultiplied } else { RgbaMode::Straight }),
+        Sink::Rgba8(m) => 256 | mode(m),
+    };
+    let flags = format | (u32::from(layout.to.dither) << 2);
     for (i, v) in [w, h, layout.stride, flags].into_iter().enumerate() {
         params[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
     }
@@ -244,10 +285,17 @@ pub(crate) fn start<'a>(e: &mut Enc, mut slot: Slot<'a>, img: &GpuImage, bg: [f3
         params[16 + i * 4..16 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
     }
     if slot.buffers.as_ref().is_none_or(|b| b.params != params) {
-        // The uniform includes the background, depth and dither mode. No texture or
-        // bind group survives the submission, so the compositor can recycle its canvas.
-        slot.buffers = None;
+        // Reuse both large buffers even when a second export with different
+        // parameters gets this slot. Only the small uniform needs replacing.
         let buffers = crate::context::init_resource(&g.device, "yuv420 buffers", || {
+            let uniform = g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("yuv420 params"),
+                contents: &params,
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            if let Some(old) = slot.buffers.take() {
+                return Buffers { uniform, params, ..old };
+            }
             let out = g.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("yuv420 out"),
                 size,
@@ -259,11 +307,6 @@ pub(crate) fn start<'a>(e: &mut Enc, mut slot: Slot<'a>, img: &GpuImage, bg: [f3
                 size,
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
-            });
-            let uniform = g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("yuv420 params"),
-                contents: &params,
-                usage: wgpu::BufferUsages::UNIFORM,
             });
             Buffers { out, staging, uniform, params }
         })
@@ -304,7 +347,7 @@ pub(crate) mod tests {
     use effectcraft_raster::Image;
     use effectcraft_raster::yuv::{Codes420, Frame420, Yuv420};
 
-    use super::Layout;
+    use super::{Layout, PackedFrame, Request, RgbaMode, Sink};
     use crate::context::Enc;
 
     /// Every way an encoder takes its planes, below and above 8 bpc.
@@ -316,7 +359,7 @@ pub(crate) mod tests {
     pub(crate) fn convert(g: &crate::Gpu, yp: &super::YuvPipe, img: &Image, bg: [f32; 3], to: Yuv420) -> Option<Frame420> {
         let src = g.ctx.upload_image(img).expect("upload");
         let slot = yp.reserve(Layout::new(src.width, src.height, to, &g.ctx.device.limits())?)?;
-        super::start(&mut Enc::new(&g.ctx), slot, &src, bg, to)?.finish(&g.ctx)
+        super::start(&mut Enc::new(&g.ctx), slot, &src, bg)?.finish(&g.ctx)
     }
 
     /// Premultiplied noise with some out-of-range values, opaque pixels, exact 8-bit levels and
@@ -397,6 +440,97 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn packed_sinks_match_the_finished_image() {
+        let Some(g) = crate::tests::gpu() else { return };
+        let yp = super::YuvPipe::new(&g.ctx.device).unwrap();
+        let bg = [0.1, 0.7, 0.4];
+        for (w, h) in [(1, 1), (17, 7), (130, 34)] {
+            let mut img = noise(w, h, 9);
+            for (p, a) in img.data.iter_mut().zip([f32::NAN, 0.5, 0.0, 0.1, 1.1, -0.2]) {
+                *p = [0.1, 0.3, 0.45, a];
+            }
+            let src = g.ctx.upload_image(&img).unwrap();
+            for sink in [
+                Sink::Vp9Alpha { premultiplied: false },
+                Sink::Vp9Alpha { premultiplied: true },
+                Sink::Nv12,
+                Sink::P010,
+                Sink::Rgba8(RgbaMode::Straight),
+                Sink::Rgba8(RgbaMode::Premultiplied),
+                Sink::Rgba8(RgbaMode::Over),
+                Sink::Rgba8(RgbaMode::Matte),
+            ] {
+                for dither in [false, true] {
+                    let to = Request { sink, dither };
+                    let layout = Layout::new(w, h, to, &g.ctx.device.limits());
+                    if matches!(sink, Sink::Nv12 | Sink::P010) && (w | h) & 1 != 0 {
+                        assert!(layout.is_none() && to.convert(&img, bg).is_none());
+                        continue;
+                    }
+                    let slot = yp.reserve(layout.unwrap()).unwrap();
+                    let before = g.ctx.transfer_stats();
+                    let got = super::start(&mut Enc::new(&g.ctx), slot, &src, bg).unwrap().packed(&g.ctx).unwrap();
+                    let after = g.ctx.transfer_stats();
+                    assert_eq!(after.readbacks - before.readbacks, 1);
+                    assert_eq!(after.readback_bytes - before.readback_bytes, sink.buffer_bytes(w, h).unwrap());
+                    let want = to.convert(&img, bg).unwrap();
+                    if g.ctx.software {
+                        assert_eq!(got, want, "{w}x{h} {to:?}");
+                    }
+                    match (got, want) {
+                        (PackedFrame::Vp9Alpha { colour, alpha }, PackedFrame::Vp9Alpha { colour: reference, alpha: a }) => {
+                            assert_eq!(alpha, a);
+                            assert_eq!(alpha[0], 0);
+                            assert_parity(g, &Frame420::Bits8(colour), &Frame420::Bits8(reference), 0.001, "VP9 colour");
+                        }
+                        (PackedFrame::Nv12 { y, uv }, PackedFrame::Nv12 { y: luma, uv: chroma }) => {
+                            assert_eq!((y.len(), uv.len()), (luma.len(), chroma.len()));
+                            assert!(y.iter().chain(&uv).zip(luma.iter().chain(&chroma)).all(|(a, b)| a.abs_diff(*b) <= 1));
+                        }
+                        (PackedFrame::P010 { y, uv }, PackedFrame::P010 { y: luma, uv: chroma }) => {
+                            assert_eq!((y.len(), uv.len()), (luma.len(), chroma.len()));
+                            assert!(y.iter().chain(&uv).zip(luma.iter().chain(&chroma)).all(|(a, b)| a & 63 == 0 && a.abs_diff(*b) <= 4 << 6));
+                        }
+                        (PackedFrame::Rgba8(px), PackedFrame::Rgba8(reference)) => {
+                            assert_eq!(px.len(), reference.len());
+                            for (a, b) in px.chunks_exact(4).zip(reference.chunks_exact(4)) {
+                                assert_eq!(a[3], b[3]);
+                                assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 1));
+                            }
+                        }
+                        _ => panic!("wrong sink for {to:?}"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_slot_changes_format_without_reallocating_or_dithering_alpha() {
+        let Some(g) = crate::tests::gpu() else { return };
+        let yp = super::YuvPipe::new(&g.ctx.device).unwrap();
+        let mut img = Image::new(255, 3);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            let tie = ((i % 255) as f32 + 0.5) / 255.0;
+            p[3] = [tie.next_down(), tie, tie.next_up()][i / 255];
+        }
+        let src = g.ctx.upload_image(&img).unwrap();
+        let submit = |dither| {
+            let to = Request { sink: Sink::Vp9Alpha { premultiplied: dither }, dither };
+            let layout = Layout::new(img.width, img.height, to, &g.ctx.device.limits()).unwrap();
+            super::start(&mut Enc::new(&g.ctx), yp.reserve(layout).unwrap(), &src, [0.0; 3]).unwrap()
+        };
+        let first = submit(false);
+        let buffer = first.slot.buffers.as_ref().unwrap().staging.clone();
+        let PackedFrame::Vp9Alpha { alpha, .. } = first.packed(&g.ctx).unwrap() else { panic!("missing alpha") };
+        assert!(alpha.iter().copied().eq(img.to_rgba8().chunks_exact(4).map(|p| p[3])));
+        let second = submit(true);
+        assert_eq!(second.slot.buffers.as_ref().unwrap().staging, buffer);
+        let PackedFrame::Vp9Alpha { alpha: other, .. } = second.packed(&g.ctx).unwrap() else { panic!("missing alpha") };
+        assert_eq!(alpha, other);
+    }
+
+    #[test]
     fn plane_slots_include_both_padded_buffers_and_shrink_at_8k() {
         let ten = Yuv420::from(Codes420::Ten);
         let layout = |w, h| Layout::new(w, h, ten, &wgpu::Limits::default()).unwrap();
@@ -421,7 +555,7 @@ pub(crate) mod tests {
                 let img = noise(97, 61, seed);
                 let src = g.ctx.upload_image(&img).unwrap();
                 let slot = yp.reserve(layout).expect("free ring slot");
-                let p = super::start(&mut Enc::new(&g.ctx), slot, &src, bg, to).unwrap();
+                let p = super::start(&mut Enc::new(&g.ctx), slot, &src, bg).unwrap();
                 (p, to.over(&img, bg))
             };
             let mut pending = std::collections::VecDeque::new();
@@ -444,6 +578,48 @@ pub(crate) mod tests {
             assert_eq!(yp.bytes(), 0, "trimmed slots must not repopulate the pool");
             assert!(g.ctx.check_health().is_ok());
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn loss_with_mixed_exports_outstanding_discards_the_whole_ring() {
+        let Some(_) = crate::tests::gpu() else { return };
+        let g = crate::Gpu::try_headless().unwrap();
+        let yp = super::YuvPipe::new(&g.ctx.device).unwrap();
+        let img = g.ctx.upload_image(&noise(64, 32, 7)).unwrap();
+        let submit = |sink| {
+            let to = Request { sink, dither: true };
+            let slot = yp.reserve(Layout::new(64, 32, to, &g.ctx.device.limits())?)?;
+            super::start(&mut Enc::new(&g.ctx), slot, &img, [0.0; 3])
+        };
+        let a = submit(Sink::Vp9Alpha { premultiplied: false }).unwrap();
+        let b = submit(Sink::P010).unwrap();
+        let c = submit(Sink::Nv12).unwrap();
+        assert!(submit(Sink::Nv12).is_none());
+        drop(b);
+        let d = submit(Sink::Rgba8(RgbaMode::Straight)).unwrap();
+        g.ctx.device_failure_notifier()("test device loss".into());
+        for pending in [c, a, d] {
+            assert!(pending.packed(&g.ctx).is_none());
+        }
+        assert_eq!(yp.bytes(), 0);
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn unwind_with_a_pending_map_releases_its_slot() {
+        let Some(g) = crate::tests::gpu() else { return };
+        let yp = super::YuvPipe::new(&g.ctx.device).unwrap();
+        let layout = Layout::new(64, 32, Yuv420::default(), &g.ctx.device.limits()).unwrap();
+        let img = g.ctx.upload_image(&noise(64, 32, 7)).unwrap();
+        let pending = super::start(&mut Enc::new(&g.ctx), yp.reserve(layout).unwrap(), &img, [0.0; 3]).unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _pending = pending;
+            panic!("producer unwound");
+        }));
+        assert!(result.is_err());
+        assert_eq!(yp.bytes(), 0);
+        assert!(yp.reserve(layout).is_some());
     }
 
     #[test]
@@ -527,11 +703,10 @@ mod accel_tests {
         }
     }
 
-    /// A whole export of an encoder that takes planes reads back 1.5 bytes a pixel, 3 at 10 bits
-    /// (12.4 and 24.9 MB at 4K): one frame that comes back as RGBA f32 (16 bytes) breaks the bound.
+    /// The bounds below are in half-bytes per pixel. One float readback breaks them.
     #[test]
     fn packed_exports_read_back_only_their_planes() {
-        use effectcraft_export::render_queue::{CodecProfile, OutputFormat, OutputModule, RenderSettings, TimeSpan};
+        use effectcraft_export::render_queue::{Channels, CodecProfile, OutputFormat, OutputModule, RenderSettings, TimeSpan, WebmVideoCodec};
         let Some(g) = crate::tests::gpu() else { return };
         let (w, h, frames) = (128, 64, 20);
         let mut s = scene(w, h);
@@ -543,11 +718,20 @@ mod accel_tests {
         comp.layers[1].in_point = rate.tick_of(18);
         s.p.settings.gpu_acceleration = true;
         let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
-        for (format, profile, bytes) in
-            [(OutputFormat::H264, CodecProfile::Main, 3), (OutputFormat::Hevc, CodecProfile::Main, 3), (OutputFormat::Hevc, CodecProfile::Main10, 6)]
-        {
+        for (format, profile, bytes) in [
+            (OutputFormat::H264, CodecProfile::Main, 3),
+            (OutputFormat::Hevc, CodecProfile::Main, 3),
+            (OutputFormat::Hevc, CodecProfile::Main10, 6),
+            (OutputFormat::WebM, CodecProfile::Main, 5),
+            (OutputFormat::Uncompressed, CodecProfile::Main, 8),
+            (OutputFormat::ProRes, CodecProfile::Main, 8),
+        ] {
             let mut output = OutputModule::for_format(format);
             output.codec.profile = profile;
+            if format == OutputFormat::WebM {
+                output.webm_codec = WebmVideoCodec::Vp9;
+                output.channels = Channels::Rgba;
+            }
             let renderer = std::sync::Mutex::new(Some(Backend::Gpu));
             let job = effectcraft_export::Job {
                 project: &s.p,
