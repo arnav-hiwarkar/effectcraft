@@ -505,7 +505,7 @@ mod tests {
             let mut job = job(project, id, &settings, &output);
             job.options.caches = Some(crate::JobCaches { cpu: &cache, gpu: &cache });
             job.expr = Some(&Unused);
-            cards(&Cx::new(&job), None, &[0])
+            cards(&Cx::new(&job), None, &[0], None)
         };
         let poses = proof(&project).unwrap();
         let image = Grid::new(3840, 2160, &[], &poses[0]).image(&poses[0], Pipe::of(&project.settings));
