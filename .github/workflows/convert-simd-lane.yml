@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 12
+          fetch-depth: 24
       - run: |
           lscpu
           rustc -Vv
@@ -80,4 +80,9 @@ jobs:
               }
           }
           RS
-          cargo test --locked -p effectcraft-raster --lib paired_screen -- --nocapture
+          cargo test --release --locked -p effectcraft-raster --lib -- --nocapture
+          exe=$(find target/release/deps -type f -executable -name 'effectcraft_raster-*' -print -quit)
+          objdump -Cd "$exe" | awk '
+             /^[[:xdigit:]]+ <.*>:/ {name=$0; seen=0}
+             /vdivps .*%ymm|fdiv[[:space:]]+v[[:digit:]]+\.4s/ && !seen && name ~ /pulp|yuv/ {print name;print $0;seen=1}
+          '
