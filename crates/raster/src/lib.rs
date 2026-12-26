@@ -608,7 +608,9 @@ impl Image {
         });
     }
 
-    fn blend_span(d: &mut [Px], s: &[Px], (x0, y): (usize, usize), mode: BlendMode, opacity: f32, seed: u32) {
+    /// Blend one premultiplied source span at its absolute canvas coordinates.
+    /// The origin anchors both Dissolve modes even when the row is cropped.
+    pub fn blend_span(d: &mut [Px], s: &[Px], (x0, y): (usize, usize), mode: BlendMode, opacity: f32, seed: u32) {
         for (i, (dst, &sample)) in d.iter_mut().zip(s).enumerate() {
             let mut sp = sample;
             if sp[3] <= 0.0 && !mode.is_stencil() {

@@ -33,6 +33,7 @@ mod raster_clip;
 mod remap;
 mod roi;
 mod shape_effects;
+mod solid_matte;
 mod stretch_limits;
 mod styles;
 mod time;

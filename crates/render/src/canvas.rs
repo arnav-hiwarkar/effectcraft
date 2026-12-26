@@ -250,6 +250,23 @@ impl Canvas {
         self.px.as_deref_mut()
     }
 
+    /// A pointwise draw that rounds its own 8 bpc output can write inside
+    /// the retained window. Return its real stride and origin via the rect.
+    pub(crate) fn byte_window_for(&mut self, area: PxRect) -> Option<(PxRect, &mut [[u8; 4]])> {
+        let window = self.window.unwrap_or(PxRect { x0: 0, y0: 0, x1: self.width, y1: self.height });
+        if self.img.is_some() || window.intersect(area) != area {
+            return None;
+        }
+        self.draw_waiting(None);
+        if self.img.is_some() {
+            return None;
+        }
+        let pixels = ((window.x1 - window.x0) as usize).checked_mul((window.y1 - window.y0) as usize)?;
+        let base = self.shared.take();
+        let bytes = self.px.get_or_insert_with(|| base.map_or_else(|| vec![[0; 4]; pixels], Arc::unwrap_or_clone));
+        Some((window, bytes))
+    }
+
     /// Is every pixel (of `part`, when only that is drawn) opaque?
     pub fn is_opaque(&mut self, part: Option<PxRect>) -> bool {
         // A retained tile is not evidence for the full picture, and its

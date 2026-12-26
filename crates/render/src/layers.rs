@@ -1,4 +1,5 @@
 pub(crate) mod content;
+mod matte_solid;
 mod stencil;
 mod style_crop;
 mod unseen;
@@ -974,6 +975,11 @@ impl<'a> Renderer<'a> {
                 *canvas = accumulated;
             }
             return Region::Full;
+        }
+        if layer.track_matte.is_some()
+            && let Some(changed) = self.draw_matted_solid(ctx, layer, canvas, opacity)
+        {
+            return changed;
         }
         if self.clip.is_some()
             && let Some(changed) = self.draw_clipped_solid(ctx, layer, canvas, opacity, blank)
