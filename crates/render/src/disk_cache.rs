@@ -1640,7 +1640,7 @@ impl DiskCache {
 
     /// An entry's payload and its header's format byte.
     fn read_entry(&self, kind: Kind, key: u128) -> Option<(u8, Vec<u8>)> {
-        let entry = self.load(kind, key, &mut Vec::new()).map(|(format, payload)| (format, payload.to_vec()));
+        let entry = self.load(kind, key, &mut Vec::new(), None).map(|(format, payload)| (format, payload.to_vec()));
         match &entry {
             Some(_) => self.hit(kind, key),
             None => _ = self.misses.fetch_add(1, Ordering::Relaxed),
@@ -1652,13 +1652,17 @@ impl DiskCache {
     /// pieces, a damaged file is deleted and a missing one forgotten.
     /// Borrow the verified payload from the caller's buffer so checked reads can
     /// decode directly, without copying the compressed frame and dependency list.
-    fn load<'a>(&self, kind: Kind, key: u128, data: &'a mut Vec<u8>) -> Option<(u8, &'a [u8])> {
+    fn load<'a>(&self, kind: Kind, key: u128, data: &'a mut Vec<u8>, max_bytes: Option<u64>) -> Option<(u8, &'a [u8])> {
         if !self.contains(kind, key) {
             return None;
         }
         let path = self.path(kind, key);
         let t0 = web_time::Instant::now();
-        let Ok(bytes) = std::fs::read(&path) else {
+        let bytes = match max_bytes {
+            Some(limit) => read_bounded(&path, limit),
+            None => std::fs::read(&path).ok(),
+        };
+        let Some(bytes) = bytes else {
             if kind != Kind::Encoded {
                 self.forget(kind, key);
             }
@@ -1698,6 +1702,18 @@ impl DiskCache {
         virtual_id: Option<VirtualFileId<'_>>,
         decode: impl FnOnce(&[u8]) -> Option<T>,
     ) -> Option<(T, ReadFiles)> {
+        self.get_checked_with_limit(kind, key, format, virtual_id, None, decode)
+    }
+
+    fn get_checked_with_limit<T>(
+        &self,
+        kind: Kind,
+        key: u128,
+        format: u8,
+        virtual_id: Option<VirtualFileId<'_>>,
+        max_bytes: Option<u64>,
+        decode: impl FnOnce(&[u8]) -> Option<T>,
+    ) -> Option<(T, ReadFiles)> {
         let miss = || {
             self.misses.fetch_add(1, Ordering::Relaxed);
             None
@@ -1706,7 +1722,7 @@ impl DiskCache {
         // check below, and a drop may start meanwhile)
         let drops = self.drops_now();
         let mut data = Vec::new();
-        let Some((found, payload)) = self.load(kind, key, &mut data) else { return miss() };
+        let Some((found, payload)) = self.load(kind, key, &mut data, max_bytes) else { return miss() };
         if found != format {
             let other_frame_format = kind == Kind::Frame && (found == FORMAT_RGBA8_FILES || found == FORMAT_F16_FILES);
             if !other_frame_format {
@@ -2223,6 +2239,27 @@ impl DiskCache {
         self.get_checked(Kind::Encoded, key, FORMAT_ENCODED_FILES, None, |body| decode_unit(body.strip_prefix(&key.to_le_bytes())?)).map(|(unit, _)| unit)
     }
 
+    /// Size hint for scheduling encoded reads. A replacement can change this
+    /// before the read, so the reader also checks its own open file.
+    pub fn encoded_bytes(&self, key: u128) -> Option<u64> {
+        self.index.lock().ok()?.map.get(&(Kind::Encoded, key)).map(|entry| entry.bytes)
+    }
+
+    /// Read within a batch's file allowance. Validate the expected packet
+    /// count and total payload before allocating any packet buffers.
+    pub fn get_encoded_with_limits(&self, key: u128, max_file: u64, packets: usize, max_payload: usize) -> Option<EncodedUnit> {
+        self.get_checked_with_limit(Kind::Encoded, key, FORMAT_ENCODED_FILES, None, Some(max_file), |body| {
+            let bytes = body.strip_prefix(&key.to_le_bytes())?;
+            let count = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
+            let headers = packets.checked_mul(13)?.checked_add(4)?;
+            if count != packets || bytes.len().checked_sub(headers)? > max_payload || *bytes.get(8)? != 1 {
+                return None;
+            }
+            decode_unit(bytes)
+        })
+        .map(|(unit, _)| unit)
+    }
+
     /// Whether [`DiskCache::get_encoded`] has a piece, by the head of its entry: its source files
     /// are looked at, its key and packets are not. (It may be gone or found damaged when it is
     /// read.)
@@ -2549,6 +2586,23 @@ fn encode_unit(unit: &EncodedUnit) -> Vec<u8> {
     out
 }
 
+/// Charge the actual file before allocation. Detect both short reads and
+/// growth without ever extending the buffer beyond the scheduled amount.
+fn read_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > limit {
+        return None;
+    }
+    let len = usize::try_from(meta.len()).ok()?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).ok()?;
+    bytes.resize(len, 0);
+    file.read_exact(&mut bytes).ok()?;
+    (file.read(&mut [0]).ok()? == 0).then_some(bytes)
+}
+
 /// The piece [`encode_unit`] wrote; `None` when it is damaged.
 fn decode_unit(p: &[u8]) -> Option<EncodedUnit> {
     fn take<'a>(p: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
@@ -2560,8 +2614,12 @@ fn decode_unit(p: &[u8]) -> Option<EncodedUnit> {
         Some(u32::from_le_bytes(take(p, 4)?.try_into().ok()?))
     }
     let mut p = p;
-    let count = number(&mut p)?;
+    let count = number(&mut p)? as usize;
+    if count > p.len() / 13 {
+        return None;
+    }
     let mut packets = Vec::new();
+    packets.try_reserve_exact(count).ok()?;
     for _ in 0..count {
         let len = number(&mut p)? as usize;
         let key = match take(&mut p, 1)? {
@@ -2571,7 +2629,11 @@ fn decode_unit(p: &[u8]) -> Option<EncodedUnit> {
         };
         let offset = number(&mut p)? as i32;
         let after = number(&mut p)?;
-        packets.push(EncodedPacket { data: take(&mut p, len)?.to_vec(), key, offset, after });
+        let payload = take(&mut p, len)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(len).ok()?;
+        data.extend_from_slice(payload);
+        packets.push(EncodedPacket { data, key, offset, after });
     }
     (p.is_empty() && !packets.is_empty()).then_some(EncodedUnit { packets })
 }

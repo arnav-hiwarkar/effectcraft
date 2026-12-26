@@ -223,3 +223,23 @@ fn refused_replacements_leave_a_good_piece_readable() {
     dc.flush();
     assert_eq!(dc.get_encoded(1), Some(unit(1)));
 }
+
+#[test]
+fn a_read_reservation_cannot_expand_when_an_encoded_piece_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path(), 1 << 20).unwrap();
+    let files = ReadFiles::default();
+    store(&dc, 1, 1, &files);
+    let booked = dc.encoded_bytes(1).unwrap();
+    let mut larger = unit(2);
+    larger.packets.push(EncodedPacket { data: vec![3; 128], key: false, offset: -1, after: 2 });
+    assert!(dc.put_encoded(1, larger.clone(), &files, dc.drop_generation(), SystemTime::now()));
+    dc.flush();
+    let actual = dc.encoded_bytes(1).unwrap();
+    assert!(actual > booked);
+    assert!(dc.get_encoded_with_limits(1, booked, 2, larger.len()).is_none());
+    assert!(dc.get_encoded_with_limits(1, actual, 1, larger.len()).is_none());
+    assert!(dc.get_encoded_with_limits(1, actual, 2, larger.len() - 1).is_none());
+    // A failed read never unlinks a later publication.
+    assert_eq!(dc.get_encoded_with_limits(1, actual, 2, larger.len()), Some(larger));
+}
