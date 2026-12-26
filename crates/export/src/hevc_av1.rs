@@ -20,7 +20,7 @@ use effectcraft_raster::yuv::{Codes420, Frame420, Planes, Yuv420};
 use effectcraft_time::FrameRate;
 
 use crate::encode::priors::{Priors, Region};
-use crate::encode::{Codes, Input, Packet, Pixels, VideoEncoder};
+use crate::encode::{Codes, Input, Packet, Pixels, ReplayCodec, VideoEncoder};
 use crate::{ExportError, Result};
 
 fn enc_err(e: impl std::fmt::Display) -> ExportError {
@@ -352,13 +352,13 @@ impl VideoEncoder for Hevc<'_> {
     fn input(&self, depth: BitDepth) -> Input {
         if self.bits == 10 && depth != BitDepth::Bpc8 { Input::Main10 { share_with_gop: self.gop.is_some() } } else { Input::Yuv420(planes_of(self.bits)) }
     }
-    fn repeatable_interval(&self, depth: BitDepth) -> Option<u32> {
+    fn replay_codec(&self, keyint: u32, depth: BitDepth) -> Option<ReplayCodec> {
         let cfg = self.enc.config();
         // The exact pose proof covers the byte renderer. Main10 widens
         // those same colours deterministically. A deep render instead
         // converts float pixels directly and needs its own proof.
         let covered = self.bits == 8 || (self.bits == 10 && depth == BitDepth::Bpc8);
-        (covered && matches!(cfg.rate, craft_video::hevc::RateControl::ConstantQp(_))).then_some(cfg.keyint)
+        (covered && cfg.keyint == keyint && matches!(cfg.rate, craft_video::hevc::RateControl::ConstantQp(_))).then_some(ReplayCodec::Hevc)
     }
     fn shorten_unstarted(&mut self, end: u64) -> bool {
         // Only the optional picture cache depends on the movie length.
@@ -553,17 +553,42 @@ impl VideoEncoder for Av1 {
     fn input(&self, depth: BitDepth) -> Input {
         if self.bits == 10 && depth != BitDepth::Bpc8 { Input::Main10 { share_with_gop: false } } else { Input::Yuv420(planes_of(self.bits)) }
     }
+    fn replay_codec(&self, keyint: u32, depth: BitDepth) -> Option<ReplayCodec> {
+        // A shown key resets references and entropy state. Bitrate feedback
+        // survives a key, and held inter pictures have their own lane clock.
+        let cfg = self.enc.config();
+        if self.hold.is_some()
+            || depth != BitDepth::Bpc8
+            || self.bits != 8
+            || !self.w.is_multiple_of(2)
+            || !self.h.is_multiple_of(2)
+            || cfg.keyint != keyint
+            || !matches!(cfg.rate, craft_video::av1::RateControl::ConstantQ(_))
+        {
+            return None;
+        }
+        Some(ReplayCodec::Av1(self.enc.sequence_header_obu()))
+    }
     fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {
         self.encode_with_priors(pixels, index, None)
     }
     fn encode_shared(&mut self, pixels: &Arc<Pixels>, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
-        let packets = self.encode_with_priors(pixels, index, hints)?;
+        let packets = self.picture(pixels, index, hints, Some(pixels))?;
         if let Some(hold) = &mut self.hold {
             hold.bind(pixels);
         }
         Ok(packets)
     }
     fn encode_with_priors(&mut self, pixels: &Pixels, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
+        self.picture(pixels, index, hints, None)
+    }
+    fn flush(&mut self) -> Result<Vec<Packet>> {
+        Ok(vec![])
+    }
+}
+
+impl Av1 {
+    fn picture(&mut self, pixels: &Pixels, index: u64, hints: Option<&Priors>, owner: Option<&Arc<Pixels>>) -> Result<Vec<Packet>> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.widened_at = None;
@@ -585,12 +610,9 @@ impl VideoEncoder for Av1 {
             self.widened_at = Some(index);
         }
         if let Some(hold) = &mut self.hold {
-            hold.observe(index, &pk, &frame, &mut self.planes.buf);
+            hold.observe(index, &pk, frame, &mut self.planes.buf, owner);
         }
         Ok(vec![Packet { data: pk.data, key: pk.keyframe, cto: 0 }])
-    }
-    fn flush(&mut self) -> Result<Vec<Packet>> {
-        Ok(vec![])
     }
 }
 
@@ -599,6 +621,26 @@ mod tests {
     use effectcraft_raster::yuv::rgba_to_yuv420_bits;
 
     use super::*;
+
+    #[test]
+    fn av1_replay_requires_the_same_closed_cadence_without_hold_or_rate_history() {
+        let make = |width, profile, mode| {
+            let mut om = OutputModule::for_format(effectcraft_project::render_queue::OutputFormat::Av1);
+            om.codec.profile = profile;
+            om.codec.rate_control = mode;
+            om.keyframe_interval = 6;
+            let codes = Codes { primaries: 1, transfer: 1, matrix: 1 };
+            Av1::new(width, 32, FrameRate::new(30, 1), &om, codes).unwrap()
+        };
+        let mut encoder = make(32, CodecProfile::Main, RateControlMode::Quality);
+        assert!(encoder.replay_codec(6, BitDepth::Bpc8).is_some());
+        assert!(encoder.replay_codec(3, BitDepth::Bpc8).is_none());
+        encoder.hold = Some(hold::Hold::new(&encoder.enc, None, Default::default()).unwrap());
+        assert!(encoder.replay_codec(6, BitDepth::Bpc8).is_none());
+        assert!(make(32, CodecProfile::Main, RateControlMode::Bitrate).replay_codec(6, BitDepth::Bpc8).is_none());
+        assert!(make(32, CodecProfile::Main10, RateControlMode::Quality).replay_codec(6, BitDepth::Bpc8).is_none());
+        assert!(make(31, CodecProfile::Main, RateControlMode::Quality).replay_codec(6, BitDepth::Bpc8).is_none());
+    }
 
     #[test]
     fn held_words_follow_all_three_planes_and_release_the_input() {
