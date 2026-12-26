@@ -1,0 +1,375 @@
+warning: unused field `repository` in `workspace.package`
+  --> Cargo.toml:11:1
+   |
+11 | repository = "https://github.com/storytold/effectcraft"
+   | ^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_package_fields` is set to `warn` by default
+help: consider removing the field `workspace.package.repository`
+warning: workspace (manifest) generated 1 warning
+    Updating crates.io index
+warning: profile package spec `filmcraft-av1` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+warning: profile package spec `filmcraft-dnx` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-dng`
+warning: profile package spec `filmcraft-h264` in profile `dev` did not match any packages
+warning: profile package spec `filmcraft-hevc` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-geom`
+warning: profile package spec `filmcraft-vp9` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+   Compiling effectcraft-geom v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/geom)
+   Compiling effectcraft-color v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/color)
+   Compiling effectcraft-segment v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/segment)
+   Compiling effectcraft-psd v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/psd)
+   Compiling effectcraft-keyframe v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/keyframe)
+   Compiling effectcraft-raster v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/raster)
+   Compiling effectcraft-model v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/model)
+warning: unused import: `Px`
+ --> crates/raster/src/blur.rs:9:26
+  |
+9 | use crate::{Image, Mask, Px};
+  |                          ^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+   Compiling effectcraft-project v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/project)
+   Compiling effectcraft-text v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/text)
+   Compiling effectcraft-path v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/path)
+   Compiling effectcraft-svg v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/svg)
+   Compiling effectcraft-track v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/track)
+   Compiling effectcraft-pdf v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/pdf)
+   Compiling effectcraft-effects v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/effects)
+warning: method `at` is never used
+   --> crates/effects/src/noise3.rs:506:8
+    |
+504 | impl OctaveGrid {
+    | --------------- method in this implementation
+505 |     #[inline]
+506 |     fn at(&self, x: usize, y: usize, noise_type: u32) -> f32 {
+    |        ^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `effectcraft-raster` (lib) generated 1 warning (run `cargo fix --lib -p effectcraft-raster` to apply 1 suggestion)
+   Compiling effectcraft-render v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/render)
+   Compiling effectcraft-media v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/media)
+   Compiling effectcraft-export v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/export)
+warning: `effectcraft-effects` (lib) generated 1 warning
+    Finished `test` profile [unoptimized] target(s) in 2m 03s
+     Running unittests src/lib.rs (target/debug/build/effectcraft-export/3ee02f401a76fcf6/out/effectcraft_export-3ee02f401a76fcf6)
+
+running 123 tests
+test encode::tests::mov_window_keeps_errors_in_place_and_limits_large_frames ... ok
+test encode::tests::mov_batch_holds_to_the_cpu_cap_across_windows ... ok
+test encode::tests::parallel_encodes_take_turns_with_renders_under_a_cpu_cap ... ok
+test encode::tests::prores_samples_match_round_at_every_half_step_and_its_neighbours ... ok
+test encode::tests::mov_window_matches_serial_packets_in_frame_order ... ok
+test encode::tests::prores_planes_match_the_reference ... ok
+test encode::tests::yuv_of_primaries ... ok
+test exr_out::tests::chromaticities_are_written_only_when_given ... ok
+test encode::tests::yuv420_matches_the_reference ... ok
+test encode::tests::round_pos_is_round ... ok
+test exr_out::tests::half_clamps_over_range_samples_to_the_largest_half ... ok
+test exr_out::tests::short_data_is_padded_not_a_panic ... ok
+test exr_out::tests::the_default_matches_the_small_lossless_preset_byte_for_byte ... ok
+test hevc_av1::tests::codec_options_map_to_encoder_settings ... ok
+test hevc_av1::tests::full_cells_match_the_same_pixels_with_an_odd_border ... ok
+test hevc_av1::tests::hevc_budget_counts_held_planes_once_and_every_packet ... ok
+test exr_out::tests::every_compression_and_depth_round_trips ... ok
+test hevc_av1::tests::hevc_rejects_unbounded_or_incomplete_groups ... ok
+test hevc_av1::tests::hevc_stop_request_ends_the_replay_of_a_cached_prefix ... ok
+test hevc_av1::tests::ten_bit_half_codes_round_after_scaling ... ok
+test hevc_av1::tests::ten_bit_planes_scale_eight_bit_ones ... ok
+test out::diagnostic_goes_to_a_sink_outside_the_strict_budget ... ok
+test encode::tests::an_audio_mux_write_counts_as_writing ... ok
+test out::diagnostic_preserves_existing_log_access_and_refuses_read_only_logs ... ok
+test hevc_av1::tests::hevc_matches_continuous_encoding_across_gop_boundaries ... ok
+test out::diagnostic_replacing_a_hard_linked_log_keeps_its_mode ... ok
+test out::storage::cleanup_tests::cancellation_removes_new_outputs_and_cleanup_directories ... ok
+test out::diagnostic_replaces_a_link_instead_of_writing_through_it ... ok
+test out::storage::cleanup_tests::cleanup_rechecks_the_file_taken_from_the_output_name ... ok
+test out::storage::cleanup_tests::cleanup_preparation_failure_prevents_frame_creation ... ok
+test out::storage::cleanup_tests::cleanup_preserves_an_occupied_recovery_slot ... ok
+test out::storage::cleanup_tests::cleanup_reports_each_unverifiable_path ... ok
+test out::storage::cleanup_tests::cleanup_uses_the_reserved_directory_after_a_move ... ok
+test out::storage::cleanup_tests::failed_publication_reports_new_frames_in_a_moved_directory ... ok
+test out::storage::cleanup_tests::final_cleanup_leaves_no_reservations_in_shared_outputs_on_the_temp_volume ... ok
+test out::storage::cleanup_tests::failed_return_names_the_retained_successor_in_the_actual_directory ... ok
+test out::storage::cleanup_tests::final_cleanup_preserves_an_empty_successor_after_verification ... ok
+test out::storage::cleanup_tests::identity_failure_does_not_leave_a_frame_to_skip_on_retry ... ok
+test out::storage::cleanup_tests::identity_failure_does_not_remove_a_successor ... ok
+test out::storage::cleanup_tests::new_frames_reuse_one_private_cleanup_directory_per_folder ... ok
+test out::storage::cleanup_tests::final_cleanup_keeps_recovery_data_at_the_reported_path ... ok
+test out::storage::cleanup_tests::replaced_cleanup_directory_is_never_reused_or_removed ... ok
+test out::storage::publication_leaves_a_locked_file_alone ... ok
+test out::storage::cleanup_tests::strict_replacement_refuses_hard_linked_outputs ... ok
+test out::storage::publication_refuses_an_output_whose_name_moved ... ok
+test out::storage::publication_keeps_an_in_place_edit_made_while_rendering ... ok
+test out::storage::rollback_never_restores_through_a_hard_link ... ok
+test out::storage::rollback_retains_the_original_when_a_writer_holds_the_frame_lock ... ok
+test out::storage::rollback_keeps_an_in_place_edit_of_a_published_frame ... ok
+test out::storage::rollback_undoes_a_partial_write_whatever_it_left ... ok
+test out::storage::stop_between_replacements_restores_the_previous_frames ... ok
+test out::storage::tests::a_folder_alias_reuses_the_lock_the_job_already_holds ... ok
+test out::storage::tests::a_refused_export_cannot_replace_the_owners_log ... ok
+test out::storage::tests::a_strict_job_still_refuses_a_folder_it_cannot_read_or_lock_for_another_reason ... ok
+test out::storage::tests::a_strict_job_still_writes_where_the_filesystem_cannot_lock_directories ... ok
+test out::storage::tests::cancellation_leaves_a_successor_of_a_new_file_alone ... ok
+test out::storage::tests::a_strict_job_keeps_other_exports_out_of_its_folders_until_it_ends ... ok
+test out::storage::tests::cleanup_moves_back_a_directory_that_took_the_output_name ... ok
+test out::storage::tests::cleanup_accepts_shared_directory_modes ... ok
+test out::storage::tests::dropping_a_job_releases_a_folder_lock_even_with_a_duplicate_handle ... ok
+test out::storage::tests::existing_render_log_updates_preserve_its_mode ... ok
+test exr_out::tests::frames_are_scan_lines_with_the_chosen_compression ... ok
+test out::storage::tests::failed_render_log_rollback_does_not_report_a_stale_backup_path ... ok
+test out::storage::tests::failed_render_log_update_restores_the_same_inode_and_access ... ok
+test out::storage::tests::failed_render_log_rollback_keeps_a_private_recovery_copy ... ok
+test out::storage::tests::failed_staged_log_write_leaves_no_staging_directory ... ok
+test out::storage::tests::later_successor_rolls_back_an_already_published_frame ... ok
+test out::storage::tests::failed_rollback_keeps_the_original_bytes_after_output_directory_moves ... ok
+test out::storage::tests::new_and_symlink_replacing_logs_use_capped_creation_permissions ... ok
+test out::storage::tests::plain_exports_share_a_folder_but_keep_strict_jobs_out ... ok
+test out::storage::tests::new_log_stays_private_while_staged_then_publishes_and_cleans_up ... ok
+test out::storage::tests::replacement_preserves_inode_and_permissions_even_for_group_writable_files ... ok
+test out::strict_sink_budget_counts_unfinished_files_and_only_charges_growth ... ok
+test out::tests::sink_budget_charges_growth_across_files_and_refuses_delivery_past_it ... ok
+test out::storage::tests::rollback_reports_a_changed_destination_and_keeps_its_successor ... ok
+test pipeline::tests::a_cpu_cap_bounds_the_images_waiting_to_encode ... ok
+test pipeline::tests::a_cap_above_the_frame_count_renders_them_all ... ok
+test pipeline::tests::a_gpu_lost_after_the_start_is_reported_apart_from_the_initial_choice ... ok
+test pipeline::tests::a_job_that_chose_the_cpu_after_measuring_the_gpu_caps_its_frames ... ok
+test pipeline::tests::a_job_that_chose_the_cpu_is_not_capped ... ok
+test pipeline::tests::a_one_off_exports_caches_take_the_budget_it_is_given ... ok
+test pipeline::tests::a_small_first_batch_settles_the_renderer_before_emitting_frames ... ok
+test pipeline::tests::auto_cpu_frames_fit_half_the_free_memory ... ok
+test pipeline::tests::auto_gpu_frames_follow_the_memory_budget ... ok
+test out::storage::tests::diagnostic_new_log_honors_umask_and_caps_world_write ... ok
+test pipeline::tests::a_failing_frame_does_not_hold_up_the_rest ... ok
+test pipeline::tests::auto_gpu_frames_settle_after_the_first_gpu_frame ... ok
+test pipeline::tests::auto_leaves_out_a_conversion_both_compositors_need ... ok
+test pipeline::tests::cap_one_on_a_single_thread_does_not_deadlock ... ok
+test pipeline::tests::cpu_cap_holds_and_combines_with_the_gpu_cap ... ok
+test pipeline::tests::cpu_inflight_is_off_unless_a_positive_number ... ok
+test pipeline::tests::crop_and_pad ... ok
+test pipeline::tests::crop_resize_dimensions_match_the_output_module ... ok
+test pipeline::tests::crop_resize_zero_and_extreme_sizes_stay_bounded ... ok
+test pipeline::tests::dithered_premultiplied_colour_never_exceeds_alpha ... ok
+test pipeline::tests::encoding_is_not_capped_with_the_render ... ok
+test pipeline::tests::export_shares_exactly_the_layers_whose_switches_stay_the_same ... ok
+test pipeline::tests::frames_render_beside_the_encoder ... ok
+test pipeline::tests::capped_frames_keep_their_order ... ok
+test pipeline::tests::gpu_frames_come_from_the_environment_the_setting_or_auto ... ok
+test out::storage::tests::a_render_log_can_be_updated_again_while_processes_start ... ok
+test pipeline::tests::gpu_inflight_override_is_a_positive_number_or_ignored ... ok
+test pipeline::tests::high_quality_resize_matches_individual_samples_bit_for_bit ... ok
+test pipeline::tests::layers_render_once_per_job ... ok
+test pipeline::tests::software_only_projects_are_not_capped ... ok
+test pipeline::tests::the_cpu_cap_takes_over_once_the_gpu_stops ... ok
+test pipeline::tests::the_encoder_description_names_what_is_written ... ok
+test pipeline::tests::the_log_says_why_a_gpu_project_renders_on_the_cpu_and_on_which_adapter ... ok
+test pipeline::tests::weave_reuses_the_first_field_and_keeps_rows_the_second_cannot_supply ... ok
+test reuse::tests::motion_stops_reuse_but_a_hold_between_cuts_resets_it ... ok
+test reuse::tests::reuse_requires_one_worker_and_room_for_both_png_pairs ... ok
+test reuse::tests::unused_vector_capacity_counts_towards_the_pair_limit ... ok
+test tests::fit_crops_and_pads ... ok
+test tests::gif_dimension_limit_keeps_the_existing_unsupported_error ... ok
+test uncompressed::tests::argb_moves_alpha_first ... ok
+test uncompressed::tests::hostile_sizes_are_errors ... ok
+test uncompressed::tests::rgb_rows_are_padded_to_even_bytes ... ok
+test webm::tests::exports_past_4_gib_become_rf64_or_refuse_aiff ... ok
+test webm::tests::vints_and_ids ... ok
+test webm::tests::vp9_planes_are_craft_videos ... ok
+test pipeline::tests::gpu_frames_in_flight_respect_the_cap ... ok
+test pipeline::tests::frames_render_in_parallel_once_the_gpu_stops ... ok
+test pipeline::tests::auto_times_the_cpus_h264_frames_with_their_conversion ... ok
+
+test result: ok. 123 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.86s
+
+     Running tests/it/main.rs (target/debug/build/effectcraft-export/2a11acd1e3977eb1/out/it-2a11acd1e3977eb1)
+
+running 154 tests
+test av1_encoder::bench::bench_1080p_loop ... ignored
+test av1_encoder::bench::bench_intra ... ignored
+test av1_encoder::bench::bench_lavfi ... ignored
+test av1_encoder::bench::bench_rate_control ... ignored
+test av1_encoder::ffmpeg_oracle::libdav1d_decodes_1080p ... ok
+test av1_encoder::ffmpeg_oracle::libdav1d_decodes_bit_exact ... ok
+test av1_encoder::roundtrip::headers ... ok
+test av1_encoder::roundtrip::intra_8bit_smooth_high_quality ... ok
+test av1_encoder::roundtrip::noise_low_q_exact ... ok
+test av1_encoder::roundtrip::odd_size_inter ... ok
+test av1_encoder::roundtrip::odd_sizes_all_intra ... ok
+test av1_encoder::roundtrip::ten_bit_inter ... ok
+test banding::a_16_bpc_gradient_export_is_dithered ... ok
+test banding::the_export_is_the_same_every_time ... ok
+test banding::the_render_color_depth_reaches_the_render ... ok
+test export_timing::a_failed_export_logs_its_timing_line_too ... ok
+test export_timing::a_failed_write_keeps_its_time_in_the_log ... ok
+test av1_encoder::roundtrip::inter_moving_pattern ... ok
+test export_timing::a_movie_export_reports_where_the_time_went ... ok
+test export_timing::a_stopped_export_has_a_summary_without_a_frame_count ... ok
+test export_timing::an_image_sequence_says_the_stages_are_measured_together ... ok
+test export_timing::gif_and_webm_time_the_stages_they_have ... ok
+test exr_scene_linear::eight_bit_stills_are_unchanged ... ok
+test exr_scene_linear::exr_alpha_only_is_raw_alpha ... ok
+test exr_scene_linear::exr_clip_with_srgb_output_is_unchanged ... ok
+test exr_scene_linear::exr_decodes_pq_and_hlg_outputs ... ok
+test exr_scene_linear::exr_decodes_with_the_output_curve ... ok
+test exr_scene_linear::exr_default_is_rec709_chromaticities ... ok
+test exr_scene_linear::exr_holds_scene_linear_values_in_output_primaries ... ok
+test av1_encoder::roundtrip::bitrate_mode_tracks_target ... ok
+test exr_scene_linear::exr_writes_the_output_spaces_chromaticities ... ok
+test frame_reuse::held_frames_match_frames_made_one_by_one ... ok
+test frame_reuse::png_reuse_survives_misses_separated_by_hits ... ok
+test frame_reuse::repeated_pngs_match_fresh_files_across_skips_and_a_cut ... ok
+test frame_reuse::repeated_prores_samples_match_fresh_movies_with_pcm_across_profiles ... ok
+test h264_gpu_yuv::accelerator_planes_encode_like_the_cpu_conversion ... ok
+test h264_gpu_yuv::deferred_accelerators_keep_the_pass_based_path ... ok
+test exr_scene_linear::exr_ignores_compand_and_tone_mapping ... ok
+test h264_gpu_yuv::every_420_encoder_takes_the_accelerators_planes ... ok
+test h264_gpu_yuv::frames_the_accelerator_cannot_take_fall_back_to_rgba ... ok
+test h264_gpu_yuv::frames_after_the_accelerator_stops_render_on_the_cpu ... ok
+test h264_gpu_yuv::webm_cancellation_discards_one_batch_of_rendered_frames ... ok
+test h264_gpu_yuv::planes_above_8_bpc_are_dithered ... ok
+test export_timing::a_slow_sink_counts_as_writing_time_in_both_webm_paths ... ok
+test hevc_av1_roundtrip::cancelling_during_repeated_hevc_gops_discards_the_movie ... ok
+test hevc_av1_roundtrip::av1_mp4_roundtrip ... ok
+test hevc_av1_roundtrip::av1_webm_with_opus ... ok
+test hevc_av1_roundtrip::hevc_mp4_roundtrip ... ok
+test hevc_av1_roundtrip::hevc_main10_bitrate_mode ... ok
+test hevc_encoder::ffprobe_stream_info ... ok
+test hevc_av1_roundtrip::webm_low_bitrate_opus_modes ... ok
+test hevc_encoder::hvcc_layout ... ok
+test hevc_encoder::inter_8bit_moving_pattern ... ok
+test hevc_encoder::high_qp_deblocking ... ok
+test hevc_encoder::intra_8bit_quality_and_decoders ... ok
+test hevc_encoder::main10_round_trip ... ok
+test hevc_encoder::noise_low_qp ... ok
+test hevc_encoder::odd_dimensions_are_rejected ... ok
+test hevc_encoder::odd_multiple_sizes_and_cropping ... ok
+test hevc_encoder::qp_extremes ... ok
+test mov_audio_sample_positions::native_media_mov_pcm_work_area_preserves_44100_positions ... ok
+test mov_audio_sample_positions::native_media_mov_pcm_work_area_preserves_44117_positions ... ok
+test mov_audio_sample_positions::native_media_mov_pcm_work_area_preserves_48000_positions ... ok
+test mov_field_order::field_render_is_flagged_as_interlaced_in_mov_movies ... ok
+test movie_bytes::h264_movie_bytes_are_pinned ... ok
+test movie_bytes::prores_movie_bytes_are_pinned ... ok
+test movie_color::mp4_tags_describe_the_frames ... ok
+test hevc_encoder::long_gop_poc_wrap ... ok
+test ms_rounded_footage::millisecond_rounded_footage_keeps_its_rate_through_comp_and_render ... ok
+test hevc_encoder::bitrate_mode_hits_target ... ok
+test native_audio_sample_positions::native_media_wav_work_area_preserves_44100_positions ... ok
+test native_audio_sample_positions::native_media_wav_work_area_preserves_44117_positions ... ok
+test native_audio_sample_positions::native_media_wav_work_area_preserves_48000_positions ... ok
+test opus_roundtrip::chirp_mono ... ok
+test opus_roundtrip::ffmpeg_oracle_decodes_ogg_opus ... ok
+test opus_roundtrip::lowpass_noise_mono ... ok
+test opus_roundtrip::signal_after_silence_and_loud_transient ... ok
+test opus_roundtrip::silence_stays_silent ... ok
+test ms_rounded_footage::ntsc_and_variable_rate_footage_is_not_pulled_to_a_round_rate ... ok
+test opus_roundtrip::sine_440_mono ... ok
+test opus_roundtrip::stereo_128k_total ... ok
+test opus_roundtrip::stereo_distinct_channels ... ok
+test prores_color::hdr_renders_reimport_with_their_colours ... ok
+test opus_roundtrip::white_noise_mono ... ok
+test prores_color::prores_colr_describes_the_frames ... ok
+test render_settings::a_job_renders_on_one_compositor ... ok
+test ms_rounded_footage::a_clip_that_changes_rate_part_way_imports_at_the_standard_rate_it_starts_at ... ok
+test render_settings::alpha_only_and_premultiplied ... ok
+test render_settings::budgeted_render_log_does_not_replace_a_missing_composition_error ... ok
+test render_settings::budgeted_render_log_refusal_on_a_successful_render_is_reported ... ok
+test render_settings::cancelled_export_removes_only_files_it_opened ... ok
+test render_settings::cancelling_a_staged_movie_keeps_the_file_now_occupying_its_path ... ok
+test render_settings::crop_resize_preserves_pixels_when_the_cropped_size_is_requested ... ok
+test render_settings::crop_roi_and_resize ... ok
+test render_settings::deferred_audio_chooses_storage_after_mixing ... ok
+test render_settings::failed_or_panicked_export_removes_only_files_it_opened ... ok
+test render_settings::field_render_interleaves_two_times ... ok
+test render_settings::a_gpu_job_that_measures_no_faster_on_the_cpu_stays_on_the_gpu ... ok
+test render_settings::pulldown_follows_the_cadence ... ok
+test render_settings::render_logs ... ok
+test render_settings::renderer_choice_follows_the_measurement ... ok
+test render_settings::skip_existing_keeps_a_frame_in_the_overflow_folder ... ok
+test render_settings::solo_and_guide_layer_overrides ... ok
+test render_settings::storage_overflow_moves_files_to_the_overflow_folder ... ok
+test render_settings::strict_audio_chooses_storage_at_creation ... ok
+test render_settings::strict_export_publishes_replacements_only_after_the_last_draw ... ok
+test render_settings::strict_export_waits_for_success_before_delivering_files_to_a_sink ... ok
+test render_settings::strict_sink_budget_fails_a_module_that_would_hold_more_and_delivers_nothing ... ok
+test render_settings::wav_and_aiff_channels_and_formats ... ok
+test render_settings::wav_and_aiff_headers_are_byte_exact ... ok
+test render_settings::wav_and_aiff_keep_previous_audio_on_cancel_and_match_the_sink_on_success ... ok
+test roundtrip::cancel_stops_early ... ok
+test render_settings::a_transfer_bound_gpu_job_renders_on_the_cpu ... ok
+test roundtrip::exr_sequence_keeps_values_above_one ... ok
+test render_settings::gpu_cpu_and_measured_jobs_write_the_same_frames ... ok
+test roundtrip::exr_sequence_values_at_or_below_one_are_unchanged ... ok
+test roundtrip::gif_rgba_keeps_background_disposal_and_non_looping ... ok
+test roundtrip::gif_matches_the_former_encoder_byte_for_byte ... ok
+test roundtrip::gif_roundtrip ... ok
+test roundtrip::h264_odd_size_is_cropped_even ... ok
+test roundtrip::h264_mp4_roundtrip ... ok
+test roundtrip::image_sequences_roundtrip ... ok
+test roundtrip::movies_carry_resampled_footage_audio ... ok
+test roundtrip::movies_carry_audio ... ok
+test roundtrip::mp4_aac_omits_empty_sample_spans ... ok
+test roundtrip::mp4_aac_aligned_packet_edit ... ok
+test roundtrip::prores_4444_with_alpha ... ok
+test roundtrip::prores_alpha_final_run_is_present_in_exported_movies ... ok
+ProRes MOV roundtrip: fixture setup
+ProRes MOV roundtrip: native export
+ProRes MOV roundtrip: native probe
+ProRes MOV roundtrip: native decode frame 0
+ProRes MOV roundtrip: native decode frame 1
+ProRes MOV roundtrip: native decode frame 2
+ProRes MOV roundtrip: native decode frame 3
+ProRes MOV roundtrip: native decode frame 4
+ProRes MOV roundtrip: native decode frame 5
+ProRes MOV roundtrip: native decode frame 6
+ProRes MOV roundtrip: native decode frame 7
+ProRes MOV roundtrip: native decode frame 8
+ProRes MOV roundtrip: native decode frame 9
+ProRes MOV roundtrip: native decode frame 10
+ProRes MOV roundtrip: native decode frame 11
+ProRes MOV roundtrip: FFmpeg decode frame 0
+ProRes MOV roundtrip: ffprobe metadata
+ProRes MOV roundtrip: complete
+test roundtrip::prores_mov_roundtrip ... ok
+test roundtrip::exr_compressions_and_bit_depths_round_trip ... ok
+test roundtrip::rendered_aiff_imports_back ... ok
+test roundtrip::wav_and_aiff_audio_only ... ok
+test roundtrip::webm_with_alpha ... ok
+test targa_sequence::targa_sequence_round_trips_through_targa_import ... ok
+test targa_sequence::targa_sequence_writes_the_png_sequence_pixels ... ok
+test uncompressed_mov::uncompressed_rgb_odd_width ... ok
+test roundtrip::mp4_aac_partial_packet_edit ... ok
+test uncompressed_mov::uncompressed_rgba_straight ... ok
+test vp9_roundtrip::bench_720p ... ignored
+test roundtrip::webm_vp9_opus_roundtrip ... ok
+test vp9_roundtrip::ffmpeg_decodes_our_stream ... ok
+test uncompressed_mov::uncompressed_with_pcm_audio ... ok
+test vp9_roundtrip::ffmpeg_decodes_inter_frames_like_the_encoder ... ok
+test vp9_roundtrip::inter_frames_decode_exactly ... ok
+test vp9_roundtrip::inter_frames_with_tile_columns_decode_exactly ... ok
+test vp9_roundtrip::inter_psnr_rises_with_bitrate ... ok
+test vp9_roundtrip::lossless_is_exact_for_odd_sizes ... ok
+test vp9_roundtrip::inter_frames_are_much_smaller_than_intra ... ok
+test vp9_roundtrip::lossy_quality_and_size ... ok
+test vp9_roundtrip::wide_frames_use_tile_columns ... ok
+test webm_color::webm_red_decodes_red_through_the_labelled_matrix ... ok
+test webm_color::webm_colour_describes_the_frames ... ok
+test vp9_roundtrip::frames_never_end_in_a_superframe_marker ... ok
+test av1_encoder::roundtrip::bitrate_mode_is_accurate_over_many_groups ... ok
+
+test result: ok. 149 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 9.38s
+
+   Doc-tests effectcraft_export
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
