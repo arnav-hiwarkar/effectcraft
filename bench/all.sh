@@ -3,7 +3,7 @@
 D=$(dirname "$0"); mkdir -p $BENCH/proj $BENCH/out; L=/usr/lib/x86_64-linux-gnu
 R="timeout 900 python3 $D/run.py"
 [ -e $BENCH/cli-base ] || cp $BENCH/cli-all $BENCH/cli-base
-case $1 in draw-*) python3 $D/gen.py $BENCH/cli-base ${1#draw-};; *) python3 $D/gen.py $BENCH/cli-base;; esac
+G=$1; G=${G#*-}; case $1 in callers-*) ;; draw-*) python3 $D/gen.py $BENCH/cli-base ${1#draw-};; stack-*) case $G in vid) ps="vid0 vid1 vid3 vidadj3";; board) ps="board0 board1 board3 boardadj3";; clear) ps="clear0 clear1 clear3";; still) ps="still0 still3 key1 key3";; *) ps="moving levels";; esac; python3 $D/gen.py $BENCH/cli-base $ps;; *) python3 $D/gen.py $BENCH/cli-base;; esac
 case $1 in
 profile)
   P=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-*tools*/perf 2>/dev/null | head -1); P=${P:-perf}
@@ -36,6 +36,9 @@ all-*)
   for rep in 1 2 3; do for p in $ps; do for f in $fs; do for b in base basev2 all allv3; do $R $b cli-$b $p $f; done; done; done; done;;
 head-*)
   for rep in 1 2 3; do for f in h264 prores png; do for b in base all h264; do $R $b cli-$b ${1#head-} $f; done; done; done;;
+stack-*)
+  for rep in 1 2 3 4 5; do for f in png h264; do for p in $ps; do $R all cli-all $p $f; done; done; done
+  for p in $ps; do bash $D/all.sh callers-$p; $BENCH/cli-all render --project $BENCH/proj/$p.ecproj --comp Main --out "$BENCH/out/y_[#####].png" --format png >/dev/null 2>&1; cp $BENCH/out/y_*30.png $BENCH/perf-$p.png || ls $BENCH/out | head; rm -f $BENCH/out/y_*; done;;
 draw-*)
   p=${1#*-}; [ $p = demo ] || [ $p = moving ] || true
   for rep in 1 2 3; do for f in png h264; do $R all cli-all $p $f; done; done

@@ -171,7 +171,33 @@ def scattered(d=2.0):
     for i,(x,y) in enumerate([(70,60),(1850,60),(70,1020),(1850,1020),(960,540),(500,900),(1400,200)]):
         c+=[shape('star',70,70,'#ff6644'),st('transform/position',[x,y,0]),key('transform/rotation',0,0),key('transform/rotation',d,180)]
     return c
+# Per-pixel effects on layers: none, one or three of them; `on` the layer or on an adjustment layer over it.
+GRADES=[('ec.color.levels',[('inBlack',0.03),('gamma',1.1)]),('ec.color.curves',[('rgb','0,0.03 0.5,0.52 1,0.97')]),('ec.color.huesaturation',[('saturation',15)])]
+def grades(n):
+    return [x for i,(e,ps) in enumerate(GRADES[:n]) for x in [fx(e)]+[st(f'effects/#{i+1}/{p}',v) for p,v in ps]]
+def clip():
+    # The photo as a film, for scenes with footage that changes in every frame.
+    f=f'{W}/proj/clip.mp4'
+    if not os.path.exists(f):
+        build('clip',[comp('Main',1920,1080,2.0)]+kenburns(2.0))
+        print(subprocess.run([BIN,'render','--project',f'{W}/proj/clip.ecproj','--comp','Main','--out',f,'--format','h264'],capture_output=True,text=True).stderr[-200:])
+    return f
+def vid(n,adj=False,d=2.0,k=1):
+    c=[comp('Main',1920,1080,d),('file.import',dict(paths=[clip()])),('layer.addItem',dict(item='clip.mp4'))]
+    return c+[('layer.newAdjustment',dict(name='Grade'))]*adj+grades(n)
+def board(n,adj=False,d=2.0):
+    # A moving flat-colour comp as a layer.
+    c=nest(moving(1920,1080,6,d)[:-3],1920,1080,d)+[('layer.addItem',dict(item='Board'))]
+    return c+[('layer.newAdjustment',dict(name='Grade'))]*adj+grades(n)
+def clear(n,d=2.0):
+    # The same without its background, over the photo.
+    b=nest(moving(1920,1080,6,d)[:-3],1920,1080,d); b=[x for x in b if x[0]!='layer.newSolid']
+    return b+kenburns(d,False)+[('layer.addItem',dict(item='Board'))]+grades(n)
+def still(n,keyed,d=2.0):
+    # A photo pushed in on, its grade still or changing.
+    c=[comp('Main',1920,1080,d)]+kenburns(d)+grades(n)
+    return c+([key('effects/#1/gamma',0,0.8),key('effects/#1/gamma',d,1.3)] if keyed else [])
+def levels(d=3.0): return cards(1920,1080,14,d)+[('layer.newAdjustment',dict(name='Grade')),fx('ec.color.levels'),st('effects/#1/gamma',1.2),st('effects/#1/inBlack',0.03)]
 def deep(c,bits): return [('file.projectSettings',dict(bitDepth=bits))]+c
-P=dict(zoom=zoom(1920,1080),zoom4k=zoom(3840,2160,1.0),grid=grid(1920,1080),cards=cards(1920,1080),cards4k=cards(3840,2160,14,1.0),title=title(1920,1080),title4k=title(3840,2160),moving=moving(1920,1080),moving4k=moving(3840,2160,12,0.6),titlemb=title(1920,1080,True),
- look=look(),fxstack=fxstack(),fxanim=fxanim(),mattes=mattes(),mblur=mblur(),three=three(),threeflat=three(1.0,False),masks=masks(),comps=comps(),typing=typing(),smoke=smoke(),particles=particles(),scattered=scattered(),moving16=deep(moving(1920,1080,12,1.0),16),moving32=deep(moving(1920,1080,12,1.0),32),cards16=deep(cards(1920,1080,14,1.0),16),look16=deep(look(),16))
-for n in sys.argv[2:] or P: build(n,P[n])
+P=dict(moving=lambda:moving(1920,1080),levels=levels,vid0=lambda:vid(0),vid1=lambda:vid(1),vid3=lambda:vid(3),vidadj3=lambda:vid(3,True),board0=lambda:board(0),board1=lambda:board(1),board3=lambda:board(3),boardadj3=lambda:board(3,True),clear0=lambda:clear(0),clear1=lambda:clear(1),clear3=lambda:clear(3),still0=lambda:still(0,False),still3=lambda:still(3,False),key1=lambda:still(1,True),key3=lambda:still(3,True))
+for n in sys.argv[2:] or P: build(n,P[n]())

@@ -18,6 +18,7 @@ def flush(st):
     by[us[0] if us else leaf]+=1
     for u in us: incl[u]+=1
     j=' '.join(st)
+    part['per-pixel effects (own part)']+=bool(re.search(r'effects::(color_fx|color2)::',j)); part['layer rounding (own part)']+=bool(re.search(r'color::quantize_rect|quantize_row',j)) and 'adjust_band' not in j
     part['encoder' if 'h264::' in j else 'find_damage' if 'find_damage' in j else 'layer pictures' if 'styled' in j else 'compositing' if 'draw_comp' in j or 'Canvas' in j else 'export' if 'effectcraft_export' in j else 'other']+=1
 st=[]
 for l in sys.stdin:
@@ -25,6 +26,6 @@ for l in sys.stdin:
     elif l[0] in ' \t': st.append(l.strip())
 flush(st)
 print('samples',total); print(', '.join(f'{k} {100*v/total:.1f}%' for k,v in part.most_common()))
-for t,c,n in (('nearest named function',by,34),('own time and callers',own,40),('with callees',incl,70)):
+for t,c,n in (('nearest named function',by,34),('own time and callers',own,25),('with callees',incl,45)):
     print('##',t)
     for k,v in c.most_common(n): print(f'{100*v/total:5.1f}%  {k[:300]}')
