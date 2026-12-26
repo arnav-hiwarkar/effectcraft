@@ -1035,7 +1035,15 @@ impl<'a> Renderer<'a> {
             }
             let mut image = Image::new(size.0, size.1);
             let drawn = self.place_changed(&pl, &buf, &mut image, PlacementBlend { mode: BlendMode::Normal, opacity, quantize: None });
-            return (Coverage { image, x: 0, y: 0 }, drawn);
+            let provider = Coverage { image, x: 0, y: 0 };
+            if m.masks().is_some_and(|masks| !masks.children.is_empty()) {
+                // Luma reads RGB even at zero alpha. Omitted samples must
+                // match the exact transparent black returned by Image::get.
+                let compact = provider.trimmed_by(|p| p.iter().any(|v| v.to_bits() != 0));
+                // The old written bounds were relative to the full canvas.
+                return (compact, None);
+            }
+            return (provider, drawn);
         }
         (Coverage { image: Image::new(0, 0), x: 0, y: 0 }, None)
     }
@@ -1061,7 +1069,9 @@ impl<'a> Renderer<'a> {
         let needed = crop.as_ref().map(|(img, x, y)| color::PxRect { x0: *x, y0: *y, x1: *x + img.width, y1: *y + img.height });
         let (provider, drawn) = self.land_matte(ctx, m, size, needed);
         let (mut iso, mut x, mut y) = crop.unwrap_or_else(|| {
-            if provider.image.data.len() < size.0 as usize * size.1 as usize
+            let area = u64::from(size.0) * u64::from(size.1);
+            if (provider.image.data.len() as u64) < area
+                && buf.img.data.len() as u64 <= area.saturating_mul(2)
                 && buf.img.data.par_iter().all(|p| p[3].is_finite())
                 && let Some(cropped) = self.isolate_in(size, pl, buf, 1.0, provider.rect())
             {
@@ -1488,8 +1498,8 @@ impl<'a> Renderer<'a> {
     }
 }
 
-/// Where an adjustment layer acts: the alpha of `image`, at its origin on the canvas, and
-/// nowhere else.
+/// An image at a canvas origin with transparent black outside it. Adjustments
+/// use its alpha. Track mattes may also use its premultiplied RGB.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Coverage {
     pub(crate) image: Image,
@@ -1539,7 +1549,10 @@ impl Coverage {
     /// Without the rows and columns that cover nothing (a mask on a solid of the comp's size
     /// leaves many), when they are worth a copy. NaN is not nothing.
     fn trimmed(self) -> Self {
-        let covers = |p: &effectcraft_raster::Px| p[3] != 0.0;
+        self.trimmed_by(|p| p[3] != 0.0)
+    }
+
+    fn trimmed_by(self, covers: impl Fn(&effectcraft_raster::Px) -> bool + Copy + Sync + Send) -> Self {
         let bounds = self
             .image
             .data

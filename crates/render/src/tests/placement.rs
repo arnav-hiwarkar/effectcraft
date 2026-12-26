@@ -465,24 +465,40 @@ fn matte_rounding_tracks_the_blend_including_the_inverted_exterior() {
     use crate::color::Region;
     use effectcraft_project::BitDepth;
 
-    for depth in [BitDepth::Bpc8, BitDepth::Bpc16] {
+    for (depth, masked) in [(BitDepth::Bpc8, false), (BitDepth::Bpc16, false), (BitDepth::Bpc8, true), (BitDepth::Bpc16, true)] {
         let (mut p, cid, comp) = setup();
         p.settings.bit_depth = depth;
-        let mut matte = solid(&mut p, &comp, [0.31, 0.18, 0.87], 17, 13);
+        let (w, h) = if masked { (200, 100) } else { (17, 13) };
+        let mut matte = solid(&mut p, &comp, [0.31, 0.18, 0.87], w, h);
         matte.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(61.0);
-        matte.props.prop_mut("transform/position").unwrap().value = Value::Vec3([37.5, 60.5, 0.0]);
+        if masked {
+            let path = ShapePath::rect([29.25, 54.75], 17.0, 13.0);
+            let mask = build::mask(&mut Ids(&mut p.next_id), "Mask", path, MaskMode::Add, [255, 0, 0]);
+            matte.props.sub_mut("masks").unwrap().children.push(mask.into());
+        } else {
+            matte.props.prop_mut("transform/position").unwrap().value = Value::Vec3([37.5, 60.5, 0.0]);
+        }
         let mut fill = solid(&mut p, &comp, [0.72, 0.43, 0.54], 200, 100);
         fill.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(79.0);
         let id = matte.id;
         p.comp_mut(cid).unwrap().layers.extend([matte, fill]);
         let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
         let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+        let provider = &ctx.comp.layers[0];
+        let mut mask = crate::Image::new(200, 100);
+        let buf = r.layer_buf(&ctx, provider).unwrap();
+        r.place(&ctx, provider, &buf, &mut mask, BlendMode::Normal, ctx.opacity(provider) as f32);
         let mut layer = ctx.comp.layers[1].clone();
+        let mut body = crate::Image::new(200, 100);
+        let st = r.styled_to_blend(r.styled(&ctx, &layer, None).unwrap());
+        r.place(&ctx, &layer, &st.body, &mut body, BlendMode::Normal, 1.0);
         for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
             layer.track_matte = Some(TrackMatte { layer: id, kind });
             let mut image = crate::Image::new(200, 100);
             let changed = r.draw_layer(&ctx, &layer, &mut image, true);
-            let mut full = image.clone();
+            let mut full = crate::Image::new(200, 100);
+            r.composite_iso_with(&ctx, &layer, body.clone(), &mut full, ctx.opacity(&layer) as f32, Some(mask.clone()));
+            assert_eq!(image.data, full.data, "{depth:?} {kind:?} masked {masked}");
             r.pipe.quantize(&mut full);
             assert_ne!(image.data, full.data, "{depth:?} {kind:?} must exercise rounding");
             if matches!(kind, MatteKind::Alpha | MatteKind::Luma) {
