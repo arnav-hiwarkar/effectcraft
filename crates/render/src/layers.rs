@@ -1827,9 +1827,18 @@ fn matte_bounds_safe(matte: &Image, drawn: Option<[u32; 4]>, [x0, y0, x1, y1]: [
     if l >= r || t >= b || (l >= x0 && t >= y0 && r <= x1 && b <= y1) {
         return true;
     }
-    (t..b).into_par_iter().all(|y| {
-        let i = y as usize * matte.width as usize;
-        matte.data[i + l as usize..i + r as usize].iter().flatten().all(|c| c.is_finite())
+    // Invalid factors inside the crop are applied to the actual pixels.
+    // Only an omitted pixel can require restoring transparent black.
+    let (left, right) = (x0.clamp(l, r) as usize, x1.clamp(l, r) as usize);
+    let (l, r) = (l as usize, r as usize);
+    let finite = |pixels: &[[f32; 4]]| pixels.iter().flatten().all(|c| c.is_finite());
+    let width = matte.width as usize;
+    matte.data[t as usize * width..b as usize * width].par_chunks_exact(width).enumerate().all(|(i, row)| {
+        if (y0..y1).contains(&(t + i as u32)) {
+            finite(&row[l..left]) && finite(&row[right..r])
+        } else {
+            finite(&row[l..r])
+        }
     })
 }
 
@@ -2029,6 +2038,21 @@ fn empty_positive_matte_must_still_multiply_nonfinite_source_alpha() {
 #[cfg(test)]
 mod matte_shutter_tests {
     use super::*;
+
+    #[test]
+    fn only_omitted_matte_values_can_require_restoring_the_canvas() {
+        let mut matte = Image::new(17, 13);
+        let drawn = Some([2, 1, 15, 12]);
+        let crop = [3, 2, 14, 11];
+        matte.set(8, 6, [f32::NAN; 4]);
+        assert!(matte_bounds_safe(&matte, drawn, crop));
+        assert!(!matte_bounds_safe(&matte, drawn, [0, 0, 1, 1]));
+        for (x, y) in [(2, 6), (14, 6), (8, 1), (8, 11)] {
+            matte.set(x, y, [f32::NAN; 4]);
+            assert!(!matte_bounds_safe(&matte, drawn, crop));
+            matte.set(x, y, [0.0; 4]);
+        }
+    }
 
     #[test]
     fn reusing_the_sum_matches_normal_over_clear_even_for_hidden_color() {
