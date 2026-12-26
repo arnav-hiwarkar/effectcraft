@@ -134,8 +134,6 @@ pub(super) fn claims_bridge(json: &str) -> bool {
             "d3d11va_verified_frames",
             "mf_compact",
             "requested_vaapi",
-            "b1_probe",
-            "nvenc_cq_probe",
         ]
         .iter()
         .any(|key| v.get(key).is_some())
