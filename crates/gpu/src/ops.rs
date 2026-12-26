@@ -9,7 +9,7 @@ use effectcraft_raster::Sampling;
 use crate::context::{Enc, GpuImage, Params};
 
 mod shutter;
-pub(crate) use shutter::{blend as blend_shutter, isolate};
+pub(crate) use shutter::{Isolation, blend as blend_shutter, isolate};
 
 /// Index of a blend mode in `BlendMode::ALL` (the kernels' mode numbers).
 pub fn mode_id(m: BlendMode) -> u32 {
@@ -165,9 +165,19 @@ impl Window {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MATTE_PIXELS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Multiply two inputs in the same local frame.
+pub fn matte(e: &mut Enc, iso: &GpuImage, matte: &GpuImage, kind: MatteKind) -> GpuImage {
+    matte_windows(e, &Window::full(iso.clone()), &Window::full(matte.clone()), kind).img
+}
+
 /// Keep the union, even for inverted mattes. This also computes zero times
 /// a nonfinite matte outside the source, just as the dense kernel would.
-pub(crate) fn matte(e: &mut Enc, iso: &Window, matte: &Window, kind: MatteKind) -> Window {
+pub(crate) fn matte_windows(e: &mut Enc, iso: &Window, matte: &Window, kind: MatteKind) -> Window {
     let mut p = Params::default();
     p.u[0][0] = match kind {
         MatteKind::Alpha => 0,
@@ -181,12 +191,18 @@ pub(crate) fn matte(e: &mut Enc, iso: &Window, matte: &Window, kind: MatteKind) 
     let img = e.scratch((x + w).max(mx + mw) - origin[0], (y + h).max(my + mh) - origin[1]);
     p.u[1] = [x - origin[0], y - origin[1], w, h];
     p.u[2] = [mx - origin[0], my - origin[1], mw, mh];
+    #[cfg(test)]
+    MATTE_PIXELS.with(|count| count.set(count.get() + u64::from(img.width) * u64::from(img.height)));
     e.pixels("matte", &p, &iso.img, Some(&matte.img), &img, None);
     Window { img, origin }
 }
 
 /// Preserve Transparency: multiply by the alpha below.
-pub(crate) fn preserve(e: &mut Enc, iso: &Window, canvas: &GpuImage) -> GpuImage {
+pub fn preserve(e: &mut Enc, iso: &GpuImage, canvas: &GpuImage) -> GpuImage {
+    preserve_window(e, &Window::full(iso.clone()), canvas)
+}
+
+pub(crate) fn preserve_window(e: &mut Enc, iso: &Window, canvas: &GpuImage) -> GpuImage {
     let out = e.scratch(canvas.width, canvas.height);
     let mut p = Params::default();
     p.u[1] = iso.bounds();

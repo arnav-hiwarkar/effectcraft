@@ -171,17 +171,17 @@ impl crate::Gpu {
     ) -> Option<Pending420<'_, Vec<u8>>> {
         let g = &self.ctx;
         let size = self.surface_source(r, comp, t, bg, Some(resize))?;
-        let pipe = g.yuv_pipe()?;
-        let pipeline = pipe.surface_pipeline(&g.device, Some(resize))?;
         let mode = conversion(format);
         let layout = Layout::new(resize.size.0, resize.size.1, mode.output(), &g.device.limits())?.movie();
         let target = Target::TemporarySurface { staged: Target::movie(&g.device).staged() };
         // Only retry a pressure decline. A failed compositor walk should
         // not be repeated just to change how we deliver its bytes.
         let charge = target.charge(layout.surface_bytes()?)?;
+        let pipe = g.yuv_pipe()?;
         if pipe.pool.lock().ok()?.can_lease(charge) {
             return None;
         }
+        let pipeline = pipe.surface_pipeline(&g.device, Some(resize))?;
         let packing = Packing { target, pipeline, resize: Some(resize) };
         let pending = super::start_for(&mut Enc::new(g), pipe, size, bg, mode, packing, |e| crate::walk::render(e, r, comp, t))?;
         Some(Pending420::new(move || pending.copy_surface()))
@@ -208,6 +208,7 @@ impl crate::Gpu {
     ) -> Option<Pending420<'_, SurfaceLease>> {
         let g = &self.ctx;
         let size = self.surface_source(r, comp, t, bg, resize)?;
+        // Refuse the requested wire geometry before shader creation.
         // An odd source may still resize to a legal even surface.
         let (w, h) = resize.map_or(size, |r| r.size);
         Layout::new(w, h, conversion(format).output(), &g.device.limits())?.movie().surface_bytes()?;
