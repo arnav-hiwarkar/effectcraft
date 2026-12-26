@@ -38,11 +38,11 @@ fn main() {
 mod helper {
     use std::collections::VecDeque;
     use std::fs::File;
-    use std::io::{BufRead, Read, Seek, SeekFrom, Write};
+    use std::io::{BufRead, Seek, SeekFrom, Write};
 
     use serde_json::{Value, json};
 
-    use crate::picture::Picture;
+    use crate::picture::{Input, Picture};
     use crate::rate::{Launch, MAX_SIDE, Match, Target, VtCodec, VtConfig};
     use crate::vt::{MAX_PENDING, ParamSets, VtEncoder, VtPacket};
 
@@ -65,6 +65,7 @@ mod helper {
         id: u64,
         encoder: VtEncoder,
         config: VtConfig,
+        surface_offered: bool,
         /// The codec configuration EffectCraft was told.
         record: Vec<u8>,
         slots: Vec<Slot>,
@@ -111,6 +112,7 @@ mod helper {
         }
         let mode = mode.unwrap_or(Launch::Legacy(None));
         let (mut file, mut job) = (None::<File>, None::<Job>);
+        let mut offered = Vec::new();
         for line in std::io::stdin().lock().lines() {
             let request: Value = serde_json::from_str(&line.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
             let op = request["op"].as_str().unwrap_or_default();
@@ -118,11 +120,13 @@ mod helper {
                 "hello" => {
                     let path = request["frames"].as_str().ok_or("no exchange file")?;
                     file = Some(File::options().read(true).write(true).open(path).map_err(|e| e.to_string())?);
-                    say(&hello(mode))?;
+                    let (reply, codecs) = hello(mode);
+                    offered = codecs;
+                    say(&reply)?;
                 }
                 "encode.open" => {
                     let id = number(&request, "job")?;
-                    match open(id, &request, mode) {
+                    match open(id, &request, mode, &offered) {
                         Ok(new) => {
                             let hardware = new.encoder.uses_hardware();
                             if !hardware {
@@ -149,14 +153,14 @@ mod helper {
                         Err((code, message)) => say(&json!({"op": "error", "job": id, "code": code, "message": message}))?,
                     }
                 }
-                "encode.frame" | "encode.flush" => {
+                "encode.frame" | "encode.surface" | "encode.flush" => {
                     let file = file.as_mut().ok_or("no exchange file")?;
                     let id = number(&request, "job")?;
                     let job = job.as_mut().filter(|j| j.id == id).ok_or("no such job")?;
                     if job.failed {
                         continue;
                     }
-                    let frame = if op == "encode.frame" { Some(number(&request, "frame")?) } else { None };
+                    let frame = if op == "encode.flush" { None } else { Some(number(&request, "frame")?) };
                     let done = match frame {
                         Some(frame) => encode(job, file, frame, &request),
                         None => flush(job, file, &request),
@@ -194,8 +198,9 @@ mod helper {
     }
 
     /// Codecs that open a hardware session on this machine, not a list of what might.
-    fn hello(mode: Launch) -> Value {
+    fn hello(mode: Launch) -> (Value, Vec<VtCodec>) {
         let mut encode = vec![];
+        let mut offered = vec![];
         for codec in VtCodec::ALL {
             let Some(probe) = mode.probe(codec) else { continue };
             let (name, profile) = codec.names();
@@ -205,10 +210,14 @@ mod helper {
                 Launch::Exact(..) => (size, size),
             };
             match trial_record(probe) {
-                Ok(_) => encode.push(json!({
-                    "codec": name, "profiles": [profile], "bit_depths": [codec.depth()], "min_size": min,
-                    "max_size": max, "rate_control": [probe.target.mode()],
-                })),
+                Ok(_) => {
+                    offered.push(codec);
+                    encode.push(json!({
+                        "codec": name, "profiles": [profile], "bit_depths": [codec.depth()], "min_size": min,
+                        "max_size": max, "rate_control": [probe.target.mode()],
+                        "surface_formats": [Picture::from(probe).surface_format()],
+                    }));
+                }
                 Err(e) => eprintln!("no hardware {name} {profile}: {e}"),
             }
         }
@@ -219,13 +228,14 @@ mod helper {
             let system = system.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
             json!([{"id": "videotoolbox:0", "name": "Apple video encoder", "api": "VideoToolbox", "driver": format!("macOS {system}"), "encode": encode, "decode": []}])
         };
-        json!({
+        let reply = json!({
             "op": "hello", "version": 1, "name": "VideoToolbox (prototype)", "helper_version": env!("CARGO_PKG_VERSION"), "loads": [],
             "video": {"version": 1, "app_min": "0.27.0", "devices": devices},
-        })
+        });
+        (reply, offered)
     }
 
-    fn open(id: u64, r: &Value, mode: Launch) -> Result<Job, Refusal> {
+    fn open(id: u64, r: &Value, mode: Launch, offered: &[VtCodec]) -> Result<Job, Refusal> {
         let unsupported = |why: String| ("unsupported", why);
         if r["device"] != "videotoolbox:0" {
             return Err(unsupported("unknown VideoToolbox device".into()));
@@ -257,14 +267,16 @@ mod helper {
         let slots = checked;
         let record = trial_record(config).map_err(unsupported)?;
         let encoder = VtEncoder::new(config).map_err(unsupported)?;
-        Ok(Job { id, encoder, config, record, slots, ready: VecDeque::new(), guard, frames: 0, video_bytes: 0, failed: false })
+        // Launch::open already binds the rate mode and size to this probe.
+        let surface_offered = offered.contains(&config.codec);
+        Ok(Job { id, encoder, config, surface_offered, record, slots, ready: VecDeque::new(), guard, frames: 0, video_bytes: 0, failed: false })
     }
 
     // Only advertise a profile after a real hardware frame at the selected
     // depth. The disposable session cannot consume a live frame or timestamp.
     fn trial_record(config: VtConfig) -> Result<Vec<u8>, String> {
         let mut trial = VtEncoder::new(config)?;
-        let mut packets = trial.encode(0, &Picture::from(config).grey())?;
+        let mut packets = trial.encode(0, Input::Planar(Picture::from(config).grey()))?;
         packets.extend(trial.flush()?);
         if !matches!(packets.as_slice(), [p] if p.key && p.pts == 0 && p.dts == 0) {
             return Err("VideoToolbox trial did not return one initial IDR at time zero".into());
@@ -303,10 +315,8 @@ mod helper {
         let slot = usize::try_from(number(r, "slot").map_err(encoder_error)?).ok()
             .and_then(|i| job.slots.get(i)).copied().ok_or_else(|| encoder_error("no such slot"))?;
         let picture = Picture::from(job.config);
-        picture.validate_planes(&r["planes"], slot.input.offset).map_err(encoder_error)?;
-        let mut input = vec![0; picture.wire_bytes()];
-        file.seek(SeekFrom::Start(slot.input.offset)).and_then(|_| file.read_exact(&mut input)).map_err(encoder_error)?;
-        let packets = job.encoder.encode(frame, &input).map_err(encoder_error)?;
+        let input = picture.input(r, slot.input.offset, file, job.surface_offered).map_err(encoder_error)?;
+        let packets = job.encoder.encode(frame, input).map_err(encoder_error)?;
         if frame == 0 && record(job.config.codec, job.encoder.parameter_sets()).map_err(encoder_error)? != job.record {
             return Err(encoder_error("the first frame came with another codec configuration than announced"));
         }
