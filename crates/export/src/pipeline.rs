@@ -3,6 +3,7 @@
 //! the Output Module's crop and resize, alpha handling, storage overflow and the render log.
 
 mod cards;
+mod master;
 pub(crate) mod period;
 #[cfg(test)]
 mod region;
@@ -11,8 +12,8 @@ mod tiles;
 use std::sync::{Arc, Mutex};
 
 use effectcraft_project::render_queue::{
-    AlphaMode, Channels, CurrentOrOff, EffectsMode, FieldRender, FrameSample, OutputFormat, OutputModule, RenderLog, RenderTiming, ResizeQuality,
-    SwitchOverride, log_path,
+    AlphaMode, Channels, CurrentOrOff, EffectsMode, FieldRender, FrameSample, GroupMiss, GroupRepeats, OutputFormat, OutputModule, PacketReplay, RenderLog,
+    RenderTiming, ReplayMiss, ResizeQuality, SwitchOverride, log_path,
 };
 use effectcraft_project::{BitDepth, Comp, Project};
 use effectcraft_raster::yuv::surface::Format as SurfaceFormat;
@@ -550,6 +551,7 @@ pub(crate) struct Cx<'a> {
     /// Each closed group gets an even share of the bitrate ([`crate::export_even_groups_async`]).
     pub even_groups: bool,
     pub(crate) intermediate: Option<Box<crate::ProResIntermediate>>,
+    master: master::Master,
     pub(crate) passed_through: std::sync::OnceLock<&'static str>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) frontier_pictures: Option<Arc<crate::frontier::Pictures>>,
@@ -557,6 +559,7 @@ pub(crate) struct Cx<'a> {
     pub(crate) sequence_repeats: std::sync::atomic::AtomicU64,
     pub(crate) matte_hits: std::sync::atomic::AtomicU64,
     pub png: std::sync::OnceLock<crate::sequence_encode::Png>,
+    pub h264_auto: std::sync::OnceLock<crate::preset::Decision>,
     pub vector_failure: std::sync::OnceLock<String>,
     /// [`Renderer::partial`]
     partial: std::sync::atomic::AtomicBool,
@@ -607,8 +610,10 @@ pub(crate) struct Cx<'a> {
     // Intra-movie replay has no relationship to the disk cache hit counter.
     repeat_plan: std::sync::OnceLock<u64>,
     repeat_loaded: std::sync::atomic::AtomicU64,
+    pub(crate) repeat_miss: std::sync::OnceLock<GroupMiss>,
     replay_plan: std::sync::OnceLock<u64>,
     replay_written: std::sync::atomic::AtomicU64,
+    pub(crate) replay_miss: std::sync::OnceLock<ReplayMiss>,
     pending: out::Pending,
     /// Busy time per stage, for the log's timing line (#3713).
     phases: Phases,
@@ -773,6 +778,7 @@ impl<'a> Cx<'a> {
             sequence_repeats: Default::default(),
             matte_hits: Default::default(),
             png: Default::default(),
+            h264_auto: Default::default(),
             vector_failure: Default::default(),
             partial: Default::default(),
             job,
@@ -806,12 +812,15 @@ impl<'a> Cx<'a> {
             hardware: Default::default(),
             repeat_plan: Default::default(),
             repeat_loaded: Default::default(),
+            repeat_miss: Default::default(),
             replay_plan: Default::default(),
             replay_written: Default::default(),
+            replay_miss: Default::default(),
             pending: out::Pending::new(job.options.strict_sink_budget),
             phases: Phases::default(),
             even_groups: false,
             intermediate: None,
+            master: Default::default(),
             passed_through: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             frontier_pictures: None,
@@ -885,6 +894,16 @@ impl<'a> Cx<'a> {
     /// Where the job's time went, for the render log and the [`crate::Report`].
     pub(crate) fn timing(&self, wall: f64, frames: u64) -> RenderTiming {
         let reused_frames = self.kept.get().map_or(0, |k| k.reused.load(std::sync::atomic::Ordering::Relaxed));
+        let group_repeats = self.repeat_plan.get().map(|&planned_frames| GroupRepeats {
+            planned_frames,
+            loaded_frames: self.repeat_loaded.load(std::sync::atomic::Ordering::Relaxed),
+            first_miss: self.repeat_miss.get().copied(),
+        });
+        let packet_replay = self.replay_plan.get().filter(|_| self.job.output.format == OutputFormat::Hevc).map(|&planned_frames| PacketReplay {
+            planned_frames,
+            muxed_frames: self.replay_written.load(std::sync::atomic::Ordering::Relaxed),
+            first_miss: self.replay_miss.get().copied(),
+        });
         RenderTiming {
             wall_seconds: wall,
             render_seconds: self.phases.seconds(Stage::Render),
@@ -897,12 +916,26 @@ impl<'a> Cx<'a> {
             renderer: self.choice().filter(|_| self.passed_through.get().is_none()).map_or_else(|| "none was needed".to_string(), |c| self.describe(&c)),
             gpu_fallback_frames: self.gpu_fallback_frames.load(std::sync::atomic::Ordering::Relaxed),
             reused_frames,
+            group_repeats,
+            packet_replay,
             encoder: if let Some(method) = self.passed_through.get() {
-                format!("{}, intermediate passthrough ({method})", self.job.output.effective_prores_profile().label())
+                format!("{}, intermediate passthrough ({method})", self.master_description())
             } else {
-                let mut label = describe_encoder(self.job.output, self.hardware.get());
+                let mut label = if self.job.output.format == OutputFormat::ProRes {
+                    format!("QuickTime (ProRes), {}, built-in software encoder", self.master_description())
+                } else {
+                    describe_encoder(self.job.output, self.hardware.get())
+                };
                 if frames > 0 && reused_frames == frames && matches!(self.hardware.get(), Some(Err(_))) && crate::hardware::takes(self.job.output.format) {
                     label.push_str(", complete cached software video reused");
+                }
+                if let Some(choice) = self.h264_auto.get() {
+                    label.push_str(&choice.summary());
+                } else if self.output.format == OutputFormat::H264
+                    && self.output.h264_preset == crate::render_queue::H264Preset::Auto
+                    && matches!(self.hardware.get(), Some(Ok(_)))
+                {
+                    label.push_str(", Auto accepted the configured provider's settings");
                 }
                 if let Some(png @ crate::sequence_encode::Png::Level(_)) = self.png.get() {
                     label.push_str(&format!(", {}", png.description()));
@@ -922,20 +955,24 @@ impl<'a> Cx<'a> {
                     let task = if self.job.output.format == OutputFormat::TargaSequence { "Targa packing" } else { "compression" };
                     label.push_str(&format!(", {scheduled} pictures scheduled for overlapping {task}"));
                 }
-                if let Some(planned) = self.repeat_plan.get() {
-                    let loaded = self.repeat_loaded.load(std::sync::atomic::Ordering::Relaxed);
-                    label.push_str(&format!(", repeated groups planned {planned} frames, loaded {loaded}"));
+                if let Some(groups) = group_repeats {
+                    label.push_str(&format!(", repeated groups planned {} frames, loaded {}", groups.planned_frames, groups.loaded_frames));
+                    if let Some(miss) = groups.first_miss {
+                        label.push_str(&format!(", first repeat miss at frame {} ({:?})", miss.frame, miss.stage));
+                    }
                 }
                 let repeats = self.sequence_repeats.load(std::sync::atomic::Ordering::Relaxed);
                 if repeats > 0 {
                     label.push_str(&format!(", {repeats} files reused within this sequence"));
                 }
-                if let Some(planned) = self.replay_plan.get() {
+                if self.job.output.format == OutputFormat::PngSequence && let Some(planned) = self.replay_plan.get() {
                     let written = self.replay_written.load(std::sync::atomic::Ordering::Relaxed);
-                    if self.job.output.format == OutputFormat::PngSequence {
-                        label.push_str(&format!(", PNG cycle planned {planned} frames, wrote {written}"));
-                    } else {
-                        label.push_str(&format!(", in-movie replay planned {planned} frames, muxed {written}"));
+                    label.push_str(&format!(", PNG cycle planned {planned} frames, wrote {written}"));
+                }
+                if let Some(replay) = packet_replay {
+                    label.push_str(&format!(", in-movie replay planned {} frames, muxed {}", replay.planned_frames, replay.muxed_frames));
+                    if let Some(miss) = replay.first_miss {
+                        label.push_str(&format!(", first replay miss ({miss:?})"));
                     }
                 }
                 label
@@ -2608,14 +2645,6 @@ impl<'a> Cx<'a> {
                 }
             }
             let img = sample.finish(self);
-            if let Input::Yuv420(to) = input
-                && (img.width, img.height) == (w, h)
-            {
-                let from_float = Yuv420 { dither: self.project.settings.bit_depth != BitDepth::Bpc8, ..to };
-                if let Some(p) = from_float.over_pairs(&img, comp.background) {
-                    return Pixels::Yuv420(to, p);
-                }
-            }
             input.pack(self, comp, &img, Channels::Rgb, w, h)
         };
         self.timed(Stage::Render, || {

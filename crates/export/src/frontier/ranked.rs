@@ -48,7 +48,11 @@ pub enum Setting {
 impl Setting {
     fn read(output: &OutputModule) -> Option<Self> {
         match output.format {
-            OutputFormat::H264 => Some(Self::H264 { kbps: output.bitrate_kbps.max(100), preset: output.h264_preset }),
+            // A runtime choice has no fixed RD point. The audited ladder
+            // needs an explicit reference preset before it can price variants.
+            OutputFormat::H264 if output.h264_preset != H264Preset::Auto => {
+                Some(Self::H264 { kbps: output.bitrate_kbps.max(100), preset: output.h264_preset })
+            }
             OutputFormat::Hevc if output.codec.rate_control == RateControlMode::Quality => Some(Self::Hevc { qp: output.codec.hevc_qp() }),
             OutputFormat::Av1 if output.codec.rate_control == RateControlMode::Quality => Some(Self::Av1 { qindex: output.codec.av1_qindex() }),
             _ => None,
@@ -62,6 +66,7 @@ impl Setting {
                     H264Preset::Speed => 0,
                     H264Preset::Balanced => 1,
                     H264Preset::Quality => 2,
+                    H264Preset::Auto => u8::MAX,
                 };
                 (0, code)
             }

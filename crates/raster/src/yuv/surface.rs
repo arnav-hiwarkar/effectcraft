@@ -151,7 +151,7 @@ impl Surface<'_> {
 
         // Checked source length bounds 2*w. Plane pitches fit isize, so 2*ys fits usize.
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        let cpu = native::Cpu::try_new().filter(|_| w >= native::WIDTH);
+        let cpu = super::dispatch::detect(w);
         let pairs = img.data.par_chunks(2 * w).zip(y.par_chunks_mut(2 * ys)).zip(uv.par_chunks_mut(uvs));
         pairs.enumerate().for_each(|(cy, ((src, luma), chroma))| {
             let rows = if src.len() == w { 1 } else { 2 };
