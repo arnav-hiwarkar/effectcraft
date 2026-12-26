@@ -446,6 +446,31 @@ fn adjustment_reach_composes_axes_and_refuses_a_single_unbounded_step() {
 }
 
 #[test]
+fn noise_windows_follow_the_gaussian_kernel_at_render_scale_in_either_order() {
+    let (mut p, cid, comp) = setup();
+    let reach = |p: &Project, layer: &effectcraft_project::Layer, scale| {
+        let r = Renderer::new(p, &NoFootage, RenderOpts { scale, ..Default::default() });
+        r.adjustment_reach(&EvalCtx::new(p, cid, &comp, Tick::ZERO), layer)
+    };
+    let noise = ("ec.noise.noise", vec![("amount", Value::Scalar(33.0))]);
+    let blur = ("ec.blur.gaussian", vec![("blurriness", Value::Scalar(6.0)), ("dimensions", Value::Enum(1))]);
+    for stack in [[&noise, &blur], [&blur, &noise]] {
+        let mut layer = solid(&mut p, &comp, [1.0; 3], 31, 9);
+        layer.switches.adjustment = true;
+        for (id, params) in stack {
+            add_effect_200(&mut p, &mut layer, id, params);
+        }
+        // Sigma 3 at full scale switches to running sums. At half scale
+        // the taps are fixed, and only the horizontal margin is needed.
+        assert!(reach(&p, &layer, 1.0).is_none());
+        let [x, y] = reach(&p, &layer, 0.5).unwrap();
+        assert!(x > 0 && y == 0);
+        add_effect_200(&mut p, &mut layer, "ec.blur.fastbox", &[("radius", Value::Scalar(0.5))]);
+        assert!(reach(&p, &layer, 0.5).is_none());
+    }
+}
+
+#[test]
 fn adjustment_bounds_fail_closed_on_overflow_and_expression_driven_reach() {
     let (mut p, cid, comp) = setup();
     let mut layer = solid(&mut p, &comp, [1.0; 3], 31, 9);
@@ -540,6 +565,10 @@ fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
             ],
             0.0,
         ),
+        // The second blur reads noise outside the matte. That noise in
+        // turn needs the first blur's margin and the original canvas grid.
+        (vec![blur(4.0), ("ec.noise.noise", vec![("amount", Value::Scalar(33.0))]), blur(5.0)], 0.0),
+        (vec![("ec.noise.addgrain", vec![]), blur(4.0)], 0.0),
         (vec![blur(4.0), ("ec.channel.invert", vec![]), blur(5.0)], 0.0),
         (vec![blur(14.0), ("ec.blur.fastbox", vec![("radius", Value::Scalar(2.5)), ("iterations", Value::Scalar(3.0))])], 1e-5),
     ];

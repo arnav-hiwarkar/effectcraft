@@ -75,6 +75,24 @@ fn box_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
 /// How many buffer pixels around a pixel a blur of an adjustment layer reads, in a buffer of
 /// `scale`. `None` for every other effect: it may read anywhere, or depend on where it is.
 pub fn blur_reach(id: &str, params: &crate::Params, scale: f64) -> Option<u32> {
+    let [x, y] = blur_reach_xy(id, params, scale)?;
+    Some(x.max(y))
+}
+
+/// CPU adjustment input margins in buffer pixels.
+pub fn blur_reach_xy(id: &str, params: &crate::Params, scale: f64) -> Option<[u32; 2]> {
+    Some(adjustment_blur(id, params, scale)?.reach)
+}
+
+/// A finite kernel can still depend on where its floating-point sum starts.
+pub struct AdjustmentBlur {
+    pub reach: [u32; 2],
+    pub running_sum: bool,
+}
+
+/// Use the same axis and kernel selection as the CPU effects. Permission
+/// to skip a layer cover does not imply bounded adjustment input.
+pub fn adjustment_blur(id: &str, params: &crate::Params, scale: f64) -> Option<AdjustmentBlur> {
     // Reject bad controls before max/clamp or a saturating float-to-int
     // cast can turn a non-finite input into an apparently local operation.
     if !scale.is_finite() || scale <= 0.0 {
@@ -84,18 +102,16 @@ pub fn blur_reach(id: &str, params: &crate::Params, scale: f64) -> Option<u32> {
         let value = params.f(key);
         value.is_finite().then_some(value)
     };
-    let reach = match id {
+    let (radius, running_sum) = match id {
         "ec.blur.gaussian" => {
             let s = blur_sigma(finite("blurriness")?) * scale;
             if !s.is_finite() {
                 return None;
             }
-            if s <= 0.0 {
-                0.0
-            } else if effectcraft_raster::gaussian_is_exact(s, s) {
-                (s * 3.0).ceil()
+            if effectcraft_raster::gaussian_is_exact(s, s) {
+                ((s * 3.0).ceil(), false)
             } else {
-                box_radii(s, 3).into_iter().map(|r| r as f64).sum()
+                (box_radii(s, 3).into_iter().map(|r| r as f64).sum(), true)
             }
         }
         // A fraction of a pixel can blend in the next radius on every pass.
@@ -104,21 +120,17 @@ pub fn blur_reach(id: &str, params: &crate::Params, scale: f64) -> Option<u32> {
             if !radius.is_finite() {
                 return None;
             }
-            radius.max(0.0).ceil() * finite("iterations")?.round().clamp(1.0, 50.0)
+            let bound = radius.max(0.0).ceil() * finite("iterations")?.round().clamp(1.0, 50.0);
+            (bound, bound > 0.0)
         }
         _ => return None,
     };
-    (0.0..=f64::from(u32::MAX)).contains(&reach).then_some(reach as u32)
-}
-
-/// CPU adjustment input margins in buffer pixels. Use the kernels' dimension
-/// selection, including their both-axes fallback for unknown popup values.
-/// Layer padding or permission to skip a layer cover proves no adjustment
-/// bound for other effects such as Glow or Turbulent Displace.
-pub fn blur_reach_xy(id: &str, params: &crate::Params, scale: f64) -> Option<[u32; 2]> {
-    let radius = blur_reach(id, params, scale)?;
+    if !(0.0..=f64::from(u32::MAX)).contains(&radius) {
+        return None;
+    }
     let (x, y) = dims_xy(params.e("dimensions"));
-    Some([x, y].map(|k| if k == 0.0 { 0 } else { radius }))
+    let reach = [x, y].map(|k| if k == 0.0 { 0 } else { radius as u32 });
+    Some(AdjustmentBlur { reach, running_sum })
 }
 
 fn directional(ctx: &EffectCtx, mut b: Buf) -> Buf {

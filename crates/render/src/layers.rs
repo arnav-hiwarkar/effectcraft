@@ -1326,6 +1326,7 @@ impl<'a> Renderer<'a> {
         // Each effect reads what the one before it made. Noise needs the
         // canvas coordinates even though it reads no neighbouring pixels.
         let mut noise = false;
+        let mut running_sum = false;
         let reach = fx.groups().filter(|g| g.enabled).try_fold([0_u32; 2], |reach, g| {
             let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { return None };
             if cache::pointwise_effect(effect) || effectcraft_effects::audio_fx::is_audio_effect(effect) {
@@ -1336,12 +1337,14 @@ impl<'a> Renderer<'a> {
                 noise = true;
                 return Some(reach);
             }
-            let [x, y] = effectcraft_effects::blur_reach_xy(effect, &params, self.opts.scale)?;
-            Some([reach[0].checked_add(x)?, reach[1].checked_add(y)?])
+            let blur = effectcraft_effects::adjustment_blur(effect, &params, self.opts.scale)?;
+            running_sum |= blur.running_sum;
+            Some([reach[0].checked_add(blur.reach[0])?, reach[1].checked_add(blur.reach[1])?])
         })?;
-        // Do not introduce a different running-sum start into a formerly
-        // full-canvas blur mixed with grain.
-        (!noise || reach == [0; 2]).then_some(reach)
+        // Fixed taps accumulate in the original order and the window keeps
+        // the noise grid absolute, including the margins. A running sum
+        // would change its starting pixel in a formerly full-canvas stack.
+        (!(noise && running_sum)).then_some(reach)
     }
 
     /// Does the adjustment layer cover every canvas pixel fully? The usual one does: a solid of
