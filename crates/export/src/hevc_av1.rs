@@ -416,7 +416,7 @@ impl Hevc<'_> {
                 if self.bits == 8
                     && self.gop.is_none()
                     && let Some(still) = &mut self.still
-                    && still.repacked(&frame, &self.planes.buf, index, self.enc.config().keyint)
+                    && still.repacked(&frame, &self.planes.buf, source.as_ref(), index, self.enc.config().keyint)
                     && adjacent
                 {
                     let regions = hints.map_or(&[][..], |h| h.regions((self.w, self.h), index, previous, self.enc.config().keyint));

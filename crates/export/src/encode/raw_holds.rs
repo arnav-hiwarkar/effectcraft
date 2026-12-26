@@ -82,8 +82,8 @@ impl Holds {
             // One-tick edges keep the native cadence as the median duration
             // on reimport. The group bound also protects the stts delta.
             // The first span was emitted when this group opened.
-            for frames in vfr::spans(length).into_iter().skip(1).filter(|&n| n > 0) {
-                let duration = u32::from(frames) * self.tick;
+            for frames in vfr::spans(u32::from(length)).into_iter().skip(1).filter(|&n| n > 0) {
+                let duration = frames * self.tick;
                 emit(Video::Ready(WriteSample { data: &packet.data, duration, composition_offset: 0, is_sync: true }))?;
                 self.saved += u64::from(frames - 1);
             }

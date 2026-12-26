@@ -81,10 +81,18 @@ If the write is still pending or any check fails, the picture renders normally.
 A reload stops new same-job lookups. The export validates the sources of
 files already used again before publishing replacements.
 
+If no earlier export supplied any files, the first verified read of a
+returning picture can stay in memory for later batches. The reader keeps
+up to eight files within 64 MiB and any smaller job budget. Each batch
+rechecks the original source evidence for the files it uses. A new pose
+between two hits still renders in its own position. Pending writes never
+block the reader. If the set fills or validation fails, ordinary reads
+and fresh renders take over.
+
 The encoder label counts files reused within this sequence after successful
 writes. The earlier-export count stays separate. Compare both a recurring
 scene and continuous motion. Each new address can cost an extra key walk and
-source checks, and replay still pays for disk reads and destination writes.
+source checks. Every destination still needs an independent write.
 
 On a fully warm CPU sequence the same switch also recognizes two to eight
 distinct files when the number of runs is at least ten times the number of

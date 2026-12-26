@@ -192,10 +192,26 @@ impl Hold {
 pub(super) fn same(frame: &Frame420, previous: &Planes<u16>) -> bool {
     match frame {
         Frame420::Bits10(p) => p == previous,
-        Frame420::Bits8(p) => [(&p.y, &previous.y), (&p.u, &previous.u), (&p.v, &previous.v)]
-            .into_iter()
-            .all(|(src, dst)| src.len() == dst.len() && src.iter().zip(dst).all(|(&a, &b)| u16::from(a) == b)),
+        Frame420::Bits8(p) => same_words(&p.y, &previous.y) && same_words(&p.u, &previous.u) && same_words(&p.v, &previous.v),
     }
+}
+
+// Both AV1 and HEVC can compare an incoming byte plane with the last widened
+// input. Reduce fixed blocks without a branch per sample on long equal spans.
+// A nonzero difference anywhere rejects the block, including high word bits.
+fn same_words(bytes: &[u8], words: &[u16]) -> bool {
+    if bytes.len() != words.len() {
+        return false;
+    }
+    let (blocks, tail) = bytes.as_chunks::<64>();
+    let (wide, rest) = words.as_chunks::<64>();
+    for (a, b) in blocks.iter().zip(wide) {
+        let diff = a.iter().zip(b).fold(0u16, |bits, (&x, &y)| bits | (u16::from(x) ^ y));
+        if diff != 0 {
+            return false;
+        }
+    }
+    tail.iter().zip(rest).all(|(&x, &y)| u16::from(x) == y)
 }
 
 #[cfg(test)]
@@ -207,6 +223,20 @@ mod tests {
     use super::*;
     use crate::encode::{Codes, VideoEncoder};
     use crate::hevc_av1::Av1;
+
+    #[test]
+    fn comparison_checks_every_word_across_blocks_and_tails() {
+        let bytes: Vec<u8> = (0..139).collect();
+        let mut words: Vec<_> = bytes.iter().copied().map(u16::from).collect();
+        assert!(same_words(&bytes, &words));
+        assert!(!same_words(&bytes, &words[..138]));
+        assert!(!same_words(&bytes[..138], &words));
+        for i in 0..words.len() {
+            words[i] ^= 256;
+            assert!(!same_words(&bytes, &words));
+            words[i] ^= 256;
+        }
+    }
 
     #[test]
     fn held_inter_decodes_through_chroma_pulses_motion_and_lane_restarts() {
