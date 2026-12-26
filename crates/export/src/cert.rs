@@ -180,7 +180,7 @@ impl<'a> Certifier<'a> {
             if cancelled(job.options.stop) || comp.layers.iter().take(i).any(|other| other.id == layer.id) {
                 return None;
             }
-            let source = Source::read(job, layer, &mut hash)?;
+            let source = Source::read(job, layer, false, &mut hash)?;
             // Even a trimmed AV layer can solo out the entire visible stack.
             // Only prune after checking IDs, switches, dependencies and schema.
             if !layer.is_active_at(before) {
@@ -341,7 +341,8 @@ fn movie_plan<'a>(job: &'a Job<'_>, comp: &Comp) -> Option<ExportPlan<'a>> {
     (plan.requested_size() == size && plan.coded_size() == size && plan.render_depth() == BitDepth::Bpc8).then_some(plan)
 }
 
-/// One opaque, uniform source in top-to-bottom order, after project quantization.
+/// One uniform source in top-to-bottom order. Quantize the solid before
+/// applying opacity, then quantize again only after blending into the canvas.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Card {
     pub rect: PxRect,
@@ -370,7 +371,7 @@ pub(crate) fn cards(job: &Job<'_>, previous: Option<u64>, frames: &[u64]) -> Opt
         if comp.layers.iter().take(i).any(|l| l.id == layer.id) || !layer.effects()?.children.is_empty() {
             return None;
         }
-        let source = Source::read(job, layer, &mut hash)?;
+        let source = Source::read(job, layer, true, &mut hash)?;
         let [r, g, b] = source.color;
         sources.push((source, pipe.quantize_px([r, g, b, 1.0])));
     }
@@ -384,8 +385,14 @@ pub(crate) fn cards(job: &Job<'_>, previous: Option<u64>, frames: &[u64]) -> Opt
         let mut pose = Vec::with_capacity(sources.len());
         for (source, pixel) in &sources {
             if source.layer.is_active_at(t) {
-                let (rect, _) = source.sample(&ctx, canvas, &mut hash)?;
-                pose.push(Card { rect, pixel: *pixel });
+                let (rect, opacity) = source.placement(&ctx, canvas)?;
+                if !(0.0..=1.0).contains(&opacity) {
+                    return None;
+                }
+                let opacity = opacity as f32;
+                if opacity > 0.0 {
+                    pose.push(Card { rect, pixel: pixel.map(|v| v * opacity) });
+                }
             }
         }
         poses.push(pose);
@@ -589,7 +596,7 @@ struct Source<'a> {
 }
 
 impl<'a> Source<'a> {
-    fn read(job: &Job<'_>, layer: &'a Layer, hash: &mut Hash128) -> Option<Self> {
+    fn read(job: &Job<'_>, layer: &'a Layer, sample_opacity: bool, hash: &mut Hash128) -> Option<Self> {
         let LayerSource::Solid { item } = layer.source else { return None };
         let source = job.project.item(item)?;
         let ItemKind::Solid(solid) = &source.kind else { return None };
@@ -601,7 +608,7 @@ impl<'a> Source<'a> {
             || u64::from(solid.width) * u64::from(solid.height) > 16_000_000
             || !solid.color.iter().all(|c| c.to_bits() <= 1.0_f32.to_bits())
             || !independent(layer)
-            || !plain_properties(layer, false)
+            || !plain_properties(layer, sample_opacity)
         {
             return None;
         }
@@ -614,10 +621,10 @@ impl<'a> Source<'a> {
         Some(Self { layer, size: (solid.width, solid.height), color: solid.color, amount })
     }
 
-    fn sample(&self, ctx: &EvalCtx<'_>, canvas: PxRect, hash: &mut Hash128) -> Option<(PxRect, f64)> {
+    fn placement(&self, ctx: &EvalCtx<'_>, canvas: PxRect) -> Option<(PxRect, f64)> {
         let layer = self.layer;
         ctx.time.0.checked_sub(layer.start_time.0)?;
-        if !layer.is_active_at(ctx.time) || ctx.opacity(layer) != 1.0 {
+        if !layer.is_active_at(ctx.time) {
             return None;
         }
         // A unit-scale solid has zero buffer offset. At full resolution this
@@ -638,6 +645,15 @@ impl<'a> Source<'a> {
         if !inside(rect, canvas) {
             return None;
         }
+        Some((rect, ctx.opacity(layer)))
+    }
+
+    fn sample(&self, ctx: &EvalCtx<'_>, canvas: PxRect, hash: &mut Hash128) -> Option<(PxRect, f64)> {
+        let (rect, opacity) = self.placement(ctx, canvas)?;
+        if opacity != 1.0 {
+            return None;
+        }
+        let layer = self.layer;
         let amount = match self.amount {
             Some(p) => match ctx.value(layer, p) {
                 Value::Scalar(v) if (0.0..=100.0).contains(&v) => v,

@@ -1,4 +1,4 @@
-//! Exact CPU movie tiles for opaque, translated solid layers. A tile is a run
+//! Exact CPU movie tiles for translated solid layers. A tile is a run
 //! of identical 2×2 cells in both axes, not an estimate from sampled pixels.
 
 use std::borrow::Cow;
@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use effectcraft_project::render_queue::Channels;
 use effectcraft_project::{BitDepth, Comp};
-use effectcraft_raster::Image;
 use effectcraft_raster::yuv::{Codes420, Frame420, Planes, Yuv420};
+use effectcraft_raster::{Image, over_pixel};
+use effectcraft_render::color::Pipe;
 
 use super::{Cx, Last, Proof};
 use crate::cert::{Card, cards};
@@ -66,17 +67,19 @@ impl Grid {
 
     /// Each output cell has exactly the same four layer memberships as its
     /// representative. Keep transparent canvas pixels for the real RGB packer.
-    fn image(&self, now: &[Card]) -> Image {
+    fn image(&self, now: &[Card], pipe: Pipe) -> Image {
         let mut img = Image::new(2 * (self.x.len() - 1) as u32, 2 * (self.y.len() - 1) as u32);
         for (j, row) in img.data.chunks_exact_mut(img.width as usize).enumerate() {
             let y = (2 * self.y[j / 2] + j % 2) as u32;
             for (i, pixel) in row.iter_mut().enumerate() {
                 let x = (2 * self.x[i / 2] + i % 2) as u32;
-                if let Some(card) = now.iter().find(|c| {
-                    let r = c.rect;
-                    r.x0 <= x && x < r.x1 && r.y0 <= y && y < r.y1
-                }) {
-                    *pixel = card.pixel;
+                // Normal over must round after each layer, even if the
+                // encoder ultimately wants fewer bits than the project.
+                for card in now.iter().rev() {
+                    let r = card.rect;
+                    if r.x0 <= x && x < r.x1 && r.y0 <= y && y < r.y1 {
+                        *pixel = if card.pixel[3] == 1.0 { card.pixel } else { pipe.quantize_px(over_pixel(*pixel, card.pixel)) };
+                    }
                 }
             }
         }
@@ -218,6 +221,7 @@ impl Cx<'_> {
         });
         // Validate every requested sample before allocating any full planes.
         let poses = cards(self.job, tail.as_ref().map(|b| b.frame), ks)?;
+        let pipe = Pipe::of(&self.project.settings);
         let mut old = tail.as_ref().map(|_| poses[0].as_slice());
         let mut picture = tail.map(|b| b.picture);
         let mut out = Vec::with_capacity(ks.len());
@@ -227,7 +231,7 @@ impl Cx<'_> {
             }
             if old != Some(now.as_slice()) {
                 let grid = Grid::new(w, h, old.unwrap_or_default(), now);
-                let img = grid.image(now);
+                let img = grid.image(now, pipe);
                 let small = input.pack(self, comp, &img, channels, img.width, img.height);
                 if !mode.accepts(&small, img.width, img.height) {
                     return None;
@@ -264,10 +268,21 @@ mod tests {
             (1, 1, [0.5013; 3], vec![(95.5, 47.5)]),
             (24, 16, [0.1, 0.8, 0.2], vec![(24.0, 16.0)]),
             (7, 5, [0.7, 0.2, 0.1], vec![(18.5, 12.5), (23.5, 16.5), (80.5, 37.5), (80.5, 37.5), (80.5, 37.5), (18.5, 12.5)]),
+            (20, 12, [0.13, 0.31, 0.87], vec![(78.0, 36.0)]),
         ] {
             let solid = Solid { width, height, color, pixel_aspect: 1.0 };
             let item = project.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
             let mut layer = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (width, height), None);
+            if width == 20 {
+                layer.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(61.7);
+            }
+            if width == 7 {
+                layer.props.prop_mut("transform/opacity").unwrap().keys = [100.0, 32.0, 47.3, 47.3, 47.3, 100.0]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(k, a)| Keyframe::new(rate.tick_of(k as i64), Value::Scalar(a)))
+                    .collect();
+            }
             if width == 1 {
                 layer.in_point = rate.tick_of(3);
                 layer.out_point = rate.tick_of(4);

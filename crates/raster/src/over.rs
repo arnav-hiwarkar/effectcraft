@@ -102,9 +102,10 @@ fn channels(p: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
     [[ac[0], bd[0], ac[1], bd[1]], [ac[2], bd[2], ac[3], bd[3]], [ac2[0], bd2[0], ac2[1], bd2[1]], [ac2[2], bd2[2], ac2[3], bd2[3]]]
 }
 
-/// Normal blending of one pixel.
+/// Normal blending of one premultiplied pixel, with opacity already applied.
+/// The caller applies any project-depth rounding to the result.
 #[inline(always)]
-pub(crate) fn over(d: Px, s: Px) -> Px {
+pub fn over(d: Px, s: Px) -> Px {
     let k = 1.0 - s[3];
     [s[0] + d[0] * k, s[1] + d[1] * k, s[2] + d[2] * k, s[3] + d[3] * k]
 }
