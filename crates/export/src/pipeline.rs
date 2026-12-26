@@ -533,14 +533,14 @@ impl PlaneSource {
 /// Only a full canvas may enter a sink that applies the output crop itself.
 enum Sample {
     Full(Image),
-    Output(Image),
+    Cropped { img: Image, visible: (u32, u32) },
 }
 
 impl Sample {
     fn finish(self, cx: &Cx<'_>) -> Image {
         match self {
             Self::Full(img) => cx.crop_resize(img),
-            Self::Output(img) => img,
+            Self::Cropped { img, visible: (w, h) } => cx.resize_cropped(img, w, h),
         }
     }
 }
@@ -2005,8 +2005,8 @@ impl<'a> Cx<'a> {
         let (img, clipped) = self.render_region(comp, i, on).await;
         if clipped {
             let (w, h) = self.job.settings.output_size(comp);
-            let (w, h) = self.job.output.frame_size(w, h, self.output_scale());
-            Sample::Output(self.resize_cropped(img, w, h))
+            let visible = self.job.output.frame_size(w, h, self.output_scale());
+            Sample::Cropped { img, visible }
         } else {
             Sample::Full(img)
         }
@@ -2803,13 +2803,18 @@ impl<'a> Cx<'a> {
                 Ok(pixels) => return pixels,
                 Err(sample) => sample,
             };
-            if let Sample::Full(img) = &sample {
-                if let Some(pixels) = program.as_ref().and_then(|p| p.run(img, comp.background)) {
-                    return pixels;
-                }
-                if let Input::Main10 { share_with_gop } = input
-                    && let Some(p) = crate::deep::sink::main10(img, comp.background, self.job.output, self.output_scale(), (w, h))
-                {
+            if let Sample::Full(img) = &sample
+                && let Some(pixels) = program.as_ref().and_then(|p| p.run(img, comp.background))
+            {
+                return pixels;
+            }
+            if let Input::Main10 { share_with_gop } = input {
+                let om = self.job.output;
+                let planes = match &sample {
+                    Sample::Full(img) => crate::deep::sink::main10(img, comp.background, om, self.output_scale(), (w, h)),
+                    Sample::Cropped { img, visible } => crate::deep::sink::main10_region(img, comp.background, om.resize, (0, 0, 0, 0), *visible, (w, h)),
+                };
+                if let Some(p) = planes {
                     return if share_with_gop { Pixels::Hevc10(Arc::new(p)) } else { Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p)) };
                 }
             }
@@ -3512,12 +3517,8 @@ pub(crate) fn cropped_bicubic(
     let (t, l, b, r) = edges;
     let extent = |side: u32, a: i32, z: i32| u32::try_from((i64::from(side) - i64::from(a) - i64::from(z)).max(1)).ok();
     let (cw, ch) = (extent(img.width, l, r)?, extent(img.height, t, b)?);
-    let area = |x, y| u64::from(x) * u64::from(y);
-    if edges == (0, 0, 0, 0)
-        || (cw, ch) == (w, h)
-        || (cw > w.saturating_mul(2) && ch > h.saturating_mul(2))
-        || area(cw, ch) < area(img.width, img.height).min(area(w, h))
-    {
+    let area = |x: u32, y: u32| u64::from(x) * u64::from(y);
+    if (cw, ch) == (w, h) || (cw > w.saturating_mul(2) && ch > h.saturating_mul(2)) || area(cw, ch) < area(img.width, img.height).min(area(w, h)) {
         return None;
     }
     img.bicubic_crop_sampler((l, t), (cw, ch), (w, h))
@@ -6202,7 +6203,8 @@ mod tests {
             for (a, b) in actual.data.iter().zip(&expected.data) {
                 assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
             }
-            for (channels, mode) in [(Channels::Alpha, AlphaMode::Straight), (Channels::Rgba, AlphaMode::Straight), (Channels::Rgba, AlphaMode::Premultiplied)] {
+            let modes = [(Channels::Alpha, AlphaMode::Straight), (Channels::Rgba, AlphaMode::Straight), (Channels::Rgba, AlphaMode::Premultiplied)];
+            for (channels, mode) in modes {
                 let still = |img: &Image| Source { img, channels, mode, bg }.still(w, h).0;
                 assert_eq!(still(&actual), still(&expected));
             }
@@ -6210,13 +6212,36 @@ mod tests {
             // Codec padding is black. Transparent crop padding shows the background.
             for (cw, ch) in [(w, h), (w - 1, h - 1), (w + 1, h + 1)] {
                 let packed = crate::deep::sink::main10(&src, bg, &om, 1.0, (cw, ch)).expect("direct cropped Main10");
+                let clipped = crate::deep::sink::main10_region(&staged, bg, resize, (0, 0, 0, 0), (w, h), (cw, ch)).expect("already cropped");
                 let mut y = vec![0; (cw * ch) as usize];
                 let mut u = vec![0; (cw.div_ceil(2) * ch.div_ceil(2)) as usize];
                 let mut v = u.clone();
                 reference.pack::<2, 2>(cw as usize, &mut y, &mut u, &mut v);
-                assert_eq!((packed.y, packed.u, packed.v), (y, u, v));
+                let planes = (y, u, v);
+                assert_eq!((packed.y, packed.u, packed.v), planes);
+                assert_eq!((clipped.y, clipped.u, clipped.v), planes);
             }
         }
+    }
+
+    #[test]
+    fn crop_with_large_reduction_keeps_the_two_axis_prefilter() {
+        use effectcraft_project::render_queue::{Crop, Resize};
+
+        let mut src = Image::new(32, 26);
+        // A single bright column contributes to the box filter but falls
+        // outside the four horizontal taps at the final sampling centres.
+        for y in 0..src.height {
+            src.set(1, y, [0.5, 0.0, 0.0, 0.5]);
+        }
+        let crop_edges = Crop { enabled: true, top: 1, left: 1, bottom: 1, right: 1, ..Default::default() };
+        let resize = Resize { enabled: true, width: 5, height: 4, lock_aspect: false, quality: ResizeQuality::High };
+        let om = OutputModule { crop: crop_edges, resize, ..OutputModule::default() };
+        let staged = crop(&src, 1, 1, 1, 1);
+        let expected = resize_output(&staged, 5, 4, resize.quality);
+        assert!(expected.data.iter().any(|p| p[3] > 0.0));
+        assert!(crate::deep::sink::main10(&src, [0.0; 3], &om, 1.0, (6, 4)).is_none());
+        assert!(run_crop_resize(src, &om, 1.0) == expected);
     }
 
     /// Match predicted dimensions across crop, padding, ROI scale, aspect locks and resize qualities.

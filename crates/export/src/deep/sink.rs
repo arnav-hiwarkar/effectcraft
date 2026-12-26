@@ -1,6 +1,6 @@
 //! CPU RGB Main10. Keep the final geometry and background composite in the plane writer.
 
-use effectcraft_project::render_queue::{OutputModule, ResizeQuality};
+use effectcraft_project::render_queue::{OutputModule, Resize, ResizeQuality};
 use effectcraft_raster::yuv::{BLOCK, Planes};
 use effectcraft_raster::{Image, whole};
 use rayon::prelude::*;
@@ -10,11 +10,24 @@ use super::{limited, unit};
 /// Geometry is derived from the actual render, as in Cx::crop_resize. A declined
 /// geometry leaves the original image available for that path.
 pub(crate) fn main10(img: &Image, bg: [f32; 3], om: &OutputModule, scale: f64, coded: (u32, u32)) -> Option<Planes<u16>> {
+    let visible = om.frame_size(img.width, img.height, scale);
+    let edges = om.crop.edges(img.width, img.height, scale);
+    main10_region(img, bg, om.resize, edges, visible, coded)
+}
+
+/// A render clipped before field weaving already has the requested crop.
+/// Its visible size still comes from the full composition's output module.
+pub(crate) fn main10_region(
+    img: &Image,
+    bg: [f32; 3],
+    resize: Resize,
+    edges: (i32, i32, i32, i32),
+    (w, h): (u32, u32),
+    coded: (u32, u32),
+) -> Option<Planes<u16>> {
     if img.is_empty() || coded.0 == 0 || coded.1 == 0 || img.data.len() != (img.width as usize).checked_mul(img.height as usize)? {
         return None;
     }
-    let (w, h) = om.frame_size(img.width, img.height, scale);
-    let edges = om.crop.edges(img.width, img.height, scale);
     let (top, left, _, _) = edges;
     let over = |p: [f32; 4]| {
         let k = 1.0 - unit(p[3]);
@@ -23,30 +36,12 @@ pub(crate) fn main10(img: &Image, bg: [f32; 3], om: &OutputModule, scale: f64, c
     let inside = |x: usize, y: usize| x < w as usize && y < h as usize;
     // Blend only after filtering premultiplied RGBA. Taps outside the
     // crop see transparent black even if the original canvas continues.
-    if om.resize.enabled && edges != (0, 0, 0, 0) {
-        if om.resize.quality != ResizeQuality::High {
+    if resize.enabled && (edges != (0, 0, 0, 0) || (w, h) != (img.width, img.height)) {
+        if resize.quality != ResizeQuality::High {
             return None;
         }
         let sample = crate::pipeline::cropped_bicubic(img, edges, (w, h))?;
         return planes(coded, |x, y| if inside(x, y) { over(sample(x, y)) } else { [0.0; 3] });
-    }
-    if om.resize.enabled && (w, h) != (img.width, img.height) {
-        // Large reductions require a box pass.
-        if om.resize.quality != ResizeQuality::High || (img.width > w * 2 && img.height > h * 2) {
-            return None;
-        }
-        let sx = img.width as f64 / w as f64;
-        let sy = img.height as f64 / h as f64;
-        return planes(coded, |x, y| {
-            if !inside(x, y) {
-                return [0.0; 3];
-            }
-            let fx = ((x as f64 + 0.5) * sx).clamp(0.5, img.width as f64 - 0.5);
-            let fy = ((y as f64 + 0.5) * sy).clamp(0.5, img.height as f64 - 0.5);
-            let mut p = img.sample_bicubic(fx, fy);
-            p[3] = p[3].min(1.0);
-            over(p)
-        });
     }
     // Most pictures (including positive crops) need no bounds decisions inside a block.
     if left >= 0
