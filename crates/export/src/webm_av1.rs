@@ -89,7 +89,8 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     // RGB, or the alpha matte alone (Channels: Alpha); AV1 in WebM carries no alpha track.
     let channels = if job.output.channels == Channels::Alpha { Channels::Alpha } else { Channels::Rgb };
     let input = gops.first().input(job.project.settings.bit_depth);
-    let render = |_: u64, img: effectcraft_raster::Image| input.pack(job, comp, &img, channels, w, h);
+    let packed = gops.parallel() && job.gpu_gop_planes();
+    let render = |ks| job.gop_frames(comp, ks, (channels, w, h), input, packed);
     let held = crate::pipeline::Held::new();
     let batch_frames = |ks| job.movie_frames(comp, ks, &held, (channels, w, h), input);
     let beside = Beside::shared();
@@ -112,7 +113,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
             }
             st.advance(end - i)?;
         } else if parallel {
-            let packets = gops.batch(job, comp, i..end, render, |enc, px, k| encode_gop_frame(enc, px, k), |n| st.advance(n)).await?;
+            let packets = gops.batch(job, i..end, render, |enc, px, k| encode_gop_frame(enc, px, k), |n| st.advance(n)).await?;
             for (k, ps) in (i..end).zip(packets) {
                 for p in ps {
                     keep(&stream, &p);

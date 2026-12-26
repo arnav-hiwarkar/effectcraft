@@ -341,7 +341,8 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     let channels = if alpha { Channels::Rgba } else { colour_channels };
     // (with an alpha track the encoder needs the alpha too: RGBA)
     let input = if alpha { Input::Rgba8 } else { Input::Yuv420(Codes420::EightMean.into()) };
-    let render = |_: u64, img: effectcraft_raster::Image| input.pack(job, comp, &img, channels, w, h);
+    let packed = gops.parallel() && job.gpu_gop_planes();
+    let render = |ks| job.gop_frames(comp, ks, (channels, w, h), input, packed);
     let held = crate::pipeline::Held::new();
     let batch_frames = |ks| job.movie_frames(comp, ks, &held, (channels, w, h), input);
     // The colour and alpha VP9 streams of frame `k`, side by side.
@@ -401,7 +402,6 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         } else if parallel {
             gops.batch(
                 job,
-                comp,
                 i..end,
                 render,
                 |encoders, px, k| {

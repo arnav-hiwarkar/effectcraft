@@ -825,7 +825,8 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         None => reuse = None,
     }
     let input = gops.first().input(job.project.settings.bit_depth);
-    let render = |_: u64, img: effectcraft_raster::Image| input.pack(job, comp, &img, channels, w, h);
+    let packed = gops.parallel() && job.gpu_gop_planes();
+    let render = |ks| job.gop_frames(comp, ks, (channels, w, h), input, packed);
     let held = crate::pipeline::Held::new();
     let batch_frames = async |ks: Vec<u64>| job.movie_frames(comp, ks, &held, (channels, w, h), input).await;
     // Read as each batch is encoded: Auto's CPU cap settles only once frames have rendered.
@@ -848,7 +849,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let (mut pending, mut ready, seed) = if first_run.is_none() {
         (Vec::new(), Vec::new(), None)
     } else if gops.parallel() {
-        let packets = gops.batch(job, comp, 0..first_end, render, cq, |n| st.advance(n)).await?;
+        let packets = gops.batch(job, 0..first_end, render, cq, |n| st.advance(n)).await?;
         (packets.into_iter().flatten().collect(), Vec::new(), None)
     } else {
         let mut first: Vec<Arc<Pixels>> = batch_frames((0..first_end).collect()).await;
@@ -967,7 +968,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         let run_end = part.end;
         let end = window.movie_end(i, run_end);
         if gops.parallel() {
-            let packets = gops.batch(job, comp, i..end, render, cq, |n| st.advance(n)).await?;
+            let packets = gops.batch(job, i..end, render, cq, |n| st.advance(n)).await?;
             for ps in packets {
                 job.timed(Stage::Write, || write_video(&mut mux, &ps, end))?;
             }

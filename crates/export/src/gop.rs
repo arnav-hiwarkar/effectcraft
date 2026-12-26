@@ -6,9 +6,7 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 
-use effectcraft_project::Comp;
 use effectcraft_project::render_queue::{Channels, OutputFormat, OutputModule, RateControlMode, WebmVideoCodec};
-use effectcraft_raster::Image;
 use rayon::prelude::*;
 
 use crate::pipeline::{Stage, catch_encode};
@@ -90,12 +88,13 @@ impl<E: Send, P: Send> Gops<E, P> {
     /// `progress` is told how many more frames are encoded, those kept for later calls
     /// included: after each pass, and once more (with none) before the batch is returned,
     /// so a batch served from the queues can still be stopped. Its error ends the batch.
-    pub async fn batch<F: Send>(
+    /// The renderer receives the exact indices assigned to these encoders, which can be a
+    /// keyframe interval apart. Its result must be in that same order.
+    pub async fn batch<F: Send, R: Future<Output = Vec<F>>>(
         &mut self,
         job: &Cx<'_>,
-        comp: &Comp,
         range: Range<u64>,
-        render: impl Fn(u64, Image) -> F + Send + Sync,
+        render: impl Fn(Vec<u64>) -> R,
         encode: impl Fn(&mut E, &F, u64) -> Result<(P, usize)> + Sync,
         mut progress: impl FnMut(u64) -> Result<()>,
     ) -> Result<Vec<P>> {
@@ -104,7 +103,7 @@ impl<E: Send, P: Send> Gops<E, P> {
         // Auto measures CPU and GPU on the first contiguous batch. Keep its
         // sample frames and assign each to the encoder that will continue it.
         if !self.parallel() || job.choice().is_none() {
-            let frames = job.frames(comp, range.clone().collect(), render).await;
+            let frames = render(range.clone().collect()).await;
             let encoded = range.end.saturating_sub(range.start);
             let out: Result<Vec<P>> = job.timed(Stage::Encode, || {
                 catch_encode(|| frames.iter().zip(range).map(|(px, k)| encode(&mut self.encoders[lane(k)], px, k).map(|p| p.0)).collect())
@@ -140,7 +139,7 @@ impl<E: Send, P: Send> Gops<E, P> {
                 }
             }
             let encoded = indices.len() as u64;
-            let frames = job.frames(comp, indices.clone(), &render).await;
+            let frames = render(indices.clone()).await;
             let packets = job.timed(Stage::Encode, || {
                 catch_encode(|| encoders.par_iter_mut().zip(frames).zip(indices).map(|((encoder, px), index)| encode(encoder, &px, index)).collect::<Vec<_>>())
             })?;
@@ -192,7 +191,7 @@ mod tests {
 
     #[test]
     fn large_packets_pause_lookahead_and_worker_errors_reach_the_caller() {
-        use effectcraft_project::{ItemKind, Project, render_queue::RenderSettings};
+        use effectcraft_project::{Comp, ItemKind, Project, render_queue::RenderSettings};
         use effectcraft_render::{NoFootage, passes::block_on};
         use effectcraft_time::{FrameRate, Tick};
 
@@ -225,11 +224,11 @@ mod tests {
             seen.push(k);
             Ok((k, 128 << 20)) // Charge a large packet without allocating it.
         };
-        let render = |_, _| vec![];
-        assert_eq!(block_on(gops.batch(&cx, comp, 0..4, render, encode, |_| Ok(()))).unwrap(), [0, 1, 2, 3]);
+        let render = |ks| cx.frames(comp, ks, |_, _| vec![]);
+        assert_eq!(block_on(gops.batch(&cx, 0..4, render, encode, |_| Ok(()))).unwrap(), [0, 1, 2, 3]);
         assert_eq!(gops.encoders[1], [4], "stop after the first oversized packet");
-        assert_eq!(block_on(gops.batch(&cx, comp, 4..8, render, encode, |_| Ok(()))).unwrap(), [4, 5, 6, 7]);
-        let err = block_on(gops.batch(&cx, comp, 8..9, render, encode, |_| Ok(())));
+        assert_eq!(block_on(gops.batch(&cx, 4..8, render, encode, |_| Ok(()))).unwrap(), [4, 5, 6, 7]);
+        let err = block_on(gops.batch(&cx, 8..9, render, encode, |_| Ok(())));
         assert!(matches!(err, Err(crate::ExportError::Encode(e)) if e == "last GOP failed"));
     }
 }
