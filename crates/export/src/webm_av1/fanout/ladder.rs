@@ -32,7 +32,7 @@ struct Rung {
     encoder: Av1,
     writer: Writer,
     size: (u32, u32),
-    quality: ResizeQuality,
+    resize: Option<ResizeQuality>,
     kbps: u32,
     group: Vec<Block>,
     mux: Vec<Permit>,
@@ -47,7 +47,13 @@ impl Rung {
         // Same conservative padded working-set estimate as GOP lanes, plus
         // the scaled image and the possible 2x bicubic prefilter surface.
         let work = 40 * u64::from(w.max(128)) * u64::from(h.max(128));
-        let scale = if (w, h) == (width, height) { 0 } else { 80 * u64::from(w) * u64::from(h) };
+        let resize = ((w, h) != (width, height)).then_some(output.resize.quality);
+        let surfaces = match resize {
+            None => 0,
+            Some(ResizeQuality::High) if width > 2 * w && height > 2 * h => 5,
+            Some(_) => 1,
+        };
+        let scale = surfaces * 16 * u64::from(w) * u64::from(h);
         if w > width || h > height || work + scale > *room {
             return Err(ExportError::Unsupported("AV1 ladder dimensions or encoder budget exceeded".into()));
         }
@@ -62,16 +68,15 @@ impl Rung {
         let video = video_track("V_AV1", Some(&encoder.av1c()), rate, w, h, false, codes);
         let writer = Writer::new(job, output, path, &video, rate, total)?;
         *room -= work + scale;
-        Ok(Self { encoder, writer, size: (w, h), quality: output.resize.quality, kbps: output.bitrate_kbps, group: vec![], mux: vec![], _working_set: permit })
+        Ok(Self { encoder, writer, size: (w, h), resize, kbps: output.bitrate_kbps, group: vec![], mux: vec![], _working_set: permit })
     }
 
-    fn encode(&mut self, job: &Cx, index: u64, image: &Image, pixels: &Pixels) -> Result<Vec<Packet>> {
+    fn encode(&mut self, job: &Cx, index: u64, image: Option<&Image>, pixels: &Pixels) -> Result<Vec<Packet>> {
         let (w, h) = self.size;
-        if (w, h) == (image.width, image.height) {
-            return self.encoder.encode(pixels, index);
-        }
+        let Some(quality) = self.resize else { return self.encoder.encode(pixels, index) };
+        let image = image.ok_or_else(|| ExportError::Encode("missing AV1 ladder resize source".into()))?;
         let comp = job.comp().ok_or(ExportError::NoComp)?;
-        let scaled = resize_output(image, w, h, self.quality);
+        let scaled = resize_output(image, w, h, quality);
         let input = self.encoder.input(job.project.settings.bit_depth);
         let converted = input.pack(job, comp, &scaled, job.output.channels, w, h);
         self.encoder.encode(&converted, index)
@@ -106,7 +111,11 @@ impl Renditions for Ladder<'_> {
         }
     }
 
-    fn picture(&mut self, job: &Cx, index: u64, image: &Image, pixels: &Pixels, packets: &[Packet]) {
+    fn needs_image(&self) -> bool {
+        self.active.iter().any(|rung| rung.resize.is_some())
+    }
+
+    fn picture(&mut self, job: &Cx, index: u64, image: Option<&Image>, pixels: &Pixels, packets: &[Packet]) {
         let [leader] = packets else {
             self.active.clear();
             return;
