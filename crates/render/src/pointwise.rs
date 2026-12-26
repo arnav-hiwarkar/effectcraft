@@ -63,12 +63,11 @@ impl Channels {
         if pixels < 16 * (levels as usize + 1) || !steps.iter().all(independent) {
             return None;
         }
-        let mut data: Vec<_> = (0..=levels as usize)
-            .map(|n| {
-                let v = n as f32 * (1.0 / levels);
-                [v, v, v, 1.0]
-            })
-            .collect();
+        let mut data = Vec::with_capacity(levels as usize + 2);
+        data.extend((0..=levels as usize).map(|n| {
+            let v = n as f32 * (1.0 / levels);
+            [v, v, v, 1.0]
+        }));
         data.push([0.0; 4]);
         let mut ramp = evaluate(pipe, steps, data);
         let clear = ramp.pop()?;
@@ -92,36 +91,41 @@ impl Channels {
 }
 
 /// As on the canvas, work on each distinct colour once if there is enough repetition.
-fn by_colour(pipe: Pipe, steps: &[FxStep], pixels: &mut [Px]) {
+fn by_colour(run: impl FnOnce(Vec<Px>) -> Vec<Px>, pixels: &mut [Px]) {
     let n = pixels.len();
     if n == 0 {
         return;
     }
     match Colours::of(pixels, n, 0..n) {
         Some(mut colours) => {
-            colours.each = evaluate(pipe, steps, colours.each);
+            colours.each = run(colours.each);
             colours.spread(pixels, n, 0..n);
         }
-        None => pixels.copy_from_slice(&evaluate(pipe, steps, pixels.to_vec())),
+        None => pixels.copy_from_slice(&run(pixels.to_vec())),
     }
 }
 
-pub(crate) fn apply(pipe: Pipe, steps: &[FxStep], mut buf: Buf) -> Buf {
-    let pixels = &mut buf.img.data;
-    let table = Channels::new(pipe, steps, pixels.len());
-    pixels.par_chunks_mut(32 * 1024).for_each(|chunk| {
-        let Some(t) = &table else {
-            return by_colour(pipe, steps, chunk);
+/// An independent run, or the ordinary effects between two such runs.
+/// A later run can use a table even when an earlier effect mixes channels.
+struct Stage<'a> {
+    steps: &'a [FxStep<'a>],
+    table: Option<Channels>,
+}
+
+impl Stage<'_> {
+    fn run(&self, pipe: Pipe, pixels: &mut [Px]) {
+        let Some(t) = &self.table else {
+            return by_colour(|data| evaluate(pipe, self.steps, data), pixels);
         };
         // Keep sparse antialiased edges off the hot path. If misses are
         // common, switch the rest of the chunk back to the ordinary run.
-        if chunk.iter().take(32).all(|p| t.get(*p).is_none()) {
-            return by_colour(pipe, steps, chunk);
+        if pixels.iter().take(32).all(|p| t.get(*p).is_none()) {
+            return by_colour(|data| evaluate(pipe, self.steps, data), pixels);
         }
         let mut at = Vec::new();
         let mut other = Vec::new();
         let mut done = 0;
-        for (i, p) in chunk.iter_mut().enumerate() {
+        for (i, p) in pixels.iter_mut().enumerate() {
             if let Some(q) = t.get(*p) {
                 *p = q;
             } else {
@@ -134,13 +138,94 @@ pub(crate) fn apply(pipe: Pipe, steps: &[FxStep], mut buf: Buf) -> Buf {
             }
         }
         if !other.is_empty() {
-            by_colour(pipe, steps, &mut other);
+            by_colour(|data| evaluate(pipe, self.steps, data), &mut other);
             for (i, q) in at.into_iter().zip(other) {
-                chunk[i] = q;
+                pixels[i] = q;
             }
         }
         if done != 0 {
-            by_colour(pipe, steps, &mut chunk[done..]);
+            by_colour(|data| evaluate(pipe, self.steps, data), &mut pixels[done..]);
+        }
+    }
+}
+
+/// A photo may have millions of distinct colours before a tint and only
+/// hundreds afterwards. Sample again before evaluating the expensive tail.
+fn reduces(step: &FxStep) -> bool {
+    matches!(
+        step.spec.id,
+        "ec.color.blackwhite"
+            | "ec.color.tint"
+            | "ec.color.tritone"
+            | "ec.color.cctoner"
+            | "ec.stylize.threshold"
+            | "ec.stylize.ccthreshold"
+            | "ec.stylize.ccthresholdrgb"
+            | "ec.stylize.posterize"
+    )
+}
+
+fn stages<'a>(pipe: Pipe, steps: &'a [FxStep<'a>], pixels: usize) -> Vec<Stage<'a>> {
+    let mut stages = Vec::new();
+    let mut start = 0;
+    // Bound the total ramp storage, including on very deep 16 bpc stacks.
+    let mut remaining = 2 * 1024 * 1024 / size_of::<Px>();
+    let mut i = 0;
+    while i < steps.len() {
+        if let Some(levels) = pipe.levels
+            && remaining >= levels as usize + 2
+            && independent(&steps[i])
+        {
+            let end = i + steps[i..].iter().take_while(|s| independent(s)).count();
+            if let Some(table) = Channels::new(pipe, &steps[i..end], pixels) {
+                if start < i {
+                    stages.push(Stage { steps: &steps[start..i], table: None });
+                }
+                remaining -= table.ramp.len() + 1;
+                stages.push(Stage { steps: &steps[i..end], table: Some(table) });
+                start = end;
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    if start < steps.len() {
+        stages.push(Stage { steps: &steps[start..], table: None });
+    }
+    stages
+}
+
+fn run_stages(pipe: Pipe, stages: &[Stage], pixels: &mut [Px]) {
+    if let [only] = stages {
+        return only.run(pipe, pixels);
+    }
+    by_colour(
+        |mut data| {
+            for stage in stages {
+                if stage.table.is_some() {
+                    stage.run(pipe, &mut data);
+                } else {
+                    data = evaluate(pipe, stage.steps, data);
+                }
+            }
+            data
+        },
+        pixels,
+    );
+}
+
+pub(crate) fn apply(pipe: Pipe, steps: &[FxStep], mut buf: Buf) -> Buf {
+    let pixels = &mut buf.img.data;
+    // At most one extra palette scan. Don't break up a table just to
+    // re-index colours already handled in constant time.
+    let split = steps.iter().position(reduces).map(|i| i + 1).filter(|&i| steps.len() - i >= 2 && !steps[i..].iter().all(independent)).unwrap_or(steps.len());
+    let head = stages(pipe, &steps[..split], pixels.len());
+    let tail = stages(pipe, &steps[split..], pixels.len());
+    pixels.par_chunks_mut(32 * 1024).for_each(|chunk| {
+        run_stages(pipe, &head, chunk);
+        if !tail.is_empty() {
+            run_stages(pipe, &tail, chunk);
         }
     });
     buf
