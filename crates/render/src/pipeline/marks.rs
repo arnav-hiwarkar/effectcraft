@@ -60,7 +60,7 @@ impl Renderer<'_> {
         let mut buf = MarksPlan::on_solid(effect, &fx, [grid.width, grid.height], grid.pixel, glow);
         self.pipe.quantize(&mut buf.img);
         if glow {
-            let stack = EffectStack { first: index + 1, adjustment: false, limit: usize::MAX, origin };
+            let stack = EffectStack { first: index + 1, adjustment: false, window: None, limit: usize::MAX, origin };
             buf = self.effect_space_stack(ctx, layer, buf, stack, None);
         }
         Some(buf)
