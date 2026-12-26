@@ -504,3 +504,32 @@ impl Exporter for HardwareExporter {
         self.files.export_with(job, None, Some(&self.hardware), progress)
     }
 }
+
+#[test]
+fn intel_trials_need_a_supported_api_and_explicit_bitrate() {
+    let path = std::env::current_exe().unwrap();
+    let adapter = |name: &str| format!("{name}={}", path.display()).parse::<VideoAdapter>();
+    for bad in ["qsv-lp0", "vaapi-std8", "nvenc-lp4", "amf-std1", "vt-lp2", "qsv-lp4-intent"] {
+        assert!(adapter(bad).is_err());
+    }
+    let r = HardwareRequest {
+        codec: HardwareCodec::Hevc,
+        bit_depth: 10,
+        quality: Some(70),
+        frames: 30,
+        width: 1920,
+        height: 1080,
+        rate: [30, 1],
+        bitrate_kbps: 8000,
+        keyint: 30,
+        primaries: 1,
+        transfer: 1,
+        matrix: 1,
+    };
+    for name in ["qsv-lp7", "vaapi-std4"] {
+        let mut trial = adapter(name).unwrap();
+        trial.command = Box::new(|| panic!("a quality request must decline before starting the helper"));
+        let encoder = VideoHelperEncoder::from_adapters(vec![trial]).unwrap();
+        assert!(matches!(encoder.open(&r, None), Err(HardwareRefusal::Declined(why)) if why.contains("explicit bitrate")));
+    }
+}
