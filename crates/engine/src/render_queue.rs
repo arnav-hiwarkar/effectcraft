@@ -24,6 +24,9 @@ use serde_json::{Value, json};
 
 use crate::{Event, Session};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod fanout;
+
 /// Stack size of the render-queue worker. A template render that evaluates expressions looking up
 /// compositions by name needs a little over the 2 MiB default in a debug build, which aborted the process (#4982).
 const RENDER_THREAD_STACK: usize = 8 << 20;
@@ -69,7 +72,8 @@ pub struct ExportJob<'a> {
     /// What each of a one-off export's own two layer caches may hold
     /// ([`Session::export_cache_budget`], #3941); `None`: the exporter's default.
     pub cache_budget: Option<usize>,
-    /// Where an export keeps what it encoded, for the next one: the session's disk cache.
+    /// Where an export keeps encoded video for the next one. A private queue cache
+    /// can serve adjacent copies when there is no session disk cache.
     pub kept: Option<&'a effectcraft_render::disk_cache::DiskCache>,
 }
 
@@ -697,6 +701,8 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
     // Time spent paused across the run: the run's and the items' times count active time only.
     let mut run_paused = 0.0_f64;
     let positions = queue_positions(&w.project.render_queue);
+    #[cfg(not(target_arch = "wasm32"))]
+    let fanout = fanout::enabled(&w);
     for (k, modules) in w.items.iter().enumerate() {
         let Some(PlannedOutput { item, .. }) = modules.first() else { continue };
         if shared.cancel.load(Ordering::Relaxed) {
@@ -712,6 +718,8 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
         let renderer = Mutex::new(None);
         let object_matte_warning = std::sync::Once::new();
         let mut completed_output_frames = 0u64;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut history = None;
         for (mi, planned) in modules.iter().enumerate() {
             if shared.cancel.load(Ordering::Relaxed) {
                 r = Err(CANCELLED.into());
@@ -745,6 +753,10 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
             run_paused += paused;
             // The exporter times itself from here: the pause before it started is not in its timing.
             let paused_before_export = paused;
+            #[cfg(not(target_arch = "wasm32"))]
+            if fanout && !shared.cancel.load(Ordering::Relaxed) {
+                fanout::prepare(&mut history, &w.project, &modules[mi..]);
+            }
             if shared.cancel.load(Ordering::Relaxed) {
                 outcome.state = OutputState::NotRun;
                 report(outcome);
@@ -753,6 +765,9 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
             }
             // Send the active segment even if the exporter never calls progress.
             notify(shared);
+            let kept = w.disk_cache.as_deref();
+            #[cfg(not(target_arch = "wasm32"))]
+            let kept = kept.or_else(|| history.as_ref().map(fanout::History::cache));
             let job = ExportJob {
                 strict_footage: w.strict_footage,
                 stop: Some(&shared.cancel),
@@ -771,7 +786,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 object_matte_warning: Some(&object_matte_warning),
                 gpu_frames: w.gpu_frames,
                 cache_budget: Some(w.cache_budget),
-                kept: w.disk_cache.as_deref(),
+                kept,
             };
             let rr = w
                 .exporter
@@ -795,6 +810,8 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                     !shared.cancel.load(Ordering::Relaxed)
                 })
                 .await;
+            #[cfg(not(target_arch = "wasm32"))]
+            fanout::finish(&mut history, planned, rr.as_ref().ok());
             // Active time, as the progress figures count it: the pauses are not part of it.
             outcome.seconds = active_seconds(&output_start, paused);
             outcome.state = match &rr {
