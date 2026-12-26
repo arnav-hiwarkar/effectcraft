@@ -68,6 +68,12 @@ struct Rung {
 }
 
 impl Rung {
+    // Only a suffix can disappear. The first track in an adjacent run
+    // therefore keeps its codec history as long as any copy needs it.
+    fn same_sound(&self, other: &Self) -> bool {
+        self.share_opus == other.share_opus && self.writer.soundtrack == other.writer.soundtrack
+    }
+
     fn open(job: &Cx, output: &OutputModule, path: &str, rate: FrameRate, total: u64, track: &[u8], video: Option<usize>) -> Result<Self> {
         let writer = Writer::new(job, output, path, track, rate, total)?;
         // All rungs share a snapshot, span and admission clock. Opus always
@@ -181,7 +187,7 @@ struct EncodedAudio {
 impl EncodedAudio {
     fn prepare(job: &Cx, rungs: &mut [Rung], until: Tick, last: bool, mix: &mut OpusMix) -> Option<Self> {
         let independent = |r: &Rung| !r.share_opus && r.writer.audio.enabled();
-        let count = rungs.iter().filter(|r| independent(r)).count();
+        let count = rungs.chunk_by(Rung::same_sound).filter(|run| run.first().is_some_and(independent)).count();
         if count < 2 || stopped(job) {
             return None;
         }
@@ -199,7 +205,13 @@ impl EncodedAudio {
             return None;
         }
         let mix = &*mix;
-        let tracks: Vec<_> = rungs.iter_mut().map(|r| independent(r).then_some(&mut r.writer.audio)).collect();
+        // Keep one result slot per audio run, including the leader's
+        // soundtrack and silent runs, so drain can use the same indices.
+        let tracks: Vec<_> = rungs
+            .chunk_by_mut(Rung::same_sound)
+            .filter_map(|run| run.first_mut())
+            .map(|r| independent(r).then_some(&mut r.writer.audio))
+            .collect();
         let packets = job.timed(Phase::Audio, || {
             tracks
                 .into_par_iter()
@@ -224,6 +236,7 @@ struct Ladder<'a> {
     total: u64,
     seen: u64,
     drained: u64,
+    reused_audio_groups: u64,
     scales: Vec<Scale>,
     packs: u64,
     parallel_pictures: u64,
@@ -410,28 +423,44 @@ impl Renditions for Ladder<'_> {
         let last = end == self.total;
         let mut prepared = EncodedAudio::prepare(job, &mut self.active, until, last, mix);
         let mut keep = 0;
-        for rung in &mut self.active {
-            let video = match rung.video {
-                Some(slot) => &self.videos[slot].group[..],
-                None => leader,
-            };
-            if stopped(job) || !video.iter().any(|b| b.track == 1) {
+        'runs: for (index, run) in self.active.chunk_by_mut(Rung::same_sound).enumerate() {
+            if stopped(job) {
                 break;
             }
-            let result = if rung.share_opus {
-                // The leader has already sorted its cluster. Borrow only
-                // audio, including the one final DiscardPadding, in order.
-                job.timed(Phase::Write, || rung.writer.write_group(video, leader.iter().filter(|b| b.track == 2)))
-            } else if let Some(result) = prepared.as_mut().and_then(|batch| batch.packets.get_mut(keep)).and_then(Option::take) {
-                result.and_then(|sound| job.timed(Phase::Write, || rung.writer.write_group(video, &sound)))
+            let Some(first) = run.first_mut() else { break };
+            let sound = if first.share_opus {
+                None
             } else {
-                rung.writer.group(job, video, until, last, mix)
+                let encoded = prepared.as_mut().and_then(|batch| batch.packets.get_mut(index)).and_then(Option::take);
+                match encoded.unwrap_or_else(|| first.writer.audio_group(job, until, last, mix)) {
+                    Ok(sound) => Some(sound),
+                    Err(error) => {
+                        log::info!("AV1 ladder audio refused: {error}");
+                        break;
+                    }
+                }
             };
-            if let Err(error) = result {
-                log::info!("AV1 ladder group refused: {error}");
-                break;
+            for (copy, rung) in run.iter_mut().enumerate() {
+                let video = match rung.video {
+                    Some(slot) => &self.videos[slot].group[..],
+                    None => leader,
+                };
+                if stopped(job) || !video.iter().any(|b| b.track == 1) {
+                    break 'runs;
+                }
+                let result = job.timed(Phase::Write, || match &sound {
+                    Some(track) => rung.writer.write_group(video, track),
+                    None => rung.writer.write_group(video, leader.iter().filter(|b| b.track == 2)),
+                });
+                if let Err(error) = result {
+                    log::info!("AV1 ladder group refused: {error}");
+                    break 'runs;
+                }
+                if copy > 0 && sound.as_ref().is_some_and(|packets| !packets.is_empty()) {
+                    self.reused_audio_groups += 1;
+                }
+                keep += 1;
             }
-            keep += 1;
         }
         self.truncate(keep);
         // Keep each borrowed payload and its permit through the last writer.
@@ -531,6 +560,7 @@ async fn run(
         total,
         seen: 0,
         drained: 0,
+        reused_audio_groups: 0,
         scales: vec![],
         packs: 0,
         parallel_pictures: 0,
@@ -549,6 +579,9 @@ async fn run(
     let shared = ladder.ready.len().saturating_sub(ladder.videos.iter().take_while(|v| v.first < ladder.ready.len()).count());
     if shared > 0 {
         report.timing.encoder.push_str(&format!(", {shared} WebM outputs reused AV1 packets"));
+    }
+    if ladder.reused_audio_groups > 0 {
+        report.timing.encoder.push_str(&format!(", {} follower Opus groups reused", ladder.reused_audio_groups));
     }
     if ladder.reconstructions > 0 {
         report.timing.encoder.push_str(&format!(", {} pre-encode back-projections", ladder.reconstructions));
