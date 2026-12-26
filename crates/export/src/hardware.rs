@@ -11,12 +11,14 @@
 mod headers;
 mod hevc_order;
 mod obu;
+mod planar;
+pub(crate) use obu::next as next_obu;
 
 pub use hevc_order::HevcOrder;
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use craft_media::bitstream::unescape_rbsp;
 use craft_media::isobmff::{Av1Config, AvcConfig, CodecConfig, FourCc, HevcConfig, HevcNalArray, HevcSps, SampleEntry};
@@ -190,6 +192,12 @@ pub enum HardwareRefusal {
 }
 
 pub trait HardwareVideo: Send + Sync {
+    /// Permit strict file exports to retain and reuse whole built-in bitrate
+    /// streams after open declines. An accepted session stays isolated.
+    fn fallback_history(&self) -> bool {
+        false
+    }
+
     /// Take the whole request or refuse it. `stop` is the export's stop request; every wait here and
     /// in the job must watch it.
     fn open<'a>(&'a self, request: &HardwareRequest, stop: Option<&'a AtomicBool>) -> std::result::Result<Box<dyn HardwareJob + 'a>, HardwareRefusal>;
@@ -205,6 +213,12 @@ pub trait HardwareJob: Send {
     /// lacking vendor readback of the implementation that ran the session.
     fn uses_hardware_api(&self) -> bool {
         self.on_hardware()
+    }
+    /// After a submit error, can the provider prove that no frame request
+    /// ever reached this session? A lost reply or uncertain write cannot
+    /// establish this. The default keeps any submission failure terminal.
+    fn no_input_dispatched(&self) -> bool {
+        false
     }
     /// True only for an explicit software recipe requiring grain signaling.
     /// Never infer this permission from the encoder's bytes.
@@ -234,6 +248,21 @@ pub trait HardwareJob: Send {
     }
     fn submit_surface(&mut self, _bytes: &[u8]) -> Result<()> {
         Err(ExportError::Unsupported("no semiplanar transport".into()))
+    }
+    /// Submit the preceding immutable surface again at the next display
+    /// index. False consumes nothing and requests a normal upload.
+    fn repeat_surface(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+    /// Whether this provider retains the two most recent planar inputs.
+    fn retains_planar_pair(&self) -> bool {
+        false
+    }
+    /// Submit the same input as display ordinal `source` at the next index.
+    /// True consumes one new picture. False requires a normal submission.
+    /// Retained bytes are input only, never permission to repeat a packet.
+    fn repeat_planar(&mut self, _source: u64) -> Result<bool> {
+        Ok(false)
     }
     /// Low-aligned planar 10-bit codes in the same order as submit.
     fn submit10(&mut self, _y: &[u16], _u: &[u16], _v: &[u16]) -> Result<()> {
@@ -343,6 +372,7 @@ pub(crate) struct InputTraffic {
     planar: AtomicU64,
     surface: AtomicU64,
     mapped: AtomicU64,
+    repeated: AtomicU64,
     expected: u64,
     pixels: u64,
     depth: u8,
@@ -360,6 +390,7 @@ impl InputTraffic {
         let planar = self.planar.load(Ordering::Relaxed);
         let surface = self.surface.load(Ordering::Relaxed);
         let mapped = self.mapped.load(Ordering::Relaxed);
+        let repeated = self.repeated.load(Ordering::Relaxed);
         let accepted = u128::from(planar) + u128::from(surface);
         let (layout, bpp, bytes) =
             if self.depth == 10 { ("P010LE", "3", u128::from(self.pixels) * 3) } else { ("NV12", "1.5", u128::from(self.pixels) * 3 / 2) };
@@ -371,6 +402,14 @@ impl InputTraffic {
             self.depth,
             accepted * bytes
         );
+        if repeated != 0 {
+            let all = accepted + u128::from(repeated);
+            let avg = (accepted * bytes) as f64 / (all * u128::from(self.pixels)) as f64;
+            summary.push_str(&format!(
+                ", {repeated} additional retained submissions ({} input bytes avoided, {avg:.3} B/px across all submissions)",
+                u128::from(repeated) * bytes
+            ));
+        }
         if mapped != 0 {
             summary.push_str(&format!(", {mapped} from GPU mappings ({} bytes borrowed, helper transfer remains)", u128::from(mapped) * bytes));
         }
@@ -398,11 +437,6 @@ impl Receipt {
 /// The hardware encoder of this movie, or `None`: the built-in one runs, and the log says why.
 pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Codes) -> Result<Option<Hardware<'a>>> {
     let Some(hook) = cx.job.options.hardware.filter(|_| takes(cx.output.format)) else { return Ok(None) };
-    // The queue normally rejects RGBA. A direct API caller must not fall through to
-    // the legacy RGB coercion in the software movie writer either.
-    if cx.output.channels == Channels::Rgba {
-        return Err(ExportError::Unsupported("H.264, HEVC and AV1 cannot preserve an alpha channel".into()));
-    }
     let opened = request(cx, w, h, rate, codes).map_err(HardwareRefusal::Declined).and_then(|request| {
         // Reserve the submission worker, the two planar exchange slots
         // and one session as a unit before opening a provider. The helper
@@ -425,19 +459,13 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
         return Err(ExportError::Cancelled);
     }
     match opened {
-        Ok(hardware) => {
-            let what = if hardware.job.on_hardware() {
-                "hardware encoder"
-            } else if hardware.job.uses_hardware_api() {
-                "external encoder (hardware execution unverified)"
-            } else {
-                "external encoder (it does not say that it is hardware)"
-            };
-            let description = format!("{what}: {}", hardware.job.description());
-            cx.note_hardware(Ok(Receipt { description, traffic: hardware.traffic.clone(), quality_point: hardware.job.quality_point() }));
-            Ok(Some(hardware))
-        }
+        Ok(hardware) => Ok(Some(hardware)),
         Err(HardwareRefusal::Declined(why)) => {
+            // No provider survived open and no source was drawn. Never arm
+            // this on a later submit failure, even before its first send.
+            if hook.fallback_history() {
+                crate::kept::enable_fallback_history(cx);
+            }
             cx.note_hardware(Err(why));
             Ok(None)
         }
@@ -447,6 +475,9 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
 
 pub(crate) struct Hardware<'a> {
     job: Box<dyn HardwareJob + 'a>,
+    // Weak identity prevents address reuse without pinning the GPU slot.
+    previous: Option<Weak<Pixels>>,
+    planar: Option<planar::Pair>,
     traffic: Arc<InputTraffic>,
     bit_depth: u8,
     width: u32,
@@ -500,6 +531,8 @@ impl<'a> Hardware<'a> {
         tag_nclx_limited(&mut entry, codes);
         let samples = Samples::new(r, reorder);
         Ok(Hardware {
+            previous: (job.accepts_surface() && job.uses_hardware_api() && std::env::var("EFFECTCRAFT_RETAIN_SURFACE").is_ok_and(|v| v == "1")).then(Weak::new),
+            planar: (r.bit_depth == 8 && !job.accepts_surface() && job.retains_planar_pair()).then(planar::Pair::default),
             traffic: Arc::new(InputTraffic::new(r, job.accepts_surface(), render)),
             job,
             bit_depth: r.bit_depth,
@@ -518,6 +551,25 @@ impl<'a> Hardware<'a> {
 }
 
 impl Hardware<'_> {
+    pub(crate) fn receipt(&self) -> Receipt {
+        let what = if self.job.on_hardware() {
+            "hardware encoder"
+        } else if self.job.uses_hardware_api() {
+            "external encoder (hardware execution unverified)"
+        } else {
+            "external encoder (it does not say that it is hardware)"
+        };
+        let description = format!("{what}: {}", self.job.description());
+        Receipt { description, traffic: self.traffic.clone(), quality_point: self.job.quality_point() }
+    }
+
+    fn retained(&mut self) -> Result<Vec<Packet>> {
+        self.traffic.repeated.fetch_add(1, Ordering::Relaxed);
+        self.samples.submitted += 1;
+        let packets = self.job.take_packets()?;
+        self.checked(packets, false)
+    }
+
     fn checked(&mut self, packets: Vec<HardwarePacket>, last: bool) -> Result<Vec<Packet>> {
         let first = self.samples.taken == 0;
         let checked = self.samples.check(packets).and_then(|packets| {
@@ -563,6 +615,10 @@ fn analytic_prior(hints: &Priors, index: u64, size: (u32, u32)) -> Option<SolidP
 }
 
 impl VideoEncoder for Hardware<'_> {
+    fn no_input_dispatched(&self) -> bool {
+        self.samples.submitted == 0 && self.job.no_input_dispatched()
+    }
+
     fn sample_entry(&self) -> SampleEntry {
         self.entry.clone()
     }
@@ -586,8 +642,41 @@ impl VideoEncoder for Hardware<'_> {
     fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {
         self.encode_with_priors(pixels, index, None)
     }
+    fn encode_shared(&mut self, pixels: &Arc<Pixels>, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
+        if let Some(pair) = &self.planar
+            && index == self.samples.submitted
+            && let Some(input) = planar::Identity::new(pixels)
+        {
+            let packets = if let Some(source) = pair.source(&input, index)
+                && self.job.repeat_planar(source)?
+            {
+                self.retained()?
+            } else {
+                self.encode_with_priors(pixels, index, hints)?
+            };
+            if let Some(pair) = &mut self.planar {
+                pair.record(input, index);
+            }
+            return Ok(packets);
+        }
+        if let Some(previous) = &self.previous
+            && matches!(&**pixels, Pixels::ByteSurface(..) | Pixels::Surface(..) | Pixels::Mapped(_))
+        {
+            let current = Arc::downgrade(pixels);
+            if index == self.samples.submitted && previous.ptr_eq(&current) && self.job.repeat_surface()? {
+                return self.retained();
+            }
+            let packets = self.encode_with_priors(pixels, index, hints)?;
+            self.previous = Some(current);
+            return Ok(packets);
+        }
+        self.encode_with_priors(pixels, index, hints)
+    }
     fn encode_with_priors(&mut self, pixels: &Pixels, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
-        // Even on a held frame the helper must receive its own picture and timestamp.
+        // A planar or unshared submission also breaks the chain.
+        if let Some(previous) = &mut self.previous {
+            *previous = Weak::new();
+        }
         if index != self.samples.submitted {
             return Err(ExportError::Encode("hardware stream skipped or repeated a frame index".into()));
         }
@@ -860,6 +949,94 @@ fn picture(codec: HardwareCodec, sample: &[u8]) -> std::result::Result<bool, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_input_tracks_allocation_identity_without_pinning_the_mapping() {
+        use craft_video::hevc::{Encoder, EncoderConfig, Profile};
+
+        // A delayed provider. Observe uploads separately from display ticks.
+        struct Keeper {
+            config: Vec<u8>,
+        }
+
+        impl HardwareJob for Keeper {
+            fn description(&self) -> String {
+                "test".into()
+            }
+            fn on_hardware(&self) -> bool {
+                true
+            }
+            fn codec_config(&self) -> &[u8] {
+                &self.config
+            }
+            fn reorder(&self) -> u32 {
+                0
+            }
+            fn accepts_surface(&self) -> bool {
+                true
+            }
+            fn submit_surface(&mut self, bytes: &[u8]) -> Result<()> {
+                assert!(!bytes.is_empty());
+                Ok(())
+            }
+            fn repeat_surface(&mut self) -> Result<bool> {
+                Ok(true)
+            }
+            fn submit(&mut self, _: &[u8], _: &[u8], _: &[u8]) -> Result<()> {
+                panic!("unexpected planar upload")
+            }
+            fn take_packets(&mut self) -> Result<Vec<HardwarePacket>> {
+                Ok(Vec::new())
+            }
+            fn finish(&mut self) -> Result<Vec<HardwarePacket>> {
+                panic!("only testing input")
+            }
+            fn reject(&mut self, why: &str) {
+                panic!("{why}")
+            }
+        }
+
+        let mut cfg = EncoderConfig::new(64, 64, 30, 1);
+        cfg.profile = Profile::Main;
+        cfg.keyint = 2;
+        (cfg.colour_primaries, cfg.transfer_characteristics, cfg.matrix_coeffs) = (1, 1, 1);
+        let config = Encoder::new(cfg).unwrap().hvcc();
+        let r = HardwareRequest {
+            codec: HardwareCodec::Hevc,
+            bit_depth: 8,
+            quality: None,
+            frames: 5,
+            width: 64,
+            height: 64,
+            rate: [30, 1],
+            bitrate_kbps: 1000,
+            keyint: 2,
+            primaries: 1,
+            transfer: 1,
+            matrix: 1,
+        };
+        let job = Keeper { config };
+        let mut hw = Hardware::new(Box::new(job), &r, Codes { primaries: 1, transfer: 1, matrix: 1 }, BitDepth::Bpc8).unwrap();
+        hw.previous = Some(Weak::new());
+        let mapped = |byte: u8| {
+            Arc::new(Pixels::Mapped(effectcraft_render::SurfaceLease {
+                format: SurfaceFormat::Nv12 { dither: false },
+                size: (64, 64),
+                storage: Box::new(vec![byte; 6144]),
+            }))
+        };
+        let a = mapped(16);
+        let b = mapped(17);
+        for (k, picture) in [&a, &a, &b, &a, &a].into_iter().enumerate() {
+            hw.encode_shared(picture, k as u64, None).unwrap();
+        }
+        assert_eq!(hw.traffic.mapped.load(Ordering::Relaxed), 3);
+        assert_eq!(hw.traffic.repeated.load(Ordering::Relaxed), 2);
+        assert_eq!(hw.samples.submitted, r.frames);
+        let weak = Arc::downgrade(&a);
+        drop(a);
+        assert!(weak.upgrade().is_none());
+    }
 
     #[test]
     fn hardware_advice_is_bound_to_the_input_and_a_representable_transition() {

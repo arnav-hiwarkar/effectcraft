@@ -1,0 +1,160 @@
+//! Only for complete 8-bpc CPU canvases. Wait until the shape and input
+//! are known before drawing even one row or allocating the destination.
+use effectcraft_raster::whole;
+use effectcraft_raster::yuv::{Codes420, Frame420, Planes, yuv420_row_pair, yuv420_row_pair_strided};
+use effectcraft_render::ByteRows;
+use rayon::prelude::*;
+
+use super::{Input, Pixels};
+
+pub(super) fn pack(input: Input, rows: &ByteRows<'_>, (w, h): (u32, u32)) -> Option<Pixels> {
+    if rows.size() != (w, h) || w == 0 || h == 0 || !w.is_multiple_of(2) || !h.is_multiple_of(2) {
+        return None;
+    }
+    match input {
+        Input::ByteSurface(layout) => Some(Pixels::ByteSurface(layout, layout.pack_rows(rows)?)),
+        Input::Yuv420(to) if !to.dither => {
+            let frame = match to.codes {
+                Codes420::Eight => Frame420::Bits8(planar(rows, |v| whole(v + 0.5) as u8)?),
+                Codes420::Ten => Frame420::Bits10(planar(rows, |v| whole(4.0 * v + 0.5) as u16)?),
+                Codes420::EightMean => return None,
+            };
+            Some(Pixels::Yuv420(to, frame))
+        }
+        _ => None,
+    }
+}
+
+/// A flushed or cached background can be flat even under a moving
+/// overlay. Prove each omitted block against the packed fill pixel on
+/// BOTH rows. On dense images the first and last blocks usually differ
+/// immediately, so there is no interior scan or extra copy.
+pub(super) fn trim_pair(scratch: &mut Vec<[u8; 4]>, cols: std::ops::Range<usize>, fill: [u8; 4]) -> std::ops::Range<usize> {
+    const BLOCK: usize = 16;
+    let width = cols.len();
+    if width < BLOCK {
+        return cols;
+    }
+    let (a, b) = scratch.split_at(width);
+    let blank = [fill; BLOCK];
+    let mut changed = a.chunks(BLOCK).zip(b.chunks(BLOCK)).enumerate().filter_map(|(i, (top, bottom))| {
+        let bg = &blank[..top.len()];
+        (top != bg || bottom != bg).then_some(i)
+    });
+    let Some(first) = changed.next() else {
+        scratch.clear();
+        return 0..0;
+    };
+    let last = changed.next_back().unwrap_or(first);
+    let start = first * BLOCK;
+    let end = ((last + 1) * BLOCK).min(width);
+    let len = end - start;
+    // Limit relocation to at most the number of pixels saved.
+    if len > width / 2 {
+        return cols;
+    }
+    scratch.copy_within(start..end, 0);
+    scratch.copy_within(width + start..width + end, len);
+    scratch.truncate(2 * len);
+    cols.start + start..cols.start + end
+}
+
+fn planar<T: Default + Copy + Send + Sync>(rows: &ByteRows<'_>, code: impl Fn(f32) -> T + Sync) -> Option<Planes<T>> {
+    let (w, h) = rows.size();
+    let w = w as usize;
+    let n = w.checked_mul(h as usize)?;
+    // Convert one actual 2×2 cell, including the four chroma additions.
+    let (mut luma, mut cb, mut cr) = ([T::default(); 4], [T::default()], [T::default()]);
+    let fill = rows.background();
+    yuv420_row_pair([fill; 4].as_flattened(), &mut luma, &mut cb, &mut cr, &code);
+    // Initialize untouched margins directly to their final codes.
+    let mut p = Planes { y: vec![luma[0]; n], u: vec![cb[0]; n / 4], v: vec![cr[0]; n / 4] };
+    let pairs = p.y.par_chunks_exact_mut(2 * w).zip(p.u.par_chunks_exact_mut(w / 2)).zip(p.v.par_chunks_exact_mut(w / 2));
+    pairs.enumerate().for_each_init(Vec::new, |scratch, (i, ((y, u), v))| {
+        let cols = rows.draw_pair(i, scratch);
+        let cols = trim_pair(scratch, cols, fill);
+        if !cols.is_empty() {
+            let uv = cols.start / 2..cols.end / 2;
+            yuv420_row_pair_strided(scratch.as_flattened(), &mut y[cols.start..], w, &mut u[uv.clone()], &mut v[uv], &code);
+        }
+    });
+    Some(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encode::ByteSurface;
+    use effectcraft_color::Label;
+    use effectcraft_project::{Comp, ItemKind, LayerSource, Project, Solid, Value, build};
+    use effectcraft_raster::Pack;
+    use effectcraft_render::{NoFootage, RenderOpts, Renderer};
+    use effectcraft_time::{FrameRate, Tick};
+
+    #[test]
+    fn flat_margins_keep_single_byte_changes_on_either_row_and_in_the_short_tail() {
+        let fill = [166, 168, 0, 255];
+        let width = 130;
+        for x in [0, 63, 129] {
+            for row in 0..2 {
+                let mut pair = vec![fill; 2 * width];
+                pair[row * width + x][0] += 1;
+                let original = pair.clone();
+                let cols = trim_pair(&mut pair, 6..6 + width, fill);
+                assert!(cols.contains(&(6 + x)) && cols.len() < width);
+                assert!(cols.start.is_multiple_of(2) && cols.end.is_multiple_of(2));
+                let mut restored = vec![fill; 2 * width];
+                for (dst, src) in restored.chunks_exact_mut(width).zip(pair.chunks_exact(cols.len())) {
+                    dst[cols.start - 6..cols.end - 6].copy_from_slice(src);
+                }
+                assert_eq!(restored, original);
+            }
+        }
+        let mut blank = vec![fill; 2 * width];
+        assert!(trim_pair(&mut blank, 0..width, fill).is_empty());
+        assert!(blank.is_empty());
+    }
+
+    #[test]
+    fn deferred_card_and_blank_pairs_match_full_draw_at_both_depths() {
+        let mut project = Project::default();
+        let (w, h) = (66, 50);
+        let mut comp = Comp::new(w, h, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let bg = [166.0 / 255.0, 168.0 / 255.0, 0.0];
+        let solid = Solid { width: 20, height: 7, color: [0.1, 0.4, 1.0], pixel_aspect: 1.0 };
+        let item = project.add_item("Card", Label::Red, None, ItemKind::Solid(solid));
+        let mut layer = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (20, 7), None);
+        layer.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(63.0);
+        comp.layers.push(layer);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let renderer = Renderer::new(&project, &NoFootage, RenderOpts::default());
+        let rgba = renderer.comp_frame_cpu_packed(id, Tick::ZERO, Pack::Over(bg));
+        assert!(rgba.as_chunks::<4>().0.iter().any(|p| p[2] > 0));
+        for input in [
+            Input::Yuv420(Codes420::Eight.into()),
+            Input::Yuv420(Codes420::Ten.into()),
+            Input::ByteSurface(ByteSurface::Nv12),
+            Input::ByteSurface(ByteSurface::P010Le),
+        ] {
+            let result = renderer.comp_frame_cpu_packed_with(id, Tick::ZERO, Pack::Over(bg), |rows| pack(input, rows, (w, h)));
+            let expected = input.of_rgba8(rgba.clone(), w, h);
+            match (result.unwrap(), expected) {
+                (Pixels::Yuv420(_, actual), Pixels::Yuv420(_, full)) => assert_eq!(actual, full),
+                (Pixels::ByteSurface(layout, actual), Pixels::ByteSurface(_, full)) => {
+                    assert_eq!(actual, full);
+                    if layout == ByteSurface::P010Le {
+                        let y = u16::from_le_bytes([actual[0], actual[1]]);
+                        // Y8 rounds up at this tie. Rounding in ten-bit units retains two extra codes.
+                        assert_eq!(y, 598 << 6);
+                        assert!(actual.as_chunks::<2>().0.iter().all(|word| word[0] & 63 == 0));
+                    }
+                }
+                _ => panic!("changed plane layout"),
+            }
+        }
+        for input in [Input::Main10 { share_with_gop: false }, Input::Yuv420(Codes420::EightMean.into())] {
+            let result = renderer.comp_frame_cpu_packed_with(id, Tick::ZERO, Pack::Over(bg), |rows| pack(input, rows, (w, h)));
+            assert!(matches!(result, Err(bytes) if bytes == rgba));
+        }
+    }
+}

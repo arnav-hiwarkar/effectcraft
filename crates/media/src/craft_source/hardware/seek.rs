@@ -1,0 +1,372 @@
+//! Layers can sample several positions of one clip on every output frame.
+//! Keep verified CPU windows in the space otherwise reserved for prediction.
+//! No window owns a device surface, process permit or software cursor.
+use std::sync::Arc;
+
+use craft_frame::VideoFrame;
+use craft_media::isobmff::Track;
+use effectcraft_time::Tick;
+
+use super::{Batch, Format, INITIAL_FRAMES, INPUT_LIMIT, Route, Transfer, WINDOW_LIMIT, stats};
+
+// Four small demand windows fit the existing combined 256 MiB ceiling.
+// Larger windows and tight source budgets reduce this count.
+const MAX_PARKED: usize = 3;
+
+#[derive(Default)]
+pub(super) struct Window {
+    first: usize,
+    used: u64,
+    frames: Vec<Arc<VideoFrame>>,
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        stats::evicted(self.frames.len() as u64);
+    }
+}
+
+impl Window {
+    fn contains(&self, target: usize) -> bool {
+        target.checked_sub(self.first).is_some_and(|i| i < self.frames.len())
+    }
+
+    fn exchange(&mut self, first: &mut usize, used: &mut u64, frames: &mut Vec<Arc<VideoFrame>>) {
+        std::mem::swap(&mut self.first, first);
+        std::mem::swap(&mut self.used, used);
+        std::mem::swap(&mut self.frames, frames);
+    }
+}
+
+impl Batch {
+    fn reverse(format: Format, track: &Track, target: usize, room: usize, slots: usize, sustained: bool) -> Option<Self> {
+        // First prove the requested picture can be reached from its own IDR.
+        let mut run = Self::plan(format, track, target, room, slots.min(1), Transfer::PooledSurface)?;
+        let (frames, bytes) = if sustained { (u64::BITS as usize, 4 * WINDOW_LIMIT) } else { (INITIAL_FRAMES, WINDOW_LIMIT) };
+        let count = slots.min(frames).min(room.min(bytes) / format.bytes());
+        let first = run.end.saturating_sub(count);
+        if sustained && first < run.start {
+            // Include earlier complete GOPs only when we can keep every
+            // added picture. All-IDR footage otherwise pays a launch per hit.
+            let mut remaining = INPUT_LIMIT;
+            for i in (first..run.end).rev() {
+                let sample = &track.samples[i];
+                let Some(left) = remaining.checked_sub(sample.size as usize) else { break };
+                remaining = left;
+                if sample.is_sync {
+                    run.start = i;
+                }
+            }
+        }
+        run.target = run.start.max(first);
+        run.download = run.target;
+        Some(run)
+    }
+}
+
+impl Route {
+    pub(super) fn mac_transfer(&self, target: usize, pool: bool) -> Transfer {
+        let transfer = Transfer::surface(self.first, self.frames.len(), self.used, target);
+        if pool && !(self.forward && matches!(transfer, Transfer::SequentialSurface)) { Transfer::PooledSurface } else { transfer }
+    }
+
+    pub(super) fn parked_contains(&self, target: usize) -> bool {
+        self.parked.iter().any(|window| window.contains(target))
+    }
+
+    // Most recently visited first. Charge the incoming window before keeping
+    // any old pictures, so a miss never needs to wait for cache space.
+    fn fit_parked(&mut self, batch: Batch, room: usize, slots: usize) {
+        let capacity = slots.min(room.min(4 * WINDOW_LIMIT) / batch.format.bytes());
+        let mut free = capacity.saturating_sub(batch.end - batch.target);
+        self.parked.truncate(MAX_PARKED);
+        self.parked.retain(|window| {
+            let Some(left) = free.checked_sub(window.frames.len()) else { return false };
+            free = left;
+            true
+        });
+    }
+
+    pub(super) fn cached(&mut self, target: usize) -> Option<(Arc<VideoFrame>, bool)> {
+        if let Some(i) = target.checked_sub(self.first)
+            && let Some(hit) = self.frames.get(i).cloned()
+        {
+            return Some((hit, self.record_hit(i)));
+        }
+        let position = self.parked.iter().position(|window| window.contains(target))?;
+        let mut window = self.parked.remove(position);
+        let i = target - window.first;
+        let hit = window.frames.get(i)?.clone();
+        self.pending = None;
+        self.forward = false;
+        self.descending = false;
+        window.exchange(&mut self.first, &mut self.used, &mut self.frames);
+        self.parked.insert(0, window);
+        self.used |= 1 << i;
+        Some((hit, false))
+    }
+
+    // Four untouched suffixes suggest isolated seeks. Keep only the next
+    // requested picture until an adjacent request or a reused suffix proves
+    // otherwise. A single-picture probe must not suppress a resumed scan.
+    fn scattered(&self, target: usize) -> bool {
+        self.used == 1
+            && target != self.first + 1
+            && self.parked.len() == MAX_PARKED
+            && self.parked.iter().all(|window| window.used == 1 && target != window.first + 1)
+    }
+
+    // Called on a demand miss after the old prediction has been retired.
+    pub(super) fn demand(&mut self, format: Format, track: &Track, target: usize, room: usize, slots: usize, transfer: Transfer) -> Option<Batch> {
+        let pool = matches!(transfer, Transfer::PooledSurface);
+        let reverse = pool && !self.frames.is_empty() && target + 1 == self.first;
+        let batch = if reverse {
+            let sustained = self.descending && self.used.count_ones() as usize == self.frames.len();
+            Batch::reverse(format, track, target, room, slots, sustained)?
+        } else {
+            let keep = if pool && self.scattered(target) { slots.min(1) } else { slots };
+            Batch::plan(format, track, target, room, keep, transfer)?
+        };
+
+        // Bypass the recency list on a continuous scan. Do not let a
+        // one-use exhausted window displace another layer's active offset.
+        let exhausted = self.forward && target == self.first + self.frames.len() && self.used.count_ones() as usize == self.frames.len();
+        if !pool {
+            self.parked.clear();
+        } else {
+            if !self.frames.is_empty() && !reverse && !exhausted {
+                let mut window = Window::default();
+                window.exchange(&mut self.first, &mut self.used, &mut self.frames);
+                self.parked.insert(0, window);
+            }
+            self.fit_parked(batch, room, slots);
+        }
+        self.clear_active();
+        self.descending = reverse;
+        Some(batch)
+    }
+
+    pub(super) fn publish(&mut self, batch: Batch, track: &Track, target: usize, pictures: Vec<VideoFrame>) -> Option<Arc<VideoFrame>> {
+        let offset = target.checked_sub(batch.target)?;
+        self.first = batch.target;
+        self.forward = !self.descending;
+        self.used = 1 << offset;
+        self.frames = pictures
+            .into_iter()
+            .zip(&track.samples[batch.target..batch.end])
+            .map(|(mut frame, sample)| {
+                frame.pts = Tick::from_units(sample.pts, i64::from(track.timescale));
+                Arc::new(frame)
+            })
+            .collect();
+        self.frames.get(offset).cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Arc, Batch, Format, Route, Tick, Track, Transfer, VideoFrame, WINDOW_LIMIT};
+    use crate::craft_source::hardware::{Codec, INPUT_LIMIT, isobmff, output};
+    use crate::craft_source::tests::generated_h264_movie;
+    use craft_frame::PixelData;
+
+    // Simulate the verified pipe boundary with one distinct NV12 luma per
+    // source ordinal. Exercise the real planner, cache and timestamp mapping.
+    fn publish(route: &mut Route, track: &Track, batch: Batch, target: usize) -> Arc<VideoFrame> {
+        let bytes: Vec<_> = (batch.download..batch.end).flat_map(|i| [i as u8; 6]).collect();
+        let pictures = output::read(batch, &bytes[..]).unwrap().frames;
+        route.publish(batch, track, target, pictures).unwrap()
+    }
+
+    fn check(track: &Track, target: usize, frame: &VideoFrame) {
+        assert_eq!(frame.pts, Tick::from_units(track.samples[target].pts, i64::from(track.timescale)));
+        let PixelData::Yuv8 { planes, .. } = &frame.data else { panic!("expected NV12") };
+        assert!(planes.iter().flat_map(|plane| plane.iter()).all(|&code| usize::from(code) == target));
+    }
+
+    #[test]
+    fn alternating_positions_reuse_both_runs_until_pressure_or_release() {
+        let movie = generated_h264_movie(64, 16, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let mut route = Route::default();
+        let mut starts = 0;
+        for target in (0..32).flat_map(|i| [i, i + 32]) {
+            let frame = if let Some((hit, predict)) = route.cached(target) {
+                assert!(!predict);
+                hit
+            } else {
+                let batch = route.demand(format, track, target, WINDOW_LIMIT, 64, Transfer::PooledSurface).unwrap();
+                starts += 1;
+                publish(&mut route, track, batch, target)
+            };
+            check(track, target, &frame);
+        }
+        assert!(starts * 10 <= 64, "alternation required {starts} starts");
+        let consumer = route.cached(31).unwrap().0;
+        let last = Arc::downgrade(&consumer);
+        let other = Arc::downgrade(&route.cached(63).unwrap().0);
+        let batch = route.demand(format, track, 0, format.bytes(), 64, Transfer::PooledSurface).unwrap();
+        assert!(other.upgrade().is_none());
+        assert!(route.cached(31).is_none());
+        let current = Arc::downgrade(&publish(&mut route, track, batch, 0));
+        route.clear();
+        assert!(current.upgrade().is_none());
+        check(track, 31, &consumer);
+        drop(consumer);
+        assert!(last.upgrade().is_none());
+    }
+
+    #[test]
+    fn mac_pool_preserves_contiguous_growth_and_reuses_disjoint_offsets_only_when_enabled() {
+        let movie = generated_h264_movie(48, 16, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        for pool in [false, true] {
+            let mut route = Route::default();
+            let demand = |route: &mut Route, target| {
+                let transfer = route.mac_transfer(target, pool);
+                let batch = route.demand(format, track, target, WINDOW_LIMIT, 64, transfer).unwrap();
+                publish(route, track, batch, target)
+            };
+            let original = demand(&mut route, 0);
+            let first_len = route.frames.len();
+            demand(&mut route, 32);
+            let returned = route.cached(0);
+            assert_eq!(returned.is_some(), pool);
+            if let Some((hit, predict)) = returned {
+                assert!(!predict && Arc::ptr_eq(&original, &hit));
+            }
+            route.clear();
+            demand(&mut route, 0);
+            for target in 1..first_len {
+                check(track, target, &route.cached(target).unwrap().0);
+            }
+            demand(&mut route, first_len);
+            assert!(route.frames.len() > first_len);
+        }
+    }
+
+    #[test]
+    fn three_offsets_share_verified_frames_and_pressure_evicts_the_least_recent() {
+        let movie = generated_h264_movie(80, 16, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let mut route = Route::default();
+        let mut starts = 0;
+        for target in (0..16).flat_map(|i| [i, i + 16, i + 32]) {
+            let frame = if let Some((hit, predict)) = route.cached(target) {
+                assert!(!predict);
+                hit
+            } else {
+                let batch = route.demand(format, track, target, WINDOW_LIMIT, 64, Transfer::PooledSurface).unwrap();
+                starts += 1;
+                publish(&mut route, track, batch, target)
+            };
+            check(track, target, &frame);
+        }
+        assert!(starts * 10 <= 48, "three offsets required {starts} starts");
+
+        // Visit a fourth position and then refresh the oldest one. The fifth
+        // position should displace the second, even with spare source slots.
+        let batch = route.demand(format, track, 64, WINDOW_LIMIT, 128, Transfer::PooledSurface).unwrap();
+        publish(&mut route, track, batch, 64);
+        let first = route.cached(0).unwrap().0;
+        let batch = route.demand(format, track, 48, WINDOW_LIMIT, 128, Transfer::PooledSurface).unwrap();
+        publish(&mut route, track, batch, 48);
+        assert!(route.cached(16).is_none());
+        assert!(Arc::ptr_eq(&first, &route.cached(0).unwrap().0));
+
+        // Enough slots for the incoming run and one parked position only.
+        let batch = route.demand(format, track, 16, WINDOW_LIMIT, 32, Transfer::PooledSurface).unwrap();
+        publish(&mut route, track, batch, 16);
+        assert!(route.cached(32).is_none() && route.cached(48).is_none() && route.cached(64).is_none());
+        assert!(Arc::ptr_eq(&first, &route.cached(0).unwrap().0));
+        let released = Arc::downgrade(&route.cached(17).unwrap().0);
+        drop(route);
+        assert!(released.upgrade().is_none());
+        check(track, 0, &first);
+    }
+
+    #[test]
+    fn scattered_seeks_stop_downloading_unused_tails_and_recover_on_the_next_step() {
+        let movie = generated_h264_movie(80, 16, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let mut route = Route::default();
+        let mut request = |target| {
+            assert!(route.cached(target).is_none());
+            let batch = route.demand(format, track, target, WINDOW_LIMIT, 64, Transfer::PooledSurface).unwrap();
+            check(track, target, &publish(&mut route, track, batch, target));
+            batch.end - batch.download
+        };
+        for target in [0, 32, 64, 16] {
+            assert!(request(target) > 1);
+        }
+        assert_eq!(request(48), 1);
+        assert_eq!(request(3), 1);
+        assert!(request(4) > 1);
+        check(track, 5, &route.cached(5).unwrap().0);
+    }
+
+    #[test]
+    fn reverse_misses_keep_only_preroll_from_the_same_idr_and_select_the_tail() {
+        let movie = generated_h264_movie(23, 7, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let mut route = Route::default();
+        let mut hits = 0;
+        for target in (0..track.samples.len()).rev() {
+            let frame = if let Some((hit, predict)) = route.cached(target) {
+                assert!(!predict);
+                hits += 1;
+                hit
+            } else {
+                let batch = route.demand(format, track, target, WINDOW_LIMIT, 4, Transfer::PooledSurface).unwrap();
+                assert_eq!(batch.start, track.sync_sample_before(target));
+                assert_eq!(batch.download, batch.target);
+                assert!(batch.start <= batch.download && batch.end - batch.download <= 4);
+                assert_eq!(batch.end, target + 1);
+                publish(&mut route, track, batch, target)
+            };
+            check(track, target, &frame);
+        }
+        assert!(hits > track.samples.len() / 2);
+    }
+
+    #[test]
+    fn sustained_reverse_can_span_idrs_but_cannot_overdraw_the_fragment() {
+        let movie = generated_h264_movie(32, 1, 0);
+        let mut file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &mut file.tracks[0];
+        assert!(track.samples.iter().all(|s| s.is_sync));
+        let format = Format { width: 3840, height: 2160, codec: Codec::Hevc, ten: true };
+        let room = 4 * WINDOW_LIMIT;
+        let mut route = Route::default();
+        let mut starts = 0;
+        for target in (0..track.samples.len()).rev() {
+            if let Some((hit, predict)) = route.cached(target) {
+                assert!(!predict);
+                check(track, target, &hit);
+                continue;
+            }
+            let batch = route.demand(format, track, target, room, 64, Transfer::PooledSurface).unwrap();
+            starts += 1;
+            assert_eq!(batch.start, batch.download);
+            assert!((batch.end - batch.download) * format.bytes() <= room);
+            // Keep the planned ordinals and substitute miniature wire planes.
+            let small = Batch { format: Format { width: 2, height: 2, codec: Codec::Avc, ten: false }, ..batch };
+            check(track, target, &publish(&mut route, track, small, target));
+        }
+        assert!(starts < track.samples.len() / 2);
+        track.samples[8].size = INPUT_LIMIT as u32;
+        let batch = Batch::reverse(format, track, 11, room, 64, true).unwrap();
+        assert!(batch.start > 8 && batch.start < 11);
+        assert!(Batch::reverse(format, track, 11, format.bytes() - 1, 64, true).is_none());
+    }
+}

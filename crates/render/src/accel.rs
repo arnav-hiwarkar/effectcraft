@@ -195,6 +195,13 @@ pub trait Accelerator: Send + Sync {
     /// Run a chain of supported effects on `buf`, clamping and quantising to `levels` after
     /// every effect when set (8/16 bpc). `None` = not handled.
     fn effects(&self, chain: &[FxStep], buf: &Buf, levels: Option<f32>) -> Option<Buf>;
+    /// Return the number of completed steps and their pixels. A shorter prefix means
+    /// the next step declined its settings and must run on the CPU. None means no progress.
+    /// With `original_input`, the upload is also the original for every composite
+    /// in this run. A resumed run must take its original from the effect host.
+    fn effects_prefix(&self, chain: &[FxStep], buf: &Buf, levels: Option<f32>, _original_input: bool) -> Option<(usize, Buf)> {
+        self.effects(chain, buf, levels).map(|out| (chain.len(), out))
+    }
     /// Rasterise and shade an Advanced 3D scene at its raster size (depth buffer, PBR, image
     /// based light, shadow maps), with the CPU rasteriser's semantics
     /// ([`three_d::adv::raster::render`]). `None` = not handled (the CPU renders it).
@@ -256,6 +263,10 @@ pub trait Accelerator: Send + Sync {
     /// thumbnails) don't, so they don't advance the pool's clock. Without it the pool never
     /// finds a stale size and keeps its first sizes, dropping newcomers.
     fn frame_end(&self) {}
+    /// A render of many frames (an export) starts: [`Self::frame_memory`] measures its frames
+    /// from here, not those the viewer or an earlier export rendered on the same device. Every
+    /// job of a Render Queue run calls it.
+    fn render_begin(&self) {}
     /// A render of many frames (an export) is done: drop what is kept only to speed up the
     /// next frame (pooled working textures). Exports call it, even when they fail, panic or
     /// are dropped; other multi-frame paths (preview, remote frames) don't, so there the pool
@@ -284,8 +295,29 @@ pub trait FxTarget {
     /// Run a chain of accelerator-supported effects (quantising after each to the bit depth).
     /// `false` = not handled: the effects then run one by one through [`FxTarget::cpu`].
     fn gpu(&mut self, steps: &[FxStep]) -> bool;
+    /// Commit the completed prefix. If shorter than the run, the next effect declined.
+    /// Targets that only support atomic runs leave their input unchanged on failure.
+    /// `original_input` has the same meaning as in [`Accelerator::effects_prefix`].
+    fn gpu_prefix(&mut self, steps: &[FxStep], _original_input: bool) -> usize {
+        if self.gpu(steps) { steps.len() } else { 0 }
+    }
     /// Run one CPU effect: `f` maps the buffer.
     fn cpu(&mut self, f: &mut dyn FnMut(Buf) -> Buf);
+    /// Snapshot the aligned stack input for effects that composite the original.
+    /// A resident target may keep its own image and return None until a CPU fallback.
+    fn capture_original(&mut self) -> Option<Buf> {
+        let mut original = None;
+        self.cpu(&mut |buf| {
+            original = Some(buf.clone());
+            buf
+        });
+        original
+    }
+    /// Materialise a deferred snapshot. A target that cannot do so must decline
+    /// the stack so the caller can restart with the correct source.
+    fn read_original(&mut self) -> Option<Buf> {
+        None
+    }
     /// Grow the buffer to cover its whole layer rectangle (`size` layer pixels from its own
     /// corner, the `layer_size` handed to effects), as [`effectcraft_effects::Buf::cover`].
     /// Authored buffers (text, shapes) only span their painted content; this gives the stack
@@ -323,6 +355,12 @@ impl FxTarget for CpuFx<'_> {
             }
             None => false,
         }
+    }
+    fn gpu_prefix(&mut self, steps: &[FxStep], original_input: bool) -> usize {
+        let (Some(a), Some(b)) = (self.accel, &self.buf) else { return 0 };
+        let Some((done, out)) = a.effects_prefix(steps, b, self.levels, original_input) else { return 0 };
+        self.buf = Some(out);
+        done
     }
     fn cpu(&mut self, f: &mut dyn FnMut(Buf) -> Buf) {
         if let Some(b) = self.buf.take() {

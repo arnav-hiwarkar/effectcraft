@@ -144,13 +144,19 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            --video-helper: run trusted executables in order for one H.264, HEVC or
                                            AV1 output (up to five). vt uses the separate macOS prototype. nvenc, amf,
                                            qsv and vaapi need external video protocol adapters. On Linux, svt-av1,
-                                           aom-av1 (AV1) and kvazaar (HEVC) run an installed SvtAv1EncApp, aomenc
-                                           or kvazaar at the --bitrate, 8-bit; add @sha256:HEX to the name to pin
+                                           aom-av1 (realtime 8), aom-av1-rt10 and aom-av1-good6 (AV1) and kvazaar
+                                           (HEVC) run an installed SvtAv1EncApp, aomenc or kvazaar at the --bitrate,
+                                           8-bit. Add @sha256:HEX to the name to pin
                                            the program. Their speed and quality are unmeasured. Software fallback
                                            is possible only before input. Check timing.encoder for the actual choice.
                                            Add -probe to vt, nvenc, amf, qsv or vaapi for a live bitrate trial.
                                            Each bridge receives its own API selection. Probe packets alone cannot
                                            confirm hardware execution. See docs/tessera/hardware.md.
+                                           Linux aom-av1-rt10-loop@sha256:HEX replays matching AV1 keyframe groups.
+                                           Requires at least two complete groups of 2 to 300 frames. A mismatch
+                                           restarts bitrate control and may change the output. Experimental.
+                                           Linux kvazaar-intra@sha256:HEX requires --keyint 1 and requests
+                                           experimental ultrafast all-intra HEVC for proxies. Output bytes may change.
                                            Linux svt-av1-grain8@sha256:HEX requests experimental denoise and
                                            AV1 film grain for noisy footage. This changes pixels and encoded bytes.
                                            Add -intent to the API name (e.g. vt-intent) to try an uncalibrated
@@ -165,6 +171,12 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            through vaapi-lp7. Use std in place of lp for low power off. Higher
                                            levels request more speed. Bytes may change, controls are unverified
                                            and the 5% video size guard applies.
+                                           For pipelined QSV add -vbr or -cqp to qsv-lp1..7 or qsv-std1..7.
+                                           AMF accepts amf-speed, amf-balanced or amf-quality with the same
+                                           suffixes. VBR needs a bitrate. CQP needs HEVC quality. Both keep
+                                           the 5% guard and require a live probe. Insert clone- before the
+                                           preset (qsv-clone-lp7-cqp or amf-clone-speed-vbr) to send one
+                                           black frame for preroll. See docs/tessera/amf-qsv.md.
                                            --disk-cache: keep rendered layers and encoded frames in DIR, so
                                            the next render can reuse unchanged pictures. Bitrate-controlled
                                            video (including H.264) is reused only as a complete stream.
@@ -1200,7 +1212,8 @@ fn render_job(args: &Args, disconnected: Option<&AtomicBool>) -> Result<Value, F
     if !args.flag("--queue") {
         let Some(out) = args.opt("--out") else { return usage_err("render: --out FILE is required (or --queue)") };
         let out = &from_cwd(out)?;
-        let mut p = json!({"output": out});
+        // Keep the saved queue out of the render in the same edit that adds our item.
+        let mut p = json!({"output": out, "unqueueExisting": true});
         if let Some(c) = args.opt("--comp") {
             p["comp"] = json!(c);
         }
@@ -1256,10 +1269,6 @@ fn render_job(args: &Args, disconnected: Option<&AtomicBool>) -> Result<Value, F
             if let Some(v) = args.num(flag)? {
                 p[key] = json!(v);
             }
-        }
-        // Render exactly this item: unqueue whatever the project's queue already holds.
-        for k in 0..s.project.render_queue.len() {
-            let _ = s.execute("renderQueue.setRender", json!({"index": k + 1, "render": false}));
         }
         let r = s.execute("renderQueue.add", p).map_err(err)?;
         #[cfg(unix)]

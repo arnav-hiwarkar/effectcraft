@@ -47,6 +47,17 @@ impl Ring {
         Ok(index)
     }
 
+    // The previous occupant has been imported. No later write has been
+    // made to this slot. Advertise a fresh ordinal on the same SVT1 wire.
+    pub fn reuse(&mut self, source: u64) -> io::Result<u32> {
+        if self.full() || self.sent >= self.frames || self.sent.checked_sub(SLOTS).map(u64::from) != Some(source) {
+            return Err(bad("unexpected SVT slot generation or missing credit"));
+        }
+        let index = self.sent;
+        self.sent += 1;
+        Ok(index)
+    }
+
     pub fn release(&mut self, index: u32) -> io::Result<()> {
         if index != self.consumed || index >= self.sent {
             return Err(bad("stale or unsolicited SVT slot release"));
@@ -75,6 +86,40 @@ impl Ring {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_input_advances_ordinals_without_overwriting_or_bypassing_credits() -> io::Result<()> {
+        let mut ring = Ring::new(64, 64, WINDOW + 1)?;
+        assert!(ring.reuse(0).is_err());
+        for color in [32, 190] {
+            ring.write(&[color; 4096], &[color + 1; 1024], &[color + 2; 1024])?;
+        }
+        let mut before = vec![0; 4096 * 3];
+        ring.file.read_exact_at(&mut before, 0)?;
+        assert!(ring.reuse(0).is_err());
+        for i in 0..WINDOW - SLOTS {
+            ring.release(i)?;
+            assert!(ring.reuse(u64::from(i) + 1).is_err());
+            assert_eq!(ring.reuse(u64::from(i))?, i + SLOTS);
+        }
+        for i in WINDOW - SLOTS..WINDOW {
+            ring.release(i)?;
+        }
+        assert!(ring.reuse(u64::from(WINDOW - SLOTS)).is_err());
+        ring.packet(0)?;
+        assert!(ring.reuse(0).is_err());
+        assert_eq!(ring.reuse(u64::from(WINDOW - SLOTS))?, WINDOW);
+        ring.release(WINDOW)?;
+        for i in 1..=WINDOW {
+            ring.packet(i)?;
+        }
+        assert!(ring.drained(WINDOW + 1));
+        assert!(ring.reuse(u64::from(WINDOW + 1 - SLOTS)).is_err());
+        let mut after = vec![0; before.len()];
+        ring.file.read_exact_at(&mut after, 0)?;
+        assert_eq!(before, after);
+        Ok(())
+    }
 
     #[test]
     fn late_packets_and_stale_releases_cannot_grant_another_slot() -> io::Result<()> {

@@ -43,8 +43,9 @@ mod nested;
 mod prefix;
 
 pub use across::FrameKeys;
+pub(crate) use damage::pointwise;
+pub use damage::pointwise_effect;
 pub use damage::{Damage, DrawnRects};
-pub(crate) use damage::{pointwise, pointwise_effect};
 #[cfg(not(target_arch = "wasm32"))]
 pub use finished::QueueBlur;
 pub use prefix::EffectPlan;
@@ -69,8 +70,32 @@ pub struct LayerCache {
     gate: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
 }
 
+// Use the normal LRU, job cleanup and memory accounting for prepared canvases.
+// A packed backdrop is never a layer, even if the two addresses collide.
+#[derive(Clone)]
+enum CachedPixels {
+    Layer(Arc<Buf>),
+    Backdrop(Arc<Vec<[u8; 4]>>),
+}
+
+impl CachedPixels {
+    fn layer(&self) -> Option<&Arc<Buf>> {
+        match self {
+            Self::Layer(buf) => Some(buf),
+            Self::Backdrop(_) => None,
+        }
+    }
+
+    fn free(&self) -> bool {
+        match self {
+            Self::Layer(buf) => Arc::strong_count(buf) == 1,
+            Self::Backdrop(px) => Arc::strong_count(px) == 1,
+        }
+    }
+}
+
 struct Entry {
-    buf: Arc<Buf>,
+    pixels: CachedPixels,
     /// The source files the buffer was made of (see [`crate::reads`]).
     files: Arc<ReadFiles>,
     bytes: usize,
@@ -162,7 +187,7 @@ impl Inner {
     fn oldest_free(&self) -> Option<(Victim, crate::memory::Candidate)> {
         let layer = self.order.values().find_map(|key| {
             let e = self.map.get(key)?;
-            (Arc::strong_count(&e.buf) == 1).then(|| (Victim::Layer(*key), crate::memory::Candidate::new(e.used, e.bytes, e.cost_us)))
+            e.pixels.free().then(|| (Victim::Layer(*key), crate::memory::Candidate::new(e.used, e.bytes, e.cost_us)))
         });
         let mattes = self.mattes.iter().enumerate().filter_map(|(i, m)| Some((Victim::Matte(i), m.candidate()?)));
         layer.into_iter().chain(mattes).min_by_key(|(_, c)| c.used)
@@ -341,7 +366,7 @@ impl LayerCache {
     pub(crate) fn bytes_of(&self, key: u64, buf: &Arc<Buf>) -> Option<Arc<Bytes>> {
         {
             let mut g = self.inner.lock().ok()?;
-            let e = g.map.get_mut(&key).filter(|e| Arc::ptr_eq(&e.buf, buf))?;
+            let e = g.map.get_mut(&key).filter(|e| e.pixels.layer().is_some_and(|layer| Arc::ptr_eq(layer, buf)))?;
             if let Some(whole) = &e.whole {
                 return whole.clone();
             }
@@ -356,7 +381,7 @@ impl LayerCache {
         {
             let mut g = self.inner.lock().ok()?;
             let g = &mut *g;
-            let e = g.map.get_mut(&key).filter(|e| Arc::ptr_eq(&e.buf, buf))?;
+            let e = g.map.get_mut(&key).filter(|e| e.pixels.layer().is_some_and(|layer| Arc::ptr_eq(layer, buf)))?;
             // (the entry may have left and come back meanwhile, and got them from another render)
             if let Some(Some(whole)) = &e.whole {
                 return Some(whole.clone());
@@ -382,7 +407,7 @@ impl LayerCache {
     pub(crate) fn clear_tiles_of(&self, key: u64, buf: &Arc<Buf>) -> Option<Arc<ClearTiles>> {
         let mut g = self.inner.lock().ok()?;
         let g = &mut *g;
-        let e = g.map.get_mut(&key).filter(|e| Arc::ptr_eq(&e.buf, buf))?;
+        let e = g.map.get_mut(&key).filter(|e| e.pixels.layer().is_some_and(|layer| Arc::ptr_eq(layer, buf)))?;
         if let Some(clear) = &e.clear {
             return Some(clear.clone());
         }
@@ -573,12 +598,18 @@ impl LayerCache {
     }
 
     fn kept(&self, key: u64, hit: bool) -> Option<(Arc<Buf>, Arc<ReadFiles>)> {
+        let (pixels, files) = self.kept_pixels(key, hit)?;
+        let CachedPixels::Layer(buf) = pixels else { return None };
+        Some((buf, files))
+    }
+
+    fn kept_pixels(&self, key: u64, hit: bool) -> Option<(CachedPixels, Arc<ReadFiles>)> {
         let found = {
             let mut g = self.inner.lock().ok()?;
             g.clock += 1;
             let now = g.clock;
             let e = g.map.get(&key)?;
-            let found = (e.buf.clone(), e.files.clone());
+            let found = (e.pixels.clone(), e.files.clone());
             if hit {
                 g.touch(key, now);
             }
@@ -616,33 +647,51 @@ impl LayerCache {
     /// `took`: what making it took (`None`: not timed; a typical cost is assumed,
     /// [`crate::memory::DEFAULT_LAYER_US_PER_MB`]).
     fn insert_mem(&self, key: u64, buf: Arc<Buf>, files: Arc<ReadFiles>, took: Option<std::time::Duration>) -> (Arc<Buf>, Arc<ReadFiles>) {
-        let bytes = buf.img.data.len() * std::mem::size_of::<effectcraft_raster::Px>();
+        match self.insert_pixels(key, CachedPixels::Layer(buf.clone()), &files, took) {
+            Some((CachedPixels::Layer(prior), reads)) => (prior, reads),
+            _ => (buf, files),
+        }
+    }
+
+    // Return a pre-existing entry, if any. A refused insert leaves the
+    // caller's own pixels usable for the current draw.
+    fn insert_pixels(
+        &self,
+        key: u64,
+        pixels: CachedPixels,
+        files: &Arc<ReadFiles>,
+        took: Option<std::time::Duration>,
+    ) -> Option<(CachedPixels, Arc<ReadFiles>)> {
+        let bytes = match &pixels {
+            CachedPixels::Layer(buf) => buf_bytes(buf),
+            CachedPixels::Backdrop(px) => px.capacity().checked_mul(size_of::<[u8; 4]>())?,
+        };
         let cost_us = took.map_or_else(
             || crate::memory::default_cost(bytes, crate::memory::DEFAULT_LAYER_US_PER_MB),
             |t| u64::try_from(t.as_micros()).unwrap_or(u64::MAX).max(1),
         );
-        let Ok(mut g) = self.inner.lock() else { return (buf, files) };
+        let mut g = self.inner.lock().ok()?;
         if bytes > g.budget / 4 {
             if files.is_unkeyed() {
                 g.too_large.insert(key);
             }
-            return (buf, files);
+            return None;
         }
         g.clock += 1;
         let now = g.clock;
         if let Some(e) = g.map.get(&key) {
             // (one made before a drop gives way: see [`LayerCache::kept`])
             if !self.made_before_a_drop(&e.files) {
-                let kept = (e.buf.clone(), e.files.clone());
+                let kept = (e.pixels.clone(), e.files.clone());
                 g.touch(key, now);
-                return kept;
+                return Some(kept);
             }
             g.take(key);
         }
         // (checked again just before it is published: a drop may have come since `insert`
         // checked; one that comes later is caught when the buffer is looked up)
-        if self.made_before_a_drop(&files) {
-            return (buf, files);
+        if self.made_before_a_drop(files) {
+            return None;
         }
         if g.scan_until != 0 && g.misses <= g.scan_until {
             // Make only the space needed. Publish afterwards so other workers
@@ -655,7 +704,7 @@ impl LayerCache {
         g.put(
             key,
             Entry {
-                buf: buf.clone(),
+                pixels,
                 files: files.clone(),
                 bytes,
                 last_use: now,
@@ -675,7 +724,7 @@ impl LayerCache {
         drop(g);
         // (with the lock released: the accountant asks every cache for its bytes)
         crate::memory::Accountant::global().note_growth(bytes);
-        (buf, files)
+        None
     }
 
     /// The memory budget in bytes.

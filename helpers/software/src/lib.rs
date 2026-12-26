@@ -21,7 +21,11 @@ pub enum Provider {
     /// Experimental denoise and decoder-side grain synthesis on noisy footage.
     SvtAv1P10Grain8,
     AomAv1Realtime8,
+    AomAv1Realtime10,
+    AomAv1Good6,
     KvazaarHevcFast,
+    /// Ultrafast all-IDR proxy encoding. Requires a one-picture key interval.
+    KvazaarHevcIntra,
     KvazaarHevcWpp,
     KvazaarHevcTiles,
     /// Closed random-access groups. Only a POC-aware consumer can mux these.
@@ -30,7 +34,7 @@ pub enum Provider {
 
 impl Provider {
     pub fn is_hevc(self) -> bool {
-        matches!(self, Self::KvazaarHevcFast | Self::KvazaarHevcB8 | Self::KvazaarHevcWpp | Self::KvazaarHevcTiles)
+        matches!(self, Self::KvazaarHevcFast | Self::KvazaarHevcIntra | Self::KvazaarHevcB8 | Self::KvazaarHevcWpp | Self::KvazaarHevcTiles)
     }
 }
 
@@ -112,6 +116,9 @@ impl Request {
         }
         if !(1..=100_000).contains(&self.keyint) {
             return Err(invalid("expected a key picture every 1..100000 frames"));
+        }
+        if self.provider == Provider::KvazaarHevcIntra && self.keyint != 1 {
+            return Err(invalid("all-intra HEVC requires a key frame interval of one"));
         }
         if self.period() == 0 {
             return Err(invalid("closed B groups require room for an IDR and eight pictures"));
@@ -214,6 +221,31 @@ pub fn encode(
     mut source: impl FnMut(u32) -> io::Result<I420>,
     consume: impl FnMut(Packet) -> io::Result<()>,
 ) -> io::Result<DrainReceipt> {
+    encode_recycling(
+        request,
+        install,
+        sha256,
+        cancelled,
+        |index, previous| {
+            drop(previous);
+            source(index)
+        },
+        consume,
+    )
+}
+
+/// Like [encode], but the source receives the previous picture once the
+/// writer has finished with all three planes. The first one is empty.
+/// Reuse the allocation or return it to a producer. A returned buffer
+/// says nothing about packet availability or output validity.
+pub fn encode_recycling(
+    request: Request,
+    install: Install<'_>,
+    sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>,
+    cancelled: &AtomicBool,
+    mut source: impl FnMut(u32, I420) -> io::Result<I420>,
+    consume: impl FnMut(Packet) -> io::Result<()>,
+) -> io::Result<DrainReceipt> {
     request.validate()?;
     run(
         request,
@@ -222,7 +254,7 @@ pub fn encode(
         cancelled,
         ring::Slots::owned(),
         |index, frame| {
-            *frame = source(index)?;
+            *frame = source(index, std::mem::take(frame))?;
             Ok(())
         },
         consume,

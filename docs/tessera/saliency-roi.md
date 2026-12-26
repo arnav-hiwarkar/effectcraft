@@ -9,8 +9,8 @@ or authorize reuse. There is no measured export speedup.
 
 For native software HEVC, set both `EFFECTCRAFT_ENCODER_PRIORS=1` and
 `EFFECTCRAFT_SALIENCY_ROI=1`. The [hint oracle](hint-oracle.md) retains priority.
-Only when it has no analytic regions and the index is positive does the
-producer ask for a map. Held and direct 4:2:0 input and shared deep HEVC planes
+Only when the linked codec advertises render hints, the oracle has no
+analytic regions and the index is positive does the producer ask for a map. Held and direct 4:2:0 input and shared deep HEVC planes
 can supply evidence. The debug target `effectcraft_export` reports the count
 offered and `regional_qp_applied=false`. Stock HEVC declines search. With the
 optional oracle patch, the encoder checks the actual filtered reference and
@@ -35,8 +35,10 @@ state. A refusal produces no map. An all-zero map requests no protection.
   Keep a request only when Y, Cb or Cr spans at least 12 eight-bit code
   steps within the cell plus one sample on each side. Scale the threshold
   for low-aligned ten-bit planes. Contrast can belong to another layer.
-* Offer up to twenty horizontal runs, text first, without bridging neutral
-  blocks. The search adapter converts either negative value to the existing
+* Offer up to twenty rectangles, text first. Extend a horizontal run
+  vertically only when the very next row has the same span and priority.
+  Existing rectangles can grow at capacity, including into a clipped bottom
+  row. A neutral cell, a split or a priority change breaks the run. The search adapter converts either negative value to the existing
   −1 protection constraint and suggests zero motion. A proposal is useful
   only when the live predictor agrees. The oracle still checks lane adjacency,
   display index, size and key interval. IDRs, replay gaps and changed chroma

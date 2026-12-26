@@ -12,6 +12,7 @@ pub mod audio;
 pub mod auto;
 pub mod cache;
 mod canvas;
+pub use canvas::ByteRows;
 pub mod color;
 pub mod disk_cache;
 use color::Region;
@@ -69,7 +70,7 @@ pub use layers::{Placement, StyledLayer, StyledPlacement};
 pub(crate) use opts::Collapse3d;
 pub use opts::{LayerTiming, RenderOpts};
 use opts::{MAX_THROUGH, Through};
-pub use pipeline::{Collapsed, FootagePicture, MediaOverride, PropertyOverride};
+pub use pipeline::{Collapsed, FootagePicture, MediaOverride, PropertyOverride, opaque_writers};
 
 /// The deepest nested comp whose precomp layers still collapse their transformations: a layer
 /// with Collapse Transformations in a comp nested deeper than this is rendered flattened.

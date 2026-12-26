@@ -2,6 +2,9 @@
 //! Missing proof means render. Never use the closure hash as evidence of equality.
 
 pub mod saliency;
+mod visibility;
+#[cfg(test)]
+pub(crate) mod visibility_tests;
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -147,12 +150,15 @@ impl<'a> Certifier<'a> {
     /// Use a singleton range for independent motion, or a longer range for a hold.
     /// An unsupported layer invalidates the entire walk, including damage.
     pub fn new(job: &'a Job<'_>, reference: u64, valid_frames: Range<u64>) -> Option<Self> {
-        let count = valid_frames.end.checked_sub(valid_frames.start)?;
         let comp = job.project.comp(job.comp)?;
+        Self::prepare(job, comp, native_plan(job, comp)?, reference, valid_frames)
+    }
+
+    fn prepare(job: &'a Job<'_>, comp: &Comp, plan: ExportPlan<'_>, reference: u64, valid_frames: Range<u64>) -> Option<Self> {
+        let count = valid_frames.end.checked_sub(valid_frames.start)?;
         if !(1..=MAX_FRAMES).contains(&count) {
             return None;
         }
-        let plan = native_plan(job, comp)?;
         let size = (comp.width, comp.height);
         let canvas = PxRect { x0: 0, y0: 0, x1: size.0, y1: size.1 };
         let mut hash = Hash128::default();
@@ -184,7 +190,7 @@ impl<'a> Certifier<'a> {
             if cancelled(job.options.stop) || comp.layers.iter().take(i).any(|other| other.id == layer.id) {
                 return None;
             }
-            let source = Source::read(job, layer, false, &mut hash)?;
+            let source = Source::read(job, layer, &mut hash)?;
             // Even a trimmed AV layer can solo out the entire visible stack.
             // Only prune after checking IDs, switches, dependencies and schema.
             if !layer.is_active_at(before) {
@@ -222,13 +228,21 @@ impl<'a> Certifier<'a> {
 
     /// Prove one picture at unchanged canvas coordinates for this entire batch.
     /// The caller must supply a completed reference from the same job and packer.
-    pub(crate) fn holds_batch(job: &'a Job<'_>, reference: u64, frames: &[u64]) -> bool {
+    pub(crate) fn holds_batch(cx: &'a crate::Cx<'_>, reference: u64, frames: &[u64]) -> bool {
         let Some(&first) = frames.first() else { return false };
         if frames.len() > MAX_FRAMES as usize || frames.windows(2).any(|pair| pair[0].checked_add(1) != Some(pair[1])) {
             return false;
         }
         let Some(end) = first.checked_add(frames.len() as u64) else { return false };
-        let Some(proof) = Self::new(job, reference, first..end) else { return false };
+        let job = cx.job;
+        if !job.options.strict_footage || job.options.staged_timeline || cx.choice().is_none_or(|c| c.renderer != crate::JobRenderer::Cpu) {
+            return false;
+        }
+        // Only the settled movie path can carry the reference's read record
+        // through an attached queue. Keep the public tile proof detached.
+        let Some(comp) = job.project.comp(job.comp) else { return false };
+        let plan = if job.output.format.is_movie() { movie_plan(job, comp) } else { native_plan(job, comp) };
+        let Some(proof) = plan.and_then(|plan| Self::prepare(job, comp, plan, reference, first..end)) else { return false };
         // Decline every changed Tint, even one behind a fixed cover.
         if proof.planes.iter().any(|p| p.changed_tint.is_some()) {
             return false;
@@ -236,10 +250,24 @@ impl<'a> Certifier<'a> {
         match proof.damage() {
             Damage::Whole => false,
             Damage::Nothing => true,
-            // Outside the union no footprint or input changed. Inside, require
-            // the same opaque owner over both vacated and newly occupied pixels.
-            Damage::Rect(r) => proof.tile(r).is_some_and(|tile| tile.kind() == Kind::Identical && frames.iter().all(|&k| tile.exact_source(k) == Some(r))),
+            Damage::Rect(_) => proof.stationary_writers(),
         }
+    }
+
+    /// Give every mover its entire swept box, including its old position.
+    /// If even this enlarged stack has only stationary last writers, every
+    /// possible moving pixel has a real, fixed opaque cover above it. A
+    /// moving box hiding another mover cannot by itself authorize a hold.
+    fn stationary_writers(&self) -> bool {
+        let mut boxes = Vec::with_capacity(self.planes.len());
+        let mut moving = 0u64;
+        for (i, p) in self.planes.iter().rev().enumerate() {
+            boxes.push(union(p.before, p.swept));
+            if !p.fixed_destination || p.before != p.swept {
+                moving |= 1u64 << i;
+            }
+        }
+        effectcraft_render::opaque_writers(&boxes).is_some_and(|writers| writers & moving == 0) && !cancelled(self.stop)
     }
 
     /// Union of vacated and newly painted footprints over the entire interval.
@@ -303,13 +331,18 @@ fn eligible(job: &Job<'_>, comp: &Comp) -> bool {
     (1..=MAX_LAYERS).contains(&comp.layers.len()) && generated_canvas(job, comp)
 }
 
+/// Nothing but the CPU can draw this job, and nothing outside it takes what it encodes. Proofs
+/// that do not see the job's settled compositor, or do not note what a frame was drawn from,
+/// need this. The app attaches a GPU and a disk cache to every export.
+fn detached(job: &Job<'_>) -> bool {
+    job.accel.is_none() && job.options.kept.is_none()
+}
+
 fn generated_canvas(job: &Job<'_>, comp: &Comp) -> bool {
     let settings = job.settings;
     let color = &job.project.settings;
     let rate = comp.frame_rate;
-    job.accel.is_none()
-        && job.options.hardware.is_none()
-        && job.options.kept.is_none()
+    job.options.hardware.is_none()
         && job.project.item(job.comp).is_some_and(|i| i.proxy.is_none())
         && !job.output.crop.enabled
         && !job.output.resize.enabled
@@ -336,7 +369,7 @@ fn generated_canvas(job: &Job<'_>, comp: &Comp) -> bool {
 }
 
 fn native_plan<'a>(job: &'a Job<'_>, comp: &Comp) -> Option<ExportPlan<'a>> {
-    if job.expr.is_some() || job.options.caches.is_some() {
+    if job.expr.is_some() || job.options.caches.is_some() || !detached(job) {
         return None;
     }
     movie_plan(job, comp)
@@ -359,18 +392,38 @@ pub(crate) struct Card {
     pub pixel: [f32; 4],
 }
 
-/// Unlike the byte-only affine certificate, a uniform source needs no precision
-/// reduction. Use the resolved render depth, and reject even pointwise effects
-/// since this path substitutes the actual solid colour for the rendered source.
-pub(crate) fn cards(job: &Job<'_>, previous: Option<u64>, frames: &[u64]) -> Option<Vec<Vec<Card>>> {
-    let comp = job.project.comp(job.comp)?;
-    if job.expr.is_some()
-        || job.options.caches.is_some()
-        || !eligible(job, comp)
-        || frames.is_empty()
-        || frames.len() > MAX_FRAMES as usize
-        || !job.output.format.is_movie()
-    {
+/// The affine certificate compares a limited set of properties across time.
+/// Here every active stack is actually evaluated at each requested sample.
+/// Bound parameter work and reject external inputs even on trimmed layers.
+fn uniform_stack(layer: &Layer) -> bool {
+    let Some(fx) = layer.effects() else { return false };
+    fx.children.len() <= MAX_EFFECTS
+        && fx.children.iter().all(|node| {
+            let Some(g) = node.as_group() else { return false };
+            let GroupKind::Effect { effect } = &g.kind else { return false };
+            layer.switches.effects
+                && g.enabled
+                && effectcraft_render::cache::pointwise_effect(effect)
+                && !effectcraft_project::reads_other_frames(effect)
+                && g.children.len() <= 32
+                && g.children.iter().all(|child| {
+                    child.as_prop().is_some_and(|p| {
+                        keys(p, |v| match v {
+                            Value::Scalar(x) => x.is_finite(),
+                            Value::Color(c) => c.iter().all(|x| x.is_finite()),
+                            Value::Bool(_) | Value::Enum(_) => true,
+                            _ => false,
+                        })
+                    })
+                })
+        })
+}
+
+/// `reads` notes the files the poses are worked out from, if any.
+pub(crate) fn cards(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64], reads: Option<&effectcraft_render::reads::ReadLog>) -> Option<Vec<Vec<Card>>> {
+    let job = cx.job;
+    let comp = cx.comp()?;
+    if job.options.staged_timeline || !eligible(job, comp) || frames.is_empty() || frames.len() > MAX_FRAMES as usize || !job.output.format.is_movie() {
         return None;
     }
     let plan = ExportPlan::compile(job).ok()?;
@@ -379,15 +432,19 @@ pub(crate) fn cards(job: &Job<'_>, previous: Option<u64>, frames: &[u64]) -> Opt
         return None;
     }
     let canvas = PxRect { x0: 0, y0: 0, x1: comp.width, y1: comp.height };
-    let pipe = Pipe { levels: plan.render_depth().levels(), ..Pipe::of(&job.project.settings) };
+    let mut renderer = cx.renderer_on(crate::JobRenderer::Cpu);
+    renderer.reads = reads;
+    renderer.expr = None;
+    // Keep one-pixel effect results out of a queue's caches and this job's effect plan.
+    renderer.cache = None;
+    renderer.effect_plan = None;
+    let pipe = Pipe::of(&cx.project.settings);
     let mut sources = Vec::with_capacity(comp.layers.len());
-    // Share the renderer eligibility walk. The digest plays no role in reuse.
-    let mut hash = Hash128::default();
     for (i, layer) in comp.layers.iter().enumerate() {
-        if comp.layers.iter().take(i).any(|l| l.id == layer.id) || !layer.effects()?.children.is_empty() {
+        if comp.layers.iter().take(i).any(|l| l.id == layer.id) || !uniform_stack(layer) {
             return None;
         }
-        let source = Source::read(job, layer, true, &mut hash)?;
+        let source = Source::solid(job, layer, true)?;
         let [r, g, b] = source.color;
         sources.push((source, pipe.quantize_px([r, g, b, 1.0])));
     }
@@ -397,9 +454,9 @@ pub(crate) fn cards(job: &Job<'_>, previous: Option<u64>, frames: &[u64]) -> Opt
         if cancelled(job.options.stop) || t < Tick::ZERO || t >= comp.duration {
             return None;
         }
-        let ctx = EvalCtx::new(job.project, job.comp, comp, t);
+        let ctx = renderer.eval_ctx(job.comp, t)?;
         let mut pose = Vec::with_capacity(sources.len());
-        for (source, pixel) in &sources {
+        for (source, color) in &sources {
             if source.layer.is_active_at(t) {
                 let (rect, opacity) = source.placement(&ctx, canvas)?;
                 if !(0.0..=1.0).contains(&opacity) {
@@ -407,6 +464,14 @@ pub(crate) fn cards(job: &Job<'_>, previous: Option<u64>, frames: &[u64]) -> Opt
                 }
                 let opacity = opacity as f32;
                 if opacity > 0.0 && inside(rect, canvas) {
+                    let mut pixel = *color;
+                    if !source.layer.effects()?.children.is_empty() {
+                        pixel = renderer.uniform_effect_pixel(&ctx, source.layer, pixel)?;
+                        // Keep the same finite, opaque input contract as a plain solid.
+                        if pixel[3] != 1.0 || !pixel.iter().all(|v| (0.0..=1.0).contains(v)) {
+                            return None;
+                        }
+                    }
                     pose.push(Card { rect, pixel: pixel.map(|v| v * opacity) });
                 }
             }
@@ -432,20 +497,36 @@ impl ExactBatch {
 
     /// A queue attaches layer caches and an expression host even to generated
     /// artwork. Neither is a source of proof. Require an expression-free tree
-    /// and keep the completed planes and packets private to this Cx.
+    /// and keep the completed planes and packets private to this Cx. An attached
+    /// GPU or disk cache is no obstacle once the job has settled on the CPU: the
+    /// caller notes what each reused picture was drawn from.
     pub(crate) fn for_pass(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64]) -> Option<Self> {
         Self::for_movie(cx, previous, frames, false)
     }
 
     pub(crate) fn for_splice(cx: &crate::Cx<'_>, frames: &[u64]) -> Option<Self> {
+        use effectcraft_project::render_queue::{OutputFormat, RateControlMode};
+
+        // Only the HEVC mux path can suspend disk capture while emitting
+        // an undrawn group. Other callers must still be detached.
+        let queued_hevc = cx.splice_replay
+            && cx.output.format == OutputFormat::Hevc
+            && cx.output.codec.rate_control == RateControlMode::Quality
+            && cx.job.sink.is_none();
+        if !queued_hevc && !detached(cx.job) {
+            return None;
+        }
         Self::for_movie(cx, None, frames, true)
     }
 
     fn for_movie(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64], splice: bool) -> Option<Self> {
-        if !cx.options.strict_footage || cx.options.staged_timeline || !cx.sound() || cx.kept.is_some() {
+        if !cx.options.strict_footage || cx.options.staged_timeline || !cx.sound() {
             return None;
         }
         let job = cx.job;
+        if cx.choice()?.renderer != crate::JobRenderer::Cpu {
+            return None;
+        }
         let comp = job.project.comp(job.comp)?;
         Self::classify(job, comp, movie_plan(job, comp)?, previous, frames, splice)
     }
@@ -480,7 +561,9 @@ impl ExactBatch {
                 _ => return None,
             };
             let tr = layer.transform()?;
-            inputs.push((layer, tr.get("position")?, tr.get("opacity")?, tint));
+            // Use the original stack index even if splice omitted an audio layer.
+            let bit = 1u64 << (comp.layers.len() - 1 - i);
+            inputs.push((bit, layer, tr.get("position")?, tr.get("opacity")?, tint));
         }
 
         if inputs.is_empty() {
@@ -497,11 +580,12 @@ impl ExactBatch {
             }
             times.push(t);
         }
+        let hidden = visibility::hidden_positions(job, comp, &times)?;
         let mut slots = vec![0; times.len()];
         let mut distinct = Vec::with_capacity(times.len());
-        for (layer, position, opacity, tint) in inputs {
+        for (bit, layer, position, opacity, tint) in inputs {
             distinct.clear();
-            for (&t, slot) in times.iter().zip(&mut slots) {
+            for ((&t, slot), &covered) in times.iter().zip(&mut slots).zip(&hidden) {
                 if cancelled(job.options.stop) {
                     return None;
                 }
@@ -520,7 +604,11 @@ impl ExactBatch {
                         Some(prop) => percent(prop)?,
                         None => 0,
                     };
-                    Some((p.map(f64::to_bits), percent(opacity)?, amount))
+                    // A fully hidden or zero-opacity layer cannot contribute
+                    // its position. Keep activity, opacity and tint distinct.
+                    let alpha = percent(opacity)?;
+                    let visible = covered & bit == 0 && alpha != 0.0f64.to_bits();
+                    Some((visible.then(|| p.map(f64::to_bits)), alpha, amount))
                 } else {
                     None
                 };
@@ -720,7 +808,7 @@ struct Source<'a> {
 }
 
 impl<'a> Source<'a> {
-    fn read(job: &Job<'_>, layer: &'a Layer, sample_opacity: bool, hash: &mut Hash128) -> Option<Self> {
+    fn solid(job: &Job<'_>, layer: &'a Layer, sample_opacity: bool) -> Option<Self> {
         let LayerSource::Solid { item } = layer.source else { return None };
         let source = job.project.item(item)?;
         let ItemKind::Solid(solid) = &source.kind else { return None };
@@ -736,13 +824,19 @@ impl<'a> Source<'a> {
         {
             return None;
         }
+        Some(Self { layer, size: (solid.width, solid.height), color: solid.color, amount: None })
+    }
+
+    fn read(job: &Job<'_>, layer: &'a Layer, hash: &mut Hash128) -> Option<Self> {
+        let mut source = Self::solid(job, layer, false)?;
+        let LayerSource::Solid { item } = layer.source else { return None };
         hash.write_u64(layer.id.0);
         hash.write_u64(item.0);
-        for c in solid.color {
+        for c in source.color {
             hash.write(&c.to_bits().to_le_bytes());
         }
-        let amount = pointwise_stack(layer, hash)?;
-        Some(Self { layer, size: (solid.width, solid.height), color: solid.color, amount })
+        source.amount = pointwise_stack(layer, hash)?;
+        Some(source)
     }
 
     fn placement(&self, ctx: &EvalCtx<'_>, canvas: PxRect) -> Option<(PxRect, f64)> {
@@ -777,12 +871,17 @@ impl<'a> Source<'a> {
         Some((rect, ctx.opacity(layer)))
     }
 
-    fn sample(&self, ctx: &EvalCtx<'_>, canvas: PxRect, hash: &mut Hash128) -> Option<(PxRect, f64)> {
+    fn opaque_rect(&self, ctx: &EvalCtx<'_>, canvas: PxRect) -> Option<PxRect> {
         let (rect, opacity) = self.placement(ctx, canvas)?;
         // Affine copies require complete local support at both poses.
         if opacity != 1.0 || !inside(rect, canvas) || (rect.x1 - rect.x0, rect.y1 - rect.y0) != self.size {
             return None;
         }
+        Some(rect)
+    }
+
+    fn sample(&self, ctx: &EvalCtx<'_>, canvas: PxRect, hash: &mut Hash128) -> Option<(PxRect, f64)> {
+        let rect = self.opaque_rect(ctx, canvas)?;
         let layer = self.layer;
         let amount = match self.amount {
             Some(p) => match ctx.value(layer, p) {
@@ -1058,7 +1157,7 @@ mod tests {
                 sink: None,
                 options: crate::JobOptions { strict_footage: true, stop: Some(&stop), ..Default::default() },
             };
-            Certifier::holds_batch(&job, reference, frames)
+            Certifier::holds_batch(&crate::Cx::new(&job), reference, frames)
         };
         assert!(holds(&project, 0, &[1, 2]));
         assert!(!holds(&project, 0, &[1, 3]), "gaps");

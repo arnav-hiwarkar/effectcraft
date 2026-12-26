@@ -8,6 +8,7 @@
 //! The explicitly pinned SVT shared-memory helper instead provides its
 //! sequence header at open, before receiving real pictures.
 
+mod aom_loop;
 mod svt;
 
 use std::io;
@@ -30,6 +31,7 @@ const TRIAL_KEYINT: u32 = 8;
 pub(super) struct Software {
     provider: Provider,
     shared: Option<svt::Preset>,
+    loop_seed: bool,
     program: PathBuf,
     /// The program must have this SHA-256. Without one the export states what it ran.
     pin: Option<[u8; 32]>,
@@ -62,8 +64,15 @@ impl Software {
         let (name, digest) = api.split_once('@').map_or((api, None), |(name, digest)| (name, Some(digest)));
         let name = name.to_ascii_lowercase();
         let shared = svt::Preset::parse(&name);
+        let loop_seed = name == "aom-av1-rt10-loop";
+        if loop_seed && digest.is_none() {
+            return Some(Err("the experimental libaom loop helper requires @sha256:HEX".into()));
+        }
         if (shared.is_some() || name == "svt-av1-grain8") && digest.is_none() {
             return Some(Err("the experimental SVT helper requires @sha256:HEX".into()));
+        }
+        if name == "kvazaar-intra" && digest.is_none() {
+            return Some(Err("the experimental all-intra HEVC helper requires @sha256:HEX".into()));
         }
         let provider = match name.as_str() {
             // Share the existing SVT input validation. Only the CLI uses its argv.
@@ -71,7 +80,10 @@ impl Software {
             "svt-av1" => Provider::SvtAv1P10,
             "svt-av1-grain8" => Provider::SvtAv1P10Grain8,
             "aom-av1" => Provider::AomAv1Realtime8,
+            "aom-av1-rt10" | "aom-av1-rt10-loop" => Provider::AomAv1Realtime10,
+            "aom-av1-good6" => Provider::AomAv1Good6,
             "kvazaar" => Provider::KvazaarHevcFast,
+            "kvazaar-intra" => Provider::KvazaarHevcIntra,
             "kvazaar-wpp" => Provider::KvazaarHevcWpp,
             "kvazaar-tiles" => Provider::KvazaarHevcTiles,
             "kvazaar-b8" => Provider::KvazaarHevcB8,
@@ -81,18 +93,24 @@ impl Software {
         if !program.is_absolute() {
             return Some(Err("a software encoder needs an absolute executable path".into()));
         }
-        Some(digest.map(pin).transpose().map(|pin| Self { provider, program, pin, shared }))
+        Some(digest.map(pin).transpose().map(|pin| Self { provider, program, pin, shared, loop_seed }))
     }
 
     pub fn name(&self) -> &'static str {
         if self.shared.is_some() {
             return "SVT-AV1 shared input";
         }
+        if self.loop_seed {
+            return "libaom (experimental realtime 10 loop, bitrate history may restart, bytes may change)";
+        }
         match self.provider {
             Provider::SvtAv1P10 => "SVT-AV1",
             Provider::SvtAv1P10Grain8 => "SVT-AV1 P10 (experimental denoise + film grain 8 requested, changes pixels)",
-            Provider::AomAv1Realtime8 => "libaom",
+            Provider::AomAv1Realtime8 => "libaom (realtime 8 requested)",
+            Provider::AomAv1Realtime10 => "libaom (realtime 10 requested)",
+            Provider::AomAv1Good6 => "libaom (good 6 requested)",
             Provider::KvazaarHevcFast => "Kvazaar",
+            Provider::KvazaarHevcIntra => "Kvazaar (experimental ultrafast all-intra, output bytes may change)",
             Provider::KvazaarHevcWpp => "Kvazaar (wavefront)",
             Provider::KvazaarHevcTiles => "Kvazaar (tiles)",
             Provider::KvazaarHevcB8 => "Kvazaar (closed B groups)",
@@ -127,6 +145,9 @@ impl Software {
             threads,
         };
         request.validate().map_err(|e| e.to_string())?;
+        if self.loop_seed {
+            aom_loop::validate(request)?;
+        }
         Ok(request)
     }
 
@@ -150,8 +171,10 @@ impl Software {
             // The adapter hashes the file it runs once more and compares.
             None => std::fs::File::open(&self.program).and_then(|mut f| digest(&mut f)).map_err(|_| declined("its program cannot be read".into()))?,
         };
+        let replay_grant = if self.loop_seed { aom_loop::reserve(request)? } else { None };
         let Trial { config, frames, samples, groups } = self.trial(request, sha256, r, by, stop)?;
-        let stream = Stream::start(request, self.program.clone(), sha256).map_err(|e| declined(format!("could not start: {e}")))?;
+        let first = if self.loop_seed { Request { frames: request.keyint, ..request } } else { request };
+        let stream = Stream::start(first, self.program.clone(), sha256).map_err(|e| declined(format!("could not start: {e}")))?;
         let verified = if self.pin.is_some() { "pinned" } else { "not pinned" };
         let timing = groups.as_ref().map_or_else(String::new, |g| format!(", decode lead {} frames, IDR every {} frames", g.order.reorder(), g.interval));
         let parallel = request.hevc_parallelism().map_or_else(String::new, |layout| {
@@ -167,7 +190,11 @@ impl Software {
             hex(&sha256),
             request.target_kbps,
         );
-        Ok(Box::new(Job { stream, config, stop, description, den: i64::from(request.fps_den), samples, groups, rejected: false }))
+        let job = Job { stream, config, stop, description, den: i64::from(request.fps_den), samples, groups, rejected: false };
+        if self.loop_seed {
+            return Ok(aom_loop::wrap(job, request, self.program.clone(), sha256, replay_grant));
+        }
+        Ok(Box::new(job))
     }
 
     fn trial(&self, whole: Request, sha256: [u8; 32], r: &HardwareRequest, by: Instant, stop: Option<&AtomicBool>) -> Result<Trial, HardwareRefusal> {
@@ -184,11 +211,18 @@ impl Software {
         let mut packets = Vec::new();
         for i in 0..request.frames {
             // A bar that moves over grey: enough for predicted frames to hold something.
-            let mut y = vec![96; luma];
-            for row in y.chunks_exact_mut(request.width as usize) {
-                row[(i as usize * 4) % 48..][..8].fill(200);
-            }
-            stream.submit(I420 { pts: 0, y, u: vec![128; luma / 4], v: vec![128; luma / 4] }, limits).map_err(failed)?;
+            stream
+                .submit(limits, |frame| {
+                    frame.y.clear();
+                    frame.y.resize(luma, 96);
+                    for row in frame.y.chunks_exact_mut(request.width as usize) {
+                        row[(i as usize * 4) % 48..][..8].fill(200);
+                    }
+                    // Trial chroma is constant, even when a slot returns.
+                    frame.u.resize(luma / 4, 128);
+                    frame.v.resize(luma / 4, 128);
+                })
+                .map_err(failed)?;
             packets.extend(stream.ready().map_err(failed)?);
         }
         packets.extend(stream.finish(limits).map_err(failed)?);
@@ -197,10 +231,22 @@ impl Software {
 }
 
 fn trial_request(whole: Request) -> Request {
+    if whole.provider == Provider::KvazaarHevcIntra {
+        // Exercise the second IDR when present, without enabling picture
+        // overlap during a trial for a single-frame export.
+        return Request { frames: whole.frames.min(2), ..whole };
+    }
     // For a single group there is no second key deadline to probe. Keep
     // the real period and exercise an inter picture if the movie has one.
-    if matches!(whole.provider, Provider::AomAv1Realtime8 | Provider::KvazaarHevcFast | Provider::KvazaarHevcWpp | Provider::KvazaarHevcTiles)
-        && whole.frames <= whole.keyint
+    if matches!(
+        whole.provider,
+        Provider::AomAv1Realtime8
+            | Provider::AomAv1Realtime10
+            | Provider::AomAv1Good6
+            | Provider::KvazaarHevcFast
+            | Provider::KvazaarHevcWpp
+            | Provider::KvazaarHevcTiles
+    ) && whole.frames <= whole.keyint
     {
         return Request { frames: whole.frames.min(2), ..whole };
     }
@@ -373,6 +419,7 @@ impl Limits<'_> {
 /// around for an export, which gives frames and takes packets.
 struct Stream {
     frames: Option<SyncSender<I420>>,
+    idle: Receiver<I420>,
     packets: Receiver<Packet>,
     worker: Option<JoinHandle<io::Result<()>>>,
     cancel: Arc<AtomicBool>,
@@ -380,26 +427,35 @@ struct Stream {
 
 impl Stream {
     fn start(request: Request, program: PathBuf, sha256: [u8; 32]) -> io::Result<Self> {
-        // One frame waits while the adapter writes another. The adapter bounds what is in flight, so
-        // the packet queue holds no more than that.
-        let (frames, next) = sync_channel::<I420>(1);
+        // One producer slot plus the adapter's single writer slot. Both
+        // can be queued during startup. No extra storage for a blocked submit.
+        let (frames, next) = sync_channel::<I420>(2);
+        let (recycle, idle) = sync_channel(2);
+        recycle.try_send(I420::default()).map_err(|_| io::Error::other("could not seed input buffer"))?;
         let (done, packets) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&cancel);
         let worker = std::thread::Builder::new().name("software-encoder".into()).spawn(move || {
             let install = Install { executable: &program, expected_sha256: sha256 };
-            let source = |index: u32| loop {
-                match next.recv_timeout(POLL) {
-                    Ok(frame) => return Ok(I420 { pts: u64::from(index) * u64::from(request.fps_den), ..frame }),
-                    Err(RecvTimeoutError::Disconnected) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the export gave too few frames")),
-                    Err(RecvTimeoutError::Timeout) if cancelled.load(Ordering::Relaxed) => return Err(io::ErrorKind::Interrupted.into()),
-                    Err(RecvTimeoutError::Timeout) => {}
+            let source = |index: u32, previous: I420| {
+                // The producer already has one credit. Return another
+                // only if there is a subsequent picture to prepare.
+                if index + 1 < request.frames {
+                    recycle.try_send(previous).map_err(|_| io::Error::other("could not return software encoder input buffer"))?;
+                }
+                loop {
+                    match next.recv_timeout(POLL) {
+                        Ok(frame) => return Ok(I420 { pts: u64::from(index) * u64::from(request.fps_den), ..frame }),
+                        Err(RecvTimeoutError::Disconnected) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the export gave too few frames")),
+                        Err(RecvTimeoutError::Timeout) if cancelled.load(Ordering::Relaxed) => return Err(io::ErrorKind::Interrupted.into()),
+                        Err(RecvTimeoutError::Timeout) => {}
+                    }
                 }
             };
             let stage = |packet| done.send(packet).map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe));
-            effectcraft_software::encode(request, install, digest, &cancelled, source, stage).map(drop)
+            effectcraft_software::encode_recycling(request, install, digest, &cancelled, source, stage).map(drop)
         })?;
-        Ok(Self { frames: Some(frames), packets, worker: Some(worker), cancel })
+        Ok(Self { frames: Some(frames), idle, packets, worker: Some(worker), cancel })
     }
 
     /// Why the encoder takes no more frames.
@@ -407,16 +463,24 @@ impl Stream {
         self.end().err().unwrap_or_else(|| Failure::Io(io::Error::other("it ended early")))
     }
 
-    fn submit(&mut self, mut frame: I420, limits: Limits<'_>) -> Result<(), Failure> {
-        loop {
+    fn submit(&mut self, limits: Limits<'_>, fill: impl FnOnce(&mut I420)) -> Result<(), Failure> {
+        let Some(frames) = &self.frames else { return Err(Failure::Io(io::Error::other("a frame came after the last one"))) };
+        let mut frame = loop {
             limits.check()?;
-            let Some(frames) = &self.frames else { return Err(Failure::Io(io::Error::other("a frame came after the last one"))) };
-            match frames.try_send(frame) {
-                Ok(()) => return Ok(()),
-                Err(TrySendError::Disconnected(_)) => return Err(self.outcome()),
-                Err(TrySendError::Full(back)) => frame = back,
+            let wait = limits.by.map_or(POLL, |by| POLL.min(by.saturating_duration_since(Instant::now())));
+            match self.idle.recv_timeout(wait) {
+                Ok(frame) => break frame,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(self.outcome()),
             }
-            std::thread::sleep(Duration::from_millis(1));
+        };
+        limits.check()?;
+        fill(&mut frame);
+        limits.check()?;
+        match frames.try_send(frame) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Disconnected(_)) => Err(self.outcome()),
+            Err(TrySendError::Full(_)) => Err(Failure::Io(io::Error::other("software encoder input credit lost"))),
         }
     }
 
@@ -522,7 +586,12 @@ impl HardwareJob for Job<'_> {
     fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<(), ExportError> {
         self.usable()?;
         let limits = Limits { stop: self.stop, by: None };
-        Ok(self.stream.submit(I420 { pts: 0, y: y.to_vec(), u: u.to_vec(), v: v.to_vec() }, limits)?)
+        self.stream.submit(limits, |frame| {
+            y.clone_into(&mut frame.y);
+            u.clone_into(&mut frame.u);
+            v.clone_into(&mut frame.v);
+        })?;
+        Ok(())
     }
     fn take_packets(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
         self.usable()?;
@@ -550,6 +619,22 @@ mod tests {
     use craft_video::hevc;
 
     use super::*;
+
+    #[test]
+    fn a_blocked_producer_does_not_copy_after_cancellation_deadline_or_disconnect() {
+        let (frames, _next) = sync_channel(2);
+        let (recycle, idle) = sync_channel(2);
+        let (_done, packets) = channel();
+        let mut stream = Stream { frames: Some(frames), idle, packets, worker: None, cancel: Arc::new(AtomicBool::new(false)) };
+        let stopped = AtomicBool::new(true);
+        let limits = Limits { stop: Some(&stopped), by: None };
+        assert!(matches!(stream.submit(limits, |_| panic!("cancelled")), Err(Failure::Stopped)));
+        let late = Limits { stop: None, by: Some(Instant::now()) };
+        assert!(matches!(stream.submit(late, |_| panic!("expired")), Err(Failure::Late)));
+        drop(recycle);
+        let open = Limits { stop: None, by: None };
+        assert!(matches!(stream.submit(open, |_| panic!("disconnected")), Err(Failure::Io(_))));
+    }
 
     #[test]
     fn shared_input_requires_a_pin_and_preserves_the_av1_refusals() {
@@ -628,7 +713,9 @@ mod tests {
 
     #[test]
     fn trial_crosses_a_second_key_only_when_the_movie_needs_it() {
-        for (api, codec) in [("aom-av1", HardwareCodec::Av1), ("kvazaar", HardwareCodec::Hevc)] {
+        for (api, codec) in
+            [("aom-av1", HardwareCodec::Av1), ("aom-av1-rt10", HardwareCodec::Av1), ("aom-av1-good6", HardwareCodec::Av1), ("kvazaar", HardwareCodec::Hevc)]
+        {
             let encoder = Software::parse(api, "/opt/enc").unwrap().unwrap();
             let whole = encoder.request(&request(codec)).unwrap();
             let single = Request { frames: 1, ..whole };
@@ -668,8 +755,37 @@ mod tests {
             HardwareRequest { quality: Some(70), ..av1 },
             HardwareRequest { matrix: 9, ..av1 },
             HardwareRequest { height: 82, width: 32, ..av1 },
+            HardwareRequest { width: 1919, ..av1 },
+            HardwareRequest { height: 1079, ..av1 },
         ] {
-            assert!(encoder("aom-av1").request(&r).is_err(), "{r:?}");
+            for api in ["aom-av1", "aom-av1-rt10", "aom-av1-good6"] {
+                assert!(encoder(api).request(&r).is_err(), "{api} {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn all_intra_needs_explicit_pinned_single_picture_groups() {
+        let parse = |name| Software::parse(name, "/opt/kvazaar").unwrap();
+        assert!(parse("kvazaar-intra").is_err());
+        let encoder = parse(&format!("kvazaar-intra@sha256:{}", "ab".repeat(32))).unwrap();
+        let inter = request(HardwareCodec::Hevc);
+        assert!(encoder.request(&inter).is_err());
+        let intra = HardwareRequest { keyint: 1, ..inter };
+        for frames in [1, 2, 60] {
+            let whole = encoder.request_with_budget(&HardwareRequest { frames, ..intra }, 4).unwrap();
+            let trial = trial_request(whole);
+            assert_eq!(trial.frames > 1, frames > 1);
+            assert_eq!(trial.period(), whole.period());
+            assert!(trial.frames <= whole.frames);
+        }
+        for bad in [
+            HardwareRequest { bit_depth: 10, ..intra },
+            HardwareRequest { height: 81, ..intra },
+            HardwareRequest { quality: Some(80), ..intra },
+            HardwareRequest { codec: HardwareCodec::Av1, ..intra },
+        ] {
+            assert!(encoder.request(&bad).is_err());
         }
     }
 

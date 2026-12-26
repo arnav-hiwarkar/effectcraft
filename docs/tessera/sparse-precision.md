@@ -11,7 +11,9 @@ cold CPU export, including deep Main10. No build, parity, quality or speed
 result is available.
 
 Set `EFFECTCRAFT_TESSERA_TILES=1` for the native experiment. The default
-is off. It applies to individual movie batches and independent GOP passes.
+is off. The group switch `EFFECTCRAFT_TESSERA=1` also enables tiles unless
+overridden by the individual switch. It applies to individual movie batches
+and independent GOP passes.
 The existing exact GOP experiment gets first refusal if both are on.
 One unproven sample declines the tile batch. The ordinary export paths
 remain available. There is no driver skip, packet replay or change to
@@ -24,9 +26,12 @@ submission order, audio or timestamps.
    equal to the canvas, progressive samples, ordinary Normal blending,
    unit-scale solids, whole translations and finite unit colours. Validate
    keyed position and opacity. Exclude dependencies such as parents, masks,
-   effects, fields, shutter reads, expressions, proxies, external media,
-   retained exports and shared caches. Limit to 16 layers, 256 keys per
-   animated property and 64 requests plus a possible movie predecessor.
+   spatial effects, fields, shutter reads, expressions, proxies and external
+   media. A queue may have an accelerator attached if it settled on CPU.
+   The proof detaches layer caches and the expression host. A retained export
+   still records the pass's file reads for each picture. Limit to 16 layers,
+   256 keys per animated property and 64 requests plus a possible movie
+   predecessor.
 2. Evaluate each requested time. Translate both ends of each footprint
    before clipping. For each edge e insert floor(e/2) and ceil(e/2) in
    chroma coordinates. Include both pictures' edges and the canvas ends.
@@ -35,22 +40,38 @@ submission order, audio or timestamps.
    edges isolate a mixed cell. Omitting the old cuts could leave an entire
    vacated rectangle undetected.
 3. On the compact image, quantize the authored solid to the resolved render
-   depth. Multiply by layer opacity, composite bottom to top with the normal
+   depth. For an enabled, flat stack of up to eight unconditional pointwise
+   effects, run the actual CPU stack once on that solid pixel at the requested
+   time. Each step reads only that input pixel, its bounded numeric or boolean
+   parameters and frame context. By induction every position in the solid has
+   the same result, including rounding after every effect. A full-size solid
+   already covers its domain, so the representative needs no buffer growth.
+   Reject a final pixel outside finite opaque unit RGBA. A parameter change
+   alone can invalidate a tile even if all footprints stay fixed.
+   Multiply by layer opacity, composite bottom to top with the normal
    raster operation, and round after each blend at that same depth. An opaque
    source replaces its finite backdrop. Composite the background through the
    negotiated packer. A byte project keeps its normal RGBA8 conversion even
    for ten-bit delivery. A 16 or 32 bpc project stays in float through the
-   native Main10 packer. Deep-to-byte dithering depends on coordinates, so
-   it cannot use the compact image. No epsilon, hash or inferred bit depth
-   authorizes reuse.
-4. Start with a full expansion. For a later picture, the previous cell at
-   the tile origin represents every previous cell there by step 2. Compare
+   native Main10 packer.
+4. For a deep render going through byte RGB, evaluate the actual dither
+   rounding at both noise endpoints after background compositing. Rounding
+   is monotone in the noise, so matching endpoints prove every possible
+   coordinate yields the same byte. If even one of the four phases can
+   vary, subdivide both axes of that rectangle into individual chroma cells.
+   Check both pictures. A disappearing card can leave noise behind even
+   when its first cell matches the background. Apply the real threshold at
+   the original canvas coordinates, then run the negotiated YUV converter.
+   Decline the batch if the refined grid exceeds either 16,641 cells or a
+   quarter of the canvas cells. Long crossing strips can hit this cap.
+5. Start with a full expansion. For a later picture, the previous cell at
+   the tile origin represents every previous cell there by steps 2–4. Compare
    all four Y values and both chroma codes at full precision. Equal codes
    leave the tile in place. The first difference clones the previous planes
    once. Fill each differing rectangle with its new pattern. Equal ordered
    card lists can skip the compact draw entirely. Even when distinct sources
    round to the same output, the next partition uses the latest geometry.
-5. A movie tail must come from this path, job, conversion, size and immediately
+6. A movie tail must come from this path, job, conversion, size and immediately
    preceding index. GOP passes have no tail. They evaluate the actual requested
    indices in scheduler order. Sharing an allocation never removes a sample.
 
@@ -61,18 +82,19 @@ submission order, audio or timestamps.
 | Demo and text titles | Decline text, shapes and nested comps. Eligibility still costs time. |
 | Cards | Best candidate for translated solids and fades. Shape cards, rounded masks or shadows decline. No assumption that a named benchmark qualifies. |
 | Moving | Separate old and new edges handle large jumps and partly clipped slides. Fractional placement or a source beyond the admitted bounds declines. |
-| Footage and heavy effects | Decline. No file or temporal read can be hidden. |
+| Footage and heavy effects | Decline media, spatial and temporal dependencies. Flat pointwise grades on solids can qualify. |
 | 4K | Fewer colour calculations can matter. A changed frame still needs full planar storage and usually a copy. |
 | Alpha | Layer opacity participates in the RGB composite. Alpha and RGBA outputs retain their existing routes. |
 | 10-bit | Native Main10 and byte-derived Ten take separate paths. One changed low bit must survive. |
 | Odd | Odd layer edges are represented explicitly. Odd canvases and codec padding or cropping decline. |
 
-For 16 layers across two poses each axis has at most 129 intervals.
+Before dither refinement, 16 layers across two poses give at most 129 intervals per axis.
 At 3840×2160 this means at most 16,641 converted cells out of 2,073,600,
 or less than 1% of the original cell count. This arithmetic excludes the
 layer walk, memory traffic and encoding. It is **not a throughput estimate**.
-The compact float image is at most 258×258. A changed 4K Main10 picture
-still costs 24,883,200 bytes of plane storage. Serial expansion and copies
+Dither refinement can change the aspect ratio and adds up to two extra
+compact draws. Each float image stays within 66,564 pixels. A changed 4K
+Main10 picture still costs 24,883,200 bytes of plane storage. Serial expansion and copies
 can lose to parallel full draws, particularly on tiny or dense scenes.
 
 ## How to disprove it
@@ -80,7 +102,10 @@ can lose to parallel full draws, particularly on tiny or dense scenes.
 The added tests compare against uncached full draws, including an occluded
 fade, a sub-byte pulse in the last pixel, sliding edges, chroma-only changes,
 reordered requests and carry across a batch boundary. They also exercise
-refusals and job or converter changes. These tests have not run.
+refusals, job or converter changes, and animated grades inside a stack at
+multiple render depths. A dim card cut to black checks the previous dither
+pattern and odd-edge movement across three byte-based converters. The tests
+do not time a complete export.
 
 For a later paired comparison, use `RUST_LOG=effectcraft_export=debug`
 to identify admitted batches. The `tiles420` line reports requested frames,
