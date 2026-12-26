@@ -28,7 +28,7 @@ impl Draw {
 }
 
 pub(crate) struct Frame {
-    stack: Vec<Draw>,
+    stack: Arc<[Draw]>,
     image: GpuImage,
     // Cumulative bounds back to a few recent canvases. The movie pool may
     // return its slots in a different order from the rendering submissions.
@@ -39,9 +39,73 @@ pub(crate) struct Frame {
     warps: usize,
 }
 
+/// The returned movie buffer owns just this proof. No source pixels, GPU canvas
+/// or texture pool lease survive through it. An allocation cannot be recycled
+/// while its draw still has a Weak, even when the original Frame has gone.
+pub(crate) struct Snapshot {
+    frame: Weak<Frame>,
+    stack: Arc<[Draw]>,
+    size: (u32, u32),
+    levels: Option<f32>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Change {
+    Same,
+    Bounds([u32; 4]),
+    Unknown,
+}
+
+// Compare the two endpoints when a slot skipped intermediate canvases. With
+// equal lengths, outside every changed pair's old AND new bounds the ordered
+// draws contributing to a pixel are identical. A reordered stack may overdraw.
+fn endpoints(old: &[Draw], now: &[Draw]) -> Change {
+    if old.len() != now.len() {
+        return Change::Unknown;
+    }
+    let mut bounds = None;
+    for (a, b) in old.iter().zip(now) {
+        if !a.same(b) {
+            let area = |draw: &Draw| draw.plan.params.f[4].map(|v| v as u32);
+            let both = union(area(a), area(b));
+            bounds = Some(bounds.map_or(both, |prior| union(prior, both)));
+        }
+    }
+    bounds.map_or(Change::Same, Change::Bounds)
+}
+
 impl Frame {
-    pub(crate) fn changed_since(&self, prior: &Weak<Self>) -> Option<[u32; 4]> {
-        self.changes.iter().find(|(frame, _)| frame.ptr_eq(prior)).map(|(_, bounds)| *bounds)
+    pub(crate) fn snapshot(self: &Arc<Self>) -> Snapshot {
+        Snapshot {
+            frame: Arc::downgrade(self),
+            stack: self.stack.clone(),
+            size: (self.image.width, self.image.height),
+            levels: self.image.levels,
+        }
+    }
+
+    pub(crate) fn changed_since(&self, prior: &Snapshot) -> Change {
+        if prior.size != (self.image.width, self.image.height) || prior.levels != self.image.levels {
+            return Change::Unknown;
+        }
+        if std::ptr::eq(prior.frame.as_ptr(), self) {
+            return Change::Same;
+        }
+        // Most slots are one frame behind. The compositor already did this comparison.
+        if let Some((frame, rect)) = self.changes.first()
+            && frame.ptr_eq(&prior.frame)
+        {
+            return Change::Bounds(*rect);
+        }
+        // A card can move far and then almost back. Prefer the endpoint bounds
+        // when contained in the history. Keep tile history for stack edits.
+        let history = self.changes.iter().find(|(frame, _)| frame.ptr_eq(&prior.frame));
+        match (endpoints(&prior.stack, &self.stack), history) {
+            (direct, None) => direct,
+            (Change::Same, _) => Change::Same,
+            (Change::Bounds(rect), Some((_, old))) if union(rect, *old) == *old => Change::Bounds(rect),
+            (_, Some((_, old))) => Change::Bounds(*old),
+        }
     }
 
     // Half-open pixel bounds. Only a sparse copy establishes ancestry.
@@ -239,10 +303,23 @@ pub(crate) fn draw<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, size: (
         return None;
     }
     let (stack, sources) = prepare(r, ctx, size, e.g.upload_budget())?;
-    if stack.is_empty() {
-        return Some(Some(e.zeros(w, h)));
-    }
     let levels = r.pipe().levels;
+    if stack.is_empty() {
+        // The shared transparent image is already exact at every bit depth.
+        // Stamp it for this encoder even if no GPU work needs submitting.
+        let mut image = e.zeros(w, h);
+        image.levels = levels;
+        e.damage = Some(Arc::new(Frame {
+            stack: stack.into(),
+            image: image.clone(),
+            changes: Vec::new(),
+            #[cfg(test)]
+            groups: 0,
+            #[cfg(test)]
+            warps: 0,
+        }));
+        return Some(Some(image));
+    }
     let previous = cache.lock().ok()?.clone().filter(|f| (f.image.width, f.image.height) == size && f.image.levels == levels);
     let cols = w.div_ceil(SIDE);
     let total = cols * h.div_ceil(SIDE);
@@ -306,7 +383,7 @@ pub(crate) fn draw<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, size: (
     canvas.levels = levels;
     canvas.escape();
     e.damage = Some(Arc::new(Frame {
-        stack,
+        stack: stack.into(),
         changes,
         image: canvas.clone(),
         #[cfg(test)]
@@ -336,6 +413,21 @@ mod tests {
         params.f[3][0] = opacity;
         params.f[4] = bounds.map(|n| n as f32);
         Draw { source: Arc::downgrade(body), plan: WarpPlan { params, depth: 0 } }
+    }
+
+    #[test]
+    fn a_slot_without_history_requires_exact_draws_or_both_footprints() {
+        let a = Arc::new(Buf::default());
+        let b = Arc::new(Buf::default());
+        let left = [2, 9, 7, 12];
+        let right = [65, 17, 71, 21];
+        let old = [draw_at(&a, left, 0.5)];
+        assert_eq!(endpoints(&old, &[draw_at(&a, left, 0.5)]), Change::Same);
+        assert_eq!(endpoints(&old, &[]), Change::Unknown);
+        assert_eq!(endpoints(&old, &[draw_at(&b, left, 0.5)]), Change::Bounds(left));
+        let almost = f32::from_bits(0.5f32.to_bits() + 1);
+        assert_eq!(endpoints(&old, &[draw_at(&a, left, almost)]), Change::Bounds(left));
+        assert_eq!(endpoints(&old, &[draw_at(&a, right, 0.5)]), Change::Bounds([2, 9, 71, 21]));
     }
 
     #[test]
