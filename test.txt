@@ -1,0 +1,419 @@
+    Updating git repository `https://github.com/storytold/egui.git`
+    Updating git repository `https://github.com/storytold/winit.git`
+    Updating crates.io index
+    Updating git repository `https://github.com/storytold/harfbuzz.git`
+    Updating git repository `https://github.com/storytold/craft-ai-integrations`
+    Updating git repository `https://github.com/storytold/vectorcraft.git`
+    Updating git repository `https://github.com/storytold/acadrust.git`
+    Updating git repository `https://github.com/storytold/indd-utils`
+    Updating git repository `https://github.com/storytold/winprint.rs`
+warning: patch `craft-affinity-fuzz v0.0.0 (/tmp/lib/crates/affinity/fuzz)` was not used in the crate graph
+warning: patch `craft-image-codecs-fuzz v0.0.0 (/tmp/lib/crates/image-codecs/fuzz)` was not used in the crate graph
+warning: patch `craft-jpeg-fuzz v0.0.0 (/tmp/lib/crates/jpeg/fuzz)` was not used in the crate graph
+warning: patch `craft-pdf-fuzz v0.0.0 (/tmp/lib/crates/pdf/fuzz)` was not used in the crate graph
+warning: patch `craft-pdf-read-only-contract v0.0.0 (/tmp/lib/crates/pdf/read-only-contract)` was not used in the crate graph
+warning: patch `craft-psd-fuzz v0.0.0 (/tmp/lib/crates/psd/fuzz)` was not used in the crate graph
+help: Check that the patched package version and available features are compatible
+      with the dependency requirements. If the patch has a different version from
+      what is locked in the Cargo.lock file, run `cargo update` to use the new
+      version. This may also occur with an optional dependency that is not enabled.
+ Downloading crates ...
+  Downloaded equator v0.4.2
+  Downloaded autocfg v1.5.1
+  Downloaded crossbeam-epoch v0.9.21
+  Downloaded quote v1.0.47
+  Downloaded cfg-if v1.0.5
+  Downloaded equivalent v1.0.2
+  Downloaded equator-macro v0.4.2
+  Downloaded aligned-vec v0.6.4
+  Downloaded num-integer v0.1.47
+  Downloaded errno v0.3.14
+  Downloaded aligned v0.4.3
+  Downloaded arg_enum_proc_macro v0.3.4
+  Downloaded as-slice v0.2.1
+  Downloaded anyhow v1.0.104
+  Downloaded unicode-ident v1.0.26
+  Downloaded av1-grain v0.2.5
+  Downloaded either v1.19.0
+  Downloaded version_check v0.9.5
+  Downloaded arrayvec v0.7.8
+  Downloaded once_cell v1.21.4
+  Downloaded built v0.8.1
+  Downloaded crossbeam-utils v0.8.23
+  Downloaded bitstream-io v4.10.0
+  Downloaded bitflags v2.13.2
+  Downloaded crossbeam-deque v0.8.8
+  Downloaded fastrand v2.5.0
+  Downloaded getrandom v0.4.3
+  Downloaded serde_core v1.0.229
+  Downloaded bytemuck v1.25.2
+  Downloaded tempfile v3.27.0
+  Downloaded new_debug_unreachable v1.0.6
+  Downloaded num-bigint v0.4.8
+  Downloaded reborrow v0.5.5
+  Downloaded pastey v0.1.1
+  Downloaded raw-cpuid v11.6.0
+  Downloaded thiserror v2.0.21
+  Downloaded toml_datetime v1.1.2+spec-1.1.0
+  Downloaded profiling-procmacros v1.0.18
+  Downloaded noop_proc_macro v0.3.0
+  Downloaded num-traits v0.2.19
+  Downloaded thiserror-impl v2.0.21
+  Downloaded v_frame v0.3.9
+  Downloaded stable_deref_trait v1.2.1
+  Downloaded rayon-core v1.13.0
+  Downloaded simd_helpers v0.1.0
+  Downloaded y4m v0.8.0
+  Downloaded maybe-rayon v0.1.1
+  Downloaded pulp-wasm-simd-flag v0.1.1
+  Downloaded profiling v1.0.18
+  Downloaded serde_spanned v1.1.2
+  Downloaded num-rational v0.4.2
+  Downloaded no_std_io2 v0.9.4
+  Downloaded nom v8.0.0
+  Downloaded num-complex v0.4.6
+  Downloaded toml_writer v1.1.3+spec-1.1.0
+  Downloaded paste v1.0.15
+  Downloaded hashbrown v0.17.1
+  Downloaded pulp v0.22.3
+  Downloaded toml_parser v1.1.5+spec-1.1.0
+  Downloaded proc-macro2 v1.0.107
+  Downloaded log v0.4.34
+  Downloaded toml v1.1.8+spec-1.1.0
+  Downloaded memchr v2.8.3
+  Downloaded libm v0.2.16
+  Downloaded rayon v1.12.0
+  Downloaded winnow v1.0.4
+  Downloaded indexmap v2.14.2
+  Downloaded itertools v0.14.0
+  Downloaded num-derive v0.4.2
+  Downloaded syn v2.0.119
+  Downloaded syn v3.0.6
+  Downloaded av-scenechange v0.14.1
+  Downloaded rustix v1.1.6
+  Downloaded libc v0.2.190
+  Downloaded rav1e v0.8.1
+  Downloaded linux-raw-sys v0.12.1
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.26
+   Compiling crossbeam-utils v0.8.23
+   Compiling bitflags v2.13.2
+   Compiling serde_core v1.0.229
+   Compiling quote v1.0.47
+   Compiling autocfg v1.5.1
+   Compiling cfg-if v1.0.5
+   Compiling crossbeam-epoch v0.9.21
+   Compiling libc v0.2.190
+   Compiling num-traits v0.2.19
+   Compiling getrandom v0.4.3
+   Compiling crossbeam-deque v0.8.8
+   Compiling rustix v1.1.6
+   Compiling version_check v0.9.5
+   Compiling paste v1.0.15
+   Compiling syn v3.0.6
+   Compiling libm v0.2.16
+   Compiling thiserror v2.0.21
+   Compiling rayon-core v1.13.0
+   Compiling winnow v1.0.4
+   Compiling linux-raw-sys v0.12.1
+   Compiling toml_datetime v1.1.2+spec-1.1.0
+   Compiling serde_spanned v1.1.2
+   Compiling toml_parser v1.1.5+spec-1.1.0
+   Compiling pulp v0.22.3
+   Compiling bytemuck v1.25.2
+   Compiling once_cell v1.21.4
+   Compiling thiserror-impl v2.0.21
+   Compiling fastrand v2.5.0
+   Compiling num-complex v0.4.6
+   Compiling toml v1.1.8+spec-1.1.0
+   Compiling tempfile v3.27.0
+   Compiling raw-cpuid v11.6.0
+   Compiling reborrow v0.5.5
+   Compiling either v1.19.0
+   Compiling pulp-wasm-simd-flag v0.1.1
+   Compiling craft-testkit v0.1.0 (/tmp/lib/crates/testkit)
+   Compiling rayon v1.12.0
+   Compiling craft-media v0.1.0 (/tmp/lib/crates/media)
+   Compiling craft-media-testkit v0.1.0 (/tmp/lib/crates/media-testkit)
+   Compiling craft-video v0.1.0 (/tmp/lib/crates/video)
+    Finished `test` profile [unoptimized] target(s) in 1m 24s
+     Running unittests src/lib.rs (target/debug/build/craft-video/6c7bbcc6d2c2e026/out/craft_video-6c7bbcc6d2c2e026)
+
+running 142 tests
+test frame::encode::tests::h264_views_reject_alpha_and_wrong_depth ... ok
+test budget::tests::overflow_is_never_within_budget ... ok
+test frame::encode::tests::invalid_depth_values_and_fields_are_rejected ... ok
+test frame::encode::tests::packed_storage_is_borrowed_and_trailing_samples_are_excluded ... ok
+test frame::encode::tests::packs_rows_and_changes_storage_without_rescaling ... ok
+test frame::encode::tests::rgba_interleaves_rgb_and_gray_and_preserves_alpha ... ok
+test frame::encode::tests::unequal_chroma_strides_and_high_depth_samples_are_preserved ... ok
+test frame::tests::chroma_planes_may_have_their_own_depth ... ok
+test frame::encode::tests::zero_sizes_and_oversized_allocations_are_errors ... ok
+test frame::encode::tests::planar_views_are_accepted_by_the_encoders ... ok
+test frame::tests::frame_checks_planes_against_its_shape ... ok
+test frame::encode::tests::views_reject_incompatible_chroma_and_depth ... ok
+test frame::tests::h264_picture_converts ... ok
+test frame::tests::h264_picture_with_a_short_buffer_is_an_error ... ok
+test frame::tests::plane_checks_buffer_stride_and_depth ... ok
+test frame::tests::plane_size_overflow_is_an_error ... ok
+test frame::tests::rows_honour_the_stride ... ok
+test h264::decode::cabac::tests::context_init_formula ... ok
+test h264::decode::cavlc::tests::coeff_token_tables_are_prefix_codes ... ok
+test h264::decode::cavlc::tests::decodes_spec_style_example ... ok
+test h264::decode::cavlc::tests::total_zeros_and_run_before_are_complete_prefix_codes ... ok
+test h264::decode::deblock::speed::edge_filter_speed ... ignored
+test h264::decode::cabac::tests::round_trip_random_bins ... ok
+test h264::decode::dpb::tests::invalid_reference_list_differences_are_rejected ... ok
+test h264::decode::dpb::tests::large_picture_number_differences_do_not_overflow ... ok
+test h264::decode::inter::tests::chroma_matches_formula ... ok
+test h264::decode::inter::tests::equal_power_of_two_weights_are_the_average ... ok
+test h264::decode::dpb::tests::frame_num_gap_materialises_at_most_max_num_ref_frames ... ok
+test h264::decode::dpb::tests::short_frame_num_gap_keeps_sliding_window_semantics ... ok
+test h264::decode::inter::tests::fast_luma_matches_reference ... ok
+test h264::decode::inter::tests::full_sample_copy_and_clamp ... ok
+test h264::decode::inter::tests::half_sample_constant_is_constant ... ok
+test h264::decode::inter::tests::half_sample_horizontal_ramp ... ok
+test h264::decode::inter::tests::weighting ... ok
+test h264::decode::inter::tests::wide_kernels_match_the_8_bit_kernels_on_8_bit_samples ... ok
+test h264::decode::inter::tests::wide_luma_clips_to_the_bit_depth ... ok
+test h264::decode::intra::tests::chroma_dc_rules ... ok
+test h264::decode::inter::tests::wide_weighting_clips_to_the_bit_depth ... ok
+test h264::decode::intra::tests::i16_plane_flat_is_flat ... ok
+test h264::decode::intra::tests::i4_diag_down_left_hand_computed ... ok
+test h264::decode::intra::tests::i4_diag_down_right_hand_computed ... ok
+test h264::decode::intra::tests::i4_vertical_horizontal_dc ... ok
+test h264::decode::mbtypes::tests::b_types ... ok
+test h264::decode::intra::tests::i4_top_right_substitution ... ok
+test h264::decode::mbtypes::tests::cbp_table_is_permutation ... ok
+test h264::decode::mbtypes::tests::i16_types ... ok
+test h264::decode::params::tests::parse_minimal_baseline_sps ... ok
+test h264::decode::params::tests::caller_can_raise_single_picture_sample_limit ... ok
+test h264::decode::params::tests::scaling_list_default_signal ... ok
+test h264::decode::params::tests::scaling_list_repeat_last ... ok
+test h264::decode::slice::poc_tests::extreme_bottom_delta_saturates_instead_of_reversing_picture_order ... ok
+test h264::decode::params::tests::sps_huge_ue_fields_are_errors_not_overflow ... ok
+test h264::decode::slice::poc_tests::poc_does_not_overflow_on_extreme_deltas ... ok
+test h264::decode::slice::poc_tests::poc_type0_tolerates_negative_prev_ref_lsb ... ok
+test h264::decode::slice::poc_tests::poc_type1_cancellation_happens_before_clamping ... ok
+test h264::decode::slice::poc_tests::poc_type1_saturates_only_after_wide_cycle_arithmetic_exceeds_i64 ... ok
+test h264::decode::slicedec::overlap_tests::a_picture_takes_each_macroblock_once ... ok
+test h264::decode::slicedec::temporal_direct_tests::temporal_direct_mvs_at_i16_extremes_stay_in_the_spec_range ... ok
+test h264::decode::synth_tests::a_held_frame_is_charged_at_its_own_size ... ok
+test h264::decode::synth_tests::avcc_rejects_a_valid_picture_slice_without_starting_a_picture ... ok
+test h264::decode::synth_tests::avcc_accepts_generated_sps_and_pps ... ok
+test h264::decode::synth_tests::frame_num_gap_is_concealed_even_when_the_sps_forbids_gaps ... ok
+test h264::decode::synth_tests::frame_num_gap_is_filled_when_the_sps_allows_gaps ... ok
+test h264::decode::synth_tests::largest_accepted_h264_size_is_over_the_default_budget ... ok
+test h264::decode::synth_tests::explicit_weighted_prediction_p_and_b_skip ... ok
+test h264::decode::synth_tests::overlapping_slices_are_not_reconstructed_twice ... ok
+test h264::decode::synth_tests::output_queue_counts_against_the_memory_budget ... ok
+test h264::decode::synth_tests::pcm_long_term_mmco_gaps_cabac ... ok
+test h264::decode::intra::tests::nxn_matches_reference ... ok
+test h264::decode::synth_tests::pcm_long_term_mmco_gaps_cavlc ... ok
+test h264::decode::synth_tests::picture_store_is_checked_against_the_memory_budget ... ok
+test h264::decode::synth_tests::slice_qp_addition_does_not_overflow ... ok
+test h264::decode::synth_tests::unsupported_stream_fails_as_unsupported_at_any_slice_qp ... ok
+test h264::decode::tables::tests::blk4_maps_consistent ... ok
+test h264::decode::tables::tests::qpc ... ok
+test h264::decode::tables::tests::zigzag8_known_prefix ... ok
+test h264::decode::transform::tests::chroma_dc ... ok
+test h264::decode::transform::tests::chroma_dc_422_matches_the_matrix_form ... ok
+test h264::decode::transform::tests::chroma_dc_422_single_level ... ok
+test h264::decode::synth_tests::poc_type1_reordering ... ok
+test h264::decode::transform::tests::dequant_matches_spec_formulas ... ok
+test h264::decode::transform::tests::huge_coefficients_are_clamped_to_the_spec_r_range ... ok
+test h264::decode::transform::tests::huge_levels_dequantise_without_overflow_panics ... ok
+test h264::decode::transform::tests::idct4_dc_only_matches_shortcut ... ok
+test h264::decode::transform::tests::dc_shortcut_matches_full_transforms ... ok
+test h264::decode::transform::tests::idct8_dc ... ok
+test h264::decode::transform::tests::idct4_hand_example ... ok
+test h264::decode::transform::tests::luma_dc_flat ... ok
+test h264::decode::transform::tests::scale_functions ... ok
+test h264::encode::cabac::tests::long_bypass_runs_and_carries ... ok
+test h264::encode::cabac::tests::roundtrip_random_bins ... ok
+test h264::encode::cabac::tests::roundtrip_short_streams ... ok
+test h264::encode::cavlc::tests::simple_block_matches_spec_example ... ok
+test h264::encode::dsp::tests::satd_matches_reference ... ok
+test h264::decode::synth_tests::pcm_of_4_2_2_and_high_bit_depths ... ok
+test h264::encode::dsp::tests::satd_matches_reference_at_the_extremes ... ok
+test h264::encode::intra::tests::dc_and_vertical ... ok
+test h264::encode::nal::tests::pick_level_bounds ... ok
+test h264::encode::lookahead::tests::unchanged_rows_cost_the_same ... ok
+test h264::encode::ratecontrol::tests::an_i_frame_is_not_forgiven_more_than_the_frames_after_it_can_pay_back ... ok
+test h264::encode::ratecontrol::tests::a_b_frame_planned_before_the_restart_does_not_teach_the_new_model ... ok
+test h264::encode::ratecontrol::tests::one_pass_abr_plans_for_the_frame_types_the_gop_codes ... ok
+test h264::encode::ratecontrol::tests::pass_stats_from_text_rejects_invalid_values ... ok
+test h264::encode::tables::tests::chroma_qp_prime_matches_table_8_15 ... ok
+test h264::encode::tests::constant_intervals_with_b_frames_keep_dts_valid ... ok
+test h264::encode::ratecontrol::tests::two_pass_plan_caches_total_and_inclusive_suffixes ... ok
+test h264::encode::tests::hdr_metadata_is_emitted_on_every_idr_but_identification_is_once ... ok
+test h264::encode::tests::level_idc_rejects_what_the_encoder_rejects ... ok
+test h264::decode::transform::tests::vectorised_transforms_match_reference ... ok
+test h264::encode::tests::level_idc_is_the_level_the_encoder_signals ... ok
+test h264::encode::tests::overflowing_strides_are_bad_frames_not_panics ... ok
+test h264::decode::deblock::tests::lane_filter_matches_per_line_reference ... ok
+test h264::encode::tests::recycled_mb_buffers_are_cleared ... ok
+test h264::encode::tests::nv12_input_codes_the_same_stream_as_planar_input ... ok
+test h264::encode::tests::variable_intervals_with_b_frames_are_rejected ... ok
+test h264::encode::tests::short_or_overflowing_semi_planar_frames_are_bad_frames ... ok
+test h264::encode::transform::tests::fdct8_matches_matrix ... ok
+test h264::encode::transform::tests::chroma_dc_roundtrip ... ok
+test h264::encode::transform::tests::luma_dc_roundtrip ... ok
+test h264::encode::tests::p010_input_codes_the_same_stream_as_16_bit_input ... ok
+test h264::encode::transform::tests::roundtrip_4x4_low_qp ... ok
+test h264::encode::transform::tests::roundtrip_8x8_low_qp ... ok
+test raw_video::tests::avi_and_mov_layouts_and_bottom_up_rows ... ok
+test raw_video::tests::every_fourcc_and_label_is_mapped ... ok
+test raw_video::tests::odd_planar_and_packed_frames_preserve_chroma ... ok
+test raw_video::tests::rgb_v210_and_planar_layouts_decode ... ok
+test raw_video::tests::truncated_frames_and_hostile_dimensions_are_rejected ... ok
+test track::tests::a_codec_without_a_decoder_is_unsupported ... ok
+test track::tests::decoders_other_than_ffv1_start_without_configuration ... ok
+test track::tests::h264_annex_b_configuration_with_a_slice_is_refused ... ok
+test track::tests::h264_configuration_that_is_not_avcc_is_refused ... ok
+test track::tests::held::a_failed_packet_does_not_drop_kept_frames ... ok
+test track::tests::held::frames_around_a_picture_that_does_not_convert_come_next ... ok
+test track::tests::held::frames_finished_with_an_error_come_next ... ok
+test track::tests::held::reset_drops_kept_frames ... ok
+test h264::encode::transform::tests::quiet_blocks_quantise_to_nothing ... ok
+test track::tests::new_codec_errors_keep_their_category ... ok
+test track::tests::track_decoder_is_send ... ok
+test track::tests::track_decoder_options_and_draft_persist_across_reset ... ok
+test track::tests::hostile_configuration_does_not_panic ... ok
+test h264::encode::transform::tests::quant4_matches_i64 ... ok
+test h264::encode::transform::tests::quant8_matches_i64 ... ok
+
+test result: ok. 141 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.74s
+
+     Running tests/it/main.rs (target/debug/build/craft-video/58b644c5cd4285d6/out/it-58b644c5cd4285d6)
+
+running 107 tests
+test h264_decode::conformance::baseline_cif_noise ... ok
+test h264_decode::conformance::cavlc_b ... ok
+test h264_decode::conformance::bpyramid ... ok
+test h264_decode::conformance::baseline_qcif ... ok
+test h264_decode::conformance::cavlc_b_temporal ... ok
+test h264_decode::conformance::coverage_report ... ignored
+test h264_decode::conformance::constrained_intra ... ok
+test h264_decode::conformance::cavlc_weightp ... ok
+test h264_decode::conformance::crop_1918x1078 ... ok
+test h264_decode::conformance::concurrent_fixture_publication_is_safe ... ok
+test h264_decode::conformance::cqm_jvt ... ok
+test h264_decode::conformance::deblock_m2_2 ... ok
+test h264_decode::conformance::direct_temporal ... ok
+test h264_decode::conformance::decode_pictures_of_8_bit_420_matches_decode ... ok
+test h264_decode::conformance::decode_refuses_what_only_decode_pictures_returns ... ok
+test h264_decode::conformance::direct_spatial ... ok
+test h264_decode::conformance::generate_fixtures ... ignored
+test h264_decode::conformance::draft_mode_changes_only_flagged_non_reference_pictures ... ok
+test h264_decode::conformance::high422_10_cavlc_temporal ... ok
+test h264_decode::conformance::high10_bpyramid ... ok
+test h264_decode::conformance::high422_10_bpyramid ... ok
+test h264_decode::conformance::high422_10_crop_350x285 ... ok
+test h264_decode::conformance::high422_10_qp_high ... ok
+test h264_decode::conformance::high422_10_weightp ... ok
+test h264_decode::conformance::high422_10_qp_low_cavlc ... ok
+test h264_decode::conformance::high422_10_slices_deblock ... ok
+test h264_decode::conformance::high422_bpyramid ... ok
+test h264_decode::conformance::high422_intra_cavlc ... ok
+test h264_decode::conformance::high422_intra_cqm ... ok
+test h264_decode::conformance::intra_cavlc ... ok
+test h264_decode::conformance::high_1080p ... ok
+test h264_decode::conformance::high_720p ... ok
+test h264_decode::conformance::intra_cavlc_noise ... ok
+test h264_decode::conformance::intra_cavlc_8x8 ... ok
+test h264_decode::conformance::intra_cavlc_cqm ... ok
+test h264_decode::conformance::keyint10 ... ok
+test h264_decode::conformance::no_deblock ... ok
+test h264_decode::conformance::main_cabac_b ... ok
+test h264_decode::conformance::open_gop ... ok
+test h264_decode::conformance::no8x8dct ... ok
+test h264_decode::conformance::p_cavlc_nodeblock ... ok
+test h264_decode::conformance::qp1_cavlc ... ok
+test h264_decode::conformance::ref4 ... ok
+test h264_decode::conformance::slices4 ... ok
+test h264_decode::conformance::qp1 ... ok
+test h264_decode::conformance::qp50 ... ok
+test h264_decode::conformance::slices4_cavlc ... ok
+test h264_decode::conformance::vt_baseline ... ok
+test h264_decode::conformance::vt_high ... ok
+test h264_decode::conformance::vt_main ... ok
+test h264_decode::conformance::weightp2 ... ok
+test h264_decode::conformance::vt_high_1080p ... ok
+test h264_decode::conformance::weightb ... ok
+test h264_decode::headers::b_frame_pocs_are_a_permutation ... ok
+test h264_decode::fuzz_hostile::hostile_streams_never_panic ... ok
+test h264_decode::headers::baseline_headers ... ok
+test h264_decode::headers::cropped_high_profile_headers ... ok
+test h264_decode::perf::perf_1080p ... ignored
+test h264_decode::headers::custom_scaling_matrices_parsed ... ok
+test h264_decode::pps_validation::hostile_pic_init_qp_is_rejected ... ok
+test h264_decode::pps_validation::hostile_num_ref_idx_l1_is_rejected ... ok
+test h264_decode::pps_validation::hostile_pps_returns_an_error_instead_of_panicking ... ok
+test h264_decode::pps_validation::minimal_valid_pps_parses ... ok
+test h264_decode::pps_validation::hostile_num_slice_groups_is_rejected ... ok
+test h264_decode::pps_validation::reserved_weighted_bipred_idc_is_concealed ... ok
+test h264_decode::robustness::avcc_input_matches_reference ... ok
+test h264_decode::robustness::corrupted_streams_do_not_panic ... ok
+test h264_decode::robustness::rapid_resets_do_not_hang ... ok
+test h264_decode::robustness::reset_mid_stream_matches_a_new_decoder ... ok
+test h264_encode::crf_level_and_note::crf_level_allows_the_bitrate_of_the_factor ... ok
+test h264_encode::ffmpeg_oracle::abr_hits_target ... ok
+test h264_decode::robustness::garbage_input_is_rejected_gracefully ... ok
+test h264_encode::ffmpeg_oracle::bframes_order_via_ffprobe ... ok
+test h264_encode::crf_level_and_note::the_writer_named_in_the_stream_is_the_configured_one ... ok
+test h264_encode::ffmpeg_oracle::bit_exact_lavfi_sources ... ok
+test h264_encode::ffmpeg_oracle::bit_exact_profiles_presets ... ok
+test h264_encode::ffmpeg_oracle::length_prefixed_with_avcc ... ok
+test h264_encode::ffmpeg_oracle::oracle_reports_damaged_slices ... ok
+test h264_encode::ffmpeg_oracle::two_pass_vbr_hits_target ... ok
+test h264_encode::ffmpeg_oracle::vbr_opening_second_is_not_starved ... ok
+test h264_encode::ffmpeg_oracle::rejects_bad_config ... ok
+test h264_encode::high10_oracle::bit_exact_nine_bits ... ok
+test h264_encode::high10_oracle::bit_exact_presets_bframes_slices ... ok
+test h264_encode::high10_oracle::eight_bit_input_scales_up ... ok
+test h264_encode::high10_oracle::ffprobe_reports_high10 ... ok
+test h264_encode::ffmpeg_oracle::psnr_1080p_crf20 ... ok
+test h264_encode::high10_oracle::high10_at_eight_bits ... ok
+test h264_encode::high10_oracle::intra_only_is_high10_intra ... ok
+test h264_encode::high10_oracle::length_prefixed_with_avcc ... ok
+test h264_encode::high10_oracle::ten_bits_keep_more_than_eight ... ok
+test h264_encode::high10_oracle::negative_qp_reaches_high_fidelity ... ok
+test h264_encode::crf_level_and_note::first_access_unit_carries_the_settings ... ok
+test h264_encode::high10_oracle::rejects_bad_depth_settings_and_input ... ok
+test h264_encode::semi_planar_oracle::ffmpeg_nv12_pictures_code_the_same_stream_as_planar_pictures ... ok
+test h264_encode::semi_planar_oracle::ffmpeg_p010_pictures_code_the_same_stream_as_16_bit_pictures ... ok
+test h264_encode::vbr_overshoot::default_vbr_lands_near_its_target_on_a_short_high_motion_clip ... ok
+test h264_encode::vbr_overshoot::one_fps_vbr_does_not_swing_the_qp_from_frame_to_frame ... ok
+test h264_encode::pinned_decisions::coded_slices_are_pinned ... ok
+test h264_encode::pinned_decisions::filmcraft_writer_keeps_shared_search_decisions_pinned ... ok
+test track::h264::annex_b_configuration_with_a_slice_is_refused ... ok
+test track::h264::avi_annex_b_configuration ... ok
+test track::h264::mp4_avcc ... ok
+test track::h264::mp4_avcc_422_10bit ... ok
+test track::h264::ts_annex_b ... ok
+test h264_encode::thread_count::stream_does_not_depend_on_thread_count ... ok
+test h264_encode::vbr_spread::one_pass_vbr_does_not_starve_the_opening_or_the_pictures_after_an_idr ... ok
+test h264_encode::vbr_spread::one_pass_vbr_does_not_spend_seconds_of_bits_on_the_first_picture_after_black ... ok
+
+test result: ok. 104 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 4.05s
+
+     Running unittests examples/h264_h264enc_bench.rs (target/debug/build/craft-video/c832908eecb6db7e/out/h264_h264enc_bench-c832908eecb6db7e)
+
+running 2 tests
+test tests::bad_dimensions_are_clean_errors ... ok
+test tests::oversized_vbr_target_is_rejected ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests craft_video
+
+running 4 tests
+test crates/video/src/h264/decode/mod.rs - h264::decode (line 11) - compile ... ok
+test crates/video/src/h264/encode/mod.rs - h264::encode (line 10) - compile ... ok
+test crates/video/src/track.rs - track::TrackDecoderOptions (line 83) - compile ... ok
+test crates/video/src/frame/encode.rs - frame::encode (line 12) ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+all doctests ran in 0.37s; merged doctests compilation took 0.30s
