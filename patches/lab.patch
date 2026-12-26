@@ -152,17 +152,17 @@ index 0000000000..8cd103d5a6
 +}
 diff --git a/crates/video/examples/still264_lab.rs b/crates/video/examples/still264_lab.rs
 new file mode 100644
-index 0000000000..5ed31e8fdd
+index 0000000000..bf0164b558
 --- /dev/null
 +++ b/crates/video/examples/still264_lab.rs
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,95 @@
 +//! Lab only: IN.yuv W H FRAMES KBPS|CRF [OUT]: H.264 time by how much of the source changed, and size.
 +//! The pictures of a mini-GOP are coded together: they count as the one of them that changed most.
 +use craft_video::h264::{Encoder, EncoderConfig, RateControl, YuvFrame};
 +use std::io::{Read, Write};
 +use std::time::Instant;
 +
-+fn main() {
++fn main() -> std::io::Result<()> {
 +    let a: Vec<String> = std::env::args().collect();
 +    let num = |i: usize| a[i].parse::<usize>().unwrap();
 +    let (w, h, count, rate) = (num(2), num(3), num(4), num(5));
@@ -176,7 +176,8 @@ index 0000000000..5ed31e8fdd
 +    let (mut out, mut qps) = (Vec::new(), Vec::new());
 +    let (mut most, mut wait, mut held) = (0.0f64, 0.0f64, 0usize);
 +    let mut frames = 0;
-+    while frames < count && file.read_exact(&mut now).is_ok() {
++    while frames < count {
++        file.read_exact(&mut now)?;
 +        // the share of 16-sample squares of luma that changed
 +        let changed =
 +            |x: usize, y: usize| (y..(y + 16).min(h)).any(|r| now[r * w + x..r * w + (x + 16).min(w)] != before[r * w + x..r * w + (x + 16).min(w)]);
@@ -212,6 +213,9 @@ index 0000000000..5ed31e8fdd
 +    wait += t.elapsed().as_secs_f64() * 1e3;
 +    qps.extend(rest.iter().map(|p| p.qp));
 +    out.extend(rest.into_iter().flat_map(|p| p.data));
++    if qps.len() != count {
++        return Err(std::io::Error::other("missing or extra encoded picture"));
++    }
 +    let all = ms.iter().sum::<f64>() + wait;
 +    println!("h264 {rate} [{}] {all:.0} ms, {} bytes, {frames} pictures", std::env::var("LAB").unwrap_or_default(), out.len());
 +    for (k, name) in ["none", "<=5%", "<=20%", "<=50%", "more"].iter().enumerate().filter(|(k, _)| n[*k] > 0) {
@@ -229,7 +233,7 @@ index 0000000000..5ed31e8fdd
 +    let share = |t: &str| {
 +        let of = |k: &str| stats.iter().find(|s| s.0 == format!("#{t} {k}")).map_or((0, 0), |s| (s.1, s.2));
 +        format!(
-+            "{t}: {} pictures, {} whole at rest, {:.1}% of blocks at rest",
++            "{t}: {} pictures, {} whole at rest, {:.1}% of blocks eligible before motion checks",
 +            of("rest").0,
 +            of("whole").1,
 +            100.0 * of("rest").1 as f64 / blocks / of("rest").0.max(1) as f64
@@ -243,8 +247,9 @@ index 0000000000..5ed31e8fdd
 +        println!("    qp {qps:?}");
 +    }
 +    if let Some(p) = a.get(6) {
-+        std::fs::File::create(p).unwrap().write_all(&out).unwrap();
++        std::fs::File::create(p)?.write_all(&out)?;
 +    }
++    Ok(())
 +}
 diff --git a/crates/video/examples/still_lab.rs b/crates/video/examples/still_lab.rs
 new file mode 100644
@@ -2933,7 +2938,7 @@ index 99264d9ef0..66e9979f56 100644
      }
  }
 diff --git a/crates/video/src/h264/encode/mod.rs b/crates/video/src/h264/encode/mod.rs
-index 2ebe89d3e1..9b8012ac88 100644
+index 2ebe89d3e1..c470cb6101 100644
 --- a/crates/video/src/h264/encode/mod.rs
 +++ b/crates/video/src/h264/encode/mod.rs
 @@ -34,23 +34,26 @@ mod nal;
@@ -3332,7 +3337,7 @@ index 2ebe89d3e1..9b8012ac88 100644
          {
              let this = self;
              let fencs: Vec<FrameEnc<P>> = jobs
-@@ -1078,11 +1217,12 @@ impl<P: Pixel> Core<P> {
+@@ -1078,11 +1217,13 @@ impl<P: Pixel> Core<P> {
                      qt: &this.qt,
                      cost_tab: &this.cost_tab,
                      st: j.hdr.slice_type,
@@ -3342,11 +3347,12 @@ index 2ebe89d3e1..9b8012ac88 100644
                      l1: j.l1.map(|i| &this.dpb[i]),
                      qp: j.qp,
                      aq: &j.aq,
++                    use_rest: this.use_rest,
 +                    still: &j.still,
                      hdr: j.hdr.clone(),
                      nal_ref_idc: j.nal_ref_idc,
                      nal_type: if j.idr { NAL_IDR } else { NAL_SLICE },
-@@ -1103,7 +1243,11 @@ impl<P: Pixel> Core<P> {
+@@ -1103,7 +1244,11 @@ impl<P: Pixel> Core<P> {
              let deblock: Vec<bool> = jobs.iter().map(|j| j.hdr.slice_type != SliceType::B || capture).collect();
              type Task<'t, P> = (usize, usize, usize, usize, &'t mut [P], &'t mut [P], &'t mut [P], &'t mut [MbInfo]);
              let mut tasks: Vec<Task<P>> = Vec::new();
@@ -3359,7 +3365,7 @@ index 2ebe89d3e1..9b8012ac88 100644
                  let ys = rec.y.stride;
                  let cs = rec.u.stride;
                  let mut yrest = &mut rec.y.data[LUMA_PAD * ys..];
-@@ -1126,13 +1270,17 @@ impl<P: Pixel> Core<P> {
+@@ -1126,13 +1271,17 @@ impl<P: Pixel> Core<P> {
              let ys = jobs_stride_y(mbw);
              let cs = jobs_stride_c(mbw);
              let run = |(pi, k, r0, r1, y, u, v, m): Task<P>| -> (usize, usize, SliceOut) {
@@ -3377,7 +3383,7 @@ index 2ebe89d3e1..9b8012ac88 100644
                  (pi, k, out)
              };
              #[cfg(feature = "threads")]
-@@ -1148,17 +1296,17 @@ impl<P: Pixel> Core<P> {
+@@ -1148,17 +1297,17 @@ impl<P: Pixel> Core<P> {
                  slice_results[pi].push(r);
              }
          }
@@ -3400,7 +3406,7 @@ index 2ebe89d3e1..9b8012ac88 100644
          let is_ref = st != SliceType::B;
          let annexb = self.cfg.format == PacketFormat::AnnexB;
          let mut nals: Vec<Vec<u8>> = Vec::new();
-@@ -1210,25 +1358,24 @@ impl<P: Pixel> Core<P> {
+@@ -1210,25 +1359,24 @@ impl<P: Pixel> Core<P> {
              rec.v.copy_out(w / 2, h / 2, &mut v);
              rv.push(ReconFrame { pts: input.pts, y, u, v });
          }
@@ -3439,7 +3445,7 @@ index 2ebe89d3e1..9b8012ac88 100644
              self.recycle(rec);
              self.recycle_mbs(mbs);
          }
-@@ -1249,16 +1396,56 @@ impl<P: Pixel> Core<P> {
+@@ -1249,16 +1397,56 @@ impl<P: Pixel> Core<P> {
                  SliceType::B => FrameType::B,
              }
          };
@@ -3501,7 +3507,7 @@ index 2ebe89d3e1..9b8012ac88 100644
      }
  
      fn recycle_mbs(&mut self, m: Vec<MbInfo>) {
-@@ -1277,13 +1464,15 @@ struct Job<P> {
+@@ -1277,13 +1465,15 @@ struct Job<P> {
      qp: u8,
      cplx: f64,
      aq: Vec<i8>,
@@ -3519,7 +3525,7 @@ index 2ebe89d3e1..9b8012ac88 100644
      results: Vec<SliceOut>,
  }
  
-@@ -1626,6 +1815,112 @@ mod tests {
+@@ -1626,6 +1816,113 @@ mod tests {
          assert_eq!(count_sei(&second[0]), 1);
      }
  
@@ -3601,6 +3607,7 @@ index 2ebe89d3e1..9b8012ac88 100644
 +                let (packets, recon, repeated) = coded(&cfg, &pictures, true);
 +                let (all_packets, all_recon, _) = coded(&cfg, &pictures, false);
 +                assert_eq!(packets.len(), pictures.len());
++                assert_eq!(all_packets.len(), pictures.len());
 +                for (i, (a, b)) in packets.iter().zip(&all_packets).enumerate() {
 +                    assert!((a.pts, a.dts, a.qp) == (b.pts, b.dts, b.qp) && a.data == b.data, "{cfg:?}: packet {i}, picture {}, differs", a.pts);
 +                }
@@ -3857,19 +3864,21 @@ index 0000000000..803e7cf88c
 +    }
 +}
 diff --git a/crates/video/src/h264/encode/slice.rs b/crates/video/src/h264/encode/slice.rs
-index ffb46e19c8..3e07224454 100644
+index ffb46e19c8..dc6933f679 100644
 --- a/crates/video/src/h264/encode/slice.rs
 +++ b/crates/video/src/h264/encode/slice.rs
-@@ -64,6 +64,8 @@ pub struct FrameEnc<'a, P> {
+@@ -64,6 +64,10 @@ pub struct FrameEnc<'a, P> {
      /// Slice QP'Y (QPY + QpBdOffsetY); every `qp` in this module is a QP'.
      pub qp: u8,
      pub aq: &'a [i8],
++    /// Record new early skips even when the lookup table is still empty.
++    pub use_rest: bool,
 +    /// The macroblocks that stay as in the references if their vectors are zero; empty for none.
 +    pub still: &'a [bool],
      pub hdr: SliceHeader,
      pub nal_ref_idc: u8,
      pub nal_type: u8,
-@@ -206,6 +208,78 @@ enum Shape {
+@@ -206,6 +210,78 @@ enum Shape {
      Right8x16,
  }
  
@@ -3948,7 +3957,7 @@ index ffb46e19c8..3e07224454 100644
  pub struct SliceEnc<'a, 'b, P> {
      f: &'a FrameEnc<'a, P>,
      band: Band<'b, P>,
-@@ -215,67 +289,26 @@ pub struct SliceEnc<'a, 'b, P> {
+@@ -215,67 +291,26 @@ pub struct SliceEnc<'a, 'b, P> {
      slice_no: u16,
      last_qp: u8,
      prev_dqp_nz: bool,
@@ -4023,7 +4032,7 @@ index ffb46e19c8..3e07224454 100644
          SliceOut { nal: nal(f.nal_ref_idc, f.nal_type, &rbsp), stats: self.stats }
      }
 diff --git a/crates/video/src/h264/encode/slice/b_slices.rs b/crates/video/src/h264/encode/slice/b_slices.rs
-index babfc4c0b8..f183681abc 100644
+index babfc4c0b8..d5548675e5 100644
 --- a/crates/video/src/h264/encode/slice/b_slices.rs
 +++ b/crates/video/src/h264/encode/slice/b_slices.rs
 @@ -2,12 +2,14 @@ use super::{
@@ -4050,7 +4059,7 @@ index babfc4c0b8..f183681abc 100644
 -                if sad16(&src.y, 16, &y, 16, 16) as u64 <= thresh {
 +                let sad = sad16(&src.y, 16, &y, 16, 16);
 +                if skips_early(f.qt, SliceType::B, qp, sad) {
-+                    if dmv == [[Mv::ZERO; 4]; 2] {
++                    if f.use_rest && dmv == [[Mv::ZERO; 4]; 2] {
 +                        c.info.early = Some(self.early_skip(src, (&y, &u, &v), qp, sad));
 +                    }
                      return c;
@@ -4186,7 +4195,7 @@ index a472f81985..343b12aec5 100644
              cavlc::write_mb(&mut w, &nb, &code);
              w.bit_len() as u64 * 256
 diff --git a/crates/video/src/h264/encode/slice/motion.rs b/crates/video/src/h264/encode/slice/motion.rs
-index 5fbe54b294..0b38722999 100644
+index 5fbe54b294..5c0da47ecd 100644
 --- a/crates/video/src/h264/encode/slice/motion.rs
 +++ b/crates/video/src/h264/encode/slice/motion.rs
 @@ -2,7 +2,9 @@ use super::{
@@ -4213,7 +4222,7 @@ index 5fbe54b294..0b38722999 100644
                      c.info.nnz_c = [0; 8];
                      c.info.dc_cbf = 0;
                      c.info.t8x8 = false;
-+                    if skip_mv == Mv::ZERO {
++                    if f.use_rest && skip_mv == Mv::ZERO {
 +                        c.info.early = Some(self.early_skip(src, (&y, &u, &v), qp, s));
 +                    }
                      c.ry = y;
