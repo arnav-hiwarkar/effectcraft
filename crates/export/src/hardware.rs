@@ -101,6 +101,17 @@ impl HardwareRequest {
         Ok(())
     }
 
+    /// Software quality admission requires an actual independent IDR from
+    /// the same recipe. The normal sample checks repeat this on live output.
+    pub fn validate_intra_qp(&self, config: &[u8], idr: &[u8]) -> std::result::Result<(), String> {
+        let qp = self.hevc_cqp().ok_or("expected an HEVC quality request")?;
+        if self.bit_depth != 8 || self.keyint != 1 || !picture(self.codec, idr)? {
+            return Err("expected an 8-bit all-intra HEVC probe".into());
+        }
+        let (_, headers) = self.configuration(config, 0, false)?;
+        headers.validate(idr, &mut Readback::default(), Some(qp))
+    }
+
     /// The `av1C` record of a stream that starts with `key_sample`, checked against this request.
     pub fn av1_configuration(&self, key_sample: &[u8]) -> std::result::Result<Vec<u8>, String> {
         obu::configuration(key_sample, self, false).map(|c| c.to_bytes())
@@ -232,6 +243,11 @@ pub trait HardwareJob: Send {
     /// If present, every HEVC slice must carry this luma QP and the
     /// parameter sets must exclude local QP changes.
     fn fixed_luma_qp(&self) -> Option<u8> {
+        None
+    }
+    /// An independently encoded trial IDR for fixed-QP, all-intra software.
+    /// The default does not authorize any software quality request.
+    fn intra_qp_probe(&self) -> Option<&[u8]> {
         None
     }
     /// Tight NV12 or P010LE at the negotiated depth. A job accepting
@@ -460,7 +476,15 @@ pub(crate) struct Hardware<'a> {
 
 impl<'a> Hardware<'a> {
     fn new(mut job: Box<dyn HardwareJob + 'a>, r: &HardwareRequest, codes: Codes, render: BitDepth) -> std::result::Result<Hardware<'a>, String> {
-        if job.bit_depth() != r.bit_depth || job.quality_intent() != r.quality || (r.quality.is_some() && !job.uses_hardware_api()) {
+        let cqp = job.fixed_luma_qp();
+        if r.quality.is_some() && !job.uses_hardware_api() {
+            let proof = job.intra_qp_probe().filter(|_| cqp.is_some()).ok_or_else(|| "missing fixed-QP software trial".to_string());
+            if let Err(why) = proof.and_then(|idr| r.validate_intra_qp(job.codec_config(), idr)) {
+                job.reject(&why);
+                return Err(why);
+            }
+        }
+        if job.bit_depth() != r.bit_depth || job.quality_intent() != r.quality {
             let why = "hardware did not confirm requested depth and quality intent";
             job.reject(why);
             return Err(why.into());
@@ -472,7 +496,6 @@ impl<'a> Hardware<'a> {
             job.reject(why);
             return Err(why.into());
         }
-        let cqp = job.fixed_luma_qp();
         if cqp.is_some() && (cqp != r.hevc_cqp() || job.reorder() != 0 || job.quality_point().is_some()) {
             let why = "conflicting fixed-QP hardware request";
             job.reject(why);
@@ -932,6 +955,12 @@ mod tests {
             let qp = request.hevc_cqp().unwrap();
             let (config, mut probe) = encode(qp);
             request.validate_cqp_probe(&config, &probe).unwrap();
+            let intra = HardwareRequest { keyint: 1, ..request };
+            assert_eq!(intra.validate_intra_qp(&config, &probe[0]).is_ok(), bit_depth == 8);
+            assert!(intra.validate_intra_qp(&config, &probe[1]).is_err());
+            assert!(request.validate_intra_qp(&config, &probe[0]).is_err());
+            let wrong_quality = HardwareRequest { quality: Some(30), ..intra };
+            assert!(wrong_quality.validate_intra_qp(&config, &probe[0]).is_err());
             let (_, [_, wrong, _]) = encode(qp + 1);
             probe[1] = wrong;
             assert!(request.validate_cqp_probe(&config, &probe).unwrap_err().contains("slice luma QP"));

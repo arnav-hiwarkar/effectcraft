@@ -154,6 +154,8 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            confirm hardware execution. See docs/tessera/hardware.md.
                                            Linux kvazaar-intra@sha256:HEX requires --keyint 1 and requests
                                            experimental ultrafast all-intra HEVC for proxies. Output bytes may change.
+                                           Linux kvazaar-holds@sha256:HEX requires --keyint 1 and HEVC quality mode.
+                                           It reuses independent fixed-QP pictures for identical consecutive inputs.
                                            Linux svt-av1-grain8@sha256:HEX requests experimental denoise and
                                            AV1 film grain for noisy footage. This changes pixels and encoded bytes.
                                            Add -intent to the API name (e.g. vt-intent) to try an uncalibrated
