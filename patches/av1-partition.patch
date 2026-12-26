@@ -1,6 +1,111 @@
 --- a/crates/video/src/av1/encode/decide.rs
 +++ b/crates/video/src/av1/encode/decide.rs
-@@ -399,6 +399,87 @@
+@@ -34,6 +34,24 @@
+     Split(Box<[Node; 4]>),
+ }
+
++/// One owner per distinct decision tree. Slots are in raster order, so the
++/// writer still emits every superblock with its own live entropy contexts.
++#[derive(Default)]
++pub(crate) struct Decisions {
++    roots: Vec<Node>,
++    slots: Vec<usize>,
++}
++
++impl Decisions {
++    pub fn new(cols: usize) -> Self {
++        Self { roots: Vec::with_capacity(cols), slots: Vec::with_capacity(cols) }
++    }
++
++    pub fn iter(&self) -> impl Iterator<Item = &Node> {
++        self.slots.iter().map(|&i| &self.roots[i])
++    }
++}
++
+ /// A reconstructed frame kept as a reference.
+ pub(crate) struct RefFrame {
+     pub planes: [Plane; 3],
+@@ -240,13 +258,17 @@
+     }
+
+     /// Decides the whole picture. `out` gets the superblocks of each row, from the first row on.
+-    pub fn picture(&mut self, mut out: impl FnMut(usize, Vec<Node>) + Send) {
++    pub fn picture(&mut self, mut out: impl FnMut(usize, Decisions) + Send) {
+         #[cfg(feature = "threads")]
+         if self.g.sb_rows > 1 && rayon::current_num_threads() > 1 {
+             return super::wavefront::picture(self, out);
+         }
+         for r in 0..self.g.sb_rows {
+-            out(r, (0..self.g.sb_cols).map(|c| self.superblock(r * 16, c * 16)).collect());
++            let mut decisions = Decisions::new(self.g.sb_cols);
++            for _ in 0..self.g.sb_cols {
++                self.push_superblock(r, &mut decisions);
++            }
++            out(r, decisions);
+         }
+     }
+
+@@ -293,6 +315,59 @@
+         self.mvs[sb_col * 16..][..line.mvs.len()].copy_from_slice(&line.mvs);
+     }
+
++    /// Both roots are full, in the same key-picture row and have a left
++    /// neighbour. All seven intra predictors read at most the adjacent top,
++    /// left and corner. The extra edge extensions are unused by those modes.
++    /// Matching the inputs to the first leaf therefore gives the same
++    /// reconstructed edges to each subsequent leaf, including split trials.
++    fn same_intra_input(&self, row: usize, col: usize, from: usize) -> bool {
++        (0..3).all(|p| {
++            let size = if p == 0 { 64 } else { 32 };
++            let (y, x, old) = (row * size, col * size, from * size);
++            let rec = &self.rec[p];
++            if y > 0 {
++                let above = rec.row(y - 1);
++                if above[old - 1..old + size] != above[x - 1..x + size] {
++                    return false;
++                }
++            }
++            (y..y + size).all(|i| {
++                let src = self.src[p].row(i);
++                rec.at(old - 1, i) == rec.at(x - 1, i) && src[old..old + size] == src[x..x + size]
++            })
++        })
++    }
++
++    fn replay_column(&self, row: usize, col: usize) -> Option<usize> {
++        if !self.intra_only || (row + 1) * 64 > self.g.height || (col + 1) * 64 > self.g.width {
++            return None;
++        }
++        // Column zero has no left edge. Cap failed probes on dense images.
++        (col.saturating_sub(4).max(1)..col).rev().find(|&from| self.same_intra_input(row, col, from))
++    }
++
++    pub fn push_superblock(&mut self, row: usize, decisions: &mut Decisions) {
++        let col = decisions.slots.len();
++        if let Some(from) = self.replay_column(row, col) {
++            for p in 0..3 {
++                let size = if p == 0 { 64 } else { 32 };
++                let rec = &mut self.rec[p];
++                for y in row * size..(row + 1) * size {
++                    let old = rec.index(from * size, y);
++                    let dst = rec.index(col * size, y);
++                    rec.data.copy_within(old..old + size, dst);
++                }
++            }
++            // Key-picture MVs start at zero and stay zero. BlockDecoded is
++            // private to a search and cleared at the next fresh superblock.
++            // The wavefront publishes the copied bottom edge as usual.
++            decisions.slots.push(decisions.slots[from]);
++        } else {
++            decisions.slots.push(decisions.roots.len());
++            decisions.roots.push(self.superblock(row * 16, col * 16));
++        }
++    }
++
+     /// Decides one 64x64 superblock (reconstruction is written to `rec`).
+     pub fn superblock(&mut self, r: usize, c: usize) -> Node {
+         // clear_block_decoded_flags( r, c, sbSize4 )
+@@ -399,6 +474,87 @@
          }
      }
 
@@ -88,7 +193,7 @@
      /// The best coding of the block and its cost. Where that is `limit` or more, it may be another
      /// one that also costs as much: the caller has something better.
      fn partition(&mut self, r: usize, c: usize, bsize: usize, parent_mv: Option<[i32; 2]>, limit: f64) -> (Node, f64) {
-@@ -416,21 +497,29 @@
+@@ -416,21 +572,29 @@
          if !can_none {
              return self.split(r, c, sub, half, parent_mv, limit);
          }
@@ -121,7 +226,7 @@
          let (node, cost_split) = self.split(r, c, sub, half, pm, most - self.lambda * 2.0 + most * 1e-12);
          let cost_split = cost_split + self.lambda * 2.0;
          if cost_split < cost_none {
-@@ -445,12 +534,20 @@
+@@ -445,12 +609,20 @@
      /// The block as four, given up at an infinite cost once those tried cost `limit`.
      fn split(&mut self, r: usize, c: usize, sub: usize, half: usize, pm: Option<[i32; 2]>, limit: f64) -> (Node, f64) {
          let mut cost = 0.0;
@@ -144,7 +249,7 @@
              *node = coded;
              cost += more;
          }
-@@ -473,18 +570,41 @@
+@@ -473,18 +645,41 @@
          }
          let after_inter = self.snapshot(r, c, n4);
          self.restore_flags(&before, r, c, n4);
@@ -193,7 +298,7 @@
          let n4 = NUM_4X4_BLOCKS_WIDE[bsize] as usize;
          let log2 = (n4 * 4).trailing_zeros();
          let (sbr, sbc) = ((r & 15) as isize, (c & 15) as isize);
-@@ -524,6 +644,11 @@
+@@ -524,6 +719,11 @@
          let mut best: Option<(f64, usize, usize, TxEval, bool)> = None;
          let mut sc = self.scratch.take().unwrap_or_default();
          for &(_, mode) in &ranked {
@@ -205,7 +310,7 @@
              predict_intra(&ed, &e, mode, &mut pred);
              let mut types = [DCT_DCT; 2];
              let mut n_types = 1;
-@@ -542,7 +667,6 @@
+@@ -542,7 +742,6 @@
                  } else {
                      2.0
                  };
@@ -213,7 +318,7 @@
                  let cost = res.dist + self.lambda * (res.bits + type_bits + mode_bits);
                  if best.as_ref().is_none_or(|b| cost < b.0) {
                      best_pred[..n * n].copy_from_slice(&pred[..n * n]);
-@@ -555,21 +679,14 @@
+@@ -555,21 +754,14 @@
              }
          }
          self.scratch = Some(sc);
@@ -243,7 +348,7 @@
          self.put(0, c * 4, r * 4, n, if has_recon { &best_recon[..n * n] } else { &best_pred[..n * n] });
          let ty = TxResult { levels: best_levels[..n * n].to_vec(), nonzero: ty.nonzero, dist: ty.dist, bits: ty.bits };
          let tx_type_y = if ty.nonzero { tx_type_y } else { DCT_DCT };
-@@ -601,6 +718,9 @@
+@@ -601,6 +793,9 @@
              });
              if let Some(sad) = sad {
                  best_uv = (sad as f64 + bits, mode);
@@ -253,7 +358,7 @@
              }
          }
          let uv_mode = best_uv.1;
-@@ -616,9 +736,10 @@
+@@ -616,9 +811,10 @@
          let v = code_uv(1);
          let skip = !ty.nonzero && !u.nonzero && !v.nonzero;
          let dist = ty.dist + u.dist + v.dist;
@@ -266,7 +371,7 @@
      }
 
      fn inter_leaf(&mut self, r: usize, c: usize, bsize: usize, parent_mv: Option<[i32; 2]>) -> (Leaf, f64) {
-@@ -680,10 +801,9 @@
+@@ -680,10 +876,9 @@
          let g = self.g;
          let Some(refr) = self.refr else { return ([0, 0], 0.0) };
          let mi = |rr: usize, cc: usize| self.mvs[(rr - self.mv_top) * g.mi_cols + cc];
@@ -278,7 +383,7 @@
              cands.push(pred_mv);
          }
          if r > 0 {
-@@ -1178,6 +1298,109 @@
+@@ -1178,6 +1373,180 @@
      use super::*;
      use crate::av1::encode::tables::{AC_QLOOKUP, DC_QLOOKUP};
 
@@ -304,6 +409,77 @@
 +            assert_eq!(price, cost);
 +            assert_eq!(winner.coefs, expected.coefs);
 +        }
++    }
++
++    #[test]
++    fn replay_uses_live_syntax_and_publishes_the_same_reconstruction() {
++        use crate::av1::encode::writer::TileWriter;
++
++        let g = FrameGeom::new(321, 129);
++        let src = std::array::from_fn(|p| {
++            let (w, h) = g.padded(p);
++            let mut pl = Plane::new(w, h);
++            pl.data.fill(512);
++            // Exact flat prefix, then textured roots and a clipped tail.
++            // The next row consumes reconstructed edges from both paths.
++            for y in 0..h {
++                for x in 0..w {
++                    let size = if p == 0 { 64 } else { 32 };
++                    if x >= 4 * size || y >= size {
++                        pl.data[y * w + x] = ((x % size * 13 + y * 7 + p) % 971) as u16;
++                    }
++                }
++            }
++            pl
++        });
++        let mut full = Decider::new(&g, 10, 90, true, &src, None);
++        let mut normal = TileWriter::new(&g, true, 90, None);
++        for r in 0..g.sb_rows {
++            normal.start_sb_row();
++            for c in 0..g.sb_cols {
++                normal.superblock(r * 16, c * 16, &full.superblock(r * 16, c * 16));
++            }
++        }
++        let mut quick = Decider::new(&g, 10, 90, true, &src, None);
++        let mut replay = TileWriter::new(&g, true, 90, None);
++        quick.picture(|r, row| {
++            if r == 0 {
++                assert!(row.roots.len() < row.slots.len());
++            }
++            replay.start_sb_row();
++            for (c, node) in row.iter().enumerate() {
++                replay.superblock(r * 16, c * 16, node);
++            }
++        });
++        assert_eq!(normal.finish().0, replay.finish().0);
++        for (a, b) in full.rec.iter().zip(&quick.rec) {
++            assert_eq!(a.data, b.data);
++        }
++    }
++
++    #[test]
++    fn replay_needs_the_entire_prediction_boundary_and_all_three_planes() {
++        let g = FrameGeom::new(255, 129);
++        let mut src = [Plane::new(256, 192), Plane::new(128, 96), Plane::new(128, 96)];
++        for (p, plane) in src.iter_mut().enumerate() {
++            let size = if p == 0 { 64 } else { 32 };
++            for (i, sample) in plane.data.iter_mut().enumerate() {
++                *sample = (i % size) as u16;
++            }
++        }
++        let mut key = Decider::new(&g, 8, 90, true, &src, None);
++        assert!(key.replay_column(1, 2).is_some());
++        assert!(key.replay_column(1, 1).is_none()); // left edge unavailable on column zero
++        assert!(key.replay_column(1, 3).is_none()); // clipped on right
++        assert!(key.replay_column(2, 2).is_none()); // clipped below
++        for (p, x, y) in [(0, 127, 63), (1, 95, 31), (2, 63, 63)] {
++            let i = key.rec[p].index(x, y);
++            key.rec[p].data[i] ^= 1;
++            assert!(key.replay_column(1, 2).is_none());
++            key.rec[p].data[i] ^= 1;
++        }
++        src[2].data[63 * 128 + 95] ^= 1;
++        assert!(Decider::new(&g, 8, 90, true, &src, None).replay_column(1, 2).is_none());
 +    }
 +
 +    fn reference(g: &FrameGeom, planes: [Plane; 3]) -> RefFrame {
@@ -388,3 +564,58 @@
      /// The quantiser as it was before the dead-zone threshold and the truncation.
      fn quant_ref(cf: f32, q: f32, rnd: f32) -> i32 {
          (cf.abs() / q + rnd).floor() as i32
+--- a/crates/video/src/av1/encode/wavefront.rs
++++ b/crates/video/src/av1/encode/wavefront.rs
+@@ -4,17 +4,17 @@
+
+ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+
+-use crate::av1::encode::decide::{Decider, LastLine, Node};
++use crate::av1::encode::decide::{Decider, Decisions, LastLine};
+ use crate::par;
+
+ struct Row<'a> {
+     decider: Decider<'a>,
+-    nodes: Vec<Node>,
++    nodes: Decisions,
+ }
+
+ /// Hands rows of superblocks on in order, on whichever thread finishes one, while others decide.
+ struct InOrder<F> {
+-    decided: Vec<Mutex<Option<Vec<Node>>>>,
++    decided: Vec<Mutex<Option<Decisions>>>,
+     /// The next row to hand on, and to what.
+     next: Mutex<(usize, F)>,
+ }
+@@ -23,8 +23,8 @@
+     m.lock().unwrap_or_else(PoisonError::into_inner)
+ }
+
+-impl<F: FnMut(usize, Vec<Node>)> InOrder<F> {
+-    fn decided(&self, r: usize, nodes: Vec<Node>) {
++impl<F: FnMut(usize, Decisions)> InOrder<F> {
++    fn decided(&self, r: usize, nodes: Decisions) {
+         *lock(&self.decided[r]) = Some(nodes);
+         // Whoever holds `next` looks for more rows once it has let go of it.
+         while let Ok(mut next) = self.next.try_lock() {
+@@ -44,9 +44,9 @@
+
+ /// Decides all of `whole`'s picture, and leaves it as deciding in raster order does: see
+ /// [`Decider::picture`].
+-pub(crate) fn picture(whole: &mut Decider, out: impl FnMut(usize, Vec<Node>) + Send) {
++pub(crate) fn picture(whole: &mut Decider, out: impl FnMut(usize, Decisions) + Send) {
+     let (rows, cols) = (whole.g.sb_rows, whole.g.sb_cols);
+-    let sb_rows: Vec<_> = (0..rows).map(|r| Mutex::new(Row { decider: whole.row(r), nodes: Vec::with_capacity(cols) })).collect();
++    let sb_rows: Vec<_> = (0..rows).map(|r| Mutex::new(Row { decider: whole.row(r), nodes: Decisions::new(cols) })).collect();
+     let last_lines: Vec<OnceLock<LastLine>> = (0..rows * cols).map(|_| OnceLock::new()).collect();
+     let in_order = InOrder { decided: (0..rows).map(|_| Mutex::new(None)).collect(), next: Mutex::new((0, out)) };
+     let superblock = |r: usize, c: usize| {
+@@ -60,7 +60,7 @@
+                 }
+             }
+         }
+-        nodes.push(decider.superblock(r * 16, c * 16));
++        decider.push_superblock(r, nodes);
+         if r + 1 < rows {
+             last_lines[r * cols + c].get_or_init(|| decider.last_line(r, c));
+         }
