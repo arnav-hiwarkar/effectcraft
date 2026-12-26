@@ -389,13 +389,7 @@ fn uniform_stack(layer: &Layer) -> bool {
 pub(crate) fn cards(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64]) -> Option<Vec<Vec<Card>>> {
     let job = cx.job;
     let comp = cx.comp()?;
-    if job.expr.is_some()
-        || job.options.caches.is_some()
-        || !eligible(job, comp)
-        || frames.is_empty()
-        || frames.len() > MAX_FRAMES as usize
-        || !job.output.format.is_movie()
-    {
+    if job.options.staged_timeline || !eligible(job, comp) || frames.is_empty() || frames.len() > MAX_FRAMES as usize || !job.output.format.is_movie() {
         return None;
     }
     let plan = ExportPlan::compile(job).ok()?;
@@ -404,7 +398,11 @@ pub(crate) fn cards(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64]) -
         return None;
     }
     let canvas = PxRect { x0: 0, y0: 0, x1: comp.width, y1: comp.height };
-    let renderer = cx.renderer_on(crate::JobRenderer::Cpu);
+    // Queue jobs attach these services even to generated art. Every property
+    // is checked below. Keep the proof independent of both services.
+    let mut renderer = cx.renderer_on(crate::JobRenderer::Cpu);
+    renderer.expr = None;
+    renderer.cache = None;
     let pipe = Pipe::of(&cx.project.settings);
     let mut sources = Vec::with_capacity(comp.layers.len());
     for (i, layer) in comp.layers.iter().enumerate() {
@@ -423,7 +421,7 @@ pub(crate) fn cards(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64]) -
         }
         let ctx = renderer.eval_ctx(job.comp, t)?;
         let mut pose = Vec::with_capacity(sources.len());
-        for &(ref source, mut pixel) in &sources {
+        for (source, color) in &sources {
             if source.layer.is_active_at(t) {
                 let (rect, opacity) = source.placement(&ctx, canvas)?;
                 if !(0.0..=1.0).contains(&opacity) {
@@ -431,6 +429,7 @@ pub(crate) fn cards(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64]) -
                 }
                 let opacity = opacity as f32;
                 if opacity > 0.0 && inside(rect, canvas) {
+                    let mut pixel = *color;
                     if !source.layer.effects()?.children.is_empty() {
                         pixel = renderer.uniform_effect_pixel(&ctx, source.layer, pixel)?;
                         // Keep the same finite, opaque input contract as a plain solid.
