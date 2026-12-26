@@ -1,0 +1,20 @@
+    23.55%  lab      lab                [.] craft_video::hevc::encode::frame::satd_strip
+    12.39%  lab      lab                [.] <craft_video::hevc::encode::me::MeRef>::sad::<<craft_video::hevc::encode::frame::FrameCoder>::motion_search::{closure#2}::{closure#1}>
+    10.35%  lab      lab                [.] craft_video::hevc::encode::transform::forward
+     6.00%  lab      lab                [.] craft_video::hevc::encode::transform::inverse
+     3.99%  lab      lab                [.] craft_video::hevc::encode::me::half_samples
+     3.87%  lab      lab                [.] <craft_video::hevc::encode::me::MeRef>::approx_pred
+     3.46%  lab      lab                [.] craft_video::hevc::encode::inter::mc_luma
+     2.84%  lab      lab                [.] craft_video::hevc::encode::transform::quantize
+     2.74%  lab      lab                [.] <craft_video::hevc::encode::frame::FrameCoder>::code_tb
+     2.46%  lab      lab                [.] craft_video::hevc::encode::intra::predict
+     1.91%  lab      lab                [.] <craft_video::hevc::encode::frame::FrameCoder>::try_mode
+     1.71%  lab      libc.so.6          [.] 0x00000000001a1653
+     1.65%  lab      lab                [.] <craft_video::hevc::encode::frame::FrameCoder>::decide
+     1.53%  lab      lab                [.] craft_video::hevc::encode::frame::residual_coding::<craft_video::hevc::encode::cabac::Estimator>
+     1.43%  lab      lab                [.] hevc_lab::main
+     1.05%  lab      lab                [.] craft_video::hevc::encode::transform::sign_hiding
+     0.91%  lab      lab                [.] craft_video::hevc::encode::inter::mc_chroma
+     0.87%  lab      lab                [.] <alloc::vec::Vec<u16> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<u16, core::iter::adapters::copied::Copied<core::iter::adapters::flatten::FlatMap<core::iter::adapters::take::Take<core::slice::iter::Chunks<u16>>, &[u16], <craft_video::hevc::encode::Encoder>::last_reconstruction::{closure#0}::{closure#0}>>>>::from_iter
+
+
