@@ -1385,7 +1385,6 @@ fn prepare_movie<'a>(job: &Cx<'a>, comp: &Comp, w: u32, h: u32, total: u64, try_
 
     let window = crate::admission::admit(job, comp, total);
     static SERIAL: Beside = Beside::SERIAL;
-    let beside = if total > window.frames && !job.deferred() { Beside::shared() } else { &SERIAL };
     let brand = if matches!(fmt, OutputFormat::ProRes | OutputFormat::Uncompressed) { Brand::Mov } else { Brand::Mp4 };
     let (span_start, span_end) = job.settings.span(comp);
     let sr = job.output.audio_sample_rate;
@@ -1411,6 +1410,8 @@ fn prepare_movie<'a>(job: &Cx<'a>, comp: &Comp, w: u32, h: u32, total: u64, try_
     let prores = (fmt == OutputFormat::ProRes).then_some(job.output.effective_prores_profile());
     let keyint = job.output.keyint(rate.as_f64());
     let external = if try_external { crate::hardware::open(job, w, h, rate, codes)? } else { None };
+    let prime = total > 1 && external.as_ref().is_some_and(crate::hardware::Hardware::prefers_early_submit);
+    let beside = if (prime || total > window.frames) && !job.deferred() { Beside::shared() } else { &SERIAL };
     // Frame reuse compares each frame with the previous one, so its frames encode one at a time.
     let reuse = if external.is_none() { Reuse::<Packet>::new(job, w, h, total, window.frames) } else { None };
     let mov = if brand == Brand::Mov && reuse.is_none() {
@@ -1713,6 +1714,7 @@ async fn movie_attempt<'a>(
     let MovieTracks { rate, brand, movie_ts, total, w, h, .. } = tracks;
     let using_external = external.is_some();
     crate::preset::admit(job, comp, (w, h), rate, total, limits.h264, using_external);
+    let prime = beside.render_pool().is_some() && external.as_ref().is_some_and(crate::hardware::Hardware::prefers_early_submit);
     let with_audio = tracks.audio.is_some();
     let workers = limits.mov;
     let encoders = MovieEncoders { w, h, rate, codes, channels, keyint, even, threads: limits.h264, gop_pool: limits.gop_pool };
@@ -1767,7 +1769,10 @@ async fn movie_attempt<'a>(
     repeats.producer = producer.as_ref();
     let streaming = || encoders.streaming(job, comp, beside, input, brand, window.frames);
     // Single-stream encoders overlap each batch with the next render.
-    let first_end = window.movie_end(0, run_end);
+    // VT must establish its parameter sets on frame zero. Let the existing
+    // one-batch queue render ahead during that round trip. The next batch
+    // still ends at the original mux boundary, even on a short movie.
+    let first_end = if prime { run_end.min(1) } else { window.movie_end(0, run_end) };
     let cq = |enc: &mut Box<dyn VideoEncoder + '_>, px: &Pixels, k| priors::submit(producer.as_ref(), enc.as_mut(), px, k).map(gop_packets);
     let (mut pending, mut ready, seed) = if first_run.is_none() {
         (Vec::new(), Vec::new(), None)

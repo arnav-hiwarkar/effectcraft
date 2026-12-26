@@ -1,0 +1,89 @@
+use std::sync::Arc;
+
+use effectcraft_render::ExprHost;
+
+use super::{EvalCtx, Expressions, ItemId, LayerId, OPA, Project, ROT, Value, build, fx, secs};
+use crate::runtime::{RUNS, SCRIPT_RUNS};
+
+/// The VM entries and the charged runs are different quantities. The latter
+/// must include every restart avoided by a direct host read.
+fn run(host: &dyn ExprHost, p: &Project, id: ItemId, owner: LayerId, path: &str, time: f64) -> (Value, usize, usize) {
+    let comp = p.comp(id).unwrap();
+    let layer = comp.layer(owner).unwrap();
+    let prop = layer.props.prop(path).unwrap();
+    let ctx = EvalCtx::new(p, id, comp, secs(time));
+    let value = prop.value_at(layer.layer_time(ctx.time));
+    let before = SCRIPT_RUNS.with(|n| n.get());
+    let result = host.eval(&ctx, layer, prop, &value).unwrap();
+    (result, SCRIPT_RUNS.with(|n| n.get()) - before, RUNS.with(|n| n.get()))
+}
+
+#[test]
+fn dynamic_time_and_parented_transform_reads_run_once_after_metadata_warms() {
+    let mut f = fx();
+    f.layer_mut(f.a).parent = Some(f.title);
+    f.layer_mut(f.a).start_time = secs(1.0);
+    f.layer_mut(f.a).stretch = -100.0;
+    f.set_expr(
+        f.b,
+        ROT,
+        "var a = thisComp.layer('A'), sum = 0;
+         for (var i = 1; i <= 32; i++) {
+             var t = time - i * (time < 0.5 ? 0.001 : 0.003);
+             sum += a.transform.rotation.valueAtTime(t) + a.toComp([4, 3], t)[0];
+         }
+         sum",
+    );
+    let p = Arc::new(f.p);
+    let planned = Expressions.for_export(&p, f.cid).unwrap();
+    let read = |host: &dyn ExprHost, time| run(host, &p, f.cid, f.b, ROT, time);
+    let (first, _, _) = read(planned.as_ref(), 0.25);
+    let (expected, restarts, budget) = read(&Expressions, 0.75);
+    let (actual, entries, charged) = read(planned.as_ref(), 0.75);
+    assert_ne!(first, expected, "the second evaluation must sample new times");
+    assert_eq!(actual, expected);
+    assert_eq!(entries, 1);
+    assert!(entries < restarts);
+    assert_eq!(charged, budget);
+}
+
+#[test]
+fn pre_expression_self_reads_use_the_current_snapshot_only() {
+    let mut f = fx();
+    f.set_expr(f.a, ROT, "valueAtTime(time - 0.125) + valueAtTime(time + 0.25)");
+    let p = Arc::new(f.p);
+    let planned = Expressions.for_export(&p, f.cid).unwrap();
+    let read = |host: &dyn ExprHost, p: &Project| run(host, p, f.cid, f.a, ROT, 0.5);
+    let (expected, _, budget) = read(&Expressions, &p);
+    let (actual, entries, charged) = read(planned.as_ref(), &p);
+    assert_eq!(actual, expected);
+    assert_eq!(entries, 1);
+    assert_eq!(charged, budget);
+
+    let mut edited = p.as_ref().clone();
+    let rotation = edited.comp_mut(f.cid).unwrap().layer_mut(f.a).unwrap().props.prop_mut(ROT).unwrap();
+    rotation.keys.clear();
+    rotation.value = Value::Scalar(7.0);
+    let (changed, runs, _) = read(planned.as_ref(), &edited);
+    assert_ne!(changed, actual);
+    assert_eq!(changed, read(&Expressions, &edited).0);
+    assert!(runs > entries);
+}
+
+#[test]
+fn a_parent_with_expression_driven_separated_position_stays_on_the_resolver() {
+    let mut f = fx();
+    let axis = build::Ids(&mut f.p.next_id).prop("positionX", "X Position", Value::Scalar(0.0));
+    f.layer_mut(f.a).transform_mut().unwrap().children.push(axis.into());
+    f.set_expr(f.a, "transform/positionX", "time * 100");
+    f.layer_mut(f.title).parent = Some(f.a);
+    f.set_expr(f.title, OPA, "toComp([0, 0], time - 0.1)[0] + thisComp.layer('A').transform.position.valueAtTime(time - 0.2)[0]");
+    let p = Arc::new(f.p);
+    let planned = Expressions.for_export(&p, f.cid).unwrap();
+    let read = |host: &dyn ExprHost| run(host, &p, f.cid, f.title, OPA, 0.6);
+    let expected = read(&Expressions);
+    let actual = read(planned.as_ref());
+    assert_eq!(actual.0, expected.0);
+    assert_eq!(actual.2, expected.2);
+    assert!(actual.1 > 1, "the nested scripts must still run");
+}
