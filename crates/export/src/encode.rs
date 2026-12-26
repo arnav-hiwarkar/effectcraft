@@ -1222,24 +1222,96 @@ fn encode_reusing(
     Ok(())
 }
 
-pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>, mut companions: Option<&mut dyn Av1Muxes>) -> Result<Report> {
-    let rate = job.settings.rate(comp);
-    let fmt = job.output.format;
-    let channels = match job.output.channels {
-        Channels::Rgba if !matches!(fmt, OutputFormat::ProRes | OutputFormat::Uncompressed) => Channels::Rgb,
+/// Alpha reaches a movie only through ProRes and uncompressed.
+fn movie_channels(output: &OutputModule) -> Channels {
+    match output.channels {
+        Channels::Rgba if !matches!(output.format, OutputFormat::ProRes | OutputFormat::Uncompressed) => Channels::Rgb,
         c => c,
-    };
-    let codes = output_codes(&job.project.settings, channels);
-    let total = st.total;
-    let window = crate::admission::admit(job, comp, st.total);
-    let beside = if total > window.frames && !job.deferred() { Beside::shared() } else { &Beside::SERIAL };
-    let brand = if matches!(fmt, OutputFormat::ProRes | OutputFormat::Uncompressed) { Brand::Mov } else { Brand::Mp4 };
-    let (span_start, span_end) = job.settings.span(comp);
+    }
+}
+
+fn movie_brand(format: OutputFormat) -> Brand {
+    if matches!(format, OutputFormat::ProRes | OutputFormat::Uncompressed) { Brand::Mov } else { Brand::Mp4 }
+}
+
+/// Whether the movie has sound to write, at a rate it can carry.
+fn movie_sound(job: &Cx) -> Result<bool> {
     let sr = job.output.audio_sample_rate;
     let requested = wants_audio(job);
     if requested && !(8_000..=192_000).contains(&sr) {
         return Err(ExportError::Unsupported(format!("Movie audio sample rate {sr} Hz is outside 8000–192000 Hz")));
     }
+    Ok(requested)
+}
+
+fn even_groups(job: &Cx, external: bool, keyint: u32) -> bool {
+    let even = job.even_groups && !external && even::takes(job.output, keyint);
+    if job.even_groups && !even {
+        log::info!(target: "effectcraft_export", "Even groups do not apply to this output: its usual rate control is used");
+    }
+    even
+}
+
+fn check_stop(job: &Cx) -> Result<()> {
+    if job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) { Err(ExportError::Cancelled) } else { Ok(()) }
+}
+
+/// Writes the groups this export already encoded, from picture `i` on. Returns the next picture
+/// to encode, where that run must stop, and the store when it still has a later group.
+fn replay_groups(
+    job: &Cx,
+    mut store: period_packets::PeriodPackets,
+    mut i: u64,
+    total: u64,
+    mut write: impl FnMut(&Packet, u64) -> Result<()>,
+) -> Result<(u64, u64, Option<period_packets::PeriodPackets>)> {
+    while job.sound()
+        && job.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu)
+        && let Some(at) = store.next_hit()
+    {
+        if at > i {
+            // Keep the dictionary across fresh groups, e.g. C in A B A C A.
+            return Ok((i, at, Some(store)));
+        }
+        let Some(packets) = store.take_group(i) else { break };
+        // The plan includes only full groups inside the output span. Never
+        // re-capture a hit or credit a prefetched picture a second time.
+        let start = i;
+        for packet in packets {
+            check_stop(job)?;
+            i += 1;
+            write(packet, i)?;
+        }
+        log::debug!(target: "effectcraft_export", "Replayed closed HEVC group {start}..{i} from this export");
+    }
+    Ok((i, total, None))
+}
+
+/// The last AAC packets, which must cover the selected edit exactly.
+fn finish_aac(job: &Cx, mux: &mut Writer, audio: &mut MovieAudio, samples: u64) -> Result<()> {
+    let Some((Audio::Aac(e), at)) = audio.track.as_mut() else { return Ok(()) };
+    audio_step(job, mux, *at, || {
+        let tail = e.flush();
+        let expected = (samples + u64::from(e.priming_samples())).div_ceil(u64::from(AAC_FRAME));
+        if e.stats().frames != expected {
+            return Err(enc("AAC drain does not cover the selected edit and priming exactly"));
+        }
+        Ok(tail.into_iter().map(|au| (au, AAC_FRAME)).collect())
+    })
+}
+
+pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>, mut companions: Option<&mut dyn Av1Muxes>) -> Result<Report> {
+    let rate = job.settings.rate(comp);
+    let fmt = job.output.format;
+    let channels = movie_channels(job.output);
+    let codes = output_codes(&job.project.settings, channels);
+    let total = st.total;
+    let window = crate::admission::admit(job, comp, st.total);
+    let beside = if total > window.frames && !job.deferred() { Beside::shared() } else { &Beside::SERIAL };
+    let brand = movie_brand(fmt);
+    let (span_start, span_end) = job.settings.span(comp);
+    let sr = job.output.audio_sample_rate;
+    let requested = movie_sound(job)?;
     let mut cursor = span_start.to_units_floor(i64::from(sr));
     let samples = (span_end.to_units_floor(i64::from(sr)) - cursor).max(0) as u64;
     let with_audio = requested && samples > 0;
@@ -1275,10 +1347,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     };
     let beside = if limits.overlap { beside } else { &Beside::SERIAL };
     let workers = limits.mov;
-    let even = job.even_groups && external.is_none() && even::takes(job.output, keyint);
-    if job.even_groups && !even {
-        log::info!(target: "effectcraft_export", "Even groups do not apply to this output: its usual rate control is used");
-    }
+    let even = even_groups(job, external.is_some(), keyint);
     let make_encoder = |end: u64| -> Result<Box<dyn VideoEncoder + '_>> {
         if even {
             let (om, threads) = (job.output, limits.h264);
@@ -1329,9 +1398,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     };
     let stream = Stream::new(job, comp, plan, || format!("{:?}", gops.first().sample_entry()));
     let mut runs = Runs::new(stream.as_ref(), total, plan.ahead(window.frames));
-    if job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
-        return Err(ExportError::Cancelled);
-    }
+    check_stop(job)?;
     // Plan before either the parallel scheduler or serial render window can cross a hit.
     // Keep the boundary even if storage is abandoned before reaching it.
     let mut fresh_end = total;
@@ -1356,9 +1423,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         fresh_end = end;
         capture = Some(store);
     }
-    if job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
-        return Err(ExportError::Cancelled);
-    }
+    check_stop(job)?;
     let first_run = Some(runs.next(0)).filter(|part| !part.replay()).map(|part| part.end.min(fresh_end));
     match first_run {
         Some(end) if end < total && brand == Brand::Mp4 => {
@@ -1506,13 +1571,10 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         Ok(())
     };
     write_video(&mut audio, &mut mux, &pending, first_end, &mut capture)?;
-    reuse = match (reuse, seed) {
-        (Some(slot), Some(rgba)) => pending.pop().and_then(|packet| {
-            let capacity = packet.data.capacity();
-            slot.replacement(rgba, packet, capacity)
-        }),
-        _ => None,
-    };
+    reuse = reuse.zip(seed).zip(pending.pop()).and_then(|((slot, rgba), packet)| {
+        let capacity = packet.data.capacity();
+        slot.replacement(rgba, packet, capacity)
+    });
     drop(pending);
     audio_after(&mut audio, &mut mux, first_end, &mut cursor)?;
     let mut i = first_end;
@@ -1531,39 +1593,17 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
             // No queued pictures straddle this IDR. The software HEVC encoder emits
             // immediately and has no delayed samples to drain at an intermediate seam.
             fresh_end = total;
-            if let Some(mut store) = capture.take() {
-                while job.sound()
-                    && job.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu)
-                    && let Some(at) = store.next_hit()
-                {
-                    if at > i {
-                        // Keep the dictionary across fresh groups, e.g. C in A B A C A.
-                        fresh_end = at;
-                        capture = Some(store);
-                        break;
-                    }
-                    let Some(packets) = store.take_group(i) else { break };
-                    // The plan includes only full groups inside the output span. Never
-                    // re-capture a hit or credit a prefetched picture a second time.
-                    let start = i;
-                    for packet in packets {
-                        if job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
-                            return Err(ExportError::Cancelled);
-                        }
-                        write_video(&mut audio, &mut mux, std::slice::from_ref(packet), i + 1, &mut capture)?;
-                        job.wrote_replay();
-                        i += 1;
-                        // Sound is never replayed. Use the same destination
-                        // boundaries as fresh pictures, including the final tail.
-                        audio_after(&mut audio, &mut mux, i, &mut cursor)?;
-                        st.advance(1)?;
-                    }
-                    log::debug!(target: "effectcraft_export", "Replayed closed HEVC group {start}..{i} from this export");
-                }
+            if let Some(store) = capture.take() {
+                (i, fresh_end, capture) = replay_groups(job, store, i, total, |packet, taken| {
+                    write_video(&mut audio, &mut mux, std::slice::from_ref(packet), taken, &mut None)?;
+                    job.wrote_replay();
+                    // Sound is never replayed. Use the same destination
+                    // boundaries as fresh pictures, including the final tail.
+                    audio_after(&mut audio, &mut mux, taken, &mut cursor)?;
+                    st.advance(1)
+                })?;
             }
-            if job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
-                return Err(ExportError::Cancelled);
-            }
+            check_stop(job)?;
             if i == total {
                 // Run the ordinary final flush through runs.ended(total).
                 continue;
@@ -1579,9 +1619,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
             let (start, end) = (part.start, part.end);
             let mut advanced = 0;
             part.write_packets(|index, p| {
-                if job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
-                    return Err(ExportError::Cancelled);
-                }
+                check_stop(job)?;
                 // The sound that came before it when it was made comes before it now. (What was
                 // last in a shorter output need not be last in this one.)
                 let taken = if p.after == u32::MAX { end } else { (start + u64::from(p.after)).saturating_sub(1) };
@@ -1677,16 +1715,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     audio.until(job, &mut mux, span_end, &mut cursor)?;
     audio.drain(job, &mut mux)?;
     // Each write is timed before its error is passed on: a failed export's line keeps the time.
-    if let Some((Audio::Aac(e), at)) = audio.track.as_mut() {
-        audio_step(job, &mut mux, *at, || {
-            let tail = e.flush();
-            let expected = (samples + u64::from(e.priming_samples())).div_ceil(u64::from(AAC_FRAME));
-            if e.stats().frames != expected {
-                return Err(enc("AAC drain does not cover the selected edit and priming exactly"));
-            }
-            Ok(tail.into_iter().map(|au| (au, AAC_FRAME)).collect())
-        })?;
-    }
+    finish_aac(job, &mut mux, &mut audio, samples)?;
     let t = Instant::now();
     let finished = mux.finish().map_err(mux_err).and_then(|out| out.flush().map_err(mux_err));
     job.add_time(Stage::Write, t);
