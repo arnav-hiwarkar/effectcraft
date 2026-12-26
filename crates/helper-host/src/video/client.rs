@@ -664,7 +664,13 @@ impl<'a> VideoHelper<'a> {
         let (frame, slot) = loop {
             match self.jobs.start_frame(job) {
                 Ok(x) => break x,
-                Err(SendError::Full) => self.wait_for_reply(job)?,
+                Err(SendError::Full) => {
+                    let start = Instant::now();
+                    self.wait_for_reply(job)?;
+                    if let Some(observed) = self.state.get_mut(&job).and_then(|st| st.pressure.as_mut()) {
+                        observed.slot_wait(start.elapsed());
+                    }
+                }
                 Err(e) => return Err(VideoError::Request(e.to_string())),
             }
         };

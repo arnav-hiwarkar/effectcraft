@@ -288,7 +288,7 @@ impl StandIn {
                 "op":"encode.flushed", "job":job, "vt_frames":self.frame + 1,
                 "vt_queue_v1":{
                     "auto":false, "cap":1, "target":1, "trial":false, "peak":1,
-                    "forced":17, "forced_ns":100, "pool_prefix":0, "pool_full":0, "pool_ns":0,
+                    "forced":17, "forced_ns":100, "submit_ns":200, "pool_prefix":0, "pool_full":0, "pool_ns":0,
                     "tail":tail, "drain_ns":50, "windows":0, "sampled_depth":0, "sampled_mfps":0, "baseline_mfps":0
                 }
             });

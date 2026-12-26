@@ -9,6 +9,7 @@ pub struct Wait {
     pub prefix: bool,
     pub full: bool,
     pub pool: Duration,
+    pub submit: Duration,
     pub forced: Option<Duration>,
 }
 
@@ -39,6 +40,7 @@ pub struct Pressure {
     prefixes: u64,
     full: u64,
     pool: Duration,
+    submit: Duration,
 }
 
 fn nanos(d: Duration) -> u64 {
@@ -65,6 +67,7 @@ impl Pressure {
             prefixes: 0,
             full: 0,
             pool: Duration::ZERO,
+            submit: Duration::ZERO,
         }
     }
 
@@ -79,6 +82,7 @@ impl Pressure {
         self.prefixes += u64::from(wait.prefix);
         self.full += u64::from(wait.full);
         self.pool = self.pool.saturating_add(wait.pool);
+        self.submit = self.submit.saturating_add(wait.submit);
         let forced = u64::from(wait.forced.is_some());
         let blocked = wait.forced.unwrap_or_default();
         self.forced += forced;
@@ -108,13 +112,14 @@ impl Pressure {
             return;
         }
         let w = std::mem::take(w);
-        // Milli-frames per second. A window has at most 32 + 8 outputs.
-        let rate = (w.completed * 1_000_000_000_000).checked_div(nanos(w.elapsed)).unwrap_or(0);
+        // Cap output by arrivals so emptying a backlog cannot buy a win
+        // either. At most 32 pictures contribute to the milli-fps numerator.
+        let rate = (w.completed.min(w.frames) * 1_000_000_000_000).checked_div(nanos(w.elapsed)).unwrap_or(0);
         self.windows += 1;
         self.sampled_depth = self.target.delay();
         self.sampled_rate = rate;
+        self.previous_rate = self.reference.map_or(0, |(_, rate)| rate);
         if let Some((depth, baseline)) = self.reference.take() {
-            self.previous_rate = baseline;
             if rate * 100 < baseline * 105 {
                 self.target = depth;
                 self.settled = true;
@@ -134,7 +139,7 @@ impl Pressure {
         json!({
             "auto": matches!(self.ceiling, Queue::Auto(_)), "cap": self.ceiling.delay(),
             "target": self.target.delay(), "trial": self.reference.is_some(), "peak": self.peak,
-            "forced": self.forced, "forced_ns": nanos(self.blocked),
+            "forced": self.forced, "forced_ns": nanos(self.blocked), "submit_ns": nanos(self.submit),
             "pool_prefix": self.prefixes, "pool_full": self.full, "pool_ns": nanos(self.pool),
             "tail": tail, "drain_ns": nanos(drain), "windows": self.windows,
             "sampled_depth": self.sampled_depth, "sampled_mfps": self.sampled_rate,
@@ -175,6 +180,23 @@ mod tests {
         assert_eq!(report["trial"], false);
         assert_eq!(report["baseline_mfps"], report["sampled_mfps"]);
         assert!(report["peak"].as_u64().unwrap() > faster);
+    }
+
+    #[test]
+    fn draining_a_backlog_does_not_fake_a_faster_device() {
+        let mut p = Pressure::new(Queue::parse(Some("auto")).unwrap());
+        window(&mut p, 8, 4);
+        window(&mut p, 6, 3);
+        let candidate = p.target().delay();
+        for _ in 0..p.warming {
+            p.observe(Duration::from_millis(6), 1, candidate, Wait::default());
+        }
+        for i in 0..32 {
+            // Same cadence as the reference, plus two previously held callbacks.
+            let completed = if i == 0 { 3 } else { 1 };
+            p.observe(Duration::from_millis(6), completed, candidate - 2, Wait::default());
+        }
+        assert!(p.target().delay() < candidate);
     }
 
     #[test]

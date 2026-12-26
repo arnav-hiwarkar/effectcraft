@@ -804,9 +804,13 @@ impl VtEncoder {
         let pts = self.timestamp(index)?;
         let duration = cm_time(i64::from(self.config.frame_duration), self.config.timescale);
         let mut flags = VTEncodeInfoFlags(0);
+        let start = self.last_reply.map(|_| Instant::now());
         // SAFETY: the session and buffer are valid (VideoToolbox retains the buffer as long as it
         // needs it). The flags out-pointer is writable for the duration of the call.
         let status = unsafe { self.session.session.encode_frame(&buffer, pts, duration, None, std::ptr::null_mut(), &mut flags) };
+        if let Some(at) = start {
+            wait.submit = at.elapsed();
+        }
         if status != 0 {
             return Err(format!("VTCompressionSessionEncodeFrame failed ({status})"));
         }
