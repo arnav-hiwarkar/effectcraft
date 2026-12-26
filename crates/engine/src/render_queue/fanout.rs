@@ -1,5 +1,5 @@
-//! Adjacent deliveries can share video packets, even with different soundtracks. Only the
-//! exporter writes the files and handles audio, progress and publication.
+//! Adjacent deliveries can share video packets or an audio-only mix.
+//! The exporter owns private stages and publishes them in queue order.
 
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
@@ -31,6 +31,7 @@ pub(super) fn enabled(work: &Work) -> bool {
 pub(super) struct Stages {
     packets: bool,
     ladder: bool,
+    pcm: bool,
     pending: VecDeque<Publication>,
 }
 
@@ -39,6 +40,7 @@ impl Stages {
         Self {
             packets: std::env::var("EFFECTCRAFT_AV1_FANOUT").is_ok_and(|v| v == "1"),
             ladder: std::env::var("EFFECTCRAFT_AV1_LADDER").is_ok_and(|v| v == "1"),
+            pcm: std::env::var("EFFECTCRAFT_PCM_FANOUT").is_ok_and(|v| v == "1"),
             pending: VecDeque::new(),
         }
     }
@@ -61,20 +63,27 @@ impl Stages {
             }
             let result = publish(job);
             if let Ok(output) = &result {
-                log::info!("queue fanout published {} shared AV1 frames", output.frames);
+                log::info!("queue fanout published staged {} output ({} frames)", job.item.output.format.label(), output.frames);
             }
             return Some(result);
         }
         let enabled = match job.item.output.format {
             OutputFormat::Av1 => self.packets,
+            OutputFormat::Wav | OutputFormat::Aiff => self.pcm,
             OutputFormat::WebM => self.ladder && job.kept.is_none() && job.item.output.webm_codec == WebmVideoCodec::Av1,
             _ => false,
         };
-        if !enabled || !job.strict_footage || job.accel.is_some() || job.storage.is_some() || !job.project.render_prefs.overflow_folders.is_empty() {
+        if !enabled || !job.strict_footage {
             return None;
         }
         let followers = companions(remaining);
-        if followers.is_empty() {
+        if followers.first()?.item.output.format == OutputFormat::Av1 {
+            // Only the leader renders. Never block on deferred GPU readback
+            // or bypass quota-based routing for an independent destination.
+            if effectcraft_render::passes::is_deferred(job.accel) || (job.storage.is_some() && job.item.settings.storage_overflow) {
+                return None;
+            }
+        } else if job.accel.is_some() || job.storage.is_some() || !job.project.render_prefs.overflow_folders.is_empty() {
             return None;
         }
         let result = work.exporter.export_fanout(job, followers, progress)?;
@@ -85,6 +94,14 @@ impl Stages {
     }
 }
 
+fn compatible_format(leader: &OutputModule, next: &OutputModule) -> bool {
+    if leader.format.is_audio_only() {
+        next.format.is_audio_only() && leader.audio_sample_rate == next.audio_sample_rate
+    } else {
+        next.format == OutputFormat::WebM && next.webm_codec == WebmVideoCodec::Av1
+    }
+}
+
 // Segment 1 alone is insufficient: the next entry can be its continuation.
 fn companions(outputs: &[PlannedOutput]) -> &[PlannedOutput] {
     let Some((first, rest)) = outputs.split_first() else { return &[] };
@@ -92,6 +109,9 @@ fn companions(outputs: &[PlannedOutput]) -> &[PlannedOutput] {
     if first.segment != 1 || item.settings.skip_existing || item.log != RenderLog::ErrorsOnly {
         return &[];
     }
+    // A batch either mirrors MP4 bytes or muxes WebM packets. Never skip
+    // over an intervening module to find a later match.
+    let copies = item.output.format == OutputFormat::Av1 && rest.first().is_some_and(|next| next.item.output.format == OutputFormat::Av1);
     let mut count = 0;
     for (index, next) in rest.iter().take(15).enumerate() {
         if first.module.checked_add(index + 1) != Some(next.module)
@@ -101,8 +121,8 @@ fn companions(outputs: &[PlannedOutput]) -> &[PlannedOutput] {
             || next.item.comp != item.comp
             || next.item.settings != item.settings
             || next.item.log != RenderLog::ErrorsOnly
-            || next.item.output.format != OutputFormat::WebM
-            || next.item.output.webm_codec != WebmVideoCodec::Av1
+            || (copies && next.item.output.format != OutputFormat::Av1)
+            || (!copies && !compatible_format(&item.output, &next.item.output))
         {
             break;
         }
@@ -327,6 +347,19 @@ mod tests {
         split.push(tail);
         assert_eq!(companions(&split).len(), 1);
         outputs[1].item.settings.frame_rate = Some(FrameRate::FPS_29_97);
+        assert!(companions(&outputs).is_empty());
+    }
+
+    #[test]
+    fn an_mp4_run_does_not_skip_a_webm_or_a_segment() {
+        let mut outputs = [delivery(1, "a.mp4"), delivery(2, "b.mp4"), delivery(3, "c.webm"), delivery(4, "d.mp4")];
+        for index in [0, 1, 3] {
+            outputs[index].item.output.format = OutputFormat::Av1;
+        }
+        outputs[2].item.output.webm_codec = WebmVideoCodec::Av1;
+        assert_eq!(companions(&outputs).len(), 1);
+        outputs[2].module = outputs[1].module;
+        outputs[2].segment = 2;
         assert!(companions(&outputs).is_empty());
     }
 

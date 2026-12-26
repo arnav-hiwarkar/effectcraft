@@ -199,6 +199,17 @@ pub trait HardwareVideo: Send + Sync {
         false
     }
 
+    /// Ask about identical picture keys only for providers that can use
+    /// them. This hint never replaces checking the actual input pictures.
+    fn open_with_hold_hint<'a>(
+        &'a self,
+        request: &HardwareRequest,
+        stop: Option<&'a AtomicBool>,
+        _one_picture: &dyn Fn(std::time::Duration) -> bool,
+    ) -> std::result::Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+        self.open(request, stop)
+    }
+
     /// Take the whole request or refuse it. `stop` is the export's stop request; every wait here and
     /// in the job must watch it.
     fn open<'a>(&'a self, request: &HardwareRequest, stop: Option<&'a AtomicBool>) -> std::result::Result<Box<dyn HardwareJob + 'a>, HardwareRefusal>;
@@ -460,7 +471,9 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
         } else {
             None
         };
-        let job = hook.open(&request, cx.job.options.stop)?;
+        let hint = std::cell::OnceCell::new();
+        let one_picture = |budget| *hint.get_or_init(|| cx.one_movie_picture(request.frames, budget));
+        let job = hook.open_with_hold_hint(&request, cx.job.options.stop, &one_picture)?;
         let hardware = Hardware::new(job, &request, codes, cx.project.settings.bit_depth).map_err(HardwareRefusal::Declined)?;
         #[cfg(not(target_arch = "wasm32"))]
         let hardware = Hardware { _grant: grant, ..hardware };
