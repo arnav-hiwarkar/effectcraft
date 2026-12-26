@@ -1,0 +1,34 @@
+ProductName:		macOS
+ProductVersion:		26.7.3
+BuildVersion:		25G342
+IOServiceMatchingfailed for: AppleM2ScalerParavirtDriver
+cpu Apple M1 (Virtual)
+running in a VM: 1
+VTCopyVideoEncoderList 0
+  24-bit RGB                               com.apple.videotoolbox.videoencoder.24rgb                    hardware 0
+  32-bit ARGB                              com.apple.videotoolbox.videoencoder.32argb                   hardware 0
+  Apple ProRes 422                         com.apple.videotoolbox.videoencoder.prores-422               hardware 0
+  Apple ProRes 422 HQ                      com.apple.videotoolbox.videoencoder.prores-422hq             hardware 0
+  Apple ProRes 422 LT                      com.apple.videotoolbox.videoencoder.prores-422lt             hardware 0
+  Apple ProRes 422 Proxy                   com.apple.videotoolbox.videoencoder.prores-422proxy          hardware 0
+  Apple ProRes 4444                        com.apple.videotoolbox.videoencoder.prores-4444              hardware 0
+  Apple ProRes 4444 XQ                     com.apple.videotoolbox.videoencoder.prores-4444xq            hardware 0
+  Apple Depth (HEVC)-Apple HEVC (SW)       com.apple.videotoolbox.videoencoder.depth-hevc:com.apple.videotoolbox.videoencoder.hevc.vcp hardware 0
+  Apple Depth (HEVC)-paravirtualized:Apple Video Encoder - HEVC family com.apple.videotoolbox.videoencoder.depth-hevc:paravirtualized:com.apple.videotoolbox.videoencoder.ave.hevc hardware 1
+  Apple Disparity (HEVC)-Apple HEVC (SW)   com.apple.videotoolbox.videoencoder.disparity-hevc:com.apple.videotoolbox.videoencoder.hevc.vcp hardware 0
+  Apple Disparity (HEVC)-paravirtualized:Apple Video Encoder - HEVC family com.apple.videotoolbox.videoencoder.disparity-hevc:paravirtualized:com.apple.videotoolbox.videoencoder.ave.hevc hardware 1
+  H.263                                    com.apple.videotoolbox.videoencoder.h263                     hardware 0
+  Apple H.264 (SW)                         com.apple.videotoolbox.videoencoder.h264                     hardware 0
+  paravirtualized:Apple Video Encoder - AVC family paravirtualized:com.apple.videotoolbox.videoencoder.ave.avc  hardware 1
+  Apple HEVC (SW)                          com.apple.videotoolbox.videoencoder.hevc.vcp                 hardware 0
+  paravirtualized:Apple Video Encoder - HEVC family paravirtualized:com.apple.videotoolbox.videoencoder.ave.hevc hardware 1
+  Apple JPEG                               com.apple.videotoolbox.videoencoder.jpeg                     hardware 0
+  paravirtualized:JPEG Video Encoder       paravirtualized:com.apple.videotoolbox.videoencoder.jpeg.ajpeg hardware 1
+  Apple Muxed Alpha-Apple HEVC (SW)        com.apple.videotoolbox.videoencoder.hevc-with-alpha:com.apple.videotoolbox.videoencoder.hevc.vcp hardware 0
+  Apple Muxed Alpha-paravirtualized:Apple Video Encoder - HEVC family com.apple.videotoolbox.videoencoder.hevc-with-alpha:paravirtualized:com.apple.videotoolbox.videoencoder.ave.hevc hardware 1
+H.264 1920x1080 hardware required: create 0, prepare 0, UsingHardware true (0), encoder paravirtualized:com.apple.videotoolbox.videoencoder.ave.avc, encode 0, complete 0, frames 60, failed 0, 3722180 bytes, 6.58 ms/frame incl. filling
+H.264 3840x2160 hardware required: create 0, prepare 0, UsingHardware true (0), encoder paravirtualized:com.apple.videotoolbox.videoencoder.ave.avc, encode 0, complete 0, frames 60, failed 0, 14573148 bytes, 19.63 ms/frame incl. filling
+H.264 1920x1080 no requirement: create 0, prepare 0, UsingHardware true (0), encoder paravirtualized:com.apple.videotoolbox.videoencoder.ave.avc, encode 0, complete 0, frames 60, failed 0, 3722180 bytes, 5.45 ms/frame incl. filling
+HEVC 1920x1080 hardware required: create 0, prepare 0, UsingHardware true (0), encoder paravirtualized:com.apple.videotoolbox.videoencoder.ave.hevc, encode 0, complete 0, frames 60, failed 0, 1903933 bytes, 6.16 ms/frame incl. filling
+HEVC 3840x2160 hardware required: create 0, prepare 0, UsingHardware true (0), encoder paravirtualized:com.apple.videotoolbox.videoencoder.ave.hevc, encode 0, complete 0, frames 60, failed 0, 7933625 bytes, 20.48 ms/frame incl. filling
+HEVC 1920x1080 no requirement: create 0, prepare 0, UsingHardware true (0), encoder paravirtualized:com.apple.videotoolbox.videoencoder.ave.hevc, encode 0, complete 0, frames 60, failed 0, 1903933 bytes, 5.86 ms/frame incl. filling
