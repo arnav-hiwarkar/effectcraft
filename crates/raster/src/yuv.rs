@@ -103,25 +103,28 @@ fn complete_cells<T>([top, bottom]: [&[[u8; 4]]; 2], [yt, yb]: [&mut [T]; 2], [u
         let src = [&top[..whole], &bottom[..whole]];
         let dst = [&mut yt[..whole], &mut yb[..whole]];
         let uv = [&mut u[..whole / 2], &mut v[..whole / 2]];
-        // Pulp caches detection and enters a target-feature function for the
-        // entire run. Keep the fixed-size loops inlined inside that boundary.
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        blocks(src, dst, uv, quantize);
+    }
+    let tail = [&top[whole..], &bottom[whole..]];
+    let dst = [&mut yt[whole..], &mut yb[whole..]];
+    rows::<T, 2>(tail, dst, [&mut u[whole / 2..], &mut v[whole / 2..]], quantize, |x| UNIT8[x as usize]);
+}
+
+#[inline]
+fn blocks<T>(src: [&[[u8; 4]]; 2], dst: [&mut [T]; 2], uv: [&mut [T]; 2], quantize: &impl Fn(f32) -> T) {
+    // Pulp caches detection and enters a target-feature function once for
+    // the entire run. Only loops inlined inside that boundary use AVX2/NEON.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
         let arch = pulp::Arch::new();
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if !matches!(arch, pulp::Arch::Scalar) {
-            arch.dispatch(
+            return arch.dispatch(
                 #[inline(always)]
                 || rows::<T, BLOCK>(src, dst, uv, quantize, unit),
             );
-        } else {
-            rows::<T, BLOCK>(src, dst, uv, quantize, |x| UNIT8[x as usize]);
         }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        rows::<T, BLOCK>(src, dst, uv, quantize, |x| UNIT8[x as usize]);
     }
-    rows::<T, 2>([&top[whole..], &bottom[whole..]], [&mut yt[whole..], &mut yb[whole..]], [&mut u[whole / 2..], &mut v[whole / 2..]], quantize, |x| {
-        UNIT8[x as usize]
-    });
+    rows::<T, BLOCK>(src, dst, uv, quantize, |x| UNIT8[x as usize]);
 }
 
 /// [`yuv420_row_pair`] in blocks of `N` pixels (even).

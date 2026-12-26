@@ -46,6 +46,9 @@ fn picture(w: usize, h: usize) -> Vec<u8> {
                 (0, 0) => [166, 168, 0],
                 (1, 0) => [127, 60, 56],
                 (2, 0) => [77, 76, 0],
+                // Generated counterexample: summing two horizontal Cb pairs
+                // before combining rows flips the ten-bit rounding decision.
+                (3, 0) => [[32, 248, 249], [30, 54, 76], [121, 20, 112], [70, 132, 29]][2 * y + x % 2],
                 _ => [r, g, b],
             };
             rgba.extend_from_slice(&rgb);
