@@ -10,7 +10,9 @@ use effectcraft_project::render_queue::{OutputFormat, OutputModule, RateControlM
 use effectcraft_time::FrameRate;
 
 pub mod bdrate;
+mod negotiate;
 mod wire;
+pub use negotiate::{Backend, Chroma, Codec, Plan, Reason, Receipt, Refusal, Rejection, Request, negotiate};
 pub use wire::{MAX_PACKET_BYTES, Message, PROTOCOL};
 
 const MAX_PRESET: u8 = 10;
@@ -112,6 +114,17 @@ mod tests {
 
     fn mapped(om: &OutputModule, preset: Option<i32>) -> Av1Config {
         Av1Config::from_output(om, &ProjectSettings::default(), (33, 17), FrameRate::new(30_000, 1001), preset).unwrap()
+    }
+
+    #[test]
+    fn v1_open_cannot_reduce_depth_or_chroma_to_fit_the_transport() {
+        let config = Av1Config { bit_depth: 8, ..mapped(&OutputModule::for_format(OutputFormat::Av1), None) };
+        let request = Request { codec: Codec::Av1, chroma: Chroma::Yuv420, bit_depth: 8, alpha: false };
+        let names = ["libaom".into()];
+        let open = |format| negotiate(format, &names).unwrap().open_v1(config);
+        assert_eq!(open(request).unwrap(), Message::Open { backend: names[0].clone(), config });
+        assert!(open(Request { bit_depth: 10, ..request }).is_err());
+        assert!(open(Request { chroma: Chroma::Yuv444, ..request }).is_err());
     }
 
     #[test]
