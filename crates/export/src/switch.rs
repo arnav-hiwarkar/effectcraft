@@ -59,14 +59,14 @@ impl Exact {
     }
 
     pub fn on(self) -> bool {
-        self.on_or(false)
+        let read = |name| std::env::var_os(name).map(|v| v == "1");
+        !cfg!(target_arch = "wasm32") && decide(read(self.variable()), read("EFFECTCRAFT_TESSERA"))
     }
 
     /// A validated job shape can have a narrower default. An explicit
     /// per-feature setting or umbrella opt-out always takes precedence.
     pub fn on_or(self, default: bool) -> bool {
-        let read = |name| std::env::var_os(name).map(|v| v == "1");
-        !cfg!(target_arch = "wasm32") && decide(read(self.variable()), read("EFFECTCRAFT_TESSERA").or(Some(default)))
+        if default { self.allowed() } else { self.on() }
     }
 
     /// For a part of the feature that relies on nothing but what every export relies on already: on,

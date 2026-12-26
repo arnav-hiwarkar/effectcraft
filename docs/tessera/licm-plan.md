@@ -1,8 +1,10 @@
 # Planning static effect inputs for a CPU export
 
-**Opt-in, unmeasured.** Set `EFFECTCRAFT_TESSERA_LICM=1` for a strict native
-CPU export. Per-frame timing jobs bypass preparation. No encoder, output
-format, transfer function or precision setting changes.
+**Unmeasured.** Strict native CPU exports try preparation by default when
+a fixed, costly spatial adjustment sits between other layers. Set
+`EFFECTCRAFT_TESSERA_LICM=1` to try planning on other stacks or
+`EFFECTCRAFT_TESSERA_LICM=0` to disable it. Per-frame timing jobs bypass
+preparation. Encoder, output format, transfer function and precision stay fixed.
 
 ## Where work disappears
 
@@ -50,9 +52,11 @@ holds 31.64 MiB instead of 126.56 MiB of pixel data. Planning still requires
 space for the float image. A deferred byte consumer can composite foreground
 warps over populated row pairs. Other consumers can materialize the canvas.
 
-For eligible partial exports, prepare before the damage walk. When both
-samples use the same byte artifact, bound changes in just the remaining
-layers. Seed only the affected spans from the shared bytes. Preserve global
+For eligible partial exports, prepare before the damage walk. Adjacent
+single-picture batches can supply the two demands across a batch boundary.
+When both samples use the same artifact, bound changes in just the remaining
+layers. Seed only the affected spans from shared bytes or copy a small
+rectangle of a float backdrop. Preserve global
 sampling and noise coordinates as the remaining warps draw into each span.
 For colour conversion expand only the patch to float. For direct output pack
 the patch in place. A small rectangle may still require copying the previous
