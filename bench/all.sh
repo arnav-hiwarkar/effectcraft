@@ -51,6 +51,11 @@ mi-*)
 cpu-*)
   fs='h264 prores png'; case $1 in cpu-a) ps='demo moving4k';; cpu-b) ps='moving title titlemb';; *) ps='moving'; fs='hevc webm av1';; esac
   for rep in 1 2 3; do for p in $ps; do for f in $fs; do for b in base v3 pgo v3pgo; do $R $b cli-$b $p $f; done; done; done; done;;
+gnow-*)
+  IFS=- read -r _ p f <<<$1
+  S="--project $BENCH/proj/$p.ecproj --comp Main"; [ $p = demo ] && S=(--demo --comp "EffectCraft Intro") || S=($S)
+  $BENCH/cli-fast render "${S[@]}" --out $BENCH/ref.mov --format prores | tail -1
+  for b in base gops fast gops fast; do $R $b cli-$b $p $f REF=$BENCH/ref.mov; done;;
 nested-*)
   case $1 in nested-a) ps='zoom grid zoom4k';; nested-b) ps='cards title titlemb';; *) ps='demo moving cards4k title4k';; esac
   for rep in 1 2 3; do for p in $ps; do for f in h264 prores png; do for b in base nested; do $R $b cli-$b $p $f; done; done; done; done;;
