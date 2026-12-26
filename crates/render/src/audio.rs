@@ -367,10 +367,10 @@ impl MixEnv<'_, '_> {
         {
             return output;
         }
-        // Before the in point layer_raw supplies silence. Only trim it for a lone
-        // compressor: an earlier effect could generate sound or depend on its start time.
-        if let [("ec.audio.compressor", _, params)] = fx.as_slice()
-            && audio_fx::compressor_idle_on_silence(params)
+        // layer_raw starts the same source run at the first active frame.
+        // Drop only the zero prefix, never history from within the layer.
+        if let [(id, _, params)] = fx.as_slice()
+            && audio_fx::idle_on_silence(id, params)
         {
             let available = i0.saturating_sub(units_ceil(l.in_point, self.rate)).max(0);
             pre = pre.min(usize::try_from(available).unwrap_or(usize::MAX));

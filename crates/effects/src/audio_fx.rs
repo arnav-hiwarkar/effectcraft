@@ -240,6 +240,22 @@ pub fn preroll(id: &str, params: &Params) -> f64 {
     }
 }
 
+/// May a lone effect start at the first active layer sample? Only the
+/// discarded prefix is silent. A generator, a clock-dependent effect or
+/// a detector that opens on zero cannot assume a cleared state there.
+pub fn idle_on_silence(id: &str, params: &Params) -> bool {
+    match id {
+        "ec.audio.compressor" => compressor_idle_on_silence(params),
+        "ec.audio.gate" => db_to_lin(params.f("threshold")) > 0.0,
+        "ec.audio.delay" => params.f("feedback").is_finite(),
+        "ec.audio.reverb" => {
+            let (fb, damp, ap, _) = reverb_params(params);
+            fb.is_finite() && damp.is_finite() && ap.is_finite()
+        }
+        _ => false,
+    }
+}
+
 /// Run audio effect `id` over interleaved stereo `buf` (L R L R …) at `rate` Hz, from a cleared
 /// state. `start` is the time (seconds) of the first sample since the layer's start, counted at
 /// comp speed whatever the layer's time stretch (oscillator phase).

@@ -359,6 +359,38 @@ fn long_delay_reads_only_reachable_echoes_and_matches_contiguous_input() {
 }
 
 #[test]
+fn cold_effects_match_the_zero_padded_stack_at_layer_entry() {
+    fn asymmetric(t: f64) -> (f32, f32) {
+        ((t * 321.0).sin() as f32, (t * 97.0).cos() as f32 * 0.5)
+    }
+    for (id, vals) in [
+        ("ec.audio.reverb", vec![("decay", Value::Scalar(99.0))]),
+        ("ec.audio.delay", vec![("delayTime", Value::Scalar(53.0))]),
+        ("ec.audio.gate", vec![("release", Value::Scalar(900.0))]),
+        // Underflow makes zero meet the gate threshold. History now opens the gate.
+        ("ec.audio.gate", vec![("threshold", Value::Scalar(-10000.0)), ("attack", Value::Scalar(100.0))]),
+    ] {
+        let (mut p, cid) = comp_with(Some(id), &vals, false);
+        let layer = &mut p.comp_mut(cid).unwrap().layers[0];
+        layer.in_point = Tick::from_seconds_f64(0.125);
+        layer.stretch = 125.0;
+        // A unity mixer adds no preroll of its own and forces the
+        // ordinary stack to retain the entire silent history.
+        let mut padded = p.clone();
+        let spec = effectcraft_effects::find("ec.audio.stereomixer").unwrap();
+        let flat = effectcraft_effects::instantiate(spec, &mut Ids(&mut padded.next_id), spec.name, [64.0; 2]);
+        padded.comp_mut(cid).unwrap().layers[0].props.sub_mut("effects").unwrap().children.push(flat.into());
+        for start in [0.0, 0.125, 0.25] {
+            let run = |project| mix(project, &Signal(asymmetric), cid, start, 2501);
+            let expected = run(&padded);
+            let actual = run(&p);
+            assert!(expected.iter().any(|v| v.abs() > 0.01));
+            assert!(actual.iter().map(|v| v.to_bits()).eq(expected.iter().map(|v| v.to_bits())), "{id} at {start}: {vals:?}");
+        }
+    }
+}
+
+#[test]
 fn delay_offsets_across_blocks() {
     fn click(t: f64) -> (f32, f32) {
         if (t * SR as f64).round() as i64 == 2000 { (1.0, 1.0) } else { (0.0, 0.0) }
