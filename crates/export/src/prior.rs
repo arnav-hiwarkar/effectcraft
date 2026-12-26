@@ -195,6 +195,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn avc_patch_preserves_queued_frames_and_catches_the_last_cr_sample() {
+        let to = Yuv420::default();
+        let size = (261, 69);
+        let rect = PxRect { x0: 4, y0: 4, x1: 260, y1: 68 };
+        let mut probe = Probe { mode: Some(Mode::Off), previous: None };
+        let rgba = vec![128; 261 * 69 * 4];
+        let mut picture = Arc::new(Pixels::Yuv420(to, to.convert(&rgba, 261, 69)));
+        let queued = Arc::clone(&picture);
+        let mut part = vec![128; 256 * 64 * 4];
+        let end = part.len();
+        part[end - 1] = 0; // Alpha does not enter the planar converter.
+        assert!(picture.patch_avc(&part, rect, size, &mut probe));
+        assert!(Arc::ptr_eq(&queued, &picture));
+        part[end - 4..end - 1].copy_from_slice(&[135, 126, 128]);
+        assert!(picture.patch_avc(&part, rect, size, &mut probe));
+        assert!(!Arc::ptr_eq(&queued, &picture));
+        let Pixels::Yuv420(_, Frame420::Bits8(old)) = queued.as_ref() else { panic!("expected queued planes") };
+        let Pixels::Yuv420(_, Frame420::Bits8(new)) = picture.as_ref() else { panic!("expected current planes") };
+        assert_eq!(old.y, new.y);
+        assert_eq!(old.u, new.u);
+        assert_ne!(old.v, new.v);
+        assert_eq!(Frame420::Bits8(old.clone()), to.convert(&rgba, 261, 69));
+
+        // A weak identity witness must never upgrade to the next picture.
+        let witness = Arc::downgrade(&picture);
+        part.fill(0);
+        assert!(picture.patch_avc(&part, rect, size, &mut probe));
+        assert!(witness.upgrade().is_none());
+        let before = picture.planes(8, size.0, size.1).unwrap().into_owned();
+        part.fill(255);
+        assert!(!picture.patch_avc(&part[..end - 1], rect, size, &mut probe));
+        assert!(!picture.patch_avc(&part, PxRect { x0: 3, ..rect }, size, &mut probe));
+        assert!(!picture.patch_avc(&part, rect, (260, 69), &mut probe));
+        assert_eq!(picture.planes(8, size.0, size.1).unwrap().as_ref(), &before);
+    }
+
+    #[test]
+    fn exclusive_and_shared_avc_damage_match_full_conversion_through_reordering() {
+        use craft_video::h264::{Encoder, EncoderConfig, Packet, RateControl, YuvFrame};
+
+        let (w, h) = (160, 96);
+        let rect = PxRect { x0: 6, y0: 10, x1: 140, y1: 80 };
+        let to = Yuv420::default();
+        let mut probe = Probe { mode: Some(Mode::Off), previous: None };
+        let mut rgba = vec![0; w * h * 4];
+        let mut picture = Arc::new(Pixels::Yuv420(to, to.convert(&rgba, w, h)));
+        let mut cfg = EncoderConfig::new(w as u32, h as u32, 25, 1);
+        cfg.rate = RateControl::Vbr { target_kbps: 500, max_kbps: 750 };
+        cfg.threads = 1;
+        cfg.keyint = 5;
+        let (mut patched, mut whole) = (Encoder::new(cfg.clone()).unwrap(), Encoder::new(cfg).unwrap());
+        let submit = |encoder: &mut Encoder, frame: &Frame420, pts| {
+            let Frame420::Bits8(p) = frame else { panic!("expected eight-bit input") };
+            encoder.try_encode(&YuvFrame { y: &p.y, u: &p.u, v: &p.v, y_stride: w, uv_stride: w / 2 }, pts).unwrap()
+        };
+        let packets = |ps: Vec<Packet>| ps.into_iter().map(|p| (p.pts, p.dts, p.keyframe, p.data)).collect::<Vec<_>>();
+        for k in 0..9 {
+            let part: Vec<u8> = (0..134 * 70 * 4).map(|i| (i * 73 + k * 31 + i / 7) as u8).collect();
+            crate::pipeline::patch(&mut rgba, &part, rect, w as u32, 4);
+            let expected = to.convert(&rgba, w, h);
+            let pending = (k % 2 != 0).then(|| Arc::clone(&picture));
+            let Pixels::Yuv420(_, Frame420::Bits8(old)) = picture.as_ref() else { panic!("expected input planes") };
+            let addresses = (old.y.as_ptr(), old.u.as_ptr(), old.v.as_ptr());
+            assert!(picture.patch_avc(&part, rect, (w as u32, h as u32), &mut probe));
+            let Pixels::Yuv420(_, frame @ Frame420::Bits8(new)) = picture.as_ref() else { panic!("expected patched planes") };
+            assert_eq!(addresses == (new.y.as_ptr(), new.u.as_ptr(), new.v.as_ptr()), pending.is_none());
+            assert_eq!(frame, &expected);
+            assert_eq!(packets(submit(&mut patched, frame, k)), packets(submit(&mut whole, &expected, k)));
+        }
+        assert_eq!(packets(patched.flush()), packets(whole.flush()));
+    }
+
+    #[test]
     fn sparse_sharing_requires_every_converted_sample_to_match() {
         // A nonzero origin, odd canvas stride and a final tile of just one chroma cell.
         let size = (261, 69);
