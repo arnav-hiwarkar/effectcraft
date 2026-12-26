@@ -5956,7 +5956,7 @@ index 25ba6d43e0..9604f86ebb 100644
              }
          }
 diff --git a/crates/video/src/vp9/encode/mod.rs b/crates/video/src/vp9/encode/mod.rs
-index cbd5a5256e..b787eda517 100644
+index cbd5a5256e..3b345e0c6e 100644
 --- a/crates/video/src/vp9/encode/mod.rs
 +++ b/crates/video/src/vp9/encode/mod.rs
 @@ -20,6 +20,8 @@
@@ -6017,7 +6017,7 @@ index cbd5a5256e..b787eda517 100644
          let quant = Quant { dcq: DC_QLOOKUP[qidx as usize], acq: AC_QLOOKUP[qidx as usize], lossless, round_dc: 0.5, round_ac: 0.38 };
          let step = AC_QLOOKUP[qidx as usize] as f64 / 8.0;
          let lambda_sse = 0.35 * step * step;
-@@ -335,30 +338,34 @@ impl Vp9Encoder {
+@@ -335,30 +338,29 @@ impl Vp9Encoder {
                  .map(|r| std::array::from_fn::<_, 3, _>(|i| mc::RefPlane { data: &r[i].rec, stride: r[i].w, w: r[i].vis_w, h: r[i].vis_h }))
          };
          let prev = (!key && self.mvs.len() == mi_cols * mi_rows).then_some(&self.mvs[..]);
@@ -6065,17 +6065,12 @@ index cbd5a5256e..b787eda517 100644
 +            plane.rec = rec;
 +        }
 +        let grid = (mi_rows, mi_cols);
-+        let filter = || {
-+            let level = if lossless || !self.cfg.loop_filter { 0 } else { filter_luma(&mut planes[0], &mi, grid, qidx, key) };
-+            let chroma = planes.iter_mut().enumerate().skip(1).collect();
-+            par::map(chroma, |(i, p): (usize, &mut Plane)| lf::filter_plane(&mut p.rec, p.w, i, &mi, grid, level));
-+            level
-+        };
++        let filter = || if lossless || !self.cfg.loop_filter { 0 } else { filter_picture(&mut planes, &mi, grid, qidx, key) };
 +        let (level, (compressed, tiles)) = par::join(filter, || write_tiles(&symbols, tile_count, lossless, key));
          // Uncompressed header.
          let mut bw = BitWriter::new();
          bw.write_bits(2, 2); // frame_marker
-@@ -423,6 +430,9 @@ impl Vp9Encoder {
+@@ -423,6 +425,9 @@ impl Vp9Encoder {
          }
          // State for the next frame.
          self.mvs = mi.iter().map(|m| if m.inter { m.mv } else { Mv::ZERO }).collect();
@@ -6085,7 +6080,7 @@ index cbd5a5256e..b787eda517 100644
          self.reference = Some(planes);
          self.frames += 1;
          self.since_key = if key { 1 } else { self.since_key + 1 };
-@@ -431,74 +441,145 @@ impl Vp9Encoder {
+@@ -431,74 +436,204 @@ impl Vp9Encoder {
      }
  }
  
@@ -6106,9 +6101,10 @@ index cbd5a5256e..b787eda517 100644
 +    (compressed, coded)
 +}
 +
-+/// Loop filters the luma reconstruction at the level of a few that comes closest to the source
-+/// (squared error over the visible area; 0 when filtering doesn't help).
-+fn filter_luma(luma: &mut Plane, mi: &[Mi], grid: (usize, usize), qidx: u8, key: bool) -> u8 {
++/// Small pictures keep the winning full-plane trial. On large pictures only
++/// the choice of level is approximate. Always filter the entire reference in
++/// decoder order, including edges between sampled and unsampled regions.
++fn filter_picture(planes: &mut [Plane; 3], mi: &[Mi], grid: (usize, usize), qidx: u8, key: bool) -> u8 {
      let guess = ((qidx as f64 * if key { 0.25 } else { 0.2 }).round() as u8).clamp(1, 63);
 -    let sse = |p: &Plane| -> u64 {
 -        let mut s = 0u64;
@@ -6117,28 +6113,85 @@ index cbd5a5256e..b787eda517 100644
 -                let d = p.src[y * p.w + x] as i64 - p.rec[y * p.w + x] as i64;
 -                s += (d * d) as u64;
 -            }
--        }
++    let mut levels = vec![0, guess / 2, guess, (guess as u16 * 3 / 2).min(63) as u8];
++    levels.dedup();
++    let blocks = grid.0.div_ceil(8) * grid.1.div_ceil(8);
++    let sampled = blocks >= 128;
++    let level = if sampled { sample_level(&planes[0], mi, grid, &levels, blocks) } else { filter_luma(&mut planes[0], mi, grid, &levels) };
++    if level != 0 {
++        let remaining = planes.iter_mut().enumerate().skip(usize::from(!sampled)).collect();
++        par::map(remaining, |(i, p): (usize, &mut Plane)| lf::filter_plane(&mut p.rec, p.w, i, mi, grid, level));
++    }
++    level
++}
++
++/// Squared error over visible samples only (65536 samples fit a u32 row sum).
++fn error(src: &[u8], rec: &[u8], stride: usize, w: usize, h: usize) -> u64 {
++    let rows = src.chunks(stride).zip(rec.chunks(stride)).take(h);
++    rows.map(|(a, b)| a[..w].iter().zip(&b[..w]).map(|(a, b)| (a.abs_diff(*b) as u32).pow(2)).sum::<u32>() as u64).sum()
++}
++
++/// Sample roughly one eighth of the frame, capped at 48 windows. Each
++/// window spans up to 2x2 superblocks so trials see both internal and
++/// superblock edges. Only the boundaries of the window are treated as
++/// picture boundaries. Stratify in raster order with deterministic jitter
++/// to avoid trying the same columns on each row of a regular layout.
++fn sample_level(luma: &Plane, mi: &[Mi], (rows, cols): (usize, usize), levels: &[u8], blocks: usize) -> u8 {
++    let across = cols.div_ceil(8).saturating_sub(1).max(1);
++    let windows = across * rows.div_ceil(8).saturating_sub(1).max(1);
++    let count = blocks.div_ceil(32).min(48);
++    let scores = par::map((0..count).collect(), |i: usize| {
++        let start = i * windows / count;
++        let end = (i + 1) * windows / count;
++        let offset = (i as u32).wrapping_mul(0x9e37_79b9).rotate_left(13) as usize;
++        let at = start + offset % (end - start);
++        let (r, c) = (at / across * 8, at % across * 8);
++        let (nr, nc) = ((rows - r).min(16), (cols - c).min(16));
++        let (x, y) = (c * 8, r * 8);
++        let (w, h) = ((luma.vis_w - x).min(nc * 8), (luma.vis_h - y).min(nr * 8));
++        let mut modes = Vec::with_capacity(nr * nc);
++        for row in mi.chunks_exact(cols).skip(r).take(nr) {
++            modes.extend_from_slice(&row[c..c + nc]);
+         }
 -        s
-+    let sse = |rec: &[u8]| -> u64 {
-+        let rows = luma.src.chunks_exact(luma.w).zip(rec.chunks_exact(luma.w)).take(luma.vis_h);
-+        // (a row's sum fits: at most 65536 samples)
-+        rows.map(|(a, b)| a[..luma.vis_w].iter().zip(&b[..luma.vis_w]).map(|(a, b)| (a.abs_diff(*b) as u32).pow(2)).sum::<u32>() as u64).sum()
-     };
+-    };
 -    let mut best = (sse(&planes[0]), 0u8);
 -    let saved = planes[0].rec.clone();
 -    for level in [guess / 2, guess, (guess as u16 * 3 / 2).min(63) as u8] {
 -        if level == 0 {
 -            continue;
--        }
++        let stride = nc * 8;
++        let mut original = Vec::with_capacity(stride * nr * 8);
++        let mut source = Vec::with_capacity(stride * nr * 8);
++        for j in y..y + nr * 8 {
++            let start = j * luma.w + x;
++            original.extend_from_slice(&luma.rec[start..start + stride]);
++            source.extend_from_slice(&luma.src[start..start + stride]);
++        }
++        let mut trial = original.clone();
++        let mut costs = [0u64; 4];
++        for (cost, &level) in costs.iter_mut().zip(levels) {
++            if level != 0 {
++                trial.copy_from_slice(&original);
++                lf::filter_plane(&mut trial, stride, 0, &modes, (nr, nc), level);
++            }
++            *cost = error(&source, &trial, stride, w, h);
+         }
 -        lf::filter_frame(&mut planes[..1], mi, mi_rows, mi_cols, level);
 -        let s = sse(&planes[0]);
 -        planes[0].rec.copy_from_slice(&saved);
 -        if s < best.0 {
 -            best = (s, level);
-+    let levels = [guess / 2, guess, (guess as u16 * 3 / 2).min(63) as u8];
++        costs
++    });
++    levels.iter().enumerate().map(|(i, &level)| (scores.iter().map(|s| s[i]).sum::<u64>(), level)).min().map_or(0, |(_, level)| level)
++}
++
++fn filter_luma(luma: &mut Plane, mi: &[Mi], grid: (usize, usize), levels: &[u8]) -> u8 {
++    let sse = |rec: &[u8]| error(&luma.src, rec, luma.w, luma.vis_w, luma.vis_h);
 +    // The best so far and its error, level (in order: the first of equals wins) and samples.
 +    let best = Mutex::new(((sse(&luma.rec), 0), Vec::new()));
-+    par::map(levels.into_iter().filter(|&level| level > 0).collect(), |level| {
++    par::map(levels[1..].to_vec(), |level| {
 +        let mut rec = luma.rec.clone();
 +        lf::filter_plane(&mut rec, luma.w, 0, mi, grid, level);
 +        let tried = (sse(&rec), level);
@@ -6284,7 +6337,43 @@ index cbd5a5256e..b787eda517 100644
  }
  
  /// The alpha channel as a luma plane (full range) with neutral chroma — the second VP9 stream of
-@@ -527,4 +608,82 @@ mod tests {
+@@ -514,6 +649,35 @@ pub fn alpha_to_yuv420(rgba: &[u8], w: u32, h: u32) -> (Vec<u8>, Vec<u8>, Vec<u8
+ mod tests {
+     use super::*;
+
++    #[test]
++    fn sampled_level_is_applied_to_the_whole_reference() {
++        // Partial superblocks and chroma, with blocking on both axes.
++        let (w, h) = (1013usize, 499usize);
++        let grid = (h.div_ceil(8), w.div_ceil(8));
++        let mi = vec![Mi::default(); grid.0 * grid.1];
++        let mut planes: [Plane; 3] = std::array::from_fn(|i| {
++            let sub = usize::from(i > 0);
++            let (pw, ph) = (1024 >> sub, 512 >> sub);
++            let (vw, vh) = (w.div_ceil(1 << sub), h.div_ceil(1 << sub));
++            let mut p = Plane::new(&vec![128; vw * vh], vw, vh, pw, ph, pw - 1, ph - 1);
++            p.rec = (0..pw * ph).map(|j| if (j / pw / 8 + j % pw / 8) % 2 == 0 { 124 } else { 132 }).collect();
++            p
++        });
++        let mut reference = planes.each_ref().map(|p| p.rec.clone());
++        let level = filter_picture(&mut planes, &mi, grid, 96, true);
++        assert_ne!(level, 0);
++        for (i, (p, rec)) in planes.iter().zip(&mut reference).enumerate() {
++            lf::filter_plane(rec, p.w, i, &mi, grid, level);
++            assert!(p.rec == *rec, "plane {i}");
++        }
++        // Zero error at level 0 must win, even if stronger levels tie it.
++        for p in &mut planes {
++            p.src.clone_from(&p.rec);
++        }
++        assert_eq!(filter_picture(&mut planes, &mi, grid, 96, false), 0);
++        assert!(planes.iter().zip(reference).all(|(p, rec)| p.rec == rec));
++    }
++
+     /// A frame whose planes are shorter than the configured size is refused before any coding
+     /// plane is allocated (65536 x 65536 would be 4 GiB of source and as much reconstruction).
+     #[test]
+@@ -527,4 +691,82 @@ mod tests {
          }
          assert!(!enc.encode_frame(&[128; 256], &[128; 64], &[128; 64], true).is_empty());
      }
