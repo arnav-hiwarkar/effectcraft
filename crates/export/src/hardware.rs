@@ -7,6 +7,8 @@
 //! hardware side returns is trusted: its configuration must show the picture that was asked for, and
 //! each sample is checked before it is written ([`Samples`]).
 
+mod headers;
+
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
 
@@ -16,6 +18,7 @@ use effectcraft_project::render_queue::{CodecProfile, FieldRender, OutputFormat,
 use effectcraft_raster::yuv::{Frame420, Yuv420};
 use effectcraft_time::FrameRate;
 
+use self::headers::Headers;
 use crate::encode::{Codes, Packet, VideoEncoder, planes_mismatch, tag_nclx_limited};
 use crate::{Cx, ExportError, Result};
 
@@ -165,6 +168,7 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
 pub(crate) struct Hardware<'a> {
     job: Box<dyn HardwareJob + 'a>,
     entry: SampleEntry,
+    headers: Headers,
     samples: Samples,
 }
 
@@ -176,7 +180,7 @@ impl<'a> Hardware<'a> {
             let lead = u64::from(reorder) * u64::from(r.rate[1]);
             if reorder > MAX_REORDER || lead > i32::MAX as u64 / 2 { Err(format!("it reorders {reorder} frames")) } else { Ok(e) }
         });
-        let mut entry = match entry {
+        let (mut entry, headers) = match entry {
             Ok(entry) => entry,
             Err(e) => {
                 let why = format!("the hardware encoder's codec configuration is not usable: {e}");
@@ -186,13 +190,21 @@ impl<'a> Hardware<'a> {
         };
         tag_nclx_limited(&mut entry, codes);
         let samples = Samples::new(r, reorder);
-        Ok(Hardware { job, entry, samples })
+        Ok(Hardware { job, entry, headers, samples })
     }
 }
 
 impl Hardware<'_> {
     fn checked(&mut self, packets: Vec<HardwarePacket>, last: bool) -> Result<Vec<Packet>> {
-        let checked = self.samples.check(packets).and_then(|p| if last { self.samples.complete().map(|()| p) } else { Ok(p) });
+        let checked = self.samples.check(packets).and_then(|packets| {
+            for packet in &packets {
+                self.headers.validate(&packet.data).map_err(|why| format!("invalid video slice header: {why}"))?;
+            }
+            if last {
+                self.samples.complete()?;
+            }
+            Ok(packets)
+        });
         checked.map_err(|why| {
             self.job.reject(&why);
             ExportError::Encode(why)
@@ -227,7 +239,10 @@ impl VideoEncoder for Hardware<'_> {
 }
 
 /// The sample entry of a configuration that shows the picture asked for.
-fn sample_entry(config: &[u8], r: &HardwareRequest) -> std::result::Result<SampleEntry, String> {
+fn sample_entry(config: &[u8], r: &HardwareRequest) -> std::result::Result<(SampleEntry, Headers), String> {
+    if config.first() != Some(&1) {
+        return Err("unknown codec configuration version".into());
+    }
     let (w, h) = (r.width as u16, r.height as u16);
     let same = |what: &str, got: (u32, u32), depth: (u32, u32), chroma: u32| {
         if got == (r.width, r.height) && depth == (8, 8) && chroma == 1 {
@@ -242,17 +257,18 @@ fn sample_entry(config: &[u8], r: &HardwareRequest) -> std::result::Result<Sampl
             let ([sps], [_, ..], 4) = (&c.sps[..], &c.pps[..], c.length_size) else {
                 return Err("it needs one SPS, a PPS and 4-byte NAL lengths".into());
             };
-            if c.pps.iter().any(|n| n.len() < 2 || n[0] & 0x9f != 8) {
+            if c.pps.iter().any(|n| n.len() < 2 || n[0] & 0x9f != 8 || n[0] & 0x60 == 0) {
                 return Err("its PPS is not one".into());
             }
-            let nal = sps.split_first().filter(|(b, _)| **b & 0x1f == 7).map(|(_, rest)| unescape_rbsp(rest)).ok_or("its SPS is not one")?;
+            let nal = sps.split_first().filter(|(b, _)| **b & 0x9f == 7 && **b & 0x60 != 0).map(|(_, rest)| unescape_rbsp(rest)).ok_or("its SPS is not one")?;
             let sps = craft_video::h264::decode::params::Sps::parse(&nal).map_err(|e| e.to_string())?;
             if sps.profile_idc != 100 || !sps.frame_mbs_only {
                 return Err(format!("profile {} where progressive High (100) was asked for", sps.profile_idc));
             }
             let (_, _, cw, ch) = sps.crop_rect();
             same("H.264", (cw, ch), (sps.bit_depth_luma, sps.bit_depth_chroma), sps.chroma_format_idc)?;
-            Ok(SampleEntry::avc(c, w, h))
+            let headers = Headers::avc(&c, sps, r)?;
+            Ok((SampleEntry::avc(c, w, h), headers))
         }
         HardwareCodec::Hevc => {
             let c = HevcConfig::parse(config).map_err(|e| e.to_string())?;
@@ -263,12 +279,13 @@ fn sample_entry(config: &[u8], r: &HardwareRequest) -> std::result::Result<Sampl
             if vps.iter().any(|n| n.len() < 3 || n[0] >> 1 != 32) || pps.iter().any(|n| n.len() < 3 || n[0] >> 1 != 34) {
                 return Err("its VPS or PPS is not one".into());
             }
+            let headers = Headers::hevc(&c, sps, r)?;
             let sps = HevcSps::parse(sps).map_err(|e| e.to_string())?;
             if sps.profile_idc != 1 || sps.tier {
                 return Err(format!("profile {} where Main (1), Main tier was asked for", sps.profile_idc));
             }
             same("HEVC", sps.picture_size, (sps.bit_depth_luma, sps.bit_depth_chroma), sps.chroma_format_idc)?;
-            Ok(SampleEntry::hevc(c, w, h))
+            Ok((SampleEntry::hevc(c, w, h), headers))
         }
     }
 }

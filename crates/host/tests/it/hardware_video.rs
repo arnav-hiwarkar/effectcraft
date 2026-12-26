@@ -146,7 +146,7 @@ impl StandIn {
         }
         // The other size of a helper that opens something else than it was asked for.
         let w = if self.is("other_size") { open.width + 16 } else { open.width };
-        let (config, delay, reorder);
+        let (mut config, delay, reorder);
         let encoder = match open.codec {
             Codec::H264 => {
                 let mut c = h264::EncoderConfig::new(w, open.height, open.rate[0], open.rate[1]);
@@ -175,6 +175,9 @@ impl StandIn {
                 Encoder::Hevc(Box::new(e))
             }
         };
+        if self.is("contradictory_profile") {
+            config[1] ^= 1;
+        }
         self.encoder = Some(encoder);
         say(&VideoReply::EncodeOpened { job: open.job, codec_config: base64(&config), delay, reorder: Some(reorder), hardware: false });
         self.open = Some(open);
@@ -243,6 +246,18 @@ impl StandIn {
                 "drops_one" if frame == Some(40) => ready.clear(),
                 "drops_the_last" if frame == Some(FRAMES - 1) => ready.clear(),
                 "swapped_times" => ready.iter_mut().for_each(|p| p.pts += 1),
+                // Right NAL lengths and first-slice flags, but no complete slice header.
+                "short_header" => {
+                    for p in &mut ready {
+                        let hevc = matches!(self.encoder, Some(Encoder::Hevc(_)));
+                        p.data = match (hevc, p.keyframe) {
+                            (false, true) => vec![0, 0, 0, 2, 0x65, 0x80],
+                            (false, false) => vec![0, 0, 0, 2, 0x41, 0x80],
+                            (true, true) => vec![0, 0, 0, 3, 0x26, 1, 0x80],
+                            (true, false) => vec![0, 0, 0, 3, 0x02, 1, 0x80],
+                        };
+                    }
+                }
                 "cut_sample" => ready.iter_mut().for_each(|p| p.data.truncate(p.data.len() - 1)),
                 "two_in_one" => ready.iter_mut().for_each(|p| p.data.extend(p.data.clone())),
                 _ => {}
@@ -493,6 +508,27 @@ fn after_the_first_frame_every_failure_ends_the_export_and_keeps_the_earlier_ren
         let path = dir.path().join("movie.mp4");
         export(&HardwareExporter::new(helper("crash_at_frame")), &module(OutputFormat::H264), &path, None, &mut |_| true).expect_err("crash");
         assert!(!path.exists());
+    });
+}
+
+#[test]
+fn invalid_headers_fall_back_only_before_submission() {
+    alone("invalid_headers_fall_back_only_before_submission", None, || {
+        for format in [OutputFormat::H264, OutputFormat::Hevc] {
+            let om = module(format);
+            effectcraft_helper_host::blocklist::clear();
+            let (dir, path) = earlier();
+            let want = software(&om, dir.path());
+            let result = export(&HardwareExporter::new(helper("contradictory_profile")), &om, &path, None, &mut |_| true).expect("software fallback");
+            let why = result.timing.expect("timing").encoder;
+            assert!(why.contains("software encoder") && why.contains("codec configuration"), "{why}");
+            assert!(std::fs::read(&path).expect("movie") == want);
+
+            let (dir, path) = earlier();
+            let why = export(&HardwareExporter::new(helper("short_header")), &om, &path, None, &mut |_| true).expect_err("decoder needs a real header");
+            assert!(why.contains("invalid video slice header"), "{why}");
+            only_the_earlier_render(dir.path(), &path, "short header");
+        }
     });
 }
 

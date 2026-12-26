@@ -14,7 +14,7 @@ effectcraft-time = { workspace = true }
 effectcraft-project = { workspace = true }
 effectcraft-raster = { workspace = true }
 effectcraft-render = { workspace = true }
-craft-video = { workspace = true }
+craft-video = { workspace = true, features = ["hevc-decode"] }
 craft-audio = { workspace = true }
 craft-media = { workspace = true }
 craft-gif = { workspace = true }
