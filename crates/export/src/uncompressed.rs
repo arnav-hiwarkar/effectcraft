@@ -7,6 +7,8 @@
 //! A R G B / R G B order, and each row is padded to an even number of bytes (only depth 24 at odd
 //! widths needs it).
 
+use std::sync::Arc;
+
 use craft_media::isobmff::{CodecConfig, FourCc, SampleEntry, VideoParams};
 use rayon::prelude::*;
 
@@ -82,6 +84,33 @@ impl VideoEncoder for Raw {
         Input::Rgba8
     }
 
+    fn take_sample(&self, pixels: &mut Arc<Pixels>) -> Option<Packet> {
+        // ARGB has exactly the RGBA allocation's stride. Do not keep spare
+        // capacity alive in the mux, or disturb a held or cached picture.
+        if !self.alpha {
+            return None;
+        }
+        let row = self.row_bytes();
+        let size = row.checked_mul(self.h as usize)?;
+        let Pixels::Rgba(rgba) = Arc::get_mut(pixels)? else { return None };
+        if rgba.len() != size || rgba.capacity() != size {
+            return None;
+        }
+        let mut data = std::mem::take(rgba);
+        data.par_chunks_exact_mut(row).with_min_len(8).for_each(|line| {
+            // Clear margins already have the right order. Zero alpha alone
+            // is insufficient: straight colour may still carry RGB.
+            let (blocks, tail) = line.as_chunks::<64>();
+            if blocks.iter().any(|b| b != &[0; 64]) || tail.iter().any(|&v| v != 0) {
+                for pixel in line.as_chunks_mut::<4>().0 {
+                    let [r, g, b, a] = *pixel;
+                    *pixel = [a, r, g, b];
+                }
+            }
+        });
+        Some(Packet { data, key: true, cto: 0 })
+    }
+
     fn encode(&mut self, pixels: &Pixels, _index: u64) -> Result<Vec<Packet>> {
         let Pixels::Rgba(rgba) = pixels else {
             return Err(ExportError::Encode("uncompressed video requires RGBA".into()));
@@ -136,6 +165,24 @@ mod tests {
         let CodecConfig::Unknown { raw, .. } = e.codec else { panic!("raw entry") };
         assert_eq!(raw.len(), 78);
         assert_eq!(&raw[74..76], &32u16.to_be_bytes());
+    }
+
+    #[test]
+    fn declining_a_raw_transfer_leaves_the_original_input_for_the_borrowed_encoder() {
+        let raw = Raw::new(3, 1, true).unwrap();
+        let rgb = Raw::new(3, 1, false).unwrap();
+        let mut exact = Arc::new(Pixels::Rgba((0..12).collect()));
+        assert!(rgb.take_sample(&mut exact).is_none());
+        let observer = Arc::downgrade(&exact);
+        assert!(raw.take_sample(&mut exact).is_none());
+        assert!(matches!(&*observer.upgrade().unwrap(), Pixels::Rgba(bytes) if bytes.iter().copied().eq(0u8..12)));
+        for (len, capacity) in [(11, 11), (13, 13), (12, 24)] {
+            let mut bytes = Vec::with_capacity(capacity);
+            bytes.resize(len, 17);
+            let mut input = Arc::new(Pixels::Rgba(bytes));
+            assert!(raw.take_sample(&mut input).is_none());
+            assert!(matches!(&*input, Pixels::Rgba(bytes) if bytes.len() == len && bytes.iter().all(|&v| v == 17)));
+        }
     }
 
     #[test]
