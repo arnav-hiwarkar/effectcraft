@@ -1416,8 +1416,8 @@ impl<'a> Renderer<'a> {
     }
 }
 
-/// Where an adjustment layer acts: the alpha of `image`, at its origin on the canvas, and
-/// nowhere else.
+/// A placed image with transparent black outside its canvas window.
+/// Adjustment layers use its alpha, while track mattes may use RGB too.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Coverage {
     pub(crate) image: Image,

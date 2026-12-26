@@ -92,7 +92,12 @@ pub fn scene_of(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u32)) ->
 
 /// Rasterise one scene (GPU when available, else CPU) and resolve it.
 fn raster_resolved(r: &Renderer, s: &Scene) -> Resolved {
-    let target = r.active_accel().and_then(|a| a.raster_3d(s)).filter(|t| t.width == s.width && t.height == s.height);
+    let target = r.active_accel().and_then(|a| a.raster_3d(s)).filter(|t| {
+        t.width == s.width
+            && t.height == s.height
+            && t.color.len() == t.depth.len()
+            && (t.width as usize).checked_mul(t.height as usize) == Some(t.color.len())
+    });
     Resolved::raster(s, target)
 }
 
@@ -211,13 +216,21 @@ fn render_window(p: &Prepared) -> Option<Resolved> {
 /// depth is the nearest over the samples. The whole run goes to the accelerator when it
 /// implements [`crate::Accelerator::render_3d`].
 pub(crate) fn render_layers(r: &Renderer, ctx: &EvalCtx, layers: &[&Layer], out: (u32, u32)) -> Option<(Image, Vec<f32>)> {
+    let frame = layer_window(r, ctx, layers, out)?.expand(out);
+    Some((frame.image, frame.depth))
+}
+
+fn layer_window(r: &Renderer, ctx: &EvalCtx, layers: &[&Layer], out: (u32, u32)) -> Option<Resolved> {
     let p = Prepared::new(r, ctx, layers, out);
     if let Some(a) = r.active_accel()
         && let Some(res) = a.render_3d(&p)
+        && res.as_ref().is_none_or(|(img, depth)| {
+            (img.width, img.height) == out && img.data.len() == depth.len() && (out.0 as usize).checked_mul(out.1 as usize) == Some(depth.len())
+        })
     {
-        return res;
+        return res.map(Resolved::whole);
     }
-    render_prepared(&p)
+    render_window(&p)
 }
 
 /// The run as one prepared scene for an accelerator's compositor when it can be composited
@@ -354,22 +367,17 @@ pub(crate) fn draw_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], canvas: &mut
         return;
     }
     for l in far_to_near(r, ctx, special) {
-        let Some((mut iso, depth)) = render_layers(r, ctx, &[l], out) else { continue };
+        let Some(mut iso) = layer_window(r, ctx, &[l], out) else { continue };
         if let Some((m, md)) = &main {
-            iso.data.par_iter_mut().zip(depth.par_iter()).zip(m.data.par_iter().zip(md.par_iter())).for_each(|((p, z), (q, mz))| {
-                if *mz < *z - 0.01 * z.abs().max(1.0) {
-                    let k = 1.0 - q[3].clamp(0.0, 1.0);
-                    for c in p.iter_mut() {
-                        *c *= k;
-                    }
-                }
-            });
+            iso.occlude(m, md);
         }
-        // A 3D matte layer is drawn through the camera too.
+        // An inactive 3D provider is an empty window, distinct from a 2D
+        // provider that still needs placement. Inversion keeps its exterior.
         let matte3d = solo_matte(ctx, l).map(|(solo, active)| {
-            if active { render_layers(r, ctx, &[&solo], out).map(|(i, _)| i).unwrap_or_else(|| Image::new(out.0, out.1)) } else { Image::new(out.0, out.1) }
+            let mask = if active { layer_window(r, ctx, &[&solo], out) } else { None };
+            mask.unwrap_or_else(|| Resolved::clear((0, 0))).coverage()
         });
-        r.composite_iso_with(ctx, l, iso, canvas, 1.0, matte3d);
+        r.composite_projected(ctx, l, iso.coverage(), canvas, matte3d);
     }
 }
 

@@ -3,6 +3,7 @@
 //! infinite depth. Keep that exterior implicit through the shutter sum.
 
 use super::{Image, Scene, Target, raster, resolve};
+use crate::layers::Coverage;
 use rayon::prelude::*;
 
 pub(super) struct Resolved {
@@ -40,6 +41,28 @@ impl Resolved {
         let mut full = Self::clear(out);
         self.write(&mut full, None);
         full
+    }
+
+    pub fn coverage(self) -> Coverage {
+        Coverage::at(self.image, self.x, self.y)
+    }
+
+    /// The main scene remains in canvas coordinates. Outside this window
+    /// the special layer has infinite depth and cannot be occluded.
+    pub fn occlude(&mut self, main: &Image, main_depth: &[f32]) {
+        let (left, top, stride) = (self.x as usize, self.y as usize, main.width as usize);
+        let width = self.image.width.max(1) as usize;
+        self.image.rows_mut().zip(self.depth.par_chunks(width)).for_each(|((j, row), depth)| {
+            let start = (top + j) * stride + left;
+            for (i, (p, z)) in row.iter_mut().zip(depth).enumerate() {
+                if main_depth[start + i] < *z - 0.01 * z.abs().max(1.0) {
+                    let k = 1.0 - main.data[start + i][3].clamp(0.0, 1.0);
+                    for c in p.iter_mut() {
+                        *c *= k;
+                    }
+                }
+            }
+        });
     }
 
     /// A single exposure must copy even signed zero and nonfinite depths

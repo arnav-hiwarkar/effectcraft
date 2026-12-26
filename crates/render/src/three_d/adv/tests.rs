@@ -1195,6 +1195,59 @@ fn track_mattes_in_advanced_3d() {
 }
 
 #[test]
+fn projected_layers_keep_canvas_coordinates_for_2d_and_3d_mattes() {
+    use effectcraft_color::BlendMode;
+    use effectcraft_project::{MatteKind, TrackMatte};
+
+    let size = (121, 91);
+    for projected in [false, true] {
+        let (mut p, cid) = project(size.0, size.1);
+        let fill = solid(&mut p, [0.8, 0.4, 0.7], 39, 25);
+        let provider = solid(&mut p, [0.1, 0.6, 0.9], 21, 17);
+        add(&mut p, cid, LayerSource::Solid { item: fill }, |l| {
+            l.switches.three_d = true;
+            set(l, "transform/position", Value::Vec3([73.25, 48.5, 0.0]));
+            set(l, "transform/anchor", Value::Vec3([19.5, 12.5, 0.0]));
+        });
+        add(&mut p, cid, LayerSource::Solid { item: provider }, |l| {
+            l.switches.three_d = projected;
+            l.switches.video = false;
+            set(l, "transform/position", Value::Vec3([62.75, 43.0, 0.0]));
+            set(l, "transform/anchor", Value::Vec3([10.5, 8.5, 0.0]));
+        });
+        let r = Renderer::new(&p, &NoFootage, Default::default());
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+        let mut layer = ctx.comp.layers[1].clone();
+        let full = |l: &Layer| {
+            let layers = [l];
+            let plan = Prepared::new(&r, &ctx, &layers, size);
+            let (mut image, _) = render_cpu(&plan.scene(0));
+            if !plan.linear {
+                encode(&mut image);
+            }
+            image
+        };
+        let crop = layer_window(&r, &ctx, &[&layer], size).unwrap();
+        assert!(crop.x > 0 && crop.y > 0 && !crop.image.is_empty());
+        for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
+            layer.track_matte = Some(TrackMatte { layer: ctx.comp.layers[0].id, kind });
+            for mode in [BlendMode::Screen, BlendMode::Dissolve, BlendMode::StencilAlpha] {
+                layer.blend_mode = mode;
+                layer.preserve_transparency = mode == BlendMode::Screen;
+                let mut actual = Image::filled(size.0, size.1, [0.15, 0.1, 0.25, 0.6]);
+                let mut expected = actual.clone();
+                let mask = solo_matte(&ctx, &layer).map(|(solo, _)| full(&solo));
+                r.composite_iso_with(&ctx, &layer, full(&layer), &mut expected, 1.0, mask);
+                draw_run(&r, &ctx, &[&layer], &mut actual);
+                for (i, (a, b)) in actual.data.iter().zip(&expected.data).enumerate() {
+                    assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "{projected} {kind:?} {mode:?} at {i}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn collapsed_precomps_join_the_advanced_3d_scene() {
     // A cube in a nested (Classic 3D) comp, collapsed into an Advanced 3D comp: the cube is
     // real geometry lit by the parent's light, not a flat card of the nested comp (which, being

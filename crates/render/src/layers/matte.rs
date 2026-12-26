@@ -52,15 +52,27 @@ impl Renderer<'_> {
             };
             limited.unwrap_or_else(|| self.whole_landing(size, pl, buf, 1.0).0)
         };
-        let r = fill.rect();
-        let bounds = [r.x0.saturating_sub(mask.x), r.y0.saturating_sub(mask.y), r.x1.saturating_sub(mask.x), r.y1.saturating_sub(mask.y)];
-        if !matte_bounds_safe(&mask.image, drawn, bounds) {
-            // Zero times NaN can change pixels beyond the fill's landing.
-            fill.image = fill.image.crop(-i64::from(fill.x), -i64::from(fill.y), size.0, size.1);
-            (fill.x, fill.y) = (0, 0);
-        }
-        fill.multiply(&mask, kind);
+        fill.masked_by(&mask, kind, drawn, size);
         Isolation::Crop(fill)
+    }
+
+    /// A special Advanced 3D layer has already taken its opacity and
+    /// occlusion. Its provider can be another camera window or a 2D warp.
+    pub(crate) fn composite_projected(&self, ctx: &EvalCtx, layer: &Layer, mut fill: Coverage, canvas: &mut Image, projected: Option<Coverage>) {
+        let size = (canvas.width, canvas.height);
+        let whole = layer.blend_mode.is_stencil()
+            || (layer.preserve_transparency && (fill.image.width, fill.image.height) != size && !canvas.data.par_iter().all(|p| p[3].is_finite()));
+        if whole {
+            fill.expand(size);
+        }
+        if let Some((m, kind)) = self.track_matte(ctx, layer) {
+            let (mask, drawn) = match projected {
+                Some(mask) => (mask, None),
+                None => self.mask_landing(ctx, m, size, Some(fill.rect())),
+            };
+            fill.masked_by(&mask, kind, drawn, size);
+        }
+        self.blend_matted_crop(layer, fill, canvas, 1.0);
     }
 
     fn mask_landing(&self, ctx: &EvalCtx, m: &Layer, size: (u32, u32), limit: Option<PxRect>) -> (Coverage, Option<[u32; 4]>) {
@@ -141,6 +153,27 @@ fn can_limit(pl: &Placement, buf: &Buf, opacity: f32) -> bool {
 }
 
 impl Coverage {
+    pub(crate) fn at(image: Image, x: u32, y: u32) -> Self {
+        Self { image, x, y }
+    }
+
+    fn expand(&mut self, size: (u32, u32)) {
+        if (self.image.width, self.image.height) != size {
+            self.image = self.image.crop(-i64::from(self.x), -i64::from(self.y), size.0, size.1);
+            (self.x, self.y) = (0, 0);
+        }
+    }
+
+    fn masked_by(&mut self, mask: &Self, kind: MatteKind, drawn: Option<[u32; 4]>, size: (u32, u32)) {
+        let r = self.rect();
+        let bounds = [r.x0.saturating_sub(mask.x), r.y0.saturating_sub(mask.y), r.x1.saturating_sub(mask.x), r.y1.saturating_sub(mask.y)];
+        if !matte_bounds_safe(&mask.image, drawn, bounds) {
+            // Zero times NaN can change pixels beyond the fill's landing.
+            self.expand(size);
+        }
+        self.multiply(mask, kind);
+    }
+
     fn multiply(&mut self, mask: &Self, kind: MatteKind) {
         let (dx, dy) = (i64::from(self.x) - i64::from(mask.x), i64::from(self.y) - i64::from(mask.y));
         let inverted = matches!(kind, MatteKind::AlphaInverted | MatteKind::LumaInverted);
