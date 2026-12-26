@@ -783,7 +783,7 @@ mod tests {
             let size = (Channels::Rgb, comp.width, comp.height);
             let frames = block_on(cx.movie_frames(comp, vec![0, 1, 2], &held, size, input));
             let tiled = held.last.lock().unwrap().as_ref().is_some_and(|p| matches!(p.proof, Some(Proof::Tiles(..))));
-            assert_eq!(tiled, crate::switch::Exact::Tiles.on());
+            assert_eq!(tiled, crate::switch::Exact::Tiles.allowed());
             let mut full = cx.renderer();
             full.cache = None;
             for (k, actual) in frames.iter().enumerate() {

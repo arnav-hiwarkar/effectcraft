@@ -4,7 +4,6 @@
 //! too, which wins when it is set: `1` turns that feature on, anything else turns it off. Every one
 //! of them is meant to leave the exported file as it would be without it. Features that change the
 //! file, the quality or the memory limits are not here and keep their own variables.
-//! Native movie tiles default on for eligible sources. Both switches can opt out.
 
 /// Features that must not change what is exported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,33 +59,38 @@ impl Exact {
     }
 
     pub fn on(self) -> bool {
-        let read = |name| std::env::var_os(name).map(|v| v == "1");
-        !cfg!(target_arch = "wasm32") && self.decide(read(self.variable()), read("EFFECTCRAFT_TESSERA"))
+        self.configured(false)
     }
 
-    fn decide(self, own: Option<bool>, all: Option<bool>) -> bool {
-        own.or(all).unwrap_or(self == Self::Tiles)
+    /// For a part of the feature that relies on nothing but what every export relies on already: on,
+    /// unless the feature or all of them are turned off.
+    pub fn allowed(self) -> bool {
+        self.configured(true)
     }
+
+    fn configured(self, default: bool) -> bool {
+        let read = |name| std::env::var_os(name).map(|v| v == "1");
+        !cfg!(target_arch = "wasm32") && decide(read(self.variable()), read("EFFECTCRAFT_TESSERA"), default)
+    }
+}
+
+fn decide(own: Option<bool>, all: Option<bool>, default: bool) -> bool {
+    own.or(all).unwrap_or(default)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Exact;
+    use super::decide;
 
     #[test]
     fn a_features_own_variable_wins_over_the_switch_for_all() {
-        let decide = |own, all| Exact::Holds.decide(own, all);
-        assert!(!decide(None, None));
-        assert!(decide(None, Some(true)));
-        assert!(!decide(Some(false), Some(true)));
-        assert!(decide(Some(true), Some(false)));
-    }
-
-    #[test]
-    fn automatic_tiles_respect_group_and_individual_opt_outs() {
-        assert!(Exact::Tiles.decide(None, None));
-        assert!(!Exact::Tiles.decide(None, Some(false)));
-        assert!(!Exact::Tiles.decide(Some(false), Some(true)));
-        assert!(Exact::Tiles.decide(Some(true), Some(false)));
+        assert!(!decide(None, None, false));
+        assert!(decide(None, None, true));
+        assert!(!decide(None, Some(false), true));
+        for default in [false, true] {
+            assert!(decide(None, Some(true), default));
+            assert!(!decide(Some(false), Some(true), default));
+            assert!(decide(Some(true), Some(false), default));
+        }
     }
 }

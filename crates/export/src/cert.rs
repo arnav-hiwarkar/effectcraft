@@ -353,14 +353,18 @@ fn generated_source(job: &Job<'_>, comp: &Comp) -> bool {
 // Tile geometry is on the native grid. Exposure proofs may instead work
 // at preview scale, but still require an uncropped canvas.
 fn generated_inputs(job: &Job<'_>, comp: &Comp) -> bool {
-    job.settings.resolution == 1.0 && job.settings.effective_scale(comp) == 1.0 && generated_base(job, comp)
+    job.settings.resolution == 1.0 && job.settings.effective_scale(comp) == 1.0 && generated_pixels(job, comp)
 }
 
 fn generated_settings(job: &Job<'_>, comp: &Comp) -> bool {
-    job.options.hardware.is_none() && !job.output.crop.enabled && generated_base(job, comp)
+    !job.output.crop.enabled && generated_base(job, comp)
 }
 
 fn generated_base(job: &Job<'_>, comp: &Comp) -> bool {
+    job.options.hardware.is_none() && generated_pixels(job, comp)
+}
+
+fn generated_pixels(job: &Job<'_>, comp: &Comp) -> bool {
     let settings = job.settings;
     let color = &job.project.settings;
     let rate = comp.frame_rate;
@@ -649,6 +653,8 @@ enum MovieProof {
     Planes,
     Splice,
     PrivateTrack,
+    /// Every active pose is compared before the private HEVC writer's fixed geometry.
+    Durations,
     // Incomplete until exposure::for_cycle refines every shutter.
     CycleCenters,
 }
@@ -672,13 +678,24 @@ impl ExactBatch {
     /// packets. The writer checks the draw logs before using the pictures
     /// and mixes independent audio layers on the original clock.
     pub(crate) fn for_private_track(cx: &crate::Cx<'_>, frames: &[u64]) -> Option<Self> {
-        Self::for_durations(cx, None, frames)
+        Self::for_movie(cx, None, frames, MovieProof::PrivateTrack)
     }
 
     /// The duration writer never captures or consumes CFR packets. Like a
     /// splice, it mixes independent audio layers on the original clock.
     pub(crate) fn for_durations(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64]) -> Option<Self> {
-        Self::for_movie(cx, previous, frames, MovieProof::PrivateTrack)
+        if cx.options.hardware.is_some() && cx.hardware_open_refused.get().is_none() {
+            return None;
+        }
+        // Retain the existing visibility proof only on its original byte canvas.
+        let comp = cx.comp()?;
+        let whole_pose = cx.options.hardware.is_some()
+            || cx.output.crop.enabled
+            || cx.project.settings.bit_depth != BitDepth::Bpc8
+            || cx.job.project.settings.bit_depth != BitDepth::Bpc8
+            || comp.layers.iter().any(|l| l.track_matte.is_some() || l.preserve_transparency);
+        let proof = if whole_pose { MovieProof::Durations } else { MovieProof::PrivateTrack };
+        Self::for_movie(cx, previous, frames, proof)
     }
 
     pub(crate) fn for_splice(cx: &crate::Cx<'_>, frames: &[u64]) -> Option<Self> {
@@ -707,7 +724,19 @@ impl ExactBatch {
         let comp = job.project.comp(job.comp)?;
         // Only complete equal canvases survive the same fixed output resize.
         // Never scale an affine footprint, a hidden region or a splice proof.
-        let plan = if proof == MovieProof::PrivateTrack || (proof == MovieProof::Planes && job.output.resize.enabled) {
+        let plan = if proof == MovieProof::Durations {
+            if cx.deferred()
+                || cx.frame_times.is_some()
+                || !(1..=MAX_LAYERS).contains(&comp.layers.len())
+                || job.settings.resolution != 1.0
+                || job.settings.effective_scale(comp) != 1.0
+                || !generated_pixels(job, comp)
+            {
+                return None;
+            }
+            let plan = ExportPlan::compile(job).ok()?;
+            (plan.render_depth() == cx.project.settings.bit_depth).then_some(plan)?
+        } else if proof == MovieProof::PrivateTrack || (proof == MovieProof::Planes && job.output.resize.enabled) {
             if cx.deferred()
                 || cx.frame_times.is_some()
                 || !(1..=MAX_LAYERS).contains(&comp.layers.len())
@@ -728,16 +757,15 @@ impl ExactBatch {
         if frames.is_empty() || frames.len() > MAX_FRAMES as usize || !job.output.format.is_movie() {
             return None;
         }
-        // Only whole-group replay can use this proof. No individual layer
-        // is eligible for reuse based on its own position or coverage.
-        let linked = kind == MovieProof::Splice && comp.layers.iter().any(|l| l.track_matte.is_some() || l.preserve_transparency);
+        // A matte needs the complete stack, including a hidden provider.
+        let linked = matches!(kind, MovieProof::Splice | MovieProof::Durations) && comp.layers.iter().any(|l| l.track_matte.is_some() || l.preserve_transparency);
         let mut inputs = Vec::new();
         inputs.try_reserve_exact(comp.layers.len()).ok()?;
         for (i, layer) in comp.layers.iter().enumerate() {
             if cancelled(job.options.stop) || comp.layers.iter().take(i).any(|l| l.id == layer.id) {
                 return None;
             }
-            if matches!(kind, MovieProof::Splice | MovieProof::PrivateTrack) && soundtrack(job, layer) {
+            if matches!(kind, MovieProof::Splice | MovieProof::PrivateTrack | MovieProof::Durations) && soundtrack(job, layer) {
                 continue;
             }
             let supported = if kind == MovieProof::CycleCenters { cycle_layer(comp, layer) } else if linked { linked_layer(comp, layer) } else { independent(layer) };
@@ -780,7 +808,8 @@ impl ExactBatch {
         }
         // A hidden provider still determines the consumer's mask. Preserve
         // Transparency and Screen also depend on the accumulated backdrop.
-        let hidden = if linked || kind == MovieProof::CycleCenters { vec![0; times.len()] } else { visibility::hidden_positions(job, comp, &times)? };
+        let complete = linked || matches!(kind, MovieProof::CycleCenters | MovieProof::Durations);
+        let hidden = if complete { vec![0; times.len()] } else { visibility::hidden_positions(job, comp, &times)? };
         let mut slots = vec![0; times.len()];
         let mut distinct = Vec::with_capacity(times.len());
         for (bit, layer, position, opacity, tint, rotation) in inputs {
@@ -812,7 +841,7 @@ impl ExactBatch {
                         None => 0,
                     };
                     let alpha = percent(opacity)?;
-                    let keep_position = linked || kind == MovieProof::CycleCenters || (covered & bit == 0 && alpha != 0.0f64.to_bits());
+                    let keep_position = complete || (covered & bit == 0 && alpha != 0.0f64.to_bits());
                     Some((keep_position.then(|| p.map(f64::to_bits)), alpha, amount, angle))
                 } else {
                     None

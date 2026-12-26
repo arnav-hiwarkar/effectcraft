@@ -1,8 +1,10 @@
 # One switch for the exact features
 
 **Unmeasured. No speed claim.** Native movie tiles default on for eligible
-generated stacks. Set `EFFECTCRAFT_TESSERA_TILES=0` to disable only tiles or
-`EFFECTCRAFT_TESSERA=0` to disable the group unless individually overridden.
+generated stacks. Eligible strict RGB frames in the same parallel group pass
+also share a draw when their picture keys match. Set `EFFECTCRAFT_TESSERA_TILES=0`
+or `EFFECTCRAFT_TESSERA_HOLDS=0` to disable either feature independently.
+`EFFECTCRAFT_TESSERA=0` disables the group unless individually overridden.
 
 `EFFECTCRAFT_TESSERA=1` turns on, for one process, the export features that are meant to leave the
 file unchanged: exact holds, card holds, tiles, affine holds, the effect plan, the AAC worker,
@@ -12,7 +14,14 @@ HEVC and AV1 period replay, group repeats, sequence repeats, PNG cycles and matt
 
 Not in it, on purpose:
 
-* the CPU sink (`EFFECTCRAFT_TESSERA_SINK`), which can run alongside card holds but still needs paired measurements
+* the CPU sink (`EFFECTCRAFT_TESSERA_SINK`), which can run alongside card holds but still needs paired measurements.
+  With this variable unset, native deep RGB Main10 planar jobs on a settled CPU can pack cropped or
+  high-quality resized frames directly. Set it to `0` to compare with staged packing or `1` to also
+  enable the broader sink experiment. The encoder timing label counts successful direct Main10 packs,
+  including repeated work in separate passes. Unsupported geometry still uses staged packing.
+  Eligible strict software HEVC jobs can also pack [byte rows](sink.md) directly at native
+  even geometry. The encoder description counts successful row packs. Setting the sink to
+  `0` disables both automatic paths. The umbrella opt-out also disables automatic HEVC byte rows.
 * parallel image sequences, which lost on 16-bit PNG and have no wide measurement
 * splice replay, even groups, encoder priors, saliency, AV1 holds and PNG levels, which change the file
 * GPU switches and the memory and process budgets, which need their own trials
@@ -24,9 +33,14 @@ The app attaches a GPU, layer caches and, by default, a disk cache to every expo
 |Feature|Runs in such a job|
 |---|---|
 |Exact holds, one stream|Yes, once the job has settled on the CPU. Each reused picture passes on the record of the files it was drawn from.|
+<<<<<<< HEAD
 |Exact holds, parallel groups|Yes, on the CPU and on the GPU, for any comp. The frames that one pass asks for are grouped by the renderer's picture key and each picture is drawn once. 4:2:0 encoder input only, so not ProRes or VP9 with alpha.|
 |Tiles|Yes for CPU-generated RGB movie pictures, including unconnected audio tracks. GPU-selected pictures retain the regular renderer.|
 |Card holds|Yes on eligible card jobs.|
+=======
+|Exact holds, parallel groups|Settled CPU or GPU jobs with strict footage and undithered RGB-to-4:2:0 input can group a pass by picture key. Missing keys require their own draws. Per-frame logging, ProRes and VP9 with alpha stay on the ordinary path.|
+|Tiles, card holds|Yes, on the same terms.|
+>>>>>>> 6431e6ad245f4471cb6008f0493bb457ff080175
 |Sequence repeats|Yes, for strict CPU image sequences with a disk cache. Each hit needs a file already stored in an earlier batch of this job.|
 |Group repeats|Yes, and only there: they need the disk cache. With a settled CPU renderer or a single GPU encoding lane.|
 |Affine holds|Yes for movies settled on the CPU. The held picture carries its file record across batches.|

@@ -318,6 +318,32 @@ fn irregular_returns_keep_every_transition_and_match_a_refused_packet_budget() {
     let layer = &mut c.layers[0];
     (layer.in_point, layer.out_point) = (RATE.tick_of(0), c.duration);
     layer.props.prop_mut("transform/opacity").unwrap().keys = keys;
+    compare_returns(&project, comp, frames, 64, 3, "duration proof by event boundaries");
+}
+
+#[test]
+fn an_unrelated_intro_does_not_disable_later_pose_reuse() {
+    use effectcraft_project::{Keyframe, Value};
+
+    let (mut project, comp) = pulse();
+    let c = project.comp_mut(comp).unwrap();
+    let mut frames = 0;
+    let mut keys = Vec::new();
+    // Nine unique intro poses evict every initial candidate. The later
+    // alternation reuses the vacated slots across two batch boundaries.
+    for run in 0..120 {
+        let opacity = if run < 9 { 5.0 + 10.0 * f64::from(run) } else if run % 2 == 0 { 0.0 } else { 100.0 };
+        keys.push(Keyframe::new(RATE.tick_of(frames), Value::Scalar(opacity)).hold());
+        frames += 8 + i64::from(run % 3);
+    }
+    c.duration = RATE.tick_of(frames);
+    let layer = &mut c.layers[0];
+    (layer.in_point, layer.out_point) = (RATE.tick_of(0), c.duration);
+    layer.props.prop_mut("transform/opacity").unwrap().keys = keys;
+    compare_returns(&project, comp, frames, 120, 11, "duration proof by sampled frames");
+}
+
+fn compare_returns(project: &Project, comp: ItemId, frames: i64, runs: u64, poses: u64, proof: &str) {
     let dir = tempfile::tempdir().unwrap();
     let cache = DiskCache::open(dir.path().join("cache"), 1 << 24).unwrap();
     let mut output = OutputModule::for_format(OutputFormat::Hevc);
@@ -326,7 +352,7 @@ fn irregular_returns_keep_every_transition_and_match_a_refused_packet_budget() {
     let render = |budget, name: &str| {
         let path = dir.path().join(name);
         let job = Job {
-            project: &project,
+            project,
             comp,
             settings: &RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
             output: &output,
@@ -350,7 +376,7 @@ fn irregular_returns_keep_every_transition_and_match_a_refused_packet_budget() {
         ))
         .unwrap();
         let (encoded, written, _) = counts.unwrap();
-        assert!(report.timing.encoder.contains("duration proof by event boundaries"));
+        assert!(report.timing.encoder.contains(proof));
         assert_eq!(report.frames, frames as u64);
         let file = File::open(&path).unwrap();
         let movie = open(&file).unwrap();
@@ -366,8 +392,8 @@ fn irregular_returns_keep_every_transition_and_match_a_refused_packet_budget() {
     };
     let (fresh, expected) = render(1, "fresh.mp4");
     let (reused, actual) = render(1 << 20, "returns.mp4");
-    assert_eq!(fresh, 64, "each run must encode again when the packet cannot fit");
-    assert_eq!(reused, 3, "one fresh encode per distinct pose");
+    assert_eq!(fresh, runs, "each run must encode again when the packet cannot fit");
+    assert_eq!(reused, poses, "one fresh encode per distinct pose");
     assert_eq!(actual, expected);
 }
 
@@ -433,4 +459,88 @@ fn event_proof_keeps_a_one_frame_insert_and_declines_keyed_interior_motion() {
         .map(|i| Keyframe::new(RATE.tick_of(i) - offset, Value::Scalar(if i % 2 == 0 { 100.0 } else { 0.0 })).hold())
         .collect();
     assert!(classify(&project).0.is_none());
+}
+
+#[test]
+fn refused_hardware_preserves_a_hidden_matte_pulse_after_deep_crop() {
+    use crate::{HardwareJob, HardwareRefusal, HardwareRequest, HardwareVideo};
+    use effectcraft_project::render_queue::{Crop, Resize, ResizeQuality};
+    use effectcraft_project::{BitDepth, MatteKind, TrackMatte};
+    use std::sync::atomic::AtomicBool;
+
+    struct Refuse;
+    impl HardwareVideo for Refuse {
+        fn open<'a>(&'a self, _: &HardwareRequest, _: Option<&'a AtomicBool>) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+            Err(HardwareRefusal::Declined("test provider unavailable".into()))
+        }
+    }
+
+    let (mut project, comp) = pulse();
+    project.settings.bit_depth = BitDepth::Bpc32;
+    // Only the provider changes visibility, with its video switch off.
+    let scene = project.comp(comp).unwrap().clone();
+    let mut paint = build::layer(&mut project, &scene, "Paint", scene.layers[0].source.clone(), (64, 48), None);
+    paint.track_matte = Some(TrackMatte { layer: scene.layers[0].id, kind: MatteKind::Alpha });
+    let live = project.comp_mut(comp).unwrap();
+    live.layers[0].switches.video = false;
+    live.layers.push(paint);
+    let mut output = OutputModule::for_format(OutputFormat::Hevc);
+    output.codec.rate_control = RateControlMode::Quality;
+    output.codec.profile = CodecProfile::Main10;
+    output.audio = AudioOutput::Off;
+    output.crop = Crop { enabled: true, top: 1, left: -3, right: 1, bottom: -3, ..Default::default() };
+    output.resize = Resize { enabled: true, width: 65, height: 49, lock_aspect: false, quality: ResizeQuality::High };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("deep-holds.mp4");
+    let job = Job {
+        project: &project,
+        comp,
+        settings: &RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
+        output: &output,
+        path: path.to_str().unwrap(),
+        expr: None,
+        footage: &NoFootage,
+        accel: None,
+        nested_switches: true,
+        sink: None,
+        options: JobOptions { strict_footage: true, hardware: Some(&Refuse), ..Default::default() },
+    };
+    {
+        let cx = crate::Cx::new(&job);
+        // A diagnostic from a refused submit is insufficient. Only a fresh
+        // open refusal before speculative rendering permits the private writer.
+        cx.note_hardware(Err("before first frame dispatch".into()));
+        assert!(crate::cert::ExactBatch::for_durations(&cx, None, &[0]).is_none());
+    }
+    let mut counts = None;
+    let report = block_on(export_with_setup(
+        &job,
+        &mut |_| true,
+        RateReuse::Whole,
+        false,
+        Fanout::default(),
+        |cx| cx.hevc_vfr = Some(Default::default()),
+        |cx| {
+            assert!(cx.hardware_open_refused.get().is_some());
+            assert!(crate::cert::ExactBatch::for_private_track(cx, &[0, 1]).is_none());
+            counts = cx.hevc_vfr.as_ref().unwrap().get().copied();
+        },
+    ))
+    .unwrap();
+    let (encodes, samples, _) = counts.expect("duration writer admitted after open refusal");
+    assert_eq!(encodes, 3);
+    assert!(samples < report.frames);
+    let file = File::open(&path).unwrap();
+    let movie = open(&file).unwrap();
+    let track = &movie.tracks[0];
+    assert_eq!(track.samples.len() as u64, samples);
+    let pulse = track.samples.iter().find(|s| s.pts == RED * RATE.den).unwrap();
+    assert_eq!(i64::from(pulse.duration), RATE.den);
+    let footage = effectcraft_media::probe(&path).unwrap();
+    let pool = MediaPool::new();
+    for k in [RED - 1, RED, RED + 1, RED] {
+        let image = pool.frame_at(&footage, RATE.tick_of(k)).unwrap();
+        let pixel = image.data[image.idx(32, 24)];
+        assert_eq!(pixel[0] > pixel[2], k == RED);
+    }
 }
