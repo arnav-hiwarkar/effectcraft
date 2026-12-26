@@ -186,7 +186,7 @@ impl<'a> Translation<'a> {
     }
 }
 
-pub(super) struct Producer<'a> {
+pub(crate) struct Producer<'a> {
     size: (u32, u32),
     translation: Option<Translation<'a>>,
 }
@@ -199,7 +199,7 @@ impl<'a> Producer<'a> {
         Some(Self { size, translation: Translation::new(job, comp, size) })
     }
 
-    fn for_frame(&self, pixels: &Pixels, index: u64) -> Option<Priors> {
+    pub(crate) fn for_frame(&self, pixels: &Pixels, index: u64) -> Option<Priors> {
         let source = self.translation.as_ref().and_then(|model| model.prior(index));
         let repeated_rows = match pixels {
             Pixels::Rgba(bytes) if probe(bytes, self.size) => Some(Confidence::Sampled),
@@ -212,6 +212,29 @@ impl<'a> Producer<'a> {
         }
         (source.is_some() || repeated_rows.is_some()).then_some(hints)
     }
+}
+
+/// WebM AV1 has no search hint input. Keep the same advisory trait boundary
+/// as MP4 and distinguish delivery to the adapter from use by the codec.
+pub(crate) fn submit_av1(producer: Option<&Producer<'_>>, encoder: &mut dyn VideoEncoder, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {
+    let Some(producer) = producer else { return encoder.encode(pixels, index) };
+    let hints = producer.for_frame(pixels, index);
+    if hints.is_some() {
+        log::debug!(target: "effectcraft_export", "WebM AV1 priors index={index} declined=unsupported");
+    }
+    encoder.encode_with_priors(pixels, index, hints.as_ref())
+}
+
+pub(crate) fn submit_av1_gop(
+    producer: Option<&Producer<'_>>,
+    encoder: &mut dyn VideoEncoder,
+    pixels: &Pixels,
+    index: u64,
+) -> Result<(Vec<Packet>, usize)> {
+    if producer.is_none() {
+        return super::encode_gop_frame(encoder, pixels, index);
+    }
+    submit_av1(producer, encoder, pixels, index).map(super::gop_packets)
 }
 
 pub(super) fn submit(producer: Option<&Producer<'_>>, encoder: &mut dyn VideoEncoder, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {

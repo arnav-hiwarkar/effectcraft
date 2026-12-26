@@ -22,7 +22,7 @@ use effectcraft_project::render_queue::{AudioFormat, Channels, OPUS_RATE};
 use effectcraft_raster::yuv::{Codes420, Frame420, Planes, rgba_to_yuv420_mean};
 use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 
-use crate::encode::{Codes, Input, Pixels, mix, output_codes, pcm_bytes, planes_mismatch};
+use crate::encode::{Codes, Input, Pixels, mix, output_codes, pcm_bytes, planes_mismatch, priors};
 use crate::kept::{Runs, Stream, StreamPlan};
 use crate::pipeline::{Beside, Stage};
 use crate::{Cx, ExportError, Report, Result, State, io, wants_audio};
@@ -254,6 +254,29 @@ impl OpusTrack {
     }
 }
 
+/// VP9 mean chroma is local to each two-row group. Compare all four
+/// channels of every pair before reusing the first pair's conversion.
+fn repeated_vp9_pair(rgba: &[u8], size: (u32, u32), index: u64, hints: &priors::Priors) -> Option<Planes<u8>> {
+    let (w, h) = size;
+    if hints.index != index || hints.size != size || !matches!(hints.repeated_rows, Some(priors::Confidence::Sampled)) {
+        return None;
+    }
+    if w == 0 || h < 4 || !h.is_multiple_of(2) {
+        return None;
+    }
+    let pair = (w as usize).checked_mul(8)?;
+    let count = h as usize / 2;
+    if pair.checked_mul(count)? != rgba.len() {
+        return None;
+    }
+    let (first, rest) = rgba.split_at(pair);
+    if !rest.chunks_exact(pair).all(|rows| rows == first) {
+        return None;
+    }
+    let p = rgba_to_yuv420_mean(first, w as usize, 2);
+    Some(Planes { y: p.y.repeat(count), u: p.u.repeat(count), v: p.v.repeat(count) })
+}
+
 pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) -> Result<Report> {
     if job.output.webm_codec == effectcraft_project::render_queue::WebmVideoCodec::Av1 {
         return crate::webm_av1::webm_av1(job, comp, w, h, st).await;
@@ -314,8 +337,13 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     // The colour and alpha VP9 streams of frame `k`, side by side.
     // Under pressure keep VP9 scratch on the calling thread: no colour/alpha join.
     let limited = window.limited();
+    let producer = priors::Producer::new(job, comp, (w, h));
     let encode_frame =
         |(color_enc, alpha_enc): &mut (craft_video::vp9::Vp9Encoder, Option<craft_video::vp9::Vp9Encoder>), px: &Pixels, k: u64| -> Result<Frame> {
+            let hints = producer.as_ref().and_then(|producer| producer.for_frame(px, k));
+            if hints.is_some_and(|h| h.source.is_some()) {
+                log::debug!(target: "effectcraft_export", "WebM VP9 scene prior index={k} declined=unsupported");
+            }
             let mut planes = |p: &Planes<u8>| color_enc.encode_frame(&p.y, &p.u, &p.v, false);
             let (color, a) = match px {
                 Pixels::Yuv420(_, Frame420::Bits8(p)) => (planes(p), None),
@@ -324,7 +352,16 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
                     (planes(p), None)
                 }
                 Pixels::Rgba(px) => {
-                    let mut encode_color = || planes(&rgba_to_yuv420_mean(px, w as usize, h as usize));
+                    let mut encode_color = || {
+                        if let Some(hints) = hints.as_ref().filter(|hint| hint.repeated_rows.is_some()) {
+                            if let Some(p) = repeated_vp9_pair(px, (w, h), k, hints) {
+                                log::debug!(target: "effectcraft_export", "WebM VP9 colour index={k} converted_rows=2 verified_rows={h}");
+                                return planes(&p);
+                            }
+                            log::debug!(target: "effectcraft_export", "WebM VP9 row prior index={k} declined=unverified");
+                        }
+                        planes(&rgba_to_yuv420_mean(px, w as usize, h as usize))
+                    };
                     let mut encode_alpha = || {
                         alpha_enc.as_mut().map(|ea| {
                             let (y, u, vv) = craft_video::vp9::alpha_to_yuv420(px, w, h);
@@ -547,6 +584,26 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vp9_pair_reuse_requires_a_complete_match_even_outside_the_probe() {
+        let size = (33, 6);
+        let hints = priors::Priors { index: 7, size, source: None, repeated_rows: Some(priors::Confidence::Sampled) };
+        let mut pair: Vec<u8> = (0..size.0 * 8).map(|i| i as u8).collect();
+        // Same probe prefix, different colour at the odd right edge of the bottom row.
+        pair.copy_within(..64, size.0 as usize * 4);
+        let mut rgba = pair.repeat(3);
+        let expected = rgba_to_yuv420_mean(&rgba, size.0 as usize, size.1 as usize);
+        assert_eq!(repeated_vp9_pair(&rgba, size, 7, &hints), Some(expected));
+        assert!(repeated_vp9_pair(&rgba, size, 8, &hints).is_none());
+        assert!(repeated_vp9_pair(&rgba, (11, 18), 7, &hints).is_none());
+        for offset in [1, 2] {
+            let i = rgba.len() - offset;
+            rgba[i] ^= 1;
+            assert!(repeated_vp9_pair(&rgba, size, 7, &hints).is_none());
+            rgba[i] ^= 1;
+        }
+    }
 
     /// The planes made on the render threads are those of craft-video's own conversion.
     #[test]
