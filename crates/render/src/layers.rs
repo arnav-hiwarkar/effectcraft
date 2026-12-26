@@ -900,11 +900,10 @@ impl<'a> Renderer<'a> {
         if allow_crop
             && rect == bounds
             && (!isolate || self.clip.is_none())
-            && bl.knockout == 0
             && style_crop::eligible(st, &pl, layer.blend_mode, rect, canvas)
             && (!layer.preserve_transparency || canvas.data.par_iter().all(|p| p[3].is_finite()))
         {
-            let tmp = style_crop::average(canvas, rect, st, &pl, layer.blend_mode, isolate);
+            let tmp = style_crop::average(canvas, rect, st, &pl, layer.blend_mode, isolate, bl.knockout > 0);
             if isolate {
                 return self.blend_matted_crop(ctx, layer, matte, (tmp, rect.x0, rect.y0), canvas, opacity);
             }

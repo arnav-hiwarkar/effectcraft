@@ -937,9 +937,10 @@ fn cropped_style_stacks_match_full_backdrops_and_isolation_bitwise() {
         Keyframe::new(Tick::ZERO, Value::Vec3([147.5, 94.25, 0.0])),
         Keyframe::new(FrameRate::FPS_30.tick_of(1), Value::Vec3([171.125, 87.5, 0.0])),
     ];
-    for style in ["gradientOverlay", "outerGlow", "dropShadow"] {
+    for style in ["gradientOverlay", "outerGlow", "dropShadow", "stroke"] {
         add(&mut p, &comp, &mut title, style);
     }
+    set(&mut title, "stroke/blendMode", Value::Enum(1)); // Dissolve on the outside ring.
     set(&mut title, "outerGlow/size", Value::Scalar(3.0));
     set(&mut title, "dropShadow/size", Value::Scalar(2.0));
     set(&mut title, "dropShadow/distance", Value::Scalar(7.0));
@@ -952,20 +953,28 @@ fn cropped_style_stacks_match_full_backdrops_and_isolation_bitwise() {
     for (i, px) in backdrop.data.iter_mut().enumerate() {
         *px = [(i % 13) as f32 / 31.0, -0.0, 0.12, 0.53 + (i % 7) as f32 / 20.0];
     }
-    for (moving, mode, preserve, masked) in [
-        (false, BlendMode::Normal, false, false),
-        (true, BlendMode::Screen, false, false),
-        (true, BlendMode::Multiply, true, false),
-        (true, BlendMode::Screen, false, true),
-        (false, BlendMode::Dissolve, false, false),
-        (false, BlendMode::StencilAlpha, false, false),
+    for (moving, mode, preserve, masked, ring) in [
+        (false, BlendMode::Normal, false, false, false),
+        (true, BlendMode::Screen, false, false, false),
+        (true, BlendMode::Multiply, true, false, false),
+        (true, BlendMode::Screen, false, true, false),
+        (true, BlendMode::Multiply, false, false, true),
+        (false, BlendMode::Screen, true, true, true),
+        (false, BlendMode::Dissolve, false, false, false),
+        (false, BlendMode::StencilAlpha, false, false, false),
     ] {
         let mut layer = ctx.comp.layers[1].clone();
+        layer.props.group_mut(&format!("{GROUP}/stroke")).unwrap().enabled = ring;
+        if ring {
+            set(&mut layer, "blendingOptions/advancedBlending/knockout", Value::Enum(2));
+            set(&mut layer, "blendingOptions/advancedBlending/fillOpacity", Value::Scalar(35.0));
+        }
         layer.switches.motion_blur = moving;
         layer.blend_mode = mode;
         layer.preserve_transparency = preserve;
         layer.track_matte = masked.then_some(TrackMatte { layer: ctx.comp.layers[0].id, kind: MatteKind::LumaInverted });
         let st = r.styled_to_blend(r.styled(&ctx, &layer, None).unwrap());
+        assert_eq!(st.passes.iter().any(|(_, pass)| pass.coverage == crate::styles::PassCoverage::BodyGap), ring);
         assert_eq!(r.styled_placement(&ctx, &layer, &st).samples > 1, moving);
         let (mut actual, mut full) = (backdrop.clone(), backdrop.clone());
         let changed = r.composite_styled(&ctx, &layer, &st, &mut actual, 0.61, true);
