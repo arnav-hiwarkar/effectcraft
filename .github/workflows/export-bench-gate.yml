@@ -96,7 +96,12 @@ jobs:
           rustc -vV > "dist/$SIDE.rustc"
           # Earlier fork revisions used a glob that leaves a nested workspace root.
           sed -i 's|^exclude = \["helpers/\*"\]$|exclude = ["helpers"]|' Cargo.toml
-          git diff -- Cargo.toml | tee "dist/$SIDE.manifest.diff"
+          # The original comparison anchor predates the worker's Option fix.
+          # Never repair the candidate's Rust source in the benchmark.
+          if [[ "$SIDE" == base && "$BASE_SHA" == a7e813c8e87c8aa0e01f90034e86f9f78b7de3ec ]]; then
+            sed -i 's/render_job(args, \&requests\.disconnected)/render_job(args, Some(\&requests.disconnected))/' apps/effectcraft-cli/src/warm.rs
+          fi
+          git diff -- Cargo.toml apps/effectcraft-cli/src/warm.rs | tee "dist/$SIDE.build.diff"
           cargo metadata --locked --no-deps --format-version 1 > /dev/null
       - run: |
           sudo apt-get update -q
