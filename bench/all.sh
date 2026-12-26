@@ -38,8 +38,8 @@ head-*)
   for rep in 1 2 3; do for f in h264 prores png; do for b in base all h264; do $R $b cli-$b ${1#head-} $f; done; done; done;;
 grade-*)
   for rep in 1 2 3 4 5; do for f in png h264; do for b in fast grade; do $R $b cli-$b ${1#grade-} $f; done; done; done;;
-sample-*)
-  for rep in 1 2 3 4 5; do for f in png h264; do for b in all sample; do $R $b cli-$b ${1#sample-} $f; done; done; done;;
+wide-*)
+  for rep in 1 2 3 4 5; do for f in h264; do for b in all wide v3; do $R $b cli-$b ${1#wide-} $f; done; done; done;;
 touch-*)
   for rep in 1 2 3 4 5; do for f in png h264; do for b in fast touch; do $R $b cli-$b ${1#touch-} $f; done; done; done;;
 now-*)

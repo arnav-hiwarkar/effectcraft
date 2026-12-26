@@ -14,7 +14,8 @@ jobs:
       matrix:
         include:
           - { name: all, ref: 10wh/all, flags: '', patch: craft-libs-all }
-          - { name: sample, ref: 10wh/sample, flags: '', patch: craft-libs-all }
+          - { name: wide, ref: 10wh/all, flags: '', patch: wide }
+          - { name: v3, ref: 10wh/all, flags: '-Ctarget-cpu=x86-64-v3', patch: craft-libs-all }
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -39,7 +40,8 @@ jobs:
           git show ${{ github.sha }}:patches/${{ matrix.patch }}.patch > /tmp/lib.patch
           mkdir /tmp/lib && cd /tmp/lib && git init -q && git remote add origin https://github.com/storytold/craft-libs
           git fetch -q --depth 1 origin a754ce614e68eaa6f767c8ede383085666f89264 && git checkout -q FETCH_HEAD && git apply /tmp/lib.patch
-          mkdir -p ~/.cargo && echo 'paths = ["/tmp/lib/crates/video"]' >> ~/.cargo/config.toml
+          cd $GITHUB_WORKSPACE && git show ${{ github.sha }}:bench/patch_libs.py > /tmp/patch_libs.py
+          mkdir -p ~/.cargo && python3 /tmp/patch_libs.py /tmp/lib >> ~/.cargo/config.toml && cat ~/.cargo/config.toml
       - run: |
           export RUSTFLAGS="$FLAGS"
           if [ -n "$PGO" ]; then
@@ -68,7 +70,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { part: [sample-demo, sample-zoom, sample-title, sample-moving] }
+      matrix: { part: [wide-demo, wide-title, wide-moving, wide-cards] }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
