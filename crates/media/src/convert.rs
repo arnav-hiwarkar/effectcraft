@@ -282,16 +282,25 @@ pub(crate) fn turned(img: Image, turn: image::metadata::Orientation) -> Image {
 /// `None` for other frames.
 pub(crate) fn frame_to_image_scaled<'a>(f: impl Into<FrameView<'a>>, w: u32, h: u32) -> Option<Image> {
     let f = f.into();
-    let (fw, fh) = (f.width as usize, f.height as usize);
-    if w == 0 || h == 0 || fw % 2 != 0 || fh % 2 != 0 || (w as usize).saturating_mul(2) > fw || (h as usize).saturating_mul(2) > fh {
-        return None;
+    let (width, height) = half_size(&f, w, h)?;
+    let half = Image { width, height, data: half_pixels(&f)? };
+    Some(if (width, height) == (w, h) { half } else { effectcraft_raster::resample(&half, w, h) })
+}
+
+/// Half the size of `f`, if [`frame_to_image_scaled`] takes it from there to `w` × `h`.
+fn half_size(f: &FrameView<'_>, w: u32, h: u32) -> Option<(u32, u32)> {
+    let half = (f.width / 2, f.height / 2);
+    (w > 0 && h > 0 && f.width.is_multiple_of(2) && f.height.is_multiple_of(2) && w <= half.0 && h <= half.1).then_some(half)
+}
+
+/// The pixels of `f` at half its size, if it is opaque 4:2:0.
+fn half_pixels<O: Store>(f: &FrameView<'_>) -> Option<Vec<O>> {
+    let (w, h) = (f.width as usize, f.height as usize);
+    match f.data {
+        PixelsRef::Yuv8 { planes, chroma: Chroma::C420, alpha: None } => half_420(w, h, planes, &Yuv::new(f.matrix, f.range, 8)),
+        PixelsRef::Yuv16 { planes, chroma: Chroma::C420, bits, alpha: None } => half_420(w, h, planes, &Yuv::new(f.matrix, f.range, bits)),
+        _ => None,
     }
-    let half = match f.data {
-        PixelsRef::Yuv8 { planes, chroma: Chroma::C420, alpha: None } => half_420(fw, fh, planes, &Yuv::new(f.matrix, f.range, 8))?,
-        PixelsRef::Yuv16 { planes, chroma: Chroma::C420, bits, alpha: None } => half_420(fw, fh, planes, &Yuv::new(f.matrix, f.range, bits))?,
-        _ => return None,
-    };
-    Some(if (half.width, half.height) == (w, h) { half } else { effectcraft_raster::resample(&half, w, h) })
 }
 
 /// [`frame_to_image_scaled`] of an 8-bit frame as its 8-bit levels ([`quantize_px_u8`] of each
@@ -301,13 +310,16 @@ pub(crate) fn frame_to_rgba8_scaled<'a>(f: impl Into<FrameView<'a>>, w: u32, h: 
     if !matches!(f.data, PixelsRef::Yuv8 { .. }) {
         return None;
     }
+    if half_size(&f, w, h)? == (w, h) {
+        return Some(Frame8 { width: w, height: h, rgba: half_pixels::<[u8; 4]>(&f)?.into_flattened() });
+    }
     let img = frame_to_image_scaled(f, w, h)?;
     Some(Frame8 { width: img.width, height: img.height, rgba: img.data.par_iter().flat_map_iter(|p| quantize_px_u8(*p)).collect() })
 }
 
 /// An opaque 4:2:0 frame of even size `w` × `h` converted at half that size (see
 /// [`frame_to_image_scaled`]); `None` when the planes are too short.
-fn half_420<T: Sample>(w: usize, h: usize, [luma, cb, cr]: [&[T]; 3], k: &Yuv) -> Option<Image> {
+fn half_420<T: Sample, O: Store>(w: usize, h: usize, [luma, cb, cr]: [&[T]; 3], k: &Yuv) -> Option<Vec<O>> {
     /// Row `r` of a plane `n` samples wide (empty past its end).
     fn row_of<T>(p: &[T], r: usize, n: usize) -> &[T] {
         p.get(r.saturating_mul(n)..(r + 1).saturating_mul(n)).unwrap_or_default()
@@ -316,8 +328,8 @@ fn half_420<T: Sample>(w: usize, h: usize, [luma, cb, cr]: [&[T]; 3], k: &Yuv) -
     if luma.len() < w.checked_mul(h)? || cb.len() < cw * ch || cr.len() < cw * ch {
         return None;
     }
-    let mut img = Image::new(cw as u32, ch as u32);
-    img.data.par_chunks_mut(cw).enumerate().for_each_init(
+    let mut out = vec![O::default(); cw * ch];
+    out.par_chunks_mut(cw).enumerate().for_each_init(
         // Chroma rows with their edge samples repeated on both ends, for the horizontal [1 6 1].
         || (vec![0f32; cw + 2], vec![0f32; cw + 2]),
         |(uc, vc), (cy, row)| {
@@ -331,15 +343,29 @@ fn half_420<T: Sample>(w: usize, h: usize, [luma, cb, cr]: [&[T]; 3], k: &Yuv) -
                 (dst[0], dst[cw + 1]) = (dst[1], dst[cw]);
             }
             let (top, bottom) = (row_of(luma, 2 * cy, w), row_of(luma, 2 * cy + 1, w));
-            let pixels = top.as_chunks::<2>().0.iter().zip(bottom.as_chunks::<2>().0).zip(uc.windows(3).zip(vc.windows(3)));
-            for (o, ((a, b), (u, v))) in row.iter_mut().zip(pixels) {
-                let (u, v) = ((u[0] + u[2]) * 0.125 + u[1] * 0.75, (v[0] + v[2]) * 0.125 + v[1] * 0.75);
-                let yy = ((a[0].f() + a[1].f() + b[0].f() + b[1].f()) * 0.25 - k.y_off) * k.y_scale;
-                *o = [(yy + k.cr_r * v).clamp(0.0, 1.0), (yy - k.cr_g * v - k.cb_g * u).clamp(0.0, 1.0), (yy + k.cb_b * u).clamp(0.0, 1.0), 1.0];
-            }
+            let (luma, blocks) = ([top.as_chunks().0, bottom.as_chunks().0], cw / BLOCK * BLOCK);
+            half_blocks::<T, O, BLOCK>(&mut row[..blocks], luma, [uc, vc], k);
+            half_blocks::<T, O, 1>(&mut row[blocks..], luma.map(|l| &l[blocks..]), [&uc[blocks..], &vc[blocks..]], k);
         },
     );
-    Some(img)
+    Some(out)
+}
+
+/// Pixels of [`half_420`], in blocks of `N`: each from two pixels of two luma rows and from three of
+/// the normalised Cb and Cr, the first of which is the one to its left.
+#[inline(always)]
+fn half_blocks<T: Sample, O: Store, const N: usize>(out: &mut [O], [top, bottom]: [&[[T; 2]]; 2], chroma: [&[f32]; 2], k: &Yuv) {
+    let luma = top.as_chunks::<N>().0.iter().zip(bottom.as_chunks::<N>().0);
+    let [cb, cr] = chroma.map(|c| c.as_chunks::<N>().0.iter().zip(c[1..].as_chunks::<N>().0).zip(c[2..].as_chunks::<N>().0));
+    for (((out, (a, b)), ((ul, u), ur)), ((vl, v), vr)) in out.as_chunks_mut::<N>().0.iter_mut().zip(luma).zip(cb).zip(cr) {
+        let mut c = [[0.0; N]; 3];
+        for i in 0..N {
+            let (u, v) = ((ul[i] + ur[i]) * 0.125 + u[i] * 0.75, (vl[i] + vr[i]) * 0.125 + v[i] * 0.75);
+            let luma = (a[i][0].f() + a[i][1].f() + b[i][0].f() + b[i][1].f()) * 0.25;
+            [c[0][i], c[1][i], c[2][i]] = k.rgb(luma, u, v);
+        }
+        O::store_opaque(c, out);
+    }
 }
 
 /// 0..255 → 0..1.
@@ -458,7 +484,7 @@ struct YuvSource<'a, T> {
 }
 
 /// A pixel as [`convert_yuv`] writes it.
-trait Store: Copy + Send {
+trait Store: Copy + Default + Send {
     fn store(p: Px) -> Self;
     /// [`Store::store`] of `N` opaque pixels, given as their red, green and blue.
     #[inline(always)]
@@ -795,8 +821,35 @@ mod tests {
         assert!((p[0] - 0.5).abs() < 1e-3 && (p[1] - 1.0).abs() < 1e-5 && p[2] > 1.5, "{p:?}");
     }
 
-    /// The 8-bit levels of a frame expand to the float frame quantised to 8 bpc, bit for bit:
-    /// 4:2:0, 4:2:2 and 4:4:4 Y'CbCr and RGBA, under every alpha interpretation.
+    /// Half-size rows are converted in blocks: each pixel is that of a picture with nothing but the
+    /// samples it is made of, and its 8-bit levels are those of the float pixel.
+    #[test]
+    fn half_size_rows_match_single_pixels() {
+        let noise = |n: usize, seed: usize| (0..n).map(|i| ((i * 7919 + seed * 104_729) % 251) as u8).collect::<Vec<u8>>();
+        let frame = |w: usize, planes: [Vec<u8>; 3]| VideoFrame {
+            width: w as u32,
+            height: 2,
+            data: PixelData::Yuv8 { planes: planes.map(Arc::new), chroma: Chroma::C420, alpha: None },
+            color: ColorInfo::REC709,
+            par: (1, 1),
+            pts: Tick::ZERO,
+        };
+        for half in [1usize, 15, 16, 17, 40] {
+            let planes = [noise(half * 4, 1), noise(half, 2), noise(half, 3)];
+            let whole = frame(half * 2, planes.clone());
+            let img = frame_to_image_scaled(&whole, half as u32, 1).expect("half size");
+            for x in 0..half {
+                let near = [x.saturating_sub(1), x, (x + 1).min(half - 1)];
+                let luma = [0, half * 2].iter().flat_map(|row| near.iter().flat_map(move |c| [row + 2 * c, row + 2 * c + 1])).map(|i| planes[0][i]).collect();
+                let alone = frame(6, [luma, near.map(|c| planes[1][c]).to_vec(), near.map(|c| planes[2][c]).to_vec()]);
+                let alone = frame_to_image_scaled(&alone, 3, 1).expect("half size");
+                assert_eq!(img.data[x].map(f32::to_bits), alone.data[1].map(f32::to_bits), "{x} of {half}");
+            }
+            let levels: Vec<u8> = img.data.iter().flat_map(|p| quantize_px_u8(*p)).collect();
+            assert_eq!(frame_to_rgba8_scaled(&whole, half as u32, 1).expect("half size").rgba, levels, "{half} wide");
+        }
+    }
+
     /// Opaque rows are converted in blocks, rows with an alpha plane one pixel at a time.
     #[test]
     fn opaque_rows_match_single_pixels() {
@@ -822,6 +875,8 @@ mod tests {
         }
     }
 
+    /// The 8-bit levels of a frame expand to the float frame quantised to 8 bpc, bit for bit:
+    /// 4:2:0, 4:2:2 and 4:4:4 Y'CbCr and RGBA, under every alpha interpretation.
     #[test]
     fn rgba8_levels_are_the_quantised_float_frame() {
         let (w, h) = (37usize, 18usize);
