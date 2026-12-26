@@ -125,6 +125,8 @@ impl Sequence<'_> {
         let report = json!({
             "mode": if peer.is_some() { "host" } else { "local" },
             "workerFrames": peer.map_or(0, |p| p.accepted),
+            "segmentSamples": peer.map_or(0, |p| p.samples),
+            "workerPngBytes": peer.map_or(0, |p| p.bytes),
             "workerProbeUs": peer.and_then(|p| p.remote_us),
             "hostProbeUs": peer.map(|p| p.local_us),
             "fallback": peer.and_then(|p| p.fallback.as_deref()),
@@ -140,7 +142,7 @@ impl Sequence<'_> {
 
 // Rendezvous over a private, operator-authenticated mount. The digest pins the job
 // out of band. Anyone with access to the share can impersonate a participant.
-const PROFILE: &str = concat!("generated-png-v1/", env!("CARGO_PKG_VERSION"));
+const PROFILE: &str = concat!("generated-png-v2/", env!("CARGO_PKG_VERSION"));
 const MAX_PACKET: usize = 2048;
 const MAX_LEASE: usize = 24;
 const IDLE: Duration = Duration::from_secs(30);
@@ -212,6 +214,14 @@ impl<'a> Job<'a> {
         self.dir.join("stop").try_exists()
     }
 
+    fn submit(&self, index: usize, end: usize, frame: Frame) -> io::Result<()> {
+        // The host already has the reference PNG at the high end of this segment.
+        if index != end - 1 {
+            publish(self.dir, &format!("data-{index}"), &frame.png)?;
+        }
+        packet(self.dir, &format!("done-{index}"), json!([self.pin, end, index, frame.digest]))
+    }
+
     fn work(&self, scene: &Scene) -> io::Result<Value> {
         let start = Instant::now();
         let digest = scene.render(0)?.digest;
@@ -236,8 +246,7 @@ impl<'a> Job<'a> {
                 if self.stopped()? {
                     break;
                 }
-                publish(self.dir, &format!("data-{index}"), &frame.png)?;
-                packet(self.dir, &format!("done-{index}"), json!([self.pin, end, index, frame.digest]))?;
+                self.submit(index, end, frame)?;
             }
             if self.stopped()? {
                 break;
@@ -264,7 +273,7 @@ struct Lease {
     end: usize,
     issued: Instant,
     progress: Instant,
-    sample: String,
+    sample: Option<Frame>,
 }
 
 impl Lease {
@@ -275,19 +284,23 @@ impl Lease {
         Ok(())
     }
 
-    fn read(&self, job: &Job<'_>, scene: &Scene, index: usize) -> io::Result<Option<Frame>> {
+    fn read(&mut self, job: &Job<'_>, scene: &Scene, index: usize) -> io::Result<Option<Frame>> {
         self.live(Instant::now())?;
         let Some(receipt) = receive(job.dir, &format!("done-{index}"))? else {
             return Ok(None);
         };
-        let limit = scene.width as usize * scene.height as usize * 5 + 65536;
-        let png = read_file(&job.dir.join(format!("data-{index}")), limit)?;
-        let digest = sha256::hex(&png);
-        if receipt != json!([job.pin, self.end, index, digest]) || (index == self.end - 1 && digest != self.sample) {
+        let frame = if index == self.end - 1 {
+            self.sample.take().ok_or_else(|| io::Error::other("duplicate segment sample"))?
+        } else {
+            let limit = scene.width as usize * scene.height as usize * 5 + 65536;
+            let png = read_file(&job.dir.join(format!("data-{index}")), limit)?;
+            Frame { digest: sha256::hex(&png), png }
+        };
+        if receipt != json!([job.pin, self.end, index, frame.digest]) {
             return Err(io::Error::other("farm receipt or reference frame mismatch"));
         }
         self.live(Instant::now())?;
-        Ok(Some(Frame { png, digest }))
+        Ok(Some(frame))
     }
 }
 
@@ -298,6 +311,8 @@ struct Peer<'a> {
     remote_us: Option<u64>,
     lease: Option<Lease>,
     accepted: usize,
+    samples: usize,
+    bytes: u64,
     fallback: Option<String>,
 }
 
@@ -309,7 +324,11 @@ impl Drop for Peer<'_> {
     }
 }
 
-impl Peer<'_> {
+impl<'a> Peer<'a> {
+    fn new(job: Job<'a>, probe: String, local_us: u128) -> Self {
+        Self { job, probe, local_us: local_us.max(1), remote_us: None, lease: None, accepted: 0, samples: 0, bytes: 0, fallback: None }
+    }
+
     fn offer(&mut self, scene: &Scene, next: usize, end: usize) -> io::Result<()> {
         if end - next < 4 {
             return Ok(());
@@ -334,7 +353,7 @@ impl Peer<'_> {
         let issued = Instant::now();
         packet(self.job.dir, &format!("lease-{end}"), json!([self.job.pin, end, begin]))?;
         // Render the first returned frame independently, in parallel with the worker.
-        let sample = scene.render(end - 1)?.digest;
+        let sample = Some(scene.render(end - 1)?);
         self.lease = Some(Lease { begin, end, issued, progress: issued, sample });
         Ok(())
     }
@@ -351,11 +370,17 @@ impl Peer<'_> {
             return Ok(None);
         };
         lease.progress = Instant::now();
+        if index == lease.end - 1 {
+            self.samples += 1;
+        } else {
+            self.accepted += 1;
+            self.bytes += frame.png.len() as u64;
+            // The host owns a verified buffer now. Keep the shared spool small.
+            let _ = fs::remove_file(self.job.dir.join(format!("data-{index}")));
+        }
         if index == lease.begin {
             self.lease = None;
         }
-        // The host owns a verified buffer now. Keep the shared spool small.
-        let _ = fs::remove_file(self.job.dir.join(format!("data-{index}")));
         Ok(Some(frame))
     }
 }
@@ -370,12 +395,12 @@ fn export(scene: &Scene, sequence: &mut Sequence<'_>, peer: &mut Peer<'_>) -> io
                 Ok(Some(frame)) => {
                     end -= 1;
                     sequence.write(end, frame)?;
-                    peer.accepted += 1;
                     continue;
                 }
                 Ok(None) => {}
                 Err(error) => {
                     note!("farm-host finishing locally: {error}");
+                    peer.lease = None;
                     peer.fallback = Some(error.to_string());
                     peer.job.stop();
                 }
@@ -418,15 +443,7 @@ pub(super) fn run(cmd: &str, args: &Args) -> io::Result<Value> {
         let job = Job::create(Path::new(dir), &scene, &bundle)?;
         let start = Instant::now();
         let first = scene.render(0).inspect_err(|_| job.stop())?;
-        let mut peer = Peer {
-            job,
-            probe: first.digest.clone(),
-            local_us: start.elapsed().as_micros().max(1),
-            remote_us: None,
-            lease: None,
-            accepted: 0,
-            fallback: None,
-        };
+        let mut peer = Peer::new(job, first.digest.clone(), start.elapsed().as_micros());
         sequence.write(0, first)?;
         export(&scene, &mut sequence, &mut peer)?;
         sequence.finish(&scene, started, Some(&peer))
@@ -435,5 +452,72 @@ pub(super) fn run(cmd: &str, args: &Args) -> io::Result<Value> {
             sequence.write(index, scene.render(index)?)?;
         }
         sequence.finish(&scene, started, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use effectcraft_engine::color::Label;
+    use effectcraft_engine::project::{Comp, Solid, build};
+
+    use super::*;
+
+    #[test]
+    fn leases_cannot_cross_jobs_or_outlive_their_deadlines() -> io::Result<()> {
+        let packet = json!(["a", 20, 12]);
+        assert!(lease_start(&packet, "a", 20).is_ok());
+        assert!(lease_start(&packet, "b", 20).is_err());
+        assert!(lease_start(&packet, "a", 12).is_err());
+        assert!(lease_start(&json!(["a", 20, 0]), "a", 20).is_err());
+        let issued = Instant::now();
+        let mut lease = Lease { begin: 12, end: 20, issued, progress: issued, sample: None };
+        assert!(lease.live(issued + IDLE).is_err());
+        lease.progress = issued + IDLE / 2;
+        lease.live(issued + IDLE)?;
+        lease.progress = issued + HARD;
+        assert!(lease.live(issued + HARD).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn corrupted_worker_frame_retries_only_the_uncommitted_interval() -> io::Result<()> {
+        let rate = FrameRate::FPS_29_97;
+        let mut project = Project::default();
+        let mut comp = Comp::new(17, 13, rate, rate.tick_of(12));
+        let solid = Solid { width: 17, height: 13, color: [1.0, 0.0, 0.0], pixel_aspect: 1.0 };
+        let item = project.add_item("Card", Label::Red, None, ItemKind::Solid(solid));
+        let mut layer = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (17, 13), None);
+        layer.in_point = rate.tick_of(6);
+        comp.layers.push(layer);
+        let id = project.add_item("Main", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let bundle = project.to_json();
+        let scene = Scene::open(bundle.as_bytes(), id)?;
+        let end = scene.frames;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?;
+        let root = std::env::temp_dir().join(format!("ec-farm-{}-{}", std::process::id(), now.as_nanos()));
+        fs::create_dir(&root)?;
+        let share = root.join("share");
+        let host = Job::create(&share, &scene, bundle.as_bytes())?;
+        assert!(Job::join(&share, "unrelated").is_err());
+        let (worker, remote) = Job::join(&share, &host.pin)?;
+        assert!(Job::join(&share, &host.pin).is_err());
+        packet(&share, "ready", json!([worker.pin, remote.render(0)?.digest, 1]))?;
+        let first = scene.render(0)?;
+        let mut peer = Peer::new(host, first.digest.clone(), 1);
+        peer.offer(&scene, 1, end)?;
+        for index in (end - 3..end).rev() {
+            worker.submit(index, end, remote.render(index)?)?;
+        }
+        assert!(!share.join(format!("data-{}", end - 1)).try_exists()?);
+        fs::write(share.join(format!("data-{}", end - 3)), b"truncated")?;
+        let mut sequence = Sequence { out: &root, hashes: vec![None; end] };
+        sequence.write(0, first)?;
+        export(&scene, &mut sequence, &mut peer)?;
+        assert!(peer.accepted > 0 && peer.fallback.is_some() && worker.stopped()?);
+        assert_ne!(sequence.hashes.first(), sequence.hashes.last());
+        for index in 0..end {
+            assert_eq!(fs::read(root.join(format!("frame-{index:06}.png")))?, scene.render(index)?.png);
+        }
+        fs::remove_dir_all(root)
     }
 }
