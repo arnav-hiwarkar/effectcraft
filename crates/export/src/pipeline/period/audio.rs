@@ -183,3 +183,52 @@ fn repeated_pictures_keep_one_gapless_aac_track() {
         }
     }
 }
+
+#[test]
+fn main10_replays_the_same_timed_samples_across_an_interior_edit() {
+    use craft_media::isobmff::CodecConfig;
+    use effectcraft_project::render_queue::CodecProfile;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (project, id, _) = scene();
+    let mut output = OutputModule::for_format(OutputFormat::Hevc);
+    output.codec.profile = CodecProfile::Main10;
+    output.codec.rate_control = RateControlMode::Quality;
+    output.keyframe_interval = GROUP;
+    output.audio = AudioOutput::Off;
+    let settings = RenderSettings::default();
+    let export = |splice| {
+        let path = dir.path().join(format!("ten-{splice}.mp4"));
+        let job = job(&project, id, &settings, &output, path.to_str().unwrap());
+        let report = effectcraft_render::passes::block_on(export_with_setup(
+            &job,
+            &mut |_| true,
+            RateReuse::Whole,
+            false,
+            Default::default(),
+            |cx| {
+                cx.exact_holds = true;
+                cx.splice_replay = splice;
+            },
+            |_| {},
+        ))
+        .unwrap();
+        assert_eq!(report.timing.encoder.contains("planned 9 frames, muxed 9"), splice, "{}", report.timing.encoder);
+        let bytes = std::fs::read(path).unwrap();
+        let movie = open(bytes.as_slice()).unwrap();
+        let [track] = movie.tracks.as_slice() else { panic!("expected video only") };
+        let Some(CodecConfig::Hevc(config)) = track.codec() else { panic!("expected HEVC") };
+        assert_eq!((config.bit_depth_luma, config.bit_depth_chroma), (10, 10));
+        assert_eq!(track.samples.len() as u64, FRAMES);
+        let samples = track
+            .samples
+            .iter()
+            .map(|s| {
+                let data = bytes[s.offset as usize..][..s.size as usize].to_vec();
+                (s.pts, s.dts, s.duration, s.is_sync, data)
+            })
+            .collect::<Vec<_>>();
+        (config.to_bytes(), samples)
+    };
+    assert_eq!(export(false), export(true));
+}

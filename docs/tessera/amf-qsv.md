@@ -73,3 +73,47 @@ seeks, colour, depth and luma/chroma quality at overlapping byte counts.
 Reject promotion on correctness loss, worst-regime regression, or no
 repeatable whole-job advantage. Measure joules per completed job before
 making any energy claim.
+
+## Optional single-input preroll
+
+Insert `clone-` immediately before the preset, for example
+`--video-helper qsv-clone-lp7-cqp=/absolute/path/to/hwencode-provider`
+or `amf-clone-speed-vbr` with the same path. Keep the original selector
+as the paired control. Only the AMF and QSV rows above qualify.
+
+The helper writes one black NV12 or P010 picture. The installed
+[FFmpeg tpad filter](https://ffmpeg.org/ffmpeg-filters.html#tpad)
+adds ten copies at the start, before [QSV upload](https://ffmpeg.org/ffmpeg-filters.html#hwupload).
+The encoder still gets eleven preroll pictures. The first write permits
+only that prefix of output. Subsequent writes permit one picture each.
+No motion probe, reordered session or other provider uses this filter.
+
+The exact requested mode and `probe_inputs: 1` must come back at open.
+`probe_frames` counts the expanded prefix. Three packets including two
+IDRs are checked before movie submission. The remaining eight are checked
+and discarded as the pipeline drains. The movie still starts on its own
+IDR, with timestamp zero after removing the whole prefix. A missing
+filter, blocked preroll or inconsistent receipt can cause pre-input
+refusal. A bad movie boundary, missing packet or extra tail fails the job.
+
+| Tight input | Eleven direct writes | One write | Bytes avoided per open |
+| --- | ---: | ---: | ---: |
+| 1920×1080 NV12 | 34,214,400 | 3,110,400 | 31,104,000 |
+| 3840×2160 NV12 | 136,857,600 | 12,441,600 | 124,416,000 |
+| 3840×2160 P010 | 273,715,200 | 24,883,200 | 248,832,000 |
+
+These are calculated payload sizes for the helper-to-encoder pipe.
+With N movie pictures its total byte ratio is (N + 11) / (N + 1).
+Even a one-picture movie therefore reaches only 6× on this link.
+The filter still feeds all device uploads and all encoder work.
+Reject an end-to-end 10× prediction from this change alone.
+
+A standalone FFmpeg 9.1 rawvideo pipe experiment at 128×128 compared
+the direct and cloned prefixes at 24, 30000/1001, 60000/1001 and 240 fps
+in both layouts. With stdin held open, all eleven framecrc rows arrived
+before any movie data. Three distinct movie inputs followed. All
+timestamps, durations and packet checksums matched across the two paths.
+This covers filter semantics only. Driver latency, encoder output,
+quality and whole-job speed remain unmeasured. Recheck on each target
+installation, including whether output appears before another input is
+needed, and include refused attempts in short-job timings.

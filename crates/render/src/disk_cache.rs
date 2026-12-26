@@ -512,6 +512,9 @@ struct Queue {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     job_bytes: usize,
     busy: bool,
+    /// Only the active encoded key can justify waiting for a cache miss.
+    #[cfg(not(target_arch = "wasm32"))]
+    writing_encoded: Option<u128>,
     /// Unfinished purges being deleted at open ([`DiskCache::open`]); [`DiskCache::flush`] waits
     /// for them.
     sweeps: usize,
@@ -1232,6 +1235,8 @@ impl DiskCache {
                     jobs: Default::default(),
                     job_bytes: 0,
                     busy: cfg!(not(target_arch = "wasm32")),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    writing_encoded: None,
                     sweeps: 0,
                     purges: 0,
                     interrupted_drops: vec![],
@@ -2290,6 +2295,28 @@ impl DiskCache {
         self.index.lock().ok()?.map.get(&(Kind::Encoded, key)).map(|entry| entry.bytes)
     }
 
+    /// Whether the encoded piece `key` is stored, waiting at most `limit` for one still queued or
+    /// being written.
+    pub fn settle_encoded(&self, key: u128, limit: std::time::Duration) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (m, cv) = &*self.queue;
+            let started = std::time::Instant::now();
+            // (the index is never looked at with the queue locked)
+            while !self.contains(Kind::Encoded, key) {
+                let Ok(q) = m.lock() else { break };
+                let queued = q.writing_encoded == Some(key) || q.jobs.iter().any(|j| matches!(j, Job::Write(Kind::Encoded, k, ..) if *k == key));
+                let Some(left) = limit.checked_sub(started.elapsed()).filter(|left| queued && !left.is_zero()) else { break };
+                if cv.wait_timeout(q, left).is_err() {
+                    break;
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = limit;
+        self.contains(Kind::Encoded, key)
+    }
+
     /// Read within a batch's file allowance. Validate the expected packet
     /// count and total payload before allocating any packet buffers.
     pub fn get_encoded_with_limits(&self, key: u128, max_file: u64, packets: usize, max_payload: usize) -> Option<EncodedUnit> {
@@ -2508,6 +2535,10 @@ fn writer(dc: std::sync::Weak<DiskCache>, q: Arc<(Mutex<Queue>, Condvar)>) {
                     && let Some(j) = g.pop()
                 {
                     g.busy = true;
+                    g.writing_encoded = match &j {
+                        Job::Write(Kind::Encoded, key, ..) => Some(*key),
+                        _ => None,
+                    };
                     break j;
                 }
                 if dc.strong_count() == 0 {
@@ -2533,6 +2564,7 @@ fn writer(dc: std::sync::Weak<DiskCache>, q: Arc<(Mutex<Queue>, Condvar)>) {
         drop(cache);
         if let Ok(mut g) = m.lock() {
             g.busy = false;
+            g.writing_encoded = None;
             if let Some(key) = written {
                 g.pending_frames.remove(&key);
             }
@@ -3984,6 +4016,8 @@ mod tests {
             jobs: Default::default(),
             job_bytes: 0,
             busy: true,
+            #[cfg(not(target_arch = "wasm32"))]
+            writing_encoded: None,
             sweeps: 0,
             purges: 0,
             interrupted_drops: vec![],

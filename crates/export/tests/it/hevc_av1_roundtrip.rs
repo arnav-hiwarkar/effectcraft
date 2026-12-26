@@ -67,6 +67,40 @@ fn run_with_progress(
 }
 
 #[test]
+fn direct_software_jobs_refuse_rgba_before_opening_an_opaque_output() {
+    use OutputFormat::{Av1, H264, Hevc, JpegSequence, WebM};
+    use effectcraft_export::render_queue::Channels;
+    use effectcraft_export::{ExportError, plan::ExportPlan};
+
+    let (p, cid) = project(None);
+    let settings = RenderSettings::default();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("previous");
+    std::fs::write(&path, b"keep").unwrap();
+    for format in [H264, Hevc, Av1, WebM, JpegSequence] {
+        let mut om = module(format, 2);
+        om.webm_codec = WebmVideoCodec::Av1;
+        om.channels = Channels::Rgba;
+        let job = Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: cid,
+            settings: &settings,
+            output: &om,
+            path: path.to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options: Default::default(),
+        };
+        assert!(matches!(ExportPlan::compile(&job), Err(ExportError::Unsupported(msg)) if msg.contains("alpha")));
+        assert!(matches!(export(&job, &mut |_| true), Err(ExportError::Unsupported(msg)) if msg.contains("alpha")));
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+    }
+}
+
+#[test]
 fn cancelling_during_repeated_hevc_gops_discards_the_movie() {
     let (p, cid) = project(None);
     let om = module(OutputFormat::Hevc, 2);

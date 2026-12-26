@@ -43,16 +43,44 @@ impl NvencTrial {
 // receipt first with typed deserialization so duplicate fields also fail.
 pub(super) fn claims_bridge(json: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(json).is_ok_and(|v| {
-        ["requested_rate", "probe_frames", "live_probe", "requested_mode", "nvenc_trial", "d3d11va_verified_frames"].iter().any(|key| v.get(key).is_some())
+        ["requested_rate", "probe_frames", "probe_inputs", "live_probe", "requested_mode", "nvenc_trial", "d3d11va_verified_frames"]
+            .iter()
+            .any(|key| v.get(key).is_some())
     })
 }
 
 impl Opened {
+    pub(super) fn matches_nvenc_trial(&self, requested: Option<&std::ffi::OsStr>, p: &EncodeParams, depth: u8) -> bool {
+        let reported = self.bridge.as_ref().and_then(|bridge| bridge.nvenc_trial.as_ref());
+        match (requested, reported) {
+            (None, None) => true,
+            (Some(name), Some(trial)) => name == trial.requested.as_str() && self.confirmed_probe("nvenc", p, depth).is_some(),
+            _ => false,
+        }
+    }
+
+    /// Only fixed descriptions of validated observations reach the job log.
+    pub fn nvenc_observation(&self) -> Option<&'static str> {
+        let trial = self.bridge.as_ref()?.nvenc_trial.as_ref()?;
+        match trial.requested.as_str() {
+            "control" => Some("NVENC control only"),
+            "spatial" => Some("spatial AQ requested, repeatable probe slice size change"),
+            "temporal" => Some("temporal AQ requested, repeatable probe slice size change"),
+            "lookahead" => Some("lookahead requested, repeatable response two pictures before the probe input changed"),
+            _ => None,
+        }
+    }
+
     /// Return the requested rate mode and number of validated probe packets.
     /// The v1 bridge buffers exactly its delay beyond the second IDR. One
     /// reordered picture needs a fourth packet to exercise the B picture too.
     pub fn confirmed_probe(&self, api: &str, p: &EncodeParams, depth: u8) -> Option<(&'static str, u32)> {
         let bridge = self.bridge.as_ref()?;
+        // Clone modes have their own one-input contract in confirmed_mode.
+        // The ordinary path must have fed each picture it reports.
+        if bridge.probe_inputs.is_some_and(|n| n != bridge.probe_frames) {
+            return None;
+        }
         let mode = bridge.confirmed_request(api, &p.profile, depth, p.bitrate_kbps)?;
         Some((mode, self.live_packets(api, p)?))
     }
@@ -62,6 +90,15 @@ impl Opened {
     pub fn confirmed_mode(&self, api: &str, p: &EncodeParams, depth: u8, mode: &str, qp: Option<u8>) -> bool {
         let Some(bridge) = &self.bridge else { return false };
         if self.reorder != 0 || self.live_packets(api, p) != Some(3) || bridge.requested_intel.is_some() || bridge.requested_mode.as_deref() != Some(mode) {
+            return false;
+        }
+        // Older direct trials predate probe_inputs. A cloned session
+        // must report one pipe input and still pass the full live probe.
+        if mode.starts_with("clone-") {
+            if bridge.probe_inputs != Some(1) {
+                return false;
+            }
+        } else if bridge.probe_inputs.is_some_and(|count| count != bridge.probe_frames) {
             return false;
         }
         match qp {
@@ -150,6 +187,19 @@ mod tests {
         assert!(!opened.confirmed_mode("QSV", &p, 10, "std7-cqp", Some(22)));
         assert!(!opened.confirmed_mode("QSV", &p, 10, "lp7-cqp", Some(23)));
         assert!(!opened.confirmed_mode("QSV", &p, 10, "lp7-cqp", None));
+        let mut cloned = receipt.clone();
+        cloned["requested_mode"] = json!("clone-lp7-cqp");
+        for count in [json!(null), json!(0), json!(2), json!(11)] {
+            cloned["probe_inputs"] = count;
+            assert!(!session(&cloned).confirmed_mode("QSV", &p, 10, "clone-lp7-cqp", Some(22)));
+        }
+        cloned["probe_inputs"] = json!(1);
+        assert!(session(&cloned).confirmed_mode("QSV", &p, 10, "clone-lp7-cqp", Some(22)));
+        cloned["live_probe"]["checked_packets"] = json!(1);
+        assert!(!session(&cloned).confirmed_mode("QSV", &p, 10, "clone-lp7-cqp", Some(22)));
+        let mut direct = receipt.clone();
+        direct["probe_inputs"] = json!(1);
+        assert!(!session(&direct).confirmed_mode("QSV", &p, 10, "lp7-cqp", Some(22)));
         for (key, value) in [("requested_mode", json!(null)), ("requested_intel", json!("lp7")), ("probe_frames", json!(12)), ("live_probe", json!(null))] {
             let mut altered = receipt.clone();
             altered[key] = value;
@@ -186,21 +236,33 @@ mod tests {
             "nvenc_trial":{"requested":"lookahead","requested_lookahead":2,"probe_sessions":8,"observed_future_distance":2,
                 "evidence":"repeatable_slice_length_change","driver_readback":false,"quality_verified":false}
         });
-        let confirm = |value, reorder| {
-            let opened = Opened {
-                bridge: Some(serde_json::from_value(value).unwrap()),
-                job: 1,
-                surface: true,
-                codec_config: vec![],
-                delay: 8,
-                reorder,
-                hardware: true,
-                vt_quality_permille: None,
-            };
-            opened.confirmed_probe("NVENC", &params, 10)
+        let session = |value, reorder| Opened {
+            bridge: Some(serde_json::from_value(value).unwrap()),
+            job: 1,
+            surface: true,
+            codec_config: vec![],
+            delay: 8,
+            reorder,
+            hardware: true,
+            vt_quality_permille: None,
         };
+        let opened = session(receipt.clone(), 0);
+        assert!(opened.matches_nvenc_trial(Some("lookahead".as_ref()), &params, 10));
+        assert!(!opened.matches_nvenc_trial(Some("temporal".as_ref()), &params, 10));
+        assert!(!opened.matches_nvenc_trial(None, &params, 10));
+        let mut ignored = receipt.clone();
+        ignored["nvenc_trial"] = json!(null);
+        ignored["probe_frames"] = json!(11);
+        ignored["live_probe"]["checked_packets"] = json!(3);
+        let ordinary = session(ignored, 0);
+        assert!(ordinary.matches_nvenc_trial(None, &params, 10));
+        assert!(!ordinary.matches_nvenc_trial(Some("lookahead".as_ref()), &params, 10));
+        let confirm = |value, reorder| session(value, reorder).confirmed_probe("NVENC", &params, 10);
         assert_eq!(confirm(receipt.clone(), 0), Some(("VBR", 7)));
         assert!(confirm(receipt.clone(), 1).is_none());
+        let mut contradictory = receipt.clone();
+        contradictory["probe_inputs"] = json!(1);
+        assert!(confirm(contradictory, 0).is_none());
         for (path, value) in [
             ("/nvenc_trial", json!(null)),
             ("/nvenc_trial/observed_future_distance", json!(1)),
