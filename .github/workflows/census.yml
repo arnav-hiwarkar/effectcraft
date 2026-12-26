@@ -1,0 +1,103 @@
+name: Export integration census
+on:
+  push:
+    branches: [10wh/census-integration]
+permissions:
+  contents: read
+env:
+  HARNESS: 486c019cdd8cf24e9835091876913c64e688c9b6
+  BASE: 394954b1812fbcb63c06ed9d2153716b1a4284bc
+  HEAD_REV: a6887eef57bf3ebf9c840338127b05c949f967e0
+  PATCH: 87dacba88e7f07c35005985f0459eb9e84a2dd470bd5890ad49f4f4f7376150c
+  LIB_REV: a754ce614e68eaa6f767c8ede383085666f89264
+defaults:
+  run:
+    shell: bash
+jobs:
+  build:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [base, head]
+    env:
+      SIDE: ${{ matrix.side }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.side == 'base' && env.BASE || env.HEAD_REV }}
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -qy pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libasound2-dev
+          patch=patches/craft-libs-all.patch
+          echo "$PATCH  $patch" | sha256sum -c -
+          git init -q /tmp/lib
+          git -C /tmp/lib fetch -q --depth 1 https://github.com/storytold/craft-libs "$LIB_REV"
+          git -C /tmp/lib checkout -q FETCH_HEAD
+          git -C /tmp/lib apply "$PWD/$patch"
+          printf '\npaths = ["/tmp/lib/crates/video"]\n' > /tmp/census.toml
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: census-${{ env.PATCH }}
+      - run: |
+          set -euo pipefail
+          mkdir -p dist
+          cargo --config /tmp/census.toml tree --locked -p effectcraft-cli --prefix none > "dist/$SIDE.tree"
+          grep '^craft-video .*[(]/tmp/lib/crates/video[)]' "dist/$SIDE.tree"
+          cargo --config /tmp/census.toml build --locked --release -p effectcraft-cli
+          cp target/release/effectcraft-cli "dist/$SIDE"
+          git rev-parse HEAD > "dist/$SIDE.rev"
+          sha256sum "dist/$SIDE" > "dist/$SIDE.sha256"
+          rustc -vV > "dist/$SIDE.rustc"
+          echo "$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT" > "dist/$SIDE.run"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ matrix.side }}-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+  measure:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      RAYON_NUM_THREADS: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.HARNESS }}
+          path: tools
+          sparse-checkout: bench
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: census-*-${{ github.run_attempt }}
+          merge-multiple: true
+          path: dist/
+      - run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -qy ffmpeg time libfontconfig1 libasound2t64
+          sha256sum -c dist/*.sha256
+          cmp dist/base.rustc dist/head.rustc
+          chmod +x dist/base dist/head
+          mkdir report
+          lscpu > report/cpu.txt
+          ffmpeg -version > report/decoder.txt
+          test "$(git -C tools rev-parse HEAD)" = "$HARNESS"
+          cp dist/*.* report/
+          ln -s base dist/cli-base
+          ln -s head dist/cli-repeat
+          BENCH="$PWD/dist" PYTHONPATH="$PWD/tools/bench" python3 -u bench/census.py "$PWD/dist/base"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: measurements-${{ github.run_attempt }}
+          path: report/
+          if-no-files-found: error
