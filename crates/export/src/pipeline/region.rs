@@ -96,3 +96,77 @@ fn padding_and_adjustment_layers_keep_full_canvas_sampling() {
         assert!(matches!(sample, Sample::Full(_)));
     }
 }
+
+fn graded_artwork(middle: &str, enabled: bool) -> (Project, ItemId) {
+    let (mut p, id) = artwork();
+    let comp = p.comp(id).unwrap().clone();
+    let solid = Solid { width: 97, height: 73, color: [1.0; 3], pixel_aspect: 1.0 };
+    let item = p.add_item("Grade", Label::Red, None, ItemKind::Solid(solid));
+    let mut layer = build::layer(&mut p, &comp, "Grade", LayerSource::Solid { item }, (97, 73), None);
+    layer.switches.adjustment = true;
+    layer.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(71.0);
+    for (i, effect) in ["ec.channel.invert", middle, "ec.color.exposure"].into_iter().enumerate() {
+        let mut ids = build::Ids(&mut p.next_id);
+        let mut group = if effect == "unknown.effect" {
+            let mut g = ids.group(effect, effect);
+            g.kind = effectcraft_project::GroupKind::Effect { effect: effect.into() };
+            g
+        } else {
+            let spec = effectcraft_effects::find(effect).unwrap();
+            effectcraft_effects::instantiate(spec, &mut ids, spec.name, [97.0, 73.0])
+        };
+        group.enabled = i != 1 || enabled;
+        if i == 2 {
+            group.prop_mut("master/exposure").unwrap().value = Value::Scalar(0.53);
+        }
+        layer.props.sub_mut("effects").unwrap().children.push(group.into());
+    }
+    p.comp_mut(id).unwrap().layers.insert(0, layer);
+    (p, id)
+}
+
+#[test]
+fn clipped_grade_preserves_odd_field_order_alpha_and_packed_planes() {
+    let (mut project, id) = graded_artwork("ec.stylize.glow", false);
+    let crop = Crop { enabled: true, top: 13, left: 17, right: 47, bottom: 39, ..Default::default() };
+    let output = OutputModule { crop, ..OutputModule::for_format(OutputFormat::Hevc) };
+    for (depth, field_render, input, bits) in [
+        (BitDepth::Bpc8, FieldRender::UpperFirst, Input::Yuv420(Yuv420::default()), 8),
+        (BitDepth::Bpc32, FieldRender::LowerFirst, Input::Main10 { share_with_gop: false }, 10),
+    ] {
+        project.settings.bit_depth = depth;
+        let settings = RenderSettings { field_render, ..Default::default() };
+        let job = job(&project, id, &settings, &output);
+        let mut full = Cx::new(&job);
+        full.clip_crop = false;
+        let mut clipped = Cx::new(&job);
+        clipped.clip_crop = true;
+        let comp = clipped.comp().unwrap();
+        let expected = full.frame(comp, 3);
+        let Sample::Output(actual) = block_on(clipped.render_sample(comp, 3, crate::JobRenderer::Cpu)) else { panic!("grade declined") };
+        assert!(expected.data.iter().any(|p| p[3] > 0.0 && p[3] < 1.0));
+        assert!(actual == expected, "{depth:?} {field_render:?}");
+        let (w, h) = output.output_size(comp, &settings);
+        let reference = input.pack(&full, comp, &expected, Channels::Rgb, w, h);
+        let packed = clipped.cpu_sink_frames(comp, vec![3], (w, h), input);
+        assert_eq!(packed[0].planes(bits, w, h).unwrap(), reference.planes(bits, w, h).unwrap());
+    }
+}
+
+#[test]
+fn a_spatial_step_between_grades_never_reads_a_clipped_backdrop() {
+    let settings = RenderSettings::default();
+    let crop = Crop { enabled: true, top: 13, left: 17, right: 47, bottom: 39, ..Default::default() };
+    let output = OutputModule { crop, ..OutputModule::for_format(OutputFormat::Hevc) };
+    let spatial = effectcraft_effects::registry()
+        .iter()
+        .map(|s| s.id)
+        .filter(|id| id.starts_with("ec.blur.") || id.contains("glow") || id.contains("displac"));
+    for effect in spatial.chain(["ec.time.echo", "unknown.effect"]) {
+        let (project, id) = graded_artwork(effect, true);
+        let job = job(&project, id, &settings, &output);
+        let mut cx = Cx::new(&job);
+        cx.clip_crop = true;
+        assert!(cx.clip_output(&mut cx.renderer_on(crate::JobRenderer::Cpu)).is_none(), "{effect}");
+    }
+}
