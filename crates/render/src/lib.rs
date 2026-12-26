@@ -48,6 +48,7 @@ mod fx_host;
 mod layers;
 mod opts;
 mod pipeline;
+mod pointwise;
 
 pub use accel::{Accelerator, Backend, FrameMemory, FxStep, FxTarget, Pending420};
 pub use footage::{
