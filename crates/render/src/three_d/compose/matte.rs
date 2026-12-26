@@ -95,11 +95,15 @@ fn projected_bounds(items: &[Item]) -> PxRect {
     })
 }
 
-pub(super) fn matte_for(r: &Renderer, ctx: &EvalCtx, layer: &Layer, out: (u32, u32)) -> Option<Arc<ScreenMatte>> {
+pub(super) fn matte_for(r: &Renderer, ctx: &EvalCtx, layer: &Layer, out: (u32, u32), consumers: Option<&[Item]>) -> Option<Arc<ScreenMatte>> {
     let tm = layer.track_matte?;
     let m = ctx.comp.layer(tm.layer).filter(|m| m.id != layer.id)?;
+    // Both fragment loops reject pixels outside each consumer's bbox
+    // before reading its matte. An inverted exterior remains visible
+    // inside those boxes. Dense API callers still get the full picture.
+    let window = consumers.map(projected_bounds);
     let (values, area) = if !m.is_3d() {
-        let (img, x, y) = r.matte_landing(ctx, m, out);
+        let (img, x, y) = r.matte_landing_in(ctx, m, out, window);
         let area = PxRect { x0: x, y0: y, x1: x + img.width, y1: y + img.height };
         (img.data.par_iter().map(|&q| matte_factor(q, tm.kind)).collect(), area)
     } else if m.is_active_at(ctx.time) {
@@ -111,7 +115,8 @@ pub(super) fn matte_for(r: &Renderer, ctx: &EvalCtx, layer: &Layer, out: (u32, u
         // plane's deferred blur plan. Sample its padded, blurred buffer here.
         let software = Renderer { defer_dof: false, ..*r };
         let its = prepare_all(&software, ctx, &solo, 0, out, true, None);
-        let area = projected_bounds(&its);
+        let bounds = projected_bounds(&its);
+        let area = window.map_or(bounds, |w| bounds.intersect(w));
         let count = (area.x1 - area.x0) as usize * (area.y1 - area.y0) as usize;
         let mut values = vec![matte_factor([0.0; 4], tm.kind); count];
         if !its.is_empty() {
@@ -165,7 +170,7 @@ fn flat_providers_match_whole_placement_for_cpu_and_accelerator() {
         }
         for kind in [MatteKind::Alpha, MatteKind::AlphaInverted, MatteKind::Luma, MatteKind::LumaInverted] {
             layer.track_matte = Some(TrackMatte { layer: m.id, kind });
-            let matte = matte_for(&r, &ctx, &layer, out).unwrap();
+            let matte = matte_for(&r, &ctx, &layer, out, None).unwrap();
             if size != out || !active || opacity == 0.0 {
                 let ScreenMatte::Window { values, expanded, .. } = &*matte else { panic!("unexpected dense matte") };
                 assert!(values.len() < full.data.len() / 4 && expanded.get().is_none());
@@ -224,7 +229,7 @@ fn projected_mattes_match_the_full_rgba_run_at_absolute_shutter_positions() {
         }
         for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
             layer.track_matte = Some(TrackMatte { layer: m.id, kind });
-            let matte = matte_for(&r, &ctx, &layer, out).unwrap();
+            let matte = matte_for(&r, &ctx, &layer, out, None).unwrap();
             if size != out {
                 let ScreenMatte::Window { values, expanded, .. } = &*matte else { panic!("full projected matte") };
                 assert!(values.len() < full.data.len() / 4 && expanded.get().is_none());
@@ -242,6 +247,64 @@ fn projected_mattes_match_the_full_rgba_run_at_absolute_shutter_positions() {
                 .to_bits();
                 assert_eq!(matte.factor(i % stride, i / stride, stride).to_bits(), expected, "{centre:?} {kind:?} at {i}");
                 assert_eq!(dense[i].to_bits(), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn tiny_moving_consumers_bound_large_flat_and_projected_providers() {
+    use super::{composite, gather};
+    use crate::three_d::tests::{setup_sized, solid3};
+    use crate::{NoFootage, RenderOpts};
+    use effectcraft_keyframe::{Keyframe, Value};
+    use effectcraft_project::TrackMatte;
+    use effectcraft_raster::Image;
+    use effectcraft_time::Tick;
+
+    let out = (193, 83);
+    for projected in [false, true] {
+        let (mut p, cid, comp) = setup_sized(out.0, out.1);
+        let mut provider = solid3(&mut p, &comp, [0.7, 0.5, 0.25], out.0, out.1, [96.5, 41.5, 0.0]);
+        provider.switches.three_d = projected;
+        provider.switches.video = false;
+        provider.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(65.0);
+        let mut fill = solid3(&mut p, &comp, [0.25, 0.5, 0.9], 11, 13, [116.5, 51.5, 0.0]);
+        fill.switches.motion_blur = true;
+        let at = |t, x| Keyframe::new(t, Value::Vec3([x, 51.5, 0.0]));
+        fill.props.prop_mut("transform/position").unwrap().keys = vec![at(Tick::ZERO, 26.5), at(Tick::from_seconds_f64(1.0), 206.5)];
+        let c = p.comp_mut(cid).unwrap();
+        c.enable_motion_blur = true;
+        c.layers.extend([provider, fill]);
+        for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
+            let layers = &mut p.comp_mut(cid).unwrap().layers;
+            let id = layers[0].id;
+            layers[1].track_matte = Some(TrackMatte { layer: id, kind });
+            let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+            let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(0.5));
+            let run = [&ctx.comp.layers[1]];
+            let reference = gather(&r, &ctx, &run, out, false);
+            let mut full = Image::new(out.0, out.1);
+            composite(&mut full, &reference.items, &reference.lights, &[], run[0].id.0 as u32);
+            assert!(full.data.iter().any(|p| p[3] > 0.0));
+            let mut actual = Image::new(out.0, out.1);
+            r.draw_3d_run(&ctx, &run, &mut actual);
+            assert_eq!(actual.data, full.data, "{kind:?}, projected {projected}");
+
+            let compact = r.prepare_3d_run_windowed(&ctx, &run, out).unwrap();
+            let dense = r.prepare_3d_run(&ctx, &run, out).unwrap();
+            let small = compact.planes[0].matte.as_ref().unwrap();
+            let whole = dense.planes[0].matte.as_ref().unwrap();
+            assert!(compact.planes[0].geos.len() > 1);
+            assert!(!small.values.is_empty() && small.values.len() < whole.len() / 4);
+            let [x, y, w, h] = small.rect;
+            assert!(x > 0 && y > 0);
+            for j in 0..h {
+                for i in 0..w {
+                    let a = small.values[(j * w + i) as usize];
+                    let b = whole[((j + y) * out.0 + x + i) as usize];
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
             }
         }
     }

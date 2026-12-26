@@ -1086,13 +1086,19 @@ impl<'a> Renderer<'a> {
     }
 
     /// The provider's video switch does not affect a track matte read.
-    pub(crate) fn matte_landing(&self, ctx: &EvalCtx, m: &Layer, size: (u32, u32)) -> (Image, u32, u32) {
+    fn matte_landing(&self, ctx: &EvalCtx, m: &Layer, size: (u32, u32)) -> (Image, u32, u32) {
+        self.matte_landing_in(ctx, m, size, None)
+    }
+
+    /// A Classic 3D fragment never reads the provider beyond its own
+    /// projected bounds. Keep placement and filtering on the original grid.
+    pub(crate) fn matte_landing_in(&self, ctx: &EvalCtx, m: &Layer, size: (u32, u32), window: Option<color::PxRect>) -> (Image, u32, u32) {
         if m.is_active_at(ctx.time)
             && let Some(buf) = self.layer_buf(ctx, m)
         {
             let mo = ctx.opacity(m) as f32;
             let pl = self.placement(ctx, m, &buf);
-            self.isolated_crop(size, &pl, &buf, mo, None).unwrap_or_else(|| self.tracked_landing(size, &pl, &buf, mo))
+            self.isolated_crop(size, &pl, &buf, mo, window).unwrap_or_else(|| self.tracked_landing(size, &pl, &buf, mo))
         } else {
             (Image::new(0, 0), 0, 0)
         }

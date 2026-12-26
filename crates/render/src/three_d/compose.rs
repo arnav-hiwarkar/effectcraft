@@ -520,7 +520,7 @@ pub(crate) fn draw_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], canvas: &mut
         return;
     }
     let out = (canvas.width, canvas.height);
-    let g = gather(r, ctx, run, out);
+    let g = gather(r, ctx, run, out, true);
     let casters: Vec<&Item> = g.items.iter().chain(g.extra.iter()).filter(|i| r.opts.shadows() && i.mat.casts_shadows != 0 && !i.geos.is_empty()).collect();
     composite(canvas, &g.items, &g.lights, &casters, run[0].id.0 as u32);
     for l in run.iter().filter(|l| r.quality(l) == effectcraft_project::Quality::Wireframe) {
@@ -536,7 +536,7 @@ struct Gathered<'a> {
     lights: Vec<LightState>,
 }
 
-fn gather<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Layer], out: (u32, u32)) -> Gathered<'a> {
+fn gather<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Layer], out: (u32, u32), crop_mattes: bool) -> Gathered<'a> {
     // Only the absence of *any* camera rules out a cut during the shutter. Keep this
     // shortcut local to the run so nested comps still select their own cameras.
     let fixed_cam = (r.collapse3d.is_none() && r.opts.view.is_none() && r.opts.camera.is_none() && !ctx.comp.layers.iter().any(Layer::is_camera))
@@ -551,11 +551,11 @@ fn gather<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Layer], out: (u32,
             // Stack order with room for a collapsed precomp's layers in between.
             let i = i * 1024;
             if let Some(collapsed) = r.collapsed(ctx, l) {
-                return collapsed_items(r, ctx, l, &collapsed, i, out);
+                return collapsed_items(r, ctx, l, &collapsed, i, out, crop_mattes);
             }
             let mut its = prepare_all(r, ctx, l, i, out, true, fixed_cam.as_ref());
             if !its.is_empty() {
-                let m = matte_for(r, ctx, l, out);
+                let m = matte_for(r, ctx, l, out, crop_mattes.then_some(its.as_slice()));
                 for it in &mut its {
                     it.matte = m.clone();
                 }
@@ -596,7 +596,15 @@ fn gather<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Layer], out: (u32,
 /// 3D space (world = precomp layer's world × nested world), depth-sorted with the run, so they
 /// intersect the parent's 3D layers; nested 2D layers lie on the precomp layer's plane in stack
 /// order. (Nested adjustment layers are skipped here.)
-fn collapsed_items<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, layer: &'a Layer, collapsed: &crate::Collapsed, order: usize, out: (u32, u32)) -> Vec<Item<'a>> {
+fn collapsed_items<'a>(
+    r: &Renderer<'a>,
+    ctx: &EvalCtx<'a>,
+    layer: &'a Layer,
+    collapsed: &crate::Collapsed,
+    order: usize,
+    out: (u32, u32),
+    crop_mattes: bool,
+) -> Vec<Item<'a>> {
     let op = ctx.opacity(layer) as f32 * r.opacity_mul();
     let Some((sub, nctx)) = r.collapse_into(ctx, layer, collapsed, op) else { return vec![] };
     let lookup = crate::eval::FrameLookup::new(nctx.comp);
@@ -617,7 +625,7 @@ fn collapsed_items<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, layer: &'a Layer, co
         }
         let mut its = prepare_all(&sub, &nctx, l, order + 1 + k.min(1022), out, true, None);
         if !its.is_empty() {
-            let m = matte_for(&sub, &nctx, l, out);
+            let m = matte_for(&sub, &nctx, l, out, crop_mattes.then_some(its.as_slice()));
             for it in &mut its {
                 it.matte = m.clone();
             }
@@ -950,14 +958,14 @@ pub struct Plane3d<M = Arc<Vec<f32>>> {
 /// Prepare a run of 3D layers for an accelerator. `None` when the run must be drawn on the CPU
 /// (adjustment, wireframe or environment background layers, Advanced 3D).
 pub(crate) fn gpu_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u32)) -> Option<Run3d> {
-    prepare_run(r, ctx, run, out, |m| m.dense(out))
+    prepare_run(r, ctx, run, out, false, |m| m.dense(out))
 }
 
 pub(crate) fn gpu_run_windowed(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u32)) -> Option<Run3d<Matte3d>> {
-    prepare_run(r, ctx, run, out, |m| m.window(out))
+    prepare_run(r, ctx, run, out, true, |m| m.window(out))
 }
 
-fn prepare_run<M>(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u32), pack: impl Fn(&ScreenMatte) -> M) -> Option<Run3d<M>> {
+fn prepare_run<M>(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u32), crop_mattes: bool, pack: impl Fn(&ScreenMatte) -> M) -> Option<Run3d<M>> {
     if run.is_empty() || run.iter().any(|l| l.switches.adjustment || l.environment_background || r.quality(l) == effectcraft_project::Quality::Wireframe) {
         return None;
     }
@@ -966,7 +974,7 @@ fn prepare_run<M>(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u32), 
     }
     // Depth of field is left to the accelerator (its blur runs where the planes are drawn).
     let rd = Renderer { defer_dof: true, ..*r };
-    let g = gather(&rd, ctx, run, out);
+    let g = gather(&rd, ctx, run, out, crop_mattes);
     let planes: Vec<Plane3d<M>> = g
         .items
         .into_iter()
