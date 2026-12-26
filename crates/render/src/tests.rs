@@ -295,6 +295,35 @@ fn an_adjustment_in_bands_matches_the_whole_frame() {
     }
 }
 
+#[test]
+fn masked_adjustment_modes_match_whole_frame_blending() {
+    use effectcraft_project::BitDepth;
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        for mode in [BlendMode::Screen, BlendMode::Color, BlendMode::StencilAlpha, BlendMode::AlphaAdd] {
+            let render = |whole: bool| {
+                let (mut p, cid, comp) = setup();
+                p.settings.bit_depth = depth;
+                p.settings.blend_linear = true;
+                let mut adj = solid(&mut p, &comp, [1.0; 3], 200, 100);
+                adj.switches.adjustment = true;
+                adj.blend_mode = mode;
+                adj.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(47.0);
+                let mask = build::mask(&mut Ids(&mut p.next_id), "Mask", ShapePath::rect([100.0, 50.0], 93.5, 73.5), MaskMode::Add, [0; 3]);
+                adj.props.sub_mut("masks").unwrap().children.push(mask.into());
+                add_effect_200(&mut p, &mut adj, "ec.channel.invert", &[]);
+                if whole {
+                    add_effect_200(&mut p, &mut adj, "ec.blur.gaussian", &[("blurriness", Value::Scalar(0.0))]);
+                }
+                let mut bg = solid(&mut p, &comp, [0.7, 0.35, 0.13], 160, 60);
+                bg.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(71.0);
+                p.comp_mut(cid).unwrap().layers.extend([adj, bg]);
+                render_frame(&p, cid, Tick::ZERO, 1.0)
+            };
+            assert!(render(false) == render(true), "{depth:?} {mode:?}");
+        }
+    }
+}
+
 /// A run of 3D layers is rounded to the project's depth once, also with an adjustment layer in it.
 #[test]
 fn an_adjustment_between_3d_layers_does_not_round_them() {

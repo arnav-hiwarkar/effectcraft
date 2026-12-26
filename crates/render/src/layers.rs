@@ -966,7 +966,10 @@ impl<'a> Renderer<'a> {
     fn adjusts_all(&self, ctx: &EvalCtx, layer: &Layer, (width, height): (u32, u32)) -> bool {
         let LayerSource::Solid { item } = &layer.source else { return false };
         let Some(ItemKind::Solid(solid)) = self.project.item(*item).map(|i| &i.kind) else { return false };
-        if layer.masks().is_some_and(|m| m.groups().any(|g| g.enabled)) || layer.track_matte.is_some() || self.blurred(ctx, layer) {
+        let masked = layer.masks().is_some_and(|m| {
+            m.groups().any(|g| g.enabled && !matches!(g.kind, effectcraft_project::GroupKind::Mask { mode: effectcraft_project::MaskMode::None, .. }))
+        });
+        if masked || layer.track_matte.is_some() || self.blurred(ctx, layer) {
             return false;
         }
         let (scale, w, h) = super::pipeline::solid_size(solid.width, solid.height, self.opts.scale);
@@ -988,8 +991,8 @@ impl<'a> Renderer<'a> {
         let origin = self.roi_offset().map_or([0.0; 2], |(x, y, _, _)| [-x, -y]);
         let stride = width as usize;
         let band = (y1 - y0).div_ceil(4 * rayon::current_num_threads()).max(32);
-        // (an effect may be kept to a mask of the layer, so the place matters)
-        let anywhere = matte.is_none() && layer.masks().is_none_or(|m| m.groups().next().is_none());
+        // The pointwise allowlist excludes effects that read mask paths.
+        let anywhere = matte.is_none();
         canvas[y0 * stride..y1 * stride].par_chunks_mut(band * stride).enumerate().for_each(|(b, rows)| {
             let top = y0 + b * band;
             if anywhere && let Some(mut colours) = Colours::of(rows, stride, x0..x1) {
@@ -1022,18 +1025,34 @@ impl<'a> Renderer<'a> {
             let stored = &mut stored[cols.clone()];
             row.clear();
             P::read(stored, &mut row);
-            let mix = |p: &mut [f32; 4], a: &[f32; 4], k: f32| {
-                for i in 0..4 {
-                    p[i] += (a[i] - p[i]) * k;
-                }
+            let mix = |p: &mut [f32; 4], a: &[f32; 4], coverage: f32| {
+                *p = mix_adjustment(*p, *a, layer.blend_mode, opacity, coverage);
             };
             match matte {
-                None => row.iter_mut().zip(adjusted).for_each(|(p, a)| mix(p, a, opacity)),
-                Some(m) => row.iter_mut().zip(adjusted).zip(&m[j * stride..][cols.clone()]).for_each(|((p, a), m)| mix(p, a, m[3] * opacity)),
+                None => row.iter_mut().zip(adjusted).for_each(|(p, a)| mix(p, a, 1.0)),
+                Some(m) => row.iter_mut().zip(adjusted).zip(&m[j * stride..][cols.clone()]).for_each(|((p, a), m)| mix(p, a, m[3])),
             }
             P::write(stored, &row, self.pipe.levels);
         }
     }
+}
+
+/// Normal interpolates the two images. Other modes follow Image::blend_from:
+/// apply the matte before testing alpha, and opacity afterwards. The two
+/// Dissolve modes, which would need coordinates, stay on the whole frame.
+fn mix_adjustment(mut below: [f32; 4], adjusted: [f32; 4], mode: BlendMode, opacity: f32, coverage: f32) -> [f32; 4] {
+    if mode == BlendMode::Normal {
+        let k = coverage * opacity;
+        for i in 0..4 {
+            below[i] += (adjusted[i] - below[i]) * k;
+        }
+        return below;
+    }
+    let source = adjusted.map(|v| v * coverage);
+    if source[3] <= 0.0 && !mode.is_stencil() {
+        return below;
+    }
+    effectcraft_color::blend_pixel(mode, below, source.map(|v| v * opacity), 0.5)
 }
 
 /// Rows of a canvas to adjust.
