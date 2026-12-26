@@ -225,7 +225,16 @@ struct Output {
     params: [u8; 32],
 }
 
+// The stamp follows this allocation through the pool. It is visible only
+// after successful completion, view release and unmap. A Weak does not keep
+// the old canvas (or a texture pool lease) alive.
+struct Packed {
+    frame: Weak<crate::damage::Frame>,
+    pipeline: wgpu::ComputePipeline,
+}
+
 struct Buffers {
+    packed: Option<Packed>,
     output: Output,
     staging: Option<wgpu::Buffer>,
 }
@@ -252,7 +261,7 @@ impl Buffers {
                 usage: wgpu::BufferUsages::UNIFORM,
             });
             if let Some((storage, staging)) = cached {
-                return Self { output: Output { storage, uniform, params }, staging };
+                return Self { packed: None, output: Output { storage, uniform, params }, staging };
             }
             let storage = device.create_buffer(&wgpu::BufferDescriptor { label: Some("yuv420 out"), size, usage: target.usage(), mapped_at_creation: false });
             let staging = (target == Target::Staged).then(|| {
@@ -263,7 +272,7 @@ impl Buffers {
                     mapped_at_creation: false,
                 })
             });
-            Self { output: Output { storage, uniform, params }, staging }
+            Self { packed: None, output: Output { storage, uniform, params }, staging }
         })
     }
 }
@@ -614,19 +623,34 @@ fn submit<'a, I: Into<MovieInput>>(
         }
     }
     let reused = cached.is_some();
-    let buffers =
+    let mut buffers =
         Buffers::prepare(&g.device, size, params, cached, target).map_err(|err| log::warn!(target: "effectcraft_gpu", "yuv420 buffers: {err}")).ok()?;
     let (pipe, extra, loads) = match &composite {
         Some(c) => (&c.pipeline, Some(&c.group), loads + c.loads),
         None => (pipe, None, loads),
     };
-    let encoder = record(e, yp, &img, layout, &buffers.output, pipe, extra);
-    if let Some(staging) = &buffers.staging {
-        encoder.copy_buffer_to_buffer(&buffers.output.storage, 0, staging, 0, size);
+    // A fused layer contributes more than the canvas. Never stamp it.
+    // prepare discarded the stamp if any uniform bit changed. Check the
+    // pipeline too: direct planar and semiplanar buffers can share a size,
+    // usage and uniforms but have entirely different word layouts.
+    let frame = if extra.is_none() { crate::damage::Frame::for_canvas(e, &img) } else { None };
+    let packed = frame.as_ref().map(|f| Packed { frame: Arc::downgrade(f), pipeline: pipe.clone() });
+    let held = matches!((&buffers.packed, &packed), (Some(old), Some(new)) if old.pipeline == new.pipeline && old.frame.ptr_eq(&new.frame));
+    buffers.packed = packed;
+    if !held {
+        let encoder = record(e, yp, &img, layout, &buffers.output, pipe, extra);
+        if let Some(staging) = &buffers.staging {
+            encoder.copy_buffer_to_buffer(&buffers.output.storage, 0, staging, 0, size);
+        }
     }
     e.submit();
     g.check_health().ok()?;
-    yp.submitted(size, active, loads, u64::from(w) * u64::from(h), target);
+    let pixels = u64::from(w) * u64::from(h);
+    if held {
+        yp.held(pixels);
+    } else {
+        yp.submitted(size, active, loads, pixels, target);
+    }
     // queue_map installs the queue pin independently of the map callback.
     // The reservation also stays live through the host reader's unmap.
     let map = g.queue_map(buffers.mapped_buffer(), Arc::clone(&slot.pin)).map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 map: {err}")).ok()?;
