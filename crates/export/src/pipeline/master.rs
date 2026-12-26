@@ -2,9 +2,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use craft_video::prores::{ChromaFormat, Frame};
-use effectcraft_project::render_queue::{Channels, OutputFormat, OutputModule};
+use effectcraft_project::render_queue::{Channels, FieldRender, OutputFormat, OutputModule};
 use effectcraft_project::{BitDepth, Comp};
-use effectcraft_render::{MasterFormat, MasterPlanes, MoviePack};
+use effectcraft_render::{MasterCrop, MasterFormat, MasterPlanes, MoviePack};
 use web_time::Instant;
 
 use super::{Cx, FrameSample, Input, Pixels, Stage};
@@ -33,7 +33,10 @@ impl Cx<'_> {
             && self.kept.get().is_none()
             && self.job.accel.is_some_and(|a| a.available())
             && self.choice().is_none_or(|c| c.renderer == crate::JobRenderer::Gpu)
-            && self.takes_planes(comp, size)
+            && !self.deferred()
+            && self.settings.field_render == FieldRender::Off
+            && !self.output.resize.enabled
+            && self.output.output_size(comp, self.settings) == size
             && std::env::var_os("EFFECTCRAFT_GPU_MASTER").is_none_or(|v| v != "0")
     }
 
@@ -83,7 +86,14 @@ impl Cx<'_> {
             a.fill(u16::MAX);
         }
         let dst = MasterPlanes { size: (w, h), format, y: &mut frame.y, cb: &mut frame.cb, cr: &mut frame.cr, alpha: frame.alpha.as_deref_mut() };
-        accel.comp_frame_master(&r, self.job.comp, time, to, dst)?;
+        let source = self.settings.output_size(comp);
+        let (top, left, _, _) = self.output.crop.edges(source.0, source.1, r.opts.scale);
+        if source == (w, h) && (left, top) == (0, 0) {
+            accel.comp_frame_master(&r, self.job.comp, time, to, dst)?;
+        } else {
+            let crop = MasterCrop { source, origin: (left, top) };
+            accel.comp_frame_master_crop(&r, self.job.comp, time, to, crop, dst)?;
+        }
         // As with Main 10, reject shifted words, impossible levels and
         // incomplete colour planes before any encoder sees this picture.
         // Use a reduction inside each block so a valid UHD frame does not
@@ -239,6 +249,21 @@ mod tests {
                 }
                 Some(())
             }
+            fn comp_frame_master_crop(&self, _: &Renderer, _: ItemId, t: Tick, to: MoviePack, crop: MasterCrop, dst: MasterPlanes<'_>) -> Option<()> {
+                assert!(matches!(to, MoviePack::Rgba(AlphaMode::Premultiplied)));
+                assert_eq!(crop, MasterCrop { source: (17, 7), origin: (-1, -1) });
+                assert_eq!(dst.size, crop.source);
+                if FrameRate::FPS_25.frame_at(t) == 4 {
+                    return None;
+                }
+                dst.y.fill(256);
+                dst.cb.fill(2048);
+                dst.cr.fill(2048);
+                let a = dst.alpha.unwrap();
+                a.fill(0);
+                a[18] = 1234;
+                Some(())
+            }
             fn supports_effect(&self, _: &str) -> bool {
                 false
             }
@@ -285,5 +310,24 @@ mod tests {
         let receipt = cx.master_description();
         assert!(receipt.contains("12-bit coverage before coding, straight"), "{receipt}");
         assert!(receipt.contains("2 pictures accepted, 2 float retries"), "{receipt}");
+        drop(cx);
+
+        // Same dimensions, different origin. A native-only call would
+        // silently send the wrong pixels. A retry must crop exactly once.
+        let mut shifted = output.clone();
+        shifted.alpha_mode = AlphaMode::Premultiplied;
+        shifted.crop = effectcraft_project::render_queue::Crop { enabled: true, top: -1, left: -1, bottom: 1, right: 1, ..Default::default() };
+        let shifted_job = Job { output: &shifted, ..job };
+        let cx = Cx::new(&shifted_job);
+        let pictures = block_on(cx.movie_frames(cx.comp().unwrap(), vec![2, 4], &Held::new(), (Channels::Rgba, 17, 7), input));
+        let Pixels::ProRes(Ok(first)) = pictures[0].as_ref() else { panic!("missing accepted crop") };
+        assert_eq!(first.alpha.as_ref().unwrap()[18], 1234);
+        let Pixels::ProRes(Ok(retry)) = pictures[1].as_ref() else { panic!("missing cropped retry") };
+        let a = retry.alpha.as_ref().unwrap();
+        assert!(a[..18].iter().all(|&v| v == 0));
+        assert!(a[18] > 0 && a[18] < a[19]);
+        assert!(retry.y[18] < retry.y[19]);
+        // Associated grey is a quarter here, unassociated grey would be half.
+        assert!(retry.y[19] < 4 * (64 + 876 / 3));
     }
 }
