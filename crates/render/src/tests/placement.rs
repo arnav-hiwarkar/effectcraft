@@ -682,3 +682,54 @@ fn white_adjustment_coverage_matches_full_placement_on_both_sides_of_an_integer_
         }
     }
 }
+
+/// A full-canvas clip forces an independently placed white adjustment foot.
+/// Compare it with the compact inverse, including rows wholly above/below
+/// the stored pixels and the first unmasked pixel to the right.
+#[test]
+fn inverted_adjustment_patch_keeps_both_opaque_margins_without_a_canvas_allocation() {
+    let (mut p, cid, comp) = setup();
+    let mut provider = solid(&mut p, &comp, [0.8, 0.5, 0.25], 17, 9);
+    provider.switches.video = false;
+    provider.props.prop_mut("transform/position").unwrap().value = Value::Vec3([127.25, 34.75, 0.0]);
+    provider.out_point = Tick::from_seconds_f64(0.75);
+    let id = provider.id;
+    let mut point = solid(&mut p, &comp, [0.0; 3], 200, 100);
+    point.switches.adjustment = true;
+    point.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(63.0);
+    let mut spatial = point.clone();
+    add_effect_200(&mut p, &mut point, "ec.channel.invert", &[]);
+    add_effect_200(&mut p, &mut spatial, "ec.blur.gaussian", &[("blurriness", Value::Scalar(4.0))]);
+    p.comp_mut(cid).unwrap().layers.extend([provider, point.clone()]);
+    let compact = Renderer::new(&p, &NoFootage, Default::default());
+    let full = Renderer { clip: Some(crate::color::PxRect { x0: 0, y0: 0, x1: 200, y1: 100 }), ..Renderer::new(&p, &NoFootage, Default::default()) };
+    let mut backdrop = crate::Image::new(200, 100);
+    for (i, p) in backdrop.data.iter_mut().enumerate() {
+        let v = (i * 73 % 1024) as f32 / 1023.0;
+        *p = [0.4 * v, 0.2 * (1.0 - v), 0.35, 0.7];
+    }
+    for time in [Tick::ZERO, Tick::from_seconds_f64(1.0)] {
+        let ctx = compact.ctx(cid, p.comp(cid).unwrap(), time);
+        for kind in [MatteKind::AlphaInverted, MatteKind::LumaInverted] {
+            for layer in [&mut point, &mut spatial] {
+                layer.track_matte = Some(TrackMatte { layer: id, kind });
+                let sparse = compact.make_adjustment_matte(&ctx, layer, (200, 100)).unwrap();
+                let dense = full.make_adjustment_matte(&ctx, layer, (200, 100)).unwrap();
+                assert_eq!(dense.image.data.len(), backdrop.data.len());
+                assert!(sparse.image.data.capacity() < dense.image.data.len() / 10);
+                assert_eq!(sparse.image.is_empty(), time != Tick::ZERO);
+                for mode in [BlendMode::Normal, BlendMode::Screen, BlendMode::Dissolve] {
+                    layer.blend_mode = mode;
+                    let (mut actual, mut expected) = (backdrop.clone(), backdrop.clone());
+                    compact.draw_layer(&ctx, layer, &mut actual, false);
+                    full.draw_layer(&ctx, layer, &mut expected, false);
+                    assert_ne!(expected, backdrop);
+                    assert!(
+                        actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
+                        "{kind:?} {mode:?} at {time:?}"
+                    );
+                }
+            }
+        }
+    }
+}
