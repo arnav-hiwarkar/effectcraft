@@ -59,6 +59,16 @@ impl<'a> EvenGroups<'a> {
 }
 
 impl VideoEncoder for EvenGroups<'_> {
+    fn shorten_unstarted(&mut self, end: u64) -> bool {
+        // The encoder created to describe the track knows only its own
+        // interval. Keep its worker pool when the first replay cuts the run.
+        if self.spent || end == 0 || end > self.end || !end.is_multiple_of(self.interval) {
+            return false;
+        }
+        self.end = end;
+        true
+    }
+
     fn sample_entry(&self) -> SampleEntry {
         self.now.sample_entry()
     }

@@ -70,6 +70,45 @@ fn job<'a>(project: &'a Project, comp: ItemId, settings: &'a RenderSettings, out
 }
 
 #[test]
+fn avc_long_hold_keeps_one_seed_and_can_stop_inside_a_replay() {
+    use effectcraft_project::render_queue::H264Preset;
+    use effectcraft_render::passes::block_on;
+
+    let (mut project, id, _) = scene();
+    project.settings.gpu_acceleration = false;
+    let comp = project.comp_mut(id).unwrap();
+    comp.layers.truncate(1);
+    comp.duration = RATE.tick_of(60 * i64::from(GROUP));
+    comp.work_area = (Tick::ZERO, comp.duration);
+    comp.layers[0].in_point = Tick::ZERO;
+    comp.layers[0].out_point = comp.duration;
+    let settings = RenderSettings::default();
+    let mut output = OutputModule::for_format(OutputFormat::H264);
+    output.h264_preset = H264Preset::Balanced;
+    output.keyframe_interval = GROUP;
+    output.audio = AudioOutput::Off;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hold.mp4");
+    let j = job(&project, id, &settings, &output, path.to_str().unwrap());
+    let encode = |progress: &mut dyn FnMut(&crate::Progress) -> bool| {
+        block_on(export_with_setup(&j, progress, RateReuse::Whole, true, Default::default(), |cx| cx.splice_replay = true, |_| {}))
+    };
+    let mut stopped = 0;
+    let cancelled = encode(&mut |p| {
+        stopped = p.done;
+        p.done <= u64::from(GROUP)
+    });
+    assert!(matches!(cancelled, Err(crate::ExportError::Cancelled)));
+    assert_eq!(stopped, u64::from(GROUP) + 1);
+    let report = encode(&mut |_| true).unwrap();
+    let replay = report.timing.packet_replay.unwrap();
+    assert_eq!(report.frames, settings.frame_count(project.comp(id).unwrap()));
+    assert_eq!(report.frames - replay.muxed_frames, u64::from(GROUP));
+    assert_eq!(replay.planned_frames, replay.muxed_frames);
+    assert!(replay.first_miss.is_none());
+}
+
+#[test]
 fn fixed_avc_groups_replay_between_edits_and_drain_a_singleton_tail() {
     use effectcraft_project::render_queue::H264Preset;
     use effectcraft_project::{Keyframe, Value};
