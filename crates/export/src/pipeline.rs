@@ -9,6 +9,7 @@ pub(crate) mod period;
 mod region;
 mod tiles;
 
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
 use effectcraft_project::render_queue::{
@@ -564,7 +565,8 @@ pub(crate) struct Cx<'a> {
     /// [`Renderer::partial`]
     partial: std::sync::atomic::AtomicBool,
     pub job: &'a Job<'a>,
-    pub project: Project,
+    /// Borrow the job snapshot until a render setting actually changes it.
+    pub project: Cow<'a, Project>,
     object_matte_warning: std::sync::Once,
     /// Processed layer buffers shared by the job's frames, as the viewer's layer cache: static
     /// and transform-only layers render once per job (the GPU compositor then uploads them
@@ -690,46 +692,60 @@ impl<'a> std::ops::Deref for Cx<'a> {
     }
 }
 
-/// The project as the Render Settings render it: Effects All On / All Off, Solo Switches All
-/// Off, Frame Blending and Motion Blur "On for Checked Layers" (the composition switches on).
-fn apply_overrides(p: &mut Project, s: &effectcraft_project::render_queue::RenderSettings) {
+/// Resolve project-wide render settings before the first frame. Best Settings
+/// requests both composition switches on, which is already the usual state.
+/// Preserve the immutable job snapshot and each unchanged composition in it.
+fn render_project<'a>(source: &'a Project, s: &effectcraft_project::render_queue::RenderSettings) -> Cow<'a, Project> {
+    let mut project = Cow::Borrowed(source);
+    // Depth applies to every layer and effect, including nested comps (#2022).
+    let depth = s.color_depth.resolve(source.settings.bit_depth);
+    if depth != source.settings.bit_depth {
+        project.to_mut().settings.bit_depth = depth;
+    }
+    let force = |setting| match setting {
+        SwitchOverride::Current => None,
+        SwitchOverride::OnForChecked => Some(true),
+        SwitchOverride::OffForAll => Some(false),
+    };
+    let blending = force(s.frame_blending);
+    let blur = force(s.motion_blur_override());
     let effects = match s.effects {
         EffectsMode::Current => None,
         EffectsMode::AllOn => Some(true),
         EffectsMode::AllOff => Some(false),
     };
     let clear_solo = s.solo == CurrentOrOff::AllOff;
-    // Keep the original composition snapshots for an unmodified render.
-    // Even requesting comp_mut would detach every shared Arc.
-    if effects.is_none() && !clear_solo && s.frame_blending == SwitchOverride::Current && s.motion_blur_override() == SwitchOverride::Current {
-        return;
+    let check_layers = effects.is_some() || clear_solo;
+    if !check_layers && blending.is_none() && blur.is_none() {
+        return project;
     }
-    let ids: Vec<_> = p.comps().map(|(i, _)| *i).collect();
-    for id in ids {
-        let Some(c) = p.comp_mut(id) else { continue };
-        match s.frame_blending {
-            SwitchOverride::Current => {}
-            SwitchOverride::OnForChecked => c.enable_frame_blending = true,
-            SwitchOverride::OffForAll => c.enable_frame_blending = false,
-        }
-        match s.motion_blur_override() {
-            SwitchOverride::Current => {}
-            SwitchOverride::OnForChecked => c.enable_motion_blur = true,
-            SwitchOverride::OffForAll => c.enable_motion_blur = false,
-        }
-        if effects.is_none() && !clear_solo {
+    let changes_layer = |l: &effectcraft_project::Layer| effects.is_some_and(|on| l.switches.effects != on) || (clear_solo && l.switches.solo);
+    for (id, original) in source.comps() {
+        let frame_blending = blending.unwrap_or(original.enable_frame_blending);
+        let motion_blur = blur.unwrap_or(original.enable_motion_blur);
+        // Even comp_mut alone would detach a shared composition. Inspect the
+        // source before touching either level of the copy-on-write snapshot.
+        if frame_blending == original.enable_frame_blending
+            && motion_blur == original.enable_motion_blur
+            && (!check_layers || !original.layers.iter().any(changes_layer))
+        {
             continue;
         }
-        // Keep unchanged layers shared with the source project.
-        for l in c.layers.iter_mut_where(|l| effects.is_some_and(|on| l.switches.effects != on) || (clear_solo && l.switches.solo)) {
-            if let Some(on) = effects {
-                l.switches.effects = on;
-            }
-            if clear_solo {
-                l.switches.solo = false;
+        let Some(c) = project.to_mut().comp_mut(*id) else { continue };
+        c.enable_frame_blending = frame_blending;
+        c.enable_motion_blur = motion_blur;
+        if check_layers {
+            for l in c.layers.iter_mut_where(changes_layer) {
+                if let Some(on) = effects {
+                    l.switches.effects = on;
+                }
+                if clear_solo {
+                    l.switches.solo = false;
+                }
             }
         }
     }
+    project
 }
 
 impl Drop for Cx<'_> {
@@ -748,11 +764,7 @@ fn stream_bytes(om: &OutputModule, w: u32, h: u32, frames: u64, fps: f64, with_a
 
 impl<'a> Cx<'a> {
     pub fn new(job: &'a Job<'a>) -> Cx<'a> {
-        let mut project = job.project.clone();
-        apply_overrides(&mut project, job.settings);
-        // Render Settings ▸ Color Depth overrides the project's depth for the whole render (every
-        // layer and effect quantises at it), not just the finished frame (#2022).
-        project.settings.bit_depth = job.settings.color_depth.resolve(project.settings.bit_depth);
+        let project = render_project(job.project, job.settings);
         let frame_times = (job.options.log == RenderLog::PlusPerFrameInfo).then(|| Mutex::new(Vec::new()));
         let caches = match job.options.caches {
             Some(c) => Caches::Run(c),
@@ -3486,8 +3498,7 @@ mod tests {
         let id = p.add_item("Comp", Label::Red, None, ItemKind::Comp(comp.into()));
         for effects in [EffectsMode::Current, EffectsMode::AllOn, EffectsMode::AllOff] {
             for solo in [CurrentOrOff::Current, CurrentOrOff::AllOff] {
-                let mut export = p.clone();
-                apply_overrides(&mut export, &RenderSettings { effects, solo, ..Default::default() });
+                let export = render_project(&p, &RenderSettings { effects, solo, ..Default::default() });
                 for (before, after) in p.comp(id).unwrap().layers.iter().zip(export.comp(id).unwrap().layers.iter()) {
                     let mut expected = before.clone();
                     expected.switches.effects = effects == EffectsMode::AllOn || (effects == EffectsMode::Current && before.switches.effects);
@@ -3497,6 +3508,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn best_settings_borrow_matching_comps_and_isolate_only_real_overrides() {
+        use effectcraft_color::Label;
+        use effectcraft_project::render_queue::{ColorDepth, RenderSettings};
+        use effectcraft_project::{ItemKind, render_templates::builtin_render_settings};
+        use effectcraft_time::FrameRate;
+
+        let mut source = Project::default();
+        source.settings.bit_depth = BitDepth::Bpc16;
+        let comp = Comp::new(17, 9, FrameRate::new(24, 1), Tick::from_seconds_f64(1.0));
+        let main = source.add_item("Main", Label::Red, None, ItemKind::Comp(comp.clone().into()));
+        let nested = source.add_item("Nested", Label::Red, None, ItemKind::Comp(comp.into()));
+        let best = builtin_render_settings().into_iter().find(|s| s.name == "Best Settings").unwrap();
+        let output = OutputModule::default();
+        {
+            let job = Job {
+                project: &source,
+                footage: &effectcraft_render::NoFootage,
+                expr: None,
+                accel: None,
+                comp: main,
+                settings: &best,
+                output: &output,
+                path: "unused.png",
+                sink: None,
+                nested_switches: true,
+                options: Default::default(),
+            };
+            let cx = Cx::new(&job);
+            assert!(std::ptr::eq(&*cx.project, &source), "matching Best Settings should not copy the queue or project");
+        }
+        source.comp_mut(nested).unwrap().enable_frame_blending = false;
+        source.comp_mut(nested).unwrap().enable_motion_blur = false;
+        let original = source.clone();
+        for frame_blending in SwitchOverride::ALL {
+            for motion_blur_mode in SwitchOverride::ALL {
+                for motion_blur in [true, false] {
+                    for color_depth in ColorDepth::ALL {
+                        let settings = RenderSettings { frame_blending, motion_blur_mode, motion_blur, color_depth, ..Default::default() };
+                        let actual = render_project(&source, &settings);
+                        let mut eager = source.clone();
+                        eager.settings.bit_depth = color_depth.resolve(source.settings.bit_depth);
+                        for id in [main, nested] {
+                            let c = eager.comp_mut(id).unwrap();
+                            if frame_blending != SwitchOverride::Current {
+                                c.enable_frame_blending = frame_blending == SwitchOverride::OnForChecked;
+                            }
+                            if !motion_blur || motion_blur_mode != SwitchOverride::Current {
+                                c.enable_motion_blur = motion_blur && motion_blur_mode == SwitchOverride::OnForChecked;
+                            }
+                            let before = source.comp(id).unwrap();
+                            assert_eq!(std::ptr::eq(actual.comp(id).unwrap(), before), *c == *before);
+                        }
+                        assert_eq!(&*actual, &eager);
+                        assert_eq!(std::ptr::eq(&*actual, &source), eager == source);
+                    }
+                }
+            }
+        }
+        assert_eq!(source, original);
     }
 
     #[test]
