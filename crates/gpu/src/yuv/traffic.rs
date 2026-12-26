@@ -13,7 +13,7 @@ use super::{Target, YuvPipe};
 pub struct PackedTraffic {
     pub submissions: u64,
     pub submitted_pixels: u64,
-    /// Logical RGBA32F texture loads including repeated mean-colour edges.
+    /// Logical RGBA32F taps including repeated mean-colour edges and transparent filter taps.
     pub texture_reads: u64,
     /// Includes the padding subset reported in `padding`.
     pub storage_writes: u64,

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use effectcraft_project::ItemId;
 use effectcraft_raster::yuv::{Codes420, Frame420, Planes, Yuv420};
-use effectcraft_render::{Pending420, Renderer};
+use effectcraft_render::{Pending420, Renderer, SurfaceResize};
 use effectcraft_time::Tick;
 use wgpu::util::DeviceExt;
 
@@ -27,7 +27,7 @@ pub(crate) struct YuvPipe {
     pipe: wgpu::ComputePipeline,
     movie8: std::sync::OnceLock<Option<wgpu::ComputePipeline>>,
     #[cfg(not(target_arch = "wasm32"))]
-    surface: std::sync::OnceLock<Result<wgpu::ComputePipeline, String>>,
+    surface: [std::sync::OnceLock<Result<wgpu::ComputePipeline, String>>; 3],
     pool: Arc<Mutex<Pool>>,
     traffic: Mutex<PackedTraffic>,
 }
@@ -515,7 +515,13 @@ pub(crate) fn start<'a>(
     render: impl FnOnce(&mut Enc<'a>) -> Option<GpuImage>,
 ) -> Option<Pending<'a>> {
     let target = Target::movie(&e.g.device);
-    start_for(e, yp, (w, h), bg, conversion, (target, &yp.pipe), render)
+    start_for(e, yp, (w, h), bg, conversion, Packing { target, pipeline: &yp.pipe, resize: None }, render)
+}
+
+struct Packing<'a> {
+    target: Target,
+    pipeline: &'a wgpu::ComputePipeline,
+    resize: Option<SurfaceResize>,
 }
 
 fn start_for<'a>(
@@ -524,33 +530,40 @@ fn start_for<'a>(
     (w, h): (u32, u32),
     bg: [f32; 3],
     conversion: Conversion,
-    (target, pipeline): (Target, &wgpu::ComputePipeline),
+    Packing { target, pipeline, resize }: Packing,
     render: impl FnOnce(&mut Enc<'a>) -> Option<GpuImage>,
 ) -> Option<Pending<'a>> {
     let g = e.g;
     if !g.can_wait() {
         return None;
     }
-    let layout = Layout::new(w, h, conversion.output(), &g.device.limits())?.movie();
+    let (ow, oh) = resize.map_or((w, h), |r| r.size);
+    let layout = Layout::new(ow, oh, conversion.output(), &g.device.limits())?.movie();
     let size = match target {
         #[cfg(not(target_arch = "wasm32"))]
         Target::Surface => layout.surface_bytes()?,
         _ => layout.size(),
     };
-    let pixels = u64::from(w) * u64::from(h);
-    let cells = u64::from(w.div_ceil(2)) * u64::from(h.div_ceil(2));
+    let pixels = u64::from(ow) * u64::from(oh);
+    let cells = u64::from(ow.div_ceil(2)) * u64::from(oh.div_ceil(2));
+    let taps = resize.map_or(1, |r| match r.quality {
+        effectcraft_project::render_queue::ResizeQuality::Low => 4,
+        effectcraft_project::render_queue::ResizeQuality::High => 16,
+    });
     let kernel = MovieKernel {
         pipe: pipeline,
+        input_size: (w, h),
         layout,
         params: parameters(layout, bg, conversion),
         size,
         active: (pixels + cells * 2) * u64::from(layout.sample),
-        loads: if conversion.output().codes == Codes420::EightMean { cells * 4 } else { pixels },
+        loads: taps * if conversion.output().codes == Codes420::EightMean { cells * 4 } else { pixels },
     };
     submit(e, yp, kernel, target, render)
 }
 
 struct MovieKernel<'a> {
+    input_size: (u32, u32),
     pipe: &'a wgpu::ComputePipeline,
     layout: Layout,
     params: [u8; 32],
@@ -567,7 +580,7 @@ fn submit<'a>(
     render: impl FnOnce(&mut Enc<'a>) -> Option<GpuImage>,
 ) -> Option<Pending<'a>> {
     let g = e.g;
-    let MovieKernel { pipe, layout, params, size, active, loads } = kernel;
+    let MovieKernel { pipe, layout, params, size, active, loads, input_size } = kernel;
     let (w, h) = (layout.w, layout.h);
     // Abandoned maps can leave the only fitting slot pinned until a poll.
     let (slot, cached) = Slot::reserve_for(&yp.pool, size, target, false).or_else(|| {
@@ -575,8 +588,16 @@ fn submit<'a>(
         Slot::reserve_for(&yp.pool, size, target, true)
     })?;
     let img = render(e)?;
-    if (img.width, img.height) != (w, h) || !g.can_wait() {
+    if (img.width, img.height) != input_size || !g.can_wait() {
         return None;
+    }
+    // The resize shader derives its filter centres from textureDimensions.
+    // A padded texture could otherwise pull stale pixels into the right edge.
+    if input_size != (w, h) {
+        let extent = img.texture.size();
+        if (extent.width, extent.height) != input_size {
+            return None;
+        }
     }
     let reused = cached.is_some();
     let buffers = Buffers::prepare(&g.device, size, params, cached, target)

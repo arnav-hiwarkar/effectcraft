@@ -59,7 +59,7 @@ impl YuvPipe {
             .map_err(|e| log::warn!(target: "effectcraft_gpu", "movie byte pack unavailable: {e}"))
             .ok()
         }).as_ref()?;
-        Some(MovieKernel { pipe, layout, params, size, active, loads })
+        Some(MovieKernel { pipe, layout, params, size, active, loads, input_size: (w, h) })
     }
 }
 

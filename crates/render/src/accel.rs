@@ -63,6 +63,22 @@ pub struct FxStep<'x> {
 /// commands are with the device, so the caller can start another frame before it waits for this one.
 pub struct Pending420<'a, T = Frame420>(Box<dyn FnOnce() -> Option<T> + Send + 'a>);
 
+/// Output-module filtering of a complete premultiplied render before surface packing.
+#[derive(Clone, Copy, Debug)]
+pub struct SurfaceResize {
+    pub size: (u32, u32),
+    pub quality: effectcraft_project::render_queue::ResizeQuality,
+}
+
+impl SurfaceResize {
+    /// Single-pass scales only. Larger reductions can need a box prefilter.
+    /// The bound also keeps doubled pixel-centre numerators within u32.
+    pub fn supported(self, source: (u32, u32)) -> bool {
+        let axis = |src: u32, dst: u32| (1..=32768).contains(&src) && (1..=32768).contains(&dst) && src <= 2 * dst;
+        source != self.size && axis(source.0, self.size.0) && axis(source.1, self.size.1)
+    }
+}
+
 /// A completed tight hardware input. The owner keeps the mapping immutable
 /// and the producer credit pinned until the last picture reference drops.
 /// No device or platform handle crosses the renderer boundary.
@@ -158,6 +174,20 @@ pub trait Accelerator: Send + Sync {
     /// Pack only the byte input requested by the encoder. Decline if a full
     /// frame cannot be returned. A deep encoder has a separate input contract.
     fn comp_frame_movie8(&self, _r: &Renderer, _comp: ItemId, _t: Tick, _to: MoviePack, _dither: bool) -> Option<MovieBytes> {
+        None
+    }
+
+    /// Like [`Self::comp_frame_surface`], with the output module's resize before
+    /// compositing over the background. Decline if the requested filter is unavailable.
+    fn comp_frame_resized_surface(
+        &self,
+        _r: &Renderer,
+        _comp: ItemId,
+        _t: Tick,
+        _bg: [f32; 3],
+        _format: effectcraft_raster::yuv::surface::Format,
+        _resize: SurfaceResize,
+    ) -> Option<Pending420<'_, SurfaceLease>> {
         None
     }
     /// The accelerator implements effect `id` with the CPU effect's semantics.

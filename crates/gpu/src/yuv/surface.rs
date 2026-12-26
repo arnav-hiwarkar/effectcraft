@@ -4,12 +4,13 @@
 use std::sync::Mutex;
 
 use effectcraft_project::ItemId;
+use effectcraft_project::render_queue::ResizeQuality;
 use effectcraft_raster::yuv::surface::Format;
 use effectcraft_raster::yuv::{Codes420, Yuv420};
-use effectcraft_render::{Pending420, Renderer, SurfaceLease};
+use effectcraft_render::{Pending420, Renderer, SurfaceLease, SurfaceResize};
 use effectcraft_time::Tick;
 
-use super::{Buffers, Conversion, Layout, Pending, Slot, Target, YuvPipe};
+use super::{Buffers, Conversion, Layout, Packing, Pending, Slot, Target, YuvPipe};
 use crate::context::{Enc, QueuedMap};
 
 impl Layout {
@@ -25,8 +26,13 @@ impl Layout {
 }
 
 impl YuvPipe {
-    fn surface_pipeline(&self, device: &wgpu::Device) -> Option<&wgpu::ComputePipeline> {
-        self.surface
+    fn surface_pipeline(&self, device: &wgpu::Device, resize: Option<SurfaceResize>) -> Option<&wgpu::ComputePipeline> {
+        let filter = match resize.map(|r| r.quality) {
+            None => 0,
+            Some(ResizeQuality::Low) => 1,
+            Some(ResizeQuality::High) => 2,
+        };
+        self.surface[filter]
             .get_or_init(|| {
                 crate::context::init_resource(device, "semiplanar export", || {
                     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -43,7 +49,10 @@ impl YuvPipe {
                         layout: Some(&layout),
                         module: &module,
                         entry_point: Some("yuv420"),
-                        compilation_options: wgpu::PipelineCompilationOptions { constants: &[("SEMIPLANAR", 1.0)], ..Default::default() },
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: &[("SEMIPLANAR", 1.0), ("RESIZE", filter as f64)],
+                            ..Default::default()
+                        },
                         cache: None,
                     })
                 })
@@ -116,6 +125,7 @@ impl crate::Gpu {
         t: Tick,
         bg: [f32; 3],
         format: Format,
+        resize: Option<SurfaceResize>,
     ) -> Option<Pending420<'_, SurfaceLease>> {
         let g = &self.ctx;
         if g.software
@@ -129,14 +139,20 @@ impl crate::Gpu {
         }
         g.check_health().ok()?;
         let size = crate::walk::frame_size(r, comp, t)?;
+        if resize.is_some_and(|r| !r.supported(size)) {
+            return None;
+        }
         let pipe = g.yuv_pipe()?;
-        let pipeline = pipe.surface_pipeline(&g.device)?;
-        let pending = super::start_for(&mut Enc::new(g), pipe, size, bg, conversion(format), (Target::Surface, pipeline), |e| {
+        let pipeline = pipe.surface_pipeline(&g.device, resize)?;
+        let pending = super::start_for(&mut Enc::new(g), pipe, size, bg, conversion(format), Packing { target: Target::Surface, pipeline, resize }, |e| {
             crate::walk::render(e, r, comp, t)
         })?;
         Some(Pending420::new(move || pending.lease(format)))
     }
 }
+
+#[cfg(test)]
+mod resize;
 
 #[cfg(test)]
 mod tests {
@@ -169,7 +185,7 @@ mod tests {
         let gpu = crate::Gpu::new(&adapter, device, queue).unwrap();
         let g = gpu.context();
         let pipe = g.yuv_pipe().unwrap();
-        let pipeline = pipe.surface_pipeline(&g.device).unwrap();
+        let pipeline = pipe.surface_pipeline(&g.device, None).unwrap();
         let bg = [0.24, 0.51, 0.13];
         for (w, format) in [(68, Format::Nv12 { dither: false }), (68, Format::Nv12 { dither: true }), (66, Format::P010Le)] {
             let size = (w, 34);
@@ -181,7 +197,8 @@ mod tests {
                 Frame420::Bits8(p) => p.y.into_iter().chain(p.u.into_iter().zip(p.v).flat_map(|(u, v)| [u, v])).collect::<Vec<_>>(),
                 Frame420::Bits10(p) => p.y.into_iter().chain(p.u.into_iter().zip(p.v).flat_map(|(u, v)| [u, v])).flat_map(|v| (v << 6).to_le_bytes()).collect(),
             };
-            let submit = || start_for(&mut Enc::new(g), pipe, size, bg, mode, (Target::Surface, pipeline), |_| Some(src.clone()));
+            let submit =
+                || start_for(&mut Enc::new(g), pipe, size, bg, mode, Packing { target: Target::Surface, pipeline, resize: None }, |_| Some(src.clone()));
             let before = g.packed_movie_traffic();
             let a = submit().unwrap();
             let first = a.buffers.output.storage.clone();
