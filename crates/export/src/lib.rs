@@ -308,14 +308,23 @@ pub fn export(job: &Job, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<
 /// ([`effectcraft_render::passes`]); otherwise it never waits and frames render in parallel
 /// batches as in [`export`].
 pub async fn export_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
-    export_with_policy(job, progress, kept::RateReuse::Groups, |_| {}).await
+    export_with_policy(job, progress, kept::RateReuse::Groups, false, |_| {}).await
 }
 
 /// As [`export_async`], with one continuous rate-control history for each movie.
 /// A rated video is taken whole or encoded from the beginning. Independently
 /// encoded frames and constant-quality groups can still be reused after edits.
 pub async fn export_continuous_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
-    export_with_policy(job, progress, kept::RateReuse::Whole, |_| {}).await
+    export_with_policy(job, progress, kept::RateReuse::Whole, false, |_| {}).await
+}
+
+/// As [`export_continuous_async`], but each keyframe interval of an H.264 or rate-controlled
+/// AV1 MP4 is encoded alone, at the movie's bitrate. After an edit the other groups are
+/// taken from the cache and the file is still the one a new export writes. A group cannot spend
+/// what a quieter one saved, so quality and size differ from a continuous encode. Other
+/// outputs are made as by [`export_continuous_async`].
+pub async fn export_even_groups_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
+    export_with_policy(job, progress, kept::RateReuse::Whole, true, |_| {}).await
 }
 
 /// Like [`export_continuous_async`], opting into disk-backed complete histories for
@@ -323,7 +332,7 @@ pub async fn export_continuous_async(job: &Job<'_>, progress: &mut dyn FnMut(&Pr
 /// prevent reuse. Other formats and independent groups keep their usual limits.
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn export_continuous_spill_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
-    export_with_policy(job, progress, kept::RateReuse::Spill, |_| {}).await
+    export_with_policy(job, progress, kept::RateReuse::Spill, false, |_| {}).await
 }
 
 /// Export normally, then offer metadata for one explicitly selected output
@@ -336,7 +345,7 @@ pub async fn export_grain_sample_async(
     receiver: &mut dyn grain::Receiver,
 ) -> Result<(Report, grain::RetentionReceipt)> {
     let mut metadata = Err(grain::Unavailable::NoPicture);
-    let report = export_with_policy(job, progress, kept::RateReuse::Whole, |cx| {
+    let report = export_with_policy(job, progress, kept::RateReuse::Whole, false, |cx| {
         let on = cx.choice().map_or(JobRenderer::Cpu, |choice| choice.renderer);
         metadata = grain::extract(&cx.renderer_on(on), cx.job, frame);
     })
@@ -348,6 +357,7 @@ async fn export_with_policy(
     job: &Job<'_>,
     progress: &mut dyn FnMut(&Progress) -> bool,
     policy: kept::RateReuse,
+    even_groups: bool,
     delivered: impl FnOnce(&Cx<'_>),
 ) -> Result<Report> {
     // Idle preparation calls export_with directly. A public export holds
@@ -356,6 +366,7 @@ async fn export_with_policy(
     let _foreground = qos::foreground();
     let t0 = Instant::now();
     let mut cx = Cx::new(job);
+    cx.even_groups = even_groups;
     if let Some(kept) = &mut cx.kept {
         kept.rate_reuse = policy;
     }

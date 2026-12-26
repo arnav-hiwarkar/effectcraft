@@ -2,6 +2,7 @@
 //! → MP4 (+ AAC), ProRes and uncompressed `raw ` → MOV (+ PCM), muxed by
 //! craft-media's ISO BMFF / QuickTime writer.
 
+mod even;
 mod period_packets;
 mod surface;
 pub(crate) mod priors;
@@ -337,7 +338,17 @@ fn h264_config(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes,
 
 impl H264 {
     fn new(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes, threads: Option<usize>) -> Result<H264> {
-        let cfg = h264_config(w, h, rate, om, codes, threads);
+        Self::open(h264_config(w, h, rate, om, codes, threads), rate, codes)
+    }
+    /// The encoder of one group ([`even`]). Its only IDR picture is the first: another at a
+    /// cut could end the group and meet the next one's under the same id.
+    fn one_group(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes, threads: Option<usize>) -> Result<H264> {
+        let mut cfg = h264_config(w, h, rate, om, codes, threads);
+        cfg.scenecut = false;
+        Self::open(cfg, rate, codes)
+    }
+    fn open(cfg: craft_video::h264::EncoderConfig, rate: FrameRate, codes: Codes) -> Result<H264> {
+        let (w, h) = (cfg.width, cfg.height);
         let enc = craft_video::h264::Encoder::new(cfg).map_err(enc)?;
         Ok(H264 { enc, w, h, rate, codes, taken: 0 })
     }
@@ -806,7 +817,8 @@ impl MovieWorkers {
         } else {
             // Bound every fresh run, including restarts after replay. Don't
             // assume a transient per-job frame cap will still apply later.
-            let groups = if keyint > 0 && job.output.codec.rate_control == RateControlMode::Quality && !job.deferred() && !job.draws_movies() {
+            let independent = (job.even_groups && format == OutputFormat::Av1) || job.output.codec.rate_control == RateControlMode::Quality;
+            let groups = if keyint > 0 && independent && !job.deferred() && !job.draws_movies() {
                 total.div_ceil(u64::from(keyint)).min(16) as usize
             } else {
                 1
@@ -1160,7 +1172,21 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     };
     let beside = if limits.overlap { beside } else { &Beside::SERIAL };
     let workers = limits.mov;
+    let even = job.even_groups && external.is_none() && even::takes(job.output, keyint);
+    if job.even_groups && !even {
+        log::info!(target: "effectcraft_export", "Even groups do not apply to this output: its usual rate control is used");
+    }
     let make_encoder = |end: u64| -> Result<Box<dyn VideoEncoder + '_>> {
+        if even {
+            let (om, threads) = (job.output, limits.h264);
+            let make: even::Make<'_> = Box::new(move || -> Result<Box<dyn VideoEncoder + '_>> {
+                Ok(match fmt {
+                    OutputFormat::H264 => Box::new(H264::one_group(w, h, rate, om, codes, threads)?),
+                    _ => Box::new(crate::hevc_av1::Av1::new(w, h, rate, om, codes)?),
+                })
+            });
+            return Ok(Box::new(even::EvenGroups::new(make, keyint, end)?));
+        }
         Ok(match fmt {
             OutputFormat::H264 => Box::new(H264::new(w, h, rate, job.output, codes, limits.h264)?),
             OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::new(w, h, rate, job.output, codes, end, job.job.options.stop)?),
@@ -1191,7 +1217,13 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     };
     // What an earlier export encoded is taken from there. The rest is made in runs, each a stream
     // of its own: a closed group needs nothing before it.
-    let plan = if brand == Brand::Mov { StreamPlan::independent(total) } else { StreamPlan::mp4(job.output, keyint, total) };
+    let plan = if brand == Brand::Mov {
+        StreamPlan::independent(total)
+    } else if even {
+        StreamPlan::even(keyint, total, rate.den)
+    } else {
+        StreamPlan::mp4(job.output, keyint, total)
+    };
     let stream = Stream::new(job, comp, plan, || format!("{:?}", gops.first().sample_entry()));
     let mut runs = Runs::new(stream.as_ref(), total, plan.ahead(window.frames));
     if job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
