@@ -105,3 +105,61 @@ impl Movie {
         Box::new(self.receipt)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{EncoderChoice, InputTraffic, Movie, MovieContent, MovieReceipt, Ordering, Progress, Receipt};
+    use crate::render_queue::EncoderProbe;
+
+    fn movie(content: MovieContent) -> Movie {
+        let receipt = MovieReceipt { content, choice: EncoderChoice::BuiltInDefault, probe: None, forecast: None };
+        Movie { receipt, traffic: None, anchor: None, callbacks: 0.0 }
+    }
+
+    #[test]
+    fn a_longer_window_for_footage_captures_a_late_slowdown_without_rewriting_the_title_prediction() {
+        let mut title = movie(MovieContent::Text);
+        let mut footage = movie(MovieContent::Footage);
+        for (done, elapsed) in [(2, 3.0), (6, 4.0), (10, 12.0)] {
+            let progress = Progress { done, elapsed, total: 32 };
+            title.observe(&progress, elapsed);
+            footage.observe(&progress, elapsed);
+        }
+        let early = title.receipt.forecast.unwrap();
+        let later = footage.receipt.forecast.unwrap();
+        assert!(early.frames_done < later.frames_done);
+        assert!(early.predicted_wall_seconds < later.predicted_wall_seconds);
+    }
+
+    #[test]
+    fn the_probe_bounds_warmup_but_only_observed_pending_pictures_contribute_to_drain() {
+        let mut traffic = InputTraffic::default();
+        traffic.probe = Some(EncoderProbe { checked_packets: Some(3), delay_bound_frames: 8 });
+        let provider = Receipt { traffic: traffic.into(), description: String::new(), quality_point: None };
+        let mut job = movie(MovieContent::Graphics);
+        job.select(Some(&provider), true);
+        for (done, elapsed) in [(1, 1.0), (7, 4.0), (9, 5.0)] {
+            job.observe(&Progress { done, elapsed, total: 32 }, elapsed);
+        }
+        assert!(job.observing());
+        provider.traffic.pending.store(2, Ordering::Relaxed);
+        job.observe(&Progress { done: 13, elapsed: 6.0, total: 32 }, 6.0);
+        let prediction = job.receipt.forecast.unwrap();
+        assert_eq!(prediction.pending_frames, Some(2));
+        let no_drain = prediction.elapsed_seconds + (32 - prediction.frames_done) as f64 * prediction.seconds_per_frame;
+        assert!(prediction.predicted_wall_seconds > no_drain);
+        assert!(prediction.predicted_wall_seconds < no_drain + 8.0 * prediction.seconds_per_frame);
+    }
+
+    #[test]
+    fn a_blocked_callback_does_not_inflate_the_forecast_and_eof_cannot_create_one() {
+        let predict = |wait: f64, total| {
+            let mut job = movie(MovieContent::Composite);
+            job.observe(&Progress { done: 2, total, elapsed: 1.0 }, 1.0 + wait);
+            job.observe(&Progress { done: 8, total, elapsed: 3.0 + wait }, 3.0 + wait);
+            job.receipt.forecast
+        };
+        assert_eq!(predict(0.0, 16).unwrap(), predict(32.0, 16).unwrap());
+        assert!(predict(0.0, 8).is_none());
+    }
+}

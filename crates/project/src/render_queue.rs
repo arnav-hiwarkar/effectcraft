@@ -1699,15 +1699,15 @@ pub enum EncoderChoice {
 impl EncoderChoice {
     pub fn explanation(self) -> &'static str {
         match self {
-            Self::BuiltInDefault => "no external encoder was requested",
-            Self::BuiltInFormat => "this format uses the built-in writer",
-            Self::OpenDeclined => "the external request was declined at open, so the built-in encoder ran",
-            Self::DeclinedBeforeDispatch => "the helper confirmed no input was sent, allowing a built-in retry",
-            Self::ExternalAccepted => "the configured provider accepted the request and its codec configuration passed validation",
-            Self::LiveProbeAccepted => "the selected API passed the requested live packet probe and codec configuration checks",
-            Self::PreparedSettingsAccepted => "the helper confirmed the requested profile and prepared rate settings",
-            Self::CachedVideo => "the complete video was available from an earlier export",
-            Self::IntermediateCopy => "a matching intermediate supplied the video samples",
+            Self::BuiltInDefault => "The built-in encoder ran because no external encoder was requested",
+            Self::BuiltInFormat => "This format uses the built-in writer",
+            Self::OpenDeclined => "The external request was declined at open, so the built-in encoder ran",
+            Self::DeclinedBeforeDispatch => "The helper confirmed no input was sent, allowing a built-in retry",
+            Self::ExternalAccepted => "The configured provider accepted the request and its codec configuration passed validation",
+            Self::LiveProbeAccepted => "The selected API passed the requested live packet probe and codec configuration checks",
+            Self::PreparedSettingsAccepted => "The helper confirmed the requested profile and prepared rate settings",
+            Self::CachedVideo => "The complete video was available from an earlier export",
+            Self::IntermediateCopy => "A matching intermediate supplied the video samples",
         }
     }
 }
@@ -1794,7 +1794,8 @@ impl RenderTiming {
         let head = format!("export took {:.2} s for {} frames ({:.2} frames/s)", self.wall_seconds, self.frames, self.frames_per_second);
         let mut line = self.line(&head);
         if let Some(movie) = &self.movie {
-            line.push_str(&format!(". Selected because {}", movie.choice.explanation()));
+            line.push_str(". ");
+            line.push_str(movie.choice.explanation());
             if let Some(f) = movie.forecast {
                 line.push_str(&format!(". Estimated {:.2} s total at frame {} ({:?})", f.predicted_wall_seconds, f.frames_done, movie.content));
             }

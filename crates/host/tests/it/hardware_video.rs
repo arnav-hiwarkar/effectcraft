@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use craft_video::{h264, hevc};
-use effectcraft_engine::project::render_queue::{OutputFormat, OutputModule, RateControlMode, RenderLog, RenderQueueItem, RenderSettings};
+use effectcraft_engine::project::render_queue::{EncoderChoice, OutputFormat, OutputModule, RateControlMode, RenderLog, RenderQueueItem, RenderSettings};
 use effectcraft_engine::render::disk_cache::DiskCache;
 use effectcraft_engine::render_queue::CANCELLED;
 use effectcraft_engine::{ExportJob, ExportResult, Exporter};
@@ -557,6 +557,7 @@ fn only_a_declined_open_can_reuse_a_complete_software_history() {
         assert_eq!(run(&project, "refuses", false).reused_frames, 0);
         let warm = run(&project, "refuses", true);
         assert_eq!(warm.reused_frames, FRAMES);
+        assert_eq!(warm.movie.as_ref().unwrap().choice, EncoderChoice::CachedVideo);
         assert!(warm.encoder.contains("all encoder sessions are in use") && warm.encoder.contains("cached software video"), "{}", warm.encoder);
         assert!(std::fs::read(&path).unwrap() == movie);
 
@@ -685,13 +686,19 @@ fn live_probe_rejects_false_evidence_and_never_certifies_software_packets_as_har
             }
             let encoder = VideoHelperEncoder::from_adapters(candidates).expect("probe candidates");
             let result = export(&HardwareExporter::new(encoder), &om, &path, None, &mut |_| true).expect("movie");
-            let receipt = result.timing.expect("timing").encoder;
+            let timing = result.timing.expect("timing");
+            let movie = timing.movie.unwrap();
+            let receipt = timing.encoder;
             assert!(!receipt.contains("hardware encoder:"), "{receipt}");
             assert!(receipt.contains("NVENC missing or inconsistent live probe") && receipt.contains("QSV missing or inconsistent live probe"), "{receipt}");
             assert!(receipt.contains("AMF did not confirm") && receipt.contains("VAAPI blocked"), "{receipt}");
             if success {
+                assert_eq!(movie.choice, EncoderChoice::LiveProbeAccepted);
+                assert!(movie.probe.unwrap().checked_packets.is_some());
                 assert!(receipt.contains("hardware execution unverified") && receipt.contains("VAAPI (helper reported forced IDR"), "{receipt}");
             } else {
+                assert_eq!(movie.choice, EncoderChoice::OpenDeclined);
+                assert!(movie.probe.is_none());
                 assert!(receipt.contains("software encoder (hardware encoding was not used"), "{receipt}");
             }
             assert!(std::fs::read(&path).expect("movie") == want);
@@ -780,6 +787,9 @@ fn local_first_frame_refusal_restarts_only_before_dispatch() {
         .expect("one software export");
         assert_eq!(done, FRAMES);
         assert!(std::fs::read(&path).unwrap() == want);
+        let movie = report.timing.movie.unwrap();
+        assert_eq!(movie.choice, EncoderChoice::DeclinedBeforeDispatch);
+        assert!(movie.probe.is_none());
         let encoder = report.timing.encoder;
         assert!(
             encoder.contains("built-in software encoder") && encoder.contains("before first frame dispatch") && encoder.contains("job's size"),
