@@ -8,6 +8,13 @@ use craft_video::av1::{Encoder, EncoderConfig, Frame, RateControl};
 
 fn sample(scene: &str, x: usize, y: usize, t: usize, plane: usize) -> u16 {
     let step = if plane == 0 { 2 } else { 1 };
+    if scene == "stationary" {
+        // Same dense texture at each root, with a small change from the
+        // first key picture. A late V-only edit breaks one repetition.
+        let base = if (x + y + plane) % 2 == 0 { 32 } else { 224 };
+        let changed = (plane == 0 && t > 0 && y % 64 < 4) || (plane == 2 && t == 2 && x == 95 && y == 31);
+        return base + u16::from(changed);
+    }
     if scene == "pan" {
         // A two-pixel translation gives whole coordinates on every plane.
         let (sx, sy) = (x + step * t, y + step * t);
@@ -83,7 +90,7 @@ fn run(scene: &str, w: usize, h: usize, depth: u8, rate: RateControl, count: usi
             let (pw, ph) = if plane == 0 { (w, h) } else { (w.div_ceil(2), h.div_ceil(2)) };
             (0..pw * ph)
                 .map(|i| {
-                    let extra = if depth == 10 && !matches!(scene, "pan" | "bands") { ((i + t) % 4) as u16 } else { 0 };
+                    let extra = if depth == 10 && !matches!(scene, "pan" | "bands" | "stationary") { ((i + t) % 4) as u16 } else { 0 };
                     (sample(scene, i % pw, i / pw, t, plane) << (depth - 8)) + extra
                 })
                 .collect::<Vec<_>>()
@@ -126,6 +133,9 @@ fn main() -> io::Result<()> {
     for depth in [8, 10] {
         run("bands", 1024, 192, depth, RateControl::ConstantQ(90), 4, &mut out)?;
         run("pan", 384, 192, depth, RateControl::ConstantQ(1), 4, &mut out)?;
+    }
+    for depth in [8, 10] {
+        run("stationary", 1024, 192, depth, RateControl::ConstantQ(140), 4, &mut out)?;
     }
     out.flush()
 }
