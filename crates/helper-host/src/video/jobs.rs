@@ -56,6 +56,8 @@ pub enum Verdict {
         /// How many frames early a packet's `dts` is.
         reorder: u32,
         hardware: bool,
+        /// Echo verified against the exact request before leaving the opening phase.
+        vt_quality_permille: Option<u16>,
     },
     /// `slot` is the one that may be reused now (`None` for the flush batch).
     Packets {
@@ -261,10 +263,17 @@ impl Job {
             {
                 Verdict::Break("the video helper did not confirm the requested hardware rate control".into())
             }
-            (Phase::Opening, VideoReply::EncodeOpened { codec_config, delay, reorder, hardware, .. }) => {
+            (Phase::Opening, VideoReply::EncodeOpened { codec_config, delay, reorder, hardware, vt_quality_permille, .. }) => {
                 self.phase = Phase::Ready;
                 self.delay = *delay;
-                Verdict::Opened { job, codec_config: codec_config.clone(), delay: *delay, reorder: reorder.unwrap_or(*delay), hardware: *hardware }
+                Verdict::Opened {
+                    job,
+                    codec_config: codec_config.clone(),
+                    delay: *delay,
+                    reorder: reorder.unwrap_or(*delay),
+                    hardware: *hardware,
+                    vt_quality_permille: *vt_quality_permille,
+                }
             }
             (Phase::Ready, VideoReply::EncodePackets { frame: Some(f), packets, .. }) => self.frame_reply(job, *f, packets),
             (Phase::Flushing { batch: false }, VideoReply::EncodePackets { frame: None, packets, .. }) => {
@@ -459,14 +468,7 @@ mod tests {
                     msg
                 })
                 .unwrap();
-            let reply = VideoReply::EncodeOpened {
-                job: open.job,
-                codec_config: "AQID".into(),
-                delay: 0,
-                reorder: None,
-                hardware,
-                vt_quality_permille: echoed,
-            };
+            let reply = VideoReply::EncodeOpened { job: open.job, codec_config: "AQID".into(), delay: 0, reorder: None, hardware, vt_quality_permille: echoed };
             assert!(is_break(&jobs.receive(&reply)));
             assert!(jobs.start_frame(open.job).is_err());
         }
