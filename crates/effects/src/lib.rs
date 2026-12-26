@@ -395,13 +395,19 @@ impl Buf {
     /// Grow by `pad` transparent pixels on every side, within [`pad_within_budget`] and as
     /// clamped by [`Image::effective_pad`].
     pub fn pad(&mut self, pad: u32) {
-        let eff = self.img.effective_pad(pad_within_budget(self.img.width, self.img.height, pad));
-        if eff == 0 {
-            return;
+        if let Some(padded) = self.grown_copy(pad) {
+            *self = padded;
         }
-        self.img = self.img.padded(eff);
-        self.offset[0] += eff as f64;
-        self.offset[1] += eff as f64;
+    }
+    /// Owned copy with the same limits and offset adjustment as [`Buf::pad`], without an
+    /// intermediate copy of the unpadded pixels.
+    pub fn padded(&self, pad: u32) -> Self {
+        self.grown_copy(pad).unwrap_or_else(|| self.clone())
+    }
+
+    fn grown_copy(&self, pad: u32) -> Option<Self> {
+        let eff = self.img.effective_pad(pad_within_budget(self.img.width, self.img.height, pad));
+        (eff > 0).then(|| Self { img: self.img.padded(eff), offset: self.offset.map(|v| v + eff as f64), scale: self.scale })
     }
 }
 
