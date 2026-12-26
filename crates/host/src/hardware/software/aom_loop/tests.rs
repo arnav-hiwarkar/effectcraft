@@ -1,0 +1,178 @@
+//! Exercise the group boundary with real AV1 packets without requiring
+//! an installed program. This checks replay, not libaom rate control.
+
+use craft_video::av1::{self, EncoderConfig, decode::Decoder};
+
+use super::*;
+
+fn request(frames: u64) -> Request {
+    let plain = Software::parse("aom-av1-rt10-loop", "/opt/aomenc").unwrap();
+    assert!(plain.is_err());
+    let name = format!("aom-av1-rt10-loop@sha256:{}", "ab".repeat(32));
+    let route = Software::parse(&name, "/opt/aomenc").unwrap().unwrap();
+    let r = HardwareRequest {
+        codec: HardwareCodec::Av1,
+        width: 64,
+        height: 64,
+        bit_depth: 8,
+        rate: [30000, 1001],
+        primaries: 1,
+        transfer: 1,
+        matrix: 1,
+        keyint: 3,
+        frames,
+        bitrate_kbps: 1000,
+        quality: None,
+    };
+    for bad in [
+        HardwareRequest { frames: 5, ..r },
+        HardwareRequest { bit_depth: 10, ..r },
+        HardwareRequest { width: 65, ..r },
+        HardwareRequest { quality: Some(80), ..r },
+    ] {
+        assert!(route.request(&bad).is_err());
+    }
+    route.request(&r).unwrap()
+}
+
+// Delay one packet so that the seed and the new tail both require drain.
+struct Local {
+    encoder: av1::Encoder,
+    packets: Vec<HardwarePacket>,
+    left: u32,
+    at: i64,
+}
+
+fn encoder(r: Request) -> av1::Encoder {
+    let mut cfg = EncoderConfig::new(r.width, r.height, r.fps_num, r.fps_den);
+    cfg.keyint = r.keyint;
+    cfg.rate = av1::RateControl::ConstantQ(80);
+    av1::Encoder::new(cfg).unwrap()
+}
+
+fn frame(y: &[u8], u: &[u8], v: &[u8], encoder: &mut av1::Encoder) -> av1::Packet {
+    let words = |p: &[u8]| p.iter().copied().map(u16::from).collect::<Vec<_>>();
+    encoder.encode(&av1::Frame { y: &words(y), u: &words(u), v: &words(v), y_stride: 64, uv_stride: 32 }).unwrap()
+}
+
+impl HardwareJob for Local {
+    fn description(&self) -> String {
+        "test".into()
+    }
+    fn on_hardware(&self) -> bool {
+        false
+    }
+    fn codec_config(&self) -> &[u8] {
+        &[]
+    }
+    fn reorder(&self) -> u32 {
+        0
+    }
+    fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<()> {
+        assert!(self.left > 0);
+        let packet = frame(y, u, v, &mut self.encoder);
+        self.packets.push(HardwarePacket { data: packet.data, key: packet.keyframe, pts: self.at, dts: self.at });
+        self.at += 1001;
+        self.left -= 1;
+        Ok(())
+    }
+    fn take_packets(&mut self) -> Result<Vec<HardwarePacket>> {
+        Ok(self.packets.drain(..self.packets.len().saturating_sub(1)).collect())
+    }
+    fn finish(&mut self) -> Result<Vec<HardwarePacket>> {
+        assert_eq!(self.left, 0);
+        Ok(std::mem::take(&mut self.packets))
+    }
+    fn reject(&mut self, why: &str) {
+        panic!("{why}")
+    }
+}
+
+fn replay(r: Request, tail: Option<u32>) -> Replay<'static> {
+    let make = move |left| -> Encoder<'static> { Box::new(Local { encoder: encoder(r), packets: Vec::new(), left, at: 0 }) };
+    let restart = move |frames| {
+        assert_eq!(Some(frames), tail);
+        Ok(make(frames))
+    };
+    Replay::new(make(r.keyint), r, None, Box::new(restart))
+}
+
+#[test]
+fn replay_decodes_from_keys_and_rebuilds_the_matched_prefix_on_a_late_chroma_change() {
+    // One full hit before a late mismatch, a partial last group, and a pure loop.
+    for (count, change, tail) in [(10, Some(8), Some(4)), (7, None, Some(1)), (9, None, None)] {
+        let r = request(count);
+        let mut job = replay(r, tail);
+        let mut packets = Vec::new();
+        let mut inputs = Vec::new();
+        for i in 0..count {
+            let y = vec![if i % 3 == 2 { 160 } else { 80 }; 64 * 64];
+            let u = vec![106; 32 * 32];
+            let mut v = vec![132; 32 * 32];
+            if Some(i) == change {
+                v[31 * 32..].fill(213);
+            }
+            job.submit(&y, &u, &v).unwrap();
+            let batch = job.take_packets().unwrap();
+            if i == 3 || i == 4 {
+                assert!(batch.is_empty(), "a prefix escaped before proving its group");
+            }
+            packets.extend(batch);
+            inputs.push((y, u, v));
+        }
+        packets.extend(job.finish().unwrap());
+        assert_eq!(packets.len(), inputs.len());
+        assert_eq!(job.repeated, r.frames - r.keyint - tail.unwrap_or(0));
+
+        let mut decoder = Decoder::with_threads(1);
+        let mut reference = encoder(r);
+        for (i, (p, (y, u, v))) in packets.iter().zip(inputs).enumerate() {
+            let at = i as i64 * i64::from(r.fps_den);
+            assert_eq!((p.pts, p.dts), (at, at));
+            if i.is_multiple_of(r.keyint as usize) {
+                assert!(p.key);
+                decoder = Decoder::with_threads(1);
+                // Replayed groups always start with fresh encoder state.
+                // The real tail stays continuous across any later keys.
+                if i > 0 && i as u32 <= r.frames - tail.unwrap_or(0) {
+                    reference = encoder(r);
+                }
+            }
+            let _ = frame(&y, &u, &v, &mut reference);
+            let decoded = decoder.decode(&p.data).unwrap();
+            let [picture] = decoded.as_slice() else { panic!("expected one displayed picture") };
+            assert_eq!(picture.planes, reference.last_reconstruction().unwrap());
+        }
+    }
+}
+
+#[test]
+fn exact_holds_fit_one_slot_but_a_single_changed_sample_needs_another() {
+    let mut seed = Seed::new(request(6));
+    let (y, u, mut v) = ([19; 4096], [92; 1024], [152; 1024]);
+    seed.raw_left = y.len() + u.len() + v.len();
+    assert!(seed.remember(&y, &u, &v));
+    assert!(seed.remember(&y, &u, &v));
+    v[1023] += 1;
+    assert!(!seed.remember(&y, &u, &v));
+    seed.coded_left = 1;
+    assert!(!seed.capture(&[HardwarePacket { pts: 0, dts: 0, key: true, data: vec![1, 2] }], 1001));
+}
+
+#[test]
+fn failed_tail_restart_exposes_no_partial_group() {
+    let r = request(6);
+    let mut job = replay(r, None);
+    job.restart = Some(Box::new(|_| Err(ExportError::Encode("simulated restart failure".into()))));
+    let (y, u, v) = ([19; 4096], [92; 1024], [152; 1024]);
+    for i in 0..5 {
+        job.submit(&y, &u, &v).unwrap();
+        let batch = job.take_packets().unwrap();
+        if i >= 3 {
+            assert!(batch.is_empty());
+        }
+    }
+    assert!(job.submit(&y, &[93; 1024], &v).is_err());
+    assert!(job.take_packets().is_err());
+    assert!(job.finish().is_err());
+}
