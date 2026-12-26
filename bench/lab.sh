@@ -56,7 +56,7 @@ compare() {
                 printf "HINT %s %d",scene,r
                 for (i=1; i<=n; i++) printf " %.3f",time[i]
                 print ""
-            }' "$work"/{1,2,3,4}.log
+            }' "$work"/{1..10}.log
     done
 }
 
