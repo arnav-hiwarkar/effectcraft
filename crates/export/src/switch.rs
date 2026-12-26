@@ -8,7 +8,7 @@
 /// Features that must not change what is exported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Exact {
-    /// Equal pictures of generated artwork are drawn once.
+    /// Equal pictures are drawn once.
     Holds,
     /// Only what moves is drawn again, on stacks of still panels.
     CardHolds,
