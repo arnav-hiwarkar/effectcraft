@@ -11,7 +11,26 @@ use crate::{Buf, FxStep, Image};
 /// only on its own input and alpha. This survives premultiplication, clamping
 /// to rounded alpha, and composition of any number of these operations.
 fn independent(step: &FxStep) -> bool {
-    matches!(step.spec.id, "ec.color.brightnesscontrast" | "ec.color.curves" | "ec.color.exposure" | "ec.color.levels" | "ec.color.levelsic")
+    match step.spec.id {
+        "ec.channel.invert" => matches!(step.ctx.params.e("channel"), 0..=3 | effectcraft_effects::INVERT_ALPHA),
+        "ec.stylize.ccthreshold" => matches!(step.ctx.params.e("channel"), 1 | 3),
+        "ec.channel.arithmetic"
+        | "ec.channel.removecolormatting"
+        | "ec.color.brightnesscontrast"
+        | "ec.color.cccoloroffset"
+        | "ec.color.curves"
+        | "ec.color.exposure"
+        | "ec.color.gammapedestalgain"
+        | "ec.color.levels"
+        | "ec.color.levelsic"
+        | "ec.color.psarbitrarymap"
+        | "ec.stylize.ccthresholdrgb"
+        | "ec.stylize.posterize"
+        | "ec.stylize.strobe"
+        | "ec.utility.cineon"
+        | "ec.utility.hdrcompander" => true,
+        id => id.starts_with("ec.control."),
+    }
 }
 
 /// Evaluate the actual effects, including every intermediate rounding. The
@@ -133,6 +152,33 @@ mod tests {
     use effectcraft_effects::{EffectCtx, Params, find};
     use effectcraft_keyframe::Value;
     use effectcraft_project::{BitDepth, Project};
+
+    #[test]
+    fn channel_tables_preserve_coloured_inputs_including_invert_modes() {
+        let mut project = Project::default();
+        project.settings.bit_depth = BitDepth::Bpc8;
+        let pipe = Pipe::of(&project.settings);
+        let data: Vec<_> = (0..=255u8).map(|n| effectcraft_raster::expand_u8([n, n.wrapping_mul(31), !n, 255])).collect();
+        for spec in effectcraft_effects::registry().iter().filter(|s| crate::cache::pointwise_effect(s.id)) {
+            let mut params = Params { values: spec.params.iter().map(|p| (p.id.to_string(), p.default.clone())).collect() };
+            let channels = match spec.id {
+                "ec.channel.invert" => effectcraft_effects::INVERT_ALPHA,
+                "ec.stylize.ccthreshold" => 3,
+                _ => 0,
+            };
+            for channel in 0..=channels {
+                if channels > 0 {
+                    params.values.insert("channel".into(), Value::Enum(channel));
+                }
+                let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [1.0; 2], seed: 0, adjustment: false, env: Default::default() };
+                let steps = [FxStep { spec, ctx }];
+                if let Some(table) = Channels::new(pipe, &steps, 8192) {
+                    let want = evaluate(pipe, &steps, data.clone());
+                    assert!(data.iter().zip(want).all(|(p, q)| table.get(*p) == Some(q)), "{} channel {channel}", spec.id);
+                }
+            }
+        }
+    }
 
     #[test]
     fn channel_stack_matches_individual_effects_with_alpha_and_off_grid_inputs() {
