@@ -243,3 +243,62 @@ fn a_read_reservation_cannot_expand_when_an_encoded_piece_is_replaced() {
     // A failed read never unlinks a later publication.
     assert_eq!(dc.get_encoded_with_limits(1, actual, 2, larger.len()), Some(larger));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn complete_history_validates_before_replay_and_rejects_a_late_packet_change() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path().join("cache"), 1 << 25).unwrap();
+    let original = EncodedUnit {
+        packets: vec![
+            EncodedPacket { data: vec![11; 70000], key: true, offset: -123, after: 2 },
+            EncodedPacket { data: vec![22; 11000], key: false, offset: 123, after: u32::MAX },
+        ],
+    };
+    assert!(dc.put_encoded(1, original.clone(), &ReadFiles::default(), dc.drop_generation(), SystemTime::now()));
+    dc.flush();
+    let length = dc.encoded_bytes(1).unwrap();
+    let open = || dc.open_history(1, length, 2, None).unwrap();
+    assert!(dc.open_history(1, length, 3, None).is_none());
+    assert!(dc.open_history(1, length - 1, 2, None).is_none());
+    assert!(dc.open_history(1, length, 2, Some(&AtomicBool::new(true))).is_none());
+    let mut partial = open();
+    assert_eq!(partial.packet().unwrap(), &original.packets[0]);
+    assert!(partial.finish(&dc).is_err());
+    let mut valid = open();
+    for expected in &original.packets {
+        assert_eq!(valid.packet().unwrap(), expected);
+    }
+    assert!(valid.finish(&dc).unwrap().unchanged(&dc));
+
+    // Corrupt the last byte of the second payload after validating the first pass.
+    let mut reader = open();
+    let path = dc.path(Kind::Encoded, 1);
+    let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.seek(SeekFrom::End(-9)).unwrap();
+    file.write_all(&[99]).unwrap();
+    drop(file);
+    assert_eq!(reader.packet().unwrap(), &original.packets[0]);
+    assert!(reader.packet().is_err());
+    assert!(reader.finish(&dc).is_err());
+    assert!(dc.open_history(1, length, 2, None).is_none());
+    assert!(path.exists());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn replayed_movie_depends_on_sources_through_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path().join("cache"), 1 << 25).unwrap();
+    let path = dir.path().join("source");
+    fs::write(&path, b"first").unwrap();
+    store(&dc, 1, 17, &source(path.to_str().unwrap()));
+    let mut reader = dc.open_history(1, dc.encoded_bytes(1).unwrap(), 1, None).unwrap();
+    assert_eq!(reader.packet().unwrap(), &unit(17).packets[0]);
+    let sources = reader.finish(&dc).unwrap();
+    assert!(sources.unchanged(&dc));
+    fs::write(&path, b"second version").unwrap();
+    assert!(!sources.unchanged(&dc));
+}
