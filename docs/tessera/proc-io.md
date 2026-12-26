@@ -39,11 +39,35 @@ writers check full 64 KiB runs for exact zeroes. A gap advances the file
 cursor and writes its last byte so even a trailing gap extends the file.
 The worker queues a gap after earlier bytes, avoiding an extra payload copy.
 A positioning seek permanently disables this path before the first header
-patch. Replacement journals, compressed formats and memory sinks stay dense.
+patch. By default replacement journals, compressed formats and memory sinks stay dense.
 The file's reported length includes all holes. Space savings depend on the
 filesystem. Check allocated blocks separately from producer bytes, queue
 traffic and wall time. Dither and hidden RGB can make transparent pixels
 ineligible. Alternating gaps and data can increase the system call count.
+
+### Replacing a sparse Linux movie
+
+Set `EFFECTCRAFT_SPARSE_REPLACE=1` for an uncompressed MOV retry at an
+existing path. The movie must own a fresh private journal. This applies to
+both synchronous and queued writers. The normal free-space reserve remains
+in force even if the filesystem can represent zero ranges as holes.
+
+The journal contains the staged movie followed by a complete logical copy
+of the original. The locked backup pass skips zero blocks and explicitly
+sets the end of the file to preserve a trailing gap. It also compares each
+original block against the staged bytes when the lengths match. After the
+backup sync, version and name checks, publication writes coalesced changed
+ranges. An identical movie can retain its old modification time. A different
+length or more than 4096 separated ranges uses the ordinary full copy.
+Cancellation and write errors use the complete original for recovery.
+The existing limitations for uncooperative writers, concurrent readers and
+power loss still apply.
+
+The target is a reduction in issued writes for sparse alpha and small edits.
+There is still a full original scan before staging, another at backup, a
+staged read for comparisons and an extra sync. Dense footage and slow reads
+can lose. Compare written bytes, allocated blocks, CPU time, sync time and
+complete wall time separately. No throughput or latency result is available.
 
 **Reject in later proof** if any movie differs from synchronous mux bytes or reported
 length, a partial new name appears, a late arrival is overwritten, a failed drain
@@ -77,6 +101,8 @@ cannot use live receivers.
   fragment carries one sync picture. Subsequent fragments start at sync samples
   or continue an earlier group when 120 samples or 16 MiB of payload would be
   exceeded. A packet larger than 16 MiB fails the export.
+  With certified variable-duration HEVC holds, the checkpoint counts coded
+  samples. Use the sum of sample durations to recover elapsed media time.
 * Treat all data as provisional, including after `finish`. Only a successful
   export authorizes delivery. A stream error aborts the local stage. The same
   exclusive publication for new files and rollback journal for replacements
