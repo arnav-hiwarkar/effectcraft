@@ -32,6 +32,7 @@ pub(super) enum Preset {
     P8 = 8,
     P10 = 10,
     P8Hold,
+    P8Card,
 }
 
 impl Preset {
@@ -41,9 +42,14 @@ impl Preset {
             "svt-shm-p6" => Some(Self::P6),
             "svt-shm-p8" => Some(Self::P8),
             "svt-shm-p8-hold" => Some(Self::P8Hold),
+            "svt-shm-p8-card" => Some(Self::P8Card),
             "svt-shm-p10" => Some(Self::P10),
             _ => None,
         }
+    }
+
+    pub(super) fn static_delivery(self) -> bool {
+        matches!(self, Self::P8Hold | Self::P8Card)
     }
 }
 
@@ -151,7 +157,7 @@ pub(super) fn open<'a>(
     earlier: &str,
 ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
     let declined = |e: io::Error| HardwareRefusal::Declined(format!("SVT shared input failed to open: {e}"));
-    let hold = matches!(preset, Preset::P8Hold).then(|| hold::Plan::reserve(request)).transpose()?;
+    let hold = preset.static_delivery().then(|| hold::Plan::reserve(request)).transpose()?;
     let frames = if hold.is_some() { request.keyint } else { request.frames };
     let number = if hold.is_some() { Preset::P8 as u32 } else { preset as u32 };
     let binary = pinned_svt_sidecar(&install, digest).map_err(declined)?;
@@ -187,7 +193,11 @@ pub(super) fn open<'a>(
         return Err(declined(bad("expected an SVT probe key frame")));
     }
     let (config, _) = r.av1_trial(std::iter::once(sample), false, None).map_err(HardwareRefusal::Declined)?;
-    let suffix = if hold.is_some() { "-hold" } else { "" };
+    let suffix = match preset {
+        Preset::P8Hold => "-hold",
+        Preset::P8Card => "-card",
+        _ => "",
+    };
     let description = format!(
         "SVT-AV1 4.0.0 shared input (experimental, one probe frame), svt-shm-p{number}{suffix}@sha256:{}, parallelism {level}, {} kbps CBR requested{earlier}",
         hex(&install.expected_sha256),

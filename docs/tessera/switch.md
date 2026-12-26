@@ -4,6 +4,10 @@
 at 8 bpc can prepare a static adjustment backdrop. Per-layer effect
 planning still requires an opt-in. See [effect planning](licm-plan.md).
 
+Eligible strict RGB frames with the same picture key within a parallel group
+pass also share a draw by default. Set `EFFECTCRAFT_TESSERA_HOLDS=0` or
+`EFFECTCRAFT_TESSERA=0` to disable that reuse.
+
 `EFFECTCRAFT_TESSERA=1` turns on, for one process, the export features that are meant to leave the
 file unchanged: exact holds, card holds, tiles, affine holds, the effect plan, the AAC worker,
 HEVC and AV1 period replay, group repeats, sequence repeats, PNG cycles and matte reuse. A feature's own variable wins over it, so
@@ -12,7 +16,12 @@ HEVC and AV1 period replay, group repeats, sequence repeats, PNG cycles and matt
 
 Not in it, on purpose:
 
-* the CPU sink (`EFFECTCRAFT_TESSERA_SINK`), including a narrow default row offer for [prepared adjustment backdrops](sink.md)
+* the CPU sink (`EFFECTCRAFT_TESSERA_SINK`), which can run alongside card holds but still needs paired measurements.
+  With this variable unset, native deep RGB Main10 planar jobs on a settled CPU can pack cropped or
+  high-quality resized frames directly. Set it to `0` to compare with staged packing or `1` to also
+  enable the broader sink experiment. The encoder timing label counts successful direct Main10 packs,
+  including repeated work in separate passes. Unsupported geometry still uses staged packing.
+  The same switch controls the default RGB row offer for [prepared adjustment backdrops](sink.md).
 * parallel image sequences, which lost on 16-bit PNG and have no wide measurement
 * splice replay, even groups, encoder priors, saliency, AV1 holds and PNG levels, which change the file
 * GPU switches and the memory and process budgets, which need their own trials
@@ -24,7 +33,7 @@ The app attaches a GPU, layer caches and, by default, a disk cache to every expo
 |Feature|Runs in such a job|
 |---|---|
 |Exact holds, one stream|Yes, once the job has settled on the CPU. Each reused picture passes on the record of the files it was drawn from.|
-|Exact holds, parallel groups|Yes, on the CPU and on the GPU, for any comp. The frames that one pass asks for are grouped by the renderer's picture key and each picture is drawn once. 4:2:0 encoder input only, so not ProRes or VP9 with alpha.|
+|Exact holds, parallel groups|Settled CPU or GPU jobs with strict footage and undithered RGB-to-4:2:0 input can group a pass by picture key. Missing keys require their own draws. Per-frame logging, ProRes and VP9 with alpha stay on the ordinary path.|
 |Tiles, card holds|Yes, on the same terms.|
 |Sequence repeats|Yes, for strict CPU image sequences with a disk cache. Each hit needs a file already stored in an earlier batch of this job.|
 |Group repeats|Yes, and only there: they need the disk cache. With a settled CPU renderer or a single GPU encoding lane.|

@@ -72,6 +72,12 @@ impl Exact {
         let (own, all) = (read(self.variable()), read("EFFECTCRAFT_TESSERA"));
         (own.is_some() || all.is_some()).then(|| decide(own, all))
     }
+
+    /// For a part of the feature that relies on nothing but what every export relies on already: on,
+    /// unless the feature or all of them are turned off.
+    pub fn allowed(self) -> bool {
+        self.setting().unwrap_or(true)
+    }
 }
 
 fn decide(own: Option<bool>, all: Option<bool>) -> bool {
