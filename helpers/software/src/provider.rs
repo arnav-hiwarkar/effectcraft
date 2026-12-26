@@ -8,8 +8,13 @@ use crate::{HevcParallelism, Install, Provider, Request, invalid};
 pub(super) fn pinned(provider: Provider, install: &Install<'_>, sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>) -> io::Result<File> {
     let name = match provider {
         Provider::SvtAv1P10 | Provider::SvtAv1P10Grain8 => "SvtAv1EncApp",
-        Provider::AomAv1Realtime8 | Provider::AomAv1Realtime10 | Provider::AomAv1Good6 => "aomenc",
-        Provider::KvazaarHevcFast | Provider::KvazaarHevcIntra | Provider::KvazaarHevcB8 | Provider::KvazaarHevcWpp | Provider::KvazaarHevcTiles => "kvazaar",
+        Provider::AomAv1Realtime8 | Provider::AomAv1LumaGrain | Provider::AomAv1Realtime10 | Provider::AomAv1Good6 => "aomenc",
+        Provider::KvazaarHevcFast
+        | Provider::KvazaarHevcIntra
+        | Provider::KvazaarHevcFixed(_)
+        | Provider::KvazaarHevcB8
+        | Provider::KvazaarHevcWpp
+        | Provider::KvazaarHevcTiles => "kvazaar",
     };
     pinned_program(name, install, sha256)
 }
@@ -79,7 +84,7 @@ impl Request {
                 ("--matrix-coefficients", "1"),
                 ("--color-range", "0"),
             ]),
-            Provider::AomAv1Realtime8 | Provider::AomAv1Realtime10 | Provider::AomAv1Good6 => {
+            Provider::AomAv1Realtime8 | Provider::AomAv1LumaGrain | Provider::AomAv1Realtime10 | Provider::AomAv1Good6 => {
                 args.extend(
                     [
                         "--codec=av1",
@@ -119,11 +124,16 @@ impl Request {
                     "-".into(),
                 ]);
             }
-            Provider::KvazaarHevcFast | Provider::KvazaarHevcIntra | Provider::KvazaarHevcB8 | Provider::KvazaarHevcWpp | Provider::KvazaarHevcTiles => {
-                let intra = provider == Provider::KvazaarHevcIntra;
+            Provider::KvazaarHevcFast
+            | Provider::KvazaarHevcIntra
+            | Provider::KvazaarHevcFixed(_)
+            | Provider::KvazaarHevcB8
+            | Provider::KvazaarHevcWpp
+            | Provider::KvazaarHevcTiles => {
+                let intra = provider == Provider::KvazaarHevcIntra || provider.fixed_qp().is_some();
                 // Only independent pictures may overlap in this recipe. Keep
                 // the same window for the trial and the actual movie.
-                let overlap = intra && threads > 1 && frames > 1;
+                let overlap = provider == Provider::KvazaarHevcIntra && threads > 1 && frames > 1;
                 pairs(&[
                     ("--input", "-"),
                     ("--output", "-"),
@@ -146,6 +156,10 @@ impl Request {
                 if intra {
                     // The offline gate measures quality after independent decode.
                     args.extend(["--threads".into(), threads.to_string(), "--no-psnr".into()]);
+                }
+                if let Some(qp) = provider.fixed_qp() {
+                    // The preset must not apply a GOP-dependent offset to I pictures.
+                    args.extend(["--qp".into(), qp.to_string(), "--intra-qp-offset".into(), "0".into(), "--no-info".into()]);
                 }
                 if let Some(layout) = self.hevc_parallelism() {
                     args.extend(["--threads".into(), layout.workers().to_string()]);
