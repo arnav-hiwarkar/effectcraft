@@ -38,8 +38,10 @@ pub(super) struct Lane {
     previous_len: usize,
     sample: Option<Sample>,
     prefix: Option<Prefix>,
-    #[cfg(test)]
-    hits: usize,
+    hits: u64,
+    key_hits: u64,
+    submitted: u64,
+    rebuilt: u64,
 }
 
 impl Lane {
@@ -63,9 +65,46 @@ impl Lane {
             previous_len: 0,
             sample: None,
             prefix: None,
-            #[cfg(test)]
             hits: 0,
+            key_hits: 0,
+            submitted: 0,
+            rebuilt: 0,
         }
+    }
+
+    /// Per-worker work counts, including abandoned exports. The muxer can
+    /// discard speculative packets, so these are not delivered frame counts.
+    pub(super) fn report(&self, track: &str) {
+        if self.enabled && (self.submitted != 0 || self.hits != 0) {
+            log::debug!(
+                target: "effectcraft_export",
+                "VP9 worker retired track={track} direct={} replayed={} replayed_keys={} rebuilt={}",
+                self.submitted,
+                self.hits,
+                self.key_hits,
+                self.rebuilt
+            );
+        }
+    }
+
+    /// CPU RGBA can have changing colour and stationary coverage. Borrow the
+    /// saved luma only after comparing every alpha byte, including odd edges.
+    pub(super) fn encode_coverage(&mut self, rgba: &[u8], neutral: &[u8]) -> Result<EncodedFrame> {
+        let cfg = self.encoder.config();
+        let count = (cfg.width as usize).checked_mul(cfg.height as usize).ok_or_else(|| ExportError::Encode("VP9 coverage size overflow".into()))?;
+        let pixels = rgba.as_chunks::<4>().0.get(..count).ok_or_else(|| ExportError::Encode("short VP9 coverage input".into()))?;
+        let saved = self.prefix.as_ref().map(|prefix| &prefix.source).or(match &self.sample {
+            Some(Sample::Stable { source, .. }) => Some(source),
+            _ => None,
+        });
+        if let Some(source) = saved
+            && pixels.iter().map(|p| p[3]).eq(source[0].iter().copied())
+        {
+            let source = Arc::clone(source);
+            return self.encode(&source[0], neutral, neutral);
+        }
+        let y: Vec<_> = pixels.iter().map(|p| p[3]).collect();
+        self.encode(&y, neutral, neutral)
     }
 
     pub(super) fn encode(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<EncodedFrame> {
@@ -78,12 +117,11 @@ impl Lane {
         let interval = self.encoder.config().keyframe_interval;
         let offset = if self.remaining == 0 { 0 } else { (interval - self.remaining) as usize };
         let frame = if let Some(packet) = self.replay(input, offset)? {
-            #[cfg(test)]
-            {
-                self.hits += 1;
-            }
+            self.hits += 1;
+            self.key_hits += u64::from(packet.key);
             packet
         } else {
+            self.submitted += 1;
             let frame = self.encoder.encode_frame(y, u, v, offset == 0);
             if frame.is_empty() {
                 return Ok(frame);
@@ -113,6 +151,7 @@ impl Lane {
             if offset > 0 && offset < prefix.packets.len() {
                 let [y, u, v] = prefix.source.as_ref();
                 for packet in &prefix.packets[..offset] {
+                    self.rebuilt += 1;
                     let rebuilt = self.encoder.encode_frame(y, u, v, packet.key);
                     if rebuilt.key != packet.key || rebuilt.data != packet.data {
                         return Err(ExportError::Encode("VP9 reference rebuild disagrees with the emitted GOP prefix".into()));
@@ -247,7 +286,7 @@ mod tests {
     fn repeated_keys_and_early_edits_resume_the_serial_reference() {
         // Reuse of a key alone cannot authorize a later reference. Exercise
         // every cut inside the saved prefix, the first live inter and the tail.
-        for interval in [1, 2, 4, 9] {
+        for interval in [1, 2, 3, 4, 9] {
             for cut in 0..interval {
                 let cfg = EncoderConfig { width: 17, height: 9, quality: 100, keyframe_interval: interval, ..Default::default() };
                 let mut serial = Vp9Encoder::new(cfg.clone());
@@ -275,7 +314,13 @@ mod tests {
                         assert_eq!(decoder.decode(&emitted.data, 0).unwrap().len(), 1);
                     }
                     if group == 1 {
-                        assert_eq!(lane.hits - before, interval as usize, "the second constant group should need no new submissions");
+                        assert_eq!(lane.hits - before, u64::from(interval), "the second constant group should need no new submissions");
+                        assert!(lane.key_hits > 0);
+                    }
+                    if group == 2 && interval <= 3 {
+                        // Before any stable tail, an early cut redoes exactly
+                        // the replayed prefix before submitting the edit.
+                        assert_eq!(lane.rebuilt, u64::from(cut));
                     }
                 }
             }
@@ -293,6 +338,27 @@ mod tests {
         }
         lane.prefix.as_mut().unwrap().packets[0].data[0] ^= 1;
         assert!(matches!(lane.encode(&[16; 256], &c, &c), Err(ExportError::Encode(_))));
+    }
+
+    #[test]
+    fn varying_rgb_and_last_pixel_coverage_follow_the_reference_alpha_stream() {
+        let cfg = EncoderConfig { width: 17, height: 9, quality: 100, keyframe_interval: 6, ..Default::default() };
+        let mut serial = Vp9Encoder::new(cfg.clone());
+        let mut lane = Lane::new(&cfg, true);
+        let mut rgba = [255; 17 * 9 * 4];
+        for i in 0..14 {
+            for p in rgba.as_chunks_mut::<4>().0 {
+                p[0] = i * 9;
+            }
+            if i == 7 {
+                *rgba.last_mut().unwrap() = 0;
+            }
+            let (y, u, v) = craft_video::vp9::alpha_to_yuv420(&rgba, 17, 9);
+            let expected = serial.encode_frame(&y, &u, &v, false);
+            let actual = lane.encode_coverage(&rgba, &[128; 9 * 5]).unwrap();
+            assert_eq!((actual.key, actual.data), (expected.key, expected.data));
+        }
+        assert!(lane.hits > 0);
     }
 
     #[test]
