@@ -43,6 +43,29 @@ fn encode_hevc(p: &Planes<u16>, enc: &mut craft_video::hevc::Encoder, w: usize) 
     Ok(Packet { data: pk.data, key: pk.keyframe, cto: 0 })
 }
 
+/// The same planes are compared, encoded and (only after admission) retained.
+/// Temporary encoder scratch and byte-derived frames still require a copy.
+enum HevcPlanes<'a> {
+    Borrowed(&'a Planes<u16>),
+    Shared(&'a Arc<Planes<u16>>),
+}
+
+impl HevcPlanes<'_> {
+    fn planes(&self) -> &Planes<u16> {
+        match self {
+            Self::Borrowed(p) => p,
+            Self::Shared(p) => p,
+        }
+    }
+
+    fn retain(self) -> Arc<Planes<u16>> {
+        match self {
+            Self::Borrowed(p) => Arc::new(p.clone()),
+            Self::Shared(p) => Arc::clone(p),
+        }
+    }
+}
+
 struct CachedFrame {
     input: Arc<Planes<u16>>,
     packet: Packet,
@@ -78,10 +101,11 @@ impl GopCache {
         Some(Self { frames: Vec::new(), interval, end: total - total % interval, misses: 0 })
     }
 
-    fn remember(&mut self, p: &Planes<u16>, packet: &Packet, budget: usize) -> bool {
+    fn remember(&mut self, picture: HevcPlanes<'_>, packet: &Packet, budget: usize) -> bool {
         if packet.key != self.frames.is_empty() {
             return false;
         }
+        let p = picture.planes();
         let last = self.frames.last();
         let mut bytes = last.map_or(0, |f| f.bytes).saturating_add(packet.data.len());
         let held = last.filter(|f| f.input.as_ref() == p);
@@ -91,7 +115,7 @@ impl GopCache {
         if bytes > budget {
             return false;
         }
-        let input = held.map_or_else(|| Arc::new(p.clone()), |f| Arc::clone(&f.input));
+        let input = held.map_or_else(|| picture.retain(), |f| Arc::clone(&f.input));
         self.frames.push(CachedFrame { input, packet: packet.clone(), bytes });
         true
     }
@@ -146,13 +170,19 @@ impl VideoEncoder for Hevc<'_> {
         entry
     }
     fn input(&self, depth: BitDepth) -> Input {
-        if self.bits == 10 && depth != BitDepth::Bpc8 { Input::Main10 } else { Input::Yuv420(planes_of(self.bits)) }
+        if self.bits == 10 && depth != BitDepth::Bpc8 { Input::Main10 { share_with_gop: self.gop.is_some() } } else { Input::Yuv420(planes_of(self.bits)) }
     }
     fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {
-        // 10-bit planes are encoded where they are; only a frame the GOP cache keeps is copied.
-        let frame = pixels.planes(self.bits, self.w, self.h)?;
+        let frame;
+        let picture = match pixels {
+            Pixels::Hevc10(p) if self.bits == 10 => HevcPlanes::Shared(p),
+            _ => {
+                frame = pixels.planes(self.bits, self.w, self.h)?;
+                HevcPlanes::Borrowed(words(&frame, &mut self.planes))
+            }
+        };
         let w = self.w as usize;
-        let p = words(&frame, &mut self.planes);
+        let p = picture.planes();
         // CQ IDRs reset picture order and references. With no lookahead, an exact
         // prefix can go straight to the mux on its usual schedule. Only a whole GOP
         // may be skipped: on divergence rebuild the prefix in the same encoder.
@@ -183,7 +213,7 @@ impl VideoEncoder for Hevc<'_> {
         }
         let packet = encode_hevc(p, &mut self.enc, w)?;
         if let Some(gop) = &mut self.gop
-            && !gop.remember(p, &packet, GopCache::MAX_BYTES)
+            && !gop.remember(picture, &packet, GopCache::MAX_BYTES)
         {
             self.gop = None;
         }
@@ -240,7 +270,7 @@ impl VideoEncoder for Av1 {
         entry
     }
     fn input(&self, depth: BitDepth) -> Input {
-        if self.bits == 10 && depth != BitDepth::Bpc8 { Input::Main10 } else { Input::Yuv420(planes_of(self.bits)) }
+        if self.bits == 10 && depth != BitDepth::Bpc8 { Input::Main10 { share_with_gop: false } } else { Input::Yuv420(planes_of(self.bits)) }
     }
     fn encode(&mut self, pixels: &Pixels, _index: u64) -> Result<Vec<Packet>> {
         let frame = pixels.planes(self.bits, self.w, self.h)?;
@@ -306,6 +336,71 @@ mod tests {
         check_hevc(CodecProfile::Main, RateControlMode::Quality, 3, b"ABCABDABCABDABCABDABD", 0);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn main10_cache_keeps_the_conversion_planes_through_a_late_miss() {
+        use effectcraft_project::render_queue::{Channels, OutputFormat, RenderSettings};
+        use effectcraft_project::{Comp, ItemId, Project};
+        use effectcraft_raster::Image;
+
+        let rate = FrameRate::new(30, 1);
+        let mut comp = Comp::new(17, 15, rate, effectcraft_time::Tick::from_seconds_f64(1.0));
+        comp.background = [0.25, 0.75, 0.125];
+        let mut project = Project::default();
+        project.settings.bit_depth = BitDepth::Bpc32;
+        let mut om = OutputModule::for_format(OutputFormat::Hevc);
+        om.codec.profile = CodecProfile::Main10;
+        om.codec.rate_control = RateControlMode::Quality;
+        om.keyframe_interval = 3;
+        let job = crate::Job {
+            project: &project,
+            footage: &effectcraft_render::NoFootage,
+            expr: None,
+            accel: None,
+            comp: ItemId(0),
+            settings: &RenderSettings::default(),
+            output: &om,
+            path: "/a/movie.mp4",
+            sink: None,
+            nested_switches: true,
+            options: Default::default(),
+        };
+        let cx = crate::Cx::new(&job);
+        let codes = crate::encode::output_codes(&cx.project.settings, Channels::Rgb);
+        let mut movie = Hevc::new(16, 16, rate, &om, codes, 9, None).unwrap();
+        let input = movie.input(cx.project.settings.bit_depth);
+        let mut reference = craft_video::hevc::Encoder::new(movie.enc.config().clone()).unwrap();
+        let mut img = Image::new(17, 15);
+        // Crop one column and pad a row. Only one sub-byte grey step changes
+        // between B and C, after two hits in the third group.
+        for (i, id) in b"AABAABAAC".iter().enumerate() {
+            img.data.fill([0.1, 0.2, 0.0, 0.25]);
+            let grey = match *id {
+                b'A' => 0.25,
+                b'B' => 0.5001,
+                _ => 0.5015,
+            };
+            img.data[0] = [grey, grey, grey, 1.0];
+            img.data[1] = [f32::NAN, 2.0, -1.0, 0.5];
+            let pixels = input.pack(&cx, &comp, &img, Channels::Rgb, 16, 16);
+            let Pixels::Hevc10(shared) = &pixels else { panic!("expected shareable deep planes") };
+            let fallback = Input::Main10 { share_with_gop: false }.pack(&cx, &comp, &img, Channels::Rgb, 16, 16);
+            let Pixels::Yuv420(_, Frame420::Bits10(p)) = fallback else { panic!("expected ordinary deep planes") };
+            assert_eq!(shared.as_ref(), &p);
+            let expected = reference.encode(&craft_video::hevc::Frame { y: &p.y, u: &p.u, v: &p.v, y_stride: 16, uv_stride: 8 }).unwrap();
+            let packets = movie.encode(&pixels, i as u64).unwrap();
+            assert_eq!(packets.len(), 1);
+            assert_eq!((&packets[0].data, packets[0].key), (&expected.data, expected.keyframe));
+            let cached = &movie.gop.as_ref().unwrap().frames;
+            if matches!(i, 0 | 2 | 8) {
+                assert!(Arc::ptr_eq(&cached[i % 3].input, shared), "new picture copied at {i}");
+            } else {
+                assert!(Arc::ptr_eq(&cached[0].input, &cached[1].input));
+                assert!(!Arc::ptr_eq(&cached[i % 3].input, shared), "hit replaced the retained input");
+            }
+        }
+    }
+
     #[test]
     fn hevc_rejects_unbounded_or_incomplete_groups() {
         let mut cfg = craft_video::hevc::EncoderConfig::new(16, 16, 30, 1);
@@ -331,10 +426,10 @@ mod tests {
         let input = || Planes { y: vec![16; 256], u: vec![128; 64], v: vec![128; 64] };
         let mut packet = Packet { data: vec![0; 10], key: true, cto: 0 };
         let budget = 16 * 16 * 3 + 2 * packet.data.len();
-        assert!(cache.remember(&input(), &packet, budget));
+        assert!(cache.remember(HevcPlanes::Borrowed(&input()), &packet, budget));
         packet.key = false;
-        assert!(cache.remember(&input(), &packet, budget));
-        assert!(!cache.remember(&input(), &packet, budget));
+        assert!(cache.remember(HevcPlanes::Borrowed(&input()), &packet, budget));
+        assert!(!cache.remember(HevcPlanes::Borrowed(&input()), &packet, budget));
     }
 
     #[test]

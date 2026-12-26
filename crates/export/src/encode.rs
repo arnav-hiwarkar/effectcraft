@@ -82,7 +82,7 @@ pub(crate) enum Input {
     /// 4:2:0 planes, converted on the render threads or by the accelerator.
     Yuv420(Yuv420),
     /// 10-bit 4:2:0 planes straight from a deep render.
-    Main10,
+    Main10 { share_with_gop: bool },
     ProRes(ChromaFormat),
 }
 
@@ -96,6 +96,8 @@ pub(crate) fn encode_gop_frame(enc: &mut dyn VideoEncoder, px: &Pixels, k: u64) 
 pub(crate) enum Pixels {
     Rgba(Vec<u8>),
     Yuv420(Yuv420, Frame420),
+    /// The HEVC cache can keep the packed planes without retaining the float render.
+    Hevc10(Arc<Planes<u16>>),
     ProRes(craft_video::prores::Result<Frame>),
 }
 
@@ -104,12 +106,16 @@ impl Input {
         let source = crate::deep::Source { img, channels, mode: job.output.alpha_mode, bg: comp.background };
         match self {
             Self::Rgba8 | Self::Yuv420(_) => self.of_rgba8(job.pixels(img, comp, channels, w, h), w, h),
-            Self::Main10 => {
+            Self::Main10 { share_with_gop } => {
                 let (w, h) = (w as usize, h as usize);
                 let chroma = w.div_ceil(2) * h.div_ceil(2);
                 let mut p = Planes { y: vec![0; w * h], u: vec![0; chroma], v: vec![0; chroma] };
                 source.pack::<2, 2>(w, &mut p.y, &mut p.u, &mut p.v);
-                Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p))
+                if share_with_gop && job.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu) {
+                    Pixels::Hevc10(Arc::new(p))
+                } else {
+                    Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p))
+                }
             }
             Self::ProRes(chroma) => Pixels::ProRes(source.prores(w, h, chroma)),
         }
@@ -145,7 +151,7 @@ impl Pixels {
                 let to = Yuv420::from(if bits > 8 { Codes420::Ten } else { Codes420::Eight });
                 Cow::Owned(to.convert(rgba, w as usize, h as usize))
             }
-            Pixels::ProRes(_) => return Err(planes_mismatch()),
+            Pixels::Hevc10(_) | Pixels::ProRes(_) => return Err(planes_mismatch()),
         };
         if matches!(*frame, Frame420::Bits10(_)) == (bits > 8) { Ok(frame) } else { Err(planes_mismatch()) }
     }
@@ -176,7 +182,7 @@ impl crate::pipeline::Picture for Pixels {
                 };
                 Some(Pixels::Yuv420(*to, patched))
             }
-            Pixels::ProRes(_) => None,
+            Pixels::Hevc10(_) | Pixels::ProRes(_) => None,
         }
     }
 }
