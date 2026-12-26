@@ -212,7 +212,6 @@ impl Cx<'_> {
         if !self.can_hold()
             || !self.job.options.strict_footage
             || self.frame_times.is_some()
-            || self.kept.is_some()
             || self.choice()?.renderer != crate::JobRenderer::Cpu
             || !std::ptr::eq(comp, self.comp()?)
             || (w, h) != (comp.width, comp.height)
@@ -223,7 +222,9 @@ impl Cx<'_> {
         let first = *ks.first()?;
         let tail = tail.filter(|b| b.proof == Some(Proof::Tiles(self.number, mode)) && b.frame.checked_add(1) == Some(first) && mode.accepts(&b.picture, w, h));
         // Validate every requested sample before allocating any full planes.
-        let poses = cards(self, tail.as_ref().map(|b| b.frame), ks)?;
+        // Every pose of the pass is worked out here, the one held before it too.
+        let log = self.kept.as_ref().map(|k| k.log());
+        let poses = cards(self, tail.as_ref().map(|b| b.frame), ks, log.as_ref())?;
         let pipe = Pipe::of(&self.project.settings);
         let mut old = if tail.is_some() { Some(poses.first()?.as_slice()) } else { None };
         let mut picture = tail.map(|b| b.picture);
@@ -253,6 +254,12 @@ impl Cx<'_> {
         }
         if !self.can_hold() || out.len() != ks.len() {
             return None;
+        }
+        if let (Some(kept), Some(log)) = (&self.kept, log) {
+            let files = log.into_files();
+            for &k in ks {
+                kept.note(k, files.clone());
+            }
         }
         log::debug!(
             target: "effectcraft_export",
@@ -379,6 +386,43 @@ mod tests {
         }
     }
 
+    /// As the app exports: a GPU, layer caches and a disk cache are attached.
+    #[test]
+    fn tiles_reach_a_queue_job_and_record_what_each_frame_was_drawn_from() {
+        let (mut project, id) = scene(BitDepth::Bpc8);
+        project.settings.gpu_acceleration = false;
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let layers = effectcraft_render::LayerCache::new(1 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = effectcraft_render::disk_cache::DiskCache::open(dir.path(), 1 << 20).unwrap();
+        let accel = crate::pipeline::tests::NoAccel;
+        let job = Job {
+            accel: Some(&accel),
+            options: JobOptions {
+                strict_footage: true,
+                caches: Some(crate::JobCaches { cpu: &layers, gpu: &layers }),
+                kept: Some(disk.as_ref()),
+                ..Default::default()
+            },
+            ..job(&project, id, &settings, &output)
+        };
+        let cx = Cx::new(&job);
+        let comp = cx.comp().unwrap();
+        let input = Input::Yuv420(Codes420::Eight.into());
+        let order = [5, 0, 3, 2, 4, 1];
+        let (_, pictures) = cx.tile_movie(comp, &order, None, (Channels::Rgb, comp.width, comp.height), input).unwrap();
+        let mut full = cx.renderer();
+        full.cache = None;
+        for (k, actual) in order.into_iter().zip(pictures) {
+            let image = full.comp_frame(id, comp.frame_rate.tick_of(k as i64));
+            let expected = input.pack(&cx, comp, &image, Channels::Rgb, comp.width, comp.height);
+            let (Pixels::Yuv420(_, got), Pixels::Yuv420(_, want)) = (actual.as_ref(), expected) else { panic!() };
+            assert_eq!(*got, want, "frame {k}");
+            assert!(cx.kept.as_ref().unwrap().files(k).is_some(), "frame {k} has no record of its files");
+        }
+    }
+
     #[test]
     fn changing_only_an_interior_effect_matches_uncached_planes_at_each_render_depth() {
         let (mut project, id) = scene(BitDepth::Bpc8);
@@ -424,13 +468,62 @@ mod tests {
     }
 
     #[test]
+    fn queue_services_allow_a_uniform_4k_grade_but_an_expression_vetoes_it() {
+        struct Unused;
+        impl effectcraft_render::ExprHost for Unused {
+            fn eval(
+                &self,
+                _: &effectcraft_render::EvalCtx,
+                _: &effectcraft_project::Layer,
+                _: &effectcraft_project::Property,
+                _: &Value,
+            ) -> Result<Value, String> {
+                panic!("tile proof must not execute expressions");
+            }
+        }
+
+        let mut project = Project::default();
+        project.settings.bit_depth = BitDepth::Bpc32;
+        let rate = FrameRate::FPS_25;
+        let mut comp = Comp::new(3840, 2160, rate, rate.tick_of(8));
+        let solid = Solid { width: comp.width, height: comp.height, color: [0.734, 0.205, 0.461], pixel_aspect: 1.0 };
+        let item = project.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
+        let mut card = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (comp.width, comp.height), None);
+        let tint = effectcraft_effects::instantiate(
+            effectcraft_effects::find("ec.color.tint").unwrap(),
+            &mut build::Ids(&mut project.next_id),
+            "Tint",
+            [3840.0, 2160.0],
+        );
+        card.props.sub_mut("effects").unwrap().children.push(tint.into());
+        comp.layers.push(card);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let cache = effectcraft_render::LayerCache::new(1024);
+        let proof = |project: &Project| {
+            let mut job = job(project, id, &settings, &output);
+            job.options.caches = Some(crate::JobCaches { cpu: &cache, gpu: &cache });
+            job.expr = Some(&Unused);
+            cards(&Cx::new(&job), None, &[0], None)
+        };
+        let poses = proof(&project).unwrap();
+        let image = Grid::new(3840, 2160, &[], &poses[0]).image(&poses[0], Pipe::of(&project.settings));
+        assert!(image.data.len() < 3840 * 2160 / 10);
+        assert!(image.data.iter().all(|p| p[3] > 0.0));
+        project.comp_mut(id).unwrap().layers[0].props.prop_mut("effects/#1/amount").unwrap().expr =
+            Some(effectcraft_project::Expression { text: "time".into(), enabled: true });
+        assert!(proof(&project).is_none());
+    }
+
+    #[test]
     fn a_spatial_node_vetoes_even_an_inactive_layer_before_any_tile_is_published() {
         let (mut project, id) = scene(BitDepth::Bpc32);
         let settings = RenderSettings::default();
         let output = OutputModule::for_format(OutputFormat::Hevc);
         let admits = |project: &Project| {
             let job = job(project, id, &settings, &output);
-            cards(&Cx::new(&job), None, &[0, 1]).is_some()
+            cards(&Cx::new(&job), None, &[0, 1], None).is_some()
         };
         assert!(admits(&project));
         let blur =
