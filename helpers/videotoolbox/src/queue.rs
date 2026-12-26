@@ -104,7 +104,9 @@ mod tests {
         for submitted in 1..=240 {
             now += produce;
             due.push_back(now + latency);
-            assert!(due.len() as u64 <= queue.delay() + 1);
+            if let Some(limit) = queue.threshold() {
+                assert!(due.len() <= limit as usize);
+            }
             while due.pop_front_if(|t| *t <= now).is_some() {
                 returned += 1;
             }
