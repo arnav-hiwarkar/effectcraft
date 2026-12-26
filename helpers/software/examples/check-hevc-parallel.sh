@@ -10,6 +10,7 @@ check_layout() {
     check_field() {
         local field=$1 expected=$2
         awk -v key="$field" -v wanted="$expected" '
+            { gsub(/\[0\]/, "") }
             index($0, " " key " ") { seen++; if ($NF != wanted) exit 1 }
             END { if (!seen) exit 1 }' "$name.trace" || {
             echo "Incorrect or absent $field in $name" >&2
@@ -19,7 +20,7 @@ check_layout() {
     }
     check_field tiles_enabled_flag "$tiled"
     check_field entropy_coding_sync_enabled_flag "$((1 - tiled))"
-    check_field 'sps_max_num_reorder_pics[0]' 0
+    check_field sps_max_num_reorder_pics 0
     if ((tiled)); then
         check_field num_tile_columns_minus1 "$((columns - 1))"
         check_field num_tile_rows_minus1 "$((rows - 1))"
