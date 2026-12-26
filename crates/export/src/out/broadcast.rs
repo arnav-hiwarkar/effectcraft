@@ -1,19 +1,19 @@
-//! Write a cluster once to a contiguous run of identical WebM tracks.
+//! Write once to a contiguous run of identical movie files or clusters.
 //! A failed copy and its suffix leave the run permanently. Finishing the
 //! remaining prefix must never replay bytes already accepted by a writer.
 
-use std::io::{self, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 
-pub(super) struct Broadcast<'a, W> {
-    pub first: &'a mut W,
-    pub copies: Vec<&'a mut W>,
+pub(crate) struct Broadcast<W, C = W> {
+    pub first: W,
+    pub copies: Vec<C>,
 }
 
-impl<W: Write> Broadcast<'_, W> {
-    fn replicate(&mut self, mut send: impl FnMut(&mut W) -> io::Result<()>) {
+impl<W, C> Broadcast<W, C> {
+    fn replicate(&mut self, mut send: impl FnMut(&mut C) -> io::Result<()>) {
         for (i, copy) in self.copies.iter_mut().enumerate() {
             if let Err(e) = send(copy) {
-                log::info!("queue fanout abandoned a WebM copy: {e}");
+                log::info!("queue fanout abandoned a movie copy: {e}");
                 self.copies.truncate(i);
                 break;
             }
@@ -21,7 +21,7 @@ impl<W: Write> Broadcast<'_, W> {
     }
 }
 
-impl<W: Write> Write for Broadcast<'_, W> {
+impl<W: Write, C: Write> Write for Broadcast<W, C> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let n = self.first.write(bytes)?;
         self.replicate(|copy| copy.write_all(&bytes[..n]));
@@ -32,6 +32,19 @@ impl<W: Write> Write for Broadcast<'_, W> {
         self.first.flush()?;
         self.replicate(Write::flush);
         Ok(())
+    }
+}
+
+impl<W: Seek, C: Seek> Seek for Broadcast<W, C> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        // The muxer patches earlier boxes. Only the leader resolves relative
+        // positions, so every surviving file receives the same patch offset.
+        let offset = self.first.seek(pos)?;
+        self.replicate(|copy| match copy.seek(SeekFrom::Start(offset))? {
+            actual if actual == offset => Ok(()),
+            _ => Err(io::Error::other("movie copy seek diverged")),
+        });
+        Ok(offset)
     }
 }
 
