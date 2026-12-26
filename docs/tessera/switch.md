@@ -26,7 +26,8 @@ The app attaches a GPU, layer caches and, by default, a disk cache to every expo
 |Tiles, card holds|Yes, on the same terms.|
 |Group repeats|Yes, and only there: they need the disk cache. On the CPU or the GPU.|
 |Affine holds, period and splice replay|No. They need a job with no GPU and no disk cache.|
-|PNG cycles, matte reuse|No. They need a job with no disk cache.|
+|Matte reuse|Yes. Every picture is still drawn and compared, and each file is stored in the disk cache as before.|
+|PNG cycles|No. They need a job with no disk cache: a replayed file has no record there, so the next export would be slower.|
 |Effect plan, AAC worker|Neither condition stops them.|
 
 So for most of these features a gain measured in a headless run without a GPU or a disk cache says
