@@ -447,7 +447,7 @@ impl<'a> Renderer<'a> {
         // Check even hidden matte providers. A plain track matte samples its
         // independently transformed source at this same canvas pixel. Preserve
         // Transparency reads only the alpha already drawn at that pixel.
-        // Keep the whole source raster for filtering in both placements.
+        // Filtered placements still need their original source neighbourhood.
         if comp.layers.iter().any(|l| l.track_matte.is_some() || l.preserve_transparency) {
             let mut ids = std::collections::HashSet::new();
             // The separate pointwise adjustment proof below does not cover

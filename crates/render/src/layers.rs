@@ -814,9 +814,25 @@ impl<'a> Renderer<'a> {
         Some(SolidBlur { item, quality: self.quality(layer), radius: radius.to_bits(), iterations: iterations.to_bits(), dimensions, repeat_edge })
     }
 
+    fn draw_clipped_solid(&self, ctx: &EvalCtx, layer: &Layer, canvas: &mut Canvas, opacity: f32, blank: bool) -> Option<Region> {
+        let isolated = layer.track_matte.is_some() || layer.preserve_transparency;
+        if (layer.blend_mode != BlendMode::Normal && !(isolated && layer.blend_mode == BlendMode::Screen))
+            || (isolated && canvas.window() != self.clip)
+        {
+            return None;
+        }
+        let buf = self.clipped_solid_buf(ctx, layer, (canvas.width, canvas.height))?;
+        if buf.img.is_empty() {
+            // Isolation still owes a provider read and the full nonfinite
+            // backdrop check. Only a plain placement can return early.
+            return (!isolated).then_some(Region::Empty);
+        }
+        Some(self.draw_plain(ctx, layer, (&Arc::new(buf), None), canvas, opacity, blank))
+    }
+
     /// A translated solid has no filter footprint outside the source pixels
     /// under the clip. Do not populate a whole-layer cache entry with a piece.
-    fn draw_clipped_solid(&self, ctx: &EvalCtx, layer: &Layer, canvas: &mut Canvas, opacity: f32, blank: bool) -> Option<Region> {
+    fn clipped_solid_buf(&self, ctx: &EvalCtx, layer: &Layer, size: (u32, u32)) -> Option<Buf> {
         let r = self.clip?;
         if self.job.is_none()
             || self.depth != 0
@@ -824,11 +840,10 @@ impl<'a> Renderer<'a> {
             || self.opts.backend != crate::Backend::Cpu
             || self.whole_raster
             || !self.top
-            || !r.within(canvas.width, canvas.height)
+            || !r.within(size.0, size.1)
             || !matches!(layer.source, LayerSource::Solid { .. })
-            || layer.blend_mode != BlendMode::Normal
-            || layer.track_matte.is_some()
-            || layer.preserve_transparency
+            || layer.switches.adjustment
+            || self.quality(layer) == Quality::Wireframe
             || layer.switches.collapse
             || layer.layer_styles().is_some()
             || layer.masks().is_some_and(|m| !m.children.is_empty())
@@ -859,12 +874,19 @@ impl<'a> Renderer<'a> {
         };
         let (x0, x1) = axis(r.x0, r.x1, m.0[0][2], grid.width);
         let (y0, y1) = axis(r.y0, r.y1, m.0[1][2], grid.height);
-        if x0 == x1 || y0 == y1 {
-            return Some(Region::Empty);
-        }
         let img = Image::filled(x1 - x0, y1 - y0, grid.pixel);
-        let buf = Arc::new(Buf { img, offset: [-f64::from(x0), -f64::from(y0)], scale: grid.scale });
-        Some(self.draw_plain(ctx, layer, (&buf, None), canvas, opacity, blank))
+        Some(Buf { img, offset: [-f64::from(x0), -f64::from(y0)], scale: grid.scale })
+    }
+
+    /// A provider has its own placement, even if both layers use the same
+    /// solid. Only trim to the renderer clip, never to the fill's local grid.
+    fn matte_source(&self, ctx: &EvalCtx, m: &Layer, size: (u32, u32)) -> Option<Arc<Buf>> {
+        if let Some(buf) = self.clipped_solid_buf(ctx, m, size)
+            && !buf.img.is_empty()
+        {
+            return Some(Arc::new(buf));
+        }
+        self.layer_buf(ctx, m)
     }
 
     fn draw_plain(&self, ctx: &EvalCtx, layer: &Layer, (buf, key): (&Arc<Buf>, Option<u64>), canvas: &mut Canvas, opacity: f32, blank: bool) -> Region {
@@ -1191,7 +1213,7 @@ impl<'a> Renderer<'a> {
     /// The provider's video switch does not affect a track matte read.
     fn matte_landing(&self, ctx: &EvalCtx, m: &Layer, size: (u32, u32)) -> (Image, u32, u32) {
         if m.is_active_at(ctx.time)
-            && let Some(buf) = self.layer_buf(ctx, m)
+            && let Some(buf) = self.matte_source(ctx, m, size)
         {
             let mo = ctx.opacity(m) as f32;
             let pl = self.placement(ctx, m, &buf);
@@ -1228,11 +1250,13 @@ impl<'a> Renderer<'a> {
         let (ref iso, x, y) = crop;
         let area = color::PxRect { x0: x, y0: y, x1: x.saturating_add(iso.width), y1: y.saturating_add(iso.height) };
         let (matte, mx, my, drawn) = if m.is_active_at(ctx.time)
-            && let Some(buf) = self.layer_buf(ctx, m)
+            && let Some(buf) = self.matte_source(ctx, m, size)
         {
             let mo = ctx.opacity(m) as f32;
             let pl = self.placement(ctx, m, &buf);
-            let window = matte_window(size, area, &pl, &buf, mo);
+            // isolated_crop already clips the provider to the output. When
+            // the fill spans it, a full source scan cannot narrow a single row.
+            let window = if self.clip.is_some_and(|r| r.intersect(area) == r) { None } else { matte_window(size, area, &pl, &buf, mo) };
             if let Some((img, left, top)) = self.isolated_crop(size, &pl, &buf, mo, window) {
                 (img, left, top, None)
             } else {
