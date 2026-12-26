@@ -5,7 +5,7 @@ use std::cmp::Reverse;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use effectcraft_project::render_queue::ReplayMiss;
+use effectcraft_project::render_queue::{OutputFormat, ReplayMiss};
 use effectcraft_render::memory::MemoryHolder;
 
 use super::Packet;
@@ -50,6 +50,7 @@ struct Seed {
 struct Dictionary {
     /// Present only for independent software AVC groups, including B pictures.
     avc: Option<TrackClock>,
+    accepts: fn(&Packet, usize) -> bool,
     // Fresh start and last destination. Packet slots stay stable even
     // after their payloads have been released.
     sources: Vec<(usize, u64)>,
@@ -78,14 +79,23 @@ impl PeriodPackets {
         splice: bool,
         avc: Option<TrackClock>,
     ) -> Option<Self> {
+        let master = job.output.format == OutputFormat::ProRes;
+        if master && (keyint != 1 || !period::master_candidate(job, comp, total)) {
+            return None;
+        }
         let budget = job.options.cache_budget;
         let bytes = budget.unwrap_or(MAX_SEED_BYTES).min(MAX_SEED_BYTES);
         let claim = Claim::new(bytes)?;
         let reservation = Reservation::admit(bytes, budget)?;
-        let mut hits = period::plan(job, comp, total, keyint, splice, bytes)?;
+        let mut hits = if master { period::master_hits(job, comp, total, bytes)? } else { period::plan(job, comp, total, keyint, splice, bytes)? };
         let remaining = bytes.checked_sub(hits.capacity().checked_mul(size_of::<Hit>())?)?;
         let mut dictionary = Dictionary::new(&hits, keyint as usize, remaining)?;
         dictionary.avc = avc;
+        if master {
+            // write_video has already checked every ProRes header against
+            // the output module. The first batch may contain several samples.
+            dictionary.accepts = |p, ordinal| ordinal == 0 && super::independent_sample(std::slice::from_ref(p)) && !p.data.is_empty();
+        }
         job.plan_replay(u64::try_from(hits.len()).ok()?.checked_mul(u64::from(keyint))?);
         hits.reverse();
         let seed = Seed { hits, dictionary, _reservation: reservation, _claim: claim };
@@ -108,11 +118,11 @@ impl PeriodPackets {
             Ok(()) => {}
             Err(Refusal::Overflow) => {
                 let _ = job.replay_miss.set(ReplayMiss::Storage);
-                log::debug!(target: "effectcraft_export", "Group exceeded replay storage, encoding its repeats fresh");
+                log::debug!(target: "effectcraft_export", "Movie samples exceeded replay storage, encoding their repeats fresh");
             }
             Err(Refusal::Invalid) => {
                 let _ = job.replay_miss.set(ReplayMiss::Capture);
-                log::debug!(target: "effectcraft_export", "Abandoned group replay after a packet refusal");
+                log::debug!(target: "effectcraft_export", "Abandoned movie replay after a packet refusal");
                 self.seed = None;
             }
         }
@@ -167,11 +177,16 @@ fn avc_clock(clock: TrackClock, packets: &[Packet]) -> bool {
 
 impl Dictionary {
     fn new(hits: &[Hit], keyint: usize, room: usize) -> Option<Self> {
-        if keyint == 0 || hits.is_empty() || hits.len().checked_mul(size_of::<(usize, u64)>())? > room {
+        // A long still can replay the same source thousands of times. Only
+        // its final destination matters for payload retirement. Count runs
+        // before reserving so repeated hits cannot crowd out their own seed.
+        let runs = || hits.chunk_by(|a, b| a.source == b.source);
+        let count = runs().count();
+        if keyint == 0 || count == 0 || count.checked_mul(size_of::<(usize, u64)>())? > room {
             return None;
         }
         let mut sources = Vec::new();
-        sources.try_reserve_exact(hits.len()).ok()?;
+        sources.try_reserve_exact(count).ok()?;
         let room = room.checked_sub(sources.capacity().checked_mul(size_of::<(usize, u64)>())?)?;
         for (i, hit) in hits.iter().enumerate() {
             // A hit at output index N must follow exactly N minus the
@@ -183,7 +198,10 @@ impl Dictionary {
             {
                 return None;
             }
-            sources.push((hit.source, hit.at));
+        }
+        for run in runs() {
+            let last = run.last()?;
+            sources.push((last.source, last.at));
         }
         sources.sort_unstable_by_key(|&(source, at)| (source, Reverse(at)));
         sources.dedup_by_key(|entry| entry.0);
@@ -194,7 +212,7 @@ impl Dictionary {
         let mut packets = Vec::new();
         packets.try_reserve_exact(frames).ok()?;
         let remaining = room.checked_sub(packets.capacity().checked_mul(size_of::<Packet>())?)?;
-        Some(Self { avc: None, sources, retired: None, keyint, fresh: 0, bypass: 0, remaining, packets })
+        Some(Self { avc: None, accepts: closed_sample, sources, retired: None, keyint, fresh: 0, bypass: 0, remaining, packets })
     }
 
     // The caller borrows the group until muxing finishes. Only the next
@@ -250,7 +268,7 @@ impl Dictionary {
             return Err(Refusal::Invalid);
         }
         let mut result = Ok(());
-        let valid = if self.avc.is_some() { avc_sample } else { closed_sample };
+        let valid = if self.avc.is_some() { avc_sample } else { self.accepts };
         for packet in packets {
             if self.bypass != 0 {
                 let ordinal = (self.keyint - self.bypass % self.keyint) % self.keyint;
@@ -349,6 +367,20 @@ mod tests {
         group[0].data[10] = 0x65;
         group[1].data.pop();
         assert_eq!(dictionary(4096).append(&group, 3), Err(Refusal::Invalid));
+    }
+
+    #[test]
+    fn long_still_shares_one_retirement_record_but_validates_every_destination() {
+        let mut hits = (1..=1024).map(|at| Hit { at, source: 0, captured: 1 }).collect::<Vec<_>>();
+        // The caller has paid for the hit list. Only a single seed and a
+        // small source index fit in the rest of the reservation.
+        let mut dict = Dictionary::new(&hits, 1, 512).unwrap();
+        dict.append(&[idr(b'A', 256)], 1).unwrap();
+        for hit in &hits {
+            assert_eq!(dict.group(hit).unwrap()[0].data[7], b'A');
+        }
+        hits[500].at += 1;
+        assert!(Dictionary::new(&hits, 1, 512).is_none());
     }
 
     #[test]

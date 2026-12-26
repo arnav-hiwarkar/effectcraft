@@ -13,6 +13,20 @@ To isolate this path, use only `EFFECTCRAFT_TESSERA_REPEATS=1`. Bitrate historie
 ProRes and unkeyable scenes provide negative controls. Measure quality, size, audio sync,
 frame count, seekability, decode time and peak memory independently.
 
+## Where this revision can avoid work
+
+| Regime | Work avoided | Limits to measure |
+| --- | --- | --- |
+| [Covered CPU solids](docs/tessera/graph.md) | A full opaque cover can suppress entire static blur layers. | Partial coverage, effects with external reads, animation and read tracking decline the shortcut. |
+| Stepped affine shutter | Consecutive bit-identical transforms share a resample. Every original weighted addition still runs in order. | Twenty samples at two consecutive poses need two resamples. Continuous motion can still need all twenty. |
+| Transparent precompositions | Trim clear margins before eligible CPU effects and Echo. | Rotation can change the adaptive sample count. Check blur rounding, seams and peak resident memory. |
+| [HEVC holds](docs/tessera/hevc-stills.md) and [raw movie holds](docs/tessera/raw-mov-holds.md) | Reuse certified samples or opt into variable durations where supported. | Verify each presentation time, player seeks and audio. Keep constant-rate output for fixed-count consumers. |
+| [Streaming and sparse retries](docs/tessera/proc-io.md) | Offer early MP4 fragments and skip byte-identical replacement ranges on eligible Linux MOV retries. | The receiver must verify the acknowledged prefix. Replacement still needs the locked original and its recovery journal. |
+
+These are development paths. No speedup, quality parity or memory ratio
+has been established for this integrated revision. Source tests cover both
+acceptance and refusal conditions. The paired export matrix remains open.
+
 ## Verifying a revision
 
 Run the fork CI workflow on `10wh/all`. A push to that branch also starts

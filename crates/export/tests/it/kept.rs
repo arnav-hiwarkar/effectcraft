@@ -16,6 +16,8 @@ use effectcraft_time::{FrameRate, Tick};
 
 use crate::support::{H, W, write_tone};
 
+mod fragmented;
+
 const FRAMES: u64 = 26;
 const KEYINT: u32 = 6;
 
@@ -802,6 +804,12 @@ fn same_job_sequence_replay_preserves_irregular_poses_and_a_single_frame_edit() 
         .unwrap();
         assert_eq!(report.timing.reused_frames, 0);
         assert_eq!(report.timing.encoder.contains("files reused within this sequence"), expect_repeat, "{name} {}", report.timing.encoder);
+        if name == "generated" {
+            // Three recurring positions, the isolated edit and two frames
+            // with the square. The writer flush above removes pending races.
+            let hits = cache.stats().hits;
+            assert!((1..=6).contains(&hits), "{format:?} read {hits} payloads for at most six poses");
+        }
         assert_eq!(report.bytes, cold.iter().map(|data| data.len() as u64).sum::<u64>());
         for (k, expected) in cold.iter().enumerate() {
             assert_eq!(&std::fs::read(sequence_path(path, k as i64)).unwrap(), expected, "{format:?} frame {k}");

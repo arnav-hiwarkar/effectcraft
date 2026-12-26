@@ -49,7 +49,7 @@ pub(super) struct Install {
 // surfaces. It owns and recycles the device pool until the fragment drains.
 // This bounds extra *visible* payload, not driver alignment or the DPB.
 fn extra_surfaces(batch: Batch) -> usize {
-    let ahead = batch.end - batch.target - 1;
+    let ahead = batch.retained().len() - 1;
     ahead.min(4).min((48 << 20) / batch.format.bytes())
 }
 
@@ -206,7 +206,13 @@ impl Install {
         // Count decoded pictures, preserving PTS. Missing preroll then also
         // drops a wanted frame and fails the count or ordinal check.
         let skip = batch.download - batch.start;
-        let filter = if skip == 0 { format!("hwdownload,format={pixel}") } else { format!("trim=start_frame={skip},hwdownload,format={pixel}") };
+        let mut filter = if skip == 0 { String::new() } else { format!("trim=start_frame={skip},") };
+        if batch.step > 1 {
+            // n starts at zero after trim. Do not rebase PTS. The framecrc
+            // verifier requires the original ordinal of each selected frame.
+            filter.push_str(&format!(r"select=not(mod(n\,{})),", batch.step));
+        }
+        filter.push_str(&format!("hwdownload,format={pixel}"));
         cmd.args(["-map", "0:v:0", "-copyts", "-fps_mode", "passthrough", "-vf", &filter]);
         cmd.args(["-c:v", "rawvideo", "-threads:v", "1", "-pix_fmt", pixel, "-enc_time_base", &format!("1:{CLOCK}")]);
         cmd.args(["-f", "tee", "[f=framecrc:flush_packets=1]pipe:2|[f=rawvideo:flush_packets=1]pipe:1"]);
@@ -310,7 +316,7 @@ mod tests {
     #[test]
     fn surface_slack_tracks_kept_frames_and_precision_instead_of_seek_distance() {
         let format = Format { width: 3840, height: 2160, ten: false, codec: Codec::Hevc };
-        let seek = Batch { format, start: 0, target: 59, download: 59, end: 60 };
+        let seek = Batch { format, start: 0, target: 59, download: 59, end: 60, step: 1 };
         assert_eq!(extra_surfaces(seek), 0);
         let run = Batch { end: 69, ..seek };
         let deep = Batch { format: Format { ten: true, ..format }, ..run };
