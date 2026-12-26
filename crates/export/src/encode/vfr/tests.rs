@@ -196,3 +196,73 @@ fn admission_requires_a_sparse_proved_timeline_and_quality_rate_control() {
         (0..FRAMES).map(|i| Keyframe::new(RATE.tick_of(i), Value::Scalar(if i % 2 == 0 { 100.0 } else { 0.0 }))).collect();
     assert!(!fits(&project, RateControlMode::Quality, RenderLog::ErrorsOnly), "alternating single-frame exposures are not holds");
 }
+
+#[test]
+fn fragment_checkpoints_count_samples_and_keep_the_single_frame_pulse() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct Receiver(AtomicU64);
+
+    impl crate::FragmentStream for Receiver {
+        fn bytes(&self, _: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn checkpoint(&self, samples: u64) -> std::io::Result<()> {
+            self.0.store(samples, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    let (project, comp) = pulse();
+    let mut output = OutputModule::for_format(OutputFormat::Hevc);
+    output.codec.rate_control = RateControlMode::Quality;
+    output.audio = AudioOutput::Off;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("holds.mp4");
+    let receiver = Receiver(AtomicU64::new(0));
+    let mode = crate::FragmentedMp4 { stream: Some(&receiver) };
+    let job = Job {
+        project: &project,
+        comp,
+        settings: &RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
+        output: &output,
+        path: path.to_str().unwrap(),
+        expr: None,
+        footage: &NoFootage,
+        accel: None,
+        nested_switches: true,
+        sink: None,
+        options: JobOptions { strict_footage: true, fragmented_mp4: Some(mode), ..Default::default() },
+    };
+    let report = block_on(export_with_setup(
+        &job,
+        &mut |_| true,
+        RateReuse::Whole,
+        false,
+        Fanout::default(),
+        |cx| cx.hevc_vfr = Some(Default::default()),
+        |_| {},
+    ))
+    .unwrap();
+    let file = File::open(&path).unwrap();
+    let movie = open(&file).unwrap();
+    let video = &movie.tracks[0];
+    assert!(movie.fragmented && (video.samples.len() as u64) < report.frames);
+    assert_eq!(receiver.0.load(Ordering::Relaxed), video.samples.len() as u64);
+    let mut end = 0;
+    for sample in &video.samples {
+        assert_eq!((sample.dts, sample.pts), (end, end));
+        end += i64::from(sample.duration);
+    }
+    assert_eq!(end, RATE.den * FRAMES);
+    let pulse = video.samples.iter().find(|s| s.pts == RED * RATE.den).unwrap();
+    assert_eq!(i64::from(pulse.duration), RATE.den);
+    let footage = effectcraft_media::probe(&path).unwrap();
+    let pool = MediaPool::new();
+    for k in [RED - 1, RED, RED + 1] {
+        let image = pool.frame_at(&footage, RATE.tick_of(k)).unwrap();
+        let pixel = image.data[image.idx(32, 24)];
+        assert_eq!(pixel[0] > pixel[2], k == RED);
+    }
+}
