@@ -1,0 +1,488 @@
+moving 0 
+levels 0 
+all            moving    png    wall    1.56 user    5.01 sys   0.69 rss    812MB flt     265k n60 11.49MB 4a1df66ffc | export took 1.50 s for 60 frames (39.96 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+stack          moving    png    wall    1.55 user    4.83 sys   0.64 rss    819MB flt     267k n60 11.49MB 4a1df66ffc | export took 1.43 s for 60 frames (41.97 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+all            levels    png    wall    0.62 user    1.76 sys   0.22 rss    216MB flt      83k n90 16.22MB 003406b10d | export took 0.55 s for 90 frames (163.16 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing me
+stack          levels    png    wall    0.63 user    1.62 sys   0.24 rss    223MB flt      84k n90 16.22MB 003406b10d | export took 0.52 s for 90 frames (171.69 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing me
+all            moving    h264   wall    2.46 user    8.08 sys   0.79 rss    842MB flt     270k n1 3.12MB 9e8a1d5803 | export took 2.37 s for 60 frames (25.32 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.15 s, encoder 2.
+stack          moving    h264   wall    2.47 user    7.90 sys   0.79 rss    855MB flt     278k n1 3.12MB 9e8a1d5803 | export took 2.38 s for 60 frames (25.23 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.05 s, encoder 2.
+all            levels    h264   wall    1.64 user    4.07 sys   0.35 rss    272MB flt      97k n1 1.17MB 531aea2505 | export took 1.58 s for 90 frames (57.10 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.65 s, encoder 1.
+stack          levels    h264   wall    1.64 user    3.95 sys   0.34 rss    270MB flt      96k n1 1.17MB 531aea2505 | export took 1.56 s for 90 frames (57.74 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.56 s, encoder 1.
+all            moving    png    wall    1.96 user    5.03 sys   0.73 rss    811MB flt     270k n60 11.49MB 4a1df66ffc | export took 1.84 s for 60 frames (32.54 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+stack          moving    png    wall    1.56 user    4.86 sys   0.69 rss    807MB flt     265k n60 11.49MB 4a1df66ffc | export took 1.46 s for 60 frames (41.13 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+all            levels    png    wall    0.62 user    1.75 sys   0.23 rss    215MB flt      83k n90 16.22MB 003406b10d | export took 0.56 s for 90 frames (162.04 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing me
+stack          levels    png    wall    0.63 user    1.62 sys   0.24 rss    220MB flt      83k n90 16.22MB 003406b10d | export took 0.52 s for 90 frames (172.39 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing me
+all            moving    h264   wall    2.47 user    8.15 sys   0.83 rss    840MB flt     270k n1 3.12MB 9e8a1d5803 | export took 2.33 s for 60 frames (25.73 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.11 s, encoder 1.
+stack          moving    h264   wall    2.36 user    7.82 sys   0.82 rss    841MB flt     272k n1 3.12MB 9e8a1d5803 | export took 2.29 s for 60 frames (26.22 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.99 s, encoder 1.
+all            levels    h264   wall    1.33 user    4.07 sys   0.35 rss    268MB flt      95k n1 1.17MB 531aea2505 | export took 1.24 s for 90 frames (72.74 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.51 s, encoder 1.
+stack          levels    h264   wall    1.33 user    3.99 sys   0.34 rss    269MB flt      96k n1 1.17MB 531aea2505 | export took 1.22 s for 90 frames (73.99 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.44 s, encoder 1.
+all            moving    png    wall    1.66 user    5.22 sys   0.81 rss    803MB flt     263k n60 11.49MB 4a1df66ffc | export took 1.57 s for 60 frames (38.17 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+stack          moving    png    wall    1.56 user    4.89 sys   0.67 rss    814MB flt     265k n60 11.49MB 4a1df66ffc | export took 1.45 s for 60 frames (41.39 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+all            levels    png    wall    0.63 user    1.72 sys   0.24 rss    225MB flt      84k n90 16.22MB 003406b10d | export took 0.55 s for 90 frames (164.78 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing me
+stack          levels    png    wall    0.62 user    1.64 sys   0.23 rss    213MB flt      81k n90 16.22MB 003406b10d | export took 0.52 s for 90 frames (172.42 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing me
+all            moving    h264   wall    2.46 user    8.13 sys   0.85 rss    847MB flt     280k n1 3.12MB 9e8a1d5803 | export took 2.35 s for 60 frames (25.54 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.05 s, encoder 2.
+stack          moving    h264   wall    2.37 user    7.88 sys   0.84 rss    856MB flt     278k n1 3.12MB 9e8a1d5803 | export took 2.29 s for 60 frames (26.23 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.08 s, encoder 1.
+all            levels    h264   wall    1.33 user    4.09 sys   0.34 rss    265MB flt      95k n1 1.17MB 531aea2505 | export took 1.23 s for 90 frames (73.17 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.48 s, encoder 1.
+stack          levels    h264   wall    1.33 user    3.99 sys   0.36 rss    266MB flt      96k n1 1.17MB 531aea2505 | export took 1.21 s for 90 frames (74.61 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.44 s, encoder 1.
+all            moving    png    wall    1.56 user    4.94 sys   0.69 rss    818MB flt     263k n60 11.49MB 4a1df66ffc | export took 1.47 s for 60 frames (40.74 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+stack          moving    png    wall    1.56 user    4.79 sys   0.73 rss    809MB flt     262k n60 11.49MB 4a1df66ffc | export took 1.44 s for 60 frames (41.71 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+all            levels    png    wall    0.63 user    1.74 sys   0.24 rss    221MB flt      84k n90 16.22MB 003406b10d | export took 0.55 s for 90 frames (163.30 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing me
+stack          levels    png    wall    0.63 user    1.61 sys   0.24 rss    227MB flt      85k n90 16.22MB 003406b10d | export took 0.53 s for 90 frames (169.69 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing me
+all            moving    h264   wall    2.50 user    8.11 sys   0.85 rss    841MB flt     281k n1 3.12MB 9e8a1d5803 | export took 2.42 s for 60 frames (24.78 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.16 s, encoder 2.
+stack          moving    h264   wall    2.98 user    7.90 sys   0.86 rss    854MB flt     280k n1 3.12MB 9e8a1d5803 | export took 2.91 s for 60 frames (20.65 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.60 s, encoder 2.
+all            levels    h264   wall    1.64 user    3.98 sys   0.34 rss    274MB flt      97k n1 1.17MB 531aea2505 | export took 1.58 s for 90 frames (57.00 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.66 s, encoder 1.
+stack          levels    h264   wall    1.34 user    3.91 sys   0.36 rss    268MB flt      95k n1 1.17MB 531aea2505 | export took 1.27 s for 90 frames (70.94 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.48 s, encoder 1.
+all            moving    png    wall    1.58 user    5.05 sys   0.68 rss    801MB flt     265k n60 11.49MB 4a1df66ffc | export took 1.50 s for 60 frames (40.03 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+stack          moving    png    wall    1.56 user    4.81 sys   0.65 rss    819MB flt     260k n60 11.49MB 4a1df66ffc | export took 1.43 s for 60 frames (41.89 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+all            levels    png    wall    0.62 user    1.76 sys   0.22 rss    212MB flt      81k n90 16.22MB 003406b10d | export took 0.56 s for 90 frames (161.56 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing me
+stack          levels    png    wall    0.63 user    1.67 sys   0.22 rss    221MB flt      84k n90 16.22MB 003406b10d | export took 0.53 s for 90 frames (169.52 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing me
+all            moving    h264   wall    2.47 user    8.08 sys   0.87 rss    873MB flt     281k n1 3.12MB 9e8a1d5803 | export took 2.37 s for 60 frames (25.33 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.10 s, encoder 1.
+stack          moving    h264   wall    2.48 user    8.03 sys   0.80 rss    850MB flt     277k n1 3.12MB 9e8a1d5803 | export took 2.32 s for 60 frames (25.90 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.04 s, encoder 1.
+all            levels    h264   wall    1.33 user    4.13 sys   0.35 rss    277MB flt      97k n1 1.17MB 531aea2505 | export took 1.24 s for 90 frames (72.42 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.48 s, encoder 1.
+stack          levels    h264   wall    1.33 user    4.01 sys   0.35 rss    270MB flt      96k n1 1.17MB 531aea2505 | export took 1.21 s for 90 frames (74.18 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.40 s, encoder 1.
+always [madvise] never
+timing: export took 2.27 s for 60 frames (26.38 frames/s). Busy time per stage (the stages
+#### moving h264
+samples 4245
+encoder 38.6%, find_damage 26.1%, compositing 15.7%, layer pictures 8.4%, other 6.5%, layer rounding (own part) 4.7%, export 4.6%, per-pixel effects (own part) 0.4%
+## nearest named function
+ 17.5%  craft_video::h264::encode::slice::SliceEnc
+  6.6%  raster::blur::strips::pass
+  5.3%  raster::warp::composite_warp_impl
+  5.2%  render::canvas::Source
+  5.1%  craft_video::h264::encode::dsp::satd
+  3.9%  effects::misc::drop_shadow
+  3.7%  raster::blur::gauss_pass
+  3.6%  raster::over::over_part
+  3.4%  <raster::Image>::sample_bilinear
+  3.1%  raster::over::quantize_part
+  2.9%  <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::decision
+  2.7%  raster::blur::strips::cols
+  2.4%  raster::yuv::rgba_to_yuv420
+  2.3%  <render::Renderer>::adjust_by_channel
+  2.2%  <raster::over::Bytes>::new
+  2.2%  raster::blur::strips::rows
+  2.2%  craft_video::h264::encode::lookahead::complexity
+  1.7%  craft_video::h264::encode::lookahead::aq_offsets
+  1.7%  craft_video::h264::encode::picture::build_hpel
+  1.6%  craft_video::h264::encode::picture::RefPic
+  1.6%  craft_video::h264::encode::Core
+  1.2%  raster::warp::bytes_row
+  1.2%  craft_video::h264::encode::cabac::CabacEncoder
+  1.2%  <effects::Buf>::pad
+  1.0%  engine::system::sysinfo::process_memory
+  1.0%  render::shapes::render_in
+  1.0%  craft_video::h264::encode::dsp::block_var
+  0.8%  <render::Renderer>::adjust_in_bands
+  0.7%  <render::Renderer>::source_with
+  0.6%  path::fill_coverage
+  0.6%  raster::blur::gaussian_blur
+  0.6%  <effects::Buf>::align
+  0.5%  craft_video::h264::encode::transform::fdct8
+  0.5%  <render::canvas::Canvas>::draw
+## own time and callers
+ 15.5%  craft_video::h264::encode::slice::SliceEnc  <=  craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  4.5%  craft_video::h264::encode::dsp::satd  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  4.1%  raster::warp::composite_warp_impl  <=  <raster::warp::WarpSource>::accumulate < <render::Renderer>::warp_effect_source < <render::Renderer>::effect_source
+  3.4%  render::canvas::Source  <=  <render::canvas::Canvas>::draw_waiting < <render::canvas::Canvas>::draw < <render::Renderer>::draw_layer_on
+  3.3%  raster::blur::strips::pass  <=  raster::blur::strips::rows < raster::blur::box_passes < raster::blur::gaussian_blur
+  2.9%  raster::blur::gauss_pass  <=  effects::misc::gaussian < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  2.8%  <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::decision  <=  craft_video::h264::encode::cabac::CabacEncoder < craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core
+  2.2%  raster::over::over_part  <=  raster::warp::Over < render::canvas::Source < <render::canvas::Canvas>::draw_waiting
+  2.2%  effects::misc::drop_shadow  <=  <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu < <render::Renderer>::effect_space_stack
+  2.2%  raster::blur::strips::pass  <=  raster::blur::strips::cols < raster::blur::box_passes < raster::blur::gaussian_blur
+  2.1%  <raster::Image>::sample_bilinear  <=  effects::misc::drop_shadow < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  1.9%  <raster::over::Bytes>::new  <=  <render::Renderer>::later < <render::Renderer>::draw_layer_on < <render::Renderer>::draw_comp
+  1.9%  [unknown]  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  1.6%  craft_video::h264::encode::picture::RefPic  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  1.4%  <render::Renderer>::adjust_by_channel  <=  <render::Renderer>::draw_adjustment_run < <render::Renderer>::draw_comp < <render::Renderer>::drawn
+  1.4%  raster::over::quantize_part  <=  render::color::quantize_rect < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  1.2%  craft_video::h264::encode::cabac::CabacEncoder  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  1.2%  PAGE FAULT  <=  raster::over::over_part < raster::warp::Over < render::canvas::Source < <render::canvas::Canvas>::draw_waiting
+  1.1%  craft_video::h264::encode::lookahead::aq_offsets  <=  craft_video::h264::encode::Core
+  1.0%  raster::yuv::rgba_to_yuv420  <=  <raster::yuv::Yuv420>::convert < <export::pipeline::Cx>::movie_frames < export::encode::Pixels
+  1.0%  raster::yuv::rgba_to_yuv420  <=  
+  0.9%  raster::blur::strips::cols  <=  raster::blur::box_passes < raster::blur::gaussian_blur < effects::misc::drop_shadow
+  0.9%  raster::blur::strips::rows  <=  raster::blur::box_passes < raster::blur::gaussian_blur < effects::misc::drop_shadow
+  0.9%  [unknown]  <=  craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  0.9%  craft_video::h264::encode::picture::build_hpel  <=  
+## with callees
+ 54.1%  <export::pipeline::Cx>::movie_frames
+ 50.2%  export::sequence
+ 34.4%  <render::Renderer>::styled
+ 34.4%  <render::Renderer>::content_buf_timed
+ 33.7%  craft_video::h264::encode::Core
+ 30.5%  craft_video::h264::encode::slice::SliceOut
+ 28.9%  craft_video::h264::encode::slice::SliceEnc
+ 28.2%  render::cache::damage::Damage
+ 26.4%  export::encode::Pixels
+ 26.1%  <render::Renderer>::find_damage
+ 26.0%  <render::Renderer>::drawn_rect
+ 24.0%  <render::Renderer>::comp_frame_cpu_packed
+ 23.7%  <render::Renderer>::effect_space_stack
+ 23.7%  <render::Renderer>::run_effect_stack
+ 23.6%  <render::Renderer>::draw_comp
+ 23.6%  <render::Renderer>::drawn
+ 22.7%  <render::accel::CpuFx as render::accel::FxTarget>::cpu
+ 20.3%  <render::Renderer>::draw_layer_on
+ 13.9%  effects::misc::drop_shadow
+ 12.2%  render::canvas::Source
+ 10.8%  raster::blur::gaussian_blur
+ 10.4%  <render::canvas::Canvas>::draw_waiting
+ 10.2%  raster::blur::box_passes
+  9.8%  <render::canvas::Canvas>::draw
+  9.4%  <render::Renderer>::effect_source
+  8.5%  effects::misc::gaussian
+  7.5%  <render::Renderer>::comp_region_packed
+  6.7%  raster::warp::composite_warp_impl
+  6.6%  raster::blur::strips::pass
+  6.5%  raster::blur::strips::rows
+  6.5%  <render::Renderer>::warp_effect_source
+  5.7%  raster::blur::strips::cols
+  5.6%  <raster::warp::WarpSource>::accumulate
+  5.1%  craft_video::h264::encode::dsp::satd
+  4.8%  render::color::quantize_rect
+  4.6%  <render::Renderer>::masked_source
+  4.2%  raster::warp::Over
+  4.2%  craft_video::h264::encode::cabac::CabacEncoder
+  4.0%  raster::over::over_part
+  3.8%  raster::blur::gauss_pass
+  3.6%  <render::Renderer>::draw_adjustment_run
+  3.4%  <raster::Image>::sample_bilinear
+  3.2%  <raster::over::Bytes>::new
+  3.1%  raster::over::quantize_part
+  3.1%  <render::Renderer>::source_with
+timing: export took 1.43 s for 60 frames (41.86 frames/s). Busy time per stage (the stages
+#### moving png
+samples 2715
+find_damage 41.5%, compositing 27.4%, layer pictures 13.9%, export 13.7%, layer rounding (own part) 6.4%, other 3.5%, per-pixel effects (own part) 0.6%
+## nearest named function
+ 10.5%  raster::blur::strips::pass
+  8.9%  export::write_pixels
+  8.1%  raster::warp::composite_warp_impl
+  7.8%  render::canvas::Source
+  5.7%  effects::misc::drop_shadow
+  5.7%  raster::over::over_part
+  5.6%  raster::blur::gauss_pass
+  5.5%  <raster::Image>::sample_bilinear
+  5.0%  raster::over::quantize_part
+  4.3%  raster::blur::strips::cols
+  3.7%  <raster::over::Bytes>::new
+  3.6%  <render::Renderer>::adjust_by_channel
+  3.4%  raster::blur::strips::rows
+  2.1%  raster::warp::bytes_row
+  1.8%  <effects::Buf>::pad
+  1.7%  render::shapes::render_in
+  1.5%  <render::Renderer>::adjust_in_bands
+  1.3%  raster::blur::gaussian_blur
+  1.1%  <render::Renderer>::source_with
+  0.8%  <[u8; 4] as raster::over::Dot>::put
+  0.8%  engine::system::sysinfo::process_memory
+  0.8%  path::fill_coverage
+  0.7%  render::color::quantize_rect
+  0.7%  <render::canvas::Canvas>::draw
+  0.7%  <raster::Pack>::convert
+  0.6%  <effects::Buf>::align
+  0.6%  <effects::Buf>::pad_sides
+  0.6%  export::sequence
+  0.6%  <render::Renderer>::warp_effect_source
+  0.6%  export::ExportError
+  0.5%  <render::cache::KeyHasher as core::fmt::Write>::write_str
+  0.4%  render::disk_cache::Frame8
+  0.4%  raster::warp::Over
+  0.4%  effects::color2::curves
+## own time and callers
+  7.3%  raster::warp::composite_warp_impl  <=  <raster::warp::WarpSource>::accumulate < <render::Renderer>::warp_effect_source < <render::Renderer>::effect_source
+  6.2%  render::canvas::Source  <=  <render::canvas::Canvas>::draw_waiting < <render::canvas::Canvas>::draw < <render::Renderer>::draw_layer_on
+  5.6%  raster::blur::strips::pass  <=  raster::blur::strips::rows < raster::blur::box_passes < raster::blur::gaussian_blur
+  4.9%  raster::blur::gauss_pass  <=  effects::misc::gaussian < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  4.3%  <raster::Image>::sample_bilinear  <=  effects::misc::drop_shadow < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  4.1%  raster::over::over_part  <=  raster::warp::Over < render::canvas::Source < <render::canvas::Canvas>::draw_waiting
+  4.0%  raster::blur::strips::pass  <=  raster::blur::strips::cols < raster::blur::box_passes < raster::blur::gaussian_blur
+  3.6%  <raster::over::Bytes>::new  <=  <render::Renderer>::later < <render::Renderer>::draw_layer_on < <render::Renderer>::draw_comp
+  3.6%  effects::misc::drop_shadow  <=  <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu < <render::Renderer>::effect_space_stack
+  2.9%  <render::Renderer>::adjust_by_channel  <=  <render::Renderer>::draw_adjustment_run < <render::Renderer>::draw_comp < <render::Renderer>::drawn
+  2.7%  png::filter::filter_internal  <=  export::write_pixels < export::sequence < export::ExportError
+  2.4%  raster::over::quantize_part  <=  render::color::quantize_rect < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  2.0%  export::write_pixels  <=  export::sequence < export::ExportError
+  1.6%  raster::blur::strips::cols  <=  raster::blur::box_passes < raster::blur::gaussian_blur < effects::misc::drop_shadow
+  1.5%  png::filter::filter  <=  export::write_pixels < export::sequence < export::ExportError
+  1.5%    <=  export::write_pixels < export::sequence < export::ExportError
+  1.5%  raster::blur::strips::cols  <=  raster::blur::box_passes < raster::blur::gaussian_blur < effects::misc::gaussian
+  1.3%  raster::warp::bytes_row  <=  render::canvas::Source < <render::canvas::Canvas>::draw_waiting < <render::canvas::Canvas>::draw
+  1.3%  <render::Renderer>::adjust_in_bands  <=  <render::Renderer>::adjust_canvas < <render::Renderer>::draw_adjustment_run < <render::Renderer>::draw_comp
+  1.3%  raster::over::quantize_part  <=  render::color::quantize_rect < <render::Renderer>::warp_effect_source < <render::Renderer>::effect_source
+  1.3%  raster::blur::strips::rows  <=  raster::blur::box_passes < raster::blur::gaussian_blur < effects::misc::drop_shadow
+  1.2%  PAGE FAULT  <=  raster::over::over_part < raster::warp::Over < render::canvas::Source < <render::canvas::Canvas>::draw_waiting
+  1.1%  render::shapes::render_in  <=  <render::Renderer>::source_with < <render::Renderer>::masked_source < <render::Renderer>::effect_source
+  1.0%  raster::blur::strips::rows  <=  raster::blur::box_passes < raster::blur::gaussian_blur < effects::misc::gaussian
+  1.0%  raster::over::quantize_part  <=  render::color::quantize_rect < <render::Renderer>::masked_source < <render::Renderer>::effect_source
+## with callees
+ 94.6%  export::sequence
+ 55.3%  <render::Renderer>::content_buf_timed
+ 55.3%  <render::Renderer>::styled
+ 44.1%  render::cache::damage::Damage
+ 41.9%  export::pipeline::Drawn
+ 41.5%  <render::Renderer>::find_damage
+ 41.4%  <render::Renderer>::drawn_rect
+ 41.3%  <render::Renderer>::comp_frame_cpu_packed
+ 40.6%  <render::Renderer>::draw_comp
+ 40.6%  <render::Renderer>::drawn
+ 38.9%  <render::Renderer>::run_effect_stack
+ 38.9%  <render::Renderer>::effect_space_stack
+ 37.6%  <render::accel::CpuFx as render::accel::FxTarget>::cpu
+ 33.7%  <render::Renderer>::draw_layer_on
+ 21.5%  effects::misc::drop_shadow
+ 18.0%  raster::blur::gaussian_blur
+ 17.6%  render::canvas::Source
+ 16.9%  <render::canvas::Canvas>::draw_waiting
+ 16.7%  raster::blur::box_passes
+ 15.7%  <render::canvas::Canvas>::draw
+ 14.3%  effects::misc::gaussian
+ 13.6%  <render::Renderer>::comp_region_packed
+ 13.1%  <render::Renderer>::effect_source
+ 10.5%  raster::blur::strips::pass
+ 10.2%  <render::Renderer>::warp_effect_source
+  9.8%  raster::blur::strips::rows
+  9.6%  export::ExportError
+  9.2%  raster::blur::strips::cols
+  8.9%  export::write_pixels
+  8.5%  raster::warp::composite_warp_impl
+  8.0%  <raster::warp::WarpSource>::accumulate
+  7.0%  <render::Renderer>::draw_adjustment_run
+  6.7%  raster::warp::Over
+  6.5%  raster::over::over_part
+  6.4%  render::color::quantize_rect
+  5.6%  raster::blur::gauss_pass
+  5.5%  <raster::Image>::sample_bilinear
+  5.3%  <render::Renderer>::masked_source
+  5.0%  raster::over::quantize_part
+  4.1%  <render::Renderer>::source_with
+  4.0%  <render::Renderer>::later
+  3.7%  <raster::over::Bytes>::new
+  3.7%  <render::Renderer>::adjust_by_channel
+  3.2%  <render::Renderer>::adjust_canvas
+  2.4%  <render::Renderer>::adjust_in_bands
+always [madvise] never
+timing: export took 1.22 s for 90 frames (73.52 frames/s). Busy time per stage (the stages
+#### levels h264
+samples 2163
+encoder 69.9%, compositing 12.0%, layer pictures 10.5%, other 5.3%, export 1.6%, layer rounding (own part) 1.1%, find_damage 0.6%, per-pixel effects (own part) 0.6%
+## nearest named function
+ 31.6%  craft_video::h264::encode::slice::SliceEnc
+  6.0%  craft_video::h264::encode::dsp::satd
+  5.6%  craft_video::h264::encode::picture::build_hpel
+  4.9%  craft_video::h264::encode::Core
+  4.8%  craft_video::h264::encode::lookahead::aq_offsets
+  4.0%  render::canvas::Source
+  3.0%  craft_video::h264::encode::lookahead::complexity
+  2.8%  craft_video::h264::encode::dsp::block_var
+  2.7%  craft_video::h264::encode::picture::RefPic
+  2.7%  raster::over::over_part
+  2.4%  <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::decision
+  1.5%  raster::warp::bytes_row
+  1.5%  <raster::Image>::sample_bilinear
+  1.4%  <render::Renderer>::adjust_in_bands
+  1.4%  <craft_video::h264::encode::lookahead::LowRes>::new
+  1.3%  <render::Renderer>::source_with
+  1.3%  raster::yuv::rgba_to_yuv420
+  1.2%  <render::cache::KeyHasher as core::fmt::Write>::write_str
+  1.2%  raster::blur::strips::pass
+  1.2%  craft_video::h264::encode::deblock::bs_inter
+  1.1%  craft_video::h264::encode::transform::fdct8
+  1.0%  craft_video::h264::encode::cabac::CabacEncoder
+  1.0%  raster::over::quantize_part
+  1.0%  <render::canvas::Canvas>::draw
+  1.0%  finish_task_switch.isra.0
+  0.9%  effects::misc::drop_shadow
+  0.8%  raster::blur::strips::rows
+  0.6%  raster::blur::strips::cols
+  0.6%  <export::pipeline::Cx>::movie_frames
+  0.5%  render::shapes::render_in
+  0.5%  <raster::over::Bytes>::new
+  0.5%  effects::color_fx::levels
+  0.5%  engine::system::sysinfo::process_memory
+  0.4%  raster::warp::composite_warp_impl
+## own time and callers
+ 27.7%  craft_video::h264::encode::slice::SliceEnc  <=  craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  5.5%  craft_video::h264::encode::dsp::satd  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  3.7%  [unknown]  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  3.6%  craft_video::h264::encode::picture::build_hpel  <=  
+  2.7%  craft_video::h264::encode::picture::RefPic  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  2.5%  render::canvas::Source  <=  <render::canvas::Canvas>::draw_waiting < <render::Renderer>::adjust_canvas < <render::Renderer>::draw_adjustment_run
+  2.3%  <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::decision  <=  craft_video::h264::encode::cabac::CabacEncoder < craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core
+  2.2%  craft_video::h264::encode::lookahead::aq_offsets  <=  
+  2.1%  craft_video::h264::encode::lookahead::aq_offsets  <=  craft_video::h264::encode::Core
+  1.8%  craft_video::h264::encode::dsp::block_var  <=  craft_video::h264::encode::lookahead::aq_offsets
+  1.7%  [unknown]  <=  craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  1.6%  [unknown]  <=  craft_video::h264::encode::Core
+  1.5%  raster::over::over_part  <=  raster::warp::Over < render::canvas::Source < <render::canvas::Canvas>::draw_waiting
+  1.4%  craft_video::h264::encode::picture::build_hpel  <=  craft_video::h264::encode::Core < craft_video::h264::encode::picture::Plane
+  1.3%  craft_video::h264::encode::lookahead::complexity  <=  craft_video::h264::encode::lookahead::Complexity
+  1.3%  <craft_video::h264::encode::lookahead::LowRes>::new  <=  craft_video::h264::encode::lookahead::Complexity
+  1.2%  craft_video::h264::encode::deblock::bs_inter  <=  craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  1.2%  <raster::Image>::sample_bilinear  <=  effects::misc::drop_shadow < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  1.2%  raster::warp::bytes_row  <=  render::canvas::Source < <render::canvas::Canvas>::draw_waiting < <render::canvas::Canvas>::draw
+  1.2%  raster::yuv::rgba_to_yuv420  <=  
+  1.1%  PAGE FAULT  <=  <render::Renderer>::source_with < <render::Renderer>::masked_source < <render::Renderer>::content_buf_timed < <render::Renderer>::styled
+  1.1%  craft_video::h264::encode::transform::fdct8  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  1.0%  craft_video::h264::encode::cabac::CabacEncoder  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  1.0%  finish_task_switch.isra.0  <=  
+  0.9%  PAGE FAULT  <=  raster::over::over_part < raster::warp::Over < render::canvas::Source < <render::canvas::Canvas>::draw_waiting
+## with callees
+ 56.7%  craft_video::h264::encode::Core
+ 49.1%  craft_video::h264::encode::slice::SliceOut
+ 45.1%  craft_video::h264::encode::slice::SliceEnc
+ 24.5%  <export::pipeline::Cx>::movie_frames
+ 23.2%  export::encode::Pixels
+ 23.0%  export::sequence
+ 22.4%  <render::Renderer>::comp_frame_cpu_packed
+ 22.0%  <render::Renderer>::draw_comp
+ 22.0%  <render::Renderer>::drawn
+ 19.5%  <render::Renderer>::comp_region_packed
+ 16.2%  <render::Renderer>::draw_layer_on
+ 11.0%  <render::Renderer>::styled
+ 11.0%  <render::Renderer>::content_buf_timed
+  9.1%  render::canvas::Source
+  8.7%  craft_video::h264::encode::lookahead::aq_offsets
+  7.7%  <render::canvas::Canvas>::draw_waiting
+  6.6%  <render::Renderer>::run_effect_stack
+  6.6%  <render::Renderer>::effect_space_stack
+  6.0%  craft_video::h264::encode::dsp::satd
+  5.8%  <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  5.8%  <render::Renderer>::draw_adjustment_run
+  5.7%  <render::Renderer>::adjust_canvas
+  5.6%  craft_video::h264::encode::picture::build_hpel
+  4.9%  effects::misc::drop_shadow
+  4.8%  <render::canvas::Canvas>::draw
+  3.8%  craft_video::h264::encode::lookahead::Complexity
+  3.8%  craft_video::h264::encode::lookahead::complexity
+  3.6%  craft_video::h264::encode::cabac::CabacEncoder
+  3.0%  <render::Renderer>::adjust_in_bands
+  3.0%  raster::warp::Over
+  2.9%  raster::over::over_part
+  2.8%  craft_video::h264::encode::dsp::block_var
+  2.8%  <render::Renderer>::masked_source
+  2.7%  craft_video::h264::encode::picture::RefPic
+  2.7%  raster::blur::box_passes
+  2.7%  raster::blur::gaussian_blur
+  2.4%  <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::decision
+  2.3%  <render::Renderer>::source_with
+  1.8%  <craft_video::h264::encode::lookahead::LowRes>::new
+  1.7%  craft_video::h264::encode::picture::Plane
+  1.7%  render::cache::key_any
+  1.7%  render::cache::layer_key
+  1.5%  <project::props::PropGroup as core::fmt::Debug>::fmt
+  1.5%  <&project::props::Node as core::fmt::Debug>::fmt
+  1.5%  raster::warp::bytes_row
+timing: export took 0.54 s for 90 frames (168.03 frames/s). Busy time per stage (the stage
+#### levels png
+samples 921
+export 39.6%, compositing 31.7%, layer pictures 25.1%, layer rounding (own part) 2.5%, other 2.2%, per-pixel effects (own part) 1.4%, find_damage 1.4%
+## nearest named function
+ 33.0%  export::write_pixels
+  9.3%  render::canvas::Source
+  5.2%  raster::over::over_part
+  4.0%  <render::Renderer>::adjust_in_bands
+  3.6%  <render::canvas::Canvas>::draw
+  3.1%  <render::Renderer>::source_with
+  2.8%  effects::misc::drop_shadow
+  2.8%  <raster::Image>::sample_bilinear
+  2.8%  export::sequence
+  2.6%  raster::warp::bytes_row
+  2.5%  raster::over::quantize_part
+  2.5%  <render::cache::KeyHasher as core::fmt::Write>::write_str
+  2.0%  raster::blur::strips::rows
+  2.0%  raster::blur::strips::pass
+  1.6%  render::shapes::render_in
+  1.6%  <raster::over::Bytes>::new
+  1.5%  raster::blur::strips::cols
+  1.2%  effects::color_fx::levels
+  1.1%  export::ExportError
+  0.8%  render::disk_cache::Frame8
+  0.8%  raster::warp::composite_warp_impl
+  0.7%  path::fill_coverage
+  0.7%  <&project::props::Property as core::fmt::Debug>::fmt
+  0.5%  <[u8; 4] as raster::over::Dot>::put
+  0.5%  <raster::Pack>::convert
+  0.5%  <keyframe::value::Value as core::fmt::Debug>::fmt
+  0.5%  <export::pipeline::Cx>::write_frame
+  0.5%  <export::pipeline::Cx>::publish_replacements
+  0.4%  keyframe::value::Value
+  0.4%  <render::Renderer>::adjust_by_channel
+  0.4%  <render::canvas::Canvas>::pack_part
+  0.3%  <effects::Buf>::align
+  0.3%  <project::props::ParamUi as core::fmt::Debug>::fmt
+  0.3%  raster::warp::Over
+## own time and callers
+ 11.2%  png::filter::filter_internal  <=  export::write_pixels < export::sequence < export::ExportError
+  8.9%  export::write_pixels  <=  export::sequence < export::ExportError
+  7.2%  render::canvas::Source  <=  <render::canvas::Canvas>::draw_waiting < <render::Renderer>::adjust_canvas < <render::Renderer>::draw_adjustment_run
+  5.9%  png::filter::filter  <=  export::write_pixels < export::sequence < export::ExportError
+  5.1%    <=  export::write_pixels < export::sequence < export::ExportError
+  4.0%  raster::over::over_part  <=  raster::warp::Over < render::canvas::Source < <render::canvas::Canvas>::draw_waiting
+  3.7%  <render::Renderer>::adjust_in_bands  <=  <render::Renderer>::adjust_canvas < <render::Renderer>::draw_adjustment_run < <render::Renderer>::draw_comp
+  3.6%  [unknown]  <=  <render::canvas::Canvas>::draw < <render::Renderer>::draw_layer_on < <render::Renderer>::draw_comp < <render::Renderer>::drawn
+  2.6%  PAGE FAULT  <=  <render::Renderer>::source_with < <render::Renderer>::masked_source < <render::Renderer>::content_buf_timed < <render::Renderer>::styled
+  2.6%  <raster::Image>::sample_bilinear  <=  effects::misc::drop_shadow < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  2.3%  raster::warp::bytes_row  <=  render::canvas::Source < <render::canvas::Canvas>::draw_waiting < <render::canvas::Canvas>::draw
+  2.1%  effects::misc::drop_shadow  <=  <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu < <render::Renderer>::effect_space_stack
+  2.1%  [unknown]  <=  export::sequence < <host::FileExporter>::export_with < engine::render_queue::run_work < <engine::Session>::start_render_with
+  1.8%  render::canvas::Source  <=  <render::canvas::Canvas>::draw_waiting < <render::canvas::Canvas>::draw < <render::Renderer>::draw_layer_on
+  1.7%  <render::cache::KeyHasher as core::fmt::Write>::write_str  <=  <&project::props::Property as core::fmt::Debug>::fmt < project::props::Node < <project::props::PropGroup as core::fmt::Debug>::fmt
+  1.3%  <raster::over::Bytes>::new  <=  <render::Renderer>::later < <render::Renderer>::draw_layer_on < <render::Renderer>::draw_comp
+  1.2%  PAGE FAULT  <=  raster::over::over_part < raster::warp::Over < render::canvas::Source < <render::canvas::Canvas>::draw_waiting
+  1.2%  simd_adler32::imp::avx2::imp::update_imp  <=  export::write_pixels < export::sequence < export::ExportError
+  1.1%  PAGE FAULT  <=  raster::blur::strips::rows < raster::blur::box_passes < raster::blur::gaussian_blur < effects::misc::drop_shadow
+  1.1%  raster::blur::strips::cols  <=  raster::blur::box_passes < raster::blur::gaussian_blur < effects::misc::drop_shadow
+  1.1%  raster::blur::strips::pass  <=  raster::blur::strips::cols < raster::blur::box_passes < raster::blur::gaussian_blur
+  1.0%  [unknown]  <=  effects::color_fx::levels < render::pointwise::evaluate_buf < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  0.9%  raster::over::quantize_part  <=  render::color::quantize_rect < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  0.9%  [unknown]  <=  export::ExportError
+  0.8%  raster::blur::strips::rows  <=  raster::blur::box_passes < raster::blur::gaussian_blur < effects::misc::drop_shadow
+## with callees
+ 95.7%  export::sequence
+ 57.4%  export::pipeline::Drawn
+ 56.8%  <render::Renderer>::comp_frame_cpu_packed
+ 55.7%  <render::Renderer>::draw_comp
+ 55.7%  <render::Renderer>::drawn
+ 50.4%  <render::Renderer>::comp_region_packed
+ 39.0%  <render::Renderer>::draw_layer_on
+ 35.0%  export::ExportError
+ 33.0%  export::write_pixels
+ 26.0%  <render::Renderer>::content_buf_timed
+ 26.0%  <render::Renderer>::styled
+ 18.1%  render::canvas::Source
+ 17.9%  <render::canvas::Canvas>::draw_waiting
+ 16.6%  <render::Renderer>::draw_adjustment_run
+ 16.4%  <render::Renderer>::adjust_canvas
+ 15.0%  <render::Renderer>::run_effect_stack
+ 15.0%  <render::Renderer>::effect_space_stack
+ 13.4%  <render::accel::CpuFx as render::accel::FxTarget>::cpu
+ 11.6%  <render::canvas::Canvas>::draw
+ 11.0%  effects::misc::drop_shadow
+  7.1%  <render::Renderer>::adjust_in_bands
+  6.9%  <render::Renderer>::masked_source
+  6.0%  <render::Renderer>::source_with
+  6.0%  raster::warp::Over
+  5.6%  raster::over::over_part
+  5.4%  raster::blur::box_passes
+  5.4%  raster::blur::gaussian_blur
+  4.2%  render::cache::key_any
+  4.2%  render::cache::layer_key
+  3.8%  <&project::props::Node as core::fmt::Debug>::fmt
+  3.8%  engine::render_queue::run_work
+  3.8%  <engine::Session>::start_render_with
+  3.7%  <project::props::PropGroup as core::fmt::Debug>::fmt
+  3.7%  <host::FileExporter>::export_with
+  3.6%  project::props::Node
+  3.4%  <&project::props::Property as core::fmt::Debug>::fmt
+  3.0%  <render::Renderer>::adjust_band
+  2.8%  <render::Renderer>::effect_source
+  2.8%  <raster::Image>::sample_bilinear
+  2.7%  raster::blur::strips::rows
+  2.7%  raster::blur::strips::cols
+  2.6%  render::color::quantize_rect
+  2.6%  <render::Renderer>::grade
+  2.6%  raster::warp::bytes_row
+  2.5%  raster::over::quantize_part
