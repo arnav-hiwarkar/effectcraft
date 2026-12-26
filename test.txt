@@ -1,0 +1,125 @@
+round 1
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 417 filtered out; finished in 9.35s
+round 2
+thread '<unnamed>' (7318) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.1/src/device/resource.rs:948:17:
+If the queue is empty, the current submission index (121) should be at least the wait submission index (123)
+thread 'tests::concurrent_waits::waits_survive_submits_of_other_threads' (7296) panicked at crates/gpu/src/tests/concurrent_waits.rs:63:5:
+the context was retired: Err("GPU operation failed (If the queue is empty, the current submission index (121) should be at least the wait submission index (123)); context retired")
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 417 filtered out; finished in 2.13s
+error: test failed, to rerun pass `-p effectcraft-gpu --lib`
+round 3
+thread '<unnamed>' (7356) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.1/src/device/resource.rs:948:17:
+If the queue is empty, the current submission index (447) should be at least the wait submission index (448)
+thread 'tests::concurrent_waits::waits_survive_submits_of_other_threads' (7333) panicked at crates/gpu/src/tests/concurrent_waits.rs:63:5:
+the context was retired: Err("GPU operation failed (If the queue is empty, the current submission index (447) should be at least the wait submission index (448)); context retired")
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 417 filtered out; finished in 5.62s
+error: test failed, to rerun pass `-p effectcraft-gpu --lib`
+round 4
+thread '<unnamed>' (7390) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.1/src/device/resource.rs:948:17:
+If the queue is empty, the current submission index (498) should be at least the wait submission index (499)
+thread 'tests::concurrent_waits::waits_survive_submits_of_other_threads' (7369) panicked at crates/gpu/src/tests/concurrent_waits.rs:63:5:
+the context was retired: Err("GPU operation failed (If the queue is empty, the current submission index (498) should be at least the wait submission index (499)); context retired")
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 417 filtered out; finished in 6.09s
+error: test failed, to rerun pass `-p effectcraft-gpu --lib`
+round 5
+thread '<unnamed>' (7429) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.1/src/device/resource.rs:948:17:
+If the queue is empty, the current submission index (27) should be at least the wait submission index (30)
+thread 'tests::concurrent_waits::waits_survive_submits_of_other_threads' (7407) panicked at crates/gpu/src/tests/concurrent_waits.rs:63:5:
+the context was retired: Err("GPU operation failed (If the queue is empty, the current submission index (27) should be at least the wait submission index (30)); context retired")
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 417 filtered out; finished in 1.19s
+error: test failed, to rerun pass `-p effectcraft-gpu --lib`
+round 6
+thread '<unnamed>' (7464) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.1/src/device/resource.rs:948:17:
+If the queue is empty, the current submission index (36) should be at least the wait submission index (37)
+thread 'tests::concurrent_waits::waits_survive_submits_of_other_threads' (7443) panicked at crates/gpu/src/tests/concurrent_waits.rs:63:5:
+the context was retired: Err("GPU operation failed (If the queue is empty, the current submission index (36) should be at least the wait submission index (37)); context retired")
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 417 filtered out; finished in 1.21s
+error: test failed, to rerun pass `-p effectcraft-gpu --lib`
+round 7
+thread '<unnamed>' (7502) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.1/src/device/resource.rs:948:17:
+If the queue is empty, the current submission index (341) should be at least the wait submission index (343)
+thread 'tests::concurrent_waits::waits_survive_submits_of_other_threads' (7479) panicked at crates/gpu/src/tests/concurrent_waits.rs:63:5:
+the context was retired: Err("GPU operation failed (If the queue is empty, the current submission index (341) should be at least the wait submission index (343)); context retired")
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 417 filtered out; finished in 4.70s
+error: test failed, to rerun pass `-p effectcraft-gpu --lib`
+round 8
+thread '<unnamed>' (7537) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.1/src/device/resource.rs:948:17:
+If the queue is empty, the current submission index (25) should be at least the wait submission index (26)
+thread 'tests::concurrent_waits::waits_survive_submits_of_other_threads' (7515) panicked at crates/gpu/src/tests/concurrent_waits.rs:63:5:
+the context was retired: Err("GPU operation failed (If the queue is empty, the current submission index (25) should be at least the wait submission index (26)); context retired")
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 417 filtered out; finished in 1.08s
+error: test failed, to rerun pass `-p effectcraft-gpu --lib`
+round 9
+thread '<unnamed>' (7572) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.1/src/device/resource.rs:948:17:
+If the queue is empty, the current submission index (34) should be at least the wait submission index (35)
+thread 'tests::concurrent_waits::waits_survive_submits_of_other_threads' (7551) panicked at crates/gpu/src/tests/concurrent_waits.rs:63:5:
+the context was retired: Err("GPU operation failed (If the queue is empty, the current submission index (34) should be at least the wait submission index (35)); context retired")
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 417 filtered out; finished in 1.28s
+error: test failed, to rerun pass `-p effectcraft-gpu --lib`
+round 10
+thread '<unnamed>' (7610) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.1/src/device/resource.rs:948:17:
+If the queue is empty, the current submission index (446) should be at least the wait submission index (447)
+thread 'tests::concurrent_waits::waits_survive_submits_of_other_threads' (7587) panicked at crates/gpu/src/tests/concurrent_waits.rs:63:5:
+the context was retired: Err("GPU operation failed (If the queue is empty, the current submission index (446) should be at least the wait submission index (447)); context retired")
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 417 filtered out; finished in 5.54s
+error: test failed, to rerun pass `-p effectcraft-gpu --lib`
+round 11
+thread '<unnamed>' (7645) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.1/src/device/resource.rs:948:17:
+If the queue is empty, the current submission index (210) should be at least the wait submission index (212)
+thread 'tests::concurrent_waits::waits_survive_submits_of_other_threads' (7623) panicked at crates/gpu/src/tests/concurrent_waits.rs:63:5:
+the context was retired: Err("GPU operation failed (If the queue is empty, the current submission index (210) should be at least the wait submission index (212)); context retired")
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 417 filtered out; finished in 3.17s
+error: test failed, to rerun pass `-p effectcraft-gpu --lib`
+round 12
+thread '<unnamed>' (7681) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.1/src/device/resource.rs:948:17:
+If the queue is empty, the current submission index (107) should be at least the wait submission index (108)
+thread 'tests::concurrent_waits::waits_survive_submits_of_other_threads' (7659) panicked at crates/gpu/src/tests/concurrent_waits.rs:63:5:
+the context was retired: Err("GPU operation failed (If the queue is empty, the current submission index (107) should be at least the wait submission index (108)); context retired")
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 417 filtered out; finished in 1.90s
+error: test failed, to rerun pass `-p effectcraft-gpu --lib`
+round 13
+thread '<unnamed>' (7718) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.1/src/device/resource.rs:948:17:
+If the queue is empty, the current submission index (14) should be at least the wait submission index (15)
+thread 'tests::concurrent_waits::waits_survive_submits_of_other_threads' (7697) panicked at crates/gpu/src/tests/concurrent_waits.rs:63:5:
+the context was retired: Err("GPU operation failed (If the queue is empty, the current submission index (14) should be at least the wait submission index (15)); context retired")
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 417 filtered out; finished in 0.97s
+error: test failed, to rerun pass `-p effectcraft-gpu --lib`
+round 14
+thread '<unnamed>' (7756) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.1/src/device/resource.rs:948:17:
+If the queue is empty, the current submission index (562) should be at least the wait submission index (563)
+thread 'tests::concurrent_waits::waits_survive_submits_of_other_threads' (7733) panicked at crates/gpu/src/tests/concurrent_waits.rs:63:5:
+the context was retired: Err("GPU operation failed (If the queue is empty, the current submission index (562) should be at least the wait submission index (563)); context retired")
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 417 filtered out; finished in 6.81s
+error: test failed, to rerun pass `-p effectcraft-gpu --lib`
+round 15
+thread '<unnamed>' (7794) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.1/src/device/resource.rs:948:17:
+If the queue is empty, the current submission index (141) should be at least the wait submission index (143)
+thread 'tests::concurrent_waits::waits_survive_submits_of_other_threads' (7773) panicked at crates/gpu/src/tests/concurrent_waits.rs:63:5:
+the context was retired: Err("GPU operation failed (If the queue is empty, the current submission index (141) should be at least the wait submission index (143)); context retired")
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 417 filtered out; finished in 2.47s
+error: test failed, to rerun pass `-p effectcraft-gpu --lib`
+round 16
+thread '<unnamed>' (7832) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.1/src/device/resource.rs:948:17:
+If the queue is empty, the current submission index (70) should be at least the wait submission index (72)
+thread 'tests::concurrent_waits::waits_survive_submits_of_other_threads' (7809) panicked at crates/gpu/src/tests/concurrent_waits.rs:63:5:
+the context was retired: Err("GPU operation failed (If the queue is empty, the current submission index (70) should be at least the wait submission index (72)); context retired")
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 417 filtered out; finished in 1.59s
+error: test failed, to rerun pass `-p effectcraft-gpu --lib`
+round 17
+thread '<unnamed>' (7868) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.1/src/device/resource.rs:948:17:
+If the queue is empty, the current submission index (564) should be at least the wait submission index (566)
+thread 'tests::concurrent_waits::waits_survive_submits_of_other_threads' (7846) panicked at crates/gpu/src/tests/concurrent_waits.rs:63:5:
+the context was retired: Err("GPU operation failed (If the queue is empty, the current submission index (564) should be at least the wait submission index (566)); context retired")
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 417 filtered out; finished in 6.79s
+error: test failed, to rerun pass `-p effectcraft-gpu --lib`
+round 18
+thread '<unnamed>' (7905) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.1/src/device/resource.rs:948:17:
+If the queue is empty, the current submission index (299) should be at least the wait submission index (300)
+thread 'tests::concurrent_waits::waits_survive_submits_of_other_threads' (7883) panicked at crates/gpu/src/tests/concurrent_waits.rs:63:5:
+the context was retired: Err("GPU operation failed (If the queue is empty, the current submission index (299) should be at least the wait submission index (300)); context retired")
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 417 filtered out; finished in 4.09s
+error: test failed, to rerun pass `-p effectcraft-gpu --lib`
+round 19
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 417 filtered out; finished in 6.81s
+round 20
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 417 filtered out; finished in 6.80s
