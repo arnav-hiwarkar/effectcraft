@@ -74,13 +74,16 @@ impl YuvPipe {
 
 pub(super) fn render(e: &mut Enc, pipe: &YuvPipe, r: &Renderer, comp: ItemId, t: Tick, size: (u32, u32)) -> Option<MovieInput> {
     let mut tail = None;
-    let mut canvas = walk::render_with_tail(e, r, comp, t, |e, ctx, layer| {
-        tail = prepare(e, r, ctx, layer);
+    let mut canvas = walk::render_with_tail(e, r, comp, t, |e, ctx, layer, first| {
+        tail = prepare(e, r, ctx, layer).map(|draw| (draw, first));
         tail.is_some()
     })?;
-    let Some((at, src, opacity)) = tail else { return Some(canvas.into()) };
+    let Some(((at, src, opacity), clear)) = tail else { return Some(canvas.into()) };
     let levels = r.pipe().levels;
-    let composite = origin(&at, &src, size).and_then(|xy| pipe.composite_pipe(&e.g.device)?.bind(e, &src, size, xy, opacity.min(1.0), levels));
+    let composite = origin(&at, &src, size).and_then(|origin| {
+        let layer = LayerInput { origin, opacity: opacity.min(1.0), levels, clear };
+        pipe.composite_pipe(&e.g.device)?.bind(e, &src, size, layer)
+    });
     if composite.is_none() {
         // A fractional transform or unavailable pipeline must not cause
         // another frame request, upload or layer render.
@@ -148,13 +151,30 @@ fn origin(at: &Placement, src: &GpuImage, size: (u32, u32)) -> Option<[i32; 2]> 
     Some([x as i32, y as i32])
 }
 
+struct LayerInput {
+    origin: [i32; 2],
+    opacity: f32,
+    levels: Option<f32>,
+    clear: bool,
+}
+
 impl CompositePipe {
-    fn bind(&self, e: &Enc, src: &GpuImage, size: (u32, u32), [x, y]: [i32; 2], opacity: f32, levels: Option<f32>) -> Option<Composite> {
+    fn bind(&self, e: &Enc, src: &GpuImage, size: (u32, u32), layer: LayerInput) -> Option<Composite> {
+        let LayerInput { origin: [x, y], opacity, levels, clear } = layer;
         let extent = src.texture.size();
         if (extent.width, extent.height) != (src.width, src.height) {
             return None;
         }
-        let params = [x as u32, y as u32, opacity.to_bits(), levels.unwrap_or(0.0).to_bits(), levels.map_or(0.0, |l| 1.0 / l).to_bits(), 0, 0, 0];
+        let params = [
+            x as u32,
+            y as u32,
+            opacity.to_bits(),
+            levels.unwrap_or(0.0).to_bits(),
+            levels.map_or(0.0, |l| 1.0 / l).to_bits(),
+            u32::from(clear),
+            0,
+            0,
+        ];
         let uniform = e.g.buffer_init(Some("surface layer"), bytemuck::cast_slice(&params), wgpu::BufferUsages::UNIFORM);
         e.uses(src);
         let view = src.texture.create_view(&Default::default());
@@ -170,7 +190,8 @@ impl CompositePipe {
             let start = i64::from(start);
             (i64::from(bound).min(start + i64::from(len)) - start.max(0)).max(0) as u64
         };
-        let loads = span(x, src.width, size.0) * span(y, src.height, size.1);
+        let backdrop = if clear { 0 } else { u64::from(size.0) * u64::from(size.1) };
+        let loads = backdrop + span(x, src.width, size.0) * span(y, src.height, size.1);
         Some(Composite { pipeline: self.pipeline.clone(), group, loads })
     }
 }
@@ -205,19 +226,23 @@ mod tests {
         let pipe = g.yuv_pipe().unwrap();
         let pipeline = pipe.surface_pipeline(&g.device, None).unwrap();
         let bg = [0.21, 0.67, 0.45];
-        for (depth, format, w) in [
-            (BitDepth::Bpc8, Format::Nv12 { dither: false }, 68),
-            (BitDepth::Bpc16, Format::Nv12 { dither: true }, 68),
-            (BitDepth::Bpc32, Format::P010Le, 66),
-            (BitDepth::Bpc32, Format::P010Le, 3840),
+        for (depth, format, w, backdrop) in [
+            (BitDepth::Bpc8, Format::Nv12 { dither: false }, 68, true),
+            (BitDepth::Bpc16, Format::Nv12 { dither: true }, 68, true),
+            (BitDepth::Bpc32, Format::P010Le, 66, true),
+            (BitDepth::Bpc32, Format::P010Le, 3840, true),
+            (BitDepth::Bpc32, Format::P010Le, 3840, false),
+            (BitDepth::Bpc8, Format::Nv12 { dither: false }, 68, false),
         ] {
             let mut s = Scene::new(depth);
             s.comp.width = w;
             s.comp.height = 34;
             *s.p.comp_mut(s.cid).unwrap() = s.comp.clone();
-            let mut card = s.solid([0.17, 0.39, 0.52], w, 34);
-            set(&mut card, "transform/opacity", Value::Scalar(43.0));
-            s.push(card);
+            if backdrop {
+                let mut card = s.solid([0.17, 0.39, 0.52], w, 34);
+                set(&mut card, "transform/opacity", Value::Scalar(43.0));
+                s.push(card);
+            }
             let mut top = s.footage(40, 24);
             set(&mut top, "transform/opacity", Value::Scalar(73.0));
             s.push(top);
@@ -243,7 +268,13 @@ mod tests {
                 };
                 let expected = pack(false);
                 let requests = source.0.swap(0, Ordering::Relaxed);
+                let before = g.packed_movie_traffic();
                 let got = pack(true);
+                let reads = g.packed_movie_traffic().texture_reads - before.texture_reads;
+                if admitted {
+                    let full = 16 * u64::from(w) * 34;
+                    assert!(if backdrop { reads > full } else { reads < full });
+                }
                 assert_eq!(source.0.load(Ordering::Relaxed), requests, "repeated source read at {x}");
                 assert_eq!(got, expected, "{depth:?} at {x}");
             }

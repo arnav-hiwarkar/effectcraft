@@ -5,13 +5,17 @@ struct LayerInput {
     opacity: f32,
     levels: f32,
     inv_levels: f32,
+    clear_backdrop: u32,
 }
 
 @group(1) @binding(0) var<uniform> layer: LayerInput;
 @group(1) @binding(1) var foreground: texture_2d<f32>;
 
 fn canvas_pixel(pos: vec2<u32>) -> vec4<f32> {
-    var dst = textureLoad(frame, pos, 0);
+    var dst = vec4<f32>(0.0);
+    if (layer.clear_backdrop == 0u) {
+        dst = textureLoad(frame, pos, 0);
+    }
     let p = vec2<i32>(pos) - layer.origin;
     if (all(p >= vec2<i32>(0)) && all(p < vec2<i32>(textureDimensions(foreground)))) {
         let src = textureLoad(foreground, p, 0);

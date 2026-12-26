@@ -649,7 +649,7 @@ fn submit<'a, I: Into<MovieInput>>(
     let mut buffers =
         Buffers::prepare(&g.device, size, params, cached, target).map_err(|err| log::warn!(target: "effectcraft_gpu", "yuv420 buffers: {err}")).ok()?;
     let (pipe, extra, loads) = match &composite {
-        Some(c) => (&c.pipeline, Some(&c.group), loads + c.loads),
+        Some(c) => (&c.pipeline, Some(&c.group), c.loads),
         None => (pipe, None, loads),
     };
     // A fused layer contributes more than the canvas. Never stamp it.

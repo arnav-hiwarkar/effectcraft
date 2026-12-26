@@ -74,10 +74,12 @@ held capacity add no copy by themselves.
 | Through VT input, 8-bit / 10-bit | 32.5 / 49 | 29.5 / 43 | 26.5 / 37 | 23.5 / 31 |
 
 For the final pixel-aligned Normal draw, compare the whole sequence
-from the backdrop onward. Both routes read the backdrop and visible
-foreground. Fusing this draw into the lease kernel also removes the
-full float canvas write and subsequent read, 32 logical bytes per pixel.
-The table assumes an already rendered canvas and excludes this saving.
+from the backdrop onward. Fusing this draw into the lease kernel removes
+the full float canvas write and subsequent read, 32 logical bytes per
+pixel. A sole visible layer also saves the 16-byte transparent backdrop
+read. The blank texture can still be allocated and bound. Multilayer
+draws retain the backdrop read. The table starts at an already rendered
+canvas and excludes these savings.
 
 These are logical payload passes for the bundled VT helper. Exclude
 allocation zeroing, validation scans, control traffic, padding, driver
