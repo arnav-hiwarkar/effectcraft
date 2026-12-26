@@ -252,6 +252,48 @@ fn deep_card_stack_seeks_keep_the_cut_and_the_fresh_singleton() {
 }
 
 #[test]
+fn a_long_queue_title_needs_one_seed_but_an_interior_flash_blocks_it() {
+    use effectcraft_project::{Keyframe, Value};
+    use effectcraft_render::LayerCache;
+
+    let mut project = Project::default();
+    project.settings.gpu_acceleration = false;
+    let k = 60_u64;
+    let frames = 300 * k + 1;
+    let mut comp = Comp::new(128, 64, RATE, RATE.tick_of(frames as i64));
+    let mut title = build::layer(&mut project, &comp, "Heading", LayerSource::Text, (128, 64), None);
+    let Value::Text(doc) = &mut title.props.prop_mut("text/sourceText").unwrap().value else { panic!() };
+    doc.text = "Intermission".into();
+    // A cut on the final singleton must not poison the complete groups.
+    title.out_point = RATE.tick_of(frames as i64 - 1);
+    comp.layers.push(title);
+    let id = project.add_item("Long title", Default::default(), None, ItemKind::Comp(comp.into()));
+    let settings = RenderSettings::default();
+    let mut output = OutputModule::for_format(OutputFormat::Hevc);
+    output.codec.rate_control = RateControlMode::Quality;
+    output.keyframe_interval = k as u32;
+    output.audio = AudioOutput::Off;
+    let layers = LayerCache::new(1 << 20);
+    let plan = |project: &Project, room| {
+        let mut job = job(project, id, &settings, &output, "title.mp4");
+        job.options.caches = Some(crate::JobCaches { cpu: &layers, gpu: &layers });
+        job.accel = Some(&crate::pipeline::tests::NoAccel);
+        let cx = Cx::new(&job);
+        super::plan(&cx, cx.comp()?, frames, k as u32, false, room)
+    };
+    assert!(plan(&project, 1).is_none());
+    let hits = plan(&project, 1 << 20).unwrap();
+    assert_eq!(hits.len() as u64, frames / k - 1);
+    for (i, hit) in hits.iter().enumerate() {
+        assert_eq!((hit.at, hit.source, hit.captured), ((i as u64 + 1) * k, 0, k as usize));
+    }
+    let layer = &mut project.comp_mut(id).unwrap().layers[0];
+    let change = |i, v| Keyframe::new(RATE.tick_of(i), Value::Scalar(v)).hold();
+    layer.props.prop_mut("transform/opacity").unwrap().keys = vec![change(0, 100.0), change(9227, 0.0), change(9228, 100.0)];
+    assert!(plan(&project, 1 << 20).is_none());
+}
+
+#[test]
 fn long_holds_stop_at_a_last_sample_pulse_a_returning_ramp_and_a_trim() {
     use effectcraft_project::{Keyframe, Value};
 

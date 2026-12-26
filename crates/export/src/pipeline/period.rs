@@ -332,9 +332,36 @@ fn same_shutters(
     Some(true)
 }
 
+/// A fixed native title or card needs no per-frame pose table. The certificate
+/// bounds the *whole* interval, including hidden changes between equal endpoints.
+/// Keep the last partial GOP out of both the proof and the replay schedule.
+fn fixed_period(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32) -> Option<u64> {
+    let k = u64::from(keyint);
+    if job.output.format != crate::OutputFormat::Hevc
+        || !(1..=MAX_SEED).contains(&k)
+        || !(2..=65_536).contains(&(total / k))
+        || !job.options.strict_footage
+        || job.options.staged_timeline
+        || job.frame_times.is_some()
+        || job.choice()?.renderer != crate::JobRenderer::Cpu
+        || !std::ptr::eq(job.comp()?, comp)
+        || job.settings.frame_count(comp) != total
+        || !running(job)
+    {
+        return None;
+    }
+    let spans = crate::cert::still::StillSpans::new(job.job, comp)?;
+    let start = job.settings.frame_time(comp, 0);
+    let last = job.settings.frame_time(comp, total - total % k - 1);
+    (start >= effectcraft_time::Tick::ZERO && last >= start && last < spans.until(start)?).then_some(k)
+}
+
 /// An ordered list of complete groups to replay. Gaps (including any short tail)
 /// are made normally. No entry can name a picture in a future fresh run.
 pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: bool, mut room: usize) -> Option<Vec<Hit>> {
+    if !splice && let Some(k) = fixed_period(job, comp, total, keyint) {
+        return cycle_hits(job, total - total % k, k, k, room);
+    }
     let Some(k) = eligible_interval(job, comp, total, keyint, splice) else {
         if !splice || !job.exact_holds {
             return None;
@@ -352,8 +379,12 @@ pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: b
     } else {
         (total, Unit::WholeCycle)
     };
-    let mut hits = storage::<Hit>((end / k) as usize, &mut room)?;
     let period = seed_frames(job, comp, end, k, unit, &mut room)?;
+    cycle_hits(job, end, k, period, room)
+}
+
+fn cycle_hits(job: &Cx<'_>, end: u64, k: u64, period: u64, mut room: usize) -> Option<Vec<Hit>> {
+    let mut hits = storage::<Hit>(usize::try_from((end - period) / k).ok()?, &mut room)?;
     for at in (period..end).step_by(k as usize) {
         hits.push(Hit { at, source: (at % period) as usize, captured: period as usize });
     }

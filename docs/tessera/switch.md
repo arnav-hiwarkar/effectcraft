@@ -3,7 +3,9 @@
 **Unmeasured. No speed claim.** The umbrella switch is off by default.
 
 Native software HEVC tries exact period replay automatically for strict, silent
-constant-QP movies of eligible generated solids on a settled CPU. An explicit
+constant-QP movies of eligible generated solids on a settled CPU. A stationary
+generated title, shape or card stack can also qualify if a single certified
+interval covers every complete group at native size. An explicit
 `EFFECTCRAFT_PERIOD_REPLAY=0` disables that attempt. An explicit
 `EFFECTCRAFT_TESSERA=0` also disables it unless the feature is separately enabled.
 Unresolved Auto, external encoder requests, encoder priors and the experimental

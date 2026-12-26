@@ -70,6 +70,14 @@ Compare with `EFFECTCRAFT_PERIOD_REPLAY=0` and an empty disk cache on each
 side. Check the actual muxed count in the packet replay receipt separately
 from published wall time. No elapsed gain has been measured.
 
+For a stationary generated title or card, the same path can instead prove
+that a single unchanged interval contains every complete group. The first
+group supplies all later groups. This uses the existing native-size still
+artwork checks, including a bundled face for text. An activation, cut or
+animated transition inside the interval defeats this proof. The schedule
+is limited to 65,536 groups and at most 256 pictures per group, with the
+same memory reservation and packet validation as the solid cycle path.
+
 Finish the disk group before emitting a local hit. Local packets go to
 the mux without a disk write or a synthetic source record. Resume fresh
 capture at the actual next picture. A later export can still find the
