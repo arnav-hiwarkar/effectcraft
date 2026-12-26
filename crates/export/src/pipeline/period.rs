@@ -126,6 +126,22 @@ enum Unit {
     Gop,
 }
 
+/// Keep open-refusal replay to the original hidden alpha case. The
+/// software-only splice planner also understands shutter samples, but a
+/// declined external request has not opted into that wider regime.
+pub(super) fn fallback_sources(comp: &Comp) -> bool {
+    comp.layers.len() <= MAX_LAYERS
+        && comp.layers.iter().all(|layer| {
+            !layer.switches.motion_blur
+                && layer.track_matte.is_none_or(|matte| {
+                    let mut sources = comp.layers.iter().filter(|source| source.id == matte.layer);
+                    matte.kind == effectcraft_project::MatteKind::Alpha
+                        && sources.next().is_some_and(|source| !source.switches.video && source.track_matte.is_none())
+                        && sources.next().is_none()
+                })
+        })
+}
+
 fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: bool) -> Option<u64> {
     let k = u64::from(keyint);
     if k == 0 || k > MAX_SEED.min(total / 2) || total > MAX_FRAMES || !running(job) {
