@@ -665,13 +665,15 @@ fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canv
         adjusted = ops::convert(e, &adjusted, &c);
     }
     let adjusted = Window { img: adjusted, origin };
-    *canvas = if layer.blend_mode == BlendMode::Normal {
-        ops::adjust_mix(e, canvas, &adjusted, &matte, opacity)
+    if layer.blend_mode == BlendMode::Normal {
+        // A 3D run is quantised once after its last layer.
+        let levels = if layer.is_3d() { None } else { pipe.levels };
+        ops::adjust_mix(e, canvas, &adjusted, &matte, opacity, levels);
     } else {
         // The adjusted comp is a layer in that mode over the comp below (#2618).
         let iso = ops::matte_windows(e, &adjusted, &matte, effectcraft_project::MatteKind::Alpha);
-        ops::blend_at(e, canvas, (&iso.img, iso.origin), layer.blend_mode, opacity, layer.id.0 as u32, None)
-    };
+        *canvas = ops::blend_at(e, canvas, (&iso.img, iso.origin), layer.blend_mode, opacity, layer.id.0 as u32, None);
+    }
     Some(())
 }
 

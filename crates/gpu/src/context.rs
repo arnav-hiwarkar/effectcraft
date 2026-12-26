@@ -197,7 +197,8 @@ fn staging_counts_concurrent_returns_of_the_same_size() {
     assert_eq!(pool[&small].len() as u64 * small, STAGING_BUDGET);
 }
 
-/// A GPU image: premultiplied RGBA f32 in a texture (cheap to clone; immutable once written).
+/// A GPU image: premultiplied RGBA f32 in a texture. Shared images are immutable.
+/// Only the originating encoder can patch its private working canvas.
 /// Working images come from the context's texture pool and go back to it when the last clone
 /// is dropped.
 #[derive(Clone, Debug)]
@@ -2509,6 +2510,18 @@ impl<'g> Enc<'g> {
         let dummy = &self.g.dummy_buf;
         let groups = (out.width.div_ceil(16), out.height.div_ceil(16));
         self.dispatch_ext(entry, p, KernelImages { src, aux: None, out }, Some(data), groups, Some([tables.unwrap_or(dummy), dummy, dummy, dummy]));
+    }
+
+    /// A patch can reuse a texture exactly when dropping the old canvas
+    /// would return it for immediate reuse by this encoder. Clones, cached
+    /// uploads and readers in other encoders must keep the original pixels.
+    pub(crate) fn private_canvas(&self, canvas: &mut GpuImage) -> bool {
+        let Some(lease) = canvas._lease.as_mut().and_then(Arc::get_mut) else { return false };
+        self.owner != UPLOAD_OWNER
+            && lease.owner == self.owner
+            && lease.pool.as_ptr() == Arc::as_ptr(&self.g.pool)
+            && lease.texture == canvas.texture
+            && !*lease.escaped.get_mut()
     }
 
     /// Copy `src` into a larger zeroed image at (`x`, `y`) (Buf::pad).

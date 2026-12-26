@@ -1,5 +1,5 @@
 //! Compositing primitives: each mirrors a CPU operation in `effectcraft-raster` /
-//! `effectcraft-render` and returns a new image (GPU images are immutable).
+//! `effectcraft-render`. Shared inputs remain immutable during bounded canvas updates.
 
 use effectcraft_color::{BlendMode, Conversion};
 use effectcraft_geom::{Mat3, Rect};
@@ -238,17 +238,48 @@ pub fn channel_mix(e: &mut Enc, canvas: &GpuImage, tmp: &GpuImage, channels: [bo
     out
 }
 
-/// Adjustment layer finish: move `canvas` toward `adjusted` by `matte`'s alpha × `opacity`.
-pub(crate) fn adjust_mix(e: &mut Enc, canvas: &GpuImage, adjusted: &Window, matte: &Window, opacity: f32) -> GpuImage {
+/// A sparse finish reads the old canvas, writes a separate small image,
+/// then copies that image back in command order. The exterior must already
+/// have the requested depth. Leave larger rectangles to the single pass.
+fn patchable(e: &Enc, canvas: &mut GpuImage, window: &Window, levels: Option<f32>) -> bool {
+    let [x, y, w, h] = window.bounds();
+    let area = u64::from(w) * u64::from(h);
+    w > 0
+        && h > 0
+        && x.checked_add(w).is_some_and(|end| end <= canvas.width)
+        && y.checked_add(h).is_some_and(|end| end <= canvas.height)
+        && area < u64::from(canvas.width) * u64::from(canvas.height) / 4
+        && (levels.is_none() || canvas.levels == levels)
+        && e.private_canvas(canvas)
+}
+
+/// Adjustment layer finish: move the backdrop toward the adjusted comp.
+/// Only a 2D layer ending at a depth boundary may round the patch early.
+pub(crate) fn adjust_mix(e: &mut Enc, canvas: &mut GpuImage, adjusted: &Window, matte: &Window, opacity: f32, levels: Option<f32>) {
+    let local = patchable(e, canvas, matte, levels);
     let (rows, stride) = e.image_rows(&matte.img);
     let mut p = Params::default();
     p.u[0][0] = stride;
     p.u[1] = matte.bounds();
     p.u[2] = adjusted.bounds();
     p.f[0][0] = opacity;
-    let out = e.scratch(canvas.width, canvas.height);
+    let out = if local {
+        p.u[3][..2].copy_from_slice(&matte.origin);
+        e.scratch(matte.img.width, matte.img.height)
+    } else {
+        e.scratch(canvas.width, canvas.height)
+    };
     e.pixels("adjust_mix", &p, canvas, Some(&adjusted.img), &out, Some(&rows));
-    out
+    if local {
+        // Keep the original f32 store before rounding. Fusing the two
+        // arithmetic expressions could move a value across a rounding tie.
+        let patch = if let Some(l) = levels { quantize(e, &out, l) } else { out };
+        let [x, y] = matte.origin;
+        e.copy_into(&patch, canvas, x, y);
+        canvas.levels = levels;
+    } else {
+        *canvas = out;
+    }
 }
 
 /// Clamp and quantise to `levels` steps (8/16 bpc).

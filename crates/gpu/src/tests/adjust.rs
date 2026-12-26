@@ -129,6 +129,57 @@ fn small_offset_adjustments_and_blur_halos_match_the_cpu() {
     }
 }
 
+#[test]
+fn adjustment_patch_keeps_aliases_and_matches_full_mix_then_rounding() {
+    use crate::context::Enc;
+    use crate::ops::{self, Window};
+    use crate::tests::pattern;
+
+    let Some(gpu) = gpu() else { return };
+    let g = gpu.context();
+    let mut e = Enc::new(g);
+    let original = g.upload_image(&pattern(51, 97, 61)).unwrap();
+    let matte = Window { img: g.upload_image(&pattern(17, 19, 13)).unwrap(), origin: [78, 48] };
+    let small = Window { img: g.upload_image(&pattern(26, 19, 13)).unwrap(), origin: matte.origin };
+    let full = Window::full(g.upload_image(&pattern(10, 97, 61)).unwrap());
+    for levels in [None, Some(255.0), Some(32768.0)] {
+        for adjusted in [&small, &full] {
+            let mut canvas = match levels {
+                Some(l) => ops::quantize(&mut e, &original, l),
+                None => e.crop(&original, 0, 0, original.width, original.height),
+            };
+            let before = e.download(&canvas).unwrap();
+            let mut dense = canvas.clone();
+            ops::adjust_mix(&mut e, &mut dense, adjusted, &matte, 0.73, levels);
+            assert_ne!(dense.texture, canvas.texture, "a live alias needs its original pixels");
+            assert_eq!(before.data, e.download(&canvas).unwrap().data);
+            if let Some(l) = levels {
+                dense = ops::quantize(&mut e, &dense, l);
+            }
+            let texture = canvas.texture.clone();
+            ops::adjust_mix(&mut e, &mut canvas, adjusted, &matte, 0.73, levels);
+            assert_eq!(texture, canvas.texture, "private canvas should receive a patch");
+            assert_eq!(canvas.levels, levels);
+            let want = e.download(&dense).unwrap();
+            let got = e.download(&canvas).unwrap();
+            for (i, (a, b)) in want.data.iter().zip(&got.data).enumerate() {
+                assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "pixel {i}, levels {levels:?}");
+            }
+        }
+    }
+
+    // A foreign reader can outlive its last GpuImage handle.
+    let mut canvas = e.image(97, 61);
+    let other = Enc::new(g);
+    other.uses(&canvas);
+    let escaped = canvas.texture.clone();
+    ops::adjust_mix(&mut e, &mut canvas, &small, &matte, 0.5, None);
+    assert_ne!(escaped, canvas.texture);
+    let unrounded = canvas.texture.clone();
+    ops::adjust_mix(&mut e, &mut canvas, &small, &matte, 0.5, Some(255.0));
+    assert_ne!(unrounded, canvas.texture);
+}
+
 /// Counts where each run of the stack goes.
 #[derive(Default)]
 struct Probe {

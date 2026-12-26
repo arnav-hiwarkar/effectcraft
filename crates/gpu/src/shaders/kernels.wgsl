@@ -1079,13 +1079,15 @@ fn adjust_mix(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (p.x >= dims.x || p.y >= dims.y) {
         return;
     }
-    let c = textureLoad(src, p, 0);
-    let q = p - vec2<i32>(P.u[1].xy);
+    // u[3].xy is the output window's canvas origin.
+    let at = p + vec2<i32>(P.u[3].xy);
+    let c = textureLoad(src, at, 0);
+    let q = at - vec2<i32>(P.u[1].xy);
     if (any(q < vec2<i32>(0)) || any(q >= vec2<i32>(P.u[1].zw))) {
         textureStore(out, p, c);
         return;
     }
-    let a = window_pixel(aux, p, P.u[2]);
+    let a = window_pixel(aux, at, P.u[2]);
     let k = data[(u32(q.y) * P.u[0].x + u32(q.x)) * 4u + 3u] * P.f[0].x;
     textureStore(out, p, c + (a - c) * k);
 }
