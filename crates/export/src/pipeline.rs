@@ -638,8 +638,8 @@ pub(crate) struct Cx<'a> {
     /// One policy for every encoder lane, restart and retained group address.
     pub(crate) av1_displays: Option<Arc<std::sync::atomic::AtomicU64>>,
     /// Opt-in only. Filled after a completed variable-duration MP4 with
-    /// (actual IDR encodes, written video samples).
-    pub(crate) hevc_vfr: Option<std::sync::OnceLock<(u64, u64)>>,
+    /// (actual IDR encodes, written video samples, duration proof).
+    pub(crate) hevc_vfr: Option<std::sync::OnceLock<(u64, u64, &'static str)>>,
     /// Opt-in raw MOV. Counts full video payloads omitted on successful finish.
     pub(crate) raw_mov_vfr: Option<std::sync::OnceLock<u64>>,
     pub(crate) splice_replay: bool,
@@ -1054,8 +1054,10 @@ impl<'a> Cx<'a> {
                 if let Some(saved) = self.raw_mov_vfr.as_ref().and_then(|v| v.get()) {
                     label.push_str(&format!(", raw MOV VFR, {saved} duplicate samples omitted"));
                 }
-                if let Some((encodes, samples)) = self.hevc_vfr.as_ref().and_then(|v| v.get()) {
-                    label.push_str(&format!(", VFR, {encodes} IDR encodes, {samples} video samples"));
+                if let Some((encodes, samples, proof)) = self.hevc_vfr.as_ref().and_then(|v| v.get()) {
+                    label.push_str(&format!(", VFR, {encodes} IDR encodes, {samples} video samples, duration proof by {proof}"));
+                } else if self.output.format == OutputFormat::Hevc && self.hevc_vfr.is_some() && frames > 0 {
+                    label.push_str(", variable durations requested but unused");
                 }
                 if let Some(displays) = &self.av1_displays {
                     let skipped = displays.load(std::sync::atomic::Ordering::Relaxed);
@@ -1269,6 +1271,7 @@ impl<'a> Cx<'a> {
             _ => self.job.expr,
         };
         r.accel = self.job.accel;
+        r.gpu_export = on == crate::JobRenderer::Gpu;
         r.cache = Some(self.caches.of(on));
         // (a read that fails unnoticed may make a picture a one-off)
         r.job = self.job.options.strict_footage.then_some(self.number);
