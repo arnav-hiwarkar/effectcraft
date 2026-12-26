@@ -106,7 +106,7 @@ use effectcraft_render::{ExprHost, FootageSource};
 pub use effectcraft_project::render_queue;
 pub use effectcraft_project::render_queue::StorageQuota;
 pub use encode::fragment::{FragmentStream, FragmentedMp4, ResumingStream};
-pub use hardware::{HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo, HevcOrder, SharedI420, av1_sample_is_key};
+pub use hardware::{HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo, HevcOrder, SharedI420, WeakI420, av1_sample_is_key};
 pub use intermediate::ProResIntermediate;
 pub use out::{Sink, SinkBudget};
 pub(crate) use pipeline::Cx;
@@ -216,9 +216,10 @@ pub struct JobOptions<'a> {
     /// footage have taken theirs. Unknown memory leaves CPU frames uncapped.
     pub free_memory: Option<&'a (dyn Fn() -> Option<u64> + Sync)>,
     /// Like [`JobOptions::free_memory`], but it may answer from a reading a few seconds old, so
-    /// a job need not start a system query. Only batch admission reads it, once per job, before
-    /// the job allocates; never the CPU frames cap. Unknown memory uses a conservative batch
-    /// budget. `None`: admission reads `free_memory`.
+    /// a job need not start a system query. Batch admission reads it before allocation.
+    /// The opt-in integrated Metal scheduler can read it again between batches. Missing
+    /// readings limit speculative work. Both use `free_memory` if this hook is absent.
+    /// The CPU frame cap always uses the fresh hook.
     pub recent_free_memory: Option<&'a (dyn Fn() -> Option<u64> + Sync)>,
     /// What each of the job's own two layer caches (one per compositor) may hold when it has no
     /// Render Queue run's caches (#3941): the session's budget for an export's caches. Both are
