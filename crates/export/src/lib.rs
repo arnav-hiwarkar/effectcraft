@@ -389,14 +389,6 @@ async fn export_with_policy(
     if r.is_ok() && cx.kept.as_ref().is_some_and(|kept| !kept.replay_valid()) {
         r = Err(io("source changed while replaying cached video"));
     }
-    // A delayed encoder or muxer can raise the high-water mark after
-    // the last progress report. Refuse before committing replacements.
-    #[cfg(target_os = "linux")]
-    if r.is_ok()
-        && let Err(e) = peak::enforce()
-    {
-        r = Err(e);
-    }
     if r.is_ok()
         && (job.sink.is_none() || job.options.strict_footage)
         && let Err(e) = cx.publish_replacements()

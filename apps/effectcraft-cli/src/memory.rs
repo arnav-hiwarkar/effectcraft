@@ -69,6 +69,7 @@ fn report(args: &Args) -> Option<Value> {
         };
         return Some(json!({
             "allocator": "mimalloc", "metric": "linux_process_vm_hwm", "status": status,
+            "batch_budget_bytes": r.batch_budget_bytes,
             "peak_kib": r.peak_kib, "system_peak_kib": r.system_peak_kib, "limit_kib": r.limit_kib,
         }));
     }
