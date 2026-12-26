@@ -29,6 +29,6 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo fmt --all --check
-      - run: cargo test -p effectcraft-helper-host --lib video::
-      - run: cargo test -p effectcraft-host --lib hardware::
-      - run: cargo test -p effectcraft-host --test it hardware_video::
+      - run: 'cargo test -p effectcraft-helper-host --lib video::'
+      - run: 'cargo test -p effectcraft-host --lib hardware::'
+      - run: 'cargo test -p effectcraft-host --test it hardware_video::'
