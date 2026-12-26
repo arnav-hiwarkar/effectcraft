@@ -7,73 +7,43 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use craft_media::isobmff::{Av1Config, CodecConfig, FourCc, HevcConfig, SampleEntry};
 use effectcraft_project::render_queue::{CodecProfile, OutputModule, RateControlMode, VideoCodecOptions};
+use effectcraft_raster::yuv::{Codes420, Frame420, Planes, Yuv420};
 use effectcraft_time::FrameRate;
-use rayon::prelude::*;
 
-use crate::encode::{Codes, Packet, VideoEncoder};
+use crate::encode::{Codes, Packet, VideoEncoder, planes_mismatch};
 use crate::{ExportError, Result};
 
 fn enc_err(e: impl std::fmt::Display) -> ExportError {
     ExportError::Encode(e.to_string())
 }
 
-/// BT.709 limited-range 4:2:0 planes at `bits` (8 or 10) from RGBA8 (2×2 chroma average;
-/// alpha ignored). Chroma planes are `ceil(w/2)` × `ceil(h/2)`.
-pub(crate) fn rgba_to_yuv420_bits(rgba: &[u8], w: usize, h: usize, bits: u8, y: &mut Vec<u16>, u: &mut Vec<u16>, v: &mut Vec<u16>) {
-    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-    let scale = (1u32 << (bits - 8)) as f32;
-    let (lo, hi) = (scale, 254.0 * scale + (scale - 1.0));
-    // Limited-range 8/10-bit codes are positive and well below 1024.
-    // Add half after scaling, then truncate with the existing range limits.
-    let code = |v: f32| (v * scale + 0.5).clamp(lo, hi) as u16;
-    y.resize(w * h, 0);
-    u.resize(cw * ch, 0);
-    v.resize(cw * ch, 0);
-    y.par_chunks_mut(w * 2).zip(u.par_chunks_mut(cw).zip(v.par_chunks_mut(cw))).enumerate().for_each(|(cy, (yr, (ur, vr)))| {
-        if w.is_multiple_of(2) && h.is_multiple_of(2) && matches!(bits, 8 | 10) {
-            // Scale the unrounded code. Both depths stay in the positive
-            // limited range, so truncating after adding half rounds exactly.
-            effectcraft_raster::yuv::yuv420_row_pair(&rgba[cy * 8 * w..][..8 * w], yr, ur, vr, |x| effectcraft_raster::whole(x * scale + 0.5) as u16);
-            return;
-        }
-        let rows = yr.len() / w;
-        let mut acc = vec![(0f32, 0f32, 0f32); cw];
-        for dy in 0..rows {
-            let src = &rgba[(cy * 2 + dy) * w * 4..][..w * 4];
-            for x in 0..w {
-                let (r, g, b) = (src[x * 4] as f32 / 255.0, src[x * 4 + 1] as f32 / 255.0, src[x * 4 + 2] as f32 / 255.0);
-                let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                yr[dy * w + x] = code(16.0 + 219.0 * l);
-                let a = &mut acc[x / 2];
-                a.0 += (b - l) / 1.8556;
-                a.1 += (r - l) / 1.5748;
-                a.2 += 1.0;
+/// The planes an encoder of `bits` (8 or 10) takes its frames as.
+fn planes_of(bits: u8) -> Yuv420 {
+    if bits > 8 { Codes420::Ten.into() } else { Codes420::Eight.into() }
+}
+
+/// `frame` in the 16-bit words both encoders read: 8-bit codes are widened into `buf`.
+fn words<'a>(frame: &'a Frame420, buf: &'a mut Planes<u16>) -> &'a Planes<u16> {
+    match frame {
+        Frame420::Bits8(f) => {
+            for (to, from) in [(&mut buf.y, &f.y), (&mut buf.u, &f.u), (&mut buf.v, &f.v)] {
+                to.clear();
+                to.extend(from.iter().map(|&c| u16::from(c)));
             }
+            buf
         }
-        for (cx, a) in acc.iter().enumerate() {
-            ur[cx] = code(128.0 + 224.0 * a.0 / a.2);
-            vr[cx] = code(128.0 + 224.0 * a.1 / a.2);
-        }
-    });
-}
-
-#[derive(Default, PartialEq)]
-struct Planes {
-    y: Vec<u16>,
-    u: Vec<u16>,
-    v: Vec<u16>,
-}
-
-impl Planes {
-    fn encode_hevc(&self, enc: &mut craft_video::hevc::Encoder, w: usize) -> Result<Packet> {
-        let frame = craft_video::hevc::Frame { y: &self.y, u: &self.u, v: &self.v, y_stride: w, uv_stride: w.div_ceil(2) };
-        let pk = enc.encode(&frame).map_err(enc_err)?;
-        Ok(Packet { data: pk.data, key: pk.keyframe, cto: 0 })
+        Frame420::Bits10(f) => f,
     }
 }
 
+fn encode_hevc(p: &Planes<u16>, enc: &mut craft_video::hevc::Encoder, w: usize) -> Result<Packet> {
+    let frame = craft_video::hevc::Frame { y: &p.y, u: &p.u, v: &p.v, y_stride: w, uv_stride: w.div_ceil(2) };
+    let pk = enc.encode(&frame).map_err(enc_err)?;
+    Ok(Packet { data: pk.data, key: pk.keyframe, cto: 0 })
+}
+
 struct CachedFrame {
-    input: Arc<Planes>,
+    input: Arc<Planes<u16>>,
     packet: Packet,
     // Cumulative payload size, so truncating to a matching prefix also restores the budget.
     bytes: usize,
@@ -107,7 +77,7 @@ impl GopCache {
         Some(Self { frames: Vec::new(), interval, end: total - total % interval, misses: 0 })
     }
 
-    fn remember(&mut self, p: &mut Planes, packet: &Packet, budget: usize) -> bool {
+    fn remember(&mut self, p: &Planes<u16>, packet: &Packet, budget: usize) -> bool {
         if packet.key != self.frames.is_empty() {
             return false;
         }
@@ -120,7 +90,7 @@ impl GopCache {
         if bytes > budget {
             return false;
         }
-        let input = held.map_or_else(|| Arc::new(std::mem::take(p)), |f| Arc::clone(&f.input));
+        let input = held.map_or_else(|| Arc::new(p.clone()), |f| Arc::clone(&f.input));
         self.frames.push(CachedFrame { input, packet: packet.clone(), bytes });
         true
     }
@@ -132,7 +102,7 @@ pub(crate) struct Hevc<'a> {
     h: u32,
     bits: u8,
     codes: Codes,
-    planes: Planes,
+    planes: Planes<u16>,
     gop: Option<GopCache>,
     /// The job's stop request ([`crate::JobOptions::stop`]).
     stop: Option<&'a AtomicBool>,
@@ -175,9 +145,17 @@ impl VideoEncoder for Hevc<'_> {
         entry
     }
     fn encode(&mut self, rgba: &[u8], index: u64) -> Result<Vec<Packet>> {
-        let (w, h) = (self.w as usize, self.h as usize);
-        let p = &mut self.planes;
-        rgba_to_yuv420_bits(rgba, w, h, self.bits, &mut p.y, &mut p.u, &mut p.v);
+        self.encode_yuv420(&planes_of(self.bits).convert(rgba, self.w as usize, self.h as usize), index)
+    }
+    fn yuv420(&self) -> Option<Yuv420> {
+        Some(planes_of(self.bits))
+    }
+    fn encode_yuv420(&mut self, frame: &Frame420, index: u64) -> Result<Vec<Packet>> {
+        if matches!(frame, Frame420::Bits10(_)) != (self.bits > 8) {
+            return Err(planes_mismatch());
+        }
+        let w = self.w as usize;
+        let p = words(frame, &mut self.planes);
         // CQ IDRs reset picture order and references. With no lookahead, an exact
         // prefix can go straight to the mux on its usual schedule. Only a whole GOP
         // may be skipped: on divergence rebuild the prefix in the same encoder.
@@ -197,7 +175,7 @@ impl VideoEncoder for Hevc<'_> {
                     if self.stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
                         return Err(ExportError::Cancelled);
                     }
-                    f.input.encode_hevc(&mut self.enc, w)?;
+                    encode_hevc(&f.input, &mut self.enc, w)?;
                 }
                 gop.frames.truncate(pos);
                 gop.misses += 1;
@@ -206,7 +184,7 @@ impl VideoEncoder for Hevc<'_> {
                 }
             }
         }
-        let packet = p.encode_hevc(&mut self.enc, w)?;
+        let packet = encode_hevc(p, &mut self.enc, w)?;
         if let Some(gop) = &mut self.gop
             && !gop.remember(p, &packet, GopCache::MAX_BYTES)
         {
@@ -225,7 +203,7 @@ pub(crate) struct Av1 {
     h: u32,
     bits: u8,
     codes: Codes,
-    planes: Planes,
+    planes: Planes<u16>,
 }
 
 /// The AV1 encoder settings for an output module.
@@ -264,10 +242,18 @@ impl VideoEncoder for Av1 {
         crate::encode::tag_nclx_limited(&mut entry, self.codes);
         entry
     }
-    fn encode(&mut self, rgba: &[u8], _index: u64) -> Result<Vec<Packet>> {
-        let (w, h) = (self.w as usize, self.h as usize);
-        let p = &mut self.planes;
-        rgba_to_yuv420_bits(rgba, w, h, self.bits, &mut p.y, &mut p.u, &mut p.v);
+    fn encode(&mut self, rgba: &[u8], index: u64) -> Result<Vec<Packet>> {
+        self.encode_yuv420(&planes_of(self.bits).convert(rgba, self.w as usize, self.h as usize), index)
+    }
+    fn yuv420(&self) -> Option<Yuv420> {
+        Some(planes_of(self.bits))
+    }
+    fn encode_yuv420(&mut self, frame: &Frame420, _index: u64) -> Result<Vec<Packet>> {
+        if matches!(frame, Frame420::Bits10(_)) != (self.bits > 8) {
+            return Err(planes_mismatch());
+        }
+        let w = self.w as usize;
+        let p = words(frame, &mut self.planes);
         let frame = craft_video::av1::Frame { y: &p.y, u: &p.u, v: &p.v, y_stride: w, uv_stride: w.div_ceil(2) };
         let pk = self.enc.encode(&frame).map_err(enc_err)?;
         Ok(vec![Packet { data: pk.data, key: pk.keyframe, cto: 0 }])
@@ -279,6 +265,8 @@ impl VideoEncoder for Av1 {
 
 #[cfg(test)]
 mod tests {
+    use effectcraft_raster::yuv::rgba_to_yuv420_bits;
+
     use super::*;
 
     fn check_hevc(profile: CodecProfile, mode: RateControlMode, interval: u32, frames: &[u8], skipped: usize) {
@@ -351,10 +339,10 @@ mod tests {
         let input = || Planes { y: vec![16; 256], u: vec![128; 64], v: vec![128; 64] };
         let mut packet = Packet { data: vec![0; 10], key: true, cto: 0 };
         let budget = 16 * 16 * 3 + 2 * packet.data.len();
-        assert!(cache.remember(&mut input(), &packet, budget));
+        assert!(cache.remember(&input(), &packet, budget));
         packet.key = false;
-        assert!(cache.remember(&mut input(), &packet, budget));
-        assert!(!cache.remember(&mut input(), &packet, budget));
+        assert!(cache.remember(&input(), &packet, budget));
+        assert!(!cache.remember(&input(), &packet, budget));
     }
 
     #[test]

@@ -13,9 +13,10 @@ use std::sync::atomic::AtomicBool;
 use craft_media::bitstream::{length_prefixed_nals, unescape_rbsp};
 use craft_media::isobmff::{AvcConfig, HevcConfig, HevcSps, SampleEntry};
 use effectcraft_project::render_queue::{CodecProfile, FieldRender, OutputFormat, RateControlMode};
+use effectcraft_raster::yuv::{Frame420, Yuv420};
 use effectcraft_time::FrameRate;
 
-use crate::encode::{Codes, Packet, VideoEncoder, Yuv420, h264_keyint, tag_nclx_limited};
+use crate::encode::{Codes, Packet, VideoEncoder, h264_keyint, planes_mismatch, tag_nclx_limited};
 use crate::{Cx, ExportError, Result};
 
 /// The most frames an encoder may be apart from presentation order.
@@ -163,7 +164,6 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
 pub(crate) struct Hardware<'a> {
     job: Box<dyn HardwareJob + 'a>,
     entry: SampleEntry,
-    size: (usize, usize),
     samples: Samples,
 }
 
@@ -181,7 +181,7 @@ impl<'a> Hardware<'a> {
         };
         tag_nclx_limited(&mut entry, codes);
         let samples = Samples::new(r, reorder);
-        Ok(Hardware { job, entry, size: (r.width as usize, r.height as usize), samples })
+        Ok(Hardware { job, entry, samples })
     }
 }
 
@@ -202,13 +202,13 @@ impl VideoEncoder for Hardware<'_> {
     fn encode(&mut self, _rgba: &[u8], _index: u64) -> Result<Vec<Packet>> {
         Err(ExportError::Unsupported("the hardware encoder takes 4:2:0 frames".into()))
     }
-    fn takes_yuv420(&self) -> bool {
-        true
+    fn yuv420(&self) -> Option<Yuv420> {
+        Some(Yuv420::default())
     }
-    fn encode_yuv420(&mut self, p: &Yuv420, _index: u64) -> Result<Vec<Packet>> {
-        let (y, u, v) = p.slices(self.size.0, self.size.1);
+    fn encode_yuv420(&mut self, frame: &Frame420, _index: u64) -> Result<Vec<Packet>> {
+        let Frame420::Bits8(p) = frame else { return Err(planes_mismatch()) };
         self.samples.submitted += 1;
-        self.job.submit(y, u, v)?;
+        self.job.submit(&p.y, &p.u, &p.v)?;
         let packets = self.job.take_packets()?;
         self.checked(packets, false)
     }

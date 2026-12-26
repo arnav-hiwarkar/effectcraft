@@ -1,7 +1,8 @@
-//! Export frames converted on the device to the H.264 encoder's input (8-bit BT.709 limited
-//! range 4:2:0, see `shaders/yuv.wgsl`): a 4K frame reads back 12 MB of planes instead of
-//! 133 MB of RGBA f32, and the CPU skips `to_rgba8_over` + `rgba_to_yuv420`.
+//! Export frames converted on the device to the encoder's 4:2:0 planes ([`Yuv420`], see
+//! `shaders/yuv.wgsl`): a 4K frame reads back 12 MB of planes (25 MB at 10 bits) instead of
+//! 133 MB of RGBA f32, and the CPU skips packing it to RGBA8 and converting that.
 
+use effectcraft_raster::yuv::{Codes420, Frame420, Planes, Yuv420};
 use wgpu::util::DeviceExt;
 
 use crate::context::{Enc, GpuImage};
@@ -57,37 +58,96 @@ impl YuvPipe {
     }
 }
 
-/// The frame sizes the kernel handles: width a multiple of 8 (4 chroma samples per
-/// invocation), height even.
-pub(crate) fn supported(w: u32, h: u32) -> bool {
-    w > 0 && h > 0 && w.is_multiple_of(8) && h.is_multiple_of(2)
+/// Where the planes of a frame are in the kernel's buffer: Y, then U and V, each row padded to
+/// whole invocations (8 luma samples).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Layout {
+    w: u32,
+    h: u32,
+    /// Samples from one luma row to the next.
+    stride: u32,
+    /// Bytes of a sample.
+    sample: u32,
 }
 
-/// Bytes of the planes: Y `w×h`, then U and V `w/2 × h/2`.
-pub(crate) fn planes_len(w: u32, h: u32) -> u64 {
-    w as u64 * h as u64 + 2 * ((w / 2) as u64 * (h / 2) as u64)
+impl Layout {
+    /// `None`: an empty frame, or one whose buffer or dispatch is larger than `limits` allow.
+    pub(crate) fn new(w: u32, h: u32, to: Yuv420, limits: &wgpu::Limits) -> Option<Layout> {
+        let l = Layout { w, h, stride: w.checked_next_multiple_of(8)?, sample: if to.codes == Codes420::Ten { 2 } else { 1 } };
+        let size = l.size();
+        let (x, y) = l.groups();
+        (w > 0
+            && h > 0
+            && size <= limits.max_storage_buffer_binding_size
+            && size <= limits.max_buffer_size
+            && x.max(y) <= limits.max_compute_workgroups_per_dimension)
+            .then_some(l)
+    }
+
+    /// Workgroups of 8×8 invocations, each 8×2 pixels.
+    fn groups(self) -> (u32, u32) {
+        (self.w.div_ceil(64), self.h.div_ceil(16))
+    }
+
+    /// Bytes of the luma plane, and of each chroma plane.
+    fn planes(self) -> (u64, u64) {
+        let row = u64::from(self.stride) * u64::from(self.sample);
+        (row * u64::from(self.h), row / 2 * u64::from(self.h.div_ceil(2)))
+    }
+
+    pub(crate) fn size(self) -> u64 {
+        let (y, c) = self.planes();
+        y + 2 * c
+    }
+
+    /// The planes in `view` without their padding, copied once.
+    fn read<T: bytemuck::Pod>(self, view: &[u8]) -> Result<Planes<T>, String> {
+        let (y, c) = self.planes();
+        let (y, c) = (y as usize, c as usize);
+        let row = (self.stride * self.sample) as usize;
+        let plane = |from: usize, len: usize, w: u32, stride: usize, h: u32| {
+            let bytes = from.checked_add(len).and_then(|to| view.get(from..to)).ok_or("short GPU readback")?;
+            crate::readback::rows::<T>(bytes, (w * self.sample) as usize, stride, h as usize)
+        };
+        let (cw, ch) = (self.w.div_ceil(2), self.h.div_ceil(2));
+        Ok(Planes { y: plane(0, y, self.w, row, self.h)?, u: plane(y, c, cw, row / 2, ch)?, v: plane(y + c, c, cw, row / 2, ch)? })
+    }
 }
 
-/// Whether the [`planes_len`] storage and staging buffers for `w×h` fit within `limits`.
-pub(crate) fn fits_limits(w: u32, h: u32, limits: &wgpu::Limits) -> bool {
-    let size = planes_len(w, h);
-    size <= limits.max_storage_buffer_binding_size && size <= limits.max_buffer_size
+/// A frame whose planes the device is making.
+pub(crate) struct Pending {
+    staging: wgpu::Buffer,
+    layout: Layout,
+    submission: Option<wgpu::SubmissionIndex>,
 }
 
-/// Record the conversion of `img` over `bg` into a new `MAP_READ` buffer of
-/// [`planes_len`] bytes and submit it. `None`: the size is not [`supported`], exceeds the
-/// device's buffer limits, or buffer allocation failed.
-pub(crate) fn record(e: &mut Enc, yp: &YuvPipe, img: &GpuImage, bg: [f32; 3]) -> Option<wgpu::Buffer> {
+impl Pending {
+    /// Wait for the planes.
+    pub(crate) fn finish(self, g: &crate::GpuContext) -> Option<Frame420> {
+        let l = self.layout;
+        g.transfers.count(false, l.size() as usize);
+        g.read_mapped(&self.staging, self.submission, |view| Ok(if l.sample == 2 { Frame420::Bits10(l.read(view)?) } else { Frame420::Bits8(l.read(view)?) }))
+            .map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 readback: {err}"))
+            .ok()
+    }
+}
+
+/// Record the conversion of `img` over `bg` and submit it. `None`: the planes exceed the device's
+/// buffer limits, or buffer allocation failed.
+pub(crate) fn start(e: &mut Enc, yp: &YuvPipe, img: &GpuImage, bg: [f32; 3], to: Yuv420) -> Option<Pending> {
     let (w, h) = (img.width, img.height);
     let g = e.g;
-    if !supported(w, h) || !fits_limits(w, h, &g.device.limits()) {
-        return None;
-    }
-    let cw = w / 2;
-    let size = planes_len(w, h);
+    let layout = Layout::new(w, h, to, &g.device.limits())?;
+    let size = layout.size();
     let mut params = [0u8; 32];
-    // w * h fits in u32: both are at most the texture limit (16384).
-    for (i, v) in [w, h, cw, w * h / 4].into_iter().enumerate() {
+    // (the flags of `yuv.wgsl`)
+    let codes = match to.codes {
+        Codes420::Eight => 0,
+        Codes420::Ten => 1,
+        Codes420::EightMean => 2,
+    };
+    let flags = codes | (u32::from(to.dither) << 2);
+    for (i, v) in [w, h, layout.stride, flags].into_iter().enumerate() {
         params[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
     }
     for (i, v) in [bg[0], bg[1], bg[2], 1.0].into_iter().enumerate() {
@@ -135,29 +195,34 @@ pub(crate) fn record(e: &mut Enc, yp: &YuvPipe, img: &GpuImage, bg: [f32; 3]) ->
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("yuv420"), timestamp_writes: None });
             pass.set_pipeline(&yp.pipe);
             pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups((w / 8).div_ceil(8), (h / 2).div_ceil(8), 1);
+            let (x, y) = layout.groups();
+            pass.dispatch_workgroups(x, y, 1);
         }
         enc.copy_buffer_to_buffer(&out, 0, &stg, 0, size);
     }
     e.submit();
-    Some(stg)
-}
-
-/// Convert `img` over `bg` and read the planes back, waiting for the device.
-pub(crate) fn convert(e: &mut Enc, yp: &YuvPipe, img: &GpuImage, bg: [f32; 3]) -> Option<Vec<u8>> {
-    let stg = record(e, yp, img, bg)?;
-    let n = planes_len(img.width, img.height) as usize;
-    e.g.read_buffer_after(&stg, e.last_submission(), n, n, 1).map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 readback: {err}")).ok()
+    let submission = e.last_submission();
+    *g.ahead.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = submission.clone().map(|s| (std::thread::current().id(), s));
+    Some(Pending { staging: stg, layout, submission })
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use effectcraft_raster::Image;
+    use effectcraft_raster::yuv::{Codes420, Frame420, Yuv420};
 
-    /// The export's conversion (`to_rgba8_over` + `rgba_to_yuv420`), the reference the kernel
-    /// is held to.
-    pub(crate) fn cpu(img: &Image, bg: [f32; 3]) -> Vec<u8> {
-        effectcraft_raster::yuv::yuv420_over(img, bg)
+    use super::Layout;
+    use crate::context::Enc;
+
+    /// Every way an encoder takes its planes, below and above 8 bpc.
+    pub(crate) fn ways() -> impl Iterator<Item = Yuv420> {
+        [Codes420::Eight, Codes420::EightMean, Codes420::Ten].into_iter().flat_map(|codes| [false, true].map(|dither| Yuv420 { codes, dither }))
+    }
+
+    /// `img` converted on the device and read back.
+    pub(crate) fn convert(g: &crate::Gpu, yp: &super::YuvPipe, img: &Image, bg: [f32; 3], to: Yuv420) -> Option<Frame420> {
+        let src = g.ctx.upload_image(img).expect("upload");
+        super::start(&mut Enc::new(&g.ctx), yp, &src, bg, to)?.finish(&g.ctx)
     }
 
     /// Premultiplied noise with some out-of-range values, opaque pixels, exact 8-bit levels and
@@ -192,54 +257,68 @@ pub(crate) mod tests {
     /// Check `got` against the CPU's `want`. Software adapters (llvmpipe, WARP) must match
     /// exactly. A hardware driver may contract multiply-adds or divide less exactly, which
     /// moves a value near a rounding boundary by one level (seen on an RTX 3090 under Vulkan):
-    /// there every byte must be within one level and at most `budget` of them off (about 2–3×
-    /// the rate measured on the 3090). A wrong formula, rounding mode or NaN rule fails either
-    /// way on software adapters.
-    pub(crate) fn assert_parity(g: &crate::Gpu, got: &[u8], want: &[u8], budget: f64, what: &str) {
-        assert_eq!(got.len(), want.len(), "{what}: length");
+    /// there every code must be within one level (four at 10 bits, where that is what one 8-bit
+    /// step of a colour makes) and at most `budget` of them off (about 2–3× the rate measured on
+    /// the 3090). A wrong formula, rounding mode or NaN rule fails either way on software adapters.
+    pub(crate) fn assert_parity(g: &crate::Gpu, got: &Frame420, want: &Frame420, budget: f64, what: &str) {
+        let codes = |f: &Frame420| -> (Vec<u16>, i32) {
+            match f {
+                Frame420::Bits8(p) => (p.y.iter().chain(&p.u).chain(&p.v).map(|&c| u16::from(c)).collect(), 1),
+                Frame420::Bits10(p) => (p.y.iter().chain(&p.u).chain(&p.v).copied().collect(), 4),
+            }
+        };
+        let ((got, step), (want, want_step)) = (codes(got), codes(want));
+        assert_eq!((got.len(), step), (want.len(), want_step), "{what}: length and depth");
         let diff: Vec<usize> = (0..got.len()).filter(|&i| got[i] != want[i]).collect();
-        let max = diff.iter().map(|&i| (got[i] as i32 - want[i] as i32).abs()).max().unwrap_or(0);
-        eprintln!("{what} on {}: {} of {} bytes differ (max {max})", g.ctx.name, diff.len(), got.len());
+        let max = diff.iter().map(|&i| (i32::from(got[i]) - i32::from(want[i])).abs()).max().unwrap_or(0);
+        eprintln!("{what} on {}: {} of {} codes differ (max {max})", g.ctx.name, diff.len(), got.len());
         if g.ctx.software {
             assert!(diff.is_empty(), "{what}: a software adapter must match exactly, first diffs at {:?}", &diff[..diff.len().min(10)]);
             return;
         }
-        assert!(max <= 1, "{what}: a byte is {max} levels off, first diffs at {:?}", &diff[..diff.len().min(10)]);
-        assert!(diff.len() as f64 <= budget * got.len() as f64, "{what}: {} of {} bytes off by one", diff.len(), got.len());
+        assert!(max <= step, "{what}: a code is {max} levels off, first diffs at {:?}", &diff[..diff.len().min(10)]);
+        assert!(diff.len() as f64 <= budget * got.len() as f64, "{what}: {} of {} codes off", diff.len(), got.len());
     }
 
+    /// Whole invocations, part of one, and frames whose last cells lack a column, a row or both.
     #[test]
     fn yuv420_matches_cpu() {
         let Some(g) = crate::tests::gpu() else { return };
         let yp = super::YuvPipe::new(&g.ctx.device).expect("yuv420 pipe");
-        for (w, h, bg) in [(264u32, 150u32, [0.05, 0.1, 0.2]), (8, 2, [1.0, 1.0, 1.0]), (1928, 6, [0.0, 0.0, 0.0])] {
+        for (w, h, bg) in [
+            (264u32, 150u32, [0.05, 0.1, 0.2]),
+            (8, 2, [1.0, 1.0, 1.0]),
+            (1928, 6, [0.0, 0.0, 0.0]),
+            (1, 1, [0.3, 0.6, 0.9]),
+            (2, 3, [0.0; 3]),
+            (130, 34, [0.5; 3]),
+            (257, 131, [0.2, 0.0, 0.7]),
+        ] {
             let img = noise(w, h, w ^ (h << 16));
-            let src = g.ctx.upload_image(&img).expect("upload");
-            let got = super::convert(&mut crate::context::Enc::new(&g.ctx), &yp, &src, bg).expect("readback");
-            assert_parity(g, &got, &cpu(&img, bg), 0.00005, &format!("noise {w}x{h}"));
+            for to in ways() {
+                let got = convert(g, &yp, &img, bg, to).expect("readback");
+                assert_parity(g, &got, &to.over(&img, bg), 0.00005, &format!("noise {w}x{h} {to:?}"));
+            }
         }
-    }
-
-    #[test]
-    fn unsupported_sizes_are_declined() {
-        assert!(super::supported(8, 2));
-        for (w, h) in [(0, 2), (8, 0), (12, 2), (8, 3), (7, 4)] {
-            assert!(!super::supported(w, h), "{w}x{h}");
-        }
-        assert_eq!(super::planes_len(8, 2), 16 + 2 * 4);
     }
 
     #[test]
     fn sizes_exceeding_buffer_limits_are_declined() {
         let def = wgpu::Limits::default();
-        assert!(super::fits_limits(3840, 2160, &def));
+        let (eight, ten) = (Yuv420::from(Codes420::Eight), Yuv420::from(Codes420::Ten));
+        assert!(Layout::new(3840, 2160, eight, &def).is_some() && Layout::new(3840, 2160, ten, &def).is_some());
         // 16384×16384 planes are 384 MiB, over default max_storage_buffer_binding_size (128 MiB)
         // and max_buffer_size (256 MiB).
-        assert!(!super::fits_limits(16384, 16384, &def));
-        let size = super::planes_len(64, 64);
-        assert!(super::fits_limits(64, 64, &wgpu::Limits { max_storage_buffer_binding_size: size, max_buffer_size: size, ..def.clone() }));
-        assert!(!super::fits_limits(64, 64, &wgpu::Limits { max_storage_buffer_binding_size: size - 1, max_buffer_size: size, ..def.clone() }));
-        assert!(!super::fits_limits(64, 64, &wgpu::Limits { max_storage_buffer_binding_size: size, max_buffer_size: size - 1, ..def.clone() }));
+        assert!(Layout::new(16384, 16384, eight, &def).is_none());
+        for to in [eight, ten] {
+            let size = Layout::new(64, 64, to, &def).expect("a small frame").size();
+            for (binding, buffer) in [(size, size), (size - 1, size), (size, size - 1)] {
+                let limits = wgpu::Limits { max_storage_buffer_binding_size: binding, max_buffer_size: buffer, ..def.clone() };
+                assert_eq!(Layout::new(64, 64, to, &limits).is_some(), binding == size && buffer == size);
+            }
+        }
+        // 1x257 pixels are 17 groups high.
+        assert!(Layout::new(1, 257, eight, &wgpu::Limits { max_compute_workgroups_per_dimension: 16, ..def.clone() }).is_none());
 
         let Some(_) = crate::tests::gpu() else { return };
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
@@ -248,17 +327,8 @@ pub(crate) mod tests {
         let (device, queue) = pollster::block_on(adapter.request_device(&crate::context::device_descriptor(required_limits))).expect("limited device");
         let g = crate::Gpu::new(&adapter, device, queue).expect("limited Gpu");
         let yp = super::YuvPipe::new(&g.ctx.device).expect("yuv420 pipe");
-        let src = g.ctx.upload_image(&noise(64, 64, 1)).expect("upload");
-        assert!(super::convert(&mut crate::context::Enc::new(&g.ctx), &yp, &src, [0.0; 3]).is_none());
+        assert!(convert(&g, &yp, &noise(64, 64, 1), [0.0; 3], eight).is_none());
         assert!(g.ctx.check_health().is_ok());
-    }
-
-    #[test]
-    fn unsupported_sizes_are_not_converted() {
-        let Some(g) = crate::tests::gpu() else { return };
-        let yp = super::YuvPipe::new(&g.ctx.device).expect("yuv420 pipe");
-        let src = g.ctx.upload_image(&noise(12, 4, 3)).expect("upload");
-        assert!(super::convert(&mut crate::context::Enc::new(&g.ctx), &yp, &src, [0.0; 3]).is_none());
     }
 }
 
@@ -284,27 +354,33 @@ mod accel_tests {
     }
 
     /// The accelerator's YUV frame is the export's CPU conversion of the very frame
-    /// `comp_frame` returns.
+    /// `comp_frame` returns, also when the next frame is recorded before it is waited for; and
+    /// reads back only the planes.
     #[test]
     fn comp_frame_yuv420_is_the_cpu_conversion_of_comp_frame() {
         let Some(g) = crate::tests::gpu() else { return };
-        let s = scene(96, 60);
-        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
-        r.accel = Some(g);
-        let bg = [0.2, 0.3, 0.4];
-        let rgba = g.comp_frame(&r, s.cid, Tick::ZERO).expect("rgba frame");
-        let yuv = g.comp_frame_yuv420(&r, s.cid, Tick::ZERO, bg).expect("yuv frame");
-        super::tests::assert_parity(g, &yuv, &super::tests::cpu(&rgba, bg), 0.006, "comp frame");
-    }
-
-    #[test]
-    fn odd_sized_comps_fall_back_to_the_cpu() {
-        let Some(g) = crate::tests::gpu() else { return };
-        let s = scene(97, 61);
-        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
-        r.accel = Some(g);
-        assert!(g.comp_frame(&r, s.cid, Tick::ZERO).is_some());
-        assert!(g.comp_frame_yuv420(&r, s.cid, Tick::ZERO, [0.0; 3]).is_none());
+        for (w, h) in [(96, 60), (97, 61)] {
+            let mut s = scene(w, h);
+            // (the frames differ, so one that took the other's textures shows)
+            s.p.comp_mut(s.cid).expect("the comp").layers[0].in_point = Tick::from_seconds_f64(1.0);
+            let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+            r.accel = Some(g);
+            let bg = [0.2, 0.3, 0.4];
+            let times = [Tick::ZERO, Tick::from_seconds_f64(1.5)];
+            let rgba = times.map(|t| g.comp_frame(&r, s.cid, t).expect("rgba frame"));
+            assert!(rgba[0] != rgba[1]);
+            for to in super::tests::ways() {
+                let before = g.context().transfer_stats();
+                let pending = times.map(|t| g.comp_frame_yuv420(&r, s.cid, t, bg, to).expect("started frame"));
+                for (p, rgba) in pending.into_iter().zip(&rgba) {
+                    let planes = p.finish().expect("yuv frame");
+                    super::tests::assert_parity(g, &planes, &to.over(rgba, bg), 0.006, &format!("comp frame {w}x{h} {to:?}"));
+                }
+                let after = g.context().transfer_stats();
+                assert_eq!(after.readbacks - before.readbacks, 2);
+                assert!((after.readback_bytes - before.readback_bytes) * 4 < 2 * u64::from(w * h) * 16, "the planes alone come back");
+            }
+        }
     }
 
     #[test]
@@ -315,7 +391,7 @@ mod accel_tests {
         let s = scene(96, 60);
         let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
         r.accel = Some(&g);
-        assert!(g.comp_frame_yuv420(&r, s.cid, Tick::ZERO, [0.0; 3]).is_none());
+        assert!(g.comp_frame_yuv420(&r, s.cid, Tick::ZERO, [0.0; 3], Default::default()).is_none());
     }
 }
 
@@ -375,15 +451,19 @@ mod tie_tests {
         assert!(!blocks.is_empty());
         let Some(g) = crate::tests::gpu() else { return };
         let yp = super::YuvPipe::new(&g.ctx.device).expect("yuv420 pipe");
+        let check = |img: &Image, budget: f64, what: &str| {
+            for to in super::tests::ways() {
+                let got = super::tests::convert(g, &yp, img, [0.0; 3], to).expect("readback");
+                super::tests::assert_parity(g, &got, &to.over(img, [0.0; 3]), budget, &format!("{what} {to:?}"));
+            }
+        };
         let w = 1024usize;
         let h = (ties.len().div_ceil(w) + 1) & !1;
         let mut img = Image::new(w as u32, h as u32);
         for (i, p) in img.data.iter_mut().enumerate() {
             *p = px(ties[i % ties.len()]);
         }
-        let src = g.ctx.upload_image(&img).expect("upload");
-        let got = super::convert(&mut crate::context::Enc::new(&g.ctx), &yp, &src, [0.0; 3]).expect("readback");
-        super::tests::assert_parity(g, &got, &super::tests::cpu(&img, [0.0; 3]), 0.02, "Y ties");
+        check(&img, 0.02, "Y ties");
         let cw = 512usize;
         let rows = blocks.len().div_ceil(cw);
         let mut img = Image::new((cw * 2) as u32, (rows * 2) as u32);
@@ -396,8 +476,6 @@ mod tie_tests {
                 }
             }
         }
-        let src = g.ctx.upload_image(&img).expect("upload");
-        let got = super::convert(&mut crate::context::Enc::new(&g.ctx), &yp, &src, [0.0; 3]).expect("readback");
-        super::tests::assert_parity(g, &got, &super::tests::cpu(&img, [0.0; 3]), 0.06, "chroma ties");
+        check(&img, 0.06, "chroma ties");
     }
 }

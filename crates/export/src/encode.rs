@@ -9,6 +9,7 @@ use std::sync::Arc;
 use craft_media::isobmff::{Brand, CodecConfig, ColorInfo, FieldInfo, FourCc, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 use effectcraft_project::render_queue::{AudioFormat, Channels, FieldRender, OutputFormat, ProResProfile, ResizeQuality};
 use effectcraft_project::{Comp, ProjectSettings};
+use effectcraft_raster::yuv::{BLOCK, Frame420, Planes, Yuv420, luma_chroma};
 use effectcraft_render::color::PxRect;
 use effectcraft_time::{FrameRate, Tick};
 use rayon::prelude::*;
@@ -27,7 +28,7 @@ fn mux_err(e: impl std::fmt::Display) -> ExportError {
 
 /// What a render's frames are, as ITU-T H.273 code points, for the `colr` box and the encoders'
 /// own colour description. The matrix is BT.709, the one every encoder here converts with
-/// (`rgba_to_yuv420`, `rgba_to_yuv_10` and `rgba_to_yuv420_bits` all use the 0.2126/0.7152/0.0722
+/// (`Yuv420::convert` and `rgba_to_yuv_10` use the 0.2126/0.7152/0.0722
 /// luma). Primaries and transfer follow the render path (`Pipe::output`): only a working space
 /// converts to the output space, so unmanaged frames pass through. sRGB output keeps transfer 1
 /// rather than 13 (#340), and an alpha matte is not in the output space.
@@ -71,11 +72,11 @@ pub(crate) struct Packet {
     pub(crate) cto: i32,
 }
 
-/// A frame for the movie encoder: 8-bit RGBA, or 8-bit 4:2:0 planes already converted on the
-/// render threads (for encoders whose [`VideoEncoder::takes_yuv420`] is true).
+/// A frame for the movie encoder: 8-bit RGBA, or 4:2:0 planes already converted on the render
+/// threads or by the accelerator (for encoders that name their [`VideoEncoder::yuv420`]).
 pub(crate) enum Pixels {
     Rgba(Vec<u8>),
-    Yuv420(Yuv420),
+    Yuv420(Yuv420, Frame420),
 }
 
 impl Pixels {
@@ -85,63 +86,45 @@ impl Pixels {
             Ok(Pixels::Rgba(rgba)) => Some(rgba),
             Err(shared) => match &*shared {
                 Pixels::Rgba(rgba) => Some(rgba.clone()),
-                Pixels::Yuv420(_) => None,
+                Pixels::Yuv420(..) => None,
             },
-            Ok(Pixels::Yuv420(_)) => None,
+            Ok(Pixels::Yuv420(..)) => None,
+        }
+    }
+
+    /// RGBA8 as the encoder takes it: as it is, or converted to its planes.
+    pub(crate) fn of(rgba: Vec<u8>, w: u32, h: u32, yuv: Option<Yuv420>) -> Pixels {
+        match yuv {
+            Some(to) => Pixels::Yuv420(to, to.convert(&rgba, w as usize, h as usize)),
+            None => Pixels::Rgba(rgba),
         }
     }
 }
 
 impl crate::pipeline::Picture for Pixels {
     fn patched(&self, part: &[u8], rect: PxRect, w: u32) -> Self {
+        /// `frame` with `new` in place of `rect` (which covers whole chroma cells).
+        fn planes<T: Copy>(frame: &Planes<T>, new: &Planes<T>, rect: PxRect, w: u32) -> Planes<T> {
+            let half = PxRect { x0: rect.x0 / 2, y0: rect.y0 / 2, x1: rect.x1.div_ceil(2), y1: rect.y1.div_ceil(2) };
+            let plane = |old: &[T], new: &[T], rect, w| {
+                let mut out = old.to_vec();
+                crate::pipeline::patch(&mut out, new, rect, w, 1);
+                out
+            };
+            let cw = w.div_ceil(2);
+            Planes { y: plane(&frame.y, &new.y, rect, w), u: plane(&frame.u, &new.u, half, cw), v: plane(&frame.v, &new.v, half, cw) }
+        }
         match self {
             Pixels::Rgba(rgba) => Pixels::Rgba(rgba.patched(part, rect, w)),
-            Pixels::Yuv420(frame) => {
-                // (the rectangle covers whole chroma cells)
-                let (pw, ph) = ((rect.x1 - rect.x0) as usize, (rect.y1 - rect.y0) as usize);
-                let new = Yuv420::from_rgba(part, pw, ph);
-                let (ny, nu, nv) = new.slices(pw, ph);
-                let half = PxRect { x0: rect.x0 / 2, y0: rect.y0 / 2, x1: rect.x1.div_ceil(2), y1: rect.y1.div_ceil(2) };
-                let (y, u, v) = frame.slices(w as usize, frame.height(w as usize));
-                let (mut y, mut u, mut v) = (y.to_vec(), u.to_vec(), v.to_vec());
-                crate::pipeline::patch(&mut y, ny, rect, w, 1);
-                crate::pipeline::patch(&mut u, nu, half, w.div_ceil(2), 1);
-                crate::pipeline::patch(&mut v, nv, half, w.div_ceil(2), 1);
-                Pixels::Yuv420(Yuv420::Planes { y, u, v })
-            }
-        }
-    }
-}
-
-/// BT.709 limited-range 8-bit 4:2:0 planes ([`rgba_to_yuv420`], or Y then U and V from the
-/// accelerator).
-pub(crate) enum Yuv420 {
-    Planes { y: Vec<u8>, u: Vec<u8>, v: Vec<u8> },
-    Packed(Vec<u8>),
-}
-
-impl Yuv420 {
-    fn from_rgba(rgba: &[u8], w: usize, h: usize) -> Yuv420 {
-        let (mut y, mut u, mut v) = (vec![], vec![], vec![]);
-        rgba_to_yuv420(rgba, w, h, &mut y, &mut u, &mut v);
-        Yuv420::Planes { y, u, v }
-    }
-    /// Rows of a frame `w` pixels wide.
-    fn height(&self, w: usize) -> usize {
-        match self {
-            Yuv420::Planes { y, .. } => y.len() / w.max(1),
-            // (coded 4:2:0 frames have even sides)
-            Yuv420::Packed(p) => p.len() * 2 / 3 / w.max(1),
-        }
-    }
-    pub(crate) fn slices(&self, w: usize, h: usize) -> (&[u8], &[u8], &[u8]) {
-        match self {
-            Yuv420::Planes { y, u, v } => (y, u, v),
-            Yuv420::Packed(p) => {
-                let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-                let (y, uv) = p.split_at(w * h);
-                let (u, v) = uv.split_at(cw * ch);
-                (y, u, v)
+            Pixels::Yuv420(to, frame) => {
+                let new = to.convert(part, (rect.x1 - rect.x0) as usize, (rect.y1 - rect.y0) as usize);
+                let patched = match (frame, &new) {
+                    (Frame420::Bits8(old), Frame420::Bits8(new)) => Frame420::Bits8(planes(old, new, rect, w)),
+                    (Frame420::Bits10(old), Frame420::Bits10(new)) => Frame420::Bits10(planes(old, new, rect, w)),
+                    // (`to` made both)
+                    (old, _) => old.clone(),
+                };
+                Pixels::Yuv420(*to, patched)
             }
         }
     }
@@ -150,11 +133,11 @@ impl Yuv420 {
 pub(crate) trait VideoEncoder: Send {
     fn sample_entry(&self) -> SampleEntry;
     fn encode(&mut self, rgba: &[u8], index: u64) -> Result<Vec<Packet>>;
-    /// Whether frames should come as [`Pixels::Yuv420`] (converted while other frames render).
-    fn takes_yuv420(&self) -> bool {
-        false
+    /// The planes frames should come as ([`Pixels::Yuv420`]: converted while other frames render).
+    fn yuv420(&self) -> Option<Yuv420> {
+        None
     }
-    fn encode_yuv420(&mut self, _frame: &Yuv420, _index: u64) -> Result<Vec<Packet>> {
+    fn encode_yuv420(&mut self, _frame: &Frame420, _index: u64) -> Result<Vec<Packet>> {
         Err(ExportError::Unsupported("this encoder takes RGBA frames".into()))
     }
     fn flush(&mut self) -> Result<Vec<Packet>>;
@@ -174,9 +157,6 @@ struct H264 {
     h: u32,
     rate: FrameRate,
     codes: Codes,
-    y: Vec<u8>,
-    u: Vec<u8>,
-    v: Vec<u8>,
 }
 
 impl H264 {
@@ -189,7 +169,7 @@ impl H264 {
         cfg.rate = craft_video::h264::RateControl::Vbr { target_kbps: kbps, max_kbps: kbps * 3 / 2 };
         cfg.color = craft_video::h264::ColorConfig { primaries: codes.primaries, transfer: codes.transfer, matrix: codes.matrix, full_range: false };
         let enc = craft_video::h264::Encoder::new(cfg).map_err(enc)?;
-        Ok(H264 { enc, w, h, rate, codes, y: vec![], u: vec![], v: vec![] })
+        Ok(H264 { enc, w, h, rate, codes })
     }
     fn packets(&self, ps: Vec<craft_video::h264::Packet>) -> Vec<Packet> {
         ps.into_iter().map(|p| Packet { data: p.data, key: p.keyframe, cto: (p.pts - p.dts) as i32 }).collect()
@@ -207,22 +187,15 @@ impl VideoEncoder for H264 {
         entry
     }
     fn encode(&mut self, rgba: &[u8], index: u64) -> Result<Vec<Packet>> {
-        let (mut y, mut u, mut v) = (std::mem::take(&mut self.y), std::mem::take(&mut self.u), std::mem::take(&mut self.v));
-        rgba_to_yuv420(rgba, self.w as usize, self.h as usize, &mut y, &mut u, &mut v);
-        let planes = Yuv420::Planes { y, u, v };
-        let r = self.encode_yuv420(&planes, index);
-        if let Yuv420::Planes { y, u, v } = planes {
-            (self.y, self.u, self.v) = (y, u, v);
-        }
-        r
+        self.encode_yuv420(&Yuv420::default().convert(rgba, self.w as usize, self.h as usize), index)
     }
-    fn takes_yuv420(&self) -> bool {
-        true
+    fn yuv420(&self) -> Option<Yuv420> {
+        Some(Yuv420::default())
     }
-    fn encode_yuv420(&mut self, p: &Yuv420, index: u64) -> Result<Vec<Packet>> {
+    fn encode_yuv420(&mut self, frame: &Frame420, index: u64) -> Result<Vec<Packet>> {
+        let Frame420::Bits8(p) = frame else { return Err(planes_mismatch()) };
         let (w, cw) = (self.w as usize, (self.w as usize).div_ceil(2));
-        let (y, u, v) = p.slices(w, self.h as usize);
-        let frame = craft_video::h264::YuvFrame { y, u, v, y_stride: w, uv_stride: cw };
+        let frame = craft_video::h264::YuvFrame { y: &p.y, u: &p.u, v: &p.v, y_stride: w, uv_stride: cw };
         let ps = self.enc.try_encode(&frame, index as i64 * self.rate.den).map_err(enc)?;
         Ok(self.packets(ps))
     }
@@ -235,8 +208,10 @@ impl VideoEncoder for H264 {
     }
 }
 
-pub(crate) use effectcraft_raster::yuv::rgba_to_yuv420;
-use effectcraft_raster::yuv::{BLOCK, luma_chroma};
+/// An encoder was handed planes of another depth than it asked for.
+pub(crate) fn planes_mismatch() -> ExportError {
+    ExportError::Unsupported("this encoder takes 4:2:0 frames of another depth".into())
+}
 
 /// Mark a QuickTime sample entry when its rows still represent two fields. An odd top crop or
 /// padding swaps the field at the first stored row because the frames are woven before Crop.
@@ -482,10 +457,10 @@ fn window_cap(workers: usize, batch: usize, cpu_cap: Option<usize>) -> Option<us
     cpu_cap.filter(|&n| n < batch.saturating_add(workers)).map(|_| 1)
 }
 
-fn encode_pixels(venc: &mut dyn VideoEncoder, px: &Pixels, index: u64) -> Result<Vec<Packet>> {
+pub(crate) fn encode_pixels(venc: &mut dyn VideoEncoder, px: &Pixels, index: u64) -> Result<Vec<Packet>> {
     match px {
         Pixels::Rgba(rgba) => venc.encode(rgba, index),
-        Pixels::Yuv420(planes) => venc.encode_yuv420(planes, index),
+        Pixels::Yuv420(_, planes) => venc.encode_yuv420(planes, index),
     }
 }
 
@@ -611,20 +586,9 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         Some(hardware) => vec![Box::new(hardware)],
         None => (0..workers).map(|_| make_encoder()).collect::<Result<_>>()?,
     };
-    let yuv = encoders[0].takes_yuv420();
-    let make = |_: u64, px: Vec<u8>| -> Pixels { if yuv { Pixels::Yuv420(Yuv420::from_rgba(&px, w as usize, h as usize)) } else { Pixels::Rgba(px) } };
-    let render = |k: u64, img: effectcraft_raster::Image| make(k, job.pixels(&img, comp, channels, w, h));
-    // H.264 frames the accelerator can convert itself come back as planes (12 MB instead of
-    // 133 MB of RGBA f32 read back at 4K); everything else renders and converts as before.
-    // Deferred readbacks (a browser worker) keep their pass-based path: no blocking there.
-    let gpu_yuv = yuv && channels == Channels::Rgb && !job.deferred();
+    let yuv = encoders[0].yuv420();
     let held = crate::pipeline::Held::new();
-    let batch_frames = async |ks: Vec<u64>| -> Vec<Arc<Pixels>> {
-        job.shared(comp, ks, &held, (channels, w, h), make, async |ks| {
-            if gpu_yuv { job.h264_frames(comp, ks, w, h, |p| Pixels::Yuv420(Yuv420::Packed(p)), render) } else { job.frames(comp, ks, render).await }
-        })
-        .await
-    };
+    let batch_frames = async |ks: Vec<u64>| job.movie_frames(comp, ks, &held, (channels, w, h), yuv).await;
     // Read as each batch is encoded: Auto's CPU cap settles only once frames have rendered.
     let encode_cap = || if workers > 1 { window_cap(workers, batch as usize, job.cpu_cap()) } else { None };
     let encoded = |t| job.add_time(Stage::Encode, t);
@@ -831,7 +795,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
 
 #[cfg(test)]
 mod tests {
-    use effectcraft_raster::yuv::{UNIT8, round_pos};
+    use effectcraft_raster::yuv::{UNIT8, rgba_to_yuv420, round_pos};
 
     use super::*;
 

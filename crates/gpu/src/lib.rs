@@ -97,7 +97,8 @@ pub use diagnostics::{ScopedError, ScopedErrorObserver};
 use effectcraft_effects::Buf;
 use effectcraft_project::ItemId;
 use effectcraft_raster::Image;
-use effectcraft_render::{Accelerator, FxStep, Renderer};
+use effectcraft_raster::yuv::Yuv420;
+use effectcraft_render::{Accelerator, FxStep, Pending420, Renderer};
 use effectcraft_time::Tick;
 pub use wgpu;
 
@@ -412,7 +413,7 @@ impl Accelerator for Gpu {
         img
     }
 
-    fn comp_frame_yuv420(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3]) -> Option<Vec<u8>> {
+    fn comp_frame_yuv420(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3], to: Yuv420) -> Option<Pending420<'_>> {
         self.ctx.check_health().ok()?;
         // The encoder expects the full frame dimensions, including both chroma planes.
         if r.opts.roi.is_some() || !self.ctx.can_readback() || self.ctx.deferred.is_some() {
@@ -420,16 +421,20 @@ impl Accelerator for Gpu {
         }
         // Sizes the kernel can't take fall back before any GPU work, not after a render.
         let (w, h) = walk::frame_size(r, comp, t)?;
-        if !yuv::supported(w, h) || !yuv::fits_limits(w, h, &self.ctx.device.limits()) {
-            return None;
-        }
+        yuv::Layout::new(w, h, to, &self.ctx.device.limits())?;
         let yp = self.ctx.yuv_pipe()?;
-        let mut e = Enc::new(&self.ctx);
-        let img = walk::render(&mut e, r, comp, t)?;
-        let planes = yuv::convert(&mut e, yp, &img, bg)?;
-        // A device fault seen while the frame recorded makes the planes untrustworthy.
-        self.ctx.check_health().ok()?;
-        Some(planes)
+        // The encoder goes before the wait: its textures return to the pool for the next frame.
+        let planes = {
+            let mut e = Enc::new(&self.ctx);
+            let img = walk::render(&mut e, r, comp, t)?;
+            yuv::start(&mut e, yp, &img, bg, to)?
+        };
+        Some(Pending420::new(move || {
+            let planes = planes.finish(&self.ctx)?;
+            // A device fault seen while the frame recorded makes the planes untrustworthy.
+            self.ctx.check_health().ok()?;
+            Some(planes)
+        }))
     }
 
     fn supports_effect(&self, id: &str) -> bool {
@@ -482,6 +487,12 @@ impl Accelerator for Gpu {
         log::debug!(
             target: "effectcraft_gpu",
             "gpu pool: {hits} working textures reused, {misses} allocated ({pct}% reuse) so far"
+        );
+        let t = self.ctx.transfer_stats();
+        log::debug!(
+            target: "effectcraft_gpu",
+            "gpu transfers: {} uploads ({} bytes), {} readbacks ({} bytes) so far",
+            t.uploads, t.upload_bytes, t.readbacks, t.readback_bytes
         );
         self.ctx.trim_uploads();
         self.ctx.trim_pool();

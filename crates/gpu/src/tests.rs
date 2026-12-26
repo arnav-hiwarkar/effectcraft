@@ -1062,7 +1062,7 @@ fn native_2d_roi_matches_cpu_and_full_crop() {
                 check("native 2D ROI", Some(d), 0.0);
             }
             assert!(g.render_display(&r, s.cid, Tick::ZERO).is_none());
-            assert!(effectcraft_render::Accelerator::comp_frame_yuv420(g, &r, s.cid, Tick::ZERO, [0.0; 3]).is_none());
+            assert!(effectcraft_render::Accelerator::comp_frame_yuv420(g, &r, s.cid, Tick::ZERO, [0.0; 3], Default::default()).is_none());
         }
     }
 }

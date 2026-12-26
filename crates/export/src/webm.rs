@@ -19,10 +19,11 @@ use craft_audio::opus::encoder as opus;
 use craft_audio::pcm_export;
 use effectcraft_project::Comp;
 use effectcraft_project::render_queue::{AudioFormat, Channels};
+use effectcraft_raster::yuv::{Codes420, Frame420, Planes, Yuv420, rgba_to_yuv420_mean};
 use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 use web_time::Instant;
 
-use crate::encode::{Codes, mix, output_codes, pcm_bytes};
+use crate::encode::{Codes, Pixels, mix, output_codes, pcm_bytes, planes_mismatch};
 use crate::pipeline::{Beside, Stage};
 use crate::{Cx, ExportError, Report, Result, State, batch_size, io, wants_audio};
 
@@ -320,7 +321,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     let path = job.place(job.path, 1);
     // Each write is timed before its error is passed on: a failed export's line keeps the time.
     let mut file = job.timed(Stage::Write, || job.create(&path))?;
-    // craft-video's `vp9::rgba_to_yuv420` converts with BT.709 whatever the output space, and the
+    // The conversion (`Yuv420`) is BT.709 whatever the output space, and the
     // bitstream says `CS_BT_709`, so this track says matrix 1 too.
     let codes = Codes { matrix: 1, ..output_codes(&job.project.settings, job.output.channels) };
     let v = video_track("V_VP9", None, rate, w, h, alpha, codes);
@@ -335,8 +336,9 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     let batch = batch_size();
     let channels = if alpha { Channels::Rgba } else { colour_channels };
     let held = crate::pipeline::Held::new();
-    let image = |_, img: effectcraft_raster::Image| job.pixels(&img, comp, channels, w, h);
-    let render = |ks| job.shared(comp, ks, &held, (channels, w, h), |_, px| px, async |ks| job.frames(comp, ks, image).await);
+    let vp9 = Yuv420::from(Codes420::EightMean);
+    // (with an alpha track the encoder needs the alpha too: RGBA)
+    let render = |ks| job.movie_frames(comp, ks, &held, (channels, w, h), (!alpha).then_some(vp9));
     let beside = Beside::shared();
     let mut i = 0;
     let mut end = batch.min(total);
@@ -344,29 +346,32 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     while i < total {
         // Keep the inter-frame encoder in order while rendering one batch ahead.
         let next_end = end.saturating_add(batch).min(total);
-        let encode = || {
+        let encode = || -> Result<Vec<Frame>> {
             let mut frames: Vec<Frame> = Vec::with_capacity(pixels.len());
             let t = Instant::now();
             for (j, px) in pixels.into_iter().enumerate() {
-                let (color, a) = rayon::join(
-                    || {
-                        let (y, u, vv) = craft_video::vp9::rgba_to_yuv420(&px, w, h, false);
-                        color_enc.encode_frame(&y, &u, &vv, false)
-                    },
-                    || {
-                        alpha_enc.as_mut().map(|ea| {
-                            let (y, u, vv) = craft_video::vp9::alpha_to_yuv420(&px, w, h);
-                            ea.encode_frame(&y, &u, &vv, false).data
-                        })
-                    },
-                );
+                let mut planes = |p: &Planes<u8>| color_enc.encode_frame(&p.y, &p.u, &p.v, false);
+                let (color, a) = match &*px {
+                    Pixels::Yuv420(_, Frame420::Bits8(p)) => (planes(p), None),
+                    Pixels::Yuv420(_, Frame420::Bits10(_)) => return Err(planes_mismatch()),
+                    Pixels::Rgba(px) => rayon::join(
+                        || planes(&rgba_to_yuv420_mean(px, w as usize, h as usize)),
+                        || {
+                            alpha_enc.as_mut().map(|ea| {
+                                let (y, u, vv) = craft_video::vp9::alpha_to_yuv420(px, w, h);
+                                ea.encode_frame(&y, &u, &vv, false).data
+                            })
+                        },
+                    ),
+                };
                 let k = i + j as u64;
                 frames.push(Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a });
             }
             job.add_time(Stage::Encode, t);
-            frames
+            Ok(frames)
         };
-        let (mut frames, next) = job.beside(beside, render((end..next_end).collect()), encode).await?;
+        let (frames, next) = job.beside(beside, render((end..next_end).collect()), encode).await?;
+        let mut frames = frames?;
         let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
         job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut frames, end >= total))?;
         job.timed(Stage::Write, || -> Result<()> {
@@ -516,6 +521,22 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The planes made on the render threads are those of craft-video's own conversion.
+    #[test]
+    fn vp9_planes_are_craft_videos() {
+        let mut seed = 5u32;
+        for (w, h) in [(256u32, 128u32), (33, 17), (2, 2), (1, 5), (6, 1)] {
+            let rgba: Vec<u8> = (0..w * h * 4)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 24) as u8
+                })
+                .collect();
+            let p = rgba_to_yuv420_mean(&rgba, w as usize, h as usize);
+            assert!((p.y, p.u, p.v) == craft_video::vp9::rgba_to_yuv420(&rgba, w, h, false), "{w}x{h}");
+        }
+    }
 
     #[test]
     fn vints_and_ids() {

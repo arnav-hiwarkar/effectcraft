@@ -10,7 +10,7 @@ use effectcraft_project::Comp;
 use effectcraft_project::render_queue::Channels;
 use effectcraft_time::Tick;
 
-use crate::encode::VideoEncoder;
+use crate::encode::{VideoEncoder, encode_pixels};
 use crate::pipeline::{Beside, Stage};
 use crate::webm::{CLUSTER, OpusTrack, el, el_uint, finish_segment, frame_ms, video_track, vint, webm_head};
 use crate::{Cx, Report, Result, State, batch_size, io, wants_audio};
@@ -55,7 +55,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     // Each write is timed before its error is passed on: a failed export's line keeps the time.
     let mut file = job.timed(Stage::Write, || job.create(&path))?;
     // The codes the encoder is configured with and writes in its sequence header (`hevc_av1::Av1`).
-    // Its pixel conversion, `rgba_to_yuv420_bits`, is BT.709 whatever the codes, matching their
+    // Its pixel conversion, `Yuv420::convert`, is BT.709 whatever the codes, matching their
     // matrix 1; a change to either has to keep the two in step.
     let v = video_track("V_AV1", Some(&venc.av1c()), rate, w, h, false, codes);
     let (head, size_pos, seg_start) = webm_head(duration_ms, &v, &audio);
@@ -79,8 +79,8 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     // RGB, or the alpha matte alone (Channels: Alpha); AV1 in WebM carries no alpha track.
     let channels = if job.output.channels == Channels::Alpha { Channels::Alpha } else { Channels::Rgb };
     let held = crate::pipeline::Held::new();
-    let image = |_, img: effectcraft_raster::Image| job.pixels(&img, comp, channels, w, h);
-    let render = |ks| job.shared(comp, ks, &held, (channels, w, h), |_, px| px, async |ks| job.frames(comp, ks, image).await);
+    let yuv = venc.yuv420();
+    let render = |ks| job.movie_frames(comp, ks, &held, (channels, w, h), yuv);
     let beside = Beside::shared();
     let mut i = 0;
     let mut end = batch.min(total);
@@ -91,7 +91,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
         let encode = || -> Result<()> {
             for (j, px) in pixels.into_iter().enumerate() {
                 let k = i + j as u64;
-                for p in job.timed(Stage::Encode, || venc.encode(&px, k))? {
+                for p in job.timed(Stage::Encode, || encode_pixels(&mut venc, &px, k))? {
                     blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, data: p.data });
                 }
             }
