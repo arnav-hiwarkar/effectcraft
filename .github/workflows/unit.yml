@@ -1,7 +1,7 @@
 name: Unit
 on:
   push:
-    branches: ['10wh/unit*']
+    branches: ['10wh/unit-hw']
 permissions:
   contents: write
 defaults:
@@ -12,11 +12,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: flat-raster, ref: 10wh/flat, cmd: 'cargo test --no-fail-fast -p effectcraft-raster' }
-          - { name: flat-render, ref: 10wh/flat, cmd: 'cargo test --no-fail-fast -p effectcraft-render' }
-          - { name: flat-export, ref: 10wh/flat, cmd: 'cargo test --no-fail-fast -p effectcraft-export' }
-          - { name: flat-clippy, ref: 10wh/flat, cmd: 'cargo fmt --all --check && cargo clippy -p effectcraft-raster -p effectcraft-render -p effectcraft-effects -p effectcraft-export --all-targets -- -D warnings' }
-          - { name: flat-wasm, ref: 10wh/flat, cmd: 'rustup target add wasm32-unknown-unknown && cargo check -p effectcraft-export --target wasm32-unknown-unknown' }
+          - { name: hw-host, ref: 10wh/hw-encode, cmd: 'cargo test --no-fail-fast -p effectcraft-host --test it hardware_video' }
+          - { name: hw-export, ref: 10wh/hw-encode, cmd: 'cargo test --no-fail-fast -p effectcraft-export' }
+          - { name: hw-helper, ref: 10wh/hw-encode, cmd: 'cargo test --no-fail-fast -p effectcraft-helper-host' }
+          - { name: hw-clippy, ref: 10wh/hw-encode, cmd: 'cargo fmt --all --check && cargo clippy -p effectcraft-export -p effectcraft-helper-host -p effectcraft-host --all-targets -- -D warnings && cargo xtask layers' }
+          - { name: hw-wasm, ref: 10wh/hw-encode, cmd: 'rustup target add wasm32-unknown-unknown && cargo check -p effectcraft-host --target wasm32-unknown-unknown' }
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env: { CARGO_PROFILE_DEV_DEBUG: '0' }
