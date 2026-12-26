@@ -2,9 +2,15 @@
 //! time where they are drawn: no picture of the canvas' size is needed for the samples, the layer
 //! alone, or its matte.
 
-use effectcraft_color::luminance;
+use std::sync::Arc;
 
-use super::*;
+use effectcraft_color::{BlendMode, blend_pixel, luminance};
+use effectcraft_geom::{Mat3, Rect};
+use rayon::prelude::{IndexedParallelIterator, ParallelIterator, ParallelSliceMut};
+
+use super::{AffineRow, ClearTiles, Each, Landing, Mix, Over, RowSpan, Sampling, WarpOpts, half, is_whole_shift, warp_level};
+use crate::over::{Dot, faded, is_clear};
+use crate::{Image, Px, hash_noise};
 
 /// How a matte's pixels hide a layer's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,7 +171,7 @@ impl<S: AsRef<Image> + Sync> Placed<S> {
     }
 }
 
-/// A layer to draw later (see [`draw_warps`]) that is more than one placement of one picture.
+/// A layer to draw later (see [`super::draw_warps`]) that is more than one placement of one picture.
 pub struct Mixed<S> {
     layer: Placed<S>,
     matte: Option<(Placed<S>, Matte, f32)>,
@@ -208,7 +214,7 @@ impl<S: AsRef<Image>> Mixed<S> {
         !self.cols.is_empty() && self.y.start < rows.end && rows.start < self.y.end
     }
 
-    /// [`Warp::band`].
+    /// [`super::Warp::band`].
     pub(super) fn band<D: Dot>(&self, top: usize, band: &mut [D], width: usize) {
         let left = self.cols.start;
         let mut row = vec![[0.0; 4]; self.cols.len()];
@@ -258,7 +264,10 @@ impl<S: AsRef<Image>> Mixed<S> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use effectcraft_geom::vec2;
+
+    use super::{BlendMode, Image, Mat3, Matte, Mixed, ParallelIterator, Placed, Rect, Sampling, WarpOpts};
+    use crate::warp::{Later, WarpSource, composite_warp_changed, draw_warps, draw_warps_bytes};
 
     const SIZE: (u32, u32) = (160, 110);
 
