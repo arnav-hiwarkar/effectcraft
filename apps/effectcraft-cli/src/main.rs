@@ -159,6 +159,10 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            ROI is off. Native driver settings remain unverified.
                                            --vt-quality-permille: try only vt at this point, keeping the original
                                            bitrate for software fallback. No other helper uses this quality scale.
+                                           Intel bitrate trials accept qsv-lp1 through qsv-lp7 and vaapi-lp1
+                                           through vaapi-lp7. Use std in place of lp for low power off. Higher
+                                           levels request more speed. Bytes may change, controls are unverified
+                                           and the 5% video size guard applies.
                                            --disk-cache: keep rendered layers and encoded frames in DIR, so
                                            the next render can reuse unchanged pictures. Bitrate-controlled
                                            video (including H.264) is reused only as a complete stream.

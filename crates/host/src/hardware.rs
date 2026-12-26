@@ -4,6 +4,7 @@
 //! Native CLI renders can explicitly name trusted executables in preference order.
 //! Normal sessions use [`crate::FileExporter`]. Projects cannot supply programs.
 
+mod intel;
 mod intent;
 #[cfg(target_os = "linux")]
 mod software;
@@ -69,6 +70,7 @@ pub struct VideoAdapter {
     probe: bool,
     provider: Option<VideoProvider>,
     command: Box<dyn Fn() -> Command + Send + Sync>,
+    intel: Option<intel::Trial>,
     vt_points: Option<Vec<Point>>,
     policy: RatePolicy,
     /// Run this encoder program itself instead of a helper.
@@ -92,6 +94,7 @@ impl VideoAdapter {
             probe: false,
             provider: None,
             command: Box::new(command),
+            intel: None,
             vt_points: None,
             policy: RatePolicy::Plain,
             #[cfg(target_os = "linux")]
@@ -173,6 +176,16 @@ impl std::str::FromStr for VideoAdapter {
         }
         if api.eq_ignore_ascii_case("vt-rate-v1") {
             return Self::calibrated_vt(path);
+        }
+        if let Some((name, suffix)) = api.split_once('-')
+            && matches!(VideoProvider::advertised(name), Some(VideoProvider::Qsv | VideoProvider::Vaapi))
+            && let Some(trial) = intel::Trial::parse(suffix)
+        {
+            // Reuse the guarded bitrate path. The literal intent suffix
+            // cannot itself parse as a speed trial.
+            let mut adapter: Self = format!("{name}-intent={path}").parse()?;
+            adapter.intel = Some(trial);
+            return Ok(adapter);
         }
         if let Some(adapter) = Self::software(api, path) {
             return adapter;
@@ -303,6 +316,14 @@ impl VideoHelperEncoder {
             return software.open(r, by, stop, earlier);
         }
         let mut job = self.try_adapter(adapter, r, by, stop)?;
+        if let Some(trial) = adapter.intel {
+            let receipt = job.opened.bridge.as_ref().and_then(|b| b.requested_intel.as_deref());
+            let detail = trial
+                .describe(receipt, job.opened.reorder, adapter.provider == Some(VideoProvider::Qsv))
+                .ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent encoder trial receipt".into()))?;
+            job.description.push_str(", ");
+            job.description.push_str(&detail);
+        }
         job.description.push_str(earlier);
         Ok(Box::new(job))
     }
@@ -333,6 +354,9 @@ impl VideoHelperEncoder {
         if adapter.provider.is_none() && r.bit_depth != 8 {
             return Err(HardwareRefusal::Declined("the unpinned example helper is 8-bit only".into()));
         }
+        if adapter.intel.is_some() && r.quality.is_some() {
+            return Err(HardwareRefusal::Declined("low-power trials require an explicit bitrate".into()));
+        }
         if let Some(points) = &adapter.vt_points {
             return self.open_calibrated_vt(adapter, points, r, by, stop);
         }
@@ -352,10 +376,13 @@ impl VideoHelperEncoder {
         };
         let cqp = plan.and_then(|p| p.cqp);
         let mut command = (adapter.command)();
+        if let Some(trial) = adapter.intel {
+            command.arg(trial.argument());
+        }
         if let Some(q) = self.vt_quality_permille {
             command.arg(format!("--vt-quality-permille={q}"));
         }
-        if adapter.probe
+        if (adapter.probe || adapter.intel.is_some())
             && let Some(provider) = adapter.provider
         {
             command.env("EFFECTCRAFT_HW_PROVIDER", provider.name().to_ascii_lowercase());
@@ -584,5 +611,34 @@ impl Exporter for HardwareExporter {
     }
     fn export_async<'a>(&'a self, job: &'a ExportJob<'a>, progress: &'a mut dyn FnMut(u64, u64) -> bool) -> LocalFuture<'a, Result<ExportResult, String>> {
         self.files.export_with(job, None, Some(&self.hardware), progress)
+    }
+}
+
+#[test]
+fn intel_trials_need_a_supported_api_and_explicit_bitrate() {
+    let path = std::env::current_exe().unwrap();
+    let adapter = |name: &str| format!("{name}={}", path.display()).parse::<VideoAdapter>();
+    for bad in ["qsv-lp0", "vaapi-std8", "nvenc-lp4", "amf-std1", "vt-lp2", "qsv-lp4-intent"] {
+        assert!(adapter(bad).is_err());
+    }
+    let r = HardwareRequest {
+        codec: HardwareCodec::Hevc,
+        bit_depth: 10,
+        quality: Some(70),
+        frames: 30,
+        width: 1920,
+        height: 1080,
+        rate: [30, 1],
+        bitrate_kbps: 8000,
+        keyint: 30,
+        primaries: 1,
+        transfer: 1,
+        matrix: 1,
+    };
+    for name in ["qsv-lp7", "vaapi-std4"] {
+        let mut trial = adapter(name).unwrap();
+        trial.command = Box::new(|| panic!("a quality request must decline before starting the helper"));
+        let encoder = VideoHelperEncoder::from_adapters(vec![trial]).unwrap();
+        assert!(matches!(encoder.open(&r, None), Err(HardwareRefusal::Declined(why)) if why.contains("explicit bitrate")));
     }
 }
