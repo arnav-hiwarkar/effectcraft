@@ -304,6 +304,8 @@ pub struct VideoHelper<'a> {
     shared: Option<Shared>,
     jobs: Jobs,
     state: HashMap<u64, JobState>,
+    // Keep the proof across a pre-dispatch refusal that closes the job.
+    undispatched: Option<u64>,
     vt: Option<vt::Trial>,
     bridge: Option<BridgeReceipt>,
     devices: Vec<Device>,
@@ -379,6 +381,7 @@ impl<'a> VideoHelper<'a> {
             shared,
             jobs: Jobs::new(first),
             state: HashMap::new(),
+            undispatched: None,
             vt: None,
             bridge: None,
             devices: vec![],
@@ -573,7 +576,15 @@ impl<'a> VideoHelper<'a> {
                 input_write_time: Duration::ZERO,
             },
         );
+        self.undispatched = Some(job);
         Ok(Opened { job, surface, codec_config, delay, reorder, hardware, vt_quality_permille, bridge: self.bridge.take() })
+    }
+
+    /// After a failed submit, the caller can discard this session and restart
+    /// only if no input request could have reached the helper. A failed pipe
+    /// write is ambiguous, even if no acknowledgement or packet arrived.
+    pub fn no_input_dispatched(&self, job: u64) -> bool {
+        self.undispatched == Some(job)
     }
 
     /// Send one picture. Waits for a reply when the slot or byte limit is reached.
@@ -609,6 +620,7 @@ impl<'a> VideoHelper<'a> {
                 st.input_write_time = st.input_write_time.saturating_add(start.elapsed());
                 st.input_bytes += u128::from(st.picture.len);
             }
+            self.undispatched = None;
             self.send(&request, self.opts.frame_timeout)
         });
         if matches!(sent, Err(VideoError::Request(_))) {
