@@ -700,10 +700,7 @@ fn grade_params(id: &str, ctx: &EffectCtx) -> Option<Params> {
             p.f[0][0] = 1.0 - f("blend") as f32 / 100.0;
         }
         "ec.generate.fill" => {
-            // Fill Mask / All Masks render on the CPU.
-            if effectcraft_effects::fill_uses_masks(ctx) {
-                return None;
-            }
+            // Both callers preflight mask coverage through catalog::gpu_supported.
             p.u[0] = [7, ctx.params.b("invert") as u32, 0, 0];
             p.f[0] = ctx.params.color("color");
             p.f[1][0] = f("opacity") as f32 / 100.0;
