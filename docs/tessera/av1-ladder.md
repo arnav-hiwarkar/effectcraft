@@ -1,10 +1,18 @@
-# Shared rendering for AV1 WebM bitrate ladders
+# Shared rendering and packet reuse for AV1 WebM outputs
 
 Experimental and off by default. This produces separate WebM files. Segmentation and streaming manifests remain outside the exporter. The changes described here have had source review only. Throughput, memory use, output equivalence and decoded quality are unmeasured.
 
 ## Queue setup
 
-Set `EFFECTCRAFT_AV1_LADDER=1` for a native software queue. Use adjacent AV1 WebM modules on one item, bitrate control at 50 kbps or higher, strict footage, Errors Only logging and fresh absolute paths in one directory. Keep the same clock, crop, channels, profile, keyframe interval and other video settings. Vary the bitrate, output resize and soundtrack. RGB and alpha-only are eligible. Leave split output, Skip Existing, even groups, hardware encoding, GPU rendering, retained video history, storage quotas and overflow folders off.
+Set `EFFECTCRAFT_AV1_LADDER=1` for a native software queue. Use adjacent AV1 WebM modules on one item, strict footage, Errors Only logging and fresh absolute paths in one directory. Keep the same clock, crop, channels, profile, keyframe interval and other video settings. RGB and alpha-only are eligible. Leave split output, Skip Existing, even groups, hardware encoding, GPU rendering, storage quotas and overflow folders off.
+
+| Video mode | What can vary |
+| --- | --- |
+| Target bitrate of at least 50 kbps, no retained history | Bitrate, output resize and soundtrack |
+| Constant quality | Soundtrack only |
+| Retained history with either eligible mode | Soundtrack only, including on a cold cache |
+
+All modes allow distinct delivery names and paths. Quality-mode and cached jobs stop sharing at the first different video recipe. Those jobs may have no live image to give a second encoder.
 
 The Rust entry point `export_av1_ladder` returns the first report and a prefix of private stages. Publish each stage at its own queue slot. Export any remaining suffix normally. Check both the staged count and actual publications, including when Stop or a late destination collision prevents delivery.
 
@@ -13,9 +21,15 @@ The Rust entry point `export_av1_ladder` returns the first report and a prefix o
 - For rates with the same picture as the first output, the normal movie pipeline retains its held pictures and render-ahead. Each encoder borrows the packed picture.
 - With different pictures, sample and weave fields once, then crop once. Resize every output directly from that crop. A smaller first output can precede a larger one. An enlargement may reach twice the cropped width and height. A resize that shrinks one axis while enlarging the other ends the shared run. A matching size with a different active filter needs its own conversion.
 - A distinct follower size and filter gets one set of packed planes, even when other rates intervene. Adjacent frames with the same known renderer key keep the packed inputs across batch boundaries. An unknown key requires fresh rendering.
-- Each bitrate has one continuous AV1 encoder. Every presentation tick advances every surviving encoder, including on a hold or keyframe. The first output encodes before its followers. Followers can run concurrently on existing Rayon workers. The owner accepts packets in queue order, verifies keyframe alignment and handles the original audio and WebM group boundaries.
+- For 8-bit pictures, followers at the leader's size can borrow its widened input planes immediately after a successful encode at the same frame index. Each distinct scaled picture widens once and retains the result through verified holds. Main10 uses its original samples. Geometry, plane length and depth must agree before a follower can consume the words.
+- Each distinct bitrate recipe has one continuous AV1 encoder. Every fresh presentation tick advances every surviving encoder, including on a hold or keyframe. The first output encodes before its followers. Followers can run concurrently on existing Rayon workers. The owner accepts packets in queue order, verifies keyframe alignment and handles the original audio and WebM group boundaries.
+- Quality-mode exports retain parallel closed groups. The exporter opens one encoder for the track description, then starts additional encoders only for uncached ranges. It retires them on replay. A cached target-bitrate stream still has to match in full. A quality-mode edit can combine cached and newly encoded groups.
+- At each original mux boundary, verify one nonempty video block per tick with its expected timestamp, no video discard and a keyframe at the start of the movie. Mux boundaries can split a GOP. A failed range check abandons the private companions. Only a successful export, including the final cache source check, returns stages.
+- Files that differ only in name, destination or audio borrow the first matching stream's video track and packets, even with intervening rates. Recompare the original output modules before sharing. A rate or resize change keeps its own history. The leader's interleaved group contributes only video to this step. Each file selects its own Opus blocks or silence, including any final trim.
 
-The first report counts staged outputs, frame indices with parallel follower dispatch, and additional scaled pictures packed. The last counter excludes the first output's resize and unscaled inputs. Dispatch counts cannot establish simultaneous execution or speedup.
+- When the first output already has matching Opus, use its audio packets. Otherwise an adjacent run of identical active Opus settings shares its first follower's encoder, even across video rates. Match channel count, application and target bitrate on the common 48 kHz clock. A silent file or changed recipe ends that run. Different runs can encode concurrently. Only a prefix survives a failed write, so no copy can outlive its audio source.
+
+The first report counts staged outputs, outputs reusing AV1 packets, frame indices with parallel follower dispatch, and additional scaled pictures packed. The last counter excludes the first output's resize and unscaled inputs. The follower Opus reuse counter counts each additional file written with a nonempty group from another follower, including work later discarded. Dispatch counts cannot establish simultaneous execution or speedup.
 
 ## Opt-in single-image super-resolution
 
@@ -31,11 +45,17 @@ Count pre-encode back-projection passes in the first report. A pass can leave fl
 
 Admission stops at the first incompatible output, after 15 followers, or when the estimated additional working set exceeds one quarter of available memory, capped at 320 MiB. Unknown free memory uses that cap. Each encoder pays for its own padded working set. The first user of each distinct resize pays for its float scratch, including the intermediate surface on large bicubic reductions. Prefix removal releases unused planes before their permits.
 
+All files sharing a stream borrow the original packet storage through the last write in that group. Only distinct non-leader video histories reserve extra encoder and mux capacity. At UHD the existing estimate for one additional unchanged-size encoder is 316.4 MiB. With a 320 MiB cap even a second one can send the remaining files back through a full render. A failed stream ends the prefix at its first dependent file. Later copies of earlier streams retry in queue order.
+
 Worker admission is nonblocking. A single worker, a refused grant or low packet headroom falls back to serial encoding. Parallel batches divide unused space in the 64 MiB follower video group before dispatch. An unexpectedly large packet can exceed its share. An encoder, packet, credit or write failure discards that stage and all later stages, including any speculative encoding. Those jobs may incur a second render. Audio, file buffers, codec internals and the first output have separate costs. Slow storage can delay cancellation.
 
 ## How to challenge a 10× claim
 
 Compare the whole queue against both ordinary continuous exports and the prior ladder on identical inputs, hardware, thread counts and cache state. Include fallback, audio, final writes, publication and cleanup. Alternate run order. Record per-scene wall time, peak resident memory, footage requests, scaled picture counts, parallel dispatches, staged and published counts, worst regression and geometric mean. Separate cold and warm runs.
+
+For constant quality, use one and four workers with moving image sequences. Require one source request per tick, preserved parallel GOP scheduling and eleven private copies before a mismatched quantizer. Repeat with retained history and compare cold, warm and edited runs to independent files. Move the edit between the first group, a middle group and the short tail. Measure encoder construction separately on warm hits. With a silent leader, switch audio channels and applications across runs of repeated settings and check the final partial Opus packet. These controls are authored and unrun.
+
+For a single bitrate with twelve soundtracks, compare against the prior ladder and twelve serial exports separately. Count all retries. The most favorable case is a tight encoder budget with expensive matte and shutter rendering. A 10× improvement over twelve equal serial passes requires the eleven additional soundtracks and file deliveries to add less than 20% of one pass. First reproduce a silent copy of an audible leader, a distinct rate with two audio variants and a second copy of the leader. Require byte agreement with independent exports and compare the Opus tail. Repeat with one worker and zero spare follower mux bytes. The first new rate must stop the batch even if later files match the leader. These are unrun controls.
 
 Twelve rates at one additional resolution can reduce twelve follower conversions to one per changing picture. The codec still processes twelve histories. If conversion were the only improvement, a 12× reduction in that stage would require at least 98.2% of the old wall time in that stage to reach 10× overall. Measure rendering, scaling, encoding and storage separately before attributing any win. In a conventional ladder with one rate per distinct size, conversion sharing alone saves nothing.
 
@@ -43,7 +63,7 @@ Twelve rates at one additional resolution can reduce twelve follower conversions
 | --- | --- |
 | Demo, title, held cards | Count packs across holds and a hard cut. A stale picture or missing presentation tick fails. |
 | Moving noise, footage, precomps | Compare one source pass and every output against its own continuous reference through several keyframes. Test the smallest output first. |
-| Heavy effects, 4K | Compare an expensive common draw with cheap renders. Include declined suffixes and memory pressure. |
+| Heavy effects, 4K | Compare a track matte with and without shutter blur, Screen, small adjustment layers, expression rigs and a plain draw. Include declined suffixes and memory pressure. |
 | Odd sizes, 10-bit, matte | Cross both filters at one size. Compare full files and independently decoded planes, timing, colour and keyframes. |
 | Audio | Mix silent, identical and distinct Opus recipes at fractional frame rates. Check end trim and interleave. |
 | Failure controls | Exercise one worker, denied mux credits, Stop, short writes and destination collisions. Check cleanup and publication order. |

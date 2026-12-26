@@ -269,6 +269,48 @@ impl FootageSource for Reads {
 }
 
 #[test]
+fn silent_leader_reuses_adjacent_opus_packets_through_an_off_grid_tail() {
+    use effectcraft_export::export_av1_ladder;
+
+    let dir = tempfile::tempdir().unwrap();
+    let tone = dir.path().join("audio.wav");
+    write_tone(&tone, 1.2);
+    let (source, id) = project(Some(&tone));
+    let media = MediaPool::new();
+    let rate = FrameRate::FPS_29_97;
+    let settings = RenderSettings {
+        frame_rate: Some(rate),
+        time_span: TimeSpan::Custom { start: rate.tick_of(1), end: rate.tick_of(8) + Tick::from_units(17, 48_000) },
+        ..Default::default()
+    };
+    let mut silent = webm(&OutputModule::for_format(OutputFormat::Av1));
+    silent.audio = AudioOutput::Off;
+    silent.keyframe_interval = 3;
+    let mono = OutputModule { audio: AudioOutput::On, ..silent.clone() };
+    let low = OutputModule { audio: AudioOutput::Auto, bitrate_kbps: 100, audio_sample_rate: 44_100, ..mono.clone() };
+    let stereo = OutputModule { audio_channels: 2, opus_bitrate_kbps: 64, ..mono.clone() };
+    let music = OutputModule { opus_application: OpusApplication::Audio, ..mono.clone() };
+    let outputs = [&mono, &low, &silent, &stereo, &stereo, &music, &mono, &mono];
+    for workers in [1, 3] {
+        rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap().install(|| {
+            let path = dir.path().join(format!("master-{workers}.webm"));
+            let paths: Vec<_> = (0..outputs.len()).map(|i| dir.path().join(format!("sound-{workers}-{i}.webm"))).collect();
+            let targets: Vec<_> = outputs.into_iter().zip(&paths).map(|(o, p)| (o, p.to_str().unwrap())).collect();
+            let leader = job((&source, id), &media, &settings, &silent, &path);
+            let (report, stages) = block_on(export_av1_ladder(&leader, &targets, &mut |_| true)).unwrap();
+            assert_eq!(stages.len(), targets.len());
+            assert!(report.timing.encoder.contains("follower Opus groups reused"));
+            for (stage, (output, path)) in stages.into_iter().zip(targets) {
+                stage.publish(None).unwrap();
+                let solo = Path::new(path).with_extension("reference.webm");
+                export(&job((&source, id), &media, &settings, output, &solo), &mut |_| true).unwrap();
+                assert!(fs::read(path).unwrap() == fs::read(solo).unwrap(), "soundtrack drift at {path}");
+            }
+        });
+    }
+}
+
+#[test]
 fn ladder_shares_one_opus_mix_across_rates_but_keeps_distinct_recipes() {
     use effectcraft_export::export_av1_ladder;
     use effectcraft_export::render_queue::{Resize, ResizeQuality};

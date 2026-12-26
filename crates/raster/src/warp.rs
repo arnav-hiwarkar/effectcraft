@@ -137,6 +137,11 @@ fn shutter_runs(matrices: &[Mat3]) -> impl Iterator<Item = (&Mat3, usize)> {
         .map(|run| (&run[0], run.len()))
 }
 
+// The affine bottom row alone does not rule out overflow in inverse cofactors.
+fn finite_affine(m: &Mat3) -> bool {
+    m.is_affine() && m.0.iter().flatten().all(|x| x.is_finite())
+}
+
 impl<'a> WarpSource<'a> {
     pub fn new(src: &'a Image) -> Self {
         Self { src, clear: None, reduced: Vec::new() }
@@ -217,12 +222,11 @@ impl<'a> WarpSource<'a> {
         }
         let mut poses = Vec::with_capacity(matrices.len());
         let mut bounds = [0; 4];
-        let affine = |m: &Mat3| m.is_affine() && m.0.iter().flatten().all(|x| x.is_finite());
         for (m, count) in shutter_runs(matrices) {
-            if !affine(m) {
+            if !finite_affine(m) {
                 return None;
             }
-            let mut inv = m.inverse().filter(affine)?;
+            let mut inv = m.inverse().filter(finite_affine)?;
             let limit = f64::MAX / (4.0 * f64::from(u32::MAX));
             if !inv.0.iter().flatten().all(|v| v.abs() <= limit) {
                 return None;
@@ -232,7 +236,7 @@ impl<'a> WarpSource<'a> {
                 continue;
             }
             let depth = warp_level(m, &mut inv, self.src.width, self.src.height);
-            if !affine(&inv) {
+            if !finite_affine(&inv) {
                 return None;
             }
             let skip_clear = ClearTiles::use_for(sampling, &inv, at.cols.len(), at.y.len());
@@ -285,16 +289,17 @@ impl<'a> WarpSource<'a> {
                 || (vec![[0.0; 4]; right - left], Vec::new()),
                 |(scratch, spans), (i, dst)| {
                     let y = top + i;
+                    let mut changed = RowSpan::NONE;
                     for (range, row, count) in &rows {
                         if range.contains(&y) {
                             let touched = row.draw(y, scratch, left, &ShutterSum { weight, count: *count });
-                            touched.record(spans);
+                            changed.record(touched, spans);
                         }
                     }
                     // Each filtered contribution has been added in shutter order.
                     // Blend each union interval once in absolute coordinates.
-                    let mut changed = [0; 4];
-                    RowSpan::visit_union(spans, |a, b| {
+                    let mut bounds = [0; 4];
+                    changed.visit_union(spans, |a, b| {
                         let sum = &mut scratch[a - left..b - left];
                         let out = &mut dst[a - ox..b - ox];
                         Image::blend_span(out, sum, (a, y), opts.mode, opts.opacity, opts.seed);
@@ -302,9 +307,9 @@ impl<'a> WarpSource<'a> {
                             crate::quantize_row(out, l);
                         }
                         sum.fill([0.0; 4]);
-                        changed = union(changed, [a, y, b, y + 1]);
+                        bounds = union(bounds, [a, y, b, y + 1]);
                     });
-                    changed
+                    bounds
                 },
             )
             .reduce(|| [0; 4], union)
@@ -321,10 +326,10 @@ impl<'a> WarpSource<'a> {
         let mut bounds = [0; 4];
         let mut samples = Vec::with_capacity(matrices.len());
         for (m, count) in shutter_runs(matrices) {
-            if !m.is_affine() || !m.0.iter().flatten().all(|v| v.is_finite()) {
+            if !finite_affine(m) {
                 return None;
             }
-            let inv = m.inverse().filter(Mat3::is_affine)?;
+            let inv = m.inverse().filter(finite_affine)?;
             // Allow headroom for both coordinates, translation and row
             // stepping. Finite inputs alone do not ensure a finite inverse.
             let limit = f64::MAX / (4.0 * f64::from(u32::MAX));
@@ -358,7 +363,7 @@ impl<'a> WarpSource<'a> {
         let k = 1.0 / matrices.len() as f32;
         for (m, mut inv, Landing { x, y, cols }, count) in samples {
             let (img, tiles) = self.level(m, &mut inv);
-            if !inv.is_affine() {
+            if !finite_affine(&inv) {
                 return None;
             }
             let opacity = if matrices.len() == 1 { opts.opacity } else { 1.0 };
@@ -573,14 +578,18 @@ fn sample_bilinear_fast(img: &Image, clear: &ClearTiles, x: f64, y: f64) -> Opti
 /// Index range `[lo, hi)` of `i` in `0..n` for which `p0 + i·s` may lie in `[min, max]`
 /// (conservative by one step on each side; callers still check per pixel).
 fn span(p0: f64, s: f64, min: f64, max: f64, n: usize) -> (usize, usize) {
-    if !p0.is_finite() || !s.is_finite() {
-        return (0, n);
+    if !p0.is_finite() || !s.is_finite() || n == 0 {
+        return (0, 0);
     }
-    if s.abs() < 1e-12 {
-        // Nearly vertical transforms can cross the sampling edge many
-        // columns from the origin. Use the same arithmetic as Line::place.
-        let last = p0 + s * n.saturating_sub(1) as f64;
-        return if p0.max(last) < min || p0.min(last) > max { (0, 0) } else { (0, n) };
+    if s == 0.0 {
+        return if p0 >= min && p0 <= max { (0, n) } else { (0, 0) };
+    }
+    // Near a quarter turn, a tiny step can still cross the edge of a wide
+    // row. When one step is close to the rounding error at either boundary,
+    // compare the two actual endpoints and let Line::sample check the taps.
+    if s.abs() <= (4.0 * f64::EPSILON * min.abs().max(max.abs())).max(1e-12) {
+        let last = p0 + s * (n - 1) as f64;
+        return if p0.max(last) >= min && p0.min(last) <= max { (0, n) } else { (0, 0) };
     }
     let (a, b) = ((min - p0) / s, (max - p0) / s);
     let (a, b) = if a < b { (a, b) } else { (b, a) };
@@ -598,10 +607,17 @@ struct RowSpan {
 
 impl RowSpan {
     const NONE: RowSpan = RowSpan { a: usize::MAX, b: 0 };
-
-    fn include(&mut self, other: Self) {
+    /// Absorb an empty, touching or overlapping span. Leave a gap to the caller.
+    fn include(&mut self, other: Self) -> bool {
+        if other.a >= other.b {
+            return true;
+        }
+        if self.a < self.b && (self.b < other.a || other.b < self.a) {
+            return false;
+        }
         self.a = self.a.min(other.a);
         self.b = self.b.max(other.b);
+        true
     }
 
     #[inline(always)]
@@ -610,36 +626,31 @@ impl RowSpan {
         self.b = x + 1;
     }
 
-    // Nearby shutter poses usually overlap. Keep that case to one span.
-    fn record(self, spans: &mut Vec<Self>) {
-        if self.a >= self.b {
-            return;
-        }
-        if let Some(last) = spans.last_mut()
-            && self.a <= last.b
-            && last.a <= self.b
-        {
-            last.include(self);
-        } else {
-            spans.push(self);
+    // The usual overlapping shutter needs no additional allocation.
+    fn record(&mut self, next: Self, spans: &mut Vec<Self>) {
+        if !self.include(next) {
+            spans.push(*self);
+            *self = next;
         }
     }
 
     // Sort only the support, after all rounded additions in shutter order.
     // A returning pose can bridge two previously disjoint spans.
-    fn visit_union(spans: &mut Vec<Self>, mut visit: impl FnMut(usize, usize)) {
-        spans.sort_unstable_by_key(|s| s.a);
-        let mut sorted = spans.drain(..);
-        let Some(mut current) = sorted.next() else { return };
-        for next in sorted {
-            if next.a > current.b {
-                visit(current.a, current.b);
-                current = next;
-            } else {
-                current.b = current.b.max(next.b);
+    fn visit_union(mut self, spans: &mut Vec<Self>, mut visit: impl FnMut(usize, usize)) {
+        if !spans.is_empty() {
+            spans.push(self);
+            spans.sort_unstable_by_key(|s| s.a);
+            self = Self::NONE;
+            for next in spans.drain(..) {
+                if !self.include(next) {
+                    visit(self.a, self.b);
+                    self = next;
+                }
             }
         }
-        visit(current.a, current.b);
+        if self.a < self.b {
+            visit(self.a, self.b);
+        }
     }
 }
 
@@ -989,7 +1000,7 @@ impl<S: AsRef<Image>> Warp<S> {
             reduced = Some(half(reduced.as_ref().unwrap_or(img)));
         }
         // (once the inverse is the smaller size's: an extreme one may overflow on the way)
-        if !inv.is_affine() {
+        if !finite_affine(&inv) {
             return Planned::Now(src);
         }
         let clear = ClearTiles::use_for(opts.sampling, &inv, cols.len(), y.len()).then(|| match &reduced {
@@ -1005,6 +1016,12 @@ impl<S: AsRef<Image>> Warp<S> {
     /// Whether a warp by `m` puts its source's pixels over the ones below as they are.
     pub fn is_copy(m: &Mat3, opts: &WarpOpts) -> bool {
         opts.mode == BlendMode::Normal && opts.opacity >= 1.0 && is_whole_shift(m)
+    }
+
+    /// Whether all destination writes fit in a half-open canvas rectangle.
+    /// The interpolation origin can lie outside it.
+    pub fn writes_inside(&self, [x0, y0, x1, y1]: [u32; 4]) -> bool {
+        self.cols.start >= x0 as usize && self.y.start >= y0 as usize && self.cols.end <= x1 as usize && self.y.end <= y1 as usize
     }
 
     /// Bytes of the source it keeps.
@@ -1122,13 +1139,25 @@ fn bytes_row(warp: &AffineRow<'_>, bytes: &Bytes, y: usize, left: usize, row: &m
 /// of them on all of `dst` in turn; but a row is finished before the next ones are begun, so `dst`
 /// goes through memory once instead of once for each warp.
 pub fn draw_warps<S: AsRef<Image> + Sync>(dst: &mut Image, warps: &[Warp<S>]) {
-    draw_bands(&mut dst.data, dst.width as usize, (0, 0), warps, |_| ());
+    draw_warps_at(dst, (0, 0), warps);
+}
+
+/// Composite onto an existing window of a larger canvas. Keep the original
+/// coordinates for interpolation and dissolve noise across successive draws.
+pub fn draw_warps_at<S: AsRef<Image> + Sync>(dst: &mut Image, (x, y): (u32, u32), warps: &[Warp<S>]) {
+    draw_bands(&mut dst.data, dst.width as usize, (x as usize, y as usize), warps, |_| ());
 }
 
 /// [`draw_warps`] on a canvas of bytes, `width` to a row, for warps that all draw them
 /// ([`Warp::draws_bytes`]). With `to`, the canvas becomes the bytes of the image it was.
 pub fn draw_warps_bytes<S: AsRef<Image> + Sync>(dst: &mut [[u8; 4]], width: u32, warps: &[Warp<S>], to: Option<Pack>) {
-    draw_bands(dst, width as usize, (0, 0), warps, |band| {
+    draw_warps_bytes_at(dst, width, (0, 0), warps, to);
+}
+
+/// Like [`draw_warps_at`] for byte-quantized layers. Only convert with
+/// `to` on the final pass, since later layers need premultiplied bytes.
+pub fn draw_warps_bytes_at<S: AsRef<Image> + Sync>(dst: &mut [[u8; 4]], width: u32, (x, y): (u32, u32), warps: &[Warp<S>], to: Option<Pack>) {
+    draw_bands(dst, width as usize, (x as usize, y as usize), warps, |band| {
         if let Some(to) = to {
             to.convert(band);
         }
@@ -1759,6 +1788,27 @@ mod tests {
     }
 
     #[test]
+    fn nearly_parallel_spans_keep_edge_crossings_in_both_directions() {
+        let n = 4097;
+        for (p0, step) in [(-1.0 - 2e-9, 9e-13), (18.0 + 2e-9, -9e-13)] {
+            let (lo, hi) = span(p0, step, -1.0, 18.0, n);
+            let hits = (0..n).filter(|i| (-1.0..=18.0).contains(&(p0 + step * *i as f64)));
+            assert!(hits.clone().next().is_some());
+            for i in hits {
+                assert!((lo..hi).contains(&i));
+            }
+        }
+    }
+
+    #[test]
+    fn a_finite_transform_with_an_overflowed_inverse_declines_isolation() {
+        let src = test_image(3, 5, 9);
+        let m = Mat3([[1.0, 1e155, -1e155], [0.0, 1e155, -1e155], [0.0, 0.0, 1.0]]);
+        let mut source = WarpSource::new(&src);
+        assert!(source.isolated((17, 13), &[Mat3::IDENTITY, m], &WarpOpts::default()).is_none());
+    }
+
+    #[test]
     fn rows_far_off_the_source_draw_nothing() {
         let src = Image { width: 2, height: 2, data: vec![[1.0; 4]; 4] };
         let far = 66f64.exp2();
@@ -2300,19 +2350,19 @@ mod tests {
     #[test]
     fn returning_shutter_spans_visit_each_touched_column_once_and_leave_gaps() {
         let mut spans = Vec::new();
+        let mut current = RowSpan::NONE;
         let mut expected = [false; 257];
         for (a, b) in [(209, 230), (17, 21), (46, 52), (19, 50), (0, 0), (200, 211), (256, 257)] {
-            RowSpan { a, b }.record(&mut spans);
+            current.record(RowSpan { a, b }, &mut spans);
             expected[a..b].fill(true);
         }
         let mut seen = [false; 257];
-        RowSpan::visit_union(&mut spans, |a, b| {
+        current.visit_union(&mut spans, |a, b| {
             assert!(!seen[a..b].contains(&true));
             seen[a..b].fill(true);
         });
         assert_eq!(seen, expected);
-        RowSpan::NONE.record(&mut spans);
-        RowSpan::visit_union(&mut spans, |_, _| panic!("stale shutter row"));
+        RowSpan::NONE.visit_union(&mut spans, |_, _| panic!("stale shutter row"));
     }
 
     #[test]
@@ -2451,6 +2501,35 @@ mod tests {
                 expected.blend_from(&sum, mode, opts.opacity, opts.seed);
                 assert!(source.blend_shutter(&mut actual, &poses, &opts));
                 assert!(actual.data.iter().zip(&expected.data).all(|(p, q)| p.map(f32::to_bits) == q.map(f32::to_bits)), "{mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn disjoint_and_bridged_shutter_spans_match_a_full_odd_canvas() {
+        let src = test_image(27, 9, 51);
+        let pose = |x, y, angle, sx| Mat3::translate(vec2(x, y)) * Mat3::rotate_deg(angle) * Mat3::scale(vec2(sx, 1.0));
+        let poses = [
+            pose(60.0, 5.0, 0.0, 1.0),
+            pose(16.0, 5.0, 0.0, 1.0),
+            pose(38.0, 5.0, 0.0, 1.0), // joins the two earlier runs
+            pose(183.5, 9.75, 89.999999, 1.0),
+            pose(145.5, 45.25, 37.0, -1.5),
+            pose(199.0, 82.5, -17.0, 0.2),
+            pose(-50.0, -30.0, 0.0, 1.0),
+        ];
+        for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
+            let mut sum = Image::new(201, 87);
+            for m in &poses {
+                accumulate_warp(&mut sum, &src, m, sampling, 1.0 / poses.len() as f32);
+            }
+            for mode in [BlendMode::Screen, BlendMode::Dissolve] {
+                let opts = WarpOpts { sampling, mode, opacity: 0.78, seed: 29, clip: None };
+                let mut expected = test_image(201, 87, 71);
+                let mut actual = expected.clone();
+                expected.blend_from(&sum, mode, opts.opacity, opts.seed);
+                assert!(WarpSource::new(&src).blend_shutter(&mut actual, &poses, &opts));
+                assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{mode:?} {sampling:?}");
             }
         }
     }
