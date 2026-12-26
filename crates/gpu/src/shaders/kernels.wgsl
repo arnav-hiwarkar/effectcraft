@@ -213,8 +213,13 @@ fn blend_beside(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let body_mode = P.u[0].x;
     let ring_mode = P.u[0].y;
-    let i = (gid.y * P.u[0].w + gid.x) * 4u;
-    let d = vec4<f32>(data[i], data[i + 1u], data[i + 2u], data[i + 3u]);
+    // A zero stride means the isolated stack is still transparent.
+    // The dummy storage binding must never be read in that case.
+    var d = vec4<f32>(0.0);
+    if (P.u[0].w != 0u) {
+        let i = (gid.y * P.u[0].w + gid.x) * 4u;
+        d = vec4<f32>(data[i], data[i + 1u], data[i + 2u], data[i + 3u]);
+    }
     let body = textureLoad(src, p, 0);
     let ring = textureLoad(aux, p, 0);
     if (body.w <= 0.0 && ring.w <= 0.0 && !is_stencil(body_mode)) {

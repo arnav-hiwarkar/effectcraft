@@ -220,21 +220,23 @@ pub fn knockout(e: &mut Enc, canvas: &GpuImage, shape: &GpuImage) -> GpuImage {
 
 /// `styles::blend_beside_body`: the placed body and outside-Stroke ring shares, each blended
 /// against `backdrop` in its own mode and combined where they share a pixel.
+/// An isolated body and stroke without exterior passes start over black.
 pub fn blend_beside(
     e: &mut Enc,
-    backdrop: &GpuImage,
+    backdrop: Option<&GpuImage>,
     body: &GpuImage,
     ring: &GpuImage,
     (body_mode, ring_mode): (BlendMode, BlendMode),
     seed: u32,
     origin: [u32; 2],
 ) -> GpuImage {
-    let (rows, stride) = e.image_rows(backdrop);
+    let rows = backdrop.map(|img| e.image_rows(img));
+    let (data, stride) = rows.as_ref().map_or((None, 0), |(buf, stride)| (Some(buf), *stride));
     let mut p = Params::default();
     p.u[0] = [mode_id(body_mode), mode_id(ring_mode), seed, stride];
     p.u[1][..2].copy_from_slice(&origin);
-    let out = e.scratch(backdrop.width, backdrop.height);
-    e.pixels("blend_beside", &p, body, Some(ring), &out, Some(&rows));
+    let out = e.scratch(body.width, body.height);
+    e.pixels("blend_beside", &p, body, Some(ring), &out, data);
     out
 }
 

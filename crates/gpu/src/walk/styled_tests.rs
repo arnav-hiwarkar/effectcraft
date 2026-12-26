@@ -78,3 +78,25 @@ fn distant_exterior_declines_the_entire_stack_before_installing_local_warps() {
     assert!(plan_stack((193, 109), body.at.matrices.len(), &mut passes, &mut body).is_none());
     assert!(body.local.is_empty() && passes.iter().all(|(pass, _)| pass.local.is_empty()));
 }
+
+#[test]
+fn isolated_stroke_without_a_shadow_matches_explicit_clear_rows() {
+    let Some(gpu) = gpu() else { return };
+    let g = gpu.context();
+    let mut e = Enc::new(g);
+    let src = g.upload_image(&pattern(3, 29, 19)).unwrap();
+    let ring = g.upload_image(&pattern(9, 33, 21)).unwrap();
+    let body = part(&src, 26.375, 11.75);
+    let clear = e.zeros(73, 45);
+    for mode in [BlendMode::Screen, BlendMode::Dissolve, BlendMode::Normal] {
+        let passes = [(part(&ring, 24.375, 10.75), styles::PassBlend { mode, coverage: styles::PassCoverage::BodyGap })];
+        let reference = warp_stack(&mut e, clear.clone(), &passes, &body, 0, BlendMode::Normal, None);
+        let implicit = warp_stack(&mut e, clear.clone(), &passes, &body, 0, BlendMode::Normal, Some((&clear, [0, 0])));
+        let want = e.download(&reference).unwrap();
+        let got = e.download(&implicit).unwrap();
+        assert!(want.data.iter().any(|p| p[3] > 0.0));
+        for (i, (p, q)) in want.data.iter().zip(&got.data).enumerate() {
+            assert_eq!(p.map(f32::to_bits), q.map(f32::to_bits), "pixel {i}, {mode:?}");
+        }
+    }
+}

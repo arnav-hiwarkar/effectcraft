@@ -877,9 +877,13 @@ fn warp_stack(
     isolated: Option<(&GpuImage, [u32; 2])>,
 ) -> GpuImage {
     let mut beside = None;
+    let mut clear_backdrop = isolated.is_some();
     for (pass, blend) in passes {
         match blend.coverage {
-            styles::PassCoverage::Own => img = pass.warp(e, img, sample, blend.mode),
+            styles::PassCoverage::Own => {
+                img = pass.warp(e, img, sample, blend.mode);
+                clear_backdrop = false;
+            }
             styles::PassCoverage::BodyGap => beside = Some((pass, blend.mode)),
         }
     }
@@ -891,7 +895,8 @@ fn warp_stack(
             };
             let placed_body = body.warp(e, clear.clone(), sample, BlendMode::Normal);
             let placed_ring = pass.warp(e, clear, sample, BlendMode::Normal);
-            ops::blend_beside(e, &img, &placed_body, &placed_ring, (body_mode, mode), body.at.seed, origin)
+            let backdrop = (!clear_backdrop).then_some(&img);
+            ops::blend_beside(e, backdrop, &placed_body, &placed_ring, (body_mode, mode), body.at.seed, origin)
         }
         None => body.warp(e, img, sample, body_mode),
     }
