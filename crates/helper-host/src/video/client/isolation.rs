@@ -53,7 +53,7 @@ impl Adapter {
         for arg in cmd.get_args() {
             arg.hash(&mut key);
         }
-        for name in ["EFFECTCRAFT_HW_RATE", "EFFECTCRAFT_HW_BFRAMES", "EFFECTCRAFT_NVENC_TRIAL"] {
+        for name in ["EFFECTCRAFT_HW_RATE", "EFFECTCRAFT_HW_BFRAMES", "EFFECTCRAFT_NVENC_TRIAL", "EFFECTCRAFT_VAAPI_ASYNC", "EFFECTCRAFT_VT_ASYNC_DEPTH"] {
             setting(cmd, name).hash(&mut key);
         }
         Ok(Self { installation, settings: key.finish() })
@@ -74,15 +74,12 @@ impl Adapter {
         // layout, colour and optional controls. Only the job number is transient.
         self.settings.hash(&mut key);
         serde_json::to_vec(&(device, open)).map_err(|e| VideoError::Request(e.to_string()))?.hash(&mut key);
-        let plan = key.finish();
-        if blocklist::recently_refused(plan) {
-            return Err(VideoError::CachedUnsupported);
-        }
+        let plan = blocklist::begin_probe(key.finish()).ok_or(VideoError::CachedUnsupported)?;
         Ok(Probe { block_id, plan })
     }
 }
 
 pub(super) struct Probe {
     pub block_id: String,
-    pub plan: u64,
+    pub plan: blocklist::ProbeTicket,
 }
