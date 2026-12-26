@@ -33,6 +33,74 @@ fn scalar(rgba: &[u8], w: usize, h: usize, scale: f32) -> Planes<u16> {
     p
 }
 
+fn assert_fitted(img: &crate::Image, bg: [f32; 3], w: u32, h: u32) {
+    let (iw, ih) = (img.width, img.height);
+    for dither in [false, true] {
+        let source = if dither { img.to_rgba8_over_dithered(bg) } else { img.to_rgba8_over(bg) };
+        let mut fitted = vec![0; (w * h * 4) as usize];
+        for y in 0..h.min(ih) {
+            let n = (4 * w.min(iw)) as usize;
+            fitted[(4 * y * w) as usize..][..n].copy_from_slice(&source[(4 * y * iw) as usize..][..n]);
+        }
+        for codes in [Codes420::Eight, Codes420::Ten] {
+            let mode = Yuv420 { codes, dither };
+            let frame = mode.over_pairs_fitted(img, bg, w, h).expect("supported fitted frame");
+            let widen = |plane: Vec<u8>| plane.into_iter().map(u16::from).collect::<Vec<_>>();
+            let actual = match (codes, frame) {
+                (Codes420::Eight, Frame420::Bits8(p)) => Planes { y: widen(p.y), u: widen(p.u), v: widen(p.v) },
+                (Codes420::Ten, Frame420::Bits10(p)) => p,
+                _ => panic!("wrong fitted output depth"),
+            };
+            let expected = scalar(&fitted, w as usize, h as usize, if codes == Codes420::Ten { 4.0 } else { 1.0 });
+            assert_eq!(actual, expected, "{iw}×{ih} to {w}×{h} {mode:?}");
+        }
+    }
+}
+
+#[test]
+fn constant_runs_preserve_both_rows_interior_alpha_edits_and_fractional_dither() {
+    let mut img = crate::Image::new(320, 5);
+    let bg = [1.0, 0.0, 0.0];
+    let colours = [
+        [166.0 / 255.0, 168.0 / 255.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0, 1.0],
+        [0.0; 4],
+        [0.5, 0.5, 0.5, 1.0],
+        [0.0, 1.0, 0.0, 1.0],
+    ];
+    for (row, colour) in img.data.chunks_exact_mut(320).zip(colours) {
+        row.fill(colour);
+    }
+    // Both endpoints still match. The edit affects only alpha on the lower
+    // row. The grey band needs the hash even though every input pixel agrees.
+    img.data[320 + 128 + 85][3] = 0.5;
+    for (w, h) in [(320, 5), (319, 4), (384, 6)] {
+        assert_fitted(&img, bg, w, h);
+    }
+}
+
+#[test]
+fn flat_uhd_rows_need_less_than_a_tenth_of_the_quantizations_of_edited_rows() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut img = crate::Image::filled(3840, 3, [0.0, 0.0, 1.0, 1.0]);
+    let count = |img: &crate::Image| {
+        let calls = AtomicUsize::new(0);
+        let planes = super::over_pairs(img, [0.0; 3], true, (3840, 3), |x| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            crate::whole(x + 0.5) as u8
+        });
+        let mode = Yuv420 { codes: Codes420::Eight, dither: true };
+        assert_eq!(Frame420::Bits8(planes), mode.over(img, [0.0; 3]));
+        calls.into_inner()
+    };
+    let flat = count(&img);
+    for run in img.data.chunks_exact_mut(128) {
+        run[83][0] = 1.0;
+    }
+    assert!(10 * flat < count(&img));
+}
+
 #[test]
 fn fitted_float_runs_match_scalar_with_black_padding_and_partial_cells() {
     let bg = [0.8, 0.23, 0.41];
@@ -49,26 +117,7 @@ fn fitted_float_runs_match_scalar_with_black_padding_and_partial_cells() {
             img.data[127][3] = f32::NAN;
             img.data[128] = [0.0, 0.0, 1.0, 1.0];
         }
-        for dither in [false, true] {
-            let source = if dither { img.to_rgba8_over_dithered(bg) } else { img.to_rgba8_over(bg) };
-            let mut fitted = vec![0; (w * h * 4) as usize];
-            for y in 0..h.min(ih) {
-                let n = (4 * w.min(iw)) as usize;
-                fitted[(4 * y * w) as usize..][..n].copy_from_slice(&source[(4 * y * iw) as usize..][..n]);
-            }
-            for codes in [Codes420::Eight, Codes420::Ten] {
-                let mode = Yuv420 { codes, dither };
-                let frame = mode.over_pairs_fitted(&img, bg, w, h).expect("supported fitted frame");
-                let widen = |plane: Vec<u8>| plane.into_iter().map(u16::from).collect::<Vec<_>>();
-                let actual = match (codes, frame) {
-                    (Codes420::Eight, Frame420::Bits8(p)) => Planes { y: widen(p.y), u: widen(p.u), v: widen(p.v) },
-                    (Codes420::Ten, Frame420::Bits10(p)) => p,
-                    _ => panic!("wrong fitted output depth"),
-                };
-                let expected = scalar(&fitted, w as usize, h as usize, if codes == Codes420::Ten { 4.0 } else { 1.0 });
-                assert_eq!(actual, expected, "{iw}×{ih} to {w}×{h} {mode:?}");
-            }
-        }
+        assert_fitted(&img, bg, w, h);
     }
 }
 
