@@ -323,6 +323,9 @@ mod tests {
             let copied = after.staging_writes - before.staging_writes;
             assert_eq!(after.padding, before.padding, "tight semiplanar patches have no planar word padding");
             assert!(copied > 0 && copied < after.map_bytes - before.map_bytes);
+            assert_eq!(after.surface.staging_payload - before.surface.staging_payload, copied);
+            assert_eq!(after.surface.host_payload, before.surface.host_payload);
+            assert_eq!(after.surface.copy_bytes() - before.surface.copy_bytes(), 2 * u128::from(copied));
         }
     }
 

@@ -80,6 +80,8 @@ fn two_pinned_leases_leave_room_for_resized_copies_without_chroma_padding() {
         assert_eq!(after.staging_writes - before.staging_writes, active);
         assert_eq!(after.copied_surface_frames - before.copied_surface_frames, 1);
         assert_eq!(after.copied_surface_bytes - before.copied_surface_bytes, active);
+        assert_eq!(after.surface, before.surface);
+        assert_eq!(after.temporary_surface.copy_bytes() - before.temporary_surface.copy_bytes(), 4 * u128::from(active));
         assert_eq!(after.host_writes - before.host_writes, active);
         assert_eq!(after.host_reads - before.host_reads, active);
     }
@@ -184,6 +186,10 @@ fn planar_resize_preserves_odd_chroma_and_maps_only_the_output() {
             let got = pending.finish().unwrap();
             let after = *pipe.traffic.lock().unwrap();
             assert_eq!(after.map_bytes - before.map_bytes, span);
+            assert_eq!(after.resized_planar.map_bytes - before.resized_planar.map_bytes, span);
+            assert_eq!(after.resized_planar.copy_bytes(), after.copy_bytes());
+            assert_eq!(after.resized_planar.bytes_per_pixel(), after.bytes_per_pixel());
+            assert_eq!(after.planar, before.planar);
             assert_eq!(after.staging_writes - before.staging_writes, span);
             assert!(span < u64::from(size.0 * size.1) * 16);
             assert!(got.fits(w, h));

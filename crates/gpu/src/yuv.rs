@@ -21,7 +21,8 @@ mod surface;
 mod damage;
 mod movie8;
 mod traffic;
-pub use traffic::PackedTraffic;
+use traffic::Path;
+pub use traffic::{PackedPathTraffic, PackedTraffic};
 
 pub(crate) struct YuvPipe {
     #[cfg(not(target_arch = "wasm32"))]
@@ -396,6 +397,7 @@ impl YuvPipe {
 pub(crate) struct Pending<'a> {
     g: &'a crate::GpuContext,
     pipe: &'a YuvPipe,
+    path: Path,
     // Drop order matters on abandonment. Cancel/unmap before releasing the
     // buffers and reader credit. The queue holds its own completion pin.
     map: crate::context::QueuedMap,
@@ -417,7 +419,7 @@ impl Pending<'_> {
             let mut copied = 0;
             let start = web_time::Instant::now();
             let output = read(view, &mut copied);
-            self.pipe.copied(copied, start.elapsed());
+            self.pipe.copied(self.path, copied, start.elapsed());
             output
         });
         let planes = result.map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 readback: {err}")).ok()?;
@@ -562,19 +564,19 @@ fn start_for<'a, I: Into<MovieInput>>(
     }
     let (ow, oh) = resize.map_or((w, h), |r| r.size);
     let layout = Layout::new(ow, oh, conversion.output(), &g.device.limits())?.movie();
-    let size = match target {
+    let (size, path) = match target {
         #[cfg(not(target_arch = "wasm32"))]
         Target::Surface | Target::StagedSurface => {
             if resize.is_none() && layout.composite_groups(true).0 > g.device.limits().max_compute_workgroups_per_dimension {
                 return None;
             }
-            layout.surface_bytes()?
+            (layout.surface_bytes()?, Path::Surface)
         }
         // The resize shader writes tight CbCr even in a temporary slot.
         // Planar chroma padding would inflate both staging and map traffic.
         #[cfg(not(target_arch = "wasm32"))]
-        Target::TemporarySurface { .. } => layout.surface_bytes()?,
-        _ => layout.size(),
+        Target::TemporarySurface { .. } => (layout.surface_bytes()?, Path::TemporarySurface),
+        _ => (layout.size(), if resize.is_some() { Path::ResizedPlanar } else { Path::Planar }),
     };
     let pixels = u64::from(ow) * u64::from(oh);
     let cells = u64::from(ow.div_ceil(2)) * u64::from(oh.div_ceil(2));
@@ -583,6 +585,7 @@ fn start_for<'a, I: Into<MovieInput>>(
         effectcraft_project::render_queue::ResizeQuality::High => 16,
     });
     let kernel = MovieKernel {
+        path,
         pipe: pipeline,
         patch_codes: resize.is_none().then_some(conversion.output().codes),
         input_size: (w, h),
@@ -614,6 +617,7 @@ impl From<GpuImage> for MovieInput {
 }
 
 struct MovieKernel<'a> {
+    path: Path,
     // Only unfiltered 4:2:0 has the same footprint as the compositor.
     patch_codes: Option<Codes420>,
     input_size: (u32, u32),
@@ -633,7 +637,7 @@ fn submit<'a, I: Into<MovieInput>>(
     render: impl FnOnce(&mut Enc<'a>) -> Option<I>,
 ) -> Option<Pending<'a>> {
     let g = e.g;
-    let MovieKernel { pipe, layout, params, size, active, loads, input_size, .. } = kernel;
+    let MovieKernel { path, pipe, layout, params, size, active, loads, input_size, .. } = kernel;
     let (w, h) = (layout.w, layout.h);
     // Abandoned maps can leave the only fitting slot pinned until a poll.
     let (slot, cached) = Slot::reserve_for(&yp.pool, size, target, false).or_else(|| {
@@ -687,19 +691,19 @@ fn submit<'a, I: Into<MovieInput>>(
     g.check_health().ok()?;
     let pixels = u64::from(w) * u64::from(h);
     match work {
-        damage::Work::Hold => yp.held(pixels),
-        damage::Work::Patch(p) => yp.submitted(p.writes, p.active, p.loads, pixels, staged),
-        damage::Work::Full => yp.submitted(size, active, loads, pixels, staged),
+        damage::Work::Hold => yp.held(path, pixels),
+        damage::Work::Patch(p) => yp.submitted(path, p.writes, p.active, p.loads, pixels, staged),
+        damage::Work::Full => yp.submitted(path, size, active, loads, pixels, staged),
     }
     // queue_map installs the queue pin independently of the map callback.
     // The reservation also stays live through the host reader's unmap.
     let map = g.queue_map(buffers.mapped_buffer(), Arc::clone(&slot.pin)).map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 map: {err}")).ok()?;
     g.transfers.count(false, size as usize);
-    yp.map_requested(size);
+    yp.map_requested(path, size);
     let done = g.work_done()?;
     *g.ahead.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(done);
-    log::trace!(target: "effectcraft_gpu", "packed readback submitted: {size} bytes, staged={}, reused={reused}", buffers.staging.is_some());
-    Some(Pending { g, pipe: yp, map, buffers, slot, layout })
+    log::trace!(target: "effectcraft_gpu", "packed readback {path:?} {w}x{h} from {input_size:?}, map {size} bytes, staged {staged} bytes, reused={reused}");
+    Some(Pending { g, pipe: yp, path, map, buffers, slot, layout })
 }
 
 #[cfg(test)]
@@ -1080,7 +1084,13 @@ mod accel_tests {
             r.accel = Some(g);
             let bg = [0.2, 0.3, 0.4];
             let times = [Tick::ZERO, Tick::from_seconds_f64(1.5)];
+            let initial = g.context().transfer_stats();
             let rgba = times.map(|t| g.comp_frame(&r, s.cid, t).expect("rgba frame"));
+            let floats = g.context().transfer_stats();
+            let active = 2 * u64::from(w * h) * 16;
+            assert_eq!(floats.frame_payload - initial.frame_payload, active);
+            assert!(floats.float_payload - initial.float_payload >= active);
+            assert!(floats.float_map_bytes - initial.float_map_bytes >= floats.float_payload - initial.float_payload);
             assert!(rgba[0] != rgba[1]);
             for to in super::tests::ways() {
                 let before = g.context().transfer_stats();
@@ -1091,6 +1101,7 @@ mod accel_tests {
                 }
                 let after = g.context().transfer_stats();
                 assert_eq!(after.readbacks - before.readbacks, 2);
+                assert_eq!(after.frame_payload, before.frame_payload);
                 assert!((after.readback_bytes - before.readback_bytes) * 4 < 2 * u64::from(w * h) * 16, "the planes alone come back");
             }
         }
@@ -1129,6 +1140,8 @@ mod accel_tests {
             let cancelled = g.context().packed_movie_traffic();
             assert!(cancelled.map_bytes > before.map_bytes);
             assert_eq!(cancelled.host_reads, before.host_reads);
+            assert_eq!(cancelled.planar.host_payload, before.planar.host_payload);
+            assert_eq!(cancelled.planar.map_bytes - before.planar.map_bytes, cancelled.map_bytes - before.map_bytes);
             let frame = submit().finish().unwrap();
             super::tests::assert_main10(g, &frame, &img, bg);
             let after = g.context().packed_movie_traffic();

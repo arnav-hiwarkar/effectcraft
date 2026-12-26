@@ -58,7 +58,8 @@ impl YuvPipe {
                 .ok()
             })
             .as_ref()?;
-        Some(MovieKernel { pipe, layout, params, size, active, loads, input_size: (w, h), patch_codes: None })
+        let path = if alpha { super::Path::Vp9Alpha } else { super::Path::Rgba };
+        Some(MovieKernel { path, pipe, layout, params, size, active, loads, input_size: (w, h), patch_codes: None })
     }
 }
 
@@ -126,6 +127,12 @@ mod tests {
                     let bytes = pending.finish_bytes(to).unwrap();
                     let after = g.ctx.packed_movie_traffic();
                     let mapped = after.map_bytes - before.map_bytes;
+                    let (start, end) = match &bytes {
+                        MovieBytes::Vp9Alpha(..) => (before.vp9_alpha, after.vp9_alpha),
+                        MovieBytes::Rgba(_) => (before.rgba, after.rgba),
+                    };
+                    assert_eq!(end.map_bytes - start.map_bytes, mapped);
+                    assert_eq!(end.host_payload - start.host_payload, after.host_reads - before.host_reads);
                     assert_eq!(mapped, after.storage_writes - before.storage_writes);
                     assert_eq!(mapped, after.host_reads - before.host_reads + (after.padding - before.padding));
                     bytes
