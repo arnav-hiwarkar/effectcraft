@@ -313,6 +313,24 @@ impl<'a> Hevc<'a> {
         }
         Ok(movie)
     }
+
+    /// ISO/IEC 14496-15 HEVCDecoderConfigurationRecord. Sample durations
+    /// are authoritative here. Leave avgFrameRate and constantFrameRate
+    /// unspecified, preserving temporal layers and the NAL length field.
+    pub(crate) fn variable_entry(&self) -> Option<SampleEntry> {
+        let mut record = self.enc.hvcc();
+        if self.enc.config().keyint != 1 || record.first() != Some(&1) {
+            return None;
+        }
+        let [hi, lo, flags] = record.get_mut(19..22)? else { return None };
+        *hi = 0;
+        *lo = 0;
+        *flags &= 0x3f;
+        let cfg = HevcConfig::parse(&record).ok()?;
+        let mut entry = SampleEntry::hevc(cfg, self.w.try_into().ok()?, self.h.try_into().ok()?);
+        crate::encode::tag_nclx_limited(&mut entry, self.codes);
+        Some(entry)
+    }
 }
 
 impl VideoEncoder for Hevc<'_> {
