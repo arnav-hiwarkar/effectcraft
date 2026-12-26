@@ -178,3 +178,32 @@ helpers/software/Cargo.toml --bin software-bd`, then run
 small frames and compares the point against direct PSNR arithmetic,
 libvmaf JSON and separate per-frame SSIMULACRA2 calls. The incomplete
 single-point experiment must hold.
+
+## Pinned all-intra HEVC proxies
+
+For Linux proxy jobs with every frame independently seekable, select
+`--video-helper kvazaar-intra@sha256:HEX=/absolute/path/to/kvazaar`
+with `--keyint 1` and a bitrate. Supply the full hex SHA-256 of a trusted
+8-bit [Kvazaar 2.3.2](https://github.com/ultravideo/kvazaar/tree/v2.3.2)
+installation. The executable stays external. Its [BSD-3-Clause
+license](https://github.com/ultravideo/kvazaar/blob/v2.3.2/LICENSE) does
+not settle HEVC patent rights. This experiment changes encoded pixels and
+bytes. Delivery recipes keep their presets.
+
+The helper requests ultrafast, closed groups, repeated parameter sets,
+a worker limit and no encoder PSNR pass. With multiple workers and pictures
+it permits one extra picture in flight. The trial uses the first one or two
+synthetic pictures and the same overlap policy. A predicted access unit,
+missing sets at an IDR or a change from the trial sets fails the job.
+As with the other routes, verify the chosen provider in the receipt.
+
+Run `software-bd kvazaar-intra HEAD MANIFEST_SHA256` on the promotion TSV
+above. Use route IDs `craft-hevc-intra` and `kvazaar-intra` exclusively.
+Both exports must request a key interval of one and pass an independent
+seek and decode comparison at **every** picture. Record the actual encoder,
+key interval and probe evidence in the manifest. These remain producer
+attestations. The gate holds mismatched target ladders and kills any
+scene or plane above +10% BD-rate even when faster. The zero-regression
+and 3× promotion criteria still apply. Use the quality-only mode separately
+for the same two routes. A 10× claim needs measured cold whole-export
+results, including the trial, for each claimed regime.

@@ -17,6 +17,7 @@ const EPS: f64 = 1e-10;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Promotion,
+    Intra,
     Quality,
 }
 
@@ -35,11 +36,12 @@ fn digest(s: &str, length: usize) -> bool {
 impl<'a> Run<'a> {
     fn parse(args: &'a [String]) -> Result<Self, &'static str> {
         let (mode, baseline, helper, head, manifest) = match args {
+            [helper, head, manifest] if helper == "kvazaar-intra" => (Mode::Intra, "craft-hevc-intra", helper, head, manifest),
             [helper, head, manifest] => {
                 let baseline = match helper.as_str() {
                     "aom-av1" => "craft-av1",
                     "kvazaar" => "craft-hevc",
-                    _ => return Err("expected aom-av1 or kvazaar"),
+                    _ => return Err("expected aom-av1, kvazaar or kvazaar-intra"),
                 };
                 (Mode::Promotion, baseline, helper, head, manifest)
             }
@@ -49,7 +51,7 @@ impl<'a> Run<'a> {
                 }
                 (Mode::Quality, baseline.as_str(), helper, head, manifest)
             }
-            _ => return Err("usage: software-bd (aom-av1|kvazaar|--quality BASE CANDIDATE) HEAD MANIFEST_SHA256 < results.tsv"),
+            _ => return Err("usage: software-bd (aom-av1|kvazaar|kvazaar-intra|--quality BASE CANDIDATE) HEAD MANIFEST_SHA256 < results.tsv"),
         };
         if !digest(head, 40) || !digest(manifest, 64) {
             return Err("need a full commit and paired experiment manifest SHA-256");
@@ -116,7 +118,7 @@ impl Corpus {
         let kbps = target.parse::<u32>().ok().filter(|n| (50..=100_000).contains(n)).ok_or("invalid target")?;
         let bytes = positive(bytes)?;
         let (quality, micros) = match run.mode {
-            Mode::Promotion => {
+            Mode::Promotion | Mode::Intra => {
                 let [y, u, v, a, b, c, d, e] = evidence else {
                     return Err("expected three PSNRs and five whole-export times");
                 };
@@ -153,12 +155,14 @@ enum Verdict {
     Hold,
     Kill,
     Regression,
+    IntraPenalty,
 }
 
 fn evaluate(mut corpus: Corpus, mode: Mode) -> Verdict {
     let metrics = ["Y", "U", "V", "VMAF", "SSIMULACRA2"];
     let count = if mode == Mode::Quality { 5 } else { 3 };
     let mut kill = false;
+    let mut excessive_rate = false;
     let mut complete = true;
     let mut cases = BTreeSet::new();
     let mut rate_sum = [0.0; 5];
@@ -188,6 +192,11 @@ fn evaluate(mut corpus: Corpus, mode: Mode) -> Verdict {
         }
         pair.base.sort_unstable_by_key(|p| p.kbps);
         pair.candidate.sort_unstable_by_key(|p| p.kbps);
+        if mode == Mode::Intra && pair.base.iter().map(|p| p.kbps).ne(pair.candidate.iter().map(|p| p.kbps)) {
+            eprintln!("HOLD {scene} unpaired all-intra bitrate targets");
+            complete = false;
+            continue;
+        }
         for (i, plane) in metrics[..count].iter().enumerate() {
             let delta = match curve::compare(&pair.base, &pair.candidate, i) {
                 Ok(delta) => delta,
@@ -208,8 +217,10 @@ fn evaluate(mut corpus: Corpus, mode: Mode) -> Verdict {
                 println!("{scene} {plane} {low:.3}..{high:.3} BD-rate {rate:+.6}% {label}");
             } else if let Some(speed) = log_speed {
                 let dominated = log_rate > EPS && speed < -EPS;
+                let excessive = mode == Mode::Intra && rate > 10.0 + EPS;
+                excessive_rate |= excessive;
                 kill |= dominated;
-                let label = if dominated { "KILL" } else { "measured" };
+                let label = if dominated || excessive { "KILL" } else { "measured" };
                 println!("{scene} {plane} {low:.3}..{high:.3} dB BD-rate {rate:+.3}% speed {:.3}x {label}", speed.exp());
                 speed_sum[i] += speed;
                 worst_speed[i] = worst_speed[i].min(speed);
@@ -232,6 +243,9 @@ fn evaluate(mut corpus: Corpus, mode: Mode) -> Verdict {
                 pass &= worst_rate[i] <= EPS && worst_speed[i] >= -EPS && speed >= 3.0 - EPS;
             }
         }
+    }
+    if excessive_rate {
+        return Verdict::IntraPenalty;
     }
     if kill && mode == Mode::Quality {
         return Verdict::Regression;
@@ -261,6 +275,10 @@ fn main() -> ExitCode {
         Ok(Verdict::Pass) => {
             println!("PASS numerical gate only");
             ExitCode::SUCCESS
+        }
+        Ok(Verdict::IntraPenalty) => {
+            eprintln!("KILL all-intra BD-rate penalty above 10% at equal quality");
+            ExitCode::from(2)
         }
         Ok(Verdict::Regression) => {
             eprintln!("KILL positive BD-rate at equal quality");
