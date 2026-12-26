@@ -12,20 +12,22 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: flat-raster, ref: 10wh/flat, cmd: 'cargo test --no-fail-fast -p effectcraft-raster' }
-          - { name: flat-render, ref: 10wh/flat, cmd: 'cargo test --no-fail-fast -p effectcraft-render' }
-          - { name: flat-export, ref: 10wh/flat, cmd: 'cargo test --no-fail-fast -p effectcraft-export' }
-          - { name: flat-clippy, ref: 10wh/flat, cmd: 'cargo fmt --all --check && cargo clippy -p effectcraft-raster -p effectcraft-render -p effectcraft-effects -p effectcraft-export --all-targets -- -D warnings' }
-          - { name: flat-wasm, ref: 10wh/flat, cmd: 'rustup target add wasm32-unknown-unknown && cargo check -p effectcraft-export --target wasm32-unknown-unknown' }
+          - { name: gpu-yuv, ref: 10wh/gpu-path, cmd: 'cargo test -p effectcraft-gpu --lib -- yuv --nocapture' }
+          - { name: gpu-gpu, ref: 10wh/gpu-path, cmd: 'cargo test --no-fail-fast -p effectcraft-gpu' }
+          - { name: gpu-raster, ref: 10wh/gpu-path, cmd: 'cargo test --no-fail-fast -p effectcraft-raster' }
+          - { name: gpu-render, ref: 10wh/gpu-path, cmd: 'cargo test --no-fail-fast -p effectcraft-render' }
+          - { name: gpu-export, ref: 10wh/gpu-path, cmd: 'cargo test --no-fail-fast -p effectcraft-export' }
+          - { name: gpu-clippy, ref: 10wh/gpu-path, cmd: 'cargo fmt --all --check && cargo clippy -p effectcraft-raster -p effectcraft-render -p effectcraft-gpu -p effectcraft-export -p effectcraft-cli --all-targets -- -D warnings' }
+          - { name: gpu-wasm, ref: 10wh/gpu-path, cmd: 'rustup target add wasm32-unknown-unknown && cargo check -p effectcraft-export -p effectcraft-gpu -p effectcraft-web --target wasm32-unknown-unknown' }
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    env: { CARGO_PROFILE_DEV_DEBUG: '0' }
+    env: { CARGO_PROFILE_DEV_DEBUG: '0', EFFECTCRAFT_REQUIRE_GPU: '1' }
     steps:
       - uses: actions/checkout@v4
         with: { ref: '${{ matrix.ref }}', fetch-depth: 0 }
       - run: |
           sudo apt-get update -q
-          sudo apt-get install -qy pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libasound2-dev
+          sudo apt-get install -qy pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libasound2-dev mesa-vulkan-drivers
       - uses: Swatinem/rust-cache@v2
       - if: matrix.patch
         run: |
