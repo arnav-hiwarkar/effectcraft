@@ -565,6 +565,8 @@ pub(crate) struct Cx<'a> {
     retained_gop_picture: Mutex<Option<GopHold>>,
     card_movers: std::sync::OnceLock<Option<Vec<effectcraft_project::LayerId>>>,
     exact_holds: bool,
+    /// One policy for every encoder lane, restart and retained group address.
+    pub(crate) av1_hold_requested: bool,
     pub(crate) splice_replay: bool,
     sparse_tiles: bool,
     cpu_sink: bool,
@@ -758,6 +760,7 @@ impl<'a> Cx<'a> {
             sparse_tiles: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_TILES").is_ok_and(|v| v == "1"),
             retained_gop_picture: Mutex::default(),
             card_movers: Default::default(),
+            av1_hold_requested: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_AV1_HOLDS").is_ok_and(|v| v == "1"),
             splice_replay: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_SPLICE_REPLAY").is_ok_and(|v| v == "1"),
             exact_holds: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_HOLDS").is_ok_and(|v| v == "1"),
             gpu_fused_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_FUSED_RESIZE").is_ok_and(|v| v == "1"),
@@ -964,6 +967,19 @@ impl<'a> Cx<'a> {
 
     pub fn comp(&self) -> Option<&Comp> {
         self.project.comp(self.job.comp)
+    }
+
+    pub(crate) fn av1_holds(&self) -> bool {
+        use effectcraft_project::render_queue::{CodecProfile, RateControlMode, WebmVideoCodec};
+
+        let output = self.output;
+        self.av1_hold_requested
+            && (output.format == OutputFormat::Av1 || (output.format == OutputFormat::WebM && output.webm_codec == WebmVideoCodec::Av1))
+            && output.codec.rate_control == RateControlMode::Quality
+            // A deep witness has a fallible per-lane reservation. Keep a
+            // retained group's policy independent of temporary memory pressure.
+            && (self.kept.is_none() || output.codec.profile == CodecProfile::Main)
+            && self.comp().is_some_and(|c| output.keyint(self.settings.rate(c).as_f64()) >= 3)
     }
 
     /// Whether the job's frames can read movie footage: a layer's, a nested comp's, a Media
