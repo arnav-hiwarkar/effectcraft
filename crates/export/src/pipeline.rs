@@ -870,17 +870,14 @@ impl<'a> Cx<'a> {
                 Some(rect) => {
                     let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
                     let t = time(k)?;
-                    Some(match self.pack(comp, channels) {
-                        Some(to) => r.comp_region_packed(self.job.comp, t, rect, to),
-                        None => self.pixels(&r.comp_region(self.job.comp, t, rect), comp, channels, rect.x1 - rect.x0, rect.y1 - rect.y0),
-                    })
+                    Some(r.comp_region_packed(self.job.comp, t, rect, self.pack(comp, channels)))
                 }
-                None => Some(match (time(k), self.pack(comp, channels)) {
-                    (Some(t), Some(to)) => {
+                None => Some(match time(k) {
+                    Some(t) => {
                         let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
-                        r.comp_frame_cpu_packed(self.job.comp, t, to)
+                        r.comp_frame_cpu_packed(self.job.comp, t, self.pack(comp, channels))
                     }
-                    _ => self.pixels(&self.frame_on(comp, k, on), comp, channels, w, h),
+                    None => self.pixels(&self.frame_on(comp, k, on), comp, channels, w, h),
                 }),
             };
             let drawn = self.render_frames(ks_new, pixels, |k, px| {
@@ -1398,12 +1395,13 @@ impl<'a> Cx<'a> {
         self.pixels_with(img, comp, channels, w, h, dither)
     }
 
-    /// How [`Cx::pixels`] makes the bytes of an 8 bpc frame, if it is by one of [`Pack`]'s ways.
-    fn pack(&self, comp: &Comp, channels: Channels) -> Option<Pack> {
+    /// How [`Cx::pixels`] makes the bytes of a frame it does not dither.
+    fn pack(&self, comp: &Comp, channels: Channels) -> Pack {
         match (channels, self.job.output.alpha_mode) {
-            (Channels::Rgb, _) => Some(Pack::Over(comp.background)),
-            (Channels::Rgba, AlphaMode::Straight) => Some(Pack::Straight),
-            (Channels::Rgba, AlphaMode::Premultiplied) | (Channels::Alpha, _) => None,
+            (Channels::Rgb, _) => Pack::Over(comp.background),
+            (Channels::Rgba, AlphaMode::Straight) => Pack::Straight,
+            (Channels::Rgba, AlphaMode::Premultiplied) => Pack::Premultiplied,
+            (Channels::Alpha, _) => Pack::Alpha,
         }
     }
 
@@ -1411,20 +1409,11 @@ impl<'a> Cx<'a> {
     pub fn pixels_with(&self, img: &Image, comp: &Comp, channels: Channels, w: u32, h: u32, dither: bool) -> Vec<u8> {
         let px = match channels {
             Channels::Rgb if dither => img.to_rgba8_over_dithered(comp.background),
-            Channels::Rgb => img.to_rgba8_over(comp.background),
-            Channels::Rgba => match (self.job.output.alpha_mode, dither) {
-                (AlphaMode::Straight, true) => img.to_rgba8_dithered(),
-                (AlphaMode::Straight, false) => img.to_rgba8(),
-                (AlphaMode::Premultiplied, _) => premultiplied8(img, dither),
+            Channels::Rgba if dither => match self.job.output.alpha_mode {
+                AlphaMode::Straight => img.to_rgba8_dithered(),
+                AlphaMode::Premultiplied => img.to_rgba8_premultiplied_dithered(),
             },
-            Channels::Alpha => img
-                .data
-                .iter()
-                .flat_map(|p| {
-                    let a = (p[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                    [a, a, a, 255]
-                })
-                .collect(),
+            _ => img.packed(self.pack(comp, channels)),
         };
         crate::fit(px, img.width, img.height, w, h)
     }
@@ -1681,24 +1670,6 @@ fn bicubic(src: &Image, w: u32, h: u32) -> Image {
     src.resize_bicubic(w, h)
 }
 
-/// Premultiplied 8-bit RGBA (colour matted with black), the colour dithered when `dither`.
-fn premultiplied8(img: &Image, dither: bool) -> Vec<u8> {
-    let w = img.width.max(1) as usize;
-    let mut out = Vec::with_capacity(img.data.len() * 4);
-    for (i, p) in img.data.iter().enumerate() {
-        let a = p[3].clamp(0.0, 1.0);
-        let a8 = (a * 255.0 + 0.5) as u8;
-        let (x, y) = ((i % w) as u32, (i / w) as u32);
-        for c in 0..3 {
-            let v = p[c].clamp(0.0, a);
-            // Dither may round up past the rounded alpha; premultiplied colour never exceeds it.
-            out.push(if dither { effectcraft_raster::dither_u8(v, x, y).min(a8) } else { (v * 255.0 + 0.5) as u8 });
-        }
-        out.push(a8);
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1787,10 +1758,10 @@ mod tests {
     fn dithered_premultiplied_colour_never_exceeds_alpha() {
         let v = 100.25 / 255.0;
         let img = Image::filled(64, 64, [v, v, v, v]);
-        let px = premultiplied8(&img, true);
+        let px = img.to_rgba8_premultiplied_dithered();
         assert!(px.as_chunks::<4>().0.iter().all(|p| p[..3].iter().all(|c| *c <= p[3])), "a colour byte is above its alpha");
         assert!(px.as_chunks::<4>().0.iter().all(|p| p[3] == 100));
-        let plain = premultiplied8(&img, false);
+        let plain = img.packed(Pack::Premultiplied);
         assert!(plain.as_chunks::<4>().0.iter().all(|p| *p == [100, 100, 100, 100]));
     }
 

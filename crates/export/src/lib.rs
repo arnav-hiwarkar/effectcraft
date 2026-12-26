@@ -661,7 +661,13 @@ fn write_pixels<W: std::io::Write + std::io::Seek>(file: &mut W, px: Vec<u8>, ou
             let (data, ct) = match channels {
                 Channels::Rgba => (px, ExtendedColorType::Rgba8),
                 Channels::Alpha => (px.as_chunks::<4>().0.iter().map(|p| p[0]).collect(), ExtendedColorType::L8),
-                Channels::Rgb => (px.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect(), ExtendedColorType::Rgb8),
+                Channels::Rgb => {
+                    let mut rgb = vec![0; px.len() / 4 * 3];
+                    for (o, p) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(px.as_chunks::<4>().0) {
+                        *o = [p[0], p[1], p[2]];
+                    }
+                    (rgb, ExtendedColorType::Rgb8)
+                }
             };
             match fmt {
                 OutputFormat::PngSequence => return write_png(file, &data, w, h, ct),

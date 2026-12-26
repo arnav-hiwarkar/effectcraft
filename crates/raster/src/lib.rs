@@ -113,6 +113,10 @@ pub enum Pack {
     Straight,
     /// Opaque, over a background colour ([`Image::to_rgba8_over`]).
     Over([f32; 3]),
+    /// Colour multiplied by alpha, never above it.
+    Premultiplied,
+    /// Alpha as an opaque grey.
+    Alpha,
 }
 
 impl Pack {
@@ -127,6 +131,14 @@ impl Pack {
                 let k = 1.0 - p[3].clamp(0.0, 1.0);
                 [byte(p[0] + bg[0] * k), byte(p[1] + bg[1] * k), byte(p[2] + bg[2] * k), 255]
             }),
+            Pack::Premultiplied => pack(px, out, |p| {
+                let a = p[3].clamp(0.0, 1.0);
+                [byte(p[0].max(0.0).min(a)), byte(p[1].max(0.0).min(a)), byte(p[2].max(0.0).min(a)), byte(a)]
+            }),
+            Pack::Alpha => pack(px, out, |p| {
+                let a = byte(p[3]);
+                [a, a, a, 255]
+            }),
         }
     }
 }
@@ -134,13 +146,15 @@ impl Pack {
 impl Pack {
     /// Turn an 8 bpc canvas (premultiplied) into the bytes of its image.
     pub fn convert(self, px: &mut [[u8; 4]]) {
-        // (an opaque pixel shows no background: the same either way, but 0 x infinity is not 0)
-        let finite = match self {
-            Pack::Straight => true,
+        // An opaque pixel is the same either way.
+        let opaque_stays = match self {
+            Pack::Straight | Pack::Premultiplied => true,
+            // (it shows no background, but 0 x infinity is not 0)
             Pack::Over(bg) => bg.iter().all(|v| v.is_finite()),
+            Pack::Alpha => false,
         };
         for px in px.chunks_mut(16) {
-            if finite && px.iter().fold(255, |all, p| all & p[3]) == 255 {
+            if opaque_stays && px.iter().fold(255, |all, p| all & p[3]) == 255 {
                 continue;
             }
             let mut float = [[0.0; 4]; 16];
@@ -469,6 +483,17 @@ impl Image {
                 o[c] = dither_u8(p[c] * inv, x, y);
             }
             o[3] = (a * 255.0 + 0.5) as u8;
+        })
+    }
+    /// [`Pack::Premultiplied`] with the colour dithered ([`dither_u8`]).
+    pub fn to_rgba8_premultiplied_dithered(&self) -> Vec<u8> {
+        self.map_rgba8(|o, p, x, y| {
+            let a = p[3].clamp(0.0, 1.0);
+            o[3] = (a * 255.0 + 0.5) as u8;
+            for c in 0..3 {
+                // Dither may round up past the rounded alpha; premultiplied colour never exceeds it.
+                o[c] = dither_u8(p[c].clamp(0.0, a), x, y).min(o[3]);
+            }
         })
     }
     /// Composite over an opaque background colour and return opaque 8-bit RGBA.
