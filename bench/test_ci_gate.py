@@ -272,6 +272,49 @@ class GateTest(unittest.TestCase):
         _, frozen = self.trial(seed)
         self.assertIn("withheld", frozen["matte_cost"])
 
+    def test_collapsed_medians_require_matching_blur_and_stable_controls(self):
+        def seed(scene, side, i, row):
+            if scene == "rigcollapsed" and side == "base":
+                row["ns"] *= 15
+
+        def receipt(plan, path):
+            kind = "blur" if plan["scene"] in ("rigkeys", "rigcollapsed") else "sharp"
+            return dict(decoded=digest(kind), pcm_sha256=digest("audio"),
+                        alpha_range=[0, 120], first_frame_luma_levels=512,
+                        sample_frames=list(expression_scenes.SAMPLES), sample_widths=[60, 90, 120, 60])
+
+        code, report = self.trial(seed, receipt_for=receipt)
+        self.assertEqual(code, 0)
+        cost = report["collapsed_over_keyed"]
+        self.assertGreater(cost["base"], cost["head"])
+        self.assertGreater(report["including_held"]["ns"]["geomean"],
+                           report["before_collapse_including_held"]["ns"]["geomean"])
+        for outcomes in ({"sharp"}, {"different"}, {"blur", "unstable"}):
+            controls = dict(rigkeys={"blur"}, rigsharp={"sharp"}, rigcollapsed=outcomes)
+            self.assertIn("withheld", ci_gate.collapsed_cost(report["scenes"], {}, controls))
+        _, frozen = self.trial(seed)
+        self.assertIn("withheld", frozen["collapsed_over_keyed"])
+
+    def test_collapsed_scene_requires_live_inner_shutter_and_outer_isolation(self):
+        panel = dict(switches=dict(video=True, motion_blur=True))
+        items = {"1": dict(kind=dict(layers=[panel], enable_motion_blur=True, shutter_angle=180))}
+        layers = []
+        for i in range(50):
+            layers += [
+                dict(name=f"Tile {i}", switches=dict(video=True, motion_blur=False, collapse=True),
+                     source=dict(type="Comp", item=1), track_matte=dict(layer=i, kind="Alpha")),
+                dict(name=f"Window Tile {i}", id=i, switches=dict(video=False)),
+            ]
+        item = dict(layers=layers, enable_motion_blur=True, shutter_angle=180)
+        expression_scenes.verify_rig("rigcollapsed", item, items)
+        layers[-2]["switches"]["collapse"] = False
+        with self.assertRaisesRegex(ValueError, "wrong collapsed isolation"):
+            expression_scenes.verify_rig("rigcollapsed", item, items)
+        layers[-2]["switches"]["collapse"] = True
+        panel["switches"]["motion_blur"] = False
+        with self.assertRaisesRegex(ValueError, "inactive child shutter"):
+            expression_scenes.verify_rig("rigcollapsed", item, items)
+
     def test_reused_matte_on_the_wrong_tile_is_rejected(self):
         layers = []
         for i in range(50):

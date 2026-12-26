@@ -44,6 +44,7 @@ EXTRA = {
 PREVIOUS = list(ORIGINAL) + list(EXTRA)
 BEFORE_MATTES = PREVIOUS + list(expression_scenes.EXPRESSION_SCENES)
 BEFORE_ADJUSTMENTS = BEFORE_MATTES + list(expression_scenes.MATTE_SCENES)
+BEFORE_COLLAPSE = BEFORE_ADJUSTMENTS + list(expression_scenes.ADJUSTMENTS)
 require(list(ORIGINAL) == list(FRAMES) == census.CORPUS and not EXTRA.keys() & FRAMES.keys()
         and not expression_scenes.SCENES.keys().intersection(PREVIOUS),
         "unexpected pinned corpus")
@@ -151,6 +152,18 @@ def rig_cost(scenes, held, decodes):
     return {side: scenes[rig]["ns"][side] / scenes[keyed]["ns"][side] for side in ("base", "head")}
 
 
+def collapsed_cost(scenes, held, decodes):
+    controls = ("rigcollapsed", "rigkeys", "rigsharp")
+    if any(name in held or len(decodes[name]) != 1 for name in controls):
+        return {"withheld": "held scene or unstable decode"}
+    if decodes["rigkeys"] == decodes["rigsharp"]:
+        return {"withheld": "motion blur did not change the decoded movie"}
+    if decodes["rigcollapsed"] != decodes["rigkeys"]:
+        return {"withheld": "collapsed and direct movies decode differently"}
+    return {side: scenes["rigcollapsed"]["ns"][side] / scenes["rigkeys"]["ns"][side]
+            for side in ("base", "head")}
+
+
 def matte_cost(scenes, held, decodes):
     # Within each blur setting the keyed tile and masked fill must decode
     # alike. Between settings the moving edges must actually change.
@@ -214,7 +227,8 @@ def summary(report):
         for key, coverage in (("original_including_held", "Original 15"),
                               ("previous_including_held", "Previous 20"),
                               ("before_mattes_including_held", "Previous 23"),
-                              ("before_adjustments_including_held", "Previous 26"), ("including_held", "All scenes")):
+                              ("before_adjustments_including_held", "Previous 26"),
+                              ("before_collapse_including_held", "Previous 29"), ("including_held", "All scenes")):
             for metric, label in (("ns", "Wall"), ("kib", "Peak RSS")):
                 s = report[key][metric]
                 lines.append(f"| {coverage} | {label} | {s['geomean']:.4f} | "
@@ -227,6 +241,12 @@ def summary(report):
         else:
             lines.append(f"\nSlider / keyed wall time for matching decoded motion — base {cost['base']:.3f}×, "
                          f"head {cost['head']:.3f}×. These are ratios of separate scene medians.")
+        collapsed = report["collapsed_over_keyed"]
+        if "withheld" in collapsed:
+            lines.append(f"\nCollapsed comparison withheld because {collapsed['withheld']}.")
+        else:
+            lines.append(f"\nCollapsed matte / direct keyed wall medians for matching blurred movies — "
+                         f"base {collapsed['base']:.3f}×, head {collapsed['head']:.3f}×.")
         matte = report["matte_cost"]
         if "withheld" in matte:
             lines.append(f"\nMatte comparison withheld because {matte['withheld']}.")
@@ -282,6 +302,7 @@ def run(holds_profile=False):
                   scenes=scenes, held=held, errors=errors)
     if not errors:
         report["slider_over_keyed"] = rig_cost(scenes, held, decodes)
+        report["collapsed_over_keyed"] = collapsed_cost(scenes, held, decodes)
         report["matte_cost"] = matte_cost(scenes, held, decodes)
         report["adjustment_cost"] = adjustment_cost(scenes, held, decodes)
         report["including_held"] = {key: aggregate(scenes, key) for key in LIMITS}
@@ -290,6 +311,9 @@ def run(holds_profile=False):
         report["before_mattes_including_held"] = {key: subset_summary(scenes, key, BEFORE_MATTES) for key in LIMITS}
         report["before_adjustments_including_held"] = {
             key: subset_summary(scenes, key, BEFORE_ADJUSTMENTS) for key in LIMITS
+        }
+        report["before_collapse_including_held"] = {
+            key: subset_summary(scenes, key, BEFORE_COLLAPSE) for key in LIMITS
         }
         report["tenfold_scenes"] = [name for name, scene in scenes.items()
                                     if name not in held and scene["ns"]["tenfold_pairs"] == census.REPS]

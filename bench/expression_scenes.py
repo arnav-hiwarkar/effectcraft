@@ -16,8 +16,9 @@ MATTE_SCENES = {"rigsharp": (30, "control/50 keyed tiles"),
 ADJUSTMENTS = {"rigsmall": (30, "adjustment/5 small layers"),
                "rigmasked": (30, "adjustment/5 masked layers"),
                "rigunion": (30, "adjustment/1 layer with 5 masks")}
-SCENES = EXPRESSION_SCENES | MATTE_SCENES | ADJUSTMENTS
-RIGS = ("rig", "rigkeys", *MATTE_SCENES, *ADJUSTMENTS)
+COLLAPSED = {"rigcollapsed": (30, "nested/50 collapsed alpha mattes + child motion blur")}
+SCENES = EXPRESSION_SCENES | MATTE_SCENES | ADJUSTMENTS | COLLAPSED
+RIGS = ("rig", "rigkeys", *MATTE_SCENES, *ADJUSTMENTS, *COLLAPSED)
 MATTED = ("rigmatte", "rigmattemb")
 BLURRED = ("rig", "rigkeys", "rigmattemb")
 SAMPLES = (3, 9, 15, 27)
@@ -48,17 +49,39 @@ def adjustments(scene):
             yield "layer.addMask", dict(layer=name, shape="rect", rect=[x, y - 72, 192, 144], mode="Add")
 
 
+def tile_keys(poses, row, x, y):
+    from gen import key
+
+    for t, shift, scale in poses:
+        centre = x - shift if row % 2 else x + shift
+        yield key("transform/position", t, [centre, y, 0])
+        yield key("transform/scale", t, [scale, scale, 100])
+
+
 def rig(scene):
     from gen import comp, key
 
-    commands = [comp("Main", 1920, 1080, 1),
-                ("layer.newSolid", dict(name="Background", color="#102030")),
-                ("layer.newNull", dict(name="Rig"))]
     # The keyed control keeps both sliders but animates the transforms
     # directly. The shutter lies inside a ramp at frame 9, a hold elsewhere
     # in the sample set. The outer tiles stay inside the picture throughout.
     poses = ((0, -32, 60), (.2, -32, 60), (.4, 32, 120),
              (.6, 32, 120), (.8, -32, 60), (1, -32, 60))
+    colors = ("#c6f6ff", "#ffce68")
+    commands = []
+    if scene in COLLAPSED:
+        # Reuse one child per travel direction. Only the shape inside moves.
+        for row, color in enumerate(colors):
+            commands += [
+                comp(f"Travel {row}", 192, 216, 1),
+                ("layer.newShape", dict(name="Panel", kind="rect", size=[100, 72],
+                                        position=[96, 108], fill=color)),
+                *tile_keys(poses, row, 96, 108),
+                ("layer.setSwitch", dict(layer="Panel", switch="motionBlur", value=True)),
+                ("comp.setSwitch", dict(switch="motionBlur", value=True)),
+            ]
+    commands += [comp("Main", 1920, 1080, 1),
+                 ("layer.newSolid", dict(name="Background", color="#102030")),
+                 ("layer.newNull", dict(name="Rig"))]
     for index in (1, 2):
         commands.append(("effect.apply", dict(layer="Rig", effect="ec.control.slider")))
         for pose in poses:
@@ -68,7 +91,21 @@ def rig(scene):
         for col in range(10):
             name = f"Tile {row+1}-{col+1}"
             x, y = 96 + 192 * col, 108 + 216 * row
-            color = "#ffce68" if row % 2 else "#c6f6ff"
+            color = colors[row % 2]
+            if scene in COLLAPSED:
+                # Force isolation without cutting into the swept rectangle.
+                child = f"Travel {row % 2}"
+                window = "Window " + name
+                commands += [
+                    ("layer.newShape", dict(name=window, kind="rect", size=[190, 120],
+                                            position=[x, y], fill="#ffffff")),
+                    ("layer.addItem", dict(item=child, position=[x, y], time=0)),
+                    ("layer.rename", dict(layer=child, name=name)),
+                    ("layer.setSwitch", dict(layer=name, switch="collapse", value=True)),
+                    ("layer.setSwitch", dict(layer=name, switch="motionBlur", value=False)),
+                    ("layer.setTrackMatte", dict(layer=name, matte=window, kind="alpha")),
+                ]
+                continue
             # Each opaque fill covers the tile's entire shutter sweep (at
             # most 184 x 87), so only the moving alpha determines coverage.
             if scene in MATTED:
@@ -77,10 +114,7 @@ def rig(scene):
             commands.append(("layer.newShape", dict(name=name, kind="rect", size=[100, 72],
                                                      position=[x, y], fill=color)))
             if scene != "rig":
-                for t, shift, scale in poses:
-                    centre = x - shift if row % 2 else x + shift
-                    commands += [key("transform/position", t, [centre, y, 0]),
-                                 key("transform/scale", t, [scale, scale, 100])]
+                commands.extend(tile_keys(poses, row, x, y))
             else:
                 sign = "-" if row % 2 else "+"
                 commands += [
@@ -131,7 +165,7 @@ def enabled(node):
         yield from enabled(child)
 
 
-def verify_rig(scene, item):
+def verify_rig(scene, item, items=None):
     layers = {layer["name"]: layer for layer in item["layers"]}
     tiles = [name for name in layers if name.startswith("Tile ")]
     require(item["enable_motion_blur"] and item["shutter_angle"] > 0 and len(tiles) == 50,
@@ -140,6 +174,17 @@ def verify_rig(scene, item):
         tile = layers[name]
         require(tile["switches"]["motion_blur"] == (scene in BLURRED), "wrong tile blur")
         require(tile["switches"]["video"] == (scene not in MATTED), "wrong tile visibility")
+        if scene in COLLAPSED:
+            window = layers["Window " + name]
+            require(tile["switches"]["collapse"] and tile["source"]["type"] == "Comp"
+                    and not window["switches"]["video"] and
+                    tile["track_matte"] == {"layer": window["id"], "kind": "Alpha"},
+                    "wrong collapsed isolation")
+            child = items[str(tile["source"]["item"])]["kind"]
+            panel, = child["layers"]
+            require(child["enable_motion_blur"] and child["shutter_angle"] > 0
+                    and panel["switches"]["video"] and panel["switches"]["motion_blur"],
+                    "inactive child shutter")
         if scene in MATTED:
             fill = layers["Fill " + name]
             require(fill["switches"]["video"] and
@@ -181,7 +226,7 @@ def generate(census, scene):
     expected = Counter((p["layer"], p["expression"]) for cmd, p in commands if cmd == "prop.setExpression")
     require(actual == expected, "missing, disabled or misplaced expression")
     if scene in RIGS:
-        verify_rig(scene, item)
+        verify_rig(scene, item, items)
     if scene in ADJUSTMENTS:
         verify_adjustments(scene, item, items)
     return plan
