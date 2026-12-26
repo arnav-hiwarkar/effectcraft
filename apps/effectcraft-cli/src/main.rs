@@ -14,6 +14,7 @@
 //! effectcraft-cli render-frame [--comp C] [--time S|--frame N] [--max-side PX|--scale K] [--out F.png] [--transparent]
 //! effectcraft-cli render [--comp C] --out FILE [--format h264|hevc|av1|prores|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff] [--start S] [--end S]
 //!     [--work-area] [--fps N] [--resolution full|half|third|quarter|K] [--quality best|draft] [--channels rgb|rgba]
+//!     [--video-helper API=ABSOLUTE_PATH]... [--vt-quality-permille 1..1000]
 //!     [--jpeg-quality N] [--bitrate KBPS] [--prores proxy|lt|standard|hq|4444|4444xq] [--audio auto|on|off]
 //!     [--profile main|main10] [--level auto|4.1] [--rate-control bitrate|quality] [--video-quality 1-100]
 //!     [--keyint FRAMES] [--webm-codec vp9|av1] [--audio-bitrate KBPS] [--opus-app audio|voice]
@@ -121,6 +122,7 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
   render-frame [--comp C] [--time S | --frame N] [--max-side PX | --scale K] [--out F.png] [--transparent]
   render [--comp C] --out FILE [--format F] [--start S] [--end S] [--work-area] [--fps N]
          [--resolution full|half|third|quarter|K] [--quality best|draft] [--channels rgb|rgba]
+         [--video-helper API=ABSOLUTE_PATH]... [--vt-quality-permille 1..1000]
          [--jpeg-quality N] [--bitrate KBPS] [--prores PROFILE] [--audio auto|on|off]
          [--profile main|main10] [--level auto|4.1] [--rate-control bitrate|quality] [--video-quality N]
          [--keyint FRAMES] [--webm-codec vp9|av1] [--audio-bitrate KBPS] [--opus-app audio|voice]
@@ -134,6 +136,12 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            a relative --out is relative to the working directory
                                            --allow-missing: render an item whose footage is missing or unreadable
                                            anyway (it fails with exit 1 otherwise)
+                                           --video-helper: run trusted executables in order for one H.264 or HEVC
+                                           output (up to five). vt uses the separate macOS prototype. nvenc, amf,
+                                           qsv and vaapi need external video protocol adapters. Software fallback
+                                           is possible only before input. Check timing.encoder for the actual choice.
+                                           --vt-quality-permille: try only vt at this point, keeping the original
+                                           bitrate for software fallback. No other helper uses this quality scale.
                                            --disk-cache: keep rendered layers and encoded frames in DIR, so
                                            the next render can reuse unchanged pictures. Bitrate-controlled
                                            video (including H.264) is reused only as a complete stream.
@@ -216,6 +224,8 @@ const VALUED: &[&str] = &[
     "--channels",
     "--jpeg-quality",
     "--bitrate",
+    "--video-helper",
+    "--vt-quality-permille",
     "--prores",
     "--audio",
     "--profile",
@@ -698,6 +708,9 @@ fn run(cmd: &str, args: &Args, json_out: bool) -> Result<(), Failure> {
     if args.flag("--autosave") && cmd != "mcp" {
         return usage_err("--autosave is only supported by mcp");
     }
+    if (args.flag("--video-helper") || args.flag("--vt-quality-permille")) && (cmd != "render" || args.flag("--queue")) {
+        return usage_err("video helpers require a single headless render with --out");
+    }
     template::validate(cmd, args)?;
     match cmd {
         "render" => render(args, json_out)?,
@@ -1049,6 +1062,56 @@ fn diagnostic(text: String, progress: bool) -> String {
     if progress { text.replace(['\r', '\n'], " ") } else { text }
 }
 
+/// Only the operator's command line can select an executable. Keep this out
+/// of project settings, engine commands, scripts and agent sessions.
+fn video_helpers(args: &Args, s: &mut Session) -> Result<(), Failure> {
+    use effectcraft_engine::project::render_queue::{OutputFormat, RateControlMode};
+    use effectcraft_host::hardware::{HardwareExporter, VideoAdapter, VideoHelperEncoder};
+
+    let specs = args.opts("--video-helper");
+    let points = args.opts("--vt-quality-permille");
+    if specs.is_empty() {
+        return if points.is_empty() { Ok(()) } else { usage_err("--vt-quality-permille requires --video-helper") };
+    }
+    let format = match args.opt("--format") {
+        Some(f) => OutputFormat::from_name(f),
+        None => args.opt("--out").and_then(OutputFormat::from_path),
+    };
+    if !matches!(format, Some(OutputFormat::H264 | OutputFormat::Hevc)) {
+        return usage_err("--video-helper requires H.264 or HEVC output");
+    }
+    // Refuse settings the general queue parser would clamp or ignore.
+    if args.opt("--bitrate").is_some_and(|s| !matches!(s.parse::<u32>(), Ok(50..=500_000))) {
+        return usage_err("--video-helper requires an integer bitrate from 50 to 500000 kbps");
+    }
+    if args.opt("--keyint").is_some_and(|s| !matches!(s.parse::<u32>(), Ok(0..=100_000))) {
+        return usage_err("--video-helper requires an integer keyframe interval from 0 to 100000");
+    }
+    let control = args.opt("--rate-control").and_then(RateControlMode::from_name);
+    if format == Some(OutputFormat::H264)
+        && (args.flag("--profile") || args.flag("--level") || args.flag("--video-quality") || control == Some(RateControlMode::Quality))
+    {
+        return usage_err("the H.264 helper supports only High profile, automatic level and bitrate control or an explicit VT quality point");
+    }
+    if let Some(point) = args.opt("--video-quality")
+        && (control != Some(RateControlMode::Quality) || !matches!(point.parse::<u8>(), Ok(1..=100)))
+    {
+        return usage_err("--video-quality needs --rate-control quality and an integer from 1 to 100 for HEVC software fallback");
+    }
+    let adapters = specs.into_iter().map(str::parse::<VideoAdapter>).collect::<Result<Vec<_>, _>>().map_err(Failure::Usage)?;
+    let mut encoder = VideoHelperEncoder::from_adapters(adapters).map_err(Failure::Usage)?;
+    if !points.is_empty() {
+        if args.flag("--video-quality") || args.flag("--rate-control") {
+            return usage_err("--vt-quality-permille cannot be combined with --video-quality or --rate-control");
+        }
+        let [point] = points.as_slice() else { return usage_err("supply only one --vt-quality-permille") };
+        let Ok(q @ 1..=1000) = point.parse::<u16>() else { return usage_err("--vt-quality-permille must be an integer from 1 to 1000") };
+        encoder.vt_quality_permille = Some(q);
+    }
+    s.exporter = Some(std::sync::Arc::new(HardwareExporter::new(encoder)));
+    Ok(())
+}
+
 /// `render`: queue `--comp` (or the active comp) with the given settings unless `--queue`, then
 /// render the queue with a progress line on stderr. Fails if any item fails.
 fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
@@ -1058,6 +1121,7 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
         return usage_err("render runs headless; use `exec renderQueue.add` / `renderQueue.render` with --bridge");
     }
     let mut s = session(args)?;
+    video_helpers(args, &mut s)?;
     if let Some(folder) = args.opt("--disk-cache") {
         s.prefs.disk.disk_cache_folder = from_cwd(folder)?;
         s.prefs.disk.disk_cache_enabled = true;

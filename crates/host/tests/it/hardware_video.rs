@@ -22,10 +22,12 @@ use effectcraft_helper_host::video::wire::{
     Codec, Device, EncodeCaps, EncodeOpen, ErrorCode, MAGIC, PacketRef, Plane, Region, Slot, VideoHello, VideoReply, VideoRequest,
 };
 use effectcraft_host::FileExporter;
-use effectcraft_host::hardware::{HardwareExporter, VideoHelperEncoder};
+use effectcraft_host::hardware::{HardwareExporter, VideoAdapter, VideoHelperEncoder, VideoProvider};
 use effectcraft_project::{Comp, ItemId, ItemKind, LayerSource, Project, Solid, build};
 use effectcraft_time::FrameRate;
 
+/// Synthetic API and session acknowledgements only. All pictures still use software.
+const MOCK_API: &str = "EC_STAND_IN_API";
 const SCENARIO: &str = "EC_STAND_IN";
 const ALONE: &str = "EC_ALONE";
 /// A file the stand-in writes its process id to once it hangs.
@@ -126,7 +128,7 @@ impl StandIn {
         let device = Device {
             id: "cpu".into(),
             name: "the built-in software encoder".into(),
-            api: if self.is("unconfirmed_vt") { "VideoToolbox" } else { "stand-in, not hardware" }.into(),
+            api: std::env::var(MOCK_API).unwrap_or_else(|_| if self.is("unconfirmed_vt") { "VideoToolbox" } else { "stand-in, not hardware" }.into()),
             driver: "tests".into(),
             encode,
             decode: vec![],
@@ -185,7 +187,7 @@ impl StandIn {
             codec_config: base64(&config),
             delay,
             reorder: Some(reorder),
-            hardware: false,
+            hardware: std::env::var_os(MOCK_API).is_some() && !self.is("unconfirmed"),
             vt_quality_permille: None,
         });
         self.open = Some(open);
@@ -201,6 +203,9 @@ impl StandIn {
     fn frame(&mut self, job: u64, frame: u64, slot: u32, planes: &[Plane; 3]) {
         if self.failed {
             return;
+        }
+        if frame == 0 && self.is("first_submit_lost") {
+            std::process::exit(3);
         }
         if frame == 40 {
             match self.scenario.as_str() {
@@ -540,6 +545,72 @@ fn before_the_first_frame_every_failure_gives_the_software_movie_and_the_reason(
         let (_dir, path) = earlier();
         let r = export(&HardwareExporter::new(missing), &h264, &path, None, &mut |_| true).expect("no helper");
         assert!(r.timing.expect("timing").encoder.contains("can't start the video helper"));
+    });
+}
+
+fn adapter(provider: VideoProvider, advertised: &'static str, scenario: &'static str) -> VideoAdapter {
+    VideoAdapter::new(provider, move || {
+        let mut cmd = Command::new(std::env::current_exe().expect("this binary"));
+        cmd.args(["--exact", "hardware_video::stand_in", "--nocapture"]).env(SCENARIO, scenario).env(MOCK_API, advertised);
+        cmd
+    })
+}
+
+#[test]
+fn only_a_matching_confirmed_session_with_valid_headers_wins() {
+    alone("only_a_matching_confirmed_session_with_valid_headers_wins", None, || {
+        for format in [OutputFormat::H264, OutputFormat::Hevc] {
+            effectcraft_helper_host::blocklist::clear();
+            let (dir, path) = earlier();
+            let om = module(format);
+            let want = software(&om, dir.path());
+            let encoder = VideoHelperEncoder::from_adapters(vec![
+                adapter(VideoProvider::Nvenc, "vaapi", "ok"),
+                adapter(VideoProvider::Amf, "amf", "unconfirmed"),
+                adapter(VideoProvider::Qsv, "QSV", "contradictory_profile"),
+                adapter(VideoProvider::VideoToolbox, "VideoToolbox", "refuses"),
+                adapter(VideoProvider::Vaapi, "vaapi", "ok"),
+            ])
+            .expect("providers");
+            let result = export(&HardwareExporter::new(encoder), &om, &path, None, &mut |_| true).expect("last helper");
+            let receipt = result.timing.expect("timing").encoder;
+            assert!(receipt.contains("hardware encoder: VAAPI") && receipt.contains("reported by helper"), "{receipt}");
+            assert!(
+                receipt.contains("no device") && receipt.contains("did not confirm") && receipt.contains("invalid codec") && receipt.contains("OutOfMemory"),
+                "{receipt}"
+            );
+            assert!(std::fs::read(&path).expect("movie") == want, "changed the request for {format:?}");
+        }
+    });
+}
+
+#[test]
+fn losing_the_first_submit_never_opens_another_provider() {
+    alone("losing_the_first_submit_never_opens_another_provider", None, || {
+        let (dir, path) = earlier();
+        let encoder = VideoHelperEncoder::from_adapters(vec![
+            adapter(VideoProvider::Nvenc, "nvenc", "first_submit_lost"),
+            VideoAdapter::new(VideoProvider::Amf, || panic!("retried a submitted job")),
+        ])
+        .expect("providers");
+        let error = export(&HardwareExporter::new(encoder), &module(OutputFormat::H264), &path, None, &mut |_| true).expect_err("first submission failed");
+        assert!(error.contains("hardware encoding failed"), "{error}");
+        only_the_earlier_render(dir.path(), &path, "first submission");
+    });
+}
+
+#[test]
+fn a_vt_quality_point_never_opens_a_bitrate_adapter() {
+    alone("a_vt_quality_point_never_opens_a_bitrate_adapter", None, || {
+        let (dir, path) = earlier();
+        let om = module(OutputFormat::H264);
+        let want = software(&om, dir.path());
+        let mut encoder = VideoHelperEncoder::from_adapters(vec![VideoAdapter::new(VideoProvider::Qsv, || panic!("translated VT quality"))]).expect("provider");
+        encoder.vt_quality_permille = Some(800);
+        let result = export(&HardwareExporter::new(encoder), &om, &path, None, &mut |_| true).expect("software fallback");
+        let receipt = result.timing.expect("timing").encoder;
+        assert!(receipt.contains("software encoder") && !receipt.contains("hardware encoder:"), "{receipt}");
+        assert!(std::fs::read(&path).expect("movie") == want);
     });
 }
 

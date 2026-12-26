@@ -120,6 +120,8 @@ pub struct Opened {
     pub reorder: u32,
     /// The helper's encoder API says this job runs on hardware.
     pub hardware: bool,
+    /// The exact VT point confirmed by this session, absent in bitrate mode.
+    pub vt_quality_permille: Option<u16>,
 }
 
 /// One MP4 sample: length-prefixed NAL units.
@@ -164,6 +166,7 @@ struct JobState {
 
 pub struct VideoHelper<'a> {
     conn: Option<Conn>,
+    block_id: String,
     shared: Option<Shared>,
     jobs: Jobs,
     state: HashMap<u64, JobState>,
@@ -188,7 +191,7 @@ impl VideoHelper<'static> {
 
     /// For a prepared command (tests give the stand-in helper its settings in the environment).
     pub fn start_with(cmd: Command, opts: Options) -> Result<Self, String> {
-        VideoHelper::launch(cmd, opts, None, None).map_err(|e| e.to_string())
+        VideoHelper::launch(cmd, opts, None, None, BLOCK_ID.into()).map_err(|e| e.to_string())
     }
 }
 
@@ -196,21 +199,43 @@ impl<'a> VideoHelper<'a> {
     /// For an export the user can `stop` at any time, also while the helper hangs. The helper has
     /// `start_timeout` in all to say hello and open the first job.
     pub fn start_for_export(cmd: Command, opts: Options, start_timeout: Duration, stop: Option<&'a AtomicBool>) -> Result<Self, VideoError> {
-        VideoHelper::launch(cmd, opts, Some(deadline(start_timeout)), stop)
+        VideoHelper::launch(cmd, opts, Some(deadline(start_timeout)), stop, BLOCK_ID.into())
     }
 
-    fn launch(mut cmd: Command, opts: Options, start_by: Option<Instant>, stop: Option<&'a AtomicBool>) -> Result<Self, VideoError> {
-        if blocklist::is_blocked(BLOCK_ID) {
+    /// Start one explicitly named adapter. Multiple API names for the same executable
+    /// share crash accounting. Never persist a local program path in the block list.
+    pub fn start_adapter(cmd: Command, opts: Options, start_by: Instant, stop: Option<&'a AtomicBool>) -> Result<Self, VideoError> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        let path = Path::new(cmd.get_program());
+        if !path.is_absolute() {
+            return Err(VideoError::Request("a video adapter needs an absolute executable path".into()));
+        }
+        let mut key = DefaultHasher::new();
+        path.canonicalize().as_deref().unwrap_or(path).hash(&mut key);
+        let block_id = format!("{BLOCK_ID}-{:016x}", key.finish());
+        Self::launch(cmd, opts, Some(start_by), stop, block_id)
+    }
+
+    fn launch(mut cmd: Command, opts: Options, start_by: Option<Instant>, stop: Option<&'a AtomicBool>, block_id: String) -> Result<Self, VideoError> {
+        if blocklist::is_blocked(&block_id) {
             return Err(VideoError::Helper("the video helper was turned off after it stopped 3 times; retry it in Settings".into()));
         }
         let failed = |what: &str, e: std::io::Error| VideoError::Request(format!("can't {what} the frame exchange file: {e}"));
         let exchange = Exchange::create().map_err(|e| failed("create", e))?;
         let file = OpenOptions::new().read(true).write(true).open(exchange.path()).map_err(|e| failed("open", e))?;
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return Err(VideoError::Stopped);
+        }
+        if start_by.is_some_and(|by| Instant::now() >= by) {
+            return Err(VideoError::Request("no time left to start the video helper".into()));
+        }
         let conn = spawn(&mut cmd).map_err(VideoError::Request)?;
         let first = NEXT_JOB.load(std::sync::atomic::Ordering::Relaxed);
         let shared = Some(Shared { exchange, file });
         let mut helper = VideoHelper {
             conn: Some(conn),
+            block_id,
             shared,
             jobs: Jobs::new(first),
             state: HashMap::new(),
@@ -316,9 +341,11 @@ impl<'a> VideoHelper<'a> {
         let job = msg.job;
         NEXT_JOB.fetch_max(self.jobs.next_id(), std::sync::atomic::Ordering::Relaxed);
         self.send(&VideoRequest::EncodeOpen(msg), self.start_wait())?;
-        let (config, delay, reorder, hardware) = loop {
+        let (config, delay, reorder, hardware, vt_quality_permille) = loop {
             match self.receive(self.start_wait())? {
-                Some(Verdict::Opened { job: j, codec_config, delay, reorder, hardware }) if j == job => break (codec_config, delay, reorder, hardware),
+                Some(Verdict::Opened { job: j, codec_config, delay, reorder, hardware, vt_quality_permille }) if j == job => {
+                    break (codec_config, delay, reorder, hardware, vt_quality_permille);
+                }
                 Some(other) => self.unexpected(job, other)?,
                 None => return Err(self.broke("the video helper did not answer encode.open in time".into())),
             }
@@ -347,7 +374,7 @@ impl<'a> VideoHelper<'a> {
             job,
             JobState { width: p.width, height: p.height, slots, flush, sent: VecDeque::new(), packets: VecDeque::new(), delay: u64::from(delay), held: 0 },
         );
-        Ok(Opened { job, codec_config, delay, reorder, hardware })
+        Ok(Opened { job, codec_config, delay, reorder, hardware, vt_quality_permille })
     }
 
     /// Send one picture. Waits for a reply when the slot or byte limit is reached.
@@ -436,7 +463,7 @@ impl<'a> VideoHelper<'a> {
     fn close(&mut self, job: u64) -> Result<(), VideoError> {
         self.alive()?;
         self.jobs.close(job).map_err(|e| VideoError::Request(e.to_string()))?;
-        self.send(&VideoRequest::EncodeClose { job }, self.opts.frame_timeout)?;
+        self.send(&VideoRequest::EncodeClose { job }, self.control_wait())?;
         self.state.remove(&job);
         Ok(())
     }
@@ -513,15 +540,20 @@ impl<'a> VideoHelper<'a> {
     }
 
     fn cancel_sent(&mut self, job: u64) -> Result<(), VideoError> {
-        self.send(&VideoRequest::Cancel { job }, self.opts.frame_timeout)?;
+        self.send(&VideoRequest::Cancel { job }, self.control_wait())?;
         loop {
-            match self.receive(self.opts.frame_timeout)? {
+            match self.receive(self.control_wait())? {
                 Some(Verdict::Cancelled { job: j }) if j == job => break,
                 Some(_) => {}
                 None => return Err(self.broke("the video helper did not answer cancel in time".into())),
             }
         }
         self.close(job)
+    }
+
+    // A refusal during startup must not buy another frame timeout for cancel and close.
+    fn control_wait(&self) -> Duration {
+        if self.start_by.is_some() { self.opts.frame_timeout.min(self.start_wait()) } else { self.opts.frame_timeout }
     }
 
     fn oldest_wait(&self) -> Duration {
@@ -675,14 +707,33 @@ impl<'a> VideoHelper<'a> {
         if !stopped {
             log::warn!("video helper: still running {} s after it was killed; giving up on it", self.opts.stop_wait.as_secs());
         }
-        if count && blocklist::note_crash(BLOCK_ID) {
+        if count && blocklist::note_crash(&self.block_id) {
             log::warn!("video helper: stopped {} times, turned off", blocklist::CRASH_LIMIT);
         }
     }
 
     fn grow(&mut self, len: u64) -> Result<(), VideoError> {
-        let Some(s) = self.shared.as_mut() else { return Err(VideoError::Helper("the video helper has stopped".into())) };
-        fill_to(&mut s.file, len).map_err(|e| VideoError::Request(format!("can't reserve {} MiB for the frame exchange: {e}", len.div_ceil(1 << 20))))
+        let failed = |e| VideoError::Request(format!("can't reserve {} MiB for the frame exchange: {e}", len.div_ceil(1 << 20)));
+        let mut at = self.exchange_file()?.seek(SeekFrom::End(0)).map_err(failed)?;
+        // Fill the file before handing it to the encoder. Revisit cancellation and
+        // the provider's share of startup time between writes, including flush space.
+        let zeros = vec![0; 1 << 20];
+        loop {
+            self.check_stop()?;
+            if self.start_by.is_some() && self.start_wait().is_zero() {
+                return Err(VideoError::Request("could not reserve the frame exchange in time".into()));
+            }
+            if at >= len {
+                return Ok(());
+            }
+            let n = zeros.len().min(usize::try_from(len - at).unwrap_or(zeros.len()));
+            self.exchange_file()?.write_all(zeros.get(..n).unwrap_or_default()).map_err(failed)?;
+            at += n as u64;
+        }
+    }
+
+    fn exchange_file(&mut self) -> Result<&mut File, VideoError> {
+        self.shared.as_mut().map(|s| &mut s.file).ok_or_else(|| VideoError::Helper("the video helper has stopped".into()))
     }
 
     fn write_at(&mut self, at: u64, bytes: &[u8]) -> Result<(), VideoError> {
@@ -718,19 +769,6 @@ fn poll_exit(mut running: impl FnMut() -> bool, mut remaining: impl FnMut() -> D
         delay = (delay * 2).min(Duration::from_millis(10));
     }
     true
-}
-
-/// Write zeros up to `len`: a full disk or `/dev/shm` shows here, before the first frame, and a
-/// helper that maps the file never meets a page that cannot be had.
-fn fill_to(file: &mut File, len: u64) -> std::io::Result<()> {
-    let mut at = file.seek(SeekFrom::End(0))?;
-    let zeros = vec![0; 1 << 20];
-    while at < len {
-        let n = zeros.len().min(usize::try_from(len - at).unwrap_or(zeros.len()));
-        file.write_all(zeros.get(..n).unwrap_or_default())?;
-        at += n as u64;
-    }
-    Ok(())
 }
 
 fn align(n: u64) -> u64 {

@@ -1,7 +1,7 @@
 //! H.264 and HEVC on video hardware, through a hook the host implements: this crate builds for the
 //! web and starts no processes.
 //!
-//! A hardware encoder is asked for the whole request once, before the first frame. It takes all of
+//! Each candidate is asked for the whole request before the first frame. One encoder takes all of
 //! it or the built-in encoder runs instead and the render log says why. After the first frame there
 //! is no way back: a failure ends the export, so one movie never holds packets of both. Nothing the
 //! hardware side returns is trusted: its configuration must show the picture that was asked for, and
@@ -10,7 +10,7 @@
 mod headers;
 
 use std::collections::BTreeSet;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use craft_media::bitstream::unescape_rbsp;
 use craft_media::isobmff::{AvcConfig, HevcConfig, HevcSps, SampleEntry};
@@ -48,6 +48,23 @@ pub struct HardwareRequest {
     pub primaries: u8,
     pub transfer: u8,
     pub matrix: u8,
+}
+
+impl HardwareRequest {
+    /// A host with multiple candidates can discard an unusable session while it still
+    /// has alternatives. Export independently validates the selected job at the boundary.
+    pub fn validate_configuration(&self, config: &[u8], reorder: u32) -> std::result::Result<(), String> {
+        self.configuration(config, reorder).map(drop)
+    }
+
+    fn configuration(&self, config: &[u8], reorder: u32) -> std::result::Result<(SampleEntry, Headers), String> {
+        // A sample's time offset is at most two such leads, and MP4 has 31 bits for it.
+        let lead = u64::from(reorder) * u64::from(self.rate[1]);
+        if reorder > MAX_REORDER || lead > i32::MAX as u64 / 2 {
+            return Err(format!("it reorders {reorder} frames"));
+        }
+        sample_entry(config, self)
+    }
 }
 
 /// One MP4 sample: NAL units with 4-byte lengths. `pts` and `dts` are in 1 / `rate[0]` seconds.
@@ -178,6 +195,9 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
         let job = hook.open(&request, cx.job.options.stop)?;
         Hardware::new(job, &request, codes).map_err(HardwareRefusal::Declined)
     });
+    if cx.job.options.stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+        return Err(ExportError::Cancelled);
+    }
     match opened {
         Ok(hardware) => {
             let what = if hardware.job.on_hardware() { "hardware encoder" } else { "external encoder (it does not say that it is hardware)" };
@@ -212,12 +232,7 @@ impl<'a> Hardware<'a> {
             return Err(why.into());
         }
         let reorder = job.reorder();
-        let entry = sample_entry(job.codec_config(), r).and_then(|e| {
-            // (a sample's time offset is at most two such leads, and MP4 has 31 bits for it)
-            let lead = u64::from(reorder) * u64::from(r.rate[1]);
-            if reorder > MAX_REORDER || lead > i32::MAX as u64 / 2 { Err(format!("it reorders {reorder} frames")) } else { Ok(e) }
-        });
-        let (mut entry, headers) = match entry {
+        let (mut entry, headers) = match r.configuration(job.codec_config(), reorder) {
             Ok(entry) => entry,
             Err(e) => {
                 let why = format!("the hardware encoder's codec configuration is not usable: {e}");

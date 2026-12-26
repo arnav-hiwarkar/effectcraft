@@ -1,20 +1,20 @@
 //! Exports through a hardware video helper (`docs/video-helper-protocol.md`).
 //!
-//! **Not used by EffectCraft.** The helper is a standalone prototype. No setting, environment
-//! variable, command or project turns this on: [`crate::session`] exports with
-//! [`crate::FileExporter`]. Tests and the `hardware_export` example build a [`HardwareExporter`]
-//! themselves and name the program it runs.
+//! Native CLI renders can explicitly name trusted executables in preference order.
+//! Normal sessions use [`crate::FileExporter`]. Projects cannot supply programs.
 
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use effectcraft_engine::project::render_queue::OutputFormat;
 use effectcraft_engine::render_queue::LocalFuture;
 use effectcraft_engine::{ExportJob, ExportResult, Exporter};
 use effectcraft_export::{ExportError, HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo};
 use effectcraft_helper_host::video::client::{EncodeParams, EncodedPacket, Opened, Options, Picture, VideoError, VideoHelper};
-use effectcraft_helper_host::video::wire::{Codec, Colour, ColourRange, ErrorCode};
+use effectcraft_helper_host::video::wire::{Codec, Colour, ColourRange, HELPER_ARG};
 
 use crate::FileExporter;
 
@@ -22,33 +22,115 @@ use crate::FileExporter;
 /// packets of the frames the encoder holds back.
 const MAX_EXCHANGE: u64 = 256 << 20;
 
-/// Runs one helper process per export.
-pub struct VideoHelperEncoder {
+/// The API an operator expects an adapter to advertise. Only the VideoToolbox
+/// implementation is included in this repository. The others need external adapters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoProvider {
+    VideoToolbox,
+    Nvenc,
+    Amf,
+    Qsv,
+    Vaapi,
+}
+
+impl VideoProvider {
+    fn name(self) -> &'static str {
+        match self {
+            Self::VideoToolbox => "VideoToolbox",
+            Self::Nvenc => "NVENC",
+            Self::Amf => "AMF",
+            Self::Qsv => "QSV",
+            Self::Vaapi => "VAAPI",
+        }
+    }
+
+    fn advertised(api: &str) -> Option<Self> {
+        [Self::VideoToolbox, Self::Nvenc, Self::Amf, Self::Qsv, Self::Vaapi].into_iter().find(|p| p.name().eq_ignore_ascii_case(api))
+    }
+}
+
+/// A trusted native helper. The command must name an absolute path and speak
+/// the video helper protocol. No executable is discovered or fetched.
+pub struct VideoAdapter {
+    provider: Option<VideoProvider>,
     command: Box<dyn Fn() -> Command + Send + Sync>,
+}
+
+impl VideoAdapter {
+    pub fn new(provider: VideoProvider, command: impl Fn() -> Command + Send + Sync + 'static) -> Self {
+        Self { provider: Some(provider), command: Box::new(command) }
+    }
+
+    /// Keep raw paths and untrusted reply text out of the selected encoder's receipt.
+    /// The standalone protocol example still gives its developer the original diagnostic.
+    fn refusal(&self, error: VideoError) -> HardwareRefusal {
+        let why = match error {
+            VideoError::Stopped => return HardwareRefusal::Stopped,
+            e if self.provider.is_none() => e.to_string(),
+            VideoError::Job { code, .. } => format!("refused ({code:?})"),
+            VideoError::Helper(_) => "blocked, stopped or invalid reply".into(),
+            VideoError::Request(_) => "could not start or reserve exchange space".into(),
+        };
+        HardwareRefusal::Declined(why)
+    }
+
+    pub fn at(provider: VideoProvider, program: PathBuf) -> Result<Self, String> {
+        if !program.is_absolute() {
+            return Err("a video helper needs an absolute executable path".into());
+        }
+        Ok(Self::new(provider, move || {
+            let mut cmd = Command::new(&program);
+            cmd.arg(HELPER_ARG);
+            cmd
+        }))
+    }
+}
+
+impl std::str::FromStr for VideoAdapter {
+    type Err = String;
+
+    fn from_str(spec: &str) -> Result<Self, String> {
+        let (api, path) = spec.split_once('=').ok_or("expected API=ABSOLUTE_PATH for the video helper")?;
+        let provider = if api.eq_ignore_ascii_case("vt") {
+            VideoProvider::VideoToolbox
+        } else {
+            VideoProvider::advertised(api).ok_or("expected vt, nvenc, amf, qsv or vaapi for the video helper")?
+        };
+        Self::at(provider, path.into())
+    }
+}
+
+pub struct VideoHelperEncoder {
+    adapters: Vec<VideoAdapter>,
     pub options: Options,
     /// Opt in to the VT helper experiment. The original bitrate remains the software fallback.
     pub vt_quality_permille: Option<u16>,
-    /// What starting the helper and opening the encoder may take together.
+    /// Shared across every startup attempt for this movie.
     pub start_timeout: Duration,
 }
 
 impl VideoHelperEncoder {
+    /// Single unpinned helper for the protocol example, including software stand-ins.
     pub fn new(command: impl Fn() -> Command + Send + Sync + 'static) -> Self {
-        let load_timeout = Duration::from_secs(60);
-        Self {
-            command: Box::new(command),
-            options: Options { load_timeout, ..Options::default() },
-            start_timeout: Duration::from_secs(30),
-            vt_quality_permille: None,
+        Self::configured(vec![VideoAdapter { provider: None, command: Box::new(command) }])
+    }
+
+    /// Try one explicit path at a time, in order. Only hardware-confirmed jobs qualify.
+    pub fn from_adapters(adapters: Vec<VideoAdapter>) -> Result<Self, String> {
+        if !(1..=5).contains(&adapters.len()) {
+            return Err("supply between one and five video helpers".into());
         }
+        Ok(Self::configured(adapters))
+    }
+
+    fn configured(adapters: Vec<VideoAdapter>) -> Self {
+        let load_timeout = Duration::from_secs(60);
+        Self { adapters, options: Options { load_timeout, ..Options::default() }, start_timeout: Duration::from_secs(30), vt_quality_permille: None }
     }
 }
 
-fn refusal(e: VideoError) -> HardwareRefusal {
-    match e {
-        VideoError::Stopped => HardwareRefusal::Stopped,
-        other => HardwareRefusal::Declined(other.to_string()),
-    }
+fn running(stop: Option<&AtomicBool>) -> Result<(), HardwareRefusal> {
+    if stop.is_some_and(|s| s.load(Ordering::Relaxed)) { Err(HardwareRefusal::Stopped) } else { Ok(()) }
 }
 
 fn failure(e: VideoError) -> ExportError {
@@ -60,18 +142,81 @@ fn failure(e: VideoError) -> ExportError {
 
 impl HardwareVideo for VideoHelperEncoder {
     fn open<'a>(&'a self, r: &HardwareRequest, stop: Option<&'a AtomicBool>) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
-        let mut command = (self.command)();
-        let mut why = "the video helper found no hardware encoder".to_string();
-        if let Some(q) = self.vt_quality_permille {
-            if !(1..=1000).contains(&q) {
-                return Err(HardwareRefusal::Declined("VT quality must be from 1 to 1000".into()));
-            }
-            command.arg(format!("--vt-quality-permille={q}"));
-            why = format!("no hardware encoder advertised VT quality {q}/1000");
+        running(stop)?;
+        if self.vt_quality_permille.is_some_and(|q| !(1..=1000).contains(&q)) {
+            return Err(HardwareRefusal::Declined("VT quality must be from 1 to 1000".into()));
         }
-        let mut helper = VideoHelper::start_for_export(command, self.options, self.start_timeout, stop).map_err(refusal)?;
-        for device in helper.devices().to_vec() {
-            if self.vt_quality_permille.is_some() && device.api != "VideoToolbox" {
+        let Some(deadline) = Instant::now().checked_add(self.start_timeout) else {
+            return Err(HardwareRefusal::Declined("invalid video helper startup timeout".into()));
+        };
+        let mut declined = Vec::new();
+        let eligible = self.adapters.iter().filter(|a| self.vt_quality_permille.is_none() || a.provider.is_none_or(|api| api == VideoProvider::VideoToolbox));
+        let mut left = eligible.clone().count() as u32;
+        if left == 0 {
+            return Err(HardwareRefusal::Declined("VT quality requires a VideoToolbox helper".into()));
+        }
+        for adapter in eligible {
+            running(stop)?;
+            // Reserve time for later providers even when the first hangs. Unused
+            // time carries forward. The list is bounded and includes this attempt.
+            let now = Instant::now();
+            let budget = deadline.saturating_duration_since(now) / left;
+            left -= 1;
+            if budget.is_zero() {
+                declined.push("no startup time remaining".into());
+                break;
+            }
+            let by = now + budget;
+            let result = self.try_adapter(adapter, r, by, stop);
+            running(stop)?;
+            match result {
+                Ok(mut job) => {
+                    if !declined.is_empty() {
+                        job.description.push_str(&format!(", earlier attempts declined ({})", declined.join(", ")));
+                    }
+                    return Ok(Box::new(job));
+                }
+                Err(HardwareRefusal::Stopped) => return Err(HardwareRefusal::Stopped),
+                Err(HardwareRefusal::Declined(why)) => {
+                    let Some(api) = adapter.provider else { return Err(HardwareRefusal::Declined(why)) };
+                    let reason = if Instant::now() >= by { "startup timed out" } else { &why };
+                    declined.push(format!("{} {reason}", api.name()));
+                }
+            }
+        }
+        running(stop)?;
+        Err(HardwareRefusal::Declined(declined.join(", ")))
+    }
+}
+
+impl VideoHelperEncoder {
+    fn try_adapter<'a>(&self, adapter: &VideoAdapter, r: &HardwareRequest, by: Instant, stop: Option<&'a AtomicBool>) -> Result<Job<'a>, HardwareRefusal> {
+        let mut command = (adapter.command)();
+        if let Some(q) = self.vt_quality_permille {
+            command.arg(format!("--vt-quality-permille={q}"));
+        }
+        let mut helper = if adapter.provider.is_some() {
+            VideoHelper::start_adapter(command, self.options, by, stop)
+        } else {
+            VideoHelper::start_for_export(command, self.options, by.saturating_duration_since(Instant::now()), stop)
+        }
+        .map_err(|e| adapter.refusal(e))?;
+        // encode.open addresses only an id. Duplicate ids could combine one
+        // device's advertised API with a different device's capabilities.
+        let mut ids = HashSet::new();
+        if helper.devices().iter().any(|d| d.id.trim().is_empty() || !ids.insert(d.id.as_str())) {
+            let why = "the video helper advertised missing or ambiguous device ids";
+            helper.reject(why);
+            return Err(HardwareRefusal::Declined(why.into()));
+        }
+        let mut why = HardwareRefusal::Declined("no device advertised the requested API".into());
+        for (index, device) in helper.devices().to_vec().into_iter().enumerate() {
+            running(stop)?;
+            if Instant::now() >= by {
+                return Err(HardwareRefusal::Declined("the video helper did not open in time".into()));
+            }
+            let api = VideoProvider::advertised(&device.api);
+            if (adapter.provider.is_some() && adapter.provider != api) || (self.vt_quality_permille.is_some() && api != Some(VideoProvider::VideoToolbox)) {
                 continue;
             }
             let (codec, profile) = match r.codec {
@@ -90,22 +235,40 @@ impl HardwareVideo for VideoHelperEncoder {
                 keyint: r.keyint,
                 colour: Colour { primaries: r.primaries.into(), transfer: r.transfer.into(), matrix: r.matrix.into(), range: ColourRange::Limited },
             };
-            match helper.open_encoder_bounded(&params, MAX_EXCHANGE) {
-                Ok(opened) => {
-                    if device.api == "VideoToolbox" && !opened.hardware {
-                        let why = "VideoToolbox did not confirm an active hardware session";
-                        helper.reject(why);
-                        return Err(HardwareRefusal::Declined(why.into()));
-                    }
-                    let description = format!("{} ({}, {}), helper {}", device.api, device.name, device.driver, helper.version());
-                    return Ok(Box::new(Job { helper, opened, description, vt_quality_permille: self.vt_quality_permille }));
+            let opened = match helper.open_encoder_bounded(&params, MAX_EXCHANGE) {
+                Ok(opened) => opened,
+                Err(e @ VideoError::Job { .. }) if helper.is_running() => {
+                    why = adapter.refusal(e);
+                    continue;
                 }
-                // (the next device may take it)
-                Err(VideoError::Job { code: ErrorCode::Unsupported, message }) => why = message,
-                Err(other) => return Err(refusal(other)),
+                Err(e) => return Err(adapter.refusal(e)),
+            };
+            if !opened.hardware
+                && let Some(provider) = api
+            {
+                let reason = if adapter.provider.is_some() {
+                    "did not confirm an active hardware session".to_string()
+                } else {
+                    format!("{} did not confirm an active hardware session", provider.name())
+                };
+                helper.reject(&reason);
+                return Err(HardwareRefusal::Declined(reason));
             }
+            let description = if let Some(provider) = adapter.provider {
+                if let Err(reason) = r.validate_configuration(&opened.codec_config, opened.reorder) {
+                    helper.reject(&reason);
+                    return Err(HardwareRefusal::Declined("invalid codec configuration or reorder depth".into()));
+                }
+                format!("{} (session reported by helper, device #{})", provider.name(), index + 1)
+            } else {
+                format!("{} ({}, {}), helper {}", device.api, device.name, device.driver, helper.version())
+            };
+            if Instant::now() >= by {
+                return Err(HardwareRefusal::Declined("the video helper did not open in time".into()));
+            }
+            return Ok(Job { helper, opened, description });
         }
-        Err(HardwareRefusal::Declined(why))
+        Err(why)
     }
 }
 
@@ -114,7 +277,6 @@ struct Job<'a> {
     helper: VideoHelper<'a>,
     opened: Opened,
     description: String,
-    vt_quality_permille: Option<u16>,
 }
 
 fn packets(from: Vec<EncodedPacket>) -> Vec<HardwarePacket> {
@@ -129,7 +291,7 @@ impl HardwareJob for Job<'_> {
         self.opened.hardware
     }
     fn vt_quality_permille(&self) -> Option<u16> {
-        self.vt_quality_permille
+        self.opened.vt_quality_permille
     }
     fn codec_config(&self) -> &[u8] {
         &self.opened.codec_config
