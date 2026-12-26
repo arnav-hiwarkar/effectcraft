@@ -131,15 +131,15 @@ struct Output {
 
 struct Buffers {
     output: Output,
-    staging: wgpu::Buffer,
+    staging: Option<wgpu::Buffer>,
 }
 
 impl Buffers {
-    fn bytes(size: u64) -> u64 {
-        2 * size + 32
+    fn bytes(&self) -> u64 {
+        self.output.storage.size() + 32 + self.staging.as_ref().map_or(0, wgpu::Buffer::size)
     }
 
-    fn prepare(device: &wgpu::Device, size: u64, params: [u8; 32], cached: Option<Self>) -> Result<Self, String> {
+    fn prepare(device: &wgpu::Device, size: u64, params: [u8; 32], cached: Option<Self>, readback: bool) -> Result<Self, String> {
         let cached = match cached {
             Some(b) if b.output.params == params => return Ok(b),
             other => other,
@@ -156,14 +156,16 @@ impl Buffers {
             let storage = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("yuv420 out"),
                 size,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                usage: if readback { wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC } else { wgpu::BufferUsages::STORAGE },
                 mapped_at_creation: false,
             });
-            let staging = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("yuv420 staging"),
-                size,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
+            let staging = readback.then(|| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("yuv420 staging"),
+                    size,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
             });
             Self { output: Output { storage, uniform, params }, staging }
         })
@@ -185,7 +187,7 @@ impl Pool {
     }
 
     fn bytes(&self) -> u64 {
-        self.busy_bytes() + self.free.iter().map(|b| Buffers::bytes(b.staging.size())).sum::<u64>()
+        self.busy_bytes() + self.free.iter().map(Buffers::bytes).sum::<u64>()
     }
 }
 
@@ -197,13 +199,19 @@ struct Slot<'a> {
 
 impl<'a> Slot<'a> {
     fn reserve(owner: &'a Mutex<Pool>, size: u64) -> Option<(Self, Option<Buffers>)> {
+        Self::reserve_for(owner, size, None)
+    }
+
+    // Charge the private consumer result until delivery, or staging for a host read.
+    fn reserve_for(owner: &'a Mutex<Pool>, size: u64, result_bytes: Option<u64>) -> Option<(Self, Option<Buffers>)> {
         let mut pool = owner.lock().ok()?;
         pool.busy.retain(|(pin, _)| pin.strong_count() != 0);
-        let bytes = Buffers::bytes(size);
+        let bytes = size.checked_add(32)?.checked_add(result_bytes.unwrap_or(size))?;
         if pool.busy.len() >= SLOTS || bytes > POOL_BYTES - pool.busy_bytes() {
             return None;
         }
-        let cached = pool.free.iter().position(|b| b.staging.size() == size).map(|i| pool.free.swap_remove(i));
+        let matches = |b: &Buffers| b.staging.is_none() == result_bytes.is_some() && b.output.storage.size() == size;
+        let cached = pool.free.iter().position(matches).map(|i| pool.free.swap_remove(i));
         while pool.busy.len() + pool.free.len() >= SLOTS || pool.bytes() + bytes > POOL_BYTES {
             pool.free.pop()?;
         }
@@ -212,14 +220,16 @@ impl<'a> Slot<'a> {
         Some((Self { pool: owner, pin, generation: pool.generation }, cached))
     }
 
-    fn recycle(self, buffers: Buffers) {
+    fn recycle(self, buffers: Buffers) -> bool {
         if let Ok(mut pool) = self.pool.lock() {
             let mine = Arc::downgrade(&self.pin);
             pool.busy.retain(|(pin, _)| !pin.ptr_eq(&mine));
             if pool.generation == self.generation {
                 pool.free.push(buffers);
+                return true;
             }
         }
+        false
     }
 }
 
@@ -259,21 +269,14 @@ impl Pending<'_> {
         let planes = result.map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 readback: {err}")).ok()?;
         g.check_health().ok()?;
         if let Some((slot, output)) = reuse {
-            slot.recycle(Buffers { output, staging: self.staging });
+            slot.recycle(Buffers { output, staging: Some(self.staging) });
         }
         Some(planes)
     }
 }
 
-/// Record the conversion of `img` over `bg` and submit it.
-pub(crate) fn start<'a>(e: &mut Enc<'a>, yp: &'a YuvPipe, img: &GpuImage, bg: [f32; 3], to: Yuv420) -> Option<Pending<'a>> {
-    let (w, h) = (img.width, img.height);
-    let g = e.g;
-    if !g.can_wait() {
-        return None;
-    }
-    let layout = Layout::new(w, h, to, &g.device.limits())?;
-    let size = layout.size();
+fn parameters(layout: Layout, bg: [f32; 3], to: Yuv420) -> [u8; 32] {
+    let (w, h) = (layout.w, layout.h);
     let mut params = [0u8; 32];
     // (the flags of `yuv.wgsl`)
     let codes = match to.codes {
@@ -288,13 +291,11 @@ pub(crate) fn start<'a>(e: &mut Enc<'a>, yp: &'a YuvPipe, img: &GpuImage, bg: [f
     for (i, v) in [bg[0], bg[1], bg[2], 1.0].into_iter().enumerate() {
         params[16 + i * 4..16 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
     }
-    let (slot, cached) = match Slot::reserve(&yp.pool, size) {
-        Some((slot, cached)) => (Some(slot), cached),
-        None => (None, None),
-    };
-    let reused = cached.is_some();
-    let Buffers { output, staging } =
-        Buffers::prepare(&g.device, size, params, cached).map_err(|err| log::warn!(target: "effectcraft_gpu", "yuv420 buffers: {err}")).ok()?;
+    params
+}
+
+fn record<'e>(e: &'e mut Enc<'_>, yp: &YuvPipe, img: &GpuImage, layout: Layout, output: &Output) -> &'e mut wgpu::CommandEncoder {
+    let g = e.g;
     let view = img.texture.create_view(&Default::default());
     let group = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("yuv420"),
@@ -305,17 +306,36 @@ pub(crate) fn start<'a>(e: &mut Enc<'a>, yp: &'a YuvPipe, img: &GpuImage, bg: [f
             wgpu::BindGroupEntry { binding: 2, resource: output.storage.as_entire_binding() },
         ],
     });
+    let enc = e.record_pair(img);
     {
-        let enc = e.record(&[img]);
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("yuv420"), timestamp_writes: None });
-            pass.set_pipeline(&yp.pipe);
-            pass.set_bind_group(0, &group, &[]);
-            let (x, y) = layout.groups();
-            pass.dispatch_workgroups(x, y, 1);
-        }
-        enc.copy_buffer_to_buffer(&output.storage, 0, &staging, 0, size);
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("yuv420"), timestamp_writes: None });
+        pass.set_pipeline(&yp.pipe);
+        pass.set_bind_group(0, &group, &[]);
+        let (x, y) = layout.groups();
+        pass.dispatch_workgroups(x, y, 1);
     }
+    enc
+}
+
+/// Record the conversion of `img` over `bg` and submit it.
+pub(crate) fn start<'a>(e: &mut Enc<'a>, yp: &'a YuvPipe, img: &GpuImage, bg: [f32; 3], to: Yuv420) -> Option<Pending<'a>> {
+    let (w, h) = (img.width, img.height);
+    let g = e.g;
+    if !g.can_wait() {
+        return None;
+    }
+    let layout = Layout::new(w, h, to, &g.device.limits())?;
+    let size = layout.size();
+    let params = parameters(layout, bg, to);
+    let (slot, cached) = match Slot::reserve(&yp.pool, size) {
+        Some((slot, cached)) => (Some(slot), cached),
+        None => (None, None),
+    };
+    let reused = cached.is_some();
+    let Buffers { output, staging } =
+        Buffers::prepare(&g.device, size, params, cached, true).map_err(|err| log::warn!(target: "effectcraft_gpu", "yuv420 buffers: {err}")).ok()?;
+    let staging = staging?;
+    record(e, yp, img, layout, &output).copy_buffer_to_buffer(&output.storage, 0, &staging, 0, size);
     e.submit();
     let submission = e.last_submission()?;
     *g.ahead.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((std::thread::current().id(), submission.clone()));
