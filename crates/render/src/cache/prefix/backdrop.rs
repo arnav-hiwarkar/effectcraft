@@ -8,9 +8,9 @@ use effectcraft_keyframe::Value;
 use effectcraft_project::{Comp, GroupKind, ItemKind, Layer, LayerSource, Quality, Solid};
 
 use super::{Artifact, cost_driver, properties, time_dependent};
-use crate::cache::{KeyHasher, KeyState, hash_debug, pointwise};
+use crate::cache::{CachedPixels, KeyHasher, KeyState, hash_debug, pointwise};
 use crate::canvas::Canvas;
-use crate::{EvalCtx, Image, Renderer};
+use crate::{EvalCtx, Renderer};
 
 pub(super) struct Backdrop {
     artifact: Artifact,
@@ -109,7 +109,7 @@ impl Renderer<'_> {
             layers.push((Arc::downgrade(owner), solid));
         }
         let (w, height) = crate::frame_size(snapshot.width, snapshot.height, self.opts.scale);
-        let artifact = self.make_artifact(ctx, snapshot, h.key(), room, |r| {
+        let artifact = self.make_artifact(ctx, snapshot, h.key(), room, true, |r| {
             let mut canvas = Canvas::new(w, height);
             r.draw_visible(&r.with_reads(ctx), &mut canvas, visible, true, true);
             Some(Arc::new(Buf { img: canvas.finish(), offset: [0.0; 2], scale: r.opts.scale }))
@@ -117,7 +117,19 @@ impl Renderer<'_> {
         Some(Backdrop { artifact, layers })
     }
 
-    pub(crate) fn planned_backdrop(&self, ctx: &EvalCtx, visible: &[&Layer]) -> Option<(Image, usize)> {
+    /// Both samples must start from the same immutable artifact. Restrict
+    /// this probe to shared bytes so it never copies a float canvas.
+    pub(crate) fn shared_backdrop_end(&self, now: &EvalCtx, then: &EvalCtx, above: &[&Layer], below: &[&Layer]) -> Option<usize> {
+        let p = self.effect_plan?.backdrop.get()?;
+        if !matches!(&p.artifact.pixels, super::PlannedPixels::Packed(_)) {
+            return None;
+        }
+        let (_, end) = self.planned_backdrop(now, above)?;
+        self.planned_backdrop(then, below)?;
+        Some(end)
+    }
+
+    pub(crate) fn planned_backdrop(&self, ctx: &EvalCtx, visible: &[&Layer]) -> Option<(Canvas, usize)> {
         let p = self.effect_plan?.backdrop.get()?;
         if !self.backdrop_context() {
             return None;
@@ -136,7 +148,13 @@ impl Renderer<'_> {
                 }
             }
         }
-        let buf = self.artifact(ctx, &p.artifact)?;
-        Some((buf.img.clone(), n))
+        let canvas = match self.artifact(ctx, &p.artifact)? {
+            CachedPixels::Layer(buf) => Canvas::of(Arc::unwrap_or_clone(buf).img),
+            CachedPixels::Backdrop(px) => {
+                let (w, h) = crate::frame_size(ctx.comp.width, ctx.comp.height, self.opts.scale);
+                Canvas::shared(w, h, px)?
+            }
+        };
+        Some((canvas, n))
     }
 }

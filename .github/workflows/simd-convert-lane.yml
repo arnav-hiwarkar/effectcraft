@@ -1,0 +1,107 @@
+name: Direct surface SIMD lane
+on:
+  push:
+    branches: [10wh/astra50-simd-convert]
+permissions:
+  contents: read
+jobs:
+  raster:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      BASE: 80ba2a56e40a27af7760fe20b2f265d6a3639a1c
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 32
+      - run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          lscpu
+          rustc -Vv
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - run: cargo test --locked -p effectcraft-raster
+      - run: cargo clippy --locked -p effectcraft-raster --all-targets -- -D warnings
+      - run: cargo fmt -p effectcraft-raster --check
+      - name: Compare all surface samples and warm single-worker elapsed times
+        env:
+          RAYON_NUM_THREADS: '1'
+        run: |
+          git show "$BASE":crates/raster/src/yuv/surface.rs | sed '/^mod tests;/d; /^#\[cfg(test)\]/d' > crates/raster/src/yuv/previous.rs
+          echo 'pub mod previous;' >> crates/raster/src/yuv.rs
+          cat >> crates/raster/src/yuv/surface/tests.rs <<'RS'
+
+          #[test]
+          fn compare_writers() {
+              use crate::yuv::previous as old;
+              use std::{hint::black_box, time::Instant};
+              println!("native {:?}", super::native::Cpu::try_new().unwrap());
+              for (scene, w, h) in [
+                  ("demo", 1280usize, 720usize), ("title", 1920, 1080), ("cards", 1920, 1080),
+                  ("moving", 1920, 1080), ("footage", 1920, 1080), ("heavy", 1920, 1080),
+                  ("uhd", 3840, 2160), ("alpha", 1280, 720), ("odd", 1919, 1079), ("small", 32, 512),
+              ] {
+                  let mut img = Image::new(w as u32, h as u32);
+                  let bg = [0.4127, 0.13, 0.753];
+                  for (i, p) in img.data.iter_mut().enumerate() {
+                      let (x, y) = ((i % w) as u32, (i / w) as u32);
+                      let n = |seed| crate::hash_noise(x,y,seed);
+                      let a = n(4);
+                      *p = match scene {
+                          "demo" => [x as f32 / w as f32, 0.3, y as f32 / h as f32, 1.0],
+                          "title" => [if y % 100 < 10 && x % 24 < 20 { 1.0 } else { 0.0 }; 4],
+                          "cards" => [n_card(x), n_card(y), 0.5, 1.0],
+                          "moving" => [((x+3*y)%256) as f32/255.0, n(0), 0.4, 1.0],
+                          "alpha" => [a*n(0), a*n(1), a*n(2), a],
+                          "heavy" => [2.0*n(0)-0.2, n(1), n(2), a],
+                          _ => [n(0), n(1), n(2), 1.0],
+                      };
+                  }
+                  fn n_card(x:u32) -> f32 { (x/128%5) as f32 * 0.25 }
+                  for mode in ["nv12", "dither", "deep10", "byte10"] {
+                      let n = if mode.ends_with("10") {2} else {1};
+                      let ys = (w + 3) * n;
+                      let us = (2*w.div_ceil(2) + 7) * n;
+                      let mut dst = [(vec![POISON;ys*h],vec![POISON;us*h.div_ceil(2)]),
+                                     (vec![POISON;ys*h],vec![POISON;us*h.div_ceil(2)])];
+                      let mut ratios = Vec::new();
+                      let mut elapsed = [0.0;2];
+                      let repeat = 1 + 2_000_000/(w*h);
+                      for trial in 0..8 {
+                          for which in [trial%2,1-trial%2] {
+                              let (y,uv) = &mut dst[which];
+                              macro_rules! write {
+                                  ($m:ident) => {{
+                                      use $m::{Surface, Format, Colour, Plane};
+                                      let format = if n==2 { Format::P010Le } else { Format::Nv12 { dither:mode=="dither" } };
+                                      let mut s = Surface { format, width:w as u32, height:h as u32, colour:Colour::BT709_LIMITED,
+                                          y:Plane { bytes:y, stride:ys }, uv:Plane { bytes:uv, stride:us } };
+                                      let start = Instant::now();
+                                      for _ in 0..repeat {
+                                          if mode=="byte10" { s.write_over_rgb8(black_box(&img), bg) } else { s.write_over(black_box(&img), bg) }.unwrap();
+                                      }
+                                      elapsed[which] = start.elapsed().as_secs_f64();
+                                  }};
+                              }
+                              if which==0 { write!(old); } else { write!(super); }
+                          }
+                          assert!(dst[0]==dst[1], "{scene} {mode}");
+                          if trial>0 { ratios.push(elapsed[0]/elapsed[1]); }
+                      }
+                      ratios.sort_by(f64::total_cmp);
+                      println!("screen {scene} {mode} median {:.3} range {:.3}..{:.3}", ratios[3], ratios[0], ratios[6]);
+                  }
+              }
+          }
+          RS
+          cargo test --release --locked -p effectcraft-raster --lib -- --nocapture

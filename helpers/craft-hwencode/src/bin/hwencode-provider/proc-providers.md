@@ -86,15 +86,26 @@ candidate caps lookahead at 31 and below the group length, with spatial
 AQ alone at higher effort. These candidates do not configure this process
 provider or establish driver support.
 
-By default startup writes eleven black frames and checks the first three, including
-a forced IDR on the third. Remaining probe packets are validated and discarded
-as output arrives. Require another IDR at movie frame zero, a single I-IDR or
+A successful default startup writes eleven black frames and checks the first
+three packets, including a forced IDR on the third. The helper examines ready
+packets between writes and during blocked writes. Invalid early output can
+stop the probe before the remaining pictures cross the pipe. Empty queues
+during startup are normal. After the last write, the helper waits for any
+outstanding checks under the same deadline. Remaining probe packets are
+validated and discarded as output arrives. Require another IDR at movie frame zero, a single I-IDR or
 P slice per picture, matching frame timing and stable in-band parameter sets.
 For HEVC the helper extracts the profile, compatibility, constraints, tier,
 level and depth from the SPS and puts VPS/SPS/PPS in hvcC. It accepts one
 layer and one temporal level with no reordering. The host validates the full
 configuration before input. An open refusal permits host fallback. Failures
 after submission abort the export. The helper never selects software.
+
+During open, a nested encoder I/O timeout or an observed Unix signal exit
+ends the one-job helper so the host counts the failure against that device.
+The exit check happens before cleanup. An ordinary exit code, including a
+negative Windows return code, cannot establish a crash. A broken pipe or
+resource error is retryable. Invalid settings and rejected packet evidence
+still use the short-lived unsupported result.
 
 For the opt-in VBR experiment, set `EFFECTCRAFT_HW_BFRAMES=1`. A moving
 probe must demonstrate a reordered pair before a second forced IDR.
@@ -135,7 +146,10 @@ may refuse. A `split` request fails explicitly. AVC cannot use it, and this
 bridge requires one slice and cannot establish parallel engine use for HEVC.
 
 Every session submits 15 disposable pictures of a textured background and
-a moving edge. A forced IDR at index six bounds the seven checked pictures.
+a moving edge. The same input allocation is reset between sessions after
+drain. Encoder state, packet order and headers are independent. A forced IDR
+at index six bounds the seven checked pictures. If the first control and
+treatment lengths are identical, the trial stops after those two sessions.
 Before accepting real input, compare the coded slice lengths for two controls
 and two treatments including the retained encoder. Refuse identical arms,
 unstable lengths, missing packets or late output. Ignore non-picture data
@@ -149,7 +163,12 @@ It cannot establish the driver's internal queue depth. All opens and disposable 
 existing 15-second deadline. The live encoder still owes an IDR at movie zero.
 
 Read the optional `nvenc_trial` object in the provider's `encode.opened`
-response. The ordinary CLI summary does not expose this extension.
+response. The host matches it to the launch setting before accepting input.
+An ignored, unsolicited or different trial declines without charging a
+device crash. A legacy six-session lookahead cannot pass this check.
+The job description reports the requested experiment and its limited
+observation. The ordinary three-packet and reordered four-packet paths
+remain separate.
 The observation is limited to a repeatable response on probe input. The
 driver can still substitute another setting or behave differently later.
 Equal-length output can reject a real effect. Record refusals separately

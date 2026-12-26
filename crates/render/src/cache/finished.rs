@@ -215,7 +215,7 @@ impl LayerCache {
             g.take(key)?
         };
         let files = &entry.files;
-        let buf = &entry.buf;
+        let buf = entry.pixels.layer()?;
         let bytes = buf.img.data.capacity().checked_mul(size_of::<effectcraft_raster::Px>())?;
         if bytes > limit
             || Arc::strong_count(buf) != 1

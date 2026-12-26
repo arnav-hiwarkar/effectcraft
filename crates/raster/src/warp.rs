@@ -724,18 +724,24 @@ impl<S: AsRef<Image>> Warp<S> {
     }
 
     /// Draws what falls on the rows from `top` on in `band`, `width` pixels each.
-    fn band<D: Dot>(&self, top: usize, band: &mut [D], width: usize) {
+    fn band<D: Dot>(&self, top: usize, left: usize, band: &mut [D], width: usize) {
         match self.opts.mode {
-            BlendMode::Normal => self.rows(top, band, width, &Over),
+            BlendMode::Normal => self.rows(top, left, band, width, &Over),
             mode @ (BlendMode::Dissolve | BlendMode::DancingDissolve) => {
                 let seed = self.opts.seed;
-                self.rows(top, band, width, &Each(|d, s, x, y| blend_pixel(mode, d, s, hash_noise(x, y, seed))));
+                self.rows(top, left, band, width, &Each(|d, s, x, y| blend_pixel(mode, d, s, hash_noise(x, y, seed))));
             }
-            mode => self.rows(top, band, width, &Each(|d, s, _, _| blend_pixel(mode, d, s, 0.5))),
+            mode => self.rows(top, left, band, width, &Each(|d, s, _, _| blend_pixel(mode, d, s, 0.5))),
         }
     }
 
-    fn rows<D: Dot>(&self, top: usize, band: &mut [D], width: usize, mix: &impl Mix) {
+    fn rows<D: Dot>(&self, top: usize, left: usize, band: &mut [D], width: usize, mix: &impl Mix) {
+        // A damage span may cut through a warp. Clip the writable columns
+        // only, leaving x0 unchanged for interpolation and seeded blends.
+        let cols = self.cols.start.max(left)..self.cols.end.min(left.saturating_add(width));
+        if cols.is_empty() {
+            return;
+        }
         let warp = AffineRow {
             img: self.reduced.as_ref().unwrap_or(self.src.as_ref()),
             clear: self.clear.as_deref(),
@@ -745,15 +751,15 @@ impl<S: AsRef<Image>> Warp<S> {
             levels: self.quantize.map(|l| (l, 1.0 / l)),
             x0: self.x.start,
             x1: self.x.end,
-            cols: self.cols.clone(),
+            cols,
         };
         let first = self.y.start.saturating_sub(top);
         let rows = self.y.end.saturating_sub(top).saturating_sub(first);
         for (i, row) in band.chunks_exact_mut(width).enumerate().skip(first).take(rows) {
             match (&self.bytes, D::bytes(row)) {
-                (Some(bytes), Some(row)) => bytes_row(&warp, bytes, top + i, row),
+                (Some(bytes), Some(row)) => bytes_row(&warp, bytes, top + i, left, row),
                 _ => {
-                    warp.draw(top + i, row, 0, mix);
+                    warp.draw(top + i, row, left, mix);
                 }
             }
         }
@@ -762,7 +768,7 @@ impl<S: AsRef<Image>> Warp<S> {
 
 /// [`AffineRow::draw`] of an opaque whole shift on a byte canvas, from the source's bytes where they
 /// draw the same.
-fn bytes_row(warp: &AffineRow<'_>, bytes: &Bytes, y: usize, row: &mut [[u8; 4]]) {
+fn bytes_row(warp: &AffineRow<'_>, bytes: &Bytes, y: usize, left: usize, row: &mut [[u8; 4]]) {
     let Some((cols, from)) = warp.shifted(y) else { return };
     let width = bytes.width as usize;
     let line = from / width;
@@ -777,10 +783,11 @@ fn bytes_row(warp: &AffineRow<'_>, bytes: &Bytes, y: usize, row: &mut [[u8; 4]])
         }
         let n = (end - at).min(cols.end - x);
         let src = line * width + at;
+        let dst = &mut row[x - left..x - left + n];
         if alike {
-            over_bytes(&mut row[x..x + n], &bytes.px[src..src + n]);
+            over_bytes(dst, &bytes.px[src..src + n]);
         } else {
-            over_row(&mut row[x..x + n], &warp.img.data[src..src + n], 1.0, None);
+            over_row(dst, &warp.img.data[src..src + n], 1.0, None);
         }
         x += n;
         at += n;
@@ -804,21 +811,50 @@ pub fn draw_warps_bytes<S: AsRef<Image> + Sync>(dst: &mut [[u8; 4]], width: u32,
     });
 }
 
-/// Draw a pair of rows at its original canvas coordinates, using the same
-/// layer order as [`draw_warps_bytes`]. The caller has checked that all
-/// warps draw bytes. If nothing intersects, leave scratch untouched so
-/// the consumer can reuse an already converted background.
-pub fn draw_byte_pair<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, width: usize, scratch: &mut Vec<[u8; 4]>) -> bool {
-    let mut active = warps.iter().filter(|warp| warp.y.start < top.saturating_add(2) && top < warp.y.end).peekable();
-    if active.peek().is_none() {
-        return false;
-    }
+/// Draw only the columns that can change in this pair of rows. All warps
+/// must draw bytes and belong to the same canvas. Keep the sampling origin
+/// and dissolve seed coordinates global. Only destination addresses move.
+/// Return the enclosing 4:2:0 cells as luma columns, with two tightly
+/// packed rows in scratch. An empty range means both rows are clear.
+pub fn draw_byte_pair<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, scratch: &mut Vec<[u8; 4]>) -> std::ops::Range<usize> {
+    let active = warps.iter().filter(|warp| warp.y.start < top.saturating_add(2) && top < warp.y.end);
     scratch.clear();
-    scratch.resize(2 * width, [0; 4]);
-    for warp in active {
-        warp.band(top, scratch, width);
+    let Some(cols) = active.clone().map(|warp| warp.cols.clone()).reduce(|a, b| a.start.min(b.start)..a.end.max(b.end)) else {
+        return 0..0;
+    };
+    let cells = (cols.start & !1)..cols.end.next_multiple_of(2);
+    if !cells.is_empty() {
+        scratch.resize(2 * cells.len(), [0; 4]);
+        for warp in active {
+            warp.band(top, cells.start, scratch, cells.len());
+        }
     }
-    true
+    cells
+}
+
+/// Composite deferred byte warps onto two already populated rows, starting
+/// at canvas row `top`. As for [`draw_byte_pair`], all warps must draw bytes
+/// and each row must span the original canvas width.
+pub fn draw_byte_pair_over<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, pair: &mut [[u8; 4]]) {
+    let width = pair.len() / 2;
+    if width == 0 || !pair.len().is_multiple_of(2) {
+        return;
+    }
+    for warp in warps.iter().filter(|warp| warp.y.start < top.saturating_add(2) && top < warp.y.end) {
+        warp.band(top, 0, pair, width);
+    }
+}
+
+/// Draw deferred byte warps on just the populated span starting at
+/// (`left`, `y`). The warp keeps its original canvas sampling coordinates.
+pub fn draw_byte_span_over<S: AsRef<Image>>(warps: &[Warp<S>], y: usize, left: usize, span: &mut [[u8; 4]]) {
+    let width = span.len();
+    if width == 0 {
+        return;
+    }
+    for warp in warps.iter().filter(|warp| warp.y.contains(&y)) {
+        warp.band(y, left, span, width);
+    }
 }
 
 fn draw_bands<D: Dot, S: AsRef<Image> + Sync>(dst: &mut [D], width: usize, warps: &[Warp<S>], done: impl Fn(&mut [D]) + Sync) {
@@ -828,7 +864,7 @@ fn draw_bands<D: Dot, S: AsRef<Image> + Sync>(dst: &mut [D], width: usize, warps
     dst.par_chunks_mut(width * BAND).enumerate().for_each(|(i, band)| {
         let top = i * BAND;
         for warp in warps.iter().filter(|warp| warp.y.start < top + BAND && top < warp.y.end) {
-            warp.band(top, band, width);
+            warp.band(top, 0, band, width);
         }
         done(band);
     });
@@ -1270,18 +1306,69 @@ mod tests {
         draw_warps_bytes(&mut got, 160, &later[..3], None);
         draw_warps_bytes(&mut got, 160, &later[3..], None);
         assert!(got.iter().map(|p| crate::expand_u8(*p)).eq(want.data.iter().copied()));
+        for (y, row) in got.chunks_exact(160).enumerate() {
+            let mut span = [[0; 4]; 57];
+            draw_byte_span_over(&later, y, 39, &mut span);
+            assert_eq!(span.as_slice(), &row[39..96]);
+        }
         let mut scratch = Vec::new();
         for (pair, expected) in got.chunks_exact(320).enumerate() {
-            if draw_byte_pair(&later, pair * 2, 160, &mut scratch) {
-                assert_eq!(scratch, expected);
-            } else {
-                assert!(expected.iter().all(|p| *p == [0; 4]));
+            let cols = draw_byte_pair(&later, pair * 2, &mut scratch);
+            let mut pair_pixels = [[0; 4]; 320];
+            for (dst, src) in pair_pixels.chunks_exact_mut(160).zip(scratch.chunks_exact(cols.len().max(1))) {
+                dst[cols.clone()].copy_from_slice(src);
             }
+            assert_eq!(pair_pixels.as_slice(), expected);
         }
         for to in [Pack::Straight, Pack::Premultiplied, Pack::Alpha, Pack::Over([0.2, 0.4, 0.9]), Pack::Over([f32::INFINITY, 0.0, 0.0])] {
             let mut packed = vec![[0; 4]; 160 * 110];
             draw_warps_bytes(&mut packed, 160, &later, Some(to));
             assert!(packed.as_flattened() == want.packed(to));
+        }
+    }
+
+    #[test]
+    fn compact_pairs_keep_cached_copy_and_dissolve_coordinates() {
+        let mut src = sparse_image(37, 17);
+        src.quantize(255.0);
+        let mut layers = Vec::new();
+        for (x, y, mode) in [(48.0, 3.0, BlendMode::Normal), (67.5, 6.25, BlendMode::Dissolve)] {
+            let matrix = Mat3::translate(vec2(x, y));
+            let opts = WarpOpts { mode, ..Default::default() };
+            let known = Known { bytes: || Bytes::new(&src).map(Arc::new), clear: || None };
+            let Planned::Later(warp) = Warp::plan((160, 32), Borrowed(&src), known, &matrix, &opts, Some(255.0)) else {
+                panic!("expected deferred placement")
+            };
+            layers.push(*warp);
+        }
+        // Patch boundaries can bisect both a cached copy and a seeded
+        // blend. Include untouched background on both sides of the artwork.
+        let base = [37, 61, 80, 119];
+        let mut over = vec![base; 160 * 32];
+        draw_warps_bytes(&mut over, 160, &layers, None);
+        for (y, row) in over.chunks_exact(160).enumerate() {
+            for cols in [0..10, 53..79, 77..82, 86..131, 139..160] {
+                let mut span = vec![base; cols.len()];
+                draw_byte_span_over(&layers, y, cols.start, &mut span);
+                assert_eq!(span, &row[cols]);
+            }
+        }
+        let mut reference = vec![[0; 4]; 160 * 32];
+        draw_warps_bytes(&mut reference, 160, &layers, None);
+        let mut scratch = Vec::new();
+        for (pair, rows) in reference.chunks_exact(320).enumerate() {
+            let cols = draw_byte_pair(&layers, pair * 2, &mut scratch);
+            assert_eq!(scratch.len(), 2 * cols.len());
+            if cols.is_empty() {
+                assert!(rows.iter().all(|px| *px == [0; 4]));
+                continue;
+            }
+            assert!(cols.start > 0 && cols.end < 160);
+            assert!(cols.start.is_multiple_of(2) && cols.end.is_multiple_of(2));
+            for (row, got) in rows.chunks_exact(160).zip(scratch.chunks_exact(cols.len())) {
+                assert_eq!(got, &row[cols.clone()]);
+                assert!(row[..cols.start].iter().chain(&row[cols.end..]).all(|px| *px == [0; 4]));
+            }
         }
     }
 

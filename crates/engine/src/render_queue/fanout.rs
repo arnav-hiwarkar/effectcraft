@@ -25,8 +25,9 @@ pub(super) fn enabled(work: &Work) -> bool {
         && work.items.iter().any(|outputs| outputs.len() > 1)
 }
 
-/// A separate opt-in from disk history. A single live draw supplies every
-/// video track, so no later read is accepted as proof of an earlier picture.
+/// A separate opt-in from disk history. MP4 companions use exactly the
+/// samples accepted by the leader, including validated cached samples.
+/// A WebM ladder still needs the live source images for its own encoders.
 pub(super) struct Stages {
     packets: bool,
     ladder: bool,
@@ -66,16 +67,10 @@ impl Stages {
         }
         let enabled = match job.item.output.format {
             OutputFormat::Av1 => self.packets,
-            OutputFormat::WebM => self.ladder && job.item.output.webm_codec == WebmVideoCodec::Av1,
+            OutputFormat::WebM => self.ladder && job.kept.is_none() && job.item.output.webm_codec == WebmVideoCodec::Av1,
             _ => false,
         };
-        if !enabled
-            || !job.strict_footage
-            || job.kept.is_some()
-            || job.accel.is_some()
-            || job.storage.is_some()
-            || !job.project.render_prefs.overflow_folders.is_empty()
-        {
+        if !enabled || !job.strict_footage || job.accel.is_some() || job.storage.is_some() || !job.project.render_prefs.overflow_folders.is_empty() {
             return None;
         }
         let followers = companions(remaining);
