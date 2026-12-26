@@ -562,6 +562,31 @@ impl crate::ExprHost for Counted {
     }
 }
 
+#[test]
+fn offscreen_adjustment_evaluates_its_blur_expression_once_without_painting() {
+    use effectcraft_keyframe::Value;
+    use effectcraft_project::{Expression, Node};
+
+    let (mut p, cid, comp) = setup(BitDepth::Bpc32);
+    add_solid(&mut p, cid, [1.0; 3], BlendMode::Screen, 100.0);
+    let mut layer = p.comp(cid).unwrap().layers[0].clone();
+    layer.switches.adjustment = true;
+    layer.props.prop_mut("transform/position").unwrap().value = Value::Vec3([-60.0, -60.0, 0.0]);
+    super::add_effect(&mut p, &mut layer, "ec.blur.gaussian", [40.0, 20.0], &[]);
+    let Node::Group(g) = layer.props.sub_mut("effects").unwrap().children.last_mut().unwrap() else { panic!() };
+    g.prop_mut("blurriness").unwrap().expr = Some(Expression { text: "time".into(), enabled: true });
+    let host = Counted(Default::default());
+    let mut ctx = crate::EvalCtx::new(&p, cid, &comp, Tick::from_seconds_f64(1.0));
+    ctx.expr = Some(&host);
+    let r = Renderer::new(&p, &crate::NoFootage, RenderOpts::default());
+    let mut below = Image::new(40, 20);
+    below.data.fill([0.23, 0.34, 0.18, 0.6]);
+    let before = below.clone();
+    r.draw_layer(&ctx, &layer, &mut below, false);
+    assert!(below == before);
+    assert_eq!(host.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
 /// Effects that make each pixel of that pixel alone run together, on bands of rows and once for each
 /// colour: the same bits as each effect and its rounding over the whole layer, one after the other,
 /// and each expression is asked once.
