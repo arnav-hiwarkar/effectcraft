@@ -81,14 +81,8 @@ impl<'a> ByteRows<'a> {
     /// Empty spans take no storage. Fill all omitted cells with [`Self::background`].
     pub fn draw_pair_runs(&self, pair: usize, scratch: &mut Vec<[u8; 4]>) -> [std::ops::Range<usize>; 2] {
         let (w, h) = self.size();
-        if w >= 256
-            && w.is_multiple_of(2)
-            && pair < h as usize / 2
-            && self.canvas.waiting.len() >= 2
-            && self.canvas.px.is_none()
-            && self.canvas.shared.is_none()
-        {
-            let spans = effectcraft_raster::warp::draw_byte_pair_runs(&self.canvas.waiting, 2 * pair, w as usize, scratch);
+        if w >= 256 && w.is_multiple_of(2) && pair < h as usize / 2 && self.waiting.len() >= 2 && self.base.is_none() {
+            let spans = effectcraft_raster::warp::draw_byte_pair_runs(self.waiting, 2 * pair, w as usize, scratch);
             self.to.convert(scratch);
             return spans;
         }
@@ -479,5 +473,39 @@ fn mixed_damage_uses_the_original_float_backdrop_and_warp_coordinates() {
             assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{backing} at {x},{y}");
             assert_eq!(draw(backing).pack_part(r, Pack::Straight), expected.packed(Pack::Straight));
         }
+    }
+}
+
+#[test]
+fn split_movie_spans_keep_the_backdrop_between_two_distant_draws() {
+    use effectcraft_geom::{Mat3, vec2};
+    use effectcraft_raster::warp::{Known, Planned};
+
+    let mut base = vec![[0; 4]; 514 * 6];
+    base[3 * 514 + 259] = [92, 16, 57, 128];
+    let mut backed = Canvas::shared(514, 6, Arc::new(base)).unwrap();
+    let mut clear = Canvas::new(514, 6);
+    for canvas in [&mut backed, &mut clear] {
+        for x in [17.0, 490.0] {
+            let src = Source(Arc::new(Buf { img: Image::filled(9, 4, [0.5, 0.25, 0.1, 0.7]), scale: 1.0, offset: [0.0; 2] }));
+            let known = Known { bytes: || None, clear: || None };
+            let at = Mat3::translate(vec2(x, 1.0));
+            let Planned::Later(warp) = Warp::plan((514, 6), src, known, &at, &Default::default(), Some(255.0)) else { panic!("expected a deferred warp") };
+            canvas.draw(*warp);
+        }
+    }
+    for (canvas, split) in [(clear, true), (backed, false)] {
+        let mut scratch = Vec::new();
+        let rows = canvas.byte_rows(Pack::Straight).unwrap();
+        let [first, second] = rows.draw_pair_runs(1, &mut scratch);
+        assert_eq!(!second.is_empty(), split);
+        let mut restored = vec![rows.background(); 2 * 514];
+        let (a, b) = scratch.split_at(2 * first.len());
+        for (cols, pixels) in [(first, a), (second, b)] {
+            for (row, span) in restored.chunks_exact_mut(514).zip(pixels.chunks_exact(cols.len().max(1))) {
+                row[cols.clone()].copy_from_slice(span);
+            }
+        }
+        assert_eq!(restored.into_flattened(), canvas.finish().crop(0, 2, 514, 2).packed(Pack::Straight));
     }
 }
