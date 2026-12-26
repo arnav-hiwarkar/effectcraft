@@ -38,6 +38,7 @@ impl Trial {
             Some("lookahead") => Ok(Self::Lookahead),
             Some("spatial") => Ok(Self::Spatial),
             Some("temporal") => Ok(Self::Temporal),
+            Some("roi") => Err(invalid("NVENC ROI requires per-picture maps and regional QP verification")),
             Some("split") => Err(invalid("cannot verify split encoding with a single-slice provider")),
             _ => Err(invalid("expected control, lookahead, spatial or temporal for the NVENC trial")),
         }
@@ -160,7 +161,7 @@ mod tests {
 
     #[test]
     fn refuses_ambiguous_or_unobservable_trials_without_changing_other_providers() {
-        for name in ["", "spatial,temporal", "split", "auto"] {
+        for name in ["", "spatial,temporal", "split", "roi", "auto"] {
             assert!(Trial::parse(Some(name.as_ref()), "nvenc", Rate::Vbr, false).is_err());
         }
         let value = Some(OsStr::new("temporal"));

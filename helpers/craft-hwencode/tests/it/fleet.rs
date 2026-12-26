@@ -46,6 +46,24 @@ fn higher_quality_lowers_nvenc_quantizer_and_changed_echo_fails() {
 }
 
 #[test]
+fn nvenc_quality_extremes_remain_explicit_and_lookahead_fits_the_group() {
+    for (codec, profile, depth) in [(Codec::H264, Profile::High, 8), (Codec::Hevc, Profile::Main10, 10), (Codec::Av1, Profile::Main, 8)] {
+        for rate_control in [RateIntent::ConstantQuality { level: 1.0 }, RateIntent::QualityCapped { level: 1.0, peak_kbps: 12000 }] {
+            for keyint in [1, 7, 120] {
+                let plan = Plan { codec, profile, depth, keyint, rate_control, quality: QualityIntent::Archive, ..plan() };
+                let actual = map_rate(Backend::Nvenc, &plan).unwrap();
+                let settings: std::collections::HashMap<_, _> = actual.settings.into_iter().collect();
+                let number = |name: &str| settings[name].parse::<u32>().unwrap();
+                assert!(number("cq") > 0);
+                assert!(number("rc-lookahead") < keyint);
+                assert!(number("rc-lookahead") + number("frameIntervalP") <= 32);
+                assert!(settings["spatialAQ"] != "true" || settings["temporalAQ"] != "true");
+            }
+        }
+    }
+}
+
+#[test]
 fn candidates_screen_complete_plans_and_guard_vendor_exclusions() {
     use Backend::*;
     for backend in [Vt, Nvenc, Amf, Qsv, Vaapi, Mock] {
