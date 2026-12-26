@@ -1,5 +1,28 @@
 # Scene tuning for software H.264
 
+## Returning pictures in ordinary software exports
+
+On native builds the continuous H.264 movie caller can reuse a rendered
+picture within a batch, for example when a title disappears for one frame
+and then returns. The encoder still receives every frame in order with
+continuous rate control. This uses the existing exact generated-art proof
+for strict, settled CPU jobs with native 8-bit RGB output and no resize,
+crop, hardware provider or per-frame log. The automatic path considers
+3–64 frames and requires a returning pose that removes at least a third
+of the separate runs. Consecutive holds alone stay on the damage path.
+
+Set `EFFECTCRAFT_TESSERA_HOLDS=0` to disable this proof. An explicit
+`EFFECTCRAFT_TESSERA=0` also disables it unless the individual switch
+overrides that setting. Turning holds on explicitly retains the broader
+experimental policy. Neither picture sharing nor the ordinary damage
+comparison enables scene tuning or closed-group replay.
+
+For conservative damage on shared 8-bit AVC planes, wide bands can retain
+the queued picture when every converted luma and chroma code agrees.
+The comparison uses at most 24 KiB of row scratch. Above 64 KiB of RGBA
+it admits at most 512 KiB and 1/64 of the picture. A mismatch on those
+bands returns to the normal parallel patcher.
+
 ## Reusing closed groups in a single export
 
 This experiment works independently of scene tuning. It requires the existing

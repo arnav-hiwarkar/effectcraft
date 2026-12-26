@@ -642,6 +642,9 @@ pub(crate) struct Cx<'a> {
     retained_gop_picture: Mutex<Option<GopHold>>,
     card_movers: std::sync::OnceLock<Option<Vec<effectcraft_project::LayerId>>>,
     exact_holds: bool,
+    /// Automatic picture sharing in the continuous software AVC caller only.
+    /// Keep the explicit GOP, packet and other codec policies independent.
+    avc_recurrence: bool,
     /// One policy for every encoder lane, restart and retained group address.
     pub(crate) av1_displays: Option<Arc<std::sync::atomic::AtomicU64>>,
     /// Opt-in only. Filled after a completed variable-duration MP4 with
@@ -879,6 +882,16 @@ impl<'a> Cx<'a> {
             hevc_vfr: (!cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_HEVC_VFR").is_ok_and(|v| v == "1")).then(Default::default),
             splice_replay: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_SPLICE_REPLAY").is_ok_and(|v| v == "1"),
             exact_holds: crate::switch::Exact::Holds.on(),
+            avc_recurrence: job.output.format == OutputFormat::H264
+                && job.options.strict_footage
+                && job.options.hardware.is_none()
+                && !job.options.staged_timeline
+                && frame_times.is_none()
+                && !job.output.resize.enabled
+                && !job.output.crop.enabled
+                && job.output.channels == Channels::Rgb
+                && job.project.settings.bit_depth == BitDepth::Bpc8
+                && crate::switch::Exact::Holds.on_or(true),
             gpu_planar_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_PLANAR_RESIZE").is_ok_and(|v| v == "1"),
             gpu_fused_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_FUSED_RESIZE").is_ok_and(|v| v == "1"),
             cpu_sink: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_SINK").is_ok_and(|v| v == "1"),
@@ -2722,6 +2735,16 @@ impl<'a> Cx<'a> {
                 .map(|b| (b.frame, Arc::clone(&b.picture), b.files.clone()))
         };
         let batch = self.timed(Stage::Render, || crate::cert::ExactBatch::for_pass(self, carry.as_ref().map(|c| c.0), ks))?;
+        // Consecutive holds already share one picture per run in shared().
+        // Only replace its damage walk by default when recurring poses
+        // eliminate at least one in three such draws. Slots are numbered
+        // in order of first appearance, so a decrease proves a return.
+        if !self.exact_holds {
+            let runs = 1 + batch.slots.windows(2).filter(|pair| pair[0] != pair[1]).count();
+            if batch.draw.len() * 3 > runs * 2 || !batch.slots.windows(2).any(|pair| pair[0] > pair[1]) {
+                return None;
+            }
+        }
         // Keep partial redraws for moving batches. A cold singleton can seed
         // the next window even under a one-frame admission cap.
         if (batch.draw.len() == ks.len() && (ks.len() > 1 || carry.is_some())) || !self.can_hold() {
@@ -3134,10 +3157,15 @@ impl<'a> Cx<'a> {
             (Input::Surface { .. }, Input::Yuv420(to), BitDepth::Bpc8) if to.codes == Codes420::Eight => Input::ByteSurface(crate::encode::ByteSurface::Nv12),
             _ => input,
         };
-        let exact = if self.exact_holds { self.exact_input(comp, (channels, w, h), input) } else { None };
+        let returning = self.avc_recurrence
+            && !self.even_groups
+            && !held.certify
+            && (3..=64).contains(&ks.len())
+            && matches!(input, Input::Yuv420(to) if to == Yuv420::default());
+        let exact = if self.exact_holds || returning { self.exact_input(comp, (channels, w, h), input) } else { None };
         // The generic partial-draw fallback also consumes this tail. Never
         // let it patch or carry a certified reference from another conversion.
-        if self.exact_holds || held.certify {
+        if self.exact_holds || self.avc_recurrence || held.certify {
             let mut last = held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(b) = last.as_ref()
                 && let Some(Proof::Whole(job)) = b.proof
@@ -6023,6 +6051,31 @@ mod tests {
             sink: None,
             options: options(),
         };
+        // Exercise the ordinary native movie caller before explicitly
+        // enabling exact holds for the other policies below.
+        let mut ordinary = Cx::new(&job);
+        *ordinary.choice.get_mut().unwrap() = None;
+        ordinary.decide(Choice { renderer: crate::JobRenderer::Cpu, gpu_ms: None, cpu_ms: None, why: "test" });
+        let canvas = ordinary.comp().unwrap();
+        let size = (Channels::Rgb, canvas.width, canvas.height);
+        let input = Input::Yuv420(Yuv420::default());
+        let returning = block_on(ordinary.movie_frames(canvas, vec![3, 4, 5], &Held::new(), size, input));
+        assert_eq!(returning.len(), 3);
+        let sharing = crate::switch::Exact::Holds.on_or(true);
+        assert_eq!(Arc::ptr_eq(&returning[0], &returning[2]), sharing);
+        let reads = ordinary.kept.get().unwrap();
+        if sharing {
+            assert_eq!(reads.files(3).unwrap().since(), reads.files(5).unwrap().since());
+        }
+        assert!(reads.files(4).is_some());
+        let mut full = ordinary.renderer();
+        full.cache = None;
+        for (k, picture) in (3..=5).zip(returning) {
+            let img = full.comp_frame_cpu(id, rate.tick_of(k));
+            let expected = Yuv420::default().convert(&img.to_rgba8_over(canvas.background), canvas.width as usize, canvas.height as usize);
+            assert_eq!(*picture.planes(8, canvas.width, canvas.height).unwrap(), expected, "ordinary frame {k}");
+        }
+
         let settled = |renderer| {
             let mut cx = Cx::new(&job);
             cx.exact_holds = true;

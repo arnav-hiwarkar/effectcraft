@@ -59,13 +59,19 @@ impl Exact {
     }
 
     pub fn on(self) -> bool {
+        self.on_or(false)
+    }
+
+    /// A narrow caller can supply a default. Explicit individual and
+    /// umbrella opt-outs still win, and wasm remains disabled.
+    pub(crate) fn on_or(self, default: bool) -> bool {
         let read = |name| std::env::var_os(name).map(|v| v == "1");
-        !cfg!(target_arch = "wasm32") && decide(read(self.variable()), read("EFFECTCRAFT_TESSERA"))
+        !cfg!(target_arch = "wasm32") && decide(read(self.variable()), read("EFFECTCRAFT_TESSERA"), default)
     }
 }
 
-fn decide(own: Option<bool>, all: Option<bool>) -> bool {
-    own.or(all).unwrap_or(false)
+fn decide(own: Option<bool>, all: Option<bool>, default: bool) -> bool {
+    own.or(all).unwrap_or(default)
 }
 
 #[cfg(test)]
@@ -74,9 +80,12 @@ mod tests {
 
     #[test]
     fn a_features_own_variable_wins_over_the_switch_for_all() {
-        assert!(!decide(None, None));
-        assert!(decide(None, Some(true)));
-        assert!(!decide(Some(false), Some(true)));
-        assert!(decide(Some(true), Some(false)));
+        assert!(!decide(None, None, false));
+        assert!(decide(None, None, true));
+        assert!(!decide(None, Some(false), true));
+        assert!(!decide(Some(false), None, true));
+        assert!(decide(None, Some(true), false));
+        assert!(!decide(Some(false), Some(true), false));
+        assert!(decide(Some(true), Some(false), false));
     }
 }
