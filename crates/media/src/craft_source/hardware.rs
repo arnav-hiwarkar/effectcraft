@@ -204,6 +204,9 @@ fn picture(codec: Codec, mut data: &[u8], sync: bool) -> bool {
 #[derive(Clone, Copy)]
 enum Transfer {
     Full,
+    // Same synchronous GOP and cache policy as Full. Drop decoder
+    // references before hwdownload without requesting extra surfaces.
+    TrimPreroll,
     // Synchronous VAAPI trims device preroll. Only a proven scan of
     // consecutive IDRs can group independent pictures in one request.
     SingleGopSurface,
@@ -251,12 +254,12 @@ impl Batch {
         }
         let (download, max_keep, max_bytes) = match transfer {
             Transfer::Full => (start, INITIAL_FRAMES, WINDOW_LIMIT),
-            Transfer::SingleGopSurface | Transfer::Surface | Transfer::PooledSurface => (target, INITIAL_FRAMES, WINDOW_LIMIT),
+            Transfer::TrimPreroll | Transfer::SingleGopSurface | Transfer::Surface | Transfer::PooledSurface => (target, INITIAL_FRAMES, WINDOW_LIMIT),
             Transfer::SequentialSurface => (target, u64::BITS as usize, 4 * WINDOW_LIMIT),
         };
         let keep = slots.min(max_keep).min(room.min(max_bytes) / format.bytes());
         let limit = (target + keep).min(start + MAX_FRAMES).min(download + OUTPUT_LIMIT / format.bytes()).min(track.samples.len());
-        let single_gop = matches!(transfer, Transfer::Full | Transfer::SingleGopSurface);
+        let single_gop = matches!(transfer, Transfer::Full | Transfer::TrimPreroll | Transfer::SingleGopSurface);
         let mut bytes = 0;
         let mut end = start;
         while end < limit {
@@ -420,6 +423,8 @@ impl Route {
             Transfer::PooledSurface
         } else if install.api == "vaapi" {
             Transfer::SingleGopSurface
+        } else if install.trim_preroll {
+            Transfer::TrimPreroll
         } else {
             Transfer::Full
         };
@@ -500,6 +505,27 @@ mod tests {
         let reordered = generated_h264_movie(12, 12, 2);
         let file = isobmff::open(reordered.bytes.as_ref()).unwrap();
         assert!(!regular(&file.tracks[0]));
+    }
+
+    #[test]
+    fn trimming_without_prefetch_preserves_the_reference_run_and_cache_window() {
+        let movie = generated_h264_movie(64, 60, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let next = track.samples.iter().enumerate().skip(1).find(|(_, s)| s.is_sync).unwrap().0;
+        for ten in [false, true] {
+            let format = Format { width: 3840, height: 2160, codec: Codec::Hevc, ten };
+            let plan = |target, transfer| Batch::plan(format, track, target, WINDOW_LIMIT, 16, transfer);
+            let full = plan(3, Transfer::Full).unwrap();
+            let trimmed = plan(3, Transfer::TrimPreroll).unwrap();
+            assert_eq!(trimmed.start..trimmed.end, full.start..full.end);
+            assert!(trimmed.downloads().eq(full.retained()));
+            assert!(trimmed.downloads().len() < full.downloads().len());
+            assert!(plan(next - 1, Transfer::Full).is_none());
+            let tail = plan(next - 1, Transfer::TrimPreroll).unwrap();
+            assert_eq!(tail.start, track.sync_sample_before(next - 1));
+            assert!(tail.downloads().eq(next - 1..next));
+        }
     }
 
     #[test]

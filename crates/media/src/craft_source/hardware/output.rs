@@ -2,6 +2,7 @@
 //! complete drain. A trimmed run keeps the original fragment ordinals.
 use std::io::{self, Read};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use craft_color::ColorInfo;
 use craft_frame::{Chroma, PixelData, VideoFrame};
@@ -130,6 +131,48 @@ impl<R: Read> Download<R> {
             Ok(PixelData::Yuv8 { planes: [Arc::new(y), Arc::new(cb), Arc::new(cr)], chroma: Chroma::C420, alpha: None })
         }
     }
+}
+
+// Count actual host reads even when cancellation or a bad receipt keeps
+// these pictures out of the cache. The time inside read includes waiting
+// for the producer. It cannot isolate device-to-host transfer time.
+struct Meter<R> {
+    pipe: R,
+    bytes: usize,
+    reading: Duration,
+}
+
+impl<R: Read> Read for Meter<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let started = Instant::now();
+        let result = self.pipe.read(buf);
+        self.reading += started.elapsed();
+        self.bytes += result.as_ref().copied().unwrap_or_default();
+        result
+    }
+}
+
+pub(super) fn read_pipe(batch: Batch, pipe: impl Read, api: &str) -> io::Result<Output> {
+    if !log::log_enabled!(log::Level::Debug) {
+        return read(batch, pipe);
+    }
+    let mut meter = Meter { pipe, bytes: 0, reading: Duration::ZERO };
+    let started = Instant::now();
+    let result = read(batch, &mut meter);
+    let outside = started.elapsed().saturating_sub(meter.reading);
+    let selected = batch.downloads().len();
+    log::debug!(
+        "media: hardware raw pipe api={api} input_frames={} surface_preroll={} stride_skipped={} planned_bytes={} read_bytes={} read_us={} outside_read_us={} raw_complete={}",
+        batch.end - batch.start,
+        batch.download - batch.start,
+        batch.end - batch.download - selected,
+        selected * batch.format.bytes(),
+        meter.bytes,
+        meter.reading.as_micros(),
+        outside.as_micros(),
+        result.is_ok()
+    );
+    result
 }
 
 pub(super) fn read(batch: Batch, pipe: impl Read) -> io::Result<Output> {
@@ -266,6 +309,18 @@ mod tests {
         }
         assert!(read(batch, &raw[..11]).is_err());
         assert!(read(batch, &[0; 13][..]).is_err());
+    }
+
+    #[test]
+    fn raw_traffic_includes_partial_and_excess_frames_even_on_failure() {
+        let selected = Batch { start: 3, download: 5, target: 5, end: 10, step: 4, ..batch(false) };
+        let expected = selected.downloads().len() * selected.format.bytes();
+        for len in [expected - 1, expected, expected + 1] {
+            let raw = vec![0; len];
+            let mut meter = super::Meter { pipe: raw.as_slice(), bytes: 0, reading: std::time::Duration::ZERO };
+            assert_eq!(read(selected, &mut meter).is_ok(), len == expected);
+            assert_eq!(meter.bytes, raw.len());
+        }
     }
 
     #[test]
