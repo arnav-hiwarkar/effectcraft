@@ -11,7 +11,48 @@ use craft_video::hevc::decode::{
     slice::SliceHeader,
 };
 
-use super::{HardwareCodec, HardwareRequest, Headers, Packet, Readback, headers::Slices, next_nal, picture};
+use super::{HardwareCodec, HardwarePacket, HardwareRequest, Headers, Packet, Readback, Samples, headers::Slices, next_nal, picture};
+
+impl Samples {
+    /// The key flag and absolute DTS = (n - 1) * den have been checked.
+    /// The MP4 edit removes one frame of delay, so the only legal CTOs
+    /// show n, n + 1 (future anchor), or n - 1 (its missing partner).
+    pub(super) fn one_b1(&mut self, p: HardwarePacket) -> Result<Packet, String> {
+        let n = self.taken;
+        let phase = n % self.keyint;
+        if phase == 0 && !p.key {
+            return Err("missing scheduled B1 IDR".into());
+        }
+        let offset = p.pts.checked_sub(p.dts).and_then(|v| i32::try_from(v).ok()).ok_or("B1 composition offset overflow")?;
+        let cto = i64::from(offset);
+        if p.key && (self.whole_to != n || cto != self.den) {
+            return Err("B1 presentation order crosses a key frame".into());
+        }
+        if n as u64 >= self.submitted {
+            return Err("B1 sample precedes frame submission".into());
+        }
+        if self.whole_to != n {
+            // Only an anchor at n can leave this hole. Its arrival
+            // already established that both frames were submitted.
+            if cto != 0 {
+                return Err("missing B1 partner at the previous presentation time".into());
+            }
+            self.whole_to = n + 1;
+        } else if cto == self.den {
+            self.whole_to = n + 1;
+        } else if cto == 2 * self.den {
+            // Extra IDRs must never move the absolute scheduled cuts.
+            if phase == self.keyint - 1 || (n + 1) as u64 >= self.submitted {
+                return Err("B1 anchor crosses a scheduled IDR or submitted range".into());
+            }
+            // Leave whole_to at n until the B arrives, even across batches.
+        } else {
+            return Err("invalid B1 presentation time".into());
+        }
+        self.taken += 1;
+        Ok(Packet { data: p.data, key: p.key, cto: offset })
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -363,7 +404,7 @@ mod tests {
         out.drained().unwrap();
     }
 
-    fn pictures(codec: HardwareCodec) -> (HardwareRequest, Headers, Vec<Vec<u8>>) {
+    fn encoded_pictures(codec: HardwareCodec) -> (HardwareRequest, Vec<u8>, Vec<Vec<u8>>) {
         use craft_video::{h264, hevc};
 
         let r = HardwareRequest {
@@ -400,8 +441,81 @@ mod tests {
             let frame = hevc::Frame { y: &[64; 4096], u: &[128; 1024], v: &[128; 1024], y_stride: 64, uv_stride: 32 };
             (enc.hvcc(), vec![enc.encode(&frame).unwrap().data, enc.encode(&frame).unwrap().data])
         };
+        (r, config, data)
+    }
+
+    fn pictures(codec: HardwareCodec) -> (HardwareRequest, Headers, Vec<Vec<u8>>) {
+        let (r, config, data) = encoded_pictures(codec);
         let (_, headers) = r.configuration(&config, 1, false).unwrap();
         (r, headers, data)
+    }
+
+    #[test]
+    fn fractional_b1_tables_keep_one_edit_across_extra_idrs_and_wide_durations() {
+        use craft_media::isobmff::{Brand, Edit, Mp4Writer, TrackConfig, WriteSample, WriterOptions, open};
+
+        // Scale both sides of 30000/1001 to cross 2^32 ticks in a
+        // small table. Exercise mux metadata only, with I/P payloads.
+        let (mut r, config, data) = encoded_pictures(HardwareCodec::H264);
+        r.rate = [300_000_000, 10_010_000];
+        r.keyint = 7;
+        r.frames = 62 * 7 + 3;
+        let [scale, step] = r.rate;
+        let duration = r.frames * u64::from(step);
+        let (entry, _) = r.configuration(&config, 1, false).unwrap();
+        let mut track = TrackConfig::new(entry, scale);
+        track.edits = vec![Edit { segment_duration: duration, media_time: i64::from(step), media_rate: 0x10000 }];
+        let mut opts = WriterOptions::new(Brand::Mp4);
+        opts.movie_timescale = scale;
+        let mut mux = Mp4Writer::new(std::io::Cursor::new(Vec::new()), opts).unwrap();
+        let video = mux.add_track(track).unwrap();
+        let mut samples = Samples::new(&r, 1);
+        samples.b1 = Some(Output::default());
+        samples.submitted = r.frames;
+        let display = |n: i64| n / 7 * 7 + [0, 2, 1, 3, 5, 4, 6][(n % 7) as usize];
+        for n in 0..r.frames as i64 {
+            let key = matches!(n % 7, 0 | 3);
+            let pts = display(n) * i64::from(step);
+            let dts = (n - 1) * i64::from(step);
+            let packet = samples.one(HardwarePacket { data: data[usize::from(!key)].clone(), key, pts, dts }).unwrap();
+            mux.write_sample(video, WriteSample { data: &packet.data, duration: step, composition_offset: packet.cto, is_sync: packet.key }).unwrap();
+        }
+        samples.complete().unwrap();
+        let bytes = mux.finish().unwrap().into_inner();
+        let movie = open(bytes.as_slice()).unwrap();
+        let video = &movie.tracks[0];
+        assert_eq!(video.tkhd_duration, duration);
+        assert_eq!(video.samples.len() as u64, r.frames);
+        for (i, sample) in video.samples.iter().enumerate() {
+            let time = display(i as i64) * i64::from(step);
+            assert_eq!(sample.dts, i as i64 * i64::from(step));
+            assert_eq!(sample.pts + video.edit_offset, time);
+            assert_eq!(sample.is_sync, matches!(i % 7, 0 | 3));
+            assert_eq!(video.sample_at_presentation_time(time), Some(i));
+            assert_eq!(video.sync_sample_before(i), i / 7 * 7 + if i % 7 >= 3 { 3 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn b1_timing_rejects_an_overlong_swap_before_slice_readback() {
+        let (r, _, data) = pictures(HardwareCodec::H264);
+        let start = |submitted| {
+            let mut samples = Samples::new(&HardwareRequest { frames: submitted, ..r }, 1);
+            samples.b1 = Some(Output::default());
+            samples.submitted = submitted;
+            samples.one(HardwarePacket { data: data[0].clone(), key: true, pts: 0, dts: -1001 }).unwrap();
+            samples
+        };
+        let inter = |pts, dts| HardwarePacket { data: data[1].clone(), key: false, pts, dts };
+        // A general permutation window can hold 0,3,1,2 with one
+        // entry ahead. B1 permits only adjacent swaps.
+        assert!(start(4).one(inter(3003, 0)).is_err());
+        assert!(start(2).one(inter(2002, 0)).is_err());
+        assert!(start(3).one(inter(2001, 0)).is_err());
+        let mut split = start(4);
+        split.one(inter(2002, 0)).unwrap();
+        assert!(split.one(inter(3003, 1001)).is_err());
+        assert!(split.one(HardwarePacket { data: data[0].clone(), key: true, pts: 2002, dts: 1001 }).is_err());
     }
 
     #[test]

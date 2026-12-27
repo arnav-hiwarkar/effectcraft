@@ -1396,7 +1396,7 @@ struct Samples {
     taken: i64,
     /// Every frame before this one came back.
     whole_to: i64,
-    /// Frames from `whole_to` on that came back: never more than `reorder`.
+    /// Generic reorder window. B1 infers its sole pending anchor from `whole_to`.
     ahead: BTreeSet<i64>,
 }
 
@@ -1448,17 +1448,10 @@ impl Samples {
         if dts != Some(p.dts) {
             return Err(wrong(format!("its decoding time is {}, not {} ({} frames early)", p.dts, dts.unwrap_or_default(), self.reorder)));
         }
-        let frame = p.pts.div_euclid(self.den);
         if self.b1.is_some() {
-            // An extra IDR may shorten a group, but cannot move the next forced cut.
-            if n % self.keyint == 0 && !key {
-                return Err(wrong("missing scheduled B1 IDR".into()));
-            }
-            // Reject the anchor now, even if the cut arrives only at drain.
-            if frame.div_euclid(self.keyint) != n / self.keyint {
-                return Err(wrong("B1 presentation order crosses a scheduled IDR".into()));
-            }
+            return self.one_b1(p).map_err(wrong);
         }
+        let frame = p.pts.div_euclid(self.den);
         let new = p.pts.rem_euclid(self.den) == 0 && frame >= self.whole_to && frame < self.submitted as i64 && self.ahead.insert(frame);
         if !new {
             return Err(wrong(format!("no frame is due at its time {}", p.pts)));
@@ -1486,6 +1479,9 @@ impl Samples {
     fn complete(&self) -> std::result::Result<(), String> {
         if let Some(b1) = &self.b1 {
             b1.drained()?;
+            if self.whole_to != self.taken {
+                return Err("unfilled B1 presentation time at drain".into());
+            }
         }
         if self.offline.as_ref().is_some_and(|state| !state.complete()) {
             return Err("incomplete offline AV1 movie".into());
