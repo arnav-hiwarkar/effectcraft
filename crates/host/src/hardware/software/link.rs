@@ -1,4 +1,4 @@
-//! Independent, bitrate-controlled shots. No sharing with the continuous
+//! Independent bitrate or offline AV1 quality shots. No sharing with the continuous
 //! rate history or the constant-quality disk cache.
 use std::collections::VecDeque;
 use std::io;
@@ -25,6 +25,7 @@ pub struct PreparedShot<'a> {
     raw: &'a [u8],
     source: [u8; 32],
     request: Request,
+    quality: Option<u8>,
     pin: [u8; 32],
 }
 
@@ -89,7 +90,7 @@ fn running(stop: &AtomicBool) -> Result<(), ExportError> {
 }
 
 impl HelperLinker {
-    /// The template fixes codec, dimensions, clock, key limit and bitrate.
+    /// The template fixes codec, dimensions, clock, key limit and rate policy.
     /// Only the frame count varies per shot. Budget covers retained sample
     /// storage. A miss also needs temporary encoder and drain space.
     pub fn new(api: &str, program: &str, template: HardwareRequest, budget: usize) -> Result<Self, String> {
@@ -105,11 +106,12 @@ impl HelperLinker {
                     | Provider::AomAv1Good6
                     | Provider::KvazaarHevcFast
                     | Provider::SvtAv1P10
+                    | Provider::SvtAv1Offline(_)
             )
-            || template.quality.is_some()
+            || template.quality.is_some() != matches!(request.provider, Provider::SvtAv1Offline(_))
             || budget == 0
         {
-            return Err("expected a pinned low-delay pipe recipe, bitrate and nonzero cache budget".into());
+            return Err("expected a supported pinned pipe recipe with matching rate policy and nonzero cache budget".into());
         }
         Ok(Self { software, pin, template, request, budget, used: 0, config: None, cache: VecDeque::new() })
     }
@@ -136,6 +138,11 @@ impl HelperLinker {
         if !(1..=request.keyint).contains(&frames) || stride.checked_mul(frames as usize) != Some(raw.len()) {
             return Err(ExportError::Unsupported("incomplete shot or longer than the keyframe limit".into()));
         }
+        if matches!(request.provider, Provider::SvtAv1Offline(_))
+            && (frames < 33 || u64::from(frames) * u64::from(request.fps_den) < u64::from(request.fps_num))
+        {
+            return Err(ExportError::Unsupported("group short editorial shots before offline AV1 encoding".into()));
+        }
         let mut hash = Sha256::new();
         for picture in raw.chunks_exact(stride) {
             running(stop)?;
@@ -146,7 +153,7 @@ impl HelperLinker {
         }
         let source: [u8; 32] = hash.finalize().into();
         running(stop)?;
-        Ok(PreparedShot { raw, source, request, pin: self.pin })
+        Ok(PreparedShot { raw, source, request, quality: self.template.quality, pin: self.pin })
     }
 
     /// Accept only the original provider, executable and encoding parameters.
@@ -154,7 +161,7 @@ impl HelperLinker {
     pub fn link_prepared(&mut self, prepared: &PreparedShot<'_>, stop: &AtomicBool) -> Result<LinkedShot<'_>, ExportError> {
         running(stop)?;
         let frames = prepared.request.frames;
-        if prepared.pin != self.pin || prepared.request != (Request { frames, ..self.request }) {
+        if prepared.pin != self.pin || prepared.quality != self.template.quality || prepared.request != (Request { frames, ..self.request }) {
             return Err(ExportError::Unsupported("prepared shot belongs to different helper settings".into()));
         }
         let source = prepared.source;
@@ -196,6 +203,7 @@ fn encode(prepared: &PreparedShot<'_>, movie: HardwareRequest, install: Install<
     let mut charged = packets.capacity() * size_of::<HardwarePacket>();
     let mut samples = Samples::new(request.provider);
     let mut config = None;
+    let offline = matches!(request.provider, Provider::SvtAv1Offline(_));
     let result = encode_pictures(
         request,
         install,
@@ -203,12 +211,12 @@ fn encode(prepared: &PreparedShot<'_>, movie: HardwareRequest, install: Install<
         stop,
         |index, _| prepared.picture(index),
         |packet| {
-            let (data, key) = samples.live(packet.bytes).map_err(io::Error::other)?;
+            let at = i64::try_from(packet.grid_pts).map_err(io::Error::other)?;
+            let (data, key) = if offline { super::offline_sample(packet) } else { samples.live(packet.bytes).map_err(io::Error::other)? };
             if packets.is_empty() {
                 config = Some(samples.configuration(std::iter::once(data.as_slice()), &movie).map_err(io::Error::other)?.0);
             }
             charged = charged.checked_add(data.capacity()).filter(|&n| n <= budget).ok_or_else(|| io::Error::other("shot exceeds packet budget"))?;
-            let at = i64::try_from(packet.grid_pts).map_err(io::Error::other)?;
             packets.push(HardwarePacket { data, pts: at, dts: at, key });
             Ok(())
         },
@@ -216,7 +224,7 @@ fn encode(prepared: &PreparedShot<'_>, movie: HardwareRequest, install: Install<
     running(stop)?;
     result.map_err(|e| ExportError::Encode(e.to_string()))?;
     let config = config.ok_or_else(|| ExportError::Encode("missing first picture".into()))?;
-    movie.closed_shot_entry(&config, &packets).map_err(ExportError::Encode)?;
+    if offline { movie.offline_shot_entry(&config, &packets) } else { movie.closed_shot_entry(&config, &packets) }.map_err(ExportError::Encode)?;
     Ok((config, Shot { source, packets, charged }))
 }
 
@@ -240,6 +248,21 @@ mod tests {
             transfer: 1,
             matrix: 1,
         }
+    }
+
+    #[test]
+    fn offline_preparations_bind_quality_even_when_crf_rounds_to_the_same_value() {
+        let movie = HardwareRequest { codec: HardwareCodec::Av1, quality: Some(70), frames: 90, keyint: 60, ..template() };
+        let api = format!("svt-av1-offline@sha256:{}", "ab".repeat(32));
+        let open = |r| HelperLinker::new(&api, "/opt/SvtAv1EncApp", r, 1 << 20).unwrap();
+        let linker = open(movie);
+        let raw = vec![128; 6144 * 33];
+        let stop = AtomicBool::new(false);
+        assert!(linker.prepare(32, ShotInput::I420(&raw[..6144 * 32]), &stop).is_err());
+        let prepared = linker.prepare(33, ShotInput::I420(&raw), &stop).unwrap();
+        let changed = HardwareRequest { quality: Some(71), ..movie };
+        assert_eq!(changed.offline_av1_crf(), movie.offline_av1_crf());
+        assert!(matches!(open(changed).link_prepared(&prepared, &stop), Err(ExportError::Unsupported(_))));
     }
 
     #[test]

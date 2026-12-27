@@ -69,6 +69,39 @@ pub(super) fn picture(sample: &[u8]) -> Result<bool, String> {
     }
 }
 
+impl HardwareRequest {
+    /// Validate an entire quality-mode AV1 shot in isolation. Never carry
+    /// repeat slots across a cut. The bitrate validator remains strict.
+    pub fn offline_shot_entry(&self, config: &[u8], packets: &[super::HardwarePacket]) -> Result<super::SampleEntry, String> {
+        if self.offline_av1_crf().is_none()
+            || self.rate.contains(&0)
+            || self.frames != packets.len() as u64
+            || self.frames > u64::from(self.keyint)
+            || self.keyint > 100_000
+            || self.frames * u64::from(self.rate[1]) < u64::from(self.rate[0])
+        {
+            return Err("expected one complete offline AV1 group of at least one second".into());
+        }
+        let first = packets.first().ok_or("missing offline AV1 key")?;
+        let mut state = ReorderedAv1::start(self, &first.data)?;
+        for (index, packet) in packets.iter().enumerate() {
+            let at = index as i64 * i64::from(self.rate[1]);
+            if packet.pts != at || packet.dts != at || packet.key != (index == 0) {
+                return Err("invalid local clock or key map in offline AV1 group".into());
+            }
+            if index != 0 {
+                state.push(&packet.data)?;
+            }
+        }
+        if state.trial_config()? != config {
+            return Err("offline AV1 shot configuration mismatch".into());
+        }
+        let (mut entry, _) = self.configuration(config, 0, false)?;
+        super::tag_nclx_limited(&mut entry, super::Codes { primaries: self.primaries, transfer: self.transfer, matrix: self.matrix });
+        Ok(entry)
+    }
+}
+
 /// Explicit offline AV1 admission only. A repeat carries a slot index,
 /// never a standalone frame type. Existing providers still call `picture`.
 pub struct ReorderedAv1 {
@@ -307,6 +340,26 @@ mod tests {
             let (y, c) = (vec![v; w * h], vec![128; w.div_ceil(2) * h.div_ceil(2)]);
             enc.encode(&av1::Frame { y: &y, u: &c, v: &c, y_stride: w, uv_stride: w.div_ceil(2) }).expect("sample").data
         })
+    }
+
+    #[test]
+    fn offline_shots_reject_cross_cut_repeats_clock_drift_and_short_ranges() {
+        let [key, inter] = two_samples(&mut encoder(64, 64, |_| ()));
+        let movie = HardwareRequest { frames: 33, quality: Some(70), ..request(64, 64) };
+        let config = movie.av1_configuration(&key).unwrap();
+        let mut packets = (0..33)
+            .map(|i| super::super::HardwarePacket { pts: i, dts: i, key: i == 0, data: if i == 0 { key.clone() } else { inter.clone() } })
+            .collect::<Vec<_>>();
+        movie.offline_shot_entry(&config, &packets).unwrap();
+        assert!(movie.closed_shot_entry(&config, &packets).is_err());
+        assert!(movie.offline_shot_entry(&[], &packets).is_err());
+        let short = HardwareRequest { rate: [60, 1], ..movie };
+        assert!(short.offline_shot_entry(&config, &packets).is_err());
+        packets[32].pts += 1;
+        assert!(movie.offline_shot_entry(&config, &packets).is_err());
+        packets[32].pts -= 1;
+        packets[1].data = vec![0x1a, 1, 0x88];
+        assert!(movie.offline_shot_entry(&config, &packets).is_err());
     }
 
     #[test]

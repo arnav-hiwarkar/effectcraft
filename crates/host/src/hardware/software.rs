@@ -576,6 +576,15 @@ fn av1_sample(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(&[0x12, 0]).unwrap_or(bytes)
 }
 
+// The wire parser supplies a provisional flag. Both callers require
+// Export to validate every reference and the entire configuration.
+fn offline_sample(packet: Packet) -> (Vec<u8>, bool) {
+    let mut bytes = packet.bytes;
+    let skip = bytes.len() - av1_sample(&bytes).len();
+    drop(bytes.drain(..skip));
+    (bytes, packet.picture == effectcraft_software::Picture::Av1ShownKey)
+}
+
 impl Samples {
     fn new(provider: Provider) -> Self {
         Self { provider, sets: Default::default() }
@@ -911,23 +920,19 @@ impl Job<'_> {
         };
         let mut out = Vec::with_capacity(from.len());
         for packet in from {
+            let index = packet.index;
             let (data, key) = if matches!(self.samples.provider, Provider::SvtAv1Offline(_)) {
-                // The wire parser supplies a provisional sync flag. Export
-                // independently validates every slot and the trial sequence.
-                let mut bytes = packet.bytes;
-                let skip = bytes.len() - av1_sample(&bytes).len();
-                drop(bytes.drain(..skip));
-                (bytes, packet.picture == effectcraft_software::Picture::Av1ShownKey)
+                offline_sample(packet)
             } else {
-                self.samples.live(packet.bytes).map_err(|why| ExportError::Encode(format!("the software encoder's picture {}: {why}", packet.index)))?
+                self.samples.live(packet.bytes).map_err(|why| ExportError::Encode(format!("the software encoder's picture {}: {why}", index)))?
             };
             if let Some(groups) = &mut self.groups {
-                if key != packet.index.is_multiple_of(groups.interval) {
+                if key != index.is_multiple_of(groups.interval) {
                     return Err(ExportError::Encode("the HEVC encoder changed its forced IDR cadence".into()));
                 }
                 out.push(groups.order.packet(data).map_err(ExportError::Encode)?);
             } else {
-                let at = i64::from(packet.index) * self.den;
+                let at = i64::from(index) * self.den;
                 out.push(HardwarePacket { data, pts: at, dts: at, key });
             }
         }

@@ -6,6 +6,8 @@ from itertools import accumulate
 import json
 from pathlib import Path
 import re
+import resource
+import time
 import subprocess
 import tempfile
 
@@ -15,7 +17,7 @@ from encoder_oracle import digest, require, run
 W, H = 320, 192
 NUM, DEN = 30000, 1001
 RATE, GOP = 500, 12
-CODECS = {"ffmpeg-x265": "hevc", "ffmpeg-x265-10": "hevc", "kvazaar": "hevc",
+CODECS = {"svt-av1-offline": "av1", "ffmpeg-x265": "hevc", "ffmpeg-x265-10": "hevc", "kvazaar": "hevc",
           "ffmpeg-aom-rt8": "av1", "svt-av1": "av1", "aom-av1-good6": "av1"}
 
 
@@ -85,7 +87,12 @@ def decode(ffmpeg, path, count, start=None):
     return hashes
 
 
-def render(opts, folder, shots, lengths, reused):
+def child_cpu():
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return usage.ru_utime + usage.ru_stime
+
+
+def render(opts, folder, shots, lengths, reused, report):
     src, dst = folder / "input.raw", folder / "output.mp4"
     dst.unlink(missing_ok=True)
     with src.open("wb") as f:
@@ -94,10 +101,20 @@ def render(opts, folder, shots, lengths, reused):
     cuts = ",".join(map(str, accumulate(lengths[:-1]))) or "-"
     api = f"{opts.recipe}@sha256:{opts.helper_sha256}"
     count = sum(lengths)
-    out, _ = run([opts.driver, api, opts.helper, src, dst, str(W), str(H), str(NUM), str(DEN),
-                  str(count), str(RATE), str(GOP), cuts])
+    offline = opts.recipe == "svt-av1-offline"
+    control = "q70" if offline else str(RATE)
+    cpu = child_cpu()
+    start = time.monotonic_ns()
+    out, log = run([opts.driver, api, opts.helper, src, dst, str(W), str(H), str(NUM), str(DEN),
+                  str(count), control, str(60 if offline else GOP), cuts])
+    elapsed = time.monotonic_ns() - start
+    report.setdefault("driver_runs", []).append(dict(
+        frames=count, shots=len(lengths), expected_reuse=reused, wall_ns=elapsed, cpu_seconds=child_cpu() - cpu))
+    if offline:
+        require(log.strip() == f"prediction=random-access rate_mode=crf cuts={cuts}", "wrong offline policy")
+    label = control if offline else f"k{RATE}"
     depth = 10 if opts.recipe.endswith("-10") else 8
-    receipt = f"{api} k{RATE} {W}x{H} b{depth} frames={count} reused={reused}"
+    receipt = f"{api} {label} {W}x{H} b{depth} frames={count} reused={reused}"
     require(out.strip() == receipt.encode(), f"wrong route or reuse count, expected {receipt}")
     metadata, log = run([opts.ffprobe, "-v", "error", "-show_streams", "-show_packets",
                          "-show_data_hash", "sha256", "-of", "json", dst])
@@ -107,7 +124,8 @@ def render(opts, folder, shots, lengths, reused):
 
 
 def exercise(opts, folder, report):
-    lengths = [3 + i % 8 for i in range(20)]
+    minimum = 33 if opts.recipe == "svt-av1-offline" else 3
+    lengths = [minimum + i % 8 for i in range(20)]
     raw = [shot(opts.recipe, i, n) for i, n in enumerate(lengths)]
     # Change one byte of the last chroma code. A lossy encoder may
     # quantize away this edit, so the reuse receipt is essential.
@@ -120,7 +138,7 @@ def exercise(opts, folder, report):
     controls = []
     report["configs"] = []
     for data, count in zip(raw, lengths):
-        config, packets, frames = render(opts, folder, [data], [count], 0)
+        config, packets, frames = render(opts, folder, [data], [count], 0, report)
         report["configs"].append(config)
         require(config == report["configs"][0], "independent shot configuration differs")
         controls.append((packets, frames))
@@ -129,7 +147,7 @@ def exercise(opts, folder, report):
     order = [0, 1, 0, 21, 0, 20, *range(2, 20), *range(20), *range(7)]
     counts = [lengths[i] for i in order]
     reused = sum(counts) - sum(lengths)
-    config, packets, frames = render(opts, folder, (raw[i] for i in order), counts, reused)
+    config, packets, frames = render(opts, folder, (raw[i] for i in order), counts, reused, report)
     require(config == report["configs"][0], "linked configuration differs")
     report.update(pictures=sum(counts), reused=reused, seeks=0)
     start = 0
@@ -156,7 +174,11 @@ def main():
     if not all(p.is_absolute() for p in tools.values()):
         parser.error("supply trusted absolute tool paths")
     report = dict(recipe=opts.recipe, status="hold", regime="synthetic Linux helper joins",
-                  width=W, height=H, rate=[NUM, DEN], kbps=RATE, keyint=GOP)
+                  width=W, height=H, rate=[NUM, DEN])
+    if opts.recipe == "svt-av1-offline":
+        report.update(quality=70, keyint=60)
+    else:
+        report.update(kbps=RATE, keyint=GOP)
     try:
         report["pins"] = {key: digest(path) for key, path in tools.items()}
         require(report["pins"]["helper"] == opts.helper_sha256, "helper pin mismatch")
