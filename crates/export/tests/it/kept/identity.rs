@@ -1,0 +1,247 @@
+//! Differential cache gate. Generated locally from the moving-bar fixture
+//! in this module's parent. Never compare two cache-enabled runs as truth.
+
+use effectcraft_export::render_queue::{AlphaMode, ColorDepth, H264Preset, StillBitDepth};
+use effectcraft_project::{ColorSpace, Expression, GroupKind};
+use effectcraft_render::{EvalCtx, ExprHost};
+
+use super::*;
+
+#[derive(Clone)]
+struct Case {
+    project: Project,
+    comp: ItemId,
+    output: OutputModule,
+    settings: RenderSettings,
+    expression: Option<Host>,
+}
+
+#[derive(Clone)]
+struct Host(f64);
+
+impl ExprHost for Host {
+    fn eval(&self, _: &EvalCtx, _: &effectcraft_project::Layer, _: &effectcraft_project::Property, _: &Value) -> Result<Value, String> {
+        Ok(Value::Scalar(self.0))
+    }
+}
+
+struct Outcome {
+    bytes: Vec<Vec<u8>>,
+    hits: u64,
+    frames: u64,
+    inputs: bool,
+}
+
+impl Case {
+    fn run(&self, dir: &Path, cache: Option<&DiskCache>) -> Outcome {
+        let sequence = self.output.format.is_sequence();
+        let path = dir.join(if sequence { "sample_[#####].png" } else { "sample.mp4" });
+        let path = path.to_str().unwrap();
+        let job = Job {
+            project: &self.project,
+            comp: self.comp,
+            settings: &self.settings,
+            output: &self.output,
+            path,
+            footage: &MediaPool::new(),
+            expr: self.expression.as_ref().map(|host| host as &dyn ExprHost),
+            accel: None,
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { strict_footage: true, kept: cache, ..Default::default() },
+        };
+        let report = export(&job, &mut |_| true).unwrap();
+        if let Some(cache) = cache {
+            cache.flush();
+        }
+        let read = |path: &str| {
+            let data = std::fs::read(path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            data
+        };
+        let frames = report.frames;
+        let bytes: Vec<_> = if sequence { (0..frames).map(|k| read(&sequence_path(path, k as i64))).collect() } else { vec![read(path)] };
+        assert_eq!(bytes.iter().map(|b| b.len() as u64).sum::<u64>(), report.bytes);
+        Outcome { bytes, hits: report.timing.reused_frames, frames, inputs: report.timing.encoder.contains("cached inputs re-encoded") }
+    }
+}
+
+fn noise(p: &mut Project, comp: ItemId, seed: u32) {
+    let spec = effectcraft_effects::find("ec.noise.noisealpha").unwrap();
+    let mut fx = effectcraft_effects::instantiate(spec, &mut build::Ids(&mut p.next_id), spec.name, [10.0, H as f64]);
+    fx.get_mut("amount").unwrap().value = Value::Scalar(75.0);
+    fx.get_mut("originalAlpha").unwrap().value = Value::Enum(2);
+    fx.get_mut("randomSeed").unwrap().value = Value::Scalar(f64::from(seed));
+    p.comp_mut(comp).unwrap().layers[1].props.sub_mut("effects").unwrap().children.push(fx.into());
+}
+
+fn title(p: &mut Project, comp: ItemId, size: f64, font: &str) {
+    let scene = p.comp(comp).unwrap().clone();
+    let mut layer = build::layer(p, &scene, "Title", LayerSource::Text, (W, H), None);
+    let Value::Text(doc) = &mut layer.props.prop_mut("text/sourceText").unwrap().value else { panic!() };
+    doc.text = "Ki".into();
+    doc.font = font.into();
+    doc.style = "Regular".into();
+    doc.size = size;
+    layer.props.prop_mut("transform/position").unwrap().value = Value::Vec3([12.0, 28.0, 0.0]);
+    p.comp_mut(comp).unwrap().layers.insert(0, layer);
+}
+
+fn nest(case: &mut Case) {
+    let mut scene = Comp::new(W, H, FrameRate::new(10, 1), at(4));
+    let layer = build::layer(&mut case.project, &scene, "Child", LayerSource::Comp { item: case.comp }, (W, H), None);
+    scene.layers.push(layer);
+    case.comp = case.project.add_item("Root", Label::Red, None, ItemKind::Comp(scene.into()));
+}
+
+// Different contexts exercise each edit without combining independent
+// mutations in a pair. A second changed field could mask a missing key.
+fn pair(base: &Case, family: &str, salt: u32) -> (Case, Case) {
+    let mut before = base.clone();
+    let comp = base.comp;
+    let scene = before.project.comp_mut(comp).unwrap();
+    if family != "asset" {
+        scene.layers.truncate(2);
+    }
+    scene.duration = at(4);
+    let pulse = 1 + i64::from(salt % 2);
+    (scene.layers[0].in_point, scene.layers[0].out_point) = (at(pulse), at(pulse + 1));
+    let x = f64::from(salt);
+    scene.background = [0.1 + x / 32.0, 0.2, 0.6];
+    let bar = &mut scene.layers[1];
+    bar.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(at(0), Value::Vec3([6.0 + x, 24.0, 0.0])), Keyframe::new(at(3), Value::Vec3([55.0 - x, 24.0, 0.0]))];
+    bar.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(55.0 + x);
+    if matches!(family, "cut" | "bitrate" | "preset" | "interval" | "fps" | "codec") {
+        before.output.format = OutputFormat::H264;
+    }
+    if family == "alpha" {
+        before.output.channels = Channels::Rgba;
+    }
+    if family == "expression" {
+        bar.props.prop_mut("transform/opacity").unwrap().expr = Some(Expression { text: format!("value + {salt}"), enabled: true });
+        before.expression = Some(Host(10.0));
+    }
+    let mut after = before.clone();
+    let scene = after.project.comp_mut(comp).unwrap();
+    match family {
+        "cut" => after.project = edited(&before.project, comp),
+        "nested" => {
+            after.project = edited(&before.project, comp);
+            nest(&mut before);
+            nest(&mut after);
+        }
+        "timing" => scene.layers[0].in_point = at(0),
+        "keyframe" => scene.layers[1].props.prop_mut("transform/position").unwrap().keys[1].value = Value::Vec3([10.0, 12.0 + x, 0.0]),
+        "expression" => after.expression = Some(Host(80.0 + x)),
+        "seed" => {
+            noise(&mut before.project, comp, 0);
+            noise(&mut after.project, comp, 100 + salt);
+        }
+        "font" => {
+            title(&mut before.project, comp, 12.0 + x, "Inter");
+            title(&mut after.project, comp, 12.0 + x, "Noto Serif");
+        }
+        "asset" => {} // Replace the file after populating the original entry.
+        "colour" => {
+            before.project.settings.working_space = Some(ColorSpace::Srgb);
+            after.project.settings.working_space = Some(ColorSpace::Srgb);
+            after.project.settings.output_space = Some(ColorSpace::Rec709);
+        }
+        "alpha" => after.output.alpha_mode = AlphaMode::Premultiplied,
+        "resolution" => after.settings.resolution = (33.0 + x) / 64.0,
+        "fps" => after.settings.frame_rate = Some(FrameRate::new(11 + i64::from(salt), 1)),
+        "bitrate" => after.output.bitrate_kbps = 130 + salt * 30,
+        "preset" => after.output.h264_preset = H264Preset::Speed,
+        "interval" => after.output.keyframe_interval = 1,
+        "codec" => after.output.format = OutputFormat::PngSequence,
+        "depth" => after.settings.color_depth = ColorDepth::Bpc16,
+        "precision" => after.output.still_bit_depth = StillBitDepth::Bpc16,
+        _ => unreachable!(),
+    }
+    (before, after)
+}
+
+#[test]
+fn mutation_gate_compares_edits_to_uncached_exports() {
+    if std::env::var_os("EFFECTCRAFT_IDENTITY_CHILD").is_none() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "kept::identity::mutation_gate_compares_edits_to_uncached_exports", "--nocapture"])
+            .env("EFFECTCRAFT_IDENTITY_CHILD", "1")
+            .env("EFFECTCRAFT_TESSERA_REVISION_INPUTS", "1")
+            .env("RAYON_NUM_THREADS", "2")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&child.stderr);
+        eprint!("{log}");
+        assert!(child.status.success() && log.contains("identity gate:"), "{}", String::from_utf8_lossy(&child.stdout));
+        return;
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let dir = folder.path();
+    let (project, comp) = project(dir);
+    let base = Case {
+        project,
+        comp,
+        output: OutputModule { audio: AudioOutput::Off, keyframe_interval: KEYINT, ..OutputModule::for_format(OutputFormat::PngSequence) },
+        settings: RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
+        expression: None,
+    };
+    let cache = DiskCache::open(dir.join("identity"), 1 << 28).unwrap();
+    cache.set_read_us_per_mb(0);
+    let mut checked = 0;
+    let mut mixed = 0;
+    let mut changed = 0;
+    for family in [
+        "cut", "nested", "timing", "keyframe", "expression", "seed", "font", "asset", "colour", "alpha", "resolution", "fps", "bitrate", "preset", "interval",
+        "codec", "depth", "precision",
+    ] {
+        for i in 0..16 {
+            let salt = (i * 11 + 7) % 16;
+            let (before, after) = pair(&base, family, salt);
+            let original = before.run(dir, Some(&cache));
+            if family == "asset" {
+                picture(dir, 80 + salt as u8);
+            }
+            let reference = after.run(dir, None);
+            let actual = after.run(dir, Some(&cache));
+            let again = after.run(dir, Some(&cache));
+            let label = format!("{family} salt={salt}");
+            assert!(actual.bytes == reference.bytes && again.bytes == reference.bytes, "stale export for {label}");
+            assert_eq!(actual.frames, reference.frames, "{label}");
+            if family == "expression" {
+                assert_eq!((actual.hits, again.hits), (0, 0), "opaque host {label}");
+            } else if family != "asset" {
+                assert_eq!(again.hits, reference.frames, "positive control {label}");
+            }
+            if after.output.format == OutputFormat::H264 {
+                assert!(actual.hits == 0 || actual.hits == actual.frames, "spliced history for {label}");
+            }
+            if family == "cut" && actual.inputs {
+                mixed += 1;
+            }
+            changed += usize::from(original.bytes != reference.bytes);
+            checked += 1;
+        }
+    }
+    assert!(checked >= 200 && mixed > 0 && changed >= 200, "insufficient coverage {checked} pairs, {changed} changed, {mixed} mixed");
+    eprintln!("identity gate: {checked} mutations, {changed} changed filesets, {mixed} mixed AVC, 0 wrong");
+}
+
+#[test]
+fn foreign_effect_versions_never_authorize_a_cached_export() {
+    use effectcraft_render::{NoFootage, RenderOpts, Renderer, cache::FrameKeys};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut project, comp) = project(dir.path());
+    let spec = effectcraft_effects::find("ec.color.tint").unwrap();
+    let mut fx = effectcraft_effects::instantiate(spec, &mut build::Ids(&mut project.next_id), spec.name, [16.0, 16.0]);
+    for version in 0..16 {
+        fx.kind = GroupKind::Effect { effect: format!("example.tint.v{version}") };
+        let mut candidate = project.clone();
+        candidate.comp_mut(comp).unwrap().layers[1].props.sub_mut("effects").unwrap().children.push(fx.clone().into());
+        let r = Renderer::new(&candidate, &NoFootage, RenderOpts::default());
+        let keys = FrameKeys::for_export(&r, comp, FRAMES);
+        assert!(r.frame_key(comp, at(1), &keys).is_none());
+    }
+}
