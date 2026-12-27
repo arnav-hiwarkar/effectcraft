@@ -123,6 +123,15 @@ seek count and helper evidence. Compare the solo ratios first. Extra layers
 or retiming can legitimately produce more than one decoder input per output.
 
 Each round compares two movies against twice the faster single render call.
+The trial hashes the project file before starting and after each round. It
+compares provider evidence in command order, even when launch order reverses.
+Each movie row includes `file_sha256` for joining a later quality measurement
+to the actual output. Compute those joins before trusting the timing. The
+hashes run outside the export timers. Different movie hashes can be valid.
+The project hash does not cover external footage, fonts or other dependencies.
+Keep those fixed separately. A changed project, encoder choice, renderer,
+probe or frame count invalidates the five-round summary.
+
 The pair wall includes both process launches and project loads, so the ratio
 is conservative. The two render calls must overlap. Software fallback, cached
 frames, missing probe evidence and differing frame counts disqualify the run.
