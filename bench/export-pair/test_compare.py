@@ -2,7 +2,7 @@
 import argparse
 import unittest
 
-from compare import aggregate, delivery_metrics, summarize
+from compare import aggregate, delivery_metrics, delivery_screen, summarize
 from run import SMOKE, add_suite_args, selected_cases
 
 
@@ -65,6 +65,24 @@ class Pairs(unittest.TestCase):
         head[1]["size"] = 0
         with self.assertRaises(ValueError):
             delivery_metrics([base, head])
+
+    def test_delivery_screen_requires_matching_raw_and_every_pair(self):
+        raw = self.case
+        encoded = (raw[0], "h264", *raw[2:])
+        base = [dict(self.base, size=100, process_s=11, max_rss_kib=k) for k in (100, 200, 100)]
+        head = [dict(r, process_s=1) for r in base]
+        delivery = (encoded, "PIXEL_MATCH", [base, head])
+
+        def reasons(control):
+            return dict(delivery_screen([delivery, control]))[encoded]
+
+        self.assertFalse(reasons((raw, "FILE_MATCH", [base, head])))
+        self.assertTrue(reasons(((*raw[:-1], raw[-1] + 1), "FILE_MATCH", [base, head])))
+        self.assertIn("raw:DECODE_CHANGED", reasons((raw, "DECODE_CHANGED", None)))
+        spike = [dict(head[0], max_rss_kib=110), *head[1:]]
+        head[2] = dict(head[2], process_s=2, size=106)
+        self.assertCountEqual(reasons((raw, "FILE_MATCH", [base, spike])),
+                              ["raw:rss", "h264:speed", "h264:bytes"])
 
     def test_bad_metrics_cannot_improve_the_score(self):
         for changes in (dict(process_s=float("nan")), dict(max_rss_kib=-1), dict(threads=0)):

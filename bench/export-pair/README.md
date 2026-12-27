@@ -350,6 +350,16 @@ file size divided by its paired baseline size. A size ratio above one
 means growth. Compare the range with the median before interpreting a
 short run on a shared host.
 
+Add `--screen-10x` to compare.py with either delivery suite and at least
+three pairs. Each compressed case gets a verdict alongside its matching
+raw control. `RETEST` requires matching decoded frames within each format,
+at least 10× process speedup and at most 5% growth in both peak RSS and
+output bytes **in every pair**. `KILLED` lists the format and failed
+checks. A changed decode withholds the aggregate even when other cases
+qualify for retesting. The exit code still reports data validity, so read
+the verdicts before drawing conclusions. This screen cannot establish
+quality equivalence for changed pixels or rule out host contention.
+
 ## HEVC Main revision screen (H07)
 
 On Linux run `python3 -B bench/export-pair/hevc_revision.py /absolute/path/to/export-pair > revision.jsonl`
