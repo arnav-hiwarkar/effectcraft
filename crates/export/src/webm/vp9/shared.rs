@@ -79,11 +79,14 @@ impl Shared {
         if cfg.keyframe_interval < 4 || cfg.target_kbps.is_some() || tracks.screen {
             return None;
         }
-        Lane::scratch(cfg)?;
+        let mut scratch = Lane::probe_scratch(cfg)?;
+        if let Some(alpha) = &tracks.alpha {
+            scratch = scratch.checked_add(Lane::probe_scratch(alpha)?)?;
+        }
         Some(Self {
             previous: None,
             proof: Proof::Cold,
-            scratch: tracks.scratch(true),
+            scratch,
             acquire: |bytes| credits::try_acquire(Stage::Encode, bytes),
             skipped: false,
             hits: 0,
@@ -120,7 +123,13 @@ impl Shared {
         if let Proof::Stable { packets, .. } = &self.proof {
             self.skipped = true;
             self.hits += 1;
-            return Ok(packets.timed(rate, k));
+            let frame = packets.timed(rate, k);
+            if offset + 1 == interval {
+                // The mux owns its copy. A parked worker may not receive
+                // another key for a long time, so return the credit now.
+                self.proof = Proof::Cold;
+            }
+            return Ok(frame);
         }
         let frame = submit(color, alpha)?;
         if repeated && offset > 0 {
@@ -265,6 +274,36 @@ mod tests {
         }
         drop(fast);
         assert_eq!(POOL.receipt().live, 0);
+    }
+
+    #[test]
+    fn paired_probe_resumes_after_pressure_and_returns_credit_before_the_next_key() {
+        const LIMIT: usize = 256 << 10;
+        static POOL: credits::Pool = credits::Pool::new(LIMIT);
+        let cfg = tracks(true);
+        let mut direct = Vp9Pair::new(&cfg, false, false);
+        let mut fast = Vp9Pair::new(&cfg, false, true);
+        fast.shared.as_mut().unwrap().acquire = |bytes| POOL.acquire(&[(Stage::Encode, bytes)], usize::MAX);
+        let owner = Arc::new(Pixels::Vp9Alpha(planes(), vec![255; 153]));
+        let busy = POOL.acquire(&[(Stage::Encode, LIMIT)], usize::MAX).unwrap();
+        let interval = u64::from(cfg.color.keyframe_interval);
+        for k in 0..interval {
+            assert!(!compare(&mut fast, &mut direct, &owner, Some(&owner), k));
+        }
+        drop(busy);
+        for k in interval..2 * interval {
+            let hit = compare(&mut fast, &mut direct, &owner, Some(&owner), k);
+            if k + 2 == 2 * interval {
+                assert!(hit && POOL.receipt().live > 0);
+            }
+            if k + 1 == 2 * interval {
+                assert!(hit);
+            }
+        }
+        // The worker still exists and must force a new physical key.
+        let next = POOL.acquire(&[(Stage::Encode, LIMIT)], usize::MAX).unwrap();
+        assert!(!compare(&mut fast, &mut direct, &owner, Some(&owner), 2 * interval));
+        drop(next);
     }
 
     #[test]

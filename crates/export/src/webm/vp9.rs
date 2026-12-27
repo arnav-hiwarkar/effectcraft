@@ -113,8 +113,15 @@ pub(super) struct Lane {
 }
 
 impl Lane {
-    /// Two reconstructions while checking LAST, one source and bounded packets.
+    /// The independent lane can retain a key and initial inter packets
+    /// alongside its current candidate. Shared replay has no such prefix.
     fn scratch(cfg: &EncoderConfig) -> Option<usize> {
+        Some(Self::probe_scratch(cfg)? + PREFIX_LIMIT * PACKET_LIMIT)
+    }
+
+    /// Keep the full picture allowance for growing reconstruction buffers.
+    /// A probe stores at most one bounded candidate packet per track.
+    fn probe_scratch(cfg: &EncoderConfig) -> Option<usize> {
         let (w, h) = (cfg.width as usize, cfg.height as usize);
         let pixels = w.checked_mul(h)?;
         if pixels == 0 || pixels > 4096 * 2160 || cfg.target_kbps.is_some() || cfg.keyframe_interval == 0 {
@@ -122,7 +129,7 @@ impl Lane {
         }
         let picture = pixels + 2 * w.div_ceil(2) * h.div_ceil(2);
         // Reconstruction collects cropped rows into growing vectors.
-        Some(5 * picture + (PREFIX_LIMIT + 1) * PACKET_LIMIT)
+        Some(5 * picture + PACKET_LIMIT)
     }
 
     pub(super) fn new(cfg: &EncoderConfig, reuse: bool, screen: bool) -> Self {
