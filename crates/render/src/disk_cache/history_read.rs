@@ -25,24 +25,43 @@ struct Index {
     before_first: u64,
 }
 
-// A purge can leave the open handle readable even after the entry is gone.
-// Stop on the next refill instead of indexing or delivering the rest of a
-// revoked movie. The low bit only tracks a concurrent capture lease.
-struct HistoryFile {
-    file: File,
+// Purge and reload counters are local to one cache instance. Keep only
+// the slot alive so reopening the same folder cannot alias an old proof.
+#[derive(Clone, Debug)]
+struct ReplayGeneration {
     slot: Arc<AtomicU64>,
-    generation: u64,
+    number: u64,
 }
 
-impl HistoryFile {
+impl ReplayGeneration {
     fn current(&self) -> bool {
-        self.slot.load(Ordering::Acquire) & !1 == self.generation
+        // The low bit only tracks a concurrent capture lease.
+        self.slot.load(Ordering::Acquire) & !1 == self.number
     }
+
+    fn matches(&self, slot: &Arc<AtomicU64>, number: u64) -> bool {
+        self.number == number && Arc::ptr_eq(&self.slot, slot)
+    }
+}
+
+impl PartialEq for ReplayGeneration {
+    fn eq(&self, other: &Self) -> bool {
+        self.matches(&other.slot, other.number)
+    }
+}
+
+impl Eq for ReplayGeneration {}
+
+// A purge can leave the open handle readable even after the entry is gone.
+// Stop on the next refill instead of indexing the rest of a revoked movie.
+struct HistoryFile {
+    file: File,
+    generation: ReplayGeneration,
 }
 
 impl Read for HistoryFile {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if !self.current() {
+        if !self.generation.current() {
             return Err(invalid());
         }
         self.file.read(buf)
@@ -65,7 +84,7 @@ struct Verified<T> {
 #[derive(PartialEq, Eq)]
 pub struct Sources {
     files: EntryFiles,
-    generation: u64,
+    generation: ReplayGeneration,
     drops: (u64, Vec<Arc<str>>),
 }
 
@@ -113,7 +132,8 @@ impl Sources {
         let drops = &queue.drops;
         queue.purges == 0
             && snapshots.iter().all(|s| {
-                s.generation == generation && (s.drops.0 == drops.generation || !drops.stale(s.files.files().iter().map(|f| &f.path), s.drops.0))
+                s.generation.matches(&cache.history_slot, generation)
+                    && (s.drops.0 == drops.generation || !drops.stale(s.files.files().iter().map(|f| &f.path), s.drops.0))
             })
     }
 
@@ -205,7 +225,7 @@ fn a_reload_during_a_buffered_source_probe_revokes_admission_even_with_unchanged
     let read = ReadFile::new(path, FileStamp::native(path).unwrap());
     let files = EntryFiles::of(&[read].into_iter().collect(), None).unwrap().settled(std::time::SystemTime::now()).unwrap();
     let generation = cache.replay_generation().unwrap();
-    let sources = [Sources { files, generation, drops: cache.drops_now() }];
+    let sources = [Sources { files, generation: generation.clone(), drops: cache.drops_now() }];
     cache.drop_files(["unrelated"]);
     assert!(Sources::still_current(&sources, &cache));
     assert!(Sources::all_unchanged(&sources, &cache));
@@ -289,9 +309,9 @@ impl DiskCache {
 
     // Purging invalidates the whole history even when there are no sources.
     // Coordinate the snapshot with the same queue lock used by clear().
-    fn replay_generation(&self) -> Option<u64> {
+    fn replay_generation(&self) -> Option<ReplayGeneration> {
         let queue = self.queue.0.lock().ok()?;
-        (queue.purges == 0).then(|| self.history_slot.load(Ordering::Acquire) & !1)
+        (queue.purges == 0).then(|| ReplayGeneration { slot: self.history_slot.clone(), number: self.history_slot.load(Ordering::Acquire) & !1 })
     }
 
     /// Return a cursor only after verifying the complete entry, its embedded
@@ -327,7 +347,7 @@ impl DiskCache {
             if !meta.is_file() || meta.len() != expected {
                 return None;
             }
-            let mut file = BufReader::new(HistoryFile { file, slot: self.history_slot.clone(), generation });
+            let mut file = BufReader::new(HistoryFile { file, generation: generation.clone() });
             let (body, files) = encoded_read::read_entry(&mut file, usize::try_from(expected).ok()?, key, count, MAX_LIST, decode)?;
             self.file_checks.fetch_add(files.len() as u64, Ordering::Relaxed);
             let mut sources = Sources { files, generation, drops };
@@ -381,7 +401,7 @@ impl HistoryReader {
     /// the reusable buffer or be kept across the next call.
     pub fn packet(&mut self) -> io::Result<&EncodedPacket> {
         // A small packet can be entirely prefetched by the previous read.
-        if !self.file.get_ref().current() {
+        if !self.file.get_ref().generation.current() {
             return Err(invalid());
         }
         let record = self.records.as_slice().first().ok_or_else(invalid)?;
@@ -412,12 +432,13 @@ impl HistoryReader {
     /// Require every packet and a complete file before committing the replay.
     pub fn finish(mut self, cache: &DiskCache) -> io::Result<Sources> {
         let input = self.file.get_ref();
-        if self.records.len() != 0 || !input.current() || input.file.metadata()?.len() != self.length || !self.sources.unchanged(cache) {
+        if self.records.len() != 0 || !input.generation.current() || input.file.metadata()?.len() != self.length {
             return Err(invalid());
         }
         let mut footer = [0; 8];
         self.file.read_exact(&mut footer)?;
-        if u64::from_le_bytes(footer) != self.sum || self.file.read(&mut [0])? != 0 {
+        // A reload during the last file read must also revoke delivery.
+        if u64::from_le_bytes(footer) != self.sum || self.file.read(&mut [0])? != 0 || !self.sources.unchanged(cache) {
             return Err(invalid());
         }
         Ok(self.sources)

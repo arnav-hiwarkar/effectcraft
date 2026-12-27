@@ -470,6 +470,36 @@ fn replayed_movie_depends_on_sources_through_publication() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn another_cache_cannot_authorize_replay_after_a_source_reload() {
+    use super::history_read::Sources;
+
+    let dir = tempfile::tempdir().unwrap();
+    let owner = DiskCache::open(dir.path().join("first"), 1 << 20).unwrap();
+    let other = DiskCache::open(dir.path().join("second"), 1 << 20).unwrap();
+    let file = dir.path().join("source");
+    let path = file.to_str().unwrap();
+    fs::write(path, b"frame").unwrap();
+    let files = source(path);
+    let read = |cache: &DiskCache| {
+        store(cache, 1, 41, &files);
+        cache.get_encoded_with_sources(1, cache.encoded_bytes(1).unwrap(), 1, 1024).unwrap().1
+    };
+    let proof = read(&owner);
+    let independent = read(&other);
+    let mut cursor = owner.open_history(1, owner.encoded_bytes(1).unwrap(), 1, None).unwrap();
+    assert_eq!(cursor.packet().unwrap(), &unit(41).packets[0]);
+    assert!(cursor.source_snapshot() == &proof);
+    assert!(proof != independent);
+    owner.drop_files([path]);
+    assert!(independent.unchanged(&other));
+    assert!(!proof.unchanged(&owner));
+    assert!(!proof.unchanged(&other));
+    assert!(cursor.finish(&other).is_err());
+    assert!(!Sources::all_unchanged(&[independent, proof], &other));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn purge_revokes_an_already_verified_history_without_source_files() {
     let dir = tempfile::tempdir().unwrap();
     let dc = DiskCache::open(dir.path().join("cache"), 1 << 25).unwrap();
