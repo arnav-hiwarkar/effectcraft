@@ -67,6 +67,38 @@ fn run_with_progress(
 }
 
 #[test]
+fn delivery_plan_tracks_the_job_profile_and_keyframe_interval() {
+    use effectcraft_export::{Currency, ExportPlan};
+
+    let (p, cid) = project(None);
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    let mut output = OutputModule::for_format(OutputFormat::Hevc);
+    output.codec.profile = CodecProfile::Main10;
+    output.keyframe_interval = 5;
+    let job = Job {
+        project: &p,
+        footage: &NoFootage,
+        expr: None,
+        accel: None,
+        comp: cid,
+        settings: &settings,
+        output: &output,
+        path: "planning-only.mp4",
+        sink: None,
+        nested_switches: true,
+        options: Default::default(),
+    };
+    let plan = ExportPlan::compile(&job).unwrap();
+    let delivery = plan.delivery().unwrap();
+    assert_eq!(delivery.currency, Currency::Yuv420p10);
+    assert_eq!((delivery.width, delivery.height), plan.coded_size());
+    let step = u64::from(output.keyframe_interval);
+    let starts: Vec<_> = delivery.segments.iter().map(|s| s.start_frame).collect();
+    assert_eq!(starts, (0..plan.frames()).step_by(step as usize).collect::<Vec<_>>());
+    assert_eq!(delivery.segments.iter().map(|s| s.frame_count).sum::<u64>(), plan.frames());
+}
+
+#[test]
 fn direct_software_jobs_refuse_rgba_before_opening_an_opaque_output() {
     use OutputFormat::{Av1, H264, Hevc, JpegSequence, WebM};
     use effectcraft_export::render_queue::Channels;

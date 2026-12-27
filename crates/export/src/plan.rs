@@ -1,6 +1,9 @@
 //! Immutable output decisions. Cache candidates, reservations and opened encoders
 //! belong to execution and cannot be inferred from a timeline alone.
 
+pub mod delivery;
+pub use delivery::{Currency, Decision, DeliveryPlan, ExportRequest, Platform, Receipt, Refusal, Segment, Segments, compile};
+
 use effectcraft_project::{BitDepth, Comp};
 use effectcraft_time::{FrameRate, Tick};
 
