@@ -668,7 +668,8 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     };
     let mut after_probe = (try_cycle || try_poses) && cx.choice().is_none();
     let mut cycle = if after_probe { None } else { capture(0, st.total) };
-    let new_matte = |total| sequence_matte::Matte::new(cx, (w, h), total, png);
+    let output = StillOutput { format: fmt, channels, size: (w, h), quality: cx.output.quality, png, parallel };
+    let new_matte = |total| sequence_matte::Matte::new(cx, output, total);
     let mut matte = if !after_probe && cycle.is_none() { new_matte(st.total) } else { None };
     let mut reuse = if !after_probe && cycle.is_none() { reuse::Reuse::<Vec<u8>>::new(cx, w, h, st.total, window.frames) } else { None };
     let mut held: Option<reuse::HeldFile> = None;
@@ -814,7 +815,6 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         let hit = std::sync::atomic::AtomicBool::new(false);
         // The last frame's pixels and PNG when it missed (`None` inside: too large to keep).
         let staged = std::sync::OnceLock::new();
-        let output = StillOutput { format: fmt, channels, size: (w, h), quality: cx.output.quality, png, parallel };
         // Frames of 8-bit pixels that change in part take the rest from the frame before.
         let parts = pixel_channels(output).filter(|_| !streamed && reuse.is_none() && cx.draws_parts(comp, w, h));
         let compress = |_: u64, img: Image| {

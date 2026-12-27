@@ -41,7 +41,7 @@ The app attaches a GPU, layer caches and, by default, a disk cache to every expo
 |Affine holds|Yes for movies settled on the CPU. The held picture carries its file record across batches.|
 |HEVC and AV1 MP4 period and splice replay|Eligible generated artwork on a settled CPU when the disk schedule leaves the entire movie fresh. AV1 requires 8-bit Main and no held-inter mode.|
 |PNG cycles|Yes for proven loops of generated solids on the CPU when the disk cache supplies no frames. The first full period can start after Auto chooses the CPU.|
-|Matte reuse|Yes for native PNG and EXR alpha-only files. Each newly rendered frame keeps its own source record.|
+|Matte reuse|Yes for native PNG, libdeflate PNG, JPEG XL, QOI and EXR alpha-only files. Each newly rendered frame keeps its own source record.|
 |Effect plan, AAC worker|Neither condition stops them.|
 
 So for most of these features a gain measured in a headless run without a GPU or a disk cache says
@@ -183,9 +183,10 @@ frame, including a partial final repetition. A missing or incomplete source reco
 cached job cancels replay. The encoder description reports planned and written repeats
 separately from files reused from an earlier export.
 
-Use `EFFECTCRAFT_SEQUENCE_MATTE_REUSE=1` to isolate alpha-only compression reuse. PNG8
-compares every final gray sample, including partial CPU draws. PNG16 and EXR compare
-the rendered float coverage bits. Workers can encode independently while the first
+Use `EFFECTCRAFT_SEQUENCE_MATTE_REUSE=1` to isolate alpha-only compression reuse.
+Both PNG writers, JPEG XL and QOI compare every final 8-bit gray sample, including
+partial CPU draws. QOI expands gray to RGB only on a miss. Deep PNG, deep JPEG XL
+and EXR compare the rendered float coverage bits. Workers can encode independently while the first
 file is still being prepared. The encoder description counts actual matches. These
 jobs still render the source and write each requested file.
 
