@@ -455,6 +455,7 @@ pub struct VideoHelper<'a> {
     bridge: Option<BridgeReceipt>,
     nvenc_trial: Option<std::ffi::OsString>,
     bridge_rate: Option<std::ffi::OsString>,
+    bridge_mode: Option<String>,
     bridge_reorder: Option<u32>,
     vt_sparse_input: bool,
     nvenc_tail: Option<String>,
@@ -523,6 +524,7 @@ impl<'a> VideoHelper<'a> {
         }
         let nvenc_trial = isolation::setting(&cmd, "EFFECTCRAFT_NVENC_TRIAL");
         let bridge_rate = isolation::setting(&cmd, "EFFECTCRAFT_HW_RATE");
+        let bridge_mode = cmd.get_args().find_map(|arg| arg.to_str()?.strip_prefix("--encode-mode=").map(str::to_owned));
         let bridge_reorder = isolation::bridge_reorder(&cmd);
         let vt_depth = vt_layout::Depth::from_command(&cmd);
         let vt_sparse_input = isolation::setting(&cmd, "EFFECTCRAFT_VT_SPARSE_INPUT").as_deref() == Some(std::ffi::OsStr::new("1"));
@@ -550,6 +552,7 @@ impl<'a> VideoHelper<'a> {
             bridge: None,
             nvenc_trial,
             bridge_rate,
+            bridge_mode,
             bridge_reorder,
             vt_sparse_input,
             nvenc_tail,
@@ -658,6 +661,13 @@ impl<'a> VideoHelper<'a> {
         let probe = opened.bridge.as_ref().and_then(|receipt| {
             let device = self.devices.iter().find(|device| device.id == p.device)?;
             let depth = if p.profile == "main10" { 10 } else { 8 };
+            // Slice QP cannot identify the cadence, GOP or launch preset.
+            // Bind named adapters to the live open before trusting the samples.
+            if self.adapter.is_some()
+                && (self.bridge_rate.is_some() || !opened.matches_cqp_launch(&device.api, p, depth, self.bridge_mode.as_deref(), qp))
+            {
+                return None;
+            }
             receipt.cqp_probe(&device.api, &p.profile, depth, qp)
         });
         if !opened.hardware || opened.reorder != 0 || !probe.is_some_and(|samples| verify(&opened.codec_config, &samples)) {
