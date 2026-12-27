@@ -668,3 +668,71 @@ fn webm_soundtracks_borrow_two_interleaved_video_histories_under_one_extra_encod
     assert!(fs::read(&paths[4]).unwrap() == fs::read(path).unwrap());
     assert!(!paths[5].exists() && !paths[6].exists());
 }
+
+#[test]
+fn interleaved_mp4_mirrors_and_webm_muxes_preserve_slot_order_and_audio_clocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let tone = dir.path().join("tone.wav");
+    write_tone(&tone, 1.2);
+    let (project, id) = project(Some(&tone));
+    let pool = MediaPool::new();
+    let settings = RenderSettings { frame_rate: Some(FrameRate::FPS_29_97), ..Default::default() };
+    let mp4 = OutputModule { audio: AudioOutput::On, audio_sample_rate: 44_100, keyframe_interval: 5, ..OutputModule::for_format(OutputFormat::Av1) };
+    let opus = webm(&mp4);
+    let silent = OutputModule { audio: AudioOutput::Off, ..opus.clone() };
+    let other = OutputModule { audio_sample_rate: 48_000, ..mp4.clone() };
+    let outputs = [&mp4, &opus, &mp4, &silent, &other, &opus];
+    let paths = ["a.mp4", "b.webm", "c.mp4", "d.webm", "e.mp4", "f.webm"].map(|name| dir.path().join(name));
+    let targets = outputs.into_iter().zip(&paths).map(|(om, path)| (om, path.to_str().unwrap())).collect::<Vec<_>>();
+    let path = dir.path().join("master.mp4");
+    let leader = job((&project, id), &pool, &settings, &mp4, &path);
+    let (report, stages) = block_on(export_av1_fanout(&leader, &targets, &mut |_| true)).unwrap();
+    assert_eq!(stages.len(), 4);
+    assert!(paths.iter().all(|p| !p.exists()));
+    for (i, stage) in stages.into_iter().enumerate() {
+        let slot = job((&project, id), &pool, &settings, outputs[i], &paths[i]);
+        let published = stage.publish_for(&slot).unwrap();
+        assert_eq!(published.frames, report.frames);
+        assert_eq!(published.audio, i != 3);
+        assert_eq!(published.timing.frames, report.frames);
+        if outputs[i].format == OutputFormat::Av1 {
+            assert!(fs::read(&paths[i]).unwrap() == fs::read(&path).unwrap());
+        } else {
+            let reference = paths[i].with_extension("solo.webm");
+            export(&job((&project, id), &pool, &settings, outputs[i], &reference), &mut |_| true).unwrap();
+            assert!(fs::read(&paths[i]).unwrap() == fs::read(reference).unwrap());
+        }
+    }
+    assert!(!paths[4].exists() && !paths[5].exists());
+}
+
+#[test]
+fn a_failed_middle_stage_discards_later_files_of_either_container() {
+    let (project, id) = project(None);
+    let pool = MediaPool::new();
+    let settings = RenderSettings::default();
+    let mp4 = OutputModule::for_format(OutputFormat::Av1);
+    let web = webm(&mp4);
+    for (outer, inner) in [(&mp4, &web), (&web, &mp4)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("master.mp4");
+        let leader = job((&project, id), &pool, &settings, &mp4, &path);
+        let paths = ["first", "occupied", "last"].map(|name| dir.path().join(name));
+        let targets = [outer, inner, outer].into_iter().zip(&paths).map(|(om, p)| (om, p.to_str().unwrap())).collect::<Vec<_>>();
+        let (_, stages) = block_on(export_av1_fanout(&leader, &targets, &mut |p| {
+            // Admission already saw a free name. Make just the middle
+            // writer fail when opening its private stage.
+            if p.done == 0 {
+                fs::create_dir_all(&paths[1]).unwrap();
+            }
+            true
+        }))
+        .unwrap();
+        assert_eq!(stages.len(), 1);
+        for stage in stages {
+            stage.publish_for(&job((&project, id), &pool, &settings, outer, &paths[0])).unwrap();
+        }
+        assert!(path.is_file() && paths[0].is_file() && paths[1].is_dir());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+}

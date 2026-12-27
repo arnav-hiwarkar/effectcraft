@@ -227,6 +227,7 @@ impl Writer {
 }
 
 struct Batch<'a> {
+    copies: copies::Copies<'a>,
     targets: Vec<(&'a OutputModule, &'a str)>,
     rate: FrameRate,
     total: u64,
@@ -251,6 +252,14 @@ impl Batch<'_> {
 }
 
 impl Av1Muxes for Batch<'_> {
+    fn start_copies(&mut self, job: &Cx) -> Vec<Out<'static>> {
+        self.copies.start_copies(job)
+    }
+
+    fn finish_copies(&mut self, copies: Vec<Out<'static>>, bytes: u64) {
+        self.copies.finish_copies(copies, bytes);
+    }
+
     fn open(&mut self, job: &Cx, av1c: &[u8]) {
         let Some(comp) = job.comp() else { return };
         if av1c.is_empty() || !job.sound() {
@@ -397,7 +406,8 @@ fn file_targets<'a>(
     targets
 }
 
-/// Export one native AV1 MP4 and stage a compatible prefix of WebM companions
+/// Export one native AV1 MP4 and stage an ordered prefix of identical MP4
+/// copies and compatible AV1 WebM companions in any order
 /// from the same snapshot. Every companion inherits the leader's composition,
 /// render settings and clock. The caller must run any unstaged suffix normally.
 /// Stage work is charged to the leader. A staged report has no separate encode
@@ -409,13 +419,20 @@ pub async fn export_av1_fanout(
 ) -> Result<(Report, Vec<StagedWebm>)> {
     let comp = job.project.comp(job.comp).ok_or(ExportError::NoComp)?;
     let total = job.settings.frame_count(comp);
-    let targets = targets(job, followers, total, compatible);
+    // Validate the entire prefix before separating the two writer types.
+    // This keeps path collisions and the handle cap global to the export.
+    let targets = targets(job, followers, total, |leader, other| {
+        compatible(leader, other)
+            || (leader.format == OutputFormat::Av1 && leader.channels != Channels::Rgba && !leader.include_project_link && copies::identical(leader, other))
+    });
     if targets.is_empty() {
         return crate::export_continuous_async(job, progress).await.map(|report| (report, vec![]));
     }
     let rate = job.settings.rate(comp);
+    let (mp4, webm) = targets.iter().copied().partition(|(output, _)| output.format == OutputFormat::Av1);
     let mut batch = Batch {
-        targets,
+        copies: copies::Copies::new(mp4),
+        targets: webm,
         rate,
         total,
         seen: 0,
@@ -428,11 +445,31 @@ pub async fn export_av1_fanout(
         splits: 0,
     };
     let mut report = crate::export_with_policy(job, progress, crate::kept::RateReuse::Whole, false, Some(&mut batch), |_| {}).await?;
-    if !batch.ready.is_empty() {
-        report.timing.encoder.push_str(&format!(", staged {} WebM outputs from {} shared AV1 frames", batch.ready.len(), batch.seen));
+    // Both writers retain only their own successful prefix. Stop at the
+    // first missing slot across both, dropping all later private files.
+    let mut copies = batch.copies.completed(&report).into_iter();
+    let mut webm = batch.ready.into_iter();
+    let mut ready = Vec::with_capacity(targets.len());
+    let mut mirrored = 0;
+    for (output, _) in targets {
+        let stage = if output.format == OutputFormat::Av1 {
+            let Some(copy) = copies.next() else { break };
+            mirrored += 1;
+            copy
+        } else {
+            let Some(movie) = webm.next() else { break };
+            movie
+        };
+        ready.push(stage);
+    }
+    if mirrored > 0 {
+        report.timing.encoder.push_str(&format!(", staged {mirrored} identical MP4 outputs"));
+    }
+    if ready.len() > mirrored {
+        report.timing.encoder.push_str(&format!(", staged {} WebM outputs from {} shared AV1 frames", ready.len() - mirrored, batch.seen));
     }
     if batch.splits != 0 {
         report.timing.encoder.push_str(&format!(", {} early WebM drains under mux pressure", batch.splits));
     }
-    Ok((report, batch.ready))
+    Ok((report, ready))
 }

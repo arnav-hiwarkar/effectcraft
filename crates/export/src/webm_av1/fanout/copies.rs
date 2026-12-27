@@ -4,14 +4,14 @@
 use super::{Av1Muxes, Channels, Cx, Job, Ordering, Out, OutputFormat, OutputModule, Progress, Report, Result, StagedMovie, Window, WriteSample};
 use crate::ExportError;
 
-fn identical(leader: &OutputModule, other: &OutputModule) -> bool {
+pub(super) fn identical(leader: &OutputModule, other: &OutputModule) -> bool {
     // Include every audio and metadata control, even inactive ones. Only the
     // delivery template and the module's display name are absent from MP4.
     let projected = OutputModule { output: other.output.clone(), name: other.name.clone(), ..leader.clone() };
     projected == *other
 }
 
-struct Copies<'a> {
+pub(super) struct Copies<'a> {
     targets: Vec<(&'a OutputModule, &'a str)>,
     stages: Vec<StagedMovie>,
     closed: usize,
@@ -76,24 +76,35 @@ pub async fn export_av1_copies(
     if targets.is_empty() {
         return crate::export_continuous_async(job, progress).await.map(|report| (report, vec![]));
     }
-    let mut batch = Copies { targets, stages: vec![], closed: 0 };
+    let mut batch = Copies::new(targets);
     let mut leader = crate::export_with_policy(job, progress, crate::kept::RateReuse::Whole, false, Some(&mut batch), |_| {}).await?;
-    // Only successful leader validation and publication reach this point.
-    batch.stages.truncate(batch.closed);
-    for stage in &mut batch.stages {
-        if let Some(report) = &mut stage.report {
-            report.frames = leader.frames;
-            report.width = leader.width;
-            report.height = leader.height;
-            report.bytes = leader.bytes;
-            report.audio = leader.audio;
-            report.timing.frames = leader.frames;
-            report.timing.renderer.clone_from(&leader.timing.renderer);
-            report.timing.encoder = "shared AV1 MP4 stream".into();
+    let stages = batch.completed(&leader);
+    if !stages.is_empty() {
+        leader.timing.encoder.push_str(&format!(", staged {} identical MP4 outputs", stages.len()));
+    }
+    Ok((leader, stages))
+}
+
+impl<'a> Copies<'a> {
+    pub(super) fn new(targets: Vec<(&'a OutputModule, &'a str)>) -> Self {
+        Self { targets, stages: vec![], closed: 0 }
+    }
+
+    pub(super) fn completed(mut self, leader: &Report) -> Vec<StagedMovie> {
+        // Only successful leader validation and publication reach this point.
+        self.stages.truncate(self.closed);
+        for stage in &mut self.stages {
+            if let Some(report) = &mut stage.report {
+                report.frames = leader.frames;
+                report.width = leader.width;
+                report.height = leader.height;
+                report.bytes = leader.bytes;
+                report.audio = leader.audio;
+                report.timing.frames = leader.frames;
+                report.timing.renderer.clone_from(&leader.timing.renderer);
+                report.timing.encoder = "shared AV1 MP4 stream".into();
+            }
         }
+        self.stages
     }
-    if batch.closed > 0 {
-        leader.timing.encoder.push_str(&format!(", staged {} identical MP4 outputs", batch.closed));
-    }
-    Ok((leader, batch.stages))
 }
