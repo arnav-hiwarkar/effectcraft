@@ -3085,7 +3085,7 @@ fn decode_layer(p: &[u8]) -> Option<Buf> {
 // ---------------------------------------------------------------- content keys
 
 /// Bump when rendering changes in a way that makes old disk entries wrong.
-pub(crate) const RENDER_VERSION: &str = "effectcraft-render-12";
+pub(crate) const RENDER_VERSION: &str = "effectcraft-render-13";
 
 /// Feeds the `Debug` form of `v` into the hash, followed by a separator byte.
 fn hash_debug(h: &mut Hash128, v: &impl std::fmt::Debug) {
