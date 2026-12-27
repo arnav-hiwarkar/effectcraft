@@ -1023,6 +1023,15 @@ impl HardwareJob for Job<'_> {
     fn prefers_borrowed_patches(&self) -> bool {
         self.amf_qsv && self.hold.is_none() && self.helper.supports_surface_patch(self.opened.job) && std::env::var_os("EFFECTCRAFT_AMF_QSV_PATCH").is_none()
     }
+    fn retains_last_planar(&self) -> bool {
+        self.amf_qsv && self.hold.is_none() && self.helper.supports_planar_repeat(self.opened.job)
+    }
+    fn repeat_planar(&mut self, source: u64) -> Result<bool, ExportError> {
+        if !self.retains_last_planar() {
+            return Ok(false);
+        }
+        self.helper.repeat_planar(self.opened.job, source).map_err(failure)
+    }
     fn accepts_surface_changes(&self) -> bool {
         self.hold.is_none() && self.helper.supports_surface_patch(self.opened.job) && std::env::var("EFFECTCRAFT_AMF_QSV_PATCH").is_ok_and(|v| v == "1")
     }

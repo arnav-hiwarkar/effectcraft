@@ -725,6 +725,8 @@ pub fn run() -> Result<()> {
                         }
                         if matches!(install.api, "amf" | "qsv") {
                             reply["surface_patch_v1"] = json!(true);
+                            job.picture.planar_repeat = true;
+                            reply["planar_repeat_v1"] = json!(true);
                         }
                         if let Some(mode) = install.modes.label() {
                             reply["requested_mode"] = json!(mode);

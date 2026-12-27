@@ -385,6 +385,10 @@ pub trait HardwareJob: Send {
     fn prefers_borrowed_patches(&self) -> bool {
         false
     }
+    /// The pipe writer can repeat the packed result of a planar upload.
+    fn retains_last_planar(&self) -> bool {
+        false
+    }
     fn submit_surface(&mut self, _bytes: &[u8]) -> Result<()> {
         Err(ExportError::Unsupported("no semiplanar transport".into()))
     }
@@ -545,6 +549,7 @@ pub(crate) struct InputTraffic {
     surface: AtomicU64,
     mapped: AtomicU64,
     repeated: AtomicU64,
+    planar_repeats: AtomicU64,
     patch_saved: AtomicU64,
     equal_surfaces: AtomicU64,
     patches: AtomicU64,
@@ -619,6 +624,10 @@ impl InputTraffic {
             let equal = self.equal_surfaces.load(Ordering::Relaxed);
             if equal != 0 {
                 summary.push_str(&format!(", {equal} retained by full surface comparison"));
+            }
+            let planar = self.planar_repeats.load(Ordering::Relaxed);
+            if planar != 0 {
+                summary.push_str(&format!(", {planar} repeated from planar input"));
             }
         }
         let shared = self.shared_i420.load(Ordering::Relaxed);
@@ -706,6 +715,7 @@ pub(crate) struct Hardware<'a> {
     previous: Option<Weak<Pixels>>,
     compare: Option<PackedComparison>,
     borrowed_patches: bool,
+    live_planes: Option<planar::Live>,
     planar: Option<planar::Pair>,
     baseline: Option<patch::Baseline>,
     traffic: Arc<InputTraffic>,
@@ -795,6 +805,7 @@ impl<'a> Hardware<'a> {
             previous: (surfaces && (compare || enabled || job.replayed_surfaces().is_some())).then(Weak::new),
             compare: compare.then(PackedComparison::default),
             borrowed_patches: compare && !changes && job.prefers_borrowed_patches(),
+            live_planes: (compare && baseline.is_none() && job.retains_last_planar()).then(planar::Live::default),
             baseline,
             planar: (r.bit_depth == 8 && !job.accepts_surface() && job.retains_planar_pair()).then(planar::Pair::default),
             traffic: Arc::new(traffic),
@@ -832,6 +843,9 @@ impl Hardware<'_> {
             description.push_str(", exact surface patch comparison enabled");
         } else if self.borrowed_patches {
             description.push_str(", live surface patch comparison enabled");
+        }
+        if self.live_planes.is_some() {
+            description.push_str(", planar repeats enabled");
         }
         Receipt { description, traffic: self.traffic.clone(), quality_point: self.job.quality_point() }
     }
@@ -1024,6 +1038,23 @@ impl VideoEncoder for Hardware<'_> {
             }
             return Ok(packets);
         }
+        if let Some(live) = &mut self.live_planes
+            && index == self.samples.submitted
+            && let Some(input) = planar::Identity::any_depth(pixels)
+        {
+            let packets = if let Some(source) = live.source(&input, pixels, index)
+                && self.job.repeat_planar(source)?
+            {
+                self.traffic.planar_repeats.fetch_add(1, Ordering::Relaxed);
+                self.retained()?
+            } else {
+                self.encode_with_priors(pixels, index, hints)?
+            };
+            if let Some(live) = &mut self.live_planes {
+                live.last = Some((index, input));
+            }
+            return Ok(packets);
+        }
         if let Some(pair) = &self.planar
             && index == self.samples.submitted
             && let Some(input) = planar::Identity::new(pixels)
@@ -1085,7 +1116,10 @@ impl VideoEncoder for Hardware<'_> {
         self.encode_with_priors(pixels, index, hints)
     }
     fn encode_with_priors(&mut self, pixels: &Pixels, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
-        // A planar or unshared submission also breaks the chain.
+        // Only an accepted shared submission can publish a new reference.
+        if let Some(live) = &mut self.live_planes {
+            live.last = None;
+        }
         if let Some(state) = &mut self.baseline {
             state.clear();
         }
@@ -1374,12 +1408,17 @@ mod tests {
     use super::*;
 
     fn delayed_surface_job(frames: u64, accept_repeat: bool) -> (Hardware<'static>, HardwareRequest) {
+        delayed_input_job(frames, accept_repeat, false)
+    }
+
+    fn delayed_input_job(frames: u64, accept_repeat: bool, planes: bool) -> (Hardware<'static>, HardwareRequest) {
         use craft_video::hevc::{Encoder, EncoderConfig, Profile};
 
         // A delayed provider. Observe uploads separately from display ticks.
         struct Keeper {
             config: Vec<u8>,
             accept_repeat: bool,
+            planes: bool,
         }
 
         impl HardwareJob for Keeper {
@@ -1405,13 +1444,24 @@ mod tests {
             fn repeat_surface(&mut self) -> Result<bool> {
                 Ok(self.accept_repeat)
             }
+            fn prefers_surface_reuse(&self) -> bool {
+                self.planes
+            }
+            fn retains_last_planar(&self) -> bool {
+                self.planes
+            }
+            fn repeat_planar(&mut self, _: u64) -> Result<bool> {
+                assert!(self.planes);
+                Ok(self.accept_repeat)
+            }
             fn submit_surface_changes(&mut self, _: u64, prior: &[u8], bytes: &[u8]) -> Result<Option<u64>> {
                 assert_eq!(prior.len(), bytes.len());
                 let changed = prior.iter().zip(bytes).filter(|(a, b)| a != b).count();
                 Ok((self.accept_repeat && changed <= bytes.len() / 4).then_some(changed as u64))
             }
             fn submit(&mut self, _: &[u8], _: &[u8], _: &[u8]) -> Result<()> {
-                panic!("unexpected planar upload")
+                assert!(self.planes, "unexpected planar upload");
+                Ok(())
             }
             fn take_packets(&mut self) -> Result<Vec<HardwarePacket>> {
                 Ok(Vec::new())
@@ -1443,11 +1493,37 @@ mod tests {
             transfer: 1,
             matrix: 1,
         };
-        let job = Keeper { config, accept_repeat };
+        let job = Keeper { config, accept_repeat, planes };
         let mut hw = Hardware::new(Box::new(job), &r, Codes { primaries: 1, transfer: 1, matrix: 1 }, BitDepth::Bpc8).unwrap();
-        hw.previous = Some(Weak::new());
-        hw.compare = Some(PackedComparison::default());
+        if !planes {
+            hw.previous = Some(Weak::new());
+            hw.compare = Some(PackedComparison::default());
+        }
         (hw, r)
+    }
+
+    #[test]
+    fn live_planar_submissions_restart_after_unshared_input_and_handle_refusal_once() {
+        use effectcraft_raster::yuv::Planes;
+
+        let make = || {
+            let frame = Frame420::Bits8(Planes { y: vec![16; 4096], u: vec![91; 1024], v: vec![161; 1024] });
+            Arc::new(Pixels::Yuv420(Yuv420::default(), frame))
+        };
+        let a = make();
+        let b = make();
+        for accept in [true, false] {
+            let (mut hw, request) = delayed_input_job(5, accept, true);
+            hw.encode_shared(&a, 0, None).unwrap();
+            hw.encode_shared(&b, 1, None).unwrap();
+            hw.encode(&a, 2).unwrap();
+            hw.encode_shared(&b, 3, None).unwrap();
+            hw.encode_shared(&b, 4, None).unwrap();
+            assert_eq!(hw.samples.submitted, request.frames);
+            assert_eq!(hw.traffic.planar.load(Ordering::Relaxed), if accept { 3 } else { 5 });
+            assert_eq!(hw.traffic.planar_repeats.load(Ordering::Relaxed), if accept { 2 } else { 0 });
+            assert_eq!(hw.traffic.patch_packed.load(Ordering::Relaxed), 0);
+        }
     }
 
     #[test]

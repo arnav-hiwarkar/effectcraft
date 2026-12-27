@@ -162,7 +162,11 @@ impl Input<'_> {
             Self::Eight(data) => (8, data.map(|p| p.len() as u64)),
             Self::Ten(data) => (10, data.map(|p| p.len() as u64)),
             Self::Repeat(previous) => {
-                return if state.previous_surface == Some(*previous) { Ok(()) } else { Err(VideoError::Request("no matching retained surface".into())) };
+                return if state.previous_surface.or(state.previous_planar) == Some(*previous) {
+                    Ok(())
+                } else {
+                    Err(VideoError::Request("no matching retained surface".into()))
+                };
             }
             Self::Patch { previous, bytes, changes } => {
                 if !state.surface_patch || state.previous_surface != Some(*previous) || bytes.len() as u64 != layout.len {
@@ -239,6 +243,8 @@ pub struct BridgeReceipt {
     requested_mode: Option<String>,
     #[serde(default)]
     surface_patch_v1: bool,
+    #[serde(default)]
+    planar_repeat_v1: bool,
     #[serde(default, deserialize_with = "probe::named_object")]
     requested_vaapi: Option<probe::VaapiQueue>,
     probe_inputs: Option<u32>,
@@ -392,6 +398,8 @@ struct JobState {
     repeat_surface: bool,
     surface_patch: bool,
     previous_surface: Option<u64>,
+    planar_repeat: bool,
+    previous_planar: Option<u64>,
     slots: Vec<Slot>,
     flush: Region,
     sent: VecDeque<Instant>,
@@ -771,6 +779,8 @@ impl<'a> VideoHelper<'a> {
                 repeat_surface,
                 surface_patch: repeat_surface && amf_qsv.is_some_and(|b| b.surface_patch_v1),
                 previous_surface: None,
+                planar_repeat: repeat_surface && amf_qsv.is_some_and(|b| b.planar_repeat_v1),
+                previous_planar: None,
                 slots,
                 flush,
                 sent: VecDeque::new(),
@@ -825,6 +835,21 @@ impl<'a> VideoHelper<'a> {
         self.state.get(&job).is_some_and(|state| state.surface_patch)
     }
 
+    pub fn supports_planar_repeat(&self, job: u64) -> bool {
+        self.state.get(&job).is_some_and(|state| state.planar_repeat)
+    }
+
+    /// Repeat a fully packed planar input only when the provider retained
+    /// it. A planar reference can never authorize a surface patch.
+    pub fn repeat_planar(&mut self, job: u64, previous: u64) -> Result<bool, VideoError> {
+        self.alive()?;
+        if self.drain(job)?.previous_planar != Some(previous) {
+            return Ok(false);
+        }
+        self.submit_input(job, Input::Repeat(previous))?;
+        Ok(true)
+    }
+
     /// The caller retains the exact immutable input submitted at `previous`.
     /// Some returns actual slot bytes written, including zero for a repeat.
     /// None consumes nothing. A write or dispatch error is terminal.
@@ -870,7 +895,7 @@ impl<'a> VideoHelper<'a> {
                 Err(e) => return Err(VideoError::Request(e.to_string())),
             }
         };
-        let surface = matches!(input, Input::Surface(_) | Input::Repeat(_) | Input::Patch { .. });
+        let planar = matches!(input, Input::Eight(_) | Input::Ten(_));
         let upload = !matches!(input, Input::Repeat(_));
         let dependent = matches!(input, Input::Repeat(_) | Input::Patch { .. });
         let start = Instant::now();
@@ -892,7 +917,9 @@ impl<'a> VideoHelper<'a> {
             if dependent && let Some(observed) = &mut st.pressure {
                 observed.dependent_input();
             }
-            st.previous_surface = (surface && st.repeat_surface).then_some(frame);
+            let from_planes = planar || (!upload && st.previous_planar.is_some());
+            st.previous_surface = (!from_planes && st.repeat_surface).then_some(frame);
+            st.previous_planar = (from_planes && st.planar_repeat).then_some(frame);
             st.sent.push_back(Instant::now());
         }
         Ok(())

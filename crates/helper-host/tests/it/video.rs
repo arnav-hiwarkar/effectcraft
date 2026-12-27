@@ -77,7 +77,7 @@ impl Fake {
     }
 
     fn paired(&self) -> bool {
-        matches!(self.scenario.as_str(), "bounded" | "main10" | "nv12" | "p010le" | "vt_sparse" | "patch")
+        matches!(self.scenario.as_str(), "bounded" | "main10" | "nv12" | "p010le" | "vt_sparse" | "patch" | "planar_repeat")
     }
 
     fn read_byte(&mut self, at: u64) -> u8 {
@@ -116,7 +116,7 @@ impl Fake {
                 rate_control: vec!["vt_quality_permille".into()],
                 ..caps
             }],
-            "nv12" | "vt_sparse" | "patch" => vec![caps, EncodeCaps { repeat_surface: true, ..nv12 }],
+            "nv12" | "vt_sparse" | "patch" | "planar_repeat" => vec![caps, EncodeCaps { repeat_surface: true, ..nv12 }],
             "surface_refused" => vec![nv12],
             "p010le" => {
                 vec![EncodeCaps {
@@ -158,7 +158,7 @@ impl Fake {
             ("vt:0", "VideoToolbox")
         } else if self.is("vt_sparse") {
             ("videotoolbox:0", "VideoToolbox")
-        } else if self.is("patch") {
+        } else if self.is("patch") || self.is("planar_repeat") {
             ("qsv", "qsv")
         } else if self.scenario.starts_with("drain_") {
             ("nvenc", "nvenc")
@@ -239,7 +239,10 @@ impl Fake {
         if self.is("surface_refused") {
             return say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::DeviceLost, message: "surface lost".into() });
         }
-        let valid = matches!((self.scenario.as_str(), layout), ("nv12" | "vt_sparse" | "patch", SurfaceLayout::Nv12) | ("p010le", SurfaceLayout::P010le));
+        let valid = matches!(
+            (self.scenario.as_str(), layout),
+            ("nv12" | "vt_sparse" | "patch" | "planar_repeat", SurfaceLayout::Nv12) | ("p010le", SurfaceLayout::P010le)
+        );
         let input = self.slots.get(slot as usize).map(|s| s.input);
         let Some(bytes) = input.filter(|_| valid).and_then(|region| self.read_input(region)) else {
             return say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::Encoder, message: "bad surface request".into() });
@@ -423,14 +426,18 @@ impl Fake {
                 self.slots = open.slots;
                 capped_receipt(open.job, false);
             }
-            VideoRequest::EncodeOpen(open) if self.is("patch") => {
+            VideoRequest::EncodeOpen(open) if self.is("patch") || self.is("planar_repeat") => {
                 self.slots = open.slots;
-                let reply = serde_json::json!({
+                let mut reply = serde_json::json!({
                     "op":"encode.opened","job":open.job,"codec_config":"AQID","delay":1,"reorder":0,"hardware":true,
                     "provider":"qsv","profile":"high","bit_depth":8,"probe_frames":4,"requested_mode":"lp7-vbr","surface_patch_v1":true,
                     "live_probe":{"kind":"forced_idr","codec":"h264","width":open.width,"height":open.height,"rate":open.rate,"keyint":30,"checked_packets":3},
                     "requested_rate":{"mode":"vbr","average_kbps":5000,"peak_kbps":10000,"buffer_kbits":10000,"driver_readback":false}
                 });
+                if self.is("planar_repeat") {
+                    reply.as_object_mut().unwrap().remove("requested_mode");
+                    reply["planar_repeat_v1"] = serde_json::json!(true);
+                }
                 let mut out = std::io::stdout().lock();
                 let _ = writeln!(out, "{MAGIC}{reply}");
                 let _ = out.flush();
@@ -763,6 +770,32 @@ fn patched_surfaces(h: &mut VideoHelper) -> Result<bool, VideoError> {
         && output.iter().zip(expected).enumerate().all(|(i, (p, data))| p.pts == i as i64 && &p.data == data))
 }
 
+fn planar_repeats(h: &mut VideoHelper) -> Result<bool, VideoError> {
+    let p = EncodeParams { device: "qsv".into(), ..params() };
+    let job = h.open_encoder_bounded(&p, 8 << 20)?.job;
+    if !h.supports_planar_repeat(job) || !h.supports_surface_patch(job) || h.repeat_planar(job, 0)? {
+        return Ok(false);
+    }
+    let (y, u, v) = picture(0);
+    let full = vec![77; y.len() + u.len() + v.len()];
+    h.submit(job, &Picture { y: &y, u: &u, v: &v })?;
+    if h.repeat_surface(job)? || h.repeat_planar(job, 1)? || !h.repeat_planar(job, 0)? || !h.repeat_planar(job, 1)? {
+        return Ok(false);
+    }
+    if h.submit_surface_changes(job, 2, &full, &full)?.is_some() {
+        return Ok(false);
+    }
+    h.submit_surface(job, &full)?;
+    if h.repeat_planar(job, 3)? || !h.repeat_surface(job)? {
+        return Ok(false);
+    }
+    let (y, u, v) = picture(5);
+    h.submit(job, &Picture { y: &y, u: &u, v: &v })?;
+    let want = [expected(0), expected(0), expected(0), full.clone(), full, expected(5)];
+    let output = h.finish(job)?;
+    Ok(output.len() == want.len() && output.iter().zip(want).enumerate().all(|(i, (p, data))| p.pts == i as i64 && p.data == data))
+}
+
 fn mixed_surfaces(h: &mut VideoHelper, ten: bool) -> Result<bool, VideoError> {
     let mut p = if ten { main10_params() } else { params() };
     let pixels = (p.width * p.height) as usize;
@@ -815,7 +848,7 @@ fn mixed_surfaces(h: &mut VideoHelper, ten: bool) -> Result<bool, VideoError> {
                 h.submit(job, &Picture { y: &y, u: &u, v: &v })?;
                 want.push(expected(frame));
             }
-            if h.repeat_surface(job)? {
+            if h.repeat_surface(job)? || h.repeat_planar(job, u64::from(frame))? {
                 return Ok(false);
             }
         } else {
@@ -1141,6 +1174,8 @@ pub fn run_checks(exe: &Path) -> bool {
     }
     let patch = start(exe, "patch", 5_000).map(|mut h| patched_surfaces(&mut h));
     all &= check("video: sparse two-slot updates survive a pulse, repeat, full replacement and drain", matches!(patch, Ok(Ok(true))), &patch);
+    let planes = start(exe, "planar_repeat", 5_000).map(|mut h| planar_repeats(&mut h));
+    all &= check("video: negotiated planar repeats preserve generation and reject surface patches", matches!(planes, Ok(Ok(true))), &planes);
     let refusal = start(exe, "surface_refused", 5_000).map(|mut h| surface_refusal(&mut h));
     all &= check("video: a surface refusal ends the correct job and leaves the helper usable", matches!(refusal, Ok(Ok(true))), &refusal);
 

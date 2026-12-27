@@ -1079,6 +1079,29 @@ impl PackedComparison {
     pub(crate) fn decline_dense(&mut self) {
         self.skip = 7;
     }
+
+    pub(crate) fn equal_planes(&mut self, a: &Frame420, b: &Frame420) -> bool {
+        fn plausible<T: PartialEq>(a: &Planes<T>, b: &Planes<T>, block: usize) -> bool {
+            probes_match(&a.y, &b.y, block) && probes_match(&a.u, &b.u, block) && probes_match(&a.v, &b.v, block)
+        }
+        if self.skip > 0 {
+            self.skip -= 1;
+            return false;
+        }
+        let candidate = match (a, b) {
+            (Frame420::Bits8(a), Frame420::Bits8(b)) => plausible(a, b, 64),
+            (Frame420::Bits10(a), Frame420::Bits10(b)) => plausible(a, b, 32),
+            _ => false,
+        };
+        if !candidate {
+            return false;
+        }
+        if a == b {
+            return true;
+        }
+        self.decline_dense();
+        false
+    }
 }
 
 /// Cheap rejection only. Matching probes never authorize packet reuse.
