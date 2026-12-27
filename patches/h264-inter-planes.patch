@@ -1,0 +1,60 @@
+diff --git a/crates/video/src/h264/encode/mod.rs b/crates/video/src/h264/encode/mod.rs
+index 1a97613..be27f68 100644
+--- a/crates/video/src/h264/encode/mod.rs
++++ b/crates/video/src/h264/encode/mod.rs
+@@ -1504,4 +1504,24 @@ mod tests {
+     }
+
++    #[test]
++    fn inter_prediction_preserves_single_plane_changes() {
++        for bframes in [0, 2] {
++            let mut cfg = EncoderConfig::new(16, 16, 30, 1);
++            cfg.bframes = bframes;
++            cfg.scenecut = false;
++            let packets = |changed| {
++                streams(&cfg, |enc, t| {
++                    // Keep both anchors grey so the middle frame can use direct prediction.
++                    let [y, u, v] = if t == 1 { changed } else { [128; 3] };
++                    enc.encode(&YuvFrame { y: &[y; 256], u: &[u; 64], v: &[v; 64], y_stride: 16, uv_stride: 8 }, t as i64).unwrap()
++                })
++            };
++            let unchanged = packets([128; 3]);
++            for change in [[192, 128, 128], [128, 192, 128], [128, 128, 64]] {
++                assert_ne!(unchanged, packets(change), "bframes={bframes} change={change:?}");
++            }
++        }
++    }
++
+     #[test]
+     fn nv12_input_codes_the_same_stream_as_planar_input() {
+diff --git a/crates/video/src/h264/encode/slice/residual.rs b/crates/video/src/h264/encode/slice/residual.rs
+index 6d9b904..900a0b3 100644
+--- a/crates/video/src/h264/encode/slice/residual.rs
++++ b/crates/video/src/h264/encode/slice/residual.rs
+@@ -63,5 +63,6 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
+         let qpc = chroma_qp_prime(qp as i32, self.f.p.chroma_qp_offset, self.f.p.depth.qp_offset);
+         let quiet = u64::from(qt.quiet_chroma[qpc as usize]);
+-        if !intra && ssd(&src.u, 8, pu, 8, 8, 8) <= quiet && ssd(&src.v, 8, pv, 8, 8, 8) <= quiet {
++        let quiet_plane = |s: &[P; 64], p: &[P; 64]| s == p || ssd(s, 8, p, 8, 8, 8) <= quiet;
++        if !intra && quiet_plane(&src.u, pu) && quiet_plane(&src.v, pv) {
+             // No level can come of it: the prediction is the picture.
+             c.info.dc_cbf &= 1;
+@@ -299,8 +300,14 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
+             (false, _) => q4,
+         });
+-        let quiet: [bool; 4] = std::array::from_fn(|b8| {
+-            let at = (b8 >> 1) * 8 * 16 + (b8 & 1) * 8;
+-            ssd(&src.y[at..], 16, &py[at..], 16, 8, 8) <= limit
+-        });
++        // Exact prediction makes all four SSDs zero. Keep the existing per-block
++        // bounds on any mismatch, including a change in the last sample.
++        let quiet = if &src.y == py {
++            [true; 4]
++        } else {
++            std::array::from_fn(|b8| {
++                let at = (b8 >> 1) * 8 * 16 + (b8 & 1) * 8;
++                ssd(&src.y[at..], 16, &py[at..], 16, 8, 8) <= limit
++            })
++        };
+         let (use8, cbpl) = if quiet == [true; 4] {
+             // No level can come of it, so there is no transform to choose either.
