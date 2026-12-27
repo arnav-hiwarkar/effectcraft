@@ -20,8 +20,19 @@ mod backdrop;
 #[derive(Default)]
 pub struct EffectPlan {
     started: AtomicBool,
+    visibility: OnceLock<Visibility>,
     backdrop: OnceLock<backdrop::Backdrop>,
     prepared: OnceLock<Vec<Prefix>>,
+}
+
+/// Bottom to top, including layers that are off at both planning times.
+/// Positions preserve order even when malformed layers repeat an ID.
+struct Visibility {
+    job: u64,
+    comp: ItemId,
+    snapshot: Weak<Comp>,
+    guides: bool,
+    candidates: Vec<(usize, std::ops::Range<Tick>)>,
 }
 
 struct Prefix {
@@ -187,6 +198,16 @@ fn split(layer: &Layer) -> Option<usize> {
 }
 
 impl Renderer<'_> {
+    pub(crate) fn planned_visible<'a>(&self, ctx: &EvalCtx<'a>) -> Option<Vec<&'a Layer>> {
+        let plan = self.effect_plan?.visibility.get()?;
+        if self.job? != plan.job || ctx.comp_id != plan.comp || self.opts.guides != plan.guides || !std::ptr::eq(plan.snapshot.as_ptr(), ctx.comp) {
+            return None;
+        }
+        // Layer::is_active_at on the same immutable stack. Only touch the
+        // scattered layer allocations that are active at this sample.
+        plan.candidates.iter().filter(|(_, span)| span.contains(&ctx.time)).map(|(i, _)| ctx.comp.layers.get(*i)).collect()
+    }
+
     fn prefix_available(&self) -> bool {
         self.job.is_some()
             && self.opts.backend == Backend::Cpu
@@ -212,6 +233,20 @@ impl Renderer<'_> {
         let (Some(snapshot), Some(cache)) = (self.project.comp_arc(comp), self.cache) else { return };
         if snapshot.layers.len() > 256 {
             return;
+        }
+        // Switches depend only on this snapshot and the guide policy. Even
+        // an inactive solo layer counts. No canvas budget is needed here.
+        if snapshot.layers.len() >= 8 && let Some(job) = self.job {
+            let solo = snapshot.any_solo();
+            let candidates = snapshot
+                .layers
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, layer)| self.includes_video(layer, solo))
+                .map(|(i, layer)| (i, layer.in_point..layer.out_point))
+                .collect();
+            let _ = plan.visibility.set(Visibility { job, comp, snapshot: Arc::downgrade(&snapshot), guides: self.opts.guides, candidates });
         }
         let budget = cache.budget();
         let mut room = MAX_BYTES.min(budget / 4).min(budget.saturating_sub(cache.stats().bytes));
