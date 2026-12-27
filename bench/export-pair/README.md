@@ -336,6 +336,14 @@ codec run does not isolate encode time. The suite has no warm reuse,
 hardware, cuts-only or PNG path. Use `--codecs-only` only when the raw
 controls are deliberately out of scope.
 
+Use `--delivery-extra` on both commands with a separate receipt file to
+cover the remaining smoke scenes in raw MOV and H.264. This keeps the
+24-frame matte transitions, both cards resolutions and the generated
+footage callback (no source decoder). Compare each scene at the same
+resolution and frame count. A fast raw result alone cannot establish a
+delivery gain. Keep the original and extended results separate so earlier
+`--delivery` receipts remain comparable.
+
 The extra columns show median process milliseconds on each side, the
 minimum and maximum paired process speedup, and the largest candidate
 file size divided by its paired baseline size. A size ratio above one
