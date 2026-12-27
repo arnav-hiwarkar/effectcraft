@@ -138,6 +138,7 @@ mod tests {
             (65, 17, true, BitDepth::Bpc16, false),
             (66, 18, false, BitDepth::Bpc32, false),
             (3839, 17, true, BitDepth::Bpc32, false),
+            (17, 17, true, BitDepth::Bpc8, true),
             (67, 19, true, BitDepth::Bpc16, true),
             (65, 17, false, BitDepth::Bpc32, true),
         ] {
@@ -183,8 +184,20 @@ mod tests {
                         // final five columns and four rows. Only VP9 repeats.
                         let repeat = matches!(to, MoviePack::Vp9Alpha(_));
                         let columns = |n: u32, limit: u32| u64::from(n.min(limit)) + u64::from(repeat && !n.is_multiple_of(2));
-                        let full = (u64::from(card) + u64::from(matte)) * columns(w, w) * columns(h, h);
-                        assert_eq!(input.composite.as_ref()?.loads, full + 4 * columns(w, 5) * columns(h, 4));
+                        let draw = input.composite.as_ref()?;
+                        let backdrop = u64::from(card) * columns(w, w) * columns(h, h);
+                        // The 7×7 mask ends at the lower right. Its filter
+                        // halo starts in workgroup 3 on both wide fixtures
+                        // and covers the first group on the dense control.
+                        let mask = if matte {
+                            let left = if w == 17 { 0 } else { 48 };
+                            let img = draw._matte.as_ref()?;
+                            assert_eq!((img.width, img.height), (w - left, h));
+                            columns(w, w - left) * columns(h, h)
+                        } else {
+                            0
+                        };
+                        assert_eq!(draw.loads, backdrop + mask + 4 * columns(w, 5) * columns(h, 4));
                         Some(input)
                     })
                     .unwrap()
