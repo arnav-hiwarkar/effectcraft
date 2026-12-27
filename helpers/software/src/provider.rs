@@ -339,6 +339,36 @@ mod tests {
     }
 
     #[test]
+    fn film_grain_uses_one_denoise_pass_and_preserves_cbr_and_keyint() {
+        let mut seed = 329u32;
+        let chart: Vec<_> = (0..128 * 96)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                88 + (seed >> 28) as u8
+            })
+            .collect();
+        let noise = crate::SceneNoise::estimate(128, 96, &chart).unwrap();
+        for (provider, level) in
+            [(Provider::SvtAv1P10, None), (Provider::SvtAv1P10Grain8, Some(8)), (Provider::SvtAv1SceneGrain(noise), Some(noise.strength()))]
+        {
+            let movie = Request { frames: 3, keyint: 2, target_kbps: 1200, ..request(provider, 128, 96, 2) };
+            let args = movie.argv();
+            let values = |name: &str| args.windows(2).filter(|pair| pair[0] == name).map(|pair| pair[1].as_str()).collect::<Vec<_>>();
+            assert_eq!(values("--rc"), ["2"]);
+            assert_eq!(values("--tbr"), [movie.target_kbps.to_string()]);
+            assert_eq!(values("--keyint"), [movie.keyint.to_string()]);
+            if let Some(strength) = level {
+                assert_eq!(values("--film-grain"), [strength.to_string()]);
+                assert_eq!(values("--film-grain-denoise"), ["1"]);
+            } else {
+                assert!(values("--film-grain").is_empty() && values("--film-grain-denoise").is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn both_aom_front_ends_budget_columns_in_workers_not_log_units() {
         for threads in [1, 2, 3, 4, 8] {
             let movie = request(Provider::AomAv1Realtime8, 3840, 2160, threads);

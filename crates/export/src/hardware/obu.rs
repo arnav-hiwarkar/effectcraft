@@ -225,16 +225,40 @@ fn reordered_picture(mut rest: &[u8], geometry: &geometry::Geometry, hidden: &mu
     shown.ok_or_else(|| "no displayed AV1 frame".into())
 }
 
-/// The sequence header of a key frame's sample, as an `av1C` record keeps it.
-fn sequence_unit(sample: &[u8]) -> Result<Option<&[u8]>, String> {
-    let mut rest = sample;
-    while !rest.is_empty() {
-        let before = rest;
-        if next(&mut rest)?.0 == SEQUENCE {
-            return Ok(Some(&before[..before.len() - rest.len()]));
+/// AFGS1 can add grain independently of the native AV1 sequence flag.
+/// No external recipe requests this second model. Match only the registered
+/// T.35 payload and its enable bit, including padded AV1 leb128 types.
+fn check_grain_metadata(payload: &[u8]) -> Result<(), String> {
+    let mut kind = 0u64;
+    for (index, &byte) in payload.iter().take(8).enumerate() {
+        kind |= u64::from(byte & 0x7f) << (7 * index);
+        if byte & 0x80 == 0 {
+            if kind == 4
+                && let Some(model) = payload[index + 1..].strip_prefix(&[0xb5, 0x58, 0x90, 0x01])
+                && model.first().is_none_or(|flags| flags & 0x80 != 0)
+            {
+                return Err("unexpected AFGS1 film grain metadata".into());
+            }
+            return Ok(());
         }
     }
-    Ok(None)
+    Err("invalid AV1 metadata type".into())
+}
+
+/// Check metadata even after the sequence header and on inter pictures.
+fn sequence_unit(sample: &[u8]) -> Result<Option<&[u8]>, String> {
+    let mut rest = sample;
+    let mut sequence = None;
+    while !rest.is_empty() {
+        let before = rest;
+        match next(&mut rest)? {
+            (SEQUENCE, _) if sequence.is_none() => sequence = Some(&before[..before.len() - rest.len()]),
+            (SEQUENCE, _) => return Err("multiple AV1 sequence headers".into()),
+            (5, payload) => check_grain_metadata(payload)?,
+            _ => {}
+        }
+    }
+    Ok(sequence)
 }
 
 /// The `av1C` record for the movie that starts with `sample`, if its sequence header is what `r`
@@ -272,8 +296,15 @@ pub(super) fn configured(sample: &[u8], r: &HardwareRequest, grain: bool, denom:
     if c.color_range || codes.into_iter().any(|(got, wanted)| got != 2 && got != wanted) {
         return Err("the stream contradicts the requested colour or range".into());
     }
-    if grain && (r.codec != super::HardwareCodec::Av1 || r.bit_depth != 8 || r.quality.is_some() || (r.primaries, r.transfer, r.matrix) != (1, 1, 1)) {
-        return Err("film grain requires 8-bit Rec. 709 AV1 at a requested bitrate".into());
+    if grain
+        && (r.codec != super::HardwareCodec::Av1
+            || r.bit_depth != 8
+            || r.quality.is_some()
+            || !(50..=100_000).contains(&r.bitrate_kbps)
+            || !(1..=100_000).contains(&r.keyint)
+            || (r.primaries, r.transfer, r.matrix) != (1, 1, 1))
+    {
+        return Err("film grain requires 8-bit Rec. 709 AV1 at 50..100000 kbps and a key interval of 1..100000".into());
     }
     if s.film_grain_params_present != grain {
         return Err(if grain { "missing requested AV1 film grain signaling" } else { "it adds film grain" }.into());
@@ -463,8 +494,38 @@ mod tests {
         assert!(r.validate_configuration(&grain, 0).is_err());
         assert!(r.configuration(&grain, 1, true).is_err());
         assert!(r.configuration(&grain, 0, true).is_ok());
+        let second_model = [0x2a, 7, 4, 0xb5, 0x58, 0x90, 1, 0x80, 0x80];
+        assert!(r.av1_grain_configuration(&[&unit[..], &second_model].concat()).unwrap_err().contains("AFGS1"));
         assert!(validate(&unit, &key).is_err());
         assert!(HardwareRequest { quality: Some(80), ..r }.av1_grain_configuration(&unit).is_err());
+        for bitrate_kbps in [0, 49, 50, 100_000, 100_001] {
+            let movie = HardwareRequest { bitrate_kbps, ..r };
+            assert_eq!(movie.configuration(&grain, 0, true).is_ok(), (50..=100_000).contains(&bitrate_kbps));
+        }
+        for keyint in [0, 100_001] {
+            assert!(HardwareRequest { keyint, ..r }.av1_grain_configuration(&unit).is_err());
+        }
+    }
+
+    #[test]
+    fn film_grain_rejects_an_independent_enabled_model_on_keys_and_inter_frames() {
+        let r = request(64, 64);
+        let [key, inter] = two_samples(&mut encoder(64, 64, |_| ()));
+        let sequence = sequence_unit(&key).unwrap().unwrap();
+        for kind in [&[4][..], &[0x84, 0], &[0x84, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0]] {
+            let header = [0x2a, kind.len() as u8 + 6];
+            let metadata = [&header[..], kind, &[0xb5, 0x58, 0x90, 1, 0x80, 0x80]].concat();
+            let first = [&key[..], &metadata].concat();
+            assert!(r.av1_trial(std::iter::once(first.as_slice()), false, None).unwrap_err().contains("AFGS1"));
+            for picture in [&key, &inter] {
+                assert!(validate(sequence, &[metadata.as_slice(), picture].concat()).is_err());
+            }
+        }
+        // Disabled AFGS1, another oriented code and unrelated metadata.
+        for (kind, code, flag) in [(4, 1, 0x40), (4, 2, 0x80), (1, 1, 0x80)] {
+            let metadata = [0x2a, 7, kind, 0xb5, 0x58, 0x90, code, flag, 0x80];
+            validate(sequence, &[&metadata[..], &inter].concat()).unwrap();
+        }
     }
 
     #[test]

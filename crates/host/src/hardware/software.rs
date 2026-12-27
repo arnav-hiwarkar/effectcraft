@@ -468,6 +468,15 @@ impl Software {
 }
 
 fn trial_request(whole: Request) -> Request {
+    if whole.provider.requests_film_grain() {
+        // Preserve the actual CBR period for a single group. Otherwise
+        // exercise a second key and, only when present, its successor.
+        if whole.frames <= whole.keyint {
+            return Request { frames: whole.frames.min(2), ..whole };
+        }
+        let keyint = whole.keyint.min(TRIAL_KEYINT);
+        return Request { frames: whole.frames.min(keyint + 2), keyint, ..whole };
+    }
     if whole.provider == Provider::KvazaarHevcIntra || whole.provider.fixed_qp().is_some() {
         // Exercise the second IDR when present, without enabling picture
         // overlap during a trial for a single-frame export.
@@ -481,7 +490,6 @@ fn trial_request(whole: Request) -> Request {
             | Provider::FfmpegX265Nv12
             | Provider::FfmpegX265P010
             | Provider::AomAv1Realtime8
-            | Provider::AomAv1LumaGrain
             | Provider::AomAv1Realtime10
             | Provider::AomAv1Good6
             | Provider::AomAv1Realtime8Screen
@@ -1480,6 +1488,35 @@ mod tests {
             assert_eq!((trial.width, trial.height, trial.provider.superres_denom()), (odd.width, odd.height, Some(d)));
             assert!(enc.request(&HardwareRequest { bit_depth: 10, ..odd }).is_err());
             assert!(enc.request(&HardwareRequest { quality: Some(60), ..odd }).is_err());
+        }
+    }
+
+    #[test]
+    fn film_grain_trial_respects_short_movies_key_deadlines_and_rate() {
+        for (name, path) in [("svt-av1-grain8", "/opt/SvtAv1EncApp"), ("svt-av1-scene-grain", "/opt/SvtAv1EncApp"), ("aom-av1-luma-grain", "/opt/aomenc")] {
+            let spec = format!("{name}@sha256:{}", "ab".repeat(32));
+            let encoder = Software::parse(&spec, path).unwrap().unwrap();
+            let av1 = request(HardwareCodec::Av1);
+            for bitrate_kbps in [0, 49, 100_001] {
+                assert!(encoder.request(&HardwareRequest { bitrate_kbps, ..av1 }).is_err());
+            }
+            for bitrate_kbps in [50, 1200, 100_000] {
+                for keyint in [1, 2, 7, 8, 60] {
+                    for frames in [1, 2, keyint, keyint + 1, keyint + 2, 600] {
+                        let whole = encoder.request(&HardwareRequest { frames: u64::from(frames), keyint, bitrate_kbps, ..av1 }).unwrap();
+                        let trial = trial_request(whole);
+                        assert!(trial.frames <= whole.frames);
+                        assert_eq!(Request { frames: whole.frames, keyint, ..trial }, whole);
+                        if frames <= keyint {
+                            assert_eq!(trial.keyint, keyint);
+                            assert_eq!(trial.frames, frames.min(2));
+                        } else {
+                            assert!(trial.keyint <= keyint && trial.frames > trial.keyint);
+                            assert!(trial.frames <= TRIAL_KEYINT + 2);
+                        }
+                    }
+                }
+            }
         }
     }
 
