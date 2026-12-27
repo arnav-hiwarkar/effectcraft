@@ -127,6 +127,20 @@ Failure after input aborts the staged export.
   cancellation and destination write failure. Check previous-file
   preservation and absence of surviving children.
 
+### Isolated VQ and contention experiment
+
+For the pinned 4.0.0 operator build, compile **both** lab peers with
+`-DSVT_TEST_VQ`, retaining `-DSVT_TEST_KEEP_SLOTS` on the second.
+Run `python3 -B helpers/svt/check_wire.py ROTATING RETAINED --vq`.
+SVQ1 limits this experiment to P8 and P10, level 1, requesting tune 0
+and variance boost. The lab peer restricts its inherited affinity to at
+most two logical CPUs, leaving at least one outside that mask. This
+limits CPU placement, not thread count. Check worker affinities, actual
+variance boost, renderer contention and SDK receipts independently.
+Record a hold on any override, including forced PSNR in low delay.
+A clean parse cannot prove effective variance boost. The ordinary host
+uses SVT1 and declines these lab binaries. No default changes.
+
 ### Evaluating evidence
 
 The offline host example `svt_gate` reads one JSON object on stdin.
@@ -140,7 +154,7 @@ an independent decode or authenticate the report. Retain raw evidence.
 | --- | --- |
 | preset | One of 4, 6, 8, 10 |
 | helper, app, evidence | SHA-256 hex strings identifying the static helper, same-head app and raw evidence archive |
-| proof | Object with decode, seek, metadata, audio, faults, effective_settings and paired_cold all true |
+| proof | Object with decode, seek, metadata, audio, faults, effective_settings, slot_reuse and paired_cold all true |
 | controls | alpha, deep (10-bit), odd each declared declined or verified-fallback |
 | scenes | The twelve objects below, one per distinct source |
 
@@ -153,6 +167,10 @@ short tails outside the fixed census.
 
 Each scene has integer width, height, frames, the source plane digest
 `source`, and arrays `native` and `svt` ordered by target kbps. For
+every scene supply `native_render_ns` and `svt_render_ns`, five paired
+measurements of renderer work during the same cold runs with the patched
+native encoder and SVT respectively. Exclude encoder waits. Hold the
+scene if SVT slows the median renderer time by more than 5%. For
 each 4K scene include `helper_encode_ns` and `direct_encode_ns`, five
 positive integer times each at the same settings and input, to isolate
 IPC. Require helper median ≤1.10× direct median. Each rate point has
