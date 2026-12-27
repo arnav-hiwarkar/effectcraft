@@ -5,11 +5,26 @@ from unittest.mock import patch
 
 import numpy as np
 
-from census import check_transition
-from run import job_env
+from census import check_transition, verify_output
+from run import cpu_metrics, job_env
 
 
 class Census(unittest.TestCase):
+    def test_cpu_utilization_uses_process_lifetime_instead_of_export_clock(self):
+        row = dict(case=("moving", "raw", 640, 360, 60), cpu_s=3, process_s=2, wall_s=1)
+        metrics = cpu_metrics(row)
+        self.assertEqual(metrics["process_average_cores"], 1.5)
+        self.assertEqual(metrics["process_cpu_ms_per_frame"], 50)
+
+    def test_compressed_outputs_cannot_freeze_or_change_an_interior_frame(self):
+        baseline = dict(video={"pix_fmt": "yuv420p"}, frames_sha256=list("abcde"))
+        verify_output(baseline, None)
+        for samples in ("abbde", "abxde"):
+            with self.assertRaises(ValueError):
+                verify_output(dict(baseline, frames_sha256=list(samples)), baseline)
+        with self.assertRaises(ValueError):
+            verify_output(dict(baseline, frames_sha256=list("aabde")), None)
+
     def test_only_the_requested_switch_can_reach_the_child(self):
         with patch.dict(os.environ, EFFECTCRAFT_TESSERA="0", EFFECTCRAFT_TESSERA_TILES="1",
                         EFFECTCRAFT_VIDEO_HELPER="unexpected"):

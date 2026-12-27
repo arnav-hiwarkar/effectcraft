@@ -63,3 +63,5 @@ The default raw-only set runs 60 and 300 frames at 640×360. Narrow it with `--f
 * Generated video must change more than 95% of all RGB pixels on every step. It excludes video file decoding.
 
 Receipts identify the binary, requested switch, repeat, load and transition extrema. The runner alternates order and exits unsuccessfully on a broken witness or any changed decoded frame across settings or repetitions. Treat interrupted or failed sets as incomplete. Use `--cpu` for process user plus system milliseconds divided by output frames. It includes startup and project creation, and excludes validation. Never treat a contended run as evidence of speedup. Use this separate same-binary experiment only with its own runner. The two-binary comparator intentionally rejects identical executables.
+
+Both runners accept `--cpu` and report average cores as process CPU seconds divided by process elapsed seconds. The continuous-motion census additionally rejects adjacent duplicate decoded frames, even when both settings produce the same freeze. That rule is specific to these five witnesses. Ordinary projects can contain valid holds.
