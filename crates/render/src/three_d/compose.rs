@@ -167,11 +167,13 @@ fn buf_bounds(buf: &Buf) -> [f64; 4] {
 #[derive(Clone, Copy)]
 enum Repeat {
     Never,
-    Texel,
+    /// One projection. Bit i requests fresh shading at geometry i after
+    /// a change of world or viewer. The first sample always shades.
+    Texel { changes: u64 },
     Shaded,
-    /// Bit i ends a consecutive run at geometry i. A matching bit in `shaded`
-    /// permits reusing the first shaded pixel throughout that run.
-    Runs { ends: u64, shaded: u64 },
+    /// Bit i ends a projection run at geometry i. Shading changes use the
+    /// same geometry indices and only apply inside a projection run.
+    Runs { ends: u64, changes: u64 },
 }
 
 fn same_projection(a: &Geo, b: &Geo) -> bool {
@@ -182,15 +184,23 @@ fn same_projection(a: &Geo, b: &Geo) -> bool {
         && a.hinv.0.map(|row| row.map(f64::to_bits)) == b.hinv.0.map(|row| row.map(f64::to_bits))
 }
 
-fn fixed_shading(geos: &[Geo], accepts_lights: bool) -> bool {
-    let [first, rest @ ..] = geos else { return false };
+fn shading_changes(geos: &[Geo], accepts_lights: bool) -> u64 {
+    if !accepts_lights || geos.len() < 2 {
+        return 0;
+    }
     // Lights, material and shadow casters are fixed for the run. The world
     // matrix also determines the normal. Match CameraState::to_viewer.
     let shading = |g: &Geo| {
         let v = if g.cam.ortho { g.cam.forward() } else { g.cam.eye };
         (g.world.0.map(|row| row.map(f64::to_bits)), [v.x, v.y, v.z].map(f64::to_bits))
     };
-    !accepts_lights || rest.iter().all(|g| shading(g) == shading(first))
+    let mut changes = 0;
+    for (i, pair) in geos.windows(2).enumerate() {
+        if shading(&pair[0]) != shading(&pair[1]) {
+            changes |= 1u64 << (i + 1);
+        }
+    }
+    changes
 }
 
 fn shutter_repeat(geos: &[Geo], accepts_lights: bool) -> Repeat {
@@ -200,23 +210,20 @@ fn shutter_repeat(geos: &[Geo], accepts_lights: bool) -> Repeat {
         return Repeat::Never;
     }
     let mut ends = 0u64;
-    let mut shaded = 0u64;
+    let mut changes = 0u64;
     let mut end = 0;
     for (i, run) in geos.chunk_by(same_projection).enumerate() {
         if i >= geos.len() / 2 {
             return Repeat::Never;
         }
+        changes |= shading_changes(run, accepts_lights) << end;
         if run.len() == geos.len() {
-            return if fixed_shading(run, accepts_lights) { Repeat::Shaded } else { Repeat::Texel };
+            return if changes == 0 { Repeat::Shaded } else { Repeat::Texel { changes } };
         }
         end += run.len();
-        let bit = 1u64 << (end - 1);
-        ends |= bit;
-        if run.len() == 1 || fixed_shading(run, accepts_lights) {
-            shaded |= bit;
-        }
+        ends |= 1u64 << (end - 1);
     }
-    Repeat::Runs { ends, shaded }
+    Repeat::Runs { ends, changes }
 }
 
 /// Inverse-map an output pixel centre onto a plane: (u, v, camera depth).
@@ -834,7 +841,7 @@ fn fragment(it: &Item, sx: f64, sy: f64, lights: &[LightState], shadows: &Shadow
             }
         }
     } else {
-        let mut add_run = |run: &[Geo], shaded: bool| {
+        let mut add_run = |run: &[Geo], changes: u64| {
             let Some(g) = run.first() else { return };
             let Some((u, v, z)) = unproject(g, sx, sy) else { return };
             let t = it.texel(u, v);
@@ -842,16 +849,19 @@ fn fragment(it: &Item, sx: f64, sy: f64, lights: &[LightState], shadows: &Shadow
                 return;
             }
             depth.get_or_insert(z);
-            if !shaded && !lights.is_empty() {
-                // Same filtered texel, different world positions or viewer directions.
-                for sample in run {
-                    let px = shade_texel(it, sample, u, v, t, lights, shadows);
+            let mut px = shade_texel(it, g, u, v, t, lights, shadows);
+            if !lights.is_empty() && (changes.trailing_zeros() as usize) < run.len() {
+                // Changes are relative to the start of this run. Higher bits
+                // belong to later projections and are never visited here.
+                for (i, sample) in run.iter().enumerate() {
+                    if changes & (1u64 << i) != 0 {
+                        px = shade_texel(it, sample, u, v, t, lights, shadows);
+                    }
                     for c in 0..4 {
                         acc[c] += px[c];
                     }
                 }
             } else {
-                let px = shade_texel(it, g, u, v, t, lights, shadows);
                 // Repeat additions for surviving geometries only. Multiplication rounds differently.
                 for _ in run {
                     for c in 0..4 {
@@ -860,16 +870,17 @@ fn fragment(it: &Item, sx: f64, sy: f64, lights: &[LightState], shadows: &Shadow
                 }
             }
         };
-        if let Repeat::Runs { mut ends, shaded } = it.repeat {
+        if let Repeat::Runs { mut ends, changes } = it.repeat {
             let mut start = 0;
             while ends != 0 {
                 let last = ends.trailing_zeros() as usize;
-                add_run(&it.geos[start..=last], shaded & (1 << last) != 0);
+                add_run(&it.geos[start..=last], changes >> start);
                 start = last + 1;
                 ends &= ends - 1;
             }
         } else {
-            add_run(&it.geos, matches!(it.repeat, Repeat::Shaded));
+            let changes = if let Repeat::Texel { changes } = it.repeat { changes } else { 0 };
+            add_run(&it.geos, changes);
         }
     }
     let depth = depth?;
@@ -1399,7 +1410,7 @@ mod coverage_tests {
         g.cam.eye += delta;
         g.cam.view = g.cam.view * Mat4::translate(-delta);
         recv.repeat = shutter_repeat(&recv.geos, recv.mat.accepts_lights);
-        assert!(matches!(recv.repeat, Repeat::Texel));
+        assert!(matches!(recv.repeat, Repeat::Texel { .. }));
         let moving = draw(&scene.items);
         assert_ne!(still, moving);
         scene.items[0].repeat = Repeat::Never;
@@ -1418,6 +1429,23 @@ mod coverage_tests {
         let grouped = draw(&scene.items);
         scene.items[0].repeat = Repeat::Never;
         assert_eq!(grouped, draw(&scene.items));
+
+        // After a clipped prefix, the receiver holds each of two positions
+        // in the tinted shadow. A final move at bit 63 must change coverage.
+        let recv = &mut scene.items[0];
+        let mut behind = a;
+        behind.depth = [0.0, 0.0, -1.0];
+        recv.mat.accepts_shadows = 2;
+        recv.geos = vec![behind; 58];
+        recv.geos.extend([a, a, b, b, a, b]);
+        recv.samples = recv.geos.len();
+        recv.repeat = shutter_repeat(&recv.geos, recv.mat.accepts_lights);
+        let held = draw(&scene.items);
+        assert!(held.data.iter().any(|p| p[3] > 0.0));
+        scene.items[0].repeat = Repeat::Never;
+        assert_eq!(held, draw(&scene.items));
+        scene.items[0].geos[63] = a;
+        assert_ne!(held, draw(&scene.items));
     }
 
     #[test]
@@ -1448,7 +1476,7 @@ mod coverage_tests {
         let shadows = Shadows::new(&[], &[]);
         let read = |it: &super::Item| fragment(it, 32.5, 16.5, &[], &shadows).unwrap();
         it.repeat = shutter_repeat(&it.geos, it.mat.accepts_lights);
-        assert!(matches!(it.repeat, Repeat::Texel));
+        assert!(matches!(it.repeat, Repeat::Texel { .. }));
         let ortho = read(it);
         it.repeat = Repeat::Never;
         assert_eq!(ortho, read(it));
