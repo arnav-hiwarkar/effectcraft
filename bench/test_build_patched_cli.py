@@ -19,7 +19,16 @@ class Provenance(unittest.TestCase):
 
     def test_cli_may_follow_duplicate_cached_events(self):
         events = [event(self.staged)] * 2 + [self.cli, '{"reason":"build-finished"}']
-        self.assertEqual(artifacts(events, Path(self.staged)), Path("release/effectcraft-cli").resolve())
+        binary, staged = artifacts(events, Path(self.staged))
+        self.assertEqual(binary, Path("release/effectcraft-cli").resolve())
+        self.assertEqual(len(staged["crates/video/Cargo.toml"]), 1)
+
+    def test_transitive_workspace_member_is_in_the_receipt(self):
+        media = json.loads(event("staged/crates/media/Cargo.toml", "craft_media"))
+        media.update(fresh=True, features=["isobmff", "bitstream"])
+        _, staged = artifacts([json.dumps(media), event(self.staged), self.cli], Path(self.staged))
+        self.assertEqual(staged["crates/media/Cargo.toml"],
+                         [{"target": "craft_media", "features": ["bitstream", "isobmff"]}])
 
     def test_wrong_missing_or_mixed_encoder_is_not_evidence(self):
         for manifests in ([], [self.stock], [self.staged, self.stock]):

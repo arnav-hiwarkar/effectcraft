@@ -20,7 +20,12 @@ Pass `--source PATH` to disambiguate multiple cached checkouts. Preparation alon
 generates no executable. The build uses an offline Cargo path override and a
 separate target directory. It rejects missing, stock or mixed video manifests
 in Cargo's artifact stream. Keep `receipt.json` with the resulting executable.
-Its staged manifest path is diagnostic and disappears after the build.
+Its absolute manifest path is diagnostic and disappears after the build.
+Check `staged_targets` for every local sibling Cargo built and its features.
+The path override can bring in the pinned, unmodified `craft-media` through
+the workspace and Cargo can warn about path dependency differences. Compare
+compiled features with stock before attributing a timing change to the encoder.
+The source archive is pinned even when Cargo resolves a sibling locally.
 
 Compare the output against the stock CLI on the same runner with identical
 settings and independent cold caches. Record application changes versus a prior

@@ -56,18 +56,29 @@ def prepare(source, scratch):
 
 def artifacts(lines, expected):
     codecs, binaries = set(), set()
+    staged = {}
+    scratch = expected.resolve().parents[2]
     for line in lines:
         message = json.loads(line)
         if message.get("reason") != "compiler-artifact":
             continue
         target = message["target"]
+        path = Path(message["manifest_path"]).resolve()
+        if path.is_relative_to(scratch):
+            # Cargo can resolve other members through the staged workspace.
+            # Preserve each target and its effective features, including cached builds.
+            key = path.relative_to(scratch).as_posix()
+            record = {"target": target["name"], "features": sorted(message.get("features", []))}
+            entries = staged.setdefault(key, [])
+            if record not in entries:
+                entries.append(record)
         if target["name"] == "craft_video":
-            codecs.add(Path(message["manifest_path"]).resolve())
+            codecs.add(path)
         if target["name"] == "effectcraft-cli" and "bin" in target["kind"] and message.get("executable"):
             binaries.add(Path(message["executable"]).resolve())
     if codecs != {expected.resolve()} or len(binaries) != 1:
         raise ValueError(f"expected only the staged craft-video and one CLI, got {codecs} and {binaries}")
-    return binaries.pop()
+    return binaries.pop(), staged
 
 
 def build(manifest, target):
@@ -100,14 +111,14 @@ def main():
         if args.out:
             if git(ROOT, "status", "--porcelain", "--untracked-files=normal"):
                 raise ValueError("build the candidate in a clean checkout")
-            binary = build(manifest, args.target_dir.resolve())
+            binary, staged = build(manifest, args.target_dir.resolve())
             if rev != git(ROOT, "rev-parse", "HEAD") or git(ROOT, "status", "--porcelain"):
                 raise ValueError("checkout changed during build")
             args.out.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=args.out.parent) as stage:
                 dest = Path(stage) / binary.name
                 shutil.copy2(binary, dest)
-                receipt.update(compiled=True, compiled_manifest=str(manifest), cli_sha256=sha(dest))
+                receipt.update(compiled=True, compiled_manifest=str(manifest), staged_targets=staged, cli_sha256=sha(dest))
                 (Path(stage) / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
                 Path(stage).rename(args.out)
         print(json.dumps(receipt))
