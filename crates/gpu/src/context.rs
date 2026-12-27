@@ -71,6 +71,7 @@ const FAMILIES: &[(&str, &[&str], &[&str])] = &[
     ("fx_pixel2", &[include_str!("shaders/fx_stylize.wgsl"), include_str!("shaders/fx_pixel2.wgsl")], crate::fx_pixel2::KERNELS),
     ("fx_gen2", &[include_str!("shaders/fx_gen2.wgsl")], crate::fx_gen2::KERNELS),
     ("inpaint", &[include_str!("shaders/inpaint.wgsl")], crate::inpaint::KERNELS),
+    ("grade_subgroup", &[include_str!("shaders/grade_subgroup.wgsl")], &["grade_subgroup"]),
     ("grade_chain", &[include_str!("shaders/grade_chain.wgsl")], &["grade_chain"]),
 ];
 
@@ -1015,6 +1016,10 @@ pub(crate) fn buffer_init(device: &wgpu::Device, queue: &wgpu::Queue, label: Opt
     buffer
 }
 
+fn subgroup_grades() -> bool {
+    cfg!(not(target_arch = "wasm32")) && std::env::var("EFFECTCRAFT_GPU_SUBGROUP_GRADES").is_ok_and(|v| v == "1")
+}
+
 /// The descriptor for a device the compositor owns: `MemoryUsage` so freed textures give their
 /// allocator blocks back instead of a few long-lived objects pinning large ones.
 pub(crate) fn device_descriptor(required_limits: wgpu::Limits) -> wgpu::DeviceDescriptor<'static> {
@@ -1174,10 +1179,14 @@ impl GpuContext {
             pipelines.insert("math_probe", build_pipeline(&device, &probe, &layout, "math_probe")?);
             pipelines
         };
+        // Register only on explicitly opted-in native devices. Keep optional
+        // WGSL out of the portable module, including during prewarming.
+        let subgroup = subgroup_grades() && device.features().contains(wgpu::Features::SUBGROUP);
         let effect_pipelines = FAMILIES
             .iter()
             .enumerate()
             .flat_map(|(family, (_, _, kernels))| kernels.iter().map(move |e| (*e, family)))
+            .filter(|(entry, _)| *entry != "grade_subgroup" || subgroup)
             .chain(BOKEH_ENTRIES.iter().map(|e| (*e, 0)))
             .map(|(entry, family)| (entry, (family, std::sync::OnceLock::new())))
             .collect();
@@ -1667,6 +1676,9 @@ impl GpuContext {
         #[cfg(not(target_arch = "wasm32"))]
         let descriptor = {
             let mut requested = descriptor;
+            if subgroup_grades() && adapter.features().contains(wgpu::Features::SUBGROUP) {
+                requested.required_features |= wgpu::Features::SUBGROUP;
+            }
             let direct = wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
             if std::env::var("EFFECTCRAFT_GPU_DIRECT_MAP").is_ok_and(|v| v == "1") {
                 if adapter.features().contains(direct) {
@@ -1717,6 +1729,10 @@ impl GpuContext {
         }
         out.sort_unstable_by_key(|(e, _)| *e);
         out
+    }
+
+    pub(crate) fn subgroup_grades_enabled(&self) -> bool {
+        self.effect_pipelines.contains_key("grade_subgroup")
     }
 
     /// Whether kernel `entry` is available (an effect or Classic 3D kernel can be missing,

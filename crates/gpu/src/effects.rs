@@ -753,10 +753,47 @@ fn grade_params(id: &str, ctx: &EffectCtx) -> Option<Params> {
     Some(p)
 }
 
+/// Long RGB-only runs use one vector for Invert and two for Tint. The
+/// upper half of each tag indexes the first vector. Alpha inversion and
+/// Fill must stop the run because they can make transparent black visible.
+fn subgroup_grades(e: &mut Enc, steps: &[FxStep], src: &GpuImage, levels: Option<f32>) -> Option<(usize, GpuImage)> {
+    let mut p = Params::default();
+    let mut next = 0;
+    let mut count = 0;
+    for (i, step) in steps.iter().take(12).enumerate() {
+        let Some(grade) = grade_params(step.spec.id, &step.ctx) else { break };
+        let [op, mode, ..] = grade.u[0];
+        let width = match (op, mode) {
+            (1, _) => 2,
+            (6, 0..=3) => 1,
+            _ => break,
+        };
+        if next + width > p.f.len() || !effectcraft_effects::catalog::gpu_supported(step.spec.id, &step.ctx) {
+            break;
+        }
+        p.u[1 + i / 4][i % 4] = op | (mode << 8) | ((next as u32) << 16);
+        p.f[next..next + width].copy_from_slice(&grade.f[..width]);
+        next += width;
+        count += 1;
+    }
+    if count <= 5 || !e.g.has_kernel("grade_subgroup") {
+        return None;
+    }
+    p.u[0] = [count as u32, levels.unwrap_or_default().to_bits(), levels.map_or(0.0, |v| 1.0 / v).to_bits(), 0];
+    let mut out = kernel(e, "grade_subgroup", &p, src, None, None);
+    out.levels = levels;
+    Some((count, out))
+}
+
 /// Up to five grades in one uniform block. Each pixel keeps the intermediate
 /// premultiplied result in registers, including the depth rounding at every
 /// boundary. Other modes and unavailable pipelines use the normal dispatch.
 fn grade_chain(e: &mut Enc, steps: &[FxStep], src: &GpuImage, levels: Option<f32>) -> Option<(usize, GpuImage)> {
+    if steps.len() > 5 && e.g.subgroup_grades_enabled() {
+        if let Some(run) = subgroup_grades(e, steps, src, levels) {
+            return Some(run);
+        }
+    }
     if steps.len() < 2 {
         return None;
     }
