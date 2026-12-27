@@ -51,16 +51,41 @@ fn edit(p: &mut Project, nodes: &[ItemId], (op, index, n): (u8, usize, i64)) {
             layer(p, branch, 0).track_matte = Some(TrackMatte { layer: id, kind: MatteKind::AlphaInverted });
         }
         6 => p.comp_mut(branch).unwrap().enable_frame_blending = n % 2 == 0,
+        // Ripple: the comp grows by what its top layer moves.
+        8 => {
+            let comp = p.comp_mut(branch).unwrap();
+            comp.duration += at(n);
+            let l = &mut comp.layers[0];
+            l.start_time += at(n);
+            l.in_point += at(n);
+            l.out_point += at(n);
+        }
+        9 => layer(p, branch, 0).in_point = at(n),
+        10 => layer(p, leaf, 0).switches.motion_blur = n % 2 == 0,
+        11 => {
+            let id = layer(p, branch, 1).id;
+            layer(p, branch, 1).parent = None;
+            layer(p, branch, 0).parent = Some(id);
+        }
+        // Reads the tile at the frame before.
+        12 => {
+            let mut tile = layer(p, leaf, 0).clone();
+            tile.props.sub_mut("effects").unwrap().children.clear();
+            if n % 2 == 0 {
+                add_effect_200(p, &mut tile, "ec.time.echo", &[]);
+            }
+            *layer(p, leaf, 0) = tile;
+        }
         _ => prop(p, branch, 0, "transform/opacity").value = Value::Scalar(15.0 * n as f64),
     }
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(24))]
+    #![proptest_config(ProptestConfig::with_cases(48))]
     #[test]
     fn repeat_dag_hits_match_cold_pixels(
         edges in prop::collection::vec((0usize..4, -3i64..4, any::<bool>(), any::<bool>()), 2..=4),
-        edits in prop::collection::vec((0u8..8, 0usize..12, 0i64..7), 1..=6),
+        edits in prop::collection::vec((0u8..13, 0usize..12, 0i64..7), 1..=6),
     ) {
         let (initial, nodes) = graph(&edges);
         let root = *nodes.last().unwrap();
