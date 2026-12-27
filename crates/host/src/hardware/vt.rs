@@ -115,6 +115,10 @@ impl VideoHelperEncoder {
             HardwareRefusal::Stopped => HardwareRefusal::Stopped,
             HardwareRefusal::Declined(why) => HardwareRefusal::Declined(format!("VT rate v1 probe or prepared settings unconfirmed ({why})")),
         })?;
+        let live = helper.vt_settings_confirmed();
+        if !live && (adapter.calibration.is_some() || point.offline()) {
+            return Err(HardwareRefusal::Declined("VT rate and timing property readback missing".into()));
+        }
         if let Err(reason) = r.validate_configuration(&opened.codec_config, opened.reorder) {
             helper.reject(&reason);
             return Err(HardwareRefusal::Declined("invalid VT rate v1 codec configuration or reorder depth".into()));
@@ -136,7 +140,12 @@ impl VideoHelperEncoder {
                 r.quality, r.bitrate_kbps
             )
         } else {
-            format!("VideoToolbox (hardware and VT rate v1 settings reported by helper, prepared {plan})")
+            format!("VideoToolbox (VT rate v1 plan requested, prepared {plan})")
+        };
+        let description = if live {
+            format!("{description}, VT rate and timing read back at open")
+        } else {
+            format!("{description}, no VT property audit")
         };
         let probe = Some(EncoderProbe { checked_packets: None, delay_bound_frames: opened.delay, pair_key: helper.pair_key() });
         Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality, guard: None, probe, hold: None, amf_qsv: false, video: Some(permit) })

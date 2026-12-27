@@ -874,6 +874,12 @@ impl VideoHelperEncoder {
                 helper.reject(&reason);
                 return Err(HardwareRefusal::Declined(reason));
             }
+            if api == Some(VideoProvider::VideoToolbox)
+                && (opened.vt_quality_permille.is_some() || adapter.calibration.is_some())
+                && !helper.vt_settings_confirmed()
+            {
+                return Err(HardwareRefusal::Declined("missing live VT rate and timing readback".into()));
+            }
             if b1 != opened.b1_requested() {
                 return Err(HardwareRefusal::Declined("B1 evidence and requested session differ".into()));
             }
@@ -982,6 +988,12 @@ impl VideoHelperEncoder {
                     "{description}, {}-bit, {mode} request {} kbps{limits}, 5% video size guard, no ROI requested, driver controls unverified",
                     r.bit_depth, p.average
                 )
+            } else if api == Some(VideoProvider::VideoToolbox) {
+                if helper.vt_settings_confirmed() {
+                    format!("{description}, VT rate and timing read back at open")
+                } else {
+                    format!("{description}, VT bitrate requested, no VT property audit")
+                }
             } else if let Some(provider) = adapter.provider.filter(|p| *p != VideoProvider::VideoToolbox) {
                 let mode = opened.bridge.as_ref().and_then(|receipt| receipt.confirmed_request(provider.name(), profile, r.bit_depth, r.bitrate_kbps));
                 let control = mode.unwrap_or("bitrate");

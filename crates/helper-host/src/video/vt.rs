@@ -2,6 +2,9 @@
 //! software request. No interpolation across codecs, sizes, cadence or rates.
 
 mod budget;
+mod settings;
+
+pub(super) use settings::Settings;
 
 use std::path::PathBuf;
 
@@ -250,22 +253,22 @@ struct Receipt {
 
 // Serde also accepts positional sequences for a derived struct. The prepared
 // plan must be an object with named properties, including the rate units.
-fn receipt_object<'de, D: Deserializer<'de>>(d: D) -> Result<Receipt, D::Error> {
-    struct Object;
+fn receipt_object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::Error> {
+    struct Object<T>(std::marker::PhantomData<T>);
 
-    impl<'de> serde::de::Visitor<'de> for Object {
-        type Value = Receipt;
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+        type Value = T;
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("a VT rate v1 object")
+            formatter.write_str("a named VT receipt object")
         }
 
-        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Receipt, A::Error> {
-            Receipt::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
         }
     }
 
-    d.deserialize_map(Object)
+    d.deserialize_map(Object(std::marker::PhantomData))
 }
 
 #[derive(Deserialize)]
