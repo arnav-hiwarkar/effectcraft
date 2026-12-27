@@ -90,6 +90,48 @@ fn planned_visibility_resamples_trims_and_rejects_changed_switches_and_snapshots
 }
 
 #[test]
+fn sparse_visibility_matches_the_live_stack_at_cuts_and_out_of_order() {
+    let (mut p, id) = scene("ec.channel.invert");
+    let comp = p.comp_mut(id).unwrap();
+    let template = comp.layers[0].clone();
+    // Preserve duplicate IDs. Slots 63/64, 127/128, 191/192 and 255
+    // overlap across word boundaries. The non-solo original stays hidden
+    // even between inserts, including both planning samples.
+    for i in 1_i64..256 {
+        let mut card = template.clone();
+        card.switches.solo = true;
+        card.switches.guide = i == 64 || i % 19 == 6;
+        card.switches.video = i % 23 != 9;
+        let slot = if i % 32 == 31 { 0 } else { i % 32 };
+        card.in_point = Tick(slot * 4 - 40);
+        card.out_point = match i {
+            3 => card.in_point,
+            4 => Tick(-100),
+            _ => card.in_point + Tick(4),
+        };
+        comp.layers.push(card);
+    }
+    for guides in [false, true] {
+        let (cache, plan) = (LayerCache::new(0), EffectPlan::default());
+        let mut r = renderer(&p, &cache, &plan);
+        r.opts.guides = guides;
+        r.prepare_effects(id, &[Tick(-101), Tick(101)]);
+        let reference = Renderer::new(&p, &NoFootage, r.opts);
+        for time in [84, -41, -40, 83, -36, -37, -40, 0, 100].into_iter().chain((-101..=101).rev()) {
+            let ctx = r.eval_ctx(id, Tick(time)).unwrap();
+            let planned = r.planned_visible(&ctx).unwrap();
+            let live = reference.visible_layers(&ctx);
+            assert_eq!(planned.len(), live.len(), "at {time}, guides {guides}");
+            assert!(planned.iter().zip(live).all(|(a, b)| std::ptr::eq(*a, b)), "stack order at {time}, guides {guides}");
+        }
+        r.job = Some(2);
+        let ctx = r.eval_ctx(id, Tick(-40)).unwrap();
+        assert!(r.planned_visible(&ctx).is_none());
+        assert_eq!(r.visible_layers(&ctx), reference.visible_layers(&ctx));
+    }
+}
+
+#[test]
 fn oversized_visibility_plan_falls_back_without_truncating_the_stack() {
     let (mut p, id) = scene("ec.channel.invert");
     let comp = p.comp(id).unwrap().clone();
