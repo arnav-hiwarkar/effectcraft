@@ -18,6 +18,7 @@ use effectcraft_time::{FrameRate, Tick};
 use crate::support::{H, W, write_tone};
 
 mod fragmented;
+mod identity;
 mod revision_inputs;
 
 const FRAMES: u64 = 26;
