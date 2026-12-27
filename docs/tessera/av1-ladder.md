@@ -1,6 +1,6 @@
 # Shared rendering and packet reuse for AV1 WebM outputs
 
-Exact sharing is automatic for eligible native queue outputs. Reconstruction and returning-picture retention remain experimental and opt-in. This produces separate WebM files. Segmentation and streaming manifests remain outside the exporter. The changes described here have had source review only. Throughput, memory use, output equivalence and decoded quality are unmeasured.
+Exact sharing is automatic for eligible native queue outputs. Quality-changing reconstruction remains experimental and opt-in. This produces separate WebM files. Segmentation and streaming manifests remain outside the exporter. The changes described here have had source review only. Throughput, memory use, output equivalence and decoded quality are unmeasured.
 
 ## Queue setup
 
@@ -48,9 +48,9 @@ The first report counts staged outputs, outputs reusing AV1 packets, frame indic
 
 Matching sizes and active filters already share one pack across different rates. The remaining repeated work occurs across time. With a scaled follower, an A–B–A sequence used to draw A twice, resize it twice per distinct filter and pack it twice. The rate-only movie path has its own hold machinery.
 
-Set `EFFECTCRAFT_TESSERA_HOLDS=1` to reuse complete packed inputs across intervening pictures. The same feature is included in `EFFECTCRAFT_TESSERA=1`. Set the holds switch to `0` for the control. The scaled path reports `ladder source draws` and `certified ladder returns`. An ordinary adjacent hold bypasses both counters. A certified return can also cover an adjacent frame that had no ordinary renderer key.
+The native queue tries to reuse complete packed inputs across intervening pictures by default. Set `EFFECTCRAFT_TESSERA_HOLDS=0` for the control. The feature switch takes precedence over `EFFECTCRAFT_TESSERA`. Standalone calls without a shared renderer choice still require the feature or global switch set to `1`. The scaled path reports `ladder source draws` and `certified ladder returns`. An ordinary adjacent hold bypasses both counters. A certified return can also cover an adjacent frame that had no ordinary renderer key.
 
-The existing private-track proof compares generated CPU canvases at full resolution before output resizing. It requires a progressive, uncropped RGB job with an 8-bit project and render. A Main10 encoder can widen those inputs. Examples of refusals include visual footage, a deep source, expression-dependent transforms, motion blur on a participating layer and unproven matte dependencies. A qualifying audio-only layer keeps its own clock. On a refusal the ordinary draw path remains available.
+The existing private-track proof compares generated CPU canvases at full resolution before output resizing. It requires a strict, progressive, uncropped RGB job with an 8-bit project and render, and no configured encoder helper. A Main10 encoder can widen those inputs. Examples of refusals include visual footage, a deep source, expression-dependent transforms, motion blur on a participating layer and unproven matte dependencies. A qualifying audio-only layer keeps its own clock. On a refusal the ordinary draw path remains available.
 
 Each proof compares up to 56 upcoming samples together with up to eight saved representatives. Class numbers expire with the proof. Re-evaluating the representatives gives the new samples a common reference even across mux groups. Retention requires another matching sample in the lookahead. The cache drops representatives absent from the next window. A long gap can therefore require another draw. A hit restores the leader and all active filter outputs together. Every AV1 controller still receives every index, including keys. No AV1 packet, float canvas or audio is kept by this cache.
 

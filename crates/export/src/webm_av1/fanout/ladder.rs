@@ -639,6 +639,14 @@ fn stopped(job: &Cx) -> bool {
     job.options.stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+// The native queue supplies a shared renderer choice. Let the exact
+// generated-picture proof decide eligibility there, while preserving the
+// standalone API's opt-in and the per-feature and global opt-outs.
+fn retain_poses(job: &Job<'_>) -> bool {
+    let holds = crate::switch::Exact::Holds;
+    if job.options.renderer.is_some() { holds.allowed() } else { holds.on() }
+}
+
 /// Render an AV1 WebM and a prefix of WebM renditions with independent audio.
 /// Live bitrate jobs may also vary resize and bitrate. Quality and retained
 /// jobs require identical video. Publish in order, then export any suffix normally.
@@ -647,7 +655,7 @@ pub async fn export_av1_ladder(
     followers: &[(&OutputModule, &str)],
     progress: &mut dyn FnMut(&Progress) -> bool,
 ) -> Result<(Report, Vec<StagedWebm>)> {
-    run(job, followers, progress, credits::enabled().then_some(&credits::SHARED), false, crate::switch::Exact::Holds.on()).await
+    run(job, followers, progress, credits::enabled().then_some(&credits::SHARED), false, retain_poses(job)).await
 }
 
 /// Like [`export_av1_ladder`], with one pre-encode back-projection pass for
@@ -658,7 +666,7 @@ pub async fn export_av1_superres_ladder(
     followers: &[(&OutputModule, &str)],
     progress: &mut dyn FnMut(&Progress) -> bool,
 ) -> Result<(Report, Vec<StagedWebm>)> {
-    run(job, followers, progress, credits::enabled().then_some(&credits::SHARED), true, crate::switch::Exact::Holds.on()).await
+    run(job, followers, progress, credits::enabled().then_some(&credits::SHARED), true, retain_poses(job)).await
 }
 
 async fn run(
@@ -814,8 +822,9 @@ mod tests {
         let high = Resize { enabled: true, width: 23, height: 15, lock_aspect: false, quality: ResizeQuality::High };
         let low = Resize { quality: ResizeQuality::Low, ..high };
         let outputs = [(50, high), (90, low), (140, high)].map(|(bitrate_kbps, resize)| OutputModule { bitrate_kbps, resize, ..master.clone() });
-        let export = |holds, budget| {
+        let export = |holds: Option<bool>, budget| {
             let dir = tempfile::tempdir().unwrap();
+            let renderer = std::sync::Mutex::new(None);
             let paths = ["master", "high", "low", "shared"].map(|name| dir.path().join(format!("{name}.webm")));
             let job = Job {
                 project: &project,
@@ -828,10 +837,19 @@ mod tests {
                 accel: None,
                 sink: None,
                 nested_switches: true,
-                options: crate::JobOptions { strict_footage: true, cache_budget: Some(budget), ..Default::default() },
+                options: crate::JobOptions {
+                    strict_footage: true,
+                    cache_budget: Some(budget),
+                    renderer: holds.is_none().then_some(&renderer),
+                    ..Default::default()
+                },
             };
             let targets: Vec<_> = outputs.iter().zip(&paths[1..]).map(|(o, path)| (o, path.to_str().unwrap())).collect();
-            let (report, stages) = block_on(run(&job, &targets, &mut |_| true, None, false, holds)).unwrap();
+            let (report, stages) = match holds {
+                Some(enabled) => block_on(run(&job, &targets, &mut |_| true, None, false, enabled)),
+                None => block_on(export_av1_ladder(&job, &targets, &mut |_| true)),
+            }
+            .unwrap();
             assert_eq!(stages.len(), outputs.len());
             for stage in stages {
                 stage.publish(None).unwrap();
@@ -843,16 +861,20 @@ mod tests {
             (paths.map(|path| fs::read(path).unwrap()), draws, packs, hits)
         };
 
-        let (reference, full, packed, _) = export(false, 1 << 20);
-        let (cached, draws, packs, hits) = export(true, 1 << 20);
+        let (reference, full, packed, _) = export(Some(false), 1 << 20);
+        let (cached, draws, packs, hits) = export(Some(true), 1 << 20);
         assert!(cached == reference);
         assert_eq!(draws, 3, "two returning poses and one distinct pulse");
         assert!(draws * 10 < full && packs * 10 < packed);
         assert_eq!(draws + hits, full);
         assert_eq!(packs, 2 * draws);
+        let (queued, queued_draws, queued_packs, queued_hits) = export(None, 1 << 20);
+        assert!(queued == reference);
+        let expected = if crate::switch::Exact::Holds.allowed() { (draws, packs, hits) } else { (full, packed, 0) };
+        assert_eq!((queued_draws, queued_packs, queued_hits), expected);
         // Even a single complete set cannot fit. Ordinary rendering must
         // still finish every output, including the second user of High.
-        let (refused, draws, packs, hits) = export(true, 1);
+        let (refused, draws, packs, hits) = export(Some(true), 1);
         assert!(refused == reference);
         assert_eq!((draws, packs, hits), (full, packed, 0));
     }
