@@ -13,18 +13,20 @@ use super::{
 
 const LIMIT: u64 = 256 * 1024;
 
-fn providers(program: &Path, bytes: &[u8]) -> Option<Vec<VideoAdapter>> {
+// Explicit probe support does not qualify an API for bundled Auto.
+const WINDOWS_AUTO: &[VideoProvider] = &[VideoProvider::Nvenc, VideoProvider::Amf, VideoProvider::Qsv];
+const OTHER_AUTO: &[VideoProvider] = &[VideoProvider::VideoToolbox, VideoProvider::Nvenc, VideoProvider::Amf, VideoProvider::Qsv, VideoProvider::Vaapi];
+const AUTO: &[VideoProvider] = if cfg!(windows) { WINDOWS_AUTO } else { OTHER_AUTO };
+
+fn providers(program: &Path, bytes: &[u8], allowed: &[VideoProvider]) -> Option<Vec<VideoAdapter>> {
     let tables: Vec<InstalledCalibration> = serde_json::from_slice(bytes).ok()?;
-    if !(1..=5).contains(&tables.len()) {
+    if !(1..=allowed.len()).contains(&tables.len()) {
         return None;
     }
     let mut adapters = Vec::new();
     for table in tables {
         let provider = VideoProvider::advertised(&table.api)?;
-        if matches!(provider, VideoProvider::MediaFoundation | VideoProvider::D3d12Va)
-            || !table.qualified()
-            || adapters.iter().any(|a: &VideoAdapter| a.provider == Some(provider))
-        {
+        if !allowed.contains(&provider) || !table.qualified() || adapters.iter().any(|a: &VideoAdapter| a.provider == Some(provider)) {
             return None;
         }
         let node = table.render_node;
@@ -98,7 +100,7 @@ fn load(program: &Path) -> Option<Vec<VideoAdapter>> {
     if bytes.len() as u64 > LIMIT {
         return None;
     }
-    providers(program, &bytes)
+    providers(program, &bytes, AUTO)
 }
 
 pub(crate) fn installed() -> Option<HardwareExporter> {
@@ -136,7 +138,7 @@ mod tests {
         let mut legacy = table("amf", 8.0, 30);
         legacy["quality"][0].as_object_mut().unwrap().remove("workload");
         let tables = json!([legacy, table("qsv", 2.0, 30), table("nvenc", 5.0, 90), table("vaapi", 3.0, 30)]);
-        let adapters = providers(&std::env::current_exe().unwrap(), &serde_json::to_vec(&tables).unwrap()).unwrap();
+        let adapters = providers(&std::env::current_exe().unwrap(), &serde_json::to_vec(&tables).unwrap(), OTHER_AUTO).unwrap();
         let movie = HardwareRequest {
             codec: HardwareCodec::Hevc,
             bit_depth: 8,
@@ -151,6 +153,10 @@ mod tests {
             transfer: 1,
             matrix: 1,
         };
+        let native = serde_json::to_vec(&tables.as_array().unwrap()[..3]).unwrap();
+        let windows = providers(&std::env::current_exe().unwrap(), &native, WINDOWS_AUTO).unwrap();
+        let ranked = candidates(windows.iter(), movie).into_iter().filter_map(|a| a.provider).collect::<Vec<_>>();
+        assert_eq!(ranked, [VideoProvider::Qsv, VideoProvider::Amf]);
         let order = |r| candidates(adapters.iter(), r).into_iter().filter_map(|a| a.provider).collect::<Vec<_>>();
         assert_eq!(order(movie), [VideoProvider::Vaapi, VideoProvider::Qsv, VideoProvider::Amf]);
         assert_eq!(order(HardwareRequest { frames: 90, ..movie }), [VideoProvider::Nvenc, VideoProvider::Amf]);
@@ -175,10 +181,17 @@ mod tests {
             }]
         });
         let program = std::env::current_exe().unwrap();
-        let parse = |value: serde_json::Value| providers(&program, &serde_json::to_vec(&value).unwrap());
+        let parse = |value: serde_json::Value| providers(&program, &serde_json::to_vec(&value).unwrap(), AUTO);
         let adapters = parse(json!([table])).unwrap();
         assert_eq!((adapters[0].command)().get_program(), program.as_os_str());
         assert!(parse(json!([table, table])).is_none());
+        // A missing render node must not let a foreign API into the Windows probe queue.
+        for api in ["vaapi", "VideoToolbox", "MF", "D3D12VA"] {
+            let mut foreign = table.clone();
+            foreign["api"] = json!(api);
+            let mixed = serde_json::to_vec(&json!([table, foreign])).unwrap();
+            assert!(providers(&program, &mixed, WINDOWS_AUTO).is_none(), "{api}");
+        }
         for key in ["0123456789ABCDEF", "+123456789abcdef"] {
             let mut invalid = table.clone();
             let mut extra = table["quality"][0].clone();
