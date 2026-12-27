@@ -179,39 +179,3 @@ Measure full export separately, including startup and the cost of declined
 probes. For VP9 compare converted planes and decoded alpha, including an
 odd-width final pixel differing outside the sampled window. For HEVC compare
 search proposals and packets with and without the veto on mixed stacks.
-
-## First merge candidate experiment
-
-The separate `--merge-oracle` selection in
-[the experiment builder](../../bench/build_patched_cli.py) layers the
-[oracle delta](../../patches/hevc-merge-oracle.patch) over the wavefront
-and render hint changes. It leaves the normal stack and lockfile alone.
-This is unmeasured. An oracle run on the ordinary build fails if it reaches
-the native HEVC encoder. An export that bypasses that encoder supplies no
-evidence.
-
-Use the same experimental executable in fresh processes. Leave
-`EFFECTCRAFT_ENCODER_PRIORS` off and alternate
-`EFFECTCRAFT_HEVC_MERGE_ORACLE=0` and `1`. The choice is process-wide.
-Require debug receipts containing `HEVC merge oracle` on the trial arm and
-a nonzero verified count on a static control. Exclude replay, still shortcuts,
-external codecs and hardware paths. Record exact revision, patch digests,
-actual encode work and wall time, including the cost of failed comparisons.
-
-The codec tries the first merge vector it actually sees at every coding
-unit. The empty region list is private to this entry point. Ordinary empty
-advice cannot install it. Only integer, whole-chroma vectors passing the
-existing search bounds, exact reconstructed Y/Cb/Cr match and predictor tie
-rules can bypass motion search. IDRs get no advice. The comparison covers
-moving and stationary predictors, including footage and effects outside the
-analytic walk. It omits other motion vectors, subpixel motion and other
-references. Failed probes cost time, so measured throughput is not a
-mathematical upper bound on a perfect external mask.
-
-Compare packet bytes, sync flags and filtered reconstructions against the
-same unassisted encoder for Main and Main10, constant QP and bitrate. Reject
-any mismatch. Include the moving-card, chroma-only change, noise, full hold,
-demo, titles, footage, odd-padded and 4K regimes. Record alpha as unsupported
-here. Retire this shortcut below 1.3× on the selected benchmark. Require
-independent external measurements before claiming an x265, SVT or Kvazaar
-benefit. A gain below 10% on external encode time leaves renderer-only work.

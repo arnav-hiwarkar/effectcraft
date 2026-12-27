@@ -108,9 +108,7 @@ def main():
     parser.add_argument("--source", type=Path, help="local Git checkout of pinned craft-libs")
     parser.add_argument("--target-dir", type=Path)
     parser.add_argument("--project", type=Path, default=ROOT, help="clean application checkout")
-    stack = parser.add_mutually_exclusive_group()
-    stack.add_argument("--stack", action="store_true", help="apply all four experimental patches in order")
-    stack.add_argument("--merge-oracle", action="store_true", help="apply only wavefront, HEVC hints and the first-merge experiment")
+    parser.add_argument("--stack", action="store_true", help="apply all four experimental patches in order")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--prepare-only", action="store_true", help="apply patch without building")
     mode.add_argument("--out", type=Path, help="new directory for CLI and receipt")
@@ -120,9 +118,6 @@ def main():
     root = args.project.resolve()
     rev = git(root, "rev-parse", "HEAD")
     patches = STACK if args.stack else STACK[:1]
-    if args.merge_oracle:
-        oracle = (PATCH.parent / "hevc-merge-oracle.patch", "5be6d7af4fd2b02a37a11b2a53df80bacc6aac52a2e3b9e0afe16cc5f3b8f1fc")
-        patches = [STACK[0], STACK[3], oracle]
     with tempfile.TemporaryDirectory(prefix="ec-codec-") as tmp:
         manifest = prepare(args.source, Path(tmp).resolve(), root, patches)
         receipt = {"patches": [{"name": p.name, "sha256": d} for p, d in patches],
