@@ -45,4 +45,26 @@ mod tests {
         drop(VideoLease::at(&path).unwrap());
         std::fs::remove_file(path).unwrap();
     }
+
+    #[test]
+    fn terminal_error_frees_the_video_lease_before_cancel_and_stale_cancel_spares_the_next_job() {
+        use crate::lifecycle::JobSlot;
+
+        let path = std::env::temp_dir().join(format!("effectcraft-vt-terminal-{}", std::process::id()));
+        let mut job = Some(JobSlot::new(1, VideoLease::at(&path).unwrap()));
+        let active = job.as_mut().unwrap();
+        assert_eq!(active.run(|_| Ok::<_, &str>(())), Some(Ok(())));
+        assert!(VideoLease::at(&path).is_err());
+        assert_eq!(active.run(|_| Err::<(), _>("late failure")), Some(Err("late failure")));
+        assert!(active.run::<(), ()>(|_| panic!("ran a failed job")).is_none());
+        let next = VideoLease::at(&path).unwrap();
+        JobSlot::end(&mut job, 1);
+        assert!(job.is_none());
+        job = Some(JobSlot::new(2, next));
+        JobSlot::end(&mut job, 1);
+        assert!(VideoLease::at(&path).is_err());
+        JobSlot::end(&mut job, 2);
+        drop(VideoLease::at(&path).unwrap());
+        std::fs::remove_file(path).unwrap();
+    }
 }
