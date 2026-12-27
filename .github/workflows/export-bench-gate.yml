@@ -18,7 +18,7 @@ on:
         type: string
         required: true
       compare_stack:
-        description: Compare both clean application revisions with stock and all four encoder patches
+        description: Compare both revisions with the encoder stack. The 0.27.1 base on 10wh/all also runs HEVC ABBA x5.
         type: boolean
         default: false
       compare_codec:
@@ -83,6 +83,10 @@ jobs:
           test "$(git -C census rev-parse HEAD)" = "$CENSUS"
           python3 bench/test_ci_gate.py
           if [[ -f bench/test_build_patched_cli.py ]]; then python3 bench/test_build_patched_cli.py; fi
+          if [[ -f bench/test_four_binary.py ]]; then
+            python3 bench/test_hevc_matrix.py
+            python3 bench/test_four_binary.py
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: harness-${{ github.run_attempt }}
@@ -155,6 +159,54 @@ jobs:
         with:
           name: cli-${{ matrix.side }}-${{ github.run_attempt }}
           path: dist/
+          if-no-files-found: error
+
+  hevc-square:
+    # Keep all 600 timed exports on one runner. The existing mixed-codec
+    # gate has its own timeout and continues to require its normal controls.
+    if: >-
+      inputs.compare_stack && github.repository == 'arnav-hiwarkar/effectcraft' &&
+      github.ref == 'refs/heads/10wh/all' &&
+      inputs.base_sha == '2a24a6de40d9b8b9e00ec6bcf0aec9dddbeb4dcd'
+    needs: [controls, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      RAYON_NUM_THREADS: '4'
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: harness-${{ github.run_attempt }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cli-*-${{ github.run_attempt }}
+          merge-multiple: true
+          path: dist/
+      - name: Screen both same-revision HEVC patch effects
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy ffmpeg time libfontconfig1 libasound2t64 python3-numpy
+          cmp dist/base.rustc dist/head.rustc
+          chmod +x dist/{base,head} dist/{base,head}-stack/effectcraft-cli
+          lscpu > dist/cpu.txt
+          ffmpeg -version > dist/decoder.txt
+          /usr/bin/python3 -u bench/four_binary.py
+      - name: Publish the HEVC gate and retain failures
+        if: always()
+        run: |
+          if [[ -f report/hevc-square/summary.md ]]; then
+            cat report/hevc-square/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "HEVC square incomplete. Withhold all speed claims." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hevc-square-${{ github.run_attempt }}
+          path: |
+            report/hevc-square/
+            dist/*.*
           if-no-files-found: error
 
   measure:
