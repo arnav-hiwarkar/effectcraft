@@ -19,7 +19,13 @@ PIPES = {
     "pipe-libaom": ("av1", "aom-av1-good6"),
     "pipe-kvazaar": ("hevc", "kvazaar"),
 }
+SVT_TUNES = {
+    f"library-svt{preset}-{family}": (preset, family, 5 if family == "vmaf" else 0)
+    for preset in (8, 10) for family in ("main", "vmaf", "hdr", "psyex")
+}
 RECIPES = {
+    **{name: ("av1", f"libsvtav1 -preset {preset} -svtav1-params lp=1:tune={tune}")
+       for name, (preset, _, tune) in SVT_TUNES.items()},
     **PIPES,
     "x264": ("h264", "libx264 -preset veryfast"),
     "library-x265": ("hevc", "libx265 -preset ultrafast -x265-params pools=1:frame-threads=1:open-gop=0:info=0"),
@@ -104,9 +110,25 @@ def validate(opts, stdout, log, rate, route):
     require(not re.search(r"Error parsing|Unknown option|has not been used|Failed to set (?!thread priority)", log, re.I),
             "rejected or unused encoder option")
     if opts.recipe.startswith("library-svt"):
+        preset = opts.recipe.removeprefix("library-svt")
+        tunes = ("vq", "visual quality", "0")
+        version = None
+        if opts.recipe in SVT_TUNES:
+            number, family, tune = SVT_TUNES[opts.recipe]
+            preset = str(number)
+            banners = re.findall(r"SVT \[version\]:[ \t]*([^\r\n]+)", log)
+            require(len(banners) == 1, "missing or ambiguous SVT build")
+            version = banners[0].strip()
+            suffix = {"hdr": "-HDR", "psyex": "-PSYEX"}.get(family, "")
+            build = re.match(rf"SVT-AV1{suffix} Encoder Lib v(\d+)\.(\d+)\.(\d+)\b", version, re.I)
+            require(build, f"unexpected SVT family: {version}")
+            if tune == 5:
+                require(tuple(map(int, build.groups())) >= (4, 2, 0), "VMAF needs mainline SVT 4.2+")
+                tunes = ("vmaf",)  # Numeric 5 can mean grain in a fork.
         config = re.findall(r"preset / tune / pred struct\s*:\s*(\d+) / ([^/\n]+) / random access", log)
-        require(len(config) == 1 and config[0][0] == opts.recipe.removeprefix("library-svt") and
-                config[0][1].strip().lower() in ("vq", "visual quality", "0"), f"SVT override {config}")
+        require(len(config) == 1 and config[0][0] == preset and
+                config[0][1].strip().lower() in tunes, f"SVT override {config}")
+        return version
 
 
 def verify(opts, info, codec, cuts=None):
@@ -183,7 +205,9 @@ def sweep(opts, work, report):
                 start = time.monotonic_ns()
                 out, log = run(cmd)
                 point["wall_ns"].append(time.monotonic_ns() - start)
-                validate(opts, out, log, rate, route)
+                version = validate(opts, out, log, rate, route)
+                if version:
+                    require(report.setdefault("svt_build", version) == version, "SVT build changed")
                 point.setdefault("thread_priority_warnings", []).append(log.count("Failed to set thread priority"))
                 fingerprint = digest(dst)
                 if iteration == 0:
