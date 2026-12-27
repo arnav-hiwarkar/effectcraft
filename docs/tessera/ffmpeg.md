@@ -45,6 +45,22 @@ checks file identity around hashing, and launches the open descriptor with an
 empty environment (the pipe sets LC_ALL=C). Use distinct pins. The normal CLI
 does not speak the shared protocol. Installation is opt-in even when the files exist.
 
+## Static FAV1 delivery
+
+Linux opt-in `ffmpeg-shm-rt8-hold@sha256:HEX=installed` uses the pinned
+FAV1 sidecar. Require one proven static picture and two or more complete
+groups at the requested key interval, at most 600 frames. A failed
+proof or open permits Craft fallback before dispatch. After the first
+command byte, errors abort staged output. The two ring slots must be
+identical. Every later picture needs exact equality or the matching
+retained generation. Require a clean drain, one initial key, continuous
+timestamps and payload within the requested budget before replay.
+
+For 600 pictures at interval 60, the model predicts 60 live commands
+and nine replayed groups. The child exits after the seed. Rendering,
+comparison, mux and audio costs remain. Rate history resets may change
+quality. Unmeasured against 0.27.1. No default selection.
+
 ## Contract and refusal
 
 Accept opaque progressive, limited-range BT.709 4:2:0, even dimensions

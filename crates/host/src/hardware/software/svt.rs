@@ -34,12 +34,14 @@ pub(super) enum Preset {
     P8Hold,
     P8Card,
     Ffmpeg,
+    FfmpegHold,
 }
 
 impl Preset {
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "ffmpeg-shm-rt8" => Some(Self::Ffmpeg),
+            "ffmpeg-shm-rt8-hold" => Some(Self::FfmpegHold),
             "svt-shm-p4" => Some(Self::P4),
             "svt-shm-p6" => Some(Self::P6),
             "svt-shm-p8" => Some(Self::P8),
@@ -51,7 +53,7 @@ impl Preset {
     }
 
     pub(super) fn static_delivery(self) -> bool {
-        matches!(self, Self::P8Hold | Self::P8Card)
+        matches!(self, Self::P8Hold | Self::P8Card | Self::FfmpegHold)
     }
 }
 
@@ -189,7 +191,7 @@ pub(super) fn open<'a>(
     stop: Option<&'a AtomicBool>,
     earlier: &str,
 ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
-    let ffmpeg = matches!(preset, Preset::Ffmpeg);
+    let ffmpeg = matches!(preset, Preset::Ffmpeg | Preset::FfmpegHold);
     let route = if ffmpeg { "FFmpeg" } else { "SVT" };
     let declined = |e: io::Error| HardwareRefusal::Declined(format!("{route} shared input failed to open: {e}"));
     let hold = preset.static_delivery().then(|| hold::Plan::reserve(request)).transpose()?;
@@ -235,13 +237,13 @@ pub(super) fn open<'a>(
     }
     let (config, _) = r.av1_trial(std::iter::once(sample), false, None).map_err(HardwareRefusal::Declined)?;
     let suffix = match preset {
-        Preset::P8Hold => "-hold",
+        Preset::P8Hold | Preset::FfmpegHold => "-hold",
         Preset::P8Card => "-card",
         _ => "",
     };
     let description = if ffmpeg {
         format!(
-            "FFmpeg libaom shared input (experimental, one probe frame), ffmpeg-shm-rt8@sha256:{}, {level} threads, {} kbps CBR requested{earlier}",
+            "FFmpeg libaom shared input (experimental, one probe frame), ffmpeg-shm-rt8{suffix}@sha256:{}, {level} threads, {} kbps CBR requested{earlier}",
             hex(&install.expected_sha256),
             request.target_kbps,
         )

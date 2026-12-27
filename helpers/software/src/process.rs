@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use crate::{DrainReceipt, InputPicture, Packet, Request, packets};
 
 mod grain;
+mod svt;
 
 pub(super) const WINDOW: u32 = 32;
 const STALL: Duration = Duration::from_secs(30);
@@ -102,6 +103,10 @@ pub(super) fn stream<F: InputPicture>(
     // Keep the descriptor alive until the child has exited, including on
     // cancellation. The trial and live encoder get independent tables.
     let _table = grain::attach(receipt)?;
+    let offline = match request.provider {
+        crate::Provider::SvtAv1Offline(crf) => Some(crf),
+        _ => None,
+    };
     let mut child = Encoder(
         Command::new(format!("/proc/self/fd/{}", binary.as_raw_fd()))
             .args(&receipt.argv)
@@ -110,7 +115,7 @@ pub(super) fn stream<F: InputPicture>(
             .env("LC_ALL", "C")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(if offline.is_some() { Stdio::piped() } else { Stdio::null() })
             .spawn()?,
     );
     let stdin = child.0.stdin.take().ok_or_else(|| io::Error::other("missing encoder stdin"))?;
@@ -120,6 +125,12 @@ pub(super) fn stream<F: InputPicture>(
         // Drop the process guard *inside* the scope. On any error, close
         // channels and kill the child before waiting for blocked pipe I/O.
         let mut child = child;
+        let settings = if let Some(crf) = offline {
+            let stderr = child.0.stderr.take().ok_or_else(|| io::Error::other("missing SVT settings stream"))?;
+            Some(thread::Builder::new().spawn_scoped(scope, move || svt::read(stderr, crf))?)
+        } else {
+            None
+        };
         let (input, frames) = mpsc::sync_channel(1);
         let (output, events) = mpsc::sync_channel(0);
         let writer = output.clone();
@@ -144,7 +155,11 @@ pub(super) fn stream<F: InputPicture>(
         let parsed = read.join();
         written.map_err(|_| io::Error::other("encoder writer panicked"))?;
         parsed.map_err(|_| io::Error::other("encoder reader panicked"))?;
-        result
+        result?;
+        if let Some(worker) = settings {
+            receipt.reported_settings = Some(worker.join().map_err(|_| io::Error::other("SVT settings reader panicked"))??);
+        }
+        Ok(())
     })
 }
 

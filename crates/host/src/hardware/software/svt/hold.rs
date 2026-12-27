@@ -1,4 +1,4 @@
-//! Explicit static delivery. The SVT process sees one closed group.
+//! Explicit static delivery. The pinned AV1 process sees one closed group.
 //! Its first two slots are identical and never overwritten. After a clean
 //! drain, the host still requires a proven input at every output time.
 
@@ -37,7 +37,7 @@ impl Plan {
             // The host separately reserves the two raw slots. Allow for the
             // stored group and one outgoing batch, including a delayed drain.
             let bytes = 2 * (remaining + r.keyint as usize * size_of::<HardwarePacket>());
-            Some(resources::try_acquire(0, bytes, 0).ok_or_else(|| HardwareRefusal::Declined("insufficient memory for SVT static group".into()))?)
+            Some(resources::try_acquire(0, bytes, 0).ok_or_else(|| HardwareRefusal::Declined("insufficient memory for shared AV1 static group".into()))?)
         } else {
             None
         };
@@ -59,7 +59,7 @@ pub(super) struct Hold<'a> {
 }
 
 fn invalid(reason: &str) -> ExportError {
-    ExportError::Encode(format!("SVT static group: {reason}"))
+    ExportError::Encode(format!("Shared AV1 static group: {reason}"))
 }
 
 impl Hold<'_> {
@@ -183,6 +183,12 @@ impl HardwareJob for Hold<'_> {
 
     fn on_hardware(&self) -> bool {
         false
+    }
+
+    fn no_input_dispatched(&self) -> bool {
+        // FAV1 only imports a slot after the first command. Delegate even
+        // on a partial write so an uncertain dispatch can never be retried.
+        self.submitted == 0 && self.job.no_input_dispatched()
     }
 
     fn codec_config(&self) -> &[u8] {

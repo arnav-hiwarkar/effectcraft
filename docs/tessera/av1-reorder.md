@@ -56,3 +56,11 @@ Before promotion require independent decoder agreement and key seeks,
 by geometric mean at matched quality against low-delay SVT, no larger
 scene, and a whole-export win against patched Craft. Report stock
 0.27.1 separately. No result on those gates is claimed here.
+
+For the offline CLI pipe the trial and live child must each report
+the SVT library version, preset 10, tune, random access and requested
+CRF. The host accepts at most 256 KiB of diagnostics per child and
+retains sanitized settings only. A missing or incompatible banner
+declines the trial or aborts an already dispatched movie. Treat these
+fields as encoder reports. Lookahead, hierarchy, overlays and worker
+settings remain requests. Independent quality evidence is still required.
