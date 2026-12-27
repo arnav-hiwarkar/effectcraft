@@ -154,11 +154,10 @@ pub(in crate::yuv) fn render(e: &mut Enc, pipe: &YuvPipe, r: &Renderer, comp: It
     };
     let levels = r.pipe().levels;
     let repeat = matches!(output, Output::PlanarMean | Output::Bytes(MoviePack::Vp9Alpha(_)));
-    // Interpolation must see recovered 8 bpc levels. A single movie on
-    // clear can expand at its taps. Repeated passes and isolated mattes
-    // still share one expanded texture.
+    // Recover the 8 bpc codes before interpolation, opacity and matte.
+    // Multiple shutter poses still share one expansion.
     let mut draw = draw;
-    if draw.src.texture.format() == wgpu::TextureFormat::Rgba8Unorm && !draw.can_sample_bytes(levels, clear) {
+    if draw.src.texture.format() == wgpu::TextureFormat::Rgba8Unorm && !draw.can_sample_bytes(levels) {
         draw.src = ops::quantize(e, &draw.src, 255.0);
     }
     let composite = draw.plan(size, levels, clear, repeat).and_then(|plan| {
@@ -251,9 +250,8 @@ fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, size: (u32, 
             walk::Picture::Float(p) if p.img.is_empty() => return None,
             walk::Picture::Float(p) => p.conversion.is_none() && bounded_sprite(&p.img),
         };
-        // The first actual draw may have hidden layers below it. A lone
-        // integer-aligned tap can feed its original byte codes to the packer.
-        let (src, scale) = picture.upload(e, start.first && opacity >= 1.0)?;
+        // Keep the decoded bytes until the actual pose count is known.
+        let (src, scale) = picture.upload(e, true)?;
         let shape = Buf { img: Image { width: src.width, height: src.height, data: Vec::new() }, offset: [0.0; 2], scale };
         (r.placement(ctx, layer, &shape), src, bounded)
     } else {
@@ -331,11 +329,12 @@ struct Plan {
     variant: Variant,
     words: [u32; 12 + 12 * MAX_SHIFTS + MATTE_WORDS + BIN_WORDS],
     loads: u64,
+    float_inputs: u64,
 }
 
 impl Draw {
-    fn can_sample_bytes(&self, levels: Option<f32>, clear: bool) -> bool {
-        clear && levels == Some(255.0) && self.opacity == 1.0 && self.at.matrices.len() == 1 && self.matte.is_none() && !self.preserve
+    fn can_sample_bytes(&self, levels: Option<f32>) -> bool {
+        levels == Some(255.0) && self.at.matrices.len() == 1
     }
 
     fn variant(&self) -> Variant {
@@ -407,7 +406,7 @@ impl Draw {
             return None;
         }
         let bytes = self.src.texture.format() == wgpu::TextureFormat::Rgba8Unorm;
-        if bytes && !self.can_sample_bytes(levels, clear) {
+        if bytes && !self.can_sample_bytes(levels) {
             return None;
         }
         let samples = |len: u32| u64::from(len) + u64::from(repeat && !len.is_multiple_of(2));
@@ -435,6 +434,7 @@ impl Draw {
                 }
             }
         };
+        let float_inputs = loads;
         let variant = self.variant();
         let mut words = [0; 12 + 12 * MAX_SHIFTS + MATTE_WORDS + BIN_WORDS];
         let q = levels.unwrap_or(0.0).to_bits();
@@ -456,7 +456,10 @@ impl Draw {
                 let dx = u32::from(full || x.fract() != 0.0);
                 let dy = u32::from(full || y.fract() != 0.0);
                 if variant == Variant::Single {
-                    let layer_flags = u32::from(clear) | (u32::from(bytes) << 1);
+                    // The final quantizer alone recovers an unmixed integer
+                    // tap on transparent black. Every mix needs codes first.
+                    let recover = bytes && (!clear || self.opacity != 1.0 || dx != 0 || dy != 0);
+                    let layer_flags = u32::from(clear) | (u32::from(recover) << 1);
                     words[..8].copy_from_slice(&[x.to_bits(), y.to_bits(), self.opacity.min(1.0).to_bits(), q, inv, layer_flags, dx, dy]);
                 } else {
                     let base = 12 + 4 * i;
@@ -495,7 +498,7 @@ impl Draw {
             loads += u64::from(taps) * width * height;
         }
         if variant == Variant::Single {
-            return Some(Plan { variant, words, loads });
+            return Some(Plan { variant, words, loads, float_inputs });
         }
         let opacity = if n == 1 && self.matte.is_none() && !self.preserve { self.opacity.min(1.0) } else { self.opacity };
         words[..4].copy_from_slice(&[opacity.to_bits(), q, inv, (1.0 / n as f32).to_bits()]);
@@ -505,7 +508,7 @@ impl Draw {
         words[end - BIN_WORDS - MATTE_WORDS..end - BIN_WORDS].copy_from_slice(&matte_bounds);
         words[end - BIN_WORDS..end].copy_from_slice(&shutter_bins(bounds, &poses[..n], self.bounded));
         words[end - BIN_WORDS + 3] = u32::from(bytes);
-        Some(Plan { variant, words, loads })
+        Some(Plan { variant, words, loads, float_inputs })
     }
 }
 
@@ -531,7 +534,15 @@ impl CompositePipe {
             entries: &entries[..if plan.variant == Variant::Single { 2 } else { 3 }],
         });
         let bytes_per_load = if draw.src.texture.format() == wgpu::TextureFormat::Rgba8Unorm { 4 } else { 16 };
-        Composite { semiplanar: self.semiplanar, pipeline: self.pipeline.clone(), group, loads: plan.loads, bytes_per_load, _matte: matte }
+        Composite {
+            semiplanar: self.semiplanar,
+            pipeline: self.pipeline.clone(),
+            group,
+            loads: plan.loads,
+            float_inputs: plan.float_inputs,
+            bytes_per_load,
+            _matte: matte,
+        }
     }
 }
 
@@ -1156,12 +1167,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn movie_levels_expand_before_filtering_including_affine_taps() {
+    fn byte_movie() -> (Scene, Levels) {
         use effectcraft_project::{FootageKind, ItemKind};
-        let Some(gpu) = gpu() else { return };
-        let g = gpu.context();
-        let pipe = g.yuv_pipe().unwrap();
         let mut s = Scene::new(BitDepth::Bpc8);
         let (width, height) = (s.comp.width, s.comp.height);
         let mut top = s.footage(width, height);
@@ -1174,11 +1181,76 @@ mod tests {
         s.push(top);
         let rgba = crate::tests::pattern(7, width, height).data.into_iter().flat_map(effectcraft_raster::quantize_px_u8).collect();
         let source = Levels(Arc::new(Frame8 { width, height, rgba }), AtomicUsize::new(0));
+        (s, source)
+    }
+
+    #[test]
+    fn byte_movie_recovers_before_opacity_and_tracks_float_backdrop_and_matte_reads() {
+        let Some(gpu) = gpu() else { return };
+        let g = gpu.context();
+        let pipe = g.yuv_pipe().unwrap();
+        for masked in [false, true] {
+            let (mut s, source) = byte_movie();
+            let size = (s.comp.width, s.comp.height);
+            let mut top = s.p.comp_mut(s.cid).unwrap().layers.remove(0);
+            set(&mut top, "transform/opacity", Value::Scalar(43.0));
+            let mut card = s.solid([0.23, 0.47, 0.19], size.0, size.1);
+            set(&mut card, "transform/opacity", Value::Scalar(67.0));
+            s.push(card);
+            if masked {
+                let mut m = s.solid([0.79, 0.2, 0.17], 13, 9);
+                m.switches.video = false;
+                top.track_matte = Some(TrackMatte { layer: s.push(m), kind: MatteKind::LumaInverted });
+                top.preserve_transparency = true;
+            }
+            s.push(top);
+            let mut r = Renderer::new(&s.p, &source, RenderOpts { backend: Backend::Gpu, ..opts() });
+            r.accel = Some(gpu);
+            let mode = Conversion::Rgb8(Codes420::EightMean.into());
+            let pack = |fuse: bool| {
+                let mut traffic = 0;
+                let pending = crate::yuv::start(&mut Enc::new(g), pipe, size, [0.17; 3], mode, |e| {
+                    if !fuse {
+                        return walk::render(e, &r, s.cid, Tick::ZERO).map(MovieInput::from);
+                    }
+                    let input = planar(e, pipe, &r, s.cid, Tick::ZERO, size, mode)?;
+                    let composite = input.composite.as_ref()?;
+                    assert_eq!(composite.bytes_per_load, 4);
+                    let pixels = u64::from(size.0.next_multiple_of(2)) * u64::from(size.1.next_multiple_of(2));
+                    traffic = pixels * (4 + 16);
+                    if masked {
+                        let mask = composite._matte.as_ref()?;
+                        assert!(mask.width < size.0 && mask.height < size.1);
+                        traffic += u64::from(mask.width) * u64::from(mask.height) * 16;
+                    }
+                    Some(input)
+                })
+                .unwrap();
+                let bytes = pending.finish_with(|view, _| Ok(view.to_vec())).unwrap();
+                assert_eq!(source.1.swap(0, Ordering::Relaxed), 1);
+                (bytes, traffic)
+            };
+            let (want, _) = pack(false);
+            let before = g.packed_movie_traffic();
+            let (got, traffic) = pack(true);
+            assert_eq!(got, want, "masked {masked}");
+            assert_eq!(g.packed_movie_traffic().texture_reads - before.texture_reads, traffic);
+        }
+    }
+
+    #[test]
+    fn movie_levels_expand_before_filtering_including_affine_taps() {
+        let Some(gpu) = gpu() else { return };
+        let g = gpu.context();
+        let pipe = g.yuv_pipe().unwrap();
+        let (mut s, source) = byte_movie();
+        let (width, height) = (s.comp.width, s.comp.height);
         for (dx, opacity, angle, scale, bytes) in [
             (0.0, 100.0, 0.0, 100.0, Some(4)),
             (-3.0, 100.0, 0.0, 100.0, Some(4)),
             (0.25, 100.0, 0.0, 100.0, Some(4)),
-            (0.0, 57.0, 0.0, 100.0, Some(16)),
+            (0.0, 57.0, 0.0, 100.0, Some(4)),
+            (0.25, 57.0, 0.0, 100.0, Some(4)),
             (0.0, 100.0, 17.0, 100.0, Some(4)),
             (0.0, 100.0, 17.0, 25.0, None),
         ] {

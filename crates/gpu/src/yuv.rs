@@ -618,6 +618,8 @@ struct Composite {
     pipeline: wgpu::ComputePipeline,
     group: wgpu::BindGroup,
     loads: u64,
+    // Backdrop and matte stay RGBA32F even for a byte foreground.
+    float_inputs: u64,
     bytes_per_load: u64,
 }
 
@@ -670,7 +672,7 @@ fn submit<'a, I: Into<MovieInput>>(
     }
     let reused = cached.is_some();
     let (pipe, extra, read_bytes) = match &composite {
-        Some(c) => (&c.pipeline, Some(c), c.loads * c.bytes_per_load),
+        Some(c) => (&c.pipeline, Some(c), (c.loads - c.float_inputs) * c.bytes_per_load + c.float_inputs * 16),
         None => (pipe, None, loads * 16),
     };
     // A fused layer contributes more than the canvas. Never stamp it.

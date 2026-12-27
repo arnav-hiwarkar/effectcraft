@@ -30,7 +30,7 @@ fn layer_pixel(pos: vec2<u32>, origin: vec2<f32>, axes: vec2<u32>) -> vec4<f32> 
         return vec4<f32>(0.0);
     }
     if (all(axes == vec2<u32>(0u))) {
-        return textureLoad(foreground, local, 0);
+        return layer_tap(local, dims);
     }
     // Preserve warp_at's pixel-centre arithmetic, including rounding near
     // the far edge, and sample_bilinear's transparent exterior taps.
