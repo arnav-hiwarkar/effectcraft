@@ -202,16 +202,25 @@ impl Renderer<'_> {
 
     /// Draw (and keep) a layer [`Renderer::shared_nested`] named.
     pub fn draw_nested(&self, comp: ItemId, (t, layer): (Tick, LayerId)) {
+        // A sibling can fail or close the insert gate after the batch was
+        // planned. Only the demand path should draw an unretainable picture.
+        if self.cache_to_keep().is_none_or(|cache| cache.gated()) {
+            return;
+        }
         if let Some(c) = self.project.comp(comp)
             && let Some(l) = c.layer(layer)
         {
             let ctx = self.ctx(comp, c, t);
-            log::trace!(target: "effectcraft_cover", "cpu_nested_warm job={:?} comp={} tick={}", self.job, comp.0, t.0);
+            let warming = || log::trace!(target: "effectcraft_cover", "cpu_nested_warm job={:?} comp={} tick={}", self.job, comp.0, t.0);
             if self.nested_content_key(&ctx, l).is_some() {
+                warming();
                 self.content_buf(&ctx, l);
             } else if let LayerSource::Comp { item } = l.source {
                 let r = Renderer { compact: self.compact_for(&ctx, l), ..*self };
-                r.shared_for_job(r.nested_buf_key(&ctx, l), |r| r.nested_buf(&ctx, l, item));
+                // A partial render invalidates both content and source keys.
+                let Some(key) = r.nested_buf_key(&ctx, l) else { return };
+                warming();
+                r.shared_for_job(Some(key), |r| r.nested_buf(&ctx, l, item));
             }
         }
     }
