@@ -3,21 +3,23 @@ import argparse
 import json
 import math
 from pathlib import Path
+import shutil
 from statistics import median
 import subprocess
+import sys
 import tempfile
 import time
 
-import numpy as np
-
-from main10_rd import payload, vmaf_scores
 from run import digest
 
 
-def score(movie, args, root):
+def score(movie, args, root, retained):
+    import numpy as np
+    from main10_rd import payload, vmaf_scores
+
     w, h = args.size
     n = args.frames
-    fields = "width,height,codec_name,pix_fmt,color_space,color_transfer,color_primaries,color_range"
+    fields = "profile,width,height,codec_name,pix_fmt,color_space,color_transfer,color_primaries,color_range"
     info = json.loads(subprocess.check_output([
         "ffprobe", "-v", "error", "-select_streams", "v", "-of", "json",
         "-show_entries", f"stream={fields},time_base,avg_frame_rate:packet=pts,duration,size,flags",
@@ -28,7 +30,7 @@ def score(movie, args, root):
                     color_space="bt709", color_transfer="bt709", color_primaries="bt709")
     if any(stream.get(k) != v for k, v in expected.items()):
         raise ValueError(stream)
-    raw = root / "decoded.yuv"
+    raw = retained or root / "decoded.yuv"
     subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-threads", "1", "-i", movie,
                     "-map", "0:v:0", "-fps_mode", "passthrough", "-threads", "1", "-pix_fmt",
                     "yuv420p", "-f", "rawvideo", raw], check=True, timeout=600)
@@ -37,12 +39,18 @@ def score(movie, args, root):
     # Accumulate in frame-sized chunks even for UHD.
     pixels = w * h
     errors = np.zeros(3)
+    bias = np.zeros(3)
+    luma_sse = []
     with raw.open("rb") as decoded, args.reference.open("rb") as source:
         for _ in range(n):
             for i, length in enumerate((pixels, pixels // 4, pixels // 4)):
                 diff = (np.frombuffer(decoded.read(length), np.uint8).astype(np.int32)
                         - np.frombuffer(source.read(length), np.uint8))
-                errors[i] += np.sum(diff * diff, dtype=np.int64)
+                bias[i] += diff.sum(dtype=np.int64)
+                sse = int(np.sum(diff * diff, dtype=np.int64))
+                errors[i] += sse
+                if i == 0:
+                    luma_sse.append(sse)
     if min(errors) <= 0:
         raise ValueError("lossless plane cannot supply finite BD-rate")
     psnr = 10 * np.log10(255 ** 2 * n * pixels * np.array([1, .25, .25]) / errors)
@@ -55,10 +63,12 @@ def score(movie, args, root):
     records = json.loads(log.read_text())["frames"]
     quality = [*psnr.tolist(), *vmaf_scores(records, n)]
     decoded_hash = digest(raw)
-    raw.unlink()
+    if not retained:
+        raw.unlink()
     log.unlink()
     return dict(video_bytes=size, quality=quality, decoded_sha256=decoded_hash, stream=stream,
-                vmaf_frames=[r["metrics"]["vmaf"] for r in records])
+                mean_error_codes=(bias / (n * pixels * np.array([1, .25, .25]))).tolist(),
+                luma_sse=luma_sse, vmaf_frames=[r["metrics"]["vmaf"] for r in records])
 
 
 def point(rows):
@@ -68,6 +78,26 @@ def point(rows):
         if any(row[key] != rows[0][key] for row in rows):
             raise ValueError(f"unstable {key} within one arm and target")
     return round(median(row["wall_us"] for row in rows))
+
+
+def screen(base, base_us, head, head_us):
+    # Same-frame deltas expose transient errors. An unmatched lossless frame
+    # has no finite dB delta, so leave this target inconclusive.
+    deltas = []
+    for a, b in zip(base["luma_sse"], head["luma_sse"], strict=True):
+        if a == b:
+            deltas.append(0.0)
+        elif min(a, b) <= 0:
+            return dict(candidate=False, reason="unmatched lossless frame")
+        else:
+            deltas.append(10 * math.log10(a / b))
+    count = math.ceil(len(deltas) / 100)
+    mean = sum(deltas) / len(deltas)
+    tail = sum(sorted(deltas)[:count]) / count
+    ratio = head["video_bytes"] / base["video_bytes"]
+    speed = base_us / head_us
+    return dict(mean_delta_y_db=mean, worst_1pct_delta_y_db=tail, payload_ratio=ratio, speed=speed,
+                candidate=mean >= -.1 and tail >= -.5 and ratio <= 1.35 and speed >= 8.9)
 
 
 def curves(text):
@@ -85,44 +115,50 @@ def curves(text):
                 all(row["worst_speed"] >= 10 for row in result.values()))
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("software", "hardware", "reducer", "project", "reference", "receipt"):
-        parser.add_argument(name, type=Path)
-    parser.add_argument("--probe", required=True)
-    parser.add_argument("--comp", required=True)
-    parser.add_argument("--codec", choices=["h264", "hevc"], required=True)
-    parser.add_argument("--size", nargs=2, type=int, required=True)
-    parser.add_argument("--frames", type=int, required=True)
-    parser.add_argument("--kbps", nargs="+", type=int, required=True)
-    args = parser.parse_args()
+ORDER = ("base", "head", "head", "base") * 5
+CLOCK = "fresh-process-wall-us"
+
+
+def validate(args):
     w, h = args.size
-    if (min(w, h, args.frames, *args.kbps) <= 0 or w % 2 or h % 2 or len(args.kbps) < 4
+    if (any(type(v) is not int or v <= 0 for v in (w, h, args.frames, *args.kbps))
+            or w % 2 or h % 2 or len(args.kbps) < 4 or args.codec not in ("h264", "hevc")
             or args.kbps != sorted(set(args.kbps)) or args.reference.stat().st_size != w*h*args.frames*3//2):
-        parser.error("need even I420 geometry, complete reference and four or more increasing rates")
+        raise ValueError("need even I420 geometry, complete reference and four or more increasing rates")
+
+
+def verify_run(row, arm, index, frames, renderer):
+    if (row["frames"] != frames or row["renderer_identity"] != renderer or not renderer
+            or row["index"] != index or type(row["wall_us"]) is not int or row["wall_us"] <= 0):
+        raise ValueError("invalid frame count, renderer, launch order or wall time")
+    choices = {"BuiltInDefault"} if arm == "base" else {"LiveProbeAccepted", "PreparedSettingsAccepted"}
+    if (row["choice"] not in choices or (row["probe"] is not None if arm == "base" else not row["probe"])
+            or renderer == "none was needed"):
+        raise ValueError("unexpected encoder choice, probe or passthrough")
+
+
+def capture(args, directory):
+    validate(args)
     helper = Path(args.probe.partition("=")[2])
     if not helper.is_absolute():
-        parser.error("expected API-probe=ABSOLUTE_PATH")
+        raise ValueError("expected API-probe=ABSOLUTE_PATH")
 
     def inputs():
         return {k: digest(path) for k, path in dict(software=args.software, hardware=args.hardware,
-                reducer=args.reducer, project=args.project, reference=args.reference, helper=helper).items()}
+                project=args.project, reference=args.reference, helper=helper).items()}
 
     hashes = inputs()
-    points = []
     renderer = None
-    with args.receipt.open("x") as output, tempfile.TemporaryDirectory(dir=args.receipt.resolve().parent) as td:
-        root = Path(td)
-
+    with (directory / "capture.jsonl").open("x") as output:
         def emit(**data):
             print(json.dumps(data, allow_nan=False), file=output, flush=True)
 
         emit(sha256=hashes, comp=args.comp, codec=args.codec, size=args.size, frames=args.frames,
-             kbps=args.kbps, model="vmaf_v0.6.1", clock="fresh-process-wall-us")
+             kbps=args.kbps, clock=CLOCK, schema=1, adapter=args.probe.partition("=")[0])
         for target in args.kbps:
             runs = {"base": [], "head": []}
-            for index, arm in enumerate(("base", "head", "head", "base") * 5):
-                movie = root / f"{index}.mp4"
+            for index, arm in enumerate(ORDER):
+                movie = directory / f"{target}-{index}.mp4"
                 cmd = ([args.software.resolve(), "--control", "-"] if arm == "base"
                        else [args.hardware.resolve(), "--probe", args.probe])
                 cmd += [args.project.resolve(), args.comp, movie, args.codec, str(target)]
@@ -131,34 +167,137 @@ def main():
                 wall = (time.monotonic_ns() - start) // 1000
                 row = json.loads(receipt)
                 renderer = renderer or row["renderer_identity"]
-                if row["frames"] != args.frames or row["renderer_identity"] != renderer or not renderer or wall <= 0:
-                    raise ValueError("invalid frame count, renderer or wall time")
-                choices = {"BuiltInDefault"} if arm == "base" else {"LiveProbeAccepted", "PreparedSettingsAccepted"}
-                if row["choice"] not in choices or (row["probe"] is None) != (arm == "base") or renderer == "none was needed":
-                    raise ValueError("unexpected encoder choice, probe or passthrough")
                 row.update(wall_us=wall, movie_sha256=digest(movie), index=index)
+                verify_run(row, arm, index, args.frames, renderer)
                 emit(arm=arm, target=target, run=row)
                 runs[arm].append(row)
                 if index > 1:
                     movie.unlink()
-            for arm, rows in runs.items():
-                wall = point(rows)
-                movie = root / f"{rows[0]['index']}.mp4"
-                if digest(movie) != rows[0]["movie_sha256"]:
-                    raise ValueError("movie changed before scoring")
-                result = score(movie, args, root)
-                movie.unlink()
-                emit(arm=arm, target=target, median_wall_us=wall, **result)
-                points.append(" ".join(map(str, [arm, target, result["video_bytes"], wall, *result["quality"]])))
+            for rows in runs.values():
+                point(rows)
             if hashes != inputs():
                 raise ValueError("inputs changed during sweep")
-        report = subprocess.check_output([args.reducer.resolve(), "--wall-us"], text=True,
+        emit(captured=True)
+
+
+def read_capture(directory, reference):
+    manifest = directory / "capture.jsonl"
+    records = [json.loads(line) for line in manifest.read_bytes().splitlines()]
+    if len(records) < 2 or records[-1] != {"captured": True}:
+        raise ValueError("incomplete capture")
+    header = records[0]
+    args = argparse.Namespace(reference=reference, **header)
+    validate(args)
+    if args.schema != 1 or args.clock != CLOCK or digest(reference) != args.sha256["reference"]:
+        raise ValueError("capture schema, clock or reference mismatch")
+    if len(records) != 2 + len(args.kbps) * len(ORDER):
+        raise ValueError("missing or extra runs")
+    renderer = records[1]["run"]["renderer_identity"]
+    samples = []
+    for block, target in enumerate(args.kbps):
+        runs = {"base": [], "head": []}
+        for index, arm in enumerate(ORDER):
+            record = records[1 + block * len(ORDER) + index]
+            if record["arm"] != arm or record["target"] != target:
+                raise ValueError("out-of-order capture")
+            row = record["run"]
+            verify_run(row, arm, index, args.frames, renderer)
+            runs[arm].append(row)
+        for arm, rows in runs.items():
+            wall = point(rows)
+            movie = directory / f"{target}-{rows[0]['index']}.mp4"
+            if digest(movie) != rows[0]["movie_sha256"]:
+                raise ValueError("movie changed before scoring")
+            samples.append((arm, target, movie, wall))
+    return args, records, samples
+
+
+def evaluate(directory, reference, reducer, receipt, planes=None, expected=None):
+    manifest = directory / "capture.jsonl"
+
+    def identities():
+        return digest(manifest), digest(reference), digest(reducer)
+
+    before = identities()
+    if expected is not None and before[0] != expected:
+        raise ValueError("capture digest differs from encoder host")
+    args, records, samples = read_capture(directory, reference)
+    if planes:
+        planes.mkdir()
+        shutil.copyfile(reference, planes / "original.i420")
+        if digest(planes / "original.i420") != before[1]:
+            raise ValueError("reference changed during copy")
+    points = []
+    screens = {}
+    with receipt.open("x") as output, tempfile.TemporaryDirectory(dir=receipt.resolve().parent) as td:
+        def emit(**data):
+            print(json.dumps(data, allow_nan=False), file=output, flush=True)
+
+        header = records[0]
+        header["sha256"]["reducer"] = before[2]
+        emit(**header, capture_sha256=before[0], model="vmaf_v0.6.1")
+        for record in records[1:-1]:
+            emit(**record)
+        for arm, target, movie, wall in samples:
+            retained = planes / f"{target}-{arm}.i420" if planes else None
+            result = score(movie, args, Path(td), retained)
+            if arm == "base":
+                control = result, wall
+            else:
+                screens[target] = screen(*control, result, wall)
+            emit(arm=arm, target=target, median_wall_us=wall, **result)
+            points.append(" ".join(map(str, [arm, target, result["video_bytes"], wall, *result["quality"]])))
+        # A clipped or nonmonotone BD curve must not erase the per-target evidence.
+        emit(same_target=screens)
+        report = subprocess.check_output([reducer.resolve(), "--wall-us"], text=True,
                                          input="\n".join(points) + "\n", timeout=30)
         summary = curves(report)
+        if before != identities():
+            raise ValueError("manifest, reference or reducer changed during scoring")
+        read_capture(directory, reference)  # Recheck every retained movie before completion.
         emit(complete=True, **summary)
         print(json.dumps(summary))
         if summary["hold"]:
             raise SystemExit(1)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = sys.argv[1] if sys.argv[1:2] in (["capture"], ["score"]) else "both"
+    if mode != "both":
+        parser.add_argument("mode", choices=[mode])
+    if mode == "score":
+        for name in ("directory", "reference", "reducer", "receipt"):
+            parser.add_argument(name, type=Path)
+        parser.add_argument("--capture-sha256", required=True)
+        parser.add_argument("--planes", type=Path, required=True)
+        args = parser.parse_args()
+        evaluate(args.directory.resolve(), args.reference, args.reducer, args.receipt,
+                 args.planes.resolve(), args.capture_sha256)
+        return
+    for name in ("software", "hardware"):
+        parser.add_argument(name, type=Path)
+    if mode == "both":
+        parser.add_argument("reducer", type=Path)
+    for name in ("project", "reference", "directory" if mode == "capture" else "receipt"):
+        parser.add_argument(name, type=Path)
+    parser.add_argument("--probe", required=True)
+    parser.add_argument("--comp", required=True)
+    parser.add_argument("--codec", choices=["h264", "hevc"], required=True)
+    parser.add_argument("--size", nargs=2, type=int, required=True)
+    parser.add_argument("--frames", type=int, required=True)
+    parser.add_argument("--kbps", nargs="+", type=int, required=True)
+    args = parser.parse_args()
+    if mode == "capture":
+        args.directory.mkdir()
+        capture(args, args.directory.resolve())
+        print("Capture only. Quality and speed remain unverified.", digest(args.directory / "capture.jsonl"))
+    else:
+        if args.receipt.exists():
+            parser.error("receipt already exists")
+        with tempfile.TemporaryDirectory(dir=args.receipt.resolve().parent) as td:
+            capture(args, Path(td))
+            evaluate(Path(td), args.reference, args.reducer, args.receipt)
 
 
 if __name__ == "__main__":
