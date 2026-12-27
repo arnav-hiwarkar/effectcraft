@@ -202,3 +202,17 @@ published bytes, chroma, temporal dips and worst frames. Hold on missing proof,
 unsupported input admitted, any fallback counted as success, or a local fitted
 regression. The existing numerical promotion threshold is 3× geometric mean
 speed per plane with no losing scene. A 10× claim needs its own measured regime.
+
+### Local transfer cost
+
+Run `python3 -B helpers/ffmpeg/pipe_cost.py` on Linux to compare a pipe
+with two shared slots written by pwrite. Each reader checksums every byte
+and acknowledges every picture. The sender checks the checksum against
+three alternating generations to catch premature slot reuse. One untimed
+picture precedes eight timed pictures, with five alternating-order pairs.
+JSON lines include every sample and the median wall and combined CPU
+milliseconds per frame. Both processes and the round trip count.
+Setup, conversion, rendering, encoding, pipelining and muxing are excluded.
+The formats describe payload size only. Scheduling can dominate the wall
+measurement. Retain the simpler pipe unless a paired cold export shows at
+least 5% whole-job savings and passes the movie and quality checks above.
