@@ -68,7 +68,7 @@ impl Words {
             return &self.buf;
         }
         // Rebind a fresh allocation only after comparing every widened sample.
-        if hold::same(frame, &self.buf) {
+        if recurrent::same_main(frame, &self.buf) {
             self.source = owner;
             log::debug!(target: "effectcraft_export", "HEVC still prior matched all widened input samples");
             return &self.buf;
@@ -185,6 +185,10 @@ impl CachedFrame {
         }
     }
 
+    fn matches_probe(&self, p: &Planes<u16>, probe: recurrent::Probe) -> bool {
+        self.probe == probe && self.changes.as_ref().is_none_or(|delta| delta.possible(p)) && self.matches(p)
+    }
+
     fn reconstruct<'a, 's>(&'a self, scratch: &'s mut changes::Scratch<'a>) -> &'s Planes<u16> {
         match &self.changes {
             Some(changes) => scratch.picture(&self.input, changes),
@@ -257,7 +261,7 @@ impl GopCache {
         if self.frames.len() >= self.interval as usize || last.changes.is_some() {
             return None;
         }
-        (std::ptr::eq(last.input.as_ref(), p) || (last.probe == recurrent::Probe::read(p) && last.matches(p))).then(|| Arc::clone(&last.input))
+        (std::ptr::eq(last.input.as_ref(), p) || last.matches_probe(p, recurrent::Probe::read(p))).then(|| Arc::clone(&last.input))
     }
 
     fn remember(&mut self, picture: HevcPlanes<'_>, packet: &Packet, budget: usize, source: Option<still::Source>) -> bool {
@@ -279,7 +283,7 @@ impl GopCache {
             .filter(|f| f.changes.is_none() && std::ptr::eq(f.input.as_ref(), p))
             .or_else(|| source.as_ref().and_then(|owner| self.bound_frame(owner)));
         let probe = bound.map_or_else(|| recurrent::Probe::read(p), |f| f.probe);
-        let held = bound.or_else(|| last.filter(|f| f.probe == probe && f.matches(p))).or_else(|| if tight { self.recurrent(p, probe) } else { None });
+        let held = bound.or_else(|| last.filter(|f| f.matches_probe(p, probe))).or_else(|| if tight { self.recurrent(p, probe) } else { None });
         let (input, changes) = if let Some(held) = held {
             (Arc::clone(&held.input), held.changes.clone())
         } else if let Some(first) = self.frames.first()
@@ -488,7 +492,7 @@ impl Hevc<'_> {
                     (gop.frames.len() < gop.interval as usize && last.changes.is_none()).then_some(&last.input)
                 });
                 if let Some(last) = last_full {
-                    if hold::same(&frame, last) {
+                    if recurrent::same_main(&frame, last) {
                         matched = Arc::clone(last);
                         log::debug!(target: "effectcraft_export", "HEVC still prior matched retained input");
                         HevcPlanes::Shared(&matched)
@@ -524,7 +528,7 @@ impl Hevc<'_> {
             && gop.frames.len() == gop.interval as usize
         {
             let pos = (index % gop.interval) as usize;
-            if gop.frames[pos].matches(p) {
+            if gop.frames[pos].matches_probe(p, recurrent::Probe::read(p)) {
                 return Ok(vec![gop.hit(pos, source)]);
             }
             // No progress call can interrupt this catch-up, so it watches the stop request.
