@@ -87,6 +87,11 @@ mod warm;
 /// Why stdout stopped taking output, once it has.
 static STDOUT_FAILED: std::sync::OnceLock<std::io::ErrorKind> = std::sync::OnceLock::new();
 
+// Linux reserves mimalloc for the dedicated export binary with its RSS guard.
+#[cfg(all(feature = "mimalloc-native", not(any(target_arch = "wasm32", target_os = "linux"))))]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// Write a line to stdout. Once that fails, later output is dropped but the command still
 /// finishes its work (a `run … --save` sequence isn't cut short). A reader that closes stdout
 /// early (`info --json | head`) has read what it wanted; any other failure is reported and makes

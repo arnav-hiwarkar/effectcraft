@@ -4,7 +4,14 @@
 
 ## Opt in
 
-The optional Cargo feature `mimalloc-export` adds the Linux executable `effectcraft-export-mi`. Only that executable installs mimalloc. The normal CLI stays on the system allocator even with all features enabled. The desktop, web build and warm workers retain their allocators. The experimental executable requires a positive system peak in KiB and accepts only a strict, unsegmented, one-shot `render --out` job. Missing, malformed or overflowing baselines are usage errors.
+The optional Cargo feature `mimalloc-export` adds the Linux executable `effectcraft-export-mi`. Only that Linux CLI executable installs mimalloc. The normal Linux CLI stays on the system allocator even with all features enabled. The experimental executable requires a positive system peak in KiB and accepts only a strict, unsegmented, one-shot `render --out` job. Missing, malformed or overflowing baselines are usage errors.
+
+The separate `mimalloc-native` feature selects the allocator for the desktop
+application or the ordinary CLI outside Linux. Linux desktop builds can also
+opt in. This switch affects the entire process, including long-lived workers.
+These builds lack the one-shot Linux peak guard. Track peak and retained
+memory across repeated jobs before considering any default change. Web builds
+and default builds retain their existing allocators.
 
 For a future paired run, build both executables together and give each a fresh output path. The example uses a shell and jq to transfer the successful baseline.
 

@@ -1,5 +1,5 @@
-//! The only executable which changes the allocator. Even an all-features
-//! build keeps the ordinary CLI and its long-lived workers on the system heap.
+//! The only Linux CLI executable which changes the allocator. Even an all-features
+//! build keeps the ordinary Linux CLI and its workers on the system heap.
 
 #[cfg(target_os = "linux")]
 #[path = "main.rs"]
