@@ -14,7 +14,11 @@ from x265_splice import ffmpeg, frame_hashes, require, run, verify_clock
 FPS = 30
 GROUPS = 12
 # Reorder two halves, dropping the first second of each.
-CUTS = [(7, 12), (1, 6)]
+ALIGNED = [(210, 360), (30, 180)]
+TRIMMED = [(216, 360), (30, 180)]
+# Dialogue, cutaway, return to speaker, then a second insert.
+INTERCUT = [(4, 120), (248, 300), (127, 240), (312, 360)]
+MONTAGE = [(n, n + 15) for n in range(0, GROUPS * FPS, 15)]
 ENCODE = ("-c:v", "libx264", "-threads", "1", "-preset", "veryfast", "-crf", "18",
           "-g", str(FPS), "-bf", "0", "-sc_threshold", "0", "-colorspace", "bt709",
           "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv")
@@ -31,15 +35,43 @@ def census(spans):
     return dict(copied=copied, total=total)
 
 
-def inspect(work, movie, count, head=0):
+def eligibility(spans):
+    """Whole-edit policy. A partial tail needs a different, untested bridge."""
+    counts = census(spans)
+    require(counts["total"], "empty edit")
+    if any(end % FPS for _, end in spans):
+        route = "refuse_tail"
+    elif any(end - start < FPS for start, end in spans):
+        route = "refuse_no_group"
+    elif any(start % FPS for start, _ in spans):
+        route = "experimental_bridge"
+    else:
+        route = "aligned"
+    return dict(total=counts["total"], intact=counts["copied"], route=route)
+
+
+def edit_mix():
+    jobs = dict(intercut=INTERCUT, dialogue=[(8, 141), (171, 349)],
+                selects=[(240, 330), (0, 150), (180, 240)],
+                jump_cuts=[(4, 30), (43, 60), (76, 90), (100, 120)],
+                montage=MONTAGE)
+    rows = {name: eligibility(spans) for name, spans in jobs.items()}
+    total = sum(row["total"] for row in rows.values())
+    aligned = sum(row["intact"] for row in rows.values() if row["route"] == "aligned")
+    bridge = sum(row["intact"] for row in rows.values()
+                 if row["route"] == "experimental_bridge")
+    return dict(jobs=rows, total=total, aligned_only=aligned, including_bridge=aligned + bridge)
+
+
+def inspect(work, movie, count, groups=None):
     fields = ("stream=codec_name,width,height,pix_fmt,color_range,color_space,color_transfer,"
               "color_primaries,extradata_hash,time_base,duration_ts:"
               "packet=pts,dts,duration,flags,data_hash")
     data = json.loads(run(work, "ffprobe", "-v", "error", "-show_entries", fields,
                           "-show_data_hash", "sha256", "-of", "json", movie).stdout)
     verify_clock(data, FPS, count, count, [1] * count)
-    for packet in data["packets"][head::FPS]:
-        require("K" in packet["flags"], "missing group start")
+    for index in range(0, count, FPS) if groups is None else groups:
+        require("K" in data["packets"][index]["flags"], "missing group start")
     entry, = data["streams"]
     entry.pop("duration_ts")
     require(entry.get("extradata_hash") and entry["codec_name"] == "h264", "missing AVC config")
@@ -50,91 +82,117 @@ def admit(expected, actual):
     require(expected == actual, "sample description mismatch")
 
 
-def edit(work, head=False):
-    lines = ["file head.mp4"] if head else []
-    for i, (start, end) in enumerate(CUTS):
-        start += int(head and i == 0)
-        lines.extend(["file source.mp4", f"inpoint {start}", f"outpoint {end}"])
-    (work / "edit.txt").write_text("\n".join(lines) + "\n")
-
-
 def digest(path):
     with path.open("rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
-def deliver(work, name, trim, entry, original, *, transform="null"):
+def recipe(spans):
+    """Read from sync points, then drop unwanted frames in the decoded arm."""
+    lines, keep = [], []
+    offset = 0
+    for start, end in spans:
+        sync = start - start % FPS
+        lines.extend(["file source.mp4", f"inpoint {sync // FPS}", f"outpoint {end // FPS}"])
+        keep.append(f"between(n,{offset + start - sync},{offset + end - sync - 1})")
+        offset += end - sync
+    return lines, "select='" + "+".join(keep) + "',setpts=N/FRAME_RATE/TB"
+
+
+def deliver(work, name, spans, entry, original, *, transform="null"):
     start = perf_counter()
+    route = eligibility(spans)["route"]
+    require(not route.startswith("refuse"), route)
     movie = work / f"{name}.mp4"
     if name == "fresh":
-        edit(work)
-        ffmpeg(work, *CONCAT, "-vf", f"trim=start_frame={trim},setpts=PTS-STARTPTS,{transform}",
-               *ENCODE, movie)
+        lines, filters = recipe(spans)
+        args = ("-vf", f"{filters},{transform}", *ENCODE)
     else:
         require(transform == "null", "picture transform")
         require(digest(work / "source.mp4") == original, "source changed")
-        if trim:
-            # Encode only the remainder of the first GOP. Never rewrite headers.
-            ffmpeg(work, "-y", "-ss", str(CUTS[0][0]), "-i", "source.mp4",
-                   "-vf", f"trim=start_frame={trim}:end_frame={FPS},setpts=PTS-STARTPTS",
-                   *ENCODE, "head.mp4")
-            head, _ = inspect(work, "head.mp4", FPS - trim)
-            admit(entry, head)
-        edit(work, bool(trim))
-        ffmpeg(work, *CONCAT, "-c:v", "copy", movie)
+        lines = []
+        for i, (first, end) in enumerate(spans):
+            group, trim = divmod(first, FPS)
+            if trim:
+                head = f"head{i}.mp4"
+                ffmpeg(work, "-y", "-ss", str(group), "-i", "source.mp4",
+                       "-vf", f"trim=start_frame={trim}:end_frame={FPS},setpts=PTS-STARTPTS",
+                       *ENCODE, head)
+                actual, _ = inspect(work, head, FPS - trim)
+                admit(entry, actual)
+                lines.append(f"file {head}")
+                group += 1
+            lines.extend(["file source.mp4", f"inpoint {group}", f"outpoint {end // FPS}"])
+        args = ("-c:v", "copy")
+    (work / "edit.txt").write_text("\n".join(lines) + "\n")
+    ffmpeg(work, *CONCAT, *args, movie)
     return movie, perf_counter() - start
 
 
-def verify(work, movie, entry, packets, pictures, trim):
-    # The short first group shifts all later sync positions.
-    head = FPS - trim if trim else 0
-    count = len(pictures) - trim
-    actual, hashes = inspect(work, movie, count, head)
+def verify(work, movie, entry, packets, pictures, spans):
+    expected, copied, seeks, groups = [], [], set(), []
+    for i, (start, end) in enumerate(spans):
+        seeks.add(len(expected))
+        head = -start % FPS
+        if head:
+            groups.append(len(expected))
+            frames = frame_hashes(work, f"head{i}.mp4")
+            require(len(frames) == head, "head length changed")
+            expected.extend(frames)
+        offset = len(expected)
+        seeks.add(offset)
+        groups.extend(range(offset, offset + end - start - head, FPS))
+        copied.extend(enumerate(range(start + head, end), offset))
+        expected.extend(pictures[start + head:end])
+    actual, hashes = inspect(work, movie, len(expected), groups)
     admit(entry, actual)
-    decoded = frame_hashes(work, movie)
-    require(len(decoded) == count and decoded[head:] == pictures[trim + head:],
-            "copied pictures changed")
-    require(hashes[head:] == packets[trim + head:], "copied packets changed")
-    if head:
-        require(decoded[:head] == frame_hashes(work, "head.mp4"), "head decode changed")
-    for index in (head, (CUTS[0][1] - CUTS[0][0]) * FPS - trim):
+    require(frame_hashes(work, movie) == expected, "joined pictures changed")
+    require(all(hashes[j] == packets[n] for j, n in copied), "copied packets changed")
+    for index in sorted(seeks):
         seek = ffmpeg(work, "-ss", str(index / FPS), "-i", movie, "-frames:v", "1",
                       "-f", "framehash", "-")
-        require(seek.stdout.strip().endswith(decoded[index]), "independent seek differs")
+        require(seek.stdout.strip().endswith(expected[index]), "independent seek differs")
+    return len(copied)
 
 
-def seam_psnr(work, trim, movie):
-    # Both arms compared to the same decoded donor, including the first
-    # copied frame. Force a common clock before framesync.
-    edit(work)
-    stop = FPS - trim + 1
+def seam_psnr(work, spans, movie):
+    lines, filters = recipe(spans)
+    (work / "edit.txt").write_text("\n".join(lines) + "\n")
     ffmpeg(work, *CONCAT, "-i", movie, "-filter_complex",
-           f"[0:v]trim=start_frame={trim}:end_frame={FPS + 1},setpts=PTS-STARTPTS[ref];"
-           f"[1:v]trim=end_frame={stop},setpts=PTS-STARTPTS[out];"
-           "[out][ref]psnr=stats_file=quality.txt:shortest=1", "-f", "null", "-")
+           f"[0:v]{filters}[ref];[1:v][ref]psnr=stats_file=quality.txt:shortest=1",
+           "-f", "null", "-")
     lines = (work / "quality.txt").read_text().splitlines()
-    require(len(lines) == stop, "incomplete seam comparison")
-    return [float(line.split("psnr_avg:")[1].split()[0]) for line in lines]
+    require(len(lines) == census(spans)["total"], "incomplete seam comparison")
+    scores = [float(line.split("psnr_avg:")[1].split()[0]) for line in lines]
+    offset = 0
+    for start, end in spans:
+        head = -start % FPS
+        if head:
+            yield scores[offset:offset + head + 1]
+        offset += end - start
 
 
-def screen(work, trim, entry, original, packets, pictures):
+def screen(work, spans, entry, original, packets, pictures):
     rows = []
     for i in range(3):
         row = {}
         for name in (("fresh", "copy") if i % 2 == 0 else ("copy", "fresh")):
-            movie, row[name] = deliver(work, name, trim, entry, original)
+            movie, row[name] = deliver(work, name, spans, entry, original)
             row[name + "_bytes"] = movie.stat().st_size
             if name == "copy":
-                verify(work, movie, entry, packets, pictures, trim)
+                row["verified_copied"] = verify(work, movie, entry, packets, pictures, spans)
             else:
-                inspect(work, movie, len(pictures) - trim)
-        if trim and i == 0:
-            fresh = seam_psnr(work, trim, "fresh.mp4")
-            linked = seam_psnr(work, trim, "copy.mp4")
-            require(all(math.isfinite(v) for v in fresh), "invalid reference score")
-            require(all(math.isfinite(v) for v in linked[:-1]) and linked[-1] == math.inf,
-                    "unexpected bridge or first copied picture score")
-            row["max_seam_loss_db"] = max(a - b for a, b in zip(fresh, linked, strict=True))
+                inspect(work, movie, census(spans)["total"])
+        if i == 0 and any(start % FPS for start, _ in spans):
+            losses = []
+            for fresh, linked in zip(seam_psnr(work, spans, "fresh.mp4"),
+                                     seam_psnr(work, spans, "copy.mp4"), strict=True):
+                require(all(math.isfinite(v) for v in fresh), "invalid reference score")
+                require(all(math.isfinite(v) for v in linked[:-1]) and linked[-1] == math.inf,
+                        "unexpected bridge or first copied picture score")
+                losses.append(max(a - b for a, b in zip(fresh, linked, strict=True)))
+            row["seam_losses_db"] = losses
+            row["max_seam_loss_db"] = max(losses)
         for name in ("fresh", "copy"):
             (work / f"{name}.mp4").unlink()
         rows.append(row)
@@ -150,19 +208,14 @@ def main(work, size):
     capture = perf_counter() - start
     pictures = frame_hashes(work, "source.mp4")
     require(len(pictures) == len(packets), "source decode count")
-    indices = [n for a, b in CUTS for n in range(a * FPS, b * FPS)]
-    aligned = [(a * FPS, b * FPS) for a, b in CUTS]
-    trimmed = [(aligned[0][0] + 6, aligned[0][1]), aligned[1]]
-    short = [(n, n + 15) for n in range(0, GROUPS * FPS, 15)]
-    result = dict(size=size, capture_s=capture, aligned=census(aligned), trimmed=census(trimmed),
-                  short=census(short))
-    for name, trim in (("aligned", 0), ("trimmed", 6)):
-        result[name].update(screen(work, trim, entry, original,
-                                   [packets[i] for i in indices], [pictures[i] for i in indices]))
+    result = dict(size=size, capture_s=capture, short=census(MONTAGE), modelled_mix=edit_mix())
+    for name, spans in (("aligned", ALIGNED), ("trimmed", TRIMMED), ("intercut", INTERCUT)):
+        result[name] = census(spans)
+        result[name].update(screen(work, spans, entry, original, packets, pictures))
     if sys.platform == "linux":
         import resource
         result["max_child_rss_kib"] = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-    loss = result["trimmed"]["pairs"][0]["max_seam_loss_db"]
+    loss = max(result[key]["pairs"][0]["max_seam_loss_db"] for key in ("trimmed", "intercut"))
     result["bridge_quality_veto"] = loss > 0.5
     print(json.dumps(result, indent=2, allow_nan=False))
 
