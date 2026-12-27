@@ -130,3 +130,39 @@ receipt preserves every score, movie and frame digests, reference and reducer
 hashes, and the average and worst local rate deltas. Require the final
 completion record. Preserve app, encoder, model/tool versions and proof of
 the common source separately. Quality results never authorize a speedup.
+
+### Hardware crossover at equal decoded quality
+
+Run one composition per receipt. Use an independent pre-encode 30 fps I420
+reference, limited-range BT.709, and a fixed project with immutable external
+assets. Supply two builds of the hardware_export example with the receipt
+interface in this change. Using the same executable twice isolates encoder
+selection. A comparison to 0.27.1 requires an independently identified
+baseline build carrying the equivalent measurement interface. The script
+cannot establish source provenance from a binary hash. Keep build manifests,
+driver identity, CPU policy, reference provenance and tool versions alongside
+the results. Use the patched software build for a calibration comparison.
+
+```sh
+python3 bench/export-pair/hardware_rd.py /path/sw/hardware_export /path/hw/hardware_export \
+  /path/main10-bd scene.ec source.i420 trial.jsonl --comp Comp --codec hevc \
+  --probe nvenc-probe=/absolute/path/to/bridge --size 1920 1080 --frames 300 \
+  --kbps 1000 2000 3000 4500 6000 9000 12000 18000
+```
+
+Requires NumPy, ffprobe and ffmpeg with libvmaf. Each rate runs five ABBA
+blocks. The clock includes process launch, project load, probing, rendering,
+encoding, finalization and exit. Hashing and independent scoring occur outside
+the clock. Each arm must produce a stable movie hash at each target, so one
+full decode covers all ten timed samples. Nondeterministic muxers or drivers
+can yield inconclusive trials even when the pictures are valid.
+
+The reducer interpolates median process wall time and actual video bytes on
+each shared quality interval. It requires four measured points per arm inside
+each interval. The five metrics are Y, U and V PSNR, VMAF and the mean of
+the worst 5% of VMAF frames. A missing completion row means inconclusive.
+Exit 1 with completed results holds any curve above +2% BD-rate, below 1.5x
+mean speed or above 5% worst local wall regression. The tenfold flag requires
+at least 10x speed throughout every interval on this scene. These are fitted
+ratios of measured points. They cannot authorize automatic hardware selection
+or establish independent seek, engine identity or broad-corpus performance.
