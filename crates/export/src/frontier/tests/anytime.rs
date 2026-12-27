@@ -347,7 +347,7 @@ fn recurring_proxy_declines_motion_blur_broken_mattes_and_unfunded_retention() {
     let mut scene = matte_loop();
     let output = OutputModule::for_format(OutputFormat::Uncompressed);
     let settings = RenderSettings { resolution: 0.5, ..Default::default() };
-    let eligible = |scene, budget| {
+    let eligible = |scene: &(Project, ItemId), budget| {
         let mut request = pass(scene, &settings, &output, "loop.mov");
         request.job.options.cache_budget = budget;
         Cycle::new(&crate::Cx::new(&request.job), || true).is_some()

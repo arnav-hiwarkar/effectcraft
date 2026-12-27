@@ -78,7 +78,7 @@ impl Cx<'_> {
 mod tests {
     use super::*;
     use effectcraft_color::Label;
-    use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+    use effectcraft_project::render_queue::{Channels, OutputFormat, OutputModule, RenderSettings};
     use effectcraft_project::{ItemKind, Keyframe, LayerSource, Project, Value, build};
     use effectcraft_render::NoFootage;
     use effectcraft_time::FrameRate;
