@@ -84,6 +84,27 @@ impl HardwareRequest {
         self.configuration(config, reorder, false).map(drop)
     }
 
+    /// Quantiser requested by the explicit offline SVT pipe, in CRF units.
+    pub fn offline_av1_crf(&self) -> Option<u8> {
+        use effectcraft_project::render_queue::VideoCodecOptions;
+        let quality = self.quality.filter(|q| (1..=100).contains(q))?;
+        let index = VideoCodecOptions { quality, ..Default::default() }.av1_qindex();
+        (self.codec == HardwareCodec::Av1 && self.bit_depth == 8).then_some(((u16::from(index) + 2) / 4).clamp(1, 63) as u8)
+    }
+
+    /// The host and admission validator must agree on the full trial.
+    pub fn reordered_av1_trial(self) -> std::result::Result<Self, String> {
+        let movie = self;
+        if movie.codec != HardwareCodec::Av1 || movie.frames < 33 || !(33..=100_000).contains(&movie.keyint) || movie.rate.contains(&0) {
+            return Err("reordered AV1 needs a key and two complete 16-frame groups".into());
+        }
+        if movie.frames <= u64::from(movie.keyint) {
+            return Ok(HardwareRequest { frames: movie.frames.min(65), ..movie });
+        }
+        let keyint = movie.keyint.min(64);
+        Ok(HardwareRequest { frames: u64::from(keyint) + 1, keyint, ..movie })
+    }
+
     /// Use the same HEVC luma QP as the built-in encoder. A bitrate
     /// request has no such target, even if a quality slider is populated.
     pub fn hevc_cqp(&self) -> Option<u8> {
@@ -322,6 +343,12 @@ pub trait HardwareJob: Send {
     fn no_input_dispatched(&self) -> bool {
         false
     }
+    /// Completed disposable trial and requested CRF. Transfer the checked
+    /// sequence and geometry once, without retaining the trial payloads.
+    fn take_offline_av1_trial(&mut self) -> Option<(u8, Box<ReorderedAv1>)> {
+        None
+    }
+
     /// True only for an explicit software recipe requiring grain signaling.
     /// Never infer this permission from the encoder's bytes.
     fn av1_film_grain(&self) -> bool {
@@ -742,7 +769,27 @@ pub(crate) struct Hardware<'a> {
 impl<'a> Hardware<'a> {
     fn new(mut job: Box<dyn HardwareJob + 'a>, r: &HardwareRequest, codes: Codes, render: BitDepth) -> std::result::Result<Hardware<'a>, String> {
         let cqp = job.fixed_luma_qp();
-        if r.quality.is_some() && !job.uses_hardware_api() {
+        let offline = if let Some((crf, mut trial)) = job.take_offline_av1_trial() {
+            if job.uses_hardware_api()
+                || job.accepts_surface()
+                || job.reorder() != 0
+                || cqp.is_some()
+                || job.av1_film_grain()
+                || job.av1_superres_denom().is_some()
+                || job.av1_card_period().is_some()
+            {
+                job.reject("conflicting offline AV1 controls");
+                return Err("conflicting offline AV1 controls".into());
+            }
+            if let Err(why) = trial.admit(r, crf, job.codec_config()) {
+                job.reject(&why);
+                return Err(why);
+            }
+            Some(trial)
+        } else {
+            None
+        };
+        if r.quality.is_some() && !job.uses_hardware_api() && offline.is_none() {
             let proof = job.intra_qp_probe().filter(|_| cqp.is_some()).ok_or_else(|| "missing fixed-QP software trial".to_string());
             if let Err(why) = proof.and_then(|idr| r.validate_intra_qp(job.codec_config(), idr)) {
                 job.reject(&why);
@@ -794,6 +841,7 @@ impl<'a> Hardware<'a> {
         };
         tag_nclx_limited(&mut entry, codes);
         let mut samples = Samples::new(r, reorder);
+        samples.offline = offline;
         if let Some(period) = job.av1_card_period() {
             if r.codec != HardwareCodec::Av1
                 || r.bit_depth != 8
@@ -898,6 +946,12 @@ impl Hardware<'_> {
         let first = self.samples.taken == 0;
         let checked = self.samples.check(packets).and_then(|packets| {
             for (i, packet) in packets.iter().enumerate() {
+                if self.samples.offline.is_some() {
+                    // Samples::one already verified every coded reference,
+                    // repeat slot and sequence against the trial.
+                    self.readback.charge(packet.data.len())?;
+                    continue;
+                }
                 let keep_prior = self.samples.reorder > 0 && (!first || i != 0);
                 let slice =
                     self.headers.parse(&packet.data, &mut self.readback, self.cqp, keep_prior).map_err(|why| format!("invalid video slice header: {why}"))?;
@@ -1316,6 +1370,7 @@ pub fn av1_sample_is_key(sample: &[u8]) -> std::result::Result<bool, String> {
 /// whether the picture is right): each is one picture of whole NAL units, they are in decoding order a
 /// frame apart, and every submitted frame comes back exactly once.
 struct Samples {
+    offline: Option<Box<ReorderedAv1>>,
     codec: HardwareCodec,
     den: i64,
     reorder: i64,
@@ -1334,6 +1389,7 @@ impl Samples {
     fn new(r: &HardwareRequest, reorder: u32) -> Samples {
         let (den, keyint) = (i64::from(r.rate[1]), i64::from(r.keyint));
         Samples {
+            offline: None,
             codec: r.codec,
             den,
             reorder: i64::from(reorder),
@@ -1354,7 +1410,11 @@ impl Samples {
     fn one(&mut self, p: HardwarePacket) -> std::result::Result<Packet, String> {
         let n = self.taken;
         let wrong = |why: String| format!("the hardware encoder's sample {n} is not usable: {why}");
-        let key = picture(self.codec, &p.data).map_err(wrong)?;
+        let key = match &mut self.offline {
+            Some(state) => state.push(&p.data),
+            None => picture(self.codec, &p.data),
+        }
+        .map_err(wrong)?;
         if key != p.key {
             return Err(wrong("it is marked as a key frame and holds none, or the other way round".into()));
         }
@@ -1398,6 +1458,9 @@ impl Samples {
     }
 
     fn complete(&self) -> std::result::Result<(), String> {
+        if self.offline.as_ref().is_some_and(|state| !state.complete()) {
+            return Err("incomplete offline AV1 movie".into());
+        }
         if self.taken as u64 == self.submitted {
             return Ok(());
         }

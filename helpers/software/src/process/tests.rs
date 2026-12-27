@@ -13,6 +13,30 @@ fn packet(index: u32, started: u32) -> Event<I420> {
 }
 
 #[test]
+fn offline_svt_refuses_the_last_picture_credit_even_when_write_slots_recycle() -> io::Result<()> {
+    let request = Request { provider: Provider::SvtAv1Offline(19), target_kbps: 0, ..request(WINDOW + 1) };
+    let slots = Slots::reusable(request, (3 * request.width * request.height) as usize)?;
+    let mut receipt = DrainReceipt::new(request, [0; 32], slots.usage);
+    let (input, frames) = mpsc::sync_channel(1);
+    let result = pump(
+        input,
+        || frames.try_recv().map(Event::Written).map_err(io::Error::other),
+        &mut receipt,
+        &AtomicBool::new(false),
+        slots.free,
+        |index, frame| {
+            frame.pts = u64::from(index) * u64::from(request.fps_den);
+            Ok(())
+        },
+        |_| panic!("a blocked encoder cannot release packets"),
+    );
+    assert!(result.unwrap_err().to_string().contains("pipe window"));
+    assert_eq!(receipt.peak_outstanding, WINDOW);
+    assert_eq!(receipt.packets, 0);
+    Ok(())
+}
+
+#[test]
 fn delayed_output_recycles_slots_without_releasing_picture_credits() -> io::Result<()> {
     let request = request(WINDOW + 1);
     let budget = (3 * request.width * request.height) as usize;

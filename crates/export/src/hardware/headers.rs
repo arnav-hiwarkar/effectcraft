@@ -21,6 +21,11 @@ pub(super) struct Readback {
 }
 
 impl Readback {
+    pub(super) fn charge(&mut self, bytes: usize) -> Result<(), String> {
+        self.bytes = self.bytes.checked_add(bytes as u64).ok_or("video sample size overflow")?;
+        Ok(())
+    }
+
     fn slice(&mut self, qp: i32) {
         let (min, max) = self.range.unwrap_or((qp, qp));
         self.range = Some((min.min(qp), max.max(qp)));
@@ -159,7 +164,7 @@ impl Headers {
         if cqp.is_some() && !matches!(self, Self::Hevc { .. }) {
             return Err("fixed luma QP requires HEVC".into());
         }
-        output.bytes = output.bytes.checked_add(rest.len() as u64).ok_or("video sample size overflow")?;
+        output.charge(rest.len())?;
         if let Self::Av1 { sequence, geometry } = self {
             obu::validate(sequence, rest)?;
             return geometry.sample(rest).map(|()| None);

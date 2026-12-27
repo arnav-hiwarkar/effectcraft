@@ -1,6 +1,6 @@
 # Offline reordered AV1 trial
 
-**Unmeasured.** Keep every existing helper on its strict packet path.
+**Unmeasured.** Existing low-delay helpers keep their strict packet path.
 The Linux `reordered_av1_trial` planner needs a clean key followed by
 two complete 16-picture groups. It refuses movies or key intervals
 shorter than 33. It preserves a single group's requested spacing or
@@ -29,3 +29,30 @@ configuration, rejection of truncation at every packet, and exact
 frame hashes after MP4 remux and every key seek with both decoders.
 Any mismatch holds the route. This exercise leaves production provider
 selection, bitrate admission and hardware defaults unchanged.
+
+## Explicit offline quality export
+
+**Unmeasured, Linux, opt-in.** Select
+`--video-helper svt-av1-offline@sha256:HEX=/opt/bin/SvtAv1EncApp` with
+8-bit limited BT.709 AV1, `--rate-control quality --video-quality 70`,
+at least 33 pictures and a key interval of at least 33. No discovery, automatic activation or shared
+memory. The existing AV1 quality curve supplies the quantiser index.
+Divide by four and round to the nearest integer for the requested CRF. For example quality 70
+requests CRF 19. This setting cannot establish equal perceptual quality.
+
+The pinned pipe requests preset 10, random access, three hierarchy
+levels, zero lookahead, no overlays and closed refresh. The trial and
+movie both stop if outstanding pipe pictures reach 32. A completed
+trial transfers its checked sequence, geometry, clock and quality to
+Export. Reset all repeat slots before the movie. Every live temporal
+unit must match that sequence, the key schedule and local sample grid.
+Declines before submission allow fallback. A failure after dispatch
+aborts the staged movie. Check the receipt for selection, requested
+CRF and peak outstanding pictures. Pipe occupancy includes scheduling
+and buffering and cannot establish actual encoder memory consumption.
+
+Before promotion require independent decoder agreement and key seeks,
+60 or more 4K frames within the memory budget, at least 25% fewer bytes
+by geometric mean at matched quality against low-delay SVT, no larger
+scene, and a whole-export win against patched Craft. Report stock
+0.27.1 separately. No result on those gates is claimed here.

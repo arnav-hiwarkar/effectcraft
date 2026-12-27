@@ -22,6 +22,9 @@ use std::sync::atomic::AtomicBool;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Provider {
     SvtAv1P10,
+    /// Explicit quality-only pipe. Hidden references require a separate
+    /// full Export trial and a stateful sample validator.
+    SvtAv1Offline(u8),
     /// Request palette and intra block copy search for a graphics span.
     SvtAv1P10Screen,
     /// Experimental denoise and decoder-side grain synthesis on noisy footage.
@@ -105,7 +108,7 @@ pub struct Request {
     pub fps_num: u32,
     pub fps_den: u32,
     pub frames: u32,
-    /// Zero only for fixed-QP HEVC.
+    /// Zero for fixed-QP HEVC or offline AV1 CRF.
     pub target_kbps: u32,
     /// The most frames from one key picture to the next.
     pub keyint: u32,
@@ -193,7 +196,11 @@ impl Request {
         if !(1..=10_000_000).contains(&self.frames) {
             return Err(invalid("expected 1..10000000 frames"));
         }
-        if let Some(qp) = self.provider.fixed_qp() {
+        if let Provider::SvtAv1Offline(crf) = self.provider {
+            if !(1..=63).contains(&crf) || self.target_kbps != 0 || self.frames < 33 || self.keyint < 33 {
+                return Err(invalid("offline SVT requires CRF 1..63, no bitrate, and at least 33 frames per trial"));
+            }
+        } else if let Some(qp) = self.provider.fixed_qp() {
             if self.target_kbps != 0 || qp > 51 || self.keyint != 1 {
                 return Err(invalid("fixed HEVC needs QP 0..51, no bitrate and all IDRs"));
             }

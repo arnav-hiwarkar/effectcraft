@@ -84,6 +84,9 @@ impl Software {
         if loop_seed && digest.is_none() {
             return Some(Err("the experimental loop helper requires @sha256:HEX".into()));
         }
+        if name == "svt-av1-offline" && digest.is_none() {
+            return Some(Err("offline SVT requires @sha256:HEX".into()));
+        }
         let scene_grain = name == "svt-av1-scene-grain";
         if (shared.is_some() || scene_grain || matches!(name.as_str(), "svt-av1-grain8" | "svt-av1-scene")) && digest.is_none() {
             return Some(Err("the experimental SVT helper requires @sha256:HEX".into()));
@@ -114,6 +117,8 @@ impl Software {
             // Share the existing SVT input validation. Only the CLI uses its argv.
             _ if shared.is_some() => Provider::SvtAv1P10,
             "svt-av1" => Provider::SvtAv1P10,
+            // Unresolved until request_with_budget receives the quality.
+            "svt-av1-offline" => Provider::SvtAv1Offline(0),
             "svt-av1-scene" => Provider::SvtAv1P10Screen,
             // Prove grain signalling on a synthetic trial at level 8. The
             // scene recipe must reselect its live level from actual input.
@@ -185,6 +190,7 @@ impl Software {
         }
         match self.provider {
             Provider::SvtAv1P10 => "SVT-AV1",
+            Provider::SvtAv1Offline(_) => "SVT-AV1 offline (experimental P10 random access, changes pixels)",
             Provider::SvtAv1P10Screen => "SVT-AV1 P10 (experimental scene selection)",
             Provider::SvtAv1P10Grain8 => "SVT-AV1 P10 (experimental denoise + film grain 8 requested, changes pixels)",
             Provider::SvtAv1SceneGrain(_) => "SVT-AV1 P10 (experimental scene grain, changes pixels)",
@@ -223,7 +229,11 @@ impl Software {
         if r.bit_depth != depth {
             return Err(format!("takes {depth}-bit pictures only"));
         }
-        let provider = if self.holds {
+        let offline = matches!(self.provider, Provider::SvtAv1Offline(_));
+        let provider = if offline {
+            r.reordered_av1_trial()?;
+            Provider::SvtAv1Offline(r.offline_av1_crf().ok_or("offline SVT needs an 8-bit AV1 quality request")?)
+        } else if self.holds {
             Provider::KvazaarHevcFixed(r.hevc_cqp().ok_or("held HEVC needs a quality request")?)
         } else if r.quality.is_some() {
             return Err("takes a bitrate only".into());
@@ -240,7 +250,7 @@ impl Software {
             fps_num: r.rate[0],
             fps_den: r.rate[1],
             frames: u32::try_from(r.frames).map_err(|_| "cannot take so many frames".to_string())?,
-            target_kbps: if self.holds { 0 } else { r.bitrate_kbps },
+            target_kbps: if self.holds || offline { 0 } else { r.bitrate_kbps },
             keyint: r.keyint,
             threads,
         };
@@ -324,7 +334,7 @@ impl Software {
             None => std::fs::File::open(&self.program).and_then(|mut f| digest(&mut f)).map_err(|_| declined("its program cannot be read".into()))?,
         };
         let replay_grant = if self.loop_seed { aom_loop::reserve(request)? } else { None };
-        let Trial { config, coded_width, frames, samples, groups, probe } = self.trial(request, sha256, r, by, stop)?;
+        let Trial { config, coded_width, frames, samples, groups, probe, offline } = self.trial(request, sha256, r, by, stop)?;
         let first = if self.loop_seed { Request { frames: request.keyint, ..request } } else { request };
         let stream = if self.scene_grain {
             Session::AwaitingScene { request, program: self.program.clone(), sha256 }
@@ -347,16 +357,20 @@ impl Software {
         let scale = self
             .fixed_denom()
             .map_or_else(String::new, |d| format!(", trial signalled 8/{d}, coded {coded_width}×{}, output {}×{}", r.height, r.width, r.height));
-        let rate = match request.provider.fixed_qp() {
-            Some(qp) => format!("fixed luma QP {qp}, up to two exact picture states eligible"),
-            None => format!("{} kbps requested", request.target_kbps),
+        let rate = match (request.provider, request.provider.fixed_qp()) {
+            (Provider::SvtAv1Offline(crf), _) => {
+                format!("CRF {crf} requested, 3 hierarchical levels, no lookahead or overlays, {} logical processors requested", request.threads)
+            }
+            (_, Some(qp)) => format!("fixed luma QP {qp}, up to two exact picture states eligible"),
+            _ => format!("{} kbps requested", request.target_kbps),
         };
         let description = format!(
             "{} (installed software encoder, sha256 {} {verified}), {rate}, trial of {frames} frames passed{timing}{parallel}{scale}{scene}{earlier}",
             name,
             hex(&sha256),
         );
-        let job = Job { stream, config, stop, description, den: i64::from(request.fps_den), samples, groups, probe, quality: r.quality, rejected: false };
+        let job =
+            Job { stream, config, stop, description, offline, den: i64::from(request.fps_den), samples, groups, probe, quality: r.quality, rejected: false };
         if self.loop_seed {
             return Ok(aom_loop::wrap(job, request, self.program.clone(), sha256, replay_grant));
         }
@@ -370,11 +384,33 @@ impl Software {
             Failure::Late => HardwareRefusal::Declined("its trial timed out".into()),
             Failure::Io(e) => HardwareRefusal::Declined(format!("its trial failed: {e}")),
         };
-        let request = trial_request(whole);
+        let plan = if matches!(whole.provider, Provider::SvtAv1Offline(_)) { Some(r.reordered_av1_trial().map_err(declined)?) } else { None };
+        let request = match plan {
+            Some(trial) => Request { frames: trial.frames as u32, keyint: trial.keyint, ..whole },
+            None => trial_request(whole),
+        };
         let limits = Limits { stop, by: Some(by) };
         let mut stream = Stream::start(request, self.program.clone(), sha256).map_err(|e| declined(format!("could not start: {e}")))?;
         let luma = (request.width * request.height) as usize;
         let mut packets = Vec::new();
+        let mut state: Option<Box<effectcraft_export::ReorderedAv1>> = None;
+        // Discard a checked offline trial packet immediately. Retaining 65
+        // compressed frames until admission could dwarf the raw slot budget.
+        let mut accept = |batch: Vec<Packet>| -> Result<(), HardwareRefusal> {
+            if let Some(plan) = &plan {
+                for packet in batch {
+                    let sample = av1_sample(&packet.bytes);
+                    if let Some(check) = &mut state {
+                        check.push(sample).map_err(declined)?;
+                    } else {
+                        state = Some(Box::new(effectcraft_export::ReorderedAv1::start(plan, sample).map_err(declined)?));
+                    }
+                }
+            } else {
+                packets.extend(batch);
+            }
+            Ok(())
+        };
         for i in 0..request.frames {
             // A bar that moves over grey: enough for predicted frames to hold something.
             stream
@@ -393,9 +429,21 @@ impl Software {
                     frame.v.resize(request.chroma_samples(), 128);
                 })
                 .map_err(failed)?;
-            packets.extend(stream.ready().map_err(failed)?);
+            accept(stream.ready().map_err(failed)?)?;
         }
-        packets.extend(stream.finish(limits).map_err(failed)?);
+        accept(stream.finish(limits).map_err(failed)?)?;
+        if let Some(plan) = plan {
+            let proof = state.ok_or_else(|| declined("empty offline AV1 trial".into()))?;
+            return Ok(Trial {
+                config: proof.trial_config().map_err(declined)?.to_vec(),
+                coded_width: plan.width,
+                frames: request.frames as usize,
+                samples: Samples::new(request.provider),
+                groups: None,
+                probe: None,
+                offline: Some(proof),
+            });
+        }
         Trial::from_packets(request, &packets, r).map_err(declined)
     }
 }
@@ -437,6 +485,7 @@ fn trial_request(whole: Request) -> Request {
 /// The live session must keep the trial's parameter sets. Kvazaar's sets are
 /// stripped before muxing, so the export cannot compare them with hvcC later.
 struct Trial {
+    offline: Option<Box<effectcraft_export::ReorderedAv1>>,
     config: Vec<u8>,
     coded_width: u32,
     frames: usize,
@@ -505,7 +554,7 @@ impl Trial {
         } else {
             None
         };
-        Ok(Self { config, coded_width, frames: packets.len(), samples, groups, probe })
+        Ok(Self { config, coded_width, frames: packets.len(), samples, groups, probe, offline: None })
     }
 }
 
@@ -682,7 +731,8 @@ struct Stream {
     frames: Option<SyncSender<Upload>>,
     idle: Receiver<I420>,
     packets: Receiver<Packet>,
-    worker: Option<JoinHandle<io::Result<()>>>,
+    worker: Option<JoinHandle<io::Result<Option<String>>>>,
+    pressure: Option<String>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -715,9 +765,24 @@ impl Stream {
                 }
             };
             let stage = |packet| done.send(packet).map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe));
-            effectcraft_software::encode_pictures(request, install, digest, &cancelled, source, stage).map(drop)
+            let drain = effectcraft_software::encode_pictures(request, install, digest, &cancelled, source, stage)?;
+            Ok(matches!(request.provider, Provider::SvtAv1Offline(_)).then(|| {
+                format!(
+                    "offline SVT peak {} outstanding pipe pictures, first packet after {} writer starts",
+                    drain.peak_outstanding, drain.starts_at_first_packet
+                )
+            }))
         })?;
-        Ok(Self { pixels: (request.width * request.height) as usize, queued: false, frames: Some(frames), idle, packets, worker: Some(worker), cancel })
+        Ok(Self {
+            pixels: (request.width * request.height) as usize,
+            queued: false,
+            frames: Some(frames),
+            idle,
+            packets,
+            worker: Some(worker),
+            pressure: None,
+            cancel,
+        })
     }
 
     /// Why the encoder takes no more frames.
@@ -772,7 +837,11 @@ impl Stream {
 
     fn end(&mut self) -> Result<(), Failure> {
         match self.worker.take().map(JoinHandle::join) {
-            Some(Ok(Ok(()))) | None => Ok(()),
+            Some(Ok(Ok(pressure))) => {
+                self.pressure = pressure;
+                Ok(())
+            }
+            None => Ok(()),
             Some(Ok(Err(e))) => Err(Failure::Io(e)),
             Some(Err(_)) => Err(Failure::Io(io::Error::other("its worker stopped unexpectedly"))),
         }
@@ -821,6 +890,7 @@ impl Session {
 }
 
 struct Job<'a> {
+    offline: Option<Box<effectcraft_export::ReorderedAv1>>,
     stream: Session,
     quality: Option<u8>,
     config: Vec<u8>,
@@ -841,8 +911,16 @@ impl Job<'_> {
         };
         let mut out = Vec::with_capacity(from.len());
         for packet in from {
-            let (data, key) =
-                self.samples.live(packet.bytes).map_err(|why| ExportError::Encode(format!("the software encoder's picture {}: {why}", packet.index)))?;
+            let (data, key) = if matches!(self.samples.provider, Provider::SvtAv1Offline(_)) {
+                // The wire parser supplies a provisional sync flag. Export
+                // independently validates every slot and the trial sequence.
+                let mut bytes = packet.bytes;
+                let skip = bytes.len() - av1_sample(&bytes).len();
+                drop(bytes.drain(..skip));
+                (bytes, packet.picture == effectcraft_software::Picture::Av1ShownKey)
+            } else {
+                self.samples.live(packet.bytes).map_err(|why| ExportError::Encode(format!("the software encoder's picture {}: {why}", packet.index)))?
+            };
             if let Some(groups) = &mut self.groups {
                 if key != packet.index.is_multiple_of(groups.interval) {
                     return Err(ExportError::Encode("the HEVC encoder changed its forced IDR cadence".into()));
@@ -868,10 +946,19 @@ impl HardwareJob for Job<'_> {
     fn on_hardware(&self) -> bool {
         false
     }
+    fn backpressure(&self) -> Option<&str> {
+        let Session::Running(holds::Session::Pipe { stream, .. }) = &self.stream else { return None };
+        stream.pressure.as_deref()
+    }
+    fn take_offline_av1_trial(&mut self) -> Option<(u8, Box<effectcraft_export::ReorderedAv1>)> {
+        let Provider::SvtAv1Offline(crf) = self.samples.provider else { return None };
+        Some((crf, self.offline.take()?))
+    }
     fn no_input_dispatched(&self) -> bool {
         let ffmpeg = self.samples.provider == Provider::FfmpegAomRealtime8 || self.accepts_surface();
         matches!(self.stream, Session::AwaitingScene { .. })
-            || (ffmpeg && matches!(&self.stream, Session::Running(holds::Session::Pipe { stream, .. }) if !stream.queued))
+            || ((ffmpeg || matches!(self.samples.provider, Provider::SvtAv1Offline(_)))
+                && matches!(&self.stream, Session::Running(holds::Session::Pipe { stream, .. }) if !stream.queued))
     }
     fn bit_depth(&self) -> u8 {
         self.samples.provider.surface_depth().unwrap_or(8)
@@ -985,7 +1072,8 @@ mod tests {
         let (frames, _next) = sync_channel(2);
         let (recycle, idle) = sync_channel(2);
         let (_done, packets) = channel();
-        let mut stream = Stream { pixels: 4096, queued: false, frames: Some(frames), idle, packets, worker: None, cancel: Arc::new(AtomicBool::new(false)) };
+        let mut stream =
+            Stream { pixels: 4096, queued: false, frames: Some(frames), idle, packets, worker: None, pressure: None, cancel: Arc::new(AtomicBool::new(false)) };
         let stopped = AtomicBool::new(true);
         let limits = Limits { stop: Some(&stopped), by: None };
         assert!(matches!(stream.submit(limits, |_| panic!("cancelled")), Err(Failure::Stopped)));
@@ -1005,8 +1093,16 @@ mod tests {
                 let (_done, packets) = channel();
                 recycle.send(I420::default()).unwrap();
                 drop(recycle);
-                let mut stream =
-                    Stream { pixels: 4096, queued: false, frames: Some(frames), idle, packets, worker: None, cancel: Arc::new(AtomicBool::new(false)) };
+                let mut stream = Stream {
+                    pixels: 4096,
+                    queued: false,
+                    frames: Some(frames),
+                    idle,
+                    packets,
+                    worker: None,
+                    pressure: None,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                };
                 let limits = Limits { stop: None, by: None };
                 if accepted {
                     assert!(stream.submit(limits, |_| {}).is_ok());
@@ -1014,6 +1110,7 @@ mod tests {
                 drop(next);
                 assert!(stream.submit(limits, |_| {}).is_err());
                 let job = Job {
+                    offline: None,
                     stream: Session::Running(holds::Session::Pipe { stream, first: 0, den: 1, reused: 0 }),
                     quality: None,
                     config: Vec::new(),
@@ -1142,6 +1239,22 @@ mod tests {
     }
 
     #[test]
+    fn offline_svt_requires_a_pinned_pipe_and_an_explicit_quality_request() {
+        let parse = |name: &str| Software::parse(name, "/opt/SvtAv1EncApp").unwrap();
+        assert!(parse("svt-av1-offline").is_err());
+        let recipe = parse(&format!("svt-av1-offline@sha256:{}", "ab".repeat(32))).unwrap();
+        let movie = HardwareRequest { frames: 60, quality: Some(70), ..request(HardwareCodec::Av1) };
+        let accepted = recipe.request(&movie).unwrap();
+        assert_eq!(accepted.provider, Provider::SvtAv1Offline(movie.offline_av1_crf().unwrap()));
+        assert_eq!(accepted.target_kbps, 0);
+        assert!(recipe.request(&HardwareRequest { quality: None, ..movie }).is_err());
+        assert!(recipe.request(&HardwareRequest { frames: 32, ..movie }).is_err());
+        assert!(recipe.request(&HardwareRequest { bit_depth: 10, ..movie }).is_err());
+        assert!(recipe.request(&HardwareRequest { codec: HardwareCodec::Hevc, ..movie }).is_err());
+        assert!(parse("svt-av1").unwrap().request(&movie).is_err());
+    }
+
+    #[test]
     fn only_a_pinned_scene_recipe_queries_graphics_and_the_trial_follows_the_movie() {
         let parse = |name: &str| Software::parse(name, "/opt/SvtAv1EncApp").unwrap();
         assert!(parse("svt-av1-scene").is_err());
@@ -1225,6 +1338,7 @@ mod tests {
         let software = Software::parse(&spec, "/opt/SvtAv1EncApp").unwrap().unwrap();
         let request = software.request(&request(HardwareCodec::Av1)).unwrap();
         let mut job = Job {
+            offline: None,
             stream: Session::AwaitingScene { request, program: software.program, sha256: [0; 32] },
             config: Vec::new(),
             stop: None,

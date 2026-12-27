@@ -171,6 +171,7 @@ impl VideoAdapter {
         let name = api.split('@').next().unwrap_or(api);
         let known = [
             "svt-av1",
+            "svt-av1-offline",
             "svt-av1-scene",
             "svt-av1-grain8",
             "svt-av1-scene-grain",
@@ -352,7 +353,7 @@ impl std::str::FromStr for VideoAdapter {
             VideoProvider::VideoToolbox
         } else {
             VideoProvider::advertised(api).ok_or(
-                "expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, svt-av1-scene, svt-av1-grain8, svt-av1-scene-grain, ffmpeg-aom-rt8, ffmpeg-shm-rt8, ffmpeg-x265, ffmpeg-x265-10, aom-av1, aom-av1-luma-grain, aom-av1-rt10, aom-av1-rt10-loop, aom-av1-good6, aom-av1-sr9..16, aom-av1-rt8-screen, aom-av1-rt10-screen, aom-av1-rt10-auto, aom-av1-good6-screen, kvazaar, kvazaar-screen, kvazaar-screen-loop, kvazaar-intra, kvazaar-holds, kvazaar-b8, kvazaar-wpp or kvazaar-tiles for the video helper",
+                "expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, svt-av1-offline, svt-av1-scene, svt-av1-grain8, svt-av1-scene-grain, ffmpeg-aom-rt8, ffmpeg-shm-rt8, ffmpeg-x265, ffmpeg-x265-10, aom-av1, aom-av1-luma-grain, aom-av1-rt10, aom-av1-rt10-loop, aom-av1-good6, aom-av1-sr9..16, aom-av1-rt8-screen, aom-av1-rt10-screen, aom-av1-rt10-auto, aom-av1-good6-screen, kvazaar, kvazaar-screen, kvazaar-screen-loop, kvazaar-intra, kvazaar-holds, kvazaar-b8, kvazaar-wpp or kvazaar-tiles for the video helper",
             )?
         };
         if provider == VideoProvider::MediaFoundation {
@@ -1324,7 +1325,15 @@ fn tuned_sessions_decline_incompatible_rate_or_format_before_launch() {
         transfer: 1,
         matrix: 1,
     };
-    for bad in ["nvenc-b1-speed-vbr", "nvenc-b1-default-cqp", "nvenc-default-vbr", "qsv-b1-lp7-cqp", "amf-b1-speed-cqp", "amf-clone-b1-speed-vbr", "qsv-b1-hold-lp7-vbr"] {
+    for bad in [
+        "nvenc-b1-speed-vbr",
+        "nvenc-b1-default-cqp",
+        "nvenc-default-vbr",
+        "qsv-b1-lp7-cqp",
+        "amf-b1-speed-cqp",
+        "amf-clone-b1-speed-vbr",
+        "qsv-b1-hold-lp7-vbr",
+    ] {
         assert!(adapter(bad).is_err(), "{bad}");
     }
     for name in ["nvenc-b1-default-vbr", "qsv-b1-lp7-vbr", "amf-b1-speed-vbr"] {

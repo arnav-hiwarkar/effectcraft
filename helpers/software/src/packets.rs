@@ -34,6 +34,9 @@ pub(super) fn read(request: Request, stream: impl BufRead, mut consume: impl FnM
     };
     if request.provider.is_hevc() {
         hevc::annex_b(stream, &mut emit)?;
+    } else if matches!(request.provider, crate::Provider::SvtAv1Offline(_)) {
+        let Request { width, height, fps_num, fps_den, frames, keyint, .. } = request;
+        read_reordered_ivf(Av1Grid { width, height, fps_num, fps_den, frames, keyint }, stream, &mut emit)?;
     } else {
         av1::ivf(request, stream, &mut emit)?;
     }
