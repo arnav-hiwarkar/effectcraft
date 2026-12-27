@@ -39,9 +39,11 @@ Five ABBA blocks per rate compare a continuous session forcing IDRs at
 the same cuts against a fresh session per scene. Both disable B pictures
 and split frames. Independent rate control can change bytes. Only a
 complete receipt is usable. Check per-frame VMAF around joins before
-promotion. The automatic screen kills any target below 1.30× median
-speed or positive BD-rate on Y, U, V, mean VMAF or worst 5% VMAF.
-Inspect the reducer's matched-quality speeds as well. A candidate is
+promotion. The automatic screen requires at least 1.30× median speed at
+each target and at least 1.30× mean and worst speed over each common
+quality interval. The receipt lists failing metrics in `slow_at_quality`.
+Positive BD-rate on Y, U, V, mean VMAF or worst 5% VMAF also kills the
+case. A candidate is
 evidence for that case only. Missing hardware, unstable streams, mismatched
 sync schedules and invalid curves give no positive verdict.
 

@@ -114,7 +114,9 @@ def scored_movie(movie, args, root, scenes, sync, expected):
 def verdict(times, metrics):
     slow = [rate for rate, (base, head) in times.items() if base * 10 < head * 13]
     loss = [name for name, row in metrics.items() if row["bd_pct"] > 0]
-    return dict(slow_kbps=slow, bd_loss=loss, verdict="kill" if slow or loss else "candidate")
+    slow_at_quality = [name for name, row in metrics.items() if min(row["mean_speed"], row["worst_speed"]) < 1.30]
+    return dict(slow_kbps=slow, slow_at_quality=slow_at_quality, bd_loss=loss,
+                verdict="kill" if slow or slow_at_quality or loss else "candidate")
 
 
 def measure(args, scenes, emit):
