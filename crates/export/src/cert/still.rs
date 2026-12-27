@@ -41,7 +41,17 @@ impl<'a> StillSpans<'a> {
         if job.output.format != OutputFormat::Hevc {
             return None;
         }
-        Self::compile(job, comp)
+        Self::compile(job, comp, BitDepth::Bpc8)
+    }
+
+    /// Only a reason to compare complete Main10 inputs. The byte-render
+    /// proofs used to omit drawing and whole groups remain separate.
+    pub(crate) fn for_deep_comparison(job: &Job<'_>, comp: &'a Comp) -> Option<Self> {
+        let depth = job.project.settings.bit_depth;
+        if depth == BitDepth::Bpc8 || job.output.format != OutputFormat::Hevc || job.output.codec.profile.bit_depth() != 10 {
+            return None;
+        }
+        Self::compile(job, comp, depth)
     }
 
     /// Only the picture is shared across passes. No packet, clock or codec state is reused.
@@ -54,16 +64,16 @@ impl<'a> StillSpans<'a> {
         {
             return None;
         }
-        Self::compile(job, comp)
+        Self::compile(job, comp, BitDepth::Bpc8)
     }
 
-    fn compile(job: &Job<'_>, comp: &'a Comp) -> Option<Self> {
-        if !(1..=64).contains(&comp.layers.len()) || !generated_canvas(job, comp) || job.project.settings.bit_depth != BitDepth::Bpc8 {
+    fn compile(job: &Job<'_>, comp: &'a Comp, depth: BitDepth) -> Option<Self> {
+        if !(1..=64).contains(&comp.layers.len()) || !generated_canvas(job, comp) || job.project.settings.bit_depth != depth {
             return None;
         }
         let plan = ExportPlan::compile(job).ok()?;
         let size = (comp.width, comp.height);
-        if plan.requested_size() != size || plan.coded_size() != size || plan.render_depth() != BitDepth::Bpc8 {
+        if plan.requested_size() != size || plan.coded_size() != size || plan.render_depth() != depth {
             return None;
         }
         let mut picture = false;
@@ -71,7 +81,7 @@ impl<'a> StillSpans<'a> {
             if cancelled(job.options.stop) || comp.layers.iter().take(i).any(|l| l.id == layer.id) {
                 return None;
             }
-            // Both callers certify pictures only. Require real sound-only
+            // All callers certify pictures only. Require real sound-only
             // footage, not just a muted video switch. Every other layer must
             // independently pass the no-matte, no-parent and filter checks.
             if soundtrack(job, layer) {

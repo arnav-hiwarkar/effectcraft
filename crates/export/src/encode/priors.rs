@@ -18,7 +18,7 @@ pub(crate) struct Priors {
     pub size: (u32, u32),
     pub source: Option<SolidPrior>,
     pub repeated_rows: Option<Confidence>,
-    /// Candidate for comparing the entire input with HEVC's widened scratch.
+    /// Candidate for comparing all three HEVC input planes at native depth.
     pub still_input: bool,
     pub search: Vec<Region>,
 }
@@ -214,6 +214,7 @@ impl<'a> Translation<'a> {
 
 struct StillInput<'a> {
     spans: crate::cert::still::StillSpans<'a>,
+    bits: u8,
     settings: &'a RenderSettings,
     comp: &'a Comp,
     count: u64,
@@ -222,12 +223,28 @@ struct StillInput<'a> {
 
 impl<'a> StillInput<'a> {
     fn new(job: &'a Cx<'_>, comp: &'a Comp) -> Option<Self> {
-        if job.options.staged_timeline || job.output.codec.profile.bit_depth() != 8 || !comp.width.is_multiple_of(2) || !comp.height.is_multiple_of(2) {
+        if job.options.staged_timeline || !comp.width.is_multiple_of(2) || !comp.height.is_multiple_of(2) {
             return None;
         }
-        let spans = crate::cert::still::StillSpans::new(job.job, comp)?;
+        let bits = job.output.codec.profile.bit_depth();
+        let spans = match bits {
+            8 => crate::cert::still::StillSpans::new(job.job, comp)?,
+            10 => crate::cert::still::StillSpans::for_deep_comparison(job.job, comp)?,
+            _ => return None,
+        };
         let count = job.settings.frame_count(comp);
-        Some(Self { spans, settings: job.settings, comp, count, interval: std::sync::Mutex::new(Tick::ZERO..Tick::ZERO) })
+        Some(Self { spans, bits, settings: job.settings, comp, count, interval: std::sync::Mutex::new(Tick::ZERO..Tick::ZERO) })
+    }
+
+    fn candidate(&self, pixels: &Pixels, index: u64) -> bool {
+        let (w, h) = (self.comp.width, self.comp.height);
+        let frame = match pixels {
+            Pixels::Hevc10(p) => return self.bits == 10 && p.fits(w, h) && self.covers(index),
+            Pixels::Yuv420(_, f) => f,
+            Pixels::Held420(f) => f.as_ref(),
+            _ => return false,
+        };
+        matches!((self.bits, frame), (8, Frame420::Bits8(_)) | (10, Frame420::Bits10(_))) && frame.fits(w, h) && self.covers(index)
     }
 
     fn covers(&self, index: u64) -> bool {
@@ -281,7 +298,18 @@ impl<'a> Producer<'a> {
             && job.options.hardware.is_none()
             && size == (comp.width, comp.height)
             && std::ptr::eq(job.comp()?, comp);
-        let still = if hevc { StillInput::new(job, comp) } else { None };
+        // Main10 has no widening scratch. Only the fixed-reference encoder
+        // consumes its comparison requests.
+        let still = if hevc
+            && (job.output.codec.profile.bit_depth() == 8
+                || (job.options.kept.is_none()
+                    && job.output.codec.rate_control == effectcraft_project::render_queue::RateControlMode::Quality
+                    && std::env::var("EFFECTCRAFT_HEVC_STILLS").as_deref() == Ok("1")))
+        {
+            StillInput::new(job, comp)
+        } else {
+            None
+        };
         let search_job = hevc.then_some(job.job).filter(|_| crate::hevc_av1::render_hints_available());
         if hevc && search_job.is_none() {
             log::debug!(target: "effectcraft_export", "HEVC search priors declined=unsupported qp=unchanged");
@@ -335,14 +363,7 @@ impl<'a> Producer<'a> {
         {
             search::protect(plan, pixels, self.size, index, &mut search);
         }
-        let still_input = self.still.as_ref().is_some_and(|plan| {
-            let frame = match pixels {
-                Pixels::Yuv420(_, f) => f,
-                Pixels::Held420(f) => f.as_ref(),
-                _ => return false,
-            };
-            matches!(frame, Frame420::Bits8(_)) && frame.fits(self.size.0, self.size.1) && plan.covers(index)
-        });
+        let still_input = self.still.as_ref().is_some_and(|plan| plan.candidate(pixels, index));
         let hints = Priors { index, size: self.size, source, repeated_rows, still_input, search };
         if let Some(s) = hints.source {
             log::trace!(target: "effectcraft_export", "prior index={index} layer={:?} region={:?} transition={:?} qp_delta={:?} confidence={:?}",
@@ -430,6 +451,53 @@ pub(super) fn conversion_rows(bytes: &[u8], size: (u32, u32)) -> Option<std::ops
 #[cfg(test)]
 mod tests {
     use super::probe;
+
+    #[test]
+    fn deep_comparison_never_grants_a_byte_render_hold_and_rejects_a_trim() {
+        use super::{Arc, Cx, Frame420, Pixels, StillInput};
+        use effectcraft_project::render_queue::{CodecProfile, OutputFormat, OutputModule, RenderSettings};
+        use effectcraft_project::{BitDepth, Comp, ItemKind, LayerSource, Project, Solid, build};
+        use effectcraft_raster::yuv::Planes;
+        use effectcraft_time::FrameRate;
+
+        let mut project = Project::default();
+        let rate = FrameRate::FPS_25;
+        let mut comp = Comp::new(16, 16, rate, rate.tick_of(6));
+        let solid = Solid { width: 16, height: 16, pixel_aspect: 1.0, color: [0.25; 3] };
+        let item = project.add_item("Grey", Default::default(), None, ItemKind::Solid(solid));
+        let mut card = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (16, 16), None);
+        card.in_point = rate.tick_of(2);
+        comp.layers.push(card);
+        let id = project.add_item("Cards", Default::default(), None, ItemKind::Comp(comp.into()));
+        let mut output = OutputModule::for_format(OutputFormat::Hevc);
+        output.codec.profile = CodecProfile::Main10;
+        let p = Pixels::Hevc10(Arc::new(Planes { y: vec![513; 256], u: vec![510; 64], v: vec![511; 64] }));
+        let bytes = Pixels::Held420(Arc::new(Frame420::Bits8(Planes { y: vec![128; 256], u: vec![127; 64], v: vec![127; 64] })));
+        for depth in [BitDepth::Bpc16, BitDepth::Bpc32] {
+            project.settings.bit_depth = depth;
+            let job = crate::Job {
+                project: &project,
+                comp: id,
+                settings: &RenderSettings::default(),
+                output: &output,
+                path: "cards.mp4",
+                expr: None,
+                footage: &effectcraft_render::NoFootage,
+                accel: None,
+                nested_switches: true,
+                sink: None,
+                options: Default::default(),
+            };
+            let cx = Cx::new(&job);
+            let comp = cx.comp().unwrap();
+            let plan = StillInput::new(&cx, comp).unwrap();
+            assert!(plan.candidate(&p, 3));
+            assert!(!plan.candidate(&p, 2));
+            assert!(!plan.candidate(&bytes, 3));
+            assert!(crate::cert::still::StillSpans::new(&job, comp).is_none());
+            assert!(crate::cert::still::StillSpans::for_gop(&job).is_none());
+        }
+    }
 
     #[test]
     fn still_input_stops_at_a_card_cut_and_declines_a_global_adjustment() {
