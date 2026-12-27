@@ -184,6 +184,34 @@ jobs:
         target/nextest/ci-retry/junit.xml
         .config/nextest.toml
 
+  # These helpers own standalone Cargo workspaces. The archive built by
+  # the main test gate cannot contain their tests. Linux exercises protocol
+  # and queue behavior, not hardware availability or macOS driver quality.
+  export-helpers:
+    if: github.repository == 'arnav-hiwarkar/effectcraft' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/10wh/all'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/standalone-helpers
+      RUST_TEST_THREADS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Run each standalone encoder test suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          failed=0
+          for helper in software craft-hwencode videotoolbox; do
+            cargo test --manifest-path "helpers/$helper/Cargo.toml" --all-targets --no-fail-fast -j 2 || failed=1
+          done
+          exit "$failed"
+
   # The one check to read: green only when every leg of the gate passed or skipped on purpose (a
   # Markdown-only change skips the test legs inside gate.yml, and the call still reports success); a
   # failed or cancelled leg in a gate that ran reads red. No ruleset requires it (docs/ci-runbook.md).
