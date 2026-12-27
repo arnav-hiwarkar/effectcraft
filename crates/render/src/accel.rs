@@ -589,6 +589,9 @@ impl<'a> Renderer<'a> {
     /// The layers drawn at the context time, bottom to top (solo, guides and visibility
     /// applied).
     pub fn visible_layers(&self, ctx: &EvalCtx<'a>) -> Vec<&'a Layer> {
+        if let Some(visible) = self.planned_visible(ctx) {
+            return visible;
+        }
         let any_solo = ctx.comp.any_solo();
         ctx.comp.layers.iter().rev().filter(|l| l.is_active_at(ctx.time) && self.includes_video(l, any_solo)).collect()
     }

@@ -48,6 +48,68 @@ fn renderer<'a>(p: &'a Project, cache: &'a LayerCache, plan: &'a EffectPlan) -> 
 }
 
 #[test]
+fn planned_visibility_resamples_trims_and_rejects_changed_switches_and_snapshots() {
+    let (mut p, id) = scene("ec.channel.invert");
+    let comp = p.comp(id).unwrap().clone();
+    let t = comp.frame_duration();
+    // The solo cards are absent at both planning times. The ordinary
+    // non-solo card must still be hidden throughout the gap.
+    for i in 0..8 {
+        let mut card = build::layer(&mut p, &comp, "Insert", comp.layers[0].source.clone(), (63, 41), None);
+        card.switches.solo = true;
+        card.switches.guide = i == 0;
+        card.switches.video = i < 3;
+        card.in_point = t;
+        card.out_point = t + t;
+        p.comp_mut(id).unwrap().layers.push(card);
+    }
+    // Even when there is no room for a canvas, the switch plan can run.
+    let (cache, plan) = (LayerCache::new(1024), EffectPlan::default());
+    let mut r = renderer(&p, &cache, &plan);
+    r.opts.guides = false;
+    r.prepare_effects(id, &[Tick::ZERO, t + t]);
+    let reference = Renderer::new(&p, &NoFootage, r.opts);
+    for at in [Tick::ZERO, t, t + Tick(1), t + t] {
+        let ctx = r.eval_ctx(id, at).unwrap();
+        assert_eq!(r.planned_visible(&ctx).unwrap(), reference.visible_layers(&ctx));
+        assert_eq!(r.comp_frame_cpu(id, at), reference.comp_frame_cpu(id, at));
+    }
+    r.opts.guides = true;
+    let ctx = r.eval_ctx(id, t).unwrap();
+    assert!(r.planned_visible(&ctx).is_none());
+    assert!(r.visible_layers(&ctx).len() > reference.visible_layers(&ctx).len());
+
+    // Same job, IDs and stack size, different copy-on-write composition.
+    p.comp_mut(id).unwrap().layers[2].in_point = Tick::ZERO;
+    let mut edited = renderer(&p, &cache, &plan);
+    edited.opts.guides = false;
+    let ctx = edited.eval_ctx(id, Tick::ZERO).unwrap();
+    assert!(edited.planned_visible(&ctx).is_none());
+    assert!(!edited.visible_layers(&ctx).is_empty());
+    assert_eq!(edited.comp_frame_cpu(id, ctx.time), Renderer::new(&p, &NoFootage, edited.opts).comp_frame_cpu(id, ctx.time));
+}
+
+#[test]
+fn oversized_visibility_plan_falls_back_without_truncating_the_stack() {
+    let (mut p, id) = scene("ec.channel.invert");
+    let comp = p.comp(id).unwrap().clone();
+    let t = comp.frame_duration();
+    for _ in 0..300 {
+        let mut hidden = build::layer(&mut p, &comp, "Off", LayerSource::Null, (1, 1), None);
+        hidden.switches.video = false;
+        p.comp_mut(id).unwrap().layers.push(hidden);
+    }
+    let late = build::layer(&mut p, &comp, "Last", comp.layers[0].source.clone(), (63, 41), None);
+    p.comp_mut(id).unwrap().layers.push(late);
+    let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+    let r = renderer(&p, &cache, &plan);
+    r.prepare_effects(id, &[Tick::ZERO, t]);
+    let ctx = r.eval_ctx(id, t).unwrap();
+    assert!(r.planned_visible(&ctx).is_none());
+    assert_eq!(r.visible_layers(&ctx), Renderer::new(&p, &NoFootage, r.opts).visible_layers(&ctx));
+}
+
+#[test]
 fn planned_blur_is_shared_but_wipe_and_clock_noise_still_move() {
     for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
         for tail in ["ec.transition.linearwipe", "ec.noise.noise"] {
