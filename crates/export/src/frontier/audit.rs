@@ -38,6 +38,8 @@ pub(super) struct Review<'a> {
     pub budget: Budget,
     pub limits: &'a [u8],
     pub previous: Option<&'a [Observation]>,
+    /// One Y/Cb/Cr triple per displayed picture for successive ranked previews.
+    pub peaks: Option<&'a mut Vec<[u8; 3]>>,
 }
 
 fn reject(reason: &str) -> Status {
@@ -49,10 +51,11 @@ fn failed(error: impl std::fmt::Display) -> Status {
 }
 
 impl Observation {
-    fn plane(&mut self, source: &[u8], decoded: &[u8], width: usize, stride: usize, limit: u8) -> Result<(), Status> {
+    fn plane(&mut self, source: &[u8], decoded: &[u8], width: usize, stride: usize, limit: u8) -> Result<u8, Status> {
         if width == 0 || stride < width || source.is_empty() || !source.len().is_multiple_of(width) {
             return Err(reject("invalid preview plane geometry"));
         }
+        let mut plane_peak = 0;
         for (row, original) in source.chunks_exact(width).enumerate() {
             let actual = row.checked_mul(stride).and_then(|offset| decoded.get(offset..)?.get(..width)).ok_or_else(|| reject("short decoded preview plane"))?;
             // Equality covers every visible code, including a partial final
@@ -73,22 +76,43 @@ impl Observation {
                 if peak > limit {
                     return Err(reject("preview exceeds the shot's peak sample error"));
                 }
-                self.peak_error = self.peak_error.max(peak);
+                plane_peak = plane_peak.max(peak);
                 self.loss += u64::from(loss);
             }
         }
-        Ok(())
+        self.peak_error = self.peak_error.max(plane_peak);
+        Ok(plane_peak)
     }
 
-    fn compare(&mut self, source: &Planes<u8>, actual: &Picture, limit: u8) -> Result<(), Status> {
+    fn compare(&mut self, source: &Planes<u8>, actual: &Picture, limit: u8) -> Result<[u8; 3], Status> {
         let w = actual.width as usize;
-        self.plane(&source.y, &actual.y, w, actual.y_stride, limit)?;
-        self.plane(&source.u, &actual.u, w.div_ceil(2), actual.uv_stride, limit)?;
-        self.plane(&source.v, &actual.v, w.div_ceil(2), actual.uv_stride, limit)
+        Ok([
+            self.plane(&source.y, &actual.y, w, actual.y_stride, limit)?,
+            self.plane(&source.u, &actual.u, w.div_ceil(2), actual.uv_stride, limit)?,
+            self.plane(&source.v, &actual.v, w.div_ceil(2), actual.uv_stride, limit)?,
+        ])
     }
 }
 
 impl Review<'_> {
+    fn record_peaks(&mut self, displayed: u64, actual: [u8; 3]) -> Result<(), Status> {
+        let Some(history) = &mut self.peaks else {
+            return if self.previous.is_none() { Ok(()) } else { Err(reject("missing preview peak history")) };
+        };
+        if self.previous.is_none() {
+            history.push(actual);
+            return Ok(());
+        }
+        // Each displayed index is visited once, including delayed pictures at
+        // flush. Any failure ends the run, so the old slot can be reused now.
+        let prior = history.get_mut(displayed as usize).ok_or_else(|| reject("missing preview picture peaks"))?;
+        if actual.iter().zip(prior.iter()).any(|(new, old)| new > old) {
+            return Err(reject("decoded preview increases a picture's luma or chroma peak error"));
+        }
+        *prior = actual;
+        Ok(())
+    }
+
     // Loss and peak can only rise as more pictures arrive. Equality can
     // still pass when a different shot improves, so defer that decision.
     fn check_prefix(&self, index: usize, actual: &Observation) -> Result<bool, Status> {
@@ -157,7 +181,7 @@ impl Review<'_> {
         Ok(observations)
     }
 
-    pub(super) fn inspect(&self, run: &Run<'_>, job: &Job<'_>, report: &Report, pictures: &Pictures) -> Result<Vec<Observation>, Status> {
+    pub(super) fn inspect(mut self, run: &Run<'_>, job: &Job<'_>, report: &Report, pictures: &Pictures) -> Result<Vec<Observation>, Status> {
         if !pictures.ready() || report.audio || self.limits.len() != self.floors.len() {
             return Err(reject("preview requires complete reference pictures, shot limits and video only"));
         }
@@ -196,6 +220,13 @@ impl Review<'_> {
         }
 
         let mut observations = self.payloads(track, rate.den, run, job)?;
+        if let Some(history) = &mut self.peaks {
+            if self.previous.is_none() {
+                history.try_reserve_exact(track.samples.len()).map_err(failed)?;
+            } else if history.len() != track.samples.len() {
+                return Err(reject("incomplete preview peak history"));
+            }
+        }
         let mut decoder = Decoder::with_threads(1);
         decoder.set_memory_budget(256 << 20);
         decoder.set_max_picture_luma_samples(u64::from(w.div_ceil(16)) * u64::from(h.div_ceil(16)) * 256);
@@ -216,7 +247,8 @@ impl Review<'_> {
                 return Err(reject("unexpected decoded preview order, format or keyframe"));
             }
             let shot = observations.get_mut(display_shot).ok_or_else(|| reject("extra decoded picture"))?;
-            shot.compare(source, &picture, self.limits[display_shot])?;
+            let peaks = shot.compare(source, &picture, self.limits[display_shot])?;
+            self.record_peaks(displayed, peaks)?;
             self.check_prefix(display_shot, shot)?;
             displayed += 1;
             if displayed == self.floors[display_shot].frames.end {
@@ -290,10 +322,37 @@ mod tests {
     }
 
     #[test]
+    fn lower_shot_loss_and_peak_cannot_hide_a_new_flash_or_chroma_error() {
+        let floors = [Floor { frames: 0..2, class: Class::Background, max_loss: 500, missing_loss: 1000 }];
+        let budget = Budget { max_bits: 256, max_encode_us: 1000 };
+        let mut previous = [Observation::default()];
+        let old = previous[0].plane(&[128, 128], &[140, 140], 2, 2, 12).unwrap();
+        let mut candidate = [Observation::default()];
+        let new = candidate[0].plane(&[128], &[138], 1, 1, 12).unwrap();
+        let mut history = Vec::new();
+        let mut review = Review { floors: &floors, groups: &[], budget, limits: &[12], previous: None, peaks: Some(&mut history) };
+        review.record_peaks(0, [old, 0, 0]).unwrap();
+        review.record_peaks(1, [0; 3]).unwrap();
+        review.previous = Some(&previous);
+        // Both shot-wide tests pass. Moving the error in time or between
+        // planes must still veto the upgrade, even on the last picture.
+        assert!(review.accept(&candidate).is_ok());
+        assert!(review.record_peaks(1, [new, 0, 0]).is_err());
+        assert!(review.record_peaks(1, [0, 0, new]).is_err());
+        assert!(review.record_peaks(0, [0, new, 0]).is_err());
+        review.record_peaks(0, [new, 0, 0]).unwrap();
+        review.record_peaks(1, [0; 3]).unwrap();
+        // A third pass must beat the latest publication, even if it would
+        // have matched the first.
+        assert!(review.record_peaks(0, [old, 0, 0]).is_err());
+    }
+
+    #[test]
     fn shot_prefix_can_veto_a_regression_but_cannot_require_an_early_improvement() {
         let floors = [0, 1].map(|i| Floor { frames: 2 * i..2 * i + 2, class: Class::Background, max_loss: 25, missing_loss: 100 });
         let previous = [Observation { loss: 20, peak_error: 4, video_bits: 64 }; 2];
-        let review = Review { floors: &floors, groups: &[], budget: Budget { max_bits: 256, max_encode_us: 1000 }, limits: &[8, 8], previous: Some(&previous) };
+        let budget = Budget { max_bits: 256, max_encode_us: 1000 };
+        let review = Review { floors: &floors, groups: &[], budget, limits: &[8, 8], previous: Some(&previous), peaks: None };
         assert!(review.check_prefix(0, &previous[0]).is_ok());
         assert!(review.accept(&previous).is_err());
         let mut candidate = previous;
@@ -311,7 +370,8 @@ mod tests {
     fn better_average_cannot_buy_a_local_regression() {
         let floors = [0, 1].map(|start| Floor { frames: start..start + 1, class: Class::Background, max_loss: 90, missing_loss: 100 });
         let previous = [Observation { loss: 30, peak_error: 3, video_bits: 64 }; 2];
-        let review = Review { floors: &floors, groups: &[], budget: Budget { max_bits: 256, max_encode_us: 1000 }, limits: &[8, 8], previous: Some(&previous) };
+        let budget = Budget { max_bits: 256, max_encode_us: 1000 };
+        let review = Review { floors: &floors, groups: &[], budget, limits: &[8, 8], previous: Some(&previous), peaks: None };
         let mut candidate = previous;
         candidate[0].loss /= 2;
         assert!(review.accept(&candidate).is_ok());

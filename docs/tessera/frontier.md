@@ -97,6 +97,29 @@ buffers, encoder working sets and render batches add to peak memory.
 
 ### Audited ranking
 
+#### Hypothesis and disproof for successive previews
+
+Keeping the peak error for each displayed picture and each plane should
+catch a one-frame colour flash that a shot-wide comparison can miss.
+Consider a two-frame shot with two luma errors of 12 in the first frame
+and an exact second frame. An upgrade removes both errors and introduces
+one Cr error of 10 in the second frame. With a ceiling of 12 the old rule
+admits it. Squared loss falls from 288 to 100 and the shot peak also falls.
+Reject the upgrade before linking if any Y, Cb or Cr peak rises at the
+same display time. A code difference alone cannot establish visibility.
+
+Disprove the guard if the example publishes, if decode reordering compares
+different display times, or if a failed upgrade loses the earlier movie.
+Compare admitted previews with independent decodes and paused crops on
+demo, cards and moving graphics, including 4K within the cache budget.
+Exercise titles, footage, heavy effects, alpha, 10-bit and odd geometry
+against existing eligibility rules. Reject any expansion of those rules.
+Measure missed useful upgrades and wall time too. A strict peak comparison
+can discard a visually better encode and can miss errors that move within
+one plane. No playback, quality or timing measurements have been made.
+
+#### Calling the audit
+
 Call `frontier::ranked::export_audited_async` with a `frontier::Audit`
 after the ranking. If delivery fits, the scheduler goes straight to the
 ordinary requested delivery. Otherwise it considers silent CPU H.264
@@ -114,9 +137,12 @@ group and total payload bits, and measured encoder time. Decode through flush
 in display order. Compare all three planes with the actual inputs, ignoring
 stride padding. Require every shot to meet its own loss and peak limits.
 Against the previous preview, no shot may worsen in either metric and at
-least one must improve in squared error. Use these observations as the next
-ranking baseline. `Publication::observations` holds one record per audited
-shot. Direct delivery and ordinary previews have no observations.
+least one must improve in squared error. At each display time the peak in
+each plane must also stay level or fall. This adds three bytes of private
+history per picture (up to 192 KiB of sample data) across all upgrades.
+Use the measured shot losses as the next ranking baseline.
+`Publication::observations` holds one record per audited shot. Direct
+delivery and ordinary previews have no observations.
 
 A failed audit stops the request before the link. Earlier movies remain
 available. Poll cancellation and elapsed time between samples and pictures
