@@ -700,6 +700,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_chroma_only_corner_pulse_survives_movie_batches_and_both_resize_filters() {
+        use effectcraft_project::render_queue::ResizeQuality;
+
+        // The 1x1 card exists on frame 3 only. Match the grey background's
+        // BT.709 luma while changing Cr in the last 2x2 cell.
+        let (mut project, id) = scene(BitDepth::Bpc32);
+        let comp = project.comp_mut(id).unwrap();
+        comp.layers.truncate(1);
+        comp.background = [0.4; 3];
+        let item = comp.layers[0].source.item().unwrap();
+        let ItemKind::Solid(pulse) = &mut project.item_mut(item).unwrap().kind else { panic!("solid") };
+        pulse.color = [0.65, 0.4 - 0.25 * 0.2126 / 0.7152, 0.4];
+        let settings = RenderSettings::default();
+        let input = Input::Main10 { share_with_gop: false };
+        for quality in [None, Some(ResizeQuality::Low), Some(ResizeQuality::High)] {
+            let mut output = OutputModule::for_format(OutputFormat::Hevc);
+            if let Some(q) = quality {
+                output.resize.enabled = true;
+                output.resize.width = 48;
+                output.resize.height = 24;
+                output.resize.quality = q;
+            }
+            let job = job(&project, id, &settings, &output);
+            let mut cx = Cx::new(&job);
+            cx.sparse_tiles = true;
+            cx.exact_holds = false;
+            let comp = cx.comp().unwrap();
+            let (w, h) = output.output_size(comp, &settings);
+            let size = (Channels::Rgb, w, h);
+            let held = Held::new();
+            let mut full = cx.renderer();
+            full.cache = None;
+            let mut reference = Vec::new();
+            for k in 2..=4 {
+                let frames = block_on(cx.movie_frames(comp, vec![k], &held, size, input));
+                let used_tiles = held.last.lock().unwrap().as_ref().is_some_and(|last| matches!(last.proof, Some(Proof::Tiles(..))));
+                assert_eq!(used_tiles, quality.is_none());
+                let img = cx.crop_resize(full.comp_frame(id, comp.frame_rate.tick_of(k as i64)));
+                let Pixels::Yuv420(_, Frame420::Bits10(expected)) = input.pack(&cx, comp, &img, Channels::Rgb, w, h) else { panic!("native reference") };
+                let Pixels::Yuv420(_, Frame420::Bits10(actual)) = frames[0].as_ref() else { panic!("native movie") };
+                assert_eq!(actual, &expected, "frame {k}, filter {quality:?}");
+                reference.push(expected);
+            }
+            if quality.is_none() {
+                assert_eq!(reference[0].y, reference[1].y);
+            }
+            assert_ne!(reference[0].v, reference[1].v);
+            assert_eq!(reference[0], reference[2]);
+        }
+    }
+
     fn shallow_ramp() -> (Project, ItemId) {
         let mut project = Project::default();
         let rate = FrameRate::FPS_25;

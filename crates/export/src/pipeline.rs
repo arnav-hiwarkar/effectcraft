@@ -9,6 +9,7 @@ mod crop_window;
 mod hevc_rows;
 mod limited;
 mod master;
+mod parity;
 pub(crate) mod period;
 #[cfg(test)]
 mod region;
@@ -1677,7 +1678,7 @@ impl<'a> Cx<'a> {
         };
         let proven = match self.choice() {
             Some(c) => constant(c.renderer),
-            None if self.job.settings.frame_count(comp) < PROBE_MIN_JOB => constant(Gpu),
+            // Even a short job can see the adapter retire before its first batch.
             None => constant(Cpu) && constant(Gpu),
         };
         proven && ready()
@@ -2082,7 +2083,7 @@ impl<'a> Cx<'a> {
         render: impl Fn(u64, crate::JobRenderer) -> I + Sync + Send,
         encode: impl Fn(u64, I) -> T + Sync + Send,
     ) -> Vec<T> {
-        self.render_frames_by(ks, render, encode, |ks, _, whole| whole(ks))
+        self.render_frames_by(ks, render, encode, |_, _| true, |ks, _, whole| whole(ks))
     }
 
     /// [`Cx::render_frames`] with the frames that are not measured drawn by `draw`, which is given
@@ -2092,10 +2093,11 @@ impl<'a> Cx<'a> {
         ks: Vec<u64>,
         render: impl Fn(u64, crate::JobRenderer) -> I + Sync + Send,
         encode: impl Fn(u64, I) -> T + Sync + Send,
+        agrees: impl Fn(&I, &I) -> bool,
         draw: impl FnOnce(Vec<u64>, crate::JobRenderer, &dyn Fn(Vec<u64>) -> Vec<T>) -> Vec<T>,
     ) -> Vec<T> {
         use rayon::prelude::*;
-        let probed = self.probe(&ks, &render);
+        let probed = self.probe(&ks, &render, agrees);
         // The GPU cap is for the GPU's memory: once it has stopped for good, frames render on the
         // CPU, in parallel or under the CPU cap (#1615), which holds throughout.
         let gpu_live = || self.job.accel.is_none_or(|a| a.available());
@@ -2126,17 +2128,23 @@ impl<'a> Cx<'a> {
     /// faster. Returns
     /// the frames the faster one rendered (the slower one's are rendered again); empty when
     /// the choice was made already or is made without measuring (a short job).
-    fn probe<I: Send>(&self, ks: &[u64], render: &(impl Fn(u64, crate::JobRenderer) -> I + Sync + Send)) -> Vec<(u64, I)> {
+    fn probe<I: Send>(&self, ks: &[u64], render: &(impl Fn(u64, crate::JobRenderer) -> I + Sync + Send), agrees: impl Fn(&I, &I) -> bool) -> Vec<(u64, I)> {
         if self.choice().is_some() {
+            return vec![];
+        }
+        // Nothing will be emitted for a skipped batch, so a later batch can still measure.
+        if ks.is_empty() {
+            return vec![];
+        }
+        // A retired adapter cannot recover. Avoid both timing its CPU
+        // fallback and labelling a short software export as GPU output.
+        if !self.job.accel.is_some_and(|a| a.available()) {
+            self.decide(Choice { renderer: crate::JobRenderer::Cpu, gpu_ms: None, cpu_ms: None, why: "GPU unavailable before first frame" });
             return vec![];
         }
         let total = self.comp().map_or(0, |c| self.job.settings.frame_count(c));
         if total < PROBE_MIN_JOB {
             self.decide(Choice { renderer: crate::JobRenderer::Gpu, gpu_ms: None, cpu_ms: None, why: "the project's renderer (too few frames to measure)" });
-            return vec![];
-        }
-        // Nothing will be emitted for a skipped batch, so a later batch can still measure.
-        if ks.is_empty() {
             return vec![];
         }
         // A resumed sequence can have only one or two missing frames in its first batch.
@@ -2207,7 +2215,16 @@ impl<'a> Cx<'a> {
         let (cpu, cpu_ms) = timed(crate::JobRenderer::Cpu, cpu_ks);
         // A GPU that stopped meanwhile rendered its frames on the CPU: it is no choice.
         let gpu_ms = self.job.accel.is_some_and(|a| a.available()).then_some(gpu_ms);
-        let renderer = pick_renderer(gpu_ms, Some(cpu_ms));
+        let preferred = pick_renderer(gpu_ms, Some(cpu_ms));
+        // Only this window holds both warm-ups. Never retain an extra
+        // frame across trials in a single-frame memory budget.
+        let (renderer, why) = if preferred == crate::JobRenderer::Gpu
+            && !matches!((gpu.first(), cpu.first()), (Some((g, (x, _))), Some((c, (y, _)))) if g == c && agrees(x, y))
+        {
+            (crate::JobRenderer::Cpu, "GPU warm-up differs from CPU output")
+        } else {
+            (preferred, "measured on the first frames")
+        };
         // The per-frame log keeps the kept frames' times only.
         if let Some(ft) = &self.frame_times {
             let mut v = ft.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2216,7 +2233,7 @@ impl<'a> Cx<'a> {
                 v.drain(a..b);
             }
         }
-        self.decide(Choice { renderer, gpu_ms, cpu_ms: Some(cpu_ms), why: "measured on the first frames" });
+        self.decide(Choice { renderer, gpu_ms, cpu_ms: Some(cpu_ms), why });
         let selected = if renderer == crate::JobRenderer::Gpu { gpu } else { cpu };
         selected
             .into_iter()
@@ -2696,8 +2713,8 @@ impl<'a> Cx<'a> {
         ks: Vec<u64>,
         size: (u32, u32),
         source: PlaneSource,
-        planes: impl Fn(Pixels) -> T + Sync + Send,
-        fallback: impl Fn(u64, Image) -> T + Sync + Send,
+        (planes, fallback): (impl Fn(Pixels) -> T + Sync + Send, impl Fn(u64, Image) -> T + Sync + Send),
+        agrees: impl Fn(&T, &T) -> bool,
     ) -> Vec<T> {
         // As in `frames`: once the GPU has stopped for good, the rest render in parallel.
         let t = Instant::now();
@@ -2721,6 +2738,13 @@ impl<'a> Cx<'a> {
             ks,
             |k, on| finish(k, on, start(k, on)),
             convert,
+            |gpu, cpu| match (gpu, cpu) {
+                (Ok(g), Ok(c)) => agrees(g, c),
+                // Neither backend produced encoder planes. Both pictures
+                // still need the same CPU conversion outside the trial.
+                (Err(g), Err(c)) => g == c,
+                _ => false,
+            },
             |mut ks, on, whole| {
                 if on != crate::JobRenderer::Gpu || self.frame_times.is_some() || !self.takes_picture(comp, size, source) {
                     return whole(ks);
@@ -3602,7 +3626,9 @@ impl<'a> Cx<'a> {
             // Frames the accelerator can convert itself come back as planes (12 MB, 25 at 10 bits,
             // instead of 133 MB of RGBA f32 read back at 4K); everything else renders and converts.
             // Deferred readbacks (a browser worker) keep their pass-based path: no blocking there.
-            (Some(source), _) if channels == Channels::Rgb && !self.deferred() => self.yuv420_frames(comp, ks, (w, h), source, std::convert::identity, render),
+            (Some(source), _) if channels == Channels::Rgb && !self.deferred() => {
+                self.yuv420_frames(comp, ks, (w, h), source, (std::convert::identity, render), parity::matches)
+            }
             (_, Input::ProRes(chroma)) if self.can_pack_master(comp, (w, h)) => self.master_frames(comp, ks, (channels, w, h), chroma),
             (_, Input::ProRes(chroma)) if self.use_master_crop() => self.cropped_masters(comp, ks, (channels, w, h), chroma),
             _ => match self.movie_pack(comp, (channels, w, h), input) {
@@ -3627,7 +3653,7 @@ impl<'a> Cx<'a> {
             // the queue's shared choice, including its short-job GPU rule.
             self.timed(Stage::Render, || {
                 let draw = |k, on| effectcraft_render::passes::block_on(self.render_region(comp, k, on));
-                drop(self.probe(&[0], &draw));
+                drop(self.probe(&[0], &draw, |_, _| true));
             });
         }
         if self.backend() == crate::JobRenderer::Cpu || self.job.accel.is_none() {
@@ -4812,14 +4838,18 @@ mod tests {
             let mut prior = ReadFiles::default();
             prior.mark_partial();
             kept.note(23, prior);
-            let selected = cx.probe(&indices, &|k, on| {
-                let mut files = ReadFiles::default();
-                if on == crate::JobRenderer::Gpu {
-                    files.mark_unkeyed();
-                }
-                kept.note(k, files);
-                on
-            });
+            let selected = cx.probe(
+                &indices,
+                &|k, on| {
+                    let mut files = ReadFiles::default();
+                    if on == crate::JobRenderer::Gpu {
+                        files.mark_unkeyed();
+                    }
+                    kept.note(k, files);
+                    on
+                },
+                |_, _| true,
+            );
             assert!(kept.files(23).unwrap().is_partial(), "discarded timing draws must preserve earlier dependencies");
             assert!(kept.files(24).is_none());
             assert_eq!(selected.is_empty(), indices.len() == 1);
@@ -4866,6 +4896,16 @@ mod tests {
                     nested_switches: true,
                     options: crate::JobOptions { renderer: Some(&shared), ..Default::default() },
                 };
+                let short = RenderSettings {
+                    time_span: crate::render_queue::TimeSpan::Custom { start: Tick::ZERO, end: Tick::from_seconds_f64(0.2) },
+                    ..Default::default()
+                };
+                let short_shared = Mutex::new(None);
+                let short_job = Job { settings: &short, options: crate::JobOptions { renderer: Some(&short_shared), ..Default::default() }, ..job };
+                let short_cx = Cx::new(&short_job);
+                let expected = if stopped { crate::JobRenderer::Cpu } else { crate::JobRenderer::Gpu };
+                assert_eq!(short_cx.render_frames(vec![0], |_, on| on, |_, on| on), vec![expected]);
+                assert_eq!(Cx::new(&short_job).backend(), expected);
                 let cx = Cx::new(&job);
                 let empty = cx.render_frames(Vec::new(), |_, on| on, |_, on| on);
                 assert!(empty.is_empty());
@@ -5420,14 +5460,17 @@ mod tests {
                 (0..12).collect(),
                 (16, 8),
                 PlaneSource::Rgb8(Yuv420::default()),
-                |p| {
-                    let Pixels::Yuv420(_, Frame420::Bits8(p)) = p else { panic!("wrong depth") };
-                    p.y[0] - 16
-                },
-                |k, _| {
-                    assert_eq!(k, 4);
-                    255
-                },
+                (
+                    |p| {
+                        let Pixels::Yuv420(_, Frame420::Bits8(p)) = p else { panic!("wrong depth") };
+                        p.y[0] - 16
+                    },
+                    |k, _| {
+                        assert_eq!(k, 4);
+                        255
+                    },
+                ),
+                |_, _| true,
             );
             assert_eq!(out, (0..12).map(|k| if k == 4 { 255 } else { k }).collect::<Vec<_>>());
             assert_eq!(maps.busy.load(Ordering::Relaxed), 0);
@@ -5753,12 +5796,16 @@ mod tests {
         };
         let cx = Cx::new(&job);
         let comp = cx.comp().expect("the comp").clone();
-        let fallback = |_, _img| {
+        let to = Yuv420::default();
+        let fallback = |_, img: Image| {
             convert(&cx);
-            false
+            (false, Input::Yuv420(to).pack(&cx, &comp, &img, Channels::Rgb, 16, 8))
         };
-        let out = cx.yuv420_frames(&comp, (0..12).collect(), (16, 8), PlaneSource::Rgb8(Yuv420::default()), |_| true, fallback);
-        (cx.choice().expect("measured"), out)
+        let out = cx.yuv420_frames(&comp, (0..12).collect(), (16, 8), PlaneSource::Rgb8(to), (|p| (true, p), fallback), |g, c| parity::matches(&g.1, &c.1));
+        let choice = cx.choice().expect("measured");
+        let backend = if choice.renderer == crate::JobRenderer::Cpu { Backend::Cpu } else { Backend::Gpu };
+        assert_eq!(*shared.lock().unwrap(), Some(backend));
+        (choice, out.into_iter().map(|(gpu, _)| gpu).collect())
     }
 
     /// #3725: the GPU's H.264 frames come back converted to 4:2:0, so the CPU's frames are timed
@@ -5769,7 +5816,8 @@ mod tests {
         if overridden(&[RENDERER_ENV]) {
             return;
         }
-        let planes = effectcraft_raster::yuv::Planes { y: vec![0; 16 * 8], u: vec![0; 8 * 4], v: vec![0; 8 * 4] };
+        // The empty composition is limited-range black on both backends.
+        let planes = effectcraft_raster::yuv::Planes { y: vec![16; 16 * 8], u: vec![128; 8 * 4], v: vec![128; 8 * 4] };
         let accel = QuickPlanes { wait: std::time::Duration::from_millis(10), planes };
         let (choice, out) = measured_h264(&accel, |_| std::thread::sleep(std::time::Duration::from_millis(200)));
         assert_eq!(choice.renderer, crate::JobRenderer::Gpu, "{choice:?}");
@@ -5777,6 +5825,19 @@ mod tests {
         // Every frame is encoded once: the CPU's measured frames are dropped, the GPU's kept.
         assert_eq!(out.len(), 12);
         assert!(out.iter().all(|planes| *planes), "{out:?}");
+    }
+
+    #[test]
+    fn an_in_range_but_wrong_gpu_warmup_discards_every_gpu_trial_frame() {
+        if overridden(&[RENDERER_ENV]) {
+            return;
+        }
+        let mut planes = effectcraft_raster::yuv::Planes { y: vec![16; 16 * 8], u: vec![128; 8 * 4], v: vec![128; 8 * 4] };
+        *planes.v.last_mut().unwrap() += 2;
+        let accel = QuickPlanes { wait: std::time::Duration::ZERO, planes };
+        let (choice, out) = measured_h264(&accel, |_| std::thread::sleep(std::time::Duration::from_millis(10)));
+        assert_eq!(choice.renderer, crate::JobRenderer::Cpu, "{choice:?}");
+        assert_eq!(out, vec![false; 12]);
     }
 
     /// An accelerator that gives no planes leaves the conversion to the CPU whichever compositor
