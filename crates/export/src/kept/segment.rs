@@ -6,14 +6,19 @@ use effectcraft_project::render_queue::GroupMissStage;
 
 use super::{EncodedPacket, EncodedUnit, HistoryReader, Kept, MAX_FILE, MAX_PIECE, Ordering, Piece, Read, Sources, Stream, TrackClock, lock};
 
+mod hold;
+
 /// Charge retained entries and paths for both replay modes. Bound the
 /// number of snapshots separately.
 const LIST_BUDGET: u64 = 16 << 20;
 const MAX_SNAPSHOTS: usize = 1 << 16;
+const MAX_GROUP_HINTS: usize = 4096;
 
 #[derive(Default)]
 pub(super) struct Proofs {
+    hold: hold::Slot,
     snapshots: Vec<Sources>,
+    by_group: std::collections::HashMap<u128, usize>,
     originals: std::collections::HashMap<u128, effectcraft_render::disk_cache::EntryFiles>,
     charged: u64,
 }
@@ -48,8 +53,30 @@ impl Proofs {
         self.snapshots.iter().enumerate().rev().take(8).find_map(|(i, saved)| (saved == sources).then_some(i))
     }
 
-    fn can_retain(&mut self, sources: &Sources) -> bool {
-        self.recent(sources).is_some() || self.reserve(sources.list_bytes() as u64)
+    // A rotation of nine shots can miss the recent window on every visit.
+    // The address only suggests one older candidate. Even a replacement
+    // under the same key must match every stamp and both generations.
+    fn known_group(&self, key: u128, sources: &Sources) -> Option<usize> {
+        self.recent(sources).or_else(|| self.by_group.get(&key).copied().filter(|&i| self.snapshots.get(i) == Some(sources)))
+    }
+
+    fn can_retain(&mut self, key: u128, sources: &Sources) -> bool {
+        self.known_group(key, sources).is_some() || self.reserve(sources.list_bytes() as u64)
+    }
+
+    fn retain_group(&mut self, key: u128, sources: Sources) -> Option<usize> {
+        if let Some(index) = self.known_group(key, &sources) {
+            return Some(index);
+        }
+        let index = self.push(sources)?;
+        // At most one hint per new snapshot. Failure to index it leaves
+        // the original proof and the recent-window fallback intact.
+        if let Some(saved) = self.by_group.get_mut(&key) {
+            *saved = index;
+        } else if self.by_group.len() < MAX_GROUP_HINTS && self.by_group.try_reserve(1).is_ok() {
+            self.by_group.insert(key, index);
+        }
+        Some(index)
     }
 
     /// Parallel readers must book their proof before releasing the packets.
@@ -58,9 +85,10 @@ impl Proofs {
     pub(super) fn retain(&mut self, sources: Sources) -> Option<usize> {
         // Even different pictures can depend on the same footage. Compare
         // every stamp and both generations, never just a path or cache key.
-        if let Some(index) = self.recent(&sources) {
-            return Some(index);
-        }
+        self.recent(&sources).or_else(|| self.push(sources))
+    }
+
+    fn push(&mut self, sources: Sources) -> Option<usize> {
         let bytes = sources.list_bytes() as u64;
         if !self.reserve(bytes) {
             return None;
@@ -81,6 +109,7 @@ impl Proofs {
 }
 
 pub(super) struct Segment {
+    key: u128,
     cursor: HistoryReader,
     count: usize,
     per_frame: usize,
@@ -233,6 +262,9 @@ impl Stream<'_, '_> {
 
     /// All samples are owned before submission, so validate them in one pass.
     pub(super) fn buffered_group(&self, read: Read, repeated: bool) -> Result<EncodedUnit, GroupMissStage> {
+        if self.segment_spill() && self.even.is_none() && self.kept.idle.is_none() && self.keys.get().is_some_and(|keys| keys.frames.stable_inputs()) {
+            return hold::read(self, read, repeated);
+        }
         self.buffered_group_with_proof(read, repeated).map(|(unit, _)| unit)
     }
 
@@ -257,7 +289,7 @@ impl Stream<'_, '_> {
         if repeated && !sources.matches_files(proofs.originals.get(&read.key).ok_or(GroupMissStage::OriginalMissing)?) {
             return Err(GroupMissStage::SourcesDiffer);
         }
-        let proof = proofs.retain(sources).ok_or(GroupMissStage::ProofBudget)?;
+        let proof = proofs.retain_group(read.key, sources).ok_or(GroupMissStage::ProofBudget)?;
         Ok((unit, proof))
     }
 
@@ -279,10 +311,10 @@ impl Stream<'_, '_> {
         self.preflight_group(cursor.timings())?;
         // The open cursor already owns its bounded list. Only charge a new
         // snapshot, and recheck admission after the last packet.
-        if !lock(&self.kept.segments).can_retain(cursor.source_snapshot()) {
+        if !lock(&self.kept.segments).can_retain(key, cursor.source_snapshot()) {
             return None;
         }
-        Some(Box::new(Segment { cursor, count, per_frame: self.per_frame }))
+        Some(Box::new(Segment { key, cursor, count, per_frame: self.per_frame }))
     }
 }
 
@@ -298,7 +330,7 @@ impl Segment {
         if !kept.replay_valid_revision() {
             return Err(crate::io("cached segment revision changed during replay"));
         }
-        lock(&kept.segments).retain(sources).ok_or_else(|| crate::io("cached segment source proof exceeded its budget"))?;
+        lock(&kept.segments).retain_group(self.key, sources).ok_or_else(|| crate::io("cached segment source proof exceeded its budget"))?;
         Ok(())
     }
 }
@@ -879,6 +911,69 @@ mod tests {
     }
 
     #[test]
+    fn repeated_short_groups_use_one_verified_copy_until_a_drop_or_rewrite() {
+        with_frames(18, |stream, _| {
+            let cache = stream.kept.cache;
+            stream.begin(0);
+            for i in 0..3 {
+                stream.kept.note(i, ReadFiles::default());
+                stream.add(&[i as u8 + 1], None, i == 0, 0, i + 1);
+            }
+            stream.finish();
+            cache.flush();
+            let mut runs = Runs::new(Some(stream), 18, 1);
+            let Piece::Kept { key, .. } = runs.pieces[0] else { panic!() };
+            let mut replay = |start| {
+                let packets = &mut runs.next(start).unit.unwrap().packets;
+                // Simulate a consumer taking the bytes. Every subsequent
+                // occurrence must still own a complete, independent unit.
+                let data: Vec<_> = packets.iter_mut().flat_map(|p| std::mem::take(&mut p.data)).collect();
+                assert_eq!(data, [1, 2, 3]);
+            };
+            replay(0);
+            replay(3);
+            let loaded = cache.stats().hits;
+            replay(6);
+            replay(9);
+            assert_eq!(cache.stats().hits, loaded);
+            cache.drop_files(["unrelated"]);
+            cache.flush();
+            replay(12);
+            assert!(cache.stats().hits > loaded);
+            let mut replacement = cache.get_encoded(key).unwrap();
+            replacement.packets[2].key = true;
+            assert!(cache.put_encoded(key, replacement, &ReadFiles::default(), cache.drop_generation(), std::time::SystemTime::now()));
+            cache.flush();
+            assert!(runs.next(15).fresh, "the replacement must pass sync preflight");
+        });
+    }
+
+    #[test]
+    fn a_retained_group_still_needs_its_original_source_and_purge_generation() {
+        for purge in [false, true] {
+            with_stream(|stream, source| {
+                let files = [ReadFile::new(source, FileStamp::native(source).unwrap())].into_iter().collect();
+                capture(stream, Some(files));
+                let read = stream.group_read(stream.pieces()[0]).unwrap();
+                let load = || stream.buffered_group(read, false);
+                let original = load().unwrap();
+                assert_eq!(load().unwrap(), original);
+                let cache = stream.kept.cache;
+                let hits = cache.stats().hits;
+                assert_eq!(load().unwrap(), original);
+                assert_eq!(cache.stats().hits, hits);
+                if purge {
+                    let _ = cache.clear();
+                } else {
+                    fs::write(source, b"changed between repeats").unwrap();
+                }
+                assert!(load().is_err());
+                assert!(!stream.kept.replay_valid());
+            });
+        }
+    }
+
+    #[test]
     fn streamed_alternating_dependencies_fit_at_capacity_but_new_generations_miss() {
         with_stream(|stream, source| {
             let files = [ReadFile::new(source, FileStamp::native(source).unwrap())].into_iter().collect();
@@ -905,6 +1000,47 @@ mod tests {
             assert!(stream.segment(first).is_none());
             assert!(lock(&stream.kept.segments).valid(cache));
             fs::write(source, b"changed after delivery").unwrap();
+            assert!(!lock(&stream.kept.segments).valid(cache));
+        });
+    }
+
+    #[test]
+    fn rotating_groups_reuse_older_proofs_but_a_replacement_needs_its_own() {
+        with_stream(|stream, source| {
+            let cache = stream.kept.cache;
+            let store = |key, path: &str| {
+                let files = [ReadFile::new(path, FileStamp::native(path).unwrap())].into_iter().collect();
+                let unit = EncodedUnit { packets: vec![EncodedPacket { data: vec![1], key: true, offset: 0, after: 1 }] };
+                assert!(cache.put_encoded(key, unit, &files, cache.drop_generation(), std::time::SystemTime::now()));
+                cache.flush();
+                Read { key, bytes: cache.encoded_bytes(key).unwrap(), packets: 1 }
+            };
+            let mut rotation = Vec::new();
+            for key in 0..12 {
+                let path = format!("{source}-{key}");
+                fs::write(&path, b"shot").unwrap();
+                let read = store(key, &path);
+                let (_, index) = stream.buffered_group_with_proof(read, false).unwrap();
+                rotation.push((read, index));
+            }
+            lock(&stream.kept.segments).charged = LIST_BUDGET;
+            for &(read, original) in &rotation {
+                stream.segment(read).unwrap().consume(stream.kept, |_, _| Ok(())).unwrap();
+                assert_eq!(stream.buffered_group_with_proof(read, false).unwrap().1, original);
+            }
+            assert_eq!(lock(&stream.kept.segments).snapshots.len(), rotation.len());
+
+            let replacement = store(rotation[0].0.key, source);
+            let refused = |read| {
+                assert!(stream.segment(read).is_none());
+                assert!(matches!(stream.buffered_group_with_proof(read, false), Err(GroupMissStage::ProofBudget)));
+            };
+            refused(replacement);
+            cache.drop_files(["unrelated"]);
+            cache.flush();
+            refused(rotation[1].0);
+            assert!(lock(&stream.kept.segments).valid(cache));
+            fs::write(format!("{source}-0"), b"edited after replacement").unwrap();
             assert!(!lock(&stream.kept.segments).valid(cache));
         });
     }
@@ -1224,7 +1360,7 @@ mod tests {
                     assert!(!cfg!(unix));
                     return;
                 }
-                runs.segment = Some(Box::new(Segment { cursor, count: 3, per_frame: 1 }));
+                runs.segment = Some(Box::new(Segment { key, cursor, count: 3, per_frame: 1 }));
                 let mut written = 0;
                 let result = runs.next(0).write_packets(|i, _| {
                     written += 1;
