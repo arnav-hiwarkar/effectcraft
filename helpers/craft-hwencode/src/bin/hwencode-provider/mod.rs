@@ -456,6 +456,7 @@ fn movie_time(stamp: i64, preroll: u64, step: u32) -> Result<i64> {
 
 struct Job {
     plan: Open,
+    trial: Trial,
     end: u64,
     encoder: Encoder,
     headers: Headers,
@@ -624,6 +625,7 @@ impl Job {
         let tail = install.tail;
         let job = Self {
             plan,
+            trial,
             end,
             encoder,
             headers,
@@ -697,6 +699,7 @@ impl Job {
             if self.reorder {
                 Order::check_window(index, packet.pts, self.preroll, self.sent, interval)?;
             }
+            self.trial.check_delayed_idr(index, self.preroll, interval, sample.key)?;
             if frame.is_none() && self.plan.nvenc_cq.is_some() && sample.key && index - self.order.last_key != interval {
                 return Err(invalid("unexpected IDR in trailing NVENC target quality probe"));
             }
@@ -882,7 +885,7 @@ pub fn run() -> Result<()> {
                             reply["probe_inputs"] = json!(install.probe_inputs(&job.plan));
                             reply["nvenc_cq_probe"] = json!(evidence);
                         }
-                        if let Some(receipt) = install.trial.receipt() {
+                        if let Some(receipt) = job.trial.receipt() {
                             reply["nvenc_trial"] = receipt;
                         }
                         if let Some(queue) = job.plan.vaapi_queue {
