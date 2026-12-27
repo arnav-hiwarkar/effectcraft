@@ -196,13 +196,26 @@ def verify_pair(row, arm, index, args, renderer, target, native):
         raise ValueError("wrong provider or rate in hardware comparison")
 
 
-def native_summary(report, speeds):
+def paired_speed(base, head):
+    # read_capture has checked five complete ABBA blocks. Compare the two
+    # exports per arm within each block before taking the median across blocks.
+    if len(base) != len(head) or len(base) != len(ORDER) // 2:
+        raise ValueError("incomplete paired comparison")
+    def elapsed(rows, i):
+        return rows[i]["wall_us"] + rows[i + 1]["wall_us"]
+    return median(elapsed(base, i) / elapsed(head, i) for i in range(0, len(base), 2))
+
+
+def native_summary(report, speeds, paired):
     metrics = curves(report)["curves"]
     failures = [name for name, row in metrics.items()
                 if row["bd_pct"] > 0 or row["worst_speed"] < 1]
     if min(speeds) < 1:
         failures.append("same-target wall time")
+    if min(paired) < 1:
+        failures.append("paired wall time")
     return dict(curves=metrics, hold=failures, regime="cold/HW", minimum_target_speed=min(speeds),
+                minimum_paired_speed=min(paired),
                 device_and_rate_readback="unverified", automatic=False)
 
 
@@ -353,14 +366,16 @@ def evaluate(directory, reference, reducer, receipt, planes=None, expected=None)
             points.append(" ".join(map(str, [arm, target, result["video_bytes"], wall, *result["quality"]])))
         # A clipped or nonmonotone BD curve must not erase the per-target evidence.
         if args.schema == 2:
-            for row in screens.values():
+            for target, row in screens.items():
                 row.pop("candidate", None)
+                row["paired_speed"] = paired_speed(groups["base", target], groups["head", target])
         emit(same_target=screens)
         report = subprocess.check_output([reducer.resolve(), "--wall-us"], text=True,
                                          input="\n".join(points) + "\n", timeout=30)
         if args.schema == 2:
             walls = {(arm, target): wall for arm, target, _, wall in samples}
-            summary = native_summary(report, [walls["base", t] / walls["head", t] for t in args.kbps])
+            summary = native_summary(report, [walls["base", t] / walls["head", t] for t in args.kbps],
+                                     [screens[t]["paired_speed"] for t in args.kbps])
             if any("reason" in row for row in screens.values()):
                 summary["hold"].append("inconclusive frame comparison")
         else:

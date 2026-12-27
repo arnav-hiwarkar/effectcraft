@@ -109,7 +109,8 @@ and size above, on H.264 and HEVC. Score with the ordinary hardware_rd.py
 score command using the capture digest. Five ABBA blocks per target use
 fresh processes with zero B pictures. Run both the default VBR sweep
 and a separate `--native-rate cbr` sweep. The comparison holds on
-any median whole-export slowdown, worst matched-quality slowdown or
+any slowdown in pooled medians or the median of five within-block speed
+ratios, worst matched-quality slowdown or
 positive BD-rate on any measured curve. Unstable bytes or invalid curves
 leave no qualifying result. The comparison never builds a calibration
 table. Separately verify engine fps, HEVC fixed QP, Main10 depth

@@ -121,10 +121,26 @@ class WindowsComparison(unittest.TestCase):
         from hardware_rd import native_summary
 
         rows = [f"{name} 20 40 0 0 1 1" for name in ("Y", "U", "V", "VMAF", "VMAF-worst-5pct")]
-        self.assertFalse(native_summary("\n".join(rows), [1, 1])["hold"])
+        self.assertFalse(native_summary("\n".join(rows), [1, 1], [1, 1])["hold"])
         rows[1] = "U 20 40 0.01 0.01 2 1"
-        result = native_summary("\n".join(rows), [2, .999])
+        result = native_summary("\n".join(rows), [2, .999], [1, 1])
         self.assertEqual(set(result["hold"]), {"U", "same-target wall time"})
+
+    def test_pooled_medians_can_hide_a_slowdown_in_three_of_five_blocks(self):
+        from hardware_rd import native_summary, paired_speed
+        from statistics import median
+
+        base = [10, 20, 30, 40, 50]
+        head = [11, 21, 5, 41, 45]
+        self.assertGreater(median(base) / median(head), 1)
+        def runs(times):
+            return [dict(wall_us=t) for t in times for _ in range(2)]
+        paired = paired_speed(runs(base), runs(head))
+        self.assertLess(paired, 1)
+        report = "\n".join(f"{name} 20 40 0 0 1 1" for name in ("Y", "U", "V", "VMAF", "VMAF-worst-5pct"))
+        self.assertIn("paired wall time", native_summary(report, [median(base) / median(head)], [paired])["hold"])
+        with self.assertRaises(ValueError):
+            paired_speed(runs(base), runs(head)[:-1])
 
     def test_native_capture_rejects_substitution_on_replay(self):
         import argparse
