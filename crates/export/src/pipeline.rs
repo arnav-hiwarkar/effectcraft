@@ -115,6 +115,8 @@ const PROBE_CPU_FRAMES: usize = 8;
 /// Short jobs skip throughput timing. Packed movie paths can still compare
 /// their first picture when the batch has space for two outputs.
 const PROBE_MIN_JOB: u64 = 12;
+/// Limit the cost of proving a static movie before the first Auto batch.
+const HOLD_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
 
 /// Only like-for-like encoder inputs can request a short-job comparison.
 type Agreement<'a, I> = Option<&'a dyn Fn(&I, &I) -> bool>;
@@ -1654,6 +1656,30 @@ impl<'a> Cx<'a> {
         let Some(comp) = self.comp() else { return false };
         let Some(key) = self.held_key(comp, 0) else { return false };
         (1..frames).all(|i| ready() && self.held_key(comp, i) == Some(key)) && ready()
+    }
+
+    /// Until Auto chooses, held_key cannot group the first batch. A movie
+    /// with just one distinct demand has no steady-state throughput to time.
+    /// Use the CPU reference Auto would already draw and let the regular hold
+    /// path recheck each key and propagate read logs. Never reuse hint pixels.
+    fn settle_constant_movie(&self, comp: &Comp, ks: &[u64], budget: std::time::Duration) {
+        if ks.is_empty()
+            || self.choice().is_some()
+            || !self.job.options.strict_footage
+            || self.frame_times.is_some()
+            || self.comp().is_none_or(|c| !std::ptr::eq(comp, c))
+        {
+            return;
+        }
+        let total = self.job.settings.frame_count(comp);
+        // A short singleton normally draws no CPU reference. A long
+        // singleton otherwise times both renderers on discarded frames.
+        if (ks.len() == 1 && total < PROBE_MIN_JOB) || ks.iter().any(|&k| k >= total) {
+            return;
+        }
+        if self.timed(Stage::Render, || self.one_av1_picture(total, budget)) {
+            self.decide(Choice { renderer: crate::JobRenderer::Cpu, gpu_ms: None, cpu_ms: None, why: "one picture throughout the movie" });
+        }
     }
 
     /// The AV1 helper opens before the first movie batch chooses a renderer.
@@ -3469,6 +3495,9 @@ impl<'a> Cx<'a> {
     /// GPU rounding may differ, so leave jobs configured to keep encoded pictures on their
     /// original path. The cache key does not distinguish the two conversions.
     pub(crate) async fn gop_frames(&self, comp: &Comp, ks: Vec<u64>, (channels, w, h): (Channels, u32, u32), input: Input, packed: bool) -> Vec<Pixels> {
+        if packed && self.keyed_holds && size.0 == Channels::Rgb && matches!(input, Input::Yuv420(Yuv420 { dither: false, .. }) | Input::Main10 { .. }) {
+            self.settle_constant_movie(comp, &ks, HOLD_PROBE_BUDGET);
+        }
         // After a CPU win the following groups can use CPU-only holds and tiles.
         let packed = packed && self.choice().is_none_or(|c| c.renderer == crate::JobRenderer::Gpu);
         if self.exact_holds
@@ -3599,6 +3628,9 @@ impl<'a> Cx<'a> {
         (channels, w, h): (Channels, u32, u32),
         input: Input,
     ) -> Vec<Arc<Pixels>> {
+        if channels == Channels::Rgb && self.plane_source(input).is_some() {
+            self.settle_constant_movie(comp, &ks, HOLD_PROBE_BUDGET);
+        }
         if self.sparse_tiles {
             // Consume a tile reference even on refusal. Generic key-based
             // patching cannot verify the previous uniform-cell partition.
@@ -7018,6 +7050,19 @@ mod tests {
             assert_eq!(*probe.0.lock().unwrap(), Some(strict_footage));
             assert!(cx.choice().is_none());
             assert!(cx.frame_times.as_ref().unwrap().lock().unwrap().is_empty());
+            cx.settle_constant_movie(cx.comp().unwrap(), &[0, 1], std::time::Duration::MAX);
+            assert!(cx.choice().is_none(), "per-frame logs need all the draws");
+            cx.frame_times = None;
+            let comp = cx.comp().unwrap();
+            cx.settle_constant_movie(comp, &[0, 1], std::time::Duration::ZERO);
+            assert!(cx.choice().is_none());
+            cx.settle_constant_movie(comp, &[0, 1], std::time::Duration::MAX);
+            if strict_footage {
+                assert_eq!(cx.choice().unwrap().renderer, crate::JobRenderer::Cpu);
+                assert_eq!(cx.runs(comp, &[0, 1, 2, 3]).len(), 1);
+            } else {
+                assert!(cx.choice().is_none());
+            }
         }
     }
 
@@ -7091,6 +7136,9 @@ mod tests {
         assert!(!auto.one_av1_picture(4, std::time::Duration::ZERO));
         assert!(auto.choice().is_none());
         assert!(auto.frame_times.as_ref().unwrap().lock().unwrap().is_empty());
+        auto.frame_times = None;
+        auto.settle_constant_movie(auto.comp().unwrap(), &[0, 1], std::time::Duration::MAX);
+        assert!(auto.choice().is_none(), "the pulse outside the first batch rules out a constant movie");
         let gpu = settled(crate::JobRenderer::Gpu);
         assert!(gpu.one_av1_picture(4, std::time::Duration::MAX));
         assert!(!gpu.one_av1_picture(7, std::time::Duration::MAX));
