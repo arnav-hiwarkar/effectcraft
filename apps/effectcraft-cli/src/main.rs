@@ -1389,8 +1389,11 @@ fn render_job(args: &Args, disconnected: Option<&AtomicBool>) -> Result<Value, F
     memory::admit(&s, args)?;
     let exporter = deadline::install(args, &mut s)?;
     let started = std::time::Instant::now();
-    s.execute("renderQueue.render", json!({"wait": false, "allowMissing": args.flag("--allow-missing")})).map_err(err)?;
-    let total = wait_for_render(&mut s, &attempted, progress, started, disconnected);
+    let total = memory::supervise(
+        &mut s,
+        |s| s.execute("renderQueue.render", json!({"wait": false, "allowMissing": args.flag("--allow-missing")})).map(|_| ()).map_err(err),
+        |s| wait_for_render(s, &attempted, progress, started, disconnected),
+    )?;
     if let Some(cache) = &s.disk_cache {
         // (what is still queued would be lost with the process)
         cache.flush();
@@ -1410,18 +1413,20 @@ fn render_receipt(
     use effectcraft_engine::project::render_queue::RenderStatus;
     let mut results = vec![];
     let mut failed = vec![];
+    // A measured render admits exactly one output. Hold its success message
+    // until cache flush and the final RSS sample have both completed.
+    let measured = memory::guarded() || args.flag("--peak-rss");
+    let mut pending = None;
     for it in s.project.render_queue.iter().filter(|i| attempted.contains(&i.id)) {
         let name = s.project.item(it.comp).map(|i| i.name.clone()).unwrap_or_else(|| "?".into());
         match &it.status {
             RenderStatus::Done => {
-                note!(
-                    "done: {}",
-                    diagnostic(format!("{name} → {} in {:.2}s", it.last_output.as_deref().unwrap_or("?"), it.render_time.unwrap_or(0.0)), progress)
-                );
-                if let Some(t) = &it.last_timing {
-                    note!("timing: {}", diagnostic(t.summary(), progress));
-                }
                 results.push(rendered_item(&name, it));
+                if measured {
+                    pending = Some((name, it));
+                } else {
+                    report_done(&name, it, progress);
+                }
             }
             RenderStatus::Failed(e) => failed.push(format!("{name}: {e}")),
             other => failed.push(format!("{name}: {}", other.label())),
@@ -1432,11 +1437,24 @@ fn render_receipt(
     }
     let mut receipt = json!({"rendered": results});
     memory::finish(&mut receipt, args)?;
+    if let Some((name, item)) = pending {
+        report_done(&name, item, progress);
+    }
     // Encoding or finalizing the file can still fail after the last frame callback.
     if let Some(total) = total {
         note!("progress {total} {total} {:.1} 0.0", started.elapsed().as_secs_f64());
     }
     Ok(receipt)
+}
+
+fn report_done(name: &str, item: &effectcraft_engine::project::render_queue::RenderQueueItem, progress: bool) {
+    note!(
+        "done: {}",
+        diagnostic(format!("{name} → {} in {:.2}s", item.last_output.as_deref().unwrap_or("?"), item.render_time.unwrap_or(0.0)), progress)
+    );
+    if let Some(t) = &item.last_timing {
+        note!("timing: {}", diagnostic(t.summary(), progress));
+    }
 }
 
 fn rendered_item(name: &str, item: &effectcraft_engine::project::render_queue::RenderQueueItem) -> Value {

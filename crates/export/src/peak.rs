@@ -106,6 +106,14 @@ pub fn enforce() -> Result<()> {
     Ok(())
 }
 
+/// A failed monitor cannot certify the interval it was meant to cover.
+/// Use the same sticky failure and credit cutoff as a missing reading.
+pub fn monitor_lost() {
+    if let Some(guard) = GUARD.get() {
+        let _ = guard.lock().unwrap_or_else(PoisonError::into_inner).sample(None, &credits::SHARED);
+    }
+}
+
 pub fn read_peak() -> Option<u64> {
     parse_peak(&std::fs::read_to_string("/proc/self/status").ok()?)
 }

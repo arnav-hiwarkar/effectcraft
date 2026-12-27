@@ -62,6 +62,61 @@ pub(super) fn admit(session: &Session, args: &Args) -> Result<(), Failure> {
     Ok(())
 }
 
+/// A progress write can block the polling thread indefinitely. Keep the
+/// worker's stop signal reachable even inside a long encode or trailer flush.
+/// Start the monitor before dispatch so a spawn failure cannot orphan a job.
+pub(super) fn supervise<T>(
+    session: &mut Session,
+    submit: impl FnOnce(&mut Session) -> Result<(), Failure>,
+    drain: impl FnOnce(&mut Session) -> T,
+) -> Result<T, Failure> {
+    #[cfg(target_os = "linux")]
+    if guarded() {
+        return std::thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::channel();
+            let monitor = std::thread::Builder::new()
+                .name("export-rss".into())
+                .spawn_scoped(scope, move || watch(receive, || peak::enforce().is_err()))
+                .map_err(|e| Failure::Error(format!("cannot start peak RSS monitor: {e}")))?;
+            submit(session)?;
+            if let Some(job) = &session.render_job
+                && send.send(job.shared.clone()).is_err()
+            {
+                job.cancel();
+            }
+            let result = drain(session);
+            // Disconnect wakes the monitor immediately, including on unwind.
+            drop(send);
+            if monitor.join().is_err() {
+                peak::monitor_lost();
+            }
+            Ok(result)
+        });
+    }
+    submit(session)?;
+    Ok(drain(session))
+}
+
+#[cfg(target_os = "linux")]
+fn watch(queue: std::sync::mpsc::Receiver<std::sync::Arc<effectcraft_engine::render_queue::JobShared>>, mut refused: impl FnMut() -> bool) {
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Duration;
+
+    let Ok(job) = queue.recv() else { return };
+    // A blocked progress sink can also delay the final poll after the
+    // worker exits. Release its queue state without waiting for that poll.
+    while !job.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).finished {
+        if refused() {
+            // The RSS lock has been released before acquiring the queue lock.
+            job.cancel();
+            return;
+        }
+        if !matches!(queue.recv_timeout(Duration::from_millis(25)), Err(RecvTimeoutError::Timeout)) {
+            return;
+        }
+    }
+}
+
 // Keep estimates separate from measured RSS. An explicit reservation
 // (for example, the writer) can exist without automatic window metering.
 #[cfg(target_os = "linux")]
@@ -153,5 +208,44 @@ fn attach(response: &mut Value, args: &Args, memory: Value) {
         response["memory"] = memory;
     } else {
         let _ = writeln!(std::io::stderr(), "memory: {memory}");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::sync::{Arc, atomic::Ordering, mpsc};
+
+    use effectcraft_engine::render_queue::JobShared;
+
+    #[test]
+    fn refusal_signals_the_worker_without_a_progress_poll() {
+        let shared = Arc::new(JobShared::default());
+        let (send, receive) = mpsc::channel();
+        send.send(shared.clone()).unwrap();
+        drop(send);
+        super::watch(receive, || true);
+        assert!(shared.cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_completed_worker_is_never_cancelled_by_a_late_monitor_start() {
+        let shared = Arc::new(JobShared::default());
+        shared.state.lock().unwrap().finished = true;
+        let (send, receive) = mpsc::channel();
+        send.send(shared.clone()).unwrap();
+        drop(send);
+        super::watch(receive, || true);
+        assert!(!shared.cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn drain_disconnect_releases_the_job_without_cancelling_it() {
+        let shared = Arc::new(JobShared::default());
+        let (send, receive) = mpsc::channel();
+        send.send(shared.clone()).unwrap();
+        drop(send);
+        super::watch(receive, || false);
+        assert!(!shared.cancel.load(Ordering::Acquire));
+        assert!(Arc::try_unwrap(shared).is_ok());
     }
 }

@@ -45,6 +45,23 @@ The baseline is supplied by the operator. The binary cannot verify that it came 
 - The process checks before startup of the render, while waiting, on batch progress, inside the publication and rollback path, and at drain. Losing the reading or exceeding the limit is sticky. A refusal returns a failure status with `unavailable` or `exceeded`. An unrelated export error can still have `within_limit`. Require a successful exit and a complete output.
 - This is cooperative. A single allocation can overshoot, and an OS kill can preempt reporting. Publication checks use the existing cleanup and replacement journal. A violation first detected after the journal closes fails the run and may leave a completed output. Keep experimental outputs separate. There is no automatic retry or mid-process allocator switch.
 
+### Cancellation and completion
+
+Only the guarded executable starts a monitoring thread. It samples while the
+native queue runs, independently of progress writes, and requests cooperative
+cancellation on refusal. The polling interval is 25 ms. Scheduling and work
+between cancellation points can delay a stop. An unread stderr pipe can still
+hold up the CLI itself. The monitor exits on worker completion or disconnect
+and is joined before the final sample. Its own memory counts toward the peak.
+
+The first refusal determines `memory.status`. If RSS crosses the limit first,
+`first_excess_kib` records that sample. A later telemetry failure sets
+`telemetry_lost` without hiding the excess. When telemetry fails first, the
+status remains `unavailable` even if a later reading exceeds the limit.
+`peak_kib` keeps the largest available reading. A queue error and the guard
+reason can both appear in the error message. Measured exports defer the CLI's
+`done:` and final progress lines until the drain check succeeds.
+
 ## How to disprove the hypothesis
 
 ### Single-export admission (unmeasured)
