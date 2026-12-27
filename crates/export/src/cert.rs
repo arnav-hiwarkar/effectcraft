@@ -601,7 +601,10 @@ impl ExactBatch {
             || cx.project.settings.bit_depth != BitDepth::Bpc8
             || cx.job.project.settings.bit_depth != BitDepth::Bpc8
             || comp.layers.iter().any(|l| {
-                l.track_matte.is_some() || l.preserve_transparency || l.transform().and_then(|tr| tr.get("opacity")).is_some_and(|p| p.expr.is_some())
+                l.stretch != 100.0
+                    || l.track_matte.is_some()
+                    || l.preserve_transparency
+                    || l.transform().and_then(|tr| tr.get("opacity")).is_some_and(|p| p.expr.is_some())
             });
         let proof = if whole_pose { MovieProof::Durations } else { MovieProof::PrivateTrack };
         Self::for_movie(cx, previous, frames, proof)
@@ -693,6 +696,10 @@ impl ExactBatch {
                 cycle_layer(comp, layer)
             } else if linked {
                 linked_layer(comp, layer)
+            } else if kind == MovieProof::Durations && layer.stretch != 100.0 {
+                // Only the sampled writer compares every output instant in
+                // layer time. A solid has no moving source of its own.
+                matches!(layer.source, LayerSource::Solid { .. }) && layer.stretch == layer.effective_stretch() && layer.has_video() && independent_pose(layer)
             } else {
                 independent(layer)
             };
@@ -947,6 +954,10 @@ fn independent(layer: &Layer) -> bool {
 }
 
 fn independent_settings(layer: &Layer) -> bool {
+    layer.stretch == 100.0 && independent_pose(layer)
+}
+
+fn independent_pose(layer: &Layer) -> bool {
     layer.track_matte.is_none() && !layer.switches.motion_blur && standalone_settings(layer)
 }
 
@@ -961,7 +972,8 @@ fn cycle_layer(comp: &Comp, layer: &Layer) -> bool {
             && layer.effects().is_some_and(|fx| fx.children.is_empty())
             && layer.transform().and_then(|tr| tr.get("opacity")).is_some_and(fixed)
     };
-    standalone_settings(layer)
+    layer.stretch == 100.0
+        && standalone_settings(layer)
         && (!layer.switches.motion_blur || can_sample())
         && (layer.has_video() || comp.layers.iter().any(|l| l.track_matte.is_some_and(|m| m.layer == layer.id)))
         && layer.track_matte.is_none_or(|m| m.layer != layer.id && comp.layer(m.layer).is_some_and(|source| source.track_matte.is_none()))
@@ -978,6 +990,7 @@ fn linked_layer(comp: &Comp, layer: &Layer) -> bool {
     use effectcraft_color::BlendMode;
 
     !layer.switches.motion_blur
+        && layer.stretch == 100.0
         && simple_2d(layer)
         && matches!(layer.blend_mode, BlendMode::Normal | BlendMode::Screen)
         && (layer.has_video() || comp.layers.iter().any(|l| l.track_matte.is_some_and(|m| m.layer == layer.id)))
@@ -1003,7 +1016,6 @@ fn simple_2d(layer: &Layer) -> bool {
         && layer.auto_orient == AutoOrient::Off
         && !layer.environment
         && !layer.environment_background
-        && layer.stretch == 100.0
 }
 
 /// Structural hint only. Never use this to reuse pixels. Unlike the exact

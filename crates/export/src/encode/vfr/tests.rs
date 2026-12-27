@@ -465,6 +465,54 @@ fn event_proof_keeps_a_one_frame_insert_and_declines_keyed_interior_motion() {
 }
 
 #[test]
+fn stretched_holds_keep_the_layer_time_pulse_across_a_batch_boundary() {
+    use effectcraft_project::{Keyframe, Value};
+
+    let (mut project, comp) = pulse();
+    let mut output = OutputModule::for_format(OutputFormat::Hevc);
+    output.codec.rate_control = RateControlMode::Quality;
+    output.audio = AudioOutput::Off;
+    let classify = |project: &Project| {
+        let job = Job {
+            project,
+            comp,
+            settings: &RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
+            output: &output,
+            path: "stretched.mp4",
+            expr: None,
+            footage: &NoFootage,
+            accel: None,
+            nested_switches: true,
+            sink: None,
+            options: JobOptions { strict_footage: true, ..Default::default() },
+        };
+        let cx = crate::Cx::new(&job);
+        assert!(crate::cert::ExactBatch::for_private_track(&cx, &[0, 29]).is_none());
+        assert!(super::event_runs(&cx, FRAMES as u64, 29).is_none());
+        super::sampled_runs(&cx, FRAMES as u64, 29)
+    };
+    let layer = &mut project.comp_mut(comp).unwrap().layers[0];
+    (layer.in_point, layer.out_point) = (RATE.tick_of(0), RATE.tick_of(FRAMES));
+    layer.start_time = RATE.tick_of(30);
+    layer.props.prop_mut("transform/opacity").unwrap().keys =
+        [(0, 0.0), (2, 100.0), (4, 0.0)].map(|(i, v)| Keyframe::new(RATE.tick_of(i), Value::Scalar(v)).hold()).to_vec();
+
+    // The layer-time interval [2, 4) includes its low key in both directions.
+    // At -50% the only red sample is the first instant of the second batch.
+    for (stretch, first, length) in [(50.0, 31, 1), (-50.0, 29, 1), (200.0, 34, 4), (-200.0, 23, 4)] {
+        project.comp_mut(comp).unwrap().layers[0].stretch = stretch;
+        assert_eq!(classify(&project).unwrap(), [first, length, FRAMES as u32 - first - length]);
+    }
+    project.comp_mut(comp).unwrap().layers[0].stretch = 0.0;
+    assert!(classify(&project).is_none());
+    let remap = build::Ids(&mut project.next_id).prop("timeRemap", "Time Remap", Value::Scalar(0.0));
+    let layer = &mut project.comp_mut(comp).unwrap().layers[0];
+    layer.stretch = -50.0;
+    layer.props.children.push(remap.into());
+    assert!(classify(&project).is_none());
+}
+
+#[test]
 fn refused_hardware_preserves_a_hidden_matte_pulse_after_deep_crop() {
     use crate::{HardwareJob, HardwareRefusal, HardwareRequest, HardwareVideo};
     use effectcraft_project::render_queue::{Crop, Resize, ResizeQuality};
