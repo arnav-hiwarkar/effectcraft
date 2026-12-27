@@ -369,6 +369,8 @@ impl std::str::FromStr for VideoAdapter {
 }
 
 pub struct VideoHelperEncoder {
+    // Set only by the trusted installed-fleet loader.
+    automatic_history: bool,
     adapters: Vec<VideoAdapter>,
     pub options: Options,
     /// Restrict helper admission to direct imports from the render device.
@@ -407,6 +409,7 @@ impl VideoHelperEncoder {
         let fallback_history = std::env::var_os("EFFECTCRAFT_FALLBACK_HISTORY").is_none_or(|v| v == "1");
         Self {
             adapters,
+            automatic_history: false,
             require_device_surface: std::env::var_os("EFFECTCRAFT_HW_REQUIRE_DEVICE_SURFACE").is_some_and(|v| v == "1"),
             options: Options { load_timeout, ..Options::default() },
             start_timeout: Duration::from_secs(30),
@@ -428,6 +431,10 @@ fn failure(e: VideoError) -> ExportError {
 }
 
 impl HardwareVideo for VideoHelperEncoder {
+    fn prefer_complete_history(&self) -> bool {
+        self.automatic_history && self.fallback_history && !self.require_device_surface
+    }
+
     #[cfg(target_os = "linux")]
     fn accepts_odd_av1(&self) -> bool {
         self.adapters.iter().any(VideoAdapter::accepts_odd_av1)
@@ -1224,6 +1231,16 @@ impl Exporter for HardwareExporter {
                 || std::env::var_os("EFFECTCRAFT_TESSERA_EVEN_GROUPS").is_some_and(|value| value == "1"))
         {
             return self.files.export_async(job, progress);
+        }
+        if self.automatic && self.hardware.adapters.is_empty() && self.hardware.prefer_complete_history() {
+            return Box::pin(async move {
+                log::info!("automatic hardware unavailable (no valid bundled quality calibration)");
+                let mut result = self.files.export_async(job, progress).await?;
+                if let Some(timing) = &mut result.timing {
+                    timing.encoder.push_str(", automatic hardware unavailable (no valid bundled quality calibration)");
+                }
+                Ok(result)
+            });
         }
         #[cfg(target_os = "linux")]
         let auto_screen = self.hardware.adapters.iter().any(|a| a.software.as_ref().is_some_and(|s| s.auto_screen));

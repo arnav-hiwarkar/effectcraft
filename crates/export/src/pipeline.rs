@@ -944,6 +944,16 @@ impl<'a> Cx<'a> {
     }
 
     fn with_sink_setting(job: &'a Job<'a>, sink: Option<bool>) -> Cx<'a> {
+        Self::configured(job, sink, job.options.caches)
+    }
+
+    // Dropping a context forgets job-local cache entries. A speculative
+    // software lookup must never retire entries in the real export's caches.
+    pub(crate) fn history_candidate(job: &'a Job<'a>) -> Cx<'a> {
+        Self::configured(job, std::env::var_os("EFFECTCRAFT_TESSERA_SINK").map(|v| v == "1"), None)
+    }
+
+    fn configured(job: &'a Job<'a>, sink: Option<bool>, run_caches: Option<crate::JobCaches<'a>>) -> Cx<'a> {
         let project = render_project(job.project, job.settings, job.options.project_snapshot);
         let frame_times = (job.options.log == RenderLog::PlusPerFrameInfo).then(|| Mutex::new(Vec::new()));
         let resize = job.output.resize;
@@ -953,7 +963,7 @@ impl<'a> Cx<'a> {
             && sink.is_none()
             && (job.output.crop.enabled || resize.enabled)
             && (!resize.enabled || resize.quality == ResizeQuality::High);
-        let caches = match job.options.caches {
+        let caches = match run_caches {
             Some(c) => Caches::Run(c),
             None => {
                 // (in the memory accountant's common budget: they give way with the other caches)
@@ -1134,6 +1144,9 @@ impl<'a> Cx<'a> {
     }
 
     fn describe_reuse(&self, label: &mut String, frames: u64, reused_frames: u64) {
+        if frames > 0 && reused_frames == frames && self.hardware.get().is_none() && self.options.hardware.is_some_and(|p| p.prefer_complete_history()) {
+            label.push_str(", complete cached software video reused before automatic hardware selection");
+        }
         if reused_frames > 0 && matches!(self.hardware.get(), Some(Err(_))) && crate::hardware::takes(self.job.output.format) {
             if reused_frames == frames {
                 label.push_str(", complete cached software video reused");
