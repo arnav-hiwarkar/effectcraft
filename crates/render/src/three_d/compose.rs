@@ -169,28 +169,54 @@ enum Repeat {
     Never,
     Texel,
     Shaded,
+    /// Bit i ends a consecutive run at geometry i. A matching bit in `shaded`
+    /// permits reusing the first shaded pixel throughout that run.
+    Runs { ends: u64, shaded: u64 },
 }
 
-fn shutter_repeat(geos: &[Geo], accepts_lights: bool) -> Repeat {
-    let [first, rest @ ..] = geos else { return Repeat::Never };
-    if rest.is_empty()
-        || rest.iter().any(|g| {
-            // Only perspective uses depth for near-plane rejection. Orthographic
-            // depth can vary because sorting takes the first contributing sample.
-            g.cam.ortho != first.cam.ortho
-                || (!g.cam.ortho && g.depth.map(f64::to_bits) != first.depth.map(f64::to_bits))
-                || g.hinv.0.map(|row| row.map(f64::to_bits)) != first.hinv.0.map(|row| row.map(f64::to_bits))
-        })
-    {
-        return Repeat::Never;
-    }
+fn same_projection(a: &Geo, b: &Geo) -> bool {
+    // Only perspective uses depth for near-plane rejection. Orthographic
+    // depth can vary because sorting takes the first contributing sample.
+    a.cam.ortho == b.cam.ortho
+        && (a.cam.ortho || a.depth.map(f64::to_bits) == b.depth.map(f64::to_bits))
+        && a.hinv.0.map(|row| row.map(f64::to_bits)) == b.hinv.0.map(|row| row.map(f64::to_bits))
+}
+
+fn fixed_shading(geos: &[Geo], accepts_lights: bool) -> bool {
+    let [first, rest @ ..] = geos else { return false };
     // Lights, material and shadow casters are fixed for the run. The world
     // matrix also determines the normal. Match CameraState::to_viewer.
     let shading = |g: &Geo| {
         let v = if g.cam.ortho { g.cam.forward() } else { g.cam.eye };
         (g.world.0.map(|row| row.map(f64::to_bits)), [v.x, v.y, v.z].map(f64::to_bits))
     };
-    if !accepts_lights || rest.iter().all(|g| shading(g) == shading(first)) { Repeat::Shaded } else { Repeat::Texel }
+    !accepts_lights || rest.iter().all(|g| shading(g) == shading(first))
+}
+
+fn shutter_repeat(geos: &[Geo], accepts_lights: bool) -> Repeat {
+    // mb_samples caps shutters at 64. Keep dense motion on the scalar loop
+    // unless grouping removes at least half the texture lookups.
+    if !(2..=64).contains(&geos.len()) {
+        return Repeat::Never;
+    }
+    let mut ends = 0u64;
+    let mut shaded = 0u64;
+    let mut end = 0;
+    for (i, run) in geos.chunk_by(same_projection).enumerate() {
+        if i >= geos.len() / 2 {
+            return Repeat::Never;
+        }
+        if run.len() == geos.len() {
+            return if fixed_shading(run, accepts_lights) { Repeat::Shaded } else { Repeat::Texel };
+        }
+        end += run.len();
+        let bit = 1u64 << (end - 1);
+        ends |= bit;
+        if run.len() == 1 || fixed_shading(run, accepts_lights) {
+            shaded |= bit;
+        }
+    }
+    Repeat::Runs { ends, shaded }
 }
 
 /// Inverse-map an output pixel centre onto a plane: (u, v, camera depth).
@@ -794,32 +820,7 @@ fn fragment(it: &Item, sx: f64, sy: f64, lights: &[LightState], shadows: &Shadow
     let n = it.samples.max(it.geos.len());
     let mut acc = [0.0f32; 4];
     let mut depth = None;
-    if !matches!(it.repeat, Repeat::Never) {
-        let g = it.geos.first()?;
-        let (u, v, z) = unproject(g, sx, sy)?;
-        let t = it.texel(u, v);
-        if t[3] <= 1e-6 {
-            return None;
-        }
-        depth = Some(z);
-        if matches!(it.repeat, Repeat::Texel) && !lights.is_empty() {
-            // Same filtered texel, different world positions or viewer directions.
-            for sample in &it.geos {
-                let px = shade_texel(it, sample, u, v, t, lights, shadows);
-                for c in 0..4 {
-                    acc[c] += px[c];
-                }
-            }
-        } else {
-            let px = shade_texel(it, g, u, v, t, lights, shadows);
-            // Repeat additions for surviving geometries only. Multiplication rounds differently.
-            for _ in 0..it.geos.len() {
-                for c in 0..4 {
-                    acc[c] += px[c];
-                }
-            }
-        }
-    } else {
+    if matches!(it.repeat, Repeat::Never) {
         for g in &it.geos {
             let Some((u, v, z)) = unproject(g, sx, sy) else { continue };
             let t = it.texel(u, v);
@@ -831,6 +832,44 @@ fn fragment(it: &Item, sx: f64, sy: f64, lights: &[LightState], shadows: &Shadow
             for c in 0..4 {
                 acc[c] += px[c];
             }
+        }
+    } else {
+        let mut add_run = |run: &[Geo], shaded: bool| {
+            let Some(g) = run.first() else { return };
+            let Some((u, v, z)) = unproject(g, sx, sy) else { return };
+            let t = it.texel(u, v);
+            if t[3] <= 1e-6 {
+                return;
+            }
+            depth.get_or_insert(z);
+            if !shaded && !lights.is_empty() {
+                // Same filtered texel, different world positions or viewer directions.
+                for sample in run {
+                    let px = shade_texel(it, sample, u, v, t, lights, shadows);
+                    for c in 0..4 {
+                        acc[c] += px[c];
+                    }
+                }
+            } else {
+                let px = shade_texel(it, g, u, v, t, lights, shadows);
+                // Repeat additions for surviving geometries only. Multiplication rounds differently.
+                for _ in run {
+                    for c in 0..4 {
+                        acc[c] += px[c];
+                    }
+                }
+            }
+        };
+        if let Repeat::Runs { mut ends, shaded } = it.repeat {
+            let mut start = 0;
+            while ends != 0 {
+                let last = ends.trailing_zeros() as usize;
+                add_run(&it.geos[start..=last], shaded & (1 << last) != 0);
+                start = last + 1;
+                ends &= ends - 1;
+            }
+        } else {
+            add_run(&it.geos, matches!(it.repeat, Repeat::Shaded));
         }
     }
     let depth = depth?;
@@ -1365,6 +1404,20 @@ mod coverage_tests {
         assert_ne!(still, moving);
         scene.items[0].repeat = Repeat::Never;
         assert_eq!(moving, draw(&scene.items));
+
+        // The first pair shares only a texel. A different projection intervenes
+        // before the last pair returns to the original shaded position.
+        let recv = &mut scene.items[0];
+        let (a, b) = (recv.geos[0], recv.geos[1]);
+        let mut shifted = a;
+        shifted.hinv.0[0][2] += 6.0 * a.hinv.0[2][2];
+        recv.geos = vec![a, b, shifted, shifted, a, a];
+        recv.samples = recv.geos.len() + 1;
+        recv.repeat = shutter_repeat(&recv.geos, recv.mat.accepts_lights);
+        assert!(matches!(recv.repeat, Repeat::Runs { .. }));
+        let grouped = draw(&scene.items);
+        scene.items[0].repeat = Repeat::Never;
+        assert_eq!(grouped, draw(&scene.items));
     }
 
     #[test]
@@ -1405,6 +1458,7 @@ mod coverage_tests {
         let saved = it.geos[1].hinv;
         it.geos[1].hinv.0[0][2] += 1000.0;
         it.repeat = shutter_repeat(&it.geos, it.mat.accepts_lights);
+        assert!(matches!(it.repeat, Repeat::Never));
         let shifted = read(it);
         assert!(shifted.1[3] < ortho.1[3]);
         it.repeat = Repeat::Never;
@@ -1421,6 +1475,20 @@ mod coverage_tests {
         assert!(clipped.0 > ortho.0 && clipped.1[3] < ortho.1[3]);
         it.repeat = Repeat::Never;
         assert_eq!(clipped, read(it));
+
+        // The first run fails the near plane, the second misses the texture.
+        // Only the final run contributes, including geometry 63.
+        let (behind, mut miss, visible) = (it.geos[0], it.geos[1], it.geos[2]);
+        miss.hinv.0[0][2] += 1000.0;
+        it.geos = vec![behind; 60];
+        it.geos.extend([miss, miss, visible, visible]);
+        it.samples = it.geos.len();
+        it.repeat = shutter_repeat(&it.geos, it.mat.accepts_lights);
+        assert!(matches!(it.repeat, Repeat::Runs { .. }));
+        let tail = read(it);
+        assert!(tail.0 > clipped.0 && tail.1[3] < clipped.1[3]);
+        it.repeat = Repeat::Never;
+        assert_eq!(tail, read(it));
     }
 
     #[test]
