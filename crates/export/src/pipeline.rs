@@ -141,8 +141,34 @@ const PROBE_MIN_JOB: u64 = 12;
 /// Limit the cost of proving a static movie before the first Auto batch.
 const HOLD_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
 
-/// Only like-for-like encoder inputs can request a short-job comparison.
+/// Only like-for-like encoder inputs can request a parity comparison.
 type Agreement<'a, I> = Option<&'a dyn Fn(&I, &I) -> bool>;
+
+/// A two-picture window cannot keep both complete trials. Compare one
+/// pair at a time, including motion after a static opening. Charge only
+/// drawing time, never the comparison, to each compositor.
+fn paired_probe<I>(first: u64, timed: &[u64], render: impl Fn(u64, crate::JobRenderer) -> I, compare: &dyn Fn(&I, &I) -> bool) -> Option<(f64, f64)> {
+    let mut gpu_ms = 0.0;
+    let mut cpu_ms = 0.0;
+    for k in std::iter::once(first).chain(timed.iter().copied()) {
+        let start = Instant::now();
+        let gpu = render(k, crate::JobRenderer::Gpu);
+        let gpu_elapsed = start.elapsed();
+        let start = Instant::now();
+        let cpu = render(k, crate::JobRenderer::Cpu);
+        let cpu_elapsed = start.elapsed();
+        if !compare(&gpu, &cpu) {
+            return None;
+        }
+        if k != first {
+            gpu_ms += gpu_elapsed.as_secs_f64() * 1e3;
+            cpu_ms += cpu_elapsed.as_secs_f64() * 1e3;
+        }
+    }
+    let count = timed.len().max(1) as f64;
+    Some((gpu_ms / count, cpu_ms / count))
+}
+
 /// Bytes each of a job's own two layer caches (one per compositor) may hold when the caller
 /// gives no budget ([`crate::JobOptions::cache_budget`]): together what the job's single cache
 /// held before (`LayerCache::default()`).
@@ -2252,20 +2278,27 @@ impl<'a> Cx<'a> {
             let timed: Vec<u64> = (first + 1..total).chain((0..first).rev()).take(PROBE_FRAMES).collect();
             let logged = || self.frame_times.as_ref().map_or(0, |ft| ft.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len());
             let log0 = logged();
-            let measure = |on: crate::JobRenderer| {
-                drop(render(first, on));
-                let t0 = Instant::now();
-                for &k in &timed {
-                    drop(render(k, on));
-                }
-                t0.elapsed().as_secs_f64() * 1e3 / timed.len().max(1) as f64
+            let times = if let Some(compare) = agrees.filter(|_| ks.len() == 2) {
+                paired_probe(first, &timed, |k, on| render(k, on).0, compare)
+            } else {
+                let measure = |on: crate::JobRenderer| {
+                    drop(render(first, on));
+                    let t0 = Instant::now();
+                    for &k in &timed {
+                        drop(render(k, on));
+                    }
+                    t0.elapsed().as_secs_f64() * 1e3 / timed.len().max(1) as f64
+                };
+                Some((measure(crate::JobRenderer::Gpu), measure(crate::JobRenderer::Cpu)))
             };
-            let gpu_ms = measure(crate::JobRenderer::Gpu);
-            let cpu_ms = measure(crate::JobRenderer::Cpu);
             if let Some(ft) = &self.frame_times {
                 let mut v = ft.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 v.truncate(log0);
             }
+            let Some((gpu_ms, cpu_ms)) = times else {
+                self.decide(Choice { renderer: crate::JobRenderer::Cpu, gpu_ms: None, cpu_ms: None, why: "GPU trial differs from CPU output" });
+                return vec![];
+            };
             let gpu_ms = self.job.accel.is_some_and(|a| a.available()).then_some(gpu_ms);
             let renderer = pick_renderer(gpu_ms, Some(cpu_ms));
             self.decide(Choice { renderer, gpu_ms, cpu_ms: Some(cpu_ms), why: "measured on the first frame (memory-limited window)" });
@@ -5924,6 +5957,10 @@ mod tests {
     /// A near-empty comp as H.264 planes from a job that measures its compositor:
     /// `true` for the accelerator's planes, `convert` of the job for the frames it left.
     fn measured_h264(count: u64, accel: &dyn effectcraft_render::Accelerator, convert: impl Fn(&Cx) + Sync + Send) -> (Choice, Vec<bool>) {
+        h264_window(count, count, accel, convert)
+    }
+
+    fn h264_window(count: u64, window: u64, accel: &dyn effectcraft_render::Accelerator, convert: impl Fn(&Cx) + Sync + Send) -> (Choice, Vec<bool>) {
         use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
         let (settings, output) = (RenderSettings::default(), OutputModule::for_format(OutputFormat::H264));
         let mut p = Project::default();
@@ -5951,7 +5988,7 @@ mod tests {
             convert(&cx);
             (false, Input::Yuv420(to).pack(&cx, &comp, &img, Channels::Rgb, 16, 8))
         };
-        let out = cx.yuv420_frames(&comp, (0..count).collect(), (16, 8), PlaneSource::Rgb8(to), (|p| (true, p), fallback), |g, c| parity::matches(&g.1, &c.1));
+        let out = cx.yuv420_frames(&comp, (0..window).collect(), (16, 8), PlaneSource::Rgb8(to), (|p| (true, p), fallback), |g, c| parity::matches(&g.1, &c.1));
         let choice = cx.choice().expect("measured");
         let backend = if choice.renderer == crate::JobRenderer::Cpu { Backend::Cpu } else { Backend::Gpu };
         assert_eq!(*shared.lock().unwrap(), Some(backend));
@@ -5988,6 +6025,44 @@ mod tests {
         let (choice, out) = measured_h264(12, &accel, |_| std::thread::sleep(std::time::Duration::from_millis(10)));
         assert_eq!(choice.renderer, crate::JobRenderer::Cpu, "{choice:?}");
         assert_eq!(out, vec![false; 12]);
+    }
+
+    #[test]
+    fn narrow_probe_releases_each_pair_and_stops_on_the_first_moving_mismatch() {
+        let owner = Arc::new(());
+        let draw = |k, on| {
+            assert!(Arc::strong_count(&owner) <= 2, "retained a previous pair");
+            assert_ne!(k, 7, "continued past a mismatch");
+            (Arc::clone(&owner), k == 8 && on == crate::JobRenderer::Gpu)
+        };
+        assert!(paired_probe(9, &[8, 7], draw, &|a, b| a.1 == b.1).is_none());
+        assert_eq!(Arc::strong_count(&owner), 1);
+    }
+
+    #[test]
+    fn two_picture_window_compares_before_timing_a_long_movie() {
+        if overridden(&[RENDERER_ENV]) {
+            return;
+        }
+        for wrong in [false, true] {
+            let mut planes = effectcraft_raster::yuv::Planes { y: vec![16; 16 * 8], u: vec![128; 8 * 4], v: vec![128; 8 * 4] };
+            if wrong {
+                *planes.v.last_mut().unwrap() += 2;
+            }
+            let accel = QuickPlanes { wait: std::time::Duration::ZERO, planes };
+            let trials = AtomicUsize::new(0);
+            let (choice, output) = h264_window(12, 2, &accel, |cx| {
+                trials.fetch_add(usize::from(cx.choice().is_none()), Ordering::SeqCst);
+            });
+            assert_eq!(output, vec![choice.renderer == crate::JobRenderer::Gpu; 2]);
+            if wrong {
+                assert_eq!(choice.renderer, crate::JobRenderer::Cpu);
+                assert_eq!(trials.load(Ordering::SeqCst), 1);
+                assert!(choice.gpu_ms.is_none() && choice.cpu_ms.is_none());
+            } else {
+                assert!(choice.gpu_ms.is_some() && choice.cpu_ms.is_some());
+            }
+        }
     }
 
     #[test]
