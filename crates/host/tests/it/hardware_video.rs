@@ -248,6 +248,11 @@ impl StandIn {
             if self.is("bridge_stale") {
                 value["live_probe"]["rate"] = serde_json::json!([30, 1]);
             }
+            if self.is("bridge_wrong_rate") {
+                value["requested_rate"] = serde_json::json!({
+                    "mode":"cbr", "average_kbps":average, "peak_kbps":average, "buffer_kbits":average, "driver_readback":false
+                });
+            }
             if self.is("bridge_partial") {
                 value.as_object_mut().unwrap().remove("requested_rate");
             }
@@ -1230,7 +1235,7 @@ fn bridge(provider: VideoProvider, scenario: &'static str) -> VideoAdapter {
         let mut cmd = Command::new(std::env::current_exe().expect("this binary"));
         cmd.args(["--exact", "hardware_video::stand_in", "--nocapture"]).env(SCENARIO, scenario).env(MOCK_API, "stand-in");
         // Model an inherited selection which must not override the next attempt.
-        cmd.env("EFFECTCRAFT_HW_PROVIDER", "wrong");
+        cmd.env("EFFECTCRAFT_HW_PROVIDER", "wrong").env("EFFECTCRAFT_HW_RATE", "vbr");
         cmd
     })
 }
@@ -1270,6 +1275,30 @@ fn live_probe_rejects_false_evidence_and_never_certifies_software_packets_as_har
                 assert!(receipt.contains("software encoder (hardware encoding was not used"), "{receipt}");
             }
             assert!(std::fs::read(&path).expect("movie") == want);
+        }
+    });
+}
+
+#[test]
+fn contradictory_live_claims_block_only_the_offending_device_until_retry() {
+    alone("contradictory_live_claims_block_only_the_offending_device_until_retry", None, || {
+        let (dir, path) = earlier();
+        let om = module(OutputFormat::Hevc);
+        let run = |candidates| {
+            let encoder = VideoHelperEncoder::from_adapters(candidates).expect("probe candidates");
+            export(&HardwareExporter::new(encoder), &om, &path, None, &mut |_| true).unwrap().timing.unwrap().encoder
+        };
+        for scenario in ["bridge_stale", "bridge_wrong_rate"] {
+            effectcraft_helper_host::blocklist::clear();
+            for _ in 0..effectcraft_helper_host::blocklist::CRASH_LIMIT {
+                let receipt = run(vec![bridge(VideoProvider::Qsv, scenario)]);
+                assert!(receipt.contains("software encoder (hardware encoding was not used"), "{receipt}");
+            }
+            let receipt = run(vec![bridge(VideoProvider::Qsv, "bridge_ok"), bridge(VideoProvider::Amf, "bridge_ok")]);
+            assert!(receipt.contains("QSV device blocked") && receipt.contains("AMF (helper reported forced IDR"), "{receipt}");
+            effectcraft_helper_host::blocklist::clear();
+            let receipt = run(vec![bridge(VideoProvider::Qsv, "bridge_ok")]);
+            assert!(receipt.contains("QSV (helper reported forced IDR"), "{receipt}");
         }
     });
 }

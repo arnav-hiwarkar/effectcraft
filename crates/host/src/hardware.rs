@@ -559,9 +559,12 @@ impl VideoHelperEncoder {
         let mut job = self.try_adapter(adapter, r, by, stop, launch)?;
         if let Some(trial) = adapter.intel {
             let receipt = job.opened.bridge.as_ref().and_then(|b| b.requested_intel.as_deref());
-            let detail = trial
-                .describe(receipt, job.opened.reorder, adapter.provider == Some(VideoProvider::Qsv))
-                .ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent encoder trial receipt".into()))?;
+            let Some(detail) = trial.describe(receipt, job.opened.reorder, adapter.provider == Some(VideoProvider::Qsv)) else {
+                if job.opened.reported_live_probe() {
+                    job.helper.reject("live probe contradicts the requested Intel trial");
+                }
+                return Err(HardwareRefusal::Declined("missing or inconsistent encoder trial receipt".into()));
+            };
             job.description.push_str(", ");
             job.description.push_str(&detail);
         }
@@ -833,7 +836,7 @@ impl VideoHelperEncoder {
                         if provider == VideoProvider::Vaapi { "one probe input, three probe packets checked" } else { "three probe packets checked" }
                     };
                     format!("{} (device #{}, {mode} requested, {proof}, bytes may change)", provider.name(), index + 1)
-                } else if adapter.probe {
+                } else if adapter.probe || adapter.policy == RatePolicy::Intent {
                     let evidence = if adapter.nvenc_tail {
                         opened.confirmed_nvenc_tail(&params, r.bit_depth)
                     } else if adapter.mf_b1 {
@@ -851,7 +854,13 @@ impl VideoHelperEncoder {
                     } else {
                         opened.confirmed_probe(provider.name(), &params, r.bit_depth)
                     };
-                    let (mode, packets) = evidence.ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent live probe".into()))?;
+                    let extra_trial = adapter.intel.is_none() && opened.bridge.as_ref().is_some_and(|b| b.requested_intel.is_some());
+                    let Some((mode, packets)) = evidence.filter(|_| !extra_trial) else {
+                        if opened.reported_live_probe() {
+                            helper.reject("live probe contradicts the requested session");
+                        }
+                        return Err(HardwareRefusal::Declined("missing or inconsistent live probe".into()));
+                    };
                     checked_packets = Some(packets);
                     format!(
                         "{} (helper reported forced IDR, {packets} checked packets, device #{}), {profile} {}-bit {}x{} at {}/{}, {mode} request {} kbps, driver controls unverified",
@@ -862,7 +871,7 @@ impl VideoHelperEncoder {
                         r.height,
                         r.rate[0],
                         r.rate[1],
-                        r.bitrate_kbps
+                        params.bitrate_kbps
                     )
                 } else {
                     if params.bitrate_kbps > 0
