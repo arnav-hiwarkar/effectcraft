@@ -59,7 +59,7 @@ impl Writer {
             report.timing.encoder.push_str(&format!(", {level}"));
         }
         report.timing.renderer = "none was needed".into();
-        let (mut file, stage) = StagedFile::open(report, output)?;
+        let (mut file, stage) = StagedFile::open(job, report, output)?;
         file.write_all(&header).map_err(io)?;
         Ok(Self { file, stage, layout, pad: data % 2 == 1, expected })
     }

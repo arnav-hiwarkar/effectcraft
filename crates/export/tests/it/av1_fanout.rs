@@ -736,3 +736,64 @@ fn a_failed_middle_stage_discards_later_files_of_either_container() {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 }
+
+#[test]
+fn staged_queue_slot_rejects_independent_graph_clock_and_delivery_mutations() {
+    let dir = tempfile::tempdir().unwrap();
+    let (project, id) = project(None);
+    let pool = MediaPool::new();
+    // Capture the input recipe, not the depth-overridden rendering clone.
+    let settings = RenderSettings { color_depth: ColorDepth::Bpc16, ..Default::default() };
+    let mp4 = OutputModule::for_format(OutputFormat::Av1);
+    let web = webm(&mp4);
+    let master = dir.path().join("master.mp4");
+    let path = dir.path().join("pending.webm");
+    let mut leader = job((&project, id), &pool, &settings, &mp4, &master);
+    // A derivative job may have inherited a snapshot belonging to another graph.
+    let mut stale = project.clone();
+    stale.comp_mut(id).unwrap().background = [0.9, 0.0, 0.0];
+    let stale = Arc::new(stale);
+    leader.options.project_snapshot = Some(&stale);
+    let targets = [(&web, path.to_str().unwrap())];
+    let (_, mut stages) = block_on(export_av1_fanout(&leader, &targets, &mut |_| true)).unwrap();
+    let stage = stages.pop().unwrap();
+    let accepts = |p: &Project, s: &RenderSettings, om: &OutputModule| stage.matches_slot(&job((p, id), &pool, s, om, &path));
+    assert!(accepts(&project.clone(), &settings, &web));
+    assert!(!accepts(&stale, &settings, &web));
+    // Change only one input at a time. Some adjacent ticks still yield
+    // exactly the same number of frames and the same destination size.
+    for i in 1..=32 {
+        let mut graph = project.clone();
+        graph.comp_mut(id).unwrap().background[0] = i as f32 / 64.0;
+        assert!(!accepts(&graph, &settings, &web));
+        let mut graph = project.clone();
+        graph.comp_mut(id).unwrap().layers[0].in_point = Tick(i);
+        assert!(!accepts(&graph, &settings, &web));
+        let mut graph = project.clone();
+        graph.comp_mut(id).unwrap().work_area.0 = Tick(i);
+        assert!(!accepts(&graph, &settings, &web));
+        let rate = RenderSettings { frame_rate: Some(FrameRate::new(11 + i, 1)), ..settings.clone() };
+        assert!(!accepts(&project, &rate, &web));
+        let trim = RenderSettings { time_span: TimeSpan::Custom { start: Tick(i), end: project.comp(id).unwrap().duration }, ..settings.clone() };
+        assert!(!accepts(&project, &trim, &web));
+        let scale = RenderSettings { resolution: i as f64 / 64.0, ..settings.clone() };
+        assert!(!accepts(&project, &scale, &web));
+        let opus = OutputModule { opus_bitrate_kbps: web.opus_bitrate_kbps + i as u32, ..web.clone() };
+        assert!(!accepts(&project, &settings, &opus));
+        let video = OutputModule { bitrate_kbps: web.bitrate_kbps + i as u32, ..web.clone() };
+        assert!(!accepts(&project, &settings, &video));
+    }
+    let mut slot = job((&project, id), &pool, &settings, &web, &path);
+    slot.comp = ItemId(id.0 + 1);
+    assert!(!stage.matches_slot(&slot));
+    slot.comp = id;
+    slot.nested_switches = false;
+    assert!(!stage.matches_slot(&slot));
+    slot.nested_switches = true;
+    slot.options.strict_footage = false;
+    assert!(!stage.matches_slot(&slot));
+    let changed = job((&stale, id), &pool, &settings, &web, &path);
+    assert!(stage.publish_for(&changed).is_err());
+    assert!(master.exists() && !path.exists());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
