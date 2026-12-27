@@ -52,12 +52,6 @@ fn hex(digest: &[u8; 32]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn digest(file: &mut std::fs::File) -> io::Result<[u8; 32]> {
-    let mut sha = Sha256::new();
-    io::copy(file, &mut sha)?;
-    Ok(sha.finalize().into())
-}
-
 /// `sha256:` and 64 hex digits.
 fn pin(text: &str) -> Result<[u8; 32], String> {
     let wrong = || "expected sha256: and 64 hex digits after @".to_string();
@@ -144,12 +138,20 @@ impl Software {
         }
         // Explicit operator choice only. Resolve relative to the installed
         // CLI, never PATH, a project, the working directory or an environment variable.
-        let program = if ffmpeg && program == "installed" {
+        let program = if program == "installed" {
+            if digest.is_none() {
+                return Some(Err("an installed software helper requires @sha256:HEX".into()));
+            }
+            let binary = match shared {
+                Some(svt::Preset::Ffmpeg | svt::Preset::FfmpegHold) => effectcraft_software::FFMPEG_SIDECAR,
+                Some(_) => effectcraft_software::SVT_SIDECAR,
+                None => provider.executable_name(),
+            };
             let Ok(mut path) = std::env::current_exe() else {
                 return Some(Err("cannot locate the installed CLI".into()));
             };
             path.pop();
-            path.join("helpers").join(if shared.is_some() { "effectcraft-ffmpeg" } else { "ffmpeg" })
+            path.join("helpers").join(binary)
         } else {
             PathBuf::from(program)
         };
@@ -336,7 +338,18 @@ impl Software {
         let sha256 = match self.pin {
             Some(pin) => pin,
             // The adapter hashes the file it runs once more and compares.
-            None => std::fs::File::open(&self.program).and_then(|mut f| digest(&mut f)).map_err(|_| declined("its program cannot be read".into()))?,
+            None => {
+                let limits = Limits { stop, by: Some(by) };
+                limits.discovery()?;
+                // Reject pipes and devices before an unpinned preliminary
+                // read. Descriptor verification still runs in the adapter.
+                if !self.program.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+                    return Err(declined("expected a regular software encoder file".into()));
+                }
+                let result = std::fs::File::open(&self.program).and_then(|mut file| limits.fingerprint(&mut file));
+                limits.discovery()?;
+                result.map_err(|_| declined("its program cannot be read".into()))?
+            }
         };
         let replay_grant = if self.loop_seed { aom_loop::reserve(request)? } else { None };
         let Trial { config, coded_width, frames, samples, groups, probe, offline } = self.trial(request, sha256, r, by, stop)?;
@@ -687,6 +700,40 @@ struct Limits<'a> {
 }
 
 impl Limits<'_> {
+    fn discovery(self) -> Result<(), HardwareRefusal> {
+        match self.check() {
+            Ok(()) => Ok(()),
+            Err(Failure::Stopped) => Err(HardwareRefusal::Stopped),
+            Err(_) => Err(HardwareRefusal::Declined("software helper discovery timed out".into())),
+        }
+    }
+
+    // A timed-out pipe trial drops Stream and joins the worker. Observe
+    // that cancellation between reads even before the child exists.
+    fn fingerprint(self, mut reader: impl io::Read) -> io::Result<[u8; 32]> {
+        let mut hash = Sha256::new();
+        let mut bytes = vec![0u8; 64 * 1024];
+        let check = || {
+            self.check().map_err(|failure| match failure {
+                Failure::Stopped => io::Error::from(io::ErrorKind::Interrupted),
+                Failure::Late => io::Error::from(io::ErrorKind::TimedOut),
+                Failure::Io(error) => error,
+            })
+        };
+        loop {
+            check()?;
+            match reader.read(&mut bytes) {
+                Ok(0) => {
+                    check()?;
+                    return Ok(hash.finalize().into());
+                }
+                Ok(n) => hash.update(&bytes[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     fn check(self) -> Result<(), Failure> {
         if self.stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
             return Err(Failure::Stopped);
@@ -791,7 +838,8 @@ impl Stream {
                 }
             };
             let stage = |packet| done.send(packet).map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe));
-            let drain = effectcraft_software::encode_pictures(request, install, digest, &cancelled, source, stage)?;
+            let limits = Limits { stop: Some(&cancelled), by: None };
+            let drain = effectcraft_software::encode_pictures(request, install, |file| limits.fingerprint(file), &cancelled, source, stage)?;
             let settings = drain.reported_settings.as_deref().unwrap_or("effective codec settings unavailable");
             Ok(Some(format!(
                 "{settings}, pipe {} pictures, {} input bytes, {} elementary payload bytes, peak {} outstanding, first packet after {} writer starts, {loans} borrowed I420",
@@ -1185,6 +1233,49 @@ mod tests {
                 assert_eq!(job.no_input_dispatched(), !accepted);
             }
         }
+    }
+
+    #[test]
+    fn installed_recipes_bind_the_pin_to_the_right_protocol_without_path_search() {
+        let dir = std::env::current_exe().unwrap().with_file_name("helpers");
+        for (recipe, file) in [
+            ("svt-av1", "SvtAv1EncApp"),
+            ("svt-av1-offline", "SvtAv1EncApp"),
+            ("svt-shm-p8", "effectcraft-svt"),
+            ("svt-shm-p8-hold", "effectcraft-svt"),
+            ("aom-av1-sr12", "aomenc"),
+            ("kvazaar-wpp", "kvazaar"),
+        ] {
+            let api = format!("{recipe}@sha256:{}", "ab".repeat(32));
+            let selected = Software::parse(&api, "installed").unwrap().unwrap();
+            assert_eq!(selected.program, dir.join(file));
+            assert_eq!(selected.pin, Some([0xab; 32]));
+            assert!(Software::parse(recipe, "installed").unwrap().is_err());
+            assert!(Software::parse(&api, file).unwrap().is_err());
+            let explicit = format!("/opt/approved/{file}");
+            assert_eq!(Software::parse(&api, &explicit).unwrap().unwrap().program, PathBuf::from(explicit));
+        }
+    }
+
+    #[test]
+    fn verification_observes_stop_between_reads_and_never_returns_a_partial_pin() {
+        struct Partial<'a>(&'a AtomicBool);
+        impl io::Read for Partial<'_> {
+            fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+                assert!(!self.0.swap(true, Ordering::Relaxed), "read after stop");
+                bytes[0] = 42;
+                Ok(1)
+            }
+        }
+        let stop = AtomicBool::new(false);
+        let limits = Limits { stop: Some(&stop), by: None };
+        assert_eq!(limits.fingerprint(Partial(&stop)).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(matches!(limits.discovery(), Err(HardwareRefusal::Stopped)));
+        let expired = Limits { stop: None, by: Some(Instant::now()) };
+        assert_eq!(expired.fingerprint(io::empty()).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let bytes = vec![73u8; 150_000];
+        let expected: [u8; 32] = Sha256::digest(&bytes).into();
+        assert_eq!(Limits { stop: None, by: None }.fingerprint(bytes.as_slice()).unwrap(), expected);
     }
 
     #[test]
