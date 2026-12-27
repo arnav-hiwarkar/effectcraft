@@ -1328,15 +1328,13 @@ fn encode_raw_cycle(
             missing.push(i);
         }
     }
-    let mut order = missing.iter();
     encode_batch(
         encoders,
-        &missing,
-        |v, &i, _| v.encode(&frames[i], start + i as u64),
+        &mut missing,
+        |v, &mut i, _| v.encode(&frames[i], start + i as u64),
         cap,
         encoded,
-        |mut packets| {
-            let &i = order.next().ok_or_else(|| enc("unexpected raw movie packet"))?;
+        |&i, mut packets| {
             if !independent_sample(&packets) {
                 return Err(enc("cannot repeat a dependent movie sample"));
             }
@@ -2758,11 +2756,11 @@ mod tests {
             let mut actual = Vec::new();
             // Each batch has a live renderer tail, but no two inputs share an Arc.
             for range in [0..1, 1..11, 11..13] {
-                let batch = frames[range.clone()].to_vec();
+                let mut batch = frames[range.clone()].to_vec();
                 repeats
                     .encode(
                         &mut encoders,
-                        &batch,
+                        &mut batch,
                         range.start as u64,
                         None,
                         |_| {},
