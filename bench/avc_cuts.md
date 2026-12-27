@@ -32,3 +32,23 @@ loss above 0.5 dB vetoes the bridge even if fast. Any mismatch aborts the
 report. Require at least 20% eligible frames and 1.2× median paired speed
 before further study. Inspect output bytes separately. No equal-size or
 whole-app speed inference follows from this probe.
+
+## Multi-cut stress test and eligibility
+
+The third timed arm, `intercut`, alternates a speaker and inserts using
+four source frame ranges [4,120), [248,300), [127,240), [312,360).
+Only the **edit timing** represents that scenario. The pictures are still
+testsrc2. Fresh delivery decodes from each preceding sync point and selects
+the requested frames. Smart-cut independently encodes each partial head
+and copies complete groups. Each pair reports verified copied frames.
+Postflight seeks to each shot and copy start. Pair one reports the worst
+per-frame PSNR loss at each head and checks the first copied picture is
+exact. The quality veto covers both trimmed arms.
+
+`modelled_mix` is a separate frame-weighted census of five scripted jobs.
+Count every shot in the denominator, including declined jobs. `intact`
+counts complete source groups before whole-job refusal. A partial tail
+or a shot with no complete group refuses the whole job, even if other
+shots would copy. `aligned_only` excludes all bridges. `including_bridge`
+is the hypothetical coverage if experimental heads passed quality review.
+Neither counts EffectCraft route hits. No bridge is enabled by this screen.

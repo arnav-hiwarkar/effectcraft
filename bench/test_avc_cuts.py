@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from avc_cuts import FPS, admit, census, deliver, digest
+from avc_cuts import ALIGNED, TRIMMED, FPS, admit, census, deliver, digest, eligibility
 
 
 class AvcCutsTest(unittest.TestCase):
@@ -17,7 +17,7 @@ class AvcCutsTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "description"):
                 admit(entry, entry | change)
         with self.assertRaisesRegex(ValueError, "transform"):
-            deliver(Path("."), "copy", 0, entry, None, transform="hflip")
+            deliver(Path("."), "copy", ALIGNED, entry, None, transform="hflip")
 
     def test_replacement_declines_before_any_mux_or_bridge(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -26,7 +26,19 @@ class AvcCutsTest(unittest.TestCase):
             source.write_bytes(b"before")
             original = digest(source)
             source.write_bytes(b"after!")
-            for trim in (0, 6):
+            for spans in (ALIGNED, TRIMMED):
                 with self.assertRaisesRegex(ValueError, "source changed"):
-                    deliver(work, "copy", trim, {}, original)
+                    deliver(work, "copy", spans, {}, original)
                 self.assertEqual(list(work.iterdir()), [source])
+
+    def test_intact_interior_does_not_authorize_an_unsupported_edit(self):
+        for spans, reason in (([(0, 60), (90, 151)], "refuse_tail"),
+                              ([(0, 60), (98, 120)], "refuse_no_group")):
+            self.assertGreater(eligibility(spans)["intact"], 0)
+            with self.assertRaisesRegex(ValueError, reason):
+                deliver(Path("."), "copy", spans, {}, None)
+
+    def test_multiple_partial_heads_are_experimental(self):
+        shots = [(1, 90), (122, 180)]
+        self.assertEqual(eligibility(shots)["route"], "experimental_bridge")
+        self.assertEqual(eligibility(shots)["intact"], 3 * FPS)
