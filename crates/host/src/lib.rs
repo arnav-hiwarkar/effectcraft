@@ -18,6 +18,10 @@ pub use effectcraft_script as script;
 
 pub mod app_dirs;
 #[cfg(not(target_arch = "wasm32"))]
+mod avc_queue;
+#[cfg(not(target_arch = "wasm32"))]
+pub use avc_queue::AvcQueue;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod av1_transport;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod deadline;
