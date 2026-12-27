@@ -334,7 +334,7 @@ impl Beside {
 /// a frame that differs only in a part is that one with the part drawn anew.
 pub(crate) struct Held<T: Picture> {
     last: Mutex<Option<Last<T>>>,
-    rects: DrawnRects,
+    rects: std::sync::OnceLock<(u64, DrawnRects)>,
     looks: Mutex<Looks>,
     certify: bool,
 }
@@ -413,7 +413,7 @@ impl<T: Picture> Held<T> {
 
     pub fn new() -> Held<T> {
         let certify = crate::switch::Exact::Affine.on();
-        Held { last: Mutex::new(None), rects: DrawnRects::default(), looks: Mutex::default(), certify }
+        Held { last: Mutex::new(None), rects: Default::default(), looks: Mutex::default(), certify }
     }
 }
 
@@ -1894,6 +1894,12 @@ impl<'a> Cx<'a> {
         }
         let draw_regions = self.split_damage || self.damage_bands;
         let split = (draw_regions || self.damage_census) && crop.is_none() && w.is_multiple_of(2) && h.is_multiple_of(2) && T::crop_patches(input);
+        // Rectangle keys are local to a project snapshot. If a caller
+        // recycles a hold across jobs, the second transition in this batch
+        // still needs its own bounds even after rejecting the first tail.
+        let (owner, saved) = held.rects.get_or_init(|| (self.number, DrawnRects::default()));
+        let local = (*owner != self.number).then(DrawnRects::default);
+        let rects = local.as_ref().unwrap_or(saved);
         let damage = |i: usize| {
             let (Some((key, run)), Some(r)) = (runs.get(i), renderer) else { return (Damage::Whole, None) };
             let Some(first) = run.first() else { return (Damage::Nothing, None) };
@@ -1909,7 +1915,7 @@ impl<'a> Cx<'a> {
             }
             let (Some(then), Some(now)) = (time(first - 1), time(*first)) else { return (Damage::Whole, None) };
             if split {
-                let plan = r.damage_regions(self.job.comp, then, now, &held.rects);
+                let plan = r.damage_regions(self.job.comp, then, now, rects);
                 let clips = plan.pair.map(Vec::from).or_else(|| if self.damage_bands { r.damage_bands(self.job.comp, &plan) } else { None });
                 let damage = plan.damage;
                 if self.damage_census {
@@ -1933,7 +1939,7 @@ impl<'a> Cx<'a> {
                 }
                 return (damage, clips);
             }
-            let changed = r.damage(self.job.comp, then, now, &held.rects);
+            let changed = r.damage(self.job.comp, then, now, rects);
             (crop.map_or(changed, |view| view.damage(changed)), None)
         };
         let new: Vec<_> = if renderer.is_some() {
