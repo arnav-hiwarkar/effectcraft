@@ -145,12 +145,41 @@ Transparency, layer opacity, blending and project quantization. The
 matte texture remains live through dispatch. The simple one-sample
 pipeline is cached independently of the shutter loop.
 
-With 16 visible samples the ordinary full-canvas accumulator reads and
+With 16 distinct visible samples the ordinary full-canvas accumulator reads and
 writes 512 logical bytes per canvas pixel. The fused path keeps that
 sum local. This estimate excludes source taps, matte placement, the
 final blend and packing. Cropped accumulation changes the comparison.
 Measure cold shader startup and sustained export separately, including
 encoder drain. No throughput or memory-bandwidth result is implied.
+
+### Repeated work to test
+
+The historical SwiftShader and null-helper measurements below cannot
+establish a hardware win. Test whether holding the sampled colour in a
+register also pays before packing, on ordinary dense and rectangular
+shutters. The 11 + 21 example at 3840 × 2160 would take accumulator
+reads and writes from 8,493,465,600 to 530,841,600 logical bytes. A
+continuous pan with 32 different placements saves none. A stationary
+layer already reduced to one placement saves none either.
+
+The ordinary walk groups adjacent active samples with identical warp
+parameters and mip depth. It leaves sparse tile routing unchanged. The
+packer uses native bytes for multiple poses when their clipped foreground
+taps total at most four per source pixel on average. This is a heuristic.
+Repeated edges count, consecutive equal poses share taps, and a larger
+total pays for one expansion. A previously expanded picture in the same
+encoder wins first. Only a queue upload can be reused by the next encoder.
+The last shared decoded picture occupies spare picture cache budget until
+replacement or trim. Each draw still asks the media source for its frame.
+
+For a decoded 8 bpc picture, test native taps on short or clipped shutters
+and reuse of the same immutable upload across packed draws. A UHD upload
+is 33,177,600 bytes. Expanding it once reads and writes another 165,888,000
+logical bytes. Keep upload counters separate from packer taps, charging
+four bytes per native tap and sixteen per float backdrop or matte tap.
+Compare changed pictures, dense motion, mips, odd repeated edges and
+out-of-order submissions. Reject a changed output, stale frame, extra
+copy or sustained slowdown through encoder drain.
 
 ## Byte movies and coverage
 

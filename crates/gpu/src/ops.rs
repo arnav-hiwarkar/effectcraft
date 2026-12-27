@@ -62,13 +62,38 @@ pub fn warp_q(e: &mut Enc, dst: &GpuImage, src: &GpuImage, m: &Mat3, opts: WarpO
 pub(crate) fn accumulate_warps(e: &mut Enc, mut acc: GpuImage, src: &GpuImage, matrices: &[Mat3], sampling: Sampling) -> GpuImage {
     let mut reduced = Vec::new();
     let weight = 1.0 / matrices.len() as f32;
-    for m in matrices {
+    let size = (acc.width, acc.height);
+    let plans = matrices.iter().filter_map(|m| {
         let opts = WarpOptions { sampling, mode: BlendMode::Normal, opacity: 1.0, seed: 0 };
-        if let Some(next) = warp_into(e, &acc, (src, &mut reduced), m, opts, Some(weight), None) {
-            acc = next;
-        }
+        warp_plan(size, (src.width, src.height), m, opts, Some(weight), None)
+    });
+    for plan in shutter_runs(plans) {
+        let img = plan.prefilter(e, src, &mut reduced);
+        acc = plan.draw(e, &acc, img, size, None);
     }
     acc
+}
+
+/// One source and one accumulator, before applying a crop origin. Compare
+/// the exact device input, including signed zeros, clipped bounds and mip.
+/// Misses already omitted by warp_plan still count in the original weight.
+fn shutter_runs(plans: impl Iterator<Item = WarpPlan>) -> impl Iterator<Item = WarpPlan> {
+    let mut plans = plans.peekable();
+    std::iter::from_fn(move || {
+        let mut plan = plans.next()?;
+        let mut extra = 0;
+        if plan.params.u[0][3] & 1 != 0 {
+            while extra + 1 < effectcraft_render::MAX_ADAPTIVE_SAMPLES
+                && plans
+                    .next_if(|p| p.depth == plan.depth && p.params.u == plan.params.u && bytemuck::bytes_of(&p.params.f) == bytemuck::bytes_of(&plan.params.f))
+                    .is_some()
+            {
+                extra += 1;
+            }
+        }
+        plan.params.u[1][2] = extra;
+        Some(plan)
+    })
 }
 
 fn warp_into(

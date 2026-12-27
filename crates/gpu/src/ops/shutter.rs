@@ -114,7 +114,9 @@ fn local_warps(e: &mut Enc, src: &GpuImage, mut plans: Vec<WarpPlan>, origin: [u
 
 fn rectangular_warps(e: &mut Enc, src: &GpuImage, plans: Vec<WarpPlan>, origin: [u32; 2], mut acc: GpuImage) -> GpuImage {
     let mut reduced = Vec::new();
-    for mut plan in plans {
+    // Keep tile routing and the shared matte budget based on the original
+    // samples. Only a rectangular pass has the same target for the whole run.
+    for mut plan in super::shutter_runs(plans.into_iter()) {
         // Adjust only the invocation coordinate. Translating the inverse
         // matrix instead would change rounding at fractional source edges.
         plan.params.u[1][..2].copy_from_slice(&origin);
@@ -243,6 +245,45 @@ mod tests {
                 Mat3::translate(vec2(245.75, 129.5)),
             ],
         }
+    }
+
+    #[test]
+    fn held_warps_match_individual_additions_in_full_and_local_sums() {
+        let Some(gpu) = crate::tests::gpu() else { return };
+        let g = gpu.context();
+        let mut image = crate::tests::pattern(3, 31, 19);
+        image.data[0] = [0.7, 0.3, 0.1, 0.0];
+        let src = g.upload_image(&image).unwrap();
+        let size = (257, 133);
+        let a = Mat3::translate(vec2(179.25, 76.75));
+        let b = a * Mat3::rotate_deg(11.0) * Mat3::scale(vec2(0.25, 0.25));
+        let mut matrices = vec![a; 19];
+        matrices[6..14].fill(b);
+        matrices[14] = Mat3::translate(vec2(-100.0, -100.0));
+        let weight = 1.0 / matrices.len() as f32;
+        let pl = Placement { matrices, sampling: Sampling::Bilinear, seed: 17 };
+        let mut e = Enc::new(g);
+        let clear = e.zeros(size.0, size.1);
+        let mut reference = clear.clone();
+        for m in &pl.matrices {
+            let opts = WarpOptions { sampling: pl.sampling, mode: BlendMode::Normal, opacity: 1.0, seed: 0 };
+            reference = ops::warp(&mut e, &reference, &src, m, opts, Some(weight));
+        }
+        // Even sharing every mip still needs one warp per visible pose
+        // without runs. Require a saving beyond prefilter reuse alone.
+        let separate = pl.matrices.len() - 1;
+        let want = e.download(&reference).unwrap();
+        let dense = ops::accumulate_warps(&mut e, clear.clone(), &src, &pl.matrices, pl.sampling);
+        assert!(e.pending_dispatches() < separate);
+        assert_eq!(e.download(&dense).unwrap(), want);
+
+        let crop = plan(size, (src.width, src.height), &pl, 1.0).unwrap();
+        let [x, y] = crop.origin;
+        let local = e.image(crop.size.0, crop.size.1);
+        let sum = rectangular_warps(&mut e, &src, crop.plans, crop.origin, local);
+        assert!(e.pending_dispatches() < separate);
+        let full = e.crop(&sum, -i64::from(x), -i64::from(y), size.0, size.1);
+        assert_eq!(e.download(&full).unwrap(), want);
     }
 
     #[test]

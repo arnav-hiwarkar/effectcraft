@@ -167,7 +167,7 @@ impl Picture {
     pub(crate) fn upload(&self, e: &mut Enc, direct: bool) -> Option<(GpuImage, f64)> {
         match self {
             Self::Levels(frame, scale) => {
-                let img = if direct { e.cached_levels(frame).or_else(|| e.g.upload_movie_texture(frame))? } else { e.upload_levels(frame)? };
+                let img = if direct { e.cached_levels(frame).or_else(|| e.g.packed_movie_texture(frame))? } else { e.upload_levels(frame)? };
                 Some((img, *scale))
             }
             Self::Float(p) => Some((e.g.upload_picture(&p.img, p.conversion)?, p.scale)),

@@ -1935,6 +1935,9 @@ impl GpuContext {
         if let Ok(mut u) = self.uploads.lock() {
             u.trim_atlas(bytes);
         }
+        if let Ok(mut p) = self.pictures.lock() {
+            p.trim_movie(crate::upload::PICTURE_BUDGET.min(bytes / 4));
+        }
     }
 
     pub fn upload_budget(&self) -> usize {
@@ -2098,6 +2101,20 @@ impl GpuContext {
             p.insert(img, conversion, tex.clone(), crate::upload::PICTURE_BUDGET.min(self.upload_budget() / 4));
         }
         Some(tex)
+    }
+
+    /// The queue write precedes subsequent submissions from any encoder.
+    /// Only the raw upload can cross that boundary. An expansion recorded
+    /// by another encoder may still be waiting to submit.
+    pub(crate) fn packed_movie_texture(&self, frame: &Arc<effectcraft_render::disk_cache::Frame8>) -> Option<GpuImage> {
+        if let Some(image) = self.pictures.lock().ok().and_then(|mut p| p.movie(frame)) {
+            return Some(image);
+        }
+        let image = self.upload_movie_texture(frame)?;
+        if let Ok(mut p) = self.pictures.lock() {
+            p.keep_movie(frame, &image, crate::upload::PICTURE_BUDGET.min(self.upload_budget() / 4));
+        }
+        Some(image)
     }
 
     /// Entries in the footage picture cache.

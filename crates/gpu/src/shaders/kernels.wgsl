@@ -74,8 +74,12 @@ fn warp_at(gid: vec2<u32>) {
     var s = sample(src, sampling, px, py);
     if ((flags & 1u) != 0u) {
         // A plain weighted sum, colour at zero alpha included (averaging sub-samples must not
-        // drop it).
+        // drop it). u[1].z counts additional equal placements in this
+        // unquantized sum. Keep the rounding of every original addition.
         d = d + s * P.f[3].y;
+        for (var i = 0u; i < P.u[1].z; i++) {
+            d = d + s * P.f[3].y;
+        }
         store_warp(vec2<i32>(x, y), d);
         return;
     }
