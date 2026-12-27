@@ -114,3 +114,27 @@ Use the following decision rule for the repeated-decoding hypothesis.
   ratios against the all-intra control. A single costly trim can still justify
   addressing first-picture latency. Neither ratio by itself establishes an
   export speedup.
+
+## Supplementary four-binary HEVC screen (unmeasured)
+
+The original matrix assigns HEVC only to the deep scene. Keep that mixed
+corpus intact. On the fork Actions measurement runner, after staging the
+same four executable artifacts and pinned generator/census used by
+`codec_matrix.py`, run `python3 -u bench/hevc_matrix.py base` and
+`python3 -u bench/hevc_matrix.py head` separately. Each invocation verifies
+all four identities, revisions, attempt and ordered patch receipts, then
+compares stock and patched encoders at one application revision. The commands
+require the integrated fork harness. They are separate from the default gate
+because each adds 300 whole exports. No workflow dispatch is implied.
+
+The screen uses software HEVC Main10 quality 70 across 15 projects. It
+keeps the original alpha control in the mixed matrix. Each block exports
+stock, patched, patched, stock, for five complete blocks per scene. The
+primary wall ratio is the median of five ratios of block totals. Receipts
+also include the original pairwise time and RSS reductions. The decoder
+checks native format, colour, PTS, random access and audio. Hold changed
+bytes for independent quality review. A Main10 same-setting run cannot
+resolve a BD-rate claim. Withhold the aggregate on incomplete evidence.
+Kill below 1.5× geometric mean, and hold a slowdown over 5% in any scene.
+Evaluate each revision separately. This does not exercise GPU or disk-cache
+defaults and does not establish an effect across application revisions.
