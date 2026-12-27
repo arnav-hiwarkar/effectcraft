@@ -663,6 +663,16 @@ fn a_changed_solid_or_eviction_returns_to_live_compositing() {
     assert_eq!(after, r.comp_frame(id, t));
 }
 
+fn packed_backdrop_rows(rows: &crate::ByteRows<'_>) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut scratch = Vec::new();
+    for pair in 0..rows.size().1 as usize / 2 {
+        assert_eq!(rows.draw_pair(pair, &mut scratch), 0..rows.size().0 as usize);
+        out.extend_from_slice(scratch.as_flattened());
+    }
+    out
+}
+
 #[test]
 fn deferred_pairs_start_with_the_adjusted_background_even_outside_the_mover() {
     use effectcraft_raster::Pack;
@@ -683,15 +693,7 @@ fn deferred_pairs_start_with_the_adjusted_background_even_outside_the_mover() {
     for at in [t, Tick::ZERO, t + t] {
         for to in [Pack::Straight, Pack::Over([0.15, 0.26, 0.8]), Pack::Alpha, Pack::Premultiplied] {
             let want = reference.comp_frame_cpu_packed(id, at, to);
-            let actual = r.comp_frame_cpu_packed_with(id, at, to, |rows| {
-                let mut out = Vec::new();
-                let mut scratch = Vec::new();
-                for pair in 0..rows.size().1 as usize / 2 {
-                    assert_eq!(rows.draw_pair(pair, &mut scratch), 0..rows.size().0 as usize);
-                    out.extend_from_slice(scratch.as_flattened());
-                }
-                Some(out)
-            });
+            let actual = r.comp_frame_cpu_packed_with(id, at, to, |rows| Some(packed_backdrop_rows(rows)));
             assert_eq!(actual.unwrap(), want);
             // A declining sink must still have the original canvas available.
             let declined = r.comp_frame_cpu_packed_with(id, at, to, |rows| {
@@ -704,6 +706,45 @@ fn deferred_pairs_start_with_the_adjusted_background_even_outside_the_mover() {
     cache.forget_job();
     let ctx = r.eval_ctx(id, t).unwrap();
     assert!(r.planned_backdrop(&ctx, &r.visible_layers(&ctx)).is_none());
+}
+
+#[test]
+fn live_grades_over_a_prepared_blur_keep_movie_rows_and_leave_the_cache_unchanged() {
+    use effectcraft_raster::Pack;
+
+    // Below the accent the grade sees the backdrop alone. Above it the
+    // moving accent must be drawn onto a private copy before grading.
+    for (index, effect) in [(1, "ec.channel.invert"), (0, "ec.color.tint")] {
+        let (mut p, id) = adjusted("ec.channel.invert");
+        p.settings.bit_depth = BitDepth::Bpc8;
+        let mut comp = p.comp(id).unwrap().clone();
+        (comp.width, comp.height) = (98, 68);
+        let solid = Solid { color: [1.0; 3], width: comp.width, height: comp.height, pixel_aspect: 1.0 };
+        let item = p.add_item("Coverage", Label::Red, None, ItemKind::Solid(solid));
+        let mut grade = build::layer(&mut p, &comp, "Grade", LayerSource::Solid { item }, (comp.width, comp.height), None);
+        grade.switches.adjustment = true;
+        let spec = effectcraft_effects::find(effect).unwrap();
+        let group = effectcraft_effects::instantiate(spec, &mut build::Ids(&mut p.next_id), spec.name, [98.0, 68.0]);
+        grade.props.sub_mut("effects").unwrap().children.push(group.into());
+        comp.layers.insert(index, grade);
+        let t = comp.frame_duration();
+        *p.comp_mut(id).unwrap() = comp;
+
+        let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+        let r = renderer(&p, &cache, &plan);
+        let reference = Renderer::new(&p, &NoFootage, r.opts);
+        r.prepare_effects(id, &[Tick::ZERO, t]);
+        let ctx = r.eval_ctx(id, t).unwrap();
+        let visible = r.visible_layers(&ctx);
+        let to = Pack::Over([0.15, 0.26, 0.8]);
+        let held = || r.planned_backdrop(&ctx, &visible).unwrap().0.pack(to);
+        let before = held();
+        for at in [t, Tick::ZERO, t] {
+            let got = r.comp_frame_cpu_packed_with(id, at, to, |rows| Some(packed_backdrop_rows(rows)));
+            assert_eq!(got.unwrap(), reference.comp_frame_cpu_packed(id, at, to), "{effect} at {at:?}");
+        }
+        assert_eq!(held(), before);
+    }
 }
 
 #[test]
