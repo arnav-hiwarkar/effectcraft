@@ -21,6 +21,47 @@ fn source(path: &str) -> ReadFiles {
 }
 
 #[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn restored_time_cannot_revive_packets_on_filesystems_without_change_times() {
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path().join("cache"), 1 << 20).unwrap();
+    let file = dir.path().join("source");
+    let path = file.to_str().unwrap();
+    let write = |bytes: &[u8]| {
+        fs::write(path, bytes).unwrap();
+        fs::File::options().write(true).open(path).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+    };
+    let mut bytes = vec![17; 32_769];
+    write(&bytes);
+    let weak = EntryFiles::of(&source(path), None).unwrap();
+    let sealed = weak.clone().settled_with(SystemTime::now(), |_| None).unwrap();
+    assert!(!sealed.settled_before(SystemTime::now()));
+    for (key, files) in [(1, weak.clone()), (2, sealed)] {
+        Payload::Encoded(unit(7), files).write(&dc, Kind::Encoded, key, FORMAT_ENCODED_FILES);
+    }
+    let miss = |key| {
+        let len = dc.encoded_bytes(key).unwrap();
+        assert!(!dc.holds_encoded(key));
+        assert!(dc.get_encoded_with_sources(key, len, 1, 1024).is_none());
+        assert!(dc.read_group(key, len, 1, 1024, None).is_none());
+        assert!(dc.open_history(key, len, 1, None).is_none());
+        assert!(dc.get_encoded(key).is_none());
+    };
+    miss(1);
+    let len = dc.encoded_bytes(2).unwrap();
+    let (packet, proof) = dc.get_encoded_with_sources(2, len, 1, 1024).unwrap();
+    assert_eq!(packet, unit(7));
+    let mut cursor = dc.open_history(2, len, 1, None).unwrap();
+    cursor.packet().unwrap();
+    bytes[16_401] ^= 1;
+    write(&bytes);
+    assert!(weak.unchanged(None));
+    assert!(!proof.unchanged(&dc));
+    assert!(cursor.finish(&dc).is_err());
+    miss(2);
+}
+
+#[test]
 fn a_fresh_segment_replaces_a_stale_one_without_a_prior_get() {
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path().join("cache");
