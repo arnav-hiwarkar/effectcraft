@@ -31,6 +31,52 @@ fn effect(p: &mut Project, id: &str) -> PropGroup {
 }
 
 #[test]
+fn export_keys_keep_a_single_tick_flash_between_identical_holds() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (mut p, outer, inner) = nested();
+    let layer = &mut p.comp_mut(inner).unwrap().layers[0];
+    (layer.in_point, layer.out_point) = (Tick(83), Tick(84));
+    let partial = AtomicBool::new(false);
+    let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    r.partial = Some(&partial);
+    let memo = FrameKeys::for_export(&r, inner, 240);
+    let ordinary = FrameKeys::new(&r, inner);
+    // Visit both sides of the flash before sampling the flash itself.
+    for i in (0..240).step_by(2).chain((0..240).rev().step_by(2)) {
+        let tick = Tick(i);
+        assert_eq!(r.frame_key(inner, tick, &memo), r.frame_key(inner, tick, &ordinary));
+    }
+    let before = r.frame_key(inner, Tick(82), &memo).unwrap();
+    assert_ne!(before, r.frame_key(inner, Tick(83), &memo).unwrap());
+    assert_eq!(Some(before), r.frame_key(inner, Tick(84), &memo));
+    let walks = memo.activity.as_ref().unwrap().slots.iter().filter(|s| s.get().is_some()).count();
+    assert!(walks * 10 < 240);
+    assert!(FrameKeys::for_export(&r, outer, 240).activity.is_none());
+    partial.store(true, Ordering::Relaxed);
+    assert!(r.frame_key(inner, Tick(83), &memo).is_none());
+}
+
+#[test]
+fn export_keys_cannot_fold_animated_properties_or_a_reachable_shutter() {
+    let (mut p, _, id) = nested();
+    let layer = &mut p.comp_mut(id).unwrap().layers[0];
+    let rate = FrameRate::FPS_30;
+    layer.props.prop_mut("transform/opacity").unwrap().keys = vec![
+        effectcraft_project::Keyframe::new(Tick::ZERO, Value::Scalar(20.0)),
+        effectcraft_project::Keyframe::new(rate.tick_of(9), Value::Scalar(90.0)),
+    ];
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let keys = FrameKeys::for_export(&r, id, 30);
+    assert_ne!(r.frame_key(id, Tick::ZERO, &keys), r.frame_key(id, rate.tick_of(6), &keys));
+    let layer = &mut p.comp_mut(id).unwrap().layers[0];
+    layer.props.prop_mut("transform/opacity").unwrap().keys.clear();
+    layer.switches.motion_blur = true;
+    let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    assert!(FrameKeys::for_export(&r, id, 30).activity.is_none());
+}
+
+#[test]
 fn a_hidden_layer_renumbers_the_object_selected_by_an_id_matte() {
     let (mut p, outer, inner) = nested();
     p.comp_mut(inner).unwrap().layers[0].switches.three_d = true;
