@@ -405,3 +405,22 @@ includes startup through exit and excludes validation. Reject two frames
 below 1.15× median render against either control or above 5% peak RSS
 growth in any scene versus default. A passing screen warrants a controlled
 retest at production sizes, never an automatic change to scheduling.
+### Whole-track AAC revision screen (H67)
+
+Run `python3 -B bench/export-pair/audio_revision.py` on Linux with FFmpeg
+(libx264 and AAC) and ffprobe. The integration test in
+`test_audio_revision.py` uses the same tools. Each private run generates
+two independent video clips and one stereo mix. Swap the clips, keeping
+the sound continuous. Compare five alternating pairs of fresh AAC vs
+copying the entire prior audio track after hashing the WAV and prior MP4.
+Both arms copy video and mux once. A changed mix or damaged prior forces
+one continuous fresh encode. Never concatenate AAC.
+
+JSONL times include input validation for reuse, process startup, reads,
+mux and exit. They exclude source generation, the separately reported
+seed delivery and offline output checks. Require identical entire MP4s
+within each pair and check the first pair's clocks and decode. The saved
+fraction includes the cost of reading the old MP4. The residual includes
+startup and I/O, so it cannot isolate mux CPU. This fixed-contract screen
+measures iterative cuts only. It neither exercises the native exporter
+nor licenses reuse across settings, offsets or mutable user files.
