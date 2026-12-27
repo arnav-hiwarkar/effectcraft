@@ -62,6 +62,11 @@ pub(super) fn validate(cmd: &str, args: &Args) -> Result<(), Failure> {
     if !cfg!(target_os = "linux") || cmd != "render" || args.flag("--queue") || args.flag("--allow-missing") || args.flag("--allow-missing-effects") {
         return usage_err("peak RSS requires a strict one-shot Linux render with --out");
     }
+    // Reject this before setup can load a project and its saved queue,
+    // start a provider or allocate a disk cache for an impossible delivery.
+    if args.opt("--out").is_none_or(str::is_empty) {
+        return usage_err("peak RSS requires a nonempty --out FILE");
+    }
     // One queue item can publish several proxies before the delivery. VmHWM
     // cannot separate their peaks from that of the requested output.
     if args.flag("--deadline-ms") || args.flag("--proxy-out") {
@@ -289,6 +294,19 @@ mod tests {
     use std::sync::{Arc, atomic::Ordering, mpsc};
 
     use effectcraft_engine::render_queue::JobShared;
+
+    #[test]
+    fn peak_preflight_requires_a_destination_before_loading_a_saved_queue() {
+        for extra in [vec![], vec!["--out="], vec!["--queue", "--out", "unused.mp4"]] {
+            let mut flags = vec!["--project", "absent.ecproj", "--peak-rss"];
+            flags.extend(extra);
+            let args = super::Args::parse(flags.into_iter().map(String::from).collect()).unwrap();
+            assert!(matches!(super::validate("render", &args), Err(super::Failure::Usage(_))));
+        }
+        // The ordinary CLI can still execute an entire saved queue.
+        let args = super::Args::parse(vec!["--queue".into(), "saved.ecproj".into()]).unwrap();
+        assert!(super::validate("render", &args).is_ok());
+    }
 
     #[test]
     fn ordinary_jobs_leave_the_response_and_diagnostic_alone() {
