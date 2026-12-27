@@ -112,8 +112,8 @@ pub(super) fn protect(plan: &crate::cert::saliency::Plan<'_>, pixels: &super::Pi
     let key = crate::jnd::FrameKey { index, width, height };
     let map = match pixels {
         Pixels::Yuv420(_, p) => plan.propose(key, p),
-        Pixels::Held420(p) => plan.held(key, p),
-        Pixels::Hevc10(p) => plan.shared_deep(key, p),
+        Pixels::Held420(p) => plan.propose(key, p),
+        Pixels::Hevc10(p) => plan.deep(key, p),
         _ => None,
     };
     if let Some(deltas) = map.as_ref().and_then(|m| m.deltas(key)) {
