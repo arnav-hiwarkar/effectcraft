@@ -191,7 +191,7 @@ impl FrameKeys {
                 stable = stable && enabled_effects(layer).all(|id| effectcraft_effects::lut_params(id).is_empty());
                 if let LayerSource::Comp { item } = layer.source {
                     pending.push(item);
-                    if enabled_effects(layer).any(|e| e.starts_with("ec.3d.")) {
+                    if layer.reads_layer_numbers() {
                         numbered.insert(item);
                     }
                 }
