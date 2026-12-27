@@ -17,6 +17,10 @@ on:
         description: Full fork commit to compare against
         type: string
         required: true
+      compare_codec:
+        description: Also compare stock and pinned patched craft-video at the same head
+        type: boolean
+        default: false
       compare_holds:
         description: Also compare exact and card holds off/on using the same head executable
         type: boolean
@@ -67,6 +71,7 @@ jobs:
           test "$(git -C tools rev-parse HEAD)" = "$GENERATOR"
           test "$(git -C census rev-parse HEAD)" = "$CENSUS"
           python3 bench/test_ci_gate.py
+          if [[ -f bench/test_build_patched_cli.py ]]; then python3 bench/test_build_patched_cli.py; fi
       - uses: actions/upload-artifact@v4
         with:
           name: harness-${{ github.run_attempt }}
@@ -117,6 +122,11 @@ jobs:
           cargo build --release --locked -p effectcraft-cli
           cp target/release/effectcraft-cli "dist/$SIDE"
           sha256sum "dist/$SIDE" > "dist/$SIDE.sha256"
+      - name: Build a second candidate and verify its staged encoder manifest
+        if: matrix.side == 'head' && inputs.compare_codec
+        run: |
+          # Stock was copied to dist before reusing this isolated runner's Cargo target.
+          python3 bench/build_patched_cli.py --target-dir target --out dist/codec
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -160,10 +170,20 @@ jobs:
           ln -s "$PWD/dist/head" "$BENCH/cli-base"
           ln -s "$PWD/dist/head" "$BENCH/cli-repeat"
           python3 -u bench/ci_gate.py --holds
+      - name: Compare stock and patched video encoders at one revision
+        if: ${{ !cancelled() && inputs.compare_codec && hashFiles('report/gate.json') != '' }}
+        env:
+          BENCH: ${{ github.workspace }}/codec
+        run: |
+          mkdir "$BENCH"
+          chmod +x dist/codec/effectcraft-cli
+          ln -s "$PWD/dist/head" "$BENCH/cli-base"
+          ln -s "$PWD/dist/codec/effectcraft-cli" "$BENCH/cli-repeat"
+          python3 -u bench/ci_gate.py --codec
       - name: Show per-scene results and worst regressions
         if: always()
         run: |
-          for summary in report/summary.md report/holds/summary.md; do
+          for summary in report/summary.md report/holds/summary.md report/codec/summary.md; do
             if [[ -f "$summary" ]]; then
               cat "$summary" >> "$GITHUB_STEP_SUMMARY"
               echo >> "$GITHUB_STEP_SUMMARY"
