@@ -5,7 +5,7 @@
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::history::{MAX_FILE, MAX_LIST, MAX_PACKET, MAX_PACKETS};
 use super::{CHECKSUM_SEED, DiskCache, EncodedPacket, EncodedUnit, EntryFiles, Kind, checksum, checksum_extend, encoded_read};
@@ -17,10 +17,40 @@ struct Record {
     sum: u64,
 }
 
+// A purge can leave the open handle readable even after the entry is gone.
+// Stop on the next refill instead of indexing or delivering the rest of a
+// revoked movie. The low bit only tracks a concurrent capture lease.
+struct HistoryFile {
+    file: File,
+    slot: Arc<AtomicU64>,
+    generation: u64,
+}
+
+impl HistoryFile {
+    fn current(&self) -> bool {
+        self.slot.load(Ordering::Acquire) & !1 == self.generation
+    }
+}
+
+impl Read for HistoryFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !self.current() {
+            return Err(invalid());
+        }
+        self.file.read(buf)
+    }
+}
+
+impl Seek for HistoryFile {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.file.seek(position)
+    }
+}
+
 struct Verified<T> {
     body: T,
     sources: Sources,
-    file: BufReader<File>,
+    file: BufReader<HistoryFile>,
     sum: u64,
 }
 
@@ -53,10 +83,16 @@ impl Sources {
             return true;
         }
         // Retained lists have already checked any drops pending at open.
-        if snapshots.iter().any(|s| !s.drops.1.is_empty()) || !EntryFiles::unchanged_together(snapshots.iter().map(|s| &s.files)) {
+        if snapshots.iter().any(|s| !s.drops.1.is_empty()) {
             return false;
         }
-        Self::still_current(snapshots, cache)
+        // packet_sources required strictly increasing paths at admission.
+        // Only multiple snapshots need a map to reconcile shared paths.
+        let unchanged = match snapshots {
+            [single] => single.files.unchanged(None),
+            _ => EntryFiles::unchanged_together(snapshots.iter().map(|s| &s.files)),
+        };
+        unchanged && Self::still_current(snapshots, cache)
     }
 
     // Pending drops at open have already been checked. Sample reloads and
@@ -64,18 +100,29 @@ impl Sources {
     fn still_current(snapshots: &[Self], cache: &DiskCache) -> bool {
         let Ok(queue) = cache.queue.0.lock() else { return false };
         let generation = cache.history_slot.load(Ordering::Acquire) & !1;
-        queue.purges == 0 && snapshots.iter().all(|s| s.generation == generation && !queue.drops.stale(s.files.files().iter().map(|f| &f.path), s.drops.0))
+        // Both the forgotten-path floor and every individual mark are at
+        // most the current generation. Avoid hashing paths under the queue
+        // lock when no reload has happened since this snapshot was taken.
+        let drops = &queue.drops;
+        queue.purges == 0
+            && snapshots.iter().all(|s| {
+                s.generation == generation && (s.drops.0 == drops.generation || !drops.stale(s.files.files().iter().map(|f| &f.path), s.drops.0))
+            })
     }
 
     pub fn unchanged(&self, cache: &DiskCache) -> bool {
-        self.files.unchanged(None) && !cache.made_of_dropped(&self.files, &self.drops) && cache.replay_generation() == Some(self.generation)
+        // A drop pending at open may have completed without another bump.
+        if !self.drops.1.is_empty() && cache.made_of_dropped(&self.files, &self.drops) {
+            return false;
+        }
+        self.files.unchanged(None) && Self::still_current(std::slice::from_ref(self), cache)
     }
 }
 
 /// Verified one-packet-per-frame stream. There is no seek to a different
 /// history. A late failure requires discarding the entire staged attempt.
 pub struct HistoryReader {
-    file: BufReader<File>,
+    file: BufReader<HistoryFile>,
     length: u64,
     sum: u64,
     records: std::vec::IntoIter<Record>,
@@ -85,6 +132,58 @@ pub struct HistoryReader {
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "cached video changed during replay")
+}
+
+#[test]
+fn purge_stops_both_prefetched_packets_and_an_in_progress_index() {
+    use super::history::Capture;
+    use crate::reads::ReadFiles;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = DiskCache::open(dir.path().join("cache"), 1 << 25).unwrap();
+    let packet = |len| EncodedPacket { data: vec![37; len], key: true, offset: 0, after: 1 };
+    let unit = EncodedUnit { packets: vec![packet(10), packet(20), packet(128 << 10)] };
+    assert!(cache.put_encoded(1, unit, &ReadFiles::default(), cache.drop_generation(), std::time::SystemTime::now()));
+    cache.flush();
+    let len = cache.encoded_bytes(1).unwrap();
+    let mut cursor = cache.open_history(1, len, 3, None).unwrap();
+    let capture = Capture::begin(&cache, cache.history_epoch(), 1, 0, |dir| tempfile::tempfile_in(dir), |_| Some(u64::MAX)).unwrap();
+    assert_eq!(cursor.packet().unwrap(), &packet(10));
+    drop(capture);
+    let mut entered = false;
+    let result = cache.read_history(1, len, 3, |reader, _| {
+        entered = true;
+        let _purged = cache.clear();
+        assert!(cursor.packet().is_err());
+        // The prefix may already be in memory. The remaining movie must
+        // fail at the next file read, even with a valid open handle.
+        assert!(io::copy(reader, &mut io::sink()).is_err());
+        Some(())
+    });
+    assert!(entered && result.is_none());
+    assert!(cursor.finish(&cache).is_err());
+}
+
+#[test]
+fn a_single_history_still_checks_pending_reloads_and_edits_without_a_reload() {
+    use crate::reads::{FileStamp, ReadFile};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = DiskCache::open(dir.path().join("cache"), 1 << 20).unwrap();
+    let path = dir.path().join("overlay");
+    let path = path.to_str().unwrap();
+    std::fs::write(path, b"old").unwrap();
+    let read = ReadFile::new(path, FileStamp::native(path).unwrap());
+    let files = EntryFiles::of(&[read].into_iter().collect(), None).unwrap().settled(std::time::SystemTime::now()).unwrap();
+    let mut sources = [Sources { files, generation: cache.replay_generation().unwrap(), drops: cache.drops_now() }];
+    assert!(Sources::all_unchanged(&sources, &cache));
+    // Simulate the opening snapshot of a sweep which has since finished.
+    sources[0].drops.1.push(Arc::from(path));
+    assert!(!sources[0].unchanged(&cache));
+    assert!(!Sources::all_unchanged(&sources, &cache));
+    sources[0].drops.1.clear();
+    std::fs::write(path, b"edited").unwrap();
+    assert!(!Sources::all_unchanged(&sources, &cache));
 }
 
 #[test]
@@ -102,10 +201,12 @@ fn a_reload_during_a_buffered_source_probe_revokes_admission_even_with_unchanged
     let sources = [Sources { files, generation, drops: cache.drops_now() }];
     cache.drop_files(["unrelated"]);
     assert!(Sources::still_current(&sources, &cache));
+    assert!(Sources::all_unchanged(&sources, &cache));
     cache.drop_files([path]);
     assert!(sources[0].files.unchanged(None));
     assert_eq!(cache.replay_generation(), Some(generation));
     assert!(!Sources::still_current(&sources, &cache));
+    assert!(!Sources::all_unchanged(&sources, &cache));
 }
 
 fn packet_len(header: &[u8; RECORD]) -> usize {
@@ -198,7 +299,7 @@ impl DiskCache {
             if !meta.is_file() || meta.len() != expected {
                 return None;
             }
-            let mut file = BufReader::new(file);
+            let mut file = BufReader::new(HistoryFile { file, slot: self.history_slot.clone(), generation });
             let (body, files, sum) = encoded_read::read_entry(&mut file, usize::try_from(expected).ok()?, key, count, MAX_LIST, decode)?;
             self.file_checks.fetch_add(files.len() as u64, Ordering::Relaxed);
             let mut sources = Sources { files, generation, drops };
@@ -251,6 +352,10 @@ impl HistoryReader {
     /// Consume exactly one verified packet. A borrowed result cannot outlive
     /// the reusable buffer or be kept across the next call.
     pub fn packet(&mut self) -> io::Result<&EncodedPacket> {
+        // A small packet can be entirely prefetched by the previous read.
+        if !self.file.get_ref().current() {
+            return Err(invalid());
+        }
         let record = self.records.as_slice().first().ok_or_else(invalid)?;
         let mut header = [0; RECORD];
         self.file.read_exact(&mut header)?;
@@ -275,7 +380,8 @@ impl HistoryReader {
 
     /// Require every packet and a complete file before committing the replay.
     pub fn finish(mut self, cache: &DiskCache) -> io::Result<Sources> {
-        if self.records.len() != 0 || self.file.get_ref().metadata()?.len() != self.length || !self.sources.unchanged(cache) {
+        let input = self.file.get_ref();
+        if self.records.len() != 0 || !input.current() || input.file.metadata()?.len() != self.length || !self.sources.unchanged(cache) {
             return Err(invalid());
         }
         let mut footer = [0; 8];
