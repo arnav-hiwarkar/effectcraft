@@ -25,3 +25,68 @@ class HardwareRD(unittest.TestCase):
         self.assertEqual(set(report["hold"]), {"V", "VMAF-worst-5pct"})
         with self.assertRaises(ValueError):
             curves("\n".join(lines[:-1]))
+
+
+class DeferredEvidence(unittest.TestCase):
+    def test_table_keeps_actual_conservative_block_times(self):
+        from hardware_rd import ORDER
+        from hardware_table import timings
+
+        rows = [dict(arm=arm, run=dict(wall_us=i+1)) for i, arm in enumerate(ORDER)]
+        self.assertEqual(timings(rows, "base"), [1, 5, 9, 13, 17])
+        self.assertEqual(timings(rows, "head"), [3, 7, 11, 15, 19])
+        with self.assertRaises(ValueError):
+            timings(rows[1:], "base")
+
+    def test_one_bad_frame_blocks_an_otherwise_fast_vt_target(self):
+        from hardware_rd import screen
+
+        control = dict(video_bytes=1000, luma_sse=[100] * 100)
+        fast = dict(video_bytes=1100, luma_sse=[100] * 100)
+        self.assertTrue(screen(control, 10, fast, 1)["candidate"])
+        fast["luma_sse"][57] = 200
+        report = screen(control, 10, fast, 1)
+        self.assertGreater(report["mean_delta_y_db"], -.1)
+        self.assertFalse(report["candidate"])
+
+    def test_replay_checks_all_runs_and_both_retained_movies(self):
+        import argparse
+        import json
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import patch
+        from hardware_rd import capture, read_capture
+
+        def fake_export(command, timeout):
+            control = command[1] == "--control"
+            Path(command[5]).write_bytes(command[1].encode())
+            return json.dumps(dict(renderer_identity="cpu", frames=1, encoder=command[1],
+                                   choice="BuiltInDefault" if control else "LiveProbeAccepted",
+                                   probe=None if control else {"pair_key": 3},
+                                   calibration_key=None if control else f"{3:016x}"))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / "original"
+            source.write_bytes(bytes(6))
+            args = argparse.Namespace(size=[2, 2], frames=1, kbps=[100, 200, 300, 400], codec="hevc",
+                                      comp="Comp", project=source, reference=source, hardware=source,
+                                      software=source, probe=f"vt-probe={source}")
+            with patch("hardware_rd.subprocess.check_output", fake_export):
+                capture(args, root)
+            _, records, samples = read_capture(root, source)
+            self.assertEqual(len(samples), 8)
+            movie = samples[-1][2]
+            original = movie.read_bytes()
+            movie.write_bytes(b"substitute")
+            with self.assertRaises(ValueError):
+                read_capture(root, source)
+            movie.write_bytes(original)
+            source.write_bytes(bytes([1]) * 6)
+            with self.assertRaises(ValueError):
+                read_capture(root, source)
+            source.write_bytes(bytes(6))
+            for change in (records[:-1], records[:1] + records[2:], records[:1] + records[2:4] + records[1:2] + records[4:]):
+                (root / "capture.jsonl").write_text("".join(json.dumps(row) + "\n" for row in change))
+                with self.assertRaises(ValueError):
+                    read_capture(root, source)

@@ -166,3 +166,69 @@ mean speed or above 5% worst local wall regression. The tenfold flag requires
 at least 10x speed throughout every interval on this scene. These are fitted
 ratios of measured points. They cannot authorize automatic hardware selection
 or establish independent seek, engine identity or broad-corpus performance.
+
+### Capture on the encoder host and score elsewhere
+
+Capture needs Python 3.11+, both measurement executables, the helper, the
+project and the original I420 reference. It can run without NumPy, ffmpeg,
+VMAF or the reducer. Use fresh directories, keep the reference unchanged,
+and transfer the entire capture directory. Record the printed manifest
+SHA-256 separately. A capture alone carries no quality verdict.
+
+```sh
+python3 hardware_rd.py capture /path/sw/hardware_export /path/hw/hardware_export \
+  scene.ec source.i420 demo/capture --comp Comp --codec hevc \
+  --probe vt-probe=/absolute/path/to/bridge --size 1920 1080 --frames 300 \
+  --kbps 1000 2000 3000 4500 6000 9000 12000 18000
+
+python3 hardware_rd.py score demo/capture source.i420 /path/main10-bd \
+  demo/scores.jsonl --planes demo/planes --capture-sha256 "$CAPTURE_SHA256"
+```
+
+The scoring host needs the dependencies from the previous section. Budget
+1.5 × width × height × frames bytes per retained I420 file, one per arm
+and rate plus the original. The scoring pass verifies the capture digest,
+reference, both movies per target, all twenty run records and their order.
+It retains per-frame luma squared errors and signed mean errors in native
+Y/U/V codes. Check signed offsets for range or conversion problems. BT.709
+stream labels alone do not establish correct colour.
+
+The same-target diagnostic compares paired luma PSNR differences. Equal
+lossless frames contribute zero delta. An unmatched lossless frame makes
+the target inconclusive. The VideoToolbox screen requires mean delta at
+least −0.1 dB, mean of the lowest ceil(N/100) deltas at least −0.5 dB,
+payload at most 1.35 times software and process speed at least 8.9×.
+This screen survives a later curve refusal. It cannot override that refusal.
+
+### Hand off raw evidence to the table builder
+
+Follow [the table requirements](../../docs/tessera/hw-table.md). Capture
+each required scene under its own name as above. Use the same exact build
+and patched software control. Keep independent records of the original
+encoder input, seek and drain checks, device settings readback, timestamps
+including edits, range, matrix, display metadata and container checks.
+Inspect the full score receipt and the device evidence. For each scene,
+write `verification.json` only when those checks actually passed. Include
+the full commit as `head`, `capture_sha256` of capture.jsonl, `scores_sha256`
+of scores.jsonl and these boolean results, all required to be true.
+
+- `patched_software`, `original_common_input`, `same_build`
+- `colour`, `timestamps`, `seek`, `drain`, `device_readback`
+
+Create an experiment JSON file alongside the scene directories with `head`,
+`api` (the table builder's spelling) and a `scenes` object keyed by scene.
+Each scene value contains `capture_sha256`, `scores_sha256` and
+`verification_sha256` of the corresponding files. The operator owns these
+attestations. Digests identify the evidence and cannot prove its truth.
+
+```sh
+python3 hardware_table.py experiment.json rows.tsv
+software-bd --hw-table VideoToolbox "$GENERATION" "$HEAD" "$MANIFEST_SHA256" < rows.tsv
+```
+
+Use the printed experiment digest for MANIFEST_SHA256. The handoff checks
+the saved planes and original, requires an unheld score receipt, and
+selects the faster software and slower hardware time from each ABBA block
+to provide five actual times per route. It repeats the VideoToolbox screen
+with these conservative medians. The builder independently checks corpus
+coverage and recomputes the curves. No command here installs a table.
