@@ -2,6 +2,8 @@
 
 pub mod calibration;
 mod delivery;
+#[cfg(test)]
+mod probe_tests;
 
 use std::ops::Range;
 use std::path::PathBuf;
@@ -206,10 +208,10 @@ struct Score {
 impl Score {
     // Positive gain and time make a dominated pass lose automatically.
     // Exact products fit u128. Prefer earlier publication on an equal slope.
-    fn better_than(&self, other: &Self) -> bool {
-        let left = u128::from(self.gain) * u128::from(other.nanos);
-        let right = u128::from(other.gain) * u128::from(self.nanos);
-        left > right || (left == right && self.nanos < other.nanos)
+    fn beaten_by(&self, gain: u64, nanos: u64) -> bool {
+        let left = u128::from(gain) * u128::from(self.nanos);
+        let right = u128::from(self.gain) * u128::from(nanos);
+        left > right || (left == right && nanos < self.nanos)
     }
 
     fn cost(&self) -> Duration {
@@ -273,7 +275,8 @@ impl Run<'_> {
         current: &Reference,
         published: &[Publication],
     ) -> Result<Score, Status> {
-        let mut scores = Vec::new();
+        let mut scores: Vec<Score> = Vec::new();
+        let mut max_gain = None;
         for (slot, candidate) in candidates.iter().enumerate() {
             let remaining = self.remaining(&delivery.job)?;
             let pass = &candidate.pass;
@@ -281,6 +284,22 @@ impl Run<'_> {
                 break;
             }
             if pass.estimate > remaining {
+                continue;
+            }
+            // Two destinations can have different costs. Skip an alias only
+            // when even zero loss at its admission floor cannot win. The
+            // earlier score must survive all later callbacks and still fit
+            // whenever the alias would. A representable gain is at most u64::MAX.
+            if scores.iter().any(|score| {
+                candidates[score.slot].setting == candidate.setting
+                    && score.expires.saturating_duration_since(self.start) >= self.budget
+                    && score.cost() <= pass.estimate
+                    && !score.beaten_by(
+                        *max_gain.get_or_insert_with(|| current.losses.iter().copied().fold(0_u64, u64::saturating_add)),
+                        u64::try_from(pass.estimate.as_nanos()).unwrap_or(u64::MAX),
+                    )
+            }) {
+                self.remaining(&pass.job)?; // A skipped prediction still observes the job's stop flag.
                 continue;
             }
             let request = Request { index: candidate.index, job: &pass.job, setting: candidate.setting, published, remaining: self.remaining(&pass.job)? };
@@ -294,7 +313,7 @@ impl Run<'_> {
         scores
             .into_iter()
             .filter(|s| s.expires > now && current.expires.is_none_or(|limit| limit > now) && s.cost() <= remaining)
-            .reduce(|a, b| if b.better_than(&a) { b } else { a })
+            .reduce(|a, b| if a.beaten_by(b.gain, b.nanos) { b } else { a })
             .ok_or(Status::NotAdmitted { estimate: delivery.estimate, remaining })
     }
 
@@ -397,6 +416,8 @@ impl Run<'_> {
 /// Use distinct unused destinations as for [super::export_frontier_async].
 /// Keep inputs, rendering providers, classifications and the loss scale fixed.
 /// For each decision provide current predictions for the exact jobs requested.
+/// A duplicate setting that cannot win even at zero loss may receive no
+/// prediction request. Identify candidates by index, never by call count.
 /// No estimate or class is inferred from a codec preset. The scheduler cannot
 /// verify the caller's predictions or detect a falsely labelled background.
 ///
