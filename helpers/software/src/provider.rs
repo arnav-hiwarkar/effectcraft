@@ -15,7 +15,8 @@ pub(super) fn pinned(provider: Provider, install: &Install<'_>, sha256: impl FnO
         | Provider::AomAv1Good6
         | Provider::AomAv1Realtime8Screen
         | Provider::AomAv1Realtime10Screen
-        | Provider::AomAv1Good6Screen | Provider::AomAv1Superres(_) => "aomenc",
+        | Provider::AomAv1Good6Screen
+        | Provider::AomAv1Superres(_) => "aomenc",
         Provider::KvazaarHevcFast
         | Provider::KvazaarHevcScreen
         | Provider::KvazaarHevcIntra
@@ -110,6 +111,8 @@ impl Request {
                     ("-flush_packets", "1"),
                     ("-f", "ivf"),
                 ]);
+                // Otherwise a truncated final raw picture can exit successfully.
+                args.insert(0, "-xerror".into());
                 args.insert(0, "-nostdin".into());
                 args.push("pipe:1".into());
             }
@@ -144,7 +147,8 @@ impl Request {
             | Provider::AomAv1Good6
             | Provider::AomAv1Realtime8Screen
             | Provider::AomAv1Realtime10Screen
-            | Provider::AomAv1Good6Screen | Provider::AomAv1Superres(_) => {
+            | Provider::AomAv1Good6Screen
+            | Provider::AomAv1Superres(_) => {
                 let good = matches!(provider, Provider::AomAv1Good6 | Provider::AomAv1Good6Screen | Provider::AomAv1Superres(_));
                 let screen = matches!(provider, Provider::AomAv1Realtime8Screen | Provider::AomAv1Realtime10Screen | Provider::AomAv1Good6Screen);
                 args.extend(
