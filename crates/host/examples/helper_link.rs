@@ -14,15 +14,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let [_, api, program, source, destination, width, height, num, den, count, kbps, gop, cuts]: [String; 13] = std::env::args()
         .collect::<Vec<_>>()
         .try_into()
-        .map_err(|_| "expected API@sha256:HEX PROGRAM INPUT OUTPUT W H NUM DEN FRAMES KBPS KEYINT CUTS_OR_DASH")?;
+        .map_err(|_| "expected API@sha256:HEX PROGRAM INPUT OUTPUT W H NUM DEN FRAMES KBPS_OR_qQUALITY KEYINT CUTS_OR_DASH")?;
     let (recipe, _) = api.split_once('@').ok_or("missing pin")?;
     let (codec, bit_depth) = match recipe {
         "ffmpeg-x265" | "kvazaar" => (HardwareCodec::Hevc, 8),
         "ffmpeg-x265-10" => (HardwareCodec::Hevc, 10),
-        "ffmpeg-aom-rt8" | "svt-av1" | "aom-av1-good6" => (HardwareCodec::Av1, 8),
+        "ffmpeg-aom-rt8" | "svt-av1" | "svt-av1-offline" | "aom-av1-good6" => (HardwareCodec::Av1, 8),
         _ => return Err("unknown shot recipe".into()),
     };
     let count = count.parse::<u32>()?;
+    let quality = if recipe == "svt-av1-offline" { Some(kbps.strip_prefix('q').ok_or("offline AV1 expects q1 through q100")?.parse::<u8>()?) } else { None };
     let movie = HardwareRequest {
         codec,
         bit_depth,
@@ -30,8 +31,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         height: height.parse()?,
         frames: u64::from(count),
         rate: [num.parse()?, den.parse()?],
-        bitrate_kbps: kbps.parse()?,
-        quality: None,
+        bitrate_kbps: if quality.is_some() { 0 } else { kbps.parse()? },
+        quality,
         keyint: gop.parse()?,
         primaries: 1,
         matrix: 1,
@@ -47,6 +48,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let stride = (movie.width * movie.height * 3) as usize / if bit_depth == 10 { 1 } else { 2 };
     for &end in &ends {
         let frames = end.checked_sub(start).ok_or("unordered cuts")?;
+        if quality.is_some() && (frames < 33 || u64::from(frames) * u64::from(movie.rate[1]) < u64::from(movie.rate[0])) {
+            return Err("offline shots need at least one second and 33 pictures".into());
+        }
         if frames == 0 || (frames == 1 && end != count) || frames > movie.keyint || (frames as usize) > (512 << 20) / stride {
             return Err("invalid shot or raw shot exceeds 512 MiB".into());
         }
@@ -81,7 +85,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(id) => id,
             None => {
                 let first = HardwareRequest { frames: u64::from(frames), ..movie };
-                let entry = first.closed_shot_entry(shot.config, shot.packets)?;
+                let entry = if quality.is_some() {
+                    first.offline_shot_entry(shot.config, shot.packets)?
+                } else {
+                    first.closed_shot_entry(shot.config, shot.packets)?
+                };
                 let id = mux.add_track(mov::TrackConfig::new(entry, movie.rate[0]))?;
                 track = Some(id);
                 id
@@ -103,6 +111,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("raw master changed during linking".into());
     }
     stage.persist_noclobber(destination)?;
+    if let Some(q) = quality {
+        eprintln!("prediction=random-access rate_mode=crf cuts={cuts}");
+        println!("{api} q{q} {}x{} b{bit_depth} frames={count} reused={reused}", movie.width, movie.height);
+        return Ok(());
+    }
     let mode = match recipe {
         "svt-av1" | "aom-av1-good6" | "ffmpeg-aom-rt8" => "cbr",
         _ => "target-bitrate",
