@@ -47,6 +47,7 @@ struct Series {
     nested_switches: bool,
     settings: ProjectSettings,
     solids: Vec<(ItemId, Solid)>,
+    cuts: Option<Vec<Tick>>,
     frames: VecDeque<(Tick, BorrowPixels)>,
 }
 
@@ -113,6 +114,7 @@ impl Series {
             nested_switches: r.opts.nested_switches,
             settings: project.settings.clone(),
             solids,
+            cuts: r.static_activity_cuts(id),
             frames: VecDeque::new(),
         })
     }
@@ -223,11 +225,32 @@ impl PreviewCache {
     /// Match the actual export snapshot after its render settings overrides.
     /// Never copy pixels under the lock or use a nearby frame.
     pub fn get(&self, r: &Renderer, id: ItemId, t: Tick) -> Option<PreviewFrame> {
+        self.lookup(r, id, t, false)
+    }
+
+    /// Export may also take a live preview within a proven static interval.
+    /// A nested comp or any moving property still requires the exact tick.
+    pub fn get_for_export(&self, r: &Renderer, id: ItemId, t: Tick) -> Option<PreviewFrame> {
+        self.lookup(r, id, t, true)
+    }
+
+    fn lookup(&self, r: &Renderer, id: ItemId, t: Tick, holds: bool) -> Option<PreviewFrame> {
         let comp = eligible(r, id)?;
         let borrow = {
             let slot = self.0.lock().ok()?;
             let s = slot.as_ref().filter(|s| s.matches(r.project, id, &comp, r.opts.nested_switches))?;
-            Arc::clone(&s.frames.iter().rev().find(|(tick, _)| *tick == t)?.1)
+            let exact = s.frames.iter().rev().find(|(tick, _)| *tick == t);
+            let (_, borrow) = exact.or_else(|| {
+                if !holds || r.accel.is_some() || !comp.covers(t) {
+                    return None;
+                }
+                let cuts = s.cuts.as_ref()?;
+                let i = cuts.partition_point(|&cut| cut <= t);
+                let from = i.checked_sub(1).map(|j| cuts[j]).unwrap_or(Tick::ZERO);
+                let to = cuts.get(i).copied().unwrap_or(comp.duration);
+                s.frames.iter().rev().find(|(at, _)| *at >= from && *at < to && comp.covers(*at))
+            })?;
+            Arc::clone(borrow)
         };
         let pixels = borrow()?;
         let len = (comp.width as usize).checked_mul(comp.height as usize)?.checked_mul(4)?;
@@ -298,6 +321,32 @@ mod tests {
     }
 
     #[test]
+    fn a_live_export_hold_stops_at_both_edges_and_expires_with_its_owner() {
+        let (mut project, id, item) = artwork();
+        let layer = &mut project.comp_mut(id).unwrap().layers[0];
+        (layer.in_point, layer.out_point) = (Tick(10), Tick(30));
+        let log = ReadLog::new();
+        let mut r = Renderer::new(&project, &NoFootage, RenderOpts::default());
+        r.reads = Some(&log);
+        let cache = PreviewCache::default();
+        let live = cache.render(&r, id, Tick(15), |img| Arc::new(img.packed(Pack::Premultiplied)), Vec::as_slice).unwrap();
+        assert!(cache.get(&r, id, Tick(10)).is_none());
+        for at in [Tick(10), Tick(29)] {
+            let hit = cache.get_for_export(&r, id, at).unwrap();
+            assert_eq!(hit.expanded().data, r.comp_frame(id, at).data);
+        }
+        for at in [Tick(9), Tick(30)] {
+            assert!(cache.get_for_export(&r, id, at).is_none());
+        }
+        let mut changed = project.clone();
+        let ItemKind::Solid(solid) = &mut changed.item_mut(item).unwrap().kind else { panic!() };
+        solid.color[1] = 0.7;
+        assert!(cache.get_for_export(&Renderer::new(&changed, &NoFootage, r.opts), id, Tick(20)).is_none());
+        drop(live);
+        assert!(cache.get_for_export(&r, id, Tick(20)).is_none());
+    }
+
+    #[test]
     fn live_preview_matches_every_pack_and_expires_with_the_viewer() {
         let (project, id, _) = artwork();
         let log = ReadLog::new();
@@ -353,6 +402,7 @@ mod tests {
         assert_ne!(expected.data, r.comp_frame(root, Tick::ZERO).data);
         assert_eq!(hit(&project.clone()).unwrap().expanded().data, expected.data);
         assert!(cache.get(&r, root, Tick::ZERO).is_none());
+        assert!(cache.get_for_export(&r, root, Tick::ZERO).is_none());
         let opts = RenderOpts { nested_switches: !r.opts.nested_switches, ..r.opts };
         assert!(cache.get(&Renderer::new(&project, &NoFootage, opts), root, t).is_none());
 
