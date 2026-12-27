@@ -760,7 +760,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         // without a self-contained final draw. Inspect before put_file
         // consumes the log. File-backed hits have their own validated path.
         let carry = std::sync::atomic::AtomicBool::new(stream.is_none());
-        let write_all = |run: &[u64], data: &[u8]| -> Result<u64> {
+        let write_run = |run: &[u64], data: &[u8], stop: Option<&std::sync::atomic::AtomicBool>| -> Result<u64> {
             if let Some(stream) = &stream {
                 if run.last().is_some_and(|k| k.checked_add(1) == Some(end))
                     && let Some(&first) = run.first()
@@ -773,8 +773,9 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                 }
                 stream.put_file(run, data);
             }
-            run.iter().map(|k| cx.write_frame(&cx.place(&sequence_path(cx.path, f0 + *k as i64), data.len() as u64), data)).sum()
+            sequence_encode::write_run(run, stop, |k| cx.write_frame(&cx.place(&sequence_path(cx.path, f0 + k as i64), data.len() as u64), data))
         };
+        let write_all = |run: &[u64], data: &[u8]| write_run(run, data, None);
         let first = runs.first().and_then(|(key, _)| *key);
         // A known key already requires strict footage, a settled renderer and no per-frame
         // log. A skipped singleton has no first key. Leave disk-cache read provenance alone.
@@ -795,9 +796,11 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         previous_single = single;
         let going_on = held.take().filter(|file| file.continues(first, single));
         if let (Some(file), Some((_, run))) = (&going_on, runs.first()) {
-            bytes += cx.timed(pipeline::Stage::Render, || write_all(run, &file.data))?;
+            bytes += cx.timed(pipeline::Stage::Render, || write_run(run, &file.data, cx.options.stop))?;
         }
         let runs = &runs[usize::from(going_on.is_some())..];
+        // A distinct run ends the hold. Drop its file before admitting more pixels.
+        let going_on = going_on.filter(|_| runs.is_empty());
         let run_of = |k: u64| runs.iter().find(|(_, run)| run.first() == Some(&k)).map_or(&[] as &[u64], |(_, run)| run);
         // The bytes of a last run long enough to go on in the next batch.
         let kept = std::sync::OnceLock::new();
@@ -869,7 +872,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                         return Err(ExportError::Cancelled);
                     }
                     let data = file?;
-                    bytes += write_all(run_of(k), &data)?;
+                    bytes += write_run(run_of(k), &data, cx.options.stop)?;
                     keep(k, data);
                     Ok(())
                 })
@@ -917,7 +920,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
             .await
         };
         held = if carry.into_inner() {
-            kept.into_inner().or_else(|| going_on.filter(|_| runs.is_empty()))
+            kept.into_inner().or(going_on)
         } else {
             pictures = pipeline::Held::new();
             None
