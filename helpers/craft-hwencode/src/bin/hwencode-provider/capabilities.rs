@@ -1,5 +1,6 @@
 //! Picture transport is a property of this pipe. None of these declarations
 //! describes the encoder's rate mode or the QP applied to a coded picture.
+use super::picture::Retained;
 use super::{Picture, Serialize, Value, json};
 
 #[derive(Clone, Copy, Serialize)]
@@ -8,6 +9,8 @@ pub(super) enum Refusal {
     NoRegionalReadback,
     TransportUnavailable,
     ImmutableAnchor,
+    MissingPredecessor,
+    SurfaceRequired,
 }
 
 impl Refusal {
@@ -16,6 +19,8 @@ impl Refusal {
             Self::NoRegionalReadback => "the raw video pipe cannot apply or verify per-picture ROI or QP controls",
             Self::TransportUnavailable => "the selected provider does not accept this picture transport",
             Self::ImmutableAnchor => "held pictures require an unchanged surface",
+            Self::MissingPredecessor => "this picture requires a previously accepted input",
+            Self::SurfaceRequired => "a patch requires a surface source, including after a repeat",
         }
     }
 
@@ -74,8 +79,20 @@ impl PictureCapabilities {
         self.repeat_surface.refusal().is_none()
     }
 
-    pub(super) fn patch_refusal(self) -> Option<Refusal> {
-        self.surface_patch.refusal()
+    pub(super) fn repeat_refusal(self, source: Option<Retained>) -> Option<Refusal> {
+        match source {
+            Some(Retained::Surface) => self.repeat_surface.refusal(),
+            Some(Retained::Planar) => self.planar_repeat.refusal(),
+            None => Some(Refusal::MissingPredecessor),
+        }
+    }
+
+    pub(super) fn patch_refusal(self, source: Option<Retained>) -> Option<Refusal> {
+        self.surface_patch.refusal().or(match source {
+            Some(Retained::Surface) => None,
+            Some(Retained::Planar) => Some(Refusal::SurfaceRequired),
+            None => Some(Refusal::MissingPredecessor),
+        })
     }
 
     pub(super) fn opened(self, reply: &mut Value, picture: &mut Picture) {
@@ -84,7 +101,7 @@ impl PictureCapabilities {
         if picture.planar_repeat {
             reply["planar_repeat_v1"] = json!(true);
         }
-        if self.patch_refusal().is_none() {
+        if self.surface_patch.refusal().is_none() {
             reply["surface_patch_v1"] = json!(true);
         }
     }

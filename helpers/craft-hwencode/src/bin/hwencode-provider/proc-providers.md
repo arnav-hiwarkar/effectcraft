@@ -88,11 +88,11 @@ for any `roi`, `qp_map` or `picture_qp` field in `encode.open`, including
 empty or null values. This happens before encoder startup and also applies
 when the scalar HEVC QP or bitrate would otherwise be valid. If any of
 these fields arrive on a planar, surface, repeated surface or patched
-surface input, the
-bridge returns `unsupported` with the job and exact input frame index
-before reading or reusing the picture. The job ends without a packet
-acknowledgement. Cancel and close remain available. No scalar fallback is
-allowed after submission. Other unknown frame fields remain protocol errors.
+surface input, the bridge returns `unsupported` with the job and exact
+input frame index before reading or reusing the picture. The job ends
+without a packet acknowledgement. Cancel and close remain available.
+No scalar fallback is allowed after submission. Other unknown frame fields
+remain protocol errors.
 
 Each hello encode entry and the opened reply carry the same optional
 `picture_capabilities_v1` object. Its fields describe input transport only.
@@ -106,7 +106,10 @@ corresponding unsupported request. Older hosts can keep using the existing
 * `surface_patch` accepts changed byte spans against a previous surface.
   That input optimization carries no quality instructions. AMF and QSV
   allow both extensions. Other pipes report `transport_unavailable`, and
-  held movie jobs report `immutable_anchor`.
+  held movie jobs report `immutable_anchor`. A supported operation still
+  needs a previous movie input (`missing_predecessor`). Repeating packed
+  planar bytes preserves their origin, so a subsequent patch requires a
+  fresh surface first (`surface_required`).
 * `roi`, `qp_map` and `picture_qp` always report `no_regional_readback`.
   No driver setting or effect is inferred from the receipt.
 

@@ -27,7 +27,9 @@ impl Overlap {
     pub(super) fn trial(install: &Install, plan: &Open) -> Option<Self> {
         (matches!(install.api, "amf" | "qsv")
             && matches!(install.modes, Modes::Tuned { .. })
-            && install.hold_frames.is_none()
+            // Closing a delayed writer returns the last allocation to
+            // the spare. A held suffix needs it in Picture for comparison.
+            && install.tail.is_none()
             && std::env::var_os("EFFECTCRAFT_AMF_QSV_OVERLAP").is_some_and(|v| v == "1"))
         .then(|| Self { len: plan.picture_len() as usize, ..Self::default() })
     }

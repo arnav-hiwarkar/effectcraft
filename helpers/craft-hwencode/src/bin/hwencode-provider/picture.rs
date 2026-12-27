@@ -6,12 +6,12 @@ use std::fs::File;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 
-use super::{Input, Open, Region, Result, Surface, invalid};
+use super::{Input, Open, Refusal, Region, Result, Surface, invalid};
 
 const HOLD_BLOCK: usize = 64 << 10;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Retained {
+pub(super) enum Retained {
     Planar,
     Surface,
 }
@@ -52,12 +52,29 @@ impl Picture {
         }
     }
 
+    // Track the last accepted source even when its bytes are with the
+    // writer. A planar source alone grants neither repeat nor patch rights.
+    pub(super) fn source(&self) -> Option<Retained> {
+        self.retained
+    }
+
+    // The writer temporarily owns the allocation. Never interpret an
+    // absent or partial return as a complete picture, even for a repeat.
+    fn require_buffer(&self, plan: &Open) -> Result<()> {
+        if self.bytes.len() as u64 != plan.picture_len() {
+            return Err(invalid("incomplete picture writer allocation"));
+        }
+        Ok(())
+    }
+
     // The original writer allocation stays immutable. Repeats validate
     // their ordinal and slot without a copy. A fresh submission must pack
     // to exactly those same bytes before it can authorize another packet.
     pub fn verify_hold(&mut self, scratch: &mut Option<Vec<u8>>, file: &File, plan: &Open, index: usize, input: Input<'_>) -> Result<Region> {
+        self.require_buffer(plan)?;
         let planes = match input {
             Input::Repeat { .. } => return self.read(file, plan, index, input),
+            Input::Patch { .. } => return Err(invalid(Refusal::ImmutableAnchor.message())),
             Input::Planar(planes) => planes,
             Input::Surface(layout) => {
                 let slot = plan.slots.get(index).ok_or_else(|| invalid("unknown slot"))?;
@@ -107,17 +124,23 @@ impl Picture {
                 offset += raw.len() as u64;
             }
         }
-        self.retained = None;
+        self.retained = Some(Retained::Planar);
         Ok(slot.out)
     }
 
     pub fn read(&mut self, file: &File, plan: &Open, index: usize, input: Input<'_>) -> Result<Region> {
         let retained = self.retained.take();
+        self.require_buffer(plan)?;
         match input {
             Input::Repeat { previous, frame } => {
                 // The writer returns the exact input allocation after each
                 // successful pipe write. The exchange slot may be overwritten.
-                if retained.is_none() || previous.checked_add(1) != Some(frame) {
+                let allowed = match retained {
+                    Some(Retained::Surface) => true,
+                    Some(Retained::Planar) => self.planar_repeat,
+                    None => false,
+                };
+                if !allowed || previous.checked_add(1) != Some(frame) {
                     return Err(invalid("no matching retained surface"));
                 }
                 let slot = plan.slots.get(index).ok_or_else(|| invalid("unknown slot"))?;
@@ -159,7 +182,7 @@ impl Picture {
                 pack(y, &self.chroma, uv, plan.bit_depth == 10)?;
                 // Only the successfully validated, pipe-ready allocation
                 // may be repeated. Neither exchange slot is a baseline.
-                self.retained = self.planar_repeat.then_some(Retained::Planar);
+                self.retained = Some(Retained::Planar);
                 Ok(slot.out)
             }
             Input::Surface(layout) => {
@@ -331,6 +354,11 @@ mod tests {
                 expected[lo as usize..hi as usize].copy_from_slice(&[64, 137]);
                 file.write_all_at(&[64, 137], u64::from(lo))?;
             }
+            // The identical, well-formed patch must fail on a held
+            // picture without changing even the first span of the anchor.
+            assert!(picture.verify_hold(&mut None, &file, &plan, 0, patch(&spans)).is_err());
+            assert_eq!(picture.bytes, oracle.bytes);
+            picture.verify_hold(&mut None, &file, &plan, slot, repeat())?;
             picture.read(&file, &plan, 0, patch(&spans))?;
             assert_eq!(picture.bytes, expected);
             picture.read(&file, &plan, slot, Input::Repeat { previous: 1, frame: 2 })?;
@@ -356,6 +384,7 @@ mod tests {
             file.write_all_at(&[0, 0], 0)?;
             picture.read(&file, &plan, 0, Input::Planar(&planes))?;
             assert_ne!(picture.bytes, oracle.bytes);
+            assert!(matches!(picture.source(), Some(Retained::Planar)));
             assert!(picture.read(&file, &plan, slot, repeat()).is_err());
             picture.planar_repeat = true;
             file.write_all_at(&planar, 0)?;
@@ -365,6 +394,7 @@ mod tests {
             picture.read(&file, &plan, 0, repeat())?;
             picture.read(&file, &plan, slot, Input::Repeat { previous: 1, frame: 2 })?;
             assert_eq!(picture.bytes, oracle.bytes);
+            assert!(matches!(picture.source(), Some(Retained::Planar)));
             let wrong_origin = Input::Patch { previous: 2, frame: 3, spans: &spans };
             assert!(picture.read(&file, &plan, slot, wrong_origin).is_err());
             picture.read(&file, &plan, slot, Input::Surface(layout))?;
@@ -408,6 +438,16 @@ mod tests {
         let mut scratch = None;
         picture.verify_hold(&mut scratch, &file, &plan, 0, surface())?;
         assert!(scratch.is_none() && picture.chroma.len() < picture.bytes.len());
+        let repeat = || Input::Repeat { previous: 0, frame: 1 };
+        let anchor = std::mem::take(&mut picture.bytes);
+        assert!(picture.verify_hold(&mut scratch, &file, &plan, 0, repeat()).is_err());
+        picture.bytes = anchor;
+        picture.read(&file, &plan, 0, surface())?;
+        picture.bytes.truncate(len as usize - 2);
+        assert!(picture.read(&file, &plan, 0, repeat()).is_err());
+        picture.bytes.extend_from_slice(&[0, 128]);
+        assert!(picture.read(&file, &plan, 0, repeat()).is_err());
+        picture.read(&file, &plan, 0, surface())?;
         for offset in [0, 65535, 65536, len - 1] {
             let original = picture.bytes[offset as usize];
             file.write_all_at(&[original ^ 0x40], offset)?;
@@ -449,6 +489,9 @@ mod tests {
         let mut scratch = None;
         picture.verify_hold(&mut scratch, &file, &plan, 0, planar())?;
         assert!(scratch.as_ref().unwrap().len() < y as usize / 4);
+        let anchor = std::mem::take(&mut picture.bytes);
+        assert!(picture.verify_hold(&mut scratch, &file, &plan, 0, planar()).is_err());
+        picture.bytes = anchor;
         for plane in &planes {
             let last = plane.offset + plane.len - 2;
             file.write_all_at(&[254], last)?;

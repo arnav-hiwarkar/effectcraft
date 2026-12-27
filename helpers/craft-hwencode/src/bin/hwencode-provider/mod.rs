@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 use capabilities::{PictureCapabilities, Refusal};
 use encoder::{Encoder, Install};
 use nvenc::{Trace, Trial};
-use picture::Picture;
+use picture::{Picture, Retained};
 
 const DELAY: u64 = 8;
 const MAX_FILE: u64 = 256 << 20;
@@ -346,7 +346,7 @@ enum Request {
 impl Request {
     // Check controls even on otherwise valid repeat and patch requests.
     // Unknown fields still fail strict request decoding.
-    fn picture_refusal(&self, expected: u64, caps: PictureCapabilities) -> Result<Option<Value>> {
+    fn picture_refusal(&self, expected: u64, caps: PictureCapabilities, source: Option<Retained>) -> Result<Option<Value>> {
         let (job, frame, requested) = match self {
             Self::Frame { job, frame, roi, qp_map, picture_qp, .. }
             | Self::Surface { job, frame, roi, qp_map, picture_qp, .. }
@@ -355,13 +355,15 @@ impl Request {
             _ => return Ok(None),
         };
         let reason = if requested {
-            Refusal::NoRegionalReadback
-        } else if matches!(self, Self::Patch { .. }) {
-            let Some(reason) = caps.patch_refusal() else { return Ok(None) };
-            reason
+            Some(Refusal::NoRegionalReadback)
         } else {
-            return Ok(None);
+            match self {
+                Self::Repeat { .. } => caps.repeat_refusal(source),
+                Self::Patch { .. } => caps.patch_refusal(source),
+                _ => None,
+            }
         };
+        let Some(reason) = reason else { return Ok(None) };
         if frame != expected {
             return Err(invalid("out-of-order picture request"));
         }
@@ -919,7 +921,7 @@ pub fn run() -> Result<()> {
                 let Some(j) = active.as_mut() else { continue };
                 // Retire the job before reading a slot, reusing a held
                 // picture or submitting bytes. Never retry at scalar QP.
-                if let Some(reply) = req.picture_refusal(j.sent, caps)? {
+                if let Some(reply) = req.picture_refusal(j.sent, caps, j.picture.source())? {
                     active = None;
                     say(reply)?;
                     continue;
@@ -1120,13 +1122,41 @@ mod tests {
                 assert_eq!(receipt[name]["status"], "refused");
                 assert_eq!(receipt[name]["reason"], "no_regional_readback");
             }
-            let refused = patch.picture_refusal(17, caps).unwrap();
+            let refused = patch.picture_refusal(17, caps, Some(Retained::Surface)).unwrap();
             assert_eq!(refused.is_none(), extended);
             if let Some(reply) = refused {
                 assert_eq!(reply["picture_refusal_v1"], receipt["surface_patch"]["reason"]);
                 assert_eq!(reply["code"], "unsupported");
                 assert_eq!(reply["frame"], 17);
-                assert!(patch.picture_refusal(16, caps).is_err());
+                assert!(patch.picture_refusal(16, caps, Some(Retained::Surface)).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn repeats_keep_their_source_and_never_promote_planar_bytes_to_a_patch_baseline() {
+        let repeat: Request = serde_json::from_value(json!({
+            "op":"encode.repeat_surface","job":7,"frame":2,"previous":1,"slot":0
+        }))
+        .unwrap();
+        let patch: Request = serde_json::from_value(json!({
+            "op":"encode.surface_patch","job":7,"frame":2,"previous":1,"slot":0,"spans":[[0,2]]
+        }))
+        .unwrap();
+        for (api, held) in [("amf", false), ("qsv", false), ("nvenc", false), ("vaapi", true)] {
+            let caps = PictureCapabilities::new(api, held);
+            let receipt = json!(caps);
+            let missing = repeat.picture_refusal(2, caps, None).unwrap().unwrap();
+            assert_eq!(missing["picture_refusal_v1"], "missing_predecessor");
+            assert!(repeat.picture_refusal(2, caps, Some(Retained::Surface)).unwrap().is_none());
+            let planar = repeat.picture_refusal(2, caps, Some(Retained::Planar)).unwrap();
+            let refused = patch.picture_refusal(2, caps, Some(Retained::Planar)).unwrap().unwrap();
+            if matches!(api, "amf" | "qsv") {
+                assert!(planar.is_none());
+                assert_eq!(refused["picture_refusal_v1"], "surface_required");
+            } else {
+                assert_eq!(planar.unwrap()["picture_refusal_v1"], receipt["planar_repeat"]["reason"]);
+                assert_eq!(refused["picture_refusal_v1"], receipt["surface_patch"]["reason"]);
             }
         }
     }
@@ -1145,13 +1175,13 @@ mod tests {
             raw["frame"] = json!(17);
             raw["slot"] = json!(1);
             let parse = |value: &Value| request(&mut io::Cursor::new(format!("{value}\n"))).unwrap().unwrap();
-            assert!(parse(&raw).picture_refusal(17, caps).unwrap().is_none());
+            assert!(parse(&raw).picture_refusal(17, caps, Some(Retained::Surface)).unwrap().is_none());
             for (name, value) in [("roi", json!([{"delta":-1}])), ("roi", Value::Null), ("qp_map", json!([])), ("picture_qp", json!(false))] {
                 let mut controlled = raw.clone();
                 controlled[name] = value;
                 let req = parse(&controlled);
-                assert!(req.picture_refusal(16, caps).is_err());
-                let reply = req.picture_refusal(17, caps).unwrap().unwrap();
+                assert!(req.picture_refusal(16, caps, Some(Retained::Surface)).is_err());
+                let reply = req.picture_refusal(17, caps, Some(Retained::Surface)).unwrap().unwrap();
                 assert_eq!(reply["picture_refusal_v1"], "no_regional_readback");
                 assert_eq!(reply["op"], "error");
                 assert_eq!(reply["code"], "unsupported");
