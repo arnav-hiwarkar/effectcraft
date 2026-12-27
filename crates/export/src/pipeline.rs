@@ -2088,6 +2088,13 @@ impl<'a> Cx<'a> {
         // A resumed sequence can have only one or two missing frames in its first batch.
         // Settle before emitting them: measuring a later batch could otherwise switch to the
         // CPU after GPU pixels have already been written, including across output modules.
+        // The warm-up index occurs in both trials. A CPU read log cannot
+        // certify GPU pixels, even when both pictures look identical.
+        let kept = self.kept.get();
+        let render = |k, on| match kept {
+            Some(cache) => cache.probe_draw(k, || render(k, on)),
+            None => (render(k, on), None),
+        };
         let n = PROBE_FRAMES.min(ks.len().saturating_sub(1) / 2);
         if n == 0 {
             // A memory-limited window (or a resumed sequence) can hand over one or two
@@ -2156,7 +2163,19 @@ impl<'a> Cx<'a> {
             }
         }
         self.decide(Choice { renderer, gpu_ms, cpu_ms: Some(cpu_ms), why: "measured on the first frames" });
-        if renderer == crate::JobRenderer::Gpu { gpu } else { cpu }
+        let selected = if renderer == crate::JobRenderer::Gpu { gpu } else { cpu };
+        selected
+            .into_iter()
+            .map(|(k, (picture, files))| {
+                if let Some(cache) = kept {
+                    match files {
+                        Some(files) => cache.note(k, files),
+                        None => cache.forget(k),
+                    }
+                }
+                (k, picture)
+            })
+            .collect()
     }
 
     /// [`Cx::frames`] for `ks` while `encode` runs beside them on `beside`'s threads, so the
@@ -4657,6 +4676,61 @@ mod tests {
             for r in [crate::JobRenderer::Gpu, crate::JobRenderer::Cpu] {
                 assert_eq!(cx.caches.of(r).budget(), want, "{given:?} {r:?}");
             }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn automatic_probe_keeps_only_the_selected_pictures_source_records() {
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+        use effectcraft_render::disk_cache::DiskCache;
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskCache::open(dir.path(), 1 << 20).unwrap();
+        let mut p = Project::default();
+        p.settings.gpu_acceleration = true;
+        let comp = Comp::new(16, 8, effectcraft_time::FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let id = p.add_item("Probe", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
+        let job = Job {
+            project: &p,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &OutputModule::for_format(OutputFormat::PngSequence),
+            path: "probe_[#####].png",
+            expr: None,
+            footage: &effectcraft_render::NoFootage,
+            accel: Some(&NoAccel),
+            nested_switches: true,
+            sink: None,
+            options: crate::JobOptions { strict_footage: true, kept: Some(&disk), ..Default::default() },
+        };
+        for indices in [vec![24], (0..12).collect()] {
+            let cx = Cx::new(&job);
+            *cx.choice.lock().unwrap() = None;
+            let kept = cx.kept.get().unwrap();
+            let mut prior = ReadFiles::default();
+            prior.mark_partial();
+            kept.note(23, prior);
+            let selected = cx.probe(&indices, &|k, on| {
+                let mut files = ReadFiles::default();
+                if on == crate::JobRenderer::Gpu {
+                    files.mark_unkeyed();
+                }
+                kept.note(k, files);
+                on
+            });
+            assert!(kept.files(23).unwrap().is_partial(), "discarded timing draws must preserve earlier dependencies");
+            assert!(kept.files(24).is_none());
+            assert_eq!(selected.is_empty(), indices.len() == 1);
+            for k in 0..12 {
+                let winner = selected.iter().find(|(index, _)| *index == k);
+                let actual = kept.files(k).map(|files| files.is_unkeyed());
+                assert_eq!(actual, winner.map(|(_, on)| *on == crate::JobRenderer::Gpu), "frame {k}");
+            }
+            // A path without read tracking must not inherit a prior known-empty record.
+            kept.note(0, ReadFiles::default());
+            let (_, observed) = kept.probe_draw(0, || ());
+            assert!(observed.is_none());
+            assert!(kept.self_contained(0));
         }
     }
 

@@ -223,6 +223,20 @@ impl<'a> Kept<'a> {
         lock(&self.reads).insert(k, files);
     }
 
+    /// Auto can render the same frame on two compositors and retain either
+    /// result. Keep each observation beside its pixels until selection. A
+    /// probe may also revisit a previous frame in a memory-limited window.
+    pub(crate) fn probe_draw<T>(&self, k: u64, draw: impl FnOnce() -> T) -> (T, Option<ReadFiles>) {
+        let prior = lock(&self.reads).remove(&k);
+        let picture = draw();
+        let mut reads = lock(&self.reads);
+        let observed = match prior {
+            Some(files) => reads.insert(k, files),
+            None => reads.remove(&k),
+        };
+        (picture, observed)
+    }
+
     /// It isn't known what frame `k` was drawn from.
     pub fn forget(&self, k: u64) {
         lock(&self.reads).remove(&k);
