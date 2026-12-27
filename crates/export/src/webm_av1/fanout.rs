@@ -6,6 +6,7 @@ mod ladder;
 pub use copies::{export_av1_copies, export_mp4_copies};
 pub use ladder::{export_av1_ladder, export_av1_superres_ladder};
 
+use std::collections::VecDeque;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -164,6 +165,25 @@ impl Drop for StagedMovie {
     }
 }
 
+// Once a group is mixed the queue can only shrink. Account for actual
+// descriptor capacity once, compacting a very long consumed prefix only
+// when necessary. A later split never copies or recharges the suffix.
+fn bound_pending(sound: &mut VecDeque<Block>) -> Result<()> {
+    const MAX_PENDING: usize = 256 << 10;
+    let mut left = MAX_PENDING;
+    for block in sound.iter() {
+        left = left.checked_sub(block.data.capacity()).ok_or_else(|| io("WebM audio backlog exceeded"))?;
+    }
+    let slots = left / size_of::<Block>();
+    if sound.len() <= slots && sound.capacity() > slots {
+        sound.shrink_to_fit();
+    }
+    if sound.capacity() > slots {
+        return Err(io("WebM audio backlog exceeded"));
+    }
+    Ok(())
+}
+
 struct Writer {
     // Close before the stage guard attempts removal, including during unwind.
     file: Out<'static>,
@@ -173,7 +193,7 @@ struct Writer {
     soundtrack: Option<(u8, u32, OpusApplication)>,
     // Some (even when empty) means we already mixed through the original
     // group boundary. In particular, never drain the Opus tail twice.
-    pending: Option<Vec<Block>>,
+    pending: Option<VecDeque<Block>>,
     size_pos: u64,
     len: u64,
 }
@@ -221,11 +241,12 @@ impl Writer {
         last: bool,
         next_ms: Option<i64>,
     ) -> Result<Option<usize>> {
+        let fresh = self.pending.is_none();
         let mut sound = match self.pending.take() {
             Some(sound) => sound,
             None => {
-                let mut sound = Vec::new();
-                self.audio.until(job, until, last, |ms, data, discard_ns| sound.push(Block { ms, track: 2, key: true, data, discard_ns }))?;
+                let mut sound = VecDeque::new();
+                self.audio.until(job, until, last, |ms, data, discard_ns| sound.push_back(Block { ms, track: 2, key: true, data, discard_ns }))?;
                 sound
             }
         };
@@ -236,7 +257,7 @@ impl Writer {
         for packet in video {
             blocks.push(packet);
         }
-        for block in &sound[..count] {
+        for block in sound.iter().take(count) {
             blocks.push(block.packet());
         }
         // Identical tracks also have identical headers and segment lengths.
@@ -254,14 +275,13 @@ impl Writer {
         }
         let failed = matches.next().map(|(offset, _)| offset);
         if next_ms.is_some() {
-            // Only a pressure split retains audio across sample calls. Bound
-            // both payload and descriptors per follower, even at very low fps.
-            const MAX_PENDING: usize = 256 << 10;
-            let mut left = MAX_PENDING;
-            for block in &sound[count..] {
-                left = left.checked_sub(block.data.capacity() + size_of::<Block>()).ok_or_else(|| io("WebM audio backlog exceeded"))?;
+            // Drop consumed payloads in place. Even an empty queue records
+            // that this interval (including any Opus tail) is already mixed.
+            drop(sound.drain(..count));
+            if fresh {
+                bound_pending(&mut sound)?;
             }
-            self.pending = Some(sound.split_off(count));
+            self.pending = Some(sound);
         }
         Ok(failed)
     }
@@ -750,6 +770,54 @@ mod tests {
             drop(batch);
             assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
         });
+    }
+
+    #[test]
+    fn repeated_early_drains_consume_only_due_opus_and_keep_the_final_trim() {
+        with_job(|cx, _, _, webm, _| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("split.webm");
+            let rate = FrameRate::FPS_25;
+            let mut writer = Writer::new(cx, webm, path.to_str().unwrap(), &[1], rate, 4).unwrap();
+            writer.file = crate::out::create(&unreachable_finish, None, "clusters");
+            let mut packets = VecDeque::with_capacity(8192);
+            packets.extend((0..8).map(|i| Block {
+                ms: i * 20,
+                track: 2,
+                key: true,
+                data: vec![i as u8],
+                discard_ns: if i == 7 { 123 } else { 0 },
+            }));
+            // The live suffix fits even though the original allocation does
+            // not. Each split must leave the equal-time packet for video.
+            bound_pending(&mut packets).unwrap();
+            writer.pending = Some(packets);
+            for i in 0..4 {
+                let ms = i * 40;
+                let video = WebmPacket { ms, track: 1, key: i == 0, prev_ms: None, data: &[1], alpha: None, discard_ns: 0 };
+                let next = (i < 3).then_some(ms + 40);
+                let failed = writer.write_slice(&mut [], cx, [video].into_iter(), rate.tick_of(4), true, next).unwrap();
+                assert!(failed.is_none());
+                if let Some(next) = next {
+                    let pending = writer.pending.as_ref().unwrap();
+                    assert_eq!(pending.front().unwrap().ms, next);
+                    assert_eq!(pending.back().unwrap().discard_ns, 123);
+                }
+            }
+            assert!(writer.pending.is_none());
+            let Out::Mem { cur, .. } = &writer.file else { panic!("missing cluster capture") };
+            assert!(cur.get_ref().ends_with(&123i32.to_be_bytes()));
+            drop(writer);
+            assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+        });
+    }
+
+    #[test]
+    fn a_short_audio_queue_cannot_hide_an_oversized_packet_allocation() {
+        let mut data = Vec::with_capacity(300 << 10);
+        data.push(1);
+        let mut packets = VecDeque::from([Block { ms: 0, track: 2, key: true, data, discard_ns: 0 }]);
+        assert!(bound_pending(&mut packets).is_err());
     }
 
     #[test]
