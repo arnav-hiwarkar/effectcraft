@@ -52,11 +52,19 @@ pub fn epoch_nanos(t: std::time::SystemTime) -> i128 {
     }
 }
 
+/// File numbers are unique only within the filesystem that issued them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct NativeChange {
+    pub changed: i128,
+    pub device: u64,
+    pub number: u64,
+}
+
 /// Evidence from the read, before a later packet writer can encounter a
 /// different file under the same path, size and modification time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum ReadIdentity {
-    Change(i128, u64),
+    Change(NativeChange),
     Content(u128),
 }
 

@@ -2700,7 +2700,7 @@ fn encoded_payload_len(files: &EntryFiles, unit: &EncodedUnit) -> Option<usize> 
             EntryStamp::Content { .. } => 8 + 1 + 16 + 16,
             EntryStamp::Virtual { .. } => 8 + 8,
             EntryStamp::Missing => 0,
-            EntryStamp::Settled { .. } => 8 + 1 + 16 + 16 + 8,
+            EntryStamp::Settled { .. } => 8 + 1 + 16 + 16 + 8 + 8,
         };
         len.checked_add(4 + 1 + fields)?.checked_add(file.path.len())
     })?;
