@@ -42,7 +42,8 @@ pub(super) fn report(timing: &RenderTiming, elapsed: f64, before: GopStats, afte
     let row = json!({
         "renderer_identity":renderer_identity(&timing.renderer),
         "calibration_key":calibration_key,
-        "frames":timing.frames, "render_call_s":elapsed, "encoder":timing.encoder, "renderer":timing.renderer,
+        "frames":timing.frames, "render_call_s":elapsed, "encoder":encoder_identity(&timing.encoder),
+        "encoder_report":timing.encoder, "renderer":timing.renderer,
         "choice":movie.choice, "probe":movie.probe, "seeks":seeks,
         "decoded":packets, "decoded_per_output":packets_per_output,
         "packets":packets, "packets_per_output":packets_per_output,
@@ -104,6 +105,42 @@ fn renderer_identity(label: &str) -> String {
         && times.contains(", CPU ")
     {
         return format!("{decision}){suffix}");
+    }
+    label.to_owned()
+}
+
+// Both --pair and the offline RD reducer compare "encoder" across runs.
+// The host appends the validated queue report last. Keep the input count or
+// queue policy, and retain the entire report separately for attribution.
+// Unrecognized formats remain exact comparisons.
+fn encoder_identity(label: &str) -> String {
+    let Some((before_waits, _)) = label.rsplit_once(", host slot waits ") else {
+        return label.to_owned();
+    };
+    if let Some((prefix, report)) = before_waits.rsplit_once(", AMF/QSV helper reported ")
+        && let Some((inputs, counters)) = report.split_once(" inputs, ")
+        && inputs.parse::<u64>().is_ok()
+        && counters.contains(" reads ahead, ")
+        && counters.ends_with(" ns")
+    {
+        return format!("{prefix}, AMF/QSV helper reported {inputs} inputs");
+    }
+    if let Some((prefix, report)) = before_waits.rsplit_once(", VT helper reported ")
+        && let Some((policy, counters)) = report.split_once(", peak pending ")
+        && counters.contains(", submit ")
+        && let Some((mode, depth)) = policy.split_once(" depth ")
+        && let Some((target, cap)) = depth.trim_end_matches(" (trial)").split_once('/')
+        && let (Ok(target), Ok(cap)) = (target.parse::<u64>(), cap.parse::<u64>())
+        && (1..=cap).contains(&target)
+    {
+        // Adaptive depth changes in response to queue pressure. Its cap and
+        // mode are settings. Fixed depth must match exactly.
+        if mode == "auto" {
+            return format!("{prefix}, VT helper reported auto depth cap {cap}");
+        }
+        if mode == "fixed" && target == cap {
+            return format!("{prefix}, VT helper reported {policy}");
+        }
     }
     label.to_owned()
 }
@@ -206,6 +243,23 @@ mod tests {
         assert_eq!(key, renderer_identity(&label.replace("11.2", "12.6")));
         assert_ne!(key, renderer_identity(&label.replace("adapter: A", "adapter: B")));
         assert_ne!(key, renderer_identity(&label.replace("Software Rendering", "GPU Acceleration")));
+    }
+
+    #[test]
+    fn queue_timings_vary_without_changing_the_encoder_or_its_controls() {
+        let amf = "AMF, VBR request 4000 kbps, AMF/QSV helper reported 30 inputs, 3 reads ahead, write waits 12 ns, host slot waits 2 (18 ns)";
+        let key = encoder_identity(amf);
+        assert_eq!(key, encoder_identity(&amf.replace("12 ns", "34 ns").replace("3 reads", "7 reads")));
+        for (from, to) in [("AMF,", "QSV,"), ("4000", "5000"), ("30 inputs", "29 inputs")] {
+            assert_ne!(key, encoder_identity(&amf.replace(from, to)));
+        }
+        let vt = "VT, VT helper reported auto depth 2/4 (trial), peak pending 2, submit 123 ns, host slot waits 2 (18 ns)";
+        let key = encoder_identity(vt);
+        assert_eq!(key, encoder_identity(&vt.replace("2/4 (trial)", "1/4").replace("123 ns", "456 ns")));
+        assert_ne!(key, encoder_identity(&vt.replace("2/4", "2/8")));
+        assert_ne!(key, encoder_identity(&vt.replace("auto depth 2/4 (trial)", "fixed depth 4/4")));
+        let unknown = "another provider, host slot waits 2 (18 ns)";
+        assert_eq!(encoder_identity(unknown), unknown);
     }
 
     #[test]
