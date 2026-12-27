@@ -29,6 +29,9 @@ use crate::{Channels, Cx, ExportError, Job, OutputFormat, OutputModule, Progress
 // across all of them for at most one admission group.
 const MAX_FOLLOWERS: usize = 15;
 const MAX_GROUP_BYTES: usize = 64 << 20;
+// Once a packet fills a native writer block, spend a cluster header to
+// consume the original borrow instead of staging another full packet.
+const BORROW_PACKET_BYTES: usize = 256 << 10;
 
 fn compatible(leader: &OutputModule, other: &OutputModule) -> bool {
     if leader.format != OutputFormat::Av1 || leader.channels == Channels::Rgba || other.format != OutputFormat::WebM || other.webm_codec != WebmVideoCodec::Av1
@@ -318,6 +321,7 @@ struct Batch<'a> {
     trailers: Vec<Trailer>,
     metered: bool,
     splits: u64,
+    borrowed_bytes: u64,
 }
 
 impl<'a> Batch<'a> {
@@ -335,6 +339,7 @@ impl<'a> Batch<'a> {
             trailers: Vec::with_capacity(targets.len()),
             metered: credits::enabled(),
             splits: 0,
+            borrowed_bytes: 0,
         }
     }
 
@@ -434,7 +439,14 @@ impl Av1Muxes for Batch<'_> {
         // Never copy the last packet of a cluster. A refused reservation
         // makes this packet the last one immediately, even with zero grants.
         let split = self.seen < end;
-        if split && packet.data.len() <= MAX_GROUP_BYTES - self.bytes && self.reserve(packet.data.len()) {
+        // An early cluster borrows the current packet for *all* soundtracks.
+        // Avoid speculative Opus backlog for very slow clocks. The first
+        // admission group bounds all later groups, including a short tail.
+        let borrow = split
+            && packet.data.len() >= BORROW_PACKET_BYTES
+            && (self.active.iter().all(|writer| writer.soundtrack.is_none())
+                || frame_ms(self.rate, window.next_end(0, self.total).unwrap_or(self.total)) <= 1000);
+        if split && !borrow && packet.data.len() <= MAX_GROUP_BYTES - self.bytes && self.reserve(packet.data.len()) {
             self.bytes += packet.data.len();
             self.group.push(Block { ms, track: 1, key: packet.is_sync, data: packet.data.to_vec(), discard_ns: 0 });
             return;
@@ -446,7 +458,11 @@ impl Av1Muxes for Batch<'_> {
         let last = end == self.total;
         let until = if last { job.settings.span(comp).1 } else { job.settings.frame_time(comp, end) };
         let next_ms = split.then(|| frame_ms(self.rate, self.seen));
-        self.splits += u64::from(split);
+        if borrow {
+            self.borrowed_bytes = self.borrowed_bytes.saturating_add(packet.data.len() as u64);
+        } else {
+            self.splits += u64::from(split);
+        }
         let tail = WebmPacket { ms, track: 1, key: packet.is_sync, prev_ms: None, data: packet.data, alpha: None, discard_ns: 0 };
         // Writes consume the borrow here. Only the bounded file worker may
         // buffer output, never a task waiting on the encoder pool.
@@ -575,6 +591,9 @@ pub async fn export_av1_fanout(
     if ready.len() > mirrored {
         report.timing.encoder.push_str(&format!(", staged {} WebM outputs from {} shared AV1 frames", ready.len() - mirrored, batch.seen));
     }
+    if batch.borrowed_bytes != 0 {
+        report.timing.encoder.push_str(&format!(", {} large AV1 packet bytes borrowed for early WebM drains", batch.borrowed_bytes));
+    }
     if batch.splits != 0 {
         report.timing.encoder.push_str(&format!(", {} early WebM drains under mux pressure", batch.splits));
     }
@@ -595,9 +614,12 @@ mod tests {
     }
 
     fn with_job(run: impl FnOnce(&Cx, &Window<'_>, &OutputModule, &OutputModule, &AtomicBool)) {
-        let rate = FrameRate::FPS_30;
+        with_clock(FrameRate::FPS_30, 1, run);
+    }
+
+    fn with_clock(rate: FrameRate, frames: u64, run: impl FnOnce(&Cx, &Window<'_>, &OutputModule, &OutputModule, &AtomicBool)) {
         let mut project = Project::default();
-        let comp = Comp::new(32, 32, rate, rate.tick_of(1));
+        let comp = Comp::new(32, 32, rate, rate.tick_of(frames as i64));
         let id = project.add_item("Comp", Default::default(), None, ItemKind::Comp(comp.into()));
         let mp4 = OutputModule { audio: AudioOutput::Off, ..OutputModule::for_format(OutputFormat::Av1) };
         let webm = OutputModule { format: OutputFormat::WebM, webm_codec: WebmVideoCodec::Av1, ..mp4.clone() };
@@ -616,7 +638,7 @@ mod tests {
             options: JobOptions { strict_footage: true, stop: Some(&stop), ..Default::default() },
         };
         let cx = Cx::new(&job);
-        let window = crate::admission::admit(&cx, cx.comp().unwrap(), 1);
+        let window = crate::admission::admit(&cx, cx.comp().unwrap(), frames);
         run(&cx, &window, &mp4, &webm, &stop);
     }
 
@@ -672,6 +694,80 @@ mod tests {
                 batch.finish_copies(mirrors, 1);
                 // Source validation or publication failed. The caller returns
                 // without handing the batch a successful primary report.
+                drop(batch);
+                assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn large_borrowed_packet_keeps_equal_time_opus_with_the_next_video_and_drains_once() {
+        let rate = FrameRate::FPS_25;
+        with_clock(rate, 2, |cx, window, _, webm, stop| {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = ["mono", "silent", "copy"].map(|name| dir.path().join(name));
+            let mono = OutputModule { audio: AudioOutput::On, audio_channels: 1, opus_bitrate_kbps: 32, ..webm.clone() };
+            let targets = [(&mono, paths[0].to_str().unwrap()), (webm, paths[1].to_str().unwrap()), (&mono, paths[2].to_str().unwrap())];
+            let mut batch = Batch::new(&targets, Some(stop), rate, 2);
+            batch.metered = false;
+            let files = batch.start(cx, Some(&[1]));
+            assert!(files.is_empty());
+            for writer in &mut batch.active {
+                writer.file = crate::out::create(&unreachable_finish, None, "clusters");
+            }
+            let large = vec![17; BORROW_PACKET_BYTES + 1];
+            batch.sample(cx, WriteSample { data: &large, duration: 1, composition_offset: 0, is_sync: true }, window);
+            assert!(batch.group.is_empty());
+            batch.sample(cx, WriteSample { data: &[23], duration: 1, composition_offset: 0, is_sync: false }, window);
+
+            // Encode one uninterrupted audio interval independently. Serialize
+            // each half with track 1 first at the shared 40 ms boundary.
+            let (start, end) = cx.settings.span(cx.comp().unwrap());
+            let mut audio = OpusTrack::for_output(cx, &mono, start, end).unwrap();
+            let mut sound = vec![];
+            audio.until(cx, end, true, |ms, data, discard_ns| sound.push(Block { ms, track: 2, key: true, data, discard_ns })).unwrap();
+            let boundary = frame_ms(rate, 1);
+            assert!(sound.iter().any(|b| b.ms == boundary));
+            assert!(sound.last().unwrap().discard_ns > 0);
+            let videos = [
+                Block { ms: 0, track: 1, key: true, data: large, discard_ns: 0 },
+                Block { ms: boundary, track: 1, key: false, data: vec![23], discard_ns: 0 },
+            ];
+            assert_eq!(batch.trailers.len(), targets.len());
+            for (trailer, (output, _)) in batch.trailers.iter().zip(targets) {
+                let mut expected = vec![];
+                let mut len = 0;
+                for (index, video) in videos.iter().enumerate() {
+                    let mut blocks = vec![video.packet()];
+                    if output.audio == AudioOutput::On {
+                        blocks.extend(sound.iter().filter(|b| (b.ms < boundary) == (index == 0)).map(Block::packet));
+                    }
+                    write_clusters(&mut expected, &mut len, &mut blocks, |b| *b).unwrap();
+                }
+                let Out::Mem { cur, .. } = &trailer.file else { panic!("missing cluster capture") };
+                assert!(cur.get_ref() == &expected);
+            }
+            drop(batch);
+            assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+        });
+    }
+
+    #[test]
+    fn slow_audio_clock_avoids_speculative_backlog_while_silent_output_borrows() {
+        let rate = FrameRate::new(1, 1);
+        with_clock(rate, 2, |cx, window, _, webm, stop| {
+            let large = vec![17; BORROW_PACKET_BYTES + 1];
+            for audio in [AudioOutput::On, AudioOutput::Off] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("slow.webm");
+                let output = OutputModule { audio, ..webm.clone() };
+                let targets = [(&output, path.to_str().unwrap())];
+                let mut batch = Batch::new(&targets, Some(stop), rate, 2);
+                batch.metered = false;
+                assert!(batch.start(cx, Some(&[1])).is_empty());
+                batch.sample(cx, WriteSample { data: &large, duration: 1, composition_offset: 0, is_sync: true }, window);
+                assert_eq!(batch.active.len(), targets.len());
+                assert_eq!(batch.group.is_empty(), audio == AudioOutput::Off);
                 drop(batch);
                 assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
             }
