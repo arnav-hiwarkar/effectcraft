@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use craft_frame::VideoFrame;
 use craft_media_source::cancel::cancelled;
 
-use super::{Batch, CLOCK, Codec, output};
+use super::{Batch, CLOCK, Codec, output, stats};
 
 static BUSY: AtomicBool = AtomicBool::new(false);
 
@@ -40,6 +40,7 @@ pub(super) struct Install {
     pub(super) api: &'static str,
     pub(super) pool: bool,
     pub(super) trim_preroll: bool,
+    pub(super) sequential_gop: bool,
     #[cfg(target_os = "linux")]
     device: String,
     #[cfg(any(target_os = "macos", windows))]
@@ -148,6 +149,7 @@ impl Install {
             api,
             pool,
             trim_preroll: env::var("EFFECTCRAFT_HW_TRIM_PREROLL").as_deref() == Ok("1"),
+            sequential_gop: env::var("EFFECTCRAFT_HW_SEQUENTIAL_GOP").as_deref() == Ok("1"),
             #[cfg(target_os = "linux")]
             device,
             #[cfg(any(target_os = "macos", windows))]
@@ -261,7 +263,19 @@ impl Install {
                     writer.join().map_err(|_| stopped())??;
                     let pictures = pixels.join().map_err(|_| stopped())??;
                     let receipt = timing.join().map_err(|_| stopped())??;
-                    return pictures.verify(batch.format, &receipt);
+                    let verified = pictures.verify(batch.format, &receipt)?;
+                    // Charge the entire verified fragment exactly once, even
+                    // when the consumer turns away from a ready prediction.
+                    let inputs = (batch.end - batch.start) as u64;
+                    stats::decoded(inputs);
+                    stats::frames(inputs);
+                    log::debug!(
+                        "media: hardware fragment verified api={} input_frames={inputs} downloaded_frames={} retained_frames={}",
+                        self.api,
+                        batch.downloads().len(),
+                        verified.len()
+                    );
+                    return Ok(verified);
                 }
             }
             thread::sleep(Duration::from_millis(4));
