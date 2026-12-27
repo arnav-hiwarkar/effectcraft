@@ -91,10 +91,23 @@ impl Ring {
         Ok(())
     }
 
-    pub fn packet(&mut self, index: u32) -> io::Result<()> {
+    pub fn awaiting_release(&self) -> bool {
+        self.consumed < self.sent
+    }
+
+    pub fn awaiting_end(&self) -> bool {
+        self.packets == self.frames
+    }
+
+    pub fn check_packet(&self, index: u32) -> io::Result<()> {
         if index != self.packets || index >= self.consumed {
             return Err(bad("unexpected AV1 output timestamp"));
         }
+        Ok(())
+    }
+
+    pub fn packet(&mut self, index: u32) -> io::Result<()> {
+        self.check_packet(index)?;
         self.packets += 1;
         Ok(())
     }
