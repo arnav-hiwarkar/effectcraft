@@ -4,9 +4,12 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
-use effectcraft_helper_host::video::client::InstalledCalibration;
+use effectcraft_helper_host::video::client::{CalibrationWorkload, InstalledCalibration};
+use effectcraft_project::render_queue::RateControlMode;
 
-use super::{Command, HELPER_ARG, HardwareExporter, VideoAdapter, VideoHelperEncoder, VideoProvider};
+use super::{
+    Codec, Command, ExportJob, HELPER_ARG, HardwareCodec, HardwareExporter, HardwareRequest, OutputFormat, VideoAdapter, VideoHelperEncoder, VideoProvider,
+};
 
 const LIMIT: u64 = 256 * 1024;
 
@@ -45,6 +48,42 @@ fn providers(program: &Path, bytes: &[u8]) -> Option<Vec<VideoAdapter>> {
     Some(adapters)
 }
 
+// Do this before handing a hardware hook to the exporter. A hook changes
+// which software history and cut planning paths can run, even on refusal.
+pub(super) fn unavailable(adapters: &[VideoAdapter], job: &ExportJob) -> Option<&'static str> {
+    if adapters.is_empty() {
+        return Some("no valid bundled quality calibration");
+    }
+    let item = job.item;
+    let output = &item.output;
+    let (codec, bit_depth) = match output.format {
+        OutputFormat::H264 => (Codec::H264, 8),
+        OutputFormat::Hevc if output.codec.rate_control == RateControlMode::Bitrate => (Codec::Hevc, output.codec.profile.bit_depth()),
+        _ => return Some("no bundled calibration for this rate control"),
+    };
+    let comp = job.project.comp(item.comp)?;
+    let (width, height) = effectcraft_export::output_size(comp, &item.settings, output);
+    let movie = CalibrationWorkload { codec, bit_depth, width, height, frames: item.settings.frame_count(comp), kbps: output.bitrate_kbps };
+    adapters
+        .iter()
+        .all(|a| a.calibration.as_ref().is_some_and(|table| table.probe_priority(movie).is_none()))
+        .then_some("no bundled calibration for this movie")
+}
+
+pub(super) fn candidates<'a>(adapters: impl Iterator<Item = &'a VideoAdapter>, r: HardwareRequest) -> Vec<&'a VideoAdapter> {
+    let codec = match r.codec {
+        HardwareCodec::H264 => Codec::H264,
+        HardwareCodec::Hevc => Codec::Hevc,
+        HardwareCodec::Av1 => return Vec::new(),
+    };
+    let movie = CalibrationWorkload { codec, bit_depth: r.bit_depth, width: r.width, height: r.height, frames: r.frames, kbps: r.bitrate_kbps };
+    let mut ranked: Vec<_> = adapters.filter_map(|a| a.calibration.as_ref()?.probe_priority(movie).map(|speed| (a, speed))).collect();
+    // Stable ties preserve the installation order. Only a live probe and
+    // exact calibration key can admit any of these candidates.
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    ranked.into_iter().map(|(a, _)| a).collect()
+}
+
 fn load(program: &Path) -> Option<Vec<VideoAdapter>> {
     let path = program.with_file_name("effectcraft-hardware-v1.json");
     let metadata = path.symlink_metadata().ok()?;
@@ -79,6 +118,50 @@ pub(crate) fn installed() -> Option<HardwareExporter> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn auto_reserves_startup_time_only_for_plausible_movies_and_prefers_the_faster_match() {
+        let table = |api: &str, speed: f64, frames: u64| {
+            json!({
+                "api":api, "generation":"driver-test", "quality":[{
+                    "key":"0123456789abcdef", "points":4, "worst_scene_bd_pct_yuv":[0,1,2], "worst_scene_bd_pct_vmaf":1,
+                    "median_speed_vs_patched_sw":speed, "independent_decode_and_metadata_passed":true,
+                    "workload":{"codec":"hevc","bit_depth":8,"width":1920,"height":1080,"frames":frames,"kbps":8000}
+                }]
+            })
+        };
+        let mut legacy = table("amf", 8.0, 30);
+        legacy["quality"][0].as_object_mut().unwrap().remove("workload");
+        let tables = json!([legacy, table("qsv", 2.0, 30), table("nvenc", 5.0, 90), table("vaapi", 3.0, 30)]);
+        let adapters = providers(&std::env::current_exe().unwrap(), &serde_json::to_vec(&tables).unwrap()).unwrap();
+        let movie = HardwareRequest {
+            codec: HardwareCodec::Hevc,
+            bit_depth: 8,
+            quality: None,
+            frames: 30,
+            width: 1920,
+            height: 1080,
+            rate: [30, 1],
+            bitrate_kbps: 8000,
+            keyint: 60,
+            primaries: 1,
+            transfer: 1,
+            matrix: 1,
+        };
+        let order = |r| candidates(adapters.iter(), r).into_iter().filter_map(|a| a.provider).collect::<Vec<_>>();
+        assert_eq!(order(movie), [VideoProvider::Vaapi, VideoProvider::Qsv, VideoProvider::Amf]);
+        assert_eq!(order(HardwareRequest { frames: 90, ..movie }), [VideoProvider::Nvenc, VideoProvider::Amf]);
+        for other in [
+            HardwareRequest { bit_depth: 10, ..movie },
+            HardwareRequest { bitrate_kbps: 8001, ..movie },
+            HardwareRequest { codec: HardwareCodec::H264, ..movie },
+            HardwareRequest { width: 1280, ..movie },
+        ] {
+            assert_eq!(order(other), [VideoProvider::Amf]);
+        }
+        assert!(candidates(adapters[1..].iter(), HardwareRequest { height: 720, ..movie }).is_empty());
+        assert!(!adapters[1].calibration.as_ref().unwrap().accepts(123));
+    }
 
     #[test]
     fn calibration_cannot_supply_commands_or_downgrade_chroma() {

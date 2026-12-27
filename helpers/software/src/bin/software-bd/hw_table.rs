@@ -183,8 +183,10 @@ impl<'a> Evidence<'a> {
                     return Err(format!("{label}: {target} kbps repeats another request's key"));
                 }
                 eprintln!("{label} {target} kbps admitted, worst BD-rate Y {y:+.3}% U {u:+.3}% V {v:+.3}% VMAF {vmaf:+.3}%, slowest {speed:.3}x");
+                let family = if codec.as_str() == "h264-high" { "h264" } else { "hevc" };
+                let workload = format!(r#"{{"codec":"{family}","bit_depth":8,"width":{width},"height":{height},"frames":{frames},"kbps":{target}}}"#);
                 rows.push(format!(
-                    r#"{{"key":"{key:016x}","points":{points},"worst_scene_bd_pct_yuv":[{y:.6},{u:.6},{v:.6}],"worst_scene_bd_pct_vmaf":{vmaf:.6},"median_speed_vs_patched_sw":{speed:.6},"independent_decode_and_metadata_passed":true}}"#
+                    r#"{{"key":"{key:016x}","workload":{workload},"points":{points},"worst_scene_bd_pct_yuv":[{y:.6},{u:.6},{v:.6}],"worst_scene_bd_pct_vmaf":{vmaf:.6},"median_speed_vs_patched_sw":{speed:.6},"independent_decode_and_metadata_passed":true}}"#
                 ));
             }
         }
@@ -283,18 +285,26 @@ mod tests {
         });
         assert!(disjoint.is_err());
         assert!(table_for("VideoToolbox", |_, _, _, _| {}).is_err());
-        assert!(table(|_, hw, _, row| {
-            if hw {
-                row[5] = "vt-screened".into();
-            }
-        })
-        .is_err());
+        assert!(
+            table(|_, hw, _, row| {
+                if hw {
+                    row[5] = "vt-screened".into();
+                }
+            })
+            .is_err()
+        );
     }
 
     #[test]
     fn one_weak_scene_or_plane_refuses_every_key() {
         let whole = table(|_, _, _, _| {}).unwrap();
         assert!((0..LEVELS).all(|level| whole.contains(&key(level))));
+        for level in 0..LEVELS {
+            let kbps = 100 << level;
+            let request =
+                format!(r#""key":"{}","workload":{{"codec":"hevc","bit_depth":8,"width":1920,"height":1080,"frames":180,"kbps":{kbps}}}"#, key(level));
+            assert!(whole.contains(&request));
+        }
 
         let chroma = table(|scene, hardware, level, row| {
             if scene == "footage" && hardware {

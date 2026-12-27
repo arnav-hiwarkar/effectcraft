@@ -21,11 +21,25 @@ struct Profile {
 #[serde(deny_unknown_fields)]
 struct Quality {
     key: String,
+    workload: Option<CalibrationWorkload>,
     points: u32,
     worst_scene_bd_pct_yuv: [f64; 3],
     worst_scene_bd_pct_vmaf: f64,
     median_speed_vs_patched_sw: f64,
     independent_decode_and_metadata_passed: bool,
+}
+
+/// Cheap rejection before helper startup. This subset of the live probe
+/// key is never sufficient for admitting a session.
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CalibrationWorkload {
+    pub codec: super::Codec,
+    pub bit_depth: u8,
+    pub width: u32,
+    pub height: u32,
+    pub frames: u64,
+    pub kbps: u32,
 }
 
 impl Quality {
@@ -59,6 +73,18 @@ impl InstalledCalibration {
                     && u64::from_str_radix(&q.key, 16).is_ok_and(|key| keys.insert(key))
                     && q.qualifies()
             })
+    }
+
+    /// A missing row rules out this movie only when all rows have workload
+    /// metadata. Legacy tables retain their live probe at lower priority.
+    /// Use the slowest matching score when cadence or GOP are ambiguous.
+    pub fn probe_priority(&self, movie: CalibrationWorkload) -> Option<f64> {
+        self.quality
+            .iter()
+            .filter(|q| q.workload == Some(movie))
+            .map(|q| q.median_speed_vs_patched_sw)
+            .reduce(f64::min)
+            .or_else(|| self.quality.iter().any(|q| q.workload.is_none()).then_some(0.0))
     }
 
     pub fn accepts(&self, key: u64) -> bool {
@@ -183,6 +209,7 @@ mod tests {
             physical_engines: ["gpu0".into(), "gpu1".into()],
             quality: ["a", "b"].map(|key| Quality {
                 key: key.into(),
+                workload: None,
                 points: 4,
                 worst_scene_bd_pct_yuv: [0.0, -0.5, 2.0],
                 worst_scene_bd_pct_vmaf: 1.0,

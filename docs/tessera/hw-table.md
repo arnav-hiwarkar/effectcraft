@@ -70,6 +70,17 @@ device. It trusts the operator for provenance and nothing for arithmetic.
 The printed speed is the slowest fitted ratio of the five-run medians, which is
 stricter than the median the host field asks for.
 
+Each generated row includes a `workload` with codec, bit depth, output
+dimensions, frame count and target kbps. When all installed rows rule out the
+movie, Auto leaves the software planner free to reuse frames and cuts without
+launching a provider. Otherwise it tries matching providers in descending
+order of their slowest matching speed score. Ties retain installation order.
+Rows without workload metadata remain eligible for a lower-priority probe.
+This preflight never admits a session. The live device, full settings key,
+quality gates and startup deadline still apply. Explicit adapter lists keep
+their original order. Install the updated host before the new table because
+older readers reject unknown fields.
+
 The generated `worst_scene_bd_pct_vmaf` is a BD-rate percentage at matched
 VMAF, not a change in VMAF points. Regenerate older tables and pair profiles.
 Without this field, both automatic and paired admission decline.
