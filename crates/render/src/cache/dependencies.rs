@@ -3,6 +3,7 @@
 //! cyclic/over-budget graphs or expressions sampled at unknown times.
 use super::{KeyHasher, hash_debug, hash_values};
 use crate::EvalCtx;
+use effectcraft_project::essential::EgKind;
 use effectcraft_project::{ItemId, ItemKind, Layer, LayerId, LayerSource, LightKind, Node, PropGroup};
 use std::hash::Hash;
 
@@ -231,6 +232,16 @@ impl Dependencies<'_> {
                             for o in crate::fx_host::essential_overrides(ctx, layer) {
                                 if let effectcraft_keyframe::Value::Str(src) = &o.value {
                                     crate::reads::source_files(src).hash(self.h);
+                                }
+                                // A media override stores only an ID. The template walk below
+                                // sees the original footage, so also track the selected item
+                                // whose interpretation or proxy can change in place.
+                                if let Some(control) = comp.essential.as_ref().and_then(|eg| eg.resolve(o.control))
+                                    && matches!(control.kind, EgKind::Media { .. })
+                                {
+                                    let replacement = ItemId(o.value.as_f64().max(0.0) as u64);
+                                    let media = ctx.project.item(replacement).filter(|it| matches!(it.kind, ItemKind::Footage(_)));
+                                    hash_debug(self.h, &media);
                                 }
                             }
                             let nested = EvalCtx::new(ctx.project, item, comp, time);
