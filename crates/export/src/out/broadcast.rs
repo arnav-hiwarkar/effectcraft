@@ -40,6 +40,13 @@ impl<W: Seek, C: Seek> Seek for Broadcast<W, C> {
         // The muxer patches earlier boxes. Only the leader resolves relative
         // positions, so every surviving file receives the same patch offset.
         let offset = self.first.seek(pos)?;
+        // The progressive muxer trusts a successful absolute seek before
+        // patching mdat. Never propagate a misplaced patch to the copies.
+        if let SeekFrom::Start(expected) = pos
+            && offset != expected
+        {
+            return Err(io::Error::other("primary movie seek diverged"));
+        }
         // A position query moves no cursor. Avoid turning one query into a
         // blocking flush of every worker. Finish still fences each stream.
         if pos == SeekFrom::Current(0) {
@@ -56,6 +63,48 @@ impl<W: Seek, C: Seek> Seek for Broadcast<W, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mp4_finish_rejects_a_short_primary_seek_before_patching_any_copy() {
+        use craft_media::isobmff::{Brand, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions};
+        use std::io::Cursor;
+
+        struct Primary(Cursor<Vec<u8>>, bool);
+
+        impl Write for Primary {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.write(&bytes[..bytes.len().min(2)])
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl Seek for Primary {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                match pos {
+                    SeekFrom::Start(at) if self.1 && at < self.0.position() => self.0.seek(SeekFrom::Start(at.saturating_sub(1))),
+                    _ => self.0.seek(pos),
+                }
+            }
+        }
+
+        for short in [false, true] {
+            let mut primary = Primary(Cursor::new(Vec::new()), short);
+            let mut copy = Cursor::new(Vec::new());
+            let out = Broadcast { first: &mut primary, copies: vec![&mut copy] };
+            let mut mux = Mp4Writer::new(out, WriterOptions::new(Brand::Mp4)).unwrap();
+            let pcm = PcmConfig { bits: 16, float: false, big_endian: false, signed: true, channels: 2, sample_rate: 48_000.0 };
+            let track = mux.add_track(TrackConfig::new(SampleEntry::pcm(pcm), 48_000)).unwrap();
+            mux.write_sample(track, WriteSample { data: &[1, 2, 3, 4], duration: 1, composition_offset: 0, is_sync: true }).unwrap();
+            assert_eq!(mux.finish().is_err(), short);
+            assert_eq!(primary.0.get_ref(), copy.get_ref());
+            if short {
+                assert!(primary.0.position() < copy.position());
+            }
+        }
+    }
 
     #[test]
     fn partial_and_interrupted_writes_preserve_only_a_complete_prefix() {
