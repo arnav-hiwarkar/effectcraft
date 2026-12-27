@@ -71,6 +71,10 @@ impl Software {
         let (name, digest) = api.split_once('@').map_or((api, None), |(name, digest)| (name, Some(digest)));
         let name = name.to_ascii_lowercase();
         let shared = svt::Preset::parse(&name);
+        let ffmpeg = name == "ffmpeg-aom-rt8";
+        if ffmpeg && digest.is_none() {
+            return Some(Err("the FFmpeg helper requires @sha256:HEX".into()));
+        }
         let auto_screen = name == "aom-av1-rt10-auto";
         let loop_seed = matches!(name.as_str(), "aom-av1-rt10-loop" | "kvazaar-screen-loop");
         if loop_seed && digest.is_none() {
@@ -107,6 +111,7 @@ impl Software {
             // Prove grain signalling on a synthetic trial at level 8. The
             // scene recipe must reselect its live level from actual input.
             "svt-av1-grain8" | "svt-av1-scene-grain" => Provider::SvtAv1P10Grain8,
+            "ffmpeg-aom-rt8" => Provider::FfmpegAomRealtime8,
             "aom-av1" => Provider::AomAv1Realtime8,
             "aom-av1-luma-grain" => Provider::AomAv1LumaGrain,
             "aom-av1-rt10" | "aom-av1-rt10-loop" | "aom-av1-rt10-auto" => Provider::AomAv1Realtime10,
@@ -126,7 +131,17 @@ impl Software {
         if (screen || auto_screen) && digest.is_none() {
             return Some(Err("the experimental libaom screen helper requires @sha256:HEX".into()));
         }
-        let program = PathBuf::from(program);
+        // Explicit operator choice only. Resolve relative to the installed
+        // CLI, never PATH, a project, the working directory or an environment variable.
+        let program = if ffmpeg && program == "installed" {
+            let Ok(mut path) = std::env::current_exe() else {
+                return Some(Err("cannot locate the installed CLI".into()));
+            };
+            path.pop();
+            path.join("helpers").join("ffmpeg")
+        } else {
+            PathBuf::from(program)
+        };
         if !program.is_absolute() {
             return Some(Err("a software encoder needs an absolute executable path".into()));
         }
@@ -164,6 +179,7 @@ impl Software {
             Provider::SvtAv1P10Screen => "SVT-AV1 P10 (experimental scene selection)",
             Provider::SvtAv1P10Grain8 => "SVT-AV1 P10 (experimental denoise + film grain 8 requested, changes pixels)",
             Provider::SvtAv1SceneGrain(_) => "SVT-AV1 P10 (experimental scene grain, changes pixels)",
+            Provider::FfmpegAomRealtime8 => "FFmpeg libaom (ffmpeg-aom-rt8, realtime 8 requested)",
             Provider::AomAv1Realtime8 => "libaom (realtime 8 requested)",
             Provider::AomAv1LumaGrain => "libaom (realtime 8, experimental added luma grain requested, changes pixels)",
             Provider::AomAv1Realtime10 => "libaom (realtime 10 requested)",
@@ -378,7 +394,8 @@ fn trial_request(whole: Request) -> Request {
     // the real period and exercise an inter picture if the movie has one.
     if matches!(
         whole.provider,
-        Provider::AomAv1Realtime8
+        Provider::FfmpegAomRealtime8
+            | Provider::AomAv1Realtime8
             | Provider::AomAv1LumaGrain
             | Provider::AomAv1Realtime10
             | Provider::AomAv1Good6
@@ -933,6 +950,29 @@ mod tests {
         drop(recycle);
         let open = Limits { stop: None, by: None };
         assert!(matches!(stream.submit(open, |_| panic!("disconnected")), Err(Failure::Io(_))));
+    }
+
+    #[test]
+    fn ffmpeg_discovery_is_explicit_pinned_and_limited_to_supported_movies() {
+        let api = format!("ffmpeg-aom-rt8@sha256:{}", "a5".repeat(32));
+        assert!(Software::parse("ffmpeg-aom-rt8", "/opt/ffmpeg").unwrap().is_err());
+        assert!(Software::parse(&api, "ffmpeg").unwrap().is_err());
+        assert!(Software::parse(&api, "./helpers/ffmpeg").unwrap().is_err());
+        assert!(Software::parse("aom-av1", "installed").unwrap().is_err());
+        let enc = Software::parse(&api, "installed").unwrap().unwrap();
+        assert_eq!(enc.program, std::env::current_exe().unwrap().with_file_name("helpers").join("ffmpeg"));
+        let av1 = request(HardwareCodec::Av1);
+        let movie = enc.request(&av1).unwrap();
+        assert_eq!(trial_request(movie).provider, Provider::FfmpegAomRealtime8);
+        for unsupported in [
+            request(HardwareCodec::Hevc),
+            HardwareRequest { bit_depth: 10, ..av1 },
+            HardwareRequest { width: 127, ..av1 },
+            HardwareRequest { quality: Some(80), ..av1 },
+            HardwareRequest { matrix: 9, ..av1 },
+        ] {
+            assert!(enc.request(&unsupported).is_err());
+        }
     }
 
     #[test]

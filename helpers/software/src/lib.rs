@@ -27,6 +27,8 @@ pub enum Provider {
     SvtAv1P10Grain8,
     /// Denoise strength estimated from the opening picture of a noisy shot.
     SvtAv1SceneGrain(SceneNoise),
+    /// Pinned FFmpeg CLI, raw I420 input and AV1 IVF output.
+    FfmpegAomRealtime8,
     AomAv1Realtime8,
     /// A new output texture for clean masters. No analysis or denoising.
     AomAv1LumaGrain,
