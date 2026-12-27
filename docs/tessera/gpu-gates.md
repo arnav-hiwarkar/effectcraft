@@ -57,3 +57,31 @@ traffic and encoder input copies. Check pixels and paired whole-export
 time with tracing off. A run with no fused frames provides no evidence
 of a gain. A hardware BGRA input requires a separate endpoint comparison.
 Do not infer that comparison or change defaults from this control.
+
+## Pixel-boundary shutter gate
+
+Split uniform unit-scale translation at integer pixel boundaries, evaluating
+each piece at its midpoint for axial motion or at two Gauss nodes for
+diagonal motion. The continuous integral can still differ from the product's
+discrete endpoints. The script compares a one-pixel checker and a hard edge
+over 24 × 24 subpixel starts per case. At 1.25, 2, 4 and 8 pixels of travel
+the worst axial differences were 5, 8, 8 and 8 codes. The two diagonal slopes
+reached 7 codes. Reject against the one-code limit before timing.
+
+## Pointwise adjustment patch
+
+On integer GPU export with a translated unmasked white adjustment solid,
+derive the bounded input from the ordinary single bilinear warp. Require
+a Normal blend, no track matte, no expressions or colour-space round trip,
+and the renderer's pointwise effect proof. The crop includes the sampling
+margin and must be smaller than a quarter of the canvas to budget for copies.
+Compute coverage from the original sample centres in the final mix, then
+quantise in the same pass. Only a private, already quantised canvas can
+accept an in-place patch copy. A shared canvas gets a fresh full-sized mix.
+Recompute placement, parameters and eligibility on every draw.
+
+For a 120 × 90 solid at a fractional translation in a 1920 × 1080 frame,
+the model bounds effect input by 123 × 93 pixels before clipping, or
+0.55% of the canvas. This excludes crop and composite traffic. No measured
+speedup. Keep spatial effects on the full input until their GPU kernel
+reach, edge equivalence and timing are established.
