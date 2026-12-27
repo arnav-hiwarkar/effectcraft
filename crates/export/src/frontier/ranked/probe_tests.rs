@@ -72,14 +72,14 @@ fn round(first: u64, alias_ms: u64, validity: Duration, stopped: bool) -> (Vec<u
 }
 
 #[test]
-fn skip_only_a_duplicate_that_cannot_beat_the_validated_score() {
+fn price_each_destination_even_when_settings_alias() {
     let long = Duration::from_secs(2);
     // At equal gain per unit time the earlier, faster winner is retained.
     let (calls, pick) = round(50, 20, long, false);
-    assert_eq!(calls, [0, 2]);
+    assert_eq!(calls, [0, 1, 2]);
     assert_eq!(pick.unwrap(), 0);
     let (calls, pick) = round(0, 10, long, false);
-    assert_eq!(calls, [0, 2]);
+    assert_eq!(calls, [0, 1, 2]);
     assert_eq!(pick.unwrap(), 0);
     // A small shift across that bound can make the other destination win.
     for (loss, floor) in [(51, 20), (50, 19), (0, 5), (91, 20)] {

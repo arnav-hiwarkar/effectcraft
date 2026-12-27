@@ -21,15 +21,8 @@ once. Call `propose(key, &picture)` for each actual input, where `key` is a
 `jnd::FrameKey` in output coordinates. Read `map.deltas(key)` at the matching
 display sample. The API checks dimensions, sample range, depth and plane
 storage. The caller must associate the picture with the right job and time.
-This borrowed path always rebuilds the map. A refusal produces no map.
-An all-zero map requests no protection.
-
-During export the plan can keep one grid and a weak reference to the shared
-input. Each submission checks the sample and recomputes visible bounds in
-layer order, including across cuts and out-of-order requests. Only the same
-picture allocation with identical coverage can reuse the grid. A hit binds
-the grid to the current display key and rebuilds the sparse search regions.
-Contention falls back to fresh analysis. The cache keeps no pixels alive.
+Equal-sized buffers alone cannot prove identity. There is no previous-picture
+state. A refusal produces no map. An all-zero map requests no protection.
 
 * Use the generated-canvas checks for at most sixteen independent layers.
   Measure fixed local content once using the renderer. Plain bundled text

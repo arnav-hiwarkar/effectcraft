@@ -778,10 +778,8 @@ impl<'a> VideoHelper<'a> {
             }
         }
         let (slots, end) = layout(0, in_len, out_len, count);
-        // The probe key omits the transient job id. Both the preflight
-        // line and the registered request use this same immutable plan.
-        let plan = EncodeOpen {
-            job: 0,
+        let build = |job| EncodeOpen {
+            job,
             device: p.device.clone(),
             codec: p.codec,
             width: p.width,
@@ -798,15 +796,14 @@ impl<'a> VideoHelper<'a> {
             slots: slots.clone(),
         };
         // A request that can't be written is found before the job, the ids and the regions exist.
-        let job = self.jobs.next_id();
-        let open_line = request_line(&VideoRequest::EncodeOpen(EncodeOpen { job, ..plan.clone() })).map_err(VideoError::Request)?;
+        request_line(&VideoRequest::EncodeOpen(build(self.jobs.next_id()))).map_err(VideoError::Request)?;
         let process_bridge = self.adapter.is_some()
             && device.api.eq_ignore_ascii_case(&p.device)
             && matches!(p.device.as_str(), "nvenc" | "qsv" | "vaapi" | "amf" | "mf" | "d3d12va");
         let patch_api = device.api.eq_ignore_ascii_case("amf") || device.api.eq_ignore_ascii_case("qsv");
         let reject_picture_claims = nvenc || patch_api || device.api.eq_ignore_ascii_case("vaapi") || device.api.eq_ignore_ascii_case("d3d12va");
         let known_pipe = reject_picture_claims && device.api.eq_ignore_ascii_case(&p.device);
-        let probe = self.adapter.as_ref().map(|a| a.check(&self.version, device, &plan, self.start_wait())).transpose()?;
+        let probe = self.adapter.as_ref().map(|a| a.check(&self.version, device, &build(0), self.start_wait())).transpose()?;
         let over_budget =
             || VideoError::Job { code: ErrorCode::Unsupported, message: format!("the video job needs more than {max_exchange_bytes} bytes of exchange space") };
         if end > max_exchange_bytes {
@@ -834,10 +831,7 @@ impl<'a> VideoHelper<'a> {
         let engine = gated.then(|| fleet::BridgePermit::acquire(key, &device.api, probe.as_ref().and_then(|p| p.physical))).transpose()?;
         self.pair_key = key;
         self.grow(end)?;
-        if self.jobs.next_id() != job {
-            return Err(VideoError::Request("the video open changed during preflight".into()));
-        }
-        self.jobs.open(|job| EncodeOpen { job, ..plan }).map_err(|e| VideoError::Request(e.to_string()))?;
+        let msg = self.jobs.open(build).map_err(|e| VideoError::Request(e.to_string()))?;
         if let Some(conn) = &mut self.conn {
             conn.engine = engine;
         }
@@ -848,8 +842,9 @@ impl<'a> VideoHelper<'a> {
         self.vt = vt;
         self.last_pressure = None;
         self.bridge = None;
+        let job = msg.job;
         NEXT_JOB.fetch_max(self.jobs.next_id(), std::sync::atomic::Ordering::Relaxed);
-        self.send_line(open_line, self.start_wait())?;
+        self.send(&VideoRequest::EncodeOpen(msg), self.start_wait())?;
         let waiting = Instant::now();
         let (config, delay, reorder, hardware, vt_quality_permille) = loop {
             match self.receive(self.start_wait())? {
@@ -875,12 +870,15 @@ impl<'a> VideoHelper<'a> {
             return Err(VideoError::Job { code: ErrorCode::Unsupported, message: "missing or inconsistent Intel trial evidence".into() });
         }
         let requested = if nvenc { self.nvenc_trial.as_deref() } else { None };
-        let Some(launch) = opened.checked_launch(p, picture.bit_depth, requested, nvenc_cq, self.nvenc_tail.as_deref()) else {
+        if !opened.matches_nvenc_trial(requested, p, picture.bit_depth)
+            || !opened.matches_nvenc_cq(nvenc_cq, p, picture.bit_depth)
+            || !opened.matches_nvenc_tail(self.nvenc_tail.as_deref(), p, picture.bit_depth)
+        {
             // A legacy bridge can ignore the setting or lack the new
             // contrast evidence. Refuse the job without blocking the device.
             self.stop(false);
             return Err(VideoError::Job { code: ErrorCode::Unsupported, message: "missing or inconsistent NVENC trial evidence".into() });
-        };
+        }
         if (mf || process_bridge)
             && p.bitrate_kbps > 0
             && opened.bridge.is_some()
@@ -900,7 +898,11 @@ impl<'a> VideoHelper<'a> {
         let len = out_len.saturating_mul(u64::from(delay) + 1);
         // layout() inserts padding only at 64-byte boundaries. Refuse any
         // gaps, even if another bridge claims that they are safe to write.
-        let reuse = process_bridge && count == 2 && in_len.is_multiple_of(64) && out_len.is_multiple_of(64) && launch.flush_reuse_bytes() == Some(len);
+        let reuse = process_bridge
+            && count == 2
+            && in_len.is_multiple_of(64)
+            && out_len.is_multiple_of(64)
+            && opened.flush_reuse_bytes(p, picture.bit_depth) == Some(len);
         let flush = Region { offset: if reuse { 0 } else { end }, len };
         let reserved = match flush.end().map(|size| size.max(end)).filter(|size| *size <= max_exchange_bytes) {
             Some(size) => self.grow(size),
@@ -1574,10 +1576,7 @@ impl<'a> VideoHelper<'a> {
     }
 
     fn send(&mut self, r: &VideoRequest, timeout: Duration) -> Result<(), VideoError> {
-        self.send_line(request_line(r).map_err(VideoError::Request)?, timeout)
-    }
-
-    fn send_line(&mut self, line: String, timeout: Duration) -> Result<(), VideoError> {
+        let line = request_line(r).map_err(VideoError::Request)?;
         self.alive()?;
         let end = deadline(timeout);
         let mut line = Some(line.into_bytes());
