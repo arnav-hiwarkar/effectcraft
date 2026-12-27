@@ -424,3 +424,26 @@ fraction includes the cost of reading the old MP4. The residual includes
 startup and I/O, so it cannot isolate mux CPU. This fixed-contract screen
 measures iterative cuts only. It neither exercises the native exporter
 nor licenses reuse across settings, offsets or mutable user files.
+### Cold one-frame startup screen
+
+Run `python3 startup.py /path/to/export-pair --pairs 5 > startup.jsonl`
+on a quiet host with FFmpeg, ffprobe and libx265. Use `--native-only` for
+just the built-in HEVC control. Each native wall clock ends at process exit
+with a complete one-frame movie. This includes flush and close. It bounds
+time to first encoded frame from above and excludes application startup.
+
+The separate external experiment starts a one-picture FFmpeg trial
+before or alongside a one-frame raw export, alternating order each pair.
+This matches the trial length for a single-picture FFmpeg x265 job in
+`host::hardware::software`. Use `--trial-frames 3` as a longer stress control.
+`ready_s` ends when both have exited successfully. Only then does a new
+FFmpeg process encode the raw MOV. `wall_s` includes this delivery.
+`spawn_s` measures Popen return, including scheduling, and is part of
+`process_s`. Overlapping stage times cannot be added. Compare paired
+reductions within a scene. Reject incomplete runs, changed movie bytes
+within either path, and any failure to decode exactly one picture.
+
+This is a scheduling proxy. The synthetic trial only checks FFmpeg exit,
+without the installed adapter's binary verification or packet admission.
+The native control has no external trial. Its output and codec settings
+need not match the proxy. Neither path measures sustained movie throughput.
