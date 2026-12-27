@@ -58,6 +58,7 @@ pub struct PackedTraffic {
     /// Pixels reused without a packing dispatch or staging copy.
     pub held_pixels: u64,
     /// Logical bytes from BGRA8, RGBA8 or RGBA32F taps including repeated mean-colour edges and transparent filter taps.
+    /// Counts each filter contribution even when neighbouring samples reuse a loaded texel.
     pub texture_reads: u64,
     /// Includes padding and any intermediate BGRA render attachment writes.
     pub storage_writes: u64,

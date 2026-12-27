@@ -74,12 +74,79 @@ fn cubic_weights(t: f32) -> vec4<f32> {
                      -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2);
 }
 
+fn bilinear_rgba(a: vec4<f32>, b: vec4<f32>, c: vec4<f32>, d: vec4<f32>, f: vec2<f32>) -> vec4<f32> {
+    let top = a + (b - a) * f.x;
+    let bot = c + (d - c) * f.x;
+    let p = top + (bot - top) * f.y;
+    // warp::resample draws visible samples onto a transparent canvas.
+    return select(p, vec4<f32>(0.0), p.a <= 0.0);
+}
+
+fn normalize_cubic(premul: vec4<f32>) -> vec4<f32> {
+    var p = premul;
+    // Match normalize_bicubic, including overshoot at hard alpha edges.
+    if (p.a > 1.0) {
+        p *= 1.0 / p.a;
+    }
+    p = max(p, vec4<f32>(0.0));
+    return vec4<f32>(p.rgb, min(p.a, 1.0));
+}
+
+// At exactly half size each centre is 2*i + 0.5 in texel space.
+// Keep the CPU's row-major multiply-add order, including the incoming
+// sum. A separable intermediate or a grouped row sum changes rounding.
+fn half_cubic_row(sum: vec4<f32>, a: vec4<f32>, b: vec4<f32>, c: vec4<f32>, d: vec4<f32>, wy: f32) -> vec4<f32> {
+    let outer = -0.0625 * wy;
+    let inner = 0.5625 * wy;
+    return sum + a * outer + b * inner + c * inner + d * outer;
+}
+
+struct CubicCell {
+    tl: vec4<f32>,
+    tr: vec4<f32>,
+    bl: vec4<f32>,
+    br: vec4<f32>,
+}
+
+// A full 2x2 cell has 64 filter contributions but only 36 source positions.
+// Keep a single row live. No workgroup barrier or temporary texture.
+fn half_cubic_cell(pos: vec2<u32>, src: vec2<u32>) -> CubicCell {
+    let start = vec2<i32>(pos * 2u) - vec2<i32>(1);
+    var cell: CubicCell;
+    for (var j = 0; j < 6; j++) {
+        let a = tap(start + vec2<i32>(0, j), src);
+        let b = tap(start + vec2<i32>(1, j), src);
+        let c = tap(start + vec2<i32>(2, j), src);
+        let d = tap(start + vec2<i32>(3, j), src);
+        let e = tap(start + vec2<i32>(4, j), src);
+        let f = tap(start + vec2<i32>(5, j), src);
+        if (j < 4) {
+            let wy = select(0.5625f, -0.0625f, j == 0 || j == 3);
+            cell.tl = half_cubic_row(cell.tl, a, b, c, d, wy);
+            cell.tr = half_cubic_row(cell.tr, c, d, e, f, wy);
+        }
+        if (j >= 2) {
+            let wy = select(0.5625f, -0.0625f, j == 2 || j == 5);
+            cell.bl = half_cubic_row(cell.bl, a, b, c, d, wy);
+            cell.br = half_cubic_row(cell.br, c, d, e, f, wy);
+        }
+    }
+    return cell;
+}
+
 fn filtered(pos: vec2<u32>) -> vec4<f32> {
     if (RESIZE == 0u) {
         return textureLoad(frame, vec2<i32>(pos), 0);
     }
     let src = textureDimensions(frame, 0);
     let dst = Y.size.xy;
+    if (RESIZE == 1u && all(src == dst * 2u)) {
+        // Every output pixel owns a complete, in-bounds 2x2 source block.
+        let p = pos * 2u;
+        return bilinear_rgba(textureLoad(frame, p, 0), textureLoad(frame, p + vec2<u32>(1u, 0u), 0),
+                             textureLoad(frame, p + vec2<u32>(0u, 1u), 0), textureLoad(frame, p + vec2<u32>(1u), 0),
+                             vec2<f32>(0.5));
+    }
     // ((pos + 0.5) * src / dst - 0.5) + 1. The bias keeps even the
     // first upscaled tap unsigned. Divide before converting the remainder
     // to float so UHD coordinates retain the full fractional precision.
@@ -96,11 +163,7 @@ fn filtered(pos: vec2<u32>) -> vec4<f32> {
         let b = tap(base + vec2<i32>(1, 0), src);
         let c = tap(base + vec2<i32>(0, 1), src);
         let d = tap(base + vec2<i32>(1, 1), src);
-        let top = a + (b - a) * f.x;
-        let bot = c + (d - c) * f.x;
-        let p = top + (bot - top) * f.y;
-        // warp::resample draws visible samples onto a transparent canvas.
-        return select(p, vec4<f32>(0.0), p.a <= 0.0);
+        return bilinear_rgba(a, b, c, d, f);
     }
     let wx = cubic_weights(f.x);
     let wy = cubic_weights(f.y);
@@ -110,12 +173,7 @@ fn filtered(pos: vec2<u32>) -> vec4<f32> {
             p += tap(base + vec2<i32>(i - 1, j - 1), src) * (wx[i] * wy[j]);
         }
     }
-    // Match normalize_bicubic, including overshoot at hard alpha edges.
-    if (p.a > 1.0) {
-        p *= 1.0 / p.a;
-    }
-    p = max(p, vec4<f32>(0.0));
-    return vec4<f32>(p.rgb, min(p.a, 1.0));
+    return normalize_cubic(p);
 }
 
 fn px(x: u32, y: u32) -> vec3<f32> {
@@ -182,9 +240,18 @@ fn yuv420(@builtin(global_invocation_id) local_id: vec3<u32>) {
     var yw = array<u32, 8>(0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
     var uw = array<u32, 4>(0u, 0u, 0u, 0u);
     var vw = array<u32, 2>(0u, 0u);
+    let src = textureDimensions(frame, 0);
+    let half_cubic = RESIZE == 2u && all(src == Y.size.xy * 2u);
     for (var q = 0u; q < 4u; q++) {
-        if (x0 + q * 2u >= w) {
+        let left = x0 + q * 2u;
+        if (left >= w) {
             break;
+        }
+        // Partial cells keep the general path, including repeated mean-colour edges.
+        let shared_taps = half_cubic && left + 1u < w && y0 + 1u < h;
+        var cell: CubicCell;
+        if (shared_taps) {
+            cell = half_cubic_cell(vec2<u32>(left, y0), src);
         }
         // Accumulate in the CPU's order: row 0 left, right; row 1 left, right.
         var a0 = 0.0;
@@ -193,14 +260,20 @@ fn yuv420(@builtin(global_invocation_id) local_id: vec3<u32>) {
         var n = 0u;
         for (var dy = 0u; dy < 2u; dy++) {
             for (var dx = 0u; dx < 2u; dx++) {
-                let x = x0 + q * 2u + dx;
+                let x = left + dx;
                 let y = y0 + dy;
                 let inside = x < w && y < h;
                 if (!inside && !has(MEAN_COLOUR)) {
                     continue;
                 }
-                // (the mean colour repeats the last column and row)
-                let c = px(min(x, w - 1u), min(y, h - 1u));
+                var c: vec3<f32>;
+                if (shared_taps) {
+                    let top = select(cell.tl, cell.tr, dx == 1u);
+                    let bot = select(cell.bl, cell.br, dx == 1u);
+                    c = rgb_over(normalize_cubic(select(top, bot, dy == 1u)), x, y);
+                } else {
+                    c = px(min(x, w - 1u), min(y, h - 1u));
+                }
                 let l = luma(c);
                 if (inside) {
                     let s = q * 2u + dx;
