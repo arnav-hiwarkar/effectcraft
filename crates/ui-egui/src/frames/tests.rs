@@ -4830,3 +4830,102 @@ fn preview_pool_threads_have_room_for_a_deep_frame() {
     let sum = pool.install(|| recurse(std::hint::black_box(768)));
     assert!(sum > 0, "the deep frame finished");
 }
+
+/// An originally opaque replacement and its transparent proxy disagree in alpha.
+fn check_replacement_matte(audio_slot: bool) {
+    use effectcraft_engine::project::essential::{self, EgControl, EgKind, EssentialGraphics};
+    use effectcraft_engine::project::{Footage, FootageKind, MatteKind, Proxy, Solid, TrackMatte, Value, build, render_queue::ProxyUse};
+    use effectcraft_engine::render::{Image, cache::FrameKeys};
+    use effectcraft_engine::time::FrameRate;
+
+    struct Alpha;
+    impl FootageSource for Alpha {
+        fn frame(&self, _: ItemId, f: &Footage, _: Tick) -> Option<Arc<Image>> {
+            Some(Arc::new(Image::filled(8, 8, if f.path == "opaque" { [1.0; 4] } else { [0.0; 4] })))
+        }
+    }
+
+    let mut p = Project::default();
+    let mut inner = Comp::new(8, 8, FrameRate::FPS_30, Tick::from_seconds_f64(1.0));
+    let mut outer = inner.clone();
+    let picture = Footage { path: "opaque".into(), kind: FootageKind::Still, has_video: true, width: 8, height: 8, ..Default::default() };
+    let template = if audio_slot {
+        Footage { kind: FootageKind::Audio, has_audio: true, has_video: false, ..Default::default() }
+    } else {
+        Footage { path: "blank".into(), ..picture.clone() }
+    };
+    let item = p.add_item("Default", Default::default(), None, ItemKind::Footage(template));
+    let selected = p.add_item("Selected", Default::default(), None, ItemKind::Footage(picture.clone()));
+    p.item_mut(selected).unwrap().proxy = Some(Box::new(Proxy { footage: Footage { path: "blank".into(), ..picture }, enabled: false }));
+    let slot = build::layer(&mut p, &inner, "Slot", LayerSource::Footage { item }, (8, 8), None);
+    let id = p.alloc();
+    inner.essential = Some(EssentialGraphics {
+        controls: vec![EgControl { id, name: "Media".into(), kind: EgKind::Media { layer: slot.id }, as_type: None }],
+        ..Default::default()
+    });
+    inner.layers.push(slot);
+    let nested = p.add_item("Inner", Default::default(), None, ItemKind::Comp(inner.into()));
+    let mut matte = build::layer(&mut p, &outer, "Matte", LayerSource::Comp { item: nested }, (8, 8), None);
+    matte.switches.video = false;
+    let solid = Solid { color: [1.0; 3], width: 8, height: 8, pixel_aspect: 1.0 };
+    let item = p.add_item("White", Default::default(), None, ItemKind::Solid(solid));
+    let mut fill = build::layer(&mut p, &outer, "Fill", LayerSource::Solid { item }, (8, 8), None);
+    fill.track_matte = Some(TrackMatte { layer: matte.id, kind: MatteKind::Alpha });
+    outer.layers.extend([matte, fill]);
+    let root = p.add_item("Outer", Default::default(), None, ItemKind::Comp(outer.into()));
+    essential::sync_project(&Project::default(), &mut p);
+    let initial = p.clone();
+    let group = p.comp_mut(root).unwrap().layers[0].props.sub_mut(essential::GROUP).unwrap();
+    group.prop_mut(&essential::match_id(id)).unwrap().value = Value::Scalar(selected.0 as f64);
+    essential::sync_project(&initial, &mut p);
+
+    let before = Arc::new(p);
+    let mut after = before.clone();
+    let edited = Arc::make_mut(&mut after);
+    if audio_slot {
+        edited.comp_mut(nested).unwrap().layers[0].props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(0.0);
+    } else {
+        edited.item_mut(selected).unwrap().proxy.as_mut().unwrap().enabled = true;
+    }
+    let opts = RenderOpts { proxy: ProxyUse::CurrentSettings, ..Default::default() };
+    let probe = |p: &Project| {
+        let r = Renderer::new(p, &Alpha, opts);
+        let key = r.frame_key(root, Tick::ZERO, &FrameKeys::new(&r, root)).unwrap();
+        (r.comp_frame(root, Tick::ZERO).get(4, 4)[3], key, disk_cache::comp_content_key(p, root))
+    };
+    let (alpha, export, disk) = probe(&before);
+    let (changed, next_export, next_disk) = probe(&after);
+    assert!(alpha > changed, "the replacement matte must visibly change");
+    assert_ne!(export, next_export, "export can replay the old matte");
+    assert_ne!(disk, next_disk, "the disk key must follow the matte");
+
+    let frames = Frames::default();
+    let at = |p: &Arc<Project>, revision| FrameKey { revision, comp: root.0, content: frames.content_of(p, revision, root), ..key(0, 0, opts_hash(&opts)) };
+    let first = at(&before, 1);
+    insert(&frames, first);
+    let next = at(&after, 2);
+    assert!(!frames.is_cached(&next), "RAM retained a different matte");
+    assert_eq!(at(&before, 3), first);
+    assert!(frames.is_cached(&first), "undo should recover the original matte");
+
+    let mut unrelated = before.clone();
+    Arc::make_mut(&mut unrelated).add_item("Unused", Default::default(), None, ItemKind::Footage(Footage::default()));
+    assert_eq!(at(&unrelated, 4), first, "unrelated footage should not disturb the preview");
+
+    // The comparison with the old graph can still see a removed item through
+    // its undo snapshot. It must not carry the replacement over the default.
+    let mut missing = before.clone();
+    Arc::make_mut(&mut missing).items.remove(&selected);
+    assert!(alpha > probe(&missing).0);
+    assert!(!frames.is_cached(&at(&missing, 5)), "removed replacement survived through the undo snapshot");
+}
+
+#[test]
+fn a_nested_alpha_matte_tracks_the_replacements_proxy() {
+    check_replacement_matte(false);
+}
+
+#[test]
+fn a_nested_alpha_matte_tracks_opacity_on_a_replaced_audio_slot() {
+    check_replacement_matte(true);
+}

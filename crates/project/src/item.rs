@@ -199,11 +199,24 @@ impl Project {
     pub fn silent_layers(&self, id: ItemId, comp: &Comp, heard: &Heard) -> std::collections::BTreeSet<LayerId> {
         let read: std::collections::BTreeSet<LayerId> =
             comp.layers.iter().flat_map(|l| l.referenced_layers().into_iter().filter(move |r| *r != l.id)).collect();
+        // An instance can replace audio-only footage with video. Its target
+        // still contributes placement, opacity and effects to that picture.
+        let media_slots: std::collections::BTreeSet<_> = comp
+            .essential
+            .iter()
+            .flat_map(|eg| eg.flat())
+            .filter_map(|control| match control.kind {
+                crate::essential::EgKind::Media { layer } => Some(layer),
+                _ => None,
+            })
+            .collect();
         comp.layers
             .iter()
             .filter(|l| {
                 let no_picture = match &l.source {
-                    LayerSource::Footage { item } => matches!(self.item(*item).map(|i| &i.kind), Some(ItemKind::Footage(f)) if !f.has_video),
+                    LayerSource::Footage { item } => {
+                        matches!(self.item(*item).map(|i| &i.kind), Some(ItemKind::Footage(f)) if !f.has_video) && !media_slots.contains(&l.id)
+                    }
                     _ => false,
                 };
                 // (environment layers light Advanced 3D scenes without being drawn)
