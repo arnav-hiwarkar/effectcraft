@@ -1,0 +1,36 @@
+name: AV1 ladder mux pressure
+on:
+  push:
+    branches: [10wh/astra20b-fanout-abr-ladder-r2348]
+permissions:
+  contents: read
+jobs:
+  ladder:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify independent rates and private file cleanup under backpressure
+        shell: bash
+        run: |
+          set -eo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          tests=(
+            earlier_bitrate_reclaims_mux_credits_from_a_partial_suffix_without_waiting
+            single_worker_mux_refusal_after_a_complete_group_abandons_private_files
+            zero_spare_mux_bytes_keep_the_leader_copies_before_a_failed_new_rate
+            final_progress_rejection_and_post_publication_stop_abandon_pending_trailers
+          )
+          prefix=webm_av1::fanout::ladder::tests::
+          cargo test --locked -p effectcraft-export --lib -- --exact --test-threads=1 "${tests[@]/#/$prefix}" | tee "$RUNNER_TEMP/ladder.log"
+          for name in "${tests[@]}"; do
+            grep -Fx "test $prefix$name ... ok" "$RUNNER_TEMP/ladder.log"
+          done

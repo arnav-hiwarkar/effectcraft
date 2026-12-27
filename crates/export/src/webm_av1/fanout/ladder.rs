@@ -162,6 +162,15 @@ struct Video {
 }
 
 impl Video {
+    // Only charged packets count against the group limit. A parallel
+    // encode may also have produced an uncharged packet for this tick.
+    fn discard_group(&mut self) -> usize {
+        self.pending = None;
+        let bytes = self.group.drain(..).map(|block| block.data.capacity()).sum();
+        self.mux.clear();
+        bytes
+    }
+
     fn open(job: &Cx, output: &OutputModule, first: usize, rate: FrameRate, room: &mut u64, scales: &mut Vec<Scale>) -> Result<Self> {
         let comp = job.comp().ok_or(ExportError::NoComp)?;
         let (w, h) = output.output_size(comp, job.settings);
@@ -335,6 +344,9 @@ impl<'a> Ladder<'a> {
             self.poses.clear();
         }
         self.scales.truncate(slots);
+        for video in &mut self.videos[videos..] {
+            self.remaining += video.discard_group();
+        }
         self.videos.truncate(videos);
         self.active.truncate(keep);
     }
@@ -486,7 +498,10 @@ impl Renditions for Ladder<'_> {
         let scales = &self.scales;
         let mut keep = 0;
         let mut parallel = false;
-        'batches: for batch in self.videos.chunks_mut(width) {
+        let mut eligible = self.videos.len();
+        'batches: while keep < eligible {
+            let end = (keep + width).min(eligible);
+            let batch = &mut self.videos[keep..end];
             // The codec's output size is unknown until its history advances.
             // Split unused group space before dispatch. Near the limit, give
             // each rung the whole remainder in turn to avoid needless refusals.
@@ -504,10 +519,11 @@ impl Renditions for Ladder<'_> {
             }
             // Only the owner transfers packets into mux storage, in queue
             // order. A failure drops the advanced suffix with its histories.
-            for video in batch {
+            while keep < end.min(eligible) {
                 if stopped(job) {
                     break 'batches;
                 }
+                let video = &mut self.videos[keep];
                 let packet = if concurrent {
                     video.pending.take()
                 } else {
@@ -518,14 +534,25 @@ impl Renditions for Ladder<'_> {
                 if let Some(pool) = self.pool {
                     let ceiling = effectcraft_render::memory::Accountant::global().budget();
                     let acquire = || pool.acquire(&[(Stage::Mux, bytes)], ceiling);
-                    // Drop optional retention before abandoning an advanced
-                    // encoder. Retry once without waiting for other owners.
-                    let permit = acquire().or_else(|| if self.poses.yield_to_mux() { acquire() } else { None });
+                    // A later rate can still own packets from earlier ticks
+                    // of this group. It cannot publish if this video fails.
+                    // After poses, retire those groups from the back, retrying
+                    // only when storage was returned. Defer all writer joins
+                    // until the surviving prefix has its reservations.
+                    let mut permit = acquire().or_else(|| if self.poses.yield_to_mux() { acquire() } else { None });
+                    while permit.is_none() && eligible > keep + 1 {
+                        eligible -= 1;
+                        let freed = self.videos[eligible].discard_group();
+                        self.remaining += freed;
+                        if freed > 0 {
+                            permit = acquire();
+                        }
+                    }
                     let Some(permit) = permit else { break 'batches };
-                    video.mux.push(permit);
+                    self.videos[keep].mux.push(permit);
                 }
                 self.remaining -= bytes;
-                video.group.push(Block { ms: frame_ms(self.rate, index), track: 1, key: packet.key, data: packet.data, discard_ns: 0 });
+                self.videos[keep].group.push(Block { ms: frame_ms(self.rate, index), track: 1, key: packet.key, data: packet.data, discard_ns: 0 });
                 keep += 1;
             }
         }
@@ -973,6 +1000,131 @@ mod tests {
         assert_eq!(POOL.receipt().live, 0);
         assert!(!paths[11].exists() && !paths[12].exists());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 12);
+    }
+
+    #[test]
+    fn earlier_bitrate_reclaims_mux_credits_from_a_partial_suffix_without_waiting() {
+        // Keep the competing reservation until the entire job returns. A
+        // blocking retry would wait for the thread that is doing the retry.
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            static SERIAL: credits::Pool = credits::Pool::new(1 << 20);
+            static PAIR: credits::Pool = credits::Pool::new(1 << 20);
+            for (threads, pool) in [(1, &SERIAL), (2, &PAIR)] {
+                rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| reclaim_partial_group(pool));
+            }
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(90)).expect("a refused rendition must not block its siblings");
+    }
+
+    fn reclaim_partial_group(pool: &'static credits::Pool) {
+        use effectcraft_project::{Footage, FootageKind, ItemId, LayerSource, build};
+
+        // The first group starts cheaply so both rates can retain a packet.
+        // Its second picture needs the room back. Later pulses are smaller.
+        struct Pulse;
+        impl effectcraft_render::FootageSource for Pulse {
+            fn frame(&self, _: ItemId, clip: &Footage, t: Tick) -> Option<Arc<Image>> {
+                let mut image = Image::new(clip.width, clip.height);
+                let frame = (t.0 / clip.frame_rate.frame_duration().0) as u32;
+                let mut seed = frame;
+                let textured = match frame {
+                    1 => image.data.len(),
+                    3 | 5 => clip.width as usize * frame as usize,
+                    _ => 0,
+                };
+                image.data.fill([0.0, 0.0, 0.0, 1.0]);
+                for p in &mut image.data[..textured] {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let [r, g, b, _] = seed.to_be_bytes();
+                    *p = [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0];
+                }
+                Some(Arc::new(image))
+            }
+        }
+
+        let rate = FrameRate::FPS_30;
+        let mut project = Project::default();
+        let mut comp = Comp::new(65, 49, rate, rate.tick_of(6));
+        let clip = Footage {
+            path: "pulse".into(),
+            kind: FootageKind::Video,
+            width: comp.width,
+            height: comp.height,
+            frame_rate: rate,
+            duration: comp.duration,
+            has_video: true,
+            ..Default::default()
+        };
+        let item = project.add_item("Pulse", Default::default(), None, ItemKind::Footage(clip));
+        let layer = build::layer(&mut project, &comp, "Pulse", LayerSource::Footage { item }, (comp.width, comp.height), None);
+        comp.layers.push(layer);
+        let id = project.add_item("Pressure", Default::default(), None, ItemKind::Comp(comp.into()));
+        let master = OutputModule {
+            webm_codec: WebmVideoCodec::Av1,
+            audio: AudioOutput::Off,
+            bitrate_kbps: 50,
+            keyframe_interval: 2,
+            ..OutputModule::for_format(OutputFormat::WebM)
+        };
+        let first = OutputModule { bitrate_kbps: 5000, ..master.clone() };
+        let later = OutputModule { bitrate_kbps: 150, ..master.clone() };
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ["master", "first", "copy", "later", "suffix", "control", "solo-master", "solo-first"].map(|name| dir.path().join(format!("{name}.webm")));
+        let path = |i: usize| paths[i].to_str().unwrap();
+        let settings = RenderSettings::default();
+        let job = |output, i| Job {
+            project: &project,
+            comp: id,
+            settings: &settings,
+            output,
+            path: path(i),
+            footage: &Pulse,
+            expr: None,
+            accel: None,
+            sink: None,
+            nested_switches: true,
+            options: crate::JobOptions { strict_footage: true, ..Default::default() },
+        };
+        let targets = [(&first, path(1)), (&first, path(2)), (&later, path(3)), (&first, path(4))];
+        // Measure actual packet capacities. No assumptions about the codec's
+        // allocator, quantizer or packet size enter the pressure threshold.
+        let mut first_peak = None;
+        let mut measure = |p: &Progress| {
+            if p.done == 2 {
+                first_peak = Some(pool.receipt().peak);
+            }
+            true
+        };
+        let (_, control) = block_on(run(&job(&master, 5), &targets[..1], &mut measure, Some(pool), false, false)).unwrap();
+        assert_eq!(control.len(), 1);
+        drop(control);
+        let baseline = pool.receipt();
+        assert_eq!(first_peak, Some(baseline.peak));
+        let held = pool.acquire(&[(Stage::Mux, baseline.limit - baseline.peak)], baseline.limit).unwrap();
+        let before = pool.receipt();
+        let (_, stages) = block_on(run(&job(&master, 0), &targets, &mut |_| true, Some(pool), false, false)).unwrap();
+        let after = pool.receipt();
+        assert!(after.denied > before.denied);
+        assert_eq!(stages.len(), 2);
+        // Exactly one extra grant proves the later rate held its first
+        // packet when the earlier one needed the entire measured budget.
+        assert_eq!(after.grants - before.grants, baseline.grants + 1);
+        drop(held);
+        assert_eq!(pool.receipt().live, 0);
+        for stage in stages {
+            stage.publish(None).unwrap();
+        }
+        assert!(!paths[3].exists() && !paths[4].exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
+        crate::export(&job(&master, 6), &mut |_| true).unwrap();
+        crate::export(&job(&first, 7), &mut |_| true).unwrap();
+        let high = fs::read(path(7)).unwrap();
+        let low = fs::read(path(6)).unwrap();
+        assert!(high != low, "the two rates must make distinct encoding decisions");
+        assert!(fs::read(path(0)).unwrap() == low);
+        assert!(fs::read(path(1)).unwrap() == high && fs::read(path(2)).unwrap() == high);
     }
 
     #[test]
