@@ -20,7 +20,7 @@ struct ShutterInput {
 @group(1) @binding(0) var<uniform> shutter: ShutterInput;
 @group(1) @binding(2) var matte_image: texture_2d<f32>;
 
-// The last culling word selects byte taps on a single affine pose.
+// The last culling word selects byte taps on a single pose.
 fn tap_reciprocal() -> f32 {
     return select(0.0, shutter.inv_levels, shutter.cull.w != 0u);
 }

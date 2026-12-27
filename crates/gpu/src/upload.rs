@@ -48,15 +48,20 @@ impl GpuContext {
 }
 
 impl Enc<'_> {
+    /// An earlier draw of this exact picture can also feed the movie
+    /// packer. Its expansion is already recorded in this encoder.
+    pub(crate) fn cached_levels(&self, frame: &Arc<effectcraft_render::disk_cache::Frame8>) -> Option<GpuImage> {
+        let (key, texture) = self.byte_source.as_ref()?;
+        Arc::ptr_eq(&key.upgrade()?, frame).then(|| texture.clone())
+    }
+
     /// Upload the media pool's premultiplied levels without materialising
     /// an RGBA32F frame on the host. The existing 8 bpc shader recovers
     /// integer codes from UNORM and multiplies by the same rounded reciprocal
     /// as expand_u8. An sRGB texture would decode the colour a second time.
     pub(crate) fn upload_levels(&mut self, frame: &Arc<effectcraft_render::disk_cache::Frame8>) -> Option<GpuImage> {
-        if let Some((key, texture)) = &self.byte_source
-            && key.upgrade().is_some_and(|cached| Arc::ptr_eq(&cached, frame))
-        {
-            return Some(texture.clone());
+        if let Some(texture) = self.cached_levels(frame) {
+            return Some(texture);
         }
         self.byte_source = None;
         let levels = self.g.upload_movie_texture(frame)?;
