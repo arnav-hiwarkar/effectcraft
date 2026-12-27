@@ -371,7 +371,8 @@ impl<'r, 'a> Walk<'r, 'a> {
                     // Frame blending looks at the times around, and analyses are kept by frame.
                     if crate::frames::frame_blend_mode(ctx, layer) != FrameBlend::Off {
                         self.reads_times(h, ctx.time);
-                    } else if layer.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled)) {
+                    } else if self.across.is_none() && layer.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled)) {
+                        // (across edits, the effects that have an analysis are counted as reading the time above)
                         ctx.time.0.hash(h);
                     }
                 }
