@@ -6,14 +6,14 @@
 //! `u32 count`, then per file `u32 path length`, the path (UTF-8), a tag byte and its fields:
 //! `0` a file on disk (`u64 size`, `u8 has time`, `i128 time`: nanoseconds since the Unix epoch,
 //! negative before it), `1` bytes from the browser's file table (`u64 size`, `u64 content
-//! hash`), `2` a file that could not be read, `3` a file on disk as `0`, then `i128` when it was
-//! last changed in any way and `u64` its number in the file system ([`EntryFiles::settled`]),
-//! `4` as `0` followed by a 128-bit content fingerprint.
+//! hash`), `2` a file that could not be read, `4` as `0` followed by a 128-bit content fingerprint,
+//! `5` as `0` followed by the `i128` change time, `u64` device and `u64` file number.
+//! Former tag `3` lacked the device and is a miss even when the other fields match.
 
 use std::sync::Arc;
 
 use super::VirtualFileId;
-use crate::reads::{FileStamp, MAX_READ_FILES, ReadFile, ReadFiles, ReadIdentity};
+use crate::reads::{FileStamp, MAX_READ_FILES, NativeChange, ReadFile, ReadFiles, ReadIdentity};
 
 // Never scan a large movie per packet group on a filesystem without
 // change times. Bound the total across the list, including on decode.
@@ -23,7 +23,7 @@ const CONTENT_LIMIT: u64 = 1 << 20;
 pub(super) const MAX_PATH_BYTES: usize = 1 << 16;
 
 /// Count, then length, path, tag and at most a full native stamp per file.
-pub(super) const MAX_LIST_BYTES: usize = 4 + MAX_READ_FILES * (4 + MAX_PATH_BYTES + 1 + 8 + 1 + 16 + 16 + 8);
+pub(super) const MAX_LIST_BYTES: usize = 4 + MAX_READ_FILES * (4 + MAX_PATH_BYTES + 1 + 8 + 1 + 16 + 16 + 8 + 8);
 
 #[derive(Debug)]
 pub(super) enum DecodeError {
@@ -45,8 +45,8 @@ pub enum EntryStamp {
     /// the change time required for same-job speculative reuse.
     Content { len: u64, modified: Option<i128>, digest: u128 },
     /// As `Native`, with what a program can't set back: when the file system last changed the
-    /// file in any way (nanoseconds since the Unix epoch), and the file's number.
-    Settled { len: u64, modified: Option<i128>, changed: i128, number: u64 },
+    /// file in any way (nanoseconds since the Unix epoch), its device and file number.
+    Settled { len: u64, modified: Option<i128>, changed: i128, device: u64, number: u64 },
 }
 
 /// One file of a frame entry.
@@ -95,7 +95,7 @@ impl EntryFiles {
         self.settled_with(before, last_change)
     }
 
-    pub(super) fn settled_with(self, before: std::time::SystemTime, change: fn(&std::fs::Metadata) -> Option<(i128, u64)>) -> Option<EntryFiles> {
+    pub(super) fn settled_with(self, before: std::time::SystemTime, change: fn(&std::fs::Metadata) -> Option<NativeChange>) -> Option<EntryFiles> {
         let before = crate::reads::epoch_nanos(before);
         let mut remaining = CONTENT_LIMIT;
         let settle = |f: EntryFile| {
@@ -105,11 +105,12 @@ impl EntryFiles {
                 return None;
             }
             let stamp = match change(&md) {
-                Some((changed, number)) => {
-                    if changed > before || f.observed != Some(ReadIdentity::Change(changed, number)) {
+                Some(identity) => {
+                    if identity.changed > before || f.observed != Some(ReadIdentity::Change(identity)) {
                         return None;
                     }
-                    EntryStamp::Settled { len, modified, changed, number }
+                    let NativeChange { changed, device, number } = identity;
+                    EntryStamp::Settled { len, modified, changed, device, number }
                 }
                 None => {
                     remaining = remaining.checked_sub(len)?;
@@ -137,6 +138,34 @@ impl EntryFiles {
     /// Only sealed packet readers need this stricter admission rule.
     pub(super) fn packet_sources(&self) -> bool {
         self.0.iter().all(|f| matches!(f.stamp, EntryStamp::Settled { .. } | EntryStamp::Content { .. }))
+            && self.0.windows(2).all(|pair| pair[0].path < pair[1].path)
+    }
+
+    /// A path can change between checking two groups. Require their captured
+    /// versions to agree independently of what the filesystem says now.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn unchanged_together<'a>(lists: impl Iterator<Item = &'a Self>) -> bool {
+        Self::check_versions(lists, |file| file_unchanged(file, None))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_versions<'a>(lists: impl Iterator<Item = &'a Self>, check: impl FnMut(&EntryFile) -> bool) -> bool {
+        // Borrow the retained lists. A job with many groups using the same
+        // input still needs only one entry and one final probe per path.
+        let mut versions = std::collections::HashMap::<&str, &EntryFile>::new();
+        for file in lists.flat_map(Self::files) {
+            if let Some(previous) = versions.get(file.path.as_ref()) {
+                if previous.stamp != file.stamp {
+                    return false;
+                }
+            } else {
+                if versions.try_reserve(1).is_err() {
+                    return false;
+                }
+                versions.insert(file.path.as_ref(), file);
+            }
+        }
+        versions.into_values().all(check)
     }
 
     /// The listed files.
@@ -211,12 +240,13 @@ impl EntryFiles {
                     append(&modified.unwrap_or(0).to_le_bytes())?;
                     append(&digest.to_le_bytes())?;
                 }
-                EntryStamp::Settled { len, modified, changed, number } => {
-                    append(&[3])?;
+                EntryStamp::Settled { len, modified, changed, device, number } => {
+                    append(&[5])?;
                     append(&len.to_le_bytes())?;
                     append(&[u8::from(modified.is_some())])?;
                     append(&modified.unwrap_or(0).to_le_bytes())?;
                     append(&changed.to_le_bytes())?;
+                    append(&device.to_le_bytes())?;
                     append(&number.to_le_bytes())?;
                 }
             }
@@ -244,7 +274,7 @@ impl EntryFiles {
             }
             let path: Arc<str> = std::str::from_utf8(r.take(len)?).map_err(|_| DecodeError::Invalid)?.into();
             let stamp = match r.u8()? {
-                tag @ (0 | 3 | 4) => {
+                tag @ (0 | 4 | 5) => {
                     let len = r.u64()?;
                     let has = r.u8()?;
                     let t = r.i128()?;
@@ -259,7 +289,7 @@ impl EntryFiles {
                             remaining = remaining.checked_sub(len).ok_or(DecodeError::Invalid)?;
                             EntryStamp::Content { len, modified, digest: u128::from_le_bytes(r.take(16)?.try_into().map_err(|_| DecodeError::Short)?) }
                         }
-                        _ => EntryStamp::Settled { len, modified, changed: r.i128()?, number: r.u64()? },
+                        _ => EntryStamp::Settled { len, modified, changed: r.i128()?, device: r.u64()?, number: r.u64()? },
                     }
                 }
                 1 => EntryStamp::Virtual { len: r.u64()?, hash: r.u64()? },
@@ -273,8 +303,8 @@ impl EntryFiles {
 }
 
 pub(crate) fn open_identity(md: &std::fs::Metadata, bytes: Option<&[u8]>) -> Option<ReadIdentity> {
-    if let Some((changed, number)) = last_change(md) {
-        return Some(ReadIdentity::Change(changed, number));
+    if let Some(identity) = last_change(md) {
+        return Some(ReadIdentity::Change(identity));
     }
     let bytes = bytes.filter(|b| md.len() <= CONTENT_LIMIT && b.len() as u64 == md.len())?;
     let mut digest = super::Hash128::default();
@@ -286,14 +316,14 @@ pub(crate) fn read_identity(path: &str, stamp: FileStamp) -> Option<ReadIdentity
     read_identity_with(path, stamp, last_change)
 }
 
-pub(super) fn read_identity_with(path: &str, stamp: FileStamp, change: fn(&std::fs::Metadata) -> Option<(i128, u64)>) -> Option<ReadIdentity> {
+pub(super) fn read_identity_with(path: &str, stamp: FileStamp, change: fn(&std::fs::Metadata) -> Option<NativeChange>) -> Option<ReadIdentity> {
     let FileStamp::Native { len, modified } = stamp else { return None };
     let md = std::fs::metadata(path).ok()?;
     if !md.is_file() || FileStamp::of_metadata(&md) != stamp {
         return None;
     }
     match change(&md) {
-        Some((changed, number)) => Some(ReadIdentity::Change(changed, number)),
+        Some(identity) => Some(ReadIdentity::Change(identity)),
         None => fingerprint(path, len, modified).map(ReadIdentity::Content),
     }
 }
@@ -323,23 +353,27 @@ fn file_unchanged(f: &EntryFile, virtual_id: Option<VirtualFileId<'_>>) -> bool 
     match f.stamp {
         EntryStamp::Content { len, modified, digest } => fingerprint(&f.path, len, modified) == Some(digest),
         EntryStamp::Native { len, modified } => FileStamp::native(&f.path) == Some(FileStamp::Native { len, modified }),
-        EntryStamp::Settled { len, modified, changed, number } => std::fs::metadata(&*f.path)
-            .is_ok_and(|md| md.is_file() && FileStamp::of_metadata(&md) == FileStamp::Native { len, modified } && last_change(&md) == Some((changed, number))),
+        EntryStamp::Settled { len, modified, changed, device, number } => std::fs::metadata(&*f.path).is_ok_and(|md| {
+            md.is_file()
+                && FileStamp::of_metadata(&md) == FileStamp::Native { len, modified }
+                && last_change(&md) == Some(NativeChange { changed, device, number })
+        }),
         EntryStamp::Virtual { len, hash } => from_memory() == Some((len, hash)),
         // (a folder at the path is still not a file to read)
         EntryStamp::Missing => !std::fs::metadata(&*f.path).is_ok_and(|m| m.is_file()) && from_memory().is_none(),
     }
 }
 
-/// When the file system last changed the file in any way, and the file's number there.
+/// Follow the opened file even when its path traverses a mount or symlink.
 #[cfg(unix)]
-fn last_change(md: &std::fs::Metadata) -> Option<(i128, u64)> {
+fn last_change(md: &std::fs::Metadata) -> Option<NativeChange> {
     use std::os::unix::fs::MetadataExt;
-    Some((i128::from(md.ctime()) * 1_000_000_000 + i128::from(md.ctime_nsec()), md.ino()))
+    let changed = i128::from(md.ctime()) * 1_000_000_000 + i128::from(md.ctime_nsec());
+    Some(NativeChange { changed, device: md.dev(), number: md.ino() })
 }
 
 #[cfg(not(unix))]
-fn last_change(_: &std::fs::Metadata) -> Option<(i128, u64)> {
+fn last_change(_: &std::fs::Metadata) -> Option<NativeChange> {
     None
 }
 
@@ -374,6 +408,69 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn replay_cannot_validate_two_versions_by_switching_the_path_between_probes() {
+        let source = |digest| EntryFile {
+            path: "input".into(),
+            stamp: EntryStamp::Content { len: 1, modified: None, digest },
+            observed: None,
+        };
+        let a = EntryFiles(vec![source(1)]);
+        let b = EntryFiles(vec![source(2)]);
+        // Even a path that presents the requested version on every visit
+        // cannot satisfy contradictory packets from separate group reads.
+        assert!(!EntryFiles::check_versions([&a, &b].into_iter(), |_| true));
+        assert!(!EntryFiles(vec![source(1), source(2)]).packet_sources());
+        let mut probes = 0;
+        assert!(EntryFiles::check_versions([&a, &a].into_iter(), |_| {
+            probes += 1;
+            true
+        }));
+        assert_eq!(probes, 1);
+        assert!(!EntryFiles::check_versions([&a, &a].into_iter(), |_| false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn switching_filesystems_with_matching_inode_and_times_invalidates_packet_sources() {
+        // Model two mounted copies without requiring a second mount on the test host.
+        fn other_device(md: &std::fs::Metadata) -> Option<NativeChange> {
+            let mut id = last_change(md)?;
+            id.device ^= 1;
+            Some(id)
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("input");
+        std::fs::write(&file, b"original").unwrap();
+        let path = file.to_str().unwrap();
+        let md = std::fs::File::open(path).unwrap().metadata().unwrap();
+        let actual = ReadFile::from_open_file(path, &md, None);
+        let mut other = actual.clone();
+        other.identity = read_identity_with(path, other.stamp, other_device);
+        let mixed: ReadFiles = [actual.clone(), other.clone()].into_iter().collect();
+        assert!(!mixed.is_complete());
+
+        let started = std::time::SystemTime::now();
+        let list = |read| EntryFiles::of(&[read].into_iter().collect(), None).unwrap();
+        assert!(list(actual).settled(started).unwrap().unchanged(None));
+        assert!(list(other.clone()).settled(started).is_none());
+        let sealed = list(other).settled_with(started, other_device).unwrap();
+        let mut bytes = Vec::new();
+        sealed.encode(&mut bytes);
+        let (reopened, _) = EntryFiles::decode(&bytes).unwrap();
+        assert_eq!(reopened, sealed);
+        assert!(!reopened.unchanged(None));
+
+        // A source written before the device was recorded cannot prove a match.
+        let tag = 4 + 4 + path.len();
+        bytes[tag] = 3;
+        let number = bytes.split_off(bytes.len() - 8);
+        bytes.truncate(bytes.len() - 8);
+        bytes.extend(number);
+        assert!(EntryFiles::decode(&bytes).is_none());
+    }
 
     /// A sample list of native, missing and virtual files for the tests.
     fn files() -> ReadFiles {

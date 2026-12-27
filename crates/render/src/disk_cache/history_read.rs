@@ -53,7 +53,7 @@ impl Sources {
             return true;
         }
         // Retained lists have already checked any drops pending at open.
-        if !snapshots.iter().all(|s| s.drops.1.is_empty() && s.files.unchanged(None)) {
+        if snapshots.iter().any(|s| !s.drops.1.is_empty()) || !EntryFiles::unchanged_together(snapshots.iter().map(|s| &s.files)) {
             return false;
         }
         let Ok(queue) = cache.queue.0.lock() else { return false };
