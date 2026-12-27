@@ -42,8 +42,15 @@ impl Pending {
         let count = self.batch.retained().len();
         // The helper always emits ascending ordinals. Reverse playback
         // must enter at the verified tail, never at the first wire picture.
-        let entry = if self.reverse { self.batch.end - 1 } else { self.batch.target };
-        entry == target && count <= slots && count * self.batch.format.bytes() <= room
+        let matches = if self.reverse {
+            target == self.batch.end - 1
+        } else {
+            // Adjacent render requests can reach the reader out of order.
+            // Keep the first picture for the late request. Never wait for a
+            // distant seek or treat a skipped ordinal as a retained frame.
+            target == self.batch.target || (self.batch.step == 1 && count > 1 && target == self.batch.target + 1)
+        };
+        matches && count <= slots && count * self.batch.format.bytes() <= room
     }
 
     pub(super) fn finish(self) -> Pictures {
@@ -77,6 +84,23 @@ mod tests {
 
     fn batch() -> Batch {
         Batch { format: Format { width: 2, height: 2, codec: Codec::Avc, ten: false }, start: 0, target: 4, download: 4, end: 5, step: 1 }
+    }
+
+    #[test]
+    fn adjacent_entry_still_charges_the_complete_dense_window() {
+        let dense = Batch { end: 8, ..batch() };
+        let slots = dense.retained().len();
+        let bytes = slots * dense.format.bytes();
+        let job = Pending::start(dense, false, |_| Ok(Vec::new())).unwrap();
+        assert!(job.matches(5, bytes, slots));
+        assert!(!job.matches(5, bytes - 1, slots));
+        assert!(!job.matches(5, bytes, slots - 1));
+        assert!(!job.matches(6, bytes, slots));
+        let sparse = Pending::start(Batch { step: 2, ..dense }, false, |_| Ok(Vec::new())).unwrap();
+        assert!(!sparse.matches(5, bytes, slots));
+        let reverse = Pending::start(dense, true, |_| Ok(Vec::new())).unwrap();
+        assert!(reverse.matches(7, bytes, slots));
+        assert!(!reverse.matches(6, bytes, slots));
     }
 
     #[test]
