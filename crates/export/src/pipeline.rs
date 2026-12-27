@@ -830,6 +830,7 @@ pub(crate) struct Cx<'a> {
     split_damage: bool,
     covered_holds: bool,
     window_grades: bool,
+    pub(crate) png_census: bool,
     damage_census: bool,
     clip_crop: bool,
     damage_bands: bool,
@@ -1092,6 +1093,9 @@ impl<'a> Cx<'a> {
             split_damage: crate::switch::Exact::SplitDamage.on(),
             covered_holds: crate::switch::Exact::CoveredHolds.on(),
             window_grades: crate::switch::Exact::WindowGrades.on(),
+            png_census: job.output.format == OutputFormat::PngSequence
+                && job.output.output_bits() == 8
+                && std::env::var_os("EFFECTCRAFT_PNG_CENSUS").is_some_and(|v| v == "1"),
             damage_census: std::env::var_os("EFFECTCRAFT_SPLIT_CENSUS").is_some_and(|v| v == "1"),
             damage_bands: crate::switch::Exact::DamageBands.on(),
             clip_crop: job.output.crop.enabled && crate::switch::Exact::Crop.allowed(),
@@ -1992,6 +1996,9 @@ impl<'a> Cx<'a> {
             && let Some(r) = &plain
             && let Some(last) = self.certified_picture(comp, &ks, before.as_ref(), r, input)
         {
+            if self.png_census {
+                crate::sequence_census::emit(format_args!("draw mode=certified frames={} pixels=[]", ks.len()));
+            }
             let out = vec![Arc::clone(&last.picture); ks.len()];
             *held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(last);
             self.phases.add(Stage::Render, t);
@@ -2157,6 +2164,29 @@ impl<'a> Cx<'a> {
             self.phases.add(Stage::Render, t);
             render(ks_new).await.into_iter().map(|picture| Some(Drawn::Whole(picture))).collect()
         };
+        if self.png_census {
+            let mode = if renderer.is_some() {
+                "checked"
+            } else if plain.is_some() {
+                "backoff"
+            } else {
+                "unavailable"
+            };
+            let area = |r: &PxRect| u64::from(r.x1 - r.x0) * u64::from(r.y1 - r.y0);
+            let pixels: Vec<_> = draw
+                .iter()
+                .zip(&drawn)
+                .filter_map(|((k, _), result)| {
+                    let count = match result.as_ref()? {
+                        Drawn::Whole(_) => u64::from(w) * u64::from(h),
+                        Drawn::Part(rect, _) => area(rect),
+                        Drawn::Parts(parts) => parts.iter().map(|(rect, _)| area(rect)).sum(),
+                    };
+                    Some((*k, count))
+                })
+                .collect();
+            crate::sequence_census::emit(format_args!("draw mode={mode} frames={} pixels={pixels:?}", ks.len()));
+        }
         let mut drawn = drawn.into_iter();
         let mut history = T::History::default();
         let (mut last, files) = before.map(|b| (b.picture, b.files)).unzip();

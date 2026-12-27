@@ -1,0 +1,93 @@
+"""Synthetic traces model execution paths, never export benchmarks."""
+
+import unittest
+
+from png_census import analyze, cover, events
+
+
+def batch(first, end, reps, ns, *, carry=0, disk=0, shared=False):
+    held = end - first - len(reps) - disk - carry
+    parts = "enabled" if shared else "renderer_or_layout"
+    return (f"png_census batch first={first} end={end} ns={ns} skipped=0 disk={disk} recent=0 "
+            f"carry={carry} held={held} proof=eligible unknown=0 parts={parts} slot=none "
+            f"rgba=0 matte=0 renderer=Some(Cpu) reps={reps}")
+
+
+def score(frames, *lines):
+    done = f"png_census done total={len(frames)} ns=100 width=4 height=4 gpu_attached=true disk_configured=true disk_active=true"
+    return analyze(list(events([*lines, done])), frames)
+
+
+class Census(unittest.TestCase):
+    def test_dense_and_held_have_no_residual_even_at_opposite_repeat_rates(self):
+        for frames, reps in [("abcd", [0, 1, 2, 3]), ("aaaa", [0])]:
+            report = score(frames, batch(0, 4, reps, 90))
+            self.assertEqual(report["verdict"], "kill_principal")
+            self.assertFalse(report["candidate_batch_ns"])
+
+    def test_mixed_batch_charged_once_including_cross_boundary_repeat(self):
+        for ns, verdict in [(24, "kill_principal"), (25, "insufficient_alone"),
+                            (40, "insufficient_alone"), (41, "needs_ablation")]:
+            report = score("aaab", batch(0, 1, [0], 20), batch(1, 4, [1, 2, 3], ns))
+            self.assertEqual(report["verdict"], verdict)
+            self.assertEqual(report["candidate_batch_ns"], ns)
+
+    def test_carried_file_can_still_request_partial_pixels(self):
+        draw = "png_census draw mode=checked frames=2 pixels=[(1, 3), (2, 16)]"
+        report = score("aab", batch(0, 1, [0], 10), draw,
+                       batch(1, 3, [2], 60, carry=1, shared=True))
+        counts = report["counts"]
+        self.assertGreater(counts["repeat_requested_px"], 0)
+        self.assertLess(counts["repeat_requested_px"], counts["requested_px"])
+        self.assertFalse(counts["repeat_representatives"])
+        self.assertEqual(report["verdict"], "needs_ablation")
+
+    def test_disk_and_period_do_not_count_as_redraws(self):
+        report = score("aabaab", batch(0, 3, [0, 2], 80, disk=1),
+                       "png_census cycle first=3 end=6")
+        self.assertEqual(report["verdict"], "kill_principal")
+        self.assertGreater(report["counts"]["avoided_request_px"], report["counts"]["requested_px"])
+
+    def test_missing_damage_gaps_and_impossible_wall_withhold_verdict(self):
+        for row in [batch(0, 2, [0], 90, shared=True), batch(1, 2, [1], 50),
+                    batch(0, 2, [0, 1], 101), batch(0, 2, [1, 1], 50)]:
+            with self.assertRaises(ValueError):
+                score("aa", row)
+        with self.assertRaises(ValueError):
+            analyze(list(events([batch(0, 2, [0], 50)])), "aa")
+
+    def test_layer_visits_distinguish_unobserved_from_declined(self):
+        self.assertIsNone(cover(["unrelated logger"]))
+        result = cover(["TRACE [worker] effectcraft_cover: " + msg for msg in [
+            "cpu_cover job=Some(1) comp=1 tick=2 candidates=3 overwritten=1 solid=1",
+            "GPU visible=2 hidden=0 solid=0",
+            "cpu_nested_trim job=None before=16 after=4",
+            "cpu_matte outcome=provider_limited frame=16 pixels=4",
+            "cpu_blur outcome=no_matching_predecessor",
+        ]])
+        self.assertGreater(result["cpu_cover.hidden_layers"], result["cpu_cover.hidden"])
+        self.assertTrue(result["GPU.no_cover"])
+        self.assertGreater(result["nested_trim_px"], 0)
+        self.assertGreater(result["matte_outside_body_px"], 0)
+        self.assertNotIn("blur_reused_px", result)
+
+    def test_return_after_cut_only_moves_unlimited_history_ceiling(self):
+        report = score("abab", batch(0, 2, [0, 1], 30), batch(2, 4, [2, 3], 50))
+        self.assertEqual(report["verdict"], "kill_principal")
+        self.assertGreater(report["unlimited_history_batch_share"], report["candidate_batch_share"])
+
+    def test_repeated_trials_and_different_cache_regimes_do_not_promote_a_path(self):
+        from png_corpus import summarize
+
+        cold = dict(score("aa", batch(0, 2, [0], 50)), scene="title", regime="cold", layers=None)
+        warm = dict(cold, scene="grid", regime="iterative")
+        groups = list(summarize([cold, cold, warm]))
+        self.assertTrue(all("held" in group["below_two_observed"] for group in groups))
+        together, = summarize([cold, dict(warm, regime="cold")])
+        self.assertNotIn("held", together["below_two_observed"])
+
+    def test_encode_hit_is_still_a_render_request(self):
+        row = batch(0, 2, [0, 1], 60).replace("slot=none", "slot=rgba").replace("rgba=0", "rgba=1")
+        result = score("aa", row)
+        self.assertEqual(result["counts"]["rgba_miss"], result["counts"]["rgba"])
+        self.assertGreater(result["counts"]["repeat_draw_requests"], 0)
