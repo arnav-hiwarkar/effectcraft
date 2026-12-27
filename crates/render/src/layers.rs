@@ -1442,8 +1442,8 @@ impl<'a> Renderer<'a> {
         // An unmasked adjustment solid is white in every channel. Prove
         // coverage using the source grid before allocating its pixel plane.
         // Reuse even a failed placement so expressions run just once.
-        let prepared = if let Some((m, kind)) = track
-            && layer.switches.adjustment
+        let prepared = if layer.switches.adjustment
+            && (track.is_some() || (self.opts.backend == crate::Backend::Cpu && !layer.is_3d() && layer.track_matte.is_none()))
             && !layer.blend_mode.is_stencil()
             // Only the pointwise path intersects every write with the
             // clip, including the implicit unit exterior of an inverse.
@@ -1457,10 +1457,15 @@ impl<'a> Renderer<'a> {
             let placement = self.window_placement(ctx, layer, window);
             if let [matrix] = placement.matrices.as_slice()
                 && matrix.0[2] == [0.0, 0.0, 1.0]
-                && covers_canvas(matrix, window.size, size)
             {
-                let landing = self.matte_landing(ctx, m, size);
-                return Some(Coverage::on_white(landing, kind, size));
+                if let Some((m, kind)) = track {
+                    if covers_canvas(matrix, window.size, size) {
+                        let landing = self.matte_landing(ctx, m, size);
+                        return Some(Coverage::on_white(landing, kind, size));
+                    }
+                } else if whole_pixel_shift(matrix) {
+                    return Some(Coverage::white_rect([matrix.0[0][2], matrix.0[1][2]], window.size, size));
+                }
             }
             Some(placement)
         } else {
@@ -1937,6 +1942,20 @@ pub(crate) struct Coverage {
 impl Coverage {
     fn placed(image: Image, x: u32, y: u32) -> Self {
         Self { image, x, y, opaque_extent: None }
+    }
+
+    /// A whole-pixel translation has no partially covered edge samples.
+    /// Store only the unit exterior, with no patch to read or multiply.
+    fn white_rect([x, y]: [f64; 2], [w, h]: [u32; 2], (width, height): (u32, u32)) -> Self {
+        let axis = |start: f64, len: u32, limit: u32| {
+            let clip = |v: f64| v.clamp(0.0, f64::from(limit)) as u32;
+            (clip(start), clip(start + f64::from(len)))
+        };
+        let (x0, x1) = axis(x, w, width);
+        let (y0, y1) = axis(y, h, height);
+        let mut coverage = Self::placed(Image::new(0, 0), 0, 0);
+        coverage.opaque_extent = Some(color::PxRect { x0, y0, x1, y1 });
+        coverage
     }
 
     /// The provider itself can become the coverage buffer.

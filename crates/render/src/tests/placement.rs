@@ -2006,3 +2006,40 @@ fn a_damage_request_excludes_a_distant_blur_but_keeps_its_halo() {
         assert_eq!(r.comp_frame_cpu(cid, Tick::ZERO).data, expected.data);
     }
 }
+
+#[test]
+fn translated_adjustment_matches_dense_coverage_without_a_white_plane() {
+    let (mut p, cid, comp) = setup();
+    let mut point = solid(&mut p, &comp, [0.0; 3], 80, 40);
+    point.switches.adjustment = true;
+    point.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(63.0);
+    let mut spatial = point.clone();
+    add_effect_200(&mut p, &mut point, "ec.channel.invert", &[]);
+    add_effect_200(&mut p, &mut spatial, "ec.blur.gaussian", &[("blurriness", Value::Scalar(4.0))]);
+    let inert = build::mask(&mut Ids(&mut p.next_id), "Mask", ShapePath::rect([4.0, 6.0], 2.0, 3.0), MaskMode::None, [0; 3]);
+    p.comp_mut(cid).unwrap().layers.push(point.clone());
+    let renderer = Renderer::new(&p, &NoFootage, RenderOpts { backend: crate::Backend::Cpu, ..Default::default() });
+    let ctx = renderer.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+    let mut backdrop = crate::Image::new(200, 100);
+    for (i, px) in backdrop.data.iter_mut().enumerate() {
+        *px = [(i % 97) as f32 / 200.0, 0.2, 0.4, 0.7];
+    }
+    for layer in [&mut point, &mut spatial] {
+        for (x, y) in [(15.0, 8.0), (181.0, 95.0), (100.0, 50.0), (-100.0, 20.0), (15.25, 50.0)] {
+            layer.props.prop_mut("transform/position").unwrap().value = Value::Vec3([x, y, 0.0]);
+            let coverage = renderer.make_adjustment_matte(&ctx, layer, (200, 100)).unwrap();
+            assert_eq!(coverage.image.data.capacity() == 0, x.fract() == 0.0);
+            let mut reference = layer.clone();
+            reference.props.sub_mut("masks").unwrap().children.push(inert.clone().into());
+            for mode in [BlendMode::Normal, BlendMode::Screen] {
+                layer.blend_mode = mode;
+                reference.blend_mode = mode;
+                let (mut actual, mut expected) = (backdrop.clone(), backdrop.clone());
+                renderer.draw_layer(&ctx, layer, &mut actual, false);
+                renderer.draw_layer(&ctx, &reference, &mut expected, false);
+                assert_eq!(expected != backdrop, x > 0.0);
+                assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{mode:?} at {x}, {y}");
+            }
+        }
+    }
+}
