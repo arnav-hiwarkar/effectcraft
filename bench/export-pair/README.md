@@ -333,3 +333,9 @@ scene. Raw still packs and writes frames, so subtracting its time from a
 codec run does not isolate encode time. The suite has no warm reuse,
 hardware, cuts-only or PNG path. Use `--codecs-only` only when the raw
 controls are deliberately out of scope.
+
+The extra columns show median process milliseconds on each side, the
+minimum and maximum paired process speedup, and the largest candidate
+file size divided by its paired baseline size. A size ratio above one
+means growth. Compare the range with the median before interpreting a
+short run on a shared host.

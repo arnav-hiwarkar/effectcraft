@@ -56,6 +56,16 @@ def paired_ratios(pairs):
             for metric in ("wall_s", "process_s", "max_rss_kib")}
 
 
+def delivery_metrics(pairs):
+    """Include startup and pair spread so a noisy short export is visible."""
+    if any(type(r.get("size")) is not int or r["size"] <= 0 for group in pairs for r in group):
+        raise ValueError("invalid output size")
+    times = [median(r["process_s"] for r in group) * 1000 for group in pairs]
+    ratios = [a["process_s"] / b["process_s"] for a, b in zip(*pairs, strict=True)]
+    growth = max(b["size"] / a["size"] for a, b in zip(*pairs, strict=True))
+    return (*times, min(ratios), max(ratios), growth)
+
+
 def aggregate(verdicts):
     # One vote per complete case. No subset scores when a decoder or trial failed.
     if not verdicts or any(pairs is None for _, _, pairs in verdicts):
@@ -81,15 +91,20 @@ def main():
     cases = selected_cases(args)
     rows = [json.loads(line) for line in args.receipts.read_text().splitlines()]
     verdicts = list(summarize(rows, cases, args.baseline, args.candidate, args.repeat))
-    print("scene codec width height frames verdict base_ms head_ms paired_speedup base_peak_MiB head_peak_MiB process_ratio rss_ratio")
+    columns = "base_ms head_ms paired_speedup base_peak_MiB head_peak_MiB process_ratio rss_ratio"
+    if args.delivery:
+        columns += " base_process_ms head_process_ms process_ratio_min process_ratio_max max_head_over_base_bytes"
+    print("scene codec width height frames verdict", columns)
     for case, status, pairs in verdicts:
         if pairs is None:
-            print(*case, status, "- - - - - - -")
+            print(*case, status, *(["-"] * len(columns.split())))
             continue
         times = [median(r["wall_s"] * 1000 for r in group) for group in pairs]
         ratios = paired_ratios(pairs)
         peaks = [max(r["max_rss_kib"] for r in group) / 1024 for group in pairs]
         metrics = [*times, ratios["wall_s"], *peaks, ratios["process_s"], ratios["max_rss_kib"]]
+        if args.delivery:
+            metrics.extend(delivery_metrics(pairs))
         print(*case, status, *(f"{number:.3f}" for number in metrics))
     summary = aggregate(verdicts)
     if not summary:

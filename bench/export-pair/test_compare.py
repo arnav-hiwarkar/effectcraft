@@ -1,7 +1,7 @@
 """Checks for false speedups caused by incomplete pairs or silent output changes."""
 import unittest
 
-from compare import aggregate, summarize
+from compare import aggregate, delivery_metrics, summarize
 from run import SMOKE
 
 
@@ -38,6 +38,18 @@ class Pairs(unittest.TestCase):
         self.assertEqual(summary["wall_s"][1:], (other, 0.25))
         self.assertEqual(summary["max_rss_kib"][1], self.case)
         self.assertFalse(aggregate(rows + [(SMOKE[2], "INCOMPLETE", None)]))
+
+    def test_delivery_keeps_slow_pair_and_size_spike_visible(self):
+        base = [dict(self.base, size=100, process_s=t) for t in (1, 4, 8)]
+        head = [dict(self.head, size=n, process_s=2) for n in (100, 120, 90)]
+        before, after, low, high, growth = delivery_metrics([base, head])
+        self.assertGreater(before, after)
+        self.assertLess(low, 1)
+        self.assertGreater(high, 1)
+        self.assertAlmostEqual(growth, 1.2)
+        head[1]["size"] = 0
+        with self.assertRaises(ValueError):
+            delivery_metrics([base, head])
 
     def test_bad_metrics_cannot_improve_the_score(self):
         for changes in (dict(process_s=float("nan")), dict(max_rss_kib=-1), dict(threads=0)):
