@@ -9,6 +9,9 @@ use std::time::Duration;
 use super::{BLOCK_ID, Device, EncodeOpen, VideoError};
 use crate::blocklist;
 
+#[cfg(target_os = "linux")]
+mod drm;
+
 pub(super) fn setting(cmd: &Command, name: &str) -> Option<OsString> {
     match cmd.get_envs().find(|(key, _)| *key == name) {
         Some((_, value)) => value.map(OsString::from),
@@ -44,6 +47,8 @@ fn executable(path: &Path, key: &mut DefaultHasher) {
 
 pub(super) struct Adapter {
     installation: String,
+    #[cfg(target_os = "linux")]
+    render_node: Option<OsString>,
     settings: u64,
 }
 
@@ -69,7 +74,12 @@ impl Adapter {
         for name in ["EFFECTCRAFT_HW_RATE", "EFFECTCRAFT_HW_BFRAMES", "EFFECTCRAFT_NVENC_TRIAL", "EFFECTCRAFT_VAAPI_ASYNC", "EFFECTCRAFT_VT_ASYNC_DEPTH"] {
             setting(cmd, name).hash(&mut key);
         }
-        Ok(Self { installation, settings: key.finish() })
+        Ok(Self {
+            installation,
+            #[cfg(target_os = "linux")]
+            render_node: setting(cmd, "EFFECTCRAFT_HW_RENDER_NODE"),
+            settings: key.finish(),
+        })
     }
 
     pub fn launch_id(&self) -> &str {
@@ -79,6 +89,18 @@ impl Adapter {
     pub fn check(&self, version: &str, device: &Device, open: &EncodeOpen, budget: Duration) -> Result<Probe, VideoError> {
         let mut key = DefaultHasher::new();
         (&self.installation, version, &device.api, &device.id, &device.driver).hash(&mut key);
+        // A generic bridge hello can identify only the API. Manual probes
+        // still work without sysfs, but cannot qualify automatic selection.
+        #[cfg(target_os = "linux")]
+        let identified = if device.api.eq_ignore_ascii_case("qsv") || device.api.eq_ignore_ascii_case("vaapi") {
+            let identity = self.render_node.as_deref().and_then(drm::identity);
+            identity.hash(&mut key);
+            identity.is_some()
+        } else {
+            true
+        };
+        #[cfg(not(target_os = "linux"))]
+        let identified = true;
         let block_id = format!("{BLOCK_ID}-device-{:016x}", key.finish());
         if blocklist::video_blocked(&block_id) {
             return Err(VideoError::DeviceBlocked);
@@ -91,14 +113,14 @@ impl Adapter {
             blocklist::ProbeFailure::Unsupported => VideoError::CachedUnsupported,
             blocklist::ProbeFailure::TimedOut(_) => VideoError::CachedTimeout,
         })?;
-        Ok(Probe { block_id, plan, settings: key.finish() })
+        Ok(Probe { block_id, plan, settings: identified.then_some(key.finish()) })
     }
 }
 
 pub(super) struct Probe {
     pub block_id: String,
     pub plan: blocklist::ProbeTicket,
-    settings: u64,
+    settings: Option<u64>,
 }
 
 impl Probe {
@@ -120,7 +142,7 @@ impl Probe {
             return None;
         }
         let mut key = DefaultHasher::new();
-        (generation, self.settings, frames).hash(&mut key);
+        (generation, self.settings?, frames).hash(&mut key);
         Some(key.finish())
     }
 }
