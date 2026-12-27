@@ -712,6 +712,11 @@ impl<'a> VideoHelper<'a> {
         if !self.state.is_empty() {
             return Err(VideoError::Request("a video job is already open on this helper: finish or cancel it first".into()));
         }
+        // The two strings alone cannot fit, even before JSON escaping.
+        // Reject them before capability errors copy either into a diagnostic.
+        if p.device.len().saturating_add(p.profile.len()) >= MAX_LINE {
+            return Err(VideoError::Request("the video open does not fit a control line".into()));
+        }
         let picture =
             PictureLayout::new(p.codec, &p.profile, p.width, p.height).map_err(|message| VideoError::Job { code: ErrorCode::Unsupported, message })?;
         let in_len = picture.len;
