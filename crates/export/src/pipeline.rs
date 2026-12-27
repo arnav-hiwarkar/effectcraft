@@ -670,6 +670,8 @@ pub(crate) struct Cx<'a> {
     pub(crate) splice_replay: bool,
     sparse_tiles: bool,
     split_damage: bool,
+    covered_holds: bool,
+    window_grades: bool,
     damage_census: bool,
     clip_crop: bool,
     cpu_sink: bool,
@@ -914,6 +916,8 @@ impl<'a> Cx<'a> {
             gop_holds: Default::default(),
             sparse_tiles: crate::switch::Exact::Tiles.on(),
             split_damage: crate::switch::Exact::SplitDamage.on(),
+            covered_holds: crate::switch::Exact::CoveredHolds.on(),
+            window_grades: crate::switch::Exact::WindowGrades.on(),
             damage_census: std::env::var_os("EFFECTCRAFT_SPLIT_CENSUS").is_some_and(|v| v == "1"),
             clip_crop: job.output.crop.enabled && crate::switch::Exact::Crop.allowed(),
             retained_gop_picture: Mutex::default(),
@@ -1357,6 +1361,7 @@ impl<'a> Cx<'a> {
         r.job = self.job.options.strict_footage.then_some(self.number);
         if on == crate::JobRenderer::Cpu {
             r.effect_plan = self.effect_plan.as_ref();
+            r.fuse_window_grades = self.window_grades;
         }
         r.object_matte_warning = self.job.options.object_matte_warning.or(Some(&self.object_matte_warning));
         r
@@ -1589,7 +1594,25 @@ impl<'a> Cx<'a> {
     /// The runs of consecutive frames of `ks` that show one picture, with its key.
     pub fn runs(&self, comp: &Comp, ks: &[u64]) -> Vec<(Option<u64>, Vec<u64>)> {
         use rayon::prelude::*;
-        let keys: Vec<Option<u64>> = ks.par_iter().map(|k| self.held_key(comp, *k)).collect();
+        // Restrict this proof to render runs. Keep preflight, rate-control
+        // hints and cross-edit identities on their existing paths.
+        let cover = (self.covered_holds
+            && self.job.options.strict_footage
+            && self.frame_times.is_none()
+            && self.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu))
+        .then(|| self.renderer_on(crate::JobRenderer::Cpu));
+        let keys: Vec<_> = ks
+            .par_iter()
+            .map(|&k| {
+                if let Some(r) = &cover
+                    && let FrameSample::Progressive(t) = self.job.settings.sample(comp, k)
+                    && let Some(key) = r.covered_hold_key(self.job.comp, t)
+                {
+                    return Some(key);
+                }
+                self.held_key(comp, k)
+            })
+            .collect();
         let mut runs: Vec<(Option<u64>, Vec<u64>)> = Vec::with_capacity(ks.len());
         for (k, key) in ks.iter().zip(keys) {
             match runs.last_mut() {
