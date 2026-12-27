@@ -126,7 +126,8 @@ fn radial_shadow(ctx: &EffectCtx, mut b: Buf) -> Buf {
         b.pad((grow + soft * 1.5).ceil() as u32 + 1);
     }
     let l = b.to_px(lp0);
-    let src = b.img.clone();
+    let src = &b.img;
+    let blur = soft > 0.0;
     let mut sh = Image::new(src.width, src.height);
     sh.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
@@ -136,19 +137,16 @@ fn radial_shadow(ctx: &EffectCtx, mut b: Buf) -> Buf {
             let mut a = if glass { (sa * (1.0 - sa) * 4.0).clamp(0.0, 1.0) } else { sa };
             a *= opacity * color[3];
             let c = [color[0] + (sc[0] - color[0]) * influence, color[1] + (sc[1] - color[1]) * influence, color[2] + (sc[2] - color[2]) * influence];
-            *px = premul(c, a);
+            let shadow = premul(c, a);
+            // Only a blur needs the uncomposited shadow as an intermediate.
+            *px = if only || blur { shadow } else { over(src.data[y as usize * src.width as usize + x], shadow) };
         }
     });
-    if soft > 0.0 {
+    if blur {
         sh = gaussian_blur(&sh, soft * 0.5, soft * 0.5, false);
-    }
-    if !only {
-        sh.data.par_iter_mut().zip(src.data.par_iter()).for_each(|(s, o)| {
-            let kk = 1.0 - o[3];
-            for c in 0..4 {
-                s[c] = o[c] + s[c] * kk;
-            }
-        });
+        if !only {
+            sh.data.par_iter_mut().zip(&src.data).for_each(|(s, &o)| *s = over(o, *s));
+        }
     }
     b.img = sh;
     b
