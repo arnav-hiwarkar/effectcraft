@@ -529,6 +529,31 @@ fn avc_trim_keeps_complete_groups_and_drains_both_edges_in_display_order() {
         assert!(displayed.iter().map(|p| p.pts).eq(range.map(|i| i as i64 * rate.den)));
     }
 
+    // Start one picture before an IDR. The first fragment cannot stand
+    // alone, so encode [2,7) and preserve the two later groups verbatim.
+    let edge = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(2), end: rate.tick_of(12) }, ..settings.clone() };
+    let edited = job(&p, id, &pool, &edge, &output, path);
+    let report = block_on(clip.export(&edited, &mut |_| true)).unwrap();
+    assert!(report.timing.encoder.contains("5 samples copied, 5 re-encoded"));
+    let edge_bytes = std::fs::read(&dest).unwrap();
+    let edge_movie = open(edge_bytes.as_slice()).unwrap();
+    let track = &edge_movie.tracks[0];
+    let CodecConfig::Avc(config) = &track.entries[0].codec else { panic!("expected AVC") };
+    let mut decoder = Decoder::with_threads(1);
+    decoder.configure_avcc(&config.to_bytes()).unwrap();
+    let mut displayed = Vec::new();
+    for (i, sample) in track.samples.iter().enumerate() {
+        assert_eq!(sample.is_sync, matches!(i, 0 | 5 | 7));
+        let packet = edge_movie.read_sample(edge_bytes.as_slice(), 0, i).unwrap();
+        if i >= 5 {
+            assert_eq!(packet, source.read_sample(original.as_ref(), 0, i + 2).unwrap());
+        }
+        displayed.extend(decoder.decode(&packet, sample.pts + track.edit_offset).unwrap());
+    }
+    displayed.extend(decoder.flush());
+    assert!(decoder.take_error().is_none());
+    assert!(displayed.iter().map(|p| p.pts).eq((0..10).map(|i| i * rate.den)));
+
     let other = OutputModule { h264_preset: H264Preset::Speed, ..output.clone() };
     let changed = job(&p, id, &pool, &trim, &other, path);
     let report = block_on(clip.export(&changed, &mut |_| true)).unwrap();
@@ -603,6 +628,19 @@ fn avc_assembly_uses_the_right_source_even_when_adjacent_sample_numbers_match() 
         for src in range {
             assert_eq!(output_movie.read_sample(bytes.as_slice(), 0, dst).unwrap(), movie.read_sample(input.as_ref(), 0, src).unwrap());
             dst += 1;
+        }
+    }
+    // Either registration can stand alone. An unregistered shot remains
+    // ordinary footage even when it precedes the first registered layer.
+    for (item, receipt) in [(a, "9 samples copied, 6 re-encoded"), (b, "6 samples copied, 9 re-encoded")] {
+        let partial = BTreeMap::from([(item, sources[&item].clone())]);
+        let report = block_on(AvcIntermediate::export_assembly(&target, &partial, &mut |_| true)).unwrap();
+        assert!(report.timing.encoder.contains(receipt));
+        let partial_bytes = std::fs::read(&path).unwrap();
+        let result = open(partial_bytes.as_slice()).unwrap();
+        assert_eq!(result.tracks[0].samples.len(), dst);
+        for i in (0..dst).filter(|i| (3..9).contains(i) == (item == b)) {
+            assert_eq!(result.read_sample(partial_bytes.as_slice(), 0, i).unwrap(), output_movie.read_sample(bytes.as_slice(), 0, i).unwrap());
         }
     }
     // Preserve both the duration and the number of complete groups while
