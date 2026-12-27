@@ -45,7 +45,7 @@ PREVIOUS = list(ORIGINAL) + list(EXTRA)
 BEFORE_MATTES = PREVIOUS + list(expression_scenes.EXPRESSION_SCENES)
 BEFORE_ADJUSTMENTS = BEFORE_MATTES + list(expression_scenes.MATTE_SCENES)
 require(list(ORIGINAL) == list(FRAMES) == census.CORPUS and not EXTRA.keys() & FRAMES.keys()
-        and not expression_scenes.SCENES.keys().intersection(PREVIOUS),
+        and expression_scenes.SCENES.keys().isdisjoint(PREVIOUS),
         "unexpected pinned corpus")
 EXTRA.update(expression_scenes.SCENES)
 FRAMES.update({name: frames for name, (frames, _) in EXTRA.items()})
