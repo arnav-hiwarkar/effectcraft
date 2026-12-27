@@ -1,114 +1,165 @@
-//! Hold one immutable, verified MP4 group for a run of identical reads.
-//! The caller still establishes the action, interval and sealed size for
-//! every destination. Mux consumers get independent owned packet buffers.
+//! Reuse verified MP4 groups for a hold or an alternating pair. The caller
+//! establishes the action, interval and sealed size for every destination.
+//! Mux consumers get independent owned packet buffers.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use effectcraft_render::memory::MemoryHolder;
 
-use super::{EncodedPacket, EncodedUnit, GroupMissStage, Ordering, Read, Stream, lock};
+use super::{EncodedPacket, EncodedUnit, GroupMissStage, MAX_PIECE, Ordering, Read, Stream, lock};
 use crate::reuse::Reservation;
 
-const LIMIT: usize = 4 << 20;
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Identity {
+    stream: u128,
+    key: u128,
+    bytes: u64,
+    packets: usize,
+    repeated: bool,
+}
 
-#[derive(Default)]
-pub(super) struct Slot {
-    previous: Option<(u128, bool)>,
-    held: Option<Box<Held>>,
+struct Candidate {
+    identity: Identity,
+    held: Option<Held>,
+}
+
+// None lends the entire allowance to one reader. Overlapping readers can
+// still use the ordinary verified read without borrowing a second allowance.
+pub(super) struct Slot(Option<Vec<Candidate>>);
+
+impl Default for Slot {
+    fn default() -> Self {
+        Self(Some(Vec::new()))
+    }
 }
 
 struct Held {
-    identity: (u128, bool),
     unit: EncodedUnit,
     proof: usize,
-    bytes: u64,
     generation: u64,
     writes: u64,
-    _reservation: Arc<dyn MemoryHolder>,
+    reservation: Arc<dyn MemoryHolder>,
 }
 
-// Retention is optional. Refuse allocation failure before exposing any
-// part of a new copy, and never move data out of the retained packets.
-fn duplicate(unit: &EncodedUnit) -> Option<EncodedUnit> {
+fn stopped(stop: Option<&AtomicBool>) -> bool {
+    stop.is_some_and(|stop| stop.load(Ordering::Relaxed))
+}
+
+// Match the disk reader's cancellation granularity for large packets.
+// Never move a payload out of the immutable copy.
+fn duplicate(unit: &EncodedUnit, stop: Option<&AtomicBool>) -> Option<EncodedUnit> {
     let mut packets = Vec::new();
     packets.try_reserve_exact(unit.packets.len()).ok()?;
     for p in &unit.packets {
         let mut data = Vec::new();
         data.try_reserve_exact(p.data.len()).ok()?;
-        data.extend_from_slice(&p.data);
+        if stop.is_some() {
+            for chunk in p.data.chunks(64 << 10) {
+                if stopped(stop) {
+                    return None;
+                }
+                data.extend_from_slice(chunk);
+            }
+        } else {
+            data.extend_from_slice(&p.data);
+        }
         packets.push(EncodedPacket { key: p.key, offset: p.offset, after: p.after, data });
     }
     Some(EncodedUnit { packets })
 }
 
 impl Held {
-    fn funded(stream: &Stream, unit: &EncodedUnit) -> Option<Arc<dyn MemoryHolder>> {
-        let storage = unit.packets.capacity().checked_mul(size_of::<EncodedPacket>())?.checked_add(size_of::<Self>())?;
+    fn funded(stream: &Stream, unit: &EncodedUnit, retained: usize) -> Option<Arc<dyn MemoryHolder>> {
+        let storage = unit.packets.capacity().checked_mul(size_of::<EncodedPacket>())?.checked_add(size_of::<Candidate>())?;
         let bytes = unit.packets.iter().try_fold(storage, |sum, p| sum.checked_add(p.data.capacity()))?;
-        if bytes > LIMIT || stream.cx.free_memory().is_some_and(|free| bytes as u64 > free / 2) {
+        let budget = stream.cx.options.cache_budget.unwrap_or(MAX_PIECE).min(MAX_PIECE);
+        let remaining = budget.checked_sub(retained)?;
+        if bytes > remaining || stream.cx.free_memory().is_some_and(|free| (bytes + retained) as u64 > free / 2) {
             return None;
         }
-        Reservation::admit(bytes, stream.cx.options.cache_budget)
+        Reservation::admit(bytes, Some(remaining))
     }
 
-    fn replay(&self, stream: &Stream, read: Read, repeated: bool) -> Option<EncodedUnit> {
+    fn replay(&self, stream: &Stream, identity: Identity) -> Option<EncodedUnit> {
         let kept = stream.kept;
         let cache = kept.cache;
-        if (read.key, repeated) != self.identity || read.bytes != self.bytes || read.packets != self.unit.packets.len() || cache.is_dropping() {
+        let current = || cache.drop_generation() == self.generation && cache.stats().writes == self.writes && !cache.is_dropping();
+        // A write may replace the same address at the same size. Check
+        // before allocating and again after the copy and source checks.
+        if !current() {
             return None;
         }
-        let copy = duplicate(&self.unit)?;
+        let copy = duplicate(&self.unit, stream.cx.job.options.stop)?;
         {
             let proofs = lock(&kept.segments);
             let sources = proofs.snapshots.get(self.proof)?;
-            if (repeated && !sources.matches_files(proofs.originals.get(&read.key)?)) || !sources.unchanged(cache) {
+            if (identity.repeated && !sources.matches_files(proofs.originals.get(&identity.key)?)) || !sources.unchanged(cache) {
                 return None;
             }
         }
-        // A write can replace the same key at the same size. The counter is
-        // only a reason to reread. Authority comes from the original proof.
-        if cache.drop_generation() != self.generation || cache.stats().writes != self.writes || cache.is_dropping() || !kept.replay_valid_revision() {
-            return None;
-        }
-        Some(copy)
+        (current() && kept.replay_valid_revision()).then_some(copy)
     }
 }
 
-pub(super) fn read(stream: &Stream, read: Read, repeated: bool) -> Result<EncodedUnit, GroupMissStage> {
-    let kept = stream.kept;
-    let identity = (read.key, repeated);
-    let (seen, held) = {
-        let mut proofs = lock(&kept.segments);
-        (proofs.hold.previous.replace(identity) == Some(identity), proofs.hold.held.take())
-    };
-    // A single movie reader advances the stream. Drop the previous payload
-    // and its reservation before loading or funding a different one.
-    if !seen {
-        drop(held);
-        return stream.buffered_group_with_proof(read, repeated).map(|(unit, _)| unit);
-    }
-    let stopped = || stream.cx.job.options.stop.is_some_and(|stop| stop.load(Ordering::Relaxed));
-    if stopped() {
-        return Err(GroupMissStage::Read);
-    }
-    if let Some(held) = held
-        && let Some(unit) = held.replay(stream, read, repeated)
-    {
-        if stopped() {
-            return Err(GroupMissStage::Read);
+fn load(recent: &mut Vec<Candidate>, stream: &Stream, read: Read, repeated: bool) -> Result<EncodedUnit, GroupMissStage> {
+    let identity = Identity { stream: stream.key, key: read.key, bytes: read.bytes, packets: read.packets, repeated };
+    recent.retain(|c| c.identity.stream == identity.stream && (c.identity.key != identity.key || c.identity == identity));
+    let disk = || stream.buffered_group_with_proof(read, repeated);
+    let Some(index) = recent.iter().position(|c| c.identity == identity) else {
+        // A first occurrence costs only a hint. Forget the oldest address
+        // before reading any payload for a third group.
+        if recent.len() == 2 {
+            recent.remove(0);
         }
-        lock(&kept.segments).hold.held = Some(held);
+        let (unit, _) = disk()?;
+        if recent.try_reserve_exact(1).is_ok() {
+            recent.push(Candidate { identity, held: None });
+        }
+        return Ok(unit);
+    };
+    let stop = stream.cx.job.options.stop;
+    if let Some(held) = recent.remove(index).held
+        && let Some(unit) = held.replay(stream, identity)
+    {
+        recent.push(Candidate { identity, held: Some(held) });
         return Ok(unit);
     }
-    let generation = kept.cache.drop_generation();
-    let writes = kept.cache.stats().writes;
-    let (unit, proof) = stream.buffered_group_with_proof(read, repeated)?;
-    if let Some(reservation) = Held::funded(stream, &unit)
-        && let Some(copy) = duplicate(&unit)
+    if stopped(stop) {
+        return Err(GroupMissStage::Read);
+    }
+    let cache = stream.kept.cache;
+    let generation = cache.drop_generation();
+    let writes = cache.stats().writes;
+    let (unit, proof) = disk()?;
+    // At most one other entry survives removal. Charge its actual retained
+    // capacity before reserving another payload, including on alternating reads.
+    let retained = recent.first().and_then(|c| c.held.as_ref()).map_or(0, |held| held.reservation.bytes());
+    if let Some(reservation) = Held::funded(stream, &unit, retained)
+        && let Some(copy) = duplicate(&unit, stop)
     {
-        let held = Held { identity, unit, proof, bytes: read.bytes, generation, writes, _reservation: reservation };
-        lock(&kept.segments).hold.held = Some(Box::new(held));
+        let held = Held { unit, proof, generation, writes, reservation };
+        recent.push(Candidate { identity, held: Some(held) });
         return Ok(copy);
     }
+    recent.push(Candidate { identity, held: None });
     Ok(unit)
+}
+
+pub(super) fn read(stream: &Stream, read: Read, repeated: bool) -> Result<EncodedUnit, GroupMissStage> {
+    let stop = stream.cx.job.options.stop;
+    if stopped(stop) {
+        return Err(GroupMissStage::Read);
+    }
+    let slot = lock(&stream.kept.segments).hold.0.take();
+    let Some(mut recent) = slot else {
+        return stream.buffered_group_with_proof(read, repeated).map(|(unit, _)| unit);
+    };
+    let result = load(&mut recent, stream, read, repeated);
+    let result = if stopped(stop) { Err(GroupMissStage::Read) } else { result };
+    if result.is_err() {
+        recent.clear();
+    }
+    lock(&stream.kept.segments).hold.0 = Some(recent);
+    result
 }

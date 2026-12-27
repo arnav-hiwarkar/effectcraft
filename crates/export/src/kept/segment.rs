@@ -949,6 +949,75 @@ mod tests {
     }
 
     #[test]
+    fn alternating_large_groups_share_one_allowance_and_keep_the_short_tail() {
+        for (budget, rereads) in [(6 << 20, 1), (12 << 20, 0)] {
+            with_stream(|original, _| {
+                let cache = original.kept.cache;
+                let options = JobOptions { cache_budget: Some(budget), strict_footage: true, kept: Some(cache), ..Default::default() };
+                let job = Job { options, ..*original.cx.job };
+                let cx = Cx::new(&job);
+                let stream = Stream::new(&cx, cx.comp().unwrap(), StreamPlan::mp4(cx.output, 3, 5), || "test".into()).unwrap();
+                capture(&stream, Some(ReadFiles::default()));
+                let pieces = stream.pieces();
+                let enlarge = |piece| {
+                    let key = stream.group_read(piece).unwrap().key;
+                    let mut unit = cache.get_encoded(key).unwrap();
+                    let packet = unit.packets.first_mut().unwrap();
+                    let fill = packet.data[0];
+                    packet.data.resize((4 << 20) + 1, fill);
+                    assert!(cache.put_encoded(key, unit, &ReadFiles::default(), cache.drop_generation(), std::time::SystemTime::now()));
+                    cache.flush();
+                    stream.group_read(piece).unwrap()
+                };
+                let first = enlarge(pieces[0]);
+                let tail = enlarge(pieces[1]);
+                let round = || {
+                    for (read, tag) in [(first, 1), (tail, 4)] {
+                        let mut unit = stream.buffered_group(read, false).unwrap();
+                        assert_eq!(unit.packets.len(), read.packets);
+                        for (i, packet) in unit.packets.iter_mut().enumerate() {
+                            assert_eq!((packet.key, packet.offset, packet.after), (i == 0, 0, i as u32 + 1));
+                            assert_eq!(packet.data[0], tag + i as u8);
+                            packet.data.clear();
+                        }
+                    }
+                };
+                round();
+                round();
+                let loaded = cache.stats().hits;
+                round();
+                assert_eq!(cache.stats().hits - loaded, rereads);
+                assert!(stream.kept.replay_valid());
+            });
+        }
+    }
+
+    #[test]
+    fn a_duplicate_address_cannot_carry_a_hold_across_configurations_or_origins() {
+        with_stream(|stream, _| {
+            capture(stream, Some(ReadFiles::default()));
+            let piece = stream.pieces()[0];
+            let read = stream.group_read(piece).unwrap();
+            let cache = stream.kept.cache;
+            let original = stream.buffered_group(read, false).unwrap();
+            assert_eq!(stream.buffered_group(read, false).unwrap(), original);
+            let hits = cache.stats().hits;
+            let cx = stream.cx;
+            let changed = Stream::new(cx, cx.comp().unwrap(), StreamPlan::mp4(cx.output, 3, 5), || "different encoder".into()).unwrap();
+            let _ = changed.pieces();
+            assert!(changed.group_read(piece).is_none());
+            // Force a colliding lookup below the action check. Even when
+            // size and count match, the new stream must open the entry.
+            assert_eq!(hold::read(&changed, read, false).unwrap(), original);
+            assert!(cache.stats().hits > hits);
+            assert_eq!(hold::read(&changed, read, false).unwrap(), original);
+            let hits = cache.stats().hits;
+            assert!(matches!(hold::read(&changed, read, true), Err(GroupMissStage::OriginalMissing)));
+            assert!(cache.stats().hits > hits);
+        });
+    }
+
+    #[test]
     fn a_retained_group_still_needs_its_original_source_and_purge_generation() {
         for purge in [false, true] {
             with_stream(|stream, source| {
