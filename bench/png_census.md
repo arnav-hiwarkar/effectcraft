@@ -1,4 +1,4 @@
-# PNG8 repeat and redraw census
+# PNG8 and PNG16 repeat and redraw census
 
 Use a successful, single-job export to an empty output directory. Preserve the
 project's renderer and disk cache settings. Capture stderr with
@@ -27,7 +27,11 @@ measurement. They have no implied zero or speedup.
 
 ## Interpretation
 
-* Independent RGBA hashes identify adjacent equal outputs after rendering.
+* Independent hashes identify adjacent equal outputs after rendering.
+  Current traces record output depth and channels. FFmpeg must decode the
+  requested layout without conversion so even low bits and hidden RGB count.
+  The corpus groups layouts separately. Older PNG8 captures use RGBA hashes
+  and form a separate group with unknown channels.
   Equality is an oracle for opportunities, never authorization to skip work.
   The unlimited-history column also includes nonadjacent returns. It
   assumes free retention and lookup and overlaps the adjacent column.
@@ -63,7 +67,7 @@ encode at the same time. `wall_share` uses that same export denominator.
 * `render` covers ordinary frame requests including waits and cache hits.
   `render_convert` covers packed frame and region calls that fuse the two.
 * `convert` covers separate pixel packing, resizing to fit, channel
-  extraction and matte sample generation.
+  extraction, deep sample packing and matte sample generation.
 * `encode` covers calls to the PNG encoder. `write` covers publication
   via the frame writer, including disk hits and cycle replay. Use local
   file exports. A streaming sink may write inside the encoder.

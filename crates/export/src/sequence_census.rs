@@ -1,4 +1,4 @@
-//! Opt-in PNG8 trace. One successful sequence per stderr capture. Compare
+//! Opt-in PNG trace. One successful sequence per stderr capture. Compare
 //! finished pictures offline so the oracle never participates in rendering.
 
 use std::io::Write;

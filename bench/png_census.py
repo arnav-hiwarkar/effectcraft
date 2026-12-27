@@ -1,4 +1,4 @@
-"""Join one successful PNG8 export trace to its ordered, independently decoded output."""
+"""Join one successful PNG export trace to its ordered, independently decoded output."""
 
 import argparse
 from collections import Counter
@@ -13,13 +13,27 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def decode(pattern, first, total, size):
+def decode(pattern, info):
+    first, total = info["first_number"], info["total"]
+    size = info["width"] * info["height"]
+    # Legacy traces were PNG8 only and didn't record the channel layout.
+    # For new traces disable FFmpeg's implicit conversion, including rounding
+    # 16-bit samples down to eight before comparing frames.
+    layouts = {
+        (8, "Alpha"): ("+gray", 1), (16, "Alpha"): ("+gray16be", 2),
+        (8, "Rgb"): ("+rgb24", 3), (16, "Rgb"): ("+rgb48be", 6),
+        (8, "Rgba"): ("+rgba", 4), (16, "Rgba"): ("+rgba64be", 8),
+        (None, None): ("rgba", 4),
+    }
+    key = (info.get("bits"), info.get("channels"))
+    require(key in layouts, "invalid PNG output layout")
+    pixel_format, stride = layouts[key]
     # Restrict image2's start search to one file. Never silently shift by a
     # missing first picture. No frame-rate conversion or implicit repetition.
     result = subprocess.run([
         "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-f", "image2",
         "-start_number", str(first), "-start_number_range", "1", "-i", pattern,
-        "-frames:v", str(total), "-fps_mode", "passthrough", "-pix_fmt", "rgba",
+        "-frames:v", str(total), "-fps_mode", "passthrough", "-pix_fmt", pixel_format,
         "-f", "framehash", "-hash", "sha256", "-",
     ], check=True, stdout=subprocess.PIPE, text=True)
     hashes = []
@@ -27,7 +41,7 @@ def decode(pattern, first, total, size):
         if row.startswith("#"):
             continue
         stream, _, pts, _, length, digest = map(str.strip, row.split(","))
-        require(stream == "0" and int(pts) == len(hashes) and int(length) == size * 4
+        require(stream == "0" and int(pts) == len(hashes) and int(length) == size * stride
                 and re.fullmatch("[a-f0-9]{64}", digest), "invalid decoded frame")
         hashes.append(digest)
     require(len(hashes) == total, "missing output frames")
@@ -231,6 +245,6 @@ if __name__ == "__main__":
     records = list(events(lines))
     require(records and records[-1][0] == "done", "missing completion record")
     info = records[-1][1]
-    frames = decode(args.pattern, info["first_number"], info["total"], info["width"] * info["height"])
-    print(json.dumps(dict(scene=args.scene, regime=args.regime, format="PNG8", layers=cover(lines),
+    frames = decode(args.pattern, info)
+    print(json.dumps(dict(scene=args.scene, regime=args.regime, format=f"PNG{info.get('bits', 8)}", layers=cover(lines),
                           **analyze(records, frames)), indent=2))

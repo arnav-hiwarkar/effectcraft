@@ -1,8 +1,11 @@
 """Synthetic traces model execution paths, never export benchmarks."""
 
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 
-from png_census import analyze, cover, events
+from png_census import analyze, cover, decode, events
 
 
 def batch(first, end, reps, ns, *, carry=0, disk=0, shared=False):
@@ -19,6 +22,26 @@ def score(frames, *lines):
 
 
 class Census(unittest.TestCase):
+    def test_deep_hidden_color_low_bit_survives_frame_hashing(self):
+        # Original one-pixel samples, differing only below 8-bit precision.
+        with tempfile.TemporaryDirectory() as directory:
+            pattern = str(Path(directory) / "deep-%d.png")
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "rawvideo",
+                            "-pixel_format", "rgba64be", "-video_size", "1x1", "-i", "-",
+                            "-threads", "1", pattern], input=bytes(8) + bytes([0, 1]) + bytes(6), check=True)
+            info = dict(first_number=1, total=2, width=1, height=1, bits=16, channels="Rgba")
+            first, second = decode(pattern, info)
+            self.assertNotEqual(first, second)
+
+    def test_corpus_separates_depth_and_channels(self):
+        from png_corpus import summarize
+
+        row = dict(score("ab", batch(0, 2, [0, 1], 50)), scene="motion", regime="cold", layers=None)
+        rows = [dict(row, export=dict(row["export"], bits=bits, channels=channels))
+                for bits, channels in [(8, "Rgb"), (16, "Rgb"), (16, "Alpha")]]
+        self.assertTrue(all(len(group["trials"]) == 1 for group in summarize(rows)))
+
+
     def test_overlapping_workers_do_not_inflate_encode_or_wall(self):
         # End events arrive out of order. Two encoders overlap each other
         # and one draw. Charging their durations separately would pass 15%.

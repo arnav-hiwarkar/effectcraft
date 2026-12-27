@@ -1093,10 +1093,8 @@ impl<'a> Cx<'a> {
             split_damage: crate::switch::Exact::SplitDamage.on(),
             covered_holds: crate::switch::Exact::CoveredHolds.on(),
             window_grades: crate::switch::Exact::WindowGrades.on(),
-            png_census: (job.output.format == OutputFormat::PngSequence
-                && job.output.output_bits() == 8
-                && std::env::var_os("EFFECTCRAFT_PNG_CENSUS").is_some_and(|v| v == "1"))
-            .then(Instant::now),
+            png_census: (job.output.format == OutputFormat::PngSequence && std::env::var_os("EFFECTCRAFT_PNG_CENSUS").is_some_and(|v| v == "1"))
+                .then(Instant::now),
             damage_census: std::env::var_os("EFFECTCRAFT_SPLIT_CENSUS").is_some_and(|v| v == "1"),
             damage_bands: crate::switch::Exact::DamageBands.on(),
             clip_crop: job.output.crop.enabled && crate::switch::Exact::Crop.allowed(),

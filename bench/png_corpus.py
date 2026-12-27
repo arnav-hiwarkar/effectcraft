@@ -10,8 +10,9 @@ def summarize(rows):
     groups = defaultdict(list)
     for row in rows:
         info = row["export"]
-        groups[(row["regime"], info["gpu_attached"], info["disk_configured"], info["disk_active"])].append(row)
-    for (regime, gpu, disk, active), samples in groups.items():
+        groups[(row["regime"], info["gpu_attached"], info["disk_configured"], info["disk_active"],
+                info.get("bits", 8), info.get("channels"))].append(row)
+    for (regime, gpu, disk, active, bits, channels), samples in groups.items():
         observed = defaultdict(set)
         scenes = set()
         traced = set()
@@ -27,7 +28,7 @@ def summarize(rows):
                 for decision, count in row["layers"].items():
                     if count and "." in decision and not decision.endswith(".hidden_layers"):
                         observed[decision].add(scene)
-        yield dict(regime=regime, gpu_attached=gpu, disk_configured=disk, disk_active=active,
+        yield dict(format=f"PNG{bits}", channels=channels, regime=regime, gpu_attached=gpu, disk_configured=disk, disk_active=active,
                    scenes=sorted(scenes), with_layer_records=sorted(traced),
                    observed_scenes={key: sorted(value) for key, value in sorted(observed.items())},
                    below_two_observed=sorted(k for k, v in observed.items() if len(v) < 2),
