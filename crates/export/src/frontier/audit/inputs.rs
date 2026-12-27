@@ -36,6 +36,30 @@ impl Inputs {
         Self::bounded(avcc, track.samples.iter().map(|sample| sample.size), spare)
     }
 
+    // Calibration reuses only complete movies. Drop a mismatched layout
+    // before reserving again: a larger final shot can still fit the budget
+    // even when it would not fit in the previous trial's payload buffer.
+    pub(super) fn trial(
+        previous: Option<Self>,
+        avcc: &[u8],
+        calls: impl ExactSizeIterator<Item = (u32, i64)> + Clone,
+        spare: usize,
+        retain: bool,
+    ) -> Option<Self> {
+        let count = calls.len();
+        if count == 0 {
+            return None;
+        }
+        if let Some(old) = previous.filter(|old| old.len() == count && old.common(avcc, calls.clone()) == count) {
+            return Some(old);
+        }
+        if !retain {
+            return None;
+        }
+        let bytes = calls.map(|(size, _)| size as usize).try_fold(0_usize, usize::checked_add)?;
+        Self::reserve(avcc, count, bytes, spare)
+    }
+
     // A large last shot must not disqualify a small, identical prefix. Stop
     // before the first access unit that cannot fit, never retain a fragment.
     fn bounded(avcc: &[u8], sizes: impl Iterator<Item = u32>, spare: usize) -> Option<Self> {
@@ -207,6 +231,24 @@ mod tests {
         assert_eq!(prefix, Prefix { calls: 2, displayed: 1 });
         assert!(inputs.emitted(0, 1, &prefix).is_err());
         assert!(inputs.emitted(2, 1, &prefix).is_ok());
+    }
+
+    #[test]
+    fn a_growing_last_trial_can_be_repeated_without_carrying_the_old_tail() {
+        let first = [(2, 0), (1, 1)];
+        let next = [(2, 0), (4, 1)];
+        let mut a = Inputs::trial(None, &[1], first.into_iter(), MAX_BYTES, true).unwrap();
+        a.record(0, &[1, 2]).unwrap();
+        a.record(1, &[3]).unwrap();
+        let mut b = Inputs::trial(Some(a), &[1], next.into_iter(), MAX_BYTES, true).unwrap();
+        assert!(b.bytes().is_empty());
+        b.record(0, &[1, 2]).unwrap();
+        b.record(1, &[3, 4, 5, 6]).unwrap();
+        let mut c = Inputs::trial(Some(b), &[1], next.into_iter(), MAX_BYTES, false).unwrap();
+        let read = |i| Ok(if i == 0 { vec![1, 2] } else { vec![3, 4, 5, 6] });
+        assert_eq!(c.replace(read).unwrap().calls, next.len());
+        assert!(Inputs::trial(Some(c), &[1], [(2, 0), (4, 2)].into_iter(), MAX_BYTES, false).is_none());
+        assert!(Inputs::trial(None, &[1], [(2, 0), (u32::MAX, 1)].into_iter(), MAX_BYTES, true).is_none());
     }
 
     #[test]

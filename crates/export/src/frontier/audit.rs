@@ -318,49 +318,46 @@ impl Review<'_> {
         }
         let avcc = config.to_bytes();
         let mut prefix = Prefix::default();
-        let mut recording = None;
-        let (prior, retain) = if let Some(trial) = &mut self.trial {
+        // payloads checked the timestamp addition and every GOP before
+        // this comparison. Same-size samples alone are insufficient.
+        let calls = track.samples.iter().map(|sample| (sample.size, sample.pts + track.edit_offset));
+        let mut recording = if let Some(trial) = &mut self.trial {
             if self.previous.is_some() || self.history.is_some() {
                 return Err(reject("mixed calibration and ranked audit"));
             }
-            (trial.cache.inputs.take().filter(|_| trial.last.is_some()), trial.retain)
+            let prior = trial.cache.inputs.take().filter(|_| trial.last.is_some());
+            Inputs::trial(prior, &avcc, calls, pictures.spare, trial.retain)
         } else if let Some(history) = &mut self.history {
-            (history.inputs.take().filter(|_| self.previous.is_some()), history.retain)
+            let prior = history.inputs.take().filter(|_| self.previous.is_some()).and_then(|p| p.trim(&avcc, calls));
+            if prior.is_none() && history.retain { Inputs::new(&avcc, track, pictures.spare) } else { prior }
         } else {
-            (None, false)
+            None
         };
-        if prior.is_some() || retain {
-            // payloads checked the timestamp addition and every GOP before
-            // this comparison. Same-size samples alone are insufficient.
-            let calls = track.samples.iter().map(|sample| (sample.size, sample.pts + track.edit_offset));
-            let prior = prior.and_then(|p| p.trim(&avcc, calls));
-            if let Some(mut prior) = prior {
-                prefix = prior.replace(|i| {
-                    run.remaining(job)?;
-                    movie.read_sample(&file, 0, i).map_err(failed)
-                })?;
+        if let Some(prior) = &mut recording
+            && !prior.bytes().is_empty()
+        {
+            prefix = prior.replace(|i| {
                 run.remaining(job)?;
-                if prefix.calls == track.samples.len() {
-                    if self.trial.is_some() {
-                        self.repeat_trial(&mut observations)?;
-                        run.remaining(job)?;
-                        if let Some(trial) = &mut self.trial {
-                            trial.cache.hits += 1;
-                        }
-                        self.retain_inputs(Some(prior));
-                        return Ok(observations);
-                    }
-                    // The preceding publication was decoded through flush.
-                    // Identical calls cannot pass accept's strict gain test.
+                movie.read_sample(&file, 0, i).map_err(failed)
+            })?;
+            run.remaining(job)?;
+            if prefix.calls == track.samples.len() {
+                // An identical ranked upgrade cannot pass the strict gain
+                // test. Independent trials can inherit a complete decode.
+                if self.trial.is_none() {
                     return Err(no_improvement());
                 }
-                // A changed independent trial measures every picture anew.
-                if self.trial.is_some() {
-                    prefix = Prefix::default();
+                self.repeat_trial(&mut observations)?;
+                run.remaining(job)?;
+                if let Some(trial) = &mut self.trial {
+                    trial.cache.hits += 1;
                 }
-                recording = Some(prior);
-            } else if retain {
-                recording = Inputs::new(&avcc, track, pictures.spare);
+                self.retain_inputs(recording);
+                return Ok(observations);
+            }
+            // A changed independent trial measures every picture anew.
+            if self.trial.is_some() {
+                prefix = Prefix::default();
             }
         }
         let mut decoder = Decoder::with_threads(1);
