@@ -76,6 +76,24 @@ pub(crate) fn linear_pixels(img: crate::Image, (w, h): (u32, u32), parallel: boo
     pixels
 }
 
+/// A single encoded picture can have several destinations. Check between
+/// them and before returning control to the next render batch. A failed
+/// write must keep its I/O error even if a stop arrived during the call.
+pub(crate) fn write_run(run: &[u64], stop: Option<&std::sync::atomic::AtomicBool>, mut write: impl FnMut(u64) -> Result<u64>) -> Result<u64> {
+    let stopped = || stop.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+    let mut written = 0;
+    for &k in run {
+        if stopped() {
+            return Err(ExportError::Cancelled);
+        }
+        written += write(k)?;
+    }
+    if stopped() {
+        return Err(ExportError::Cancelled);
+    }
+    Ok(written)
+}
+
 /// A slow first encoder pins all later files until the scope joins. Bound that
 /// backlog in large windows without blocking a worker on a full queue. Budget
 /// by float image size because a queued task can still own its entire render.
@@ -257,6 +275,68 @@ mod tests {
             assert_eq!(actual, indices.map(|k| (k, k as u8)));
             assert!(bounded < full);
             eprintln!("{format:?} peak live result capacity in bytes, full {full}, bounded {bounded}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn abort_drops_out_of_order_stills_and_preserves_a_failed_write() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex, OnceLock, mpsc};
+
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
+        // The first picture serves a sparse hold. Frame 5 ends the first
+        // batch, so a stop there must also prevent rendering frame 8.
+        for (stop_at, fail) in [(0, false), (2, true), (5, false)] {
+            let stop = AtomicBool::new(false);
+            let rendered = Mutex::new(Vec::new());
+            let mut attempts = Vec::new();
+            let later = OnceLock::new();
+            let (tx, rx) = mpsc::channel();
+            let rx = Mutex::new(rx);
+            let result = pool.install(|| {
+                ordered(
+                    &[0, 5, 8, 11],
+                    1,
+                    large_output(OutputFormat::ExrSequence),
+                    || true,
+                    |k| rendered.lock().unwrap().push(k),
+                    |k, ()| {
+                        if k == 0 {
+                            rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+                        }
+                        let file = Arc::new(vec![k as u8; 4096]);
+                        if k == 5 {
+                            later.set(Arc::downgrade(&file)).unwrap();
+                            tx.send(()).unwrap();
+                        }
+                        file
+                    },
+                    |k, file| {
+                        let run = if k == 0 { &[0, 2][..] } else { std::slice::from_ref(&k) };
+                        write_run(run, Some(&stop), |destination| {
+                            attempts.push((destination, file[0]));
+                            if destination == stop_at {
+                                stop.store(true, Ordering::Relaxed);
+                                if fail {
+                                    return Err(ExportError::Io("disk full".into()));
+                                }
+                            }
+                            Ok(file.len() as u64)
+                        })?;
+                        Ok(())
+                    },
+                )
+            });
+            if fail {
+                assert!(matches!(result, Err(ExportError::Io(why)) if why == "disk full"));
+            } else {
+                assert!(matches!(result, Err(ExportError::Cancelled)));
+            }
+            let expected = [(0, 0), (2, 0), (5, 5)];
+            assert_eq!(attempts, expected.into_iter().filter(|&(k, _)| k <= stop_at).collect::<Vec<_>>());
+            assert!(rendered.into_inner().unwrap().iter().all(|&k| k <= 5));
+            assert!(later.get().unwrap().upgrade().is_none());
         }
         Ok(())
     }
