@@ -41,16 +41,29 @@ DELIVERY = [
 ]
 
 
+# Cover the remaining smoke scenes without repeating the short delivery screen.
+# Inherit the smoke matte transition windows and keep both cards resolutions.
+_DELIVERY_SCENES = {case[0] for case in DELIVERY}
+DELIVERY_EXTRA = [
+    (scene, codec, width, height, frames)
+    for scene, source, width, height, frames in SMOKE
+    if (source == "raw" or scene == "footage") and scene not in _DELIVERY_SCENES
+    for codec in ("raw", "h264")
+]
+
+
 def add_suite_args(parser):
     suite = parser.add_mutually_exclusive_group()
     suite.add_argument("--full", action="store_true")
-    suite.add_argument("--delivery", action="store_true",
+    suite.add_argument("--delivery", action="store_const", const=DELIVERY,
                        help="pair raw controls with compressed exports of the same frames")
+    suite.add_argument("--delivery-extra", dest="delivery", action="store_const", const=DELIVERY_EXTRA,
+                       help="pair raw and H.264 for the remaining smoke scenes")
     parser.add_argument("--codecs-only", action="store_true")
 
 
 def selected_cases(args):
-    cases = DELIVERY if args.delivery else FULL if args.full else SMOKE
+    cases = args.delivery or (FULL if args.full else SMOKE)
     return [case for case in cases if not args.codecs_only or case[1] != "raw"]
 
 

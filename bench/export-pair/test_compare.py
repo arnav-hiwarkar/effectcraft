@@ -1,8 +1,9 @@
 """Checks for false speedups caused by incomplete pairs or silent output changes."""
+import argparse
 import unittest
 
 from compare import aggregate, delivery_metrics, summarize
-from run import SMOKE
+from run import SMOKE, add_suite_args, selected_cases
 
 
 class Pairs(unittest.TestCase):
@@ -38,6 +39,20 @@ class Pairs(unittest.TestCase):
         self.assertEqual(summary["wall_s"][1:], (other, 0.25))
         self.assertEqual(summary["max_rss_kib"][1], self.case)
         self.assertFalse(aggregate(rows + [(SMOKE[2], "INCOMPLETE", None)]))
+
+    def test_delivery_extension_covers_remaining_scenes_with_matching_controls(self):
+        parser = argparse.ArgumentParser()
+        add_suite_args(parser)
+        original = selected_cases(parser.parse_args(["--delivery"]))
+        extra = selected_cases(parser.parse_args(["--delivery-extra"]))
+        encoded = selected_cases(parser.parse_args(["--delivery-extra", "--codecs-only"]))
+        self.assertEqual({c[0] for c in extra}, {c[0] for c in SMOKE} - {c[0] for c in original})
+        controls = [(scene, "raw", *window) for scene, _, *window in encoded]
+        self.assertCountEqual(extra, controls + encoded)
+        self.assertEqual(len(set(extra)), len(extra))
+        for case in SMOKE:
+            if case[1] == "raw" and case[0] in {c[0] for c in extra}:
+                self.assertIn(case, controls)
 
     def test_delivery_keeps_slow_pair_and_size_spike_visible(self):
         base = [dict(self.base, size=100, process_s=t) for t in (1, 4, 8)]
