@@ -104,19 +104,37 @@ impl PendingPicture {
             return Err(invalid("AV1 planes do not fill the reserved slot"));
         }
         let mut slices = self.planes.each_ref().map(|plane| IoSlice::new(plane));
-        let mut pending = &mut slices[..];
-        while !pending.is_empty() {
-            active(stop)?;
-            match file.write_vectored(pending) {
-                Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "short AV1 exchange write")),
-                Ok(n) => IoSlice::advance_slices(&mut pending, n),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        // Never advertise a completed slot if shutdown began during the write.
-        active(stop)
+        write_slices(file, &mut slices, stop)
     }
+}
+
+fn write_slices(out: &mut impl Write, mut pending: &mut [IoSlice<'_>], stop: &AtomicBool) -> io::Result<()> {
+    while !pending.is_empty() {
+        active(stop)?;
+        match out.write_vectored(pending) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "short AV1 transport write")),
+            Ok(n) => IoSlice::advance_slices(&mut pending, n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    // Never advertise a completed slot if shutdown began during the write.
+    active(stop)
+}
+
+// Offer the length and body together without buffering across protocol turns.
+// Even Open with a 128-byte backend name fits. Never stage a packet here.
+fn send_control(out: &mut impl Write, message: Message, stop: &AtomicBool) -> io::Result<()> {
+    if !matches!(message, Message::Open { .. } | Message::Frame { .. } | Message::Flush | Message::Close) {
+        return Err(invalid("expected an AV1 host control"));
+    }
+    const CAPACITY: usize = 192;
+    let mut bytes = [0; CAPACITY];
+    let mut tail = &mut bytes[..];
+    message.write_to(&mut tail)?;
+    let used = CAPACITY - tail.len();
+    write_slices(out, &mut [IoSlice::new(&bytes[..used])], stop)?;
+    out.flush()
 }
 
 // Exactly one request at a time. Acknowledgement after the consumer returns prevents
@@ -287,8 +305,7 @@ fn transfer(
 ) -> io::Result<()> {
     let mut session = Session::default();
     receive(&mut input, &mut session)?;
-    session.open_requested(request, slots)?.write_to(&mut output)?;
-    output.flush()?;
+    send_control(&mut output, session.open_requested(request, slots)?, stop)?;
     let opened = receive(&mut input, &mut session)?;
     let config = session.receipt().ok_or_else(|| invalid("missing software AV1 receipt"))?.config;
     deliver(events, opened)?;
@@ -313,12 +330,10 @@ fn transfer(
         let range = session.ring()?.writable_range(slot, pts)?;
         file.seek(SeekFrom::Start(range.start as u64))?;
         picture.write_planes(&mut file, range.len(), stop)?;
-        session.submit(slot, pts)?.write_to(&mut output)?;
-        output.flush()?;
+        send_control(&mut output, session.submit(slot, pts)?, stop)?;
     }
 
-    session.flush()?.write_to(&mut output)?;
-    output.flush()?;
+    send_control(&mut output, session.flush()?, stop)?;
     loop {
         match receive(&mut input, &mut session)? {
             Message::Flush => break,
@@ -326,8 +341,7 @@ fn transfer(
             _ => {}
         }
     }
-    session.close()?.write_to(&mut output)?;
-    output.flush()?;
+    send_control(&mut output, session.close()?, stop)?;
     drop(output);
     if !input.fill_buf()?.is_empty() {
         return Err(invalid("unexpected AV1 output after Flush"));

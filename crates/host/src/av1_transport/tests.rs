@@ -111,6 +111,36 @@ fn shutdown_during_a_slot_write_prevents_retries_and_submission() {
     }
 }
 
+#[test]
+fn a_cancelled_control_prefix_is_never_replayed_or_completed() {
+    struct Pipe<'a> {
+        stop: &'a AtomicBool,
+        bytes: Vec<u8>,
+    }
+
+    impl Write for Pipe<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = buf.len().min(2);
+            self.bytes.extend_from_slice(&buf[..n]);
+            self.stop.store(true, Ordering::Release);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            panic!("flushed an incomplete control");
+        }
+    }
+
+    let stop = AtomicBool::new(false);
+    let mut pipe = Pipe { stop: &stop, bytes: Vec::new() };
+    let frame = Message::Frame { slot: 1, pts: 1001 };
+    let mut reference = Vec::new();
+    frame.write_to(&mut reference).unwrap();
+    let err = send_control(&mut pipe, frame, &stop).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(pipe.bytes, &reference[..2]);
+}
+
 fn replay(
     replies: impl IntoIterator<Item = Message>,
     frames: impl Iterator<Item = Picture>,
