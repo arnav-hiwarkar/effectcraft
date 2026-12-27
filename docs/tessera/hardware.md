@@ -45,6 +45,39 @@ concurrent pairs at identical settings, including fallback CPU work. Do
 not enable segment parallelism without higher total throughput than the
 best single session and independent verification of every segment.
 
+### Measure two independent exports
+
+Use the native `hardware_export` example on a machine with both operator-installed
+providers. Supply an existing project, composition name, bitrate and a fresh
+directory. Reserve space for twenty full MP4 files. The trial keeps the files
+for independent decoding and quality checks. Use a short representative
+composition first. Both processes inherit the same bridge environment.
+
+```text
+hardware_export --pair nvenc-probe=/absolute/path/to/bridge qsv-probe=/absolute/path/to/bridge project.ec Comp hevc 15000 new-trial
+```
+
+Five rounds alternate the solo and concurrent arms and the provider order.
+Each export runs in a fresh process. A single `--probe` run uses the same
+arguments as the ordinary example with a named probe selector replacing
+the helper path. Each receipt includes the process decoder delta per output,
+seek count and helper evidence. Compare the solo ratios first. Extra layers
+or retiming can legitimately produce more than one decoder input per output.
+
+Each round compares two movies against twice the faster single render call.
+The pair wall includes both process launches and project loads, so the ratio
+is conservative. The two render calls must overlap. Software fallback, cached
+frames, missing probe evidence and differing frame counts disqualify the run.
+The native Mac session lock stays in force. A busy second VT session can
+therefore decline this experiment.
+
+A median ratio at or below one rules out a throughput gain for this workload.
+A larger number merits further testing only. Check source identity, actual
+engine use, device overlap, output timing, decoded quality, rate, memory and
+thermal stability before considering any production concurrency change.
+The example cannot prove that a driver ran two engines, and never changes
+session admission or authorizes segment parallelism.
+
 ## Kill criteria
 
 Reject the change if a helper starts without opt-in, a changed request is
