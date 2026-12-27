@@ -73,8 +73,22 @@ fn sweep(program: &str, reference: &str, quality: Option<&str>) -> Result<Vec<St
     // the endpoints so a valid point cannot exceed either hard limit.
     let base = bytes * u128::from(num);
     let unit = frames * 125 * u128::from(den);
-    let min = base.div_ceil(unit);
-    let max = (base * 3 / (2 * unit)).min(count("max_kbps")?).min(u128::from(i32::MAX as u32 / 1000));
+    let peak = u32::try_from(count("max_kbps")?).map_err(|_| "peak exceeds u32")?;
+    // Match the host's rolling peak before generating any QP rows. Reserve
+    // one byte per picture. Even a partial last group shares a full window
+    // with earlier pictures, so only the excess can be spent again.
+    let window = frames.min(u128::from(num.div_ceil(den)));
+    let excess = (u128::from(peak) * 125).checked_sub(window).ok_or("peak cannot fit one byte per picture")?;
+    let capacity = frames + frames.div_ceil(window) * excess;
+    let ceiling = capacity.min(bytes * 3 / 2).min(u128::from(u64::MAX));
+    if ceiling < bytes.max(frames) {
+        return Err("no software match fits the one-second peak and frame count".into());
+    }
+    // Intersect the nominal range with averages whose ±5% interval
+    // reaches the available payload. Keep fractional cadence exact.
+    let scale = u128::from(num) * 20;
+    let min = base.div_ceil(unit).max((frames * scale).div_ceil(21 * unit));
+    let max = (base * 3 / (2 * unit)).min(ceiling * scale / (19 * unit)).min(u128::from(peak)).min(u128::from(i32::MAX as u32 / 1000));
     if min > max {
         return Err("no whole kbps lies inside the software byte window".into());
     }
@@ -103,6 +117,31 @@ mod tests {
     use super::*;
     use effectcraft_helper_host::video::vt::Calibration;
     use serde_json::{Value, json};
+
+    #[test]
+    fn fractional_peak_keeps_feasible_qp_trials_when_the_top_rate_cannot_fit() -> Result<(), String> {
+        let mut row = json!({
+            "codec":"hevc", "profile":"main10", "bit_depth":10, "width":3840, "height":2160,
+            "rate":[15,2], "frames":16, "keyint":60, "fallback_kbps":15000,
+            "match_video_bytes":160000, "max_kbps":800
+        });
+        let mut rates = std::collections::BTreeSet::new();
+        for arg in sweep("helper", &row.to_string(), None)? {
+            let raw = arg.strip_prefix("vt-rate-v1=").ok_or("missing selector")?;
+            let table: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+            let point = &table["points"][0];
+            assert_eq!(point["max_kbps"], row["max_kbps"]);
+            rates.insert(point["bitrate_kbps"].as_u64().ok_or("missing average")?);
+        }
+        // Two eight-picture windows. The highest candidate's 95% floor
+        // must fit, while the next whole kbps would need another byte.
+        let fits = |kbps: u64| kbps * 125 * 16 * 2 * 19 <= 200_000 * 15 * 20;
+        let top = *rates.last().ok_or("no surviving rate")?;
+        assert!(rates.len() > 1 && fits(top) && !fits(top + 1));
+        row["max_kbps"] = json!(639);
+        assert!(sweep("helper", &row.to_string(), None).is_err());
+        Ok(())
+    }
 
     #[test]
     fn quality_candidates_keep_the_reference_and_never_mix_rate_modes() -> Result<(), String> {

@@ -94,9 +94,13 @@ vt_sweep /absolute/path/to/helper '{"codec":"hevc","profile":"main10","bit_depth
 The example holds the peak fixed while crossing QP ceilings 30, 26, 22
 and 18 with 100%, 110%, 120%, 125%, 135% and 150% of measured bytes.
 It rounds to whole kbps inside the window and drops duplicate rates.
-The upper endpoint is also capped by the peak and the helper's representable
-average. The sweep refuses a window with no feasible whole kbps. Keep the
-original bitrate and quality trials as separate controls.
+The upper endpoint respects the peak and the helper's representable
+average. At fractional frame rates the pictures starting within one
+second can have a combined duration above one second. The sweep lowers
+the top rate until its 95% floor fits the rolling peak budget, preserving
+lower rates at each QP ceiling. See the [7.5 fps example](astra20-vt-calibration-r2314.md).
+The sweep refuses a window with no feasible whole kbps. Keep the original
+bitrate and quality trials as separate controls.
 
 Both sides require the nominal payload
 `bitrate_kbps × 125 × frames × den / num` to lie within 1.0–1.5 times
