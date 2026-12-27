@@ -104,15 +104,17 @@ struct Activity {
     slots: Vec<OnceLock<Option<u128>>>,
 }
 
-impl Activity {
-    fn new(r: &Renderer, id: ItemId, samples: u64) -> Option<Self> {
+impl Renderer<'_> {
+    /// Boundaries at which a static generated layer stack can change.
+    /// Callers still establish snapshot, renderer and source identity.
+    pub(crate) fn static_activity_cuts(&self, id: ItemId) -> Option<Vec<Tick>> {
         // An attached device can incorporate the previous frame's clipped
         // layer key. The shutter can also reach across an activity boundary.
-        if samples < 16 || r.accel.is_some() {
+        if self.accel.is_some() {
             return None;
         }
-        let comp = r.project.comp(id)?;
-        if comp.layers.len() > 4096 || r.key_uses_shutter(comp, r.comp_motion_blur(&r.ctx(id, comp, Tick::ZERO))) {
+        let comp = self.project.comp(id)?;
+        if comp.layers.len() > 4096 || self.key_uses_shutter(comp, self.comp_motion_blur(&self.ctx(id, comp, Tick::ZERO))) {
             return None;
         }
         let mut cuts = Vec::with_capacity(2 * comp.layers.len());
@@ -127,6 +129,16 @@ impl Activity {
         }
         cuts.sort_unstable();
         cuts.dedup();
+        Some(cuts)
+    }
+}
+
+impl Activity {
+    fn new(r: &Renderer, id: ItemId, samples: u64) -> Option<Self> {
+        if samples < 16 {
+            return None;
+        }
+        let cuts = r.static_activity_cuts(id)?;
         if cuts.len() as u64 >= samples / 2 {
             return None;
         }

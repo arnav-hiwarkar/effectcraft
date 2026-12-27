@@ -1349,7 +1349,7 @@ impl<'a> Cx<'a> {
         {
             return None;
         }
-        let hit = cache.get(r, self.job.comp, t)?;
+        let hit = cache.get_for_export(r, self.job.comp, t)?;
         log::debug!(target: "effectcraft_export", "Reused CPU preview at tick {}", t.0);
         Some(hit)
     }
