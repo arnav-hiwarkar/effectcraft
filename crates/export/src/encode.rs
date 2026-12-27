@@ -307,7 +307,7 @@ impl crate::pipeline::Picture for Pixels {
     type Packing = Input;
 
     fn crop_patches(input: Input) -> bool {
-        matches!(input, Input::Rgba8 | Input::Yuv420(Yuv420 { dither: false, .. }))
+        matches!(input, Input::Rgba8 | Input::ByteSurface(_) | Input::Yuv420(Yuv420 { dither: false, .. }))
     }
 
     fn from_bytes(input: Input, rgba: Vec<u8>, (w, h): (u32, u32)) -> Self {
@@ -351,6 +351,15 @@ impl crate::pipeline::Picture for Pixels {
     fn patched_parts(&self, parts: Vec<(PxRect, Vec<u8>)>, w: u32) -> Option<Self> {
         match self {
             Pixels::Rgba(rgba) => rgba.patched_parts(parts, w).map(Pixels::Rgba),
+            Pixels::ByteSurface(layout, old) => {
+                // Keep the submitted surface immutable. All disjoint regions
+                // of this transition share one copy and the same UV origin.
+                let mut bytes = old.clone();
+                for (rect, part) in parts {
+                    layout.write(&mut bytes, &part, rect, w)?;
+                }
+                Some(Pixels::ByteSurface(*layout, bytes))
+            }
             Pixels::Yuv420(to, frame) => {
                 let mut out = frame.clone();
                 for (rect, part) in parts {
