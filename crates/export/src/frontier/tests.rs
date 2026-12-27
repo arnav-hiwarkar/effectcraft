@@ -399,6 +399,8 @@ fn measured_profiles_stay_private_and_cannot_cross_rate_or_expiry() -> std::io::
     let profile = block_on(calibrate_async(&source, Class::Background, audit.cache_bytes, WINDOW, &cancel)).unwrap();
     let shared = block_on(calibrate_shared_async(&source, Class::Background, audit.cache_bytes, WINDOW, &cancel)).unwrap();
     assert_eq!(profile.shared_frames, 0);
+    assert_eq!(profile.reused_audits, 0);
+    assert!(shared.reused_audits < 3);
     assert_eq!(shared.shared_frames, 2 * settings.frame_count(project.comp(id).unwrap()));
     let variants = [H264Preset::Speed, H264Preset::Balanced, H264Preset::Quality].map(|preset| OutputModule { h264_preset: preset, ..output.clone() });
     for variant in &variants {

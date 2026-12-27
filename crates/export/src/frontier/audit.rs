@@ -43,6 +43,21 @@ pub(super) struct History {
     pub retain: bool,
 }
 
+/// Kept only inside one shared calibration loop, with a single immutable
+/// Pictures instance and a fixed one-shot-per-GOP partition. Unlike ranked
+/// upgrades, a different trial is allowed to be worse on any picture.
+#[derive(Default)]
+pub(super) struct TrialCache {
+    inputs: Option<Inputs>,
+    pub hits: usize,
+}
+
+pub(super) struct TrialAudit<'a> {
+    pub cache: &'a mut TrialCache,
+    pub last: Option<&'a [Observation]>,
+    pub retain: bool,
+}
+
 pub(super) struct Review<'a> {
     pub floors: &'a [Floor],
     pub groups: &'a [GopCap],
@@ -50,6 +65,7 @@ pub(super) struct Review<'a> {
     pub limits: &'a [u8],
     pub previous: Option<&'a [Observation]>,
     pub history: Option<&'a mut History>,
+    pub trial: Option<TrialAudit<'a>>,
 }
 
 fn reject(reason: &str) -> Status {
@@ -118,6 +134,38 @@ impl Observation {
 }
 
 impl Review<'_> {
+    // Only a complete decoder transcript can inherit a trial's drain.
+    // Keep current sample accounting and reapply current limits even then.
+    fn repeat_trial(&self, observations: &mut [Observation]) -> Result<(), Status> {
+        let last = self.trial.as_ref().and_then(|trial| trial.last).ok_or_else(|| reject("missing calibration evidence"))?;
+        if last.len() != observations.len() || last.len() != self.groups.len() || last.len() != self.floors.len() || last.len() != self.limits.len() {
+            return Err(reject("incomplete calibration evidence"));
+        }
+        let mut start = 0;
+        for (i, (prior, current)) in last.iter().zip(observations.iter_mut()).enumerate() {
+            let end = self.groups[i].end;
+            if self.floors[i].frames != (start..end) || prior.video_bits != current.video_bits || prior.peak_error > self.limits[i] {
+                return Err(reject("inconsistent calibration evidence"));
+            }
+            current.loss = prior.loss;
+            current.peak_error = prior.peak_error;
+            start = end;
+        }
+        self.accept(observations)
+    }
+
+    fn retain_inputs(&mut self, recording: Option<Inputs>) {
+        if let Some(trial) = &mut self.trial {
+            if trial.retain {
+                trial.cache.inputs = recording;
+            }
+        } else if let Some(history) = &mut self.history
+            && history.retain
+        {
+            history.inputs = recording;
+        }
+    }
+
     fn record_peaks(&mut self, displayed: u64, actual: [u8; 3]) -> Result<(), Status> {
         let Some(history) = &mut self.history else {
             return if self.previous.is_none() { Ok(()) } else { Err(reject("missing preview peak history")) };
@@ -271,11 +319,21 @@ impl Review<'_> {
         let avcc = config.to_bytes();
         let mut prefix = Prefix::default();
         let mut recording = None;
-        if let Some(history) = &mut self.history {
+        let (prior, retain) = if let Some(trial) = &mut self.trial {
+            if self.previous.is_some() || self.history.is_some() {
+                return Err(reject("mixed calibration and ranked audit"));
+            }
+            (trial.cache.inputs.take().filter(|_| trial.last.is_some()), trial.retain)
+        } else if let Some(history) = &mut self.history {
+            (history.inputs.take().filter(|_| self.previous.is_some()), history.retain)
+        } else {
+            (None, false)
+        };
+        if prior.is_some() || retain {
             // payloads checked the timestamp addition and every GOP before
             // this comparison. Same-size samples alone are insufficient.
             let calls = track.samples.iter().map(|sample| (sample.size, sample.pts + track.edit_offset));
-            let prior = history.inputs.take().filter(|_| self.previous.is_some()).and_then(|p| p.trim(&avcc, calls));
+            let prior = prior.and_then(|p| p.trim(&avcc, calls));
             if let Some(mut prior) = prior {
                 prefix = prior.replace(|i| {
                     run.remaining(job)?;
@@ -283,12 +341,25 @@ impl Review<'_> {
                 })?;
                 run.remaining(job)?;
                 if prefix.calls == track.samples.len() {
+                    if self.trial.is_some() {
+                        self.repeat_trial(&mut observations)?;
+                        run.remaining(job)?;
+                        if let Some(trial) = &mut self.trial {
+                            trial.cache.hits += 1;
+                        }
+                        self.retain_inputs(Some(prior));
+                        return Ok(observations);
+                    }
                     // The preceding publication was decoded through flush.
                     // Identical calls cannot pass accept's strict gain test.
                     return Err(no_improvement());
                 }
+                // A changed independent trial measures every picture anew.
+                if self.trial.is_some() {
+                    prefix = Prefix::default();
+                }
                 recording = Some(prior);
-            } else if history.retain {
+            } else if retain {
                 recording = Inputs::new(&avcc, track, pictures.spare);
             }
         }
@@ -382,11 +453,7 @@ impl Review<'_> {
             return Err(reject("incomplete preview decode"));
         }
         self.accept(&observations)?;
-        if let Some(history) = &mut self.history
-            && history.retain
-        {
-            history.inputs = recording;
-        }
+        self.retain_inputs(recording);
         Ok(observations)
     }
 }
@@ -436,6 +503,39 @@ mod tests {
     }
 
     #[test]
+    fn independent_trials_only_inherit_complete_matching_group_measurements() {
+        let floors = [0, 1].map(|i| Floor { frames: 2 * i..2 * i + 2, class: Class::Background, max_loss: 150, missing_loss: 200 });
+        let groups = [2, 4].map(|end| GopCap { end, max_bits: 512 });
+        let last = [Observation { loss: 1, peak_error: 1, video_bits: 64 }, Observation { loss: 50, peak_error: 7, video_bits: 96 }];
+        let mut cache = TrialCache::default();
+        let mut review = Review {
+            floors: &floors,
+            groups: &groups,
+            budget: Budget { max_bits: 1024, max_encode_us: 1000 },
+            limits: &[1, 8],
+            previous: None,
+            history: None,
+            trial: Some(TrialAudit { cache: &mut cache, last: Some(&last), retain: false }),
+        };
+        let mut current = last.map(|old| Observation { video_bits: old.video_bits, ..Default::default() });
+        review.repeat_trial(&mut current).unwrap();
+        assert_eq!(current.map(|v| (v.loss, v.peak_error)), last.map(|v| (v.loss, v.peak_error)));
+        current[1].loss += 1;
+        assert!(review.accept(&current).is_ok());
+        assert!(review.record_peaks(3, [0, 8, 0]).is_ok());
+        current[1].video_bits += 8;
+        assert!(review.repeat_trial(&mut current).is_err());
+        assert!(review.repeat_trial(&mut current[..1]).is_err());
+        current = last;
+        review.limits = &[1, 6];
+        assert!(review.repeat_trial(&mut current).is_err());
+        let moved = [1, 4].map(|end| GopCap { end, max_bits: 512 });
+        review.groups = &moved;
+        review.limits = &[1, 8];
+        assert!(review.repeat_trial(&mut current).is_err());
+    }
+
+    #[test]
     fn lower_shot_loss_and_peak_cannot_hide_a_new_flash_or_chroma_error() {
         let floors = [Floor { frames: 0..2, class: Class::Background, max_loss: 500, missing_loss: 1000 }];
         let budget = Budget { max_bits: 256, max_encode_us: 1000 };
@@ -444,7 +544,7 @@ mod tests {
         let mut candidate = [Observation::default()];
         let new = candidate[0].plane(&[128], &[138], 1, 1, 12).unwrap();
         let mut history = History::default();
-        let mut review = Review { floors: &floors, groups: &[], budget, limits: &[12], previous: None, history: Some(&mut history) };
+        let mut review = Review { floors: &floors, groups: &[], budget, limits: &[12], previous: None, history: Some(&mut history), trial: None };
         review.record_peaks(0, [old, 0, 0]).unwrap();
         review.record_peaks(1, [0; 3]).unwrap();
         review.previous = Some(&previous);
@@ -466,7 +566,7 @@ mod tests {
         let floors = [0, 1].map(|i| Floor { frames: 2 * i..2 * i + 2, class: Class::Background, max_loss: 25, missing_loss: 100 });
         let previous = [Observation { loss: 20, peak_error: 4, video_bits: 64 }; 2];
         let budget = Budget { max_bits: 256, max_encode_us: 1000 };
-        let review = Review { floors: &floors, groups: &[], budget, limits: &[8, 8], previous: Some(&previous), history: None };
+        let review = Review { floors: &floors, groups: &[], budget, limits: &[8, 8], previous: Some(&previous), history: None, trial: None };
         assert!(review.check_prefix(0, &previous[0]).is_ok());
         assert!(review.accept(&previous).is_err());
         let mut candidate = previous;
@@ -486,7 +586,7 @@ mod tests {
         let previous = [Observation { loss: 40, peak_error: 5, video_bits: 200 }; 2];
         let mut history = History { peaks: vec![[5, 0, 0]; 4], ..Default::default() };
         let budget = Budget { max_bits: 1000, max_encode_us: 1000 };
-        let mut review = Review { floors: &floors, groups: &[], budget, limits: &[5, 5], previous: Some(&previous), history: Some(&mut history) };
+        let mut review = Review { floors: &floors, groups: &[], budget, limits: &[5, 5], previous: Some(&previous), history: Some(&mut history), trial: None };
         let prefix = Prefix { calls: 4, displayed: 3 };
         let mut observations = [Observation { video_bits: 180, ..Default::default() }; 2];
         assert!(review.reuse_shot(0, 0, &prefix, &mut observations[0]).unwrap());
@@ -503,7 +603,7 @@ mod tests {
         let floors = [0, 1].map(|start| Floor { frames: start..start + 1, class: Class::Background, max_loss: 90, missing_loss: 100 });
         let previous = [Observation { loss: 30, peak_error: 3, video_bits: 64 }; 2];
         let budget = Budget { max_bits: 256, max_encode_us: 1000 };
-        let review = Review { floors: &floors, groups: &[], budget, limits: &[8, 8], previous: Some(&previous), history: None };
+        let review = Review { floors: &floors, groups: &[], budget, limits: &[8, 8], previous: Some(&previous), history: None, trial: None };
         let mut candidate = previous;
         candidate[0].loss /= 2;
         assert!(review.accept(&candidate).is_ok());

@@ -1,6 +1,7 @@
 //! Optional offline measurements for repeated exports of one immutable job.
 use std::time::{Duration, Instant};
 
+use super::super::audit::{TrialAudit, TrialCache};
 use super::super::{Cancellation, Observation, Pass, Pictures, Run, Stage, Status, fresh_path, invalid, preflight};
 use super::{Floor, Forecast, MAX_GROUPS, Request, Review, Setting, layout};
 use crate::jnd::Class;
@@ -12,7 +13,7 @@ use crate::{Job, JobOptions, OutputModule};
 struct Trial {
     setting: Setting,
     samples: Vec<Observation>,
-    wall: Duration,
+    overhead: Duration,
     encode_us: u64,
 }
 
@@ -28,6 +29,8 @@ pub struct Profile<'a> {
     pub elapsed: Duration,
     /// Encoder inputs actually consumed from an earlier trial of this profile.
     pub shared_frames: u64,
+    /// Whole decodes avoided by exact comparison with the preceding trial.
+    pub reused_audits: usize,
     cold_overhead: Duration,
 }
 
@@ -73,7 +76,7 @@ impl Profile<'_> {
             start = cap.end;
         }
         // A later delivery starts without the private calibration cache.
-        let overhead = trial.wall.saturating_sub(Duration::from_micros(work)).max(self.cold_overhead).max(Duration::from_micros(1));
+        let overhead = trial.overhead.max(self.cold_overhead).max(Duration::from_micros(1));
         Some(Forecast { setting: trial.setting, issued, expires, curves, overhead, margin })
     }
 }
@@ -93,7 +96,8 @@ pub async fn calibrate_async<'a>(
 }
 
 /// Opt in to one complete set of encoder inputs for the three independent
-/// preset encodes and decode audits. Require full hits on both later trials.
+/// preset encodes. Require full input hits on both later trials. Within
+/// spare cache space, identical decoder calls can reuse a completed audit.
 /// Keep the first trial's non-encode cost as a floor in cold forecasts.
 pub async fn calibrate_shared_async<'a>(
     source: &'a Job<'a>,
@@ -145,7 +149,8 @@ async fn calibrate<'a>(
     layout(source, &floors, &groups).ok_or_else(unsupported)?;
     let limits = vec![u8::MAX; groups.len()];
     let destination = fresh_path(source.path).map_err(Status::Failed)?;
-    let mut trials = Vec::new();
+    let mut trials: Vec<Trial> = Vec::new();
+    let mut cache = TrialCache::default();
     let mut retained = None;
     let mut shared_frames = 0;
     let mut cold_overhead = Duration::ZERO;
@@ -169,6 +174,7 @@ async fn calibrate<'a>(
         let job = Job { path: &scratch.movie, output: &output, options, ..*source };
         let pass = Pass { job, estimate: Duration::from_nanos(1) };
         let target = preflight(&pass, source).map_err(Status::Failed)?;
+        let hits = cache.hits;
         let review = Review {
             floors: &floors,
             groups: &groups,
@@ -176,23 +182,34 @@ async fn calibrate<'a>(
             limits: &limits,
             previous: None,
             history: None,
+            trial: share.then_some(TrialAudit {
+                cache: &mut cache,
+                last: trials.last().map(|trial| trial.samples.as_slice()),
+                retain: preset != H264Preset::Quality,
+            }),
         };
         let receipt = run.export(trials.len(), pass, &target, None, Some(super::super::Sharing::Across(&pictures)), Some(review)).await?;
         let encode = receipt.report.timing.encode_seconds.ok_or_else(unsupported)?;
         let wall = before.elapsed();
         let encode_us = (encode * 1_000_000.0).ceil() as u64;
+        let mut overhead = wall.saturating_sub(Duration::from_micros(encode_us));
         if share {
             if trials.is_empty() {
-                cold_overhead = wall.saturating_sub(Duration::from_micros(encode_us));
+                cold_overhead = overhead;
             } else if receipt.shared_frames != plan.frames() {
                 return Err(Status::Failed(invalid("incomplete shared calibration inputs")));
+            }
+            // A cold delivery still needs the omitted decode. Carry the
+            // measured floor through consecutive equivalent trials.
+            if cache.hits > hits {
+                overhead = overhead.max(trials.last().ok_or_else(unsupported)?.overhead);
             }
             shared_frames += receipt.shared_frames;
             retained = Some(pictures);
         }
-        trials.push(Trial { setting: Setting::read(&output).ok_or_else(unsupported)?, samples: receipt.observations, wall, encode_us });
+        trials.push(Trial { setting: Setting::read(&output).ok_or_else(unsupported)?, samples: receipt.observations, overhead, encode_us });
     }
     run.remaining(source)?;
     drop(retained);
-    Ok(Profile { source, started, groups, trials, elapsed: started.elapsed(), shared_frames, cold_overhead })
+    Ok(Profile { source, started, groups, trials, elapsed: started.elapsed(), shared_frames, reused_audits: cache.hits, cold_overhead })
 }

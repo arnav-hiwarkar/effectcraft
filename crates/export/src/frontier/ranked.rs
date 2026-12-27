@@ -371,6 +371,7 @@ impl Run<'_> {
                 limits: policy.max_error,
                 previous: published.last().map(|p| p.observations.as_slice()),
                 history: Some(&mut history),
+                trial: None,
             });
             let sharing = pictures.as_ref().map(super::Sharing::Across);
             let receipt = self.export(index, pass, &destination, Some(expires), sharing, review).await?;
@@ -524,7 +525,7 @@ pub async fn export_autotuned_async(
         index = pick.slot;
         job.output = &outputs[index];
         selected = Some(job.output.h264_preset);
-        let review = Review { floors: ranking.shots, groups: ranking.groups, budget: ranking.video, limits: audit.max_error, previous: None, history: None };
+        let review = Review { floors: ranking.shots, groups: ranking.groups, budget: ranking.video, limits: audit.max_error, previous: None, history: None, trial: None };
         let pass = Pass { job, estimate: pick.cost };
         let sharing = Some(super::Sharing::Across(&pictures));
         let receipt = run.export(index, pass, &destination, Some(pick.expires), sharing, Some(review)).await?;
