@@ -92,7 +92,7 @@ impl Adapter {
         // A generic bridge hello can identify only the API. Manual probes
         // still work without sysfs, but cannot qualify automatic selection.
         #[cfg(target_os = "linux")]
-        let (identified, physical) = if device.api.eq_ignore_ascii_case("qsv") || device.api.eq_ignore_ascii_case("vaapi") {
+        let (identified, physical) = if needs_render_node(&device.api) {
             let identity = self.render_node.as_deref().and_then(drm::identity);
             identity.as_ref().map(|id| id.calibration).hash(&mut key);
             (identity.is_some(), identity.map(|id| id.physical))
@@ -109,17 +109,30 @@ impl Adapter {
         // layout, colour and optional controls. Only the job number is transient.
         self.settings.hash(&mut key);
         serde_json::to_vec(&(device, open)).map_err(|e| VideoError::Request(e.to_string()))?.hash(&mut key);
-        let plan = blocklist::begin_probe(key.finish(), budget).map_err(|failure| match failure {
-            blocklist::ProbeFailure::Unsupported => VideoError::CachedUnsupported,
-            blocklist::ProbeFailure::TimedOut(_) => VideoError::CachedTimeout,
-        })?;
+        let plan = probe_ticket(&device.api, physical, key.finish(), budget)?;
         Ok(Probe { block_id, plan, physical, settings: identified.then_some(key.finish()) })
     }
 }
 
+fn needs_render_node(api: &str) -> bool {
+    api.eq_ignore_ascii_case("qsv") || api.eq_ignore_ascii_case("vaapi")
+}
+
+fn probe_ticket(api: &str, physical: Option<u64>, plan: u64, budget: Duration) -> Result<Option<blocklist::ProbeTicket>, VideoError> {
+    // An API-only hello can describe a different GPU on the next launch.
+    // Without a resolved node, neither consult nor populate the negative cache.
+    if needs_render_node(api) && physical.is_none() {
+        return Ok(None);
+    }
+    blocklist::begin_probe(plan, budget).map(Some).map_err(|failure| match failure {
+        blocklist::ProbeFailure::Unsupported => VideoError::CachedUnsupported,
+        blocklist::ProbeFailure::TimedOut(_) => VideoError::CachedTimeout,
+    })
+}
+
 pub(super) struct Probe {
     pub block_id: String,
-    pub plan: blocklist::ProbeTicket,
+    pub plan: Option<blocklist::ProbeTicket>,
     pub physical: Option<u64>,
     settings: Option<u64>,
 }
@@ -151,6 +164,16 @@ impl Probe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn negative_probes_require_a_resolved_device_for_qsv_and_vaapi() {
+        let ticket = |api, physical| probe_ticket(api, physical, 42, Duration::from_secs(2)).unwrap();
+        for api in ["qsv", "VAAPI", "QSV", "vaapi"] {
+            assert!(ticket(api, None).is_none());
+            assert!(ticket(api, Some(1)).is_some());
+        }
+        assert!(ticket("nvenc", None).is_some());
+    }
 
     #[test]
     fn explicit_b_trials_cannot_be_downgraded_by_the_environment() {
