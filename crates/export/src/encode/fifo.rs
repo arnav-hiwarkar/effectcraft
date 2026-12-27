@@ -231,6 +231,47 @@ mod tests {
     }
 
     #[test]
+    fn the_next_window_can_start_while_the_first_consumer_is_stalled() {
+        use std::sync::mpsc::sync_channel;
+
+        exercise(|cx, _| {
+            let beside = Beside::shared();
+            let parallel = beside.render_pool().is_some();
+            let (started, rendering) = sync_channel(1);
+            let (accepted, consuming) = sync_channel(1);
+            // No throughput assertion. Bound both test-only waits so a
+            // reintroduced drain fails instead of hanging the test runner.
+            let timeout = Duration::from_secs(10);
+            let end = block_on(run(
+                cx,
+                beside,
+                0..4,
+                move |span, send| {
+                    if span.start == 2 && parallel {
+                        started.send(()).unwrap();
+                        consuming.recv_timeout(timeout).unwrap();
+                    }
+                    for i in span {
+                        assert!(send(i, i));
+                    }
+                    Ok(true)
+                },
+                move |k, picture| {
+                    if k == 0 && parallel {
+                        rendering.recv_timeout(timeout).unwrap();
+                        accepted.send(()).unwrap();
+                    }
+                    assert_eq!(k, picture);
+                    Ok(())
+                },
+                |_| Ok(()),
+            ))
+            .unwrap();
+            assert_eq!(end, 4);
+        });
+    }
+
+    #[test]
     fn failure_or_cancellation_releases_both_windows_before_return() {
         exercise(|cx, stop| {
             for failure in ["producer", "consumer", "progress", "stop", "decline", "missing", "reorder", "both"] {
