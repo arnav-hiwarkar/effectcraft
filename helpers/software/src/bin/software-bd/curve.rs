@@ -138,9 +138,9 @@ fn integral(curve: &[Segment], low: f64, high: f64) -> f64 {
     sum
 }
 
-// After compare validates both ladders, fit PSNR directly against log payload.
+// After compare validates both ladders, fit the decoded score directly against log payload.
 // Swapping the arguments makes a positive peak a loss for the candidate.
-pub(super) fn worst_psnr_loss(base: &[Point], candidate: &[Point], plane: usize) -> Result<(f64, f64), &'static str> {
+pub(super) fn worst_quality_loss(base: &[Point], candidate: &[Point], plane: usize) -> Result<(f64, f64), &'static str> {
     let payload = |points: &[Point]| points.iter().map(|p| (p.bytes as f64).ln()).collect::<Vec<_>>();
     let a = payload(base);
     let b = payload(candidate);
@@ -229,7 +229,7 @@ mod tests {
         let mut candidate = base.clone();
         // A steeper slope at the third knot pulls the preceding segment down.
         candidate[3].quality[0] += 0.1;
-        let (loss, bytes) = worst_psnr_loss(&base, &candidate, 0).unwrap();
+        let (loss, bytes) = worst_quality_loss(&base, &candidate, 0).unwrap();
         assert!(loss > 0.0);
         assert!(bytes > base[1].bytes as f64 && bytes < base[2].bytes as f64);
     }

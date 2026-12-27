@@ -18,7 +18,7 @@ const METRICS: [&str; 4] = ["Y", "U", "V", "VMAF"];
 // The same limits the host applies to an installed table.
 const MAX_RATE_PCT: f64 = 2.0;
 const MIN_SPEED: f64 = 1.5;
-const PSNR_ROUNDOFF_DB: f64 = 1e-9;
+const QUALITY_ROUNDOFF: f64 = 1e-9;
 const MAX_ROWS: usize = 256;
 
 struct Request<'a> {
@@ -159,18 +159,20 @@ impl<'a> Evidence<'a> {
                         if delta.rate.mean_log > 0.0 {
                             return Err(why(&format!("BD-rate loss {:+.6}%", delta.rate.mean_log.exp_m1() * 100.0)));
                         }
-                        if plane < 3 {
-                            let (loss, bytes) = super::curve::worst_psnr_loss(&pair.base, &pair.candidate, plane).map_err(why)?;
-                            if loss > PSNR_ROUNDOFF_DB {
-                                return Err(why(&format!("loses {loss:.6} dB at equal payload near {bytes:.0} bytes")));
-                            }
-                            // Paired targets were checked by compare. A device can
-                            // underspend and win at equal bytes yet lose at this key.
-                            for (sw, vt) in pair.base.iter().zip(&pair.candidate) {
-                                let drop_db = sw.quality[plane] - vt.quality[plane];
-                                if drop_db > PSNR_ROUNDOFF_DB && eligible.remove(&vt.target) {
-                                    eprintln!("{label}: {scene} {} excludes {} kbps, loses {drop_db:.9} dB at requested rate", METRICS[plane], vt.target);
-                                }
+                        let unit = if plane < 3 { "dB" } else { "points" };
+                        let (loss, bytes) = super::curve::worst_quality_loss(&pair.base, &pair.candidate, plane).map_err(why)?;
+                        if loss > QUALITY_ROUNDOFF {
+                            return Err(why(&format!("loses {loss:.9} {unit} at equal payload near {bytes:.0} bytes")));
+                        }
+                        // Paired targets were checked by compare. A device can
+                        // underspend and win at equal bytes yet lose at this key.
+                        for (sw, vt) in pair.base.iter().zip(&pair.candidate) {
+                            let loss_at_target = sw.quality[plane] - vt.quality[plane];
+                            if loss_at_target > QUALITY_ROUNDOFF && eligible.remove(&vt.target) {
+                                eprintln!(
+                                    "{label}: {scene} {} excludes {} kbps, loses {loss_at_target:.9} {unit} at requested rate",
+                                    METRICS[plane], vt.target
+                                );
                             }
                         }
                     }
@@ -350,6 +352,31 @@ mod tests {
         .unwrap();
         assert!(!output.contains(&key(2)));
         assert!((0..LEVELS).filter(|&n| n != 2).all(|n| output.contains(&key(n))));
+    }
+
+    #[test]
+    fn vt_vmaf_loss_at_one_target_can_fail_the_key_or_the_entire_fit() {
+        let run = |same_bytes| {
+            table_for("VideoToolbox", |scene, hw, level, row| {
+                if hw {
+                    row[5] = "vt-screened".into();
+                    if scene == "cards" && level == 2 {
+                        row[14] = "32/32/32/31.99/cards/hw".into();
+                        if same_bytes {
+                            row[8] = (2000 << level).to_string();
+                        }
+                    }
+                }
+            })
+        };
+        // Underspending still wins at equal payload. Only this key loses.
+        let output = run(false).unwrap();
+        assert!(!output.contains(&key(2)));
+        assert!((0..LEVELS).filter(|&n| n != 2).all(|n| output.contains(&key(n))));
+
+        // Spending the full budget exposes the loss in the shared fit too.
+        let reason = run(true).unwrap_err();
+        assert!(reason.contains("cards VMAF") && reason.contains("equal payload"), "{reason}");
     }
 
     #[test]
