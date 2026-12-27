@@ -12,7 +12,7 @@ import tempfile
 import time
 
 
-# Direct operator-installed programs via the same cold, single-shot linker
+# Direct operator-installed programs via the same cold, cut-anchored linker
 # as the MP4 experiment. Never pool them with FFmpeg library wrappers.
 PIPES = {
     "pipe-svt10": ("av1", "svt-av1"),
@@ -22,13 +22,13 @@ PIPES = {
 RECIPES = {
     **PIPES,
     "x264": ("h264", "libx264 -preset veryfast"),
-    "x265": ("hevc", "libx265 -preset ultrafast -x265-params pools=1:frame-threads=1:open-gop=0:info=0"),
+    "library-x265": ("hevc", "libx265 -preset ultrafast -x265-params pools=1:frame-threads=1:open-gop=0:info=0"),
     "kvazaar": ("hevc", "libkvazaar -kvazaar-params preset=fast,gop=0,owf=0,threads=2"),
     "libaom": ("av1", "libaom-av1 -usage good -cpu-used 6 -row-mt 1"),
     "libvpx": ("vp9", "libvpx-vp9 -deadline good -cpu-used 5 -row-mt 1"),
     "rav1e": ("av1", "librav1e -speed 10"),
     "openh264": ("h264", "libopenh264"),
-    **{f"svt{p}": ("av1", f"libsvtav1 -preset {p} -svtav1-params lp=1:tune=0") for p in (8, 10, 12)},
+    **{f"library-svt{p}": ("av1", f"libsvtav1 -preset {p} -svtav1-params lp=1:tune=0") for p in (8, 10, 12)},
 }
 COLOUR = "-color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709".split()
 
@@ -55,6 +55,23 @@ def raw(opts, src):
             "-framerate", str(opts.fps), *COLOUR, "-i", src]
 
 
+def policy(recipe):
+    if recipe in PIPES:
+        return "low-delay", "target-bitrate" if recipe == "pipe-kvazaar" else "cbr"
+    if recipe.startswith("library-svt"):
+        return "random-access", "ffmpeg-bitrate"
+    return "gop-zero" if recipe == "kvazaar" else "library-default", "ffmpeg-bitrate"
+
+
+def cut_plan(cuts, frames, fps):
+    start = 0
+    require(len(cuts) < 1024, "too many shots")
+    for end in [*cuts, frames]:
+        require((2 if end != frames else 1) <= end - start <= 2 * fps, "invalid or overlong shot")
+        start = end
+    return ",".join(map(str, cuts)) or "-"
+
+
 def command(opts, route, src, dst, rate):
     codec, settings = RECIPES[opts.recipe]
     if route != "candidate":
@@ -63,7 +80,7 @@ def command(opts, route, src, dst, rate):
     if opts.recipe in PIPES:
         return [opts.driver, f"{settings}@sha256:{opts.helper_sha256}", opts.helper, src, dst,
                 str(opts.width), str(opts.height), str(opts.fps), "1", str(opts.frames),
-                str(rate), str(2 * opts.fps), "-"]
+                str(rate), str(2 * opts.fps), cut_plan(opts.cuts, opts.frames, opts.fps)]
     return [opts.ffmpeg, "-nostdin", "-hide_banner", "-xerror", *raw(opts, src), "-map", "0:v:0",
             "-fps_mode", "passthrough", "-c:v", *settings.split(), "-threads", "2",
             "-b:v", f"{rate}k", "-g", str(opts.fps * 2), *COLOUR, dst]
@@ -78,18 +95,21 @@ def validate(opts, stdout, log, rate, route):
     if opts.recipe in PIPES:
         receipt = (f"{settings}@sha256:{opts.helper_sha256} k{rate} {opts.width}x{opts.height} "
                    f"b8 frames={opts.frames} reused=0")
+        prediction, mode = policy(opts.recipe)
+        cuts = cut_plan(opts.cuts, opts.frames, opts.fps)
+        require(log.strip() == f"prediction={prediction} rate_mode={mode} cuts={cuts}", "helper policy mismatch")
         require(stdout.strip() == receipt.encode(), "wrong helper pin, rate, input or cached shot")
         return
     require(f"({settings.split()[0]})" in log, "wrong FFmpeg mapping")
     require(not re.search(r"Error parsing|Unknown option|has not been used|Failed to set (?!thread priority)", log, re.I),
             "rejected or unused encoder option")
-    if opts.recipe.startswith("svt"):
+    if opts.recipe.startswith("library-svt"):
         config = re.findall(r"preset / tune / pred struct\s*:\s*(\d+) / ([^/\n]+) / random access", log)
-        require(len(config) == 1 and config[0][0] == opts.recipe[3:] and
+        require(len(config) == 1 and config[0][0] == opts.recipe.removeprefix("library-svt") and
                 config[0][1].strip().lower() in ("vq", "visual quality", "0"), f"SVT override {config}")
 
 
-def verify(opts, info, codec):
+def verify(opts, info, codec, cuts=None):
     stream, = info["streams"]
     frames = info["frames"]
     require((stream["codec_name"], stream["width"], stream["height"], stream["pix_fmt"]) ==
@@ -97,16 +117,20 @@ def verify(opts, info, codec):
     require(len(frames) == opts.frames, "short or long decode")
     step = Fraction(stream["time_base"]) * opts.fps
     last = None
+    keys = []
     for i, frame in enumerate(frames):
         require(frame["pts"] * step == i and frame["duration"] * step == 1, "wrong presentation grid")
         if frame["key_frame"]:
             require(last is None or i - last <= 2 * opts.fps, "late key")
+            keys.append(i)
             last = i
         require(last is not None and i - last < 2 * opts.fps, "missing key")
+    if cuts is not None:
+        require(keys == [0, *cuts], "decoded key map differs from editorial cuts")
     return {k: stream.get(k) for k in ("color_range", "color_space", "color_transfer", "color_primaries")}
 
 
-def measure(opts, src, dst):
+def measure(opts, src, dst, route):
     fields = ("stream=codec_name,width,height,pix_fmt,time_base,color_range,color_space,color_transfer,color_primaries"
               ":frame=key_frame,pts,duration:packet=size")
     data, _ = run([opts.ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", fields,
@@ -115,7 +139,7 @@ def measure(opts, src, dst):
     items = info["packets_and_frames"]
     packets = [int(p["size"]) for p in items if p["type"] == "packet"]
     info["frames"] = [p for p in items if p["type"] == "frame"]
-    colour = verify(opts, info, RECIPES[opts.recipe][0])
+    colour = verify(opts, info, RECIPES[opts.recipe][0], opts.cuts if route == "candidate" and opts.recipe in PIPES else None)
     require(packets and min(packets) > 0, "missing video packets")
     _, log = run([opts.ffmpeg, "-nostdin", "-xerror", "-hide_banner", "-i", dst, *raw(opts, src),
                   "-filter_complex", "[0:v][1:v]psnr=shortest=1", "-f", "null", "-"])
@@ -144,8 +168,12 @@ def sweep(opts, work, report):
         report[route] = []
     for rate in opts.rates:
         for route in routes:
-            report[route].append(dict(source=report["source"], backend=opts.recipe if route == "candidate" else route,
+            prediction, mode = policy(opts.recipe) if route == "candidate" else ("craft-default", "target-bitrate")
+            report[route].append(dict(prediction=prediction, rate_mode=mode, source=report["source"], backend=opts.recipe if route == "candidate" else route,
                                       kbps=rate, wall_ns=[], verified=False))
+        if opts.recipe in PIPES:
+            report["candidate"][-1].update(cuts=opts.cuts, helper=report["pins"]["helper"],
+                                           driver=report["pins"]["driver"], reused=0)
         for iteration in range(1 if opts.smoke else 5):
             order = routes[iteration % len(routes):] + routes[:iteration % len(routes)]
             for route in order:
@@ -159,7 +187,7 @@ def sweep(opts, work, report):
                 point.setdefault("thread_priority_warnings", []).append(log.count("Failed to set thread priority"))
                 fingerprint = digest(dst)
                 if iteration == 0:
-                    point.update(measure(opts, src, dst), file_sha256=fingerprint)
+                    point.update(measure(opts, src, dst, route), file_sha256=fingerprint)
                 else:
                     require(point["file_sha256"] == fingerprint, "unstable bitstream")
                 dst.unlink()
@@ -178,6 +206,7 @@ def main():
     parser.add_argument("--regime", required=True)
     parser.add_argument("--recipe", required=True, choices=RECIPES)
     parser.add_argument("--rates", nargs="+", type=int, required=True)
+    parser.add_argument("--cuts", nargs="+", type=int, default=[], help="interior picture indices for direct helpers")
     parser.add_argument("--driver", type=Path, help="trusted helper_link example binary")
     parser.add_argument("--helper", type=Path, help="absolute approved codec CLI path")
     parser.add_argument("--helper-sha256", help="independently supplied SHA-256 of the helper")
@@ -187,9 +216,11 @@ def main():
         if not (opts.driver and opts.driver.is_absolute() and opts.helper and opts.helper.is_absolute()
                 and re.fullmatch("[0-9a-f]{64}", opts.helper_sha256 or "")):
             parser.error("direct pipe recipes need absolute --driver, --helper and lowercase --helper-sha256")
-        if opts.frames > 2 * opts.fps:
-            parser.error("one editorial shot must fit the Craft two-second key limit")
-    elif opts.driver or opts.helper or opts.helper_sha256:
+        try:
+            cut_plan(opts.cuts, opts.frames, opts.fps)
+        except ValueError as exc:
+            parser.error(str(exc))
+    elif opts.driver or opts.helper or opts.helper_sha256 or opts.cuts:
         parser.error("helper options require an explicit pipe recipe")
     if not opts.smoke and (not opts.stock or not opts.patched or len(opts.rates) < 4):
         parser.error("supply stock and patched encbench programs and at least four rates")
@@ -198,7 +229,7 @@ def main():
             and 1 <= opts.fps <= 120):
         parser.error("need ascending unique kbps, even geometry, positive frames and 1..120 fps")
     report = dict(regime=opts.regime, width=opts.width, height=opts.height, frames=opts.frames, fps=opts.fps,
-                  recipe=opts.recipe, rates=opts.rates, status="hold")
+                  recipe=opts.recipe, rates=opts.rates, cuts=opts.cuts, status="hold")
     try:
         with tempfile.TemporaryDirectory() as tmp:
             sweep(opts, Path(tmp), report)

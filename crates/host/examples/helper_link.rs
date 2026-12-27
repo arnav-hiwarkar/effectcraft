@@ -103,6 +103,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("raw master changed during linking".into());
     }
     stage.persist_noclobber(destination)?;
+    let mode = match recipe {
+        "svt-av1" | "aom-av1-good6" | "ffmpeg-aom-rt8" => "cbr",
+        _ => "target-bitrate",
+    };
+    eprintln!("prediction=low-delay rate_mode={mode} cuts={cuts}");
     println!("{api} k{} {}x{} b{bit_depth} frames={count} reused={reused}", movie.bitrate_kbps, movie.width, movie.height);
     Ok(())
 }
