@@ -44,3 +44,25 @@ and bypasses interval-based packet caches. The configured keyframe interval
 must cover the longest shot. The test
 `irregular_cuts_are_independent_in_display_order_even_after_a_one_frame_ripple`
 checks random access after a one-frame trim at fractional cadence.
+
+## Paired decoder receipts
+
+Run the two builds from separate paths on the same moving constant-rate source.
+
+```sh
+python3 bench/export-pair/seek.py source.mp4 base/seek_census head/seek_census seek.jsonl
+```
+
+The runner alternates arm order across five pairs per case. It records source
+sync positions, input and executable hashes, thread count, raw decoder counts
+and output hashes. It checks presentation cadence, geometry, colour tags and
+every native decoded frame against the first output in that case. A missing
+final `complete` record means the comparison is incomplete. Keep the build
+revisions and patch receipts alongside the JSON lines.
+
+Read `pictures_per_output` beside `pictures_per_position`. The simultaneous
+case needs two distinct source positions per output. A ratio near two per
+output there is consistent with one decode per requested position. Compare
+the trimmed and linear cases before diagnosing a repeated seek. In the
+single-position case below 1.5 pictures per output, deprioritize redundant
+decode work for that source. These ratios do not measure whole-export speed.

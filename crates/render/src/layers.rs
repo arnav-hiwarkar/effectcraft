@@ -1520,8 +1520,8 @@ impl<'a> Renderer<'a> {
 
     /// For independent channels, the whole sequence is one lookup including
     /// layer boundaries. Both blending-space conversions are curves only.
-    fn adjust_by_channel(&self, ctx: &EvalCtx, run: &[(&Layer, f32)], canvas: &mut Canvas) -> bool {
-        if self.clip.is_some() || self.pipe.levels.is_none() {
+    pub(super) fn adjust_by_channel(&self, ctx: &EvalCtx, run: &[(&Layer, f32)], canvas: &mut Canvas) -> bool {
+        if (self.clip.is_some() && !self.fuse_window_grades) || self.pipe.levels.is_none() {
             return false;
         }
         for &(layer, _) in run {
@@ -1544,11 +1544,20 @@ impl<'a> Renderer<'a> {
                 return false;
             }
         }
-        let count = (canvas.width as usize).saturating_mul(canvas.height as usize);
+        // Only map the entire backing when it is exactly the requested
+        // window. A full backing with a smaller clip still needs bands.
+        let (window, pixels) = canvas.point_pixels(self.clip);
+        if window != self.clip {
+            return false;
+        }
+        let count = match &pixels {
+            PointPixels::Bytes(px) => px.len(),
+            PointPixels::Floats(px) => px.len(),
+        };
         let alphas = if self.pipe.levels == Some(255.0) && count >= 4096 {
-            match canvas.bytes() {
-                Some(px) => Channels::alphas(px, |p| p[3]),
-                None => Channels::alphas(&canvas.image().data, |p| (p[3] * 255.0 + 0.5) as u8),
+            match &pixels {
+                PointPixels::Bytes(px) => Channels::alphas(px, |p| p[3]),
+                PointPixels::Floats(px) => Channels::alphas(px, |p| (p[3] * 255.0 + 0.5) as u8),
             }
         } else {
             Vec::new()
@@ -1564,14 +1573,18 @@ impl<'a> Renderer<'a> {
         };
         // A miss is a compact row of original pixels. With full coverage the
         // adjustment has no spatial inputs, including at the layer boundaries.
-        match canvas.bytes() {
-            Some(px) => table.map_bytes(px, |row| {
+        // Miss rows are tightly packed at (0, 0). A global clip here
+        // would silently drop translucent or non-quantized samples.
+        let local = Renderer { clip: None, ..*self };
+        log::trace!(target: "effectcraft_cover", "cpu_grade layers={} pixels={count} window={}", run.len(), window.is_some());
+        match pixels {
+            PointPixels::Bytes(px) => table.map_bytes(px, |row| {
                 let size = (row.len() as u32, 1);
-                self.adjust_in_bands(ctx, run, (row, size), None, None);
+                local.adjust_in_bands(ctx, run, (row, size), None, None);
             }),
-            None => table.map_floats(&mut canvas.image().data, |row| {
+            PointPixels::Floats(px) => table.map_floats(px, |row| {
                 let size = (row.len() as u32, 1);
-                self.adjust_in_bands(ctx, run, (row, size), None, None);
+                local.adjust_in_bands(ctx, run, (row, size), None, None);
             }),
         }
         true

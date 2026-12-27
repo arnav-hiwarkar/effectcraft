@@ -431,10 +431,9 @@ pub fn drop_shadow_pad(dist: f64, soft: f64) -> u32 {
     ((dist + soft * 1.5).ceil() as u32).saturating_add(2)
 }
 
-/// The alpha of a black shadow of `src`: `faded`, moved by `by` and blurred. Its colour is nothing, and
-/// blurred with the alpha it stays so. `None`: only the blur of the whole image gives its pixels (one
-/// that blurs nothing keeps a negative zero; what is not finite spreads to the colour).
-fn black_shadow(src: &Image, by: (f64, f64), sigma: f64, faded: impl Fn(f32) -> f32 + Sync) -> Option<Mask> {
+/// A translated, blurred shadow mask. Require a real blur and finite input so
+/// a zero colour component cannot retain signed zero or spread a NaN.
+fn blurred_shadow_mask(src: &Image, by: (f64, f64), sigma: f64, faded: impl Fn(f32) -> f32 + Sync) -> Option<Mask> {
     let (w, h) = (src.width as usize, src.height as usize);
     // Avoid the tap table and row buffers on tiny or very short pictures.
     if src.data.len() < 4096 || h < 16 || !by.0.is_finite() || !by.1.is_finite() || !box_radii(sigma, 3).iter().any(|&r| r > 0) {
@@ -494,14 +493,17 @@ fn drop_shadow(ctx: &EffectCtx, mut b: Buf) -> Buf {
         holds_blur = b.img.width.saturating_sub(w0) >= need && b.img.height.saturating_sub(h0) >= need;
     }
     let (dx, dy) = (dir.sin() * dist, -dir.cos() * dist);
-    let black = [color[0], color[1], color[2]] == [0.0; 3];
-    if black
+    // A unit channel follows exactly the same sums as alpha. Moving any
+    // other nonzero multiplier past the blur would change rounding.
+    let tint = [color[0], color[1], color[2]];
+    if tint.iter().all(|&c| c == 0.0 || c == 1.0)
         && holds_blur
-        && let Some(shadow) = black_shadow(&b.img, (dx, dy), soft / 2.0, |a| a * opacity * color[3])
+        && let Some(shadow) = blurred_shadow_mask(&b.img, (dx, dy), soft / 2.0, |a| a * opacity * color[3])
     {
         b.img.data.par_iter_mut().zip(&shadow.data).with_min_len(4096).for_each(|(o, &s)| {
             let k = 1.0 - o[3];
-            *o = if only { [0.0, 0.0, 0.0, s] } else { [o[0] + 0.0 * k, o[1] + 0.0 * k, o[2] + 0.0 * k, o[3] + s * k] };
+            let [r, g, b] = tint.map(|c| if c == 0.0 { 0.0 } else { s });
+            *o = if only { [r, g, b, s] } else { [o[0] + r * k, o[1] + g * k, o[2] + b * k, o[3] + s * k] };
         });
         return b;
     }
@@ -1358,6 +1360,12 @@ mod tests {
                 };
                 let (black, green) = (run([0.0, 0.0, 0.0, 1.0]), run([0.0, 1.0, 0.0, 1.0]));
                 assert_eq!(black.offset, green.offset);
+                // A fractional red component forces the independent RGBA blur.
+                let reference = run([0.5, 1.0, 0.0, 1.0]);
+                assert_eq!(green.offset, reference.offset);
+                for (g, r) in green.img.data.iter().zip(&reference.img.data) {
+                    assert_eq!([1, 2, 3].map(|c| g[c].to_bits()), [1, 2, 3].map(|c| r[c].to_bits()));
+                }
                 for (b, g) in black.img.data.iter().zip(&green.img.data) {
                     assert_eq!([0, 2, 3].map(|c| b[c].to_bits()), [0, 2, 3].map(|c| g[c].to_bits()), "softness {softness}, distance {distance}, only {only}");
                 }

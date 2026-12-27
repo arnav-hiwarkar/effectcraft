@@ -93,6 +93,8 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     std::fs::create_dir(directory).map_err(|e| format!("need a fresh output directory: {e}"))?;
     let trial = Trial { project, comp, format, bitrate, directory };
     let mut ratios = Vec::new();
+    let mut seconds = Vec::new();
+    let mut keys = None;
     for i in 0..5 {
         let [first, second] = if i % 2 == 0 { [a, b] } else { [b, a] };
         let controls = || -> Result<_, String> { Ok([trial.export(first, &format!("{i}-solo-1"))?, trial.export(second, &format!("{i}-solo-2"))?]) };
@@ -113,10 +115,23 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         };
         let ratio = compare(solo.each_ref(), pair.each_ref(), wall)?;
         ratios.push(ratio);
+        // Undo the alternating launch order before recording the table.
+        let a = i % 2;
+        let b = 1 - a;
+        let current = [a, b].map(|j| solo[j]["probe"]["pair_key"].as_u64().map(|key| format!("{key:016x}")));
+        if keys.as_ref().is_some_and(|prior| prior != &current) {
+            return Err("device or settings generation changed during trial".into());
+        }
+        keys = Some(current);
+        seconds.push(json!([solo[a]["render_call_s"], solo[b]["render_call_s"], pair[a]["render_call_s"], pair[b]["render_call_s"], wall]));
         println!("{}", json!({"round":i, "a_first":i%2==0, "controls":solo, "pair":pair, "pair_wall_s":wall, "throughput_vs_best_single":ratio}));
     }
     ratios.sort_by(f64::total_cmp);
-    println!("{}", json!({"median_throughput_vs_best_single":ratios[2], "quality_verified":false, "engine_count_verified":false}));
+    let summary = json!({
+        "median_throughput_vs_best_single":ratios[2], "quality_verified":false, "engine_count_verified":false,
+        "pair_trial":{"keys":keys, "seconds":seconds}
+    });
+    println!("{summary}");
     Ok(())
 }
 

@@ -262,6 +262,12 @@ struct Output {
     params: [u8; 32],
 }
 
+impl Output {
+    fn uniform(device: &wgpu::Device, params: &[u8; 32]) -> wgpu::Buffer {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("yuv420 params"), contents: params, usage: wgpu::BufferUsages::UNIFORM })
+    }
+}
+
 struct Buffers {
     packed: Option<damage::Packed>,
     output: Output,
@@ -284,11 +290,7 @@ impl Buffers {
             other => other.map(|b| (b.output.storage, b.staging)),
         };
         crate::context::init_resource(device, "yuv420 buffers", || {
-            let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("yuv420 params"),
-                contents: &params,
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
+            let uniform = Output::uniform(device, &params);
             if let Some((storage, staging)) = cached {
                 return Self { packed: None, output: Output { storage, uniform, params }, staging };
             }
@@ -649,6 +651,12 @@ struct Composite {
     bytes_per_load: u64,
 }
 
+impl Composite {
+    fn read_bytes(&self) -> u64 {
+        (self.loads - self.float_inputs) * self.bytes_per_load + self.float_inputs * 16
+    }
+}
+
 impl From<GpuImage> for MovieInput {
     fn from(canvas: GpuImage) -> Self {
         Self { canvas, composite: None }
@@ -698,7 +706,7 @@ fn submit<'a, I: Into<MovieInput>>(
     }
     let reused = cached.is_some();
     let (pipe, extra, read_bytes) = match &composite {
-        Some(c) => (&c.pipeline, Some(c), (c.loads - c.float_inputs) * c.bytes_per_load + c.float_inputs * 16),
+        Some(c) => (&c.pipeline, Some(c), c.read_bytes()),
         None => (pipe, None, loads * 16),
     };
     // Only the native, unresized, byte NV12 path already rounds to RGB8.
@@ -1237,6 +1245,58 @@ mod accel_tests {
             descriptor.required_features = feature;
             let (device, queue) = pollster::block_on(adapter.request_device(&descriptor)).unwrap();
             exercise(&crate::Gpu::new(&adapter, device, queue).unwrap());
+        }
+    }
+
+    /// The bounds below are in half-bytes per pixel. One float readback breaks them.
+    #[test]
+    fn packed_exports_read_back_only_their_planes() {
+        use effectcraft_export::render_queue::{Channels, CodecProfile, OutputFormat, OutputModule, RenderSettings, TimeSpan, WebmVideoCodec};
+        let Some(g) = crate::tests::gpu() else { return };
+        let (w, h, frames) = (128, 64, 20);
+        let mut s = scene(w, h);
+        let rate = FrameRate::FPS_30;
+        let comp = s.p.comp_mut(s.cid).expect("the comp");
+        comp.duration = rate.tick_of(frames);
+        // Pictures that change during and after the first batch.
+        comp.layers[0].in_point = rate.tick_of(3);
+        comp.layers[1].in_point = rate.tick_of(18);
+        s.p.settings.gpu_acceleration = true;
+        let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+        for (format, profile, bytes) in [
+            (OutputFormat::H264, CodecProfile::Main, 3),
+            (OutputFormat::Hevc, CodecProfile::Main, 3),
+            (OutputFormat::Hevc, CodecProfile::Main10, 6),
+            (OutputFormat::WebM, CodecProfile::Main, 5),
+            (OutputFormat::Uncompressed, CodecProfile::Main, 8),
+            (OutputFormat::ProRes, CodecProfile::Main, 8),
+        ] {
+            let mut output = OutputModule::for_format(format);
+            output.codec.profile = profile;
+            if format == OutputFormat::WebM {
+                output.webm_codec = WebmVideoCodec::Vp9;
+                output.channels = Channels::Rgba;
+            }
+            let renderer = std::sync::Mutex::new(Some(Backend::Gpu));
+            let job = effectcraft_export::Job {
+                project: &s.p,
+                footage: &Pattern,
+                expr: None,
+                accel: Some(g),
+                comp: s.cid,
+                settings: &settings,
+                output: &output,
+                path: "/out/packed.mp4",
+                sink: Some(&|_, _| ()),
+                nested_switches: true,
+                options: effectcraft_export::JobOptions { renderer: Some(&renderer), ..Default::default() },
+            };
+            let before = g.context().transfer_stats();
+            effectcraft_export::export(&job, &mut |_| true).expect("export");
+            let after = g.context().transfer_stats();
+            let (pictures, read) = (after.readbacks - before.readbacks, after.readback_bytes - before.readback_bytes);
+            assert!((1..=frames as u64).contains(&pictures), "{format:?} {profile:?}: {pictures} readbacks");
+            assert!(2 * read <= bytes * pictures * u64::from(w * h), "{format:?} {profile:?}: {read} bytes in {pictures} readbacks");
         }
     }
 

@@ -442,16 +442,16 @@ pub(crate) trait Picture: Send + Sync + Sized {
     /// of finer values, which are never drawn in part.
     fn patched(&self, part: &[u8], rect: PxRect, w: u32) -> Option<Self>;
 
-    /// Both patches belong to one transition. Do not advance the temporal
-    /// predictor twice or let a single-rectangle prediction survive the split.
-    fn patched_pair(&self, parts: [(PxRect, Vec<u8>); 2], w: u32) -> Option<Self>;
+    /// All patches belong to one transition. Do not advance the temporal
+    /// predictor per patch or let a single-rectangle prediction survive the split.
+    fn patched_parts(&self, parts: Vec<(PxRect, Vec<u8>)>, w: u32) -> Option<Self>;
 }
 
 /// What [`Cx::shared`] drew of a frame: all of it, or the RGBA pixels of a rectangle.
 enum Drawn<T> {
     Whole(T),
     Part(PxRect, Vec<u8>),
-    Pair([(PxRect, Vec<u8>); 2]),
+    Parts(Vec<(PxRect, Vec<u8>)>),
 }
 
 /// Write the rows of `part` over the `rect` of a frame `w` pixels wide, `samples` to a pixel.
@@ -481,7 +481,7 @@ impl Picture for Vec<u8> {
         Some(out)
     }
 
-    fn patched_pair(&self, parts: [(PxRect, Vec<u8>); 2], w: u32) -> Option<Self> {
+    fn patched_parts(&self, parts: Vec<(PxRect, Vec<u8>)>, w: u32) -> Option<Self> {
         let mut out = self.clone();
         for (rect, part) in parts {
             patch(&mut out, &part, rect, w, 4);
@@ -670,8 +670,11 @@ pub(crate) struct Cx<'a> {
     pub(crate) splice_replay: bool,
     sparse_tiles: bool,
     split_damage: bool,
+    covered_holds: bool,
+    window_grades: bool,
     damage_census: bool,
     clip_crop: bool,
+    damage_bands: bool,
     cpu_sink: bool,
     main10_geometry: bool,
     main10_packs: std::sync::atomic::AtomicU64,
@@ -914,7 +917,10 @@ impl<'a> Cx<'a> {
             gop_holds: Default::default(),
             sparse_tiles: crate::switch::Exact::Tiles.on(),
             split_damage: crate::switch::Exact::SplitDamage.on(),
+            covered_holds: crate::switch::Exact::CoveredHolds.on(),
+            window_grades: crate::switch::Exact::WindowGrades.on(),
             damage_census: std::env::var_os("EFFECTCRAFT_SPLIT_CENSUS").is_some_and(|v| v == "1"),
+            damage_bands: crate::switch::Exact::DamageBands.on(),
             clip_crop: job.output.crop.enabled && crate::switch::Exact::Crop.allowed(),
             retained_gop_picture: Mutex::default(),
             card_movers: Default::default(),
@@ -1357,6 +1363,7 @@ impl<'a> Cx<'a> {
         r.job = self.job.options.strict_footage.then_some(self.number);
         if on == crate::JobRenderer::Cpu {
             r.effect_plan = self.effect_plan.as_ref();
+            r.fuse_window_grades = self.window_grades;
         }
         r.object_matte_warning = self.job.options.object_matte_warning.or(Some(&self.object_matte_warning));
         r
@@ -1589,7 +1596,25 @@ impl<'a> Cx<'a> {
     /// The runs of consecutive frames of `ks` that show one picture, with its key.
     pub fn runs(&self, comp: &Comp, ks: &[u64]) -> Vec<(Option<u64>, Vec<u64>)> {
         use rayon::prelude::*;
-        let keys: Vec<Option<u64>> = ks.par_iter().map(|k| self.held_key(comp, *k)).collect();
+        // Restrict this proof to render runs. Keep preflight, rate-control
+        // hints and cross-edit identities on their existing paths.
+        let cover = (self.covered_holds
+            && self.job.options.strict_footage
+            && self.frame_times.is_none()
+            && self.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu))
+        .then(|| self.renderer_on(crate::JobRenderer::Cpu));
+        let keys: Vec<_> = ks
+            .par_iter()
+            .map(|&k| {
+                if let Some(r) = &cover
+                    && let FrameSample::Progressive(t) = self.job.settings.sample(comp, k)
+                    && let Some(key) = r.covered_hold_key(self.job.comp, t)
+                {
+                    return Some(key);
+                }
+                self.held_key(comp, k)
+            })
+            .collect();
         let mut runs: Vec<(Option<u64>, Vec<u64>)> = Vec::with_capacity(ks.len());
         for (k, key) in ks.iter().zip(keys) {
             match runs.last_mut() {
@@ -1749,7 +1774,8 @@ impl<'a> Cx<'a> {
         {
             r.prepare_effects(self.job.comp, &[a, b]);
         }
-        let split = (self.split_damage || self.damage_census) && crop.is_none() && w.is_multiple_of(2) && h.is_multiple_of(2) && T::crop_patches(input);
+        let draw_regions = self.split_damage || self.damage_bands;
+        let split = (draw_regions || self.damage_census) && crop.is_none() && w.is_multiple_of(2) && h.is_multiple_of(2) && T::crop_patches(input);
         let damage = |i: usize| {
             let (Some((key, run)), Some(r)) = (runs.get(i), renderer) else { return (Damage::Whole, None) };
             let Some(first) = run.first() else { return (Damage::Nothing, None) };
@@ -1765,7 +1791,9 @@ impl<'a> Cx<'a> {
             }
             let (Some(then), Some(now)) = (time(first - 1), time(*first)) else { return (Damage::Whole, None) };
             if split {
-                let effectcraft_render::cache::DamageRegions { damage, pair, footprints } = r.damage_regions(self.job.comp, then, now, &held.rects);
+                let plan = r.damage_regions(self.job.comp, then, now, &held.rects);
+                let clips = plan.pair.map(Vec::from).or_else(|| if self.damage_bands { r.damage_bands(self.job.comp, &plan) } else { None });
+                let damage = plan.damage;
                 if self.damage_census {
                     let area = |r: PxRect| u64::from(r.x1 - r.x0) * u64::from(r.y1 - r.y0);
                     let box_px = match damage {
@@ -1773,19 +1801,19 @@ impl<'a> Cx<'a> {
                         Damage::Nothing => 0,
                         Damage::Rect(rect) => area(rect),
                     };
-                    let planned_px = pair.map_or(box_px, |[a, b]| area(a) + area(b));
+                    let planned_px = clips.as_ref().map_or(box_px, |parts| parts.iter().copied().map(area).sum());
                     if log::log_enabled!(target: "effectcraft_export", log::Level::Debug) {
-                        let rects = footprints.map(|list| list.into_iter().map(|r| [r.x0, r.y0, r.x1, r.y1]).collect::<Vec<_>>());
+                        let rects = plan.footprints.map(|list| list.into_iter().map(|r| [r.x0, r.y0, r.x1, r.y1]).collect::<Vec<_>>());
                         log::debug!(target: "effectcraft_export", "split_census job={} frame={first} box_px={box_px} planned_px={planned_px} size={w}x{h} rects={rects:?}", self.number);
                     }
                 }
-                let pair = pair.filter(|_| self.split_damage);
+                let clips = clips.filter(|_| draw_regions);
                 // A proved split can recover a transition beyond the usual
                 // whole-frame cutoff. It still inherits the previous picture.
-                if pair.is_some() && damage == Damage::Whole {
-                    return (Damage::Rect(PxRect { x0: 0, y0: 0, x1: w, y1: h }), pair);
+                if clips.is_some() && damage == Damage::Whole {
+                    return (Damage::Rect(PxRect { x0: 0, y0: 0, x1: w, y1: h }), clips);
                 }
-                return (damage, pair);
+                return (damage, clips);
             }
             let changed = r.damage(self.job.comp, then, now, &held.rects);
             (crop.map_or(changed, |view| view.damage(changed)), None)
@@ -1807,8 +1835,8 @@ impl<'a> Cx<'a> {
             self.draw_nested(comp, &ks_new);
             // (parts and whole frames side by side: one after the other would leave cores idle)
             let part_of = |k: u64| {
-                draw.iter().find_map(|(first, (d, pair))| match d {
-                    Damage::Rect(rect) if *first == k => Some((*rect, *pair)),
+                draw.iter().find_map(|(first, (d, clips))| match d {
+                    Damage::Rect(rect) if *first == k => Some((*rect, clips.as_deref())),
                     _ => None,
                 })
             };
@@ -1824,20 +1852,31 @@ impl<'a> Cx<'a> {
             };
             // Reuse the frame pool and its work stealing. Under a credit cap,
             // keep only one compositor live per admitted frame.
-            let parallel = self.split_damage && split && self.inflight().renders(true).is_none();
+            let parallel = draw_regions && split && self.inflight().renders(true).is_none();
             let pixels = |k: u64, on| match part_of(k) {
-                Some((rect, pair)) => {
+                Some((rect, clips)) => {
                     let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
                     let t = time(k)?;
                     let source = crop.map_or(rect, |view| view.canvas(rect));
                     Some(logged(k, &|r| {
                         let pack = self.pack(comp, channels);
-                        let Some([a, b]) = pair else { return Drawn::Part(rect, self.packed_region(r, t, source, pack)) };
+                        let Some(clips) = clips else { return Drawn::Part(rect, self.packed_region(r, t, source, pack)) };
                         let area = |r: PxRect| u64::from(r.x1 - r.x0) * u64::from(r.y1 - r.y0);
-                        log::debug!(target: "effectcraft_export", "split_damage frame={k} box_px={} drawn_px={} parallel={parallel}", area(rect), area(a) + area(b));
-                        let draw = |rect| (rect, self.packed_region(r, t, rect, pack));
-                        let (left, right) = if parallel { rayon::join(|| draw(a), || draw(b)) } else { (draw(a), draw(b)) };
-                        Drawn::Pair([left, right])
+                        log::debug!(target: "effectcraft_export", "split_damage frame={k} box_px={} drawn_px={} parallel={parallel} regions={}", area(rect), clips.iter().copied().map(area).sum::<u64>(), clips.len());
+                        // Keep at most two compositors live even for four bands.
+                        let batch = |slice: &[PxRect]| slice.iter().map(|&rect| (rect, self.packed_region(r, t, rect, pack))).collect::<Vec<_>>();
+                        let parts = if parallel {
+                            let (a, b) = clips.split_at(clips.len().div_ceil(2));
+                            let (mut left, right) = rayon::join(|| batch(a), || batch(b));
+                            left.extend(right);
+                            left
+                        } else {
+                            batch(clips)
+                        };
+                        if self.damage_census {
+                            log::debug!(target: "effectcraft_export", "cpu_regions job={} frame={k} count={} pixels={}", self.number, parts.len(), clips.iter().copied().map(area).sum::<u64>());
+                        }
+                        Drawn::Parts(parts)
                     }))
                 }
                 None => Some(match time(k) {
@@ -1863,7 +1902,7 @@ impl<'a> Cx<'a> {
                 Some(match px? {
                     Drawn::Whole(frame) => Drawn::Whole(frame.unwrap_or_else(|bytes| T::from_bytes(input, bytes, (w, h)))),
                     Drawn::Part(rect, bytes) => Drawn::Part(rect, bytes),
-                    Drawn::Pair(parts) => Drawn::Pair(parts),
+                    Drawn::Parts(parts) => Drawn::Parts(parts),
                 })
             });
             self.phases.add(Stage::Render, t);
@@ -1881,9 +1920,9 @@ impl<'a> Cx<'a> {
             if *new != Damage::Nothing {
                 last = match (drawn.next().flatten(), last) {
                     (Some(Drawn::Whole(picture)), _) => Some(Arc::new(picture)),
-                    (Some(Drawn::Pair(parts)), Some(last)) => {
+                    (Some(Drawn::Parts(parts)), Some(last)) => {
                         history = T::History::default();
-                        last.patched_pair(parts, w).map(Arc::new)
+                        last.patched_parts(parts, w).map(Arc::new)
                     }
                     (Some(Drawn::Part(rect, part)), Some(last)) => run.first().and_then(|&k| last.patch_frame(part, rect, (w, h), k, &mut history)),
                     _ => None,

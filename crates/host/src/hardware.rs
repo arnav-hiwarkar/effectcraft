@@ -13,7 +13,7 @@ mod software;
 mod vt;
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -31,6 +31,26 @@ use crate::FileExporter;
 /// The most an export's exchange file may take: two pictures with room for their packets, and the
 /// packets of the frames the encoder holds back.
 const MAX_EXCHANGE: u64 = 256 << 20;
+
+/// Look only beside the running application. The caller supplies its trusted
+/// executable directory, never a project directory or the working directory.
+pub fn installed_helper_path(exe_dir: &Path) -> Option<PathBuf> {
+    if !exe_dir.is_absolute() {
+        return None;
+    }
+    effectcraft_helper_host::video::find_video_helper_in(exe_dir)
+}
+
+/// Opt in to the bundled helper. Finding a file says nothing about device
+/// support. The same handshake and session negotiation run when the job opens.
+pub fn installed_video_helper(exe_dir: &Path) -> Option<VideoHelperEncoder> {
+    let program = installed_helper_path(exe_dir)?;
+    Some(VideoHelperEncoder::new(move || {
+        let mut cmd = Command::new(&program);
+        cmd.arg(HELPER_ARG);
+        cmd
+    }))
+}
 
 /// The API an operator expects a trusted video helper to advertise.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -338,6 +358,9 @@ impl std::str::FromStr for VideoAdapter {
 pub struct VideoHelperEncoder {
     adapters: Vec<VideoAdapter>,
     pub options: Options,
+    /// Restrict helper admission to direct imports from the render device.
+    /// The current exchange-file protocol cannot satisfy this requirement.
+    pub require_device_surface: bool,
     /// Opt in to the VT helper experiment. The original bitrate remains the software fallback.
     pub vt_quality_permille: Option<u16>,
     /// Allow cached software video after a pre-render open refusal, including
@@ -371,6 +394,7 @@ impl VideoHelperEncoder {
         let fallback_history = std::env::var_os("EFFECTCRAFT_FALLBACK_HISTORY").is_none_or(|v| v == "1");
         Self {
             adapters,
+            require_device_surface: std::env::var_os("EFFECTCRAFT_HW_REQUIRE_DEVICE_SURFACE").is_some_and(|v| v == "1"),
             options: Options { load_timeout, ..Options::default() },
             start_timeout: Duration::from_secs(30),
             vt_quality_permille: None,
@@ -474,6 +498,11 @@ impl VideoHelperEncoder {
         hints: SceneHints<'_>,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         running(stop)?;
+        // A packed layout or a host-readable lease proves neither device
+        // identity nor a release fence. Decline before even probing a helper.
+        if self.require_device_surface {
+            return Err(HardwareRefusal::Declined("video helpers require host bytes and cannot import a render-device surface".into()));
+        }
         if self.vt_quality_permille.is_some_and(|q| !(1..=1000).contains(&q)) {
             return Err(HardwareRefusal::Declined("VT quality must be from 1 to 1000".into()));
         }
@@ -727,6 +756,9 @@ impl VideoHelperEncoder {
             VideoHelper::start_for_export(command, self.options, by.saturating_duration_since(Instant::now()), stop)
         }
         .map_err(|e| adapter.refusal(e))?;
+        if adapter.probe && adapter.provider != Some(VideoProvider::MediaFoundation) {
+            helper.set_pair_frames(r.frames);
+        }
         // encode.open addresses only an id. Duplicate ids could combine one
         // device's advertised API with a different device's capabilities.
         let mut ids = HashSet::new();
@@ -945,7 +977,7 @@ impl VideoHelperEncoder {
             } else {
                 (description, None)
             };
-            let probe = checked_packets.map(|n| EncoderProbe { checked_packets: Some(n), delay_bound_frames: opened.delay });
+            let probe = checked_packets.map(|n| EncoderProbe { checked_packets: Some(n), delay_bound_frames: opened.delay, pair_key: helper.pair_key() });
             let amf_qsv = matches!(api, Some(VideoProvider::Amf | VideoProvider::Qsv));
             return Ok(Job {
                 helper,
@@ -1310,5 +1342,28 @@ fn tuned_sessions_decline_incompatible_rate_or_format_before_launch() {
             let encoder = VideoHelperEncoder::from_adapters(vec![trial]).unwrap();
             assert!(matches!(encoder.open(&request, None), Err(HardwareRefusal::Declined(_))));
         }
+    }
+}
+
+#[test]
+fn device_only_input_never_opens_a_byte_exchange() {
+    let mut encoder = VideoHelperEncoder::new(|| panic!("a host-byte helper must not launch"));
+    encoder.require_device_surface = true;
+    for bit_depth in [8, 10] {
+        let request = HardwareRequest {
+            codec: HardwareCodec::Hevc,
+            bit_depth,
+            quality: None,
+            frames: 120,
+            width: 3840,
+            height: 2160,
+            rate: [30000, 1001],
+            bitrate_kbps: 12000,
+            keyint: 60,
+            primaries: 1,
+            transfer: 1,
+            matrix: 1,
+        };
+        assert!(matches!(encoder.open(&request, None), Err(HardwareRefusal::Declined(reason)) if reason.contains("host bytes")));
     }
 }

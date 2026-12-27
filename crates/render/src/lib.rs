@@ -19,6 +19,7 @@ use color::Region;
 pub mod eval;
 pub mod masks;
 pub mod memory;
+pub mod packed;
 pub mod passes;
 pub mod reads;
 pub mod shapes;
@@ -112,6 +113,8 @@ pub struct Renderer<'a> {
     pub gpu_export: bool,
     /// Opt into the extended GPU rectangle-union proof for controlled comparisons.
     pub gpu_cover_union: bool,
+    /// Enable channel fusion on a retained CPU damage window.
+    pub fuse_window_grades: bool,
     /// The part of the frame to draw ([`Renderer::comp_region`]).
     clip: Option<color::PxRect>,
     /// Only this part of the picture of this precomp layer is needed.

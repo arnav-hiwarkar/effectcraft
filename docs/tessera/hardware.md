@@ -28,9 +28,19 @@ drain. A first-submit failure can already mean the helper consumed input.
 Any such failure must abort and preserve the old destination. Never splice
 streams, infer concurrency from slot count or substitute cached packets.
 
+## Device-only input
+
+The exchange protocol accepts host bytes. A negotiated NV12 or P010LE
+layout, including a lease on a mapped readback, cannot identify the render
+device or signal completion of a device import. An operator can set
+`EFFECTCRAFT_HW_REQUIRE_DEVICE_SURFACE=1` to exclude host-byte helpers.
+All current helpers then decline before launch. The ordinary software
+fallback policy still applies and the refusal is reported. This switch
+does not enable zero-copy encoding.
+
 ## Process bridge concurrency
 
-The named NVENC, AMF, QSV, VAAPI and MF process bridges share one
+By default the named NVENC, AMF, QSV, VAAPI and MF process bridges share one
 nonblocking reservation per host process. Their API names cannot establish
 independent hardware capacity. A competing export can complete discovery
 but declines before exchange reservation and the live `encode.open` probe.
@@ -77,6 +87,47 @@ engine use, device overlap, output timing, decoded quality, rate, memory and
 thermal stability before considering any production concurrency change.
 The example cannot prove that a driver ran two engines, and never changes
 session admission or authorizes segment parallelism.
+
+### Admit a measured pair for independent exports
+
+**Unmeasured on hardware.** The host can admit two independent movies already
+scheduled concurrently in one process. It tries the configured adapters in
+order, so put the faster solo provider first. A busy provider declines before
+the live probe and allows the next adapter to try. No movie is split and
+no additional render workers start. The existing VT process and machine
+locks still apply. Two VT sessions cannot qualify. MF stays exclusive.
+
+1. Set `EFFECTCRAFT_HW_PAIR_GENERATION` to a local identifier for the host
+   build, driver stack, physical devices, rendering path and tested workload.
+   Change it when any of those change. Run the trial above with
+   `EFFECTCRAFT_HW_PAIR_V1` unset. The last JSON line includes `pair_trial`.
+   Its two hex `keys` follow the command order. Each of five `seconds` rows
+   contains solo A, solo B, concurrent A, concurrent B and enclosing wall.
+   Keys also depend on helper installation, settings, advertised device,
+   wire request and movie frame count. Null or equal keys cannot qualify.
+2. On the same machine confirm simultaneous work on distinct physical
+   engines with device telemetry. Add `physical_engines` to `pair_trial` as
+   an ordered array of two distinct local identifiers. Two API names alone
+   are insufficient. Reject thermal, memory or worst-frame regressions.
+3. Add a `quality` array in the same order. Each object needs its matching
+   `key`, minimum measured RD `points` per scene (at least four),
+   `worst_scene_bd_pct_yuv` (three numbers, one worst BD-rate percentage
+   per plane, each at most +2), `median_speed_vs_patched_sw` (at least 1.5)
+   and `independent_decode_and_metadata_passed` (true only after checking
+   decoded pictures, colour, timestamps, seek and drain). Compare both
+   providers to patched software on the same pre-encode source frames.
+4. Supply the completed `pair_trial` object as inline JSON in
+   `EFFECTCRAFT_HW_PAIR_V1` to the host using the same generation and
+   explicit bitrate probe adapters. The operator supplies the physical and
+   quality evidence. The host checks the reported limits and recomputes
+   whether concurrent calls overlapped in all rounds and won at least
+   three against twice the faster solo. It still validates each live open.
+   Missing, malformed or unmatched evidence keeps exclusive admission.
+   Remove the variable to disable the experiment.
+
+This profile is trusted local configuration. It cannot establish physical
+identity or verify measurements independently. Its scope is the calibrated
+workload, with no automatic detection of changes to source content.
 
 ## Kill criteria
 

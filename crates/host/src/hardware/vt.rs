@@ -105,6 +105,9 @@ impl VideoHelperEncoder {
         command.arg(&argument);
         let mut helper = VideoHelper::start_adapter(command, self.options, by, stop).map_err(|e| adapter.refusal(e))?;
         running(stop)?;
+        if adapter.probe {
+            helper.set_pair_frames(r.frames);
+        }
         let opened = helper.open_vt_encoder_bounded(point, MAX_EXCHANGE).map_err(|error| match adapter.refusal(error) {
             HardwareRefusal::Stopped => HardwareRefusal::Stopped,
             HardwareRefusal::Declined(why) => HardwareRefusal::Declined(format!("VT rate v1 probe or prepared settings unconfirmed ({why})")),
@@ -132,7 +135,7 @@ impl VideoHelperEncoder {
         } else {
             format!("VideoToolbox (hardware and VT rate v1 settings reported by helper, prepared {plan})")
         };
-        let probe = Some(EncoderProbe { checked_packets: None, delay_bound_frames: opened.delay });
+        let probe = Some(EncoderProbe { checked_packets: None, delay_bound_frames: opened.delay, pair_key: helper.pair_key() });
         Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality, guard: None, probe, hold: None, amf_qsv: false, video: Some(permit) })
     }
 }

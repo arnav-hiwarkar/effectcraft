@@ -2285,6 +2285,12 @@ fn upload_budget_bounds_the_layer_textures_kept() {
     let (b, up_fits) = frame(&fits, 1);
     // A budget smaller than the two 640 KB footprints: each upload evicts the other.
     g.ctx.set_upload_budget(1 << 20);
+    let layer = |side| Arc::new(effectcraft_effects::Buf { img: Image::new(side, side), offset: [0.0; 2], scale: 1.0 });
+    let (small, oversized) = (layer(64), layer(300));
+    let cached = g.ctx.upload_buf(&small).unwrap();
+    drop(g.ctx.upload_buf(&oversized).unwrap());
+    assert_eq!(cached.texture, g.ctx.upload_buf(&small).unwrap().texture, "an uncacheable layer flushed a reusable upload");
+    drop((small, cached));
     let tight = effectcraft_render::cache::LayerCache::new(64 << 20);
     let _ = frame(&tight, 0);
     let (c, up) = frame(&tight, 1);

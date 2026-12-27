@@ -1913,3 +1913,38 @@ fn inverted_adjustment_patch_keeps_both_opaque_margins_without_a_canvas_allocati
         }
     }
 }
+
+#[test]
+fn fused_window_grades_repair_rare_alpha_misses_in_local_coordinates() {
+    use crate::canvas::{Canvas, PointPixels};
+
+    let (mut p, id, comp) = setup();
+    p.settings.bit_depth = effectcraft_project::BitDepth::Bpc8;
+    let mut a = solid(&mut p, &comp, [1.0; 3], 200, 100);
+    let mut b = solid(&mut p, &comp, [1.0; 3], 200, 100);
+    a.switches.adjustment = true;
+    b.switches.adjustment = true;
+    add_effect_200(&mut p, &mut a, "ec.color.exposure", &[("master/exposure", Value::Scalar(-1.3))]);
+    add_effect_200(&mut p, &mut b, "ec.channel.invert", &[]);
+    let clip = crate::color::PxRect { x0: 77, y0: 23, x1: 173, y1: 73 };
+    let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    r.clip = Some(clip);
+    let ctx = r.ctx(id, &comp, Tick::ZERO);
+    let mut fill = Canvas::clipped(200, 100, clip);
+    let (_, PointPixels::Floats(data)) = fill.point_pixels(Some(clip)) else { panic!("expected float window") };
+    for (i, px) in data.iter_mut().enumerate() {
+        *px = effectcraft_raster::expand_u8([i as u8, 83, 120, 255]);
+    }
+    data[1] = [0.12, 0.29, 0.04, 0.41];
+    let mut expected = Canvas::clipped(200, 100, clip);
+    let (_, PointPixels::Floats(reference)) = expected.point_pixels(Some(clip)) else { panic!("expected float window") };
+    reference.copy_from_slice(data);
+    r.draw_adjustment_run(&ctx, &[&a, &b], &mut expected);
+    let expected = expected.finish_part(clip);
+    assert_ne!(expected.data[1], data[1]);
+    r.fuse_window_grades = true;
+    assert!(r.adjust_by_channel(&ctx, &[(&a, 1.0), (&b, 1.0)], &mut fill));
+    assert_eq!(fill.point_pixels(Some(clip)).0, Some(clip));
+    assert_eq!(fill.finish_part(clip), expected);
+    assert!(!r.adjust_by_channel(&ctx, &[(&a, 1.0)], &mut Canvas::new(200, 100)));
+}

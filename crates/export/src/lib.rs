@@ -45,6 +45,7 @@ pub use cuts::export_cut_groups_async;
 mod deep;
 mod egraph;
 mod encode;
+pub mod encoder_helper;
 pub mod exr_out;
 mod forecast;
 pub mod frontier;
