@@ -43,7 +43,7 @@ pub(super) struct Install {
     pub(super) trim_preroll: bool,
     pub(super) sequential_gop: bool,
     // The VideoToolbox helper instead of ffmpeg. Always false off macOS.
-    native: bool,
+    pub(super) native: bool,
     #[cfg(target_os = "linux")]
     device: String,
     #[cfg(any(target_os = "macos", windows))]

@@ -250,6 +250,10 @@ impl Batch {
     }
 
     fn plan(format: Format, track: &Track, target: usize, room: usize, slots: usize, transfer: Transfer) -> Option<Self> {
+        Self::plan_bounded(format, track, target, room, slots, transfer, MAX_FRAMES)
+    }
+
+    fn plan_bounded(format: Format, track: &Track, target: usize, room: usize, slots: usize, transfer: Transfer, inputs: usize) -> Option<Self> {
         let start = track.sync_sample_before(target);
         if start > target || !track.samples.get(start)?.is_sync {
             return None;
@@ -260,7 +264,7 @@ impl Batch {
             Transfer::SequentialSurface | Transfer::SequentialGop => (target, u64::BITS as usize, 4 * WINDOW_LIMIT),
         };
         let keep = slots.min(max_keep).min(room.min(max_bytes) / format.bytes());
-        let limit = (target + keep).min(start + MAX_FRAMES).min(download + OUTPUT_LIMIT / format.bytes()).min(track.samples.len());
+        let limit = (target + keep).min(start + inputs).min(download + OUTPUT_LIMIT / format.bytes()).min(track.samples.len());
         let single_gop = matches!(transfer, Transfer::Full | Transfer::TrimPreroll | Transfer::SingleGopSurface | Transfer::SequentialGop);
         let mut bytes = 0;
         let mut end = start;
@@ -447,7 +451,10 @@ impl Route {
             (job.batch, job.finish(), true)
         } else {
             let transfer = if install.sequential_gop { self.forward_transfer(track, target, transfer) } else { transfer };
-            let Some(batch) = self.demand(format, track, target, room, slots, transfer) else { return Ok(None) };
+            let batch = self.demand(format, track, target, room, slots, transfer);
+            let Some(batch) = batch.or_else(|| if install.native { self.native_long_seek(format, track, target, room, slots) } else { None }) else {
+                return Ok(None);
+            };
             let Some(permit) = process::Permit::acquire() else { return Ok(None) };
             let Some(input) = install.input(batch, file, source, index) else {
                 if cancelled() {

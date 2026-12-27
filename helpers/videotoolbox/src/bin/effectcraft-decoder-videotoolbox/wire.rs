@@ -9,6 +9,9 @@ pub const MAGIC: &[u8; 8] = b"ECVTDEC1";
 /// The reader admits 16 MiB of pictures. The rest is framing and parameter sets.
 pub const INPUT_LIMIT: usize = 17 << 20;
 const MAX_FRAMES: usize = 120;
+// Only a contiguous suffix may be downloaded for an extended IDR seek.
+const MAX_SEEK_INPUTS: usize = 512;
+const MAX_SEEK_OUTPUTS: usize = 16;
 const MAX_SET: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,8 +72,11 @@ impl<'a> Job<'a> {
         if !(2..=4096).contains(&width) || !(2..=2160).contains(&height) || (width | height) & 1 != 0 {
             return Err("unsupported picture size".into());
         }
-        if !(1..=MAX_FRAMES).contains(&frames) || skip >= frames || step == 0 || r.number()? != sets {
+        if !(1..=MAX_SEEK_INPUTS).contains(&frames) || skip >= frames || step == 0 || r.number()? != sets {
             return Err("unsupported run".into());
+        }
+        if frames > MAX_FRAMES && (step != 1 || frames - skip > MAX_SEEK_OUTPUTS) {
+            return Err("extended seek must download a bounded suffix".into());
         }
         let sets = (0..sets).map(|_| r.bytes()).collect::<Result<Vec<_>, _>>()?;
         if sets.iter().any(|s| s.len() > MAX_SET) {
@@ -167,6 +173,27 @@ mod tests {
             let mut bad = EXAMPLE.to_vec();
             bad[at] = value;
             assert!(Job::parse(&bad).is_err(), "accepted {value} at {at}");
+        }
+    }
+
+    #[test]
+    fn extended_preroll_preserves_ordinals_and_cannot_expand_downloads() {
+        let run = |frames: u32, skip: u32, step: u32| {
+            let mut bytes = EXAMPLE.to_vec();
+            bytes[24..28].copy_from_slice(&frames.to_le_bytes());
+            bytes[28..32].copy_from_slice(&skip.to_le_bytes());
+            bytes[32..36].copy_from_slice(&step.to_le_bytes());
+            for _ in 2..frames {
+                bytes.extend_from_slice(&[1, 0, 0, 0, b'n']);
+            }
+            bytes
+        };
+        let input = run(512, 496, 1);
+        let job = Job::parse(&input).unwrap();
+        assert_eq!((0..job.samples.len()).filter(|&i| job.wants(i)).collect::<Vec<_>>(), (496..512).collect::<Vec<_>>());
+        assert!(job.receipt_line(511, &[0; 24]).unwrap().starts_with("0,511,511,1,"));
+        for bad in [run(513, 512, 1), run(121, 104, 1), run(121, 120, 2)] {
+            assert!(Job::parse(&bad).is_err());
         }
     }
 

@@ -5,9 +5,35 @@
 use craft_media::ByteSource;
 use craft_media::isobmff::{CodecConfig, Mp4File};
 
-use super::{Batch, Codec, INPUT_LIMIT};
+use super::{Batch, Codec, Format, INITIAL_FRAMES, INPUT_LIMIT, MAX_FRAMES, Route, Track, Transfer, WINDOW_LIMIT};
 
 const MAGIC: &[u8; 8] = b"ECVTDEC1";
+
+// Mirrored in the helper's wire parser. Only the validated, uncopied
+// preroll grows. Never increase cache capacity or speculative read-ahead.
+const MAX_SEEK_INPUTS: usize = 512;
+
+impl Route {
+    pub(super) fn native_long_seek(&mut self, format: Format, track: &Track, target: usize, room: usize, slots: usize) -> Option<Batch> {
+        let start = track.sync_sample_before(target);
+        if !(MAX_FRAMES..MAX_SEEK_INPUTS).contains(&target.checked_sub(start)?) {
+            return None;
+        }
+        let reverse = !self.frames.is_empty() && target + 1 == self.first;
+        let capacity = slots.min(INITIAL_FRAMES).min(room.min(WINDOW_LIMIT) / format.bytes());
+        // A backwards step needs the same compressed prefix. Keep its
+        // last pictures instead of speculatively reading past the request.
+        let keep = if reverse { capacity.min(1) } else { capacity };
+        let mut run = Batch::plan_bounded(format, track, target, room, keep, Transfer::SingleGopSurface, MAX_SEEK_INPUTS)?;
+        if reverse {
+            run.target = run.end.checked_sub(capacity)?.max(run.start);
+            run.download = run.target;
+        }
+        self.clear();
+        self.descending = reverse;
+        Some(run)
+    }
+}
 
 pub(super) fn input(batch: Batch, file: &Mp4File, source: &dyn ByteSource, index: usize) -> Option<Vec<u8>> {
     let sets: Vec<&[u8]> = match &file.tracks[index].entries.first()?.codec {
