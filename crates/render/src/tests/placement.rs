@@ -1783,6 +1783,43 @@ fn a_still_grade_joins_the_run_but_a_shutter_crossing_the_same_pose_needs_covera
 }
 
 #[test]
+fn smaller_adjustments_keep_the_repair_stride_until_a_write_crosses_its_edge() {
+    use crate::canvas::{Canvas, PointPixels};
+    use crate::color::PxRect;
+
+    let (mut p, cid, comp) = setup();
+    let mut grade = solid(&mut p, &comp, [1.0; 3], 17, 11);
+    grade.switches.adjustment = true;
+    add_effect_200(&mut p, &mut grade, "ec.channel.invert", &[]);
+    let clip = PxRect { x0: 107, y0: 21, x1: 154, y1: 54 };
+    let full = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let partial = Renderer { clip: Some(clip), ..full };
+    let ctx = full.ctx(cid, &comp, Tick::ZERO);
+    let mut expected = crate::Image::new(200, 100);
+    for (i, px) in expected.data.iter_mut().enumerate() {
+        *px = [(i % 101) as f32 / 140.0, 0.2, 0.4, 1.0];
+    }
+    let mut tile = Canvas::clipped(200, 100, clip);
+    let (_, PointPixels::Floats(rows)) = tile.point_pixels(Some(clip)) else { panic!("expected float rows") };
+    rows.copy_from_slice(&expected.crop(107, 21, 47, 33).data);
+    // One interior grade, then a grade straddling the left edge.
+    for x in [128.5, 107.5] {
+        grade.props.prop_mut("transform/position").unwrap().value = Value::Vec3([x, 38.5, 0.0]);
+        let before = expected.crop(107, 21, 47, 33);
+        full.draw_layer(&ctx, &grade, &mut expected, false);
+        partial.draw_layer_reusing(&ctx, &grade, &mut tile, false, &mut None);
+        let reference = expected.crop(107, 21, 47, 33);
+        assert_ne!(reference, before);
+        let (backing, PointPixels::Floats(rows)) = tile.point_pixels(Some(clip)) else { panic!("expected float rows") };
+        assert_eq!(backing, Some(clip));
+        assert_eq!(rows, reference.data.as_slice());
+    }
+    let wider = PxRect { x0: clip.x0 - 1, ..clip };
+    assert!(tile.point_pixels(Some(wider)).0.is_none());
+    assert_eq!(tile.finish_part(clip), expected.crop(107, 21, 47, 33));
+}
+
+#[test]
 fn pointwise_adjustment_keeps_a_tile_and_samples_coverage_in_canvas_coordinates() {
     use crate::canvas::{Canvas, PointPixels};
 

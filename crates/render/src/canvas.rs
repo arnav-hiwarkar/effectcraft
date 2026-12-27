@@ -253,9 +253,12 @@ impl Canvas {
     }
 
     /// A pointwise operation reads exactly the pixels it will replace.
-    /// Retain the tile only when the caller uses the same canvas clip.
+    /// An adjustment can narrow the repair to its own footprint. Return
+    /// the original backing rectangle so the caller keeps its row stride.
     pub(super) fn point_pixels(&mut self, clip: Option<PxRect>) -> (Option<PxRect>, PointPixels<'_>) {
-        if self.window != clip {
+        if let Some(window) = self.window
+            && clip.is_none_or(|r| r.intersect(window) != r)
+        {
             self.expand_window();
         }
         self.draw_waiting(None);
