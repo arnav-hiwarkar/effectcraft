@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, IoSlice, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::thread;
@@ -97,7 +98,7 @@ impl PendingPicture {
 
     // The file is positioned at the reserved slot. A short write may end in
     // any plane, including on writers that only handle the first slice.
-    fn write_planes(self, file: &mut impl Write, slot_bytes: usize) -> io::Result<()> {
+    fn write_planes(self, file: &mut impl Write, slot_bytes: usize, stop: &AtomicBool) -> io::Result<()> {
         let end = self.planes.iter().try_fold(0usize, |n, plane| n.checked_add(plane.len()));
         if end != Some(slot_bytes) {
             return Err(invalid("AV1 planes do not fill the reserved slot"));
@@ -105,6 +106,7 @@ impl PendingPicture {
         let mut slices = self.planes.each_ref().map(|plane| IoSlice::new(plane));
         let mut pending = &mut slices[..];
         while !pending.is_empty() {
+            active(stop)?;
             match file.write_vectored(pending) {
                 Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "short AV1 exchange write")),
                 Ok(n) => IoSlice::advance_slices(&mut pending, n),
@@ -112,7 +114,8 @@ impl PendingPicture {
                 Err(e) => return Err(e),
             }
         }
-        Ok(())
+        // Never advertise a completed slot if shutdown began during the write.
+        active(stop)
     }
 }
 
@@ -182,8 +185,11 @@ pub fn run(
     let stdin = process.0.stdin.take().ok_or_else(|| invalid("missing AV1 helper stdin"))?;
     let stdout = process.0.stdout.take().ok_or_else(|| invalid("missing AV1 helper stdout"))?;
     let (tx, events) = sync_channel(1);
+    // The worker may outlive run's join grace, so it cannot borrow abort.
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop);
     let worker = thread::Builder::new().name("av1-transport".into()).spawn(move || {
-        let result = transfer(request, slots, file, BufReader::new(stdout), stdin, &tx);
+        let result = transfer(request, slots, file, BufReader::new(stdout), stdin, &tx, &worker_stop);
         let _ = tx.send(Event::Done(result));
     })?;
     let result = pump(
@@ -198,6 +204,7 @@ pub fn run(
             consume(message)
         },
     );
+    stop.store(true, Ordering::Release);
     drop(events);
     if let Err(error) = result {
         // Kill before joining a worker that may be blocked in either pipe. A
@@ -276,6 +283,7 @@ fn transfer(
     mut input: impl BufRead,
     mut output: impl Write,
     events: &SyncSender<Event>,
+    stop: &AtomicBool,
 ) -> io::Result<()> {
     let mut session = Session::default();
     receive(&mut input, &mut session)?;
@@ -304,7 +312,7 @@ fn transfer(
         };
         let range = session.ring()?.writable_range(slot, pts)?;
         file.seek(SeekFrom::Start(range.start as u64))?;
-        picture.write_planes(&mut file, range.len())?;
+        picture.write_planes(&mut file, range.len(), stop)?;
         session.submit(slot, pts)?.write_to(&mut output)?;
         output.flush()?;
     }

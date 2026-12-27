@@ -64,7 +64,7 @@ fn short_exchange_writes_resume_inside_the_next_plane_after_an_interrupt() {
     let planes = Planes { y: (0..9).collect(), u: (9..13).collect(), v: (13..17).collect() };
     let picture = PendingPicture::new((0, Frame420::Bits8(planes)), (3, 3)).unwrap();
     let mut out = SplitWrite { bytes: Vec::new(), interrupt: true };
-    picture.write_planes(&mut out, 17).unwrap();
+    picture.write_planes(&mut out, 17, &AtomicBool::new(false)).unwrap();
     assert_eq!(out.bytes, (0..17).collect::<Vec<u8>>());
 }
 
@@ -73,12 +73,42 @@ fn a_slot_mismatch_writes_nothing_and_a_partial_slot_cannot_succeed() {
     let frame = || PendingPicture::new(picture(0), (3, 3)).unwrap();
     for size in [16, 18] {
         let mut out = Vec::new();
-        assert!(frame().write_planes(&mut out, size).is_err());
+        assert!(frame().write_planes(&mut out, size, &AtomicBool::new(false)).is_err());
         assert!(out.is_empty());
     }
     let mut short = [0u8; 16];
-    let err = frame().write_planes(&mut short.as_mut_slice(), 17).unwrap_err();
+    let err = frame().write_planes(&mut short.as_mut_slice(), 17, &AtomicBool::new(false)).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+}
+
+#[test]
+fn shutdown_during_a_slot_write_prevents_retries_and_submission() {
+    struct StopDuringWrite<'a> {
+        stop: &'a AtomicBool,
+        written: usize,
+    }
+
+    impl Write for StopDuringWrite<'_> {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            panic!("expected a vectored offer");
+        }
+
+        fn write_vectored(&mut self, _: &[IoSlice<'_>]) -> io::Result<usize> {
+            assert!(!self.stop.swap(true, Ordering::Release), "retried after shutdown");
+            if self.written == 0 { Err(io::ErrorKind::Interrupted.into()) } else { Ok(self.written) }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    for written in [0, 11, 17] {
+        let stop = AtomicBool::new(false);
+        let frame = PendingPicture::new(picture(0), (3, 3)).unwrap();
+        let err = frame.write_planes(&mut StopDuringWrite { stop: &stop, written }, 17, &stop).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+    }
 }
 
 fn replay(
@@ -98,7 +128,7 @@ fn replay(
     thread::scope(|scope| {
         let (tx, events) = sync_channel(1);
         scope.spawn(move || {
-            let result = transfer(req, 4, file, input.as_slice(), sent, &tx);
+            let result = transfer(req, 4, file, input.as_slice(), sent, &tx, &AtomicBool::new(false));
             let _ = tx.send(Event::Done(result));
         });
         pump(&events, &AtomicBool::new(false), || Ok(()), &mut frames.map(Ok), consume)
