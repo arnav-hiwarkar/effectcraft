@@ -79,10 +79,27 @@ impl Drop for Process<'_> {
 
 type Picture = (i64, Frame420);
 
+// A pending input can coexist with a packet while the worker waits for a slot
+// echo. Keep at most one slot's payload, even for reused oversized vectors.
+struct PendingPicture {
+    pts: i64,
+    planes: [Box<[u8]>; 3],
+}
+
+impl PendingPicture {
+    fn new((pts, frame): Picture, (width, height): (u16, u16)) -> io::Result<Self> {
+        let Frame420::Bits8(planes) = frame else { return Err(invalid("expected 8-bit AV1 planes")) };
+        if !planes.fits(width.into(), height.into()) {
+            return Err(invalid("wrong AV1 plane lengths"));
+        }
+        Ok(Self { pts, planes: [planes.y, planes.u, planes.v].map(Vec::into_boxed_slice) })
+    }
+}
+
 // Exactly one request at a time. Acknowledgement after the consumer returns prevents
 // the worker allocating the next packet while the previous one is still in transit.
 enum Event {
-    Input(SyncSender<Option<Picture>>),
+    Input { size: (u16, u16), reply: SyncSender<Option<PendingPicture>> },
     Output(Message, SyncSender<()>),
     Done(io::Result<()>),
 }
@@ -194,9 +211,11 @@ fn pump(
     };
     loop {
         match next_event(events, abort)? {
-            Event::Input(reply) => {
+            Event::Input { size, reply } => {
                 ready()?;
                 let frame = frames.next().transpose()?;
+                active(abort)?;
+                let frame = frame.map(|picture| PendingPicture::new(picture, size)).transpose()?;
                 ready()?;
                 reply.send(frame).map_err(disconnected)?;
             }
@@ -253,12 +272,8 @@ fn transfer(
             receive_progress(&mut input, &mut session, events)?;
         }
         let (tx, rx) = sync_channel(1);
-        events.send(Event::Input(tx)).map_err(disconnected)?;
-        let Some((pts, frame)) = rx.recv().map_err(disconnected)? else { break };
-        let Frame420::Bits8(planes) = frame else { return Err(invalid("expected 8-bit AV1 planes")) };
-        if !planes.fits(config.width.into(), config.height.into()) {
-            return Err(invalid("wrong AV1 plane lengths"));
-        }
+        events.send(Event::Input { size: (config.width, config.height), reply: tx }).map_err(disconnected)?;
+        let Some(PendingPicture { pts, planes }) = rx.recv().map_err(disconnected)? else { break };
         let slot = loop {
             if let Some(slot) = session.acquire(pts)? {
                 break slot;
@@ -268,9 +283,9 @@ fn transfer(
         };
         let range = session.ring()?.writable_range(slot, pts)?;
         file.seek(SeekFrom::Start(range.start as u64))?;
-        file.write_all(&planes.y)?;
-        file.write_all(&planes.u)?;
-        file.write_all(&planes.v)?;
+        for plane in planes {
+            file.write_all(&plane)?;
+        }
         session.submit(slot, pts)?.write_to(&mut output)?;
         output.flush()?;
     }
