@@ -178,6 +178,11 @@ def compare(data, regime, holds, environment):
             if environment:
                 require(row["switches"] == environment(side), "wrong comparison switches")
             timing = row["timing"]
+            # The export job is timed inside the CLI, itself inside the process timer.
+            if "wall_seconds" in timing:
+                job = timing["wall_seconds"]
+                require(type(job) in (int, float) and 0 < job <= row["ns"] / 1e9,
+                        f"{side} job wall time outside process interval")
             require(timing["renderer"].startswith("Software Rendering"), "expected CPU renderer")
             require("built-in software encoder (not a hardware encoder)" in timing["encoder"],
                     "unexpected encoder or hardware fallback")

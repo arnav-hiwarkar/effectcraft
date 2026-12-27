@@ -44,6 +44,31 @@ class Evidence(unittest.TestCase):
         rows[-1]["base"]["ns"] = 900
         self.assertFalse(self.result()["tenfold_every_scene_and_pair"])
 
+    def test_scene_file_cannot_replace_the_recorded_score(self):
+        def score(_, data):
+            row = data["rows"][0]
+            return {"ns": {"ratio": row["base"]["ns"] / row["plain"]["ns"]}}, []
+
+        self.gate.evaluate = score
+        for name in ["stock", *self.pairs]:
+            root = Path(".") if name == "stock" else Path(name)
+            self.files[root/"gate.json"]["scenes"]["demo"] = score("demo", self.files[root/"demo.json"])[0]
+        self.assertFalse(self.result()["tenfold_every_scene_and_pair"])
+        # Same plan and decoded frames, but the file no longer matches the gate.
+        for row in self.files[Path("combined/demo.json")]["rows"]:
+            row["base"]["ns"] = 1000
+        with self.assertRaisesRegex(ValueError, "combined/demo"):
+            self.result()
+
+    def test_tenfold_requires_every_nanosecond(self):
+        rows = self.files[Path("combined/demo.json")]["rows"]
+        for row in rows:
+            row["plain"]["ns"] = 2**51
+            row["base"]["ns"] = 10 * row["plain"]["ns"]
+        self.assertTrue(self.result()["tenfold_every_scene_and_pair"])
+        rows[-1]["base"]["ns"] -= 1
+        self.assertFalse(self.result()["tenfold_every_scene_and_pair"])
+
     def test_wrong_release_and_mixed_attempt_cannot_supply_evidence(self):
         with self.assertRaises(ValueError):
             self.result("a"*40)

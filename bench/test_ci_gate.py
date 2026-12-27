@@ -365,6 +365,16 @@ class GateTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(set(report["held"]), {"cards", "alpha", "odd", "demo"})
 
+    def test_job_time_must_fit_inside_the_measured_process(self):
+        def impossible(scene, side, i, row):
+            if (scene, side, i) == ("cards4k", "plain", 2):
+                row["timing"]["wall_seconds"] = 2 * row["ns"] / 1e9
+
+        code, report = self.trial(impossible)
+        self.assertEqual(code, 2)
+        self.assertIn("cards4k", report["errors"])
+        self.assertNotIn("tenfold_scenes", report)
+
     def test_partial_run_bad_frame_count_and_wrong_renderer_never_score(self):
         def broken(scene, side, i, row):
             if scene == "title" and i == 5:

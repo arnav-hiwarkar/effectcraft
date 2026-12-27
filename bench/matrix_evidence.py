@@ -43,7 +43,8 @@ def direct(rows):
     require([tuple(pair) for pair in rows] == [("base", "plain"), ("plain", "base")] * 2
             + [("base", "plain")], "need five alternating pairs")
     times = [p["base"]["ns"] / p["plain"]["ns"] for p in rows]
-    return dict(median=median(times), slowest=min(times), tenfold_all_pairs=min(times) >= 10,
+    tenfold = all(p["base"]["ns"] >= 10 * p["plain"]["ns"] for p in rows)
+    return dict(median=median(times), slowest=min(times), tenfold_all_pairs=tenfold,
                 base_first=median(times[::2]), head_first=median(times[1::2]))
 
 
@@ -51,7 +52,7 @@ def reconcile(root, gate, pairs, read, base, head):
     paths = {"stock": root, **{k: root / k for k in pairs}}
     manifests = {k: read(p / "manifest.json") for k, p in paths.items()}
     run = provenance(manifests, pairs, base, head, gate.verify_codec)
-    held, results = {}, {}
+    held, results, recorded = {}, {}, {}
     for name, path in paths.items():
         report = read(path / "gate.json")
         label = "base/head" if name == "stock" else " vs ".join(pairs[name])
@@ -60,6 +61,7 @@ def reconcile(root, gate, pairs, read, base, head):
         require(not report["errors"] and set(report["scenes"]) == set(gate.FRAMES), f"{name} incomplete gate")
         require(report["status"] == ("HOLD" if report["held"] else "PASS"), f"{name} inconsistent verdict")
         require(set(report["held"]) <= set(gate.FRAMES), "unknown held scene")
+        recorded[name] = report["scenes"]
         for scene, issues in report["held"].items():
             held.setdefault(scene, {})[name] = issues
     for scene in gate.FRAMES:
@@ -67,7 +69,8 @@ def reconcile(root, gate, pairs, read, base, head):
         witness = None
         for name, path in paths.items():
             data = read(path / f"{scene}.json")
-            _, issues = gate.evaluate(scene, data)
+            score, issues = gate.evaluate(scene, data)
+            require(score == recorded[name][scene], f"{name}/{scene} score differs from gate report")
             if issues:
                 held.setdefault(scene, {})[name] = issues
             # Only compare inputs used by this scene. The producer's working
