@@ -13,6 +13,7 @@ pub(super) enum Modes {
 
 #[derive(Clone, Copy)]
 pub(super) enum Tune {
+    NvencDefault,
     Amf(&'static str),
     Qsv(intel::Trial),
     Vaapi(intel::Trial),
@@ -21,6 +22,7 @@ pub(super) enum Tune {
 impl Tune {
     fn label(self) -> String {
         match self {
+            Self::NvencDefault => "default".into(),
             Self::Amf(preset) => preset.into(),
             Self::Qsv(trial) => trial.label(),
             Self::Vaapi(trial) => format!("surface-{}", trial.label()),
@@ -45,6 +47,7 @@ impl Modes {
         }
         let (preset, control) = value.split_once('-').ok_or_else(|| invalid("missing rate mode"))?;
         let tune = match (api, preset) {
+            ("nvenc", "default") if b1 => Tune::NvencDefault,
             ("vaapi", _) => Tune::Vaapi(intel::Trial::parse(preset, api, intel, reorder)?),
             ("qsv", _) => Tune::Qsv(intel::Trial::qsv_preset(preset, intel)?),
             ("amf", "speed") => Tune::Amf("speed"),
@@ -113,7 +116,9 @@ impl Modes {
             }
             Self::Tuned { tune: Tune::Qsv(trial), .. } => trial.apply(command, "qsv")?,
             Self::Tuned { tune: Tune::Vaapi(trial), .. } => trial.apply(command, "vaapi")?,
-            Self::Default | Self::Bitrate => {}
+            // NVENC already sets the GPU, forced IDR, delay and lookahead
+            // in the reorder path. Leave the hardware preset unchanged.
+            Self::Tuned { tune: Tune::NvencDefault, .. } | Self::Default | Self::Bitrate => {}
         }
         Ok(())
     }
@@ -131,6 +136,20 @@ impl Modes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nvenc_b1_requires_its_own_vbr_mode_and_reordering() {
+        let parse = |name, reorder, rate| Modes::parse(name, "nvenc", false, reorder, rate, false);
+        let mode = parse("b1-default-vbr", true, Rate::Vbr).unwrap();
+        assert!(mode.b1());
+        assert_eq!(mode.label().as_deref(), Some("b1-default-vbr"));
+        assert!(mode.check(Codec::Hevc, true).is_err());
+        assert!(parse("b1-default-vbr", false, Rate::Vbr).is_err());
+        assert!(parse("b1-default-vbr", true, Rate::Cbr).is_err());
+        assert!(parse("b1-default-cqp", true, Rate::Vbr).is_err());
+        assert!(parse("default-vbr", false, Rate::Vbr).is_err());
+        assert!(parse("b1-speed-vbr", true, Rate::Vbr).is_err());
+    }
 
     #[test]
     fn rejects_cross_vendor_modes_reordering_and_conflicting_rate_overrides() {

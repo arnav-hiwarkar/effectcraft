@@ -146,7 +146,11 @@ still use the short-lived unsupported result.
 
 For the generic opt-in VBR experiment, set `EFFECTCRAFT_HW_BFRAMES=1`.
 For [tuned AMF or QSV](../../../../../docs/tessera/amf-qsv.md), leave it
-unset and use the `b1-` preset prefix. Only that named trial returns
+unset and use the `b1-` preset prefix. For NVENC, select
+`--video-helper nvenc-b1-default-vbr=ABSOLUTE_PATH` with a bitrate,
+a key interval of at least three and no separate NVENC trial.
+NVENC keeps its default preset and requests one B picture with lookahead
+disabled. These named trials return
 four complete length-prefixed probe samples with signed timing for
 independent host validation. A moving
 probe must demonstrate a reordered pair before a second forced IDR.

@@ -80,6 +80,7 @@ impl VideoProvider {
 
     fn tuning_parts(self, mode: &str) -> Option<(&str, &str)> {
         let point = match self {
+            Self::Nvenc if mode == "b1-default-vbr" => mode.strip_prefix("b1-")?,
             Self::Vaapi if cfg!(target_os = "linux") => mode.strip_prefix("surface-")?,
             Self::Amf | Self::Qsv => mode.strip_prefix("hold-").or_else(|| mode.strip_prefix("clone-")).or_else(|| mode.strip_prefix("b1-")).unwrap_or(mode),
             _ => return None,
@@ -301,6 +302,7 @@ impl std::str::FromStr for VideoAdapter {
             && let Some((preset, control)) = provider.tuning_parts(mode)
         {
             let valid = match provider {
+                VideoProvider::Nvenc => preset == "default" && mode == "b1-default-vbr",
                 VideoProvider::Vaapi | VideoProvider::Qsv => intel::Trial::parse(preset).is_some(),
                 VideoProvider::Amf => matches!(preset, "speed" | "balanced" | "quality"),
                 _ => false,
@@ -1318,10 +1320,10 @@ fn tuned_sessions_decline_incompatible_rate_or_format_before_launch() {
         transfer: 1,
         matrix: 1,
     };
-    for bad in ["qsv-b1-lp7-cqp", "amf-b1-speed-cqp", "amf-clone-b1-speed-vbr", "qsv-b1-hold-lp7-vbr"] {
+    for bad in ["nvenc-b1-speed-vbr", "nvenc-b1-default-cqp", "nvenc-default-vbr", "qsv-b1-lp7-cqp", "amf-b1-speed-cqp", "amf-clone-b1-speed-vbr", "qsv-b1-hold-lp7-vbr"] {
         assert!(adapter(bad).is_err(), "{bad}");
     }
-    for name in ["qsv-b1-lp7-vbr", "amf-b1-speed-vbr"] {
+    for name in ["nvenc-b1-default-vbr", "qsv-b1-lp7-vbr", "amf-b1-speed-vbr"] {
         for request in [base, HardwareRequest { keyint: 2, quality: None, ..base }] {
             let mut trial = adapter(name).unwrap();
             trial.command = Box::new(|| panic!("ineligible B1 trial started a helper"));

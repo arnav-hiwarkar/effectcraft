@@ -412,7 +412,16 @@ impl Opened {
     /// configuration before it submits a movie frame.
     pub fn take_b1_probe(&mut self, api: &str, p: &EncodeParams, depth: u8, mode: &str) -> Option<[Vec<u8>; 4]> {
         let bridge = self.bridge.as_ref()?;
-        if !(api.eq_ignore_ascii_case("qsv") || api.eq_ignore_ascii_case("amf"))
+        let supported = if api.eq_ignore_ascii_case("nvenc") {
+            mode == "b1-default-vbr"
+        } else {
+            (api.eq_ignore_ascii_case("qsv") || api.eq_ignore_ascii_case("amf")) && mode != "b1-default-vbr"
+        };
+        if !supported
+            || bridge.requested_rate.nvenc_cq.is_some()
+            || bridge.nvenc_trial.is_some()
+            || bridge.nvenc_cq_probe.is_some()
+            || bridge.nvenc_tail.is_some()
             || !mode.starts_with("b1-")
             || !mode.ends_with("-vbr")
             || p.keyint < 3
@@ -779,8 +788,8 @@ mod tests {
 
     #[test]
     fn b1_requires_complete_timed_evidence_and_the_exact_vbr_envelope() {
-        let p = EncodeParams {
-            device: "amf".into(),
+        let params = |api: &str| EncodeParams {
+            device: api.to_ascii_lowercase(),
             codec: Codec::H264,
             width: 1280,
             height: 720,
@@ -797,7 +806,7 @@ mod tests {
             "live_probe":{"kind":"forced_idr","codec":"h264","width":1280,"height":720,"rate":[30000,1001],"keyint":60,"checked_packets":4},
             "b1_probe":[[0,-1,"AQ=="],[2,0,"Ag=="],[1,1,"Aw=="],[3,2,"BA=="]]
         });
-        let take = |value| {
+        let take_as = |value, api: &str, mode: &str| {
             let mut session = Opened {
                 bridge: Some(serde_json::from_value(value).ok()?),
                 job: 1,
@@ -808,8 +817,16 @@ mod tests {
                 hardware: true,
                 vt_quality_permille: None,
             };
-            session.take_b1_probe("AMF", &p, 8, "b1-speed-vbr")
+            session.take_b1_probe(api, &params(api), 8, mode)
         };
+        let take = |value| take_as(value, "AMF", "b1-speed-vbr");
+        let mut nvenc = receipt.clone();
+        nvenc["provider"] = json!("nvenc");
+        assert!(take_as(nvenc.clone(), "NVENC", "b1-speed-vbr").is_none());
+        nvenc["requested_mode"] = json!("b1-default-vbr");
+        assert!(take_as(nvenc.clone(), "NVENC", "b1-default-vbr").is_some());
+        nvenc["b1_probe"][0][1] = json!(0);
+        assert!(take_as(nvenc, "NVENC", "b1-default-vbr").is_none());
         assert!(take(receipt.clone()).is_some());
         for (path, bad) in [
             ("/b1_probe", json!(null)),
