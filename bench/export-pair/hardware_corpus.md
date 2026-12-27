@@ -93,6 +93,23 @@ and installed table are hashed after the render call. Keep the installation
 fixed during the check. These three jobs verify routing on this point only.
 They provide no speed estimate and never qualify another rate or device.
 
+Append `--measure` to replace the first two jobs with five Software / Auto /
+Auto / Software blocks, followed by one stale-generation check. Each run
+must still reproduce its scored route and bytes. The final record compares
+explicit Hardware against its original capture control and installed Auto
+against its own fresh Software control. Both use whole `renderQueue.render`
+calls in seconds, including encoder startup and drain, excluding process
+startup, project open and post-render installation hashing. Keep the two
+sessions separate. The stale row is a single fallback observation.
+
+For this cold/HW point, require both `route_verified` and an empty `hold`.
+A timing hold exits nonzero even when routing passed. Report the median of
+the five ratios of summed Software to Auto times per block. Hold below
+1.5× or when Auto loses more than 10% of adjacent pairs (first Software
+against first Auto, second against second). This is a local regression
+screen. It cannot certify corpus quality, change installation policy or
+establish a speedup over a released version.
+
 ### Windows native control against D3D12VA
 
 For an 8-bit cold/HW trial use the same hardware_export.exe for both

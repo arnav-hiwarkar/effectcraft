@@ -220,13 +220,13 @@ def verify_pair(row, arm, index, args, renderer, target, native):
         raise ValueError("wrong provider or rate in hardware comparison")
 
 
-def paired_speed(base, head):
+def paired_speed(base, head, field="wall_us"):
     # read_capture has checked five complete ABBA blocks. Compare the two
     # exports per arm within each block before taking the median across blocks.
     if len(base) != len(head) or len(base) != len(ORDER) // 2:
         raise ValueError("incomplete paired comparison")
     def elapsed(rows, i):
-        return rows[i]["wall_us"] + rows[i + 1]["wall_us"]
+        return rows[i][field] + rows[i + 1][field]
     return median(elapsed(base, i) / elapsed(head, i) for i in range(0, len(base), 2))
 
 
