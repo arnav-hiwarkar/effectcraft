@@ -238,3 +238,30 @@ coverage and recomputes the curves. No command here installs a table.
 
 Use the [corpus runner](hardware_corpus.md) to capture and score a complete
 calibration sweep and report the operating points admitted by the builder.
+
+### Reconcile the four CLI binaries in an existing matrix report
+
+Use the gate checkout and pinned census and generator directories from
+the fork's export-bench-gate job. Run from the checkout root with the
+extracted report directory and exact measured head.
+
+```sh
+PYTHONPATH=census/bench:tools/bench python3 bench/matrix_evidence.py report "$HEAD"
+```
+
+The default comparison requires the 0.27.1 revision
+`2a24a6de40d9b8b9e00ec6bcf0aec9dddbeb4dcd`. The workflow default
+`a7e813c8e87c8aa0e01f90034e86f9f78b7de3ec` is a different baseline.
+Explicitly select another SHA with `--base` for a non-release diagnostic.
+Use the five reports from one attempt with the full patch stack enabled.
+
+The reducer checks manifest identities and replays the pinned scene
+validator. It compares plans, source projects, applicable media and
+independent output receipts across the stock, base-codec, head-codec,
+application and combined contrasts. Any prior HOLD, changed evidence or
+combined median slowdown over 5% withholds the corpus aggregate. The
+tenfold flag requires every direct stock-base to patched-head pair to
+reach the threshold in every scene. Each contrast has five alternating
+pairs. This report cannot replace the separate five-block HEVC screen
+or give changed bytes matched-quality credit. Treat the artifacts as
+trusted inputs from the fork job and keep the original build receipts.
