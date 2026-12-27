@@ -94,8 +94,8 @@ adapter chain, then the built-in Craft encoder when allowed. An invalid operator
 specification fails parsing. Cancellation stops the job. If a first FAV1 slot
 upload fails or the peer disconnects before accepting any command byte, the
 host can discard the failed session and retry with the built-in encoder.
-A packed pipe failure before queueing its first picture also permits a fresh
-encoder. After dispatch, failure aborts staged output. This port has no
+An AV1 or HEVC pipe failure before queueing its first picture also permits
+a fresh encoder. After dispatch, failure aborts staged output. This port has no
 independent segment checkpoint from which to restart safely.
 Never splice another encoder into the stream. Inspect the actual encoder
 receipt, including prior declines, before counting a run. Use an explicit
