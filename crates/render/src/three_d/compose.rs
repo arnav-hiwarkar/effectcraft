@@ -192,13 +192,20 @@ enum Repeat {
     Never,
     /// One projection. Bit i requests fresh shading at geometry i after
     /// a change of world or viewer. The first sample always shades.
-    Texel { changes: u64 },
+    Texel {
+        changes: u64,
+    },
     Shaded,
     /// Bit i ends a projection run at geometry i. Shading changes use the
     /// same geometry indices and only apply inside a projection run.
-    Runs { ends: u64, changes: u64 },
+    Runs {
+        ends: u64,
+        changes: u64,
+    },
     /// Two recurring poses. Set bits select the second pose in shutter order.
-    Pair { second: u64 },
+    Pair {
+        second: u64,
+    },
 }
 
 fn same_projection(a: &Geo, b: &Geo) -> bool {
@@ -1474,10 +1481,8 @@ mod coverage_tests {
         let mut recv = solid3(&mut p, &comp, [1.0; 3], 64, 36, [32.0, 16.0, 40.0]);
         recv.track_matte = Some(TrackMatte { layer: matte.id, kind: MatteKind::Alpha });
         recv.switches.motion_blur = true;
-        recv.props.prop_mut("transform/position").unwrap().keys = vec![
-            Keyframe::new(Tick::ZERO, Value::Vec3([32.0, 16.0, 40.0])).hold(),
-            Keyframe::new(comp.frame_duration(), Value::Vec3([500.0, 16.0, 40.0])),
-        ];
+        recv.props.prop_mut("transform/position").unwrap().keys =
+            vec![Keyframe::new(Tick::ZERO, Value::Vec3([32.0, 16.0, 40.0])).hold(), Keyframe::new(comp.frame_duration(), Value::Vec3([500.0, 16.0, 40.0]))];
         let c = p.comp_mut(cid).unwrap();
         c.enable_motion_blur = true;
         c.shutter_angle = 360.0;

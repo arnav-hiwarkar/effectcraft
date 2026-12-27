@@ -654,11 +654,7 @@ mod tests {
         changed_u[1023] += 2;
         changed_v[1023] += 3;
         let before = Input::Planes([&y, &c, &c]);
-        for after in [
-            Input::Planes([&y, &c, &changed_v]),
-            Input::Planes([&y, &changed_u, &changed_v]),
-            Input::Planes([&changed_y, &changed_u, &changed_v]),
-        ] {
+        for after in [Input::Planes([&y, &c, &changed_v]), Input::Planes([&y, &changed_u, &changed_v]), Input::Planes([&changed_y, &changed_u, &changed_v])] {
             let mut held = held_session();
             assert!(held.submit(before, |_| Ok(vec![1])).unwrap().is_none());
             held.take().unwrap();

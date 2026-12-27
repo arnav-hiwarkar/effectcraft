@@ -670,9 +670,7 @@ impl<'a> VideoHelper<'a> {
             let depth = if p.profile == "main10" { 10 } else { 8 };
             // Slice QP cannot identify the cadence, GOP or launch preset.
             // Bind named adapters to the live open before trusting the samples.
-            if self.adapter.is_some()
-                && (self.bridge_rate.is_some() || !opened.matches_cqp_launch(&device.api, p, depth, self.bridge_mode.as_deref(), qp))
-            {
+            if self.adapter.is_some() && (self.bridge_rate.is_some() || !opened.matches_cqp_launch(&device.api, p, depth, self.bridge_mode.as_deref(), qp)) {
                 return None;
             }
             receipt.cqp_probe(&device.api, &p.profile, depth, qp)
@@ -876,9 +874,7 @@ impl<'a> VideoHelper<'a> {
             && repeat_surface
             && opened.bridge.as_ref().is_some_and(|bridge| {
                 bridge.matches_session(&p.device, &p.profile, picture.bit_depth)
-                    && bridge.picture_capabilities_v1.as_ref().is_some_and(|caps| {
-                        caps.permits_repeat(bridge.planar_repeat_v1, bridge.surface_patch_v1)
-                    })
+                    && bridge.picture_capabilities_v1.as_ref().is_some_and(|caps| caps.permits_repeat(bridge.planar_repeat_v1, bridge.surface_patch_v1))
             });
         let sparse = if self.vt_sparse_input && videotoolbox && hardware && surface && in_len >= 1 << 20 {
             slots.iter().map(|_| sparse::Slot::default()).collect()
@@ -1755,8 +1751,9 @@ fn spawn(cmd: &mut Command) -> Result<Conn, String> {
                                 VideoReply::EncodeOpened { .. } | VideoReply::EncodeFlushed { .. } => json.to_owned(),
                                 _ => String::new(),
                             };
-                            let picture_claim = matches!(&reply, VideoReply::EncodeOpened { .. } | VideoReply::EncodePackets { .. } | VideoReply::EncodeFlushed { .. })
-                                && probe::claims_picture_controls(json);
+                            let picture_claim =
+                                matches!(&reply, VideoReply::EncodeOpened { .. } | VideoReply::EncodePackets { .. } | VideoReply::EncodeFlushed { .. })
+                                    && probe::claims_picture_controls(json);
                             Incoming { reply, receipt, picture_claim }
                         });
                         let broken = reply.is_err();

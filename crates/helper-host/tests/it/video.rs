@@ -871,9 +871,7 @@ fn patched_surfaces(h: &mut VideoHelper) -> Result<bool, VideoError> {
     Ok(h.backpressure(job).is_some_and(|line| line.contains("2 proven pipe repeats"))
         && h.backpressure(job + 1).is_none()
         && output.len() == expected.len()
-        && output.iter().zip(expected).enumerate().all(|(i, (p, data))| {
-            p.pts == i as i64 && p.dts == p.pts && p.key == i.is_multiple_of(2) && &p.data == data
-        }))
+        && output.iter().zip(expected).enumerate().all(|(i, (p, data))| p.pts == i as i64 && p.dts == p.pts && p.key == i.is_multiple_of(2) && &p.data == data))
 }
 
 fn planar_repeats(h: &mut VideoHelper) -> Result<bool, VideoError> {

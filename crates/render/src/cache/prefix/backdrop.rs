@@ -104,10 +104,7 @@ impl Renderer<'_> {
                     // Require two stages as a cost heuristic, and a complete
                     // run on both demands so layer fusion stays unchanged.
                     grades += count;
-                    if grades >= 2
-                        && !visible[i + 1].switches.adjustment
-                        && next_visible.get(i + 1).is_some_and(|l| !l.switches.adjustment)
-                    {
+                    if grades >= 2 && !visible[i + 1].switches.adjustment && next_visible.get(i + 1).is_some_and(|l| !l.switches.adjustment) {
                         end = Some(i + 1);
                     }
                 }

@@ -33,8 +33,7 @@ fn flat_chroma(u: &[u8], v: &[u8]) -> Option<[u8; 2]> {
     let (&cb, &cr) = (u.first()?, v.first()?);
     let (us, ut) = u.as_chunks::<64>();
     let (vs, vt) = v.as_chunks::<64>();
-    let same = us.iter().zip(vs).all(|(a, b)| a == &[cb; 64] && b == &[cr; 64])
-        && ut.iter().zip(vt).all(|(&a, &b)| a == cb && b == cr);
+    let same = us.iter().zip(vs).all(|(a, b)| a == &[cb; 64] && b == &[cr; 64]) && ut.iter().zip(vt).all(|(&a, &b)| a == cb && b == cr);
     same.then_some([cb, cr])
 }
 

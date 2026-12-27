@@ -1066,11 +1066,8 @@ mod tests {
         let end = layer.props.prop_mut("effects/#1/end").unwrap();
         end.keys[0].value = Value::Vec2([319.0, 0.0]);
         end.keys[1].value = Value::Vec2([0.0, 223.0]);
-        layer.props.prop_mut("transform/opacity").unwrap().keys = [100.0, 0.01, 100.0, 0.0]
-            .into_iter()
-            .enumerate()
-            .map(|(k, opacity)| Keyframe::new(rate.tick_of(k as i64), Value::Scalar(opacity)))
-            .collect();
+        layer.props.prop_mut("transform/opacity").unwrap().keys =
+            [100.0, 0.01, 100.0, 0.0].into_iter().enumerate().map(|(k, opacity)| Keyframe::new(rate.tick_of(k as i64), Value::Scalar(opacity))).collect();
         let item = layer.source.item().unwrap();
         let ItemKind::Solid(solid) = &mut project.item_mut(item).unwrap().kind else { panic!() };
         (solid.width, solid.height) = (319, 223);

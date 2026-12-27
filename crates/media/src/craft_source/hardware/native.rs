@@ -38,11 +38,7 @@ impl Route {
         if distance >= capacity {
             return slots;
         }
-        let touched = if reverse {
-            self.used.trailing_ones()
-        } else {
-            (self.used << (u64::BITS as usize - len)).leading_ones()
-        };
+        let touched = if reverse { self.used.trailing_ones() } else { (self.used << (u64::BITS as usize - len)).leading_ones() };
         capacity - distance.min(touched as usize)
     }
 

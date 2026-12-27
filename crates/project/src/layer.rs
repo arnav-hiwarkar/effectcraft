@@ -756,9 +756,7 @@ impl Layer {
     /// Generated 3D channels address objects by their position in the source
     /// stack, including slots occupied by layers with video switched off.
     pub fn reads_layer_numbers(&self) -> bool {
-        self.effects().is_some_and(|fx| {
-            fx.groups().any(|g| g.enabled && matches!(&g.kind, GroupKind::Effect { effect } if effect.starts_with("ec.3d.")))
-        })
+        self.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled && matches!(&g.kind, GroupKind::Effect { effect } if effect.starts_with("ec.3d."))))
     }
 
     pub fn masks(&self) -> Option<&PropGroup> {

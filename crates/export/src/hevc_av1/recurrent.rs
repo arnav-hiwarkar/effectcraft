@@ -18,18 +18,14 @@ fn offsets(len: usize) -> [usize; 5] {
 
 impl Probe {
     pub(super) fn read(p: &Planes<u16>) -> Self {
-        Self([&p.y, &p.u, &p.v].map(|plane| {
-            offsets(plane.len()).map(|i| plane.get(i).copied().unwrap_or_default())
-        }))
+        Self([&p.y, &p.u, &p.v].map(|plane| offsets(plane.len()).map(|i| plane.get(i).copied().unwrap_or_default())))
     }
 }
 
 /// With no stored probe, stop at the first difference. Look at both
 /// chroma planes before scanning an entire unchanged luma plane.
 pub(super) fn possible<T: Copy + Into<u16>>(a: [&[T]; 3], b: [&[u16]; 3]) -> bool {
-    a.into_iter().zip(b).all(|(x, y)| {
-        x.len() == y.len() && (x.is_empty() || offsets(x.len()).into_iter().all(|i| x[i].into() == y[i]))
-    })
+    a.into_iter().zip(b).all(|(x, y)| x.len() == y.len() && (x.is_empty() || offsets(x.len()).into_iter().all(|i| x[i].into() == y[i])))
 }
 
 pub(super) fn same_main(frame: &Frame420, words: &Planes<u16>) -> bool {

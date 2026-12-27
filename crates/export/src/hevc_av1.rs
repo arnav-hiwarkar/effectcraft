@@ -11,8 +11,8 @@ mod static_group;
 mod still;
 
 use changes::Changes;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use craft_media::isobmff::{Av1Config, CodecConfig, FourCc, HevcConfig, SampleEntry};
 use effectcraft_project::BitDepth;
@@ -279,9 +279,8 @@ impl GopCache {
         // An incoming picture can already be the last complete retained
         // allocation, including after a successful byte-to-word comparison.
         // Sharing a patch base never identifies its reconstructed input.
-        let bound = last
-            .filter(|f| f.changes.is_none() && std::ptr::eq(f.input.as_ref(), p))
-            .or_else(|| source.as_ref().and_then(|owner| self.bound_frame(owner)));
+        let bound =
+            last.filter(|f| f.changes.is_none() && std::ptr::eq(f.input.as_ref(), p)).or_else(|| source.as_ref().and_then(|owner| self.bound_frame(owner)));
         let probe = bound.map_or_else(|| recurrent::Probe::read(p), |f| f.probe);
         let held = bound.or_else(|| last.filter(|f| f.matches_probe(p, probe))).or_else(|| if tight { self.recurrent(p, probe) } else { None });
         let (input, changes) = if let Some(held) = held {

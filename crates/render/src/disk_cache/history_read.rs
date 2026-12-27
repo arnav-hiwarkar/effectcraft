@@ -105,9 +105,9 @@ impl Sources {
         // lock when no reload has happened since this snapshot was taken.
         let drops = &queue.drops;
         queue.purges == 0
-            && snapshots.iter().all(|s| {
-                s.generation == generation && (s.drops.0 == drops.generation || !drops.stale(s.files.files().iter().map(|f| &f.path), s.drops.0))
-            })
+            && snapshots
+                .iter()
+                .all(|s| s.generation == generation && (s.drops.0 == drops.generation || !drops.stale(s.files.files().iter().map(|f| &f.path), s.drops.0)))
     }
 
     pub fn unchanged(&self, cache: &DiskCache) -> bool {

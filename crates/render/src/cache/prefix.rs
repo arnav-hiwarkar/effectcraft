@@ -44,7 +44,11 @@ enum ActiveLayers {
     Empty,
     /// Every candidate is active inside the intersection, none outside the
     /// enclosing range. Only the shoulders need individual trim tests.
-    Scan { candidates: Vec<Span>, common: Trim, extent: Trim },
+    Scan {
+        candidates: Vec<Span>,
+        common: Trim,
+        extent: Trim,
+    },
     /// Positions immediately after all starts and ends at each distinct tick.
     Changes(Vec<(Tick, Positions)>),
 }
@@ -330,7 +334,9 @@ impl Renderer<'_> {
         }
         // Switches depend only on this snapshot and the guide policy. Even
         // an inactive solo layer counts. No canvas budget is needed here.
-        if snapshot.layers.len() >= 8 && let Some(job) = self.job {
+        if snapshot.layers.len() >= 8
+            && let Some(job) = self.job
+        {
             let solo = snapshot.any_solo();
             let candidates = snapshot
                 .layers

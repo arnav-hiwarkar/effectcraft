@@ -164,11 +164,7 @@ impl Still {
         let equal = self.shown != 0
             && self.shown < enc.config().keyint
             && (self.repeated(source.as_ref())
-                || if self.input_is_reference {
-                    matches_reference(enc)
-                } else {
-                    self.previous.as_ref().is_some_and(|old| old.matches_deep(p))
-                });
+                || if self.input_is_reference { matches_reference(enc) } else { self.previous.as_ref().is_some_and(|old| old.matches_deep(p)) });
         let packet = self.encode(enc, p, regions, source, equal)?;
         // A successful fixed-point probe already established whether its
         // source equals the reference. Replays preserve that relationship.
@@ -323,14 +319,7 @@ mod tests {
     }
 
     fn compare_main10(trial: &mut Hevc<'_>, plain: &mut Hevc<'_>, pixels: &Arc<Pixels>, index: u64, candidate: bool) {
-        let hints = crate::encode::priors::Priors {
-            index,
-            size: (16, 16),
-            source: None,
-            repeated_rows: None,
-            still_input: candidate,
-            search: Vec::new(),
-        };
+        let hints = crate::encode::priors::Priors { index, size: (16, 16), source: None, repeated_rows: None, still_input: candidate, search: Vec::new() };
         let actual = trial.encode_shared(pixels, index, Some(&hints)).unwrap();
         let expected = plain.encode(pixels, index).unwrap();
         let ([a], [b]) = (actual.as_slice(), expected.as_slice()) else { panic!("expected one sample") };

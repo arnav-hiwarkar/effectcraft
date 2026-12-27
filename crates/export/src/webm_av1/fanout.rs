@@ -361,9 +361,8 @@ impl<'a> Batch<'a> {
         let start = web_time::Instant::now();
         {
             let mut trailers = self.trailers.drain(..);
-            self.copies.finish_with(files, bytes, || {
-                trailers.next().map(|trailer| trailer.finish("AV1 shared with MP4, muxed into WebM".into(), "shared with MP4"))
-            });
+            self.copies
+                .finish_with(files, bytes, || trailers.next().map(|trailer| trailer.finish("AV1 shared with MP4, muxed into WebM".into(), "shared with MP4")));
         }
         charge_trailers(report, start);
         self.copies.completed(report)
