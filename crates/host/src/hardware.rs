@@ -804,7 +804,7 @@ impl VideoHelperEncoder {
         if adapter.provider == Some(VideoProvider::VideoToolbox) {
             command.env("EFFECTCRAFT_VT_PROBE_PROFILE", profile);
         }
-        if (adapter.probe || adapter.intel.is_some() || adapter.mode.is_some() || cq.is_some())
+        if (adapter.probe || adapter.intel.is_some() || adapter.mode.is_some() || cq.is_some() || adapter.provider == Some(VideoProvider::D3d12Va))
             && let Some(provider) = adapter.provider
         {
             command.env("EFFECTCRAFT_HW_PROVIDER", provider.name().to_ascii_lowercase());
