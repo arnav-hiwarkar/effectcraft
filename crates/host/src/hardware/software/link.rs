@@ -5,7 +5,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use effectcraft_export::{ExportError, HardwarePacket, HardwareRequest};
-use effectcraft_software::{I420, Install, Provider, Request, encode_recycling};
+use effectcraft_software::{InputPicture, InputView, Install, Provider, Request, encode_pictures};
 use sha2::{Digest, Sha256};
 
 use super::{Samples, Software, digest};
@@ -16,6 +16,44 @@ pub enum ShotInput<'a> {
     I420(&'a [u8]),
     Nv12(&'a [u8]),
     P010Le(&'a [u8]),
+}
+
+/// Verified input tied to an immutable borrow, never to an address or
+/// caller-supplied hash. Keep this alongside the rendered source to
+/// relink at another placement without scanning the pixels again.
+pub struct PreparedShot<'a> {
+    raw: &'a [u8],
+    source: [u8; 32],
+    request: Request,
+    pin: [u8; 32],
+}
+
+#[derive(Default)]
+struct Picture<'a> {
+    pts: u64,
+    planes: [&'a [u8]; 3],
+}
+
+impl InputPicture for Picture<'_> {
+    fn view(&self) -> io::Result<InputView<'_>> {
+        Ok(InputView { pts: self.pts, planes: self.planes })
+    }
+}
+
+impl<'a> PreparedShot<'a> {
+    fn picture(&self, index: u32) -> io::Result<Picture<'a>> {
+        if index >= self.request.frames {
+            return Err(io::Error::other("picture outside prepared shot"));
+        }
+        let stride = self.raw.len() / self.request.frames as usize;
+        let start = index as usize * stride;
+        let pixels = (self.request.width * self.request.height) as usize;
+        let depth = self.request.provider.surface_depth();
+        let y = if depth == Some(10) { pixels * 2 } else { pixels };
+        let u = if depth.is_some() { stride } else { y + pixels / 4 };
+        let bytes = &self.raw[start..start + stride];
+        Ok(Picture { pts: u64::from(index) * u64::from(self.request.fps_den), planes: [&bytes[..y], &bytes[y..u], &bytes[u..]] })
+    }
 }
 
 struct Shot {
@@ -80,6 +118,13 @@ impl HelperLinker {
     /// never enters the encoder or the source hash. On error no samples
     /// escape and the caller retains its previous complete boundary.
     pub fn link(&mut self, frames: u32, input: ShotInput<'_>, stop: &AtomicBool) -> Result<LinkedShot<'_>, ExportError> {
+        let prepared = self.prepare(frames, input, stop)?;
+        self.link_prepared(&prepared, stop)
+    }
+
+    /// Validate and hash once. The source cannot be edited or released
+    /// while a prepared shot referring to it remains in use.
+    pub fn prepare<'a>(&self, frames: u32, input: ShotInput<'a>, stop: &AtomicBool) -> Result<PreparedShot<'a>, ExportError> {
         running(stop)?;
         let request = Request { frames, ..self.request };
         let pixels = (request.width * request.height) as usize;
@@ -101,14 +146,28 @@ impl HelperLinker {
         }
         let source: [u8; 32] = hash.finalize().into();
         running(stop)?;
+        Ok(PreparedShot { raw, source, request, pin: self.pin })
+    }
+
+    /// Accept only the original provider, executable and encoding parameters.
+    /// A miss still drains a fresh session from the original borrowed source.
+    pub fn link_prepared(&mut self, prepared: &PreparedShot<'_>, stop: &AtomicBool) -> Result<LinkedShot<'_>, ExportError> {
+        running(stop)?;
+        let frames = prepared.request.frames;
+        if prepared.pin != self.pin || prepared.request != (Request { frames, ..self.request }) {
+            return Err(ExportError::Unsupported("prepared shot belongs to different helper settings".into()));
+        }
+        let source = prepared.source;
         let hit = self.cache.iter().position(|s| s.source == source && s.packets.len() == frames as usize);
         if let Some(index) = hit {
-            let shot = self.cache.remove(index).ok_or_else(|| ExportError::Encode("missing cached shot".into()))?;
-            self.cache.push_front(shot);
+            if index != 0 {
+                let shot = self.cache.remove(index).ok_or_else(|| ExportError::Encode("missing cached shot".into()))?;
+                self.cache.push_front(shot);
+            }
         } else {
             let install = Install { executable: &self.software.program, expected_sha256: self.pin };
             let movie = HardwareRequest { frames: u64::from(frames), ..self.template };
-            let (config, shot) = encode(request, movie, install, raw, source, self.budget, stop)?;
+            let (config, shot) = encode(prepared, movie, install, self.budget, stop)?;
             running(stop)?;
             if self.config.as_ref().is_some_and(|prior| prior != &config) {
                 return Err(ExportError::Encode("codec configuration changed at an editorial cut".into()));
@@ -127,17 +186,9 @@ impl HelperLinker {
     }
 }
 
-fn encode(
-    request: Request,
-    movie: HardwareRequest,
-    install: Install<'_>,
-    raw: &[u8],
-    source: [u8; 32],
-    budget: usize,
-    stop: &AtomicBool,
-) -> Result<(Vec<u8>, Shot), ExportError> {
-    let pixels = (request.width * request.height) as usize;
-    let stride = raw.len() / request.frames as usize;
+fn encode(prepared: &PreparedShot<'_>, movie: HardwareRequest, install: Install<'_>, budget: usize, stop: &AtomicBool) -> Result<(Vec<u8>, Shot), ExportError> {
+    let request = prepared.request;
+    let source = prepared.source;
     if request.frames as usize > budget / size_of::<HardwarePacket>() {
         return Err(ExportError::Unsupported("shot packet index exceeds budget".into()));
     }
@@ -145,25 +196,12 @@ fn encode(
     let mut charged = packets.capacity() * size_of::<HardwarePacket>();
     let mut samples = Samples::new(request.provider);
     let mut config = None;
-    let result = encode_recycling(
+    let result = encode_pictures(
         request,
         install,
         digest,
         stop,
-        |index, mut frame: I420| {
-            let start = index as usize * stride;
-            let bytes = &raw[start..start + stride];
-            let y = if request.provider.surface_depth() == Some(10) { pixels * 2 } else { pixels };
-            let u = if request.provider.surface_depth().is_some() { stride } else { y + pixels / 4 };
-            frame.pts = u64::from(index) * u64::from(request.fps_den);
-            frame.y.clear();
-            frame.u.clear();
-            frame.v.clear();
-            frame.y.extend_from_slice(&bytes[..y]);
-            frame.u.extend_from_slice(&bytes[y..u]);
-            frame.v.extend_from_slice(&bytes[u..]);
-            Ok(frame)
-        },
+        |index, _| prepared.picture(index),
         |packet| {
             let (data, key) = samples.live(packet.bytes).map_err(io::Error::other)?;
             if packets.is_empty() {
@@ -187,11 +225,8 @@ mod tests {
     use super::*;
     use effectcraft_export::HardwareCodec;
 
-    #[test]
-    fn a_chroma_edit_cannot_hit_or_poison_a_drained_shot() {
-        let temp = tempfile::tempdir().unwrap();
-        let missing = temp.path().join("ffmpeg");
-        let movie = HardwareRequest {
+    fn template() -> HardwareRequest {
+        HardwareRequest {
             codec: HardwareCodec::Hevc,
             width: 64,
             height: 64,
@@ -204,7 +239,14 @@ mod tests {
             primaries: 1,
             transfer: 1,
             matrix: 1,
-        };
+        }
+    }
+
+    #[test]
+    fn a_chroma_edit_cannot_hit_or_poison_a_drained_shot() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("ffmpeg");
+        let movie = template();
         let api = format!("ffmpeg-x265@sha256:{}", "ab".repeat(32));
         let mut linker = HelperLinker::new(&api, missing.to_str().unwrap(), movie, 1 << 20).unwrap();
         let stopped = AtomicBool::new(false);
@@ -217,6 +259,22 @@ mod tests {
             charged: 1,
         });
         linker.used = 1;
+        let prepared = linker.prepare(1, ShotInput::Nv12(&raw), &stopped).unwrap();
+        for _ in 0..2 {
+            assert!(linker.link_prepared(&prepared, &stopped).unwrap().reused);
+        }
+        for changed in [
+            HardwareRequest { rate: [30, 1], ..movie },
+            HardwareRequest { bitrate_kbps: 999, ..movie },
+            HardwareRequest { keyint: 2, ..movie },
+            HardwareRequest { height: 66, ..movie },
+        ] {
+            let mut other = HelperLinker::new(&api, missing.to_str().unwrap(), changed, 1 << 20).unwrap();
+            assert!(matches!(other.link_prepared(&prepared, &stopped), Err(ExportError::Unsupported(_))));
+        }
+        let other_api = format!("ffmpeg-x265@sha256:{}", "cd".repeat(32));
+        let mut other = HelperLinker::new(&other_api, missing.to_str().unwrap(), movie, 1 << 20).unwrap();
+        assert!(matches!(other.link_prepared(&prepared, &stopped), Err(ExportError::Unsupported(_))));
         assert!(linker.link(1, ShotInput::Nv12(&raw), &stopped).unwrap().reused);
         *raw.last_mut().unwrap() ^= 1;
         assert!(linker.link(1, ShotInput::Nv12(&raw), &stopped).is_err());
@@ -226,5 +284,57 @@ mod tests {
         assert!(linker.link(1, ShotInput::Nv12(&raw), &stopped).unwrap().reused);
         stopped.store(true, Ordering::Relaxed);
         assert!(matches!(linker.link(1, ShotInput::Nv12(&raw), &stopped), Err(ExportError::Cancelled)));
+    }
+
+    #[test]
+    fn borrowed_plane_boundaries_and_mutations_cover_every_input_layout() {
+        let stopped = AtomicBool::new(false);
+        for (name, lengths) in [("kvazaar", [4096, 1024, 1024]), ("ffmpeg-x265", [4096, 2048, 0]), ("ffmpeg-x265-10", [8192, 4096, 0])] {
+            fn layout<'a>(name: &str, bytes: &'a [u8]) -> ShotInput<'a> {
+                match name {
+                    "kvazaar" => ShotInput::I420(bytes),
+                    "ffmpeg-x265" => ShotInput::Nv12(bytes),
+                    _ => ShotInput::P010Le(bytes),
+                }
+            }
+            let ten = name.ends_with("-10");
+            let movie = HardwareRequest { bit_depth: if ten { 10 } else { 8 }, ..template() };
+            let api = format!("{name}@sha256:{}", "ab".repeat(32));
+            let linker = HelperLinker::new(&api, "/opt/encoder", movie, 1 << 20).unwrap();
+            let stride = lengths.iter().sum::<usize>();
+            let mut raw = vec![128; stride * 3];
+            let original = linker.prepare(3, layout(name, &raw), &stopped).unwrap();
+            let expected = original.source;
+            let mut offsets = Vec::new();
+            for index in 0..3 {
+                let picture = original.picture(index).unwrap();
+                let mut start = index as usize * stride;
+                assert_eq!(picture.pts, u64::from(index) * 1001);
+                for (plane, len) in picture.planes.into_iter().zip(lengths) {
+                    assert!(std::ptr::eq(plane, &raw[start..start + len]));
+                    if len > 0 {
+                        offsets.extend([start, start + len - 1]);
+                    }
+                    start += len;
+                }
+            }
+            assert!(original.picture(3).is_err());
+            let mut seed = 17u32;
+            for _ in 0..128 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                offsets.push(seed as usize % raw.len());
+            }
+            for at in offsets {
+                let bit = if ten && at % 2 == 0 { 64 } else { 1 };
+                raw[at] ^= bit;
+                let edited = linker.prepare(3, layout(name, &raw), &stopped).unwrap();
+                assert_ne!(edited.source, expected, "{name} at {at}");
+                raw[at] ^= bit;
+            }
+            if ten {
+                raw[stride] |= 1;
+                assert!(linker.prepare(3, layout(name, &raw), &stopped).is_err());
+            }
+        }
     }
 }

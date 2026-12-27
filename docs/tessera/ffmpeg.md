@@ -277,8 +277,17 @@ Pass the exact number of pictures and their tight bytes to `link`. Use
 `P010Le` for `ffmpeg-x265-10`. Input must be opaque, progressive,
 limited BT.709. The cache compares SHA-256 of every input byte and the
 picture count within that instance. A ripple changes placement without
-changing the bytes of a later shot. Hits still pay for obtaining and
-hashing those bytes. This layer cannot avoid rendering by itself.
+changing the bytes of a later shot. Ordinary calls pay for obtaining
+and hashing those bytes. Callers already retaining an immutable shot
+can call `prepare` once, then `link_prepared` at each new placement.
+The typed borrow binds the digest to the actual input for its lifetime.
+Changing the bytes requires a fresh preparation. A different pin,
+provider, geometry, clock, rate, key limit or worker budget is refused.
+
+A prepared hit skips a full picture scan. On misses the scoped writer
+borrows the original planes directly. For a 1920×1080 NV12 picture this
+removes 3,110,400 bytes of application staging copies by construction.
+Pipe writes and any rendering still apply. Wall time is unmeasured.
 
 A miss starts a fresh pipe and rate controller. The helper sees no
 destination or project. All MP4 samples remain private until complete
