@@ -19,9 +19,9 @@ def decode(pattern, first, total, size):
     result = subprocess.run([
         "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-f", "image2",
         "-start_number", str(first), "-start_number_range", "1", "-i", pattern,
-        "-frames:v", str(total), "-vsync", "0", "-pix_fmt", "rgba",
+        "-frames:v", str(total), "-fps_mode", "passthrough", "-pix_fmt", "rgba",
         "-f", "framehash", "-hash", "sha256", "-",
-    ], check=True, capture_output=True, text=True)
+    ], check=True, stdout=subprocess.PIPE, text=True)
     hashes = []
     for row in result.stdout.splitlines():
         if row.startswith("#"):
@@ -45,10 +45,41 @@ def events(lines):
             require(name not in fields, "duplicate field")
             if name in ("pixels", "reps"):
                 value = json.loads(value.replace("(", "[").replace(")", "]"))
-            elif value.isdecimal():
+            elif value in ("true", "false"):
+                value = value == "true"
+            elif re.fullmatch(r"-?\d+", value):
                 value = int(value)
             fields[name] = value
         yield kind, fields
+
+
+def cover(lines):
+    """Layer visits include probes and nested draws. Never add these to frame counts."""
+    counts = Counter()
+    for line in lines:
+        _, marker, message = line.partition(" effectcraft_cover: ")
+        if not marker:
+            continue
+        route = message.split()[0]
+        fields = dict(re.findall(r"(\w+)=(\w+)", message))
+        outcome = fields.get("outcome", fields.get("reason"))
+        if route in ("cpu_cover", "GPU"):
+            hidden = (int(fields["solid"]) + int(fields["overwritten"]) if route == "cpu_cover"
+                      else int(fields["hidden"]))
+            counts[route + ".hidden_layers"] += hidden
+            outcome = "hidden" if hidden else "no_cover"
+        elif route == "cpu_nested_trim":
+            removed = int(fields["before"]) - int(fields["after"])
+            counts["nested_trim_px"] += removed
+            outcome = "trimmed" if removed else "unchanged"
+        elif route == "cpu_matte":
+            counts["matte_outside_body_px"] += int(fields["frame"]) - int(fields["pixels"])
+        elif route == "cpu_blur" and outcome == "reused":
+            counts["blur_reused_px"] += int(fields["pixels"])
+        elif route in ("Cpu", "Gpu") and "writers" in fields:
+            route += "_writers"
+        counts[route + "." + (outcome or "visits")] += 1
+    return dict(counts) or None
 
 
 def analyze(trace, hashes):
@@ -58,6 +89,15 @@ def analyze(trace, hashes):
     area = done["width"] * done["height"]
     require(total == len(hashes) and total > 0 and area > 0 and wall > 0, "invalid output")
     identical = {i for i in range(1, total) if hashes[i] == hashes[i - 1]}
+    # An oracle with unlimited history can also catch returns after cuts.
+    # This is a separate ceiling, never additive to adjacent repeats.
+    seen = set()
+    recurring = set()
+    for i, digest in enumerate(hashes):
+        if digest in seen:
+            recurring.add(i)
+        seen.add(digest)
+    history_ns = 0
     counts = Counter()
     modes = Counter()
     next_frame = charged = traced = 0
@@ -78,6 +118,8 @@ def analyze(trace, hashes):
         reps = set(b["reps"])
         require(b["reps"] == sorted(reps) and all(first <= k < end for k in reps),
                 "invalid representatives")
+        require(all(b[key] >= 0 for key in ("ns", "disk", "recent", "carry", "held", "rgba", "matte", "unknown")),
+                "negative counts or timings")
         for path in ("disk", "recent", "carry", "held", "rgba", "matte"):
             counts[path] += b[path]
         cached = b["disk"] + b["recent"]
@@ -107,6 +149,8 @@ def analyze(trace, hashes):
         counts["repeat_representatives"] += len(identical & reps)
         counts["repeat_draw_requests"] += len(identical.intersection(pixels))
         traced += b["ns"]
+        if not recurring.isdisjoint(reps) or not recurring.isdisjoint(pixels):
+            history_ns += b["ns"]
         # Charge the entire mixed batch, even if only one frame could benefit.
         # A carry may still be drawn inside shared(), despite no compression.
         if not identical.isdisjoint(reps) or not identical.isdisjoint(pixels):
@@ -115,7 +159,8 @@ def analyze(trace, hashes):
     counts["avoided_request_px"] = total * area - counts["requested_px"]
     verdict = ("kill_principal" if 4 * charged < wall else
                "insufficient_alone" if 169 * charged < 69 * wall else "needs_ablation")
-    return dict(export=done, adjacent_equal=len(identical), counts=dict(counts), modes=dict(modes),
+    return dict(export=done, recurring=len(recurring), unlimited_history_batch_share=history_ns / wall,
+                adjacent_equal=len(identical), counts=dict(counts), modes=dict(modes),
                 candidate_batch_ns=charged, candidate_batch_share=charged / wall, verdict=verdict)
 
 
@@ -125,11 +170,11 @@ if __name__ == "__main__":
     parser.add_argument("regime", choices=["cold", "iterative"])
     parser.add_argument("trace", type=Path)
     parser.add_argument("pattern", help="ffmpeg image2 pattern, e.g. title-%05d.png")
-    parser.add_argument("--first", type=int, required=True)
     args = parser.parse_args()
-    records = list(events(args.trace.read_text().splitlines()))
+    lines = args.trace.read_text().splitlines()
+    records = list(events(lines))
     require(records and records[-1][0] == "done", "missing completion record")
     info = records[-1][1]
-    frames = decode(args.pattern, args.first, info["total"], info["width"] * info["height"])
-    print(json.dumps(dict(scene=args.scene, regime=args.regime, format="PNG8",
+    frames = decode(args.pattern, info["first_number"], info["total"], info["width"] * info["height"])
+    print(json.dumps(dict(scene=args.scene, regime=args.regime, format="PNG8", layers=cover(lines),
                           **analyze(records, frames)), indent=2))

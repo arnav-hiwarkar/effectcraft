@@ -2,7 +2,7 @@
 
 import unittest
 
-from png_census import analyze, events
+from png_census import analyze, cover, events
 
 
 def batch(first, end, reps, ns, *, carry=0, disk=0, shared=False):
@@ -55,3 +55,23 @@ class Census(unittest.TestCase):
                 score("aa", row)
         with self.assertRaises(ValueError):
             analyze(list(events([batch(0, 2, [0], 50)])), "aa")
+
+    def test_layer_visits_distinguish_unobserved_from_declined(self):
+        self.assertIsNone(cover(["unrelated logger"]))
+        result = cover(["TRACE [worker] effectcraft_cover: " + msg for msg in [
+            "cpu_cover job=Some(1) comp=1 tick=2 candidates=3 overwritten=1 solid=1",
+            "GPU visible=2 hidden=0 solid=0",
+            "cpu_nested_trim job=None before=16 after=4",
+            "cpu_matte outcome=provider_limited frame=16 pixels=4",
+            "cpu_blur outcome=no_matching_predecessor",
+        ]])
+        self.assertGreater(result["cpu_cover.hidden_layers"], result["cpu_cover.hidden"])
+        self.assertTrue(result["GPU.no_cover"])
+        self.assertGreater(result["nested_trim_px"], 0)
+        self.assertGreater(result["matte_outside_body_px"], 0)
+        self.assertNotIn("blur_reused_px", result)
+
+    def test_return_after_cut_only_moves_unlimited_history_ceiling(self):
+        report = score("abab", batch(0, 2, [0, 1], 30), batch(2, 4, [2, 3], 50))
+        self.assertEqual(report["verdict"], "kill_principal")
+        self.assertGreater(report["unlimited_history_batch_share"], report["candidate_batch_share"])

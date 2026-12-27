@@ -986,7 +986,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     }
     if cx.png_census {
         sequence_census::emit(format_args!(
-            "done total={} ns={} width={w} height={h} gpu_attached={} disk_configured={} disk_active={}",
+            "done first_number={f0} total={} ns={} width={w} height={h} gpu_attached={} disk_configured={} disk_active={}",
             st.total,
             st.t0.elapsed().as_nanos(),
             cx.accel.is_some(),

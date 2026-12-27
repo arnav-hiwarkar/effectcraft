@@ -1036,9 +1036,13 @@ impl<'a> Renderer<'a> {
         // Only the finished pixels are shared. Placement, opacity, blend and
         // quantisation still belong to this layer. Release a miss before building.
         if let Some((blur, body, key)) = shared {
+            log::trace!(target: "effectcraft_cover", "cpu_blur outcome=reused pixels={}", body.img.data.len());
             let changed = self.draw_plain(ctx, layer, (&body, key), canvas, opacity, blank);
             *previous = Some((blur, body, key));
             return changed;
+        }
+        if blur.is_some() {
+            log::trace!(target: "effectcraft_cover", "cpu_blur outcome=no_matching_predecessor");
         }
         let mut timing = self.profile.map(|_| LayerTiming { depth: self.depth, layer: layer.name.clone(), ..Default::default() });
         let t0 = web_time::Instant::now();
@@ -1287,6 +1291,7 @@ impl<'a> Renderer<'a> {
         };
         let provider_first = body.is_some_and(|area| area > frame / 4);
         if !provider_first && let Some(crop) = self.isolated_crop(size, pl, buf, 1.0, None) {
+            log::trace!(target: "effectcraft_cover", "cpu_matte outcome=body_first frame={frame} pixels={}", crop.0.data.len());
             return self.mask_crop(ctx, (m, kind), crop, size);
         }
         let (matte, mx, my) = self.matte_landing(ctx, m, size);
@@ -1300,7 +1305,15 @@ impl<'a> Renderer<'a> {
             y1: my + matte.height,
         });
         let crop = if provider_first || limit.is_some() { self.isolated_crop(size, pl, buf, 1.0, limit) } else { None };
+        let outcome = if crop.is_none() {
+            "tracked_fallback"
+        } else if limit.is_some() {
+            "provider_limited"
+        } else {
+            "provider_first"
+        };
         let crop = crop.unwrap_or_else(|| self.tracked_landing(size, pl, buf, 1.0));
+        log::trace!(target: "effectcraft_cover", "cpu_matte outcome={outcome} frame={frame} pixels={}", crop.0.data.len());
         Self::combine_matte(crop, (matte, mx, my), None, kind, size)
     }
 
@@ -1461,9 +1474,11 @@ impl<'a> Renderer<'a> {
                 if let Some((m, kind)) = track {
                     if covers_canvas(matrix, window.size, size) {
                         let landing = self.matte_landing(ctx, m, size);
+                        log::trace!(target: "effectcraft_cover", "cpu_adjustment_matte outcome=white_provider");
                         return Some(Coverage::on_white(landing, kind, size));
                     }
                 } else if whole_pixel_shift(matrix) {
+                    log::trace!(target: "effectcraft_cover", "cpu_adjustment_matte outcome=white_rect");
                     return Some(Coverage::white_rect([matrix.0[0][2], matrix.0[1][2]], window.size, size));
                 }
             }
@@ -1471,6 +1486,7 @@ impl<'a> Renderer<'a> {
         } else {
             None
         };
+        log::trace!(target: "effectcraft_cover", "cpu_adjustment_matte outcome={}", if prepared.is_some() { "placement_declined" } else { "ineligible" });
         let mut foot = self.source(ctx, layer)?;
         let _ = masks::apply(ctx, layer, &mut foot, self.mask_blur(ctx, layer));
         let placement = prepared.unwrap_or_else(|| self.placement(ctx, layer, &foot));

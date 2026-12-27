@@ -1333,6 +1333,7 @@ impl<'a> Renderer<'a> {
         let mut own = Canvas::new(size.0, size.1);
         self.draw_visible(ctx, &mut own, cover, false, false);
         if !own.is_opaque(self.clip) {
+            log::trace!(target: "effectcraft_cover", "cpu_footage_decline outcome=not_opaque");
             return false;
         }
         log::trace!(target: "effectcraft_cover", "cpu_footage job={:?} comp={} tick={} hidden={hidden}", self.job, ctx.comp_id.0, ctx.time.0);
@@ -1348,12 +1349,14 @@ impl<'a> Renderer<'a> {
         let mut i = 0;
         while i < visible.len() {
             if visible[i].switches.adjustment && *skip_adjustments.get_or_insert_with(|| blank_start && self.identity_adjustments(ctx, visible)) {
+                log::trace!(target: "effectcraft_cover", "cpu_adjustment outcome=identity");
                 blank = false;
                 i += 1;
                 continue;
             }
             if visible[i].switches.adjustment {
                 let count = self.draw_adjustment_run(ctx, &visible[i..], canvas);
+                log::trace!(target: "effectcraft_cover", "cpu_adjustment outcome={} layers={count}", if count > 1 { "run" } else if count == 1 { "single" } else { "fallback" });
                 if count > 0 {
                     previous_blur = None;
                     i += count;
