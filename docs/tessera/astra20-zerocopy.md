@@ -89,6 +89,22 @@ allocation, matching device and generation, compatible plane pitches,
 authenticated handle transport, producer completion and explicit encoder
 release before reuse. No such contract exists in v1.
 
+## In-process device completion
+
+`Gpu::submit_device_surface` writes native-size NV12 or P010 to device
+storage. Its `consume` method acknowledges queue submission. Use
+`consume_fenced` for a result that must wait for the consumer. Poll
+`try_finish` until delivery or error. The producer and consumer share
+one ordered wgpu queue. A callback retains the input and budget credit
+through the last queue read even if the caller abandons its result.
+A cache trim, cancellation, timeout or device loss invalidates delivery.
+
+This path has no frame map. It does not export an IOSurface, shared
+handle or file descriptor. An external encoder would need its own
+import negotiation and a lease held through its encode callback.
+The mapped helper path above still transfers host bytes. Device timing
+and any gain from native import remain unmeasured.
+
 ## Planar encoder inputs
 
 A native hardware GPU can fuse the final affine Normal layer

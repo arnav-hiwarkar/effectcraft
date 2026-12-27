@@ -2,7 +2,7 @@
 //! The producer and consumer run consecutively on the compositor's queue.
 
 mod device;
-pub use device::DeviceSurfaceSubmission;
+pub use device::{DeviceSurfaceFence, DeviceSurfaceSubmission};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -352,19 +352,7 @@ impl PackedSubmission<'_> {
     /// must account for it from then on. Errors permanently discard the ticket.
     pub fn try_finish(&mut self) -> Result<Option<wgpu::Buffer>, PackedError> {
         let flight = self.flight.take().ok_or(PackedError::AlreadyFinished)?;
-        active(self.context, self.cancel)?;
-        let start = self.waiting_since.get_or_insert_with(Instant::now);
-        self.context.poll_readbacks(wgpu::PollType::Poll).map_err(PackedError::Device)?;
-        active(self.context, self.cancel)?;
-        let pipe = self.context.yuv_pipe().ok_or(PackedError::Unsupported)?;
-        if flight.slot.generation != generation(pipe)? {
-            return Err(PackedError::StaleGeneration);
-        }
-        if !flight.done.load(Ordering::Acquire) {
-            if start.elapsed() >= crate::readback::TIMEOUT {
-                self.context.device_failure_notifier()("packed consumer completion timed out".into());
-                return Err(PackedError::TimedOut);
-            }
+        if !consumer_ready(self.context, self.cancel, flight.slot.generation, &flight.done, &mut self.waiting_since)? {
             self.flight = Some(flight);
             return Ok(None);
         }
@@ -374,6 +362,27 @@ impl PackedSubmission<'_> {
         active(self.context, self.cancel)?;
         Ok(Some(flight.result))
     }
+}
+
+// Both consumers submit to the producer queue. A completion callback can
+// run on device loss too, so fence visibility alone never authorises delivery.
+fn consumer_ready(g: &GpuContext, cancel: &AtomicBool, epoch: u64, done: &AtomicBool, waiting_since: &mut Option<Instant>) -> Result<bool, PackedError> {
+    active(g, cancel)?;
+    let start = waiting_since.get_or_insert_with(Instant::now);
+    g.poll_readbacks(wgpu::PollType::Poll).map_err(PackedError::Device)?;
+    active(g, cancel)?;
+    let pipe = g.yuv_pipe().ok_or(PackedError::Unsupported)?;
+    if epoch != generation(pipe)? {
+        return Err(PackedError::StaleGeneration);
+    }
+    if done.load(Ordering::Acquire) {
+        return Ok(true);
+    }
+    if start.elapsed() >= crate::readback::TIMEOUT {
+        g.device_failure_notifier()("packed consumer completion timed out".into());
+        return Err(PackedError::TimedOut);
+    }
+    Ok(false)
 }
 
 #[cfg(test)]

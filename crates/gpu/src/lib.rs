@@ -105,7 +105,7 @@ use effectcraft_render::{Accelerator, FxStep, MovieBytes, MoviePack, Pending420,
 use effectcraft_time::Tick;
 pub use wgpu;
 #[cfg(not(target_arch = "wasm32"))]
-pub use yuv::lease::{DeviceSurfaceSubmission, PackedConsumer, PackedError, PackedFormat, PackedSubmission};
+pub use yuv::lease::{DeviceSurfaceFence, DeviceSurfaceSubmission, PackedConsumer, PackedError, PackedFormat, PackedSubmission};
 pub use yuv::{PackedPathTraffic, PackedTraffic};
 
 use crate::context::Enc;
