@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 
 from hardware_corpus import scenes
-from hardware_rd import ORDER, paired_speed, read_capture
+from hardware_rd import ORDER, block_speedups, read_capture
 from hardware_table import pinned
 from run import digest
 
@@ -41,9 +41,10 @@ def decision_table(capture, replay):
     # calls, never mix process wall with a clock excluding those audit reads.
     def compare(rows, control, trial):
         base, head = rows[control], rows[trial]
-        speed = paired_speed(base, head, "render_call_s")
+        blocks = block_speedups(base, head, "render_call_s")
         slower = sum(h["render_call_s"] > b["render_call_s"] for b, h in zip(base, head, strict=True))
-        return dict(paired_speed_vs_software=speed, slower_pairs=slower, pairs=len(base))
+        return dict(paired_speed_vs_software=median(blocks), block_speedups=blocks,
+                    slower_pairs=slower, pairs=len(base))
 
     def summarize(runs):
         times = [r.get("render_call_s") for r in runs]

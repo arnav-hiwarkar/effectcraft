@@ -81,7 +81,8 @@ python3 hardware_auto.py trial "$COHORT_SHA256" /installed/hardware_export \
 The three fresh processes run forced software, ordinary headless Auto and
 Auto with a deliberately conflicting driver generation. The two Auto
 processes use the application's installed helper discovery. The negative
-control requires a calibration refusal at open. A busy helper, missing
+control requires a calibration refusal at open from the single provider
+in the pinned candidate. A busy helper, another provider’s refusal, missing
 installation or unknown reason cannot establish that refusal. Child-only
 environment changes leave the caller's preference intact.
 
@@ -104,7 +105,9 @@ sessions separate. The stale row is a single fallback observation.
 
 For this cold/HW point, require both `route_verified` and an empty `hold`.
 A timing hold exits nonzero even when routing passed. Report the median of
-the five ratios of summed Software to Auto times per block. Hold below
+the five ratios of summed Software to Auto times per block. Both comparisons
+retain those ratios in run order as `block_speedups`. A failed stale check
+leaves the raw rows without a verified completion record. Hold below
 1.5× or when Auto loses more than 10% of adjacent pairs (first Software
 against first Auto, second against second). This is a local regression
 screen. It cannot certify corpus quality, change installation policy or
