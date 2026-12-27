@@ -158,13 +158,16 @@ impl Surface<'_> {
             let uv = &mut chroma.as_chunks_mut::<N>().0[..uv_samples];
             let start = 0;
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            let start = if rows == 2
-                && let Some(cpu) = cpu
-            {
-                let (top, bottom) = src.split_at(w);
-                let (yt, yb) = luma.split_at_mut(ys);
-                let dst = [yt.as_chunks_mut::<N>().0, yb.as_chunks_mut::<N>().0];
-                native::run(cpu, [top, bottom], dst, uv, dither.then_some((2 * cy) as u32), &rgb, &code);
+            let start = if let Some(cpu) = cpu {
+                let row_y = (2 * cy) as u32;
+                if rows == 2 {
+                    let (top, bottom) = src.split_at(w);
+                    let (yt, yb) = luma.split_at_mut(ys);
+                    let dst = [yt.as_chunks_mut::<N>().0, yb.as_chunks_mut::<N>().0];
+                    native::run(cpu, [top, bottom], dst, uv, dither.then_some(row_y), &rgb, &code);
+                } else {
+                    native::last_row(cpu, src, luma.as_chunks_mut::<N>().0, uv, row_y, &rgb, &code);
+                }
                 w / native::WIDTH * native::WIDTH
             } else {
                 start
