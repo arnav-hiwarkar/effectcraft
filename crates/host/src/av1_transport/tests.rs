@@ -98,6 +98,17 @@ fn a_returned_slot_waits_for_credit_and_a_retained_slot_keeps_its_pixels() {
 }
 
 #[test]
+fn a_slot_echo_cannot_trigger_another_pull_while_a_packet_is_due() {
+    let file = tempfile::tempfile().unwrap();
+    let replies = [hello(), stream().1, Message::Frame { slot: 0, pts: 0 }, Message::Error { message: "encoder stopped".into() }];
+    let mut pulled = 0;
+    let frames = (0..3).inspect(|_| pulled += 1).map(picture);
+    let err = replay(replies, frames, |_| Ok(()), &file, &mut Vec::new()).unwrap_err();
+    assert_eq!(err.to_string(), "encoder stopped");
+    assert_eq!(pulled, 2);
+}
+
+#[test]
 fn refusal_never_pulls_pixels_and_bad_planes_never_send_frame() {
     let file = tempfile::tempfile().unwrap();
     let replies = [hello(), Message::Error { message: "unsupported delay".into() }];

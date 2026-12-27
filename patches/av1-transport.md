@@ -26,6 +26,23 @@ storage may still fail on write. A pending caller frame, retained callback
 data, pipe buffers, thread stacks and child internals need separate accounting.
 The host cannot enforce the child's private allocation or lookahead.
 
+## Packet progress before another input pull
+
+At `457d853f9` the explicit v2 worker asks for another picture before
+checking credit. With delay one, it pulls picture three before delivering
+packet one. A producer that needs that delivery to recycle capacity can
+block inside the iterator, outside the pipe timeout. The Linux software
+adapter calls `effectcraft_software::encode_pictures` directly and does
+not speak v2.
+
+The hypothesis is that after D + 1 outstanding submissions, delivering
+the due packet before calling the iterator breaks this wait cycle. A slot
+echo alone must not trigger another pull. Disprove it if a helper error
+following that echo still lets the producer start another picture, or if
+a shorter stream needs another input to reach Flush. Do not wait for a
+slot just to discover EOF. This ordering can reduce render/encode overlap,
+especially at zero delay. No throughput or memory benefit is measured.
+
 ## Contract for a future provider
 
 1. Install a trusted executable at `helpers/effectcraft-av1-encoder` beside the
@@ -47,9 +64,10 @@ The host cannot enforce the child's private allocation or lookahead.
    ceil-divided chroma. Echo Frame only after releasing those bytes. The
    host validates each plane and writes the entire reservation before sending
    its descriptor. Each echo frees a slot. Each packet restores a separate
-   picture credit. With D + 1 pending pictures the host needs output before
-   submitting more. Only small controls use stdin. During backpressure the
-   host reads replies until both kinds of credit permit the pending picture.
+   picture credit. With D + 1 pending pictures the helper must emit the
+   oldest packet without waiting for another Frame or Flush. The host waits
+   for consumer acceptance before pulling more input. Only small controls
+   use stdin. A new picture may still need to wait for a free slot.
 4. Return one ordered temporal unit per input on the exact frame grid. The
    host waits for consumer acknowledgement before reading another packet.
    At iterator end it sends Flush even for a short window. Echo Flush after
