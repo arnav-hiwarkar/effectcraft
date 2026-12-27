@@ -26,3 +26,12 @@ class EncoderOracle(unittest.TestCase):
                       log.replace("random access", "low delay"), log + "Failed to set tune"]:
             with self.subTest(log=wrong), self.assertRaises(ValueError):
                 validate(opts, b"", wrong, 500, "candidate")
+
+    def test_direct_helper_receipt_must_be_cold_and_match_the_pin(self):
+        opts = Namespace(recipe="pipe-svt10", helper_sha256="ab" * 32, width=320, height=180, frames=30)
+        receipt = f"svt-av1@sha256:{opts.helper_sha256} k500 320x180 b8 frames=30 reused=0"
+        validate(opts, receipt.encode(), "", 500, "candidate")
+        for wrong in (receipt.replace("reused=0", "reused=30"), receipt.replace("ab", "ba"),
+                      receipt.replace("k500", "k501"), receipt.replace("svt-av1", "aom-av1-good6")):
+            with self.subTest(receipt=wrong), self.assertRaises(ValueError):
+                validate(opts, wrong.encode(), "", 500, "candidate")

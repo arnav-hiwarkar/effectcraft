@@ -10,6 +10,8 @@ mod intent;
 mod nvenc;
 #[cfg(target_os = "linux")]
 mod software;
+#[cfg(target_os = "linux")]
+pub use software::link::{HelperLinker, LinkedShot, ShotInput};
 mod vt;
 
 use std::collections::HashSet;

@@ -20,8 +20,8 @@ pub(super) fn gate(input: &Value) -> Result<bool> {
     }
     let recipe = input["recipe"].as_str().ok_or("missing recipe")?;
     let (speed, rate): (f64, f64) = match recipe {
-        "kvazaar" => (2., 1.05),
-        "x264" | "x265" | "libaom" | "libvpx" | "rav1e" | "svt8" | "svt10" | "svt12" | "openh264" => (1.5, 1.02),
+        "kvazaar" | "pipe-kvazaar" => (2., 1.05),
+        "pipe-svt10" | "pipe-libaom" | "x264" | "x265" | "libaom" | "libvpx" | "rav1e" | "svt8" | "svt10" | "svt12" | "openh264" => (1.5, 1.02),
         _ => return Err("unknown candidate"),
     };
     let pins = &input["pins"];
@@ -36,6 +36,13 @@ pub(super) fn gate(input: &Value) -> Result<bool> {
     let (frames, fps) = (positive(&input["frames"])?, positive(&input["fps"])?);
     if !w.is_multiple_of(2) || !h.is_multiple_of(2) || fps > 120 {
         return Err("expected even I420 and at most 120 fps");
+    }
+    if recipe.starts_with("pipe-") {
+        hash(&pins["driver"])?;
+        hash(&pins["helper"])?;
+        if frames > 2 * fps {
+            return Err("pipe measurement exceeds one independent shot");
+        }
     }
     println!("{recipe} {regime} {w}x{h} {frames} frames at {fps} fps, encoder process screen only");
     let candidate = ladder(input, "candidate", recipe)?;
@@ -92,6 +99,17 @@ mod tests {
         assert_eq!(gate(&sweep("kvazaar", 151, 1000)), Ok(false));
         assert_eq!(gate(&sweep("kvazaar", 150, 1051)), Ok(false));
         assert_eq!(gate(&sweep("openh264", 10, 500)), Ok(false));
+    }
+
+    #[test]
+    fn a_wrapper_report_cannot_stand_in_for_a_pinned_direct_pipe() {
+        let mut data = sweep("pipe-kvazaar", 151, 1000);
+        assert!(gate(&data).is_err());
+        data["pins"]["helper"] = json!("06".repeat(32));
+        data["pins"]["driver"] = json!("07".repeat(32));
+        assert!(gate(&data).is_err());
+        data["frames"] = json!(60);
+        assert_eq!(gate(&data), Ok(false));
     }
 
     #[test]
